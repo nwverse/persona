@@ -184,94 +184,6 @@ func TaskCommandAt(r io.ReaderAt, size int64, conversation, task string) string 
 	return ""
 }
 
-// MessageNote is what one message file says of a conversation's tasks.
-type MessageNote = messageNote
-
-type messageNote struct {
-	Task    string
-	Restart time.Time
-}
-
-// ReadMessage reads one message file: the task whose end it reports, or the
-// time of a restart notice.
-func ReadMessage(path, conversation string) (m MessageNote, ok bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return m, false
-	}
-	defer f.Close()
-	head := make([]byte, MessageRead)
-	k, err := io.ReadFull(f, head)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return m, false
-	}
-	head = head[:k]
-	if k == 0 {
-		return m, false
-	}
-	if k < MessageRead && !bytes.HasSuffix(bytes.TrimSpace(head), []byte{'}'}) {
-		return m, false
-	}
-	sender := MsgField(head, "sender")
-	content := MsgField(head, "content")
-	switch {
-	case strings.HasPrefix(sender, conversation+"/") && TaskEndedContent(content):
-		if task := strings.TrimPrefix(sender, conversation+"/"); TaskRe.MatchString(task) {
-			m.Task = task
-		}
-	case sender == "system" && strings.Contains(content, "stopped due to server restart"):
-		if t, err := time.Parse(time.RFC3339Nano, MsgField(head, "timestamp")); err == nil {
-			m.Restart = t
-		}
-	}
-	return m, true
-}
-
-// TaskEndedContent reports whether a task message announces the task ended.
-func TaskEndedContent(content string) bool {
-	if !strings.HasPrefix(content, "Task id ") {
-		return false
-	}
-	line, _, _ := strings.Cut(content, "\n")
-	return taskEndRe.MatchString(line)
-}
-
-// MsgField reads a string field from the first bytes of a message file.
-func MsgField(head []byte, name string) string {
-	key := []byte(`"` + name + `":`)
-	i := bytes.Index(head, key)
-	if i < 0 {
-		return ""
-	}
-	rest := bytes.TrimLeft(head[i+len(key):], " ")
-	if len(rest) == 0 || rest[0] != '"' {
-		return ""
-	}
-	var b strings.Builder
-	for j := 1; j < len(rest); j++ {
-		c := rest[j]
-		switch {
-		case c == '"':
-			return b.String()
-		case c == '\\' && j+1 < len(rest):
-			j++
-			switch rest[j] {
-			case 'n':
-				b.WriteByte('\n')
-			case 't':
-				b.WriteByte('\t')
-			case 'r':
-				b.WriteByte('\r')
-			default:
-				b.WriteByte(rest[j])
-			}
-		default:
-			b.WriteByte(c)
-		}
-	}
-	return b.String()
-}
-
 // LoopbackAddress reports whether addr is host:port on a loopback host.
 func LoopbackAddress(addr string) bool {
 	host, port, err := net.SplitHostPort(addr)
@@ -293,7 +205,10 @@ func TaskLogDir(root, conversation string) string {
 	return filepath.Join(root, "brain", conversation, ".system_generated", "tasks")
 }
 
-// MessageDir is the message directory of a conversation under root.
+// MessageDir is the message directory of a conversation under root. The
+// message-file reader itself lives beside the task-end patterns in
+// agentexec/agy/taskmessage.go (ReadTaskMessage), added by the parallel
+// companion-reclaim slice.
 func MessageDir(root, conversation string) string {
 	return filepath.Join(root, "brain", conversation, ".system_generated", "messages")
 }
