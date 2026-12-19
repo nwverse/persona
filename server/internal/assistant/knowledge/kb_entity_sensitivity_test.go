@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -424,5 +425,194 @@ func TestKBGetFiltersSensitiveLinksRemovedAndTree(t *testing.T) {
 	ownerHTTP, ownerTree := httpDetail("owner-ext")
 	if !idsOf(ownerHTTP.Links)["people/person-rel"] || !idsOf(ownerHTTP.Removed)["people/person-excl"] || len(ownerTree.Children) != 1 {
 		t.Fatalf("owner-ext HTTP missing expected data: links=%+v removed=%+v tree=%+v", ownerHTTP.Links, ownerHTTP.Removed, ownerTree)
+	}
+}
+
+func TestKBProjectTreeOutwardRenderMetaSourcesAndChatContextGating(t *testing.T) {
+	f := newFakeHub()
+	f.grants = map[string]DocGrant{
+		"owner-ext": docGrant{owner: true},
+		"plain-ext": docGrant{},
+	}
+	s := kbServiceOn(t, f, newKBStore(), t.TempDir(), nil)
+	ctx := context.Background()
+	e, err := s.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Hierarchy: proj-sens-parent (health) -> proj-pub-child (public) -> proj-sens-grandchild (health).
+	if _, err := e.ApplyUser(kb.KindProject, "proj-sens-parent", kb.UserUpdate{
+		Update:              kb.Update{Log: "Private health parent"},
+		SensitiveCategories: []string{"health"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutSummary(kb.KindProject, "proj-sens-parent", "SensitiveHealthParentSummary"); err != nil {
+		t.Fatal(err)
+	}
+	sensParent := "proj-sens-parent"
+	if _, err := e.ApplyUser(kb.KindProject, "proj-pub-child", kb.UserUpdate{
+		Update: kb.Update{Log: "Public child release"},
+		Parent: &sensParent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutSummary(kb.KindProject, "proj-pub-child", "PublicChildSummary"); err != nil {
+		t.Fatal(err)
+	}
+	pubChild := "proj-pub-child"
+	if _, err := e.ApplyUser(kb.KindProject, "proj-sens-grandchild", kb.UserUpdate{
+		Update:              kb.Update{Log: "Private health grandchild"},
+		Parent:              &pubChild,
+		SensitiveCategories: []string{"health"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attach a sensitive chat with a SourceURL and a sensitive doc onto proj-pub-child to verify Sources & Meta scrubbing,
+	// and attach both proj-sens-parent & proj-pub-child onto a public chat to verify GET /api/v1/kb/chats/{id}/context.
+	if err := e.Store.PutChat(&kb.Chat{
+		ID: "chat-sens-src", Name: "Private PR Chat", Kind: "pr", Source: "github",
+		SourceURL: "https://github.com/example/private/pull/42", State: "open", LastAt: now, Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyUser(kb.KindChat, "chat-sens-src", kb.UserUpdate{
+		Update:              kb.Update{Summary: "Sensitive PR notes"},
+		SensitiveCategories: []string{"finance"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutChat(&kb.Chat{
+		ID: "chat-pub", Name: "Public Engineering Chat", Kind: "group", Source: "lark",
+		Projects: []string{"proj-sens-parent", "proj-pub-child"}, LastAt: now, Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutSummary(kb.KindChat, "chat-pub", "PublicChatSummary"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyUser(kb.KindProject, "proj-pub-child", kb.UserUpdate{
+		Update:     kb.Update{Chats: []string{"chat-sens-src", "chat-pub"}},
+		SourceURLs: []string{"https://github.com/example/public/pull/1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	doHTTP := func(ext, method, path, body string) *httptest.ResponseRecorder {
+		var rdr *strings.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		} else {
+			rdr = strings.NewReader("")
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		if ext != "" {
+			req.Header.Set(assistantwire.RoleHeader, roleExtension)
+			req.Header.Set(assistantwire.ExtensionHeader, ext)
+		}
+		rec := httptest.NewRecorder()
+		serveHTTP(s, rec, req)
+		return rec
+	}
+
+	// 1. N1-1: HTTP GET /api/v1/kb/projects/proj-pub-child filters Parent, Ancestors, Children, Depth, Sources, and Meta.
+	getRec := doHTTP("plain-ext", http.MethodGet, "/api/v1/kb/projects/proj-pub-child", "")
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("plain-ext GET proj-pub-child = %d %s", getRec.Code, getRec.Body.String())
+	}
+	var getPayload struct {
+		Detail kb.Detail      `json:"detail"`
+		Tree   kb.ProjectTree `json:"tree"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &getPayload); err != nil {
+		t.Fatal(err)
+	}
+	if getPayload.Tree.Parent != nil || len(getPayload.Tree.Ancestors) != 0 || len(getPayload.Tree.Children) != 0 || getPayload.Tree.Depth != 1 {
+		t.Fatalf("plain-ext GET tree leaked sensitive relatives: %+v", getPayload.Tree)
+	}
+	for _, secret := range []string{"proj-sens-parent", "proj-sens-grandchild", "chat-sens-src", "private/pull/42"} {
+		if strings.Contains(getRec.Body.String(), secret) {
+			t.Fatalf("plain-ext GET proj-pub-child leaked %q: %s", secret, getRec.Body.String())
+		}
+	}
+	if !strings.Contains(getRec.Body.String(), "public/pull/1") || !strings.Contains(getRec.Body.String(), "chat-pub") {
+		t.Fatalf("plain-ext GET proj-pub-child dropped public source/chat: %s", getRec.Body.String())
+	}
+
+	// Also verify GET /api/v1/kb/projects clears hidden Parent slug on proj-pub-child for plain-ext.
+	listRec := doHTTP("plain-ext", http.MethodGet, "/api/v1/kb/projects", "")
+	if listRec.Code != http.StatusOK || strings.Contains(listRec.Body.String(), "proj-sens-parent") {
+		t.Fatalf("plain-ext GET /api/v1/kb/projects leaked sensitive parent: %d %s", listRec.Code, listRec.Body.String())
+	}
+
+	// 2. N1-1: HTTP PUT /api/v1/kb/projects/proj-pub-child (milestone update) filters returned tree for plain-ext.
+	putRec := doHTTP("plain-ext", http.MethodPut, "/api/v1/kb/projects/proj-pub-child", `{"milestone":{"title":"Ship v1"}}`)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("plain-ext PUT proj-pub-child = %d %s", putRec.Code, putRec.Body.String())
+	}
+	var putPayload struct {
+		Tree kb.ProjectTree `json:"tree"`
+	}
+	if err := json.Unmarshal(putRec.Body.Bytes(), &putPayload); err != nil {
+		t.Fatal(err)
+	}
+	if putPayload.Tree.Parent != nil || len(putPayload.Tree.Ancestors) != 0 || len(putPayload.Tree.Children) != 0 || putPayload.Tree.Depth != 1 {
+		t.Fatalf("plain-ext PUT tree leaked sensitive relatives: %+v", putPayload.Tree)
+	}
+	for _, secret := range []string{"proj-sens-parent", "proj-sens-grandchild"} {
+		if strings.Contains(putRec.Body.String(), secret) {
+			t.Fatalf("plain-ext PUT proj-pub-child leaked %q: %s", secret, putRec.Body.String())
+		}
+	}
+	// owner-ext still sees the full tree on GET.
+	ownerGet := doHTTP("owner-ext", http.MethodGet, "/api/v1/kb/projects/proj-pub-child", "")
+	var ownerPayload struct {
+		Tree kb.ProjectTree `json:"tree"`
+	}
+	if err := json.Unmarshal(ownerGet.Body.Bytes(), &ownerPayload); err != nil {
+		t.Fatal(err)
+	}
+	if ownerPayload.Tree.Parent == nil || ownerPayload.Tree.Parent.ID != "proj-sens-parent" || ownerPayload.Tree.Depth != 2 || len(ownerPayload.Tree.Children) != 1 {
+		t.Fatalf("owner-ext GET tree missing expected hierarchy: %+v", ownerPayload.Tree)
+	}
+
+	// 3. N1-2: RenderKBGetTool with outward=true filters ProjectTree, Meta, and Sources across all, meta, and compact modes.
+	for _, section := range []string{"all", "meta", "compact"} {
+		rendered, err := RenderKBGetTool(e, kb.KindProject, "proj-pub-child", section, "", "", nil, 0, 0, 0, true, nil, time.UTC, i18n.En, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("outward RenderKBGetTool(%s): %v", section, err)
+		}
+		for _, secret := range []string{"proj-sens-parent", "proj-sens-grandchild", "chat-sens-src", "private/pull/42"} {
+			if strings.Contains(rendered, secret) {
+				t.Fatalf("outward RenderKBGetTool(%s) leaked %q:\n%s", section, secret, rendered)
+			}
+		}
+		if !strings.Contains(rendered, "Ship v1") {
+			t.Fatalf("outward RenderKBGetTool(%s) missing visible milestone:\n%s", section, rendered)
+		}
+	}
+	// Private RenderKBGetTool (outward=false) still includes the full tree.
+	privRendered, err := RenderKBGetTool(e, kb.KindProject, "proj-pub-child", "all", "", "", nil, 0, 0, 0, false, nil, time.UTC, i18n.En, nil, nil, nil)
+	if err != nil || !strings.Contains(privRendered, "proj-sens-parent") || !strings.Contains(privRendered, "proj-sens-grandchild") {
+		t.Fatalf("private RenderKBGetTool missing expected tree: err=%v out=%s", err, privRendered)
+	}
+
+	// 4. N1-3: GET /api/v1/kb/chats/chat-pub/context omits sensitive projects for plain-ext, keeps them for owner-ext.
+	ctxPlain := doHTTP("plain-ext", http.MethodGet, "/api/v1/kb/chats/chat-pub/context", "")
+	if ctxPlain.Code != http.StatusOK {
+		t.Fatalf("plain-ext GET chat context = %d %s", ctxPlain.Code, ctxPlain.Body.String())
+	}
+	if strings.Contains(ctxPlain.Body.String(), "proj-sens-parent") || strings.Contains(ctxPlain.Body.String(), "SensitiveHealthParentSummary") {
+		t.Fatalf("plain-ext GET chat context leaked sensitive project: %s", ctxPlain.Body.String())
+	}
+	if !strings.Contains(ctxPlain.Body.String(), "PublicChildSummary") {
+		t.Fatalf("plain-ext GET chat context missing public project: %s", ctxPlain.Body.String())
+	}
+	ctxOwner := doHTTP("owner-ext", http.MethodGet, "/api/v1/kb/chats/chat-pub/context", "")
+	if ctxOwner.Code != http.StatusOK || !strings.Contains(ctxOwner.Body.String(), "SensitiveHealthParentSummary") || !strings.Contains(ctxOwner.Body.String(), "PublicChildSummary") {
+		t.Fatalf("owner-ext GET chat context missing expected projects: %d %s", ctxOwner.Code, ctxOwner.Body.String())
 	}
 }

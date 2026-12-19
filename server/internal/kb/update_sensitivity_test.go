@@ -1,10 +1,13 @@
 package kb
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 func TestApplyUserPreservesSensitiveCategories(t *testing.T) {
@@ -286,5 +289,101 @@ func TestCanonicalItemMergeAndTopicMergeProposalSensitivity(t *testing.T) {
 	}
 	if len(res.Ops) != 1 || res.Ops[0].Outcome != "proposed" || !strings.Contains(res.Ops[0].Detail, "sensitive categories") {
 		t.Fatalf("ProposeTopicMerge ops = %+v, want sensitive categories flag in Detail", res.Ops)
+	}
+}
+
+func TestFilterProjectTreeAndFilterDetail(t *testing.T) {
+	hiddenSet := map[string]bool{
+		KindProject + "/proj-sens-parent": true,
+		KindProject + "/proj-sens-child":  true,
+		KindPerson + "/person-rel":        true,
+		KindChat + "/chat-emo":            true,
+		KindDoc + "/doc-health":           true,
+	}
+	hidden := func(kind, id string) bool { return hiddenSet[kind+"/"+id] }
+
+	// 1. Sensitive direct parent under top level -> cleared Parent, empty Ancestors, Depth=1, hidden child dropped.
+	pSens := ProjectRef{ID: "proj-sens-parent", Name: "Sensitive Health Parent"}
+	t1 := FilterProjectTree(ProjectTree{
+		Parent:    &pSens,
+		Ancestors: []ProjectRef{pSens},
+		Children:  []ProjectRef{{ID: "proj-sens-child", Name: "Secret Child"}, {ID: "proj-pub-child", Name: "Public Child"}},
+		Depth:     2,
+	}, hidden)
+	if t1.Parent != nil || len(t1.Ancestors) != 0 || t1.Depth != 1 || len(t1.Children) != 1 || t1.Children[0].ID != "proj-pub-child" {
+		t.Fatalf("FilterProjectTree(direct sensitive parent) = %+v", t1)
+	}
+
+	// 2. Three-level tree (public grandparent -> sensitive parent -> child) -> Parent recomputed to grandparent, Depth=2.
+	gp := ProjectRef{ID: "proj-gp", Name: "Public Grandparent"}
+	t2 := FilterProjectTree(ProjectTree{
+		Parent:    &pSens,
+		Ancestors: []ProjectRef{gp, pSens},
+		Children:  []ProjectRef{},
+		Depth:     3,
+	}, hidden)
+	if t2.Parent == nil || t2.Parent.ID != "proj-gp" || len(t2.Ancestors) != 1 || t2.Depth != 2 {
+		t.Fatalf("FilterProjectTree(3-level) = %+v", t2)
+	}
+
+	// 3. FilterTreeUndo clears hidden parent and drops undo when nothing else remains.
+	sensParent := "proj-sens-parent"
+	if got := FilterTreeUndo(&UserUpdate{Parent: &sensParent}, hidden); got != nil {
+		t.Fatalf("FilterTreeUndo(only hidden parent) = %+v, want nil", got)
+	}
+	ms := []Milestone{}
+	if got := FilterTreeUndo(&UserUpdate{Parent: &sensParent, Milestones: &ms}, hidden); got == nil || got.Parent != nil || got.Milestones == nil {
+		t.Fatalf("FilterTreeUndo(hidden parent + milestones) = %+v", got)
+	}
+
+	// 4. FilterDetail cleans Links, Removed, Sources, and Meta JSON fields.
+	rawMeta, _ := json.Marshal(map[string]any{
+		"slug":        "proj-pub",
+		"parent":      "proj-sens-parent",
+		"merged_into": "proj-sens-parent",
+		"where":       "chat-emo",
+		"projects":    []string{"proj-gp", "proj-sens-parent"},
+		"people":      []string{"person-pub", "person-rel"},
+		"chats":       []string{"chat-pub", "chat-emo"},
+		"items":       []string{"docs/doc-pub", "docs/doc-health"},
+		"excluded": map[string]any{
+			"people": []string{"person-rel"},
+			"chats":  []string{"chat-pub", "chat-emo"},
+		},
+	})
+	d := &Detail{
+		Kind: KindProject,
+		ID:   "proj-pub",
+		Meta: rawMeta,
+		Links: []Entry{
+			{Kind: KindPerson, ID: "person-pub"},
+			{Kind: KindPerson, ID: "person-rel"},
+		},
+		Removed: []Entry{
+			{Kind: KindChat, ID: "chat-emo"},
+		},
+		Sources: []kbwire.ProjectSource{
+			{ID: "url:public", URL: "https://example.com/public"},
+			{ID: "gh:secret", URL: "https://example.com/secret-pr", Refs: []string{"chats/chat-emo"}},
+			{ID: "gh:mixed", URL: "https://example.com/mixed", Refs: []string{"chats/chat-emo", "docs/doc-pub"}},
+		},
+	}
+	FilterDetail(d, hidden)
+	if len(d.Links) != 1 || d.Links[0].ID != "person-pub" || len(d.Removed) != 0 {
+		t.Fatalf("FilterDetail Links/Removed = %+v / %+v", d.Links, d.Removed)
+	}
+	if len(d.Sources) != 2 || d.Sources[0].ID != "url:public" || d.Sources[1].ID != "gh:mixed" || !slices.Equal(d.Sources[1].Refs, []string{"docs/doc-pub"}) {
+		t.Fatalf("FilterDetail Sources = %+v", d.Sources)
+	}
+	metaStr := string(d.Meta)
+	for _, secret := range []string{"proj-sens-parent", "person-rel", "chat-emo", "doc-health", "merged_into", "where"} {
+		if strings.Contains(metaStr, secret) {
+			t.Fatalf("FilterDetail Meta leaked %q: %s", secret, metaStr)
+		}
+	}
+	for _, visible := range []string{"proj-gp", "person-pub", "chat-pub", "docs/doc-pub"} {
+		if !strings.Contains(metaStr, visible) {
+			t.Fatalf("FilterDetail Meta dropped visible %q: %s", visible, metaStr)
+		}
 	}
 }

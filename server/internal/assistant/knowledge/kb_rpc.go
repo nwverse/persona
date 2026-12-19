@@ -220,9 +220,8 @@ func (c *Component) kbListRPC(ctx context.Context, list assistantwire.KBListPara
 	}
 	all := e.ListByBodyState(list.Kind.String(), "", list.IncludeUntitled, list.BodyState)
 	items := kb.Tagged(all, list.Tag)
-	grant := c.kbRPCReaderGrant(ctx)
-	all = slices.DeleteFunc(slices.Clone(all), func(en kb.Entry) bool { return kbDocHiddenForGrant(grant, en.Sensitive, en.Category) })
-	items = slices.DeleteFunc(slices.Clone(items), func(en kb.Entry) bool { return kbDocHiddenForGrant(grant, en.Sensitive, en.Category) })
+	hidden := hideForGrant(e, c.kbRPCReaderGrant(ctx))
+	all, items = kb.FilterEntries(all, hidden), kb.FilterEntries(items, hidden)
 	if list.Since != "" {
 		items = slices.DeleteFunc(slices.Clone(items), func(en kb.Entry) bool { return en.Updated.Before(since) })
 	}
@@ -322,19 +321,10 @@ func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRece
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	var grant DocGrant
-	grantLoaded := false
+	hidden := hideForGrant(e, s.kbRPCReaderGrant(ctx))
 	items := []kb.Entry{}
 	for _, k := range slices.Compact(slices.Sorted(slices.Values(recent.Kinds))) {
-		for _, en := range e.List(k, "") {
-			if DocSensitive(en.Sensitive, en.Category) {
-				if !grantLoaded {
-					grant, grantLoaded = s.kbRPCReaderGrant(ctx), true
-				}
-				if kbDocHiddenForGrant(grant, en.Sensitive, en.Category) {
-					continue
-				}
-			}
+		for _, en := range kb.FilterEntries(e.List(k, ""), hidden) {
 			ts := entryTime(en, recent.ByModified)
 			if !ts.Before(since) && (until.IsZero() || ts.Before(until)) {
 				items = append(items, en)

@@ -1,6 +1,7 @@
 package kb
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -216,4 +217,255 @@ func (e *Engine) EntitySensitivityFromRel(rel string) (sensitive bool, category 
 		return false, "", false
 	}
 	return e.EntitySensitivity(kind, id)
+}
+
+// FilterProjectTree removes hidden projects from Ancestors, Children, and Parent, then recomputes Parent and Depth
+// from the remaining visible ancestors so hidden parent or child projects never leak through tree views.
+func FilterProjectTree(t ProjectTree, hidden func(kind, id string) bool) ProjectTree {
+	if hidden == nil {
+		return t
+	}
+	hideRef := func(ref ProjectRef) bool { return hidden(KindProject, ref.ID) }
+	t.Ancestors = slices.DeleteFunc(slices.Clone(t.Ancestors), hideRef)
+	if t.Ancestors == nil {
+		t.Ancestors = []ProjectRef{}
+	}
+	t.Children = slices.DeleteFunc(slices.Clone(t.Children), hideRef)
+	if t.Children == nil {
+		t.Children = []ProjectRef{}
+	}
+	if n := len(t.Ancestors); n > 0 {
+		parent := t.Ancestors[n-1]
+		t.Parent = &parent
+	} else if t.Parent == nil || hideRef(*t.Parent) {
+		t.Parent = nil
+	}
+	t.Depth = 1 + len(t.Ancestors)
+	return t
+}
+
+// FilterTreeUndo clears a hidden parent from a tree-edit undo payload, returning nil when nothing visible remains.
+func FilterTreeUndo(undo *UserUpdate, hidden func(kind, id string) bool) *UserUpdate {
+	if undo == nil || hidden == nil {
+		return undo
+	}
+	if undo.Parent != nil && *undo.Parent != "" && hidden(KindProject, *undo.Parent) {
+		undo.Parent = nil
+	}
+	if undo.Parent == nil && undo.Milestones == nil {
+		return nil
+	}
+	return undo
+}
+
+// FilterEntries returns entries with any entry hidden by hidden removed (or entries unchanged when hidden is nil),
+// scrubbing hidden sources and freshness evidence from each remaining entry.
+func FilterEntries(entries []Entry, hidden func(kind, id string) bool) []Entry {
+	if hidden == nil || len(entries) == 0 {
+		return entries
+	}
+	out := make([]Entry, 0, len(entries))
+	for _, en := range entries {
+		if hidden(en.Kind, en.ID) {
+			continue
+		}
+		en.Sources = filterDetailSources(en.Sources, hidden)
+		en.Freshness = filterFreshness(en.Freshness, hidden)
+		out = append(out, en)
+	}
+	return out
+}
+
+// VisibleParent returns parent unchanged unless hidden reports kind/parent is hidden.
+func VisibleParent(parent, kind string, hidden func(kind, id string) bool) string {
+	if hidden != nil && parent != "" && hidden(kind, parent) {
+		return ""
+	}
+	return parent
+}
+
+// FilterDetail strips hidden entities from a Detail's Links, Removed, Sources, Freshness evidence, and raw Meta JSON
+// fields so RPC, HTTP, and outward-rendered entity views do not leak hidden linked or excluded entities.
+func FilterDetail(d *Detail, hidden func(kind, id string) bool) {
+	if d == nil || hidden == nil {
+		return
+	}
+	hideEntry := func(en Entry) bool { return hidden(en.Kind, en.ID) }
+	d.Links = slices.DeleteFunc(d.Links, hideEntry)
+	d.Removed = slices.DeleteFunc(d.Removed, hideEntry)
+	d.Sources = filterDetailSources(d.Sources, hidden)
+	d.Freshness = filterFreshness(d.Freshness, hidden)
+	d.Meta = filterDetailMeta(d.Kind, d.Meta, hidden)
+}
+
+func filterEvidenceRefs(refs []kbwire.ProjectEvidenceRef, hidden func(kind, id string) bool) []kbwire.ProjectEvidenceRef {
+	if len(refs) == 0 {
+		return refs
+	}
+	out := make([]kbwire.ProjectEvidenceRef, 0, len(refs))
+	for _, r := range refs {
+		if k, id, ok := strings.Cut(r.Ref, "/"); ok && hidden(k, id) {
+			continue
+		}
+		if k, id, ok := strings.Cut(r.SourceID, "/"); ok && hidden(k, id) {
+			continue
+		}
+		out = append(out, r)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func filterFreshness(f *kbwire.ProjectFreshness, hidden func(kind, id string) bool) *kbwire.ProjectFreshness {
+	if f == nil || hidden == nil {
+		return f
+	}
+	cp := *f
+	cp.Evidence = filterEvidenceRefs(f.Evidence, hidden)
+	if len(f.Fields) > 0 {
+		cp.Fields = make(map[string]kbwire.ProjectFieldFreshness, len(f.Fields))
+		for k, v := range f.Fields {
+			if v.Cutoff != nil {
+				c := *v.Cutoff
+				c.Sources = filterEvidenceRefs(v.Cutoff.Sources, hidden)
+				v.Cutoff = &c
+			}
+			cp.Fields[k] = v
+		}
+	}
+	return &cp
+}
+
+func filterDetailSources(sources []kbwire.ProjectSource, hidden func(kind, id string) bool) []kbwire.ProjectSource {
+	if len(sources) == 0 {
+		return sources
+	}
+	out := make([]kbwire.ProjectSource, 0, len(sources))
+	for _, src := range sources {
+		if len(src.Refs) > 0 {
+			kept := make([]string, 0, len(src.Refs))
+			for _, ref := range src.Refs {
+				if k, id, ok := strings.Cut(ref, "/"); ok && hidden(k, id) {
+					continue
+				}
+				kept = append(kept, ref)
+			}
+			if len(kept) == 0 {
+				continue
+			}
+			src.Refs = kept
+			out = append(out, src)
+			continue
+		}
+		if k, id, ok := strings.Cut(src.ID, "/"); ok && hidden(k, id) {
+			continue
+		}
+		out = append(out, src)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func filterDetailMeta(entityKind string, raw json.RawMessage, hidden func(kind, id string) bool) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil || len(obj) == 0 {
+		return raw
+	}
+	changed := false
+	for _, field := range []struct{ key, kind string }{
+		{"projects", KindProject},
+		{"chats", KindChat},
+		{"people", KindPerson},
+	} {
+		if filterMetaStringList(obj, field.key, func(id string) bool { return hidden(field.kind, id) }) {
+			changed = true
+		}
+	}
+	if filterMetaRefList(obj, "items", hidden) {
+		changed = true
+	}
+	if where, ok := obj["where"].(string); ok && where != "" && hidden(KindChat, where) {
+		delete(obj, "where")
+		changed = true
+	}
+	parentKind := KindProject
+	if entityKind == KindTopic {
+		parentKind = KindTopic
+	}
+	if parent, ok := obj["parent"].(string); ok && parent != "" && hidden(parentKind, parent) {
+		delete(obj, "parent")
+		changed = true
+	}
+	if mergedInto, ok := obj["merged_into"].(string); ok && mergedInto != "" && hidden(KindProject, mergedInto) {
+		delete(obj, "merged_into")
+		changed = true
+	}
+	if excl, ok := obj["excluded"].(map[string]any); ok {
+		exclChanged := false
+		for _, field := range []struct{ key, kind string }{
+			{"projects", KindProject},
+			{"chats", KindChat},
+			{"people", KindPerson},
+		} {
+			if filterMetaStringList(excl, field.key, func(id string) bool { return hidden(field.kind, id) }) {
+				exclChanged = true
+			}
+		}
+		if filterMetaRefList(excl, "items", hidden) {
+			exclChanged = true
+		}
+		if exclChanged {
+			if len(excl) == 0 {
+				delete(obj, "excluded")
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return b
+}
+
+func filterMetaStringList(m map[string]any, key string, hide func(id string) bool) bool {
+	vals, ok := m[key].([]any)
+	if !ok {
+		return false
+	}
+	kept := make([]any, 0, len(vals))
+	changed := false
+	for _, v := range vals {
+		if s, ok := v.(string); ok && hide(s) {
+			changed = true
+			continue
+		}
+		kept = append(kept, v)
+	}
+	if !changed {
+		return false
+	}
+	if len(kept) == 0 {
+		delete(m, key)
+	} else {
+		m[key] = kept
+	}
+	return true
+}
+
+func filterMetaRefList(m map[string]any, key string, hidden func(kind, id string) bool) bool {
+	return filterMetaStringList(m, key, func(ref string) bool {
+		k, id, ok := strings.Cut(ref, "/")
+		return ok && hidden(k, id)
+	})
 }

@@ -41,11 +41,19 @@ func (s *Component) routes() {
 		}
 		return e
 	}
-	extGrant := func(r *http.Request) (DocGrant, bool) {
+	extHide := func(r *http.Request, e *kb.Engine) func(string, string) bool {
 		if r.Header.Get(assistantwire.RoleHeader) != roleExtension {
-			return nil, false
+			return nil
 		}
-		return s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), true
+		return hideForGrant(e, s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)))
+	}
+	denyHidden := func(w http.ResponseWriter, r *http.Request, e *kb.Engine, kind, id string) (func(string, string) bool, bool) {
+		hidden := extHide(r, e)
+		if hidden != nil && hidden(kind, id) {
+			apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
+			return nil, true
+		}
+		return hidden, false
 	}
 	s.host.RecordingRoutes(engine)
 	s.kbSelectionRoutes()
@@ -72,22 +80,20 @@ func (s *Component) routes() {
 		// filtered to nothing.
 		all := e.List(kind, "")
 		list := kb.Tagged(all, r.URL.Query().Get("tag"))
-		if grant, isExt := extGrant(r); isExt {
-			all = slices.DeleteFunc(slices.Clone(all), func(en kb.Entry) bool { return kbDocHiddenForGrant(grant, en.Sensitive, en.Category) })
-			list = slices.DeleteFunc(slices.Clone(list), func(en kb.Entry) bool { return kbDocHiddenForGrant(grant, en.Sensitive, en.Category) })
-		}
+		hidden := extHide(r, e)
+		all, list = kb.FilterEntries(all, hidden), kb.FilterEntries(list, hidden)
 		if list == nil {
 			list = []kb.Entry{}
 		}
 		if kind == kb.KindProject { // each with the parent it shows under and its milestones (#12927)
-			apierr.WriteJSON(w, map[string]any{"items": projectItems(e, list), "tags": kb.KindTags(all, 30)})
+			apierr.WriteJSON(w, map[string]any{"items": projectItems(e, list, hidden), "tags": kb.KindTags(all, 30)})
 			return
 		}
 		if kind == kb.KindTopic { // each with the topic it sits under (the topic tree, Labs)
 			if r.URL.Query().Get("groups") == "1" { // a client drawing the tree: the groups above the listed topics too
-				list = append(slices.Clone(list), e.TopicGroups(list)...)
+				list = append(slices.Clone(list), kb.FilterEntries(e.TopicGroups(list), hidden)...)
 			}
-			apierr.WriteJSON(w, map[string]any{"items": topicItems(e, list), "tags": kb.KindTags(all, 30)})
+			apierr.WriteJSON(w, map[string]any{"items": topicItems(e, list, hidden), "tags": kb.KindTags(all, 30)})
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"items": list, "tags": kb.KindTags(all, 30)})
@@ -110,9 +116,8 @@ func (s *Component) routes() {
 		if e == nil {
 			return
 		}
-		grant, isExt := extGrant(r)
-		if isExt && kbEntityHiddenForGrant(e, grant, r.PathValue("kind"), r.PathValue("id")) {
-			apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
+		hidden, denied := denyHidden(w, r, e, r.PathValue("kind"), r.PathValue("id"))
+		if denied {
 			return
 		}
 		d, err := e.Get(r.PathValue("kind"), r.PathValue("id"), 20000)
@@ -123,9 +128,7 @@ func (s *Component) routes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if isExt {
-			filterDetailForGrant(e, grant, d)
-		}
+		kb.FilterDetail(d, hidden)
 		out := map[string]any{"detail": d}
 		if d.Kind == kb.KindRecording {
 			out["supports_expected_pinned"] = true
@@ -141,11 +144,7 @@ func (s *Component) routes() {
 		// A project's place in the project tree: parent, the way down to it, children, milestones (#12927).
 		if d.Kind == kb.KindProject {
 			if t, ok := e.ProjectTreeOf(d.ID); ok {
-				if isExt {
-					hideRef := func(ref kb.ProjectRef) bool { return kbEntityHiddenForGrant(e, grant, kb.KindProject, ref.ID) }
-					t.Ancestors, t.Children = slices.DeleteFunc(t.Ancestors, hideRef), slices.DeleteFunc(t.Children, hideRef)
-				}
-				out["tree"] = t
+				out["tree"] = kb.FilterProjectTree(t, hidden)
 			}
 		}
 		// A project's Agents: the live sessions working in its code directories.
@@ -186,8 +185,8 @@ func (s *Component) routes() {
 		if e == nil {
 			return
 		}
-		if grant, isExt := extGrant(r); isExt && kbEntityHiddenForGrant(e, grant, kb.KindChat, r.PathValue("id")) {
-			apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
+		hidden, denied := denyHidden(w, r, e, kb.KindChat, r.PathValue("id"))
+		if denied {
 			return
 		}
 		c, ok := e.Store.Chat(r.PathValue("id"))
@@ -195,7 +194,7 @@ func (s *Component) routes() {
 			apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
 			return
 		}
-		kc := kbContext(e, c)
+		kc := kbContext(e, c, hidden)
 		projects := []map[string]string{}
 		for _, p := range kc.Projects {
 			projects = append(projects, map[string]string{"name": p.Name, "summary": p.Summary})
@@ -208,8 +207,7 @@ func (s *Component) routes() {
 		if e == nil {
 			return
 		}
-		if grant, isExt := extGrant(r); isExt && kbEntityHiddenForGrant(e, grant, kb.KindChat, r.PathValue("id")) {
-			apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
+		if _, denied := denyHidden(w, r, e, kb.KindChat, r.PathValue("id")); denied {
 			return
 		}
 		msgs, prev, next, err := e.Day(r.PathValue("id"), r.PathValue("day"))
@@ -224,8 +222,8 @@ func (s *Component) routes() {
 		if e == nil {
 			return
 		}
-		if grant, isExt := extGrant(r); isExt && kbEntityHiddenForGrant(e, grant, r.PathValue("kind"), r.PathValue("id")) {
-			apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
+		hidden, denied := denyHidden(w, r, e, r.PathValue("kind"), r.PathValue("id"))
+		if denied {
 			return
 		}
 		var u kb.UserUpdate
@@ -298,12 +296,12 @@ func (s *Component) routes() {
 		if len(ignored) > 0 {
 			out["ignored"] = ignored
 		}
-		if undo != nil { // what puts the parent or milestones back (the app's Undo)
+		if undo = kb.FilterTreeUndo(undo, hidden); undo != nil { // what puts the parent or milestones back (the app's Undo)
 			out["undo"] = undo
 		}
 		if r.PathValue("kind") == kb.KindProject && (u.Parent != nil || u.Milestones != nil || u.Milestone != nil) {
 			if t, ok := e.ProjectTreeOf(id); ok {
-				out["tree"] = t
+				out["tree"] = kb.FilterProjectTree(t, hidden)
 			}
 		}
 		apierr.WriteJSON(w, out)
@@ -471,12 +469,11 @@ func (s *Component) routes() {
 			return
 		}
 		// results=1: entries ranked, a few lines each (the app since 2026-10-31); otherwise the lines as found.
-		searchGrant, isExt := extGrant(r)
-		if !isExt && strings.TrimSpace(r.Header.Get(assistantwire.ExtensionHeader)) != "" {
-			searchGrant, isExt = s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), true
-		}
+		isExt := r.Header.Get(assistantwire.RoleHeader) == roleExtension || strings.TrimSpace(r.Header.Get(assistantwire.ExtensionHeader)) != ""
+		var searchGrant DocGrant
 		var skipPath func(rel string) bool
 		if isExt {
+			searchGrant = s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader))
 			skipPath = DocSkipPath(e, func(sensitive bool, category string) bool {
 				return kbDocHiddenForGrant(searchGrant, sensitive, category)
 			})
@@ -570,20 +567,20 @@ type kbTopicItem struct {
 	Parent string `json:"parent,omitempty"`
 }
 
-func topicItems(e *kb.Engine, list []kb.Entry) []kbTopicItem {
+func topicItems(e *kb.Engine, list []kb.Entry, hidden func(string, string) bool) []kbTopicItem {
 	parents := e.TopicParentIndex()
 	out := make([]kbTopicItem, 0, len(list))
 	for _, x := range list {
-		out = append(out, kbTopicItem{Entry: x, Parent: parents[x.ID]})
+		out = append(out, kbTopicItem{Entry: x, Parent: kb.VisibleParent(parents[x.ID], kb.KindTopic, hidden)})
 	}
 	return out
 }
 
-func projectItems(e *kb.Engine, list []kb.Entry) []kbProjectItem {
+func projectItems(e *kb.Engine, list []kb.Entry, hidden func(string, string) bool) []kbProjectItem {
 	parents, milestones := e.ProjectTreeIndex()
 	out := make([]kbProjectItem, 0, len(list))
 	for _, x := range list {
-		out = append(out, kbProjectItem{Entry: x, Parent: parents[x.ID], Milestones: milestones[x.ID]})
+		out = append(out, kbProjectItem{Entry: x, Parent: kb.VisibleParent(parents[x.ID], kb.KindProject, hidden), Milestones: milestones[x.ID]})
 	}
 	return out
 }
