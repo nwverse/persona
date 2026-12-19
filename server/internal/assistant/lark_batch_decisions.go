@@ -12,11 +12,13 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Feishu / Lark grouped batch decision cards: surfaces pending decisions grouped by shared cause
@@ -256,31 +258,7 @@ func (s *Service) collectLarkDecisionGroups(ctx context.Context) (batchable []ba
 }
 
 func clipCallbackLabel(label string, maxBytes int) string {
-	s := strings.TrimSpace(oneLine(label))
-	if s == "" || maxBytes <= 0 {
-		return ""
-	}
-	if len(s) <= maxBytes {
-		return s
-	}
-	const ellipsis = "…"
-	budget := maxBytes - len(ellipsis)
-	if budget <= 0 {
-		return ""
-	}
-	end := 0
-	for i, r := range s {
-		next := i + utf8.RuneLen(r)
-		if next > budget {
-			break
-		}
-		end = next
-	}
-	trimmed := strings.TrimSpace(s[:end])
-	if trimmed == "" {
-		return ""
-	}
-	return trimmed + ellipsis
+	return textfmt.ClipCallbackLabel(label, maxBytes)
 }
 
 // selectBatchButtonItems chooses the largest prefix of eligible items such that the ENTIRE
@@ -755,26 +733,7 @@ func trimCollapsibleSectionSafe(section string, fits func(string) bool) string {
 	return ""
 }
 
-func sanitizeTruncatedMarkdown(s string) string {
-	if openIdx := strings.LastIndex(s, "<text_tag"); openIdx >= 0 {
-		if !strings.Contains(s[openIdx:], "</text_tag>") {
-			s = strings.TrimRight(s[:openIdx], " ·—-\t")
-		}
-	}
-	if lt := strings.LastIndex(s, "<"); lt >= 0 && strings.LastIndex(s, ">") < lt {
-		s = strings.TrimRight(s[:lt], " ·—-\t")
-	}
-	if lb := strings.LastIndex(s, "["); lb >= 0 {
-		tail := s[lb:]
-		rb := strings.Index(tail, "]")
-		if rb < 0 {
-			s = strings.TrimRight(s[:lb], " ·—-\t")
-		} else if rest := tail[rb+1:]; strings.HasPrefix(rest, "(") && !strings.Contains(rest, ")") {
-			s = strings.TrimRight(s[:lb], " ·—-\t")
-		}
-	}
-	return closeOpenMarkdown(strings.TrimSpace(s))
-}
+func sanitizeTruncatedMarkdown(s string) string { return decisionformat.SanitizeTruncatedMarkdown(s) }
 
 // parseLarkBatchDecisionAction extracts and validates a Feishu "batch_decide" callback payload.
 // Unlike the HTTP batch endpoint, Feishu batch-confirm callbacks strictly enforce:

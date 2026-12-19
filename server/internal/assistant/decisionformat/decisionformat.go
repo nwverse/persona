@@ -1044,3 +1044,27 @@ func MatchOption(text string, labels []string, allowLetters bool) int {
 	}
 	return chosen
 }
+
+// SanitizeTruncatedMarkdown repairs a label/line cut mid-markup: drop an unterminated text tag,
+// a trailing unmatched "<" or "[" link start, then close any open markdown. It is shared by the
+// Feishu batch decision renderer and its tests.
+func SanitizeTruncatedMarkdown(s string) string {
+	if openIdx := strings.LastIndex(s, "<text_tag"); openIdx >= 0 {
+		if !strings.Contains(s[openIdx:], "</text_tag>") {
+			s = strings.TrimRight(s[:openIdx], " ·—-\t")
+		}
+	}
+	if lt := strings.LastIndex(s, "<"); lt >= 0 && strings.LastIndex(s, ">") < lt {
+		s = strings.TrimRight(s[:lt], " ·—-\t")
+	}
+	if lb := strings.LastIndex(s, "["); lb >= 0 {
+		tail := s[lb:]
+		rb := strings.Index(tail, "]")
+		if rb < 0 {
+			s = strings.TrimRight(s[:lb], " ·—-\t")
+		} else if rest := tail[rb+1:]; strings.HasPrefix(rest, "(") && !strings.Contains(rest, ")") {
+			s = strings.TrimRight(s[:lb], " ·—-\t")
+		}
+	}
+	return CloseOpenMarkdown(strings.TrimSpace(s))
+}
