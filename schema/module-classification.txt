@@ -301,9 +301,9 @@ go server/internal/assistant/dispatchcap core
 go server/internal/assistant/dispatchguard core
 go server/internal/assistant/dispatchlimit core
 go server/internal/assistant/dispatchmatch core
-go server/internal/assistant/dispatchwait core
-go server/internal/assistant/dispatchwaitpg core
-go server/internal/assistant/dispatchwaitwire core
+go server/internal/assistant/dispatch/dispatchwait core
+go server/internal/assistant/dispatch/dispatchwaitpg core
+go server/internal/assistant/dispatch/dispatchwaitwire core
 go server/internal/assistant/dispatchworkspace core
 go server/internal/assistant/dispatchworkspace/dispatchworkspaceadapt core
 go server/internal/assistant/donealert core

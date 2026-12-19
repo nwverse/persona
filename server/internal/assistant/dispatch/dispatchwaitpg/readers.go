@@ -7,8 +7,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/nwverse/persona/server/internal/assistant/dispatchwait"
-	"github.com/nwverse/persona/server/internal/assistant/dispatchwaitwire"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwait"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwaitwire"
 )
 
 // BackgroundTaskReader is the trusted reader for kind=background_task. The condition reference is

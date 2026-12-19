@@ -121,9 +121,6 @@ internal/assistant/dispatchcap legacy
 internal/assistant/dispatchguard legacy
 internal/assistant/dispatchlimit legacy
 internal/assistant/dispatchmatch legacy
-internal/assistant/dispatchwait core-capability PR-33476 deterministic condition-wait state machine for assistant dispatch
-internal/assistant/dispatchwaitpg core-capability PR-33476 durable condition-wait storage and wake delivery
-internal/assistant/dispatchwaitwire core-capability PR-33476 typed condition-wait contract shared by the state machine and host
 internal/assistant/dispatchworkspace legacy
 internal/assistant/donealert legacy
 internal/assistant/duphints legacy

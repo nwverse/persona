@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/dispatchwait"
-	"github.com/nwverse/persona/server/internal/assistant/dispatchwaitwire"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwait"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwaitwire"
 )
 
 // rootWakeSenderSample mirrors the root Service adapter the hub assembly writes: it receives the

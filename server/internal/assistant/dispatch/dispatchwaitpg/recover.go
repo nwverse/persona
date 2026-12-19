@@ -3,7 +3,7 @@ package dispatchwaitpg
 import (
 	"context"
 
-	"github.com/nwverse/persona/server/internal/assistant/dispatchwait"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwait"
 )
 
 // RecoverAndRelay runs one restart/sweep recovery pass over the durable store and then relays all

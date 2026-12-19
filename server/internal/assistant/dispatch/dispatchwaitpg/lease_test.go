@@ -8,8 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/nwverse/persona/server/internal/assistant/dispatchwait"
-	"github.com/nwverse/persona/server/internal/assistant/dispatchwaitwire"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwait"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwaitwire"
 )
 
 // seedHitOutbox inserts one committed hit + outbox row directly, bypassing the service, so relay
