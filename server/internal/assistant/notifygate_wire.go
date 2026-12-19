@@ -85,11 +85,6 @@ func (h notifyGateHost) Tracks(ctx context.Context) []notifygate.Track {
 // notifyGateDecision is the gate's verdict, under the name tools.go and fleet_tools.go read it.
 type notifyGateDecision = notifygate.Decision
 
-// classifyNotifyAlert is the gate's class for a notify_user call (notifygate.Component.Classify), as tools.go calls it.
-func (s *Service) classifyNotifyAlert(ctx context.Context, machine, session, rawLevel, ownerQuote, defaultSource string, now time.Time) notifyGateDecision {
-	return s.notifyGate().Classify(ctx, machine, session, rawLevel, ownerQuote, defaultSource, now)
-}
-
 // evaluatePhoneNotifyGate is the gate's verdict on a phone_notify call (notifygate.Component.EvaluatePhoneNotify), as
 // fleet_tools.go calls it.
 func (s *Service) evaluatePhoneNotifyGate(ctx context.Context, machine, session, space, rawLevel, ownerQuote string, now time.Time) (allow bool, heldReason string, decision notifyGateDecision) {

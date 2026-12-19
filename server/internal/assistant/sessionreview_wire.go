@@ -55,11 +55,6 @@ func (s *Service) sessionReviewTick(ctx context.Context, now time.Time) {
 	s.sessionReviewComp().Tick(ctx, now)
 }
 
-// sessionReviewTurnEnded finishes the review whose reviewer sid on machine ended its turn (service.go).
-func (s *Service) sessionReviewTurnEnded(ctx context.Context, machine, sid string) {
-	s.sessionReviewComp().TurnEnded(ctx, machine, sid)
-}
-
 // sessionReviewPossible says whether card id may be a review's (fleet_events.go).
 func (s *Service) sessionReviewPossible(id string) bool { return s.sessionReviewComp().Possible(id) }
 

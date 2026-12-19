@@ -1022,7 +1022,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		ctx = pctx
 		// Settled however this returns: a send refused before it left was not taken (direction_notes.go).
 		defer func() { s.notesSendOutcome(ctx, carry, taken) }()
-		if err := s.putSupervisionInstructions(pctx, device, id, p); err != nil {
+		if err := s.supervisionPolicyOf().PutInstructions(pctx, device, id, p); err != nil {
 			return beforeNodeWrite(method, err)
 		}
 		if method == DeviceAssistantSend || sessionSend || method == assistantwire.DeviceAssistantResumeTurn {
@@ -1127,7 +1127,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		if role != "" {
 			p["idle_compaction"] = s.idleCompactionPolicy(ctx)
 			if id != "" {
-				s.noteMainAutoCompactInput(device, id)
+				s.autoCompact().NoteInput(device, id)
 			}
 		}
 	}
@@ -1690,7 +1690,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	}
 	s.clearSpawnedDone(r.MachineID, r.SessionID)
 	s.availability().AvailOwnerSpoke(r, time.Now()) // before anything else: what the conversation is doing as the message comes (availability/availability.go)
-	s.noteMainAutoCompactInput(r.MachineID, r.SessionID)
+	s.autoCompact().NoteInput(r.MachineID, r.SessionID)
 	if exitText(text) {
 		s.retireTodoWork(false, [2]string{r.MachineID, r.SessionID}) // /exit or /quit starts no turn that could cancel the wake
 	}
@@ -1707,7 +1707,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.progressMade(r.MachineID, r.SessionID, time.Now()) // told something: a new stretch (supervise_progress.go)
 	// A meeting's turn under way is the user's from here on (meeting_turns.go).
 	s.meetingTurnUserSpoke(r.MachineID, r.SessionID)
-	s.clearAutonomyExternalTurn(r.MachineID, r.SessionID)
+	s.autonomyEngine().ClearExternalDataTurn(s.canonical(r.MachineID), r.SessionID)
 	s.clearAutopullQuietTurn(r.MachineID, r.SessionID)
 	s.clearAutopullReplenishTurn(r.MachineID, r.SessionID)
 	s.releasePushes(ctx, r.SessionID) // the new input may still be queued behind the supervision round
@@ -1753,7 +1753,7 @@ func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
 	if ctx.Value(approvalEndHandledKey{}) == nil {
 		s.approvalAnswerTurnEnded(r)
 	}
-	meeting := s.meetingTurnEnded(r.MachineID, r.SessionID)
+	meeting := s.meetingHooks().TurnEnded(r.MachineID, r.SessionID)
 	if !meeting && ctx.Value(supervisionEndKey{}) == nil {
 		end := s.remedyTurnEnded(ctx, r.SessionID)
 		ctx = context.WithValue(ctx, supervisionEndKey{}, end)
@@ -1764,7 +1764,7 @@ func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
 // turnEnded is TurnEnded; meeting: the turn was a meeting's batch's (meeting_turns.go), a side exchange that is
 // neither a task's progress nor triaged, mirrored or a reason to name the conversation.
 func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
-	s.clearAutonomyExternalTurn(r.MachineID, r.SessionID)
+	s.autonomyEngine().ClearExternalDataTurn(s.canonical(r.MachineID), r.SessionID)
 	s.stopTurnEnded(r.MachineID, r.SessionID, time.Now()) // the turn a Stop interrupted, if one did (silent_turns.go)
 	s.clearToolLoop([2]string{r.MachineID, r.SessionID}, loopTurnChanged)
 	go s.viewsComp().RegisterInlineTurn(context.WithoutCancel(ctx), r)
@@ -1779,7 +1779,7 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 		s.scheduleTaskTurnSettle(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		// A review's reviewer answered (supervise_autoreview.go, agents_session_review.go).
 		go s.autoReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
-		go s.sessionReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
+		go s.sessionReviewComp().TurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		go s.workTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)    // its triage (agents_work_turns.go)
 		go s.channelTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID) // a channel's answer, the sync mirror
 	}
@@ -1801,7 +1801,7 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 		s.afterSettle(context.WithoutCancel(ctx), s.limitFallbackTurnSettled, r.MachineID, r.SessionID)
 		// Main conversation idle automatic compaction (main_auto_compact.go).
 		s.noteMainAutoCompactTurnEnded(ctx, r.MachineID, r.SessionID)
-		s.scheduleMainAutoCompact(context.WithoutCancel(ctx), s.mainAutoCompactTurnSettled, r.MachineID, r.SessionID)
+		s.autoCompact().Schedule(context.WithoutCancel(ctx), s.mainAutoCompactTurnSettled, r.MachineID, r.SessionID)
 	}
 	if !meeting {
 		s.spawnPinAfterTurn(ctx, r.MachineID, r.SessionID)

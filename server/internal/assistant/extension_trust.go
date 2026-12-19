@@ -161,11 +161,6 @@ func (s *Service) extensionIsOwner(ctx context.Context, extension string) bool {
 	return s.infoAccess().ExtensionIsOwner(ctx, extension)
 }
 
-// extensionOwners are the extensions the user marked as their own, sorted (profile.go calls it).
-func (s *Service) extensionOwners(ctx context.Context) []string {
-	return s.infoAccess().ExtensionOwners(ctx)
-}
-
 // infoAccessHost is the extension trust's Host: the Service it forwards to, held in a field (platform_host.go says
 // why).
 type infoAccessHost struct{ s *Service }

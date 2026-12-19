@@ -102,7 +102,7 @@ func TestWindowsAttachmentsAreCopiedAndReplacedInAgentText(t *testing.T) {
 		t.Fatalf("named = %q, %v", named, err)
 	}
 	text := "See " + photoInText + ", then " + report + "."
-	mentioned := s.mentionedAttachments(ctx, "server", "conv1", text, named)
+	mentioned := s.attachments().Mentioned(ctx, "server", "conv1", text, named)
 	if !slices.Equal(mentioned, []string{photoInText, report}) {
 		t.Fatalf("mentioned = %q", mentioned)
 	}
@@ -264,7 +264,7 @@ func TestMentionedAttachments(t *testing.T) {
 	f.sessions["server"] = nil
 	f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "/tmp/a-20261109-120000.txt 还有 /code/app/main.go"})
 	text := "看图 /x/conv1/images/1.png，读 /tmp/a-20261109-120000.txt。别看 /x/conv2/images/1.png 和 /tmp/b-20261109-120000.txt，改 /code/app/main.go"
-	got := s.mentionedAttachments(context.Background(), "server", "conv1", text, []string{"/x/other.png"})
+	got := s.attachments().Mentioned(context.Background(), "server", "conv1", text, []string{"/x/other.png"})
 	if strings.Join(got, ",") != "/x/conv1/images/1.png,/tmp/a-20261109-120000.txt" {
 		t.Fatalf("%q", got)
 	}

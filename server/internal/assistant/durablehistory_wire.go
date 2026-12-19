@@ -48,17 +48,8 @@ type (
 	historyParams            = durablehistory.Params
 )
 
-func (s *Service) historyDB(ctx context.Context) conversationHistoryStore {
-	return s.durableHistory().DB(ctx)
-}
-func (s *Service) historyDirty(k searchKey) bool {
-	return s.durableHistory().Dirty(k.machine, k.session)
-}
 func (s *Service) historyDurableRead(ctx context.Context) (context.Context, context.CancelFunc) {
 	return s.durableHistory().DurableRead(ctx)
-}
-func (s *Service) historyMachineOffline(ctx context.Context, machine string) bool {
-	return s.durableHistory().MachineOffline(ctx, machine)
 }
 
 // Read only by files outside #19908's lane: kept so that the move changes none of them (historyWake alone has a dozen)
@@ -79,9 +70,6 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 		defer done()
 	}
 	return s.durableHistory().Answer(ctx, machine, method, raw)
-}
-func (s *Service) historyKnown(ctx context.Context, machine, sid string) bool {
-	return s.durableHistory().Known(ctx, machine, sid)
 }
 func (s *Service) historySharedRead(ctx context.Context, machine string, params map[string]any) (historyPage, error) {
 	return s.durableHistory().SharedRead(ctx, machine, params)
@@ -187,7 +175,7 @@ func (s *Service) historyLoop(ctx context.Context) {
 		s.logicalSweep(ctx)
 		s.convswitch().Wake()
 		s.machineFallbackSweep(ctx, time.Now())
-		if st := s.historyDB(ctx); st != nil {
+		if st := s.durableHistory().DB(ctx); st != nil {
 			s.historySweep(ctx, st)
 		} else if st, ok := s.store().(conversationHistoryStore); ok {
 			rows, _, err := s.logicalHistory().ReadLogicalIndex(false)

@@ -30,9 +30,6 @@ var resourceToolNames = sharedresources.ToolNames()
 func (s *Service) resourceDefinitions(ctx context.Context) ([]rq.Definition, error) {
 	return s.sharedResources().Definitions(ctx)
 }
-func (s *Service) resourceMirror(ctx context.Context, id string) rq.Snapshot {
-	return s.sharedResources().Mirror(ctx, id)
-}
 
 // resourceRoutes serves the shared resources' routes (service.go).
 func (s *Service) resourceRoutes() { s.sharedResources().Routes() }

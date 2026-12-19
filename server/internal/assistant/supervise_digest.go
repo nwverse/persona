@@ -1811,14 +1811,14 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		if g.Kind == sigReport {
 			text = "" // it said what it had to in the report
 		} else if g.Kind == sigReview || g.Kind == sigIdle || g.Kind == sigUnjudged || g.Kind == sigOutageRecovery {
-			if answer := s.lastTurnAnswer(ctx, last.MachineID, last.SessionID); answer != "" {
+			if answer := s.taskFiles().LastTurnAnswer(ctx, last.MachineID, last.SessionID); answer != "" {
 				text = answer
 				e.LastFromTurn = true
 			}
 		}
 		// The files it handed over, copied to this conversation's computer (task_files.go, #10511); the receipt path
 		// usually did it already, and a copy here only fills in after a restart.
-		s.deliverTaskFiles(ctx, t, last.MachineID, s.conversationMachine(ctx, s.taskReceiver(ctx, t), ""), text)
+		s.deliverTaskFiles(ctx, t, last.MachineID, s.conversationMachine(ctx, s.taskFiles().Receiver(ctx, taskFilesTask(t)), ""), text)
 		e.Files = taskFilePrompts(s.taskFilesNow(t.ID))
 		if c, arts, ok := closeout.Parse(text); ok {
 			e.Closeout = &prompts.SuperviseCloseout{Status: string(c.Status), Waiting: c.Waiting, Merged: c.Merged, Deployed: c.Deployed,

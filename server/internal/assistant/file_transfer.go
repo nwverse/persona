@@ -108,10 +108,6 @@ func (s *Service) checkAttachments(ctx context.Context, from, self string, paths
 	return s.attachments().Check(ctx, from, self, paths)
 }
 
-func (s *Service) mentionedAttachments(ctx context.Context, from, self, text string, named []string) []string {
-	return s.attachments().Mentioned(ctx, from, self, text, named)
-}
-
 func (s *Service) handAttachments(ctx context.Context, from, to string, named, mentioned []string) handedAttachments {
 	return handedAttachments(s.attachments().Hand(ctx, from, to, named, mentioned))
 }

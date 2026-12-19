@@ -421,7 +421,7 @@ func (s *Service) ownerResultDurableWakeReply(ctx context.Context, machine, conv
 			if c.Deleted || c.MachineID != machine || c.SessionID != conversation || c.History != history {
 				return "", false, true
 			}
-			histStore = s.historyDB(context.WithValue(ctx, logicalSourceKey{}, true))
+			histStore = s.durableHistory().DB(context.WithValue(ctx, logicalSourceKey{}, true))
 			segs := visibleSegments(c)
 			for i := len(segs) - 1; i >= 0; i-- {
 				seg := segs[i]
@@ -448,7 +448,7 @@ func (s *Service) ownerResultDurableWakeReply(ctx context.Context, machine, conv
 		}
 	}
 	if !isLogical {
-		histStore = s.historyDB(ctx)
+		histStore = s.durableHistory().DB(ctx)
 		if before > 1 {
 			targets = []ownerResultDurableTarget{{
 				machine: machine,
@@ -522,7 +522,7 @@ func (s *Service) ownerResultDurableTargetReady(ctx context.Context, target owne
 	if target.retired {
 		return h.History == target.history && logread.Covers(h.Coverage, 0, *target.frozenEnd)
 	}
-	if s.historyMachineOffline(ctx, target.machine) {
+	if s.durableHistory().MachineOffline(ctx, target.machine) {
 		return false
 	}
 	if target.history != "" && h.History != target.history {
@@ -532,7 +532,7 @@ func (s *Service) ownerResultDurableTargetReady(ctx context.Context, target owne
 		return false
 	}
 	if c, ok := s.historySession(ctx, target.machine, target.session); ok {
-		if c.Rev <= 0 || h.Revision != c.Rev || s.historyDirty(searchKey{target.machine, target.session}) {
+		if c.Rev <= 0 || h.Revision != c.Rev || s.durableHistory().Dirty(searchKey{target.machine, target.session}.machine, searchKey{target.machine, target.session}.session) {
 			return false
 		}
 	}

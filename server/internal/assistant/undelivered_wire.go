@@ -41,14 +41,6 @@ type keptMessage = undelivered.KeptMessage
 
 const undeliveredGiveUp = undelivered.GiveUp
 
-func (s *Service) undeliveredLocked(ctx context.Context) bool {
-	return s.keptMessages().LoadLocked(ctx)
-}
-
-func (s *Service) keptLocked(sid, mid string) *keptMessage {
-	return s.keptMessages().KeptLocked(sid, mid)
-}
-
 // undeliveredHost is the kept messages' Host: the Service it forwards to, held in a field (platform_host.go says why).
 type undeliveredHost struct {
 	platform.Base

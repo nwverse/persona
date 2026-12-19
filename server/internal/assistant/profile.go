@@ -1250,7 +1250,7 @@ func (s *Service) profile(ctx context.Context, tasks []TaskView, todos *TodoRepo
 	}
 	v := s.effective(ctx, saved)
 	p := &Profile{MachineID: v.MachineID, Main: v.Main, MainMachineID: v.MainMachineID, Launcher: v.Launcher, Timezone: v.Timezone,
-		ExtensionOwners: s.extensionOwners(ctx), Attention: s.attentionProfile(ctx),
+		ExtensionOwners: s.infoAccess().ExtensionOwners(ctx), Attention: s.attentionMode().Profile(ctx),
 		SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), BackgroundSupervisor: &v.BackgroundSupervisor, PinnedConversations: assistantwire.ConversationPinIDs(v.PinnedConversations)}
 	if tasks != nil && todos != nil {
 		if placed, err := s.directionKeep(ctx, v); err != nil {
@@ -1945,7 +1945,7 @@ func (s *Service) profileRoutes() {
 		// What the main conversation still needs, for the first screen's card (docs/assistant/onboarding.md 5.1); no probe, and
 		// bounded so that opening the tab stays quick.
 		out := map[string]any{"ok": true}
-		if rd := s.readinessQuick(r.Context(), readinessWaitWarm); rd != nil {
+		if rd := s.readiness().Quick(r.Context(), readinessWaitWarm); rd != nil {
 			out["readiness"] = rd
 		}
 		apierr.WriteJSON(w, out)

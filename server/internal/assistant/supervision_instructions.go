@@ -29,20 +29,12 @@ func runtimeSessionLacksSupervisionPolicy(c proto.Session) bool {
 	return supervisionpolicy.RuntimeLacks(c)
 }
 
-func (s *Service) runtimeWithSupervisionPolicy(ctx context.Context, machine, id string) bool {
-	return s.supervisionPolicyOf().RuntimeWith(ctx, machine, id)
-}
-
 func (s *Service) runtimeWithoutSupervisionPolicy(ctx context.Context, machine, id string) bool {
 	return s.supervisionPolicyOf().RuntimeWithout(ctx, machine, id)
 }
 
 func (s *Service) supervisionInstructions(ctx context.Context, machine, id string) (string, error) {
 	return s.supervisionPolicyOf().Instructions(ctx, machine, id)
-}
-
-func (s *Service) putSupervisionInstructions(ctx context.Context, machine, id string, p map[string]any) error {
-	return s.supervisionPolicyOf().PutInstructions(ctx, machine, id, p)
 }
 
 func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p map[string]any, placed bool) (block, owner string, carries bool) {

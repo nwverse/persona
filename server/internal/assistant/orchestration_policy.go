@@ -315,14 +315,6 @@ func (s *Service) noteAutonomySendTurn(machine, session, text string, viaMarked 
 	}
 }
 
-func (s *Service) clearAutonomyExternalTurn(machine, session string) {
-	s.autonomyEngine().ClearExternalDataTurn(s.canonical(machine), session)
-}
-
-func (s *Service) tryAutonomousTaskPlan(ctx context.Context, machine, session string, outbound bool, step string, p *TaskPlan, eligible bool) bool {
-	return s.autonomyEngine().RecordPlan(ctx, s.store(), s.autonomousCaller(ctx, machine, session), outbound, step, eligible, p.ID, len(p.Tasks), slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.RequestGate != "" }))
-}
-
 func (s *Service) tryAutonomousParkWatch(ctx context.Context, ask parkWatchAsk, w *parkWatch) bool {
 	if w == nil || ask.Session == "" {
 		return false
@@ -754,7 +746,7 @@ func (s *Service) scheduledWorkQueueBlock(ctx context.Context, sessionID string)
 	var resLines []string
 	if defs, err := s.resourceDefinitions(ctx); err == nil {
 		for _, d := range defs {
-			snap := s.resourceMirror(ctx, d.ID)
+			snap := s.sharedResources().Mirror(ctx, d.ID)
 			var running, slots, waiting int
 			if snap.Queue != nil {
 				running, slots, waiting = len(snap.Queue.Running), snap.Queue.Slots, len(snap.Queue.Waiting)

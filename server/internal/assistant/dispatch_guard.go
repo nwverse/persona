@@ -137,8 +137,8 @@ func (s *Service) ToolsFor(ctx context.Context, machine, session string) []proto
 		replies, _ := s.channelReplyTools(ctx, machine, session)
 		tools = append(tools, replies...)
 	}
-	tools = append(tools, s.externalSourceTools(ctx, machine, session)...)
-	tools = append(tools, s.externalWatchTools(ctx, machine, session)...)
+	tools = append(tools, s.externalSources().SourceTools(ctx, machine, session)...)
+	tools = append(tools, s.externalSources().WatchTools(ctx, machine, session)...)
 	tools = append(tools, s.ownerConversationTools(ctx, machine, session)...)
 	tools = append(tools, s.inboxReconcileTools(ctx, machine, session)...)
 	guarded, err := s.guardTools(ctx, machine, session, tools)
@@ -202,7 +202,7 @@ func (s *Service) guardDiscoveryCursorChecked(ctx context.Context, machine, sess
 	} else if _, err := s.viewsComp().PageCallerOf(ctx, machine, session, true); err == nil {
 		base += ":page" // the conversation writes dashboards (views/pages_tool.go); one that comes to, or stops, lists again
 	}
-	if s.externalSourceToolCaller(ctx, machine, session) {
+	if s.externalSources().ToolCaller(ctx, machine, session) {
 		base += ":external-sources"
 	} else if s.externalSources().ReadToolCaller(ctx, machine, session) {
 		base += ":external-sources-read"

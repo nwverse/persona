@@ -49,22 +49,6 @@ type (
 	externalWatchStore  = externalsources.WatchStore
 )
 
-// externalSourceToolCaller says whether the external source tools serve this conversation
-// (externalsources.Component.ToolCaller).
-func (s *Service) externalSourceToolCaller(ctx context.Context, machine, session string) bool {
-	return s.externalSources().ToolCaller(ctx, machine, session)
-}
-
-// externalSourceTools are the external source tools this conversation gets (externalsources.Component.SourceTools).
-func (s *Service) externalSourceTools(ctx context.Context, machine, session string) []proto.Tool {
-	return s.externalSources().SourceTools(ctx, machine, session)
-}
-
-// externalWatchTools are the watch_source tool, when this conversation gets it (externalsources.Component.WatchTools).
-func (s *Service) externalWatchTools(ctx context.Context, machine, session string) []proto.Tool {
-	return s.externalSources().WatchTools(ctx, machine, session)
-}
-
 // externalDirectionExists says whether direction id exists (externalsources.Component.DirectionExists).
 func (s *Service) externalDirectionExists(ctx context.Context, id assistantwire.ExternalTargetID) (bool, error) {
 	return s.externalSources().DirectionExists(ctx, id)

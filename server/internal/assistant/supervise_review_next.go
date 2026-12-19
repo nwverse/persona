@@ -12,7 +12,7 @@ func (s *Service) reviewNextStepAdvisory(ctx context.Context, parent Todo, note,
 	texts := []string{note, reason}
 	if a := lastAgent(parent); a.SessionID != "" && a.ReleasedAt == nil && a.DismissedAt == nil {
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		answer := s.lastTurnAnswer(readCtx, a.MachineID, a.SessionID)
+		answer := s.taskFiles().LastTurnAnswer(readCtx, a.MachineID, a.SessionID)
 		cancel()
 		if answer == "" {
 			if c, ok := s.nodeSession(a.MachineID, a.SessionID); ok {
