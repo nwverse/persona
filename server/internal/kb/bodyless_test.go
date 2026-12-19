@@ -9,6 +9,11 @@ func TestBodylessItemsFilterUsesMetadataAndMemo(t *testing.T) {
 	st := metaCacheTestStore(t)
 	for _, id := range []string{"one", "two", "hidden"} {
 		it := metaCacheTestItem(KindDoc, id)
+		it.Content = ""
+		it.BodyHash = ""
+		it.BodyState = ""
+		it.BodyBytes = 0
+		it.SensitiveCategories = nil
 		it.URL = "https://example.com/" + id
 		it.Source = "example"
 		if id == "hidden" {
