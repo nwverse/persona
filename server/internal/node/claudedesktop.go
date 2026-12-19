@@ -2,6 +2,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -92,7 +93,9 @@ func linkSideSessions(list []proto.Session, parents map[string]string) {
 }
 
 func placeClaudeDesktop(list []proto.Session, origins map[string]string, home string) {
-	desktop.PlaceClaudeDesktopWithResolver(list, origins, home, func(dir string) string { return physicalDirs.lookup(dir).root })
+	desktop.PlaceClaudeDesktopWithResolver(list, origins, home, func(dir string) string {
+		return gitops.PhysicalDirs.Lookup(dir).Root()
+	})
 }
 
 func loopsBack(id string, parents map[string]string) bool { return desktop.LoopsBack(id, parents) }
