@@ -349,6 +349,13 @@ func NewAttempt() string {
 func (req Request) MCPCallParams(mcpSID string, assistant, guest bool, opID string) map[string]any {
 	params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
 		"assistant": assistant, "guest": guest, "op_id": opID}
+	// The node reaches this serializer only after binding a caller-scoped tool
+	// to its local session. secret_store forwards that verification so the hub
+	// does not confuse a filtered or not-yet-pushed session list with an unknown
+	// local caller. It is never derived from a client-supplied request field.
+	if req.Name == "secret_store" && !assistant && !guest {
+		params["verified_secret_store_caller"] = true
+	}
 	if req.ClientSchemaHash != "" {
 		params["client_schema_hash"] = req.ClientSchemaHash
 		if req.ClientSchemaSOTA {

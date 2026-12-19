@@ -236,8 +236,7 @@ func TestSecretStorageApprovalAroundTheHubWritesNothing(t *testing.T) {
 
 func TestSecretStorageVerifiedAssistantOutsideListedSessions(t *testing.T) {
 	r := newHandoffRig(t)
-	r.f.hello.Assistant.MachineID = "server"
-	r.f.hello.Assistant.Machines = []string{"server", "box"}
+	r.f.setHello(func(h *Hello) { h.Assistant.MachineID, h.Assistant.Machines = "server", []string{"server", "box"} })
 	setSettings(t, r.s, func(v *Settings) { v.MachineID = "server" })
 	r.s.refs = &storeFake{handoffSecretsFake: r.secrets}
 	target := wire.SecretStoreTarget{Operation: "create", Vault: "Dev", Title: "Assistant item", Category: "API_CREDENTIAL", Fields: []wire.SecretStoreField{{Name: "credential", Type: "CONCEALED"}}}

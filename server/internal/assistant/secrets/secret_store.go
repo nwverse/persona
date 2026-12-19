@@ -11,10 +11,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // secretStoreErrMessage maps structured, non-secret SecretError codes from StoreSecret to clear actionable messages
@@ -101,6 +104,140 @@ func decodeStore(raw []byte, v any) error {
 	return nil
 }
 
+// secretStoreSessionProbeBudget bounds the live node check after a hub cache
+// miss. A timeout is uncertainty, never proof that the caller is unknown.
+const secretStoreSessionProbeBudget = 8 * time.Second
+
+type sessionProbeResult uint8
+
+const (
+	sessionProbeAbsent sessionProbeResult = iota
+	sessionProbePresent
+	sessionProbeUncertain
+)
+
+func localCallerRow(machine, session string) proto.Session {
+	return proto.Session{MachineID: machine, SessionID: session}
+}
+
+// matchSessionID accepts the row's primary id, any machine-known alias, or one
+// unambiguous id prefix. Ambiguous prefixes fail closed instead of choosing a
+// conversation to authorize.
+func matchSessionID(list []proto.Session, id string) (proto.Session, bool) {
+	if id == "" {
+		return proto.Session{}, false
+	}
+	var match proto.Session
+	matches := 0
+	for _, row := range list {
+		// Host.Sessions also carries archive-only rows; this fallback is for a
+		// session the node currently lists, not one only the archive remembers.
+		if row.Archived || row.IsDeleted() {
+			continue
+		}
+		names := proto.SessionNamesID(row, id)
+		prefix := len(id) >= 8 && strings.HasPrefix(row.SessionID, id)
+		if names || prefix {
+			match = row
+			matches++
+		}
+	}
+	return match, matches == 1
+}
+
+func unknownSessionProbeMethod(err error) bool {
+	var re *rpc.Error
+	if errors.As(err, &re) && (re.Code == "unknown_method" || re.Code == "method_not_found") {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unknown method") || strings.Contains(msg, "method_not_found")
+}
+
+// probeNodeSession asks the node's fresh inventory without rebuilding that
+// inventory. An older node without sessions.exists gets the existing full list
+// method. Transport errors and stale inventories remain uncertain.
+func (c *Component) probeNodeSession(ctx context.Context, machine, session string) (proto.Session, sessionProbeResult) {
+	probeCtx, cancel := context.WithTimeout(ctx, secretStoreSessionProbeBudget)
+	defer cancel()
+	var answer struct {
+		Exists *bool `json:"exists"`
+	}
+	err := c.host.Call(probeCtx, machine, devicewire.MethodSessionsExists, map[string]any{"session_id": session}, &answer)
+	if err == nil && probeCtx.Err() == nil && answer.Exists != nil {
+		if *answer.Exists {
+			return localCallerRow(machine, session), sessionProbePresent
+		}
+		return proto.Session{}, sessionProbeAbsent
+	}
+	if err == nil || !unknownSessionProbeMethod(err) {
+		return proto.Session{}, sessionProbeUncertain
+	}
+	var list struct {
+		Sessions []proto.Session `json:"sessions"`
+	}
+	if err := c.host.Call(probeCtx, machine, devicewire.MethodSessionsList, map[string]any{}, &list); err != nil || probeCtx.Err() != nil {
+		return proto.Session{}, sessionProbeUncertain
+	}
+	if row, ok := matchSessionID(list.Sessions, session); ok {
+		return row, sessionProbePresent
+	}
+	return proto.Session{}, sessionProbeAbsent
+}
+
+// resolveUnlistedSession resolves a caller absent from the hub's exact-id
+// cache. A node attestation covers a locally verified process whose session is
+// hidden by the display filter or has not reached the hub yet. Otherwise a
+// live node hit, an alias/prefix row, or a logical-index row proves presence.
+// A failed index/list read or probe is uncertain: the caller is still refused,
+// but with a retryable unavailable result rather than a false "unknown session".
+func (c *Component) resolveUnlistedSession(ctx context.Context, machine, session string, attested bool) (proto.Session, sessionProbeResult) {
+	if attested {
+		return localCallerRow(machine, session), sessionProbePresent
+	}
+	row, probe := c.probeNodeSession(ctx, machine, session)
+	if probe == sessionProbePresent {
+		return row, sessionProbePresent
+	}
+	list, err := c.host.Sessions(ctx, machine)
+	if err != nil {
+		return proto.Session{}, sessionProbeUncertain
+	}
+	if row, ok := matchSessionID(list, session); ok {
+		return row, sessionProbePresent
+	}
+	if probe == sessionProbeUncertain {
+		return proto.Session{}, sessionProbeUncertain
+	}
+	return proto.Session{}, sessionProbeAbsent
+}
+
+// resolveCallerSession applies the cached, assistant, node-attested and live
+// fallbacks. uncertain is true only when presence could not be established; a
+// false known result with uncertain false is an authoritative absence.
+func (c *Component) resolveCallerSession(ctx context.Context, machine, session string, asAssistant bool) (row proto.Session, known, uncertain bool) {
+	row, known = c.host.ListedSession(machine, session)
+	if known {
+		return row, true, false
+	}
+	if asAssistant && session != "" && c.host.AssistantCaller(ctx, machine, session) {
+		if r, ok := c.host.Session(ctx, machine, session); ok {
+			row = r
+		}
+		return row, true, false
+	}
+	attested := assistantwire.VerifiedSecretStoreCaller(ctx, session)
+	row, probe := c.resolveUnlistedSession(ctx, machine, session, attested)
+	switch probe {
+	case sessionProbePresent:
+		return row, true, false
+	case sessionProbeUncertain:
+		return proto.Session{}, false, true
+	default:
+		return proto.Session{}, false, false
+	}
+}
+
 // Store is the secret_store tool, which machine's session (an Agent's, or the assistant's own conversation when
 // asAssistant) calls with raw: prepare puts the target on a card and, once a device the hub vouched for approved it,
 // has the provider prepare the one write; commit hands the provider the sealed fields of that write and answers only
@@ -118,17 +255,18 @@ func (c *Component) Store(ctx context.Context, machine, session string, raw json
 	if !ok || !c.host.Hello(ctx).SecretHandoffGate || !c.host.KnowsMachine(machine) {
 		return proto.ErrorResult(proto.ToolErrorUnavailable, "secret storage is unavailable on this manager or computer", 0)
 	}
-	row, known := c.host.ListedSession(machine, session)
-	if !known && asAssistant && session != "" && c.host.AssistantCaller(ctx, machine, session) {
-		if r, ok := c.host.Session(ctx, machine, session); ok {
-			row = r
-		}
-		known = true
+	row, known, uncertain := c.resolveCallerSession(ctx, machine, session, asAssistant)
+	if uncertain {
+		return proto.ErrorResult(proto.ToolErrorUnavailable, "could not verify the local Agent session right now; retry in a moment; nothing was written", 0)
 	}
 	if !known {
 		return bad("secret storage requires a known local Agent session")
 	}
-	if guest, err := c.host.IsGuestSession(ctx, machine, session); err != nil || guest {
+	guest, err := c.host.IsGuestSession(ctx, machine, session)
+	if err != nil {
+		return proto.ErrorResult(proto.ToolErrorUnavailable, "could not verify the session's guest status right now; retry in a moment; nothing was written", 0)
+	}
+	if guest {
 		return bad("secret storage is unavailable in this session")
 	}
 	prov, on := hs.SecretProviderOf("op://store/target/field")
