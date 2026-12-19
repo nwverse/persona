@@ -15,7 +15,8 @@ import { type ReactNode, Suspense, useEffect, useRef, useState } from "react";
 import { lazyPage } from "../../lib/lazy-page";
 import { ApiError, errorText } from "../../lib/api";
 import { getState, putTodo, refreshTodos, useStore } from "../../lib/store";
-import { updateTodo, type Todo } from "../../lib/todos";
+import { hasExecutionOffer, updateTodo, type Todo } from "../../lib/todos";
+import { navigate } from "../../lib/router";
 import { sameManager } from "../../lib/manager-choice";
 import { timeNs } from "../../lib/times";
 import { briefBody } from "../../lib/brief-rows";
@@ -131,6 +132,8 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
   // the primary button (and the settled word) on its own full-width line while the row is narrow
   const full = acceptance ? "" : stacked ? "w-full" : "@max-md:w-full";
   const deciding = row.outcome === "decide";
+  const [changed, setChanged] = useState(false);
+  const reviewPermissions = deciding && (changed || hasExecutionOffer(verification?.ask));
   const settled = state === "accepted" || state === "recorded" || state === "pending" || state === "handled" || state === "finished";
   // A decision with nothing recommended can still be finished, but has nothing to take.
   const takes = !deciding || !!row.recommend;
@@ -145,7 +148,10 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
         admitted.current = false;
         onBusyChange?.(false);
         setState("idle");
-        if (e instanceof ApiError && e.code === "todo_accept_delivery_changed") {
+        if (e instanceof ApiError && e.code === "execution_permission_changed") {
+          setChanged(true);
+          toast(t("assistant-decisionrow.execution_changed"), "error");
+        } else if (e instanceof ApiError && e.code === "todo_accept_delivery_changed") {
           setAwaitingRecheck(true);
           void refreshTodos({ invalidate: true });
         } else if (recordedRefusal(e)) {
@@ -191,6 +197,11 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
       <span className={cx("shrink-0 text-[12.5px] text-ink-2", full)} data-brief-accepted={state}>
         {t(state === "finished" ? "assistant-brief.finished" : state === "handled" ? "assistant-brief.handled" : state === "recorded" ? "assistant-brief.recorded_not_delivered" : state === "pending" ? "assistant-brief.recorded_pending_delivery" : deciding ? "assistant-brief.taken" : row.outcome ? "assistant-brief.noted" : "assistant-brief.accepted")}
       </span>
+    ) : reviewPermissions ? (
+      <Button tone="primary" className={full} disabled={blocked || state !== "idle"}
+        onClick={() => navigate({ name: "todos", id: row.id, manager: manager ?? verification?.manager })}>
+        {t("assistant-decisionrow.execution_review")}
+      </Button>
     ) : takes ? (
       <Button tone="primary" size={acceptance ? "sm" : undefined} className={cx(full, acceptance && "font-normal!", verifyDrawerContent != null && "touch-hit")} busy={state === "busy"} disabled={blocked || reviewWaiting || !row.asked_at || state === "finishing" || returnBusy} title={button.title} onClick={accept}>
         {verifyDrawerContent != null ? t("assistant-tasks.verify_pass") : button.label}

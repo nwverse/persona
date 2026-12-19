@@ -13,8 +13,9 @@ import { acceptBrief } from "../lib/feed";
 import { blockedChoice, recordedRefusal } from "../lib/answer-taken";
 import type { AskAnswer } from "../lib/accept-brief";
 import { stateName } from "../lib/state-labels";
+import { navigate } from "../lib/router";
 import { hubHas, refreshTodos, useStore } from "../lib/store";
-import { askTake, askTone, openAsk, type AskTake, type Todo, type TodoAsk } from "../lib/todos";
+import { askTake, askTone, hasExecutionOffer, openAsk, type AskTake, type Todo, type TodoAsk } from "../lib/todos";
 import { Button, cx, toast, type ToastAction } from "../ui/atoms";
 import { Icon, type IconName } from "../ui/icons";
 
@@ -104,7 +105,7 @@ export function useTakeAsk(
     }
   };
   const take = async () => {
-    if (running.current || taking !== "idle" || !what) return;
+    if (running.current || taking !== "idle" || !what || (!kept && hasExecutionOffer(ask))) return;
     running.current = true;
     const round = ask.asked_at;
     setState({ round, taking: "busy" });
@@ -140,6 +141,18 @@ export function TodoAskLine({ todo, className, ...controls }: TodoAskLineProps) 
   return ask ? <AskLine todo={todo} ask={ask} className={className} {...controls} /> : null;
 }
 
+function ReviewPermissions({ todo }: { todo: Todo }) {
+  return (
+    <Button tone="secondary" size="sm" className="touch-hit" title={t("assistant-decisionrow.execution_review")}
+      onClick={(event) => {
+        event.stopPropagation();
+        navigate({ name: "todos", id: todo.id, manager: todo.manager });
+      }}>
+      {t("assistant-decisionrow.execution_review")}
+    </Button>
+  );
+}
+
 function AskLine({ todo, ask, className, ...controls }: TodoAskLineProps & { ask: TodoAsk }) {
   const { taking, take } = useTakeAsk(todo, ask, controls);
   const kept = blockedChoice(ask);
@@ -166,7 +179,7 @@ function AskLine({ todo, ask, className, ...controls }: TodoAskLineProps & { ask
           </span>
         )}
       </span>
-      {what &&
+      {!kept && hasExecutionOffer(ask) ? <ReviewPermissions todo={todo} /> : what &&
         (taking === "taken" || taking === "recorded" || taking === "pending" || taking === "handled" ? (
           <span data-ask-done={taking} className="shrink-0 whitespace-nowrap text-ink-2">
             {takenText(what, taking)}
@@ -214,6 +227,7 @@ function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelPr
   const what = kept ? "take" : askTake(ask);
   const tone = askTone(ask);
   const decide = ask.outcome === "decide";
+  const reviewPermissions = !kept && hasExecutionOffer(ask);
   // a blocked round takes only its recorded answer again (#25534): no words of one's own
   const target = decide && !kept ? decisionReplyTarget(todo, ask, todoAsks) : undefined;
   const controlledConversation = decide && todo.origin && onOpenConversation;
@@ -236,9 +250,9 @@ function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelPr
         <p data-ask-kept className="mt-1 text-[13px] leading-[1.55] text-orange select-text [overflow-wrap:anywhere]">{t("todos.ask_blocked", { option: kept })}</p>
       ) : ask.recommend && <p className="mt-1 text-[13px] leading-[1.55] text-ink select-text [overflow-wrap:anywhere]">{t("assistant-brief.recommend", { option: ask.recommend })}</p>}
       {!ask.outcome && !settled && <div className="mt-2"><VerificationFollowUp todo={todo} textLink /></div>}
-      {(what || controlledConversation) && !replyDone && (
+      {(what || reviewPermissions || controlledConversation) && !replyDone && (
         <div data-acceptance-footer={!ask.outcome || undefined} className={cx("mt-3 flex flex-wrap items-center gap-2", !ask.outcome && "justify-end border-t border-line pt-3")}>
-          {what &&
+          {reviewPermissions ? <ReviewPermissions todo={todo} /> : what &&
             (settled ? (
               <span data-ask-done={taking} className="text-[12.5px] text-ink-2">
                 {takenText(what, taking)}
