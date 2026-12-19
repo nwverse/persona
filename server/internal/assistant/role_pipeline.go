@@ -303,7 +303,7 @@ func (s *Service) createRolePipelineDocument(ctx context.Context, todo Todo, in 
 	if prev != nil && prev.State != assistantwire.RolePipelineCancelled && (prev.Delivery != nil || len(prev.Attempts) > 0 || prev.PersonalTurn != nil) {
 		return nil, fmt.Errorf("%w: it already has receipts; cancel it first", errRolePipelineConflict)
 	}
-	p, err := rolepipeline.Normalize(todo.ID, textfmt.CmpOr(in.Title, todo.Title), in, maxReworkRoundsOf(s.settings(ctx)), now, s.collaborationRoles(ctx))
+	p, err := rolepipeline.Normalize(todo.ID, cmpOr(in.Title, todo.Title), in, maxReworkRoundsOf(s.settings(ctx)), now, s.collaborationRoles(ctx))
 	if err != nil {
 		return nil, err
 	}

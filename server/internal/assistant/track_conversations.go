@@ -48,7 +48,7 @@ func (s *Service) trackConversations(w http.ResponseWriter, r *http.Request) {
 	for _, c := range rows[:min(len(rows), limit)] {
 		out.Conversations = append(out.Conversations, assistantwire.TrackConversation{SessionID: assistantwire.SpaceSessionID(c.SessionID),
 			MachineID: assistantwire.SpaceMachineID(cmp.Or(c.MachineID, machine)), Title: c.Title,
-			LastText:  textfmt.ClipRunes(c.LastText, assistantwire.TrackConversationTextMax),
+			LastText:  clipRunesTo(c.LastText, assistantwire.TrackConversationTextMax),
 			UpdatedAt: c.UpdatedAt, Space: c.Space})
 	}
 	apierr.WriteJSON(w, out)

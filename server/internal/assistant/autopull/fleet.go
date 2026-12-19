@@ -7,15 +7,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// IDs projects direction identifiers for aggregate sweep records.
-func IDs[T any](items []T, id func(T) string) []string {
-	out := make([]string, 0, len(items))
-	for _, item := range items {
-		out = append(out, id(item))
-	}
-	return out
-}
-
 // MachineSessions lists every reachable machine and records read success
 // separately. A failed listing leaves the machine unknown; callers deny
 // headroom for it instead of treating the error as an idle fleet.

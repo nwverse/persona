@@ -126,7 +126,7 @@ func inboxItemLinkMeta(it *InboxItem) (source, title, rawURL string, provider as
 	if it == nil {
 		return "", "", "", ""
 	}
-	source, title = it.Source, textfmt.ClipRunes(strings.TrimSpace(it.Title), 200)
+	source, title = it.Source, clipRunesTo(strings.TrimSpace(it.Title), 200)
 	if it.Connector != nil {
 		rawURL = firstNonEmpty(it.Connector.URL, it.Connector.OpenURL)
 	}

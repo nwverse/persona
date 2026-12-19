@@ -1330,7 +1330,7 @@ func (s *Service) resolveApprovedAt(ctx context.Context, id string, r proto.Reso
 	if ownerSettingsCardID(id) {
 		return s.resolveOutboundSettingsCard(ctx, id, r)
 	}
-	if mine, err := s.sessionReviewComp().Resolve(ctx, id, r, approver); mine {
+	if mine, err := s.sessionReviewResolve(ctx, id, r, approver); mine {
 		return err
 	}
 	s.fleet.mu.Lock()
@@ -1389,7 +1389,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	r.ModeActor = nil // provenance is never taken from an answer body
 	// Who answered, for the history (interactions.ended_by): the route the apps answer through says it came from a
 	// device (db.WithEndedBy); someone answering for the user, or a kept "Always", says so in the answer itself.
-	by := textfmt.CmpOr(endedByOf("", &r), db.EndedBy(ctx))
+	by := cmpOr(endedByOf("", &r), db.EndedBy(ctx))
 	// A manager work card is answered in the manager, not by the stopped agent. Its local dismiss/defer choices remain
 	// valid, but an answer that would send text must be refused before the card is claimed and its answer is retried.
 	if ix, ok := s.pendingIx(id); ok && ix.ToolName == workCardTool && workResolutionSends(ix, r) {

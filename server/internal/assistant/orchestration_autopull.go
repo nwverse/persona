@@ -132,6 +132,8 @@ func (s *Service) autopullCanonMachine(machine string) string {
 	return s.canonical(machine)
 }
 
+func (s *Service) autopullNow() time.Time { return s.autopull.Now() }
+
 func (s *Service) recordAutopullReplenishTodoCreated(ctx context.Context, dirID, todoID string) {
 	s.autopull.RecordReplenishTodoCreated(ctx, s.store(), s.logf, dirID, todoID)
 }
@@ -150,6 +152,56 @@ func (s *Service) recordAutopullReplenishTodoDeleted(ctx context.Context, t Todo
 		t.CancelledAt, t.DoneAt, supUpdated, t.UpdatedAt, t.CreatedAt,
 	)
 	s.autopull.RecordReplenishTodoDeleted(ctx, s.store(), s.logf, ev, now)
+}
+
+func appendAutopullReplenishMarker(notes string) string { return autopull.AppendReplenishMarker(notes) }
+
+func (s *Service) onAutopullTurnWorking(machine, sessionID string, wokeByTask bool) {
+	s.autopull.OnTurnWorking(s.autopullCanonMachine(machine), sessionID, wokeByTask)
+}
+
+func (s *Service) onAutopullTurnEndSeen(machine, sessionID string, background bool) {
+	s.autopull.OnTurnEndSeen(s.autopullCanonMachine(machine), sessionID, background)
+}
+
+func (s *Service) holdAutopullQuietTurn(machine, sessionID string) {
+	s.autopull.HoldQuietTurn(s.autopullCanonMachine(machine), sessionID)
+}
+
+func (s *Service) clearAutopullStaleTurns(machine, sessionID string) {
+	s.autopull.ClearStaleTurns(s.autopullCanonMachine(machine), sessionID)
+}
+
+func (s *Service) pruneAutopullGoneTurns(machine string, list []proto.Session) {
+	s.autopull.PruneGoneTurns(s.autopullCanonMachine(machine), list)
+}
+
+func (s *Service) markAutopullReplenishTurn(machine, sessionID string, now time.Time) {
+	s.autopull.MarkReplenishTurn(s.autopullCanonMachine(machine), sessionID, now)
+}
+
+func (s *Service) clearAutopullReplenishTurn(machine, sessionID string) {
+	s.autopull.ClearReplenishTurn(s.autopullCanonMachine(machine), sessionID)
+}
+
+func (s *Service) autopullReplenishTurnActive(machine, sessionID string) bool {
+	return s.autopull.ReplenishTurnActive(s.autopullCanonMachine(machine), sessionID)
+}
+
+func (s *Service) markAutopullQuietTurn(machine, sessionID string, now time.Time) {
+	s.autopull.MarkQuietTurn(s.autopullCanonMachine(machine), sessionID, now)
+}
+
+func (s *Service) clearAutopullQuietTurn(machine, sessionID string) {
+	s.autopull.ClearQuietTurn(s.autopullCanonMachine(machine), sessionID)
+}
+
+func (s *Service) autopullQuietTurnActive(machine, sessionID string) bool {
+	return s.autopull.QuietTurnActive(s.autopullCanonMachine(machine), sessionID)
+}
+
+func (s *Service) consumeAutopullQuietTurn(machine, sessionID string) bool {
+	return s.autopull.ConsumeQuietTurn(s.autopullCanonMachine(machine), sessionID)
 }
 
 // autopullIdleDirectionsLoop runs the bounded periodic sweep until ctx ends.
@@ -179,6 +231,14 @@ func (s *Service) AutopullTick(ctx context.Context) int { return s.autopullIdleD
 
 // SetAutopullNow injects a deterministic clock for autopull in integration tests.
 func (s *Service) SetAutopullNow(fn func() time.Time) { s.autopull.SetNow(fn) }
+
+func autopullDirIDs(dirs []autopullDirection) []string {
+	out := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		out = append(out, d.id)
+	}
+	return out
+}
 
 func autopullTodoPreviews(ready []Todo, boostOn bool) []autopull.TodoPreview {
 	out := make([]autopull.TodoPreview, 0, len(ready))
@@ -239,15 +299,15 @@ func (s *Service) autopullIdleDirectionsTick(ctx context.Context) int {
 	devices := s.devices(ctx)
 	reachable := autopull.ReachableDevices(devices, s.canonical)
 	if len(reachable) == 0 {
-		s.autopull.RecordGlobalSweep(now, autopull.IDs(dirs, func(d autopullDirection) string { return d.id }), assistantwire.SelfCheckAutopullLeaderOffline)
+		s.autopull.RecordGlobalSweep(now, autopullDirIDs(dirs), assistantwire.SelfCheckAutopullLeaderOffline)
 		return 0
 	}
 
-	sessionsByMachine, sessionReadOK := autopull.MachineSessions(ctx, devices, s.canonical, s.sessions)
+	sessionsByMachine, sessionReadOK := s.autopullMachineSessions(ctx, devices)
 	admCfg := s.admissionSettings(ctx)
 	headroomByMachine := s.autopullMachineHeadroomMap(ctx, admCfg, devices, sessionsByMachine, sessionReadOK)
 	if len(headroomByMachine) == 0 {
-		s.autopull.RecordGlobalSweep(now, autopull.IDs(dirs, func(d autopullDirection) string { return d.id }), assistantwire.SelfCheckAutopullNoHeadroom)
+		s.autopull.RecordGlobalSweep(now, autopullDirIDs(dirs), assistantwire.SelfCheckAutopullNoHeadroom)
 		return 0
 	}
 	qSnap := s.autopullQuotaSnapshot(ctx, now, sessionsByMachine)
@@ -322,19 +382,19 @@ func (s *Service) autopullIdleDirectionsTick(ctx context.Context) int {
 				continue
 			}
 			if inQuietHours {
-				s.autopull.MarkQuietTurn(s.autopullCanonMachine(dir.machine), dir.id, now)
+				s.markAutopullQuietTurn(dir.machine, dir.id, now)
 			}
 			err := s.tryDirectRelay(ctx, dir.machine, dir.id, &msg)
 			if relaySuppressed(err) {
 				if inQuietHours {
-					s.autopull.ClearQuietTurn(s.autopullCanonMachine(dir.machine), dir.id)
+					s.clearAutopullQuietTurn(dir.machine, dir.id)
 				}
 				break
 			}
 			s.autopull.RecordWake(dir.id, now)
 			if err != nil && !errors.Is(err, errSupervisionRelayUnconfirmed) {
 				if inQuietHours && !relayInDoubt(err) {
-					s.autopull.ClearQuietTurn(s.autopullCanonMachine(dir.machine), dir.id)
+					s.clearAutopullQuietTurn(dir.machine, dir.id)
 				}
 				s.logf("autopull: wake %s on %s failed: %v", short(dir.id), dir.machine, err)
 				sweep.RecordSkip(dir.id, assistantwire.SelfCheckAutopullLeaderBusy)
@@ -406,15 +466,15 @@ func (s *Service) autopullIdleDirectionsTick(ctx context.Context) int {
 			continue
 		}
 		if inQuietHours {
-			s.autopull.MarkQuietTurn(s.autopullCanonMachine(dir.machine), dir.id, now)
+			s.markAutopullQuietTurn(dir.machine, dir.id, now)
 		}
-		s.autopull.MarkReplenishTurn(s.autopullCanonMachine(dir.machine), dir.id, now)
+		s.markAutopullReplenishTurn(dir.machine, dir.id, now)
 		err := s.tryDirectRelay(ctx, dir.machine, dir.id, &msg)
 		if relaySuppressed(err) {
 			if inQuietHours {
-				s.autopull.ClearQuietTurn(s.autopullCanonMachine(dir.machine), dir.id)
+				s.clearAutopullQuietTurn(dir.machine, dir.id)
 			}
-			s.autopull.ClearReplenishTurn(s.autopullCanonMachine(dir.machine), dir.id)
+			s.clearAutopullReplenishTurn(dir.machine, dir.id)
 			break
 		}
 		s.autopull.RecordWake(dir.id, now)
@@ -424,9 +484,9 @@ func (s *Service) autopullIdleDirectionsTick(ctx context.Context) int {
 		if err != nil && !errors.Is(err, errSupervisionRelayUnconfirmed) {
 			if !relayInDoubt(err) {
 				if inQuietHours {
-					s.autopull.ClearQuietTurn(s.autopullCanonMachine(dir.machine), dir.id)
+					s.clearAutopullQuietTurn(dir.machine, dir.id)
 				}
-				s.autopull.ClearReplenishTurn(s.autopullCanonMachine(dir.machine), dir.id)
+				s.clearAutopullReplenishTurn(dir.machine, dir.id)
 			}
 			s.logf("autopull: replenish wake %s on %s failed: %v", short(dir.id), dir.machine, err)
 			sweep.RecordSkip(dir.id, assistantwire.SelfCheckAutopullLeaderBusy)
@@ -479,6 +539,10 @@ func (s *Service) autopullActiveDirections(ctx context.Context, cfg Settings) ([
 		})
 	}
 	return out, true
+}
+
+func (s *Service) autopullMachineSessions(ctx context.Context, devices []Device) (map[string]map[string]proto.Session, map[string]bool) {
+	return autopull.MachineSessions(ctx, devices, s.canonical, s.sessions)
 }
 
 func (s *Service) autopullQuotaSnapshot(ctx context.Context, now time.Time, sessionsByMachine map[string]map[string]proto.Session) *autopull.QuotaSnapshot {
@@ -672,7 +736,7 @@ func (s *Service) sweepIdleCapacity(ctx context.Context, now time.Time) {
 	}
 
 	devices := s.devices(ctx)
-	sessions, sessionReadOK := autopull.MachineSessions(ctx, devices, s.canonical, s.sessions)
+	sessions, sessionReadOK := s.autopullMachineSessions(ctx, devices)
 	headroom := s.autopullMachineHeadroomMap(ctx, s.admissionSettings(ctx), devices, sessions, sessionReadOK)
 	if len(headroom) == 0 {
 		s.autopull.IdleGate(now, len(candidates), false, true)
@@ -744,12 +808,12 @@ func (s *Service) sweepIdleCapacity(ctx context.Context, now time.Time) {
 			continue
 		}
 		if quiet {
-			s.autopull.MarkQuietTurn(s.autopullCanonMachine(machine), to, now)
+			s.markAutopullQuietTurn(machine, to, now)
 		}
 		err := s.tryDirectRelay(ctx, machine, to, &msg)
 		if err != nil && !errors.Is(err, errSupervisionRelayUnconfirmed) {
 			if quiet && !relayInDoubt(err) {
-				s.autopull.ClearQuietTurn(s.autopullCanonMachine(machine), to)
+				s.clearAutopullQuietTurn(machine, to)
 			}
 			s.logf("idle_capacity: wake failed supervisor=%s: %v", short(to), err)
 			continue
@@ -1381,7 +1445,7 @@ func (s *Service) autopullStatusWithOldestReady(ctx context.Context, until time.
 	admCfg := s.admissionSettings(sctx)
 	devices := s.devices(sctx)
 	reachable := autopull.ReachableDevices(devices, s.canonical)
-	sessionsByMachine, sessionReadOK := autopull.MachineSessions(sctx, devices, s.canonical, s.sessions)
+	sessionsByMachine, sessionReadOK := s.autopullMachineSessions(sctx, devices)
 	headroomByMachine := s.autopullMachineHeadroomMap(sctx, admCfg, devices, sessionsByMachine, sessionReadOK)
 	pending := s.autopullPendingCards()
 	present := s.ownersPresent(until)

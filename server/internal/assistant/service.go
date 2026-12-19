@@ -1244,7 +1244,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			err = s.dialogRefusal(ctx, proto.Session{MachineID: device, SessionID: id}, err)
 		}
 	}
-	if bounded && err != nil && ctx.Err() == nil && errors.Is(context.Cause(cctx), toolnodewait.ErrNodeSilent) {
+	if bounded && err != nil && ctx.Err() == nil && errors.Is(context.Cause(cctx), errNodeSilent) {
 		err = s.nodeSilent(device, method, err)
 	}
 	cancel()
@@ -1432,7 +1432,7 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 		n.ID = "ntf_" + randomHex(8)
 	}
 	// A track's push_cap holds the level (track_attention.go).
-	s.notifyGate().CapPush(ctx, &n)
+	s.capTrackPush(ctx, &n)
 	s.applyTodosV2PushAttention(ctx, &n)
 	src := cardSourceOf(ctx)
 	n.GateClass = cardGateClass(src, n)
@@ -1708,13 +1708,13 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	// A meeting's turn under way is the user's from here on (meeting_turns.go).
 	s.meetingTurnUserSpoke(r.MachineID, r.SessionID)
 	s.clearAutonomyExternalTurn(r.MachineID, r.SessionID)
-	s.autopull.ClearQuietTurn(s.autopullCanonMachine(r.MachineID), r.SessionID)
-	s.autopull.ClearReplenishTurn(s.autopullCanonMachine(r.MachineID), r.SessionID)
+	s.clearAutopullQuietTurn(r.MachineID, r.SessionID)
+	s.clearAutopullReplenishTurn(r.MachineID, r.SessionID)
 	s.releasePushes(ctx, r.SessionID) // the new input may still be queued behind the supervision round
 	s.withdrawWaitingCards(r.SessionID)
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)
-	dropped, promoted := s.suggestNext().Drop(r.MachineID, r.SessionID), s.agentPrefs().PromoteCaptured(ctx, r.MachineID, r.SessionID, wasFolded)
+	dropped, promoted := s.suggestDrop(r.MachineID, r.SessionID), s.agentPrefs().PromoteCaptured(ctx, r.MachineID, r.SessionID, wasFolded)
 	if dropped || promoted || s.supervisedQuietUnreadEnabled() || s.agentPrefs().UnreadQuietPolicy().Any() { // a message went in: its suggestion is spent (suggest_next.go) and quiet-unread surfaces
 		s.publishSessions(r.MachineID)
 	}
@@ -1779,7 +1779,7 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 		s.scheduleTaskTurnSettle(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		// A review's reviewer answered (supervise_autoreview.go, agents_session_review.go).
 		go s.autoReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
-		go s.sessionReviewComp().TurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
+		go s.sessionReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		go s.workTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)    // its triage (agents_work_turns.go)
 		go s.channelTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID) // a channel's answer, the sync mirror
 	}

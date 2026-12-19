@@ -64,7 +64,7 @@ func TestTrackKindSettingsTakeEffect(t *testing.T) {
 		}
 	}
 	if len(made) != 1 || made[0].Repeat != schedule.RepeatCron || made[0].Cron != "0 21 * * *" || !made[0].Enabled || !made[0].FreshEachRun ||
-		made[0].Title != "Daily check-in" || made[0].Prompt != "Ask how the day went" || made[0].CreatedBy != trackapi.RhythmCreatedBy {
+		made[0].Title != "Daily check-in" || made[0].Prompt != "Ask how the day went" || made[0].CreatedBy != trackRhythmCreatedBy {
 		t.Fatalf("the rhythm's tasks: %+v", made)
 	}
 	// A track of a kind without rhythms gets none.
@@ -113,9 +113,9 @@ func TestTrackKindSettingsTakeEffect(t *testing.T) {
 	}
 	// A turn's finished push stays at the P2 the hub derives; a card keeps its level.
 	done := Notification{Kind: assistantwire.NotifyDone, SessionID: "qa-k-chat"}
-	s.notifyGate().CapPush(ctx, &done)
+	s.capTrackPush(ctx, &done)
 	card := Notification{Kind: assistantwire.NotifyInput, SessionID: "qa-k-chat", Level: assistantwire.LevelP0, Interaction: &proto.Interaction{ID: "ix-1"}}
-	s.notifyGate().CapPush(ctx, &card)
+	s.capTrackPush(ctx, &card)
 	if done.Level != "" || card.Level != assistantwire.LevelP0 {
 		t.Errorf("done %q, card %q", done.Level, card.Level)
 	}
@@ -227,7 +227,7 @@ func TestTrackUsageRulesReachPolicy(t *testing.T) {
 		!reflect.DeepEqual(s.infoTagFocus(ctx, SpaceHealth), focusBefore) || !slices.Equal(focusBefore, []string{categoryHealth}) {
 		t.Error("the main or the health space changed")
 	}
-	if s.notifyGate().AnyTrackCapped(ctx) {
+	if s.anyTrackCapped(ctx) {
 		t.Error("no track caps its pushes")
 	}
 }

@@ -302,9 +302,9 @@ func (s *Service) recordExternalDelivery(ctx context.Context, work w.ExternalInb
 
 func externalTodoTitle(work w.ExternalInboxWork) string {
 	if work.Title != "" {
-		return textfmt.ClipRunes(work.Title, inboxTodoTitleMax)
+		return clipRunesTo(work.Title, inboxTodoTitleMax)
 	}
-	return textfmt.ClipRunes(work.Summary, inboxTodoTitleMax)
+	return clipRunesTo(work.Summary, inboxTodoTitleMax)
 }
 
 func (s *Service) makeExternalTodo(ctx context.Context, work w.ExternalInboxWork, dest externalDelivery) error {

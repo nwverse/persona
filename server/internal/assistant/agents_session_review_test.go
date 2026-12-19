@@ -360,7 +360,7 @@ func TestSessionReviewLateFinishDoesNotReplacePending(t *testing.T) {
 	firstDisplayed := "FIRST_VALID_RESULT"
 	first := fx.finish(t, firstReviewer, firstDisplayed+"\n<review-findings count=\"1\" blocking=\"0\"/>", firstDisplayed)
 	_, secondReviewer := fx.start(t)
-	reviews, err := fx.ft.s.sessionReviewComp().Records(context.Background())
+	reviews, err := fx.ft.s.sessionReviewRecords(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +391,7 @@ func TestSessionReviewPersistenceFailureCleansReviewerAndSnapshot(t *testing.T) 
 				t.Fatalf("persistence failure status = %d: %s", w.Code, w.Body)
 			}
 			fx.ft.st.FailPuts(nil)
-			fx.ft.s.sessionReviewComp().Tick(context.Background(), time.Now())
+			fx.ft.s.sessionReviewTick(context.Background(), time.Now())
 			_, removed := fx.node.cleaned(fx.ft.f)
 			if !slices.ContainsFunc(removed, func(call map[string]any) bool { return call["path"] == reviewCopy && call["force"] == true }) {
 				t.Logf("fake calls: %+v", fx.ft.f.calls)
@@ -410,7 +410,7 @@ func TestSessionReviewStopFailureIsRetried(t *testing.T) {
 		t.Fatalf("stop attempts = %v, want the first one", got)
 	}
 	fx.node.stopErr = nil
-	fx.ft.s.sessionReviewComp().Tick(context.Background(), time.Now())
+	fx.ft.s.sessionReviewTick(context.Background(), time.Now())
 	sessionReviewAssertCard(t, sessionReviewOneCard(t, fx.ft.s), sessionReviewDisplayReport, 2)
 	if got := fx.node.stoppedOf(fx.ft.f); len(got) != 2 {
 		t.Fatalf("stop was not retried after the transient failure: %v", got)
@@ -492,7 +492,7 @@ func TestSessionReviewAnswerFromRecoveredInventory(t *testing.T) {
 				_, reviewer := first.start(t)
 				finished := first.finish(t, reviewer, sessionReviewRawReport, sessionReviewDisplayReport)
 				waitFor(t, "completed review cleanup", func() bool {
-					list, err := first.ft.s.sessionReviewComp().Records(t.Context())
+					list, err := first.ft.s.sessionReviewRecords(t.Context())
 					e, ok := sessionreview.ByIDForTest(list, finished.ID)
 					return err == nil && ok && e.CleanedAt != nil
 				})

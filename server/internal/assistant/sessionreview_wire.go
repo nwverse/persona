@@ -45,10 +45,40 @@ const (
 	sessionReviewRunning = sessionreview.Running // a review whose reviewer has not finished
 )
 
+// sessionReviewRecords reads the review book (supervise_autoreview.go).
+func (s *Service) sessionReviewRecords(ctx context.Context) ([]sessionReview, error) {
+	return s.sessionReviewComp().Records(ctx)
+}
+
+// sessionReviewTick finishes, times out and cleans the reviews, and expires the unanswered cards (supervise_signals.go).
+func (s *Service) sessionReviewTick(ctx context.Context, now time.Time) {
+	s.sessionReviewComp().Tick(ctx, now)
+}
+
+// sessionReviewTurnEnded finishes the review whose reviewer sid on machine ended its turn (service.go).
+func (s *Service) sessionReviewTurnEnded(ctx context.Context, machine, sid string) {
+	s.sessionReviewComp().TurnEnded(ctx, machine, sid)
+}
+
+// sessionReviewPossible says whether card id may be a review's (fleet_events.go).
+func (s *Service) sessionReviewPossible(id string) bool { return s.sessionReviewComp().Possible(id) }
+
+// sessionReviewResolve answers review card id from an app (fleet_ix.go); false when id is no review's.
+func (s *Service) sessionReviewResolve(ctx context.Context, id string, r proto.Resolution,
+	approver *assistantwire.HandoffApprover) (bool, error) {
+	return s.sessionReviewComp().Resolve(ctx, id, r, approver)
+}
+
+// sessionReviewAction replays an answer to review card id after the card queue resolved it (tools.go); false when id
+// is no review's.
+func (s *Service) sessionReviewAction(ctx context.Context, id string, r proto.Resolution) (bool, error) {
+	return s.sessionReviewComp().Action(ctx, id, r)
+}
+
 // sessionReviewInteractions are the pending review cards; complete is false when the book could not be read, and the
 // cards already published are kept rather than withdrawn.
 func (s *Service) sessionReviewInteractions(ctx context.Context) ([]proto.Interaction, bool) {
-	reviews, err := s.sessionReviewComp().Records(ctx)
+	reviews, err := s.sessionReviewRecords(ctx)
 	if err != nil {
 		// Keep the cards already published rather than withdrawing a finished result during a store outage.
 		s.fleet.mu.Lock()

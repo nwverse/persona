@@ -174,20 +174,20 @@ func readDecisionForPolicy(why, reason, recommend, cost string, options []Decisi
 func readDecisionSpec(in decisionSpec, modelLed bool) (reviewDecision, error) {
 	head, storedReason, costShort, costFull, evidenceDetail := permconfirm.NormalizeDecisionTexts(
 		in.Headline, in.Reason, in.EvidenceDetail, in.CostOfWaiting,
-		decisionformat.HeadlineMaxRunes, decisionReasonMaxRunes, decisionCostOfWaitingMaxRunes, decisionCostFullMaxRunes,
-		decisionformat.Clean, oneLine, clip, decisionformat.ClipWordSafe, decisionformat.Split, decisionformat.AppendDetail,
+		decisionHeadlineMaxRunes, decisionReasonMaxRunes, decisionCostOfWaitingMaxRunes, decisionCostFullMaxRunes,
+		cleanDecisionText, oneLine, clip, clipWordSafe, splitDecisionText, appendDecisionDetail,
 	)
 	d := reviewDecision{
 		WhyOwner:          strings.TrimSpace(in.WhyOwner),
 		Headline:          head,
 		Reason:            storedReason,
-		Recommend:         decisionformat.ClipWordSafe(oneLine(in.Recommend), 120),
+		Recommend:         clipWordSafe(oneLine(in.Recommend), 120),
 		CostOfWaiting:     costShort,
 		CostOfWaitingFull: costFull,
 	}
 	opts, leadsFull, followUps, err := permconfirm.NormalizeDecisionOptions(
 		in.Options, in.OptionFollowUps, modelLed, decisionOptionLeadsToMaxRunes, decisionOptionFullMaxRunes,
-		validateCompositeBotMessage, oneLine, decisionformat.ClipWordSafe, decisionformat.Split,
+		validateCompositeBotMessage, oneLine, clipWordSafe, splitDecisionText,
 	)
 	if err != nil {
 		return reviewDecision{}, err
@@ -256,7 +256,7 @@ func (s *Service) decisionBackground(ctx context.Context, t Todo) (*askFrom, str
 	if brief, ok := s.briefOfTodo(t.ID); ok {
 		switch {
 		case brief.Request != nil && strings.TrimSpace(brief.Request.Text) != "":
-			from.Message, from.At, from.ByAssistant = decisionformat.ClipWordSafe(oneLine(brief.Request.Text), 200), brief.Request.At, false
+			from.Message, from.At, from.ByAssistant = clipWordSafe(oneLine(brief.Request.Text), 200), brief.Request.At, false
 			return from, s.decisionStands(t)
 		case brief.StartedBy != briefByUnknown && brief.StartedBy != briefByOwner && brief.StartedBy != "":
 			from.StartedBy = brief.StartedBy
@@ -281,7 +281,7 @@ func (s *Service) decisionBackground(ctx context.Context, t Todo) (*askFrom, str
 				!firstReview.IsZero() && !it.At.Before(firstReview) {
 				continue
 			}
-			if text := decisionformat.ClipWordSafe(oneLine(body.Text), 200); text != "" {
+			if text := clipWordSafe(oneLine(body.Text), 200); text != "" {
 				from.Message, from.ByAssistant = text, false
 				break
 			}
@@ -316,7 +316,7 @@ func outsideKind(a *acceptAsk) assistantwire.TodoDecisionOutsideKind {
 // decisionOriginShort returns a concise source title + date reference without quoting brief.Request.Text.
 // Full request context and stands live in backgroundText (inside the card's collapsible panel).
 func decisionOriginShort(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
-	return permconfirm.DecisionOriginShort(l, loc, a.OutsideID, string(outsideKind(a)), a.OutsideSource, a.From, decisionformat.ClipWordSafe)
+	return permconfirm.DecisionOriginShort(l, loc, a.OutsideID, string(outsideKind(a)), a.OutsideSource, a.From, clipWordSafe)
 }
 
 // backgroundText is a decision's one line of background: where its task came from, when, and where it stands. "" for

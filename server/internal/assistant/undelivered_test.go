@@ -334,7 +334,7 @@ func TestUndeliveredFromSignedOutDeviceIsDeleteOnly(t *testing.T) {
 func TestUndeliveredGivesUpThenRetryOrDelete(t *testing.T) {
 	s, f := newQuietServiceOn(t, &memStore{})
 	keepFor(t, s, "msg-1", "hello")
-	s.keptMessages().ChangeKept("conv1", "msg-1", func(m *keptMessage) { m.At = time.Now().Add(-undelivered.GiveUp - time.Minute) })
+	s.keptMessages().ChangeKept("conv1", "msg-1", func(m *keptMessage) { m.At = time.Now().Add(-undeliveredGiveUp - time.Minute) })
 	s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 	if q := undeliveredOf(t, s, "conv1"); len(q) != 1 || q[0].State != proto.UndeliveredFailed {
 		t.Fatalf("after the give-up time: %+v", q)

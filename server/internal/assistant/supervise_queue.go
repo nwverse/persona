@@ -92,7 +92,7 @@ func (s *Service) renderQueuedDigest(ctx context.Context, to string, list []prom
 		level = supervisionInfo
 	}
 	list = sortEntries(coalesceAgentSendReplyEntries(joinTurnReports(list)))
-	return supervisequeue.RenderSuperviseDigest(level, list, leader, background, here.promptContextDedupOn(), fresh, to != here.Main && !leader, escalatedIn(list), askedIn(list), s.notifyGate().QuietModeOn(ctx), int(askHoldFor.Minutes()), sigEscalated, sigLeaderStuck, sigOverdue, sigParkedDue, sigParkDecided, sigRecheck, sigUndecidable, sigOwnerCannot, sigCardlessWait, sigInbox)
+	return supervisequeue.RenderSuperviseDigest(level, list, leader, background, here.promptContextDedupOn(), fresh, to != here.Main && !leader, escalatedIn(list), askedIn(list), s.quietModeOn(ctx), int(askHoldFor.Minutes()), sigEscalated, sigLeaderStuck, sigOverdue, sigParkedDue, sigParkDecided, sigRecheck, sigUndecidable, sigOwnerCannot, sigCardlessWait, sigInbox)
 }
 
 // joinTurnReports delegates to supervisequeue.JoinTurnReports.

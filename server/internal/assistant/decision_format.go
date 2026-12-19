@@ -7,7 +7,28 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 )
 
-// Decision text primitives live in decisionformat; callers use that package directly.
+// The decision text helpers live in decisionformat (#25309); the root keeps its names for them.
+const (
+	decisionHeadlineMaxRunes        = decisionformat.HeadlineMaxRunes
+	decisionEvidenceMaxRunes        = decisionformat.EvidenceMaxRunes
+	decisionCardOptionsMaxRunes     = decisionformat.CardOptionsMaxRunes
+	decisionCardRecommendMaxRunes   = decisionformat.CardRecommendMaxRunes
+	decisionCardMetaMaxRunes        = decisionformat.CardMetaMaxRunes
+	decisionCardVerdictPrefixMargin = decisionformat.CardVerdictPrefixMargin
+	decisionOptionMinLeadsRunes     = decisionformat.OptionMinLeadsRunes
+	decisionCardFirstScreenMaxRunes = decisionformat.CardFirstScreenMaxRunes
+)
+
+var (
+	splitDecisionText     = decisionformat.Split
+	clipWordSafe          = decisionformat.ClipWordSafe
+	appendDecisionDetail  = decisionformat.AppendDetail
+	clipMultilineWordSafe = decisionformat.ClipMultilineWordSafe
+	clipMultilineRaw      = decisionformat.ClipMultilineRaw
+	closeOpenMarkdown     = decisionformat.CloseOpenMarkdown
+	cleanDecisionText     = decisionformat.Clean
+	isTokenRune           = decisionformat.IsTokenRune
+)
 
 // decisionHeadlineAndDetail resolves a decision ask's concise first-screen headline (<= 120 runes) and
 // collapsible detail text for both new (Headline + EvidenceDetail) and legacy (Reason-only) records.
@@ -16,11 +37,11 @@ func decisionHeadlineAndDetail(a *acceptAsk) (headline, detail string) {
 		return "", ""
 	}
 	if strings.TrimSpace(a.Headline) != "" {
-		head, overflow := decisionformat.Split(a.Headline, decisionformat.HeadlineMaxRunes)
-		return head, decisionformat.AppendDetail(overflow, a.EvidenceDetail)
+		head, overflow := splitDecisionText(a.Headline, decisionHeadlineMaxRunes)
+		return head, appendDecisionDetail(overflow, a.EvidenceDetail)
 	}
-	head, overflow := decisionformat.Split(a.Reason, decisionformat.HeadlineMaxRunes)
-	return head, decisionformat.AppendDetail(overflow, a.EvidenceDetail)
+	head, overflow := splitDecisionText(a.Reason, decisionHeadlineMaxRunes)
+	return head, appendDecisionDetail(overflow, a.EvidenceDetail)
 }
 
 func decisionFullQuestion(a *acceptAsk) string {

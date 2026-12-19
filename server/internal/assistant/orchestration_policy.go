@@ -585,7 +585,7 @@ func coveredByTaskOn(v Settings) bool { return v.on(featurechannel.FeatureCovere
 
 func (s *Service) verifiedOwnerRequestTurn(ctx context.Context, machine, session string) bool {
 	if machine == "" || session == "" || ctx.Value(asideCallerKey{}) != nil || isOutwardReader(ctx) ||
-		s.handedOver(session) || s.autopull.ReplenishTurnActive(s.autopullCanonMachine(machine), session) {
+		s.handedOver(session) || s.autopullReplenishTurnActive(machine, session) {
 		return false
 	}
 	return s.schedule().VerifiedOwnerTurn(ctx, machine, session)

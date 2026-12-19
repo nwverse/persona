@@ -355,8 +355,8 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 			}
 
 			_, preRunes, preBlocks, _, _, panelTitle, imgKeys, metricRows, panelMD := inspectVisualDecisionCard(t, after[0])
-			if preRunes > decisionformat.CardFirstScreenMaxRunes {
-				t.Fatalf("pre-button runes = %d, exceeds %d", preRunes, decisionformat.CardFirstScreenMaxRunes)
+			if preRunes > decisionCardFirstScreenMaxRunes {
+				t.Fatalf("pre-button runes = %d, exceeds %d", preRunes, decisionCardFirstScreenMaxRunes)
 			}
 			// Headline + meta cue (excluding option rows) must stay compact (<= 200 runes).
 			if len(preBlocks) < 2 {
@@ -1317,8 +1317,8 @@ func TestVisualEvidenceCardComponentAndByteCapStress(t *testing.T) {
 
 	cardJSON := s.decisionConclusionCard(context.Background(), todoNow(s, todo.ID), a).JSON()
 	_, preRunes, _, _, _, _, imgKeys, _, _ := inspectVisualDecisionCard(t, cardJSON)
-	if preRunes > decisionformat.CardFirstScreenMaxRunes {
-		t.Fatalf("stress pre-button runes = %d, exceeds %d", preRunes, decisionformat.CardFirstScreenMaxRunes)
+	if preRunes > decisionCardFirstScreenMaxRunes {
+		t.Fatalf("stress pre-button runes = %d, exceeds %d", preRunes, decisionCardFirstScreenMaxRunes)
 	}
 	if len(imgKeys) > visualEvidenceMaxScreenshots {
 		t.Fatalf("embedded img count = %d, exceeds cap %d", len(imgKeys), visualEvidenceMaxScreenshots)

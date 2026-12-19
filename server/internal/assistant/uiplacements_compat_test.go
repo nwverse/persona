@@ -56,7 +56,7 @@ func navigationService(t *testing.T, st Store) (*Service, *navigationHub) {
 func TestUIPlacementsLegacyNavigationDoesNotChangeTheNewRow(t *testing.T) {
 	store := &platformtest.MemStore{}
 	existing := []byte(`{"start":"inbox","tabs":[],"layout_mode":"retired_sidebar","overview":[{"section":"needs_you","hidden":true}]}`)
-	store.SetRaw(navprefshttp.Key, existing)
+	store.SetRaw(navigationKey, existing)
 	s, hub := navigationService(t, store)
 	call := func(method, path string, data []byte) []byte {
 		t.Helper()
@@ -74,7 +74,7 @@ func TestUIPlacementsLegacyNavigationDoesNotChangeTheNewRow(t *testing.T) {
 	if err := json.Unmarshal(call(http.MethodGet, path, nil), &initial); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := store.Raw(navprefshttp.Key); !bytes.Equal(got, existing) {
+	if got, _ := store.Raw(navigationKey); !bytes.Equal(got, existing) {
 		t.Fatalf("initialization changed the legacy setting: %s", got)
 	}
 	if len(initial.Layout.Baseline) != 2 {

@@ -424,7 +424,7 @@ func (s *Service) deferSupervisorSettle(ctx context.Context, r SessionRef, clien
 		case kept: // a retry the hub answers as kept: the entry waits on the kept message
 			if !old.kept || !old.keptSeen {
 				old.kept, old.keptSeen, old.keepBy = true, true, time.Time{}
-				if e := now.Add(undelivered.GiveUp + supervisorSettleTTL); e.After(old.expires) {
+				if e := now.Add(undeliveredGiveUp + supervisorSettleTTL); e.After(old.expires) {
 					old.expires = e
 				}
 				b.pending[key] = old
@@ -440,7 +440,7 @@ func (s *Service) deferSupervisorSettle(ctx context.Context, r SessionRef, clien
 	}
 	b.pruneLocked(now, 1)
 	if kept {
-		p.kept, p.keptSeen, p.expires = true, true, now.Add(undelivered.GiveUp+supervisorSettleTTL)
+		p.kept, p.keptSeen, p.expires = true, true, now.Add(undeliveredGiveUp+supervisorSettleTTL)
 	}
 	b.pending[key] = p
 }
@@ -503,7 +503,7 @@ func (s *Service) markSupervisorSettleKept(r SessionRef, clientMsgID string, kee
 		p.keepBy = keepBy
 	}
 	// A kept message is tried for a day before it is given up; the reap ends the entry when it fails sooner.
-	if e := now.Add(undelivered.GiveUp + supervisorSettleTTL); e.After(p.expires) {
+	if e := now.Add(undeliveredGiveUp + supervisorSettleTTL); e.After(p.expires) {
 		p.expires = e
 	}
 	b.pending[key] = p

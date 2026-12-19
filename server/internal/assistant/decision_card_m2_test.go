@@ -203,9 +203,9 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 			if panelIdx < 0 {
 				t.Fatalf("decision card missing collapsible_panel:\n%s", after[0])
 			}
-			if visibleRunes > decisionformat.CardFirstScreenMaxRunes {
+			if visibleRunes > decisionCardFirstScreenMaxRunes {
 				t.Errorf("visible first-screen runes before buttons = %d, want <= %d\nvisible blocks:\n%s",
-					visibleRunes, decisionformat.CardFirstScreenMaxRunes, strings.Join(visibleTexts, "\n---\n"))
+					visibleRunes, decisionCardFirstScreenMaxRunes, strings.Join(visibleTexts, "\n---\n"))
 			}
 			if len(visibleTexts) < 2 {
 				t.Fatalf("expected separate headline and options markdown blocks before buttons, got %v", visibleTexts)
@@ -215,8 +215,8 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 			if !strings.Contains(headlinePlain, tc.headline) {
 				t.Errorf("headline was needlessly chopped: got %q, want %q", headlinePlain, tc.headline)
 			}
-			if n := utf8.RuneCountInString(optionsPlain); n > decisionformat.CardOptionsMaxRunes {
-				t.Errorf("options block = %d runes, want <= %d:\n%s", n, decisionformat.CardOptionsMaxRunes, optionsPlain)
+			if n := utf8.RuneCountInString(optionsPlain); n > decisionCardOptionsMaxRunes {
+				t.Errorf("options block = %d runes, want <= %d:\n%s", n, decisionCardOptionsMaxRunes, optionsPlain)
 			}
 			for _, o := range tc.options {
 				if !strings.Contains(optionsPlain, o["label"]) {
@@ -327,8 +327,8 @@ func TestDecisionSchemaHeadlineAndEvidenceDetailSplit(t *testing.T) {
 		if a == nil {
 			t.Fatal("missing ask")
 		}
-		if n := utf8.RuneCountInString(a.Headline); n == 0 || n > decisionformat.HeadlineMaxRunes {
-			t.Fatalf("headline len=%d, want 1..%d (%q)", n, decisionformat.HeadlineMaxRunes, a.Headline)
+		if n := utf8.RuneCountInString(a.Headline); n == 0 || n > decisionHeadlineMaxRunes {
+			t.Fatalf("headline len=%d, want 1..%d (%q)", n, decisionHeadlineMaxRunes, a.Headline)
 		}
 		// Sentence boundary split keeps first complete sentence cleanly with no ellipsis.
 		wantHead := "Stage-1 backfill verified 1,516 rows on build 1.0.0.29 at 13:17 with zero duplicates across service-alpha."
@@ -601,8 +601,8 @@ func TestDecisionM2InvestigationFindingsLongNextClosure(t *testing.T) {
 			if ask.Reason != longNext {
 				t.Errorf("ask.Reason = %q, want exact unclipped f.Next %q", ask.Reason, longNext)
 			}
-			if n := utf8.RuneCountInString(ask.Headline); n == 0 || n > decisionformat.HeadlineMaxRunes {
-				t.Errorf("ask.Headline len = %d, want 1..%d (%q)", n, decisionformat.HeadlineMaxRunes, ask.Headline)
+			if n := utf8.RuneCountInString(ask.Headline); n == 0 || n > decisionHeadlineMaxRunes {
+				t.Errorf("ask.Headline len = %d, want 1..%d (%q)", n, decisionHeadlineMaxRunes, ask.Headline)
 			}
 			disposition := findingDisposition{ID: finding.ID, NeedsUser: child.ID}
 			if _, err := confirmTestFindings(s, todo.ID, r.Version, disposition); err != nil {
@@ -760,12 +760,12 @@ func TestDecisionM2CollapsibleMarkdownIntegrity(t *testing.T) {
 		preamble := strings.Repeat("Check summary line for service-alpha build 1.0.0.29 on cluster-b.\n", 28) // ~1876 runes
 		jsonBlock := "```json\n{\n  \"cluster\": \"cluster-b\",\n  \"rows_verified\": 1516,\n  \"duplicates\": 0,\n  \"residual_tables\": [],\n  \"next_slot\": \"13:17\",\n  \"notes\": \"" + strings.Repeat("ok ", 80) + "\"\n}\n```"
 		rawDetail := preamble + "\n" + jsonBlock
-		if utf8.RuneCountInString(rawDetail) <= decisionformat.EvidenceMaxRunes {
-			t.Fatalf("fixture len = %d, want > %d", utf8.RuneCountInString(rawDetail), decisionformat.EvidenceMaxRunes)
+		if utf8.RuneCountInString(rawDetail) <= decisionEvidenceMaxRunes {
+			t.Fatalf("fixture len = %d, want > %d", utf8.RuneCountInString(rawDetail), decisionEvidenceMaxRunes)
 		}
-		clipped := decisionformat.AppendDetail(rawDetail)
-		if n := utf8.RuneCountInString(clipped); n > decisionformat.EvidenceMaxRunes {
-			t.Errorf("clipped len = %d, want <= %d", n, decisionformat.EvidenceMaxRunes)
+		clipped := appendDecisionDetail(rawDetail)
+		if n := utf8.RuneCountInString(clipped); n > decisionEvidenceMaxRunes {
+			t.Errorf("clipped len = %d, want <= %d", n, decisionEvidenceMaxRunes)
 		}
 		if !strings.Contains(clipped, "```json\n{") {
 			t.Errorf("multiline json fence was flattened:\n%s", clipped[max(0, len(clipped)-300):])
@@ -917,8 +917,8 @@ func TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible(t *testi
 	if btnIdx < 0 {
 		t.Fatalf("missing action buttons row:\n%s", js)
 	}
-	if visibleRunes > decisionformat.CardFirstScreenMaxRunes {
-		t.Errorf("visible runes before buttons = %d, want <= %d", visibleRunes, decisionformat.CardFirstScreenMaxRunes)
+	if visibleRunes > decisionCardFirstScreenMaxRunes {
+		t.Errorf("visible runes before buttons = %d, want <= %d", visibleRunes, decisionCardFirstScreenMaxRunes)
 	}
 	if !deadlineVisibleOutsidePanel {
 		t.Errorf("auto-take deadline %q was hidden instead of shown outside collapsible_panel:\n%s", wantDeadline, js)
@@ -939,8 +939,8 @@ func TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible(t *testi
 			CostOfWaiting: "Delays tomorrow's 13:17 slot.", AskedAt: time.Now().UTC(),
 		}
 		wantLongDeadline := longAsk.deadlineText(i18n.En, s.location(context.Background()), time.Now(), todo.Agents)
-		if n := utf8.RuneCountInString(wantLongDeadline); n <= decisionformat.CardMetaMaxRunes {
-			t.Fatalf("expected deadline len > %d to exercise Meta overflow fallback, got %d (%q)", decisionformat.CardMetaMaxRunes, n, wantLongDeadline)
+		if n := utf8.RuneCountInString(wantLongDeadline); n <= decisionCardMetaMaxRunes {
+			t.Fatalf("expected deadline len > %d to exercise Meta overflow fallback, got %d (%q)", decisionCardMetaMaxRunes, n, wantLongDeadline)
 		}
 		longJS := s.conclusionCard(context.Background(), todo, longAsk).JSON()
 		assertStyledDecisionPanelAndCardLimits(t, longJS, false)
@@ -1238,8 +1238,8 @@ func TestDecisionCardDirectTodoLinkAndNoDeadOverflow(t *testing.T) {
 								visibleRunes += visibleCardMarkdownRunes(content)
 							}
 						}
-						if visibleRunes > decisionformat.CardFirstScreenMaxRunes {
-							t.Errorf("pending card visible runes before buttons = %d, want <= %d", visibleRunes, decisionformat.CardFirstScreenMaxRunes)
+						if visibleRunes > decisionCardFirstScreenMaxRunes {
+							t.Errorf("pending card visible runes before buttons = %d, want <= %d", visibleRunes, decisionCardFirstScreenMaxRunes)
 						}
 					}
 					wantTodoURL := "https://hub.example.invalid/persona/todos/" + todo.ID
@@ -1506,16 +1506,16 @@ func TestDecisionCardExtremeWorstCaseGracefulDegradation(t *testing.T) {
 		"Cancels the current rollout candidate, rolls back staging feature flags on service-alpha, and schedules a fresh planning review for next sprint.",
 	}
 	opts := []DecisionOption{
-		{Label: "Enable full multi-shard daily rollout and submit audit access", LeadsTo: decisionformat.ClipWordSafe(fullLeads[0], decisionOptionLeadsToMaxRunes)},
-		{Label: "Enable partial shard-1 and shard-2 rollout with shard-3 shadow", LeadsTo: decisionformat.ClipWordSafe(fullLeads[1], decisionOptionLeadsToMaxRunes)},
-		{Label: "Run 48-hour dry-run checksum replay on cluster-b staging first", LeadsTo: decisionformat.ClipWordSafe(fullLeads[2], decisionOptionLeadsToMaxRunes)},
-		{Label: "Keep schedule paused and merge code refactoring changes only", LeadsTo: decisionformat.ClipWordSafe(fullLeads[3], decisionOptionLeadsToMaxRunes)},
-		{Label: "Cancel rollout candidate and defer planning until next sprint", LeadsTo: decisionformat.ClipWordSafe(fullLeads[4], decisionOptionLeadsToMaxRunes)},
+		{Label: "Enable full multi-shard daily rollout and submit audit access", LeadsTo: clipWordSafe(fullLeads[0], decisionOptionLeadsToMaxRunes)},
+		{Label: "Enable partial shard-1 and shard-2 rollout with shard-3 shadow", LeadsTo: clipWordSafe(fullLeads[1], decisionOptionLeadsToMaxRunes)},
+		{Label: "Run 48-hour dry-run checksum replay on cluster-b staging first", LeadsTo: clipWordSafe(fullLeads[2], decisionOptionLeadsToMaxRunes)},
+		{Label: "Keep schedule paused and merge code refactoring changes only", LeadsTo: clipWordSafe(fullLeads[3], decisionOptionLeadsToMaxRunes)},
+		{Label: "Cancel rollout candidate and defer planning until next sprint", LeadsTo: clipWordSafe(fullLeads[4], decisionOptionLeadsToMaxRunes)},
 	}
 	ask := acceptAsk{
 		Conclusion: true, Outcome: outcomeDecide, Headline: longHeadline, Reason: longHeadline,
-		EvidenceDetail: decisionformat.AppendDetail(longEvidence), Recommend: opts[0].Label, WhyOwner: whyVisible, Options: opts,
-		OptionLeadsFull: fullLeads, CostOfWaiting: decisionformat.ClipWordSafe(longCost, decisionCostOfWaitingMaxRunes), CostOfWaitingFull: longCost,
+		EvidenceDetail: appendDecisionDetail(longEvidence), Recommend: opts[0].Label, WhyOwner: whyVisible, Options: opts,
+		OptionLeadsFull: fullLeads, CostOfWaiting: clipWordSafe(longCost, decisionCostOfWaitingMaxRunes), CostOfWaitingFull: longCost,
 		Link:    "https://code.example.com/team/service-alpha/-/merge_requests/309",
 		From:    &askFrom{Title: "Region-B rollout", Message: "Coordinate multi-shard cutover and audit sign-off.", At: time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)},
 		AskedAt: time.Now().UTC(),
@@ -1546,14 +1546,14 @@ func TestDecisionCardExtremeWorstCaseGracefulDegradation(t *testing.T) {
 	if btnIdx < 0 || len(preBlocks) < 2 {
 		t.Fatalf("missing buttons or pre-button blocks (btnIdx=%d blocks=%d):\n%s", btnIdx, len(preBlocks), js)
 	}
-	if got := visibleCardMarkdownRunes(preBlocks[0]); got > decisionformat.HeadlineMaxRunes+decisionformat.CardVerdictPrefixMargin {
-		t.Errorf("headline block = %d runes, want <= %d", got, decisionformat.HeadlineMaxRunes+decisionformat.CardVerdictPrefixMargin)
+	if got := visibleCardMarkdownRunes(preBlocks[0]); got > decisionHeadlineMaxRunes+decisionCardVerdictPrefixMargin {
+		t.Errorf("headline block = %d runes, want <= %d", got, decisionHeadlineMaxRunes+decisionCardVerdictPrefixMargin)
 	}
-	if got := visibleCardMarkdownRunes(preBlocks[1]); got > decisionformat.CardOptionsMaxRunes {
-		t.Errorf("options block = %d runes, want <= %d:\n%s", got, decisionformat.CardOptionsMaxRunes, preBlocks[1])
+	if got := visibleCardMarkdownRunes(preBlocks[1]); got > decisionCardOptionsMaxRunes {
+		t.Errorf("options block = %d runes, want <= %d:\n%s", got, decisionCardOptionsMaxRunes, preBlocks[1])
 	}
-	if totalPreRunes > decisionformat.CardFirstScreenMaxRunes {
-		t.Errorf("total pre-button runes = %d, want <= %d", totalPreRunes, decisionformat.CardFirstScreenMaxRunes)
+	if totalPreRunes > decisionCardFirstScreenMaxRunes {
+		t.Errorf("total pre-button runes = %d, want <= %d", totalPreRunes, decisionCardFirstScreenMaxRunes)
 	}
 
 	allSource := longHeadline + " " + longCost + " " + longEvidence
@@ -1602,7 +1602,7 @@ func TestFitDecisionOptionsWaterFillAndEdgeCases(t *testing.T) {
 			Conclusion: true, Outcome: outcomeDecide, Headline: "Enable daily schedule on cluster-b?",
 			Reason: "Enable daily schedule on cluster-b?", Recommend: "Enable", WhyOwner: whyPriority,
 			Options: []DecisionOption{
-				{Label: "Enable", LeadsTo: decisionformat.ClipWordSafe(longLeads, decisionOptionLeadsToMaxRunes)},
+				{Label: "Enable", LeadsTo: clipWordSafe(longLeads, decisionOptionLeadsToMaxRunes)},
 				{Label: "Hold", LeadsTo: ""},
 			},
 			OptionLeadsFull: []string{longLeads, ""}, AskedAt: time.Now().UTC(),

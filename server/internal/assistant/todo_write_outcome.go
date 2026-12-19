@@ -25,6 +25,7 @@ import (
 
 // codeSendInDoubt is the code of a to-do write whose words may be with its Agent already, or are: it is never sent
 // again by itself, and its words say to look first.
+const codeSendInDoubt = assistantwire.CodeSendInDoubt
 
 // wordsSent is a to-do write that failed after its words reached the Agent: the routed item, or the decision they
 // answer, could not be recorded (the to-do may have been deleted meanwhile).
@@ -66,7 +67,7 @@ var (
 // and what failed as the detail. Never a 2xx: the hub reads a 2xx as delivered.
 func writeInDoubt(w http.ResponseWriter, status int, err error, delivered string, keys map[string]string) {
 	l := i18n.OfWriter(w)
-	body := apierr.LocalizedBody(status, assistantwire.CodeSendInDoubt, i18n.ErrEnglish(keys[delivered]), l)
+	body := apierr.LocalizedBody(status, codeSendInDoubt, i18n.ErrEnglish(keys[delivered]), l)
 	body["delivered"], body["retryable"] = delivered, false
 	body["detail"] = clip(oneLine(i18n.Localize(err, l)), 300)
 	apierr.WriteBody(w, status, body)

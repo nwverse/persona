@@ -25,9 +25,11 @@ func (s *Service) trackRoutes() {
 }
 
 // trackTitleMax bounds a track's title, in characters (space_context.go reads it).
+const trackTitleMax = trackapi.TitleMax
 
 // trackRhythmCreatedBy marks a scheduled task made from a track's rhythm (Task.CreatedBy). Only the root's tests read
 // it under this name (track_settings_test.go).
+const trackRhythmCreatedBy = trackapi.RhythmCreatedBy
 
 // wireTrack is e as the apps see it. Only the root's tests call it (custody_ledger_test.go).
 func wireTrack(e trackEntry) assistantwire.Track { return trackapi.WireTrack(&trackRow{e}) }

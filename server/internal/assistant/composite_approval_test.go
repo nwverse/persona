@@ -331,8 +331,8 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 				}
 			}
 		}
-		if preButtonRunes > decisionformat.CardFirstScreenMaxRunes {
-			t.Fatalf("pre-button markdown = %d runes, exceeds %d", preButtonRunes, decisionformat.CardFirstScreenMaxRunes)
+		if preButtonRunes > decisionCardFirstScreenMaxRunes {
+			t.Fatalf("pre-button markdown = %d runes, exceeds %d", preButtonRunes, decisionCardFirstScreenMaxRunes)
 		}
 		if !strings.Contains(cardJSON, "Includes one-shot bot send to "+targetGroup) {
 			t.Errorf("decision card missing visible follow-up notice for %s:\n%s", targetGroup, cardJSON)

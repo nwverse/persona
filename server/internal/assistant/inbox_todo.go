@@ -252,7 +252,7 @@ func (s *Service) inboxTodoRoutes() {
 // confirmTodo adds the confirmed to-do suggestion (title text, due as the user left it) and files the row as turned into
 // it, as the manual way does: one tap, nothing more to ask.
 func (s *Service) confirmTodo(ctx context.Context, it *InboxItem, text, due string, fields db.PersonalTodoFieldsEdit, sourceNote *string) (InboxItem, error) {
-	title := textfmt.ClipRunes(strings.TrimSpace(text), inboxTodoTitleMax)
+	title := clipRunesTo(strings.TrimSpace(text), inboxTodoTitleMax)
 	if err := inboxreconcile.CheckSuggestedDue(due); err != nil || title == "" {
 		return InboxItem{}, errTodoSuggestion
 	}

@@ -92,7 +92,7 @@ func (b *inboxBook) mergeReleaseMembers(items []*InboxItem, now time.Time, sv *I
 		}
 		if it.Context != "" && it.Context != sv.Context {
 			combined := sv.Context + "\n\n" + it.Context
-			sv.Context = textfmt.ClipRunes(combined, mergeCtxMax)
+			sv.Context = clipRunesTo(combined, mergeCtxMax)
 			sv.ReplyContextTruncated = sv.ReplyContextTruncated || sv.Context != combined
 		}
 		entries = append(entries, listedChain(it)...)
@@ -186,7 +186,7 @@ func (b *inboxBook) replaceContextKeepingMergedMembers(it *InboxItem, context st
 		return
 	}
 	combined := strings.Join(members, "\n\n") + "\n\n" + context
-	it.Context = textfmt.ClipRunes(combined, mergeCtxMax)
+	it.Context = clipRunesTo(combined, mergeCtxMax)
 	it.ReplyContextTruncated = it.ReplyContextTruncated || it.Context != combined
 	resetReplyPolicyClassification(it)
 }
@@ -288,7 +288,7 @@ func (b *inboxBook) followMerged(changed []*InboxItem, now time.Time) []*InboxIt
 		sv.ReplyContextTruncated = replyPolicyContextTruncated(sv) || replyPolicyContextTruncated(it)
 		if it.Context != "" {
 			combined := it.Context + "\n\n" + sv.Context
-			sv.Context = textfmt.ClipRunes(combined, mergeCtxMax)
+			sv.Context = clipRunesTo(combined, mergeCtxMax)
 			sv.ReplyContextTruncated = sv.ReplyContextTruncated || sv.Context != combined
 		}
 		sv.TriagedAt, sv.RuleOf = "", ""

@@ -426,7 +426,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if s.exitPolicy(ctx, a.Title+"\n"+a.Body, self, space).Redact {
 			a.Title, a.Body = s.redactedNotice(ctx, s.lang(ctx), space)
 		}
-		if s.autopull.QuietTurnActive(s.autopullCanonMachine(machine), self) {
+		if s.autopullQuietTurnActive(machine, self) {
 			// Code-level quiet-hours suppression for internal autopull wakes: notify_user is never a
 			// native P0 owner-approval card, so suppress both phone pushes and chat channel copies
 			// without promoting the supervision turn.
@@ -2311,7 +2311,7 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 		}
 	}
 	r.Pending, r.ApprovalID, r.EditedFrom = false, "", "" // only internal detachable-hook release/grant sets pending/approval_id/edited_from
-	if mine, err := s.sessionReviewComp().Action(ctx, a.InteractionID, r); mine {
+	if mine, err := s.sessionReviewAction(ctx, a.InteractionID, r); mine {
 		return ActionResult{OK: err == nil}, err
 	}
 	if mine, err := s.toolLoopAnswer(ctx, a.InteractionID, r); mine {

@@ -91,7 +91,7 @@ func (s *Service) applyTodosV2PushAttention(ctx context.Context, n *Notification
 	if s == nil || n == nil {
 		return
 	}
-	if trackdispatch.CardPush(*n) || n.CardID != "" || n.Asked || n.Level == assistantwire.LevelP0 {
+	if cardPush(*n) || n.CardID != "" || n.Asked || n.Level == assistantwire.LevelP0 {
 		return
 	}
 	cfg := s.settings(ctx)
@@ -99,7 +99,7 @@ func (s *Service) applyTodosV2PushAttention(ctx context.Context, n *Notification
 	if qh := cfg.todosV2QuietHours(); qh != "" {
 		if win, ok := settings.ParseQuietHours(qh); ok {
 			if win.Contains(now.In(zoneOf(cfg.Timezone))) {
-				n.Level = trackdispatch.CappedLevel(n.Kind, n.Level, assistantwire.LevelP2)
+				n.Level = cappedLevel(n.Kind, n.Level, assistantwire.LevelP2)
 				return
 			}
 		}
@@ -112,7 +112,7 @@ func (s *Service) applyTodosV2PushAttention(ctx context.Context, n *Notification
 		last, seen := st.lastPushBy[bucket]
 		if seen && !now.Before(last) && now.Sub(last) < window {
 			st.mu.Unlock()
-			n.Level = trackdispatch.CappedLevel(n.Kind, n.Level, assistantwire.LevelP2)
+			n.Level = cappedLevel(n.Kind, n.Level, assistantwire.LevelP2)
 			return
 		}
 		st.lastPushBy[bucket] = now

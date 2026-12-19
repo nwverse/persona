@@ -749,7 +749,7 @@ func (s *Service) removeTodoCheckedOpts(ctx context.Context, id string, check fu
 		s.todoGonePersist(goneSnap)
 		s.forgetLocalTodoCategory(id)
 		if recordReplenishDelete {
-			s.recordAutopullReplenishTodoDeleted(ctx, *goneSnap, s.autopull.Now())
+			s.recordAutopullReplenishTodoDeleted(ctx, *goneSnap, s.autopullNow())
 		}
 	}
 	s.autonomyEngine().RetireTodo(s.store(), id)

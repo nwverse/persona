@@ -50,6 +50,7 @@ func (s *Service) hideAgentIntroducedUnread(ctx context.Context) bool {
 	return s.agentPrefs().HideAgentIntroducedUnread(ctx)
 }
 func (s *Service) setPins(p assistantwire.Pins) { s.agentPrefs().SetPins(p) }
+func (s *Service) pinsNow() assistantwire.Pins  { return s.agentPrefs().PinsNow() }
 func (s *Service) setHubDeleted(d assistantwire.DeletedSessions) bool {
 	return s.agentPrefs().SetHubDeleted(d)
 }

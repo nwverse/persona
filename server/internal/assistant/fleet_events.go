@@ -692,7 +692,7 @@ func (s *Service) fleetUpReset(ctx context.Context, resetSent bool) {
 	// active callers, including an ask_user started while the connection came up.
 	s.pubMu.Lock()
 	reviewInteractions, complete := s.sessionReviewInteractions(ctx)
-	s.reconcilePhoneAsks(reviewInteractions, func(id string) bool { return complete && s.sessionReviewComp().Possible(id) })
+	s.reconcilePhoneAsks(reviewInteractions, func(id string) bool { return complete && s.sessionReviewPossible(id) })
 	s.pubMu.Unlock()
 	s.seedFleetSessionViews(ctx)
 	for _, m := range s.fleetMachines() {
@@ -748,11 +748,11 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		if json.Unmarshal(params, &p) != nil || p.Pins == nil {
 			return true // an older hub's or empty: the ones handed over last stay
 		}
-		before := s.agentPrefs().PinsNow().Sessions
+		before := s.pinsNow().Sessions
 		s.setPins(*p.Pins)
 		// A pinned session counts for no space (spaceorder): each list is told again with its spaces in the new order
 		// (only the ones that changed go out), so a pin or unpin moves spaces at once. Pinned spaces order nothing.
-		if !slices.Equal(before, s.agentPrefs().PinsNow().Sessions) {
+		if !slices.Equal(before, s.pinsNow().Sessions) {
 			for _, m := range s.fleetMachines() {
 				s.publishSessions(m.ID)
 			}

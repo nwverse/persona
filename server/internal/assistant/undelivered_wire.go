@@ -39,6 +39,8 @@ func (s *Service) keptMessages() *undelivered.Component {
 // s.undelivered.mu around the reads.
 type keptMessage = undelivered.KeptMessage
 
+const undeliveredGiveUp = undelivered.GiveUp
+
 func (s *Service) undeliveredLocked(ctx context.Context) bool {
 	return s.keptMessages().LoadLocked(ctx)
 }

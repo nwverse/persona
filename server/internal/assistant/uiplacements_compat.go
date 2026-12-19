@@ -10,6 +10,8 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr"
 )
 
+const navigationKey = navprefshttp.Key
+
 type navigationChangedEvent struct {
 	Type string `json:"type"`
 	navprefs.Record
@@ -40,7 +42,7 @@ func (s *Service) showInSidebar(ctx context.Context, keys []string) error {
 	s.navMu.Lock()
 	defer s.navMu.Unlock()
 	var n navprefs.Record
-	if _, err := st.Setting(ctx, navprefshttp.Key, &n); err != nil {
+	if _, err := st.Setting(ctx, navigationKey, &n); err != nil {
 		return err
 	}
 	pages := navprefs.Pages{Order: []string{}, Shown: []string{}, Hidden: []string{}}
@@ -68,7 +70,7 @@ func (s *Service) showInSidebar(ctx context.Context, keys []string) error {
 		return err
 	}
 	n.Pages = &pages
-	if err := st.PutSetting(ctx, navprefshttp.Key, n); err != nil {
+	if err := st.PutSetting(ctx, navigationKey, n); err != nil {
 		return err
 	}
 	s.broadcastEvent(ctx, navigationChangedEvent{Type: "navigation", Record: navprefs.Record{Pages: n.Pages}})

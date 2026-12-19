@@ -186,6 +186,10 @@ func (s *Service) attachConversationTopicSummaries(ctx context.Context, defaultM
 	return s.topics().AttachSummaries(ctx, defaultMachine, space, convs)
 }
 
+const conversationTopicsFilterNeedsAction = topics.FilterNeedsAction
+
+var errConversationTopicsUnavailable = topics.ErrUnavailable
+
 func filterConversationsByTopics(convs []proto.Session, filter string) []proto.Session {
 	return topics.FilterConversations(convs, filter)
 }

@@ -509,7 +509,7 @@ func assertNoMidWordCut(t *testing.T, label, text, source string) {
 		runes := []rune(prefix)
 		end := len(runes)
 		start := end
-		for start > 0 && decisionformat.IsTokenRune(runes[start-1]) {
+		for start > 0 && isTokenRune(runes[start-1]) {
 			start--
 		}
 		if start == end {
@@ -540,8 +540,8 @@ func containsWholeToken(source, tok string) bool {
 		if !match {
 			continue
 		}
-		leftOK := i == 0 || !decisionformat.IsTokenRune(sr[i-1])
-		rightOK := i+len(tr) == len(sr) || !decisionformat.IsTokenRune(sr[i+len(tr)])
+		leftOK := i == 0 || !isTokenRune(sr[i-1])
+		rightOK := i+len(tr) == len(sr) || !isTokenRune(sr[i+len(tr)])
 		if leftOK && rightOK {
 			return true
 		}

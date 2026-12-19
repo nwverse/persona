@@ -84,7 +84,7 @@ func (s *Service) spaceContext(ctx context.Context, slug, sessionID string) stri
 	}
 	hello := s.hello(ctx)
 	c := prompts.SpaceContext{Now: time.Now().In(s.location(ctx)), Health: health, Language: answerLanguage(hello.Locale),
-		Title: textfmt.Cut(oneLine(title), trackapi.TitleMax), Owner: textfmt.Cut(oneLine(hello.Owner), spaceOwnerMax)}
+		Title: textfmt.Cut(oneLine(title), trackTitleMax), Owner: textfmt.Cut(oneLine(hello.Owner), spaceOwnerMax)}
 	c.Zone = c.Now.Location().String()
 	var name string
 	c.Role, c.SpaceSupervisorID, name = s.supervisors(ctx).SpaceContextRole(ctx, slug, sessionID)

@@ -74,7 +74,7 @@ func closeoutWork(c proto.Closeout, artifacts []proto.WorkArtifact, lang i18n.La
 	var wait string
 	switch {
 	case closeoutWaitsOnPerson(c):
-		wait = textfmt.CmpOr(c.Waiting, c.Missing)
+		wait = cmpOr(c.Waiting, c.Missing)
 	case c.Status == proto.CloseoutBlocked:
 		wait = c.Waiting
 	}

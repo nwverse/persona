@@ -95,7 +95,7 @@ func closeoutLine(c proto.Closeout, lang i18n.Lang) string {
 			return i18n.T(lang, "assistant-agents_triage.closeout_not_deployed")
 		}
 	}
-	text := textfmt.CmpOr(c.Missing, c.Waiting)
+	text := cmpOr(c.Missing, c.Waiting)
 	if text == "" && len(c.Did) > 0 {
 		text = c.Did[0]
 	}

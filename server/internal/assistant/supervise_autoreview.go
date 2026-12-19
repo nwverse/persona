@@ -988,7 +988,7 @@ func (s *Service) pruneCodeReviewBudgets(ctx context.Context) {
 		a := t.Supervision.AutoReview
 		active[[2]string{a.MachineID, a.SessionID}] = true
 	}
-	if reviews, err := s.sessionReviewComp().Records(ctx); err == nil {
+	if reviews, err := s.sessionReviewRecords(ctx); err == nil {
 		for _, e := range reviews {
 			if e.State == sessionReviewRunning && e.ReviewerID != "" {
 				active[[2]string{e.MachineID, e.ReviewerID}] = true
@@ -1042,7 +1042,7 @@ func (s *Service) reviewerSessionsLocked() map[[2]string]bool {
 
 // mustSessionReviews returns the persisted explicit-review records when the store can be read, otherwise none.
 func mustSessionReviews(s *Service) []sessionReview {
-	reviews, _ := s.sessionReviewComp().Records(context.Background())
+	reviews, _ := s.sessionReviewRecords(context.Background())
 	return reviews
 }
 func (s *Service) isReviewer(machine, sid string) bool {
