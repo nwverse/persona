@@ -430,6 +430,15 @@ data class NavigationEvent(val record: NavigationRecord) : ServerEvent {
     val overview get() = record.overview
 }
 
+/** Content-free broadcast when a water or protein intake record is added or undone (`docs/protocol/protocol.md`). */
+data object HealthIntakeEvent : ServerEvent
+
+/** Content-free broadcast when Health tracked items change (`docs/protocol/protocol.md`). */
+@Serializable
+data class HealthItemsEvent(
+    val revision: Long? = null,
+) : ServerEvent
+
 /** Broadcast when the default manager updates the Workspace Board (`server/internal/assistant/workspace_board.go`). */
 @Serializable
 data class WorkspaceBoardEvent(
@@ -614,6 +623,10 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                 manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
             )
             "push_grading" -> PushGradingEvent
+            "health_intake" -> HealthIntakeEvent
+            "health_items" -> HealthItemsEvent(
+                revision = (obj["revision"] as? JsonPrimitive)?.longOrNull,
+            )
             "model_profile" -> input.json.decodeFromJsonElement<ModelProfileChangedEvent>(obj)
             "persona_session_filter" -> PersonaSessionFilterEvent(
                 machineId = (obj["machine_id"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
@@ -720,6 +733,10 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                 value.manager?.takeIf(String::isNotBlank)?.let { put("manager", it) }
             }
             PushGradingEvent -> "push_grading" to JsonObject(emptyMap())
+            HealthIntakeEvent -> "health_intake" to JsonObject(emptyMap())
+            is HealthItemsEvent -> "health_items" to buildJsonObject {
+                value.revision?.let { put("revision", it) }
+            }
             is ModelProfileChangedEvent -> "model_profile" to output.json.encodeToJsonElement(value)
             is PersonaSessionFilterEvent -> "persona_session_filter" to buildJsonObject {
                 value.machineId?.takeIf(String::isNotBlank)?.let { put("machine_id", it) }

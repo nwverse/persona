@@ -142,7 +142,7 @@ internal fun isAssistantPath(url: HttpUrl): Boolean {
 }
 
 /** `…/api/v1/assistant/<segment>…` routes that are the default manager's whichever assistant the page shows. */
-private val DefaultManagerAssistantRoutes = setOf("tracks", "track-kinds", "extension-trust")
+private val DefaultManagerAssistantRoutes = setOf("tracks", "track-kinds", "extension-trust", "health")
 
 /**
  * The requests that are the current assistant's (docs/assistant/managers.md "Clients"): the assistant page's

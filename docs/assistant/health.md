@@ -1,7 +1,7 @@
 # Health space (#2691)
 
 Health-related chats are split out of the assistant's main chat into a separate **Health** space: its own entry point, its own chat directory, its own memory.
-The first version is modeled on ChatGPT Health and starts with the hub and the web (#2789); the iOS and Mac entry points then reuse the same APIs (#2901). Android has a minimal entry (#4329): its health chats and a new health chat page.
+The first version is modeled on ChatGPT Health and starts with the hub and the web (#2789); the iOS, Mac (#2901) and Android (#4052, initial entry #4329) clients reuse the same APIs.
 
 ## Health items
 
@@ -104,8 +104,8 @@ With a separate directory, Claude Code's per-directory auto memory, CLAUDE.md an
 
 | What ChatGPT Health does | What Persona v1 does | Later |
 | --- | --- | --- |
-| A separate Health entry in the sidebar (desktop) / menu (phone), opening an independent space ([1]) | A separate **Health** entry in the web sidebar, `/health`; **Health** in the iOS, Mac and Android assistant sidebar | Android: the rest of the Health home (memory, reports, sources) |
-| Health home: recent data and trends, synced records, suggested questions, past health chats, connected accounts ([2]) | Health home: Today with water and protein, Activity rings on iPhone, trends on iPhone and iPad with Apple Health data, data sources, suggested questions, past health chats and health memory | More connected data sources |
+| A separate Health entry in the sidebar (desktop) / menu (phone), opening an independent space ([1]) | A separate **Health** entry in the web sidebar, `/health`; **Health** in the iOS, Mac and Android assistant sidebar | |
+| Health home: recent data and trends, synced records, suggested questions, past health chats, connected accounts ([2]) | Health home: Today with water and protein, Activity rings on iPhone, on-device trends on iPhone, iPad (Apple Health) and Android (Health Connect), checkup and workout reports, data sources, suggested questions, past health chats and health memory | More connected data sources |
 | Health memory is stored separately and does not flow back into regular chats; users can view and delete it ([3]) | The Health space has its own directory and its auto memory belongs only to it; viewable and deletable on the web; the main chat's tools cannot see health chats | Give the Health space only health-related tools |
 | Talking about health in a regular chat suggests moving to Health ([4]) | Not done | Suggest "Continue in Health" when the main chat touches on health |
 | Connected data is not used for training, with extra encryption and isolation ([5]) | All data stays on your own hub and computers; `kb_update` from a health chat is rejected (blocked in code); not sending to other chats relies on chat tools only accepting the same space; push and `phone_notify` notifications carry no health content; handing to an Agent, sending email and Lark each need confirmation on the phone ("outbound") | More data sources: medical records, checkup report uploads, heart rate / HRV from recordings (#1950) |
@@ -729,13 +729,13 @@ Verification image removed; see the associated PR.
 - The sidebar's **Recent**, **Archived** and search do not list health chats (`AssistantLists` splits by `Session.assistantSpace`; health ones are in `AppModel.healthConversations`).
 - Screenshot arguments: `-tab assistant -openAssistantPage health` (new shell: `-openShellPage health`); both still open the home. Tests: `PersonaTests/HealthModelTests`, `PersonaUITests/HealthEntryUITests`, and the Health upload case in `TreeSwapFoldTests`.
 
-## Android entry point (#4329)
+## Android Health space (#4052, initial entry #4329)
 
-- Entry: **Health** below **Knowledge** in the assistant drawer (not in demo mode). It opens the Health home immediately, whether or not there are previous chats ("Entering Health" above; `AssistantScreen.kt` `openHealth`). The page loads its history in the background.
-- Health home (the new health chat page): the hero line, the input box and the space's past chats (`HealthEntry.history`, newest first, tap to open). The first message starts the chat with `POST /api/v1/assistant/conversations?space=health` and `"space":"health"`, never `main`. The box takes no files (they would go to the main chat's machine, outside the Health space) and has no launcher picker.
-- In a health chat the top bar's new chat button reads **New health chat** and opens that page. Health chats pushed live (`space: "health"`) stay out of the main chat lists.
-- Requests carry `?space=health` on the URL, so the hub client sends no manager header: the space is the default manager's, as on the web.
-- Tests: `HealthEntryTest`, `HealthEntryScreenTest` (feature/assistant), `InboxAssistantTransportTest.theHealthSpaceListsAndStartsItsChatsByName`, `HubManagerHeaderTest`, `SpaceConversationsTest`.
+- Entry: **Health** below **Knowledge** in the assistant drawer (not in demo mode). It opens the Health home immediately, whether or not there are previous chats ("Entering Health" above; `AssistantScreen.kt` `openHealth`), while loading remote sections and on-device Health Connect trends in the background.
+- Health home (`android/feature/assistant/src/main/kotlin/persona/feature/assistant/health/HealthSpaceScreen.kt`): Today water and protein intake with one-tap cup logging, custom entry, optimistic undo/retry and `health.items` editing (Water, Protein and Trends; hidden/platform items and unknown future IDs are preserved in order on save, with 409 revision conflict recovery), past health chats (`HealthEntry.history`, newest first) and quick-start prompts, on-device Health Connect trends (`HealthTrendsBridge.kt`, 7/30-day steps, heart rate, sleep and weight charts plus permission/unavailable/empty states), checkup reports (list, PDF/image upload to `POST /api/v1/machines/{mid}/files?dest=health`, Markdown record viewer, permanent delete and 409 `node_outdated` handling), on-device workout report submission (`POST /api/v1/assistant/health/workouts`), and Health-isolated memory & privacy sources.
+- The bottom composer starts a new health chat with `POST /api/v1/assistant/conversations?space=health` and `"space":"health"`, never `main`. In a health chat the top bar's new chat button reads **New health chat** and returns to the Health home. Health chats pushed live (`space: "health"`) stay out of the main chat lists.
+- Default-manager scoping: all Health requests always belong to the hub's default manager regardless of which secondary assistant is shown in the sidebar (`HubHttpClient.kt` `DefaultManagerAssistantRoutes` + `HttpHealthApi.kt` running under `RequestManager("")`, sending no `X-Persona-Manager` header). Switching hubs or changing the hub's default manager resets all remote Health state and cancels in-flight requests (`HealthSpaceStore.kt`), and an offline secondary manager never marks the Health space offline. Older hubs lacking intake/items/reports routes degrade gracefully while keeping Health chats and on-device trends available.
+- Tests: `HealthApiContractTest` (`:core:contracts`), `HttpHealthApiTest` and `HubManagerHeaderTest` (`:core:hub`), `HealthTrendsMapperTest` (`:platform:phonetools`), `HealthEntryTest`, `HealthEntryScreenTest`, `HealthSpaceStoreTest`, `HealthSpaceUiTest` and `HealthSpaceShotsTest` (`:feature:assistant`), `InboxAssistantTransportTest.theHealthSpaceListsAndStartsItsChatsByName`, `SpaceConversationsTest`.
 
 ## Charts (#3140, #30024)
 
@@ -787,7 +787,7 @@ Checkup reports are usually PDFs dozens of pages long. If only the chat history 
   View the structured record, open the original or delete. Deletion is permanent and removes both original and record; **content already mentioned in chats and health memory is not deleted with them**, as the confirmation explains. Names must identify a single regular file in `reports/`; symlinks, directories and `../` are rejected.
   On the web it is on the home page (`modules/health/HealthReports.tsx`); iOS / Mac use a separate page (`HealthReportsView.swift`). An old node returns 409 `node_outdated`, which the page displays. APIs live in `server/internal/devices/healthreports.go`, forwarded by hub (`devicewire.Routes`).
   Screenshot arguments: `-openReportRecord YES` (open the first report's record directly), `-showReportDelete YES` (show delete confirmation directly), both starting from the reports page.
-- Not yet: Android (its Health entry has no reports section and its box takes no files, #4329).
+- Android (#4052): the Checkup reports section on the Health home (`HealthReportsSection.kt`) lists reports, opens structured Markdown records, permanently deletes reports, surfaces 409 `node_outdated`, and uploads PDFs or images to `POST /api/v1/machines/{mid}/files?dest=health` (up to 25 MB on-device read cap) before starting a Health conversation with the shell-quoted path (`ComposerMessage.quotePath`).
 
 ## Not in v1
 
@@ -807,7 +807,7 @@ Checkup reports are usually PDFs dozens of pages long. If only the chat history 
 - Suggest "Continue in Health" when the main chat touches on health.
 - diet-advice push notifications go into the Health space.
 - The main chat reading the health directory via Bash or via Codex: block it fully with a sandbox or OS-level isolation (after #3282).
-- More data sources: medical records, checkup report upload on Android (web and iOS: see "Checkup reports" above), heart rate / HRV from recordings (#1950).
+- More data sources: medical records, heart rate / HRV from recordings (#1950).
 
 ## How to verify
 

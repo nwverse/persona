@@ -348,6 +348,8 @@ private class AssistantSessionViewState(
     val menuConfig: MutableState<persona.core.contracts.api.AssistantConfig?>,
     val info: MutableState<AssistantInfo?>,
     val healthChats: MutableState<List<Session>?>,
+    /** The default manager [healthChats] was read for: the Health space only shows a list read for the current one. */
+    val healthChatsDefault: MutableState<String?>,
     val healthKeys: MutableState<Set<SessionKey>>,
     val spaceChats: MutableState<Map<String, List<Session>>>,
     val spaceKeys: MutableState<Map<SessionKey, String>>,
@@ -384,6 +386,7 @@ private fun rememberAssistantSessionViewState(
     // The health space (docs/assistant/health.md, #4329): its chats as last read, and every chat known to be one, so New
     // on a health chat opens the health space's new-chat page.
     val healthChats = remember(hubId) { mutableStateOf<List<Session>?>(null) }
+    val healthChatsDefault = remember(hubId) { mutableStateOf<String?>(null) }
     val healthKeys = remember(hubId) { mutableStateOf(emptySet<SessionKey>()) }
     // The domain spaces (#13500, docs/android/android.md "Domain spaces").
     val spaceChats = remember(hubId) { mutableStateOf<Map<String, List<Session>>>(emptyMap()) }
@@ -398,7 +401,7 @@ private fun rememberAssistantSessionViewState(
         activeMachine = activeMachine, activeSession = activeSession, viewingMainQueue = viewingMainQueue,
         openedMain = openedMain, proactiveOpen = proactiveOpen, settingsOpen = settingsOpen, newChat = newChat,
         ended = ended, archived = archived, assistantMachine = assistantMachine,
-        menuConfig = menuConfig, info = info, healthChats = healthChats, healthKeys = healthKeys,
+        menuConfig = menuConfig, info = info, healthChats = healthChats, healthChatsDefault = healthChatsDefault, healthKeys = healthKeys,
         spaceChats = spaceChats, spaceKeys = spaceKeys, spaceFailed = spaceFailed,
         newSpaceOpen = newSpaceOpen, spaceMdEditing = spaceMdEditing, spaceMdSaved = spaceMdSaved,
         spaceArchiving = spaceArchiving,
@@ -565,9 +568,11 @@ private class AssistantPageContext(
             clear = ::newConversation, show = { view.newChat.value = it })
     }
 
-    suspend fun loadHealth(): List<Session> {
+    /** Reads the health space's chats; [defaultManagerId] is the default they belong to, taken before the read. */
+    suspend fun loadHealth(defaultManagerId: String?): List<Session> {
         val chats = requireNotNull(conversationsOf).spaceConversations(persona.core.contracts.api.AssistantSpace.HEALTH)
         view.healthChats.value = chats
+        view.healthChatsDefault.value = defaultManagerId
         view.healthKeys.value = view.healthKeys.value + chats.map { it.key }
         return chats
     }
@@ -685,8 +690,12 @@ private class AssistantPageContext(
         )
     }
 
-    /** [resend]: the failed first message's Resend, in place of what the composer holds. */
-    fun submit(resend: FirstMessage? = null) {
+    /**
+     * [resend]: the failed first message's Resend, in place of what the composer holds. [prompt]: words sent on the
+     * person's behalf (a Health quick question or a finished report upload); the composer's draft is neither read nor
+     * cleared, so what they were typing stays.
+     */
+    fun submit(resend: FirstMessage? = null, prompt: String? = null) {
         if (flags.starterHeld.value) return
         flags.starterCallError.value = null
         val blocking = readinessPreparation.blocking
@@ -710,13 +719,17 @@ private class AssistantPageContext(
         if (currentActive == null && blocking != null) { blocking.primaryAction()?.let { runReadinessAction(it) }; return }
         if (managers.offline != null) return
         if (sending || !draftReady) return
-        val forwards = if (resend == null && currentActive == null) persona.feature.chat.ForwardPlacements.home else emptyList()
-        if (resend == null && (currentActive == null && firstMessage != null ||
-                !(composer.hasContent || currentQuotes.isNotEmpty() || forwards.isNotEmpty()) || !composer.ready)) return
-        val sentDraft = composer.draft.takeIf { resend == null }
-        val sentQuotes = currentQuotes.takeIf { resend == null }.orEmpty()
-        val typed = if (sentQuotes.isEmpty()) composer.message() else starterMentions.message(composer.message(), resources)
-        val text = resend?.text ?: if (forwards.isEmpty()) typed else persona.feature.chat.forwardMessage(typed, forwards, resources)
+        val fromComposer = resend == null && prompt == null
+        val forwards = if (fromComposer && currentActive == null) persona.feature.chat.ForwardPlacements.home else emptyList()
+        if (resend == null && currentActive == null && firstMessage != null) return
+        if (prompt != null && prompt.isBlank()) return
+        if (fromComposer && (!(composer.hasContent || currentQuotes.isNotEmpty() || forwards.isNotEmpty()) || !composer.ready)) return
+        val sentDraft = composer.draft.takeIf { fromComposer }
+        val sentQuotes = currentQuotes.takeIf { fromComposer }.orEmpty()
+        val text = resend?.text ?: prompt ?: run {
+            val typed = if (sentQuotes.isEmpty()) composer.message() else starterMentions.message(composer.message(), resources)
+            if (forwards.isEmpty()) typed else persona.feature.chat.forwardMessage(typed, forwards, resources)
+        }
         val launcher = if (resend != null) resend.launcher else starterLauncher.takeIf { currentActive == null && currentNewChat?.space == null }
         val startWith = inputs.startConversationWith
         val fresh = if (resend != null) currentNewChat?.takeIf { currentActive == null && it.space == resend.space }
@@ -735,7 +748,7 @@ private class AssistantPageContext(
             if (flightId != null) {
                 firstMessageFlight.beginSend(
                     clientMessageId = flightId,
-                    displayText = sentDraft?.text.orEmpty(),
+                    displayText = prompt ?: sentDraft?.text.orEmpty(),
                     wireText = submitted,
                     hasAttachments = sentDraft?.attachments?.isNotEmpty() == true,
                     hasLinkContexts = sentQuotes.isNotEmpty() || forwards.isNotEmpty(),
@@ -1074,7 +1087,11 @@ private fun AssistantDataEffects(ctx: AssistantPageContext) {
     LaunchedEffect(ctx.active, view.newChat.value, managerChoice.shown) {
         ctx.flags.starterCallError.value = null
     }
-    LaunchedEffect(ctx.healthPage) { if (ctx.healthPage && conversationsOf != null) assistantAttempt { ctx.loadHealth() } }
+    // The health space is the default manager's: read its chats again when the default changes, not only on entry.
+    val healthDefault = persona.feature.assistant.health.resolveHealthDefaultManagerId(LocalManagerRoster.current, managerChoice.defaultId)
+    LaunchedEffect(ctx.healthPage, healthDefault) {
+        if (ctx.healthPage && conversationsOf != null) assistantAttempt { ctx.loadHealth(healthDefault) }
+    }
     val homeSpace = ctx.homeSpace
     LaunchedEffect(homeSpace) { homeSpace?.let { slug -> if (conversationsOf != null) assistantAttempt { ctx.loadSpace(slug) } } }
     LaunchedEffect(homeSpace, spaces?.tracks, spaces?.supported) {
@@ -1089,7 +1106,7 @@ private fun AssistantDataEffects(ctx: AssistantPageContext) {
         val shown = currentActive ?: return@LaunchedEffect
         if (inputs.demo || conversationsOf == null || shown in view.healthKeys.value || shown in view.spaceKeys.value ||
             shown == snapshot.mainSession || snapshot.conversations.any { it.key == shown }) return@LaunchedEffect
-        assistantAttempt { ctx.loadHealth() }
+        assistantAttempt { ctx.loadHealth(healthDefault) }
         if (shown in view.healthKeys.value) return@LaunchedEffect
         for (track in spaces?.sidebar.orEmpty()) {
             if (ctx.active != shown) return@LaunchedEffect
@@ -1779,7 +1796,33 @@ private fun AssistantMainBodyContent(
     } else if (ctx.clearedPage) {
         Box(Modifier.fillMaxSize().padding(padding).testTag("main-cleared"))
     } else if (ctx.healthPage) {
-        HealthHome(view.healthChats.value, contentPadding = padding, onOpen = { ctx.openConversation(it) }, onCopy = { ctx.copyId(it) })
+        val assistantHost = LocalAssistantHost.current
+        val roster = LocalManagerRoster.current
+        val defaultManagerId = persona.feature.assistant.health.resolveHealthDefaultManagerId(roster, ctx.managerChoice.defaultId)
+        val healthOffline = persona.feature.assistant.health.isHealthSpaceOffline(
+            hubOnline = inputs.hubOnline,
+            connection = inputs.connection,
+            roster = roster,
+            defaultManagerId = defaultManagerId,
+        )
+        persona.feature.assistant.health.HealthSpaceHome(
+            chats = view.healthChats.value,
+            chatsDefaultManagerId = view.healthChatsDefault.value,
+            hubId = ctx.managerChoice.hubId.orEmpty(),
+            defaultManagerId = defaultManagerId,
+            hubFeatures = ctx.hubFeatures,
+            offline = healthOffline,
+            healthApi = assistantHost?.healthApi,
+            trendsSource = assistantHost?.healthTrends,
+            connection = assistantHost?.connection,
+            permissionRequester = assistantHost?.healthPermissionRequester,
+            onOpenHealthConnectInstall = assistantHost?.openHealthConnectInstall,
+            contentPadding = padding,
+            onOpen = { ctx.openConversation(it) },
+            onCopy = { ctx.copyId(it) },
+            // Sent as is, beside whatever the person is typing: the draft in the composer stays.
+            onQuickPrompt = { prompt -> ctx.submit(prompt = prompt) },
+        )
     } else if (homeSpace != null) {
         val track = ctx.spaces?.track(homeSpace)
         SpaceHome(
@@ -2308,33 +2351,6 @@ private fun NewChatPage(
         }
         item(span = { GridItemSpan(2) }) {
             UsageHomeSection(usageHistory, machines, phoneToolsAvailable, onOpenUsage)
-        }
-    }
-}
-
-/**
- * The health space's new-chat page (docs/assistant/health.md): what it is for, then its past chats, newest first (the
- * history: tap one to open it). The composer under it starts a health chat.
- */
-@Composable
-private fun HealthHome(
-    chats: List<Session>?, contentPadding: PaddingValues, onOpen: (SessionKey) -> Unit, onCopy: (SessionKey) -> Unit,
-) {
-    val history = remember(chats) { HealthEntry.history(chats.orEmpty()) }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = pagePadding, end = pagePadding,
-        top = contentPadding.calculateTopPadding() + Tokens.Space.l, bottom = contentPadding.calculateBottomPadding() + Tokens.Space.xl)) {
-        item(key = "health-lead") {
-            Column(Modifier.padding(vertical = Tokens.Space.l), verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
-                Text(stringResource(R.string.assistant_health_title), style = PersonaTheme.type.largeTitle, color = PersonaTheme.palette.ink)
-                Text(stringResource(R.string.assistant_health_lead), style = PersonaTheme.type.voice, color = PersonaTheme.palette.ink2)
-            }
-        }
-        if (history.isNotEmpty()) item(key = "health-history") {
-            JSectionHeader(stringResource(R.string.assistant_health_history), count = history.size)
-        }
-        itemsIndexed(history, key = { _, session -> "health/" + session.key.path }) { index, session ->
-            ConversationRow(session, selected = false, position = GroupPosition.of(index, history.size),
-                onOpen = { onOpen(session.key) }, onEnd = null, onCopy = { onCopy(session.key) })
         }
     }
 }

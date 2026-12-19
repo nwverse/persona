@@ -144,6 +144,7 @@ internal fun ChatAppBindings.inGroup(names: GroupNames): ChatAppBindings {
         skillCatalog = skillCatalog?.inGroup(names),
         swarmBoard = swarmBoard?.inGroup(names),
         artifacts = artifacts?.inGroup(names),
+        health = health?.inGroup(names),
     )
 }
 
@@ -183,6 +184,54 @@ internal fun SkillCatalogApi.inGroup(names: GroupNames): SkillCatalogApi {
             manager: String?,
         ): SkillCatalogResponse? =
             source.assistantSkills(names.rawMachine(machineId), sessionId, launcher, manager)
+    }
+}
+
+internal fun HealthApi.inGroup(names: GroupNames): HealthApi {
+    if (names.plain) return this
+    val source = this
+    return object : HealthApi {
+        override suspend fun spaceConversations(): HealthSpaceConversations {
+            val res = source.spaceConversations()
+            return res.copy(
+                machineId = res.machineId?.takeIf(String::isNotBlank)?.let(names::machineId),
+                conversations = res.conversations.map(names::session),
+            )
+        }
+
+        override suspend fun items(): HealthItemsState = source.items()
+
+        override suspend fun saveItems(items: List<HealthItemId>, revision: Long): HealthItemsState =
+            source.saveItems(items, revision)
+
+        override suspend fun intake(days: Int): HealthIntakeSnapshot = source.intake(days)
+
+        override suspend fun logIntake(draft: HealthIntakeDraft): HealthIntakeMutation = source.logIntake(draft)
+
+        override suspend fun undoIntake(id: String): HealthIntakeMutation = source.undoIntake(id)
+
+        override suspend fun reports(machineId: String): List<HealthReport> =
+            source.reports(names.rawMachine(machineId))
+
+        override suspend fun reportRecord(machineId: String, recordPath: String): String =
+            source.reportRecord(names.rawMachine(machineId), recordPath)
+
+        override suspend fun deleteReport(machineId: String, name: String) =
+            source.deleteReport(names.rawMachine(machineId), name)
+
+        override suspend fun uploadReport(
+            machineId: String,
+            fileName: String,
+            bytes: ByteArray,
+            contentType: String,
+        ): HealthUploadedFile = source.uploadReport(names.rawMachine(machineId), fileName, bytes, contentType)
+
+        override suspend fun submitWorkoutReport(report: HealthWorkoutUpload): Boolean =
+            source.submitWorkoutReport(report)
+
+        override suspend fun memory(): List<HealthMemoryEntry> = source.memory()
+
+        override suspend fun deleteMemory(name: String) = source.deleteMemory(name)
     }
 }
 
