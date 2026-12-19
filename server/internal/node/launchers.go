@@ -42,7 +42,7 @@ var launcherCache struct {
 	rcChecked   time.Time // when rc was last compared with the files
 	list        []proto.Launcher
 	generation  uint64             // incremented whenever a discovery publishes a new list
-	lookups     uint64             // incremented when a published list differs or a refresh read it: agentExecutable's misses stand while it does
+	lookups     uint64             // incremented by a changed list, a re-read of a wrong one and a refresh: agentExecutable's misses stand while it does
 	invalidated uint64             // incremented when local PATH/config changes invalidate cached discovery
 	fetch       singleflight.Group // concurrent asks share the login shell's result, including failure
 	fetching    bool               // a background refresh (cachedLaunchers) is running
@@ -196,6 +196,7 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 		inv := launcherCache.invalidated
 		current := discovery{list: launcherCache.list, generation: launcherCache.generation, invalidated: inv, published: true}
 		fresh := launcherListFreshLocked(time.Now())
+		wrong := launcherCache.at.IsZero() // invalidated or made wrong by an rc edit: the login shell may now find more
 		launcherCache.Unlock()
 		if current.list != nil && fresh && (current.generation != observed || !forced) {
 			return current, nil
@@ -216,7 +217,7 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 		launcherCache.Lock()
 		published := launcherCache.invalidated == inv
 		if published {
-			if forced || !reflect.DeepEqual(launcherCache.list, list) { // an unchanged background read keeps the misses
+			if wrong || !reflect.DeepEqual(launcherCache.list, list) { // an unchanged background read keeps the misses
 				launcherCache.lookups++
 			}
 			launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings = time.Now(), list, codex, settings
@@ -256,15 +257,15 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 			return lastLaunchers(err)
 		}
 		got := shared.Val.(discovery)
+		// An invalidation that raced with the shared scan makes pre-invalidation output stale, and an ordinary cache hit
+		// shared through the group cannot satisfy a forced request for newer data: both read again.
 		launcherCache.Lock()
-		curInv := launcherCache.invalidated
-		launcherCache.Unlock()
-		// An invalidation that raced with the shared scan makes pre-invalidation output stale; re-scan.
-		if !got.published || got.invalidated != curInv {
-			continue
+		accept := got.published && got.invalidated == launcherCache.invalidated && (!forced || got.generation != observed)
+		if accept && forced { // a refresh looks again for what the login shell missed, also through another's read
+			launcherCache.lookups++
 		}
-		// An ordinary cache hit shared through the group cannot satisfy a forced request for newer data.
-		if !forced || got.generation != observed {
+		launcherCache.Unlock()
+		if accept {
 			return got.list, nil
 		}
 	}

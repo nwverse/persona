@@ -312,21 +312,59 @@ func TestLaunchersListAnswersAnExpiredListWhileItIsReadAgain(t *testing.T) {
 	}
 	missed(1)
 	missed(1)
-	scanLaunchersFunc = func(context.Context) ([]byte, error) { scans.Add(1); return fakeLauncherScanOutput("read-5"), nil }
-	launcherCache.Lock()
-	launcherCache.at = time.Now().Add(-launcherListTTL - time.Minute)
-	launcherCache.Unlock()
-	list("read-5", nil)
-	waitFor(t, "the background read of an unchanged list", func() bool {
+	next := make(chan struct{}, 4) // each scan from here on waits for one
+	scanLaunchersFunc = func(context.Context) ([]byte, error) {
+		scans.Add(1)
+		<-next
+		return fakeLauncherScanOutput("read-5"), nil
+	}
+	expire := func(ago time.Duration, failed bool) {
 		launcherCache.Lock()
-		defer launcherCache.Unlock()
-		return scans.Load() == 6 && !launcherCache.fetching
-	})
+		launcherCache.at, launcherCache.failed = time.Now().Add(-ago), failed
+		launcherCache.Unlock()
+	}
+	idle := func(want int32) {
+		waitFor(t, fmt.Sprint(want, " scans with none in flight"), func() bool {
+			launcherCache.Lock()
+			defer launcherCache.Unlock()
+			return scans.Load() == want && !launcherCache.fetching
+		})
+	}
+	next <- struct{}{}
+	expire(launcherListTTL+time.Minute, false)
+	list("read-5", nil)
+	idle(6)
 	missed(1)
-	list("read-5", map[string]any{"refresh": true})
+	launcherCache.Lock()
+	launcherCache.rc, launcherCache.rcChecked = "another edit", time.Time{}
+	launcherCache.Unlock()
+	next <- struct{}{}
+	list("read-5", nil) // the same list, read again for the rc edit
 	missed(2)
-	if got, changed := scans.Load(), changes(); got != 7 || changed != 1 {
-		t.Fatalf("%d scans and %d launchers.changed, want 7 and 1: one changed background read (the only change notified), one "+
-			"refresh, one after invalidation, two after rc edits, one unchanged background read, one refresh", got, changed)
+	// A failed read past its retry is answered at once and read again in the background; a refresh joins that read.
+	expire(launcherRetry+time.Second, true)
+	list("read-5", nil)
+	waitFor(t, "the background retry", func() bool { return scans.Load() == 8 })
+	joined, refreshed := make(chan struct{}), make(chan []proto.Launcher, 1)
+	go func() {
+		ls, _ := n.shellLaunchers(context.WithValue(context.Background(), launcherFetchObserverKey{}, func() { close(joined) }), true)
+		refreshed <- ls
+	}()
+	<-joined
+	next <- struct{}{}
+	if ls := <-refreshed; len(ls) != 1 || ls[0].Name != "read-5" {
+		t.Fatalf("a refresh joining the background retry = %+v, want read-5", ls)
+	}
+	idle(8)
+	missed(3)
+	expire(launcherListTTL+time.Minute, false)
+	list("read-5", map[string]any{"cache_only": true})
+	launcherCache.Lock()
+	fetching := launcherCache.fetching
+	launcherCache.Unlock()
+	if got, changed := scans.Load(), changes(); got != 8 || changed != 1 || fetching {
+		t.Fatalf("%d scans (one in flight: %t) and %d launchers.changed, want 8, none and 1: one changed background read (the "+
+			"only change notified), a refresh, an invalidation, two rc edits, an unchanged background read, an rc edit of an "+
+			"unchanged list, a background retry a refresh shared, and no read for cache_only", got, fetching, changed)
 	}
 }
