@@ -65,6 +65,7 @@ type Run struct {
 	sends  sends // the hub's sends in flight, as spans (sends.go)
 	// requests: each device's traced requests this minute (requests.go)
 	requests requestBudget
+	nodes    nodeResources // the resources the spans pulled from nodes leave under (nodespans.go)
 
 	errMu   sync.Mutex
 	errLast time.Time
