@@ -170,13 +170,17 @@ func activeHubPool(h *Hub) *db.DB {
 }
 
 func (u *updater) preflightRequesters(ctx context.Context) []upgradeRequester {
-	requests := []upgradeRequester{upgradeRequestedBy(ctx)} // the client asking now, with what its request says
+	requests := []upgradeRequester{upgradeRequestedBy(ctx)}
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	if job, _ := ctx.Value(updateCheckKey{}).(*updateCheckRun); job != nil {
-		requests = append([]upgradeRequester(nil), job.requesters...)
+	job, _ := ctx.Value(updateCheckKey{}).(*updateCheckRun)
+	if job != nil {
+		requests = slices.Clone(job.requesters)
 	}
-	return updateprogram.AddRequester(requests, u.nowBy) // read under u.mu as the clients are visited
+	if u.nowBy != (upgradeRequester{}) && !slices.Contains(requests, u.nowBy) {
+		requests = append(requests, u.nowBy)
+	}
+	u.mu.Unlock()
+	return requests
 }
 
 func (h *Hub) upgradeDeviceNames(ctx context.Context, now time.Time) (map[string]string, error) {
@@ -228,7 +232,5 @@ func (h *Hub) LiveClients() []updateprogram.LiveClient {
 }
 
 func (u *updater) visitUpgradeClients(ctx context.Context, apps map[string]assistantwire.ClientApp, add func(string, assistantwire.ClientApp, bool, bool)) {
-	updateprogram.VisitUpgradeClients(ctx, updateprogram.PreflightDeps{
-		Inventory: u.h, Requesters: u.preflightRequesters,
-	}, apps, add)
+	updateprogram.VisitUpgradeClients(ctx, updateprogram.PreflightDeps{Inventory: u.h, Requesters: u.preflightRequesters}, apps, add)
 }

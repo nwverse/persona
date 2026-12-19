@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -29,20 +28,5 @@ func TestInspectUpgradeRefusesAHubJSONTheHubCannotRead(t *testing.T) {
 	accept := func([]byte) error { return nil }
 	if verdict, err := InspectUpgradeWithContract(t.Context(), home, declaration, compatibility, noViolations, accept); verdict != DirectStart || err != nil {
 		t.Fatalf("a first install whose hub.json the hub reads: %s, %v; want %s", verdict.Code, err, DirectStart.Code)
-	}
-}
-
-// Who pressed Update now joins the requesters once; nobody (the zero Requester) adds nothing.
-func TestAddRequester(t *testing.T) {
-	asking := Requester{id: "phone"}
-	pressed := Requester{id: "desk"}
-	if got := AddRequester([]Requester{asking}, Requester{}); !slices.Equal(got, []Requester{asking}) {
-		t.Fatalf("nobody pressed Update now: %v", got)
-	}
-	if got := AddRequester([]Requester{asking}, pressed); !slices.Equal(got, []Requester{asking, pressed}) {
-		t.Fatalf("Update now pressed elsewhere: %v", got)
-	}
-	if got := AddRequester([]Requester{asking, pressed}, pressed); !slices.Equal(got, []Requester{asking, pressed}) {
-		t.Fatalf("Update now pressed by a requester already listed: %v", got)
 	}
 }

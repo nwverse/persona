@@ -432,15 +432,6 @@ func CollectUpgradeClients(ctx context.Context, snapshot *installupgrade.HubSnap
 	return affected, nil
 }
 
-// AddRequester adds who pressed Update now (nowBy, zero when nobody did) to the requesters unless it is there already.
-// The caller reads nowBy under the updater's lock when the clients are visited: Update now can be pressed mid-preflight.
-func AddRequester(requests []Requester, nowBy Requester) []Requester {
-	if nowBy != (Requester{}) && !slices.Contains(requests, nowBy) {
-		requests = append(requests, nowBy)
-	}
-	return requests
-}
-
 // ClientAppsLongOffline is the age after which an offline client row is collapsed.
 const ClientAppsLongOffline = 30 * 24 * time.Hour
 
