@@ -901,7 +901,7 @@ func guestTranscriptPath(src string, fold bool, own func() ownPersona) (guest, m
 		persona := own()
 		return assistant.ProjectMarkers{
 			MeetingProjects: persona.meetingProjects,
-			GuestProjects:    persona.guestProjects,
+			GuestProjects:   persona.guestProjects,
 		}
 	})
 }

@@ -493,14 +493,11 @@ func (n *Node) recoverAssistantResultFor(p *assistantProc, expected *assistantTu
 		// same model would be the third try at it (#4283).
 		assistantrecovery.SpendRetry(r.retried, key)
 	}
-	same := !r.retried[key]
+	same := assistantrecovery.SameModelRetry(r.retried, key)
 	if !same && execution.Strict {
 		// Leave the chain for the result handler to clear from both the Node and the process.
 		n.mu.Unlock()
 		return false
-	}
-	if same {
-		assistantrecovery.SpendRetry(r.retried, key)
 	}
 	if current != "" {
 		r.used[current] = true
