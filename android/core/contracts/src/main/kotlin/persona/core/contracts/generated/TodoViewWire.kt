@@ -457,7 +457,7 @@ object OwnerAskLockscreen {
 @Serializable
 data class TodoExecutionPermission(
     val revision: String? = null,
-    @SerialName("role_id") val roleId: String? = null,
+    @SerialName("role_handle") val roleHandle: String? = null,
     val machine: String? = null,
     val agent: String? = null,
     val launcher: String? = null,
@@ -467,7 +467,7 @@ data class TodoExecutionPermission(
     @SerialName("allowed_modes") val allowedModes: List<String> = emptyList(),
     val reason: String? = null,
     val workspace: String? = null,
-    val role: String? = null,
+    @SerialName("role_label") val roleLabel: String? = null,
 )
 
 /**

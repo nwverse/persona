@@ -297,8 +297,6 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
   const selectedOptions = startOptions;
   const permissionSelection = pending && verifyPermissions && startCount > 0 ? JSON.stringify([selectedEdits, selectedOptions]) : null;
   const { preview, error: previewError, retry: recheckPermissions } = usePlanPermissionPreview(plan, permissionSelection);
-  // The task an exception's "Adjust this task" opened the editor on, so the editor lands on that row.
-  const [editFocus, setEditFocus] = useState<number>();
   const readyIndices = verifyPermissions
     ? new Set([...activeIndicesSet].filter((i) => preview?.permissions[i]?.revision && !preview.permissions[i]?.reason))
     : activeIndicesSet;
@@ -473,13 +471,16 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
       {permissionSelection && <PlanPermissionNotice preview={preview} error={previewError} changed={permissionChanged} retry={recheckPermissions} />}
       {editedPlan.tasks.map((tTask, i) => {
         const c = classifications[i]!;
-        if (c.alreadyStarted) return (
-          <div key={i} data-plan-task-started={i} className="flex min-w-0 items-center gap-2 rounded-control bg-inset px-3 py-2 text-label text-ink-2">
-            <Icon name="check" size={13} className="shrink-0" />
-            <span className="min-w-0 flex-1 truncate">{tTask.title}</span>
-            <span className="shrink-0 text-ink-3">{tTask.error ? t("assistant-tasks.plan_permission_start_failed") : t("assistant-tasks.plan_permission_dispatched")}</span>
-          </div>
-        );
+        if (c.alreadyStarted) {
+          const statusLabel = tTask.error ? t("assistant-tasks.plan_permission_start_failed") : t("assistant-tasks.plan_permission_dispatched");
+          return (
+            <div key={i} data-plan-task-started={i} className="flex min-w-0 items-center gap-2 rounded-control bg-inset px-3 py-2 text-label text-ink-2">
+              <Icon name="check" size={13} className="shrink-0" />
+              <span className="min-w-0 flex-1 truncate">{tTask.title}</span>
+              <span className="shrink-0 text-ink-3">{statusLabel}</span>
+            </div>
+          );
+        }
         if (c.isConfirmedCovered) {
           const covId = String(tTask.covered_by?.todo_id ?? c.ov?.todo_id ?? "").trim();
           const covUrl = safeTodoUrl(tTask.covered_by?.todo_url ?? c.ov?.todo_url);
@@ -662,11 +663,7 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
               {t("assistant-tasks.plan_dismiss")}
             </Button>}
             <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-              <Button disabled={busy} onClick={() => {
-                const blockedIdx = preview?.permissions.findIndex((item) => Boolean(item.reason));
-                setEditFocus(blockedIdx !== undefined && blockedIdx >= 0 ? blockedIdx : undefined);
-                setEditing(true);
-              }} className="whitespace-nowrap">
+              <Button disabled={busy} onClick={() => setEditing(true)} className="whitespace-nowrap">
                 {preview?.blocked_count ? t("assistant-tasks.plan_permission_adjust") : t("assistant-tasks.plan_edit")}
               </Button>
               {(!preview || preview.ready_count > 0) && <Button tone="accent" testId="plan-primary" busy={busy} disabled={verifyPermissions && !preview?.ready_count} onClick={() => startWith(selectedEdits, selectedOptions)} className="whitespace-nowrap">
@@ -690,11 +687,9 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
           ultracode={ultracode}
           permissionPreview={preview}
           reviewPermissions={verifyPermissions}
-          focusIndex={editFocus}
-          onClose={() => { setEditing(false); setEditFocus(undefined); }}
+          onClose={() => setEditing(false)}
           onStart={(edits) => {
             setEditing(false);
-            setEditFocus(undefined);
             const baseline = planEditsToSend(plan, planEditsOf(editedPlan, ultracode), ultracodeBlockedNow);
             const editedSet = new Set<number>();
             edits.forEach((entry, idx) => {

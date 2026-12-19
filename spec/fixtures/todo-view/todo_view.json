@@ -646,7 +646,7 @@
                 "leads_to": "Two nights for 42,000 yen, dinner included",
                 "execution_permission": {
                   "revision": "offer-r1",
-                  "role_id": "dev",
+                  "role_handle": "dev",
                   "machine": "m1",
                   "agent": "claude",
                   "launcher": "claude",
@@ -660,7 +660,7 @@
                     "bypassPermissions"
                   ],
                   "workspace": "/home/user/project",
-                  "role": "开发工程"
+                  "role_label": "开发工程"
                 }
               },
               {
@@ -716,7 +716,7 @@
                   "leads_to": "Two nights for 42,000 yen, dinner included",
                   "execution_permission": {
                     "revision": "offer-r1",
-                    "role_id": "dev",
+                    "role_handle": "dev",
                     "machine": "m1",
                     "agent": "claude",
                     "launcher": "claude",
@@ -730,7 +730,7 @@
                       "bypassPermissions"
                     ],
                     "workspace": "/home/user/project",
-                    "role": "开发工程"
+                    "role_label": "开发工程"
                   }
                 },
                 {

@@ -515,7 +515,7 @@ public nonisolated enum OwnerAskLockscreen {
 /// allowed_modes blocks execution. Only the owner's explicit selection can authorize a new mode.
 public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
     public var revision: String?
-    public var roleId: String?
+    public var roleHandle: String?
     public var machine: String?
     public var agent: String?
     public var launcher: String?
@@ -525,11 +525,11 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
     public var allowedModes: [String]
     public var reason: String?
     public var workspace: String?
-    public var role: String?
+    public var roleLabel: String?
 
-    public init(revision: String? = nil, roleId: String? = nil, machine: String? = nil, agent: String? = nil, launcher: String? = nil, host: String? = nil, mode: String = "", source: String = "", allowedModes: [String] = [], reason: String? = nil, workspace: String? = nil, role: String? = nil) {
+    public init(revision: String? = nil, roleHandle: String? = nil, machine: String? = nil, agent: String? = nil, launcher: String? = nil, host: String? = nil, mode: String = "", source: String = "", allowedModes: [String] = [], reason: String? = nil, workspace: String? = nil, roleLabel: String? = nil) {
         self.revision = revision
-        self.roleId = roleId
+        self.roleHandle = roleHandle
         self.machine = machine
         self.agent = agent
         self.launcher = launcher
@@ -539,12 +539,12 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
         self.allowedModes = allowedModes
         self.reason = reason
         self.workspace = workspace
-        self.role = role
+        self.roleLabel = roleLabel
     }
 
     enum CodingKeys: String, CodingKey {
         case revision
-        case roleId = "role_id"
+        case roleHandle = "role_handle"
         case machine
         case agent
         case launcher
@@ -554,13 +554,13 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
         case allowedModes = "allowed_modes"
         case reason
         case workspace
-        case role
+        case roleLabel = "role_label"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.revision = try? c.decodeIfPresent(String.self, forKey: .revision)
-        self.roleId = try? c.decodeIfPresent(String.self, forKey: .roleId)
+        self.roleHandle = try? c.decodeIfPresent(String.self, forKey: .roleHandle)
         self.machine = try? c.decodeIfPresent(String.self, forKey: .machine)
         self.agent = try? c.decodeIfPresent(String.self, forKey: .agent)
         self.launcher = try? c.decodeIfPresent(String.self, forKey: .launcher)
@@ -570,7 +570,7 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
         self.allowedModes = (try? c.decodeIfPresent([String].self, forKey: .allowedModes)) ?? []
         self.reason = try? c.decodeIfPresent(String.self, forKey: .reason)
         self.workspace = try? c.decodeIfPresent(String.self, forKey: .workspace)
-        self.role = try? c.decodeIfPresent(String.self, forKey: .role)
+        self.roleLabel = try? c.decodeIfPresent(String.self, forKey: .roleLabel)
     }
 }
 

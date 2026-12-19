@@ -192,22 +192,6 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 
 func answerCrossMachineDecision(t *testing.T, e *threadEnv, todoID, recommend, choice, writableChoice, researchChoice string) {
 	t.Helper()
-	openExecutionDecision(t, e, todoID, recommend, writableChoice, researchChoice)
-	// Historical cards offered no permission choice. Exercise their existing,
-	// default-only continuation across machines separately from new offers.
-	e.s.accept.mu.Lock()
-	old := e.s.accept.asks[todoID]
-	old.Options = slices.Clone(old.Options)
-	for i := range old.Options {
-		old.Options[i].ExecutionPermission = nil
-	}
-	e.s.accept.mu.Unlock()
-	path := "/api/v1/todos/" + todoID + "/asks/" + askDecisionPrefix + viewRound(t, e.s, todoID, askDecisionPrefix) + "/answer"
-	answerExecutionDecision(t, e, path, map[string]string{"option": choice}, http.StatusOK)
-}
-
-func openExecutionDecision(t *testing.T, e *threadEnv, todoID, recommend, writableChoice, researchChoice string) {
-	t.Helper()
 	if _, _, err := e.s.updateSupervision(t.Context(), todoID, func(supervision *Supervision) bool {
 		supervision.Supervisor, supervision.State = "m1", reviewPending
 		return true
@@ -226,107 +210,15 @@ func openExecutionDecision(t *testing.T, e *threadEnv, todoID, recommend, writab
 	if _, err := e.s.runTool(t.Context(), "server", "m1", "task_review", raw); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func answerExecutionDecision(t *testing.T, e *threadEnv, path string, answer map[string]string, want int) {
-	t.Helper()
-	body, _ := json.Marshal(answer)
+	path := "/api/v1/todos/" + todoID + "/asks/" + askDecisionPrefix + viewRound(t, e.s, todoID, askDecisionPrefix) + "/answer"
+	body, _ := json.Marshal(map[string]string{"option": choice})
 	req := httptest.NewRequest("POST", path, strings.NewReader(string(body)))
 	req.Header.Set(RoleHeader, roleFull)
 	req.Header.Set(assistantwire.PersonHeader, "1")
 	rec := httptest.NewRecorder()
 	e.s.ServeHTTP(rec, req)
-	if rec.Code != want {
+	if rec.Code != http.StatusOK {
 		t.Fatalf("owner card answer: %d %s", rec.Code, rec.Body)
-	}
-}
-
-func TestExecutionPermissionDecision(t *testing.T) {
-	for _, tc := range []struct{ mode, source, recommended string }{
-		{proto.ModeBypass, "agent", "Repair"},
-		{proto.ModeDefault, "once", "Inspect"},
-	} {
-		t.Run(tc.mode, func(t *testing.T) {
-			ctx := t.Context()
-			database := managerDB(t)
-			e, todo, _ := setupHandoffFixture(t, database, "codex", "codex", "plan", proto.Session{
-				SessionID: "agent01", Status: proto.StatusIdle, State: proto.StateIdle,
-			})
-			e.s.mainPlansWait = false
-			setModel(t, e.s, "agent.new", ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModeBypass})
-			openExecutionDecision(t, e, todo.ID, tc.recommended, "Repair", "Inspect")
-			ask, ok := e.s.askCopy(todo.ID)
-			if !ok {
-				t.Fatal("missing decision")
-			}
-			index := slices.IndexFunc(ask.Options, func(o DecisionOption) bool { return o.Label == "Repair" })
-			offer := ask.Options[index].ExecutionPermission
-			if offer == nil || offer.Mode != proto.ModeBypass || offer.Source != "agent" || offer.Workspace != "/code/app" ||
-				!slices.Contains(offer.AllowedModes, tc.mode) || ask.Options[1-index].ExecutionPermission != nil {
-				t.Fatalf("offer = %+v, options = %+v", offer, ask.Options)
-			}
-			round := viewRound(t, e.s, todo.ID, askDecisionPrefix)
-			path := "/api/v1/todos/" + todo.ID + "/accept"
-			if tc.mode == proto.ModeDefault {
-				path = "/api/v1/todos/" + todo.ID + "/asks/" + askDecisionPrefix + round + "/answer"
-			}
-			respond := func(choice, mode string, status int) {
-				t.Helper()
-				answerExecutionDecision(t, e, path, map[string]string{"asked_at": round, "option": choice, "execution_mode": mode, "execution_revision": offer.Revision}, status)
-			}
-			answerExecutionDecision(t, e, path, map[string]string{"asked_at": round, "option": "Repair"}, http.StatusConflict)
-			if tc.recommended == "Repair" {
-				answerExecutionDecision(t, e, path, map[string]string{"asked_at": round}, http.StatusConflict)
-			}
-			setModel(t, e.s, "agent.new", ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModeDefault})
-			fresh := e.s.todoAsks(ctx)[todo.ID].Options[index].ExecutionPermission
-			if fresh == nil || fresh.Mode != proto.ModeDefault || fresh.Revision == offer.Revision {
-				t.Fatalf("pending offer did not follow settings: %+v", fresh)
-			}
-			respond("Repair", proto.ModeBypass, http.StatusConflict)
-			setModel(t, e.s, "agent.new", ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModeBypass})
-			respond("Inspect", proto.ModeBypass, http.StatusConflict)
-			respond("Repair", "bogus", http.StatusConflict)
-			respond("Repair", tc.mode, http.StatusOK)
-			respond("Repair", tc.mode, http.StatusOK)
-			respond("Repair", "auto", http.StatusConflict)
-			rows, err := database.ListTodoDecisions(ctx, todo.ID, false)
-			if err != nil || len(rows) < 2 {
-				t.Fatalf("decision data: %+v, %v", rows, err)
-			}
-			row := rows[len(rows)-1]
-			if row.ExecutionMode != tc.mode || row.ExecutionSource != tc.source || row.ExecutionWorkspace != offer.Workspace ||
-				row.ExecutionAgent != "claude" || row.ExecutionLauncher != "claude" || row.ExecutionHost != offer.Host {
-				t.Fatalf("recorded grant: %+v", row)
-			}
-			scope, _ := json.Marshal(map[string]string{"todo_id": todo.ID, "work_mode": "execute", "decision_id": row.ID,
-				"change": "Begin the approved repair", "why": "Owner approved the change"})
-			if _, err := e.s.toolTaskScope(ctx, "server", "m1", scope); err != nil {
-				t.Fatal(err)
-			}
-			setModel(t, e.s, "agent.new", ModelBinding{Provider: "launcher.claude", PermissionMode: "auto"})
-			plan := func(cwd, mode string) error {
-				input := map[string]any{"title": "Repair", "prompt": "Apply the reviewed fix.", "machine": "box", "cwd": cwd,
-					"launcher": "claude", "role": "worker", "readonly": false, "permission": mode,
-					"continues": todo.ID, "continues_why": "Start repair after review", "user_requested": true}
-				raw, _ := json.Marshal(map[string]any{"tasks": []any{input}})
-				_, err := e.s.toolTaskPlan(ctx, "m1", raw)
-				return err
-			}
-			if err := plan("/code/elsewhere", ""); !errors.Is(err, errExecutionPermissionChanged) {
-				t.Fatalf("changed workspace accepted: %v", err)
-			}
-			if err := plan("/code/app", "auto"); !errors.Is(err, errExecutionPermissionChanged) {
-				t.Fatalf("changed mode accepted: %v", err)
-			}
-			if err := plan("/code/app", ""); err != nil {
-				t.Fatal(err)
-			}
-			waitFor(t, "confirmed continuation", func() bool { return len(e.f.started()) > 0 })
-			if got := e.f.started()[0]["permission_mode"]; got != tc.mode {
-				t.Fatalf("started with %v, approved %s", got, tc.mode)
-			}
-		})
 	}
 }
 

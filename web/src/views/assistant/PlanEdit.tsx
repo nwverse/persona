@@ -45,7 +45,7 @@ export function modelPlaceholder(planned?: string, tier?: string): string {
 /** `ultracode`: each task's choice on the card, where "Edit" starts from: kept while its computer can't (the switch is
  *  drawn off, and what Start sends turns it off there), so moving the task to one that can turns it back on.
  *  Keep the submit-only normalization here, off the first screen, and compare against the unedited plan. */
-export function PlanEditDialog({ plan, original, coveredIndices, ultracode, permissionPreview, reviewPermissions, focusIndex, onClose, onStart }: { plan: TaskPlan; original: TaskPlan; coveredIndices?: ReadonlySet<number>; ultracode?: readonly boolean[]; permissionPreview?: PlanPermissionPreview; reviewPermissions?: boolean; /** Open on this task (a row's "Adjust this task"), scrolled to and focused. */ focusIndex?: number; onClose: () => void; onStart: (edits: Partial<PlanTask>[]) => void }) {
+export function PlanEditDialog({ plan, original, coveredIndices, ultracode, permissionPreview, reviewPermissions, onClose, onStart }: { plan: TaskPlan; original: TaskPlan; coveredIndices?: ReadonlySet<number>; ultracode?: readonly boolean[]; permissionPreview?: PlanPermissionPreview; reviewPermissions?: boolean; onClose: () => void; onStart: (edits: Partial<PlanTask>[]) => void }) {
   const machines = useStore((s) => s.machines);
   const features = useStore((s) => s.features);
   const ultracodeOffered = hubHas(features, ULTRACODE_FEATURE);
@@ -58,6 +58,10 @@ export function PlanEditDialog({ plan, original, coveredIndices, ultracode, perm
     headers: recommendHeaders,
     debounceMs: 200,
   });
+  const focusIndex = useMemo(() => {
+    const idx = permissionPreview?.permissions.findIndex((item) => Boolean(item.reason));
+    return idx !== undefined && idx >= 0 ? idx : undefined;
+  }, [permissionPreview]);
   const firstPrompt = useRef<HTMLTextAreaElement>(null);
   const dialogBody = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -170,15 +174,11 @@ export function PlanEditDialog({ plan, original, coveredIndices, ultracode, perm
             task.workspace ? t("assistant-tasks.workspace") : "",
           ].filter(Boolean).join(" · ");
           const permissionBlocked = Boolean(permissionPreview?.permissions[i]?.reason);
-          const permissionOptions = [
-            ...(!origTask.permission ? [{ value: "", label: t("assistant-tasks.perm_default") }] : []),
-            ...PLAN_PERMISSIONS.map((p) => ({ value: p, label: permissionLabel(p) })),
-          ];
           const permissionField = !origTask.readonly && (
             <div>
               <label htmlFor={`${id}-permission`} className={LABEL}>{t("assistant-taskeditor.plan_edit_permission")}</label>
               <select id={`${id}-permission`} value={task.permission} onChange={(e) => set(i, { permission: e.target.value })} className={FIELD}>
-                {permissionOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                {(!origTask.permission ? ["", ...PLAN_PERMISSIONS] : PLAN_PERMISSIONS).map((p) => <option key={p} value={p}>{p === "" ? t("assistant-tasks.perm_default") : permissionLabel(p)}</option>)}
               </select>
               {permissionBlocked && <p className="mt-1 text-label text-ink-3">{t("assistant-tasks.plan_permission_edit_hint")}</p>}
             </div>

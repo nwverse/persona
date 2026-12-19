@@ -4,12 +4,12 @@ import (
 	"cmp"
 	"context"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -227,19 +227,11 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 			}
 			a.ForBriefing = w.ask.ForBriefing
 			a.WhyOwner, a.Options, a.CostOfWaiting = w.ask.WhyOwner, fullDecisionOptions(&w.ask), fullCostOfWaiting(&w.ask)
-			if w.ask.Answer == nil && slices.ContainsFunc(a.Options, func(o DecisionOption) bool { return o.ExecutionPermission != nil }) {
-				task, _ := s.todoNow(w.todo)
-				offer := s.executionOffer(ctx, task)
-				a.Options = slices.Clone(a.Options)
-				for i, o := range a.Options {
-					if o.ExecutionPermission != nil {
-						if offer == nil || offer.Workspace != o.ExecutionPermission.Workspace {
-							a.Options[i].ExecutionPermission = &assistantwire.TodoExecutionPermission{Mode: proto.ModeDefault, Source: "device", Reason: "unverified", AllowedModes: []string{}}
-						} else {
-							a.Options[i].ExecutionPermission = offer
-						}
-					}
-				}
+			if w.ask.Answer == nil {
+				a.Options = permconfirm.RefreshAskOptionOffers(a.Options, func() *assistantwire.TodoExecutionPermission {
+					task, _ := s.todoNow(w.todo)
+					return s.executionOffer(ctx, task)
+				})
 			}
 			a.From, a.Stands, a.Background = w.ask.From, w.ask.Stands, backgroundText(l, loc, &w.ask)
 			if w.ask.OutsideID != "" { // raised outside a supervisor: who raised it, and its caller's background as where it stands (#23241)

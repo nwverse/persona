@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -16,17 +16,7 @@ import (
 
 // sessionUnresolvedApproval reports whether session c has an unresolved approval or owner interaction.
 func (s *Service) sessionUnresolvedApproval(c proto.Session) bool {
-	if c.PendingInteractions > 0 || c.Status == proto.StatusBlocked {
-		return true
-	}
-	if c.MachineID != "" && c.SessionID != "" {
-		for _, ix := range s.pendingInteractions() {
-			if ix.MachineID == c.MachineID && ix.SessionID == c.SessionID {
-				return true
-			}
-		}
-	}
-	return false
+	return permconfirm.SessionUnresolvedApproval(c, s.pendingInteractions())
 }
 
 type todoPredecessorInfo struct {
@@ -98,59 +88,23 @@ func (p todoPredecessorInfo) executionNeedsApproval() bool {
 }
 
 func (p todoPredecessorInfo) model() string {
-	requested := ""
-	if p.session.RequestedModel != nil {
-		requested = *p.session.RequestedModel
-	}
-	return strings.TrimSpace(cmp.Or(requested, p.planModel, p.session.Model))
+	return permconfirm.PredecessorModel(p.session, p.planModel)
 }
 
 func (p todoPredecessorInfo) launcher() string {
-	if p.hasSess && p.session.Launcher != "" {
-		return p.session.Launcher
-	}
-	if p.planLauncher != "" {
-		return p.planLauncher
-	}
-	if p.hasSess && p.session.Agent != "" {
-		return p.session.Agent
-	}
-	if p.agent.Agent != "" {
-		return p.agent.Agent
-	}
-	return "claude"
+	return permconfirm.PredecessorLauncher(p.hasSess, p.session, p.planLauncher, p.agent.Agent)
 }
 
 func (p todoPredecessorInfo) agentKind() string {
-	if p.hasSess && p.session.Agent != "" {
-		return p.session.Agent
-	}
-	if p.agent.Agent != "" {
-		return p.agent.Agent
-	}
-	return "claude"
+	return permconfirm.PredecessorAgentKind(p.hasSess, p.session, p.agent.Agent)
 }
 
 func (p todoPredecessorInfo) cwd() string {
-	if p.hasSess && p.session.Cwd != "" {
-		return p.session.Cwd
-	}
-	return p.agent.Cwd
+	return permconfirm.PredecessorCwd(p.hasSess, p.session, p.agent.Cwd)
 }
 
 func (p todoPredecessorInfo) permission() string {
-	if p.hasSess {
-		if m := strings.TrimSpace(p.session.PermissionMode); m != "" {
-			return m
-		}
-	}
-	if p.planPerm != "" {
-		return p.planPerm
-	}
-	if p.planReadonly {
-		return "plan"
-	}
-	return ""
+	return permconfirm.PredecessorPermission(p.hasSess, p.session, p.planPerm, p.planReadonly)
 }
 
 type continuationSwitch struct {
@@ -283,19 +237,7 @@ func (s *Service) continuationDecision(ctx context.Context, todo Todo, pred todo
 	if err != nil {
 		return db.TodoDecisionRow{}, false
 	}
-	for _, decision := range decisions {
-		if decision.ID != decisionID || decision.TodoID != todo.ID || !decision.GrantsExecute || decision.Source != db.DecisionCard ||
-			decision.SourceMachine != pred.agent.MachineID || decision.SourceSession != pred.agent.SessionID ||
-			!decision.CreatedAt.After(pred.agent.LinkedAt) || decision.CreatedAt.After(scopeAt) {
-			continue
-		}
-		if stamp, ok := strings.CutPrefix(decision.SourceMessage, askDecisionPrefix); ok {
-			asked, err := time.Parse(time.RFC3339Nano, stamp)
-			return decision, err == nil && asked.After(pred.agent.LinkedAt) && !asked.After(decision.CreatedAt)
-		}
-		return db.TodoDecisionRow{}, false
-	}
-	return db.TodoDecisionRow{}, false
+	return permconfirm.FindContinuationDecision(decisions, todo.ID, decisionID, pred.agent.MachineID, pred.agent.SessionID, askDecisionPrefix, pred.agent.LinkedAt, scopeAt)
 }
 
 func (s *Service) continuationExecution(ctx context.Context, todo Todo, pred todoPredecessorInfo) (db.TodoDecisionRow, bool) {
@@ -321,23 +263,13 @@ func (s *Service) continuationExecution(ctx context.Context, todo Todo, pred tod
 }
 
 func (s *Service) checkContinuationPermission(ctx context.Context, todo Todo, pred todoPredecessorInfo, machine, permission string, readonly, ownerWritableApproval bool) error {
-	source := cmp.Or(pred.permission(), "default")
-	target := strings.TrimSpace(permission)
-	if (target == "" && !readonly) || taskapp.PermissionRank(target, readonly) <= taskapp.PermissionRank(source, pred.planReadonly) {
+	grant, grantOK := s.continuationExecution(ctx, todo, pred)
+	if permconfirm.ContinuationPermissionAllowed(pred.permission(), permission, pred.planReadonly, readonly, ownerWritableApproval, pred.agent.MachineID, machine, grantOK, grant) {
 		return nil
-	}
-	if machine == pred.agent.MachineID && ownerWritableApproval && pred.planReadonly && !readonly {
-		return nil
-	}
-	if !readonly {
-		if grant, ok := s.continuationExecution(ctx, todo, pred); ok && target == cmp.Or(grant.ExecutionMode, proto.ModeDefault) &&
-			(grant.ExecutionMode == "" || machine == grant.SourceMachine) {
-			return nil
-		}
 	}
 	return handoffBlockerError{
 		code: "permission_escalation",
 		msg: fmt.Sprintf("permission_escalation: provider switch cannot raise permissions on to-do %s from %q to %q",
-			todo.ID, source, cmp.Or(target, "default")),
+			todo.ID, cmp.Or(pred.permission(), "default"), cmp.Or(strings.TrimSpace(permission), "default")),
 	}
 }

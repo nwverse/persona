@@ -337,7 +337,7 @@ var OwnerAskLockscreens = []string{"answer", "open_only"}
 // assignment. An empty allowed_modes blocks execution. Only the owner's explicit selection can authorize a new mode.
 type TodoExecutionPermission struct {
 	Revision     string   `json:"revision,omitempty"`
-	RoleID       string   `json:"role_id,omitempty"`
+	RoleHandle   string   `json:"role_handle,omitempty"`
 	Machine      string   `json:"machine,omitempty"`
 	Agent        string   `json:"agent,omitempty"`
 	Launcher     string   `json:"launcher,omitempty"`
@@ -347,7 +347,7 @@ type TodoExecutionPermission struct {
 	AllowedModes []string `json:"allowed_modes"`
 	Reason       string   `json:"reason,omitempty"`
 	Workspace    string   `json:"workspace,omitempty"`
-	Role         string   `json:"role,omitempty"`
+	RoleLabel    string   `json:"role_label,omitempty"`
 }
 
 // OwnerAskOption: one option of a decision, as its card lists it.

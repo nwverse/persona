@@ -159,7 +159,7 @@
       "required": ["mode", "source", "allowed_modes"],
       "properties": {
         "revision": {"type": "string"},
-        "role_id": {"type": "string"},
+        "role_handle": {"type": "string"},
         "machine": {"type": "string"},
         "agent": {"type": "string"},
         "launcher": {"type": "string"},
@@ -169,7 +169,7 @@
         "allowed_modes": {"type": "array", "items": {"type": "string"}},
         "reason": {"type": "string"},
         "workspace": {"type": "string"},
-        "role": {"type": "string"}
+        "role_label": {"type": "string"}
       }
     },
     "OwnerAskOption": {

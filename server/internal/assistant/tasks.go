@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -126,9 +127,9 @@ type PlanTask struct {
 	PermissionSource string `json:"permission_source,omitempty"`
 	// The manager records the validated target at confirmation. The native
 	// permission comes only from a session report, never from the request.
-	PermissionConfirmation *TaskPermissionPreview `json:"permission_confirmation,omitempty"`
-	PermissionDeferred     bool                   `json:"permission_deferred,omitempty"`
-	NativePermission       string                 `json:"native_permission,omitempty"`
+	PermissionConfirmation *assistantwire.TaskPermissionPreview `json:"permission_confirmation,omitempty"`
+	PermissionDeferred     bool                                 `json:"permission_deferred,omitempty"`
+	NativePermission       string                               `json:"native_permission,omitempty"`
 	// ExecutionDecisionID binds a writable continuation to the app's confirmed offer.
 	ExecutionDecisionID string `json:"execution_decision_id,omitempty"`
 	// Dispatch is the hub's record of the candidate the tier gave the task's latest start (tier_pick.go, #14700):
@@ -1484,8 +1485,8 @@ func (s *Service) taskRoutes() {
 		apierr.WriteJSON(w, map[string]any{"plan": s.planWithSpace(r.Context(), s.planWithSuggestion(r.Context(), p, s.requestLang(r)))})
 	})
 	s.handle(assistantwire.RoutePlanPermissionPreview, s.previewPlanPermissions)
-	s.handle(assistantwire.RoutePlanPermissionStart, s.startReviewedPlan)
-	s.handle("POST /api/v1/task-plans/{id}/start", s.startPlanRequest)
+	s.handle(assistantwire.RoutePlanPermissionStart, func(w http.ResponseWriter, r *http.Request) { s.handlePlanStart(w, r, true) })
+	s.handle("POST /api/v1/task-plans/{id}/start", func(w http.ResponseWriter, r *http.Request) { s.handlePlanStart(w, r, false) })
 	s.handle("POST /api/v1/task-plans/{id}/dismiss", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change tasks"))
@@ -1531,7 +1532,7 @@ func (s *Service) taskRoutes() {
 			apierr.WriteJSON(w, map[string]any{"todo": t})
 		case errors.Is(err, db.ErrTodoNotFound):
 			apierr.Write(w, http.StatusNotFound, err)
-		case errors.Is(err, errExecutionPermissionChanged):
+		case errors.Is(err, permconfirm.ErrExecutionPermissionChanged):
 			writeTypedNothing(w, http.StatusConflict, "execution_permission_changed", err)
 		case errors.Is(err, errTaskNotRetryable), errors.Is(err, errTaskNotInPlan), errors.Is(err, errMachineOffline), errors.As(err, &refused):
 			apierr.Write(w, http.StatusConflict, err)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -154,8 +155,8 @@ func (s *Service) replayDecisionAnswer(ctx context.Context, id, asked, choice st
 	if choice == "" {
 		choice = a.Recommend // the one-click accept omits option and means this round's recommendation
 	}
-	if requested := executionMode(ctx); requested != "" && requested != a.Answer.ExecutionMode {
-		return acceptResult{}, true, errExecutionPermissionChanged
+	if err := permconfirm.CheckReplayExecutionMode(ctx, a.Answer.ExecutionMode); err != nil {
+		return acceptResult{}, true, err
 	}
 	if a.Answer.Choice != choice && answerBlocked(a) {
 		return acceptResult{}, true, errAnswerRecorded(a)
@@ -292,8 +293,8 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 		}
 		row = ownerDecisionProvenance(ctx, cur, *a, a.Options[index], row)
 	}
-	if requested := executionMode(ctx); requested != "" && requested != row.ExecutionMode {
-		return acceptResult{}, "", errExecutionPermissionChanged
+	if err := permconfirm.CheckReplayExecutionMode(ctx, row.ExecutionMode); err != nil {
+		return acceptResult{}, "", err
 	}
 	askID := decisionReceiptKey(a.AskedAt)
 	at := decisionNow()

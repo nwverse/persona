@@ -203,7 +203,7 @@ const repairDecision = (allowed_modes = ["default", "auto", "bypassPermissions"]
   ...decision, recommend: "Start fixes", default: "never", deadline: undefined,
   options: [
     { label: "Start fixes", leads_to: "Local changes only", grants_execute: true, execution_permission: {
-      mode: "bypassPermissions", source: "agent", role: "Developer", workspace: "/demo", machine: "demo", host: "herdr", agent: "claude", allowed_modes, revision,
+      mode: "bypassPermissions", source: "agent", role_label: "Developer", workspace: "/demo", machine: "demo", host: "herdr", agent: "claude", allowed_modes, revision,
     } },
     { label: "Keep report", leads_to: "" },
   ],

@@ -210,7 +210,7 @@ export const OWNER_ASK_LOCKSCREENS = ["answer", "open_only"] as const;
  */
 export interface TodoExecutionPermission {
   revision?: string;
-  role_id?: string;
+  role_handle?: string;
   machine?: string;
   agent?: string;
   launcher?: string;
@@ -220,7 +220,7 @@ export interface TodoExecutionPermission {
   allowed_modes: string[];
   reason?: string;
   workspace?: string;
-  role?: string;
+  role_label?: string;
 }
 
 /**

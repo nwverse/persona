@@ -20,6 +20,7 @@ import (
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -306,14 +307,10 @@ type deferredTaskStart struct {
 
 // startTaskAgent starts t and returns the machine and session it reached.
 func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (mid, sid string, err error) {
-	if t.PermissionDeferred {
-		return "", "", errExecutionPermissionChanged
+	if err := permconfirm.CheckStartPreconditions(t.PermissionDeferred, t.PermissionConfirmation, t.Permission, t.CallerPermission); err != nil {
+		return "", "", err
 	}
-	if p := t.PermissionConfirmation; p != nil {
-		if p.Reason != "" || p.Revision == "" || p.Effective == "" || t.Permission != p.Effective ||
-			t.CallerPermission == nil || *t.CallerPermission != p.Effective {
-			return "", "", errExecutionPermissionChanged
-		}
+	if t.PermissionConfirmation != nil {
 		t.preservePermission = true
 	}
 	t.NativePermission = ""
@@ -582,10 +579,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		t.Permission = s.taskPermission(ctx, t.Machine, nil)
 	}
 	if t.PermissionSource == "native" && (configuredMode != "" || dispatchcap.ExplicitCallerPermission(t.CallerPermission)) {
-		return "", "", errExecutionPermissionChanged
+		return "", "", permconfirm.ErrExecutionPermissionChanged
 	}
 	if t.ExecutionDecisionID == "" && t.PermissionConfirmation == nil && t.Permission != "" && t.PermissionSource != "native" {
-		t.PermissionSource = s.taskModeSource(ctx, resolved, fit, t.Permission)
+		t.PermissionSource = permconfirm.TaskModeSource(resolved, fit, t.Permission, s.settings(ctx).DefaultPermissionMode)
 	}
 	if !models.StartTakesEffort(fit.Agent) {
 		delete(params, "effort")
@@ -614,7 +611,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if err := s.checkRequestStart(ctx, *t); err != nil {
 		return "", "", err
 	}
-	if err := validateTaskPermissionStart(t, m, resolved, fit); err != nil {
+	if err := permconfirm.ValidateTaskPermissionStart(t.PermissionConfirmation, t.Readonly, t.Permission, m.ID, m.Engine, permissionWorkspace(*t), t.backendHost(), resolved, fit); err != nil {
 		return "", "", err
 	}
 	if t.ExecutionDecisionID != "" {
@@ -907,11 +904,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		params["permission_mode"] = mode
 	} // else none, plan included: a read-only task's first message carries the constraint (above)
-	if t.ExecutionDecisionID != "" && (params["cwd"] != sourceCwd || params["permission_mode"] != t.Permission) {
-		return "", "", errExecutionPermissionChanged
-	}
-	if p := t.PermissionConfirmation; p != nil && (params["cwd"] != p.Workspace || params["permission_mode"] != p.Effective) {
-		return "", "", errExecutionPermissionChanged
+	if err := permconfirm.CheckLaunchParams(t.ExecutionDecisionID, t.PermissionConfirmation, sourceCwd, t.Permission, params); err != nil {
+		return "", "", err
 	}
 	if t.Ultracode != nil && *t.Ultracode {
 		params["ultracode"] = true

@@ -152,10 +152,10 @@ function ExecutionContext({ offer }: { offer: TodoExecutionPermission }) {
   const machine = useStore((s) => offer.machine ? s.machines.find((item) => item.id === offer.machine) : undefined);
   const runtime = offer.host ? (offer.host === "agy" ? agentName("agy") : engineName(offer.host, machine)) : "";
   const target = [machine?.name || offer.machine, runtime, offer.agent ? agentName(offer.agent) : undefined].filter(Boolean).join(" · ");
-  if (!offer.role && !offer.workspace && !target) return null;
+  if (!offer.role_label && !offer.workspace && !target) return null;
   return (
     <dl className="grid min-w-0 grid-cols-[auto_1fr] gap-x-3 gap-y-1 px-1 text-ink-2">
-      {offer.role && <><dt>{t("assistant-decisionrow.execution_role")}</dt><dd className="font-medium text-ink">{offer.role}</dd></>}
+      {offer.role_label && <><dt>{t("assistant-decisionrow.execution_role")}</dt><dd className="font-medium text-ink">{offer.role_label}</dd></>}
       {target && <><dt>{t("assistant-decisionrow.execution_target")}</dt><dd className="text-ink">{target}</dd></>}
       {offer.workspace && <><dt>{t("assistant-decisionrow.execution_workspace")}</dt><dd className="font-mono text-ink">{offer.workspace}</dd></>}
     </dl>

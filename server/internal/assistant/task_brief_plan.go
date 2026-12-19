@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -154,7 +155,7 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 		pred, _ := s.todoPredecessor(ctx, todo)
 		grant, approved := s.continuationExecution(ctx, todo, pred)
 		if t.ExecutionDecisionID != "" && (!approved || grant.ID != t.ExecutionDecisionID) {
-			return errExecutionPermissionChanged
+			return permconfirm.ErrExecutionPermissionChanged
 		}
 		if approved && grant.ExecutionMode != "" {
 			return s.bindExecutionGrant(t, grant)

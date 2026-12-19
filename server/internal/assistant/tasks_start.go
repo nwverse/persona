@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -176,14 +177,8 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 	} else {
 		for i := range min(len(edits), len(p.Tasks)) {
-			edit := edits[i]
-			task := &p.Tasks[i]
-			before := *task
-			if err := applyPlanEdit(task, edit); err != nil {
-				return nil, planInvalid{err}
-			}
-			if before.OwnerStep == ownerStepIrreversible && irreversibleScopeChanged(before, *task, edit) {
-				return nil, planInvalid{i18n.Err("assistant-tasks.irreversible_plan_scope_changed")}
+			if err := applyTaskEdit(&p.Tasks[i], edits[i]); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -2338,7 +2333,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	}
 	t.Permission = strings.TrimSpace(t.Permission)
 	if t.PermissionConfirmation != nil && t.Machine == "" {
-		return nil, false, errExecutionPermissionChanged
+		return nil, false, permconfirm.ErrExecutionPermissionChanged
 	}
 	if t.Machine == "" {
 		if with.answer != "" {

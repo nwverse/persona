@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -119,13 +120,11 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		writeTypedNothing(w, http.StatusNotFound, "ask_not_found", err)
 		return
 	}
-	if in.ExecutionMode != "" || in.ExecutionRevision != "" {
-		if in.ExecutionMode == "" || in.Option == "" || ask.kind != assistantwire.OwnerAskKindDecision || isAskTodo(ask.todo) || !ownerFindingDropRequest(r) {
-			writeTypedNothing(w, http.StatusBadRequest, "", errDecisionOption)
-			return
-		}
-		ctx = context.WithValue(ctx, executionModeKey{}, in.ExecutionMode)
-		ctx = context.WithValue(ctx, executionRevisionKey{}, in.ExecutionRevision)
+	var ok bool
+	if ctx, ok = permconfirm.ParseRouteExecution(ctx, in.ExecutionMode, in.ExecutionRevision,
+		in.Option == "" || ask.kind != assistantwire.OwnerAskKindDecision || isAskTodo(ask.todo) || !ownerFindingDropRequest(r),
+		func() { writeTypedNothing(w, http.StatusBadRequest, "", errDecisionOption) }); !ok {
+		return
 	}
 	if in.SuccessorRuntime != "" {
 		runtime := strings.ToLower(strings.TrimSpace(in.SuccessorRuntime))
@@ -395,7 +394,7 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 		return true
 	}
 	switch {
-	case errors.Is(err, errExecutionPermissionChanged):
+	case errors.Is(err, permconfirm.ErrExecutionPermissionChanged):
 		writeTypedNothing(w, http.StatusConflict, "execution_permission_changed", err)
 	case errors.Is(err, errAskStale):
 		s.writeAskStale(w, r, id, err)
