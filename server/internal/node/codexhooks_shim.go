@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -53,16 +54,11 @@ func (n *Node) ensureCodexHooks(homes []string) {
 	}
 	command := codexHookCommandLine(n.dir, n.bin)
 	install := func(home string) []string {
-		path := filepath.Join(home, "hooks.json")
-		if real, err := filepath.EvalSymlinks(path); err == nil {
-			path = real
-		}
-		err := os.MkdirAll(filepath.Dir(path), 0o700)
-		if err == nil {
-			_, err = installCodexHooks(path, command)
-		}
-		if err != nil {
-			n.logf("codex hooks (%s): %v", path, err)
+		// HooksPath refuses a remembered home that was removed, so installing hooks never recreates it.
+		if path, ok := codexhome.HooksPath(home); ok {
+			if _, err := installCodexHooks(path, command); err != nil {
+				n.logf("codex hooks (%s): %v", path, err)
+			}
 		}
 		return nil
 	}

@@ -1167,9 +1167,8 @@ func useFakeCodexUsageApp(t *testing.T) {
 
 func writeCodexUsageReply(t *testing.T, home, result string) {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(home, "fixture-usage-result"), []byte(result), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(home, "auth.json"), `{}`) // usage is read only where a login can be (codexhome.MayHoldLogin)
+	writeFile(t, filepath.Join(home, "fixture-usage-result"), result)
 }
 
 // TestFakeCodexUsageApp supplies the official app-server JSON-RPC contract to the collector's real stdio client.

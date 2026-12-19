@@ -2813,6 +2813,26 @@ at most once per minute per home, with the last completed rollout count, elapsed
 number of reports suppressed since the previous line. The last two fields capture the rollout lock's call site and
 elapsed hold time when contention was observed. Without an observed holder they read `holder=- held_ms=0`.
 
+## A remembered Codex home may be gone: check it before writing into it (#32066)
+
+The node's list of Codex homes only grows: discovery and the hub's copy add homes, and only the block list removes them
+(`node/codex_registry.go`). A home the user deleted stays on the list, so anything that writes into a listed home must
+first check that it is still a directory. Installing Persona's Codex hooks (`ensureCodexHooks`) ran `os.MkdirAll` on the
+parent of `hooks.json`, which quietly recreated every deleted home; that call is gone, and so is the same one in the
+doctor's repair (`fixCodexHooksInHomes`), since it only did anything for a home that had been removed. The doctor check
+reported a deleted home as missing its hooks, and its hint (restart Persona) led back to that installer: once the
+installer was fixed, nothing would have cleared the warning. Skip a listed home that no longer exists, as the check
+already did for the default home, and stat it inside the bounded probe like any other home read. These are the answers
+`agentexec/codex/codexhome` gives (`Gone`, `HooksPath`), so the node root keeps no copy of them. Not existing yet is not
+the same as removed: the default home is on the list before Codex first runs, and the old installer's `MkdirAll` was
+what gave it hooks. So the loop compares the listed homes that exist (`codexhome.InstallOnChange`), not the list, and a
+home that appears later gets hooks on the next pass. Usage polling likewise starts `codex app-server` only in a home
+that may hold a login: an `auth.json` file, or `cli_auth_credentials_store` set to `keyring` or `auto`, where the login
+lives in the system keyring (`agentexec/codex/codexhome`, `MayHoldLogin`). A home nobody signed in to has no account
+usage to report. The machine-wide fallback is `/etc/codex/config.toml` on Unix only: on Windows that rooted path means
+`C:\etc\codex\config.toml`, which any user may create and Codex never reads (it reads
+`%ProgramData%\OpenAI\Codex\config.toml`).
+
 ## A zero-token quota command that names no account must not replace a named reading
 
 `agy usage --json` (agy 1.5.22+) reads Antigravity quota without a language server or a model request, but it
