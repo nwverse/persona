@@ -50,7 +50,10 @@ func TestStreamHelperProcess(t *testing.T) {
 	defer conn.Close()
 	if mode == "wrongtoken" {
 		_, _ = io.WriteString(conn, "not-the-token\n")
-		time.Sleep(50 * time.Millisecond)
+		// Hold the connection until the node closes it (or the deadline passes), so the node reads the line itself
+		// instead of an immediate end of stream. No fixed sleep.
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.Copy(io.Discard, conn)
 		return
 	}
 	if _, err := io.WriteString(conn, flag("--token")+"\n"); err != nil {
