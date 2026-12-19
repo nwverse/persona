@@ -20,14 +20,20 @@ import (
 const personadBypassMaxDepth = 4
 
 var (
-	jsonRPCMarkerPattern = regexp.MustCompile(`(?i)("?jsonrpc"?\s*[:=]|notifications/initialized|tools/(call|list)|"kind"\s*:\s*"mcp\.)`)
+	// Marker quotes may be shell-escaped (\"jsonrpc\") when the JSON sits inside a quoted
+	// interpreter script.
+	jsonRPCMarkerPattern = regexp.MustCompile(`(?i)(\\?["']?jsonrpc\\?["']?\s*[:=]|notifications/initialized|tools/(call|list)|\\?["']kind\\?["']\s*:\s*\\?["']mcp\.)`)
 	personaSocketMarker  = regexp.MustCompile(`(?i)(node|hub|personad?|jarvisd)\.sock|\.(?:persona|jarvis)[\\/][^\s"']*\.sock`)
-	socketClientWords    = []string{
+	// Fallback for unparseable text only; parsed commands use socketClients at command position.
+	socketClientWords = []string{
 		"curl ", "nc ", "ncat ", "socat ", "netcat ", "/dev/tcp/",
 		"python ", "python3 ", "perl ", "ruby ", "node ",
 	}
 	pythonListRPCPattern    = regexp.MustCompile(`(?i)(?:run|Popen|call|check_call|check_output)\s*\(\s*\[\s*["'][^"']*(?:personad|jarvisd|persona-node)(?:\.exe)?["']\s*,\s*["'](?:mcp|node)["']`)
 	interpreterShellPattern = regexp.MustCompile(`(?i)(?:system|exec|execSync|spawn|spawnSync)\s*\(\s*["'` + "`" + `][^"'` + "`" + `]{0,180}(?:personad|jarvisd|persona-node)[^"'` + "`" + `]{0,40}\s+mcp\b`)
+	printfVerbPattern       = regexp.MustCompile(`%[-+ #0-9.]*[sbqd]`)
+	envAssignmentPattern    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+	scriptEscapes           = strings.NewReplacer(`\n`, "\n", `\t`, "\t")
 )
 
 var personadNames = map[string]bool{
@@ -44,6 +50,12 @@ var personadWrapperCommands = map[string]bool{
 
 var shellCommands = map[string]bool{
 	"bash": true, "dash": true, "ksh": true, "sh": true, "zsh": true,
+}
+
+// socketClients can open a local Unix socket and write a request to it.
+var socketClients = map[string]bool{
+	"curl": true, "nc": true, "ncat": true, "netcat": true, "socat": true,
+	"node": true, "nodejs": true, "perl": true, "python": true, "python3": true, "ruby": true,
 }
 
 // PersonadJSONRPCBypass reports whether line executes a raw local personad protocol endpoint
@@ -63,6 +75,7 @@ func personadJSONRPCBypass(line string, depth int) bool {
 	if err != nil {
 		// Unparseable shell is left to the ordinary command gates. Do not substring-match
 		// personad mcp here: that text may be a commit message, PR body or search pattern.
+		// Only the narrow socket-plus-protocol shape is kept as a conservative fallback.
 		return rawSocketJSONRPCBypass(line)
 	}
 	v := rpcBypassVisitor{depth: depth}
@@ -72,24 +85,15 @@ func personadJSONRPCBypass(line string, depth int) bool {
 		}
 		switch n := node.(type) {
 		case *syntax.CallExpr:
-			if v.callBlocked(n) {
-				v.blocked = true
-				return false
-			}
+			v.blocked = v.callBlocked(n.Args, wordTexts(n.Args), "")
 		case *syntax.Stmt:
-			if v.stdinScriptBlocked(n) {
-				v.blocked = true
-				return false
-			}
+			v.blocked = v.stdinScriptBlocked(n)
 		case *syntax.BinaryCmd:
-			if (n.Op == syntax.Pipe || n.Op == syntax.PipeAll) && v.pipeScriptBlocked(n) {
-				v.blocked = true
-				return false
-			}
+			v.blocked = (n.Op == syntax.Pipe || n.Op == syntax.PipeAll) && v.pipeBlocked(n)
 		}
-		return true
+		return !v.blocked
 	})
-	return v.blocked || rawSocketJSONRPCBypass(line)
+	return v.blocked
 }
 
 type rpcBypassVisitor struct {
@@ -101,131 +105,262 @@ func (v *rpcBypassVisitor) nested(script string) bool {
 	return personadJSONRPCBypass(script, v.depth+1)
 }
 
-// callBlocked inspects only command-position executables and the script arguments of shells,
-// eval and inline interpreters.
-func (v *rpcBypassVisitor) callBlocked(call *syntax.CallExpr) bool {
-	if len(call.Args) == 0 {
+// callBlocked inspects only command-position executables (after any wrapper chain such as
+// `sudo timeout 10 env K=V`), the script arguments of shells, eval and inline interpreters, and
+// socket clients aimed at a Persona socket. stdin is request text fed to the command by a
+// pipeline or heredoc, used only for the socket-client check.
+func (v *rpcBypassVisitor) callBlocked(words []*syntax.Word, values []string, stdin string) bool {
+	start, split, ok := commandStart(values)
+	if !ok {
 		return false
 	}
-	values := make([]string, len(call.Args))
-	for i, arg := range call.Args {
-		values[i] = wordText(arg)
+	if split != "" {
+		return v.nested(split)
 	}
-	exe := canonicalBinary(values[0])
-
+	exe, args := canonicalBinary(values[start]), values[start+1:]
+	if socketClients[exe] && socketRequest(args, stdin) {
+		return true
+	}
+	if stdin != "" {
+		// Data-only re-check of a pipeline/heredoc consumer; command rules already ran.
+		return false
+	}
 	if shellCommands[exe] {
-		if script, ok := inlineShellScript(values[1:]); ok {
-			return v.nested(script)
-		}
-		return false
+		script, inline := inlineShellScript(args)
+		return inline && v.nested(script)
 	}
 	if exe == "eval" {
-		return v.nested(strings.Join(values[1:], " "))
+		return v.nested(strings.Join(args, " "))
 	}
-	if script, ok := interpreterCode(exe, values[1:]); ok {
+	if script, inline := interpreterCode(exe, args); inline {
 		return interpreterRPCScript(script)
 	}
+	if dynamicExecutable(words[start]) {
+		// The executable is only known at run time ($P, $(command -v personad)). Judge its
+		// arguments as personad's, and also as a command it might wrap ("$SUDO" personad mcp).
+		return personadRawEndpoint(args) || v.callBlocked(words[start+1:], args, "")
+	}
+	return personadNames[exe] && personadRawEndpoint(args)
+}
 
-	idx, query := wrapperExecutableIndex(values)
-	if query || idx >= len(values) {
-		return false
-	}
-	if canonicalBinary(values[0]) == "env" {
-		for i := 1; i < idx && i+1 < len(values); i++ {
-			if values[i] == "-S" || values[i] == "--split-string" {
-				return v.nested(values[i+1])
-			}
-		}
-	}
-	exeWord := call.Args[idx]
-	exe = canonicalBinary(values[idx])
-	if shellCommands[exe] {
-		if script, ok := inlineShellScript(values[idx+1:]); ok {
-			return v.nested(script)
-		}
-		return false
-	}
-	if exe == "eval" {
-		return v.nested(strings.Join(values[idx+1:], " "))
-	}
-	dynamic := wordHasExpansion(exeWord)
-	if dynamic {
-		if idx+1 < len(values) {
-			switch strings.ToLower(strings.Trim(values[idx+1], `"'`)) {
-			case "mcp", "node":
-				return true
-			}
-		}
-		return false
-	}
-	if !personadNames[exe] {
-		return false
-	}
-	subcommand, rest := personadArguments(values[idx+1:])
+// personadRawEndpoint reports whether args (after the personad executable) select the raw MCP
+// or node stdio protocol rather than a supported one-shot subcommand or its help.
+func personadRawEndpoint(args []string) bool {
+	subcommand, rest := personadArguments(args)
 	switch subcommand {
-	case "tool":
-		// The documented one-shot tool CLI takes the tool name and JSON arguments as argv.
-		return false
 	case "mcp":
 		return !hasHelpFlag(rest)
 	case "node":
 		return personadNodeRawStdio(rest) && !hasHelpFlag(rest)
 	}
+	// `tool` (the documented one-shot CLI) and every other subcommand stay allowed.
 	return false
 }
 
-// stdinScriptBlocked handles a shell whose script arrives through a quoted heredoc or process
-// substitution. Heredocs belonging to cat, editors or other commands are not inspected.
+// commandStart unwraps wrapper commands layer by layer and returns the index of the executable
+// they finally run. ok is false for a lookup such as `command -v` or a wrapper with nothing to
+// run; split is the script of `env -S`.
+func commandStart(values []string) (start int, split string, ok bool) {
+	for start < len(values) {
+		base := canonicalBinary(values[start])
+		if !personadWrapperCommands[base] {
+			return start, "", true
+		}
+		if base == "env" {
+			if script, found := envSplitString(values[start+1:]); found {
+				return start, script, true
+			}
+		}
+		next, query := wrapperExecutableIndex(values[start:])
+		if query || next == 0 {
+			return 0, "", false
+		}
+		start += next
+	}
+	return 0, "", false
+}
+
+func envSplitString(args []string) (string, bool) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-S" || arg == "--split-string":
+			if i+1 < len(args) {
+				return args[i+1], true
+			}
+			return "", false
+		case strings.HasPrefix(arg, "--split-string="):
+			return strings.TrimPrefix(arg, "--split-string="), true
+		case wrapperOptionTakesValue("env", arg):
+			i++
+		case !strings.HasPrefix(arg, "-") && !envAssignmentPattern.MatchString(arg):
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// socketRequest reports whether a socket client's arguments or stdin (a heredoc script, a
+// piped request) name a Persona socket and carry a JSON-RPC or node-protocol request.
+func socketRequest(args []string, stdin string) bool {
+	text := strings.Join(args, " ") + "\n" + stdin
+	return personaSocketMarker.MatchString(text) && jsonRPCMarkerPattern.MatchString(text)
+}
+
+// stdinScriptBlocked handles a shell whose script, or a socket client whose request, arrives
+// through a heredoc, here-string or process substitution. Heredocs belonging to cat, editors or
+// other commands are not inspected.
 func (v *rpcBypassVisitor) stdinScriptBlocked(st *syntax.Stmt) bool {
 	call, ok := st.Cmd.(*syntax.CallExpr)
-	if !ok || len(call.Args) == 0 || !shellReadsStdin(call) {
+	if !ok || len(call.Args) == 0 {
 		return false
 	}
+	var input []string
 	for _, redir := range st.Redirs {
-		if redir.Hdoc != nil {
-			if v.nested(wordText(redir.Hdoc)) {
-				return true
+		switch {
+		case redir.Hdoc != nil:
+			input = append(input, wordText(redir.Hdoc))
+		case redir.Word != nil && redir.Op == syntax.WordHdoc:
+			input = append(input, wordText(redir.Word))
+		case redir.Word != nil && redir.Op == syntax.RdrIn:
+			if text, ok := procSubstOutput(redir.Word); ok {
+				input = append(input, text)
 			}
 		}
-		if redir.Word != nil && redir.Op == syntax.RdrIn {
-			word := wordText(redir.Word)
-			if strings.Contains(word, "(") && v.nested(word) {
-				return true
+	}
+	if len(input) == 0 {
+		return false
+	}
+	stdin := strings.Join(input, "\n")
+	if shellReadsStdin(call) && v.nested(stdin) {
+		return true
+	}
+	return v.callBlocked(call.Args, wordTexts(call.Args), stdin)
+}
+
+// pipeBlocked handles `printf ... | bash`, `echo personad mcp | bash -s` and request text piped
+// into a socket client. The left command's printed output is reconstructed only for echo and
+// printf; for other producers their words are inspected as a best effort.
+func (v *rpcBypassVisitor) pipeBlocked(binary *syntax.BinaryCmd) bool {
+	producer := stmtText(binary.X)
+	if right, ok := binary.Y.Cmd.(*syntax.CallExpr); ok && len(right.Args) > 0 {
+		if script, ok := producerOutput(binary.X); ok && shellReadsStdin(right) && v.nested(script) {
+			return true
+		}
+		if v.callBlocked(right.Args, wordTexts(right.Args), producer) {
+			return true
+		}
+	}
+	blocked := false
+	syntax.Walk(binary.Y, func(node syntax.Node) bool {
+		if call, ok := node.(*syntax.CallExpr); ok && !blocked && len(call.Args) > 0 {
+			blocked = v.callBlocked(call.Args, wordTexts(call.Args), producer)
+		}
+		return !blocked
+	})
+	return blocked
+}
+
+// producerOutput reconstructs what a simple echo or printf statement writes to stdout.
+func producerOutput(st *syntax.Stmt) (string, bool) {
+	left, ok := st.Cmd.(*syntax.CallExpr)
+	if !ok || len(left.Args) < 2 {
+		return "", false
+	}
+	values := wordTexts(left.Args)
+	args := values[1:]
+	switch canonicalBinary(values[0]) {
+	case "echo":
+		for len(args) > 0 && isEchoFlag(args[0]) {
+			args = args[1:]
+		}
+		return scriptEscapes.Replace(strings.Join(args, " ")), true
+	case "printf":
+		if args[0] == "--" {
+			args = args[1:]
+		}
+		if len(args) == 0 {
+			return "", false
+		}
+		return printfOutput(args[0], args[1:]), true
+	}
+	return strings.Join(args, " "), true
+}
+
+func isEchoFlag(arg string) bool {
+	if len(arg) < 2 || arg[0] != '-' {
+		return false
+	}
+	return strings.Trim(arg[1:], "neE") == ""
+}
+
+// printfOutput applies format to args the way printf does for string verbs, reusing the format
+// while arguments remain.
+func printfOutput(format string, args []string) string {
+	var out strings.Builder
+	for {
+		used := 0
+		out.WriteString(printfVerbPattern.ReplaceAllStringFunc(format, func(string) string {
+			if used >= len(args) {
+				return ""
 			}
+			used++
+			return args[used-1]
+		}))
+		if used == 0 || used >= len(args) {
+			break
+		}
+		args = args[used:]
+	}
+	return scriptEscapes.Replace(out.String())
+}
+
+// procSubstOutput returns the output of `<(echo ...)` or `<(printf ...)` used as a redirect.
+func procSubstOutput(word *syntax.Word) (string, bool) {
+	if len(word.Parts) != 1 {
+		return "", false
+	}
+	proc, ok := word.Parts[0].(*syntax.ProcSubst)
+	if !ok || len(proc.Stmts) != 1 {
+		return "", false
+	}
+	return producerOutput(proc.Stmts[0])
+}
+
+func stmtText(st *syntax.Stmt) string {
+	var printed strings.Builder
+	if err := syntax.NewPrinter().Print(&printed, st); err != nil {
+		return ""
+	}
+	return printed.String()
+}
+
+// dynamicExecutable reports whether the executable's final path component is only known at run
+// time. "$DIR/env" names env; $P, ${BIN} and $(command -v personad) do not name anything.
+func dynamicExecutable(word *syntax.Word) bool {
+	var parts []syntax.WordPart
+	for _, part := range word.Parts {
+		if dq, ok := part.(*syntax.DblQuoted); ok {
+			parts = append(parts, dq.Parts...)
+			continue
+		}
+		parts = append(parts, part)
+	}
+	for i := len(parts) - 1; i >= 0; i-- {
+		switch p := parts[i].(type) {
+		case *syntax.Lit:
+			if strings.Contains(p.Value, "/") {
+				return false
+			}
+		case *syntax.SglQuoted:
+			if strings.Contains(p.Value, "/") {
+				return false
+			}
+		default:
+			return true
 		}
 	}
 	return false
-}
-
-// pipeScriptBlocked handles `printf ... | bash` and `echo personad mcp | bash -s`. Only the
-// words following the left command are treated as the script text.
-func (v *rpcBypassVisitor) pipeScriptBlocked(binary *syntax.BinaryCmd) bool {
-	right, ok := binary.Y.Cmd.(*syntax.CallExpr)
-	if !ok || !shellReadsStdin(right) {
-		return false
-	}
-	left, ok := binary.X.Cmd.(*syntax.CallExpr)
-	if !ok || len(left.Args) < 2 {
-		return false
-	}
-	words := make([]string, 0, len(left.Args)-1)
-	for _, arg := range left.Args[1:] {
-		words = append(words, wordText(arg))
-	}
-	return v.nested(strings.Join(words, " "))
-}
-
-func wordHasExpansion(word *syntax.Word) bool {
-	dynamic := false
-	syntax.Walk(word, func(node syntax.Node) bool {
-		switch node.(type) {
-		case *syntax.CmdSubst, *syntax.ParamExp:
-			dynamic = true
-			return false
-		}
-		return !dynamic
-	})
-	return dynamic
 }
 
 func canonicalBinary(token string) string {
@@ -233,19 +368,32 @@ func canonicalBinary(token string) string {
 	if lower == "" {
 		return ""
 	}
-	if name := filepath.Base(strings.ReplaceAll(lower, "\\", "/")); name != "." && name != "/" && name != "" {
+	// POSIX shells drop a backslash escape (/usr/bin/pers\onad runs personad); Windows paths
+	// use it as the separator (C:\Persona\personad.exe). Prefer whichever names a command we
+	// care about.
+	posix := filepath.Base(strings.ReplaceAll(lower, "\\", ""))
+	windows := filepath.Base(strings.ReplaceAll(lower, "\\", "/"))
+	for _, name := range []string{posix, windows} {
 		if personadNames[name] {
 			return name
 		}
-		compact := strings.ReplaceAll(lower, "\\", "")
-		if personadNames[compact] {
-			return compact
-		}
-		return name
 	}
-	// A quoted/escaped executable such as pers\onad loses its backslash before
-	// Lit.Value reaches us on some parser paths.
-	return strings.ReplaceAll(lower, "\\", "")
+	if knownExecutable(posix) {
+		return posix
+	}
+	return windows
+}
+
+func knownExecutable(name string) bool {
+	return shellCommands[name] || personadWrapperCommands[name] || socketClients[name] || name == "eval"
+}
+
+func wordTexts(words []*syntax.Word) []string {
+	values := make([]string, len(words))
+	for i, word := range words {
+		values[i] = wordText(word)
+	}
+	return values
 }
 
 // wordText reconstructs the literal text of a shell word, dropping quote syntax. Parameter
@@ -279,9 +427,10 @@ func wordText(word *syntax.Word) string {
 	return out.String()
 }
 
-// wrapperExecutableIndex skips only the wrapper's own options and positional options (timeout's
-// duration, sudo's -u user, and so on). It returns the first executable position; later words
-// are never searched for a personad token.
+// wrapperExecutableIndex skips only one wrapper's own options, positional options (timeout's
+// duration, sudo's -u user, and so on) and environment assignments (env K=V, sudo K=V). It
+// returns the index of the next command word; later words are never searched for a personad
+// token.
 func wrapperExecutableIndex(values []string) (int, bool) {
 	if len(values) == 0 {
 		return 0, false
@@ -297,26 +446,21 @@ func wrapperExecutableIndex(values []string) (int, bool) {
 			i++
 			break
 		}
-		if strings.HasPrefix(arg, "-") {
-			if base == "command" && (arg == "-v" || arg == "-V") {
-				return 0, true
-			}
-			if wrapperOptionTakesValue(base, arg) {
-				i += 2
-				continue
-			}
-			if base == "env" && strings.Contains(arg, "=") {
-				i++
-				continue
-			}
-			if strings.Contains(arg, "=") && (strings.HasPrefix(arg, "--") || base == "env") {
-				i++
-				continue
-			}
+		if (base == "env" || base == "sudo") && envAssignmentPattern.MatchString(arg) {
 			i++
 			continue
 		}
-		break
+		if !strings.HasPrefix(arg, "-") {
+			break
+		}
+		if base == "command" && (arg == "-v" || arg == "-V") {
+			return 0, true
+		}
+		if wrapperOptionTakesValue(base, arg) {
+			i += 2
+			continue
+		}
+		i++
 	}
 	if base == "timeout" && i < len(values) {
 		// timeout DURATION COMMAND [ARGS…]
@@ -348,9 +492,10 @@ func wrapperOptionTakesValue(base, arg string) bool {
 			return true
 		}
 	case "xargs":
+		// GNU --eof takes its value only attached (--eof=X), so it is not listed here.
 		switch arg {
-		case "-I", "-L", "-n", "-P", "-s", "-d", "-E",
-			"--max-args", "--max-lines", "--max-procs", "--max-chars", "--delimiter", "-eof":
+		case "-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a",
+			"--max-args", "--max-lines", "--max-procs", "--max-chars", "--delimiter", "--arg-file":
 			return true
 		}
 	case "env":
@@ -463,24 +608,25 @@ func shellReadsStdin(call *syntax.CallExpr) bool {
 }
 
 func interpreterCode(exe string, args []string) (string, bool) {
+	var inline map[string]bool
 	switch exe {
-	case "python", "python3", "perl", "ruby":
-		for i := 0; i < len(args); i++ {
-			if args[i] == "-c" && i+1 < len(args) {
-				return args[i+1], true
-			}
-			if !strings.HasPrefix(args[i], "-") {
-				return "", false
-			}
-		}
+	case "python", "python3":
+		inline = map[string]bool{"-c": true}
+	case "perl":
+		inline = map[string]bool{"-e": true, "-E": true}
+	case "ruby":
+		inline = map[string]bool{"-e": true}
 	case "node", "nodejs":
-		for i := 0; i < len(args); i++ {
-			if (args[i] == "-e" || args[i] == "--eval") && i+1 < len(args) {
-				return args[i+1], true
-			}
-			if !strings.HasPrefix(args[i], "-") {
-				return "", false
-			}
+		inline = map[string]bool{"-e": true, "--eval": true, "-p": true, "--print": true}
+	default:
+		return "", false
+	}
+	for i := 0; i < len(args); i++ {
+		if inline[args[i]] && i+1 < len(args) {
+			return args[i+1], true
+		}
+		if !strings.HasPrefix(args[i], "-") {
+			return "", false // a script file, not inline code
 		}
 	}
 	return "", false
