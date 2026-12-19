@@ -1,5 +1,6 @@
 // Package agysubagent extracts Antigravity subagent lifecycles, background command/step
-// normalization helpers, and parent-child authorization sets from parsed Antigravity transcripts.
+// normalization helpers, and parent-child authorization sets from parsed Antigravity transcripts,
+// and reads Antigravity's background task messages (taskmessage.go).
 //
 //persona:layer library
 package agysubagent

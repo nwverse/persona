@@ -25,9 +25,6 @@ const (
 )
 
 var (
-	agyTaskName        = lazyre.New(`^task-[0-9]+$`)
-	agyTaskEnd         = lazyre.New(`(?i)\bTask id "([^"\n]+)" (?:was )?(finished|failed|canceled|cancelled|killed|stopped)\b`)
-	agyTaskMessage     = lazyre.New(`(?m)^[ \t]*\[Message\] timestamp=(\S+) sender=(\S+) priority=\S+ content=([\s\S]*)`)
 	agyCronIteration   = lazyre.New(`\(iteration ([0-9]+)\)$`)
 	agyTimerDescRe     = lazyre.New(`(?i)^Timer:\s*((?:\d+(?:\.\d+)?[hms]\s*)+)(?:,|$)`)
 	agyTimerUnitRe     = lazyre.New(`(?i)(\d+(?:\.\d+)?)([hms])`)
@@ -38,24 +35,6 @@ var (
 	agyTaskStatusRe    = lazyre.New(`^Task:\s*(\S+)\r?\nStatus:\s*([A-Za-z_]+)(?:\r?\n|$)`)
 	agyEmptySubagentRe = lazyre.New(`^You have 0 active subagent\(s\):(?:\s*\[\])?$`)
 )
-
-// agyTaskEndIn and agyTaskMessageIn look for their patterns only in content holding the literal text every match
-// has. Neither pattern starts with a literal, so the regexp engine tries one at every byte of every system message,
-// a fifth of what parsing a transcript cost.
-func agyTaskEndIn(content string) []string {
-	// `Task id "` in any case: it has `d "` or `D "`.
-	if !strings.Contains(content, `d "`) && !strings.Contains(content, `D "`) {
-		return nil
-	}
-	return agyTaskEnd.FindStringSubmatch(content)
-}
-
-func agyTaskMessageIn(content string) []string {
-	if !strings.Contains(content, "[Message] timestamp=") {
-		return nil
-	}
-	return agyTaskMessage.FindStringSubmatch(content)
-}
 
 func agyBackgroundNotice(content string) string {
 	content = strings.TrimSpace(content)
@@ -236,7 +215,7 @@ func agyEventAfterTask(ev agyReconcileEvent, lastSeen time.Time, lastSeenOrder i
 
 func agyIsOwnTaskID(conversation, id string) bool {
 	name, ok := strings.CutPrefix(id, conversation+"/")
-	return ok && agyTaskName.MatchString(name)
+	return ok && agysubagent.IsTaskName(name)
 }
 
 func agyFirstForeignUUID(text, conversation string) string {
@@ -342,12 +321,12 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 			}
 		case "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE":
 			at, _ := time.Parse(time.RFC3339Nano, step.CreatedAt())
-			m := agyTaskMessageIn(step.Content())
+			m := agysubagent.TaskMessageIn(step.Content())
 			msgAt := at
 			if msgAt.IsZero() && m != nil {
 				msgAt, _ = time.Parse(time.RFC3339Nano, m[1])
 			}
-			end := agyTaskEndIn(step.Content())
+			end := agysubagent.TaskEndIn(step.Content())
 			if end != nil {
 				status := proto.BackgroundTaskStatusKilled
 				switch strings.ToLower(end[2]) {
@@ -478,7 +457,7 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 			id, details, _ := strings.Cut(notice, "\n")
 			id = strings.TrimSpace(id)
 			name, ours := strings.CutPrefix(id, conversation+"/")
-			if !ours || !agyTaskName.MatchString(name) {
+			if !ours || !agysubagent.IsTaskName(name) {
 				continue
 			}
 			at = ensureAt()
@@ -658,7 +637,7 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 }
 
 func agyQualifiedTaskID(conversation, id string) string {
-	if agyTaskName.MatchString(id) {
+	if agysubagent.IsTaskName(id) {
 		return conversation + "/" + id
 	}
 	return id
