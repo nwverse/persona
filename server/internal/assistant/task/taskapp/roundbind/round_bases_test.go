@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -687,6 +688,48 @@ func TestRoundBasesMarkReadsTheTaskItself(t *testing.T) {
 			}
 			if _, r := link(session("C"), "c1"); !r.Counts() {
 				t.Fatalf("the reopened round lost the start of C, started for it: known=%v base=%q", r.known, r.base)
+			}
+		}
+	})
+	t.Run("a_task_reopened_with_a_stamp_before_keep_asks_keeps_its_mark", func(t *testing.T) {
+		// A reopening stamps ReopenedAt before its database write, so Keep can ask whether the task is open after that
+		// stamp, read it closed, and only then see the reopened round's Mark read it. Keep must not take the stamp
+		// being earlier than its question for a Mark of the round before.
+		st := &memoryRoundStore{}
+		var b RoundBases
+		var task roundTaskState
+		task.opened = time.Now().UTC().Add(-2 * time.Minute)
+		linked := task.opened.Add(time.Second)
+		task.link(&b, "todo", "P", linked, time.Time{}, false)
+		b.Mark(ctx, st, "todo", time.Time{}, task.read, online, ends(map[string]string{"P": "p0"}, new(int)))
+		reopened := time.Now().UTC().Add(-time.Millisecond) // stamped before Keep asks
+		marked := make(chan struct{})
+		b.Keep(ctx, st, func(string) bool {
+			task.mu.Lock()
+			task.opened = reopened
+			task.mu.Unlock()
+			read := make(chan struct{})
+			go func() {
+				defer close(marked)
+				b.Mark(ctx, st, "todo", time.Time{}, func() (time.Time, map[[2]string]time.Time, bool) {
+					defer close(read)
+					return task.read()
+				}, online, ends(map[string]string{"P": "p1"}, new(int)))
+			}()
+			<-read
+			for range 1000 { // let the reopened round's Mark go as far as it can before Keep decides
+				runtime.Gosched()
+			}
+			return false // read before the reopening was written
+		})
+		<-marked
+		for _, rb := range []*RoundBases{&b, {}} {
+			closed, base := rb.Of(ctx, st, "todo")
+			link := NewRoundLink([]*time.Time{&reopened, &closed}, func(c proto.Session) (bool, time.Time, bool) {
+				return c.SessionID == "P", linked, false
+			}, base)
+			if _, r := link(session("P"), "p2"); !r.Counts() {
+				t.Fatalf("Keep forgot the reopened round's mark: known=%v base=%q", r.known, r.base)
 			}
 		}
 	})
