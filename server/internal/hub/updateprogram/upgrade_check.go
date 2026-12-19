@@ -33,11 +33,12 @@ var (
 )
 
 // CheckUpgrade reports whether this executable can start against the installation's current databases. It reads the
-// journal, configuration and ledgers without using any startup or installer entry point.
-func CheckUpgrade(ctx context.Context, out io.Writer) (bool, error) {
+// journal, configuration and ledgers without using any startup or installer entry point. checkConfig decodes hub.json
+// as the hub's own start does (the package sees only the fields it needs): a hub.json that start refuses is unknown.
+func CheckUpgrade(ctx context.Context, out io.Writer, checkConfig func([]byte) error) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, UpgradeCheckLimit)
 	defer cancel()
-	verdict, reason := InspectUpgrade(ctx, identity.HomeDir(), installupgrade.PublishedHubPolicy, db.CurrentCompatibility)
+	verdict, reason := InspectUpgrade(ctx, identity.HomeDir(), installupgrade.PublishedHubPolicy, db.CurrentCompatibility, checkConfig)
 	line := verdict.Code
 	if reason != nil {
 		line += ": " + i18n.Localize(reason, i18n.Terminal())
@@ -48,14 +49,14 @@ func CheckUpgrade(ctx context.Context, out io.Writer) (bool, error) {
 
 // InspectUpgrade runs the readiness inspection with the published policy declaration and compatibility window.
 func InspectUpgrade(ctx context.Context, home string, declaration func() (json.RawMessage, error),
-	compatibility func(db.MigrationTrack) db.CompatibilityPolicy) (Verdict, error) {
-	return InspectUpgradeWithContract(ctx, home, declaration, compatibility, db.CheckEmbeddedMigrations)
+	compatibility func(db.MigrationTrack) db.CompatibilityPolicy, checkConfig func([]byte) error) (Verdict, error) {
+	return InspectUpgradeWithContract(ctx, home, declaration, compatibility, db.CheckEmbeddedMigrations, checkConfig)
 }
 
 // InspectUpgradeWithContract runs the readiness inspection with an injected migration-contract check.
 func InspectUpgradeWithContract(ctx context.Context, home string, declaration func() (json.RawMessage, error),
 	compatibility func(db.MigrationTrack) db.CompatibilityPolicy,
-	contractCheck func(db.Sets) ([]db.MigrationContractViolation, error)) (Verdict, error) {
+	contractCheck func(db.Sets) ([]db.MigrationContractViolation, error), checkConfig func([]byte) error) (Verdict, error) {
 	if path := UnfinishedInstall(filepath.Join(home, "update")); path != "" {
 		return BlockedRecovery, i18n.Err("upgrade-recovery.check_journal", i18n.Args{"path": path})
 	}
@@ -74,7 +75,7 @@ func InspectUpgradeWithContract(ctx context.Context, home string, declaration fu
 	}
 	var cfg ConfigFile
 	raw, err := managerconf.ReadFile(filepath.Join(home, "hub.json"))
-	if err != nil || raw != nil && json.Unmarshal(raw, &cfg) != nil {
+	if err != nil || raw != nil && (json.Unmarshal(raw, &cfg) != nil || checkConfig != nil && checkConfig(raw) != nil) {
 		return UnknownStart, i18n.Err("upgrade-recovery.check_config")
 	}
 	cfg.dir = home

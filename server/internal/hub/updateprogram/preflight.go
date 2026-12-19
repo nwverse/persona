@@ -136,7 +136,6 @@ type preflightDeps struct {
 	Topology      func(context.Context, installupgrade.CutoverPlan, bool) string
 	Inventory     ClientInventory
 	Requesters    func(context.Context) []Requester
-	NowBy         Requester
 	UpdateActive  func() bool
 }
 
@@ -433,6 +432,15 @@ func CollectUpgradeClients(ctx context.Context, snapshot *installupgrade.HubSnap
 	return affected, nil
 }
 
+// AddRequester adds who pressed Update now (nowBy, zero when nobody did) to the requesters unless it is there already.
+// The caller reads nowBy under the updater's lock when the clients are visited: Update now can be pressed mid-preflight.
+func AddRequester(requests []Requester, nowBy Requester) []Requester {
+	if nowBy != (Requester{}) && !slices.Contains(requests, nowBy) {
+		requests = append(requests, nowBy)
+	}
+	return requests
+}
+
 // ClientAppsLongOffline is the age after which an offline client row is collapsed.
 const ClientAppsLongOffline = 30 * 24 * time.Hour
 
@@ -443,9 +451,6 @@ func VisitUpgradeClients(ctx context.Context, d preflightDeps, apps map[string]a
 	var requests []Requester
 	if d.Requesters != nil {
 		requests = d.Requesters(ctx)
-	}
-	if d.NowBy != (Requester{}) && !slices.Contains(requests, d.NowBy) {
-		requests = append(requests, d.NowBy)
 	}
 	live := d.Inventory.LiveClients()
 	initiatorSeen := make([]bool, len(requests))
