@@ -36,24 +36,3 @@ func LockWaitViews(rows []db.LockWait) []assistantwire.LockWaitView {
 	}
 	return out
 }
-
-// Manager reports whether the child manager cannot serve its foreground work. Lock contention
-// contention is included even when the pool is not fully acquired: a settings or
-// conversation-table lock can stall every request while pool waiting remains at zero.
-func Manager(rep assistantwire.HealthDeepReport) (bool, string) {
-	if !rep.DBReachable {
-		return true, "manager_db_unreachable"
-	}
-	for _, p := range rep.Pools {
-		if (p.Role == assistantwire.PoolRoleForeground || p.Role == assistantwire.PoolRoleSingle) && p.MaxConns > 0 && p.Acquired >= p.MaxConns && p.Waiting > 0 {
-			return true, "manager_fg_pool_saturated"
-		}
-	}
-	if rep.AgedIdleInTx > 0 {
-		return true, "manager_aged_idle_in_tx"
-	}
-	if reason := LockReason(rep.DBLockWaiting, rep.DBLockWaitRows); reason != "" {
-		return true, "manager_" + reason
-	}
-	return false, ""
-}

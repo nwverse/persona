@@ -24,15 +24,16 @@ func TestReportSaturatedIncludesAgedLocksOnly(t *testing.T) {
 }
 
 func TestHubLockReadinessTripsWithoutManagerRestart(t *testing.T) {
+	t.Setenv(EnvSelfHealAutoRestart, "1")
 	var r Registry
 	now := time.Date(2026, 12, 19, 17, 0, 0, 0, time.UTC)
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 15; i++ {
 		st := r.EvaluateHubLocks(now.Add(time.Duration(i)*5*time.Second), true, true, "hub_critical_table_lock_wait")
 		if i >= 4 && st.Ready() {
 			t.Fatalf("Hub lock readiness stayed ready at sample %d: %+v", i, st)
 		}
 		if st.Restarts() != 0 {
-			t.Fatalf("Hub-local lock readiness restarted a manager %d times", st.Restarts)
+			t.Fatalf("Hub-local lock readiness restarted a manager %d times", st.Restarts())
 		}
 	}
 }

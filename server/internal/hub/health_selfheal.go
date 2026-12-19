@@ -354,6 +354,7 @@ func (h *Hub) probeDeepHealth(ctx context.Context, advanceCircuit bool) (healthD
 	reason := lockhealth.HubReason(hubSec.DBLockWaiting, hubSec.DBLockWaitRows)
 	if lockState := h.healthMon.registry.EvaluateHubLocks(now, hubSec.DBReachable, advanceCircuit, reason); !lockState.Ready() {
 		resp.Ready = false
+		resp.readyStage = hubhealth.WorstStage(resp.readyStage, lockState.Stage())
 		if resp.Reason == "" {
 			resp.Reason = lockState.Reason()
 		}
