@@ -211,7 +211,7 @@
 - Every valid ID after `extensions.call:` may already be a persisted grant (#35746). Keep dynamic permissions
   outside that grammar so old managers reject them and previously approved grants retain their meaning.
 - The extension manager's test `routes()` only checks static grants. For `extensions.call_contributors`, use
-  the actual authorization request and relay the resulting principal and revision to `Manager.ServeHTTP`.
+  the actual authorization request and relay the resulting principal to `Manager.ServeHTTP`.
   Change the target during a secret read and again between authorization and dispatch. A new runtime can
   occupy the same ID even when the caller's token has stayed valid.
 

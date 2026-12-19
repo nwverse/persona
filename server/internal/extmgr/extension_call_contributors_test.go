@@ -102,7 +102,7 @@ func TestCallContributors(t *testing.T) {
 	all := h.extTokens.issueAll("example-all", "All")
 	for _, id := range []string{"example-notes", "example-other", "contributors"} {
 		a := authorize(all, "/api/v1/extensions/"+id+"/x")
-		if !a.OK || a.ContributorRevision != "" || slices.Contains(a.Scopes, extension.ScopeCallContributors) {
+		if !a.OK || slices.Contains(a.Scopes, extension.ScopeCallContributors) {
 			t.Fatalf("all-scope token should retain ordinary HTTP access: %+v", a)
 		}
 	}
@@ -193,39 +193,35 @@ func TestContributorHTTPDispatch(t *testing.T) {
 		return h.authorizeContext(t.Context(), extwire.Authorize{Hash: hashToken(token), Pattern: "/api/v1/extensions/", Method: http.MethodGet, Path: path})
 	}
 	a := check(path)
-	if !a.OK || a.ContributorRevision == "" || check("/api/v1/extensions/Example-feed/echo").OK ||
-		check("/api/v1/extensions/example%2Dfeed/echo").ContributorRevision != a.ContributorRevision {
+	if !a.OK || check("/api/v1/extensions/Example-feed/echo").OK || !check("/api/v1/extensions/example%2Dfeed/echo").OK {
 		t.Fatalf("unexpected contributor authorization: %+v", a)
 	}
-	relay := func(revision string, want int) {
+	relay := func(want int) {
 		t.Helper()
 		r := httptest.NewRequest(http.MethodGet, path, nil)
 		r.Header.Set(extwire.HeaderRole, roleExtension)
 		r.Header.Set(extwire.HeaderExtension, a.Extension)
 		r.Header.Set(extwire.HeaderDevice, "extension:"+a.Extension)
 		r.Header.Set(extwire.HeaderScopes, strings.Join(a.Scopes, ","))
-		r.Header.Set(extwire.HeaderContributorRevision, revision)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		if w.Code != want || want == http.StatusOK && !strings.Contains(w.Body.String(), `"device":"extension:scoped"`) {
 			t.Fatalf("relay got %d %s, want %d", w.Code, w.Body.String(), want)
 		}
 	}
-	relay(a.ContributorRevision, http.StatusOK)
-	relay("", http.StatusOK)
+	relay(http.StatusOK)
 	if err := h.extensions.reg.SetContribution(t.Context(), "example-feed", "scoped.sources", "feed", false, "test"); err != nil {
 		t.Fatal(err)
 	}
 	next := check(path)
-	if !next.OK || next.ContributorRevision == a.ContributorRevision {
-		t.Fatalf("second item should still contribute at a new revision: %+v", next)
+	if !next.OK {
+		t.Fatalf("second item should still contribute: %+v", next)
 	}
-	relay(a.ContributorRevision, http.StatusForbidden)
-	relay(next.ContributorRevision, http.StatusOK)
+	relay(http.StatusOK)
 	if err := h.extensions.reg.SetContribution(t.Context(), "example-feed", "scoped.sources", "extra", false, "test"); err != nil {
 		t.Fatal(err)
 	}
-	relay("", http.StatusForbidden)
+	relay(http.StatusForbidden)
 	if err := h.extensions.reg.SetEnabled(t.Context(), "scoped", false, "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +278,7 @@ func TestContributorAuthorizationDuringSecretRead(t *testing.T) {
 			}
 			select {
 			case a := <-done:
-				if a.OK || a.Extension != "scoped" || a.ContributorRevision != "" {
+				if a.OK || a.Extension != "scoped" {
 					t.Fatalf("stale grant: %+v", a)
 				}
 			case <-time.After(2 * time.Second):

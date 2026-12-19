@@ -328,8 +328,8 @@ func (h *Manager) contributorRevision(ctx context.Context, exporter, target stri
 	return contributorRevision(p.Record.ID, epoch, p.Record.UpdatedAt)
 }
 
-// Check the actual runtime after any lazy start. An older hub forwards scopes but
-// cannot echo the binding, so repeat the live check for that relay only.
+// Check the actual runtime after any lazy start: membership is checked again for the
+// installation that is about to receive the request, so it must qualify now.
 func (h *Manager) contributorDispatchAllowed(r *http.Request, hp *hubExtension) bool {
 	p := principalOf(r.Context())
 	id := r.PathValue("id")
@@ -337,10 +337,7 @@ func (h *Manager) contributorDispatchAllowed(r *http.Request, hp *hubExtension) 
 		slices.Contains(p.Scopes, extension.ScopeCallPrefix+id) {
 		return true
 	}
-	revision := r.Header.Get(extwire.HeaderContributorRevision)
-	if revision == "" {
-		revision = h.contributorRevision(r.Context(), p.Extension, id)
-	}
+	revision := h.contributorRevision(r.Context(), p.Extension, id)
 	return hp.settingsEpoch != nil && revision == contributorRevision(hp.id, *hp.settingsEpoch, hp.recordUpdatedAt) &&
 		h.extensions.get(id) == hp && !h.extensions.reg.SettingsMoved(hp.id, *hp.settingsEpoch) && r.Context().Err() == nil
 }

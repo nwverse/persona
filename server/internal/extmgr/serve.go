@@ -723,8 +723,7 @@ func (h *Manager) authorizeContext(ctx context.Context, a extwire.Authorize) ext
 	out.OK, out.Scope = e.opens(pattern, a.Path)
 	// Contributors are checked live too: the grant follows the contributions the token's extension gets now.
 	if target, call := strings.CutPrefix(out.Scope, extwire.ScopeCallPrefix); call && !out.OK && e.callsContributors() {
-		out.ContributorRevision = h.contributorRevision(ctx, e.extension, target)
-		out.OK = out.ContributorRevision != ""
+		out.OK = h.contributorRevision(ctx, e.extension, target) != ""
 	}
 	if out.OK && out.Scope == extwire.ScopeNotify {
 		out.NotifyInstallation = e.notifyInstallation
