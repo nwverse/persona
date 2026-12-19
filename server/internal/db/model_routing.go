@@ -59,3 +59,33 @@ func (d *DB) ModelRoutings(ctx context.Context, profile string, since time.Time)
 	}
 	return out, rows.Err()
 }
+
+// FirstActiveDispatches returns the earliest ACTIVE model_routing time for
+// each requested todo, across the whole table (no window lower bound). It is a
+// single batched query using the todo_id index; callers pass the candidate
+// task set only, so there is no per-task SQL and no full-history scan of
+// columns beyond the indexed aggregate. Missing todos are absent from the map.
+func (d *DB) FirstActiveDispatches(ctx context.Context, todoIDs []string) (map[string]time.Time, error) {
+	out := map[string]time.Time{}
+	if len(todoIDs) == 0 {
+		return out, nil
+	}
+	// The explicit todo_id <> '' predicate matches the partial index
+	// model_routing_todo (WHERE todo_id <> ''); the ANY list only contains
+	// attributed non-empty ids, so the aggregate is one index-backed query.
+	rows, err := d.pool.Query(ctx, `SELECT todo_id, min(at) FROM model_routing
+		WHERE active AND todo_id <> '' AND todo_id = ANY($1) GROUP BY todo_id`, todoIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var at time.Time
+		if err := rows.Scan(&id, &at); err != nil {
+			return nil, err
+		}
+		out[id] = at
+	}
+	return out, rows.Err()
+}
