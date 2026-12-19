@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -23,7 +24,7 @@ func TestFirstTurnCatalogKeepsKBSearch(t *testing.T) {
 	ctx := t.Context()
 	store := &platformtest.MemStore{}
 	hub := &kbVisitorHub{trustSettingsTestHub: newTrustSettingsTestHub(assistant.Device{ID: "server", Online: true, Reachable: true})}
-	s := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store },
+	s := assistant.New(assistant.Options{Hub: hub, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return store },
 		KB: &knowledge.Options{Dir: t.TempDir()}, Modules: []modapi.Module{}, Logf: t.Logf})
 	for _, bot := range []struct{ id, ref string }{{"feishu-topic", "feishu"}, {"larkx-topic", "larkx"}} {
 		if _, err := s.Start(ctx, assistant.StartParams{Text: "hello", MachineID: "server", NewSessionID: bot.id,
