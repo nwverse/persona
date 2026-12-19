@@ -427,7 +427,6 @@ data class SpatialStarredMessagesState(
 ) {
     fun isStarred(source: persona.core.contracts.api.StarredSource): Boolean = source in refs
     fun isPending(source: persona.core.contracts.api.StarredSource): Boolean = source in pendingSources
-    fun referenceId(source: persona.core.contracts.api.StarredSource): String? = refs[source]
     val displayError: String? get() = mutationError ?: error
 }
 
@@ -601,6 +600,7 @@ data class SpatialUiState(
     val agentModes: SpatialAgentModesState = SpatialAgentModesState(),
     val swarmBoard: SpatialSwarmBoardState = SpatialSwarmBoardState(),
     val machineTelemetry: SpatialMachineTelemetryState = SpatialMachineTelemetryState(),
+    val serverSettings: SpatialServerSettingsState = SpatialServerSettingsState(),
 ) {
     /** Clears strictly the top-most visible notice (`bannerNotice`, then `photoNotice`, then `approvalReceipt`). */
     fun withShownNoticeDismissed(): SpatialUiState = when {

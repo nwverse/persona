@@ -2693,6 +2693,42 @@ Clients report their errors and crashes only while `features` has `error_reports
 - **What clients put in**: no user content (message text, mail, documents, prompts, notification bodies, file names the user chose), no device ids, account, hub address or machine names; breadcrumbs carry short code-chosen text (a screen's name, a route pattern). The manager scrubs again whatever slips through.
 - **Keeping and retrying**: a client keeps reports locally until it gets a 2xx (a crash is written before the process dies and sent at the next start with `previous_launch`), at most 50 for at most 7 days, and makes each report's `id` once so a retry is recognized.
 
+## Sentry SDK envelopes (feature `telemetry_sdk`, #35621)
+
+An app may send through a stock Sentry SDK (`@sentry/react` in the web app, `sentry-cocoa` on the iPhone) while
+`features` has `telemetry_sdk`: the manager adds it while the operator has configured a Sentry-compatible backend
+(`PERSONA_SENTRY_DSN`, below). The SDK posts each envelope to the Persona server, which forwards it; an app never has
+the backend's address or key, and without the feature it sends nothing.
+
+`POST /api/v1/telemetry/envelope` (full device credentials, `Authorization: Bearer <device token>` like any other
+request: the phone, the web; not the watch, pairing tokens or extension tokens; `server/internal/extmgr/sdk_envelope.go`)
+
+- **Body**: one envelope as the Sentry SDKs write it (a JSON header line, then each item's header line and payload),
+  plain or with `Content-Encoding: gzip`; at most 1 MiB as sent and 1 MiB decompressed (413 beyond, 415 for another
+  encoding, 400 for a body that is not an envelope or has more than 100 items). `Content-Type` is not read.
+- **Items forwarded**: `event`, `transaction`, `span`, `session`, `sessions`, `client_report`, `profile`,
+  `profile_chunk`. Any other item (replays, attachments such as screenshots or view hierarchies, feedback, logs,
+  metrics, check-ins) is dropped without an error; an envelope with nothing left is answered as forwarded. The
+  envelope header's `dsn` is dropped: the DSN an SDK needs in order to start is a placeholder of the app's own.
+- **Limits**: each device at most 120 envelopes and 8 MiB a clock minute; beyond that `429` with `Retry-After` and
+  `X-Sentry-Rate-Limits` (`<seconds>::organization`) until the minute is over, which the SDKs honour.
+- **Answers**: `200 {"enabled": true}` forwarded (or nothing in it to forward); `200 {"enabled": false}` no backend
+  is configured (stop sending until a hello has the feature again); `422` the backend refused it for good (any 4xx
+  but 429; never passed on as a 401 or 403, which an app would take for its own credentials), so drop it; `429` from
+  the backend passes on with its `Retry-After` and `X-Sentry-Rate-Limits`; `502` only when it was not forwarded (the
+  backend could not be reached or answered 5xx), so an app may keep it and try again. A 2xx never means "not
+  forwarded" and a 5xx never means "forwarded". Nothing is kept or retried by the server.
+- **What apps put in**: the same rule as error reports: no user content, no device ids, account, hub address or
+  machine names, URLs only as route templates, no console output; `sendDefaultPii` off. The forwarder does not
+  rewrite items (not `release`, `environment` or anything else), and the backend scrubs again.
+- **Errors**: while an app sends through its SDK, it must stop sending its errors to `/api/v1/error-reports`: they
+  would be counted twice. The app's errors are then in the backend project `PERSONA_SENTRY_DSN` names, next to its
+  traces; the error reports an extension takes keep the server's own errors and the apps that do not use the SDK.
+- **Configuration**: `PERSONA_SENTRY_DSN` (`https://<public key>@<host>[:port][/<path>]/<project id>`) in the
+  manager's environment or the `telemetry` block of `hub.json`, next to the OTLP settings
+  (`server/internal/telemetry/envelope.go`). The manager posts to `<host>[/<path>]/api/<project id>/envelope/` with
+  `X-Sentry-Auth` carrying the key. Unset or not a DSN: the feature is not offered.
+
 ## Counts view (#15512)
 
 The counts people see (badges, tab numbers, switcher counts) come from one view per manager, `CountsView` in
@@ -6465,7 +6501,7 @@ The web's file panel and Git panel refresh automatically while open (`web/src/li
 
 The manager ↔ node protocol (the `node.*`, `sessions.*`, `session.*`… RPC over ssh, Persona Link, tailcat or a member hub) carries a version and capabilities, so a device and a manager built from different commits work together. The constants live in `server/internal/nodeproto` (a pure contract package that imports nothing).
 
-- After `engine.use` (when there is a stored engine), the manager's first call is `node.info`. Besides what the node is, it answers `protocol` (the node protocol it speaks, an integer), `protocol_min` (the oldest manager protocol it still answers), `program` and `executable` (`personad` or `persona-node`, and the file it runs from: an update brings the same kind of program to that file; older nodes leave both out and run personad, [link.md](../operations/link.md) "The device's program") and `capabilities` (stable names: `sessions`, `model_configuration`, `assistant_service_tier`, `session_start_speed`, `node_update`, `engines`, `machine_uid`, `herdr_server`, `plugin_node_call`, `ultracode`, `health_spaces`, `preview`, `secret_run`, `clipboard`, `secret_env`, `launcher_switch`, `model_http`, `engine_switch`, `model_run`, `launcher_switch_now`, `launcher_switch_idle`, `pane_cwd`, `node_update_idle`, `node_update_drain_v1`, `pane_new_space`, `pane_home_space` (the node answers `panes.home` and marks the home space in `panes.list`, below), `machine_diagnose`, `machine_storage_usage`, `start_goal`, `start_continue`, `start_answer`, `launcher_check_assistant_turn`, `assistant_tool_search_fallback`, `session_skills_v1`, `agent_skills_v1` (the node answers `agent.skills.apply`, below), `mcp_wait_v1`, `node_lanes_v1`, `task_workspace_v1`, `scratch_workspace_v1`, `space_workspace_v1`, `resume_outside_health`, `deny_dirs_v1`, `track_spaces_v1`, `track_inbox_v1`, `park_watch_v1`, `park_watch_patterns_v1`, `park_watch_sink_redirects_v1`, `track_recordings_v1`, `session_side_v1` (`session.fork` takes `side`: a side chat, see "Side chats"), `assistant_aside_v1` (`assistant.aside` and `assistant.aside_link`: an assistant chat's read-only side chat, see "Assistant side chats"), `track_space_md_v1`, `node_instance_v1` (node.info carries `instance`, below), `browser_site_allowlist_v1` (the node enforces `permissions.browser.sites` for an extension's own ego lite task spaces), `orca_bots_v1` (the node answers `agentbot.roster` / `agentbot.items` and resolves a `bot_id` to the bot's open Home Chat, `docs/integrations/orca.md` ("Bots found on a computer")), `session_routes_v1` (the node attaches `routes` to session rows reachable through more than one Persona-side route and lists them in `node.doctor` / `personad node doctor`, #12604), `session_route_leases_v1` (announced by both node and manager: the devices manager chooses one leased holder route per multi-route session, attaches `route_lease`, and passes `route: {kind, id}` on session-scoped writes so the node dispatches to that route instead of turning multi-instance sessions view-only, #12604), `session_route_fencing_v1` (announced by both node and manager alongside `NodeInfoQuery.route_epoch_prefix`: leased session writes also carry `route_epoch`, lease epoch changes emit `session.route_fence`, the node refuses stale epochs before dispatch with `stale_route` and `delivered: "none"`, and the manager re-routes such a refusal at most once without ever retrying unclear outcomes, #12604), `session_list_patch_v1` (announced by both node and manager: a list the manager does not hold goes as `sessions.patch`, the rows that changed, when it holds the last one written, and the manager answers one it cannot apply with `sessions.resync`, see the node → hub events below, #18637); `secret_env` only from a resident node, attached or Persona Link). A name is never renamed or reused; a node drops one only together with a protocol bump.
+- After `engine.use` (when there is a stored engine), the manager's first call is `node.info`. Besides what the node is, it answers `protocol` (the node protocol it speaks, an integer), `protocol_min` (the oldest manager protocol it still answers), `program` and `executable` (`personad` or `persona-node`, and the file it runs from: an update brings the same kind of program to that file; older nodes leave both out and run personad, [link.md](../operations/link.md) "The device's program") and `capabilities` (stable names: `sessions`, `model_configuration`, `assistant_service_tier`, `session_start_speed`, `node_update`, `engines`, `machine_uid`, `herdr_server`, `plugin_node_call`, `ultracode`, `health_spaces`, `preview`, `secret_run`, `clipboard`, `secret_env`, `launcher_switch`, `model_http`, `engine_switch`, `model_run`, `launcher_switch_now`, `launcher_switch_idle`, `pane_cwd`, `node_update_idle`, `node_update_drain_v1`, `pane_new_space`, `pane_home_space` (the node answers `panes.home` and marks the home space in `panes.list`, below), `machine_diagnose`, `machine_storage_usage`, `start_goal`, `start_continue`, `start_answer`, `launcher_check_assistant_turn`, `assistant_tool_search_fallback`, `session_skills_v1`, `agent_skills_v1` (the node answers `agent.skills.apply`, below), `mcp_wait_v1`, `node_lanes_v1`, `task_workspace_v1`, `scratch_workspace_v1`, `space_workspace_v1`, `resume_outside_health`, `deny_dirs_v1`, `track_spaces_v1`, `track_inbox_v1`, `park_watch_v1`, `park_watch_patterns_v1`, `park_watch_sink_redirects_v1`, `track_recordings_v1`, `session_side_v1` (`session.fork` takes `side`: a side chat, see "Side chats"), `assistant_aside_v1` (`assistant.aside` and `assistant.aside_link`: an assistant chat's read-only side chat, see "Assistant side chats"), `track_space_md_v1`, `node_instance_v1` (node.info carries `instance`, below), `browser_site_allowlist_v1` (the node enforces `permissions.browser.sites` for an extension's own ego lite task spaces), `orca_bots_v1` (the node answers `agentbot.roster` / `agentbot.items` and resolves a `bot_id` to the bot's open Home Chat, `docs/integrations/orca.md` ("Bots found on a computer")), `session_routes_v1` (the node attaches `routes` to session rows reachable through more than one Persona-side route and lists them in `node.doctor` / `personad node doctor`, #12604), `session_route_leases_v1` (announced by both node and manager: the devices manager chooses one leased holder route per multi-route session, attaches `route_lease`, and passes `route: {kind, id}` on session-scoped writes so the node dispatches to that route instead of turning multi-instance sessions view-only, #12604), `session_route_fencing_v1` (announced by both node and manager alongside `NodeInfoQuery.route_epoch_prefix`: leased session writes also carry `route_epoch`, lease epoch changes emit `session.route_fence`, the node refuses stale epochs before dispatch with `stale_route` and `delivered: "none"`, and the manager re-routes such a refusal at most once without ever retrying unclear outcomes, #12604), `session_list_patch_v1` (announced by both node and manager: a list the manager does not hold goes as `sessions.patch`, the rows that changed, when it holds the last one written, and the manager answers one it cannot apply with `sessions.resync`, see the node → hub events below, #18637), `telemetry_relay` (the node answers `telemetry.spans` with the spans it kept for its manager, "Spans a node relays" below); `secret_env` only from a resident node, attached or Persona Link). A name is never renamed or reused; a node drops one only together with a protocol bump.
 - `closeout.markdown.v1` is optional. An Agent on a node that announces it can finish a turn with a readable Markdown work report. Without an explicit announcement the manager supplies the legacy XML form. The same feature name in a display client's hello or REST `X-Persona-Features` requests the original Markdown. Older clients receive the complete report in the XML form their closeout cards already recognize. The stored transcript keeps the Agent's original reply. See [Closeout](../assistant/agent-work.md#closeout).
 - **What the manager keeps.** The manager keeps the `node.info` a connection began with for as long as that connection lasts, and reads the node's home, data directory and `executable` from it (`devices.Summary`) rather than asking again: a node works `node.info` out whole on every call, Claude Code's version from an interactive login shell included, which takes seconds on a computer whose shell is slow to start. A task handoff names that `executable` to a terminal Agent without the Persona MCP tools; the node is asked, within a second, only when the manager holds no absolute path for it (#14446).
 - **Agent start idempotency (`start_idempotency_v1`).** A new-Agent `session.start` or `session.start.work` accepts an optional
@@ -6544,6 +6580,36 @@ The manager ↔ node protocol (the `node.*`, `sessions.*`, `session.*`… RPC ov
   `node_update_drain_v1` keep the legacy post-commit confirmation timer; older managers ignore `node.update.draining`
   and `node.info.update_draining`. The protocol floor is unchanged.
 - **Builds.** The build string (`version`, `node_version` in the machine list) no longer decides compatibility. It is still the upgrade policy: another build sets `node_mismatch` (the **Redeploy** offer), the hub's automatic redeploy after it updates itself (`devices.update_nodes`) and a deploy's wait for the node to come back on the hub's build. `node_protocol` in the machine list is the protocol the node announced (absent: from before the handshake).
+
+### Spans a node relays
+
+A node seldom has an OTLP Collector of its own, or a way to the operator's, so its spans reach the operator through
+its manager (#35517). A node announcing `telemetry_relay` answers the manager's call `telemetry.spans`
+(`proto.MethodTelemetrySpans`, params `{}`) with `{"spans": [...], "dropped": n}` (`proto.RelaySpans`): at most 64 spans
+in at most 32,768 bytes of JSON, oldest first, and how many it dropped since the call before. A manager calls it only
+while it exports traces itself, about every 10 seconds.
+
+- **Arming.** A call arms the relay for a minute. While armed, the spans the node ends wait for the next call (at most
+  512, at most 300 taken in a minute; more are dropped and counted), and none goes to the node's own Collector as
+  well. Unarmed, a node sends to its own Collector as before, if it has one; with neither, it creates no span of a
+  send. A minute with no call lets go of what waits. Nothing is kept on disk or sent again.
+- **What a span is.** `trace_id` (32 lowercase hex), `span_id` and `parent_id` (16 lowercase hex, none all zero),
+  `name`, `kind` (`internal`, `server`, `client`, `producer`, `consumer`), `start` and `end` (Unix nanoseconds),
+  `status` (`ok`, `error`, `unset`), and attributes by the type of their value in `ints`, `strings` (64 characters at
+  most) and `bools`. Every span has a parent: a node only continues a trace its manager handed it (the `trace` field
+  of `session.send`), so today the only one is `message.node`.
+- **`message.node`.** The node's part of a `session.send`, from receiving it to the Agent having it
+  (`input_written`), whichever way it goes in. `persona.node.route` says which: `assistant` (the assistant's own
+  session), `terminal`, `codex_app` (a Codex app-server's turn or queue), `runtime`, `outside` (an outside Claude's
+  inbox) or `desktop_app`. Each phase on the way is `persona.node.t.<phase>`, its milliseconds since the node received
+  the send: on a terminal's path `checkpoint_waited`, `typing_locked`, `preflight_done`, `input_written`
+  (`telemetry.NodeSendTiming`; the same marks are the node's `send_timing` lines).
+- **Egress.** A span goes through the node's telemetry egress before it waits: an unlisted name or attribute key, or a
+  value of the wrong kind, never leaves the node (`server/internal/telemetry`). The manager checks and exports what
+  it takes under `persona-node`.
+- **Older peers.** An older node does not announce the capability and is never asked; an older manager never asks,
+  so a newer node keeps nothing. The relay between a Persona Link and the manager copies the connection as it is,
+  so the hub has no part in it.
 
 ## Engines
 
