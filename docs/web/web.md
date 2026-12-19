@@ -3324,6 +3324,12 @@ spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at mos
   each long animation frame of 50 ms or more with its longest script's chunk, the chunk's file hash, its function
   name and character position. Any script but the app's own chunks is `other`, with nothing more; a frame's
   `invoker`, which names elements, never leaves.
+- **Typing**: keys in the composer (the element marked `data-composer-input`) are one operation a stretch,
+  `composer.input`, ending a second after the last key (or after 30 seconds or 500 keys, when the next key starts
+  another): `keys`, and `key_p50` and `key_max`, the median and longest time from a key to the next frame painted. No
+  key, key name or text is read into it. A Space typed in a text field is typing, not a press of a control.
+- **Build**: every span carries `build`, the hash in the file name of the page's entry script (`assets/main-<hash>.js`),
+  which changes with any of the app's code; a tab still on an older page says so. A development build has none.
 - **Trace context**: a same-origin request under `/api/v1/` made during a sampled operation carries `traceparent`
   (W3C, version `00`) and `X-Client-Request-Id`, both naming the request's span; a header the caller set stays. The
   page's own reports carry neither.
@@ -3337,6 +3343,72 @@ spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at mos
   request and response bodies. No session replay or DOM capture.
 - **Sending**: every 10 seconds, at once when 30 are waiting, and with `keepalive` as the page is hidden; in memory
   only, at most 300 waiting and 300 sent a minute, never retried.
+
+### Spans: what the manager takes and sends
+
+While the Persona server also sends traces and its sampler keeps any, the manager adds `telemetry_rum` to the hello's
+`features`, and the web app posts its own spans (page views, operations, requests, long frames) as `spans` in the same
+`POST /api/v1/telemetry/web` (`extwire.WebSpan`). The manager's side is `server/internal/telemetry/web.go`:
+
+- **Ratio**: every answer carries `trace_ratio`, the share of the traces it starts itself the server's sampler keeps
+  (`OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`: 1 for `always_on`, 0 for `always_off`, otherwise the argument,
+  0.1 by default). The page samples its operations at it, so its traces are kept as the server's own are.
+  `{"spans": []}` only asks for it.
+- **Taken**: only from the user's own full devices, at most 30 spans a request within the same 16 KB, and at most 600
+  a minute per device (the rest are dropped and the answer says `throttled`). A span that breaks a rule is dropped:
+  ids in lowercase hex that are not all zeros, a parent for a request and a long frame, a kind (`page`, `op`, `http`,
+  `long_frame`) and a name of that kind's shape, a status from its set, a start from 10 minutes before to a minute
+  after, at most 10 minutes long. An attribute stays only on the kinds of span that carry it and only when its value
+  fits (`server/internal/telemetry/testdata/allowlist.txt` lists each with its kind of value).
+- **Sent**: with the page's own trace, span and parent ids and its times, under `service.name` `persona-web` and the
+  server's version, each attribute as `persona.web.<name>` beside `persona.web.kind` and `persona.web.status`. A
+  request is a client span, a `failed` one an error. `persona.web.build` is the page's own build (its entry script's
+  8-character hash, value kind `hash`), so tabs still on an older page after a deploy can be told from the server's
+  version; a stretch of typing (`composer.input`) carries `persona.web.keys` and its latencies `persona.web.key_p50`
+  and `persona.web.key_max`.
+- **Source files**: a long frame names its longest script by the app's chunk, the chunk's hash and a character
+  position. The manager looks them up in the index of the web build it was released with
+  (`server/internal/telemetry/webindex`, written by `web/source-offsets.ts` when `PERSONA_WEB_OFFSETS` is set, as
+  `scripts/release/publish.sh` does) and sends `persona.web.source`: a `web/src/…` file, `node_modules/<package>`, or
+  `unknown` when the page runs another build or the manager has no index. The hash itself is never sent. The index is
+  built into the manager only: no browser is sent it, and that build's hidden source maps are dropped before
+  `web/dist` is written. `scripts/deploy/deploy.sh` builds the web client and the programs side by side, so when one
+  deploy builds both for the hub, it links the hub platform's `personad` and `persona-manager` again once the web
+  build has written its index (`relink_manager`); a web-only deploy leaves the manager's index as it was.
+
+### Sentry SDK
+
+While the hello's `features` has `telemetry_sdk` (the manager adds it while the operator has configured a
+Sentry-compatible backend, [protocol.md](../protocol/protocol.md) "Sentry SDK envelopes"), `lib/error-reports-start.ts`
+loads `lib/sentry/sentry-start.ts`, its own lazy chunk with the stock `@sentry/react` (about 58 kB gzip), and stops it
+when a hello no longer says it. The first screen and the early catalogs carry none of it.
+
+- **Sending**: every envelope goes through `api()` to `POST /api/v1/telemetry/envelope`, with the device's own
+  credentials; the server forwards it. The page has a placeholder DSN only: the backend's address and key stay on the
+  server. The SDK's `tunnel` is that same URL, so it never traces or breadcrumbs its own posts. A `429` and its
+  `Retry-After` back it off; `{"enabled": false}` stops it.
+- **Release**: `persona-web@<hash>`, the hash in the file name of the page's entry script (as `build` above), and the
+  environment `production`, so a deploy's uploaded source maps match its frames (`app:///assets/<file>`).
+- **Tracing**, at the server's own `trace_ratio` (0: errors only): the page load and each navigation, named by the
+  page's type (`lib/rum/names.ts` `pageType`); each request to the app's own API (`http.client`, named
+  `<METHOD> /api/v1/<pattern>`) with `traceparent`, so the server continues the same trace
+  ([server.md](../server/server.md) "Operations"); Web Vitals; interactions (INP), named by their kind only; long tasks
+  and long animation frames, with the script's path and function name but never its `invoker`; script and style
+  resources. Release health sessions too.
+- **Errors**: the page's own listeners (`lib/error-hook.ts`) catch them as before, and `lib/error-reports.ts` hands
+  them, the boundaries' errors and the operations' breadcrumbs to the SDK while it runs, so each is reported once, in
+  the backend's project the DSN names, and none goes to `/api/v1/error-reports`. A frozen page (`anr`) is still an
+  error report: the SDK has none. An error before the SDK has loaded is an error report, as before.
+- **What leaves** (`lib/sentry/scrub.ts`, in `beforeSend`, `beforeSendSpan` and `beforeBreadcrumb`): no user, IP, user
+  agent, cookies, headers, bodies or queries (`dataCollection` all off); every URL as its route template (an API path as
+  its pattern, a page by its type, another origin `other`), never a host; a click or a key press only by its control's
+  listed `data-testid` operation or its region, never a selector, label or text; no console breadcrumbs; messages,
+  exception values and component stacks scrubbed like the error reports; stack frames only by the app's own file path.
+  No session replay, no profiling.
+- **Our own spans** (above) keep what the SDK has no word for: the named operations (`chat.send`, `composer.input`, …)
+  and long frames resolved to source files. While the SDK runs, `lib/rum/` sends no page views and no request spans and
+  adds no `traceparent`: the SDK does. `lib/web-telemetry.ts` still measures the page load, including the part before the
+  SDK starts.
 
 ## On computers
 

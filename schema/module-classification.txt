@@ -548,15 +548,18 @@ go server/internal/assistant/sidebar core
 go server/internal/assistant/spacereview core
 go server/internal/assistant/sidebar/integration core
 go server/internal/assistant/skillimport core
+go server/internal/assistant/spaceanchor core
+go server/internal/assistant/spaceanchor/anchorwire core
 go server/internal/assistant/spaceborrow core
 go server/internal/assistant/spaceclose core
 go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/spaceprofile core
 go server/internal/assistant/spaceprofile/spaceprofileadapt core
-go server/internal/assistant/spaceretain core
+go server/internal/assistant/spaceprofileadapt/spacetest core
 go server/internal/assistant/spacestore core
 go server/internal/assistant/spacework core
+go server/internal/assistant/spacework/spaceretain core
 go server/internal/assistant/stallpolicy core
 go server/internal/assistant/startdefaults core
 go server/internal/assistant/startfailure core
@@ -729,6 +732,7 @@ go server/internal/domainkit/outcome core
 go server/internal/domainkit/slot core
 go server/internal/entityref core
 go server/internal/errreport core
+go server/internal/errreport/nodeerrors core
 go server/internal/exportfile core
 go server/internal/execpolicy core
 go server/internal/execpoolhost core
@@ -918,6 +922,8 @@ go server/internal/node/runtimeextras core
 go server/internal/node/runtimerelay core
 go server/internal/node/screenport core
 go server/internal/node/secgate core
+go server/internal/node/secgate/cmdrules core
+go server/internal/node/secgate/inboxpolicy core
 go server/internal/node/sessionsearch core
 go server/internal/node/startreceipt core
 go server/internal/node/steerrest core
@@ -1023,6 +1029,7 @@ go server/internal/taskworkspace/local core
 go server/internal/taskworkspace/local/managedworkspace core
 go server/internal/teamdocs core
 go server/internal/telemetry core
+go server/internal/telemetry/webindex core
 go server/internal/terminalmaintenance core
 go server/internal/testhome core
 go server/internal/testkit core
@@ -1202,6 +1209,8 @@ web web/src/lib core
 web web/src/lib/configuration core
 web web/src/lib/configuration/fixtures core
 web web/src/lib/html-runtime core
+web web/src/lib/rum core
+web web/src/lib/sentry core
 web web/src/lib/settings core
 web web/src/lib/visual-templates core
 web web/src/lib/testdata core
