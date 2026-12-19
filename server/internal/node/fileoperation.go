@@ -10,7 +10,9 @@ import (
 
 // The copy/zip operation registry and progress bookkeeping live in
 // machineops/local (fileoperation.go). This shell keeps the Node field name and
-// the lowercase reporter methods the file engines and white-box tests use.
+// the lowercase reporter methods the file engines and white-box tests use. A
+// nil reporter is a valid "no operation tracking" argument (direct copy/zip
+// calls without an operation id), matching the original methods.
 
 // fileOperations wraps the standalone registry with the node's lowercase surface.
 type fileOperations struct {
@@ -33,11 +35,36 @@ func (o *fileOperations) get(id string) (proto.FileOperation, bool) {
 	return o.reg.Get(id)
 }
 
-func (r *fileOperationReporter) update(fn func(*proto.FileOperation)) { r.Update(fn) }
-func (r *fileOperationReporter) totals(files int, bytes int64)        { r.Totals(files, bytes) }
-func (r *fileOperationReporter) bytes(n int64)                        { r.Bytes(n) }
-func (r *fileOperationReporter) fileDone()                            { r.FileDone() }
-func (r *fileOperationReporter) finish(err error)                     { r.Finish(err) }
+func (r *fileOperationReporter) update(fn func(*proto.FileOperation)) {
+	if r == nil || r.OperationReporter == nil {
+		return
+	}
+	r.Update(fn)
+}
+func (r *fileOperationReporter) totals(files int, bytes int64) {
+	if r == nil || r.OperationReporter == nil {
+		return
+	}
+	r.Totals(files, bytes)
+}
+func (r *fileOperationReporter) bytes(n int64) {
+	if r == nil || r.OperationReporter == nil {
+		return
+	}
+	r.Bytes(n)
+}
+func (r *fileOperationReporter) fileDone() {
+	if r == nil || r.OperationReporter == nil {
+		return
+	}
+	r.FileDone()
+}
+func (r *fileOperationReporter) finish(err error) {
+	if r == nil || r.OperationReporter == nil {
+		return
+	}
+	r.Finish(err)
+}
 
 func (n *Node) runFileOperation(id, kind string, run func(*fileOperationReporter) (any, error)) (out any, err error) {
 	reporter, err := n.fileOps.start(id, kind)
