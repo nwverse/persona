@@ -404,7 +404,7 @@ struct LabsSettingsTests {
         let advancedPage = makeModel(advancedHub)
         await advancedPage.load()
         #expect(advancedPage.experiments(in: .agents) == [.worktreeBuildCache], "settled experiment leaves the Labs showcase")
-        #expect(advancedPage.experiments(in: .assistant) == [.collaborationRoles])
+        #expect(advancedPage.experiments(in: .assistant) == [.collaborationRoles, .intelligentUIV1])
         #expect(advancedPage.experiments(settledIn: .agentsHighlights) == [.agentsHighlights])
         #expect(advancedPage.isSupported(.agentsHighlights))
         #expect(advancedPage.value(for: .agentsHighlights))
@@ -500,9 +500,9 @@ struct LabsSettingsTests {
 
     @Test func labsCatalogPlacementAndExperimentAreas() throws {
         #expect(LabExperiment.Area.allCases == [.agents, .assistant])
-        #expect(LabExperiment.allCases == [.agentsHighlights, .worktreeBuildCache, .collaborationRoles])
+        #expect(LabExperiment.allCases == [.agentsHighlights, .worktreeBuildCache, .collaborationRoles, .intelligentUIV1])
         #expect(LabExperiment.experiments(in: .agents) == [.agentsHighlights, .worktreeBuildCache])
-        #expect(LabExperiment.experiments(in: .assistant) == [.collaborationRoles])
+        #expect(LabExperiment.experiments(in: .assistant) == [.collaborationRoles, .intelligentUIV1])
 
         let entry = try #require(SettingsCatalog.entries.first { $0.id == "labs" })
         #expect(entry.tier == .advanced)
