@@ -33,10 +33,7 @@ export function OverviewArrangeButton({ on, onClick }: { on: boolean; onClick: (
   return (
     <label className="inline-flex min-h-11 shrink-0 cursor-pointer items-center rounded-control bg-field pr-2.5 text-label font-medium text-ink hover:bg-hover">
       <IconButton icon="grid" label={t("home.arrange")} title={null} pressed={on} onClick={onClick} />
-      <span className="flex flex-col">
-        {t("home.arrange_label")}
-        <span className="text-submeta font-normal text-ink-2">{t("home.arrange_guide")}</span>
-      </span>
+      <span className="whitespace-nowrap">{t("home.arrange_label")}</span>
     </label>
   );
 }
