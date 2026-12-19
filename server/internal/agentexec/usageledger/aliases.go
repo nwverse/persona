@@ -3,6 +3,7 @@ package usageledger
 // Exported aliases to unexported concrete records keep the application
 // record ratchet at zero while exposing the white-box engine API.
 
+type Path = path
 type Key = key
 type File = fileState
 type Meter = meter

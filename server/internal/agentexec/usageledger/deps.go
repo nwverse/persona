@@ -71,8 +71,8 @@ type hostPorts struct {
 	CodexSource func(path, legacy string) string
 }
 
-// Path is one listed file with its stat and owning source.
-type Path struct {
+// path is one listed file with its stat and owning source; Path is its alias.
+type path struct {
 	Path   string
 	Stat   os.FileInfo
 	Source Source
