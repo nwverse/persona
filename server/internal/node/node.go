@@ -851,6 +851,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.mu.Unlock()
 	n.peer = rpc.New("n", w)
 	n.peer.ReadLimit = nodeproto.RPCReadLimit
+	n.peer.AcceptTrace = true // the hub's trace, passed on by the manager: a send's span starts under it (assistantSend)
 	// Every outbound line hides values handed to Agent starts (secretenv.go).
 	// Terminal frames have already been scrubbed for both output paths.
 	n.peer.LineFilter = n.scrubRPCLine
@@ -1856,7 +1857,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	// assistant conversation a runtime runs is the assistant's to send to, stop and set modes on (its snapshot and
 	// mode go with each message: assistant_runtime.go); the rest (pages, watch, images) is the runtime's.
 	if (assistantCall[method] || method == "session.send" || method == proto.MethodSessionSendUnseen ||
-		method == "session.modes" || method == "session.fork" || method == "session.rewind" || method == "session.compact") && p.SessionID != "" {
+		method == "session.modes" || method == "session.fork" || method == "session.rewind" || method == "session.compact" || method == "session.queue.send_now") && p.SessionID != "" {
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return nil, err
 		}
@@ -4083,7 +4084,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.assistantPrepared = map[string]assistantPrepareState{}
 		}
 		var guidedReference string
-		if a.Space == nil && a.PromptProfile == "" {
+		if a.Space == nil {
 			guidedReference = a.SupervisionReference
 		}
 		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
