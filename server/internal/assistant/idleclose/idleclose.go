@@ -77,6 +77,51 @@ func IdleAfter(hours *int) time.Duration {
 	return time.Duration(h) * time.Hour
 }
 
+// Guarded archive limits and audit vocabulary shared by the manager's idle-archive HTTP layer.
+const (
+	MinArchiveMinutes     = 1
+	MaxArchiveMinutes     = 365 * 24 * 60
+	MaxArchiveReasonRunes = 200
+
+	CodeCloseOffline = "close_offline"
+
+	OutcomeArchivedNotRunning = "archived_not_running"
+	OutcomeArchivedOnly       = "archived_only"
+	OutcomeAlreadyArchived    = "already_archived"
+)
+
+// TerminalGraceMinutes resolves the optional terminal-reclaim quiet window. Unset or invalid
+// values keep the historical 30-minute default; the valid range is one minute through one day.
+func TerminalGraceMinutes(stored *int) int {
+	if stored != nil && *stored >= 1 && *stored <= 1440 {
+		return *stored
+	}
+	return 30
+}
+
+// DoneCloseSettingKey is the persona_settings key for the completed-Agent close delay. The value
+// stays on the ordinary assistant profile, so HTTP and tool writes share validation and defaults.
+const DoneCloseSettingKey = "assistant.done_close_minutes"
+
+// DoneCloseCatalogKey adapts the single setting to the integer settings binder's key function.
+func DoneCloseCatalogKey(string) string { return DoneCloseSettingKey }
+
+// DoneCloseBounds returns the accepted inclusive minute range.
+func DoneCloseBounds(string) (int, int) { return 0, MaxDoneCloseMinutes }
+
+// DoneCloseMessages names the localized card and result strings.
+func DoneCloseMessages(string) (bad, unchanged, change, saved string) {
+	return "assistant-settings_tool.bad_done_close_minutes",
+		"assistant-settings_tool.done_close_minutes_unchanged",
+		"assistant-settings_tool.change_done_close_minutes",
+		"assistant-settings_tool.done_close_minutes_saved"
+}
+
+// DoneCloseValue resolves an unset or invalid stored value to the compatible default.
+func DoneCloseValue(stored *int) int {
+	return int(DoneAfter(stored) / time.Minute)
+}
+
 // DoneAfter resolves done_close_minutes. An unset or invalid stored value keeps the default.
 func DoneAfter(minutes *int) time.Duration {
 	m := DefaultDoneCloseMinutes

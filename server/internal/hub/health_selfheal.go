@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/healthsignal"
 )
 
 // EnvSelfHealAutoRestart controls whether threshold 4 of the four-threshold hysteresis circuit
@@ -389,6 +390,7 @@ type hubDeepSection struct {
 	DBPoolReentrantAcquireTotal int64                         `json:"db_pool_reentrant_acquire_total"`
 	DBPoolSaturatedTotal        int64                         `json:"db_pool_saturated_total"`
 	DBLockWaiting               int                           `json:"db_lock_waiting"`
+	DBLockWaitRows              []assistantwire.LockWaitView  `json:"db_lock_wait_rows,omitempty"`
 	DBLockNotAvailableTotal     int64                         `json:"db_lock_not_available_total"`
 }
 
@@ -455,6 +457,7 @@ func (h *Hub) probeHubDB(ctx context.Context) hubDeepSection {
 	}
 	if waits, err := hdb.LockWaits(pctx, 0); err == nil {
 		sec.DBLockWaiting = len(waits)
+		sec.DBLockWaitRows = healthsignal.LockWaitViews(waits)
 	}
 	return sec
 }
@@ -476,18 +479,7 @@ func (h *Hub) probeManagerHealthDeep(ctx context.Context) (assistantwire.HealthD
 }
 
 func managerReportSaturated(rep assistantwire.HealthDeepReport) (bool, string) {
-	if !rep.DBReachable {
-		return true, "manager_db_unreachable"
-	}
-	for _, p := range rep.Pools {
-		if (p.Role == assistantwire.PoolRoleForeground || p.Role == assistantwire.PoolRoleSingle) && p.MaxConns > 0 && p.Acquired >= p.MaxConns && p.Waiting > 0 {
-			return true, "manager_fg_pool_saturated"
-		}
-	}
-	if rep.AgedIdleInTx > 0 {
-		return true, "manager_aged_idle_in_tx"
-	}
-	return false, ""
+	return healthsignal.Manager(rep)
 }
 
 func (h *Hub) probeDeepHealth(ctx context.Context, advanceCircuit bool) (healthDeepResponse, bool, error) {
@@ -508,6 +500,11 @@ func (h *Hub) probeDeepHealth(ctx context.Context, advanceCircuit bool) (healthD
 			}
 		} else {
 			mgrSaturated, reason = managerReportSaturated(mgrRep)
+		}
+	}
+	if !mgrSaturated && hubSec.DBReachable {
+		if lockReason := healthsignal.LockReason(hubSec.DBLockWaiting, hubSec.DBLockWaitRows); lockReason != "" {
+			mgrSaturated, reason = true, "hub_"+lockReason
 		}
 	}
 

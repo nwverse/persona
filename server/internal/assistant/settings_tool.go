@@ -13,6 +13,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -706,6 +707,9 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 	own = append(own, s.staleTodoOwnSettings()...)
 	own = append(own, s.idleAutoRotateSettings(getSet)...)
 	own = append(own, s.watchStallSettings(getSet)...)
+	own = append(own, intOwnSettings(s, getSet, []string{"done_close_minutes"}, idleclose.DoneCloseMinutesCatalogKey, idleclose.DoneCloseMinutesBounds, idleclose.DoneCloseMinutesMessages,
+		func(v Settings, _ string) int { return idleclose.DoneCloseMinutesValue(v.DoneCloseMinutes) },
+		func(v *Settings, _ string) **int { return &v.DoneCloseMinutes })...)
 	own = append(own, intOwnSettings(s, getSet, triagepace.IntNames, triagepace.CatalogKey, triagepace.IntRange, triagepace.IntKeys,
 		func(v Settings, name string) int { return triagepace.IntValue(v.InboxPaceSettings, name) },
 		func(v *Settings, name string) **int { return triagepace.Field(&v.InboxPaceSettings, name) })...) // the Inbox's pacing

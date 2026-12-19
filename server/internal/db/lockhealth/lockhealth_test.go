@@ -1,0 +1,40 @@
+package lockhealth
+
+import (
+	"testing"
+	"time"
+)
+
+func TestReasonCriticalTables(t *testing.T) {
+	for _, query := range []string{
+		`UPDATE settings SET value = $1 WHERE key = 'assistant'`,
+		`UPDATE public."settings" SET value = $1`,
+		`DELETE FROM conversation_items WHERE conversation_id = $1`,
+		`SELECT * FROM ONLY conversation_rows WHERE session_id = $1 FOR UPDATE`,
+		`WITH blocked AS (SELECT 1) UPDATE conversations SET updated_at = now()`,
+	} {
+		waits := []Wait{{Query: query}}
+		if got := Reason(1, waits); got != ReasonCriticalTable {
+			t.Errorf("Reason(%q) = %q, want %q", query, got, ReasonCriticalTable)
+		}
+	}
+}
+
+func TestReasonDoesNotTreatConversationColumnAsTable(t *testing.T) {
+	query := `UPDATE todos SET conversation_id = $1 WHERE id = $2`
+	if got := Reason(1, []Wait{{Query: query}}); got != "" {
+		t.Fatalf("Reason(%q) = %q, want no signal", query, got)
+	}
+}
+
+func TestReasonCountAndAge(t *testing.T) {
+	if got := Reason(HighWaterCount, nil); got != ReasonHighWater {
+		t.Fatalf("Reason(high water, no rows) = %q, want %q", got, ReasonHighWater)
+	}
+	if got := Reason(1, []Wait{{Age: time.Second, Query: `UPDATE todos SET done = true`}}); got != "" {
+		t.Fatalf("short ordinary wait = %q, want no signal", got)
+	}
+	if got := Reason(1, []Wait{{Age: AgedWait, Query: `UPDATE todos SET done = true`}}); got != ReasonAged {
+		t.Fatalf("aged ordinary wait = %q, want %q", got, ReasonAged)
+	}
+}
