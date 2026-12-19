@@ -305,7 +305,7 @@ func overlayMergedItemFields(incoming, current map[string]json.RawMessage, next 
 	next.LockedFields = addUnique(before.LockedFields, next.LockedFields...)
 	next.Tags = addUnique(before.Tags, next.Tags...)
 	next.Projects = addUnique(before.Projects, next.Projects...)
-	next.Aliases = mergeAliases(next.ID, next.Aliases, before.Aliases...)
+	next.Aliases = mergeAliases(next.ID, next.Aliases, before.Aliases)
 	next.Signals = kbwire.CanonicalSignals(append(slices.Clone(before.Signals), next.Signals...))
 	next.Sources = larksyncwire.MergeSources(before.Sources, next.Sources)
 	next.SensitiveCategories = mergeSensitiveCategories(before.SensitiveCategories, next.SensitiveCategories)

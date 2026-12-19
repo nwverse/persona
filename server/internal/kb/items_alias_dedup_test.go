@@ -220,9 +220,9 @@ func TestCanonicalFirstThenHollowAliasDoesNotCreateStub(t *testing.T) {
 
 		incoming := kbwire.Item{
 			Kind: KindDoc, ID: stubID, Title: "Late alias sighting", URL: "https://example.feishu.cn/wiki/" + stubID,
-			Where: "other-chat", Note: "other-note", Summary: "other-summary", Importance: "P0",
+			Where: "other-chat", Note: "other-note", Summary: "other-summary",
 			Projects: []string{"project-late"}, Signals: []string{kbwire.SignalMentions},
-			Tagging: kbwire.Tagging{Tags: []string{"tag-late"}}, Sensitive: true, Category: "legal_id",
+			Tagging: kbwire.Tagging{Tags: []string{"tag-late"}, Importance: "P0"}, Sensitive: true, Category: "legal_id",
 			Sources: []kbwire.SourceRef{{Channel: "source-a", Entry: "entry-a"}},
 		}
 		if _, err := e.IngestItems(context.Background(), "source-a", []kbwire.Item{incoming}); err != nil {
@@ -342,14 +342,14 @@ func TestLinkStubAfterCanonicalMergeDoesNotRecreateHollowAlias(t *testing.T) {
 		t.Fatalf("link sighting source was not merged: %+v", got.Sources)
 	}
 	for _, id := range []string{"message-warm", "message-quiet"} {
-		if err := e.Ingest(context.Background(), named("feed"), SourceChat{ID: "chat-a", Name: "Example Chat"}, []SourceMessage{
+		if _, err := e.Ingest(context.Background(), named("feed"), SourceChat{ID: "chat-a", Name: "Example Chat"}, []SourceMessage{
 			{ID: id, SenderName: "Example Sender", Text: "notes https://example.feishu.cn/wiki/" + aliasID, At: time.Now().Add(-time.Hour)},
 		}); err != nil {
 			t.Fatal(err)
 		}
 		if id == "message-warm" {
 			reads := e.Store.itemMeta.reads.Load()
-			if err := e.Ingest(context.Background(), named("feed"), SourceChat{ID: "chat-a", Name: "Example Chat"}, []SourceMessage{
+			if _, err := e.Ingest(context.Background(), named("feed"), SourceChat{ID: "chat-a", Name: "Example Chat"}, []SourceMessage{
 				{ID: "message-quiet-2", SenderName: "Example Sender", Text: "notes https://example.feishu.cn/wiki/" + aliasID, At: time.Now().Add(-time.Hour)},
 			}); err != nil {
 				t.Fatal(err)
