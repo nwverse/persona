@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -20,8 +19,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec"
+	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/agentexec/remotedriver"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/node/bridgehub"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/runtimerelay"
@@ -87,7 +88,7 @@ func (rh *RuntimeHost) waitDone() {
 
 // NewRuntimeHost takes the node's data directory and the runtime endpoint address. Attach starts it.
 func NewRuntimeHost(version, dataDir, path string) *RuntimeHost {
-	rh := &RuntimeHost{reg: newRuntimeRegistry(), dataDir: dataDir, path: path, version: version, logger: log.New(os.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix)}
+	rh := &RuntimeHost{reg: newRuntimeRegistry(), dataDir: dataDir, path: path, version: version, logger: log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix)}
 	rh.reg.logf = rh.logger.Printf
 	rh.registerBridges()
 	return rh
@@ -105,7 +106,7 @@ type bridgeDriver struct {
 // bridgeDrivers is the single catalog in preserved shutdown order: companions
 // (reverse of bridgeCompanionStart), then engines in engine order.
 var bridgeDrivers = []bridgeDriver{
-	{family: cursorACPRuntimeID, newState: func() any { return &cursorACPBridgeState{} }, enable: (*RuntimeHost).setCursorACPBridge, stop: (*RuntimeHost).stopCursorACPBridge},
+	{family: cursor.ECursorACPRuntimeID, newState: func() any { return &cursorACPBridgeState{} }, enable: (*RuntimeHost).setCursorACPBridge, stop: (*RuntimeHost).stopCursorACPBridge},
 	{family: agyDesktopRuntimeID, newState: func() any { return &agyDesktopBridge{} }, enable: (*RuntimeHost).setAgyDesktopBridge, stop: func(rh *RuntimeHost, _ string) { rh.setAgyDesktopBridge(false) }},
 	{family: kiroRuntimeID, newState: func() any { return &kiroBridge{} }, enable: (*RuntimeHost).setKiroBridge, stop: func(rh *RuntimeHost, _ string) { rh.setKiroBridge(false) }},
 	{family: opencodeRuntimeID, newState: func() any { return &opencodeBridge{} }, enable: (*RuntimeHost).setOpencodeBridge, stop: func(rh *RuntimeHost, _ string) { rh.setOpencodeBridge(false) }},
@@ -117,7 +118,7 @@ var bridgeDrivers = []bridgeDriver{
 }
 
 // bridgeCompanionStart is the preserved auto-companion startup order.
-var bridgeCompanionStart = []string{agyRuntimeID, opencodeRuntimeID, kiroRuntimeID, agyDesktopRuntimeID, cursorACPRuntimeID}
+var bridgeCompanionStart = []string{agyRuntimeID, opencodeRuntimeID, kiroRuntimeID, agyDesktopRuntimeID, cursor.ECursorACPRuntimeID}
 
 func (rh *RuntimeHost) registerBridges() {
 	for _, d := range bridgeDrivers {
@@ -153,7 +154,7 @@ func (rh *RuntimeHost) kiro() *kiroBridge {
 	return bridgehub.StateAs[kiroBridge](&rh.bridges, bridgehub.LocalKey(kiroRuntimeID))
 }
 func (rh *RuntimeHost) cursorACP() *cursorACPBridgeState {
-	return bridgehub.StateAs[cursorACPBridgeState](&rh.bridges, bridgehub.LocalKey(cursorACPRuntimeID))
+	return bridgehub.StateAs[cursorACPBridgeState](&rh.bridges, bridgehub.LocalKey(cursor.ECursorACPRuntimeID))
 }
 
 // bridgeContext returns the cancellable context a bridge loop runs under,
@@ -718,7 +719,15 @@ func (rh *RuntimeHost) attachRuntimeDriver(h *runtimeConn, hello runtimeHello) {
 	if rh.remoteBridge == nil || h.relayExt == "" || h.peer == nil {
 		return
 	}
-	if _, err := rh.remoteBridge.AttachNode(remotedriver.NewNodeHello(h.peer, hello.Runtime, hello.Agent, hello.Name, hello.Caps.Start, hello.Caps.Send, hello.Caps.Interrupt, hello.Caps.Close, hello.Caps.DriverSPI, hello.Driver)); err != nil {
+	// A reconnect marks this conn superseded before its async close; skip a
+	// late hello so the older lower-serial Attach cannot preempt the new owner.
+	rh.reg.mu.Lock()
+	superseded := h.superseded
+	rh.reg.mu.Unlock()
+	if superseded {
+		return
+	}
+	if _, err := rh.remoteBridge.AttachNode(remotedriver.NewNodeHello(h.peer, hello.Runtime, hello.Agent, hello.Name, hello.Caps.Start, hello.Caps.Send, hello.Caps.Interrupt, hello.Caps.Close, hello.Caps.DriverSPI, hello.Driver, h.serial)); err != nil {
 		rh.logger.Printf("runtime %s #%d driver registry failed: %v", hello.Runtime, h.serial, err)
 	}
 }
@@ -1357,6 +1366,19 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 			return
 		}
 		n.publishRuntimeList(h, params, list, moved, rewatch, rh.reg.reconcileLive())
+		return
+	}
+	if event == "driver.descriptor.changed" { // W7-3b-2: hot descriptor refresh for relay drivers
+		// A reconnect marks the old conn superseded before its async close; its
+		// buffered event must not reach the bridge and overwrite the new owner.
+		rh.reg.mu.Lock()
+		superseded := h.superseded
+		rh.reg.mu.Unlock()
+		if !superseded && rh.remoteBridge != nil && h.relayExt != "" && h.peer != nil && !h.isDaemon() {
+			if err := rh.remoteBridge.UpdateDescriptor(h.peer, params); err != nil {
+				rh.logger.Printf("runtime %s #%d driver descriptor update rejected: %v", h.id(), h.serial, err)
+			}
+		}
 		return
 	}
 	if n != nil {

@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
+	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/execpolicy"
 	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/hooks/hookreceipt"
@@ -44,6 +45,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
@@ -224,9 +226,8 @@ type Node struct {
 	// mcpWaits are only the local calls that asked for progress updates, by their opaque per-call id.
 	mcpWaitMu sync.Mutex
 	mcpWaits  map[string]*pendingMCPWait
-	// lcu drives amontlabs/lcu for the computer-use plugin when that backend is selected (lcu_mcp.go).
-	lcuMu   sync.Mutex
-	lcuSess *lcuSession
+	// The LCU stdio session and its MCP machinery live in the computer-use module (nodecua); this root keeps only the
+	// peer-bound elicit callback and the lcuComputerCall delegate (lcu_peer.go).
 
 	// claudeStartDir: the CLAUDE_CONFIG_DIR plain `claude` is started with (hub.json machines[].claude_start_dir,
 	// managed.go); "" leaves claude to its default.
@@ -614,21 +615,19 @@ type Node struct {
 
 	// dialogWait: first messages waiting for the dialog that kept them out to be answered (firstprompt.go).
 	dialogWait sync.WaitGroup
-	// screens: live-screen hardware video channel (#3954). Login binding per `pair` and the busy count (screen.go).
-	// screenStart starts the capture/encode helper (Persona Screen.app) for a stream: startScreenHelper on a Mac
-	// (screenhelper.go), nil elsewhere, where screen.dial returns video_unavailable and the screen stays RFB only.
+	// media: the screen-share module's per-node live-video / Phone Screen / RFB-login service (screenport). It is nil
+	// in a build without the module; screenMedia() additionally returns nil when the hub switched it off, so a live
+	// screen then runs as the plain relayed 5900 stream. The login registry, busy count and Phone Screen sessions now
+	// live in internal/modules/screen-share/nodescreen behind this port.
+	media screenport.Media
 	// links: the screen sessions (#6398, screenlink): a live screen whose phone asked for one has its RFB and video
 	// streams as channels of one session, so they can move between routes without losing a byte. nil: never.
-	screens     *screenLogins
-	screenStart func(ctx context.Context, id, pair string, keepAwake, link, x264 bool, done func()) (linked bool, err error)
-	links       screenport.Links
-	linksMu     sync.Mutex // serialize session admission with module shutdown
+	links   screenport.Links
+	linksMu sync.Mutex // serialize session admission with module shutdown
 	// inputs: pixel scrolling (#7775, inputhelper.go): on a Mac, each paired 5900 stream is read for the phone's scroll
-	// records, which go to Persona Input. nil elsewhere: the streams pass as they come.
-	inputs *screenInputs
-	// phones: Phone Screen (#9314, phonescreen.go): on a Mac, the one live screen whose phone shows a window on a virtual
-	// display, through Persona Input. nil elsewhere: screen.phone answers unavailable.
-	phones      *phoneScreens
+	// records, which go to Persona Input. The RFB record parser is the screen-share module's InputWrap; without it the
+	// streams pass as they come.
+	inputs      *screenInputs
 	methodsOnce sync.Once
 	rpcMethods  Methods
 }
@@ -707,7 +706,7 @@ func New(version string, bindings ...func(*Methods, string, string, *log.Logger)
 		dir:     dir,
 		exe:     exe,
 		bin:     bin,
-		logger:  log.New(os.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
+		logger:  log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
 		files:   map[string]*transcript.File{},
 		paths:   map[string]string{},
 		watches: map[string]*watch{},
@@ -720,11 +719,21 @@ func New(version string, bindings ...func(*Methods, string, string, *log.Logger)
 		modes:    map[string]sessionModes{},
 		driving:  map[string]bool{},
 		events:   newHerdrEvents(),
-		cdirs:    newClaudeDirs(),
-		hooks:    newHookTurns(),
-		codices:  newCodexRegistry(),
-		runtimes: newRuntimeRegistry(),
-		screens:  newScreenLogins(),
+		// Only the opt-in out-of-process resident-upgrade E2E enables this: its
+		// isolated Codex fixture lives under the short /tmp root for socket length.
+		// Production keeps the temporary-home protection (#34815).
+		allowTempCodexHomes: os.Getenv("PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES") == "1",
+		cdirs:               newClaudeDirs(),
+		hooks:               newHookTurns(),
+		codices:             newCodexRegistry(),
+		runtimes:            newRuntimeRegistry(),
+	}
+	// The screen-share module's per-node media service (live video, Phone Screen, RFB login). The host reads n's mux,
+	// logger, awake hold and screen sessions lazily (n.streams is built when the node starts serving), so it is safe to
+	// construct here. Nil in a build without the module; the switch is applied at each use via screenMedia().
+	n.media = screenport.NewMedia(&nodeScreenHost{n: n})
+	if runtime.GOOS == "darwin" && n.media != nil {
+		n.inputs = &screenInputs{logf: n.logger.Printf, signed: n.media.SignedIn} // Persona Input (#7775)
 	}
 	for _, bind := range bindings {
 		bind(n.methods(), home, dir, n.logger)
@@ -753,12 +762,8 @@ func New(version string, bindings ...func(*Methods, string, string, *log.Logger)
 	}
 	n.loadBlockedAgentDirs()     // before the first hook or replay: the hub tells them again once connected (agentdirs.go)
 	n.loadBlockedHerdrSessions() // before the first host scan or hook (herdrsessions.go)
-	if runtime.GOOS == "darwin" {
-		n.screenStart = n.startScreenHelper                                                                   // Persona Screen, the live screen's video helper (#3954)
-		n.inputs = &screenInputs{logf: n.logger.Printf, signed: n.screens.signedIn}                           // Persona Input (#7775)
-		n.phones = &phoneScreens{logf: n.logger.Printf, signed: n.screens.signedIn, attach: n.screens.attach} // Phone Screen (#9314)
-		go n.phones.restoreLeftovers(context.Background())                                                    // what a helper that died left (#9500)
-	}
+	// Persona Screen/Phone Screen wiring (the macOS video helper starter, Phone Screen cluster and leftover restore)
+	// happens inside the screen-share module's Service.New when this is macOS; the node core only supplies the host.
 	// Screen sessions (#6398), from the screen-share module (internal/node/screenport): with direct routes, a listener
 	// on this computer's LAN and Tailscale addresses, only while a session is live, and never when the macOS firewall
 	// would ask about it. Without the module a live screen is the plain relayed stream.
@@ -2901,16 +2906,17 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if !isSyntheticSegmentMsgID(opts.ClientMsgID) {
 			sctx = withClientMsgID(sctx, opts.ClientMsgID) // a runtime's message goes under it (assistant_runtime.go)
 		}
+		sctx = runtimeextras.WithOnceID(sctx, opts.OnceID)
 		sctx = withSupervisionDelivery(sctx, p.MessageSource)
 		n.setSessionCategories(p.SessionID, p.Categories, p.CategoriesUnknown)
-		sctx, queued := withSendQueued(sctx)
+		sctx, queued := sessionexec.WithQueueReceipt(sctx)
 		if p.SessionID == "" && p.NewSessionID == "" && p.OpID != "" {
 			existing, finishOp, err := n.beginStartOp(ctx, p.OpID)
 			if err != nil {
 				return nil, err
 			}
 			if existing != nil {
-				return n.assistantSendResult(existing.SessionID, false), nil
+				return n.assistantSendResult(existing.SessionID, sessionexec.QueueReceipt{}), nil
 			}
 			defer func() {
 				var sess *proto.Session
@@ -2938,20 +2944,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			return n.assistantSendResult(id, *queued), err
 		}
-		var once struct {
-			OnceID string `json:"once_id"`
-		}
-		_ = json.Unmarshal(params, &once)
-		if p.NewSessionID == "" && p.SessionID != "" && (once.OnceID != "" || opts.ClientMsgID != "") {
-			// A message its sender may try again under the same once_id or logical client_msg_id (relay_once.go,
-			// logical_calls.go): sent once and receipted so assistant.segment.input can reconcile an in-doubt reply
-			// without tagging relay/internal transcript lines as owner messages.
-			dedupKey := once.OnceID
-			if dedupKey == "" {
-				dedupKey = opts.ClientMsgID
-			}
+		if dedupKey := runtimeextras.ResolveAssistantDedupKey(opts.OnceID, opts.ClientMsgID); p.NewSessionID == "" && p.SessionID != "" && dedupKey != "" {
 			var id string
-			err := n.execution().Deliveries().Once(dedupKey, func() (err error) {
+			cachedQueued, err := n.execution().Deliveries().OnceQueued(dedupKey, func() (sessionexec.QueueReceipt, error) {
+				var err error
 				id, err = send()
 				if err == nil {
 					n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
@@ -2959,18 +2955,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 						n.recordSegmentInput(id, opts.ClientMsgID)
 					}
 				}
-				return err
+				return *queued, err
 			})
 			if err == nil {
 				if id == "" {
-					id = p.SessionID // the same message asked again while it went: the conversation it went to
+					id = p.SessionID
 				}
 				n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
 				if id != p.SessionID {
 					n.recordSegmentInput(id, opts.ClientMsgID)
 				}
 			}
-			return round.answer(n.assistantSendResult(id, *queued)), err
+			return round.answer(n.assistantSendResult(id, cachedQueued)), err
 		}
 		if p.NewSessionID == "" || opts.ClientMsgID == "" {
 			id, err := send()

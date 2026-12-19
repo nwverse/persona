@@ -742,7 +742,23 @@ func TestDistBudget(t *testing.T) {
 	// Antigravity enforced read-only gates companion sessions via runtime-sdk caps, hello readonly_sandbox,
 	// isolated ACP pool scope, and local write/dispatch guards (#34995). Main measured 529,064 B; this adds
 	// 3,372 B for an exact measured ceiling of 532,436 B.
-	const budget = 532_436
+	// ARK review follow-up for #34785 (F2/F3): resolve the write-boundary seed through the shared
+	// state dir (PERSONA_HOME) and commit resume-key migrations atomically only after the whole queue
+	// validates. Exact combined ceiling 532,558 B as measured by CI (Go 1.27); the local Go 1.24
+	// toolchain packs the same tree at 532,504 B, which stays under the ceiling.
+	// Sanitizing pre-execution Antigravity sign-in refusals in integrations/antigravity/lib/runtime.js
+	// (#33481) adds 115 B packed (532,558 B -> 532,673 B, exact measured size with Go 1.27.1).
+	// The Antigravity foreground timeout changes (#35207) bring main to 533,085 B packed (Go 1.27.1).
+	// Journaled supervision relays, rollback-compatible receipts and separate client and relay
+	// send keys (#33163) add 617 B packed (533,085 B -> 533,702 B, exact measured size).
+	// Preserving the `:s<scope>` suffix in `AgyAcpPool.rekeyAuth` (`integrations/antigravity/src/pool.js`, #35259)
+	// adds 14 B packed (533,702 B -> 533,716 B, exact measured size).
+	// Preserving truncated Antigravity `agy models` Google/refresh-token sign-in detection and rethrowing
+	// sign-out/timeout errors from `recycleForModel` (`integrations/antigravity/lib/{models,runtime}.js`, #34438)
+	// adds 147 B packed (533,716 B -> 533,863 B, exact measured size).
+	// Preserving live-to-export step identities across whole-second CLI timestamp shifts and branched rewrites
+	// (`integrations/antigravity/lib/{map,runtime}.js`) adds 2,308 B packed (533,863 B -> 536,171 B, exact measured size).
+	const budget = 536_171
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

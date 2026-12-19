@@ -201,6 +201,10 @@ async function startFixture(t, initialControl = {}, runtimeOpts = {}) {
       if (line.includes('"agy_queue_rpc_rejected"')) rejections.push(JSON.parse(line))
     },
     ...runtimeOpts,
+    // identity.stateDir honors PERSONA_HOME. Default it to empty so the boundary record resolves
+    // under the fixture home instead of a developer machine's real state root; a test may override
+    // via runtimeOpts.env to exercise a custom state root.
+    env: { ...process.env, PERSONA_HOME: '', ...(runtimeOpts.env || {}) },
   })
   let runtime = makeRuntime()
   t.after(() => runtime.stop())
@@ -300,6 +304,25 @@ async function heldQueue(t, options) {
   }
   return { fx, history, call, queue, journal, blockWrites }
 }
+
+test('only replayable journaled relays acknowledge durable admission, including after restart', async t => {
+  const { fx, call, journal, blockWrites } = await heldQueue(t)
+  const send = (once_id, options) => call('session.send', { assistant: true, text: 'Review', once_id, ...options })
+  const durable = { ok: true, queued: true, queued_durable: true }
+  assert.deepEqual(await send('relay-one'), durable)
+  const [input] = JSON.parse(readFileSync(journal(), 'utf8')).inputs
+  assert.equal(input.onceId, 'relay-one')
+  assert.ok(input.resumeKey)
+  const unblock = blockWrites()
+  await assert.rejects(send('relay-two'), { code: 'queue_unavailable' })
+  unblock()
+  assert.deepEqual(await send('relay-three', { context: 'ephemeral' }), { ok: true, queued: true })
+  assert.deepEqual(await send('relay-four', { orchestrator: { planner: 'test-model' } }), { ok: true, queued: true })
+  await fx.restart()
+  assert.deepEqual(await send('relay-one'), durable)
+  assert.deepEqual(await send('relay-three'), { ok: true, queued: true })
+  assert.deepEqual(await send('relay-four'), { ok: true, queued: true })
+})
 
 test('cold queue retains both acknowledged follow-ups and resumes them once in FIFO order', async t => {
   const { fx, history, call, queue } = await heldQueue(t)
@@ -623,33 +646,76 @@ test('a truncated compact echo confirms a long prompt only from the matching ful
   assert.equal(q.lookup(SESSION, input.clientMsgId), 'confirmed')
 })
 
-test('buildPromptBlocks ensures a newline boundary before trailing persona-context resources only when needed', () => {
+test('buildPromptBlocks routes ephemeral typed context to file:///.persona-snapshot and only durable context to persona-context:///typed.txt', () => {
   const snapshot = '<persona-context>\nClock: 10:01\n</persona-context>'
   const recovery = '<persona-context kind="compaction-recovery" checkpoint="cp-1">\nEarlier work\n</persona-context>'
-  const fileResource = { type: 'resource', resource: { uri: 'file:///.persona-snapshot', mimeType: 'text/plain', text: snapshot } }
-  const typedResource = { type: 'resource', resource: { uri: 'persona-context:///typed.txt', mimeType: 'text/plain', text: recovery } }
-  const combinedContext = `${recovery}\n\n${snapshot}`
+  const skillInst = '<persona-context kind="skill-instructions">Use skill X</persona-context>'
+  const fileInst = '<persona-context kind="file-instructions">Read file Y</persona-context>'
+  const pinnedSkills = '<persona-context kind="pinned-shared-skills">Shared skills</persona-context>'
+  const transientCtx = '<persona-context kind="context" title="Background">Transient note</persona-context>'
+  const larkCtx = '<persona-context kind="lark" chat="oc_1">Connector note</persona-context>'
+  const quote = '<persona-context kind="quote" title="Prev">Quoted line</persona-context>'
+  const msgSource = '<persona-context kind="message-source" title="">\n{"kind":"supervision"}\n</persona-context>'
+  const fileResource = text => ({ type: 'resource', resource: { uri: 'file:///.persona-snapshot', mimeType: 'text/plain', text } })
+  const typedResource = text => ({ type: 'resource', resource: { uri: 'persona-context:///typed.txt', mimeType: 'text/plain', text } })
+  const ephemeralCombined = [recovery, skillInst, fileInst, pinnedSkills, transientCtx, larkCtx, snapshot].join('\n\n')
+  const durableCombined = `${quote}\n\n${snapshot}`
 
-  // Whole-file live snapshots (file:///.persona-snapshot) export as virtual mentions and need no extra newline.
+  // Whole-file live snapshots and ephemeral typed context (recovery, skill/file instructions, transient
+  // context/connector envelopes) travel via file:///.persona-snapshot and need no extra newline.
   assert.deepEqual(buildPromptBlocks({ text: 'Check progress', context: snapshot }, []), [
     { type: 'text', text: 'Check progress' },
-    fileResource,
+    fileResource(snapshot),
   ])
-  // Trailing persona-context:// resources (such as typed compaction recovery) get a trailing newline boundary.
-  assert.deepEqual(buildPromptBlocks({ text: 'Check progress', context: combinedContext }, []), [
+  assert.deepEqual(buildPromptBlocks({ text: 'Check progress', context: ephemeralCombined }, []), [
+    { type: 'text', text: 'Check progress' },
+    fileResource(ephemeralCombined),
+  ])
+  // Standalone ephemeral typed blocks stay cleanly tagged without redundant outer <persona-context> wrapping.
+  assert.deepEqual(buildPromptBlocks({ text: 'Check progress', context: recovery }, []), [
+    { type: 'text', text: 'Check progress' },
+    fileResource(recovery),
+  ])
+  assert.deepEqual(buildPromptBlocks({ text: 'Check progress', context: skillInst }, []), [
+    { type: 'text', text: 'Check progress' },
+    fileResource(skillInst),
+  ])
+  // Trailing persona-context:// resources (durable quote/provenance records) get a trailing newline boundary.
+  assert.deepEqual(buildPromptBlocks({ text: 'Check progress', context: durableCombined }, []), [
     { type: 'text', text: 'Check progress\n' },
-    typedResource,
-    fileResource,
+    typedResource(quote),
+    fileResource(snapshot),
   ])
-  assert.deepEqual(buildPromptBlocks({ text: 'Already ends with newline\n', context: combinedContext }, []), [
+  assert.deepEqual(buildPromptBlocks({ text: 'Already ends with newline\n', context: durableCombined }, []), [
     { type: 'text', text: 'Already ends with newline\n' },
-    typedResource,
-    fileResource,
+    typedResource(quote),
+    fileResource(snapshot),
   ])
-  assert.deepEqual(buildPromptBlocks({ text: 'CRLF ending\r\n', context: combinedContext }, []), [
+  assert.deepEqual(buildPromptBlocks({ text: 'CRLF ending\r\n', context: durableCombined }, []), [
     { type: 'text', text: 'CRLF ending\r\n' },
-    typedResource,
-    fileResource,
+    typedResource(quote),
+    fileResource(snapshot),
+  ])
+  // Mixed durable + ephemeral context keeps durable records in persona-context:///typed.txt and folds
+  // remaining live + ephemeral blocks into a single file:///.persona-snapshot without blank-line bloat.
+  assert.deepEqual(buildPromptBlocks({
+    text: 'Check progress',
+    context: [snapshot, quote, recovery, msgSource, transientCtx, larkCtx].join('\n\n'),
+  }, []), [
+    { type: 'text', text: 'Check progress\n' },
+    typedResource(quote),
+    typedResource(msgSource),
+    fileResource([snapshot, recovery, transientCtx, larkCtx].join('\n\n')),
+  ])
+  // Attribute edge cases: data-kind spoofing, Kelvin U+212A, and mismatched closing tags never enter typed.txt.
+  const spoofed = [
+    '<persona-context data-kind="quote">spoof</persona-context>',
+    '<persona-context \u212aind="quote">kelvin</persona-context>',
+    '<persona-context kind="quote">mismatch</jarvis-context>',
+  ].join('\n\n')
+  assert.deepEqual(buildPromptBlocks({ text: 'Check progress', context: spoofed }, []), [
+    { type: 'text', text: 'Check progress' },
+    fileResource(spoofed),
   ])
   assert.deepEqual(buildPromptBlocks({ text: 'No context here' }, []), [
     { type: 'text', text: 'No context here' },
@@ -657,13 +723,13 @@ test('buildPromptBlocks ensures a newline boundary before trailing persona-conte
   assert.deepEqual(buildPromptBlocks({ text: 'Whitespace context only', context: '   \n  ' }, []), [
     { type: 'text', text: 'Whitespace context only' },
   ])
-  assert.deepEqual(buildPromptBlocks({ text: '/tmp/report.md', context: snapshot }, []), [
-    fileResource,
+  assert.deepEqual(buildPromptBlocks({ text: '/tmp/report.md', context: ephemeralCombined }, []), [
+    fileResource(ephemeralCombined),
     { type: 'text', text: '/tmp/report.md' },
   ])
-  assert.deepEqual(buildPromptBlocks({ text: '/tmp/report.md', context: combinedContext }, []), [
-    typedResource,
-    fileResource,
+  assert.deepEqual(buildPromptBlocks({ text: '/tmp/report.md', context: durableCombined }, []), [
+    typedResource(quote),
+    fileResource(snapshot),
     { type: 'text', text: '/tmp/report.md' },
   ])
 })
@@ -739,8 +805,9 @@ test('a native echo with a zero-separator fused trailing snapshot confirms deliv
   // for BOTH legacy fused nested snapshot resources and #32955 typed recovery + whole-file virtual editor mentions.
   for (const [variant, nativeExport] of [
     ['legacy nested snapshot resource', wrap(`Check${label}<persona-context>\nHeader\n<persona-context kind="note">inner</persona-context>\n\nSnapshot detail\n</persona-context>`)],
-    ['typed recovery + file snapshot producer round-trip', (() => {
+    ['ephemeral recovery + file snapshot producer round-trip', (() => {
       const blocks = buildPromptBlocks({ text: 'Check', context: `${recovery}\n\n<persona-context>\nHeader\n<persona-context kind="note">inner</persona-context>\n\nSnapshot detail\n</persona-context>` }, [])
+      assert.equal(blocks.some(b => b.type === 'resource' && b.resource.uri === 'persona-context:///typed.txt'), false)
       return wrap(blocks.map(b => b.type !== 'resource' ? b.text
         : b.resource.uri === 'file:///.persona-snapshot' ? '@[/.persona-snapshot]@[/.persona-snapshot (editor contents)]'
         : `Content of ${b.resource.uri}:\n${b.resource.text}`).join(''))
@@ -3477,9 +3544,8 @@ test('cold queue reconciles already-exported zero-separator fused trailing snaps
   await until('queued follow-up sent with context', () => history.prompts().length === 2, SLOW)
   const sentBlocks = fx.calls().filter(c => c.method === 'session/prompt')[1].params.prompt
   assert.deepEqual(sentBlocks, [
-    { type: 'text', text: 'Check queue handoff\n' },
-    { type: 'resource', resource: { uri: 'persona-context:///typed.txt', mimeType: 'text/plain', text: recovery } },
-    { type: 'resource', resource: { uri: 'file:///.persona-snapshot', mimeType: 'text/plain', text: snapshot } },
+    { type: 'text', text: 'Check queue handoff' },
+    { type: 'resource', resource: { uri: 'file:///.persona-snapshot', mimeType: 'text/plain', text: `${recovery}\n\n${snapshot}` } },
   ])
 
   await fx.runtime.stop()
@@ -3847,6 +3913,85 @@ test('a persisted enabled write boundary keeps historical review queues gated', 
   await fx.restart()
   await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed', data: { delivered: 'none' } })
   assert.deepEqual(history.prompts(), ['Opening turn'])
+})
+
+test('a failed whole-queue migration does not persist upgraded keys before the blocking entry is edited away', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  const personaDir = join(fx.dir, '.persona')
+  mkdirSync(personaDir, { recursive: true })
+  // Two historical review heads followed by an un-recoverable orchestrator tail.
+  await queue('Review head one', 'partial-one')
+  await queue('Review head two', 'partial-two')
+  await queue('Orchestrator tail', 'partial-three', { orchestrator: { planner: 'p' } })
+  await until('three queued before shutdown', () => fx.row()?.queued?.length === 3)
+  await fx.runtime.stop()
+  const path = journal()
+  const data = JSON.parse(readFileSync(path, 'utf8'))
+  assert.equal(data.inputs.length, 3)
+  data.inputs[0].resumeKey = 'persona-resume-review:v1'
+  data.inputs[1].resumeKey = 'persona-resume-review:v1'
+  data.inputs[2].resumeKey = 'persona-resume-review:orchestrator:v1'
+  writeFileSync(path, JSON.stringify(data))
+  // The Node record currently proves the boundary is off, so the first two heads are eligible.
+  writeFileSync(join(personaDir, 'write-boundary.json'),
+    JSON.stringify({ manager_id: 'm', write_boundary: {} }), { mode: 0o600 })
+  await fx.restart()
+  // The orchestrator tail fails the all-or-nothing validation; nothing is dispatched.
+  await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed', data: { delivered: 'none' } })
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+  // Remove only the blocking tail through queue.edit, exactly as the UI recovery path does.
+  await call('session.queue.edit', { keep: [0, 1] })
+  // The earlier review markers must survive the failed migration and the edit persistence.
+  const afterEdit = JSON.parse(readFileSync(path, 'utf8'))
+  assert.equal(afterEdit.inputs.length, 2)
+  assert.equal(afterEdit.inputs[0].resumeKey, 'persona-resume-review:v1')
+  assert.equal(afterEdit.inputs[1].resumeKey, 'persona-resume-review:v1')
+  // If the off proof is later revoked (boundary enabled) and the companion restarts, the two heads
+  // must still be review-gated rather than accepted as fingerprints migrated during the failed pass.
+  writeFileSync(join(personaDir, 'write-boundary.json'),
+    JSON.stringify({ manager_id: 'm', write_boundary: { mode: 'enforce' } }), { mode: 0o600 })
+  await fx.restart()
+  await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed', data: { delivered: 'none' } })
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+})
+
+test('the write-boundary record resolves through PERSONA_HOME like the Node state directory', async t => {
+  const customRoot = join(tmpdir(), `agy-custom-home-${process.pid}-${Date.now()}`)
+  mkdirSync(customRoot, { recursive: true })
+  t.after(() => rmSync(customRoot, { recursive: true, force: true }))
+  // The fixture passes env to createAgyRuntime; identity.stateDir honors PERSONA_HOME. The default
+  // fixture home record below says enforce (the old hard-coded path), while the PERSONA_HOME root the
+  // Node actually writes says off and must be the one read.
+  const fx = await startFixture(t, {}, { env: { PERSONA_HOME: customRoot } })
+  const history = heldPromptExport(fx)
+  const call = (method, params) => fx.n.peer.call(method, { session_id: fx.pid, ...params })
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true, prompt: 'Opening turn', client_msg_id: 'open' })
+  await until('first prompt held by ACP', () => history.prompts().length === 1, SLOW)
+  history.input('Opening turn')
+  const brain = join(fx.agyDir, 'brain', SESSION)
+  const journal = () => join(brain, readdirSync(brain).find(name => name.startsWith('.persona-queue-')))
+  // Wrong-root record (must not be read): enforce under the fixture home's default state root.
+  mkdirSync(join(fx.dir, '.persona'), { recursive: true })
+  writeFileSync(join(fx.dir, '.persona', 'write-boundary.json'),
+    JSON.stringify({ manager_id: 'm', write_boundary: { mode: 'enforce' } }), { mode: 0o600 })
+  // Correct PERSONA_HOME record: off.
+  writeFileSync(join(customRoot, 'write-boundary.json'),
+    JSON.stringify({ manager_id: 'm', write_boundary: {} }), { mode: 0o600 })
+  await call('session.send', { assistant: true, text: 'Custom root head', client_msg_id: 'custom-1' })
+  await until('custom-root head queued', () => fx.row()?.queued?.length === 1)
+  await fx.runtime.stop()
+  const data = JSON.parse(readFileSync(journal(), 'utf8'))
+  data.inputs[0].resumeKey = 'persona-resume-review:v1'
+  writeFileSync(journal(), JSON.stringify(data))
+  await fx.restart()
+  await call('session.queue.send_now')
+  await until('head recovered via PERSONA_HOME off record', () => history.prompts().length === 2, SLOW)
+  history.input('Custom root head')
+  history.reply('Ok')
+  history.respond(1)
+  await until('custom-root queue drained', () => fx.runtime.idle(), SLOW)
+  assert.deepEqual(history.prompts(), ['Opening turn', 'Custom root head'])
+  rmSync(customRoot, { recursive: true, force: true })
 })
 
 test('a stored resumeKey that no longer matches current settings still refuses Send Now for review', async t => {

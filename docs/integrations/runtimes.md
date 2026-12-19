@@ -1078,13 +1078,18 @@ database in that profile's data directory, so the node looks there too. A row th
 does one the companion reports with `agy_acp_active: false` while no terminal holds its presence lock, since the
 workers run in their coordinator's agy. Idle compaction and replacing an assistant conversation's segment wait for working workers too.
 
-The companion sends a live Assistant snapshot as an embedded whole-file ACP resource
-(`file:///.persona-snapshot`). No file is created. agy puts the editor buffer in `ADDITIONAL_METADATA`.
-Only two short mentions enter `USER_REQUEST`, which agy copies into the checkpoint's user request list.
-The companion and pane readers remove that pair. Typed records such as compaction recovery travel separately
-and remain available to the summary. The native trajectory owns existing requests. Editing the exported logs
-cannot change them, so both readers still recognize the old `Content of persona-context:///snapshot.txt:`
-envelope (#12813, #32861). A complete trailing
+The companion sends live Assistant snapshots and ephemeral per-turn typed context blocks (such as
+`compaction-recovery`, `skill-instructions`, `file-instructions`, `pinned-shared-skills`, and transient
+`context`/connector envelopes) as an embedded whole-file ACP resource (`file:///.persona-snapshot`). No file is
+created. agy puts the editor buffer in `ADDITIONAL_METADATA` for the current turn only. Only two short mentions
+enter `USER_REQUEST`, which agy copies into the checkpoint's user request list. The companion and pane readers
+remove that pair. Durable user-request and provenance records (`forward`, `quote`, `quoted-message`,
+`message-source`, `owner-request`, `side-conversation`, `engine-switch`, `meeting-speech`, `selection`, `file`,
+`skill`, `workspace`) stay in `persona-context:///typed.txt` when passed through `context` so downstream history,
+pagination, and authorship readers see them in `USER_REQUEST`. The native trajectory owns existing requests. Editing
+the exported logs cannot change them, so both readers still recognize historical
+`Content of persona-context:///typed.txt:` recovery/skill-instruction envelopes and the old
+`Content of persona-context:///snapshot.txt:` envelope (#12813, #32861, #35311). A complete trailing
 envelope may contain literal `<persona-context>` tags and attributed recovery / skill-instruction blocks; malformed or
 whitespace URIs, bare labels, other URI schemes and ordinary quoted text retain their existing behavior. If ordinary
 prose follows a resource, only the envelope is removed and the prose stays. History format versions invalidate
@@ -1418,7 +1423,7 @@ and the keychain item's dates for the same account, and stamping those replaced 
 companion reads the item's dates without its secret, and reads the secret (`-w`) only after the dates changed; it keeps
 only the hash. A secret that cannot be read falls back to `cdat` initially and recovers once `-w` succeeds; while `cdat`
 is unchanged, transient `-w` read failures preserve an already-resolved identity without advancing the cached dates and retry `-w` after a bounded cooldown (60 seconds). The warm model.run worker's key uses the same
-identity (`server/internal/agentexec/agy/account.go`, delegated by `server/internal/node/modelrun_agy_account.go`). The
+identity (`server/internal/agentexec/agy/account.go`; the node-only GOOS/keychain composition `agyEffectiveSignInStamp` lives in `server/internal/node/launchercheck.go`). The
 companion compares the stamp every 15 seconds while a process runs and before each call; a change makes the processes
 that started under the old stamp stale. A turn that fails with a quota or sign-in error (`RESOURCE_EXHAUSTED`,
 `usage_limit`, "please sign in") makes every running process stale too, at most once every five minutes, so a fresh

@@ -7,11 +7,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -137,7 +137,7 @@ const (
 // every criterion artifact validation error with:
 // "criteria[1].artifacts[0] (pr): ...". The kind in parentheses is authoritative;
 // matching every "artifacts[" would misdirect file/image/url/deploy failures.
-var deadLetterPRArtifactRe = regexp.MustCompile(`artifacts\[\d+\]\s*\(pr\)`)
+var deadLetterPRArtifactRe = lazyre.New(`artifacts\[\d+\]\s*\(pr\)`)
 
 // classifyDeadLetterRefusal maps the hub's rejection text to the correction the
 // worker should make. The strings match the stable validation messages raised
@@ -306,7 +306,7 @@ func recordDeadLetter(r Request, path string, refusal []byte, moved bool) {
 // deadLetterURLRe matches http(s) URLs so the ledger index never persists a
 // host name (which may be a private code host) or path that the dead-letter
 // record itself holds for the machine owner.
-var deadLetterURLRe = regexp.MustCompile(`https?://[^\s"'<>]+`)
+var deadLetterURLRe = lazyre.New(`https?://[^\s"'<>]+`)
 
 // clipDeadLetterReason bounds the local ledger entry and redacts URLs. The full
 // rejection stays in the tool result and the dead-letter record; the ledger is
