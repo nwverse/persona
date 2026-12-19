@@ -191,7 +191,7 @@ func (s *Service) allStoppedGroup(ctx context.Context, t Todo, tasks []Todo, lis
 		}
 		for i := range list.list {
 			row := &list.list[i]
-			if !slices.ContainsFunc(links, func(l map[[2]string]bool) bool { return roundbind.Under(*row, l) }) {
+			if len(roundbind.Owners(*row, list.list, links)) == 0 {
 				continue // no full-machine row copies for every supervised task
 			}
 			c := *row

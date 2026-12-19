@@ -240,21 +240,36 @@ func TestRoundProofsKeepWhatTheyRead(t *testing.T) {
 // under its parent, one under it only by its root session) are not proven by that end, in either direction.
 func TestProvenByTaskKeepsEachTasksProofs(t *testing.T) {
 	at := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
-	parentA, childA := historyRow("parent-a", false, at), historyRow("child-a", true, at)
-	parentB, childB, grandB := historyRow("parent-b", false, at), historyRow("child-b", true, at), historyRow("grand-b", true, at)
-	childA.ParentSessionID, childB.ParentSessionID = "parent-a", "parent-b"
-	grandB.ParentSessionID, grandB.RootSessionID = "child-b", "parent-b" // under B by its root session alone
-	stray := historyRow("stray", true, at)
-	listed := []proto.Session{parentA, childA, parentB, childB, grandB, stray}
-	links := []map[[2]string]bool{{{"box", "parent-a"}: true, {"box", "child-a"}: true}, {{"box", "parent-b"}: true, {"box", "child-b"}: true}}
+	row := func(sid, parent, root string) proto.Session {
+		c := historyRow(sid, parent != "" || root != "" || sid == "both", at)
+		c.ParentSessionID, c.RootSessionID = parent, root
+		return c
+	}
+	listed := []proto.Session{
+		row("parent-a", "", ""), row("child-a", "parent-a", ""), // under A by its parent session alone
+		row("both", "", ""),                                          // linked to both tasks: proven only once each has proven it
+		row("parent-b", "", ""), row("deep-b", "gone-b", "parent-b"), // under B by its root session alone
+		row("worker-b", "parent-a", "parent-a"), // linked to B, spawned by A's leader: B's
+		row("sub-w", "worker-b", "parent-a"),    // under B's worker: B's, not A's by its root
+		row("deep-w", "sub-w", "parent-a"),      // under it, two sessions down: B's too
+		row("stray", "", ""),
+	}
+	links := []map[[2]string]bool{
+		{{"box", "parent-a"}: true, {"box", "both"}: true},
+		{{"box", "parent-b"}: true, {"box", "both"}: true, {"box", "worker-b"}: true},
+	}
 	ends := map[string]string{"parent-a": "a1", "parent-b": "b1"} // each parent's last turn closed cleanly with this end
 	for _, tc := range []struct {
 		name          string
 		bases         [2]string // where task A's and task B's rounds start on their parents
 		proven, apart []string
 	}{
-		{"a_closed_within_its_round", [2]string{"a0", "b1"}, []string{"parent-a", "child-a", "parent-b"}, []string{"child-b", "grand-b", "stray"}},
-		{"b_closed_within_its_round", [2]string{"a1", "b0"}, []string{"parent-b", "child-b", "grand-b", "parent-a"}, []string{"child-a", "stray"}},
+		{"a_closed_within_its_round", [2]string{"a0", "b1"}, []string{"parent-a", "child-a", "parent-b"},
+			[]string{"both", "deep-b", "worker-b", "sub-w", "deep-w", "stray"}},
+		{"b_closed_within_its_round", [2]string{"a1", "b0"}, []string{"parent-b", "deep-b", "worker-b", "sub-w", "deep-w", "parent-a"},
+			[]string{"child-a", "both", "stray"}},
+		{"both_closed_within_their_rounds", [2]string{"a0", "b0"},
+			[]string{"parent-a", "child-a", "both", "parent-b", "deep-b", "worker-b", "sub-w", "deep-w"}, []string{"stray"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var asked [][]string
@@ -274,20 +289,18 @@ func TestProvenByTaskKeepsEachTasksProofs(t *testing.T) {
 			})
 			for _, id := range tc.proven {
 				if !proven[[2]string{"box", id}] {
-					t.Errorf("%s is not proven by its own task's round: %v", id, proven)
+					t.Errorf("%s is not proven by the round of every task it belongs to: %v", id, proven)
 				}
 			}
 			for _, id := range tc.apart {
 				if proven[[2]string{"box", id}] {
-					t.Errorf("%s is proven by the other task's clean end: %v", id, proven)
+					t.Errorf("%s is proven by another task's clean end, or by none: %v", id, proven)
 				}
 			}
-			if want := [][]string{{"parent-a", "child-a"}, {"parent-b", "child-b", "grand-b"}}; !slices.EqualFunc(asked, want, slices.Equal[[]string]) {
+			want := [][]string{{"parent-a", "child-a", "both"}, {"both", "parent-b", "deep-b", "worker-b", "sub-w", "deep-w"}}
+			if !slices.EqualFunc(asked, want, slices.Equal[[]string]) {
 				t.Errorf("each task's proofs read %v, want %v", asked, want)
 			}
 		})
-	}
-	if Under(stray, links[0]) || !Under(childA, links[0]) || !Under(grandB, links[1]) || Under(grandB, links[0]) || Under(childB, links[0]) {
-		t.Fatal("Under: a session is under the links it is one of, or whose parent or root session is one")
 	}
 }
