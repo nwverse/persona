@@ -2,6 +2,7 @@ package settings
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -82,16 +83,9 @@ func ManagerEntry(key string, actions []string) assistantwire.Setting {
 	return entry
 }
 
-// CatalogKeys returns every key described by the manager settings catalog, sorted. It lets guards verify that each
-// catalog entry is actually bound to the settings tool instead of remaining catalog-only.
+// CatalogKeys lists the keys that the manager must bind to the settings tool.
 func CatalogKeys() []string {
-	catalog := managerCatalog()
-	keys := make([]string, 0, len(catalog))
-	for key := range catalog {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	return keys
+	return slices.Sorted(maps.Keys(managerCatalog()))
 }
 
 var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
@@ -1302,7 +1296,6 @@ var CardTitleKeys = map[string]string{
 	"assistant.agy_idle_auto_compact_tokens":        "title_agy_idle_auto_compact_tokens",
 	"assistant.idle_release_minutes":                "title_idle_release_minutes",
 	"assistant.readonly_mode":                       "title_readonly_mode",
-	ReadonlyRetryLimitKey:                           "title_readonly_retry_limit",
 	"assistant.orchestration_policy":                "title_orchestration_policy",
 	"assistant.leader_acceptance_prompt":            "title_leader_acceptance_prompt",
 	"assistant.auto_review_focus_prompt":            "title_auto_review_focus_prompt",
