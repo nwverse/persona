@@ -1050,8 +1050,8 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
           onKeyDown={hintAction ? (event) => {
             if (event.key !== "Enter" && event.key !== " ") return;
             event.preventDefault();
-            event.stopPropagation();
-            hintAction.onOpen((event.currentTarget.closest("a") as HTMLElement | null) ?? event.currentTarget);
+            // Route through the row link's delegated click so click-detail tracking marks keyboard activation.
+            event.currentTarget.click();
           } : undefined}
           className={cx(
             hintFull ? "min-w-0 shrink-[20] truncate tabular-nums" : "max-w-[72px] min-w-6 shrink-[20] truncate",
