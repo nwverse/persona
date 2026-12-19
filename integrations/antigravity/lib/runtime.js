@@ -757,9 +757,9 @@ function resolveSettingsModel(acp,spec,rawId){
   const model=value.trim(),entries=sessionModelEntries(acp,spec),match=findModelEntry(entries,model);
   if(match)return {model:match.id};
   // With a known catalog, sending an unresolved display name can only fail. An empty catalog may still be loading,
-  // so retain the raw value: applySettingsModel() lets ACP validate an ID and resolves a label after a refresh.
+  // so keep the value for applySettingsModel(), which sends it only once a refreshed catalog resolves it.
   if(entries.length){warnUnknownSettingsModel(model),noteAcpDefaultModel(acp,rawId);return {unknown:true}}
-  return {model,cold:true};
+  return {model};
 }
 async function refreshSettingsModel(acp,model){
   const spec=acp.channelSpec;
@@ -772,11 +772,12 @@ async function refreshSettingsModel(acp,model){
   }
 }
 async function applySettingsModel(acp,rawId,model,apply,signal){
-  // A label that is no model ID ("Gemini 4 Neon (XHigh)") can only be refused by ACP: resolve it against a refreshed
-  // catalog instead of sending it.
-  if(modelId(model))try{return await apply(model),model}catch(err){if(signal?.aborted||!isUnknownModelError(err))throw err}
+  // A settings.json value reaches ACP only as an ID the catalog lists. One the known catalog does not list (or every
+  // value while the catalog is cold) is resolved against a refreshed catalog first; no unique match keeps ACP's model.
+  const listed=findModelEntry(sessionModelEntries(acp,acp.channelSpec),model)?.id;
+  if(listed)try{return await apply(listed),listed}catch(err){if(signal?.aborted||!isUnknownModelError(err))throw err}
   const resolved=await refreshSettingsModel(acp,model);
-  if(resolved&&resolved!==model){
+  if(resolved&&resolved!==listed){
     try{return await apply(resolved),resolved}catch(again){if(signal?.aborted||!isUnknownModelError(again))throw again}
   }
   warnUnknownSettingsModel(model,true),noteAcpDefaultModel(acp,rawId);

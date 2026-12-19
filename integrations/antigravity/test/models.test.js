@@ -46,6 +46,7 @@ test('a settings.json label maps to the catalog ID its words spell, never to a g
     assert.equal(id(value), undefined, `${JSON.stringify(value)} must not map`)
   }
   assert.equal(id('Gemini X', [{ id: 'gemini-x' }, { id: 'Gemini-X' }]), undefined)
+  assert.equal(id('Gemini Neon', [{ id: 'gemini-4-neon-high', name: 'Gemini Neon' }, { id: 'gemini-4-neon-xhigh', name: 'Gemini Neon' }]), undefined)
 
   const marked = (configured) => mapModels(catalog, configured).filter((entry) => entry.default).map((entry) => entry.id)
   assert.deepEqual(marked('Gemini 4 Neon (XHigh)'), ['gemini-4-neon-xhigh'])

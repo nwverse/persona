@@ -89,7 +89,7 @@ function labelSlug(label: string): string {
  * The catalog entry a settings.json `model` value names: an exact ID, else an exact display name, else the one ID the
  * label's words spell. agy keeps accepting an older label after its catalog renames a model ("Gemini 4 Neon (XHigh)"
  * for "Gemini Neon (XHigh)", ID gemini-4-neon-xhigh), and settings.json can still hold that label. No match, or a
- * spelling shared by two IDs, is undefined: the value names no model agy accepts by ID.
+ * display name or spelling shared by two entries, is undefined: the value names no model agy accepts by ID.
  */
 export function findConfiguredModel<T extends { id: string; name?: string }>(
   entries: readonly T[],
@@ -97,8 +97,10 @@ export function findConfiguredModel<T extends { id: string; name?: string }>(
 ): T | undefined {
   if (typeof value !== "string" || !value.trim()) return undefined;
   const configured = value.trim();
-  const exact = entries.find((entry) => entry.id === configured) ?? entries.find((entry) => entry.name === configured);
-  if (exact) return exact;
+  const byId = entries.find((entry) => entry.id === configured);
+  if (byId) return byId;
+  const named = entries.filter((entry) => entry.name === configured);
+  if (named.length) return named.length === 1 ? named[0] : undefined;
   const slug = labelSlug(configured);
   const spelled = slug ? entries.filter((entry) => entry.id.toLowerCase() === slug) : [];
   return spelled.length === 1 ? spelled[0] : undefined;

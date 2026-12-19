@@ -398,11 +398,18 @@ test('an explicitly supplied unknown model still fails instead of falling back',
   assert.deepEqual(f.logs.filter((line) => /unknown settings\.json model/.test(line)), [])
 })
 
+// A settings.json value reaches session/set_model only as an ID the catalog lists: while the catalog is cold nothing is
+// sent, whatever the value looks like, and after the refresh only a resolved ID is.
+const COLD_SETTINGS = [
+  ['a label agy still accepts', OLD_NEON_NAME, NEON_ID, false],
+  ['a label nothing spells', RETIRED_NAME, CURRENT_MODEL, true],
+  ['a single-word unknown label', 'RetiredModel', CURRENT_MODEL, true],
+  ['a mixed-case spelling of an ID', 'Gemini-4-Neon-XHigh', NEON_ID, false],
+  ['a retired model ID', 'gemini-9-retired-xhigh', CURRENT_MODEL, true],
+]
+
 test('a cold catalog resolves the implicit settings label after a refresh instead of sending it (#35881)', async (t) => {
-  for (const [label, configured, model, warned] of [
-    ['a label agy still accepts', OLD_NEON_NAME, NEON_ID, false],
-    ['a label nothing spells', RETIRED_NAME, CURRENT_MODEL, true],
-  ]) {
+  for (const [label, configured, model, warned] of COLD_SETTINGS) {
     await t.test(label, async (t) => {
       const f = await fixture(t, NEON_CATALOG, configured, { waitForCatalog: false, holdDiscovery: true })
       // Keep currentModelId visible while withholding availableModels, so startup cannot resolve the name early.
@@ -419,6 +426,44 @@ test('a cold catalog resolves the implicit settings label after a refresh instea
       assert.equal(session.model, model)
       assert.deepEqual(setModels(), warned ? [] : [model], 'agy never gets the settings label')
       assert.equal(f.logs.some((line) => /unknown settings\.json model .* after catalog refresh/.test(line)), warned)
+    })
+  }
+})
+
+test('a cold availability check and a cold resume send only a resolved settings model (#35881)', async (t) => {
+  for (const [label, configured, model, warned] of COLD_SETTINGS.slice(2)) {
+    await t.test(`check: ${label}`, async (t) => {
+      const f = await fixture(t, NEON_CATALOG, configured, { waitForCatalog: false, holdDiscovery: true })
+      f.account({ models: NEON_CATALOG, omitAvailableModels: true })
+      const setModels = () => f.calls().filter((call) => call.method === 'session/set_model').map((call) => call.params.modelId)
+
+      const checking = f.check()
+      await until('the cold check session', () => f.calls().some((call) => call.method === 'session/new'))
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      assert.deepEqual(setModels(), [], 'nothing is sent while the catalog is still unknown')
+      f.holdDiscovery(false)
+
+      const result = await checking
+      assert.equal(result.ok, true)
+      assert.equal(result.model, model)
+      assert.deepEqual(setModels(), warned ? [] : [model])
+    })
+    await t.test(`resume: ${label}`, async (t) => {
+      const f = await fixture(t, NEON_CATALOG, configured, { waitForCatalog: false, holdDiscovery: true })
+      f.account({ models: NEON_CATALOG, omitAvailableModels: true })
+      const setModels = () => f.calls().filter((call) => call.method === 'session/set_model').map((call) => call.params.modelId)
+      const raw = '11111111-2222-4333-8444-555555555555'
+      mkdirSync(join(f.agyDir, 'brain', raw), { recursive: true })
+
+      const sending = f.n.peer.call('session.send', { session_id: `agy-${raw}`, text: 'hello' })
+      await until('the cold resume', () => f.calls().some((call) => call.method === 'session/resume' || call.method === 'session/load'))
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      assert.deepEqual(setModels(), [], 'nothing is sent while the catalog is still unknown')
+      f.holdDiscovery(false)
+
+      await sending
+      await until('the resumed prompt', () => f.calls().some((call) => call.method === 'session/prompt'))
+      assert.deepEqual(setModels(), warned ? [] : [model])
     })
   }
 })
