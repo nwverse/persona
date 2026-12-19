@@ -519,11 +519,9 @@ func (c *Component) AssistantPickerLaunchers(ctx context.Context, d assistantwir
 			if ctx.Err() != nil || apierr.NodeCode(syncErr) != "timeout" {
 				return nil, nil, nil, syncErr
 			}
-			// The node answers cache_only at once with its last scan and the runtimes connected now (a refresh asked it
-			// already). Last-seen shell launchers fill in only when the node's answer has no shell launcher, which stands
-			// in for "the node holds no scan": a scan would have dropped a removed alias. It is an approximation: a scan
-			// that found no shell launcher at all also lets the last-seen ones back. A saved runtime advertisement does
-			// not establish that the runtime is still connected, so only the node's runtimes are listed.
+			// cache_only: the node's last scan and its runtimes connected now (a refresh asked it already). Saved runtimes are
+			// not proof of a connection; last-seen shell launchers fill in only when the node names none, which approximates
+			// "no scan yet" (a scan would drop a removed alias, but one that found no shell launcher lets them back too).
 			if !refresh { // listing is empty: the read failed
 				cctx, cancel := context.WithTimeout(ctx, PickerSlack())
 				_ = c.host.Call(cctx, d.ID, assistantwire.DeviceLaunchersList, map[string]any{"cache_only": true}, &listing)
