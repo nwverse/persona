@@ -47,7 +47,7 @@ func (c *Component) ListLaunchersWith(ctx context.Context, d assistantwire.Devic
 	if opts.Refresh() {
 		// Retry starts a real scan. Reserve part of the same budget for the last node snapshot if the scan is slow
 		// or fails. Execution recovery uses machineLaunchersOn and requires a successful scan.
-		reserve := min(time.Second, LauncherSyncTimeout/2)
+		reserve := launcherCacheOnlyWait()
 		rctx, stop := context.WithTimeout(cctx, LauncherSyncTimeout-reserve)
 		err = c.CachedLauncherList(rctx, d.ID, launcherlist.ReadIn("").WithRefresh(true), &res)
 		stop()
@@ -506,8 +506,8 @@ func (c *Component) pickerLaunchersFrom(ctx context.Context, machine string, ls 
 }
 
 // AssistantPickerLaunchers bounds live shell discovery to the launcher sync deadline. If the shell is slow to start,
-// the machine's last known shell launchers and scoped Persona providers can still populate the main chat's menu,
-// including providers that cannot run here and why.
+// what the node already holds (its runtimes connected now included), the machine's last known shell launchers and
+// scoped Persona providers can still populate the main chat's menu, including providers that cannot run here and why.
 func (c *Component) AssistantPickerLaunchers(ctx context.Context, d assistantwire.Device, refresh bool, lang i18n.Lang) (picker, fits []assistantwire.ConfiguredLauncher, unavailable []UnavailableLauncher, err error) {
 	var syncErr error
 	if d.ExternalInventory {
@@ -522,16 +522,8 @@ func (c *Component) AssistantPickerLaunchers(ctx context.Context, d assistantwir
 			if ctx.Err() != nil || apierr.NodeCode(syncErr) != "timeout" {
 				return nil, nil, nil, syncErr
 			}
-			listing = LauncherListing{} // the saved snapshot was requested without an engine host
-			lastSeen, _ := c.ZshrcLaunchersLastSeen(ctx)
-			if i := slices.IndexFunc(lastSeen, func(m ZshrcLaunchers) bool { return m.MachineID == d.ID }); i >= 0 {
-				// A saved runtime advertisement does not establish that the runtime is still connected.
-				for _, l := range lastSeen[i].Launchers {
-					if l.Source == "" || MachineSource(l.Source) {
-						listing.Launchers = append(listing.Launchers, l)
-					}
-				}
-			}
+			// A refresh already asked the node for its held list (ListLaunchersWith).
+			listing = c.pickerListingAfterTimeout(ctx, d.ID, !refresh)
 		}
 		res := MachineLauncherListing{
 			Launchers:   make([]proto.LauncherEnvelope, 0, len(listing.Launchers)),
@@ -553,6 +545,36 @@ func (c *Component) AssistantPickerLaunchers(ctx context.Context, d assistantwir
 	}
 	return picker, fits, unavailable, err
 }
+
+// pickerListingAfterTimeout is machine's list when its shell scan did not answer in time. The node answers a
+// cache_only read at once with its last completed scan and the runtimes connected now, so a connected runtime such as
+// agy stays on the main chat's menu (askNode; the read gets launcherCacheOnlyWait). The hub's last-seen shell and
+// machine launchers fill in the names the node did not give: a saved runtime advertisement does not establish that the
+// runtime is still connected, so last-seen runtime rows are never added.
+func (c *Component) pickerListingAfterTimeout(ctx context.Context, machine string, askNode bool) LauncherListing {
+	var listing LauncherListing
+	if askNode {
+		cctx, cancel := context.WithTimeout(ctx, launcherCacheOnlyWait())
+		var held LauncherListing
+		if err := c.host.Call(cctx, machine, assistantwire.DeviceLaunchersList, map[string]any{"cache_only": true}, &held); err == nil {
+			listing.Launchers = held.Launchers
+		}
+		cancel()
+	}
+	lastSeen, _ := c.ZshrcLaunchersLastSeen(ctx)
+	if i := slices.IndexFunc(lastSeen, func(m ZshrcLaunchers) bool { return m.MachineID == machine }); i >= 0 {
+		for _, l := range lastSeen[i].Launchers {
+			named := slices.ContainsFunc(listing.Launchers, func(have proto.Launcher) bool { return have.Name == l.Name })
+			if !named && (l.Source == "" || MachineSource(l.Source)) {
+				listing.Launchers = append(listing.Launchers, l)
+			}
+		}
+	}
+	return listing
+}
+
+// launcherCacheOnlyWait bounds a cache_only launchers.list read: the node answers it from memory without a scan.
+func launcherCacheOnlyWait() time.Duration { return min(time.Second, LauncherSyncTimeout/2) }
 
 // pickerLaunchersSeen is pickerLaunchers from seen, machine's own launchers as last seen, without asking its node for
 // them: the same rule (machineLaunchersFrom: a Persona-managed provider in the computer's scope takes the place of its

@@ -153,7 +153,7 @@ func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 	f.mu.Unlock()
 	shellReads, ownServiceReads := 0, 0
 	for _, call := range calls {
-		if call.Method == assistantwire.DeviceLaunchersList {
+		if call.Method == assistantwire.DeviceLaunchersList && !strings.Contains(string(call.Params), `"cache_only":true`) {
 			shellReads++
 		}
 		if call.Method == DeviceLaunchersOwnService {
@@ -167,10 +167,23 @@ func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 		t.Fatalf("cold picker made %d own-service reads, want 1 even on an older node", ownServiceReads)
 	}
 	// The timed-out read is remembered for launcherlist.FailureTTL (#22271, #22409): a picker inside that window answers at
-	// once with what it knows, though the shell answers again, and the first picker past it asks the shell again.
-	if got := pickerNamesM7(t, s, "assistant"); !slices.Equal(got, []string{"gw"}) {
+	// once with what it knows and what the node holds (its connected runtime), though the shell answers again, without a
+	// new scan, and the first picker past it asks the shell again.
+	f.mu.Lock()
+	h.heldLaunchers = map[string][]proto.Launcher{"server": {{Name: "connected-runtime", Source: "agy", Agent: "agy", Assistant: true}}}
+	windowStart := len(f.calls)
+	f.mu.Unlock()
+	if got := pickerNamesM7(t, s, "assistant"); !slices.Equal(got, []string{"connected-runtime", "gw"}) {
 		t.Fatalf("picker inside the failure window = %v", got)
 	}
+	f.mu.Lock()
+	for _, call := range f.calls[windowStart:] {
+		if call.Method == assistantwire.DeviceLaunchersList && !strings.Contains(string(call.Params), `"cache_only":true`) {
+			t.Errorf("picker inside the failure window scanned the shell: %s", call.Params)
+		}
+	}
+	h.heldLaunchers = nil
+	f.mu.Unlock()
 	advance(launcherlist.FailureTTL)
 	if got := pickerNamesM7(t, s, "assistant"); !slices.Equal(got, []string{"cached-alias", "connected-runtime", "gw"}) {
 		t.Fatalf("picker with live runtime = %v", got)
@@ -191,6 +204,44 @@ func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 	advance(launcherlist.FailureTTL) // past the timed-out read's failure window
 	if got := pickerNamesM7(t, s, "assistant"); !slices.Equal(got, []string{"live-alias", "gw"}) {
 		t.Fatalf("picker after shell recovery = %v", got)
+	}
+}
+
+// Past the shell list's timeout the node still answers what it holds, its connected runtimes included: the main chat's
+// menu keeps a connected agy runtime, able to run the assistant, next to the hub's last-seen shell launchers.
+func TestMainChatPickerKeepsConnectedRuntimeDuringShellTimeout(t *testing.T) {
+	s, f := mainChatFixture(t)
+	h := useHostM7(s, f)
+	old := LauncherSyncTimeout
+	LauncherSyncTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { LauncherSyncTimeout = old })
+	agy := proto.Launcher{Name: "agy", Source: "agy", Agent: "agy", Assistant: true}
+	f.mu.Lock()
+	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "cached-alias", Source: "zshrc"}, agy}}
+	f.mu.Unlock()
+	_ = s.ZshrcLaunchers(t.Context(), true) // the hub's last-seen list
+	s.InvalidateLauncherListCache("server")
+	f.mu.Lock()
+	h.slowLaunchers = map[string]bool{"server": true}
+	h.heldLaunchers = map[string][]proto.Launcher{"server": {agy}}
+	f.mu.Unlock()
+
+	var out struct {
+		Launchers []assistantwire.ConfiguredLauncher `json:"launchers"`
+	}
+	r := requestM7(s, "GET", "/api/v1/machines/server/launchers?purpose=assistant", "")
+	if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &out) != nil {
+		t.Fatalf("picker: %d %s", r.Code, r.Body.String())
+	}
+	var names []string
+	for _, l := range out.Launchers {
+		names = append(names, l.Name)
+		if l.Name == "agy" && !l.Assistant {
+			t.Fatalf("connected agy lost its assistant capability: %+v", l)
+		}
+	}
+	if !slices.Contains(names, "agy") || !slices.Contains(names, "cached-alias") {
+		t.Fatalf("picker during shell timeout = %v, want the connected agy and the last-seen cached-alias", names)
 	}
 }
 
