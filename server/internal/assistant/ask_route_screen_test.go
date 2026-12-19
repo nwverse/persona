@@ -228,3 +228,42 @@ func TestFleetTakeSnapshotIgnoresStaleSeq(t *testing.T) {
 		t.Fatalf("unsequenced snapshot not applied: link=%+v", gotLink2)
 	}
 }
+
+func TestScreenCardMissedBySupervisorIsRemindedWithoutPushingOwner(t *testing.T) {
+	e := newRouteEnv(t, nil, false)
+	shorten(t, &askHoldFor, time.Second)
+	pushQuietFor(t, e.s, true)
+
+	macSessions := append([]proto.Session(nil), e.agents...)
+	for i := range macSessions {
+		if macSessions[i].SessionID == "worker-1" {
+			macSessions[i].Status = proto.StatusBlocked
+			macSessions[i].UpdatedAt = time.Now().UTC()
+		}
+	}
+	e.sessions("mac", macSessions...)
+
+	done := e.raise(commandScreen("ix_scr_missed", "worker-1"))
+	e.noticeWith("conv1", "interaction_id=ix_scr_missed")
+
+	for step := 1; step <= 4; step++ {
+		e.s.askTick(time.Now().Add(time.Duration(2*step) * askHoldFor))
+		e.settle()
+	}
+
+	if got := len(workEventsOf(e.s, "ask_quiet_reminded")); got != askRemindMax {
+		t.Fatalf("ask_quiet_reminded events = %d, want %d", got, askRemindMax)
+	}
+	if notices := e.f.noticesTo("conv1"); len(notices) != 1+askRemindMax {
+		t.Fatalf("conv1 notices = %d (1 initial + %d reminds), got:\n%s", len(notices), askRemindMax, strings.Join(notices, "\n---\n"))
+	}
+	if got := e.lastShown("ix_scr_missed"); !got.Delegating {
+		t.Fatalf("screen card lost delegating state: %+v", got)
+	}
+	if pushes := e.pushesOf("ix_scr_missed"); pushes != 0 {
+		t.Fatalf("missed supervised screen card pushed to owner %d times, want 0", pushes)
+	}
+
+	mustDo(t, e.s.resolve("ix_scr_missed", proto.Resolution{Dismiss: true}))
+	answerOf(t, done)
+}

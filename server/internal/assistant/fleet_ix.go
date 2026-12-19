@@ -1490,6 +1490,12 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		}
 		r.Values = declaredValues(p.ix, r.Values)
 		r = honest(p.ix, r)
+		if p.ix.Kind == proto.IxPlan && r.Approve != nil && *r.Approve && r.AnsweredBy == proto.AnsweredByAssistant &&
+			proto.PlanAfterMode(p.ix.PlanThen) == "" && r.Mode == proto.ModeDefault {
+			if pre := s.recordedNonPlanModeLocked(p.ix.MachineID, p.ix.SessionID); pre != "" {
+				r.Mode = pre
+			}
+		}
 	}
 	if p != nil && p.persisting != nil {
 		attempt := p.persisting

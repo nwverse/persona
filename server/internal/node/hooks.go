@@ -171,6 +171,17 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if reason, deny := n.answerOnly.Deny(sid, in.ToolName, time.Now()); deny { // answer-again is reply-only (#33624 R2-Q5)
 			return preToolDecision("deny", reason), nil
 		}
+		if in.ToolName == "EnterPlanMode" && n.state != nil && !n.isDispatchReadonly(sid) {
+			if after := proto.PlanAfterMode(in.PermissionMode); after != "" {
+				n.state.update(sid, func(st *sessionState) bool {
+					if st.DispatchReadonly || st.PlanThen == after {
+						return false
+					}
+					st.PlanThen = after
+					return true
+				})
+			}
+		}
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok {
 			session := n.canonicalAssistantSession(sid)
 			if !n.localToolVisibleThrough(ctx, session, name, toolfold.SOTAAuthority(name)) {
@@ -330,7 +341,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			Plan string `json:"plan"`
 		}
 		_ = json.Unmarshal(in.ToolInput, &p)
-		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.planThen(sid)
+		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.exitPlanThen(sid)
 		// The terminal's own dialog may decide the plan while the card still waits (the card is not always
 		// withdrawn then): the footer is watched from now, until the card is answered.
 		ctx, answered, stop := n.decided.Watch(ctx, in)

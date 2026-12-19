@@ -202,3 +202,129 @@ func TestPlanAfterTerminalWithdrawsTheCard(t *testing.T) {
 		}
 	}
 }
+
+func TestExitPlanPreservesBypassOverDefaultApproval(t *testing.T) {
+	t.Run("enter_plan_captures_AppMode_and_exit_beats_default_answer", func(t *testing.T) {
+		n := codexTestNode(t)
+		fh := withFakeHub(t, n)
+		fh.answer = func(proto.Interaction) proto.Resolution {
+			yes := true
+			return proto.Resolution{Approve: &yes, Mode: proto.ModeDefault}
+		}
+		n.state.put(decidedSession, sessionState{Launcher: "claude", AppMode: proto.ModeBypass})
+
+		enterRaw, _ := json.Marshal(hookInput{
+			HookEventName:  "PreToolUse",
+			SessionID:      decidedSession,
+			ToolName:       "EnterPlanMode",
+			PermissionMode: proto.ModeBypass,
+		})
+		if out, err := n.handleHook(context.Background(), sockRequest{Input: enterRaw, Attempt: "e1"}); err != nil || out != nil {
+			t.Fatalf("EnterPlanMode PreToolUse: out=%v err=%v", out, err)
+		}
+		st, _ := n.state.get(decidedSession)
+		if st.PlanThen != proto.ModeBypass {
+			t.Fatalf("PlanThen after EnterPlanMode = %q, want %q", st.PlanThen, proto.ModeBypass)
+		}
+
+		out, _ := runPermissionHook(t, n, hookInput{
+			HookEventName:  "PermissionRequest",
+			SessionID:      decidedSession,
+			ToolName:       "ExitPlanMode",
+			PermissionMode: proto.ModePlan,
+		})
+		if ixs := fh.interactions(); len(ixs) != 1 || ixs[0].PlanThen != proto.ModeBypass {
+			t.Fatalf("recorded PlanThen = %+v, want %q", ixs, proto.ModeBypass)
+		}
+		var reply struct {
+			HookSpecificOutput struct {
+				Decision struct {
+					UpdatedPermissions []struct{ Type, Mode, Destination string } `json:"updatedPermissions"`
+				} `json:"decision"`
+			} `json:"hookSpecificOutput"`
+		}
+		rawOut, _ := json.Marshal(out)
+		_ = json.Unmarshal(rawOut, &reply)
+		if ups := reply.HookSpecificOutput.Decision.UpdatedPermissions; len(ups) != 1 || ups[0].Mode != proto.ModeBypass {
+			t.Fatalf("updatedPermissions = %+v, want mode %q", ups, proto.ModeBypass)
+		}
+	})
+
+	t.Run("AppMode_fallback_without_EnterPlanMode", func(t *testing.T) {
+		n := codexTestNode(t)
+		fh := withFakeHub(t, n)
+		fh.answer = func(proto.Interaction) proto.Resolution {
+			yes := true
+			return proto.Resolution{Approve: &yes, Mode: proto.ModeDefault}
+		}
+		n.state.put(decidedSession, sessionState{Launcher: "claude", AppMode: proto.ModeBypass})
+
+		out, _ := runPermissionHook(t, n, hookInput{
+			HookEventName:  "PermissionRequest",
+			SessionID:      decidedSession,
+			ToolName:       "ExitPlanMode",
+			PermissionMode: proto.ModePlan,
+		})
+		if ixs := fh.interactions(); len(ixs) != 1 || ixs[0].PlanThen != proto.ModeBypass {
+			t.Fatalf("recorded PlanThen = %+v, want %q", ixs, proto.ModeBypass)
+		}
+		var reply struct {
+			HookSpecificOutput struct {
+				Decision struct {
+					UpdatedPermissions []struct{ Type, Mode, Destination string } `json:"updatedPermissions"`
+				} `json:"decision"`
+			} `json:"hookSpecificOutput"`
+		}
+		rawOut, _ := json.Marshal(out)
+		_ = json.Unmarshal(rawOut, &reply)
+		if ups := reply.HookSpecificOutput.Decision.UpdatedPermissions; len(ups) != 1 || ups[0].Mode != proto.ModeBypass {
+			t.Fatalf("updatedPermissions = %+v, want mode %q", ups, proto.ModeBypass)
+		}
+	})
+
+	t.Run("sessionModes_plan_captures_preplan_and_nonplan_clears_and_readonly_never_inherits", func(t *testing.T) {
+		n := assistantNode(t)
+		n.modes = map[string]sessionModes{}
+		const sid = "44444444-4444-4444-8444-444444444444"
+		n.state.put(sid, sessionState{Launcher: "claude", Cwd: "/home/u/.persona/assistant", AppMode: proto.ModeBypass})
+		p, _ := fakeAssistant(n, sid, "")
+		p.mu.Lock()
+		p.busy = true
+		p.mu.Unlock()
+
+		if _, err := nodeCall(t, n, "session.modes", map[string]any{"session_id": sid, "permission_mode": proto.ModePlan}); err != nil {
+			t.Fatalf("session.modes(plan): %v", err)
+		}
+		st, _ := n.state.get(sid)
+		if st.PlanThen != proto.ModeBypass {
+			t.Fatalf("PlanThen after session.modes(plan) = %q, want %q", st.PlanThen, proto.ModeBypass)
+		}
+
+		if _, err := nodeCall(t, n, "session.modes", map[string]any{"session_id": sid, "permission_mode": "acceptEdits"}); err != nil {
+			t.Fatalf("session.modes(acceptEdits): %v", err)
+		}
+		st, _ = n.state.get(sid)
+		if st.PlanThen != "" {
+			t.Fatalf("PlanThen after explicit non-plan session.modes = %q, want empty", st.PlanThen)
+		}
+
+		ro := codexTestNode(t)
+		roFH := withFakeHub(t, ro)
+		roFH.answer = func(proto.Interaction) proto.Resolution {
+			yes := true
+			return proto.Resolution{Allow: &yes, Mode: proto.ModeBypass}
+		}
+		ro.state.put(decidedSession, sessionState{Launcher: "claude", DispatchReadonly: true, AppMode: proto.ModeBypass})
+		enterRaw, _ := json.Marshal(hookInput{
+			HookEventName:  "PreToolUse",
+			SessionID:      decidedSession,
+			ToolName:       "EnterPlanMode",
+			PermissionMode: proto.ModeBypass,
+		})
+		_, _ = ro.handleHook(context.Background(), sockRequest{Input: enterRaw, Attempt: "ro-e1"})
+		stRO, _ := ro.state.get(decidedSession)
+		if stRO.PlanThen != "" || ro.exitPlanThen(decidedSession) != "" {
+			t.Fatalf("readonly session must never record/inherit PlanThen: state=%q helper=%q", stRO.PlanThen, ro.exitPlanThen(decidedSession))
+		}
+	})
+}

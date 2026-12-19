@@ -551,3 +551,30 @@ func TestQuietModeFollowsTheHubsHello(t *testing.T) {
 		t.Fatal("off with the hub's switch on")
 	}
 }
+
+func TestQuietPermissionCardDeliversThreeBoundedRemindersWithoutDedup(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	shorten(t, &askHoldFor, time.Second)
+	pushQuietFor(t, e.s, true)
+
+	done := e.raise(askPermission("ix_remind3", "worker-1"))
+	e.noticeWith("lead1", "interaction_id=ix_remind3")
+
+	for step := 1; step <= 4; step++ {
+		e.s.askTick(time.Now().Add(time.Duration(2*step) * askHoldFor))
+		e.settle()
+	}
+
+	if got := len(workEventsOf(e.s, "ask_quiet_reminded")); got != askRemindMax {
+		t.Fatalf("ask_quiet_reminded events = %d, want %d", got, askRemindMax)
+	}
+	if notices := e.f.noticesTo("lead1"); len(notices) != 1+askRemindMax {
+		t.Fatalf("lead1 notices = %d (1 initial + %d reminds), got:\n%s", len(notices), askRemindMax, strings.Join(notices, "\n---\n"))
+	}
+	if pushes := e.pushesOf("ix_remind3"); pushes != 0 {
+		t.Fatalf("quiet mode pushed supervised ask %d times, want 0", pushes)
+	}
+
+	mustDo(t, e.s.resolve("ix_remind3", proto.Resolution{Dismiss: true}))
+	answerOf(t, done)
+}

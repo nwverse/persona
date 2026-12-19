@@ -1655,3 +1655,92 @@ func TestAskEscalateUnknownTaskEchoesTheRawID(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestSupervisorPlanApprovalPreservesBypassPermissionMode(t *testing.T) {
+	updateWorkerMode := func(e *routeEnv, mode string) {
+		rows := append([]proto.Session(nil), e.agents...)
+		for i := range rows {
+			if rows[i].SessionID == "worker-1" {
+				rows[i].PermissionMode = mode
+				rows[i].UpdatedAt = time.Now().UTC()
+			}
+		}
+		e.sessions("mac", rows...)
+	}
+
+	t.Run("worker_previously_seen_in_bypass_without_PlanThen_stays_bypass", func(t *testing.T) {
+		e := newRouteEnv(t, nil, true)
+		updateWorkerMode(e, proto.ModeBypass)
+		updateWorkerMode(e, proto.ModePlan)
+
+		ix := proto.Interaction{
+			ID: "ix_plan_bypass", MachineID: "mac", SessionID: "worker-1",
+			Kind: proto.IxPlan, Plan: "1. Edit\n2. Verify",
+			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC(),
+		}
+		done := e.raise(ix)
+		e.noticeWith("lead1", "interaction_id=ix_plan_bypass")
+
+		res, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{
+			"machine": "mac", "session_id": "worker-1",
+			"interaction_id": "ix_plan_bypass", "allow": true, "reason": "方案完整，放行执行",
+		})
+		if err != nil {
+			t.Fatalf("interaction_answer failed: %v", err)
+		}
+		if strings.Contains(res, "Writes may still require separate permission.") {
+			t.Fatalf("bypass plan approval still warned about write permissions: %s", res)
+		}
+		if ans := answerOf(t, done); ans.Approve == nil || !*ans.Approve || ans.Mode != proto.ModeBypass {
+			t.Fatalf("plan resolution = %+v, want Approve=true Mode=%q", ans, proto.ModeBypass)
+		}
+	})
+
+	t.Run("explicit_PlanThen_wins", func(t *testing.T) {
+		e := newRouteEnv(t, nil, true)
+		updateWorkerMode(e, proto.ModeBypass)
+		updateWorkerMode(e, proto.ModePlan)
+
+		ix := proto.Interaction{
+			ID: "ix_plan_edits", MachineID: "mac", SessionID: "worker-1",
+			Kind: proto.IxPlan, Plan: "1. Edit", PlanThen: "acceptEdits",
+			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC(),
+		}
+		done := e.raise(ix)
+		e.noticeWith("lead1", "interaction_id=ix_plan_edits")
+
+		if _, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{
+			"machine": "mac", "session_id": "worker-1",
+			"interaction_id": "ix_plan_edits", "allow": true, "reason": "按计划编辑",
+		}); err != nil {
+			t.Fatalf("interaction_answer failed: %v", err)
+		}
+		if ans := answerOf(t, done); ans.Mode != "acceptEdits" {
+			t.Fatalf("plan resolution Mode = %q, want acceptEdits", ans.Mode)
+		}
+	})
+
+	t.Run("worker_in_default_keeps_default", func(t *testing.T) {
+		e := newRouteEnv(t, nil, true)
+		updateWorkerMode(e, proto.ModeDefault)
+		updateWorkerMode(e, proto.ModePlan)
+
+		ix := proto.Interaction{
+			ID: "ix_plan_default", MachineID: "mac", SessionID: "worker-1",
+			Kind: proto.IxPlan, Plan: "1. Edit",
+			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC(),
+		}
+		done := e.raise(ix)
+		e.noticeWith("lead1", "interaction_id=ix_plan_default")
+
+		if _, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{
+			"machine": "mac", "session_id": "worker-1",
+			"interaction_id": "ix_plan_default", "allow": true, "reason": "按默认权限确认",
+		}); err != nil {
+			t.Fatalf("interaction_answer failed: %v", err)
+		}
+		if ans := answerOf(t, done); ans.Mode != proto.ModeDefault {
+			t.Fatalf("plan resolution Mode = %q, want %q", ans.Mode, proto.ModeDefault)
+		}
+	})
+}

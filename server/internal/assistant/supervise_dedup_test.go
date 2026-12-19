@@ -372,3 +372,20 @@ func TestSupervisionJobReplayAfterDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestSupervisionAskRemindKeysAreNotDeduplicatedWithinWindow(t *testing.T) {
+	s, _ := newQuietServiceOn(t, &memStore{})
+	ctx := t.Context()
+	base := time.Now()
+	entries := []prompts.SuperviseEntry{{ID: "todo_1", Kind: sigAsk}}
+
+	for i, key := range []string{"ix_1@0", "ix_1@remind", "ix_1@remind2", "ix_1@remind3"} {
+		g := superviseSignal{Todo: "todo_1", Kind: sigAsk, To: "conv1", Machine: "m1", Session: "s1", Key: key}
+		out, kept, _, err := s.reserveSupervision(ctx, entries, []superviseSignal{g}, base.Add(time.Duration(i)*time.Minute))
+		failSupervisionIf(t, err != nil || len(out) != 1 || len(kept) != 1, "step %s dropped: out=%v kept=%v err=%v", key, out, kept, err)
+	}
+
+	dup := superviseSignal{Todo: "todo_1", Kind: sigAsk, To: "conv1", Machine: "m1", Session: "s1", Key: "ix_1@remind3"}
+	out, kept, _, err := s.reserveSupervision(ctx, entries, []superviseSignal{dup}, base.Add(5*time.Minute))
+	failSupervisionIf(t, err != nil || len(out) != 0 || len(kept) != 0, "duplicate remind3 should still dedup: out=%v kept=%v err=%v", out, kept, err)
+}

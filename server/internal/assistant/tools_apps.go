@@ -391,7 +391,11 @@ func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.
 		}
 		return "", err
 	}
-	return cardreceipt.ApprovalResult(ix.Kind == proto.IxPlan, *allow, attributionSent, todo), nil
+	planMode := proto.ModeDefault
+	if ix.Kind == proto.IxPlan {
+		planMode = s.planApprovalMode(ix)
+	}
+	return cardreceipt.ApprovalResultForMode(ix.Kind == proto.IxPlan, *allow, attributionSent, planMode, todo), nil
 }
 
 // answerScreenCard is interaction_answer on terminal dialog ix (a screen card): only the conversation supervising its
