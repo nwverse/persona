@@ -639,7 +639,8 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 				if isGuest {
 					mcpSID = n.guestMCPSessionID(auth.sessionID)
 				}
-				params := req.MCPCallParams(mcpSID, false, isGuest, req.OpID)
+				params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
+					"assistant": false, "guest": isGuest}
 				n.putMCPCallerCwd(c, params, auth.sessionID)
 				n.putSourcePermission(c, params, auth.sessionID, req.Name, req.Args)
 				if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
@@ -704,7 +705,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			if isGuest {
 				mcpSID = n.guestMCPSessionID(session)
 			}
-			params := req.MCPCallParams(mcpSID, assistant, isGuest, req.OpID)
+			params := assistantwire.LocalToolCallParams(req.Name, req.Args, mcpSID, assistant, isGuest, !assistant && !isGuest)
 			if assistantwire.IsResourceLaneTool(req.Name) {
 				params["verified_lane_caller"] = true
 			}

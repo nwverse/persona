@@ -154,7 +154,7 @@ func (s *Service) probeUnlistedSession(ctx context.Context, machine, id string, 
 				return sessionPresenceUnknown
 			}
 			if *answer.Exists {
-				return sessionPresenceUnknown
+				return sessionPresencePresent
 			}
 			return sessionPresenceMissing
 		}
@@ -193,7 +193,7 @@ func (s *Service) probeUnlistedSession(ctx context.Context, machine, id string, 
 	}
 	for _, row := range sessions {
 		if sessionNamesID(row, id) || (matchPrefix && strings.HasPrefix(row.SessionID, id)) {
-			return sessionPresenceUnknown
+			return sessionPresencePresent
 		}
 	}
 	return sessionPresenceMissing

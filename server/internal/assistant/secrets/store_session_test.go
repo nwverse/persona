@@ -27,8 +27,12 @@ func (h *storeLookupHost) Sessions(ctx context.Context, machine string) ([]proto
 	return h.lookup.Sessions(ctx, machine)
 }
 
-func (h *storeLookupHost) Call(ctx context.Context, machine, method string, params, out any) error {
-	return h.lookup.Call(ctx, machine, method, params, out)
+func (h *storeLookupHost) ProbeSession(ctx context.Context, machine, session string) (bool, bool) {
+	return h.lookup.ProbeSession(ctx, machine, session)
+}
+
+func (h *storeLookupHost) CheckSessionLedger(ctx context.Context, machine, session string) (proto.Session, bool, error) {
+	return h.lookup.CheckSessionLedger(ctx, machine, session)
 }
 
 func storePrepareArgs(t *testing.T) json.RawMessage {
@@ -54,18 +58,18 @@ func newStoreLookupHost(t *testing.T) (*storeLookupHost, *storageFake) {
 func TestStoreRejectsUnknownAndUncertainSessionsBeforeProvider(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
-		existsErr   error
+		probeAbsent bool
 		sessionsErr error
 		wantKind    string
 		wantText    string
 	}{
-		{name: "unknown", wantText: "known local Agent session"},
-		{name: "probe timeout", existsErr: errors.New("timeout"), wantKind: proto.ToolErrorUnavailable, wantText: "retry in a moment"},
-		{name: "index gap", sessionsErr: errors.New("index unavailable"), wantKind: proto.ToolErrorUnavailable, wantText: "retry in a moment"},
+		{name: "unknown", probeAbsent: true, wantText: "known local Agent session"},
+		{name: "probe timeout", wantKind: proto.ToolErrorUnavailable, wantText: "retry in a moment"},
+		{name: "index gap", probeAbsent: true, sessionsErr: errors.New("index unavailable"), wantKind: proto.ToolErrorUnavailable, wantText: "retry in a moment"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, provider := newStoreLookupHost(t)
-			h.lookup.existsErr = tc.existsErr
+			h.lookup.probeAbsent = tc.probeAbsent
 			h.lookup.sessionsErr = tc.sessionsErr
 			res := New(h, &Approvals{}).Store(t.Context(), "mac", "caller", storePrepareArgs(t), false)
 			if !res.IsError || res.ErrorKind != tc.wantKind {
@@ -85,8 +89,7 @@ func TestStoreRejectsUnknownAndUncertainSessionsBeforeProvider(t *testing.T) {
 
 func TestStoreAcceptsNodeAttestedFilteredSession(t *testing.T) {
 	h, provider := newStoreLookupHost(t)
-	h.lookup.existsErr = errors.New("stale inventory")
-	h.lookup.sessionsErr = errors.New("list unavailable")
+	h.lookup.ledgerOK = true
 	ctx := assistantwire.WithVerifiedSecretStoreCaller(t.Context(), "managed-launcher-session")
 	res := New(h, &Approvals{}).Store(ctx, "mac", "managed-launcher-session", storePrepareArgs(t), false)
 	if !res.IsError || strings.Contains(res.Content[0].Text, "known local Agent session") {

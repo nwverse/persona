@@ -1,6 +1,9 @@
 package assistantwire
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+)
 
 // A node attests a non-assistant secret_store caller only after binding its peer
 // process to a local Agent session. The hub keeps this attestation in the call
@@ -25,4 +28,21 @@ func WithVerifiedSecretStoreCaller(ctx context.Context, session string) context.
 func VerifiedSecretStoreCaller(ctx context.Context, session string) bool {
 	v, ok := ctx.Value(verifiedSecretStoreCallerKey{}).(verifiedSecretStoreCaller)
 	return ok && v.session != "" && v.session == session
+}
+
+// MarkVerifiedSecretStoreCaller adds the node attestation only at a local
+// verification point. verified must come from binding the peer process to the
+// session, never from a request field.
+func MarkVerifiedSecretStoreCaller(params map[string]any, name string, verified bool) {
+	if verified && name == "secret_store" {
+		params["verified_secret_store_caller"] = true
+	}
+}
+
+// LocalToolCallParams preserves the CLI caller's original MCP envelope and
+// attests only a secret_store call whose local session binding succeeded.
+func LocalToolCallParams(name string, args json.RawMessage, session string, assistant, guest, verified bool) map[string]any {
+	params := map[string]any{"name": name, "args": args, "session_id": session, "assistant": assistant, "guest": guest}
+	MarkVerifiedSecretStoreCaller(params, name, verified)
+	return params
 }

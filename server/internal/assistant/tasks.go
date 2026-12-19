@@ -1311,9 +1311,6 @@ func (s *Service) taskMetaNow() time.Time {
 }
 
 func taskDirCacheKey(machine, dir string) string { return planproposal.TaskDirCacheKey(machine, dir) }
-func cacheableWorktreeStatus(st proto.WorktreeStatus) bool {
-	return planproposal.CacheableWorktreeStatus(st)
-}
 
 // taskWorktreeStatus queries structural repository identity (Path, Worktree, Root) for dir on machine with short-TTL
 // caching and in-flight singleflight deduplication. Mutable worktree fields (dirty, unmerged, branch) are never cached.
@@ -1325,7 +1322,7 @@ func (s *Service) taskWorktreeStatus(ctx context.Context, machine, dir string, t
 		key,
 		key,
 		timeout,
-		cacheableWorktreeStatus,
+		planproposal.CacheableWorktreeStatus,
 		func(st proto.WorktreeStatus) []string {
 			if st.Path != "" && proto.NodeAbs(st.Path) {
 				return []string{taskDirCacheKey(machine, st.Path)}

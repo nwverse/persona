@@ -12,12 +12,10 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // secretStoreErrMessage maps structured, non-secret SecretError codes from StoreSecret to clear actionable messages
@@ -104,24 +102,16 @@ func decodeStore(raw []byte, v any) error {
 	return nil
 }
 
-// secretStoreSessionProbeBudget bounds the live node check after a hub cache
-// miss. A timeout is uncertainty, never proof that the caller is unknown.
+// secretStoreSessionProbeBudget bounds live presence and inventory reads after
+// a hub cache miss. A timeout is uncertainty, never proof of absence.
 const secretStoreSessionProbeBudget = 8 * time.Second
-
-type sessionProbeResult uint8
-
-const (
-	sessionProbeAbsent sessionProbeResult = iota
-	sessionProbePresent
-	sessionProbeUncertain
-)
 
 func localCallerRow(machine, session string) proto.Session {
 	return proto.Session{MachineID: machine, SessionID: session}
 }
 
-// matchSessionID accepts the row's primary id, any machine-known alias, or one
-// unambiguous id prefix. Ambiguous prefixes fail closed instead of choosing a
+// matchSessionID accepts only the row's primary id or a machine-known alias.
+// Prefixes and ambiguous duplicate names fail closed instead of selecting a
 // conversation to authorize.
 func matchSessionID(list []proto.Session, id string) (proto.Session, bool) {
 	if id == "" {
@@ -135,9 +125,7 @@ func matchSessionID(list []proto.Session, id string) (proto.Session, bool) {
 		if row.Archived || row.IsDeleted() {
 			continue
 		}
-		names := proto.SessionNamesID(row, id)
-		prefix := len(id) >= 8 && strings.HasPrefix(row.SessionID, id)
-		if names || prefix {
+		if proto.SessionNamesID(row, id) {
 			match = row
 			matches++
 		}
@@ -145,97 +133,66 @@ func matchSessionID(list []proto.Session, id string) (proto.Session, bool) {
 	return match, matches == 1
 }
 
-func unknownSessionProbeMethod(err error) bool {
-	var re *rpc.Error
-	if errors.As(err, &re) && (re.Code == "unknown_method" || re.Code == "method_not_found") {
-		return true
+// ledgerPass applies the same deletion/archive ledger as listedSession. An
+// unreadable ledger is unavailable, not a reason to accept or reject the caller.
+func (c *Component) ledgerPass(ctx context.Context, machine, session string) (proto.Session, bool, bool) {
+	row, ok, err := c.host.CheckSessionLedger(ctx, machine, session)
+	if err != nil {
+		return proto.Session{}, false, true
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unknown method") || strings.Contains(msg, "method_not_found")
-}
-
-// probeNodeSession asks the node's fresh inventory without rebuilding that
-// inventory. An older node without sessions.exists gets the existing full list
-// method. Transport errors and stale inventories remain uncertain.
-func (c *Component) probeNodeSession(ctx context.Context, machine, session string) (proto.Session, sessionProbeResult) {
-	probeCtx, cancel := context.WithTimeout(ctx, secretStoreSessionProbeBudget)
-	defer cancel()
-	var answer struct {
-		Exists *bool `json:"exists"`
+	if !ok {
+		return proto.Session{}, false, false
 	}
-	err := c.host.Call(probeCtx, machine, devicewire.MethodSessionsExists, map[string]any{"session_id": session}, &answer)
-	if err == nil && probeCtx.Err() == nil && answer.Exists != nil {
-		if *answer.Exists {
-			return localCallerRow(machine, session), sessionProbePresent
-		}
-		return proto.Session{}, sessionProbeAbsent
-	}
-	if err == nil || !unknownSessionProbeMethod(err) {
-		return proto.Session{}, sessionProbeUncertain
-	}
-	var list struct {
-		Sessions []proto.Session `json:"sessions"`
-	}
-	if err := c.host.Call(probeCtx, machine, devicewire.MethodSessionsList, map[string]any{}, &list); err != nil || probeCtx.Err() != nil {
-		return proto.Session{}, sessionProbeUncertain
-	}
-	if row, ok := matchSessionID(list.Sessions, session); ok {
-		return row, sessionProbePresent
-	}
-	return proto.Session{}, sessionProbeAbsent
+	return row, true, false
 }
 
 // resolveUnlistedSession resolves a caller absent from the hub's exact-id
 // cache. A node attestation covers a locally verified process whose session is
-// hidden by the display filter or has not reached the hub yet. Otherwise a
-// live node hit, an alias/prefix row, or a logical-index row proves presence.
-// A failed index/list read or probe is uncertain: the caller is still refused,
-// but with a retryable unavailable result rather than a false "unknown session".
-func (c *Component) resolveUnlistedSession(ctx context.Context, machine, session string, attested bool) (proto.Session, sessionProbeResult) {
+// hidden by the display filter or has not reached the hub yet. Otherwise the
+// root's three-state probe distinguishes a live hit from authoritative absence
+// and uncertainty. Every positive path still passes the deletion ledger.
+func (c *Component) resolveUnlistedSession(ctx context.Context, machine, session string, attested bool) (proto.Session, bool, bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, secretStoreSessionProbeBudget)
+	defer cancel()
 	if attested {
-		return localCallerRow(machine, session), sessionProbePresent
+		return c.ledgerPass(probeCtx, machine, session)
 	}
-	row, probe := c.probeNodeSession(ctx, machine, session)
-	if probe == sessionProbePresent {
-		return row, sessionProbePresent
+	present, absent := c.host.ProbeSession(probeCtx, machine, session)
+	if present {
+		return c.ledgerPass(probeCtx, machine, session)
 	}
-	list, err := c.host.Sessions(ctx, machine)
+	list, err := c.host.Sessions(probeCtx, machine)
 	if err != nil {
-		return proto.Session{}, sessionProbeUncertain
+		return proto.Session{}, false, true
 	}
-	if row, ok := matchSessionID(list, session); ok {
-		return row, sessionProbePresent
+	if _, ok := matchSessionID(list, session); ok {
+		return c.ledgerPass(probeCtx, machine, session)
 	}
-	if probe == sessionProbeUncertain {
-		return proto.Session{}, sessionProbeUncertain
+	if !absent {
+		return proto.Session{}, false, true
 	}
-	return proto.Session{}, sessionProbeAbsent
+	return proto.Session{}, false, false
 }
 
 // resolveCallerSession applies the cached, assistant, node-attested and live
 // fallbacks. uncertain is true only when presence could not be established; a
 // false known result with uncertain false is an authoritative absence.
 func (c *Component) resolveCallerSession(ctx context.Context, machine, session string, asAssistant bool) (row proto.Session, known, uncertain bool) {
+	if session == "" {
+		return proto.Session{}, false, false
+	}
 	row, known = c.host.ListedSession(machine, session)
 	if known {
 		return row, true, false
 	}
-	if asAssistant && session != "" && c.host.AssistantCaller(ctx, machine, session) {
+	if asAssistant && c.host.AssistantCaller(ctx, machine, session) {
 		if r, ok := c.host.Session(ctx, machine, session); ok {
 			row = r
 		}
 		return row, true, false
 	}
 	attested := assistantwire.VerifiedSecretStoreCaller(ctx, session)
-	row, probe := c.resolveUnlistedSession(ctx, machine, session, attested)
-	switch probe {
-	case sessionProbePresent:
-		return row, true, false
-	case sessionProbeUncertain:
-		return proto.Session{}, false, true
-	default:
-		return proto.Session{}, false, false
-	}
+	return c.resolveUnlistedSession(ctx, machine, session, attested)
 }
 
 // Store is the secret_store tool, which machine's session (an Agent's, or the assistant's own conversation when

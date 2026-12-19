@@ -85,6 +85,14 @@ func (h secretsHost) ListedSession(machine, sid string) (proto.Session, bool) {
 	return h.s.listedSession(machine, sid)
 }
 
+func (h secretsHost) ProbeSession(ctx context.Context, machine, sid string) (bool, bool) {
+	p := h.s.probeUnlistedSession(ctx, machine, sid, false)
+	return p.listed, p.absent
+}
+func (h secretsHost) CheckSessionLedger(ctx context.Context, machine, sid string) (proto.Session, bool, error) {
+	return h.s.listedRowLedger(ctx, machine, proto.Session{MachineID: machine, SessionID: sid}, h.s.archiveMark())
+}
+
 func (h secretsHost) AssistantCaller(ctx context.Context, machine, session string) bool {
 	return h.s.assistantCaller(ctx, machine, session)
 }

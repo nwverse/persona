@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
-	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -228,7 +227,8 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 			mcpSID = n.guestMCPSessionID(p.SessionID)
 		}
 	}
-	params := (nodeclient.Request{Name: p.Name, Args: p.Args}).MCPCallParams(mcpSID, assistant, isGuest, p.OpID)
+	params := map[string]any{"name": p.Name, "args": p.Args, "session_id": mcpSID, "assistant": assistant, "guest": isGuest,
+		"op_id": p.OpID}
 	if assistantwire.IsResourceLaneTool(p.Name) {
 		params["verified_lane_caller"] = true
 	}

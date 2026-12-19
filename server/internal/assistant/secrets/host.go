@@ -49,6 +49,13 @@ type Host interface {
 
 	// ListedSession is the session as the machines' lists have it; false when no list has it.
 	ListedSession(machine, sid string) (proto.Session, bool)
+	// ProbeSession asks the root's three-state live presence probe. Exactly one
+	// of present/absent is true for a confirmed result; both false is uncertain.
+	ProbeSession(ctx context.Context, machine, sid string) (present, absent bool)
+	// CheckSessionLedger applies the deletion/archive ledger to a presence hit.
+	// ok false with nil error means the ledger hides the session; an error means
+	// the ledger could not be read and the caller must fail closed as unavailable.
+	CheckSessionLedger(ctx context.Context, machine, sid string) (row proto.Session, ok bool, err error)
 	// AssistantCaller is whether session on machine is a conversation of the assistant's own that the hub verified.
 	AssistantCaller(ctx context.Context, machine, session string) bool
 	// IsGuestSession is whether session on machine is a guest's.

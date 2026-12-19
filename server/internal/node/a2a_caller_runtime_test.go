@@ -542,8 +542,8 @@ func TestServeSockAgyAndCodexOnePasswordAndSecretStore(t *testing.T) {
 		t.Fatalf("hub saw %d calls, want 9: %+v", len(seen), seen)
 	}
 	for i, call := range seen {
-		if call["session_id"] != sessA || call["assistant"] != false {
-			t.Fatalf("hub call %d = %+v, want session_id=%s assistant=false", i, call, sessA)
+		if call["session_id"] != sessA || call["assistant"] != false || (call["name"] == "secret_store") != (call["verified_secret_store_caller"] == true) {
+			t.Fatalf("hub call %d = %+v, want session_id=%s assistant=false and scoped secret_store attestation", i, call, sessA)
 		}
 	}
 }
