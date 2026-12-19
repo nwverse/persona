@@ -172,7 +172,8 @@ func TestRapidArchivePartition(t *testing.T) {
 			}
 			hidden := func(row proto.Session) bool { return hiddenSet[row.SessionID] }
 			sources = append(sources, ArchiveSource{
-				MachineID: mid, Owner: owner, Archived: archived, Kept: kept, Hidden: hidden,
+				MachineID: mid, Owner: owner,
+				Rows: func() ([]proto.Session, []proto.Session, func(proto.Session) bool) { return archived, kept, hidden },
 			})
 		}
 		var allowedMachines []string
