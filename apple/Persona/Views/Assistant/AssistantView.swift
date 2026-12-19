@@ -2866,14 +2866,12 @@ struct StarterModesMenu: View, Equatable {
                 }
             }
             if !starter.unavailable.isEmpty {
-                // What cannot run here, gray with the hub's reason, as the running chat's model sheet lists them.
+                // What cannot run here, with the hub's reason, as the running chat's model sheet lists them: a menu draws a
+                // row that is not a control gray and unselectable.
                 Section(String(localized: "Unavailable here")) {
                     ForEach(starter.unavailable) { item in
-                        Button {} label: {
-                            Label { Text(item.title); Text(item.reason) } icon: { ThemedIcon(Theme.Icon.locked) }
-                        }
-                        .disabled(true)
-                        .accessibilityIdentifier("starterModel.unavailable.\(item.name)")
+                        Label { Text(item.title); Text(item.reason) } icon: { ThemedIcon(Theme.Icon.locked) }
+                            .accessibilityIdentifier("starterModel.unavailable.\(item.name)")
                     }
                 }
             }
