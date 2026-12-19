@@ -23,13 +23,9 @@ import (
 	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
-// How long a launcher list read from the login shell is answered (#19132). Reading it starts a login shell, which
-// sources the user's rc files (~0.1-0.5 s of CPU), and the list changes only when the user edits their shell setup, so
-// it is kept launcherListTTL. The startup files the shell reads itself (launcherRCFiles) are looked at every
-// launcherRCCheck at most, and an edit to one of them reads the list again at once; an edit anywhere else (a file they
-// source, a program newly on PATH) shows within launcherListTTL, or at once when the app asks for a fresh list
-// (launchers.list refresh) or the node's extra PATH changes (invalidateLauncherCache). After a failed read the last
-// list is answered launcherRetry before the next try.
+// How long a launcher list read from the login shell is fresh (#19132): a read sources the user's rc files, seconds on some
+// machines (PERSONA_LAUNCHER_SCAN=1 lets an rc file skip what launchers do not need). An edited startup file (launcherRCFiles,
+// checked every launcherRCCheck), a refresh or invalidateLauncherCache reads it again; a failure keeps it launcherRetry.
 const (
 	launcherListTTL = 10 * time.Minute
 	launcherRCCheck = time.Minute
@@ -286,7 +282,7 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 }
 
 var scanLaunchersFunc = func(ctx context.Context) ([]byte, error) {
-	return scanLaunchers(ctx)
+	return scanLaunchers(ctx, "PERSONA_LAUNCHER_SCAN=1")
 }
 
 func scanLaunchers(ctx context.Context, env ...string) ([]byte, error) {

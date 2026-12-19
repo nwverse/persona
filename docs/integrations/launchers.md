@@ -220,7 +220,9 @@ The terminal's shell can also stop before the start types anything, on a questio
 ## Detecting launchers in ~/.zshrc (`launcherScript` in `node/launchers.go`)
 
 node gathers two things in one login-shell invocation (`zsh -ic`, loading `~/.zshrc` first), cached for 10 minutes (#19132): starting a login shell
-costs 0.1–0.5 s of CPU, and it ran every minute. When the list changes:
+costs from 0.1 s to several seconds, depending on what the rc files load. An ordinary `launchers.list` never waits for an expired list: it answers
+the last one at once and one background read replaces it (#35339). Only a `refresh`, a node with no list yet, or a list made invalid (the extra PATH
+changed) waits for the shell. When the list changes:
 
 - **An edit to a startup file the shell reads itself** (`~/.zshrc`, `~/.zprofile`, `~/.zshenv`, `~/.zlogin` in `$ZDOTDIR` or home, `~/.bashrc`,
   `~/.bash_profile`, `~/.bash_login`, `~/.profile`; size and time, through links): the node looks at them at most once a minute and reads the shell again
@@ -229,6 +231,10 @@ costs 0.1–0.5 s of CPU, and it ran every minute. When the list changes:
   asks for a fresh list (`GET /api/v1/machines/{mid}/launchers?refresh=1`, the picker's Retry: `launchers.list` with `refresh`), and whenever the
   node's extra PATH changes. The Retry reads the hub's current device list before choosing where to scan.
 - **A failed read** (the shell hung or exited early) keeps the last list and tries again after a minute.
+
+The scan's shell runs with `PERSONA_LAUNCHER_SCAN=1`, so a slow rc file can skip setup that launchers do not need (a version manager, completion,
+a prompt theme), for example `[[ -n $PERSONA_LAUNCHER_SCAN ]] || source ~/.slow-setup.zsh`. Keep launcher functions, aliases and the PATH entries of
+wrapper scripts and `claude` outside such a guard: whatever the scan's shell skips is missing from the list. Persona never edits rc files to add it.
 
 The script frames what it prints with begin/end markers, and node reads only between them: what rc files print while the shell starts (Ubuntu's `/etc/bash.bashrc` sudo hint) or an exit trap prints afterwards is never a launcher (#6310).
 

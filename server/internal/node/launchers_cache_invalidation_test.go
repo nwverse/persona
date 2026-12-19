@@ -2,10 +2,13 @@ package node
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -225,5 +228,59 @@ func TestSetExtraPathInvalidationDuringInFlightScanForcesRescanForConcurrentRefr
 		!slices.ContainsFunc(cachedList, func(l proto.Launcher) bool { return l.Name == "fresh-post-extra-path" }) {
 		t.Fatalf("final cache = list:%v at:%v gen:%d (base %d); want fresh-post-extra-path with gen %d",
 			cachedList, cachedAt, cachedGen, baseGen, baseGen+1)
+	}
+}
+
+// An ordinary launchers.list answers an expired list at once while one background scan reads it again: a slow login
+// shell must not hold it up to the hub's timeout. A refresh and an invalidated list still wait for the scan.
+func TestLaunchersListAnswersAnExpiredListWhileItIsReadAgain(t *testing.T) {
+	saveAndRestoreNodeLauncherState(t)
+	n, _ := testNode(t)
+	launcherCache.Lock()
+	launcherCache.at, launcherCache.failed = time.Now().Add(-launcherListTTL-time.Minute), false
+	launcherCache.list = []proto.Launcher{{Name: "old"}}
+	launcherCache.Unlock()
+	var scans atomic.Int32
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	scanLaunchersFunc = func(context.Context) ([]byte, error) {
+		name := fmt.Sprint("read-", scans.Add(1))
+		<-gate
+		return fakeLauncherScanOutput(name), nil
+	}
+	list := func(want string, params map[string]any) {
+		t.Helper()
+		done := make(chan string, 1)
+		go func() {
+			raw, _ := json.Marshal(params)
+			res, err := n.handle(context.Background(), "launchers.list", raw)
+			b, _ := json.Marshal(res)
+			done <- fmt.Sprint(string(b), err)
+		}()
+		select {
+		case got := <-done:
+			if !strings.Contains(got, `"name":"`+want+`"`) {
+				t.Fatalf("launchers.list %v = %s, want %s", params, got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("launchers.list %v waited for the login shell, want %s", params, want)
+		}
+	}
+	list("old", nil)
+	list("old", nil)
+	waitFor(t, "the background scan", func() bool { return scans.Load() == 1 })
+	release()
+	waitFor(t, "the background scan to finish", func() bool {
+		launcherCache.Lock()
+		defer launcherCache.Unlock()
+		return !launcherCache.fetching
+	})
+	list("read-1", nil)
+	list("read-2", map[string]any{"refresh": true})
+	invalidateLauncherCache()
+	list("read-3", nil)
+	if got := scans.Load(); got != 3 {
+		t.Fatalf("%d scans, want 3: one shared background read, one refresh, one after invalidation", got)
 	}
 }
