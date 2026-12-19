@@ -698,12 +698,14 @@ class SpatialAppController(
         runtime.appContext = app
         val savedLang = SpatialLocale.loadSavedSelection(app)
         val savedAppearance = SpatialAppearance.fromPrefKey(SpatialLocale.loadAppearanceKey(app))
+        val savedTypographyScale = SpatialTypographyScale.fromPrefKey(SpatialLocale.loadTypographyScaleKey(app))
         val savedCollapsed = SpatialLocale.loadSidebarCollapsed(app)
         val savedWorkspace = SpatialWorkspacePrefs.load(app)
         _state.update {
             it.copy(
                 selectedLanguageTag = savedLang,
                 spatialAppearance = savedAppearance,
+                spatialTypographyScale = savedTypographyScale,
                 sidebarCollapsed = savedCollapsed,
                 savedWorkspace = savedWorkspace,
             )
@@ -1198,6 +1200,36 @@ class SpatialAppController(
         expectedHubGen = expectedHubGen,
     )
 
+    fun saveCustomDeskPreset(
+        context: Context?,
+        name: String,
+        expectedHubGen: Long? = null,
+    ): SpatialCustomDeskPreset? = workspaceCoordinator.saveCustomDeskPreset(
+        context = context,
+        rawName = name,
+        expectedHubGen = expectedHubGen,
+    )
+
+    fun applyCustomDeskPreset(
+        context: Context?,
+        presetId: String,
+        expectedHubGen: Long? = null,
+    ): Boolean = workspaceCoordinator.applyCustomDeskPreset(
+        context = context,
+        presetId = presetId,
+        expectedHubGen = expectedHubGen,
+    )
+
+    fun deleteCustomDeskPreset(
+        context: Context?,
+        presetId: String,
+        expectedHubGen: Long? = null,
+    ): Boolean = workspaceCoordinator.deleteCustomDeskPreset(
+        context = context,
+        presetId = presetId,
+        expectedHubGen = expectedHubGen,
+    )
+
     fun handleBackNavigation(): Boolean {
         val current = _state.value
         if (current.quickSwitcherOpen) {
@@ -1587,6 +1619,14 @@ class SpatialAppController(
     fun setSpatialAppearance(context: Context, appearance: SpatialAppearance) {
         SpatialLocale.saveAppearanceKey(context.applicationContext, appearance.prefKey)
         _state.update { it.copy(spatialAppearance = appearance) }
+    }
+
+    fun setSpatialTypographyScale(context: Context?, scale: SpatialTypographyScale) {
+        val app = (context ?: runtime.appContext)?.applicationContext
+        if (app != null) {
+            SpatialLocale.saveTypographyScaleKey(app, scale.prefKey)
+        }
+        _state.update { it.copy(spatialTypographyScale = scale) }
     }
 
     // ---- Voice Dictation & 3D Voice Orb ----

@@ -160,11 +160,17 @@ private fun ScopedSpatialTheme(
     content: @Composable () -> Unit,
 ) {
     val initial = remember(controller) {
-        controller.state.value.let { it.spatialAppearance to it.selectedLanguageTag }
+        controller.state.value.let { Triple(it.spatialAppearance, it.selectedLanguageTag, it.spatialTypographyScale) }
     }
     val prefsFlow = remember(controller) {
-        controller.state.map { it.spatialAppearance to it.selectedLanguageTag }.distinctUntilChanged()
+        controller.state.map { Triple(it.spatialAppearance, it.selectedLanguageTag, it.spatialTypographyScale) }
+            .distinctUntilChanged()
     }
     val prefs by prefsFlow.collectAsState(initial = initial)
-    SpatialWindowTheme(appearance = prefs.first, languageTag = prefs.second, content = content)
+    SpatialWindowTheme(
+        appearance = prefs.first,
+        languageTag = prefs.second,
+        typographyScale = prefs.third,
+        content = content,
+    )
 }

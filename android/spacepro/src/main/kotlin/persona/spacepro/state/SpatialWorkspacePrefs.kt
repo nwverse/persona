@@ -9,10 +9,13 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.SessionKey
+import java.util.UUID
 
 /**
  * Persisted spatial desk layout for a PICO Space Pro hub: remembers companion windows (detached Agents,
@@ -57,20 +60,133 @@ data class SpatialWorkspaceSnapshot(
     }
 }
 
+/** User-named per-server spatial desk layout saved for instant multi-window recall. */
+data class SpatialCustomDeskPreset(
+    val id: String,
+    val name: String,
+    val snapshot: SpatialWorkspaceSnapshot,
+    val updatedAtMs: Long = 0L,
+) {
+    companion object {
+        const val MAX_NAME_LENGTH: Int = 36
+    }
+}
+
 /** Pure Kotlin per-hub JSON codec + SharedPreferences wrapper resilient to corrupted/partial stored data. */
 object SpatialWorkspacePrefs {
     private const val PREFS_NAME = "persona_spacepro_workspace"
     private const val KEY_SNAPSHOT_LEGACY = "spatial_workspace_snapshot_v1"
     private const val KEY_SNAPSHOT_HUB_PREFIX = "spatial_workspace_snapshot_v2_"
+    private const val KEY_CUSTOM_PRESETS_LEGACY = "spatial_custom_desk_presets_v1_legacy"
+    private const val KEY_CUSTOM_PRESETS_HUB_PREFIX = "spatial_custom_desk_presets_v1_"
+    const val MAX_CUSTOM_PRESETS: Int = 6
+    private val whitespaceRuns = Regex("\\s+")
 
     /** Derives a safe per-hub SharedPreferences key; null/blank hubId uses the legacy key. */
-    fun storageKeyForHub(hubId: String?): String {
-        val clean = hubId?.trim()?.takeIf(String::isNotEmpty) ?: return KEY_SNAPSHOT_LEGACY
+    fun storageKeyForHub(hubId: String?): String =
+        scopedKey(hubId, KEY_SNAPSHOT_LEGACY, KEY_SNAPSHOT_HUB_PREFIX)
+
+    /** Derives a safe per-hub SharedPreferences key for user-named custom desk presets. */
+    fun customPresetsStorageKeyForHub(hubId: String?): String =
+        scopedKey(hubId, KEY_CUSTOM_PRESETS_LEGACY, KEY_CUSTOM_PRESETS_HUB_PREFIX)
+
+    private fun scopedKey(hubId: String?, legacyKey: String, prefix: String): String {
+        val clean = hubId?.trim()?.takeIf(String::isNotEmpty) ?: return legacyKey
         val safe = clean.replace(Regex("[^A-Za-z0-9._-]"), "_").take(96)
-        return if (safe.isEmpty()) KEY_SNAPSHOT_LEGACY else "$KEY_SNAPSHOT_HUB_PREFIX$safe"
+        return if (safe.isEmpty()) legacyKey else "$prefix$safe"
     }
 
-    fun encode(snapshot: SpatialWorkspaceSnapshot): String = buildJsonObject {
+    /** Trims, collapses whitespace runs/newlines, and bounds a custom preset name to [SpatialCustomDeskPreset.MAX_NAME_LENGTH]. */
+    fun normalizePresetName(raw: String): String =
+        raw.trim().replace(whitespaceRuns, " ").take(SpatialCustomDeskPreset.MAX_NAME_LENGTH).trim()
+
+    fun encode(snapshot: SpatialWorkspaceSnapshot): String = encodeSnapshotObject(snapshot).toString()
+
+    fun decode(raw: String?): SpatialWorkspaceSnapshot? {
+        val text = raw?.trim()?.takeIf(String::isNotEmpty) ?: return null
+        val obj = runCatching { JsonCodec.parseToJsonElement(text).jsonObject }.getOrNull() ?: return null
+        return decodeSnapshotObject(obj)
+    }
+
+    fun encodeCustomPresets(presets: List<SpatialCustomDeskPreset>): String = buildJsonArray {
+        val seenIds = HashSet<String>(presets.size)
+        for (preset in presets) {
+            if (seenIds.size >= MAX_CUSTOM_PRESETS) break
+            val cleanId = preset.id.trim().take(64)
+            val cleanName = normalizePresetName(preset.name)
+            if (cleanId.isEmpty() || cleanName.isEmpty() || !preset.snapshot.hasAnyPreference) continue
+            if (!seenIds.add(cleanId)) continue
+            add(
+                buildJsonObject {
+                    put("id", cleanId)
+                    put("name", cleanName)
+                    put("updated_at_ms", preset.updatedAtMs.coerceAtLeast(0L))
+                    put("snapshot", encodeSnapshotObject(preset.snapshot))
+                },
+            )
+        }
+    }.toString()
+
+    fun decodeCustomPresets(raw: String?): List<SpatialCustomDeskPreset> {
+        val text = raw?.trim()?.takeIf(String::isNotEmpty) ?: return emptyList()
+        val arr = runCatching { JsonCodec.parseToJsonElement(text).jsonArray }.getOrNull() ?: return emptyList()
+        val seenIds = HashSet<String>()
+        val result = ArrayList<SpatialCustomDeskPreset>(minOf(arr.size, MAX_CUSTOM_PRESETS))
+        for (elem in arr) {
+            if (result.size >= MAX_CUSTOM_PRESETS) break
+            val obj = elem as? JsonObject ?: continue
+            val id = obj.stringField("id")?.take(64) ?: continue
+            val name = obj.stringField("name")?.let(::normalizePresetName)?.takeIf(String::isNotEmpty) ?: continue
+            val snapObj = obj["snapshot"] as? JsonObject ?: continue
+            val snapshot = decodeSnapshotObject(snapObj) ?: continue
+            if (!seenIds.add(id)) continue
+            val updatedAtMs = (obj["updated_at_ms"] as? JsonPrimitive)?.longOrNull?.coerceAtLeast(0L) ?: 0L
+            result += SpatialCustomDeskPreset(
+                id = id,
+                name = name,
+                snapshot = snapshot,
+                updatedAtMs = updatedAtMs,
+            )
+        }
+        return result
+    }
+
+    /**
+     * Inserts or updates (by case-insensitive name match) a user-named custom desk preset, moving the saved
+     * preset to the front and enforcing [MAX_CUSTOM_PRESETS]. Returns `null` if name is blank or snapshot empty.
+     */
+    fun upsertCustomPreset(
+        existing: List<SpatialCustomDeskPreset>,
+        rawName: String,
+        snapshot: SpatialWorkspaceSnapshot,
+        nowMs: Long = System.currentTimeMillis(),
+        newId: () -> String = { UUID.randomUUID().toString() },
+    ): Pair<SpatialCustomDeskPreset, List<SpatialCustomDeskPreset>>? {
+        val cleanName = normalizePresetName(rawName)
+        if (cleanName.isEmpty() || !snapshot.hasAnyPreference) return null
+        val normalizedDetached = snapshot.normalizedDetachedKeys
+        val canonicalSnapshot = snapshot.copy(
+            detachedAgentKey = normalizedDetached.firstOrNull(),
+            detachedAgentKeys = normalizedDetached,
+        )
+        val match = existing.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+        val saved = SpatialCustomDeskPreset(
+            id = match?.id ?: newId().trim().ifEmpty { UUID.randomUUID().toString() },
+            name = cleanName,
+            snapshot = canonicalSnapshot,
+            updatedAtMs = nowMs.coerceAtLeast(0L),
+        )
+        val remainder = existing.filterNot { it.id == saved.id }
+        val updated = (listOf(saved) + remainder).take(MAX_CUSTOM_PRESETS)
+        return saved to updated
+    }
+
+    fun removeCustomPreset(
+        existing: List<SpatialCustomDeskPreset>,
+        presetId: String,
+    ): List<SpatialCustomDeskPreset> = existing.filterNot { it.id == presetId }
+
+    private fun encodeSnapshotObject(snapshot: SpatialWorkspaceSnapshot): JsonObject = buildJsonObject {
         val detached = snapshot.normalizedDetachedKeys
         detached.firstOrNull()?.let { key ->
             put("agent_machine_id", key.machineId)
@@ -106,11 +222,9 @@ object SpatialWorkspacePrefs {
         snapshot.agentFilter?.let { put("agent_filter", it.name) }
         snapshot.activePreset?.let { put("active_preset", it.name) }
         snapshot.primaryDestination?.let { put("primary_destination", it.name) }
-    }.toString()
+    }
 
-    fun decode(raw: String?): SpatialWorkspaceSnapshot? {
-        val text = raw?.trim()?.takeIf(String::isNotEmpty) ?: return null
-        val obj = runCatching { JsonCodec.parseToJsonElement(text).jsonObject }.getOrNull() ?: return null
+    private fun decodeSnapshotObject(obj: JsonObject): SpatialWorkspaceSnapshot? {
         val primaryMachine = obj.stringField("agent_machine_id")
         val primarySession = obj.stringField("agent_session_id")
         val primaryKey = if (primaryMachine != null && primarySession != null) {
@@ -229,6 +343,27 @@ object SpatialWorkspacePrefs {
                         putString(key, encode(snapshot))
                     } else {
                         remove(key)
+                    }
+                }
+        }
+    }
+
+    fun loadCustomPresets(context: Context, hubId: String? = null): List<SpatialCustomDeskPreset> = runCatching {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val key = customPresetsStorageKeyForHub(hubId)
+        decodeCustomPresets(prefs.getString(key, null))
+    }.getOrDefault(emptyList())
+
+    fun saveCustomPresets(context: Context, presets: List<SpatialCustomDeskPreset>, hubId: String? = null) {
+        val _ = runCatching {
+            val key = customPresetsStorageKeyForHub(hubId)
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit {
+                    if (presets.isEmpty()) {
+                        remove(key)
+                    } else {
+                        putString(key, encodeCustomPresets(presets))
                     }
                 }
         }

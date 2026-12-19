@@ -84,6 +84,7 @@ import persona.spacepro.R
 import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.SpatialAppearance
+import persona.spacepro.state.SpatialTypographyScale
 
 /**
  * Spatial ergonomics tokens aligned with Persona DESIGN_SYSTEM.md and PICO OS 6 Cloud Crystal:
@@ -490,6 +491,9 @@ val LocalSpatialPalette = staticCompositionLocalOf { SpatialPalettes.Light }
 /** Reflects system Reduce Motion (`Settings.Global.ANIMATOR_DURATION_SCALE == 0f`) across all spatial windows. */
 val LocalSpatialReduceMotion = staticCompositionLocalOf { false }
 
+/** Persisted Micro-OLED reading comfort scale (`Compact` / `Standard` / `Comfortable`) across all 5 windows. */
+val LocalSpatialTypographyScale = staticCompositionLocalOf { SpatialTypographyScale.Standard }
+
 /**
  * Single theme + locale root shared by all 5 Space Pro WindowContainers in `Main.kt`.
  * Wraps `LocalContext` with `SpatialLocale.wrapContext` (preserving the host `Activity` chain for `SpatialView`)
@@ -499,6 +503,7 @@ val LocalSpatialReduceMotion = staticCompositionLocalOf { false }
 fun SpatialWindowTheme(
     appearance: SpatialAppearance,
     languageTag: String = "",
+    typographyScale: SpatialTypographyScale = SpatialTypographyScale.Standard,
     content: @Composable () -> Unit,
 ) {
     val systemDark = isSystemInDarkTheme()
@@ -539,6 +544,7 @@ fun SpatialWindowTheme(
         LocalConfiguration provides localizedContext.resources.configuration,
         LocalSpatialPalette provides palette,
         LocalSpatialReduceMotion provides reduceMotion,
+        LocalSpatialTypographyScale provides typographyScale,
     ) {
         PicoTheme(colorScheme = palette.picoColorScheme) {
             CompositionLocalProvider(LocalContentColor provides palette.primaryInk) {
@@ -608,36 +614,51 @@ fun SpatialLeadingIcon(
 }
 
 @Composable
-fun spatialBodyStyle(): TextStyle = PicoTheme.typography.bodyLargeMultiline.copy(
-    fontSize = SpatialTokens.BodyFontSize,
-    fontWeight = FontWeight.Medium,
-    lineHeight = 25.sp,
-)
+fun spatialBodyStyle(): TextStyle {
+    val scale = LocalSpatialTypographyScale.current
+    return PicoTheme.typography.bodyLargeMultiline.copy(
+        fontSize = scale.scaleSp(SpatialTokens.BodyFontSize.value, minSp = 15.5f).sp,
+        fontWeight = FontWeight.Medium,
+        lineHeight = scale.scaleSp(25f, minSp = 22f).sp,
+    )
+}
 
 @Composable
-fun spatialMetaStyle(): TextStyle = PicoTheme.typography.labelMedium.copy(
-    fontSize = SpatialTokens.MetaFontSize,
-    fontWeight = FontWeight.Medium,
-)
+fun spatialMetaStyle(): TextStyle {
+    val scale = LocalSpatialTypographyScale.current
+    return PicoTheme.typography.labelMedium.copy(
+        fontSize = scale.scaleSp(SpatialTokens.MetaFontSize.value, minSp = SpatialTypographyScale.MIN_READABLE_SP).sp,
+        fontWeight = FontWeight.Medium,
+    )
+}
 
 @Composable
-fun spatialSubtitleStyle(): TextStyle = PicoTheme.typography.titleMedium.copy(
-    fontSize = SpatialTokens.SubTitleFontSize,
-    fontWeight = FontWeight.SemiBold,
-)
+fun spatialSubtitleStyle(): TextStyle {
+    val scale = LocalSpatialTypographyScale.current
+    return PicoTheme.typography.titleMedium.copy(
+        fontSize = scale.scaleSp(SpatialTokens.SubTitleFontSize.value, minSp = 16.5f).sp,
+        fontWeight = FontWeight.SemiBold,
+    )
+}
 
 @Composable
-fun spatialTitleStyle(): TextStyle = PicoTheme.typography.titleLarge.copy(
-    fontSize = SpatialTokens.TitleFontSize,
-    fontWeight = FontWeight.SemiBold,
-)
+fun spatialTitleStyle(): TextStyle {
+    val scale = LocalSpatialTypographyScale.current
+    return PicoTheme.typography.titleLarge.copy(
+        fontSize = scale.scaleSp(SpatialTokens.TitleFontSize.value, minSp = 20f).sp,
+        fontWeight = FontWeight.SemiBold,
+    )
+}
 
 @Composable
-fun spatialHeroTitleStyle(): TextStyle = PicoTheme.typography.titleLarge.copy(
-    fontSize = SpatialTokens.HeroTitleFontSize,
-    fontWeight = FontWeight.SemiBold,
-    lineHeight = 34.sp,
-)
+fun spatialHeroTitleStyle(): TextStyle {
+    val scale = LocalSpatialTypographyScale.current
+    return PicoTheme.typography.titleLarge.copy(
+        fontSize = scale.scaleSp(SpatialTokens.HeroTitleFontSize.value, minSp = 25f).sp,
+        fontWeight = FontWeight.SemiBold,
+        lineHeight = scale.scaleSp(34f, minSp = 30f).sp,
+    )
+}
 
 /**
  * Light baseline accents shared with non-composable 3D orb visuals (`VoiceOrbVisuals`) and `SpaceProGlassTest`.

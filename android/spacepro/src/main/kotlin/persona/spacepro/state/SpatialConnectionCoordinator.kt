@@ -556,6 +556,9 @@ internal class SpatialConnectionCoordinator(
             val savedDemoWorkspace = runtime.appContext?.let {
                 SpatialWorkspacePrefs.load(it, SpatialAppController.DEMO_WORKSPACE_HUB_ID)
             }
+            val savedDemoCustomPresets = runtime.appContext?.let {
+                SpatialWorkspacePrefs.loadCustomPresets(it, SpatialAppController.DEMO_WORKSPACE_HUB_ID)
+            }.orEmpty()
             synchronized(runtime.hubStorageLock) {
                 if (runtime.lifecycleGen != demoGen || runtime.activeDemoHub !== demo) return@launch
                 val survivingKeys = sessions.mapTo(HashSet()) { it.key }
@@ -577,6 +580,7 @@ internal class SpatialConnectionCoordinator(
                         primaryDestination = current.primaryDestination,
                         selectedLanguageTag = current.selectedLanguageTag,
                         spatialAppearance = current.spatialAppearance,
+                        spatialTypographyScale = current.spatialTypographyScale,
                         sidebarCollapsed = savedDemoWorkspace?.sidebarCollapsed ?: current.sidebarCollapsed,
                         overviewWindowOpen = current.overviewWindowOpen,
                         overviewExcludedByFocus = runtime.overviewExcludedByFocus,
@@ -585,6 +589,8 @@ internal class SpatialConnectionCoordinator(
                         remoteScreenFocusEpoch = runtime.remoteScreenFocusEpoch,
                         savedWorkspace = savedDemoWorkspace,
                         activeDeskPreset = restoredDemoPreset,
+                        customDeskPresets = savedDemoCustomPresets,
+                        activeCustomDeskPresetId = null,
                         machines = machines,
                         sessions = sessions,
                         mainAssistantSessionId = mainId,
@@ -674,6 +680,7 @@ internal class SpatialConnectionCoordinator(
                 SpatialUiState(
                     selectedLanguageTag = it.selectedLanguageTag,
                     spatialAppearance = it.spatialAppearance,
+                    spatialTypographyScale = it.spatialTypographyScale,
                     sidebarCollapsed = it.sidebarCollapsed,
                     overviewWindowOpen = it.overviewWindowOpen,
                     overviewExcludedByFocus = runtime.overviewExcludedByFocus,
@@ -681,6 +688,8 @@ internal class SpatialConnectionCoordinator(
                     detachedFocusEpoch = sessionStreamCoordinator.detachedFocusEpochLocked(),
                     remoteScreenFocusEpoch = runtime.remoteScreenFocusEpoch,
                     savedWorkspace = null,
+                    customDeskPresets = emptyList(),
+                    activeCustomDeskPresetId = null,
                     workspaceMode = WorkspaceMode.Unpaired,
                     swarmBoard = SpatialSwarmBoardState(hubGeneration = runtime.lifecycleGen),
                     machineTelemetry = SpatialMachineTelemetryState(hubGeneration = runtime.lifecycleGen),
@@ -925,6 +934,7 @@ internal class SpatialConnectionCoordinator(
                 SpatialUiState(
                     selectedLanguageTag = it.selectedLanguageTag,
                     spatialAppearance = it.spatialAppearance,
+                    spatialTypographyScale = it.spatialTypographyScale,
                     sidebarCollapsed = it.sidebarCollapsed,
                     overviewWindowOpen = it.overviewWindowOpen,
                     overviewExcludedByFocus = runtime.overviewExcludedByFocus,
@@ -932,6 +942,8 @@ internal class SpatialConnectionCoordinator(
                     detachedFocusEpoch = sessionStreamCoordinator.detachedFocusEpochLocked(),
                     remoteScreenFocusEpoch = runtime.remoteScreenFocusEpoch,
                     savedWorkspace = null,
+                    customDeskPresets = emptyList(),
+                    activeCustomDeskPresetId = null,
                     workspaceMode = WorkspaceMode.Unpaired,
                     swarmBoard = SpatialSwarmBoardState(hubGeneration = runtime.lifecycleGen),
                     machineTelemetry = SpatialMachineTelemetryState(hubGeneration = runtime.lifecycleGen),
@@ -1056,6 +1068,9 @@ internal class SpatialConnectionCoordinator(
 
         val initialWebAccess = runtime.resolveHubWebAccessLocked()
         val savedHubWorkspace = runtime.appContext?.let { SpatialWorkspacePrefs.load(it, hubId) }
+        val savedHubCustomPresets = runtime.appContext?.let {
+            SpatialWorkspacePrefs.loadCustomPresets(it, hubId)
+        }.orEmpty()
 
         state.update { current ->
             SpatialUiState(
@@ -1063,6 +1078,7 @@ internal class SpatialConnectionCoordinator(
                 primaryDestination = if (landOnAssistant) PrimaryDestination.Assistant else current.primaryDestination,
                 selectedLanguageTag = current.selectedLanguageTag,
                 spatialAppearance = current.spatialAppearance,
+                spatialTypographyScale = current.spatialTypographyScale,
                 sidebarCollapsed = savedHubWorkspace?.sidebarCollapsed ?: current.sidebarCollapsed,
                 overviewWindowOpen = current.overviewWindowOpen,
                 overviewExcludedByFocus = runtime.overviewExcludedByFocus,
@@ -1070,6 +1086,8 @@ internal class SpatialConnectionCoordinator(
                 detachedFocusEpoch = sessionStreamCoordinator.detachedFocusEpochLocked(),
                 savedWorkspace = savedHubWorkspace,
                 activeDeskPreset = null,
+                customDeskPresets = savedHubCustomPresets,
+                activeCustomDeskPresetId = null,
                 hubWebAccess = initialWebAccess,
                 localHubProbe = current.localHubProbe.copy(probing = false),
                 remoteScreenCredentials = RemoteScreenTargets.credentialsFor(initialWebAccess, activeAddress, token, fingerprint, systemOrigins),
@@ -1517,6 +1535,8 @@ internal class SpatialConnectionCoordinator(
                 swarmBoard = SpatialSwarmBoardState(hubGeneration = runtime.lifecycleGen),
                 machineTelemetry = SpatialMachineTelemetryState(hubGeneration = runtime.lifecycleGen),
                 activeDeskPreset = null,
+                customDeskPresets = emptyList(),
+                activeCustomDeskPresetId = null,
                 serverSettings = SpatialServerSettingsState(hubGeneration = runtime.lifecycleGen),
                 inboxThreads = emptyMap(),
                 inboxDoneHistory = emptyList(),
