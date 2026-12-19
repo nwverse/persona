@@ -634,30 +634,6 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const hoverCard = useContext(InSidebarRoot);
   const tabIdentity = associatedTab && !hoverCard ? t("sidebar.tab_named", { label: associatedTab }) : "";
   const tail = [hintFull ? hint : "", tabIdentity || structuralTabHint].filter(Boolean).join(" · ");
-  // When the row itself no longer opens the derived popover on click, its derived hint becomes the explicit,
-  // keyboard-reachable opener. It stays inside the row link but stops propagation so activating it opens only the
-  // popover instead of navigating too.
-  // When the trailing hint itself is the popover opener, the registered secondary-hint placement node carries the
-  // keyboard/pointer activation; there is no second unregistered control inside it.
-  const hintActionProps = hintAction && hint ? {
-    role: "button" as const,
-    tabIndex: 0,
-    "aria-haspopup": "dialog" as const,
-    "aria-expanded": hintAction.open,
-    "aria-label": hintAction.label,
-    title: hintAction.label,
-    "data-derived-open": "",
-    onClick: (event: React.MouseEvent<HTMLSpanElement>) => {
-      event.stopPropagation();
-      hintAction.onOpen((event.currentTarget.closest("a") as HTMLElement | null) ?? event.currentTarget);
-    },
-    onKeyDown: (event: React.KeyboardEvent<HTMLSpanElement>) => {
-      if (event.key !== "Enter" && event.key !== " ") return;
-      event.preventDefault();
-      // Route through click so the row's click-detail tracking marks this as keyboard activation.
-      event.currentTarget.click();
-    },
-  } : {};
   // Settings › Appearance › show details on agent rows (#2430): a second line under an agent's title — folder · model · context · age
   const details = useAgentDetails();
   const withDetail = details && showState && !s.assistant;
@@ -1054,9 +1030,24 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
           click no longer opens the derived popover, this registered secondary-hint node itself is the opener. */}
       {(!isConvRow || rowDisplay.secondaryHints) && tail && (
         <span
-          {...hintActionProps}
           data-conversation-hint={compactChatHint || undefined}
           data-ui-placement={isConvRow ? NAV_CONVERSATION_ROW_SECONDARY_HINTS : undefined}
+          role={hintAction ? "button" : undefined}
+          tabIndex={hintAction ? 0 : undefined}
+          aria-haspopup={hintAction ? "dialog" : undefined}
+          aria-expanded={hintAction ? hintAction.open : undefined}
+          aria-label={hintAction?.label}
+          title={hintAction?.label}
+          data-derived-open={hintAction ? "" : undefined}
+          onClick={hintAction ? (event) => {
+            event.stopPropagation();
+            hintAction.onOpen((event.currentTarget.closest("a") as HTMLElement | null) ?? event.currentTarget);
+          } : undefined}
+          onKeyDown={hintAction ? (event) => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            event.preventDefault();
+            event.currentTarget.click();
+          } : undefined}
           className={cx(
             hintFull ? "min-w-0 shrink-[20] truncate tabular-nums" : "max-w-[72px] min-w-6 shrink-[20] truncate",
             compactChatHint && "[@media(pointer:coarse)_and_(width<64rem)]:max-w-3/5 [@media(pointer:coarse)_and_(width<64rem)]:shrink-0",
