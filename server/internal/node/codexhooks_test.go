@@ -299,12 +299,25 @@ func TestCodexHookInstallKeepsUserHooks(t *testing.T) {
 	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	const command = `exec '/new directory/bin/persona-node' codex-hook`
+	const command = `exec '/new directory/bin/persona-codex-hook' codex-hook`
 	if changed, err := installCodexHooks(path, command); err != nil || !changed {
 		t.Fatalf("initial install = %v, %v", changed, err)
 	}
+	before, _ := os.Stat(path)
+	old := time.Unix(1_700_000_000, 0)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	bodyBefore, _ := os.ReadFile(path)
+	backupsBefore, _ := filepath.Glob(path + ".persona-bak-*")
 	if changed, err := installCodexHooks(path, command); err != nil || changed {
 		t.Fatalf("repeat install = %v, %v", changed, err)
+	}
+	after, _ := os.Stat(path)
+	bodyAfter, _ := os.ReadFile(path)
+	backupsAfter, _ := filepath.Glob(path + ".persona-bak-*")
+	if !os.SameFile(before, after) || !after.ModTime().Equal(old) || string(bodyBefore) != string(bodyAfter) || len(backupsAfter) != len(backupsBefore) {
+		t.Fatalf("identical install rewrote hooks.json: same=%v mtime=%v backups=%d->%d", os.SameFile(before, after), after.ModTime(), len(backupsBefore), len(backupsAfter))
 	}
 	var file struct {
 		Future json.RawMessage

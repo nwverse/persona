@@ -488,6 +488,7 @@ internal/node/claudemodelpick legacy
 internal/node/clipshare legacy
 internal/node/codexapptest legacy
 internal/node/codexdesktop legacy
+internal/node/codexhook refactor-split extracted from the node root Codex hook launcher files in PR 28996
 internal/node/codexqueue refactor-split extracted from the node root codex queue files in PR 32591
 internal/node/codexrewrite legacy
 internal/node/codexspare legacy
