@@ -956,10 +956,6 @@ func (n *Node) runAgyIdleCompaction(ctx context.Context, h *runtimeConn, id stri
 	}()
 }
 
-func isAgySkipPreInputCompactCommand(text string, images int) bool {
-	return agy.SkipPreInputCommand(text, images)
-}
-
 // agyIdleCompactBeforeInput ensures a safe-idle Antigravity session over its idle thresholds—or an Assistant
 // conversation already at its warm compaction window—is compacted before delivering new input. If a silent
 // compaction is in flight, a checkpoint lets the runtime queue or steer input while the prompt finishes.
@@ -971,7 +967,7 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 	if strings.TrimSpace(text) == "" && len(images) == 0 {
 		return nil
 	}
-	if isAgySkipPreInputCompactCommand(text, len(images)) {
+	if agy.SkipPreInputCommand(text, len(images)) {
 		return nil
 	}
 	// If an automatic silent compaction is already running (e.g. triggered by the idle sweep right before this input),

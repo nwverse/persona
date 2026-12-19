@@ -53,3 +53,38 @@ func TestReleaseCompactionSuppressedDecision(t *testing.T) {
 		})
 	}
 }
+
+func TestIdleThresholdPrecedence(t *testing.T) {
+	if got := IdleThreshold(0, 0, 300); got != 300 {
+		t.Fatalf("default threshold = %d, want 300", got)
+	}
+	if got := IdleThreshold(400, 0, 300); got != 400 {
+		t.Fatalf("window threshold = %d, want 400", got)
+	}
+	if got := IdleThreshold(400, 200, 300); got != 200 {
+		t.Fatalf("release token threshold = %d, want 200", got)
+	}
+}
+
+func TestIdleCompactEligibility(t *testing.T) {
+	if !IdleCompactEligible("claude", false, false, false, 300, 300) {
+		t.Fatal("claude at threshold must be eligible")
+	}
+	if IdleCompactEligible("agy", false, false, false, 999, 300) {
+		t.Fatal("only claude processes use this release gate")
+	}
+	if IdleCompactEligible("claude", true, false, false, 999, 300) {
+		t.Fatal("supervision round must not be release-compacted")
+	}
+	for _, field := range []struct {
+		name                  string
+		compacting, compacted bool
+	}{{"compacting", true, false}, {"compacted", false, true}} {
+		if IdleCompactEligible("claude", false, field.compacting, field.compacted, 999, 300) {
+			t.Fatalf("%s process must not be eligible", field.name)
+		}
+	}
+	if IdleCompactEligible("claude", false, false, false, 299, 300) {
+		t.Fatal("context below threshold must not be eligible")
+	}
+}

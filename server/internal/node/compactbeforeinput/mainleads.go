@@ -19,3 +19,23 @@ func MainLeadsOnlyIdleBackstop(mainLeadsOnly, assistant, mainLead bool) bool {
 func ReleaseCompactionSuppressed(mainLeadsOnly, isMain, isLeader, hasTask bool) bool {
 	return mainLeadsOnly && !isMain && !isLeader && !hasTask
 }
+
+// IdleThreshold resolves the context threshold for the compact-before-release decision: the process's window-derived
+// threshold first, then the node's 75%-of-window default, with a saved release token count taking precedence.
+func IdleThreshold(windowThreshold, releaseTokens, defaultThreshold int) int {
+	threshold := windowThreshold
+	if threshold == 0 {
+		threshold = defaultThreshold
+	}
+	if releaseTokens > 0 {
+		threshold = releaseTokens
+	}
+	return threshold
+}
+
+// IdleCompactEligible is the pure agent/process gate for compacting a Claude process before idle release. The
+// supervision round never qualifies (its next round starts from the first turn); a running or already-compacted
+// process does not either.
+func IdleCompactEligible(agent string, round, compacting, compacted bool, contextTokens, threshold int) bool {
+	return agent == "claude" && !round && !compacting && !compacted && contextTokens >= threshold
+}

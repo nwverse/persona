@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/catalogprose"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -21,7 +22,7 @@ func (s *Service) modelGroupOwnSettings() []ownSetting {
 		id := id
 		larkStyle := id == models.PurposeLarkAgent || id == models.PurposeLarkxGuest
 		canFollow := id != "kb"
-		about, value := settings.ModelGroupCatalogProse(models.PurposeName(i18n.En, id), larkStyle, canFollow)
+		about, value := catalogprose.ModelGroup(models.PurposeName(i18n.En, id), larkStyle, canFollow)
 		out = append(out, ownSetting{
 			Setting: Setting{Key: models.ModelKey(id), Title: models.PurposeName(i18n.En, id), Actions: actions, About: about, Value: value},
 			get:     func(ctx context.Context) (string, error) { return s.models().ModelGroupSetting(ctx, id) },

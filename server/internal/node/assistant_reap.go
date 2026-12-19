@@ -25,16 +25,10 @@ type assistantRelease struct {
 	compactAt int
 }
 
-// releaseOf reads a policy's release fields; one out of range is left at zero, as if it were not sent.
+// releaseOf reads a policy's release fields via the shared gate package; one out of range stays zero.
 func releaseOf(c assistantwire.IdleCompaction) assistantRelease {
-	var r assistantRelease
-	if assistantwire.ReleaseMinutesValid(c.ReleaseMinutes) {
-		r.after = time.Duration(c.ReleaseMinutes) * time.Minute
-	}
-	if assistantwire.ReleaseTokensValid(c.ReleaseTokens) {
-		r.compactAt = c.ReleaseTokens
-	}
-	return r
+	after, compactAt := compactbeforeinput.ReleaseWindow(c)
+	return assistantRelease{after: after, compactAt: compactAt}
 }
 
 // assistantReleases returns the release policy of each managed conversation (the main conversation
@@ -349,18 +343,11 @@ func (p *assistantProc) reapableWith(now time.Time, subagentActive bool) bool {
 	return now.Sub(p.lastActive) > idle
 }
 
-// idleCompactable: about to be let go with a context worth compacting first (assistantIdleCompact); p.mu is held. A
-// supervision round's process never is (assistantProc.round): its next round starts from the first turn anyway. The
-// main conversation's release policy, when it sets a threshold, replaces the window's (assistantRelease).
+// idleCompactable: about to be let go with a context worth compacting first; p.mu is held. Threshold/role rules live
+// in compactbeforeinput and are unit-tested there; the release token threshold replaces the window default.
 func (p *assistantProc) idleCompactable() bool {
-	threshold := p.compactIdleAt
-	if threshold == 0 {
-		threshold = assistantIdleCompact
-	}
-	if p.release.compactAt > 0 {
-		threshold = p.release.compactAt
-	}
-	return p.agent == "claude" && !p.round && !p.compacting && !p.compacted && p.context >= threshold
+	threshold := compactbeforeinput.IdleThreshold(p.compactIdleAt, p.release.compactAt, assistantIdleCompact)
+	return compactbeforeinput.IdleCompactEligible(p.agent, p.round, p.compacting, p.compacted, p.context, threshold)
 }
 
 func (n *Node) idleReleaseCompactionSuppressed(id string) bool {
