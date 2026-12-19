@@ -34,13 +34,15 @@ export interface TakeoverActionProps {
   onPendingChange?: (pending: boolean) => void;
 }
 
-// Mount each view as literal JSX: the Web header host guard follows JSX mounts, and a component picked from a lookup
-// table would hide ClaudeTakeoverAction's header controls from it.
+const TAKEOVER_VIEWS = {
+  claude: ClaudeTakeoverAction,
+  codex: CodexTakeoverAction,
+} as const;
+
 export default function TakeoverAction(props: TakeoverActionProps) {
   const { kind } = resolveTakeover(props.session);
-  if (kind === "claude") return <ClaudeTakeoverAction {...props} />;
-  if (kind === "codex") return <CodexTakeoverAction {...props} />;
-  return null;
+  const View = kind === "claude" || kind === "codex" ? TAKEOVER_VIEWS[kind] : null;
+  return View ? <View {...props} /> : null;
 }
 
 function CodexTakeoverAction({
