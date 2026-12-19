@@ -785,8 +785,8 @@ func (s *Service) askTick(now time.Time) {
 	s.fleet.mu.Lock()
 	for id, p := range s.fleet.interactions {
 		r := p.route
-		if r == nil || p.claimed || p.ix.Kind == proto.IxScreen {
-			continue // A terminal question stays with its supervisor until an explicit escalation.
+		if r == nil || p.claimed {
+			continue
 		}
 		if !r.standaloneUntil.IsZero() {
 			if !now.Before(r.standaloneUntil) && now.Before(p.ix.ExpiresAt) {
@@ -797,6 +797,10 @@ func (s *Service) askTick(now time.Time) {
 			continue
 		}
 		if len(r.ladder) == 0 {
+			if p.ix.Kind == proto.IxScreen {
+				// Terminal questions stay with their supervisor until explicit escalation; never hand to user.
+				continue
+			}
 			if s.internalCard(p.ix) {
 				p.route = nil
 				p.ix.Delegating = false
@@ -1286,10 +1290,51 @@ func (s *Service) deliverAttribution(ctx context.Context, ix proto.Interaction, 
 	return sent, err
 }
 
+// planApprovalMode chooses the post-plan mode when an assistant approves ix: the card's PlanThen if known,
+// otherwise the session's observed pre-plan non-plan permission mode, falling back to default.
+func (s *Service) planApprovalMode(ix proto.Interaction) string {
+	return cmp.Or(proto.PlanAfterMode(ix.PlanThen), s.recordedNonPlanMode(ix.MachineID, ix.SessionID), proto.ModeDefault)
+}
+
+func (s *Service) recordedNonPlanModeLocked(machine, sid string) string {
+	if sid == "" {
+		return ""
+	}
+	for _, m := range []string{machine, s.canonical(machine)} {
+		if m == "" {
+			continue
+		}
+		if mode := proto.PlanAfterMode(s.fleet.prev[m][sid].LastNonPlanMode); mode != "" {
+			return mode
+		}
+	}
+	return ""
+}
+
+func (s *Service) recordedNonPlanMode(machine, sid string) string {
+	if sid == "" {
+		return ""
+	}
+	s.fleet.mu.Lock()
+	mode := s.recordedNonPlanModeLocked(machine, sid)
+	s.fleet.mu.Unlock()
+	if mode != "" {
+		return mode
+	}
+	if sess, ok := s.nodeSession(machine, sid); ok {
+		return proto.PlanAfterMode(sess.PermissionMode)
+	}
+	return ""
+}
+
 // answeredApproval records a supervisor decision; its result reports whether the attribution reached the runtime.
 func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix proto.Interaction, allow bool, reason string) (bool, error) {
 	actor := s.cardAnswerActor(ctx, ix, self)
-	r := cardreceipt.Approval(s.lang(ctx), ix.Kind == proto.IxPlan, actor, allow, reason, autonomy.SanitizeSupervisorApprovalReason(reason))
+	planMode := proto.ModeDefault
+	if ix.Kind == proto.IxPlan {
+		planMode = s.planApprovalMode(ix)
+	}
+	r := cardreceipt.ApprovalForMode(s.lang(ctx), ix.Kind == proto.IxPlan, actor, allow, planMode, reason, autonomy.SanitizeSupervisorApprovalReason(reason))
 	sent, err := s.resolveAttributed(ctx, ix, r, false, allow)
 	if err != nil {
 		return false, err

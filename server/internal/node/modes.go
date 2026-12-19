@@ -458,15 +458,22 @@ func (n *Node) writeModes(id, cwd, mode, effort string, explicit, modelEffort bo
 		return
 	}
 	markExplicit := explicit && mode != ""
+	var prevMode string
 	if cwd == "" {
 		if _, ok := n.state.get(id); !ok {
 			cwd = n.sessionCwd(id)
 		}
 	}
+	if mode == proto.ModePlan {
+		prevMode, _ = n.modesOf(id)
+	}
 	n.state.updateOrCreate(id, sessionState{Cwd: cwd}, func(st *sessionState) bool {
 		changed := false
 		if st.Cwd == "" && cwd != "" {
 			st.Cwd, changed = cwd, true
+		}
+		if preserveOrClearPlanThen(st, prevMode, mode) {
+			changed = true
 		}
 		if mode != "" && st.AppMode != mode {
 			st.AppMode, changed = mode, true
@@ -1111,6 +1118,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 	now := time.Now().UnixNano()
 	mutate := func(v *sessionState) bool {
 		if mode != "" {
+			preserveOrClearPlanThen(v, prevMode, mode)
 			v.AppMode, v.AppModeExplicit, v.AppModeAt = mode, true, now
 		}
 		if effort != "" {

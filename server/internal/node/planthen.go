@@ -1,12 +1,14 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"log"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func planThenOf(mode, then string) string {
@@ -29,6 +31,42 @@ func (n *Node) planThen(id string) string {
 		return st.PlanThen
 	}
 	return ""
+}
+
+// exitPlanThen is the post-approval mode recorded on an ExitPlanMode card: the start's explicit
+// PlanThen when present, or the session's non-plan AppMode when a writable session entered plan
+// mode after start.
+func (n *Node) exitPlanThen(id string) string {
+	if st, ok := n.state.get(id); ok {
+		if st.PlanThen != "" {
+			return st.PlanThen
+		}
+		if !st.DispatchReadonly {
+			return proto.PlanAfterMode(st.AppMode)
+		}
+	}
+	return ""
+}
+
+// preserveOrClearPlanThen captures the session's non-plan permission mode when entering plan mode,
+// and clears stale PlanThen once an explicit non-plan mode takes over.
+func preserveOrClearPlanThen(st *sessionState, fallbackPrev, newMode string) bool {
+	if st == nil || newMode == "" || st.DispatchReadonly {
+		return false
+	}
+	if newMode == proto.ModePlan {
+		after := proto.PlanAfterMode(cmp.Or(st.AppMode, fallbackPrev))
+		if after != "" && st.PlanThen == "" {
+			st.PlanThen = after
+			return true
+		}
+		return false
+	}
+	if st.AppMode != "" && proto.PlanAfterMode(newMode) != "" && st.PlanThen != "" {
+		st.PlanThen = ""
+		return true
+	}
+	return false
 }
 
 // How long, and how often, the node looks at the terminal while a plan waits to be decided. Long: a plan approved in
