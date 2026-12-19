@@ -217,6 +217,11 @@ func (s *Store) putEntity(kind, id string, v any, t *Tagging, manual bool, repla
 	if err == nil {
 		if _, ok := v.(*Item); ok {
 			s.itemMeta.drop(path)
+			if item, ok := v.(*Item); ok && item.CanonicalKey != "" {
+				s.invalidateItemAliases(kind)
+			} else if len(current["canonical_key"]) > 0 && string(current["canonical_key"]) != `""` {
+				s.invalidateItemAliases(kind)
+			}
 		}
 		restoreWrittenEntity(after, v)
 		switch entity := v.(type) {
