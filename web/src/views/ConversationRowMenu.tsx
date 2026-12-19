@@ -14,9 +14,11 @@ import { formerMainMenuItems, useFormerMainChats } from "../lib/former-main";
 import { leaderOrderAfterStep, saveLeaderOrder } from "../lib/leader-order-save";
 import { navigate, routeAt, type Route } from "../lib/router";
 import { sameValue } from "../lib/stable-lines";
+import { channelChoice } from "../lib/labs-catalog";
 import { getState, hubHas, useStore } from "../lib/store";
 import { hue } from "../lib/extension-ui-colors";
 import type { ConversationGroup, Session } from "../lib/types";
+import { useSidebarTimeSort } from "../lib/sidebar-time-sort";
 import { useConversationArrange } from "../lib/use-conversation-arrange";
 import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import { NARROW, useMedia } from "../lib/viewport";
@@ -734,7 +736,7 @@ function ConversationRowMenuBody({
     baseItems.splice(at < 0 ? baseItems.length : at, 0, ...moves);
   }
 
-  const mainContextMenuOn = useStore((st) => Boolean(main && !builtIn && !hasCustomItems && st.assistant?.main_context_menu));
+  const mainContextMenuOn = useStore((st) => Boolean(main && !builtIn && !hasCustomItems && (st.assistant?.main_context_menu ?? channelChoice(st.assistant, "main_context_menu"))));
   const { items: priorMainSessions, loading: priorMainsLoading } = useFormerMainChats(mainContextMenuOn, s.manager, s.session_id);
   const priorMainItems = useMemo(
     () => formerMainMenuItems(priorMainSessions, s.manager, (to) => {
@@ -1102,8 +1104,10 @@ export default ConversationRowMenu;
 /** Move up / Move down among `order` and, once the order is the user's own, Use activity time (#12017): what a press and
  *  hold on a row does (hold-arrange.ts), for the keyboard and a finger. */
 function useOrderItems(s: Session, order: readonly Session[] | undefined): MenuItem[] {
+  const timeSort = useSidebarTimeSort();
   const rows = order ?? NO_ROWS;
   const { saved, step, reset } = useConversationArrange(rows);
+  if (timeSort !== "off") return [];
   const index = rows.findIndex((row) => row.session_id === s.session_id);
   if (index < 0) return [];
   const tip = t("conversation-order.hold_hint");

@@ -110,7 +110,7 @@ The assistant's two tools (descriptions in `server/internal/prompts/mcp/computer
   - With `app` (legacy fallback): `list_windows` for the app's windows. With one process, `cua.getApp(app)` in `run_script` finds its frontmost window (Cua Driver's own lookup); with several, the manager chooses (below). Then `get_window_state`: accessibility tree (markdown) plus screenshot.
   - With `pid` or `window_id`: that process's best window, or that window.
   - Without any: `get_accessibility_tree` (on-screen Apps and windows) plus `get_desktop_state` (full-screen screenshot).
-  - With `diff: true`: the node compares pixels against the session's previous frame (64×64 Tile Diff in `node/nodekit/screenshot_diff.go`). An unchanged screen omits the image (`unchanged: true`, appended `[visual: unchanged]`); a localized change crops and encodes only the padded `dirty_rect` (`[visual: dirty_rect=(x,y,w,h) full=WxH]`). A `zoom_region: {x, y, width, height}` request takes precedence over diff and returns a PNG crop clipped to the screenshot. An empty intersection returns the full image. Zoom does not update the comparison frame.
+  - With `diff: true`: the node compares pixels against the session's previous frame (64×64 Tile Diff in `modules/computer-use/nodecua/screenshot_diff.go`). An unchanged screen omits the image (`unchanged: true`, appended `[visual: unchanged]`); a localized change crops and encodes only the padded `dirty_rect` (`[visual: dirty_rect=(x,y,w,h) full=WxH]`). A `zoom_region: {x, y, width, height}` request takes precedence over diff and returns a PNG crop clipped to the screenshot. An empty intersection returns the full image. Zoom does not update the comparison frame.
 - **`computer_run {machine, steps | script, app?, pid?, window_id?, observe?, observe_diff?, timeout_ms?}`**
   - `steps` → `run_steps`: a sequence of actions, finding targets by role and name or `element_token`; stops on the first failure. `pid` / `window_id` (or the process chosen of an app with several) go to `run_steps` as the default window of steps that name none. Passing `observe_diff: true` forwards top-level `diff: true` on `computer.call` to compare any screenshot the driver returns with the last observation. A first frame, a resize or a large change returns a full image.
   - `script` → `run_script`: JS with loops and conditions, up to 120 seconds. Not with `pid` / `window_id`.
@@ -156,10 +156,10 @@ The assistant's two tools (descriptions in `server/internal/prompts/mcp/computer
     comes 5 minutes or more after that restart with no word from the owner since. That call is taken for an
     idled-out session.
   - The node takes `start_session` only for the call's own label and with no other arguments.
-- **Resident `cua-driver mcp` pool and daemon health cache (`node/nodekit/cua_mcp.go`, `modules/computer-use/nodecua/computer.go`)**:
+- **Resident `cua-driver mcp` pool and daemon health cache (`modules/computer-use/nodecua/cua_mcp.go`, `modules/computer-use/nodecua/computer.go`)**:
   - Instead of spawning `cua-driver status` + `cua-driver call` on every step and round-tripping PNGs through temp files, the node caches daemon liveness for a short TTL (invalidated immediately on any failure) and reuses a resident `cua-driver mcp` stdio JSON-RPC client per binary (auto-initializing, recovering on crash, and reaping after idle timeout).
   - Older `cua-driver` binaries that lack `mcp` or fail `initialize` fall back automatically to stateless `cua-driver call --screenshot-out-file`, retaining the old transport. After a disconnect, only read-only tools can be replayed. Secret fills always use the one-shot transport.
-- **Visual deltas, ROI zoom, and backward compatibility (`node/nodekit/screenshot_diff.go`, `extmgr/computer.go`)**:
+- **Visual deltas, ROI zoom, and backward compatibility (`modules/computer-use/nodecua/screenshot_diff.go`, `extmgr/computer.go`)**:
   - `proto.ComputerResult` adds `omitempty` fields (`unchanged`, `dirty_rect`, `full_width`, `full_height`, `pid`, `window_id`, `ambiguous`). When absent, hub output is byte-for-byte identical to previous releases.
   - When `diff: true` / `observe_diff: true` or `zoom_region` is used, `computerResult` omits the image on `unchanged: true` (appending `[visual: unchanged]`) or attaches the cropped ROI image with `[visual: dirty_rect=(x,y,w,h) full=WxH]`, keeping assistant turns append-only for prompt prefix/KV-cache efficiency.
 
@@ -618,7 +618,8 @@ Android don't decode video yet: they keep RFB and show no switcher.
     and a keyframe; no new `hello`); a new display or codec restarts capture with a fresh `hello`, `format` and keyframe. `paused` says why capture stopped (`permission`, `locked`, `login_window`,
     `display_gone`, `busy`); when the Mac unlocks it sends `resumed` and starts again. The stream closing ends the
     helper.
-- **Node** (`screen.dial {id, pair, keep_awake, x264}`, `node/screen.go`, `node/screenhelper.go`): starts the helper and
+- **Node** (`screen.dial {id, pair, keep_awake, x264}`, `internal/modules/screen-share/nodescreen/screen.go`,
+  `internal/modules/screen-share/nodescreen/screenhelper.go`): starts the helper and
   joins its socket to the stream, or refuses with `video_unavailable` (no helper or no permission), `not_signed_in` (no
   RFB stream with this `pair` past Screen Sharing's SecurityResult) or `busy` (two streams already open). It binds the
   video to the signed-in 5900 stream carrying the same `pair` and follows that handshake's security types (30, 2, 1)
@@ -1121,7 +1122,7 @@ scrolling stays on RFB's notches.
   (CGMomentumScrollPhase: 0 none, 1 begin, 2 continue, 3 end), three reserved bytes, then dy and dx as `f32` Mac points
   (> 0 shows what is above or to the left, as the RFB wheel's up and CGEvent's axes). Another version is refused, never
   guessed at. The node hands the helper the same 16 bytes.
-- **The node** (`node/rfbinput.go`, `node/inputhelper.go`): on a Mac every paired 5900 stream (after the login observer)
+- **The node** (`internal/modules/screen-share/nodescreen/rfbinput.go`, `node/inputhelper.go`): on a Mac every paired 5900 stream (after the login observer)
   is read on the phone's side.
   - **The handshake** is followed as the bytes go by. With types 1, 2 and 30, macOS's Screen Sharing speaks plain RFB
     after the login (type 30's key length comes from Screen Sharing's own bytes). With Apple's other types (33, 35, 36)
@@ -1178,7 +1179,7 @@ comes back in 1.5–2.8 ms p50 (1.7–4.5 ms p95), against VideoToolbox's 7–8 
   command-line arguments as communication between separate programs. Never `dlopen` libx264 or libavcodec into the
   helper: that makes one program with them, and code the user installed would run inside the process that holds the
   Screen Recording grant. Docs may tell the user to install ffmpeg (`brew install ffmpeg`); nothing installs it for them.
-- **Finding ffmpeg** (node, `node/screenx264.go`): at fixed paths only, `/opt/homebrew/bin`, `/usr/local/bin` and
+- **Finding ffmpeg** (node, `internal/modules/screen-share/nodescreen/screenx264.go`): at fixed paths only, `/opt/homebrew/bin`, `/usr/local/bin` and
   `/opt/local/bin`, never `PATH`. One counts when `-encoders` lists libx264 and a 3-frame self-test through the
   helper's command line gives back 3 FLV frames, the first a keyframe. A pass is kept for the file's path, size and
   modification time (a `brew upgrade` is tested again; a probe takes about 0.15–0.3 s); a failure is tried again after
@@ -1314,7 +1315,7 @@ keeps its notice, `THIRD_PARTY_NOTICES.md`).
 - **Ending**: when the node closes the socket (the phone sent `stop`, its RFB stream ended, or the node went away) or the
   helper gets SIGTERM, it puts every window back, lets the display go, waits until it is offline and sets back what moved.
   A display let go while the Mac's monitor sleeps goes offline only when it wakes (Snug).
-- **Node** (`phonescreen.go`): `screen.phone {pair, op, width, height, pid, window}` with `op` start, windows, place or
+- **Node** (`internal/modules/screen-share/nodescreen/phonescreen.go`): `screen.phone {pair, op, width, height, pid, window}` with `op` start, windows, place or
   stop. Like the video channel it needs the RFB stream carrying `pair` open and signed in (`not_signed_in`), allows one
   session per Mac (`busy` for another pair), and attaches the session to that stream, so it ends when the stream does.
   Requests go to the helper one at a time; one that takes longer than its limit (start 30 s, place 30 s, windows 15 s)

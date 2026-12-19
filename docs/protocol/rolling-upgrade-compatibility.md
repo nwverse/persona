@@ -230,6 +230,14 @@ the node answers from the sending tool calls in the transcripts on its disk (its
 | Timeout, a search stopped at its deadline, another error | As an older node for that computer's lines, and the computer is named under `incomplete`. |
 | A line under six runes asked with `delivered` (#28730), and a node before it | The node ignores the field and counts every call in the short lookback carrying the words: a short line may be taken for an Agent's, never the other way round. A node before it does not look its own short lines up either, so the manager judges them `unverified` and keeps none until that node is updated. |
 
+### Antigravity automatic compaction quota (#19409)
+
+A new node asks for `agy_idle_quotas` in `state.load`. Only a manager supporting revision-checked writes returns
+the object with the machine's current revision and account scopes. Only then may the node call
+`state.agy_idle_quotas`. A stale revision returns the current state and denies the attempted reservation. An older
+node never asks for the field. With an older manager the node keeps cooldowns and recovery pacing in memory for
+that connection, so a restart loses those limits until both sides are upgraded.
+
 ### Sessions started by Persona
 
 A manager sends the boolean `persona_started_sessions_only` in `node.configure` only to nodes that announce the
@@ -662,6 +670,13 @@ A launcher with no explicit model has an empty `model` on the wire; display text
 shell helpers could send the Chinese placeholder `默认` instead. Every client treats that legacy value exactly like an <!-- i18n-ignore -->
 empty model: the launcher's own default applies, its existing localized Default presentation is used, and no placeholder
 is sent as a model pick. Explicit model IDs are unchanged in both directions.
+
+### The main chat picker's held launcher list (#35317)
+
+After an ordinary `launchers.list` read times out, the hub asks the node again with `cache_only:true` for its last
+completed list, bounded to a tenth of the sync timeout. A node from before `cache_only` ignores the flag and runs a
+normal read, so the hub waits out that bound and falls back to its stored snapshot as before; the own-service window
+keeps its own share either way. Newer nodes answer with no shell wait. No client sees a field change.
 
 ### Managed channel bindings (#18185)
 
@@ -1273,6 +1288,7 @@ default manager.
   capability.
 - Older client, new manager: the Labs fields still carry the stored choice, so on `beta` or `dev` an older client shows
   a feature nobody chose as off while the manager runs it. The view's per-feature booleans carry the effective value.
+- A manager from before `cost` sends no `cost` in `features`; clients read it as `none` and mark nothing.
 - An older manager that writes the settings back keeps `feature_channel`, `feature_seen_stage` and
   `feature_kept_previous`, as it keeps every field it does not know. It does not apply `feature_kept_previous`, so a
   manager downgraded past it decides those features by their channel until it is upgraded again.

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -252,6 +253,7 @@ func TestOwnerTurnGateReleasesWhenConversationGoesOffline(t *testing.T) {
 	presenceTimes(t, 0, time.Hour)
 
 	b := relayBook{}
+	bindRelayTimings(t, &b)
 	now := time.Now().UTC()
 	b.ownerSpokeLocked("conv1", now)
 	b.ownerRoundsSeenLocked([]proto.Session{{SessionID: "conv1", Status: proto.StatusWorking}}, now.Add(time.Second))
@@ -384,7 +386,7 @@ func TestDigestRetriesAdvanceIdleRelaysAcrossTurns(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			presenceTimes(t, 0, time.Hour)
 			if tc.quiet {
-				ownerPresentFor = time.Hour
+				presenceTimes(t, time.Hour, time.Hour)
 			}
 			s, f, task := newPRConflictTask(t, &memStore{})
 			t.Cleanup(func() { stopRelayTimer(s, "conv1") })
@@ -400,7 +402,7 @@ func TestDigestRetriesAdvanceIdleRelaysAcrossTurns(t *testing.T) {
 			}
 			s.queueRelay("conv1", relayMsg{From: "conv2", Tool: "conversation_send", Text: "original-conversation", At: time.Now()})
 			s.queueRelay("conv1", relayMsg{From: "task", Tool: superviseTool, Text: "original-supervision", At: time.Now()})
-			if err := s.deliverApprovalResult(approvalJournalEntry{ID: "approval-idle-relay", MachineID: "server", SessionID: "conv1", Status: "approved", Result: "original-approval"}); err != nil {
+			if err := s.deliverApprovalResult(approvaldurable.JournalEntry{ID: "approval-idle-relay", MachineID: "server", SessionID: "conv1", Status: "approved", Result: "original-approval"}); err != nil {
 				t.Fatal(err)
 			}
 			// All three have already waited: newly generated automatic traffic
