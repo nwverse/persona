@@ -90,11 +90,13 @@ DEPENDENCIES = {
         {"target": "PersonaWidgets"},
         {"target": "PersonaNotify"},
         *({"package": name} for name in (
-            "MarkdownUI", "BeautifulUI", "PersonaSSH", "PersonaKit", "PersonaCore", "PersonaTerminalVT",
-            "MarqueeGlow", "PersonaScreenKit", "PersonaInputKit", "PersonaModuleAPI",
-            "PersonaNavigationSchedules", "PersonaIntegrations", "PersonaAgentSwitch",
+            "MarkdownUI", "BeautifulUI", "PersonaSSH", "PersonaKit", "PersonaCore", "PersonaTerminalVT", "MarqueeGlow",
         )),
         {"package": "SentrySDK", "product": "Sentry"},
+        *({"package": name} for name in (
+            "PersonaScreenKit", "PersonaInputKit", "PersonaModuleAPI",
+            "PersonaNavigationSchedules", "PersonaIntegrations", "PersonaAgentSwitch",
+        )),
         {"package": "TasksKernel", "product": "TasksKernel"},
         {"package": "TasksKernel", "product": "PersonalTodos"},
         {"package": "TasksKernel", "product": "TaskWorkspace"},
