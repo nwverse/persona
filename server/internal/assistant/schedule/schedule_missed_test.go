@@ -3,6 +3,8 @@ package schedule
 import (
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 func TestMissedRunsTimeAndAppendOrder(t *testing.T) {
@@ -27,5 +29,49 @@ func TestMissedRunsTimeAndAppendOrder(t *testing.T) {
 				t.Fatalf("missedRuns = %v, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestNeverRunCalendarEvaluatesOccurrenceAfterArming(t *testing.T) {
+	now := time.Date(2030, 1, 3, 12, 0, 0, 0, time.UTC)
+	armed := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	task := Task{ID: "routine_first", Title: "First weekly review", Repeat: RepeatDaily, Time: "09:00",
+		Enabled: true, ArmedAt: armed}
+	checks := dueChecks{
+		lang:      func() i18n.Lang { return i18n.En },
+		blocked:   func(Task) bool { return false },
+		backoff:   func(Task) (bool, bool) { return false, false },
+		busy:      func(*Task, map[string]time.Time) bool { return false },
+		ownerHold: func(Task, time.Time) time.Duration { return 0 },
+		retire:    func(Task) bool { return true },
+	}
+	sc := &Schedule{Tasks: []Task{task}}
+	batch := sc.planDue(now, time.UTC, checks)
+	if len(batch.due) != 0 || len(batch.skipped) != 1 {
+		t.Fatalf("due=%d skipped=%d, want one recorded missed first occurrence", len(batch.due), len(batch.skipped))
+	}
+	wantDue := time.Date(2030, 1, 3, 9, 0, 0, 0, time.UTC)
+	if got := batch.skipped[0]; got.Status != RunSkipped || !got.Due.Equal(wantDue) {
+		t.Fatalf("skipped=%+v, want due %s", got, wantDue)
+	}
+}
+
+func TestNeverRunCalendarStillDispatchesWithinGrace(t *testing.T) {
+	now := time.Date(2030, 1, 3, 9, 1, 0, 0, time.UTC)
+	armed := time.Date(2030, 1, 1, 8, 0, 0, 0, time.UTC)
+	task := Task{ID: "routine_first", Title: "First daily review", Repeat: RepeatDaily, Time: "09:00",
+		Enabled: true, ArmedAt: armed}
+	checks := dueChecks{
+		lang:      func() i18n.Lang { return i18n.En },
+		blocked:   func(Task) bool { return false },
+		backoff:   func(Task) (bool, bool) { return false, false },
+		busy:      func(*Task, map[string]time.Time) bool { return false },
+		ownerHold: func(Task, time.Time) time.Duration { return 0 },
+		retire:    func(Task) bool { return true },
+	}
+	sc := &Schedule{Tasks: []Task{task}}
+	batch := sc.planDue(now, time.UTC, checks)
+	if len(batch.due) != 1 || len(batch.skipped) != 0 {
+		t.Fatalf("due=%d skipped=%d, want the first occurrence to run", len(batch.due), len(batch.skipped))
 	}
 }

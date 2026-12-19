@@ -235,8 +235,10 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 			}
 			last := t.LastRun
 			switch {
+			case last.IsZero() && (t.ArmedAt.IsZero() || now.Sub(t.ArmedAt) > 36*time.Hour):
+				last = now.Add(-2 * time.Minute) // legacy or ancient arming: do not replay years of occurrences
 			case last.IsZero():
-				last = now.Add(-2 * time.Minute) // never ran: only the last couple of minutes (#664)
+				last = t.ArmedAt // evaluate the first occurrence after creation, even when discovered late
 			case now.Sub(last) > 36*time.Hour:
 				last = now.Add(-lookback) // hub was down or skips days (#3397)
 			}
@@ -253,7 +255,7 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 			if busyHold(t) || (!t.LastRun.IsZero() && waits(t, next)) {
 				continue
 			}
-			if t.Repeat == RepeatCron || t.CatchUpMinutes > 0 {
+			if t.Repeat == RepeatCron || t.CatchUpMinutes > 0 || t.LastRun.IsZero() {
 				// Times missed while the hub was down count once, as the latest of them. An opted-in daily rule may
 				// also cross more than one day; it still gets at most one run.
 				for n := nextFn(next); !n.IsZero() && !n.After(now); n = nextFn(n) {

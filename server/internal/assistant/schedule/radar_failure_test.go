@@ -88,3 +88,34 @@ func TestFailureReasonDoesNotCopyRawUpstreamText(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestLaterSuccessWithoutTodoClearsFailureForSameRoutine(t *testing.T) {
+	base := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	task := Task{ID: "routine_unbound", Title: "Unbound follow-up", Enabled: true}
+	failed := ScheduleRun{ID: "run_failed", RefID: task.ID, At: base, Status: RunFailed, Error: "503"}
+	success := ScheduleRun{ID: "run_ok", RefID: task.ID, At: base.Add(time.Hour), Status: RunOK,
+		Phase: assistantwire.ScheduleSucceeded}
+	if got := UnresolvedFailures([]Task{task}, []ScheduleRun{failed, success}, base.Add(-time.Hour)); len(got) != 0 {
+		t.Fatalf("later same-routine success must clear an unlinked failure: %+v", got)
+	}
+}
+
+func TestExplicitFailureAckIsAuditableAndOnlyClearsEarlierRuns(t *testing.T) {
+	base := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	task := Task{ID: "routine_ack", Title: "Acked routine", Enabled: true,
+		RadarFailureAck: &RadarAck{At: base.Add(time.Minute), By: "conv_supervisor", AlertAt: base}}
+	failed := ScheduleRun{ID: "run_failed", RefID: task.ID, At: base, Status: RunFailed, Error: "502"}
+	if got := UnresolvedFailures([]Task{task}, []ScheduleRun{failed}, base.Add(-time.Hour)); len(got) != 0 {
+		t.Fatalf("acknowledged failure stayed on radar: %+v", got)
+	}
+	later := failed
+	later.ID = "run_failed_later"
+	later.At = base.Add(2 * time.Minute)
+	got := UnresolvedFailures([]Task{task}, []ScheduleRun{failed, later}, base.Add(-time.Hour))
+	if len(got) != 1 || !got[0].At.Equal(later.At) {
+		t.Fatalf("a later occurrence must alert again: %+v", got)
+	}
+	if task.RadarFailureAck.By != "conv_supervisor" || task.RadarFailureAck.AlertAt.IsZero() {
+		t.Fatalf("ack audit evidence missing: %+v", task.RadarFailureAck)
+	}
+}

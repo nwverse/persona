@@ -235,6 +235,9 @@ type Task struct {
 	EmptyAnswerFails int       `json:"empty_answer_fails,omitempty"`
 	EmptyAnswerUntil time.Time `json:"empty_answer_until,omitzero"`
 	EmptyAnswerInput string    `json:"empty_answer_input,omitempty"`
+	// RadarFailureAck and RadarMissedAck are explicit supervisor confirmations; later occurrences still alert.
+	RadarFailureAck *RadarAck `json:"radar_failure_ack,omitempty"`
+	RadarMissedAck  *RadarAck `json:"radar_missed_ack,omitempty"`
 }
 
 // DisabledTransition keeps the actual off/on transition. A zero old ID is a newly created routine; the POST route's
@@ -1909,9 +1912,14 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		Tier          *string         `json:"tier"`
 		Delivery      json.RawMessage `json:"delivery"`
 		UserRequested bool            `json:"user_requested"`
+		AckAlert      string          `json:"ack_alert"`
+		AckNote       string          `json:"ack_note"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
+	}
+	if a.AckAlert != "" {
+		return s.ackRadarAlert(ctx, self, a.ID, a.AckAlert, a.AckNote)
 	}
 	if err := a.taskInboxDestination.validate(); err != nil {
 		return "", err

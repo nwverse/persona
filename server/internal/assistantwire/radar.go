@@ -18,15 +18,32 @@ type RadarTaskID string
 type RadarTodoID string
 type RadarMachineID string
 
-// ScheduleRadarFailure is one unresolved scheduled execution failure.
+const (
+	// RadarAlertFailure is a scheduled execution that started and failed.
+	RadarAlertFailure = "failure"
+	// RadarAlertMissed is an expected occurrence that never started.
+	RadarAlertMissed = "missed"
+)
+
+// ScheduleRadarFailure is one unresolved scheduled execution failure or missed occurrence.
 type ScheduleRadarFailure struct {
 	TaskID       RadarTaskID
 	TodoID       RadarTodoID
 	Title, Owner string
 	MachineID    RadarMachineID
+	Kind         string
 	Reason       string
 	At           time.Time
 	Count        int
+}
+
+// ScheduleRadarAck is the supervisor's explicit confirmation that the alerts of one kind visible at AlertAt are
+// resolved. At is the acknowledgement time: only occurrences at or before it stay cleared.
+type ScheduleRadarAck struct {
+	At      time.Time `json:"at"`
+	By      string    `json:"by,omitempty"`
+	AlertAt time.Time `json:"alert_at,omitempty"`
+	Note    string    `json:"note,omitempty"`
 }
 
 // ScheduleRadarTodo is the linked-to-do evidence needed to recognize takeover.
