@@ -162,8 +162,9 @@ type Node struct {
 	// fileReadDeps replaces file.read's filesystem operations in tests.
 	fileReadDeps   *fileReadDependencies
 	workspaceState localws.State
-	// usageSvc is the disk usage map's scans, cache and trash ledger (machine_storage_usage.go), made on first use.
-	usageSvc *machineops.UsageService
+	// usageSvc is the disk usage map's scans, cache and trash ledger (machine_storage_usage.go), built once.
+	usageSvcOnce sync.Once
+	usageSvc     *machineops.UsageService
 
 	home                string
 	allowTempCodexHomes bool   // tests with short-lived fixture homes only; production leaves this false
@@ -856,7 +857,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.gateLoggedDrop = false
 	n.mu.Unlock()
 	n.peer = rpc.New("n", w)
-	n.peer.ReadLimit = nodeproto.RPCReadLimit
+	runtimeextras.ApplyNodeLimits(n.peer, n.logger.Printf)
 	n.peer.AcceptTrace = true // the hub's trace, passed on by the manager: a send's span starts under it (assistantSend)
 	// Every outbound line hides values handed to Agent starts (secretenv.go).
 	// Terminal frames have already been scrubbed for both output paths.
