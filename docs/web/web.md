@@ -3388,7 +3388,8 @@ when a hello no longer says it. The first screen and the early catalogs carry no
   server. The SDK's `tunnel` is that same URL, so it never traces or breadcrumbs its own posts. A `429` and its
   `Retry-After` back it off; `{"enabled": false}` stops it.
 - **Release**: `persona-web@<hash>`, the hash in the file name of the page's entry script (as `build` above), and the
-  environment `production`, so a deploy's uploaded source maps match its frames (`app:///assets/<file>`).
+  environment `production`, so a deploy's uploaded source maps match its frames (`app:///assets/<file>`): the deploy
+  uploads them to the backend only ([release.md](../operations/release.md) "Debug symbols"); no browser is sent one.
 - **Tracing**, at the server's own `trace_ratio` (0: errors only): the page load and each navigation, named by the
   page's type (`lib/rum/names.ts` `pageType`); each request to the app's own API (`http.client`, named
   `<METHOD> /api/v1/<pattern>`) with `traceparent`, so the server continues the same trace
