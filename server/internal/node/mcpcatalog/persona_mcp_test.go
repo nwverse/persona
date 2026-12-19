@@ -1,7 +1,9 @@
 package mcpcatalog
 
 import (
+	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -49,7 +51,7 @@ func TestMissingGuardRebuildsOncePerCooldownAndClearsOnTools(t *testing.T) {
 	guard := MissingGuard{now: func() time.Time { return now }, cooldown: time.Minute}
 	const id = "conversation"
 
-	if guard.RebuildDue(id) {
+	if guard.RebuildPending(id) {
 		t.Fatal("an unknown conversation requested a rebuild")
 	}
 	if !guard.Observe(id, []string{"Read"}, true) {
@@ -58,11 +60,12 @@ func TestMissingGuardRebuildsOncePerCooldownAndClearsOnTools(t *testing.T) {
 	if guard.Observe(id, []string{"Read"}, true) {
 		t.Fatal("a repeated missing init must not warn again for the same incident")
 	}
-	if !guard.RebuildDue(id) {
+	if !guard.RebuildPending(id) {
 		t.Fatal("the first idle send should rebuild immediately")
 	}
+	guard.MarkRebuildAttempted(id)
 	now = now.Add(30 * time.Second)
-	if guard.RebuildDue(id) {
+	if guard.RebuildPending(id) {
 		t.Fatal("a second rebuild happened inside the cooldown")
 	}
 	// A later init while the catalog is still empty preserves the last attempt.
@@ -70,19 +73,42 @@ func TestMissingGuardRebuildsOncePerCooldownAndClearsOnTools(t *testing.T) {
 		t.Fatal("a repeated missing startup reset the incident")
 	}
 	now = now.Add(31 * time.Second)
-	if !guard.RebuildDue(id) {
+	if !guard.RebuildPending(id) {
 		t.Fatal("the cooldown elapsed; the next idle send may retry")
 	}
+	guard.MarkRebuildAttempted(id)
 
 	guard.Observe(id, []string{"Read", "mcp__persona__todo_list"}, true)
-	if guard.RebuildDue(id) {
+	if guard.RebuildPending(id) {
 		t.Fatal("a successful startup did not clear the missing state")
 	}
 	if !guard.Observe(id, []string{"Read"}, true) {
 		t.Fatal("a later fresh outage should warn as a new incident")
 	}
-	if !guard.RebuildDue(id) {
+	if !guard.RebuildPending(id) {
 		t.Fatal("a fresh incident should be allowed an immediate rebuild")
+	}
+}
+
+func TestMissingGuardAbortedRebuildDoesNotConsumeCooldown(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	guard := MissingGuard{now: func() time.Time { return now }, cooldown: time.Minute}
+	const id = "conversation"
+	if !guard.Observe(id, []string{"Read"}, true) {
+		t.Fatal("setup did not mark the conversation missing")
+	}
+
+	// Busy/origin/detach/pre-delivery branches only peek. Repeated aborts and time
+	// passing must not burn the one immediate rebuild opportunity.
+	for range 3 {
+		now = now.Add(20 * time.Second)
+		if !guard.RebuildPending(id) {
+			t.Fatal("an aborted send consumed the rebuild cooldown")
+		}
+	}
+	guard.MarkRebuildAttempted(id)
+	if guard.RebuildPending(id) {
+		t.Fatal("the confirmed rebuild did not start the cooldown")
 	}
 }
 
@@ -103,7 +129,7 @@ func TestMissingGuardIneligibleStartupsClearAndNeverArm(t *testing.T) {
 			if guard.Observe(id, []string{"Read"}, tc.eligible) {
 				t.Fatal("an ineligible startup reported a new warning")
 			}
-			if guard.RebuildDue(id) {
+			if guard.RebuildPending(id) {
 				t.Fatal("an ineligible startup left a rebuild pending")
 			}
 		})
@@ -118,10 +144,30 @@ func TestMissingGuardKeepsConversationsIndependent(t *testing.T) {
 	if guard.Observe("b", []string{"mcp__persona__kb_get"}, true) {
 		t.Fatal("b should be healthy")
 	}
-	if !guard.RebuildDue("a") {
+	if !guard.RebuildPending("a") {
 		t.Fatal("a should be due")
 	}
-	if guard.RebuildDue("b") {
+	if guard.RebuildPending("b") {
 		t.Fatal("b must not inherit a's missing state")
 	}
+}
+
+func TestMissingGuardConcurrentUse(t *testing.T) {
+	var guard MissingGuard
+	var wg sync.WaitGroup
+	for worker := range 16 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			id := fmt.Sprintf("conversation-%d", worker%4)
+			for step := range 200 {
+				guard.Observe(id, []string{"Read"}, step%3 != 0)
+				_ = guard.RebuildPending(id)
+				if step%7 == 0 {
+					guard.MarkRebuildAttempted(id)
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
 }

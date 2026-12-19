@@ -77,30 +77,47 @@ func (g *MissingGuard) Observe(id string, tools []string, eligible bool) bool {
 	return true
 }
 
-// RebuildDue reports whether the next idle send should reuse the stale-catalog restart
-// path. The first request for a newly missing conversation is due immediately. Every
-// later request inside the cooldown returns false, even if the process restart does not
-// clear the empty catalog.
-func (g *MissingGuard) RebuildDue(id string) bool {
+// RebuildPending reports whether the next idle send should reuse the stale-catalog restart
+// path. It is a pure peek: an aborted or busy send does not consume the cooldown. The caller
+// invokes MarkRebuildAttempted only once it is committed to replacing the process.
+func (g *MissingGuard) RebuildPending(id string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	state, ok := g.missing[id]
 	if !ok {
 		return false
 	}
-	now := time.Now()
-	if g.now != nil {
-		now = g.now()
+	if !state.tried {
+		return true
 	}
-	cooldown := g.cooldown
-	if cooldown <= 0 {
-		cooldown = DefaultRebuildCooldown
-	}
-	if state.tried && now.Sub(state.last) < cooldown {
-		return false
+	return g.nowLocked().Sub(state.last) >= g.cooldownLocked()
+}
+
+// MarkRebuildAttempted consumes the current rebuild opportunity after the caller has
+// passed every busy/detach/delivery guard and is about to stop the process. A later
+// startup that still lacks Persona tools then waits for the cooldown before another try.
+func (g *MissingGuard) MarkRebuildAttempted(id string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	state, ok := g.missing[id]
+	if !ok {
+		return
 	}
 	state.tried = true
-	state.last = now
+	state.last = g.nowLocked()
 	g.missing[id] = state
-	return true
+}
+
+func (g *MissingGuard) nowLocked() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+func (g *MissingGuard) cooldownLocked() time.Duration {
+	if g.cooldown > 0 {
+		return g.cooldown
+	}
+	return DefaultRebuildCooldown
 }

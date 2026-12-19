@@ -13,13 +13,13 @@ const DefaultQuickReadTimeout = 60 * time.Second
 // quickReadTimeout is a variable so tests can expire the path without waiting a minute.
 var quickReadTimeout = DefaultQuickReadTimeout
 
-// quickKBReadTools contains only read-only query/status tools. Writes, history plan
-// controls, human interactions and long-running jobs must stay on CallTimeout.
+// quickKBReadTools contains only pure read-only query/status tools. kb_relations is
+// deliberately absent: it mutates relation edges and sits behind the KBWrite guard.
+// Writes, history plan controls, human interactions and long-running jobs also stay on CallTimeout.
 var quickKBReadTools = map[string]struct{}{
 	"kb_search":         {},
 	"kb_get":            {},
 	"kb_list":           {},
-	"kb_relations":      {},
 	"kb_graph":          {},
 	"kb_agent_search":   {},
 	"kb_agent_read":     {},
@@ -29,7 +29,7 @@ var quickKBReadTools = map[string]struct{}{
 }
 
 // withToolCallTimeout applies the short read-only ceiling only to the explicit KB
-// query set. context.WithTimeoutCause still honors an earlier parent deadline, so a
+// query set. context.WithTimeout still honors an earlier parent deadline, so a
 // client cancellation or a shorter outer deadline always wins.
 func withToolCallTimeout(parent context.Context, name string) (context.Context, context.CancelFunc, bool) {
 	if _, ok := quickKBReadTools[name]; ok {

@@ -1511,7 +1511,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		idle := !p.workingLocked() && !p.releaseCompaction
 		p.mu.Unlock()
 		if idle {
-			missingMCPRebuild := n.missingPersonaMCP.RebuildDue(p.id)
+			missingMCPRebuild := n.missingPersonaMCP.RebuildPending(p.id)
 			mcpSchemaStale = n.staleCatalog(ctx, p) || missingMCPRebuild
 			// Registering the owner after an empty start can change the visible tools.
 			// Until Codex writes a rollout, this process is the only copy of the thread.
@@ -1733,6 +1733,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			if cleanCodex {
 				p.cx.cleanBackgroundTerminals(context.WithoutCancel(ctx))
 			}
+			n.missingPersonaMCP.MarkRebuildAttempted(id)
 			if roleChangeCodex || restartForRecovery || ordinaryCodex {
 				p.forgetTaskInventory()
 				p.stop()

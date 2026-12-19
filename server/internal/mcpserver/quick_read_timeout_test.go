@@ -7,12 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestQuickKBReadToolSetIsNarrow(t *testing.T) {
 	for _, name := range []string{
-		"kb_search", "kb_get", "kb_list", "kb_relations", "kb_graph",
+		"kb_search", "kb_get", "kb_list", "kb_graph",
 		"kb_agent_search", "kb_agent_read", "kb_folder_search", "kb_folder_read", "kb_history_status",
 	} {
 		if _, ok := quickKBReadTools[name]; !ok {
@@ -20,7 +21,7 @@ func TestQuickKBReadToolSetIsNarrow(t *testing.T) {
 		}
 	}
 	for _, name := range []string{
-		"ask_user", "task_review", "interaction_answer", "kb_update",
+		"ask_user", "task_review", "interaction_answer", "kb_update", "kb_relations",
 		"kb_history_plan", "kb_history_resume", "kb_history_stop", "mail_send",
 	} {
 		if _, ok := quickKBReadTools[name]; ok {
@@ -34,7 +35,7 @@ func TestWithToolCallTimeoutKeepsLongCallsAndEarlierParentDeadline(t *testing.T)
 	quickReadTimeout = time.Second
 	t.Cleanup(func() { quickReadTimeout = old })
 
-	for _, name := range []string{"ask_user", "task_review", "kb_update", "mail_send"} {
+	for _, name := range []string{"ask_user", "task_review", "kb_update", "kb_relations", "mail_send"} {
 		ctx, cancel, quick := withToolCallTimeout(context.Background(), name)
 		deadline, ok := ctx.Deadline()
 		cancel()
@@ -104,7 +105,7 @@ func TestHumanAndOrdinaryCallsOutliveTheKBShortTimeout(t *testing.T) {
 		dialNode = oldDial
 	})
 
-	for _, name := range []string{"ask_user", "task_review", "kb_update", "mail_send"} {
+	for _, name := range []string{"ask_user", "task_review", "kb_update", "kb_relations", "mail_send"} {
 		t.Run(name, func(t *testing.T) {
 			dialNode = func(ctx context.Context, _ any) ([]byte, error) {
 				select {
@@ -123,6 +124,34 @@ func TestHumanAndOrdinaryCallsOutliveTheKBShortTimeout(t *testing.T) {
 				t.Fatalf("%s was cut off by the KB timeout: error=%v text=%q", name, isError, text)
 			}
 		})
+	}
+}
+
+func TestKBSearchUnreachableNodeDoesNotGetReadOnlyRetryText(t *testing.T) {
+	oldDial := dialNode
+	oldRedial := callRedialFor
+	callRedialFor = 0
+	t.Cleanup(func() {
+		dialNode = oldDial
+		callRedialFor = oldRedial
+	})
+	dialNode = func(context.Context, any) ([]byte, error) {
+		return nil, nodeclient.ErrNoNode
+	}
+
+	out, rpcErr := handle(context.Background(), "test", toolsCallRequest("kb_search"))
+	if rpcErr != nil {
+		t.Fatalf("tools/call RPC error: %v", rpcErr)
+	}
+	text, isError := resultTextAndError(t, out)
+	if !isError {
+		t.Fatalf("unreachable-node result is not marked as an error: %s", text)
+	}
+	if !strings.Contains(text, "not reachable") {
+		t.Fatalf("text %q does not identify an unreachable node", text)
+	}
+	if strings.Contains(text, "Retrying is safe") || strings.Contains(text, "read-only query timeout") {
+		t.Fatalf("unreachable node was misreported as a read-only timeout: %q", text)
 	}
 }
 
