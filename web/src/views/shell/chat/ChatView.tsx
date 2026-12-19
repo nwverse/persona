@@ -246,6 +246,7 @@ import { externalOpening, openerOf } from "../../../lib/conversation-origins";
 import { usePersona } from "../../assistant/Persona";
 import { agentLabel } from "../../../lib/mentions";
 import { ChatStageContext, ChatTail, useChatBar, useComposerAction } from "../../../core/ChatSlots";
+import { watchStageCover } from "../../../ui/chat-stage-cover";
 import { standaloneOn, type ChatPageProps } from "../../../core/module-host";
 import { SCREEN_PAGE, showsScreen } from "../../../lib/screen-offer";
 import { ChatOnlyNote, FailureCard, ReadinessCard, useReadinessGate, type ReadinessGate } from "../../assistant/Readiness";
@@ -5747,7 +5748,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       </div>
       </div>
       <div data-chat-stage-side className="flex min-h-0 shrink-0 empty:hidden" />
-      <div data-chat-stage-cover className="absolute inset-0 z-20 empty:hidden" />
+      <div data-chat-stage-cover ref={watchStageCover} className="absolute inset-0 z-20 empty:hidden" />
       </div>
       </ViewLayer>
       </ChatStageContext.Provider>
