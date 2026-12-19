@@ -390,9 +390,9 @@ export function closeTempTab(page: WorkspacePage, fallback: (tab: Exclude<Worksp
 }
 
 function showNewTab(m: Memory, page: WorkspacePage) {
-  const blank: Panel = { kind: "new-tab", mid: page.mid, sid: page.sid };
-  remember(m, "temp", [blank]);
-  apply([blank]);
+  const stack: Panel[] = [{ kind: "new-tab", mid: page.mid, sid: page.sid }];
+  remember(m, "temp", stack);
+  apply(stack);
 }
 
 /** + beside the tabs: a New tab in the temporary tab's place (the next panel from outside replaces it, as any). */
