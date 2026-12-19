@@ -3112,6 +3112,35 @@ notification. Explicit requests for the user’s attention and completed replies
 An older Hub that omits the opt-in keeps the default and hides the new switch. Each change writes only its own field.
 `ChatBackgroundRoundsTests` covers the wire values and transcript projection.
 
+### Server background folds, unified grouping and continuous history (Phase 4A, #35466)
+
+- **Wire model**: `Fold` decodes optional `scope`, `rounds` and `categories` (`FoldCategoryCount`); a missing scope
+  reads as `"work"` (older hubs), `"background"` marks a server-side cross-turn summary, and an unknown scope or
+  category kind is kept and grouped under the notice category. `Fold.roundCount` falls back to the category counts.
+- **List reads**: in the default folded mode for the main conversation and its direction leader conversations,
+  `GET /items` list reads (`turns` and `before_seq`/`before_clear`) attach `fold_background=1`
+  (`AppModel.requestsBackgroundFolds`). Incremental `after_seq` syncs, `from_seq..through_seq` range and fold
+  expansion reads, export/full-log reads and the switch-off mode never send it; older hubs ignore the parameter.
+- **Unified summary row**: `ChatLines.groupBackgroundActivity` coalesces consecutive non-user background activity
+  between real user exchanges (and at the end) into one compact row built on `ChatRecordDisclosure`: client
+  background rounds (supervision, conversation relay, patrol/follow-up, scheduled task, extension info, task
+  notice, inbox auto-forward), server `KindFold(scope="background")` placeholders, settled approval/decision
+  rounds and automated routed/inbox feed receipts. The row shows total count and a category breakdown and opens
+  in place to the existing rows.
+- **Fail-visible boundary**: active pending cards (`ask_user`, `task_plan` with active interaction/tool/plan ids),
+  running live tail rounds, `urgent_call`, owner-quoted/subscribed sources, terminal refusals/interrupts/API
+  errors and plain `notify_user` rounds stay expanded. A settled approval/decision round collapses automatically
+  as `settled_approval`; a P1 notice without the owner’s words folds as background news.
+- **Lazy expansion**: tapping a server placeholder (or opening its group) fetches one range page with
+  `from_seq..through_seq&fold_work=1&lazy_images=1` (never `fold_background=1`), continues while `more` is true,
+  filters nested background placeholders, and caches the result by `fold.id` in `ChatStore.backgroundFoldStates`
+  (session memory only, never written to the disk cache). Inner work folds expand in the same session cache.
+- **Continuous history window**: `ChatCache` keeps a bounded contiguous tail window (2,000 items and the existing
+  byte budget); `loadEarlier` pages merge into it, trimming only from the oldest end and forcing `has_more = true`
+  when anything is dropped. Reopening a chat restores the cached window at once and syncs only the delta with
+  `after_seq`; automatic top-fill paging is capped at 4 pages per visit (`ChatView.autoOlderPageLimit`) so a
+  folded viewport cannot page in a loop.
+
 ## Agent follow-up settings (#7005)
 
 The web's Settings › Assistant groups "Starting tasks" and "Agent follow-up" (`web/src/views/settings/AssistantSettings.tsx`,
@@ -3673,6 +3702,10 @@ iPhone, iPad and Mac crashes go to the hub's `error_reports` (format and rules: 
 - **Queue and sending**: one JSON file a report in Application Support `error-reports/` (`<time ms>-<id>.json`), at most 50, at most 7 days old. A file, not UserDefaults: it is written right before the app dies. It is sent only to the hub of the group the hub-level pages show (the one picked, else the first), after each hello and each `machines` message; when its hello's `features` has no `error_reports`, the queue is deleted. Batches of ≤ 20 reports and ≤ 240 KB through `APIClient`; 2xx deletes the batch (and `{"enabled": false}` deletes the rest); 4xx drops it, except 408 / 429; 5xx or no answer keeps it for the next time. A retry sends the same `id`.
 - **New Chat check** (#2189): New Chat taken from a Persona conversation watches for the new-conversation page (`NewChatCheck`, Release too). When it has not appeared 1.5 s later, a report of kind `log`, level `warning` goes into the queue with one line of labels only: `new_chat_check from=<main|other> current_early=… current_late=<main|other|none> drawn_late=<chat|home>` (no text, no ids). The latest line, with its time, is also kept in UserDefaults `diag.newChat` and shown at the foot of Settings › About ("Last New Chat Check"), which has no such row until one was written: a hub without an `error_reports` extension drops the queue.
 - **Not yet** (#5621 phase 2): uploading the debug symbols (dSYMs) a backend needs to symbolicate, the Mac's main-thread exceptions (`NSApplicationCrashOnExceptions`, or reporting what AppKit catches), breadcrumbs, the watch (through the phone) and visionOS.
+
+### Sentry SDK (#35649)
+
+The iPhone and iPad app is getting the official Sentry SDK (sentry-cocoa) for crashes, hangs and screens, run only while the server offers `telemetry_sdk` ([protocol.md](../protocol/protocol.md) "Sentry SDK envelopes"); until #35649 lands nothing links it. Its framework comes through `apple/Packages/SentrySDK`, a package whose manifest declares one binary target: the 9.37.1 release's static `Sentry.xcframework`, with the URL and checksum Sentry's own manifest gives it. Not the sentry-cocoa package itself: its manifest declares seven prebuilt frameworks, and Swift Package Manager downloads every one of them (about 914 MB of zips for 9.37.1) plus a clone of the repository for each new build directory, where this one is an 88 MB zip. A new release is taken by changing both the URL and the checksum.
 
 ## Extension pack switches (#1830)
 

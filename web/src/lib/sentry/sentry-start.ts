@@ -7,12 +7,15 @@
 // It traces page loads, navigations, the app's own API requests (with `traceparent`, so the server continues the same
 // trace), Web Vitals, interactions (INP), long tasks and long animation frames, at the server's own trace ratio. It
 // takes the page's errors from lib/error-hook.ts's listeners (lib/error-reports.ts hands them over while it runs), so
-// they are reported once, here, and not to the server's error reports. An error also sends the masked replay of the
-// minute before it (lib/sentry/sentry-replay.ts, its own chunk). Everything passes lib/sentry/scrub.ts first.
+// they are reported once, here, and not to the server's error reports. It records a masked replay of the whole page
+// (lib/sentry/sentry-replay.ts, its own chunk) and, where the hub's Document-Policy allows the JS Self-Profiling API
+// (Chromium), profiles the page from the start until it closes, slow or not, inside a trace or not. Everything passes
+// lib/sentry/scrub.ts first.
 // Never throws.
 import {
   addBreadcrumb,
   breadcrumbsIntegration,
+  browserProfilingIntegration,
   browserSessionIntegration,
   browserTracingIntegration,
   captureException,
@@ -23,6 +26,7 @@ import {
   functionToStringIntegration,
   init,
   linkedErrorsIntegration,
+  uiProfiler,
   type BrowserOptions,
   type SeverityLevel,
 } from "@sentry/react";
@@ -31,7 +35,7 @@ import { api, ApiError } from "../api";
 import { BASE, stripBase } from "../base";
 import { parse } from "../router";
 import { entryBuild, pageType, regionOf, testidOp } from "../rum/names";
-import { scrubBreadcrumb, scrubEvent, scrubReplayEnvelope, scrubSpan, type Scrubbers } from "./scrub";
+import { scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubSpan, type Scrubbers } from "./scrub";
 
 export const SDK_FEATURE = "telemetry_sdk";
 /** The forwarding route, under the API (api() adds /api/v1). */
@@ -44,17 +48,23 @@ const OWN_REPORTS = /\/api\/v1\/(?:telemetry\/|error-reports)/;
 const KEEPALIVE_MOST = 60_000;
 /** A body bigger than this goes gzipped (Content-Encoding: gzip, which the server takes). */
 const GZIP_FROM = 16_384;
+/** How often the profiler hands over a chunk and starts the next. The SDK gives each JS profiler room for 3,000 samples
+ *  (30 s at its 10 ms interval) but only rotates them every 60 s, so on its own each minute's chunk stops sampling after
+ *  about half a minute (measured on the mock data at CPU 4x: 32 to 40 s of every 60). Rotating sooner keeps it whole. */
+const PROFILE_CHUNK_MS = 25_000;
+/** The items whose payload the transport scrubs itself (scrub.ts scrubEnvelope): replay recordings and profiles. */
+const SCRUBBED_ITEMS = /"type":"(?:replay_recording|profile_chunk|profile)"/;
 
 /** What the transport sends for an envelope: replay recordings scrubbed, and gzipped when it is big; null: not sent. */
 async function prepared(body: string | Uint8Array, s: Scrubbers): Promise<{ body: BodyInit; size: number; gzip: boolean } | null> {
   let bytes: Uint8Array;
   if (typeof body === "string") {
-    const text = body.includes('"type":"replay_recording"') ? scrubReplayEnvelope(body, s) : body;
+    const text = SCRUBBED_ITEMS.test(body) ? scrubEnvelope(body, s) : body;
     if (text === null) return null;
     bytes = new TextEncoder().encode(text);
   } else {
     // a binary envelope is one with a compressed recording, which cannot be scrubbed: never sent
-    if (new TextDecoder().decode(body).includes('"type":"replay_recording"')) return null;
+    if (SCRUBBED_ITEMS.test(new TextDecoder().decode(body))) return null;
     bytes = body;
   }
   if (bytes.length > GZIP_FROM && typeof CompressionStream === "function") {
@@ -140,9 +150,15 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
     };
     const build = entryBuild(Array.from(document.querySelectorAll<HTMLScriptElement>('script[type="module"][src]'), (s) => s.src), location.href);
     let stopped = false;
+    let stopReplay: (() => void) | null = null;
+    let rotate: ReturnType<typeof setInterval> | undefined;
     const stop = () => {
       if (stopped) return;
       stopped = true;
+      // the profiler and the recorder outlive close(), and the recorder sends past it: both are stopped first
+      clearInterval(rotate);
+      uiProfiler.stopProfiler();
+      stopReplay?.();
       void close(2_000).catch(() => {});
     };
     init({
@@ -161,6 +177,8 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
         dedupeIntegration(),
         breadcrumbsIntegration({ dom: true, fetch: true, xhr: true, history: true, sentry: false }),
         browserSessionIntegration(),
+        // the JS Self-Profiling API, where the hub's Document-Policy allows it (Chromium); off by itself elsewhere
+        browserProfilingIntegration(),
         browserTracingIntegration({
           beforeStartSpan: (options) => ({ ...options, name: pageOf(location.href) }),
           shouldCreateSpanForRequest: (url) => !OWN_REPORTS.test(url),
@@ -171,10 +189,16 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
           linkPreviousTrace: "in-memory",
         }),
       ],
+      // every error; traces at the server's own ratio
+      sampleRate: 1,
       tracesSampleRate: ratio,
-      // replay on error only (lib/sentry/sentry-replay.ts): never a whole session
-      replaysSessionSampleRate: 0,
+      // the whole session replayed (lib/sentry/sentry-replay.ts); the on-error rate is for a session left out, and none is
+      replaysSessionSampleRate: 1,
       replaysOnErrorSampleRate: 1,
+      // the whole page profiled, started below and never stopped while the SDK runs, sent as a chunk every
+      // PROFILE_CHUNK_MS
+      profileSessionSampleRate: 1,
+      profileLifecycle: "manual",
       tracePropagationTargets: [new RegExp(`^${escapeRegExp(BASE)}/api/v1/(?!telemetry/|error-reports)`)],
       propagateTraceparent: true,
       maxBreadcrumbs: 50,
@@ -182,10 +206,18 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
       beforeSend: (event) => scrubEvent(event, scrubbers),
       beforeSendSpan: (span) => scrubSpan(span, scrubbers),
     });
+    uiProfiler.startProfiler();
+    if (typeof (globalThis as { Profiler?: unknown }).Profiler === "function") {
+      // stopping sends the chunk so far; starting at once begins the next under the same profiler id
+      rotate = setInterval(() => {
+        uiProfiler.stopProfiler();
+        uiProfiler.startProfiler();
+      }, PROFILE_CHUNK_MS);
+    }
     // the replay's own chunk, once the SDK runs
     void import("./sentry-replay")
       .then((m) => {
-        if (!stopped) m.addReplay(scrubbers);
+        if (!stopped) stopReplay = m.addReplay(scrubbers);
       })
       .catch(() => {});
     return {
