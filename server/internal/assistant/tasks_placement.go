@@ -311,11 +311,13 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	shareDel := t.shareDelegation
 	t.shareDelegation = nil
+	replayLauncher := ""
 	if t.startAttempt != nil || t.reconnectReplay {
 		policy := t.MachinePolicy
 		t.MachinePolicy = machineFixed
 		if t.startAttempt != nil {
 			t.Machine = t.startAttempt.Machine
+			replayLauncher = t.verifiableAttemptLauncher()
 		}
 		defer func() { t.MachinePolicy = policy }()
 	}
@@ -344,6 +346,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	if err := s.checkTodoStartReadiness(ctx, *t); err != nil {
 		return "", "", err
+	}
+	if t.startAttempt != nil && replayLauncher == "" {
+		return s.reconcileKeyedOutcome(ctx, t, &rpc.Error{Code: proto.CodeStartOutcomeUnknown, Message: i18n.T(s.lang(ctx), "assistant-tasks.start_outcome_unknown")}, false)
 	}
 	if (t.HandoffID != "" || t.HandoffOperationID != "") && (t.Permission != "" || t.Readonly) {
 		t.preservePermission = true
@@ -383,6 +388,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		t.Resolved = nil
 	}
 	t.startFilled, t.startNamed = models.StartFill{}, models.StartNamed{}
+	if replayLauncher != "" {
+		origTier, origDefaulted := t.Tier, t.defaulted
+		t.Launcher, t.Tier, t.Runtime, t.Channel, t.defaulted = replayLauncher, "", "", "", false
+		defer func() { t.Tier, t.defaulted = origTier, origDefaulted }()
+	}
 	// A self-planning constraint applies only while a policy rule asks for it on this try.
 	t.planFirst = false
 	params := map[string]any{"model_source": planModelSource(*t), "launcher": t.Launcher, "model": t.Model, "effort": t.Effort, "speed": t.Speed, "tier": t.Tier}
@@ -425,17 +435,22 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.admissionRelease, t.admissionClaimMachine = nil, ""
 		}
 	}()
+	resolveCtx := models.WithRetryDeferUnhealthy(ctx, retry, t.autoRetrying)
 	placedEarly := t.Tier == "" && !t.canReroute() && t.Machine != "" && !s.collaborationRolesEnabled(ctx)
 	if placedEarly {
 		if m, err = s.placePlanStart(ctx, t, own, params, retry); err != nil {
 			return "", "", err
 		}
-		resolved, tierPickRes, fit, _, err = s.resolvePlanTask(models.WithRetryDeferUnhealthy(ctx, retry, t.autoRetrying), t, launchadapt.DraftFromTaskPlan, keep, &m)
+		resolved, tierPickRes, fit, _, err = s.resolvePlanTask(resolveCtx, t, launchadapt.DraftFromTaskPlan, keep, &m)
 	} else {
-		resolved, tierPickRes, fit, _, err = s.resolvePlanTask(models.WithRetryDeferUnhealthy(ctx, retry, t.autoRetrying), t, launchadapt.DraftFromTaskPlan, keep)
+		resolved, tierPickRes, fit, _, err = s.resolvePlanTask(resolveCtx, t, launchadapt.DraftFromTaskPlan, keep)
 	}
 	if err != nil {
-		return "", "", s.models().FixedQuotaRefusal(ctx, t.Machine, placementrank.IsFixed(t.MachinePolicy), err)
+		err = s.models().FixedQuotaRefusal(ctx, t.Machine, placementrank.IsFixed(t.MachinePolicy), err)
+		if t.startAttempt != nil {
+			return s.reconcileKeyedOutcome(ctx, t, err, false)
+		}
+		return "", "", err
 	}
 	s.models().ApplyResolvedToParams(ctx, resolved, params)
 	t.Dispatch, t.tierChoice = nil, tierPickRes
@@ -563,7 +578,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		s.applyStartExtras(ctx, t, caller, facts, defaults, fit.Agent, params, presetNote)
 	}
 	defaultGoal := s.applyStartGoal(ctx, t, defaults, withDefaults, fit.Agent, defaultGoalRefusedOn(m, params, fit), params)
-	if placementrank.IsFixed(t.MachinePolicy) || (t.Tier != "" && !t.startFilled.Preset) || retry || t.autoRetrying {
+	if t.startAttempt == nil && (placementrank.IsFixed(t.MachinePolicy) || (t.Tier != "" && !t.startFilled.Preset) || retry || t.autoRetrying) {
 		launcher := s.models().StartLauncher(ctx, t.Launcher)
 		r, bad := s.models().LauncherUnusableNow(ctx, m.ID, launcher)
 		if bad && r.Kind == models.ErrKindUsageLimit && tierPickRes != nil {
@@ -701,6 +716,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		entry = s.taskEntryWithHost(ctx, m.ID, fit, entryHost)
 	}
 	entry.Readonly = t.Readonly
+	contract, committed := s.committedBriefOfTodo(t.TodoID)
+	if !committed && t.Brief != nil {
+		contract = *t.Brief
+	}
 	criteria := t.DoneWhen
 	if t.Role != roleLeader {
 		criteria = workerPromptCriteria(t)
@@ -712,7 +731,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		entry.Language = language
 		rules = append(rules, prompts.RenderSlimTaskHandoff(prompts.SlimTaskHandoff{
 			TaskHandoff: entry, HasTodo: t.TodoID != "", UnderLeader: t.Parent != "",
-			Continues: promptContinues, Investigation: investigation, PlanFirst: t.planFirst,
+			Continues: promptContinues, Investigation: investigation, PlanFirst: t.planFirst, DeliveryPRHint: !t.Readonly && prompts.DeliveryPRHintAllowed(string(contract.WorkModeNow)),
 		}))
 	} else {
 		if len(t.DoneWhen) > 0 { // what the supervisor will check (supervise.go)
@@ -733,10 +752,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		rules = append(rules, slimWorkerTaskFiles(t, language))
 	} else {
 		rules = append(rules, prompts.RenderTaskFiles(language))
-	}
-	contract, committed := s.committedBriefOfTodo(t.TodoID)
-	if !committed && t.Brief != nil {
-		contract = *t.Brief
 	}
 	delivery := !t.Readonly && s.deliveryGateForMode(ctx, contract.CompletionModeNow) == deliveryGateLive
 	if delivery {
@@ -880,8 +895,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		Instead *proto.StartInstead `json:"instead"`
 	}
 	picked, _ := params["launcher"].(string)
+	startLauncher := s.models().StartLauncher(ctx, picked)
 	if t.canWaitForReconnect() && (t.startAttempt != nil || t.StartOpID == "" && s.supportsStartIdempotency(m)) {
-		if err := s.ensureStartAttempt(ctx, t, m.ID); err != nil {
+		if err := s.ensureStartAttempt(ctx, t, m.ID, startLauncher); err != nil {
 			return "", "", err
 		}
 		params["idempotency_key"] = t.startAttempt.Key
@@ -986,7 +1002,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		if !t.usesPreparedWorkspace() {
 			if t.launchAttempted != nil {
-				t.launchAttempted.Store(true)
+				bindCtx = context.WithValue(bindCtx, launchAttemptedKey{}, t.launchAttempted)
 			}
 			return s.call(bindCtx, m.ID, DeviceSessionStart, params, &res)
 		}
@@ -1070,8 +1086,12 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if err == errGatewayTaskHandled || errors.As(err, &stateErr) || errors.As(err, &blocked) || errors.As(err, &holdErr) {
 			return "", "", err
 		}
-		s.models().RecordStartFailure(ctx, m.ID, s.models().StartLauncher(ctx, picked), err)
-		if t.startAttempt != nil && (startAttemptUnconfirmed(err) || s.reconnectStartError(ctx, *t, err)) {
+		attrLauncher := startLauncher
+		if t.startAttempt != nil && t.startAttempt.Launcher != "" {
+			attrLauncher = t.startAttempt.Launcher
+		}
+		s.models().RecordStartFailure(ctx, m.ID, attrLauncher, err)
+		if t.startAttempt != nil && (startfailure.AttemptUnconfirmed(err, startResultUnknown(err), nodeDelivered(err)) || s.reconnectStartError(ctx, *t, err)) {
 			return "", "", err // only replay the saved key on its original computer
 		}
 		if _, dedicated := t.dedicatedWorkspaceDir(); refusedWith(err, proto.CodeWorkspaceSessionActive) && dedicated {
@@ -1265,6 +1285,9 @@ func (s *Service) adoptTaskStartSessionUntil(ctx context.Context, m Device, laun
 func (s *Service) updatePlanTask(ctx context.Context, planID string, i int, t PlanTask) {
 	launch := t.storedLaunch()
 	if err := s.patchPlanTask(ctx, planID, i, func(pt *PlanTask) {
+		if t.TodoID != "" && !sameStartSettlement(*pt, t) {
+			return
+		}
 		pt.Machine, pt.Cwd, pt.Why = t.Machine, t.Cwd, t.Why
 		if t.Placement != nil {
 			pt.Placement = t.Placement

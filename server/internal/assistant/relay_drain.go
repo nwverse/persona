@@ -455,6 +455,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 	if s.stopping.Load() {
 		return
 	}
+	s.releaseHolds(list)
 	if !s.autoSupervisionOn(context.Background()) {
 		// A node that reconnects may still hold supervision input in its conversations' queues from before the switch was
 		go s.cancelNodeSupervision(context.Background(), machine, slices.Clone(list))
@@ -555,7 +556,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			held[id] = wait
 			continue
 		}
-		if msg := b.st.Queue[id][i]; supervisequeue.HoldForSession(&c, msg.Tool == superviseTool, msg.Continuation) {
+		if msg := b.st.Queue[id][i]; supervisequeue.HoldForSessionInto(held, id, &c, msg.Tool == superviseTool, msg.Continuation, now) {
 			continue
 		}
 		last, stuck := b.stuck[id]
@@ -984,7 +985,7 @@ func (s *Service) drainIfIdle(ctx context.Context, machine, id string) {
 	}
 }
 func (s *Service) recordSetupFailureLocked(machine, id string, err error, now time.Time) (time.Duration, func(context.Context)) {
-	code, _ := relayErrCode(err)
+	code := supervisequeue.SetupErrorCode(err)
 	b := &s.relays
 	wait := b.setup.Record(id, machine, code, relayRetryGap, supervisequeue.SetupBackoffMaxFor(code, relaySetupBackoffMax), now)
 	if !supervisequeue.SetupNoticeDue(code, b.setup.Fails(id)) || !s.relayLocked(context.Background()) {
@@ -1036,7 +1037,7 @@ func (s *Service) resumeSetupRelays(ctx context.Context, machine, sid string, cl
 		}
 		return machine == "" || recordedMachine == "" || s.sameMachine(recordedMachine, machine)
 	}
-	convs, machines := b.setup.ClearMatching(match)
+	convs, machines := b.setup.ClearMatching(sid, match)
 	if clearNotice && s.relayLocked(ctx) && len(b.st.SetupNotified) > 0 {
 		changed := false
 		for _, conv := range slices.Collect(maps.Keys(b.st.SetupNotified)) {

@@ -794,7 +794,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	finishStart := s.beginAssistantStartSpace(machine, p.Space, p.NewSessionID)
 	defer finishStart()
 	pendingPageStart := s.beginPageRoutineStart(ctx, machine, p, main)
-	defer func() { s.finishPageRoutineStart(ctx, pendingPageStart, err) }()
+	defer func() { s.pageRoutine().Finish(ctx, pendingPageStart, err) }()
 	if p.Origin == OriginAside { // a runtime side picks its id before originSet can hold it (aside_policy.go)
 		defer s.startingAssistants.BeginAside(s.canonical(machine), p.OriginRef)()
 	}
@@ -857,7 +857,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 		guestAdopted = true
 	}
 	sess.Origin, sess.OriginRef, sess.OpenedBy = firstNonEmpty(p.Origin, OriginUser), p.OriginRef, p.OpenedBy
-	if err = s.bindPageRoutineStart(ctx, pendingPageStart, sess.MachineID, sess.SessionID); err != nil {
+	if err = s.pageRoutine().Bind(ctx, pendingPageStart, sess.MachineID, sess.SessionID); err != nil {
 		return sess, err
 	}
 	s.noteOrigin(ctx, sess.SessionID, convOrigin{MachineID: sess.MachineID, Origin: sess.Origin, Ref: sess.OriginRef, Ext: sess.OpenedBy, Visitor: p.Visitor})
@@ -1778,7 +1778,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		}
 	}
 	if err == nil && said {
-		if owner && (p.Human || p.ReplyInput) && !marked && id != "" {
+		if owner && (p.Human || p.ReplyInput || p.ChannelOwner) && !marked && id != "" {
 			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), p.MachineID, p.SessionID, id, text)
 			finalText, _ := params["text"].(string)
 			s.turnResumeComponent().RecordOwner(ctx, p.MachineID, p.SessionID, id, finalText, params)
@@ -2070,6 +2070,11 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 		// taking over and the message go to its own agent after all.
 		followsSetting, handedOff = false, true
 	}
+	// The background supervisor runs under its own purpose (which follows Main chat until it is set apart), whoever
+	// writes to it: the hub's relays already do (RelayBackgroundModel), so a message typed to it must too. Its default
+	// is resolved once: what the profile check below reads is what def.Apply puts on the message.
+	purpose := s.conversationModelPurpose(ctx, machine, sid)
+	def := s.models().DefaultOf(purpose)
 	if l == "" {
 		c, known := s.session(ctx, machine, sid)
 		if known && c.SourceKind == proto.SourceRuntime {
@@ -2094,7 +2099,7 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 			}
 		}
 		// Following a default that would leave the managed profile the session runs in keeps its connection instead.
-		followsSetting = followsSetting && !(known && s.models().DefaultLeavesProfile(ctx, machine, s.conversationModelPurpose(ctx, machine, sid), c.Launcher))
+		followsSetting = followsSetting && !(known && s.models().DefaultLeavesProfile(ctx, machine, def, c.Launcher))
 		if known && !followsSetting {
 			l = c.Launcher // no launcher picked: the one this conversation runs
 			if l != "" {
@@ -2130,17 +2135,12 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 		return err
 	}
 	pickedLauncher := l != ""
-	// The background supervisor runs under its own purpose (which follows Main chat until it is set apart), whoever
-	// writes to it: the hub's relays already do (RelayBackgroundModel), so a message typed to it must too.
-	purpose := s.conversationModelPurpose(ctx, machine, sid)
 	if pickedLauncher {
 		if err := s.models().ApplyPickedModel(ctx, p); err != nil {
 			return err
 		}
-	} else {
-		if err := preservePermissionMode(p, func() error { return s.models().ApplyModel(ctx, purpose, p) }); err != nil {
-			return err
-		}
+	} else if err := preservePermissionMode(p, func() error { return def.Apply(ctx, p) }); err != nil {
+		return err
 	}
 	if purpose == models.PurposeMain {
 		if err := s.models().MainDefaultExecution(ctx, machine, sid, p); err != nil {

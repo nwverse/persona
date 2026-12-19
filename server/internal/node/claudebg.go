@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -270,7 +271,7 @@ func (n *Node) claudeSessionsIn(procs []claudeProc, seen map[string]bool, livePa
 		if desktopArchived && !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
 			settleDownstreamArchived(&s)
 		}
-		hasActiveCard := n.activeAsks.Active(id) || n.ccPlugins.hasActivePermission(id)
+		hasActiveCard := n.activeAskTable().Active(id) || n.ccPlugins.hasActivePermission(id)
 		hasPublishedAsk := s.Capabilities != nil && s.Capabilities.Send && s.PaneID == "" && n.cx.hasOutsideAsk(id)
 		// Reconcile the pane-less held records before deriving the card capability (#26490): a record whose
 		// message was taken or whose Held-dialog episode ended on the computer is pruned, so the Approve grant
@@ -434,7 +435,7 @@ func (n *Node) sendOutsidePriority(ctx context.Context, id, text string, images 
 	}
 	pane := outsidePane(c)
 	slash := strings.HasPrefix(strings.TrimSpace(text), "/")
-	if slash && (!ccPluginSafeSlash(text) || ownerDeliveryOf(ctx) == nil || forced != "" || pane != "" || len(images) > 0) {
+	if slash && (!claude.CCPluginSafeSlash(text) || ownerDeliveryOf(ctx) == nil || forced != "" || pane != "" || len(images) > 0) {
 		// Commands require native plugin owner input; the peer inbox and outside tmux route do not run them.
 		return true, refusal(peerCommand, peerCommandMsg, nil)
 	}

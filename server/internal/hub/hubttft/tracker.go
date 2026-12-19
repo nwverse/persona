@@ -1,6 +1,7 @@
-// Package hubttft is the hub's bounded, zero-background-polling streaming TTFT observer. It acts as a fallback
-// when a node or runtime does not attach ttft_ms natively, and preserves any node-provided ttft_ms untouched.
-// Historical replays without an observed live turn stay nil.
+// Package hubttft holds the hub's latency observers: a send's phase timings (timing.go), and the bounded,
+// zero-background-polling streaming TTFT observer (Tracker). The observer is a fallback when a node or runtime does not
+// attach ttft_ms natively, and preserves any node-provided ttft_ms untouched. Historical replays without an observed
+// live turn stay nil.
 //
 //persona:layer library
 package hubttft
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 const (
@@ -125,6 +127,7 @@ func (t *Tracker) FirstToken(machineID, sessionID string, now time.Time) (int64,
 		st.awaitingItemID = ""
 		return 0, false
 	}
+	telemetry.FirstToken(ms)
 	st.touchedAt = now
 	// If the turn's first assistant item already arrived before this delta, bind it immediately so
 	// subsequent latest-page or history reads return the observed ttft_ms without re-binding later items.
