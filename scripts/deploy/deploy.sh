@@ -188,14 +188,50 @@ web_deps() {
 # nothing is installed, and its output is printed (the prebuild privacy scan prints its hits on stdout).
 build_web() {
   [ -f ../web/package.json ] || return 0
-  (cd ../web && web_deps && npm run "$web_script")
+  (cd ../web && web_deps && PERSONA_WEB_OFFSETS="${web_offsets:-}" PERSONA_WEB_SOURCEMAPS="${web_maps:-}" npm run "$web_script")
+}
+
+# upload_web_maps: the web build's scripts and source maps (written to $web_maps, never to web/dist) sent to the
+# Sentry-compatible backend the machine's environment configures (scripts/release/upload_sourcemaps.py,
+# docs/operations/release.md "Debug symbols"). A deploy never stops for them: a failure is one warning.
+upload_web_maps() {
+  [ -n "${web_maps:-}" ] && [ -d "$web_maps" ] || return 0
+  python3 ../scripts/release/upload_sourcemaps.py "$web_maps" ../web/dist || echo "warning: the web build's source maps were not uploaded (above); deploying on" >&2
+}
+
+# relink_manager <index>: the hub platform's personad and persona-manager linked again with the web build's index of its
+# script files built in (server/internal/telemetry/webindex, docs/web/web.md "Telemetry"), so the hub's manager names a
+# long frame's source file. build_go linked them before the web build had written it (the two run side by side); only
+# the index's package changed, so this compiles that package and links two programs, for one platform.
+relink_manager() {
+  local index=internal/telemetry/webindex/data/offsets.json started=$SECONDS p pids=() rc=0 i
+  cp "$1" "$index" || return 1
+  for p in personad persona-manager; do
+    GOOS=${hub_plat%-*} GOARCH=${hub_plat#*-} CGO_ENABLED=0 \
+      go build -tags "$TAGS" -trimpath -ldflags "$LDFLAGS" -o "bin/$p-$hub_plat" "./cmd/$p" &
+    pids+=("$!")
+  done
+  for i in "${pids[@]}"; do wait "$i" || rc=$?; done
+  rm -f "$index"
+  [ "$rc" = 0 ] || { echo "go build failed (personad / persona-manager with the web build's script index)" >&2; return "$rc"; }
+  for p in personad persona-manager; do adhoc_identifiers "bin/$p-$hub_plat"; done
+  echo "relinked personad and persona-manager ($hub_plat) with the web build's script index in $((SECONDS - started))s"
 }
 
 # Wait for both jobs even if one fails. Keep the deploy lock until neither can write to bin/ or dist/.
 build_assets() {
   local go_pid= web_pid= go_status=0 web_status=0
   build_dir=$(mktemp -d)
-  trap 'rm -rf "$build_dir"' EXIT
+  trap 'rm -rf "$build_dir"; rm -f internal/telemetry/webindex/data/offsets.json' EXIT
+  # When this deploy builds both the web client and the hub's programs, the web build writes its script index here
+  # for relink_manager.
+  web_offsets=
+  if [ -n "${hub_plat:-}" ] && [ "${TARGETS[*]}" != web ] && [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then
+    web_offsets="$build_dir/offsets.json"
+  fi
+  # and its scripts with their source maps for the backend (upload_web_maps), removed with the build directory
+  web_maps=
+  if [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then web_maps="$build_dir/sourcemaps"; fi
   if [ "${TARGETS[*]}" != web ]; then
     build_go "$build_dir/packages" >"$build_dir/go.log" 2>&1 &
     go_pid=$!
@@ -221,6 +257,10 @@ build_assets() {
     read -ra PACKAGES < "$build_dir/packages"
     cat "$build_dir/go.log"
   fi
+  if [ -n "$web_offsets" ] && [ -s "$web_offsets" ]; then
+    relink_manager "$web_offsets" || { echo "go: build failed (output above); nothing was deployed" >&2; exit 1; }
+  fi
+  upload_web_maps
   rm -rf "$build_dir"
   trap - EXIT
   if [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then echo "built web"; fi
