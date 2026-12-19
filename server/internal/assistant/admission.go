@@ -269,7 +269,7 @@ func (s *Service) machineFacts(machineID string) (facts loadadmit.ResourceFacts,
 }
 
 // dynamicSlots evaluates headroom from the current facts plus recent-start and claim reservations.
-func (s *Service) dynamicSlots(machineID string, facts loadadmit.ResourceFacts, lim admissionLimits, claims int) loadadmit.Result {
+func (s *Service) dynamicSlots(machineID string, facts loadadmit.ResourceFacts, lim admissionLimits, claims int, resolved ...loadadmit.ExternalReading) loadadmit.Result {
 	budget := loadadmit.SessionBudget(lim.Workload, lim.SessionMemoryBytes())
 	reserved := loadadmit.ReservedMemory(s.admission.reservations.Memory(machineID, time.Now()), claims, budget)
 	var samples []float64
@@ -277,7 +277,7 @@ func (s *Service) dynamicSlots(machineID string, facts loadadmit.ResourceFacts, 
 		samples = s.admission.loads.Observe(machineID, facts.SampleT(), *facts.Load1())
 	}
 	in := loadadmit.SlotInput(facts, lim.Workload, lim.MinMemory(), reserved, lim.MaxSwap(), samples).
-		WithSessionMemory(lim.SessionMemoryBytes()).WithExternalReading(loadadmit.ReadExternalSignals(lim.ExternalSignals(), time.Now()))
+		WithSessionMemory(lim.SessionMemoryBytes()).WithExternalReading(loadadmit.ExternalReadingFromSnapshot(facts.External(), lim.ExternalSignals(), time.Now(), resolved...))
 	return loadadmit.Evaluate(in)
 }
 
@@ -336,7 +336,7 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 	// line counts working sessions from the fleet snapshot when one exists, not idle runtime processes.
 	working, hasWorking := s.workingSessions(machineID)
 	memory := loadadmit.NewMemoryPolicy(lim.MinMemory(), lim.Workload, lim.SessionMemoryBytes(),
-		s.admission.reservations.Memory(machineID, time.Now()), claims, loadadmit.ReadExternalSignals(lim.ExternalSignals(), time.Now()))
+		s.admission.reservations.Memory(machineID, time.Now()), claims, loadadmit.ExternalFromSample(facts.External(), lim.ExternalSignals(), time.Now()))
 	for _, v := range loadadmit.CoreViolations(facts, lim.MinMemory(), lim.MaxProcs(), lim.LoadPerCore(), lim.MaxSwap(),
 		claims, working, hasWorking, memory) {
 		hit(admissionline.Message(v.Key(), v.Args()))
@@ -357,7 +357,7 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 		hit(admissionline.Message(v.Key(), v.Args()))
 	}
 	if lim.Dynamic == admissionline.DynamicSlotsOn {
-		slots := s.dynamicSlots(machineID, facts, lim, claims).Total()
+		slots := s.dynamicSlots(machineID, facts, lim, claims, memory.ExternalReading()).Total()
 		if slots < 1 {
 			hit(admissionline.Message("assistant-tasks.admission_slots", i18n.Args{
 				"workload": firstNonEmpty(lim.Workload, loadadmit.WorkloadStandard)}))

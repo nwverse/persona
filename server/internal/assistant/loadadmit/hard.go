@@ -2,6 +2,7 @@ package loadadmit
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/runtimebusy"
@@ -40,6 +41,7 @@ type MemoryPolicy struct {
 	hostBlocked   bool
 	hostAvailable int64
 	hostThreshold int64
+	external      ExternalReading
 }
 
 // NewMemoryPolicy resolves the session budget once and keeps the larger of the warm-up ledger and the active-claim
@@ -57,13 +59,25 @@ func NewMemoryPolicy(floor int64, workload string, override *int64, ledger int64
 		hardReserve:   (override != nil && *override > 0) || heavy > 0,
 		reserved:      saturatingAdd(ReservedMemory(ledger, claims, perSession), heavy),
 		hostBlocked:   reading.HostBlocked(),
-		hostAvailable: reading.HostAvailableBytes(), hostThreshold: reading.HostThresholdBytes()}
+		hostAvailable: reading.HostAvailableBytes(), hostThreshold: reading.HostThresholdBytes(),
+		external: reading}
 }
+
+// ExternalReading is the single snapshot policy this decision resolved for the hard and dynamic lines.
+func (p MemoryPolicy) ExternalReading() ExternalReading { return p.external }
 
 // ReservedMemory returns the effective recent-start reservation. Claims cover starts whose warm-up note expired or
 // whose admission used another mode; max avoids counting the same start in both views.
 func ReservedMemory(ledger int64, claims int, perSession int64) int64 {
-	return max(ledger, int64(claims)*max(perSession, 0), 0)
+	reserved := max(ledger, 0)
+	if claims <= 0 || perSession <= 0 {
+		return reserved
+	}
+	claimBytes := int64(claims)
+	if claimBytes > math.MaxInt64/perSession {
+		return math.MaxInt64
+	}
+	return max(reserved, claimBytes*perSession)
 }
 
 // Slots applies the same memory-slot formula as dynamic scoring.

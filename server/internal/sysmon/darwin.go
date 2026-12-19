@@ -203,7 +203,7 @@ func NewCollector(ctx context.Context) Collector {
 		c.vm = nil
 		c.mu.Unlock()
 	}, "vm_stat", every)
-	return c
+	return withExternalSignals(c)
 }
 
 func (c *darwinCollector) Close() { c.cancel() }

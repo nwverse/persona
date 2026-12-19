@@ -370,29 +370,14 @@ func validateExternalSignals(signals map[string]assistantwire.ExternalSignalConf
 		if strings.TrimSpace(machine) == "" {
 			return fmt.Errorf("external_signals entries need a computer id")
 		}
-		if p := strings.TrimSpace(sig.HeavyJobsPath); p != "" && !validRepoCheckoutPath(p) {
-			return fmt.Errorf("external_signals for %s: heavy_jobs_path must be absolute without .. segments", machine)
-		}
 		if sig.HeavyJobsMaxAgeSeconds < 0 || sig.HeavyJobsMaxAgeSeconds > 86400 {
 			return fmt.Errorf("external_signals for %s: heavy_jobs_max_age_seconds must be between 0 and 86400", machine)
-		}
-		if sig.HeavyJobsRampSeconds < 0 || sig.HeavyJobsRampSeconds > 86400 {
-			return fmt.Errorf("external_signals for %s: heavy_jobs_ramp_seconds must be between 0 and 86400", machine)
-		}
-		if p := strings.TrimSpace(sig.HostMemoryPath); p != "" && !validRepoCheckoutPath(p) {
-			return fmt.Errorf("external_signals for %s: host_memory_path must be absolute without .. segments", machine)
 		}
 		if sig.HostMemoryMaxAgeSeconds < 0 || sig.HostMemoryMaxAgeSeconds > 86400 {
 			return fmt.Errorf("external_signals for %s: host_memory_max_age_seconds must be between 0 and 86400", machine)
 		}
 		if sig.HostMemoryMinAvailableBytes < 0 {
 			return fmt.Errorf("external_signals for %s: host_memory_min_available_bytes must not be negative", machine)
-		}
-		if strings.TrimSpace(sig.HostMemoryPath) != "" && sig.HostMemoryMinAvailableBytes <= 0 {
-			return fmt.Errorf("external_signals for %s: host_memory_min_available_bytes must be positive with host_memory_path", machine)
-		}
-		if strings.TrimSpace(sig.HostMemoryPath) == "" && sig.HostMemoryMinAvailableBytes > 0 {
-			return fmt.Errorf("external_signals for %s: host_memory_min_available_bytes needs host_memory_path", machine)
 		}
 	}
 	return nil

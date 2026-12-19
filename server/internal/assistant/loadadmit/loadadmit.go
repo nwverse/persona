@@ -321,16 +321,18 @@ func Evaluate(in Input) Result {
 const UnlimitedSlots = 1 << 20
 
 // MemorySlots returns floor((available-floor-reserved)/perSlot), clamped at zero. perSlot must be
-// positive; an invalid budget yields zero rather than a division by zero.
+// positive; an invalid budget yields zero rather than a division by zero. Subtraction is staged so extreme
+// reservations or a negative available reading can never underflow into a huge positive slot count.
 func MemorySlots(available, floor, reserved, perSlot int64) int {
-	if perSlot <= 0 {
+	if perSlot <= 0 || available <= max(floor, 0) {
 		return 0
 	}
-	headroom := available - max(floor, 0) - max(reserved, 0)
-	if headroom <= 0 {
+	rem := available - max(floor, 0)
+	reserved = max(reserved, 0)
+	if rem <= reserved {
 		return 0
 	}
-	return int(headroom / perSlot)
+	return int((rem - reserved) / perSlot)
 }
 
 // CPUSlots returns floor((cores*targetLoad-load)/perSlot), clamped at zero. A nil/unreported load
@@ -590,9 +592,9 @@ func ReservationBytes(starts []Start, now time.Time) int64 {
 			continue
 		}
 		if st.memoryBytes > 0 {
-			total += st.memoryBytes
+			total = saturatingAdd(total, st.memoryBytes)
 		} else {
-			total += SessionBudget(st.workload, nil)
+			total = saturatingAdd(total, SessionBudget(st.workload, nil))
 		}
 	}
 	return total

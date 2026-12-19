@@ -79,7 +79,7 @@ type windowsCollector struct {
 }
 
 // NewCollector starts sampling (nothing runs between samples on Windows).
-func NewCollector(ctx context.Context) Collector { return &windowsCollector{} }
+func NewCollector(ctx context.Context) Collector { return withExternalSignals(&windowsCollector{}) }
 
 func (c *windowsCollector) Close() {}
 

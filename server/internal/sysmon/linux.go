@@ -77,7 +77,7 @@ func NewCollector(ctx context.Context) Collector {
 	if smi, err := exec.LookPath("nvidia-smi"); err == nil {
 		collector.gpus = newNvidiaCollector(ctx, smi)
 	}
-	return collector
+	return withExternalSignals(collector)
 }
 
 func (c *linuxCollector) Close() {
