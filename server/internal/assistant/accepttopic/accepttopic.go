@@ -24,7 +24,7 @@ import (
 // approval ("通过") or a card option never matches. This deliberately errs
 // toward answering the owner: a free question reaching the main conversation
 // is better than a stale "already handled" receipt.
-var newQuestionPattern = lazyre.New(`[?？]|@|有没有|是不是|能不能|可不可以|行不行|好不好|对不对|怎么|怎样|为什么|为啥|什么|啥|哪里|哪儿|哪个|哪些|哪样|哪种|多少|是否|能否|可否|难道|谁|几个|几次|几号|几点|几分|几名|几位|几种|几回|[吗呢嘛](?:[。.!！\s]|$)|(?i)\b(what|why|how|when|where|who|which|whether|whom|whose|is there|are there|can you|could you|would you|do you|does it|did you|is it|are you)\b`)
+var newQuestionPattern = lazyre.New(`[?？]|@|有没有|是不是|能不能|可不可以|行不行|好不好|对不对|怎么|怎样|干嘛|干啥|咋|为什么|为啥|什么|啥|哪里|哪儿|哪个|哪些|哪样|哪种|多少|是否|能否|可否|难道|谁|几个|几次|几号|几点|几分|几名|几位|几种|几回|[吗呢嘛](?:[。.!！\s]|$)|(?i)\b(what|why|how|when|where|who|which|whether|whom|whose|is there|are there|can you|could you|would you|do you|does it|did you|is it|are you)\b`)
 
 // IsNewQuestion reports whether a free-text reply reads as a new question or
 // a summon rather than an answer to the card it is attached to.
