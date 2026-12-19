@@ -637,30 +637,27 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   // When the row itself no longer opens the derived popover on click, its derived hint becomes the explicit,
   // keyboard-reachable opener. It stays inside the row link but stops propagation so activating it opens only the
   // popover instead of navigating too.
-  const hintActionNode = hintAction && hint ? (
-    <span
-      data-derived-open=""
-      role="button"
-      tabIndex={0}
-      aria-haspopup="dialog"
-      aria-expanded={hintAction.open}
-      aria-label={hintAction.label}
-      title={hintAction.label}
-      className="cursor-pointer rounded transition-colors hover:text-ink-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
-      onClick={(event) => {
-        event.stopPropagation();
-        hintAction.onOpen((event.currentTarget.closest("a") as HTMLElement | null) ?? event.currentTarget);
-      }}
-      onKeyDown={(event) => {
-        if (event.key !== "Enter" && event.key !== " ") return;
-        event.preventDefault();
-        // Route through click so the row's click-detail tracking marks this as keyboard activation.
-        event.currentTarget.click();
-      }}
-    >
-      {hint}
-    </span>
-  ) : null;
+  // When the trailing hint itself is the popover opener, the registered secondary-hint placement node carries the
+  // keyboard/pointer activation; there is no second unregistered control inside it.
+  const hintActionProps = hintAction && hint ? {
+    role: "button" as const,
+    tabIndex: 0,
+    "aria-haspopup": "dialog" as const,
+    "aria-expanded": hintAction.open,
+    "aria-label": hintAction.label,
+    title: hintAction.label,
+    "data-derived-open": "",
+    onClick: (event: React.MouseEvent<HTMLSpanElement>) => {
+      event.stopPropagation();
+      hintAction.onOpen((event.currentTarget.closest("a") as HTMLElement | null) ?? event.currentTarget);
+    },
+    onKeyDown: (event: React.KeyboardEvent<HTMLSpanElement>) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      // Route through click so the row's click-detail tracking marks this as keyboard activation.
+      event.currentTarget.click();
+    },
+  } : {};
   // Settings › Appearance › show details on agent rows (#2430): a second line under an agent's title — folder · model · context · age
   const details = useAgentDetails();
   const withDetail = details && showState && !s.assistant;
@@ -1053,16 +1050,23 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
           {execMachine}
         </span>
       )}
-      {/* the row's ⋯ takes the end on hover: urgent counts (#6214) glide left instead of disappearing */}
+      {/* the row's ⋯ takes the end on hover: urgent counts (#6214) glide left instead of disappearing. When the row
+          click no longer opens the derived popover, this registered secondary-hint node itself is the opener. */}
       {(!isConvRow || rowDisplay.secondaryHints) && tail && (
-        <span data-conversation-hint={compactChatHint || undefined} data-ui-placement={isConvRow ? NAV_CONVERSATION_ROW_SECONDARY_HINTS : undefined} className={cx(
-          hintFull ? "min-w-0 shrink-[20] truncate tabular-nums" : "max-w-[72px] min-w-6 shrink-[20] truncate",
-          compactChatHint && "[@media(pointer:coarse)_and_(width<64rem)]:max-w-3/5 [@media(pointer:coarse)_and_(width<64rem)]:shrink-0",
-          "text-[11px] text-ink-3",
-          hasUrgentTail ? (pendingCount === 0 ? urgentShift : undefined) : aside,
-          asideItemsGiveWay,
-        )}>
-          {hintActionNode ?? tail}
+        <span
+          {...hintActionProps}
+          data-conversation-hint={compactChatHint || undefined}
+          data-ui-placement={isConvRow ? NAV_CONVERSATION_ROW_SECONDARY_HINTS : undefined}
+          className={cx(
+            hintFull ? "min-w-0 shrink-[20] truncate tabular-nums" : "max-w-[72px] min-w-6 shrink-[20] truncate",
+            compactChatHint && "[@media(pointer:coarse)_and_(width<64rem)]:max-w-3/5 [@media(pointer:coarse)_and_(width<64rem)]:shrink-0",
+            "text-[11px] text-ink-3",
+            hintAction && "cursor-pointer rounded transition-colors hover:text-ink-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent",
+            hasUrgentTail ? (pendingCount === 0 ? urgentShift : undefined) : aside,
+            asideItemsGiveWay,
+          )}
+        >
+          {tail}
         </span>
       )}
       {/* the row's end says one thing (S-D4): what waits on you when something does (a count, or Awaiting reply, its mark the
