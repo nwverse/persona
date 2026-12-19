@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNTIMEPKG = ROOT / "server/internal/runtimepkg/runtimepkg.go"
 WEB = ROOT / "web"
 # import x from "…", import "…", import("…"), export … from "…": the specifier up to a query (?raw)
-IMPORT = re.compile(r"""(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](\.\.?/[^"'?]+)""")
+IMPORT = re.compile(r"""(?<!['"`])(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](\.\.?/[^"'?]+)""")
 TYPE_REFERENCE = re.compile(r'''<reference\s+path\s*=\s*["']([^"']+)["']''')
 
 
@@ -40,8 +40,6 @@ def web_outside_paths():
     paths = set()
     for source in (WEB / "src").rglob("*"):
         if source.suffix not in (".ts", ".tsx", ".mts", ".d.ts") or "node_modules" in source.parts:
-            continue
-        if source.name.endswith((".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx")):
             continue
         text = source.read_text(errors="replace")
         for specifier in IMPORT.findall(text) + TYPE_REFERENCE.findall(text):
