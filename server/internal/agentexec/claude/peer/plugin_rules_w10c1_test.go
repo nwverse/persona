@@ -7,10 +7,10 @@ import (
 	"time"
 )
 
-// TestW10C1EffortPollChangePinsTimeOnly updates the effort observation only
+// TestCCPluginSameEffortUpdatesTimeWithoutRebuildingList updates the effort observation only
 // when the level changes or a newer millisecond stamp arrives; a repeat poll
 // with the same level/stamp must not rebuild the list notification.
-func TestW10C1EffortPollChangePinsTimeOnly(t *testing.T) {
+func TestCCPluginSameEffortUpdatesTimeWithoutRebuildingList(t *testing.T) {
 	var r PluginRegistry
 	now := time.Unix(1_700_000_000, 0)
 	poll := func(level string, at int64) bool {
@@ -26,11 +26,11 @@ func TestW10C1EffortPollChangePinsTimeOnly(t *testing.T) {
 	}
 }
 
-// TestW10C1PluginLineSeen pins the transcript-origin classifier the node
+// TestCCPluginLineSeen pins the transcript-origin classifier the node
 // forwards to: a plugin asUser line and a queue-operation enqueue count;
 // delivered-as-message echoes, other plugins, meta peer lines and dequeues do
 // not.
-func TestW10C1PluginLineSeen(t *testing.T) {
+func TestCCPluginLineSeen(t *testing.T) {
 	const needle = "merge it"
 	for _, c := range []struct {
 		line string
@@ -50,9 +50,9 @@ func TestW10C1PluginLineSeen(t *testing.T) {
 	}
 }
 
-// TestW10C1IsHTTPRequestLine keeps the request-line detector strict: only a
+// TestIsHTTPRequestLine keeps the request-line detector strict: only a
 // method token followed by whitespace and an HTTP version counts.
-func TestW10C1IsHTTPRequestLine(t *testing.T) {
+func TestIsHTTPRequestLine(t *testing.T) {
 	for line, want := range map[string]bool{
 		"POST /claude-plugin/v1/poll HTTP/1.1\r\n": true,
 		"GET / HTTP/1.1\r\n":                       true,
@@ -65,9 +65,9 @@ func TestW10C1IsHTTPRequestLine(t *testing.T) {
 	}
 }
 
-// TestW10C1CompactionRegistryRacesCleanly exercises the compaction ledger's
+// TestCCPluginCompactionRegistryRacesCleanly exercises the compaction ledger's
 // pid-scoped end semantics under concurrent begin/read/end across two sessions.
-func TestW10C1CompactionRegistryRacesCleanly(t *testing.T) {
+func TestCCPluginCompactionRegistryRacesCleanly(t *testing.T) {
 	var r PluginRegistry
 	now := time.Now()
 	const sidA = "0d000000-0000-4000-8000-00000000000a"
