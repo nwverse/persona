@@ -193,10 +193,11 @@ func TestRapidArchivePartition(t *testing.T) {
 			if manager != "" && s.Owner != manager {
 				continue
 			}
-			for _, group := range [][]proto.Session{s.Archived, s.Kept} {
+			archived, kept, hidden := s.Rows()
+			for _, group := range [][]proto.Session{archived, kept} {
 				for _, row := range group {
 					key := archiveKey{machine: s.MachineID, session: row.SessionID}
-					if !ArchivedRowVisible(row, s.Hidden) || seen[key] {
+					if !ArchivedRowVisible(row, hidden) || seen[key] {
 						continue
 					}
 					seen[key] = true
