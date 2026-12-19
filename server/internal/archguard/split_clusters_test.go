@@ -243,6 +243,13 @@ var movedClusters = []struct {
 	// additionally locks the module's Service/Status/WrapInput entry points out of the root.
 	{"node", "modules/screen-share/nodescreen", []string{"screen.go", "screenhelper.go", "screenlogin.go",
 		"screenx264.go", "rfbinput.go", "phonescreen.go"}, nil},
+	// The Feishu BotMux terminal-host cluster moved whole into the optional engines-extra module (W8-2b-2 #33387): the
+	// CLI observe/dashboard/trigger host, the owner bots.json scan and the structured-turns cache/fetch now live in
+	// modules/engines-extra/botmuxhost behind the strongly typed node/engineport Botmux/BotmuxHost port. The root keeps
+	// hostbotmux_bridge.go (the *Node wiring, rollout thread scan and turn decoration); the exact ".go" basenames do not
+	// match that retained shell. The automatic export check additionally locks the module's Open/FindBin/OwnerCandidates
+	// entry points out of the root, where none of those names is declared.
+	{"node", "modules/engines-extra/botmuxhost", []string{"hostbotmux.go", "hostbotmux_owner.go", "hostbotmux_turns.go"}, nil},
 	// PATH de-duplication/strip (#32493) extracted; toolpath.go stays as the retained root file, so the toolpath prefix is
 	// deliberately not used. W8-1a (#33387) folded the flat node/toolpath micro-package into the coarse
 	// node/workspace domain; the row now locks its exports against node/workspace.
@@ -1080,7 +1087,11 @@ var movedClusters = []struct {
 	// persona.json manifest) moved to hub/lookupload, a library with no Host. look_uploads.go stays in the root for the
 	// routes, request validation, refusals and filesystem orchestration, and calls the package through its exported
 	// BuildFiles/Render* /MarshalManifest entry points. The row has no file prefix because that file remains; it lists
-	// the top-level names that left under their old names.
+	// the top-level names that left under their old names. Lane H8 then converged the stateless validation, base64
+	// decoding, error mapping, manifest classification and the upload/patch pure planning and frame/color merge into
+	// the same package (Refusal/NewRefusal, Names/Text/ParseColorChoice/DecodeBase64/DecodeAndNormalize/MediaErr,
+	// IsUploadedManifest, PlanUpload/PreparePatch/PatchPlan.Build); the root keeps the HTTP DTOs, locks, byte reads,
+	// disk swaps and broadcasts, plus the lookUploadMaxLooks alias the root test range uses.
 	{"hub", "hub/lookupload", nil, []string{
 		"lookUploadKind", "lookUploadDotSide", "lookUploadSuper", "lookUploadEditDir",
 		"lookUploadSizes", "lookUploadAccent", "lookUploadNeedsYou", "lookUploadDim", "lookUploadZ", "lookUploadWhite",
@@ -1089,6 +1100,11 @@ var movedClusters = []struct {
 		"buildUploadedLookFiles", "addAvatarFiles", "encodeEditFrames", "renderAutoDotState", "renderOwnDotState",
 		"renderDotFrames", "marshalUploadedLookManifest", "scaled", "encodePNG", "lookUploadDot", "withAlpha",
 		"grayOut", "inRoundRect", "segmentDist",
+		// Lane H8: the stateless request/error/manifest rules and the upload/patch planning names that left the root.
+		"lookUploadError", "lookUploadRefusal", "lookUploadNames", "lookUploadText", "parseLookColorChoice",
+		"decodeLookBase64", "decodeAndNormalizeLook", "mapLookMediaErr", "isUploadedManifest",
+		"lookUploadMaxImage", "lookUploadMaxTotalImages", "lookUploadMinSide", "lookUploadMaxName",
+		"lookUploadMaxSub", "lookUploadMaxPixels",
 	}},
 	// The isolated preview-origin pure rules (#34788, Lane H2): target-path validation,
 	// frame-ancestors CSP build/strip, outbound credential/cookie stripping, response framing,

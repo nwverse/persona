@@ -10,7 +10,7 @@
   },
   "files": {
     "src/acp.js": {
-      "srcSha256": "f8ca5c8faefe2c95f2e208b9b884f609151826b470f2fa0c66dc024d7638f1a5",
+      "srcSha256": "65f66a01b336395b0428a11866b988c8caa9baba49dc8a061b3d8c118963cf0b",
       "out": "lib/acp.js",
       "outSha256": "d99a89275f9326c39a2b76c9a0744d4e339186358afc744b9a3220c464dfdb20"
     },
@@ -43,6 +43,11 @@
       "srcSha256": "d061761da64fa4a6545ad4fa00099b566cf690742ea96674e2364a5563b54d2f",
       "out": "lib/file-links.js",
       "outSha256": "c037573d3881e537fa584f90deb84ba01888e0449b1381c935568a4f64f77c79"
+    },
+    "src/file-versions.js": {
+      "srcSha256": "8c1d70a33a3d487b9c7db3f5286712519af1c418cd1d9eb91a6356c5cd849c4e",
+      "out": "lib/file-versions.js",
+      "outSha256": "5f6b8508ef06ffd9cab19da59d2a8ee3eae3aefc26316b8a9a7856f19feb3aa5"
     },
     "src/live-tps.ts": {
       "srcSha256": "ce68cd63297390b5cc19f9f2605930ffe3e8627a35288c382285e90857a0afe8",
