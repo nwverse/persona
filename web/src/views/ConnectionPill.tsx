@@ -74,17 +74,26 @@ function Dot({ phase }: { phase: ConnPhase }) {
 const PILL_BASE_CLASS = "flex items-center gap-2 rounded-full bg-tooltip-bg px-3 py-1.5 text-[12px] whitespace-nowrap text-tooltip-fg shadow-overlay";
 const PILL_BTN_CLASS = `${PILL_BASE_CLASS} transition-[opacity,transform] duration-150 hover:opacity-90 active:scale-[0.97]`;
 
-function CompatIssuePill({ issue, deps }: { issue: ClientCompatRefusal; deps?: ConnectionPillDeps }) {
+function CompatRecoveryPill({ issue, deps }: { issue: ClientCompatRefusal; deps?: ConnectionPillDeps }) {
   const app = issue.code === "app_too_old";
   const label = t(app ? "lib-connection.compat_app_too_old" : "lib-connection.compat_hub_too_old");
-  const onClick = () => (app ? (deps?.reloadClearingShell ?? reloadClearingShell)() : (deps?.openHubSettings ?? (() => navigate("/settings?tab=hub")))());
+  const recover = () => (deps?.reloadClearingShell ?? reloadClearingShell)();
+  const openSettings = () => (deps?.openHubSettings ?? (() => navigate("/settings?tab=hub")))();
   return (
     <div className="pointer-events-auto relative flex flex-col items-center">
-      {/* host-protected compatibility recovery pill */}
-      <button type="button" onClick={onClick} title={issue.message || label} data-connection-pill data-compat-issue={issue.code} className={PILL_BTN_CLASS}>
-        <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", app ? "bg-orange" : "bg-red")} />
-        {label}
-      </button>
+      {app ? (
+        /* host-protected compatibility reload recovery pill */
+        <button type="button" onClick={recover} title={issue.message || label} data-connection-pill data-compat-issue={issue.code} className={PILL_BTN_CLASS}>
+          <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-orange" />
+          {label}
+        </button>
+      ) : (
+        /* host-protected compatibility hub-settings recovery pill */
+        <button type="button" onClick={openSettings} title={issue.message || label} data-connection-pill data-compat-issue={issue.code} className={PILL_BTN_CLASS}>
+          <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-red" />
+          {label}
+        </button>
+      )}
     </div>
   );
 }
@@ -127,7 +136,7 @@ export function ConnectionPillView({ conn, link, open, onToggle, details, contai
 
 export function ConnectionPill({ deps }: { deps?: ConnectionPillDeps } = {}) {
   if (deps?.compatIssue) {
-    return <CompatIssuePill issue={deps.compatIssue} deps={deps} />;
+    return <CompatRecoveryPill issue={deps.compatIssue} deps={deps} />;
   }
   if (deps?.connection !== undefined) {
     if (deps.subscribe && typeof deps.connection === "function") {
@@ -148,7 +157,7 @@ function DefaultStoreConnectionPill({ deps }: { deps?: ConnectionPillDeps }) {
   const conn = useStore((s) => s.conn);
   const link = useStore((s) => s.link);
   const compatIssue = useStore((s) => s.compatIssue);
-  if (compatIssue) return <CompatIssuePill issue={compatIssue} deps={deps} />;
+  if (compatIssue) return <CompatRecoveryPill issue={compatIssue} deps={deps} />;
   return <ConnectionPillBody conn={conn} link={link} deps={deps} />;
 }
 
