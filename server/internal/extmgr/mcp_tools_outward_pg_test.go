@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -268,5 +269,32 @@ func TestOutwardWriteAuditsEveryVisibleTextField(t *testing.T) {
 	if !strings.Contains(edited.Text, "Quick sync today") || !strings.Contains(edited.Text, body) ||
 		!strings.Contains(through.EditedFrom, "Quick sync\n") || !strings.Contains(through.EditedFrom, body) {
 		t.Fatalf("edited row text=%q edited_from=%q, want both fields after and before the edit", edited.Text, through.EditedFrom)
+	}
+}
+
+// An approved outward write's sent-as-user row leaves pending once its do returns, with an outcome the ledger takes as
+// final: sent when the do returned, outcome_unknown when it failed (it may still have reached someone).
+func TestOutwardWriteSettlesItsSentRow(t *testing.T) {
+	h, database, _ := installOutwardPG(t)
+	h.opts.AskPrepared = func(ctx context.Context, ix proto.Interaction, op approval.Operation) (approval.Outcome, error) {
+		allow := true
+		text, err := op.Apply(ctx, proto.Resolution{Allow: &allow})
+		return approval.Outcome{Text: text}, err
+	}
+	for _, c := range []struct {
+		fails bool
+		want  connectorwire.SendFactOutcome
+	}{{false, connectorwire.SendFactOutcomeSent}, {true, connectorwire.SendFactOutcomeOutcomeUnknown}} {
+		args := json.RawMessage(fmt.Sprintf(`{"to":"boss@example.com","subject":"Quick sync","body":"See you at three.","do_fail":%t}`, c.fails))
+		if res, handled := h.CallTool(t.Context(), "server", "sess-mail", "mcptest_mail", args, true); !handled || res.IsError != c.fails {
+			t.Fatalf("mcptest_mail (do fails: %v) = handled:%v %+v", c.fails, handled, res)
+		}
+		rows := outwardPGRows(t, database) // newest first
+		var through struct {
+			Outcome string `json:"outcome"`
+		}
+		if len(rows) == 0 || json.Unmarshal(rows[0].LetThrough, &through) != nil || through.Outcome != string(c.want) {
+			t.Fatalf("do fails: %v: sent-as-user outcome %q (rows %d), want %q", c.fails, through.Outcome, len(rows), c.want)
+		}
 	}
 }

@@ -310,7 +310,7 @@ type mcpOutwardAuditStore interface {
 // mcpOutwardApply is an approved outward write's step before its single do: it resolves the text the owner approved
 // on the card as they saw it (outboundvoice.OutwardCardOf; their edit of field replaces it in args), checks the whole
 // text the write now sends against the card's lint (outwardSentLint), records the sent-as-user row with that text and
-// returns the arguments the do sends with settle, which records the do's outcome ("sent", or "failed_or_unknown" when
+// returns the arguments the do sends with settle, which records the do's outcome ("sent", or "outcome_unknown" when
 // the do did not return its text) on that row. An answer the voice gate refuses (an unacknowledged hard block, a bad
 // edit reason) runs nothing.
 func (h *Manager) mcpOutwardApply(ctx context.Context, by asker, t offeredTool, ix proto.Interaction, res proto.Resolution, args json.RawMessage, field string) (json.RawMessage, func(bool), error) {
@@ -352,13 +352,13 @@ func (h *Manager) mcpOutwardApply(ctx context.Context, by asker, t offeredTool, 
 		return args, func(bool) {}, nil
 	}
 	return args, func(ok bool) {
-		outcome := "failed_or_unknown"
+		outcome := connectorwire.SendFactOutcomeOutcomeUnknown
 		if ok {
-			outcome = "sent"
+			outcome = connectorwire.SendFactOutcomeSent
 		}
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		if err := st.SetSentAsUserOutcome(sctx, id, outcome); err != nil && !errors.Is(err, context.Canceled) {
+		if err := st.SetSentAsUserOutcome(sctx, id, string(outcome)); err != nil && !errors.Is(err, context.Canceled) {
 			h.logf("sent ledger: %s outcome: %v", t.item.ID, err)
 		}
 	}, nil
