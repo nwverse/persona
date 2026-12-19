@@ -9,6 +9,7 @@ import { t } from "../../../i18n";
 import { READ_TIMEOUT_MS } from "../../../lib/api";
 import { HtmlPreview } from "./HtmlPreview";
 import { INLINE_LIMITS } from "../../../lib/html-inline";
+import { previewDocument } from "../../../lib/html-preview";
 
 // The Publish button's availability probe (GET /artifacts/config) goes through the same global fetch these tests stub,
 // so it would take the single Response a test hands out before the sibling read does. Publishing is off here.
@@ -227,5 +228,110 @@ describe("HtmlPreview script notice and custom sandbox", () => {
     const reload = host.querySelector(`button[aria-label="${t("session-files-htmlpreview.reload")}"]`) as HTMLButtonElement;
     await act(async () => reload.click());
     expect(onReload).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("HtmlPreview same-document #hash links", () => {
+  it("rewrites static #hash links to about:srcdoc#... with target=_self when scripts are off", () => {
+    const raw = `<!doctype html><html><body>
+      <a id="hash" href="#sec-2">Jump</a>
+      <a id="self-hash" href="#sec-2" target="_self">Self jump</a>
+      <a id="srcdoc-hash" href="about:srcdoc#sec-3">Srcdoc jump</a>
+      <a id="explicit" href="#sec-2" target="_blank">Explicit blank</a>
+      <a id="ext" href="https://example.com#sec-2">External</a>
+      <map name="m"><area id="area-hash" href="#sec-2"></map>
+      <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+        <a id="svg-hash" xlink:href="#sec-2"><rect width="10" height="10"/></a>
+      </svg>
+    </body></html>`;
+    const out = previewDocument(raw, { scripts: false, network: false });
+    const doc = new DOMParser().parseFromString(out, "text/html");
+
+    expect(doc.getElementById("hash")?.getAttribute("href")).toBe("about:srcdoc#sec-2");
+    expect(doc.getElementById("hash")?.getAttribute("target")).toBe("_self");
+    expect(doc.getElementById("self-hash")?.getAttribute("href")).toBe("about:srcdoc#sec-2");
+    expect(doc.getElementById("self-hash")?.getAttribute("target")).toBe("_self");
+    expect(doc.getElementById("srcdoc-hash")?.getAttribute("href")).toBe("about:srcdoc#sec-3");
+    expect(doc.getElementById("srcdoc-hash")?.getAttribute("target")).toBe("_self");
+    expect(doc.getElementById("area-hash")?.getAttribute("href")).toBe("about:srcdoc#sec-2");
+    expect(doc.getElementById("area-hash")?.getAttribute("target")).toBe("_self");
+    expect(doc.getElementById("svg-hash")?.getAttribute("href")).toBe("about:srcdoc#sec-2");
+    expect(doc.getElementById("svg-hash")?.getAttribute("xlink:href")).toBeNull();
+    expect(doc.getElementById("svg-hash")?.getAttribute("target")).toBe("_self");
+    expect(doc.getElementById("explicit")?.getAttribute("href")).toBe("#sec-2");
+    expect(doc.getElementById("explicit")?.getAttribute("target")).toBe("_blank");
+    expect(doc.getElementById("ext")?.getAttribute("href")).toBe("https://example.com#sec-2");
+    expect(doc.getElementById("ext")?.hasAttribute("target")).toBe(false);
+  });
+
+  it("navigates dynamically inserted #hash links via location.hash when scripts are enabled without mutating link attributes", () => {
+    const out = previewDocument("<!doctype html><html><body></body></html>", { scripts: true, network: false });
+    const match = /<script>([\s\S]*?)<\/script>/.exec(out);
+    expect(match).not.toBeNull();
+
+    const listeners = new Map<string, EventListener[]>();
+    const fakeLocation = { hash: "" };
+    const fakeScrollTo = vi.fn();
+    const fakeWin = {
+      addEventListener(type: string, fn: EventListener) {
+        listeners.set(type, [...(listeners.get(type) ?? []), fn]);
+      },
+    };
+    const sandboxDoc = document.implementation.createHTMLDocument("preview");
+    const runShim = new Function("window", "document", "location", "scrollTo", match![1]) as (
+      win: typeof fakeWin,
+      doc: Document,
+      loc: typeof fakeLocation,
+      scrollTo: typeof fakeScrollTo,
+    ) => void;
+    runShim(fakeWin, sandboxDoc, fakeLocation, fakeScrollTo);
+
+    sandboxDoc.body.innerHTML = `
+      <a id="dyn-hash" href="#graph"><span id="dyn-label">Graph</span></a>
+      <a id="dyn-srcdoc" href="about:srcdoc#proof">Proof</a>
+      <a id="dyn-explicit" href="#keep-blank" target="_blank">Blank</a>
+      <a id="dyn-ext" href="https://example.com">External</a>
+      <map name="m"><area id="dyn-area" href="#region"></map>
+      <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+        <a id="dyn-svg" xlink:href="#node"><rect id="dyn-rect" width="10" height="10"/></a>
+      </svg>
+    `;
+
+    const click = (el: Element, init: MouseEventInit = {}) => {
+      const ev = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ...init });
+      el.dispatchEvent(ev);
+      for (const fn of listeners.get("click") ?? []) fn(ev);
+      return ev;
+    };
+
+    // Modifier clicks are not intercepted.
+    const dynHash = sandboxDoc.getElementById("dyn-hash")!;
+    expect(click(sandboxDoc.getElementById("dyn-label")!, { ctrlKey: true }).defaultPrevented).toBe(false);
+    expect(fakeLocation.hash).toBe("");
+
+    // Plain left-click intercepts navigation and updates location.hash without mutating href or target.
+    expect(click(sandboxDoc.getElementById("dyn-label")!).defaultPrevented).toBe(true);
+    expect(fakeLocation.hash).toBe("#graph");
+    expect(dynHash.getAttribute("href")).toBe("#graph");
+    expect(dynHash.hasAttribute("target")).toBe(false);
+
+    // Reusing the same element for an external URL falls through cleanly to <base target="_blank">.
+    dynHash.setAttribute("href", "https://example.com/out");
+    expect(click(dynHash).defaultPrevented).toBe(false);
+    expect(dynHash.hasAttribute("target")).toBe(false);
+
+    // about:srcdoc#..., <area>, and SVG <a xlink:href="#..."> all update location.hash in-frame.
+    expect(click(sandboxDoc.getElementById("dyn-srcdoc")!).defaultPrevented).toBe(true);
+    expect(fakeLocation.hash).toBe("#proof");
+
+    expect(click(sandboxDoc.getElementById("dyn-area")!).defaultPrevented).toBe(true);
+    expect(fakeLocation.hash).toBe("#region");
+
+    expect(click(sandboxDoc.getElementById("dyn-rect")!).defaultPrevented).toBe(true);
+    expect(fakeLocation.hash).toBe("#node");
+
+    // Explicit target="_blank" and external links are not intercepted.
+    expect(click(sandboxDoc.getElementById("dyn-explicit")!).defaultPrevented).toBe(false);
+    expect(click(sandboxDoc.getElementById("dyn-ext")!).defaultPrevented).toBe(false);
   });
 });

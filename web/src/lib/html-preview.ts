@@ -23,15 +23,92 @@ export function cspFor(p: PreviewPolicy): string {
   return `default-src 'none'; img-src data: blob:; media-src data: blob:; font-src data:; style-src 'unsafe-inline' data:; script-src ${script}; form-action 'none'`;
 }
 
+const XLINK_NS = "http://www.w3.org/1999/xlink";
+
+function extractHashFragment(raw: string): string | null {
+  const clean = raw.replace(/[\t\n\r]/g, "").trim();
+  if (clean.startsWith("#")) return clean;
+  if (/^about:srcdoc#/i.test(clean)) return clean.slice(clean.indexOf("#"));
+  return null;
+}
+
+/**
+ * Keeps static same-document `#` links inside the srcdoc frame when `<base target="_blank">` is injected.
+ * An `about:srcdoc` iframe inherits its parent document's base URL, so a bare `href="#sec"` resolves against the host
+ * page URL even with `target="_self"`; rewriting to `about:srcdoc#sec` + `target="_self"` keeps navigation in-frame.
+ */
+function rewriteStaticHashLinks(html: string): string {
+  if (typeof DOMParser === "undefined" || !html.includes("#") || !/href\s*=/i.test(html)) return html;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  let changed = false;
+  for (const link of doc.querySelectorAll("a, area")) {
+    const target = (link.getAttribute("target") ?? "").trim().toLowerCase();
+    if (target && target !== "_self") continue;
+    const hasHref = link.hasAttribute("href");
+    const hasXlinkNs = link.hasAttributeNS(XLINK_NS, "href");
+    const hasXlinkAttr = link.hasAttribute("xlink:href");
+    const rawHref = hasHref
+      ? (link.getAttribute("href") ?? "")
+      : hasXlinkNs
+        ? (link.getAttributeNS(XLINK_NS, "href") ?? "")
+        : hasXlinkAttr
+          ? (link.getAttribute("xlink:href") ?? "")
+          : "";
+    const fragment = rawHref ? extractHashFragment(rawHref) : null;
+    if (!fragment) continue;
+    const nextHref = `about:srcdoc${fragment}`;
+    if (hasHref && !hasXlinkNs && !hasXlinkAttr && link.getAttribute("href") === nextHref && target === "_self") continue;
+    if (hasXlinkNs) link.removeAttributeNS(XLINK_NS, "href");
+    if (hasXlinkAttr) link.removeAttribute("xlink:href");
+    link.setAttribute("href", nextHref);
+    link.setAttribute("target", "_self");
+    changed = true;
+  }
+  if (!changed) return html;
+  const doctype = /^\s*(?:<\?xml[^>]*>\s*)?(<!doctype[^>]*>)?/i.exec(html)?.[0] ?? "";
+  return doctype + doc.documentElement.outerHTML;
+}
+
+/**
+ * Bubble-phase click shim injected ahead of page `<head>` only when scripts are enabled: intercepts unhandled
+ * same-document `#` / `about:srcdoc#` link clicks and updates `location.hash` directly so the `about:srcdoc` frame
+ * neither opens a new tab (via `<base target="_blank">`) nor navigates to the parent page URL (via `about:srcdoc`'s
+ * inherited fallback base URL), while leaving external links on `_blank` and never mutating link attributes.
+ */
+const HASH_LINK_SCRIPT =
+  `<script>(function(){` +
+  `var X="${XLINK_NS}";` +
+  `function h(a){return(a.getAttribute("href")||a.getAttributeNS(X,"href")||a.getAttribute("xlink:href")||"").replace(/[\\t\\n\\r]/g,"").trim()}` +
+  `function frag(u){return u.charAt(0)==="#"?u:/^about:srcdoc#/i.test(u)?u.slice(u.indexOf("#")):""}` +
+  `window.addEventListener("click",function(e){` +
+  `if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;` +
+  `var n=(e.composedPath&&e.composedPath()[0])||e.target;` +
+  `if(n&&n.nodeType===3)n=n.parentElement;` +
+  `var a=n&&n.closest?n.closest("a,area"):null;` +
+  `if(!a)return;` +
+  `var tg=(a.getAttribute("target")||"").trim().toLowerCase();` +
+  `if(tg&&tg!=="_self")return;` +
+  `var f=frag(h(a));` +
+  `if(!f)return;` +
+  `e.preventDefault();` +
+  `if(location.hash===f){` +
+  `var id=f.slice(1);try{id=decodeURIComponent(id)}catch(_){}` +
+  `if(!id){scrollTo(0,0)}else{var el=document.getElementById(id)||document.getElementsByName(id)[0];if(el&&el.scrollIntoView)el.scrollIntoView()}` +
+  `}else{location.hash=f}` +
+  `},false);` +
+  `if(document.currentScript)document.currentScript.remove();` +
+  `})()</script>`;
+
 /**
  * The page with the policy and `<base target="_blank">` put first, after the doctype (before it would put the page in
  * quirks mode; the parser moves a leading <meta> into <head> anyway, ahead of anything the page loads).
  */
 export function previewDocument(html: string, p: PreviewPolicy): string {
+  const prepared = p.scripts ? html : rewriteStaticHashLinks(html);
   const csp = cspFor(p);
-  const inject = `${csp ? `<meta http-equiv="Content-Security-Policy" content="${csp}">` : ""}<base target="_blank">`;
-  const m = /^\s*(?:<\?xml[^>]*>\s*)?(<!doctype[^>]*>)?/i.exec(html)!;
-  return html.slice(0, m[0].length) + inject + html.slice(m[0].length);
+  const inject = `${csp ? `<meta http-equiv="Content-Security-Policy" content="${csp}">` : ""}<base target="_blank">${p.scripts ? HASH_LINK_SCRIPT : ""}`;
+  const m = /^\s*(?:<\?xml[^>]*>\s*)?(<!doctype[^>]*>)?/i.exec(prepared)!;
+  return prepared.slice(0, m[0].length) + inject + prepared.slice(m[0].length);
 }
 
 const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")\s]+))\s*\)/gi;

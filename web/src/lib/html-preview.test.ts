@@ -29,6 +29,21 @@ describe("HTML preview policy", () => {
     expect(previewDocument("<p>hi</p>", { scripts: false, network: true })).toBe('<base target="_blank"><p>hi</p>');
   });
 
+  it("injects the in-frame #hash click shim ahead of page head only when scripts are enabled", () => {
+    const page = '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'sha256-abc\'"></head><body></body></html>';
+    const off = previewDocument(page, { scripts: false, network: false });
+    expect(off).toContain('<base target="_blank"><html>');
+    expect(off).not.toContain("window.addEventListener");
+
+    const on = previewDocument(page, { scripts: true, network: false });
+    const baseIdx = on.indexOf('<base target="_blank">');
+    const shimIdx = on.indexOf("<script>(function(){");
+    const pageCspIdx = on.indexOf("script-src 'sha256-abc'");
+    expect(baseIdx).toBeGreaterThan(-1);
+    expect(shimIdx).toBeGreaterThan(baseIdx);
+    expect(pageCspIdx).toBeGreaterThan(shimIdx);
+  });
+
   it("counts references to files beside the page", () => {
     expect(relativeRefs(`<img src="a.png"><link href='style.css'><a href="https://x.dev">x</a><img src="data:image/png;base64,AA"><a href="#top">t</a><script src=//cdn/x.js></script>`)).toBe(2);
     expect(relativeRefs(`<style>@import "theme.css"; @import url("dark.css"); body{background:url('bg.png')}</style>`)).toBe(3);
