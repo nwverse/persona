@@ -203,15 +203,16 @@ func (s PaneScan) LanguageServer() (LS, error) {
 // first agy command. What the pane runs itself is never an agy command; an
 // unreadable process below it leaves the reading unsure. Process discovery is
 // supplied by the node; this owns the traversal and the language-server rule.
-func ScanProcessTree(ctx context.Context, roots []int, children map[int][]int, procEnv func(pid int) map[string]string) PaneScan {
+// A walk ctx stops before it ends is no reading: it returns ctx's error.
+func ScanProcessTree(ctx context.Context, roots []int, children map[int][]int, procEnv func(pid int) map[string]string) (PaneScan, error) {
 	return ScanProcessTreeAt(ctx, roots, children, procEnv, time.Now())
 }
 
 // ScanProcessTreeAt is ScanProcessTree with an explicit reading time.
-func ScanProcessTreeAt(ctx context.Context, roots []int, children map[int][]int, procEnv func(pid int) map[string]string, at time.Time) PaneScan {
+func ScanProcessTreeAt(ctx context.Context, roots []int, children map[int][]int, procEnv func(pid int) map[string]string, at time.Time) (PaneScan, error) {
 	scan := NewPaneScan(at)
 	if len(roots) == 0 {
-		return scan
+		return scan, nil
 	}
 	seen := map[int]bool{}
 	root := map[int]bool{}
@@ -221,7 +222,7 @@ func ScanProcessTreeAt(ctx context.Context, roots []int, children map[int][]int,
 	queue := append([]int(nil), roots...)
 	for len(queue) > 0 {
 		if ctx.Err() != nil {
-			return scan
+			return scan, ctx.Err()
 		}
 		pid := queue[0]
 		queue = queue[1:]
@@ -246,7 +247,7 @@ func ScanProcessTreeAt(ctx context.Context, roots []int, children map[int][]int,
 		scan.AddCommand(NewLS(addr, token), !LoopbackAddress(addr))
 		break
 	}
-	return scan
+	return scan, nil
 }
 
 // ReadProcEnv extracts the two language-server variables from a process
