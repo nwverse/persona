@@ -811,6 +811,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies from the next idle check",
 			Value: "true or false",
 		},
+		"assistant.done_close_minutes": {
+			Title: "Stop completed Agents after",
+			About: "How many quiet minutes a done or idle Agent with explicit completed work evidence may wait before " +
+				"Persona closes its terminal; the transcript and conversation stay available. Waiting on the owner, " +
+				"running work, unresolved cards and open responsible to-dos still protect it. 0 turns this completed-tier " +
+				"close off; the default is 30 minutes. Changes apply to the next idle-close evaluation",
+			Value: "a whole number of minutes from 0 to 525600 (default 30; 0 disables this tier)",
+		},
 		"assistant.close_ended_terminals": {
 			Title: "Close an Agent's terminal when it ends",
 			About: "off (the default): an Agent's terminal tab stays open after it stops, with the shell it ran in, until the user " +
@@ -1304,6 +1312,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.agy_idle_auto_compact_minutes":       "title_agy_idle_auto_compact_minutes",
 	"assistant.agy_idle_auto_compact_tokens":        "title_agy_idle_auto_compact_tokens",
 	"assistant.idle_release_minutes":                "title_idle_release_minutes",
+	"assistant.done_close_minutes":                  "title_done_close_minutes",
 	"assistant.readonly_mode":                       "title_readonly_mode",
 	"assistant.orchestration_policy":                "title_orchestration_policy",
 	"assistant.leader_acceptance_prompt":            "title_leader_acceptance_prompt",

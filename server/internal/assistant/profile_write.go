@@ -936,6 +936,11 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.AgentAutoNamingIntervalHours != nil {
 			v.AgentAutoNamingIntervalHours = in.AgentAutoNamingIntervalHours
 		}
+		settings.ApplyOptionalBools(
+			settings.CopyBool(&v.InboxTriageEnabled, in.InboxTriageEnabled),
+			settings.CopyBool(&v.InboxTranslateEnabled, in.InboxTranslateEnabled),
+			settings.CopyBool(&v.SchedulesPaused, in.SchedulesPaused),
+		)
 		if in.InboxSignals != nil {
 			v.InboxSignals = in.InboxSignals
 		}
@@ -1070,6 +1075,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.logf("assistant: sidebar_derived_nav changed: %t -> %t (route=PUT /api/v1/assistant client=%q)", settings.BoolOn(beforeTodoSettings.SidebarDerivedNav), settings.BoolOn(saved.SidebarDerivedNav), r.Header.Get("X-Persona-Client"))
 	}
 	s.settingsChanged(ctx)
+	if schedulesPausedOf(beforeTodoSettings) != schedulesPausedOf(saved) {
+		s.schedule().WakeSchedule() // re-check the due list immediately on pause and resume
+	}
 	if strengthAtlasChanged {
 		s.healthStrengthAtlasChanged(ctx)
 	}
