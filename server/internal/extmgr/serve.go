@@ -577,7 +577,7 @@ func (h *Manager) Request(ctx context.Context, method string, params json.RawMes
 			if !h.ready(ctx) {
 				return extwire.Authorized{}, errAssistantOffline
 			}
-			return h.authorize(a), nil
+			return h.authorizeContext(ctx, a), nil
 		})
 	case extwire.MethodHubCall:
 		return handleExtensionRequest(extwire.HubCallMethod, params, nil, func(c extwire.HubCall) (extwire.HubCallResult, error) {
@@ -699,8 +699,8 @@ func (h *Manager) Event(name string, params json.RawMessage) bool {
 	return true
 }
 
-// authorize says whose extension token hash is and whether it opens the hub's route.
-func (h *Manager) authorize(a extwire.Authorize) extwire.Authorized {
+// authorizeContext says whose extension token hash is and whether it opens the hub's route.
+func (h *Manager) authorizeContext(ctx context.Context, a extwire.Authorize) extwire.Authorized {
 	e, ok := h.extTokens.lookupHash(a.Hash)
 	if !ok || h.extensions != nil && h.extensions.reg != nil && h.extensions.reg.CanonicalID(e.extension) != e.extension {
 		// Owner aliases do not grant a retired program identity any authority.
@@ -721,6 +721,11 @@ func (h *Manager) authorize(a extwire.Authorize) extwire.Authorized {
 		}
 	}
 	out.OK, out.Scope = e.opens(pattern, a.Path)
+	// Contributors are checked live too: the grant follows the contributions the token's extension gets now.
+	if target, call := strings.CutPrefix(out.Scope, extwire.ScopeCallPrefix); call && !out.OK && e.callsContributors() {
+		out.ContributorRevision = h.contributorRevision(ctx, e.extension, target)
+		out.OK = out.ContributorRevision != ""
+	}
 	if out.OK && out.Scope == extwire.ScopeNotify {
 		out.NotifyInstallation = e.notifyInstallation
 	}

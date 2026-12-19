@@ -94,6 +94,10 @@ const (
 	ScopeAgentsAttention = "agents.attention"
 	// ScopeCallPrefix and an extension's id: calling that extension's own HTTP (/api/v1/extensions/<id>/…).
 	ScopeCallPrefix = "extensions.call:"
+	// ScopeCallContributors: calling the own HTTP of every extension that contributes to one of the points the
+	// extension exports, as long as it is among the contributions the extension gets (contributions_to_me), checked
+	// on each request. An all-scope grant never includes this permission.
+	ScopeCallContributors = "extensions.call_contributors"
 	// ScopeDeviceRelayPrefix and a channel name: discovering and calling paired full-access devices that
 	// advertised that named relay channel over /api/v1/ws. Granted by exact channel name only; never covered
 	// by legacy hub_api / InEveryScope.

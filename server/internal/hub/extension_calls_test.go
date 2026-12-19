@@ -243,7 +243,7 @@ func TestExtensionRelayedCallerHeaders(t *testing.T) {
 	ext := fx.issue("caller", "Caller", []string{extension.ScopeCallPrefix + "callee"})
 	_, watch := relayDevice(t, srv, master, "Watch", "watch")
 	forged := http.Header{extwire.HeaderDevice: {"someone-else"}, extwire.HeaderRole: {"full", "guest"}, extwire.HeaderOwner: {"1"},
-		assistantwire.DeviceIDHeader: {"forged"}, extwire.HeaderExtension: {"forged"},
+		assistantwire.DeviceIDHeader: {"forged"}, extwire.HeaderExtension: {"forged"}, extwire.HeaderContributorRevision: {"forged"},
 		"X-Persona-Admin": {"1"}, "X-Persona-Scopes": {"kb.read"}, "X-Persona-Forged": {"1"}}
 	get := func(token, lang string, want int) map[string]string {
 		t.Helper()
@@ -285,6 +285,18 @@ func TestExtensionRelayedCallerHeaders(t *testing.T) {
 		if !maps.Equal(c.got, c.want) {
 			t.Fatalf("%s: %v, want %v", name, c.got, c.want)
 		}
+	}
+
+	// Only the manager's verdict can supply the revision, even with a client header of the same name.
+	dynamic := fx.issue("exporter", "Exporter", []string{extension.ScopeCallContributors})
+	fx.mu.Lock()
+	grant := fx.tokens[hashToken(dynamic)]
+	grant.ContributorRevision = "callee/4/123"
+	fx.tokens[hashToken(dynamic)] = grant
+	fx.openAll = true
+	fx.mu.Unlock()
+	if got := get(dynamic, "en", 200); got[extwire.HeaderContributorRevision] != grant.ContributorRevision {
+		t.Fatalf("missing or forged contributor revision: %v", got)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

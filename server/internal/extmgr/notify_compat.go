@@ -27,7 +27,7 @@ func (ps *extensions) notifyCompat(ctx context.Context, run *extension.Extension
 	if hello == nil || hello.NotifyOccurrences || ps.h.opts.Hub == nil {
 		return nil, errors.New("legacy notification transport unavailable")
 	}
-	grant := ps.h.authorize(extwire.Authorize{Hash: hashToken(token), Pattern: "POST /api/v1/notify", Method: "POST", Path: "/api/v1/notify"})
+	grant := ps.h.authorizeContext(ctx, extwire.Authorize{Hash: hashToken(token), Pattern: "POST /api/v1/notify", Method: "POST", Path: "/api/v1/notify"})
 	live := ps.reg.SnapshotExact(run.Record.ID)
 	if !grant.OK || grant.NotifyInstallation == "" || grant.Extension != run.Record.ID || !sameExtensionRevision(live, run) ||
 		!live.Record.Enabled || live.Problem != "" || !slices.Contains(live.Record.Granted.Hub, extension.ScopeNotify) {

@@ -17,6 +17,7 @@ type dependencyGraph struct {
 	ctx      context.Context
 	nodes    map[string]*Extension
 	missing  map[string][]string
+	partial  bool // only the requested dependency closure is in nodes
 	// err is the first error reading a secret: the answers that needed it are not known (LeaseReadiness).
 	err error
 }
@@ -112,6 +113,11 @@ func (g *dependencyGraph) localMissing(p *Extension) []string {
 
 // supplies says whether an enabled extension without a problem has a secret_providers contribution on for scheme.
 func (g *dependencyGraph) supplies(scheme string) bool {
+	if g.partial {
+		// A referenced secret can use a provider outside the declared dependencies.
+		_, ok := g.registry.SecretProviderFor(scheme)
+		return ok
+	}
 	for _, p := range g.nodes {
 		if p.Record.Enabled && p.Problem == "" && p.Manifest != nil && slices.Contains(p.Manifest.Schemes(), scheme) {
 			return true
@@ -164,13 +170,22 @@ func (g *dependencyGraph) problems(id string) []string {
 	if p == nil {
 		return []string{i18n.T(l, "extension-status.dep_install", i18n.Args{"name": id})}
 	}
+	if err := g.ctx.Err(); g.partial && err != nil {
+		return []string{err.Error()}
+	}
 	out := g.localMissing(p)
+	if err := g.ctx.Err(); g.partial && err != nil {
+		return []string{err.Error()}
+	}
 	if cycle := dependencyCycle(g.nodes, id); len(cycle) > 0 {
 		out = append(out, i18n.T(l, "extension-status.dependency_cycle", i18n.Args{"path": strings.Join(cycle, " → ")}))
 		g.missing[id] = out
 		return out
 	}
 	for _, dep := range p.Full.Depends {
+		if err := g.ctx.Err(); g.partial && err != nil {
+			return []string{err.Error()}
+		}
 		state := g.state(dep)
 		if state.State == DepNotReady {
 			out = append(out, i18n.T(l, "extension-status.dep_not_ready", i18n.Args{"name": state.Name, "err": strings.Join(g.problems(dep.ID), i18n.T(l, "extension-status.separator"))}))
@@ -179,6 +194,9 @@ func (g *dependencyGraph) problems(id string) []string {
 		}
 	}
 	for _, point := range sortedKeys(p.Manifest.Contributes) {
+		if err := g.ctx.Err(); g.partial && err != nil {
+			return []string{err.Error()}
+		}
 		owner, name, ok := SplitExported(point)
 		if !ok {
 			continue
@@ -202,7 +220,7 @@ func (g *dependencyGraph) problems(id string) []string {
 
 func (g *dependencyGraph) ready(id string) bool {
 	p := g.nodes[id]
-	return p != nil && p.Record.Enabled && len(g.problems(id)) == 0
+	return p != nil && p.Record.Enabled && g.ctx.Err() == nil && len(g.problems(id)) == 0 && g.ctx.Err() == nil
 }
 
 // dependencyPath follows the full structural graph, including disabled/unsupported records, ignoring absent nodes.

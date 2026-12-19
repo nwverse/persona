@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"sync"
@@ -298,6 +299,50 @@ func scopeOpens(scopes []string, pattern, path string) (bool, string) {
 		}
 	}
 	return slices.Contains(scopes, scope), scope
+}
+
+// callsContributors says whether the token was granted the contributors of its extension's exported points by name
+// (extensions.call_contributors); a token of every scope never was.
+func (e extToken) callsContributors() bool {
+	return !e.all && slices.Contains(e.scopes, extension.ScopeCallContributors)
+}
+
+// contributorCheckWithin bounds one live check of a call to a contributor (the registry reads secrets for readiness).
+const contributorCheckWithin = 5 * time.Second
+
+// The hub echoes this binding only on the request that passed authorization.
+func contributorRevision(id string, epoch uint64, updated time.Time) string {
+	return fmt.Sprintf("%s/%d/%d", id, epoch, updated.UnixNano())
+}
+
+func (h *Manager) contributorRevision(ctx context.Context, exporter, target string) string {
+	if h.extensions == nil || h.extensions.reg == nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, contributorCheckWithin)
+	defer cancel()
+	p, epoch := h.extensions.reg.ContributorSnapshot(ctx, exporter, target)
+	if p == nil || ctx.Err() != nil {
+		return ""
+	}
+	return contributorRevision(p.Record.ID, epoch, p.Record.UpdatedAt)
+}
+
+// Check the actual runtime after any lazy start. An older hub forwards scopes but
+// cannot echo the binding, so repeat the live check for that relay only.
+func (h *Manager) contributorDispatchAllowed(r *http.Request, hp *hubExtension) bool {
+	p := principalOf(r.Context())
+	id := r.PathValue("id")
+	if p.Role != roleExtension || !slices.Contains(p.Scopes, extension.ScopeCallContributors) ||
+		slices.Contains(p.Scopes, extension.ScopeCallPrefix+id) {
+		return true
+	}
+	revision := r.Header.Get(extwire.HeaderContributorRevision)
+	if revision == "" {
+		revision = h.contributorRevision(r.Context(), p.Extension, id)
+	}
+	return hp.settingsEpoch != nil && revision == contributorRevision(hp.id, *hp.settingsEpoch, hp.recordUpdatedAt) &&
+		h.extensions.get(id) == hp && !h.extensions.reg.SettingsMoved(hp.id, *hp.settingsEpoch) && r.Context().Err() == nil
 }
 
 // lookupHash is the token of the hash (the hub asks with it: extensions.authorize).

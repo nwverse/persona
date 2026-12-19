@@ -701,6 +701,7 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	set(extwire.HeaderRole, p.Role)
 	set(extwire.HeaderExtension, p.Extension)
 	set(extwire.HeaderScopes, strings.Join(p.Scopes, ","))
+	set(extwire.HeaderContributorRevision, p.contributorRevision)
 	set(extwire.HeaderLang, string(h.requestLang(r)))
 	set(extwire.HeaderRemote, remoteIP(r).String())
 	if p.PairHash != "" {
@@ -1055,6 +1056,7 @@ func (h *Hub) authorizeExtension(ctx context.Context, tok string, r *http.Reques
 		if a.OK {
 			p.extAuthConn, p.extOwner = c, a.Owner
 			p.notifyInstallation = a.NotifyInstallation
+			p.contributorRevision = a.ContributorRevision
 		}
 		return p, true, a.OK, a.Scope, true
 	}

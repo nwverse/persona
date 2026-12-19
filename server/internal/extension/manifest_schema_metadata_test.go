@@ -69,8 +69,8 @@ func TestManifestSchemaAgreesOnMetadata(t *testing.T) {
 				m["secrets"] = []any{map[string]any{"name": "key", "title": "Key"}}
 				m["configuration"] = map[string]any{"type": "object", "properties": map[string]any{}, "x-speech-provider": map[string]any{"credential": "key"}}
 			}
-		}, append(slices.Clone(HubScopes), ScopeCallPrefix+"example-other", ScopeDeviceRelayPrefix+"example-channel", ScopeDeviceRelayPrefix+"example_ch"),
-			[]string{"agents", "agents.everything", " kb.read", "KB.read", ScopeCallPrefix, ScopeCallPrefix + "Example",
+		}, append(slices.Clone(HubScopes), ScopeCallPrefix+"example-other", ScopeCallPrefix+"contributors", ScopeDeviceRelayPrefix+"example-channel", ScopeDeviceRelayPrefix+"example_ch"),
+			[]string{"agents", "agents.everything", "extensionsXcall_contributors", "extensions.call_contributors:x", "dispatchXguard", " kb.read", "KB.read", ScopeCallPrefix, ScopeCallPrefix + "Example",
 				ScopeDeviceRelayPrefix, ScopeDeviceRelayPrefix + "Example", ScopeDeviceRelayPrefix + "-bad", ScopeDeviceRelayPrefix + "bad.ch"}},
 		{"contributes.skills[].title", func(m map[string]any, v string) {
 			m["contributes"] = map[string]any{"skills": []any{map[string]any{"id": "search", "title": v, "dir": "skills/search"}}}

@@ -803,7 +803,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	api.HandleFunc("/api/v1/extensions/{id}/-/machines/{mid}/", h.serveNodeExtensionHTTP)
 	api.HandleFunc("/api/v1/extensions/{id}/", func(w http.ResponseWriter, r *http.Request) {
 		// A plugin can do anything the hub can (it may hold its token): not for an answer-only device. An extension
-		// gets here with the scope to call this one (extensions.call:<id>).
+		// can have an explicit grant for this ID or a live contributor grant.
 		if answerOnly(r) {
 			writeExtensionResponseErr(w, r, http.StatusForbidden, i18n.ErrEnglish("extension-status.read_only_device"))
 			return
@@ -837,6 +837,10 @@ func (manager *Manager) dispatchHTTP(runtime *hubExtension, out http.ResponseWri
 		if err := runtime.proc.Wait(ctx); err != nil {
 			return err
 		}
+	}
+	if !manager.contributorDispatchAllowed(req, runtime) {
+		writeExtensionResponseError(out, req, http.StatusForbidden, "permission_denied", extension.ErrIdentity)
+		return nil
 	}
 	manager.setCallerHeaders(req)
 	runtime.serveExtensionHTTP(out, req)

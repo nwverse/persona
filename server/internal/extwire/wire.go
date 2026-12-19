@@ -149,6 +149,8 @@ const (
 	HeaderRemote         = "X-Persona-Remote"          // the caller's address
 	HeaderLoopbackOrigin = "X-Persona-Loopback-Origin" // loopback http://<host>:<port> origin, set only by the hub for local plaintext requests
 	HeaderLang           = wire.HeaderLang             // the language the hub would answer it in
+	// HeaderContributorRevision binds a dynamic call to the authorized target installation.
+	HeaderContributorRevision = "X-Persona-Contributor-Revision"
 	// HeaderVoiceOriginDevice is sent by a voice extension on a live user-spoken delegation (POST .../messages or
 	// POST /api/v1/assistant/conversations) to name the paired user device on the active voice WebSocket. The hub
 	// strips it before relaying and accepts it only after verifying an active live voice /ws for that paired device.
@@ -221,6 +223,8 @@ type Authorized struct {
 	Name               string   `json:"name,omitempty"`
 	Scopes             []string `json:"scopes,omitempty"`
 	Scope              string   `json:"scope,omitempty"`
+	// ContributorRevision is opaque to the hub and echoed only on the authorized relay.
+	ContributorRevision string `json:"contributor_revision,omitempty"`
 	// Owner is the token's Assistant's current trust verdict, if reported.
 	Owner OwnerVerdict `json:"owner,omitzero"`
 }

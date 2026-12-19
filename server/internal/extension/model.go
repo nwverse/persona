@@ -353,30 +353,97 @@ func (r *Registry) ContributionsTo(exporter string) map[string][]ExportedContrib
 func (r *Registry) ContributionsToContext(ctx context.Context, exporter string) map[string][]ExportedContribution {
 	out := map[string][]ExportedContribution{}
 	g := r.dependencyGraph(ctx)
-	ex := g.nodes[exporter]
-	if ex == nil || ex.Full.Exports == nil || !g.ready(exporter) {
-		return out
-	}
 	for _, id := range sortedKeys(g.nodes) {
-		p := g.nodes[id]
-		if id == exporter || !p.Full.DependsOn(exporter) || !g.ready(id) {
-			continue
+		if ctx.Err() != nil {
+			break
 		}
-		for _, point := range sortedKeys(p.Manifest.Contributes) {
-			owner, name, ok := SplitExported(point)
-			if !ok || owner != exporter || ex.Full.Exported(name) == nil {
-				continue
-			}
-			var items []json.RawMessage
-			if json.Unmarshal(p.Manifest.Contributes[point], &items) != nil {
-				continue
-			}
-			for _, it := range items {
-				out[name] = append(out[name], ExportedContribution{Extension: id, Item: it})
-			}
-		}
+		g.contributions(exporter, id, out)
 	}
 	return out
+}
+
+// contributions applies the same membership rule for initialization and HTTP authorization.
+// A nil output only asks for membership. Check enabled items before any readiness I/O.
+func (g *dependencyGraph) contributions(exporter, id string, out map[string][]ExportedContribution) bool {
+	ex, p := g.nodes[exporter], g.nodes[id]
+	if id == exporter || ex == nil || !ex.Record.Enabled || ex.Full.Exports == nil ||
+		p == nil || !p.Record.Enabled || !p.Full.DependsOn(exporter) {
+		return false
+	}
+	found := false
+	for point, raw := range p.Manifest.Contributes {
+		if g.ctx.Err() != nil {
+			return false
+		}
+		owner, name, ok := SplitExported(point)
+		if !ok || owner != exporter || ex.Full.Exported(name) == nil {
+			continue
+		}
+		var items []json.RawMessage
+		if json.Unmarshal(raw, &items) != nil || len(items) == 0 {
+			continue
+		}
+		if !found && (!g.ready(exporter) || !g.ready(id)) {
+			return false
+		}
+		if out == nil {
+			return g.ctx.Err() == nil
+		}
+		found = true
+		for _, it := range items {
+			out[name] = append(out[name], ExportedContribution{Extension: id, Item: it})
+		}
+	}
+	return found
+}
+
+// ContributesNow reports membership in contributions_to_me for a single target.
+func (r *Registry) ContributesNow(ctx context.Context, exporter, contributor string) bool {
+	p, _ := r.ContributorSnapshot(ctx, exporter, contributor)
+	return p != nil
+}
+
+// ContributorSnapshot resolves the requested alias and checks just this contributor and
+// its dependencies (including the exporter). Return the installation checked for dispatch.
+func (r *Registry) ContributorSnapshot(ctx context.Context, exporter, requested string) (*Extension, uint64) {
+	if ctx.Err() != nil || requested == "" {
+		return nil, 0
+	}
+	g := &dependencyGraph{registry: r, ctx: ctx, nodes: map[string]*Extension{}, missing: map[string][]string{}, partial: true}
+	epochs := map[string]uint64{}
+	r.mu.Lock()
+	id := r.canonicalID(requested)
+	var visit func(string)
+	visit = func(key string) {
+		p := r.extensions[key]
+		if p == nil || g.nodes[key] != nil || ctx.Err() != nil {
+			return
+		}
+		g.nodes[key] = snapshotExtension(p)
+		epochs[key] = r.settingsEpoch[key]
+		for _, dep := range p.Full.Depends {
+			visit(dep.ID)
+		}
+	}
+	if p := r.extensions[id]; id != exporter && p != nil && p.Full.DependsOn(exporter) {
+		visit(id)
+	}
+	r.mu.Unlock()
+	if !g.contributions(exporter, id, nil) {
+		return nil, 0
+	}
+	// Reads can block while the owner changes a dependency or reassigns the alias.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key, epoch := range epochs {
+		if epoch%2 != 0 || r.extensions[key] == nil || r.settingsEpoch[key] != epoch {
+			return nil, 0
+		}
+	}
+	if r.canonicalID(requested) != id || ctx.Err() != nil {
+		return nil, 0
+	}
+	return g.nodes[id], epochs[id]
 }
 
 // PreviewOf is a waiting preview (left in place), nil when it expired or was used.

@@ -19,6 +19,11 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
+// authorize is the test shorthand for a request with no parent deadline.
+func (h *Manager) authorize(a extwire.Authorize) extwire.Authorized {
+	return h.authorizeContext(context.Background(), a)
+}
+
 // serveScopedExtensionForTest says on its HTTP side what the hub gave it: the token in its environment and the one in
 // initialize, with the scopes.
 func serveScopedExtensionForTest() {
@@ -249,6 +254,11 @@ func TestScopeOpens(t *testing.T) {
 		{[]string{extension.ScopeCallPrefix + "other"}, "/api/v1/extensions/{id}/", "/api/v1/extensions/other/x", true, extension.ScopeCallPrefix + "other"},
 		{[]string{extension.ScopeCallPrefix + "other"}, "/api/v1/extensions/{id}/", "/api/v1/extensions/third/x", false, extension.ScopeCallPrefix + "third"},
 		{[]string{extension.ScopeCallPrefix + "other"}, "/api/v1/extensions/{id}/", "/api/v1/extensions/other/-/config", false, ""},
+		// The contributors grant names no extension: whether it opens one is the manager's live answer (authorize).
+		{[]string{extension.ScopeCallContributors}, "/api/v1/extensions/{id}/", "/api/v1/extensions/contributors/x", false, extension.ScopeCallPrefix + "contributors"},
+		{[]string{"extensions.call:contributors"}, "/api/v1/extensions/{id}/", "/api/v1/extensions/contributors/x", true, "extensions.call:contributors"},
+		{[]string{"extensions.call:contributors"}, "/api/v1/extensions/{id}/", "/api/v1/extensions/other/x", false, extension.ScopeCallPrefix + "other"},
+		{[]string{extension.ScopeCallContributors}, "/api/v1/extensions/{id}/", "/api/v1/extensions/other/x", false, extension.ScopeCallPrefix + "other"},
 		{[]string{extension.ScopeKBRead}, "POST /api/v1/extensions/-/install", "/api/v1/extensions/-/install", false, ""},
 		{[]string{extension.ScopeMarketRefreshOwn}, "POST /api/v1/extensions/-/self/market/refresh", selfMarketRefreshPath, true, extension.ScopeMarketRefreshOwn},
 		{nil, "POST /api/v1/extensions/-/self/market/refresh", selfMarketRefreshPath, false, extension.ScopeMarketRefreshOwn},
