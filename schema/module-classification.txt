@@ -120,6 +120,7 @@ go server/internal/agentexec/agy/profile core
 go server/internal/agentexec/agy/promptnotice core
 go server/internal/agentexec/agy/quota core
 go server/internal/agentexec/agy/transcript core
+go server/internal/agentexec/agy/turnfsm core
 go server/internal/agentexec/agy/usagedir core
 go server/internal/agentexec/builtin core
 go server/internal/agentexec/cindy core
@@ -899,6 +900,7 @@ go server/internal/node/actionbatchgate core
 go server/internal/node/agycompactiontest core
 go server/internal/node/agygeminidir core
 go server/internal/node/agyprofiletest core
+go server/internal/node/agystop core
 go server/internal/node/agysubagent core
 go server/internal/node/agyswarm core
 go server/internal/node/agyswarmtest core
