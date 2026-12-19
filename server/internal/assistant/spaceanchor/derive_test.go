@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
@@ -124,6 +125,13 @@ func TestDeriveDecisionsOwnerAcceptedAndTodoSpaceFilter(t *testing.T) {
 	c, _ = Derive(context.Background(), knowledge, opt)
 	if len(c.Boundaries) != 1 || c.Boundaries[0].Text != "Owner decision" {
 		t.Fatalf("unscoped main todo leaked into denying space: %+v", c.Boundaries)
+	}
+}
+
+func TestClipDerivedBoundaryKeepsUTF8Valid(t *testing.T) {
+	got := clipDerivedBoundary(strings.Repeat("界", 100))
+	if len(got) > MaxBoundaryBytes || !utf8.ValidString(got) {
+		t.Fatalf("clip produced %d invalid or oversized bytes", len(got))
 	}
 }
 

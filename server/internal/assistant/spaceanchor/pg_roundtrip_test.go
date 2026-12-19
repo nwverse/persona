@@ -36,6 +36,7 @@ func TestActiveNear2048JSONBRoundTrip(t *testing.T) {
 	}
 
 	c := validCard()
+	c.ID, c.Title, c.Goal = "a", "t", "g"
 	c.Active = true
 	c.Projects = nil
 	c.Boundaries = nil
@@ -60,8 +61,8 @@ func TestActiveNear2048JSONBRoundTrip(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("raw active row: ok=%v err=%v", ok, err)
 	}
-	if len(row.Payload) == 0 {
-		t.Fatal("empty JSONB payload")
+	if len(row.Payload) <= MaxCardBytes {
+		t.Fatalf("JSONB read-back did not exceed the canonical 2048 bytes: raw=%d", len(row.Payload))
 	}
 	got, ok, err := Active(context.Background(), d, "space-a", nil)
 	if err != nil || !ok {
