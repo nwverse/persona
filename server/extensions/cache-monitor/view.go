@@ -186,9 +186,28 @@ func details(words labels, s sample) []wire.Section {
 	if len(coldItems) == 0 {
 		coldItems = []wire.Component{{Type: wire.ComponentText, Text: words["no_cold_wakes"]}}
 	}
+	lowHit := wire.Component{Type: wire.ComponentTable, Columns: []wire.TableColumn{
+		{Title: words["engine"]}, {Title: words["model"]},
+		{Title: words["low_hit_prompts"]}, {Title: words["fresh_input"]},
+	}}
+	for _, g := range sortedGroups(s) {
+		if m := s.groups[g]; m.lowHit > 0 {
+			lowHit.Rows = append(lowHit.Rows, []string{g.engine, modelLabel(words, g), count(m.lowHit), tokenCount(m.lowHitInput)})
+		}
+	}
+	var lowHitItems []wire.Component
+	for rows := range slices.Chunk(lowHit.Rows, 100) {
+		table := lowHit
+		table.Rows = rows
+		lowHitItems = append(lowHitItems, table)
+	}
+	if len(lowHitItems) == 0 {
+		lowHitItems = []wire.Component{{Type: wire.ComponentText, Text: words["no_low_hits"]}}
+	}
 	return []wire.Section{
 		{Title: words["intervals"], Items: []wire.Component{all, matrix}},
 		{Title: words["cold_wakes"], Footer: words["cold_definition"], Items: coldItems},
+		{Title: words["low_hits"], Footer: words["low_hit_definition"], Items: lowHitItems},
 		{Items: []wire.Component{{Type: wire.ComponentButton, Title: words["back"], Action: &wire.Action{ID: "back"}}}},
 	}
 }

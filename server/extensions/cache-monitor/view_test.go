@@ -41,6 +41,79 @@ func TestWindowsAndColdWakeBoundaries(test *testing.T) {
 	}
 }
 
+func TestLowHitLargeAnchoredPrefix(test *testing.T) {
+	// 2026-12 Seed relay breakage: 353k fresh input, only the 28.6k
+	// system+tools anchor read, zero cache write. Old cold detector missed it
+	// because CacheRead != 0 and GapMs may be absent.
+	anchored := wire.MachineUsageEntry{Input: 353_707, CacheRead: 28_638, CacheWrite: 0}
+	if !lowHitLarge(anchored) {
+		test.Fatal("anchored-prefix large request must be low-hit")
+	}
+	// Healthy continuation: 377k read against ~380k cacheable prompt.
+	warm := wire.MachineUsageEntry{Input: 2_971, CacheRead: 377_032, CacheWrite: 0}
+	if lowHitLarge(warm) {
+		test.Fatal("warm continuation must not be low-hit")
+	}
+	// Large but almost fully read is not low-hit.
+	mostlyCached := wire.MachineUsageEntry{Input: 1_875, CacheRead: 201_706}
+	if lowHitLarge(mostlyCached) {
+		test.Fatal("mostly cached large prompt must not be low-hit")
+	}
+	// Small prompts stay out even at zero read (ordinary first turns).
+	small := wire.MachineUsageEntry{Input: 40_000, CacheRead: 0}
+	if lowHitLarge(small) {
+		test.Fatal("sub-threshold prompt must not be low-hit")
+	}
+	// Zero denominator guard.
+	if lowHitLarge(wire.MachineUsageEntry{}) {
+		test.Fatal("empty entry must not be low-hit")
+	}
+	// Boundary is strict: exactly 20% is not "below 20%".
+	if lowHitLarge(wire.MachineUsageEntry{Input: 400_000, CacheRead: 100_000}) {
+		test.Fatal("exactly 20% read share must not be low-hit")
+	}
+	if !lowHitLarge(wire.MachineUsageEntry{Input: 400_001, CacheRead: 100_000}) {
+		test.Fatal("just below 20% read share must be low-hit")
+	}
+	// First turn and zero-read large prompts are candidates by design even
+	// without a gap; the table must not claim they are a break.
+	firstTurn := wire.MachineUsageEntry{Input: 265_295, CacheRead: 0, CacheWrite: 0}
+	if !lowHitLarge(firstTurn) {
+		test.Fatal("zero-read large first turn is a low-hit candidate")
+	}
+	// A request that still writes cache can qualify (the classification is a
+	// read-share candidate, not a cache-write diagnostic).
+	writing := wire.MachineUsageEntry{Input: 272_617, CacheRead: 0, CacheWrite: 31_538}
+	if !lowHitLarge(writing) {
+		test.Fatal("large zero-read request with cache write is still a candidate")
+	}
+	// Input is net-new and already excludes cache reads: the floor is on
+	// Input alone, not on Input+CacheRead. A request with net-new input just
+	// under the floor stays excluded even if its read share is low.
+	subFloor := wire.MachineUsageEntry{Input: 99_000, CacheRead: 10_000}
+	if lowHitLarge(subFloor) {
+		test.Fatal("sub-floor net-new input must stay excluded")
+	}
+	// And a large-read request above the floor with a healthy share stays out.
+	halfCached := wire.MachineUsageEntry{Input: 100_488, CacheRead: 105_612}
+	if lowHitLarge(halfCached) {
+		test.Fatal("~51% read share must not be low-hit")
+	}
+
+	entries := []wire.MachineUsageEntry{
+		{Engine: "claude", AgeMs: 60_000, Input: 353_707, CacheRead: 28_638},
+		{Engine: "claude", AgeMs: 60_000, Input: 2_971, CacheRead: 377_032},
+		{Engine: "claude", AgeMs: 60_000, Input: 574_588, CacheRead: 0},
+	}
+	sample := aggregate(entries, time.Hour)
+	if sample.total.lowHit != 2 {
+		test.Fatalf("low-hit count = %d, want 2: %+v", sample.total.lowHit, sample.total)
+	}
+	if sample.total.lowHitInput != 353_707+574_588 {
+		test.Fatalf("low-hit input = %d", sample.total.lowHitInput)
+	}
+}
+
 func TestLocalizedProtocolViews(test *testing.T) {
 	gap := int64(60000)
 	snapshot := &wire.MachineUsageSnapshot{Truncated: true, Entries: []wire.MachineUsageEntry{
@@ -61,11 +134,44 @@ func TestLocalizedProtocolViews(test *testing.T) {
 		if detail.Title != words["details"] || len(detail.Sections[0].Items[0].Rows) != 6 || detail.Sections[1].Items[0].Rows[0][1] != words["other_models"] || detail.Sections[1].Items[0].Rows[0][3] != "50K" {
 			test.Fatalf("%s detail: %+v", locale, detail)
 		}
+		// The low-hit section is always present in detail (empty-state when none).
+		var lowHitSection *wire.Section
+		for i := range detail.Sections {
+			if detail.Sections[i].Title == words["low_hits"] {
+				lowHitSection = &detail.Sections[i]
+			}
+		}
+		if lowHitSection == nil || len(lowHitSection.Items) != 1 {
+			test.Fatalf("%s low-hit section missing: %+v", locale, detail.Sections)
+		}
 		for _, result := range []*wire.View{card, page, detail} {
 			raw, err := json.Marshal(result)
 			if err != nil || wire.CheckViewJSON(raw) != nil || result.Sections[0].Footer == "" || result.Sections[0].Footer != words["truncated"] {
 				test.Fatalf("%s invalid or unlabeled partial view: %s", locale, raw)
 			}
+		}
+	}
+	// A 350k anchored-prefix entry must surface one low-hit row in every locale.
+	for _, locale := range []string{"en-US", "zh-Hans", "ja"} {
+		words := messages[language(locale)]
+		snapshot := &wire.MachineUsageSnapshot{Entries: []wire.MachineUsageEntry{
+			{Engine: "claude", Model: "seed-dev", AgeMs: 60000, Input: 353707, CacheRead: 28638},
+			{Engine: "claude", Model: "seed-dev", AgeMs: 60000, Input: 2971, CacheRead: 377032},
+		}}
+		page := view(wire.UIParams{Locale: locale, Contribution: PageID, State: "24h:detail"}, snapshot, "")
+		var found bool
+		for _, section := range page.Sections {
+			if section.Title != words["low_hits"] {
+				continue
+			}
+			table := section.Items[0]
+			if len(table.Rows) != 1 || table.Rows[0][2] != "1" || table.Rows[0][3] != "354K" {
+				test.Fatalf("%s low-hit row wrong: %+v", locale, section.Items[0])
+			}
+			found = true
+		}
+		if !found {
+			test.Fatalf("%s low-hit section absent", locale)
 		}
 	}
 }
