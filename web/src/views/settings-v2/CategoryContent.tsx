@@ -14,7 +14,6 @@ import {
   AppearancePage,
   AssistantPage,
   AutomationPage,
-  BackgroundAiPage,
   DevicesPage,
   GeneralPage,
   HubPage,
@@ -29,6 +28,7 @@ import {
   RepositoriesPage,
   ShortcutSettings,
   SkillsPage,
+  backgroundAiPageNode,
 } from "./category-pages";
 import type { V2CategoryId } from "./registry";
 
@@ -137,7 +137,7 @@ function CategoryPage({
     case "safety":
       return <PermissionsPage manager={linkedManager} />;
     case "background-ai":
-      return <BackgroundAiPage />;
+      return backgroundAiPageNode();
     case "models":
       return (
         <ModelsPageV2

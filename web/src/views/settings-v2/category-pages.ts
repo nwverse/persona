@@ -1,3 +1,4 @@
+import { createElement } from "react";
 // Settings v2 category pages (CategoryContent.tsx draws them). General, where Settings opens, comes with the shell;
 // every other page is a chunk of its own, so opening Settings fetches the shell and the page shown rather than every
 // page in one chunk (#28869 had grown it to about 565 KB). The shell starts the shown page's chunk as it loads
@@ -70,4 +71,8 @@ export function preloadShownSettingsPage(loc: Pick<Location, "pathname" | "searc
       ? AdmissionSettingsPage
       : PAGE_OF[category];
   void page.preload().catch(() => {});
+}
+
+export function backgroundAiPageNode() {
+  return createElement(BackgroundAiPage);
 }
