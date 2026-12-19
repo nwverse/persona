@@ -547,7 +547,7 @@ func TestMessageSendStandingGrantNeverSwitchesSenderAndFailureNeverFallsBack(t *
 		if plugCalls.Load() != 0 {
 			t.Fatalf("refused bot send fell back to plugin (%d calls)", plugCalls.Load())
 		}
-		if len(st.audit) != 1 || st.audit[0].MessageRef != "" || !strings.Contains(string(st.audit[0].LetThrough), `"outcome":"failed_or_unknown"`) {
+		if len(st.audit) != 1 || st.audit[0].MessageRef != "" || !strings.Contains(string(st.audit[0].LetThrough), `"outcome":"outcome_unknown"`) {
 			t.Fatalf("unexpected audit after refusal: %+v", st.audit)
 		}
 	})
@@ -800,8 +800,8 @@ func TestMessageSendExternalPluginEditByteLimitThreadMergeAndDefaultIdentityDefe
 	if _, err := h.Service.Action(context.Background(), Action{
 		Op: "answer", InteractionID: card2.ID,
 		Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "plugone:user"}),
-	}); err != nil {
-		t.Fatalf("second answer failed: %v", err)
+	}); !errors.Is(err, errNotPending) {
+		t.Fatalf("already_delivered answer err = %v, want errNotPending", err)
 	}
 	if err := <-done2; err == nil {
 		t.Fatal("expected already_delivered error")
