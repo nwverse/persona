@@ -75,6 +75,7 @@ export type Route =
   // `id` the shell shown ("pane:<pane>"). Without them, the computer and the shell this browser used last.
   | { name: "shell"; mid?: string; id?: string }
   | { name: "settings" }
+  | { name: "background-ai" }
   | { name: "review-center"; id?: string }
   | { name: "agents"; id?: string }
   // the phone's "Agents" page (#1996): the sidebar's Agents block on a page of its own, next to the assistant
@@ -267,6 +268,7 @@ export function parse(path: string, search = "", hash = ""): Route {
   if (p[0] === "compare" && p[1] && !p[2]) return { name: "compare", id: p[1] };
   if (p[0] === "split" && !p[1]) return { name: "split" };
   if (p[0] === "settings") return { name: "settings" };
+  if (p[0] === "background-ai") return { name: "background-ai" };
   if (p[0] === "subscriptions") return { name: "subscriptions" };
   // /plugin/<id>/<ui>: the same page under its name before #1845 (bookmarks)
   if ((p[0] === "extension" || p[0] === "plugin") && p[1] && p[2]) {
@@ -411,6 +413,8 @@ export function routePath(r: Route): string {
       return "/workspace-board";
     case "settings":
       return "/settings";
+    case "background-ai":
+      return "/background-ai";
     case "agents":
       return r.id ? `/a/${encodeURIComponent(r.id)}` : "/a";
     case "agent-list":
