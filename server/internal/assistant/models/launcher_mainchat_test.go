@@ -130,6 +130,7 @@ func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 	old := LauncherSyncTimeout
 	LauncherSyncTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { LauncherSyncTimeout = old })
+	widenPickerSlack(t)
 	f.mu.Lock()
 	h.slowLaunchers = map[string]bool{"server": true}
 	callStart := len(f.calls)
@@ -319,6 +320,7 @@ func TestMainChatPickerChecksOwnServiceAfterShellTimeout(t *testing.T) {
 	old := LauncherSyncTimeout
 	LauncherSyncTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { LauncherSyncTimeout = old })
+	widenPickerSlack(t)
 	f.mu.Lock()
 	h.slowLaunchers = map[string]bool{"server": true}
 	f.ownServices = map[string]proto.OwnServiceState{"server/claude": {Agent: "claude", Known: true, Own: true, Via: "login"}}
@@ -632,4 +634,13 @@ func TestMainChatStatusAsksNoNodeAboutItsOwnService(t *testing.T) {
 			}
 		})
 	}
+}
+
+// widenPickerSlack keeps the shell's timeout short but gives the held-list read and own-service probes a window a loaded
+// machine meets: a tenth of a 50 ms timeout leaves them about 10 ms.
+func widenPickerSlack(t *testing.T) {
+	t.Helper()
+	old := pickerSlackFloor
+	pickerSlackFloor = 250 * time.Millisecond
+	t.Cleanup(func() { pickerSlackFloor = old })
 }

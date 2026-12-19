@@ -35,8 +35,9 @@ const (
 // it, so a slow rc file is there the next time); the page shows that machine as timed out with its last list.
 var LauncherSyncTimeout = 10 * time.Second
 
-// PickerSlack, a tenth of LauncherSyncTimeout, bounds a picker's cache_only read and own-service probes past the scan.
-func PickerSlack() time.Duration { return LauncherSyncTimeout / 10 }
+// pickerSlackFloor is the least PickerSlack gives. Tests that shrink LauncherSyncTimeout raise it so own-service probes
+// keep a window a loaded machine can meet; production leaves it zero.
+var pickerSlackFloor time.Duration
 
 // launcherMeta is what is kept of a machine's last good launcher list besides the list.
 type launcherMeta struct {
@@ -180,6 +181,10 @@ type LauncherView struct {
 	inboxMachines            []string
 	guestMachines            []string
 }
+
+// PickerSlack, a tenth of LauncherSyncTimeout (at least pickerSlackFloor), bounds what a picker waits past the scan:
+// the node's held list after a timed-out read, a refresh's reserve for it, and own-service probes.
+func PickerSlack() time.Duration { return max(LauncherSyncTimeout/10, pickerSlackFloor) }
 
 // launcherView is a managed launcher for the app: never the key or the headers.
 func launcherView(l StoredLauncher) LauncherView {

@@ -47,8 +47,7 @@ func (c *Component) ListLaunchersWith(ctx context.Context, d assistantwire.Devic
 	if opts.Refresh() {
 		// Retry starts a real scan. Reserve part of the same budget for the last node snapshot if the scan is slow
 		// or fails. Execution recovery uses machineLaunchersOn and requires a successful scan.
-		reserve := min(time.Second, LauncherSyncTimeout/2)
-		rctx, stop := context.WithTimeout(cctx, LauncherSyncTimeout-reserve)
+		rctx, stop := context.WithTimeout(cctx, LauncherSyncTimeout-min(PickerSlack(), LauncherSyncTimeout/2))
 		err = c.CachedLauncherList(rctx, d.ID, launcherlist.ReadIn("").WithRefresh(true), &res)
 		stop()
 		var held LauncherListing
@@ -521,8 +520,10 @@ func (c *Component) AssistantPickerLaunchers(ctx context.Context, d assistantwir
 				return nil, nil, nil, syncErr
 			}
 			// The node answers cache_only at once with its last scan and the runtimes connected now (a refresh asked it
-			// already). Last-seen shell launchers fill in only when the node holds no scan, which would have dropped a
-			// removed alias. A saved runtime advertisement does not establish that the runtime is still connected.
+			// already). Last-seen shell launchers fill in only when the node's answer has no shell launcher, which stands
+			// in for "the node holds no scan": a scan would have dropped a removed alias. It is an approximation: a scan
+			// that found no shell launcher at all also lets the last-seen ones back. A saved runtime advertisement does
+			// not establish that the runtime is still connected, so only the node's runtimes are listed.
 			if !refresh { // listing is empty: the read failed
 				cctx, cancel := context.WithTimeout(ctx, PickerSlack())
 				_ = c.host.Call(cctx, d.ID, assistantwire.DeviceLaunchersList, map[string]any{"cache_only": true}, &listing)
