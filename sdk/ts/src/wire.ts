@@ -8936,7 +8936,8 @@ export interface KBHandle {
  * kb.list: one kind's entities, ranked; pages are not a snapshot (deduplicate, read again when needed). With
  * bodyless_only, kind may be empty for docs and meetings or name docs, meetings or events; untitled link-only stubs
  * are included, sensitive entries hidden from the caller are omitted before paging, limit defaults to 500 and may be
- * at most 2000, and observed_since filters on max(at, seen).
+ * at most 2000, and observed_since filters on max(at, seen). bodyless_only cannot be combined with body_state, tag or
+ * since; exclude_source is valid only with bodyless_only.
  */
 export interface KBListParams {
   kind?: KBKind;

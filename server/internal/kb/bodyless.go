@@ -1,6 +1,7 @@
 package kb
 
 import (
+	"context"
 	"slices"
 	"time"
 )
@@ -43,22 +44,19 @@ func FilterObservedSince(entries []Entry, since time.Time) []Entry {
 }
 
 // BodylessEntriesPage returns one page of exact bodyless entries and the total before paging. It uses metadata only.
-func (e *Engine) BodylessEntriesPage(kinds []string, excludeSource string, observedSince time.Time,
-	hide func(sensitive bool, category string) bool, offset, limit int) ([]Entry, int) {
-	found := e.bodylessItemsFiltered(kinds, excludeSource, -1, observedSince, hide)
+func (e *Engine) BodylessEntriesPage(ctx context.Context, kinds []string, excludeSource string, observedSince time.Time,
+	hide func(sensitive bool, category string) bool, offset, limit int) ([]Entry, int, error) {
+	found, err := e.bodylessItemsFiltered(ctx, kinds, excludeSource, -1, observedSince, hide)
+	if err != nil {
+		return nil, 0, err
+	}
 	total := len(found)
-	if offset > total {
-		offset = total
-	}
-	end := total
-	if limit > 0 && offset+limit < end {
-		end = offset + limit
-	}
-	out := make([]Entry, 0, end-offset)
-	for _, it := range found[offset:end] {
+	start, end, _ := Page(total, max(0, offset), max(0, limit))
+	out := make([]Entry, 0, end-start)
+	for _, it := range found[start:end] {
 		out = append(out, itemEntry(it.Kind, it))
 	}
-	return out, total
+	return out, total, nil
 }
 
 // bodylessFilter narrows a bodyless-item read before its limit is applied. Hide receives the same effective

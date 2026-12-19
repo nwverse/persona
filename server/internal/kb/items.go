@@ -259,21 +259,22 @@ func (e *Engine) FillCollectDocTitles(ctx context.Context, src ItemSource, sourc
 // Unlike List, untitled stubs (such as link stubs written by noteDoc) are included. Results are ordered newest first
 // (At, falling back to Seen) and capped at limit.
 func (e *Engine) BodylessItems(kinds []string, excludeSource string, limit int) []*Item {
-	return e.BodylessItemsFiltered(kinds, excludeSource, limit, time.Time{}, nil)
+	out, _ := e.BodylessItemsFiltered(context.Background(), kinds, excludeSource, limit, time.Time{}, nil)
+	return out
 }
 
 // BodylessItemsFiltered is BodylessItems with visibility and observation-time filtering applied before the cap.
-func (e *Engine) BodylessItemsFiltered(kinds []string, excludeSource string, limit int, observedSince time.Time,
-	hide func(sensitive bool, category string) bool) []*Item {
+func (e *Engine) BodylessItemsFiltered(ctx context.Context, kinds []string, excludeSource string, limit int,
+	observedSince time.Time, hide func(sensitive bool, category string) bool) ([]*Item, error) {
 	if limit <= 0 {
-		return nil
+		return nil, nil
 	}
-	return e.bodylessItemsFiltered(kinds, excludeSource, limit, observedSince, hide)
+	return e.bodylessItemsFiltered(ctx, kinds, excludeSource, limit, observedSince, hide)
 }
 
 // bodylessItemsFiltered implements the read; a negative limit keeps every match for total-and-page callers.
-func (e *Engine) bodylessItemsFiltered(kinds []string, excludeSource string, limit int, observedSince time.Time,
-	hide func(sensitive bool, category string) bool) []*Item {
+func (e *Engine) bodylessItemsFiltered(ctx context.Context, kinds []string, excludeSource string, limit int,
+	observedSince time.Time, hide func(sensitive bool, category string) bool) ([]*Item, error) {
 	filter := bodylessFilter{observedSince: observedSince, hide: hide}
 	sel := e.selection()
 	var memo VisibilityMemo
@@ -284,7 +285,14 @@ func (e *Engine) bodylessItemsFiltered(kinds []string, excludeSource string, lim
 		default:
 			continue
 		}
-		for _, it := range e.Store.Items(k) {
+		items, err := e.Store.ItemsContext(ctx, k)
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range items {
+			if it.Kind == "" {
+				it.Kind = k
+			}
 			if strings.TrimSpace(it.URL) == "" || itemHasBody(it) || it.BodyHash != "" {
 				continue
 			}
@@ -322,7 +330,7 @@ func (e *Engine) bodylessItemsFiltered(kinds []string, excludeSource string, lim
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
-	return out
+	return out, nil
 }
 
 // itemSource recovers legacy attribution only from an existing source chat.

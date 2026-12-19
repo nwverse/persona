@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -189,20 +191,96 @@ func TestKBRPCListBodylessOnly(t *testing.T) {
 			t.Fatalf("unexpected bodyless entry %q", en.ID)
 		}
 	}
+	rawJSON, err := json.Marshal(res)
+	if err != nil || !strings.Contains(string(rawJSON), `"tags":[]`) {
+		t.Fatalf("bodyless list JSON = %s, err %v; want non-null empty tags", rawJSON, err)
+	}
 	res, err = ask(assistantwire.KBListParams{BodylessOnly: true, Limit: 2000,
 		ObservedSince: base.Add(4 * time.Hour).Format(time.RFC3339)})
 	if err != nil || res.Total != 1 || len(res.Items) != 1 || res.Items[0].ID != "seen-meeting" {
 		t.Fatalf("observed_since boundary = %+v, err %v; want only seen-meeting", res, err)
 	}
-	_, err = ask(assistantwire.KBListParams{BodylessOnly: true, ObservedSince: "bad-time"})
-	var rpcErr *rpc.Error
-	if !errors.As(err, &rpcErr) || rpcErr.Code != bus.CodeInvalidParams {
-		t.Fatalf("bad observed_since error = %v, want invalid_params", err)
+	wantInvalid := func(label string, p assistantwire.KBListParams) {
+		t.Helper()
+		_, err := ask(p)
+		var rpcErr *rpc.Error
+		if !errors.As(err, &rpcErr) || rpcErr.Code != bus.CodeInvalidParams {
+			t.Fatalf("%s error = %v, want invalid_params", label, err)
+		}
 	}
-	if _, err = ask(assistantwire.KBListParams{Kind: kb.KindDoc, Limit: 2001}); err == nil {
-		t.Fatal("ordinary kb.list accepted a bodyless-scale limit")
+	wantInvalid("bad observed_since", assistantwire.KBListParams{BodylessOnly: true, ObservedSince: "bad-time"})
+	wantInvalid("ordinary limit 201", assistantwire.KBListParams{Kind: kb.KindDoc, Limit: 201})
+	wantInvalid("bodyless limit 2001", assistantwire.KBListParams{BodylessOnly: true, Limit: 2001})
+	wantInvalid("ordinary missing kind", assistantwire.KBListParams{Limit: 1})
+	wantInvalid("non-item bodyless kind", assistantwire.KBListParams{BodylessOnly: true, Kind: kb.KindProject})
+	wantInvalid("bodyless body_state", assistantwire.KBListParams{BodylessOnly: true, BodyState: []string{"pending_sync"}})
+	wantInvalid("bodyless tag", assistantwire.KBListParams{BodylessOnly: true, Tag: "example"})
+	wantInvalid("bodyless since", assistantwire.KBListParams{BodylessOnly: true, Since: base.Format(time.RFC3339)})
+	wantInvalid("ordinary exclude_source", assistantwire.KBListParams{Kind: kb.KindDoc, ExcludeSource: "example"})
+}
+
+func TestKBRPCBodylessListPagingExclusionAndCanceledContext(t *testing.T) {
+	hub := newFakeHub()
+	hub.grants = map[string]DocGrant{"plain": docGrant{}}
+	s := kbServiceOn(t, hub, newKBStore(), t.TempDir(), nil)
+	e := kbEng(t, s)
+	base := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 4 {
+		if err := e.Store.PutItem(&kb.Item{Kind: kb.KindDoc, ID: fmt.Sprintf("visible-%d", i), Source: "example",
+			URL: fmt.Sprintf("https://example.com/%d", i), At: base.Add(time.Duration(i) * time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err = ask(assistantwire.KBListParams{BodylessOnly: true, Kind: kb.KindProject}); err == nil {
-		t.Fatal("bodyless list accepted a non-item kind")
+	for _, it := range []*kb.Item{
+		{Kind: kb.KindDoc, ID: "excluded", Source: "skip", URL: "https://example.com/skip", At: base.Add(9 * time.Hour)},
+		{Kind: kb.KindDoc, ID: "hidden", Source: "example", URL: "https://example.com/hidden", At: base.Add(10 * time.Hour),
+			Tagging: kb.Tagging{SensitiveCategories: []string{"health"}}},
+	} {
+		if err := e.Store.PutItem(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request := func(ctx context.Context, method string, params any) (any, error) {
+		raw, err := json.Marshal(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, handled, err := s.Request(ctx, method, raw)
+		if !handled {
+			t.Fatalf("%s was not handled", method)
+		}
+		return out, err
+	}
+	ctx := assistantwire.WithEntriesReader(context.Background(), "plain")
+	firstOut, err := request(ctx, assistantwire.MethodKBList, assistantwire.KBListParams{
+		BodylessOnly: true, Limit: 2, Offset: 0, ExcludeSource: "skip"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := firstOut.(assistantwire.KBListResult)
+	if first.Total != 4 || len(first.Items) != 2 || first.NextOffset == nil || *first.NextOffset != 2 {
+		t.Fatalf("first page = total %d items %d next %v; want 4, 2, 2", first.Total, len(first.Items), first.NextOffset)
+	}
+	secondOut, err := request(ctx, assistantwire.MethodKBList, assistantwire.KBListParams{
+		BodylessOnly: true, Limit: 2, Offset: 2, ExcludeSource: "skip"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := secondOut.(assistantwire.KBListResult)
+	if second.Total != 4 || len(second.Items) != 2 || second.NextOffset != nil {
+		t.Fatalf("second page = total %d items %d next %v; want 4, 2, nil", second.Total, len(second.Items), second.NextOffset)
+	}
+	if first.Items[0].ID == second.Items[0].ID || first.Items[1].ID == second.Items[1].ID {
+		t.Fatal("pages overlapped")
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	canceled = assistantwire.WithEntriesReader(canceled, "plain")
+	cancel()
+	if _, err := request(canceled, assistantwire.MethodKBList, assistantwire.KBListParams{BodylessOnly: true}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled kb.list error = %v, want context.Canceled", err)
+	}
+	if _, err := request(canceled, assistantwire.MethodKBBodylessItems, assistantwire.KBBodylessItemsParams{Limit: 10}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled internal bodyless error = %v, want context.Canceled", err)
 	}
 }

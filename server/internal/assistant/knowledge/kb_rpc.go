@@ -210,6 +210,10 @@ func (c *Component) kbListRPC(ctx context.Context, list assistantwire.KBListPara
 	} else if !list.Kind.Valid() {
 		return nil, kbInvalidParams(method, "kind must name an entity kind")
 	}
+	if list.BodylessOnly && (len(list.BodyState) > 0 || strings.TrimSpace(list.Tag) != "" || strings.TrimSpace(list.Since) != "") ||
+		!list.BodylessOnly && strings.TrimSpace(list.ExcludeSource) != "" {
+		return nil, kbInvalidParams(method, "body_state, tag and since require ordinary list; exclude_source requires bodyless_only")
+	}
 	if list.Limit == 0 {
 		list.Limit = 30
 		if list.BodylessOnly {
@@ -233,10 +237,13 @@ func (c *Component) kbListRPC(ctx context.Context, list assistantwire.KBListPara
 	}
 	hider := &grantHider{e: e, grant: c.kbRPCReaderGrant(ctx)}
 	if list.BodylessOnly {
-		page, total := e.BodylessEntriesPage(bodylessKinds, strings.TrimSpace(list.ExcludeSource), observedSince,
+		page, total, listErr := e.BodylessEntriesPage(ctx, bodylessKinds, strings.TrimSpace(list.ExcludeSource), observedSince,
 			hider.entryHidden, list.Offset, list.Limit)
+		if listErr != nil {
+			return nil, kbRPCError(listErr)
+		}
 		_, _, next := kb.Page(total, list.Offset, list.Limit)
-		return &assistantwire.KBListResult{Items: page, Total: total, NextOffset: next, BodylessOnly: true}, nil
+		return &assistantwire.KBListResult{Items: page, Tags: []string{}, Total: total, NextOffset: next, BodylessOnly: true}, nil
 	}
 	all, err := e.ListByBodyStateContext(ctx, list.Kind.String(), "", list.IncludeUntitled, list.BodyState)
 	if err != nil {
@@ -288,7 +295,10 @@ func (c *Component) kbBodylessItemsRPC(ctx context.Context, p assistantwire.KBBo
 		return nil, kbRPCError(err)
 	}
 	hider := &grantHider{grant: c.kbRPCReaderGrant(ctx)}
-	found := e.BodylessItemsFiltered(kinds, strings.TrimSpace(p.ExcludeSource), p.Limit, observedSince, hider.entryHidden)
+	found, err := e.BodylessItemsFiltered(ctx, kinds, strings.TrimSpace(p.ExcludeSource), p.Limit, observedSince, hider.entryHidden)
+	if err != nil {
+		return nil, kbRPCError(err)
+	}
 	out := make([]assistantwire.KBBodylessItem, 0, len(found))
 	for _, it := range found {
 		row := assistantwire.KBBodylessItem{
