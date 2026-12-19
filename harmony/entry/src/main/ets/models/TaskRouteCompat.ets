@@ -131,7 +131,10 @@ export function isRouteAbsenceFailure(evidence: RouteAbsenceEvidence | undefined
   const body = parseErrorBody(raw);
   if (body) {
     if (body.code && PRE_HANDLER_FALLBACK_CODES.includes(body.code)) return true;
-    if (status === 404 && body.code === '' && body.error === '') return true;
+    if (status === 404 && body.code === '' && body.error === '') {
+      const parsedObj = asRecord(safeJsonParse(raw));
+      if (parsedObj && Object.keys(parsedObj).length === 0) return true;
+    }
     if (status === 404 && (body.code === 'not_found' || body.code === '')) {
       return GENERIC_NOT_FOUND_TEXT.includes(body.error);
     }
@@ -319,7 +322,7 @@ export function canonicalMutationPath(path: string, method: string = '', scopeMa
     // DELETE /todos/{id}/thread twins DELETE /tasks/{id}/thread without leaking GET /tasks/{id}/thread.
     if (segments.length === 1) {
       canonicalPath = TASK_PREFIX + '/' + segments[0] + split.query;
-    } else if (segments.length === 2 && segments[1] === 'thread' && (verb === '' || verb === 'DELETE')) {
+    } else if (segments.length === 2 && segments[1] === 'thread' && verb === 'DELETE') {
       canonicalPath = TASK_PREFIX + '/' + segments[0] + '/thread' + split.query;
     }
   }

@@ -271,7 +271,9 @@ export struct AssistantCards {
   @Local private enlargedImageKey: string = '';
   private decisionImageOrder: string[] = [];
   private decisionImagesUnmounted: boolean = false;
+  private decisionImagesGeneration: number = 0;
   private loadingDecisionImageKeys: Set<string> = new Set<string>();
+  private loadingDecisionImageTokens: Map<string, number> = new Map<string, number>();
   private decisionEvidenceTracker: DecisionEvidenceRetryTracker = new DecisionEvidenceRetryTracker();
   private decisionShotsKeys: Map<string, string> = new Map<string, string>();
   private cachedSupersededTodos: readonly Record<string, Object>[] | undefined = undefined;
@@ -939,7 +941,9 @@ export struct AssistantCards {
     this.decisionImageOrder = [];
     this.decisionImageFailed = {};
     this.decisionImageAttempt = {};
+    this.decisionImagesGeneration++;
     this.loadingDecisionImageKeys.clear();
+    this.loadingDecisionImageTokens.clear();
     this.decisionEvidenceTracker.clearScope();
     this.decisionShotsKeys.clear();
     this.enlargedImageKey = '';
@@ -1040,37 +1044,42 @@ export struct AssistantCards {
       });
       this.decisionImageFailed = cleanFail;
     }
-    this.decisionEvidenceTracker.markLoading(scope, baseKey);
+    const loadGen = this.decisionImagesGeneration;
+    const reqToken = this.decisionEvidenceTracker.markLoading(scope, baseKey);
     this.loadingDecisionImageKeys.add(cacheKey);
+    this.loadingDecisionImageTokens.set(cacheKey, reqToken);
     void this.feed.fetchDecisionVisualImageResult(todoId, shot.imageUrl).then(async (res) => {
-      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
-        this.decisionEvidenceTracker.cancelLoading(scope, baseKey);
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+        this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
         return;
       }
       if (res.bytes) {
         await this.decodeDecisionImageBytes(cacheKey, res.bytes, scope);
-        if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
-          this.decisionEvidenceTracker.cancelLoading(scope, baseKey);
+        if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+          this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
           return;
         }
         if (this.decisionImagePixels[cacheKey]) {
-          this.decisionEvidenceTracker.markLoaded(scope, baseKey);
-        } else {
-          this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, true);
+          this.decisionEvidenceTracker.markLoaded(scope, baseKey, reqToken);
+        } else if (this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, true, Date.now(), reqToken)) {
+          this.markDecisionImageFailed(cacheKey, scope);
         }
-      } else {
-        this.decisionEvidenceTracker.markFailed(scope, baseKey, res.status, res.permanent);
+      } else if (this.decisionEvidenceTracker.markFailed(scope, baseKey, res.status, res.permanent, Date.now(), reqToken)) {
         this.markDecisionImageFailed(cacheKey, scope);
       }
     }).catch(() => {
-      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
-        this.decisionEvidenceTracker.cancelLoading(scope, baseKey);
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+        this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
         return;
       }
-      this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, false);
-      this.markDecisionImageFailed(cacheKey, scope);
+      if (this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, false, Date.now(), reqToken)) {
+        this.markDecisionImageFailed(cacheKey, scope);
+      }
     }).finally(() => {
-      this.loadingDecisionImageKeys.delete(cacheKey);
+      if (this.loadingDecisionImageTokens.get(cacheKey) === reqToken) {
+        this.loadingDecisionImageTokens.delete(cacheKey);
+        this.loadingDecisionImageKeys.delete(cacheKey);
+      }
     });
   }
 
@@ -1089,37 +1098,42 @@ export struct AssistantCards {
       });
       this.decisionImageFailed = cleanFail;
     }
-    this.decisionEvidenceTracker.markLoading(scope, baseKey);
+    const loadGen = this.decisionImagesGeneration;
+    const reqToken = this.decisionEvidenceTracker.markLoading(scope, baseKey);
     this.loadingDecisionImageKeys.add(cacheKey);
+    this.loadingDecisionImageTokens.set(cacheKey, reqToken);
     void this.feed.fetchDecisionMachineImageResult(machineId, filePath).then(async (res) => {
-      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
-        this.decisionEvidenceTracker.cancelLoading(scope, baseKey);
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+        this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
         return;
       }
       if (res.bytes) {
         await this.decodeDecisionImageBytes(cacheKey, res.bytes, scope);
-        if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
-          this.decisionEvidenceTracker.cancelLoading(scope, baseKey);
+        if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+          this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
           return;
         }
         if (this.decisionImagePixels[cacheKey]) {
-          this.decisionEvidenceTracker.markLoaded(scope, baseKey);
-        } else {
-          this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, true);
+          this.decisionEvidenceTracker.markLoaded(scope, baseKey, reqToken);
+        } else if (this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, true, Date.now(), reqToken)) {
+          this.markDecisionImageFailed(cacheKey, scope);
         }
-      } else {
-        this.decisionEvidenceTracker.markFailed(scope, baseKey, res.status, res.permanent);
+      } else if (this.decisionEvidenceTracker.markFailed(scope, baseKey, res.status, res.permanent, Date.now(), reqToken)) {
         this.markDecisionImageFailed(cacheKey, scope);
       }
     }).catch(() => {
-      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
-        this.decisionEvidenceTracker.cancelLoading(scope, baseKey);
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+        this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
         return;
       }
-      this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, false);
-      this.markDecisionImageFailed(cacheKey, scope);
+      if (this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, false, Date.now(), reqToken)) {
+        this.markDecisionImageFailed(cacheKey, scope);
+      }
     }).finally(() => {
-      this.loadingDecisionImageKeys.delete(cacheKey);
+      if (this.loadingDecisionImageTokens.get(cacheKey) === reqToken) {
+        this.loadingDecisionImageTokens.delete(cacheKey);
+        this.loadingDecisionImageKeys.delete(cacheKey);
+      }
     });
   }
 
@@ -1127,11 +1141,35 @@ export struct AssistantCards {
     const todoId = Wire.text(todo, 'id');
     if (!todoId || !this.active || this.decisionImagesUnmounted) return;
     const shots = this.visualScreenshotsFor(todoId, todo);
-    const scopeKey = this.trayScope() + ':' + todoId;
+    const scope = this.trayScope();
+    const scopeKey = scope + ':' + todoId;
     const nextShotsKey = decisionEvidenceShotsKey(shots);
     const prevShotsKey = this.decisionShotsKeys.get(scopeKey);
     if (prevShotsKey !== nextShotsKey) {
+      if (prevShotsKey !== undefined) {
+        const prefix = 'vs:' + todoId + ':';
+        this.decisionEvidenceTracker.clearPrefix(scope, prefix);
+        const failNext: Record<string, boolean> = {};
+        let droppedFail = false;
+        Object.keys(this.decisionImageFailed).forEach((k: string) => {
+          if (k.startsWith(prefix)) {
+            droppedFail = true;
+          } else {
+            failNext[k] = this.decisionImageFailed[k];
+          }
+        });
+        if (droppedFail) this.decisionImageFailed = failNext;
+      }
+      this.decisionShotsKeys.delete(scopeKey);
       this.decisionShotsKeys.set(scopeKey, nextShotsKey);
+      while (this.decisionShotsKeys.size > 128) {
+        const dropKeys: string[] = [];
+        this.decisionShotsKeys.forEach((_val: string, k: string) => {
+          if (dropKeys.length === 0) dropKeys.push(k);
+        });
+        if (dropKeys.length === 0) break;
+        this.decisionShotsKeys.delete(dropKeys[0]);
+      }
     }
     for (let i = 0; i < shots.length; i++) {
       if (shots[i].hasFetchableImage && shots[i].imageUrl) {
@@ -1160,6 +1198,7 @@ export struct AssistantCards {
     const prevAttempt = this.decisionImageAttempt[baseKey] || 0;
     const prevCacheKey = baseKey + '#' + String(prevAttempt);
     this.loadingDecisionImageKeys.delete(prevCacheKey);
+    this.loadingDecisionImageTokens.delete(prevCacheKey);
     this.decisionEvidenceTracker.resetForManualRetry(this.trayScope(), baseKey);
     const prevPixel = this.decisionImagePixels[prevCacheKey];
     if (prevPixel) {

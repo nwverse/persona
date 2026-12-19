@@ -610,7 +610,7 @@ export class TranscriptModel {
       const epoch = this.historyEpoch;
       const gen = this.driver.generation;
       const memCached = this.memoryCache().get(this.key);
-      const cached = memCached !== undefined ? memCached : await this.local.get('transcript:' + this.key);
+      const cached = memCached ? memCached : await this.local.get('transcript:' + this.key);
       if (!this.active) return;
       if (cached && this.currentRead(epoch, gen)) {
         try {
@@ -639,6 +639,8 @@ export class TranscriptModel {
     this.refreshing = true;
     let epoch = this.historyEpoch;
     const gen = this.driver.generation;
+    const coveredBefore = this.driver.covered;
+    const historyBefore = this.effectiveHistory();
     try {
       // Keep commentary in chronological order. A legacy work fold can contain several public paragraphs.
       const data = await this.repository.call(this.path('limit=80&lazy_images=1'));
@@ -664,11 +666,12 @@ export class TranscriptModel {
       this.observeTailBranches(data, true);
       epoch = this.historyEpoch;
       const shouldReplaceAuthoritative = this.pendingAuthoritativeReplace ||
-        (!!batch.history && batch.history === this.driver.history && typeof batch.toSeq === 'number' && batch.toSeq < this.driver.covered);
+        (!!historyBefore && batch.history === historyBefore && typeof batch.toSeq === 'number' && batch.toSeq < coveredBefore);
       if (shouldReplaceAuthoritative) {
         this.pendingAuthoritativeReplace = false;
         this.memoryCache().delete(this.key);
         await this.driver.resetToHistory(batch.history ?? null);
+        if (!this.currentRead(epoch, gen)) return;
       }
       await this.driver.latest(batch);
       if (this.currentRead(epoch, gen)) {
@@ -1117,6 +1120,7 @@ export class TranscriptModel {
         this.catchupPages = 0;
         this.deferringCatchupPersist = false;
         this.rewritingAnchoredHistory = false;
+        this.pendingAuthoritativeReplace = true;
         await this.driver.fillFailed().catch(() => {});
         if (this.fillOpId === fillId) this.fillRunning = false;
         await this.latest();
@@ -1251,13 +1255,21 @@ export class TranscriptModel {
     if (payload === this.lastPersistedPayload) return Promise.resolve();
     this.lastPersistedPayload = '';
     this.lastPersistAt = Date.now();
-    if (!this._anchored || this._partial) {
+    const fullKey = 'transcript:' + this.key;
+    const localRec = this.local as Object as Record<string, Object>;
+    const hasEpoch = typeof localRec['revision'] === 'function' && typeof localRec['accepts'] === 'function';
+    const epoch = hasEpoch ? this.local.revision(fullKey) : 0;
+    const cacheable = this._anchored && !this._partial;
+    if (!cacheable) {
       this.memoryCache().delete(this.key);
     }
-    return this.local.put('transcript:' + this.key, payload).then(() => {
+    const writePromise = hasEpoch
+      ? this.local.put(fullKey, payload, epoch)
+      : this.local.put(fullKey, payload);
+    return writePromise.then(() => {
       if (sequence === this.persistSequence) {
         this.lastPersistedPayload = payload;
-        if (this._anchored && !this._partial) {
+        if (cacheable && (!hasEpoch || this.local.accepts(fullKey, epoch))) {
           this.memoryCache().set(this.key, payload);
         }
       }

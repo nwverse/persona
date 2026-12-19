@@ -59,8 +59,17 @@ export function validateCachedDeltaBatch(
   if (!isFiniteNonNegative(batch.fromSeq) || !isFiniteNonNegative(batch.toSeq) || !isFiniteNonNegative(batch.committedToSeq)) {
     return { action: 'refetch_authoritative', reason: 'non_finite_cursor', continuesAfter: false };
   }
+  if (typeof batch.fromSeq === 'number' && batch.fromSeq > cachedCovered + 1) {
+    return { action: 'refetch_authoritative', reason: 'gap_after_covered', continuesAfter: false };
+  }
+  if (typeof batch.fromSeq === 'number' && typeof batch.toSeq === 'number' && batch.fromSeq > batch.toSeq) {
+    return { action: 'refetch_authoritative', reason: 'reversed_range', continuesAfter: false };
+  }
   if (typeof batch.toSeq === 'number' && batch.toSeq < cachedCovered) {
     return { action: 'refetch_authoritative', reason: 'tail_shrunk', continuesAfter: false };
+  }
+  if (typeof batch.committedToSeq === 'number' && batch.committedToSeq < cachedCovered) {
+    return { action: 'refetch_authoritative', reason: 'committed_shrunk', continuesAfter: false };
   }
   let maxSeq = Number.NEGATIVE_INFINITY;
   if (batch.items.length > 0) {
@@ -76,8 +85,15 @@ export function validateCachedDeltaBatch(
     if (minSeq > cachedCovered + 1) {
       return { action: 'refetch_authoritative', reason: 'gap_after_covered', continuesAfter: false };
     }
+    if (typeof batch.fromSeq === 'number' && minSeq < batch.fromSeq) {
+      return { action: 'refetch_authoritative', reason: 'item_before_from_seq', continuesAfter: false };
+    }
     if (typeof batch.toSeq === 'number' && batch.toSeq < maxSeq) {
       return { action: 'refetch_authoritative', reason: 'to_seq_below_item', continuesAfter: false };
+    }
+  } else if (typeof batch.toSeq === 'number' && batch.toSeq > cachedCovered) {
+    if (typeof batch.fromSeq !== 'number' || batch.fromSeq > cachedCovered + 1) {
+      return { action: 'refetch_authoritative', reason: 'empty_gap_advance', continuesAfter: false };
     }
   }
   const pageTop = typeof batch.toSeq === 'number'
@@ -85,6 +101,9 @@ export function validateCachedDeltaBatch(
     : (batch.items.length > 0 ? maxSeq : undefined);
   if (typeof batch.committedToSeq === 'number' && pageTop !== undefined && batch.committedToSeq > pageTop) {
     return { action: 'refetch_authoritative', reason: 'committed_past_to_seq', continuesAfter: false };
+  }
+  if (batch.moreAfter === true && (pageTop === undefined || pageTop <= cachedCovered)) {
+    return { action: 'refetch_authoritative', reason: 'no_progress', continuesAfter: false };
   }
   return {
     action: 'apply',

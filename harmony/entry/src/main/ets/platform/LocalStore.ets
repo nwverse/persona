@@ -94,7 +94,12 @@ export class LocalStore {
     }
     const store = this.store, epoch = expectedEpoch;
     await this.queue(async () => {
-      if (epoch !== this.keyEpoch(key)) return;
+      if (epoch !== this.keyEpoch(key)) {
+        if (key.startsWith('transcript:')) {
+          feedMemoryCacheFor(this as Object).delete(key.slice('transcript:'.length));
+        }
+        return;
+      }
       if (expectedValue === undefined) {
         await store.executeSql('DELETE FROM client_state WHERE key = ?', [key]);
         if (key.startsWith('transcript:')) {

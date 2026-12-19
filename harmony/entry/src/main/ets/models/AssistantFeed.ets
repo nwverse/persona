@@ -2430,6 +2430,9 @@ export class AssistantFeedModel {
       }
       return { bytes: response.data, status: 200, permanent: false };
     } catch (err) {
+      if (!this.current(run) || this.repository !== repository || !this.routeIsCurrent(routeSnapshot)) {
+        return { status: 0, permanent: false };
+      }
       const status = err && typeof err === 'object' ? Wire.number(err as Object as Record<string, Object>, 'status', 0) : 0;
       return { status, permanent: isPermanentDecisionEvidenceStatus(status) };
     }
@@ -2457,6 +2460,9 @@ export class AssistantFeedModel {
       }
       return { bytes: response.data, status: 200, permanent: false };
     } catch (err) {
+      if (!this.current(run) || this.repository !== repository || !this.routeIsCurrent(routeSnapshot)) {
+        return { status: 0, permanent: false };
+      }
       const status = err && typeof err === 'object' ? Wire.number(err as Object as Record<string, Object>, 'status', 0) : 0;
       return { status, permanent: isPermanentDecisionEvidenceStatus(status) };
     }

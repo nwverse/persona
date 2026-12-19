@@ -113,13 +113,25 @@ test('Pillar 1 (#34278/#35250): Wave 2 TaskRouteCompat twins, empty-body 404, an
   assert.equal(routeCompat.isRouteAbsenceFailure({ status: 404, rawBody: '{}' }), true);
   assert.equal(routeCompat.isRouteAbsenceFailure({ status: 404, rawBody: '' }), false);
   assert.equal(routeCompat.isRouteAbsenceFailure({ status: 404, rawBody: '  \n ' }), false);
-  // Real handler 404 with domain sentence must NOT trigger replay
+  // Real handler 404s (including non-empty JSON without code/error) must NOT trigger replay
   assert.equal(
     routeCompat.isRouteAbsenceFailure({ status: 404, rawBody: JSON.stringify({ code: 'task_not_found', error: 'task not found' }) }),
     false
   );
   assert.equal(
     routeCompat.isRouteAbsenceFailure({ status: 404, rawBody: JSON.stringify({ code: 'not_found', error: 'todo not found' }) }),
+    false
+  );
+  assert.equal(
+    routeCompat.isRouteAbsenceFailure({ status: 404, rawBody: JSON.stringify({ message: 'task not found', task_id: 't1' }) }),
+    false
+  );
+  assert.equal(
+    routeCompat.isRouteAbsenceFailure({ status: 404, rawBody: JSON.stringify({ detail: 'forbidden' }) }),
+    false
+  );
+  assert.equal(
+    routeCompat.isRouteAbsenceFailure({ status: 404, rawBody: JSON.stringify({ code: '', error: '', task_id: 't1' }) }),
     false
   );
 
@@ -142,6 +154,7 @@ test('Pillar 1 (#34278/#35250): Wave 2 TaskRouteCompat twins, empty-body 404, an
   assert.equal(routeCompat.taskPathForTodoPath('/api/v1/todos/t1/thread?manager=m1'), undefined);
   assert.equal(routeCompat.canonicalMutationPath('/api/v1/todos/t1/thread?manager=m1', 'DELETE'), '/api/v1/tasks/t1/thread?manager=m1');
   assert.equal(routeCompat.canonicalMutationPath('/api/v1/todos/t1/thread?manager=m1', 'GET'), '/api/v1/todos/t1/thread?manager=m1');
+  assert.equal(routeCompat.canonicalMutationPath('/api/v1/todos/t1/thread?manager=m1', ''), '/api/v1/todos/t1/thread?manager=m1');
 });
 
 test('Pillar 1 (#34614): HubRepository coalesces concurrent /tasks GETs and detaches on push invalidation', async () => {
@@ -175,12 +188,18 @@ test('Pillar 1 (#34614): HubRepository coalesces concurrent /tasks GETs and deta
   assert.deepEqual(r1, { items: ['old'] });
   assert.deepEqual(r2, { items: ['old'] });
 
+  // Verify the newer entry is still present in the dedupe map while `second` is in flight
+  const p3b = repo.call('/api/v1/tasks/t1/deliverables', 'GET');
+  assert.equal(calls, 2, 'stale settle must not evict newer in-flight entry');
+
   second.resolve(JSON.stringify({ items: ['new'] }));
   const r3 = await p3;
+  const r3b = await p3b;
   assert.deepEqual(r3, { items: ['new'] });
+  assert.deepEqual(r3b, { items: ['new'] });
   assert.equal(calls, 2);
 
-  // Non-matching prefix invalidation leaves other entries intact
+  // Non-matching prefix and non-segment-boundary prefix leave /api/v1/tasks/t2/rounds intact
   const third = deferred();
   transport.request = async (path) => {
     calls++;
@@ -189,9 +208,30 @@ test('Pillar 1 (#34614): HubRepository coalesces concurrent /tasks GETs and deta
   };
   const p4 = repo.call('/api/v1/tasks/t2/rounds', 'GET');
   repo.invalidateInFlightGets('/api/v1/todos');
-  assert.equal(calls, 3);
+  repo.invalidateInFlightGets('/api/v1/task');
+  const p5 = repo.call('/api/v1/tasks/t2/rounds', 'GET');
+  assert.equal(calls, 3, 'non-matching and partial-segment prefixes must not detach /tasks GET');
   third.resolve(JSON.stringify({ rounds: [], more: false }));
   assert.deepEqual(await p4, { rounds: [], more: false });
+  assert.deepEqual(await p5, { rounds: [], more: false });
+
+  // Successful mutation invalidates in-flight GETs on both /tasks and /todos without waiting for push
+  const preMut = deferred();
+  const postMut = deferred();
+  let getIdx = 0;
+  transport.request = async (path, method) => {
+    if (method === 'PATCH') return JSON.stringify({ task: { id: 't3', phase: 'done' } });
+    getIdx++;
+    return getIdx === 1 ? await preMut.promise : await postMut.promise;
+  };
+  const g1 = repo.call('/api/v1/tasks/t3/deliverables', 'GET');
+  await repo.call('/api/v1/tasks/t3', 'PATCH', { phase: 'done' });
+  const g2 = repo.call('/api/v1/tasks/t3/deliverables', 'GET');
+  assert.equal(getIdx, 2, 'successful mutation must detach pre-mutation in-flight GET');
+  preMut.resolve(JSON.stringify({ items: ['stale'] }));
+  postMut.resolve(JSON.stringify({ items: ['fresh'] }));
+  assert.deepEqual(await g1, { items: ['stale'] });
+  assert.deepEqual(await g2, { items: ['fresh'] });
 });
 
 test('Pillar 1 (#34459/#34820/#34885/#34567/#34496/#34925/#35421): TaskSummary v2, TaskWritten ack, cancellation normalization & capabilities', () => {
@@ -254,24 +294,44 @@ test('Pillar 1 (#34459/#34820/#34885/#34567/#34496/#34925/#35421): TaskSummary v
   assert.equal(patched.priority, 'low');
   assert.equal(patched.quiet, true);
 
-  // Rounds request uses /tasks/{id}/rounds (distinct from /timeline Core events)
+  // Partial acks: phase-only cancel preserves cancelled_at; priority:null clears; omitted priority preserves; reopen clears timestamps
+  const phaseOnlyCancel = tasksKernel.parseTasksKernelWritten({ id: 't-open', manager: 'm1', phase: 'cancelled' });
+  const afterCancel = tasksKernel.applyTaskWrittenToSummary(patched, phaseOnlyCancel);
+  assert.equal(afterCancel.cancelled_at, '2026-12-19T03:00:00Z', 'phase-only cancel must preserve existing cancelled_at');
+  assert.equal(afterCancel.priority, 'low', 'omitted priority must preserve existing priority');
+
+  const clearPriority = tasksKernel.parseTasksKernelWritten({ id: 't-open', manager: 'm1', priority: null });
+  const afterClearPriority = tasksKernel.applyTaskWrittenToSummary(afterCancel, clearPriority);
+  assert.equal(afterClearPriority.priority, undefined, 'priority:null must clear existing priority');
+  assert.equal(afterClearPriority.rawPriority, undefined);
+
+  const reopened = tasksKernel.parseTasksKernelWritten({ id: 't-open', manager: 'm1', phase: 'working' });
+  const afterReopen = tasksKernel.applyTaskWrittenToSummary(afterCancel, reopened);
+  assert.equal(afterReopen.done_at, undefined, 'reopening must clear stale done_at');
+  assert.equal(afterReopen.cancelled_at, undefined, 'reopening must clear stale cancelled_at');
+
+  // Rounds request uses /tasks/{id}/rounds (distinct from /timeline Core events) & omits fractional limit=0
   const roundsReq = tasksKernel.buildCoreTaskRoundsRequest('t 1', { manager: 'm1', limit: 25, before: 'c-1' });
   assert.equal(roundsReq.path, '/api/v1/tasks/t%201/rounds?limit=25&before=c-1');
   assert.equal(roundsReq.headers['X-Persona-Manager'], 'm1');
+  assert.equal(tasksKernel.buildCoreTaskRoundsRequest('t1', { limit: 0.5 }).path, '/api/v1/tasks/t1/rounds');
   assert.deepEqual(tasksKernel.parseCoreTaskRoundsResponse({ rounds: [{ id: 'r1' }], more: true }), {
     rounds: [{ id: 'r1' }],
     more: true
   });
+  assert.deepEqual(tasksKernel.parseCoreTaskRoundsResponse(undefined), { rounds: [], more: false });
 
-  // Capabilities require every online manager on merged view
+  // Capabilities require every online manager on merged view (offline ignored, empty fails closed)
   const roster = [
     { id: 'm1', online: true, tasks_summary_v2: true, tasks_write_ack_v2: true, tasks_rounds_v1: true },
-    { id: 'm2', online: true, tasks_summary_v2: true, tasks_write_ack_v2: false, tasks_rounds_v1: true }
+    { id: 'm2', online: true, tasks_summary_v2: true, tasks_write_ack_v2: false, tasks_rounds_v1: true },
+    { id: 'm3', online: false, tasks_summary_v2: false, tasks_write_ack_v2: false, tasks_rounds_v1: false }
   ];
   assert.equal(tasksKernel.supportsTasksSummaryV2({ roster }), true);
   assert.equal(tasksKernel.supportsTasksWriteAckV2({ roster }), false);
   assert.equal(tasksKernel.supportsTasksWriteAckV2({ roster, targetManager: 'm1' }), true);
   assert.equal(tasksKernel.supportsTasksRoundsV1({ roster }), true);
+  assert.equal(tasksKernel.supportsTasksSummaryV2({ roster: [] }), false);
 });
 
 test('Pillar 2 (#34543/#34591): stable shotsKey, transient exponential backoff retry cap & permanent stop', () => {
@@ -308,6 +368,7 @@ test('Pillar 2 (#34543/#34591): stable shotsKey, transient exponential backoff r
   assert.equal(tracker.shouldFetch('s1', 'img1', 6999), false);
   assert.equal(tracker.shouldFetch('s1', 'img1', 7000), true);
   tracker.markFailed('s1', 'img1', 429, false, 7000);
+  assert.equal(tracker.shouldFetch('s1', 'img1', 14999), false);
   assert.equal(tracker.shouldFetch('s1', 'img1', 15000), true);
   tracker.markFailed('s1', 'img1', 502, false, 15000);
   assert.equal(tracker.shouldFetch('s1', 'img1', 999999999), false, 'cap auto-retries at 4');
@@ -317,6 +378,33 @@ test('Pillar 2 (#34543/#34591): stable shotsKey, transient exponential backoff r
   assert.equal(tracker.shouldFetch('s1', 'img-404', 999999999), false);
   tracker.resetForManualRetry('s1', 'img-404');
   assert.equal(tracker.shouldFetch('s1', 'img-404', 1000), true);
+
+  // markLoaded clears tracker entry so evicted PixelMaps can refetch immediately
+  const loadTok = tracker.markLoading('s1', 'img-evict');
+  assert.equal(tracker.markLoaded('s1', 'img-evict', loadTok), true);
+  assert.equal(tracker.state('s1', 'img-evict'), undefined);
+  assert.equal(tracker.shouldFetch('s1', 'img-evict', 1000), true);
+
+  // Stale callback token cannot overwrite newer request or recreate cleared scope
+  const tokA = tracker.markLoading('s1', 'img-race');
+  tracker.resetForManualRetry('s1', 'img-race');
+  const tokB = tracker.markLoading('s1', 'img-race');
+  assert.equal(tracker.markLoaded('s1', 'img-race', tokB), true);
+  assert.equal(tracker.markFailed('s1', 'img-race', 404, true, 1000, tokA), undefined);
+  assert.equal(tracker.state('s1', 'img-race'), undefined);
+  const tokC = tracker.markLoading('s1', 'img-cleared');
+  tracker.clearScope('s1');
+  assert.equal(tracker.markFailed('s1', 'img-cleared', 404, true, 1000, tokC), undefined);
+  assert.equal(tracker.state('s1', 'img-cleared'), undefined);
+
+  // Bounded metadata capacity + clearPrefix
+  const bounded = new evidenceMod.DecisionEvidenceRetryTracker(2);
+  bounded.markLoading('s1', 'vs:t1:a');
+  bounded.markLoading('s1', 'vs:t1:b');
+  bounded.markLoading('s1', 'vs:t2:c');
+  assert.equal(bounded.size, 2);
+  bounded.clearPrefix('s1', 'vs:t2:');
+  assert.equal(bounded.state('s1', 'vs:t2:c'), undefined);
 
   // cancelLoading clears fresh 'loading' (attempts===0) and restores prior transient_failed immediately
   tracker.markLoading('s1', 'img-abort-fresh');
@@ -366,6 +454,38 @@ test('Pillar 3 (#34654/#34159): cached delta cursor validation, multi-page more_
   assert.equal(
     feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', toSeq: Number.NaN, items: [] }).reason,
     'non_finite_cursor'
+  );
+  assert.equal(
+    feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', fromSeq: 30, toSeq: 40, moreAfter: true, items: [] }).reason,
+    'gap_after_covered'
+  );
+  assert.equal(
+    feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', fromSeq: 50, toSeq: 20, items: [] }).reason,
+    'gap_after_covered'
+  );
+  assert.equal(
+    feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', fromSeq: 10, toSeq: 5, items: [] }).reason,
+    'reversed_range'
+  );
+  assert.equal(
+    feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', fromSeq: 12, toSeq: 15, items: [{ seq: 11 }] }).reason,
+    'gap_after_covered'
+  );
+  assert.equal(
+    feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', fromSeq: 10, toSeq: 15, items: [{ seq: 9 }] }).reason,
+    'item_before_from_seq'
+  );
+  assert.equal(
+    feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', toSeq: 15, committedToSeq: 8, items: [] }).reason,
+    'committed_shrunk'
+  );
+  assert.equal(
+    feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', toSeq: 15, items: [] }).reason,
+    'empty_gap_advance'
+  );
+  assert.equal(
+    feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', toSeq: 10, moreAfter: true, items: [] }).reason,
+    'no_progress'
   );
 
   // Bounded UTF-8 byte cache handles multi-byte CJK & rejects oversized entry without wiping healthy entries
@@ -430,6 +550,21 @@ test('Pillar 2 (#34591): AssistantFeedModel.fetchDecisionVisualImageResult class
   assert.equal(rOk.bytes?.byteLength, 3);
   const rBad = await feed.fetchDecisionVisualImageResult('t1', '/api/v1/tasks/t1/images/not-a-decision-path');
   assert.deepEqual(rBad, { status: 400, permanent: true });
+
+  // Stale request rejecting with 404 after generation bump must NOT report permanent: true
+  const staleGate = deferred();
+  feed.repository = {
+    transport: {
+      requestBytes: async () => {
+        await staleGate.promise;
+        throw makeHttpErr(404);
+      }
+    }
+  };
+  const staleP = feed.fetchDecisionVisualImageResult('t1', '/api/v1/tasks/t1/images/decision-2026-12-19T00:00:09Z');
+  feed.generation++;
+  staleGate.resolve();
+  assert.deepEqual(await staleP, { status: 0, permanent: false });
 });
 
 test('Pillar 3 (#34654): TranscriptModel multi-page more_after catch-up defers persist and tail_shrunk/reset_history refetch authoritatively', async () => {
@@ -482,26 +617,29 @@ test('Pillar 3 (#34654): TranscriptModel multi-page more_after catch-up defers p
   model1._anchored = true;
   model1.reducer.restore({ history: 'h1', covered: 1, items: [mkItem(1, 'init')], hasMore: false, loadedOnce: true });
   model1.fillRunning = true;
-  await model1.runFetchAfterEffect(1, model1.historyEpoch, model1.driver.generation, ++model1.fillOpId);
-  await Promise.race([
-    persisted.promise,
-    new Promise((_, rej) => setTimeout(() => rej(new Error('timed out waiting for final persist')), 2000))
-  ]);
-  await new Promise((r) => setTimeout(r, 15));
-  assert.ok(calls1.some((p) => p.includes('after_seq=1')));
-  assert.ok(calls1.some((p) => p.includes('after_seq=2')));
-  assert.equal(calls1.some((p) => p.includes('limit=80')), false, 'clean multi-page catch-up must not refetch latest()');
-  assert.equal(savedWrites.length, 1, 'must persist once after final page, never intermediate partial page');
-  const finalSnap = JSON.parse(savedWrites[0].val);
-  assert.equal(finalSnap.covered, 3);
-  assert.equal(finalSnap.items.length, 3);
-  assert.equal(feedCacheMod.feedMemoryCacheFor(store1).get(key1), savedWrites[0].val);
-  await model1.close();
+  try {
+    await model1.runFetchAfterEffect(1, model1.historyEpoch, model1.driver.generation, ++model1.fillOpId);
+    await Promise.race([
+      persisted.promise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timed out waiting for final persist')), 2000))
+    ]);
+    assert.ok(calls1.some((p) => p.includes('after_seq=1')));
+    assert.ok(calls1.some((p) => p.includes('after_seq=2')));
+    assert.equal(calls1.some((p) => p.includes('limit=80')), false, 'clean multi-page catch-up must not refetch latest()');
+    assert.equal(savedWrites.length, 1, 'must persist once after final page, never intermediate partial page');
+    const finalSnap = JSON.parse(savedWrites[0].val);
+    assert.equal(finalSnap.covered, 3);
+    assert.equal(finalSnap.items.length, 3);
+    assert.equal(feedCacheMod.feedMemoryCacheFor(store1).get(key1), savedWrites[0].val);
+  } finally {
+    await model1.close();
+  }
 
-  // 2) tail_shrunk invalidates memory cache and triggers authoritative latest()
+  // 2) tail_shrunk invalidates memory cache and triggers authoritative latest() (awaited via deferred, no fixed sleep)
+  const persisted2 = deferred();
   const store2 = {
     get: async () => '',
-    put: async () => {}
+    put: async () => { persisted2.resolve(); }
   };
   const calls2 = [];
   const repo2 = {
@@ -531,16 +669,150 @@ test('Pillar 3 (#34654): TranscriptModel multi-page more_after catch-up defers p
   model2._anchored = true;
   model2.reducer.restore({ history: 'h1', covered: 5, items: [mkItem(5, 'stale')], hasMore: false, loadedOnce: true });
   model2.fillRunning = true;
-  await model2.runFetchAfterEffect(5, model2.historyEpoch, model2.driver.generation, ++model2.fillOpId);
-  await new Promise((r) => setTimeout(r, 15));
-  const cachedAfterShrink = feedCacheMod.feedMemoryCacheFor(store2).get(key2);
-  assert.ok(cachedAfterShrink, 'authoritative latest() should repopulate memory cache cleanly');
-  const parsedAfterShrink = JSON.parse(cachedAfterShrink);
-  assert.equal(parsedAfterShrink.covered, 3, 'tail_shrunk must replace stale covered=5 with authoritative covered=3');
-  assert.deepEqual(parsedAfterShrink.items.map((i) => i.seq), [1, 2, 3], 'stale m-5 must be dropped on tail_shrunk');
-  assert.ok(calls2.some((p) => p.includes('after_seq=5')));
-  assert.ok(calls2.some((p) => !p.includes('after_seq=')), 'must refetch authoritative latest() page');
-  await model2.close();
+  try {
+    await model2.runFetchAfterEffect(5, model2.historyEpoch, model2.driver.generation, ++model2.fillOpId);
+    await Promise.race([
+      persisted2.promise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timed out waiting for shrink persist')), 2000))
+    ]);
+    const cachedAfterShrink = feedCacheMod.feedMemoryCacheFor(store2).get(key2);
+    assert.ok(cachedAfterShrink, 'authoritative latest() should repopulate memory cache cleanly');
+    const parsedAfterShrink = JSON.parse(cachedAfterShrink);
+    assert.equal(parsedAfterShrink.covered, 3, 'tail_shrunk must replace stale covered=5 with authoritative covered=3');
+    assert.deepEqual(parsedAfterShrink.items.map((i) => i.seq), [1, 2, 3], 'stale m-5 must be dropped on tail_shrunk');
+    assert.ok(calls2.some((p) => p.includes('after_seq=5')));
+    assert.ok(calls2.some((p) => !p.includes('after_seq=')), 'must refetch authoritative latest() page');
+  } finally {
+    await model2.close();
+  }
+
+  // 3) Late put() completion after hub retirement epoch bump must NOT resurrect memory cache
+  let epoch3 = 0;
+  const putGate = deferred();
+  const store3 = {
+    revision: () => epoch3,
+    accepts: (_k, ep) => ep === epoch3,
+    get: async () => '',
+    put: async () => { await putGate.promise; }
+  };
+  const key3 = JSON.stringify([JSON.stringify(['hub-1', 'mgr-1']), 'm1', 's-purge']);
+  const model3 = new TranscriptModel(
+    { id: 's-purge', session: 's-purge', machine: 'm1', kind: 'session' },
+    repo2,
+    store3,
+    key3,
+    () => {},
+    () => {},
+    () => {},
+    () => {},
+    true,
+    { continuityCoreFactory: null, autoRetry: false }
+  );
+  model3._anchored = true;
+  try {
+    const pWrite = model3.writeSnapshotPayload('{"history":"h1","covered":1,"items":[]}', model3.persistSequence);
+    epoch3++;
+    feedCacheMod.purgeFeedMemoryCacheForHub(store3, 'hub-1');
+    putGate.resolve();
+    await pWrite;
+    assert.equal(feedCacheMod.feedMemoryCacheFor(store3).get(key3), undefined, 'late put after purge must not repopulate memory cache');
+  } finally {
+    await model3.close();
+  }
+
+  // 4) Non-advancing more_after triggers authoritative replacement without intermediate persist
+  const persisted4 = deferred();
+  const writes4 = [];
+  const store4 = { get: async () => '', put: async (k, v) => { writes4.push({ k, v }); persisted4.resolve(); } };
+  const calls4 = [];
+  const repo4 = {
+    transport: { send: () => {} },
+    call: async (path) => {
+      calls4.push(path);
+      if (path.includes('after_seq=')) {
+        return { history: 'h1', from_seq: 3, to_seq: 3, more_after: true, items: [] };
+      }
+      return { history: 'h1', from_seq: 0, to_seq: 2, has_more: false, items: [mkItem(1, 'x'), mkItem(2, 'y')] };
+    }
+  };
+  const key4 = JSON.stringify([JSON.stringify(['hub-1', 'mgr-1']), 'm1', 's-stalled']);
+  const model4 = new TranscriptModel(
+    { id: 's-stalled', session: 's-stalled', machine: 'm1', kind: 'session' },
+    repo4,
+    store4,
+    key4,
+    () => {},
+    () => {},
+    () => {},
+    () => {},
+    true,
+    { continuityCoreFactory: null, autoRetry: false }
+  );
+  model4._anchored = true;
+  model4.reducer.restore({ history: 'h1', covered: 3, items: [mkItem(3, 'old')], hasMore: false, loadedOnce: true });
+  model4.fillRunning = true;
+  try {
+    await model4.runFetchAfterEffect(3, model4.historyEpoch, model4.driver.generation, ++model4.fillOpId);
+    await Promise.race([
+      persisted4.promise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timed out waiting for stalled replacement')), 2000))
+    ]);
+    assert.equal(calls4.filter((p) => p.includes('after_seq=')).length, 1, 'non-advancing more_after must stop after 1 delta request');
+    assert.ok(calls4.some((p) => p.includes('limit=80')), 'must refetch authoritative latest()');
+    assert.equal(writes4.length, 1);
+    assert.equal(JSON.parse(writes4[0].v).covered, 2);
+  } finally {
+    await model4.close();
+  }
+
+  // 5) Chain hitting MAX_CACHED_CATCHUP_PAGES triggers authoritative replacement with no intermediate persist
+  const persisted5 = deferred();
+  const writes5 = [];
+  const store5 = { get: async () => '', put: async (k, v) => { writes5.push({ k, v }); persisted5.resolve(); } };
+  const calls5 = [];
+  const repo5 = {
+    transport: { send: () => {} },
+    call: async (path) => {
+      calls5.push(path);
+      const m = path.match(/after_seq=(\d+)/);
+      if (m) {
+        const cur = Number(m[1]);
+        return { history: 'h1', from_seq: cur, to_seq: cur + 1, more_after: true, items: [mkItem(cur + 1, `p${cur + 1}`)] };
+      }
+      return { history: 'h1', from_seq: 0, to_seq: 2, has_more: false, items: [mkItem(1, 'clean1'), mkItem(2, 'clean2')] };
+    }
+  };
+  const key5 = JSON.stringify([JSON.stringify(['hub-1', 'mgr-1']), 'm1', 's-cap']);
+  const model5 = new TranscriptModel(
+    { id: 's-cap', session: 's-cap', machine: 'm1', kind: 'session' },
+    repo5,
+    store5,
+    key5,
+    () => {},
+    () => {},
+    () => {},
+    () => {},
+    true,
+    { continuityCoreFactory: null, autoRetry: false }
+  );
+  model5._anchored = true;
+  model5.reducer.restore({ history: 'h1', covered: 1, items: [mkItem(1, 'init')], hasMore: false, loadedOnce: true });
+  model5.fillRunning = true;
+  try {
+    await model5.runFetchAfterEffect(1, model5.historyEpoch, model5.driver.generation, ++model5.fillOpId);
+    await Promise.race([
+      persisted5.promise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timed out waiting for cap replacement')), 2000))
+    ]);
+    assert.equal(calls5.filter((p) => p.includes('after_seq=')).length, feedCacheMod.MAX_CACHED_CATCHUP_PAGES, 'must stop exactly at MAX_CACHED_CATCHUP_PAGES');
+    assert.ok(calls5.some((p) => p.includes('limit=80')), 'cap exhaustion must refetch authoritative latest()');
+    assert.equal(writes5.length, 1, 'must never persist intermediate partial pages during cap-exhausted chain');
+    const final5 = JSON.parse(writes5[0].v);
+    assert.equal(final5.covered, 2, 'authoritative replacement must replace partial caught-up reducer state');
+    assert.deepEqual(final5.items.map((i) => i.seq), [1, 2]);
+  } finally {
+    await model5.close();
+  }
 });
 
 test('Pillar 4 & 5 (#34427/#34356/#34425): watch kinds prefilter, 4-locale parity & retired todos_v2 cleanup', () => {
@@ -581,8 +853,10 @@ test('Pillar 4 & 5 (#34427/#34356/#34425): watch kinds prefilter, 4-locale parit
 
   // Protocol 2: retired 'todos_v2' boolean feature removed from DemoRepository assistant payload
   const demoSrc = readText('entry/src/main/ets/models/DemoRepository.ets');
-  assert.doesNotMatch(demoSrc, /^\s*'todos_v2',\s*$/m);
-  assert.match(demoSrc, /'tasks_summary_v2'/);
-  assert.match(demoSrc, /'tasks_write_ack_v2'/);
-  assert.match(demoSrc, /'tasks_rounds_v1'/);
+  const featuresMatch = demoSrc.match(/export class DemoRepository[\s\S]*?readonly\s+features\s*:\s*string\[\]\s*=\s*\[([\s\S]*?)\];/);
+  assert.ok(featuresMatch, 'DemoRepository features array must exist');
+  assert.doesNotMatch(featuresMatch[1], /['"]todos_v2['"]/);
+  assert.match(featuresMatch[1], /'tasks_summary_v2'/);
+  assert.match(featuresMatch[1], /'tasks_write_ack_v2'/);
+  assert.match(featuresMatch[1], /'tasks_rounds_v1'/);
 });

@@ -5,6 +5,7 @@
 
 export const MAX_DECISION_EVIDENCE_AUTO_RETRIES: number = 4;
 export const DECISION_EVIDENCE_BASE_BACKOFF_MS: number = 2000;
+export const MAX_DECISION_EVIDENCE_ENTRIES: number = 256;
 
 export type DecisionEvidenceLoadStatus =
   | 'idle'
@@ -23,6 +24,7 @@ export interface DecisionEvidenceEntryState {
   attempts: number;
   nextRetryAtMs: number;
   lastStatus: number;
+  token?: number;
 }
 
 /**
@@ -55,12 +57,39 @@ export function decisionEvidenceBackoffMs(attempts: number): number {
  * Tracks per-`(scope, baseKey)` fetch lifecycle so transient failures retry on later polls
  * after exponential backoff (up to {@link MAX_DECISION_EVIDENCE_AUTO_RETRIES}) while
  * permanent errors stop auto-retrying until an explicit manual retry (#34591).
+ *
+ * PixelMap residency is the source of truth for successful loads, so `markLoaded()` clears
+ * the tracker entry rather than pinning a permanent `'loaded'` suppression. Each `markLoading()`
+ * returns a monotonically increasing token so late callbacks from superseded requests cannot
+ * overwrite newer state or recreate cleared scopes.
  */
 export class DecisionEvidenceRetryTracker {
   private entries: Map<string, DecisionEvidenceEntryState> = new Map<string, DecisionEvidenceEntryState>();
+  private nextToken: number = 1;
+  private readonly maxEntries: number;
+
+  constructor(maxEntries: number = MAX_DECISION_EVIDENCE_ENTRIES) {
+    this.maxEntries = Number.isFinite(maxEntries) ? Math.max(1, Math.floor(maxEntries)) : MAX_DECISION_EVIDENCE_ENTRIES;
+  }
 
   private key(scope: string, baseKey: string): string {
     return JSON.stringify([scope, baseKey]);
+  }
+
+  private setBounded(k: string, value: DecisionEvidenceEntryState): void {
+    if (this.entries.has(k)) {
+      this.entries.delete(k);
+    }
+    this.entries.set(k, value);
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  get size(): number {
+    return this.entries.size;
   }
 
   state(scope: string, baseKey: string): DecisionEvidenceEntryState | undefined {
@@ -70,40 +99,43 @@ export class DecisionEvidenceRetryTracker {
       status: found.status,
       attempts: found.attempts,
       nextRetryAtMs: found.nextRetryAtMs,
-      lastStatus: found.lastStatus
+      lastStatus: found.lastStatus,
+      token: found.token
     };
   }
 
   shouldFetch(scope: string, baseKey: string, nowMs: number = Date.now()): boolean {
     const found = this.entries.get(this.key(scope, baseKey));
     if (!found || found.status === 'idle') return true;
-    if (found.status === 'loading' || found.status === 'loaded' || found.status === 'permanent_failed') {
+    if (found.status === 'loading' || found.status === 'permanent_failed') {
       return false;
     }
     return found.attempts < MAX_DECISION_EVIDENCE_AUTO_RETRIES && nowMs >= found.nextRetryAtMs;
   }
 
-  markLoading(scope: string, baseKey: string): void {
+  markLoading(scope: string, baseKey: string): number {
     const k = this.key(scope, baseKey);
     const prev = this.entries.get(k);
     const attempts = prev ? prev.attempts : 0;
-    this.entries.set(k, {
+    const token = this.nextToken++;
+    this.setBounded(k, {
       status: 'loading',
       attempts,
       nextRetryAtMs: 0,
-      lastStatus: prev ? prev.lastStatus : 0
+      lastStatus: prev ? prev.lastStatus : 0,
+      token
     });
+    return token;
   }
 
-  markLoaded(scope: string, baseKey: string): void {
+  markLoaded(scope: string, baseKey: string, token?: number): boolean {
     const k = this.key(scope, baseKey);
     const prev = this.entries.get(k);
-    this.entries.set(k, {
-      status: 'loaded',
-      attempts: prev ? prev.attempts : 0,
-      nextRetryAtMs: 0,
-      lastStatus: 200
-    });
+    if (token !== undefined && (!prev || prev.status !== 'loading' || prev.token !== token)) {
+      return false;
+    }
+    this.entries.delete(k);
+    return true;
   }
 
   markFailed(
@@ -111,10 +143,14 @@ export class DecisionEvidenceRetryTracker {
     baseKey: string,
     httpStatus: number,
     permanent: boolean = isPermanentDecisionEvidenceStatus(httpStatus),
-    nowMs: number = Date.now()
-  ): DecisionEvidenceEntryState {
+    nowMs: number = Date.now(),
+    token?: number
+  ): DecisionEvidenceEntryState | undefined {
     const k = this.key(scope, baseKey);
     const prev = this.entries.get(k);
+    if (token !== undefined && (!prev || prev.status !== 'loading' || prev.token !== token)) {
+      return undefined;
+    }
     const attempts = (prev ? prev.attempts : 0) + 1;
     const isPerm = permanent || isPermanentDecisionEvidenceStatus(httpStatus);
     const exhausted = attempts >= MAX_DECISION_EVIDENCE_AUTO_RETRIES;
@@ -124,7 +160,7 @@ export class DecisionEvidenceRetryTracker {
       nextRetryAtMs: isPerm || exhausted ? Number.MAX_SAFE_INTEGER : nowMs + decisionEvidenceBackoffMs(attempts),
       lastStatus: httpStatus
     };
-    this.entries.set(k, next);
+    this.setBounded(k, next);
     return {
       status: next.status,
       attempts: next.attempts,
@@ -137,20 +173,32 @@ export class DecisionEvidenceRetryTracker {
     this.entries.delete(this.key(scope, baseKey));
   }
 
-  cancelLoading(scope: string, baseKey: string): void {
+  cancelLoading(scope: string, baseKey: string, token?: number): void {
     const k = this.key(scope, baseKey);
     const prev = this.entries.get(k);
     if (!prev || prev.status !== 'loading') return;
+    if (token !== undefined && prev.token !== token) return;
     if (prev.attempts === 0) {
       this.entries.delete(k);
       return;
     }
-    this.entries.set(k, {
+    this.setBounded(k, {
       status: 'transient_failed',
       attempts: prev.attempts,
       nextRetryAtMs: 0,
       lastStatus: prev.lastStatus
     });
+  }
+
+  clearPrefix(scope: string, baseKeyPrefix: string): void {
+    const prefix = JSON.stringify([scope, baseKeyPrefix]).slice(0, -2);
+    const drop: string[] = [];
+    this.entries.forEach((_val: DecisionEvidenceEntryState, k: string) => {
+      if (k.startsWith(prefix)) drop.push(k);
+    });
+    for (let i = 0; i < drop.length; i++) {
+      this.entries.delete(drop[i]);
+    }
   }
 
   clearScope(scope?: string): void {

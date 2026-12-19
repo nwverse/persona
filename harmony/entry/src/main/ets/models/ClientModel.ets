@@ -3485,7 +3485,7 @@ export class ClientModel {
           this.repository?.invalidateInFlightGets?.('/api/v1/todos');
           this.repository?.invalidateInFlightGets?.('/api/v1/tasks');
         }
-        this.queueRefresh(['session','sessions','sessions_delta','session_delta','machines','managers','todo','inbox'].includes(type));
+        this.queueRefresh(['session','sessions','sessions_delta','session_delta','machines','managers','todo','todos','task','tasks','inbox'].includes(type));
       }
     } catch (_) { this.error = 'failed'; }
   }
@@ -6320,7 +6320,7 @@ export class ClientModel {
     const generation = this.generation, scope = this.scope(), target = this.target(row), selection = this.selectionGeneration;
     try {
       const memCached = feedMemoryCacheFor(this.local as Object).get(target);
-      const saved = memCached !== undefined ? memCached : await this.local.get('transcript:' + target);
+      const saved = memCached ? memCached : await this.local.get('transcript:' + target);
       if (!saved || !this.owns(generation, scope) || selection !== this.selectionGeneration || target !== this.target() || this.transcript) return;
       const reducer = new TranscriptReducer(); reducer.restore(JSON.parse(saved) as TranscriptSnapshot);
       this.publishTranscript(reducer.items, false, reducer.hasMore === false); this.hasMoreMessages = false;

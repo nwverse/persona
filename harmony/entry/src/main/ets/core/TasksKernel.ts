@@ -606,8 +606,9 @@ export function buildCoreTaskRoundsRequest(
   opts: { readonly manager?: string; readonly limit?: number; readonly before?: string } = {}
 ): TasksKernelHttpRequest {
   const params: string[] = [];
-  if (opts.limit !== undefined && Number.isFinite(opts.limit) && opts.limit > 0) {
-    params.push('limit=' + enc(String(Math.trunc(opts.limit))));
+  if (opts.limit !== undefined && Number.isFinite(opts.limit)) {
+    const n = Math.trunc(opts.limit);
+    if (n > 0) params.push('limit=' + enc(String(n)));
   }
   if (opts.before && opts.before.trim()) {
     params.push('before=' + enc(opts.before.trim()));
@@ -629,7 +630,7 @@ export function parseCoreTaskRoundsResponse(raw: Record<string, Object> | undefi
   }
   return {
     rounds,
-    more: asBool(raw, 'more')
+    more: raw ? asBool(raw, 'more') : false
   };
 }
 
@@ -898,10 +899,11 @@ export function parseTasksKernelWritten(raw: Object | undefined): TasksKernelWri
   const doneAt = hasDone ? nullableTrimmedString(taskObj, 'done_at') : undefined;
   const hasCancelled = Object.keys(taskObj).includes('cancelled_at');
   const rawCancelled = hasCancelled ? nullableTrimmedString(taskObj, 'cancelled_at') : undefined;
-  const cancelledAt = phase !== undefined
-    ? normalizeCancelledAt(phase, rawCancelled || '', doneAt || '')
-    : rawCancelled;
-  const prio = Object.keys(taskObj).includes('priority') ? parseCoreTaskPriorityField(taskObj['priority']) : undefined;
+  const cancelledAt = (hasCancelled || hasDone)
+    ? (phase !== undefined ? normalizeCancelledAt(phase, rawCancelled || '', doneAt || '') : rawCancelled)
+    : undefined;
+  const hasPriority = Object.keys(taskObj).includes('priority');
+  const prio = hasPriority ? parseCoreTaskPriorityField(taskObj['priority']) : undefined;
   return {
     id,
     manager: asStr(taskObj, 'manager').trim(),
@@ -914,7 +916,7 @@ export function parseTasksKernelWritten(raw: Object | undefined): TasksKernelWri
     due_at: Object.keys(taskObj).includes('due_at') ? nullableTrimmedString(taskObj, 'due_at') : undefined,
     project: Object.keys(taskObj).includes('project') ? nullableTrimmedString(taskObj, 'project') : undefined,
     priority: prio ? prio.priority : undefined,
-    rawPriority: prio ? prio.rawPriority : undefined,
+    rawPriority: hasPriority ? (prio && prio.rawPriority !== undefined ? prio.rawPriority : '') : undefined,
     quiet: typeof taskObj['quiet'] === 'boolean' ? (taskObj['quiet'] as boolean) : undefined
   };
 }
@@ -927,8 +929,14 @@ export function applyTaskWrittenToSummary(
     return row;
   }
   const nextPhase = written.phase !== undefined ? written.phase : row.phase;
-  const nextDoneAt = written.done_at !== undefined ? (written.done_at || undefined) : row.done_at;
-  const nextCancelledRaw = written.cancelled_at !== undefined ? written.cancelled_at : (row.cancelled_at || '');
+  const isTerminal = nextPhase === 'done' || nextPhase === 'cancelled';
+  const reopened = written.phase !== undefined && !isTerminal;
+  const nextDoneAt = written.done_at !== undefined
+    ? (written.done_at || undefined)
+    : (reopened ? undefined : row.done_at);
+  const nextCancelledRaw = written.cancelled_at !== undefined
+    ? written.cancelled_at
+    : (reopened ? '' : (row.cancelled_at || ''));
   const nextCancelled = normalizeCancelledAt(nextPhase, nextCancelledRaw, nextDoneAt || '');
   return {
     id: row.id,

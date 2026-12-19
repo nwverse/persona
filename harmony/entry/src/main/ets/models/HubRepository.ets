@@ -100,7 +100,10 @@ export class HubRepository {
     }
     const drop: string[] = [];
     this.inFlightGets.forEach((entry: InFlightGetEntry, key: string) => {
-      if (entry.path.startsWith(clean)) drop.push(key);
+      const p = entry.path;
+      if (p === clean || p.startsWith(clean + '/') || p.startsWith(clean + '?')) {
+        drop.push(key);
+      }
     });
     for (let i = 0; i < drop.length; i++) {
       this.inFlightGets.delete(drop[i]);
@@ -195,15 +198,19 @@ export class HubRepository {
     headers: Record<string, string> | undefined
   ): Promise<string> {
     const verb = (method || 'GET').toUpperCase();
-    const isDedupeGet = verb === 'GET' && (path.startsWith('/api/v1/tasks') || path.startsWith('/api/v1/todos'));
+    const isTaskFamily = (p: string): boolean =>
+      p === '/api/v1/tasks' || p.startsWith('/api/v1/tasks/') || p.startsWith('/api/v1/tasks?') ||
+      p === '/api/v1/todos' || p.startsWith('/api/v1/todos/') || p.startsWith('/api/v1/todos?');
+    const isDedupeGet = verb === 'GET' && isTaskFamily(path);
     const dedupeKey = isDedupeGet ? (verb + '\n' + path + '\n' + getHeadersSignature(headers)) : '';
     if (dedupeKey) {
       const existing = this.inFlightGets.get(dedupeKey);
       if (existing) return existing.promise;
     }
     const exec = async (): Promise<string> => {
+      let responseText: string;
       try {
-        return await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, headers);
+        responseText = await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, headers);
       } catch (error) {
         const evidence = error instanceof HttpFailure ? error as Object as RouteAbsenceEvidence : undefined;
         const legacyPath = legacyPathForTaskPath(path, method);
@@ -213,8 +220,13 @@ export class HubRepository {
           }
           throw HttpFailure.requestFailed(String(error));
         }
-        return this.transport.request(legacyPath, method, payload, op, messageRequestBytes, timeout, headers);
+        responseText = await this.transport.request(legacyPath, method, payload, op, messageRequestBytes, timeout, headers);
       }
+      if (verb !== 'GET' && verb !== 'HEAD' && isTaskFamily(path)) {
+        this.invalidateInFlightGets('/api/v1/tasks');
+        this.invalidateInFlightGets('/api/v1/todos');
+      }
+      return responseText;
     };
     if (!dedupeKey) return exec();
     const entry: InFlightGetEntry = { path, promise: exec() };
