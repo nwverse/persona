@@ -235,22 +235,37 @@ func TestScrubReportLimits(t *testing.T) {
 	}
 }
 
-// A device model that is a hardware model identifier stays whole, though the sender's name ("iPhone", what an iPhone
-// tells an app it is called) is hidden everywhere else; any other model is scrubbed as text.
-func TestScrubDeviceModel(t *testing.T) {
-	s := NewScrubber("iPhone", "studio")
+// The generic device names an iPhone or an iPad is given ("iPhone", "iPad") are no names to hide; a real one still is.
+func TestScrubGenericDeviceNames(t *testing.T) {
+	s := NewScrubber("iPhone", " IPAD ", "studio", "Alices-iPhone")
 	for in, want := range map[string]string{
-		"iPhone19,7":                "iPhone19,7",
-		"Mac15,3":                   "Mac15,3",
-		"RealityDevice14,1":         "RealityDevice14,1",
-		"Pixel 9":                   "Pixel 9",
-		"iPhone of studio":          "<machine> of <machine>",
-		"iPhone19,7 me@example.com": "<machine>19,7 <email>",
+		"on iPhone and iPad":      "on iPhone and iPad",
+		"on studio, studio.lan":   "on <machine>, <machine>.lan",
+		"from Alices-iPhone":      "from <machine>",
+		"iPhone19,7 on iPhone OS": "iPhone19,7 on iPhone OS",
 	} {
-		r := wire.ErrorReport{DeviceModel: in, Message: "on iPhone"}
+		if got := s.Text(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A device model that is a hardware model identifier stays whole even when a machine's name is part of it (a computer
+// called "Mac"); any other model is scrubbed as text.
+func TestScrubDeviceModel(t *testing.T) {
+	s := NewScrubber("Mac")
+	for in, want := range map[string]string{
+		"Mac15,3":                "Mac15,3",
+		"iPhone19,7":             "iPhone19,7",
+		"RealityDevice14,1":      "RealityDevice14,1",
+		"Pixel 9":                "Pixel 9",
+		"Mac mini":               "<machine> mini",
+		"Mac15,3 me@example.com": "<machine>15,3 <email>",
+	} {
+		r := wire.ErrorReport{DeviceModel: in}
 		s.Report(&r)
-		if r.DeviceModel != want || r.Message != "on <machine>" {
-			t.Errorf("%q: model %q, message %q", in, r.DeviceModel, r.Message)
+		if r.DeviceModel != want {
+			t.Errorf("%q: %q, want %q", in, r.DeviceModel, want)
 		}
 	}
 }
