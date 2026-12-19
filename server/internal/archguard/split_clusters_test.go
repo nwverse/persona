@@ -1171,6 +1171,15 @@ var movedClusters = []struct {
 	// points. The shared public-IP classifier moved with the origin rule as PublicIP; private_network.go calls it.
 	// The wire prefix stays as the root publicSharePrefix alias of publicshare.AgentSharePrefix, so it is not in
 	// the locked name list. The row lists the top-level names that left under their old names.
+	//
+	// SHARE-1 (#34788, Stage 2 stateful single-writer takeover) then moved the stateful sharing/site/admin/caller
+	// cores of sharing_http.go, sharing_site.go, sharing_admin_assistant.go, sharing_caller.go and
+	// sharing_authority.go into this same package as the publicshare.Sharing service behind a leaf-only Host port.
+	// The root keeps thin same-name forwarders (sharing_shell.go), the shared ingress/slots runtime
+	// (sharing_runtime.go, also used by review_shares.go), the root store interfaces/fakes and the literal route
+	// registrations the route guards read; those root-held names (sharingSiteView alias, managerOwnerStore,
+	// shareRoutingStore, hashToken, publicSharePrefix, ...) are therefore intentionally not listed here. The names
+	// below are the free DTOs/state/helpers that no longer exist at the root and must not flow back.
 	{"hub", "hub/publicshare", nil, []string{
 		"canonicalShareOrigin", "isPublicShareOrigin", "originFromPublicURL", "shareOriginRank",
 		"normalizeSharingSite", "matchesShareOriginHost", "isSharePath", "exactPublicShare",
@@ -1178,6 +1187,10 @@ var movedClusters = []struct {
 		"shareNotFound", "shareNotFoundResponse", "shareErrorKey", "shareCSP", "sanitizeShareMetaTitle",
 		"injectSharePageMeta", "indexASCIICaseInsensitiveBytes", "shareOGDefaultTitle", "shareOGDescription",
 		"shareTitleTagRe", "shareSocialTagRe", "firstShareEligible", "publicIP", "sharedCarrier",
+		// SHARE-1 stateful takeover names that left the root package.
+		"adminManagerOwnerStatus", "adminSessionMachine", "adminSessionRow", "adminSessionsResponse",
+		"adminShareRevokeResponse", "isDerivedMachine", "shareMetaCapture", "sharingSiteRecord",
+		"sharingSiteSetting", "sharingSiteState", "sharingSiteValue", "viaHubKind",
 	}},
 	// The published-artifact pure rules (#34788, Lane H4/H5): platform-path/method/write-route predicates, owner
 	// cookie naming/filtering/extraction/writing, response security headers and JSON framing, the state list /
@@ -1279,6 +1292,21 @@ var movedClusters = []struct {
 	// coexistence is the public hub.AdmitDirectSwitch CLI entry hubcli calls; it delegates to the package and is
 	// recorded in autoScanNameSkip.
 	{"hub", "hub/updateprogram", nil, nil},
+	// Stage 2 SESS-1 (#34788): the session-list pure convergence core moved from the seven
+	// sessions_*.go root stems into the existing hub/sessioncache library beside its transcript
+	// tail cache: encoded row/delta projection (SentRow/Encode*/Delta/Unchanged/SameRows), the
+	// per-machine KeptBook row cache, catalog project/space aggregation and the origin book
+	// (Catalog/BuildCatalog/OriginBook), the space-order merge and query parser (SpaceRef/
+	// OrderSpaces/ParseSpaceOrderAsked), the history grant book and query/row filter, the archived
+	// row partition collector and ArchivedListItem, the index-pass planning core (PlanIndexPass),
+	// the held-needs/counts projection, the cross-fold reconciliation book, the extension scope
+	// resolver, the sessions_list feature vocabulary and the hint byte builders. The root keeps
+	// the *Hub HTTP handlers, locks, index and Machine state, node/RPC calls and thin lowercase
+	// aliases/forwarders (sentSession = sessioncache.SentRow, sessionCatalog = ...Catalog, ...),
+	// so those old lowercase seam names intentionally remain and are not listed. With names left
+	// nil the automatic exported-name cross-check locks every sessioncache export from being
+	// redeclared as an exported root symbol.
+	{"hub", "hub/sessioncache", nil, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
