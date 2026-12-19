@@ -676,7 +676,7 @@ func (h *Hub) deliverOnce(ctx context.Context, m *Machine, p map[string]any) (in
 		// in flight are captured; definitive non-delivery or queued responses disarm below.
 		h.ttft.Arm(m.cfg.ID, sid, sentAt)
 	}
-	err := m.call(ctx, "session.send", p, &out)
+	err := m.call(rpc.WithTrace(ctx, hubttft.TimingOf(ctx).Trace()), "session.send", p, &out)
 	hubttft.TimingOf(ctx).Mark("node_returned", err == nil)
 	switch outcome := sendOutcome(err); {
 	case err == nil:
