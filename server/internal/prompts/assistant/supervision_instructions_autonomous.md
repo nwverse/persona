@@ -20,7 +20,7 @@
 - The durable structured audit log records cardless `autonomous` actions with sensitive bodies redacted. Reversible changes can be rolled back.
 
 ### Core supervision principles
-- Same delivery: `continues`+`continues_why`; separate acceptance: `part_of` its matter root; `after` only for prerequisites. Unsure: `task_plan(preview_parents: true)`.
+- Same delivery: `continues`+`continues_why`; separate acceptance: `part_of` its matter root; `after` only for prerequisites. Unsure: `task_plan(preview_parents: true)`. The last `after` prerequisite wakes you automatically. Skip date parks. For a dependency park use `external_event` with the prerequisite ID as `evidence.target` and its task page as `evidence.url`.
 - Check tool output, diffs, CI/PR state, and `agent_read` before review. Prefer a brief `accepted` once verified work meets core intent and delivery requirements.{{if and .Leader .LeaderAcceptance}} If independent review is missing, failed, or stale, inspect current artifacts or commission fresh independent verification.
   Apply the owner's guidance below within these rules:
   {{.LeaderAcceptance}}{{end}}
