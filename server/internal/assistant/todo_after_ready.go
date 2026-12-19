@@ -11,8 +11,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/delivered"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/afterwake"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -236,7 +238,7 @@ func (s *Service) checkTodoAfterReady(ctx context.Context, candidate Todo) ([]pr
 }
 
 func (t Todo) waitingAfter() bool {
-	return taskapp.AfterWait(t.After, t.Phase, t.WaitState)
+	return afterwake.AfterWait(t.After, t.Phase, t.WaitState)
 }
 
 func (t Todo) parkedAfter() bool {
@@ -247,7 +249,7 @@ func (t Todo) parkedAfter() bool {
 	e := p.Evidence
 	return e.Kind == parkExternalEvent && e.Deploy == nil && e.InteractionID == "" && e.PREvent == "" &&
 		e.Watch == nil && e.WakeOn == nil && e.Reply == nil && e.Contact == nil &&
-		taskapp.AfterPark(t.After, e.Target, e.URL)
+		afterwake.AfterPark(t.After, e.Target, e.URL)
 }
 
 func (t Todo) busyForAfter() bool {
@@ -436,14 +438,14 @@ func (s *Service) resetTodoReadyWake(ctx context.Context, todoID string) {
 }
 
 func todoReadyKey(candidate Todo) string {
-	return taskapp.AfterKey(cleanIDs(candidate.After), candidate.ReopenedAt, nil, "")
+	return afterwake.AfterKey(cleanIDs(candidate.After), candidate.ReopenedAt, nil, "")
 }
 
 // A new prerequisite completion or reopen starts a new readiness round.
 func (s *Service) todoReadyRound(candidate Todo, blockerRound string) string {
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
-	return taskapp.AfterKey(cleanIDs(candidate.After), candidate.ReopenedAt, func(id string) *time.Time {
+	return afterwake.AfterKey(cleanIDs(candidate.After), candidate.ReopenedAt, func(id string) *time.Time {
 		if dep := s.todos.todos[id]; dep != nil {
 			return dep.ReopenedAt
 		}
@@ -478,7 +480,7 @@ func (s *Service) todoReadySupervisor(ctx context.Context, cfg Settings, candida
 	if undispatchedExternalWait(candidate) {
 		conversation = candidate.ConversationID
 	}
-	return taskapp.AfterOwner(cfg.Main, supervisor, candidate.DirectionID, candidate.Origin, conversation, candidate.PartOf, cleanIDs(candidate.After), isLiveConversation, func(id string) string {
+	return afterwake.AfterOwner(cfg.Main, supervisor, candidate.DirectionID, candidate.Origin, conversation, candidate.PartOf, cleanIDs(candidate.After), isLiveConversation, func(id string) string {
 		if dep, ok := s.todoNow(id); ok {
 			for _, owner := range []string{supervisorOf(dep), dep.Origin} {
 				if s.supervisionRoleOf(ctx, owner).IsLeader() {
@@ -532,7 +534,8 @@ func (s *Service) releaseAfterWait(ctx context.Context, g superviseSignal, preda
 		return err
 	}
 	if t.parkedAfter() && !predates(t.Supervision.parking().At) {
-		_, _, err = s.updateSupervisionGuardedAt(ctx, t.ID, time.Now(), func(cur Todo) bool {
+		var changed bool
+		_, changed, err = s.updateSupervisionGuardedAt(ctx, t.ID, time.Now().UTC(), func(cur Todo) bool {
 			return cur.DoneAt == nil && slices.Equal(cur.After, t.After) && cur.parkedAfter() && cur.Supervision.parking().At.Equal(t.Supervision.parking().At)
 		}, func(v *Supervision) bool {
 			v.State = ""
@@ -541,13 +544,17 @@ func (s *Service) releaseAfterWait(ctx context.Context, g superviseSignal, preda
 			}
 			return true
 		})
+		if err == nil && changed {
+			s.dropPendingSignals(t.ID, sigParkedDue)
+			s.logf("task %s: prerequisites satisfied, dependency park ended", t.ID)
+		}
 	}
 	if err == nil && t.waitingAfter() && !predates(t.runtimeAt) {
 		_, err = s.updateTaskRuntime(ctx, t.ID, func(cur Todo, st *todoStage) (bool, error) {
-			if !slices.Equal(cur.After, t.After) || !st.RuntimeAt.Equal(t.runtimeAt) || !taskapp.AfterWait(cur.After, st.Phase, st.WaitState) {
+			if !slices.Equal(cur.After, t.After) || !st.RuntimeAt.Equal(t.runtimeAt) || !afterwake.AfterWait(cur.After, st.Phase, st.WaitState) {
 				return false, nil
 			}
-			st.Phase, st.WaitState, st.ObservedWait, st.BlockedReport, st.RuntimeAt = "preparing", nil, false, nil, time.Now().UTC()
+			st.Phase, st.WaitState, st.ObservedWait, st.BlockedReport, st.RuntimeAt = assistantwire.TaskPhasePreparing, nil, false, nil, time.Now().UTC()
 			return true, nil
 		})
 	}
@@ -615,27 +622,22 @@ func (s *Service) pruneTodoReadyWakes(ctx context.Context) {
 		s.logf("todo_ready: load wake markers for prune: %v", err)
 		return
 	}
-	if len(b.readyWakes) == 0 {
-		return
-	}
-	var remove []string
+	var next map[string]todoReadyWakeMarker
 	b.mu.RLock()
 	if b.loaded {
 		for id := range b.readyWakes {
 			if t := b.todos[id]; t == nil || t.DoneAt != nil {
-				remove = append(remove, id)
+				if next == nil {
+					next = maps.Clone(b.readyWakes)
+				}
+				delete(next, id)
 			}
 		}
 	}
 	b.mu.RUnlock()
-	if len(remove) == 0 {
-		return
+	if next != nil {
+		s.saveTodoReadyWakesLocked(ctx, next)
 	}
-	next := maps.Clone(b.readyWakes)
-	for _, id := range remove {
-		delete(next, id)
-	}
-	s.saveTodoReadyWakesLocked(ctx, next)
 }
 
 // maybeEmitTodoReady evaluates candidate and, if ready and not already woken for its current after set, queues a
@@ -730,9 +732,6 @@ func (s *Service) evaluateTodoAfterDependents(ctx context.Context, prereqID stri
 		}
 	}
 	s.todos.mu.RUnlock()
-	if len(candidates) == 0 {
-		return
-	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
 	for _, c := range candidates {
 		s.maybeEmitTodoReady(ctx, c)

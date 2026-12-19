@@ -1,4 +1,7 @@
-package taskapp
+// Package afterwake matches dependency waits and routes readiness notifications.
+//
+//persona:layer application
+package afterwake
 
 import (
 	"net/url"

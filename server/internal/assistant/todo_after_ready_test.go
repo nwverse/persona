@@ -333,6 +333,8 @@ func TestTodoAfterReadyLinkedWait(t *testing.T) {
 	closed, err := s.reviewDoneTodo(ctx, pre.ID, "accepted", true)
 	failSupervisionIf(t, !closed || err != nil, "accept: %v", err)
 	waitFor(t, "resume linked wait", func() bool { return len(sendsToConversation(f, "conv1")) == 1 && todoNow(s, dep.ID).WaitState == nil })
+	msg := sendsToConversation(f, "conv1")[0]
+	failSupervisionIf(t, !strings.Contains(msg, "agent_send 让原 Agent 继续，不要重新派发") || strings.Contains(msg, "未自动启动"), "wrong resume instructions: %s", msg)
 	err = s.recordTaskRuntimeReport(ctx, todoNow(s, dep.ID), "box", "worker", upReportProgress, assistantwire.TaskPhaseWaiting, w, "", nil, time.Now())
 	failSupervisionIf(t, err != nil, "new wait: %v", err)
 	s.evaluateTodoAfterDependents(ctx, pre.ID)

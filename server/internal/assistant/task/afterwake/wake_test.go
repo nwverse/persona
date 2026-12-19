@@ -1,4 +1,4 @@
-package taskapp
+package afterwake
 
 import (
 	"testing"
