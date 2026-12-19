@@ -3,6 +3,8 @@ package secgate
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -188,6 +190,27 @@ func TestLoopPaths(t *testing.T) {
 	}
 }
 
+func TestReadPaths(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.Symlink(t.TempDir(), filepath.Join(cwd, "elsewhere")); err != nil {
+		t.Fatal(err)
+	}
+	loopRaw := json.RawMessage(`{"command":"for f in a b; do cat $f; done"}`)
+	if loop, read := ReadPaths("Bash", loopRaw, cwd, cwd); !loop || !read {
+		t.Fatalf("loop=%v read=%v for a workspace loop", loop, read)
+	}
+	if loop, read := ReadPaths("Bash", json.RawMessage(`{"command":"ls"}`), cwd, cwd); loop || !read {
+		t.Fatalf("loop=%v read=%v for ls", loop, read)
+	}
+	for _, c := range []struct {
+		tool, input, cardCwd string
+	}{{"Bash", `{"command":"ls elsewhere"}`, cwd}, {"Bash", `{"command":"ls"}`, filepath.Dir(cwd)}, {"Read", `{"file_path":"a"}`, cwd}} {
+		if loop, read := ReadPaths(c.tool, json.RawMessage(c.input), cwd, c.cardCwd); loop || read {
+			t.Errorf("proved %s %s from %s", c.tool, c.input, c.cardCwd)
+		}
+	}
+}
+
 func TestLoopWithLeadingCommentAndTab(t *testing.T) {
 	if !LoopPaths("Bash", json.RawMessage(`{"command":"# inspect\nfor\tf in a b; do head -n 2 $f; done"}`), t.TempDir()) {
 		t.Fatal("fixed loop not recognized")
@@ -227,5 +250,41 @@ func TestResolveAndEvaluateDispatchReadonly(t *testing.T) {
 		func() error { return errors.New("state missed") }, nil)
 	if !enforced || v.Allowed || v.Code != "write_denied" {
 		t.Fatalf("reqReadonly PowerShell = (%+v, %v), want write_denied", v, enforced)
+	}
+}
+
+func TestEvaluateReadonlyDispatchScratchWorkspace(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	state := filepath.Join(home, ".persona")
+	scratchDir := filepath.Join(state, "scratch", "todo_secgate1")
+	logsDir := filepath.Join(state, "logs")
+	for _, dir := range []string{scratchDir, logsDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(scratchDir, "readme.txt"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logsDir, "node.log"), []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, cmd := range []string{"echo ok", "pwd", "ls", "cat readme.txt"} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if v := Evaluate("Bash", raw, scratchDir, nil, state); !v.Allowed {
+			t.Fatalf("Evaluate(Bash, %q) in scratch dir = %+v, want allowed", cmd, v)
+		}
+	}
+	for _, cmd := range []string{"cat ../../logs/node.log", "ls ..", "touch out.txt"} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if v := Evaluate("Bash", raw, scratchDir, nil, state); v.Allowed {
+			t.Fatalf("Evaluate(Bash, %q) in scratch dir = allowed, want denied", cmd)
+		}
+	}
+	rawEcho, _ := json.Marshal(map[string]string{"command": "echo ok"})
+	if v := Evaluate("Bash", rawEcho, filepath.Join(state, "scratch"), nil, state); v.Allowed || v.Code != "deny_protected_path" {
+		t.Fatalf("Evaluate(Bash, echo ok) in scratch parent = %+v, want deny_protected_path", v)
 	}
 }

@@ -34,6 +34,7 @@ import { normalizeVisualAnswersDensity, visualAnswersLabsSource } from "../../li
 import { healthMainChatLabsSource } from "../../lib/labs-health-main-chat";
 import { healthStrengthAtlasLabsSource } from "../../lib/labs-health-strength-atlas";
 import { useChosenManager, useKnownDefault, useShownManager, sameManager } from "../../lib/manager-choice";
+import { resolveFeaturePlacement, settledAdvancedFeatureIds } from "../../lib/settings/feature-targets";
 import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
 import { useStore } from "../../lib/store";
 import { workspaceLabsSource } from "../../lib/labs-workspace";
@@ -46,7 +47,8 @@ import { TERMINAL_LABS_FIELD, TERMINAL_LOCAL_OUTPUT_FIELD, terminalLabsSource, t
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
 import { Button, cx, Dialog, Loading } from "../../ui/atoms";
-import { ConfigurationForm, ConfigurationFormView } from "./configuration/ConfigurationForm";
+import { ConfigurationForm, ConfigurationFormView, FieldMarksContext } from "./configuration/ConfigurationForm";
+import { FeatureChannelChoice, useFeatureMarks } from "./FeatureChannel";
 import { CollaborationWorkspacePreview, type CollaborationWorkspacePreviewField } from "./CollaborationWorkspacePreviews";
 import { VisualCardStylePreview, VisualDensityPreview } from "./VisualAnswerPreviews";
 import { HEALTH_DASHBOARD_ID, healthDashboardLabsSource } from "../../lib/labs-health-dashboard";
@@ -54,7 +56,7 @@ import { HealthDashboardPreview } from "./HealthDashboardPreview";
 import { HealthWorkspaceLab } from "./HealthWorkspaceLab";
 import { GraphNarrowPreview } from "./GraphNarrowPreview";
 import { categoryLabel, V2_CATEGORIES, type V2CategoryId } from "../settings-v2/registry";
-import { Group, Pill, SettingsHint } from "./SettingsParts";
+import { Group, Pill } from "./SettingsParts";
 import { useTocItem } from "./SettingsToc";
 
 export interface LabsModule {
@@ -427,6 +429,10 @@ function LabCategory({ category, title, children }: { category: V2CategoryId; ti
 
 function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?: readonly LabId[]; labCard: boolean }) {
   const healthManager = useKnownDefault();
+  const decisions = useStore(({ assistant }) =>
+    assistant && (!manager || sameManager(assistant.manager, manager)) ? assistant.features : undefined);
+  const agentsHighlightsPlacement = resolveFeaturePlacement("agents_highlights", decisions);
+  const sidebarKeepPlacePlacement = resolveFeaturePlacement("sidebar_keep_place", decisions);
   const badge = (id: LabId, field: string = id) => newIds.includes(id)
     ? { id: field, content: <Pill tone="accent">{t("settings-labs.new_badge")}</Pill> }
     : undefined;
@@ -436,11 +442,16 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
   const anchored = (group: string, child: ReactNode) => (
     <div data-settings-group={group} className={labCard ? undefined : "mb-6"}>{child}</div>
   );
+  const targeted = (target: string | undefined, child: ReactNode) => (
+    <div data-settings-target={target}>{child}</div>
+  );
 
   // The order here also preserves the existing full Labs dialog.
   const cards = {
     timeline_highlights: manager && form(timelineHighlightsLabsSource(manager), { fieldBadge: badge("timeline_highlights") }),
-    agents_highlights: manager && form(agentsHighlightsLabsSource(manager), { fieldBadge: badge("agents_highlights") }),
+    agents_highlights: manager && agentsHighlightsPlacement.placement === "labs"
+      ? targeted(agentsHighlightsPlacement.target?.target, form(agentsHighlightsLabsSource(manager), { fieldBadge: badge("agents_highlights") }))
+      : null,
     collaboration_workspace: manager && anchored("collaboration-workspace-lab",
       <CollaborationWorkspaceLab key={manager} manager={manager} fresh={newIds.includes("collaboration_workspace")} labCard={labCard} />),
     covered_by_task: manager && anchored("covered-by-task-lab", form(coveredByTaskLabsSource(manager))),
@@ -477,7 +488,9 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
     ),
     terminal: form(terminal, { fieldBadge: badge(TERMINAL_LABS_ID, TERMINAL_LABS_FIELD) }),
     terminal_local_output: form(terminalLocalOutput, { fieldBadge: badge(TERMINAL_LOCAL_OUTPUT_LABS_ID, TERMINAL_LOCAL_OUTPUT_FIELD) }),
-    sidebar_keep_place: form(sidebarKeepPlaceLabsSource(manager), { fieldBadge: badge("sidebar_keep_place", "keep_place") }),
+    sidebar_keep_place: sidebarKeepPlacePlacement.placement === "labs"
+      ? targeted(sidebarKeepPlacePlacement.target?.target, form(sidebarKeepPlaceLabsSource(manager), { fieldBadge: badge("sidebar_keep_place", "keep_place") }))
+      : null,
     kb_topic_tree: form(kbTopicTree),
     code_projects: form(codeProjectsLabsSource(manager), { fieldBadge: badge("code_projects", "enabled") }),
     sidebar_derived_nav: form(sidebarDerivedNavLabsSource(manager), {
@@ -516,12 +529,12 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
     <>
       {!manager && <Loading />}
       {V2_CATEGORIES.map((category) => {
-        const ids = categoryCards[category.id];
-        return ids && (
+        const ids = categoryCards[category.id]?.filter((id) => Boolean(cards[id]));
+        return ids?.length ? (
           <LabCategory key={category.id} category={category.id} title={categoryLabel(category)}>
             {ids.map((id) => <Fragment key={id}>{cards[id]}</Fragment>)}
           </LabCategory>
-        );
+        ) : null;
       })}
     </>
   );
@@ -536,10 +549,17 @@ function LabsVisit({ manager }: { manager: string }) {
   const visible = useStore(({ assistant }) => labsProfileMatches(assistant, shown) ? visibleLabs(assistant) : NO_LABS);
   const unseen = useStore(({ assistant, labsSeen }) => labsSeen !== undefined && labsProfileMatches(assistant, shown)
     ? unseenLabs(assistant, terminal, labsSeen ?? fallback, waiting) : NO_LABS);
+  // Settled trials leave Labs for an advanced destination: drop them from both the new badges and the
+  // seen-remnant write so they neither light the dot nor linger in visit tracking (#35626 review).
+  const settled = useStore(({ assistant }) =>
+    labsProfileMatches(assistant, shown) ? [...settledAdvancedFeatureIds(assistant.features)] : NO_LABS);
+  const settledSet = new Set<string>(settled);
+  const visibleInLabs = visible.filter((id) => !settledSet.has(id));
+  const unseenInLabs = unseen.filter((id) => !settledSet.has(id));
   const seen = confirmed ?? fallback;
   const [entry, setEntry] = useState<{ unseen: readonly LabId[]; remaining: LabId[]; synced: boolean } | null>(null);
   if (entry === null && manager && confirmed !== undefined) {
-    setEntry({ unseen, remaining: visible.filter((id) => !seen.includes(id) && !waiting.includes(id)), synced: Array.isArray(confirmed) });
+    setEntry({ unseen: unseenInLabs, remaining: visibleInLabs.filter((id) => !seen.includes(id) && !waiting.includes(id)), synced: Array.isArray(confirmed) });
   }
   useLayoutEffect(() => {
     if (entry) void markLabsSeen(manager, entry.remaining, entry.synced);
@@ -552,17 +572,17 @@ export function LabsSettings({ modules, trackVisit = true, inDialog = false }: {
   const chosen = useChosenManager();
   const knownDefault = useKnownDefault();
   const manager = chosen ?? knownDefault;
+  // The feature channel heads the page and marks each registered lab (docs/architecture/feature-channels.md).
+  const marks = useFeatureMarks(manager);
   return (
-    <>
-      <Group anchor="labs" footer={t("settings-labs.scope_note")}>
-        <SettingsHint>{t("settings-labs.intro")}</SettingsHint>
-      </Group>
+    <FieldMarksContext value={marks}>
+      {!modules && <FeatureChannelChoice manager={manager} />}
       {modules ? modules.map(({ source, guidance }) => (
         <div key={source.key} className="mb-6">
           <ConfigurationForm source={source} guidance={guidance} tocTitle={labTocTitle} />
         </div>
       )) : trackVisit ? <LabsVisit key={manager} manager={manager} /> : <LabCards manager={manager} labCard={!inDialog} />}
-    </>
+    </FieldMarksContext>
   );
 }
 

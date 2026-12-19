@@ -14,12 +14,14 @@ const (
 	// its own one-item frame so delivery always makes progress.
 	wsItemsFrameBudgetBytes = 512 << 10
 
-	// wsRewriteBroadcastMaxBytes and wsRewriteBroadcastMaxFrames cap non-backlog from_seq=0 rewrite broadcasts carrying
-	// a history token. An older or un-upgraded node that replays an entire multi-megabyte transcript on a history
-	// change would otherwise queue dozens of 512 KiB frames in each subscriber's FIFO outbound channel and delay
-	// subsequent sessions updates (such as status: done). Exceeding either cap downgrades the broadcast to a single
-	// lightweight history-reset frame (items: [], from_seq: to_seq, to_seq: to_seq) so clients reload only the folded
-	// latest window on demand.
+	// wsRewriteBroadcastMaxBytes and wsRewriteBroadcastMaxFrames cap non-backlog
+	// from_seq=0 rewrite broadcasts carrying a history token. An older or
+	// un-upgraded node that replays an entire multi-megabyte transcript on a
+	// history change would otherwise queue dozens of 512 KiB frames in each
+	// subscriber's FIFO outbound channel and delay subsequent sessions updates
+	// (such as status: done). Exceeding either cap downgrades the broadcast to a
+	// single lightweight history-reset frame (items: [], from_seq: to_seq,
+	// to_seq: to_seq) so clients reload only the folded latest window on demand.
 	wsRewriteBroadcastMaxBytes  = 2 << 20
 	wsRewriteBroadcastMaxFrames = 4
 
@@ -36,6 +38,7 @@ type itemsFrameOpts struct {
 	backlog   bool
 	partial   bool
 	fallback  bool
+	stale     bool
 	moreAfter bool
 	hasMore   *bool
 }
@@ -67,6 +70,9 @@ func buildItemsFrameMap(opts itemsFrameOpts, items []proto.Item, span itemSpan, 
 	}
 	if opts.fallback {
 		out["fallback"] = true
+	}
+	if opts.stale {
+		out["stale"] = true
 	}
 	if includeHasMore && opts.hasMore != nil {
 		out["has_more"] = *opts.hasMore

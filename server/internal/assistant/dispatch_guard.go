@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -167,6 +168,7 @@ type guardDecisionCapture struct {
 	pageRoutineOK       bool
 	pageIdentityErr     error
 	pageGrantSampled    bool
+	pageGrantOwner      *db.AssistantPageRow
 	pageGrantErr        error
 }
 
@@ -202,6 +204,8 @@ func (s *Service) guardDiscoveryCursorChecked(ctx context.Context, machine, sess
 	}
 	if s.externalSourceToolCaller(ctx, machine, session) {
 		base += ":external-sources"
+	} else if s.externalSources().ReadToolCaller(ctx, machine, session) {
+		base += ":external-sources-read"
 	}
 	if s.homeTerminalListed(ctx, machine, session) {
 		base += ":home-terminal" // a conversation's start noted it is not the owner's (an aside's): it lists again

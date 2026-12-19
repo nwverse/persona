@@ -1055,7 +1055,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
     Deviations from cindy: a click picks rather than a mousedown (a tap's click would land on whatever lay under the closed palette), rows grow to 44 px on touch screens, and the panel enters with Persona's `pop-in`;
     `/loop` (#1586, `lib/loop-command.ts`, not in the app yet): picking it fills in `/loop `; when the draft is `/loop …`, a line below the input says what it will do ("Repeat every 10 minutes: …", "Repeat at a pace Claude decides: …") or what is still missing,
     and it is sent to Claude Code as is; only Claude Agents have it, not Codex / compatible Codex forks sessions;
-    paste / drop / pick images as attachments, held to the hub's limits (#12973, `lib/image-limits.ts`; `docs/protocol/protocol.md` "Pictures in a message": 20 a message, the body's 32 MiB; ones still being read count too, so pasting twice in a row cannot exceed it). Each is scaled as on the iPhone (`lib/image-scale.ts`, a lazy chunk loaded with the first picture: long side 1600, JPEG 0.75, again at 0.6 and at 1280 px when still over the picture's bytes); one already within them goes as it is, so a PNG screenshot stays sharp and a GIF keeps moving. Pictures past the count or the body go to the session's computer as file tiles with a word on which limit it was (**A message holds up to 20 pictures. The other 2 will go as files.**, **These pictures are too large together…**), as do ones the browser cannot read (a HEIC in most browsers); with no computer they are turned away (**Up to 20 images at a time**). New Agent's first message does the same at its start (`lib/new-agent.ts`); other files are uploaded to the session's computer as tiles above the input, never words in it (#8361, `lib/composer-files.ts`, `views/chat/FileTilesBody.tsx`, loaded off the first screen by its slot `views/chat/FileTiles.tsx` the first time a message has a file; `docs/protocol/protocol.md` "Sending files"): up to 10 a message, three uploading at once (`dest=attachment` where the hub has `upload_attachment`, kept on the computer), each tile with its name and how far it got or its size, a thin bar while it uploads, the tray's ✕, and a failed one red to click and try again; Send waits until they are there; the message carries the words as typed, then a `<persona-file kind="file">` tag per file. The tiles are kept per conversation, so an upload goes on when the box shows another one; a send that does not go, a queued message taken back and an edit of the last message put them back as tiles;
+    paste / drop / pick images as attachments, held to the hub's limits (#12973, `lib/image-limits.ts`; `docs/protocol/protocol.md` "Pictures in a message": 20 a message, the body's 32 MiB; ones still being read count too, so pasting twice in a row cannot exceed it). Each is scaled as on the iPhone (`lib/image-scale.ts`, a lazy chunk loaded with the first picture: long side 1600, JPEG 0.75, again at 0.6 and at 1280 px when still over the picture's bytes); one already within them goes as it is, so a PNG screenshot stays sharp and a GIF keeps moving. A long picture (its long side more than twice its short side, and still past 1600 once its short side is at most 1600: a scrolling screenshot) is cut instead of scaled whole (#35106, `lib/image-slices.ts`, the same numbers as Android): slices as wide as its short side (at most 1600) and 1600 long, overlapping by 48 px, top to bottom (left to right for a wide one), the last one against the far edge; to fit the message's room they drop to JPEG 0.6, then to a narrower short side (0.8 of it, then 720), and failing that only the first slices that fit go, with a toast saying so. The box shows it as one tile with **Split into 6**, which does not open the markup stage (#35218, `canMarkUp`; the stage moves among the pictures it shows, #35244 `stageAfterRemove`, `stageOnAdd`); removing the tile removes every slice, and a saved draft keeps them. A comment's pictures are numbered after every slice (`sentPictureCount`). The slices go as separate pictures in order, and the message gets a line after the words: **(Long image split into 6 parts, in order)**. Pictures past the count or the body go to the session's computer as file tiles with a word on which limit it was (**A message holds up to 20 pictures. The other 2 will go as files.**, **These pictures are too large together…**), as do ones the browser cannot read (a HEIC in most browsers); with no computer they are turned away (**Up to 20 images at a time**). New Agent's first message does the same at its start (`lib/new-agent.ts`); other files are uploaded to the session's computer as tiles above the input, never words in it (#8361, `lib/composer-files.ts`, `views/chat/FileTilesBody.tsx`, loaded off the first screen by its slot `views/chat/FileTiles.tsx` the first time a message has a file; `docs/protocol/protocol.md` "Sending files"): up to 10 a message, three uploading at once (`dest=attachment` where the hub has `upload_attachment`, kept on the computer), each tile with its name and how far it got or its size, a thin bar while it uploads, the tray's ✕, and a failed one red to click and try again; Send waits until they are there; the message carries the words as typed, then a `<persona-file kind="file">` tag per file. The tiles are kept per conversation, so an upload goes on when the box shows another one; a send that does not go, a queued message taken back and an edit of the last message put them back as tiles;
     Unsent images and their edit history stay with the conversation when the composer closes or switches chats (#17179).
     A send that returns them restores the pictures ahead of ones attached while it was in flight. The browser keeps the
     most recently changed image drafts in IndexedDB, up to 50 drafts and approximately 50 MiB per hub. It stores the
@@ -3303,6 +3303,133 @@ its own lazy chunk, so the first screen carries none of it. The page measures it
 - **Sending**: every 60 seconds, at most 50 measures a request and 100 waiting (more are dropped). An answer
   `{"enabled": false}` stops the measuring and the sending; the manager records only the listed names, each within
   its range, and only from the user's own full devices.
+
+### Operations and traces
+
+While the hello's `features` also has `telemetry_rum`, `lib/error-reports-start.ts` loads `lib/rum/`, another lazy
+chunk, and stops it (taking its `fetch` wrapper off) when a hello no longer says it. It follows what the user does as
+spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at most 30 a request.
+
+- **Page views**: the page's type from its route (`lib/rum/names.ts` `pageType`): the route's name, a chat's view, a
+  settings category, a built-in module's id. Never an id; any extension's page is `extension`.
+- **Operations**: one starts at an input (a pointer, Enter, Space or Escape, a scroll) or at a route change with no
+  input. Its name, strongest first: the control's `data-testid` in `OP_BY_TESTID`, its first request in
+  `OP_BY_REQUEST`, the route change it caused (`chat.switch`, `nav`), the control's region and action from its role
+  and landmark (`sidebar.expand`, `main.toggle`), any other request (`ui.request`). An input none of these name is not
+  an operation. It ends once its requests are back, what it waits for has come (a send's receipt or echo, a switched
+  chat's items) and the page has painted after that. Its stages are millisecond offsets (`t.first_paint`,
+  `t.response`, `t.processing`, `t.echo`, `t.data`, `t.rendered`); a send's reply is its own operation, `chat.reply`,
+  from the hub's receipt to the first token painted, so feedback and execution stay apart.
+- **Frames**: the intervals between frames during an operation (an approximate frame rate and dropped frames), and
+  each long animation frame of 50 ms or more with its longest script's chunk, the chunk's file hash, its function
+  name and character position. Any script but the app's own chunks is `other`, with nothing more; a frame's
+  `invoker`, which names elements, never leaves.
+- **Typing**: keys in the composer (the element marked `data-composer-input`) are one operation a stretch,
+  `composer.input`, ending a second after the last key (or after 30 seconds or 500 keys, when the next key starts
+  another): `keys`, and `key_p50` and `key_max`, the median and longest time from a key to the next frame painted. No
+  key, key name or text is read into it. A Space typed in a text field is typing, not a press of a control.
+- **Build**: every span carries `build`, the hash in the file name of the page's entry script (`assets/main-<hash>.js`),
+  which changes with any of the app's code; a tab still on an older page says so. A development build has none.
+- **Trace context**: a same-origin request under `/api/v1/` made during a sampled operation carries `traceparent`
+  (W3C, version `00`) and `X-Client-Request-Id`, both naming the request's span; a header the caller set stays. The
+  page's own reports carry neither.
+- **Sampling**: the manager's reply says `trace_ratio`, the ratio of the Persona server's own trace sampler; each
+  operation and page view is sampled at it. The page asks with an empty `spans` as it starts, and samples nothing
+  before the answer.
+- **Error reports** get a `ui.op` breadcrumb per operation (`<name> <status>`) and, while one runs, the tags `op` and,
+  when sampled, `trace` (the trace id's first 16 characters).
+- **Never collected**: input or draft text, element text, labels, titles and class names, URL queries, fragments and
+  ids, names of conversations, Agents, machines and workspaces, extension ids, the variable part of a `data-testid`,
+  request and response bodies. No session replay or DOM capture.
+- **Sending**: every 10 seconds, at once when 30 are waiting, and with `keepalive` as the page is hidden; in memory
+  only, at most 300 waiting and 300 sent a minute, never retried.
+
+### Spans: what the manager takes and sends
+
+While the Persona server also sends traces and its sampler keeps any, the manager adds `telemetry_rum` to the hello's
+`features`, and the web app posts its own spans (page views, operations, requests, long frames) as `spans` in the same
+`POST /api/v1/telemetry/web` (`extwire.WebSpan`). The manager's side is `server/internal/telemetry/web.go`:
+
+- **Ratio**: every answer carries `trace_ratio`, the share of the traces it starts itself the server's sampler keeps
+  (`OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`: 1 for `always_on`, 0 for `always_off`, otherwise the argument,
+  0.1 by default). The page samples its operations at it, so its traces are kept as the server's own are.
+  `{"spans": []}` only asks for it.
+- **Taken**: only from the user's own full devices, at most 30 spans a request within the same 16 KB, and at most 600
+  a minute per device (the rest are dropped and the answer says `throttled`). A span that breaks a rule is dropped:
+  ids in lowercase hex that are not all zeros, a parent for a request and a long frame, a kind (`page`, `op`, `http`,
+  `long_frame`) and a name of that kind's shape, a status from its set, a start from 10 minutes before to a minute
+  after, at most 10 minutes long. An attribute stays only on the kinds of span that carry it and only when its value
+  fits (`server/internal/telemetry/testdata/allowlist.txt` lists each with its kind of value).
+- **Sent**: with the page's own trace, span and parent ids and its times, under `service.name` `persona-web` and the
+  server's version, each attribute as `persona.web.<name>` beside `persona.web.kind` and `persona.web.status`. A
+  request is a client span, a `failed` one an error. `persona.web.build` is the page's own build (its entry script's
+  8-character hash, value kind `hash`), so tabs still on an older page after a deploy can be told from the server's
+  version; a stretch of typing (`composer.input`) carries `persona.web.keys` and its latencies `persona.web.key_p50`
+  and `persona.web.key_max`.
+- **Source files**: a long frame names its longest script by the app's chunk, the chunk's hash and a character
+  position. The manager looks them up in the index of the web build it was released with
+  (`server/internal/telemetry/webindex`, written by `web/source-offsets.ts` when `PERSONA_WEB_OFFSETS` is set, as
+  `scripts/release/publish.sh` does) and sends `persona.web.source`: a `web/src/…` file, `node_modules/<package>`, or
+  `unknown` when the page runs another build or the manager has no index. The hash itself is never sent. The index is
+  built into the manager only: no browser is sent it, and that build's hidden source maps are dropped before
+  `web/dist` is written. `scripts/deploy/deploy.sh` builds the web client and the programs side by side, so when one
+  deploy builds both for the hub, it links the hub platform's `personad` and `persona-manager` again once the web
+  build has written its index (`relink_manager`); a web-only deploy leaves the manager's index as it was.
+
+### Sentry SDK
+
+While the hello's `features` has `telemetry_sdk` (the manager adds it while the operator has configured a
+Sentry-compatible backend, [protocol.md](../protocol/protocol.md) "Sentry SDK envelopes"), `lib/error-reports-start.ts`
+loads `lib/sentry/sentry-start.ts`, its own lazy chunk with the stock `@sentry/react` (about 58 kB gzip), and stops it
+when a hello no longer says it. The first screen and the early catalogs carry none of it.
+
+- **Sending**: every envelope goes through `api()` to `POST /api/v1/telemetry/envelope`, with the device's own
+  credentials; the server forwards it. The page has a placeholder DSN only: the backend's address and key stay on the
+  server. The SDK's `tunnel` is that same URL, so it never traces or breadcrumbs its own posts. A `429` and its
+  `Retry-After` back it off; `{"enabled": false}` stops it.
+- **Profiling permission**: while the hub itself has `PERSONA_SENTRY_DSN` in its environment, it sends the app shell
+  with `Document-Policy: js-profiling` (`server/internal/hub/web.go`), without which a Chromium page cannot start the
+  JS Self-Profiling API the SDK's profiling uses. Measured in headless Chromium on the mock data: the first contentful
+  paint's median moved from 244 to 256 ms over six alternating loads each, within the runs' spread (236–296 ms
+  without, 244–268 ms with).
+- **Release**: `persona-web@<hash>`, the hash in the file name of the page's entry script (as `build` above), and the
+  environment `production`, so a deploy's uploaded source maps match its frames (`app:///assets/<file>`): the deploy
+  uploads them to the backend only ([release.md](../operations/release.md) "Debug symbols"); no browser is sent one.
+- **Tracing**, at the server's own `trace_ratio` (0: errors only): the page load and each navigation, named by the
+  page's type (`lib/rum/names.ts` `pageType`); each request to the app's own API (`http.client`, named
+  `<METHOD> /api/v1/<pattern>`) with `traceparent`, so the server continues the same trace
+  ([server.md](../server/server.md) "Operations"); Web Vitals; interactions (INP), named by their kind only; long tasks
+  and long animation frames, with the script's path and function name but never its `invoker`; script and style
+  resources. Release health sessions too.
+- **Errors**: the page's own listeners (`lib/error-hook.ts`) catch them as before, and `lib/error-reports.ts` hands
+  them, the boundaries' errors and the operations' breadcrumbs to the SDK while it runs, so each is reported once, in
+  the backend's project the DSN names, and none goes to `/api/v1/error-reports`. A frozen page (`anr`) is still an
+  error report: the SDK has none. An error before the SDK has loaded is an error report, as before.
+- **What leaves** (`lib/sentry/scrub.ts`, in `beforeSend`, `beforeSendSpan` and `beforeBreadcrumb`): no user, IP, user
+  agent, cookies, headers, bodies or queries (`dataCollection` all off); every URL as its route template (an API path as
+  its pattern, a page by its type, another origin `other`), never a host; a click or a key press only by its control's
+  listed `data-testid` operation or its region, never a selector, label or text; no console breadcrumbs; messages,
+  exception values and component stacks scrubbed like the error reports; stack frames only by the app's own file path.
+- **Profiling** (`browserProfilingIntegration`, `profileLifecycle: "trace"`): where the hub's `Document-Policy` allows
+  the JS Self-Profiling API (Chromium; elsewhere it stays off by itself), the SDK samples the page's JavaScript every
+  10 ms while a sampled trace runs (a page load, a navigation, an interaction) and sends it as profile chunks. The
+  transport rewrites each frame's file to the app's own script path (`app:///assets/<file>`, resolved with the
+  deploy's uploaded source maps) or `other`, and keeps the build's debug images only for the app's own scripts
+  (`scrub.ts` `scrubProfile`); the profiler records functions and positions, never arguments or values.
+- **Replay on error** (`lib/sentry/sentry-replay.ts`, its own lazy chunk of about 41 kB gzip, added once the SDK runs):
+  the recorder keeps only the last minute of the page in memory and sends it when an error is reported, then goes on
+  until the page reloads or for at most five minutes; never a whole session. Every text and input is masked, every
+  image, video, audio and SVG blocked, and the attributes that can carry a name, a label, a link or an id (`title`,
+  `aria-label`, `alt`, `href`, `src`, `id`, `data-testid`, …) are masked too; no request or response detail is kept.
+  Only the app's own page is recorded. The recorder resolves links, sources and styles to absolute URLs before any mask
+  and hands its snapshots to the SDK without a hook, so it records uncompressed and the transport scrubs each recording
+  before it leaves (`scrub.ts` `scrubEnvelope`: every URL in an attribute, a style or a text as its template, no
+  host, the page's address as its type, no console breadcrumbs, no clicked element's text); a recording it cannot read
+  is not sent. The transport gzips any envelope over 16 KB (`Content-Encoding: gzip`).
+- **Our own spans** (above) keep what the SDK has no word for: the named operations (`chat.send`, `composer.input`, …)
+  and long frames resolved to source files. While the SDK runs, `lib/rum/` sends no page views and no request spans and
+  adds no `traceparent`: the SDK does. `lib/web-telemetry.ts` still measures the page load, including the part before the
+  SDK starts.
 
 ## On computers
 

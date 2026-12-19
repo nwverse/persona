@@ -19657,7 +19657,7 @@ def sessions_reads(reset):
 
 
 def summary_row(s):
-    """A summary=1 row as the hub's runtimeSummary (server/internal/hub/sessions_list.go) writes it: no background,
+    """A summary=1 row as sessionlist.RuntimeSummary (server/internal/sessionlist/runtime_summary.go) writes it: no background,
     subagents or workflows arrays; counts and the newest running run's progress, without its agents and phases."""
     runs = [w for w in s.get("workflows") or [] if w.get("running")]
     bg = s.get("background") or []
@@ -27475,8 +27475,9 @@ def model_defaults_launchers(h, p, q):
         if purpose.get("runtimes"):
             default["runtime"] = b.get("runtime") or "cli"
     out = {"launchers": machine_launchers(p.split("/")[4]), "default": default}
-    if pid == "agent.new":
+    if pid in ("agent.new", "assistant"):  # the main chat's menu says why too (hub mainChatUnavailable)
         out = with_own_service_unavailable(out, p.split("/")[4], h.headers.get("Accept-Language"))
+    if pid == "agent.new":
         # "New agent"'s presets (#2225): the tiers of the profile in use whose launcher this machine starts
         out["tiers"] = [{"name": name, **tier} for name, tier in sorted(MOCK_PRESETS.items())]
         out["tiers_profile"] = {"id": "performance", "name": "Performance"}

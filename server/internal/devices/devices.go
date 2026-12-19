@@ -222,6 +222,9 @@ type Devices struct {
 	// attention: the assistant's latest "Needs you" summary for Persona Link (attention.go); nil before the first.
 	attention atomic.Pointer[link.Attention]
 
+	// nodeSpans: the traces handed to each computer lately and the spans taken from their nodes (node_spans.go).
+	nodeSpans nodeSpanRelay
+
 	cfgChanged chan struct{} // closed when the hub's handover changes (meshWait)
 
 	// keep: the sessions each machine's node lists however quiet (the assistant's profile, SetKeep); nil before it
@@ -258,9 +261,12 @@ type Devices struct {
 	usageBal    usageBalances   // the launchers' prepaid balances that add accounts to it (usagebalance.go, #11825)
 
 	// reqPrefix and reqSeq make the nodes' requests' keys for the hub (devices.request), unique across managers.
-	reqPrefix    string
-	reqSeq       atomic.Uint64
-	backfillGate readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
+	reqPrefix     string
+	reqSeq        atomic.Uint64
+	backfillGate  readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
+	jitterFn      func(max time.Duration) time.Duration
+	resyncGate    resyncGate // bounds concurrent fleet resync handshakes / rehooks (resync_throttle.go)
+	stateLoadGate resyncGate // independent leaf gate for state.load DB reads (resync_throttle.go)
 }
 
 // New makes the manager's devices; Run connects them once the hub handed over its config.
@@ -312,6 +318,7 @@ func (d *Devices) Run(ctx context.Context) error {
 	go d.reportLoop(mctx)
 	go d.probeServices(mctx)
 	go d.measureLoop(mctx)
+	go d.nodeSpansLoop(mctx)
 	go d.metricsLoop(mctx)
 	if st := d.metricsStore(); st != nil {
 		d.workers.Add(1) // waited for below: what came before the machines stopped is stored
@@ -785,6 +792,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	if strings.HasPrefix(p.Method, "net.") {
 		return nil, errReservedNetMethod
 	}
+	if p.Method == proto.MethodTelemetrySpans {
+		return nil, errReservedTelemetrySpans
+	}
 	m := d.machineByID(p.MachineID)
 	if m == nil {
 		return nil, &rpc.Error{Code: devicewire.CodeNoDevice, Message: fmt.Sprintf("no machine %q", p.MachineID)}
@@ -800,6 +810,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(p.TimeoutMS)*time.Millisecond)
 		defer cancel()
 	}
+	// The trace the hub's call carried goes on to the node, where a send's span starts under it (rpc.CallerTrace).
+	ctx = rpc.WithTrace(ctx, rpc.CallerTrace(ctx))
+	d.handedTrace(m.cfg.ID, rpc.CallerTrace(ctx)) // its node may relay spans of that trace (node_spans.go)
 	params := p.Params
 	if len(params) == 0 {
 		params = json.RawMessage(`{}`)

@@ -92,6 +92,49 @@ func TestScrubText(t *testing.T) {
 	}
 }
 
+// A one-time code named before it never leaves: a setup, pairing, join or invite code.
+func TestScrubOneTimeCodes(t *testing.T) {
+	sc := NewScrubber()
+	for in, want := range map[string]string{
+		"admin: setup code AB12-CD34 (10 minutes)": "admin: setup code <redacted> (10 minutes)",
+		"pairing code: 7QX4-9KMP sent":             "pairing code: <redacted> sent",
+		"a new setup code was printed":             "a new setup code was printed",
+	} {
+		if got := sc.Text(in); got != want {
+			t.Errorf("Text(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A host written without a scheme goes where it can only be a host: before a port, after an HTTP method and in a
+// resolver's error. A source file's position, a module path and a dotted name are no host.
+func TestScrubBareHosts(t *testing.T) {
+	sc := NewScrubber()
+	for in, want := range map[string]string{
+		"plugin gw: GET gw.example.org:443/api/v1/code?user=7 failed after 30s: Bad Gateway": "plugin gw: GET <host>:443/api/v1/code failed after 30s: Bad Gateway",
+		"dial tcp api.example.com:443: i/o timeout":                                          "dial tcp <host>:443: i/o timeout",
+		"proxy files.example.net:8080 refused":                                               "proxy <host>:8080 refused",
+		"GET files.example.net/a/b#top -> 404":                                               "GET <host>/a/b -> 404",
+		"POST api.example.com failed":                                                        "POST <host> failed",
+		"dial tcp: lookup api.example.com: no such host":                                     "dial tcp: lookup <host>: no such host",
+		"mail me@example.com:22 bounced":                                                     "mail <email>:22 bounced",
+		"https://a.example.com:8443/x?y=1":                                                   "https://<host>/x",
+		// no host
+		"main.go:42: boom":                                     "main.go:42: boom",
+		"server/internal/hub/hub.go:123 +0x1f":                 "server/internal/hub/hub.go:123 +0x1f",
+		"at app.js:10:5 and View.swift:12":                     "at app.js:10:5 and View.swift:12",
+		"github.com/nwverse/persona/server/internal/x.(*T).Do": "github.com/nwverse/persona/server/internal/x.(*T).Do",
+		"rpc call method=launchers.models result=deadline":     "rpc call method=launchers.models result=deadline",
+		"json.Unmarshal: unexpected end at 12:30:45":           "json.Unmarshal: unexpected end at 12:30:45",
+		"[a1b2c3d4] GET /api/v1/channels -> 502 (10ms)":        "[a1b2c3d4] GET /api/v1/channels -> 502 (10ms)",
+		"localhost:5180 is up":                                 "localhost:5180 is up",
+	} {
+		if got := sc.Text(in); got != want {
+			t.Errorf("Text(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestScrubMessageEscapedQuotes(t *testing.T) {
 	s := NewScrubber()
 	cases := []struct {
@@ -282,6 +325,40 @@ func TestNormalize(t *testing.T) {
 	}
 }
 
+// Two times of one problem share a fingerprint though their request ids, durations or call routes differ; two
+// problems do not.
+func TestFingerprintFoldsIDsDurationsAndRoutes(t *testing.T) {
+	fp := func(m string) string { return Fingerprint(&wire.ErrorReport{Source: "hub", Kind: "log", Message: m}) }
+	for _, same := range [][2]string{
+		{"[17387d82] GET /api/v1/messaging/x/conversations -> 502 (12ms)", "[c1337358] GET /api/v1/messaging/x/conversations -> 502 (1ms)"},
+		{"rpc call method=launchers.models result=deadline took=3s via=local", "rpc call method=launchers.models result=deadline took=3.001s via=ssh"},
+		{"kb: archive lane: 1m32s, 4 model call(s), 2 failed", "kb: archive lane: 23s, 1 model call(s), 1 failed"},
+		{"upstream slow: 1h2m3.5s", "upstream slow: 450ms"},
+		// the call log's unlogged count and, on a slow call, its connection's figures in whatever unit
+		{"rpc call method=git.review result=error took=8ms via=ssh code=not_git", "rpc call method=git.review result=error took=9ms via=ssh code=not_git repeats_not_logged=4"},
+		{"rpc call method=session.items result=offline took=0s via=ssh", "rpc call method=session.items result=offline took=0s via=ssh offline_not_logged=2"},
+		{"rpc call method=launchers.models result=deadline took=3.001s via=ssh lanes=on queued=0/0/0 bytes=0B/0B/0B maxwait=0s/0s/0s sent=12/0/3 window=90KiB inflight=0B rtt=41ms queued=0s",
+			"rpc call method=launchers.models result=deadline took=3.002s via=local lanes=on queued=1/0/0 bytes=8192B/0B/0B maxwait=2ms/0s/0s sent=7/1/0 window=8192B inflight=512B rtt=1ms queued=3ms resume=on kept=1KiB resent=2"},
+		{"rpc call method=launchers.models result=deadline took=3.001s via=ssh lanes=off err=\"<redacted>\"", "rpc call method=launchers.models result=deadline took=3.001s via=ssh err=\"<redacted>\""},
+	} {
+		if fp(same[0]) != fp(same[1]) {
+			t.Errorf("one problem, two fingerprints:\n%q\n%q", same[0], same[1])
+		}
+	}
+	for _, apart := range [][2]string{
+		{"[17387d82] GET /api/v1/channels -> 502 (12ms)", "[17387d82] GET /api/v1/todos -> 502 (12ms)"},
+		{"rpc call method=launchers.models result=deadline took=3s via=local", "rpc call method=launchers.models result=error took=3s via=local"},
+		// what stays: the method, the code, whether the call went out, and the error after the connection's figures
+		{"rpc call method=git.review result=error took=8ms code=not_git repeats_not_logged=4", "rpc call method=git.review result=error took=8ms code=not_found repeats_not_logged=4"},
+		{"rpc call method=session.send result=error took=5s sent=false code=agy_pool_full", "rpc call method=session.send result=error took=5s sent=true code=agy_pool_full"},
+		{"rpc call method=session.send result=deadline took=5s lanes=on rtt=41ms err=\"a\"", "rpc call method=session.send result=deadline took=5s lanes=on rtt=41ms err=\"b\""},
+	} {
+		if fp(apart[0]) == fp(apart[1]) {
+			t.Errorf("two problems, one fingerprint:\n%q\n%q", apart[0], apart[1])
+		}
+	}
+}
+
 func TestFingerprintAndGate(t *testing.T) {
 	a := wire.ErrorReport{Source: "hub", Kind: "log", Message: "2026/11/06 09:00:00 dial timeout after 31s (conn 7)"}
 	b := wire.ErrorReport{Source: "hub", Kind: "log", Message: "2026/11/06 09:05:00 dial timeout after 2s (conn 12)"}
@@ -460,6 +537,107 @@ func TestIsErrorLineClientDisconnects(t *testing.T) {
 				t.Errorf("IsErrorLine(%q) = %t, want %t", tc.line, got, tc.want)
 			}
 		})
+	}
+}
+
+// A line that states its level is judged by it; one without a level by its words, where a count of zero is no
+// failure but any other count is. The lines are as Persona's programs write them.
+func TestIsErrorLineLevelsAndCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line string
+		want bool
+	}{
+		// a count of zero (the knowledge base's lane summary as it was written, with a component name first)
+		{"zero failed", "assistant: 2026/12/18 19:15:10 kb: archive lane: 1m32s, 4 model call(s), 0 failed, 0 put off", false},
+		{"zero failed field", "2026/12/18 19:15:10 sync: done items=4 failed=0", false},
+		{"zero errors", "2026/12/18 19:15:10 import: 12 rows, 0 errors", false},
+		{"a count above zero", "assistant: 2026/12/18 19:15:10 kb: archive lane: 1m32s, 4 model call(s), 2 failed, 0 put off", true},
+		{"ten is no zero", "2026/12/18 19:15:10 import: 12 rows, 10 failed", true},
+		{"zero and another count", "2026/12/18 19:15:10 sync: 0 failed, then 3 failed retries", true},
+		{"a count field above zero", "2026/12/18 19:15:10 sync: done items=4 failed=10", true},
+		// real failures that carry a count (meetingbot/card.go, reports.go)
+		{"retry failed", "2026/12/18 19:15:10 meetingbot: final minutes card retry 2 failed recording=r1 version=3: context deadline exceeded", true},
+		{"failed sends", "2026/12/18 19:15:10 bots: report: giving up task t1 after 4 failed sends", true},
+		// a stated level
+		{"info", "assistant: 2026/12/18 19:15:10 INFO kb: archive lane: 1m32s, 4 model call(s), 2 failed, 0 put off", false},
+		{"info after a slot", "[slot a] 2026/12/18 19:26:00 INFO tls: 51 failed handshakes since 19:21:00 (scanners, or a client with an old pin)", false},
+		{"info recovery", "assistant: 2026/12/18 19:15:10 INFO kb: search index: updating again after 3 failed run(s)", false},
+		{"slog warning", "2026/12/18 19:15:10 WARN prfacts: github actions workflow lookup failed; keeping cancelled check runs as failures", false},
+		{"warning word", "2026/12/18 19:15:10 WARNING: session list publish blocked for x: hub cache may lag", false},
+		{"slog error", "2026/12/18 19:15:10 ERROR could not revoke closed task grants", true},
+		{"error after a component", "devices: 2026/12/18 19:15:10 ERROR [<machine>] link lost", true},
+		{"logfmt error", `time=2026-12-18T19:15:10Z level=error msg="sync stopped"`, true},
+		{"logfmt info", `time=2026-12-18T19:15:10Z level=info msg="sync failed once, retried"`, false},
+		{"no level word", "2026/12/18 19:15:10 INFORMATION failed to load", true},
+		// an extension program's own level word, and the hub's totals at INFO
+		{"extension warning", "assistant: 2026/12/19 01:56:04 plugin chat-bridge: warn session refresh failed account=primary kind=unauthorized", false},
+		{"extension info", "assistant: 2026/12/19 01:56:04 plugin some-ext: info fetch failed once, retried", false},
+		{"extension error", "assistant: 2026/12/19 01:56:04 plugin some-ext: error session refresh failed", true},
+		{"host note on an extension", "assistant: 2026/12/19 01:56:04 plugin some-ext: exited with status 1, failed to start", true},
+		{"traffic totals", "[slot a] 2026/12/19 03:52:33 INFO traffic minute=2026-12-19T03:52:00Z platform=ios event=websocket_close action=error status=0 count=1", false},
+		{"bus totals", "[slot a] 2026/12/19 03:52:33 INFO bus traffic minute=2026-12-19T03:52:00Z manager=\"m\" direction=in method=\"x:error\" count=1", false},
+		// the hub slot's requests, by their status
+		{"slot 4xx", `[slot b] 2026/12/18 19:13:36 [bc110a64] GET /api/v1/sample -> 404 (4ms) client="web/1" error="not found"`, false},
+		{"slot 5xx", `[slot b] 2026/12/18 19:13:36 [bc110a64] POST /api/v1/sample -> 503 (4ms) code=assistant_offline`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsErrorLine(tc.line); got != tc.want {
+				t.Errorf("IsErrorLine(%q) = %t, want %t", tc.line, got, tc.want)
+			}
+		})
+	}
+}
+
+// A stated level is only a line's own level field, and a zero count only the integer 0 on its own: text that merely
+// contains "level=info" or a fraction of failures does not hide a real error line.
+func TestIsErrorLineFieldsAreExact(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line string
+		want bool
+	}{
+		{"level in a quoted reason", `2026/12/18 19:15:10 websocket read failed: received close frame: status = StatusInternalError and reason = "x level=info"`, true},
+		{"level in another field", `2026/12/18 19:15:10 sync stopped: reason="retry level=info" failed`, true},
+		{"level not the first field", `msg="sync failed" level=info`, true},
+		{"level first", `level=info msg="sync failed once, retried"`, false},
+		{"level after the time", `time=2026-12-18T19:15:10Z level=warn msg="sync failed once"`, false},
+		{"error=0", "2026/12/18 19:15:10 sync: done items=4 error=0", false},
+		{"failure=0", "2026/12/18 19:15:10 sync: done items=4 failure=0", false},
+		{"errors=0 and failures=0", "2026/12/18 19:15:10 sync: done items=4 errors=0, failures=0", false},
+		{"failed=0.5", "2026/12/18 19:15:10 sync: failed=0.5 of the batches", true},
+		{"failed=0.05", "2026/12/18 19:15:10 sync: failed=0.05 of the batches", true},
+		{"failed=0.0", "2026/12/18 19:15:10 sync: failed=0.0", true},
+		{"error=0x1f", "2026/12/18 19:15:10 driver: error=0x1f", true},
+		{"one point zero failed", "2026/12/18 19:15:10 import: 12 rows, 1.0 failed", true},
+		{"zero fields side by side", "2026/12/18 19:15:10 sync: failed=0 error=0", false},
+		{"zero fields with a comma", "2026/12/18 19:15:10 sync: done error=0,failure=0", false},
+		{"three zero fields", "2026/12/18 19:15:10 sync: failed=0 error=0 failure=0", false},
+		{"zero counts side by side", "2026/12/18 19:15:10 sync: 0 failed, 0 errors", false},
+		{"a zero field then a real one", "2026/12/18 19:15:10 sync: failed=0 error=3", true},
+		{"a zero field then a failure", "2026/12/18 19:15:10 sync: error=0 failure in step 2", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsErrorLine(tc.line); got != tc.want {
+				t.Errorf("IsErrorLine(%q) = %t, want %t", tc.line, got, tc.want)
+			}
+		})
+	}
+}
+
+// A report's message loses its logger's time stamp and a bracketed process tag before it, and keeps a component name.
+func TestLineMessageWithoutPrefixAndTime(t *testing.T) {
+	for line, want := range map[string]string{
+		"2026/12/18 19:15:10 hub: x failed":                                 "hub: x failed",
+		"2026/12/18 19:15:10.123456 hub: x failed":                          "hub: x failed",
+		"[slot a] 2026/12/18 19:26:00 relay failed":                         "relay failed",
+		"assistant: 2026/12/18 19:15:10 kb: lane failed":                    "assistant: kb: lane failed",
+		"devices: 2026/12/18 19:18:43 [m] 2026/12/18 19:18:43 node: failed": "devices: [m] 2026/12/18 19:18:43 node: failed",
+		"node: failed at 2026/12/18 19:18:43 ":                              "node: failed at 2026/12/18 19:18:43",
+	} {
+		if got := (Build{Source: wire.ErrorSourceHub}).Line(line).Message; got != want {
+			t.Errorf("Line(%q).Message = %q, want %q", line, got, want)
+		}
 	}
 }
 
@@ -682,9 +860,11 @@ func TestObserveLines(t *testing.T) {
 	fmt.Fprint(tee, "2026/12/18 10:00:00 hub: one\n2026/12/18 10:00:00 hub: two failed\n2026/12/18 10:00:00 hub: th")
 	fmt.Fprint(tee, "ree\n")
 	fmt.Fprintf(tee, "2026/12/18 10:00:00 %s handler GET /x: boom\ngoroutine 1 [running]:\n", Reported)
+	fmt.Fprint(tee, "[slot a] 2026/12/18 10:00:00 traffic minute=2026-12-18T10:00:00Z count=1\n")
 	ObserveLines(nil)
 	fmt.Fprint(tee, "2026/12/18 10:00:00 hub: four\n")
-	want := []string{"hub: one", "hub: two failed", "hub: three", Reported + " handler GET /x: boom"}
+	want := []string{"hub: one", "hub: two failed", "hub: three", Reported + " handler GET /x: boom",
+		"traffic minute=2026-12-18T10:00:00Z count=1"}
 	if !slices.Equal(got, want) {
 		t.Errorf("observed %q, want %q", got, want)
 	}

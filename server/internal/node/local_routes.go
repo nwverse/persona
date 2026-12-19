@@ -11,7 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -271,6 +271,10 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = assistantwire.MCPLocalToolsReply{MCPToolsReply: assistantwire.MCPToolsReply{Tools: []proto.Tool{}}, HideWorkSearch: true}
 				break
 			}
+			if req.MCPScope == nodeclient.MCPScopeAgyAgent && !n.authorizeAgyAgentMCP(c, peerLine, req, isDesktop) {
+				resp = assistantwire.MCPLocalToolsReply{MCPToolsReply: assistantwire.MCPToolsReply{Tools: []proto.Tool{}}, HideWorkSearch: true}
+				break
+			}
 			if isDesktop {
 				if deskConn == nil {
 					resp = assistantwire.MCPLocalToolsReply{MCPToolsReply: assistantwire.MCPToolsReply{Tools: []proto.Tool{}}, HideWorkSearch: true}
@@ -395,10 +399,17 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 			var res proto.ToolResult
 			var desktopAuth desktopCallAuth
+			var peerLine []int
 			if pid, err := peerPID(c); err == nil {
-				desktopAuth = n.authorizeDesktopCaller(ctx, lineage(pid, parentPID), req, req.SessionID, "mcp")
+				peerLine = lineage(pid, parentPID)
+				desktopAuth = n.authorizeDesktopCaller(ctx, peerLine, req, req.SessionID, "mcp")
 			}
-			if desktopAuth.isDesktop {
+			if req.MCPScope == nodeclient.MCPScopeAgyAgent {
+				if !n.authorizeAgyAgentMCP(c, peerLine, req, desktopAuth.isDesktop) {
+					resp = proto.TextResult("Persona Agent tools are only available in Persona-started Antigravity CLI sessions.", true)
+					break
+				}
+			} else if desktopAuth.isDesktop {
 				if desktopAuth.sessionID == "" {
 					resp = proto.TextResult(desktopAuth.refusalMsg, true)
 					break
@@ -538,7 +549,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				res = proto.TextResult("Persona hub error: "+err.Error(), true)
 			}
 			if res.IsError && res.ErrorKind == toolschema.Outdated {
-				mcpcatalog.EvictSession(&n.toolVisibility, mcpSID)
+				localext.EvictSession(&n.toolVisibility, mcpSID)
 			}
 			n.toolViews.stripResult(viewSession, req.Name, &res)
 			resp = res

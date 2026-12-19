@@ -736,7 +736,7 @@ Threat model and limits:
 With over ten Agents running, most mid-task questions concern internal choices the user can't answer (technical approach, default definitions, reruns, branch choice). Agent questions therefore reach the assistant first: answer what it can, send only red-line and goal decisions to the user. `agents.delegate` in the manager's `manager.json` (**off by default**, enable with `enabled: true`; examples in `docs/operations/config.md`).
 
 - **Eligible questions**: `kind: question`, including hook AskUserQuestion, Codex questions, and triage "Your decision" cards (`persona_triage`, also `waitInteraction` → `announce`). Permissions, plan approvals, terminal dialogs, forms, assistant `ask_user`, and questions within assistant chats go directly to users; triage cards requiring authorization links or risky actions such as push / deployment aren't answered either. Don't wait if assistant disconnected.
-- **Answer only questions that need the user, once per question**: Agent requests (AskUserQuestion, Codex) already await input; triage cards come from the manager's rules about a stop. Delegate only if a question contains `?` / `？` or at least two Agent-authored options (not manager defaults like "Okay, do as you said" / "Leave it for now") (`asksForInput`). Declarative stops ("Waiting for the build to finish") get only fallback choices. Remember delegated questions per session (compare after removing spaces / punctuation, or bigram similarity ≥ 0.8; `delegated` in `session_work_events`, reloaded on restart): the same Agent repeating within 24 hours goes to the user, recording `delegate_repeat`.
+- **Answer only questions that need the user, once per question**: Agent requests (AskUserQuestion, Codex) already await input; triage cards come from the manager's rules about a stop. Delegate only if a question contains `?` / `？` or at least two Agent-authored options (not manager defaults like "Okay, do as you said" / "Leave it for now") (`asksForInput`). Declarative stops ("Waiting for the build to finish") get only fallback choices. Remember delegated questions per session (compare after removing spaces / punctuation, or bigram similarity ≥ 0.8; `delegated` in `session_work_events`, reloaded on restart): the same Agent repeating within 24 hours goes to the user, recording `delegate_repeat`. A supervised task's statement-only triage card goes to its supervisor on the task ladder instead (`ladderRoutable`, #34975) and writes the same record; the same statement from the same session again within 24 hours goes to the user as an escalation (`ringAsks`, persisted in `assistant.escalated_asks.v1`), recording `ask_repeat_to_owner`, so neither the needs-you watch nor a restart hands it back to the supervisor.
 - **Flow** (`assistant/fleet_delegate.go`; queue in manager since 2026-11-05, #3246): manager `announce` first reports the card to hub with `delegating: true` (visible / answerable in the App, no push or bot card), then evaluates in the background for up to `timeout_seconds` (default 3 minutes). Assistant answer → same `interaction_answer` path (`answerQuestion` → `resolve`, `answered_by: "assistant"` + `reason`), with reason / answers in history and `interaction_resolved`. User handoff, failure, or timeout → remove `delegating`, attach `delegate` context, and use the normal push / bot / channel / quiet-task path; hub appends "Assistant suggests: X" to push body (`hub/push_payload.go`). If the user answers during evaluation, first answer wins and the assistant result is discarded.
 - **Decision** (`assistant/delegate.go`, prompt `prompts/agents/delegate.md`, separate model-config category "Question delegation", `agent.delegate`: before selection uses the information-filtering provider and Opus 5.5; change on that Settings › Model Configuration page, `docs/assistant/model-config.md`): one model call reads user messages / final Agent text from the latest three turns, its to-do (title, notes, decisions), cwd project, question, and choices. Prompt rules: answer internal choices with a short reason; send irreversible actions (deploy, release, merge, delete data, force-push, external messages), socially visible actions (MR comments, reviewers, approvals / tickets, contacting people, creating groups, touching others' MRs), and goal changes to the user, supplying "what this is, why ask now, recommended answer, cost of not choosing, why you must decide". Default deadline 24 hours, or earlier card expiry. Two hard checks follow: every question answered using listed choices (same `interaction_answer`, no free text; the model sometimes copies an option's whole `label：description` line from the input, which counts as that label, while its own words after a label or text that reads as two options go to the user, #3929); selected labels / descriptions containing `riskyWords` (push, deploy, merge, send messages…) are handed to the user as recommendations, except short "don't do it" choices such as "Don't merge yet" / "Don't send". User `rules` can broaden internal choices but never red lines.
 - **Why one model call, not a persistent Claude chat**: handle questions from over ten Agents concurrently within 3 minutes; headless chat startup alone takes a minute or two and its tools create permission cards. Single-call input / output is easier to test and inspect in goldens. Insufficient context goes to the user (uncertainty handoff is a prompt rule).
@@ -1453,15 +1453,27 @@ bounded recent session list. Explicitly resuming a dormant session with a new me
 compaction check.
 
 For every Assistant conversation (the main conversation and direction leads since #18825, any other since #24940;
-task Agents keep their own thresholds), the proactive sweep can also send a silent
-`/compact` at `assistant.main_compact_window` (400,000 tokens by default), after one minute of continuous observed
-safe idle and within three minutes of the last session activity (#18825). This usually runs one to two minutes
-after a turn settles, when the provider's prompt cache may still be warm. If a new message arrives while a safe-idle
-Assistant conversation is already at or above `assistant.main_compact_window` (for example during back-to-back turns
-shorter than the one-minute grace), pre-input compaction also sends that silent `/compact` before delivering the
-message. Both switches in the assistant row above apply. A window of `0` turns off this early trigger. The table's
-idle thresholds still govern the regular sweep and pre-input backstop. All automatic attempts share the same safety
-checks and two concurrent slots per node.
+task Agents keep their own thresholds), the node also sends a silent `/compact` at `assistant.main_compact_window`
+(400,000 tokens by default) as soon as a turn ends at or above it: in the pause after the reply, while the provider's
+prompt cache is still warm, rather than in front of the next message (#35565). The trigger is the session list that
+shows the turn settled and the conversation safe to compact. A message already on its way goes first, and the end of
+its own turn tries again. The periodic sweep retries a compaction that could not start then (no free slot, a paused
+account) while the last session activity is at most three minutes old. Before #35565 the sweep waited for one minute
+of continuous safe idle, and a message arriving sooner compacted the conversation first: on one production hub 23 of
+25 of these compactions ran in front of a message, which waited 24 to 75 seconds for the checkpoint.
+
+A message waits for this compaction only when the context is close to the model's hard limit: at least
+`proto.ContextNearlyFullShare` (85%) of the window agy reports with its usage, else the launcher's, the model
+catalog's or the known model's. That is the share at which `compact_if_full` and `agent_send` already compact an
+Agent ahead of a message, since the next turn would make the runtime compact mid-turn or run out as it reads. Then
+pre-input compaction sends the silent `/compact` before delivering the message, or waits for the checkpoint of the one
+already running. Below that the message is written at once, even over the soft window. If a turn-end compaction is
+still running, Antigravity queues the message behind the compaction prompt and runs it as a turn of its own once the
+prompt ends, or steers it in once the prompt goes on working past its checkpoint (see the runtime protocol in
+`docs/integrations/runtimes.md`). The node sends no steer while a compaction runs. A conversation whose window is
+unknown is never close, so it compacts at its turns' ends only. Both switches in the assistant row above apply. A
+window of `0` turns off this early trigger. The table's idle thresholds still govern the regular sweep and the
+pre-input backstop, unchanged. All automatic attempts share the same safety checks and two concurrent slots per node.
 
 The manager sends `agy_idle_compaction` in `node.configure` on connect and when policy changes. The `enabled` switch
 applies to both groups. `idle_minutes` and `context_tokens` carry the task agent thresholds. The optional
@@ -1470,9 +1482,25 @@ applies to both groups. `idle_minutes` and `context_tokens` carry the task agent
 the receiving node. An older manager's policy without these two fields uses the regular idle thresholds. An older
 node reads the policy fields it supports.
 
-After a failed attempt the node waits 5 minutes before retrying. The delay doubles after each consecutive failure,
+After an ordinary transient failure the node waits 5 minutes before retrying. The delay doubles after each consecutive failure,
 up to 4 hours. Sessions the runtime reports as permanently unreadable wait for new activity or for context to fall
 below the threshold. Those events also clear the failure count and cooldown.
+
+When Antigravity refuses an automatic compact for lack of quota, the node pauses automatic compaction for that
+launcher or profile across conversations (#19409). The same limit covers idle sweeps, turn-end and pre-input
+compaction and the manager's post-turn requests for the main conversation and direction leads. A deferred post-turn request
+returns `busy` so queued messages can go through. Explicit commands keep their normal behavior.
+
+The first pause lasts 15 minutes. A single eligible conversation then probes for recovery, even
+if Antigravity estimated a much later reset. The user may already have replenished the account. Each unsuccessful
+probe doubles the pause up to two hours. A checkpoint lets input through, but only a successful final result
+reopens automatic compaction.
+
+The successful probe counts toward two starts per rolling hour, at least ten minutes apart. After an hour without a
+start, normal scheduling resumes. These limits apply alongside the idle-age and concurrency checks above. The
+manager saves cooldowns, probe leases and recent starts in Postgres independently of session updates. With a
+participating manager, the node waits for confirmation of the reservation before sending a probe. If the node
+crashes, another node can retry that account after the 15-minute lease expires.
 
 ### Post-turn idle automatic compaction for the main conversation and direction leads (#14686, leader coverage)
 
@@ -1519,9 +1547,10 @@ transcript/usage updates arrive shortly after turn end while the conversation st
   queue without recording failure or backoff, and drain as soon as `SessionsChanged` reports compaction completion;
   compaction errors fail open so supervision delivery is never blocked.
 - **Antigravity runtime path**: `node/assistant_runtime_compact.go` sends bare `/compact` with the runtime's dedicated
-  assistant environment (`caps.assistant_environment`). The manager's trigger is an ordinary `assistant.compact`, so the
-  node publishes the runtime's own status while it runs: only node-initiated silent compactions (the Antigravity idle
-  sweep below) keep the pre-compaction `idle`/`done` status while `compaction.state == "running"` (#16628). For
+  assistant environment (`caps.assistant_environment`). Ordinary manager requests publish the runtime's own status.
+  A quota recovery probe uses the same silent protocol as the node's idle sweep. It keeps the pre-compaction
+  `idle`/`done` status while `compaction.state == "running"` (#16628). A checkpoint lets owner input through, but only
+  the final result can close or extend the account cooldown. For
   Antigravity sessions the node's idle sweep and early `main_compact_window` trigger usually act first; the manager's
   check covers runtimes without one and fallbacks when `context_tokens` is unreported. Both paths share the node's
   `compacting` refusal, so they never run at once. `integrations/antigravity/lib/runtime.js` treats `CHECKPOINT` as

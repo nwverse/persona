@@ -2,15 +2,21 @@ package nodeclient
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -31,62 +37,236 @@ type deadLetterEvent struct {
 	At         time.Time `json:"at"`
 	ReportID   string    `json:"report_id,omitempty"`
 	TodoID     string    `json:"todo_id,omitempty"`
+	WorkerKey  string    `json:"worker_key,omitempty"`
 	ReportKind string    `json:"report_kind,omitempty"`
 	Class      string    `json:"rejection_class"`
 	Reason     string    `json:"reason,omitempty"`
+	PushLevel  string    `json:"push_level,omitempty"`
 	Notify     string    `json:"notify"`
 }
 
 // deadLetterAlert is the owner-visible signal for one new dead-letter move.
+// Title/Body are pre-rendered in the terminal language as a fallback for older
+// hubs; Template lets a current hub render in each recipient's / account's language.
 type deadLetterAlert struct {
-	Title    string
-	Body     string
-	Pane     string
-	ReportID string
-	Class    string
+	Title     string
+	Body      string
+	Pane      string
+	ReportID  string
+	Class     string
+	PushLevel string
+	Error     bool
+	Silent    bool
+	Template  *nodeproto.DeadLetterNotify
 }
 
-// deadLetterAlertFunc delivers one alert. Tests replace it; production dials
-// the local node's notify endpoint through the same transport as `personad
-// notify`. Best effort: a failed alert is recorded in the diagnostic ledger but
-// never changes the report result.
+// buildDeadLetterAlert renders the owner-facing fallback notification through
+// the shared i18n catalog (en / zh-Hans / ja) and attaches the structured
+// Template so the hub can render it in the recipient's / account's language.
+// Placeholders are IDs only; report text and rejection reasons never enter the
+// notification.
+func buildDeadLetterAlert(r Request, m deadLetterReportMeta, class, reportID string) deadLetterAlert {
+	lang := i18n.Terminal()
+	title, body := i18n.DeadLetterAlertText(lang, class, m.TodoID, reportID)
+	return deadLetterAlert{
+		Title:     title,
+		Body:      body,
+		Pane:      r.Pane,
+		ReportID:  reportID,
+		Class:     class,
+		PushLevel: assistantwire.LevelP1,
+		Error:     true,
+		Template: &nodeproto.DeadLetterNotify{
+			Class:    class,
+			TodoID:   nodeproto.DeadLetterTodoID(m.TodoID),
+			ReportID: nodeproto.DeadLetterReportID(reportID),
+		},
+	}
+}
+
+// deadLetterEscalationWindow bounds how long a prior permanent refusal for the
+// same task or worker escalates a subsequent argument-validation refusal to P1.
+const (
+	deadLetterEscalationWindow = 15 * time.Minute
+	deadLetterLedgerTailBytes  = 64 << 10
+)
+
+// deadLetterWorkerKey derives a short opaque identifier for a worker binding
+// when report_todo_id is not present in the spooled arguments (for example, on
+// direct CLI calls before the node injects the task binding).
+func deadLetterWorkerKey(r Request) string {
+	var raw string
+	switch {
+	case r.CodexThreadID != "":
+		raw = "thread:" + r.CodexThreadID
+	case r.Pane != "":
+		raw = "pane:" + r.Pane
+	default:
+		return ""
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:8])
+}
+
+// deadLetterAlertPolicy decides whether a newly dead-lettered report should
+// immediately interrupt at P1 or start as a quiet P2 notification.
+//
+//   - PR-delivery / PR-artifact verification failures always alert at P1.
+//   - Background replays (!interactive) always alert at P1 because the worker
+//     already moved on after seeing the queued result and cannot self-recover.
+//   - Live argument-validation failures ("other") start as silent P2 so a
+//     worker that immediately fixes its arguments and resubmits never rings the
+//     phone; a second permanent refusal for the same task/worker within
+//     deadLetterEscalationWindow escalates to P1.
+func deadLetterAlertPolicy(class, todoID, workerKey string, interactive bool, now time.Time) (pushLevel string, errLevel, silent bool) {
+	if !interactive || class == deadLetterClassDeliveryPR || class == deadLetterClassCriterionPR {
+		return assistantwire.LevelP1, true, false
+	}
+	if hasRecentDeadLetter(todoID, workerKey, now.Add(-deadLetterEscalationWindow)) {
+		return assistantwire.LevelP1, true, false
+	}
+	return assistantwire.LevelP2, false, true
+}
+
+// hasRecentDeadLetter checks the tail of the append-only diagnostic ledger for
+// a prior permanent refusal belonging to the same task (preferred) or worker
+// binding at or after cutoff. Missing or unreadable ledgers fail safe to false
+// (quiet first alert); the move itself is always recorded right after.
+func hasRecentDeadLetter(todoID, workerKey string, cutoff time.Time) bool {
+	if todoID == "" && workerKey == "" {
+		return false
+	}
+	f, err := os.Open(deadLetterLedgerPath())
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	offset := int64(0)
+	if st.Size() > deadLetterLedgerTailBytes {
+		offset = st.Size() - deadLetterLedgerTailBytes
+	}
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return false
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, deadLetterLedgerTailBytes))
+	if err != nil {
+		return false
+	}
+	lines := strings.Split(string(data), "\n")
+	if offset > 0 && len(lines) > 0 {
+		// Drop a partial first line when seeking into the middle of the file.
+		lines = lines[1:]
+	}
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var ev deadLetterEvent
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		if ev.At.Before(cutoff) {
+			continue
+		}
+		if todoID != "" && ev.TodoID == todoID {
+			return true
+		}
+		if todoID == "" && workerKey != "" && ev.WorkerKey == workerKey {
+			return true
+		}
+	}
+	return false
+}
+
+// Ledger notify outcomes. "sent" means the hub accepted and delivered to at
+// least one live target; "skipped" means the hub took the request but did not
+// deliver (muted, held, no reachable device); "queued" means the node spooled
+// it for a later reconnect; "failed" is a transport/node/hub error.
+const (
+	deadLetterNotifySent    = "sent"
+	deadLetterNotifySkipped = "skipped"
+	deadLetterNotifyQueued  = "queued"
+	deadLetterNotifyFailed  = "failed"
+)
+
+// deadLetterAlertFunc delivers one alert and reports the honest outcome for the
+// ledger. Tests replace it; production dials the local node's notify endpoint
+// through the same transport as `personad notify`. Best effort: an undelivered
+// alert is recorded in the diagnostic ledger but never changes the report result.
 var deadLetterAlertFunc = defaultDeadLetterAlert
 
-func defaultDeadLetterAlert(a deadLetterAlert) error {
+func defaultDeadLetterAlert(a deadLetterAlert) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	pushLevel := a.PushLevel
+	if pushLevel == "" {
+		pushLevel = assistantwire.LevelP1
+	}
 	rep, err := NotifyNode(ctx, DialInterruptible, NotifyRequest{
-		Title:     a.Title,
-		Body:      a.Body,
-		Error:     true,
-		PushLevel: "P1",
+		Title:      a.Title,
+		Body:       a.Body,
+		Silent:     a.Silent,
+		Error:      a.Error,
+		PushLevel:  pushLevel,
+		DeadLetter: a.Template,
 	}, a.Pane)
+	return deadLetterNotifyStatus(rep, err)
+}
+
+// deadLetterNotifyStatus maps the node/hub reply to the ledger outcome. A reply
+// with Sent=false is not a sent notification even when no transport error
+// occurred (muted sessions, held pushes, no device), so the ledger must not
+// claim delivery.
+func deadLetterNotifyStatus(rep NotifyReply, err error) (string, error) {
 	if err != nil {
-		return err
+		return deadLetterNotifyFailed, err
 	}
 	if rep.Error != "" {
-		return errors.New(rep.Error)
+		return deadLetterNotifyFailed, errors.New(rep.Error)
 	}
-	return nil
+	switch {
+	case rep.Sent:
+		return deadLetterNotifySent, nil
+	case rep.Queued:
+		return deadLetterNotifyQueued, nil
+	default:
+		return deadLetterNotifySkipped, nil
+	}
 }
 
 // deadLetterClass values name the actionable rejection family.
 const (
-	deadLetterClassDeliveryPR  = "delivery_pr"
-	deadLetterClassCriterionPR = "criterion_pr_artifact"
-	deadLetterClassOther       = "other"
+	deadLetterClassDeliveryPR  = nodeproto.DeadLetterClassDeliveryPR
+	deadLetterClassCriterionPR = nodeproto.DeadLetterClassCriterionPR
+	deadLetterClassOther       = nodeproto.DeadLetterClassOther
 )
+
+// deadLetterPRArtifactRe matches the stable artifact-kind marker the hub wraps
+// every criterion artifact validation error with:
+// "criteria[1].artifacts[0] (pr): ...". The kind in parentheses is authoritative;
+// matching every "artifacts[" would misdirect file/image/url/deploy failures.
+var deadLetterPRArtifactRe = lazyre.New(`artifacts\[\d+\]\s*\(pr\)`)
 
 // classifyDeadLetterRefusal maps the hub's rejection text to the correction the
 // worker should make. The strings match the stable validation messages raised
-// by the task runtime and criterion artifact checks.
+// by the task runtime and criterion artifact checks. The hub remains the
+// authoritative validator; this class only selects which correction hint to
+// show, so it matches the stable "(pr)" kind marker and PR-only messages.
 func classifyDeadLetterRefusal(reason string) string {
 	lower := strings.ToLower(reason)
 	switch {
 	case strings.Contains(lower, "delivery_pr") || strings.Contains(lower, "delivery pr"):
 		return deadLetterClassDeliveryPR
-	case strings.Contains(lower, "artifacts[") || strings.Contains(lower, "pull-request url") ||
-		strings.Contains(lower, "head_oid required") || strings.Contains(lower, "criteria["):
+	case deadLetterPRArtifactRe.MatchString(reason) ||
+		strings.Contains(lower, "pull-request url required") ||
+		strings.Contains(lower, "head_oid required"):
 		return deadLetterClassCriterionPR
 	default:
 		return deadLetterClassOther
@@ -189,50 +369,34 @@ func appendDeadLetterLedger(ev deadLetterEvent) {
 // notifyDeadLetter sends the owner-visible alert. It never includes the
 // rejection reason or report content, which may carry private host names or
 // local paths; the dead-letter file and ledger hold the machine-local detail.
-// It returns "sent", "failed" or "skipped" for the ledger.
-func notifyDeadLetter(r Request, m deadLetterReportMeta, class, reportID string) string {
+// It returns the ledger outcome (sent/queued/skipped/failed).
+func notifyDeadLetter(r Request, m deadLetterReportMeta, class, reportID, pushLevel string, errLevel, silent bool) string {
 	id := reportID
 	if id == "" {
 		id = m.ReportID
 	}
-	var subject string
-	switch class {
-	case deadLetterClassDeliveryPR:
-		subject = "a delivery pull request"
-	case deadLetterClassCriterionPR:
-		subject = "a pull-request criterion artifact"
-	default:
-		subject = "the report arguments"
-	}
-	body := "A worker report to its supervisor was permanently rejected and moved to the local " +
-		"dead-letter queue, so the supervisor did not receive it. Cause: " + subject +
-		" failed hub verification. The worker must correct and resend the report."
-	if m.TodoID != "" {
-		body += " Task: " + m.TodoID + "."
-	}
-	if id != "" {
-		body += " Report ID: " + id + "."
-	}
-	alert := deadLetterAlert{
-		Title:    "A worker report never reached its supervisor",
-		Body:     body,
-		Pane:     r.Pane,
-		ReportID: id,
-		Class:    class,
-	}
-	if err := deadLetterAlertFunc(alert); err != nil {
+	alert := buildDeadLetterAlert(r, m, class, id)
+	alert.PushLevel = pushLevel
+	alert.Error = errLevel
+	alert.Silent = silent
+	status, err := deadLetterAlertFunc(alert)
+	if err != nil {
 		// The ledger still records the move; a disconnected node is retried by the
 		// operator/inspection path rather than by spamming pushes.
 		log.Printf("worker report %s: dead-letter alert could not be delivered: %v", id, err)
-		return "failed"
+		if status == "" {
+			return deadLetterNotifyFailed
+		}
 	}
-	return "sent"
+	return status
 }
 
 // recordDeadLetter handles observability for one report that was just moved.
 // moved is true only when this call performed the rename; a concurrent winner
 // already moved the file, so this call must not alert or ledger a second event.
-func recordDeadLetter(r Request, path string, refusal []byte, moved bool) {
+// interactive is true when the caller returns the refusal directly to a live
+// worker that can correct and resubmit on its next turn.
+func recordDeadLetter(r Request, path string, refusal []byte, moved, interactive bool) {
 	if !moved {
 		return
 	}
@@ -247,22 +411,27 @@ func recordDeadLetter(r Request, path string, refusal []byte, moved bool) {
 	if reportID == "" {
 		reportID = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	}
+	now := time.Now().UTC()
+	workerKey := deadLetterWorkerKey(r)
+	pushLevel, errLevel, silent := deadLetterAlertPolicy(class, m.TodoID, workerKey, interactive, now)
 	ev := deadLetterEvent{
-		At:         time.Now().UTC(),
+		At:         now,
 		ReportID:   reportID,
 		TodoID:     m.TodoID,
+		WorkerKey:  workerKey,
 		ReportKind: m.Kind,
 		Class:      class,
 		Reason:     clipDeadLetterReason(reason),
+		PushLevel:  pushLevel,
 	}
-	ev.Notify = notifyDeadLetter(r, m, class, reportID)
+	ev.Notify = notifyDeadLetter(r, m, class, reportID, pushLevel, errLevel, silent)
 	appendDeadLetterLedger(ev)
 }
 
 // deadLetterURLRe matches http(s) URLs so the ledger index never persists a
 // host name (which may be a private code host) or path that the dead-letter
 // record itself holds for the machine owner.
-var deadLetterURLRe = regexp.MustCompile(`https?://[^\s"'<>]+`)
+var deadLetterURLRe = lazyre.New(`https?://[^\s"'<>]+`)
 
 // clipDeadLetterReason bounds the local ledger entry and redacts URLs. The full
 // rejection stays in the tool result and the dead-letter record; the ledger is

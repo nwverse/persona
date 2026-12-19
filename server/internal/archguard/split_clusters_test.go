@@ -1,6 +1,7 @@
 package archguard
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -83,11 +84,13 @@ var movedClusters = []struct {
 	// dispatch. modelrun.go is the sole root wiring and keeps the *Node model-run entry; the invoker/registry names
 	// live in modelrunreg and must not be redeclared in the root.
 	{"node", "node/modelrunreg", nil, nil},
-	// The MCP catalog cache refresh (#31022): CacheKey/Query/Snapshots and the prepare/evict/clear path moved out
-	// of the root MCP tool-change and visibility files. mcp_tools_changes.go, local_routes.go and tool_visibility.go
-	// stay as root wiring. Probe is in autoScanNameSkip because the root still declares its own launcher Probe type in
-	// launcherprobe.go (an unrelated family probe).
-	{"node", "node/mcpcatalog", nil, nil},
+	// The local-extension coarse domain (W8-1b #33387) absorbs the former node/mcpcatalog micro-package whole
+	// (CacheKey/Query/Snapshots and the prepare/evict/clear path) and the former node/memoryselect micro-package
+	// (guest-only exact memory-file selection), plus the node root's clearest-boundary skill/memory/MCP/plugin pure
+	// cores. mcp_tools_changes.go, local_routes.go and tool_visibility.go stay as root wiring. Probe is in
+	// autoScanNameSkip because the root still declares its own launcher Probe type in launcherprobe.go (an unrelated
+	// family probe); the catalog Probe moved to localext.
+	{"node", "node/localext", nil, nil},
 
 	// --- Agent execution families extracted from the node root in Waves 4-7 (#33387) ---
 	// The codex adapter family (Wave 4 #34516, #34245): the whole codexask/catalog/discovery/hierarchy/hooks/history/
@@ -207,10 +210,13 @@ var movedClusters = []struct {
 	// pre-execution read-only command classifier, plan-then mode validation and the per-command Check* family), the
 	// former node/vizguard micro-package (fail-closed visualization fragment path/symlink/extension/size checks), and
 	// the node root's pure secret-redaction engine (secgate.SecretScrubber). The root keeps the *Node-coupled secret
-	// staging, browser/computer fill wiring and thin scrub entry points. The node root command-gate rule engine and the
-	// Codex sandbox guard stay in the root for now: they close over the Lark gate shim (a would-be secgate→larkgate
-	// import cycle) and the Codex launch wiring, and move with the W8-2b boundary work. The automatic export check
-	// locks every secgate export out of the root.
+	// staging, browser/computer fill wiring and thin scrub entry points. W8-2b-1 #33387 moved the inbox read-only Bash
+	// four-layer classifier (L0 precheck, mvdan AST whitelist, command/subcommand allowlists, operand and recursive
+	// credential scans) into secgate behind the InboxBashHost / InboxGateVerdict port; the root keeps the thin
+	// *Node adapter that binds real path/secret predicates and maps the precomputed Lark verdict. The node root
+	// command-gate rule engine and the Codex sandbox guard stay in the root for now: they close over the Lark gate
+	// shim (a would-be secgate→larkgate import cycle) and the Codex launch wiring, and move with later W8-2b
+	// boundary work. The automatic export check locks every secgate export out of the root.
 	{"node", "node/secgate", nil, nil},
 	// The ego browser program moved whole into the optional computer-use module (W8-2a #33387): browser.go and the
 	// browser_cookies/fill family now live in modules/computer-use/nodebrowser, behind the strongly typed
@@ -221,6 +227,30 @@ var movedClusters = []struct {
 	// of the root, where the same-named core symbols do not exist.
 	{"node", "modules/computer-use/nodebrowser", []string{"browser.go", "browser_cookies.go", "browser_fill.go",
 		"browser_fill_frame.go", "browser_fill_otp.go", "browser_fill_page.go"}, nil},
+	// The CUA/LCU desktop-control cluster moved whole into the optional computer-use module (W8-2a #33387): the
+	// computer driver/status/fill/install/extras, the command gate and the LCU installer/MCP/status files now live in
+	// modules/computer-use/nodecua behind the strongly typed node/computerport CuaBridge/CuaHostBridge ports. The root
+	// keeps cua_host.go (the host-port adapter, the bridge/gate lookup seams and the screen probe) and lcu_peer.go (the
+	// peer wiring), so broad "cua"/"lcu" stems would match retained shells; the prefixes are the exact moved ".go"
+	// basenames. The automatic export check additionally locks the module's exported entry points out of the root.
+	{"node", "modules/computer-use/nodecua", []string{"computer.go", "computer_fill.go", "computer_install.go",
+		"cua_extras.go", "cua_gate.go", "lcu_install.go", "lcu_installer_shape.go", "lcu_mcp.go", "lcu_status.go"}, nil},
+	// The Screen hardware video stream and Phone Screen cluster moved whole into the optional screen-share module
+	// (W8-2a-3 #33387): the live-screen dial/observe registry, the Persona Screen helper orchestration and x264 probe,
+	// the RFB pixel-scroll parser and the Phone Screen sessions now live in modules/screen-share/nodescreen behind the
+	// strongly typed node/screenport Media/Status/Host/Input ports. The root keeps screenprobe.go (the shared 5900
+	// probe desktop/CUA still uses), the screenport adapters in modules/all/node and the core Persona Input lifecycle
+	// (inputhelper.go); the exact ".go" basenames do not match the retained screenprobe.go. The automatic export check
+	// additionally locks the module's Service/Status/WrapInput entry points out of the root.
+	{"node", "modules/screen-share/nodescreen", []string{"screen.go", "screenhelper.go", "screenlogin.go",
+		"screenx264.go", "rfbinput.go", "phonescreen.go"}, nil},
+	// The Feishu BotMux terminal-host cluster moved whole into the optional engines-extra module (W8-2b-2 #33387): the
+	// CLI observe/dashboard/trigger host, the owner bots.json scan and the structured-turns cache/fetch now live in
+	// modules/engines-extra/botmuxhost behind the strongly typed node/engineport Botmux/BotmuxHost port. The root keeps
+	// hostbotmux_bridge.go (the *Node wiring, rollout thread scan and turn decoration); the exact ".go" basenames do not
+	// match that retained shell. The automatic export check additionally locks the module's Open/FindBin/OwnerCandidates
+	// entry points out of the root, where none of those names is declared.
+	{"node", "modules/engines-extra/botmuxhost", []string{"hostbotmux.go", "hostbotmux_owner.go", "hostbotmux_turns.go"}, nil},
 	// PATH de-duplication/strip (#32493) extracted; toolpath.go stays as the retained root file, so the toolpath prefix is
 	// deliberately not used. W8-1a (#33387) folded the flat node/toolpath micro-package into the coarse
 	// node/workspace domain; the row now locks its exports against node/workspace.
@@ -230,12 +260,14 @@ var movedClusters = []struct {
 	{"node", "node/transcripttail", nil, nil},
 	// Assistant TUI submit (#33116) extracted from the retained assistant_tui_*.go family.
 	{"node", "node/tuisubmit", nil, nil},
-	// Scoped memory selection (#29628) extracted from transcript/memory callers. The visualization guard (#33227)
-	// was folded into node/secgate by W8-1d #33387 (see the node/secgate row above).
-	{"node", "node/memoryselect", nil, nil},
+	// Scoped memory selection (#29628) moved into the coarse node/localext domain by W8-1b (#33387); the localext row
+	// above locks its List/File exports out of the root. The visualization guard (#33227) was folded into node/secgate
+	// by W8-1d #33387 (see the node/secgate row above).
+	{"node", "node/localext", nil, nil},
 	// Terminal /model pick (#34244) and Claude session discovery (#32762) extracted from the retained claude root files.
+	// The discovery helpers now share node/mcpcatalog with the startup Persona-MCP recovery state (#35329).
 	{"node", "node/claudemodelpick", nil, nil},
-	{"node", "node/claudediscovery", nil, nil},
+	{"node", "node/mcpcatalog", nil, nil},
 	// Codex Desktop queue/Windows pipe (#32992), in-place rewrite (#32987) and recycled spare (#32756) extracted while the
 	// many retained codex_desktop*.go / codex root files and assistant.go stay as wiring.
 	{"node", "node/codexdesktop", nil, nil},
@@ -250,6 +282,11 @@ var movedClusters = []struct {
 	{"node", "node/actionbatchgate", nil, nil},
 	{"node", "node/launchhook", nil, nil},
 	{"node", "node/runtimeextras", nil, nil},
+	// The delivery evidence repository names and their matching (#35532) moved into node/workspace/deliveryrepo, next
+	// to the Git origins they are matched against; delivery_verify.go keeps the RPCs, the verifier registry and the
+	// checkout checks. The row locks the names they had in the root out of it.
+	{"node", "node/workspace/deliveryrepo", nil, []string{"normalizeDeliveryRepository", "validDeliveryHost",
+		"deliveryRepoRef", "splitDeliveryRepository", "requestDeliveryRepo", "deliveryOriginMatches"}},
 	{"assistant", "chatsearch", []string{"search_text"}, nil},
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
 	{"assistant", "../extensions/knowledge-history", []string{"kb_history"}, nil}, // moved on into the portable driver (#31852)
@@ -334,11 +371,15 @@ var movedClusters = []struct {
 		"conversation_topics_evidence", "conversation_topics_list", "conversation_topics_routes",
 		"conversation_topics_worker"}, nil},
 	// Logical history (#7891): a logical conversation's history read across its segments, its navigation reads (the
-	// user-input previews and the window of items), and the branches a rewind or an edit leaves.
-	// logicalhistory_wire.go is the root's side (the Host and the forwarders the files of #19908's lane and the
-	// conversation topics still read it by) and matches none of these prefixes.
+	// user-input previews and the window of items), and the branches a rewind or an edit leaves. Stage 2 (LOGICAL-1,
+	// #34788) converged the devices/index state, the clear receipt, the authority/node dispatch, the node events, the
+	// undelivered projection, the physical delivery and the held lease into the same component. logicalhistory_wire.go
+	// and logicalhistory_write_wire.go are the root's side (the Host/WritePort adapter and the forwarders the files of
+	// #19908's lane and the conversation topics still read it by) and match none of these prefixes; logical_switch.go and
+	// logical_calls.go stay in the root for the later LOGICAL-2 cut and match none of the exact moved basenames.
 	{"assistant", "assistant/logicalhistory", []string{"logical_history", "logical_navigation",
-		"conversation_branches"}, nil},
+		"conversation_branches", "logical_devices.go", "logical_clear.go", "logical_authority.go",
+		"logical_events.go", "logical_undelivered.go", "logical_delivery.go", "logical_lease.go"}, nil},
 	// The managed rulebooks (#7891): the rulebooks' and factbooks' settings, the extensions' managed calls, the
 	// rulebook_read tool, the rendering and the copies on computers. leader_rulebooks.go (the root's forwarders of a
 	// leader's rulebooks in its context) and rulebooks_wire.go stay in the root and match none of these prefixes.
@@ -396,8 +437,53 @@ var movedClusters = []struct {
 	// The durable prepared approvals (#7891, #21461): a prepared card's durable descriptor, its executors by family, the
 	// claim, a card's end, the restart's read, rehydration and fail-closed reconcile. approvaldurable_wire.go (the Host,
 	// the fleet's side of a restored card and the root's own families' executors) is the root's side and matches no
-	// prefix; the root's restart tests keep their files' names.
-	{"assistant", "assistant/approvaldurable", []string{"approval_durable"}, nil},
+	// prefix; the root's restart tests keep their files' names. Lane A2 (#34788) additionally converged the detached
+	// continuation grant book (approval_detached.go's self-contained grant record, book, settings key/TTL/capacity and
+	// journal-match rule) into this package as DetachedGrantBook; the root keeps thin *Service adapters and the
+	// journal/replay orchestration. The row lists the old root top-level names that left.
+	// Lane A3 (#34788) additionally converged the approval clarification journal book, its
+	// persistence (same settings key), state transitions and pure projection/predicate rules
+	// into JournalBook/JournalEntry; the root keeps the *Service delivery, recovery and finish
+	// orchestration and the single approvalBook mutex. The moved top-level names follow.
+	{"assistant", "assistant/approvaldurable", []string{"approval_durable"}, []string{
+		"detachedGrantSetting", "detachedGrantTTL", "detachedGrantKeep",
+		"detachedGrant", "detachedGrantBook", "detachedGrantMatchesJournal",
+		"approvalJournalKey", "approvalJournalEntry", "approvalJournalOccurrence",
+		"sameApprovalJournalOccurrence", "approvalJournalMatches", "approvalJournalInteraction",
+		"recoveredApprovalOutcome", "consumedContinuationText",
+	}},
+	// The guarded idle-archive clusters (#34788, Lane A4) converged from agent_archive_idle.go into the existing
+	// idleclose library: the live observation fingerprint/book, the re-entry close fence book, the candidate-id and
+	// pure safety predicates, and the pending-audit outbox book plus its merge/same-outcome rules. The root keeps the
+	// *Service orchestration, the persistent settings read/write, HTTP handlers and the to-do/direction lock integration
+	// (lockTodoWritingWithIdleFence, lockTodoWritingForSessions, todoProtectedSessions and the open-responsible-to-do
+	// checks), and the slim idleArchiveAuditBook now composes the three books under its existing mutex. The moved top-level
+	// names follow; idleArchiveAuditBook itself stays in the root as the orchestration struct.
+	{"assistant", "assistant/idleclose", []string{}, []string{
+		"liveIdleFingerprint", "idleArchiveLiveObs", "liveIdleFingerprintOf",
+		"errIdleCloseFenceActive",
+		"sessionCandidateIDs", "sessionHasUnresolvedCard", "sessionBusyForIdleArchive",
+		"liveSessionStatusSafe", "sessionIsConfirmedOffline", "sessionIsExternalOrDesktop",
+		"idleArchivePendingAudit", "idleArchiveAuditMaxEntries",
+		"mergeIdleArchiveAuditEntries", "idleArchiveAuditEntrySameOutcome",
+	}},
+	// The archive record/projection/auto-admission/close-rule clusters (#34788, Lane A5) converged from
+	// agent_archives.go, agent_archive_auto.go, agent_archive_close.go and agent_archive_force.go into the existing
+	// archiveread library: the wire record and its active/persona/busy/split rules, the row/tail/applied projection and
+	// cache construction, the pure to-do link index and auto-archive admission, and the close/unknown-method/refusal-key
+	// and confirmation-safe predicates. The root keeps the HTTP handlers, settings read/write, the *Service
+	// orchestration, the s.todos collection, the archive book and its persistence, and the forceArchiveRefusal error
+	// mapping (which builds root HTTP/i18n errors); agentArchive stays as a type alias to archiveread.Record so the
+	// root's maps and literals keep their spelling. The moved top-level names follow (the (s *Service).sessionLinks
+	// constructor is a receiver method and is not indexed).
+	{"assistant", "assistant/archiveread", []string{}, []string{
+		"agentArchiveBusy", "readOnlyCodexWait", "archiveSessionOf", "archiveTail", "splitTail",
+		"archiveApplied", "archiveRowOf", "archiveRow", "markAgentArchives", "overlayClosedArchive",
+		"lookupArchiveKey", "rowArchive", "tailKeys", "archivedPart", "archiveChangedAt",
+		"nextAgentArchiveChangedAt",
+		"sessionLinks", "sessionClosed", "wakePending", "autoArchivable", "autoArchiveSource",
+		"agentCloseBusy", "isUnknownNodeMethod", "retireRefusalKey", "confirmationArchiveSafe",
+	}},
 	// The Inbox's chat visibility boundary on the model's tool calls (#7891): which source a chat tool reads, the veto
 	// before an Inbox conversation's call and the filter on a global search's or chat list's result. inbox_visibility.go
 	// (the Host, and the Inbox's side of the boundary, which reads and writes the Inbox's book under its lock) stays in
@@ -985,28 +1071,54 @@ var movedClusters = []struct {
 		"ValidateClarifyQuestion", "DraftAgeNotice", "ApplyStalenessNotice",
 		"WaitingResolution", "DetachedContinuationText",
 	}},
-	// The clean Inbox soft-match equivalence/strength rules and the legacy Task-2 reply-policy schema validation and
-	// route table (#34788, Lane I1) moved into the already-registered inboxcontext library beside its SoftNormalize/
-	// SoftPhrase/CompileReplyPolicyFields rules. The root keeps lowercase one-line forwarders (softStrong,
-	// softEquivalent, softPlace, legacyReplyPolicyConfig, validReplyPolicyConfig, replyRoute's legacy branch) so
-	// call sites and root white-box/integration tests stay untouched; inbox_soft_match.go and inbox_reply_policy.go
-	// remain and match no file prefix. SoftItem/SoftMessage carry only unexported fields plus constructors. The row
-	// lists the exported names that left under the old root spellings; the root's historical ReplyRoute* constants
-	// stay as the wire-value aliases and are not in the list.
-	{"assistant", "assistant/inboxcontext", nil, []string{
+	// The clean Inbox soft-match equivalence/strength rules and their normalization helpers
+	// (#34788, Lane I1) first moved into inboxcontext; Lane I2 converged both soft_match
+	// files into the existing read-only snapshot library inboxread. The root keeps lowercase
+	// one-line forwarders (softNormalize, softPhrase, softSharedURL, softDistinct,
+	// softGroupPhrase, softStrong, softEquivalent, softPlace) so call sites and root
+	// white-box/integration tests stay untouched; inbox_soft_match.go remains and matches no
+	// file prefix. SoftItem/SoftMessage carry only unexported fields plus constructors. The
+	// row lists the exported names that left under the old root spellings.
+	{"assistant", "assistant/inboxread", nil, []string{
+		"SoftNormalize", "SoftPhrase", "SoftURLs", "SoftSharedURL", "SoftDistinct", "SoftGroupPhrase",
 		"SoftMessage", "NewSoftMessage", "SoftItem", "NewSoftItem",
 		"SoftPlace", "SoftStrong", "SoftEquivalent",
+	}},
+	// The legacy Task-2 reply-policy schema validation/route table and the compiled-policy
+	// JSON/compile helpers (#34788, Lane I1) first moved into inboxcontext; Lane I2 converged
+	// reply_policy_legacy.go and reply_policy_json.go into the existing pure send-classification
+	// library inboxsend. The root keeps lowercase forwarders (legacyReplyPolicyConfig,
+	// replyPolicyConfigOf, validReplyRoute, validReplyPolicyConfig, strictReplyPolicyCategory,
+	// strictReplyPolicyClassifierOutput, compileReplyPolicy and replyRoute's legacy branch) so
+	// call sites and root white-box/integration tests stay untouched; inbox_reply_policy.go
+	// remains and matches no file prefix. The root's historical ReplyRoute* constants stay as
+	// the wire-value aliases and are not in the list.
+	{"assistant", "assistant/inboxsend", nil, []string{
 		"LegacyReplyRouteOwnerDraft", "LegacyReplyRouteBot", "LegacyReplyRouteOwnerOnly", "LegacyReplyRouteNoReply",
 		"LegacyReplyPolicyCategories", "ForcedLegacyReplyRoutes",
 		"ReplyPolicyConfigOf", "IsLegacyReplyPolicyConfig",
 		"ValidLegacyReplyRoute", "ValidLegacyReplyPolicyConfig", "LegacyReplyRouteFor",
+		"ValidReplyPolicyRoute", "ReplyPolicySourceUnion", "CompileReplyPolicyFields",
+		"StrictReplyPolicyCategory", "StrictReplyPolicyClassifierOutput",
+	}},
+	// Pure PR review/comment classification and the no-wake marker (#34788, #35104) moved from
+	// inboxcontext into the existing Inbox response/projection library inboxview in Lane I2.
+	// pr_feedback.go calls the exported entry points directly; the root declares none of these
+	// names, so this row locks the cluster against redeclaration at the assistant root.
+	{"assistant", "assistant/inboxview", nil, []string{
+		"CommentedReviewLooksInformational", "NormalizedFeedbackLine",
+		"FeedbackReportsFailure", "FeedbackLineReportsFailure", "ReviewNoWakeRe",
 	}},
 	// The uploaded-look package projection (#34788, Lane H1): the pure image/metadata projection that turns validated
 	// upload frames into the persona package file set (avatar PNGs, .edit APNG masters, per-state dot frames and the
 	// persona.json manifest) moved to hub/lookupload, a library with no Host. look_uploads.go stays in the root for the
 	// routes, request validation, refusals and filesystem orchestration, and calls the package through its exported
 	// BuildFiles/Render* /MarshalManifest entry points. The row has no file prefix because that file remains; it lists
-	// the top-level names that left under their old names.
+	// the top-level names that left under their old names. Lane H8 then converged the stateless validation, base64
+	// decoding, error mapping, manifest classification and the upload/patch pure planning and frame/color merge into
+	// the same package (Refusal/NewRefusal, Names/Text/ParseColorChoice/DecodeBase64/DecodeAndNormalize/MediaErr,
+	// IsUploadedManifest, PlanUpload/PreparePatch/PatchPlan.Build); the root keeps the HTTP DTOs, locks, byte reads,
+	// disk swaps and broadcasts, plus the lookUploadMaxLooks alias the root test range uses.
 	{"hub", "hub/lookupload", nil, []string{
 		"lookUploadKind", "lookUploadDotSide", "lookUploadSuper", "lookUploadEditDir",
 		"lookUploadSizes", "lookUploadAccent", "lookUploadNeedsYou", "lookUploadDim", "lookUploadZ", "lookUploadWhite",
@@ -1015,6 +1127,11 @@ var movedClusters = []struct {
 		"buildUploadedLookFiles", "addAvatarFiles", "encodeEditFrames", "renderAutoDotState", "renderOwnDotState",
 		"renderDotFrames", "marshalUploadedLookManifest", "scaled", "encodePNG", "lookUploadDot", "withAlpha",
 		"grayOut", "inRoundRect", "segmentDist",
+		// Lane H8: the stateless request/error/manifest rules and the upload/patch planning names that left the root.
+		"lookUploadError", "lookUploadRefusal", "lookUploadNames", "lookUploadText", "parseLookColorChoice",
+		"decodeLookBase64", "decodeAndNormalizeLook", "mapLookMediaErr", "isUploadedManifest",
+		"lookUploadMaxImage", "lookUploadMaxTotalImages", "lookUploadMinSide", "lookUploadMaxName",
+		"lookUploadMaxSub", "lookUploadMaxPixels",
 	}},
 	// The isolated preview-origin pure rules (#34788, Lane H2): target-path validation,
 	// frame-ancestors CSP build/strip, outbound credential/cookie stripping, response framing,
@@ -1063,6 +1180,15 @@ var movedClusters = []struct {
 	// points. The shared public-IP classifier moved with the origin rule as PublicIP; private_network.go calls it.
 	// The wire prefix stays as the root publicSharePrefix alias of publicshare.AgentSharePrefix, so it is not in
 	// the locked name list. The row lists the top-level names that left under their old names.
+	//
+	// SHARE-1 (#34788, Stage 2 stateful single-writer takeover) then moved the stateful sharing/site/admin/caller
+	// cores of sharing_http.go, sharing_site.go, sharing_admin_assistant.go, sharing_caller.go and
+	// sharing_authority.go into this same package as the publicshare.Sharing service behind a leaf-only Host port.
+	// The root keeps thin same-name forwarders (sharing_shell.go), the shared ingress/slots runtime
+	// (sharing_runtime.go, also used by review_shares.go), the root store interfaces/fakes and the literal route
+	// registrations the route guards read; those root-held names (sharingSiteView alias, managerOwnerStore,
+	// shareRoutingStore, hashToken, publicSharePrefix, ...) are therefore intentionally not listed here. The names
+	// below are the free DTOs/state/helpers that no longer exist at the root and must not flow back.
 	{"hub", "hub/publicshare", nil, []string{
 		"canonicalShareOrigin", "isPublicShareOrigin", "originFromPublicURL", "shareOriginRank",
 		"normalizeSharingSite", "matchesShareOriginHost", "isSharePath", "exactPublicShare",
@@ -1070,6 +1196,10 @@ var movedClusters = []struct {
 		"shareNotFound", "shareNotFoundResponse", "shareErrorKey", "shareCSP", "sanitizeShareMetaTitle",
 		"injectSharePageMeta", "indexASCIICaseInsensitiveBytes", "shareOGDefaultTitle", "shareOGDescription",
 		"shareTitleTagRe", "shareSocialTagRe", "firstShareEligible", "publicIP", "sharedCarrier",
+		// SHARE-1 stateful takeover names that left the root package.
+		"adminManagerOwnerStatus", "adminSessionMachine", "adminSessionRow", "adminSessionsResponse",
+		"adminShareRevokeResponse", "isDerivedMachine", "shareMetaCapture", "sharingSiteRecord",
+		"sharingSiteSetting", "sharingSiteState", "sharingSiteValue", "viaHubKind",
 	}},
 	// The published-artifact pure rules (#34788, Lane H4/H5): platform-path/method/write-route predicates, owner
 	// cookie naming/filtering/extraction/writing, response security headers and JSON framing, the state list /
@@ -1105,7 +1235,94 @@ var movedClusters = []struct {
 		// Lane H5 also folded the adjacent stateless expiry/source-kind rules into the package. The root
 		// isValidArtifactSHA256 stays as a one-line forwarder to artifactrules.ValidSHA256Hex, like the H4 aliases.
 		"parseArtifactExpiryDays", "artifactSourceKindOf", "defaultArtifactSourceKind",
+		// Lane H7 (#34788) folded the one-file hub/artifactcsp package whole into this package (BuildCSP and the
+		// CSPOffline/CSPStandard/CSPOpen level constants; the root keeps the artifactNet* aliases) and moved the
+		// root's pure in-memory artifact limiters here (Ingress/StateLimiter/Rate/RateKey with their bucket
+		// state and the six rate presets, plus SourceKey /64 grouping). artifacts_public.go and artifacts_state.go
+		// stay as the HTTP handlers and *Hub wiring and call the package through its exported entry points; the
+		// white-box limiter tests moved to limiter_test.go and artifacts_bundle_test.go was deleted with them.
+		"Build", "Offline", "Standard", "Open",
+		"artifactBucket", "artifactIngress", "artifactRate", "artifactRateKey", "artifactStateLimiter",
+		"artifactStateMaxActive", "artifactStateBucketsLimit",
+		"artifactRateAnonIP", "artifactRateAnonPage", "artifactRateOwner", "artifactRateAuthIP",
+		"artifactRatePreview", "artifactRateGuestAppend",
 	}},
+	// The Feishu/Lark liaison's stateless rules (#34788, Lane M2 Wave 1) moved from the three
+	// collab_lark*.go manager files into the existing collabport neutral port as Lark* rules
+	// (command/interjection parsing, mention/seat/roster selection, pair/digest fingerprints,
+	// chair and receipt classifications, change validation and preview shaping). The stateful
+	// liaison (consent state, delivery queue, bot host interaction, JSON persistence) stays in
+	// extmgr to keep the collab core vendor-neutral; collab_lark.go / _consent.go / _delivery.go
+	// keep their names and remain the host side, so there is no file prefix. The moved lowercase
+	// top-level names must not be redeclared at the manager root; the botcard-bound words adapter
+	// and the settings pair adapter intentionally remain.
+	{"extmgr", "collabport", nil, []string{
+		"collabLarkSeats", "collabLarkTrim", "collabLarkCommand", "splitCollabLarkMembers",
+		"collabLarkMemberLabels", "collabLarkAskRe", "collabLarkInterjection", "collabLarkFind",
+		"collabLarkDigest", "collabLarkRoster", "collabLarkChair",
+		"collabLarkStop", "collabLarkSummary", "collabLarkAsk", "collabLarkTakeover",
+		"collabLarkMaxRunes",
+	}},
+	// Lane H6 (#34788): the zero-*Hub session-list projection rules converged from sessions_list.go into the
+	// existing sessionlist transport index package (no new package): the composite machine/session id tuple, the
+	// byte-exact runtime summary JSON projection and its MarshalJSONTo shadow, the indexed-row projection/reuse
+	// path, fold computation, the same-indexed-full byte check, the own-machine counts/page scope and the
+	// supervisor-held card predicate. The root keeps the *Hub index pass, HTTP handlers and locks and calls the
+	// package through its exported ListID/RuntimeSummary/IndexedRow/OwnCounts/OwnPage entry points; the old
+	// lowercase names must not be redeclared at the root.
+	{"hub", "sessionlist", nil, []string{
+		"indexedRow", "withUnreadDisplay", "foldedStateWith", "indexedFold",
+		"sameIndexedFull", "plainJSONString", "joinedBy", "runtimeListID",
+		"runtimeListFields", "runtimeRowSummary", "runtimeSummary",
+		"ownCounts", "ownPage", "supervisorHeldCard", "paneSourceKey",
+	}},
+	// Lane H9 (#34788): the pure push-grading configuration model (three-state Option, strict
+	// JSON decode/strong-typed encode, validation and base+extension merge), the pure grading
+	// evaluator/decision projection (EvaluateGradingEffective/EvaluateGradingDecision/
+	// LegacyGradingReason/WireGradingEffective/...), and the structured todo/concern reservation
+	// book (TodoPushBook/ReserveCard/Settle/ResolveTodo/ResolveCard plus the key/card parsers)
+	// converged from push_grading_config.go, push_grading_effective.go and push_todo_dedup.go into
+	// the existing hub/pushburst library beside its burst limiter and keyless cooldown book. The
+	// root keeps the *Pusher wiring, the persisted layer/store/HTTP boundaries, the frozen
+	// /api/v1/push/ln-mode route and thin lowercase aliases/forwarders (pushGradingConfig =
+	// pushburst.GradingConfig and friends, the pushPolicy -> pushburst.Policy conversion and the
+	// Pusher clock injection), so those old lowercase names intentionally remain root seam names
+	// and are not listed here. With names left nil the automatic exported-name cross-check locks
+	// every pushburst export (GradingConfig/GradingEffective/Option/TodoPushBook/...) from being
+	// redeclared as an exported root symbol.
+	{"hub", "hub/pushburst", nil, nil},
+	// Hub Stage 2 U1 (#34788): the self-update service discovery, systemd/launchd and process topology, update
+	// admission/Edge fences, development-backup browse shapes, database generation inspection, standalone upgrade
+	// check, status projection and candidate preflight converged from the eight flat selfupdate_*.go files into the
+	// existing hub/updateprogram application package beside its candidate staging and macOS signing. The root keeps
+	// the *updater/*Hub state, locks, orchestration and HTTP/CLI wiring and thin lowercase adapters/aliases; those
+	// unexported seam names are not exports and so are not listed. With names left nil the automatic exported-name
+	// cross-check locks every updateprogram export from being redeclared as an exported root symbol. The one
+	// coexistence is the public hub.AdmitDirectSwitch CLI entry hubcli calls; it delegates to the package and is
+	// recorded in autoScanNameSkip.
+	{"hub", "hub/updateprogram", nil, nil},
+	// Stage 2 SESS-1 (#34788): the session-list pure convergence core moved from the seven
+	// sessions_*.go root stems into the existing hub/sessioncache library beside its transcript
+	// tail cache: encoded row/delta projection (SentRow/Encode*/Delta/Unchanged/SameRows), the
+	// per-machine KeptBook row cache, catalog project/space aggregation and the origin book
+	// (Catalog/BuildCatalog/OriginBook), the space-order merge and query parser (SpaceRef/
+	// OrderSpaces/ParseSpaceOrderAsked), the history grant book and query/row filter, the archived
+	// row partition collector and ArchivedListItem, the index-pass planning core (PlanIndexPass),
+	// the held-needs/counts projection, the cross-fold reconciliation book, the extension scope
+	// resolver, the sessions_list feature vocabulary and the hint byte builders. The root keeps
+	// the *Hub HTTP handlers, locks, index and Machine state, node/RPC calls and thin lowercase
+	// aliases/forwarders (sentSession = sessioncache.SentRow, sessionCatalog = ...Catalog, ...),
+	// so those old lowercase seam names intentionally remain and are not listed. With names left
+	// nil the automatic exported-name cross-check locks every sessioncache export from being
+	// redeclared as an exported root symbol.
+	{"hub", "hub/sessioncache", nil, nil},
+	// Stage 2 ADMIN-1 (#34788): the nine flat admin_*.go files converged into the existing httpauth application
+	// package. The root keeps thin adapters, lowercase wrappers/aliases and route-literal registration shells; the
+	// automatic exported-name cross-check locks every other httpauth export out of the root. Four genuine
+	// coexistences are recorded in autoScanNameSkip: the public AdminCommand CLI entry, the AdminConfig alias the
+	// ~20 root test/config sites construct, and the pre-existing root Machine/Device core types the DTO aliases
+	// share a name with (reached by selector in the package).
+	{"hub", "hub/httpauth", nil, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
@@ -1117,8 +1334,9 @@ const clusterHint = "put the code in the subpackage instead (docs/server/archite
 // convergence cuts then landed together: W8-1a (#33387) added coarse node/workspace and folded
 // the flat githunk, toolpath and diskmap micro-packages into it (-3 leaves, +1 domain, net -2);
 // W8-1c (#33387) added coarse node/netdiag and folded node/machdiag and node/tailcatnode into
-// it (-2 leaves, +1 domain, net -1). The merged tree is 50, two below the W8-0 line, so the
-// ceiling is lowered to 50 in this coordinated change.
+// it (-2 leaves, +1 domain, net -1). W8-1b (#33387) then added coarse node/localext and folded
+// node/mcpcatalog and node/memoryselect into it (-2 leaves, +1 domain, net -1). The merged tree
+// is 49, three below the W8-0 line, so the ceiling is lowered to 49 in this coordinated change.
 // Wave 4-7 scattered the node root's execution domains into these fifty-odd one-off flat children,
 // many under 300 lines; Plan X+ (docs/architecture/control-plane-evolution.md, section 3,
 // "Domain-convergence guardrails") forbids growing that scatter further.
@@ -1131,18 +1349,42 @@ const clusterHint = "put the code in the subpackage instead (docs/server/archite
 // route is refused; converge it into an existing bounded context or land the coarse domain with the old children
 // folded in. When a convergence change actually lowers the count, lower this ceiling in the same coordinated change;
 // never raise it on its own.
-const nodeChildPackageCeiling = 50
+const nodeChildPackageCeiling = 49
 
-// nodeChildPackages returns the scanned admission packages that are direct children of internal/node. The root
-// package internal/node itself is not counted: only the flat children the micro-package ratchet guards.
+// nodeChildPackages returns the scanned admission packages that are direct children of internal/node:
+// exactly one path segment below the root (internal/node/<domain>). The root package internal/node
+// itself is not counted, and neither is a domain-internal second-level package such as
+// internal/node/secgate/inboxpolicy (three segments): that nested package is a domain-internal layer
+// and is not one of the flat children the micro-package ratchet caps. The
+// admission scan (scanInternalPackages) already yields only this depth; the explicit segment check
+// keeps the helper correct for any inventory it is handed, including the merge-base path list.
 func nodeChildPackages(packages []string) []string {
 	var out []string
 	for _, p := range packages {
-		if strings.HasPrefix(p, "internal/node/") {
+		if strings.HasPrefix(p, "internal/node/") && strings.Count(p, "/") == 2 {
 			out = append(out, p)
 		}
 	}
 	return out
+}
+
+// nodeChildPackageFindings is the pure decision core for the node direct-child ratchet: the static
+// W8-0 ceiling and, when a merge-base count is known, the net-zero gate. It mirrors
+// childCeilingFindings for the assistant/hub roots so the two gates are unit-testable without git.
+func nodeChildPackageFindings(got, ceiling, baseCount int, hasBase bool) []string {
+	var findings []string
+	if got > ceiling {
+		findings = append(findings, fmt.Sprintf("RULE node-child-packages internal/node has %d direct child packages, above the W8-0 ceiling %d: stop adding "+
+			"flat micro-packages; converge into a bounded context or land a coarse domain (workspace/localext/runtime/host) "+
+			"together with the merge of the flat children it replaces (docs/architecture/control-plane-evolution.md section 3, "+
+			"tracking issue #33387 W8-0)", got, ceiling))
+	}
+	if hasBase && got > baseCount {
+		findings = append(findings, fmt.Sprintf("RULE node-child-packages internal/node has %d direct child packages, more than the %d at the merge base: "+
+			"a coarse domain may be added only with the merge/replacement of at least as many flat children, so the net count "+
+			"does not grow (Plan X+ section 3, #33387 W8-0)", got, baseCount))
+	}
+	return findings
 }
 
 // TestNodeFlatMicroPackagesOnlyShrink keeps the node subtree from accumulating more flat micro-packages (Plan X+
@@ -1156,12 +1398,8 @@ func TestNodeFlatMicroPackagesOnlyShrink(t *testing.T) {
 		t.Fatal("no direct child production packages found under internal/node")
 	}
 	t.Logf("internal/node has %d direct child production packages (W8-0 ceiling %d)", len(got), nodeChildPackageCeiling)
-	if len(got) > nodeChildPackageCeiling {
-		t.Errorf("RULE node-child-packages internal/node has %d direct child packages, above the W8-0 ceiling %d: stop adding "+
-			"flat micro-packages; converge into a bounded context or land a coarse domain (workspace/localext/runtime/host) "+
-			"together with the merge of the flat children it replaces (docs/architecture/control-plane-evolution.md section 3, "+
-			"tracking issue #33387 W8-0)", len(got), nodeChildPackageCeiling)
-	}
+	var baseCount int
+	hasBase := false
 	if mergeBase := domainMergeBase(t); mergeBase != "" {
 		baseText, ok := testdataAtBase(t, mergeBase, internalPackagesBaseline)
 		if !ok {
@@ -1175,12 +1413,71 @@ func TestNodeFlatMicroPackagesOnlyShrink(t *testing.T) {
 		for _, row := range baseRows {
 			basePaths = append(basePaths, row.pkg)
 		}
-		baseCount := len(nodeChildPackages(basePaths))
-		if len(got) > baseCount {
-			t.Errorf("RULE node-child-packages internal/node has %d direct child packages, more than the %d at the merge base: "+
-				"a coarse domain may be added only with the merge/replacement of at least as many flat children, so the net count "+
-				"does not grow (Plan X+ section 3, #33387 W8-0)", len(got), baseCount)
+		baseCount = len(nodeChildPackages(basePaths))
+		hasBase = true
+		t.Logf("internal/node has %d direct child packages at merge base %s", baseCount, mergeBase[:12])
+	}
+	for _, finding := range nodeChildPackageFindings(len(got), nodeChildPackageCeiling, baseCount, hasBase) {
+		t.Error(guardDiagnostic(t.Name(), finding,
+			"Converge the new helper into an existing bounded context, or land a coarse domain together with the flat children it folds"))
+	}
+}
+
+// TestNodeChildPackagesDirectOnlyPlanted pins the one-segment definition of
+// nodeChildPackages: internal/node/<domain> counts, a domain's own second-level
+// subpackage (internal/node/<domain>/<child>) does not, and adding a genuine new
+// first-level child still trips both the static ceiling and the merge-base net-zero
+// gate. Reverting the helper to a bare HasPrefix makes the nested-package assertion
+// fail, which is the clamp this guard must not reintroduce.
+func TestNodeChildPackagesDirectOnlyPlanted(t *testing.T) {
+	packages := []string{
+		"internal/node",                           // the root itself is not a child
+		"internal/node/clipshare",                 // first-level domain: counted
+		"internal/node/secgate",                   // first-level coarse domain: counted
+		"internal/node/secgate/inboxpolicy",       // domain-internal second level: not counted
+		"internal/node/secgate/inboxpolicy/queue", // deeper still: not counted
+		"internal/node/toolpath",                  // first-level flat child: counted
+		"internal/nodefoo/clipshare",              // prefix look-alike outside internal/node/: not counted
+		"internal/other/clipshare",                // outside the root: not counted
+	}
+	got := nodeChildPackages(packages)
+	want := []string{"internal/node/clipshare", "internal/node/secgate", "internal/node/toolpath"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("nodeChildPackages = %q, want exactly %q (one segment below internal/node)", got, want)
+	}
+
+	// A healthy domain may split into second-level packages without moving the
+	// direct-child count: 49 first-level domains with an extra nested package stays
+	// at the ceiling and at the merge-base count, so no finding.
+	const ceiling = nodeChildPackageCeiling
+	direct := make([]string, 0, ceiling+1)
+	for i := 0; i < ceiling; i++ {
+		direct = append(direct, fmt.Sprintf("internal/node/domain%02d", i))
+	}
+	withNested := append(append([]string{}, direct...), "internal/node/domain00/inboxpolicy")
+	if findings := nodeChildPackageFindings(len(nodeChildPackages(withNested)), ceiling, ceiling, true); len(findings) != 0 {
+		t.Fatalf("a second-level split under an existing domain must not be clamped, got %q", findings)
+	}
+
+	// A genuinely new first-level child raises the count above both the ceiling and
+	// the merge base and must be blocked.
+	withNewChild := append(append([]string{}, direct...), "internal/node/newmicro")
+	count := len(nodeChildPackages(withNewChild))
+	findings := nodeChildPackageFindings(count, ceiling, ceiling, true)
+	if len(findings) != 2 {
+		t.Fatalf("new first-level child must raise ceiling + net-zero findings, got %q", findings)
+	}
+	joined := strings.Join(findings, "\n")
+	for _, want := range []string{"above the W8-0 ceiling 49", "more than the 49 at the merge base"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("findings %q miss %q", joined, want)
 		}
+	}
+
+	// A ceiling-only breach is still reported when no merge base is known.
+	if f := nodeChildPackageFindings(ceiling+1, ceiling, 0, false); len(f) != 1 ||
+		!strings.Contains(f[0], "above the W8-0 ceiling 49") {
+		t.Fatalf("expected one ceiling finding without a base, got %q", f)
 	}
 }
 
@@ -1195,10 +1492,12 @@ var componentNames = []string{"New", "Options"}
 // Every entry is keyed by the row's subpackage and names the exact root declaration it coexists with; new entries
 // need a comment on the row explaining why the root symbol stays.
 var autoScanNameSkip = map[string]map[string]bool{
-	"agentexec/cursor":  {"Launch": true},    // cursor export.go Launch is the ACP launch constructor alias; root managed.go Launch is the managed launch entry
-	"node/runtimerelay": {"Relay": true},     // subpkg Relay is the relay connection type; root attach.go Relay is the byte-copy pipe helper
-	"node/mcpcatalog":   {"Probe": true},     // subpkg Probe is the catalog probe func; root launcherprobe.go Probe is the launcher probe struct
-	"sessionexec":       {"Admission": true}, // subpkg Admission is the route admission; root node_methods.go Admission is the root request descriptor
+	"agentexec/cursor":  {"Launch": true},                                                             // cursor export.go Launch is the ACP launch constructor alias; root managed.go Launch is the managed launch entry
+	"node/runtimerelay": {"Relay": true},                                                              // subpkg Relay is the relay connection type; root attach.go Relay is the byte-copy pipe helper
+	"node/localext":     {"Probe": true, "MemoryFile": true},                                          // localext.Probe is the catalog probe func (absorbed mcpcatalog); root launcherprobe.go Probe is the launcher probe struct. localext.MemoryFile is the card engine's alias to its unexported shape; root memory.go keeps the manager-facing JSON wire record MemoryFile (frozen node record baseline) and converts at the seam.
+	"sessionexec":       {"Admission": true},                                                          // subpkg Admission is the route admission; root node_methods.go Admission is the root request descriptor
+	"hub/updateprogram": {"AdmitDirectSwitch": true},                                                  // package AdmitDirectSwitch is the home-rooted rule; root AdmitDirectSwitch is the public hubcli entry delegating to it
+	"hub/httpauth":      {"AdminCommand": true, "AdminConfig": true, "Machine": true, "Device": true}, // AdminCommand is the public hubcli CLI wrapper delegating to the package; AdminConfig is the root config alias ~20 test/config sites construct; Machine/Device are pre-existing root core types the moved wire aliases share names with
 }
 
 func TestMovedClustersStayOut(t *testing.T) {

@@ -441,17 +441,17 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"POST /api/v1/sessions/{mid}/{sid}/interrupt":      "path",
 		"POST /api/v1/sessions/{mid}/{sid}/queue":          "path",
 		"POST /api/v1/sessions/{mid}/{sid}/queue/send-now": "path",
-		"POST /api/v1/sessions/{mid}/{sid}/seen":           "path",
-		"POST /api/v1/sessions/{mid}/{sid}/rename":         "path",
-		"POST /api/v1/sessions/{mid}/{sid}/archive-idle":   "path",
-		"GET /api/v1/sessions/archive-idle/audit":          "manager",
-		"POST /api/v1/sessions/{mid}/{sid}/modes":          "path", // and only of a conversation its extension opened (extensionModeRefused)
-		"POST /api/v1/interactions/{id}/choose":            "path",
-		"POST /api/v1/interactions/{id}/resolve":           "path",
-		"POST /api/v1/interactions/{id}/reanswer":          "path", // pending: its card; no longer pending: its manager
-		"POST /api/v1/agents/sessions/{id}/messages":       "manager",
-		"POST /api/v1/agents/sessions/{id}/read":           "manager",
-		"GET /api/v1/machines":                             "own",
+		"POST /api/v1/sessions/{mid}/{sid}/seen":           "path", "POST /api/v1/sessions/{mid}/{sid}/unread-promote": "path", // promote: promoted=true on extension-opened session
+		"POST /api/v1/sessions/{mid}/{sid}/rename":       "path",
+		"POST /api/v1/sessions/{mid}/{sid}/archive-idle": "path",
+		"GET /api/v1/sessions/archive-idle/audit":        "manager",
+		"POST /api/v1/sessions/{mid}/{sid}/modes":        "path", // and only of a conversation its extension opened (extensionModeRefused)
+		"POST /api/v1/interactions/{id}/choose":          "path",
+		"POST /api/v1/interactions/{id}/resolve":         "path",
+		"POST /api/v1/interactions/{id}/reanswer":        "path", // pending: its card; no longer pending: its manager
+		"POST /api/v1/agents/sessions/{id}/messages":     "manager",
+		"POST /api/v1/agents/sessions/{id}/read":         "manager",
+		"GET /api/v1/machines":                           "own",
 		// The launcher list names nothing in the path: the relay's requestManager holds the extension to its own manager, whose manager answers for its own machines, and the manager redacts the extension's answer.
 		"GET /api/v1/launchers":              "manager",
 		"GET /api/v1/machines/{id}/metrics":  "path",
@@ -470,7 +470,11 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"GET /api/v1/assistant":              "manager",
 		"GET /api/v1/assistant/capabilities": "manager",
 		"GET /api/v1/assistant/entries":      "manager", // TestAssistantEntriesStayOnTokenManager
-		"GET /api/v1/style/resolve":          "manager", // the token manager's tone cards, relayed like every assistant route
+		// The voice extension's own calls, relayed to its manager like the other assistant routes (#35806).
+		"PUT /api/v1/assistant/live-calls/{id}": "manager", "DELETE /api/v1/assistant/live-calls/{id}": "manager",
+		// An extension's socket: frames projected to its manager's machines, conversations and cards (extension_socket.go).
+		"GET /api/v1/ws":            "own",
+		"GET /api/v1/style/resolve": "manager", // the token manager's tone cards, relayed like every assistant route
 		// The Health archive's reads (health.archive.read): the token manager's own archive, relayed like every assistant route; no selector reaches another manager's.
 		"GET /api/v1/assistant/health/archive/changes":      "manager",
 		"GET /api/v1/assistant/health/archive/samples":      "manager",
@@ -522,7 +526,7 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"GET /api/v1/assistant/placement/audit":             "manager",
 		"POST /api/v1/assistant/placement/{todo_id}/assign": "manager",
 		"POST /api/v1/assistant/placement/{todo_id}/defer":  "manager",
-		"GET /api/v1/todos":                                 "manager", "GET /api/v1/todos/{id}/decisions": "manager",
+		"GET /api/v1/todos":                                 "manager", "GET /api/v1/todos/{id}/decisions": "manager", "GET /api/v1/modules/personal-todos/items": "manager", // W2-S4 items read shares todos.read and is relayed to the token's selected manager
 		"GET /api/v1/todos/{id}": "manager", "GET /api/v1/todos/places": "manager", // TestTodoViewRoutesStayOnTheirManager
 		"GET /api/v1/todos/{id}/timeline": "manager", // TestTodoViewRoutesStayOnTheirManager
 		assistantwire.RouteTaskList:       "manager", // TestCoreTaskReadsRouteAndMergeByManager

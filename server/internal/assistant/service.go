@@ -21,12 +21,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/aisearch"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
-	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/captures"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/convorganize"
@@ -44,6 +44,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/machineresources"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
@@ -196,7 +197,6 @@ type Service struct {
 	nodeRecovery nodeRecoveryBook
 	// sendFanout: whom each conversation woke with conversation_send lately (conversation_fanout.go).
 	sendFanout         sendFanout
-	logical            logicalDeviceState
 	machineHandoffWake chan struct{}
 	a2aWake            chan struct{}
 	a2aLogicalWrites   chan struct{}
@@ -346,7 +346,7 @@ type Service struct {
 	// scheduleAskAfter's floor; tests shorten it, schedule_todo_evidence.go).
 	todoAskAfter time.Duration
 	// logicalInputClock is the clock a logical input's delivery deadline is checked against (logical_undelivered.go;
-	// nil: time.Now, tests set it).
+	// nil: time.Now, tests set it). The logicalhistory component reads it through its write port.
 	logicalInputClock func() time.Time
 	// machineNow is the clock collectMachineSnapshots checks sample freshness and silent-node age against (nil: time.Now, tests set it).
 	machineNow func() time.Time
@@ -564,7 +564,7 @@ type Service struct {
 	convAttention convAttentionComponentRef // the main conversation's silent-round unread cache (convattention_wire.go)
 	nextSug       suggestNextRef            // the hub-made next-message suggestions (suggestnext_wire.go)
 	askUp         escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
-	qTimeout      asktimeout.Book           // due questions left waiting for the owner (ask_timeout.go)
+	qTimeout      cardpolicy.Book           // due questions left waiting for the owner (ask_timeout.go)
 	// convswitchComponent is the conversation switch book's component, the Assistant's conversation batch switches
 	// (convswitch_wire.go: convswitch() reads it, and makes it for a Service a test builds as a literal).
 	convswitchComponent atomic.Pointer[convswitch.Component]
@@ -674,8 +674,8 @@ func New(o Options) *Service {
 	s.setStore(o.Store)
 	s.inbox.lang = func() i18n.Lang { return s.lang(context.Background()) }
 	s.remoteImages = remoteimage.New(remoteimage.Options{CacheDir: o.RemoteImageCache, Logf: o.Logf, DoH: func() string { return remoteimagehttp.DoH(s.repositoryConfig) }})
-	if _, ok := s.store().(logicalConversationStore); ok && s.devs != nil {
-		s.devs = &logicalDevices{Devices: s.devs, s: s}
+	if _, ok := s.store().(logicalhistory.LogicalConversationStore); ok && s.devs != nil {
+		s.devs = logicalhistory.NewLogicalDevices(s.devs, s.logicalHistory())
 	}
 	if s.logf == nil {
 		s.logf = func(string, ...any) {}
@@ -1228,6 +1228,9 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if channelStart && method == DeviceAssistantSend {
 		a.issued = true
 	}
+	if attempted, ok := ctx.Value(launchAttemptedKey{}).(*atomic.Bool); ok && attempted != nil {
+		attempted.Store(true)
+	}
 	res, err := s.callDevice(cctx, p)
 	if err != nil && sessionSend {
 		if sent, ok := params.(map[string]any); ok {
@@ -1282,7 +1285,7 @@ func logicalQueuedOrDup(res json.RawMessage) bool {
 		Delivered string `json:"delivered"`
 		Duplicate bool   `json:"duplicate"`
 	}
-	return json.Unmarshal(res, &r) == nil && (r.Delivered == logicalDeliveredLater || r.Duplicate)
+	return json.Unmarshal(res, &r) == nil && (r.Delivered == logicalhistory.LogicalDeliveredLater || r.Duplicate)
 }
 
 // appCall is an AppCall whose answer is read into out (nil: not read).
@@ -1498,6 +1501,11 @@ func (s *Service) publish(ctx context.Context) { s.publishSnapshot(ctx, true) }
 
 func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 	s.seedFleetSessionViews(ctx)
+	// A first load of the to-dos or the work writes, and a write publishes: it runs here, never under pubMu.build.
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		s.logf("assistant: snapshot: to-dos: %v", err)
+	}
+	s.loadWorkReport(ctx)
 	s.pubMu.build.Lock()
 	snap := s.snapshot(ctx)
 	s.pubMu.Lock()
@@ -1553,12 +1561,15 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 	origins, ok := s.conversationOrigins()
 	partial = partial || !ok
 	for id, o := range origins {
+		if cur := views[id]; cur != nil && cur.MachineID != "" && o.machine != "" && !s.sameMachine(cur.MachineID, o.machine) {
+			continue
+		}
 		v := view(id, o.machine)
 		v.Origin, v.OriginRef, v.OpenedBy = o.origin, o.ref, o.ext
-		// Inbox processing belongs to its item, not Recent. Keep the transcript reachable through the item and
-		// archived history, including after an instruction or a restart, without changing its saved origin.
+		// Inbox processing belongs to its item, not Recent; keep it archived without changing saved origin.
 		v.Archived = o.origin == OriginInbox && id != cfg.Main
 	}
+	partial = !s.origins.extAgents.OverlaySessionViews(ctx, s.store(), s.logf, views, s.sameMachine) || partial
 	for id, machine := range archived {
 		view(id, machine).Archived = true
 	}
@@ -1580,7 +1591,8 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 	return views, view, titles, partial
 }
 
-// snapshot reads the non-card parts; unreadable parts are left out of a partial snapshot.
+// snapshot reads the non-card parts; unreadable parts are left out of a partial snapshot. The to-dos and the work
+// must be loaded already (publishSnapshot): it only reads them, and is partial while they are not.
 func (s *Service) snapshot(ctx context.Context) Snapshot {
 	cfg := s.settings(ctx)
 	views, view, titles, partial := s.seedBookSessionViews(ctx, cfg)
@@ -1599,7 +1611,7 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	}
 	snap.Tasks = s.schedule().TaskViews(ctx)
 	snap.Partial = snap.Partial || snap.Tasks == nil
-	snap.Todos = s.todoReport(ctx)
+	snap.Todos = s.loadedTodoReport()
 	snap.Partial = snap.Partial || snap.Todos == nil
 	snap.Profile = s.profile(ctx, snap.Tasks, snap.Todos)
 	snap.Partial = snap.Partial || snap.Profile == nil
@@ -1618,7 +1630,7 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 			v.Undelivered = append(v.Undelivered, k.Shown()) // the owner's messages that could not go in (assistant/undelivered)
 		}
 	}
-	logicalKept, ok := s.logicalUndeliveredViews(ctx)
+	logicalKept, ok := s.logicalHistory().LogicalUndeliveredViews(ctx)
 	snap.Partial = snap.Partial || !ok
 	for key, q := range logicalKept {
 		v := view(key[1], key[0])
@@ -1630,8 +1642,8 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	if cfg.Main != "" { // Keep the machine supplied by earlier runtime fields when they created the row.
 		view(cfg.Main, cfg.mainRouteMachine()).Title = mainTitle // never its first message, a model's name or a rename (#1313)
 	}
-	s.kernel.Snapshot(ctx, &snap) // the modules' parts (the Inbox's), before snap.Work: fleetKeepSnapshot reads both
-	snap.Work = s.workReport(ctx) // before the cards: they are read back with it
+	s.kernel.Snapshot(ctx, &snap)       // the modules' parts (the Inbox's), before snap.Work: fleetKeepSnapshot reads both
+	snap.Work = s.loadedWorkReport(ctx) // before the cards: they are read back with it
 	snap.Partial = snap.Partial || snap.Work == nil
 	snap.Sessions = make([]SessionView, 0, len(views))
 	for _, v := range views {
@@ -1666,6 +1678,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.noteOrdinaryTurnStarted(ctx, r.SessionID)
 	s.rememberTaskCloseExcerpt(r, text)
 	s.rememberSessionActivity(ctx, r.MachineID, r.SessionID)
+	wasFolded := countEngagement && s.agentPrefs().IsFolded(r.MachineID, r.SessionID)
 	if countEngagement {
 		s.recordSessionUserMessage(ctx, r.MachineID, r.SessionID)
 	}
@@ -1695,7 +1708,8 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.withdrawWaitingCards(r.SessionID)
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)
-	if s.suggestDrop(r.MachineID, r.SessionID) || s.supervisedQuietUnreadEnabled() || s.agentPrefs().HideBackgroundUnread() { // a message went in: its suggestion is spent (suggest_next.go) and supervised quiet-unread surfaces
+	dropped, promoted := s.suggestDrop(r.MachineID, r.SessionID), s.agentPrefs().PromoteCaptured(ctx, r.MachineID, r.SessionID, wasFolded)
+	if dropped || promoted || s.supervisedQuietUnreadEnabled() || s.agentPrefs().UnreadQuietPolicy().Any() { // a message went in: its suggestion is spent (suggest_next.go) and quiet-unread surfaces
 		s.publishSessions(r.MachineID)
 	}
 	s.userSpoke(r.SessionID, clientMsgID)

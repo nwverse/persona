@@ -1760,7 +1760,9 @@ Closing is not durable merely because the card vanished: persist the interaction
     `settled` + `not_running`, or `turn_over_background` when background work still runs (#10828). Working, blocked and
     unknown states still take Esc; idle/done must also have a transcript with no open turn, so a stale host status cannot
     swallow a real Stop. The same guard covers host agents discovered during route refresh and outside tmux Claudes, and
-    `agent_interrupt` re-reads session status after phone confirmation.
+    `agent_interrupt` re-reads session status after phone confirmation. A caller that counts every error as a failed stop
+    misreads `turn_over_background`, which is an outcome: custody release reports the turn as over, and the node recovery
+    sweep's freeze leaves that Agent at work instead of reporting it as unresumable to the supervisor (#35533).
   - Not guarded: the `/effort` picker (`node/modes.go`) sends `esc` when it could not recognize the picker within its own
     timeout (`_ = n.sendKeys(ctx, pane, "esc")` before returning "没打开思考强度的选择器…"), right after `/effort` was typed
     and submitted. On a version without `/effort` the box is idle at that moment — exactly the case above. It also sends
@@ -2118,8 +2120,14 @@ Signals that only cover a sign-out or a missing model miss the common case (#178
 account because the first one ran out of quota, discovery never fails, and every turn fails with `RESOURCE_EXHAUSTED`.
 A caller that retries every few minutes keeps the stale process from ever idling out. On macOS the sign-in lives in the
 login keychain, so a check on `antigravity-oauth-token` never fires there. Stamp where the CLI keeps its sign-in by
-metadata only (file stat, keychain item dates), compare it per process, treat quota and sign-in errors as a reason to
-replace, rate-limit that, and remember that terminal `agy` sessions on the old account write it back too.
+metadata only (file stat, keychain item dates) and compare it per process. Rate-limit replacement on a sign-in
+failure and remember that terminal `agy` sessions on the old account write it back too.
+
+Quota alone can leave perfectly good credentials in the worker (#19409). Recycling it on every quota error
+disrupts other conversations and spends the same exhausted account again. Pause automatic compaction across
+the affected launcher's conversations. A concurrency limit still lets a long queue run back to back, so reserve
+one recovery probe before starting it and pace the backlog only after its final success. Keep that decision
+outside the session record, which can change or disappear during the pause.
 
 ## Saving to the keyring deletes agy's token file (#19904)
 

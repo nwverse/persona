@@ -110,7 +110,7 @@ The assistant's two tools (descriptions in `server/internal/prompts/mcp/computer
   - With `app` (legacy fallback): `list_windows` for the app's windows. With one process, `cua.getApp(app)` in `run_script` finds its frontmost window (Cua Driver's own lookup); with several, the manager chooses (below). Then `get_window_state`: accessibility tree (markdown) plus screenshot.
   - With `pid` or `window_id`: that process's best window, or that window.
   - Without any: `get_accessibility_tree` (on-screen Apps and windows) plus `get_desktop_state` (full-screen screenshot).
-  - With `diff: true`: the node compares pixels against the session's previous frame (64×64 Tile Diff in `node/nodekit/screenshot_diff.go`). An unchanged screen omits the image (`unchanged: true`, appended `[visual: unchanged]`); a localized change crops and encodes only the padded `dirty_rect` (`[visual: dirty_rect=(x,y,w,h) full=WxH]`). A `zoom_region: {x, y, width, height}` request takes precedence over diff and returns a PNG crop clipped to the screenshot. An empty intersection returns the full image. Zoom does not update the comparison frame.
+  - With `diff: true`: the node compares pixels against the session's previous frame (64×64 Tile Diff in `modules/computer-use/nodecua/screenshot_diff.go`). An unchanged screen omits the image (`unchanged: true`, appended `[visual: unchanged]`); a localized change crops and encodes only the padded `dirty_rect` (`[visual: dirty_rect=(x,y,w,h) full=WxH]`). A `zoom_region: {x, y, width, height}` request takes precedence over diff and returns a PNG crop clipped to the screenshot. An empty intersection returns the full image. Zoom does not update the comparison frame.
 - **`computer_run {machine, steps | script, app?, pid?, window_id?, observe?, observe_diff?, timeout_ms?}`**
   - `steps` → `run_steps`: a sequence of actions, finding targets by role and name or `element_token`; stops on the first failure. `pid` / `window_id` (or the process chosen of an app with several) go to `run_steps` as the default window of steps that name none. Passing `observe_diff: true` forwards top-level `diff: true` on `computer.call` to compare any screenshot the driver returns with the last observation. A first frame, a resize or a large change returns a full image.
   - `script` → `run_script`: JS with loops and conditions, up to 120 seconds. Not with `pid` / `window_id`.
@@ -156,10 +156,10 @@ The assistant's two tools (descriptions in `server/internal/prompts/mcp/computer
     comes 5 minutes or more after that restart with no word from the owner since. That call is taken for an
     idled-out session.
   - The node takes `start_session` only for the call's own label and with no other arguments.
-- **Resident `cua-driver mcp` pool and daemon health cache (`node/nodekit/cua_mcp.go`, `node/computer.go`)**:
+- **Resident `cua-driver mcp` pool and daemon health cache (`modules/computer-use/nodecua/cua_mcp.go`, `modules/computer-use/nodecua/computer.go`)**:
   - Instead of spawning `cua-driver status` + `cua-driver call` on every step and round-tripping PNGs through temp files, the node caches daemon liveness for a short TTL (invalidated immediately on any failure) and reuses a resident `cua-driver mcp` stdio JSON-RPC client per binary (auto-initializing, recovering on crash, and reaping after idle timeout).
   - Older `cua-driver` binaries that lack `mcp` or fail `initialize` fall back automatically to stateless `cua-driver call --screenshot-out-file`, retaining the old transport. After a disconnect, only read-only tools can be replayed. Secret fills always use the one-shot transport.
-- **Visual deltas, ROI zoom, and backward compatibility (`node/nodekit/screenshot_diff.go`, `extmgr/computer.go`)**:
+- **Visual deltas, ROI zoom, and backward compatibility (`modules/computer-use/nodecua/screenshot_diff.go`, `extmgr/computer.go`)**:
   - `proto.ComputerResult` adds `omitempty` fields (`unchanged`, `dirty_rect`, `full_width`, `full_height`, `pid`, `window_id`, `ambiguous`). When absent, hub output is byte-for-byte identical to previous releases.
   - When `diff: true` / `observe_diff: true` or `zoom_region` is used, `computerResult` omits the image on `unchanged: true` (appending `[visual: unchanged]`) or attaches the cropped ROI image with `[visual: dirty_rect=(x,y,w,h) full=WxH]`, keeping assistant turns append-only for prompt prefix/KV-cache efficiency.
 
@@ -573,7 +573,10 @@ picture (from #3067's frames: 0.27–0.31 Mbit/s as HEVC at SSIM ≥ 0.98, again
 input, the clipboard and as the fallback; only the picture moves to video. The iPhone offers it for a Mac whose node
 advertises `screen_video`, which a node does once it has the helper (the picture switcher in ⋯ stays hidden
 otherwise). The web plays it too (Chrome, Edge and Safari as HEVC, Firefox as H.264; "Browser" below). The Mac app and
-Android don't decode video yet: they keep RFB and show no switcher.
+Android don't decode video yet: they keep RFB and show no switcher. A Windows computer offers the same channel
+through the Rust helper in `native/persona-screen` (DXGI, Windows.Graphics.Capture or GDI capture + Media
+Foundation encoding), on the same wire ("Linux and
+Windows desktops" below).
 
 - **Persona Screen** (`apple/PersonaLink/Sources/PersonaScreen`, `apple/Packages/PersonaScreenCore`): a Swift helper app inside
   Persona Link.app (`Contents/Helpers/Persona Screen.app`, bundle id `<link id>.screen`) that captures one display
@@ -618,7 +621,8 @@ Android don't decode video yet: they keep RFB and show no switcher.
     and a keyframe; no new `hello`); a new display or codec restarts capture with a fresh `hello`, `format` and keyframe. `paused` says why capture stopped (`permission`, `locked`, `login_window`,
     `display_gone`, `busy`); when the Mac unlocks it sends `resumed` and starts again. The stream closing ends the
     helper.
-- **Node** (`screen.dial {id, pair, keep_awake, x264}`, `node/screen.go`, `node/screenhelper.go`): starts the helper and
+- **Node** (`screen.dial {id, pair, keep_awake, x264}`, `internal/modules/screen-share/nodescreen/screen.go`,
+  `internal/modules/screen-share/nodescreen/screenhelper.go`): starts the helper and
   joins its socket to the stream, or refuses with `video_unavailable` (no helper or no permission), `not_signed_in` (no
   RFB stream with this `pair` past Screen Sharing's SecurityResult) or `busy` (two streams already open). It binds the
   video to the signed-in 5900 stream carrying the same `pair` and follows that handshake's security types (30, 2, 1)
@@ -1121,7 +1125,7 @@ scrolling stays on RFB's notches.
   (CGMomentumScrollPhase: 0 none, 1 begin, 2 continue, 3 end), three reserved bytes, then dy and dx as `f32` Mac points
   (> 0 shows what is above or to the left, as the RFB wheel's up and CGEvent's axes). Another version is refused, never
   guessed at. The node hands the helper the same 16 bytes.
-- **The node** (`node/rfbinput.go`, `node/inputhelper.go`): on a Mac every paired 5900 stream (after the login observer)
+- **The node** (`internal/modules/screen-share/nodescreen/rfbinput.go`, `node/inputhelper.go`): on a Mac every paired 5900 stream (after the login observer)
   is read on the phone's side.
   - **The handshake** is followed as the bytes go by. With types 1, 2 and 30, macOS's Screen Sharing speaks plain RFB
     after the login (type 30's key length comes from Screen Sharing's own bytes). With Apple's other types (33, 35, 36)
@@ -1178,7 +1182,7 @@ comes back in 1.5–2.8 ms p50 (1.7–4.5 ms p95), against VideoToolbox's 7–8 
   command-line arguments as communication between separate programs. Never `dlopen` libx264 or libavcodec into the
   helper: that makes one program with them, and code the user installed would run inside the process that holds the
   Screen Recording grant. Docs may tell the user to install ffmpeg (`brew install ffmpeg`); nothing installs it for them.
-- **Finding ffmpeg** (node, `node/screenx264.go`): at fixed paths only, `/opt/homebrew/bin`, `/usr/local/bin` and
+- **Finding ffmpeg** (node, `internal/modules/screen-share/nodescreen/screenx264.go`): at fixed paths only, `/opt/homebrew/bin`, `/usr/local/bin` and
   `/opt/local/bin`, never `PATH`. One counts when `-encoders` lists libx264 and a 3-frame self-test through the
   helper's command line gives back 3 FLV frames, the first a keyframe. A pass is kept for the file's path, size and
   modification time (a `brew upgrade` is tested again; a probe takes about 0.15–0.3 s); a failure is tried again after
@@ -1314,7 +1318,7 @@ keeps its notice, `THIRD_PARTY_NOTICES.md`).
 - **Ending**: when the node closes the socket (the phone sent `stop`, its RFB stream ended, or the node went away) or the
   helper gets SIGTERM, it puts every window back, lets the display go, waits until it is offline and sets back what moved.
   A display let go while the Mac's monitor sleeps goes offline only when it wakes (Snug).
-- **Node** (`phonescreen.go`): `screen.phone {pair, op, width, height, pid, window}` with `op` start, windows, place or
+- **Node** (`internal/modules/screen-share/nodescreen/phonescreen.go`): `screen.phone {pair, op, width, height, pid, window}` with `op` start, windows, place or
   stop. Like the video channel it needs the RFB stream carrying `pair` open and signed in (`not_signed_in`), allows one
   session per Mac (`busy` for another pair), and attaches the session to that stream, so it ends when the stream does.
   Requests go to the helper one at a time; one that takes longer than its limit (start 30 s, place 30 s, windows 15 s)
@@ -1363,20 +1367,23 @@ keeps its notice, `THIRD_PARTY_NOTICES.md`).
   yet. With displays of mixed scales chained away from the main display, RFB may still not find the virtual display
   (video captures it by id either way).
 
-## Linux desktops
+## Linux and Windows desktops
 
-A Linux computer's own desktop can be viewed and controlled from the app over VNC (#18142), independently of Cua
-Driver and the plugins `cua` and `ego`, and without any of a Mac's controls (no displays, video channel, Phone Screen,
-pixel scrolling, clipboard extras or unlock).
+A Linux or Windows computer's own desktop can be viewed and controlled from the app over VNC, independently of Cua
+Driver and the plugins `cua` and `ego`, and without any of a Mac's controls (no displays, Phone Screen,
+pixel scrolling, clipboard extras or unlock). A Windows computer with the Persona Screen helper also offers the
+hardware video channel ("Windows video channel" below).
 
 - **Capability report (node).** `desktop.status` reads the RFB handshake of a server on the node's loopback: its
   greeting and the security types it offers. It never chooses a type, signs in, keeps a credential or opens a
   listener (`server/internal/node/desktop.go`). The port is configurable: `PERSONA_DESKTOP_VNC_PORT` in the node's
   environment names it, and only it is checked; without it the node checks 5900 (the documented default, display
   `:0`) then 5901-5909 (displays `:1`-`:9`, where TigerVNC's `vncserver` puts a desktop) and reports the first that
-  greets, with its `port`.
-- **Projection (manager, hub).** While the `screen-share` module is on, the manager asks each online Linux node when
-  it connects and when the machine page asks (`GET /api/v1/machines/{mid}/desktop`), and reports
+  greets, with its `port`. On Windows the node runs in the signed-in user's session (`persona-link install`'s
+  scheduled task), so the same loopback probe reaches a VNC server installed there (TightVNC, TigerVNC or UltraVNC,
+  5900 by default).
+- **Projection (manager, hub).** While the `screen-share` module is on, the manager asks each online Linux or Windows
+  node when it connects and when the machine page asks (`GET /api/v1/machines/{mid}/desktop`), and reports
   `proto.Machine.desktop` `{vnc, port?, version?, security_types?, checked?}` (`server/internal/extmgr/desktop.go`).
   An offline computer reports no VNC. A server that greeted sets the report's `screen_port`, so the hub's existing
   port relay (`…/ports/{port}/connect`, a full device only) opens that one port and no other for the computer
@@ -1391,8 +1398,28 @@ pixel scrolling, clipboard extras or unlock).
   can do (the first type noVNC knows in the server's order; XVP counts as unsupported, since noVNC also wants a
   target the form does not ask for); the setup or unsupported line otherwise. `/screen/<mid>` asks the node again (`GET …/desktop`) and opens the
   hub's port relay on the reported port (5900 only when none is reported) with the page's own token, drawn by noVNC
-  with no displays menu or video channel. A server that asks for a password only (VNC Authentication) gets no
+  with no displays menu, and a video channel only where the desktop advertises one. A server that asks for a
+  password only (VNC Authentication) gets no
   account field; the account is guessed from `/home/<name>` when one is asked for.
+- **Windows.** The VNC server's own sign-in is in front of the picture, as on Linux: VNC Authentication (type 2, a
+  password) or no authentication (type 1) are the sign-ins every client can do, so the server should offer one of
+  them and listen on loopback or the LAN only. The Windows node is a user-session process with no administrator
+  rights, so the desktop is reachable while the user stays signed in, and the secure desktop (UAC prompts, the lock
+  screen, Ctrl+Alt+Del) is outside what a VNC server running as that user can show or control. Without the
+  Persona Screen helper (below) the picture is the VNC server's own encoding, drawn by the app's RFB client and
+  by noVNC on the web. This path has not been checked on a real Windows machine.
+- **Windows video channel.** A Windows node whose screen-share module finds the Persona Screen helper
+  (`native/persona-screen`: `persona-screen.exe` next to the node's executable or in `~/.persona/bin`;
+  `PERSONA_SCREEN_HELPER` names it) advertises `screen_video` in `desktop.status`, and the hub projects it in
+  `Machine.desktop.screen_video`. The helper captures the desktop with DXGI desktop duplication (or with
+  Windows.Graphics.Capture, or GDI, where the desktop has no DXGI output), scales and
+  converts to NV12 with the D3D11 video processor, and encodes with the Media Foundation hardware encoder (H.264
+  High, HEVC Main where the GPU offers one) in low-latency mode. It speaks the same video wire as the Mac's
+  Persona Screen, so the node joins it to the pair's screen session (`screenhelper_stream.go`), the phone and
+  the browser decode it as they do a Mac's, and the tier and adaptation rules are the same. Input, clipboard and
+  the fallback picture stay on RFB (the VNC server above), and the helper pauses with `locked` on the secure
+  desktop. **Not checked on a real Windows machine yet**: the helper's portable core is covered by tests and
+  its Windows backends type-check for `x86_64-pc-windows-msvc`; nothing has run on Windows.
 
 The node's report is a tested RFB handshake, not an authenticated session: whether the sign-in and the first frame
 work is only known once the live screen connects with the user's password.
@@ -1530,7 +1557,7 @@ Flags used:
   - This is a heuristic, with possible false positives and missed inputs. It cannot predict script effects or see actions outside the hooks. A process tracks up to 512 sessions, expires inactive input on access after ten minutes, and retains recent terminal or unresolved input fragments in memory. A declined card does not advance history. History describes approved attempts, including ones that may later fail at the driver. Do not log input or clipboard contents.
   - LCU: a native-app question about one of them is declined without a card (`lcuconfirm.NativeApp`). App-less steps already fail there.
   Each refusal tells the model which case applies and what can still be done: only the protected app is off limits, for example "System Settings is on top where this would click; act by `element_token`, or ask the user to move it out of the way or close it". When an app is named or aimed at, the model is told the user does that themselves, on the Mac or through the live screen, and not to retry. The hub log says which rule refused it and the app's name, and nothing else of the call.
-  - **The Agents' own Cua Driver** (#4349, `server/internal/node/cua_gate.go`): in the sessions Persona starts on a Mac, a PreToolUse hook on Cua Driver's MCP tools (`mcp__<server>__<tool>`, any server name with "cua" in it) and on Bash commands that run `cua-driver call` applies the same check on the computer, at once, with no card. Reads pass without a look. A script whose apps can't be read is denied, and so is a `cua-driver call` whose arguments aren't in the command, or one the gate can't follow (a heredoc, a subshell). `cua-driver` counts only where it is the program run (after variable assignments, `env` / `sudo` and the like, or inside `sh -c`), so a `grep` or a commit message that mentions it is no call.
+  - **The Agents' own Cua Driver** (#4349, `server/internal/modules/computer-use/nodecua/cua_gate.go`): in the sessions Persona starts on a Mac, a PreToolUse hook on Cua Driver's MCP tools (`mcp__<server>__<tool>`, any server name with "cua" in it) and on Bash commands that run `cua-driver call` applies the same check on the computer, at once, with no card. Reads pass without a look. A script whose apps can't be read is denied, and so is a `cua-driver call` whose arguments aren't in the command, or one the gate can't follow (a heredoc, a subshell). `cua-driver` counts only where it is the program run (after variable assignments, `env` / `sudo` and the like, or inside `sh -c`), so a `grep` or a commit message that mentions it is no call.
   - **Not covered**:
     - what a script does with a window it finds once it is running;
     - a window that appears during a batch. The manager checks before dispatch, including for the token sequences described above;
@@ -1548,7 +1575,7 @@ Flags used:
   - The hub includes the setting in `computer.call`; the node counts click steps in `run_steps` (`click`, `double_click`, `right_click`, accepting both `{"click": {…}}` and `{tool, args}`). If sound is required, plays a system sound once (`afplay /System/Library/Sounds/Tink.aiff`, without waiting), once per call: Cua runs the steps as a batch, so the node doesn't know each click's timing.
   - Not covered: clicks in `run_script` (inside its process), and the computer Agent's own Cua MCP (bypasses node).
 - **Show Agent Cursor** (implemented, `cua` extension `show_cursor`): on by default, so VNC viewers can see where it clicks.
-  - Cursor overlay belongs to Cua's background process and is determined at startup; `cua-driver config` can't change it (`agent_cursor.enabled` read-only). Disabling stops it and restarts with `open -g -b com.trycua.driver --args serve --no-overlay` (`computer.cursor` in `node/cua_extras.go`), also used when the node starts it later. In-progress operations are briefly interrupted; the setting says so.
+  - Cursor overlay belongs to Cua's background process and is determined at startup; `cua-driver config` can't change it (`agent_cursor.enabled` read-only). Disabling stops it and restarts with `open -g -b com.trycua.driver --args serve --no-overlay` (`computer.cursor` in `modules/computer-use/nodecua/cua_extras.go`), also used when the node starts it later. In-progress operations are briefly interrupted; the setting says so.
   - Hub sends on settings change and node connection (`extmgr/computer_cursor.go`): configured value only on machines enabled for the extension, "on" for other Macs.
   - "On" only undoes what this node disabled; Cua started by the user with `--no-overlay` isn't touched. No restart if the process already matches or isn't running.
   - Computer Agents' own Cua MCP uses the same background process, so their cursor is disabled too.
@@ -1578,8 +1605,8 @@ Follow the order above, one PR per area. Item 6 can go with b, or a separate sma
 ## Verification
 
 - **Unit tests**:
-  - `server/internal/node/computer_test.go`: parsing, readiness, `computer.call` through a fake cua-driver script (arguments, session name, screenshots, rejected tools).
-  - `server/internal/node/computer_install_test.go`: fake download source and installer, verifies all three scripts run from disk, arguments/environment, telemetry off, permission grant afterward, rejection of non-installer scripts, cancellation.
+  - `server/internal/modules/computer-use/nodecua/computer_test.go`: parsing, readiness, `computer.call` through a fake cua-driver script (arguments, session name, screenshots, rejected tools).
+  - `server/internal/modules/computer-use/nodecua/computer_install_test.go`: fake download source and installer, verifies all three scripts run from disk, arguments/environment, telemetry off, permission grant afterward, rejection of non-installer scripts, cancellation.
     `PERSONA_CUA_INSTALLER_CHECK=1` downloads and checks only against real cua.ai (passed 2026-11-04).
   - `server/internal/extmgr/computer_test.go`: extension off by default, per-machine enabling, tools appear/disappear, calls through a fake node, denied confirmation.
   - `apple/PersonaTests/ComputerTests.swift`: machine `computer` field, Chinese tool names, readable steps, latest operation considered running before result arrives.
