@@ -29,14 +29,6 @@ func ScheduleHealth(ctx context.Context, src ScheduleReader, now time.Time, web 
 	if err != nil {
 		return nil
 	}
-	if held, ok := src.(interface{ RadarHeldTaskIDs() map[string]bool }); ok {
-		for id := range held.RadarHeldTaskIDs() {
-			if sending == nil {
-				sending = make(map[string]bool)
-			}
-			sending[id] = true
-		}
-	}
 	failures := schedule.UnresolvedFailures(tasks, runs, now.Add(-7*24*time.Hour))
 	failures = append(failures, missedRoutineFailures(tasks, runs, sending, now)...)
 	return schedule.RadarObservations(failures, func(id string) (schedule.RadarTodo, bool) {

@@ -56,17 +56,3 @@ func (s *Component) ackRadarAlert(ctx context.Context, self string, args json.Ra
 	s.BroadcastSchedule()
 	return "The current radar alert is acknowledged and cleared. A later occurrence can still alert.", nil
 }
-
-// RadarHeldTaskIDs reports routines deliberately waiting for their owner's conversation to become idle.
-func (c *Component) RadarHeldTaskIDs() map[string]bool {
-	now := c.scheduleNow()
-	c.sched.Mu.Lock()
-	defer c.sched.Mu.Unlock()
-	out := make(map[string]bool)
-	for id, until := range c.sched.held {
-		if until.After(now) {
-			out[id] = true
-		}
-	}
-	return out
-}
