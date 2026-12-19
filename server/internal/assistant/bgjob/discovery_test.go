@@ -67,9 +67,9 @@ func TestLongRunningDiscoveryEnrollsOnceAndPreservesExistingRows(t *testing.T) {
 	probe := modeladapt.Registration(w.Job{ProbeKind: "extension_rpc", ProbeTarget: "alpha",
 		ProbeSpec: w.ProbeSpec{JobKey: "job-disabled"}})
 	disabled := w.Job{ID: "existing", DedupKey: probe.DedupKey, Enabled: false, Revision: 2}
-	f.jobs[disabled.ID] = disabled
+	f.jobs[string(disabled.ID)] = disabled
 	m.ensureLongRunningJob(t.Context(), f, f, "alpha", "job-disabled", "bg", now)
-	if got := f.jobs[disabled.ID]; got.Enabled || got.Revision != 2 {
+	if got := f.jobs[string(disabled.ID)]; got.Enabled || got.Revision != 2 {
 		t.Fatalf("existing disabled row was changed: %+v", got)
 	}
 }

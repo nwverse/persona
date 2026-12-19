@@ -108,7 +108,7 @@ func (t *rateTracker) observe(id w.JobID, s w.JobSnapshot, now time.Time, latche
 	delta := count - line.lastCount
 	line.lastAt, line.lastCount = now, count
 	advanced := delta > 0
-	baselineRate, baselineDelta, span, ready := line.baseline(now)
+	baselineRate, baselineDelta, _, ready := line.baseline(now)
 	if !ready {
 		line.append(rateSample{at: now, delta: delta, rate: float64(delta) / dt.Minutes()})
 		return rateVerdict{hold: latched, advanced: advanced}
