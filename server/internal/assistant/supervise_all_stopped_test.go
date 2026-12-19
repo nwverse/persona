@@ -292,7 +292,7 @@ func TestGoldenAllStopped(t *testing.T) {
 	if !strings.Contains(supervisor, "all participants"+facts) || !strings.Contains(supervisor, entries[0].Detail) {
 		t.Fatalf("supervisor lost the shared diagnosis or member statements: %s", supervisor)
 	}
-	if strings.Contains(supervisor, action) {
+	if strings.Contains(strings.ToLower(supervisor), strings.ToLower(action)) {
 		t.Fatal("supervision event repeated the handling policy")
 	}
 	if !strings.Contains(prompts.RenderSupervisionInstructions(), action) {

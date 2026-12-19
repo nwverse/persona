@@ -6,7 +6,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"go/types"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -75,8 +74,7 @@ func TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices(t *testing.T) {
 			}
 			if call, ok := a.X.(*ast.CallExpr); ok {
 				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "DeviceLayer" {
-					t.Errorf("%s: a type assertion on the Host's DeviceLayer misses what logicalDevices does not promote: "+
-						"assert on the Host's PhysicalDeviceLayer()", fset.Position(a.Pos()))
+					t.Errorf("%s: a type assertion on the Host's DeviceLayer misses what logicalDevices does not promote: assert on the Host's PhysicalDeviceLayer()", fset.Position(a.Pos()))
 				}
 				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Nodes" || sel.Sel.Name == "Devs") {
 					t.Errorf("%s: a type assertion on the Host's %s misses what logicalDevices does not promote: "+
@@ -89,7 +87,8 @@ func TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices(t *testing.T) {
 				return true
 			}
 			if star, ok := a.Type.(*ast.StarExpr); ok {
-				if name := types.ExprString(star.X); name == "logicalDevices" || name == "logicalhistory.LogicalDevices" {
+				id, alias := star.X.(*ast.Ident) // the wrapper by the root's alias, or by its logicalhistory name (#35687)
+				if moved, ok := star.X.(*ast.SelectorExpr); alias && id.Name == "logicalDevices" || ok && moved.Sel.Name == "LogicalDevices" {
 					return true
 				}
 			}
