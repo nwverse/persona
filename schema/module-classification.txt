@@ -727,6 +727,7 @@ go server/internal/cronrule core
 go server/internal/db core
 go server/internal/db/dbtest core
 go server/internal/db/lockhealth core
+go server/internal/db/settingmap core
 go server/internal/deeplink core
 go server/internal/depguard core
 go server/internal/devicecontrol core
