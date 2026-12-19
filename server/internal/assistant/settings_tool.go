@@ -342,11 +342,9 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		{Setting: settings.ManagerEntry("assistant.idle_auto_compact", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.idleAutoCompact(ctx)), nil },
 			set: s.setIdleAutoCompact},
-		{Setting: settings.ManagerEntry("assistant.idle_auto_compact_main_leads_only", getSet),
-			get: func(ctx context.Context) (string, error) {
-				return fmt.Sprint(idleAutoCompactMainLeadsOnlyOf(s.settings(ctx))), nil
-			},
-			set: s.setIdleAutoCompactMainLeadsOnly},
+		s.offByDefaultBoolSetting("assistant.idle_auto_compact_main_leads_only",
+			"assistant-settings_tool.change_idle_auto_compact_main_leads_only", getSet,
+			func(v *Settings) **bool { return &v.IdleAutoCompactMainLeadsOnly }),
 		s.autoFreshSegmentSetting(getSet),
 		{Setting: settings.ManagerEntry("assistant.idle_auto_compact_minutes", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.idleAutoCompactMinutes(ctx)), nil },
@@ -1267,19 +1265,6 @@ func (s *Service) setIdleAutoCompact(ctx context.Context, raw json.RawMessage) (
 		return i18n.T(l, "assistant-settings_tool.change_idle_auto_compact", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.IdleAutoCompact },
 		"Idle compaction setting saved (%v).")
-}
-
-func (s *Service) setIdleAutoCompactMainLeadsOnly(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	var value *bool
-	if err := json.Unmarshal(raw, &value); err != nil || value == nil {
-		return nil, i18n.Err("assistant-settings_tool.bad_idle_auto_compact_main_leads_only")
-	}
-	return s.setBoolSetting(ctx, raw, func(ctx context.Context) bool {
-		return idleAutoCompactMainLeadsOnlyOf(s.settings(ctx))
-	}, i18n.T(s.lang(ctx), "assistant-settings_tool.idle_auto_compact_main_leads_only_unchanged"), func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_idle_auto_compact_main_leads_only", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.IdleAutoCompactMainLeadsOnly },
-		"Idle compaction main/leads-only setting saved (%v).")
 }
 
 func (s *Service) setIntSetting(ctx context.Context, raw json.RawMessage, valid func(int) bool, badKey string, before int, unchanged bool, unchangedKey, changeKey string, tokenFormat bool, field func(*Settings) **int, savedKey string) (*ownChange, error) {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -368,14 +369,13 @@ func (p *assistantProc) idleCompactable() bool {
 // side chats go straight to their idle release. Task Agents (a persisted task id) keep their existing behaviour. The
 // switch travels in the same node.configure agy_idle_compaction policy as the Antigravity thresholds.
 func (n *Node) idleReleaseCompactionSuppressed(id string) bool {
-	if !n.agyIdleCompactionPolicy().AssistantMainLeadsOnly {
-		return false
-	}
+	policy := n.agyIdleCompactionPolicy()
 	st, ok := n.state.get(id)
 	if !ok {
 		return false
 	}
-	return !st.IsMain && !st.IsLeader && st.TaskID == ""
+	return compactbeforeinput.ReleaseCompactionSuppressed(
+		policy.AssistantMainLeadsOnly, st.IsMain, st.IsLeader, st.TaskID != "")
 }
 
 // compactIdle sends /compact to an idle process before releasing it and reports it as session maintenance.

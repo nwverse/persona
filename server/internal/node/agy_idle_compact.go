@@ -269,9 +269,7 @@ func (n *Node) agyIdleLimits(p assistantwire.AgyIdleCompaction, id string, assis
 	}
 	// Opt-in: one-off Assistant conversations skip the proactive idle backstop and are released by their own lifecycle
 	// without an idle compaction. Main/lead chats and task Agents are untouched; the warm/pre-input gate stays on.
-	if assistant && !mainOrLead && p.AssistantMainLeadsOnly {
-		limits.idleBackstopOff = true
-	}
+	limits.idleBackstopOff = compactbeforeinput.MainLeadsOnlyIdleBackstop(p.AssistantMainLeadsOnly, assistant, mainOrLead)
 	return limits
 }
 
