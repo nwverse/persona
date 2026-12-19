@@ -265,8 +265,10 @@ test.describe("Classic scrollbars and status-line clipping (#32047)", () => {
       await expect(page.locator("[data-status-line-menu]")).toBeVisible();
     });
 
+    const COARSE_VIEWPORTS = [{ width: 1280, height: 720 }, { width: 768, height: 1024 }, { width: 390, height: 844 }, { width: 360, height: 740 }];
+
     // The strip's coarse-pointer padding must not let its touch areas reach over the composer above (#34781).
-    for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 }]) {
+    for (const viewport of COARSE_VIEWPORTS) {
       test(`composer toolbar keeps its taps over the status line touch areas (${viewport.width}px)`, async ({ openApp }) => {
         const page = await openApp({
           viewport,
@@ -340,6 +342,101 @@ test.describe("Classic scrollbars and status-line clipping (#32047)", () => {
         // The status line keeps its own touch area below its controls.
         const box = (await workspace.boundingBox())!;
         expect(await tap(box.x + box.width / 2, box.y + box.height + 6)).toBe("status-line");
+      });
+    }
+
+    // The top-edge clip that keeps the composer's taps (#34781) must not cut the status line's own touch areas below
+    // 44 px or clip its focus rings (#34838).
+    for (const viewport of COARSE_VIEWPORTS) {
+      test(`status line controls keep 44 px touch areas and whole focus rings under the top-edge clip (${viewport.width}px)`, async ({ openApp }) => {
+        const page = await openApp({
+          viewport,
+          path: `/s/${MACHINE.id}/${AGENT_ID}`,
+          storage: { "persona.language": "zh-Hans", "persona.labs.session_insights": "1" },
+          apiOverride: makeApiOverride(makeConversations()),
+        });
+        const statusRoot = page.locator("[data-refined-status-line]");
+        await expect(statusRoot.locator("[data-composer-source]").first()).toBeVisible();
+
+        const measure = () => page.evaluate(() => {
+          const root = document.querySelector<HTMLElement>("[data-refined-status-line]")!;
+          const strip = root.querySelector<HTMLElement>(".overflow-x-auto")!;
+          const sr = strip.getBoundingClientRect();
+          // Controls whose middle is in view (the strip scrolls sideways; the rest are measured once scrolled to).
+          const controls = [...root.querySelectorAll<HTMLElement>("a, button")].filter((c) => {
+            const r = c.getBoundingClientRect();
+            const x = r.left + r.width / 2;
+            return r.width > 0 && r.height > 0 && x > 0 && x < innerWidth && (!strip.contains(c) || (x > sr.left && x < sr.right));
+          });
+          return {
+            stripScrolls: strip.scrollHeight > strip.clientHeight,
+            controls: controls.map((c) => {
+              const r = c.getBoundingClientRect();
+              const x = r.left + r.width / 2;
+              const on = (y: number) => {
+                const hit = document.elementFromPoint(x, y);
+                return Boolean(hit && c.contains(hit));
+              };
+              // The run of points through the control's middle that land on it: its touch area's height.
+              let top = Math.round(r.top + r.height / 2);
+              let bottom = top;
+              while (top > 0 && on(top - 1)) top--;
+              while (bottom < innerHeight - 1 && on(bottom + 1)) bottom++;
+              return { name: c.getAttribute("aria-label") ?? c.textContent?.trim() ?? c.tagName, touchHeight: bottom + 1 - top };
+            }),
+          };
+        });
+        // Each control's 2 px focus outline against every box that clips it: overflow boxes, the root's top-edge
+        // clip-path and the viewport. Room under 0 on an edge is a clipped ring.
+        const ringRoom = async () => {
+          const rooms: string[] = [];
+          for (let index = 0; index < await statusRoot.locator("a, button").count(); index++) {
+            const control = statusRoot.locator("a, button").nth(index);
+            if (!(await control.isVisible())) continue;
+            await page.keyboard.press("Shift");
+            await control.evaluate((el: HTMLElement) => el.focus());
+            const room = await control.evaluate((el) => {
+              if (!el.matches(":focus-visible")) return "no focus-visible";
+              const cs = getComputedStyle(el);
+              const ring = (parseFloat(cs.outlineWidth) || 0) + (parseFloat(cs.outlineOffset) || 0);
+              const r = el.getBoundingClientRect();
+              const strip = el.closest<HTMLElement>(".overflow-x-auto");
+              const sr = strip?.getBoundingClientRect();
+              if (sr && (r.right <= sr.left || r.left >= sr.right)) return null; // scrolled out of view
+              let top = 0, bottom = innerHeight, left = 0, right = innerWidth;
+              for (let a = el.parentElement; a; a = a.parentElement) {
+                const as = getComputedStyle(a);
+                const b = a.getBoundingClientRect();
+                if (as.overflowY !== "visible") { top = Math.max(top, b.top + a.clientTop); bottom = Math.min(bottom, b.top + a.clientTop + a.clientHeight); }
+                // Only the status line clips with clip-path, and only at its top edge.
+                if (as.clipPath !== "none") top = Math.max(top, b.top);
+              }
+              // Sideways only the viewport counts: a ring at the strip's scrolled edge comes into view as it scrolls.
+              const edges = { top: r.top - ring - top, bottom: bottom - (r.bottom + ring), left: r.left - ring - left, right: right - (r.right + ring) };
+              const label = el.getAttribute("aria-label") ?? el.textContent?.trim() ?? el.tagName;
+              return Object.entries(edges).filter(([, v]) => v < -0.01).map(([k, v]) => `${label} ${k} ${v.toFixed(1)}`).join(", ");
+            });
+            if (room) rooms.push(room);
+          }
+          await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+          return rooms;
+        };
+
+        const check = async () => {
+          const { stripScrolls, controls } = await measure();
+          expect(stripScrolls).toBe(false);
+          expect(controls.length).toBeGreaterThan(1);
+          expect(controls.filter((c) => c.touchHeight < 44)).toEqual([]);
+          expect(await ringRoom()).toEqual([]);
+        };
+
+        const collapsedBar = page.locator("[data-composer-collapsed-bar]");
+        if (await collapsedBar.isVisible()) {
+          await check();
+          await collapsedBar.click();
+        }
+        await expect(page.locator("[data-composer-plus]")).toBeVisible();
+        await check();
       });
     }
   });

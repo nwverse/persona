@@ -172,6 +172,10 @@ describe("Agent status line", () => {
     expect(html).toContain("data-refined-status-line");
     expect(html).toMatch(/overflow-x-auto[^"]*overflow-y-hidden/);
     expect(html).toContain("scrollbar-none");
-    expect(html).toContain("[@media(pointer:coarse)]:py-4");
+    expect(html).toContain("[@media(pointer:coarse)]:pt-4");
+    // Touch areas move down under the top-edge clip (#34781, #34838) and the strip pads below to keep them whole.
+    expect(html).toContain("[@media(pointer:coarse)]:[&amp;_.touch-hit]:before:translate-y-1.5");
+    expect(html).toContain("[@media(pointer:coarse)]:pt-1");
+    expect(html).toContain("[@media(pointer:coarse)]:pb-6");
   });
 });

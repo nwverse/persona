@@ -440,11 +440,16 @@ export function RefinedAgentStatusLine({
   // (#32047), but upward those areas (and the menu trigger's) would reach over the composer above and, coming later in
   // the DOM, take its toolbar's taps (#34781). Clip hit-testing and painting at this line's own top edge only; the
   // touch areas still reach down and sideways, and pt-0.5 keeps room for the focus rings.
+  // Centred on a 24 px row, each 44 px touch-hit square would lose its top to that clip (#34838), and on a phone only
+  // 42 px lie between this edge and the screen's bottom. So on coarse pointers the row sits 4 px under the edge (pt-1),
+  // making that 44 px, and every touch-hit square here moves down 6 px: it starts at the edge, ends at the screen's
+  // bottom and keeps 2 px above the controls for their focus rings. The strip pads 24 px under its items (pb-6) so its
+  // own overflow clip leaves the squares whole.
   return (
-    <div data-composer-usage data-refined-status-line className="@container/agent-status min-w-0 px-2 pt-0.5 [@media(pointer:coarse)]:[clip-path:inset(0_-100vw_-100vh)]">
+    <div data-composer-usage data-refined-status-line className="@container/agent-status min-w-0 px-2 pt-0.5 [@media(pointer:coarse)]:pt-1 [@media(pointer:coarse)]:[clip-path:inset(0_-100vw_-100vh)] [@media(pointer:coarse)]:[&_.touch-hit]:before:translate-y-1.5">
       {hasBaseSurface ? (
         <div className="flex min-w-0 items-center gap-1.5 @min-[30rem]/agent-status:gap-2">
-          <div className="scrollbar-none -mx-1.5 -my-1 flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto overflow-y-hidden px-1.5 py-1 @min-[30rem]/agent-status:gap-2 [@media(pointer:coarse)]:-my-4 [@media(pointer:coarse)]:py-4">
+          <div className="scrollbar-none -mx-1.5 -my-1 flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto overflow-y-hidden px-1.5 py-1 @min-[30rem]/agent-status:gap-2 [@media(pointer:coarse)]:-mt-4 [@media(pointer:coarse)]:pt-4 [@media(pointer:coarse)]:-mb-6 [@media(pointer:coarse)]:pb-6">
             {renderedGroups.length > 0 ? (
               renderedGroups.map((group, index) => (
                 <Fragment key={group.id}>
