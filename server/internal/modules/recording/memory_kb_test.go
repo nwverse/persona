@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -54,8 +56,86 @@ func (d *memoryKBDoc) UpdateBook(context.Context, kbdoc.DomainID, kbdoc.BookPatc
 func (d *memoryKBDoc) PutAsset(context.Context, kbdoc.DomainID, kbdoc.AssetPut) (kbdoc.AssetRef, error) {
 	return kbdoc.AssetRef{}, &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: "memory kb put asset is not used"}
 }
-func (d *memoryKBDoc) GetAsset(context.Context, kbdoc.DomainID, kbdoc.AssetID, int64, int64) (kbdoc.AssetChunk, error) {
-	return kbdoc.AssetChunk{}, &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: "memory kb get asset is not used"}
+func (d *memoryKBDoc) GetAsset(_ context.Context, id kbdoc.DomainID, assetID kbdoc.AssetID, offset, max int64) (kbdoc.AssetChunk, error) {
+	e := d.e
+	rid := rw.ID(id)
+	if e.Tombstoned(rid) {
+		return kbdoc.AssetChunk{}, rw.ErrRecordingDeleted
+	}
+	if _, ok := e.Recording(rid); !ok {
+		return kbdoc.AssetChunk{}, kbwire.ErrNotFound
+	}
+	kind, n, ok := parseMemoryLegacyAsset(string(assetID))
+	if !ok {
+		return kbdoc.AssetChunk{}, &kbdoc.Error{Code: kbdoc.CodeInvalidParams, Field: "id", Message: "unknown asset id"}
+	}
+	var (
+		mime string
+		data []byte
+	)
+	switch kind {
+	case "photo":
+		b, _ := e.memPhotoBook(rid)
+		i := b.Index(n)
+		if i < 0 {
+			return kbdoc.AssetChunk{}, rw.ErrPhotoNotFound
+		}
+		p := b.Photos[i]
+		raw, err := os.ReadFile(filepath.Join(e.Path(rid, rw.DirAttachments), p.FileName()))
+		if err != nil {
+			return kbdoc.AssetChunk{}, rw.ErrPhotoNotFound
+		}
+		mime, data = p.Mime, raw
+	case "artifact":
+		b, _ := e.memArtifactBook(rid)
+		i := b.Index(n)
+		if i < 0 {
+			return kbdoc.AssetChunk{}, rw.ErrArtifactNotFound
+		}
+		a := b.Artifacts[i]
+		raw, err := os.ReadFile(filepath.Join(e.Path(rid, rw.DirAttachments), a.FileName()))
+		if err != nil {
+			return kbdoc.AssetChunk{}, rw.ErrArtifactNotFound
+		}
+		mime, data = a.Mime, raw
+	default:
+		return kbdoc.AssetChunk{}, kbwire.ErrNotFound
+	}
+	if offset < 0 || max <= 0 {
+		return kbdoc.AssetChunk{}, &kbdoc.Error{Code: kbdoc.CodeInvalidParams, Field: "offset", Message: "invalid range"}
+	}
+	if offset > int64(len(data)) {
+		return kbdoc.AssetChunk{}, &kbdoc.Error{Code: kbdoc.CodeInvalidParams, Field: "offset", Message: "beyond end"}
+	}
+	end := offset + max
+	if end > int64(len(data)) {
+		end = int64(len(data))
+	}
+	chunk := kbdoc.AssetChunk{
+		Ref:  kbdoc.AssetRef{ID: assetID, Kind: kbdoc.AssetImage, MIME: mime, Bytes: int64(len(data))},
+		Data: data[offset:end],
+	}
+	if end < int64(len(data)) {
+		chunk.Next, chunk.HasMore = end, true
+	}
+	return chunk, nil
+}
+
+// parseMemoryLegacyAsset mirrors the Core's reserved photo-<n>/artifact-<n>
+// asset ids for the in-memory test double.
+func parseMemoryLegacyAsset(s string) (kind string, n int, ok bool) {
+	for _, prefix := range []string{"photo-", "artifact-"} {
+		if !strings.HasPrefix(s, prefix) {
+			continue
+		}
+		rest := s[len(prefix):]
+		v, err := strconv.Atoi(rest)
+		if err != nil || v < 0 {
+			return "", 0, false
+		}
+		return strings.TrimSuffix(prefix, "-"), v, true
+	}
+	return "", 0, false
 }
 func (d *memoryKBDoc) List(context.Context, kbdoc.ListQuery) (kbdoc.ListPage, error) {
 	return kbdoc.ListPage{}, &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: "memory kb list is not used"}
