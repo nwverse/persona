@@ -16,10 +16,12 @@ import (
 // Reads of a computer that is being updated (#35788). While the manager sends a machine a new node build (deploy.go,
 // deploy_rpc.go), a read the apps make of it waited out its whole deadline (the hub's 30 s) behind the transfer or the
 // restart and then failed as a timeout. Through devices.call and devices.read_call (the hub's way in, so the apps'),
-// such a read is now refused with proto.CodeNodeUpdating instead: at once while the connection is down for the update
-// or the program restarts or switches over, after updatingReadBudget while the computer is still reachable. The
-// manager's own reads (CallNode) and every write and send go as before: a send keeps its delivery rules (held.go,
-// the switching queue in deploy_rpc.go).
+// such a read is now refused with proto.CodeNodeUpdating instead: at once while the program restarts or the connection
+// is down for the update, after updatingReadBudget while the new program is sent, installed, switched over to or
+// confirmed. While an update waits for the computer to be idle (waiting_idle, up to hours) the computer works as usual
+// and so do its reads; once the update has ended, succeeded or failed, an offline computer answers offline again. The
+// manager's own reads (CallNode) and every write and send go as before: a send keeps its delivery rules (held.go, the
+// switching queue in deploy_rpc.go).
 
 // updatingReadMethods are the reads a conversation's page makes of its computer: its history (session.items, the
 // window around a message, the previews of what was asked), one item whole, its image and visualization, the swarm
@@ -36,8 +38,8 @@ var updatingReadMethods = map[string]bool{
 	"fs.stat":                        true,
 }
 
-// updatingReadBudget is how long a read of a computer that is being updated but still reachable (waiting_idle,
-// transferring, draining, confirming) is tried before it says the computer is updating. A read that answers sooner is
+// updatingReadBudget is how long a read of a computer that is being updated but still reachable (transferring,
+// draining, switching, confirming) is tried before it says the computer is updating. A read that answers sooner is
 // returned as it is. Two and a half times callSlow (calllog.go), the point from which a working call already counts as
 // slow, and a sixth of the hub's 30 s read deadline: a healthy read still gets through on a slow link, and the user
 // learns within seconds what keeps the rest. It only ever shortens the caller's deadline, never lengthens it. A var
@@ -49,16 +51,21 @@ var updatingReadBudget = 5 * time.Second
 // deployment is running there (Machine.deploying, or its switching handover), phase its stage (deployPhase), and
 // connected whether the node's connection is up now.
 func updatingReadGate(updating bool, phase string, connected bool) (refuse bool, budget time.Duration) {
-	switch {
-	case !updating:
+	if !updating {
 		return false, 0
-	case !connected, phase == "restarting", phase == "switching":
-		// The connection is down for the update, or the program is being replaced: nothing would answer the read.
-		return true, 0
-	default:
-		// waiting_idle, transferring, draining, confirming, and a stage a later build adds: the node still answers.
-		return false, updatingReadBudget
 	}
+	switch phase {
+	case "restarting":
+		return true, 0 // the program is being replaced: nothing answers the read
+	case "transferring", "draining", "switching", "confirming":
+		if !connected {
+			return true, 0 // the connection is down for the update
+		}
+		return false, updatingReadBudget // the node (or, switching over, its new program) still answers
+	}
+	// waiting_idle (the computer works as usual until it is idle, which can take hours), between stages, and a stage a
+	// later build adds: as before.
+	return false, 0
 }
 
 // updatingReadOutcome is what a read updatingReadGate gave a budget returns: its answer, or the node's own refusal of

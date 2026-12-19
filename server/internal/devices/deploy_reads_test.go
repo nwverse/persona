@@ -28,20 +28,22 @@ func TestUpdatingReadGate(t *testing.T) {
 		{false, "", true, asBefore},
 		{false, "", false, asBefore}, // an offline computer that is not being updated says offline, as it did
 		{false, "restarting", true, asBefore},
+		{false, "transferring", false, asBefore}, // an update that ended (deploying false) leaves no stage behind
 		{true, "restarting", true, at},
 		{true, "restarting", false, at},
-		{true, "switching", true, at},
-		{true, "switching", false, at},
-		{true, "waiting_idle", true, tried},
 		{true, "transferring", true, tried},
 		{true, "draining", true, tried},
+		{true, "switching", true, tried}, // the new program may already answer
 		{true, "confirming", true, tried},
-		{true, "", true, tried},              // a deployment between stages
-		{true, "a_later_stage", true, tried}, // a stage a later build adds
-		{true, "waiting_idle", false, at},
 		{true, "transferring", false, at},
 		{true, "draining", false, at},
+		{true, "switching", false, at},
 		{true, "confirming", false, at},
+		{true, "waiting_idle", true, asBefore}, // the computer works as usual until it is idle, for hours maybe
+		{true, "waiting_idle", false, asBefore},
+		{true, "", true, asBefore}, // a deployment between stages
+		{true, "", false, asBefore},
+		{true, "a_later_stage", true, asBefore}, // a stage a later build adds
 	} {
 		t.Run(fmt.Sprintf("%v/%s/%v", tc.updating, tc.phase, tc.connected), func(t *testing.T) {
 			refuse, budget := updatingReadGate(tc.updating, tc.phase, tc.connected)
@@ -198,6 +200,55 @@ func TestUpdatingReadsThroughCall(t *testing.T) {
 		}
 	})
 
+	t.Run("switching returns the new program's answer", func(t *testing.T) {
+		h, m, asked := fixture(t, 0)
+		updating(m, "switching")
+		out, _, err := read(t.Context(), h, m, "session.items")
+		if err != nil || len(out) == 0 || asked.Load() != 1 {
+			t.Fatalf("out %s, err %v, asked %d: want the node's answer", out, err, asked.Load())
+		}
+	})
+
+	t.Run("waiting for idle: a slow read is not cut", func(t *testing.T) {
+		h, m, _ := fixture(t, 3*updatingReadBudget)
+		updating(m, "waiting_idle")
+		out, _, err := read(t.Context(), h, m, "session.items")
+		if err != nil || len(out) == 0 {
+			t.Fatalf("out %s, err %v: want the node's late answer", out, err)
+		}
+	})
+
+	// The update ends, succeeded or failed, with the computer still not connected: its reads say offline again.
+	for _, outcome := range []error{nil, errors.New("the new build did not come back")} {
+		t.Run(fmt.Sprintf("offline after the update ended (err %v)", outcome), func(t *testing.T) {
+			h, m, asked := fixture(t, 0)
+			updating(m, "transferring")
+			m.mu.Lock()
+			m.peer.Close(errors.New("restarting for the update"))
+			m.mu.Unlock()
+			_, _, err := read(t.Context(), h, m, "session.items")
+			assertNodeUpdating(t, err)
+
+			m.mu.Lock()
+			m.endDeployLocked(outcome)
+			if outcome != nil {
+				m.deployErr = outcome.Error()
+			}
+			m.online = false
+			m.mu.Unlock()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			_, _, err = read(ctx, h, m, "session.items")
+			var coded *rpc.Error
+			if !errors.As(err, &coded) || coded.Code != devicewire.CodeMachineOffline {
+				t.Fatalf("err = %v, want %s as before the update", err, devicewire.CodeMachineOffline)
+			}
+			if asked.Load() != 0 {
+				t.Fatalf("asked the node %d times", asked.Load())
+			}
+		})
+	}
+
 	t.Run("a send keeps its own rules", func(t *testing.T) {
 		h, m, asked := fixture(t, 0)
 		updating(m, "restarting")
@@ -229,8 +280,8 @@ func TestUpdatingReadsThroughCall(t *testing.T) {
 		defer cancel()
 		_, _, err := read(ctx, h, m, "session.items")
 		var coded *rpc.Error
-		if err == nil || errors.As(err, &coded) && coded.Code == proto.CodeNodeUpdating {
-			t.Fatalf("err = %v, want the usual offline answer", err)
+		if !errors.As(err, &coded) || coded.Code != devicewire.CodeMachineOffline {
+			t.Fatalf("err = %v, want the usual offline answer (%s)", err, devicewire.CodeMachineOffline)
 		}
 	})
 }

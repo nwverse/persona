@@ -9,8 +9,9 @@ import (
 
 // CodeNodeUpdating: a read of a computer (a conversation's history, one of its items, its swarm board, a file's
 // details) while Persona updates the program there (Machine.Deploying, DeployPhase), refused instead of waiting out the
-// read's deadline (#35788): at once while the program restarts or switches over, after a short try otherwise. 503,
-// retryable, delivered none: nothing was done there, and the same read works once the update ends.
+// read's deadline (#35788): at once while the program restarts, after a short try while it is sent, installed,
+// switched over to or confirmed. 503, retryable, delivered none: nothing was done there, and the same read works once
+// the update ends.
 const CodeNodeUpdating = "node_updating"
 
 type Machine struct {
