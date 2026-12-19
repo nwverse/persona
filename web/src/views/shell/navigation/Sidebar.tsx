@@ -57,7 +57,7 @@ import { useTagGroupFolds } from "../../../lib/use-tag-group-folds";
 import { countsLabel, conversationDirectionCounts, directionHint, directionLabel, useDirectionNames, useLeaderCounts, userCheckLabel, visibleSectionCounts } from "../../../lib/direction-names";
 import { conversationDirections, hasConversationHomes, hasDirectionChildren, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
-import { DirectionDragGrip, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirections";
+import { sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirections";
 import { conversationPage } from "../../../lib/conversation-page";
 import { href, navigate, onLinkClick, routePath, showsSession, type Route } from "../../../lib/router";
 import { useScrollMemory } from "../../../lib/scroll-memory";
@@ -405,6 +405,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const personaBlock = useRef<HTMLDivElement>(null);
   const chatsHeld = useSidebarEngaged(sidebarRoot);
   const heldChats = useHeldPersonaChats(allConversations, chatsHeld, mutes, activeKey?.startsWith("j:") ? activeKey.slice(2) : undefined, treeRunningIds, pinnedIdSet);
+  const canArrangeRecent = !heldChats.compare;
   const taskChats = useTaskChatFallback(allConversations, assistant?.main, assistant?.background_supervisor);
   useReorderGlide(personaBlock, chatsHeld);
   const chatOrder = useMemo(
@@ -609,9 +610,9 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     const hint = directionHint(counts.get(id), t) || undefined;
     const draw = (leading?: React.ReactNode) => {
       const row = (
-        <SessionRow key={id} s={c} k={`j:${id}`} reg={reg} hover={hover} active={activeKey === `j:${id}`} to={to} go={go} label={label} arrangeId={waiting || temporary || pinned ? undefined : id} directionId={node?.id} workingMark={node?.running} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noNativeDrag} background={assistant?.background_supervisor} taskChats={taskChats} />
+        <SessionRow key={id} s={c} k={`j:${id}`} reg={reg} hover={hover} active={activeKey === `j:${id}`} to={to} go={go} label={label} arrangeId={!canArrangeRecent || waiting || temporary || pinned ? undefined : id} directionId={node?.id} workingMark={node?.running} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noNativeDrag} background={assistant?.background_supervisor} taskChats={taskChats} />
       );
-      return dragHeaderProps ? <div data-direction-drag-handle={id} {...dragHeaderProps}><DirectionDragGrip />{row}</div> : row;
+      return dragHeaderProps ? <div data-direction-drag-handle={id} {...dragHeaderProps}>{row}</div> : row;
     };
     return conversationTreeEnabled || reserveSlot ? (
       <SidebarConversationRow key={id} id={id} name={label} node={conversationTreeEnabled ? node : undefined} reserveSlot={reserveSlot} isHiddenFiledSession={isHiddenFiledSession} reg={reg} hover={hover} go={go} onNavigate={onNavigate} row={draw} />
@@ -658,7 +659,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     </>
   );
   // a held row moves within and between the groups and Recent: one list for the drag (hold-arrange.ts)
-  const arrange = { onPointerDown: arrangeDown, onPointerEnter: preloadHoldArrange };
+  const arrange = canArrangeRecent ? { onPointerDown: arrangeDown, onPointerEnter: preloadHoldArrange } : {};
 
   const mainChat = { active: activeKey === "persona", go, main: assistant?.main ? (conversationOf(assistant.main) ?? mainConversation) : mainConversation, chord: bindings.persona, waiting: mainWaiting.count, badge: mainCounts.needs_you, background: conversationTreeEnabled ? mainCounts : undefined, onMenu: onMainMenu, reg };
   // If an explicit locate targets a BotMux-hidden Agent while showPending is active, report filter-hidden without leaving Pending.
@@ -936,7 +937,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
         <PersonalAgents reg={reg} hover={hover} activeKey={activeKey} go={go} />
 
         {active && agentsPlacement.showSection && (showPending ? <PendingAgents route={route} reg={reg} hover={hover} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} agentsPlacement={agentsPlacement} onShowAgents={workBrowserReady && codeProjectsLabs && !agentsPageInDrawer ? showAgentBrowser : undefined} onCodeProjects={codeProjectsLabs && chats && !agentsPageInDrawer ? () => { setChatList(false); setCodeProjectsView(true); setAgentBrowser(true); } : undefined} />
-          : !agentsPageInDrawer && <div className="mt-4 border-t border-line pt-2"><AgentsBlock reg={reg} hover={hover} activeKey={revealKey} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} workspaceActions={workspaceActions} foldable catalogNow={agentBrowser} showPendingChoice={workBrowserReady && codeProjectsLabs} onShowPending={showPendingBrowser} agentsPlacement={agentsPlacement} conversations={chats ? (codeProjects ? ungroupedChats : NO_CONVERSATIONS) : undefined} renderConversation={(c) => conversationRow(c, false)} arrangeConversationDown={arrangeDown} preloadConversationArrange={preloadHoldArrange} /></div>)}
+          : !agentsPageInDrawer && <div className="mt-4 border-t border-line pt-2"><AgentsBlock reg={reg} hover={hover} activeKey={revealKey} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} workspaceActions={workspaceActions} foldable catalogNow={agentBrowser} showPendingChoice={workBrowserReady && codeProjectsLabs} onShowPending={showPendingBrowser} agentsPlacement={agentsPlacement} conversations={chats ? (codeProjects ? ungroupedChats : NO_CONVERSATIONS) : undefined} renderConversation={(c) => conversationRow(c, false)} arrangeConversationDown={canArrangeRecent ? arrangeDown : undefined} preloadConversationArrange={canArrangeRecent ? preloadHoldArrange : undefined} /></div>)}
         {active && !agentsPlacement.showSection && showPending && !agentsPageInDrawer && (
           <>
             {agentsPlacement.showHistory && <NavRow k="work:all" placementId={NAV_SIDEBAR_HISTORY} reg={reg} hover={hover} active={false} to={{ name: "terminal" }} go={go} label={t("work-entry.all")} icon={HISTORY_ICON} />}
@@ -963,7 +964,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
               at={convMenu.at}
               onClose={() => setConvMenu(null)}
               onNavigate={onNavigate}
-              order={activeSession.session_id !== activeOffWindowId && ownChats.includes(activeSession) ? ownChats : undefined}
+              order={canArrangeRecent && activeSession.session_id !== activeOffWindowId && ownChats.includes(activeSession) ? ownChats : undefined}
               leaderOrder={!orthogonal && directionsOrder === "manual" && isLeader(activeSession.session_id) && directionIds.length > 1 ? directionIds : undefined}
               groupSource={groups.groupSource}
             />

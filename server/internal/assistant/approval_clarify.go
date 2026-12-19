@@ -32,6 +32,8 @@ type preparedApproval struct {
 	err          error
 	finished     bool
 	reportStatus string
+	finalStatus  string
+	terminalErr  *answeredJustNow
 
 	clarified  bool
 	waiting    bool // its decision window ended unanswered and it was kept for the owner (keepWaiting)
@@ -111,12 +113,14 @@ func (s *Service) waitPreparedCard(ctx context.Context, ix proto.Interaction, op
 		return approvalops.Outcome{}, errClarifyUnavailable
 	}
 	if proto.InternalMaintenanceApproval(ix) {
+		approvaldurable.NotifyOnRegistered(ctx)
 		return s.waitOneShotPreparedCard(ctx, ix, op)
 	}
 	if out, ok, err := s.tryAutonomousPreparedCard(ctx, &ix, &op); ok {
 		return out, err
 	}
 	if !s.preparedCardHasLiveOrigin(ctx, ix.MachineID, ix.SessionID) {
+		approvaldurable.NotifyOnRegistered(ctx)
 		return s.waitOneShotPreparedCard(ctx, ix, op)
 	}
 	state := &preparedApproval{op: op, caller: ctx, release: make(chan struct{}), deliveries: map[string]clarifyDelivery{}}
@@ -189,20 +193,26 @@ func (s *Service) publishDetachedPreparedCard(ctx context.Context, ix proto.Inte
 		}
 	}
 	ix = s.bindInteractionTodo(ctx, ix)
+	var durable *approvalops.Durable
+	if op.Durable != nil {
+		defer s.approvalDurable().ClearComposing(ix.ID)
+		d, ok, promErr := s.approvalDurable().PromoteOrPersist(ctx, ix, op, s.physicalAliases)
+		if promErr != nil {
+			return promErr
+		}
+		if ok {
+			durable = d
+			ix.Resumable = true
+		}
+	}
 	if burst := s.cardBurstTracker().Observe(s.cardBurstScope(ctx, ix), ix); burst.Tripped() {
 		if res, ok := burst.FailClosedResolution(ix); ok {
+			s.approvalDurable().Finish(ctx, ix, durable, db.PreparedApprovalCancelled)
 			s.noteCardBurstTripped(ix, burst)
 			return errors.New(res.Message)
 		}
 	} else if note := burst.CoalesceNote(); note != "" {
 		ix.Reason = strings.TrimSpace(ix.Reason + " " + note)
-	}
-	var durable *approvalops.Durable
-	if op.Durable != nil {
-		if d, ok := s.approvalDurable().Persist(ctx, ix, op); ok {
-			durable = d
-			ix.Resumable = true
-		}
 	}
 	var waitingUntil time.Time
 	if ix.Resumable && durable != nil {
@@ -235,15 +245,20 @@ func (s *Service) publishDetachedPreparedCard(ctx context.Context, ix proto.Inte
 		state.decisionTimer = time.AfterFunc(max(0, time.Until(deadline)), func() { s.expirePreparedGen(p, gen) })
 		s.armPreparedStaleTimerLocked(p)
 		s.fleet.mu.Unlock()
-		releaseAdmission()
 		break
 	}
 	if replaced != nil {
 		s.finishPrepared(replaced, "cancelled")
 	}
 	s.record(ix)
-	s.announce(ix)
-	s.armPendingReminder(ix)
+	releaseAdmission()
+	s.fleet.mu.Lock()
+	stillPending := s.fleet.interactions[ix.ID] == p && !p.claimed && !p.prepared.terminal
+	s.fleet.mu.Unlock()
+	if stillPending {
+		s.announce(ix)
+		s.armPendingReminder(ix)
+	}
 	return nil
 }
 
@@ -257,10 +272,13 @@ func (s *Service) replaceClarifiedProposalLocked(ix proto.Interaction, replaceme
 			if old.prepared.attempt != nil {
 				return nil, old.prepared.attempt
 			}
-			old.claimed, old.prepared.terminal, old.prepared.reportStatus = true, true, "replaced"
+			old.claimed, old.prepared.terminal, old.prepared.reportStatus, old.prepared.finalStatus = true, true, "replaced", "cancelled"
 			old.prepared.outcome = approvalops.Outcome{Text: fmt.Sprintf("Newer approval %s replaced this proposal. Nothing changed; a decision on the fresh card is required.", ix.ID)}
 			old.prepared.result = proto.Resolution{Dismiss: true, Reason: "replaced"}
 			old.resolution = &old.prepared.result
+			if old.resolved == nil {
+				old.resolved = make(chan struct{})
+			}
 			stopPreparedTimersLocked(old.prepared)
 			return old, nil
 		}
@@ -330,7 +348,7 @@ func (s *Service) awaitPrepared(ctx context.Context, p *pending, auxiliary bool)
 			// cancel a resumable card while its reconnect grace is running.
 			return proto.Resolution{Dismiss: true}, nil
 		}
-		s.endPrepared(p, "cancelled", "The approval was cancelled before the owner answered; nothing changed.")
+		s.endPreparedIfBy(p, "cancelled", "caller_gone", "The approval was cancelled before the owner answered; nothing changed.", nil, "")
 		return proto.Resolution{}, ctx.Err()
 	}
 }

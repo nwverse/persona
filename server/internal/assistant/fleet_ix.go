@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
@@ -808,7 +807,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		}
 	}
 	if !again && prepared != nil && prepared.op.Durable != nil {
-		if durable, ok := s.approvalDurable().Persist(ctx, ix, prepared.op); ok {
+		if durable, ok := s.approvalDurable().PersistTracked(ctx, ix, prepared.op, s.physicalAliases); ok {
 			prepared.durable = durable
 			ix.Resumable = true
 		}
@@ -886,6 +885,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	if registered != nil {
 		registered(p)
 	}
+	approvaldurable.NotifyOnRegistered(ctx)
 	resume := pushMCPInteraction(ctx, ix)
 	defer resume()
 	return s.await(ctx, p)
@@ -1239,16 +1239,16 @@ func endedByOf(status string, r *proto.Resolution) string { return cardanswer.En
 // errNotPending: the interaction was answered, withdrawn or expired already.
 var errNotPending = errors.New("no longer pending")
 
-// answeredJustNow is errNotPending for a card another answer claimed a moment ago. That answer reaches the history
-// only after the claim (recordEnd), so whoever asks in between is told it from the claim (#1230).
+// answeredJustNow is errNotPending for a card another answer claimed or that ended unapplied (#1230).
 type answeredJustNow struct {
-	id     string
-	status string
-	kept   proto.Resolution // as the history keeps it
+	id, status, code, reason string
+	msg                      error
+	kept                     proto.Resolution
 }
 
-func (e *answeredJustNow) Error() string {
-	return fmt.Sprintf("interaction %s is %v", e.id, errNotPending)
+func (e *answeredJustNow) Error() string { return fleetview.EndedErrorText(e.msg, e.id, errNotPending) }
+func (e *answeredJustNow) Text(l i18n.Lang) string {
+	return fleetview.EndedLocalized(l, e.msg, e.id, errNotPending)
 }
 func (e *answeredJustNow) Unwrap() error { return errNotPending }
 
@@ -1258,64 +1258,14 @@ var errInvalidElicitation = errors.New("elicitation requires action accept, decl
 
 var errMissingInteractionField = errors.New("a required interaction field is missing")
 
-var errInvalidEditedAnswer = errors.New("edited_text requires an editable permission card and a plain allow")
-var errInvalidSenderSelection = errors.New("selected_sender is invalid or unavailable for this card")
+var errInvalidEditedAnswer = cardanswer.ErrInvalidEditedAnswer
+var errInvalidSenderSelection = cardanswer.ErrInvalidSenderSelection
 
-// editedAnswerAllowed rejects an edit before its card or channel owner action is consumed. The node still has to
-// prove that the rewritten command has the same tool, gate, method, path and query; this checks only the answer envelope.
 func editedAnswerAllowed(ix proto.Interaction, r proto.Resolution) bool {
-	if r.EditedText == "" {
-		return true
-	}
-	if ix.Kind != proto.IxPermission || ix.EditableText == "" || len(ix.Fields) != 0 ||
-		!utf8.ValidString(r.EditedText) || strings.TrimSpace(r.EditedText) == "" ||
-		!r.PlainAllowWithEditedText() {
-		return false
-	}
-	if r.SelectedSender != "" && len(ix.SenderOptions) == 0 {
-		return false
-	}
-	if ix.ToolName == "message_send" && len(r.EditedText) > outboundtext.MaxMessageBytes {
-		return false
-	}
-	return true
+	return cardanswer.EditedAnswerAllowed(ix, r, outboundtext.MaxMessageBytes)
 }
-
-// validateSenderSelection enforces the strict SenderOptions whitelist before a
-// card or channel owner action is consumed. Invalid or disabled selections
-// return errInvalidSenderSelection (HTTP 400) while leaving the card pending.
 func validateSenderSelection(ix proto.Interaction, r proto.Resolution) error {
-	if len(ix.SenderOptions) == 0 {
-		if r.SelectedSender != "" {
-			return errInvalidSenderSelection
-		}
-		return nil
-	}
-	if r.Dismiss || r.Cancel || r.Allow == nil || !*r.Allow {
-		if r.SelectedSender != "" {
-			return errInvalidSenderSelection
-		}
-		return nil
-	}
-	if r.Always || r.AlwaysAllow != nil || r.Remembered {
-		return errInvalidSenderSelection
-	}
-	key := r.SelectedSender
-	if key == "" {
-		key = ix.DefaultSender
-	}
-	if key == "" {
-		return errInvalidSenderSelection
-	}
-	for _, opt := range ix.SenderOptions {
-		if opt.Key == key {
-			if opt.Disabled {
-				return errInvalidSenderSelection
-			}
-			return nil
-		}
-	}
-	return errInvalidSenderSelection
+	return cardanswer.ValidateSenderSelection(ix, r)
 }
 
 // resolve answers an interaction. A screen card acts right away and its error comes back (the dialog changed:
@@ -2593,7 +2543,7 @@ func (s *Service) restoreStoredInteractions(ctx context.Context, st staleInterac
 	store := s.store()
 	// Fail-close any durable prepared approvals interrupted mid-execution before
 	// ExpireStaleInteractions can mislabel an expired-while-executing card as cancelled.
-	s.approvalDurable().ReconcileInterrupted(ctx)
+	s.approvalDurable().ReconcileInterruptedWithAbort(ctx, s.approvalJournalAborted)
 	resumable, cancelled, err := func() (out []proto.Interaction, cancelled []proto.Interaction, err error) {
 		defer guard(&err) // a test's store may not keep the table
 		return st.ExpireStaleInteractions(ctx)

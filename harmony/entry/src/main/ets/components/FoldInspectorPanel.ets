@@ -17,11 +17,13 @@ import type { MachineGpuReading, MachineProblem } from '../models/MachineDashboa
 import { MachineAlertChips } from './MachineOpsSections';
 import { MachineLimitSheet } from './MachineLimitSheet';
 import { QuotaAccountLabel } from './MachineSubscriptionCards';
-import { SubscriptionAccount, SubscriptionWindow, usageProviderTitle } from '../models/MachineSubscriptionUsage';
+import { formatUsageAccountUse, SubscriptionAccount, SubscriptionWindow, usageProviderTitle } from '../models/MachineSubscriptionUsage';
+import type { UsageAccountUseLine } from '../models/MachineSubscriptionUsage';
 import { SessionWorkspace } from '../models/SessionWorkspace';
 import { ResourceRow, Wire } from '../models/Wire';
 import { sessionDisplayTitle } from '../core/SessionNaming';
 import type { FoldPostureKind } from '../core/FoldPosture';
+import { resolveFoldWorkspaceTarget } from '../core/WorkerWorkspaceSync';
 import {
   clampInspectorWidth,
   classifyInspectorDetent,
@@ -114,6 +116,12 @@ export struct FoldInspectorPanel {
   @Local private liveDragWidth: number = 0;
   private dragStartWidth: number = 288;
   private lastDragWidth: number = 288;
+  private followedWorkerKey: string = '';
+  private lastNonEmptyWorkerKey: string = '';
+  private pendingWorkerReconcile: boolean = false;
+  private pendingWorkerReset: boolean = false;
+  private explicitToolsTabChosen: boolean = false;
+  private boundWorkspaceKey: string = '';
   @Local private pressedActionId: string = '';
   @Local private limitSheetOpen: boolean = false;
   @Local private limitSheetMachineKey: string = '';
@@ -124,6 +132,8 @@ export struct FoldInspectorPanel {
 
   aboutToAppear(): void {
     this.workbenchTab = Math.max(0, Math.min(2, this.initialTab));
+    this.followedWorkerKey = this.followedSelectionKey;
+    if (this.followedWorkerKey) this.lastNonEmptyWorkerKey = this.followedWorkerKey;
     if (this.workbenchTab === 2) {
       this.refreshMachinesTelemetry();
     }
@@ -139,8 +149,85 @@ export struct FoldInspectorPanel {
 
   @Monitor('workbenchTab')
   workbenchTabChanged(): void {
-    if (this.workbenchTab === 2) {
+    if (this.workbenchTab === 1 && this.pendingWorkerReconcile) {
+      this.applyWorkerWorkspaceSync();
+    } else if (this.workbenchTab === 2) {
       this.refreshMachinesTelemetry();
+    }
+  }
+
+  @Monitor('isTriFold')
+  sidebarLayoutChanged(): void {
+    if (this.workbenchTab === 1 && this.followedWorkerKey && !this.explicitToolsTabChosen) {
+      this.applyWorkerWorkspaceSync();
+    }
+  }
+
+  @Computed get followedSelectionKey(): string {
+    const owner = this.activeOwner();
+    const row = owner.selected;
+    if (!row || !row.id) return '';
+    const workerId = Wire.text(row.data(), 'active_worker_session_id');
+    return JSON.stringify([owner.scope(), row.key(), workerId]);
+  }
+
+  @Monitor('followedSelectionKey')
+  followedSelectionChanged(): void {
+    const nextKey = this.followedSelectionKey;
+    if (nextKey === this.followedWorkerKey) return;
+    const switchedWorker = !!this.lastNonEmptyWorkerKey && !!nextKey && this.lastNonEmptyWorkerKey !== nextKey;
+    this.followedWorkerKey = nextKey;
+    if (nextKey) this.lastNonEmptyWorkerKey = nextKey;
+    this.explicitToolsTabChosen = false;
+    this.boundWorkspaceKey = '';
+    if (!nextKey) {
+      this.pendingWorkerReconcile = false;
+      return;
+    }
+    if (this.workbenchTab === 1 && this.embeddedWorkspace) {
+      this.applyWorkerWorkspaceSync(switchedWorker);
+    } else {
+      this.pendingWorkerReconcile = true;
+      this.pendingWorkerReset = this.pendingWorkerReset || switchedWorker;
+    }
+  }
+
+  private applyWorkerWorkspaceSync(resetOnSwitch: boolean = false): void {
+    const owner = this.activeOwner();
+    const row = owner.selected;
+    const ws = this.embeddedWorkspace;
+    if (!ws || !row || !row.id) return;
+    const shouldReset = resetOnSwitch || this.pendingWorkerReset;
+    const targetKey = this.followedSelectionKey;
+    if (this.boundWorkspaceKey !== targetKey) {
+      ws.bind(owner);
+      this.boundWorkspaceKey = targetKey;
+    }
+    const hasActiveWorker = row.kind === 'session' || !!Wire.text(row.data(), 'active_worker_session_id');
+    const currentTab = this.embeddedToolsTab === 2 ? 'terminal' : 'files';
+    const resolved = resolveFoldWorkspaceTarget({
+      isPersonaChat: row.kind === 'conversation',
+      sidebarShowsTasks: this.isTriFold,
+      hasActiveWorker,
+      explicitTab: this.explicitToolsTabChosen ? currentTab : undefined,
+      rememberedTab: shouldReset ? undefined : currentTab
+    });
+    this.pendingWorkerReconcile = false;
+    this.pendingWorkerReset = false;
+    if (this.explicitToolsTabChosen) {
+      ws.selectTab(this.embeddedToolsTab);
+    } else if (resolved.workbenchTab === 0 && row.kind === 'conversation') {
+      this.workbenchTab = 0;
+      if (shouldReset) {
+        this.embeddedToolsTab = 0;
+        ws.selectTab(0);
+      }
+    } else if (resolved.toolsTab !== undefined) {
+      this.embeddedToolsTab = resolved.toolsTab;
+      ws.selectTab(resolved.toolsTab);
+    } else if (shouldReset) {
+      this.embeddedToolsTab = 0;
+      ws.selectTab(0);
     }
   }
 
@@ -589,6 +676,7 @@ export struct FoldInspectorPanel {
     .onClick(() => {
       Haptics.tap();
       if (this.isTriFold) {
+        this.explicitToolsTabChosen = true;
         this.embeddedToolsTab = tab;
         this.workbenchTab = 1;
         this.embeddedWorkspace?.selectTab(tab);
@@ -1145,6 +1233,7 @@ export struct FoldInspectorPanel {
           WorkspacePlacementTabs({
             model: this.activeOwner(), formFactor: 'regular', selectedTab: this.embeddedToolsTab, compact: this.isCompactPane,
             onSelect: (tab: number) => {
+              this.explicitToolsTabChosen = true;
               this.embeddedToolsTab = tab;
               this.embeddedWorkspace?.selectTab(tab);
             }
@@ -1271,10 +1360,22 @@ export struct FoldInspectorPanel {
             SessionTools({
               model: this.activeOwner(), placementFormFactor: 'regular',
               initialTab: this.embeddedToolsTab,
+              surfaceVisible: this.workbenchTab === 1,
               compactHeader: true,
               onWorkspaceReady: (ws: SessionWorkspace | undefined) => {
                 this.embeddedWorkspace = ws;
-                if (ws) ws.selectTab(this.embeddedToolsTab);
+                if (ws) {
+                  this.boundWorkspaceKey = this.followedSelectionKey;
+                  if (!this.followedWorkerKey) {
+                    this.followedWorkerKey = this.followedSelectionKey;
+                    if (this.followedWorkerKey) this.lastNonEmptyWorkerKey = this.followedWorkerKey;
+                  }
+                  if (this.pendingWorkerReconcile && this.workbenchTab === 1) {
+                    this.applyWorkerWorkspaceSync();
+                  } else {
+                    ws.selectTab(this.embeddedToolsTab);
+                  }
+                }
               },
               onOpenLink: (address: string) => this.onOpenLink(address)
             })
@@ -1568,6 +1669,7 @@ export struct FoldInspectorPanel {
                   }
                 }.width('100%')
                 if (account.accountLabel) QuotaAccountLabel({ label: account.accountLabel, compact: this.isCompactPane })
+                this.usageUseBadge(this.usageUseLine(account))
                 ForEach(account.liveWindows(Date.now()).slice(0, 2), (w: SubscriptionWindow) => {
                   this.usageWindowRow(w)
                 }, (w: SubscriptionWindow) => w.label + ':' + String(w.minutes) + ':' + String(w.percent))
@@ -1676,6 +1778,56 @@ export struct FoldInspectorPanel {
       )
     )
     .id('fold.inspector.splitter')
+  }
+
+  @Builder
+  usageUseBadge(line: UsageAccountUseLine | null) {
+    if (line !== null) {
+      Row({ space: 6 }) {
+        Circle().width(6).height(6).fill(
+          line.state === 'active'
+            ? Colors.positive
+            : (line.state === 'cooling' ? Colors.working : Colors.tertiary)
+        )
+        Text(line.text)
+          .fontSize(Tokens.typeSize('label', this.isCompactPane))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.secondary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+      }.width('100%').accessibilityGroup(true)
+        .accessibilityText(line.text)
+    }
+  }
+
+  private usageUseLine(account: SubscriptionAccount): UsageAccountUseLine | null {
+    const provider = account.provider;
+    let count = 0;
+    for (let i = 0; i < this.usageAccounts.length; i += 1) {
+      if (this.usageAccounts[i].provider === provider && this.usageAccounts[i].use !== null) {
+        count += 1;
+      }
+    }
+    const now = Date.now();
+    return formatUsageAccountUse(
+      account.use,
+      count,
+      now,
+      (resetMs: number) => {
+        const mins = Math.max(1, Math.ceil((resetMs - now) / 60000));
+        return mins < 60
+          ? tr('sub_usage_reset_mins').replace('{1}', String(mins))
+          : tr('sub_usage_reset_hours').replace('{1}', String(Math.ceil(mins / 60)));
+      },
+      {
+        active: tr('wave61_usage_use_active'),
+        activeCooling: tr('wave61_usage_use_active_cooling'),
+        standby: tr('wave61_usage_use_standby'),
+        cooling: tr('wave61_usage_use_cooling')
+      }
+    );
   }
 
   build() {
