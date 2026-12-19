@@ -32,9 +32,9 @@ Retained outcomes add a fifth source: `background_ended []BackgroundTask` (the l
 - A runtime child thread is both a child session row and, depending on the runtime, a background task or subagent projection.
 - `Background` also contains `Daemon` services that outlive the turn and do not block it; `Session.BlockingBackground()` filters them out.
 
-The web client already papers over some of this. `otherBackground` in `web/src/lib/workflow-reads.ts` drops workflow rows from `Background` when `Workflows` is present, and `backgroundCount` falls back to the `background_count` scalar or recomputes `otherBackground(s).length + runningWorkflows(s).length`. `web/src/views/chat/BackgroundPanel.tsx` merges loops, workflows, background tasks and ended outcomes into sections at render time. The scalar contract in `web/src/lib/types.ts` carries four overlapping counts (`background_count`, `running_subagents`, `running_workflows`, `background_tasks_count`) with comments explaining which one excludes what.
+The web client already papers over some of this. `otherBackground` in `web/src/lib/workflow-reads.ts` drops workflow rows from `Background` when `Workflows` is present, and `backgroundCount` uses the `background_count` scalar on hubs that advertise the `waiting` flag and otherwise recomputes `otherBackground(s).length + runningWorkflows(s).length`. `web/src/views/chat/BackgroundPanel.tsx` merges loops, workflows, background tasks and ended outcomes into sections at render time. The scalar contract in `web/src/lib/types.ts` carries four overlapping counts (`background_count`, `running_subagents`, `running_workflows`, `background_tasks_count`) with comments explaining which one excludes what.
 
-Older clients used a `max(native background agents, running child sessions)` merge. None of these rules is authoritative in one place, so the chip, the panel and the fleet list can disagree.
+The current `backgroundWork` helper in `web/src/lib/background-work.ts` still merges native agents and runtime child sessions with `Math.max(own, runningChildren(session))` (its comment says a Paseo parent may list the same units as background agents, so the larger count stands rather than their sum). None of these rules is authoritative in one place, so the chip, the panel and the fleet list can disagree.
 
 ### 1.3 The wording collapses three axes
 
@@ -235,7 +235,7 @@ The chip label is a count ("3 running"), never the ambiguous "background tasks" 
 **Phasing**
 
 - **P0 (this PR):** RFC, taxonomy, identity rules, decisions closed. No code.
-- **P1 server:** `workitems` domain slice under `convwork` (or a sibling core slice), collector + dedup, `GET …/work`, item-derived totals, wire generation, tests with real-shaped fixtures for every source and correlation case. This touches `schema/core-paths.txt` paths, so the implementation PR carries the `core-change` label and the three extension-first questions per `CLAUDE.md`.
+- **P1 server:** `workitems` domain slice under `convwork` (or a sibling core slice), collector + dedup, `GET …/work`, item-derived totals, wire generation, tests with real-shaped fixtures for every source and correlation case. All of `server/` is classified core by the `classified core go server` rule in `schema/core-paths.txt`, so the implementation PR carries the `core-change` label and answers the three extension-first questions per `CLAUDE.md`.
 - **P2 web:** panel consumes the endpoint with the legacy fallback; chip and strip keyed by item id; unit tests for ordering/grouping/counts; light/dark screenshots.
 - **P3 iOS / Android:** parity sheet and chip; iOS simulator screenshots light/dark (including watch if the chip appears there), Android shots via the standard script.
 
