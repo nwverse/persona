@@ -1754,7 +1754,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.checkInboxReplyApprovals(ctx, now)
 	checkInboxAutoAgents(ctx, s, now)
 	s.autoReviewTick(ctx, now)
-	s.sessionReviewTick(ctx, now)
+	s.sessionReviewComp().Tick(ctx, now)
 	s.pruneCodeReviewBudgets(ctx)
 	s.recheckOutageHolds(ctx, now)
 	s.askTick(now)                 // cards held past their time go up a rung (ask_route.go)

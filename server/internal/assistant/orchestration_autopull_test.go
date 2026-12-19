@@ -1054,7 +1054,7 @@ func waitAutopullTurnSettled(t *testing.T, s *Service, machine, sessionID string
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
 	for {
-		if s.turnsBook().StartOf(key).IsZero() && !s.autopullQuietTurnActive(machine, sessionID) {
+		if s.turnsBook().StartOf(key).IsZero() && !s.autopull.QuietTurnActive(s.autopullCanonMachine(machine), sessionID) {
 			return
 		}
 		select {
@@ -1109,7 +1109,7 @@ func TestAutopullQuietHoursHardPushSuppressionEndToEnd(t *testing.T) {
 		if got := s.autopullIdleDirectionsTick(ctx); got != 1 {
 			t.Fatalf("woken = %d, want 1", got)
 		}
-		if !s.autopullQuietTurnActive("server", "lead1") {
+		if !s.autopull.QuietTurnActive(s.autopullCanonMachine("server"), "lead1") {
 			t.Fatal("expected quiet turn mark after quiet-hours autopull wake")
 		}
 		simulateAutopullTurnEnd(t, s, f, "server", proto.Session{
@@ -1117,7 +1117,7 @@ func TestAutopullQuietHoursHardPushSuppressionEndToEnd(t *testing.T) {
 			Status: proto.StatusDone, Launcher: "claude", LastText: "Checked queue and started nothing.",
 		}, night.Add(time.Minute))
 		assertZeroPushesAndAppCalls(t, f, "normal_quiet_finish")
-		if s.autopullQuietTurnActive("server", "lead1") {
+		if s.autopull.QuietTurnActive(s.autopullCanonMachine("server"), "lead1") {
 			t.Fatal("quiet turn mark must be consumed after turn finishes")
 		}
 	})
@@ -1133,7 +1133,7 @@ func TestAutopullQuietHoursHardPushSuppressionEndToEnd(t *testing.T) {
 		if slices.Contains(s.heldConversations(), "lead1") {
 			t.Fatalf("expected deferSupervisionHold to clear b.holds for unconfirmed relay, got %v", s.heldConversations())
 		}
-		if !s.autopullQuietTurnActive("server", "lead1") {
+		if !s.autopull.QuietTurnActive(s.autopullCanonMachine("server"), "lead1") {
 			t.Fatal("quiet turn mark must survive errSupervisionRelayUnconfirmed")
 		}
 		simulateAutopullTurnEnd(t, s, f, "server", proto.Session{
@@ -1240,7 +1240,7 @@ func TestAutopullQuietHoursHardPushSuppressionEndToEnd(t *testing.T) {
 			t.Fatalf("woken = %d, want 1", got)
 		}
 		s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "lead1"})
-		if s.autopullQuietTurnActive("server", "lead1") {
+		if s.autopull.QuietTurnActive(s.autopullCanonMachine("server"), "lead1") {
 			t.Fatal("UserSpoke must clear quiet-hours autopull suppression")
 		}
 		// Positive control: a failed owner-driven turn now reaches deliverCardThen and emits a NotifyDone push.
@@ -1909,16 +1909,16 @@ func TestAutopullReplenishAndSelfCheckIntegration(t *testing.T) {
 		}
 		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}})
 		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusBlocked}})
-		if !s.autopullQuietTurnActive("server", "lead2") || !s.autopullReplenishTurnActive("server", "lead2") {
+		if !s.autopull.QuietTurnActive(s.autopullCanonMachine("server"), "lead2") || !s.autopull.ReplenishTurnActive(s.autopullCanonMachine("server"), "lead2") {
 			t.Fatal("StatusBlocked must preserve marks")
 		}
 		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}})
 		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusDone}})
-		if s.autopullReplenishTurnActive("server", "lead2") || !s.autopullQuietTurnActive("server", "lead2") {
+		if s.autopull.ReplenishTurnActive(s.autopullCanonMachine("server"), "lead2") || !s.autopull.QuietTurnActive(s.autopullCanonMachine("server"), "lead2") {
 			t.Fatal("Done(!bg) must clear replenish and keep quiet during doneDelay")
 		}
 		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}})
-		if s.autopullQuietTurnActive("server", "lead2") {
+		if s.autopull.QuietTurnActive(s.autopullCanonMachine("server"), "lead2") {
 			t.Fatal("new turn during doneDelay must clear quietTurns")
 		}
 		s.autopull.MarkQuietTurn("server", "lead2", *now)
@@ -1926,16 +1926,16 @@ func TestAutopullReplenishAndSelfCheckIntegration(t *testing.T) {
 		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}})
 		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusDone, Background: []proto.BackgroundTask{{ID: "b1"}}}})
 		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking, WokeByTask: true}})
-		if !s.autopullQuietTurnActive("server", "lead2") || !s.autopullReplenishTurnActive("server", "lead2") {
+		if !s.autopull.QuietTurnActive(s.autopullCanonMachine("server"), "lead2") || !s.autopull.ReplenishTurnActive(s.autopullCanonMachine("server"), "lead2") {
 			t.Fatal("WokeByTask must preserve background-held marks")
 		}
 		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusInterrupted}})
-		if s.autopullQuietTurnActive("server", "lead2") || s.autopullReplenishTurnActive("server", "lead2") {
+		if s.autopull.QuietTurnActive(s.autopullCanonMachine("server"), "lead2") || s.autopull.ReplenishTurnActive(s.autopullCanonMachine("server"), "lead2") {
 			t.Fatal("StatusInterrupted must clear both marks")
 		}
 		s.autopull.MarkQuietTurn("server", "lead2", *now)
 		s.setSessions("server", []proto.Session{{SessionID: "main1", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusIdle}})
-		if s.autopullQuietTurnActive("server", "lead2") {
+		if s.autopull.QuietTurnActive(s.autopullCanonMachine("server"), "lead2") {
 			t.Fatal("session disappear must prune marks")
 		}
 		// P1-4: ErrClosed burns 24h on lead1 once past its seeded cooldown.

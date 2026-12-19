@@ -76,7 +76,7 @@ func TestAttentionRoutes(t *testing.T) {
 		t.Errorf("extension GET: %d %+v", code, a)
 	}
 	// Immersive mode counts as the low-distraction switch on, and takes questions as ones that can wait.
-	if !s.quietModeOn(context.Background()) || s.attentionNow(context.Background()).Mode != assistantwire.AttentionImmersive {
+	if !s.notifyGate().QuietModeOn(context.Background()) || s.attentionNow(context.Background()).Mode != assistantwire.AttentionImmersive {
 		t.Error("immersive: switch off or questions not deferred")
 	}
 	// A question from the session in focus goes at once; one from elsewhere waits.
@@ -111,7 +111,7 @@ func TestAttentionRoutes(t *testing.T) {
 	if p := ft.f.lastSnapshot().Profile; p == nil || p.Attention != nil {
 		t.Errorf("profile after its end %+v", p)
 	}
-	if s.quietModeOn(context.Background()) || s.attentionNow(context.Background()).Mode == assistantwire.AttentionImmersive {
+	if s.notifyGate().QuietModeOn(context.Background()) || s.attentionNow(context.Background()).Mode == assistantwire.AttentionImmersive {
 		t.Error("normal again but the switch still reads on")
 	}
 }

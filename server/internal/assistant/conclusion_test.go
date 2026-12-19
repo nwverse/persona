@@ -725,8 +725,8 @@ func TestAskConclusionPreservesLongDecisionTextAndCompactSummary(t *testing.T) {
 	if a == nil || a.Reason != wantReason {
 		t.Fatalf("decision reason = %q (len=%d), want %q (len=%d)", a.Reason, utf8.RuneCountInString(a.Reason), wantReason, utf8.RuneCountInString(wantReason))
 	}
-	if n := utf8.RuneCountInString(a.Headline); n == 0 || n > decisionHeadlineMaxRunes {
-		t.Fatalf("headline len=%d, want 1..%d (%q)", n, decisionHeadlineMaxRunes, a.Headline)
+	if n := utf8.RuneCountInString(a.Headline); n == 0 || n > decisionformat.HeadlineMaxRunes {
+		t.Fatalf("headline len=%d, want 1..%d (%q)", n, decisionformat.HeadlineMaxRunes, a.Headline)
 	}
 	if n := utf8.RuneCountInString(a.CostOfWaiting); n == 0 || n > decisionCostOfWaitingMaxRunes {
 		t.Fatalf("cost_of_waiting len=%d, want 1..%d (%q)", n, decisionCostOfWaitingMaxRunes, a.CostOfWaiting)

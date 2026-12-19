@@ -1888,7 +1888,7 @@ func (s *Service) profileRoutes() {
 				apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
 				return
 			}
-			if topicsFilter != conversationTopicsFilterNeedsAction {
+			if topicsFilter != topics.FilterNeedsAction {
 				writeConversationTopicError(w, errors.New("invalid conversation topics filter"))
 				return
 			}
@@ -1912,7 +1912,7 @@ func (s *Service) profileRoutes() {
 		membership.Apply(out.Conversations, out.Manager, s.sameMachine)
 		if topicsFilter != "" {
 			if !topicsAvailable || topicsErr != nil {
-				writeConversationTopicError(w, errConversationTopicsUnavailable)
+				writeConversationTopicError(w, topics.ErrUnavailable)
 				return
 			}
 			out.Conversations = filterConversationsByTopics(out.Conversations, topicsFilter)

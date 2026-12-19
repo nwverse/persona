@@ -146,8 +146,8 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	if !ok || s.isInboxAgent(id) || s.channelAnsweredPush(id) || s.quietSession(machine, id) || s.isAside(context.Background(), id) {
 		// Background work still running: the turn its reports start is this one's end (as settle holds it).
 		if !ok || sess.Status != proto.StatusWorking && !backgroundRunning(sess) {
-			s.clearAutopullQuietTurn(machine, id)
-			s.clearAutopullReplenishTurn(machine, id)
+			s.autopull.ClearQuietTurn(s.autopullCanonMachine(machine), id)
+			s.autopull.ClearReplenishTurn(s.autopullCanonMachine(machine), id)
 			if start, dropped := s.turnsBook().Drop(machine+"/"+id, gen); dropped {
 				s.reportTurn(id, start) // used up, as by a turn settle drops
 			}
@@ -159,11 +159,11 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	s.fleet.mu.Unlock()
 	verdict, took := s.turnsBook().Settle(machine+"/"+id, gen, sess, sess.Archived || agentState(sess, s.seenAt(machine, id)) == proto.StateIdle, s.muted(machine, id), pushed, time.Now(), t.backgroundHold())
 	if verdict == donealert.FinishHold {
-		s.holdAutopullQuietTurn(machine, id)
+		s.autopull.HoldQuietTurn(s.autopullCanonMachine(machine), id)
 		return // background work still running: its mark waits for how it ends
 	}
 	if verdict == donealert.FinishStale {
-		s.clearAutopullStaleTurns(machine, id)
+		s.autopull.ClearStaleTurns(s.autopullCanonMachine(machine), id)
 		return // superseded by a newer turn or state change
 	}
 	// A supervision turn about a failed start ended: what it left of the start ends too (start_remedy.go, #2570).
@@ -182,8 +182,8 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	report := s.reportTurn(id, start)
 	// A turn woken by internal idle-direction autopull during quiet hours suppresses every non-P0
 	// turn-end push and chat copy (normal finish, unconfirmed relay hold, or failed/cut-off turn).
-	s.clearAutopullReplenishTurn(machine, id)
-	if s.consumeAutopullQuietTurn(machine, id) {
+	s.autopull.ClearReplenishTurn(s.autopullCanonMachine(machine), id)
+	if s.autopull.ConsumeQuietTurn(s.autopullCanonMachine(machine), id) {
 		return
 	}
 	if verdict != donealert.FinishPush {
@@ -496,7 +496,7 @@ func (s *Service) deliverCard(source string, n Notification) { s.deliverCardThen
 // deliverCardThen is deliverCard that calls after, off the caller's way too, with the hub's answer to the push request
 // (or the error that says there was none) once it is in: for a caller that records the push with what became of it.
 func (s *Service) deliverCardThen(source string, n Notification, after func(ctx context.Context, res NotifyResult, err error)) {
-	if !cardPush(n) && n.CardID == "" && n.Interaction == nil && n.Level != assistantwire.LevelP0 && s.autopullQuietTurnActive(n.DeviceID, n.SessionID) {
+	if !trackdispatch.CardPush(n) && n.CardID == "" && n.Interaction == nil && n.Level != assistantwire.LevelP0 && s.autopull.QuietTurnActive(s.autopullCanonMachine(n.DeviceID), n.SessionID) {
 		if after != nil {
 			after(context.Background(), NotifyResult{Held: true, Reason: autopullQuietHeldReason}, nil)
 		}
@@ -511,7 +511,7 @@ func (s *Service) deliverCardThen(source string, n Notification, after func(ctx 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		s.capTrackPush(ctx, &n) // a track's push_cap (track_attention.go); never a card's
+		s.notifyGate().CapPush(ctx, &n) // a track's push_cap (track_attention.go); never a card's
 		n.GateClass = cardGateClass(source, n)
 		res, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n})
 		if n.Interaction != nil && n.Interaction.ToolName == proto.SecretHandoffTool {

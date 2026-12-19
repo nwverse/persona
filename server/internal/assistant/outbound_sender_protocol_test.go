@@ -942,10 +942,10 @@ func TestNonSenderResolutionPathsRejectSelectedSenderWithoutSideEffects(t *testi
 		if code := post(proto.Resolution{Answers: sendAns, EditedText: "spoof"}); code != http.StatusBadRequest {
 			t.Fatalf("sessionReview HTTP resolve with EditedText status = %d, want 400", code)
 		}
-		if handled, err := fx.ft.s.sessionReviewAction(ctx, e.ID, proto.Resolution{Answers: sendAns, SelectedSender: "plug:user"}); !handled || !errors.Is(err, errInvalidSenderSelection) {
+		if handled, err := fx.ft.s.sessionReviewComp().Action(ctx, e.ID, proto.Resolution{Answers: sendAns, SelectedSender: "plug:user"}); !handled || !errors.Is(err, errInvalidSenderSelection) {
 			t.Fatalf("sessionReviewAction with SelectedSender = (%v, %v), want (true, errInvalidSenderSelection)", handled, err)
 		}
-		if handled, err := fx.ft.s.sessionReviewAction(ctx, e.ID, proto.Resolution{Answers: sendAns, EditedText: "spoof"}); !handled || !errors.Is(err, errInvalidEditedAnswer) {
+		if handled, err := fx.ft.s.sessionReviewComp().Action(ctx, e.ID, proto.Resolution{Answers: sendAns, EditedText: "spoof"}); !handled || !errors.Is(err, errInvalidEditedAnswer) {
 			t.Fatalf("sessionReviewAction with EditedText = (%v, %v), want (true, errInvalidEditedAnswer)", handled, err)
 		}
 		fx.ft.f.mu.Lock()

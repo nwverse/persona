@@ -50,7 +50,7 @@ func TestTodoRepositoryBrowserHarness(t *testing.T) {
 	if _, err = s.setTodoRepositories(t.Context(), todo.ID, repository.SetInput{ExpectedRevision: &zero, ExpectedCatalogRevision: &doc.Revision, Repositories: []repository.TaskInput{{RepoID: doc.Repositories[0].ID, Links: []repository.LinkInput{{Kind: "pull_request", Number: "7"}, {Kind: "pull_request", Number: "8"}}}}}); err != nil {
 		t.Fatal(err)
 	}
-	target, _ := url.Parse(cmpOr(os.Getenv("TODO_REPOSITORY_QA_MOCK"), "http://127.0.0.1:18892"))
+	target, _ := url.Parse(textfmt.CmpOr(os.Getenv("TODO_REPOSITORY_QA_MOCK"), "http://127.0.0.1:18892"))
 	fallback := httputil.NewSingleHostReverseProxy(target)
 	done := make(chan struct{}, 1)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +68,7 @@ func TestTodoRepositoryBrowserHarness(t *testing.T) {
 			fallback.ServeHTTP(w, r)
 		}
 	})
-	listener, err := net.Listen("tcp", cmpOr(os.Getenv("TODO_REPOSITORY_QA_ADDR"), "127.0.0.1:18893"))
+	listener, err := net.Listen("tcp", textfmt.CmpOr(os.Getenv("TODO_REPOSITORY_QA_ADDR"), "127.0.0.1:18893"))
 	if err != nil {
 		t.Fatal(err)
 	}

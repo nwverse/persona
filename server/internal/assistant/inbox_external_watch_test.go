@@ -502,7 +502,7 @@ func TestInboxConnectorEventCarriesTheNewestMessageFullTextOnce(t *testing.T) {
 	for _, lastText := range []string{long, ""} {
 		h := newInboxHub(t)
 		h.Service.inbox.externalCapture = true
-		thing := connector.InboxThing{Thread: "oc_example", Kind: KindGroup, Title: "Ops chat", Preview: clipRunesTo(long, 200),
+		thing := connector.InboxThing{Thread: "oc_example", Kind: KindGroup, Title: "Ops chat", Preview: textfmt.ClipRunes(long, 200),
 			LastText: lastText, Mentioned: true, Last: "om_1", At: time.Now(), Tags: []connector.Tag{{Key: connector.TagChat, Value: "oc_example"}}}
 		h.Service.inbox.mu.Lock()
 		h.Service.inbox.applyConnector("larkx", "LarkX", []connector.InboxThing{thing}, time.Now())

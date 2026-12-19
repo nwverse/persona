@@ -171,7 +171,7 @@ func (s *Service) clubAgentTracked(ctx context.Context, session, name string, ar
 		if title == "" {
 			return res
 		}
-		t, err := s.createTodo(ctx, clipRunesTo(title, 120), "", session, "")
+		t, err := s.createTodo(ctx, textfmt.ClipRunes(title, 120), "", session, "")
 		if err != nil {
 			s.logf("club agent %s: open a to-do: %v", key, err)
 			return res
@@ -298,5 +298,5 @@ func (h clubAgentHost) Clear(ctx context.Context, id string) error {
 }
 
 func (h clubAgentHost) At(id string) time.Time          { return h.s.nextClubAgentRunAt(id) }
-func (h clubAgentHost) Summary(reply string) string     { return clipRunesTo(oneLine(reply), 300) }
+func (h clubAgentHost) Summary(reply string) string     { return textfmt.ClipRunes(oneLine(reply), 300) }
 func (h clubAgentHost) Logf(format string, args ...any) { h.s.logf(format, args...) }

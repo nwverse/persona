@@ -80,7 +80,7 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
 	}
-	status := cmpOr(strings.ToLower(strings.TrimSpace(a.Status)), "open")
+	status := textfmt.CmpOr(strings.ToLower(strings.TrimSpace(a.Status)), "open")
 	if status != "open" && status != "done" && status != "all" {
 		return "", fmt.Errorf("status must be open, done or all, not %q", a.Status)
 	}
@@ -271,9 +271,9 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	}
 	if t.Stage != "" || t.PRURL != "" {
 		if _, canonical := s.store().(todoRepositoryStore); canonical {
-			fmt.Fprintf(&b, "stage %s\n", cmpOr(t.Stage, "-"))
+			fmt.Fprintf(&b, "stage %s\n", textfmt.CmpOr(t.Stage, "-"))
 		} else {
-			fmt.Fprintf(&b, "stage %s %s\n", cmpOr(t.Stage, "-"), t.PRURL)
+			fmt.Fprintf(&b, "stage %s %s\n", textfmt.CmpOr(t.Stage, "-"), t.PRURL)
 		}
 	}
 	if t.Phase != "" {
@@ -574,9 +574,9 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 			row.ConversationID = self
 		}
 		sameDir := strings.TrimSpace(row.DirectionID) == "" || strings.TrimSpace(row.DirectionID) == self
-		if leader && sameDir && s.autopullReplenishTurnActive(machine, self) {
+		if leader && sameDir && s.autopull.ReplenishTurnActive(s.autopullCanonMachine(machine), self) {
 			replenishTurn = true
-			row.Notes = appendAutopullReplenishMarker(row.Notes)
+			row.Notes = autopull.AppendReplenishMarker(row.Notes)
 		}
 	}
 	if !replenishTurn && s.verifiedOwnerRequestTurn(ctx, machine, self) {

@@ -12,7 +12,6 @@ import (
 // service.go and tools.go read.
 
 // errNodeSilent is the cause of a bounded tool node call's deadline.
-var errNodeSilent = toolnodewait.ErrNodeSilent
 
 // nodeSilentError is a tool's node call that ran out of its bound while the caller still waited.
 type nodeSilentError = toolnodewait.SilentError

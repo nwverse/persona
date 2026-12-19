@@ -364,7 +364,7 @@ func (b *inboxBook) triagePromptItem(it *InboxItem, language string) prompts.Inb
 	case it.Source == "larkcli" && it.Kind == KindDM:
 		p.Latest = it.Preview
 	case it.Source != "larkcli" && inboxreconcile.IsConnectorChatKind(it.Kind) && strings.TrimSpace(it.Context) != "":
-		p.Latest = inboxreconcile.TriageConnectorLatestLine(it.Preview, it.Sender, oneLine, clipRunesTo)
+		p.Latest = inboxreconcile.TriageConnectorLatestLine(it.Preview, it.Sender, oneLine, textfmt.ClipRunes)
 	}
 	return p
 }

@@ -1062,9 +1062,9 @@ func parseAskEscalateArgs(args json.RawMessage) (askEscalateArgs, error) {
 		return askEscalateArgs{}, fmt.Errorf("why_owner is one of %s", strings.Join(whyOwners, ", "))
 	}
 	const escalateReasonMaxRunes = 600
-	reason, recommend := clip(cleanDecisionText(a.Reason), escalateReasonMaxRunes), clip(oneLine(a.Recommend), 120)
-	priorDecision := clip(cleanDecisionText(a.PriorDecision), 1000)
-	newContext := clip(cleanDecisionText(a.NewContext), 1000)
+	reason, recommend := clip(decisionformat.Clean(a.Reason), escalateReasonMaxRunes), clip(oneLine(a.Recommend), 120)
+	priorDecision := clip(decisionformat.Clean(a.PriorDecision), 1000)
+	newContext := clip(decisionformat.Clean(a.NewContext), 1000)
 	if reason == "" {
 		return askEscalateArgs{}, errors.New("reason is required: in a sentence, what the user is to decide")
 	}
@@ -1085,7 +1085,7 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	todoID, interactionID, reason, recommend := p.TodoID, p.InteractionID, p.Reason, p.Recommend
 	d := proto.Delegate{Reason: reason, Recommend: recommend, Links: p.Links, WhyNow: decisionbrief.ContextText(s.lang(ctx), p.PriorDecision, p.NewContext)}
 	esc := escalation{level: escalateLevel(p.WhyOwner, p.P0), whyOwner: p.WhyOwner}
-	esc.held = esc.level != assistantwire.LevelP0 && s.quietModeOn(ctx)
+	esc.held = esc.level != assistantwire.LevelP0 && s.notifyGate().QuietModeOn(ctx)
 	if _, card := s.pendingIx(todoID); card || interactionID != "" { // a card's id passed as todo_id escalates that card
 		return s.escalateStandaloneAsk(ctx, self, interactionID+todoID, d, esc, p.PriorDecision, p.NewContext) // parseAskEscalateArgs keeps one of the two
 	}

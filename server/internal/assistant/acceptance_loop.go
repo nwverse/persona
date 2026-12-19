@@ -153,7 +153,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 	}
 	slices.Sort(due)
 	st, stErr := s.chat().Status(ctx)
-	quiet, policy := s.quietModeOn(ctx), s.settings(ctx).OrchestrationPolicy
+	quiet, policy := s.notifyGate().QuietModeOn(ctx), s.settings(ctx).OrchestrationPolicy
 	quietHolds := func(a *acceptAsk) bool { return quiet && !decideAsk(a) } // as quietHoldsAsk, read once for the sweep
 	for _, id := range due {
 		t, ok := s.todoNow(id)
@@ -281,7 +281,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 	if f, ready := s.chat().Features(ctx); !ready || !f.Reports {
 		return
 	}
-	if s.quietModeOn(ctx) {
+	if s.notifyGate().QuietModeOn(ctx) {
 		// low-distraction mode: no morning card again; the briefing lists what still waits to be verified (snapshotUnaccepted).
 		s.logf("acceptance reminders: low-distraction mode, %d left to the briefing without a card", len(due))
 		return

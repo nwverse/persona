@@ -97,14 +97,14 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 				break // a meeting's batch: a side exchange, neither the turn tracker's nor a task's or the Agents' (meeting_turns.go)
 			}
 			s.takeTaskAnswerRetry(machine, sess.SessionID)
-			s.suggestDrop(machine, sess.SessionID) // a new turn: the last one's suggestion goes, a call on its way is cancelled
+			s.suggestNext().Drop(machine, sess.SessionID) // a new turn: the last one's suggestion goes, a call on its way is cancelled
 			s.turnsBook().Working(key, now)
 			s.replyWorked(machine, sess.SessionID) // answered: a question it asks next is a new one (agents_reply.go)
 			ref, row := SessionRef{MachineID: machine, SessionID: sess.SessionID}, startRow{Rev: sess.Rev, At: sess.UpdatedAt, NativeLoop: sess.Loop != nil || was.NativeLoop, GoalTurn: sess.GoalTurn() || was.GoalTurn}
 			// Every non-working -> working edge except unblocking an interactive blocked turn (StatusBlocked) or recovering from a transient Unknown blip during the same turn (wasWorking) starts a new clarification answer turn, including reaped/stopped/reopened StatusOffline sessions.
 			approvalStart := prev != proto.StatusBlocked && !wasWorking
 			if approvalStart {
-				s.onAutopullTurnWorking(machine, sess.SessionID, sess.WokeByTask)
+				s.autopull.OnTurnWorking(s.autopullCanonMachine(machine), sess.SessionID, sess.WokeByTask)
 			}
 			s.inOrder(func() {
 				if approvalStart {
@@ -156,8 +156,8 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 			s.clearDeliveryFollowupTurn(sess.SessionID)
 			s.meetingTurnStopped(machine, sess.SessionID, sess, prev == "")
 			if sess.Status == proto.StatusInterrupted || sess.Status == proto.StatusOffline {
-				s.clearAutopullQuietTurn(machine, sess.SessionID)
-				s.clearAutopullReplenishTurn(machine, sess.SessionID)
+				s.autopull.ClearQuietTurn(s.autopullCanonMachine(machine), sess.SessionID)
+				s.autopull.ClearReplenishTurn(s.autopullCanonMachine(machine), sess.SessionID)
 			}
 			if id := sess.SessionID; prev == proto.StatusWorking { // by id: a closure over sess would put every row on the heap
 				s.inOrder(func() { s.availability().AvailStopped(machine, id, now) }) // its round is over (availability/availability.go)
@@ -170,7 +170,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 	s.availability().AvailSweep(machine, list, now) // the waits of conversations no longer listed (availability/availability.go)
 	s.pruneGoneQuiet(machine)                       // the verdicts and Stops of task Agents no longer listed (silent_turns.go)
 	s.pruneGoneUpstream(machine, list)
-	s.pruneAutopullGoneTurns(machine, list)
+	s.autopull.PruneGoneTurns(s.autopullCanonMachine(machine), list)
 	s.observeIdleSessions(machine, list, connected)
 	if !connected.IsZero() {
 		s.reconcileAgentSendReplyWaits(machine, list, now)
@@ -236,10 +236,10 @@ func (s *Service) turnEndSeen(machine string, sess proto.Session, now time.Time)
 	}
 	ctx := context.Background()
 	background := backgroundRunning(sess)
-	s.onAutopullTurnEndSeen(machine, sess.SessionID, background)
+	s.autopull.OnTurnEndSeen(s.autopullCanonMachine(machine), sess.SessionID, background)
 	end := s.endSupervisionTurn(ctx, sess.SessionID, now, background || limitTakenUp(sess, now))
 	s.notifyFinished(machine, sess.SessionID, s.turnsBook().Ended(machine+"/"+sess.SessionID, now, background), end)
-	s.suggestTurnEnded(machine, sess) // the next message, when nothing else suggests it (suggest_next.go)
+	s.suggestNext().TurnEnded(machine, sess) // the next message, when nothing else suggests it (suggest_next.go)
 	// A new assistant conversation is named after its first turn; a task from one may be done. After the items of the turn (a channel's answer is read from them). Advance approval clarification turn state synchronously inside inOrder so a delayed TurnEnded goroutine (for example blocked in A2AReady) cannot race out of order against a subsequent turn-start.
 	endCtx := context.WithValue(context.WithValue(ctx, supervisionEndKey{}, end), approvalEndHandledKey{}, true)
 	s.inOrder(func() {
@@ -525,7 +525,7 @@ func (s *Service) toldList(machine string, list []proto.Session, orders *spaceor
 		MachineID: wireids.MachineID(machine),
 		Sessions:  list,
 		Muted:     s.mutedSessions(machine, list),
-		Spaces:    orders.FleetSpaces(machine, s.withoutHubDeleted(machine, list), s.pinsNow()),
+		Spaces:    orders.FleetSpaces(machine, s.withoutHubDeleted(machine, list), s.agentPrefs().PinsNow()),
 	}
 }
 
@@ -725,7 +725,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	dir := m.assistantCwd() // once, not a path.Join for each row
 	asks := s.fleet.asks.reader(machine, complete)
 	defer asks.done()
-	suggested := s.hubSuggestions(machine)
+	suggested := s.suggestNext().Suggestions(machine)
 	quiet := s.quietMarks(machine)       // turns of task Agents that had no output (silent_turns.go)
 	upstream := s.upstreamMarks(machine) // consecutive no-work upstream 5xx turns (fleet_upstream.go)
 	bgMatch := s.backgroundMatcher(context.Background(), machine)

@@ -622,11 +622,11 @@ func TestTodoAskAnswerErrorCodes(t *testing.T) {
 		{errAnswerNeeded, http.StatusBadRequest, "", "none"},
 		{db.ErrTodoNotFound, http.StatusNotFound, "todo_not_found", "none"},
 		{errors.New("the link dropped"), http.StatusBadGateway, "accept_not_taken", "none"},
-		{context.DeadlineExceeded, http.StatusBadGateway, codeSendInDoubt, "unknown"},
-		{rpc.ErrClosed, http.StatusBadGateway, codeSendInDoubt, "unknown"},
+		{context.DeadlineExceeded, http.StatusBadGateway, assistantwire.CodeSendInDoubt, "unknown"},
+		{rpc.ErrClosed, http.StatusBadGateway, assistantwire.CodeSendInDoubt, "unknown"},
 		{&rpc.Error{Code: "peer_unconfirmed", Message: "the inbox read it", Data: json.RawMessage(`{"delivered":"unknown"}`)},
-			http.StatusBadGateway, codeSendInDoubt, "unknown"},
-		{wordsSent{db.ErrTodoNotFound}, http.StatusBadGateway, codeSendInDoubt, "yes"},
+			http.StatusBadGateway, assistantwire.CodeSendInDoubt, "unknown"},
+		{wordsSent{db.ErrTodoNotFound}, http.StatusBadGateway, assistantwire.CodeSendInDoubt, "yes"},
 	} {
 		rec := httptest.NewRecorder()
 		e.s.writeAnswerError(rec, httptest.NewRequest("POST", "/", nil), "todo_x", c.err)

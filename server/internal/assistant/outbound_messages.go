@@ -385,7 +385,7 @@ func (s *Service) auditedOutboundMessage(ctx context.Context, source, target, te
 	if !originKind.Valid() {
 		originKind = classifySentOrigin(s, ctx, a.Kind, a.Scenario, a.Machine, a.Session)
 	}
-	req := approvaldurable.NewAuditedSendRequest(source, target, text, clipRunesTo(oneLine(text), 300), sendID, connector.SentTextMost, s.ext).
+	req := approvaldurable.NewAuditedSendRequest(source, target, text, textfmt.ClipRunes(oneLine(text), 300), sendID, connector.SentTextMost, s.ext).
 		WithApproval(a.EventID, a.ID, a.Kind, a.Surface, a.Scenario, a.Identity, a.Machine, a.Session, a.Thread, a.EditedFrom, a.SelectedSender, a.Decision, a.Todo, a.ReplyTo, a.Recipient, a.Draft, a.ReplyInThread).
 		WithScope(a.AccountScope, a.TargetKind, a.ResolvedTarget, a.InboxItemID, a.SuggestionVersion).
 		WithVoice(originKind, a.VoiceTier, a.LintReport, a.EditReason, a.ToneCard, a.DraftPayloadHash, a.ApprovedPayloadHash, a.SentPayloadHash, a.UnresolvedEntityCount).

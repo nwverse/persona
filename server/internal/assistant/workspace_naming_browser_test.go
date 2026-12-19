@@ -63,7 +63,7 @@ func TestWorkspaceNamingBrowserHarness(t *testing.T) {
 	if _, err = s.setTodoRepositories(t.Context(), todo.ID, repository.SetInput{ExpectedRevision: &zero, ExpectedCatalogRevision: &doc.Revision, Repositories: rows}); err != nil {
 		t.Fatal(err)
 	}
-	target, _ := url.Parse(cmpOr(os.Getenv("WORKSPACE_NAMING_QA_MOCK"), "http://127.0.0.1:19852"))
+	target, _ := url.Parse(textfmt.CmpOr(os.Getenv("WORKSPACE_NAMING_QA_MOCK"), "http://127.0.0.1:19852"))
 	fallback := httputil.NewSingleHostReverseProxy(target)
 	done := make(chan struct{}, 1)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +83,7 @@ func TestWorkspaceNamingBrowserHarness(t *testing.T) {
 			fallback.ServeHTTP(w, r)
 		}
 	})
-	listener, err := net.Listen("tcp", cmpOr(os.Getenv("WORKSPACE_NAMING_QA_ADDR"), "127.0.0.1:19853"))
+	listener, err := net.Listen("tcp", textfmt.CmpOr(os.Getenv("WORKSPACE_NAMING_QA_ADDR"), "127.0.0.1:19853"))
 	if err != nil {
 		t.Fatal(err)
 	}

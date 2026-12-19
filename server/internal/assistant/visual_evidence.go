@@ -234,8 +234,8 @@ func (ve *visualEvidence) ToTodoView() *todoVisualEvidence {
 			continue
 		}
 		var item todoVisualScreenshot
-		item.Label = clipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes)
-		item.Caption = clipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes)
+		item.Label = decisionformat.ClipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes)
+		item.Caption = decisionformat.ClipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes)
 		if botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) {
 			item.ImgKey = strings.TrimSpace(ss.ImgKey)
 		}
@@ -256,10 +256,10 @@ func (ve *visualEvidence) ToTodoView() *todoVisualEvidence {
 			break
 		}
 		row := visualMetricRow{
-			Metric: clipWordSafe(oneLine(m.Metric), visualEvidenceMetricMaxRunes),
-			Before: clipWordSafe(oneLine(m.Before), visualEvidenceValueMaxRunes),
-			After:  clipWordSafe(oneLine(m.After), visualEvidenceValueMaxRunes),
-			Delta:  clipWordSafe(oneLine(m.Delta), visualEvidenceDeltaMaxRunes),
+			Metric: decisionformat.ClipWordSafe(oneLine(m.Metric), visualEvidenceMetricMaxRunes),
+			Before: decisionformat.ClipWordSafe(oneLine(m.Before), visualEvidenceValueMaxRunes),
+			After:  decisionformat.ClipWordSafe(oneLine(m.After), visualEvidenceValueMaxRunes),
+			Delta:  decisionformat.ClipWordSafe(oneLine(m.Delta), visualEvidenceDeltaMaxRunes),
 			Status: visualevidence.NormalizeMetricStatus(m.Status),
 		}
 		if row.Metric != "" && (row.Before != "" || row.After != "") {
@@ -287,8 +287,8 @@ func validateVisualEvidence(in *visualEvidence) (*visualEvidence, error) {
 			break
 		}
 		item := visualScreenshot{
-			Label:      clipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes),
-			Caption:    clipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes),
+			Label:      decisionformat.ClipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes),
+			Caption:    decisionformat.ClipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes),
 			ImgKey:     strings.TrimSpace(ss.ImgKey),
 			Path:       strings.TrimSpace(ss.Path),
 			MachineID:  strings.TrimSpace(ss.MachineID),
@@ -321,10 +321,10 @@ func validateVisualEvidence(in *visualEvidence) (*visualEvidence, error) {
 		if len(out.Metrics) >= visualEvidenceMaxMetrics {
 			break
 		}
-		metric := clipWordSafe(oneLine(m.Metric), visualEvidenceMetricMaxRunes)
-		before := clipWordSafe(oneLine(m.Before), visualEvidenceValueMaxRunes)
-		after := clipWordSafe(oneLine(m.After), visualEvidenceValueMaxRunes)
-		delta := clipWordSafe(oneLine(m.Delta), visualEvidenceDeltaMaxRunes)
+		metric := decisionformat.ClipWordSafe(oneLine(m.Metric), visualEvidenceMetricMaxRunes)
+		before := decisionformat.ClipWordSafe(oneLine(m.Before), visualEvidenceValueMaxRunes)
+		after := decisionformat.ClipWordSafe(oneLine(m.After), visualEvidenceValueMaxRunes)
+		delta := decisionformat.ClipWordSafe(oneLine(m.Delta), visualEvidenceDeltaMaxRunes)
 		rawStatus := strings.TrimSpace(m.Status)
 		status := visualevidence.NormalizeMetricStatus(rawStatus)
 		if rawStatus != "" && status == "" {
@@ -582,7 +582,7 @@ func (s *Service) prepareDecisionTodoImages(t Todo, a *acceptAsk) {
 			continue
 		}
 		a.VisualEvidence.Screenshots = append(a.VisualEvidence.Screenshots, visualScreenshot{
-			Label:     clipWordSafe(oneLine(sanitizeAttachmentName(im.Name)), visualEvidenceLabelMaxRunes),
+			Label:     decisionformat.ClipWordSafe(oneLine(sanitizeAttachmentName(im.Name)), visualEvidenceLabelMaxRunes),
 			TodoImage: im.ID,
 		})
 		existing[im.ID] = true
@@ -875,9 +875,9 @@ func visualMetricRowsFiltered(ve *visualEvidence) []visualMetricRow {
 		if len(rows) >= visualEvidenceMaxMetrics {
 			break
 		}
-		metric := clipWordSafe(oneLine(m.Metric), visualEvidenceMetricMaxRunes)
-		before := clipWordSafe(oneLine(m.Before), visualEvidenceValueMaxRunes)
-		after := clipWordSafe(oneLine(m.After), visualEvidenceValueMaxRunes)
+		metric := decisionformat.ClipWordSafe(oneLine(m.Metric), visualEvidenceMetricMaxRunes)
+		before := decisionformat.ClipWordSafe(oneLine(m.Before), visualEvidenceValueMaxRunes)
+		after := decisionformat.ClipWordSafe(oneLine(m.After), visualEvidenceValueMaxRunes)
 		if metric == "" || (before == "" && after == "") {
 			continue
 		}
@@ -885,7 +885,7 @@ func visualMetricRowsFiltered(ve *visualEvidence) []visualMetricRow {
 			Metric: metric,
 			Before: before,
 			After:  after,
-			Delta:  clipWordSafe(oneLine(m.Delta), visualEvidenceDeltaMaxRunes),
+			Delta:  decisionformat.ClipWordSafe(oneLine(m.Delta), visualEvidenceDeltaMaxRunes),
 			Status: visualevidence.NormalizeMetricStatus(m.Status),
 		})
 	}
@@ -995,7 +995,7 @@ func visualEvidencePanelElements(l i18n.Lang, ve *visualEvidence, useColumns boo
 				continue
 			}
 			seen[safeURL] = true
-			label := clipWordSafe(oneLine(lk.Label), visualEvidenceLabelMaxRunes)
+			label := decisionformat.ClipWordSafe(oneLine(lk.Label), visualEvidenceLabelMaxRunes)
 			if label == "" {
 				label = visualevidence.LinkFallbackLabel(safeURL)
 			}
@@ -1145,12 +1145,12 @@ func formatVisualEvidencePlain(l i18n.Lang, ve *visualEvidence) string {
 		if ss.TodoImage != "" {
 			continue // already attached to the to-do; the phone push has no image payload.
 		}
-		label := clipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes)
+		label := decisionformat.ClipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes)
 		if label == "" {
 			label = i18n.T(l, "assistant-reports.decision_visual_screenshot_default", i18n.Args{"n": i + 1})
 		}
 		line := "- " + label
-		if capText := clipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes); capText != "" {
+		if capText := decisionformat.ClipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes); capText != "" {
 			line += ": " + capText
 		}
 		if visualevidence.RejectCode(ss.ImgKey, ss.UploadError) != "" {
@@ -1177,7 +1177,7 @@ func formatVisualEvidencePlain(l i18n.Lang, ve *visualEvidence) string {
 				continue
 			}
 			seen[safeURL] = true
-			label := clipWordSafe(oneLine(lk.Label), visualEvidenceLabelMaxRunes)
+			label := decisionformat.ClipWordSafe(oneLine(lk.Label), visualEvidenceLabelMaxRunes)
 			if label == "" {
 				label = visualevidence.LinkFallbackLabel(safeURL)
 			}

@@ -27,20 +27,6 @@ func (s *Service) suggestNext() *suggestnext.Component {
 	return s.nextSug.Load()
 }
 
-// suggestDrop forgets the session's suggestion and cancels a call still on its way, and reports whether there was one
-// to drop (fleet_sessions.go, service.go).
-func (s *Service) suggestDrop(machine, sid string) bool { return s.suggestNext().Drop(machine, sid) }
-
-// suggestTurnEnded starts the ended turn's one suggestion when the rules say so (fleet_sessions.go).
-func (s *Service) suggestTurnEnded(machine string, sess proto.Session) bool {
-	return s.suggestNext().TurnEnded(machine, sess)
-}
-
-// hubSuggestions snapshots the machine's current suggestions by session (fleet_sessions.go).
-func (s *Service) hubSuggestions(machine string) map[string]suggestnext.Reply {
-	return s.suggestNext().Suggestions(machine)
-}
-
 // decorateSuggestion shows the hub's suggestion on sess and marks a risky one, in the risky words the work agents'
 // reports are read with (fleet_sessions.go).
 func decorateSuggestion(sess *proto.Session, hub map[string]suggestnext.Reply) {

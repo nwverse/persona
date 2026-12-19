@@ -225,13 +225,13 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptAsk) *botc
 func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAsk) *botcard.Card {
 	l := s.botLang(ctx)
 	loc := s.location(ctx)
-	title := s.feishuDirection(ctx, t, s.feishuDirections(ctx)) + i18n.T(l, "assistant-reports.decision_title", i18n.Args{"task": clipWordSafe(oneLine(t.Title), 28)})
+	title := s.feishuDirection(ctx, t, s.feishuDirections(ctx)) + i18n.T(l, "assistant-reports.decision_title", i18n.Args{"task": decisionformat.ClipWordSafe(oneLine(t.Title), 28)})
 	color, tagColor := botcard.Orange, botcard.Orange
 	if !a.AcceptedAt.IsZero() {
 		color, tagColor = botcard.Grey, botcard.Neutral
 	}
 	delivery := currentDelivery(t)
-	c := botcard.NewCard(title, color, clipWordSafe(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes)).
+	c := botcard.NewCard(title, color, decisionformat.ClipWordSafe(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes)).
 		Tag(i18n.T(l, "assistant-reports.tag_decision"), tagColor)
 
 	headline, evidenceDetail := decisionHeadlineAndDetail(&a)
@@ -243,14 +243,14 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		return i18n.T(l, "assistant-reports.verdict_line", i18n.Args{"verdict": labelPrefix, "reason": h})
 	}
 	verdictLine := formatVerdict(headline)
-	verdictBudget := decisionHeadlineMaxRunes + decisionCardVerdictPrefixMargin
+	verdictBudget := decisionformat.HeadlineMaxRunes + decisionformat.CardVerdictPrefixMargin
 	if utf8.RuneCountInString(verdictLine) > verdictBudget {
 		prefixOverhead := utf8.RuneCountInString(formatVerdict("x")) - 1
 		headBudget := max(20, verdictBudget-prefixOverhead)
-		shortHead, headRest := splitDecisionText(headline, headBudget)
+		shortHead, headRest := decisionformat.Split(headline, headBudget)
 		verdictLine = formatVerdict(shortHead)
 		if headRest != "" {
-			evidenceDetail = appendDecisionDetail(headRest, evidenceDetail)
+			evidenceDetail = decisionformat.AppendDetail(headRest, evidenceDetail)
 		}
 	}
 	c.Markdown(botcard.EscapeMarkdown(verdictLine))
@@ -258,15 +258,15 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	optionsNeedDetail := hasOptionLeadsOverflow(&a)
 	var clippedRecommend string
 	if len(a.Options) > 0 {
-		optBlock, trimmed := fitDecisionOptions(l, &a, decisionCardOptionsMaxRunes)
+		optBlock, trimmed := fitDecisionOptions(l, &a, decisionformat.CardOptionsMaxRunes)
 		optionsNeedDetail = optionsNeedDetail || trimmed
 		if optBlock != "" {
 			c.Markdown(botcard.EscapeMarkdown(optBlock))
 		}
 	} else if r := recommendText(l, &a); r != "" {
 		line := r
-		if utf8.RuneCountInString(line) > decisionCardRecommendMaxRunes {
-			line = clipWordSafe(line, decisionCardRecommendMaxRunes)
+		if utf8.RuneCountInString(line) > decisionformat.CardRecommendMaxRunes {
+			line = decisionformat.ClipWordSafe(line, decisionformat.CardRecommendMaxRunes)
 			clippedRecommend = r
 		}
 		if line != "" {
@@ -297,7 +297,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	}
 	originShort := decisionOriginShort(l, loc, &a)
 
-	metaRemaining := decisionCardMetaMaxRunes
+	metaRemaining := decisionformat.CardMetaMaxRunes
 	var metaParts []string
 	tryMeta := func(line string) bool {
 		if line == "" {
@@ -356,7 +356,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		detailsTitle = i18n.T(l, "assistant-reports.decision_details_with_send_title")
 	}
 	if evidenceDetail != "" {
-		detailSections = append(detailSections, closeOpenMarkdown(botcard.CardMarkdown(closeOpenMarkdown(evidenceDetail))))
+		detailSections = append(detailSections, decisionformat.CloseOpenMarkdown(botcard.CardMarkdown(decisionformat.CloseOpenMarkdown(evidenceDetail))))
 	}
 	if clippedRecommend != "" {
 		detailSections = append(detailSections, botcard.EscapeMarkdown(clippedRecommend))
@@ -538,15 +538,15 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 	cleanedReason := clip(oneLine(rawReason), 120)
 	var headline, evidenceDetail string
 	if in.Outcome == outcomeDecide {
-		cleanHead := cleanDecisionText(in.Headline)
+		cleanHead := decisionformat.Clean(in.Headline)
 		rawDecisionReason := strings.TrimSpace(in.Reason)
 		if cleanHead == "" {
 			rawDecisionReason = cmp.Or(rawDecisionReason, note)
 		}
-		cleanedReason = clip(cleanDecisionText(rawDecisionReason), decisionReasonMaxRunes)
+		cleanedReason = clip(decisionformat.Clean(rawDecisionReason), decisionReasonMaxRunes)
 		if cleanHead != "" {
 			var headOverflow string
-			headline, headOverflow = splitDecisionText(cleanHead, decisionHeadlineMaxRunes)
+			headline, headOverflow = decisionformat.Split(cleanHead, decisionformat.HeadlineMaxRunes)
 			if cleanedReason == "" {
 				if headOverflow != "" {
 					cleanedReason = clip(cleanHead, decisionReasonMaxRunes)
@@ -554,15 +554,15 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 					cleanedReason = headline
 				}
 			}
-			evidenceDetail = appendDecisionDetail(headOverflow, in.EvidenceDetail)
+			evidenceDetail = decisionformat.AppendDetail(headOverflow, in.EvidenceDetail)
 		} else {
 			var reasonOverflow string
-			headline, reasonOverflow = splitDecisionText(cleanedReason, decisionHeadlineMaxRunes)
-			evidenceDetail = appendDecisionDetail(reasonOverflow, in.EvidenceDetail)
+			headline, reasonOverflow = decisionformat.Split(cleanedReason, decisionformat.HeadlineMaxRunes)
+			evidenceDetail = decisionformat.AppendDetail(reasonOverflow, in.EvidenceDetail)
 		}
 	}
 	a := acceptAsk{Conclusion: true, Outcome: in.Outcome, Headline: headline, Reason: cleanedReason,
-		EvidenceDetail: evidenceDetail, Recommend: clipWordSafe(oneLine(in.Recommend), 120),
+		EvidenceDetail: evidenceDetail, Recommend: decisionformat.ClipWordSafe(oneLine(in.Recommend), 120),
 		Link: s.conclusionLink(ctx, t, in), AskedAt: askedAt, Earlier: earlier}
 	if len(in.Links) > 0 {
 		a.Links = normalizedCardLinks(in.Link, in.Links)

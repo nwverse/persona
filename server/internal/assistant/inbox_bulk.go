@@ -282,7 +282,7 @@ func (s *Service) InboxTaskSources(ctx context.Context, ids []assistantwire.Exte
 			snap := *it
 			b.backfillExternalPath(&snap)
 			event := inboxExternalUpdate(&snap)
-			event.Title = clipRunesTo(strings.TrimSpace(it.Title), 200)
+			event.Title = textfmt.ClipRunes(strings.TrimSpace(it.Title), 200)
 			event.Summary = strings.TrimSpace(firstNonEmpty(it.Summary, it.Preview))
 			event.Path = slices.Clone(event.Path)
 			version := assistantwire.TaskInboxVersion(inboxVersion(it))

@@ -508,14 +508,14 @@ func TestLeaderReportLevel(t *testing.T) {
 	ctx := context.Background()
 	pushQuietFor(t, s, false)
 	for _, k := range []string{assistantwire.LeaderProgress, assistantwire.LeaderReached, assistantwire.LeaderDecision} {
-		if got := s.leaderReportLevel(ctx, k); got != "" {
+		if got := s.notifyGate().LeaderReportLevel(ctx, k); got != "" {
 			t.Errorf("off, %s: %q", k, got)
 		}
 	}
 	pushQuietFor(t, s, true)
 	for k, want := range map[string]string{assistantwire.LeaderProgress: "P1", assistantwire.LeaderReached: "P1",
 		assistantwire.LeaderStuck: "P1", assistantwire.LeaderDecision: "P0"} {
-		if got := s.leaderReportLevel(ctx, k); got != want {
+		if got := s.notifyGate().LeaderReportLevel(ctx, k); got != want {
 			t.Errorf("on, %s: %q, want %s", k, got, want)
 		}
 	}
@@ -541,13 +541,13 @@ func TestOwnerPlanWaitingForStartIsNotP0(t *testing.T) {
 func TestQuietModeFollowsTheHubsHello(t *testing.T) {
 	s, f := newTaskService(t)
 	ctx := context.Background()
-	if s.quietModeOn(ctx) {
+	if s.notifyGate().QuietModeOn(ctx) {
 		t.Fatal("on without the hub saying so")
 	}
 	f.mu.Lock()
 	f.hello.QuietPush = true
 	f.mu.Unlock()
-	if !s.quietModeOn(ctx) {
+	if !s.notifyGate().QuietModeOn(ctx) {
 		t.Fatal("off with the hub's switch on")
 	}
 }

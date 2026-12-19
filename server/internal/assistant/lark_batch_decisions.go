@@ -177,7 +177,7 @@ func (s *Service) collectLarkDecisionGroups(ctx context.Context) (batchable []ba
 			}
 			headline, detail := decisionHeadlineAndDetail(ask)
 			if headline == "" {
-				headline = clipWordSafe(oneLine(cmp.Or(ask.Reason, todo.Title, todo.ID)), decisionHeadlineMaxRunes)
+				headline = decisionformat.ClipWordSafe(oneLine(cmp.Or(ask.Reason, todo.Title, todo.ID)), decisionformat.HeadlineMaxRunes)
 			}
 			entry := batchDecisionEntry{
 				todo:         todo,
@@ -483,7 +483,7 @@ func formatBatchGroupLabel(raw string) string {
 					repoSegs = repoSegs[:len(repoSegs)-1]
 				}
 				if len(repoSegs) >= 2 {
-					return clipWordSafe(prefix+repoSegs[len(repoSegs)-2]+"/"+repoSegs[len(repoSegs)-1]+" !"+segs[n-1], 60)
+					return decisionformat.ClipWordSafe(prefix+repoSegs[len(repoSegs)-2]+"/"+repoSegs[len(repoSegs)-1]+" !"+segs[n-1], 60)
 				}
 			case n >= 4 && (segs[n-2] == "pull" || segs[n-2] == "issues"):
 				repoSegs := segs[:n-2]
@@ -491,16 +491,16 @@ func formatBatchGroupLabel(raw string) string {
 					repoSegs = repoSegs[:len(repoSegs)-1]
 				}
 				if len(repoSegs) >= 2 {
-					return clipWordSafe(prefix+repoSegs[len(repoSegs)-2]+"/"+repoSegs[len(repoSegs)-1]+" #"+segs[n-1], 60)
+					return decisionformat.ClipWordSafe(prefix+repoSegs[len(repoSegs)-2]+"/"+repoSegs[len(repoSegs)-1]+" #"+segs[n-1], 60)
 				}
 			case n > 0:
-				return clipWordSafe(prefix+u.Host+"/…/"+segs[n-1], 60)
+				return decisionformat.ClipWordSafe(prefix+u.Host+"/…/"+segs[n-1], 60)
 			default:
-				return clipWordSafe(prefix+u.Host, 60)
+				return decisionformat.ClipWordSafe(prefix+u.Host, 60)
 			}
 		}
 	}
-	return clipWordSafe(prefix+s, 60)
+	return decisionformat.ClipWordSafe(prefix+s, 60)
 }
 
 func buildBatchGroupBlock(l i18n.Lang, g batchDecisionSection) renderedBatchBlock {
@@ -519,9 +519,9 @@ func buildBatchGroupBlock(l i18n.Lang, g batchDecisionSection) renderedBatchBloc
 
 	for i, item := range g.items {
 		taskTitle := cmp.Or(strings.TrimSpace(item.todo.Title), item.todo.ID)
-		shortTitle := clipWordSafe(oneLine(taskTitle), 28)
-		shortHead := clipWordSafe(oneLine(item.headline), 72)
-		shortRec := clipWordSafe(oneLine(item.recommend), 32)
+		shortTitle := decisionformat.ClipWordSafe(oneLine(taskTitle), 28)
+		shortHead := decisionformat.ClipWordSafe(oneLine(item.headline), 72)
+		shortRec := decisionformat.ClipWordSafe(oneLine(item.recommend), 32)
 		line := i18n.T(l, "assistant-reports.batch_item_line", i18n.Args{
 			"task":      botcard.EscapeMarkdown(shortTitle),
 			"headline":  botcard.EscapeMarkdown(shortHead),
@@ -557,7 +557,7 @@ func buildBatchGroupBlock(l i18n.Lang, g batchDecisionSection) renderedBatchBloc
 	if len(btnItems) > 0 && callbackVal != nil {
 		btnLabel := i18n.T(l, "assistant-reports.batch_btn_confirm", i18n.Args{"count": len(btnItems)})
 		confirmTitle := i18n.T(l, "assistant-reports.batch_confirm_title", i18n.Args{"count": len(btnItems)})
-		confirmBody := clipWordSafe(oneLine(i18n.T(l, "assistant-reports.batch_confirm_body", i18n.Args{
+		confirmBody := decisionformat.ClipWordSafe(oneLine(i18n.T(l, "assistant-reports.batch_confirm_body", i18n.Args{
 			"label": groupLabel,
 			"count": len(btnItems),
 		})), 160)
@@ -601,8 +601,8 @@ func buildIndividualReviewBlock(l i18n.Lang, items []batchDecisionEntry) rendere
 
 	for i, item := range items {
 		taskTitle := cmp.Or(strings.TrimSpace(item.todo.Title), item.todo.ID)
-		shortTitle := clipWordSafe(oneLine(taskTitle), 28)
-		shortHead := clipWordSafe(oneLine(item.headline), 68)
+		shortTitle := decisionformat.ClipWordSafe(oneLine(taskTitle), 28)
+		shortHead := decisionformat.ClipWordSafe(oneLine(item.headline), 68)
 		reason := i18n.T(l, item.reasonKey)
 		line := i18n.T(l, "assistant-reports.batch_individual_line", i18n.Args{
 			"tag":      tag,
@@ -650,7 +650,7 @@ func buildIndividualReviewBlock(l i18n.Lang, items []batchDecisionEntry) rendere
 func formatBatchItemDetail(l i18n.Lang, item batchDecisionEntry, showRec bool) string {
 	taskTitle := cmp.Or(strings.TrimSpace(item.todo.Title), item.todo.ID)
 	var parts []string
-	head := "**" + botcard.EscapeMarkdown(clipWordSafe(oneLine(taskTitle), 48)) + "**"
+	head := "**" + botcard.EscapeMarkdown(decisionformat.ClipWordSafe(oneLine(taskTitle), 48)) + "**"
 	if item.headline != "" {
 		head += "\n" + botcard.EscapeMarkdown(item.headline)
 	}
@@ -661,7 +661,7 @@ func formatBatchItemDetail(l i18n.Lang, item batchDecisionEntry, showRec bool) s
 	}
 	parts = append(parts, head)
 	if item.detail != "" {
-		parts = append(parts, closeOpenMarkdown(botcard.CardMarkdown(closeOpenMarkdown(item.detail))))
+		parts = append(parts, decisionformat.CloseOpenMarkdown(botcard.CardMarkdown(decisionformat.CloseOpenMarkdown(item.detail))))
 	}
 	if cue := visualevidence.MetaCue(l, visualEvidenceSummary(l, item.ask.VisualEvidence)); cue != "" {
 		parts = append(parts, botcard.EscapeMarkdown(cue))
@@ -737,14 +737,14 @@ func trimCollapsibleSectionSafe(section string, fits func(string) bool) string {
 	lines := strings.Split(section, "\n")
 	for len(lines) > 1 {
 		lines = lines[:len(lines)-1]
-		cand := closeOpenMarkdown(strings.Join(lines, "\n"))
+		cand := decisionformat.CloseOpenMarkdown(strings.Join(lines, "\n"))
 		if fits(cand) {
 			return cand
 		}
 	}
 	line := lines[0]
 	for maxRunes := min(utf8.RuneCountInString(line)-1, 400); maxRunes >= 24; maxRunes = maxRunes * 3 / 4 {
-		cand := sanitizeTruncatedMarkdown(clipWordSafe(line, maxRunes))
+		cand := sanitizeTruncatedMarkdown(decisionformat.ClipWordSafe(line, maxRunes))
 		if strings.TrimSpace(cand) != "" && fits(cand) {
 			return cand
 		}
@@ -773,7 +773,7 @@ func sanitizeTruncatedMarkdown(s string) string {
 			s = strings.TrimRight(s[:lb], " ·—-\t")
 		}
 	}
-	return closeOpenMarkdown(strings.TrimSpace(s))
+	return decisionformat.CloseOpenMarkdown(strings.TrimSpace(s))
 }
 
 // parseLarkBatchDecisionAction extracts and validates a Feishu "batch_decide" callback payload.
@@ -913,7 +913,7 @@ func batchDecisionResultReason(l i18n.Lang, r batchDecisionResult) string {
 	case http.StatusForbidden:
 		return i18n.T(l, "assistant-reports.batch_item_ineligible")
 	default:
-		if s := clipWordSafe(oneLine(r.Error), 120); s != "" {
+		if s := decisionformat.ClipWordSafe(oneLine(r.Error), 120); s != "" {
 			return s
 		}
 		return i18n.T(l, "http-status.unavailable")
@@ -976,17 +976,17 @@ func (s *Service) renderBatchDecisionResultCard(ctx context.Context, l i18n.Lang
 	var outcomeLines []string
 	var overflowOutcome []string
 	if groupLabel != "" {
-		outcomeLines = append(outcomeLines, "**"+botcard.EscapeMarkdown(clipWordSafe(oneLine(groupLabel), 60))+"** · "+botcard.EscapeMarkdown(outcomeSummary))
+		outcomeLines = append(outcomeLines, "**"+botcard.EscapeMarkdown(decisionformat.ClipWordSafe(oneLine(groupLabel), 60))+"** · "+botcard.EscapeMarkdown(outcomeSummary))
 	} else {
 		outcomeLines = append(outcomeLines, "**"+botcard.EscapeMarkdown(outcomeSummary)+"**")
 	}
 	for i, r := range resp.Results {
-		name := clipWordSafe(oneLine(cmp.Or(titles[r.TodoID], r.TodoID)), 32)
+		name := decisionformat.ClipWordSafe(oneLine(cmp.Or(titles[r.TodoID], r.TodoID)), 32)
 		var line string
 		if r.OK {
 			line = i18n.T(l, "assistant-reports.batch_result_item_ok", i18n.Args{
 				"task":   botcard.EscapeMarkdown(name),
-				"option": botcard.EscapeMarkdown(clipWordSafe(oneLine(optionByID[r.TodoID]), 32)),
+				"option": botcard.EscapeMarkdown(decisionformat.ClipWordSafe(oneLine(optionByID[r.TodoID]), 32)),
 			})
 		} else {
 			line = i18n.T(l, "assistant-reports.batch_result_item_failed", i18n.Args{

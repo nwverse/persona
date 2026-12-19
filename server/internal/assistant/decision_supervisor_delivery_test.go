@@ -238,7 +238,7 @@ func TestSupervisorChoiceKeptButNotDeliveredDrops(t *testing.T) {
 	cases := map[string]func(t *testing.T, s *Service, f *fakeHub){
 		"given up": func(t *testing.T, s *Service, f *fakeHub) {
 			s.undelivered.mu.Lock()
-			s.updateKeptLocked("conv1", "msg-kept", func(m *keptMessage) { m.At = time.Now().Add(-undeliveredGiveUp - time.Minute) })
+			s.updateKeptLocked("conv1", "msg-kept", func(m *keptMessage) { m.At = time.Now().Add(-undelivered.GiveUp - time.Minute) })
 			s.undelivered.mu.Unlock()
 			s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
 		},

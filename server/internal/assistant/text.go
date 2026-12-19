@@ -26,8 +26,6 @@ var (
 	ixToolName = textfmt.ToolName
 )
 
-var cmpOr = textfmt.CmpOr
-
 const (
 	defaultTranscriptBytes = textfmt.DefaultTranscriptBytes
 	minTranscriptBytes     = textfmt.MinTranscriptBytes
@@ -66,5 +64,3 @@ func transcriptText(head, link string, items []proto.Item) string {
 	}
 	return out
 }
-
-var clipRunesTo = textfmt.ClipRunes

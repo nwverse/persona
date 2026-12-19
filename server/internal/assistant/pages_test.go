@@ -196,7 +196,7 @@ func TestPagesOwnerActions(t *testing.T) {
 		t.Fatalf("the index and three pinned pages: %+v", got)
 	}
 	var nav navprefs.Record
-	if _, err := s.store().Setting(ctx, navigationKey, &nav); err != nil || nav.Pages == nil {
+	if _, err := s.store().Setting(ctx, navprefshttp.Key, &nav); err != nil || nav.Pages == nil {
 		t.Fatalf("%+v %v", nav, err)
 	}
 	for _, key := range []string{"p:-pages/index", "p:-pages/" + pages[0].ID, "p:-pages/" + pages[2].ID} {
@@ -499,7 +499,7 @@ func TestPagesSwitch(t *testing.T) {
 func pagesToolService(t *testing.T) (*Service, *pagesHub, *db.DB) {
 	t.Helper()
 	s, hub, database := pagesTestService(t)
-	pageSQL(t, `DELETE FROM settings WHERE key = ANY($1)`, []string{db.AssistantPagesRateKey, navigationKey})
+	pageSQL(t, `DELETE FROM settings WHERE key = ANY($1)`, []string{db.AssistantPagesRateKey, navprefshttp.Key})
 	hub.Hub.(*fakeHub).setLocale("en")
 	hub.Hub.(*fakeHub).setSessions("server", proto.Session{SessionID: "main-1", Assistant: true}, proto.Session{SessionID: "conv-1", Assistant: true},
 		proto.Session{SessionID: "conv-2", Assistant: true})
@@ -938,7 +938,7 @@ func TestPageOfferChoices(t *testing.T) {
 		t.Fatal("the places and the sidebar's arrangement are told")
 	}
 	var n navprefs.Record
-	if _, err := database.Setting(ctx, navigationKey, &n); err != nil || n.Pages == nil ||
+	if _, err := database.Setting(ctx, navprefshttp.Key, &n); err != nil || n.Pages == nil ||
 		!slices.Contains(n.Pages.Shown, "p:-pages/index") || !slices.Contains(n.Pages.Shown, "p:-pages/"+pinned) {
 		t.Fatalf("shown: %+v %v", n.Pages, err)
 	}

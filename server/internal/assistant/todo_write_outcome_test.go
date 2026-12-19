@@ -214,7 +214,7 @@ func TestTodoWriteOutcomeFixtures(t *testing.T) {
 				(reply["recorded"] == true) != c.Expected.Recorded || (got == "pending") != (reply["delivery_ref"] != nil && reply["delivery_ref"] != "") {
 				t.Fatalf("%d %s, want %d code %q delivered %q recorded %v", rec.Code, rec.Body, c.Expected.Status, c.Expected.Code, c.Expected.Delivered, c.Expected.Recorded)
 			}
-			if c.Expected.Code != codeSendInDoubt {
+			if c.Expected.Code != assistantwire.CodeSendInDoubt {
 				return
 			}
 			keys := routeInDoubtKeys
@@ -388,7 +388,7 @@ func TestConversationRouteAnswerInDoubtSaysAnAnswer(t *testing.T) {
 	inDoubt := httptest.NewRecorder()
 	writeRouteError(inDoubt, wordsSent{db.ErrTodoNotFound}, answerInDoubtKeys)
 	reply = nil
-	if json.Unmarshal(inDoubt.Body.Bytes(), &reply) != nil || inDoubt.Code != http.StatusConflict || reply["code"] != codeSendInDoubt ||
+	if json.Unmarshal(inDoubt.Body.Bytes(), &reply) != nil || inDoubt.Code != http.StatusConflict || reply["code"] != assistantwire.CodeSendInDoubt ||
 		reply["delivered"] != "yes" || reply["error"] != i18n.T(i18n.En, answerInDoubtKeys["yes"]) {
 		t.Fatalf("answer doubt wording: %d %s", inDoubt.Code, inDoubt.Body)
 	}

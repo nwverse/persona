@@ -1982,7 +1982,7 @@ func restated(t Todo, verdict string, d reviewDecision) error {
 	prev := v.Reviews[len(v.Reviews)-1]
 	prevHead := prev.Headline
 	if prevHead == "" && prev.Reason != "" {
-		prevHead, _ = splitDecisionText(prev.Reason, decisionHeadlineMaxRunes)
+		prevHead, _ = decisionformat.Split(prev.Reason, decisionformat.HeadlineMaxRunes)
 	}
 	return taskapp.RestatedDecisionError(verdict, prev.Verdict, prev.OwnerResponse, prev.WhyOwner,
 		prevHead, prev.Reason, d.Headline, d.Reason, decisionElse, neverDefault(prev.WhyOwner), len(d.Options))
