@@ -206,17 +206,25 @@ func readDecisionSpec(in decisionSpec, modelLed bool) (reviewDecision, error) {
 		return reviewDecision{}, err
 	}
 	d.Recommend, d.CostOfWaiting = rec, cost
-	if moveToFront > 0 {
+	if moveToFront > 0 { // the recommended one goes first, its full leads_to and follow-up in lockstep
 		n := len(d.Options)
-		d.Options = slices.Insert(slices.Delete(d.Options, moveToFront, moveToFront+1), 0, d.Options[moveToFront])
+		moveFirst(d.Options, moveToFront)
 		if len(d.OptionLeadsFull) == n {
-			d.OptionLeadsFull = slices.Insert(slices.Delete(d.OptionLeadsFull, moveToFront, moveToFront+1), 0, d.OptionLeadsFull[moveToFront])
+			moveFirst(d.OptionLeadsFull, moveToFront)
 		}
 		if len(d.OptionFollowUps) == n {
-			d.OptionFollowUps = slices.Insert(slices.Delete(d.OptionFollowUps, moveToFront, moveToFront+1), 0, d.OptionFollowUps[moveToFront])
+			moveFirst(d.OptionFollowUps, moveToFront)
 		}
 	}
 	return d, nil
+}
+
+// moveFirst moves s[i] to the front in place, keeping the others in order. It takes s[i] before shifting: an argument
+// read alongside a slices.Delete call is not guaranteed to see the element Delete removed.
+func moveFirst[T any](s []T, i int) {
+	v := s[i]
+	copy(s[1:i+1], s[:i])
+	s[0] = v
 }
 
 // askFrom is where a decision's task came from, as the hub knows it: the conversation that opened it (Main: the main
