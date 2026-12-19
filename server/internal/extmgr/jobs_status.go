@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +53,33 @@ func (h *Manager) JobHintConsumed(id wireids.ExtensionID) {
 	if b := p.buckets[string(id)]; b != nil && b.pending > 0 {
 		b.pending--
 	}
+}
+
+// JobProviders lists extensions known to use job status: either they emitted
+// jobs.changed or the manager has probed a registered line. Discovery thus
+// avoids probing every installed extension.
+func (h *Manager) JobProviders() []string {
+	p := &h.jobProbes
+	seen := map[string]bool{}
+	p.mu.Lock()
+	for id := range p.buckets {
+		if id != "" {
+			seen[id] = true
+		}
+	}
+	p.mu.Unlock()
+	p.gates.Range(func(key, _ any) bool {
+		if id, ok := key.(string); ok && id != "" {
+			seen[id] = true
+		}
+		return true
+	})
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 func (p *jobProbes) changed(id string, data json.RawMessage) {

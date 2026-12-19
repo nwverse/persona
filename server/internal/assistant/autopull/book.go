@@ -143,6 +143,12 @@ type Book struct {
 	maxPerTick           int
 	replenishCooldown    time.Duration
 	replenishMaxPerTick  int
+
+	// Platform-idle consumption history and debounce state. Guarded by mu.
+	idleLastCheck     time.Time
+	idleQuota         []idleQuotaSample
+	idleFirstEligible time.Time
+	idleLastWake      time.Time
 }
 
 // Now returns the current time using any injected clock or time.Now.

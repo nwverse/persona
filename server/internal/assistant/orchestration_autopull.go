@@ -542,27 +542,7 @@ func (s *Service) autopullActiveDirections(ctx context.Context, cfg Settings) ([
 }
 
 func (s *Service) autopullMachineSessions(ctx context.Context, devices []Device) (map[string]map[string]proto.Session, map[string]bool) {
-	byMachine := map[string]map[string]proto.Session{}
-	readOK := map[string]bool{}
-	for _, d := range devices {
-		if !d.Reachable || d.ID == "" {
-			continue
-		}
-		canon := s.canonical(d.ID)
-		list, err := s.sessions(ctx, d.ID)
-		if err != nil {
-			continue
-		}
-		readOK[canon] = true
-		m := make(map[string]proto.Session, len(list))
-		for _, sess := range list {
-			if sess.SessionID != "" {
-				m[sess.SessionID] = sess
-			}
-		}
-		byMachine[canon] = m
-	}
-	return byMachine, readOK
+	return autopull.MachineSessions(ctx, devices, s.canonical, s.sessions)
 }
 
 func (s *Service) autopullQuotaSnapshot(ctx context.Context, now time.Time, sessionsByMachine map[string]map[string]proto.Session) *autopull.QuotaSnapshot {
@@ -703,6 +683,144 @@ func (s *Service) autopullMachineHasHeadroom(ctx context.Context, admCfg Admissi
 		}
 	}
 	return true
+}
+
+// sweepIdleCapacity is a fail-closed platform watchdog: ready unstarted work,
+// verified machine headroom and near-zero recent consumption must all be known
+// together before one owning supervisor is woken. The component owns quota
+// history, debounce and cooldown; task readiness and delivery stay here.
+func (s *Service) sweepIdleCapacity(ctx context.Context, now time.Time) {
+	if ctx.Err() != nil || !s.autopull.IdleDue(now) {
+		return
+	}
+	cfg := s.settings(ctx)
+	if !autopull.SupervisionAllowsIdle(s.supervisionMode(ctx)) || s.hello(ctx).Assistant.Standby {
+		return
+	}
+	if s.ensureTodosLoaded(ctx) != nil {
+		return
+	}
+	s.todos.mu.RLock()
+	candidates := make([]Todo, 0)
+	for _, t := range s.todos.todos {
+		if t != nil && t.DoneAt == nil && autopullTodoStructurallyReady(*t, cfg.OrchestrationPolicy, now) {
+			candidates = append(candidates, copyTodoLocked(t))
+		}
+	}
+	s.todos.mu.RUnlock()
+	if len(candidates) == 0 {
+		s.autopull.IdleGate(now, 0, false, false)
+		return
+	}
+
+	var requests, tokens int64
+	ledgerOK := false
+	if store, ok := s.store().(selfCheckUsageSpanStore); ok {
+		bounds := []time.Time{now.Add(-autopull.IdleUsageWindow), now.Add(-5 * time.Minute)}
+		spans, err := store.UsageSpans(ctx, bounds, db.UsageSum)
+		if err != nil {
+			s.logf("idle_capacity: usage ledger read failed: %v", err)
+		} else {
+			ledgerOK = true
+			for _, sp := range spans {
+				requests += int64(sp.Requests)
+				tokens += sp.Input + sp.CacheWrite + sp.CacheRead + sp.Output
+			}
+		}
+	}
+	nearZero, usageReason := s.autopull.ObserveIdleUsage(now, s.models().UsageAccounts(ctx), ledgerOK, requests, tokens)
+	if !nearZero {
+		s.autopull.IdleGate(now, len(candidates), false, false)
+		s.logf("idle_capacity: suppressed reason=%s candidates=%d", usageReason, len(candidates))
+		return
+	}
+
+	devices := s.devices(ctx)
+	sessions, sessionReadOK := s.autopullMachineSessions(ctx, devices)
+	headroom := s.autopullMachineHeadroomMap(ctx, s.admissionSettings(ctx), devices, sessions, sessionReadOK)
+	if len(headroom) == 0 {
+		s.autopull.IdleGate(now, len(candidates), false, true)
+		s.logf("idle_capacity: suppressed reason=no_verified_slot candidates=%d", len(candidates))
+		return
+	}
+
+	ready := make([]Todo, 0, len(candidates))
+	for _, t := range candidates {
+		if s.isWorkspaceDispatching(t.ID) {
+			continue
+		}
+		readiness, err := s.readTodoReadiness(ctx, t, PlanTask{}, false)
+		if err != nil {
+			s.logf("idle_capacity: readiness read failed: %v", err)
+			return
+		}
+		if readiness.ready() {
+			ready = append(ready, t)
+		}
+	}
+	slices.SortFunc(ready, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
+	fire, gateReason := s.autopull.IdleGate(now, len(ready), true, true)
+	if !fire {
+		s.logf("idle_capacity: suppressed reason=%s ready=%d slots=%d", gateReason, len(ready), len(headroom))
+		return
+	}
+
+	type wakeGroup struct {
+		tasks []Todo
+		keys  []string
+	}
+	groups := make(map[string]*wakeGroup)
+	for _, t := range ready {
+		to := s.todoReadySupervisor(ctx, cfg, t)
+		if to == "" {
+			to = supervisorOf(t)
+		}
+		if to == "" {
+			to = cfg.Main
+		}
+		if to == "" {
+			continue
+		}
+		g := groups[to]
+		if g == nil {
+			g = &wakeGroup{}
+			groups[to] = g
+		}
+		g.tasks = append(g.tasks, t)
+		g.keys = append(g.keys, t.ID+"@"+todoReadyKey(t))
+	}
+	recipients := make([]string, 0, len(groups))
+	for to := range groups {
+		recipients = append(recipients, to)
+	}
+	slices.Sort(recipients)
+	_, quiet := autopullInQuietHours(cfg, now)
+	for _, to := range recipients {
+		g := groups[to]
+		previews := autopullTodoPreviews(g.tasks, false)
+		msg := relayMsg{From: superviseTool, FromTitle: superviseTool, Tool: superviseTool,
+			Text: autopull.FormatIdleWakeText(previews, len(headroom)), Internal: true, At: now.UTC(),
+			OnceID: autopull.IdleOnceID(to, g.keys)}
+		machine, session, listed := s.findSession(ctx, to, "")
+		if !listed || !autopull.SessionWakeable(session) || !assistantwire.ReportsTurnErrors(session.Agent) ||
+			s.directRelayBlocked(ctx, machine, session, listed, to, msg) {
+			s.logf("idle_capacity: recipient unavailable supervisor=%s tasks=%d", short(to), len(g.tasks))
+			continue
+		}
+		if quiet {
+			s.markAutopullQuietTurn(machine, to, now)
+		}
+		err := s.tryDirectRelay(ctx, machine, to, &msg)
+		if err != nil && !errors.Is(err, errSupervisionRelayUnconfirmed) {
+			if quiet && !relayInDoubt(err) {
+				s.clearAutopullQuietTurn(machine, to)
+			}
+			s.logf("idle_capacity: wake failed supervisor=%s: %v", short(to), err)
+			continue
+		}
+		s.logf("idle_capacity: woke supervisor=%s tasks=%d free_machines=%d requests=%d",
+			short(to), len(g.tasks), len(headroom), requests)
+	}
 }
 
 func (s *Service) autopullGroupActive(g admissionline.GroupCap, sessionsByMachine map[string]map[string]proto.Session, sessionReadOK map[string]bool) int {

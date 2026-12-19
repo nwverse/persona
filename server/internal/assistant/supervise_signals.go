@@ -1775,6 +1775,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.startParkWatchSweep(ctx, now)
 	s.startAgentWaitSweep(ctx, now)
 	s.sweepTodoAfterReady(ctx)
+	s.sweepIdleCapacity(ctx, now)
 	s.sweepParentCloseout(ctx)
 	s.sweepCoveredByLookbacks(ctx)
 	s.sweepStaleTodos(ctx, now)

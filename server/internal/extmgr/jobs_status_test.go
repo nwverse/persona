@@ -166,6 +166,26 @@ func TestJobsStatusProtocol(t *testing.T) {
 	}
 }
 
+func TestJobsStatusLongRunningDeclaration(t *testing.T) {
+	var result w.JobsStatusResult
+	s, err := jobStatus(t.Context(), "job-a", func(_ context.Context, _ string, _ any, out any) error {
+		*out.(*json.RawMessage) = json.RawMessage(`{"job_key":"job-a","state":"running","long_running":true,"processed":10}`)
+		return nil
+	}, &result)
+	if err != nil || !s.LongRunning || s.Processed == nil || *s.Processed != 10 {
+		t.Fatalf("long-running declaration did not survive decoding: %+v %v", s, err)
+	}
+}
+
+func TestJobProvidersCombineHintsAndProbedGates(t *testing.T) {
+	var m Manager
+	m.jobProbes.changed("alpha", json.RawMessage(`{"job_key":"job-a"}`))
+	m.jobProbes.gates.Store("beta", &jobGate{})
+	if got := strings.Join(m.JobProviders(), ","); got != "alpha,beta" {
+		t.Fatalf("providers = %q", got)
+	}
+}
+
 func TestJobsStatusBackoffAndCallerCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := jobGate{busy: make(chan struct{}, 1)}
