@@ -15,7 +15,7 @@ func missedTestTask() schedule.Task {
 
 func assertMissedCount(t *testing.T, task schedule.Task, runs []schedule.ScheduleRun, now time.Time, sending map[string]bool, want int) []schedule.RadarFailure {
 	t.Helper()
-	got := missedRoutineFailures([]schedule.Task{task}, runs, sending, now)
+	got := missedRoutineFailures([]schedule.Task{task}, runs, sending, now, func(task schedule.Task) string { return task.SessionID })
 	if len(got) != want {
 		t.Fatalf("missed failures=%+v, want %d rows", got, want)
 	}
@@ -144,7 +144,7 @@ func TestMissedRoutineUnrecordedRestartStart(t *testing.T) {
 
 	task.StatusRun = time.Time{}
 	got = assertMissedCount(t, task, nil, now, nil, 1)
-	if got[0].Reason != "unrecorded_start" {
+	if got[0].Reason != "unrecorded_start" || !got[0].At.Equal(task.LastRun) {
 		t.Fatalf("zero StatusRun first-start loss was not detected: %+v", got[0])
 	}
 }
@@ -214,7 +214,7 @@ func TestScheduleHealthTerminalTodoClearsFailure(t *testing.T) {
 		Status: schedule.RunFailed, Error: "502"}
 	src := staticScheduleReader{tasks: []schedule.Task{task}, runs: []schedule.ScheduleRun{failed}}
 	for _, done := range []bool{false, true} {
-		got := ScheduleHealth(context.Background(), src, now, "", func(string) TodoFacts {
+		got := ScheduleHealth(context.Background(), src, now, "", func(context.Context, schedule.Task) (string, bool) { return "main", true }, func(string) TodoFacts {
 			return TodoFacts{ID: "todo_example", Done: done}
 		}, nil)
 		if done && len(got) != 0 {

@@ -12,6 +12,7 @@ import (
 type radarAckTestHost struct {
 	Host
 	target    string
+	onLookup  func()
 	denySpace bool
 	snapshots int
 	cas       *ackCASStore
@@ -46,6 +47,9 @@ func (h *radarAckTestHost) CrossSpaceDenied(context.Context, string, string) boo
 	return h.denySpace
 }
 func (h *radarAckTestHost) ScheduleFailureTarget(context.Context, Task) (string, bool) {
+	if h.onLookup != nil {
+		h.onLookup()
+	}
 	return h.target, true
 }
 
@@ -150,5 +154,37 @@ func TestRoutineToolAcknowledgesMissedOccurrence(t *testing.T) {
 	}
 	if component.sched.Tasks[0].RadarMissedAck == nil || component.sched.Tasks[0].RadarFailureAck != nil {
 		t.Fatalf("wrong ack category: %+v", component.sched.Tasks[0])
+	}
+}
+
+func TestRoutineToolAckRechecksBindingAfterUnlockedLookup(t *testing.T) {
+	for _, field := range []string{"todo", "space", "machine", "session", "deleted"} {
+		t.Run(field, func(t *testing.T) {
+			component, host := newRadarAckComponent("conv_supervisor")
+			host.onLookup = func() {
+				sc := &component.sched
+				if !sc.Mu.TryLock() {
+					t.Fatal("supervisor lookup held the schedule lock")
+				}
+				defer sc.Mu.Unlock()
+				switch field {
+				case "todo":
+					sc.Tasks[0].TodoID = "new_task"
+				case "space":
+					sc.Tasks[0].Space = "other_space"
+				case "machine":
+					sc.Tasks[0].MachineID = "other_machine"
+				case "session":
+					sc.Tasks[0].SessionID = "other_session"
+				case "deleted":
+					sc.Tasks = nil
+				}
+			}
+			args := []byte(`{"id":"routine_ack","ack_alert":"missed:1893556800"}`)
+			_, err := component.ToolScheduleRoutine(t.Context(), "machine_example", "conv_supervisor", args)
+			if err != errTaskStateChanged || host.snapshots != 0 || len(component.sched.Tasks) > 0 && component.sched.Tasks[0].RadarMissedAck != nil {
+				t.Fatalf("stale lookup committed an acknowledgement: %v %+v", err, component.sched.Tasks)
+			}
+		})
 	}
 }

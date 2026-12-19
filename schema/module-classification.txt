@@ -590,6 +590,7 @@ go server/internal/assistant/task/events/eventsadapt core
 go server/internal/assistant/task/gates core
 go server/internal/assistant/task/links core
 go server/internal/assistant/task/links/linksadapt core
+go server/internal/assistant/task/permconfirm core
 go server/internal/assistant/task/planproposal core
 go server/internal/assistant/task/planproposal/integration core
 go server/internal/assistant/task/projection core

@@ -35,18 +35,18 @@ func (k RadarAlertKind) Valid() bool {
 
 // ScheduleRadarFailure is one unresolved scheduled execution failure or missed occurrence.
 type ScheduleRadarFailure struct {
-	TaskID       RadarTaskID
-	TodoID       RadarTodoID
-	Title, Owner string
-	MachineID    RadarMachineID
-	Kind         RadarAlertKind
-	Reason       string
-	At           time.Time
-	Count        int
+	TaskID               RadarTaskID
+	TodoID               RadarTodoID
+	Title, Owner, Origin string
+	MachineID            RadarMachineID
+	Kind                 RadarAlertKind
+	Reason               string
+	At                   time.Time
+	Count                int
 }
 
 // ScheduleRadarAck is the supervisor's explicit confirmation that the alerts of one kind visible at AlertAt are
-// resolved. At is the acknowledgement time: only occurrences at or before it stay cleared.
+// resolved. AlertAt bounds the cleared occurrences. At records when the supervisor acted.
 type ScheduleRadarAck struct {
 	At      time.Time `json:"at"`
 	By      string    `json:"by,omitempty"`

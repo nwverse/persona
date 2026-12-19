@@ -39,14 +39,8 @@ func UnresolvedFailures(tasks []Task, runs []ScheduleRun, since time.Time) []Rad
 	for _, task := range tasks {
 		byID[task.ID] = task
 	}
-	missed := missedRuns(runs, since)
-	type aggregate struct {
-		failure RadarFailure
-		latest  time.Time
-		index   int
-	}
-	groups := make(map[string]*aggregate)
-	for i, run := range missed {
+	groups := make(map[string]RadarFailure)
+	for _, run := range missedRuns(runs, since) {
 		if run.NotReady || run.Ended {
 			continue
 		}
@@ -60,58 +54,35 @@ func UnresolvedFailures(tasks []Task, runs []ScheduleRun, since time.Time) []Rad
 			// not make its failed outcome expected.
 			continue
 		}
-		at := run.At
-		if at.IsZero() {
-			at = run.Of
-		}
+		at := cmp.Or(run.At, run.Of)
 		if radarview.Acknowledged(task.RadarFailureAck, at) {
 			continue
 		}
-		todoID := runTodoID(run)
-		if todoID == "" {
-			todoID = strings.TrimSpace(task.TodoID)
-		}
-		if laterTodoSuccess(runs, todoID, run) {
+		todoID := cmp.Or(runTodoID(run), strings.TrimSpace(task.TodoID))
+		if laterTodoSuccess(runs, todoID, run) || newerAttemptRunning(runs, run) {
 			continue
 		}
-		if newerAttemptRunning(runs, run) {
-			continue
-		}
-		key := run.RefID
-		if key == "" {
-			key = run.ID
-		}
-		g := groups[key]
-		if g == nil {
-			title := strings.TrimSpace(task.Title)
-			if title == "" {
-				title = strings.TrimSpace(run.Title)
-			}
-			owner := strings.TrimSpace(task.SessionID)
-			machine := task.MachineID
+		// History is appended in completion order. A later entry wins a tie in start time.
+		g := groups[run.RefID]
+		g.Count++
+		if !at.Before(g.At) {
+			owner, machine := strings.TrimSpace(task.SessionID), task.MachineID
 			if owner == "" {
 				owner = cmp.Or(run.OriginSessionID, run.SessionID)
 				machine = cmp.Or(run.OriginMachineID, run.MachineID)
 			}
-			g = &aggregate{failure: RadarFailure{
+			g = RadarFailure{
 				TaskID: assistantwire.RadarTaskID(run.RefID), TodoID: assistantwire.RadarTodoID(todoID),
-				Title: title, Owner: owner, MachineID: assistantwire.RadarMachineID(machine), Kind: RadarAlertFailure,
-				Reason: FailureReason(run.Error), At: at,
-			}}
-			groups[key] = g
+				Title: cmp.Or(strings.TrimSpace(task.Title), strings.TrimSpace(run.Title)),
+				Owner: owner, MachineID: assistantwire.RadarMachineID(machine), Kind: RadarAlertFailure,
+				Reason: FailureReason(run.Error), At: at, Count: g.Count,
+			}
 		}
-		g.failure.Count++
-		if at.After(g.latest) || at.Equal(g.latest) && i > g.index {
-			g.latest = at
-			g.index = i
-			g.failure.At = at
-			g.failure.Reason = FailureReason(run.Error)
-			g.failure.TodoID = assistantwire.RadarTodoID(todoID)
-		}
+		groups[run.RefID] = g
 	}
 	out := make([]RadarFailure, 0, len(groups))
 	for _, g := range groups {
-		out = append(out, g.failure)
+		out = append(out, g)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].At.Equal(out[j].At) {

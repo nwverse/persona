@@ -21,7 +21,7 @@ type TodoFacts = assistantwire.ScheduleRadarTodo
 // ScheduleHealth adds unresolved scheduled-review failures to the matter
 // inventory. A future next run does not erase an unresolved failure.
 func ScheduleHealth(ctx context.Context, src ScheduleReader, now time.Time, web string,
-	todo func(string) TodoFacts, name func(string) string) []prompts.MatterObservation {
+	target func(context.Context, schedule.Task) (string, bool), todo func(string) TodoFacts, name func(string) string) []prompts.MatterObservation {
 	if src == nil {
 		return nil
 	}
@@ -30,7 +30,13 @@ func ScheduleHealth(ctx context.Context, src ScheduleReader, now time.Time, web 
 		return nil
 	}
 	failures := schedule.UnresolvedFailures(tasks, runs, now.Add(-7*24*time.Hour))
-	failures = append(failures, missedRoutineFailures(tasks, runs, sending, now)...)
+	failures = append(failures, missedRoutineFailures(tasks, runs, sending, now, func(task schedule.Task) string {
+		owner, ok := target(ctx, task)
+		if !ok {
+			return ""
+		}
+		return owner
+	})...)
 	return schedule.RadarObservations(failures, func(id string) (schedule.RadarTodo, bool) {
 		if todo == nil {
 			return schedule.RadarTodo{}, false

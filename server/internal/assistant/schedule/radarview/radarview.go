@@ -5,6 +5,7 @@
 package radarview
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -54,7 +55,7 @@ func Observations(failures []assistantwire.ScheduleRadarFailure, todo func(strin
 	links assistantwire.ScheduleRadarLinks) []prompts.MatterObservation {
 	out := make([]prompts.MatterObservation, 0, len(failures))
 	for _, f := range failures {
-		owner, origin, title := f.Owner, f.Owner, f.Title
+		owner, origin, title := f.Owner, cmp.Or(f.Origin, f.Owner), f.Title
 		link := ""
 		if f.TodoID != "" && todo != nil {
 			if t, ok := todo(string(f.TodoID)); ok {

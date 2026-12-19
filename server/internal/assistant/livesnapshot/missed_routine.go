@@ -1,6 +1,7 @@
 package livesnapshot
 
 import (
+	"cmp"
 	"sort"
 	"strings"
 	"time"
@@ -38,7 +39,7 @@ func scheduleRunAt(run schedule.ScheduleRun) time.Time {
 
 func genericMissedSkip(run schedule.ScheduleRun) bool {
 	return run.Status == schedule.RunSkipped && !run.Manual && !run.ConditionSkipped && !run.OwnerSkipped &&
-		!run.NotReady && !run.Ended && !run.Quiet && !run.BusySkipped
+		!run.NotReady && !run.Ended && !run.Quiet && !run.BusySkipped && !run.BackoffSkipped
 }
 
 func missedOccurrenceAt(run schedule.ScheduleRun) time.Time {
@@ -59,7 +60,7 @@ func missedRoutineGrace(task schedule.Task) time.Duration {
 // missedRoutineFailures finds enabled daily/cron occurrences that never produced a run, and generic missed-window
 // skips recorded by the scheduler. Intentional owner/condition/readiness/end-time skips, active attempts, backoff,
 // paused tasks and explicit acknowledgements never alert. At most one row per routine is returned.
-func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, sending map[string]bool, now time.Time) []schedule.RadarFailure {
+func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, sending map[string]bool, now time.Time, owner func(schedule.Task) string) []schedule.RadarFailure {
 	evidence := make(map[string]*routineRunEvidence)
 	for _, run := range runs {
 		at := scheduleRunAt(run)
@@ -102,14 +103,14 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 				if at.IsZero() || radarview.Acknowledged(task.RadarMissedAck, at) {
 					continue
 				}
-				failure := missedFailure(task, schedule.ScheduleRun{}, at, 1)
+				failure := missedFailure(task, owner(task), schedule.ScheduleRun{}, at, 1)
 				failure.Reason = "invalid_cron"
 				out = append(out, failure)
 				continue
 			}
 		}
 		if due, ok := unrecordedStartDue(task, e, now); ok {
-			out = append(out, missedFailure(task, schedule.ScheduleRun{}, due, 1))
+			out = append(out, missedFailure(task, owner(task), schedule.ScheduleRun{}, due, 1))
 			out[len(out)-1].Reason = "unrecorded_start"
 			continue
 		}
@@ -129,8 +130,15 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 		if cursor.IsZero() {
 			continue
 		}
-		cursor = maxTime(cursor, task.FailureBackoffUntil)
-		cursor = maxTime(cursor, task.EmptyAnswerUntil)
+		// Next is strictly after its cursor. An occurrence at the exact end of a hold is eligible.
+		for _, until := range []time.Time{task.FailureBackoffUntil, task.EmptyAnswerUntil} {
+			if until.After(cursor) {
+				cursor = until.Add(-time.Nanosecond)
+			}
+		}
+		if ack := task.RadarMissedAck; ack != nil {
+			cursor = maxTime(cursor, ack.AlertAt) // a silent miss has no run to advance the cursor
+		}
 		due := task.Next(cursor, now.Location())
 		if due.IsZero() || due.After(now.Add(-missedRoutineGrace(task))) || !task.Until.IsZero() && !due.Before(task.Until) {
 			// No overdue expected occurrence. A scheduler-recorded miss is still current until a later run starts.
@@ -141,7 +149,7 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 			if radarview.Acknowledged(task.RadarMissedAck, latestAt) || e.latestAt.Before(now.Add(-missedRoutineHistory)) {
 				continue
 			}
-			out = append(out, missedFailure(task, e.latest, latestAt, max(1, e.missedCount)))
+			out = append(out, missedFailure(task, owner(task), e.latest, latestAt, max(1, e.missedCount)))
 			continue
 		}
 		if !task.SkipNextAt.IsZero() && task.SkipNextAt.Unix() == due.Unix() {
@@ -154,11 +162,11 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 			latestAt := missedOccurrenceAt(e.latest)
 			if genericMissedSkip(e.latest) && !radarview.Acknowledged(task.RadarMissedAck, latestAt) {
 				// Keep the unacknowledged recorded outage as one stable row instead of replacing it with every newer occurrence.
-				out = append(out, missedFailure(task, e.latest, latestAt, max(1, e.missedCount)))
+				out = append(out, missedFailure(task, owner(task), e.latest, latestAt, max(1, e.missedCount)))
 				continue
 			}
 		}
-		out = append(out, missedFailure(task, schedule.ScheduleRun{}, due, 1))
+		out = append(out, missedFailure(task, owner(task), schedule.ScheduleRun{}, due, 1))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].At.Equal(out[j].At) {
@@ -171,31 +179,32 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 
 // unrecordedStartDue recognizes an attempt marked before dispatch but lost across a restart: LastRun advanced while
 // StatusRun still names the previous outcome and no run history starts at LastRun. Active attempts are filtered by
-// sending/unresolved evidence before this helper. The previous outcome's start locates the owed calendar occurrence.
+// sending/unresolved evidence before this helper. Replay the scheduler at the lost start, including first-run catch-up.
 func unrecordedStartDue(task schedule.Task, e *routineRunEvidence, now time.Time) (time.Time, bool) {
 	baseline := maxTime(task.StatusRun, maxTime(task.ArmedAt, task.CreatedAt))
 	if baseline.IsZero() || !task.LastRun.After(baseline) || e != nil && !e.latestAt.Before(task.LastRun) {
 		return time.Time{}, false
 	}
-	baseline = maxTime(baseline, task.FailureBackoffUntil)
-	baseline = maxTime(baseline, task.EmptyAnswerUntil)
-	due := task.Next(baseline, now.Location())
-	if due.IsZero() || due.After(task.LastRun) || due.After(now.Add(-missedRoutineGrace(task))) ||
+	started := task.LastRun
+	task.LastRun = task.StatusRun
+	_, due := task.CalendarDue(started, now.Location())
+	if due.IsZero() || !due.After(baseline) || due.Before(task.FailureBackoffUntil) || due.Before(task.EmptyAnswerUntil) ||
+		due.After(now.Add(-missedRoutineGrace(task))) ||
 		!task.Until.IsZero() && !due.Before(task.Until) || radarview.Acknowledged(task.RadarMissedAck, due) {
 		return time.Time{}, false
 	}
 	return due, true
 }
 
-func missedFailure(task schedule.Task, run schedule.ScheduleRun, at time.Time, count int) schedule.RadarFailure {
+func missedFailure(task schedule.Task, owner string, run schedule.ScheduleRun, at time.Time, count int) schedule.RadarFailure {
 	title := strings.TrimSpace(task.Title)
 	if title == "" {
 		title = strings.TrimSpace(run.Title)
 	}
-	owner := strings.TrimSpace(task.SessionID)
+	origin := strings.TrimSpace(task.SessionID)
 	machine := task.MachineID
-	if owner == "" {
-		owner = strings.TrimSpace(run.OriginSessionID)
+	if origin == "" {
+		origin = strings.TrimSpace(run.OriginSessionID)
 		machine = run.OriginMachineID
 	}
 	todoID := strings.TrimSpace(task.TodoID)
@@ -206,7 +215,8 @@ func missedFailure(task schedule.Task, run schedule.ScheduleRun, at time.Time, c
 		TaskID:    assistantwire.RadarTaskID(task.ID),
 		TodoID:    assistantwire.RadarTodoID(todoID),
 		Title:     title,
-		Owner:     owner,
+		Owner:     cmp.Or(owner, origin),
+		Origin:    origin,
 		MachineID: assistantwire.RadarMachineID(machine),
 		Kind:      schedule.RadarAlertMissed,
 		Reason:    "not_triggered",

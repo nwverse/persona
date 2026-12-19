@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule/radarview"
@@ -22,23 +23,25 @@ func (s *Component) ackRadarAlert(ctx context.Context, self string, args json.Ra
 		return "", errors.New("ack_alert occurrence is in the future")
 	}
 	callerSpace, _ := s.host.SelfSpace(ctx, self)
+	// Resolve the supervisor without the schedule lock, then reject a concurrent rebind or space change.
+	task, ok := s.PeekTask(ctx, taskID)
+	if !ok {
+		return "", errTaskNotFound
+	}
+	if s.host.CrossSpaceDenied(ctx, callerSpace, task.Space) {
+		return "", errors.New("this routine belongs to another space")
+	}
+	if target, ok := s.host.ScheduleFailureTarget(ctx, task); !ok || target == "" || target != self {
+		return "", errors.New("only the supervisor responsible for this routine may acknowledge its alert")
+	}
 	sc, err := s.LockedSchedule(ctx)
 	if err != nil {
 		return "", err
 	}
 	index := sc.IndexLocked(taskID)
-	if index < 0 {
+	if index < 0 || !reflect.DeepEqual(taskEditConfig(task), taskEditConfig(sc.Tasks[index])) {
 		sc.Mu.Unlock()
-		return "", errTaskNotFound
-	}
-	task := sc.Tasks[index]
-	if s.host.CrossSpaceDenied(ctx, callerSpace, task.Space) {
-		sc.Mu.Unlock()
-		return "", errors.New("this routine belongs to another space")
-	}
-	if target, ok := s.host.ScheduleFailureTarget(ctx, task); !ok || target == "" || target != self {
-		sc.Mu.Unlock()
-		return "", errors.New("only the supervisor responsible for this routine may acknowledge its alert")
+		return "", errTaskStateChanged
 	}
 	tasks := cloneTasks(sc.Tasks)
 	ack := radarview.NewAck(occurrence, now, self, note)
@@ -47,11 +50,11 @@ func (s *Component) ackRadarAlert(ctx context.Context, self string, args json.Ra
 	} else {
 		tasks[index].RadarFailureAck = ack
 	}
-	if err := s.SaveLocked(sc, tasks); err != nil {
-		sc.Mu.Unlock()
+	err = s.SaveLocked(sc, tasks)
+	sc.Mu.Unlock()
+	if err != nil {
 		return "", err
 	}
-	sc.Mu.Unlock()
 	s.host.SnapshotOld()
 	s.BroadcastSchedule()
 	return "The current radar alert is acknowledged and cleared. A later occurrence can still alert.", nil

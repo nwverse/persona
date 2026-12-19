@@ -3,8 +3,6 @@ package schedule
 import (
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 func TestMissedRunsTimeAndAppendOrder(t *testing.T) {
@@ -37,14 +35,7 @@ func TestNeverRunCalendarEvaluatesOccurrenceAfterArming(t *testing.T) {
 	armed := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
 	task := Task{ID: "routine_first", Title: "First weekly review", Repeat: RepeatDaily, Time: "09:00",
 		Enabled: true, ArmedAt: armed}
-	checks := dueChecks{
-		lang:      func() i18n.Lang { return i18n.En },
-		blocked:   func(Task) bool { return false },
-		backoff:   func(Task) (bool, bool) { return false, false },
-		busy:      func(*Task, map[string]time.Time) bool { return false },
-		ownerHold: func(Task, time.Time) time.Duration { return 0 },
-		retire:    func(Task) bool { return true },
-	}
+	checks := catchUpPlannerChecks(false)
 	sc := &Schedule{Tasks: []Task{task}}
 	batch := sc.planDue(now, time.UTC, checks)
 	if len(batch.due) != 0 || len(batch.skipped) != 1 {
@@ -61,14 +52,7 @@ func TestNeverRunCalendarStillDispatchesWithinGrace(t *testing.T) {
 	armed := time.Date(2030, 1, 1, 8, 0, 0, 0, time.UTC)
 	task := Task{ID: "routine_first", Title: "First daily review", Repeat: RepeatDaily, Time: "09:00",
 		Enabled: true, ArmedAt: armed}
-	checks := dueChecks{
-		lang:      func() i18n.Lang { return i18n.En },
-		blocked:   func(Task) bool { return false },
-		backoff:   func(Task) (bool, bool) { return false, false },
-		busy:      func(*Task, map[string]time.Time) bool { return false },
-		ownerHold: func(Task, time.Time) time.Duration { return 0 },
-		retire:    func(Task) bool { return true },
-	}
+	checks := catchUpPlannerChecks(false)
 	sc := &Schedule{Tasks: []Task{task}}
 	batch := sc.planDue(now, time.UTC, checks)
 	if len(batch.due) != 1 || len(batch.skipped) != 0 {
@@ -91,14 +75,7 @@ func TestNeverRunWeeklyAfterLongArmingClampsToLookback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			task := Task{ID: "routine_weekly_first", Title: "First weekly review", Repeat: RepeatCron,
 				Cron: "0 9 * * 1", Enabled: true, ArmedAt: armed}
-			checks := dueChecks{
-				lang:      func() i18n.Lang { return i18n.En },
-				blocked:   func(Task) bool { return false },
-				backoff:   func(Task) (bool, bool) { return false, false },
-				busy:      func(*Task, map[string]time.Time) bool { return false },
-				ownerHold: func(Task, time.Time) time.Duration { return 0 },
-				retire:    func(Task) bool { return true },
-			}
+			checks := catchUpPlannerChecks(false)
 			sc := &Schedule{Tasks: []Task{task}}
 			batch := sc.planDue(tc.now, time.UTC, checks)
 			if len(batch.due) != tc.wantDue || len(batch.skipped) != tc.wantSkip {
@@ -108,5 +85,32 @@ func TestNeverRunWeeklyAfterLongArmingClampsToLookback(t *testing.T) {
 				t.Fatalf("skip due=%s, want %s", batch.skipped[0].Due, tc.wantDueAt)
 			}
 		})
+	}
+}
+
+func TestNeverRunRecentlyArmedWithinGrace(t *testing.T) {
+	due := time.Date(2030, 1, 3, 9, 0, 0, 0, time.UTC)
+	for _, task := range []Task{
+		{Repeat: RepeatDaily, Time: "09:00"},
+		{Repeat: RepeatCron, Cron: "0 * * * *"},
+	} {
+		task.ID, task.Enabled, task.ArmedAt = "first", true, due.Add(-25*time.Hour)
+		sc := Schedule{Tasks: []Task{task}}
+		batch := sc.planDue(due.Add(10*time.Minute), time.UTC, catchUpPlannerChecks(false))
+		if len(batch.skipped) != 0 || len(batch.due) != 1 || !batch.due[0].due.Equal(due) {
+			t.Fatalf("%s: expected only the latest occurrence at %s, got %+v", task.Repeat, due, batch)
+		}
+	}
+}
+
+func TestNeverRunLegacyWithoutArmedAtKeepsTwoMinuteWindow(t *testing.T) {
+	due := time.Date(2030, 1, 3, 9, 0, 0, 0, time.UTC)
+	task := Task{ID: "legacy", Repeat: RepeatDaily, Time: "09:00", Enabled: true, CreatedAt: due.Add(-time.Hour)}
+	sc := Schedule{Tasks: []Task{task}}
+	for _, delay := range []time.Duration{time.Minute, 2 * time.Minute, 10 * time.Minute} {
+		batch := sc.planDue(due.Add(delay), time.UTC, catchUpPlannerChecks(false))
+		if len(batch.skipped) != 0 || (len(batch.due) == 1) != (delay < 2*time.Minute) || batch.changed != (delay < 2*time.Minute) {
+			t.Fatalf("unexpected dispatch at %s after the legacy occurrence: %+v", delay, batch)
+		}
 	}
 }

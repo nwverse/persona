@@ -443,8 +443,9 @@ type ScheduleRun struct {
 	RunIfError            string                         `json:"run_if_error,omitempty"`
 	ConditionSkipped      bool                           `json:"condition_skipped,omitempty"`
 	OwnerSkipped          bool                           `json:"owner_skipped,omitempty"`
-	BusySkipped           bool                           `json:"busy_skipped,omitempty"` // previous turn still busy; not a missed occurrence
-	Manual                bool                           `json:"manual,omitempty"`       // "Run now"
+	BackoffSkipped        bool                           `json:"backoff_skipped,omitempty"` // due during a failure or empty-answer hold
+	BusySkipped           bool                           `json:"busy_skipped,omitempty"`    // previous turn still busy; not a missed occurrence
+	Manual                bool                           `json:"manual,omitempty"`          // "Run now"
 	MachineID             string                         `json:"machine_id,omitempty"`
 	SessionID             string                         `json:"session_id,omitempty"`
 	// Retried: this run is the automatic retry after a failure (so a retry that fails again does not retry forever).
@@ -650,7 +651,7 @@ func (sc *Schedule) MissedRuns(since time.Time) []ScheduleRun {
 func missedRuns(runs []ScheduleRun, since time.Time) []ScheduleRun {
 	var missed []ScheduleRun
 	for i, r := range runs {
-		if r.Phase.Unresolved() || r.At.Before(since) || (r.Status != RunFailed && r.Status != RunSkipped) || r.Manual || r.ConditionSkipped || r.OwnerSkipped {
+		if r.Phase.Unresolved() || r.At.Before(since) || (r.Status != RunFailed && r.Status != RunSkipped) || r.Manual || r.ConditionSkipped || r.OwnerSkipped || r.BackoffSkipped {
 			continue
 		}
 		recovered := false
