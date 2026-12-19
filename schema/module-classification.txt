@@ -545,7 +545,9 @@ go server/internal/assistant/sessionreview core
 go server/internal/assistant/sessionspatch core
 go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
+go server/internal/assistant/settings/doneclose core
 go server/internal/assistant/settings/integration core
+go server/internal/assistant/settings/modelprose core
 go server/internal/assistant/settingsmeta core
 go server/internal/assistant/setuproutes core
 go server/internal/assistant/sharedelegation core
@@ -723,6 +725,7 @@ go server/internal/conversationlog/logwire core
 go server/internal/cronrule core
 go server/internal/db core
 go server/internal/db/dbtest core
+go server/internal/db/lockhealth core
 go server/internal/deeplink core
 go server/internal/depguard core
 go server/internal/devicecontrol core
