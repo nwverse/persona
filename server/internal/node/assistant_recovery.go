@@ -459,9 +459,8 @@ func (n *Node) recoverAssistantResultFor(p *assistantProc, expected *assistantTu
 		p.mu.Unlock()
 		return true
 	}
-	if toolSearch && !r.toolSearchRetried {
+	if toolSearch && assistantrecovery.ToolSearchRetry(&r.toolSearchRetried) {
 		// The same model in a new process (runAssistantRecovery restarts a stale one); no other budget spent.
-		r.toolSearchRetried = true
 		r.running = true
 		done := make(chan struct{})
 		setTurnRecoveryDone(reg, r, done)
@@ -492,7 +491,7 @@ func (n *Node) recoverAssistantResultFor(p *assistantProc, expected *assistantTu
 	if unavailable || p.agent == "claude" && assistantSafeguardsRefusal(result) {
 		// Claude Code continues a safeguards refusal once by itself ("continuing once with that noted"): a resend on the
 		// same model would be the third try at it (#4283).
-		r.retried[key] = true
+		assistantrecovery.SpendRetry(r.retried, key)
 	}
 	same := !r.retried[key]
 	if !same && execution.Strict {
@@ -501,7 +500,7 @@ func (n *Node) recoverAssistantResultFor(p *assistantProc, expected *assistantTu
 		return false
 	}
 	if same {
-		r.retried[key] = true
+		assistantrecovery.SpendRetry(r.retried, key)
 	}
 	if current != "" {
 		r.used[current] = true
