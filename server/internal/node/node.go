@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/machineops"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
@@ -160,8 +161,8 @@ type Node struct {
 	// fileReadDeps replaces file.read's filesystem operations in tests.
 	fileReadDeps   *fileReadDependencies
 	workspaceState localws.State
-	// usageMap is the disk usage map's scans, cache and trash record (machine_storage_usage.go), made on first use.
-	usageMap usageMapState
+	// usageSvc is the disk usage map's scans, cache and trash ledger (machine_storage_usage.go), made on first use.
+	usageSvc *machineops.UsageService
 
 	home                string
 	allowTempCodexHomes bool   // tests with short-lived fixture homes only; production leaves this false
