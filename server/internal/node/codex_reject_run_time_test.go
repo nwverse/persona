@@ -50,9 +50,8 @@ func TestCodexRejectRunDatesRefusalBeforeLock(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for {
 		buf := make([]byte, 1<<20)
-		size := runtime.Stack(buf, true)
 		waiting := false
-		for _, block := range strings.Split(string(buf[:size]), "\n\n") {
+		for _, block := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
 			if strings.Contains(block, "(*codexRemote).run") && strings.Contains(block, "sync.(*Mutex).Lock") {
 				waiting = true
 				break
@@ -66,7 +65,8 @@ func TestCodexRejectRunDatesRefusalBeforeLock(t *testing.T) {
 		}
 		runtime.Gosched()
 	}
-	boundary := time.Now()
+	boundary := time.Now() // a coarse clock (about 0.3 ms on Windows) may give the dial's return this same reading
+	waitFor(t, "the clock to pass the boundary", func() bool { return time.Now().After(boundary) })
 	r.mu.Unlock()
 	locked = false
 	select {
@@ -77,7 +77,7 @@ func TestCodexRejectRunDatesRefusalBeforeLock(t *testing.T) {
 	r.mu.Lock()
 	at := r.rejects[endpoint].lastAt
 	r.mu.Unlock()
-	if !at.Before(boundary) {
+	if at.After(boundary) {
 		t.Fatalf("dial returned before boundary but last_at was recorded after registry wait: last_at=%s boundary=%s", at.Format(time.RFC3339Nano), boundary.Format(time.RFC3339Nano))
 	}
 }
