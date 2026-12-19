@@ -1385,7 +1385,7 @@ func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session)
 			}
 		}
 	}
-	if resumedAt := b.roundResumedLocked(t); !needsWork && allFresh && !resumedAt.IsZero() && last.SessionID != "" {
+	if resumedAt := s.roundResumedLocked(t); !needsWork && allFresh && !resumedAt.IsZero() && last.SessionID != "" {
 		gen, conn := s.machineProofEpochLocked(last.MachineID)
 		r, waits := b.retry[turnRecoveryKey{Todo: t.ID, Machine: last.MachineID, Session: last.SessionID}]
 		retryHold := waits && r.look == lookOf(last) && r.conn.Equal(conn) && now.Before(r.at)
@@ -1524,10 +1524,11 @@ func (s *Service) markResumedLooked(id string, resumedAt time.Time, target proof
 	b.mu.Unlock()
 }
 
-// roundResumedLocked is roundbind.RoundResumed of task t (zero: not supervised); b.mu is held.
-func (b *turnsState) roundResumedLocked(t Todo) time.Time {
+// roundResumedLocked is roundbind.RoundResumed of task t (zero: not supervised); s.tasks.turns.mu is held.
+func (s *Service) roundResumedLocked(t Todo) time.Time {
 	if v := t.Supervision; v != nil {
-		return roundbind.RoundResumed(v.ResumedAt, !taskapp.ShouldMarkSupervisionResumed(v.State, len(v.Reviews), v.Waits != nil), b.doc.Started[t.ID])
+		return roundbind.RoundResumed(v.ResumedAt, !taskapp.ShouldMarkSupervisionResumed(v.State, len(v.Reviews), v.Waits != nil),
+			s.tasks.turns.doc.Started[t.ID], s.born)
 	}
 	return time.Time{}
 }
@@ -1585,7 +1586,7 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	b := &s.tasks.turns
 	b.mu.Lock()
 	loaded := s.turnsLocked(ctx)
-	resumedAt := b.roundResumedLocked(cur)
+	resumedAt := s.roundResumedLocked(cur)
 	if !loaded || resumedAt.IsZero() || b.doc.ResumedRecovered[cur.ID].Equal(resumedAt) || b.settling(cur.ID) {
 		b.mu.Unlock()
 		return

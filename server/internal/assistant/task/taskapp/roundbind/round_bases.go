@@ -117,13 +117,14 @@ func CloseRound(closed *map[string]time.Time, todo string, at time.Time) {
 func KeepLater(times *map[string]time.Time, todo string, at time.Time) { CloseRound(times, todo, at) }
 
 // RoundResumed is when a supervised task's round resumed: resumed (its resumed mark), or, in a first round (first: no
-// review, owner wait or review state yet, so it gets no resumed mark), started (when the hub heard it start, as the
-// turn ledger keeps it); zero: neither.
-func RoundResumed(resumed *time.Time, first bool, started time.Time) time.Time {
+// review, owner wait or review state yet, so it gets no resumed mark), started (when a hub heard it start, as the turn
+// ledger keeps it) if that was before born, when this service began: one it heard itself has its proofs in memory, and
+// only a start kept by the service before it needs them read again. Zero: neither.
+func RoundResumed(resumed *time.Time, first bool, started, born time.Time) time.Time {
 	switch {
 	case resumed != nil:
 		return *resumed
-	case first:
+	case first && started.Before(born):
 		return started
 	}
 	return time.Time{}

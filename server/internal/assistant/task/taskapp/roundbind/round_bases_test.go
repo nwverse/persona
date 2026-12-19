@@ -692,14 +692,17 @@ func TestRoundBasesMarkReadsTheTaskItself(t *testing.T) {
 		}
 	})
 	t.Run("a_first_round_resumes_when_it_was_heard_to_start", func(t *testing.T) {
-		resumed, started := time.Now().UTC(), time.Now().UTC().Add(-time.Minute)
-		if got := RoundResumed(&resumed, true, started); !got.Equal(resumed) {
+		resumed, started, born := time.Now().UTC(), time.Now().UTC().Add(-time.Minute), time.Now().UTC().Add(-time.Second)
+		if got := RoundResumed(&resumed, true, started, born); !got.Equal(resumed) {
 			t.Fatalf("a resumed mark gave way to a kept start: %v", got)
 		}
-		if got := RoundResumed(nil, true, started); !got.Equal(started) {
-			t.Fatalf("a first round's kept start was not taken: %v", got)
+		if got := RoundResumed(nil, true, started, born); !got.Equal(started) {
+			t.Fatalf("a first round's start kept by the service before was not taken: %v", got)
 		}
-		if got := RoundResumed(nil, false, started); !got.IsZero() {
+		if got := RoundResumed(nil, true, born, born); !got.IsZero() {
+			t.Fatalf("a first round's start this service heard itself was taken: %v", got)
+		}
+		if got := RoundResumed(nil, false, started, born); !got.IsZero() {
 			t.Fatalf("a reviewed round with no resumed mark took a first round's start: %v", got)
 		}
 		var times map[string]time.Time
