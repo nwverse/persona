@@ -34,6 +34,8 @@ import (
 	"github.com/nwverse/persona/server/internal/promptcontent"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -608,16 +610,6 @@ func (n *Node) checkAssistantResumable(ctx context.Context, id, launcher string)
 
 type sendTraceKey struct{}
 
-type assistantSendTiming struct {
-	node  *Node
-	id    string
-	start time.Time
-}
-
-func (s assistantSendTiming) mark(phase string, ok bool) {
-	s.node.logf("send_timing trace=%s phase=%s elapsed_ms=%d ok=%t", s.id, phase, time.Since(s.start).Milliseconds(), ok)
-}
-
 func serviceTierRefusal(ctx context.Context, code string) error {
 	return refusal(code, i18n.T(i18n.From(ctx), "rpc-errors."+code), nil)
 }
@@ -642,8 +634,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		n.inputCacheWarm(id)
 	}
 	clientID, _ := ctx.Value(sendTraceKey{}).(string)
-	timing := assistantSendTiming{node: n, id: proto.SendTraceID(clientID), start: time.Now()}
-	timing.mark("assistant_received", true)
+	timing := telemetry.NodeSendIn(ctx, n.logf, proto.SendTraceID(clientID), rpc.CallerTrace(ctx)).Via("assistant")
+	defer func() { timing.End(sendErr) }() // the node's span of the send, unless input_written ended it
+	timing.Mark("assistant_received", true)
 	if launcher != "" && !validNodeLauncherName(launcher) {
 		return "", fmt.Errorf("invalid launcher %q", launcher)
 	}
@@ -689,7 +682,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if externalStartupOf(ctx) != nil && ctx.Err() != nil {
 		return "", externalAdapterError(ctx, ctx.Err())
 	}
-	timing.mark("typing_locked", true)
+	timing.Mark("typing_locked", true)
 	n.mu.Lock()
 	runningProc := n.processes.Session(id)
 	n.mu.Unlock()
@@ -1214,14 +1207,14 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if _, err := n.launcherModelCheck(ctx, launcher, execution.Model); err != nil {
 			return "", nodekit.PreparationFailed(err) // a probe that ran out of time sent nothing
 		}
-		timing.mark("model_checked", true) // a launcher probe when its kept one is stale (assistant_profile_probe.go)
+		timing.Mark("model_checked", true) // a launcher probe when its kept one is stale (assistant_profile_probe.go)
 	}
 	execution.IsMain = isMain && guest == nil
 	agent, err := n.assistantAgent(ctx, launcher)
 	if err != nil {
 		return "", err
 	}
-	timing.mark("agent_resolved", true)
+	timing.Mark("agent_resolved", true)
 	if agent == "codex" {
 		// Neither the Claude terminal mode nor the cache refresh proxy is used by
 		// the Codex app-server. Keep them out of both startup and reuse decisions.
@@ -1256,7 +1249,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if err != nil {
 			return "", err
 		}
-		timing.mark("profile_selected", true)
+		timing.Mark("profile_selected", true)
 	} else if executionOption(options).ConfigDir != "" {
 		return "", errors.New(assistantwire.ConfigDirClaudeOnly)
 	}
@@ -1277,7 +1270,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if err != nil {
 		return "", err
 	}
-	timing.mark("files_selected", true)
+	timing.Mark("files_selected", true)
 	if len(files) > 0 {
 		// An empty cwd would let a new send adopt a spare in any directory. Require the directory that was checked.
 		cwd = fileCwd
@@ -1289,7 +1282,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if ctx.Err() == nil {
 			return nil
 		}
-		err := nodekit.PreStartContextError(ctx, timing.start)
+		err := nodekit.PreStartContextError(ctx, timing.Start())
 		if proto.IsExternalLauncher(launcher) {
 			err = externalAdapterError(ctx, ctx.Err())
 		}
@@ -1348,9 +1341,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if err := n.assistantNewProfileAuth(ctx, launcher, asked, execution.ConfigDir); err != nil {
 			return "", err
 		}
-		timing.mark("auth_checked", true)
+		timing.Mark("auth_checked", true)
 	}
-	timing.mark("preflight_done", true)
+	timing.Mark("preflight_done", true)
 	if cwd == "" {
 		cwd = fileCwd
 	}
@@ -1386,7 +1379,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	// either sees the process this send made busy, or this send starts a new one after the restore closed it.
 	lockedID := id
 	defer n.assistantExec().Life().Take(lockedID)()
-	timing.mark("lifecycle_locked", true)
+	timing.Mark("lifecycle_locked", true)
 	n.mu.Lock()
 	p = n.processes.Session(id)
 	n.mu.Unlock()
@@ -1511,7 +1504,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		idle := !p.workingLocked() && !p.releaseCompaction
 		p.mu.Unlock()
 		if idle {
-			mcpSchemaStale = n.staleCatalog(ctx, p)
+			missingMCPRebuild := n.missingPersonaMCP.RebuildPending(p.id)
+			mcpSchemaStale = n.staleCatalog(ctx, p) || missingMCPRebuild
 			// Registering the owner after an empty start can change the visible tools.
 			// Until Codex writes a rollout, this process is the only copy of the thread.
 			// Defer just the catalog restart and keep the launch digest for the next idle send.
@@ -1732,6 +1726,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			if cleanCodex {
 				p.cx.cleanBackgroundTerminals(context.WithoutCancel(ctx))
 			}
+			n.missingPersonaMCP.MarkRebuildAttempted(id)
 			if roleChangeCodex || restartForRecovery || ordinaryCodex {
 				p.forgetTaskInventory()
 				p.stop()
@@ -1897,7 +1892,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	var modec chan error
 	if p.agent == "claude" {
 		modec = make(chan error, 1)
-		modesCtx := preparationSpent(ctx, timing.start)
+		modesCtx := preparationSpent(ctx, timing.Start())
 		go func() { modec <- n.syncAssistantModes(modesCtx, p) }()
 	}
 	var live string
@@ -2016,7 +2011,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			n.notifySessionsSoon() // the modes it kept, or went back to
 		}
 		var unconfirmed *assistantControlUnconfirmed
-		timing.mark("preparation_joined", controlErr == nil) // context may have fallen back; this marks the join, not snapshot success
+		timing.Mark("preparation_joined", controlErr == nil) // context may have fallen back; this marks the join, not snapshot success
 		if controlErr != nil && (!fresh || ctx.Err() != nil || !errors.As(controlErr, &unconfirmed)) {
 			return "", controlErr
 		}
@@ -2085,7 +2080,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				}
 				n.commitModelChoice(id, execution)
 			}
-			timing.mark("input_written", werr == nil)
+			timing.Mark("input_written", werr == nil)
 		}
 		switch {
 		case werr != nil && !fresh:
@@ -2099,13 +2094,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		case fresh:
 			werr = p.awaitStart(assistantStartWait)
 			if werr != nil {
-				timing.mark("start_failed", false)
+				timing.Mark("start_failed", false)
 			} else {
 				select {
 				case <-p.ready:
-					timing.mark("process_ready", true)
+					timing.Mark("process_ready", true)
 				default:
-					timing.mark("start_wait_elapsed", true) // awaitStart's timeout is not observed readiness
+					timing.Mark("start_wait_elapsed", true) // awaitStart's timeout is not observed readiness
 				}
 			}
 		}
@@ -2117,7 +2112,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 			break
 		}
-		timing.mark("start_attempt_failed", false)
+		timing.Mark("start_attempt_failed", false)
 		n.stopAssistantProcess(id)
 		if round.rewind {
 			// Fail closed: never silently fall back to plain --resume <id>, which would expose truncated history (#18238).
@@ -2145,7 +2140,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			continue
 		}
 		if (!p.missingCommand() && !retryControl) || attempt > assistantStartRetries {
-			timing.mark("start_failed", false)
+			timing.Mark("start_failed", false)
 			if rewindBackupPath != "" {
 				n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)
 			}
@@ -2323,6 +2318,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				// set, assistant_round.go) would kill the turn. Not for a compaction's init, which comes right before its
 				// end (the compaction is work of its own: workingLocked).
 				p.mu.Lock()
+				toolsDisabled := p.model.TurnResumeToolsDisabled
 				if ev.Version != "" {
 					p.claudeVersion = ev.Version
 				}
@@ -2334,7 +2330,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				p.mu.Unlock()
 				p.started()          // a round's process's start; any other's started with its first line
 				if ev.Tools != nil { // an interactive Claude Code's bridge names none (assistant_tui.go)
-					n.toolsAtStart(p.id, ev.Tools)
+					n.toolsAtStart(p.id, ev.Tools, !p.guest && p.personaMCPOnly && !toolsDisabled)
 				}
 				if resumed {
 					n.ttft.arm(p.id, time.Now(), "")

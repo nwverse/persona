@@ -65,16 +65,16 @@ func (s *Service) updatePreparedApprovalExpiry(ctx context.Context, p *pending, 
 	return nil
 }
 
-func (s *Service) ownsDurableWaiting(entry approvalJournalEntry) bool {
+func (s *Service) ownsDurableWaiting(entry approvaldurable.JournalEntry) bool {
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	p := s.fleet.interactions[entry.ID]
-	return p != nil && p.prepared != nil && p.prepared.durable != nil && p.prepared.waiting && entry.matchesStored(p.ix)
+	return p != nil && p.prepared != nil && p.prepared.durable != nil && p.prepared.waiting && entry.MatchesStored(p.ix)
 }
 
 // retainDurableWaiting says whether the journal's waiting durable card entry is still to be kept after a restart
 // (the component's RetainWaiting).
-func (s *Service) retainDurableWaiting(ctx context.Context, entry approvalJournalEntry) (bool, error) {
+func (s *Service) retainDurableWaiting(ctx context.Context, entry approvaldurable.JournalEntry) (bool, error) {
 	return s.approvalDurable().RetainWaiting(ctx, entry.ID, entry.CreatedAt, func() bool { return s.ownsDurableWaiting(entry) })
 }
 
@@ -181,6 +181,7 @@ type messageSendDurableMeta struct {
 	DraftRendererVersion  string                              `json:"draft_renderer_version,omitempty"`
 	FrozenEditableText    string                              `json:"frozen_editable_text,omitempty"`
 	FrozenDraftMentions   []connectorwire.OutboundMention     `json:"frozen_draft_mentions,omitempty"`
+	BaselineDraftHash     string                              `json:"baseline_draft_hash,omitempty"`
 	DraftPayloadHash      string                              `json:"draft_payload_hash,omitempty"`
 	ApprovedPayloadHash   string                              `json:"approved_payload_hash,omitempty"`
 	ApprovedOptions       []outboundvoice.FrozenOptionPayload `json:"approved_options,omitempty"`

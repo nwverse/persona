@@ -3,10 +3,12 @@ package recording
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona/server/extensions/recording/livealgo"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/modules/recording/writers"
@@ -31,7 +33,7 @@ import (
 const (
 	feedBatchEvery = time.Minute             // at most one batch a minute per recording (the end batch does not wait for it)
 	feedBatchRunes = livealgo.FeedBatchRunes // of live text in a batch: older lines are noted as left out
-	feedEndWait    = 3 * time.Minute
+	feedEndWait    = livealgo.FeedEndWait
 	feedBusyPoll   = 20 * time.Second // a session that is busy is looked at again; kicks come no faster either
 	feedRetry      = time.Minute      // a session that cannot take batches, or a failure
 	feedKickDelay  = time.Second      // an upload and its first lines make one look
@@ -39,7 +41,7 @@ const (
 	feedSendWait   = 2 * time.Minute // a stopped Persona chat is resumed first
 	// feedStale: a meeting nothing came of for this long (no upload, its end long past) is not looked at again until
 	// it changes, so a session that never became free is not asked about every minute for the recording's days.
-	feedStale = 12 * time.Hour
+	feedStale = livealgo.FeedStale
 )
 
 // attendState is the Service's part for attended meetings.
@@ -202,7 +204,16 @@ func (s *Recordings) attendLook(ctx context.Context, id string) time.Time {
 		s.logf("meeting %s: %v", short(id), err)
 		return now.Add(feedRetry)
 	case r.RoomMeeting():
-		store := roomStore{writers: w, photoImage: e.PhotoImage, artifactImage: e.ArtifactImage}
+		kb := e.RecordingCore().KBDoc()
+		store := roomStore{
+			writers: w,
+			photoImage: func(ctx context.Context, id string, n int) (string, []byte, error) {
+				return writers.ReadAssetDoc(ctx, kb, recordingwire.ID(id), kbdoc.AssetID("photo-"+strconv.Itoa(n)))
+			},
+			artifactImage: func(ctx context.Context, id string, n int) (string, []byte, error) {
+				return writers.ReadAssetDoc(ctx, kb, recordingwire.ID(id), kbdoc.AssetID("artifact-"+strconv.Itoa(n)))
+			},
+		}
 		return s.roomLook(ctx, store, id, l, r, now) // its own room attends it (meeting_room.go)
 	case l.EndFed:
 		return time.Time{} // later changes are stored but feed nothing

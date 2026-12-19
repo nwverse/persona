@@ -153,7 +153,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	}
 	nodeerrors.Report(b.Version) // its error lines become error reports for the manager (internal/errreport/nodeerrors)
 	// OTLP export when the environment (or a hub.json here) names a Collector; it never waits on one (internal/telemetry).
-	defer telemetry.Start("persona-node", b.Version, telemetry.HubBlock(identity.HomeDir()), nil, log.Printf).Stop()
+	defer telemetry.StartNode(b.Version, telemetry.HubBlock(identity.HomeDir()), log.Printf).Stop()
 	stop := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -290,7 +290,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	configureResidentRuntimeHost(runtimeHost, handoverPipe)
 	runtimeHost.EnableAutoCompanions()
 	err = node.AttachWithTransport(ctx, func() (*node.Node, error) {
-		n, err := node.New(b.Version, bindMachineProbes)
+		n, err := node.New(b.Version, bindMachineProbes, bindTelemetryRelay)
 		if err == nil {
 			n.SetUpdater(updater)
 			n.SetResidentReload(reload)

@@ -1458,20 +1458,6 @@ func (b *runtimeRegistry) abortOriginStartIfUnattested(rec *pendingOriginStart) 
 	return "", false
 }
 
-// releaseOriginStartForCall either immediately removes token (when consumed, unbound, transitioning origin,
-// completed without queueing, or definitively rejected) or keeps an unconsumed session-bound token valid
-// through a bounded TTL when an already-inbox session.send is queued behind an active turn or its caller
-// timed out while a non-cancelled cold start is still finishing attestation.
-func (b *runtimeRegistry) releaseOriginStartForCall(token string, queued bool, err error) {
-	if b == nil || token == "" {
-		return
-	}
-	b.mu.Lock()
-	rec := b.originStarts[token]
-	b.mu.Unlock()
-	b.releaseOriginStartRecForCall(rec, queued, err)
-}
-
 func (b *runtimeRegistry) releaseOriginStartRecForCall(rec *pendingOriginStart, queued bool, err error) {
 	if b == nil || rec == nil {
 		return
@@ -1682,7 +1668,7 @@ func (b *runtimeRegistry) abortGuestStartIfUnattested(rec *pendingGuestStart) (s
 	return "", false
 }
 
-// releaseGuestStartForCall mirrors releaseOriginStartForCall: it deletes token immediately unless an unconsumed,
+// releaseGuestStartForCall releases a guest start for a session.send call: it deletes token immediately unless an unconsumed,
 // session-bound guest session.send was queued behind an active turn or its caller timed out while attestation is
 // still in flight, in which case it bounds the token with a finite TTL.
 func (b *runtimeRegistry) releaseGuestStartForCall(token string, queued bool, err error) {
@@ -3067,6 +3053,63 @@ func (b *runtimeRegistry) markClosed(h *runtimeConn, id string) {
 	h.closed[id] = true
 	h.mu.Unlock()
 	b.recomputeOwners()
+}
+
+// setSessionManualTitle updates h's cached row title after session.rename succeeds so list reads reflect it immediately
+// without waiting for the runtime's next asynchronous runtime.sessions push.
+func (h *runtimeConn) setSessionManualTitle(id, title string) {
+	if h == nil || id == "" || title == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i := range h.sessions {
+		if h.sessions[i].SessionID == id {
+			next := slices.Clone(h.sessions)
+			next[i].Title = title
+			next[i].TitleManual = true
+			next[i].TitleSource = proto.TitleSourceManual
+			h.sessions = next
+			return
+		}
+	}
+}
+
+// agyPaneRenameConn returns the local, non-daemon, non-remote Antigravity companion that can rename conversation's
+// title in rootDir (with defaultRoot as the node's default agy data dir), if connected and rename-capable.
+func (b *runtimeRegistry) agyPaneRenameConn(conversation, rootDir, defaultRoot string) *runtimeConn {
+	if b == nil || conversation == "" {
+		return nil
+	}
+	rootMatches := func(h *runtimeConn) bool {
+		dir := h.hello.DataDir
+		if dir != "" {
+			return sameDir(dir, rootDir)
+		}
+		return rootDir == "" || sameDir(rootDir, defaultRoot)
+	}
+	id := agyAgent + "-" + conversation
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if h := b.owner[id]; h != nil {
+		h.mu.Lock()
+		ok := h.ready && h.daemon == "" && !h.hello.Caps.RemoteAgent && h.hello.Runtime == agyRuntimeID && h.hello.Caps.Rename && rootMatches(h)
+		h.mu.Unlock()
+		if ok {
+			return h
+		}
+		return nil
+	}
+	var best *runtimeConn
+	for _, h := range b.conns {
+		h.mu.Lock()
+		ok := h.ready && h.daemon == "" && !h.hello.Caps.RemoteAgent && h.hello.Runtime == agyRuntimeID && h.hello.Caps.Rename && rootMatches(h)
+		h.mu.Unlock()
+		if ok && (best == nil || h.serial > best.serial) {
+			best = h
+		}
+	}
+	return best
 }
 
 // rowOf is the row of the runtime that answers for session id (ownerOf), with that runtime.
