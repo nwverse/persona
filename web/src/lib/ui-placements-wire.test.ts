@@ -92,7 +92,8 @@ describe("optional UI placements", () => {
     const editedScopes = input.patch.operations.flatMap((operation) =>
       operation.op === "adopt_recommendation"
         ? operation.confirmed.map(({ target }) => target.scope)
-        : [operation.target.scope],
+        // The protected undo has no target: it invalidates the scopes its adoption stored (protected_undo.scopes).
+        : operation.op === "undo_grouped_adoption" ? [] : [operation.target.scope],
     );
     expect(new Set(expected.invalidation.scopes)).toEqual(new Set(editedScopes));
     expect(expected.rejection).toEqual({ code: "revision_conflict", reread: true });
