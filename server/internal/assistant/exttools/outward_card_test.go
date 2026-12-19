@@ -1,4 +1,4 @@
-package outboundvoice
+package exttools
 
 import (
 	"context"
@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -67,7 +68,7 @@ func TestOutwardWriteLintCoversEveryVisibleField(t *testing.T) {
 	if !ix.HasVoiceLintHardBlocks() {
 		t.Fatalf("the hard block in the second visible field was not linted: %+v", ix.LintReport)
 	}
-	if ix.DraftSHA256 == "" || ix.EditableText != "Quick sync" || !strings.HasPrefix(ix.Summary, HardBlockSummaryLine(i18n.En, ix.LintReport)) {
+	if ix.DraftSHA256 == "" || ix.EditableText != "Quick sync" || !strings.HasPrefix(ix.Summary, outboundvoice.HardBlockSummaryLine(i18n.En, ix.LintReport)) {
 		t.Fatalf("card lost its draft hash, editable text or hard-block summary: %+v", ix)
 	}
 	if _, err := op.Apply(t.Context(), proto.Resolution{}); err != nil || !linted || seenMode != proto.OutboundVoiceGateModeStrict || !seen.HasVoiceLintHardBlocks() {

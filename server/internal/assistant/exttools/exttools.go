@@ -19,7 +19,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
-	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -168,14 +167,14 @@ func TurnTaint(ctx context.Context, owner any, name string, m ExternalDataMarker
 }
 
 // PrepareCard readies the prepared card ix of a tool for its owner, op being what their answer applies: an outward
-// write's card is linted over everything the write sends (OutwardLintText, outboundvoice.LintOutwardIngress, in mode
+// write's card is linted over everything the write sends (OutwardLintText, LintOutwardIngress, in mode
 // and lang), and what the approved call of a tool declaring external_data returns, its result or its error alike, is
 // quoted as third-party content (prompts.RenderUntrustedQuotedContent, quotedError). The owner may answer after the
 // card detached; that outcome then reaches the conversation as a message of its own, and the quote marks the turn it
 // starts as holding external data (autonomy.DetectExternalDataTurn), as the card's text keeps it however late the
 // answer and whatever the tool is by then.
 func PrepareCard(owner any, ix *proto.Interaction, op *approval.Operation, mode proto.OutboundVoiceGateMode, lang i18n.Lang) {
-	outboundvoice.LintOutwardIngress(ix, op, mode, lang, OutwardLintText(owner, ix.ToolName, ix.ToolInput))
+	LintOutwardIngress(ix, op, mode, lang, OutwardLintText(owner, ix.ToolName, ix.ToolInput))
 	if apply := op.Apply; apply != nil && TaintsTurn(owner, ix.ToolName) {
 		op.Apply = func(ctx context.Context, res proto.Resolution) (string, error) {
 			text, err := apply(ctx, res)
@@ -220,7 +219,7 @@ func OwnerOnlyWrite(owner any, name string) bool {
 }
 
 // OutwardLintText is the text the assistant lints on the card of a call of name with args before the owner sees it
-// (outboundvoice.LintOutwardIngress): everything an outward write declaring sensitivity outward sends, "" for any
+// (LintOutwardIngress): everything an outward write declaring sensitivity outward sends, "" for any
 // other tool.
 func OutwardLintText(owner any, name string, args json.RawMessage) string {
 	w, _ := owner.(OutwardWriter)

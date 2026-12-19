@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -33,7 +34,7 @@ import (
 //     edit (the first of its visible_text_fields that is a top-level string), and the edited arguments are what the
 //     single do sends;
 //   - when the tool also declares sensitivity outward, the assistant lints everything it sends (every visible text
-//     field) before the owner sees the card (outboundvoice.LintOutwardIngress, OutwardWrite), and the write refuses a
+//     field) before the owner sees the card (exttools.LintOutwardIngress, OutwardWrite), and the write refuses a
 //     final text that still carries a hard block the owner did not acknowledge (outwardSentLint);
 //   - the card detaches from the conversation after mcpOutwardInitialWait while it stays answerable for its full
 //     lifetime (approval.Operation.InitialWait);
@@ -309,7 +310,7 @@ type mcpOutwardAuditStore interface {
 }
 
 // mcpOutwardApply is an approved outward write's step before its single do: it resolves the text the owner approved
-// on the card as they saw it (outboundvoice.OutwardCardOf; their edit of field replaces it in args), checks the whole
+// on the card as they saw it (exttools.OutwardCardOf; their edit of field replaces it in args), checks the whole
 // text the write now sends against the card's lint (outwardSentLint), records the sent-as-user row with that text and
 // returns the arguments the do sends with settle, which records the do's outcome ("sent", or "outcome_unknown" when
 // the do did not return its text) on that row; settle runs once, later calls do nothing. From the row's record to its
@@ -317,7 +318,7 @@ type mcpOutwardAuditStore interface {
 // (approvaldurable.ReconcileInterruptedSends) leaves it pending for the do to settle. An answer the voice gate refuses
 // (an unacknowledged hard block, a bad edit reason) runs nothing.
 func (h *Manager) mcpOutwardApply(ctx context.Context, by asker, t offeredTool, ix proto.Interaction, res proto.Resolution, args json.RawMessage, field string) (json.RawMessage, func(bool), error) {
-	card, mode, linted := outboundvoice.OutwardCardOf(ctx, ix)
+	card, mode, linted := exttools.OutwardCardOf(ctx, ix)
 	draft := mcpOutwardSentText(t.item, args)
 	if field != "" {
 		text, from, err := effectiveOutwardWriteText(card, res, "")

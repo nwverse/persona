@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -197,7 +198,7 @@ func TestOutwardWriteChecksItsWholeTextAgainstTheCardLint(t *testing.T) {
 	var card proto.Interaction
 	h.opts.AskPrepared = func(ctx context.Context, ix proto.Interaction, op approval.Operation) (approval.Outcome, error) {
 		_, text := h.OutwardWrite(ix.ToolName, ix.ToolInput)
-		outboundvoice.LintOutwardIngress(&ix, &op, proto.OutboundVoiceGateModeStrict, i18n.En, text)
+		exttools.LintOutwardIngress(&ix, &op, proto.OutboundVoiceGateModeStrict, i18n.En, text)
 		card = ix
 		allow := true
 		out, err := op.Apply(ctx, proto.Resolution{Allow: &allow, EditedText: "Quick sync today", AckHardBlocks: ack})
@@ -310,7 +311,7 @@ func TestOutwardWriteEditLintAndAuditRow(t *testing.T) {
 		OutwardWrite: true, DecisionClass: proto.DecisionOutward, Summary: "Example IM: send to the design channel",
 		EditableText: "Agree with plan B.", CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
 	}
-	outboundvoice.LintOutwardIngress(&ix, nil, proto.OutboundVoiceGateModeStrict, i18n.En, ix.EditableText)
+	exttools.LintOutwardIngress(&ix, nil, proto.OutboundVoiceGateModeStrict, i18n.En, ix.EditableText)
 
 	edited, editedFrom, err := effectiveOutwardWriteText(ix, proto.Resolution{
 		EditedText: "Agree with plan B, ETA Friday.",
@@ -349,10 +350,10 @@ func TestOutwardWriteEditLintAndAuditRow(t *testing.T) {
 	var seen proto.Interaction
 	var seenMode proto.OutboundVoiceGateMode
 	op := approval.Operation{Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
-		seen, seenMode, _ = outboundvoice.OutwardCardOf(ctx, mail)
+		seen, seenMode, _ = exttools.OutwardCardOf(ctx, mail)
 		return "sent", nil
 	}}
-	outboundvoice.LintOutwardIngress(&mail, &op, proto.OutboundVoiceGateModeStrict, i18n.En, "Quick sync\n"+body)
+	exttools.LintOutwardIngress(&mail, &op, proto.OutboundVoiceGateModeStrict, i18n.En, "Quick sync\n"+body)
 	if _, err := op.Apply(t.Context(), proto.Resolution{}); err != nil || !seen.HasVoiceLintHardBlocks() {
 		t.Fatalf("Apply did not get the linted card: card=%+v err=%v", seen, err)
 	}
@@ -374,7 +375,7 @@ func TestOutwardWriteEditLintAndAuditRow(t *testing.T) {
 		t.Fatalf("a card the bridge did not lint got hits=%+v err=%v", hits, err)
 	}
 	advisory := proto.Interaction{ID: "ix-advisory", Kind: proto.IxPermission, OutwardWrite: true, EditableText: "Quick sync"}
-	outboundvoice.LintOutwardIngress(&advisory, nil, proto.OutboundVoiceGateModeAdvisory, i18n.En, "Quick sync\n"+body)
+	exttools.LintOutwardIngress(&advisory, nil, proto.OutboundVoiceGateModeAdvisory, i18n.En, "Quick sync\n"+body)
 	if _, err := outwardSentLint(advisory, proto.OutboundVoiceGateModeAdvisory, true, answer, "Quick sync today\n"+body); err != nil {
 		t.Fatalf("advisory mode refused the write: %v", err)
 	}

@@ -1,10 +1,11 @@
-package outboundvoice
+package exttools
 
 import (
 	"context"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -27,12 +28,12 @@ func LintOutwardIngress(ix *proto.Interaction, op *approval.Operation, mode prot
 	if ix == nil || !ix.OutwardWrite || ix.Kind != proto.IxPermission || strings.TrimSpace(text) == "" {
 		return
 	}
-	ix.LintReport, _, _ = LintMessageSend(mode, text, "", string(connectorwire.OutboundIdentityUser), nil, nil)
+	ix.LintReport, _, _ = outboundvoice.LintMessageSend(mode, text, "", string(connectorwire.OutboundIdentityUser), nil, nil)
 	if strings.TrimSpace(ix.EditableText) != "" {
 		ix.DraftSHA256 = voicelint.DraftSHA256(ix.EditableText)
 	}
 	if ix.HasVoiceLintHardBlocks() {
-		ix.Summary = PrependHardBlockSummary(lang, ix.Summary, ix.LintReport)
+		ix.Summary = outboundvoice.PrependHardBlockSummary(lang, ix.Summary, ix.LintReport)
 	}
 	if op != nil && op.Apply != nil {
 		card, apply := outwardCard{ix: *ix, mode: mode}, op.Apply
