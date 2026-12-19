@@ -42,6 +42,7 @@ var launcherCache struct {
 	rcChecked   time.Time // when rc was last compared with the files
 	list        []proto.Launcher
 	generation  uint64             // incremented whenever a discovery publishes a new list
+	lookups     uint64             // incremented when a published list differs or a refresh read it: agentExecutable's misses stand while it does
 	invalidated uint64             // incremented when local PATH/config changes invalidate cached discovery
 	fetch       singleflight.Group // concurrent asks share the login shell's result, including failure
 	fetching    bool               // a background refresh (cachedLaunchers) is running
@@ -215,6 +216,9 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 		launcherCache.Lock()
 		published := launcherCache.invalidated == inv
 		if published {
+			if forced || !reflect.DeepEqual(launcherCache.list, list) { // an unchanged background read keeps the misses
+				launcherCache.lookups++
+			}
 			launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings = time.Now(), list, codex, settings
 			launcherCache.failed, launcherCache.rc = false, rc
 			launcherCache.rcAt, launcherCache.rcChecked = launcherCache.at, launcherCache.at
@@ -311,24 +315,21 @@ func lastLaunchers(failed error) ([]proto.Launcher, error) {
 
 // launcherListFreshLocked: the cached list may be answered at now without reading the login shell (launcherListTTL,
 // launcherRetry after a failed read), and none of the shell's startup files changed since it was read (compared every
-// launcherRCCheck at most; a changed one expires the list). Called with launcherCache held.
+// launcherRCCheck at most, before the TTL: a changed one clears at, so even an expired list waits for the read). Called with
+// launcherCache held.
 func launcherListFreshLocked(now time.Time) bool {
+	if !launcherCache.failed && launcherCache.rcAt.Equal(launcherCache.at) && now.Sub(launcherCache.rcChecked) >= launcherRCCheck {
+		launcherCache.rcChecked = now
+		if launcherRCStamp() != launcherCache.rc {
+			launcherCache.at = time.Time{}
+			return false
+		}
+	}
 	ttl := launcherListTTL
 	if launcherCache.failed {
 		ttl = launcherRetry
 	}
-	if now.Sub(launcherCache.at) >= ttl {
-		return false
-	}
-	if !launcherCache.rcAt.Equal(launcherCache.at) || now.Sub(launcherCache.rcChecked) < launcherRCCheck {
-		return true
-	}
-	launcherCache.rcChecked = now
-	if launcherRCStamp() != launcherCache.rc {
-		launcherCache.at = time.Time{}
-		return false
-	}
-	return true
+	return now.Sub(launcherCache.at) < ttl
 }
 
 // launcherRCFiles are the startup files the login shell reads itself (loginShellProgram: zsh -ic / -lic, or bash):
@@ -538,12 +539,12 @@ func (n *Node) cachedLaunchersWithSettings() ([]proto.Launcher, map[string]strin
 		old := launcherCache.list
 		go func() {
 			list, err := n.shellLaunchers(context.Background())
-			launcherCache.Lock()
-			launcherCache.fetching = false
-			launcherCache.Unlock()
 			if err == nil && n.peer != nil && !reflect.DeepEqual(old, list) { // whoever got the old list asks again
 				_ = n.peer.Notify("launchers.changed", map[string]any{})
 			}
+			launcherCache.Lock()
+			launcherCache.fetching = false
+			launcherCache.Unlock()
 		}()
 	}
 	return launcherCache.list, maps.Clone(launcherCache.settings)

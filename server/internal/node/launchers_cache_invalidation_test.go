@@ -233,7 +233,8 @@ func TestSetExtraPathInvalidationDuringInFlightScanForcesRescanForConcurrentRefr
 
 // An ordinary launchers.list answers an expired list at once while one background scan reads it again, and tells the hub
 // when that read changed it: a slow login shell must not hold it up to the hub's timeout. A refresh, an invalidated list
-// and one an edited startup file made wrong still wait for the scan.
+// and one an edited startup file made wrong (expired or not) still wait for the scan. A background read that finds the
+// same list neither notifies nor drops agentExecutable's remembered login-shell misses; a refresh does drop them.
 func TestLaunchersListAnswersAnExpiredListWhileItIsReadAgain(t *testing.T) {
 	saveAndRestoreNodeLauncherState(t)
 	n, _ := testNode(t)
@@ -287,8 +288,45 @@ func TestLaunchersListAnswersAnExpiredListWhileItIsReadAgain(t *testing.T) {
 	launcherCache.rc, launcherCache.rcChecked = "an edited ~/.zshrc", time.Time{}
 	launcherCache.Unlock()
 	list("read-4", nil)
-	if got, changed := scans.Load(), changes(); got != 4 || changed != 1 {
-		t.Fatalf("%d scans and %d launchers.changed, want 4 and 1: one shared background read (the only change notified), "+
-			"one refresh, one after invalidation, one after an rc edit", got, changed)
+	launcherCache.Lock()
+	launcherCache.at = time.Now().Add(-launcherListTTL - time.Minute)
+	launcherCache.rcAt, launcherCache.rc, launcherCache.rcChecked = launcherCache.at, "an edited ~/.zshrc", time.Time{}
+	launcherCache.Unlock()
+	list("read-5", nil)
+
+	const missing = "persona-test-missing-cli"
+	var shells atomic.Int32
+	oldShell := shellAgentPathFunc
+	t.Cleanup(func() { shellAgentPathFunc = oldShell })
+	shellAgentPathFunc = func(_ context.Context, bin string) string {
+		if bin == missing {
+			shells.Add(1)
+		}
+		return ""
+	}
+	missed := func(want int32) {
+		t.Helper()
+		if _, err := agentExecutable(missing); err == nil || shells.Load() != want {
+			t.Fatalf("agentExecutable(%s) = %v after %d login shells, want a miss after %d", missing, err, shells.Load(), want)
+		}
+	}
+	missed(1)
+	missed(1)
+	scanLaunchersFunc = func(context.Context) ([]byte, error) { scans.Add(1); return fakeLauncherScanOutput("read-5"), nil }
+	launcherCache.Lock()
+	launcherCache.at = time.Now().Add(-launcherListTTL - time.Minute)
+	launcherCache.Unlock()
+	list("read-5", nil)
+	waitFor(t, "the background read of an unchanged list", func() bool {
+		launcherCache.Lock()
+		defer launcherCache.Unlock()
+		return scans.Load() == 6 && !launcherCache.fetching
+	})
+	missed(1)
+	list("read-5", map[string]any{"refresh": true})
+	missed(2)
+	if got, changed := scans.Load(), changes(); got != 7 || changed != 1 {
+		t.Fatalf("%d scans and %d launchers.changed, want 7 and 1: one changed background read (the only change notified), one "+
+			"refresh, one after invalidation, two after rc edits, one unchanged background read, one refresh", got, changed)
 	}
 }

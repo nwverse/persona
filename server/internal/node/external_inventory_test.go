@@ -199,15 +199,7 @@ func TestExternalInventoryScopedListDoesNotReadBadOrSlowRC(t *testing.T) {
 
 func TestExternalInventoryListKeepsOrdinaryFailureSeparate(t *testing.T) {
 	f, launcher, _, _ := externalAssistantFixture(t)
-	launcherCache.Lock()
-	oldAt, oldList := launcherCache.at, launcherCache.list
-	launcherCache.at, launcherCache.list = time.Time{}, nil
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = oldAt, oldList
-		launcherCache.Unlock()
-	})
+	shellLaunchersOf(t) // no list: the shell is read
 	writeFile(t, filepath.Join(os.Getenv("ZDOTDIR"), ".zshrc"), "exit 1\n")
 	if _, err := nodeCall(t, f.n, "launchers.list", map[string]any{}); err == nil {
 		t.Fatal("a warm external catalog hid the ordinary shell failure")
