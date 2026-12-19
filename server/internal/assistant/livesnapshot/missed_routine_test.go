@@ -91,7 +91,10 @@ func TestMissedRoutineRecordedMissCooldownAndAggregation(t *testing.T) {
 	recent := schedule.ScheduleRun{ID: "run_missed_recent", RefID: task.ID,
 		At: time.Date(2030, 1, 10, 10, 45, 0, 0, time.UTC), Due: time.Date(2030, 1, 10, 10, 0, 0, 0, time.UTC),
 		Status: schedule.RunSkipped}
-	assertMissedCount(t, task, []schedule.ScheduleRun{recent}, now, nil, 0) // next new occurrence is in cooldown
+	recentRow := assertMissedCount(t, task, []schedule.ScheduleRun{recent}, now, nil, 1)
+	if !recentRow[0].At.Equal(recent.Due) {
+		t.Fatalf("cooldown replaced the recorded miss with a newer occurrence: %+v", recentRow[0])
+	}
 
 	older := recent
 	older.At = time.Date(2030, 1, 10, 5, 0, 0, 0, time.UTC)

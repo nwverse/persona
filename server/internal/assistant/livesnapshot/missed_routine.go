@@ -145,7 +145,16 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 			continue
 		}
 		if e != nil && !e.lastMissed.IsZero() && now.Sub(e.lastMissed) < missedRoutineCooldown && due.After(e.lastMissed) {
-			continue // anti-noise cooldown after the recorded outage miss
+			// Keep the already-recorded outage as one stable row instead of replacing it with every newer occurrence.
+			if !genericMissedSkip(e.latest) || radarview.Acknowledged(task.RadarMissedAck, e.latestAt) {
+				continue
+			}
+			at := e.latest.Due
+			if at.IsZero() {
+				at = e.latestAt
+			}
+			out = append(out, missedFailure(task, e.latest, at, max(1, e.missedCount)))
+			continue
 		}
 		out = append(out, missedFailure(task, schedule.ScheduleRun{}, due, 1))
 	}
