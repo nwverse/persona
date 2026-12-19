@@ -15,17 +15,18 @@ const (
 	kindBool              // true or false
 	kindRoute             // a route template as a mux has it ("GET /api/v1/x/{id}") or a word naming a route; no id
 	kindToken             // a short ASCII word naming no machine: a version, an environment's name
-	kindID                // the random id of one run of a program (hex)
+	kindID                // the random id of one run of a program, or a keyed hash that names nothing (hex)
 	kindPage              // a page type the web app names from its route ("session.chat", "settings/labs"); no id
 	kindOp                // an operation's name from the web app's own table ("chat.send", "sidebar.expand", "nav")
 	kindChunk             // the name of one of the web app's own script files, without its hash ("App"), or "other"
 	kindFunc              // a function's name as a browser reports it of the web app's own (minified) script
 	kindSource            // a file of the web app's source ("web/src/…", "node_modules/<package>"), or "unknown"
+	kindHash              // the 8-character hash in one of the web app's own script file names ("6EAXKiiT")
 )
 
 var kindNames = map[int]string{kindEnum: "enum", kindInt: "int", kindFloat: "float", kindBool: "bool",
 	kindRoute: "route", kindToken: "token", kindID: "id", kindPage: "page", kindOp: "op", kindChunk: "chunk",
-	kindFunc: "func", kindSource: "source"}
+	kindFunc: "func", kindSource: "source", kindHash: "hash"}
 
 // key is one attribute key telemetry may send, and the kind of value it takes.
 type key struct {
@@ -108,6 +109,7 @@ var (
 
 	webAttrs = listedWeb(map[string]webAttr{
 		"page":          {on: []string{"op", "long_frame"}, kind: kindPage},
+		"build":         {on: []string{"page", "op", "http", "long_frame"}, kind: kindHash}, // the page's own build (its entry script's hash)
 		"op":            {on: []string{"long_frame"}, kind: kindOp},
 		"input":         {on: []string{"op"}, kind: kindEnum, values: []string{"hub", "key", "pointer", "route", "wheel"}},
 		"from":          {on: []string{"op"}, kind: kindPage},
@@ -125,6 +127,9 @@ var (
 		"frame_p95":     {on: []string{"op"}, kind: kindInt, most: webMs},
 		"frame_max":     {on: []string{"op"}, kind: kindInt, most: webMs},
 		"dropped":       {on: []string{"op"}, kind: kindInt, most: 600},
+		"keys":          {on: []string{"op"}, kind: kindInt, most: 1000},  // composer.input: keys in a stretch of typing
+		"key_p50":       {on: []string{"op"}, kind: kindInt, most: webMs}, // and the median and longest time from a key to
+		"key_max":       {on: []string{"op"}, kind: kindInt, most: webMs}, // the next frame painted
 		"long_frames":   {on: []string{"page"}, kind: kindInt, most: webCount},
 		"ops":           {on: []string{"page"}, kind: kindInt, most: webCount},
 		"blocking":      {on: []string{"page", "long_frame"}, kind: kindInt, most: webMs},
@@ -192,6 +197,10 @@ var (
 		"profile_selected", "files_selected", "auth_checked", "preflight_done", "lifecycle_locked", "preparation_joined",
 		"start_attempt_failed", phaseInputWritten)
 )
+
+// A node's spans its manager pulls (nodespans.go) carry which of the user's computers they came from as a keyed hash
+// of its machine id (NodeMachine): one computer's spans can be told from another's, and none is named.
+var keyNodeMachine = listed(key{name: "persona.node.machine", kind: kindID})
 
 // listedPhases lists prefix+phase, an integer, for each phase: its key's name by phase.
 func listedPhases(prefix string, phases ...string) map[string]string {

@@ -1,4 +1,4 @@
-package agentlookup_test
+package inboxpolicy_test
 
 import (
 	"testing"
