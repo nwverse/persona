@@ -37,14 +37,6 @@ var (
 	orgString   = organization.String
 )
 
-func orgValue[T any](v T, source string, at *time.Time) orgField[T] {
-	return organization.FieldValue(v, source, at)
-}
-
-func orgNoValue[T any](status, reason, source string) orgField[T] {
-	return organization.NoFieldValue[T](status, reason, source)
-}
-
 // Compatibility wrappers for the package-private helpers used by snapshot tests.
 func orgMainNodeID(cfg Settings) string {
 	if cfg.Main == "" {

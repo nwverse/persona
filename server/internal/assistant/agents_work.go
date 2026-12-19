@@ -878,6 +878,12 @@ func (s *Service) publishSoon() {
 
 // ---- what the hub shows ----
 
+// workReport is the snapshot's work: the stored states (with the switches' On), nil while they could not be read.
+func (s *Service) workReport(ctx context.Context) *WorkReport {
+	s.loadWorkReport(ctx)
+	return s.loadedWorkReport(ctx)
+}
+
 // loadWorkReport loads what workReport reads, before publishSnapshot's lock: a load can end cards, which publishes.
 func (s *Service) loadWorkReport(ctx context.Context) {
 	if sw := s.triageSwitches(ctx); sw.Enabled && sw.ToolLoop {
@@ -888,9 +894,8 @@ func (s *Service) loadWorkReport(ctx context.Context) {
 	s.loadWork(ctx)
 }
 
-// workReport is the snapshot's work: the stored states (with the switches' On), nil while they are not loaded
-// (loadWorkReport; it never loads them itself).
-func (s *Service) workReport(ctx context.Context) *WorkReport {
+// loadedWorkReport is workReport without loading: nil while the work is not loaded (the snapshot's, under its lock).
+func (s *Service) loadedWorkReport(ctx context.Context) *WorkReport {
 	sw := s.triageSwitches(ctx)
 	r := &WorkReport{On: sw.Enabled, Sessions: []SessionWork{}}
 	s.work.mu.Lock()

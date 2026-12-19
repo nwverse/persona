@@ -88,10 +88,8 @@ func TestFirstTodoLoadInsideSnapshotPublishes(t *testing.T) {
 		t.Fatalf("snapshot while the to-dos cannot be read: partial %v, to-dos %+v", snap.Partial, snap.Todos)
 	}
 	restarted.setStore(func() Store { return database })
-	if snap := publish("readable"); snap.Partial || snap.Todos == nil || len(snap.Todos.Origins) == 0 {
-		t.Fatalf("first snapshot with the to-dos: partial %v, to-dos %+v", snap.Partial, snap.Todos)
-	}
-	if v := todoNow(restarted, task.ID).Supervision; v.State != "" || v.Waits == nil {
-		t.Fatalf("owner wait after the first load: %+v", v)
+	snap, v := publish("readable"), todoNow(restarted, task.ID).Supervision
+	if snap.Partial || snap.Todos == nil || len(snap.Todos.Origins) == 0 || v.State != "" || v.Waits == nil {
+		t.Fatalf("first snapshot with the to-dos: partial %v, to-dos %+v; owner wait %+v", snap.Partial, snap.Todos, v)
 	}
 }

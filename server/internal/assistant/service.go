@@ -1642,8 +1642,8 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	if cfg.Main != "" { // Keep the machine supplied by earlier runtime fields when they created the row.
 		view(cfg.Main, cfg.mainRouteMachine()).Title = mainTitle // never its first message, a model's name or a rename (#1313)
 	}
-	s.kernel.Snapshot(ctx, &snap) // the modules' parts (the Inbox's), before snap.Work: fleetKeepSnapshot reads both
-	snap.Work = s.workReport(ctx) // before the cards: they are read back with it
+	s.kernel.Snapshot(ctx, &snap)       // the modules' parts (the Inbox's), before snap.Work: fleetKeepSnapshot reads both
+	snap.Work = s.loadedWorkReport(ctx) // before the cards: they are read back with it
 	snap.Partial = snap.Partial || snap.Work == nil
 	snap.Sessions = make([]SessionView, 0, len(views))
 	for _, v := range views {
