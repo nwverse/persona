@@ -3,9 +3,11 @@
 // panel loads it only once the trial is on, apart
 // from its own chunk, so that chunk does not list ui/Tabs, the menu or the marks among the files it needs: a list the
 // first screen carries for every lazy page.
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, type ReactNode } from "react";
 import { t } from "../i18n";
 import { useStore } from "../lib/store";
+import { usePublicUIPlacements } from "../lib/ui-placements-client";
+import { PHONE, useMedia } from "../lib/viewport";
 import type { WorkspaceTab } from "../lib/workspace";
 import { cx, IconButton, Menu, useMenu, type MenuItem } from "../ui/atoms";
 import { Icon, type IconName } from "../ui/icons";
@@ -16,18 +18,30 @@ import { Tabs, type TabItem } from "../ui/Tabs";
 import { useSidewaysRow } from "../ui/use-sideways-row";
 // types only from WorkspaceTabs: a value imported from it would make that module a chunk shared by two lazy parts
 import type { ChatAgent } from "./WorkspaceTabs";
+// read only here, for the same reason: the New tab's placement (#35847)
+import { projectWorkspaceNewTab, WORKSPACE_NEW_TAB } from "./workspace-new-tab-placements";
 
 export function WorkspaceTabRow({ items, value, onChange, onClose, onAdd, end, narrow }: {
   items: TabItem<WorkspaceTab>[];
   value: WorkspaceTab;
   onChange: (id: WorkspaceTab) => void;
-  onClose: () => void;
+  /** The temporary tab's ×; `blank`: a New tab may take its place (lib/workspace.ts closeTempTab). */
+  onClose: (blank: boolean) => void;
   /** + : a New tab (#35847), right after the last tab, outside the scrolling tabs so it is always in view. */
   onAdd: () => void;
   end: ReactNode;
   narrow?: boolean;
 }) {
-  const add = <IconButton icon="plus" label={t("sidepanel.new_tab_open")} onClick={onAdd} testId="workspace-new-tab" />;
+  // the New tab is an optional placement (core/shell.side-workspace-new-tab): without it, no + and no New tab
+  const placements = usePublicUIPlacements();
+  const phone = useMedia(PHONE);
+  const placed = useMemo(() => projectWorkspaceNewTab(placements, phone ? "compact" : "regular"), [placements, phone]);
+  const add = placed.newTab && (
+    <span data-ui-placement={WORKSPACE_NEW_TAB} className="inline-flex shrink-0 items-center">
+      {/* projected core/shell.side-workspace-new-tab trigger */}
+      <IconButton icon="plus" label={t("sidepanel.new_tab_open")} onClick={onAdd} testId="workspace-new-tab" />
+    </span>
+  );
   if (narrow) return <WorkspaceSegments items={items} value={value} onChange={onChange} add={add} end={end} />;
   return (
     <Tabs
@@ -35,7 +49,7 @@ export function WorkspaceTabRow({ items, value, onChange, onClose, onAdd, end, n
       value={value}
       onChange={onChange}
       label={t("sidepanel.workspace")}
-      onClose={onClose}
+      onClose={() => onClose(placed.newTab)}
       closeLabel={t("side-question.close_tab")}
       after={add}
       end={end}
@@ -99,13 +113,23 @@ function WorkspaceSegments({ items, value, onChange, add, end }: {
 
 /** The New tab (#35847): the pages the conversation can open, as cards, to choose one (lib/workspace.ts pickPage). It
  *  takes the focus when the + or a closed tab's × brought it, so the keyboard goes on from there; never from a tab chosen
- *  in the row, whose arrow keys keep moving along the tabs. */
-export function WorkspaceNewTab({ pages, onPick, note }: {
-  pages: readonly { id: string; label: string; icon: IconName }[];
+ *  in the row, whose arrow keys keep moving along the tabs. With its placement hidden it shows nothing and goes. */
+export function WorkspaceNewTab({ pages, onPick, onGone, note }: {
+  /** `detail`: a second line, the Agent a Persona chat's page is of. */
+  pages: readonly { id: string; label: string; icon: IconName; detail?: string }[];
   onPick: (id: string) => void;
+  onGone: () => void;
   /** Why some pages are not there yet. */
   note?: string;
 }) {
+  const placements = usePublicUIPlacements();
+  const phone = useMedia(PHONE);
+  const placed = useMemo(() => projectWorkspaceNewTab(placements, phone ? "compact" : "regular"), [placements, phone]);
+  const gone = useRef(onGone);
+  gone.current = onGone;
+  useEffect(() => {
+    if (!placed.newTab) gone.current();
+  }, [placed.newTab]);
   const heading = useId();
   const grid = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -118,16 +142,20 @@ export function WorkspaceNewTab({ pages, onPick, note }: {
       <div className="m-auto flex w-full max-w-xl flex-col gap-3">
         <h2 id={heading} className="text-submeta font-medium text-ink-3">{t("sidepanel.new_tab_heading")}</h2>
         <div ref={grid} className="grid grid-cols-2 gap-2 @lg:grid-cols-4">
-          {pages.map((p) => (
+          {pages.map((p) => placed.newTab && (
             <button
               key={p.id}
               type="button"
+              data-ui-placement={WORKSPACE_NEW_TAB}
               data-workspace-page={p.id}
               onClick={() => onPick(p.id)}
-              className="flex min-w-0 flex-col items-start gap-2 rounded-card border border-line bg-inset p-3 text-left text-meta font-medium text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+              className="flex min-w-0 flex-col items-start gap-2 rounded-card border border-line bg-inset p-3 text-left text-meta text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             >
               <Icon name={p.icon} size={16} className="shrink-0 text-ink-2" />
-              <span className="max-w-full truncate">{p.label}</span>
+              <span className="flex max-w-full min-w-0 flex-col">
+                <span className="truncate font-medium">{p.label}</span>
+                {p.detail && <span className="truncate text-submeta text-ink-3">{p.detail}</span>}
+              </span>
             </button>
           ))}
         </div>

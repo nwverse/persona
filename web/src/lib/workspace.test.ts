@@ -101,7 +101,7 @@ describe("workspace", () => {
   it("closes the temporary tab with the panel, and goes back to the last fixed tab when it is closed", () => {
     openPanel(files);
     openPanel(link, { push: false });
-    closeTempTab(page, own);
+    closeTempTab(page, own, true);
     expect(getPanel()).toEqual(files);
     expect(workspaceOf(page)).toMatchObject({ active: "files", temp: undefined });
     openPanel(link, { push: false });
@@ -111,12 +111,16 @@ describe("workspace", () => {
 
   it("leaves a New tab when the temporary tab was all there was, and closes the panel when that closes (#35847)", () => {
     openPanel(link);
-    closeTempTab(page, () => undefined);
+    closeTempTab(page, () => undefined, true);
     expect(getPanel()).toEqual(blank);
     expect(workspaceOf(page)).toMatchObject({ active: "temp", temp: blank });
-    closeTempTab(page, () => undefined);
+    closeTempTab(page, () => undefined, true);
     expect(getPanel()).toBeNull();
     expect(workspaceOf(page)).toMatchObject({ active: undefined, temp: undefined });
+    // with the New tab's placement hidden, the panel closes at once, as before
+    openPanel(link);
+    closeTempTab(page, () => undefined, false);
+    expect(getPanel()).toBeNull();
   });
 
   it("puts a New tab in the temporary tab's place, the other tabs kept as they were (#35847)", () => {
@@ -157,7 +161,7 @@ describe("workspace", () => {
     expect(getPanel()).toEqual(review);
     expect(workspaceOf(page)).toMatchObject({ active: "temp", temp: review });
     // the temporary tab's × goes back to the last fixed tab, as before
-    closeTempTab(page, own);
+    closeTempTab(page, own, true);
     expect(getPanel()).toEqual(terminal);
   });
 

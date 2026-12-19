@@ -364,8 +364,9 @@ export function chooseSubject(page: WorkspacePage, subject: WorkspaceSubject, ow
 }
 
 /** Closes the temporary tab: the last fixed tab comes back (`fallback` gives a fixed tab's own panel), else a New tab
- *  (the workspace open with nothing in it), else, when that was the New tab, the panel closes. */
-export function closeTempTab(page: WorkspacePage, fallback: (tab: Exclude<WorkspaceTab, "temp">) => Panel | undefined) {
+ *  (the workspace open with nothing in it) where `blank` allows one (its placement shows), else, and when that was the
+ *  New tab, the panel closes. */
+export function closeTempTab(page: WorkspacePage, fallback: (tab: Exclude<WorkspaceTab, "temp">) => Panel | undefined, blank: boolean) {
   const m = memoryOf(page);
   const was = m.stacks.temp?.at(-1);
   delete m.stacks.temp;
@@ -380,7 +381,7 @@ export function closeTempTab(page: WorkspacePage, fallback: (tab: Exclude<Worksp
   if (back && stack) {
     remember(m, back, stack);
     apply(stack);
-  } else if (was && was.kind !== "new-tab") {
+  } else if (blank && was && was.kind !== "new-tab") {
     showNewTab(m, page);
   } else {
     m.active = undefined;

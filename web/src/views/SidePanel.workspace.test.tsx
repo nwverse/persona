@@ -12,6 +12,25 @@ vi.mock("../lib/session-view", async (importOriginal) => ({
   terminalWaits: () => waits.on,
 }));
 
+// the New tab's placement (#35847, core/shell.side-workspace-new-tab) as the owner's layout has it
+const layout = vi.hoisted(() => ({ newTab: "pinned" as "pinned" | "hidden" | undefined }));
+vi.mock("../lib/ui-placements-client", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../lib/ui-placements-client")>();
+  const wire = await import("../lib/ui-placements-wire");
+  return {
+    ...real,
+    usePublicUIPlacements: (): import("../lib/ui-placements-client").PublicPlacements => ({
+      layout: { owner: { kind: "hub_public", hub_scope: "test", manager_id: wire.uIPlacementManagerID("owner") },
+        revision: wire.uIPlacementRevision("one"), baseline: [], overrides: [] },
+      recommendation: { digest: "test", baseline: [] },
+      effective: (["web:regular", "web:compact"] as const).map((scope) => ({
+        scope: wire.uIPlacementScope(scope), region_id: wire.uIPlacementRegionID("core/shell.side-workspace"),
+        entries: layout.newTab ? [{ id: wire.uIPlacementID("core/shell.side-workspace-new-tab"), visibility: layout.newTab, binding: { hosts: ["web"] } }] : [],
+      })),
+    }),
+  };
+});
+
 vi.mock("../core/module-host", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../core/module-host")>()),
   standaloneOn: () => true,
@@ -58,6 +77,7 @@ beforeEach(() => {
 
 afterEach(() => {
   waits.on = false;
+  layout.newTab = "pinned";
   act(() => root.unmount());
   host.remove();
   act(() => closePanel());
@@ -131,9 +151,11 @@ it("opens a New tab from + after the tabs, listing what the Agent chat can open,
   try {
     act(() => openPanel(files));
     await render();
-    // named, right after the tabs and outside them
+    // named, right after the tabs and outside them, on its placement
     expect(addButton().getAttribute("aria-label")).toBe(t("sidepanel.new_tab_open"));
-    expect(addButton().previousElementSibling?.getAttribute("role")).toBe("tablist");
+    const placed = addButton().closest("[data-ui-placement]")!;
+    expect(placed.getAttribute("data-ui-placement")).toBe("core/shell.side-workspace-new-tab");
+    expect(placed.previousElementSibling?.getAttribute("role")).toBe("tablist");
     await act(async () => addButton().click());
     expect(getPanel()).toEqual({ kind: "new-tab", mid: "m1", sid: "s1" });
     expect(tab("temp").textContent).toBe(t("sidepanel.new_tab"));
@@ -187,6 +209,43 @@ it("closes a New tab when the trial is switched off (#35847)", async () => {
   expect(getPanel()).toBeNull();
 });
 
+it("has no +, no New tab and closes as before while the New tab's placement is hidden (#35847)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  layout.newTab = "hidden";
+  act(() => openPanel({ kind: "link", url: "https://example.com/notes" }));
+  await render();
+  expect(host.querySelector('[data-testid="workspace-new-tab"]')).toBeNull();
+  act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("side-question.close_tab")}"]`)!.click());
+  expect(getPanel()).toBeNull();
+  // a New tab brought back while hidden (⌘B) shows no page and goes
+  await act(async () => openPanel({ kind: "new-tab", mid: "m1", sid: "s1" }));
+  expect(cards()).toHaveLength(0);
+  expect(getPanel()).toBeNull();
+});
+
+it("names the followed Agent on a Persona chat's pages (#35847)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  const todo = { id: "t1", title: "Kyoto plan", origin: "main", manager: "home", created_at: "2026-12-12T10:00:00Z", updated_at: "2026-12-12T10:00:00Z", agents: [{ machine_id: "m2", session_id: "a1", title: "a1" }] };
+  try {
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "main", manager: "home", conversations: [] },
+      todos: [todo],
+      sessions: { m2: [{ machine_id: "m2", session_id: "a1", title: "a1", cwd: "/trip/a1", status: "working" } as Session] },
+      machines: [{ id: "m2", name: "Studio", online: true }],
+    });
+    act(() => openPanel({ kind: "task", todo: "t1", manager: "home", agent: { mid: "m2", sid: "a1" } }));
+    await render();
+    await act(async () => addButton().click());
+    expect(cards().map((b) => b.dataset.workspacePage)).toEqual(["tasks", "chat", "files", "terminal"]);
+    expect(card("tasks").textContent).toBe(t("sidepanel.tab_tasks"));
+    expect(card("chat").textContent).toBe(`${t("chat-chatview.chat")}Kyoto plan`);
+    expect(card("files").textContent).toBe(`${t("sidepanel.files")}Kyoto plan`);
+  } finally {
+    Object.assign(getState(), { assistant: null, todos: [] });
+  }
+});
+
 it("puts + between the segments and × where the panel covers the page (#35847)", async () => {
   localStorage.setItem(WORKSPACE_LAB_KEY, "1");
   act(() => openPanel(files));
@@ -194,7 +253,7 @@ it("puts + between the segments and × where the panel covers the page (#35847)"
   const row = host.querySelector("[data-workspace-segments]")!;
   const kids = [...row.children];
   const group = kids.findIndex((el) => el.matches('[role="radiogroup"]') || el.querySelector('[role="radiogroup"]'));
-  expect(kids.indexOf(addButton())).toBe(group + 1);
+  expect(kids.indexOf(addButton().closest("[data-ui-placement]")!)).toBe(group + 1);
   expect(kids[group + 2]!.getAttribute("aria-label")).toBe(t("sidepanel.close"));
   await act(async () => addButton().click());
   const seg = host.querySelector<HTMLButtonElement>('[data-workspace-segment="temp"]')!;

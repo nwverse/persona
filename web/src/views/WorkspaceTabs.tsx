@@ -125,6 +125,7 @@ interface NewTabChoice {
   panel: Panel;
   label: string;
   icon: IconName;
+  detail?: string;
 }
 
 const sameAgent = (a: { mid?: string; sid?: string }, b?: { mid?: string; sid?: string }) => Boolean(b && a.mid && a.mid === b.mid && a.sid === b.sid);
@@ -282,11 +283,14 @@ export function useWorkspaceRow(panel: Panel | null, narrow: boolean, sidebarExp
   }));
   if (ws?.temp) items.push({ id: "temp", label: tempLabel(ws.temp), icon: TEMP_ICON[ws.temp.kind] ?? "file", testId: "workspace-tab-temp" });
   const value: WorkspaceTab = ws?.active ?? (page && panel ? homeTab(page, panel) : "temp");
+  const followed = subject && (agents.find((a) => sameAgent(a, subject)) ?? agents.find((a) => a.todo.id === subject.todo));
   // the New tab's pages (#35847): what the conversation can open now, each tab's own page in the row's order (one there
-  // while it is hidden too, as a Persona chat's terminal is until it waits), then an Agent chat's review and preview
+  // while it is hidden too, as a Persona chat's terminal is until it waits), then an Agent chat's review and preview. A
+  // Persona chat's pages but Tasks are the followed Agent's, which they name
   const pages: NewTabChoice[] = (persona ? PERSONA_TABS : AGENT_TABS).flatMap((id) => {
     const p = own[id];
-    return p ? [{ id, tab: id, panel: p, label: words[id][0], icon: words[id][1] }] : [];
+    const detail = persona && id !== "tasks" ? followed?.label : undefined;
+    return p ? [{ id, tab: id, panel: p, label: words[id][0], icon: words[id][1], ...(detail ? { detail } : {}) }] : [];
   });
   if (!persona && session?.cwd) {
     const at = { mid: session.machine_id, sid: session.session_id, cwd: session.cwd };
@@ -319,7 +323,7 @@ export function useWorkspaceRow(panel: Panel | null, narrow: boolean, sidebarExp
   if (!live || !page) return undefined;
   const row = (end: ReactNode) => (
     <Suspense fallback={null}>
-      <WorkspaceTabRow items={items} value={value} onChange={choose} onClose={() => closeTempTab(page, (id) => own[id])} onAdd={() => openNewTab(page)} end={end} narrow={narrow} />
+      <WorkspaceTabRow items={items} value={value} onChange={choose} onClose={(blank) => closeTempTab(page, (id) => own[id], blank)} onAdd={() => openNewTab(page)} end={end} narrow={narrow} />
     </Suspense>
   );
   const open = (id: string) => {
@@ -329,7 +333,7 @@ export function useWorkspaceRow(panel: Panel | null, narrow: boolean, sidebarExp
   // a Persona chat that has handed no task to an Agent yet has only its Tasks: say where the rest comes from
   const newTab = (
     <Suspense fallback={null}>
-      <NewTabPage pages={pages} onPick={open} note={persona && !own.chat ? t("sidepanel.new_tab_no_agent") : undefined} />
+      <NewTabPage pages={pages} onPick={open} onGone={() => closeTempTab(page, (id) => own[id], false)} note={persona && !own.chat ? t("sidepanel.new_tab_no_agent") : undefined} />
     </Suspense>
   );
   const pick = (a: ChatAgent) => {
@@ -340,7 +344,6 @@ export function useWorkspaceRow(panel: Panel | null, narrow: boolean, sidebarExp
     ((p.kind === "agent" || p.kind === "terminal" || p.kind === "files" || p.kind === "git") && sameAgent(p, subject)) ||
     (p.kind === "screen" && p.mid === screenMid)
   ));
-  const followed = subject && (agents.find((a) => sameAgent(a, subject)) ?? agents.find((a) => a.todo.id === subject.todo));
   const pickerFor = persona && subject && agents.length
     ? (p: Panel) => (belongs(p) ? <Suspense fallback={null}><SubjectPicker agents={agents} shown={followed} onPick={pick} /></Suspense> : undefined)
     : undefined;
