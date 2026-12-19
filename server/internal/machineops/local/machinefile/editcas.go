@@ -6,13 +6,16 @@ package machinefile
 // touched) the opened SHA-256. Force always proceeds.
 
 // EditCASInput is the observed version state used by the decision.
-type EditCASInput struct {
+type editCASInput struct {
 	Force           bool
 	OpenedRevision  string
 	CurrentRevision string
 	OpenedSHA       string
 	CurrentSHA      string
 }
+
+// EditCASInput is the construction alias for editCASInput.
+type EditCASInput = editCASInput
 
 // EditCASAllowed reports whether the replacement is safe. The decision is a
 // pure function so the editor's optimistic-concurrency contract is testable

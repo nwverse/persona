@@ -73,3 +73,10 @@ func (n *Node) copyFiles(ctx context.Context, paths []string, cwd, dir, conflict
 	}
 	return map[string]any{"copied": copied}, nil
 }
+
+func (n *Node) zipEngine() *filelocal.ZipEngine {
+	if n.zipEng == nil {
+		n.zipEng = filelocal.NewZipEngine(copyHost{n: n})
+	}
+	return n.zipEng
+}
