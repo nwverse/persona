@@ -462,15 +462,18 @@ func TestServeSockAgyAndCodexOnePasswordAndSecretStore(t *testing.T) {
 	origEnv := paneEnvOfPID
 	t.Cleanup(func() { paneEnvOfPID = origEnv })
 	pid := os.Getpid()
+	paneEnv := func(env map[string]string) { // this process gets env, every other process none
+		paneEnvOfPID = func(p int) map[string]string {
+			if p == pid {
+				return env
+			}
+			return nil
+		}
+	}
 
 	// 1. Before binding h.pid to ppid, this process is an unauthenticated external caller:
 	//    even with forged env & session_id, both CLI and MCP must be rejected with zero hub calls.
-	paneEnvOfPID = func(p int) map[string]string {
-		if p == pid {
-			return map[string]string{agyConversationEnv: rawA, "PERSONA_SESSION_ID": sessA}
-		}
-		return nil
-	}
+	paneEnv(map[string]string{agyConversationEnv: rawA, "PERSONA_SESSION_ID": sessA})
 	for _, req := range []map[string]any{
 		{"kind": "cli.call", "name": "onepassword_vaults", "args": map[string]any{}},
 		{"kind": "cli.call", "name": "secret_store", "args": map[string]any{}},
@@ -493,12 +496,7 @@ func TestServeSockAgyAndCodexOnePasswordAndSecretStore(t *testing.T) {
 	setRuntimeConnPID(t, n, agyRuntimeID, ppid)
 
 	// 2a. agy CLI (`personad tool`) with ANTIGRAVITY_CONVERSATION_ID succeeds with assistant=false.
-	paneEnvOfPID = func(p int) map[string]string {
-		if p == pid {
-			return map[string]string{agyConversationEnv: rawA}
-		}
-		return nil
-	}
+	paneEnv(map[string]string{agyConversationEnv: rawA})
 	for _, tool := range []string{"onepassword_vaults", "onepassword_search", "onepassword_item", "secret_store", "todo_decisions"} {
 		res := serveOneSockCall(t, n, map[string]any{"kind": "cli.call", "name": tool, "args": map[string]any{}})
 		if res.IsError {
@@ -508,12 +506,7 @@ func TestServeSockAgyAndCodexOnePasswordAndSecretStore(t *testing.T) {
 
 	// 2b. agy MCP (`mcp-proxy.mjs` -> `personad mcp`) with PERSONA_SESSION_ID succeeds with assistant=false,
 	//     even if the request falsely sets assistant=true.
-	paneEnvOfPID = func(p int) map[string]string {
-		if p == pid {
-			return map[string]string{"PERSONA_SESSION_ID": sessA}
-		}
-		return nil
-	}
+	paneEnv(map[string]string{"PERSONA_SESSION_ID": sessA})
 	for _, tool := range []string{"onepassword_vaults", "onepassword_search", "onepassword_item", "secret_store"} {
 		res := serveOneSockCall(t, n, map[string]any{
 			"kind": "mcp.call", "name": tool, "session_id": sessA, "assistant": true, "args": map[string]any{},
@@ -524,12 +517,7 @@ func TestServeSockAgyAndCodexOnePasswordAndSecretStore(t *testing.T) {
 	}
 
 	// 2c. Non-assistant agy process trying to claim sessAsst is rejected.
-	paneEnvOfPID = func(p int) map[string]string {
-		if p == pid {
-			return map[string]string{"PERSONA_SESSION_ID": sessAsst}
-		}
-		return nil
-	}
+	paneEnv(map[string]string{"PERSONA_SESSION_ID": sessAsst})
 	if res := serveOneSockCall(t, n, map[string]any{
 		"kind": "mcp.call", "name": "onepassword_vaults", "session_id": sessAsst, "assistant": true, "args": map[string]any{},
 	}); !res.IsError {
@@ -537,7 +525,7 @@ func TestServeSockAgyAndCodexOnePasswordAndSecretStore(t *testing.T) {
 	}
 
 	// 3. Once sessA closes, its historical ownership never yields a secret_store caller (ownsLive, not owns).
-	paneEnvOfPID = func(p int) map[string]string { return map[string]string{"PERSONA_SESSION_ID": sessA} }
+	paneEnv(map[string]string{"PERSONA_SESSION_ID": sessA})
 	if err := agyRt.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": sessA, "status": "offline"}}}); err != nil {
 		t.Fatal(err)
 	}
