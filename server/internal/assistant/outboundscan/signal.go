@@ -22,7 +22,7 @@ var (
 		`gh[pousr]_[A-Za-z0-9]{20,}`,
 		`github_pat_[A-Za-z0-9_]{20,}`,
 		`A(?:KIA|SIA)[0-9A-Z]{16}`,
-		`AIza[0-9A-Za-z_-]{35}`,
+		`AIza[0-9A-Za-z_-]{35,}`,
 		`xox[baprs]-[A-Za-z0-9-]{10,}`,
 		`xapp-\d-[A-Za-z0-9-]{10,}`,
 		`glpat-[A-Za-z0-9_-]{20,}`,
@@ -38,8 +38,8 @@ var (
 		`auth[_ -]?token`, `bearer[_ -]?token`,
 		`client[_ -]?secret`, `app[_ -]?secret`, `webhook[_ -]?secret`, `signing[_ -]?secret`,
 		`db[_ -]?password`, `database[_ -]?password`,
-	}, "|") + `)["'\x60]?\s*[:=]\s*["'\x60]?([^\s"',;\)\}\]]{6,})`)
-	authHeaderCredentialPattern = lazyre.New(`(?i)(?:["'\x60]|\b)authorization["'\x60]?\s*[:=]\s*["'\x60]?(?:bearer|basic)\s+([^\s"',;\)\}\]]{8,})`)
+	}, "|") + `)["'\x60]?\s*[:=]\s*["'\x60]?([^\s"',;\)\]]{6,})`)
+	authHeaderCredentialPattern = lazyre.New(`(?i)(?:["'\x60]|\b)authorization["'\x60]?\s*[:=]\s*["'\x60]?(?:bearer|basic)\s+([^\s"',;\)\]]{8,})`)
 	envVarRefPattern            = lazyre.New(`^\$[A-Z_][A-Z0-9_]*$`)
 )
 
@@ -67,6 +67,10 @@ func isPlaceholderSecret(raw string) bool {
 		strings.HasPrefix(v, "{{") && strings.HasSuffix(v, "}}") ||
 		strings.HasPrefix(v, "%") && strings.HasSuffix(v, "%") ||
 		envVarRefPattern.MatchString(v) {
+		return true
+	}
+	v = strings.TrimRight(v, "}")
+	if len(v) < 6 {
 		return true
 	}
 	if strings.Contains(v, "***") || strings.Contains(v, "...") || strings.Contains(v, "•••") {
