@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -80,18 +81,32 @@ func (h secretsHost) MachineByName(ctx context.Context, id string) (Device, bool
 func (h secretsHost) MachineIDs(ctx context.Context) string { return h.s.machineIDs(ctx) }
 
 func (h secretsHost) MachineName(id string) string { return h.s.machineName(id) }
+// VerifySession reads the deletion ledger itself, since decorateInventory keeps a non-assistant row while that ledger
+// is unreadable, and refuses a deleted or archived row: an unreadable index or ledger is an error, never a pass.
 func (h secretsHost) VerifySession(ctx context.Context, machine, sid string, assumePresent bool) (proto.Session, bool, bool, error) {
-	if row, ok := h.s.nodeSession(machine, sid); ok {
-		return h.s.listedRowLedger(ctx, machine, row, h.s.archiveMark())
+	mark := h.s.archiveMark()
+	row, ok, err := h.s.readNodeSession(machine, sid)
+	if err != nil {
+		return proto.Session{}, false, false, err
 	}
-	if assumePresent {
-		return h.s.listedRowLedger(ctx, machine, proto.Session{MachineID: machine, SessionID: sid}, h.s.archiveMark())
+	if !ok && !assumePresent {
+		if p := h.s.probeLiveSession(ctx, machine, sid, false); !p.listed {
+			return proto.Session{}, false, p.absent, nil
+		}
 	}
-	presence := h.s.probeUnlistedSession(ctx, machine, sid, false)
-	if presence.listed {
-		return h.s.listedRowLedger(ctx, machine, proto.Session{MachineID: machine, SessionID: sid}, h.s.archiveMark())
+	if !ok {
+		row = proto.Session{MachineID: machine, SessionID: sid}
 	}
-	return proto.Session{}, false, presence.absent, nil
+	for _, id := range slices.Compact([]string{sid, row.SessionID}) {
+		if _, deleted, err := h.s.deletedConversation(ctx, machine, id); err != nil || deleted {
+			return proto.Session{}, false, deleted, err
+		}
+	}
+	row, ok, err = h.s.listedRowLedger(ctx, machine, row, mark)
+	if err != nil || !ok || row.Archived || row.IsDeleted() {
+		return proto.Session{}, false, err == nil, err
+	}
+	return row, true, false, nil
 }
 func (h secretsHost) AssistantCaller(ctx context.Context, machine, session string) bool {
 	return h.s.assistantCaller(ctx, machine, session)

@@ -191,6 +191,7 @@ type storageFake struct {
 	models.LauncherSecrets
 	mu     sync.Mutex
 	phases []string
+	err    error // the provider's failure, from the first phase
 }
 
 func (f *storageFake) SecretProviderOf(string) (extension.SecretProvider, bool) {
@@ -201,6 +202,9 @@ func (f *storageFake) StoreSecret(_ context.Context, _ extension.SecretProvider,
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.phases = append(f.phases, in.Phase)
+	if f.err != nil {
+		return wire.SecretStoreResult{}, f.err
+	}
 	out := wire.SecretStoreResult{Target: in.Target, VaultName: "Dev"}
 	switch in.Phase {
 	case "prepare":

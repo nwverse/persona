@@ -536,6 +536,18 @@ func TestServeSockAgyAndCodexOnePasswordAndSecretStore(t *testing.T) {
 		t.Fatalf("non-assistant agy impersonated assistant session: %+v", res)
 	}
 
+	// 3. Once sessA closes, its historical ownership never yields a secret_store caller (ownsLive, not owns).
+	paneEnvOfPID = func(p int) map[string]string { return map[string]string{"PERSONA_SESSION_ID": sessA} }
+	if err := agyRt.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": sessA, "status": "offline"}}}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "sessA closed", func() bool { return !n.runtimes.ownsLive(n.runtimes.ownerOf(sessA), sessA) })
+	for _, kind := range []string{"cli.call", "mcp.call"} {
+		if res := serveOneSockCall(t, n, map[string]any{"kind": kind, "name": "secret_store", "session_id": sessA, "args": map[string]any{}}); !res.IsError {
+			t.Fatalf("closed runtime session %s secret_store succeeded: %+v", kind, res)
+		}
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
 	if len(seen) != 9 {

@@ -1374,7 +1374,7 @@ func (s *Service) resolveTaskRepo(ctx context.Context, t *PlanTask) {
 		return
 	}
 	st := t.cwdStatus
-	if st == nil || (!statusNames(*st, t.cwdStatusOf, t.repoOf) && (t.cwdStatusResolved == "" || t.cwdStatusResolved != t.repoOf)) {
+	if st == nil || (!planproposal.StatusNames(*st, t.cwdStatusOf, t.repoOf) && (t.cwdStatusResolved == "" || t.cwdStatusResolved != t.repoOf)) {
 		ctx, cancel := context.WithTimeout(ctx, repoLookup)
 		defer cancel()
 		got, err := s.taskWorktreeStatus(ctx, t.Machine, dir, repoLookup)
@@ -1387,9 +1387,6 @@ func (s *Service) resolveTaskRepo(ctx context.Context, t *PlanTask) {
 	t.Repo = repoOfStatus(*st)
 }
 
-func statusNames(st proto.WorktreeStatus, of, want string) bool {
-	return planproposal.StatusNames(st, of, want)
-}
 func repoOfStatus(st proto.WorktreeStatus) string { return planproposal.RepoOfStatus(st) }
 
 func (s *Service) trustedKinds(ctx context.Context) map[string]bool {

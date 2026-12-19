@@ -73,7 +73,6 @@ func (c *ManagerConfig) check() error {
 
 // DefaultManagerDir is where `personad manager join` puts manager id when not told: managers/<id> in this machine's
 // data directory (~/.persona/managers/<id>).
-
 func DefaultManagerDir(id string) string { return filepath.Join(identity.HomeDir(), "managers", id) }
 
 // ReadManagerConfig reads manager.json in dir.

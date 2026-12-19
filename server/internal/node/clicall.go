@@ -1163,7 +1163,7 @@ func (n *Node) runtimeAgentCaller(line []int, req sockRequest, claimed string) (
 	}
 	owned := false
 	if id != "" {
-		if h.isAgyDesktopRuntime() {
+		if h.isAgyDesktopRuntime() || req.Name == "secret_store" { // a closed or historical session never gets a secret_store caller
 			owned = n.runtimes.ownsLive(h, id)
 		} else {
 			owned = n.runtimes.owns(h, id)

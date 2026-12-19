@@ -69,9 +69,9 @@ func TestResolveCallerSessionExactAlias(t *testing.T) {
 	primary := proto.Session{MachineID: "mac", SessionID: "01234567-89ab-cdef-0123-456789abcdef"}
 	primary.SetAliases([]string{"agy-conversation-1"})
 	h := &lookupFake{sessions: []proto.Session{primary}, probeAbsent: true, ledgerOK: true}
-	_, known, uncertain := New(h, &Approvals{}).resolveCallerSession(t.Context(), "mac", "agy-conversation-1", false)
-	if !known || uncertain {
-		t.Fatalf("alias: known=%v uncertain=%v, want known", known, uncertain)
+	got, known, uncertain := New(h, &Approvals{}).resolveCallerSession(t.Context(), "mac", "agy-conversation-1", false)
+	if !known || uncertain || got.SessionID != primary.SessionID {
+		t.Fatalf("alias: %+v known=%v uncertain=%v, want the primary row known", got, known, uncertain)
 	}
 }
 
@@ -98,10 +98,15 @@ func TestResolveCallerSessionPrefixAndAmbiguousAliasesFailClosed(t *testing.T) {
 }
 
 func TestResolveCallerSessionNodeHitCoversCacheGap(t *testing.T) {
-	h := &lookupFake{probePresent: true, ledgerOK: true, sessionsErr: errors.New("logical index unavailable")}
+	h := &lookupFake{probePresent: true, ledgerOK: true}
 	got, known, uncertain := New(h, &Approvals{}).resolveCallerSession(t.Context(), "mac", "node-live", false)
 	if !known || uncertain || got.SessionID != "node-live" {
 		t.Fatalf("node hit = (%+v, known=%v, uncertain=%v)", got, known, uncertain)
+	}
+	// Without the machine's list an alias cannot be told from a primary id: unavailable, never a guess.
+	h.sessionsErr = errors.New("logical index unavailable")
+	if _, known, uncertain := New(h, &Approvals{}).resolveCallerSession(t.Context(), "mac", "node-live", false); known || !uncertain {
+		t.Fatalf("node hit without the list: known=%v uncertain=%v, want unavailable", known, uncertain)
 	}
 }
 

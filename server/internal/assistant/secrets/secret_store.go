@@ -2,10 +2,12 @@ package secrets
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -133,36 +135,30 @@ func matchSessionID(list []proto.Session, id string) (proto.Session, bool) {
 	return match, matches == 1
 }
 
-// resolveUnlistedSession resolves a caller absent from the hub's exact-id
-// cache. A node attestation covers a locally verified process whose session is
-// hidden by the display filter or has not reached the hub yet. Otherwise the
-// root's three-state probe distinguishes a live hit from authoritative absence
-// and uncertainty. Every positive path still passes the deletion ledger.
+// resolveUnlistedSession resolves a caller the assistant did not vouch for. A node attestation covers a locally
+// verified process whose session is hidden by the display filter or has not reached the hub yet. Otherwise a row the
+// machine lists under the caller's id or one of its aliases resolves to that row's primary id, so the ledgers and the
+// guest check see the conversation itself rather than an alias; only an id no list names falls to the exact cache and
+// the root's three-state live probe, which tells a live hit from authoritative absence and uncertainty. Every positive
+// path passes the deletion and archive ledgers (Host.VerifySession).
 func (c *Component) resolveUnlistedSession(ctx context.Context, machine, session string, attested bool) (proto.Session, bool, bool) {
 	probeCtx, cancel := context.WithTimeout(ctx, secretStoreSessionProbeBudget)
 	defer cancel()
-	row, found, absent, err := c.host.VerifySession(probeCtx, machine, session, attested)
-	if err != nil {
-		return proto.Session{}, false, true
-	}
-	if found || attested {
-		return row, found, false
-	}
-	list, err := c.host.Sessions(probeCtx, machine)
-	if err != nil {
-		return proto.Session{}, false, true
-	}
-	if _, ok := matchSessionID(list, session); ok {
-		row, found, _, err = c.host.VerifySession(probeCtx, machine, session, true)
+	id, assume := session, attested
+	if !attested {
+		list, err := c.host.Sessions(probeCtx, machine)
 		if err != nil {
 			return proto.Session{}, false, true
 		}
-		return row, found, false
+		if match, ok := matchSessionID(list, session); ok {
+			id, assume = match.SessionID, true
+		}
 	}
-	if !absent {
+	row, found, absent, err := c.host.VerifySession(probeCtx, machine, id, assume)
+	if err != nil || (!found && !absent && !assume) {
 		return proto.Session{}, false, true
 	}
-	return proto.Session{}, false, false
+	return row, found, false
 }
 
 // resolveCallerSession applies the assistant, node-attested and live fallbacks.
@@ -206,12 +202,15 @@ func (c *Component) Store(ctx context.Context, machine, session string, raw json
 	if !known {
 		return bad("secret storage requires a known local Agent session")
 	}
-	guest, err := c.host.IsGuestSession(ctx, machine, session)
-	if err != nil {
-		return proto.ErrorResult(proto.ToolErrorUnavailable, "could not verify the session's guest status right now; retry in a moment; nothing was written", 0)
-	}
-	if guest {
-		return bad("secret storage is unavailable in this session")
+	// Both the id the caller gave and the row's primary id: a guest's session reached under an alias is still a guest's.
+	for _, id := range slices.Compact([]string{session, cmp.Or(row.SessionID, session)}) {
+		guest, err := c.host.IsGuestSession(ctx, machine, id)
+		if err != nil {
+			return proto.ErrorResult(proto.ToolErrorUnavailable, "could not verify the session's guest status right now; retry in a moment; nothing was written", 0)
+		}
+		if guest {
+			return bad("secret storage is unavailable in this session")
+		}
 	}
 	prov, on := hs.SecretProviderOf("op://store/target/field")
 	if !on {
