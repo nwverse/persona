@@ -64,6 +64,16 @@ func WriteCode(w http.ResponseWriter, status int, code string, err error) {
 	WriteBody(w, status, CodeBody(w, status, code, err))
 }
 
+// WriteProtocolConflict writes a compatibility boundary rejection (app_too_old/hub_too_old) with
+// the stable code/error contract plus the two protocol floors a client or operator needs to act:
+// the minimum client protocol this hub accepts and the protocol this hub speaks.
+func WriteProtocolConflict(w http.ResponseWriter, code string, err error) {
+	body := CodeBody(w, http.StatusConflict, code, err)
+	body["min_client_protocol"] = proto.MinClientProtocol
+	body["hub_protocol"] = proto.Protocol
+	WriteBody(w, http.StatusConflict, body)
+}
+
 // CodeBody is the body WriteCode writes, for a caller that adds to it (a to-do's write says delivered on every
 // refusal).
 func CodeBody(w http.ResponseWriter, status int, code string, err error) map[string]any {
@@ -215,9 +225,11 @@ func Body(status int, code string, err error) map[string]any {
 		body["retryable"], body["delivered"] = false, "none"
 	case "invalid_token", "forbidden", "bad_request", "not_found", "method_not_allowed", "gone":
 		body["retryable"] = false
+	case "approval_stale", "approval_not_applied", "approval_cancelled":
+		body["retryable"], body["delivered"] = false, "none"
 	case "input_draft", "dialog_open", "prompt_changed":
 		body["retryable"], body["delivered"] = false, "none"
-	case "node_reconnecting":
+	case "node_reconnecting", proto.CodeNodeUpdating:
 		body["retryable"], body["delivered"] = true, "none"
 	case proto.CodeCodexNotLoggedIn, proto.CodeCodexInvalidConfigModel: // refused before anything was typed; fixing Codex auth or config.toml clears it
 		body["retryable"], body["delivered"] = false, "none"
@@ -317,7 +329,7 @@ func callStatus(err error) int {
 				status = http.StatusBadRequest
 			case "internal", "node_unreachable", "timeout", "delivery_unknown":
 				status = http.StatusBadGateway
-			case "node_reconnecting", proto.CodeTerminalNotReady: // the connection is reconnecting or the new tab would not take the start command; nothing ran
+			case "node_reconnecting", proto.CodeTerminalNotReady, proto.CodeNodeUpdating: // reconnecting, the new tab would not take the start command, or a read while the computer updates: nothing ran
 				status = http.StatusServiceUnavailable
 			case "deadline":
 				status = http.StatusGatewayTimeout
@@ -623,6 +635,8 @@ func callUserMessage(l i18n.Lang, status int, code string, err error, body map[s
 		base = "apierr-apierr.computer_partial_failed"
 	case code == "node_reconnecting" || errors.Is(err, ErrReconnecting) || errors.Is(err, rpc.ErrSuspended):
 		base = "apierr-apierr.computer_reconnecting"
+	case code == proto.CodeNodeUpdating:
+		base = "apierr-apierr.computer_updating"
 	case errors.Is(err, ErrOffline) || (code == "node_unreachable" && body["delivered"] == "none"):
 		base = "apierr-apierr.computer_offline"
 	case code == "node_unreachable":
@@ -699,6 +713,8 @@ func LocalizeErrorJSON(l i18n.Lang, body []byte) []byte {
 			}
 		case "node_reconnecting":
 			key = "rpc-errors.reconnecting"
+		case proto.CodeNodeUpdating:
+			key = "rpc-errors.updating"
 		case "delivery_unknown":
 			key = "rpc-errors.in_doubt"
 			if reason, _ := m["reason"].(string); reason == "guide_retry_refused" {
@@ -762,6 +778,7 @@ var rpcFailureKeys = map[string]string{
 	"skill_unavailable":            "rpc-errors.skill_unavailable",
 	"timeout":                      "rpc-errors.timeout",
 	"node_reconnecting":            "rpc-errors.reconnecting",
+	proto.CodeNodeUpdating:         "rpc-errors.updating", // a read while Persona updates the computer (devices deploy_reads.go, #35788)
 	"node_unreachable":             "rpc-errors.unreachable",
 	"data_dir_too_long":            "rpc-errors.data_dir_too_long", // no directory holds the runner's socket names (node/assistant_runner.go)
 	"internal":                     "rpc-errors.failed",

@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -31,9 +32,6 @@ const (
 	idleArchiveAuditDefaultLim = 50
 	idleArchiveAuditMaxLim     = 200
 	idleArchiveMaxBodyBytes    = 8 << 10
-	idleArchiveMinMinutes      = 1
-	idleArchiveMaxMinutes      = 365 * 24 * 60
-	idleArchiveMaxReasonRunes  = 200
 
 	idleArchiveAuditActionSuccess = "session_idle_archive"
 	idleArchiveAuditActionRefused = "session_idle_archive_refused"
@@ -57,22 +55,15 @@ const (
 	idleArchiveCodeIdleUnverified           = "idle_unverified"
 	idleArchiveCodeNotIdleLongEnough        = "not_idle_long_enough"
 	idleArchiveCodeCloseRefused             = "close_refused"
-	idleArchiveCodeCloseOffline             = "close_offline"
 	idleArchiveCodeCloseFailed              = "close_failed"
 	idleArchiveCodeAuditFinalizationPending = "audit_finalization_pending"
 )
 
 // Audit outcome values persisted in sessions.idle_archive_audit and plugin_audit.
 const (
-	idleArchiveOutcomeCloseAttempted       = "close_attempted"
-	idleArchiveOutcomeArchivedAndClosed    = "archived_and_closed"
-	idleArchiveOutcomeArchivedNotRunning   = "archived_not_running"
-	idleArchiveOutcomeArchivedCloseRefused = "archived_close_refused"
-	idleArchiveOutcomeArchivedCloseOffline = "archived_close_offline"
-	idleArchiveOutcomeArchivedCloseFailed  = "archived_close_failed"
-	idleArchiveOutcomeArchivedOnly         = "archived_only"
-	idleArchiveOutcomeAlreadyArchived      = "already_archived"
-	idleArchiveOutcomeRefused              = "refused"
+	idleArchiveOutcomeCloseAttempted    = "close_attempted"
+	idleArchiveOutcomeArchivedAndClosed = "archived_and_closed"
+	idleArchiveOutcomeRefused           = "refused"
 )
 
 type extensionAuditWriter interface {
@@ -242,7 +233,7 @@ func todoProtectedSessions(t Todo, nextResp *db.TodoResponsible) [][2]string {
 func (svc *Service) acquireIdleCloseFenceLocked(mid string, candidates []string) (func(), string, bool) {
 	links := svc.sessionLinks()
 	for _, id := range candidates {
-		open, _, _, _ := links.link(mid, id)
+		open, _, _, _ := links.Link(mid, id)
 		if open {
 			return nil, "session is linked to an open to-do", false
 		}
@@ -325,12 +316,12 @@ func decodeIdleArchiveRequest(r *http.Request) (assistantwire.IdleArchiveRequest
 	if err := dec.Decode(&extra); err != io.EOF {
 		return req, errors.New("unexpected trailing content in JSON body")
 	}
-	if req.IdleMinutes < idleArchiveMinMinutes || req.IdleMinutes > idleArchiveMaxMinutes {
-		return req, fmt.Errorf("idle_minutes must be between %d and %d", idleArchiveMinMinutes, idleArchiveMaxMinutes)
+	if req.IdleMinutes < idleclose.MinArchiveMinutes || req.IdleMinutes > idleclose.MaxArchiveMinutes {
+		return req, fmt.Errorf("idle_minutes must be between %d and %d", idleclose.MinArchiveMinutes, idleclose.MaxArchiveMinutes)
 	}
 	req.Reason = strings.TrimSpace(req.Reason)
-	if utf8.RuneCountInString(req.Reason) > idleArchiveMaxReasonRunes {
-		return req, fmt.Errorf("reason must be at most %d characters", idleArchiveMaxReasonRunes)
+	if utf8.RuneCountInString(req.Reason) > idleclose.MaxArchiveReasonRunes {
+		return req, fmt.Errorf("reason must be at most %d characters", idleclose.MaxArchiveReasonRunes)
 	}
 	if strings.ContainsFunc(req.Reason, func(r rune) bool { return unicode.Is(unicode.Cc, r) }) {
 		return req, errors.New("reason must not contain control characters")
@@ -541,8 +532,13 @@ func (svc *Service) ensureIdleArchiveAuditRecovered(ctx context.Context) error {
 		mid, sid := string(orphan.MachineID), string(orphan.SessionID)
 		rec, ok := records[runtimeListID(mid, sid)]
 		if !ok {
-			if raw, listed := svc.nodeSession(mid, sid); listed {
-				if alt := archiveSessionOf(raw); alt != "" && alt != sid {
+			raw, listed, err := svc.readNodeSession(mid, sid)
+			if err != nil {
+				b.mu.Unlock()
+				return err
+			}
+			if listed {
+				if alt := archiveread.SessionIDOf(raw); alt != "" && alt != sid {
 					rec, ok = records[runtimeListID(mid, alt)]
 				}
 			}
@@ -980,14 +976,14 @@ func (svc *Service) stageIdleArchiveRecord(ctx context.Context, row proto.Sessio
 		return idleArchiveStage{}, err
 	}
 	snapshot := archiveSnapshot(row)
-	snapshot.SessionID = archiveSessionOf(row)
+	snapshot.SessionID = archiveread.SessionIDOf(row)
 	key := runtimeListID(row.MachineID, snapshot.SessionID)
 	prev, hadPrev := b.records[key]
 	baseChanged := prev.ChangedAt
 	if row.ArchiveChangedAt != nil && row.ArchiveChangedAt.After(baseChanged) {
 		baseChanged = *row.ArchiveChangedAt
 	}
-	changedAt := nextAgentArchiveChangedAt(baseChanged)
+	changedAt := archiveread.NextChangedAt(baseChanged, time.Now().UTC())
 	rec := agentArchive{Session: snapshot, Archived: true, ChangedAt: changedAt, Source: archiveSourceFrom(ctx)}
 	if provisionalClose {
 		rec.ClosedAt = time.Now().UTC().Add(agentArchiveCloseTimeout + agentArchiveTimeout)
@@ -1090,9 +1086,15 @@ func (svc *Service) evaluateIdleArchiveTarget(ctx context.Context, mid, sid stri
 			break
 		}
 	}
-	raw, listed := svc.nodeSession(mid, sid)
+	raw, listed, err := svc.readNodeSession(mid, sid)
+	if err != nil {
+		return idleArchiveEvaluation{storage: err}
+	}
 	if !listed && found && row.SessionID != sid {
-		raw, listed = svc.nodeSession(mid, row.SessionID)
+		raw, listed, err = svc.readNodeSession(mid, row.SessionID)
+		if err != nil {
+			return idleArchiveEvaluation{storage: err}
+		}
 	}
 
 	// Never reveal or act on a session in a privacy space hidden from this extension.
@@ -1160,7 +1162,7 @@ func (svc *Service) evaluateIdleArchiveTarget(ctx context.Context, mid, sid stri
 	links := svc.sessionLinks()
 	var lastDone time.Time
 	for _, id := range candidates {
-		open, _, _, doneAt := links.link(mid, id)
+		open, _, _, doneAt := links.Link(mid, id)
 		if open {
 			return idleArchiveEvaluation{row: row, refuse: idleArchiveCodeOpenTodo, refuseMsg: "session is linked to an open to-do"}
 		}
@@ -1301,7 +1303,7 @@ func (svc *Service) reverifyBeforeArchiveOnlyCommit(ctx context.Context, mid, si
 	openTodo := false
 	openMsg := ""
 	for _, id := range candidates {
-		if open, _, _, _ := links.link(mid, id); open {
+		if open, _, _, _ := links.Link(mid, id); open {
 			openTodo = true
 			openMsg = "session is linked to an open to-do"
 			break
@@ -1448,7 +1450,7 @@ func (svc *Service) handleAgentIdleArchive(w http.ResponseWriter, r *http.Reques
 			IdleMinutes:         req.IdleMinutes,
 			ObservedIdleSeconds: &obsSec,
 			CloseTerminal:       closeTerminal,
-			Outcome:             idleArchiveOutcomeAlreadyArchived,
+			Outcome:             idleclose.OutcomeAlreadyArchived,
 			CloseOutcome:        closeOutcome,
 			Reason:              req.Reason,
 		})
@@ -1487,7 +1489,7 @@ func (svc *Service) handleAgentIdleArchive(w http.ResponseWriter, r *http.Reques
 				}
 				return
 			}
-			row.ArchiveChangedAt = archiveChangedAt(st.changedAt)
+			row.ArchiveChangedAt = archiveread.ChangedAt(st.changedAt)
 			closeRes := &assistantwire.IdleArchiveCloseResult{Closed: false, Outcome: archiveCloseNotRunning}
 			auditID, persisted := svc.recordIdleArchiveAudit(ctx, assistantwire.IdleArchiveAuditEntry{
 				Actor:               actor,
@@ -1497,7 +1499,7 @@ func (svc *Service) handleAgentIdleArchive(w http.ResponseWriter, r *http.Reques
 				IdleMinutes:         req.IdleMinutes,
 				ObservedIdleSeconds: &obsSec,
 				CloseTerminal:       true,
-				Outcome:             idleArchiveOutcomeArchivedNotRunning,
+				Outcome:             idleclose.OutcomeArchivedNotRunning,
 				CloseOutcome:        archiveCloseNotRunning,
 				Reason:              req.Reason,
 			})
@@ -1538,7 +1540,7 @@ func (svc *Service) handleAgentIdleArchive(w http.ResponseWriter, r *http.Reques
 			refuse(http.StatusInternalServerError, "archive_failed", err.Error(), &obsSec, "")
 			return
 		}
-		row.ArchiveChangedAt = archiveChangedAt(st.changedAt)
+		row.ArchiveChangedAt = archiveread.ChangedAt(st.changedAt)
 
 		reEv, releaseFence := svc.reverifyBeforeIrreversibleClose(ctx, mid, sid, isExt, req.IdleMinutes, st)
 		if releaseFence != nil {
@@ -1574,7 +1576,7 @@ func (svc *Service) handleAgentIdleArchive(w http.ResponseWriter, r *http.Reques
 				IdleMinutes:         req.IdleMinutes,
 				ObservedIdleSeconds: &obsSec,
 				CloseTerminal:       true,
-				Outcome:             idleArchiveOutcomeArchivedNotRunning,
+				Outcome:             idleclose.OutcomeArchivedNotRunning,
 				CloseOutcome:        archiveCloseNotRunning,
 				Reason:              req.Reason,
 			})
@@ -1652,7 +1654,7 @@ func (svc *Service) handleAgentIdleArchive(w http.ResponseWriter, r *http.Reques
 				msg = "node refused to close session terminal"
 			case archiveCloseOffline:
 				status = http.StatusServiceUnavailable
-				code = idleArchiveCodeCloseOffline
+				code = idleclose.CodeCloseOffline
 				msg = "computer went offline before closing session terminal"
 			}
 			if res.Detail != "" {
@@ -1695,7 +1697,7 @@ func (svc *Service) handleAgentIdleArchive(w http.ResponseWriter, r *http.Reques
 		if res.ReasonKey != "" {
 			closeRes.Reason = i18n.T(i18n.OfWriter(w), res.ReasonKey)
 		}
-		outcome := idleArchiveOutcomeArchivedNotRunning
+		outcome := idleclose.OutcomeArchivedNotRunning
 		if res.Closed {
 			outcome = idleArchiveOutcomeArchivedAndClosed
 		}
@@ -1753,7 +1755,7 @@ func (svc *Service) handleAgentIdleArchive(w http.ResponseWriter, r *http.Reques
 		}
 		return
 	}
-	row.ArchiveChangedAt = archiveChangedAt(st.changedAt)
+	row.ArchiveChangedAt = archiveread.ChangedAt(st.changedAt)
 	obsSec = reEv.obsSec
 	auditID, persisted := svc.recordIdleArchiveAudit(ctx, assistantwire.IdleArchiveAuditEntry{
 		Actor:               actor,
@@ -1763,7 +1765,7 @@ func (svc *Service) handleAgentIdleArchive(w http.ResponseWriter, r *http.Reques
 		IdleMinutes:         req.IdleMinutes,
 		ObservedIdleSeconds: &obsSec,
 		CloseTerminal:       false,
-		Outcome:             idleArchiveOutcomeArchivedOnly,
+		Outcome:             idleclose.OutcomeArchivedOnly,
 		Reason:              req.Reason,
 	})
 	if !persisted {

@@ -29,6 +29,12 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	if e.Store.ReadOnly() {
 		return 0, ErrReadOnly
 	}
+	syncIndex := false
+	defer func() {
+		if syncIndex {
+			e.Store.syncIndexIfExists()
+		}
+	}()
 	// Reserve live ingestion through attachment preparation too: a replay must
 	// not overwrite the first version's files. History and compression can still
 	// run while a connector downloads, so reread their metadata before commit.
@@ -115,13 +121,45 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 			}
 			continue
 		}
+		if selecting && span > 0 {
+			if idx, wm, ok := win.lookup(m.ID); ok {
+				if wm.Stored || !(m.ReactionsUpdated || len(m.Reactions) > 0) {
+					continue
+				}
+				merged := mergeWindowReactionMessage(wm.M, m)
+				if d := sel.Evaluate(ret, facts, MessageFactsOf(merged)); d.Store {
+					picks = append(picks, pick{m: merged, d: d, late: true})
+					win.Before[idx] = windowMessage{Stored: true, M: SourceMessage{ID: merged.ID, At: merged.At}}
+				}
+				continue
+			}
+		}
+		if m.ReactionsUpdated {
+			// Out-of-band reaction refresh for a message not already archived or staged in mineWindow:
+			// never backfill unarchived history on another user's reaction, and never perturb the
+			// live chronological mineWindow; only promote when the owner placed a reaction.
+			if !hasOwnerReaction(m) {
+				continue
+			}
+			if !selecting {
+				if !m.At.Before(cut) {
+					picks = append(picks, pick{
+						m:    m,
+						d:    Decision{Store: true, Days: or(e.TextDays, 365), AttachmentDays: e.AttachmentDaysFor(src.Name())},
+						late: !c.LastAt.IsZero() && m.At.Before(c.LastAt),
+					})
+				}
+				continue
+			}
+			if d := sel.Evaluate(ret, facts, MessageFactsOf(m)); d.Store {
+				picks = append(picks, pick{m: m, d: d, late: !c.LastAt.IsZero() && m.At.Before(c.LastAt)})
+			}
+			continue
+		}
 		if !selecting {
 			if !m.At.Before(cut) {
 				picks = append(picks, pick{m: m, d: Decision{Store: true, Days: or(e.TextDays, 365), AttachmentDays: e.AttachmentDaysFor(src.Name())}})
 			}
-			continue
-		}
-		if span > 0 && win.seen(m.ID) {
 			continue
 		}
 		mf := MessageFactsOf(m)
@@ -144,7 +182,7 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		}
 		d := sel.Evaluate(ret, facts, mf)
 		if d.Store {
-			picks = append(picks, pick{m: m, d: d})
+			picks = append(picks, pick{m: m, d: d, late: !c.LastAt.IsZero() && m.At.Before(c.LastAt)})
 		}
 		if span > 0 {
 			win.push(m, d.Store, span)
@@ -185,10 +223,13 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 			c.Name = sc.Name
 		}
 	}
+	allowRefAdd := !selecting || sel.EffectiveMessageRule(facts.Source, RuleMine).On
 	if len(reactionUpdates) > 0 {
-		if err := e.updateMessageReactions(src, sc, cut, reactionUpdates); err != nil {
+		refsUpdated, err := e.updateMessageReactions(src, sc, cut, reactionUpdates, allowRefAdd)
+		if err != nil {
 			return 0, err
 		}
+		syncIndex = syncIndex || refsUpdated
 	}
 	if len(lines) == 0 {
 		if err := saveWindow(); err != nil {
@@ -226,6 +267,15 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 			}
 			entries.IDs[m.ID] = m.At
 			entries.Lines[m.ID] = messageReceiptLine{Hash: receiptLineHash(lines[i].Line), Mine: m.Mine}
+			if allowRefAdd {
+				if keys := ownerReactionKeys(m); len(keys) > 0 {
+					ref := reactionRefFromLine(m.ID, m.At, lines[i].Line.Sender, lines[i].Line.Text, keys)
+					if nextRefs, changed := upsertChatReactionRef(c.ReactionRefs, ref); changed {
+						c.ReactionRefs = nextRefs
+						syncIndex = true
+					}
+				}
+			}
 		}
 		e.notePerson(c, src.Name(), m)
 		c.Mine = c.Mine || m.Mine
@@ -258,6 +308,42 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	}
 	e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
 	return len(lines), nil
+}
+
+// mergeWindowReactionMessage combines a previously staged unarchived mineWindow message with a
+// later reaction-bearing re-emission, preserving the staged body/sender metadata when omitted.
+func mergeWindowReactionMessage(base, incoming SourceMessage) SourceMessage {
+	merged := base
+	merged.Reactions = incoming.Reactions
+	merged.ReactionsUpdated = incoming.ReactionsUpdated
+	if incoming.SenderID != "" {
+		merged.SenderID = incoming.SenderID
+	}
+	if incoming.SenderName != "" {
+		merged.SenderName = incoming.SenderName
+	}
+	if incoming.SenderType != "" {
+		merged.SenderType = incoming.SenderType
+	}
+	if incoming.Type != "" {
+		merged.Type = incoming.Type
+	}
+	if incoming.Text != "" {
+		merged.Text = incoming.Text
+	}
+	if !incoming.At.IsZero() {
+		merged.At = incoming.At
+	}
+	if len(incoming.Media) > 0 {
+		merged.Media = incoming.Media
+	}
+	if len(incoming.SenderHandles) > 0 {
+		merged.SenderHandles = incoming.SenderHandles
+	}
+	merged.Mine = merged.Mine || incoming.Mine
+	merged.Mentioned = merged.Mentioned || incoming.Mentioned
+	merged.MentionedAll = merged.MentionedAll || incoming.MentionedAll
+	return merged
 }
 
 // receiveOnly records the IDs of dups (messages another source already archived) in a stored chat's receipts without
@@ -673,6 +759,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			p.Note = oneLine(u.Note)
 		}
 		tagUpdate(u, &p.Tagging)
+		applySensitiveCategories(uu.SensitiveCategories, &p.Tagging)
 		protectUpdate(u, &p.Tagging, le)
 		p.Aliases = addUnique(p.Aliases, u.Aliases...)
 		p.Dirs = addUnique(p.Dirs, u.Dirs...)
@@ -850,6 +937,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		// The chat is read again under chatMu and only the user's fields change: what an ingest wrote meanwhile stays.
 		c, ok, err := e.Store.editChatAs(id, true, func(c *Chat) {
 			tagUpdate(u, &c.Tagging)
+			applySensitiveCategories(uu.SensitiveCategories, &c.Tagging)
 			protectUpdate(u, &c.Tagging, le)
 			if u.Name != "" {
 				c.Name = u.Name
@@ -970,6 +1058,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		// Changed on the person as read again under personMu: what the pipeline linked meanwhile stays.
 		p, _, err = e.Store.updatePerson(id, true, nil, func(p *Person) bool {
 			tagUpdate(u, &p.Tagging)
+			applySensitiveCategories(uu.SensitiveCategories, &p.Tagging)
 			protectUpdate(u, &p.Tagging, le)
 			if uu.createsEntity() && u.Name != "" {
 				p.Name = u.Name
@@ -1016,6 +1105,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			return "", ErrNotFound
 		}
 		tagUpdate(u, &it.Tagging)
+		applySensitiveItem(uu.SensitiveCategories, it)
 		protectUpdate(u, &it.Tagging, le)
 		if u.Note != "" {
 			it.Note = oneLine(u.Note)
@@ -1087,6 +1177,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			delete(t.Provenance, "parent") // the user takes over an organizing extension's hold (topic_organize.go)
 		}
 		tagUpdate(u, &t.Tagging)
+		applySensitiveCategories(uu.SensitiveCategories, &t.Tagging)
 		protectUpdate(u, &t.Tagging, le)
 		if u.Name != "" {
 			t.Name = oneLine(u.Name)
@@ -1129,6 +1220,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			return "", ErrConflict
 		}
 		tagUpdate(u, &r.Tagging)
+		applySensitiveCategories(uu.SensitiveCategories, &r.Tagging)
 		protectUpdate(u, &r.Tagging, le)
 		if err := e.Store.updateLinkedProjects(u.Projects, keyed, func(pr *Project) error {
 			ref := kind + "/" + string(r.ID)
@@ -1243,14 +1335,20 @@ func (e *Engine) entries(projects, chats, people []string) []Entry {
 	var cs, ps []Entry
 	for _, id := range chats {
 		if c, ok := e.Store.Chat(id); ok {
-			cs = append(cs, Entry{Kind: KindChat, ID: c.ID, Name: c.Name, OneLine: c.OneLine, Importance: c.Importance,
-				Relevance: c.Relevance, Tags: c.Tags, Updated: c.LastAt, Extra: c.Kind})
+			en := Entry{Kind: KindChat, ID: c.ID, Name: c.Name, OneLine: c.OneLine, Importance: c.Importance,
+				Relevance: c.Relevance, Tags: c.Tags, Updated: c.LastAt, Extra: c.Kind}
+			sens, cat := SensitivityOfTagging(c.Tagging)
+			applyEntrySensitivity(&en, sens, cat)
+			cs = append(cs, en)
 		}
 	}
 	for _, id := range people {
 		if p, ok := e.Store.Person(id); ok && p.Status != "ignored" && p.Status != "self" {
-			ps = append(ps, Entry{Kind: KindPerson, ID: p.ID, Name: p.Name, OneLine: p.Note, Importance: p.Importance,
-				Relevance: p.Relevance, Tags: p.Tags, Updated: p.LastSeen})
+			en := Entry{Kind: KindPerson, ID: p.ID, Name: p.Name, OneLine: p.Note, Importance: p.Importance,
+				Relevance: p.Relevance, Tags: p.Tags, Updated: p.LastSeen}
+			sens, cat := SensitivityOfTagging(p.Tagging)
+			applyEntrySensitivity(&en, sens, cat)
+			ps = append(ps, en)
 		}
 	}
 	Rank(cs)

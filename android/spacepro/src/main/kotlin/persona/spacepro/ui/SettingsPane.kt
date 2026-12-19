@@ -22,6 +22,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -68,6 +69,8 @@ fun SettingsPane(
     onOpenVoiceOrb: () -> Unit,
     sshTunnel: SshTunnelForm = SshTunnelForm(),
     sshActions: SshTunnelActions? = null,
+    deskPresetsActions: DeskPresetsActions? = null,
+    serverSettingsActions: ServerSettingsActions? = null,
     prepareWebViewSession: suspend (hubUrl: String, fallbackToken: String, forceRefresh: Boolean) -> HubWebViewAuth.WebViewAuthSession? =
         { _, token, _ -> HubWebViewAuth.WebViewAuthSession(token = token, tokenId = null, isDedicatedWebToken = false) },
 ) {
@@ -128,6 +131,8 @@ fun SettingsPane(
                         onExitDemo = onExitDemo,
                         sshTunnel = sshTunnel,
                         sshActions = sshActions,
+                        deskPresetsActions = deskPresetsActions,
+                        serverSettingsActions = serverSettingsActions,
                     )
                     SettingsSection.SpatialHooks -> HubParityWebPane(
                         destination = HubWebDestination.Settings,
@@ -168,7 +173,10 @@ private fun ConnectionSettingsCard(
     onExitDemo: () -> Unit,
     sshTunnel: SshTunnelForm,
     sshActions: SshTunnelActions?,
+    deskPresetsActions: DeskPresetsActions? = null,
+    serverSettingsActions: ServerSettingsActions? = null,
 ) {
+    val context = LocalContext.current
     val palette = LocalSpatialPalette.current
     val live = state.workspaceMode as? WorkspaceMode.Live
     val livePresentation = live?.connectionState?.spatialPresentation()
@@ -246,7 +254,7 @@ private fun ConnectionSettingsCard(
                 state.workspaceMode == WorkspaceMode.Demo -> palette.accent
                 else -> PicoTheme.colorScheme.labelTertiary
             }
-            val statusColor = if (livePresentation?.isCompatibilityBlocked == true) {
+            val statusColor = if (livePresentation?.tone == SpatialConnectionTone.Warning) {
                 palette.cautionText
             } else {
                 PicoTheme.colorScheme.labelPrimary
@@ -267,22 +275,24 @@ private fun ConnectionSettingsCard(
             }
         }
 
-        val guidanceRes = livePresentation?.guidanceRes
-        if (guidanceRes != null) {
-            item(key = "compat-guidance") {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .readingSurface(fill = palette.cautionContainer, radius = SpatialTokens.ControlRadius)
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = stringResource(guidanceRes),
-                        style = spatialBodyStyle(),
-                        color = palette.cautionText,
-                    )
-                }
+        if (livePresentation != null && livePresentation.showsRecoveryBanner) {
+            item(key = "connection-recovery-banner") {
+                val showBannerAction = livePresentation.recoveryAction != SpatialConnectionRecoveryAction.Reconnect
+                SpatialConnectionRecoverySection(
+                    presentation = livePresentation,
+                    onRecoveryAction = if (showBannerAction) {
+                        { action ->
+                            handleSpatialConnectionRecoveryAction(
+                                context = context,
+                                action = action,
+                                onReconnect = onReconnect,
+                                onOpenPairing = { changeConnection = true },
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                )
             }
         }
 
@@ -403,9 +413,21 @@ private fun ConnectionSettingsCard(
             }
         }
 
+        if (deskPresetsActions != null && state.workspaceMode != WorkspaceMode.Unpaired) item(key = "desk-presets") {
+            SpatialDeskPresetsSection(state = state, actions = deskPresetsActions)
+        }
+
         // Under the pairing form: a headset with no other way to the hub sets the tunnel up before it pairs.
         if (sshActions != null && state.workspaceMode != WorkspaceMode.Demo) item(key = "ssh-tunnel") {
             SshTunnelSection(form = sshTunnel, actions = sshActions)
+        }
+
+        val serverSettingsVisible = state.workspaceMode != WorkspaceMode.Unpaired &&
+            (state.workspaceMode as? WorkspaceMode.Live)?.connectionState != ConnectionState.Revoked
+        if (serverSettingsActions != null && serverSettingsVisible) {
+            item(key = "server-settings") {
+                SpatialServerSettingsSection(state = state, actions = serverSettingsActions)
+            }
         }
     }
 }

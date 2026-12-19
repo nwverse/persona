@@ -3,6 +3,7 @@ package node
 import (
 	"cmp"
 	"context"
+	"github.com/nwverse/persona/server/internal/agentexec/agy"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -19,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -486,7 +488,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					}
 					s.Plan = agyplan.Fresher(s.Plan, runtimeRow.Plan)
 					// The companion has already applied the native rewind cut.
-					agyBackgroundTasks{running: runtimeRow.Background, ended: runtimeRow.BackgroundEnded()}.apply(&s)
+					agy.NewBackgroundTasks(runtimeRow.Background, runtimeRow.BackgroundEnded()).Apply(&s)
 					n.agyRuntimeTaskLogs(&s, agyConversations[id], pass)
 					if bd := runtimeRow.ContextBreakdown(); bd != nil {
 						if existing := s.ContextBreakdown(); existing == nil || existing.Source != proto.ContextBreakdownExact {
@@ -497,6 +499,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 			if a.Agent == agyAgent {
 				conversation := agyConversations[id]
+				if s.Capabilities != nil && s.Capabilities.Send && n.runtimes.agyPaneRenameConn(conversation, n.agyRootKnownFor(conversation), n.agyDataRoot()) != nil {
+					s.Capabilities.Rename = proto.Bool(true)
+				}
 				u, readable := n.agyTranscriptMetaForList(conversation, pass)
 				if readable {
 					// A turn that ended with nothing after its input: the error agy showed only on its screen
@@ -676,7 +681,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 			n.resolveAgyContextWindowIn(s, pass)
 			if s.SourceInstanceID == agyRuntimeID {
-				agyBackgroundTasks{running: s.Background, ended: s.BackgroundEnded()}.apply(s)
+				agy.NewBackgroundTasks(s.Background, s.BackgroundEnded()).Apply(s)
 				if conversation, ok := strings.CutPrefix(s.SessionID, agyAgent+"-"); ok {
 					n.agyRuntimeTaskLogs(s, conversation, pass)
 					// The companion streams a reply; its landed steps are still what the row shows as activity (#26900).
@@ -810,12 +815,12 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			_, live := agents[s.SessionID]
 			n.enrichListedWorkspace(s, live, func() {
 				s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
-				fillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
+				gitops.FillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
 				// Only a live pane agent can carry a stale start cwd: its row Cwd is the shell's directory, while a Bash
 				// `cd` moves the transcript's latest cwd. Offline/transcript/runtime rows already carry their latest cwd
 				// (#2368), so they need no current_* pass and must not pay a transcript lookup per row.
 				if a, live := agents[s.SessionID]; live {
-					fillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
+					gitops.FillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
 				}
 			})
 			s.CanFork = n.forkableIn(*s, pass) // "Branch to New Chat" (fork.go)

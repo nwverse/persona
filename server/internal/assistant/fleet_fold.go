@@ -4,7 +4,9 @@ import (
 	"context"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -34,7 +36,7 @@ func (s *Service) foldSeedMachine(machine string, opts ...inventoryOption) []fle
 	}
 	rows := s.decorateInventory(machine, raw, false, opts...)
 	if snap := s.agentArchives.snapshot.Load(); snap != nil && len(*snap) > 0 {
-		markAgentArchives(machine, rows, *snap, nil, 0)
+		archiveread.MarkSessions(machine, rows, *snap, nil, 0)
 	}
 	for i := range rows {
 		rows[i].SetHiddenByDirectory(s.hiddenByDirectory(machine, rows[i]))
@@ -121,9 +123,9 @@ func (s *Service) dropRemovedFoldMachinesLocked() []string {
 		return nil
 	}
 	keep := s.devs.Has
-	if d, ok := s.devs.(*logicalDevices); ok {
+	if d, ok := s.devs.(*logicalhistory.LogicalDevices); ok {
 		keep = fleetinventory.FoldMachinePresence(d.Devices.Has, func() ([]db.LogicalConversation, error) {
-			rows, _, err := s.readLogicalIndex(true)
+			rows, _, err := s.logicalHistory().ReadLogicalIndex(true)
 			return rows, err
 		})
 	}
@@ -241,13 +243,13 @@ func (s *Service) notifyFoldDependents(republish []string, cardMachines map[stri
 // unchanged, prune removed machines, republish affected parent/child machines asynchronously, and refresh pending
 // interaction cards whose folded target changed.
 func (s *Service) foldInventory(machine string, list []proto.Session, opts ...inventoryOption) {
-	s.foldInventoryWithRetained(machine, list, archivedPart{}, opts...)
+	s.foldInventoryWithRetained(machine, list, archiveread.Part{}, opts...)
 }
 
 // foldInventoryWithRetained folds list (which may exclude archived sessions under Hello.ArchivedApart) while
 // keeping archived sessions in the per-machine subagent negative-cache retention set so alternating publish
 // and live-refresh rounds do not evict archived entries.
-func (s *Service) foldInventoryWithRetained(machine string, list []proto.Session, archived archivedPart, opts ...inventoryOption) {
+func (s *Service) foldInventoryWithRetained(machine string, list []proto.Session, archived archiveread.Part, opts ...inventoryOption) {
 	// Include remembered archive rows added after live inventory decoration, then prune negative
 	// lookup cache entries against the machine's full visible + archived retention set.
 	s.decorateSubagents(context.Background(), machine, list)

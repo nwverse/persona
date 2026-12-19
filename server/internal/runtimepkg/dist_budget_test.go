@@ -762,8 +762,30 @@ func TestDistBudget(t *testing.T) {
 	// pristine latest main packs 534,748 B with Go 1.27.1.
 	// The cross-client cold-replacement generation ledger (ma-review P2 follow-up to #34899) coexists
 	// with the #35225 receipt-inode/retry-on-replacement cold recovery in the same packed acp.js; the
-	// merged tree measures 535,634 B packed, the exact ceiling below (Go 1.27.1).
-	const budget = 535_634
+	// merged tree measures 535,634 B packed (Go 1.27.1).
+	// The #35225 ma-review follow-up keeps the warm-reconnect receipt inode on recovery retries and records
+	// the stale cause so the in-request retry stays cold-only; the packed tree measures 535,759 B.
+	// Resetting the Antigravity media-guard budget per USER_INPUT turn / CHECKPOINT compaction via a bounded
+	// transcript tail scan, adding remaining/file byte counts, and deduplicating same-batch denial boilerplate
+	// (`integrations/antigravity/{src,lib}/media-guard.js`, #35445) adds 884 B packed (535,759 B -> 536,643 B).
+	// The #35467 fractional-timeout floor (`integrations/runtime-sdk/lib/wire.js`, merged 20d61bed54) landed
+	// after that accounting and its PR-time check ran on the older 535,759 ceiling merge ref, so the combined
+	// main tree is 536,647 B packed with Go 1.27.1 (measured at eebb87e55a + 20d61bed54 and at current main,
+	// repeated -count=1). Exact combined ceiling; no headroom added (#35520).
+	// Preserving manual Antigravity renames across ACP session_info_update and companion restarts (including
+	// native/terminal-started sessions via .persona-title with ensureBrainDir, whitespace/size normalization,
+	// O_NONBLOCK reads, and title_manual/title_source provenance in `integrations/antigravity/lib/{runtime,session-state}.js`)
+	// adds 373 B packed (536,647 B -> 537,020 B, exact measured size).
+	// Kiro context usage on session rows (#35800, +231 B) and choosing Kiro reasoning effort when starting a
+	// session (#35801, +233 B) in `integrations/kiro/lib/{catalog,runtime}.js` together pack to 537,679 B
+	// (537,020 B -> 537,679 B, exact measured size by CI on the PR merge ref).
+	// Preferring persona-node over legacy personad/jarvisd and accepting --personad-bin in the Kiro companion
+	// (`integrations/kiro/{companion.mjs,lib/assistant.js}`, #35857) adds 23 B packed (537,679 B -> 537,702 B,
+	// exact measured size by CI on the PR merge ref).
+	// Reporting Kiro session effort on rows and refusing mid-chat effort changes in `session.modes`
+	// (#35801 follow-up to #35841, `integrations/kiro/lib/runtime.js`) adds 71 B packed
+	// (537,702 B -> 537,773 B, exact measured size by CI on the PR merge ref).
+	const budget = 537_773
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

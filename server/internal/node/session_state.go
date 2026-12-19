@@ -40,6 +40,7 @@ type stateFile struct {
 	// write changes or removes a record's GuestRoomID, which only meeting rooms have.
 	guestRooms map[string]string
 	persist    func(id string, v sessionState)
+	onDelete   func(id string)
 	// loading: the hub's copy has yet to come (Serve opens it before loadState runs, which closes it). Until then a
 	// session missing from Sessions may still be Persona's. Nil once loaded.
 	loading chan struct{}
@@ -154,6 +155,8 @@ type sessionState struct {
 	// window's readback. They survive partial creation/restarts and must be confirmed before its first message.
 	DesktopPendingModel  string `json:"desktop_pending_model,omitempty"`
 	DesktopPendingEffort string `json:"desktop_pending_effort,omitempty"`
+	// Queue-only seeds may retry a failed write (true) or only verify it (false). Other starts omit the flag.
+	DesktopSeedRetry *bool `json:"desktop_seed_retry,omitempty"`
 	// Tasks: the assistant conversation's background tasks and monitors running right now (node/assistant.go).
 	Tasks []string `json:"tasks,omitempty"`
 	// Compaction: the latest reported manual or idle compaction (assistant_compact.go).
@@ -1093,17 +1096,17 @@ func (s *stateFile) delete(id string) {
 			s.revokedGuestRooms[roomID] = revokedGuest{kind: cmp.Or(specificGuestKind(prevRoom.kind, effKind), guestMeeting), cwd: cmp.Or(prevRoom.cwd, effectiveCwd)}
 		}
 	}
-	persist := s.persist
+	persist, onDelete := s.persist, s.onDelete
 	s.mu.Unlock()
 	if wasGuest && persist != nil {
-		old.Guest = []string{}
-		old.GuestKind = tombstoneKind
-		old.GuestRoomID = ""
+		old.Guest, old.GuestKind, old.GuestRoomID = []string{}, tombstoneKind, ""
 		old.RevokedGuestRoomID = cmp.Or(roomID, strings.TrimSpace(old.RevokedGuestRoomID))
 		if old.Cwd == "" && effectiveCwd != "" {
 			old.Cwd = effectiveCwd
 		}
 		persist(id, old)
+	} else if !wasGuest && onDelete != nil {
+		onDelete(id)
 	}
 }
 

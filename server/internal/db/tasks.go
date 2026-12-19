@@ -90,6 +90,17 @@ func (d *DB) OpenTaskPlans(ctx context.Context) ([]TaskPlanRow, error) {
 	return scanTaskPlans(rows)
 }
 
+// PendingTaskPlans also returns partially admitted batches. They keep the
+// started state for existing agents and never enter automatic release again.
+func (d *DB) PendingTaskPlans(ctx context.Context) ([]TaskPlanRow, error) {
+	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
+ WHERE state = 'open' OR (state = 'started' AND tasks @> '[{"permission_deferred":true}]'::jsonb) ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
 // TaskPlansForAutomaticRelease finds the conversation's undecided plans and failures before a to-do was created.
 func (d *DB) TaskPlansForAutomaticRelease(ctx context.Context, conversation string) ([]TaskPlanRow, error) {
 	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
@@ -138,7 +149,9 @@ func (d *DB) TaskPlansQueued(ctx context.Context, since time.Time) ([]TaskPlanRo
 // TaskPlansQueuedForTodo reads the started plans with a queue for this exact execution binding.
 func (d *DB) TaskPlansQueuedForTodo(ctx context.Context, todoID string) ([]TaskPlanRow, error) {
 	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
-		WHERE state = 'started' AND has_queue IS NOT FALSE AND jsonb_path_exists(tasks, '$[*] ? (@.todo_id == $id && @.queue.type() == "object")',
+		WHERE state = 'started' AND has_queue IS NOT FALSE
+		AND tasks @> jsonb_build_array(jsonb_build_object('todo_id', $1::text))
+		AND jsonb_path_exists(tasks, '$[*] ? (@.todo_id == $id && @.queue.type() == "object")',
 			jsonb_build_object('id', $1::text))`, todoID)
 	if err != nil {
 		return nil, err
@@ -154,7 +167,8 @@ func (d *DB) TaskPlansQueuedForTodos(ctx context.Context, todoIDs []string) ([]T
 		return nil, nil
 	}
 	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans p
-		WHERE p.state = 'started' AND p.has_queue IS NOT FALSE AND EXISTS (
+		WHERE p.state = 'started' AND p.has_queue IS NOT FALSE
+		AND p.tasks @> '[{"queue": {}}]'::jsonb AND EXISTS (
 			SELECT 1 FROM jsonb_array_elements(
 				CASE WHEN jsonb_typeof(p.tasks) = 'array' THEN p.tasks ELSE '[]'::jsonb END
 			) task
@@ -169,7 +183,7 @@ func (d *DB) TaskPlansQueuedForTodos(ctx context.Context, todoIDs []string) ([]T
 // TaskPlansWithOpenWriteScopes reads started plans that declare a scope for an open to-do.
 func (d *DB) TaskPlansWithOpenWriteScopes(ctx context.Context) ([]TaskPlanRow, error) {
 	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans p
-		WHERE p.state = 'started' AND EXISTS (
+		WHERE p.state = 'started' AND p.tasks @> '[{"write_scope": {}}]'::jsonb AND EXISTS (
 			SELECT 1 FROM jsonb_array_elements(
 				CASE WHEN jsonb_typeof(p.tasks) = 'array' THEN p.tasks ELSE '[]'::jsonb END
 			) task

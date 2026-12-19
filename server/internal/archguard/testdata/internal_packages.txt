@@ -15,6 +15,7 @@
 # bundles need documented builtin_standard approval.
 internal/acceptloop legacy
 internal/actionbatch legacy
+internal/agentdesc refactor-split extracted the plane-neutral built-in DriverDescriptor table and lookup rules from internal/agentexec/builtin (W10-1a0, #33387) so assistant/models and the device plane share one leaf without linking the execution-named shell
 internal/agentexec legacy
 internal/agentjson legacy
 internal/agentprompt legacy
@@ -308,11 +309,11 @@ internal/assistant/sharedelegation legacy
 internal/assistant/sharedresources legacy
 internal/assistant/sidebar legacy
 internal/assistant/skillimport legacy
+internal/assistant/spaceanchor core-capability issue-35328
 internal/assistant/spaceborrow legacy
 internal/assistant/spaceclose legacy
 internal/assistant/spaceorder legacy
 internal/assistant/spaceprofile legacy
-internal/assistant/spaceretain legacy
 internal/assistant/spacereview legacy
 internal/assistant/spacestore legacy
 internal/assistant/spacework refactor-split assistant root: shared Space placement, path and deletion aggregation moved out of the assistant root
@@ -372,12 +373,14 @@ internal/assistantwire legacy
 internal/bgjobwire legacy
 internal/botcard legacy
 internal/botport legacy
+internal/breakerreg core-capability read-only circuit breaker snapshot registry aggregating existing breakers for deep health and hub doctor (PR-W1-3)
 internal/browsersite refactor-split Wave 8 P2 W8-2a (#33387) pure HTTPS-origin canonicalization and site-matching rules extracted from internal/extension so the computer-use nodebrowser module can share them through a leaf library
 internal/buildtags legacy
 internal/builtinext legacy
 internal/bus legacy
 internal/buswire legacy
 internal/cachewarm legacy
+internal/captureswire core-capability domain-neutral quick-capture persistence contract (strong ids/enums, Reader/Writer/Store) split from internal/assistant/captures so the capture component can stop importing internal/db ahead of the Phase-A module move in tracking issue #35361 (preceding store-interface split PR-C1 #35372)
 internal/carrier legacy
 internal/changelogwire legacy
 internal/channel legacy
@@ -415,6 +418,7 @@ internal/execpoolhost legacy
 internal/exportfile legacy
 internal/extension legacy
 internal/extmgr legacy
+internal/extsignal refactor-split node-local external heavy-task and host-memory file parsing moved out of internal/assistant/loadadmit
 internal/extwire legacy
 internal/filemime legacy
 internal/githubwire legacy
@@ -428,6 +432,7 @@ internal/hub legacy
 internal/hubcli legacy
 internal/hubclient legacy
 internal/hubedge legacy
+internal/hubhealth refactor-split extracted four-threshold manager health circuit state machine from internal/hub
 internal/i18n legacy
 internal/identity legacy
 internal/imageorient legacy
@@ -570,6 +575,7 @@ internal/rpc legacy
 internal/runtimepkg legacy
 internal/screen legacy
 internal/scriptcli legacy
+internal/scriptnotify refactor-split extracted script notification decoding, body fitting and dead-letter localization from internal/hub notify_api.go (#35735)
 internal/secretkey legacy
 internal/secretref refactor-split Wave 8 P2 W8-2a (#33387) pure secret-provider reference scheme parsing extracted from internal/extension so the computer-use nodebrowser module shares the rule through a leaf library
 internal/selfprofile legacy

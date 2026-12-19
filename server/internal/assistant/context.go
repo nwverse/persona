@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -42,7 +43,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		}
 		return ContextResult{}
 	}
-	firstAfterClear, _ := ctx.Value(directionClearFirstTurnKey{}).(bool)
+	firstAfterClear, _ := ctx.Value(logicalhistory.DirectionClearFirstTurnKey{}).(bool)
 	if firstAfterClear || p.RecoveryOnly && p.RecoveryID == "" {
 		s.live.standing.Reset(p.MachineID, p.SessionID)
 	} else if p.RecoveryID != "" && s.canReadPersonalMemory(ctx, p.MachineID, p.SessionID) {
@@ -77,6 +78,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			if track != "" {
 				text = s.spaceContext(ctx, track, p.SessionID)
 				if text != "" {
+					if anchor := s.anchorContext(ctx, track); anchor != "" {
+						text = appendSnapshotSection(text, anchor)
+					}
 					text = s.withStandingMemoryWith(ctx, p.MachineID, p.SessionID, text, dedup)
 					text = appendSnapshotSection(text, s.entityMemorySectionWith(ctx, p.MachineID, p.SessionID, p.Query, dedup))
 					text = appendSnapshotSection(text, s.topics().Section(ctx, p.MachineID, p.SessionID, track))
@@ -170,6 +174,9 @@ func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, sessi
 // background supervisor's announcement (backgroundStarted, "" for none) to confirm, the compaction instructions and,
 // unless this is a clean round, the compaction recovery.
 func (s *Service) contextResult(ctx context.Context, p ContextParams, text, backgroundStarted string, cleanRound bool) ContextResult {
+	if !cleanRound && p.MachineID != "" && p.SessionID != "" {
+		text = appendSnapshotSection(text, s.approvalDurable().FormatOwnPendingMessageSends(ctx, p.MachineID, p.SessionID, s.physicalAliases))
+	}
 	errs, receipts := s.viewErrors(ctx, p)
 	if backgroundStarted != "" {
 		receipts = append(receipts, assistantwire.ViewErrorReceipt{ItemID: backgroundAnnounceReceipt, Digest: backgroundStarted})
@@ -467,11 +474,11 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	}
 	s.schedule().LoadSchedule(ctx) // warm run history before the radar reads it, even when supervision is off
 	if s.autoSupervisionOn(ctx) {
-		snap.MatterHealth = append(snap.MatterHealth, livesnapshot.ScheduleHealth(ctx, s.schedule(), now, web,
+		snap.MatterHealth = append(snap.MatterHealth, livesnapshot.ScheduleHealth(ctx, s.schedule(), now.In(s.location(ctx)), web, s.scheduleFailureTarget,
 			func(id string) livesnapshot.TodoFacts {
 				t, _ := s.todoNow(id)
 				facts := livesnapshot.TodoFacts{ID: assistantwire.RadarTodoID(t.ID), Title: t.Title, Origin: t.Origin,
-					Done: t.DoneAt != nil || t.Cancelled(), Supervisor: supervisorOf(t)}
+					Done: !scheduleTodoOpen(t), Supervisor: supervisorOf(t)}
 				if v := t.Supervision; v != nil {
 					facts.FollowedUpAt, facts.ResumedAt = v.FollowedUpAt, v.ResumedAt
 					if v.Progress != nil {

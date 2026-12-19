@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/breakerreg"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -245,6 +246,8 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.aggregateCursorRoutes(api) // read-only, off unless assistant.aggregate_cursor is on
 	api.HandleFunc("POST /api/v1/error-reports", h.postErrorReports)
 	api.HandleFunc("POST /api/v1/telemetry/web", h.postWebTelemetry) // the web app's own timings (web_telemetry.go)
+	// the apps' Sentry SDK envelopes, forwarded to the operator's backend (sdk_envelope.go)
+	api.HandleFunc("POST /api/v1/telemetry/envelope", h.postSDKEnvelope)
 	withMachine := func(fn func(http.ResponseWriter, *http.Request, *Machine)) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			m := h.localMachine(r.PathValue("mid"))
@@ -934,7 +937,7 @@ func (h *Manager) report() extwire.Report {
 		}
 		if d := h.desktopOf(m); d != nil {
 			x.Desktop = d
-			x.ScreenPort = x.ScreenPort || opensScreen(d) // a Linux desktop's VNC (#18142, desktop.go)
+			x.ScreenPort = x.ScreenPort || opensScreen(d) // a Linux or Windows desktop's VNC (desktop.go)
 		}
 		if x.Computer != nil || x.Browser != nil || x.IPhone != nil || x.Desktop != nil {
 			r.Machines[m.cfg.ID] = x
@@ -1288,4 +1291,40 @@ func handoffActor(a string) string {
 		return a
 	}
 	return "unknown"
+}
+
+// ExtensionBreakers returns read-only snapshots for managed extensions paused or backing off under host restart breakers.
+func (h *Manager) ExtensionBreakers(now time.Time) []breakerreg.Snapshot {
+	if h == nil || h.extensions == nil {
+		return breakerreg.SummarizeClosed("extension.host_restart", nil, breakerreg.DefaultMaxActive)
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	type item struct {
+		id   string
+		proc *host.Proc
+	}
+	ps := h.extensions
+	ps.mu.Lock()
+	list := make([]item, 0, len(ps.byID))
+	for id, hp := range ps.byID {
+		if hp != nil && hp.proc != nil {
+			list = append(list, item{id: id, proc: hp.proc})
+		}
+	}
+	ps.mu.Unlock()
+	var active []breakerreg.Snapshot
+	for _, it := range list {
+		rh := it.proc.RestartHealth()
+		oom := rh.SuspectedOOM()
+		if rh.Paused() {
+			reason := map[bool]string{false: "crash_loop_paused", true: "oom_breaker_paused"}[oom]
+			active = append(active, breakerreg.NewSnapshot("extension.host_restart", it.id, breakerreg.StatePaused, rh.LastExitAt(), reason))
+		} else if !rh.NextRetryAt().IsZero() && now.Before(rh.NextRetryAt()) {
+			reason := map[bool]string{false: "restart_backoff", true: "oom_restart_backoff"}[oom]
+			active = append(active, breakerreg.NewSnapshot("extension.host_restart", it.id, breakerreg.StateDegraded, rh.LastExitAt(), reason))
+		}
+	}
+	return breakerreg.SummarizeClosed("extension.host_restart", active, breakerreg.DefaultMaxActive)
 }

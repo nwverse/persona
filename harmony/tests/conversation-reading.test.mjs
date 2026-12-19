@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { TimelinePositionIndex } from '../entry/src/main/ets/core/ConversationTimeline.ts';
 import { planPinned, planPosition } from '../entry/src/main/ets/core/ConversationPlan.ts';
-import { measuredReadingBoundary, parseReadingAnchor, readingAnchorIndex, readingSizeClassChanges } from '../entry/src/main/ets/core/ConversationReading.ts';
+import { DirectionReadingCoordinator, DirectionReadingMemory, measuredReadingBoundary, parseReadingAnchor, readingAnchorIndex, readingSizeClassChanges } from '../entry/src/main/ets/core/ConversationReading.ts';
 
 test('a type change keeps the trailing edge of measured rows until the newest row is in range',()=>{
  const heights=[60,220,60,220,60,220,60,220];
@@ -23,7 +23,8 @@ test('reading returns to the same message after older and newer messages are ins
 test('a footer resize while navigating away cannot replace a manually settled reading position',async()=>{
  const Anchor=new Function('return '+stripTypeScriptTypes('class Anchor {'+['finishReadingMotion','saveReading'].map(method).join('\n')+'}'))();
  const v=new Anchor(),writes=[];
- Object.assign(v,{active:true,readingRestoring:false,scrollingByHand:true,scroller:{isAtEnd:()=>false},
+  Object.assign(v,{active:true,readingRestoring:false,scrollingByHand:true,scroller:{isAtEnd:()=>false},
+   readingGuard:new DirectionReadingCoordinator(new DirectionReadingMemory()),
    visibleReadingAnchor:()=>({id:'earlier',offset:-17,atEnd:false}),
    readingLease:{valid:()=>true,write:async v=>{writes.push(JSON.parse(v));}}});
  v.finishReadingMotion();v.anchor={id:'during-pop',offset:80,atEnd:false};v.saveReading();
@@ -108,15 +109,19 @@ function sourceTextBetween(start, end) {
  const until = source.indexOf(end,at); assert.notEqual(until,-1); return source.slice(at,until);
 }
 class Frame {constructor(action){this.action=action;}onFrame(){this.action();}}
-const Reading = new Function('ConversationMarkdownCache', 'ConversationFrame', 'Edge', 'ScrollAlign', 'LengthMetrics',
+const Reading = new Function('ConversationMarkdownCache', 'ConversationFrame', 'Edge', 'ScrollAlign', 'LengthMetrics', 'DirectionReadingCoordinator', 'DirectionReadingMemory',
   'return ' + stripTypeScriptTypes('class Reading {' + ['readingPrefix', 'retirePhoto', 'finishPhoto', 'syncReading',
     'relatedReadingPosition', 'restoreRelationAnchor', 'reachedLatest', 'followReading', 'jumpToLatest', 'visibleReadingAnchor', 'loadEarlier', 'feedContextChanged'].map(method).join('\n') + '}')
-)(class Cache {}, Frame, { Bottom: 1 }, { START: 1 }, { vp: value => value });
+)(class Cache {}, Frame, { Bottom: 1 }, { START: 1 }, { vp: value => value }, DirectionReadingCoordinator, DirectionReadingMemory);
 function fixture() {
   const v = new Reading(), frames = [], scrolls = [], readKeys = [];
   Object.assign(v, { lineIndexCache: new TimelinePositionIndex(), linesPosVersion: 0, takeReturnAnchor:()=>undefined, active: true, hiddenProcessAnchors: new Map(), readingKey: '', readingEpoch: 0,
+    readingGuard: new DirectionReadingCoordinator(new DirectionReadingMemory()),
     readingMotion: 0, inspectionRevision: 0, followEpoch: -1, lines: [], feed: { error: '', nextCursor: '' },
-    model: { selected: { kind: 'session' }, scope: () => 'owner', target: () => 'chat', hasMoreMessages: false,
+    // The real component owns a bounded auto-fill budget; these extracted-method harnesses exercise
+    // reading/paging behaviour, so keep the gate permissive here (the cap is tested in its own suite).
+    autoEarlierBudget: { reset() {}, allowAutoFill: () => true },
+    model: { selected: { kind: 'session', data: () => ({}) }, profile: { manager: '' }, scope: () => 'owner', target: () => 'chat', hasMoreMessages: false, transcriptHistory: () => v.lines,
       connected: true, captureView: key => { readKeys.push(key); return {read: async () => '', valid: () => true}; } },
     scroller: { scrollEdge: () => scrolls.push('bottom'), scrollBy: () => {} },
     getUIContext: () => ({ postFrameCallback: frame => frames.push(frame) }) });
@@ -198,8 +203,8 @@ test('reflow targets only an undisturbed manual reader in this foreground chat',
  }
  make().reflowReadingSize(1,3.2);assert.equal(seen.length,0);frames[0]();assert.equal(frames.length,0);assert.equal(seen.length,1);
 });
-const SavedReading=new Function('parseReadingAnchor','readingAnchorIndex','ConversationFrame','Edge','ScrollAlign','LengthMetrics','return '+stripTypeScriptTypes('class Reading {'+['readingProgress','showWelcome','readingPrefix','saveReading','syncReading','scheduleReading','restoreReading','visibleReadingAnchor','loadEarlier','feedContextChanged'].map(method).join('\n')+'}'))(parseReadingAnchor,readingAnchorIndex,Frame,{Bottom:1},{START:1},{vp:v=>v});
-function savedFixture(){let resolve;const read=new Promise(r=>resolve=r),frames=[],scrolls=[],writes=[];const v=new SavedReading();Object.assign(v,{active:true,readingKey:'',readingEpoch:0,readingRestoring:true,readingAnchorReady:false,readingFetching:false,readingCursors:new Set(),measuredRows:new Map(),precedingRows:new Map(),readingFailed:false,anchor:{id:'',offset:0,atEnd:true},lines:[],feed:{error:'',nextCursor:''},feedKey:'',model:{selected:{kind:'session'},scope:()=> 'owner',target:()=> 'chat',hasMoreMessages:false,transcriptHistoryReady:false,transcriptItems:()=>v.lines,connected:true,captureView:()=>({read:()=>read,valid:()=>true,write:async s=>writes.push(s)})},scroller:{scrollEdge:()=>scrolls.push('bottom'),scrollToIndex:i=>scrolls.push(i)},getUIContext:()=>({postFrameCallback:f=>frames.push(f)})});return {v,resolve,scrolls,writes,flush:async()=>{while(frames.length)frames.shift().onFrame();await Promise.resolve();}};}
+const SavedReading=new Function('parseReadingAnchor','readingAnchorIndex','ConversationFrame','Edge','ScrollAlign','LengthMetrics','DirectionReadingCoordinator','DirectionReadingMemory','return '+stripTypeScriptTypes('class Reading {'+['readingProgress','showWelcome','readingPrefix','saveReading','syncReading','scheduleReading','restoreReading','visibleReadingAnchor','loadEarlier','feedContextChanged'].map(method).join('\n')+'}'))(parseReadingAnchor,readingAnchorIndex,Frame,{Bottom:1},{START:1},{vp:v=>v},DirectionReadingCoordinator,DirectionReadingMemory);
+function savedFixture(){let resolve;const read=new Promise(r=>resolve=r),frames=[],scrolls=[],writes=[];const v=new SavedReading();Object.assign(v,{active:true,readingKey:'',readingEpoch:0,readingGuard:new DirectionReadingCoordinator(new DirectionReadingMemory()),readingRestoring:true,readingAnchorReady:false,readingFetching:false,readingCursors:new Set(),measuredRows:new Map(),precedingRows:new Map(),readingFailed:false,anchor:{id:'',offset:0,atEnd:true},lines:[],feed:{error:'',nextCursor:''},feedKey:'',model:{selected:{kind:'session',data:()=>({})},profile:{manager:''},scope:()=> 'owner',target:()=> 'chat',hasMoreMessages:false,transcriptHistoryReady:false,transcriptItems:()=>v.lines,transcriptHistory:()=>v.lines,connected:true,captureView:()=>({read:()=>read,valid:()=>true,write:async s=>writes.push(s)})},scroller:{scrollEdge:()=>scrolls.push('bottom'),scrollToIndex:i=>scrolls.push(i)},getUIContext:()=>({postFrameCallback:f=>frames.push(f)})});return {v,resolve,scrolls,writes,flush:async()=>{while(frames.length)frames.shift().onFrame();await Promise.resolve();}};}
 
 test('opening starts at the latest row without fetching a previous visit or waiting for history', async () => {
   const {v, readKeys, flush, scrolls} = fixture();
@@ -591,7 +596,8 @@ test('the next page is read once near the top, again after a failed read, and on
    ['readingPrefix','approachHistory','pullHistory','reachedEarliest','pageHistory'].map(method).join('\n')+'}'))(3000);
  const v=new Pager(),reads=[];
  Object.assign(v,{model:{selected:{kind:'session'},oldestTranscriptSeq:90,hasMoreMessages:true},feed:{},userScrolling:true,atEnd:false,
-   readingLoading:false,autoPageCursor:-1,earlierFailed:false,earlierFailedAt:0,firstVisibleIndex:6,loadEarlier:manual=>reads.push(manual)});
+   readingLoading:false,autoPageCursor:-1,earlierFailed:false,earlierFailedAt:0,firstVisibleIndex:6,
+   autoEarlierBudget:{allowAutoFill:()=>true},loadEarlier:manual=>reads.push(manual)});
  v.approachHistory(9);assert.deepEqual(reads,[],'moving toward the latest');
  v.approachHistory(5);assert.deepEqual(reads,[false]);
  v.firstVisibleIndex=5;v.approachHistory(4);assert.equal(reads.length,1,'one read per page');

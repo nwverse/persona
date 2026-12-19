@@ -2617,10 +2617,11 @@ const (
 	ErrorSourceMac     = "mac"
 	ErrorSourceWatch   = "watch"
 	ErrorSourceVision  = "vision"
+	ErrorSourceNode    = "node"
 )
 
 // ErrorSources are the values of ErrorSource, in order.
-var ErrorSources = []string{"hub", "manager", "web", "android", "ios", "mac", "watch", "vision"}
+var ErrorSources = []string{"hub", "manager", "web", "android", "ios", "mac", "watch", "vision", "node"}
 
 // ErrorKind: what an error report is: a caught exception, a crash (the app died), an ANR (it hung), a Go panic, an
 // error line of a log.
@@ -7207,8 +7208,11 @@ type ConnectorInboxThing struct {
 	// display name is not one. Optional: an older hub ignores it.
 	Mentioned bool `json:"mentioned,omitempty"`
 	// The thread as text, for triage, drafting and the AI twin.
-	Context string    `json:"context,omitempty"`
-	At      time.Time `json:"at,omitzero"`
+	Context         string                   `json:"context,omitempty"`
+	ContentCoverage ConnectorContentCoverage `json:"content_coverage,omitempty"`
+	// Short machine code explaining partial or opaque content extraction.
+	ContentCoverageReason string    `json:"content_coverage_reason,omitempty"`
+	At                    time.Time `json:"at,omitzero"`
 	// Marks the newest move: a different last adds to the open item.
 	Last string `json:"last,omitempty"`
 	// The previous connector program's cursor for this activity. An open item still holding it can take last without
@@ -7256,6 +7260,29 @@ type ConnectorInboxThing struct {
 	OwnerPromise         *ConnectorOwnerPromise  `json:"owner_promise,omitempty"`
 	OwnerResponse        *ConnectorOwnerResponse `json:"owner_response,omitempty"`
 	Channel              *ConnectorThingChannel  `json:"channel,omitempty"`
+}
+
+// ConnectorContentCoverage: worst extracted visibility across the item's new activity batch (opaque > partial >
+// full).
+// A value this side does not know keeps its raw string and is not Valid.
+type ConnectorContentCoverage string
+
+const (
+	ConnectorContentCoverageFull    ConnectorContentCoverage = "full"
+	ConnectorContentCoveragePartial ConnectorContentCoverage = "partial"
+	ConnectorContentCoverageOpaque  ConnectorContentCoverage = "opaque"
+)
+
+// ConnectorContentCoverages are the values of ConnectorContentCoverage, in order.
+var ConnectorContentCoverages = []ConnectorContentCoverage{ConnectorContentCoverageFull, ConnectorContentCoveragePartial, ConnectorContentCoverageOpaque}
+
+// Valid reports whether v is one of ConnectorContentCoverages.
+func (v ConnectorContentCoverage) Valid() bool {
+	switch v {
+	case ConnectorContentCoverageFull, ConnectorContentCoveragePartial, ConnectorContentCoverageOpaque:
+		return true
+	}
+	return false
 }
 
 // ConnectorCommitOID: an observed Git commit object ID (SHA), not an entity identifier; empty means unknown.
@@ -7711,9 +7738,11 @@ type ConnectorReactionOperator struct {
 
 // ConnectorMessageReaction: one emoji reaction type and its operators on an archived message.
 type ConnectorMessageReaction struct {
-	Key       string                      `json:"key"`
-	Label     string                      `json:"label,omitempty"`
-	Count     int                         `json:"count,omitempty"`
+	Key   string `json:"key"`
+	Label string `json:"label,omitempty"`
+	Count int    `json:"count,omitempty"`
+	// Whether the owner placed this reaction, even when operator details are omitted or truncated.
+	Mine      bool                        `json:"mine,omitempty"`
 	Operators []ConnectorReactionOperator `json:"operators,omitempty"`
 }
 
@@ -7905,14 +7934,16 @@ type ConnectorKBItem struct {
 	// The store's: who owns a controlled document (kb.put_doc). A connector's is ignored.
 	Writer *ConnectorKBDocWriter `json:"writer,omitempty"`
 	// Every place the content was read from.
-	Sources      []ConnectorKBSourceRef `json:"sources,omitempty"`
-	Importance   string                 `json:"importance,omitempty"`
-	Relevance    int                    `json:"relevance,omitempty"`
-	Tags         []string               `json:"tags,omitempty"`
-	Locked       bool                   `json:"locked,omitempty"`
-	TaggedAt     time.Time              `json:"tagged_at,omitzero"`
-	Pinned       string                 `json:"pinned,omitempty"`
-	LockedFields []string               `json:"locked_fields,omitempty"`
+	Sources    []ConnectorKBSourceRef `json:"sources,omitempty"`
+	Importance string                 `json:"importance,omitempty"`
+	Relevance  int                    `json:"relevance,omitempty"`
+	Tags       []string               `json:"tags,omitempty"`
+	// Add-only sensitive-information categories attached by policy inspection, kept apart from tags.
+	SensitiveCategories []string  `json:"sensitive_categories,omitempty"`
+	Locked              bool      `json:"locked,omitempty"`
+	TaggedAt            time.Time `json:"tagged_at,omitzero"`
+	Pinned              string    `json:"pinned,omitempty"`
+	LockedFields        []string  `json:"locked_fields,omitempty"`
 	// The store's: which extension holds a locked field. A connector's is ignored.
 	Provenance map[string]ConnectorKBProvenance `json:"provenance,omitempty"`
 	// The store's: the links the user removed, by list. A connector's is ignored.

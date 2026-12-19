@@ -72,6 +72,49 @@ func TestValidateUnreadQuietSettings(t *testing.T) {
 	}
 }
 
+func TestDeliveredResultUsesExactTurnAndQuietSafeguards(t *testing.T) {
+	row := quietRow("result", func(s *proto.Session) {
+		s.Rev = 17
+		s.Hierarchy.RuntimeFollowup = true
+	})
+	ctx := NewUnreadQuietContext(time.Time{}, UnreadQuietPolicy{HideBackgroundUnread: true},
+		func(string) (time.Time, bool) { return time.Time{}, true }, nil, nil, nil)
+	if ShouldQuietUnread(&row, ctx) {
+		t.Fatal("completion without a receipt folded")
+	}
+	ctx = ctx.WithDelivery(func(id string, rev int64, at time.Time) bool {
+		return id == row.SessionID && rev == row.Rev && at.Equal(row.UpdatedAt)
+	})
+	if ok, why := ClassifyUnreadQuiet(&row, ctx); !ok || why != "delivered" {
+		t.Fatalf("delivered final turn: %v, %q", ok, why)
+	}
+	for name, edit := range map[string]func(*proto.Session){
+		"new revision":      func(s *proto.Session) { s.Rev++ },
+		"new timestamp":     func(s *proto.Session) { s.UpdatedAt = s.UpdatedAt.Add(time.Nanosecond) },
+		"different session": func(s *proto.Session) { s.SessionID = "other" },
+		"external activity": func(s *proto.Session) { s.SetExternalTurn(true) },
+		"direct assistant":  func(s *proto.Session) { s.Assistant = true },
+		"handoff":           func(s *proto.Session) { s.Title = "Handover: take over" },
+		"question":          func(s *proto.Session) { s.LastText = "Continue?" },
+		"working":           func(s *proto.Session) { s.Status = proto.StatusWorking },
+		"approval":          func(s *proto.Session) { s.PendingInteractions = 1 },
+		"failure":           func(s *proto.Session) { s.TurnError = "failed" },
+		"undelivered":       func(s *proto.Session) { s.Undelivered = &[]proto.UndeliveredMessage{{Text: "retry"}} },
+	} {
+		candidate := row
+		edit(&candidate)
+		if ShouldQuietUnread(&candidate, ctx) {
+			t.Errorf("%s folded", name)
+		}
+	}
+	for _, known := range []bool{true, false} {
+		ctx.ownerMsgAt = func(string) (time.Time, bool) { return row.UpdatedAt.Add(time.Minute), known }
+		if ShouldQuietUnread(&row, ctx) {
+			t.Fatalf("owner engagement known=%t did not veto delivery", known)
+		}
+	}
+}
+
 func TestHideRoutineTaskUnread(t *testing.T) {
 	unattended := func(string) (time.Time, bool) { return time.Time{}, true }
 	unprotected := func(string) (bool, bool) { return false, true }
@@ -456,6 +499,28 @@ func TestAssistantProtectedCompleteEvidencePinsAndSupervisor(t *testing.T) {
 	}
 	if !InboxChanged(map[string]bool{"i1": true}, map[string]bool{"i1": true, "i2": true}) || InboxChanged(map[string]bool{"i1": true}, map[string]bool{"i1": true}) {
 		t.Fatal("InboxChanged did not detect inbox change")
+	}
+	// With every rule off only the supervised tasks' quiet Unread is read of a snapshot; readiness, protection and
+	// inbox changes republish the lists only while a rule reads them.
+	supervised := &assistantwire.Profile{Main: "m1", SupervisedTasksQuietUnread: true}
+	inbox := map[string]bool{"i1": true}
+	if UnreadInputsChanged(false, false, true, nil, p2, nil, inbox) || UnreadInputsChanged(false, true, true, p1, p2, nil, nil) {
+		t.Fatal("a snapshot republished every list for inputs no rule reads")
+	}
+	if !UnreadInputsChanged(false, true, true, p1, supervised, nil, nil) || !UnreadInputsChanged(false, true, true, nil, supervised, nil, nil) {
+		t.Fatal("supervised quiet Unread changed without a republish")
+	}
+	for _, c := range []struct {
+		oldReady bool
+		old, cur *assistantwire.Profile
+		oldInbox map[string]bool
+	}{{false, p1, p1, inbox}, {true, p1, p2, inbox}, {true, p1, p1, nil}} {
+		if !UnreadInputsChanged(true, c.oldReady, true, c.old, c.cur, c.oldInbox, inbox) {
+			t.Fatalf("a rule on: %+v did not republish", c)
+		}
+	}
+	if UnreadInputsChanged(true, true, true, p1, p1, inbox, inbox) {
+		t.Fatal("an unchanged snapshot republished every list")
 	}
 }
 
