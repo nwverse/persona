@@ -8,48 +8,74 @@ import (
 
 // Request is the evaluation input for operator-defined command-gate rules. It is the
 // exported shape of the internal commandGateRuleRequest; the node root builds it from the
-// surrounding Lark classification and its inbox secret-path guard.
+// surrounding Lark classification and its inbox secret-path guard. Its fields stay
+// unexported: a new library package starts with no exported-field records, and callers
+// construct it through NewRequest.
 type Request struct {
-	RawCommand      string
-	AnalysisCommand string
-	Cwd             string
-	Home            string
-	// PathEnv overrides the ambient PATH used to resolve bare executables. Empty means the
+	rawCommand      string
+	analysisCommand string
+	cwd             string
+	home            string
+	// pathEnv overrides the ambient PATH used to resolve bare executables. Empty means the
 	// process PATH is read.
-	PathEnv        string
-	PermissionMode string
-	// AllowEligible reports whether the surrounding gate permits any custom allow rule to
+	pathEnv        string
+	permissionMode string
+	// allowEligible reports whether the surrounding gate permits any custom allow rule to
 	// apply: non-plan mode, no unknown/dynamic/unparsed/unsure classification, and no gated
 	// connector touch.
-	AllowEligible bool
-	// SecretCheck optionally flags sensitive/credential paths (the node root supplies its
+	allowEligible bool
+	// secretCheck optionally flags sensitive/credential paths (the node root supplies its
 	// inbox secret-path decision).
-	SecretCheck func(rawPath, cwd string) bool
+	secretCheck func(rawPath, cwd string) bool
+}
+
+// NewRequest builds a Request from the node gate's extracted inputs.
+func NewRequest(rawCommand, analysisCommand, cwd, home, pathEnv, permissionMode string, allowEligible bool, secretCheck func(rawPath, cwd string) bool) Request {
+	return Request{
+		rawCommand:      rawCommand,
+		analysisCommand: analysisCommand,
+		cwd:             cwd,
+		home:            home,
+		pathEnv:         pathEnv,
+		permissionMode:  permissionMode,
+		allowEligible:   allowEligible,
+		secretCheck:     secretCheck,
+	}
 }
 
 // Verdict is a matched rule together with the action and the conservative (uncertain) flag
-// that drives confirm-vs-deny escalation.
+// that drives confirm-vs-deny escalation. Fields are unexported; read them through the
+// accessors so the package adds no exported-field record.
 type Verdict struct {
-	Rule         proto.CommandGateRule
-	Action       proto.CommandGateAction
-	Conservative bool
+	rule         proto.CommandGateRule
+	action       proto.CommandGateAction
+	conservative bool
 }
+
+// Rule returns the matched rule.
+func (v Verdict) Rule() proto.CommandGateRule { return v.rule }
+
+// Action returns the rule's action.
+func (v Verdict) Action() proto.CommandGateAction { return v.action }
+
+// Conservative reports the conservative confirm escalation.
+func (v Verdict) Conservative() bool { return v.conservative }
 
 // Match evaluates the compiled rule matrix against req and returns the first effective
 // verdict under the non-shadowing / fail-closed precedence documented in the package
 // charter. The boolean reports whether any rule matched.
 func Match(rules []proto.CommandGateRule, req Request) (Verdict, bool) {
 	v, ok := matchCommandGateRules(rules, commandGateRuleRequest{
-		rawCommand:      req.RawCommand,
-		analysisCommand: req.AnalysisCommand,
-		cwd:             req.Cwd,
-		home:            req.Home,
-		pathEnv:         req.PathEnv,
-		permissionMode:  req.PermissionMode,
-		allowEligible:   req.AllowEligible,
-		secretCheck:     req.SecretCheck,
+		rawCommand:      req.rawCommand,
+		analysisCommand: req.analysisCommand,
+		cwd:             req.cwd,
+		home:            req.home,
+		pathEnv:         req.pathEnv,
+		permissionMode:  req.permissionMode,
+		allowEligible:   req.allowEligible,
+		secretCheck:     req.secretCheck,
 	})
-	return Verdict{Rule: v.rule, Action: v.action, Conservative: v.conservative}, ok
+	return Verdict{rule: v.rule, action: v.action, conservative: v.conservative}, ok
 }
 
 // TouchesGatedConnector reports whether a parsed Lark verdict, the command text or a found

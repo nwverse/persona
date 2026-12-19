@@ -1,4 +1,4 @@
-package cmdrules
+package node
 
 import (
 	"os"

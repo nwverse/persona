@@ -23,19 +23,55 @@ type OffLimits func(path string) error
 // Engine is the node-independent Inbox policy decision core. The node root supplies the
 // filesystem/security boundary it owns (home, resolution, off-limits and the assembled deny
 // pattern lists); the rule orchestration itself lives here so it is testable without a Node.
+// Its fields are unexported and built through NewEngine with Option values, so the package
+// adds no exported-field record.
 type Engine struct {
-	// Home is the node home used for "~" expansion.
-	Home string
-	// Resolve follows symlinks like Node.realPath. Must not be nil in production.
-	Resolve Resolver
-	// OffLimits mirrors Node.offLimits. Must not be nil in production.
-	OffLimits OffLimits
-	// SecretPatterns returns the current slash-normalized credential deny patterns.
-	SecretPatterns func() []string
-	// AgyRoots returns the Antigravity data roots for the own-steps exception.
-	AgyRoots func() []string
-	// MemoryPatterns returns the shared-memory deny patterns for the given session cwds.
-	MemoryPatterns func(cwds ...string) []string
+	// home is the node home used for "~" expansion.
+	home string
+	// resolve follows symlinks like Node.realPath. Must not be nil in production.
+	resolve Resolver
+	// offLimits mirrors Node.offLimits. Must not be nil in production.
+	offLimits OffLimits
+	// secretPatterns returns the current slash-normalized credential deny patterns.
+	secretPatterns func() []string
+	// agyRoots returns the Antigravity data roots for the own-steps exception.
+	agyRoots func() []string
+	// memoryPatterns returns the shared-memory deny patterns for the given session cwds.
+	memoryPatterns func(cwds ...string) []string
+}
+
+// Option configures an Engine at construction.
+type Option func(*Engine)
+
+// WithHome sets the node home used for "~" expansion.
+func WithHome(home string) Option { return func(e *Engine) { e.home = home } }
+
+// WithResolver sets the symlink resolver.
+func WithResolver(resolve Resolver) Option { return func(e *Engine) { e.resolve = resolve } }
+
+// WithOffLimits sets the resolved-path off-limits checker.
+func WithOffLimits(offLimits OffLimits) Option { return func(e *Engine) { e.offLimits = offLimits } }
+
+// WithSecretPatterns supplies the credential deny patterns.
+func WithSecretPatterns(secretPatterns func() []string) Option {
+	return func(e *Engine) { e.secretPatterns = secretPatterns }
+}
+
+// WithAgyRoots supplies the Antigravity data roots.
+func WithAgyRoots(agyRoots func() []string) Option { return func(e *Engine) { e.agyRoots = agyRoots } }
+
+// WithMemoryPatterns supplies the shared-memory deny patterns.
+func WithMemoryPatterns(memoryPatterns func(cwds ...string) []string) Option {
+	return func(e *Engine) { e.memoryPatterns = memoryPatterns }
+}
+
+// NewEngine builds an Engine from the supplied boundary options.
+func NewEngine(opts ...Option) *Engine {
+	e := &Engine{}
+	for _, opt := range opts {
+		opt(e)
+	}
+	return e
 }
 
 // ResolveBaseDir expands and resolves a base directory for payload cwd/path fields. bad is true
@@ -44,7 +80,7 @@ func (e *Engine) ResolveBaseDir(raw, fallbackBase string) ([]string, bool) {
 	if raw == "" {
 		return nil, false
 	}
-	uncleanedList, bad := UncleanedCandidates(raw, fallbackBase, e.Home)
+	uncleanedList, bad := UncleanedCandidates(raw, fallbackBase, e.home)
 	if bad {
 		return nil, true
 	}
@@ -62,7 +98,7 @@ func (e *Engine) ResolveBaseDir(raw, fallbackBase string) ([]string, bool) {
 		add(uncleaned)
 		add(clean)
 		for _, probe := range []string{uncleaned, clean} {
-			if real, err := e.Resolve(probe); err != nil {
+			if real, err := e.resolve(probe); err != nil {
 				if errors.Is(err, ErrOffLimits) || errors.Is(err, ErrTooManyLinks) {
 					return nil, true
 				}
@@ -82,7 +118,7 @@ func (e *Engine) SecretPathDeniedFor(own OwnSteps, rawPath, baseCwd string, recu
 	if rawPath == "" {
 		return false
 	}
-	uncleanedList, bad := UncleanedCandidates(rawPath, baseCwd, e.Home)
+	uncleanedList, bad := UncleanedCandidates(rawPath, baseCwd, e.home)
 	if bad {
 		return true
 	}
@@ -99,7 +135,7 @@ func (e *Engine) SecretPathDeniedFor(own OwnSteps, rawPath, baseCwd string, recu
 		}
 		// Resolve symlinks on the UNCLEANED path first so symlink + ".." cannot escape lexical cleaning.
 		for _, probe := range []string{uncleaned, clean} {
-			if real, err := e.Resolve(probe); err != nil {
+			if real, err := e.resolve(probe); err != nil {
 				if errors.Is(err, ErrOffLimits) || errors.Is(err, ErrTooManyLinks) {
 					return true
 				}
@@ -111,10 +147,10 @@ func (e *Engine) SecretPathDeniedFor(own OwnSteps, rawPath, baseCwd string, recu
 			}
 		}
 	}
-	patterns := e.SecretPatterns()
-	open := OpenOwnSteps(own, candidates, e.AgyRoots())
+	patterns := e.secretPatterns()
+	open := OpenOwnSteps(own, candidates, e.agyRoots())
 	for _, cand := range candidates {
-		if errors.Is(e.OffLimits(cand), ErrOffLimits) {
+		if errors.Is(e.offLimits(cand), ErrOffLimits) {
 			return true
 		}
 		if recursive && SensitiveVirtualRoot(cand) {
@@ -247,7 +283,7 @@ func (e *Engine) SharedMemoryPath(rawPath, baseCwd string, sessionCwds ...string
 	if rawPath == "" {
 		return false
 	}
-	uncleanedList, _ := UncleanedCandidates(rawPath, baseCwd, e.Home)
+	uncleanedList, _ := UncleanedCandidates(rawPath, baseCwd, e.home)
 	if len(uncleanedList) == 0 {
 		return false
 	}
@@ -260,13 +296,13 @@ func (e *Engine) SharedMemoryPath(rawPath, baseCwd string, sessionCwds ...string
 			}
 		}
 		for _, probe := range []string{uncleaned, clean} {
-			if real, err := e.Resolve(probe); err == nil && real != "" && !slices.Contains(candidates, real) {
+			if real, err := e.resolve(probe); err == nil && real != "" && !slices.Contains(candidates, real) {
 				candidates = append(candidates, real)
 			}
 		}
 	}
 	cwds := append(cloneStrings(sessionCwds), baseCwd)
-	patterns := e.MemoryPatterns(cwds...)
+	patterns := e.memoryPatterns(cwds...)
 	for _, cand := range candidates {
 		for _, pat := range patterns {
 			if DenyPatternMatches(cand, pat) {

@@ -33,12 +33,12 @@ func TestRapidExactDenyStaysDenyUnderSuffixAndPadding(t *testing.T) {
 		if suffix != "" {
 			cmd += " " + suffix
 		}
-		v, ok := cmdrules.Match(rules, cmdrules.Request{RawCommand: cmd, PermissionMode: proto.ModeDefault, AllowEligible: true})
+		v, ok := cmdrules.Match(rules, cmdrules.NewRequest(cmd, "", "", "", "", proto.ModeDefault, true, nil))
 		if !ok {
 			rt.Fatalf("exact static deny prefix did not match for %q", cmd)
 		}
-		if v.Action != proto.CommandGateActionDeny || v.Conservative {
-			rt.Fatalf("exact deny for %q = action %s conservative %v, want deny/exact", cmd, v.Action, v.Conservative)
+		if v.Action() != proto.CommandGateActionDeny || v.Conservative() {
+			rt.Fatalf("exact deny for %q = action %s conservative %v, want deny/exact", cmd, v.Action(), v.Conservative())
 		}
 	})
 }
@@ -67,17 +67,15 @@ func TestRapidDenySurvivesShellWrappersAndCompounds(t *testing.T) {
 		target := rapid.StringMatching(`[A-Za-z0-9_./-]{1,12}`).Draw(rt, "target")
 		inner := "rm -rf " + target
 		cmd := w.cmd(inner)
-		v, ok := cmdrules.Match(denyRmRfRules(), cmdrules.Request{
-			RawCommand: cmd, PermissionMode: proto.ModeDefault, AllowEligible: true,
-		})
+		v, ok := cmdrules.Match(denyRmRfRules(), cmdrules.NewRequest(cmd, "", "", "", "", proto.ModeDefault, true, nil))
 		if !ok {
 			rt.Fatalf("wrapper %s produced no verdict for %q (want a tightening match)", w.name, cmd)
 		}
-		if v.Action == proto.CommandGateActionAllow {
+		if v.Action() == proto.CommandGateActionAllow {
 			rt.Fatalf("wrapper %s allowed denied command %q", w.name, cmd)
 		}
-		if v.Action != proto.CommandGateActionDeny && v.Action != proto.CommandGateActionConfirm {
-			rt.Fatalf("wrapper %s returned unexpected action %s for %q", w.name, v.Action, cmd)
+		if v.Action() != proto.CommandGateActionDeny && v.Action() != proto.CommandGateActionConfirm {
+			rt.Fatalf("wrapper %s returned unexpected action %s for %q", w.name, v.Action(), cmd)
 		}
 	})
 }
@@ -90,16 +88,17 @@ func TestRapidIneligibleAllowNeverShadowsDeny(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		target := rapid.StringMatching(`[A-Za-z0-9_./-]{1,12}`).Draw(rt, "target")
 		reason := rapid.SampledFrom([]string{"ineligible", "plan"}).Draw(rt, "reason")
-		req := cmdrules.Request{RawCommand: "rm -rf " + target, PermissionMode: proto.ModeDefault, AllowEligible: true}
-		switch reason {
-		case "ineligible":
-			req.AllowEligible = false
-		case "plan":
-			req.PermissionMode = proto.ModePlan
+		mode := proto.ModeDefault
+		allowEligible := true
+		if reason == "ineligible" {
+			allowEligible = false
+		} else {
+			mode = proto.ModePlan
 		}
+		req := cmdrules.NewRequest("rm -rf "+target, "", "", "", "", mode, allowEligible, nil)
 		v, ok := cmdrules.Match(rules, req)
-		if !ok || v.Action != proto.CommandGateActionDeny {
-			rt.Fatalf("allow must not shadow deny under %s: ok=%v action=%s", reason, ok, v.Action)
+		if !ok || v.Action() != proto.CommandGateActionDeny {
+			rt.Fatalf("allow must not shadow deny under %s: ok=%v action=%s", reason, ok, v.Action())
 		}
 	})
 }
@@ -120,8 +119,8 @@ func TestRapidWriteRedirectionNeverAllowedWithoutPathGlob(t *testing.T) {
 		op := rapid.SampledFrom([]string{">", ">>", ">|"}).Draw(rt, "op")
 		msg := rapid.StringMatching(`[A-Za-z0-9 ]{1,8}`).Draw(rt, "msg")
 		cmd := "echo " + strings.TrimSpace(msg) + " " + op + " " + target
-		v, ok := cmdrules.Match(rules, cmdrules.Request{RawCommand: cmd, PermissionMode: proto.ModeDefault, AllowEligible: true})
-		if ok && v.Action == proto.CommandGateActionAllow {
+		v, ok := cmdrules.Match(rules, cmdrules.NewRequest(cmd, "", "", "", "", proto.ModeDefault, true, nil))
+		if ok && v.Action() == proto.CommandGateActionAllow {
 			rt.Fatalf("write redirection %q was allowed by an unconstrained echo allow", cmd)
 		}
 	})
@@ -142,14 +141,14 @@ func TestRapidDynamicDenyIsFailClosed(t *testing.T) {
 	}
 	rapid.Check(t, func(rt *rapid.T) {
 		cmd := rapid.SampledFrom(forms).Draw(rt, "cmd")
-		v, ok := cmdrules.Match(rules, cmdrules.Request{RawCommand: cmd, PermissionMode: proto.ModeDefault, AllowEligible: true})
-		if ok && v.Action == proto.CommandGateActionAllow {
+		v, ok := cmdrules.Match(rules, cmdrules.NewRequest(cmd, "", "", "", "", proto.ModeDefault, true, nil))
+		if ok && v.Action() == proto.CommandGateActionAllow {
 			rt.Fatalf("dynamic denied executable %q was allowed", cmd)
 		}
 		// The engine either conservatively confirms (tightening) or, for a form it cannot
 		// associate at all, returns no match; it must never return an allow.
-		if ok && v.Action != proto.CommandGateActionConfirm && v.Action != proto.CommandGateActionDeny {
-			rt.Fatalf("dynamic denied executable %q returned %s", cmd, v.Action)
+		if ok && v.Action() != proto.CommandGateActionConfirm && v.Action() != proto.CommandGateActionDeny {
+			rt.Fatalf("dynamic denied executable %q returned %s", cmd, v.Action())
 		}
 	})
 }

@@ -16,15 +16,15 @@ import (
 func cleanResolver(p string) (string, error) { return filepath.Clean(p), nil }
 
 func secretEngine() *inboxpolicy.Engine {
-	return &inboxpolicy.Engine{
-		Home:      "/home/tester",
-		Resolve:   cleanResolver,
-		OffLimits: func(string) error { return nil },
-		SecretPatterns: func() []string {
+	return inboxpolicy.NewEngine(
+		inboxpolicy.WithHome("/home/tester"),
+		inboxpolicy.WithResolver(cleanResolver),
+		inboxpolicy.WithOffLimits(func(string) error { return nil }),
+		inboxpolicy.WithSecretPatterns(func() []string {
 			return []string{"/secretroot/**", "/home/tester/.persona/secret.key"}
-		},
-		AgyRoots: func() []string { return nil },
-	}
+		}),
+		inboxpolicy.WithAgyRoots(func() []string { return nil }),
+	)
 }
 
 // TestRapidSecretPathDeniedAcrossTraversalSpellings is the anti-traversal invariant: every
@@ -95,13 +95,13 @@ func TestRapidExactSecretFileDeniedEveryCandidateForm(t *testing.T) {
 // tools touching a shared-memory directory are denied for any traversal spelling, Bash is left
 // to the command gate, and paths outside the memory roots are allowed.
 func TestRapidSharedMemoryMatrix(t *testing.T) {
-	e := &inboxpolicy.Engine{
-		Home:    "/home/tester",
-		Resolve: cleanResolver,
-		MemoryPatterns: func(...string) []string {
+	e := inboxpolicy.NewEngine(
+		inboxpolicy.WithHome("/home/tester"),
+		inboxpolicy.WithResolver(cleanResolver),
+		inboxpolicy.WithMemoryPatterns(func(...string) []string {
 			return []string{"/home/tester/.persona/assistant/memory/**", "/work/proj/.memory/**"}
-		},
-	}
+		}),
+	)
 	rapid.Check(t, func(rt *rapid.T) {
 		underMemory := rapid.Bool().Draw(rt, "underMemory")
 		tool := rapid.SampledFrom([]string{"Write", "Edit", "MultiEdit", "NotebookEdit", "Read", "grep"}).Draw(rt, "tool")
@@ -129,13 +129,13 @@ func TestRapidSharedMemoryMatrix(t *testing.T) {
 // TestRapidBashNeverMemoryDeniedByPathGuard keeps the boundary: Bash/run_command is owned by
 // the command gate and must never be short-circuited by the memory path guard.
 func TestRapidBashNeverMemoryDeniedByPathGuard(t *testing.T) {
-	e := &inboxpolicy.Engine{
-		Home:    "/home/tester",
-		Resolve: cleanResolver,
-		MemoryPatterns: func(...string) []string {
+	e := inboxpolicy.NewEngine(
+		inboxpolicy.WithHome("/home/tester"),
+		inboxpolicy.WithResolver(cleanResolver),
+		inboxpolicy.WithMemoryPatterns(func(...string) []string {
 			return []string{"/home/tester/.persona/assistant/memory/**"}
-		},
-	}
+		}),
+	)
 	rapid.Check(t, func(rt *rapid.T) {
 		tool := rapid.SampledFrom([]string{"bash", "Bash", "run_command"}).Draw(rt, "tool")
 		payload, _ := json.Marshal(map[string]string{"command": "cat /home/tester/.persona/assistant/memory/MEMORY.md"})

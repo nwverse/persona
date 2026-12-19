@@ -167,7 +167,7 @@ func inboxOwnStepsFor(runtimeID, sessionID, toolName string) inboxOwnSteps {
 	if !ok {
 		return inboxOwnSteps{}
 	}
-	return inboxOwnSteps{Conversation: conversation}
+	return inboxpolicy.NewOwnSteps(conversation)
 }
 
 // inboxAgyRoots are the Antigravity CLI data directories whose credentials and Persona policy folders are closed to
@@ -260,7 +260,7 @@ func (n *Node) inboxSecretDenyEntries(includeAgy bool) []inboxSecretEntry {
 func inboxCoreEntries(entries []inboxSecretEntry) []inboxpolicy.SecretEntry {
 	out := make([]inboxpolicy.SecretEntry, 0, len(entries))
 	for _, e := range entries {
-		out = append(out, inboxpolicy.SecretEntry{Path: e.path, Directory: e.directory})
+		out = append(out, inboxpolicy.NewSecretEntry(e.path, e.directory))
 	}
 	return out
 }
@@ -343,9 +343,9 @@ func (n *Node) inboxSharedMemoryDenyPaths(cwds ...string) []string {
 // Node sentinel errors are mapped to the package's fail-closed sentinels so the core can use
 // errors.Is without importing internal/node.
 func (n *Node) inboxPolicyEngine() *inboxpolicy.Engine {
-	return &inboxpolicy.Engine{
-		Home: n.home,
-		Resolve: func(p string) (string, error) {
+	return inboxpolicy.NewEngine(
+		inboxpolicy.WithHome(n.home),
+		inboxpolicy.WithResolver(func(p string) (string, error) {
 			real, err := n.realPath(p)
 			if err != nil {
 				if errors.Is(err, errOffLimits) {
@@ -357,17 +357,17 @@ func (n *Node) inboxPolicyEngine() *inboxpolicy.Engine {
 				return real, err
 			}
 			return real, nil
-		},
-		OffLimits: func(p string) error {
+		}),
+		inboxpolicy.WithOffLimits(func(p string) error {
 			if err := n.offLimits(p); err != nil && errors.Is(err, errOffLimits) {
 				return inboxpolicy.ErrOffLimits
 			}
 			return nil
-		},
-		SecretPatterns: n.inboxAgySecretDenyPaths,
-		AgyRoots:       n.inboxAgyRoots,
-		MemoryPatterns: n.inboxSharedMemoryDenyPaths,
-	}
+		}),
+		inboxpolicy.WithSecretPatterns(n.inboxAgySecretDenyPaths),
+		inboxpolicy.WithAgyRoots(n.inboxAgyRoots),
+		inboxpolicy.WithMemoryPatterns(n.inboxSharedMemoryDenyPaths),
+	)
 }
 
 func (n *Node) isInboxSharedMemoryPath(rawPath, baseCwd string, sessionCwds ...string) bool {

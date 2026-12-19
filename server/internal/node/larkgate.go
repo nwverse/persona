@@ -164,21 +164,22 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 		}
 		if !customRuleChecked {
 			customRuleChecked = true
-			customVerdict, customRuleOK = cmdrules.Match(effectivePolicy.Rules, cmdrules.Request{
-				RawCommand:      command,
-				AnalysisCommand: analysisCommand,
-				Cwd:             cwd,
-				Home:            n.home,
-				PermissionMode:  mode,
-				AllowEligible:   allowEligible,
-				SecretCheck:     n.inboxSecretPathDeniedIn,
-			})
+			customVerdict, customRuleOK = cmdrules.Match(effectivePolicy.Rules, cmdrules.NewRequest(
+				command,
+				analysisCommand,
+				cwd,
+				n.home,
+				"",
+				mode,
+				allowEligible,
+				n.inboxSecretPathDeniedIn,
+			))
 		}
 		return customVerdict, customRuleOK
 	}
 	customRuleTightens := func() bool {
 		verdict, ok := evalCustomRule()
-		return ok && (verdict.Action == proto.CommandGateActionDeny || verdict.Action == proto.CommandGateActionConfirm)
+		return ok && (verdict.Action() == proto.CommandGateActionDeny || verdict.Action() == proto.CommandGateActionConfirm)
 	}
 	if !writeRestricted && !remote && v.Deny == "" && !v.Unparsed && !v.Unsure && len(v.Calls) == 0 && len(v.Unread) == 1 && !customRuleTightens() {
 		g := cfg.Gates[v.Unread[0]]
@@ -207,16 +208,16 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 				return larkCheckOutcome{decision: "deny", reason: i18n.T(i18n.From(ctx), "node-larkgate.runtime_denied")}, nil
 			}
 		}
-		if verdict, ok := evalCustomRule(); ok && verdict.Action != proto.CommandGateActionAllow {
+		if verdict, ok := evalCustomRule(); ok && verdict.Action() != proto.CommandGateActionAllow {
 			lang := i18n.From(ctx)
-			if verdict.Action == proto.CommandGateActionDeny {
+			if verdict.Action() == proto.CommandGateActionDeny {
 				return larkCheckOutcome{
 					decision:   "deny",
-					reason:     cmdrules.FormatDenyReason(lang, verdict.Rule),
+					reason:     cmdrules.FormatDenyReason(lang, verdict.Rule()),
 					reasonCode: "custom_rule_denied",
 				}, nil
 			}
-			return n.confirmCustomRule(ctx, snapshot, cfg, session, ix, v, command, analysisCommand, proto.CommandGate{}, false, false, confirmWrites, verdict.Rule)
+			return n.confirmCustomRule(ctx, snapshot, cfg, session, ix, v, command, analysisCommand, proto.CommandGate{}, false, false, confirmWrites, verdict.Rule())
 		}
 		return larkCheckOutcome{}, nil
 	}
@@ -275,8 +276,8 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 		}
 	}
 	if writeRestricted {
-		if verdict, ok := evalCustomRule(); ok && verdict.Action == proto.CommandGateActionDeny {
-			return larkCheckOutcome{decision: "deny", reason: cmdrules.FormatDenyReason(i18n.From(ctx), verdict.Rule),
+		if verdict, ok := evalCustomRule(); ok && verdict.Action() == proto.CommandGateActionDeny {
+			return larkCheckOutcome{decision: "deny", reason: cmdrules.FormatDenyReason(i18n.From(ctx), verdict.Rule()),
 				reasonCode: "custom_rule_denied"}, nil
 		}
 		// Connector policy still owns outward calls. Layer 1 may tighten the
@@ -294,22 +295,22 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	// Level 0/1 hard security redlines and before Full access auto-approve and canRelaxNonGatedBypassScript.
 	if verdict, ok := evalCustomRule(); ok {
 		lang := i18n.From(ctx)
-		switch verdict.Action {
+		switch verdict.Action() {
 		case proto.CommandGateActionDeny:
 			return larkCheckOutcome{
 				decision:   "deny",
-				reason:     cmdrules.FormatDenyReason(lang, verdict.Rule),
+				reason:     cmdrules.FormatDenyReason(lang, verdict.Rule()),
 				reasonCode: "custom_rule_denied",
 			}, nil
 		case proto.CommandGateActionConfirm:
-			return n.confirmCustomRule(ctx, snapshot, cfg, session, ix, v, command, analysisCommand, g, write, knownGateWrite, confirmWrites, verdict.Rule)
+			return n.confirmCustomRule(ctx, snapshot, cfg, session, ix, v, command, analysisCommand, g, write, knownGateWrite, confirmWrites, verdict.Rule())
 		case proto.CommandGateActionAllow:
 			if bypass {
 				return larkCheckOutcome{}, nil
 			}
 			return larkCheckOutcome{
 				decision: "allow",
-				reason:   cmdrules.FormatAllowReason(lang, verdict.Rule),
+				reason:   cmdrules.FormatAllowReason(lang, verdict.Rule()),
 			}, nil
 		}
 	}
