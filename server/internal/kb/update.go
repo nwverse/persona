@@ -1249,14 +1249,20 @@ func (e *Engine) entries(projects, chats, people []string) []Entry {
 	var cs, ps []Entry
 	for _, id := range chats {
 		if c, ok := e.Store.Chat(id); ok {
-			cs = append(cs, Entry{Kind: KindChat, ID: c.ID, Name: c.Name, OneLine: c.OneLine, Importance: c.Importance,
-				Relevance: c.Relevance, Tags: c.Tags, Updated: c.LastAt, Extra: c.Kind})
+			en := Entry{Kind: KindChat, ID: c.ID, Name: c.Name, OneLine: c.OneLine, Importance: c.Importance,
+				Relevance: c.Relevance, Tags: c.Tags, Updated: c.LastAt, Extra: c.Kind}
+			sens, cat := SensitivityOfTagging(c.Tagging)
+			applyEntrySensitivity(&en, sens, cat)
+			cs = append(cs, en)
 		}
 	}
 	for _, id := range people {
 		if p, ok := e.Store.Person(id); ok && p.Status != "ignored" && p.Status != "self" {
-			ps = append(ps, Entry{Kind: KindPerson, ID: p.ID, Name: p.Name, OneLine: p.Note, Importance: p.Importance,
-				Relevance: p.Relevance, Tags: p.Tags, Updated: p.LastSeen})
+			en := Entry{Kind: KindPerson, ID: p.ID, Name: p.Name, OneLine: p.Note, Importance: p.Importance,
+				Relevance: p.Relevance, Tags: p.Tags, Updated: p.LastSeen}
+			sens, cat := SensitivityOfTagging(p.Tagging)
+			applyEntrySensitivity(&en, sens, cat)
+			ps = append(ps, en)
 		}
 	}
 	Rank(cs)

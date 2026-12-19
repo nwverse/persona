@@ -2,6 +2,7 @@ package knowledge
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -26,6 +27,16 @@ func kbDocHiddenForGrant(grant DocGrant, sensitive bool, category string) bool {
 func kbEntityHiddenForGrant(e *kb.Engine, grant DocGrant, kind, id string) bool {
 	sens, cat, ok := e.EntitySensitivity(kind, id)
 	return ok && kbDocHiddenForGrant(grant, sens, cat)
+}
+
+func filterDetailForGrant(e *kb.Engine, grant DocGrant, d *kb.Detail) {
+	if d == nil {
+		return
+	}
+	hide := func(l kb.Entry) bool {
+		return kbDocHiddenForGrant(grant, l.Sensitive, l.Category) || kbEntityHiddenForGrant(e, grant, l.Kind, l.ID)
+	}
+	d.Links, d.Removed = slices.DeleteFunc(d.Links, hide), slices.DeleteFunc(d.Removed, hide)
 }
 
 func (c *Component) kbRPCReaderGrant(ctx context.Context) DocGrant {

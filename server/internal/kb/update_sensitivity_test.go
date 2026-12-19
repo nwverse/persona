@@ -2,6 +2,7 @@ package kb
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -152,5 +153,138 @@ func TestApplyUserPreservesSensitiveCategories(t *testing.T) {
 	}
 	if list := e.List(KindMeeting, ""); len(list) != 1 || !list[0].Sensitive || list[0].Category != "health" {
 		t.Fatalf("meeting List entry = %+v", list)
+	}
+}
+
+func TestMergeProjectsPreservesSensitivityAndBlocksAutoDedupe(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{Store: st}
+
+	if _, err := e.ApplyUser(KindProject, "proj-keep", UserUpdate{Update: Update{Log: "Public tracker"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyUser(KindProject, "proj-drop-health", UserUpdate{
+		Update:              Update{Log: "Private health log"},
+		SensitiveCategories: []string{"health"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	locked := true
+	if _, err := e.ApplyUser(KindProject, "proj-keep-locked", UserUpdate{Update: Update{Log: "Locked tracker", Lock: &locked}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyUser(KindProject, "proj-drop-fin", UserUpdate{
+		Update:              Update{Log: "Personal tax log"},
+		SensitiveCategories: []string{"finance"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Automatic dedupe (commitDedupe / manual=false) refuses merging whenever either side is sensitive.
+	if merged, err := e.commitDedupe("proj-keep|proj-drop-health", dedupeVerdict{Same: true, Reason: "auto"}, "proj-keep", "proj-drop-health"); err == nil || merged {
+		t.Fatalf("auto commitDedupe (public <- sensitive) = (merged=%v, err=%v), want protected error", merged, err)
+	}
+	if merged, err := e.commitDedupe("proj-drop-health|proj-keep", dedupeVerdict{Same: true, Reason: "auto"}, "proj-drop-health", "proj-keep"); err == nil || merged {
+		t.Fatalf("auto commitDedupe (sensitive <- public) = (merged=%v, err=%v), want protected error", merged, err)
+	}
+	if merged, err := e.commitDedupe("proj-drop-health|proj-drop-fin", dedupeVerdict{Same: true, Reason: "auto"}, "proj-drop-health", "proj-drop-fin"); err == nil || merged {
+		t.Fatalf("auto commitDedupe (health <- finance) = (merged=%v, err=%v), want protected error", merged, err)
+	}
+
+	// 2. Manual merge (ApplyUser MergeInto -> manual=true) propagates drop.SensitiveCategories onto keep (even when keep.Locked is true).
+	if _, err := e.ApplyUser(KindProject, "proj-drop-health", UserUpdate{Update: Update{MergeInto: "proj-keep"}}); err != nil {
+		t.Fatalf("manual MergeInto: %v", err)
+	}
+	keep, ok := e.Store.Project("proj-keep")
+	if !ok || !slices.Equal(keep.SensitiveCategories, []string{"health"}) {
+		t.Fatalf("after manual merge keep.SensitiveCategories = %v, want [health]", keep.SensitiveCategories)
+	}
+	if _, err := e.ApplyUser(KindProject, "proj-drop-fin", UserUpdate{Update: Update{MergeInto: "proj-keep-locked"}}); err != nil {
+		t.Fatalf("manual MergeInto locked keep: %v", err)
+	}
+	keepLocked, ok := e.Store.Project("proj-keep-locked")
+	if !ok || !slices.Equal(keepLocked.SensitiveCategories, []string{"finance"}) {
+		t.Fatalf("after manual merge into locked keep, SensitiveCategories = %v, want [finance]", keepLocked.SensitiveCategories)
+	}
+
+	// 3. Unmerge preserves add-only monotonicity on keep and retains drop's sensitivity.
+	if _, err := e.Unmerge("proj-drop-health"); err != nil {
+		t.Fatalf("Unmerge: %v", err)
+	}
+	keepAfter, _ := e.Store.Project("proj-keep")
+	dropAfter, _ := e.Store.Project("proj-drop-health")
+	if !slices.Equal(keepAfter.SensitiveCategories, []string{"health"}) {
+		t.Fatalf("unmerge downgraded keep.SensitiveCategories = %v, want [health]", keepAfter.SensitiveCategories)
+	}
+	if !slices.Equal(dropAfter.SensitiveCategories, []string{"health"}) {
+		t.Fatalf("unmerge lost drop.SensitiveCategories = %v, want [health]", dropAfter.SensitiveCategories)
+	}
+}
+
+func TestCanonicalItemMergeAndTopicMergeProposalSensitivity(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{Store: st}
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+
+	// 1. Canonical item merge preserves incoming sensitivity and stays monotonic across multiple categories.
+	oldDoc := &Item{Kind: KindDoc, ID: "canon-1", Title: "Note", CanonicalKey: "feishu_doc:canon-1", Revision: 1, Seen: now, Content: "v1"}
+	if err := st.PutItem(oldDoc); err != nil {
+		t.Fatal(err)
+	}
+	merged1, err := e.mergeCanonical(oldDoc, &Item{
+		Kind: KindDoc, ID: "canon-1-alias", Title: "Note", CanonicalKey: "feishu_doc:canon-1", Revision: 2, Seen: now, Content: "v2",
+		Sensitive: true, Category: "health",
+	}, "sync")
+	if err != nil {
+		t.Fatalf("mergeCanonical health: %v", err)
+	}
+	if !merged1.Sensitive || merged1.Category != "health" || !slices.Equal(merged1.SensitiveCategories, []string{"health"}) {
+		t.Fatalf("merged1 = (Sensitive=%v, Category=%q, SensitiveCategories=%v)", merged1.Sensitive, merged1.Category, merged1.SensitiveCategories)
+	}
+	merged2, err := e.mergeCanonical(merged1, &Item{
+		Kind: KindDoc, ID: "canon-1-alias2", Title: "Note", CanonicalKey: "feishu_doc:canon-1", Revision: 3, Seen: now, Content: "v3",
+		Sensitive: true, Category: "finance",
+	}, "sync")
+	if err != nil {
+		t.Fatalf("mergeCanonical finance: %v", err)
+	}
+	if !merged2.Sensitive || merged2.Category != "" || !slices.Equal(merged2.SensitiveCategories, []string{"finance", "health"}) {
+		t.Fatalf("merged2 = (Sensitive=%v, Category=%q, SensitiveCategories=%v), want untyped multi-category", merged2.Sensitive, merged2.Category, merged2.SensitiveCategories)
+	}
+
+	// 2. ProposeTopicMerge flags sensitive categories when either source or target topic is sensitive.
+	create := true
+	pubPin, sensPin := "General topic", "Private health topic"
+	if _, err := e.ApplyUser(KindTopic, "topic-pub", UserUpdate{Update: Update{Name: "Public Topic", Pinned: &pubPin}, Create: &create}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyUser(KindTopic, "topic-sens", UserUpdate{
+		Update:              Update{Name: "Sensitive Health Topic", Pinned: &sensPin},
+		Create:              &create,
+		SensitiveCategories: []string{"health"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srcTopic, _ := st.Topic("topic-sens")
+	f, err := st.topicFile("topic-sens")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.ProposeTopicMerge("topic-sens", "topic-pub", TopicOrganize{
+		DryRun:              true,
+		ExpectedFingerprint: organizeFingerprint(srcTopic, f.Points),
+		Why:                 "same subject",
+	}, "ext:organizer", now)
+	if err != nil {
+		t.Fatalf("ProposeTopicMerge: %v", err)
+	}
+	if len(res.Ops) != 1 || res.Ops[0].Outcome != "proposed" || !strings.Contains(res.Ops[0].Detail, "sensitive categories") {
+		t.Fatalf("ProposeTopicMerge ops = %+v, want sensitive categories flag in Detail", res.Ops)
 	}
 }

@@ -373,10 +373,14 @@ func (c *Component) kbGetRPC(ctx context.Context, get assistantwire.KBGetParams)
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	if kbEntityHiddenForGrant(e, c.kbRPCReaderGrant(ctx), get.Kind.String(), get.ID.String()) {
+	grant := c.kbRPCReaderGrant(ctx)
+	if kbEntityHiddenForGrant(e, grant, get.Kind.String(), get.ID.String()) {
 		return nil, kbRPCError(kb.ErrNotFound)
 	}
 	detail, err := e.Get(get.Kind.String(), get.ID.String(), *get.RecentChars)
+	if err == nil {
+		filterDetailForGrant(e, grant, detail)
+	}
 	return &assistantwire.KBGetResult{Detail: detail}, kbRPCError(err)
 }
 

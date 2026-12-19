@@ -85,7 +85,12 @@ func TestCredentialKinds(t *testing.T) {
 		{name: "placeholder changeme", text: `db_password=changeme`, want: nil},
 		{name: "placeholder repeated x token", text: "Token " + "sk-" + "proj-xxxxxxxxxxxxxxxxxxxx", want: nil},
 		{name: "placeholder auth header", text: `Authorization: Bearer <token>`, want: nil},
+		// Case-sensitive vendor prefixes must NOT match wrong-case prose/identifiers.
+		{name: "lowercase akia is not AWS key", text: "Identifier akia0123456789abcdef in logs", want: nil},
+		{name: "lowercase aiza is not Google API key", text: "String aizasysynthetickey0123456789abcdef1234567 in docs", want: nil},
+		{name: "uppercase GHP_ is not GitHub PAT", text: "Symbol GHP_1234567890ABCDEFGHIJ in enum", want: nil},
 		// Genuine high-confidence credentials MUST trigger.
+		{name: "uppercase SK-PROJ still matches case-insensitive sk branch", text: "Exported " + "SK-" + "PROJ-SYNTHETIC0123456789ABCDEF", want: []string{"api_token"}},
 		{name: "PEM private key", text: "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIE...", want: []string{"private_key"}},
 		{name: "OpenAI-style API token", text: "Exported " + "sk-" + "proj-synthetic0123456789abcdef to shell", want: []string{"api_token"}},
 		{name: "GitHub PAT", text: "Token " + "github_" + "pat_1234567890abcdefghij", want: []string{"api_token"}},

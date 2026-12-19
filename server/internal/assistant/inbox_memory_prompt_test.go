@@ -65,7 +65,12 @@ func TestInboxKBUpdateAllowedWithSensitivityCheckNoCard(t *testing.T) {
 	}
 	h.f.mu.Lock()
 	h.f.infoTagFails = false
+	h.f.hello.Models.AI.ViaMachine, h.f.hello.Models.AI.RunLauncher = "server", "claude"
 	h.f.mu.Unlock()
+	if cliRes := h.Service.mcpCallWithOrigin(t.Context(), "server", "s1", "kb_update",
+		json.RawMessage(`{"kind":"projects","id":"gamma","log":"Main-space CLI launcher routine note."}`), true, OriginInbox); cliRes.IsError || !strings.Contains(toolText(cliRes), "Saved projects/gamma.") {
+		t.Fatalf("expected main-space CLI launcher kb_update to succeed via CategoryState fallback, got: %+v", cliRes)
+	}
 	credRes := h.Service.mcpCallWithOrigin(t.Context(), "server", "s1", "kb_update",
 		json.RawMessage(`{"kind":"projects","id":"alpha","log":"api_key=`+"sk-"+`proj-synthetic0123456789abcdef"}`), true, OriginInbox)
 	if !credRes.IsError || !strings.Contains(toolText(credRes), "plaintext credentials") || !strings.Contains(toolText(credRes), "api_token") {

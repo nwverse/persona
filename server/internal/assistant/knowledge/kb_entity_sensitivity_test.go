@@ -85,6 +85,28 @@ func TestKBAllEntityKindsSensitivityGatingRPCAndHTTP(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed chat-emo: %v", err)
 	}
+	create := true
+	topicPin := "SensTopicHealthToken private medical therapy"
+	if _, err := e.ApplyUser(kb.KindTopic, "topic-health", kb.UserUpdate{
+		Update:              kb.Update{Name: "Health Therapy", Pinned: &topicPin},
+		Create:              &create,
+		SensitiveCategories: []string{"health"},
+	}); err != nil {
+		t.Fatalf("seed topic-health: %v", err)
+	}
+	recID := "55555555-5555-4555-8555-555555555555"
+	recParams := `{"id":"` + recID + `","title":"Tax Call","started_at":"` + now.Format(time.RFC3339) + `","minutes":{"markdown":"# Tax Call\n\n- SensRecFinToken personal tax call","points":[{"text":"SensRecFinToken personal tax call","at":0}]}}`
+	recEnv, _ := json.Marshal(assistantwire.KBExtensionUpdate{Extension: "owner-ext", Params: json.RawMessage(recParams)})
+	if _, ok, err := s.Request(ctx, assistantwire.MethodKBExtensionPutRecording, recEnv); !ok || err != nil {
+		t.Fatalf("seed rec-fin: ok=%v err=%v", ok, err)
+	}
+	recPin := "SensRecFinToken tax summary"
+	if _, err := e.ApplyUser(kb.KindRecording, recID, kb.UserUpdate{
+		Update:              kb.Update{Pinned: &recPin},
+		SensitiveCategories: []string{"finance"},
+	}); err != nil {
+		t.Fatalf("mark rec-fin: %v", err)
+	}
 	// Three-step monotonic doc: health -> finance -> finance again must keep Category="" (owner-only, denied to finance-ext).
 	if _, err := e.PutUserDoc(kb.DocWrite{ID: "doc-multi", Title: "Multi Doc", Body: "SensDocMultiToken base"}, now); err != nil {
 		t.Fatal(err)
@@ -132,6 +154,8 @@ func TestKBAllEntityKindsSensitivityGatingRPCAndHTTP(t *testing.T) {
 		{kb.KindMeeting, "meet-health", "SensMeetHealthToken"},
 		{kb.KindEvent, "event-fin", "SensEventFinToken"},
 		{kb.KindChat, "chat-emo", "SensChatEmoToken"},
+		{kb.KindTopic, "topic-health", "SensTopicHealthToken"},
+		{kb.KindRecording, recID, "SensRecFinToken"},
 		{kb.KindDoc, "doc-multi", "SensDocMultiToken"},
 	} {
 		if _, err := callRPC("plain-ext", assistantwire.MethodKBGet, `{"kind":"`+target.kind+`","id":"`+target.id+`"}`); !rpcNotFound(err) {
@@ -178,11 +202,15 @@ func TestKBAllEntityKindsSensitivityGatingRPCAndHTTP(t *testing.T) {
 	if _, err := callRPC("finance-ext", assistantwire.MethodKBGet, `{"kind":"events","id":"event-fin"}`); err != nil {
 		t.Fatalf("finance-ext kb.get event-fin: %v", err)
 	}
+	if _, err := callRPC("finance-ext", assistantwire.MethodKBGet, `{"kind":"recordings","id":"`+recID+`"}`); err != nil {
+		t.Fatalf("finance-ext kb.get rec-fin: %v", err)
+	}
 	for _, denied := range []struct{ kind, id string }{
 		{kb.KindProject, "proj-health"},
 		{kb.KindPerson, "person-rel"},
 		{kb.KindMeeting, "meet-health"},
 		{kb.KindChat, "chat-emo"},
+		{kb.KindTopic, "topic-health"},
 		{kb.KindDoc, "doc-multi"},
 	} {
 		if _, err := callRPC("finance-ext", assistantwire.MethodKBGet, `{"kind":"`+denied.kind+`","id":"`+denied.id+`"}`); !rpcNotFound(err) {
@@ -195,16 +223,206 @@ func TestKBAllEntityKindsSensitivityGatingRPCAndHTTP(t *testing.T) {
 		t.Fatalf("kb.list tag=finance unexpectedly listed sensitive project: err=%v out=%+v", err, ownerTagged)
 	}
 
-	// 3. owner-ext CAN read every sensitive entity including 3-step multi-category doc-multi.
+	// 3. owner-ext CAN read every sensitive entity including topics, recordings, and 3-step multi-category doc-multi.
 	for _, target := range []struct{ kind, id string }{
 		{kb.KindProject, "proj-health"},
 		{kb.KindPerson, "person-rel"},
 		{kb.KindMeeting, "meet-health"},
 		{kb.KindChat, "chat-emo"},
+		{kb.KindTopic, "topic-health"},
+		{kb.KindRecording, recID},
 		{kb.KindDoc, "doc-multi"},
 	} {
 		if _, err := callRPC("owner-ext", assistantwire.MethodKBGet, `{"kind":"`+target.kind+`","id":"`+target.id+`"}`); err != nil {
 			t.Fatalf("owner-ext kb.get %s/%s: %v", target.kind, target.id, err)
 		}
+	}
+}
+
+func TestKBGetFiltersSensitiveLinksRemovedAndTree(t *testing.T) {
+	f := newFakeHub()
+	f.grants = map[string]DocGrant{
+		"owner-ext":   docGrant{owner: true},
+		"finance-ext": docGrant{categories: []string{"finance"}},
+		"plain-ext":   docGrant{},
+	}
+	s := kbServiceOn(t, f, newKBStore(), t.TempDir(), nil)
+	ctx := context.Background()
+	e, err := s.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Seed linked and excluded entities: one public person + sensitive people, chats, docs, and a sensitive child project.
+	for _, p := range []*kb.Person{
+		{ID: "person-pub", Name: "Public Member", Note: "Engineering lead"},
+		{ID: "person-rel", Name: "Sensitive Rel Person", Note: "Private family dispute"},
+		{ID: "person-excl", Name: "Excluded Health Person", Note: "Private doctor"},
+	} {
+		if err := e.Store.PutPerson(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.ApplyUser(kb.KindPerson, "person-rel", kb.UserUpdate{
+		Update:              kb.Update{Note: "Private family dispute"},
+		SensitiveCategories: []string{"relationships"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyUser(kb.KindPerson, "person-excl", kb.UserUpdate{
+		Update:              kb.Update{Note: "Private doctor"},
+		SensitiveCategories: []string{"health"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutChat(&kb.Chat{ID: "chat-emo", Name: "Sensitive Emo Chat", Kind: "dm", Source: "lark", LastAt: now, Created: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyUser(kb.KindChat, "chat-emo", kb.UserUpdate{
+		Update:              kb.Update{Summary: "Personal stress notes"},
+		SensitiveCategories: []string{"emotion"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyUser(kb.KindProject, "proj-public", kb.UserUpdate{
+		Update: kb.Update{
+			Log:    "Public release tracker",
+			People: []string{"person-pub", "person-rel", "person-excl"},
+			Chats:  []string{"chat-emo"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.PutUserDoc(kb.DocWrite{ID: "doc-fin", Title: "Tax Worksheet", Body: "Personal tax", Category: "finance", Projects: []string{"proj-public"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.PutUserDoc(kb.DocWrite{ID: "doc-health", Title: "Lab Report", Body: "Blood test", Category: "health", Projects: []string{"proj-public"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	// Link docs onto proj-public's Items list as well.
+	pr, _ := e.Store.Project("proj-public")
+	pr.Items = []string{"docs/doc-fin", "docs/doc-health"}
+	if err := e.Store.PutProject(pr); err != nil {
+		t.Fatal(err)
+	}
+	// Remove person-excl from proj-public so it lands in Excluded -> Detail.Removed.
+	lockLists := false
+	if _, err := e.ApplyUser(kb.KindProject, "proj-public", kb.UserUpdate{
+		Update:    kb.Update{RemovePeople: []string{"person-excl"}},
+		LockLists: &lockLists,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Add a sensitive child project under proj-public so HTTP tree.children can be verified too.
+	parent := "proj-public"
+	if _, err := e.ApplyUser(kb.KindProject, "proj-child-health", kb.UserUpdate{
+		Update:              kb.Update{Log: "Child health log"},
+		Parent:              &parent,
+		SensitiveCategories: []string{"health"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify e.Get itself sets Sensitive/Category on linked person and chat entries.
+	rawDetail, err := e.Get(kb.KindProject, "proj-public", 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenRel, seenChat, seenRemoved := false, false, false
+	for _, l := range rawDetail.Links {
+		if l.Kind == kb.KindPerson && l.ID == "person-rel" {
+			seenRel = l.Sensitive && l.Category == "relationships"
+		}
+		if l.Kind == kb.KindChat && l.ID == "chat-emo" {
+			seenChat = l.Sensitive && l.Category == "emotion"
+		}
+	}
+	for _, r := range rawDetail.Removed {
+		if r.Kind == kb.KindPerson && r.ID == "person-excl" {
+			seenRemoved = r.Sensitive && r.Category == "health"
+		}
+	}
+	if !seenRel || !seenChat || !seenRemoved {
+		t.Fatalf("raw Detail entries missing sensitivity metadata: rel=%v chat=%v removed=%v links=%+v removedList=%+v",
+			seenRel, seenChat, seenRemoved, rawDetail.Links, rawDetail.Removed)
+	}
+
+	callGet := func(ext string) *kb.Detail {
+		out, ok, err := s.Request(assistantwire.WithEntriesReader(ctx, ext), assistantwire.MethodKBGet, json.RawMessage(`{"kind":"projects","id":"proj-public"}`))
+		if !ok || err != nil {
+			t.Fatalf("%s kb.get proj-public: ok=%v err=%v", ext, ok, err)
+		}
+		return out.(assistantwire.KBGetResult).Detail
+	}
+	idsOf := func(entries []kb.Entry) map[string]bool {
+		m := map[string]bool{}
+		for _, en := range entries {
+			m[en.Kind+"/"+en.ID] = true
+		}
+		return m
+	}
+
+	// 1. plain-ext RPC kb.get sees only person-pub; all sensitive Links and Removed are filtered out.
+	plain := callGet("plain-ext")
+	plainLinks, plainRemoved := idsOf(plain.Links), idsOf(plain.Removed)
+	if !plainLinks["people/person-pub"] || plainLinks["people/person-rel"] || plainLinks["chats/chat-emo"] || plainLinks["docs/doc-fin"] || plainLinks["docs/doc-health"] {
+		t.Fatalf("plain-ext RPC Links leaked sensitive entities: %+v", plain.Links)
+	}
+	if len(plainRemoved) != 0 {
+		t.Fatalf("plain-ext RPC Removed leaked sensitive entities: %+v", plain.Removed)
+	}
+
+	// 2. finance-ext RPC kb.get sees person-pub + doc-fin, but NOT relationships/emotion/health entities.
+	fin := callGet("finance-ext")
+	finLinks := idsOf(fin.Links)
+	if !finLinks["people/person-pub"] || !finLinks["docs/doc-fin"] || finLinks["people/person-rel"] || finLinks["chats/chat-emo"] || finLinks["docs/doc-health"] {
+		t.Fatalf("finance-ext RPC Links mismatch: %+v", fin.Links)
+	}
+	if len(fin.Removed) != 0 {
+		t.Fatalf("finance-ext RPC Removed leaked health entity: %+v", fin.Removed)
+	}
+
+	// 3. owner-ext RPC kb.get sees every linked and removed entity.
+	owner := callGet("owner-ext")
+	ownerLinks, ownerRemoved := idsOf(owner.Links), idsOf(owner.Removed)
+	for _, want := range []string{"people/person-pub", "people/person-rel", "chats/chat-emo", "docs/doc-fin", "docs/doc-health"} {
+		if !ownerLinks[want] {
+			t.Fatalf("owner-ext RPC Links missing %s: %+v", want, owner.Links)
+		}
+	}
+	if !ownerRemoved["people/person-excl"] {
+		t.Fatalf("owner-ext RPC Removed missing people/person-excl: %+v", owner.Removed)
+	}
+
+	// 4. HTTP GET /api/v1/kb/projects/proj-public filters Links, Removed, and tree.children for plain-ext,
+	// while keeping them for owner-ext.
+	httpDetail := func(ext string) (kb.Detail, kb.ProjectTree) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/kb/projects/proj-public", nil)
+		if ext != "" {
+			req.Header.Set(assistantwire.RoleHeader, roleExtension)
+			req.Header.Set(assistantwire.ExtensionHeader, ext)
+		}
+		rec := httptest.NewRecorder()
+		serveHTTP(s, rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s HTTP GET proj-public = %d %s", ext, rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Detail kb.Detail      `json:"detail"`
+			Tree   kb.ProjectTree `json:"tree"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		return payload.Detail, payload.Tree
+	}
+	plainHTTP, plainTree := httpDetail("plain-ext")
+	if idsOf(plainHTTP.Links)["people/person-rel"] || idsOf(plainHTTP.Links)["chats/chat-emo"] || idsOf(plainHTTP.Links)["docs/doc-fin"] || len(plainHTTP.Removed) != 0 || len(plainTree.Children) != 0 {
+		t.Fatalf("plain-ext HTTP leaked sensitive links/removed/tree: links=%+v removed=%+v tree=%+v", plainHTTP.Links, plainHTTP.Removed, plainTree)
+	}
+	ownerHTTP, ownerTree := httpDetail("owner-ext")
+	if !idsOf(ownerHTTP.Links)["people/person-rel"] || !idsOf(ownerHTTP.Removed)["people/person-excl"] || len(ownerTree.Children) != 1 {
+		t.Fatalf("owner-ext HTTP missing expected data: links=%+v removed=%+v tree=%+v", ownerHTTP.Links, ownerHTTP.Removed, ownerTree)
 	}
 }

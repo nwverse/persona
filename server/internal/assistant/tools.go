@@ -39,7 +39,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/assistant/privacy"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
@@ -367,8 +366,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// categories are allowed and returned so kb_update marks the stored entry for use-side gating. On tagging
 		// timeout or failure, mark info unknown so EvaluateKBWrite fails closed rather than storing untagged text.
 		ctx = kbtools.WithWriteInspect(ctx, func(text string) ([]string, error) {
-			info, tagState := s.exitUseTagged(ctx, text, self, space)
-			info.Known = info.Known && tagState != privacy.TagTimedOut()
+			cats, known := infoTagOf(s).KBWriteTag(ctx, text, self, space, s.infoTagExitBudget(ctx), !s.noInfoTag)
+			info := infoUse{Categories: cats, Known: known, SourceTrack: space, Rules: s.trackRules(ctx, space)}
 			return sceneuse.EvaluateKBWrite(usageTables, info, outboundscan.CredentialKinds(text))
 		})
 		return s.toolKB(ctx, name, args)

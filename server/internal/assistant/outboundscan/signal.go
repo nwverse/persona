@@ -17,8 +17,8 @@ import (
 var (
 	privateKeyPattern = lazyre.New(`(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
 	apiTokenPattern   = lazyre.New(`\b(?:` + strings.Join([]string{
-		`(?i)sk-(?:proj-|live-|ant-|svcacct-)?[A-Za-z0-9_-]{16,}`,
-		`(?i)(?:rk|sk)_(?:live|test)_[A-Za-z0-9]{16,}`,
+		`(?i:sk-(?:proj-|live-|ant-|svcacct-)?[A-Za-z0-9_-]{16,})`,
+		`(?i:(?:rk|sk)_(?:live|test)_[A-Za-z0-9]{16,})`,
 		`gh[pousr]_[A-Za-z0-9]{20,}`,
 		`github_pat_[A-Za-z0-9_]{20,}`,
 		`A(?:KIA|SIA)[0-9A-Z]{16}`,

@@ -357,3 +357,71 @@ func (c *Component) tagResolved(ctx context.Context, text string, focus []string
 	answers.Put(key, cats, cacheMax)
 	return cats, nil
 }
+
+// ExitOutcome distinguishes synchronous tagging completion, main-space CLI launcher skip, and tagging failure/timeout.
+type ExitOutcome uint8
+
+const (
+	ExitTagged ExitOutcome = iota + 1
+	ExitCLISkipped
+	ExitTimedOut
+)
+
+// ExitTag classifies text leaving conversation sid of space within budget when enabled.
+// When space is the main space ("") and info.tag is routed through a CLI launcher, it skips the synchronous call and
+// returns ExitCLISkipped so outbound callers keep their timeout-fallback semantics while KB writes can fall back to the
+// conversation's known CategoryState instead of failing closed.
+func (c *Component) ExitTag(ctx context.Context, text, sid, space string, budget time.Duration, enabled bool) (cats []string, known bool, outcome ExitOutcome) {
+	floor, known := c.host.TrackFloor(ctx, space)
+	text = strings.TrimSpace(text)
+	if !known || len(floor) > 0 || text == "" || !enabled {
+		return floor, known, ExitTagged
+	}
+	b, err := c.host.Models().ResolveModel(ctx, models.PurposeInfoTag)
+	if err != nil {
+		return floor, true, ExitTagged
+	}
+	cfg, err := c.host.Models().ApiConfig(ctx, b)
+	if err != nil || !cfg.Configured() {
+		return floor, true, ExitTagged
+	}
+	if space == "" && cfg.RunLauncher != "" {
+		return floor, true, ExitCLISkipped
+	}
+	clipped := text
+	if r := []rune(text); len(r) > TurnText {
+		clipped = string(r[:TurnText])
+	}
+	tagged, err := c.Tag(ctx, clipped, c.Focus(ctx, space), budget)
+	if err == nil || ai.IsNotConfigured(err) {
+		out, _ := c.normalize(append(tagged, floor...))
+		return out, true, ExitTagged
+	}
+	c.host.Logf("info tag: a text leaving %q: %v", sid, Failure(err))
+	return floor, true, ExitTimedOut
+}
+
+// KBWriteTag classifies text for a kb_update/kb_relations write in conversation sid of space:
+//   - synchronous tagging completion or unneeded call keeps known unchanged;
+//   - main-space CLI launcher skip falls back to the conversation's known CategoryState (allowing normal text when no
+//     sensitive category is attached, preserving known sensitive categories, and failing closed on store read errors);
+//   - real tagging timeout or model failure returns known=false so EvaluateKBWrite fails closed.
+func (c *Component) KBWriteTag(ctx context.Context, text, sid, space string, budget time.Duration, enabled bool) (cats []string, known bool) {
+	cats, known, outcome := c.ExitTag(ctx, text, sid, space, budget, enabled)
+	switch outcome {
+	case ExitTimedOut:
+		return cats, false
+	case ExitCLISkipped:
+		if sid == "" {
+			return cats, known
+		}
+		stateCats, _, ok := c.CategoryStateIn(ctx, sid, space, known)
+		if !ok {
+			return cats, false
+		}
+		out, _ := c.normalize(append(stateCats, cats...))
+		return out, true
+	default:
+		return cats, known
+	}
+}

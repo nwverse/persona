@@ -41,6 +41,12 @@ func (s *Component) routes() {
 		}
 		return e
 	}
+	extGrant := func(r *http.Request) (DocGrant, bool) {
+		if r.Header.Get(assistantwire.RoleHeader) != roleExtension {
+			return nil, false
+		}
+		return s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), true
+	}
 	s.host.RecordingRoutes(engine)
 	s.kbSelectionRoutes()
 	s.kbOrganizingRoutes()
@@ -66,8 +72,7 @@ func (s *Component) routes() {
 		// filtered to nothing.
 		all := e.List(kind, "")
 		list := kb.Tagged(all, r.URL.Query().Get("tag"))
-		if r.Header.Get(assistantwire.RoleHeader) == roleExtension {
-			grant := s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader))
+		if grant, isExt := extGrant(r); isExt {
 			all = slices.DeleteFunc(slices.Clone(all), func(en kb.Entry) bool { return kbDocHiddenForGrant(grant, en.Sensitive, en.Category) })
 			list = slices.DeleteFunc(slices.Clone(list), func(en kb.Entry) bool { return kbDocHiddenForGrant(grant, en.Sensitive, en.Category) })
 		}
@@ -105,8 +110,8 @@ func (s *Component) routes() {
 		if e == nil {
 			return
 		}
-		if r.Header.Get(assistantwire.RoleHeader) == roleExtension &&
-			kbEntityHiddenForGrant(e, s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), r.PathValue("kind"), r.PathValue("id")) {
+		grant, isExt := extGrant(r)
+		if isExt && kbEntityHiddenForGrant(e, grant, r.PathValue("kind"), r.PathValue("id")) {
 			apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
 			return
 		}
@@ -117,6 +122,9 @@ func (s *Component) routes() {
 		} else if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
+		}
+		if isExt {
+			filterDetailForGrant(e, grant, d)
 		}
 		out := map[string]any{"detail": d}
 		if d.Kind == kb.KindRecording {
@@ -133,6 +141,10 @@ func (s *Component) routes() {
 		// A project's place in the project tree: parent, the way down to it, children, milestones (#12927).
 		if d.Kind == kb.KindProject {
 			if t, ok := e.ProjectTreeOf(d.ID); ok {
+				if isExt {
+					hideRef := func(ref kb.ProjectRef) bool { return kbEntityHiddenForGrant(e, grant, kb.KindProject, ref.ID) }
+					t.Ancestors, t.Children = slices.DeleteFunc(t.Ancestors, hideRef), slices.DeleteFunc(t.Children, hideRef)
+				}
 				out["tree"] = t
 			}
 		}
@@ -174,8 +186,7 @@ func (s *Component) routes() {
 		if e == nil {
 			return
 		}
-		if r.Header.Get(assistantwire.RoleHeader) == roleExtension &&
-			kbEntityHiddenForGrant(e, s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), kb.KindChat, r.PathValue("id")) {
+		if grant, isExt := extGrant(r); isExt && kbEntityHiddenForGrant(e, grant, kb.KindChat, r.PathValue("id")) {
 			apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
 			return
 		}
@@ -197,8 +208,7 @@ func (s *Component) routes() {
 		if e == nil {
 			return
 		}
-		if r.Header.Get(assistantwire.RoleHeader) == roleExtension &&
-			kbEntityHiddenForGrant(e, s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), kb.KindChat, r.PathValue("id")) {
+		if grant, isExt := extGrant(r); isExt && kbEntityHiddenForGrant(e, grant, kb.KindChat, r.PathValue("id")) {
 			apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
 			return
 		}
@@ -214,8 +224,7 @@ func (s *Component) routes() {
 		if e == nil {
 			return
 		}
-		if r.Header.Get(assistantwire.RoleHeader) == roleExtension &&
-			kbEntityHiddenForGrant(e, s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), r.PathValue("kind"), r.PathValue("id")) {
+		if grant, isExt := extGrant(r); isExt && kbEntityHiddenForGrant(e, grant, r.PathValue("kind"), r.PathValue("id")) {
 			apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
 			return
 		}
@@ -462,10 +471,15 @@ func (s *Component) routes() {
 			return
 		}
 		// results=1: entries ranked, a few lines each (the app since 2026-10-31); otherwise the lines as found.
-		isExt := r.Header.Get(assistantwire.RoleHeader) == roleExtension || strings.TrimSpace(r.Header.Get(assistantwire.ExtensionHeader)) != ""
-		var extGrant DocGrant
+		searchGrant, isExt := extGrant(r)
+		if !isExt && strings.TrimSpace(r.Header.Get(assistantwire.ExtensionHeader)) != "" {
+			searchGrant, isExt = s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), true
+		}
+		var skipPath func(rel string) bool
 		if isExt {
-			extGrant = s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader))
+			skipPath = DocSkipPath(e, func(sensitive bool, category string) bool {
+				return kbDocHiddenForGrant(searchGrant, sensitive, category)
+			})
 		}
 		if r.URL.Query().Get("results") == "1" {
 			type kbSearchResultsResponse struct {
@@ -497,12 +511,6 @@ func (s *Component) routes() {
 			}
 			if r.URL.Query().Get("tiered") == "1" {
 				messages := r.URL.Query().Get("messages") != "0"
-				var skipPath func(rel string) bool
-				if isExt {
-					skipPath = DocSkipPath(e, func(sensitive bool, category string) bool {
-						return kbDocHiddenForGrant(extGrant, sensitive, category)
-					})
-				}
 				res := e.SearchTieredResults(q, kind, messages, 80, skipPath)
 				res, matched := filterMeetingNo(res)
 				if res == nil {
@@ -521,7 +529,7 @@ func (s *Component) routes() {
 				}
 				if isExt {
 					res = slices.DeleteFunc(res, func(x kb.Result) bool {
-						return kbDocHiddenForGrant(extGrant, x.Entry.Sensitive, x.Entry.Category) || kbEntityHiddenForGrant(e, extGrant, x.Entry.Kind, x.Entry.ID)
+						return kbDocHiddenForGrant(searchGrant, x.Entry.Sensitive, x.Entry.Category) || kbEntityHiddenForGrant(e, searchGrant, x.Entry.Kind, x.Entry.ID)
 					})
 				}
 				res = res[:min(len(res), 80)]
@@ -534,12 +542,6 @@ func (s *Component) routes() {
 			return
 		}
 		messages := r.URL.Query().Get("messages") != "0"
-		var skipPath func(rel string) bool
-		if isExt {
-			skipPath = DocSkipPath(e, func(sensitive bool, category string) bool {
-				return kbDocHiddenForGrant(extGrant, sensitive, category)
-			})
-		}
 		var hits []kb.Hit
 		if kind == "" {
 			hits = e.SearchFiltered(q, messages, 60, skipPath)

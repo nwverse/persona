@@ -61,6 +61,33 @@ func applySensitiveItem(cats []string, it *Item) {
 	it.Category = combined[0]
 }
 
+// mergeItemSensitivity monotonically merges src's sensitivity metadata into dst without downgrading untyped or
+// multi-category sensitivity. It reports whether dst's sensitivity fields changed.
+func mergeItemSensitivity(dst, src *Item) bool {
+	if dst == nil || src == nil {
+		return false
+	}
+	srcSens, srcCat := SensitivityOfItem(src)
+	if !srcSens {
+		return false
+	}
+	prevSens, prevCat := dst.Sensitive, dst.Category
+	prevCats := slices.Clone(dst.SensitiveCategories)
+	srcCats := normalizeSensitiveCategories(src.SensitiveCategories)
+	if kbwire.IsSensitiveCategory(srcCat) {
+		srcCats = mergeSensitiveCategories(srcCats, []string{srcCat})
+	}
+	if len(srcCats) > 0 {
+		applySensitiveItem(srcCats, dst)
+	}
+	if srcCat == "" {
+		// src was explicitly untyped sensitive or multi-category: preserve fail-closed untyped state.
+		dst.Sensitive = true
+		dst.Category = ""
+	}
+	return dst.Sensitive != prevSens || dst.Category != prevCat || !slices.Equal(dst.SensitiveCategories, prevCats)
+}
+
 // SensitivityOfTagging reports whether an entity's add-only SensitiveCategories make it sensitive, and its single
 // category when exactly one distinct sensitive category is present ("" when multiple, so single-category grants fail closed).
 func SensitivityOfTagging(t Tagging) (sensitive bool, category string) {
