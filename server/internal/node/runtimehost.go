@@ -1360,6 +1360,19 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		n.publishRuntimeList(h, params, list, moved, rewatch, rh.reg.reconcileLive())
 		return
 	}
+	if event == "driver.descriptor.changed" { // W7-3b-2: hot descriptor refresh for relay drivers
+		// A reconnect marks the old conn superseded before its async close; its
+		// buffered event must not reach the bridge and overwrite the new owner.
+		rh.reg.mu.Lock()
+		superseded := h.superseded
+		rh.reg.mu.Unlock()
+		if !superseded && rh.remoteBridge != nil && h.relayExt != "" && h.peer != nil && !h.isDaemon() {
+			if err := rh.remoteBridge.UpdateDescriptor(h.peer, params); err != nil {
+				rh.logger.Printf("runtime %s #%d driver descriptor update rejected: %v", h.id(), h.serial, err)
+			}
+		}
+		return
+	}
 	if n != nil {
 		n.runtimeEvent(h, event, params)
 	}
