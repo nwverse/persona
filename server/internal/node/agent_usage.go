@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/tokenuse"
 	"github.com/nwverse/persona/server/internal/tokenuse/usageparse"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/usagemeter/sessionusage"
 )
 
 // A finished subagent's or workflow run's usage on the items that report it (#5426). A sync Agent call's result, a
@@ -34,14 +35,14 @@ func agentUsage(f *transcript.File, items []proto.Item) {
 	dir := ""
 	for i := range items {
 		t := items[i].Task
-		if t == nil || t.Kind != "agent" && t.Kind != "workflow" || !transcript.AgentTerminal(t.Status) || !agentFileID(t.TaskID) {
+		if t == nil || t.Kind != "agent" && t.Kind != "workflow" || !transcript.AgentTerminal(t.Status) || !sessionusage.AgentFileID(t.TaskID) {
 			continue
 		}
 		if dir == "" {
 			if f == nil {
 				return
 			}
-			if dir = subagentsDirOf(f.Where()); dir == "" {
+			if dir = sessionusage.SubagentsDirOf(f.Where()); dir == "" {
 				return
 			}
 		}
@@ -51,21 +52,6 @@ func agentUsage(f *transcript.File, items []proto.Item) {
 			items[i].Usage = subagentUsage(dir, t.TaskID)
 		}
 	}
-}
-
-// agentFileID says whether id can name a subagent's file (agent-<id>.jsonl) in its directory.
-func agentFileID(id string) bool { return id != "" && !strings.ContainsAny(id, "/.\\") }
-
-// subagentsDirOf is the directory of the subagents of the Claude Code transcript at path: <session>/subagents for a
-// session's, the one it is in for a subagent's own (its nested ones are beside it). "" for a Codex rollout.
-func subagentsDirOf(path string) string {
-	if !strings.HasSuffix(path, ".jsonl") || strings.HasPrefix(filepath.Base(path), "rollout-") {
-		return ""
-	}
-	if dir := filepath.Dir(path); filepath.Base(dir) == "subagents" {
-		return dir
-	}
-	return filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents")
 }
 
 // subagentUsage is what subagent id of dir and each of its nested subagents used, each under its own id and counted

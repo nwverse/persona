@@ -216,41 +216,37 @@ func todoCountsJSON(open, needsYou, inProgress int, sections map[string]int) str
 // Each feature is listed only while every manager whose to-dos the list merges is connected and names it.
 func TestTodoViewFeaturesWhileEveryManagerNamesThem(t *testing.T) {
 	h, _, a, b, _, _ := todoViewHub(t)
-	listed := func() (view, places bool) {
-		f := h.features()
-		return slices.Contains(f, featureTodoView), slices.Contains(f, featureTodoPlaces)
+	const usage = assistantwire.CapabilityTodoUsage
+	check := func(want ...string) {
+		t.Helper()
+		listed := h.features()
+		for _, feature := range []string{featureTodoView, featureTodoPlaces, usage} {
+			if slices.Contains(listed, feature) != slices.Contains(want, feature) {
+				t.Errorf("unexpected %s availability: got %v, want %v", feature, listed, want)
+			}
+		}
 	}
-	if v, p := listed(); v || p {
-		t.Fatalf("listed before any manager named them: view %v, places %v", v, p)
-	}
-	todoViewCapabilities(t, a, assistantwire.CapabilityTodoView, assistantwire.CapabilityTodoPlaces)
-	if v, p := listed(); v || p {
-		t.Fatalf("listed while m-0c0c0c names neither: view %v, places %v", v, p)
-	}
-	todoViewCapabilities(t, b, assistantwire.CapabilityTodoView)
-	if v, p := listed(); !v || p {
-		t.Fatalf("both name todo_view, one todo_places: view %v, places %v", v, p)
-	}
-	todoViewCapabilities(t, b, assistantwire.CapabilityTodoView, assistantwire.CapabilityTodoPlaces)
-	if v, p := listed(); !v || !p {
-		t.Fatalf("every manager names both: view %v, places %v", v, p)
-	}
+	check()
+	todoViewCapabilities(t, a, featureTodoView, featureTodoPlaces, usage)
+	h.keepExtReport(b.id, &extwire.Report{Features: []string{usage}})
+	check()
+	todoViewCapabilities(t, b, featureTodoView)
+	check(featureTodoView)
+	todoViewCapabilities(t, b, featureTodoView, featureTodoPlaces)
+	check(featureTodoView, featureTodoPlaces)
+	todoViewCapabilities(t, b, usage)
+	check(usage)
+	todoViewCapabilities(t, b, featureTodoView, featureTodoPlaces, usage)
+	check(featureTodoView, featureTodoPlaces, usage)
 	todoViewCapabilities(t, a)
-	if v, p := listed(); v || p {
-		t.Fatalf("the default stopped naming them: view %v, places %v", v, p)
-	}
-	// The default names both again, then goes offline: its to-dos are part of the list, so both are hidden.
-	todoViewCapabilities(t, a, assistantwire.CapabilityTodoView, assistantwire.CapabilityTodoPlaces)
-	if v, p := listed(); !v || !p {
-		t.Fatalf("every manager names both again: view %v, places %v", v, p)
-	}
+	check()
+	todoViewCapabilities(t, a, featureTodoView, featureTodoPlaces, usage)
+	check(featureTodoView, featureTodoPlaces, usage)
 	if err := h.busConnOf(a.id).ws.CloseNow(); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, 5*time.Second, "the default offline", func() bool { return h.busConnOf(a.id) == nil })
-	if v, p := listed(); v || p {
-		t.Fatalf("listed with the default offline: view %v, places %v", v, p)
-	}
+	check()
 }
 
 // todo_timeline (#10465) is listed only while every manager whose to-dos the list merges is connected and names it, whatever the other To-dos features.
@@ -298,17 +294,11 @@ func TestTodoDecisionLaterFeatureRequiresCompatibleManagers(t *testing.T) {
 // An extension's report cannot add the To-dos view's features: only the managers' hellos promise them.
 func TestTodoViewFeaturesNotFromAReport(t *testing.T) {
 	h := newTestHub(t)
-	h.keepExtReport(assistantwire.AssistantID, &extwire.Report{Features: []string{featureTodoView, featureTodoPlaces,
-		featureTodoTimeline, "fa"}})
-	features := h.features()
-	if !slices.Contains(features, "fa") {
-		t.Fatalf("the report's own feature is missing: %v", features)
-	}
-	for _, f := range []string{featureTodoView, featureTodoPlaces, featureTodoTimeline} {
-		if slices.Contains(features, f) {
-			t.Errorf("a report added %s", f)
-		}
-	}
+	reserved := []string{featureTodoView, featureTodoPlaces, featureTodoTimeline, assistantwire.CapabilityTodoUsage}
+	h.keepExtReport(assistantwire.AssistantID, &extwire.Report{Features: append(reserved, "fa")})
+	wantFeatures(t, "extension report", h.features(), []string{"fa"}, reserved)
+	helloManager(t, h, assistantwire.AssistantID, assistantwire.CapabilityTodoUsage)
+	wantFeatures(t, "unnegotiated manager feature", h.appendDefaultManagerFeatures(nil), nil, []string{assistantwire.CapabilityTodoUsage})
 }
 
 // The merged counts are the managers' added up field by field and section by section before the validator is taken, so the tag is the hash of exactly the bytes sent; an older manager without counts

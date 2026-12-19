@@ -29,14 +29,7 @@ func writeUsageLines(t *testing.T, path string, lines ...string) {
 
 func appendUsageLines(t *testing.T, path string, lines ...string) {
 	t.Helper()
-	fh, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fh.Close()
-	if _, err := fh.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
-		t.Fatal(err)
-	}
+	appendFile(t, path, strings.Join(lines, "\n")+"\n")
 }
 
 func usageAgentNotice(uuid, agent, call, status string) string {
@@ -207,24 +200,6 @@ func TestSubagentUsageNestedCycle(t *testing.T) {
 	}
 	if u := subagentUsage(dir, "c1"); !reflect.DeepEqual(u, want) {
 		t.Fatalf("usage %+v", u)
-	}
-}
-
-func TestSubagentsDirOf(t *testing.T) {
-	for path, want := range map[string]string{
-		"/h/.claude/projects/-w/s1.jsonl":                    "/h/.claude/projects/-w/s1/subagents",
-		"/h/.claude/projects/-w/s1/subagents/agent-a1.jsonl": "/h/.claude/projects/-w/s1/subagents",
-		"/h/.codex/sessions/2026/11/12/rollout-2026-x.jsonl": "",
-		"/h/somewhere/history.json":                          "",
-	} {
-		if got := subagentsDirOf(path); got != want {
-			t.Errorf("%s: %q, want %q", path, got, want)
-		}
-	}
-	for id, ok := range map[string]bool{"a1b2": true, "areview-77550c8cb6361a57": true, "": false, "../x": false, "a/b": false} {
-		if agentFileID(id) != ok {
-			t.Errorf("agentFileID(%q) = %v", id, !ok)
-		}
 	}
 }
 

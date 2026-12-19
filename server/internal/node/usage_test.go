@@ -137,12 +137,29 @@ func TestUsageStartOffset(t *testing.T) {
 	}
 }
 
-func TestEachLineSkipsHugeLines(t *testing.T) {
-	huge := strings.Repeat("y", usageMaxLine+10)
-	var got []string
-	n := eachLine(strings.NewReader("a\n"+huge+"\nb\npartial"), func(l []byte) { got = append(got, string(l)) })
-	if strings.Join(got, ",") != "a,b" || n != int64(len("a\n"+huge+"\nb\n")) {
-		t.Fatalf("lines = %v, consumed %d", got, n)
+func TestLRU(t *testing.T) {
+	c := newLRU[string, int](3)
+	for i, k := range []string{"a", "b", "c"} {
+		c.put(k, i)
+	}
+	c.get("a")     // a is used again: b is now the oldest
+	c.put("d", 3)  // drops b
+	c.put("c", 20) // an update, not an addition
+	c.put("e", 4)  // drops a: c and d were used since
+	c.peek("d")    // peeking does not count as a use
+	c.put("f", 5)  // drops d
+	if c.len() != 3 {
+		t.Fatalf("len %d", c.len())
+	}
+	for k, want := range map[string]int{"c": 20, "e": 4, "f": 5} {
+		if v, ok := c.peek(k); !ok || v != want {
+			t.Fatalf("%s = %d %v, want %d", k, v, ok, want)
+		}
+	}
+	for _, k := range []string{"a", "b", "d"} {
+		if _, ok := c.get(k); ok {
+			t.Fatalf("%s is still there", k)
+		}
 	}
 }
 
@@ -266,19 +283,6 @@ func TestUsageMeterCountsACodexForkOnce(t *testing.T) {
 	}
 	if !sessions["0199a213-81c0-7800-8aa1-bbab2a035a53"] {
 		t.Fatalf("sessions asked = %v, want the rollout's thread id", sessions)
-	}
-}
-
-func TestUsageSession(t *testing.T) {
-	for path, want := range map[string]string{
-		"/h/.claude/projects/-p/0f1e.jsonl":                                                                    "0f1e",
-		"/h/.claude/projects/-p/0f1e/subagents/agent-a1.jsonl":                                                 "0f1e",
-		"/h/.claude/projects/-p/0f1e/subagents/workflows/wf_9c/agent-a2.jsonl":                                 "0f1e",
-		"/h/.codex/sessions/2026/10/29/rollout-2026-10-29T10-00-00-0199a213-81c0-7800-8aa1-bbab2a035a53.jsonl": "0199a213-81c0-7800-8aa1-bbab2a035a53",
-	} {
-		if got := testUsageAdapter(path).Session(path); got != want {
-			t.Errorf("session(%s) = %q, want %q", path, got, want)
-		}
 	}
 }
 

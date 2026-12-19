@@ -109,6 +109,20 @@ credentials with it.
   test that only waits for "two machines" passes without the fix; start merged, mark one pending, and wait for the
   split.
 
+## Deduplicate shared requests within each task (#12936)
+
+A node batch can contain a session and its fork for two different tasks. Dropping shared requests across the
+whole batch leaves the second session's cache incomplete. Reading the same sessions separately can then double the
+count for a task linking both. Preserve independent snapshots and match request identities only within the
+task being measured. Test both batch orders, separate cold reads, a refresh of just one fork and restart offline.
+
+A runtime can link a task under its own session ID while naming a different Claude transcript. Resolve that
+mapping once before validating the filename. Keep the linked ID for the snapshot and directory checks. Test
+both a non-hexadecimal alias and an alias that passes the Claude ID check on its own.
+
+Distinguish an excluded file from a failed read. A blocked primary transcript clears its snapshot, while a
+blocked subagent or older rollout only excludes that file. A read failure must leave the previous snapshot intact.
+
 ## Scope requested reconnects to the peer that closed (2026-12-10, #28449)
 
 An SSH update closes its current RPC peer before waiting for the replacement. Treat that close as planned using a

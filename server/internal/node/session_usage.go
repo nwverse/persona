@@ -1,0 +1,60 @@
+package node
+
+import (
+	"cmp"
+	"context"
+	"sync"
+
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/usagemeter/sessionusage"
+)
+
+func init() { nodeRPC(proto.MethodSessionUsage, (*Node).sessionUsage) }
+
+func (n *Node) sessionUsage(ctx context.Context, p proto.SessionUsageParams) ([]proto.SessionUsage, error) {
+	reader := sessionusage.NewReader(n.sessionFiles.entry,
+		func(id, file string) bool { return n.sessionBlocked(id, headCwd(file)) },
+		func(root, file string) bool { return sessionScopeWithin(root, file) && n.scopedTranscriptAllows(file) },
+		rolloutThreadID)
+	var pass *codexListPass
+	if len(p.SessionIDs) > 1 {
+		pass = newCodexListPass()
+	}
+	return sessionusage.Collect(ctx, p, func(id string, s *sessionusage.Session) error {
+		// Resolve once. The snapshot and directory policy keep the linked ID.
+		transcript := n.runtimes.transcriptOf(id)
+		if transcript == "" && !validID(id) || transcript != "" && !namesTranscript(id, transcript) {
+			return nil
+		}
+		target := cmp.Or(transcript, id)
+		path := n.findOwnTranscriptPath(target, pass)
+		if isClaudeTranscript(path, target) && !n.claudeDirBlocked(sessionusage.ClaudeRoot(path, pass.evalSymlinks)) &&
+			n.scopedTranscriptAllows(path) {
+			return reader.Claude(ctx, s, path)
+		}
+		if transcript != "" {
+			return nil
+		}
+		return reader.Rollout(ctx, s, path, n.traexHome())
+	})
+}
+
+// Each entry has its own lock. The bounded index is never locked during file IO or parsing.
+type sessionUsageFiles struct {
+	mu    sync.Mutex
+	files *lru[string, *sessionusage.File]
+}
+
+func (c *sessionUsageFiles) entry(path string) *sessionusage.File {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.files == nil {
+		c.files = newLRU[string, *sessionusage.File](256)
+	}
+	if entry, ok := c.files.get(path); ok {
+		return entry
+	}
+	entry := new(sessionusage.File)
+	c.files.put(path, entry)
+	return entry
+}

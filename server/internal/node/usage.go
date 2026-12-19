@@ -343,14 +343,8 @@ func (m *usageMeter) report(now time.Time) (map[string]any, bool) {
 // startOffset finds where in a big file the window starts: lines are written in time order, so step back from the
 // end until a line is older than the cutoff. Small files are read whole (lines before the cutoff are skipped anyway).
 func startOffset(path string, size int64, cutoff time.Time) int64 {
-	off, _ := startOffsetFrom(path, size, cutoff, 4<<20)
+	off, _ := usagezst.StartOffsetFrom(path, size, cutoff, 4<<20)
 	return off
-}
-
-// startOffsetFrom is startOffset with files of up to small bytes read whole (the backfill's weeks take less); probed
-// is what the search read (the backfill counts it against its rate).
-func startOffsetFrom(path string, size int64, cutoff time.Time, small int64) (off, probed int64) {
-	return usagezst.StartOffsetFrom(path, size, cutoff, small)
 }
 
 // firstTime is the first "timestamp" or "created_at" value in b (escaped quotes inside messages do not match).
@@ -360,3 +354,8 @@ func firstTime(b []byte) time.Time { return usagezst.FirstTime(b) }
 // `sysctl -n vm.loadavg` and parsed its text, which under a decimal-comma locale (de_DE, fr_FR) made ParseFloat
 // fail and the usage notification report a load of 0.
 func loadAverage() float64 { return sysmon.LoadAverage() }
+
+// The live meter and per-session snapshots use the same bounded transcript scanner.
+func eachLine(r io.Reader, fn func([]byte)) int64 {
+	return usagemeterlocal.ScanLines(r, func(line []byte, _, _ int64) bool { fn(line); return true })
+}

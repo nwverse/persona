@@ -42,11 +42,18 @@ func TranscriptCwd(reader io.Reader) string {
 	}
 }
 
-// lineReaders are eachLine's 1 MiB buffers.
+// lineReaders are the transcript scanner's 1 MiB buffers.
 var lineReaders = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, 1<<20) }}
 
 // ScanLines reads complete lines, skipping oversized lines while counting their bytes.
 func ScanLines(r io.Reader, fn func(line []byte, at, size int64) bool) int64 {
+	done, _ := ScanLinesWithError(r, fn)
+	return done
+}
+
+// ScanLinesWithError reports read and decompression errors so snapshot readers can
+// discard partial results. A trailing line without a newline waits for the next scan.
+func ScanLinesWithError(r io.Reader, fn func(line []byte, at, size int64) bool) (int64, error) {
 	br := lineReaders.Get().(*bufio.Reader)
 	br.Reset(r)
 	defer func() {
@@ -67,8 +74,11 @@ func ScanLines(r io.Reader, fn func(line []byte, at, size int64) bool) int64 {
 			pending += int64(len(chunk))
 			continue
 		}
-		if err != nil { // EOF: whatever is left is an unfinished line
-			return done
+		if errors.Is(err, io.EOF) {
+			return done, nil
+		}
+		if err != nil {
+			return done, err
 		}
 		at := done
 		done += pending + int64(len(chunk))
@@ -80,7 +90,7 @@ func ScanLines(r io.Reader, fn func(line []byte, at, size int64) bool) int64 {
 			line = append(long, chunk...)
 		}
 		if !skipping && !fn(bytes.TrimSpace(line), at, done-at) {
-			return done
+			return done, nil
 		}
 		long, skipping, pending = long[:0], false, 0
 	}

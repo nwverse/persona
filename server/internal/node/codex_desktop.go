@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexlivetools"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -413,7 +414,7 @@ func (n *Node) codexDesktopTurnInfo(path string) (string, bool) {
 	status, interrupted, off, size, mtime, store := codexdesktop.ScanRolloutTurn(
 		path, ok, c.size, c.mtime, c.status, c.interrupted, c.offset,
 		proto.StatusWorking, proto.StatusDone, proto.StatusUnknown,
-		codexDesktopTurnLineMax, codexDesktopTurnZstMax, eachLineBack, codexRolloutReader,
+		codexDesktopTurnLineMax, codexDesktopTurnZstMax, codexlivetools.BackwardLines, codexRolloutReader,
 	)
 	if store {
 		codexTurnMarks.Store(path, codexTurnMark{size: size, status: status, interrupted: interrupted, offset: off, mtime: mtime})

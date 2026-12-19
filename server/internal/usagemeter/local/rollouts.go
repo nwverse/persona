@@ -19,9 +19,9 @@ const CodexHeaderLineMax = 8 << 20
 
 const CodexWindow = 14 * 24 * time.Hour
 
-// allRolloutPaths is every rollout file of a home on disk, whenever it was written, archived ones too: what a token
+// AllRolloutPaths is every rollout file of a home on disk, whenever it was written, archived ones too: what a token
 // usage backfill reaching further back than rollouts' two weeks reads.
-func allRolloutPaths(home string) []string {
+func AllRolloutPaths(home string) []string {
 	paths, _ := filepath.Glob(filepath.Join(home, "sessions", "*", "*", "*", "rollout-*.jsonl*"))
 	archived, _ := filepath.Glob(filepath.Join(home, "archived_sessions", "rollout-*.jsonl*"))
 	return slices.DeleteFunc(append(paths, archived...), func(path string) bool { return codexrewrite.RolloutID(path) == "" })
@@ -50,7 +50,7 @@ func RolloutBefore(a string, at time.Time, b string, bt time.Time) bool {
 func (g *localUsageGuard) recentRollouts(home string) []string {
 	now := time.Now()
 	recent := RecentRolloutDirs(home, now)
-	paths := allRolloutPaths(home)
+	paths := AllRolloutPaths(home)
 	modified := make(map[string]time.Time)
 	paths = slices.DeleteFunc(paths, func(path string) bool {
 		st, err := os.Stat(path)

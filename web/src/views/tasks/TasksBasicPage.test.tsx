@@ -2962,3 +2962,264 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(past[0].textContent).toContain(stateName("idle"));
   });
 });
+
+describe("Task usage estimates", () => {
+  const fixtures = JSON.parse(readFileSync(join(process.cwd(), "../spec/fixtures/task-contracts/usage.json"), "utf8")).cases;
+  const fixture = fixtures[0].expected.value;
+  const capability = (readOnlySession = false) => {
+    applyCompleteSessions([{
+      machine_id: "machine-1", session_id: "agent-1", title: "Review", cwd: "/", status: "working",
+      state: "working", updated_at: "2026-12-01T10:00:00Z",
+    }], [], { features: ["todo_usage_v1", "tasks_contracts_v1"], readOnlySession });
+    setRoster({
+      default: "assistant",
+      managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+    });
+  };
+
+  async function openTask(readUsage: (path: string, id: string) => Promise<Response>) {
+    const detail = makeRichDetail({ manager: "assistant", start_error: "", images: [] });
+    const { id, title } = detail.task;
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const { pathname } = new URL(input, location.origin);
+      if (pathname.includes("/usage")) return readUsage(pathname, id);
+      if (pathname.endsWith("/tasks")) return json({ tasks: [detail.task], counts: { open: 1, closed: 0, needs_you: 0 } });
+      return pathname.endsWith("/timeline") ? json({ events: [] }) : json(detail);
+    }));
+    act(() => root.render(<TasksBasicPage selectedId={id} manager="assistant" />));
+    await flush();
+    expect(host.querySelector(`[data-task-row="${id}"]`)).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-title-display"]')?.textContent).toBe(title);
+  }
+
+  it("skips owner-only usage reads and retries in shared task lists and detail", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      capability(true);
+      const readUsage = vi.fn(() => json({}, 403));
+      await openTask(readUsage);
+      act(() => { vi.advanceTimersByTime(60_000); });
+      await flush();
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      await flush();
+      expect(readUsage).not.toHaveBeenCalled();
+      expect(host.textContent).not.toContain(t("task-usage.unavailable"));
+      expect(host.textContent).not.toContain(t("tasks-core.retry"));
+      expect(host.querySelector('[data-testid="task-usage"], [data-testid="task-usage-line"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets the owner retry and refresh usage until the session becomes read-only", async () => {
+    capability();
+    let list = 0, single = 0;
+    await openTask((pathname, id) => {
+      if (pathname.endsWith("/tasks/usage")) {
+        list++;
+        return json({ todos: { [id]: fixture.summary } });
+      }
+      single++;
+      return single === 1 ? json({}, 503) : json({ ...fixture, todo_id: id });
+    });
+    expect(host.querySelector('[data-testid="task-usage-line"]')?.textContent).toContain("$37.20");
+    expect(host.textContent).toContain(t("task-usage.unavailable"));
+    const retry = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("tasks-core.retry"));
+    expect(retry).toBeDefined();
+    act(() => retry!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="task-usage-toggle"]')?.textContent).toContain("$37.20");
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    await flush();
+    expect([list, single]).toEqual([2, 3]);
+    act(() => capability(true));
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    await flush();
+    expect([list, single]).toEqual([2, 3]);
+    expect(host.querySelector('[data-testid="task-usage"], [data-testid="task-usage-line"]')).toBeNull();
+  });
+
+  it("shows unavailable and partial usage and omits the line only for unlinked tasks", async () => {
+    capability();
+    const empty = {
+      ...fixture.summary, found: 0,
+      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, cache_write_1h: 0, total: 0, requests: 0 },
+    };
+    const todos = {
+      unavailable: { ...empty, sessions: 2, partial: true },
+      partial: { ...fixture.summary, sessions: 2, found: 1, partial: true },
+      unlinked: { ...empty, sessions: 0 },
+    };
+    const tasks = Object.keys(todos).map((id) => ({
+      id, manager: "assistant", title: id, phase: "idle", updated_at: "2026-12-01T12:00:00Z",
+    }));
+    vi.stubGlobal("fetch", vi.fn((input: string) => new URL(input, location.origin).pathname.endsWith("/tasks/usage")
+      ? json({ todos }) : json({ tasks, counts: { open: 3, closed: 0, needs_you: 0 } })));
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    const line = (id: string) => host.querySelector(`[data-task-row="${id}"]`)!.querySelector('[data-testid="task-usage-line"]');
+    expect(line("unavailable")?.textContent).toBe(t("task-usage.unavailable"));
+    expect(line("partial")?.textContent).toContain(t("task-usage.partial"));
+    expect(line("partial")?.textContent).toContain("$37.20");
+    expect(line("unlinked")).toBeNull();
+  });
+
+  it("batches rendered cards by manager, handles matching IDs, and refreshes on return", async () => {
+    capability();
+    const batches: string[] = [];
+    let down = false;
+    const tasks = [["one", "same"], ["one", "other"], ["two", "same"]].map(([manager, id]) => ({
+      id, manager, title: id, phase: "idle", updated_at: "2026-12-01T12:00:00Z",
+    }));
+    vi.stubGlobal("fetch", vi.fn((input: string, init?: RequestInit) => {
+      const url = new URL(input, location.origin);
+      if (url.pathname.endsWith("/tasks/usage")) {
+        const manager = new Headers(init?.headers).get(MANAGER_HEADER);
+        const ids = url.searchParams.get("ids")!.split(",");
+        batches.push(`${manager}:${ids.sort().join(",")}`);
+        if (down) return json({}, 503);
+        return json({ todos: Object.fromEntries(ids.map((id) => [id, {
+          ...fixture.summary, usage: { ...fixture.summary.usage, usd: manager === "one" ? 1 : 2 },
+        }])) });
+      }
+      return json({ tasks, counts: { open: 3, closed: 0, needs_you: 0 } });
+    }));
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    expect(batches.sort()).toEqual(["one:other,same", "two:same"]);
+    const costs = () => [...host.querySelectorAll('[data-task-row="same"]')].map((row) => row.textContent);
+    expect(costs()[0]).toContain("$1.00");
+    expect(costs()[1]).toContain("$2.00");
+    down = true;
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    await flush();
+    expect(batches).toHaveLength(4);
+    expect(costs()[0]).toContain(t("task-usage.stale"));
+    expect(costs()[1]).toContain("$2.00");
+    act(() => root.render(null));
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    await flush();
+    expect(batches).toHaveLength(4);
+  });
+
+  it("reads detail independently and never presents a priced subset as the whole", async () => {
+    capability();
+    const manager = "team-mgr";
+    const task = makeRichDetail({ start_error: "", images: [] });
+    const summary = { ...fixture.summary, usage: { ...fixture.summary.usage, usd: 19 } };
+    let missing = false;
+    const requested: (string | null)[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: string, init?: RequestInit) => {
+      const url = new URL(input, location.origin);
+      if (url.pathname.endsWith(`/tasks/${task.task.id}/usage`)) {
+        requested.push(new Headers(init?.headers).get(MANAGER_HEADER));
+        const unpriced = { ...summary.usage, usd: undefined };
+        return json({ ...fixture, todo_id: task.task.id, summary: missing ? {
+          ...summary, usage: unpriced,
+        } : summary, models: missing ? [...fixture.models, {
+          model: "new-model", price_source: "unpriced", fast: false, usage: unpriced,
+        }] : fixture.models });
+      }
+      return url.pathname.endsWith("/timeline") ? json({ events: [] }) : json(task);
+    }));
+    act(() => root.render(<TaskDetailView taskId={task.task.id} manager={manager} />));
+    await flush();
+    expect(requested).toEqual([manager]);
+    const header = () => host.querySelector<HTMLButtonElement>('[data-testid="task-usage-toggle"]')!;
+    expect(header().textContent).toContain("$19.00");
+    expect(header().textContent).toContain(t("task-usage.public_rate"));
+    act(() => header().click());
+    const detail = host.querySelector('[data-testid="task-usage"]')!;
+    expect(detail.textContent).toContain("reader");
+    expect(detail.textContent).toContain("claude-opus-5-5");
+    expect(detail.textContent).toContain(t("task-usage.hour"));
+    missing = true;
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    await flush();
+    expect(header().textContent).toContain("5M");
+    expect(header().textContent).not.toContain("$");
+    expect(detail.textContent).toContain("new-model");
+    expect(detail.textContent).toContain(t("task-usage.no_price"));
+    expect(detail.textContent).toContain("$37.20");
+  });
+
+  it("leaves the task readable while usage is pending and updates only the chosen manager’s model rate", async () => {
+    capability();
+    const task = makeRichDetail({ start_error: "", images: [] });
+    const manager = task.task.manager;
+    const table = fixtures[2].expected.value;
+    const writes: (typeof table.prices)[] = [];
+    let ready!: () => void;
+    const waitForUsage = new Promise<void>((resolve) => { ready = resolve; });
+    let reads = 0;
+    const managers: (string | null)[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+      const { pathname } = new URL(input, location.origin);
+      if (pathname.endsWith("/usage/prices")) {
+        managers.push(new Headers(init?.headers).get(MANAGER_HEADER));
+        if (managers.length === 1) return json({ error: "temporary_failure" }, 503);
+        if (init?.method === "PUT") writes.push(JSON.parse(String(init.body)));
+        return json({ ...table, prices: writes.at(-1) ?? table.prices });
+      }
+      if (pathname.endsWith("/usage")) {
+        reads++;
+        await waitForUsage;
+        return json({ ...fixture, todo_id: task.task.id });
+      }
+      return pathname.endsWith("/timeline") ? json({ events: [] }) : json(task);
+    }));
+    act(() => root.render(<TaskDetailView taskId={task.task.id} manager={manager} />));
+    await flush();
+    expect(host.textContent).toContain(task.task.title);
+    expect(host.querySelector('[data-testid="task-usage"]')).toBeNull();
+    expect(reads).toBe(1);
+    await act(async () => ready());
+    await flush();
+    const detail = host.querySelector('[data-testid="task-usage"]')!;
+    const click = (key: string) => act(async () => {
+      [...detail.querySelectorAll("button")].find((button) => button.textContent?.includes(key))!.click();
+    });
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-usage-toggle"]')!.click());
+    expect(managers).toEqual([]);
+    await click(t("task-usage.edit"));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+    expect(managers).toEqual([manager]);
+    expect(detail.querySelector('[data-testid="task-usage-prices"]')).toBeNull();
+    await click(t("tasks-core.retry"));
+    await flush();
+    expect(managers).toEqual([manager, manager]);
+    expect(writes).toEqual([]);
+    act(() => detail.querySelector<HTMLButtonElement>('button[aria-haspopup="listbox"]')!.click());
+    const model = "claude-opus-5-5";
+    act(() => [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) => b.textContent?.includes(model))!.click());
+    detail.querySelector<HTMLInputElement>('input[name="input"]')!.value = "0";
+    await click(t("task-usage.save"));
+    await flush();
+    expect(writes[0]).toEqual({ ...table.prices, models: { ...table.prices.models, [model]: { ...table.prices.default, input: 0 } } });
+    expect(reads).toBe(2);
+    await click(t("task-usage.reset"));
+    await flush();
+    expect(writes[1]).toEqual(table.prices);
+    expect(reads).toBe(3);
+    await click(t("task-usage.undo"));
+    await flush();
+    expect(writes[2]).toEqual(writes[0]);
+    expect(reads).toBe(4);
+    expect(managers).toEqual([manager, manager, manager, manager, manager]);
+  });
+
+  it("does not request usage from an older hub", async () => {
+    const task = makeRichDetail({ start_error: "", images: [] });
+    const paths: string[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const { pathname } = new URL(input, location.origin);
+      paths.push(pathname);
+      return pathname.endsWith("/timeline") ? json({ events: [] }) : json(task);
+    }));
+    act(() => root.render(<TaskDetailView taskId={task.task.id} manager={task.task.manager} />));
+    await flush();
+    expect(host.textContent).toContain(task.task.title);
+    expect(paths.some((p) => p.includes("/usage"))).toBe(false);
+  });
+});
