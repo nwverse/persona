@@ -722,7 +722,10 @@ export function classifyAgentLaunchFailure(
     input.resultUnknown === true ||
     input.resultPending === true ||
     status === 408 ||
+    status === 409 ||
+    status === 425 ||
     status === 429 ||
+    status === 499 ||
     status >= 500 ||
     UNCERTAIN_LAUNCH_ERROR_RE.test(code) ||
     UNCERTAIN_LAUNCH_ERROR_RE.test(msg);

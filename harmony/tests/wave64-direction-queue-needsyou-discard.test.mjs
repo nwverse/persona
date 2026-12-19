@@ -738,6 +738,9 @@ test('R3 regressions: fail-closed launch codes, 409 epoch validation, uncertaint
     const cls = newAgentMod.classifyAgentLaunchFailure({ message: 'rejected', status: ambiguousStatus });
     assert.equal(cls.definitive, false, `HTTP ${ambiguousStatus} must not be definitive`);
     assert.equal(cls.uncertain, true, `HTTP ${ambiguousStatus} must fail closed as uncertain`);
+    const conflict = newAgentMod.classifyAgentLaunchFailure({ status: ambiguousStatus, code: 'bad_request', message: 'bad_request' });
+    assert.equal(conflict.definitive, false, `HTTP ${ambiguousStatus} must override recognized code`);
+    assert.equal(conflict.uncertain, true, `HTTP ${ambiguousStatus} + recognized code must stay uncertain`);
   }
   assert.equal(newAgentMod.classifyAgentLaunchFailure({ message: 'bad', status: 422 }).definitive, true);
   assert.equal(newAgentMod.canDiscardFailedAgentLaunch({ hasFailure: true, creating: false, uncertain: false, desktopSetupIncomplete: false }), false);
@@ -951,6 +954,45 @@ test('R3 regressions: fail-closed launch codes, 409 epoch validation, uncertaint
   await waitUntil(() => !ctrlR4.newSegmentBusy);
   assert.equal(ctrlR4.segmentEpoch, 6, 'preparing epoch 6 followed by active without epoch must NOT double-advance to 7');
   assert.equal(ctrlR4.newSegmentDoneRevision, 1);
+
+  // R5: A/in_doubt -> retry A -> B/preparing -> B/failed clears transferred uncertainty so fresh op succeeds
+  let r5PostStep = 0;
+  let r5PollStep = 0;
+  const ctrlR5 = new AssistantModelSwitchController();
+  const cR5 = makeFakeClient({
+    handler: async (path, method, body) => {
+      if (path.endsWith('/segments') && !path.includes('conversations/')) return { enabled: true };
+      if (path.includes('/segments?')) return { enabled: true, epoch: 3 };
+      if (path.includes('/launchers?purpose=')) return { launchers: [{ name: 'claude', runtime: 'claude' }], default: { provider: 'claude' } };
+      if (path.includes('/models?purpose=')) return { models: [{ id: 'default', name: 'Default' }] };
+      if (path.endsWith('/new-segment') && method === 'POST') {
+        r5PostStep++;
+        if (r5PostStep === 1) return { operation_id: 'seg-A', phase: 'in_doubt', epoch: 3 };
+        if (r5PostStep === 2) {
+          assert.equal(body.operation_id, 'seg-A');
+          return { operation_id: 'seg-B', phase: 'preparing', epoch: 3 };
+        }
+        return { operation_id: body.operation_id, phase: 'active', epoch: 4 };
+      }
+      if (path.includes('/switch/')) {
+        r5PollStep++;
+        return { operation_id: 'seg-B', phase: 'failed', error: 'segment_failed' };
+      }
+      return {};
+    }
+  });
+  await ctrlR5.load(cR5, rowMis);
+  assert.equal(await ctrlR5.startNewSegment(cR5, rowMis, 'summary'), false);
+  assert.equal(ctrlR5.uncertainOperationId, 'seg-A');
+  assert.equal(ctrlR5.newSegmentOpId, 'seg-A');
+  assert.equal(await ctrlR5.startNewSegment(cR5, rowMis, 'summary'), true);
+  assert.equal(ctrlR5.uncertainOperationId, 'seg-B', 'pending retry transfers owned uncertainty from A to B');
+  await waitUntil(() => !ctrlR5.newSegmentBusy);
+  assert.equal(r5PollStep, 1);
+  assert.equal(ctrlR5.uncertainOperationId, '', 'terminal failure on B clears transferred uncertainty');
+  assert.equal(ctrlR5.switchUncertain, false);
+  assert.equal(await ctrlR5.startNewSegment(cR5, rowMis, 'none'), true, 'fresh operation succeeds after transferred B failure');
+  assert.equal(ctrlR5.segmentEpoch, 4);
 
   // R2-05: two coordinators sharing one memory — B saves mid-read, A yields to B's fresher entry
   const shared = new readingMod.DirectionReadingMemory(10);

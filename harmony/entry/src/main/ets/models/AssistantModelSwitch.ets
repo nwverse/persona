@@ -489,6 +489,7 @@ export class AssistantModelSwitchController {
         this.newSegmentError = msg;
         return false;
       } else {
+        if (this.uncertainOperationId === opId) this.uncertainOperationId = returnedOpId;
         this.newSegmentOpId = returnedOpId;
         this.switchPending = true;
         this.pendingNewSegmentOpId = returnedOpId;
@@ -525,6 +526,10 @@ export class AssistantModelSwitchController {
           const rSeq = ++this.newSegmentRefreshSeq;
           void this.loadSegmentsState(client.repo(), cid, machineId, seq, rSeq, myOpSeq);
         }
+      } else {
+        this.switchUncertain = true;
+        this.uncertainOperationId = opId;
+        this.activeSwitchOp = opId;
       }
       this.newSegmentError = mapAssistantSwitchError(errObj);
       return false;
