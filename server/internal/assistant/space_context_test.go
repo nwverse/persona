@@ -17,14 +17,17 @@ func TestAnchorTodoSpaceChecksConversationSources(t *testing.T) {
 	s, _ := newTestService(t, newFakeHub())
 	s.convSpaces.learnLocked("a", "space-a")
 	s.convSpaces.learnLocked("b", "space-b")
-	putTodo(s, Todo{ID: "t1", ConversationID: "a", Origin: "a", Supervision: &Supervision{Supervisor: "a"}})
-	if space, ok := s.anchorTodoSpace(context.Background(), "t1"); space != "space-a" || !ok {
-		t.Fatalf("agreeing sources: got %q,%v", space, ok)
+	check := func(id string, todo Todo, want string, wantOK bool) {
+		t.Helper()
+		putTodo(s, todo)
+		if got, ok := s.anchorTodoSpace(context.Background(), id); got != want || ok != wantOK {
+			t.Errorf("%s: got %q,%v want %q,%v", id, got, ok, want, wantOK)
+		}
 	}
-	putTodo(s, Todo{ID: "t2", ConversationID: "a", Origin: "b"})
-	if _, ok := s.anchorTodoSpace(context.Background(), "t2"); ok {
-		t.Fatal("conflicting Origin and ConversationID were admitted")
-	}
+	check("t1", Todo{ID: "t1", ConversationID: "a", Origin: "a", Supervision: &Supervision{Supervisor: "a"}}, "space-a", true)
+	check("t2", Todo{ID: "t2", ConversationID: "a", Origin: "b"}, "", false)
+	check("t3", Todo{ID: "t3", Supervision: &Supervision{Supervisor: "a"}}, "space-a", true)
+	check("t4", Todo{ID: "t4", ConversationID: "a", Supervision: &Supervision{Supervisor: "b"}}, "", false)
 }
 
 // Track conversations stay isolated while the main space keeps its snapshot.
