@@ -22,6 +22,9 @@ type waitErrStore struct{ failingSupervisionStore }
 func (waitErrStore) ConversationDeletion(context.Context, string, string) (json.RawMessage, bool, error) {
 	return nil, false, nil
 }
+func (waitErrStore) TurnExecutionExists(context.Context, string, string, string) (bool, error) {
+	return true, nil
+}
 
 func newWaitUntilFixture(t *testing.T) (*Service, *fakeHub, Todo) {
 	t.Helper()
