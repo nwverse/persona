@@ -109,7 +109,7 @@ func (e *ZipEngine) ZipPaths(ctx context.Context, paths []string, cwd, dir, name
 	var outDir, shown string
 	tempOutDir := false
 	if dir == "" {
-		base := filepath.Join(os.TempDir(), "persona-zips")
+		base := e.host.ZipTempBase()
 		CleanOldZips(base)
 		var err error
 		if err = os.MkdirAll(base, 0o700); err != nil {

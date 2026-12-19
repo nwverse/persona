@@ -26,6 +26,11 @@ func (h copyHost) RestoreFiles(ids []string) error {
 func (h copyHost) Logger() *log.Logger { return h.n.logger }
 func (h copyHost) BeforeTree() func()  { return h.n.copyBeforeTreeHook }
 
+// ZipTempBase returns the download-zip staging directory. The fixed-name
+// literal stays in filemake.go (zipTempBase) to match the archguard
+// temp-name allowlist; this host seam forwards to it.
+func (h copyHost) ZipTempBase() string { return zipTempBase() }
+
 func (n *Node) copyEngine() *filelocal.CopyEngine {
 	if n.copyEng == nil {
 		n.copyEng = filelocal.NewCopyEngine(copyHost{n: n})

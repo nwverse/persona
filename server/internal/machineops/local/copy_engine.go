@@ -39,6 +39,9 @@ type CopyHost interface {
 	Logger() *log.Logger
 	// BeforeTree is an optional test hook invoked before each tree copy attempt.
 	BeforeTree() func()
+	// ZipTempBase is the shared download-zip staging directory. The node keeps
+	// the fixed temp name at its allowlisted location.
+	ZipTempBase() string
 }
 
 // CopyEngine copies files and folders with pinned os.Root safety rules.

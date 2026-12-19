@@ -37,6 +37,11 @@ const (
 // zipTempMaxAge: a zip made for a download is removed once it is this old (the next zip and the node's start look).
 const zipTempMaxAge = time.Hour
 
+// zipTempBase is the fixed download-zip staging directory. The literal stays in
+// this file for the archguard temp-name allowlist (TestNoFixedNamesUnderTempDir);
+// the zip engine reaches it through the CopyHost seam.
+func zipTempBase() string { return filepath.Join(os.TempDir(), "persona-zips") }
+
 type fileMakeParams struct {
 	Path        string   `json:"path"`
 	Paths       []string `json:"paths"`
