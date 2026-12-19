@@ -13,16 +13,15 @@ import (
 // remain nil because these tests stop before cards, providers and guests.
 type lookupFake struct {
 	Host
-	listed       map[string]proto.Session
-	sessions     []proto.Session
-	sessionsErr  error
-	probePresent bool
-	probeAbsent  bool
-	probeCalls   int
-	ledgerRow    proto.Session
-	ledgerOK     bool
-	ledgerErr    error
-	ledgerCalls  int
+	listed      map[string]proto.Session
+	sessions    []proto.Session
+	sessionsErr error
+	probeAbsent bool
+	probeCalls  int
+	ledgerRow   proto.Session
+	ledgerOK    bool
+	ledgerErr   error
+	ledgerCalls int
 }
 
 func (h *lookupFake) Sessions(context.Context, string) ([]proto.Session, error) {
@@ -33,10 +32,8 @@ func (h *lookupFake) VerifySession(_ context.Context, machine, session string, a
 	if row, ok := h.listed[session]; ok {
 		return row, true, false, nil
 	}
-	if !assumePresent {
+	if !assumePresent { // the root's live probe decides absence only: a live hit without a row stays uncertain
 		h.probeCalls++
-	}
-	if !assumePresent && !h.probePresent {
 		return proto.Session{}, false, h.probeAbsent, nil
 	}
 	h.ledgerCalls++
@@ -97,16 +94,46 @@ func TestResolveCallerSessionPrefixAndAmbiguousAliasesFailClosed(t *testing.T) {
 	})
 }
 
-func TestResolveCallerSessionNodeHitCoversCacheGap(t *testing.T) {
-	h := &lookupFake{probePresent: true, ledgerOK: true}
+func TestResolveCallerSessionNodeListCoversCacheGap(t *testing.T) {
+	row := proto.Session{MachineID: "mac", SessionID: "node-live"}
+	h := &lookupFake{sessions: []proto.Session{row}, ledgerOK: true}
 	got, known, uncertain := New(h, &Approvals{}).resolveCallerSession(t.Context(), "mac", "node-live", false)
-	if !known || uncertain || got.SessionID != "node-live" {
-		t.Fatalf("node hit = (%+v, known=%v, uncertain=%v)", got, known, uncertain)
+	if !known || uncertain || got.SessionID != "node-live" || h.probeCalls != 0 {
+		t.Fatalf("listed row = (%+v, known=%v, uncertain=%v, probes=%d)", got, known, uncertain, h.probeCalls)
 	}
 	// Without the machine's list an alias cannot be told from a primary id: unavailable, never a guess.
 	h.sessionsErr = errors.New("logical index unavailable")
 	if _, known, uncertain := New(h, &Approvals{}).resolveCallerSession(t.Context(), "mac", "node-live", false); known || !uncertain {
 		t.Fatalf("node hit without the list: known=%v uncertain=%v, want unavailable", known, uncertain)
+	}
+}
+
+// An alias of an archived, deleted or guest's conversation never reaches a pass: the archive-only and tombstone rows
+// refuse it before any probe, and an alias no list names (a tombstone keeps no aliases) is at most uncertain, since a
+// live hit cannot say which conversation it names.
+func TestResolveCallerSessionAliasOfArchivedOrDeletedIsRefused(t *testing.T) {
+	archived := proto.Session{MachineID: "mac", SessionID: "primary-archived", Archived: true}
+	archived.SetAliases([]string{"alias-archived"})
+	deleted := proto.Session{MachineID: "mac", SessionID: "primary-deleted"}
+	deleted.SetAliases([]string{"alias-deleted"})
+	deleted.SetDeleted(true)
+	for _, attested := range []bool{false, true} {
+		for _, alias := range []string{"alias-archived", "alias-deleted"} {
+			h := &lookupFake{sessions: []proto.Session{archived, deleted}, ledgerOK: true}
+			ctx := t.Context()
+			if attested {
+				ctx = assistantwire.WithVerifiedSecretStoreCaller(ctx, alias)
+			}
+			_, known, uncertain := New(h, &Approvals{}).resolveCallerSession(ctx, "mac", alias, false)
+			if known || uncertain || h.probeCalls != 0 || h.ledgerCalls != 0 {
+				t.Fatalf("%s (attested=%v): known=%v uncertain=%v probes=%d ledger=%d, want refused before any probe",
+					alias, attested, known, uncertain, h.probeCalls, h.ledgerCalls)
+			}
+		}
+	}
+	h := &lookupFake{ledgerOK: true} // cache miss; the node's sessions.exists would say yes for the alias
+	if _, known, uncertain := New(h, &Approvals{}).resolveCallerSession(t.Context(), "mac", "alias-of-tombstone", false); known || !uncertain {
+		t.Fatalf("unlisted alias with a live hit: known=%v uncertain=%v, want unavailable", known, uncertain)
 	}
 }
 
@@ -171,8 +198,9 @@ func TestResolveCallerSessionArchivedOnlyRowDoesNotPass(t *testing.T) {
 }
 
 func TestResolveCallerSessionDeletedButRunningIsRejectedByLedger(t *testing.T) {
-	h := &lookupFake{probePresent: true, ledgerOK: false}
-	_, known, uncertain := New(h, &Approvals{}).resolveCallerSession(t.Context(), "mac", "deleted-running", false)
+	h := &lookupFake{ledgerOK: false}
+	ctx := assistantwire.WithVerifiedSecretStoreCaller(t.Context(), "deleted-running")
+	_, known, uncertain := New(h, &Approvals{}).resolveCallerSession(ctx, "mac", "deleted-running", false)
 	if known || uncertain {
 		t.Fatalf("deleted live process: known=%v uncertain=%v, want authoritative rejection", known, uncertain)
 	}

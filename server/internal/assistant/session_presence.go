@@ -109,14 +109,8 @@ func (s *Service) currentConnectionListed(machine string) bool {
 // when the current connection has reported a session list AND the live node
 // explicitly confirms absence (via sessions.exists, or sessions.list fallback on
 // older nodes). Any live hit, unlisted connection, offline node, timeout, or RPC
-// failure returns sessionStateUnknown: the hub still has no row to act on.
+// failure returns sessionStateUnknown.
 func (s *Service) probeUnlistedSession(ctx context.Context, machine, id string, matchPrefix bool) sessionPresence {
-	return sessionPresence{absent: s.probeLiveSession(ctx, machine, id, matchPrefix).absent}
-}
-
-// probeLiveSession is probeUnlistedSession keeping a live hit as sessionPresencePresent, for secret_store's caller
-// check alone (secretsHost.VerifySession), which applies the deletion and archive ledgers itself.
-func (s *Service) probeLiveSession(ctx context.Context, machine, id string, matchPrefix bool) sessionPresence {
 	id = strings.TrimSpace(id)
 	if machine == "" || id == "" {
 		return sessionPresenceUnknown
@@ -160,7 +154,7 @@ func (s *Service) probeLiveSession(ctx context.Context, machine, id string, matc
 				return sessionPresenceUnknown
 			}
 			if *answer.Exists {
-				return sessionPresencePresent
+				return sessionPresenceUnknown
 			}
 			return sessionPresenceMissing
 		}
@@ -199,7 +193,7 @@ func (s *Service) probeLiveSession(ctx context.Context, machine, id string, matc
 	}
 	for _, row := range sessions {
 		if sessionNamesID(row, id) || (matchPrefix && strings.HasPrefix(row.SessionID, id)) {
-			return sessionPresencePresent
+			return sessionPresenceUnknown
 		}
 	}
 	return sessionPresenceMissing

@@ -189,12 +189,21 @@ func TestSecretStoreVerifySessionLedgers(t *testing.T) {
 			}
 		}
 	}
+	if err := ft.s.agentArchives.lock(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ft.s.agentArchives.loaded = false // the next read goes to the store
+	ft.s.agentArchives.unlock()
+	ft.st.FailKey(agentArchivesKey, errors.New("synthetic archive read failure"))
 	resetLedger()
 	ft.st.FailKey(deletedConversationsKey, errors.New("synthetic read failure"))
-	for _, assume := range []bool{false, true} {
-		if _, found, _, err := h.VerifySession(t.Context(), "mac", live.SessionID, assume); found || err == nil {
-			t.Fatalf("unreadable ledger (assumePresent=%v): found=%v err=%v, want an error", assume, found, err)
+	for _, key := range []string{deletedConversationsKey, agentArchivesKey} {
+		for _, assume := range []bool{false, true} {
+			if _, found, _, err := h.VerifySession(t.Context(), "mac", live.SessionID, assume); found || err == nil {
+				t.Fatalf("unreadable %s (assumePresent=%v): found=%v err=%v, want an error", key, assume, found, err)
+			}
 		}
+		ft.st.FailKey(deletedConversationsKey, nil) // then the archive alone
 	}
 }
 

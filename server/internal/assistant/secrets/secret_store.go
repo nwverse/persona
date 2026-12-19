@@ -112,47 +112,44 @@ func localCallerRow(machine, session string) proto.Session {
 	return proto.Session{MachineID: machine, SessionID: session}
 }
 
-// matchSessionID accepts only the row's primary id or a machine-known alias.
-// Prefixes and ambiguous duplicate names fail closed instead of selecting a
-// conversation to authorize.
-func matchSessionID(list []proto.Session, id string) (proto.Session, bool) {
+// matchSessionID finds the rows that name id as their primary id or a machine-known alias (prefixes never), and how
+// many there are. Archived and deleted rows count: an alias of a conversation the archive or the deletion ledger holds
+// names that conversation, and must never fall through to a live probe that cannot tell it from a primary id.
+func matchSessionID(list []proto.Session, id string) (proto.Session, int) {
 	if id == "" {
-		return proto.Session{}, false
+		return proto.Session{}, 0
 	}
 	var match proto.Session
 	matches := 0
 	for _, row := range list {
-		// Host.Sessions also carries archive-only rows; this fallback is for a
-		// session the node currently lists, not one only the archive remembers.
-		if row.Archived || row.IsDeleted() {
-			continue
-		}
 		if proto.SessionNamesID(row, id) {
 			match = row
 			matches++
 		}
 	}
-	return match, matches == 1
+	return match, matches
 }
 
-// resolveUnlistedSession resolves a caller the assistant did not vouch for. A node attestation covers a locally
-// verified process whose session is hidden by the display filter or has not reached the hub yet. Otherwise a row the
-// machine lists under the caller's id or one of its aliases resolves to that row's primary id, so the ledgers and the
-// guest check see the conversation itself rather than an alias; only an id no list names falls to the exact cache and
-// the root's three-state live probe, which tells a live hit from authoritative absence and uncertainty. Every positive
-// path passes the deletion and archive ledgers (Host.VerifySession).
+// resolveUnlistedSession resolves a caller the assistant did not vouch for. A row the machine lists under the caller's
+// id or one of its aliases resolves to that row's primary id, so the ledgers and the guest check see the conversation
+// itself rather than an alias; an archived, deleted or ambiguous one is refused outright. A node attestation covers a
+// locally verified process whose session is hidden by the display filter or has not reached the hub yet, so for it an
+// unreadable list is no refusal. Otherwise an id no list names passes only from the hub's exact cache: the live probe
+// decides absence, and a live hit without a row is uncertainty. Every positive path passes the deletion and archive
+// ledgers (Host.VerifySession).
 func (c *Component) resolveUnlistedSession(ctx context.Context, machine, session string, attested bool) (proto.Session, bool, bool) {
 	probeCtx, cancel := context.WithTimeout(ctx, secretStoreSessionProbeBudget)
 	defer cancel()
 	id, assume := session, attested
-	if !attested {
-		list, err := c.host.Sessions(probeCtx, machine)
-		if err != nil {
-			return proto.Session{}, false, true
+	list, err := c.host.Sessions(probeCtx, machine)
+	if err != nil && !attested {
+		return proto.Session{}, false, true
+	}
+	if match, n := matchSessionID(list, session); err == nil && n > 0 {
+		if n > 1 || match.Archived || match.IsDeleted() {
+			return proto.Session{}, false, false
 		}
-		if match, ok := matchSessionID(list, session); ok {
-			id, assume = match.SessionID, true
-		}
+		id, assume = match.SessionID, true
 	}
 	row, found, absent, err := c.host.VerifySession(probeCtx, machine, id, assume)
 	if err != nil || (!found && !absent && !assume) {

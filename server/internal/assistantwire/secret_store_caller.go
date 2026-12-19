@@ -31,18 +31,19 @@ func VerifiedSecretStoreCaller(ctx context.Context, session string) bool {
 }
 
 // MarkVerifiedSecretStoreCaller adds the node attestation only at a local
-// verification point. verified must come from binding the peer process to the
-// session, never from a request field.
-func MarkVerifiedSecretStoreCaller(params map[string]any, name string, verified bool) {
-	if verified && name == "secret_store" {
+// verification point, for a caller the node bound to an Agent session itself:
+// never an assistant conversation, a guest's, or a desktop app's (whose session
+// the app names), and never from a request field.
+func MarkVerifiedSecretStoreCaller(params map[string]any, name string, assistant, guest, desktop bool) {
+	if name == "secret_store" && !assistant && !guest && !desktop {
 		params["verified_secret_store_caller"] = true
 	}
 }
 
 // LocalToolCallParams preserves the CLI caller's original MCP envelope and
 // attests only a secret_store call whose local session binding succeeded.
-func LocalToolCallParams(name string, args json.RawMessage, session string, assistant, guest, verified bool) map[string]any {
+func LocalToolCallParams(name string, args json.RawMessage, session string, assistant, guest bool) map[string]any {
 	params := map[string]any{"name": name, "args": args, "session_id": session, "assistant": assistant, "guest": guest}
-	MarkVerifiedSecretStoreCaller(params, name, verified)
+	MarkVerifiedSecretStoreCaller(params, name, assistant, guest, false)
 	return params
 }

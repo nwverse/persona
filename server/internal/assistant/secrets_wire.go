@@ -83,7 +83,9 @@ func (h secretsHost) MachineIDs(ctx context.Context) string { return h.s.machine
 func (h secretsHost) MachineName(id string) string { return h.s.machineName(id) }
 
 // VerifySession reads the deletion ledger itself, since decorateInventory keeps a non-assistant row while that ledger
-// is unreadable, and refuses a deleted or archived row: an unreadable index or ledger is an error, never a pass.
+// is unreadable, and refuses a deleted or archived row: an unreadable index or ledger is an error, never a pass. A
+// live hit with no row is not a pass either: sessions.exists also answers for an alias, which would hide the
+// conversation's tombstone, archive record and guest record, so the live probe decides only absence.
 func (h secretsHost) VerifySession(ctx context.Context, machine, sid string, assumePresent bool) (proto.Session, bool, bool, error) {
 	mark := h.s.archiveMark()
 	row, ok, err := h.s.readNodeSession(machine, sid)
@@ -91,9 +93,7 @@ func (h secretsHost) VerifySession(ctx context.Context, machine, sid string, ass
 		return proto.Session{}, false, false, err
 	}
 	if !ok && !assumePresent {
-		if p := h.s.probeLiveSession(ctx, machine, sid, false); !p.listed {
-			return proto.Session{}, false, p.absent, nil
-		}
+		return proto.Session{}, false, h.s.probeUnlistedSession(ctx, machine, sid, false).absent, nil
 	}
 	if !ok {
 		row = proto.Session{MachineID: machine, SessionID: sid}
