@@ -136,7 +136,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "work_mode": {
             "type": "string",
             "enum": ["execute", "research", "coordinate"],
-            "description": "How the task is carried out. You MUST set \"research\" for every writable acceptance, review, investigation or research ticket testing or referencing another PR (must not report delivery_pr); \"coordinate\" for coordination. Omitted defaults to \"execute\" (only for implementation tickets producing this task's own delivery PR). The server does not infer the role from the prompt, so undeclared tickets keep execute and may be asked for delivery_pr."
+            "description": "Set research to review/test another PR (no delivery_pr)"
           },
           "completion_mode": {
             "type": "string",
@@ -177,8 +177,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "description": "prior todo+continues_why"
           },
           "scope_revision": {
-            "type": "string",
-            "description": "scope rev"
+            "type": "string"
           },
           "continues_why": {
             "type": "string"
@@ -259,8 +258,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
           "speed": {
             "type": "string",
-            "enum": ["standard", "fast", "ultrafast"],
-            "description": "standard/fast/ultrafast speed"
+            "enum": ["standard", "fast", "ultrafast"]
           },
           "effort": {
             "type": "string"
