@@ -1,13 +1,14 @@
-// The right-hand workspace as drawn (#30419, views/WorkspaceTabs.tsx works out what is in it): its tab row (ui/Tabs) and,
-// beside a Persona chat, the picker of the Agent it follows. The side panel loads it only once the trial is on, apart
+// The right-hand workspace as drawn (#30419, views/WorkspaceTabs.tsx works out what is in it): its tab row (ui/Tabs) with
+// + for a New tab, the New tab's page (#35847) and, beside a Persona chat, the picker of the Agent it follows. The side
+// panel loads it only once the trial is on, apart
 // from its own chunk, so that chunk does not list ui/Tabs, the menu or the marks among the files it needs: a list the
 // first screen carries for every lazy page.
-import type { ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import { t } from "../i18n";
 import { useStore } from "../lib/store";
 import type { WorkspaceTab } from "../lib/workspace";
-import { cx, Menu, useMenu, type MenuItem } from "../ui/atoms";
-import { Icon } from "../ui/icons";
+import { cx, IconButton, Menu, useMenu, type MenuItem } from "../ui/atoms";
+import { Icon, type IconName } from "../ui/icons";
 import { PANEL_TITLE_TEXT } from "../ui/PanelHeader";
 import { onSegmentKey, SegmentedTrack } from "../ui/Segmented";
 import { StatusMark } from "../ui/StatusMark";
@@ -16,15 +17,18 @@ import { useSidewaysRow } from "../ui/use-sideways-row";
 // types only from WorkspaceTabs: a value imported from it would make that module a chunk shared by two lazy parts
 import type { ChatAgent } from "./WorkspaceTabs";
 
-export function WorkspaceTabRow({ items, value, onChange, onClose, end, narrow }: {
+export function WorkspaceTabRow({ items, value, onChange, onClose, onAdd, end, narrow }: {
   items: TabItem<WorkspaceTab>[];
   value: WorkspaceTab;
   onChange: (id: WorkspaceTab) => void;
   onClose: () => void;
+  /** + : a New tab (#35847), right after the last tab, outside the scrolling tabs so it is always in view. */
+  onAdd: () => void;
   end: ReactNode;
   narrow?: boolean;
 }) {
-  if (narrow) return <WorkspaceSegments items={items} value={value} onChange={onChange} end={end} />;
+  const add = <IconButton icon="plus" label={t("sidepanel.new_tab_open")} onClick={onAdd} testId="workspace-new-tab" />;
+  if (narrow) return <WorkspaceSegments items={items} value={value} onChange={onChange} add={add} end={end} />;
   return (
     <Tabs
       items={items}
@@ -33,6 +37,7 @@ export function WorkspaceTabRow({ items, value, onChange, onClose, end, narrow }
       label={t("sidepanel.workspace")}
       onClose={onClose}
       closeLabel={t("side-question.close_tab")}
+      after={add}
       end={end}
       data-workspace-tabs=""
       className="shrink-0 flex-nowrap px-3 pt-2"
@@ -44,11 +49,13 @@ export function WorkspaceTabRow({ items, value, onChange, onClose, end, narrow }
  *  panel's × at its end (#30419, the plan's phone layout). A radio group on SegmentedTrack (docs/design/DESIGN_SYSTEM.md
  *  3.7.1.1; a page writes no tab list of its own), words without marks so four fit a phone's width, each as wide as the
  *  others while they fit and the row scrolling sideways when they do not, the chosen one kept in view. The temporary one
- *  has no × of its own here: the panel's × closes it with the panel, as it does on a wide screen. */
-function WorkspaceSegments({ items, value, onChange, end }: {
+ *  has no × of its own here: the panel's × closes it with the panel, as it does on a wide screen. + stays between the
+ *  segments and ×, outside what scrolls. */
+function WorkspaceSegments({ items, value, onChange, add, end }: {
   items: TabItem<WorkspaceTab>[];
   value: WorkspaceTab;
   onChange: (id: WorkspaceTab) => void;
+  add: ReactNode;
   end: ReactNode;
 }) {
   const row = useSidewaysRow({ chosen: value });
@@ -84,8 +91,49 @@ function WorkspaceSegments({ items, value, onChange, end }: {
           );
         })}
       </SegmentedTrack>
+      {add}
       {end}
     </div>
+  );
+}
+
+/** The New tab (#35847): the pages the conversation can open, as cards, to choose one (lib/workspace.ts pickPage). It
+ *  takes the focus when the + or a closed tab's × brought it, so the keyboard goes on from there; never from a tab chosen
+ *  in the row, whose arrow keys keep moving along the tabs. */
+export function WorkspaceNewTab({ pages, onPick, note }: {
+  pages: readonly { id: string; label: string; icon: IconName }[];
+  onPick: (id: string) => void;
+  /** Why some pages are not there yet. */
+  note?: string;
+}) {
+  const heading = useId();
+  const grid = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const was = document.activeElement;
+    if (was && was !== document.body && (!was.closest("[data-workspace-tabs]") || was.closest('[role="tab"]'))) return;
+    grid.current?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
+  }, []);
+  return (
+    <section aria-labelledby={heading} data-workspace-new-tab="" className="@container flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-8">
+      <div className="m-auto flex w-full max-w-xl flex-col gap-3">
+        <h2 id={heading} className="text-submeta font-medium text-ink-3">{t("sidepanel.new_tab_heading")}</h2>
+        <div ref={grid} className="grid grid-cols-2 gap-2 @lg:grid-cols-4">
+          {pages.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              data-workspace-page={p.id}
+              onClick={() => onPick(p.id)}
+              className="flex min-w-0 flex-col items-start gap-2 rounded-card border border-line bg-inset p-3 text-left text-meta font-medium text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            >
+              <Icon name={p.icon} size={16} className="shrink-0 text-ink-2" />
+              <span className="max-w-full truncate">{p.label}</span>
+            </button>
+          ))}
+        </div>
+        {note && <p className="text-submeta text-ink-3">{note}</p>}
+      </div>
+    </section>
   );
 }
 
