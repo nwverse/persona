@@ -5,12 +5,10 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
-	"golang.org/x/sync/singleflight"
-
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/staleread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/quota"
@@ -22,52 +20,18 @@ import (
 // what they send goes back here with the key (models.launcher_http). Answers are kept a minute: the page opens often,
 // the gateways count every read.
 //
-// A gateway can take seconds to answer, longer than a person keeps the panel open. A read therefore runs to its end
-// apart from the request that started it and is remembered even when that request gave up (#35400), one read per
-// launcher and machine at a time; an answer past its minute but within quotaStale is given at once while a read
-// refreshes it. refresh=1 always waits for a read.
+// A gateway can take seconds to answer, longer than a person keeps the panel open: an answer past its minute but
+// under ten minutes old is given at once while a read refreshes it, and a read finishes, within the route's 45 seconds,
+// even when the request that started it gave up (staleread, #35400). refresh=1 always waits for a read.
+const quotaFresh, quotaStale = time.Minute, 10 * time.Minute
 
-const quotaFresh = time.Minute
-
-// quotaStale is how old a remembered answer may be and still be given at once while a new read runs.
-const quotaStale = 10 * time.Minute
-
-// quotaReadTimeout bounds a read once no request waits on it: the route's own budget.
-const quotaReadTimeout = 45 * time.Second
+var quotaPolicy = staleread.NewPolicy(quotaFresh, quotaStale, 45*time.Second)
 
 type quotaEntry struct {
 	report  quota.Report
 	machine string
 	Cause   error `json:"-"` // why there is no report, for people in the language of the request reading it
 	at      time.Time
-}
-
-type quotaCache struct {
-	mu     sync.Mutex
-	m      map[string]quotaEntry
-	flight singleflight.Group // one read per launcher and machine
-}
-
-func (c *quotaCache) get(name string) (quotaEntry, bool) {
-	e, age, ok := c.recall(name)
-	return e, ok && age < quotaFresh
-}
-
-// recall is the remembered answer for name and its age, however old.
-func (c *quotaCache) recall(name string) (quotaEntry, time.Duration, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.m[name]
-	return e, time.Since(e.at), ok
-}
-
-func (c *quotaCache) put(name string, e quotaEntry) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.m == nil {
-		c.m = map[string]quotaEntry{}
-	}
-	c.m[name] = e
 }
 
 var (
@@ -80,30 +44,14 @@ var (
 // error is this request's failure (no such launcher, the machine offline, the hub away); a gateway that has nothing to
 // read or says no is an entry with its cause.
 func (c *Component) LauncherQuota(ctx context.Context, name, machine string, refresh bool) (quotaEntry, error) {
-	q := &c.models.quotas
-	if e, age, ok := q.recall(name); ok && !refresh && (machine == "" || machine == e.machine) {
-		if age >= quotaFresh && age < quotaStale {
-			q.flight.DoChan(name+"\x00"+machine, func() (any, error) { return c.readLauncherQuota(ctx, name, machine) })
-		}
-		if age < quotaStale {
-			return e, nil
-		}
-	}
-	got := q.flight.DoChan(name+"\x00"+machine, func() (any, error) { return c.readLauncherQuota(ctx, name, machine) })
-	select {
-	case r := <-got:
-		e, _ := r.Val.(quotaEntry)
-		return e, r.Err
-	case <-ctx.Done():
-		return quotaEntry{}, ctx.Err() // the read goes on and is remembered for the next request
-	}
+	sameMachine := func(e quotaEntry) bool { return machine == "" || machine == e.machine }
+	return c.models.quotas.Get(ctx, quotaPolicy, name, name+"\x00"+machine, refresh, sameMachine, func(ctx context.Context) (quotaEntry, error) {
+		return c.readLauncherQuota(ctx, name, machine)
+	})
 }
 
-// readLauncherQuota reads name's quota apart from the request that asked (bounded by quotaReadTimeout) and remembers
-// what it found.
-func (c *Component) readLauncherQuota(parent context.Context, name, machine string) (quotaEntry, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), quotaReadTimeout)
-	defer cancel()
+// readLauncherQuota reads name's quota; an error is no answer to remember.
+func (c *Component) readLauncherQuota(ctx context.Context, name, machine string) (quotaEntry, error) {
 	e := quotaEntry{at: time.Now()}
 	gw, err := c.LauncherHTTP(ctx, name, machine, nil)
 	var re *rpc.Error
@@ -140,7 +88,6 @@ func (c *Component) readLauncherQuota(parent context.Context, name, machine stri
 			e.report = res.Report
 		}
 	}
-	c.models.quotas.put(name, e)
 	return e, nil
 }
 

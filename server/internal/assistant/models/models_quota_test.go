@@ -319,7 +319,7 @@ func TestLauncherQuotaAnswersStaleWhileReading(t *testing.T) {
 
 	old := quotaEntry{report: quota.Report{Gateway: "pool", GatewayName: "Pool", KeyName: "old"}, machine: "server",
 		at: time.Now().Add(-2 * quotaFresh)}
-	s.models.quotas.put("gw-stale", old)
+	s.models.quotas.PutAt("gw-stale", old, old.at)
 	type answer struct {
 		e   quotaEntry
 		err error
@@ -341,7 +341,7 @@ func TestLauncherQuotaAnswersStaleWhileReading(t *testing.T) {
 	close(release)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if got, ok := s.models.quotas.get("gw-stale"); ok && got.report.KeyName == "new" {
+		if got, age, ok := s.models.quotas.Recall("gw-stale"); ok && age < quotaFresh && got.report.KeyName == "new" {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -353,7 +353,7 @@ func TestLauncherQuotaAnswersStaleWhileReading(t *testing.T) {
 		t.Fatalf("gateway reads = %d, want 1", n)
 	}
 
-	s.models.quotas.put("gw-stale", quotaEntry{report: old.report, machine: "server", at: time.Now().Add(-quotaStale)})
+	s.models.quotas.PutAt("gw-stale", old, time.Now().Add(-quotaStale))
 	if e, err := s.LauncherQuota(context.Background(), "gw-stale", "server", false); err != nil || e.report.KeyName != "new" {
 		t.Fatalf("too old an answer = %+v, %v; want a fresh read", e, err)
 	}
