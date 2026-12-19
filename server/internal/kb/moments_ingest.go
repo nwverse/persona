@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -87,4 +88,27 @@ func momentComments(in []connectorwire.PostComment) []MomentComment {
 		comments = append(comments, MomentComment{Author: c.Author, ReplyTo: c.ReplyTo, Text: textfmt.CutBytes(c.Text, connectorwire.PostTextMost), At: c.At.UTC()})
 	}
 	return comments
+}
+
+// PendingMomentPosts lists retained posts with an outdated comment count for this connector.
+func (st *Store) PendingMomentPosts(source string, limit int, cutoff time.Time) []connectorwire.PendingPost {
+	if limit <= 0 || limit > connectorwire.PendingPostsMost {
+		limit = connectorwire.PendingPostsMost
+	}
+
+	var todo []*MomentPost
+	for _, post := range st.MomentPosts() {
+		if (post.Source == "" || post.Source == source) && !post.At.Before(cutoff) && post.CommentCount > 0 && post.CommentsOf != post.CommentCount {
+			todo = append(todo, post)
+		}
+	}
+	sort.Slice(todo, func(i, j int) bool { return todo[i].At.After(todo[j].At) })
+	out := []connectorwire.PendingPost{}
+	for _, post := range todo {
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, connectorwire.PendingPost{ID: post.ID, CommentCount: post.CommentCount, At: post.At})
+	}
+	return out
 }

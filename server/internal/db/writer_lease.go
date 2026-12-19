@@ -271,6 +271,13 @@ func (d *DB) acquireManagerWriterLease(ctx context.Context, holder string, ttl t
 				return err
 			}
 
+			// A crashed writer may have left split headers. A compatibility-mode
+			// takeover must restore those before publishing the new epoch.
+			if !settingmap.WritesEnabled() {
+				if err := settingmap.Restore(ctx, tx); err != nil {
+					return err
+				}
+			}
 			mirrorSQL := `INSERT INTO ` + d.settingsTable() + ` (key, value, updated_at)
 			VALUES ($1, jsonb_build_object(
 				'epoch', $2::bigint,

@@ -100,26 +100,8 @@ func (c *Component) kbPendingPosts(ctx context.Context, p assistantwire.KBPosts)
 	if err != nil {
 		return nil, err
 	}
-	limit := p.Limit
-	if limit <= 0 || limit > connector.PendingPostsMost {
-		limit = connector.PendingPostsMost
-	}
-	cutoff := time.Now().Add(-kbTextRetention(e))
-	var todo []*kb.MomentPost
-	for _, post := range e.Store.MomentPosts() {
-		if (post.Source == "" || post.Source == p.Connector) && !post.At.Before(cutoff) && post.CommentCount > 0 && post.CommentsOf != post.CommentCount {
-			todo = append(todo, post)
-		}
-	}
-	sort.Slice(todo, func(i, j int) bool { return todo[i].At.After(todo[j].At) })
-	out := []connector.PendingPost{}
-	for _, post := range todo {
-		if len(out) >= limit {
-			break
-		}
-		out = append(out, connector.PendingPost{ID: post.ID, CommentCount: post.CommentCount, At: post.At})
-	}
-	return out, nil
+	return e.Store.PendingMomentPosts(p.Connector, p.Limit, time.Now().Add(-kbTextRetention(e))), nil
+
 }
 
 func (s *Component) kbArchivedChats(ctx context.Context, p assistantwire.KBPosts) ([]connector.ArchivedChat, error) {

@@ -723,11 +723,7 @@ func compareSettingRevisionRow(ctx context.Context, q settingRowQuerier, table, 
 
 func compareSetting(ctx context.Context, q pgx.Tx, table, key string, revision int64, raw json.RawMessage) (bool, error) {
 	if settingmap.Split(table, key) {
-		if revision != 0 {
-			return false, nil
-		}
-		_, ok, err := settingmap.Put(ctx, q, key, raw, -1)
-		return ok, err
+		return false, fmt.Errorf("compare setting %s: member maps require CompareSettingRevision", key)
 	}
 	tag, err := q.Exec(ctx, `INSERT INTO `+table+` AS s (key, value, updated_at)
 		SELECT $1, $2::jsonb, now() WHERE $3::bigint = 0

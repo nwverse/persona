@@ -1,6 +1,7 @@
 package kb
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -107,6 +108,11 @@ func TestMomentReplaySkipsRenderedFiles(t *testing.T) {
 		}
 		return info
 	}
+	peer := *p
+	peer.ID = "another"
+	if err := s.PutMomentPost(&peer, []MomentComment{}); err != nil {
+		t.Fatal(err)
+	}
 	save()
 	md, index := stat("posts/entry.md"), stat("index.jsonl")
 	p.SeenAt = time.Now().UTC()
@@ -118,5 +124,61 @@ func TestMomentReplaySkipsRenderedFiles(t *testing.T) {
 	save()
 	if os.SameFile(md, stat("posts/entry.md")) || os.SameFile(index, stat("index.jsonl")) {
 		t.Fatal("missed content change")
+	}
+}
+
+func TestRepeatedMetadataTracksAliasOverlayAndExclusions(t *testing.T) {
+	s := metaCacheTestStore(t)
+	item := metaCacheTestItem(KindDoc, "entry")
+	item.CanonicalKey = ""
+	item.Aliases = nil
+	if err := s.PutItem(item); err != nil {
+		t.Fatal(err)
+	}
+	generation := &s.itemAliases.generation[itemAliasKindIndex(KindDoc)]
+	before := generation.Load()
+	s.canonicalAliasTargets(KindDoc)
+	edit := func(overlay func(map[string]json.RawMessage, map[string]json.RawMessage)) {
+		t.Helper()
+		if err := s.putEntityOverlay(KindDoc, item.ID, item, &item.Tagging, false, overlay); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edit(func(incoming, current map[string]json.RawMessage) {
+		incoming["canonical_key"] = json.RawMessage(`"canonical"`)
+		incoming["aliases"] = json.RawMessage(`["previous"]`)
+	})
+	if generation.Load() == before || s.canonicalAliasTargets(KindDoc)["previous"] != item.ID {
+		t.Fatal("overlay failed to publish new alias")
+	}
+	before = generation.Load()
+	edit(nil)
+	if generation.Load() != before {
+		t.Fatal("no-op invalidated aliases")
+	}
+	item.Aliases = []string{"replacement"}
+	edit(nil)
+	targets := s.canonicalAliasTargets(KindDoc)
+	if targets["replacement"] != item.ID || targets["previous"] != "" {
+		t.Fatalf("stale alias lookup: %v", targets)
+	}
+	item.Projects = []string{"linked"}
+	edit(nil)
+	if got := s.Items(KindDoc)[0]; !slices.Equal(got.Projects, item.Projects) {
+		t.Fatalf("missing project change: %v", got.Projects)
+	}
+	item.Excluded = map[string][]string{"projects": {"linked"}}
+	item.Projects = nil
+	if err := s.putEntity(KindDoc, item.ID, item, &item.Tagging, true); err != nil {
+		t.Fatal(err)
+	}
+	item.Projects = []string{"linked"}
+	edit(nil)
+	if got := s.Items(KindDoc)[0]; len(got.Projects) != 0 || !slices.Equal(got.Excluded["projects"], []string{"linked"}) {
+		t.Fatalf("lost exclusion: %+v", got.Tagging)
+	}
+	edit(func(incoming, current map[string]json.RawMessage) { delete(incoming, "canonical_key") })
+	if s.canonicalAliasTargets(KindDoc)["replacement"] != "" {
+		t.Fatal("removed canonical key retained alias")
 	}
 }

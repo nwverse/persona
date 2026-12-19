@@ -8,9 +8,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 
 	"github.com/jackc/pgx/v5"
 )
+
+// WritesEnabled is an explicit cutover acknowledgement. Enable only after
+// every serving, draining and rollback binary can read member storage.
+// Reading either shape and restoring the old format never require the flag.
+func WritesEnabled() bool { return os.Getenv("PERSONA_SETTING_MAP_WRITES") == "1" }
 
 // Split identifies the manager settings stored as maps.
 func Split(table, key string) bool {
@@ -45,7 +51,11 @@ func Entry(id string) string {
 // for the diff, so a writer that waited sees the preceding commit's children.
 // A negative expected revision is unconditional. Zero is insert-only.
 func Put(ctx context.Context, tx pgx.Tx, key string, raw []byte, expected int64) (int64, bool, error) {
-	header := []byte(headerJSON)
+	splitWrites := WritesEnabled()
+	header := raw
+	if splitWrites {
+		header = []byte(headerJSON)
+	}
 	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		header = raw
 		raw = []byte("{}")
@@ -66,6 +76,9 @@ func Put(ctx context.Context, tx pgx.Tx, key string, raw []byte, expected int64)
 	if err != nil {
 		return 0, false, err
 	}
+	if !splitWrites {
+		return revision, true, nil
+	}
 	// Filter equal rows before the upsert. Even an ON CONFLICT update
 	// with a false WHERE clause would lock every unchanged tuple.
 	_, err = tx.Exec(ctx, `WITH incoming AS MATERIALIZED (SELECT * FROM jsonb_each($2::jsonb)),
@@ -84,6 +97,11 @@ func Put(ctx context.Context, tx pgx.Tx, key string, raw []byte, expected int64)
 // Restore materializes the legacy read format once at writer handover, after
 // the outgoing epoch is fenced. An older writer can then use normal SQL.
 func Restore(ctx context.Context, tx pgx.Tx) error {
+	// All callers hold the writer lease row first. Wait for each parent in
+	// batch-write order, then read its children on a fresh statement snapshot.
+	if _, err := tx.Exec(ctx, `SELECT key FROM settings WHERE `+split+` ORDER BY key FOR UPDATE`); err != nil {
+		return err
+	}
 	_, err := tx.Exec(ctx, `UPDATE settings SET value=`+Value("settings")+` WHERE `+split)
 	return err
 }
@@ -109,8 +127,9 @@ func LockedEntry(ctx context.Context, tx pgx.Tx, key, id string, shared bool, ou
 // promoted once, preserving other members exactly as read under its lock.
 func ReplaceEntry(ctx context.Context, tx pgx.Tx, key, id string, raw []byte) error {
 	var legacy []byte
-	err := tx.QueryRow(ctx, `SELECT CASE WHEN value<>`+marker+` THEN jsonb_set(value,ARRAY[$2::text],$3::jsonb) END
- FROM settings WHERE key=$1`, key, id, raw).Scan(&legacy)
+	err := tx.QueryRow(ctx, `SELECT CASE WHEN value<>`+marker+` OR NOT $4
+		THEN jsonb_set(`+Value("settings")+`,ARRAY[$2::text],$3::jsonb) END
+		FROM settings WHERE key=$1`, key, id, raw, WritesEnabled()).Scan(&legacy)
 	if err != nil {
 		return err
 	}
@@ -119,8 +138,8 @@ func ReplaceEntry(ctx context.Context, tx pgx.Tx, key, id string, raw []byte) er
 		return err
 	}
 	tag, err := tx.Exec(ctx, `WITH changed AS (
- UPDATE setting_map_entries SET payload=$3 WHERE setting_key=$1 AND member=$2 RETURNING setting_key
- ) UPDATE settings SET updated_at=now() FROM changed WHERE key=changed.setting_key`, key, id, raw)
+		UPDATE setting_map_entries SET payload=$3 WHERE setting_key=$1 AND member=$2 RETURNING setting_key
+	) UPDATE settings SET updated_at=now() FROM changed WHERE key=changed.setting_key`, key, id, raw)
 	if err == nil && tag.RowsAffected() != 1 {
 		return pgx.ErrNoRows
 	}

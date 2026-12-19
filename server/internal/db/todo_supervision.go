@@ -185,6 +185,9 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 			return err
 		}
 		if delivery := r.StateGuard.Delivery; delivery != nil {
+			if err := checkProjectionWriter(ctx, tx); err != nil {
+				return err
+			}
 			if delivery.RepoRevision != nil && edit.record.RepoRevision != *delivery.RepoRevision {
 				return ErrTodoRepositoryRevision
 			}
@@ -382,6 +385,9 @@ func (d *DB) ReviewTodo(ctx context.Context, id, reason string, accepted bool, a
 }
 
 func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted bool, at time.Time, ledger *TodoSupervisionRow, expected TodoReviewGuard, machine TodoStateMachine) (*TodoRow, bool, error) {
+	if err := checkProjectionWriter(ctx, tx); err != nil {
+		return nil, false, err
+	}
 	cur, edit, err := lockTodoStateEdit(ctx, tx, id, machine)
 	if err != nil {
 		return nil, false, err

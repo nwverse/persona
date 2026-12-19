@@ -110,6 +110,9 @@ func (d *DB) ListTodoReconcileProposals(ctx context.Context, todoID, state strin
 // Supervision and acceptance rows are locked too; topology writers already take the parent before child/blocker rows.
 func (d *DB) ReadTodoReconcileProtectionTx(ctx context.Context, tx pgx.Tx, todoID string) (
 	snapshot assistantwire.ReconcileTodoSnapshot, blockers []TodoBlockerRow, err error) {
+	if err = checkProjectionWriter(ctx, tx); err != nil {
+		return snapshot, nil, err
+	}
 	if err = lockAcceptanceTx(ctx, tx); err != nil {
 		return snapshot, nil, err
 	}

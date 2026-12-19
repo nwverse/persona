@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -68,7 +69,7 @@ func UserInputRowSafe(row logwire.Item, plainMetadata bool) bool {
 }
 
 // AddHighlights consumes one page in source order after releasing the read snapshot.
-func (items StoredItems) AddHighlights(ctx context.Context, index *transcript.CompactHighlightIndex) error {
+func (items StoredItems) AddHighlights(ctx context.Context, index *transcript.CompactHighlightIndex, tools []string, relevant map[string]struct{}) error {
 	for _, s := range items {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -79,6 +80,16 @@ func (items StoredItems) AddHighlights(ctx context.Context, index *transcript.Co
 		}
 		if !UserInputRowSafe(row, false) {
 			return errors.New("incomplete highlight data")
+		}
+		// Match the same namespaced tool suffixes as the database prefilter.
+		// Starred or pending calls alone must not pull in unrelated results.
+		if it := row.Item; it.Kind == proto.KindToolUse && it.ToolUseID != "" {
+			for _, tool := range tools {
+				if strings.HasSuffix(it.ToolName, tool) {
+					relevant[it.ToolUseID] = struct{}{}
+					break
+				}
+			}
 		}
 		index.Add([]proto.Item{row.Item})
 	}

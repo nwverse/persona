@@ -106,7 +106,12 @@ func (s *Store) WriteMomentIndex() (int, error) {
 		return 0, ErrReadOnly
 	}
 	ps := s.MomentPosts()
-	sort.Slice(ps, func(i, j int) bool { return ps[i].At.After(ps[j].At) })
+	sort.Slice(ps, func(i, j int) bool {
+		if ps[i].At.Equal(ps[j].At) {
+			return ps[i].ID < ps[j].ID
+		}
+		return ps[i].At.After(ps[j].At)
+	})
 	var b strings.Builder
 	for _, p := range ps {
 		line, _ := json.Marshal(map[string]any{"id": p.ID, "at": p.At.Format(time.RFC3339), "author": p.Author,

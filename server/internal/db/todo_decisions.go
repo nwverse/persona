@@ -202,6 +202,9 @@ func (d *DB) CommitTodoDecisionAnswer(ctx context.Context, row TodoDecisionRow, 
 		}
 		var raw json.RawMessage
 		if err := settingmap.LockedEntry(ctx, tx, key, row.TodoID, false, &raw); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrTodoStateConflict
+			}
 			return err
 		}
 		var cur struct {

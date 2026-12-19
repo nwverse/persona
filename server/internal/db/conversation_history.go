@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -527,7 +528,7 @@ const conversationHighlightsQuery = `WITH meta AS MATERIALIZED (
 		WHERE machine_id=$1 AND session_id=$2 AND seq=m.seq AND position=m.position AND item_id=m.item_id LIMIT 1
 	) i
 	WHERE m.keep OR m.relevant OR
-		(m.kind='tool_result' AND ($8 OR m.tool_use_id IN (SELECT tool_use_id FROM meta WHERE relevant)))
+		(m.kind='tool_result' AND (m.tool_use_id = ANY($8::text[]) OR m.tool_use_id IN (SELECT tool_use_id FROM meta WHERE relevant)))
 	ORDER BY m.seq,m.position,m.item_id`
 
 // ConversationHighlights reads bounded batches. A replacement checkpoint
@@ -548,10 +549,13 @@ func (d *DB) ConversationHighlights(ctx context.Context, machine, session, histo
 	index := transcript.NewCompactHighlightIndex(pending, starred)
 	var clearFloor *int
 	var version string
+	const batchLimit = 256
+	relevant := make(map[string]struct{})
 	after := 0
 	for {
 		var page logread.StoredItems
-		var last int
+		var last, count int
+		prior := slices.Collect(maps.Keys(relevant))
 		first := version == ""
 		err := d.withNavigationSnapshot(ctx, machine, session, history, func(tx pgx.Tx, st conversationNavigationState) error {
 			if !first && st.version != version {
@@ -564,15 +568,20 @@ func (d *DB) ConversationHighlights(ctx context.Context, machine, session, histo
 			}
 			// Widen to a whole source line, as for ConversationItems. Seek by seq
 			// instead of walking empty sequence ranges or using an offset.
-			if err := tx.QueryRow(ctx, `SELECT COALESCE(max(seq),$4) FROM (
+			if err := tx.QueryRow(ctx, `SELECT COALESCE(max(seq),$4),count(*) FROM (
 				SELECT seq FROM conversation_items WHERE machine_id=$1 AND session_id=$2
-				AND seq>$3 AND seq<=$4 ORDER BY seq,position,item_id LIMIT 256) batch`,
-				machine, session, after, through).Scan(&last); err != nil {
+				AND seq>$3 AND seq<=$4 ORDER BY seq,position,item_id LIMIT $5) batch`,
+				machine, session, after, through, batchLimit).Scan(&last, &count); err != nil {
 				return err
 			}
-			// A result can refer to a call in a different batch. In that case
-			// let the compact index resolve pairs across the entire history.
-			rows, err := tx.Query(ctx, conversationHighlightsQuery, machine, session, last, patterns, pending, starred, after, !first || last < through)
+			if count < batchLimit {
+				last = through
+			}
+			if count == 0 {
+				return nil
+			}
+			// Fetch only results of relevant calls from this or earlier batches.
+			rows, err := tx.Query(ctx, conversationHighlightsQuery, machine, session, last, patterns, pending, starred, after, prior)
 			if err != nil {
 				return err
 			}
@@ -582,7 +591,7 @@ func (d *DB) ConversationHighlights(ctx context.Context, machine, session, histo
 		if err != nil {
 			return proto.UserInputIndex{}, err
 		}
-		if err := page.AddHighlights(ctx, index); err != nil {
+		if err := page.AddHighlights(ctx, index, tools, relevant); err != nil {
 			return proto.UserInputIndex{}, err
 		}
 		if last >= through {

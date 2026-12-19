@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -110,5 +113,124 @@ func TestConversationProjectionReleasesBetweenBatches(t *testing.T) {
 		if !errors.Is(err, context.Canceled) || pool.waiting.Load() != 0 || pool.p.Stat().AcquiredConns() != 0 {
 			t.Fatalf("wait cancellation: %v", err)
 		}
+	}
+}
+
+// Two positions at each boundary must survive both keyset scans and the
+// whole-line widening of the item query in either direction.
+func TestConversationProjectionTiesAndInvalidation(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	p := ConversationPage{MachineID: "box", SessionID: "ties", History: "first", ThroughSeq: 1030, Tail: true}
+	for i := 1; i <= p.ThroughSeq; i++ {
+		seq := i
+		if i == 257 || i == 1025 {
+			seq--
+		}
+		p.Items = append(p.Items, historyItem(fmt.Sprint(i), seq, "Message"))
+	}
+	if err := d.PutConversationPage(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	for _, newest := range []bool{false, true} {
+		rows, err := d.ConversationItems(ctx, "box", "ties", "first", 0, p.ThroughSeq, len(p.Items), newest)
+		if err != nil || len(rows) != len(p.Items) {
+			t.Fatalf("tie page: %d %v", len(rows), err)
+		}
+		for i, row := range rows {
+			if row.Item.ID != p.Items[i].ID {
+				t.Fatalf("position %d returned %s", i, row.Item.ID)
+			}
+		}
+	}
+	assertNavigationIndexParity(t, d, "box", "ties", "first", p.ThroughSeq, p.Items, nil, nil)
+	for _, fallback := range []bool{false, true} {
+		table := "conversation_navigation_items"
+		if fallback {
+			table = "conversation_items"
+			if _, err := d.pool.Exec(ctx, `UPDATE conversation_histories SET nav_history=''`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Stop the first page after its checkpoint SELECT. Publish a new
+		// checkpoint before letting that snapshot finish scanning the page.
+		blocker, err := d.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer blocker.Rollback(ctx)
+		if _, err := blocker.Exec(ctx, `LOCK TABLE `+table+` IN ACCESS EXCLUSIVE MODE`); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			if fallback {
+				_, err := d.ConversationHighlights(ctx, "box", "ties", "first", p.ThroughSeq, nil, nil)
+				done <- err
+			} else {
+				_, err := d.ConversationNavigationIndex(ctx, "box", "ties", "first", p.ThroughSeq, true, true, nil, nil)
+				done <- err
+			}
+		}()
+		waitForPGBackendLock(t, d, ctx, "%FROM "+table+"%", done)
+		if _, err := blocker.Exec(ctx, `UPDATE conversation_histories SET revision=revision+1`); err != nil {
+			t.Fatal(err)
+		}
+		if err := blocker.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrConversationHistoryChanged) {
+			t.Fatalf("%s mixed snapshots: %v", table, err)
+		}
+	}
+}
+
+func TestConversationProjectionFiltersPriorToolResults(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	if d.pool.pick(Background(ctx)) != d.pool.primary {
+		t.Fatal("expected a single pool")
+	}
+	p := ConversationPage{MachineID: "box", SessionID: "tools", History: "first", ThroughSeq: 9000, Tail: true}
+	p.Items = append(p.Items, historyItem("question", 1, "Question"))
+	for i := 2; i <= 255; i++ {
+		p.Items = append(p.Items, proto.Item{ID: fmt.Sprint(i), Seq: i, Kind: proto.KindToolUse, ToolName: "Read", ToolUseID: fmt.Sprint(i)})
+	}
+	p.Items = append(p.Items, proto.Item{ID: "call", Seq: 256, Kind: proto.KindToolUse, ToolName: "mcp__persona__ask_user", ToolUseID: "ask"})
+	for i := 2; i <= 255; i++ {
+		p.Items = append(p.Items, proto.Item{ID: fmt.Sprintf("result-%d", i), Seq: 255 + i, Kind: proto.KindToolResult, ToolUseID: fmt.Sprint(i), Text: strings.Repeat("x", 4096)})
+	}
+	p.Items = append(p.Items, proto.Item{ID: "answer", Seq: 510, Kind: proto.KindToolResult, ToolUseID: "ask", Text: "Yes"})
+	if err := d.PutConversationPage(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.pool.Exec(ctx, `UPDATE conversation_histories SET nav_history=''`); err != nil {
+		t.Fatal(err)
+	}
+	// Measure the actual SQL candidate set, not just the final classifier.
+	rows, err := d.pool.Query(ctx, conversationHighlightsQuery, "box", "tools", 9000, []string{"%ask_user"}, []string{}, []string{}, 256, []string{"ask"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := logread.Collect(rows)
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("filtered payloads: %d %v", len(stored), err)
+	}
+	got, err := stored.Decode(ctx)
+	if err != nil || got[0].Item.ID != "answer" {
+		t.Fatalf("lost earlier call: %v", err)
+	}
+	before := d.pool.primary.p.Stat().AcquireCount()
+	result, err := d.ConversationHighlights(ctx, "box", "tools", "first", 9000, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := d.pool.primary.p.Stat().AcquireCount() - before; n != 3 {
+		t.Fatalf("expected one projection probe and two batches, got %d", n)
+	}
+	want := navigationIndexExpected(t, p.Items, "first", true, true, nil, nil)
+	if !slices.EqualFunc(result.Inputs, want.Inputs, proto.UserInputPosition.Equal) {
+		t.Fatalf("cross-page results: %+v want %+v", result, want)
 	}
 }

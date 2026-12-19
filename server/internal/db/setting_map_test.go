@@ -3,13 +3,19 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/db/settingmap"
 )
 
 func TestSettingMapUpgradeAndHandover(t *testing.T) {
+	t.Setenv("PERSONA_SETTING_MAP_WRITES", "1")
 	d := open(t)
 	ctx := t.Context()
 	sql, err := migrations.ReadFile("migrations/manager/20261219195600_setting_map_entries.sql")
@@ -97,10 +103,37 @@ func TestSettingMapUpgradeAndHandover(t *testing.T) {
 		if ok, err := d.Setting(ctx, key, &empty); err != nil || !ok || len(empty) != 0 {
 			t.Fatalf("legacy deletion resurrected: %v %v", empty, err)
 		}
+		// The old writer reuses the key. Its complete replacement wins over
+		// previously seeded members, including ones deleted during rollback.
+		if _, err := d.pool.Exec(ctx, `UPDATE settings SET value='{"legacy":17}' WHERE key=$1`, key); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.UpdateSetting(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
+			var m map[string]int
+			if err := json.Unmarshal(raw, &m); err != nil {
+				return nil, err
+			}
+			m["fresh"] = 18
+			return json.Marshal(m)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var roundtrip map[string]int
+		if _, err := d.Setting(ctx, key, &roundtrip); err != nil || !maps.Equal(roundtrip, map[string]int{"legacy": 17, "fresh": 18}) {
+			t.Fatalf("re-split after rollback: %v %v", roundtrip, err)
+		}
+		if _, err := d.pool.Exec(ctx, `DELETE FROM settings WHERE key=$1`, key); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := d.Setting(ctx, key, &roundtrip); ok || err != nil {
+			t.Fatalf("legacy delete: %v", err)
+		}
+
 	}
 }
 
 func TestSettingMapConcurrentEdits(t *testing.T) {
+	t.Setenv("PERSONA_SETTING_MAP_WRITES", "1")
 	d := open(t)
 	other := connectTestDB(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -137,5 +170,180 @@ func TestSettingMapConcurrentEdits(t *testing.T) {
 	}
 	if ok, err := d.Setting(ctx, key, &got); err != nil || ok {
 		t.Fatalf("take: %v", err)
+	}
+}
+
+func TestSettingMapStatesAndCAS(t *testing.T) {
+	t.Setenv("PERSONA_SETTING_MAP_WRITES", "1")
+	d, ctx := open(t), t.Context()
+	const key = "assistant.acceptance"
+	check := func(want string) int64 {
+		t.Helper()
+		var raw, batched json.RawMessage
+		rev, ok, err := d.SettingWithRevision(ctx, key, &raw)
+		if err != nil || ok != (want != "") || string(raw) != want {
+			t.Fatalf("single: %q %t %v", raw, ok, err)
+		}
+		revs, err := d.SettingsWithRevisions(ctx, map[string]any{key: &batched})
+		if err != nil || revs[key] != rev || string(batched) != want {
+			t.Fatalf("batch: %q %v %v", batched, revs, err)
+		}
+		prefix, err := d.SettingsPrefix(ctx, "assistant.acc")
+		if err != nil || string(prefix[key]) != want {
+			t.Fatalf("prefix: %s %v", prefix[key], err)
+		}
+		return rev
+	}
+	if check("") != 0 {
+		t.Fatal("missing revision")
+	}
+	rev, ok, err := d.CompareSettingRevision(ctx, key, 0, nil)
+	if err != nil || !ok || check("null") != rev {
+		t.Fatalf("null: %v", err)
+	}
+	revs, ok, err := d.CompareSettingsRevisions(ctx, map[string]int64{key: rev}, map[string]any{key: map[string]int{}})
+	if err != nil || !ok || check("{}") != revs[key] {
+		t.Fatalf("empty: %v", err)
+	}
+	if err := d.PutSettingIfUnset(ctx, key, map[string]int{"overwrite": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := d.CompareSettingRevision(ctx, key, rev, nil); ok || err != nil {
+		t.Fatalf("stale CAS: %v", err)
+	}
+	if err := d.PutSetting(ctx, key, map[string]int{"revision": 3}); err != nil {
+		t.Fatal(err)
+	}
+	before := check(`{"revision": 3}`)
+	for _, embedded := range []int64{0, 3} {
+		if ok, err := d.CompareSetting(ctx, key, embedded, map[string]int{}); ok || err == nil || !strings.Contains(err.Error(), "CompareSettingRevision") {
+			t.Fatalf("embedded CAS: %v", err)
+		}
+	}
+	if check(`{"revision": 3}`) != before {
+		t.Fatal("rejected write advanced revision")
+	}
+}
+
+func TestSettingMapCutoverAndCrashTakeover(t *testing.T) {
+	const env = "PERSONA_SETTING_MAP_WRITES"
+	const key = "assistant.acceptance"
+	t.Setenv(env, "")
+	d, ctx := open(t), t.Context()
+	lease, err := d.AcquireManagerWriterLease(ctx, "initial", time.Minute)
+	if err != nil || lease == nil {
+		t.Fatalf("initial lease: %v", err)
+	}
+	d.SetWriterLease(lease)
+	if err := d.PutAcceptanceSettings(ctx, map[string]int{"target": 1, "other": 2}, nil); err != nil {
+		t.Fatal(err)
+	}
+	legacy := func(want int) {
+		t.Helper()
+		var got int
+		if err := d.pool.QueryRow(ctx, `SELECT (value->>'target')::int FROM settings WHERE key=$1`, key).Scan(&got); err != nil || got != want {
+			t.Fatalf("old reader: %d %v", got, err)
+		}
+	}
+	legacy(1)
+	replace := func(value string) {
+		t.Helper()
+		if err := d.Transaction(ctx, func(tx pgx.Tx) error {
+			if err := checkProjectionWriter(ctx, tx); err != nil {
+				return err
+			}
+			var raw json.RawMessage
+			if err := settingmap.LockedEntry(ctx, tx, key, "target", false, &raw); err != nil {
+				return err
+			}
+			return settingmap.ReplaceEntry(ctx, tx, key, "target", []byte(value))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replace("3")
+	legacy(3)
+	t.Setenv(env, "1")
+	replace("4")
+	var split bool
+	if err := d.pool.QueryRow(ctx, `SELECT jsonb_typeof(value)='string' FROM settings WHERE key=$1`, key).Scan(&split); err != nil || !split {
+		t.Fatalf("promotion: %v", err)
+	}
+	t.Setenv(env, "")
+	var got map[string]int
+	if _, err := d.Setting(ctx, key, &got); err != nil || !maps.Equal(got, map[string]int{"target": 4, "other": 2}) {
+		t.Fatalf("compatibility read: %v %v", got, err)
+	}
+	// No release from the old epoch. A reader-capable binary with writes off
+	// must recover the document before an older binary can be brought back.
+	next, err := d.TakeoverManagerWriterLease(ctx, "replacement", time.Minute)
+	if err != nil || next == nil {
+		t.Fatalf("takeover: %v", err)
+	}
+	legacy(4)
+	if err := d.PutSetting(ctx, key, map[string]int{}); !errors.Is(err, ErrWriterLeaseLost) {
+		t.Fatalf("stale write: %v", err)
+	}
+	legacy(4)
+}
+
+func TestSettingMapReleaseOrdersLeaseBeforeProtection(t *testing.T) {
+	for _, mode := range []string{"review", "automatic"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("PERSONA_SETTING_MAP_WRITES", "1")
+			d := open(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			at := time.Now().UTC().Truncate(time.Microsecond)
+			createTodoState(t, d, mode, at)
+			lease, err := d.AcquireManagerWriterLease(ctx, "holder", time.Minute)
+			if err != nil || lease == nil {
+				t.Fatalf("acquire: %v", err)
+			}
+			d.SetWriterLease(lease)
+			if err := d.PutSettings(ctx, map[string]any{TodoStagesKey: map[string]any{mode: TodoReviewStage{}}, "assistant.acceptance": map[string]any{mode: map[string]time.Time{"asked_at": at, "accepted_at": at}}}); err != nil {
+				t.Fatal(err)
+			}
+			block, err := d.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer block.Rollback(ctx)
+			key := "assistant.acceptance"
+			if mode == "review" {
+				key = TodoStagesKey
+			}
+			if _, err := block.Exec(ctx, `SELECT FROM settings WHERE key=$1 FOR UPDATE`, key); err != nil {
+				t.Fatal(err)
+			}
+			closing := make(chan error, 1)
+			go func() {
+				if mode == "review" {
+					_, _, err := d.ReviewTodo(ctx, mode, "Verified", true, at.Add(time.Minute), nil, nil, TodoReviewGuard{OwnerPassAt: &at, Stage: &TodoReviewStage{}}, nil)
+					closing <- err
+				} else {
+					_, _, err := d.AutoDoneTodoProtected(ctx, mode, "Complete", at.Add(time.Minute), at, nil, func(ctx context.Context, tx pgx.Tx, r TodoRow) error {
+						_, _, err := d.ReadTodoReconcileProtectionTx(ctx, tx, r.ID)
+						return err
+					})
+					closing <- err
+				}
+			}()
+			// Hold the map until the close has pinned its lease and the release
+			// is demonstrably waiting on the lease, never the other way around.
+			waitForPGBackendLock(t, d, ctx, "%FROM settings WHERE key=% FOR %", closing)
+			releasing := make(chan error, 1)
+			go func() { releasing <- d.ReleaseManagerWriterLease(ctx, lease) }()
+			waitForPGBackendLock(t, d, ctx, "%UPDATE manager_writer_leases%", releasing)
+			if err := block.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-closing; err != nil {
+				t.Fatal(err)
+			}
+			if err := <-releasing; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
