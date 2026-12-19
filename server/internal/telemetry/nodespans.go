@@ -170,7 +170,7 @@ func (n *nodeResources) of(own *resource.Resource, version string) *resource.Res
 		}
 		version = ""
 	}
-	attrs := []attribute.KeyValue{attribute.String(keyServiceName.name, "persona-node")}
+	attrs := []attribute.KeyValue{attribute.String(keyServiceName.name, nodeProgram)}
 	if NewEgress(baseNames()...).String(keyServiceVersion.name, version) {
 		attrs = append(attrs, attribute.String(keyServiceVersion.name, version))
 	}

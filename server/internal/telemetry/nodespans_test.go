@@ -12,7 +12,11 @@ import (
 	gproto "google.golang.org/protobuf/proto"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -108,6 +112,39 @@ func TestPulledAttributes(t *testing.T) {
 	s.Strings["persona.send.outcome"] = "ok" + strings.Repeat(" ", pulledText)
 	if got := attrMapOf(s.attributes(NodeMachine{})); got["persona.send.outcome"] != "" {
 		t.Errorf("a string over %d characters left: %v", pulledText, got)
+	}
+}
+
+// What a node relays (relay.go's relaySpan) is what its manager takes: its send's span keeps its ids, times, kind,
+// status, phases and outcome on the way through both.
+func TestRelayedSpanIsTaken(t *testing.T) {
+	now := time.Now()
+	tid, _ := trace.TraceIDFromHex(nodeTrace)
+	sid, _ := trace.SpanIDFromHex(nodeSpanID)
+	pid, _ := trace.SpanIDFromHex(nodeParent)
+	ro := tracetest.SpanStub{Name: "message.node", SpanKind: trace.SpanKindServer, StartTime: now.Add(-time.Second),
+		EndTime:     now.Add(-time.Second + 420*time.Millisecond),
+		SpanContext: trace.NewSpanContext(trace.SpanContextConfig{TraceID: tid, SpanID: sid, TraceFlags: trace.FlagsSampled}),
+		Parent:      trace.NewSpanContext(trace.SpanContextConfig{TraceID: tid, SpanID: pid, TraceFlags: trace.FlagsSampled, Remote: true}),
+		Status:      sdktrace.Status{Code: codes.Error},
+		Attributes: []attribute.KeyValue{attribute.Int64("persona.node.t.typing_locked", 3),
+			attribute.Int64("persona.node.t.start_attempt_failed", 400), attribute.String("persona.send.outcome", "failed")},
+	}.Snapshot()
+	relayed, ok := relaySpan(ro)
+	if !ok {
+		t.Fatal("the node did not relay its send's span")
+	}
+	taken, ok := pulledSpan(relayed).span(resource.NewSchemaless(), NodeMachine{}, now)
+	if !ok {
+		t.Fatalf("the manager refused what the node relayed: %+v", relayed)
+	}
+	if taken.SpanContext().SpanID() != sid || taken.Parent().SpanID() != pid || taken.SpanKind() != trace.SpanKindServer ||
+		taken.Status().Code != codes.Error || !taken.StartTime().Equal(ro.StartTime()) || !taken.EndTime().Equal(ro.EndTime()) {
+		t.Errorf("taken as %v", taken)
+	}
+	if got := fmt.Sprint(attrMapOf(taken.Attributes())); got != "map[persona.node.t.start_attempt_failed:400 "+
+		"persona.node.t.typing_locked:3 persona.send.outcome:failed]" {
+		t.Errorf("attributes %s", got)
 	}
 }
 
