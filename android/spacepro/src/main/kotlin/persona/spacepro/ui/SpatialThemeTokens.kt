@@ -613,13 +613,65 @@ fun SpatialLeadingIcon(
     )
 }
 
+/**
+ * Pure JVM typography scale metrics ensuring monotonic heading hierarchy (H1 > H2 > H3 > H4 == Body > H5 > Meta)
+ * and readable line-height ratios (`>= 1.2x` font size) across Compact, Standard, and Comfortable scales.
+ */
+internal object SpatialTypographyMetrics {
+    fun bodyFontSp(scale: SpatialTypographyScale): Float =
+        scale.scaleSp(SpatialTokens.BodyFontSize.value, minSp = 15.5f)
+
+    fun bodyLineHeightSp(scale: SpatialTypographyScale): Float =
+        scale.scaleSp(25f, minSp = 22f)
+
+    fun metaFontSp(scale: SpatialTypographyScale): Float =
+        scale.scaleSp(SpatialTokens.MetaFontSize.value, minSp = SpatialTypographyScale.MIN_READABLE_SP)
+
+    fun metaLineHeightSp(scale: SpatialTypographyScale): Float =
+        scale.scaleSp(19f, minSp = 17f)
+
+    fun subtitleFontSp(scale: SpatialTypographyScale): Float =
+        scale.scaleSp(SpatialTokens.SubTitleFontSize.value, minSp = 16.5f)
+
+    fun subtitleLineHeightSp(scale: SpatialTypographyScale): Float =
+        scale.scaleSp(24f, minSp = 21.5f)
+
+    fun titleFontSp(scale: SpatialTypographyScale): Float =
+        scale.scaleSp(SpatialTokens.TitleFontSize.value, minSp = 20f)
+
+    fun titleLineHeightSp(scale: SpatialTypographyScale): Float =
+        scale.scaleSp(29f, minSp = 26f)
+
+    fun heroTitleFontSp(scale: SpatialTypographyScale): Float =
+        scale.scaleSp(SpatialTokens.HeroTitleFontSize.value, minSp = 25f)
+
+    fun heroTitleLineHeightSp(scale: SpatialTypographyScale): Float =
+        scale.scaleSp(34f, minSp = 30f)
+
+    fun headingFontSp(level: Int, scale: SpatialTypographyScale): Float = when (level) {
+        1 -> titleFontSp(scale)
+        2 -> scale.scaleSp(20f, minSp = 18.2f)
+        3 -> subtitleFontSp(scale)
+        4 -> bodyFontSp(scale)
+        else -> scale.scaleSp(SpatialTokens.Heading5FontSize.value, minSp = 13.8f)
+    }
+
+    fun headingLineHeightSp(level: Int, scale: SpatialTypographyScale): Float = when (level) {
+        1 -> titleLineHeightSp(scale)
+        2 -> scale.scaleSp(26.5f, minSp = 24f)
+        3 -> subtitleLineHeightSp(scale)
+        4 -> bodyLineHeightSp(scale)
+        else -> scale.scaleSp(20.5f, minSp = 18.5f)
+    }
+}
+
 @Composable
 fun spatialBodyStyle(): TextStyle {
     val scale = LocalSpatialTypographyScale.current
     return PicoTheme.typography.bodyLargeMultiline.copy(
-        fontSize = scale.scaleSp(SpatialTokens.BodyFontSize.value, minSp = 15.5f).sp,
+        fontSize = SpatialTypographyMetrics.bodyFontSp(scale).sp,
         fontWeight = FontWeight.Medium,
-        lineHeight = scale.scaleSp(25f, minSp = 22f).sp,
+        lineHeight = SpatialTypographyMetrics.bodyLineHeightSp(scale).sp,
     )
 }
 
@@ -627,8 +679,9 @@ fun spatialBodyStyle(): TextStyle {
 fun spatialMetaStyle(): TextStyle {
     val scale = LocalSpatialTypographyScale.current
     return PicoTheme.typography.labelMedium.copy(
-        fontSize = scale.scaleSp(SpatialTokens.MetaFontSize.value, minSp = SpatialTypographyScale.MIN_READABLE_SP).sp,
+        fontSize = SpatialTypographyMetrics.metaFontSp(scale).sp,
         fontWeight = FontWeight.Medium,
+        lineHeight = SpatialTypographyMetrics.metaLineHeightSp(scale).sp,
     )
 }
 
@@ -636,8 +689,9 @@ fun spatialMetaStyle(): TextStyle {
 fun spatialSubtitleStyle(): TextStyle {
     val scale = LocalSpatialTypographyScale.current
     return PicoTheme.typography.titleMedium.copy(
-        fontSize = scale.scaleSp(SpatialTokens.SubTitleFontSize.value, minSp = 16.5f).sp,
+        fontSize = SpatialTypographyMetrics.subtitleFontSp(scale).sp,
         fontWeight = FontWeight.SemiBold,
+        lineHeight = SpatialTypographyMetrics.subtitleLineHeightSp(scale).sp,
     )
 }
 
@@ -645,8 +699,9 @@ fun spatialSubtitleStyle(): TextStyle {
 fun spatialTitleStyle(): TextStyle {
     val scale = LocalSpatialTypographyScale.current
     return PicoTheme.typography.titleLarge.copy(
-        fontSize = scale.scaleSp(SpatialTokens.TitleFontSize.value, minSp = 20f).sp,
+        fontSize = SpatialTypographyMetrics.titleFontSp(scale).sp,
         fontWeight = FontWeight.SemiBold,
+        lineHeight = SpatialTypographyMetrics.titleLineHeightSp(scale).sp,
     )
 }
 
@@ -654,9 +709,25 @@ fun spatialTitleStyle(): TextStyle {
 fun spatialHeroTitleStyle(): TextStyle {
     val scale = LocalSpatialTypographyScale.current
     return PicoTheme.typography.titleLarge.copy(
-        fontSize = scale.scaleSp(SpatialTokens.HeroTitleFontSize.value, minSp = 25f).sp,
+        fontSize = SpatialTypographyMetrics.heroTitleFontSp(scale).sp,
         fontWeight = FontWeight.SemiBold,
-        lineHeight = scale.scaleSp(34f, minSp = 30f).sp,
+        lineHeight = SpatialTypographyMetrics.heroTitleLineHeightSp(scale).sp,
+    )
+}
+
+@Composable
+fun spatialHeadingStyle(level: Int): TextStyle {
+    val scale = LocalSpatialTypographyScale.current
+    val base = when (level) {
+        1 -> PicoTheme.typography.titleLarge
+        2, 3 -> PicoTheme.typography.titleMedium
+        4 -> PicoTheme.typography.bodyLargeMultiline
+        else -> PicoTheme.typography.labelMedium
+    }
+    return base.copy(
+        fontSize = SpatialTypographyMetrics.headingFontSp(level, scale).sp,
+        fontWeight = FontWeight.SemiBold,
+        lineHeight = SpatialTypographyMetrics.headingLineHeightSp(level, scale).sp,
     )
 }
 

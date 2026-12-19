@@ -98,10 +98,17 @@ internal class SpatialCompanionWindowsCoordinator(
             capturedFocusEpoch = runtime.overviewFocusEpoch
             alreadyOpen = state.value.overviewWindowOpen || runtime.pendingOverviewLaunch?.isRecall == true
             state.update {
-                if (!it.overviewExcludedByFocus && it.overviewFocusEpoch == capturedFocusEpoch) {
+                if (!it.overviewExcludedByFocus &&
+                    it.overviewFocusEpoch == capturedFocusEpoch &&
+                    it.activeCustomDeskPresetId == null
+                ) {
                     it
                 } else {
-                    it.copy(overviewExcludedByFocus = false, overviewFocusEpoch = capturedFocusEpoch)
+                    it.copy(
+                        overviewExcludedByFocus = false,
+                        overviewFocusEpoch = capturedFocusEpoch,
+                        activeCustomDeskPresetId = null,
+                    )
                 }
             }
         }
@@ -243,12 +250,16 @@ internal class SpatialCompanionWindowsCoordinator(
                 phase = if (alreadyMounted && existing != null) existing.phase else ScreenPhase.Unknown,
                 os = RemoteScreenTargets.osOf(currentMachine) ?: existing?.os,
             )
+            if (expectedLayoutVersion == null && currentState.activeCustomDeskPresetId != null) {
+                state.update { it.copy(activeCustomDeskPresetId = null) }
+            }
             if (context == null) {
                 runtime.activeRemoteScreenLaunchToken = if (alreadyMounted) null else launchOwner.launchToken
                 state.update { current ->
                     current.copy(
                         remoteScreenTargets = current.remoteScreenTargets + (machine.id to target),
                         activeRemoteScreenMachineId = machine.id,
+                        activeCustomDeskPresetId = if (expectedLayoutVersion == null) null else current.activeCustomDeskPresetId,
                     )
                 }
             }

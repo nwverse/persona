@@ -731,6 +731,7 @@ class SpatialAppController(
             _state.update {
                 it.copy(
                     primaryDestination = destination,
+                    activeCustomDeskPresetId = if (destination != it.primaryDestination) null else it.activeCustomDeskPresetId,
                     settingsOpen = false,
                     activeWebDestination = null,
                     forceWebParity = false,
@@ -1203,10 +1204,12 @@ class SpatialAppController(
     fun saveCustomDeskPreset(
         context: Context?,
         name: String,
+        allowOverwrite: Boolean = false,
         expectedHubGen: Long? = null,
-    ): SpatialCustomDeskPreset? = workspaceCoordinator.saveCustomDeskPreset(
+    ): SpatialCustomPresetUpsertResult = workspaceCoordinator.saveCustomDeskPreset(
         context = context,
         rawName = name,
+        allowOverwrite = allowOverwrite,
         expectedHubGen = expectedHubGen,
     )
 
@@ -1609,7 +1612,7 @@ class SpatialAppController(
 
     fun toggleSidebarCollapsed(context: Context? = null) {
         val nextCollapsed = !_state.value.sidebarCollapsed
-        _state.update { it.copy(sidebarCollapsed = nextCollapsed) }
+        _state.update { it.copy(sidebarCollapsed = nextCollapsed, activeCustomDeskPresetId = null) }
         val app = (context ?: runtime.appContext)?.applicationContext
         if (app != null) {
             SpatialLocale.saveSidebarCollapsed(app, nextCollapsed)

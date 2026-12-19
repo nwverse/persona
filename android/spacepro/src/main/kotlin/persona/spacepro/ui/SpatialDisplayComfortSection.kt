@@ -1,21 +1,21 @@
 package persona.spacepro.ui
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.pico.spatial.ui.design.Button
+import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import persona.spacepro.R
@@ -60,27 +60,23 @@ internal fun SpatialTypographyScaleSection(
                     SpatialTypographyScale.Standard -> R.string.spacepro_typography_scale_standard
                     SpatialTypographyScale.Comfortable -> R.string.spacepro_typography_scale_comfortable
                 }
-                val container = if (isSelected) palette.accentFill else palette.controlFill
-                val contentInk = if (isSelected) palette.onAccent else palette.primaryInk
-                Box(
+                Button(
+                    onClick = { onSelectScale(scale) },
+                    size = ButtonDefaults.Regular,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(SpatialTokens.PillRadius))
-                        .background(container)
-                        .border(
-                            width = 1.dp,
-                            color = if (isSelected) container else palette.subtleBorder,
-                            shape = RoundedCornerShape(SpatialTokens.PillRadius),
-                        )
                         .spatialHitTarget()
-                        .spatialAdaptiveHover(SpatialTokens.PillRadius)
-                        .clickable { onSelectScale(scale) }
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
-                    contentAlignment = Alignment.Center,
+                        .semantics {
+                            selected = isSelected
+                            role = Role.RadioButton
+                        },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isSelected) palette.accent else palette.controlFill,
+                        contentColor = if (isSelected) PicoTheme.colorScheme.labelPrimaryLight else palette.primaryInk,
+                    ),
                 ) {
                     Text(
                         text = stringResource(labelRes),
                         style = spatialBodyStyle(),
-                        color = contentInk,
                         maxLines = 1,
                     )
                 }

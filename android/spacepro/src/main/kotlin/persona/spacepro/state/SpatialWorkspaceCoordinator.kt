@@ -67,7 +67,8 @@ internal class SpatialWorkspaceCoordinator(
             val current = state.value
             if (current.workspaceMode == WorkspaceMode.Unpaired) return false
             val sourceSnapshot = if (customPresetId != null) {
-                current.customDeskPresets.firstOrNull { it.id == customPresetId }?.snapshot ?: return false
+                current.customDeskPresets.firstOrNull { it.id == customPresetId }?.snapshot?.copy(activePreset = null)
+                    ?: return false
             } else {
                 current.savedWorkspace
             }
@@ -94,7 +95,9 @@ internal class SpatialWorkspaceCoordinator(
                     if (current.agentSessions.any(current::isSessionNeedsYou)) PrimaryDestination.Agents else PrimaryDestination.Assistant
                 null -> null
             }
-            isFocusRestore = resolved.activePreset == SpatialDeskPresetKind.Focus && !resolved.hasCompanionTarget
+            isFocusRestore = customPresetId == null &&
+                resolved.activePreset == SpatialDeskPresetKind.Focus &&
+                !resolved.hasCompanionTarget
             val prunedPresetDetached: Set<SessionKey>
             val prunedPresetScreens: Set<String>
             if (isFocusRestore) {
@@ -512,7 +515,10 @@ internal class SpatialWorkspaceCoordinator(
             capturedHubId = runtime.currentWorkspaceHubIdLocked()
             captured = captureCurrentSnapshotLocked(current, capturedHubGen)
             state.update { ui ->
-                ui.copy(savedWorkspace = captured.takeIf { it.hasAnyPreference })
+                ui.copy(
+                    savedWorkspace = captured.takeIf { it.hasAnyPreference },
+                    activeCustomDeskPresetId = null,
+                )
             }
         }
         val targetContext = context ?: runtime.appContext
@@ -525,46 +531,50 @@ internal class SpatialWorkspaceCoordinator(
     fun saveCustomDeskPreset(
         context: Context?,
         rawName: String,
+        allowOverwrite: Boolean = false,
         expectedHubGen: Long? = null,
-    ): SpatialCustomDeskPreset? {
+    ): SpatialCustomPresetUpsertResult {
         val capturedHubGen: Long
         val capturedHubId: String?
         val capturedPresetsVersion: Long
-        val saved: SpatialCustomDeskPreset
-        val updatedPresets: List<SpatialCustomDeskPreset>
+        val outcome: SpatialCustomPresetUpsertResult.Saved
         synchronized(runtime.hubStorageLock) {
-            if (expectedHubGen != null && runtime.lifecycleGen != expectedHubGen) return null
+            if (expectedHubGen != null && runtime.lifecycleGen != expectedHubGen) {
+                return SpatialCustomPresetUpsertResult.InvalidInput
+            }
             val current = state.value
-            if (current.workspaceMode == WorkspaceMode.Unpaired) return null
+            if (current.workspaceMode == WorkspaceMode.Unpaired) {
+                return SpatialCustomPresetUpsertResult.InvalidInput
+            }
             capturedHubGen = runtime.lifecycleGen
             capturedHubId = runtime.currentWorkspaceHubIdLocked()
             val captured = captureCurrentSnapshotLocked(current, capturedHubGen)
-            val upserted = SpatialWorkspacePrefs.upsertCustomPreset(
+            val result = SpatialWorkspacePrefs.upsertCustomPreset(
                 existing = current.customDeskPresets,
                 rawName = rawName,
                 snapshot = captured,
-            ) ?: return null
-            saved = upserted.first
-            updatedPresets = upserted.second
+                allowOverwrite = allowOverwrite,
+            )
+            if (result !is SpatialCustomPresetUpsertResult.Saved) return result
+            outcome = result
             customPresetsVersion += 1L
             capturedPresetsVersion = customPresetsVersion
             state.update { ui ->
                 ui.copy(
-                    savedWorkspace = captured.takeIf { it.hasAnyPreference },
-                    customDeskPresets = updatedPresets,
-                    activeCustomDeskPresetId = saved.id,
+                    customDeskPresets = result.presets,
+                    activeCustomDeskPresetId = result.preset.id,
                     activeDeskPreset = null,
                 )
             }
         }
         persistCustomPresetsIfCurrent(
             context = context ?: runtime.appContext,
-            presets = updatedPresets,
+            presets = outcome.presets,
             hubId = capturedHubId,
             expectedHubGen = capturedHubGen,
             expectedPresetsVersion = capturedPresetsVersion,
         )
-        return saved
+        return outcome
     }
 
     fun applyCustomDeskPreset(
@@ -576,7 +586,7 @@ internal class SpatialWorkspaceCoordinator(
         customPresetId = presetId,
         expectedHubGen = expectedHubGen,
         requireCompanionTarget = false,
-        persistResolvedWorkspace = true,
+        persistResolvedWorkspace = false,
     )
 
     fun deleteCustomDeskPreset(

@@ -2358,16 +2358,7 @@ fun SpatialMarkdownBlocks(
         formatted.forEach { block ->
             when (block) {
                 is FormattedMarkdownBlock.Heading -> {
-                    val style = when (block.level) {
-                        1 -> spatialTitleStyle()
-                        2 -> spatialSubtitleStyle().copy(fontSize = SpatialTokens.Heading2FontSize)
-                        3 -> spatialSubtitleStyle()
-                        4 -> spatialBodyStyle().copy(fontWeight = FontWeight.SemiBold)
-                        else -> spatialMetaStyle().copy(
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = SpatialTokens.Heading5FontSize,
-                        )
-                    }
+                    val style = spatialHeadingStyle(block.level)
                     val color = if (block.level >= 5) PicoTheme.colorScheme.labelSecondary else textColor
                     Text(
                         text = block.text,

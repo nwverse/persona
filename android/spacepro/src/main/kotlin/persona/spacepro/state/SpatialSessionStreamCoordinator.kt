@@ -1012,6 +1012,9 @@ internal class SpatialSessionStreamCoordinator(
             // close guard running during launch cannot close the freshly launched shared tag.
             if (!isUnpaired) {
                 recordPendingDetachedLaunchLocked(sessionKey, launchOwner)
+                if (expectedLayoutVersion == null && state.value.activeCustomDeskPresetId != null) {
+                    state.update { it.copy(activeCustomDeskPresetId = null) }
+                }
             }
         }
         val launched = PicoOsHooks.openDetachedAgentWindow(

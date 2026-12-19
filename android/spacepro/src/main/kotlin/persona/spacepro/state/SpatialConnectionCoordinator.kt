@@ -556,6 +556,8 @@ internal class SpatialConnectionCoordinator(
             val savedDemoWorkspace = runtime.appContext?.let {
                 SpatialWorkspacePrefs.load(it, SpatialAppController.DEMO_WORKSPACE_HUB_ID)
             }
+            // Custom presets persist on disk per Persona server (and Demo workspace bucket) just like
+            // savedWorkspace, and are unloaded from active UI state on disconnect/teardown so they never leak.
             val savedDemoCustomPresets = runtime.appContext?.let {
                 SpatialWorkspacePrefs.loadCustomPresets(it, SpatialAppController.DEMO_WORKSPACE_HUB_ID)
             }.orEmpty()

@@ -485,14 +485,19 @@ private fun CockpitContent(
                                         onClearSavedLayout = { hubGen ->
                                             controller.clearSavedDeskLayout(context, expectedHubGen = hubGen)
                                         },
-                                        onSaveCustomPreset = { name, hubGen ->
-                                            val _ = controller.saveCustomDeskPreset(context, name, expectedHubGen = hubGen)
+                                        onSaveCustomPreset = { name, allowOverwrite, hubGen ->
+                                            controller.saveCustomDeskPreset(
+                                                context = context,
+                                                name = name,
+                                                allowOverwrite = allowOverwrite,
+                                                expectedHubGen = hubGen,
+                                            )
                                         },
                                         onApplyCustomPreset = { presetId, hubGen ->
-                                            val _ = controller.applyCustomDeskPreset(context, presetId, expectedHubGen = hubGen)
+                                            controller.applyCustomDeskPreset(context, presetId, expectedHubGen = hubGen)
                                         },
                                         onDeleteCustomPreset = { presetId, hubGen ->
-                                            val _ = controller.deleteCustomDeskPreset(context, presetId, expectedHubGen = hubGen)
+                                            controller.deleteCustomDeskPreset(context, presetId, expectedHubGen = hubGen)
                                         },
                                     )
                                 }
