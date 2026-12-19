@@ -55,8 +55,8 @@ type runtimeRegistry struct {
 	// away: runtime id -> the rows of its last list whose conversation is a Claude transcript here, listed as not
 	// running for a while after it left (runtimeaway.go).
 	away map[string]awayOf
-	// rejoins: when the runtime socket opened and when each runtime last left, to tell a runtime that is coming back
-	// from one that is away (runtimeextras.Rejoins). Set when the registry is made, then only read.
+	// rejoins: when the runtime socket opened and when each built-in companion the node relaunches last left, to tell
+	// a runtime that is coming back from one that is away (runtimeextras.Rejoins). Set when made, then only read.
 	rejoins *runtimeextras.Rejoins
 	// codexClaims: runtime id -> the Codex app-server instances it serves itself, which the node does not attach to,
 	// kept for codexClaimKeep after it left (codex_instance_claims.go).
@@ -2372,7 +2372,6 @@ func (b *runtimeRegistry) remove(h *runtimeConn) []string {
 	}
 	b.leftUnlisted(id)
 	b.leftRows(h, id)
-	b.rejoins.Left(time.Now(), id, h.label())
 	b.leftCodexClaims(id)
 	b.agyWorkRemoveConnLocked(h, agyPresenceNow())
 	b.recomputeOwners()
