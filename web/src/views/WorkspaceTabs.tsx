@@ -31,7 +31,7 @@ import type { TabItem } from "../ui/Tabs";
 const loadRow = () => import("./WorkspaceRow");
 const WorkspaceTabRow = lazy(() => loadRow().then((m) => ({ default: m.WorkspaceTabRow })));
 const SubjectPicker = lazy(() => loadRow().then((m) => ({ default: m.SubjectPicker })));
-const NewTabPage = lazy(() => loadRow().then((m) => ({ default: m.WorkspaceNewTab })));
+const NewTabPage = lazy(() => loadRow().then((m) => ({ default: m.NewTabPage })));
 
 type Fixed = Exclude<WorkspaceTab, "temp">;
 

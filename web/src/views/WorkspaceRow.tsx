@@ -9,7 +9,7 @@ import { useStore } from "../lib/store";
 import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import { PHONE, useMedia } from "../lib/viewport";
 import type { WorkspaceTab } from "../lib/workspace";
-import { cx, IconButton, Menu, useMenu, type MenuItem } from "../ui/atoms";
+import { cx, Menu, useMenu, type MenuItem } from "../ui/atoms";
 import { Icon, type IconName } from "../ui/icons";
 import { PANEL_TITLE_TEXT } from "../ui/PanelHeader";
 import { onSegmentKey, SegmentedTrack } from "../ui/Segmented";
@@ -36,11 +36,19 @@ export function WorkspaceTabRow({ items, value, onChange, onClose, onAdd, end, n
   const placements = usePublicUIPlacements();
   const phone = useMedia(PHONE);
   const placed = useMemo(() => projectWorkspaceNewTab(placements, phone ? "compact" : "regular"), [placements, phone]);
+  // drawn as IconButton is (ui/atoms.tsx), as a button that can carry its placement
   const add = placed.newTab && (
-    <span data-ui-placement={WORKSPACE_NEW_TAB} className="inline-flex shrink-0 items-center">
-      {/* projected core/shell.side-workspace-new-tab trigger */}
-      <IconButton icon="plus" label={t("sidepanel.new_tab_open")} onClick={onAdd} testId="workspace-new-tab" />
-    </span>
+    <button
+      type="button"
+      data-ui-placement={WORKSPACE_NEW_TAB}
+      data-testid="workspace-new-tab"
+      aria-label={t("sidepanel.new_tab_open")}
+      title={t("sidepanel.new_tab_open")}
+      onClick={onAdd}
+      className="button-press touch-hit flex size-7 shrink-0 items-center justify-center rounded-control text-ink-3 enabled:active:scale-[0.94] enabled:hover:bg-hover enabled:hover:text-ink"
+    >
+      <Icon name="plus" size={15} />
+    </button>
   );
   if (narrow) return <WorkspaceSegments items={items} value={value} onChange={onChange} add={add} end={end} />;
   return (
@@ -114,7 +122,7 @@ function WorkspaceSegments({ items, value, onChange, add, end }: {
 /** The New tab (#35847): the pages the conversation can open, as cards, to choose one (lib/workspace.ts pickPage). It
  *  takes the focus when the + or a closed tab's × brought it, so the keyboard goes on from there; never from a tab chosen
  *  in the row, whose arrow keys keep moving along the tabs. With its placement hidden it shows nothing and goes. */
-export function WorkspaceNewTab({ pages, onPick, onGone, note }: {
+export function NewTabPage({ pages, onPick, onGone, note }: {
   /** `detail`: a second line, the Agent a Persona chat's page is of. */
   pages: readonly { id: string; label: string; icon: IconName; detail?: string }[];
   onPick: (id: string) => void;
