@@ -272,6 +272,7 @@ type Settings struct {
 	// profile, and guided ignores it (directPromptOn).
 	PromptDirect *bool `json:"prompt_direct,omitempty"`
 	// AgentNotesDispatch, AgentNotesDispatchBytes and AgentBackgroundSearch are unset by default: off, 8 KiB, off.
+	UsageTaskOutcomes         *bool `json:"usage_task_outcomes,omitempty"`
 	AgentNotesDispatch        *bool `json:"agent_notes_dispatch,omitempty"`
 	AgentNotesDispatchBytes   *int  `json:"agent_notes_dispatch_bytes,omitempty"`
 	AgentBackgroundSearch     *bool `json:"agent_background_search,omitempty"`
@@ -1405,6 +1406,7 @@ type assistantView struct {
 	RecentTaskChats               bool     `json:"recent_task_chats"`
 	WorkGuide                     bool     `json:"work_guide"`
 	PromptRuntimeSlim             bool     `json:"prompt_runtime_slim"`
+	UsageTaskOutcomes             bool     `json:"usage_task_outcomes"`
 	AgentNotesDispatch            bool     `json:"agent_notes_dispatch"`
 	AgentNotesDispatchBytes       int      `json:"agent_notes_dispatch_bytes"`
 	assistantwire.ToolBudgetsView          // effective tool and pinned skill budgets
@@ -1625,6 +1627,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MainBackgroundHoldsTurn:         v.mainBackgroundHoldsTurn(),
 		WorkGuide:                       v.workGuideOn(),
 		PromptRuntimeSlim:               v.promptRuntimeSlimOn(),
+		UsageTaskOutcomes:               v.UsageTaskOutcomes != nil && *v.UsageTaskOutcomes,
 		AgentNotesDispatch:              v.NotesEnabled(),
 		AgentNotesDispatchBytes:         v.NotesBudget(),
 		ToolBudgetsView:                 settings.ToolBudgetsView(v.ToolBudgets),

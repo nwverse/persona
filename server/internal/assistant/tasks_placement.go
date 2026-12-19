@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
@@ -337,7 +338,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	ctx = context.WithValue(ctx, placementKey{}, p)
 	defer func() { s.finishPlanPlacement(ctx, p, t, mid, sid, err) }()
 	t.startedAgent = ""
-	t.deferredStart = nil
+	t.deferredStart, t.dispatchTarget = nil, nil
 	if err := s.checkClaimedGatewayStart(ctx, *t); err != nil {
 		return "", "", err
 	}
@@ -401,6 +402,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	if t.Host != "" {
 		params["host"] = t.Host // before the fit: an engine host's runtime runs its own launchers (#8140)
+	}
+	if dc.StartObserveGuard(firstTry, retry, t.reconnectReplay, t.HandoffID, t.ReuseTodo, t.TodoID) {
+		if observe := s.initialDispatch(ctx, t, params); observe != nil {
+			defer func() {
+				if err == nil {
+					observe(mid, sid, t.Model, t.Effort)
+				}
+			}()
+		}
 	}
 	// Start defaults apply before and after launcher resolution.
 	defaults, facts, withDefaults := s.taskStartDefaults(ctx, t)
@@ -895,6 +905,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		Instead *proto.StartInstead `json:"instead"`
 	}
 	picked, _ := params["launcher"].(string)
+	target := dc.ResolveStartTarget(ctx, s.store(), params, t.run != nil || t.HandoffID != "", t.StartOpID)
+	if target == nil {
+		t.dispatchActionKey = ""
+	}
 	startLauncher := s.models().StartLauncher(ctx, picked)
 	if t.canWaitForReconnect() && (t.startAttempt != nil || t.StartOpID == "" && s.supportsStartIdempotency(m)) {
 		if err := s.ensureStartAttempt(ctx, t, m.ID, startLauncher); err != nil {
@@ -930,7 +944,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				pctx, pcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 				if saveErr := s.patchPlanTask(pctx, t.planID, t.planIndex, func(pt *PlanTask) {
 					if pt.TodoID == t.TodoID && pt.StartOpID == "" {
-						pt.StartOpID = t.StartOpID
+						pt.StartOpID, pt.dispatchActionKey = t.StartOpID, t.dispatchActionKey
 					}
 				}); saveErr != nil {
 					s.logf("task %s: save start_op_id: %v", t.TodoID, saveErr)
@@ -1220,6 +1234,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		t.noteWhy(i18n.T(s.lang(ctx), "assistant-tasks.ultracode_skipped", i18n.Args{"reason": skipped}))
 	}
+	t.dispatchTarget = target
 	return finish(m.ID, res.Session)
 }
 
