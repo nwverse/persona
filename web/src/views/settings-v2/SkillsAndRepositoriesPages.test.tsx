@@ -96,6 +96,7 @@ function installHubFetch(opts?: {
   onAssistant?: (count: number, manager: string | null) => Promise<Response> | Response | undefined;
   onLaunchers?: (count: number, machineId: string) => Promise<Response> | Response | undefined;
   onSkills?: (launcher: string | null, machineId: string | null) => Promise<Response> | Response | undefined;
+  onSharedSkills?: () => Promise<Response> | Response | undefined;
   onUsage?: (window: string | null, scene: string | null) => Promise<Response> | Response | undefined;
   onToolSurface?: (body?: Record<string, unknown>) => Response;
   onPinningPut?: (body: Record<string, unknown>) => Promise<Response> | Response | undefined;
@@ -543,6 +544,8 @@ function installHubFetch(opts?: {
         return json({ catalog_version: 1, complete: true, skills: [] });
       }
       if (url.pathname.endsWith("/skills")) {
+        const customShared = await opts?.onSharedSkills?.();
+        if (customShared) return customShared;
         return json({
           machine: "Mac Studio",
           skills: [
@@ -1307,6 +1310,210 @@ describe("Settings v2 SkillsPage", () => {
     expect(host.querySelector('[data-cli-local-mcp="local-postgres"]')?.textContent).toContain("postgres-mcp");
     expect(host.querySelector('[data-cli-config-file="~/.claude.json"]')?.textContent).toContain("Read");
     expect(host.querySelector('[data-cli-config-file=".mcp.json"]')?.textContent).toContain("Missing");
+  });
+
+  it("explains an unavailable pinned skill summary without blaming the skill or the byte budget", async () => {
+    const skills = [
+      { name: "persona-builtin", description: "Persona shared builtin skill", source: "builtin" },
+      { name: "persona-office", description: "Office document helper", source: "builtin" },
+    ];
+    installHubFetch({
+      onSharedSkills: () => json({ machine: "Mac Studio", skills }),
+      onCliCapabilities: () => json({
+        launcher: "agy", engine: "agy", status: "ready", tools: [], mcp_servers: [], config_files: [],
+        pinned_skill_summaries: {
+          bytes: 0, limit_bytes: 8192, item_limit_bytes: 2048,
+          items: [{ name: "persona-builtin", bytes: 0, status: "unavailable" }],
+        },
+      }),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+
+    // The counterexample is the visible budget text: an unavailable summary must never show it.
+    expect(host.textContent).not.toContain("Some pinned skill summaries were truncated or exceeded the injection budget.");
+    expect(host.textContent).toContain("Some always-loaded skill summaries could not be read and were not injected into the conversation.");
+    expect(host.textContent).not.toContain("still available");
+    expect(host.querySelector("[data-pinned-skill-bytes]")?.textContent).toBe("0 B / 8.0 KB");
+    expect(host.querySelector('[data-shared-skill-summary-status="persona-builtin"]')?.textContent).toBe("Summary unavailable");
+    expect(host.querySelectorAll("[data-pinned-skill-warning]")).toHaveLength(1);
+    const unavailableHint = host.querySelector('[data-pinned-skill-warning="unavailable"]');
+    expect(unavailableHint).not.toBeNull();
+    expect(unavailableHint!.textContent).toContain("could not be read and were not injected into the conversation");
+    expect(unavailableHint!.className).not.toContain("text-orange");
+    expect(host.querySelector('[data-pinned-skill-warning="budget"]')).toBeNull();
+    const unavailableRow = host.querySelector('[data-shared-skill-summary-status="persona-builtin"]')?.closest("[data-row]");
+    expect(unavailableRow).not.toBeNull();
+    expect(unavailableRow!.querySelector('[role="switch"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="shared-skill-inspect-persona-builtin"]')).toBeTruthy();
+  });
+
+  it("shows only the unavailable hint when one summary is missing (0 B) and other items carry the non-zero total", async () => {
+    installHubFetch({
+      onSharedSkills: () => json({
+        machine: "Mac Studio",
+        skills: [
+          { name: "persona-builtin", description: "Persona shared builtin skill", source: "builtin" },
+          { name: "persona-office", description: "Office document helper", source: "builtin" },
+        ],
+      }),
+      onCliCapabilities: () => json({
+        launcher: "agy", engine: "agy", status: "ready", tools: [], mcp_servers: [], config_files: [],
+        pinned_skill_summaries: {
+          bytes: 1200, limit_bytes: 8192, item_limit_bytes: 2048,
+          items: [
+            { name: "persona-builtin", bytes: 0, status: "unavailable" },
+            { name: "persona-office", bytes: 1200, status: "included" },
+          ],
+        },
+      }),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+
+    expect(host.textContent).not.toContain("Some pinned skill summaries were truncated or exceeded the injection budget.");
+    expect(host.textContent).toContain("Some always-loaded skill summaries could not be read and were not injected into the conversation.");
+    expect(host.querySelector("[data-pinned-skill-bytes]")?.textContent).toBe("1.2 KB / 8.0 KB");
+    expect(host.querySelector('[data-shared-skill-summary-status="persona-builtin"]')?.textContent).toBe("Summary unavailable");
+    expect(host.querySelector('[data-shared-skill-summary-status="persona-office"]')).toBeNull();
+    expect([...host.querySelectorAll("[data-pinned-skill-warning]")].map((el) => el.getAttribute("data-pinned-skill-warning"))).toEqual(["unavailable"]);
+  });
+
+  it("does not decide from bytes: an unavailable item with non-zero bytes still gets only the summary hint", async () => {
+    installHubFetch({
+      onCliCapabilities: () => json({
+        launcher: "agy", engine: "agy", status: "ready", tools: [], mcp_servers: [], config_files: [],
+        pinned_skill_summaries: {
+          bytes: 1264, limit_bytes: 8192, item_limit_bytes: 2048,
+          items: [
+            { name: "persona-builtin", bytes: 64, status: "unavailable" },
+            { name: "persona-office", bytes: 1200, status: "included" },
+          ],
+        },
+      }),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+
+    expect(host.textContent).not.toContain("Some pinned skill summaries were truncated or exceeded the injection budget.");
+    expect(host.textContent).toContain("Some always-loaded skill summaries could not be read and were not injected into the conversation.");
+    expect([...host.querySelectorAll("[data-pinned-skill-warning]")].map((el) => el.getAttribute("data-pinned-skill-warning"))).toEqual(["unavailable"]);
+  });
+
+  it("shows the byte-budget hint for truncated and over-budget summaries, and both hints when both kinds are mixed", async () => {
+    for (const c of [{ status: "truncated", bytes: 2048 }, { status: "over_budget", bytes: 0 }] as const) {
+      installHubFetch({
+        onCliCapabilities: () => json({
+          launcher: "agy", engine: "agy", status: "ready", tools: [], mcp_servers: [], config_files: [],
+          pinned_skill_summaries: {
+            bytes: c.bytes, limit_bytes: 8192, item_limit_bytes: 2048,
+            items: [{ name: "persona-builtin", bytes: c.bytes, status: c.status }],
+          },
+        }),
+      });
+      history.replaceState(null, "", "/settings?tab=skills");
+      await act(async () => {
+        root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+      });
+      await flush();
+      expect([...host.querySelectorAll("[data-pinned-skill-warning]")].map((el) => el.getAttribute("data-pinned-skill-warning"))).toEqual(["budget"]);
+      expect(host.querySelector('[data-pinned-skill-warning="budget"]')?.textContent).toContain("truncated or exceeded the injection budget");
+      expect(host.querySelector("p[data-pinned-skill-warning]")?.className).toContain("text-orange");
+      expect(host.querySelector('[data-shared-skill-summary-status="persona-builtin"]')?.textContent).toBe(c.status === "truncated" ? "Truncated" : "Over budget");
+      await act(async () => root.unmount());
+      host.remove();
+      appShell = document.createElement("div");
+      appShell.setAttribute("data-app-shell", "");
+      host = document.createElement("div");
+      appShell.append(host);
+      document.body.append(appShell);
+      root = createRoot(host);
+    }
+
+    installHubFetch({
+      onSharedSkills: () => json({
+        machine: "Mac Studio",
+        skills: [
+          { name: "persona-builtin", description: "Persona shared builtin skill", source: "builtin" },
+          { name: "persona-office", description: "Office document helper", source: "builtin" },
+        ],
+      }),
+      onCliCapabilities: () => json({
+        launcher: "agy", engine: "agy", status: "ready", tools: [], mcp_servers: [], config_files: [],
+        pinned_skill_summaries: {
+          bytes: 2048, limit_bytes: 8192, item_limit_bytes: 2048,
+          items: [
+            { name: "persona-builtin", bytes: 0, status: "unavailable" },
+            { name: "persona-office", bytes: 2048, status: "truncated" },
+          ],
+        },
+      }),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    expect(host.textContent).toContain("Some pinned skill summaries were truncated or exceeded the injection budget.");
+    expect(host.textContent).toContain("Some always-loaded skill summaries could not be read and were not injected into the conversation.");
+    expect([...host.querySelectorAll("[data-pinned-skill-warning]")].map((el) => el.getAttribute("data-pinned-skill-warning"))).toEqual(["budget", "unavailable"]);
+    expect(host.querySelector('[data-shared-skill-summary-status="persona-builtin"]')?.textContent).toBe("Summary unavailable");
+    expect(host.querySelector('[data-shared-skill-summary-status="persona-office"]')?.textContent).toBe("Truncated");
+    expect(host.querySelector("[data-pinned-skill-bytes]")?.textContent).toBe("2.0 KB / 8.0 KB");
+  });
+
+  it("shows no pinned summary warning when every summary is included or when the report is empty", async () => {
+    for (const report of [
+      {
+        name: "all included",
+        summaries: {
+          bytes: 1500, limit_bytes: 8192, item_limit_bytes: 2048,
+          items: [{ name: "persona-builtin", bytes: 1500, status: "included" }],
+        },
+        hasSummaryBlock: true,
+      },
+      {
+        name: "empty report",
+        summaries: { bytes: 0, limit_bytes: 8192, item_limit_bytes: 2048, items: [] },
+        hasSummaryBlock: false,
+      },
+    ]) {
+      installHubFetch({
+        onCliCapabilities: () => json({
+          launcher: "agy", engine: "agy", status: "ready", tools: [], mcp_servers: [], config_files: [],
+          pinned_skill_summaries: report.summaries,
+        }),
+      });
+      history.replaceState(null, "", "/settings?tab=skills");
+      await act(async () => {
+        root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+      });
+      await flush();
+      expect(host.querySelectorAll("[data-pinned-skill-warning]"), report.name).toHaveLength(0);
+      expect(host.querySelector("[data-pinned-skill-summaries]") !== null, report.name).toBe(report.hasSummaryBlock);
+      expect(host.querySelector('[data-shared-skill-summary-status="persona-builtin"]'), report.name).toBeNull();
+      expect(host.querySelector('[data-shared-skill-state="persona-builtin"]'), report.name).not.toBeNull();
+      const reportRow = host.querySelector('[data-shared-skill-state="persona-builtin"]')?.closest("[data-row]");
+      expect(reportRow, report.name).not.toBeNull();
+      expect(reportRow!.querySelector('[role="switch"]'), report.name).not.toBeNull();
+      await act(async () => root.unmount());
+      host.remove();
+      appShell = document.createElement("div");
+      appShell.setAttribute("data-app-shell", "");
+      host = document.createElement("div");
+      appShell.append(host);
+      document.body.append(appShell);
+      root = createRoot(host);
+    }
   });
 
   it("confirms tool loading changes before saving and reloads after a stale setting", async () => {
