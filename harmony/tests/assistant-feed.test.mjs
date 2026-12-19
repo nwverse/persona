@@ -5,7 +5,7 @@ import {readFileSync} from 'node:fs';
 
 registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL?.endsWith('.ets') && ['../core/OutboundSenders', '../core/ChatDiagnostics', '../core/TransportPolicy', '../core/SurfaceStream', '../core/ViewExpr', '../core/FeedTailProtocol'].includes(specifier)) {
+    if (context.parentURL?.endsWith('.ets') && ['../core/OutboundSenders', '../core/ChatDiagnostics', '../core/TransportPolicy', '../core/SurfaceStream', '../core/DecisionEvidenceState', '../core/ViewExpr', '../core/FeedTailProtocol'].includes(specifier)) {
       return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
     }
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
@@ -724,7 +724,7 @@ test('receipt recovery admits retry and continue after their own pending journal
     }, {sessions: session ? [session] : []});
     const blockedFeed = new AssistantFeedModel();
     await blockedFeed.open(blocked.model, blocked.row);
-    const blockedPath = '/api/v1/todos/' + encodeURIComponent(blockedTodo.id) + '/retry?manager=' + encodeURIComponent(managerId);
+    const blockedPath = '/api/v1/tasks/' + encodeURIComponent(blockedTodo.id) + '/retry?manager=' + encodeURIComponent(managerId);
     blocked.state.blocked.add(blockedPath);
     assert.equal(await blockedFeed.retryReceipt(currentReceipt.id, blockedTodo.id, action), false,
       'a pre-existing unresolved journal still blocks ' + action);
@@ -975,7 +975,7 @@ test('AssistantFeedModel acceptVerifications posts conversation items, refreshes
   const { feed } = await opened(async (call) => {
     calls.push(call);
     if (call.path.includes('/feed?')) return feedPage([]);
-    if (call.path.startsWith('/api/v1/todos/accept-verifications')) {
+    if (call.path.startsWith('/api/v1/tasks/accept-verifications') || call.path.startsWith('/api/v1/todos/accept-verifications')) {
       return {
         results: [
           { todo_id: 'v1', result: 'accepted' },
@@ -999,7 +999,7 @@ test('AssistantFeedModel acceptVerifications posts conversation items, refreshes
   assert.equal(reply?.accepted, 1);
   assert.equal(reply?.skipped, 1);
   assert.equal(reply?.detailCode, 'round_changed');
-  const post = calls.find((c) => c.path.startsWith('/api/v1/todos/accept-verifications'));
+  const post = calls.find((c) => c.path.startsWith('/api/v1/tasks/accept-verifications') || c.path.startsWith('/api/v1/todos/accept-verifications'));
   assert.equal(post?.method, 'POST');
   assert.deepEqual(post?.body, {
     conversation: conversationId,
@@ -1008,4 +1008,33 @@ test('AssistantFeedModel acceptVerifications posts conversation items, refreshes
       { todo_id: 'v2' }
     ]
   });
+});
+
+test('answerTodoDecision and dismissTodoDecision share a synchronous mutex per decision round', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const posts = [];
+  const f = fixture(async (call) => {
+    if (call.method === 'POST') {
+      posts.push(call);
+      await gate;
+      return { ok: true };
+    }
+    return { items: [], todos: [] };
+  });
+  const feed = new AssistantFeedModel();
+  await feed.open(f.model, f.row);
+  const p1 = feed.answerTodoDecision('todo-mutex', '2026-12-19T10:00:00Z', 'Approve');
+  const p2 = feed.dismissTodoDecision('todo-mutex', '2026-12-19T10:00:00Z', '', true);
+  assert.equal(posts.length, 1, 'concurrent dismiss while resend is in flight must be rejected');
+  release();
+  assert.equal(await p1, true);
+  assert.equal(await p2, false);
+
+  // After completion, mutex releases cleanly and distinct rounds do not block each other
+  const p3 = feed.dismissTodoDecision('todo-mutex', '2026-12-19T10:00:00Z', '', true);
+  const p4 = feed.answerTodoDecision('todo-other-round', '2026-12-19T10:05:00Z', 'Approve');
+  assert.equal(posts.length, 3, 'released round and distinct round should both dispatch');
+  assert.equal(await p3, true);
+  assert.equal(await p4, true);
 });

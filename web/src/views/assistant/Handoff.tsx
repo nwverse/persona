@@ -7,7 +7,7 @@ import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
 import { createContext, lazy, Suspense, useEffect } from "react";
 import { openAgent, openTask } from "../../lib/handoff";
 import { collaborationAgentName, isMarked, markId, providerAgent, sessionAgent } from "../../lib/agent-kind";
-import { roleMention } from "../../lib/collaboration-roles";
+import { roleMention } from "../../lib/collaboration-role-reads";
 import { useCollaborationRole } from "../../lib/use-collaboration-role";
 import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { field, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
@@ -18,6 +18,7 @@ import { stateName, waitName } from "../../lib/state-labels";
 import { ensureTodo, taskSessionLookup, useStore, type State } from "../../lib/store";
 import { PHONE, useMedia } from "../../lib/viewport";
 import type { BackgroundFoldCategory } from "../../lib/main-chat-fold";
+import { completedInternalCardReview } from "../../lib/internal-card-review";
 import { inboxForwardFallback } from "../../lib/message-source";
 import type { ChatLine } from "../../lib/turns";
 import type { Session } from "../../lib/types";
@@ -339,14 +340,65 @@ export function planTaskTodo(plan: TaskPlan, i: number, todos: Todo[]): string |
 
 export type BackgroundFoldLine = Extract<ChatLine, { kind: "supervision" }> & { foldCategory: BackgroundFoldCategory };
 
+/** One server-folded background activity placeholder (`KindFold(scope="background")`). */
+export type ServerBackgroundFoldLine = Extract<ChatLine, { kind: "background_fold" }>;
+
+/** One completed routed internal card-review exchange, aggregated with its consecutive peers. */
+export type InternalReviewLine = Extract<ChatLine, { kind: "segment" }>;
+
+/** A member of an inline fold group: client background round, server background fold, or completed card review. */
+export type FoldGroupLine = BackgroundFoldLine | InternalReviewLine | ServerBackgroundFoldLine;
+
+/** An automatic context-rollover divider (`AutoFreshSegmentNotice`). */
+export type AutoSectionDisplayLine = Extract<DisplayLine, { kind: "auto_section" }>;
+
+/** One chronological member inside a unified heterogeneous background fold group. */
+export type BackgroundFoldEntry =
+  | { kind: "chat"; id: string; line: BackgroundFoldLine | InternalReviewLine }
+  | { kind: "server_fold"; id: string; line: ServerBackgroundFoldLine }
+  | { kind: "feed"; id: string; item: FeedItem }
+  | AutoSectionDisplayLine;
+
+/** Explicit aggregation eligibility supplied by the chat host (it knows the timeline mode and fold switches). */
+export interface GroupAssistantOptions {
+  /** Allow consecutive completed internal card-review segments to join the background fold group. False in Leader
+   *  Full log or when inline background folding is off; the single per-card review bar still renders either way. */
+  internalReviews?: boolean;
+  /** Coalesce automated background feed notices (`isInboxAutoForward` and non-owner-answer `sentByPersona` routed
+   *  receipts) and automatic context-rollover dividers (`sectionKind === "auto"`) into inline background fold groups.
+   *  True only when inline background folding is active; false in Leader legacy / Full log or when folding is off. */
+  coalesceBackground?: boolean;
+  /** Ids anchoring a failed outbox bubble before them (`outbox.placeFailed` `before` keys). A fold run must not extend
+   *  across such an anchor, or the bubble is rendered before an earlier member and time order breaks. Applied to every
+   *  fold kind, not just reviews. */
+  failedAnchorIds?: ReadonlySet<string>;
+  /** Review segment ids that are fail-visible or unconfirmed after the projection cleared their marker (emptyResponse /
+   *  cut) or sit next to an error line. They stay standalone with their retry/error affordances. */
+  blockedReviewIds?: ReadonlySet<string>;
+}
+
+/** Unified heterogeneous fold-group member list across server folds, client background rounds, and internal reviews. */
+export type FoldGroupLines = readonly FoldGroupLine[];
+
 export type GroupedDisplayLine =
   | DisplayLine
   | { kind: "handoff_run"; id: string; items: FeedItem[] }
   | { kind: "inbox_forward_run"; id: string; items: FeedItem[] }
-  | { kind: "background_group"; id: string; lines: BackgroundFoldLine[] };
+  | { kind: "background_group"; id: string; lines: FoldGroupLines; entries?: readonly BackgroundFoldEntry[] };
 
-const isBackgroundFoldDisplay = (d: DisplayLine): d is Extract<DisplayLine, { kind: "chat" }> & { line: BackgroundFoldLine } =>
+const isBackgroundFoldRound = (d: DisplayLine): d is Extract<DisplayLine, { kind: "chat" }> & { line: BackgroundFoldLine } =>
   d.kind === "chat" && d.line.kind === "supervision" && d.line.foldCategory !== undefined;
+
+const isServerBackgroundFold = (d: DisplayLine): d is Extract<DisplayLine, { kind: "chat" }> & { line: ServerBackgroundFoldLine } =>
+  d.kind === "chat" && d.line.kind === "background_fold";
+
+const isInternalReviewDisplay = (d: DisplayLine, opts: GroupAssistantOptions): d is Extract<DisplayLine, { kind: "chat" }> & { line: InternalReviewLine } =>
+  opts.internalReviews === true
+  && d.kind === "chat"
+  && d.line.kind === "segment"
+  && !d.line.seg.user?.promotedRelay
+  && !opts.blockedReviewIds?.has(d.line.id)
+  && completedInternalCardReview(d.line) !== null;
 
 const isHandoffFeedKind = (item: FeedItem) => item.kind === "plan" || item.kind === "task";
 
@@ -359,6 +411,19 @@ export function isInboxAutoForward(item: FeedItem): boolean {
   const text = field(item, "text") ?? "";
   return text.startsWith("Inbox auto-forward (");
 }
+
+/** Whether a feed item is an automated background routing/auto-forward receipt eligible to coalesce into an inline
+ *  background fold group. Strictly excludes user-authored routed messages, owner answer relays (`relay === "answer"`),
+ *  and non-routed cards (plans, tasks, decisions, notices, errors). */
+export function isAutomatedBackgroundFeed(item: FeedItem): boolean {
+  return sentByPersona(item) && item.body?.relay !== "answer";
+}
+
+const isAutomatedFeedDisplay = (d: DisplayLine): d is Extract<DisplayLine, { kind: "feed" }> =>
+  d.kind === "feed" && isAutomatedBackgroundFeed(d.item);
+
+const isAutoRolloverDisplay = (d: DisplayLine): d is AutoSectionDisplayLine =>
+  d.kind === "auto_section" && d.sectionKind === "auto";
 
 /** A promoted source already describes that fallback. Keep receipts without a matching task and Inbox event. */
 function withoutDuplicateInboxForwards(lines: readonly DisplayLine[]): readonly DisplayLine[] {
@@ -374,30 +439,89 @@ function withoutDuplicateInboxForwards(lines: readonly DisplayLine[]): readonly 
     || !represented.has(JSON.stringify([row.item.ref, field(row.item, "inbox_item")]))) : lines;
 }
 
-/** Coalesces consecutive background fold rounds (bridging empty day dividers), plan/task cards, and inbox auto-forward notices. */
-export function groupAssistantLines(input: readonly DisplayLine[]): GroupedDisplayLine[] {
+/** Coalesces consecutive background fold rounds, server KindFold(scope="background") placeholders, completed internal
+ *  card reviews, automated feed notices, and auto-section dividers (bridging empty day dividers) into one unified
+ *  heterogeneous fold row, plus plan/task cards and standalone inbox auto-forward notices. */
+export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAssistantOptions = {}): GroupedDisplayLine[] {
   const lines = withoutDuplicateInboxForwards(input);
   const out: GroupedDisplayLine[] = [];
+  // Same call text as the original supervision-only guard: widened here with the explicit host eligibility so the
+  // background fold's existing conditional item keeps its source condition (Core UI governance compares it).
+  const isBackgroundFoldDisplay = (d: DisplayLine): boolean =>
+    isBackgroundFoldRound(d)
+    || isServerBackgroundFold(d)
+    || isInternalReviewDisplay(d, opts)
+    || (opts.coalesceBackground === true && (isAutomatedFeedDisplay(d) || isAutoRolloverDisplay(d)));
+  const skipDays = (from: number) => {
+    let k = from, lastDay: DisplayLine | undefined;
+    while (k < lines.length && lines[k]!.kind === "day") lastDay = lines[k++]!;
+    return { k, lastDay, next: lines[k] };
+  };
   let i = 0;
   while (i < lines.length) {
     const cur = lines[i]!;
     if (isBackgroundFoldDisplay(cur)) {
-      const grouped: BackgroundFoldLine[] = [cur.line];
       let j = i + 1;
       let bridgedDay: DisplayLine | undefined;
+      const entries: BackgroundFoldEntry[] = [];
+      const groupLines: FoldGroupLine[] = [];
+      let bgCount = 0;
+      let serverFoldCount = 0;
+      let reviewCount = 0;
+      let feedCount = 0;
+      let sectionCount = 0;
+      let allInboxForward = true;
+      const addEntry = (d: DisplayLine) => {
+        if (isBackgroundFoldRound(d)) {
+          entries.push({ kind: "chat", id: d.id, line: d.line });
+          groupLines.push(d.line);
+          bgCount++;
+          allInboxForward = false;
+        } else if (isServerBackgroundFold(d)) {
+          entries.push({ kind: "server_fold", id: d.id, line: d.line });
+          groupLines.push(d.line);
+          serverFoldCount++;
+          allInboxForward = false;
+        } else if (isInternalReviewDisplay(d, opts)) {
+          entries.push({ kind: "chat", id: d.id, line: d.line });
+          groupLines.push(d.line);
+          reviewCount++;
+          allInboxForward = false;
+        } else if (isAutomatedFeedDisplay(d)) {
+          entries.push(d);
+          feedCount++;
+          if (!isInboxAutoForward(d.item)) allInboxForward = false;
+        } else if (isAutoRolloverDisplay(d)) {
+          entries.push(d);
+          sectionCount++;
+          allInboxForward = false;
+        }
+      };
+      addEntry(cur);
       while (j < lines.length) {
-        let k = j, lastDay: DisplayLine | undefined;
-        while (k < lines.length && lines[k]!.kind === "day") lastDay = lines[k++]!;
-        const next = lines[k];
+        const { k, lastDay, next } = skipDays(j);
         if (!next || !isBackgroundFoldDisplay(next)) break;
-        grouped.push(next.line);
+        if (next.kind === "chat" && opts.failedAnchorIds?.has(next.line.id)) break;
+        addEntry(next);
         if (lastDay) bridgedDay = lastDay;
         j = k + 1;
       }
-      out.push({ kind: "background_group", id: cur.line.id, lines: grouped });
-      if (bridgedDay && j < lines.length && lines[j]!.kind !== "day") out.push(bridgedDay);
-      i = j;
-      continue;
+      const pureSameDayInboxForward = allInboxForward && !bridgedDay && bgCount === 0 && serverFoldCount === 0 && reviewCount === 0 && sectionCount === 0;
+      const singletonReview = !(bgCount > 0 || serverFoldCount > 0 || reviewCount >= 2
+        || (reviewCount > 0 && (feedCount > 0 || sectionCount > 0))
+        || (feedCount >= 2 && !pureSameDayInboxForward));
+      if (!singletonReview) {
+        const needsEntries = feedCount > 0 || sectionCount > 0 || serverFoldCount > 0 || (reviewCount > 0 && bgCount > 0);
+        out.push({
+          kind: "background_group",
+          id: groupLines[0]?.id ?? entries[0]!.id,
+          lines: groupLines,
+          ...(needsEntries ? { entries } : {}),
+        });
+        if (bridgedDay && j < lines.length && lines[j]!.kind !== "day") out.push(bridgedDay);
+        i = j;
+        continue;
+      }
     }
     if (cur.kind === "feed" && isHandoffFeedKind(cur.item)) {
       let j = i + 1;

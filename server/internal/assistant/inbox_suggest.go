@@ -12,9 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/outboundcomposeadapt"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
@@ -22,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/outboundcompose"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -152,6 +155,15 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 	policyAuthorization := in.Kind == SuggestReply || in.Kind == SuggestAgent
 	if policyAuthorization {
 		policy = compileReplyPolicy(replyPolicy)
+	}
+	owner := s.hello(ctx).Owner
+	composeMode := outboundComposeMode(s, ctx)
+	var draftSeq int64
+	var draftSeqKnown bool
+	if in.Kind == SuggestReply {
+		var seqErr error
+		draftSeq, seqErr = s.approvalDurable().CurrentGlobalSeq(ctx)
+		draftSeqKnown = seqErr == nil
 	}
 	b.mu.Lock()
 	var it *InboxItem
@@ -284,6 +296,68 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		if !inboxTaskLinkEligible(it) {
 			b.mu.Unlock()
 			return "", nil, nil, false, false, nil, errSuggestion{"this inbox item is not eligible for task links"}
+		}
+	}
+	var inboxComposed outboundcomposeadapt.FrozenPublishResult
+	inboxComposeApplied := false
+	if composeMode == outboundcompose.ModeEnforce && in.Kind == SuggestReply && !in.Handback && len(in.Changes) == 0 && it.open() {
+		legacySeq := 0
+		if legacySuggestion(it) != nil {
+			legacySeq = 1
+		}
+		composeSnap := s.snapshotInboxShadowLocked(it, owner, from, max(it.SuggestSeq, legacySeq)+1, in.Text, "").WithMentions(in.Mentions)
+		if composeSnap.Valid() {
+			itemID, waitingFrom := it.ID, from
+			preSuggestSeq, preLast, preContext := it.SuggestSeq, it.Last, it.Context
+			b.mu.Unlock()
+			if res, ran := s.enforceComposeInboxReply(ctx, composeSnap); ran {
+				inboxComposed = res
+				if res.Composed() && strings.TrimSpace(res.FinalText()) != "" && res.FinalText() != in.Text {
+					if norm, ok := outboundvoice.ApplyComposedInboxMentions(res.FinalText(), in.Mentions); ok {
+						in.Text, inboxComposeApplied = res.FinalText(), true
+						if len(in.Mentions) > 0 {
+							in.Mentions = norm
+						}
+					}
+				}
+			}
+			freshCfg, freshErr := s.inboxConfigFresh(ctx)
+			b.mu.Lock()
+			if freshErr != nil {
+				b.mu.Unlock()
+				return "", nil, nil, false, false, nil, errReplyPolicyDenied
+			}
+			associated, associatedFrom, _, associationErr := lookup()
+			sameFrom := waitingFrom == nil && associatedFrom == nil || waitingFrom != nil && associatedFrom != nil && *waitingFrom == *associatedFrom
+			if associationErr != nil || associated == nil || associated != it || associated.ID != itemID || b.items[itemID] != associated || !sameFrom {
+				b.mu.Unlock()
+				return "", nil, nil, false, false, nil, cmp.Or(associationErr, errNotProcessing)
+			}
+			it, from = associated, associatedFrom
+			if from == nil && (it.Agent == nil || in.ProcessingTurn != it.Agent.ProcessingTurn) || stalePendingNew() ||
+				it.SuggestSeq != preSuggestSeq || it.Last != preLast || it.Context != preContext {
+				b.mu.Unlock()
+				return "", nil, nil, false, false, nil, errStaleInboxTurn
+			}
+			if !it.open() {
+				b.mu.Unlock()
+				return "", nil, nil, false, false, nil, errSuggestFiled
+			}
+			if in.TaskLink != nil && !inboxTaskLinkEligible(it) {
+				b.mu.Unlock()
+				return "", nil, nil, false, false, nil, errSuggestion{"this inbox item is not eligible for task links"}
+			}
+			if err := inboxautoagent.CheckAgentTierAdmission(it.ResponseTier, in.Kind, in.Text, in.Session, in.Cwd,
+				in.Handback, from != nil, it.ReplyInstruction != nil || chainReplyInstruction(it.Chain) != nil); err != nil {
+				b.mu.Unlock()
+				return "", nil, nil, false, false, nil, errSuggestion{err.Error()}
+			}
+			if inboxVisibilityWithMembersExcludedLocked(b, it, freshCfg.Visibility) {
+				b.mu.Unlock()
+				return "", nil, nil, false, false, nil, errCannotReply
+			}
+			cfg, replyPolicy, visibility = freshCfg, freshCfg.ReplyPolicy, freshCfg.Visibility
+			policy = compileReplyPolicy(replyPolicy)
 		}
 	}
 	instructionID := ""
@@ -575,6 +649,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 			b.setHandling(it, back, "", now)
 		}
 	}
+	var shadowSnap outboundcomposeadapt.InboxShadowSnapshot
 	if in.Kind != "" && it.open() {
 		if from != nil {
 			for i := range it.Handoffs {
@@ -587,9 +662,21 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 			it.SuggestSeq = max(it.SuggestSeq, 1)
 		}
 		resolvedLinks := inboxcontext.ResolveSuggestionLinks(in.Links, in.Artifacts, in.Text, in.Note)
+		if in.Kind == SuggestReply && !in.Handback {
+			ownerInstr := inboxItemOwnerInstruction(it, from)
+			if dg, hText, hNote, hLinks, cov, reason, n := cardpolicy.EvaluateInboxReplyGrounding(b.userLang(), it.Connector, it.Title, it.Preview, it.Context, in.Text, ownerInstr, nil); dg {
+				s.logf("inbox: grounding_downgrade item=%s coverage=%s reason=%s ungrounded=%d", it.ID, cov, reason, n)
+				in.Handback, in.Text, in.Note, in.Mentions, resolvedLinks = true, hText, hNote, nil, hLinks
+			}
+		}
+		gDraftSeq, gDraftSeqKnown := draftSeq, draftSeqKnown
+		if in.Kind == SuggestReply && from == nil && it.Agent != nil && it.Agent.turnDraftSeqKnown &&
+			(it.Agent.turnDraftSeqFor == "" || it.Agent.turnDraftSeqFor == it.Agent.ProcessingTurn) {
+			gDraftSeq, gDraftSeqKnown = it.Agent.turnDraftSeq, true
+		}
 		g := &InboxSuggestion{Version: it.SuggestSeq + 1, Kind: in.Kind, Text: in.Text, Note: clip(strings.TrimSpace(in.Note), 600),
 			Handback: in.Handback, Due: in.Due, Mentions: slices.Clone(in.Mentions), Changes: in.Changes, Links: resolvedLinks, At: now, Cwd: strings.TrimSpace(in.Cwd), Conversation: from,
-			ReplyPolicy: cloneReplyPolicySnapshot(policySnap), ReplyInstruction: instructionID}
+			ReplyPolicy: cloneReplyPolicySnapshot(policySnap), ReplyInstruction: instructionID, DraftSeq: gDraftSeq, DraftSeqKnown: gDraftSeqKnown}
 		if policySnap != nil {
 			it.ReplyPolicy = cloneReplyPolicySnapshot(policySnap)
 		}
@@ -604,6 +691,11 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		if in.Kind == SuggestReply && !in.Handback {
 			g.MailTarget = mailTarget(*it)
 			g.LintReport, g.TelemetryLintReport = outboundvoice.LintInboxReplyReports(outboundVoiceGateMode(s, ctx), g.Text, it.Context, "")
+			if composeMode == outboundcompose.ModeEnforce && inboxComposed.PendingActionID() != "" {
+				missingDec, dialectRes := inboxComposed.EffectiveAnnotations(inboxComposeApplied)
+				g.LintReport, g.Note = outboundvoice.AttachComposeInboxAnnotations(b.userLang(), g.LintReport, g.Note, inboxComposeApplied, g.Text, inboxComposed.BaselineText(), missingDec, dialectRes)
+				g.ComposeAnnotated = inboxComposeApplied || missingDec || dialectRes
+			}
 		}
 		if in.Kind == SuggestAgent {
 			if agentTarget.SessionID() != "" {
@@ -639,6 +731,9 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		}
 		it.SuggestSeq++
 		it.Suggestion = g
+		if in.Kind == SuggestReply && !in.Handback && composeMode == outboundcompose.ModeShadow {
+			shadowSnap = s.snapshotInboxShadowLocked(it, owner, from, g.Version, g.Text, "")
+		}
 		autoStartNow = g.AutoStartAt != nil && !g.AutoStartAt.After(now)
 		autoStartFuture = g.AutoStartAt != nil && g.AutoStartAt.After(now)
 		if from == nil && it.Agent != nil && it.Agent.AutoAgentNotify != nil && it.Agent.AutoAgentNotify.AgentStopped {
@@ -711,6 +806,9 @@ suggestionKept:
 	// something else moved meanwhile stays (that move's save writes the row) and goes on as kept.
 	if s.saveWrites(ctx, []*inboxWrite{w}, "its suggestion"); w.undone {
 		return id, nil, from, titleIgnored, cwdFallback, linkRes, errInboxNotPersisted
+	}
+	if shadowSnap.Valid() {
+		s.shadowComposeInboxReply(ctx, shadowSnap)
 	}
 	if sent, err := s.autoSendSuggestion(ctx, id, version); sent || err != nil {
 		return id, nil, from, titleIgnored, cwdFallback, linkRes, err
@@ -841,4 +939,20 @@ func guardInboxAgentCwd(ctx context.Context, s *Service, sessionID, machine, raw
 
 func activeReplyMentions(text string, mentions []InboxMention) []InboxMention {
 	return outboundtext.ActiveReplyMentions(text, mentions)
+}
+
+func inboxItemOwnerInstruction(it *InboxItem, from *SessionRef) string {
+	instr, fm, fs := "", "", ""
+	if it.ReplyInstruction != nil {
+		instr = it.ReplyInstruction.Detail
+	}
+	if from != nil {
+		fm, fs = from.MachineID, from.SessionID
+	}
+	return inboxreconcile.OwnerReplyInstruction(it.Chain, instr, fm, fs, func(e InboxChainEntry) (string, string, string, string, string, string) {
+		if e.Link != nil {
+			return e.Kind, e.Via, e.Detail, e.Link.Type, e.Link.MachineID, e.Link.SessionID
+		}
+		return e.Kind, e.Via, e.Detail, "", "", ""
+	})
 }

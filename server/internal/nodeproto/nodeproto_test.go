@@ -117,6 +117,16 @@ func TestRepoAdaptersCapabilityRequiresLocalRegistration(t *testing.T) {
 }
 
 // node_instance_v1 is announced: every node built from this code reports its instance in node.info.
+// A node answers its manager's telemetry.spans (proto.MethodTelemetrySpans): the manager asks only a node that says so.
+func TestTelemetryRelayIsAnnounced(t *testing.T) {
+	if !slices.Contains(Announced, TelemetryRelay) {
+		t.Fatal("telemetry_relay is not announced")
+	}
+	if slices.Contains(Required, TelemetryRelay) {
+		t.Fatal("telemetry_relay is required: managers must keep driving nodes from before it")
+	}
+}
+
 func TestNodeInstanceIsAnnounced(t *testing.T) {
 	if !slices.Contains(Announced, NodeInstance) {
 		t.Fatalf("Announced lacks %q", NodeInstance)
@@ -171,5 +181,17 @@ func TestPaneHomeSpaceIsAnnounced(t *testing.T) {
 	}
 	if MethodPanesHome != "panes.home" || PaneHomeSpace != "pane_home_space" {
 		t.Fatalf("names changed: %q %q", MethodPanesHome, PaneHomeSpace)
+	}
+}
+
+func TestComputerInspectCapabilityAnnouncedAndOptional(t *testing.T) {
+	if ComputerInspect != "computer_inspect_v1" {
+		t.Fatalf("ComputerInspect = %q, want computer_inspect_v1", ComputerInspect)
+	}
+	if !slices.Contains(Announced, ComputerInspect) {
+		t.Fatalf("Announced lacks %q", ComputerInspect)
+	}
+	if slices.Contains(Required, ComputerInspect) {
+		t.Fatalf("%q is required: managers must keep driving older nodes without it", ComputerInspect)
 	}
 }

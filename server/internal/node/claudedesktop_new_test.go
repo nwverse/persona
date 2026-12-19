@@ -222,7 +222,7 @@ func TestNewAgentWithTheDesktopLauncherStartsTheSessionInTheApp(t *testing.T) {
 	defer func() {
 		waitFor(t, "the first message in the session's inbox", firstMessageReceived)
 		waitFor(t, "the desktop session's first send to finish", func() bool {
-			unlock, ok := n.typing.tryLock(s.SessionID)
+			unlock, ok := n.execution().Writes().TryTake(s.SessionID)
 			if ok {
 				unlock()
 			}
@@ -611,12 +611,12 @@ func TestClaudeDesktopNewPlanLiveCapability(t *testing.T) {
 			n.dir = t.TempDir()
 			writeClaudeProc(t, home, os.Getpid(), map[string]any{"sessionId": sidA, "cwd": home,
 				"kind": "interactive", "entrypoint": tc.entrypoint, "status": "idle"})
-			n.ccPlugins.polled(sidA, os.Getpid(), "0.3.0", "", ccPluginCaps{permissions: tc.capable}, tc.authorized, false, ccPluginEffort{})
+			n.ccPlugins.polled(sidA, os.Getpid(), "0.3.0", "", ccPluginCaps{Permissions: tc.capable}, tc.authorized, false, ccPluginEffort{})
 			if tc.stale {
-				n.ccPlugins.mu.Lock()
-				n.ccPlugins.sessions[sidA].poll = nil
-				n.ccPlugins.sessions[sidA].seen = time.Now().Add(-2 * ccPluginStale)
-				n.ccPlugins.mu.Unlock()
+				n.ccPlugins.Mu.Lock()
+				n.ccPlugins.Sessions[sidA].Poll = nil
+				n.ccPlugins.Sessions[sidA].Seen = time.Now().Add(-2 * ccPluginStale)
+				n.ccPlugins.Mu.Unlock()
 			}
 			if got := n.desktopPlanReady(""); got != tc.want {
 				t.Fatalf("new plan readiness=%v, want %v", got, tc.want)

@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -31,6 +33,9 @@ const (
 // Require a lead larger than small wall-clock corrections before inferring sleep.
 const sleepThreshold = 5 * time.Second
 
+// HelloHandler runs before the peer is published.
+type HelloHandler func(json.RawMessage) error
+
 // Client reconnects and handshakes with capped backoff until cancellation or token revocation.
 type Client struct {
 	Hub        string       // the hub's base URL, http(s)://host:port
@@ -40,9 +45,10 @@ type Client struct {
 	// HelloParams is evaluated per handshake. OnHello runs before the peer is published.
 	HelloMethod string
 	HelloParams func() any
-	OnHello     func(result json.RawMessage) error
-	// OnConnecting supplies a connection-specific event handler before the handshake starts.
-	OnConnecting func() rpc.EventHandler
+	OnHello     HelloHandler
+	// OnConnecting binds both handlers to this transport before any event or
+	// handshake response arrives. When set, the pair replaces OnEvent and OnHello.
+	OnConnecting func() (rpc.EventHandler, HelloHandler)
 
 	// OnRequest answers the hub's calls, OnEvent takes its one-way events (nil: calls fail, events are dropped).
 	OnRequest rpc.Handler
@@ -265,6 +271,7 @@ func (c *Client) session(ctx context.Context) (helloed bool, err error) {
 	conn := newConn(sctx, ws, int64(limit))
 	p := rpc.New("s", conn)
 	p.ReadLimit, p.WriteLimit = limit, limit
+	p.AcceptTrace = true // the hub's is the one trace a program here continues (rpc.CallerTrace)
 	p.OnWriteRejected = func(kind, op string, size, max int) {
 		c.logf("bus: rejected outgoing %s %s: %d bytes (limit %d)", kind, op, size, max)
 	}
@@ -274,19 +281,25 @@ func (c *Client) session(ctx context.Context) (helloed bool, err error) {
 		enableManagerReplies(p)
 		// The manager is the sole initiator of an upgrade, after reading the hub's hello.
 		p.AcceptLanes = func() bool { return false }
-		answer := p.OnRequest
-		p.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-			if method == MethodPing {
+	}
+	answer := p.OnRequest
+	p.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		switch method {
+		case MethodPing:
+			if c.ManagerLanes {
 				return struct{}{}, nil
 			}
-			if answer == nil {
-				return nil, fmt.Errorf("no handler for %s", method)
-			}
-			return answer(ctx, method, params)
+		case assistantwire.MethodDebugGoroutineDump:
+			return captureGoroutineDump(), nil
 		}
+		if answer == nil {
+			return nil, fmt.Errorf("no handler for %s", method)
+		}
+		return answer(ctx, method, params)
 	}
+	onHello := c.OnHello
 	if c.OnConnecting != nil {
-		p.OnEvent = c.OnConnecting()
+		p.OnEvent, onHello = c.OnConnecting()
 	}
 	served := make(chan error, 1)
 	go func() { served <- p.Serve(sctx, conn) }()
@@ -314,8 +327,8 @@ func (c *Client) session(ctx context.Context) (helloed bool, err error) {
 	if c.ManagerLanes {
 		c.upgradeManagerLanes(sctx, p, res)
 	}
-	if c.OnHello != nil {
-		if err := c.OnHello(res); err != nil {
+	if onHello != nil {
+		if err := onHello(res); err != nil {
 			return false, err
 		}
 	}
@@ -464,4 +477,19 @@ func CredentialRevoked(ctx context.Context, call func(context.Context, string, a
 	var status CredentialStatus
 	err := call(ctx, MethodCredentialRevoked, DeviceCredential{ID: id}, &status)
 	return status.Revoked, err
+}
+
+// maxGoroutineDumpBytes bounds assistant.debug.goroutine_dump replies so control-lane dumps
+// stay within bus message limits and avoid unbounded allocations during goroutine leaks.
+const maxGoroutineDumpBytes = 128 << 10
+
+func captureGoroutineDump() assistantwire.GoroutineDumpResult {
+	buf := make([]byte, maxGoroutineDumpBytes)
+	n := runtime.Stack(buf, true)
+	return assistantwire.GoroutineDumpResult{
+		Stack:      string(buf[:n]),
+		Goroutines: runtime.NumGoroutine(),
+		Truncated:  n == len(buf),
+		CapturedAt: time.Now().UTC(),
+	}
 }

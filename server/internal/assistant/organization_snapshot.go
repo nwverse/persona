@@ -19,16 +19,8 @@ const organizationSnapshotRoute = assistantwire.OrganizationSnapshotPath
 
 type orgAvailability = organization.Availability
 type orgField[T any] = organization.Field[T]
-type orgLink = organization.Link
-type orgReviewSummary = organization.ReviewSummary
-type orgConcurrency = organization.Concurrency
 type orgNode = organization.Node
 type orgOpenTodo = organization.OpenTodo
-type orgMachine = organization.Machine
-type orgModelObservation = organization.ModelObservation
-type orgModelDay = organization.ModelDay
-type orgP0Item = organization.P0Item
-type orgP0Snapshot = organization.P0Snapshot
 type orgSnapshot = organization.Snapshot
 
 const (
@@ -44,14 +36,6 @@ var (
 	orgTime     = organization.Time
 	orgString   = organization.String
 )
-
-func orgValue[T any](v T, source string, at *time.Time) orgField[T] {
-	return organization.FieldValue(v, source, at)
-}
-
-func orgNoValue[T any](status, reason, source string) orgField[T] {
-	return organization.NoFieldValue[T](status, reason, source)
-}
 
 // Compatibility wrappers for the package-private helpers used by snapshot tests.
 func orgMainNodeID(cfg Settings) string {
@@ -402,28 +386,6 @@ func (h *orgHost) Admission() (assistantwire.AdmissionSettings, map[string]int, 
 	}
 	return cfg, machines, directions, loaded
 }
-func (h *orgHost) FleetOn() bool { return h.s.fleetOn() }
-func (h *orgHost) ShownUntil(machine string) time.Time {
-	if h.s.devs == nil {
-		return time.Time{}
-	}
-	shown, _ := h.s.devs.Shown(machine)
-	return shown.Until
-}
-func (h *orgHost) PreviousConnection(machine string) time.Time { return h.s.fleetPreviousConn(machine) }
-func (h *orgHost) ConnectedAt(machine string) time.Time {
-	if h.s.devs == nil {
-		return time.Time{}
-	}
-	return h.s.devs.ConnectedAt(machine)
-}
-func (h *orgHost) MetricSample(machine string) *proto.MetricSample {
-	if h.s.devs == nil {
-		return nil
-	}
-	_, sample, _ := h.s.devs.MachineResources(machine)
-	return sample
-}
 func (h *orgHost) MachineFreshness(machine string, device assistantwire.Device, now time.Time) (fleet bool, shownUntil, previousConnection, connectedAt time.Time, sample *proto.MetricSample, silent bool) {
 	if h.s.devs == nil {
 		return false, time.Time{}, time.Time{}, time.Time{}, nil, false
@@ -444,7 +406,7 @@ func (h *orgHost) DirectionCap(direction, project string, cfg AdmissionSettings)
 }
 func (h *orgHost) WorkingSessions(machine string) (int, bool) { return h.s.workingSessions(machine) }
 func (h *orgHost) MachineLimit(machine string, cfg AdmissionSettings) int {
-	return h.s.limitsFor(h.ctx, machine, "", "", cfg).maxProcs
+	return h.s.limitsFor(h.ctx, machine, "", "", cfg).MaxProcs()
 }
 func (h *orgHost) RemoteSessionListComplete() bool { return h.s.devs == nil }
 func (h *orgHost) BriefCriteria(id string) ([]string, bool) {

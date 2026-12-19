@@ -194,9 +194,9 @@ func TestInvestigationGuardSupervisorHTTP(t *testing.T) {
 			}
 		})
 	}
-	if _, err := reviewErr(s, todo.ID, waitingPark()); err == nil || !isInvestigationGuardError(err) || !strings.Contains(err.Error(), "Main chat") {
-		t.Errorf("task_review did not return a named guard error: %v", err)
-	}
+	// #33522 reverses this: an explicit supervisor park passes the unconfirmed-report gate without
+	// writing state, so the owner Pass flow below still runs; the tool watch path is tested separately.
+	mustDo(t, s.investigationTransitionError(t.Context(), todoNow(s, todo.ID), todoNow(s, todo.ID).Supervision, &ParkEvidence{SupervisorInitiated: true}))
 	completeTestFinding(t, s, todo.ID, findings.Version, investigateLogs, "Verified request log exists.")
 	res := answerAsk(s, todo.ID, map[string]string{})
 	if res.Code != http.StatusOK || todoNow(s, todo.ID).DoneAt == nil {
@@ -225,14 +225,14 @@ func TestInvestigationFindingsParkAndAcceptRequireEveryDisposition(t *testing.T)
 	if again := reportFindings(t, s, todo, []investigationFinding{investigateRollout}); again.Version != r.Version || len(again.Items) != 2 {
 		t.Fatalf("replayed subset changed the list: %+v", again)
 	}
-	mustBlock(park, "Review the current investigation")
+	mustDo(t, s.investigationTransitionError(ctx, todoNow(s, todo.ID), todoNow(s, todo.ID).Supervision, &ParkEvidence{SupervisorInitiated: true}))
 	if _, err := confirmTestFindings(s, todo.ID, r.Version+1); err == nil || !strings.Contains(err.Error(), "current version") {
 		t.Fatalf("stale review result: %v", err)
 	}
 	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "rollout", WaitTarget: "design team"}); err != nil {
 		t.Fatal(err)
 	}
-	mustBlock(park, "logs (Missing detailed log)")
+	mustDo(t, s.investigationTransitionError(ctx, todoNow(s, todo.ID), todoNow(s, todo.ID).Supervision, &ParkEvidence{SupervisorInitiated: true}))
 	follow, err := s.newTodo(ctx, "Investigate logs", "", "conv1", "", false)
 	if err != nil {
 		t.Fatal(err)
@@ -253,8 +253,8 @@ func TestInvestigationFindingsParkAndAcceptRequireEveryDisposition(t *testing.T)
 	if got := todoNow(s, todo.ID); got.Supervision.state(got) != reviewParked || got.DoneAt != nil {
 		t.Fatalf("valid park did not stick: %+v", got.Supervision)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "rollout", Done: "Done."}); err == nil {
-		t.Fatal("free-form text was accepted as completion evidence")
+	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "rollout", Done: "   "}); err == nil {
+		t.Fatal("blank done_evidence was accepted as completion evidence")
 	}
 	completeTestFinding(t, s, todo.ID, r.Version, investigateRollout, "Observed the new rollout result.")
 	accept["checks"] = completeReviewChecks(todoNow(s, todo.ID))
@@ -1094,7 +1094,7 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 						t.Fatalf("HTTP owner Pass after %s recovery = %d %s, want 200", mode, rec.Code, rec.Body.String())
 					}
 				} else {
-					if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": reviewAccepted, "note": "Follow-up verified."}); err != nil {
+					if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": reviewAccepted, "note": "Follow-up verified.", "checks": completeReviewChecks(todoNow(s, todo.ID))}); err != nil {
 						t.Fatalf("supervisor accept after %s recovery failed: %v", mode, err)
 					}
 				}
@@ -1125,11 +1125,11 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 		}
 		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{
 			ID: investigateLogs.ID, Done: "Open follow-up " + openFollow.ID + " in user_check.",
-		}); err == nil {
-			t.Fatal("open follow-up satisfied done_evidence before closing")
+		}); err != nil {
+			t.Fatalf("done_evidence is an independent auto-bound supervisor proof (#33522), not a follow-up close claim: %v", err)
 		}
 
-		// 2. Cancelled follow-up cannot satisfy follow_up_todo_id or done_evidence.
+		// 2. A cancelled follow-up cannot satisfy follow_up_todo_id; done_evidence stays an independent proof (#33522).
 		cancelledFollow, err := s.newTodo(ctx, "Cancelled follow-up", "", "conv1", "", false)
 		if err != nil {
 			t.Fatal(err)
@@ -1143,8 +1143,8 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, FollowUp: cancelledFollow.ID}); err == nil {
 			t.Fatal("cancelled follow-up satisfied follow_up_todo_id")
 		}
-		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, Done: "Cancelled " + cancelledFollow.ID}); err == nil {
-			t.Fatal("cancelled follow-up satisfied done_evidence")
+		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, Done: "Cancelled " + cancelledFollow.ID}); err != nil {
+			t.Fatalf("done_evidence is independent supervisor proof; the cancelled-follow-up guard stays on follow_up_todo_id: %v", err)
 		}
 
 		// 3. Closed follow-up with only an agent-reported met check (no supervisor check) cannot satisfy either disposition.
@@ -1169,8 +1169,8 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, FollowUp: agentOnlyFollow.ID}); err == nil {
 			t.Fatal("closed follow-up without supervisor check satisfied follow_up_todo_id")
 		}
-		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, Done: "Closed " + agentOnlyFollow.ID}); err == nil {
-			t.Fatal("closed follow-up without supervisor check satisfied done_evidence")
+		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, Done: "Closed " + agentOnlyFollow.ID}); err != nil {
+			t.Fatalf("done_evidence is independent supervisor proof; the agent-only follow-up guard stays on follow_up_todo_id: %v", err)
 		}
 
 		// 4. Completed follow-up with a different criterion text (not verbatim f.Next) cannot satisfy either disposition.
@@ -1189,8 +1189,8 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, FollowUp: otherCriterionFollow.ID}); err == nil {
 			t.Fatal("completed follow-up with non-verbatim criterion satisfied follow_up_todo_id")
 		}
-		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, Done: "Completed " + otherCriterionFollow.ID}); err == nil {
-			t.Fatal("completed follow-up with non-verbatim criterion satisfied done_evidence")
+		if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: investigateLogs.ID, Done: "Completed " + otherCriterionFollow.ID}); err != nil {
+			t.Fatalf("done_evidence is independent supervisor proof; the non-verbatim-criterion guard stays on follow_up_todo_id: %v", err)
 		}
 	})
 
@@ -1912,7 +1912,7 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 		physical := newFleetDevs()
 		physical.add("server", "Computer")
 		physical.setSessions("server", physicalSessions)
-		s.devs = &logicalDevices{Devices: physical, s: s}
+		s.devs = logicalTestDevices(physical, s)
 		s.logicalChanged()
 		parent, child, reassigned := createParentChild(t, s, "dir1")
 		return s, st, physical, parent, child, reassigned
@@ -1985,7 +1985,7 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 				}
 			case "zero_turn":
 				must(t, st.PutSetting(ctx, "node_model.server.seg-gone", map[string]any{"awaiting_first_message": true}))
-				if !s.isZeroTurnPlaceholderConversation(ctx, "server", "dir1") {
+				if !s.logicalHistory().IsZeroTurnPlaceholderConversation(ctx, "server", "dir1") {
 					t.Fatal("precondition failed: expected zero-turn placeholder")
 				}
 			case "switching":
@@ -2004,5 +2004,80 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 			_, err := reviewFindingsAs(t, s, "conv1", parent.ID, findingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
 			assertNotHandedOut(t, err, "mode "+mode)
 		})
+	}
+}
+
+func TestPieceFindingAutoBindTargetsRequestRoot(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newQuietServiceOn(t, &memStore{})
+
+	root, err := s.newTodo(ctx, "Request root", "", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	piece, err := s.newTodo(ctx, "Audit piece", "", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.editTodo(ctx, piece.ID, db.TodoEdit{PartOf: &root.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.superviseTodo(ctx, piece.ID, "conv1", nil, 0, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	optIntoFindingReports(t, s, piece.ID)
+
+	followUp, err := s.newTodo(ctx, "Generic follow-up", "generic notes", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.superviseTodo(ctx, followUp.ID, "conv1", []string{"Fix issue"}, 0, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	next := "Inspect missing logs"
+	_, _, err = s.updateSupervision(ctx, piece.ID, func(v *Supervision) bool {
+		v.Investigation = &investigationFindings{
+			Version:    1,
+			Confirmed:  1,
+			ReportedAt: time.Now().UTC(),
+			Items: []recordedFinding{{
+				investigationFinding: investigationFinding{ID: "f_piece", Summary: "Log gap", Next: next},
+				ReportedAt:           time.Now().UTC(),
+			}},
+		}
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{
+		"todo_id": piece.ID,
+		"verdict": reviewFindings,
+		"findings_review": findingReview{
+			Version:      1,
+			Dispositions: []findingDisposition{{ID: "f_piece", FollowUp: followUp.ID}},
+		},
+	}); err != nil {
+		t.Fatalf("review findings failed: %v", err)
+	}
+
+	updatedFollowUp := todoNow(s, followUp.ID)
+	if updatedFollowUp.PartOf != root.ID {
+		t.Fatalf("follow-up PartOf = %q, want request root %q", updatedFollowUp.PartOf, root.ID)
+	}
+	if !strings.Contains(updatedFollowUp.Notes, next) {
+		t.Fatalf("follow-up Notes = %q, want exact next action %q written after PartOf bind", updatedFollowUp.Notes, next)
+	}
+
+	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{
+		"todo_id":           piece.ID,
+		"verdict":           reviewAccepted,
+		"note":              "Handled by follow-up",
+		"deferred_scope":    "Follow-up investigation",
+		"follow_up_todo_id": followUp.ID,
+	}); err != nil {
+		t.Fatalf("piece closeout after sibling root bind failed: %v", err)
 	}
 }

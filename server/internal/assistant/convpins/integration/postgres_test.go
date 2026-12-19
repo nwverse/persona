@@ -14,7 +14,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant"
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
@@ -243,8 +242,8 @@ func TestPostgresApprovalRevalidatesIdentity(t *testing.T) {
 			defer cancel()
 			done := make(chan proto.ToolResult, 1)
 			go func() {
-				// Trusted reversible edits apply immediately. An external-data turn requires the owner card.
-				done <- service.Tool(autonomy.WithExternalDataTurnContext(ctx), assistant.ToolCall{Name: "persona_settings", MachineID: "mac", SessionID: g.Main, Arguments: json.RawMessage(`{"action":"set","key":"assistant.leaders","value":["` + g.Other + `"]}`)})
+				// Supervisor setting changes (assistant.leaders) require the owner card even on an untainted guided turn.
+				done <- service.Tool(ctx, assistant.ToolCall{Name: "persona_settings", MachineID: "mac", SessionID: g.Main, Arguments: json.RawMessage(`{"action":"set","key":"assistant.leaders","value":["` + g.Other + `"]}`)})
 			}()
 			var card proto.Interaction
 			select {
@@ -266,8 +265,9 @@ func TestPostgresApprovalRevalidatesIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := service.Action(ctx, assistant.Action{Op: "answer", InteractionID: card.ID, Answer: answer}); err != nil {
-				t.Fatal(err)
+			res, err := service.Action(ctx, assistant.Action{Op: "answer", InteractionID: card.ID, Answer: answer})
+			if wantEnded := mutation != "approved"; (err != nil) != wantEnded || (wantEnded && res.OK) {
+				t.Fatalf("answer mutation=%q res=%+v err=%v", mutation, res, err)
 			}
 			select {
 			case result := <-done:

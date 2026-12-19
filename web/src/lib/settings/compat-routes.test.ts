@@ -66,6 +66,10 @@ describe("Settings v2 destinations", () => {
 
   it.each([
     ["/settings?tab=general#theme", { category: "appearance", anchor: "theme" }],
+    ["/settings/appearance#sidebar-keep-place", { category: "appearance", anchor: "sidebar-keep-place" }],
+    ["/settings#sidebar-keep-place", { category: "appearance", anchor: "sidebar-keep-place" }],
+    ["/settings/agents#highlights", { category: "agents", anchor: "highlights" }],
+    ["/settings#highlights", { category: "agents", anchor: "highlights" }],
     ["/settings#about-persona", { category: "general", anchor: "about-persona" }],
     ["/settings?tab=general#about-persona", { category: "general", anchor: "about-persona" }],
     ["/settings?tab=system&safe_ui=1#about-persona", { category: "general", anchor: "about-persona" }],
@@ -94,6 +98,7 @@ describe("Settings v2 destinations", () => {
     ["/settings?tab=persona#workspace-cleanup-retention", { category: "automation", anchor: "workspace-cleanup-retention" }],
     ["/settings?tab=persona#supervision-digest", { category: "automation", anchor: "supervision-digest" }],
     ["/settings?tab=notifications#system", { category: "notifications", anchor: "system" }],
+    ["/settings?tab=notifications#attention-decay", { category: "notifications", anchor: "attention-decay" }],
     ["/settings?tab=notifications#extension-alerts", { category: "notifications", anchor: "extension-alerts" }],
     ["/settings?tab=system#system", { category: "hub", anchor: "system" }],
     ["/settings?tab=messaging#messages-sources", { category: "notifications", anchor: "messages-sources" }],

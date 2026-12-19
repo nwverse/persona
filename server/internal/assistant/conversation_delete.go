@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -176,7 +177,7 @@ func (s *Service) conversationDeletedError(ctx context.Context) error {
 }
 
 func (s *Service) conversationAvailable(ctx context.Context, machine, id string) error {
-	if err := checkReservedWebBundleSessions(id); err != nil || id == "" {
+	if err := logicalhistory.CheckReservedWebBundleSessions(id); err != nil || id == "" {
 		return err
 	}
 	_, deleted, err := s.deletedConversation(ctx, machine, id)
@@ -252,7 +253,7 @@ func (s *Service) deletionRows(ctx context.Context, machine string, list []proto
 	list = list[:w]
 	if complete {
 		var missing []deletedConversation
-		d := s.physicalDevices()
+		d := s.logicalHistory().PhysicalDevices()
 		var canonical string
 		if d != nil && machine != "" {
 			canonical = d.Canonical(machine)
@@ -382,7 +383,7 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	}
 	s.invalidateSpaceCatalog()
 	s.clearConversationOriginDevice(id)
-	s.logicalChanged()
+	s.logicalHistory().LogicalChanged()
 	s.historyWake()
 	if err := errors.Join(s.searchIndex().Drop(ctx, machine, id), s.ownerWords().DropConversation(ctx, machine, id)); err != nil {
 		return err
@@ -469,7 +470,7 @@ func (s *Service) conversationDeleteRoutes() {
 			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 			return
 		}
-		count, err := st.CountConversationAssistantPages(r.Context(), s.canonicalMachine(machine), id)
+		count, err := st.CountConversationAssistantPages(r.Context(), s.canonical(machine), id)
 		if err != nil {
 			apierr.Call(w, err)
 			return
@@ -577,7 +578,7 @@ func conversationWrite(method string) bool {
 		return true
 	}
 	switch method {
-	case "assistant.send", "session.send", DeviceSessionSendOnce, "session.start", "session.resume", "session.fork", "session.rewind", assistantwire.DeviceAssistantAnswerAgain, DeviceAssistantCompact:
+	case "assistant.send", "session.send", DeviceSessionSendOnce, "session.start", "session.resume", "session.fork", "session.rewind", assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, DeviceAssistantCompact:
 		return true
 	}
 	return false
@@ -587,7 +588,10 @@ func conversationWrite(method string) bool {
 // the old transcript it would copy, and neither may bypass a tombstone.
 func (s *Service) conversationParamsAvailable(ctx context.Context, machine string, params any) error {
 	ids := assistantwire.ConversationParamIDs(params)
-	if err := checkReservedWebBundleSessions(ids[:]...); err != nil {
+	if ids == [3]string{} {
+		return nil
+	}
+	if err := logicalhistory.CheckReservedWebBundleSessions(ids[:]...); err != nil {
 		return err
 	}
 	var err error

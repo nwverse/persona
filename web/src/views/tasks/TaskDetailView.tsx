@@ -7,7 +7,7 @@
 // progressive disclosure for empty secondary sections.
 
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { TaskDetailSlot } from "../../core/TasksSlots";
+import { useTasksSlotSurface } from "../../core/tasks-slot-surface";
 import { formatDate, t } from "../../i18n";
 import { ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { answerTaken, blockedChoice, recordedRefusal } from "../../lib/answer-taken";
@@ -16,7 +16,8 @@ import { openFromPage } from "../../lib/handoff";
 import { lazyPage } from "../../lib/lazy-page";
 import { TaskDetailSections, type DetailTab } from "./TaskDetailSections";
 import { useUILab } from "../../lib/ui-lab-preferences";
-import { defaultManager } from "../../lib/manager-choice";
+import { announceRolePipelineChange, startRolePipeline, type RolePipelineStage } from "../../lib/role-pipeline";
+import { defaultManager, sameManager } from "../../lib/manager-choice";
 import { multiManager, useRoster } from "../../lib/managers";
 import {
   deleteExternalBinding,
@@ -34,11 +35,17 @@ import { ONE_PANE, useMedia } from "../../lib/viewport";
 import { onTodoReadsChanged } from "../../lib/todo-read-changes";
 import { useTodoLookup } from "../../lib/todo-owner-needs";
 import { askOptions, askTake, laterRound, openAsk, type AskResponse, type Todo, type TodoAgent, type TodoImage } from "../../lib/todos";
+import {
+  deliveryGateSettingsHref,
+  findPRAuthReadFailure,
+  githubAuthSettingsHref,
+} from "../../lib/delivery-verification";
 import { stateName } from "../../lib/state-labels";
 import type { AgentState } from "../../lib/types";
 import { HandoverDialog } from "../../features/tasks/lazy-task-dialog";
+import RolePipelineUpgradeDialog from "../assistant/RolePipelineUpgradeDialog";
 import { DecisionLaterNotice, useDecisionLater } from "../../features/tasks/DecisionLater";
-import { Button, cx, Dialog, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
+import { Button, cx, Dialog, IconButton, Loading, Menu, Pill, toast, useMenu } from "../../ui/atoms";
 import { sayStillRunning } from "../../lib/still-running";
 import { AttachmentTray } from "../../ui/AttachmentTray";
 import { DisclosureSection } from "../../ui/DisclosureSection";
@@ -109,6 +116,7 @@ import {
 } from "./TaskDetailHeaderContext";
 import { BlockerTarget, TaskBlockedBySection, TaskBlocksSection, TaskTitleLink } from "./TaskBlockers";
 import { TaskStartFailureCard } from "./TaskStartFailureCard";
+import { TaskPipelineUpgradeItem } from "./tasks-detail-toolbar-actions";
 import { TasksRailToggle, TasksSessionToggle } from "./TasksRailToggle";
 import { agentRefOf, paneAgentOf, paneDotState, primaryActiveAgent as primaryOf, splitLinkedAgents } from "./task-linked-agents";
 import { TaskPanes, TaskSessionPane } from "./TaskSessionPane";
@@ -139,6 +147,8 @@ import {
   TASKS_HANDOFF,
   TASKS_QUIET,
   TASKS_REFRESH,
+  TASKS_ROLE_PIPELINE,
+  type TasksDetailHeaderActionID,
 } from "./tasks-detail-toolbar-placements";
 
 const TaskImageViewer = lazyPage(() => import("../chat/ImageViewer").then((m) => m.ImageViewer));
@@ -338,28 +348,33 @@ function causeLabel(kind: string): string {
   }
 }
 
-function DecisionRichText({ text }: { text: string }) {
-  const segments = useMemo(() => tokenizeDecisionText(text), [text]);
+// A linked session is a typed source reference. Untrusted receipt text still goes through
+// the task's web-only URL tokenizer and can never manufacture an internal navigation target.
+function DecisionRichText({ text, session }: { text: string; session?: never } | { text?: never; session: TodoAgent }) {
+  const segments = useMemo(() => session
+    ? [{ kind: "link" as const, session, href: href({ name: "session", mid: session.machine_id, sid: session.session_id }) }]
+    : tokenizeDecisionText(text), [text, session]);
   return (
     <>
       {segments.map((seg, idx) => {
         if (seg.kind !== "link") return <span key={idx}>{seg.text}</span>;
-        // Keep the trailing character paired with the external icon so the icon never orphans on its own line.
-        const head = seg.label.slice(0, -1);
-        const tail = seg.label.slice(-1);
+        // Keep the trailing character paired with its icon.
+        const label = "session" in seg ? t("tasks-core.agent_open") : seg.label;
+        const head = label.slice(0, -1);
+        const tail = label.slice(-1);
         return (
           <a
             key={`${idx}-${seg.href}`}
             href={seg.href}
-            target="_blank"
+            target={session ? undefined : "_blank"}
             rel="noopener noreferrer"
-            title={seg.href}
+            title={session ? session.title : seg.href}
             className="tasks-core-decision-link"
           >
             {head}
             <span className="whitespace-nowrap">
               {tail}
-              <Icon name="external" size={11} stroke={2} className="tasks-core-decision-link-icon" />
+              <Icon name={session ? "chat" : "external"} size={11} stroke={2} className="tasks-core-decision-link-icon" />
             </span>
           </a>
         );
@@ -540,6 +555,7 @@ export function TaskDetailView({
   onToggleRail,
   panes,
 }: TaskDetailViewProps) {
+  const { TaskDetailSlot } = useTasksSlotSurface();
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const roster = useRoster();
   const agentLookup = useTodoLookup();
@@ -590,6 +606,15 @@ export function TaskDetailView({
   const notesSavedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [pipelineDialog, setPipelineDialog] = useState(false);
+  const [pipelineBusy, setPipelineBusy] = useState(false);
+  const [pipelineError, setPipelineError] = useState("");
+  const [pipelineStarted, setPipelineStarted] = useState(false);
+  useEffect(() => {
+    setPipelineDialog(false);
+    setPipelineError("");
+    setPipelineStarted(false);
+  }, [taskId]);
 
   editingTitleRef.current = editingTitle;
   editingNotesRef.current = editingNotes;
@@ -723,15 +748,64 @@ export function TaskDetailView({
     setError(null);
     setLoading(!existing);
 
+    const dedupe = reloadTick === 0;
+    const initialManager = requestedManager || effectiveManager || undefined;
+
     const load = async () => {
-      try {
-        const fetched = await readTaskDetail(taskId, {
-          manager: requestedManager || undefined,
+      let detailDone = false;
+      let resolvedManager = initialManager;
+      let earlyTimeline: TaskTimeline | undefined;
+
+      const fetchTimeline = (manager: string | undefined) => {
+        readTaskTimeline(taskId, {
+          manager,
           signal: ac.signal,
           owner,
-          dedupe: false,
-        });
+          dedupe,
+        })
+          .then((tl) => {
+            if (ac.signal.aborted || credentialOwner() !== owner) return;
+            if (detailDone && manager !== resolvedManager) return;
+            earlyTimeline = tl;
+            setTimeline(tl);
+            if (detailDone) setCachedTaskTimeline(resolvedManager, taskId, tl);
+          })
+          .catch(() => {
+            // Keep detail visible even if timeline fails transiently.
+          });
+      };
+
+      const fetchBindings = (manager: string | undefined) => {
+        if (!manager) return;
+        listExternalBindings(manager, { target_kind: "todo", target_id: taskId }, ac.signal)
+          .then((res) => {
+            if (ac.signal.aborted || credentialOwner() !== owner) return;
+            if (detailDone && manager !== resolvedManager) return;
+            setExternalBindings(Array.isArray(res?.bindings) ? res.bindings : []);
+          })
+          .catch(() => {
+            // Older hubs or managers without external-source-bindings degrade silently.
+            if (!ac.signal.aborted && credentialOwner() === owner && (!detailDone || manager === resolvedManager)) {
+              setExternalBindings([]);
+            }
+          });
+      };
+
+      // Launch detail and timeline in parallel so the main task view avoids a sequential RTT waterfall,
+      // while keeping optional external bindings gated on detail succeeding (avoids wasted calls on 404/offline).
+      const detailPromise = readTaskDetail(taskId, {
+        manager: requestedManager || undefined,
+        signal: ac.signal,
+        owner,
+        dedupe,
+      });
+      fetchTimeline(initialManager);
+
+      try {
+        const fetched = await detailPromise;
         if (ac.signal.aborted || credentialOwner() !== owner) return;
+        detailDone = true;
+        resolvedManager = fetched.task.manager || requestedManager || effectiveManager || undefined;
         setDetail(fetched);
         if (!editingTitleRef.current) setTitleDraft(fetched.task.title);
         if (!editingNotesRef.current) setNotesDraft(fetched.task.notes ?? "");
@@ -743,34 +817,11 @@ export function TaskDetailView({
           if (fetched.task.decision_review && !fetched.task.decision_review.dismissal_id) return null;
           return prev;
         });
-        setCachedTaskDetail(fetched.task.manager || effectiveManager, taskId, fetched);
+        const managerChanged = resolvedManager !== initialManager;
+        setCachedTaskDetail(resolvedManager, taskId, fetched, managerChanged ? undefined : earlyTimeline);
         setLoading(false);
-        readTaskTimeline(taskId, {
-          manager: fetched.task.manager || requestedManager || undefined,
-          signal: ac.signal,
-          owner,
-          dedupe: false,
-        })
-          .then((tl) => {
-            if (ac.signal.aborted || credentialOwner() !== owner) return;
-            setTimeline(tl);
-            setCachedTaskTimeline(fetched.task.manager || effectiveManager, taskId, tl);
-          })
-          .catch(() => {
-            // Keep detail visible even if timeline fails transiently.
-          });
-        const bindingManager = fetched.task.manager || requestedManager || effectiveManager;
-        if (bindingManager) {
-          listExternalBindings(bindingManager, { target_kind: "todo", target_id: taskId }, ac.signal)
-            .then((res) => {
-              if (ac.signal.aborted || credentialOwner() !== owner) return;
-              setExternalBindings(Array.isArray(res?.bindings) ? res.bindings : []);
-            })
-            .catch(() => {
-              // Older hubs or managers without external-source-bindings degrade silently.
-              if (!ac.signal.aborted && credentialOwner() === owner) setExternalBindings([]);
-            });
-        }
+        if (managerChanged) fetchTimeline(resolvedManager);
+        fetchBindings(resolvedManager);
       } catch (err) {
         if (ac.signal.aborted || credentialOwner() !== owner) return;
         setError(err);
@@ -792,6 +843,8 @@ export function TaskDetailView({
   const task = detail?.task;
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const targetManager = task?.manager || requestedManager || undefined;
+  const assistantDeliveryGate = useStore((s) =>
+    s.assistant && sameManager(s.assistant.manager, targetManager) ? s.assistant.delivery_gate : undefined);
   // Hand to an Agent (D4, #24893): the To-dos page's own dialog, on the to-do with the task's id (one ledger, one id)
   const [handingOver, setHandingOver] = useState(false);
   // its chunk once there is a button to press, off the first screen
@@ -1448,6 +1501,24 @@ export function TaskDetailView({
   };
   const taskTerminal = Boolean(task && isTerminalTaskPhase(task.phase));
   const canHandOffInHeader = Boolean(canWrite && task && !taskTerminal && !primaryActiveAgent);
+  const canStartPipeline = Boolean(rolesOn && canWrite && task && !taskTerminal && !task.done_at && !task.cancelled_at && !task.role_pipeline && !pipelineStarted);
+  const startPipeline = async (stages: RolePipelineStage[]) => {
+    if (!task) return;
+    setPipelineBusy(true);
+    setPipelineError("");
+    try {
+      await startRolePipeline(task.id, task.manager, stages, 2);
+      announceRolePipelineChange(task.id);
+      setPipelineStarted(true);
+      setPipelineDialog(false);
+      toast(t("role-pipeline.started"), "ok");
+      reload();
+    } catch (e) {
+      setPipelineError(errorText(e));
+    } finally {
+      setPipelineBusy(false);
+    }
+  };
 
   const tabActions = useMemo(() => {
     const items = new Map(tabbed ? tools : undefined);
@@ -1468,9 +1539,12 @@ export function TaskDetailView({
     return items;
   }, [tabbed, tools, taskTerminal, detail?.decisions, canWrite, task]);
 
+  // The shared registered core/tasks.role-pipeline action renders through the projected overflow or pinned loop.
+  const rolePipelineUpgrade = canStartPipeline ? new TaskPipelineUpgradeItem(() => { setPipelineError(""); setPipelineDialog(true); }) : undefined;
+  const actionable = (entryId: TasksDetailHeaderActionID) => entryId === TASKS_ROLE_PIPELINE ? rolePipelineUpgrade : tabActions.get(entryId);
   const moreMenuItems: MenuItem[] = [];
   for (const entryId of detailPlacement.moreHeader) {
-    const tabAction = tabActions.get(entryId);
+    const tabAction = actionable(entryId);
     if (tabAction) {
       moreMenuItems.push(tabAction);
     } else if (entryId === TASKS_DONE_CHECK && canWrite && task) {
@@ -1806,6 +1880,11 @@ export function TaskDetailView({
   const terminal = isTerminalTaskPhase(task.phase);
   const parsedPhase = parseCoreTaskPhase(task.phase);
   const tone = taskPhaseTone(task.phase);
+  const prAuthFailure = findPRAuthReadFailure(task, assistantDeliveryGate);
+  const settingsManager = isMultiAssistant ? targetManager : undefined;
+  const automationSettingsUrl = deliveryGateSettingsHref(settingsManager);
+  const githubAuthSettingsUrl = githubAuthSettingsHref(settingsManager);
+  const openSettings = (url: string) => navigate(url);
   const waitKey = taskWaitKey(task.wait);
   const waitReasonText = taskWaitWords(task.wait);
   const showStageBar = task.stage_kind !== "general" && todoStageIndex(task.stage) >= 0;
@@ -1937,7 +2016,7 @@ export function TaskDetailView({
         </Button>
       ) : null}
       {detailPlacement.pinnedHeader.map((entryId) => {
-        const tabAction = tabActions.get(entryId);
+        const tabAction = actionable(entryId);
         if (tabAction?.icon) {
           return (
             <span key={entryId} data-ui-placement={entryId} className="inline-flex">
@@ -2160,12 +2239,6 @@ export function TaskDetailView({
               </div>
             )}
 
-            {rolesOn && task.role_pipeline && (
-              <Suspense fallback={null}>
-                <RolePipelineRail todoId={task.id} manager={task.manager} />
-              </Suspense>
-            )}
-
             {/* Structured Hero: Title, concise single-line meta & prominent wait banner */}
             <section className="task-detail-hero">
               <div className="flex flex-col gap-1">
@@ -2321,6 +2394,53 @@ export function TaskDetailView({
               />
             )}
 
+            {prAuthFailure && (
+              <section
+                role="status"
+                className="task-detail-delivery-auth-notice"
+                data-testid="task-delivery-auth-notice"
+              >
+                <div className="task-detail-delivery-auth-head">
+                  <Icon name="warning" size={15} stroke={2.1} className="mt-0.5 shrink-0 text-orange" />
+                  <div className="flex min-w-0 flex-1 flex-col gap-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-meta font-semibold text-ink [overflow-wrap:anywhere]">
+                        {t("tasks-core.delivery_pr_auth_title")}
+                      </span>
+                      <Pill tone="orange">{t("tasks-core.delivery_pr_auth_badge")}</Pill>
+                    </div>
+                    <p className="m-0 text-label leading-relaxed text-ink-2 [overflow-wrap:anywhere]">
+                      {t("tasks-core.delivery_pr_auth_body")}
+                    </p>
+                  </div>
+                </div>
+                <div className="task-detail-delivery-auth-actions">
+                  {/* opens Automation settings at #delivery-gate to adjust the completion rule */}
+                  <Button
+                    tone="secondary"
+                    size="sm"
+                    icon="gear"
+                    testId="task-delivery-auth-automation"
+                    className="pointer-coarse:min-h-11"
+                    onClick={() => openSettings(automationSettingsUrl)}
+                  >
+                    {t("tasks-core.delivery_pr_auth_open_automation")}
+                  </Button>
+                  {/* opens the GitHub connector detail to configure authentication */}
+                  <Button
+                    tone="secondary"
+                    size="sm"
+                    icon="git"
+                    testId="task-delivery-auth-repositories"
+                    className="pointer-coarse:min-h-11"
+                    onClick={() => openSettings(githubAuthSettingsUrl)}
+                  >
+                    {t("tasks-core.delivery_pr_auth_open_connector")}
+                  </Button>
+                </div>
+              </section>
+            )}
+
             {later && <DecisionLaterNotice later={later} busy={laterAction.busy}
               onResume={laterAction.canDefer ? () => laterAction.resume(later) : undefined} />}
             {!later && (visibleAsk || activeDismissal) && (
@@ -2461,6 +2581,17 @@ export function TaskDetailView({
                   </>
                 )}
               </section>
+            )}
+
+            {rolesOn && task.role_pipeline && (
+              <Suspense fallback={null}>
+                <RolePipelineRail key={paneTaskKey} todoId={task.id} manager={task.manager} workflow={{
+                  summary: task.role_pipeline,
+                  userCheck: task.supervision?.state === "user_check" && !task.done_at,
+                  linkedAgents,
+                  EvidenceText: DecisionRichText,
+                }} />
+              </Suspense>
             )}
             </>}
             stage={tabbed && stageBar}
@@ -3762,6 +3893,24 @@ export function TaskDetailView({
             <p className="text-meta text-ink-2 [overflow-wrap:anywhere]">
               {unlinkAgent.title?.trim() || agentLookup(unlinkAgent.machine_id, unlinkAgent.session_id)?.title || t("todo-timeline.agent")}
             </p>
+          </Dialog>
+        )}
+
+        {pipelineDialog && task && (
+          <Dialog open onClose={() => { if (!pipelineBusy) setPipelineDialog(false); }} title={t("role-pipeline.start_title")} width={520}>
+            <div className="flex flex-col gap-3">
+              <p className="text-meta leading-snug text-ink-2">{t("role-pipeline.start_hint")}</p>
+              {task.agents?.some((a) => !a.released_at && !a.dismissed_at) && (
+                <p className="rounded-control bg-inset px-3 py-2 text-meta leading-snug text-ink-2">
+                  {t("role-pipeline.start_live_agent_hint")}
+                </p>
+              )}
+              <Suspense fallback={<Loading />}>
+                {/* ui-placement-ok: the Labs role-pipeline stage composer, inside its confirmation dialog */}
+                <RolePipelineUpgradeDialog manager={task.manager} busy={pipelineBusy} onStart={(stages) => void startPipeline(stages)} />
+              </Suspense>
+              {pipelineError && <p role="alert" className="break-words text-label text-red">{pipelineError}</p>}
+            </div>
           </Dialog>
         )}
 

@@ -77,7 +77,7 @@ func (n *Node) retire(ctx context.Context, id string, closeTerminal, afterExit b
 	if guard.Active && !guard.HasExpectedRev && guard.ExpectedUpdatedAt.IsZero() {
 		return false, refusal(notRetirable, "guarded retire requires activity version or timestamp", nil)
 	}
-	release := n.recovery.lock(id)
+	release := n.execution().Recovery().Take(id)
 	defer release()
 	if err := n.resolveStopRuntime(ctx, id); err != nil {
 		return false, err
@@ -90,7 +90,7 @@ func (n *Node) retire(ctx context.Context, id string, closeTerminal, afterExit b
 			return n.closeRuntimeWithCause(ctx, h, id, cause)
 		}
 	}
-	unlock, _, ok, err := n.stoppable(id, true)
+	unlock, _, ok, err := n.stoppable(ctx, id, true)
 	if err != nil {
 		return false, err
 	}
@@ -317,7 +317,7 @@ func (n *Node) closeIdleTerminal(ctx context.Context, id string, cause proto.Sto
 		stopped, err = n.stopWithGuard(ctx, id, true, cause, true)
 		return stopped, false, err
 	}
-	release := n.recovery.lock(id)
+	release := n.execution().Recovery().Take(id)
 	defer release()
 	if err := ctx.Err(); err != nil {
 		return false, false, err
@@ -326,7 +326,7 @@ func (n *Node) closeIdleTerminal(ctx context.Context, id string, cause proto.Sto
 		return false, false, err
 	}
 	before := func() error { return n.checkAutomaticStop(ctx, id) }
-	unlock, _, running, err := n.stoppable(id, true)
+	unlock, _, running, err := n.stoppable(ctx, id, true)
 	if err != nil {
 		return false, false, err
 	}
@@ -347,7 +347,10 @@ func (n *Node) checkAutomaticStop(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !n.typing.inputIdle(id, stopInputIdle) {
+	if err := admissionFrom(ctx).Check(); err != nil {
+		return err
+	}
+	if !n.execution().Input().Idle(id, stopInputIdle) {
 		return refusal(notRetirable, "input is pending or was received within the last 10 minutes", nil)
 	}
 	return nil
@@ -360,7 +363,7 @@ func (n *Node) closeExitedChecked(ctx context.Context, id string, before func() 
 	if err := n.switchingRefusal(id); err != nil {
 		return false, err
 	}
-	unlock := n.typing.lock(id)
+	unlock := n.execution().Writes().Take(id)
 	defer unlock()
 	if before != nil {
 		if err := before(); err != nil {
@@ -453,7 +456,7 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 	if err != nil {
 		return false, err
 	}
-	release := n.recovery.lock(id)
+	release := n.execution().Recovery().Take(id)
 	defer release()
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -463,13 +466,16 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 			return false, err
 		}
 	}
+	if err := admissionFrom(ctx).Check(); err != nil {
+		return false, err
+	}
 	if cause == proto.StopUser {
 		if err := n.saveStopCause(ctx, id, proto.StopUser); err != nil {
 			return false, err
 		}
 		defer n.state.stopped(id, cause)
 	}
-	unlock, a, ok, err := n.stoppable(id, retire)
+	unlock, a, ok, err := n.stoppable(ctx, id, retire)
 	if err != nil {
 		return false, err
 	}
@@ -496,7 +502,7 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 	if cause != proto.StopUser {
 		n.state.stopped(id, proto.StopUnknown) // An unconfirmed/failed automatic stop never grants recovery.
 	}
-	var before func() error
+	before := admissionFrom(ctx).Check
 	if guarded {
 		before = func() error { return n.checkAutomaticStop(ctx, id) }
 	}
@@ -546,7 +552,7 @@ func (n *Node) confirmHerdrPaneGone(ctx context.Context, id, pane string) error 
 
 // stoppable checks that session id's agent may be stopped now (retire: only a still one) and holds its typing lock
 // (unlock releases it) when ok; ok false with no error when it is not running.
-func (n *Node) stoppable(id string, retire bool) (unlock func(), a host.Agent, ok bool, err error) {
+func (n *Node) stoppable(ctx context.Context, id string, retire bool) (unlock func(), a host.Agent, ok bool, err error) {
 	no := func(code, why string) (func(), host.Agent, bool, error) {
 		if retire {
 			code = notRetirable // what hubs before #4754 know
@@ -580,7 +586,7 @@ func (n *Node) stoppable(id string, retire bool) (unlock func(), a host.Agent, o
 				return no(notRetirable, "still starting")
 			}
 			if label, pending := n.pendingRuntimeForStop(id); pending {
-				return nil, a, false, errRuntimeAway(label)
+				return nil, a, false, n.runtimeAway(ctx, label)
 			}
 			return nil, a, false, nil
 		}
@@ -598,7 +604,7 @@ func (n *Node) stoppable(id string, retire bool) (unlock func(), a host.Agent, o
 		// minutes: stopping the agent it starts then would leave the switch for nothing (launcher_switch.go).
 		return no(notRetirable, "still starting")
 	}
-	unlock = n.typing.lock(id) // not while a message is on its way in (a send may be resuming it right now)
+	unlock = n.execution().Writes().Take(id) // not while a message is on its way in (a send may be resuming it right now)
 	fail := func(code, why string) (func(), host.Agent, bool, error) {
 		unlock()
 		return no(code, why)
@@ -774,7 +780,7 @@ func (n *Node) resumeWith(id string, opts sendOpts) resumed {
 		r.taskID, r.workspaceID, r.workspaceLabel = opts.TaskID, opts.WorkspaceID, opts.WorkspaceLabel
 	}
 	r.launcher, r.execution = n.resumeLauncher(st, id, opts)
-	r.execution.Source = st.ModelSource
+	r.execution.Source, r.execution.EnforceReadonly = st.ModelSource, st.DispatchReadonly
 	if filepath.IsAbs(st.ConfigDir) && !n.isAssistantSession(id) {
 		r.execution.ConfigDir = st.ConfigDir
 	}
@@ -819,6 +825,7 @@ func (n *Node) fillResume(id string, asked resumed) resumed {
 	}
 	// Plain claude the start did not ask for is resumeLauncher's guess; the sign-in gate says so if it refuses.
 	out.execution.launcherGuessed = asked.launcher == "" && r.execution.launcherGuessed
+	out.execution.EnforceReadonly = asked.execution.EnforceReadonly || r.execution.EnforceReadonly
 	out.cwd = cmp.Or(asked.cwd, r.cwd)
 	out.mode = cmp.Or(asked.mode, r.mode)
 	out.effort = cmp.Or(asked.effort, r.effort)

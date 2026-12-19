@@ -194,7 +194,7 @@ function categoryMultilingualTerms(id: SettingsV2CategoryId): string[] {
     case 'assistant': return ['assistant', '助手', 'アシスタント', 'profile', 'avatar', '头像', 'アバター', 'managers', '多助手'];
     case 'memory': return ['memory', '记忆', 'メモリ', 'about me', 'notes', '关于我', '私について', 'weekly review', '每周回顾'];
     case 'knowledge': return ['knowledge', '知识库', 'ナレッジ', 'topics', 'documents', '主题'];
-    case 'automation': return ['automation', '自动化', '自動化', 'schedules', 'routines', '定时任务', 'triage', 'watches', 'follow-up', 'orchestration', 'autonomous', '自主'];
+    case 'automation': return ['automation', '自动化', '自動化', 'schedules', 'routines', '定时任务', 'triage', 'watches', 'follow-up', 'orchestration', 'autonomous', '自主', 'done close', 'idle close', 'inbox automation', 'command source', 'run-script', 'zero-token', 'unread quiet', '已完成自动关闭', '空闲关闭', '收件箱自动化', '命令源', '脚本自动化', '未读折叠', '完了後停止', 'コマンドソース', 'スクリプト自動化', '未読折りたたみ'];
     case 'safety': return ['safety', 'permissions', '安全', '权限', '権限', 'approval', 'privacy', '隐私', 'ledger', 'authorizations'];
     case 'models': return ['models', '模型', 'モデル', 'launchers', 'providers', '启动器', 'ランチャー'];
     case 'agents': return ['agents', 'agent', 'エージェント', 'claude', 'codex', 'agy', 'antigravity', 'folders', 'cli'];
@@ -269,7 +269,7 @@ const ENTRIES: SettingsV2EntryMeta[] = [
   { id: 'triage', category: 'automation', titleKey: 'triage', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['triage', 'session triage', '会话分流', 'トリアージ'] },
   { id: 'phone_agent_followup', category: 'automation', titleKey: 'phone_agent_followup', assistantScoped: true, requiresPairedHub: true,
-    searchTerms: ['follow-up', 'followup', 'orchestration', 'autonomous', 'manual mark as read', '跟进', '编排', '全自主', '手动标为已读', 'フォローアップ', 'オーケストレーション'] },
+    searchTerms: ['follow-up', 'followup', 'orchestration', 'autonomous', 'manual mark as read', 'command watches', 'park watch', 'auto approve', 'landing check', 'structured handoff', 'cursor', 'cursor-agent', 'discovered tools', 'stop completed agents', 'done close', 'idle close', 'completed idle', 'unread quiet', 'background unread', 'routine task unread', 'auto-settle unread', 'title prefix', 'inbox automation', 'command source', 'run-script', 'zero-token', '跟进', '编排', '全自主', '手动标为已读', '命令监控', '免审批', '验收落地', '结构化交接', '发现的工具', '已完成自动关闭', '空闲关闭', '未读折叠', '后台未读', '定时任务未读', '自动归拢', '收件箱自动化', '命令源', '脚本自动化', 'フォローアップ', 'オーケストレーション', 'コマンド監視', '引き継ぎ', '検出されたツール', '完了したAgentを自動停止', '完了後停止', '未読折りたたみ', 'バックグラウンド未読', 'コマンドソース', 'スクリプト自動化'] },
   { id: 'assistant_watches', category: 'automation', titleKey: 'assistant_watches_title', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['watches', 'watching for you', '盯事', '持续关注', '監視'] },
 
@@ -291,7 +291,7 @@ const ENTRIES: SettingsV2EntryMeta[] = [
   { id: 'models', category: 'models', titleKey: 'phone_settings_models', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['models', 'providers', 'model', '模型', 'モデル'] },
   { id: 'launchers', category: 'models', titleKey: 'admin_launchers', assistantScoped: true, requiresPairedHub: true,
-    searchTerms: ['launchers', 'runtime', '启动器', 'ランチャー'] },
+    searchTerms: ['launchers', 'runtime', 'cursor', 'cursor-agent', 'discovered tools', '启动器', '发现的工具', 'ランチャー', '検出されたツール'] },
 
   // Capabilities > Agents
   { id: 'phone_agent_options', category: 'agents', titleKey: 'settings_agent_options_title', assistantScoped: true, requiresPairedHub: true,
@@ -317,11 +317,11 @@ const ENTRIES: SettingsV2EntryMeta[] = [
 
   // Capabilities > Integrations
   { id: 'integrations', category: 'integrations', titleKey: 'integrations_v2_title', assistantScoped: true, requiresPairedHub: true,
-    searchTerms: categoryMultilingualTerms('integrations') },
+    searchTerms: categoryMultilingualTerms('integrations').concat(['feishu', 'lark bot', 'token source', '飞书机器人', '令牌来源', 'トークン取得元']) },
 
   // System > Modules
   { id: 'phone_meeting_options', category: 'modules', titleKey: 'meetings', assistantScoped: false, requiresPairedHub: true, requiresRecordingModule: true,
-    searchTerms: ['meetings', 'recording', '会议', '录音', '会議'] },
+    searchTerms: ['meetings', 'recording', 'feishu meeting', 'lark meeting', '会议', '录音', '飞书会议', '会議', 'Feishu ミーティング'] },
   { id: 'phone_live_screen', category: 'modules', titleKey: 'phone_live_screen', assistantScoped: false, requiresPairedHub: true, requiresScreenSharing: true,
     searchTerms: ['live screen', 'screen sharing', '实时画面', 'ライブ画面'] },
   { id: 'phone_health_reports', category: 'modules', titleKey: 'phone_health_reports', assistantScoped: false, requiresPairedHub: false,

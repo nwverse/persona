@@ -1,5 +1,5 @@
 import { FILE_RE, canonicalTool, replaceContextBlocks, type ContextBlockSpan } from "./compatibility";
-import { unescapeContextBody } from "./context-body";
+import { unescapeAttachedImagesBody, unescapeContextBody } from "./context-body";
 import { splitInlineTrailer } from "./inline-mentions";
 // Items → what the chat shows (docs/apple/ios.md "Information architecture"): every user message opens a segment; the segment shows
 // the message, one work row folding the tools / thoughts / notices / intermediate replies, and the agent's last
@@ -12,9 +12,10 @@ import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
 import { IMAGE_EXTS, isImagePath } from "./files";
 import { injectedOf } from "./injected";
 import { markModelChanges, markReplyModels, type ModelChange, type ReplyModel } from "./model-change";
-import { backgroundFoldCategory, backgroundNewsNotice, foldsMainChatBackground, ownerVisibleBackgroundRound, receiptOf, type BackgroundFoldCategory } from "./main-chat-fold";
+import { backgroundFoldCategory, backgroundNewsNotice, foldsLeaderChatBackground, foldsMainChatBackground, isActiveAskUserCall, ownerVisibleBackgroundRound, receiptOf, type ActivePendingSignals, type BackgroundFoldCategory, type LeaderTimelineMode } from "./main-chat-fold";
 import { sourceKey, sourceOf, userSourceSentinel } from "./message-source";
 import { canonicalMcpToolName, isPersonaMcpServer, readPersonaToolCall } from "./persona-tool-call";
+import { isNoopReviewReceipt, parseInternalCardReview, REVIEW_CLOSURE_TOOL_BARE_NAMES } from "./internal-card-review";
 import { attachedAgentNotices, taskCalls } from "./task-association";
 import { addUsage, countUsage, itemUsage, markFirstUsage, type TurnUsage } from "./turn-usage";
 import type { Botmux, Injected, Item, MessageSource, ModelRefusal, Session, TokenUsage } from "./types";
@@ -63,6 +64,8 @@ export interface UserMessage {
   botmux?: Botmux;
   /** A promoted main-chat background round keeps its input behind its source disclosure by default. */
   promotedRelay?: boolean;
+  /** A direction leader conversation compacts automated inputs into a muted single-line expandable strip. */
+  compactAutomated?: boolean;
   /** Earlier than the latest compaction boundary (Item.before_compact, #18238). */
   beforeCompact?: boolean;
   /** Belongs to a retired segment before an engine or machine switch (Item.retired_segment, #18238). */
@@ -128,6 +131,8 @@ export interface Segment {
   cut?: boolean;
   /** The turn is still running and a later segment owns its live activity. */
   turnContinues?: true;
+  /** The turn is still running and no later segment has work or a reply yet. */
+  turnWaiting?: true;
   /** A settled user turn without a visible response or an explicit closing notice. */
   emptyResponse?: boolean;
   /** The transcript recorded an assistant reply consisting of whitespace. */
@@ -148,6 +153,11 @@ function blockOrder(a: Pick<Item, "id" | "seq">, b: Pick<Item, "id" | "seq">) {
   return a.seq - b.seq || (blockPart(a.id) || 0) - (blockPart(b.id) || 0);
 }
 
+/** Server-side cross-turn background fold placeholder (`proto.KindFold` with `scope: "background"`). */
+export function isBackgroundFoldItem(it: Item): boolean {
+  return it.kind === "fold" && it.fold?.scope === "background";
+}
+
 /** Fold bounds are seq + numeric block, not seq alone: a final answer can share the fold's last line. */
 export function insideFold(i: Item, f: Item) {
   if (!f.fold || blockOrder(i, f) < 0 || i.seq > f.fold.through_seq) return false;
@@ -158,8 +168,163 @@ export function sortItems(items: Item[]): Item[] {
   return [...items].sort(blockOrder);
 }
 
+/** A real user message boundary (including mid-turn queued/steered follow-ups), excluding injected/background rounds
+ *  and hidden view-feedback items. */
+function isRealUserBoundary(it: Item): boolean {
+  return isUserInput(it) && !it.withdrawn && !viewFeedbackOnly(it) && !injectedOf(it) &&
+    !isSupervisionInput(it) && !backgroundSource(it) && !fullFoldSource(it);
+}
+
+function nonRealUserEntries(items: readonly Item[]): Set<string> {
+  const entries = new Set<string>();
+  for (const it of items) {
+    if (isUserInput(it) && !it.withdrawn && !viewFeedbackOnly(it) && !isRealUserBoundary(it)) {
+      entries.add(it.id.split("#")[0]);
+    }
+  }
+  return entries;
+}
+
+function realUserBoundaries(items: readonly Item[]): Item[] {
+  const deduped = [...new Map(items.map((it) => [it.id, it])).values()];
+  const filtered = withoutReplayedInputs(deduped);
+  const nonReal = nonRealUserEntries(filtered);
+  return sortItems(filtered.filter((it) => isRealUserBoundary(it) && !nonReal.has(it.id.split("#")[0])));
+}
+
+type OrderedItem = Pick<Item, "id" | "seq">;
+
+function lowerItem<T extends OrderedItem>(items: readonly T[], target: OrderedItem): number {
+  let low = 0, high = items.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (blockOrder(items[mid], target) < 0) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+function upperItem<T extends OrderedItem>(items: readonly T[], target: OrderedItem): number {
+  let low = 0, high = items.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (blockOrder(items[mid], target) <= 0) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+/** A fold covers one contiguous, block-aware interval. An optional real user boundary clips its right edge. */
+function foldRange<T extends OrderedItem>(items: readonly T[], f: Item, before?: OrderedItem): [number, number] {
+  const start = lowerItem(items, f);
+  if (!f.fold) return [start, start];
+  const throughSeq = f.fold.through_seq;
+  const throughID = f.fold.through_id;
+  const throughBlock = throughID ? blockPart(throughID) : 0;
+  let low = start, high = items.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    const it = items[mid];
+    const after = it.seq > throughSeq || it.seq === throughSeq && Boolean(throughID) && !(blockPart(it.id) <= throughBlock);
+    if (after) high = mid;
+    else low = mid + 1;
+  }
+  const end = before ? Math.min(low, lowerItem(items, before)) : low;
+  return [start, Math.max(start, end)];
+}
+
+/** Mark overlapping ranges with a difference array instead of rescanning every item for every fold. */
+function coveredByFoldRanges<T extends OrderedItem>(items: readonly T[], ranges: readonly { fold: Item; before?: OrderedItem }[]): Set<T> {
+  const delta = new Array<number>(items.length + 1).fill(0);
+  for (const { fold, before } of ranges) {
+    const [start, end] = foldRange(items, fold, before);
+    if (start >= end) continue;
+    delta[start]++;
+    delta[end]--;
+  }
+  const covered = new Set<T>();
+  let active = 0;
+  for (let index = 0; index < items.length; index++) {
+    active += delta[index];
+    if (active > 0) covered.add(items[index]);
+  }
+  return covered;
+}
+
+function nextUserBoundary(item: OrderedItem, users: readonly Item[]): Item | undefined {
+  return users[lowerItem(users, item)];
+}
+
+/** True when a fold's recorded counts leave room for hidden non-tool, non-thinking items (such as folded narration).
+ *  When a later unmatched tool_result is visible after the fold, one of this fold's tool_use entries completed later,
+ *  so its in-fold item count can be as low as tools + thoughts + 1 even when a reply is folded inside. */
+function foldMayHideReply(f: Item, hasOrphanResultAfter = false): boolean {
+  const fo = f.fold;
+  if (!fo || typeof fo.items !== "number") return false;
+  const tools = fo.tools ?? 0;
+  const extra = (fo.thoughts ?? 0) + (fo.images?.filter((img) => img.item_id).length ?? 0);
+  if (fo.items > tools * 2 + extra) return true;
+  return hasOrphanResultAfter && fo.items > tools + extra;
+}
+
+/** Folds that either span across a real user follow-up boundary or sit right before one with no newer visible reply
+ *  while carrying extra non-tool/non-thinking items (e.g. a folded prior user-facing reply, #32887). */
+export function foldsNeedingBoundaryRecovery(items: readonly Item[]): Item[] {
+  if (!items.some((i) => i.kind === "fold" && i.fold)) return [];
+  const deduped = [...new Map(items.map((it) => [it.id, it])).values()];
+  const ordered = sortItems(withoutReplayedInputs(deduped));
+  const nonReal = nonRealUserEntries(ordered);
+  const isReal = (it: Item) => isRealUserBoundary(it) && !nonReal.has(it.id.split("#")[0]);
+  const users = ordered.filter(isReal);
+  if (!users.length) return [];
+
+  const visibleToolUses = new Set(ordered.filter((i) => i.kind === "tool_use" && i.tool_use_id).map((i) => i.tool_use_id));
+  const orphanResults = ordered.filter((i) => i.kind === "tool_result" && Boolean(i.tool_use_id) && !visibleToolUses.has(i.tool_use_id));
+  const lastOrphanResult = orphanResults[orphanResults.length - 1];
+
+  const spanning = new Map<string, Item>();
+  // Pass 1: any work fold spanning across a real user boundary must always be expanded so each turn's work and reply separate.
+  // Server-side background folds (scope="background") are cross-turn summaries and are never auto-expanded.
+  for (const it of ordered) {
+    if (it.kind !== "fold" || !it.fold || isBackgroundFoldItem(it)) continue;
+    const nextUser = nextUserBoundary(it, users);
+    if (nextUser && insideFold(nextUser, it)) spanning.set(it.id, it);
+  }
+
+  // Pass 2: for each segment preceding a real user follow-up, recover only the latest trailing fold that may hide
+  // a prior user-facing reply (leaving earlier folds and single-turn / background folds untouched per Rule 2).
+  const trailing: Item[] = [];
+  let prevAnyUser: Item | undefined;
+  let lastReplyAfterUser: Item | undefined;
+  let candidateFold: Item | undefined;
+  for (const it of ordered) {
+    if (isUserInput(it) && !it.withdrawn && !viewFeedbackOnly(it)) {
+      if (isReal(it) && candidateFold && (!prevAnyUser || isReal(prevAnyUser))) {
+        trailing.push(candidateFold);
+      }
+      prevAnyUser = it;
+      lastReplyAfterUser = undefined;
+      candidateFold = undefined;
+      continue;
+    }
+    if (isAnswerText(it)) {
+      lastReplyAfterUser = it;
+      candidateFold = undefined;
+      continue;
+    }
+    if (it.kind === "fold" && it.fold && !isBackgroundFoldItem(it) && !spanning.has(it.id)) {
+      const hasOrphanAfter = Boolean(lastOrphanResult && blockOrder(it, lastOrphanResult) < 0);
+      if (foldMayHideReply(it, hasOrphanAfter) && (!lastReplyAfterUser || blockOrder(lastReplyAfterUser, it) < 0)) {
+        candidateFold = it;
+      }
+    }
+  }
+  // Prioritize spanning folds first, then newest pre-interjection folds closest to the live viewport.
+  return [...spanning.values(), ...trailing.reverse()];
+}
+
 // Merge a batch into what we have, by id. A fold stands for a range of work: once any real step of that range
-// is here (the fold was expanded, or a later page overlaps it) the fold goes.
+// (within the same user segment before any subsequent real user boundary) is here, the fold goes.
 export function mergeItems(have: Item[], batch: Item[]): Item[] {
   const byId = new Map(have.map((i) => [i.id, i]));
   for (const it of batch) {
@@ -170,23 +335,61 @@ export function mergeItems(have: Item[], batch: Item[]): Item[] {
     byId.set(it.id, next);
   }
   const all = [...byId.values()];
-  const work = all.filter((i) => i.kind === "tool_use" || i.kind === "tool_result" || i.kind === "thinking" ||
+  const ordered = sortItems(all);
+  const folds = ordered.filter((i) => i.kind === "fold" && i.fold);
+  const users = folds.length ? realUserBoundaries(ordered) : [];
+  const boundaries = new Map(folds.map((fold) => [fold.id, nextUserBoundary(fold, users)]));
+  const work = ordered.filter((i) => i.kind === "tool_use" || i.kind === "tool_result" || i.kind === "thinking" ||
     (i.kind === "text" && i.role === "assistant")); // text inside a fold's range is its narration; outside it is the answer
-  const promotedFolds = all.filter((i) => i.fold?.supervision_user);
-  const kept = all.filter((f) => f.kind !== "fold" || !f.fold || !work.some((i) => insideFold(i, f)));
+  const nonFold = ordered.filter((i) => i.kind !== "fold");
+  const promotedFolds = folds.filter((i) => i.fold?.supervision_user);
+  const kept = all.filter((f) => {
+    if (f.kind !== "fold" || !f.fold) return true;
+    const target = isBackgroundFoldItem(f) ? nonFold : work;
+    const [start, end] = foldRange(target, f, boundaries.get(f.id));
+    return start === end;
+  });
   // An overlapping page may replace only part of a fold. Its authoritative promotion must survive that replacement,
   // even if the real visibility tool is on the part that has not arrived yet, or a later receipt says silent.
   if (!promotedFolds.length) return sortItems(kept);
-  const realWork = new Set(work);
-  return sortItems(kept.map((i) => realWork.has(i) && promotedFolds.some((f) => insideFold(i, f)) ? { ...i, supervisionUser: true } : i));
+  const promotedWork = coveredByFoldRanges(work, promotedFolds.map((fold) => ({ fold, before: boundaries.get(fold.id) })));
+  return sortItems(kept.map((i) => promotedWork.has(i) ? { ...i, supervisionUser: true } : i));
 }
 
 /** `have` without what a fold of this fresh page now stands for. Left in, a step kept from before the fold existed
- *  would make mergeItems drop the fold as if it had been expanded, and every other step in it would be lost. */
+ *  would make mergeItems drop the fold as if it had been expanded, and every other step in it would be lost.
+ *  A fold spanning a real user boundary, or covering the prior segment's last assistant reply before a follow-up
+ *  without a newer visible reply on `page`, is never allowed to discard those kept items (#32887). */
 export function withoutFolded(have: Item[], page: Item[]): Item[] {
   const folds = page.filter((f) => f.fold);
   if (!folds.length) return have;
-  return have.filter((i) => !((i.kind === "thinking" || (i.kind === "text" && i.role === "assistant") || i.kind === "fold" || i.tool_use_id) && folds.some((f) => insideFold(i, f))));
+  const users = realUserBoundaries([...have, ...page]);
+  const replies = sortItems(have.filter(isAnswerText));
+  const pageReplies = sortItems(page.filter(isAnswerText));
+  const safeFolds = folds.filter((f) => {
+    const nextIndex = lowerItem(users, f);
+    const nextUser = users[nextIndex];
+    if (!nextUser) return true;
+    if (insideFold(nextUser, f)) return false;
+    const prevUser = users[nextIndex - 1];
+    const last = replies[lowerItem(replies, nextUser) - 1];
+    // Keep the first item when malformed input has equal ordering keys, matching the original forward scan.
+    const lastReply = last ? replies[lowerItem(replies, last)] : undefined;
+    if (lastReply && prevUser && blockOrder(lastReply, prevUser) <= 0) return true;
+    if (!lastReply || !insideFold(lastReply, f)) return true;
+    const newer = pageReplies[upperItem(pageReplies, lastReply)];
+    return Boolean(newer && blockOrder(newer, nextUser) < 0);
+  });
+  if (!safeFolds.length) return have;
+  const sortedHave = sortItems(have);
+  const bgFolds = safeFolds.filter(isBackgroundFoldItem);
+  const workFolds = safeFolds.filter((f) => !isBackgroundFoldItem(f));
+  const bgCovered = bgFolds.length ? coveredByFoldRanges(sortedHave, bgFolds.map((fold) => ({ fold }))) : undefined;
+  const workCovered = workFolds.length ? coveredByFoldRanges(sortedHave, workFolds.map((fold) => ({ fold }))) : undefined;
+  return have.filter((i) => {
+    if (bgCovered?.has(i)) return false;
+    return !((i.kind === "thinking" || (i.kind === "text" && i.role === "assistant") || i.kind === "fold" || i.tool_use_id) && workCovered?.has(i));
+  });
 }
 
 // Only the canonical persona-context tag is recognized.
@@ -308,6 +511,9 @@ export function parseUserText(raw: string): { text: string; inlineTrailer?: stri
     contexts.push({ kind: kind ?? "context", title, url, text: kind === "forward" ? splitInlineTrailer(words).text : words, ...(Object.keys(rest).length ? { attrs: rest } : {}) });
     return "";
   });
+  // Block-outer text may carry the same ContextBody escaping the hub applies to untrusted lines (e.g. a visitor
+  // question moved after the folded protocol block): restore it losslessly so no "&lt;persona-context" leaks in the bubble.
+  text = unescapeContextBody(text);
   text = text.replace(FILE_RE, (_, attrs: string) => {
     const a = tagAttrs(attrs);
     if (!a.path) return "";
@@ -318,7 +524,8 @@ export function parseUserText(raw: string): { text: string; inlineTrailer?: stri
   text = text
     .replace(/<pasted_content\b[^>]*>([\s\S]*?)<\/pasted_content>/g, "$1")
     // photos sent with the message (from the phone, the composer, a Codex local_image): the node saved them on the
-    // machine and wrote their paths here; they show as thumbnails above the bubble (iOS AttachedImages)
+    // machine and wrote their paths here; they show as thumbnails above the bubble (iOS AttachedImages). Only bare
+    // tags are real attachments: a hub-escaped forged block (&lt;attached_images&gt;) stays here until restored below.
     .replace(/<attached_images>([\s\S]*?)<\/attached_images>/g, (_, body: string) => {
       for (const line of body.split("\n")) {
         const path = line.trim();
@@ -327,8 +534,10 @@ export function parseUserText(raw: string): { text: string; inlineTrailer?: stri
       }
       return "";
     })
-    .replace(/\[Image #\d+\]\s?/g, "")
-    .trim();
+    // Restore hub-escaped block-outer attachment wrappers only after extraction, so a typed guest forgery is shown
+    // as literal words instead of being swallowed into a fake thumbnail.
+    .replace(/\[Image #\d+\]\s?/g, "");
+  text = unescapeAttachedImagesBody(text).trim();
   if (text.includes("<persona-side-conversation")) {
     const bare = text.replace(SIDE_MARKER, "");
     if (bare !== text) {
@@ -479,7 +688,28 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
 
   // the answer: the last thing the agent said in the segment
   let previous: string | undefined;
-  for (const s of out) {
+  const clampTs = (ts: string | undefined, limit: string | undefined): string | undefined => {
+    if (!ts || !limit) return ts;
+    const a = Date.parse(ts), b = Date.parse(limit);
+    return Number.isFinite(a) && Number.isFinite(b) && a > b ? limit : ts;
+  };
+  for (let idx = 0; idx < out.length; idx++) {
+    const s = out[idx];
+    const nextUserItem = out[idx + 1]?.user?.rawInput?.[0];
+    const nextUserTs = nextUserItem && isRealUserBoundary(nextUserItem) ? out[idx + 1].user?.ts : undefined;
+    if (nextUserItem && nextUserTs && s.folds.length) {
+      let spanned = false;
+      for (let j = 0; j < s.steps.length; j++) {
+        const st = s.steps[j];
+        if (st.kind !== "fold" || !st.item.fold || !insideFold(nextUserItem, st.item)) continue;
+        spanned = true;
+        const clampedUntil = clampTs(st.item.fold.until, nextUserTs);
+        if (clampedUntil !== st.item.fold.until) {
+          s.steps[j] = { ...st, item: { ...st.item, fold: { ...st.item.fold, until: clampedUntil } } };
+        }
+      }
+      if (spanned) s.end = clampTs(s.end, nextUserTs);
+    }
     for (let i = s.steps.length - 1; i >= 0; i--) {
       const st = s.steps[i];
       if (st.kind === "text") {
@@ -847,7 +1077,13 @@ function newTurn(id: string): Turn {
 /** Visibility is round-wide and derived again after every page merge. Arguments alone never prove success. `newsFolds`:
  *  full-caliber folding, where an explicit P1 notify_user without the owner's own words is background news, not a
  *  promotion — the same reading the category makes. */
-function supervisionDisposition(ordered: Item[], results: ReadonlyMap<string, Item> | undefined, active: boolean, newsFolds = false): "user" | "silent" | undefined {
+function supervisionDisposition(
+  ordered: Item[],
+  results: ReadonlyMap<string, Item> | undefined,
+  active: boolean,
+  newsFolds = false,
+  pending?: ActivePendingSignals,
+): "user" | "silent" | undefined {
   let silent = false;
   for (const use of ordered) {
     if (use.supervisionUser || use.supervision_user || use.fold?.supervision_user || injectedOf(use)?.level === "user") return "user";
@@ -856,9 +1092,13 @@ function supervisionDisposition(ordered: Item[], results: ReadonlyMap<string, It
     if (!name) continue;
     const result = use.tool_use_id ? results?.get(use.tool_use_id) : undefined;
     if (result?.is_error) continue;
-    // A waiting question is user-facing before its receipt arrives; a notify_user rings the owner unless, under full
-    // folding, it is an explicit P1 notice without the owner's own words (lib/main-chat-fold.ts backgroundNewsNotice).
-    if (name === "ask_user" && (active || result) || name === "notify_user" && result && !(newsFolds && backgroundNewsNotice(input))) return "user";
+    // A waiting question is user-facing before its receipt arrives. Under full folding, once ask_user has settled
+    // (not in active pending sets) it auto-collapses into the unified background summary instead of staying open forever.
+    if (name === "ask_user") {
+      if (newsFolds ? (active || isActiveAskUserCall(use, result, pending)) : (active || result)) return "user";
+      continue;
+    }
+    if (name === "notify_user" && result && !(newsFolds && backgroundNewsNotice(input))) return "user";
     // An internal custody-chain ask_escalate climb reports `{"background": true}`: the owner is not asked.
     if (name === "ask_escalate") {
       if (!result || receiptOf(result)?.background !== true) return "user";
@@ -1003,7 +1243,7 @@ export function buildBlocks(items: readonly Item[], background = false, wide = f
     }
     // a switch of the model (#26534) closes the exchange before it, whose work it is no part of (it may come hours
     // later), and draws nothing of its own: the next reply says it (markReplyModels)
-    if (it.kind === "recap" || isCompactionCommand(it) || isModelSwitch(it)) {
+    if (it.kind === "recap" || isCompactionCommand(it) || isModelSwitch(it) || isBackgroundFoldItem(it)) {
       close();
       blocks.push({ kind: "row", item: it });
       continue;
@@ -1063,6 +1303,8 @@ export type ChatLine =
     /** Full-caliber folding's classification (lib/main-chat-fold.ts), for the inline background grouping; absent under the older
      *  rules, where only supervision-shaped rounds fold. */
     foldCategory?: BackgroundFoldCategory }
+  /** Server-side cross-turn background fold placeholder (`KindFold(scope="background")`), lazily expanded on demand. */
+  | { kind: "background_fold"; id: string; item: Item }
   /** A message (or none), one work row for what the agent did after it, the agent's last words. */
   | { kind: "segment"; id: string; seg: Segment; live: boolean }
   /** A notice of its own line, such as a wake, an interruption or a /compact command. `onDivider`: an upstream
@@ -1084,6 +1326,8 @@ export interface ChatLinesOptions {
   background?: boolean;
   /** This is the main conversation: unpromoted supervision belongs in Background activity. */
   main?: boolean;
+  /** Leader timeline mode (`"legacy"` keeps pre-#33055 rules; `"focused"` / `"full"` enable compact automated strips and Focused/Full log filtering). */
+  leaderTimelineMode?: LeaderTimelineMode;
   /** The main conversation opted in to folding ordinary nonempty relay replies. Explicit promotions stay visible. */
   foldRoutineRelayReplies?: boolean;
   /** The hub's push grading switch. With `main` and `background` on, the main chat folds every background category
@@ -1103,6 +1347,8 @@ export interface ChatLinesOptions {
   statusUnknown?: boolean;
   /** The latest unanswered turn is awaiting a confirming full-page transcript read before being marked empty. */
   confirmingEmpty?: boolean;
+  /** Active pending approval/decision/plan IDs so live cards stay fail-visible while settled approval rounds collapse. */
+  activePending?: ActivePendingSignals;
   /** The model the conversation was last asked to run (Session.requested_model): which model its latest replies were
    *  picked to run on, for their footers (markReplyModels, #26534). */
   asked?: string;
@@ -1151,38 +1397,78 @@ function turnLines(t: Turn, live: boolean, results?: ReadonlyMap<string, Item>, 
   if (end && user && !live && !waiting && !stale && !end.answer && !t.trailing.length && isOwnMessage(user) && !user.queued && !isLoopTick(user) &&
       !isLocalCommandTurn(user, end.steps) &&
       !end.steps.some((step) => {
-        if (step.kind === "tool" && !step.result) {
-          const { bareName, input } = readPersonaToolCall(step.use);
-          return bareName === "supervision_finish" && input?.visibility === "silent";
+        if (step.kind !== "tool") {
+          return step.kind === "visualization" || step.kind === "image" && step.item.role === "assistant";
         }
-        return step.kind === "visualization" || step.kind === "image" && step.item.role === "assistant";
+        const { bareName, input } = readPersonaToolCall(step.use);
+        // An in-flight silent supervision finish still owns the turn (no empty-response fallback yet). This is the
+        // origin/main behavior for every turn.
+        if (!step.result) return bareName === "supervision_finish" && input?.visibility === "silent";
+        // The successful silent review-tool completion exemption is limited to routed internal card-review turns so a
+        // normal user question that only calls a review tool keeps its original No-response/Retry outcome. An explicit
+        // no-op supervision_finish receipt records no disposition, so it must not take the exemption either.
+        if (step.result.is_error === true) return false;
+        if (isNoopReviewReceipt(step.result)) return false;
+        return Boolean(bareName && REVIEW_CLOSURE_TOOL_BARE_NAMES.has(bareName) && parseInternalCardReview(user));
       }) &&
       !(supervisionDisposition(ordered, results, false) === "silent" && !hasBackgroundReply(ordered, true))) {
     end.emptyResponse = true;
   }
   // what a stopped turn's notice carries (a Codex turn's total) is its last exchange's
   if (end) for (const n of t.trailing) countUsage(end, n);
+  const lastActivity = segs.findLastIndex((seg) => seg.steps.length > 0 || seg.answer);
   segs.forEach((seg, k) => {
     const opening = k === 0 && !seg.user && woke;
     // the work a wake opened is known by the wake: its row keeps its key from before its first step to its last
     if (opening) Object.assign(seg, { id: `seg:${woke.id}`, start: woke.ts });
     const active = live && k === segs.length - 1;
-    if (live && !active) seg.turnContinues = true;
+    if (live && !active) {
+      seg.turnContinues = true;
+      if (k > lastActivity) seg.turnWaiting = true;
+    }
     out.push({ kind: "segment", id: opening ? `exchange-${woke.seq}` : segmentIdentity(seg), seg, live: active });
   });
   for (const n of t.trailing) out.push({ kind: "notice", id: n.id, item: n });
   return out;
 }
 
+/** The unanswered owner segment a queued supervision/background round continues, walking back past notices, recaps,
+ *  folded supervision rounds and other queued segments absorbed into the same run. */
+function absorbedOwnerSegment(out: ChatLine[]): Segment | undefined {
+  for (let i = out.length - 1; i >= 0; i--) {
+    const line = out[i];
+    if (line.kind === "notice" || line.kind === "recaps" || line.kind === "compact" || line.kind === "supervision" || line.kind === "background_fold") continue;
+    if (line.kind === "apiError") return undefined;
+    const seg = line.seg;
+    if (seg.user?.queued) continue;
+    if (seg.user && isOwnMessage(seg.user) && !seg.answer && !seg.cut) return seg;
+    return undefined;
+  }
+  return undefined;
+}
+
+function projectTurnDisplay(opts: ChatLinesOptions) {
+  const background = opts.background === true;
+  const leaderMode = opts.main ? "legacy" : opts.leaderTimelineMode ?? "legacy";
+  // Full-caliber background folding (lib/main-chat-fold.ts, #7711): the main chat with both switches on, or a
+  // direction leader conversation in Focused view, folds every category that module names.
+  const mainFullFold = foldsMainChatBackground({ isMain: opts.main, foldBackground: background, pushGrading: opts.pushGrading });
+  const leaderFold = foldsLeaderChatBackground({ mode: leaderMode, foldBackground: background });
+  return { background, leaderMode, leaderFold, fullFold: mainFullFold || leaderFold };
+}
+
 /** The chat as lines (iOS ChatLines.lines): exchanges, the notices that opened or closed them, recaps, API errors as cards. */
 export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[] {
+  return projectChatLines(items, opts).lines;
+}
+
+// Inline groups and the rounds they contain must use the same folding decision.
+export function projectChatLines(items: Item[], opts: ChatLinesOptions) {
   const attached = attachedAgentNotices(items);
   const feed = withoutReplayedInputs(items).filter((i) => !attached.has(i.id));
-  const background = opts.background === true;
-  // Full-caliber background folding (lib/main-chat-fold.ts, #7711): the main chat with both switches on folds every
-  // category that module names, not only supervision and relayed rounds; anything else keeps the older rules exactly.
-  const fullFold = foldsMainChatBackground({ isMain: opts.main, foldBackground: background, pushGrading: opts.pushGrading });
-  const blocks = buildBlocks(foldCompactions(feed), background, fullFold);
+  const { background, leaderMode, leaderFold, fullFold } = projectTurnDisplay(opts);
+  const leaderFullLog = leaderMode === "full";
+  const blocks = buildBlocks(foldCompactions(feed), background, fullFold || leaderFullLog);
   const source = feed.at(-1);
   // The latest reply the session needs attended (a failed turn, a blocked session): never folded away by either path.
   const attentionReply = opts.latestReplyNeedsAttention && (opts.foldRoutineRelayReplies || fullFold) ? feed.findLast(isAnswerText)?.id : undefined;
@@ -1204,20 +1490,24 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
   const flush = (until?: string) => {
     if (!round) return;
     const waitingOnOwner = opts.needsYou === true && round.ordered.at(-1) === source;
-    const disposition = supervisionDisposition(round.ordered, results, round.live || waitingOnOwner, fullFold);
+    const disposition = supervisionDisposition(round.ordered, results, round.live || waitingOnOwner, fullFold, opts.activePending);
     const triage = opts.main && !round.source;
     const relay = round.source?.kind === "conversation";
-    // An absorbed round's final reply is the owner's answer: show it instead of folding it into Background activity.
-    const answersOwner = round.absorbed && !round.live && hasBackgroundReply(round.ordered, false);
+    // An absorbed round's final reply is the owner's answer, and a running live tail round stays fail-visible until settled.
+    const answersOwner = (round.live && fullFold) || (round.absorbed && !round.live && hasBackgroundReply(round.ordered, false));
     const needsAttention = attentionReply !== undefined && round.ordered.some((i) => i.id === attentionReply);
     // A finished relay round whose final reply is substantive stays readable, as with push grading off, on the other
-    // clients and in the hub's finished push, unless the owner opted in to folding routine relay replies, the round
-    // settled silent, or the model itself graded it background news (docs/assistant/assistant.md "Background rounds").
-    const relayReply = relay && !round.live && !opts.foldRoutineRelayReplies && disposition === undefined &&
+    // clients and in the hub's finished push, unless the owner opted in to folding routine relay replies, the leader
+    // conversation is in Focused view, the round settled silent, or the model itself graded it background news.
+    const relayReply = relay && !round.live && !opts.foldRoutineRelayReplies && !leaderFold && disposition === undefined &&
       hasBackgroundReply(round.ordered, false) && !sentBackgroundNews(round.ordered, results);
-    if (fullFold && !round.ownerVisible && !answersOwner && !waitingOnOwner && !needsAttention && !relayReply && disposition !== "user") {
+    const terminalError = leaderFold && round.lines.some((line) => lineError(line)?.rest);
+    if (fullFold && !terminalError && !round.ownerVisible && !answersOwner && !waitingOnOwner && !needsAttention && !relayReply && disposition !== "user") {
       // Undefined for anything fail-visible: such a round falls through to the older rules and stays open.
-      const fold = backgroundFoldCategory({ items: round.ordered, source: round.source, results });
+      const fold = backgroundFoldCategory(
+        { items: round.ordered, source: round.source, results, active: opts.activePending },
+        leaderFold ? { leaderFocused: true } : undefined,
+      );
       if (fold) {
         out.push({
           kind: "supervision", id: round.lines[0].id, lines: round.lines, live: round.live, source: round.source,
@@ -1257,22 +1547,23 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
       flush(b.turn.users[0]?.ts);
       const supervision = b.turn.users.some(isSupervisionInput);
       const source = !supervision && background
-        ? (fullFold ? fullFoldSource(b.turn.users[0]) : backgroundSource(b.turn.users[0]))
+        ? (fullFold || leaderFullLog ? fullFoldSource(b.turn.users[0]) : backgroundSource(b.turn.users[0]))
         : undefined;
-      if (supervision || source) {
-        // Taken in mid-turn right after the owner's unanswered message: that exchange went on in this round, so it is
-        // not the turn's end and never "No response returned" (a queued message of the owner's is treated the same).
-        const prev = out.at(-1);
-        const owner = b.turn.users[0].queued && prev?.kind === "segment" && prev.seg.user && isOwnMessage(prev.seg.user) &&
-          !prev.seg.answer && !prev.seg.cut ? prev.seg : undefined;
-        if (owner) delete owner.emptyResponse;
+      // Taken in mid-turn after the owner's unanswered message: that exchange went on in this round, so it is
+      // not the turn's end and never "No response returned" (a queued message of the owner's is treated the same).
+      const owner = b.turn.users[0].queued && (supervision || source) ? absorbedOwnerSegment(out) : undefined;
+      if (owner) delete owner.emptyResponse;
+      if (!leaderFullLog && (supervision || source)) {
         const ownerVisible = ownerVisibleBackgroundRound({ items: b.turn.users, source });
         round = { lines: [], ordered: [], live: false, source, absorbed: !!owner, ownerVisible };
       }
     }
     if (b.kind === "row") {
       const item = b.item;
-      if (isCompaction(item)) append([{ kind: "compact", id: item.id, item }], [item], false);
+      if (isBackgroundFoldItem(item)) {
+        flush(item.ts);
+        out.push({ kind: "background_fold", id: item.id, item });
+      } else if (isCompaction(item)) append([{ kind: "compact", id: item.id, item }], [item], false);
       else if (item.kind === "recap") append([{ kind: "recaps", id: item.id, items: [item] }], [item], false);
       else {
         // The command starts its own activity, even after a folded background round.
@@ -1291,6 +1582,7 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
   lineUsage(out, items);
   const lines = markReplyModels(markModelChanges(foldRecaps(foldAPIErrors(out)), opts.collaborationRoles), opts);
   if (background) hideScheduledPrompts(lines);
+  if (leaderMode !== "legacy") compactAutomatedInputs(lines);
   let previous: string | undefined;
   for (const line of lines) {
     if (line.kind === "supervision") {
@@ -1303,7 +1595,7 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
       ? continueSourceLabel(line.seg, previous)
       : undefined;
   }
-  return lines;
+  return { lines, inlineBackgroundFold: fullFold };
 }
 
 const KINDS = ["in", "out", "cache_read", "cache_write", "cache_write_1h"] as const;
@@ -1356,6 +1648,25 @@ function hideScheduledPrompts(lines: ChatLine[]) {
     if (line.kind === "supervision") hideScheduledPrompts(line.lines);
     const user = line.kind === "segment" ? line.seg.user : undefined;
     if (user && (user.source?.kind === "patrol" || user.source?.kind === "followup")) user.promptHidden = true;
+  }
+}
+
+const LEADER_COMPACT_SOURCES: ReadonlySet<string> = new Set([
+  "supervision", "conversation", "patrol", "scheduled_task", "followup", "extension", "notice",
+]);
+
+/** In direction leader conversations, automated inputs always render as compact single-line muted strips. */
+function compactAutomatedInputs(lines: ChatLine[]) {
+  for (const line of lines) {
+    if (line.kind === "supervision") {
+      compactAutomatedInputs(line.lines);
+      continue;
+    }
+    const user = line.kind === "segment" ? line.seg.user : undefined;
+    if (user?.source && LEADER_COMPACT_SOURCES.has(user.source.kind)) {
+      user.promotedRelay = true;
+      user.compactAutomated = true;
+    }
   }
 }
 
@@ -1412,7 +1723,7 @@ export function withSessionTurnError(
 ): ChatLine[] {
   if (!lines.length || !session) return lines;
   const raw = session.turn_error?.trim();
-  if (!raw || session.turn_error_kind === "stopped") return lines;
+  if (!raw || session.turn_error_kind === "stopped" || session.turn_error_kind === "user_stopped") return lines;
   const last = lines[lines.length - 1];
   if (last.kind === "apiError" || (last.kind === "notice" && isInterruptNotice(last.item))) return lines;
   const kind = session.turn_error_kind;
@@ -1433,8 +1744,11 @@ export function withSessionTurnError(
   const ts = session.state_since ?? session.updated_at;
   const item: Item = { id, seq, role: "assistant", kind: "text", text: raw, is_error: true, ...(ts ? { ts } : {}) };
   const errLine: ChatLine = { kind: "apiError", id, item, info: { ...parsed, reason, transient }, count: 1 };
+  // Only the trailing segment that actually carried `emptyResponse` is the failed/unanswered turn: preserve a durable
+  // `cut` marker while clearing it so aggregation never counts it as clean. A normal completed answer followed by a
+  // `no_output` session error must NOT gain `cut` (the adjacent synthetic apiError already blocks review aggregation).
   const head = last.kind === "segment" && last.seg.emptyResponse
-    ? [...lines.slice(0, -1), { ...last, seg: { ...last.seg, emptyResponse: undefined } }]
+    ? [...lines.slice(0, -1), { ...last, seg: { ...last.seg, emptyResponse: undefined, cut: true } }]
     : lines;
   return [...head, errLine];
 }

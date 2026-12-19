@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 // sessionNavigation handles targeted views on the same authorized path as ordinary transcript pages.
@@ -51,6 +52,7 @@ func (h *Hub) sessionNavigation(w http.ResponseWriter, r *http.Request, m *Machi
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	w.Header().Set("Cache-Control", "no-store")
+	telemetry.ItemsRead(r.Context(), "navigation", "")
 	session := proto.NavigationSessionID(r.PathValue("sid"))
 	if preview {
 		p := proto.InputPreviewRequest{SessionID: session, History: history, Highlights: q.Get("highlights") == "1"}
@@ -144,7 +146,7 @@ func (h *Hub) sessionItemsWindow(ctx context.Context, w http.ResponseWriter, r *
 	h.noteInlineViewPage(m.cfg.ID, string(p.SessionID), out.Items, out.History, out.MoreAfter || p.BeforeSeq > 0)
 	lang := h.requestLang(r)
 	out.Items = clientItemsCompat(lang, h.requestWants(r, featureCardRing), h.requestWants(r, featureMarkdownCloseout), h.requestWants(r, proto.FeatureToolViews), transcripttext.Items(lang, h.withInjected(out.Items)))
-	h.ttft.annotate(m.cfg.ID, string(p.SessionID), out.Items, false)
+	h.ttft.Annotate(m.cfg.ID, string(p.SessionID), out.Items, false)
 	out.Items = proto.WithoutImageData(out.Items)
 	writeItemsJSON(w, out)
 }

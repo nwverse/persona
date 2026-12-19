@@ -16,8 +16,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/sessionexec"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -28,7 +30,7 @@ var claimMethods = map[string]bool{"session.send": true, proto.MethodSessionSend
 	"session.items": true, "session.item": true, "session.image": true,
 	proto.MethodSessionInputPreviews: true, proto.MethodSessionItemsWindow: true,
 	"session.visualization": true, "session.fork": true,
-	"session.watch": true, "session.info": true, "session.interrupt": true}
+	"session.watch": true, "session.info": true, proto.MethodSessionSwarm: true, "session.interrupt": true}
 
 // awayReads are the calls the node answers itself for a session of a runtime that is away whose conversation is a
 // Claude transcript here (runtimeaway.go): its content, its info and the watch of its transcript.
@@ -43,7 +45,7 @@ var runtimeClaimTimeout = 5 * time.Second
 // runtimeFor is the runtime a hub call about session id goes to: the one listing it, else the one that listed it
 // before (an older session it no longer lists), else — for a session this machine has nothing else for (no agent, no
 // transcript) — the first connected runtime that answers for it. A session of a runtime that is not connected now is
-// refused (errRuntimeAway): it is not a Claude session to resume in a terminal. Only its content is read meanwhile
+// refused (runtimeAway): it is not a Claude session to resume in a terminal. Only its content is read meanwhile
 // when its conversation is a Claude transcript here (runtimeaway.go).
 //
 // A session none of them has, whose id is one a runtime gives its own sessions ("<runtime id>-…": Paseo's
@@ -71,9 +73,12 @@ func (n *Node) runtimeFor(ctx context.Context, method, id string) (*runtimeConn,
 		if awayReads[method] && n.runtimeTranscript(id) != "" {
 			return nil, nil // the node reads the transcript (n.file), as it does while the runtime lists the session
 		}
+		if method == proto.MethodSessionSwarm && n.hasLocalAgyConversation(id) {
+			return nil, nil
+		}
 		if claimMethods[method] || method == "session.rename" || method == "session.close" || method == "session.rewind" || method == "session.archive" || method == "session.unarchive" ||
 			method == "session.queue.edit" || method == "session.queue.send_now" {
-			return nil, errRuntimeAway(label)
+			return nil, n.runtimeAway(ctx, label)
 		}
 		return nil, nil // unwatching and the like: nothing to refuse
 	}
@@ -87,7 +92,7 @@ func (n *Node) runtimeFor(ctx context.Context, method, id string) (*runtimeConn,
 			return nil, n.runtimeGoneErr(id, gone)
 		}
 		if rt, starting := n.companionStarting(id); starting {
-			return nil, errRuntimeAway(rt)
+			return nil, n.runtimeAway(ctx, rt)
 		}
 		return nil, nil
 	}
@@ -95,7 +100,16 @@ func (n *Node) runtimeFor(ctx context.Context, method, id string) (*runtimeConn,
 		return nil, nil
 	}
 	var gone error
+	var skippedQuarantined bool
+	var quarantinedOwner *runtimeConn
 	for _, c := range conns {
+		if c.quarantined() {
+			skippedQuarantined = true
+			if quarantinedOwner == nil && c.ownsSessionPrefix(id) {
+				quarantinedOwner = c
+			}
+			continue
+		}
 		cctx, cancel := context.WithTimeout(ctx, runtimeClaimTimeout)
 		var page struct {
 			Items []json.RawMessage `json:"items"`
@@ -111,10 +125,16 @@ func (n *Node) runtimeFor(ctx context.Context, method, id string) (*runtimeConn,
 		}
 	}
 	if gone == nil {
+		if quarantinedOwner != nil {
+			return nil, runtimeextras.ErrRuntimeQuarantined(quarantinedOwner.label())
+		}
 		// The runtimes asked are others; the session's own companion has not connected yet. Nothing is remembered as
 		// unclaimed, so it is asked once it has.
 		if rt, starting := n.companionStarting(id); starting {
-			return nil, errRuntimeAway(rt)
+			return nil, n.runtimeAway(ctx, rt)
+		}
+		if skippedQuarantined {
+			return nil, nil
 		}
 	}
 	n.runtimes.unclaim(id, gone)
@@ -248,11 +268,11 @@ func (n *Node) hasOwnSession(id string) bool {
 	return false
 }
 
-// errRuntimeAway: a session of a runtime that is not connected (its app is closed, the plugin is off). Nothing was
-// sent; the hub may let the app send it again.
-func errRuntimeAway(label string) error {
-	return &rpc.Error{Message: fmt.Sprintf("%s 没有连上这台电脑的 Persona（%s 没在运行，或插件没装好），没有发出去", label, label),
-		Code: "runtime_away", Data: json.RawMessage(`{"delivered":"none"}`)}
+// runtimeAway: a session of a runtime that is not connected (its app is closed, the plugin is off, or it is restarting
+// and coming back: runtimeextras.Rejoins), worded in ctx's language (runtimeextras.Away). Nothing was sent.
+func (n *Node) runtimeAway(ctx context.Context, label string) error {
+	coming := n.runtimes != nil && n.runtimes.rejoins.Coming(label, time.Now())
+	return runtimeextras.Away(i18n.From(ctx), label, coming)
 }
 
 // errRuntimeUnsupported: a session.* call the session's runtime has nothing for (no terminal, no TUI modes, a cap it
@@ -308,6 +328,9 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 	caps := h.hello.Caps
 	h.mu.Unlock()
 	call := func(m string, p any) (json.RawMessage, error) {
+		if h.quarantined() {
+			return nil, runtimeextras.ErrRuntimeQuarantined(label)
+		}
 		timeout := runtimeCallTimeout
 		if m == "session.send" || m == proto.MethodSessionSendUnseen || m == "session.modes" {
 			timeout = runtimeSendCallTimeout(h)
@@ -419,7 +442,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
 		var retry *echoRecord
-		var previous *sendRecord
+		var previous *sessionexec.Receipt
 		if method == proto.MethodSessionSendUnseen {
 			check := n.checkEcho(ctx, p.SessionID, opts.ClientMsgID)
 			switch check.state {
@@ -433,13 +456,21 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		var said json.RawMessage // what the runtime answered: it may say the message only queued behind the turn
 		syntheticSegment := isSyntheticSegmentMsgID(opts.ClientMsgID)
-		err := n.sends.onceReplacing(opts.ClientMsgID, previous, func() error {
+		err := n.execution().Deliveries().OnceReplacing(opts.ClientMsgID, previous, func() error {
+			release, err := n.inputTurn(ctx, p.SessionID)
+			if err != nil {
+				if retry != nil {
+					return echoUnconfirmed()
+				}
+				return err
+			}
+			defer release()
 			sendFn := func() error {
 				if err := n.a2aSendReady(ctx, p.SessionID); err != nil {
 					return err
 				}
 				if h.agent() == agyAgent {
-					if err := n.agyIdleCompactBeforeInput(ctx, h, p.SessionID, p.Text, p.Images, false, false); err != nil {
+					if err := n.agyIdleCompactBeforeInput(ctx, h, p.SessionID, p.Text, p.Images, false, true); err != nil {
 						return err
 					}
 				}
@@ -453,23 +484,27 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				if h.agent() == agyAgent && caps.Model && p.Model != "" {
 					input["model"] = p.Model
 				}
-				if p.PermissionMode != "" {
+				enforceRO := h.agent() == agyAgent && n.isDispatchReadonly(p.SessionID)
+				if enforceRO {
+					if p.PermissionMode != "" && p.PermissionMode != proto.ModeDefault {
+						return runtimeModesUnsupported(ctx)
+					}
+					input["mode"] = proto.ModeDefault
+				} else if p.PermissionMode != "" {
 					input["mode"] = p.PermissionMode
 				} else if h.agent() == agyAgent && !n.runtimeAssistant(p.SessionID) {
 					if mode := agySendMode(n.runtimePermissionMode(h, p.SessionID), n.agyRuntimeMode(p.SessionID)); mode != "" {
 						input["mode"] = mode
 					}
 				}
-				if h.agent() == agyAgent && !n.runtimeAssistant(p.SessionID) && n.state != nil {
-					if st, ok := n.state.get(p.SessionID); ok && st.Launcher != "" {
-						ch, err := n.agyChannelForRuntime(ctx, h, st.Launcher)
-						if err != nil {
-							return err
-						}
-						if ch != nil {
-							input["channel"] = ch
-						}
+				launcher := ""
+				if n.state != nil {
+					if st, ok := n.state.get(p.SessionID); ok {
+						launcher = st.Launcher
 					}
+				}
+				if err := n.applyAgySessionParams(ctx, h, p.SessionID, launcher, input, enforceRO, !n.runtimeAssistant(p.SessionID)); err != nil {
+					return err
 				}
 				if h.agent() == cursorAgent && n.state != nil {
 					row, hasRow := h.row(p.SessionID)
@@ -497,16 +532,19 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				if h.agent() == agyAgent && p.SessionID != "" && !n.isAssistantSession(p.SessionID) {
 					n.prewarmMCPDiscovery(p.SessionID, false)
 				}
+				if err := admissionFrom(ctx).Check(); err != nil {
+					return err
+				}
 				sentAt := time.Now()
 				n.ttft.arm(p.SessionID, sentAt, "")
 				finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
 				out, err := call(method, input)
 				finishAgy(err, false)
-				if err != nil {
+				if err = runtimeextras.NormalizeAgyAuthError(h.agent() == agyAgent, err, runtimeextras.PickLauncher(n.ownLauncher(p.SessionID))); err != nil {
 					n.logRuntimeSendErr(h, method, p.SessionID, err)
 				}
 				said = out
-				if err == nil {
+				if err == nil && admissionFrom(ctx).Check() == nil {
 					h.clearStopCause(p.SessionID)
 					h.clearClosed(p.SessionID)
 					if h.agent() == agyAgent && n.clearAgyStopped(p.SessionID, sentAt) {
@@ -533,12 +571,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				}
 			}
 			if retry != nil {
-				// As sendUnseen: another send can start a turn while this retry waits for the input lock.
-				unlock, err := n.inputTurn(ctx, p.SessionID)
-				if err != nil {
-					return echoUnconfirmed()
-				}
-				defer unlock()
+				// The turn may have changed while waiting for prior input.
 				check := n.readEcho(ctx, p.SessionID, opts.ClientMsgID)
 				if check.state == proto.EchoSeen {
 					return nil
@@ -605,13 +638,21 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		_, err := call("session.seen", map[string]any{"session_id": p.SessionID})
 		return okResult(err), err, true
 	case "session.rename":
-		if p.Title == nil || strings.TrimSpace(*p.Title) == "" {
+		if p.Title == nil {
 			return okResult(nil), nil, true // a tab name: these sessions have no tab
+		}
+		nextTitle := strings.Join(strings.Fields(*p.Title), " ")
+		if nextTitle == "" {
+			return okResult(nil), nil, true
 		}
 		if !caps.Rename {
 			return nil, errRuntimeUnsupported(label, "改名"), true
 		}
-		_, err := call("session.rename", map[string]any{"session_id": p.SessionID, "title": strings.TrimSpace(*p.Title)})
+		_, err := call("session.rename", map[string]any{"session_id": p.SessionID, "title": nextTitle})
+		if err == nil {
+			h.setSessionManualTitle(p.SessionID, nextTitle)
+			n.publishSessionsSoon()
+		}
 		return okResult(err), err, true
 	case "session.screen":
 		status := proto.StatusUnknown
@@ -619,6 +660,9 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			status = n.agyRuntimeReadRow(h, row).Status
 		}
 		return map[string]any{"text": "", "status": status}, nil, true
+	case proto.MethodSessionSwarm:
+		res, err := n.runtimeSessionSwarm(ctx, h, p.SessionID, params)
+		return res, err, true
 	case "session.info":
 		// The counts a transcript gives are unknown here, and usage_unknown says so: the apps leave them out rather than
 		// show "0 tokens, 0 turns" (#8261). They stay zero for the apps older than that, which decode them as required
@@ -648,11 +692,6 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				}
 				info["permission_mode"], info["effort"] = mode, s.Effort
 				if h.agent() == agyAgent {
-					if conversation, ok := strings.CutPrefix(s.SessionID, agyAgent+"-"); ok {
-						if workers := n.agySwarmWorkers(conversation); len(workers) > 0 {
-							info["swarm_workers"] = workers
-						}
-					}
 					if s.ContextTokens > 0 || s.OutputTokensValue() > 0 {
 						info["context_tokens"] = int(s.ContextTokens)
 						info["output_tokens"] = int(s.OutputTokensValue())
@@ -663,6 +702,15 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 						info["context_breakdown"] = bd
 					}
 				}
+			}
+		}
+		if conv, _, ok := n.agyRuntimeConversation(h, p.SessionID); ok {
+			workers, summary := n.agySwarmInfoFor(n.agyRootForRuntime(h, conv), conv)
+			if len(workers) > 0 {
+				info["swarm_workers"] = workers
+			}
+			if summary != nil {
+				info["swarm"] = summary
 			}
 		}
 		// Not in its list (an older session it still has): what the node knows without the list.
@@ -741,22 +789,16 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
 			), true
 		}
-		if h.agent() == agyAgent && st.Launcher != "" {
-			ch, err := n.agyChannelForRuntime(ctx, h, st.Launcher)
-			if err != nil {
-				return nil, err, true
-			}
-			if ch != nil {
-				modeParams["channel"] = ch
-			}
+		if h.agent() == agyAgent && n.isDispatchReadonly(p.SessionID) && p.PermissionMode != "" {
+			return nil, runtimeModesUnsupported(ctx), true
+		}
+		if err := n.applyAgySessionParams(ctx, h, p.SessionID, st.Launcher, modeParams, false, true); err != nil {
+			return nil, err, true
 		}
 		if h.agent() == agyAgent && st.IsMain && st.RuntimeAssistant && !isInbox && !isGuest {
-			cwd := n.runtimeAssistantCwd(p.SessionID, "", st)
-			profile, err := n.runtimeWriteBoundary(ctx, h, cwd, true)
-			if err != nil {
+			if err := n.applyRuntimeWriteProfile(ctx, h, p.SessionID, "", st, modeParams); err != nil {
 				return nil, err, true
 			}
-			profile.apply(modeParams, h)
 		}
 		if isInbox {
 			cwd := n.runtimeAssistantCwd(p.SessionID, "", st)
@@ -800,7 +842,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if err == nil && len(out) > 0 {
 			_ = json.Unmarshal(out, &res)
 		}
-		if err != nil && !isInbox && !isGuest && (h.agent() == agyAgent || h.agent() == cursorAgent) && p.PermissionMode == "auto" && isRuntimeAutoModeUnavailableErr(h.agent(), err) {
+		if err != nil && !isInbox && !isGuest && (h.agent() == agyAgent || h.agent() == cursorAgent) && p.PermissionMode == "auto" && runtimeextras.IsRuntimeAutoModeUnavailableErr(h.agent(), cursorAgent, err) {
 			fallbackParams := maps.Clone(modeParams)
 			fallbackParams["permission_mode"] = proto.ModeBypass
 			out, err = call("session.modes", fallbackParams)
@@ -859,7 +901,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if err != nil {
 			return nil, err, true
 		}
-		return runtimeModesResult(out, p.PermissionMode, effectiveMode), nil, true
+		return runtimeextras.RuntimeModesResult(out, p.PermissionMode, effectiveMode), nil, true
 	case "session.queue.edit":
 		if !caps.QueueEdit || strings.Contains(p.SessionID, subagentSep) {
 			return nil, errRuntimeUnsupported(label, "这个操作"), true
@@ -890,9 +932,17 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		n.invalidateRuntimeReadFlights(p.SessionID)
 		defer n.invalidateRuntimeReadFlights(p.SessionID)
+		sendNowParams := map[string]any{"session_id": p.SessionID, "stop_background": p.StopBackground}
+		if h.agent() == agyAgent && n.state != nil {
+			if st, ok := n.state.get(p.SessionID); ok && st.IsMain && st.RuntimeAssistant && st.Origin != originInbox && st.Guest == nil {
+				if err := n.applyRuntimeWriteProfile(ctx, h, p.SessionID, "", st, sendNowParams); err != nil {
+					return nil, err, true
+				}
+			}
+		}
 		sentAt := time.Now()
 		finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
-		_, err := call(method, map[string]any{"session_id": p.SessionID, "stop_background": p.StopBackground})
+		_, err := call(method, sendNowParams)
 		finishAgy(err, false)
 		if err != nil {
 			return nil, n.runtimeBackgroundRefusal(ctx, p.SessionID, err), true
@@ -995,7 +1045,7 @@ func (n *Node) handOver(ctx context.Context, from *runtimeConn, id string, param
 		if time.Since(asked) > 2*time.Second {
 			asked = time.Now()
 			for _, c := range n.runtimes.ready() {
-				if c == from {
+				if c == from || c.quarantined() {
 					continue
 				}
 				cctx, cancel := context.WithTimeout(ctx, runtimeClaimTimeout)
@@ -1202,6 +1252,9 @@ func (g *runtimeItemsFlightGroup) do(ctx context.Context, key runtimeItemsFlight
 }
 
 func (n *Node) callRuntimeSessionItems(ctx context.Context, h *runtimeConn, label string, p runtimeCallParams, params json.RawMessage) (json.RawMessage, error) {
+	if h.quarantined() {
+		return nil, runtimeextras.ErrRuntimeQuarantined(label)
+	}
 	backfill := isRuntimeBackfillItems(p)
 	if !backfill && !isRuntimeGenerationProbe(p) {
 		defer n.enterRuntimeForeground(h)()
@@ -1303,42 +1356,4 @@ func (n *Node) processRuntimeItemsPayload(sessionID string, raw json.RawMessage,
 		return raw
 	}
 	return out
-}
-
-// isRuntimeAutoModeUnavailableErr reports whether a runtime rejected permission_mode=auto because auto mode is
-// unsupported or unavailable (so ordinary non-inbox/non-guest sessions may fall back to bypassPermissions).
-func isRuntimeAutoModeUnavailableErr(agent string, err error) bool {
-	if isAgyAutoModeUnavailableErr(err) {
-		return true
-	}
-	if err == nil || agent != cursorAgent {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unsupported permission mode: auto")
-}
-
-// runtimeModesResult builds the node's session.modes reply for a runtime call, preserving any fields returned by the
-// runtime (model, effort, permission_mode) and adding applied/changed metadata so the hub and apps see the effective
-// mode rather than an empty {"ok":true}.
-func runtimeModesResult(out json.RawMessage, requestedMode, resolvedMode string) map[string]any {
-	reply := map[string]any{}
-	if len(out) > 0 {
-		_ = json.Unmarshal(out, &reply)
-	}
-	reply["ok"] = true
-	effectiveMode := strings.TrimSpace(resolvedMode)
-	if effectiveMode == "" {
-		effectiveMode = strings.TrimSpace(requestedMode)
-	}
-	if effectiveMode != "" {
-		reply["permission_mode"] = effectiveMode
-		if _, has := reply["applied"]; !has {
-			reply["applied"] = "now"
-		}
-		if _, has := reply["changed"]; !has {
-			reply["changed"] = true
-		}
-	}
-	return reply
 }

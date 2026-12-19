@@ -185,7 +185,7 @@ func TestEngineSwitchIsPendingUntilCancelled(t *testing.T) {
 	if got := drove(f); len(got) != 0 {
 		t.Fatalf("picking drove the terminal: %q", got)
 	}
-	ps := rowOf(t, n, sidA).PendingSwitch
+	ps := rowOf(t, n, sidA).PendingSwitchValue()
 	if ps == nil || ps.Launcher != "cx" || ps.Agent != "codex" || ps.Model != "gpt-6" || ps.Effort != "high" || ps.At.IsZero() {
 		t.Fatalf("row's pending switch = %+v", ps)
 	}
@@ -214,7 +214,7 @@ func TestEngineSwitchRefusals(t *testing.T) {
 		{"launcher not on this computer", nil, map[string]any{"launcher": "nowhere"}, proto.CodeSwitchLauncherMissing},
 		{"an assistant conversation", func(t *testing.T, n *Node, f *fakeHerdr, cwd string) {
 			n.mu.Lock()
-			n.procs[sidA] = &assistantProc{}
+			n.processes.Register(sidA, "", &assistantProc{})
 			n.mu.Unlock()
 		}, map[string]any{"launcher": "cx"}, proto.CodeSwitchUnsupported},
 		{"a runtime's session", func(t *testing.T, n *Node, f *fakeHerdr, cwd string) {
@@ -608,7 +608,7 @@ func TestJoinStretches(t *testing.T) {
 		// resumed outside Persona's panes (an external Codex CLI, the Codex App) after the conversation moved on
 		{"used since the conversation left it", proto.Session{Status: proto.StatusDone, SourceKind: "codex_history",
 			UpdatedAt: t1.Add(10 * time.Minute)}, false},
-		{"switching on", proto.Session{Status: proto.StatusIdle, Starting: true, PendingSwitch: switching}, true},
+		{"switching on", proto.Session{Status: proto.StatusIdle, Starting: true, SessionPending: &proto.SessionPending{PendingSwitch: switching}}, true},
 		{"starting", proto.Session{Status: proto.StatusIdle, Starting: true}, false},
 	} {
 		tc.row.SessionID = sidA
@@ -676,16 +676,7 @@ func TestSwitchShareKeepsTheRecordOfTheSessionAnEngineSwitchStarts(t *testing.T)
 // launcher that names none is not a model, so the block names none then.
 func TestLauncherDefaultModelSkipsThePlaceholder(t *testing.T) {
 	n, _ := testNode(t)
-	launcherCache.Lock()
-	oldAt, oldList := launcherCache.at, launcherCache.list
-	launcherCache.at = time.Now()
-	launcherCache.list = []proto.Launcher{{Name: "codex", Model: "默认", Agent: "codex"}, {Name: "cx", Model: "gpt-6", Agent: "codex"}} // i18n-ignore: the node's own placeholder
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = oldAt, oldList
-		launcherCache.Unlock()
-	})
+	shellLaunchersOf(t, proto.Launcher{Name: "codex", Model: "默认", Agent: "codex"}, proto.Launcher{Name: "cx", Model: "gpt-6", Agent: "codex"}) // i18n-ignore: the node's own placeholder
 	if got := n.launcherDefaultModel("codex"); got != "" {
 		t.Errorf("the placeholder came back as a model: %q", got)
 	}
@@ -1329,7 +1320,7 @@ func TestTookUpAgain(t *testing.T) {
 func TestEngineSwitchLooksAgainBeforeTheQuit(t *testing.T) {
 	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := codexSwitchNode(t)
-	unlock := n.typing.lock(sidA) // a message to it going in
+	unlock := n.execution().Writes().Take(sidA) // a message to it going in
 	t.Cleanup(unlock)
 	n.state.setPendingSwitch(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
 	// The last look before the quit reads the pane a second time: by then sidA runs in another pane.

@@ -32,19 +32,34 @@ import {
   acceptanceRecheckReasonKey,
   parseAcceptanceRecheck
 } from '../core/AcceptVerifications';
+import {
+  parsePrerequisitePlanTaskRaw,
+  parsePrerequisiteTodoRaw,
+  resolveHandoffPrerequisites,
+  type HandoffPrerequisiteCopy,
+  type PrerequisitePlanTaskInput,
+  type PrerequisiteTodoInput
+} from '../core/HandoffPrerequisites';
 import type { CardDeliverableLink } from '../core/CardLinks';
 import { extractBriefRowDeliverables } from '../core/CardLinks';
 import type {
+  BlockedDecisionControlState,
   CardActionState,
   DecisionCardActions,
   ReplyDraftCardActions,
   WriteBackCardActions
 } from '../core/CardActions';
 import {
+  DecisionEvidenceRetryTracker,
+  changedDecisionEvidenceUrls,
+  decisionEvidenceShotsKey
+} from '../core/DecisionEvidenceState';
+import {
   blockedDecisionChoice,
   classifyRecordedDelivery,
   foldCardText,
   outwardSafeMarkdown,
+  resolveBlockedDecisionControls,
   resolveBlockedDecisionRound,
   resolveDecisionCardActions,
   resolveReplyDraftCardActions,
@@ -257,7 +272,11 @@ export struct AssistantCards {
   @Local private enlargedImageKey: string = '';
   private decisionImageOrder: string[] = [];
   private decisionImagesUnmounted: boolean = false;
+  private decisionImagesGeneration: number = 0;
   private loadingDecisionImageKeys: Set<string> = new Set<string>();
+  private loadingDecisionImageTokens: Map<string, number> = new Map<string, number>();
+  private decisionEvidenceTracker: DecisionEvidenceRetryTracker = new DecisionEvidenceRetryTracker();
+  private decisionShotsKeys: Map<string, string> = new Map<string, string>();
   private cachedSupersededTodos: readonly Record<string, Object>[] | undefined = undefined;
   private cachedSupersededViews: Record<string, Object> | undefined = undefined;
   private cachedSupersededAt: number = 0;
@@ -664,6 +683,32 @@ export struct AssistantCards {
     return '';
   }
 
+  private blockedControlsFor(entryId: string, todo: Record<string, Object>): BlockedDecisionControlState {
+    const ask = Wire.object(todo, 'ask');
+    const roundKey = this.feed.decisionRoundKey(entryId, Wire.text(ask, 'asked_at'));
+    const dismissAction = this.decisionActionsFor(todo, true).dismiss;
+    return resolveBlockedDecisionControls({
+      blocked: true,
+      canApprove: this.model.canApprove(),
+      busy: this.feed.decisionOutcome(roundKey) === 'busy',
+      sending: this.feed.decisionReplyState(roundKey) === 'sending',
+      hasDismiss: Boolean(dismissAction),
+      dismissDisabled: dismissAction?.disabled === true,
+      hasTerminal: this.hasBlockedTerminalTarget(todo)
+    });
+  }
+
+  // Canonical atomic handler name required by native_host_guard.py (matches Web #34432 DecisionRow.tsx).
+  private dismiss(entryId: string, todo: Record<string, Object>): void {
+    const controls = this.blockedControlsFor(entryId, todo);
+    if (!this.model.canApprove() || !controls.canDismiss) return;
+    const todoId = Wire.text(todo, 'id') || entryId;
+    const askedAt = Wire.text(Wire.object(todo, 'ask'), 'asked_at');
+    if (!todoId || !askedAt) return;
+    // Empty askId targets the blocked round; blockedRound=true records supervisor handoff.
+    void this.feed.dismissTodoDecision(todoId, askedAt, '', true).catch(() => {});
+  }
+
   private async resendBlockedDecision(todo: Record<string, Object>): Promise<boolean> {
     const id = Wire.text(todo, 'id');
     const ask = Wire.object(todo, 'ask');
@@ -897,7 +942,11 @@ export struct AssistantCards {
     this.decisionImageOrder = [];
     this.decisionImageFailed = {};
     this.decisionImageAttempt = {};
+    this.decisionImagesGeneration++;
     this.loadingDecisionImageKeys.clear();
+    this.loadingDecisionImageTokens.clear();
+    this.decisionEvidenceTracker.clearScope();
+    this.decisionShotsKeys.clear();
     this.enlargedImageKey = '';
     this.enlargedImageUrl = '';
     this.enlargedImageOpen = false;
@@ -911,8 +960,71 @@ export struct AssistantCards {
     this.decisionImageFailed = failNext;
   }
 
-  private async decodeDecisionImageBytes(cacheKey: string, bytes: ArrayBuffer, scope: string): Promise<void> {
-    if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) return;
+  private isDecisionImageRequestCurrent(cacheKey: string, scope: string, loadGen: number, reqToken: number): boolean {
+    return !this.decisionImagesUnmounted &&
+      this.active &&
+      this.trayScope() === scope &&
+      this.decisionImagesGeneration === loadGen &&
+      this.loadingDecisionImageTokens.get(cacheKey) === reqToken;
+  }
+
+  private retireDecisionImageBaseKey(scope: string, baseKey: string): void {
+    this.decisionEvidenceTracker.resetForManualRetry(scope, baseKey);
+    const keyPrefix = baseKey + '#';
+    const dropLoading: string[] = [];
+    this.loadingDecisionImageKeys.forEach((k: string) => {
+      if (k.startsWith(keyPrefix)) dropLoading.push(k);
+    });
+    for (let i = 0; i < dropLoading.length; i++) {
+      this.loadingDecisionImageKeys.delete(dropLoading[i]);
+      this.loadingDecisionImageTokens.delete(dropLoading[i]);
+    }
+    const dropPixels: image.PixelMap[] = [];
+    const nextPixels: Record<string, image.PixelMap> = {};
+    let droppedPixel = false;
+    Object.keys(this.decisionImagePixels).forEach((k: string) => {
+      if (k.startsWith(keyPrefix)) {
+        dropPixels.push(this.decisionImagePixels[k]);
+        droppedPixel = true;
+      } else {
+        nextPixels[k] = this.decisionImagePixels[k];
+      }
+    });
+    if (droppedPixel) {
+      this.decisionImagePixels = nextPixels;
+      this.decisionImageOrder = this.decisionImageOrder.filter((k: string) => !k.startsWith(keyPrefix));
+      if (this.enlargedImageKey.startsWith(keyPrefix)) this.enlargedImageKey = '';
+      for (let i = 0; i < dropPixels.length; i++) {
+        try { dropPixels[i].release(); } catch (_) {}
+      }
+    }
+    const nextFail: Record<string, boolean> = {};
+    let droppedFail = false;
+    Object.keys(this.decisionImageFailed).forEach((k: string) => {
+      if (k.startsWith(keyPrefix)) {
+        droppedFail = true;
+      } else {
+        nextFail[k] = this.decisionImageFailed[k];
+      }
+    });
+    if (droppedFail) this.decisionImageFailed = nextFail;
+    if (this.decisionImageAttempt[baseKey] !== undefined) {
+      const nextAttempt: Record<string, number> = {};
+      Object.keys(this.decisionImageAttempt).forEach((k: string) => {
+        if (k !== baseKey) nextAttempt[k] = this.decisionImageAttempt[k];
+      });
+      this.decisionImageAttempt = nextAttempt;
+    }
+  }
+
+  private async decodeDecisionImageBytes(
+    cacheKey: string,
+    bytes: ArrayBuffer,
+    scope: string,
+    loadGen: number,
+    reqToken: number
+  ): Promise<void> {
+    if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) return;
     if (!bytes || bytes.byteLength === 0) {
       this.markDecisionImageFailed(cacheKey, scope);
       return;
@@ -921,7 +1033,7 @@ export struct AssistantCards {
     let pixels: image.PixelMap | undefined = undefined;
     try {
       const info = await source.getImageInfo();
-      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) return;
+      if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) return;
       const w = info.size.width;
       const h = info.size.height;
       if (!(w > 0 && h > 0) || w * h > 40000000) throw new Error('preview_unavailable');
@@ -929,7 +1041,7 @@ export struct AssistantCards {
       pixels = await source.createPixelMap({
         desiredSize: { width: Math.max(1, Math.round(w * factor)), height: Math.max(1, Math.round(h * factor)) }
       });
-      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
+      if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) {
         try { pixels.release(); } catch (_) {}
         pixels = undefined;
         return;
@@ -983,44 +1095,109 @@ export struct AssistantCards {
 
   private ensureVisualShotLoaded(todoId: string, shot: VisualEvidenceScreenshot): void {
     if (!shot.imageUrl || this.decisionImagesUnmounted) return;
-    const attempt = this.decisionImageAttempt['vs:' + todoId + ':' + shot.imageUrl] || 0;
-    const cacheKey = 'vs:' + todoId + ':' + shot.imageUrl + '#' + String(attempt);
-    if (this.decisionImagePixels[cacheKey] || this.decisionImageFailed[cacheKey] || this.loadingDecisionImageKeys.has(cacheKey)) return;
-    this.loadingDecisionImageKeys.add(cacheKey);
+    const baseKey = 'vs:' + todoId + ':' + shot.imageUrl;
     const scope = this.trayScope();
-    void this.feed.fetchDecisionVisualImageBytes(todoId, shot.imageUrl).then(async (bytes: ArrayBuffer | undefined) => {
-      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) return;
-      if (bytes) {
-        await this.decodeDecisionImageBytes(cacheKey, bytes, scope);
-      } else {
+    const attempt = this.decisionImageAttempt[baseKey] || 0;
+    const cacheKey = baseKey + '#' + String(attempt);
+    if (this.decisionImagePixels[cacheKey] || this.loadingDecisionImageKeys.has(cacheKey)) return;
+    if (!this.decisionEvidenceTracker.shouldFetch(scope, baseKey)) return;
+    if (this.decisionImageFailed[cacheKey]) {
+      const cleanFail: Record<string, boolean> = {};
+      Object.keys(this.decisionImageFailed).forEach((k: string) => {
+        if (k !== cacheKey) cleanFail[k] = this.decisionImageFailed[k];
+      });
+      this.decisionImageFailed = cleanFail;
+    }
+    const loadGen = this.decisionImagesGeneration;
+    const reqToken = this.decisionEvidenceTracker.markLoading(scope, baseKey);
+    this.loadingDecisionImageKeys.add(cacheKey);
+    this.loadingDecisionImageTokens.set(cacheKey, reqToken);
+    void this.feed.fetchDecisionVisualImageResult(todoId, shot.imageUrl).then(async (res) => {
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+        this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
+        return;
+      }
+      if (res.bytes) {
+        await this.decodeDecisionImageBytes(cacheKey, res.bytes, scope, loadGen, reqToken);
+        if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) {
+          this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
+          return;
+        }
+        if (this.decisionImagePixels[cacheKey]) {
+          this.decisionEvidenceTracker.markLoaded(scope, baseKey, reqToken);
+        } else if (this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, true, Date.now(), reqToken)) {
+          this.markDecisionImageFailed(cacheKey, scope);
+        }
+      } else if (this.decisionEvidenceTracker.markFailed(scope, baseKey, res.status, res.permanent, Date.now(), reqToken)) {
         this.markDecisionImageFailed(cacheKey, scope);
       }
     }).catch(() => {
-      this.markDecisionImageFailed(cacheKey, scope);
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+        this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
+        return;
+      }
+      if (this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, false, Date.now(), reqToken)) {
+        this.markDecisionImageFailed(cacheKey, scope);
+      }
     }).finally(() => {
-      this.loadingDecisionImageKeys.delete(cacheKey);
+      if (this.loadingDecisionImageTokens.get(cacheKey) === reqToken) {
+        this.loadingDecisionImageTokens.delete(cacheKey);
+        this.loadingDecisionImageKeys.delete(cacheKey);
+      }
     });
   }
 
   private ensureInlineImageLoaded(todoId: string, machineId: string, filePath: string): void {
     if (!machineId || !filePath || this.decisionImagesUnmounted) return;
-    const attemptKey = 'in:' + todoId + ':' + machineId + ':' + filePath;
-    const attempt = this.decisionImageAttempt[attemptKey] || 0;
-    const cacheKey = attemptKey + '#' + String(attempt);
-    if (this.decisionImagePixels[cacheKey] || this.decisionImageFailed[cacheKey] || this.loadingDecisionImageKeys.has(cacheKey)) return;
-    this.loadingDecisionImageKeys.add(cacheKey);
+    const baseKey = 'in:' + todoId + ':' + machineId + ':' + filePath;
     const scope = this.trayScope();
-    void this.feed.fetchDecisionMachineImageBytes(machineId, filePath).then(async (bytes: ArrayBuffer | undefined) => {
-      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) return;
-      if (bytes) {
-        await this.decodeDecisionImageBytes(cacheKey, bytes, scope);
-      } else {
+    const attempt = this.decisionImageAttempt[baseKey] || 0;
+    const cacheKey = baseKey + '#' + String(attempt);
+    if (this.decisionImagePixels[cacheKey] || this.loadingDecisionImageKeys.has(cacheKey)) return;
+    if (!this.decisionEvidenceTracker.shouldFetch(scope, baseKey)) return;
+    if (this.decisionImageFailed[cacheKey]) {
+      const cleanFail: Record<string, boolean> = {};
+      Object.keys(this.decisionImageFailed).forEach((k: string) => {
+        if (k !== cacheKey) cleanFail[k] = this.decisionImageFailed[k];
+      });
+      this.decisionImageFailed = cleanFail;
+    }
+    const loadGen = this.decisionImagesGeneration;
+    const reqToken = this.decisionEvidenceTracker.markLoading(scope, baseKey);
+    this.loadingDecisionImageKeys.add(cacheKey);
+    this.loadingDecisionImageTokens.set(cacheKey, reqToken);
+    void this.feed.fetchDecisionMachineImageResult(machineId, filePath).then(async (res) => {
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+        this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
+        return;
+      }
+      if (res.bytes) {
+        await this.decodeDecisionImageBytes(cacheKey, res.bytes, scope, loadGen, reqToken);
+        if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) {
+          this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
+          return;
+        }
+        if (this.decisionImagePixels[cacheKey]) {
+          this.decisionEvidenceTracker.markLoaded(scope, baseKey, reqToken);
+        } else if (this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, true, Date.now(), reqToken)) {
+          this.markDecisionImageFailed(cacheKey, scope);
+        }
+      } else if (this.decisionEvidenceTracker.markFailed(scope, baseKey, res.status, res.permanent, Date.now(), reqToken)) {
         this.markDecisionImageFailed(cacheKey, scope);
       }
     }).catch(() => {
-      this.markDecisionImageFailed(cacheKey, scope);
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+        this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
+        return;
+      }
+      if (this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, false, Date.now(), reqToken)) {
+        this.markDecisionImageFailed(cacheKey, scope);
+      }
     }).finally(() => {
-      this.loadingDecisionImageKeys.delete(cacheKey);
+      if (this.loadingDecisionImageTokens.get(cacheKey) === reqToken) {
+        this.loadingDecisionImageTokens.delete(cacheKey);
+        this.loadingDecisionImageKeys.delete(cacheKey);
+      }
     });
   }
 
@@ -1028,6 +1205,28 @@ export struct AssistantCards {
     const todoId = Wire.text(todo, 'id');
     if (!todoId || !this.active || this.decisionImagesUnmounted) return;
     const shots = this.visualScreenshotsFor(todoId, todo);
+    const scope = this.trayScope();
+    const scopeKey = scope + ':' + todoId;
+    const nextShotsKey = decisionEvidenceShotsKey(shots);
+    const prevShotsKey = this.decisionShotsKeys.get(scopeKey);
+    if (prevShotsKey !== nextShotsKey) {
+      if (prevShotsKey !== undefined) {
+        const changedUrls = changedDecisionEvidenceUrls(prevShotsKey, nextShotsKey);
+        for (let i = 0; i < changedUrls.length; i++) {
+          this.retireDecisionImageBaseKey(scope, 'vs:' + todoId + ':' + changedUrls[i]);
+        }
+      }
+      this.decisionShotsKeys.delete(scopeKey);
+      this.decisionShotsKeys.set(scopeKey, nextShotsKey);
+      while (this.decisionShotsKeys.size > 128) {
+        const dropKeys: string[] = [];
+        this.decisionShotsKeys.forEach((_val: string, k: string) => {
+          if (dropKeys.length === 0) dropKeys.push(k);
+        });
+        if (dropKeys.length === 0) break;
+        this.decisionShotsKeys.delete(dropKeys[0]);
+      }
+    }
     for (let i = 0; i < shots.length; i++) {
       if (shots[i].hasFetchableImage && shots[i].imageUrl) {
         this.ensureVisualShotLoaded(todoId, shots[i]);
@@ -1055,6 +1254,8 @@ export struct AssistantCards {
     const prevAttempt = this.decisionImageAttempt[baseKey] || 0;
     const prevCacheKey = baseKey + '#' + String(prevAttempt);
     this.loadingDecisionImageKeys.delete(prevCacheKey);
+    this.loadingDecisionImageTokens.delete(prevCacheKey);
+    this.decisionEvidenceTracker.resetForManualRetry(this.trayScope(), baseKey);
     const prevPixel = this.decisionImagePixels[prevCacheKey];
     if (prevPixel) {
       const nextPixels: Record<string, image.PixelMap> = {};
@@ -1829,8 +2030,9 @@ export struct AssistantCards {
             .fontColor($r('sys.color.font_secondary'))
         }.width('100%')
         ForEach(this.planTasks(item), (task: Record<string, Object>, index: number) => {
-          this.plannedTask(task, index, this.planState(item) === 'started' ? this.planReceiptAt(item) : '')
-        }, (task: Record<string, Object>, index: number) => this.planTaskKey(task, index) + ':' + this.planState(item))
+          this.plannedTask(item, task, index, this.planState(item) === 'started' ? this.planReceiptAt(item) : '')
+        }, (task: Record<string, Object>, index: number) => this.planTaskKey(task, index) + ':' + this.planState(item) + ':' +
+          this.planTaskPrerequisiteText(item, task, this.planState(item) === 'started' ? this.planReceiptAt(item) : ''))
         if (this.planState(item) === 'started') {
           this.planSettledSection(item)
         }
@@ -1912,6 +2114,8 @@ export struct AssistantCards {
       this.taskBriefSource(task).join('\u001f'),
       Wire.text(task, 'launcher'),
       Wire.text(task, 'todo_id'),
+      JSON.stringify(task['prerequisites']),
+      JSON.stringify(task['after']),
       JSON.stringify(task['resolved']),
       JSON.stringify(task['dispatch']),
       Wire.text(task, 'prompt'),
@@ -1919,7 +2123,45 @@ export struct AssistantCards {
     ].join('\u001e'));
   }
 
-  @Builder plannedTask(task: Record<string, Object>, index: number, receiptAt: string) {
+  private planTaskPrerequisiteText(item: Record<string, Object>, task: Record<string, Object>, receiptAt: string): string {
+    if (!receiptAt || Wire.bool(task, 'skipped') || Object.keys(Wire.object(task, 'covered_by')).length > 0) return '';
+    const todoId = Wire.text(task, 'todo_id');
+    const todoRaw: Record<string, Object> = todoId ? this.dispatchTodo(todoId) : Wire.payload([], []);
+    if (Object.keys(todoRaw).length > 0) {
+      if (receiptDispatchLink(todoRaw, receiptAt)) return '';
+      const agents = Wire.rows(todoRaw, 'agents');
+      for (const agent of agents) {
+        if (Wire.text(agent, 'machine_id') && Wire.text(agent, 'session_id') && !Wire.text(agent, 'start_error')) return '';
+      }
+    }
+    const siblings: PrerequisitePlanTaskInput[] = [];
+    for (const row of this.planTasks(item)) {
+      const parsed = parsePrerequisitePlanTaskRaw(row);
+      if (parsed) siblings.push(parsed);
+    }
+    const loadedTodos: PrerequisiteTodoInput[] = [];
+    for (const row of this.allFeedTodos()) {
+      const parsed = parsePrerequisiteTodoRaw(row);
+      if (parsed) loadedTodos.push(parsed);
+    }
+    const copy: HandoffPrerequisiteCopy = {
+      waitingStatus: tr('activity_waiting_prerequisites'),
+      waitingForTemplate: tr('activity_waiting_for_prerequisites'),
+      waitingForMoreTemplate: tr('activity_waiting_for_prerequisites_more'),
+      listSeparator: tr('activity_list_separator')
+    };
+    const result = resolveHandoffPrerequisites(
+      parsePrerequisiteTodoRaw(todoRaw),
+      parsePrerequisitePlanTaskRaw(task),
+      siblings,
+      loadedTodos,
+      copy
+    );
+    if (!result.waiting) return '';
+    return result.detailLine ? result.statusText + ' · ' + result.detailLine : result.statusText;
+  }
+
+  @Builder plannedTask(item: Record<string, Object>, task: Record<string, Object>, index: number, receiptAt: string) {
     Column({ space: Tokens.page }) {
       Text((index + 1).toString() + '. ' + Wire.text(task, 'title', tr('assistant_feed_task')))
         .fontSize(Tokens.typeSize('pageTitle', this.environment.isCompactSlab))
@@ -1929,6 +2171,14 @@ export struct AssistantCards {
         .fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
       if (this.planDispatchLabel(task, receiptAt)) {
         DispatchBindingLine({ binding: this.planDispatchLabel(task, receiptAt), compact: this.environment.isCompactSlab })
+      }
+      if (this.planTaskPrerequisiteText(item, task, receiptAt)) {
+        Text(this.planTaskPrerequisiteText(item, task, receiptAt))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary).width('100%')
+          .id('assistant.plan.task.prerequisites.' + String(index))
       }
       Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.gap) } }) {
         if (Wire.text(task, 'machine')) Text(this.machineLabel(Wire.text(task, 'machine')))
@@ -2892,14 +3142,22 @@ export struct AssistantCards {
                 .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
-                .enabled(
-                  this.model.canApprove() &&
-                  this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'busy' &&
-                  this.feed.decisionReplyState(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'sending'
-                )
+                .enabled(this.blockedControlsFor(entry.id, todo).canResend)
                 .onClick(() => { void this.resendBlockedDecision(todo); })
                 .accessibilityText(tr('w44c_resend_answer').replace('{answer}', this.blockedChoiceFor(todo)))
                 .id('tray.decision.blocked_resend.' + entry.id)
+              if (this.blockedControlsFor(entry.id, todo).showInlineDismiss) {
+                Button(tr('card_action_dismiss'), { type: ButtonType.Capsule })
+                  .attributeModifier(ButtonStyles.secondaryFor(this.environment.isCompactSlab))
+                  .constraintSize({ minHeight: Tokens.touch })
+                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .enabled(this.blockedControlsFor(entry.id, todo).canDismiss)
+                  .onClick(() => this.dismiss(entry.id, todo))
+                  .accessibilityText(tr('card_action_dismiss') + ': ' + this.blockedChoiceFor(todo))
+                  .id('tray.decision.blocked_dismiss.' + entry.id)
+              }
               if (this.hasBlockedTerminalTarget(todo)) {
                 Button(tr('screen_view_terminal'), { type: ButtonType.Capsule })
                   .attributeModifier(ButtonStyles.secondaryFor(this.environment.isCompactSlab))
@@ -3866,8 +4124,8 @@ export struct AssistantCards {
   @Builder decisionArrow(next:boolean) {
     Button({type:ButtonType.Normal}) {
       Stack() {
-        PhoneOutlineIcon({name:'decisionChevron',color:Colors.systemControls && Colors.styleID==='glass' && !this.canMoveDecision(next) ?
-          $r('app.color.decision_pager_disabled') : Colors.ink})
+        PhoneOutlineIcon({name:'decisionChevron',color:this.canMoveDecision(next) ? Colors.ink :
+          (Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.decision_pager_disabled') : Colors.secondary)})
           .rotate({angle:next ? -90 : 90}).scale({x:Math.min(this.environment.fontScale,Tokens.interfaceScaleFor(13)),
             y:Math.min(this.environment.fontScale,Tokens.interfaceScaleFor(13))})
       }.width(this.metric(28)).height(this.metric(28))

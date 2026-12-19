@@ -87,6 +87,8 @@ type quickMeta struct {
 	sandbox      string // Codex: the turn's sandbox, which with mode (its approval policy) gives the app's mode back
 	// Only the complete scan can distinguish a model change from an effort-only acknowledgment.
 	codexModelSwitchAt time.Time
+	claudeModelSet     string // the latest /model <id> Claude Code confirmed (transcript.Meta.ClaudeModelSet)
+	claudeModelSetAt   time.Time
 	// contextTokens / contextWindow: the latest reply's input tokens and, for Codex, the window its rollout records
 	// (transcript.Meta; Session.ContextTokens / ContextWindow, #2430). Carried over from the last read when the tail
 	// holds no reply (one huge line can fill it).
@@ -185,6 +187,15 @@ func (n *Node) metaNow(path string, st os.FileInfo) quickMeta {
 }
 
 func (n *Node) meta(path string, st os.FileInfo) quickMeta {
+	return n.metaWithBG(path, st, true)
+}
+
+// metaQuick reads head+tail metadata without starting full-file bgScan work (for offline history and search discovery).
+func (n *Node) metaQuick(path string, st os.FileInfo) quickMeta {
+	return n.metaWithBG(path, st, false)
+}
+
+func (n *Node) metaWithBG(path string, st os.FileInfo, withBG bool) quickMeta {
 	n.mu.Lock()
 	m, ok := n.metas[path]
 	n.mu.Unlock()
@@ -201,7 +212,7 @@ func (n *Node) meta(path string, st os.FileInfo) quickMeta {
 		// Retention advances even when the transcript does not. The scan itself stays cached.
 		m.bgEnded = recentBackgroundEnded(m.bgEnded)
 		m.loop = activeLoop(m.loop, time.Now())
-		if m.bgWait { // the background read may be done now
+		if withBG && m.bgWait { // the background read may be done now
 			m.bg, m.loop, m.goal, m.bgWait = n.backgroundTasks(path)
 			m.wf, m.wfScript = n.bgWorkflows(path)
 			m.bgEnded = n.bgEnded(path)
@@ -233,13 +244,20 @@ func (n *Node) meta(path string, st os.FileInfo) quickMeta {
 		}
 	}
 	m.readAt = time.Now()
-	m.bg, m.loop, m.goal, m.bgWait = n.backgroundTasks(path)
-	m.wf, m.wfScript = n.bgWorkflows(path)
-	m.bgEnded = n.bgEnded(path)
-	m.ultracode, m.ultracodeAt = n.bgUltracode(path)
-	m.plan = n.bgPlan(path)
-	n.mergeModelFallback(path, &m)
-	n.mergeNamingMetadata(path, &m)
+	if withBG {
+		m.bg, m.loop, m.goal, m.bgWait = n.backgroundTasks(path)
+		m.wf, m.wfScript = n.bgWorkflows(path)
+		m.bgEnded = n.bgEnded(path)
+		m.ultracode, m.ultracodeAt = n.bgUltracode(path)
+		m.plan = n.bgPlan(path)
+		n.mergeModelFallback(path, &m)
+		n.mergeNamingMetadata(path, &m)
+	} else {
+		if !m.titleManual && st.Size() <= bgSyncLimit {
+			n.mergeNamingMetadata(path, &m)
+		}
+		m.bgWait = true // a subsequent full n.meta call will populate bgScan state
+	}
 	n.mu.Lock()
 	current := n.metas[path]
 	m.toolLoop = current.toolLoop
@@ -310,6 +328,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		// All newly appended rows are in the tail, so it can invalidate the previous fallback itself.
 		tm.ModelFallback = prev.modelFallback
 		tm.Speed = prev.speed
+		tm.ClaudeModelSet, tm.ClaudeModelSetAt = prev.claudeModelSet, prev.claudeModelSetAt
 		if tm.Codex && prev.modelAt.After(tm.ModelAt) {
 			tm.Model, tm.ModelAt = prev.model, prev.modelAt
 		}
@@ -344,6 +363,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 			prevOpen, prevClosed := tm.TurnOpen, tm.TurnClosed
 			quickLine(line, &tm, &tail)
 			tm.ObserveSpeed(line)
+			tm.ObserveClaudeModelSet(line)
 			if tm.Codex {
 				switch {
 				case tm.TurnClosed && !prevClosed:
@@ -516,6 +536,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		}
 	}
 	m.speed = tm.Speed
+	m.claudeModelSet, m.claudeModelSetAt = tm.ClaudeModelSet, tm.ClaudeModelSetAt
 	m.version, m.versionAt, m.ultracode, m.ultracodeAt = tm.Version, tm.VersionAt, tm.Ultracode, tm.UltracodeAt
 	m.contextTokens, m.contextWindow, m.contextAt, m.cacheTTL = tm.ContextTokens, tm.ContextWindow, tm.ContextAt, tm.CacheTTL
 	m.codexContextTotal = tm.CodexContextTotal
@@ -561,6 +582,9 @@ func (n *Node) mergeNamingMetadata(path string, m *quickMeta) {
 	}
 	if sc.meta.Speed.Supersedes(m.speed) {
 		m.speed = sc.meta.Speed
+	}
+	if sc.meta.ClaudeModelSetAt.After(m.claudeModelSetAt) { // a long tool result can push it out of the tail
+		m.claudeModelSet, m.claudeModelSetAt = sc.meta.ClaudeModelSet, sc.meta.ClaudeModelSetAt
 	}
 	m.outputTokens = sc.meta.OutputTokens
 	m.contextRestartRecommended = sc.meta.ContextRestartRecommended()
@@ -710,7 +734,7 @@ func quickLine(line []byte, tm *transcript.Meta, tail *transcript.Tail) {
 			tm.LastTool = nil // a long prompt: a new turn
 			if !tm.Codex {
 				tm.TurnOpen, tm.TurnClosed = true, false
-				tm.ClaudeTurnStarted(bytes.Contains(line, []byte(`<task-notification>`))) // the last turn's error is over
+				tm.ClaudeTurnStartedFromLine(bytes.Contains(line, []byte(`<task-notification>`)), line) // the last turn's error is over
 			}
 			if !bytes.Contains(line, []byte(`"isMeta":true`)) && ts.After(tm.LastPromptAt) {
 				tm.LastPromptAt = ts

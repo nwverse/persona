@@ -3,30 +3,25 @@ package node
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
-	"path/filepath"
-	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
-
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/sessionexec"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -36,10 +31,10 @@ var errCodexNoOwner = errors.New("没有可共享的 app-server 运行入口")
 // server would only contend for the same writer lock; continue through the original owner or wait for it to disconnect.
 func codexWriterConflict(err error) error {
 	var re *codexError
-	if !errors.As(err, &re) || re.Code != -32600 || !strings.Contains(strings.ToLower(re.Message), "already has an active writer") {
+	if !errors.As(err, &re) || !codexdaemon.WriterConflict(re.Code, re.Message) {
 		return nil
 	}
-	return refusal(assistantwire.CodeCodexWriterBusy, "这个 Codex 会话正由电脑上的另一个进程写入，这次没有发送：请在原 Codex 窗口或终端里继续；如果那边已退出，等它断开后刷新再试。",
+	return refusal(assistantwire.CodeCodexWriterBusy, codexdaemon.WriterBusyMessage,
 		map[string]any{"detail": re.Error()})
 }
 
@@ -74,6 +69,7 @@ type remoteThread struct {
 	// failure / failureKind: the latest turn failed, as turn/completed said it (status failed, its error, #2185);
 	// cleared when a turn starts. Session.TurnError / TurnErrorKind, before the rollout has it.
 	failure, failureKind string
+	interrupted          bool
 	// personaTurn / startingPersonaTurn / externalTurn distinguish turns Persona started (turn/start) from turns
 	// started outside Persona (e.g. a desktop app or direct terminal client on the same app-server, #12604).
 	personaTurn         string
@@ -117,7 +113,7 @@ type codexRemote struct {
 	mu         sync.Mutex
 	threads    map[string]remoteThread
 	asks       map[string]*remoteAsk
-	joins      typingLocks
+	joins      sessionexec.Queue
 	finished   map[string]bool
 	ready      bool
 	// models: the efforts each model takes, from model/list (codex_effort.go); nil until read.
@@ -140,11 +136,10 @@ type codexRemote struct {
 	loadedSet    map[string]bool
 	loadedActive *codexLoadedFlight
 	// Bounded background join dispatcher for this app-server instance (#13578).
-	joinMu     sync.Mutex
-	joinQueue  []string
-	joinQueued map[string]bool
-	joinActive int
-	refreshWG  sync.WaitGroup
+	// The queue book lives in codexdaemon; joinMu serialises its access.
+	joinMu    sync.Mutex
+	joinBook  *codexdaemon.JoinQueue
+	refreshWG sync.WaitGroup
 }
 
 type codexLoadedFlight struct {
@@ -203,78 +198,14 @@ func (n *Node) ensureCodexRemote(ctx context.Context, spec proto.CodexServer) {
 	go c.run()
 }
 
-func rejectCodexRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-
+// The endpoint validation, socket-alias and dial cores live in
+// agentexec/codex/codexdaemon (W9-A5a); the node keeps these same-name shells
+// so call sites and white-box tests are unchanged.
 func validateCodexEndpoint(endpoint string) (string, *http.Client, error) {
-	parse := endpoint
-	if rest, ok := strings.CutPrefix(endpoint, "unix://"); ok && runtime.GOOS == "windows" {
-		parse = "unix:///" + filepath.ToSlash(rest) // C:\… is no URL; the checks below want only its query and the like
-	}
-	u, err := url.Parse(parse)
-	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", nil, errors.New("app-server 入口无效")
-	}
-	if u.Scheme == "unix" {
-		path := strings.TrimPrefix(endpoint, "unix://")
-		if !filepath.IsAbs(path) {
-			return "", nil, errors.New("Unix 入口必须是绝对路径")
-		}
-		path, err := codexSocketPath(path)
-		if err != nil {
-			return "", nil, err
-		}
-		if err := privateSocket(path); err != nil { // codex_remote_unix.go, codex_remote_windows.go
-			return "", nil, err
-		}
-		tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "unix", path)
-		}}
-		return "ws://localhost/", &http.Client{Transport: tr, CheckRedirect: rejectCodexRedirect}, nil
-	}
-	if u.Scheme != "ws" || u.Port() == "" || u.Path != "" && u.Path != "/" {
-		return "", nil, errors.New("只支持本机 Unix 或回环 WebSocket 入口")
-	}
-	ip := net.ParseIP(u.Hostname())
-	if ip == nil || !ip.IsLoopback() {
-		return "", nil, errors.New("WebSocket 入口必须是回环 IP，不能是外部地址或主机名")
-	}
-	// Never use HTTP_PROXY for a private local endpoint.
-	return endpoint, &http.Client{Transport: &http.Transport{Proxy: nil}, CheckRedirect: rejectCodexRedirect}, nil
+	return codexdaemon.ValidateEndpoint(endpoint, privateSocket)
 }
 
-// codexSocketPath is the socket a Unix control endpoint names: the path itself (0.153), or — from 0.163, where every
-// control socket is an alias — the one target Codex itself recognises as its own: a socket named after the SHA-256 of
-// the alias's canonical path in <canonical /tmp>/codex-daemon-<uid> (codex-rs uds/src/daemon_directory.rs,
-// app-server-transport unix_socket.rs). Any other symlink is refused; the alias's directory must be the user's and not
-// writable by others. The caller checks the target's own directory and mode.
-func codexSocketPath(path string) (string, error) {
-	st, err := os.Lstat(path)
-	if err != nil || st.Mode()&os.ModeSymlink == 0 {
-		return path, nil // a missing path fails the caller's checks
-	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
-	if err != nil {
-		return "", errors.New("Unix 入口不可访问")
-	}
-	if pst, err := os.Stat(parent); err != nil {
-		return "", errors.New("Unix 入口不可访问")
-	} else if !osproc.OwnedByMe(pst) || pst.Mode().Perm()&0o022 != 0 {
-		return "", errors.New("Unix 入口所在目录不属于当前用户，或别人能改")
-	}
-	tmp, err := filepath.EvalSymlinks("/tmp")
-	if err != nil {
-		return "", errors.New("Unix 入口不可访问")
-	}
-	sum := sha256.Sum256([]byte(filepath.Join(parent, filepath.Base(path))))
-	want := filepath.Join(tmp, "codex-daemon-"+strconv.Itoa(os.Geteuid()), hex.EncodeToString(sum[:]))
-	if target, err := os.Readlink(path); err != nil || target != want {
-		return "", errors.New("Unix 入口是指向别处的符号链接")
-	}
-	if _, err := os.Stat(want); err != nil {
-		return "", fmt.Errorf("Codex control socket symlink target: %w", err)
-	}
-	return want, nil
-}
+func codexSocketPath(path string) (string, error) { return codexdaemon.SocketPath(path) }
 
 func (c *codexRemote) run() {
 	reached := false // the handshake went through: the endpoint's backoff ends (codex_backoff.go)
@@ -290,7 +221,7 @@ func (c *codexRemote) run() {
 	target, client, err := validateCodexEndpoint(c.spec.Endpoint)
 	if err != nil {
 		diag := codexDiagEndpointInvalid
-		if c.spec.Endpoint == codexControlEndpoint(c.spec.Home) && codexDaemonSocketGone(c.spec.Home) != nil {
+		if c.spec.Endpoint == codexhome.ControlEndpoint(c.spec.Home) && codexDaemonSocketGone(c.spec.Home) != nil {
 			diag = codexDiagSocketGone
 		}
 		c.n.codices.setRemoteDiag(c.spec.Endpoint, diag)
@@ -307,7 +238,7 @@ func (c *codexRemote) run() {
 			}
 		}
 		diag := codexDiagUnreachable
-		if c.spec.Endpoint == codexControlEndpoint(c.spec.Home) && codexDaemonSocketGone(c.spec.Home) != nil {
+		if c.spec.Endpoint == codexhome.ControlEndpoint(c.spec.Home) && codexDaemonSocketGone(c.spec.Home) != nil {
 			diag = codexDiagSocketGone
 		}
 		c.n.codices.setRemoteDiag(c.spec.Endpoint, diag)
@@ -526,29 +457,21 @@ func (c *codexRemote) enqueueBackgroundJoins(ids []string) {
 	if c == nil || len(ids) == 0 || c.ctx.Err() != nil {
 		return
 	}
-	limit := max(codexJoinConcurrency, 1)
 	c.joinMu.Lock()
-	if c.joinQueued == nil {
-		c.joinQueued = map[string]bool{}
+	if c.joinBook == nil {
+		c.joinBook = codexdaemon.NewJoinQueue(max(codexJoinConcurrency, 1))
 	}
-	for _, id := range ids {
-		if id == "" || c.joinQueued[id] {
-			continue
-		}
-		c.joinQueued[id] = true
-		c.joinQueue = append(c.joinQueue, id)
-	}
-	for c.joinActive < limit && len(c.joinQueue) > 0 {
-		c.joinActive++
+	start := c.joinBook.Enqueue(ids)
+	c.joinMu.Unlock()
+	for range start {
 		go c.backgroundJoinWorker()
 	}
-	c.joinMu.Unlock()
 }
 
 func (c *codexRemote) backgroundJoinWorker() {
 	defer func() {
 		c.joinMu.Lock()
-		c.joinActive--
+		c.joinBook.Finish()
 		c.joinMu.Unlock()
 	}()
 	for {
@@ -556,14 +479,11 @@ func (c *codexRemote) backgroundJoinWorker() {
 			return
 		}
 		c.joinMu.Lock()
-		if len(c.joinQueue) == 0 {
-			c.joinMu.Unlock()
+		id, ok := c.joinBook.Pop()
+		c.joinMu.Unlock()
+		if !ok {
 			return
 		}
-		id := c.joinQueue[0]
-		c.joinQueue = c.joinQueue[1:]
-		delete(c.joinQueued, id)
-		c.joinMu.Unlock()
 
 		owner, t, err := c.n.codexOwner(id)
 		if err != nil || owner != c || t.joined || !c.n.cx.startJoin(id) {
@@ -589,13 +509,7 @@ type remoteThreadStatus struct {
 }
 
 func (s remoteThreadStatus) sessionStatus() string {
-	if slices.Contains(s.ActiveFlags, "waitingOnApproval") || slices.Contains(s.ActiveFlags, "waitingOnUserInput") {
-		return proto.StatusBlocked
-	}
-	if s.Type == "active" {
-		return proto.StatusWorking
-	}
-	return proto.StatusDone
+	return codexdaemon.SessionStatus(s.Type, s.ActiveFlags)
 }
 
 type remoteThreadData struct {
@@ -787,6 +701,7 @@ dispatch:
 		t.status = d.Status.sessionStatus()
 		if d.Status.Type == "active" {
 			t.archived = false
+			t.interrupted = false
 		} else {
 			t.turn = ""
 			t.partial = ""
@@ -799,6 +714,9 @@ dispatch:
 			if turn.Status == "inProgress" && turn.ID != t.ended {
 				t.turn = turn.ID
 			}
+		}
+		if len(d.Turns) > 0 && t.turn == "" && d.Status.Type != "active" {
+			t.interrupted = d.Turns[len(d.Turns)-1].Status == "interrupted"
 		}
 		next[raw] = t
 	}
@@ -846,7 +764,7 @@ dispatch:
 			t.plan = old.plan
 			if old.revision != seenRevision[raw] || old.provisional {
 				t.joined, t.archived, t.turn, t.partial, t.files, t.status, t.revision, t.buffer, t.lastDelta = old.joined, old.archived, old.turn, old.partial, old.files, old.status, old.revision, old.buffer, old.lastDelta
-				t.failure, t.failureKind, t.ended = old.failure, old.failureKind, old.ended
+				t.failure, t.failureKind, t.ended, t.interrupted = old.failure, old.failureKind, old.ended, old.interrupted
 				t.serviceTier, t.serviceTierRevision = old.serviceTier, old.serviceTierRevision
 				t.model, t.effort = old.model, old.effort // an effort just set (codex_effort.go) over a read from before it
 				t.path, t.title = old.path, old.title
@@ -904,33 +822,30 @@ dispatch:
 	return nil
 }
 
-// readOrder sorts a refresh's reads into the order they go out in, which matters only when the refresh's time cannot
-// cover them all (#12517): first the threads with a turn running or a request waiting, whose next state is the one
-// Unread and pushes wait for; then the others by when each was last read, never read first. A read the refresh's time
-// cut short does not count as read, but among threads last read at the same time goes behind those not asked, and the
-// loaded list's order breaks the remaining ties. So a thread left unread goes ahead of those read in its place, and a
-// long loaded list does not cut the same threads on every refresh. Callers hold c.mu.
+// readOrder builds each read's busy/read/cut facts under c.mu and delegates
+// the stable ordering to codexdaemon.SortReadOrder (W9-A5a). Callers hold c.mu.
 func (c *codexRemote) readOrder(reads []string) {
-	busy := func(raw string) bool {
-		status := c.threads[raw].status
-		return status == proto.StatusWorking || status == proto.StatusBlocked
-	}
-	slices.SortStableFunc(reads, func(a, b string) int {
-		if x, y := busy(a), busy(b); x != y {
-			if x {
-				return -1
-			}
-			return 1
+	facts := make(map[string]codexdaemon.ReadFact, len(reads))
+	for _, raw := range reads {
+		t := c.threads[raw]
+		se := c.seen[raw]
+		facts[raw] = codexdaemon.ReadFact{
+			Busy: t.status == proto.StatusWorking || t.status == proto.StatusBlocked,
+			Read: se.read,
+			Cut:  se.cut,
 		}
-		sa, sb := c.seen[a], c.seen[b]
-		return cmp.Or(sa.read.Compare(sb.read), sa.cut.Compare(sb.cut))
-	})
+	}
+	codexdaemon.SortReadOrder(reads, facts)
 }
 
 // ownerQueueControls are a thread's queue controls under its connected app-server owner: Edit and Delete withdraw a
-// queued submission through it for a top-level thread (#25130); Send now never goes through it.
+// queued submission for a top-level thread (#25130); Send now is enabled only when idle after an interrupted turn,
+// where Codex pauses auto-drain until thread/queue/start resumes it (#34268).
 func ownerQueueControls(c *codexRemote, t remoteThread) (edit, sendNow *bool) {
-	return proto.Bool(c.wire != nil && t.parent == ""), proto.Bool(false)
+	e, s := codexdaemon.OwnerQueueControls(
+		c.wire != nil, t.parent == "", t.interrupted, t.turn == "",
+		t.status == proto.StatusWorking, t.status == proto.StatusBlocked)
+	return proto.Bool(e), proto.Bool(s)
 }
 
 func (n *Node) codexOwner(id string) (*codexRemote, remoteThread, error) {
@@ -953,6 +868,8 @@ func (n *Node) codexSourceOwner(src codexSource) (*codexRemote, remoteThread, er
 	n.codices.mu.Unlock()
 	var owner *codexRemote
 	var thread remoteThread
+	var facts []codexdaemon.RemoteOwnerFact
+	var qualifying []*codexRemote
 	for _, c := range remotes {
 		if c.spec.Home != src.home {
 			continue
@@ -960,16 +877,27 @@ func (n *Node) codexSourceOwner(src codexSource) (*codexRemote, remoteThread, er
 		c.mu.Lock()
 		t, ok := c.threads[src.thread]
 		ready := c.ready
+		provisional := t.provisional
+		// c.wire is published under c.mu in run(); snapshot it under the same lock so the fact cannot race startup.
+		hasWire := c.wire != nil
 		c.mu.Unlock()
-		if !ready || !ok || t.provisional {
-			continue
+		facts = append(facts, codexdaemon.NewRemoteOwnerFact(c.spec.ID, src.home, ok, ready, ready && hasWire, provisional, false))
+		if ready && ok && !provisional {
+			qualifying = append(qualifying, c)
+			if owner == nil {
+				owner, thread = c, t
+			}
 		}
-		if owner != nil {
-			return nil, remoteThread{}, errCodexMultipleOwners
-		}
-		owner, thread = c, t
 	}
-	if owner == nil {
+	// The ambiguity/none decision is the codexdaemon owner-lookup rule (W9-A5a).
+	selection, _ := codexdaemon.SelectThreadOwner(src.home, src.thread, facts)
+	switch selection {
+	case codexdaemon.OwnerAmbiguous:
+		return nil, remoteThread{}, errCodexMultipleOwners
+	case codexdaemon.OwnerNone:
+		return nil, remoteThread{}, errCodexNoOwner
+	}
+	if len(qualifying) != 1 {
 		return nil, remoteThread{}, errCodexNoOwner
 	}
 	return owner, thread, nil
@@ -990,7 +918,7 @@ func (n *Node) codexSharedRemoteIn(home string, pass *codexListPass) *codexRemot
 	if home == "" {
 		return nil
 	}
-	controlEndpoint := codexControlEndpoint(home)
+	controlEndpoint := codexhome.ControlEndpoint(home)
 	n.codices.mu.Lock()
 	var candidates []*codexRemote
 	for _, c := range n.codices.remotes {
@@ -999,21 +927,19 @@ func (n *Node) codexSharedRemoteIn(home string, pass *codexListPass) *codexRemot
 		}
 	}
 	n.codices.mu.Unlock()
-	var ready []*codexRemote
+	facts := make([]codexdaemon.RemoteOwnerFact, 0, len(candidates))
+	byID := map[string]*codexRemote{}
 	for _, c := range candidates {
 		c.mu.Lock()
 		ok := c.ready && c.wire != nil
 		c.mu.Unlock()
-		if !ok {
-			continue
-		}
-		if c.spec.Endpoint == controlEndpoint {
-			return c
-		}
-		ready = append(ready, c)
+		id := c.spec.ID
+		byID[id] = c
+		facts = append(facts, codexdaemon.NewRemoteOwnerFact(id, home, false, ok, ok, false, c.spec.Endpoint == controlEndpoint))
 	}
-	if len(ready) == 1 {
-		return ready[0]
+	selection, id := codexdaemon.SelectSharedRemote(home, facts)
+	if selection == codexdaemon.OwnerOne {
+		return byID[id]
 	}
 	return nil
 }
@@ -1021,7 +947,7 @@ func (n *Node) codexSharedRemoteIn(home string, pass *codexListPass) *codexRemot
 // coldResume explicitly loads and subscribes an idle history thread on this shared app-server after the caller
 // verified no live writer or active writer lock holds it. Never called during session listing.
 func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource, cwd string) error {
-	defer c.joins.lock(id)()
+	defer c.joins.Take(id)()
 	c.mu.Lock()
 	ready, wire := c.ready, c.wire
 	existing, loaded := c.threads[src.thread]
@@ -1170,6 +1096,9 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 			t.turn = turn.ID
 		}
 	}
+	if len(d.Turns) > 0 && t.turn == "" && d.Status.Type != "active" {
+		t.interrupted = d.Turns[len(d.Turns)-1].Status == "interrupted"
+	}
 	if t.status == proto.StatusWorking || t.status == proto.StatusBlocked {
 		if !t.startingPersonaTurn && (t.personaTurn == "" || (t.turn != "" && t.turn != t.personaTurn)) {
 			t.externalTurn = true
@@ -1195,7 +1124,7 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 }
 
 func (c *codexRemote) join(ctx context.Context, id string, remember bool) error {
-	defer c.joins.lock(id)()
+	defer c.joins.Take(id)()
 	owner, t, err := c.n.codexOwnerCtx(ctx, id)
 	if err != nil || owner != c {
 		if err != nil {
@@ -1267,6 +1196,9 @@ func (c *codexRemote) join(ctx context.Context, id string, remember bool) error 
 				current.turn = turn.ID
 			}
 		}
+		if len(reply.Thread.Turns) > 0 && current.turn == "" && reply.Thread.Status.Type != "active" {
+			current.interrupted = reply.Thread.Turns[len(reply.Thread.Turns)-1].Status == "interrupted"
+		}
 		c.threads[t.id] = current
 	}
 	c.mu.Unlock()
@@ -1284,7 +1216,7 @@ func (c *codexRemote) join(ctx context.Context, id string, remember bool) error 
 }
 
 func (n *Node) attachCodex(ctx context.Context, id string) error {
-	defer n.typing.lock(id)()
+	defer n.execution().Writes().Take(id)()
 	c, _, err := n.codexOwnerCtx(ctx, id)
 	if err != nil {
 		return codexOwnerRefusal(err, "仅查看")
@@ -1333,7 +1265,7 @@ func (c *codexConn) queueInput(ctx context.Context, thread string, input []map[s
 // A lost steer response could follow a successful delivery.
 func codexNoActiveTurn(err error) bool {
 	var re *codexError
-	return errors.As(err, &re) && strings.Contains(strings.ToLower(re.Message), "no active turn")
+	return errors.As(err, &re) && codexdaemon.NoActiveTurn(re.Code, re.Message)
 }
 
 func codexSendError(err error) error {
@@ -1439,6 +1371,9 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 		if !opts.steer || blocked {
 			err := c.wire.queueInput(ctx, t.id, input)
 			if err == nil {
+				if clientID, _ := ctx.Value(sendTraceKey{}).(string); clientID != "" {
+					n.noteCodexQueued(id, c.spec.Home, t.id, clientID, codexqueue.SourceWire)
+				}
 				n.appendCodexQueueText(t.id, text)
 				n.refreshCodexQueueFromWire(c, t.id)
 				n.notifyCodex()
@@ -1574,6 +1509,7 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 	t = c.threads[t.id]
 	t.startingPersonaTurn = false
 	t.externalTurn = false
+	t.interrupted = false
 	if reply.Turn.ID != "" {
 		t.personaTurn = reply.Turn.ID
 		t.turn = reply.Turn.ID
@@ -1586,14 +1522,19 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 	return nil
 }
 
-// activeTurn reads the thread's running turn once (it began before this connection joined, so no turn/started told
-// it), and keeps it; "" when none runs or it cannot be read.
 func (c *codexRemote) activeTurn(ctx context.Context, thread string) string {
+	turn, _, _ := c.turnState(ctx, thread)
+	return turn
+}
+
+// turnState reads the thread's turns once to find an active turn or detect an idle thread whose
+// latest turn ended as interrupted (pausing Codex queue auto-drain).
+func (c *codexRemote) turnState(ctx context.Context, thread string) (string, bool, bool) {
 	var reply struct {
 		Thread remoteThreadData `json:"thread"`
 	}
 	if c.wire.call(ctx, "thread/read", map[string]any{"threadId": thread, "includeTurns": true}, &reply) != nil {
-		return ""
+		return "", false, false
 	}
 	turn := ""
 	for _, t := range reply.Thread.Turns {
@@ -1601,22 +1542,32 @@ func (c *codexRemote) activeTurn(ctx context.Context, thread string) string {
 			turn = t.ID
 		}
 	}
-	if turn != "" {
-		c.mu.Lock()
-		if t, ok := c.threads[thread]; ok && turn == t.ended {
-			turn = "" // the read is older than its end
-		} else if ok && t.turn == "" {
-			t.turn = turn
+	hasTurns := len(reply.Thread.Turns) > 0
+	interrupted := turn == "" && hasTurns && reply.Thread.Turns[len(reply.Thread.Turns)-1].Status == "interrupted"
+	c.mu.Lock()
+	if t, ok := c.threads[thread]; ok {
+		if turn != "" {
+			if turn == t.ended {
+				turn, interrupted = "", t.interrupted
+			} else if t.turn == "" {
+				t.turn, t.interrupted = turn, false
+				t.revision++
+				c.threads[thread] = t
+			}
+		} else if !hasTurns {
+			interrupted = t.interrupted
+		} else if t.turn == "" && t.interrupted != interrupted {
+			t.interrupted = interrupted
 			t.revision++
 			c.threads[thread] = t
 		}
-		c.mu.Unlock()
 	}
-	return turn
+	c.mu.Unlock()
+	return turn, interrupted, true
 }
 
 func (n *Node) interruptCodex(ctx context.Context, id string) error {
-	defer n.typing.lock(id)()
+	defer n.execution().Writes().Take(id)()
 	c, t, err := n.codexOwnerCtx(ctx, id)
 	if errors.Is(err, errCodexNoOwner) {
 		if src, ok := n.codexSource(id); ok && codexDesktopChat(src) {
@@ -1744,6 +1695,7 @@ func (c *codexRemote) message(m codexMessage) {
 		t.status = ev.Status.sessionStatus()
 		if t.status == proto.StatusWorking || t.status == proto.StatusBlocked {
 			t.archived = false
+			t.interrupted = false
 			if !t.startingPersonaTurn && (t.personaTurn == "" || (t.turn != "" && t.turn != t.personaTurn)) {
 				t.externalTurn = true
 			}
@@ -1759,7 +1711,7 @@ func (c *codexRemote) message(m codexMessage) {
 	case "thread/archived":
 		t.ended = firstNonEmpty(t.turn, t.ended)
 		t.status, t.turn, t.partial, t.buffer = proto.StatusIdle, "", "", nil
-		t.externalTurn, t.personaTurn, t.startingPersonaTurn = false, "", false
+		t.externalTurn, t.personaTurn, t.startingPersonaTurn, t.interrupted = false, "", false, false
 		t.archived = true
 		emit, refresh = true, true
 	case "thread/unarchived":
@@ -1771,7 +1723,7 @@ func (c *codexRemote) message(m codexMessage) {
 		if t.archived {
 			t.status = proto.StatusIdle
 		}
-		t.externalTurn, t.personaTurn, t.startingPersonaTurn = false, "", false
+		t.externalTurn, t.personaTurn, t.startingPersonaTurn, t.interrupted = false, "", false, false
 		emit, refresh = true, true
 	case "thread/name/updated":
 		if ev.ThreadName != nil && *ev.ThreadName != "" {
@@ -1785,11 +1737,12 @@ func (c *codexRemote) message(m codexMessage) {
 		refresh = true
 	case "thread/reverted":
 		invalidateCodexPaginated(c.spec.Home)
-		t.partial, t.failure, t.failureKind = "", "", ""
+		t.partial, t.failure, t.failureKind, t.interrupted = "", "", "", false
 		t.buffer = nil
 		emit, refresh = true, true
 	case "turn/started":
 		t.archived = false
+		t.interrupted = false
 		t.turn = ev.Turn.ID
 		t.status = proto.StatusWorking
 		if t.startingPersonaTurn || (ev.Turn.ID != "" && ev.Turn.ID == t.personaTurn) {
@@ -1824,6 +1777,7 @@ func (c *codexRemote) message(m codexMessage) {
 			t.personaTurn = ""
 			t.startingPersonaTurn = false
 			t.failure, t.failureKind = "", ""
+			t.interrupted = ev.Turn.Status == "interrupted"
 			if ev.Turn.Status == "failed" { // interrupted is the user's Esc, no failure
 				if t.failure, t.failureKind = transcript.CodexTurnError(ev.Turn.Error); t.failure == "" {
 					t.failure = transcript.CodexTurnFailed // failed with no error to say why
@@ -1912,26 +1866,11 @@ func (c *codexRemote) message(m codexMessage) {
 }
 
 func remoteInteractionID(machine, instance, generation, thread string, id json.RawMessage) string {
-	h := sha256.Sum256([]byte(machine + "\x00" + instance + "\x00" + generation + "\x00" + thread + "\x00" + codexRequestKey(id)))
-	return "codex-" + hex.EncodeToString(h[:])
+	return codexdaemon.InteractionID(machine, instance, generation, thread, codexRequestKey(id))
 }
 
-// dialCodex opens the WebSocket to an app-server endpoint through validateCodexEndpoint's target and client. status is
-// the HTTP status of a refused handshake (0 when none came back); returned is when the dial returned, taken before any
-// lock so a refusal is dated when it happened. The client is made per attempt, so its idle connections are closed
-// here: a refused handshake's connection would otherwise sit in that unreachable pool for the life of the process,
-// one per retry (5 s for a WebSocket endpoint, codex_backoff.go).
+// dialCodex is the node shell for the hardened WebSocket dial extracted into
+// codexdaemon (W9-A5a).
 func dialCodex(ctx context.Context, target string, client *http.Client) (socket *websocket.Conn, status int, returned time.Time, err error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	socket, resp, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPClient: client})
-	returned = time.Now()
-	cancel()
-	if resp != nil && resp.Body != nil {
-		resp.Body.Close()
-	}
-	client.CloseIdleConnections() // a hijacked (successful) WebSocket is not idle, so it is kept
-	if err != nil && resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
-		status = resp.StatusCode
-	}
-	return socket, status, returned, err
+	return codexdaemon.Dial(ctx, target, client)
 }

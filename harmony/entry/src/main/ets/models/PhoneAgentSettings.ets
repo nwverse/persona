@@ -1,6 +1,13 @@
 import type { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
+import {
+  governanceGuardUnconfirmedKey,
+  isAssistantProfileOwnerEditable,
+  isGovernanceGuardField,
+  verifyGovernanceGuardEcho
+} from '../core/AutomationGovernanceGuards';
 import { conversationPermissionModes } from '../core/PhoneSettingsPermissions';
+import { isValidDoneCloseMinutes, parseDoneCloseMinutes } from '../core/IdleCloseSettings';
 
 const MACHINE_PAGES: Record<string,string> = {
   'phone_agent_folders':'agent-dirs/hidden', 'phone_claude_config':'claude-settings',
@@ -9,7 +16,18 @@ const MACHINE_PAGES: Record<string,string> = {
 
 export const FOLLOW_FIELDS: Record<string,string> = {
   'start_requested_tasks':'phone_follow_start_requested', 'main_supervises_own_tasks':'phone_follow_supervise',
-  'agent_tasks':'phone_follow_agent_tasks', 'close_ended_terminals':'phone_follow_close_ended', 'agent_auto_naming':'phone_follow_naming'
+  'agent_tasks':'phone_follow_agent_tasks', 'close_ended_terminals':'phone_follow_close_ended', 'agent_auto_naming':'phone_follow_naming',
+  'park_watch_auto_approve':'park_watch_auto_approve',
+  'accept_goal_landing_check':'accept_goal_landing_check',
+  'accept_unlanded_followup_required':'accept_unlanded_followup_required',
+  'handoff_requires_structure':'handoff_requires_structure'
+};
+
+export const FOLLOW_FIELD_HINTS: Record<string,string> = {
+  'park_watch_auto_approve':'park_watch_auto_approve_hint',
+  'accept_goal_landing_check':'accept_goal_landing_check_hint',
+  'accept_unlanded_followup_required':'accept_unlanded_followup_required_hint',
+  'handoff_requires_structure':'handoff_requires_structure_hint'
 };
 
 export function agentPreferencePath(page:string, machine:string):string {
@@ -47,6 +65,7 @@ export class PhoneAgentSettings {
   private scope:string = '';
   private generation:number = -1;
   private serial:number = 0;
+  private savingSerial:number = 0;
 
   machines(model:ClientModel):ResourceRow[] {
     return model.machines.filter((row:ResourceRow) => (!row.group || row.group === model.profile.id) &&
@@ -73,7 +92,7 @@ export class PhoneAgentSettings {
   }
 
   close():void {
-    this.serial++; this.model = undefined; this.scope = ''; this.data = {}; this.error = ''; this.notice='';
+    this.serial++; this.savingSerial = 0; this.model = undefined; this.scope = ''; this.data = {}; this.error = ''; this.notice='';
     this.loading = false; this.saving = false;
   }
 
@@ -106,11 +125,44 @@ export class PhoneAgentSettings {
     if (!this.model?.connected || !this.current(this.serial) || this.loading || this.saving || this.error) return false;
     if (this.page === 'phone_agent_followup') {
       if (!FOLLOW_FIELDS[key] || typeof this.data[key] !== 'boolean' || typeof value !== 'boolean') return false;
+      if (isGovernanceGuardField(key)) return this.setGovernanceGuard(key, value);
       return this.data[key] === value || await this.write(Wire.payload([key],[value]));
     }
     const option = Wire.rows(this.data,'settings').find((row:Record<string,Object>) => Wire.text(row,'key') === key);
     if (!option || !validAgentSetting(option,value)) return false;
     return agentSettingValue(option) === value || await this.write(Wire.payload(['key','value'],[key,value]));
+  }
+
+  private async setGovernanceGuard(key:string,value:boolean):Promise<boolean> {
+    const model = this.model;
+    if (!model?.connected || Wire.bool(model as Object as Record<string,Object>,'demo') ||
+      !this.current(this.serial) || this.page !== 'phone_agent_followup' ||
+      this.loading || this.saving || !!this.error || typeof this.data[key] !== 'boolean' ||
+      !isAssistantProfileOwnerEditable(this.data, model.profile.manager)) return false;
+    if (this.data[key] === value) return true;
+    const before = this.data, serial = ++this.serial;
+    this.saving = true; this.notice = '';
+    const optimistic = Wire.parse(JSON.stringify(before));
+    optimistic[key] = value;
+    this.data = optimistic;
+    try {
+      const confirmed = (row:Record<string,Object>):boolean =>
+        verifyGovernanceGuardEcho(row, key, model.profile.manager || '', value);
+      const reply = await model.repo().call('/api/v1/assistant','PUT',Wire.payload([key],[value]),'',
+        () => this.current(serial),false,confirmed);
+      if (!this.current(serial)) return false;
+      if (!confirmed(reply)) throw new Error('unconfirmed');
+      this.data = reply;
+      return true;
+    } catch (_) {
+      if (this.current(serial)) {
+        this.data = before;
+        this.notice = governanceGuardUnconfirmedKey(key);
+      }
+      return false;
+    } finally {
+      if (this.current(serial)) this.saving = false;
+    }
   }
 
   async setConversationPermission(value:string):Promise<boolean> {
@@ -179,6 +231,86 @@ export class PhoneAgentSettings {
     if (!this.model || this.model !== model || !model.owns(this.generation,this.scope)) return false;
     return model.retryTurnChanges();
   }
+  doneCloseMinutes(): number | undefined {
+    return parseDoneCloseMinutes(this.data);
+  }
+
+  canEditDoneCloseMinutes(): boolean {
+    const model = this.model;
+    const manager = model ? (model.profile.manager || model.rosterDefaultId || '').trim() : '';
+    return this.page === 'phone_agent_followup' &&
+      parseDoneCloseMinutes(this.data) !== undefined &&
+      !this.loading &&
+      !this.saving &&
+      !this.error &&
+      !!model &&
+      model.connected &&
+      !model.demo &&
+      isAssistantProfileOwnerEditable(this.data, manager);
+  }
+
+  async setDoneCloseMinutes(minutes: number): Promise<boolean> {
+    const model = this.model;
+    if (!model || !this.canEditDoneCloseMinutes()) {
+      return false;
+    }
+    if (!isValidDoneCloseMinutes(minutes)) {
+      this.notice = 'done_close_range';
+      return false;
+    }
+    const prior = parseDoneCloseMinutes(this.data);
+    if (prior === minutes) return true;
+    const before = this.data;
+    const generation = this.generation;
+    const scope = this.scope;
+    const manager = (model.profile.manager || model.rosterDefaultId || '').trim();
+    const serial = ++this.serial;
+    this.savingSerial = serial;
+    const ownsSlot = (): boolean => this.serial === serial && this.model === model;
+    const live = (): boolean => ownsSlot() &&
+      model.owns(generation, scope) &&
+      (model.profile.manager || model.rosterDefaultId || '').trim() === manager;
+    this.saving = true;
+    this.notice = '';
+    const optimistic = Wire.parse(JSON.stringify(before));
+    optimistic['done_close_minutes'] = minutes;
+    this.data = optimistic;
+    try {
+      const confirmed = (row: Record<string, Object>): boolean =>
+        parseDoneCloseMinutes(row) === minutes &&
+        (!manager || !Wire.has(row, 'manager') || Wire.text(row, 'manager') === manager);
+      const reply = await model.repo().call(
+        '/api/v1/assistant',
+        'PUT',
+        Wire.payload(['done_close_minutes'], [minutes]),
+        '',
+        live,
+        false,
+        confirmed
+      );
+      if (!live()) {
+        if (ownsSlot()) this.data = before;
+        return false;
+      }
+      if (!confirmed(reply)) throw new Error('unconfirmed');
+      this.data = reply;
+      return true;
+    } catch (_) {
+      if (live()) {
+        this.data = before;
+        this.notice = 'done_close_unconfirmed';
+      } else if (ownsSlot()) {
+        this.data = before;
+      }
+      return false;
+    } finally {
+      if (this.savingSerial === serial) {
+        this.savingSerial = 0;
+        this.saving = false;
+      }
+    }
+  }
+
   async setShowBotmux(model:ClientModel,enabled:boolean):Promise<boolean> {
     if (!this.model || this.model !== model || !model.owns(this.generation,this.scope)) return false;
     return model.setShowBotmux(enabled);
