@@ -298,11 +298,11 @@ func TestLaunchersListAnswersAnExpiredListWhileItIsReadAgain(t *testing.T) {
 	var shells atomic.Int32
 	oldShell := shellAgentPathFunc
 	t.Cleanup(func() { shellAgentPathFunc = oldShell })
-	shellAgentPathFunc = func(_ context.Context, bin string) string {
+	shellAgentPathFunc = func(_ context.Context, bin string) (string, bool) { // a settled miss
 		if bin == missing {
 			shells.Add(1)
 		}
-		return ""
+		return "", true
 	}
 	missed := func(want int32) {
 		t.Helper()

@@ -3324,6 +3324,12 @@ spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at mos
   each long animation frame of 50 ms or more with its longest script's chunk, the chunk's file hash, its function
   name and character position. Any script but the app's own chunks is `other`, with nothing more; a frame's
   `invoker`, which names elements, never leaves.
+- **Typing**: keys in the composer (the element marked `data-composer-input`) are one operation a stretch,
+  `composer.input`, ending a second after the last key (or after 30 seconds or 500 keys, when the next key starts
+  another): `keys`, and `key_p50` and `key_max`, the median and longest time from a key to the next frame painted. No
+  key, key name or text is read into it. A Space typed in a text field is typing, not a press of a control.
+- **Build**: every span carries `build`, the hash in the file name of the page's entry script (`assets/main-<hash>.js`),
+  which changes with any of the app's code; a tab still on an older page says so. A development build has none.
 - **Trace context**: a same-origin request under `/api/v1/` made during a sampled operation carries `traceparent`
   (W3C, version `00`) and `X-Client-Request-Id`, both naming the request's span; a header the caller set stays. The
   page's own reports carry neither.
@@ -3356,7 +3362,10 @@ While the Persona server also sends traces and its sampler keeps any, the manage
   fits (`server/internal/telemetry/testdata/allowlist.txt` lists each with its kind of value).
 - **Sent**: with the page's own trace, span and parent ids and its times, under `service.name` `persona-web` and the
   server's version, each attribute as `persona.web.<name>` beside `persona.web.kind` and `persona.web.status`. A
-  request is a client span, a `failed` one an error.
+  request is a client span, a `failed` one an error. `persona.web.build` is the page's own build (its entry script's
+  8-character hash, value kind `hash`), so tabs still on an older page after a deploy can be told from the server's
+  version; a stretch of typing (`composer.input`) carries `persona.web.keys` and its latencies `persona.web.key_p50`
+  and `persona.web.key_max`.
 - **Source files**: a long frame names its longest script by the app's chunk, the chunk's hash and a character
   position. The manager looks them up in the index of the web build it was released with
   (`server/internal/telemetry/webindex`, written by `web/source-offsets.ts` when `PERSONA_WEB_OFFSETS` is set, as
