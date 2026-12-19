@@ -133,9 +133,26 @@ func (s *Scrubber) Text(v string) string {
 	v = ipv6.ReplaceAllString(v, "<ip>")
 	v = ipv4.ReplaceAllString(v, "<ip>")
 	for _, n := range s.names {
-		v = replaceFold(v, n, "<machine>")
+		v = outsidePlaceholders(v, func(part string) string { return replaceFold(part, n, "<machine>") })
 	}
 	return v
+}
+
+// placeholder is what scrubbing writes in place of what it took out. A machine's name is not looked for inside one: a
+// computer called "mac" would take "<machine>" apart, one called "red" "<redacted>".
+var placeholder = lazyre.New(`<(?:machine|redacted|email|host|ip)>`)
+
+// outsidePlaceholders is v with f applied to each part of it between the placeholders, which stay as they are.
+func outsidePlaceholders(v string, f func(string) string) string {
+	var b strings.Builder
+	last := 0
+	for _, m := range placeholder.FindAllStringIndex(v, -1) {
+		b.WriteString(f(v[last:m[0]]))
+		b.WriteString(v[m[0]:m[1]])
+		last = m[1]
+	}
+	b.WriteString(f(v[last:]))
+	return b.String()
 }
 
 // sourceExt are the last labels of a source or data file's name, which "name.ext:line" writes like a host and port.
