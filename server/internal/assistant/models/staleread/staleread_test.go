@@ -54,8 +54,23 @@ func TestStaleIsAnsweredAtOnceAndRefreshed(t *testing.T) {
 		<-release
 		return "new", nil
 	}
-	if v, err := c.Get(context.Background(), policy, "k", "k", false, nil, read); v != "old" || err != nil {
-		t.Fatalf("Get = %q, %v; want the stale result at once", v, err)
+	type answer struct {
+		v   string
+		err error
+	}
+	got := make(chan answer, 1)
+	go func() {
+		v, err := c.Get(context.Background(), policy, "k", "k", false, nil, read)
+		got <- answer{v, err}
+	}()
+	select {
+	case a := <-got:
+		if a.v != "old" || a.err != nil {
+			t.Fatalf("Get = %q, %v; want the stale result at once", a.v, a.err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("a stale result waited for the read instead of being answered at once")
 	}
 	close(release)
 	eventually(t, "the background read did not replace the stale result", func() bool {
