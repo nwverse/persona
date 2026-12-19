@@ -218,29 +218,22 @@ func (c *Component) kbListRPC(ctx context.Context, list assistantwire.KBListPara
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	all := e.ListByBodyState(list.Kind.String(), "", list.IncludeUntitled, list.BodyState)
+	all, err := e.ListByBodyStateContext(ctx, list.Kind.String(), "", list.IncludeUntitled, list.BodyState)
+	if err != nil {
+		return nil, kbRPCError(err)
+	}
+	hider := &grantHider{e: e, grant: c.kbRPCReaderGrant(ctx)}
+	all = kb.FilterVisibleSensitive(all, hider.entryHidden)
 	items := kb.Tagged(all, list.Tag)
-	hidden := hideForGrant(e, c.kbRPCReaderGrant(ctx))
-	all, items = kb.FilterEntries(all, hidden), kb.FilterEntries(items, hidden)
 	if list.Since != "" {
 		items = slices.DeleteFunc(slices.Clone(items), func(en kb.Entry) bool { return en.Updated.Before(since) })
 	}
-	if items == nil {
-		items = []kb.Entry{}
-	}
+	items = append([]kb.Entry{}, items...)
 	total := len(items)
-	start := min(list.Offset, total)
-	end := start + min(total-start, list.Limit)
-	items = items[start:end]
-	var next *int
-	if end < total {
-		next = &end
-	}
-	tags := kb.KindTags(all, 30)
-	if tags == nil {
-		tags = []string{}
-	}
-	return &assistantwire.KBListResult{Items: items, Tags: tags, Total: total, NextOffset: next}, nil
+	start, end, next := kb.Page(total, list.Offset, list.Limit)
+	page := kb.ScrubEntryEvidence(items[start:end], hider.hidden)
+	tags := append([]string{}, kb.KindTags(all, 30)...)
+	return &assistantwire.KBListResult{Items: page, Tags: tags, Total: total, NextOffset: next}, nil
 }
 
 func (c *Component) kbBodylessItemsRPC(ctx context.Context, p assistantwire.KBBodylessItemsParams) (*assistantwire.KBBodylessItemsResult, error) {
@@ -321,10 +314,14 @@ func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRece
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	hidden := hideForGrant(e, s.kbRPCReaderGrant(ctx))
+	hider := &grantHider{e: e, grant: s.kbRPCReaderGrant(ctx)}
 	items := []kb.Entry{}
 	for _, k := range slices.Compact(slices.Sorted(slices.Values(recent.Kinds))) {
-		for _, en := range kb.FilterEntries(e.List(k, ""), hidden) {
+		entries, listErr := e.ListContext(ctx, k, "")
+		if listErr != nil {
+			return nil, kbRPCError(listErr)
+		}
+		for _, en := range kb.FilterVisibleSensitive(entries, hider.entryHidden) {
 			ts := entryTime(en, recent.ByModified)
 			if !ts.Before(since) && (until.IsZero() || ts.Before(until)) {
 				items = append(items, en)
@@ -338,13 +335,8 @@ func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRece
 		return b.Updated.Compare(a.Updated)
 	})
 	total := len(items)
-	start := min(recent.Offset, total)
-	end := start + min(total-start, recent.Limit)
-	var next *int
-	if end < total {
-		next = &end
-	}
-	return &assistantwire.KBRecentResult{Items: items[start:end], Total: total, NextOffset: next}, nil
+	start, end, next := kb.Page(total, recent.Offset, recent.Limit)
+	return &assistantwire.KBRecentResult{Items: kb.ScrubEntryEvidence(items[start:end], hider.hidden), Total: total, NextOffset: next}, nil
 }
 
 func (c *Component) kbGetRPC(ctx context.Context, get assistantwire.KBGetParams) (*assistantwire.KBGetResult, error) {
@@ -369,7 +361,7 @@ func (c *Component) kbGetRPC(ctx context.Context, get assistantwire.KBGetParams)
 	}
 	detail, err := e.Get(get.Kind.String(), get.ID.String(), *get.RecentChars)
 	if err == nil {
-		filterDetailForGrant(e, grant, detail)
+		kb.FilterDetail(detail, hideForGrant(e, grant))
 	}
 	return &assistantwire.KBGetResult{Detail: detail}, kbRPCError(err)
 }
@@ -413,7 +405,7 @@ func (c *Component) kbSearchRPC(ctx context.Context, search assistantwire.KBSear
 		return nil, kbRPCError(err)
 	}
 	grant := c.kbRPCReaderGrant(ctx)
-	skipPath := DocSkipPath(e, func(sensitive bool, category string) bool {
+	skipPath := kb.DocSkipPath(e, func(sensitive bool, category string) bool {
 		return kbDocHiddenForGrant(grant, sensitive, category)
 	})
 	hits := e.SearchFiltered(search.Query, search.Messages == nil || *search.Messages, search.Limit, skipPath)
