@@ -3430,6 +3430,15 @@ when a hello no longer says it. The first screen and the early catalogs carry no
   before it leaves (`scrub.ts` `scrubEnvelope`: every URL in an attribute, a style or a text as its template, no
   host, the page's address as its type, no console breadcrumbs, no clicked element's text); a recording it cannot read
   is not sent. The transport gzips any envelope over 16 KB (`Content-Encoding: gzip`).
+- **Cost** (measured on the mock data with the production build in headless Chromium, the CPU slowed 4×, four
+  alternating runs each of: 60 key presses in a long chat, 60 more while a reply streams, 20 chat switches, sidebar
+  scrolling, then idle to three minutes): a key press in a quiet chat took the same with the SDK off, with the SDK as
+  it was before (trace-bound profiling, replay on error), with whole-page profiling and with profiling plus session
+  replay (median 14–15 ms, 90th percentile 20–22 ms). While a reply streamed, the replay cost about 4.5 frames a
+  second (39.1 against 43.6 with the SDK off) and 5 ms on the median key press (32 against 27); profiling alone stayed
+  within the runs' spread. The heap after a collection was about 6 MB larger with the SDK, with or without either.
+  The page sent about 190 KB a minute (as sent, mostly gzipped) over the three minutes: about 500 KB a minute while
+  busy (profile chunks 100, the replay 360) and under 50 idle.
 - **Stopping**: when a hello no longer says `telemetry_sdk`, or the server answers `{"enabled": false}`, the profiler
   and the recorder are stopped before the SDK closes, the recorder without sending its last segment: both outlive the
   SDK's `close()`, and the recorder sends through the transport directly.
