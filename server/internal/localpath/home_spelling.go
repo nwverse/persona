@@ -1,4 +1,4 @@
-package nodekit
+package localpath
 
 import (
 	"os"
@@ -7,12 +7,12 @@ import (
 )
 
 // HomeSpelling is p with the home's real path written as home itself when home is a link and p lies under its target.
-// realHome supplies the platform-specific link resolution, including Windows junctions.
-func HomeSpelling(p, home string, realHome func(string) string) string {
-	if home == "" || !filepath.IsAbs(home) || !filepath.IsAbs(p) || realHome == nil {
+// RealHome supplies platform-specific link resolution, including Windows junctions.
+func HomeSpelling(p, home string) string {
+	if home == "" || !filepath.IsAbs(home) || !filepath.IsAbs(p) {
 		return ""
 	}
-	real := realHome(home)
+	real := RealHome(home)
 	if real == "" {
 		return ""
 	}
@@ -27,8 +27,8 @@ func HomeSpelling(p, home string, realHome func(string) string) string {
 }
 
 // VisiblePath is the home-spelled path when it names the same file or directory as p, else p unchanged.
-func VisiblePath(p, home string, realHome func(string) string) string {
-	h := HomeSpelling(p, home, realHome)
+func VisiblePath(p, home string) string {
+	h := HomeSpelling(p, home)
 	if h == "" {
 		return p
 	}

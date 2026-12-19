@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/codexhook"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,7 +37,7 @@ var codexHookHomes codexHomeIndex
 func codexHookBinary(path string) bool { return codexhooks.Binary(path) }
 
 func codexHookCommandLine(home, dir, bin string) (string, error) {
-	return codexhook.Command(home, dir, bin)
+	return codexhooks.StableCommand(home, dir, bin)
 }
 
 // codexHookCommandLineFor builds the session-scoped write-boundary hook command. Its declaration and trust are scoped

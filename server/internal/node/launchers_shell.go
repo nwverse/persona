@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // The login shell is bash on many Linux machines (no zsh at all, or a login shell left at bash): launcherScript then
@@ -64,7 +64,7 @@ func bashAliases(out string) string {
 	return b.String()
 }
 
-func shellWords(s string) []string { return nodekit.ShellWords(s) }
+func shellWords(s string) []string { return osproc.ShellWords(s) }
 
 // passwdShell is the base name of the login shell of uid in an /etc/passwd file; "" when it has no entry.
 func passwdShell(passwd string, uid int) string {

@@ -6,22 +6,21 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
 // The node knows its own program two ways (#10365): exe is the file itself, links followed, and bin is the spelling
-// given to processes it starts. See nodekit.AgentProgram for the visible-home rules.
+// given to processes it starts. See localpath.AgentProgram for the visible-home rules.
 
 func agentProgram(exe, home, dir string) string {
-	return nodekit.AgentProgram(exe, home, dir, homeSpelling)
+	return localpath.AgentProgram(exe, home, dir)
 }
 
 func homeSpelling(p, home string) string {
-	return nodekit.HomeSpelling(p, home, localpath.RealHome)
+	return localpath.HomeSpelling(p, home)
 }
 
 func (n *Node) visiblePath(p string) string {
-	return nodekit.VisiblePath(p, n.home, localpath.RealHome)
+	return localpath.VisiblePath(p, n.home)
 }
 
 // selfProgram is this program's file, links followed (exe), and agentProgram's spelling of it (bin) for the data

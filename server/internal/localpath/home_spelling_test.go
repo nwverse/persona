@@ -1,4 +1,4 @@
-package nodekit
+package localpath
 
 import (
 	"os"
@@ -24,18 +24,10 @@ func TestHomeSpellingAndAgentProgram(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := filepath.Join(home, ".persona", "bin", "personad")
-	realHome := func(h string) string {
-		resolved, err := filepath.EvalSymlinks(h)
-		if err != nil || resolved == filepath.Clean(h) {
-			return ""
-		}
-		return resolved
-	}
-	if got := HomeSpelling(exe, home, realHome); got != want {
+	if got := HomeSpelling(exe, home); got != want {
 		t.Fatalf("HomeSpelling = %q, want %q", got, want)
 	}
-	if got := AgentProgram(exe, home, filepath.Join(home, ".persona"),
-		func(p, h string) string { return HomeSpelling(p, h, realHome) }); got != want {
+	if got := AgentProgram(exe, home, filepath.Join(home, ".persona")); got != want {
 		t.Fatalf("AgentProgram = %q, want %q", got, want)
 	}
 }

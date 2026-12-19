@@ -1,22 +1,6 @@
-package nodekit
+package osproc
 
 import "strings"
-
-// ShellQuote makes s one word that reads back as s in the shells a node runs commands in or types them into: the sh
-// family and fish. Safe characters stay bare; anything else is single-quoted, with each quote and each backslash put
-// outside the quotes, backslash-escaped.
-func ShellQuote(s string) string {
-	if s != "" && strings.IndexFunc(s, func(r rune) bool {
-		return !(r == '/' || r == '.' || r == '-' || r == '_' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z')
-	}) < 0 {
-		return s
-	}
-	return "'" + shellQuoteEscapes.Replace(s) + "'"
-}
-
-// shellQuoteEscapes closes ShellQuote's quotes around each quote and backslash in the text: inside single quotes fish
-// still takes \' and \\ as escapes, so a backslash before a quote goes outside the quotes (#2867).
-var shellQuoteEscapes = strings.NewReplacer(`'`, `'\''`, `\`, `'\\'`)
 
 // ShellWords splits s into words as a POSIX shell would before expanding anything: blanks separate, quotes and
 // backslashes are removed, and an unquoted ; & | && || is a word of its own. Nothing is expanded or run.

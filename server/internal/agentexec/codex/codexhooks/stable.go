@@ -1,7 +1,4 @@
-// Package codexhook builds the stable command identity of Codex observation hooks.
-//
-//persona:layer library
-package codexhook
+package codexhooks
 
 import (
 	"bytes"
@@ -12,8 +9,8 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/localpath"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 const (
@@ -25,7 +22,6 @@ const (
 	CompatibleBase = "personad"
 	launcherDir    = "codex-hook"
 	targetName     = "persona-codex-hook-target"
-	HookCommand    = "codex-hook"
 )
 
 var accountHome = func() string {
@@ -76,9 +72,9 @@ func launcherScript() []byte {
 		"exec \"$PERSONA_CODEX_HOOK_BIN\" \"$@\"\n")
 }
 
-// Command installs or refreshes the stable launcher and returns its command. home and dir may use different spellings
+// StableCommand installs or refreshes the stable launcher and returns its command. home and dir may use different spellings
 // of the same linked home; the command always uses the preferred visible spelling.
-func Command(home, dir, bin string) (string, error) {
+func StableCommand(home, dir, bin string) (string, error) {
 	home = preferredHome(home)
 	dir = visiblePath(dir, home)
 	bin = visiblePath(bin, home)
@@ -101,14 +97,14 @@ func Command(home, dir, bin string) (string, error) {
 	if err := writeFileIfChanged(target, []byte(bin+"\n"), 0o600); err != nil {
 		return "", err
 	}
-	quote := nodekit.ShellQuote
+	quote := osproc.ShellQuote
 	prefix := "exec "
 	if runtime.GOOS == "windows" {
 		quote = func(arg string) string { return `"` + arg + `"` }
 		prefix = ""
 	}
 	commandPath := filepath.Join(binDir, commandName())
-	return prefix + quote(commandPath) + " " + HookCommand + " " + nodeclient.HomeFlag + " " + quote(dir), nil
+	return prefix + quote(commandPath) + " " + Command + " " + nodeclient.HomeFlag + " " + quote(dir), nil
 }
 
 func preferredHome(home string) string {
@@ -151,7 +147,7 @@ func visiblePath(path, home string) string {
 	if path == home || strings.HasPrefix(path, home+string(filepath.Separator)) {
 		return path
 	}
-	if visible := nodekit.HomeSpelling(path, home, localpath.RealHome); visible != "" {
+	if visible := localpath.HomeSpelling(path, home); visible != "" {
 		return visible
 	}
 	return path

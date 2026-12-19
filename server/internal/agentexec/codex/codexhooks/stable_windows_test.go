@@ -1,6 +1,6 @@
 //go:build windows
 
-package codexhook
+package codexhooks
 
 import (
 	"os"
@@ -54,7 +54,7 @@ func TestWindowsLauncherForwardsArgumentsWithNonASCIIHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command, err := Command(dir, dir, bin)
+	command, err := StableCommand(dir, dir, bin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestWindowsLauncherForwardsArgumentsWithNonASCIIHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := strings.Split(strings.TrimSpace(string(body)), "\n")
-	want := []string{HookCommand, "--persona-home", dir}
+	want := []string{Command, "--persona-home", dir}
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("forwarded args = %q, want %q", got, want)
 	}

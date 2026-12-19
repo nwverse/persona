@@ -1,4 +1,4 @@
-package codexhook
+package codexhooks
 
 import (
 	"bytes"
@@ -10,14 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/localpath"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 func homeSpellingForTest(p, home string) string {
-	return nodekit.HomeSpelling(p, home, localpath.RealHome)
+	return localpath.HomeSpelling(p, home)
 }
 
 func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
@@ -32,7 +31,7 @@ func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 	binA := writeProgram(t, filepath.Join(dir, "bin", ".deploy-local-aaaaaaaaaaaa.aaaaaa", "personad"))
 	binB := writeProgram(t, filepath.Join(dir, "bin", ".deploy-local-bbbbbbbbbbbb.bbbbbb", "personad"))
 
-	commandA, err := Command(real, dir, binA)
+	commandA, err := StableCommand(real, dir, binA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +44,7 @@ func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 	if err := os.Chtimes(launcher, old, old); err != nil {
 		t.Fatal(err)
 	}
-	commandB, err := Command(home, visibleDir, homeSpellingForTest(binB, home))
+	commandB, err := StableCommand(home, visibleDir, homeSpellingForTest(binB, home))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +55,7 @@ func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 	if strings.Contains(commandA, real) || !strings.Contains(commandA, commandPath) || !strings.Contains(commandA, visibleDir) {
 		t.Fatalf("command does not use stable visible paths: %s (real %q, commandPath %q)", commandA, real, commandPath)
 	}
-	words := nodekit.ShellWords(commandA)
+	words := osproc.ShellWords(commandA)
 	program := 0
 	if runtime.GOOS != "windows" {
 		if len(words) < 2 || words[0] != "exec" {
@@ -64,7 +63,7 @@ func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 		}
 		program = 1
 	}
-	if len(words) < program+2 || !codexhooks.Binary(words[program]) {
+	if len(words) < program+2 || !Binary(words[program]) {
 		t.Fatalf("command is not recognized by N-1 Persona hook cleanup: %v", words)
 	}
 	launcherAfter, err := os.ReadFile(launcher)
@@ -87,7 +86,7 @@ func TestCommandPrefersInstalledNodeBinary(t *testing.T) {
 	dir := t.TempDir()
 	configured := writeProgram(t, filepath.Join(dir, "bin", ".deploy-local-aaaaaaaaaaaa.aaaaaa", "personad"))
 	installed := writeProgram(t, filepath.Join(dir, "bin", "persona-node"+programExeSuffix()))
-	if _, err := Command(dir, dir, configured); err != nil {
+	if _, err := StableCommand(dir, dir, configured); err != nil {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(filepath.Join(dir, "bin", launcherDir, targetName))
@@ -124,8 +123,8 @@ func TestLauncherForwardsArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	bin := fakeexe.Write(t, filepath.Join(dir, "bin", "personad"),
-		"#!/bin/sh\nprintf '%s\\n' \"$@\" > "+nodekit.ShellQuote(received)+"\n")
-	command, err := Command(dir, dir, bin)
+		"#!/bin/sh\nprintf '%s\\n' \"$@\" > "+osproc.ShellQuote(received)+"\n")
+	command, err := StableCommand(dir, dir, bin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +137,7 @@ func TestLauncherForwardsArguments(t *testing.T) {
 	}
 	got := strings.Split(strings.TrimSpace(string(body)), "\n")
 	wantDir := visiblePath(dir, preferredHome(dir))
-	want := []string{HookCommand, "--persona-home", wantDir}
+	want := []string{Command, "--persona-home", wantDir}
 	if len(got) != len(want) {
 		t.Fatalf("forwarded args = %q, want %q", got, want)
 	}
