@@ -234,10 +234,22 @@ func isCopyExistCollisionInRoot(err error, parent *os.Root, name string) bool {
 	return false
 }
 
+// copyReplaceRestoreData is the typed error detail; its JSON shape is identical
+// to the historical map payload.
+type copyReplaceRestoreData struct {
+	Name    string            `json:"name"`
+	Trashed []copyTrashedItem `json:"trashed"`
+}
+
+type copyTrashedItem struct {
+	Path    string `json:"path"`
+	TrashID string `json:"trash_id"`
+}
+
 func copyReplaceRestoreError(name, trashID string, cause, restoreErr error, collided bool) error {
-	data, _ := json.Marshal(map[string]any{
-		"name":    name,
-		"trashed": []map[string]string{{"path": name, "trash_id": trashID}},
+	data, _ := json.Marshal(copyReplaceRestoreData{
+		Name:    name,
+		Trashed: []copyTrashedItem{{Path: name, TrashID: trashID}},
 	})
 	if collided {
 		return &rpc.Error{

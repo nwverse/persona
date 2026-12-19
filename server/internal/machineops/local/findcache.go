@@ -17,8 +17,13 @@ const FindCacheMax = 16
 // FindDefaultTTL is how long a directory's list is reused by default.
 var FindDefaultTTL = 10 * time.Second
 
-// FindEntry is one cached or in-flight listing.
-type FindEntry struct {
+// FindCache is the construction alias for findCache.
+type FindCache = findCache
+
+// FindEntry is the construction alias for findEntry.
+type FindEntry = findEntry
+
+type findEntry struct {
 	Done chan struct{}
 	At   time.Time
 	Res  any
@@ -26,7 +31,7 @@ type FindEntry struct {
 }
 
 // FindCache keys listings by "real-path\x00limit".
-type FindCache struct {
+type findCache struct {
 	mu  sync.Mutex
 	m   map[string]*FindEntry
 	TTL time.Duration
@@ -34,14 +39,14 @@ type FindCache struct {
 
 // NewFindCache constructs an empty cache with the default TTL.
 func NewFindCache() *FindCache {
-	return &FindCache{m: map[string]*FindEntry{}, TTL: FindDefaultTTL}
+	return &findCache{m: map[string]*findEntry{}, TTL: FindDefaultTTL}
 }
 
 // Reset drops every entry.
-func (c *FindCache) Reset() {
+func (c *findCache) Reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.m = map[string]*FindEntry{}
+	c.m = map[string]*findEntry{}
 }
 
 // Key builds the cache key for a resolved directory and limit.
@@ -49,11 +54,11 @@ func FindKey(real string, limit int) string { return fmt.Sprintf("%s\x00%d", rea
 
 // Get returns an existing live entry or a fresh entry the caller owns the fetch
 // for. A zero TTL always treats a completed entry as expired.
-func (c *FindCache) Get(key string, now time.Time) (e *FindEntry, owner bool) {
+func (c *findCache) Get(key string, now time.Time) (e *FindEntry, owner bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.m == nil {
-		c.m = map[string]*FindEntry{}
+		c.m = map[string]*findEntry{}
 	}
 	ttl := c.TTL
 	old := c.m[key]
@@ -64,7 +69,7 @@ func (c *FindCache) Get(key string, now time.Time) (e *FindEntry, owner bool) {
 	if old != nil {
 		return old, false
 	}
-	e = &FindEntry{Done: make(chan struct{})}
+	e = &findEntry{Done: make(chan struct{})}
 	c.m[key] = e
 	c.evictLocked(key)
 	return e, true
@@ -72,7 +77,7 @@ func (c *FindCache) Get(key string, now time.Time) (e *FindEntry, owner bool) {
 
 // Finish stores a completed result and closes the entry. A failure removes the
 // entry so it is not cached.
-func (c *FindCache) Finish(key string, e *FindEntry, res any, err error, now time.Time) {
+func (c *findCache) Finish(key string, e *FindEntry, res any, err error, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e.Res, e.Err, e.At = res, err, now
@@ -83,7 +88,7 @@ func (c *FindCache) Finish(key string, e *FindEntry, res any, err error, now tim
 }
 
 // Wait blocks until the entry completes or ctx is done.
-func (e *FindEntry) Wait(ctx context.Context) error {
+func (e *findEntry) Wait(ctx context.Context) error {
 	select {
 	case <-e.Done:
 		return nil
@@ -94,7 +99,7 @@ func (e *FindEntry) Wait(ctx context.Context) error {
 
 // evictLocked drops the oldest completed lists beyond FindCacheMax; keep is the
 // entry just added. Caller holds mu.
-func (c *FindCache) evictLocked(keep string) {
+func (c *findCache) evictLocked(keep string) {
 	for len(c.m) > FindCacheMax {
 		oldest, oldestAt := "", time.Time{}
 		for k, e := range c.m {
