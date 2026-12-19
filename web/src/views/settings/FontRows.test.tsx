@@ -40,6 +40,22 @@ describe("Appearance font controls", () => {
     Object.defineProperty(document, "fonts", { configurable: true, value: { check: () => { throw Error("unsupported"); } } });
     type("Other Font"); await apply(); expect(fontPreference().sans.family).toBe("Other Font");
   });
+  it("keeps both presets in the original selectors and previews only reading text and code", async () => {
+    expect(selects().map((el) => el.value)).toEqual(["default", "default"]);
+    const presets = [...selects()[0].options].map((el) => el.value);
+    expect(presets).toContain("serif");
+    expect(presets).not.toContain("songti");
+    await act(async () => choose(0, "serif"));
+    const family = (selector: string) => host.querySelector<HTMLElement>(selector)!.style.fontFamily;
+    expect(family(".prose-j")).toMatch(/^"Times New Roman", Times, "Songti SC"/);
+    expect(family("[data-font-preview-interface]")).not.toContain("Songti");
+    expect(family(".prose-j > div")).toBe(family("[data-font-preview-interface]"));
+    expect(family("p code")).toMatch(/^"JetBrains Mono"/);
+    await act(async () => choose(1, "googleSansCode"));
+    expect(family("p code")).toMatch(/^"Google Sans Code", "JetBrains Mono"/);
+    expect(family("pre code")).toBe(family("p code"));
+    expect(selects().map((el) => el.value)).toEqual(["serif", "googleSansCode"]);
+  });
   it("updates the mounted controls on another tab's save and reset", () => {
     act(() => setFontChoice("sans", { preset: "georgia" }));
     act(() => { localStorage.setItem(FONT_KEY, JSON.stringify({ mono: { preset: "custom", family: "Example Mono" } })); dispatchEvent(new StorageEvent("storage", { key: FONT_KEY })); });

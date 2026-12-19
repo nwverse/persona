@@ -155,11 +155,12 @@ private fun fileMarkdownColors() = PersonaTheme.palette.let { palette ->
 
 @Composable
 private fun fileMarkdownTypography() = PersonaTheme.type.let { type ->
-    val body = type.body
+    val scheme = PersonaTheme.fontScheme
+    val body = type.body.forReading(scheme)
     markdownTypography(h1 = type.largeTitle, h2 = type.title, h3 = type.headline,
         h4 = type.bodyStrong, h5 = type.callout, h6 = type.caption,
         text = body, paragraph = body, code = type.code, inlineCode = type.code,
-        quote = type.callout.copy(color = PersonaTheme.palette.ink2), ordered = body,
+        quote = type.callout.forReading(scheme).copy(color = PersonaTheme.palette.ink2), ordered = body,
         bullet = body, list = body, table = body, alertTitle = type.bodyStrong,
         textLink = TextLinkStyles(SpanStyle(color = PersonaTheme.palette.accent, textDecoration = TextDecoration.Underline)))
 }

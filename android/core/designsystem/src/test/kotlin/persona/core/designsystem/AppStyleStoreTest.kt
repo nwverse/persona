@@ -29,6 +29,17 @@ class AppStyleStoreTest {
         reopen()
     }
 
+    @Test fun readingSchemeIsLocalReversibleAndIndependentOfStyle() {
+        val store = reopen()
+        val style = store.style.value
+        assertEquals(FontScheme.Default, store.fontScheme.value)
+        store.setFontScheme(FontScheme.Songti)
+        assertEquals(FontScheme.Songti, reopen().fontScheme.value)
+        assertEquals(style, reopen().style.value)
+        store.setFontScheme(FontScheme.Default)
+        assertEquals(FontScheme.Default, reopen().fontScheme.value)
+    }
+
     @Test fun nativeTerminalDefaultsOffAndPersistsBothChoices() {
         val store = reopen()
         assertEquals(false, store.terminalNativeVt.value)

@@ -775,7 +775,10 @@ final class TerminalCanvas: UIView {
 enum TerminalFont: String, CaseIterable {
     case jetbrains, system
 
-    var name: String { self == .jetbrains ? "JetBrains Mono" : String(localized: "SF Mono (System)") }
+    var name: String {
+        if self == .system { return String(localized: "SF Mono (System)") }
+        return FontScheme.current == .songti ? "Google Sans Code" : "JetBrains Mono"
+    }
 
     func font(size: CGFloat, bold: Bool) -> UIFont {
         if self == .jetbrains, Self.registered, let f = UIFont(name: bold ? "JetBrainsMono-Bold" : "JetBrainsMono-Regular", size: size) {
@@ -848,8 +851,9 @@ struct CellMetrics {
 
     init(size: CGFloat, font: TerminalFont = .jetbrains) {
         self.size = size
-        regular = font.font(size: size, bold: false)
-        bold = font.font(size: size, bold: true)
+        let readingCode = FontScheme.current == .songti && font == .jetbrains
+        regular = readingCode ? ReadingFonts.codeFont(size: size) : font.font(size: size, bold: false)
+        bold = readingCode ? ReadingFonts.codeFont(size: size, bold: true) : font.font(size: size, bold: true)
         let w = ("M" as NSString).size(withAttributes: [.font: regular]).width
         // The same line spacing whatever the font's own (JetBrains Mono's is taller than SF Mono's).
         let h = ceil(max(size * 1.42, regular.ascender - regular.descender))

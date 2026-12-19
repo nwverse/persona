@@ -126,9 +126,10 @@ export function notices(packages: Package[]): string {
   const fontNotices = [
     ["Inter", "inter", "https://github.com/rsms/inter"],
     ["JetBrains Mono", "jetbrains-mono", "https://github.com/JetBrains/JetBrainsMono"],
-  ].map(([name, slug, source]) => [
+    ["Google Sans Code", "google-sans-code", "https://github.com/google/fonts/tree/main/ofl/googlesanscode", "Google Fonts"],
+  ].map(([name, slug, source, provider = "Fontsource 5.3.0"]) => [
     "=".repeat(80),
-    `${name} (Fontsource 5.3.0 Latin variable subset)`,
+    `${name} (${provider} Latin variable subset)`,
     "License: OFL-1.1",
     `Source: ${source}`,
     "",

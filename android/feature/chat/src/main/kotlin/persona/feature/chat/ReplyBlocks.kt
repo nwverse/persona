@@ -137,6 +137,7 @@ internal fun copyingCode(
     ink: Color,
     copy: ((String) -> Unit)?,
     inlineCodeBackground: Color = Color.Unspecified,
+    family: FontFamily = FontFamily.Monospace,
 ): MarkdownAnnotator = markdownAnnotator { content, child ->
     if (child.type != MarkdownElementTypes.CODE_SPAN) return@markdownAnnotator false
     // The renderer copies link labels into a detached tree. Recover their original context by source offset.
@@ -148,7 +149,7 @@ internal fun copyingCode(
     val hasHighlight = ancestors.any { it.type == GFMElementTypes.HIGHLIGHT }
     val customInk = hasHighlight || ancestors.any { it.type == MarkdownElementTypes.BLOCK_QUOTE }
     val style = SpanStyle(
-        fontFamily = FontFamily.Monospace,
+        fontFamily = family,
         fontSize = 0.94.em,
         color = if (link != null || customInk) Color.Unspecified else ink,
         background = if (link == null && !hasHighlight) inlineCodeBackground else Color.Unspecified,

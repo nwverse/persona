@@ -150,20 +150,28 @@ nonisolated enum MarkdownTableText {
         return NSAttributedString(string: plain(source), attributes: [.font: font])
     }
 
+    @MainActor static func measureForReading(_ markdown: String, fontSize: CGFloat) -> Measure {
+        guard FontScheme.current == .songti else { return measure(markdown, fontSize: fontSize) }
+        let base = UIFont.systemFont(ofSize: fontSize.rounded())
+        let fonts = (ReadingFonts.selectionBody(base), ReadingFonts.selectionBody(base, bold: true))
+        return measure(markdown, fontSize: fontSize, reading: fonts)
+    }
+
     /// Natural and minimum widths per column at the cell font (`fontSize`, the header semibold, digits tabular as the
     /// cells draw them), and the columns' alignments. A cell broken by `<br>` is as wide as its widest line.
-    static func measure(_ markdown: String, fontSize scaledSize: CGFloat) -> Measure {
+    static func measure(_ markdown: String, fontSize scaledSize: CGFloat, reading: (body: UIFont, strong: UIFont)? = nil) -> Measure {
         let fontSize = scaledSize.rounded() // MarkdownUI rounds the scaled point size of each run.
-        return memo("\(fontSize)\n" + markdown) { _ in
+        return memo("\(reading?.body.fontName ?? "system"):\(fontSize)\n" + markdown) { _ in
             let rows = rows(markdown, preservingInline: true)
             let n = rows.map(\.count).max() ?? 0
-            let body = UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .regular)
-            let strong = UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .semibold)
+            let headerFont = UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .semibold)
+            let body = reading?.body ?? UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .regular)
+            let strong = reading?.strong ?? headerFont
             func width(_ text: NSAttributedString) -> CGFloat { ceil(text.size().width) + 2 }
             var natural = Array(repeating: CGFloat(0), count: n), minimum = natural, whole = natural
             for (r, row) in rows.enumerated() {
                 for (c, source) in row.enumerated() {
-                    let styled = styledCell(source, font: r == 0 ? strong : body, strong: strong)
+                    let styled = styledCell(source, font: r == 0 ? headerFont : body, strong: r == 0 ? headerFont : strong)
                     let cell = styled.string
                     func rangeWidth(_ range: Range<String.Index>) -> CGFloat {
                         width(styled.attributedSubstring(from: NSRange(range, in: cell)))
@@ -220,20 +228,22 @@ final class MarkdownTablePreparation {
     private var content: MarkdownContent?
     private var markdown = ""
     private var fontSize: CGFloat?
+    private var scheme: FontScheme?
     private var measured: MarkdownTableText.Measure?
     private let render: (MarkdownContent) -> String
-    private let measureText: (String, CGFloat) -> MarkdownTableText.Measure
+    private let measureText: @MainActor (String, CGFloat) -> MarkdownTableText.Measure
 
     init(render: @escaping (MarkdownContent) -> String = { $0.renderMarkdown() },
-         measure: @escaping (String, CGFloat) -> MarkdownTableText.Measure = { MarkdownTableText.measure($0, fontSize: $1) }) {
+         measure: @escaping @MainActor (String, CGFloat) -> MarkdownTableText.Measure = MarkdownTableText.measureForReading) {
         self.render = render
         self.measureText = measure
     }
 
     func measure(_ content: MarkdownContent, fontSize: CGFloat) -> MarkdownTableText.Measure {
         _ = source(content)
-        if self.fontSize == fontSize, let measured { return measured }
+        if self.fontSize == fontSize, scheme == FontScheme.current, let measured { return measured }
         let result = measureText(markdown, fontSize)
+        scheme = FontScheme.current
         self.fontSize = fontSize
         measured = result
         return result
@@ -372,6 +382,14 @@ struct FittedTableCell: View {
     /// Original and Translation (`personaBilingual`): the cell's translation under its words.
     var translated = false
 
+    @ViewBuilder private var tableWords: some View {
+        if config.row > 0, FontScheme.current == .songti {
+            ReadingParagraph(cell: config)
+        } else {
+            config.label
+        }
+    }
+
     var body: some View {
         let alignment = config.column < alignments.count ? alignments[config.column] : .leading
         let place: Alignment = switch alignment {
@@ -379,7 +397,7 @@ struct FittedTableCell: View {
         case .center: .center
         case .trailing: .trailing
         }
-        let words = config.label
+        let words = tableWords
             .markdownTextStyle {
                 FontSize(.em(ReplyMetrics.table))
                 FontDigitVariant(.monospaced)

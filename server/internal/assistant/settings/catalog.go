@@ -102,7 +102,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"web.fonts.sans": {
 			Title: "Shared Web interface font",
-			About: "Interface font in Appearance. The serif preset affects reading text only. Browser-specific overrides take precedence.",
+			About: "Interface font in Appearance. The serif preset uses Times New Roman and Songti for reading text only, not headings or controls. Browser-specific overrides take precedence.",
 			Value: `{"preset":"jetbrains"} (choose one of ` + strings.Join(assistantwire.WebFontPresets("sans"), ", ") + `) or {"preset":"custom","family":"installed name"}`,
 		},
 		"web.fonts.mono": {

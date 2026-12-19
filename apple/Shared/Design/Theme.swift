@@ -412,6 +412,9 @@ nonisolated enum Theme {
         static let heading = SwiftUI.Font.headline
         /// Messages, replies, mail and documents (17).
         static let body = SwiftUI.Font.body
+        /// Preserve the style's design for unstyled runs when a reading view clears the root design.
+        static var readingBody: SwiftUI.Font { .system(.body, design: StyleSpec.current.fontDesign) }
+        static let serifBody = SwiftUI.Font.system(.body, design: .serif)
         /// Previews, subtitles, descriptions in cards (15).
         static let secondary = SwiftUI.Font.subheadline
         /// Times, places, states, meta lines (13).

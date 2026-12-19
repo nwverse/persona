@@ -3,13 +3,17 @@ import { useSyncExternalStore } from "react";
 export const FONT_KEY = "persona.font";
 export const FONT_STYLE_ID = "persona-font";
 export const FONT_PRESETS = {
-  sans: { inter: "Inter", jetbrains: "JetBrains Mono", system: "system-ui", serif: "Georgia", georgia: "Georgia", sourceHan: "Source Han Serif SC" },
-  mono: { jetbrains: "JetBrains Mono", system: "ui-monospace", sfMono: "SF Mono", fira: "Fira Code", cascadia: "Cascadia Code", menlo: "Menlo", consolas: "Consolas" },
+  sans: { inter: "Inter", jetbrains: "JetBrains Mono", system: "system-ui", serif: "Times New Roman", georgia: "Georgia", sourceHan: "Source Han Serif SC" },
+  mono: { jetbrains: "JetBrains Mono", googleSansCode: "Google Sans Code", system: "ui-monospace", sfMono: "SF Mono", fira: "Fira Code", cascadia: "Cascadia Code", menlo: "Menlo", consolas: "Consolas" },
 } as const;
 export type FontKind = keyof typeof FONT_PRESETS;
 export interface FontChoice { preset: string; family?: string }
 export interface FontPreference { sans: FontChoice; mono: FontChoice }
-export const FONT_SERIF = 'Georgia, "Songti SC", "Hiragino Mincho ProN", "Noto Serif CJK SC", "Source Han Serif SC", SimSun, serif';
+export const FONT_SERIF = '"Times New Roman", Times, "Songti SC", "Source Han Serif SC", "Noto Serif CJK SC", SimSun, serif';
+// Quotes contain paragraphs. Keep headings (even inside lists) and controls on the UI
+// stack, but don't reset copyable inline <code role="button"> to the button face.
+const SERIF_PROSE = `.prose-j :is(p, li, td, blockquote), .prose-j.whitespace-pre-wrap, [data-bubble-text], [data-segment-placeholder] { font-family: ${FONT_SERIF}; }` +
+  `:is(.prose-j, [data-bubble-text]) :where(h1, h2, h3, h4, h5, h6, th, button, [role="button"]:not(code), input, select, textarea, [data-code-head]) { font-family: var(--font-sans); }`;
 const DEFAULT: FontChoice = { preset: "default" };
 // index.html's before-paint copy is checked against this implementation by font-preference.test.ts.
 export const FONT_FALLBACKS = {
@@ -26,6 +30,8 @@ export function normalizeFonts(raw: unknown): FontPreference {
     const value = obj[kind];
     if (!value || typeof value !== "object") return DEFAULT;
     const { preset, family } = value as FontChoice;
+    // Read the preview build's ID without adding a second option or writing back to the Hub.
+    if (kind === "sans" && preset === "songti") return { preset: "serif" };
     if (preset === "custom" && validFontFamily(family)) return { preset, family: family.trim() };
     if (typeof preset === "string" && Object.hasOwn(FONT_PRESETS[kind], preset)) return { preset };
     return DEFAULT;
@@ -62,11 +68,12 @@ export function fontCSS(value: FontPreference, inline: CSSStyleDeclaration): str
     const family = fontFamily(kind, value[kind]);
     if (!family) return [];
     const first = value[kind].preset === "system" ? family : quoteFont(family);
+    const fallback = value[kind].preset === "googleSansCode" ? FONT_FALLBACKS.mono : inline.getPropertyValue(`--font-${kind}`) || FONT_FALLBACKS[kind];
     // Explicit choices win over inline theme defaults. Reset removes only the chosen family's declaration.
-    return [`--font-${kind}: ${first}, ${inline.getPropertyValue(`--font-${kind}`) || FONT_FALLBACKS[kind]} !important;`, ...(kind === "mono" ? ["--font-inline-code: var(--font-mono);"] : [])];
+    return [`--font-${kind}: ${first}, ${fallback} !important;`, ...(kind === "mono" ? ["--font-inline-code: var(--font-mono);"] : [])];
   });
   const rule = declarations.length ? `:root { ${declarations.join(" ")} }` : "";
-  return rule + (value.sans.preset === "serif" ? `.prose-j { font-family: ${FONT_SERIF}; }` : "");
+  return rule + (value.sans.preset === "serif" ? SERIF_PROSE : "");
 }
 export function applyFonts(doc: Document = document) {
   const css = fontCSS(fontPreference(), doc.documentElement.style);

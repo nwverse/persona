@@ -218,7 +218,8 @@ private fun MessageParts(parts: List<MessagePart>, user: Boolean, id: String, on
             is MessagePart.Text -> if (user) ReadingContent {
                 val annotated = messageLinkAnnotations(part.text)
                 val layoutState = remember { mutableStateOf<androidx.compose.ui.text.TextLayoutResult?>(null) }
-                Text(annotated, Modifier.chatLinkLongPress(annotated) { layoutState.value }, style = PersonaTheme.type.body, color = PersonaTheme.palette.ink,
+                Text(annotated, Modifier.chatLinkLongPress(annotated) { layoutState.value },
+                    style = PersonaTheme.type.body.forReading(PersonaTheme.fontScheme), color = PersonaTheme.palette.ink,
                     onTextLayout = { layout ->
                         layoutState.value = layout
                         if (index == parts.lastIndex && layout.lineCount > 0)

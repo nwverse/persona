@@ -262,6 +262,18 @@ class AppStyleStore(context: Context) {
     /** The built-in face to draw: the chosen one, or the default while a package is chosen (it shows over this). */
     val face: StateFlow<PersonaDesign> = currentFace.asStateFlow()
 
+    private val currentFontScheme = MutableStateFlow(
+        if (preferences.getString(KEY_FONT, null) == "songti") FontScheme.Songti else FontScheme.Default,
+    )
+    val fontScheme: StateFlow<FontScheme> = currentFontScheme.asStateFlow()
+
+    fun setFontScheme(choice: FontScheme) {
+        preferences.edit().apply {
+            if (choice == FontScheme.Songti) putString(KEY_FONT, "songti") else remove(KEY_FONT)
+        }.apply()
+        currentFontScheme.value = choice
+    }
+
     private val currentScheme = MutableStateFlow(ColorSchemeChoice.fromKey(preferences.getString(KEY_SCHEME, null)))
     /** Settings › Appearance › Light/Dark: the system's (the default), or always light or dark. */
     val scheme: StateFlow<ColorSchemeChoice> = currentScheme.asStateFlow()
@@ -481,6 +493,7 @@ class AppStyleStore(context: Context) {
         const val KEY_GLASS_CEILING = "glass-ceiling-v1"
         const val KEY_PERSONA = "persona"
         const val KEY_THEME = "extension-theme"
+        const val KEY_FONT = "font-scheme"
         const val KEY_SCHEME = "scheme"
         const val KEY_COLOR = "color"
         const val KEY_DENSITY = "layout-density"

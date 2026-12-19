@@ -21,6 +21,7 @@ struct ReplyCodeBlock: View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("ReplyCodeBlock")
         #endif
+        let family = MarkdownCodeFamily(name: ReadingFonts.codeName)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Theme.Space.s) {
                 if let language = config.language?.trimmingCharacters(in: .whitespaces), !language.isEmpty {
@@ -50,12 +51,12 @@ struct ReplyCodeBlock: View {
             .modifier(PinnedCodeBar(top: liftCopy ? nil : top))
             .zIndex(1) // over the code, at rest and pinned
             ScrollView(.horizontal, showsIndicators: false) {
-                config.label
+                ReadingCodeLabel(config: config)
                     .relativeLineSpacing(.em(0.2))
-                    .markdownTextStyle { FontFamilyVariant(.monospaced); FontSize(.em(Theme.Level.code.size / Theme.Level.body.size)) }
+                    .markdownTextStyle { family; FontSize(.em(Theme.Level.code.size / Theme.Level.body.size)) }
                     // The style's font design (RootView's `fontDesign`) won over the monospaced variant: the code was
                     // drawn in the body's font.
-                    .fontDesign(.monospaced)
+                    .fontDesign(family.name == nil ? .monospaced : nil)
                     .padding(Theme.Space.m)
             }
             // As tall as its lines, whatever height it is offered, as the paragraphs are (a table's cut rows, #10012).
@@ -184,6 +185,7 @@ struct ReplyQuote: View {
     private func quote(_ state: QuoteFold, folds: Bool, folded: Bool) -> some View {
         config.label
             .markdownTextStyle { ForegroundColor(.secondary) }
+            .environment(\.quotedReading, true)
             .padding(.leading, Theme.Space.m)
             .padding(.trailing, markRoom)
             .padding(.vertical, Theme.Space.s)

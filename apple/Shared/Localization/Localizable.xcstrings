@@ -54111,6 +54111,29 @@
       },
       "extractionState": "manual"
     },
+    "Serif Body Text": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Serif Body Text"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本文をセリフ体に"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正文衬线"
+          }
+        }
+      }
+    },
     "Choose %@ for %@": {
       "extractionState": "manual",
       "localizations": {
@@ -189771,6 +189794,29 @@
       },
       "extractionState": "manual"
     },
+    "Reading sample": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "中文 · Aa"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "中文 · Aa"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "中文 · Aa"
+          }
+        }
+      }
+    },
     "Reading the changes…": {
       "localizations": {
         "en": {
@@ -274966,6 +275012,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "其他公司的账号或另一个飞书账号，用新建的机器人。"
+          }
+        }
+      }
+    },
+    "Use Times New Roman for English and Songti for Chinese body text, and Google Sans Code for code. Default restores the fonts of your interface style.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use Times New Roman for English and Songti for Chinese body text, and Google Sans Code for code. Default restores the fonts of your interface style."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本文の英字には Times New Roman、中国語には宋体、コードには Google Sans Code を使います。「標準」で現在のスタイルのフォントに戻ります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正文中，英文用 Times New Roman，中文用宋体。代码用 Google Sans Code。选「默认」可恢复当前界面样式的字体。"
           }
         }
       }

@@ -44,7 +44,6 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -265,9 +264,10 @@ fun DecisionDock(
             val previewShown = !preview.isNullOrBlank()
             val linkColor = palette.link
             val codeFill = palette.inlineCodeFill
-            val collapsedText = if (!previewShown) headlineAnnotated else remember(headline, preview, wholeLinks, linkColor, codeFill, type.callout, palette.ink) {
+            val codeFamily = PersonaTheme.inlineCodeFamily
+            val collapsedText = if (!previewShown) headlineAnnotated else remember(headline, preview, wholeLinks, linkColor, codeFill, codeFamily, type.callout, palette.ink) {
                 val linkStyles = TextLinkStyles(SpanStyle(color = linkColor, fontWeight = FontWeight.Medium, textDecoration = TextDecoration.Underline))
-                val codeStyle = SpanStyle(fontFamily = FontFamily.Monospace, background = codeFill)
+                val codeStyle = SpanStyle(fontFamily = codeFamily, background = codeFill)
                 buildAnnotatedString {
                     appendCardLinks(headline, linkStyles = linkStyles, codeStyle = codeStyle, whole = wholeLinks, inlineCodeStyle = true)
                     append("  ")

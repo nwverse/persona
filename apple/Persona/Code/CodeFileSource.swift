@@ -4,18 +4,15 @@ import UIKit
 /// How each kind of token looks: `Theme.Syntax` colors (and the diff colors), bold headings and strong text,
 /// italic emphasis, in the code font.
 @MainActor enum SyntaxStyle {
-    static let font = CodeMetrics.font
-    private static let bold = UIFont.monospacedSystemFont(ofSize: font.pointSize, weight: .bold)
-    private static let italic: UIFont = {
-        guard let d = font.fontDescriptor.withSymbolicTraits(.traitItalic) else { return font }
-        return UIFont(descriptor: d, size: font.pointSize)
-    }()
+    private static let faces = PerTextScale { CodeMetrics.font }
+    static var font: UIFont { faces.value }
+    static var plain: [NSAttributedString.Key: Any] { [.font: font, .foregroundColor: UIColor.label] }
+    static var gutter: [NSAttributedString.Key: Any] { [.font: font, .foregroundColor: UIColor.tertiaryLabel] }
 
-    static let plain: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.label]
-    static let gutter: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.tertiaryLabel]
-
-    private static let byKind: [SyntaxKind: [NSAttributedString.Key: Any]] = {
+    private static let byKind = PerTextScale<[SyntaxKind: [NSAttributedString.Key: Any]]> {
         let regular = font
+        let bold = ReadingFonts.codeFont(size: regular.pointSize, bold: true)
+        let italic = regular.fontDescriptor.withSymbolicTraits(.traitItalic).map { UIFont(descriptor: $0, size: regular.pointSize) } ?? regular
         func c(_ color: Color, _ f: UIFont? = nil) -> [NSAttributedString.Key: Any] { [.font: f ?? regular, .foregroundColor: UIColor(color)] }
         return [
             .keyword: c(Theme.Syntax.keyword), .type: c(Theme.Syntax.type), .variable: c(Theme.Syntax.type),
@@ -28,9 +25,9 @@ import UIKit
             .emphasis: [.font: italic, .foregroundColor: UIColor.label],
             .added: c(Theme.Diff.add), .removed: c(Theme.Diff.del),
         ]
-    }()
+    }
 
-    static func attributes(_ kind: SyntaxKind) -> [NSAttributedString.Key: Any] { byKind[kind] ?? plain }
+    static func attributes(_ kind: SyntaxKind) -> [NSAttributedString.Key: Any] { byKind.value[kind] ?? plain }
 
     /// A line's text with its tokens' colors; byte offsets turned into the string's UTF-16 ones.
     static func line(_ text: String, bytes: UnsafeBufferPointer<UInt8>, tokens: ArraySlice<SyntaxToken>?, cut: Bool) -> NSAttributedString {

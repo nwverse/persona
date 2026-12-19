@@ -498,7 +498,7 @@ private struct FeishuDocsMarkdownComments: ViewModifier {
         if let comment {
             content.markdownBlockStyle(\.paragraph) { config in
                 // MarkdownUI.Theme.persona's paragraph (the reader's theme keeps it), with the long press.
-                config.label.fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(0.26)).markdownMargin(top: 0, bottom: 10)
+                ReadingParagraph(config: config, linkColor: LarkColor.blue).fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(0.26)).markdownMargin(top: 0, bottom: 10)
                     .modifier(FeishuDocsCommentable(text: config.content.renderPlainText(), blockID: nil, copyable: copyable, comment: comment))
             }
         } else {

@@ -47,8 +47,8 @@ struct UserRoutedExchange: View {
     var body: some View {
         VStack(alignment: .trailing, spacing: Theme.Space.xs) {
             ExchangeHeader(from: String(localized: "Me"), to: taskTitle)
-            Text(ExchangeText.linked(item.text ?? ""))
-                .font(Theme.Font.body)
+            Text(ReadingFonts.prose(ExchangeText.linked(item.text ?? "")))
+                .font(Theme.Font.readingBody).readingFontDesign()
                 .lineHeight(.body)
                 .foregroundStyle(.primary)
                 .tint(Theme.accent)
@@ -134,8 +134,8 @@ struct ExchangeText: View {
     }
 
     private var words: some View {
-        Text(Self.linked(text))
-            .font(Theme.Font.body)
+        Text(ReadingFonts.prose(Self.linked(text)))
+            .font(Theme.Font.readingBody).readingFontDesign()
             .lineHeight(.body)
             .foregroundStyle(.primary)
             .tint(Theme.accent)

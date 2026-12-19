@@ -18,13 +18,14 @@ extension MarkdownUI.Theme {
     @MainActor private static let personaAtScale = PerTextScale { makePersona() }
 
     @MainActor private static func makePersona() -> MarkdownUI.Theme {
-        MarkdownUI.Theme()
+        let codeFamily = MarkdownCodeFamily(name: ReadingFonts.codeName)
+        return MarkdownUI.Theme()
             .text { FontSize(Theme.Level.body.size * Theme.Font.scale) }
             .code {
-                // The system's monospaced face on no background (#9477), tappable to copy (#2984, `CodeCopyMarkdown`).
+                // The chosen code face on no background (#9477), tappable to copy (#2984, `CodeCopyMarkdown`).
                 // Monospaced as the code blocks are, which holds because the blocks give their runs their fonts
                 // (`runFonts`); its ink is `InlineCodeInk`'s. A thin space where it meets a CJK letter (`InlineCodeGap`).
-                FontFamilyVariant(.monospaced)
+                codeFamily
                 FontSize(.em(ReplyMetrics.inlineCode))
                 InlineCodeInk()
             }
@@ -100,10 +101,12 @@ struct InlineCodeInk: TextStyle {
 extension MarkdownUI.Theme {
     /// A fenced code block: monospaced, scrolling sideways, on the code background.
     @MainActor static func plainCodeBlock(_ config: CodeBlockConfiguration) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            config.label
+        let codeFamily = MarkdownCodeFamily(name: ReadingFonts.codeName)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            ReadingCodeLabel(config: config)
                 .relativeLineSpacing(.em(ReplyMetrics.codeLineSpacing))
-                .markdownTextStyle { FontFamilyVariant(.monospaced); FontSize(.em(Theme.Level.code.size / Theme.Level.body.size)) }
+                .markdownTextStyle { codeFamily; FontSize(.em(Theme.Level.code.size / Theme.Level.body.size)) }
+                .readingFontDesign()
                 .padding(Theme.Space.m)
         }
         .clipped() // not past the block into the safe area beside it (`ReplyCodeBlock`, #8212)
@@ -113,7 +116,7 @@ extension MarkdownUI.Theme {
     /// The reply's paragraph (also `personaBilingual`'s, with a block's translation under it).
     @MainActor static func personaParagraph(_ config: BlockConfiguration) -> some View {
         // Words a reading surface makes tappable for lookup (#10977, `textLookupSurface`); as they were elsewhere.
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
+        ReadingParagraph(config: config).lookUpWords(config.content).pressableLinks(config.content).runFonts().fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
             .markdownMargin(top: 0, bottom: ReplyMetrics.paragraphBottom)
     }
 
@@ -1154,6 +1157,7 @@ private struct QuietMarkdown: ViewModifier {
     func body(content: Content) -> some View {
         if on {
             content.markdownTextStyle { FontSize(.em(0.88)); ForegroundColor(.secondary) }
+                .environment(\.quietReading, true)
         } else {
             content
         }

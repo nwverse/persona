@@ -620,7 +620,10 @@ struct PathText: View {
     var webLinks = false
 
     var body: some View {
-        if let linked {
+        if webLinks, FontScheme.current == .songti {
+            Text(ReadingFonts.prose(linked ?? AttributedString(text), linkColor: link))
+                .font(Theme.Font.readingBody).fontDesign(nil).tint(link).pressableLinks(plain: text)
+        } else if let linked {
             Text(linked).tint(link).pressableLinks(plain: text)
         } else {
             Text(text)
