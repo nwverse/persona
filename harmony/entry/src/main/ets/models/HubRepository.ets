@@ -47,6 +47,23 @@ export interface HttpCallHeadersResponse {
   headers: Record<string, string>;
 }
 
+interface InFlightGetEntry {
+  readonly path: string;
+  readonly promise: Promise<string>;
+}
+
+function getHeadersSignature(headers: Record<string, string> | undefined): string {
+  if (!headers) return '';
+  const keys = Object.keys(headers).sort();
+  if (keys.length === 0) return '';
+  const parts: string[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    parts.push(k.toLowerCase() + ':' + (headers[k] || ''));
+  }
+  return parts.join('\n');
+}
+
 export class HubRepository {
   private activeTransport: HubTransport;
   get transport(): HubTransport { return this.activeTransport; }
@@ -57,6 +74,7 @@ export class HubRepository {
   private sessionRevision: string = '';
   private sessionSnapshot = new Map<string, ResourceRow>();
   private pagedRead?: Promise<ResourceRow[]>;
+  private inFlightGets: Map<string, InFlightGetEntry> = new Map<string, InFlightGetEntry>();
   constructor(config: EndpointConfig, local?: LocalStore, changed: () => void = () => {}, defaultOwner: string = config.managerId,
     transport?: HubTransport) {
     this.activeTransport = transport || new HubTransport(config); this.owner = config.managerId; this.changed = changed; this.defaultOwner = defaultOwner;
@@ -66,7 +84,27 @@ export class HubRepository {
   replaceTransport(transport: HubTransport): void {
     const previous = this.activeTransport;
     this.activeTransport = transport;
+    this.invalidateInFlightGets('');
     previous.close();
+  }
+
+  /**
+   * Detach matching in-flight GET dedupe entries so post-push refetches issue fresh reads
+   * instead of coalescing onto pre-push requests (#34614). Existing waiters keep their own promise.
+   */
+  invalidateInFlightGets(prefix: string = ''): void {
+    const clean = (prefix || '').trim();
+    if (!clean) {
+      this.inFlightGets.clear();
+      return;
+    }
+    const drop: string[] = [];
+    this.inFlightGets.forEach((entry: InFlightGetEntry, key: string) => {
+      if (entry.path.startsWith(clean)) drop.push(key);
+    });
+    for (let i = 0; i < drop.length; i++) {
+      this.inFlightGets.delete(drop[i]);
+    }
   }
   publicUIPlacements(view: string): Promise<Record<string, Object>> {
     return this.call(publicPlacementPath(view));
@@ -156,18 +194,37 @@ export class HubRepository {
     timeout: number | undefined,
     headers: Record<string, string> | undefined
   ): Promise<string> {
-    try {
-      return await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, headers);
-    } catch (error) {
-      const evidence = error instanceof HttpFailure ? error as Object as RouteAbsenceEvidence : undefined;
-      const legacyPath = legacyPathForTaskPath(path, method);
-      if (!evidence || !legacyPath || !mayRetryLegacyPrefix(method, evidence)) {
-        if (error instanceof Error) {
-          throw error;
+    const verb = (method || 'GET').toUpperCase();
+    const isDedupeGet = verb === 'GET' && (path.startsWith('/api/v1/tasks') || path.startsWith('/api/v1/todos'));
+    const dedupeKey = isDedupeGet ? (verb + '\n' + path + '\n' + getHeadersSignature(headers)) : '';
+    if (dedupeKey) {
+      const existing = this.inFlightGets.get(dedupeKey);
+      if (existing) return existing.promise;
+    }
+    const exec = async (): Promise<string> => {
+      try {
+        return await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, headers);
+      } catch (error) {
+        const evidence = error instanceof HttpFailure ? error as Object as RouteAbsenceEvidence : undefined;
+        const legacyPath = legacyPathForTaskPath(path, method);
+        if (!evidence || !legacyPath || !mayRetryLegacyPrefix(method, evidence)) {
+          if (error instanceof Error) {
+            throw error;
+          }
+          throw HttpFailure.requestFailed(String(error));
         }
-        throw HttpFailure.requestFailed(String(error));
+        return this.transport.request(legacyPath, method, payload, op, messageRequestBytes, timeout, headers);
       }
-      return this.transport.request(legacyPath, method, payload, op, messageRequestBytes, timeout, headers);
+    };
+    if (!dedupeKey) return exec();
+    const entry: InFlightGetEntry = { path, promise: exec() };
+    this.inFlightGets.set(dedupeKey, entry);
+    try {
+      return await entry.promise;
+    } finally {
+      if (this.inFlightGets.get(dedupeKey) === entry) {
+        this.inFlightGets.delete(dedupeKey);
+      }
     }
   }
 

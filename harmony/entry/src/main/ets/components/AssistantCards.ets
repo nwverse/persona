@@ -50,6 +50,10 @@ import type {
   WriteBackCardActions
 } from '../core/CardActions';
 import {
+  DecisionEvidenceRetryTracker,
+  decisionEvidenceShotsKey
+} from '../core/DecisionEvidenceState';
+import {
   blockedDecisionChoice,
   classifyRecordedDelivery,
   foldCardText,
@@ -268,6 +272,8 @@ export struct AssistantCards {
   private decisionImageOrder: string[] = [];
   private decisionImagesUnmounted: boolean = false;
   private loadingDecisionImageKeys: Set<string> = new Set<string>();
+  private decisionEvidenceTracker: DecisionEvidenceRetryTracker = new DecisionEvidenceRetryTracker();
+  private decisionShotsKeys: Map<string, string> = new Map<string, string>();
   private cachedSupersededTodos: readonly Record<string, Object>[] | undefined = undefined;
   private cachedSupersededViews: Record<string, Object> | undefined = undefined;
   private cachedSupersededAt: number = 0;
@@ -934,6 +940,8 @@ export struct AssistantCards {
     this.decisionImageFailed = {};
     this.decisionImageAttempt = {};
     this.loadingDecisionImageKeys.clear();
+    this.decisionEvidenceTracker.clearScope();
+    this.decisionShotsKeys.clear();
     this.enlargedImageKey = '';
     this.enlargedImageUrl = '';
     this.enlargedImageOpen = false;
@@ -1019,19 +1027,47 @@ export struct AssistantCards {
 
   private ensureVisualShotLoaded(todoId: string, shot: VisualEvidenceScreenshot): void {
     if (!shot.imageUrl || this.decisionImagesUnmounted) return;
-    const attempt = this.decisionImageAttempt['vs:' + todoId + ':' + shot.imageUrl] || 0;
-    const cacheKey = 'vs:' + todoId + ':' + shot.imageUrl + '#' + String(attempt);
-    if (this.decisionImagePixels[cacheKey] || this.decisionImageFailed[cacheKey] || this.loadingDecisionImageKeys.has(cacheKey)) return;
-    this.loadingDecisionImageKeys.add(cacheKey);
+    const baseKey = 'vs:' + todoId + ':' + shot.imageUrl;
     const scope = this.trayScope();
-    void this.feed.fetchDecisionVisualImageBytes(todoId, shot.imageUrl).then(async (bytes: ArrayBuffer | undefined) => {
-      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) return;
-      if (bytes) {
-        await this.decodeDecisionImageBytes(cacheKey, bytes, scope);
+    const attempt = this.decisionImageAttempt[baseKey] || 0;
+    const cacheKey = baseKey + '#' + String(attempt);
+    if (this.decisionImagePixels[cacheKey] || this.loadingDecisionImageKeys.has(cacheKey)) return;
+    if (!this.decisionEvidenceTracker.shouldFetch(scope, baseKey)) return;
+    if (this.decisionImageFailed[cacheKey]) {
+      const cleanFail: Record<string, boolean> = {};
+      Object.keys(this.decisionImageFailed).forEach((k: string) => {
+        if (k !== cacheKey) cleanFail[k] = this.decisionImageFailed[k];
+      });
+      this.decisionImageFailed = cleanFail;
+    }
+    this.decisionEvidenceTracker.markLoading(scope, baseKey);
+    this.loadingDecisionImageKeys.add(cacheKey);
+    void this.feed.fetchDecisionVisualImageResult(todoId, shot.imageUrl).then(async (res) => {
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
+        this.decisionEvidenceTracker.cancelLoading(scope, baseKey);
+        return;
+      }
+      if (res.bytes) {
+        await this.decodeDecisionImageBytes(cacheKey, res.bytes, scope);
+        if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
+          this.decisionEvidenceTracker.cancelLoading(scope, baseKey);
+          return;
+        }
+        if (this.decisionImagePixels[cacheKey]) {
+          this.decisionEvidenceTracker.markLoaded(scope, baseKey);
+        } else {
+          this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, true);
+        }
       } else {
+        this.decisionEvidenceTracker.markFailed(scope, baseKey, res.status, res.permanent);
         this.markDecisionImageFailed(cacheKey, scope);
       }
     }).catch(() => {
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
+        this.decisionEvidenceTracker.cancelLoading(scope, baseKey);
+        return;
+      }
+      this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, false);
       this.markDecisionImageFailed(cacheKey, scope);
     }).finally(() => {
       this.loadingDecisionImageKeys.delete(cacheKey);
@@ -1040,20 +1076,47 @@ export struct AssistantCards {
 
   private ensureInlineImageLoaded(todoId: string, machineId: string, filePath: string): void {
     if (!machineId || !filePath || this.decisionImagesUnmounted) return;
-    const attemptKey = 'in:' + todoId + ':' + machineId + ':' + filePath;
-    const attempt = this.decisionImageAttempt[attemptKey] || 0;
-    const cacheKey = attemptKey + '#' + String(attempt);
-    if (this.decisionImagePixels[cacheKey] || this.decisionImageFailed[cacheKey] || this.loadingDecisionImageKeys.has(cacheKey)) return;
-    this.loadingDecisionImageKeys.add(cacheKey);
+    const baseKey = 'in:' + todoId + ':' + machineId + ':' + filePath;
     const scope = this.trayScope();
-    void this.feed.fetchDecisionMachineImageBytes(machineId, filePath).then(async (bytes: ArrayBuffer | undefined) => {
-      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) return;
-      if (bytes) {
-        await this.decodeDecisionImageBytes(cacheKey, bytes, scope);
+    const attempt = this.decisionImageAttempt[baseKey] || 0;
+    const cacheKey = baseKey + '#' + String(attempt);
+    if (this.decisionImagePixels[cacheKey] || this.loadingDecisionImageKeys.has(cacheKey)) return;
+    if (!this.decisionEvidenceTracker.shouldFetch(scope, baseKey)) return;
+    if (this.decisionImageFailed[cacheKey]) {
+      const cleanFail: Record<string, boolean> = {};
+      Object.keys(this.decisionImageFailed).forEach((k: string) => {
+        if (k !== cacheKey) cleanFail[k] = this.decisionImageFailed[k];
+      });
+      this.decisionImageFailed = cleanFail;
+    }
+    this.decisionEvidenceTracker.markLoading(scope, baseKey);
+    this.loadingDecisionImageKeys.add(cacheKey);
+    void this.feed.fetchDecisionMachineImageResult(machineId, filePath).then(async (res) => {
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
+        this.decisionEvidenceTracker.cancelLoading(scope, baseKey);
+        return;
+      }
+      if (res.bytes) {
+        await this.decodeDecisionImageBytes(cacheKey, res.bytes, scope);
+        if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
+          this.decisionEvidenceTracker.cancelLoading(scope, baseKey);
+          return;
+        }
+        if (this.decisionImagePixels[cacheKey]) {
+          this.decisionEvidenceTracker.markLoaded(scope, baseKey);
+        } else {
+          this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, true);
+        }
       } else {
+        this.decisionEvidenceTracker.markFailed(scope, baseKey, res.status, res.permanent);
         this.markDecisionImageFailed(cacheKey, scope);
       }
     }).catch(() => {
+      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
+        this.decisionEvidenceTracker.cancelLoading(scope, baseKey);
+        return;
+      }
+      this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, false);
       this.markDecisionImageFailed(cacheKey, scope);
     }).finally(() => {
       this.loadingDecisionImageKeys.delete(cacheKey);
@@ -1064,6 +1127,12 @@ export struct AssistantCards {
     const todoId = Wire.text(todo, 'id');
     if (!todoId || !this.active || this.decisionImagesUnmounted) return;
     const shots = this.visualScreenshotsFor(todoId, todo);
+    const scopeKey = this.trayScope() + ':' + todoId;
+    const nextShotsKey = decisionEvidenceShotsKey(shots);
+    const prevShotsKey = this.decisionShotsKeys.get(scopeKey);
+    if (prevShotsKey !== nextShotsKey) {
+      this.decisionShotsKeys.set(scopeKey, nextShotsKey);
+    }
     for (let i = 0; i < shots.length; i++) {
       if (shots[i].hasFetchableImage && shots[i].imageUrl) {
         this.ensureVisualShotLoaded(todoId, shots[i]);
@@ -1091,6 +1160,7 @@ export struct AssistantCards {
     const prevAttempt = this.decisionImageAttempt[baseKey] || 0;
     const prevCacheKey = baseKey + '#' + String(prevAttempt);
     this.loadingDecisionImageKeys.delete(prevCacheKey);
+    this.decisionEvidenceTracker.resetForManualRetry(this.trayScope(), baseKey);
     const prevPixel = this.decisionImagePixels[prevCacheKey];
     if (prevPixel) {
       const nextPixels: Record<string, image.PixelMap> = {};
