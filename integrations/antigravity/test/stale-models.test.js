@@ -517,6 +517,62 @@ test('cold starts honour the catalog retry backoff instead of rediscovering on e
   assert.ok(f.logs.some((line) => /unknown settings\.json model .* after catalog refresh/.test(line)))
 })
 
+test('an effort-only mode change never rolls back to a settings model the refreshed catalog dropped (#35881)', async (t) => {
+  // The catalog still lists the configured model when the change starts; ACP refuses it and a refresh drops it.
+  const f = await fixture(t, NEON_CATALOG, OLD_NEON_NAME)
+  f.account({ models: [model(CURRENT_MODEL, 'Gemini Flash (High)')], omitSessionModels: true, configModel: 'gemini-flash-low', rejects: [NEON_ID] })
+  const raw = '33333333-4444-4555-8666-777777777771'
+  mkdirSync(join(f.agyDir, 'brain', raw), { recursive: true })
+
+  await f.n.peer.call('session.modes', { session_id: `agy-${raw}`, effort: 'low' })
+  assert.deepEqual(f.calls().filter((call) => call.method === 'session/set_model').map((call) => call.params.modelId), [NEON_ID],
+    'only the one attempt the stale catalog allowed, no rollback to the dropped model')
+  assert.ok(f.logs.some((line) => /unknown settings\.json model .* after catalog refresh/.test(line)))
+})
+
+test('a cold start re-probes a catalog whose last discovery failed on sign-in or timed out (#35881)', async (t) => {
+  for (const [label, options, failed, recover] of [
+    ['sign-in', { modelsFail: 'Please sign in' }, /agy model discovery error/, (f) => rmSync(join(f.home, 'models-fail'), { force: true })],
+    ['timeout', { holdDiscovery: true, modelsTimeoutMs: 250 }, /did not answer within/i, (f) => f.holdDiscovery(false)],
+  ]) {
+    await t.test(label, async (t) => {
+      const f = await fixture(t, NEON_CATALOG, OLD_NEON_NAME, { waitForCatalog: false, ...options })
+      f.account({ models: NEON_CATALOG, omitAvailableModels: true })
+      await until('the failed first discovery', () => f.discoveries() >= 1 && f.logs.some((line) => failed.test(line)))
+      recover(f) // the user signs in, or agy answers again, well inside the retry backoff
+
+      const { session } = await f.n.peer.call('session.start', { cwd: f.home })
+      assert.equal(session.model, NEON_ID)
+      assert.deepEqual(f.calls().filter((call) => call.method === 'session/set_model').map((call) => call.params.modelId), [NEON_ID])
+    })
+  }
+})
+
+test('a sign-in change lifts the catalog backoff with no agy acp running (#35881)', async (t) => {
+  let stamp = 'signed-out'
+  const f = await fixture(t, NEON_CATALOG, OLD_NEON_NAME, { waitForCatalog: false, modelsFail: 'Please sign in', readCredentialStamp: async () => stamp })
+  await until('the failed first discovery', () => f.discoveries() >= 1 && f.logs.some((line) => /agy model discovery error/.test(line)))
+  rmSync(join(f.home, 'models-fail'), { force: true })
+  await assert.rejects(f.n.peer.call('launchers.models', {}), /sign in/i, 'an unchanged sign-in keeps the backoff')
+  assert.equal(f.discoveries(), 1)
+
+  stamp = 'signed-in'
+  const result = await f.n.peer.call('launchers.models', {})
+  assert.deepEqual(result.models.map((entry) => entry.id), NEON_CATALOG.map((entry) => entry.modelId))
+  assert.equal(f.discoveries(), 2)
+})
+
+test('a failed availability check never reports an unresolved settings value as its model (#35881)', async (t) => {
+  const f = await fixture(t, NEON_CATALOG, OLD_NEON_NAME, { waitForCatalog: false, modelsFail: 'Please sign in' })
+  f.account({ models: NEON_CATALOG, omitAvailableModels: true })
+  await until('the failed first discovery', () => f.discoveries() >= 1 && f.logs.some((line) => /agy model discovery error/.test(line)))
+
+  const result = await f.n.peer.call('launchers.check', { cwd: f.home, prompt: 'Reply with OK', refresh_quota: true })
+  assert.equal(result.ok, false)
+  assert.notEqual(result.model, OLD_NEON_NAME)
+  assert.deepEqual(f.calls().filter((call) => call.method === 'session/set_model'), [])
+})
+
 test('launcher publication hides an unresolved ID-like settings value once the catalog is known', async (t) => {
   const f = await fixture(t, NEON_CATALOG, 'retired-model-id')
   assert.equal(f.launcherModel(), undefined)
