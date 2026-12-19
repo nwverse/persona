@@ -93,6 +93,54 @@ func TestSourceChatSendRefusalBlocksDMByPeer(t *testing.T) {
 	}
 }
 
+func TestSourceChatSendRefusalIgnoresPreviousDestinations(t *testing.T) {
+	ms := newMemStore()
+	// The conversation was re-targeted from chat-old to chat-new; chat-old lives
+	// only in Previous. A manual send to the old chat is a genuine cross-chat
+	// send and must keep the normal approval gate, while the current source is
+	// still protected.
+	putChannelAnchor(t, ms, "box", "sess-retarget", "chat-new",
+		map[string]any{"contribution": "larkx", "chat_id": "chat-old", "reply_to": "msg-old", "sequence": 1})
+	h := &Manager{store: ms}
+
+	if _, blocked := h.sourceChatSendRefusal(context.Background(), asker{machine: "box", session: "sess-retarget"},
+		"larkx_send", json.RawMessage(`{"chat":"chat-old"}`)); blocked {
+		t.Fatal("send to a Previous destination must not be hard-refused")
+	}
+	if _, blocked := h.sourceChatSendRefusal(context.Background(), asker{machine: "box", session: "sess-retarget"},
+		"larkx_send", json.RawMessage(`{"chat":"chat-new"}`)); !blocked {
+		t.Fatal("send to the current anchor chat must still be refused")
+	}
+}
+
+func TestSourceChatSendRefusalGroupSourceDoesNotResolveDMPeer(t *testing.T) {
+	ms := newMemStore()
+	putChannelAnchor(t, ms, "box", "sess-group", "group-chat")
+	h := &Manager{
+		store: ms,
+		// A group chat's inbox "sender" is the latest author, not a DM peer. The
+		// concrete resolver only returns peers for kind='dm' items; simulate
+		// that by returning not-found for the group chat.
+		larkxPeerUser: func(_ context.Context, chatID string) (string, bool, error) {
+			if chatID == "group-chat" {
+				return "", false, nil
+			}
+			return "peer-9", true, nil
+		},
+	}
+	// Without a proven DM peer, larkx_send_dm fails open to the approval gate
+	// rather than guessing that a group member is the source peer.
+	if _, blocked := h.sourceChatSendRefusal(context.Background(), asker{machine: "box", session: "sess-group"},
+		"larkx_send_dm", json.RawMessage(`{"user":"group-author"}`)); blocked {
+		t.Fatal("group source must not match larkx_send_dm against a chat author")
+	}
+	// The same group chat still blocks larkx_send by chat id.
+	if _, blocked := h.sourceChatSendRefusal(context.Background(), asker{machine: "box", session: "sess-group"},
+		"larkx_send", json.RawMessage(`{"chat":"group-chat"}`)); !blocked {
+		t.Fatal("same-group larkx_send must still be refused")
+	}
+}
+
 func TestSourceChatSendRefusalFailsOpenWithoutPeerMapping(t *testing.T) {
 	ms := newMemStore()
 	putChannelAnchor(t, ms, "box", "sess-dm2", "dm-chat")

@@ -43,9 +43,6 @@ type channelAnchorEntry struct {
 	Contribution string `json:"contribution"`
 	ChatID       string `json:"chat_id,omitempty"`
 	TopicID      string `json:"topic_id,omitempty"`
-	// Previous lists earlier destinations the same conversation served when it
-	// was re-targeted; the guard still recognizes those source chats.
-	Previous []channelAnchorEntry `json:"previous,omitempty"`
 }
 
 type sourceChatTarget struct {
@@ -132,9 +129,14 @@ func sourceGuardBlocks(tool, chatID, userID string, src sourceChatTarget) bool {
 	}
 }
 
-// sourceChatTargets reads every larkx destination the conversation's anchor
-// names (latest plus previous) and resolves the direct-chat peer when the
-// concrete Postgres store is available.
+// sourceChatTargets reads the current (latest) larkx destination the
+// conversation's anchor names and resolves the direct-chat peer when the
+// concrete Postgres store is available. Only the latest anchor is matched:
+// that is the destination the turn's final answer is auto-posted to. Older
+// destinations in Previous belong to earlier re-targets of the same
+// conversation; a manual send to one of those is a legitimate cross-chat send
+// and must stay on the normal approval gate rather than be hard-refused.
+// Previous entries that share the current chat id are already covered by it.
 func (h *Manager) sourceChatTargets(ctx context.Context, session string) []sourceChatTarget {
 	var state channelAnchorState
 	found, err := h.store.Setting(ctx, channelsStateKey, &state)
@@ -143,21 +145,15 @@ func (h *Manager) sourceChatTargets(ctx context.Context, session string) []sourc
 	}
 	var out []sourceChatTarget
 	seen := map[string]bool{}
-	add := func(e channelAnchorEntry) {
-		if e.Contribution != "larkx" || e.ChatID == "" || seen[e.ChatID] {
-			return
-		}
-		seen[e.ChatID] = true
-		out = append(out, sourceChatTarget{chatID: e.ChatID})
-	}
 	for key, entry := range state.ChannelAnchor {
 		if !anchorKeyNamesSession(key, session) {
 			continue
 		}
-		add(entry)
-		for _, prev := range entry.Previous {
-			add(prev)
+		if entry.Contribution != "larkx" || entry.ChatID == "" || seen[entry.ChatID] {
+			continue
 		}
+		seen[entry.ChatID] = true
+		out = append(out, sourceChatTarget{chatID: entry.ChatID})
 	}
 	resolvePeer := h.larkxPeerUser
 	if resolvePeer == nil {

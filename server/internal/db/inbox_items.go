@@ -120,17 +120,24 @@ func (d *DB) InboxItems(ctx context.Context, doneSince time.Time, each func(raw 
 // LarkxPeerUserForChat resolves the other person's numeric user id for a
 // larkx direct chat from the inbox projection's connector tags (the same
 // sender/chat ids the LarkAgentX extension records). It backs the
-// same-source send guard's larkx_send_dm match. It returns found=false when no
-// larkx inbox item names that chat; callers then fail open to the normal gate.
+// same-source send guard's larkx_send_dm match. Only kind='dm' items are
+// consulted: a group/mention chat also carries a "sender" tag (the message's
+// author), but that person is not the chat's DM peer, so using it would let a
+// group turn wrongly refuse a direct message to that member. It returns
+// found=false when no larkx DM inbox item names that chat; callers then fail
+// open to the normal gate.
 func (d *DB) LarkxPeerUserForChat(ctx context.Context, chatID string) (string, bool, error) {
 	if chatID == "" {
 		return "", false, nil
 	}
-	chatTag, _ := json.Marshal(map[string]string{"key": "chat", "value": chatID})
+	// The tags column is a JSON array: containment needs a one-element array
+	// on the right; a bare object does not match an object element of an array.
+	chatTag, _ := json.Marshal([]map[string]string{{"key": "chat", "value": chatID}})
 	var data []byte
 	err := d.pool.QueryRow(ctx,
 		`SELECT data FROM inbox_items
-		 WHERE source = 'larkx' AND (data->'connector'->'tags')::jsonb @> $1::jsonb
+		 WHERE source = 'larkx' AND data->>'kind' = 'dm'
+		   AND (data->'connector'->'tags')::jsonb @> $1::jsonb
 		 ORDER BY updated_at DESC LIMIT 1`, string(chatTag)).Scan(&data)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, nil
