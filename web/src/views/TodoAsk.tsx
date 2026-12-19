@@ -77,7 +77,7 @@ function takenText(what: AskTake, taking: AskTaking): string {
  * the hub could not save) says why and leaves the button to try again. A newer round starts over.
  */
 export function useTakeAsk(
-  todo: Pick<Todo, "id">,
+  todo: Pick<Todo, "id" | "manager">,
   ask: TodoAsk,
   { onAccept = acceptBrief, onRefresh = refreshTodos, onNotice = toast, onAnswered }: TodoAskControls = {},
   admission?: { current: boolean },
@@ -105,7 +105,11 @@ export function useTakeAsk(
     }
   };
   const take = async () => {
-    if (running.current || taking !== "idle" || !what || (!kept && hasExecutionOffer(ask))) return;
+    if (!kept && hasExecutionOffer(ask)) {
+      navigate({ name: "todos", id: todo.id, manager: todo.manager });
+      return;
+    }
+    if (running.current || taking !== "idle" || !what) return;
     running.current = true;
     const round = ask.asked_at;
     setState({ round, taking: "busy" });
@@ -141,22 +145,11 @@ export function TodoAskLine({ todo, className, ...controls }: TodoAskLineProps) 
   return ask ? <AskLine todo={todo} ask={ask} className={className} {...controls} /> : null;
 }
 
-function ReviewPermissions({ todo }: { todo: Todo }) {
-  return (
-    <Button tone="secondary" size="sm" className="touch-hit" title={t("assistant-decisionrow.execution_review")}
-      onClick={(event) => {
-        event.stopPropagation();
-        navigate({ name: "todos", id: todo.id, manager: todo.manager });
-      }}>
-      {t("assistant-decisionrow.execution_review")}
-    </Button>
-  );
-}
-
 function AskLine({ todo, ask, className, ...controls }: TodoAskLineProps & { ask: TodoAsk }) {
   const { taking, take } = useTakeAsk(todo, ask, controls);
   const kept = blockedChoice(ask);
   const what = kept ? "take" : askTake(ask);
+  const reviewPermissions = !kept && hasExecutionOffer(ask);
   const tone = askTone(ask);
   const recommend = kept ? t("todos.ask_blocked", { option: kept }) : ask.recommend ? t("assistant-brief.recommend", { option: ask.recommend }) : "";
   return (
@@ -179,7 +172,7 @@ function AskLine({ todo, ask, className, ...controls }: TodoAskLineProps & { ask
           </span>
         )}
       </span>
-      {!kept && hasExecutionOffer(ask) ? <ReviewPermissions todo={todo} /> : what &&
+      {what &&
         (taking === "taken" || taking === "recorded" || taking === "pending" || taking === "handled" ? (
           <span data-ask-done={taking} className="shrink-0 whitespace-nowrap text-ink-2">
             {takenText(what, taking)}
@@ -189,8 +182,8 @@ function AskLine({ todo, ask, className, ...controls }: TodoAskLineProps & { ask
             type="button"
             disabled={taking === "busy"}
             aria-busy={taking === "busy" || undefined}
-            aria-label={takeTitle(what, todo.title)}
-            title={takeTitle(what, todo.title)}
+            aria-label={reviewPermissions ? t("assistant-decisionrow.execution_review") : takeTitle(what, todo.title)}
+            title={reviewPermissions ? t("assistant-decisionrow.execution_review") : takeTitle(what, todo.title)}
             onClick={(e) => {
               e.stopPropagation();
               take();
@@ -198,7 +191,7 @@ function AskLine({ todo, ask, className, ...controls }: TodoAskLineProps & { ask
             className="touch-hit inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-semibold text-accent-ink hover:underline disabled:opacity-50 disabled:hover:no-underline"
           >
             <Icon name={kept ? "send" : "check"} size={11} stroke={2.4} />
-            {kept ? t("todos.ask_resend") : takeLabel(what, true)}
+            {reviewPermissions ? t("assistant-decisionrow.execution_review") : kept ? t("todos.ask_resend") : takeLabel(what, true)}
           </button>
         ))}
     </div>
@@ -250,17 +243,17 @@ function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelPr
         <p data-ask-kept className="mt-1 text-[13px] leading-[1.55] text-orange select-text [overflow-wrap:anywhere]">{t("todos.ask_blocked", { option: kept })}</p>
       ) : ask.recommend && <p className="mt-1 text-[13px] leading-[1.55] text-ink select-text [overflow-wrap:anywhere]">{t("assistant-brief.recommend", { option: ask.recommend })}</p>}
       {!ask.outcome && !settled && <div className="mt-2"><VerificationFollowUp todo={todo} textLink /></div>}
-      {(what || reviewPermissions || controlledConversation) && !replyDone && (
+      {(what || controlledConversation) && !replyDone && (
         <div data-acceptance-footer={!ask.outcome || undefined} className={cx("mt-3 flex flex-wrap items-center gap-2", !ask.outcome && "justify-end border-t border-line pt-3")}>
-          {reviewPermissions ? <ReviewPermissions todo={todo} /> : what &&
+          {what &&
             (settled ? (
               <span data-ask-done={taking} className="text-[12.5px] text-ink-2">
                 {takenText(what, taking)}
               </span>
             ) : (
-              <Button tone="primary" icon={kept ? "send" : "check"} busy={taking === "busy"} disabled={replyBusy || replyUncertain} title={kept ? t("todos.ask_resend") : takeTitle(what, todo.title)} onClick={take}
+              <Button tone="primary" icon={kept ? "send" : "check"} busy={taking === "busy"} disabled={replyBusy || replyUncertain} title={reviewPermissions ? t("assistant-decisionrow.execution_review") : kept ? t("todos.ask_resend") : takeTitle(what, todo.title)} onClick={take}
                 className={decide ? "max-sm:min-h-11" : undefined}>
-                {kept ? t("todos.ask_resend") : takeLabel(what, false)}
+                {reviewPermissions ? t("assistant-decisionrow.execution_review") : kept ? t("todos.ask_resend") : takeLabel(what, false)}
               </Button>
             ))}
           {taking === "idle" && (!ask.outcome ? <GoalReturn todo={todo} disabled={replyBusy || replyUncertain} onBusyChange={(busy) => setReplyBusyRound(busy ? ask.asked_at : null)} /> : <VerificationFollowUp todo={todo} />)}

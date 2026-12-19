@@ -51,7 +51,7 @@ export function PlanPermissionNotice({ preview, error, changed, retry }: { previ
   );
 }
 
-export function PlanTaskPermissionNote({ permission, machine, onAdjust }: { permission: TaskPermissionPreview; machine: string; onAdjust?: () => void }) {
+export function PlanTaskPermissionNote({ permission, machine }: { permission: TaskPermissionPreview; machine: string }) {
   if (permission.reason) {
     const mode = permission.requested ? agentApprovalModeTitle(permission.requested) : "";
     const copy = permission.reason === "unsupported" && mode
@@ -61,14 +61,7 @@ export function PlanTaskPermissionNote({ permission, machine, onAdjust }: { perm
         : permission.reason === "readonly"
           ? t("assistant-tasks.plan_permission_readonly")
           : t("assistant-tasks.plan_permission_unverified", { name: machine });
-    // An exception this task's own settings can clear (another computer, or a mode it supports) is fixed on its row.
-    const adjustable = onAdjust && (permission.reason === "unsupported" || permission.reason === "unverified" || permission.reason === "readonly");
-    return (
-      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-        <p data-plan-permission-blocked className="flex min-w-0 items-start gap-1.5 text-label text-orange"><Icon name="info" size={12} className="mt-0.5 shrink-0" />{copy}</p>
-        {adjustable && <Button size="sm" tone="quiet" data-plan-permission-adjust-task="" onClick={onAdjust} className="whitespace-nowrap">{t("assistant-tasks.plan_permission_adjust_task")}</Button>}
-      </div>
-    );
+    return <p data-plan-permission-blocked className="flex min-w-0 items-start gap-1.5 text-label text-orange"><Icon name="info" size={12} className="mt-0.5 shrink-0" />{copy}</p>;
   }
   const source = permissionSourceText(permission.source ?? "");
   return source ? <p className="text-submeta text-ink-3">{source}</p> : null;

@@ -170,12 +170,15 @@ export function PlanEditDialog({ plan, original, coveredIndices, ultracode, perm
             task.workspace ? t("assistant-tasks.workspace") : "",
           ].filter(Boolean).join(" · ");
           const permissionBlocked = Boolean(permissionPreview?.permissions[i]?.reason);
+          const permissionOptions = [
+            ...(!origTask.permission ? [{ value: "", label: t("assistant-tasks.perm_default") }] : []),
+            ...PLAN_PERMISSIONS.map((p) => ({ value: p, label: permissionLabel(p) })),
+          ];
           const permissionField = !origTask.readonly && (
             <div>
               <label htmlFor={`${id}-permission`} className={LABEL}>{t("assistant-taskeditor.plan_edit_permission")}</label>
               <select id={`${id}-permission`} value={task.permission} onChange={(e) => set(i, { permission: e.target.value })} className={FIELD}>
-                {!origTask.permission && <option value="">{t("assistant-tasks.perm_default")}</option>}
-                {PLAN_PERMISSIONS.map((p) => <option key={p} value={p}>{permissionLabel(p)}</option>)}
+                {permissionOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
               </select>
               {permissionBlocked && <p className="mt-1 text-label text-ink-3">{t("assistant-tasks.plan_permission_edit_hint")}</p>}
             </div>

@@ -218,7 +218,7 @@ describe("a decision in the Needs you tray", () => {
     expect(detail.textContent).toContain("Developer");
     expect(detail.textContent).toContain("demo · herdr · Claude Code");
     expect(detail.textContent).toContain("/demo");
-    expect(detail.querySelector("a")?.textContent).toBe(t("assistant-decisionrow.execution_from_agent"));
+    expect(detail.querySelector("[data-execution-source]")?.textContent).toBe(t("assistant-decisionrow.execution_from_agent"));
     expect(detail.querySelector("[data-execution-picker]")).toBeNull();
     const [start] = optionButtons();
     expect(start.getAttribute("aria-describedby")).toBe(detail.id);
@@ -231,13 +231,11 @@ describe("a decision in the Needs you tray", () => {
     ask = repairDecision(undefined, "v1");
     await mount();
     act(() => row().querySelector<HTMLButtonElement>("[data-execution-adjust]")!.click());
-    const picker = row().querySelector<HTMLSelectElement>("[data-execution-picker]")!;
-    expect(picker.value).toBe("bypassPermissions");
-    expect([...picker.options].map((o) => o.value)).toEqual(["default", "auto", "bypassPermissions"]);
-    act(() => {
-      picker.value = "default";
-      picker.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    const picker = row().querySelector<HTMLElement>("[data-execution-picker]")!;
+    const buttons = [...picker.querySelectorAll<HTMLButtonElement>("button[data-execution-mode]")];
+    expect(buttons.map((b) => b.dataset.executionMode)).toEqual(["default", "auto", "bypassPermissions"]);
+    expect(buttons.find((b) => b.getAttribute("aria-pressed") === "true")?.dataset.executionMode).toBe("bypassPermissions");
+    act(() => buttons.find((b) => b.dataset.executionMode === "default")!.click());
     expect(row().textContent).toContain(t("assistant-decisionrow.execution_once"));
     expect(posts).toEqual([]);
     act(() => optionButtons()[0].click());
@@ -290,9 +288,10 @@ describe("a decision in the Needs you tray", () => {
     ask.options = ask.options!.slice(0, 1);
     Object.assign(ask.options[0].execution_permission!, { mode: "auto", source: "role" });
     await mount();
-    const link = row().querySelector<HTMLAnchorElement>("[data-execution-permission] a")!;
+    const link = row().querySelector<HTMLButtonElement>("[data-execution-source]")!;
     expect(link.textContent).toBe(t("assistant-decisionrow.execution_from_role"));
-    expect(link.hash).toBe("#coding-agent-role-permissions");
+    act(() => link.click());
+    expect(location.hash).toBe("#coding-agent-role-permissions");
     act(() => optionButtons()[0].click());
     await flush();
     expect(posts.map((p) => p.body)).toEqual([{ asked_at: at, option: "Start fixes", execution_mode: "auto", execution_revision: "v4" }]);

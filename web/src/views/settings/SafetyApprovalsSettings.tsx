@@ -200,7 +200,7 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
                 <span className="block truncate text-meta text-ink">{t("settings-modelconfiguration.global_default_title")}</span>
                 <span className="mt-0.5 block whitespace-normal break-words text-submeta leading-snug text-ink-3">{t("settings-modelconfiguration.global_default_hint")}</span>
               </span>
-              <span data-safety-global-default-summary className="shrink-0 text-[12.5px] text-ink-2">
+              <span data-safety-global-default-summary className="shrink-0 text-submeta text-ink-2">
                 {globalMode ? agentApprovalModeTitle(globalMode) : t("settings-modelconfiguration.global_default_unset")}
               </span>
             </>}

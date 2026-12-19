@@ -322,6 +322,10 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
     if (terminal) navigate({ name: "session", mid: terminal.machine_id, sid: terminal.session_id, view: "term" });
   };
   const choose = (o: TodoDecisionOption, i: number) => {
+    if (o.execution_permission && i >= fit) {
+      navigate({ name: "todos", id: todo.id, manager: todo.manager });
+      return;
+    }
     const permission = execution.choiceFor(o, i);
     if (permission?.blocked) return;
     if (terminal && ask.terminal_option === o.label) {
@@ -346,7 +350,7 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
       key: `option:${fit + i}`,
       label: armed === fit + i ? t("assistant-decisionrow.confirm", { option: o.label }) : o.label,
       detail: o.execution_permission ? t("assistant-decisionrow.execution_review") : o.leads_to,
-      onSelect: o.execution_permission ? () => navigate({ name: "todos", id: todo.id, manager: todo.manager }) : () => choose(o, fit + i),
+      onSelect: () => choose(o, fit + i),
     })),
   ];
   const aside = moreItems?.aside ?? [];

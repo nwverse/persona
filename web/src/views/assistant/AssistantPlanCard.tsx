@@ -311,14 +311,22 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
   // This grant covers only the writable rows admitted in this start.
   const schedule = rememberScope(grantScope.tasks.filter((_, i) => readyIndices.has(i)), machines) ? planSchedule(plan) : null;
   const grant = Boolean(schedule) && scheduleGrant;
-  const startWith = (edits?: Partial<PlanTask>[], options?: PlanStartOptions) =>
-    run(async () => {
+  const startWith = (edits?: Partial<PlanTask>[], options?: PlanStartOptions): Promise<unknown> | undefined => {
+    if (options?.allowOverlapIndices?.length === 1 && options.allowOverlapIndices[0] === 0 && startCount === 0 && verifyPermissions) {
+      setOverrideStart({ planId: plan.id, map: { 0: true } });
+      return;
+    }
+    if (verifyPermissions && edits === selectedEdits && options === selectedOptions) {
+      return startWithConfirmedPermissions();
+    }
+    return run(async () => {
       const settled = await startPlan(plan, rememberStart, edits, grant, options);
       if (settled?.state === "dismissed" && settled.resolution === "covered") {
         toast(t("assistant-tasks.plan_auto_covered_toast"), "ok");
       }
     });
-  const startWithConfirmedPermissions = () => {
+  };
+  const startWithConfirmedPermissions = (): Promise<unknown> | undefined => {
     if (!verifyPermissions) return startWith(selectedEdits, selectedOptions);
     if (!preview || !preview.ready_count) return;
     return run(async () => {
@@ -523,7 +531,6 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
                 ultra={blocked && planOffersUltracode(tTask) ? { on: ultracode[i], blocked: blocked[i], usesDefault: !ultracode[i] && tTask.ultracode === undefined } : undefined}
                 busy={busy}
                 onUltra={(on) => setUltraChoice((ch) => ({ ...ch, [i]: on }))}
-                onAdjust={busy ? undefined : () => { setEditFocus(i); setEditing(true); }}
               />
               {!tTask.readonly && c.willStart && (
                 <Suspense fallback={null}>
@@ -634,10 +641,7 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
         {startCount === 0 ? (
           <>
             {singleSuspected && (
-              <Button tone="quiet" disabled={busy} onClick={() => {
-                if (verifyPermissions) setOverrideStart({ planId: plan.id, map: { 0: true } });
-                else void startWith(startEdits(), { allowOverlapIndices: [0] });
-              }} className="whitespace-nowrap">
+              <Button tone="quiet" disabled={busy} onClick={() => startWith(startEdits(), { allowOverlapIndices: [0] })} className="whitespace-nowrap">
                 {t("assistant-tasks.plan_overlap_start_anyway")}
               </Button>
             )}
@@ -658,10 +662,14 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
               {t("assistant-tasks.plan_dismiss")}
             </Button>}
             <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-              <Button disabled={busy} onClick={() => setEditing(true)} className="whitespace-nowrap">
+              <Button disabled={busy} onClick={() => {
+                const blockedIdx = preview?.permissions.findIndex((item) => Boolean(item.reason));
+                setEditFocus(blockedIdx !== undefined && blockedIdx >= 0 ? blockedIdx : undefined);
+                setEditing(true);
+              }} className="whitespace-nowrap">
                 {preview?.blocked_count ? t("assistant-tasks.plan_permission_adjust") : t("assistant-tasks.plan_edit")}
               </Button>
-              {(!preview || preview.ready_count > 0) && <Button tone="accent" testId="plan-primary" busy={busy} disabled={verifyPermissions && !preview?.ready_count} onClick={startWithConfirmedPermissions} className="whitespace-nowrap">
+              {(!preview || preview.ready_count > 0) && <Button tone="accent" testId="plan-primary" busy={busy} disabled={verifyPermissions && !preview?.ready_count} onClick={() => startWith(selectedEdits, selectedOptions)} className="whitespace-nowrap">
                 {permissionSelection && !preview && !previewError ? t("assistant-tasks.plan_permission_checking")
                   : preview?.blocked_count && preview.ready_count > 0 ? t("assistant-tasks.plan_permission_start_ready", { count: preview.ready_count })
                   : hasAnySkipped
@@ -753,7 +761,7 @@ function planDispatchReason(dispatch: PlanTask["dispatch"]): string {
   }
 }
 
-function PlanTaskRow({ n, planId, taskIndex, conversation, open, task, permission, numbered, numberClass, ultra, busy, onUltra, onAdjust }: { n: number; planId: string; taskIndex: number; conversation: string; open: boolean; task: PlanTask; permission?: TaskPermissionPreview; numbered: boolean; numberClass: string; ultra?: { on: boolean; blocked: string; usesDefault: boolean }; busy?: boolean; onUltra: (on: boolean) => void; onAdjust?: () => void }) {
+function PlanTaskRow({ n, planId, taskIndex, conversation, open, task, permission, numbered, numberClass, ultra, busy, onUltra }: { n: number; planId: string; taskIndex: number; conversation: string; open: boolean; task: PlanTask; permission?: TaskPermissionPreview; numbered: boolean; numberClass: string; ultra?: { on: boolean; blocked: string; usesDefault: boolean }; busy?: boolean; onUltra: (on: boolean) => void }) {
   const machines = useStore((s) => s.machines);
   const autoMode = isAutoMachineValue(task.machine);
   const recommendActive = open && autoMode;
@@ -844,7 +852,7 @@ function PlanTaskRow({ n, planId, taskIndex, conversation, open, task, permissio
         </span>
         {ultra && <UltracodeChip on={ultra.on} blocked={ultra.blocked} usesDefault={ultra.usesDefault} disabled={busy} onChange={onUltra} />}
       </div>
-      {permission && <PlanTaskPermissionNote permission={permission} machine={machine} onAdjust={open ? onAdjust : undefined} />}
+      {permission && <PlanTaskPermissionNote permission={permission} machine={machine} />}
       {placementNote && (
         <div
           data-testid="plan-task-placement"

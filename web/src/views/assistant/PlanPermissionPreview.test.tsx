@@ -59,13 +59,12 @@ describe("confirmed permissions for plan launch", () => {
     expect(startPlan).toHaveBeenCalledExactlyOnceWith(plan, false, undefined, false, { permissions: mixed.permissions, startReadyOnly: true });
   });
 
-  it("lets an exception be fixed from its own row, opening the editor on that task", async () => {
+  it("focuses the first blocked task when opening the plan editor", async () => {
     previewPlanPermissions.mockResolvedValue(mixed);
     await render(plan);
-    const adjust = host.querySelectorAll<HTMLButtonElement>("[data-plan-permission-adjust-task]");
-    expect(adjust).toHaveLength(1);
-    expect(adjust[0].closest("[data-plan-task]")?.getAttribute("data-plan-task")).toBe("1");
-    await act(async () => adjust[0].click());
+    const adjust = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "调整启动设置");
+    expect(adjust).toBeDefined();
+    await act(async () => adjust!.click());
     await vi.waitFor(() => expect(document.querySelector('[data-testid="plan-edit"]')).not.toBeNull());
     const row = document.querySelector('[data-plan-edit-task="1"]');
     expect(row?.contains(document.activeElement)).toBe(true);

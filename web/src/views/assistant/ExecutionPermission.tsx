@@ -1,9 +1,9 @@
-import { useId, useState } from "react";
+import { useId, useState, type MouseEvent } from "react";
 import { t } from "../../i18n";
 import { agentApprovalModeTitle, codingAgentPermissionHref, ROLE_PERMISSIONS_ANCHOR } from "../../lib/agent-permission-copy";
 import { agentName } from "../../lib/agent-kind";
 import { engineName } from "../../lib/engine-names";
-import { BASE } from "../../lib/base";
+import { navigate } from "../../lib/router";
 import { useStore } from "../../lib/store";
 import type { TodoDecisionOption } from "../../lib/todo-board-wire";
 import type { TodoExecutionPermission } from "../../lib/todo-view-wire";
@@ -85,6 +85,12 @@ export function ExecutionPermission({ choice, disabled }: { choice: ExecutionCho
   const [editing, setEditing] = useState(false);
   const source = !choice.fallback && mode === offer.mode ? offer.source : "once";
   const sourceText = permissionSourceText(source);
+  const toggleExpanded = () => setEditing((open) => !open);
+  const confirm = (event: MouseEvent<HTMLElement>) => {
+    const next = event.currentTarget.dataset.executionMode;
+    if (next) choice.onChange(next);
+  };
+  const openSettings = () => navigate(codingAgentPermissionHref(choice.manager, source === "role" ? ROLE_PERMISSIONS_ANCHOR : undefined));
   return (
     <div id={id} data-execution-permission className="flex min-w-0 flex-col gap-1.5 text-label [overflow-wrap:anywhere]">
       {choice.leadsTo && <p data-decision-leads className="px-1 text-meta leading-relaxed text-ink">{choice.leadsTo}</p>}
@@ -95,25 +101,31 @@ export function ExecutionPermission({ choice, disabled }: { choice: ExecutionCho
           {!blocked && <strong className="text-meta font-semibold text-ink">{agentApprovalModeTitle(mode)}</strong>}
           {!blocked && modes.length > 1 && (
             <button type="button" data-execution-adjust aria-expanded={editing} disabled={disabled}
-              onClick={() => setEditing(!editing)}
+              onClick={toggleExpanded}
               className="touch-hit ml-auto whitespace-nowrap text-accent-ink underline underline-offset-2 disabled:opacity-45">
               {t(editing ? "assistant-decisionrow.execution_close" : "assistant-decisionrow.execution_adjust")}
             </button>
           )}
         </div>
         {editing && !blocked && modes.length > 1 && (
-          <select data-execution-picker aria-label={t("assistant-decisionrow.execution_adjust")} aria-describedby={`${id}-detail`}
-            value={mode} disabled={disabled} onChange={(event) => choice.onChange(event.target.value)}
-            className="mt-1 min-h-9 w-full rounded-control border border-line bg-surface px-2 text-meta text-ink focus:border-accent">
-            {modes.map((value) => <option key={value} value={value}>{agentApprovalModeTitle(value)}</option>)}
-          </select>
+          <div role="group" data-execution-picker aria-label={t("assistant-decisionrow.execution_adjust")} aria-describedby={`${id}-detail`}
+            className="mt-1.5 flex flex-wrap gap-1.5">
+            {modes.map((value) => (
+              <button key={value} type="button" data-execution-mode={value} aria-pressed={value === mode} disabled={disabled}
+                onClick={confirm}
+                className={cx("touch-hit rounded-full border px-2.5 py-1 text-label transition-colors disabled:opacity-45",
+                  value === mode ? "border-accent bg-surface font-semibold text-ink shadow-hairline" : "border-line bg-field text-ink-2 hover:bg-hover")}>
+                {agentApprovalModeTitle(value)}
+              </button>
+            ))}
+          </div>
         )}
         <div id={`${id}-detail`} aria-live="polite" className="mt-0.5 leading-relaxed">
           {blocked ? (
             <>
               <p className="text-orange">{restrictionText(offer.reason)}</p>
               {choice.fallback && (
-                <Button tone="secondary" disabled={disabled} onClick={() => choice.onChange("default")} className="mt-1">
+                <Button tone="secondary" data-execution-mode="default" disabled={disabled} onClick={confirm} className="mt-1">
                   {t("assistant-decisionrow.execution_fallback", { mode: agentApprovalModeTitle("default") })}
                 </Button>
               )}
@@ -124,7 +136,7 @@ export function ExecutionPermission({ choice, disabled }: { choice: ExecutionCho
               {sourceText && (
                 <p className="text-submeta text-ink-2">
                   {source === "agent" || source === "role" ? (
-                    <a className="underline underline-offset-2" href={BASE + codingAgentPermissionHref(choice.manager, source === "role" ? ROLE_PERMISSIONS_ANCHOR : undefined)}>{sourceText}</a>
+                    <button type="button" data-execution-source className="text-left underline underline-offset-2" onClick={openSettings}>{sourceText}</button>
                   ) : sourceText}
                 </p>
               )}

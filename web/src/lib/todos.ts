@@ -417,7 +417,7 @@ export function taskReviewDecisionAsk(todo: Todo): TodoAsk | undefined {
 /** What the ask's button does; none for a decision that recommends nothing: nothing for one tap to take, so it is
  *  answered in its conversation (or on its Lark card). */
 export function askTake(ask: TodoAsk): AskTake | undefined {
-  if (ask.outcome === "decide") return ask.recommend ? "take" : undefined;
+  if (ask.outcome === "decide") return ask.recommend || hasExecutionOffer(ask) ? "take" : undefined;
   return ask.outcome ? "ack" : "accept";
 }
 
