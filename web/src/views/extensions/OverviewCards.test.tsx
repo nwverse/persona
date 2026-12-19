@@ -214,7 +214,7 @@ describe("Overview's cards", () => {
     );
     act(() => visit(false));
     const button = byLabel(t("home.arrange")) as HTMLButtonElement;
-    expect(button.labels?.[0].textContent).toBe(t("home.arrange_label") + t("home.arrange_guide"));
+    expect(button.labels?.[0].textContent).toBe(t("home.arrange_label"));
     expect(document.activeElement).not.toBe(button);
     button.focus();
     press(button.labels?.[0]);
