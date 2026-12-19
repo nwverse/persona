@@ -786,8 +786,16 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
       }
     },
     onClick: (event: React.MouseEvent) => {
-      const plainClick = onRowClick && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
       const anchor = event.currentTarget as HTMLElement;
+      // When row clicks no longer open the derived popover, the trailing hint is the registered opener. Its activation
+      // is delegated here so the registered row link owns the action and the popover opens without navigating.
+      if (hintAction && (event.target as HTMLElement | null)?.closest?.("[data-derived-open]")) {
+        event.preventDefault();
+        event.stopPropagation();
+        hintAction.onOpen(anchor);
+        return;
+      }
+      const plainClick = onRowClick && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
       rememberSessionRow(row);
       if (!row.assistant) recordSmartSessionFocus(row.machine_id, row.session_id);
       // While on Split Stage (/split), a plain click opens or focuses the session inside the active split pane
@@ -1030,6 +1038,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
           click no longer opens the derived popover, this registered secondary-hint node itself is the opener. */}
       {(!isConvRow || rowDisplay.secondaryHints) && tail && (
         <span
+          data-derived-open={hintAction ? "" : undefined}
           data-conversation-hint={compactChatHint || undefined}
           data-ui-placement={isConvRow ? NAV_CONVERSATION_ROW_SECONDARY_HINTS : undefined}
           role={hintAction ? "button" : undefined}
@@ -1038,15 +1047,11 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
           aria-expanded={hintAction ? hintAction.open : undefined}
           aria-label={hintAction?.label}
           title={hintAction?.label}
-          data-derived-open={hintAction ? "" : undefined}
-          onClick={hintAction ? (event) => {
-            event.stopPropagation();
-            hintAction.onOpen((event.currentTarget.closest("a") as HTMLElement | null) ?? event.currentTarget);
-          } : undefined}
           onKeyDown={hintAction ? (event) => {
             if (event.key !== "Enter" && event.key !== " ") return;
             event.preventDefault();
-            event.currentTarget.click();
+            event.stopPropagation();
+            hintAction.onOpen((event.currentTarget.closest("a") as HTMLElement | null) ?? event.currentTarget);
           } : undefined}
           className={cx(
             hintFull ? "min-w-0 shrink-[20] truncate tabular-nums" : "max-w-[72px] min-w-6 shrink-[20] truncate",
