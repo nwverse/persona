@@ -779,10 +779,13 @@ func TestDistBudget(t *testing.T) {
 	// Kiro context usage on session rows (#35800, +231 B) and choosing Kiro reasoning effort when starting a
 	// session (#35801, +233 B) in `integrations/kiro/lib/{catalog,runtime}.js` together pack to 537,679 B
 	// (537,020 B -> 537,679 B, exact measured size by CI on the PR merge ref).
+	// Preferring persona-node over legacy personad/jarvisd and accepting --personad-bin in the Kiro companion
+	// (`integrations/kiro/{companion.mjs,lib/assistant.js}`, #35857) adds 23 B packed (537,679 B -> 537,702 B,
+	// exact measured size by CI on the PR merge ref).
 	// Mapping an older agy settings.json model label to the catalog ID it spells, and never sending a label to ACP
 	// (#35881, `integrations/antigravity/{src,lib}/models.{ts,js}` and `lib/runtime.js`), adds 167 B packed
-	// (537,679 B -> 537,846 B, exact measured size).
-	const budget = 537_846
+	// (537,702 B -> 537,869 B, exact measured size).
+	const budget = 537_869
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
