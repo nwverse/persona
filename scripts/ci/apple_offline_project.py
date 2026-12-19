@@ -40,6 +40,7 @@ PACKAGES = {
     "PersonaIntegrations": {"path": "Packages/PersonaIntegrations"},
     "PersonaAgentSwitch": {"path": "Packages/PersonaAgentSwitch"},
     "TasksKernel": {"path": "Packages/TasksKernel"},
+    "SentrySDK": {"path": "Packages/SentrySDK"},
     "MarqueeGlow": {"url": "https://github.com/szupzj18/MarqueeGlow", "exactVersion": "0.1.0"},
 }
 MODULE_CONDITIONS = "$(inherited) PERSONA_MODULE_SCREEN_SHARE PERSONA_MODULE_HEALTH PERSONA_MODULE_VOICE PERSONA_MODULE_WEEKLY_REVIEW"
@@ -93,6 +94,7 @@ DEPENDENCIES = {
             "MarqueeGlow", "PersonaScreenKit", "PersonaInputKit", "PersonaModuleAPI",
             "PersonaNavigationSchedules", "PersonaIntegrations", "PersonaAgentSwitch",
         )),
+        {"package": "SentrySDK", "product": "Sentry"},
         {"package": "TasksKernel", "product": "TasksKernel"},
         {"package": "TasksKernel", "product": "PersonalTodos"},
         {"package": "TasksKernel", "product": "TaskWorkspace"},

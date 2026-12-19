@@ -497,8 +497,10 @@ nonisolated final class MetricKitReporter: NSObject, MXMetricManagerSubscriber, 
     init(queue: ErrorReportQueue) { self.queue = queue }
 
     /// Subscribes once, on a utility queue (any caller, the main actor included). The system delivers what it has at a
-    /// launch and about once a day.
+    /// launch and about once a day. Not while the Sentry SDK has the reports (`ErrorReports.handOff`, #35649): its own
+    /// MetricKit integration takes them.
     func start() {
+        guard !queue.handedOff else { return }
         guard lock.withLock({ () -> Bool in
             defer { started = true }
             return !started

@@ -1,5 +1,6 @@
 import Foundation
 import MachO
+import os
 import PersonaWire
 
 /// The app's errors and crashes for the hub's error reports (#5621, docs/protocol/protocol.md "Error reports"): sent only while
@@ -290,6 +291,18 @@ nonisolated enum ErrorReports {
         return out
     }
 
+    // MARK: Hand-off to the Sentry SDK
+
+    /// While the Sentry SDK runs (`SDKTelemetry`, #35649) the app's reports are its: a `log` report goes to it as a
+    /// message through this, and a crash, a hang or a slow launch is not written at all (the SDK records its own), so
+    /// nothing goes twice. nil: the reports go to the queue, as before.
+    static let handOff = HandOff(initialState: nil)
+
+    typealias HandOff = OSAllocatedUnfairLock<(@Sendable (ExtensionErrorReport) -> Void)?>
+
+    /// Whether the Sentry SDK has taken the reports.
+    static var handedOff: Bool { handOff.withLock { $0 != nil } }
+
     // MARK: Uncaught exceptions
 
     nonisolated(unsafe) private static var crashQueue: ErrorReportQueue?
@@ -303,7 +316,7 @@ nonisolated enum ErrorReports {
         previousHandler = NSGetUncaughtExceptionHandler()
         NSSetUncaughtExceptionHandler { exception in
             let addresses = exception.callStackReturnAddresses.map(\.uintValue)
-            if let queue = ErrorReports.crashQueue,
+            if let queue = ErrorReports.crashQueue, !queue.handedOff,
                queue.write(ErrorReports.report(exception: exception, callStack: exception.callStackSymbols, addresses: addresses)) {
                 // MetricKit reports the same crash at a later launch (MetricKitReporter): it is not sent twice.
                 queue.noteException(pid: getpid(), name: exception.name.rawValue)
@@ -337,16 +350,28 @@ nonisolated final class ErrorReportQueue: @unchecked Sendable {
     private let directory: URL
     private let now: @Sendable () -> Date
     private let lock = NSLock()
+    /// Who has the reports instead of this queue (the Sentry SDK, `ErrorReports.handOff`).
+    private let handOff: ErrorReports.HandOff
 
-    init(directory: URL, now: @escaping @Sendable () -> Date = { Date() }) {
+    init(directory: URL, now: @escaping @Sendable () -> Date = { Date() }, handOff: ErrorReports.HandOff = ErrorReports.handOff) {
         self.directory = directory
         self.now = now
+        self.handOff = handOff
     }
 
+    /// Whether the Sentry SDK has the reports: nothing is written or sent.
+    var handedOff: Bool { handOff.withLock { $0 != nil } }
+
     /// Writes `report` at once (the crash handler calls it right before the app dies); false when it could not.
+    /// While the Sentry SDK has the reports (`ErrorReports.handOff`) nothing is written: a `log` report goes to the SDK,
+    /// any other is the SDK's own to record; false.
     @discardableResult
     func write(_ report: ExtensionErrorReport) -> Bool {
         DevProbe.error(report) // kept on the device too while Developing Persona is on (#9460)
+        if let sdk = handOff.withLock({ $0 }) {
+            if report.kind == "log" { sdk(report) }
+            return false
+        }
         return lock.withLock {
             guard let json = try? JSON.encoder.encode(report) else { return false }
             let ms = Int64(((ErrorReports.date(report.time) ?? now()).timeIntervalSince1970 * 1000).rounded(.down))
@@ -467,6 +492,8 @@ actor ErrorReportSender {
             queue.clear()
             return Result(cleared: true)
         }
+        // The Sentry SDK has the app's reports (#35649): what the queue kept from before stays for a time it has not.
+        guard !queue.handedOff else { return Result(kept: queue.pending().count) }
         var result = Result()
         var pending = queue.pending()[...]
         while !pending.isEmpty {
