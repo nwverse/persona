@@ -1,6 +1,6 @@
 // Package afterwake matches dependency waits and routes readiness notifications.
 //
-//persona:layer application
+//persona:layer library
 package afterwake
 
 import (
