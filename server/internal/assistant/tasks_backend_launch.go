@@ -294,6 +294,9 @@ func (s *Service) startBackendTask(ctx context.Context, t *PlanTask, params map[
 	if host := t.backendHost(); host != "" {
 		params["host"] = host
 	}
+	if p := t.PermissionConfirmation; p != nil && (params["permission_mode"] != p.Effective || params["cwd"] != p.Workspace) {
+		return errExecutionPermissionChanged
+	}
 	var result json.RawMessage
 	if t.launchAttempted != nil {
 		t.launchAttempted.Store(true)

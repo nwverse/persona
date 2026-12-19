@@ -298,6 +298,126 @@ func TestTaskPlanReportsQueuedDispatchBeforeAnAgentExists(t *testing.T) {
 	}
 }
 
+func TestExecutionModeRuntimeGuard(t *testing.T) {
+	pred := todoPredecessorInfo{session: proto.Session{PermissionMode: proto.ModeDefault}, hasSess: true, boundReadonly: true}
+	if !pred.executionNeedsApproval() {
+		t.Fatal("a read-only dispatch with native default must still require a scope change")
+	}
+	for _, tc := range []struct{ agent, host string }{{"agy", ""}, {"codex", ""}, {"claude", proto.EnginePaseo}} {
+		launch := assistantwire.ResolvedLaunchWire{LegacyLauncher: tc.agent, Host: tc.host}
+		fit := models.StartAgent{Agent: tc.agent, Snapshot: tc.agent}
+		if supportsConfirmedMode(Device{}, launch, fit, "auto") {
+			t.Fatalf("unverifiable auto offered on %s / %s", tc.agent, tc.host)
+		}
+	}
+	grant := db.TodoDecisionRow{ExecutionMode: proto.ModeDefault, ExecutionWorkspace: "/code/app", ExecutionRole: "dev", ExecutionAgent: "claude", ExecutionLauncher: "claude"}
+	if err := (&Service{}).bindExecutionGrant(&PlanTask{Cwd: "/code/app", Tier: "different"}, grant); err == nil {
+		t.Fatal("changed role accepted")
+	}
+}
+
+func TestRoleUsesCodingPermissionWithoutChangingItsModel(t *testing.T) {
+	for _, tc := range []struct{ role, want, source string }{
+		{"", "default", "agent"},
+		{"acceptEdits", "acceptEdits", "role"},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			s, f, st := newProfileTaskService(t)
+			f.mu.Lock()
+			f.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude"}, {Name: "codex", Agent: "codex"}}
+			f.mu.Unlock()
+			profile := models.ModelProfile{ID: "economy", Name: "Economy", DefaultRole: "dev", Tiers: map[string]models.ModelTier{
+				"dev": {Launcher: "claude", Model: "role-model", PermissionMode: tc.role},
+			}}
+			if err := st.PutSetting(t.Context(), models.ModelProfilesKey, models.ModelProfiles{Profiles: []models.ModelProfile{profile}}); err != nil {
+				t.Fatal(err)
+			}
+			setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.codex", Model: "unused-model", PermissionMode: "default"})
+			setCollaborationRoles(t, s, true)
+			input := profilePlanTask()
+			input.Tier, input.Permission, input.PermissionSource, input.ExecutionDecisionID = "", "", "forged", "forged"
+			input.PermissionConfirmation = &TaskPermissionPreview{Effective: proto.ModeBypass}
+			input.PermissionDeferred, input.NativePermission = true, "forged"
+			task := dispatchProfilePlan(t, s, st, input).Tasks[0]
+			if task.Permission != tc.want || task.PermissionSource != tc.source || task.ExecutionDecisionID != "" ||
+				task.PermissionConfirmation != nil || task.PermissionDeferred || task.NativePermission != "" ||
+				task.Resolved == nil || task.Resolved.LegacyLauncher != "claude" || task.Resolved.EffectiveModel() != "role-model" {
+				t.Fatalf("got %q from %q, launch %+v", task.Permission, task.PermissionSource, task.Resolved)
+			}
+			p := s.previewTaskPermission(t.Context(), task, "")
+			if p.Reason != "" || p.Revision == "" || p.Requested != tc.want || p.Effective != tc.want || p.Source != tc.source || p.RoleID != "dev" {
+				t.Fatalf("unexpected preview %+v", p)
+			}
+			setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.codex", PermissionMode: proto.ModeBypass})
+			changed := s.previewTaskPermission(t.Context(), task, "")
+			if tc.role == "" && (changed.Effective != proto.ModeBypass || changed.Revision == p.Revision) ||
+				tc.role != "" && (changed.Effective != tc.role || changed.Revision != p.Revision) {
+				t.Fatalf("permission refresh = %+v, before = %+v", changed, p)
+			}
+			if got := s.previewTaskPermission(t.Context(), task, proto.ModeBypass); got.Effective != proto.ModeBypass || got.Source != "once" {
+				t.Fatalf("one-time override = %+v", got)
+			}
+			task.Readonly = true
+			if got := s.previewTaskPermission(t.Context(), task, proto.ModeBypass); got.Reason != "readonly" {
+				t.Fatalf("readonly override was not refused: %+v", got)
+			}
+		})
+	}
+}
+
+func TestTaskPermissionConfirmationRuntimeGuard(t *testing.T) {
+	m := Device{ID: "box"}
+	r := assistantwire.ResolvedLaunchWire{Preset: "dev", LegacyLauncher: "claude", LegacyMode: proto.ModeBypass}
+	fit := models.StartAgent{Agent: "claude", Snapshot: "claude"}
+	p := TaskPermissionPreview{Effective: proto.ModeBypass, AllowedModes: []string{proto.ModeBypass}, Workspace: "/code/app", Revision: "v1"}
+	p.target(m, r, fit)
+	task := PlanTask{Cwd: "/code/app"}
+	applyTaskPermissionConfirmation(&task, p)
+	if err := validateTaskPermissionStart(&task, m, r, fit); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*assistantwire.ResolvedLaunchWire){
+		func(r *assistantwire.ResolvedLaunchWire) { r.LegacyMode = proto.ModeDefault },
+		func(r *assistantwire.ResolvedLaunchWire) { r.Preset = "different" },
+		func(r *assistantwire.ResolvedLaunchWire) { r.Host = proto.EnginePaseo },
+	} {
+		other := r
+		change(&other)
+		if err := validateTaskPermissionStart(&task, m, other, fit); !errors.Is(err, errExecutionPermissionChanged) {
+			t.Fatalf("drift accepted: %+v", other)
+		}
+	}
+}
+
+func TestTaskPermissionPreviewNativeOnlyWithoutIntent(t *testing.T) {
+	s, f, _ := newProfileTaskService(t)
+	f.mu.Lock()
+	f.launcherList = []proto.Launcher{{Name: "codex", Agent: "codex", Source: "zshrc"}}
+	f.mu.Unlock()
+	empty := ""
+	task := PlanTask{Machine: "box", Cwd: "/code/app", Launcher: "codex", Permission: proto.ModeDefault, CallerPermission: &empty}
+	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.codex"})
+	preview := s.previewTaskPermission(t.Context(), task, "")
+	if preview.Source != "native" || preview.Effective != "" || preview.Reason != "" {
+		t.Fatalf("Codex native defaults should remain available: %+v", preview)
+	}
+	applyTaskPermissionConfirmation(&task, preview)
+	if task.PermissionConfirmation != nil || *task.CallerPermission != "" || task.Permission != proto.ModeDefault {
+		t.Fatalf("agent-managed launch changed the original permission: %+v", task)
+	}
+	if p := s.previewTaskPermission(t.Context(), task, "auto"); p.Reason != "unsupported" || p.Source == "native" {
+		t.Fatalf("explicit auto silently fell back to native: %+v", p)
+	}
+	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.codex", PermissionMode: "auto"})
+	if p := s.previewTaskPermission(t.Context(), task, ""); p.Reason != "unsupported" || p.Requested != "auto" || p.Source != "agent" {
+		t.Fatalf("inherited auto silently fell back to native: %+v", p)
+	}
+	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.codex", PermissionMode: proto.ModeBypass})
+	if p := s.previewTaskPermission(t.Context(), task, ""); p.Reason != "" || p.Effective != proto.ModeBypass || p.Source != "agent" {
+		t.Fatalf("inherited full was lost: %+v", p)
+	}
+}
+
 func TestTaskPlanDefaultRolePicksAvailableCandidate(t *testing.T) {
 	s, f, st := newProfileTaskService(t)
 	ctx := t.Context()

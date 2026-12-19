@@ -230,6 +230,7 @@ func readDecisionSpec(in decisionSpec, modelLed bool) (reviewDecision, error) {
 	anyLeadsOverflow := false
 	anyFollowUp := false
 	for idx, o := range in.Options {
+		o.ExecutionPermission = nil // A reviewer supplies the choice. Its permission offer belongs to the manager.
 		var rawFollowUp *compositeBotMessage
 		if idx < len(in.OptionFollowUps) {
 			rawFollowUp = in.OptionFollowUps[idx]
@@ -676,6 +677,15 @@ func ownerDecisionProvenance(ctx context.Context, todo Todo, ask acceptAsk, opti
 	row.SourceMessage = projection.DecisionAskID(ask.AskedAt)
 	row.GrantsExecute = option.GrantsExecute && decideAsk(&ask) && ask.Check == "" && ask.OutsideID == "" &&
 		ask.MachineID == agent.MachineID && ask.SessionID == agent.SessionID
+	offer, _ := ctx.Value(verifiedExecutionKey{}).(*assistantwire.TodoExecutionPermission)
+	if mode := executionMode(ctx); row.GrantsExecute && mode != "" && offer != nil {
+		row.ExecutionMode, row.ExecutionSource, row.ExecutionWorkspace = mode, offer.Source, offer.Workspace
+		row.ExecutionRole = offer.RoleID
+		row.ExecutionLauncher, row.ExecutionHost, row.ExecutionAgent = offer.Launcher, offer.Host, offer.Agent
+		if mode != offer.Mode || offer.Reason == "unsupported" {
+			row.ExecutionSource = "once"
+		}
+	}
 	return row
 }
 
@@ -689,13 +699,16 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	label = strings.TrimSpace(label)
 	i := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == label })
 	asked = a.AskedAt.Format(timeKeyLayout)
+	t, _ := s.todoNow(id)
+	if ctx, err = s.checkExecutionMode(ctx, t, a, i); err != nil {
+		return acceptResult{}, err
+	}
 	if a.OutsideID != "" {
 		if i < 0 {
 			return acceptResult{}, errDecisionOption
 		}
 		return s.answerOutside(ctx, id, asked, outsideAnswer{Option: label}, false)
 	}
-	t, _ := s.todoNow(id)
 	if i >= 0 && terminalResumeLabel(label, t.Agents) {
 		return acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
 	}

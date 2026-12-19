@@ -30,14 +30,15 @@ func (s *Service) sessionUnresolvedApproval(c proto.Session) bool {
 }
 
 type todoPredecessorInfo struct {
-	agent        TodoAgent
-	session      proto.Session
-	hasSess      bool
-	planLauncher string
-	planModel    string
-	tier         string
-	planPerm     string
-	planReadonly bool
+	agent         TodoAgent
+	session       proto.Session
+	hasSess       bool
+	planLauncher  string
+	planModel     string
+	tier          string
+	planPerm      string
+	planReadonly  bool
+	boundReadonly bool
 }
 
 // todoPredecessor returns the active (or most recently linked) Agent for todo, with its live/decorated
@@ -66,6 +67,9 @@ func (s *Service) todoPredecessor(ctx context.Context, todo Todo) (todoPredecess
 	}
 	if r, ok := s.resolvedLaunchFor(ctx, picked.MachineID, picked.SessionID); ok {
 		info.planLauncher, info.planModel, info.tier = r.LegacyLauncher, r.EffectiveModel(), r.Preset
+		// Enforced read-only Claude uses native "default" while the node
+		// enforces the read-only boundary. The exact assignment still matters.
+		info.boundReadonly = r.Todo == todo.ID && r.Capability == "readonly"
 	}
 	if info.tier == "" || info.model() == "" || strings.TrimSpace(info.session.PermissionMode) == "" || strings.TrimSpace(info.session.Launcher) == "" {
 		if p, idx, err := s.currentPlanAssignment(ctx, todo); err == nil && p != nil && idx >= 0 && idx < len(p.Tasks) {
@@ -87,6 +91,10 @@ func (s *Service) todoPredecessor(ctx context.Context, todo Todo) (todoPredecess
 		}
 	}
 	return info, true
+}
+
+func (p todoPredecessorInfo) executionNeedsApproval() bool {
+	return p.boundReadonly || p.planReadonly || p.permission() == proto.ModePlan
 }
 
 func (p todoPredecessorInfo) model() string {
@@ -266,14 +274,14 @@ func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targ
 	return nil
 }
 
-func (s *Service) validContinuationDecision(ctx context.Context, todo Todo, pred todoPredecessorInfo, decisionID string, scopeAt time.Time) bool {
+func (s *Service) continuationDecision(ctx context.Context, todo Todo, pred todoPredecessorInfo, decisionID string, scopeAt time.Time) (db.TodoDecisionRow, bool) {
 	store := s.todoDB()
 	if store == nil || decisionID == "" || pred.agent.LinkedAt.IsZero() {
-		return false
+		return db.TodoDecisionRow{}, false
 	}
 	decisions, err := store.ListTodoDecisions(ctx, todo.ID, false)
 	if err != nil {
-		return false
+		return db.TodoDecisionRow{}, false
 	}
 	for _, decision := range decisions {
 		if decision.ID != decisionID || decision.TodoID != todo.ID || !decision.GrantsExecute || decision.Source != db.DecisionCard ||
@@ -283,31 +291,33 @@ func (s *Service) validContinuationDecision(ctx context.Context, todo Todo, pred
 		}
 		if stamp, ok := strings.CutPrefix(decision.SourceMessage, askDecisionPrefix); ok {
 			asked, err := time.Parse(time.RFC3339Nano, stamp)
-			return err == nil && asked.After(pred.agent.LinkedAt) && !asked.After(decision.CreatedAt)
+			return decision, err == nil && asked.After(pred.agent.LinkedAt) && !asked.After(decision.CreatedAt)
 		}
-		return false
+		return db.TodoDecisionRow{}, false
 	}
-	return false
+	return db.TodoDecisionRow{}, false
 }
 
-func (s *Service) continuationExecuteApproved(ctx context.Context, todo Todo, pred todoPredecessorInfo) bool {
-	if pred.permission() != "plan" || pred.agent.LinkedAt.IsZero() {
-		return false
+func (s *Service) continuationExecution(ctx context.Context, todo Todo, pred todoPredecessorInfo) (db.TodoDecisionRow, bool) {
+	if !pred.executionNeedsApproval() || pred.agent.LinkedAt.IsZero() {
+		return db.TodoDecisionRow{}, false
 	}
 	brief, ok := s.briefOfTodo(todo.ID)
 	if !ok || brief.WorkModeNow != assistantwire.WorkModeExecute {
-		return false
+		return db.TodoDecisionRow{}, false
 	}
 	for i := len(brief.Log) - 1; i >= 0; i-- {
 		event := brief.Log[i]
 		if event.Kind != briefEventScope {
 			continue
 		}
-		return event.Todo == todo.ID && event.WorkMode == assistantwire.WorkModeExecute &&
-			event.At.After(pred.agent.LinkedAt) && event.ScopeRevision.Equal(brief.scopeRevision()) &&
-			s.validContinuationDecision(ctx, todo, pred, event.DecisionID, event.At)
+		if event.Todo == todo.ID && event.WorkMode == assistantwire.WorkModeExecute &&
+			event.At.After(pred.agent.LinkedAt) && event.ScopeRevision.Equal(brief.scopeRevision()) {
+			return s.continuationDecision(ctx, todo, pred, event.DecisionID, event.At)
+		}
+		break
 	}
-	return false
+	return db.TodoDecisionRow{}, false
 }
 
 func (s *Service) checkContinuationPermission(ctx context.Context, todo Todo, pred todoPredecessorInfo, machine, permission string, readonly, ownerWritableApproval bool) error {
@@ -319,8 +329,11 @@ func (s *Service) checkContinuationPermission(ctx context.Context, todo Todo, pr
 	if machine == pred.agent.MachineID && ownerWritableApproval && pred.planReadonly && !readonly {
 		return nil
 	}
-	if target == "default" && !readonly && s.continuationExecuteApproved(ctx, todo, pred) {
-		return nil
+	if !readonly {
+		if grant, ok := s.continuationExecution(ctx, todo, pred); ok && target == cmp.Or(grant.ExecutionMode, proto.ModeDefault) &&
+			(grant.ExecutionMode == "" || machine == grant.SourceMachine) {
+			return nil
+		}
 	}
 	return handoffBlockerError{
 		code: "permission_escalation",

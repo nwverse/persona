@@ -31,6 +31,7 @@ const (
 // key. RelayText and Answer are kept so a manager restart retries exactly the words the owner approved, not a newly
 // localized rendering of them.
 type decisionAnswerReceipt struct {
+	ExecutionMode    string `json:"execution_mode,omitempty"`
 	SuccessorRuntime string `json:"successor_runtime,omitempty"`
 	Choice           string `json:"choice"`
 	Response         string `json:"response,omitempty"`
@@ -152,6 +153,9 @@ func (s *Service) replayDecisionAnswer(ctx context.Context, id, asked, choice st
 	}
 	if choice == "" {
 		choice = a.Recommend // the one-click accept omits option and means this round's recommendation
+	}
+	if requested := executionMode(ctx); requested != "" && requested != a.Answer.ExecutionMode {
+		return acceptResult{}, true, errExecutionPermissionChanged
 	}
 	if a.Answer.Choice != choice && answerBlocked(a) {
 		return acceptResult{}, true, errAnswerRecorded(a)
@@ -279,7 +283,17 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 		return acceptResult{}, "", db.ErrTodoCompleted
 	}
 	if index := slices.IndexFunc(a.Options, func(option DecisionOption) bool { return answer == option.Label }); answer != "" && index >= 0 {
+		if a.Options[index].ExecutionPermission != nil && ctx.Value(ownerDecisionCardKey{}) == true {
+			var err error
+			ctx, err = s.checkExecutionMode(ctx, cur, a, index)
+			if err != nil {
+				return acceptResult{}, "", err
+			}
+		}
 		row = ownerDecisionProvenance(ctx, cur, *a, a.Options[index], row)
+	}
+	if requested := executionMode(ctx); requested != "" && requested != row.ExecutionMode {
+		return acceptResult{}, "", errExecutionPermissionChanged
 	}
 	askID := decisionReceiptKey(a.AskedAt)
 	at := decisionNow()
@@ -290,7 +304,7 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 	if row.SourceMessage == "" {
 		row.SourceMessage = askID
 	}
-	receipt := &decisionAnswerReceipt{Choice: row.Choice, RelayText: relayText, Answer: answer,
+	receipt := &decisionAnswerReceipt{Choice: row.Choice, RelayText: relayText, Answer: answer, ExecutionMode: row.ExecutionMode,
 		SourceReason: row.Reason, SourceMessage: row.SourceMessage, SourceMachine: row.SourceMachine, SourceSession: row.SourceSession,
 		Delivery: decisionAnswerPending, UpdatedAt: at, Attestation: s.attestationForAnswer(ctx, cur, a, answer, row.ID)}
 	receipt.SuccessorRuntime, _ = ctx.Value(successorRuntimeKey{}).(string)

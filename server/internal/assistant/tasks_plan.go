@@ -243,6 +243,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.Continues, t.ContinuesWhy = strings.TrimSpace(t.Continues), clip(oneLine(t.ContinuesWhy), 300)
 		t.LauncherDefaultModel = false // the hub's: a tool call cannot import another start's native-default choice
 		t.StartPermission = ""
+		t.PermissionSource, t.ExecutionDecisionID = "", ""
+		t.PermissionConfirmation, t.PermissionDeferred, t.NativePermission = nil, false, ""
 		t.RetryFromAgent, t.RetryFromAllowAll = "", false // a new plan cannot import another retry's provenance
 		t.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
 		if _, err := s.previewRolePlan(ctx, *t); err != nil {
@@ -373,6 +375,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if scope == nil {
 			if err := s.takeOver(ctx, sessionID, t, true); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
+			}
+			if t.ExecutionDecisionID != "" {
+				asked = t.Permission
 			}
 		}
 		t.InboxOptOut = false
@@ -518,8 +523,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 								requestedPermission == "" && srcPerm == "bypassPermissions" && fitOK && fit.AllowAll()
 						}
 						if inherit {
-							if !t.Readonly && s.continuationExecuteApproved(ctx, prevTodo, pred) {
-								srcPerm = "default"
+							if grant, ok := s.continuationExecution(ctx, prevTodo, pred); !t.Readonly && ok {
+								srcPerm = cmp.Or(grant.ExecutionMode, proto.ModeDefault)
 							}
 							t.Permission = srcPerm
 							cp := t.Permission
@@ -577,6 +582,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		// that takes no mode gets none: a read-only task keeps its plan, which only says it is read-only.
 		if t.Permission == "" && takesModes {
 			t.Permission = s.taskPermission(ctx, t.Machine, modes)
+		}
+		if t.PermissionSource == "" && t.Permission != "" {
+			t.PermissionSource = s.taskModeSource(ctx, resolved, fit, t.Permission)
 		}
 		if err := s.resolveTaskWorkspace(ctx, t); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)

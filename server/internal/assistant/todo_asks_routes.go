@@ -119,6 +119,14 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		writeTypedNothing(w, http.StatusNotFound, "ask_not_found", err)
 		return
 	}
+	if in.ExecutionMode != "" || in.ExecutionRevision != "" {
+		if in.ExecutionMode == "" || in.Option == "" || ask.kind != assistantwire.OwnerAskKindDecision || isAskTodo(ask.todo) || !ownerFindingDropRequest(r) {
+			writeTypedNothing(w, http.StatusBadRequest, "", errDecisionOption)
+			return
+		}
+		ctx = context.WithValue(ctx, executionModeKey{}, in.ExecutionMode)
+		ctx = context.WithValue(ctx, executionRevisionKey{}, in.ExecutionRevision)
+	}
 	if in.SuccessorRuntime != "" {
 		runtime := strings.ToLower(strings.TrimSpace(in.SuccessorRuntime))
 		if in.Text == "" || ask.kind == assistantwire.OwnerAskKindRetry || !s.collaborationRolesEnabled(ctx) || r.Header.Get(ExtensionHeader) != "" {
@@ -387,6 +395,8 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 		return true
 	}
 	switch {
+	case errors.Is(err, errExecutionPermissionChanged):
+		writeTypedNothing(w, http.StatusConflict, "execution_permission_changed", err)
 	case errors.Is(err, errAskStale):
 		s.writeAskStale(w, r, id, err)
 	case errors.Is(err, errCloseNotConfirmed):

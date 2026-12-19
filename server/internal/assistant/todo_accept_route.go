@@ -44,14 +44,24 @@ func (s *Service) todoAcceptRoute() {
 			ctx = withoutCompositeOneShot(ctx)
 		}
 		var in struct {
-			AskedAt  string            `json:"asked_at"`
-			Option   string            `json:"option"`
-			Response string            `json:"response"`
-			Answers  map[string]string `json:"answers"`
+			AskedAt           string            `json:"asked_at"`
+			Option            string            `json:"option"`
+			ExecutionMode     string            `json:"execution_mode"`
+			ExecutionRevision string            `json:"execution_revision"`
+			Response          string            `json:"response"`
+			Answers           map[string]string `json:"answers"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil || in.AskedAt == "" {
 			apierr.Write(w, http.StatusBadRequest, errors.New("asked_at is required"))
 			return
+		}
+		if in.ExecutionMode != "" || in.ExecutionRevision != "" {
+			if in.ExecutionMode == "" || in.Option == "" || in.Response != "" || in.Answers != nil || isAskTodo(r.PathValue("id")) || !ownerFindingDropRequest(r) {
+				writeTypedNothing(w, http.StatusBadRequest, "", errDecisionOption)
+				return
+			}
+			ctx = context.WithValue(ctx, executionModeKey{}, in.ExecutionMode)
+			ctx = context.WithValue(ctx, executionRevisionKey{}, in.ExecutionRevision)
 		}
 		preHash, preRec := s.secondOpinionDecisionSnapshot(ctx, r.PathValue("id"))
 		var result acceptResult
@@ -96,6 +106,10 @@ func (s *Service) todoAcceptRoute() {
 				// follow_up_message preview; fail closed on composite one-shot grants.
 				result, err = s.acceptTryFromApp(withoutCompositeOneShot(ctx), r.PathValue("id"), in.AskedAt)
 			}
+		}
+		if errors.Is(err, errExecutionPermissionChanged) {
+			writeTypedNothing(w, http.StatusConflict, "execution_permission_changed", err)
+			return
 		}
 		if errors.Is(err, errFindingDropOwnerRequired) {
 			writeTypedNothing(w, http.StatusBadGateway, "accept_not_taken", err)
