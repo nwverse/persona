@@ -153,7 +153,6 @@ internal/assistant/healthtell legacy
 internal/assistant/histguard legacy
 internal/assistant/hometerm legacy
 internal/assistant/idleclose refactor-split extracted the idle and completed-session retirement timing and safety predicates from the assistant root package tasks_idle.go and tasks_close.go
-internal/assistant/idlecompact refactor-split extracted the pure idle auto-compaction threshold and main/leads-only role resolution from the assistant root package idle_compact_settings.go so the root ratchet can shrink
 internal/assistant/idleness legacy
 internal/assistant/inboxage legacy
 internal/assistant/inboxautoagent legacy
