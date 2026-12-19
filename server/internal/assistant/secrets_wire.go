@@ -80,19 +80,19 @@ func (h secretsHost) MachineByName(ctx context.Context, id string) (Device, bool
 func (h secretsHost) MachineIDs(ctx context.Context) string { return h.s.machineIDs(ctx) }
 
 func (h secretsHost) MachineName(id string) string { return h.s.machineName(id) }
-
-func (h secretsHost) ListedSession(machine, sid string) (proto.Session, bool) {
-	return h.s.listedSession(machine, sid)
+func (h secretsHost) VerifySession(ctx context.Context, machine, sid string, assumePresent bool) (proto.Session, bool, bool, error) {
+	if row, ok := h.s.nodeSession(machine, sid); ok {
+		return h.s.listedRowLedger(ctx, machine, row, h.s.archiveMark())
+	}
+	if assumePresent {
+		return h.s.listedRowLedger(ctx, machine, proto.Session{MachineID: machine, SessionID: sid}, h.s.archiveMark())
+	}
+	presence := h.s.probeUnlistedSession(ctx, machine, sid, false)
+	if presence.listed {
+		return h.s.listedRowLedger(ctx, machine, proto.Session{MachineID: machine, SessionID: sid}, h.s.archiveMark())
+	}
+	return proto.Session{}, false, presence.absent, nil
 }
-
-func (h secretsHost) ProbeSession(ctx context.Context, machine, sid string) (bool, bool) {
-	p := h.s.probeUnlistedSession(ctx, machine, sid, false)
-	return p.listed, p.absent
-}
-func (h secretsHost) CheckSessionLedger(ctx context.Context, machine, sid string) (proto.Session, bool, error) {
-	return h.s.listedRowLedger(ctx, machine, proto.Session{MachineID: machine, SessionID: sid}, h.s.archiveMark())
-}
-
 func (h secretsHost) AssistantCaller(ctx context.Context, machine, session string) bool {
 	return h.s.assistantCaller(ctx, machine, session)
 }

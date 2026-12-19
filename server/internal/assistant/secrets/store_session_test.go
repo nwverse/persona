@@ -19,20 +19,12 @@ type storeLookupHost struct {
 	lookup lookupFake
 }
 
-func (h *storeLookupHost) ListedSession(machine, session string) (proto.Session, bool) {
-	return h.lookup.ListedSession(machine, session)
+func (h *storeLookupHost) VerifySession(ctx context.Context, machine, session string, assumePresent bool) (proto.Session, bool, bool, error) {
+	return h.lookup.VerifySession(ctx, machine, session, assumePresent)
 }
 
 func (h *storeLookupHost) Sessions(ctx context.Context, machine string) ([]proto.Session, error) {
 	return h.lookup.Sessions(ctx, machine)
-}
-
-func (h *storeLookupHost) ProbeSession(ctx context.Context, machine, session string) (bool, bool) {
-	return h.lookup.ProbeSession(ctx, machine, session)
-}
-
-func (h *storeLookupHost) CheckSessionLedger(ctx context.Context, machine, session string) (proto.Session, bool, error) {
-	return h.lookup.CheckSessionLedger(ctx, machine, session)
 }
 
 func storePrepareArgs(t *testing.T) json.RawMessage {

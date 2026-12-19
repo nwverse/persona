@@ -133,19 +133,6 @@ func matchSessionID(list []proto.Session, id string) (proto.Session, bool) {
 	return match, matches == 1
 }
 
-// ledgerPass applies the same deletion/archive ledger as listedSession. An
-// unreadable ledger is unavailable, not a reason to accept or reject the caller.
-func (c *Component) ledgerPass(ctx context.Context, machine, session string) (proto.Session, bool, bool) {
-	row, ok, err := c.host.CheckSessionLedger(ctx, machine, session)
-	if err != nil {
-		return proto.Session{}, false, true
-	}
-	if !ok {
-		return proto.Session{}, false, false
-	}
-	return row, true, false
-}
-
 // resolveUnlistedSession resolves a caller absent from the hub's exact-id
 // cache. A node attestation covers a locally verified process whose session is
 // hidden by the display filter or has not reached the hub yet. Otherwise the
@@ -154,19 +141,23 @@ func (c *Component) ledgerPass(ctx context.Context, machine, session string) (pr
 func (c *Component) resolveUnlistedSession(ctx context.Context, machine, session string, attested bool) (proto.Session, bool, bool) {
 	probeCtx, cancel := context.WithTimeout(ctx, secretStoreSessionProbeBudget)
 	defer cancel()
-	if attested {
-		return c.ledgerPass(probeCtx, machine, session)
+	row, found, absent, err := c.host.VerifySession(probeCtx, machine, session, attested)
+	if err != nil {
+		return proto.Session{}, false, true
 	}
-	present, absent := c.host.ProbeSession(probeCtx, machine, session)
-	if present {
-		return c.ledgerPass(probeCtx, machine, session)
+	if found || attested {
+		return row, found, false
 	}
 	list, err := c.host.Sessions(probeCtx, machine)
 	if err != nil {
 		return proto.Session{}, false, true
 	}
 	if _, ok := matchSessionID(list, session); ok {
-		return c.ledgerPass(probeCtx, machine, session)
+		row, found, _, err = c.host.VerifySession(probeCtx, machine, session, true)
+		if err != nil {
+			return proto.Session{}, false, true
+		}
+		return row, found, false
 	}
 	if !absent {
 		return proto.Session{}, false, true
@@ -174,16 +165,12 @@ func (c *Component) resolveUnlistedSession(ctx context.Context, machine, session
 	return proto.Session{}, false, false
 }
 
-// resolveCallerSession applies the cached, assistant, node-attested and live
-// fallbacks. uncertain is true only when presence could not be established; a
-// false known result with uncertain false is an authoritative absence.
+// resolveCallerSession applies the assistant, node-attested and live fallbacks.
+// uncertain is true only when presence could not be established; a false known
+// result with uncertain false is an authoritative absence.
 func (c *Component) resolveCallerSession(ctx context.Context, machine, session string, asAssistant bool) (row proto.Session, known, uncertain bool) {
 	if session == "" {
 		return proto.Session{}, false, false
-	}
-	row, known = c.host.ListedSession(machine, session)
-	if known {
-		return row, true, false
 	}
 	if asAssistant && c.host.AssistantCaller(ctx, machine, session) {
 		if r, ok := c.host.Session(ctx, machine, session); ok {

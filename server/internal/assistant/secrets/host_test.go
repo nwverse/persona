@@ -143,15 +143,9 @@ func (h *fakeHost) MachineName(id string) string {
 	return id
 }
 
-func (h *fakeHost) ListedSession(machine, sid string) (proto.Session, bool) {
-	return h.Session(context.Background(), machine, sid)
-}
-
-func (h *fakeHost) ProbeSession(context.Context, string, string) (bool, bool) { return false, false }
-
-func (h *fakeHost) CheckSessionLedger(_ context.Context, machine, sid string) (proto.Session, bool, error) {
-	row, ok := h.ListedSession(machine, sid)
-	return row, ok, nil
+func (h *fakeHost) VerifySession(ctx context.Context, machine, sid string, _ bool) (proto.Session, bool, bool, error) {
+	row, ok := h.Session(ctx, machine, sid)
+	return row, ok, !ok, nil
 }
 
 func (h *fakeHost) AssistantCaller(context.Context, string, string) bool { return false }

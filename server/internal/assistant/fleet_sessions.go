@@ -926,22 +926,22 @@ func (s *Service) listedSession(machine, sid string) (proto.Session, bool) {
 	if !ok {
 		return proto.Session{}, false
 	}
-	row, ok, _ = s.listedRowLedger(context.Background(), machine, row, s.archiveMark())
+	row, ok, _, _ = s.listedRowLedger(context.Background(), machine, row, s.archiveMark())
 	return row, ok
 }
 
 // listedRowLedger applies the deletion/archive visibility ledger to one live or live-attested row.
-func (s *Service) listedRowLedger(ctx context.Context, machine string, row proto.Session, mark uint64) (proto.Session, bool, error) {
+func (s *Service) listedRowLedger(ctx context.Context, machine string, row proto.Session, mark uint64) (proto.Session, bool, bool, error) {
 	list, err := s.archivedListed(ctx, machine, s.decorateInventory(machine, []proto.Session{row}, false), mark)
 	if err != nil {
-		return proto.Session{}, false, err
+		return proto.Session{}, false, false, err
 	}
 	if len(list) == 0 {
-		return proto.Session{}, false, nil // an unreadable deletion ledger hides assistant rows rather than exposing them
+		return proto.Session{}, false, true, nil // an unreadable deletion ledger hides assistant rows rather than exposing them
 	}
 	row = list[0]
 	row.SetHiddenByDirectory(s.hiddenByDirectory(machine, row))
-	return row, true, nil
+	return row, true, false, nil
 }
 
 // listedSessions are the sessions machine's node lists, each as the apps get it (listedSession, for the whole list, folded as the last complete list was): sessions without the rows only the archive keeps, for a reader of what runs on a machine. Those rows are offline, and every record of the machine is one (they only grow). Without the fleet in this process it is sessions, archive rows and all.

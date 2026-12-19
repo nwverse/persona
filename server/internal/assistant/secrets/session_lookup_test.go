@@ -25,29 +25,28 @@ type lookupFake struct {
 	ledgerCalls  int
 }
 
-func (h *lookupFake) ListedSession(_, session string) (proto.Session, bool) {
-	row, ok := h.listed[session]
-	return row, ok
-}
-
 func (h *lookupFake) Sessions(context.Context, string) ([]proto.Session, error) {
 	return h.sessions, h.sessionsErr
 }
 
-func (h *lookupFake) ProbeSession(context.Context, string, string) (bool, bool) {
-	h.probeCalls++
-	return h.probePresent, h.probeAbsent
-}
-
-func (h *lookupFake) CheckSessionLedger(_ context.Context, machine, session string) (proto.Session, bool, error) {
+func (h *lookupFake) VerifySession(_ context.Context, machine, session string, assumePresent bool) (proto.Session, bool, bool, error) {
+	if row, ok := h.listed[session]; ok {
+		return row, true, false, nil
+	}
+	if !assumePresent {
+		h.probeCalls++
+	}
+	if !assumePresent && !h.probePresent {
+		return proto.Session{}, false, h.probeAbsent, nil
+	}
 	h.ledgerCalls++
 	if h.ledgerErr != nil {
-		return proto.Session{}, false, h.ledgerErr
+		return proto.Session{}, false, false, h.ledgerErr
 	}
 	if h.ledgerRow.SessionID == "" {
 		h.ledgerRow = localCallerRow(machine, session)
 	}
-	return h.ledgerRow, h.ledgerOK, nil
+	return h.ledgerRow, h.ledgerOK, !h.ledgerOK, nil
 }
 
 func TestResolveCallerSessionKnownForEveryLocalLauncher(t *testing.T) {
