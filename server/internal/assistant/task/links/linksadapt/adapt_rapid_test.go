@@ -117,8 +117,13 @@ func TestRapidCoreToStorageWireRoundTrip(t *testing.T) {
 // raw keeps the documented legacy default, legal spellings project, and
 // illegal non-blank strings collapse to empty rather than forging a value.
 func TestRapidRawProjectionIsFailClosed(t *testing.T) {
+	knownRaw := []string{
+		"", " ", "\t",
+		"suggested", "confirmed", "rejected", " rejected ", "REJECTED",
+		"manual", "url", "judge", "high", "low", "bogus",
+	}
 	rapid.Check(t, func(t *rapid.T) {
-		raw := rapid.String().Draw(t, "raw")
+		raw := rapid.OneOf(rapid.SampledFrom(knownRaw), rapid.String()).Draw(t, "raw")
 		blank := strings.TrimSpace(raw) == ""
 
 		if blank {
@@ -131,13 +136,25 @@ func TestRapidRawProjectionIsFailClosed(t *testing.T) {
 			return
 		}
 
-		if opt.Fold(linksadapt.StateFromRaw(raw), func(links.State) bool { return true }, func() bool { return false }) {
-			if got := linksadapt.WireStateFromRaw(raw); got == "" {
-				t.Fatalf("legal state raw %q projected to empty wire", raw)
+		opt.Fold(linksadapt.StateFromRaw(raw), func(st links.State) struct{} {
+			want := linksadapt.WireState(st)
+			if got := linksadapt.WireStateFromRaw(raw); got != want {
+				t.Fatalf("legal state raw %q projected to %q, want %q", raw, got, want)
 			}
-		} else if got := linksadapt.WireStateFromRaw(raw); got != "" {
-			t.Fatalf("invalid state raw %q projected to wire %q", raw, got)
-		}
+			if st.IsRejected() {
+				if want != "" {
+					t.Fatalf("rejected state raw %q must project to empty wire, got %q", raw, want)
+				}
+			} else if want == "" {
+				t.Fatalf("active state raw %q projected to empty wire", raw)
+			}
+			return struct{}{}
+		}, func() struct{} {
+			if got := linksadapt.WireStateFromRaw(raw); got != "" {
+				t.Fatalf("invalid state raw %q projected to wire %q", raw, got)
+			}
+			return struct{}{}
+		})
 
 		if opt.Fold(linksadapt.SourceKindFromRaw(raw), func(links.SourceKind) bool { return true }, func() bool { return false }) {
 			if got := linksadapt.WireSourceKindFromRaw(raw); got == "" {
