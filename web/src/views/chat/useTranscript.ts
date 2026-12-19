@@ -805,7 +805,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       dropCachedPage();
     };
     let prefixReplay: { through: number; nextFrom: number } | undefined;
-    type PendingFrame = { items: Item[]; from?: number; to?: number; first?: number; last?: number; more?: boolean };
+    type PendingFrame = { items: Item[]; history?: string; from?: number; to?: number; first?: number; last?: number; more?: boolean };
     let pendingFrames: (PendingFrame & { ticket: number; bytes: number })[] = [];
     let pendingItemCount = 0;
     let pendingBytes = 0;
@@ -850,7 +850,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       pendingFrames = pendingFrames.filter(frame => frame.ticket > throughTicket);
       pendingItemCount = pendingFrames.reduce((count, frame) => count + frame.items.length, 0);
       pendingBytes = pendingFrames.reduce((count, frame) => count + frame.bytes, 0);
-      pendingHistory = nextHistory;
+      pendingHistory = nextHistory || pendingFrames.findLast(frame => frame.history)?.history || "";
       pendingDelta = undefined;
       pendingEnd = false;
     };
@@ -902,7 +902,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         }
       }, FEED_CACHE_SAVE_MS);
     };
-    const recordPending = (e: Pick<ItemsEvent, "items" | "from_seq" | "to_seq" | "more_after">) => {
+    const recordPending = (e: Pick<ItemsEvent, "items" | "history" | "from_seq" | "to_seq" | "more_after">) => {
       const ticket = pageHub.latestTicket;
       if (!pageHub.reading.size || ticket <= Math.max(pageHub.committed, pageHub.invalidThrough)) return;
       const b = e.items ?? [];
@@ -921,7 +921,8 @@ export function useTranscript(mid: string, sid: string, opts: {
           if (first === undefined || item.seq < first) first = item.seq;
           if (last === undefined || item.seq > last) last = item.seq;
         }
-        pendingFrames.push({ ticket, bytes, items: b, from: e.from_seq, to: e.to_seq, first, last, more: e.more_after });
+        const frameHistory = e.history || (replacing.current ? pendingHistory : pendingHistory || history.current) || undefined;
+        pendingFrames.push({ ticket, bytes, history: frameHistory, items: b, from: e.from_seq, to: e.to_seq, first, last, more: e.more_after });
         pendingItemCount += b.length;
         pendingBytes += bytes;
       }
@@ -1673,18 +1674,23 @@ export function useTranscript(mid: string, sid: string, opts: {
         }
       }
       const pageTo = p.to_seq ?? Math.max(0, ...batch.map((i) => i.seq));
-      const keepPushes = !(clearChanged || (changed && !replacing.current && pendingHistory !== p.history));
+      const pageHistory = p.history || "";
+      const allowUntagged = !replacing.current && !changed && (!pendingHistory || !pageHistory || pendingHistory === pageHistory);
       let pushes: Item[] = [];
       const spans: Omit<PendingFrame, "items">[] = [];
       let pendingReplayNext: number | undefined;
-      let frames = pendingFrames;
+      let frames = clearChanged ? [] : pendingFrames.filter((frame) =>
+        pageHistory
+          ? frame.history ? frame.history === pageHistory : allowUntagged
+          : !frame.history || !pendingHistory || frame.history === pendingHistory,
+      );
       if (ticket !== undefined && frames.some(frame => frame.ticket < ticket)) {
         if (changed && pendingHistory === p.history) {
           const pageIds = new Set(batch.map(item => item.id));
           frames = frames.map(frame => frame.ticket >= ticket ? frame : { ...frame, items: frame.items.filter(item => !pageIds.has(item.id)) });
         } else frames = frames.filter(frame => frame.ticket >= ticket);
       }
-      if (keepPushes && frames.length) {
+      if (frames.length) {
         if (nextHasMore && windowFirstSeq !== undefined) {
           // A partial newest page (has_more=true) cannot merge earlier pre-window replay chunks (e.g. a multi-frame
           // from_seq=0 replay carrying the new history): merging them opens a middle gap and pulls historyFrom back.
