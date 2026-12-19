@@ -5,6 +5,11 @@
     <string name="settings_style_glass_auto">Android 13以降は屈折ガラス、それより前はぼかしガラスを使います。省電力モードのときやスクロールでコマ落ちするときは、自動で不透明なパネルに切り替えます。</string>
     <string name="settings_style_glass_reduced">すべてのオーバーレイに不透明なパネルを使います。もっとも省電力で、文字もいちばん読みやすくなります。</string>
     <string name="settings_agents_layout">Agents 一覧のレイアウト</string>
+    <string name="settings_font">フォント</string>
+    <string name="settings_font_songti">本文をセリフ体に</string>
+    <string name="settings_font_note">本文の英字には端末のセリフ体、中国語には明朝体、コードには Google Sans Code を使います。「デフォルト」で現在のスタイルのフォントに戻ります。</string>
+    <string name="settings_font_sample">中文 · Aa</string>
+    <string name="settings_font_example">fn()</string>
     <string name="settings_default">デフォルト</string>
     <string name="settings_preview_row1_title">ネットワーク層の単体テストを追加</string>
     <string name="settings_preview_row1_preview">ネットワーク層のテストはどのフレームワークを使いますか？</string>

@@ -11,7 +11,6 @@ import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
@@ -255,7 +254,8 @@ fun cardLinkAnnotatedString(
     val palette = PersonaTheme.palette
     val linkColor = if (inverse) inverseColor else palette.link
     val codeFill = palette.inlineCodeFill
-    return remember(text, whole, linkColor, codeFill, inlineCodeStyle) {
+    val codeFamily = PersonaTheme.inlineCodeFamily
+    return remember(text, whole, linkColor, codeFill, inlineCodeStyle, codeFamily) {
         val linkStyles = TextLinkStyles(
             style = SpanStyle(
                 color = linkColor,
@@ -264,7 +264,7 @@ fun cardLinkAnnotatedString(
             ),
         )
         val codeStyle = SpanStyle(
-            fontFamily = FontFamily.Monospace,
+            fontFamily = codeFamily,
             background = codeFill,
         )
         buildAnnotatedString {

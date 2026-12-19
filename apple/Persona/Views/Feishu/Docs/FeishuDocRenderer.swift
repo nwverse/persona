@@ -293,7 +293,9 @@ struct FeishuDocsBlock: View {
         if node.children.isEmpty {
             Color.clear.frame(height: Theme.Size.barWide)
         } else {
-            inline(node.children)
+            FeishuDocsText(text: ReadingFonts.prose(FeishuDocsInline.attributed(node.children), linkColor: LarkColor.blue),
+                           blockID: node.attrs?["id"]?.string)
+                .readingFontDesign()
                 .frame(maxWidth: .infinity, alignment: alignment)
                 .multilineTextAlignment(textAlignment)
                 .padding(.horizontal, background == nil ? 0 : 6)
@@ -461,7 +463,7 @@ struct FeishuDocsCodeBlock: View {
                 Text(lang).font(Theme.Font.labelStrong).foregroundStyle(.secondary)
             }
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(text).font(Theme.Font.code).fixedSize().textSelection(.enabled)
+                ReadingFonts.plainCode(text).readingFontDesign().fixedSize().textSelection(.enabled)
             }
         }
         .padding(Theme.Space.m)

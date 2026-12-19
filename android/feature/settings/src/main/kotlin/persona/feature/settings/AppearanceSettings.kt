@@ -73,6 +73,7 @@ fun AppearanceSettings(modifier: Modifier = Modifier, agentsDisplay: AgentListDi
         ExtensionThemeOptions()
         SchemeOptions(store)
         ToneOptions(store)
+        FontOptions(store)
         DensityOptions(store)
         TextSizeOptions(store)
         if (current == AppStyle.Glass) {
@@ -662,6 +663,21 @@ private fun ColorSwatch(color: androidx.compose.ui.graphics.Color?) {
     Box(Modifier.size(Tokens.Size.iconXS).clip(CircleShape)
         .background(color ?: palette.surfaceStrong)
         .border(Tokens.Space.Standard.xxs / 2, if (color == null) palette.accent else palette.line, CircleShape))
+}
+
+@Composable
+private fun FontOptions(store: AppStyleStore) {
+    val scheme by store.fontScheme.collectAsState()
+    val type = PersonaTheme.type
+    JSectionHeader(stringResource(R.string.settings_font))
+    JSegmented(listOf(JSegment(stringResource(R.string.settings_default)), JSegment(stringResource(R.string.settings_font_songti))),
+        FontScheme.entries.indexOf(scheme), { store.setFontScheme(FontScheme.entries[it]) })
+    Spacer(Modifier.height(Tokens.Space.s))
+    SettingsCaption(stringResource(R.string.settings_font_note))
+    Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+        Text(stringResource(R.string.settings_font_sample), style = type.body.forReading(scheme), color = PersonaTheme.palette.ink)
+        Text(stringResource(R.string.settings_font_example), style = type.code, color = PersonaTheme.palette.ink)
+    }
 }
 
 /** "Layout density": "Standard" (the default) or "Compact", which tightens the space around and between things (#5564). */

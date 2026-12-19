@@ -21,6 +21,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.OverScroller
 import persona.core.contracts.api.TerminalCellPosition
 import persona.core.contracts.api.TerminalSize
+import persona.core.designsystem.PersonaFonts
 import persona.core.terminal.*
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -52,6 +53,8 @@ internal class TerminalCanvasView(context: Context, terminalText: Int, terminalB
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = runCatching { resources.getFont(R.font.jetbrains_mono) }.getOrDefault(Typeface.MONOSPACE)
     }
+    private val defaultFace = paint.typeface
+    private val googleFace by lazy { PersonaFonts.googleSansCode(resources) ?: defaultFace }
     private val strokes = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.BUTT }
     private val lightPath = Path()
     private val heavyPath = Path()
@@ -121,8 +124,10 @@ internal class TerminalCanvasView(context: Context, terminalText: Int, terminalB
     }
 
     /** The font size in dp: new cells, so a new grid (a driven pane lays itself out again at the new size). */
-    fun font(size: Float) {
-        if (size == fontSize) return
+    fun font(size: Float, useGoogleCode: Boolean = false) {
+        val face = if (useGoogleCode) googleFace else defaultFace
+        if (size == fontSize && face == paint.typeface) return
+        paint.typeface = face
         fontSize = size
         val density = resources.displayMetrics.density
         paint.textSize = size * density

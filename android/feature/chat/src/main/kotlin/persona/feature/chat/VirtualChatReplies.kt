@@ -507,7 +507,7 @@ private fun ReplyWordsTile(words: ReplyTileWords, tile: ReplyTile) {
             Text(stringResource(R.string.chat_content_from, name), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
         } else ReadingContent {
             CompositionLocalProvider(LocalReplyGallery provides words.gallery, LocalReplyStreaming provides words.streaming) {
-                if (words.plain != null) ChatLinkText(words.plain, Modifier.fillMaxWidth(), PersonaTheme.type.body)
+                if (words.plain != null) ChatLinkText(words.plain, Modifier.fillMaxWidth(), PersonaTheme.type.body, prose = true)
                 else Box(Modifier.fillMaxWidth().padding(top = if (tile.cardGap) Tokens.Space.s else Dp(0f))) {
                     val viewKeys = remember(words.canonicalId, words.firstCard, words.sourceName) {
                         if (words.sourceName != null) null

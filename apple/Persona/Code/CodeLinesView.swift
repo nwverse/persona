@@ -20,7 +20,7 @@ import UIKit
 nonisolated enum CodeMetrics {
     /// 12.5 pt at the default text size, following Dynamic Type.
     @MainActor static var font: UIFont {
-        .monospacedSystemFont(ofSize: UIFontMetrics(forTextStyle: .footnote).scaledValue(for: 12.5), weight: .regular)
+        ReadingFonts.codeFont(size: UIFontMetrics(forTextStyle: .footnote).scaledValue(for: 12.5))
     }
 }
 

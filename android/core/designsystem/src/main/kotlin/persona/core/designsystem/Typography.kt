@@ -1,5 +1,9 @@
 package persona.core.designsystem
 
+import android.content.res.Resources
+import android.graphics.Typeface
+import android.graphics.fonts.Font as AndroidFont
+import android.graphics.fonts.FontFamily as AndroidFamily
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -23,6 +27,17 @@ object PersonaFonts {
     val manrope = variable(R.font.manrope, 400, 500, 600, 700, 800)
     val sora = variable(R.font.sora, 300, 400, 500, 600, 700)
     val mono = variable(R.font.jetbrains_mono, 400, 500, 600)
+    // A Compose list selects one face by weight, not by glyph. Use Android's native cascade so
+    // missing code glyphs reach JetBrains Mono before the system fallback, even on Glass.
+    fun googleSansCode(resources: Resources): Typeface? = runCatching {
+        fun family(id: Int) = AndroidFamily.Builder(AndroidFont.Builder(resources, id).build()).build()
+        Typeface.CustomFallbackBuilder(family(R.font.google_sans_code))
+            .addCustomFallback(family(R.font.jetbrains_mono))
+            .setSystemFallback("monospace").build()
+    }.getOrNull()
+
+    fun googleSansCodeFamily(resources: Resources): FontFamily = googleSansCode(resources)?.let { FontFamily(it) } ?: mono
+
     val barlow = FontFamily(
         Font(R.font.barlow_sc_regular, FontWeight.Normal),
         Font(R.font.barlow_sc_medium, FontWeight.Medium),
@@ -59,6 +74,10 @@ data class PersonaType(
     val voice: TextStyle,
     val code: TextStyle,
     val codeSmall: TextStyle,
+)
+
+internal fun PersonaType.withCodeFamily(family: FontFamily) = copy(
+    code = code.copy(fontFamily = family), codeSmall = codeSmall.copy(fontFamily = family),
 )
 
 internal object Types {

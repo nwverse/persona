@@ -232,7 +232,7 @@ struct ThemeColorSettingsPage: View {
     }
 }
 
-/// Settings › Appearance › Interface Style: the style and the text size.
+/// Settings › Appearance › Interface Style: visual style, reading fonts and text size.
 struct StyleSettingsPage: View {
     @Environment(AppModel.self) private var model
 
@@ -243,6 +243,21 @@ struct StyleSettingsPage: View {
                     .listRowInsets(EdgeInsets(top: 10, leading: 0, bottom: 10, trailing: 0))
             } footer: {
                 Text("Changes how sheets, cards, buttons, fonts and chat components look across the whole app, including Lark pages in the Inbox.")
+            }
+            Section {
+                Picker("Font", selection: Binding(get: { model.fontScheme }, set: { model.fontScheme = $0 })) {
+                    Text("Default").tag(FontScheme.standard)
+                    Text("Serif Body Text").tag(FontScheme.songti)
+                }
+                .accessibilityIdentifier("font-scheme")
+                HStack(spacing: Theme.Space.s) {
+                    Text(ReadingFonts.prose(AttributedString(String(localized: "Reading sample"))))
+                        .font(Theme.Font.readingBody)
+                    Text(verbatim: "fn()").font(ReadingFonts.code)
+                }
+                .fontDesign(model.fontScheme == .songti ? nil : model.style.fontDesign)
+            } footer: {
+                Text("Use Times New Roman for English and Songti for Chinese body text, and Google Sans Code for code. Default restores the fonts of your interface style.")
             }
             Section {
                 Group {

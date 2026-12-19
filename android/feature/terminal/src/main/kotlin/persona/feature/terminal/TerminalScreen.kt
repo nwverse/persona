@@ -376,6 +376,7 @@ internal fun TerminalPage(
             state.note?.takeUnless { notRunning }?.let { note -> JNotice(stringResource(note.text), Modifier.padding(horizontal = pagePadding, vertical = Tokens.Space.s),
                 actionLabel = stringResource(R.string.terminal_retry), onAction = model::retry) }
             val highlights = findState.toHighlights()
+            val useGoogleCode = PersonaTheme.fontScheme == FontScheme.Songti
             Box(Modifier.fillMaxWidth().weight(1f).background(terminalBgColor)) {
                 AndroidView(factory = { ctx -> TerminalCanvasView(ctx, terminalFgColor.toArgb(), terminalBgColor.toArgb()).also { view ->
                     canvas = view
@@ -383,7 +384,7 @@ internal fun TerminalPage(
                     view.onHardware = model::hardware; view.onMarked = model::marked; view.onWheel = model::wheel; view.onCell = model::click
                     view.onLink = { url -> val _ = runCatching { uriHandler.openUri(url) } }
                 } }, modifier = Modifier.fillMaxSize().clipToBounds(), update = { view ->
-                    view.font(state.fontSize)
+                    view.font(state.fontSize, useGoogleCode)
                     view.render(
                         value = state,
                         wrap = wrap,

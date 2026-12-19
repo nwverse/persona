@@ -51,6 +51,7 @@ final class MarkdownCodeMemo {
         var code: String
         var language: String?
         var scale: CGFloat
+        var scheme: FontScheme
     }
 
     private struct Entry {
@@ -74,7 +75,7 @@ final class MarkdownCodeMemo {
     func value(_ code: String, language: String?, scale: CGFloat, make: () -> Text) -> Text {
         // Large blocks already skip lexing; never let their cheap plain text evict highlighted hot blocks.
         guard code.utf8.count < Self.highlightedByteLimit else { return make() }
-        let key = Key(code: code, language: language, scale: scale)
+        let key = Key(code: code, language: language, scale: scale, scheme: FontScheme.current)
         clock += 1
         if var entry = entries[key] {
             entry.used = clock
@@ -111,7 +112,7 @@ struct PersonaCodeHighlighter: CodeSyntaxHighlighter {
     @MainActor private static func color(_ code: String, language: String?) -> Text {
         // The code level's monospaced font: a Text from here does not take the theme's code block font.
         guard let language, code.utf8.count < MarkdownCodeMemo.highlightedByteLimit,
-              let lang = SyntaxLanguage.detect(name: "x." + Self.extensionFor(language.lowercased())) else { return Text(code).font(Theme.Font.code) }
+              let lang = SyntaxLanguage.detect(name: "x." + Self.extensionFor(language.lowercased())) else { return ReadingFonts.plainCode(code) }
         let doc = CodeDocument(text: code, language: lang)
         doc.highlight { _ in }
         var out = AttributedString()
@@ -135,7 +136,7 @@ struct PersonaCodeHighlighter: CodeSyntaxHighlighter {
                 if i < doc.lineCount - 1 { out += AttributedString("\n") }
             }
         }
-        return Text(out).font(Theme.Font.code)
+        return ReadingFonts.highlighted(out)
     }
 
     private static func color(of k: SyntaxKind) -> Color? {

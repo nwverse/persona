@@ -824,6 +824,7 @@ private struct MarkdownFile: View {
                             .markdownTheme(.persona)
                             .readingContent()
                             .markdownCodeSyntaxHighlighter(PersonaCodeHighlighter())
+                            .environment(\.syntaxHighlightedFile, true)
                             .markdownImageProvider(MachineImageProvider(load: loadImage))
                             .onAppear { if c.id == 0 { page.shown() } }
                     }

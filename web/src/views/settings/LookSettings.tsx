@@ -320,7 +320,9 @@ function FontRow({ kind, choice, saved, disabled, onDraft, onSave }: {
       }}>
         <option value="default">{t("ui-look.default")}</option>
         {Object.entries(FONT_PRESETS[kind]).map(([preset, name]) => <option key={preset} value={preset}>
-          {preset === "system" ? t(`ui-look.font_system_${kind}`) : preset === "serif" ? t("ui-look.font_serif") : name}
+          {preset === "system" ? t(`ui-look.font_system_${kind}`)
+            : preset === "serif" ? t("ui-look.font_serif")
+            : preset === "googleSansCode" ? t("ui-look.font_google_sans_code") : name}
         </option>)}
         <option value="custom">{t("ui-look.font_custom")}</option>
       </select>
@@ -371,7 +373,7 @@ function FontPreview({ fonts }: { fonts: FontPreference }) {
   const baseFallback = (kind: FontKind) => document.documentElement.style.getPropertyValue(`--font-${kind}`) || FONT_FALLBACKS[kind];
   const stack = (kind: FontKind) => {
     const family = fontFamily(kind, fonts[kind]);
-    const fallback = baseFallback(kind);
+    const fallback = fonts[kind].preset === "googleSansCode" ? FONT_FALLBACKS.mono : baseFallback(kind);
     if (!family) return fallback;
     return `${fonts[kind].preset === "system" ? family : quoteFont(family)}, ${fallback}`;
   };
@@ -402,7 +404,7 @@ function FontPreview({ fonts }: { fonts: FontPreference }) {
         </span>
       </div>
       <div className="prose-j mt-1.5 space-y-1.5 text-meta leading-relaxed text-ink" style={readingStyle}>
-        <div className="font-semibold text-ink">{t("ui-look.font_preview_heading")}</div>
+        <div className="font-semibold text-ink" style={readingOnlySerif ? uiStyle : undefined}>{t("ui-look.font_preview_heading")}</div>
         <p className="m-0">
           {t("ui-look.font_sample")}{" "}
           <code className="rounded bg-inset px-1 py-0.5 text-label" style={codeStyle}>formatSummary()</code>

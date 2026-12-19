@@ -1165,9 +1165,9 @@ enum ReplyText {
                 color = q ? .secondaryLabel : .label
                 base = base.withSize(Self.replySize(traits)) // MarkdownUI's size, not the body style's (#6552)
             }
-            body = quiet ? base.withSize(ReplyMetrics.points(ReplyMetrics.quiet, of: base.pointSize)) : base
-            code = .monospacedSystemFont(ofSize: ReplyMetrics.points(Theme.Level.code.size / Theme.Level.body.size, of: body.pointSize), weight: .regular)
-            inlineCode = .monospacedSystemFont(ofSize: ReplyMetrics.points(ReplyMetrics.inlineCode, of: body.pointSize), weight: .regular)
+            body = ReadingFonts.selectionBody(quiet ? base.withSize(ReplyMetrics.points(ReplyMetrics.quiet, of: base.pointSize)) : base)
+            code = ReadingFonts.codeFont(size: ReplyMetrics.points(Theme.Level.code.size / Theme.Level.body.size, of: body.pointSize))
+            inlineCode = ReadingFonts.codeFont(size: ReplyMetrics.points(ReplyMetrics.inlineCode, of: body.pointSize))
             quoteMarkRoom = UIFontMetrics(forTextStyle: .caption1).scaledValue(for: Theme.Space.xl, compatibleWith: traits)
             link = UIColor(Theme.accent)
             secondaryInk = UIColor(Theme.Reply.secondaryInk)
@@ -1733,7 +1733,13 @@ enum ReplyText {
                     f = look.inlineCode.withSize(ReplyMetrics.points(ReplyMetrics.inlineCode, of: font.pointSize))
                     if color == look.color { attrs[.foregroundColor] = look.codeInk } // words in an ink of their own keep it
                 }
-                if intent.contains(.stronglyEmphasized) { f = look.weight(f, .semibold) }
+                if intent.contains(.stronglyEmphasized) {
+                    if FontScheme.current == .songti, f.familyName == look.body.familyName {
+                        f = ReadingFonts.selectionBody(f, bold: true)
+                    } else {
+                        f = look.weight(f, .semibold)
+                    }
+                }
                 if intent.contains(.emphasized), let d = f.fontDescriptor.withSymbolicTraits(f.fontDescriptor.symbolicTraits.union(.traitItalic)) {
                     f = UIFont(descriptor: d, size: 0)
                 }
@@ -1825,7 +1831,7 @@ enum ReplyText {
     static func picture(_ source: String, width: CGFloat, traits: UITraitCollection) -> UIImage? {
         guard width > 0 else { return nil }
         let fontSize = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits).pointSize * ReplyMetrics.table
-        let m = MarkdownTableText.measure(source, fontSize: fontSize)
+        let m = MarkdownTableText.measureForReading(source, fontSize: fontSize)
         let plan = TablePlan.fit(natural: m.natural, minimum: m.minimum, whole: m.whole, available: width - TablePlan.chrome(columns: m.natural.count))
         // The table's style inside the theme: the nearer one wins, and the theme's own table scrolls (a renderer draws no
         // scroll views at all).

@@ -55,14 +55,14 @@ extension Theme {
 /// are points, follow Small / Standard / Large on the Mac that way (#833). The scale never changes on the iPhone: made once.
 @MainActor final class PerTextScale<Value> {
     private let make: () -> Value
-    private var made: (scale: CGFloat, value: Value)?
+    private var made: (scale: CGFloat, scheme: FontScheme, value: Value)?
 
     init(_ make: @escaping () -> Value) { self.make = make }
 
     var value: Value {
-        if let made, made.scale == Theme.Font.scale { return made.value }
+        if let made, made.scale == Theme.Font.scale, made.scheme == FontScheme.current { return made.value }
         let v = make()
-        made = (Theme.Font.scale, v)
+        made = (Theme.Font.scale, FontScheme.current, v)
         return v
     }
 }

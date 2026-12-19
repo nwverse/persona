@@ -58,6 +58,40 @@ func TestWebFontSettingsValidationAndDefaults(t *testing.T) {
 	}
 }
 
+func TestReadingPresetsAreRoleSpecificAndSyncIndependently(t *testing.T) {
+	ctx := t.Context()
+	st := &platformtest.MemStore{}
+	store := func() Store { return st }
+	if _, _, _, err := Prepare(ctx, store, "sans", json.RawMessage(`{"preset":"songti"}`)); err == nil {
+		t.Fatal("the old reading alias must not be a second selectable preset")
+	}
+	for _, tc := range []struct{ role, other, preset string }{
+		{"sans", "mono", "serif"}, {"mono", "sans", "googleSansCode"},
+	} {
+		raw := json.RawMessage(`{"preset":"` + tc.preset + `"}`)
+		if _, _, _, err := Prepare(ctx, store, tc.other, raw); err == nil {
+			t.Fatalf("accepted %s as %s", tc.preset, tc.other)
+		}
+		before, after, apply, err := Prepare(ctx, store, tc.role, raw)
+		if err != nil || apply == nil || before != `{"preset":"default"}` || after != string(raw) {
+			t.Fatalf("prepare %s: %q -> %q (%v)", tc.role, before, after, err)
+		}
+		if _, err := apply(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A second browser reads the two approved choices; resetting one leaves the other in place.
+	mux := webFontsMux(st)
+	w := call(mux, "GET", webFontsPath, "", roleFull)
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"sans":{"preset":"serif"},"mono":{"preset":"googleSansCode"}}` {
+		t.Fatalf("read: %d %s", w.Code, w.Body.String())
+	}
+	w = call(mux, "PUT", webFontsPath, `{"sans":{"preset":"default"}}`, roleFull)
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"sans":{"preset":"default"},"mono":{"preset":"googleSansCode"}}` {
+		t.Fatalf("reset: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestWebFontSettingsPersistAcrossManagers(t *testing.T) {
 	dsn := os.Getenv(dbtest.Env)
 	if dsn == "" {

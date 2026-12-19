@@ -147,6 +147,16 @@ WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEM
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+## Google Sans Code
+
+[Google Fonts](https://github.com/google/fonts/tree/main/ofl/googlesanscode), variable weight, normal style.
+Copyright 2025 The Google Sans Code Project Authors (github.com/googlefonts/googlesans-code).
+Licensed under the SIL Open Font License 1.1. Apple and Android bundle the original variable TTF, and the web
+client bundles a Latin WOFF2 subset made with fonttools, using the same Unicode ranges as its JetBrains Mono.
+The license ships in `apple/Persona/Resources/Fonts/OFL-GOOGLE-SANS-CODE.txt`,
+`android/core/designsystem/src/main/assets/licenses/OFL-google-sans-code.txt`, `web/src/ui/font-assets/google-sans-code-OFL.txt`
+and the web build's `third-party-licenses.txt`.
+
 ## JetBrains Mono
 
 The terminal font (`apple/Persona/Resources/Fonts/JetBrainsMono-*.ttf`, v2.304, unmodified). Android carries it too

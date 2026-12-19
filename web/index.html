@@ -71,7 +71,7 @@
           var fonts;
           try { fonts = JSON.parse(localStorage.getItem("persona.font") || "null"); }
           catch (e) { fonts = null; }
-          var presets = { sans: { inter: "Inter", jetbrains: "JetBrains Mono", system: "system-ui", georgia: "Georgia", sourceHan: "Source Han Serif SC" }, mono: { jetbrains: "JetBrains Mono", system: "ui-monospace", sfMono: "SF Mono", fira: "Fira Code", cascadia: "Cascadia Code", menlo: "Menlo", consolas: "Consolas" } };
+          var presets = { sans: { inter: "Inter", jetbrains: "JetBrains Mono", system: "system-ui", georgia: "Georgia", sourceHan: "Source Han Serif SC" }, mono: { jetbrains: "JetBrains Mono", googleSansCode: "Google Sans Code", system: "ui-monospace", sfMono: "SF Mono", fira: "Fira Code", cascadia: "Cascadia Code", menlo: "Menlo", consolas: "Consolas" } };
           var fallbacks = {
             sans: 'Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif',
             mono: '"JetBrains Mono", "SF Mono", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, Menlo, Consolas, monospace'
@@ -81,8 +81,9 @@
           ["sans", "mono"].forEach(function (kind) {
             var choice = fonts && typeof fonts === "object" && fonts[kind];
             if (!choice || typeof choice !== "object") return;
-            if (kind === "sans" && choice.preset === "serif") {
-              prose = '.prose-j { font-family: Georgia, "Songti SC", "Hiragino Mincho ProN", "Noto Serif CJK SC", "Source Han Serif SC", SimSun, serif; }';
+            if (kind === "sans" && (choice.preset === "serif" || choice.preset === "songti")) {
+              prose = '.prose-j :is(p, li, td, blockquote), .prose-j.whitespace-pre-wrap, [data-bubble-text], [data-segment-placeholder] { font-family: "Times New Roman", Times, "Songti SC", "Source Han Serif SC", "Noto Serif CJK SC", SimSun, serif; }' +
+                ':is(.prose-j, [data-bubble-text]) :where(h1, h2, h3, h4, h5, h6, th, button, [role="button"]:not(code), input, select, textarea, [data-code-head]) { font-family: var(--font-sans); }';
               return;
             }
             var family = null;
@@ -90,7 +91,8 @@
             else if (typeof choice.preset === "string" && Object.hasOwn(presets[kind], choice.preset)) family = presets[kind][choice.preset];
             if (!family) return;
             var first = choice.preset === "system" ? family : '"' + family.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
-            declarations.push("--font-" + kind + ": " + first + ", " + (document.documentElement.style.getPropertyValue("--font-" + kind) || fallbacks[kind]) + " !important;");
+            var fallback = choice.preset === "googleSansCode" ? fallbacks.mono : document.documentElement.style.getPropertyValue("--font-" + kind) || fallbacks[kind];
+            declarations.push("--font-" + kind + ": " + first + ", " + fallback + " !important;");
             if (kind === "mono") declarations.push("--font-inline-code: var(--font-mono);");
           });
           var fontStyle = document.getElementById("persona-font");

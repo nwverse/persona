@@ -43,6 +43,7 @@ import org.intellij.markdown.ast.findChildOfType
 import org.intellij.markdown.ast.getTextInNode
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 import persona.core.designsystem.PersonaPalette
+import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.PersonaType
 import persona.core.designsystem.RichTextTokens
 import persona.core.designsystem.Tokens
@@ -322,12 +323,14 @@ internal fun rememberPreparedRichTextInlines(
     val linkStyles = remember(palette.link) {
         TextLinkStyles(SpanStyle(color = palette.link, fontWeight = FontWeight.Medium, textDecoration = TextDecoration.Underline))
     }
-    val codeAnnotator = remember(root, codeInk, palette.inlineCodeFill, copy, selecting) {
+    val family = PersonaTheme.inlineCodeFamily
+    val codeAnnotator = remember(root, codeInk, palette.inlineCodeFill, copy, selecting, family) {
         copyingCode(
             root = root,
             ink = codeInk,
             copy = if (selecting) null else copy,
             inlineCodeBackground = palette.inlineCodeFill,
+            family = family,
         )
     }
     val annotator = remember(scan, codeAnnotator, linkStyles, palette.ink, selecting) {
@@ -370,9 +373,9 @@ internal fun rememberPreparedRichTextInlines(
     }
     val inlineContent = markdownInlineContent(inlineMap)
     val extendedSpans = markdownExtendedSpans {
-        remember(palette.inlineCodeFill, palette.linkUnderline, tailArrowWidths) {
+        remember(palette.inlineCodeFill, palette.linkUnderline, tailArrowWidths, family) {
             ExtendedSpans(
-                InlineCodePillSpanPainter(palette.inlineCodeFill),
+                InlineCodePillSpanPainter(palette.inlineCodeFill, family),
                 SoftLinkUnderlineSpanPainter(palette.linkUnderline, tailArrowWidths),
             )
         }
@@ -383,9 +386,10 @@ internal fun rememberPreparedRichTextInlines(
 private data class InlinePillBox(val rect: Rect, val tightLeft: Boolean, val tightRight: Boolean)
 private data class SoftUnderlineSeg(val left: Float, val right: Float, val baseline: Float, val bottom: Float)
 
-/** Draws a borderless rounded background pill behind ordinary inline code spans (`FontFamily.Monospace`). */
+/** Draws a borderless rounded background pill behind ordinary inline code spans in the active code family. */
 internal class InlineCodePillSpanPainter(
     private val defaultFill: Color,
+    private val family: FontFamily = FontFamily.Monospace,
 ) : ExtendedSpanPainter() {
     override fun decorate(
         span: SpanStyle,
@@ -394,7 +398,7 @@ internal class InlineCodePillSpanPainter(
         text: AnnotatedString,
         builder: AnnotatedString.Builder,
     ): SpanStyle {
-        if (span.fontFamily != FontFamily.Monospace || !span.background.isSpecified || span.background.alpha <= 0f) {
+        if (span.fontFamily != family || !span.background.isSpecified || span.background.alpha <= 0f) {
             return span
         }
         builder.addStringAnnotation(INLINE_CODE_BG_TAG, "", start, end)
