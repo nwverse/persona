@@ -582,8 +582,6 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 	return out, err
 }
 
-func a2aPermissionRank(mode string) (int, bool) { return relaypriority.PermissionRank(mode) }
-
 func (s *Service) a2aLaunchPermissionMode(ctx context.Context, caller a2aRef, requested string) (string, error) {
 	proof := devicewire.SourcePermissionFrom(ctx)
 	mode, err := relaypriority.ResolveLaunchPermissionMode(requested, proof.Valid(), proof.Session, caller.Session, proof.Class, errA2AInvalid)
