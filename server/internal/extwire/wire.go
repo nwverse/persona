@@ -266,9 +266,27 @@ type Emit struct {
 }
 
 // WebTelemetry is POST /api/v1/telemetry/web's body: the web app's own timings, numbers only (internal/telemetry's
-// WebMeasure says which names and ranges it records).
+// WebMeasure says which names and ranges it records), or its own spans (internal/telemetry's WebSpans says which it
+// sends). {"spans": []} only asks for the trace ratio.
 type WebTelemetry struct {
 	Measures []WebMeasure `json:"measures"`
+	Spans    []WebSpan    `json:"spans,omitempty"`
+}
+
+// WebSpan is one of the web app's spans (docs/web/web.md "Telemetry"): its W3C trace id (32 lowercase hex), span id and
+// parent's span id (16), its kind ("page", "op", "http" or "long_frame") and name, its start in Unix milliseconds and
+// its length in milliseconds, how it ended ("ok", "failed", "timeout", "hidden" or "cancelled"), and its attributes,
+// each a string or a number.
+type WebSpan struct {
+	TraceID  string                     `json:"trace_id"`
+	SpanID   string                     `json:"span_id"`
+	ParentID string                     `json:"parent_id,omitempty"`
+	Kind     string                     `json:"kind"`
+	Name     string                     `json:"name"`
+	Start    float64                    `json:"start"`
+	Duration float64                    `json:"duration"`
+	Status   string                     `json:"status,omitempty"`
+	Attrs    map[string]json.RawMessage `json:"attrs,omitempty"`
 }
 
 // WebMeasure is one of them: "ttfb", "dom_ready", "load", "lcp", "inp" or "long_frame" in milliseconds, or "cls",
@@ -278,10 +296,14 @@ type WebMeasure struct {
 	Value int64  `json:"value"`
 }
 
-// WebTelemetryReply is its answer: whether the manager sends telemetry, and how many of the measures it recorded.
+// WebTelemetryReply is its answer: whether the manager sends telemetry, how many of the measures or spans it recorded,
+// the share of its operations the page traces (the ratio the server's own sampler keeps a trace it starts at), and
+// whether this device sent more spans this minute than the manager takes.
 type WebTelemetryReply struct {
-	Enabled  bool `json:"enabled"`
-	Recorded int  `json:"recorded"`
+	Enabled    bool    `json:"enabled"`
+	Recorded   int     `json:"recorded"`
+	TraceRatio float64 `json:"trace_ratio"`
+	Throttled  bool    `json:"throttled,omitempty"`
 }
 
 // ErrorReports is EventErrorReports' params.
