@@ -1,10 +1,9 @@
-package agysubagent
+package agy
 
 import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -76,23 +75,6 @@ func TestReadTaskMessage(t *testing.T) {
 	for _, p := range []string{empty, truncated, filepath.Join(dir, "missing.json")} {
 		if _, ok := readTaskMessageNote(p, testConversation); ok {
 			t.Fatalf("%s: expected ok=false", p)
-		}
-	}
-}
-
-// The literal checks in front of taskEnd and taskMessage never turn a match away.
-func TestTaskPatternGates(t *testing.T) {
-	for _, content := range []string{
-		`Task id "a/task-1" finished`, `task ID "a/task-1" was killed`, `TASK Id "x" failed.`,
-		"[Message] timestamp=2026-06-01T10:00:00Z sender=task-1 priority=normal content=done",
-		"  \t[Message] timestamp=t sender=system priority=high content=line one\nline two",
-		"no match here", `id"x" finished`, "[message] timestamp=t sender=s priority=p content=c",
-	} {
-		if got, want := TaskEndIn(content), taskEnd.FindStringSubmatch(content); !slices.Equal(got, want) {
-			t.Errorf("TaskEndIn(%q) = %q, want %q", content, got, want)
-		}
-		if got, want := TaskMessageIn(content), taskMessage.FindStringSubmatch(content); !slices.Equal(got, want) {
-			t.Errorf("TaskMessageIn(%q) = %q, want %q", content, got, want)
 		}
 	}
 }

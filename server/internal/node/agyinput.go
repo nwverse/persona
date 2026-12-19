@@ -20,9 +20,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -235,7 +235,7 @@ func (n *Node) agyTaskLogs(p agyInputPane, now time.Time) []agyTaskFile {
 	var found []agyTaskFile
 	for _, e := range entries {
 		task, ok := strings.CutSuffix(e.Name(), ".log")
-		if !ok || !agysubagent.IsTaskName(task) || !e.Type().IsRegular() {
+		if !ok || !agyTaskRe.MatchString(task) || !e.Type().IsRegular() {
 			continue
 		}
 		info, err := e.Info()
@@ -284,7 +284,7 @@ func (w *agyTaskWords) over(ctx context.Context, p agyInputPane, task string, in
 			w.tasks = &meta.background
 		}
 	}
-	if w.tasks.taskOver(w.conversation+"/"+task, info.ModTime()) {
+	if w.tasks.TaskOver(w.conversation+"/"+task, info.ModTime()) {
 		return true
 	}
 	if w.started == nil {
@@ -293,6 +293,9 @@ func (w *agyTaskWords) over(ctx context.Context, p agyInputPane, task string, in
 	}
 	return !w.started.IsZero() && info.ModTime().Before(*w.started)
 }
+
+// agyTaskRe is a background task's name as agy gives it.
+var agyTaskRe = lazyre.New(`^task-[0-9]+$`)
 
 // agyLogPrompt reads the end of a task log of size bytes: the prompt its output stops at (the last line, no newline
 // after it, proto.CommandPrompt), the lines before it (blank ones dropped, at most agyInputOutputLines and
@@ -852,7 +855,7 @@ func (s *agyInputs) messages(conversation, dir string, now time.Time) agyConvSee
 	s.mu.Unlock()
 	notes := map[string]agyMessageNote{}
 	for _, name := range unread {
-		if task, restart, ok := agysubagent.ReadTaskMessage(filepath.Join(dir, name), conversation); ok {
+		if task, restart, ok := agy.ReadTaskMessage(filepath.Join(dir, name), conversation); ok {
 			notes[name] = agyMessageNote{task: task, restart: restart}
 		}
 	}
@@ -946,7 +949,7 @@ func (s *agyInputs) cardTask(id string) string {
 		return ""
 	}
 	var in proto.CommandInput
-	if json.Unmarshal(c.ix.ToolInput, &in) != nil || !agysubagent.IsTaskName(in.Task) {
+	if json.Unmarshal(c.ix.ToolInput, &in) != nil || !agyTaskRe.MatchString(in.Task) {
 		return ""
 	}
 	return in.Task
