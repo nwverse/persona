@@ -81,6 +81,7 @@ func (h secretsHost) MachineByName(ctx context.Context, id string) (Device, bool
 func (h secretsHost) MachineIDs(ctx context.Context) string { return h.s.machineIDs(ctx) }
 
 func (h secretsHost) MachineName(id string) string { return h.s.machineName(id) }
+
 // VerifySession reads the deletion ledger itself, since decorateInventory keeps a non-assistant row while that ledger
 // is unreadable, and refuses a deleted or archived row: an unreadable index or ledger is an error, never a pass.
 func (h secretsHost) VerifySession(ctx context.Context, machine, sid string, assumePresent bool) (proto.Session, bool, bool, error) {
