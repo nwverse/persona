@@ -6,9 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"os"
 	"strings"
-	"syscall"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -61,16 +59,6 @@ func trimTrailingSlashKeepSpace(raw string) string {
 		return t
 	}
 	return raw
-}
-
-// openNoBlockFile opens a path for reading without waiting on it or following a
-// link. Platform flags match the node nodekit safe-open helper.
-func openNoBlockFile(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
-}
-
-func openNoBlockInRootFile(root *os.Root, path string) (*os.File, error) {
-	return root.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 }
 
 // copyProgressWriter reports bytes as they are copied.
