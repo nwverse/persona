@@ -56,20 +56,37 @@ func (l LS) SendTaskInput(ctx context.Context, conversation, task, line string) 
 	}{conversation + "/" + task, conversation, line + "\n"})
 }
 
+// CascadeMessage is the SendUserCascadeMessage payload.
+type CascadeMessage struct {
+	CascadeID string              `json:"cascadeId"`
+	Items     []map[string]string `json:"items"`
+}
+
+// CascadeConversation is the single-conversation cascade payload.
+type CascadeConversation struct {
+	CascadeID string `json:"cascadeId"`
+}
+
+// CascadeInteraction is the HandleCascadeUserInteraction payload.
+type CascadeInteraction struct {
+	ConversationID string          `json:"conversationId"`
+	Interaction    json.RawMessage `json:"interaction"`
+}
+
 // SendCascadeMessage sends a cascade user message.
 func (l LS) SendCascadeMessage(ctx context.Context, conversation, text string) error {
 	items := []map[string]string{{"text": text}}
-	return l.Call(ctx, LSService+"SendUserCascadeMessage", map[string]any{"cascadeId": conversation, "items": items})
+	return l.Call(ctx, LSService+"SendUserCascadeMessage", CascadeMessage{CascadeID: conversation, Items: items})
 }
 
 // CancelCascadeInvocation cancels a cascade invocation.
 func (l LS) CancelCascadeInvocation(ctx context.Context, conversation string) error {
-	return l.Call(ctx, LSService+"CancelCascadeInvocation", map[string]string{"cascadeId": conversation})
+	return l.Call(ctx, LSService+"CancelCascadeInvocation", CascadeConversation{CascadeID: conversation})
 }
 
 // HandleCascadeInteraction delivers a cascade interaction payload.
 func (l LS) HandleCascadeInteraction(ctx context.Context, conversation string, interaction json.RawMessage) error {
-	return l.Call(ctx, LSService+"HandleCascadeUserInteraction", map[string]any{"conversationId": conversation, "interaction": interaction})
+	return l.Call(ctx, LSService+"HandleCascadeUserInteraction", CascadeInteraction{ConversationID: conversation, Interaction: interaction})
 }
 
 // Call posts payload to the language server with the Connect headers and no

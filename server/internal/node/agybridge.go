@@ -937,33 +937,10 @@ func (h *runtimeConn) agyWorking() bool {
 // behind 50 schedules is missed. Closing that needs a drain signal the companion computes before those limits (#17200,
 // the companion-side follow-up).
 func agyFiniteBackground(s proto.Session) bool {
-	for _, task := range s.Background {
-		if agyIdentifiedFiniteTask(task) {
-			return true
-		}
-	}
-	for _, sub := range s.Subagents {
-		if sub.Running {
-			return true
-		}
-	}
-	for _, wf := range s.Workflows {
-		if wf.Running {
-			return true
-		}
-	}
-	return false
+	return panebind.FiniteBackground(s)
 }
 
-// agyIdentifiedFiniteTask: task is finite background work the companion matched to its tool call: a run_command (kind
-// shell with its command line; an unmatched notice has none), a run_workflow (kind workflow) or an invoke_subagent
-// (kind agent), the only kinds extractBackground gives a matched call besides schedules.
+// agyIdentifiedFiniteTask: task is finite background work the companion matched to its tool call.
 func agyIdentifiedFiniteTask(task proto.BackgroundTask) bool {
-	switch task.Kind {
-	case proto.BackgroundTaskKindWorkflow, proto.BackgroundTaskKindAgent:
-		return true
-	case proto.BackgroundTaskKindShell:
-		return task.Command != ""
-	}
-	return false
+	return panebind.IdentifiedFiniteTask(task)
 }

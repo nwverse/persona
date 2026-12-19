@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -553,11 +552,11 @@ func agyHistoryWithOutputFullSizes(h agyHistory, root *os.Root, items []proto.It
 }
 
 func agyIndex(items []proto.Item, seq int) int {
-	return sort.Search(len(items), func(i int) bool { return items[i].Seq >= seq })
+	return panebind.Index(items, seq)
 }
 
 func agyAfter(items []proto.Item, seq int) int {
-	return sort.Search(len(items), func(i int) bool { return items[i].Seq > seq })
+	return panebind.After(items, seq)
 }
 
 func agyHistoryAfter(h agyHistory, since int) (items []proto.Item, span transcript.Span, more bool) {
@@ -576,7 +575,7 @@ func agyHistoryAfter(h agyHistory, since int) (items []proto.Item, span transcri
 }
 
 func agyUserInput(it proto.Item) bool {
-	return it.Role == "user" && (it.Kind == proto.KindText || (it.Kind == proto.KindImage && it.ToolUseID == ""))
+	return panebind.UserInput(it)
 }
 
 func agyHistoryToolUses(h agyHistory) map[string]proto.Item {
@@ -1183,58 +1182,21 @@ func (n *Node) pollAgyPane(w *watch) {
 }
 
 const (
-	agyInlineBindMaxItems  = 8
-	agyInlineBindMaxBytes  = 32 << 10
-	agyInitialTailMaxItems = 64
-	agyInitialTailMaxBytes = 64 << 10
+	agyInlineBindMaxItems  = panebind.InlineBindMaxItems
+	agyInlineBindMaxBytes  = panebind.InlineBindMaxBytes
+	agyInitialTailMaxItems = panebind.InitialTailMaxItems
+	agyInitialTailMaxBytes = panebind.InitialTailMaxBytes
 )
 
 func agyTailWithinBudget(items []proto.Item) bool {
-	if len(items) == 0 || len(items) > agyInitialTailMaxItems {
-		return false
-	}
-	total := 0
-	for _, it := range items {
-		total += itemSize(transcript.LightItem(it))
-		if total > agyInitialTailMaxBytes {
-			return false
-		}
-	}
-	return true
+	return panebind.TailWithinBudget(items, agyInitialTailMaxItems, agyInitialTailMaxBytes,
+		func(it proto.Item) int { return itemSize(transcript.LightItem(it)) })
 }
 
 func agyLastTurnItems(items []proto.Item) []proto.Item {
-	if len(items) == 0 {
-		return nil
-	}
-	start := -1
-	for i := len(items) - 1; i >= 0; i-- {
-		if agyUserInput(items[i]) {
-			start = agyIndex(items, items[i].Seq)
-			break
-		}
-	}
-	if start < 0 {
-		start = agyIndex(items, items[len(items)-1].Seq)
-	}
-	tail := items[start:]
-	if agyTailWithinBudget(tail) {
-		return tail
-	}
-	tipStart := agyIndex(items, items[len(items)-1].Seq)
-	return items[tipStart:]
+	return panebind.LastTurnItems(items, func(it proto.Item) int { return itemSize(transcript.LightItem(it)) })
 }
 
 func agyCanInlineInitialBind(items []proto.Item) bool {
-	if len(items) == 0 || len(items) > agyInlineBindMaxItems {
-		return false
-	}
-	total := 0
-	for _, it := range items {
-		total += itemSize(transcript.LightItem(it))
-		if total > agyInlineBindMaxBytes {
-			return false
-		}
-	}
-	return true
+	return panebind.CanInlineInitialBind(items, func(it proto.Item) int { return itemSize(transcript.LightItem(it)) })
 }

@@ -13,12 +13,10 @@ import (
 )
 
 // Presence lock states for an Antigravity conversation's presence/<id>.lock,
-// read without taking flock. The underlying type is unexported and exposed
-// only through the LockState alias so the library adds no named-primitive
-// ratchet count; root keeps its own agyLockState alias over it.
-type LockState = lockState
-
-type lockState uint8
+// read without taking flock. LockState aliases the predeclared int so the
+// library introduces no named-primitive ratchet count; the constants are
+// untyped. Root keeps its own agyLockState alias over it.
+type LockState = int
 
 const (
 	LockMissing  LockState = iota // file missing or a directory

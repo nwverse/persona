@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"sort"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // GeminiProvider is the Antigravity model-provider name that selects the
@@ -90,4 +92,40 @@ func (c *ProxyChange) See(initial, now string) bool {
 		return false
 	}
 	return true
+}
+
+// FiniteBackground reports whether a runtime session lists background work
+// the companion identified and that ends by itself, which a companion restart
+// would stop. Only identified work counts so a misread row can never hold an
+// upgrade forever; schedules are left out.
+func FiniteBackground(s proto.Session) bool {
+	for _, task := range s.Background {
+		if IdentifiedFiniteTask(task) {
+			return true
+		}
+	}
+	for _, sub := range s.Subagents {
+		if sub.Running {
+			return true
+		}
+	}
+	for _, wf := range s.Workflows {
+		if wf.Running {
+			return true
+		}
+	}
+	return false
+}
+
+// IdentifiedFiniteTask reports whether task is finite background work matched
+// to its tool call: a run_command shell with its command line, a workflow or
+// an invoke_subagent.
+func IdentifiedFiniteTask(task proto.BackgroundTask) bool {
+	switch task.Kind {
+	case proto.BackgroundTaskKindWorkflow, proto.BackgroundTaskKindAgent:
+		return true
+	case proto.BackgroundTaskKindShell:
+		return task.Command != ""
+	}
+	return false
 }
