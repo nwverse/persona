@@ -171,6 +171,7 @@ export class HoverPreviewController {
 
   private cancelLeave(): void {
     if (this.leaveHandle !== undefined) {
+      this.timerGen++;
       this.timers.cancel(this.leaveHandle);
       this.leaveHandle = undefined;
     }
@@ -201,7 +202,9 @@ export class HoverPreviewController {
     const cleanScope = scope.trim();
     const cleanItem = itemId.trim();
     if (!cleanScope || !cleanItem) return;
+    let hidPreviousPreview = false;
     if (this.activeScope && this.activeScope !== cleanScope) {
+      hidPreviousPreview = this.visible;
       this.clearActive(false, cleanScope);
     }
     this.activeScope = cleanScope;
@@ -233,6 +236,9 @@ export class HoverPreviewController {
       this.visible = true;
       this.emit();
     }, this.dwellMs);
+    if (hidPreviousPreview) {
+      this.emit();
+    }
   }
 
   leave(itemId: string): void {
@@ -244,8 +250,8 @@ export class HoverPreviewController {
       this.cancelPending();
     }
     if (!this.visible || this.activeItemId !== cleanItem) return;
-    const gen = ++this.timerGen;
     this.cancelLeave();
+    const gen = ++this.timerGen;
     this.leaveHandle = this.timers.schedule((): void => {
       if (this.disposed || gen !== this.timerGen) return;
       this.leaveHandle = undefined;

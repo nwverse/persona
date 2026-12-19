@@ -231,13 +231,16 @@ test('HoverPreviewController enforces dwell, leave grace, instant switch, precis
   assert.equal(ctrl.snapshot().activeItemId, 'item-2');
   assert.equal(timers.scheduled.size, 0);
 
-  // Leave schedules grace close; re-entering cancels grace without hiding
+  // Leave schedules grace close; re-entering cancels grace without hiding and invalidates stale leave callback (P2-02)
   ctrl.leave('item-2');
   const [leaveId, leaveEntry] = Array.from(timers.scheduled.entries())[0];
   assert.equal(leaveEntry.delayMs, DEFAULT_HOVER_LEAVE_GRACE_MS);
   ctrl.enter('scope-a', 'item-2', 'mouse');
   assert.equal(timers.scheduled.size, 0);
   assert.equal(ctrl.snapshot().visible, true);
+  leaveEntry.cb();
+  assert.equal(ctrl.snapshot().visible, true);
+  assert.equal(ctrl.snapshot().activeItemId, 'item-2');
 
   // Leave firing closes preview
   ctrl.leave('item-2');
@@ -260,14 +263,21 @@ test('HoverPreviewController enforces dwell, leave grace, instant switch, precis
   assert.equal(ctrl.snapshot().activeItemId, '');
   assert.equal(ctrl.snapshot().activeScope, 'scope-b');
 
-  // Entering another scope clears current open item and starts fresh dwell
+  // Entering another scope hides the previous visible preview AND notifies observers even if new dwell cancels (P2-01)
   ctrl.enter('scope-b', 'b-1', 'mouse');
   timers.fireAll();
   assert.equal(ctrl.snapshot().activeItemId, 'b-1');
+  assert.equal(events.at(-1).visible, true);
   ctrl.enter('scope-c', 'c-1', 'mouse');
   assert.equal(ctrl.snapshot().visible, false);
   assert.equal(ctrl.snapshot().activeScope, 'scope-c');
   assert.equal(ctrl.snapshot().pendingItemId, 'c-1');
+  assert.equal(events.at(-1).visible, false);
+  assert.equal(events.at(-1).activeScope, 'scope-c');
+  assert.equal(events.at(-1).activeItemId, '');
+  ctrl.leave('c-1');
+  timers.fireAll();
+  assert.equal(events.at(-1).visible, false);
 
   // Suppression emits exactly once with updated snapshot even when clearing active/pending state
   const eventsBeforeSuppress = events.length;
@@ -452,6 +462,31 @@ test('SEMANTIC_HAPTIC_SPECS, shouldEmitSemanticHaptic, and Haptics.semantic() ho
     Haptics.semantic('drop_limit_hit'); // MUST emit because prior call was tier-coalesced, not emitted
     assert.equal(calls.length, 3);
   } finally {
+    Date.now = origDateNow;
+  }
+
+  // Synchronous vibration throw must NOT consume tier or semantic cooldowns (P2-03)
+  let throwOnce = true;
+  const origStart = globalThis.__wave70VibratorMock.startVibration;
+  globalThis.__wave70VibratorMock.startVibration = (effect, attr) => {
+    if (throwOnce) {
+      throwOnce = false;
+      throw new Error('transient vibrator error');
+    }
+    return origStart(effect, attr);
+  };
+  Date.now = () => fakeNow;
+  try {
+    fakeNow += 1000;
+    const beforeThrow = calls.length;
+    Haptics.semantic('drop_limit_hit'); // throws synchronously; must NOT consume cooldowns
+    assert.equal(calls.length, beforeThrow);
+    Haptics.semantic('drop_limit_hit'); // immediate retry MUST be attempted and succeed
+    assert.equal(calls.length, beforeThrow + 1);
+    Haptics.semantic('drop_limit_hit'); // third immediate call IS coalesced by the successful retry
+    assert.equal(calls.length, beforeThrow + 1);
+  } finally {
+    globalThis.__wave70VibratorMock.startVibration = origStart;
     Date.now = origDateNow;
   }
 

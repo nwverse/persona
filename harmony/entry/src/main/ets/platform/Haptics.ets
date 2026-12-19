@@ -62,7 +62,6 @@ export class Haptics {
     const now = Date.now();
     const last = Haptics.lastEmitByTier.get(tier) || 0;
     if (!shouldEmitHaptic(Haptics.enabled, now, last, spec.minIntervalMs)) return false;
-    Haptics.lastEmitByTier.set(tier, now);
 
     const effectId = resolveHapticPreset(tier, (id: string): boolean => Haptics.isEffectSupported(id));
     try {
@@ -77,10 +76,12 @@ export class Haptics {
           { usage: spec.usage }
         ).catch(() => {});
       }
+      Haptics.lastEmitByTier.set(tier, now);
+      return true;
     } catch (_) {
-      // Emulator or device without vibrator support: degrade quietly.
+      // Emulator or device without vibrator support: degrade quietly without consuming cooldowns.
+      return false;
     }
-    return true;
   }
 
   static tick(): void {
