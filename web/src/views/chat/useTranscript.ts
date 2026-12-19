@@ -1083,22 +1083,25 @@ export function useTranscript(mid: string, sid: string, opts: {
       const lastInput = nextItems[lastInputIdx];
       const inputMessage = entryIdOf(lastInput);
       const tail = nextItems.slice(lastInputIdx + 1);
+      const wakeStartsNewTurn = nextItems.some((item) => item.wake && item.seq > lastInput.seq);
       const pendingEcho = echoesPending(livePendingInput, lastInput, nextItems);
       if (livePendingInput !== undefined && !pendingEcho) {
         if (lastInput.seq <= liveThrough) return;
         return endLive();
       }
       const matchesInput = liveInput === undefined
-        ? (!liveEnded || pendingEcho || tail.some(isTurnWork))
+        ? (wakeStartsNewTurn || !liveEnded || pendingEcho || tail.some(isTurnWork))
         : (inputMessage === liveInput || (liveInputClientMsgId !== undefined && lastInput.client_msg_id === liveInputClientMsgId));
       const answered = assistant ? savedReply(tail, livePriorAnswer) : !unlandedLive(liveRaw.current, nextItems);
       if (!matchesInput || answered) {
         if (!matchesInput) retireLive(nextItems);
         return endLive();
       }
-      liveInput = inputMessage;
-      liveInputClientMsgId = lastInput.client_msg_id ?? (pendingEcho ? livePendingInput?.id : undefined);
-      livePendingInput = undefined;
+      if (!wakeStartsNewTurn || liveInput !== undefined) {
+        liveInput = inputMessage;
+        liveInputClientMsgId = lastInput.client_msg_id ?? (pendingEcho ? livePendingInput?.id : undefined);
+        livePendingInput = undefined;
+      }
       livePriorAnswer = savedReply(tail);
       liveThrough = Math.max(pageToSeq, nextItems.at(-1)?.seq ?? lastInput.seq);
       setStreamingInput(liveShown.current ? liveInput : undefined);

@@ -418,6 +418,31 @@ describe("the assistant's live text", () => {
     expect(tr.streamEnded).toBe(false);
   });
 
+  it.each([
+    { turn: "wake-started", withWake: true },
+    { turn: "user-started", withWake: false },
+  ])("keeps a $turn preview on its own turn across history replacement", async ({ withWake }) => {
+    const initialItems = withWake
+      ? [prompt, said(6, "Earlier answer."), { id: "wake7#0", seq: 7, role: "system", kind: "notice", text: "Background update", wake: true } as Item]
+      : [prompt, ...call(6)];
+    apiOverride = () => Promise.resolve({ items: initialItems, to_seq: 7, has_more: false, history: "h1" } as ItemsPage);
+    act(() => root.unmount());
+    await mount();
+
+    await delta("Live preview.");
+    expect(tr.streamingInput).toBe(withWake ? undefined : "u5");
+
+    let resolvePage!: (page: ItemsPage) => void;
+    apiOverride = () => new Promise((resolve) => { resolvePage = resolve; });
+    act(() => listener!.items!({ ...scope, items: [], to_seq: 7, history: "h2" }));
+    await act(async () => {
+      resolvePage({ items: initialItems, to_seq: 7, has_more: false, history: "h2" } as ItemsPage);
+    });
+
+    expect(tr.streaming).toBe("Live preview.");
+    expect(tr.streamingInput).toBe(withWake ? undefined : "u5");
+  });
+
   it("preserves an active streaming preview when delta('') arrives during a history rewrite", async () => {
     apiOverride = () => Promise.resolve({ items: [prompt, ...call(6)], to_seq: 7, has_more: false, history: "h1" } as ItemsPage);
     act(() => root.unmount());
