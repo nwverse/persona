@@ -259,10 +259,16 @@ func (e *Engine) FillCollectDocTitles(ctx context.Context, src ItemSource, sourc
 // Unlike List, untitled stubs (such as link stubs written by noteDoc) are included. Results are ordered newest first
 // (At, falling back to Seen) and capped at limit.
 func (e *Engine) BodylessItems(kinds []string, excludeSource string, limit int) []*Item {
+	return e.BodylessItemsFiltered(kinds, excludeSource, limit, BodylessFilter{})
+}
+
+// BodylessItemsFiltered is BodylessItems with visibility and observation-time filtering applied before the cap.
+func (e *Engine) BodylessItemsFiltered(kinds []string, excludeSource string, limit int, filter BodylessFilter) []*Item {
 	if limit <= 0 {
 		return nil
 	}
 	sel := e.selection()
+	var memo VisibilityMemo
 	var out []*Item
 	for _, k := range kinds {
 		switch k {
@@ -270,8 +276,8 @@ func (e *Engine) BodylessItems(kinds []string, excludeSource string, limit int) 
 		default:
 			continue
 		}
-		for _, it := range e.Store.ItemsWithContent(k) {
-			if strings.TrimSpace(it.URL) == "" || strings.TrimSpace(it.Content) != "" || it.BodyHash != "" {
+		for _, it := range e.Store.Items(k) {
+			if strings.TrimSpace(it.URL) == "" || itemHasBody(it) || it.BodyHash != "" {
 				continue
 			}
 			owner := e.itemSource(it)
@@ -282,6 +288,9 @@ func (e *Engine) BodylessItems(kinds []string, excludeSource string, limit int) 
 				if x := sel.Item(owner, ItemDoc, it.ID); x != nil && !x.Read {
 					continue
 				}
+			}
+			if !filter.allows(k, it, &memo) {
+				continue
 			}
 			out = append(out, it)
 		}

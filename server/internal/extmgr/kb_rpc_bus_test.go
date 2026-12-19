@@ -21,6 +21,7 @@ func TestExtensionKBRPCBusWire(t *testing.T) {
 	}{
 		{"kb.list", "kb.list", `{"limit":3,"kind":"projects"}`, `{"items":[],"tags":[],"total":0,"future_field":true}`},
 		{"kb.recent", "kb.recent", `{"since":"2026-01-02T00:00:00Z","by_modified":true}`, `{"items":[],"total":0,"future_field":true}`},
+		{"kb.bodyless_items", "kb.bodyless_items", `{"limit":50,"observed_since":"2026-01-02T00:00:00Z"}`, `{"items":[],"future_field":true}`},
 		{"kb.get", "kb.get", `{"kind":"projects","id":"example","recent_chars":0}`, `{"detail":null,"future_field":true}`},
 		{"kb.search", "kb.search", `{"query":"example","messages":false}`, `{"hits":[],"future_field":true}`},
 		{"kb.update", "kb.extension_update", `{"kind":"projects","id":"example","summary":"Updated"}`, `{"id":"example","future_field":true}`},

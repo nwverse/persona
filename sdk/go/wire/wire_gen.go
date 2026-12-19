@@ -8679,6 +8679,35 @@ type KBEntry struct {
 	Sources     []KBProjectSource   `json:"sources,omitempty"`
 }
 
+// KBBodylessItemsParams: kb.bodyless_items (kb.read): link-only documents, meetings and events whose body has not
+// been fetched. Sensitive entries hidden from the caller are omitted before the limit. observed_since uses the later
+// of at and seen and includes the boundary.
+type KBBodylessItemsParams struct {
+	// None is docs and meetings; events may also be requested.
+	Kinds []string `json:"kinds,omitempty"`
+	// Optional connector/source id to skip.
+	ExcludeSource string `json:"exclude_source,omitempty"`
+	// 0 is 500.
+	Limit int `json:"limit,omitempty"`
+	// Optional RFC 3339 lower bound on max(at, seen); omitted or empty disables the filter.
+	ObservedSince time.Time `json:"observed_since,omitzero"`
+}
+
+type KBBodylessItem struct {
+	Kind   string `json:"kind"`
+	ID     string `json:"id"`
+	Source string `json:"source,omitempty"`
+	URL    string `json:"url"`
+	// The item's event time, falling back to seen when at is absent.
+	At time.Time `json:"at,omitzero"`
+	// When the source last observed the item; absent when unknown.
+	Seen time.Time `json:"seen,omitzero"`
+}
+
+type KBBodylessItemsResult struct {
+	Items []KBBodylessItem `json:"items"`
+}
+
 // KBRecentParams: kb.recent (kb.read): what came in from every source in [since, until), newest first, across kinds:
 // one feed for a curation pass. Read a chat's text with kb.day, anything else with kb.get. With by_modified true,
 // filtering and descending ordering use modified_at (falling back to updated) so redone historical minutes or updated
@@ -16215,6 +16244,9 @@ var newDef = map[string]func() any{
 	"KBListParams":                        func() any { return new(KBListParams) },
 	"KBListResult":                        func() any { return new(KBListResult) },
 	"KBEntry":                             func() any { return new(KBEntry) },
+	"KBBodylessItemsParams":               func() any { return new(KBBodylessItemsParams) },
+	"KBBodylessItem":                      func() any { return new(KBBodylessItem) },
+	"KBBodylessItemsResult":               func() any { return new(KBBodylessItemsResult) },
 	"KBRecentParams":                      func() any { return new(KBRecentParams) },
 	"KBRecentResult":                      func() any { return new(KBRecentResult) },
 	"KBGetParams":                         func() any { return new(KBGetParams) },
@@ -16661,6 +16693,7 @@ var Calls = map[string]Call{
 	"kb.update":                        {Name: "kb.update", From: "program", Params: "KBUpdateParams", Result: "KBUpdateResult"},
 	"kb.owner":                         {Name: "kb.owner", From: "program", Params: "KBOwnerParams", Result: "KBOwner"},
 	"kb.recent":                        {Name: "kb.recent", From: "program", Params: "KBRecentParams", Result: "KBRecentResult"},
+	"kb.bodyless_items":                {Name: "kb.bodyless_items", From: "program", Params: "KBBodylessItemsParams", Result: "KBBodylessItemsResult"},
 	"kb.import_checkpoint":             {Name: "kb.import_checkpoint", From: "program", Params: "KBImportCheckpointParams", Result: "KBImportCheckpointResult"},
 	"kb.sent_markers":                  {Name: "kb.sent_markers", From: "program", Params: "KBSentMarkersParams", Result: "KBSentMarkersResult"},
 	"kb.put_recording":                 {Name: "kb.put_recording", From: "program", Params: "KBPutRecordingParams", Result: "KBPutRecordingResult"},

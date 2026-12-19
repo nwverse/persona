@@ -919,6 +919,7 @@ so the extension does not need to read the hub's or the manager's data directory
 | --- | --- | --- | --- |
 | `kb.list` | `{kind,tag?,limit?,offset?,since?}` | `{items,tags,total,next_offset?}` | `kb.read` |
 | `kb.recent` | `{since,until?,kinds?,limit?,offset?,by_modified?}` | `{items,total,next_offset?}`: what came in from every source, newest first (`by_modified: true` filters and sorts by `modified_at`, falling back to `updated`) | `kb.read` |
+| `kb.bodyless_items` | `{kinds?,exclude_source?,limit?,observed_since?}` | `{items:[{kind,id,source?,url,at?,seen?}]}`: link-only items; hidden sensitive entries are omitted before the limit, and `observed_since` filters on `max(at, seen)` (RFC 3339, boundary included) | `kb.read` |
 | `kb.get` | `{kind,id,recent_chars?}` | `{detail}` | `kb.read` |
 | `kb.day` | `{id,day}`, day is `YYYY-MM-DD` | `{day,messages,prev,next,sent_origin}`; `messages[].n` is the 1-based line number in the source file | `kb.read`; `sent.read` adds origin marks |
 | `kb.search` | `{query,messages?,limit?}` | `{hits}` | `kb.read` |

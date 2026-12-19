@@ -6,11 +6,12 @@
   "x-side": "plugin",
   "$defs": {
     "LegacyKBCallbackMethod": {
-      "description": "The 13 legacy knowledge-base methods relayed over plugin.node.hub_call with unchanged wire format and scopes.",
+      "description": "The 14 legacy knowledge-base methods relayed over plugin.node.hub_call with unchanged wire format and scopes.",
       "type": "string",
       "x-enum": "closed",
       "enum": [
         "kb.ack_recording_audio",
+        "kb.bodyless_items",
         "kb.day",
         "kb.get",
         "kb.list",
@@ -41,6 +42,7 @@
       "x-enum": "closed",
       "enum": [
         "kb.ack_recording_audio",
+        "kb.bodyless_items",
         "kb.day",
         "kb.get",
         "kb.list",

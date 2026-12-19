@@ -9009,6 +9009,37 @@ export interface KBEntry {
 }
 
 /**
+ * kb.bodyless_items (kb.read): link-only documents, meetings and events whose body has not been fetched. Sensitive
+ * entries hidden from the caller are omitted before the limit. observed_since uses the later of at and seen and
+ * includes the boundary.
+ */
+export interface KBBodylessItemsParams {
+  /** None is docs and meetings; events may also be requested. */
+  kinds?: KBKind[];
+  /** Optional connector/source id to skip. */
+  exclude_source?: string;
+  /** 0 is 500. */
+  limit?: number;
+  /** Optional RFC 3339 lower bound on max(at, seen); omitted or empty disables the filter. */
+  observed_since?: string;
+}
+
+export interface KBBodylessItem {
+  kind: KBKind;
+  id: string;
+  source?: string;
+  url: string;
+  /** The item's event time, falling back to seen when at is absent. */
+  at?: string;
+  /** When the source last observed the item; absent when unknown. */
+  seen?: string;
+}
+
+export interface KBBodylessItemsResult {
+  items: KBBodylessItem[];
+}
+
+/**
  * kb.recent (kb.read): what came in from every source in [since, until), newest first, across kinds: one feed for a
  * curation pass. Read a chat's text with kb.day, anything else with kb.get. With by_modified true, filtering and
  * descending ordering use modified_at (falling back to updated) so redone historical minutes or updated periodic
@@ -15703,6 +15734,7 @@ export const CALLS: Record<string, Call> = {
   "kb.update": { from: "program", params: "KBUpdateParams", result: "KBUpdateResult" },
   "kb.owner": { from: "program", params: "KBOwnerParams", result: "KBOwner" },
   "kb.recent": { from: "program", params: "KBRecentParams", result: "KBRecentResult" },
+  "kb.bodyless_items": { from: "program", params: "KBBodylessItemsParams", result: "KBBodylessItemsResult" },
   "kb.import_checkpoint": { from: "program", params: "KBImportCheckpointParams", result: "KBImportCheckpointResult" },
   "kb.sent_markers": { from: "program", params: "KBSentMarkersParams", result: "KBSentMarkersResult" },
   "kb.put_recording": { from: "program", params: "KBPutRecordingParams", result: "KBPutRecordingResult" },

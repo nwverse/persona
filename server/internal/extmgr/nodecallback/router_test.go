@@ -59,6 +59,7 @@ func TestNodeAndHubShareMethodPolicy(t *testing.T) {
 		assistantwire.MethodKBDay:                extension.ScopeKBRead,
 		assistantwire.MethodKBSearch:             extension.ScopeKBRead,
 		assistantwire.MethodKBRecent:             extension.ScopeKBRead,
+		assistantwire.MethodKBBodylessItems:      extension.ScopeKBRead,
 		assistantwire.MethodKBOwner:              extension.ScopeKBRead,
 		assistantwire.MethodKBUpdate:             extension.ScopeKBWrite,
 		assistantwire.MethodKBPutRecording:       extension.ScopeKBWrite,
@@ -554,7 +555,7 @@ func TestScopeCheckedBeforeParamsOnNode(t *testing.T) {
 
 	// 2. KB methods without matching hub scope: permission_denied (with {scope} data) BEFORE param decoding.
 	writeOnlyKB := validBinding(now).WithHubScopeChecker(func(scope string) bool { return scope == extension.ScopeKBWrite })
-	for _, method := range []string{"kb.get", "kb.list", "kb.search", "kb.put_speaker_turns"} {
+	for _, method := range []string{"kb.get", "kb.list", "kb.search", "kb.put_speaker_turns", "kb.bodyless_items"} {
 		for _, payload := range malformedPayloads {
 			_, err := rt.Route(t.Context(), writeOnlyKB, method, payload, strictParamValidator)
 			re := rpcError(err)

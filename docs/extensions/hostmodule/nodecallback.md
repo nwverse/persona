@@ -21,7 +21,7 @@ Non-legacy node callbacks are **disabled by default**:
 
 | Method | Required Scope |
 | --- | --- |
-| `kb.list`, `kb.get`, `kb.day`, `kb.search`, `kb.recent`, `kb.owner` | `kb.read` |
+| `kb.list`, `kb.get`, `kb.day`, `kb.search`, `kb.recent`, `kb.owner`, `kb.bodyless_items` | `kb.read` |
 | `kb.update`, `kb.put_recording`, `kb.put_doc` | `kb.write` |
 | `kb.put_speaker_turns` | `kb.put_speaker_turns` |
 | `kb.read_recording_audio` | `kb.read_recording_audio` |

@@ -259,11 +259,17 @@ func (c *Component) kbBodylessItemsRPC(ctx context.Context, p assistantwire.KBBo
 			}
 		}
 	}
+	observedSince, parseErr := time.Parse(time.RFC3339, p.ObservedSince)
+	if p.ObservedSince != "" && parseErr != nil {
+		return nil, kbInvalidParams(method, "observed_since must be an RFC 3339 time")
+	}
 	e, err := c.Get(ctx)
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	found := e.BodylessItems(kinds, strings.TrimSpace(p.ExcludeSource), p.Limit)
+	hider := &grantHider{grant: c.kbRPCReaderGrant(ctx)}
+	found := e.BodylessItemsFiltered(kinds, strings.TrimSpace(p.ExcludeSource), p.Limit,
+		kb.BodylessFilter{ObservedSince: observedSince, Hide: hider.entryHidden})
 	out := make([]assistantwire.KBBodylessItem, 0, len(found))
 	for _, it := range found {
 		row := assistantwire.KBBodylessItem{
@@ -278,6 +284,9 @@ func (c *Component) kbBodylessItemsRPC(ctx context.Context, p assistantwire.KBBo
 		}
 		if !at.IsZero() {
 			row.At = at.UTC().Format(time.RFC3339)
+		}
+		if !it.Seen.IsZero() {
+			row.Seen = it.Seen.UTC().Format(time.RFC3339)
 		}
 		out = append(out, row)
 	}

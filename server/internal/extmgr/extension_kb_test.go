@@ -268,7 +268,7 @@ func TestExtensionKBRPCScopesAndAssistantBridge(t *testing.T) {
 			t.Fatalf("%s: %v", method, err)
 		}
 	}
-	for _, method := range []string{assistantwire.MethodKBList, assistantwire.MethodKBGet, assistantwire.MethodKBDay, assistantwire.MethodKBSearch, "kb.owner"} {
+	for _, method := range []string{assistantwire.MethodKBList, assistantwire.MethodKBGet, assistantwire.MethodKBDay, assistantwire.MethodKBSearch, "kb.owner", assistantwire.MethodKBBodylessItems} {
 		denied(write, method, extension.ScopeKBRead)
 		denied(none, method, extension.ScopeKBRead)
 	}
