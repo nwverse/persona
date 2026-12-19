@@ -293,8 +293,33 @@ func TestBatchPermissionPartialStartAndResume(t *testing.T) {
 	}
 
 	// Idempotent replay does not start a 3rd task.
-	permHTTP(t, svc, http.MethodPost, "/api/v1/task-plans/"+planID+"/permission-start", resumeBody, "", http.StatusOK)
-	time.Sleep(50 * time.Millisecond)
+	replayRaw := permHTTP(t, svc, http.MethodPost, "/api/v1/task-plans/"+planID+"/permission-start", resumeBody, "", http.StatusOK)
+	var replayResp struct {
+		Plan struct {
+			State string `json:"state"`
+			Tasks []struct {
+				PermissionDeferred bool `json:"permission_deferred"`
+			} `json:"tasks"`
+		} `json:"plan"`
+	}
+	if err := json.Unmarshal(replayRaw, &replayResp); err != nil {
+		t.Fatal(err)
+	}
+	if replayResp.Plan.State != "started" {
+		t.Fatalf("replay plan state = %s, want started", replayResp.Plan.State)
+	}
+	for i, task := range replayResp.Plan.Tasks {
+		if task.PermissionDeferred {
+			t.Fatalf("replay task %d remained deferred", i)
+		}
+	}
+	row, err = database.TaskPlan(t.Context(), planID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.State != "started" {
+		t.Fatalf("plan state after replay = %s, want started", row.State)
+	}
 	if got := len(hub.startedList()); got != 2 {
 		t.Fatalf("replay started extra task: count=%d", got)
 	}
