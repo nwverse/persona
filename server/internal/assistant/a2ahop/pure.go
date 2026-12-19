@@ -83,6 +83,3 @@ func runSpace(c proto.Session) string {
 func a2aSessionCaller(ref a2aRef) a2aCaller {
 	return a2aCaller{Ref: ref, Owner: "session:" + ref.Machine + "/" + ref.Session}
 }
-
-// placementTaskKey is the context key carrying the A2A task id into a start.
-type placementTaskKey struct{}

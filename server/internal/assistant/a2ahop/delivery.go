@@ -824,7 +824,7 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 		if err == nil {
 			s.models().ApplyResolvedToParams(ctx, resolved, request)
 			request["prompt"] = Prompt(&taskSnap, &first, from, lang, s.A2ALaunchExecutable(ctx, dev, request))
-			started, err = s.startResolved(context.WithValue(ctx, placementTaskKey{}, taskID), resolved, request, launchCustodyMeta{
+			started, err = s.startResolved(assistantwire.WithPlacementTask(ctx, taskID), resolved, request, launchCustodyMeta{
 				ParentMachine: from.Machine, ParentSession: from.Session, Origin: proto.SubagentOriginA2A, A2ATaskID: taskID,
 			})
 			definite = err != nil && !s.startResultUnknown(err) && !s.sendUnknown(err)
