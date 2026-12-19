@@ -416,7 +416,8 @@ regular 10-second resource sample and sends a small summary in `MetricSample.ext
 retained in-memory sample and never opens those paths. Older nodes omit the field and keep the existing fail-open
 behavior. No path, host name or producer is built into the server.
 
-On each node, `PERSONA_EXTERNAL_SIGNAL_CONFIG` names a trusted local JSON file (version 1). It is read when a sample is
+On each node, `PERSONA_EXTERNAL_SIGNAL_CONFIG` names a trusted local JSON file (version 1). Inject it through the
+node service environment, for example a systemd drop-in (`Environment=`) or launchd `EnvironmentVariables`; it is read when a sample is
 collected, so path changes do not require a node restart:
 
 ```json

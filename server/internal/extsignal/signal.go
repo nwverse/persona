@@ -152,8 +152,8 @@ func readJSON(path string, dst any) (time.Time, bool) {
 }
 
 func readDocument(path string) ([]byte, time.Time, bool) {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
+	// Avoid blocking on an obvious FIFO before open; the opened handle's metadata below is authoritative.
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
 		return nil, time.Time{}, false
 	}
 	f, err := os.Open(path)
@@ -161,6 +161,14 @@ func readDocument(path string) ([]byte, time.Time, bool) {
 		return nil, time.Time{}, false
 	}
 	defer f.Close()
+	return readOpenDocument(f)
+}
+
+func readOpenDocument(f *os.File) ([]byte, time.Time, bool) {
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, time.Time{}, false
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxDocument+1))
 	if err != nil || len(data) == 0 || len(data) > maxDocument {
 		return nil, time.Time{}, false
@@ -247,7 +255,12 @@ func (j heavyJob) remaining(now time.Time, defaultRamp time.Duration) int64 {
 	if age >= ramp {
 		return 0
 	}
-	left := int64(math.Ceil(float64(peak) * (1 - age.Seconds()/ramp.Seconds())))
+	var left int64
+	if age == 0 {
+		left = peak // avoid converting math.MaxInt64 through float64
+	} else {
+		left = int64(math.Ceil(float64(peak) * (1 - age.Seconds()/ramp.Seconds())))
+	}
 	if left <= 0 {
 		return 0
 	}

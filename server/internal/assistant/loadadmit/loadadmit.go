@@ -1,7 +1,7 @@
 // Package loadadmit computes how many new execution-agent slots a computer and a fleet can absorb.
 // The rule layer takes machine facts, the resolved admission floor and recent-start reservations;
-// except for the optional ReadExternalSignals file reads, it performs no I/O, reads no clock or keeps
-// per-machine state (apart from the process-wide reservation ledger used by the assistant root package).
+// it performs no I/O, reads no clock and keeps no per-machine state (apart from the process-wide
+// reservation ledger used by the assistant root package).
 //
 // The dynamic line is deliberately separate from the existing hard admission lines. The hard
 // lines still decide whether a machine is eligible at all; this package only answers how many

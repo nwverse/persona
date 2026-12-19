@@ -2,6 +2,7 @@ package extsignal
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -47,6 +48,7 @@ func TestHeavyRampAndRealizedReserve(t *testing.T) {
 		{"far future start fails open", map[string]any{"started_unix": signalNow.Add(24 * time.Hour).Unix(), "peak_bytes": 8 << 30}, 0},
 		{"millisecond timestamp fails open", map[string]any{"started_unix": signalNow.UnixMilli(), "peak_bytes": 8 << 30}, 0},
 		{"small clock skew still reserves", map[string]any{"started_unix": signalNow.Add(30 * time.Second).Unix(), "peak_bytes": 8 << 30}, 8 << 30},
+		{"max int64 peak at start does not overflow float conversion", map[string]any{"started_unix": started(0), "peak_bytes": math.MaxInt64}, math.MaxInt64},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -137,6 +139,26 @@ func TestEnvironmentConfigOptInAndValidation(t *testing.T) {
 	}
 	if got := SampleFromEnvironment(signalNow); got != nil {
 		t.Fatalf("unsupported config version produced %+v", got)
+	}
+}
+
+func TestReadOpenDocumentUsesHandleStat(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "doc.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	want, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, modTime, ok := readOpenDocument(f)
+	if !ok || string(data) != `{}` || !modTime.Equal(want.ModTime()) {
+		t.Fatalf("readOpenDocument = %q/%v/%v, want handle mtime %v", data, modTime, ok, want.ModTime())
 	}
 }
 

@@ -16,7 +16,11 @@ func TestAttachExternalAddsNodeLocalSummary(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	host := filepath.Join(dir, "host.json")
-	if err := os.WriteFile(host, []byte(`{"sample_unix":1766145600,"available_bytes":2147483648}`), 0o600); err != nil {
+	hostData, err := json.Marshal(map[string]any{"sample_unix": now.Unix(), "available_bytes": 2 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(host, hostData, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	configData, err := json.Marshal(map[string]any{"version": 1, "host_memory_path": host})
