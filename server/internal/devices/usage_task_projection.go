@@ -39,10 +39,6 @@ func (d *Devices) buildTaskProjection(ctx context.Context, q usageTaskQuery, fro
 	if err != nil {
 		return nil, err
 	}
-	factsBundle, err := d.loadTaskFacts(ctx, st, from, to)
-	if err != nil {
-		return nil, err
-	}
 
 	aggs := map[string]*taskUsageAgg{}
 	for _, res := range results {
@@ -80,6 +76,15 @@ func (d *Devices) buildTaskProjection(ctx context.Context, q usageTaskQuery, fro
 		}
 		m.requests += r.Tokens.Requests
 		m.tokens.Add(r.Tokens)
+	}
+
+	candidateIDs := make([]string, 0, len(aggs))
+	for id := range aggs {
+		candidateIDs = append(candidateIDs, id)
+	}
+	factsBundle, err := d.loadTaskFacts(ctx, st, from, to, candidateIDs)
+	if err != nil {
+		return nil, err
 	}
 
 	// Attempt ordinals present from bindings count distinct attempts per todo.
@@ -126,10 +131,6 @@ func (d *Devices) buildTaskProjection(ctx context.Context, q usageTaskQuery, fro
 		walkFamily(id)
 	}
 
-	candidateIDs := make([]string, 0, len(aggs))
-	for id := range aggs {
-		candidateIDs = append(candidateIDs, id)
-	}
 	firstDispatches := d.loadFirstDispatches(ctx, st, candidateIDs)
 
 	proj := &taskProjection{

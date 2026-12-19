@@ -20,17 +20,16 @@ var taskEventKinds = []string{
 	"task_reviewed", "rework_escalated", "todo_reopened",
 }
 
-// loadAttributionInputs reads the usage universe and the todo↔session binding
-// intervals from the existing stores. It returns the deduplicated records,
-// the binding intervals, the raw attribution results, the reconciliation and
-// the cross-source deduplication stats.
-func (d *Devices) loadAttribution(ctx context.Context, q usageTaskQuery, from, to time.Time) (
-	[]usageattrib.Record, []usageattrib.Binding, []usageattrib.Result, usageattrib.Reconciliation, usageattrib.DedupStats, error) {
+// loadDeduplicatedRecords reads the usage universe (buckets + conserved session
+// shards) and deduplicates it without loading todo bindings or running
+// attribution. Shared by loadAttribution and buildCoverageGaps.
+func (d *Devices) loadDeduplicatedRecords(ctx context.Context, q usageTaskQuery, from, to time.Time) (
+	[]usageattrib.Record, usageattrib.DedupStats, error) {
 
 	st := d.opts.Store.(usageTaskStore)
 	rows, err := st.UsageBucketsRange(ctx, from, to, q.Machines, q.Models, q.Agents, nil)
 	if err != nil {
-		return nil, nil, nil, usageattrib.Reconciliation{}, usageattrib.DedupStats{}, err
+		return nil, usageattrib.DedupStats{}, err
 	}
 	shards, err := st.UsageSessionShardsRange(ctx, from, to, q.Machines)
 	if err != nil {
@@ -38,20 +37,34 @@ func (d *Devices) loadAttribution(ctx context.Context, q usageTaskQuery, from, t
 		// from aggregated buckets; session attribution is simply unavailable.
 		shards = nil
 	}
-	dirMap, err := d.dirMap(ctx)
-	if err != nil {
-		return nil, nil, nil, usageattrib.Reconciliation{}, usageattrib.DedupStats{}, err
+	var dirMap usageDirMap
+	if q.ProjectKey != "" {
+		dirMap, err = d.dirMap(ctx)
+		if err != nil {
+			return nil, usageattrib.DedupStats{}, err
+		}
 	}
-	// Index shards by parent bucket identity.
+	// Index shards by parent bucket identity using numeric timestamp fields so
+	// we avoid per-row RFC3339Nano string formatting allocations.
 	type parentKey struct {
-		machine, ts, model, launcher, agent, dir string
+		machine  string
+		tsSec    int64
+		tsNsec   int32
+		model    string
+		launcher string
+		agent    string
+		dir      string
 	}
-	shardByParent := map[parentKey][]db.UsageSessionShardRow{}
+	shardByParent := make(map[parentKey][]db.UsageSessionShardRow, len(rows))
 	for _, sh := range shards {
-		k := parentKey{sh.MachineID, sh.Ts.UTC().Format(time.RFC3339Nano), sh.Model, sh.Launcher, sh.Agent, sh.Dir}
+		k := parentKey{sh.MachineID, sh.Ts.Unix(), int32(sh.Ts.Nanosecond()), sh.Model, sh.Launcher, sh.Agent, sh.Dir}
 		shardByParent[k] = append(shardByParent[k], sh)
 	}
-	records := make([]usageattrib.Record, 0, len(rows))
+	capHint := len(rows)
+	if len(shards) > capHint {
+		capHint = len(shards)
+	}
+	records := make([]usageattrib.Record, 0, capHint)
 	for _, r := range rows {
 		if q.ProjectKey != "" {
 			key, _, _ := dirMap.projectOf(r.MachineID, r.Dir)
@@ -59,7 +72,7 @@ func (d *Devices) loadAttribution(ctx context.Context, q usageTaskQuery, from, t
 				continue
 			}
 		}
-		k := parentKey{r.MachineID, r.Ts.UTC().Format(time.RFC3339Nano), r.Model, r.Launcher, r.Agent, r.Dir}
+		k := parentKey{r.MachineID, r.Ts.Unix(), int32(r.Ts.Nanosecond()), r.Model, r.Launcher, r.Agent, r.Dir}
 		parentShards := shardByParent[k]
 		if recs, ok := shardRecordsForBucket(r, parentShards); ok {
 			records = append(records, recs...)
@@ -70,7 +83,21 @@ func (d *Devices) loadAttribution(ctx context.Context, q usageTaskQuery, from, t
 		records = append(records, bucketToRecord(r))
 	}
 	records, dedup := usageattrib.Deduplicate(records)
+	return records, dedup, nil
+}
 
+// loadAttribution reads the usage universe and the todo↔session binding
+// intervals from the existing stores. It returns the deduplicated records,
+// the binding intervals, the raw attribution results, the reconciliation and
+// the cross-source deduplication stats.
+func (d *Devices) loadAttribution(ctx context.Context, q usageTaskQuery, from, to time.Time) (
+	[]usageattrib.Record, []usageattrib.Binding, []usageattrib.Result, usageattrib.Reconciliation, usageattrib.DedupStats, error) {
+
+	records, dedup, err := d.loadDeduplicatedRecords(ctx, q, from, to)
+	if err != nil {
+		return nil, nil, nil, usageattrib.Reconciliation{}, dedup, err
+	}
+	st := d.opts.Store.(usageTaskStore)
 	agents, err := st.ListAllTodoAgents(ctx)
 	if err != nil {
 		return nil, nil, nil, usageattrib.Reconciliation{}, dedup, err

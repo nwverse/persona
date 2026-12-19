@@ -46,9 +46,9 @@ func (c *countingTaskStore) ListTodos(ctx context.Context) ([]db.TodoRow, error)
 	c.count("ListTodos")
 	return c.fakeTaskStore.ListTodos(ctx)
 }
-func (c *countingTaskStore) ListTodoSupervision(ctx context.Context) ([]db.TodoSupervisionRow, error) {
-	c.count("ListTodoSupervision")
-	return c.fakeTaskStore.ListTodoSupervision(ctx)
+func (c *countingTaskStore) TodoSupervisionReviewsByIDs(ctx context.Context, ids []string) ([]db.TodoSupervisionRow, error) {
+	c.count("TodoSupervisionReviewsByIDs")
+	return c.fakeTaskStore.TodoSupervisionReviewsByIDs(ctx, ids)
 }
 func (c *countingTaskStore) WorkEventsBetween(ctx context.Context, f, t time.Time, k []string) ([]db.WorkEvent, error) {
 	c.count("WorkEventsBetween")

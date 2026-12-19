@@ -35,7 +35,7 @@ type usageTaskStore interface {
 	UsageSessionShardsRange(ctx context.Context, from, to time.Time, machines []string) ([]db.UsageSessionShardRow, error)
 	ListAllTodoAgents(ctx context.Context) ([]db.TodoAgentRow, error)
 	ListTodos(ctx context.Context) ([]db.TodoRow, error)
-	ListTodoSupervision(ctx context.Context) ([]db.TodoSupervisionRow, error)
+	TodoSupervisionReviewsByIDs(ctx context.Context, todoIDs []string) ([]db.TodoSupervisionRow, error)
 	WorkEventsBetween(ctx context.Context, since, until time.Time, kinds []string) ([]db.WorkEvent, error)
 	// FirstActiveDispatches returns the true earliest active dispatch for the
 	// candidate todos, independent of the query window.
@@ -107,7 +107,7 @@ func (d *Devices) handleTaskOutcomes(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	answer, err := d.buildTaskOutcomes(ctx, q, from, to, loc)
+	answer, err := d.cachedTaskOutcomes(ctx, q, from, to, loc)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -137,7 +137,7 @@ func (d *Devices) handleTaskOutcomeDetail(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	answer, err := d.buildTaskDetail(ctx, todoID, q, from, to)
+	answer, err := d.cachedTaskDetail(ctx, todoID, q, from, to, loc)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -162,7 +162,7 @@ func (d *Devices) handleCoverageGaps(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	answer, err := d.buildCoverageGaps(ctx, q, from, to, loc)
+	answer, err := d.cachedCoverageGaps(ctx, q, from, to, loc)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return

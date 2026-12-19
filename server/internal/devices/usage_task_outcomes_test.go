@@ -61,8 +61,21 @@ func (f *fakeTaskStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, e
 	return f.agents, nil
 }
 func (f *fakeTaskStore) ListTodos(context.Context) ([]db.TodoRow, error) { return f.todos, nil }
-func (f *fakeTaskStore) ListTodoSupervision(context.Context) ([]db.TodoSupervisionRow, error) {
-	return f.sup, nil
+func (f *fakeTaskStore) TodoSupervisionReviewsByIDs(_ context.Context, ids []string) ([]db.TodoSupervisionRow, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	var out []db.TodoSupervisionRow
+	for _, s := range f.sup {
+		if want[s.TodoID] {
+			out = append(out, s)
+		}
+	}
+	return out, nil
 }
 func (f *fakeTaskStore) WorkEventsBetween(context.Context, time.Time, time.Time, []string) ([]db.WorkEvent, error) {
 	return f.events, nil

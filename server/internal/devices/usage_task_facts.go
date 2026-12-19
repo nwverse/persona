@@ -33,13 +33,18 @@ type handoffResolution struct {
 // taskFactsBundle holds the durable task evidence the outcome rates are built
 // from, loaded once per request.
 type taskFactsBundle struct {
-	todos       map[string]db.TodoRow
-	supervision map[string]db.TodoSupervisionRow
-	events      []db.WorkEvent
+	todos        map[string]db.TodoRow
+	supervision  map[string]db.TodoSupervisionRow
+	events       []db.WorkEvent
+	eventsByTodo map[string][]db.WorkEvent
 }
 
-func (d *Devices) loadTaskFacts(ctx context.Context, st usageTaskStore, from, to time.Time) (taskFactsBundle, error) {
-	b := taskFactsBundle{todos: map[string]db.TodoRow{}, supervision: map[string]db.TodoSupervisionRow{}}
+func (d *Devices) loadTaskFacts(ctx context.Context, st usageTaskStore, from, to time.Time, candidateIDs []string) (taskFactsBundle, error) {
+	b := taskFactsBundle{
+		todos:        map[string]db.TodoRow{},
+		supervision:  map[string]db.TodoSupervisionRow{},
+		eventsByTodo: map[string][]db.WorkEvent{},
+	}
 	todos, err := st.ListTodos(ctx)
 	if err != nil {
 		return b, err
@@ -47,12 +52,14 @@ func (d *Devices) loadTaskFacts(ctx context.Context, st usageTaskStore, from, to
 	for _, t := range todos {
 		b.todos[t.ID] = t
 	}
-	sup, err := st.ListTodoSupervision(ctx)
-	if err != nil {
-		return b, err
-	}
-	for _, s := range sup {
-		b.supervision[s.TodoID] = s
+	if len(candidateIDs) > 0 {
+		sup, err := st.TodoSupervisionReviewsByIDs(ctx, candidateIDs)
+		if err != nil {
+			return b, err
+		}
+		for _, s := range sup {
+			b.supervision[s.TodoID] = s
+		}
 	}
 	// Events are read only over the request window (kind+at index backed).
 	// Pre-window trigger reworks are anchored from the full supervision
@@ -62,7 +69,27 @@ func (d *Devices) loadTaskFacts(ctx context.Context, st usageTaskStore, from, to
 		return b, err
 	}
 	b.events = events
+	for _, e := range events {
+		if tid := eventTodo(e); tid != "" {
+			b.eventsByTodo[tid] = append(b.eventsByTodo[tid], e)
+		}
+	}
 	return b, nil
+}
+
+// eventsForTodo returns the in-window work events tied to todoID using the
+// pre-indexed map when present, avoiding O(tasks * events) linear scans.
+func (b taskFactsBundle) eventsForTodo(todoID string) []db.WorkEvent {
+	if b.eventsByTodo != nil {
+		return b.eventsByTodo[todoID]
+	}
+	var out []db.WorkEvent
+	for _, e := range b.events {
+		if eventTodo(e) == todoID {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // loadFirstDispatches issues exactly one batched indexed aggregate query for
@@ -224,9 +251,10 @@ func (b taskFactsBundle) handoffFactsFor(todoID string, from, to time.Time) hand
 	inWindow := func(t time.Time) bool {
 		return !t.Before(from) && t.Before(to)
 	}
+	todoEvents := b.eventsForTodo(todoID)
 	var hfs []db.WorkEvent
-	for _, e := range b.events {
-		if e.Kind == "rework_escalated" && eventTodo(e) == todoID && !e.At.IsZero() && inWindow(e.At) {
+	for _, e := range todoEvents {
+		if e.Kind == "rework_escalated" && !e.At.IsZero() && inWindow(e.At) {
 			hfs = append(hfs, e)
 		}
 	}
@@ -269,8 +297,8 @@ func (b taskFactsBundle) handoffFactsFor(todoID string, from, to time.Time) hand
 	}
 
 	var reopens []time.Time
-	for _, e := range b.events {
-		if e.Kind == "todo_reopened" && eventTodo(e) == todoID && !e.At.IsZero() && inWindow(e.At) {
+	for _, e := range todoEvents {
+		if e.Kind == "todo_reopened" && !e.At.IsZero() && inWindow(e.At) {
 			reopens = append(reopens, e.At)
 		}
 	}
@@ -457,8 +485,8 @@ func detailInt(d map[string]any, key string) int {
 // action=retry emits no event), so callers must not add it to the retry rate.
 func (b taskFactsBundle) reopenCount(todoID string) int {
 	n := 0
-	for _, e := range b.events {
-		if e.Kind == "todo_reopened" && eventTodo(e) == todoID {
+	for _, e := range b.eventsForTodo(todoID) {
+		if e.Kind == "todo_reopened" {
 			n++
 		}
 	}

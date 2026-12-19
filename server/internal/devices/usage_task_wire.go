@@ -5,6 +5,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/usageattrib"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -144,10 +145,27 @@ func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTas
 		out.CutoffAt = usageattrib.RFC3339(cutoff)
 	}
 	agg := proj.aggs[todoID]
+	factsBundle := proj.factsBundle
 	if agg == nil {
 		// A known todo with no attributed usage still renders its facts (empty
-		// tokens) so the detail route stays a stable drill-down.
+		// tokens) so the detail route stays a stable drill-down. Load its
+		// supervision review row on demand since the list projection only
+		// fetched supervision rows for attributed candidates.
 		agg = &taskUsageAgg{models: map[modelKey]*modelAgg{}}
+		if st, ok := d.opts.Store.(usageTaskStore); ok && todoID != "" {
+			if _, loaded := factsBundle.supervision[todoID]; !loaded {
+				if rows, err := st.TodoSupervisionReviewsByIDs(ctx, []string{todoID}); err == nil && len(rows) > 0 {
+					supCopy := make(map[string]db.TodoSupervisionRow, len(factsBundle.supervision)+len(rows))
+					for k, v := range factsBundle.supervision {
+						supCopy[k] = v
+					}
+					for _, row := range rows {
+						supCopy[row.TodoID] = row
+					}
+					factsBundle.supervision = supCopy
+				}
+			}
+		}
 	}
 	for _, res := range proj.results {
 		if res.Reason != usageattrib.ReasonAttributed || string(res.TodoID) != todoID {
@@ -156,9 +174,9 @@ func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTas
 		out.Requests = append(out.Requests, bucketToRequest(res))
 	}
 	fd, hasFD := proj.firstDispatches[todoID]
-	f := buildTaskFacts(todoID, *agg, proj.factsBundle, from, to, fd, hasFD)
+	f := buildTaskFacts(todoID, *agg, factsBundle, from, to, fd, hasFD)
 	f.FamilyTokens = proj.family[todoID]
-	out.Task = d.taskWireFromFacts(f, agg, proj.factsBundle)
+	out.Task = d.taskWireFromFacts(f, agg, factsBundle)
 	for _, tw := range proj.taskWires {
 		if string(tw.TodoID) == todoID {
 			out.Task.ChildTodoIDs = tw.ChildTodoIDs
@@ -166,7 +184,7 @@ func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTas
 		}
 	}
 	out.Attempts = attemptsFromBindings(todoID, proj.bindings, proj.results)
-	out.Events = eventsForTask(todoID, proj.factsBundle)
+	out.Events = eventsForTask(todoID, factsBundle)
 	return out, nil
 }
 
@@ -281,10 +299,7 @@ var eventDetailAllowlist = map[string]bool{
 
 func eventsForTask(todoID string, b taskFactsBundle) []devicewire.UsageTaskEvent {
 	out := []devicewire.UsageTaskEvent{}
-	for _, e := range b.events {
-		if eventTodo(e) != todoID {
-			continue
-		}
+	for _, e := range b.eventsForTodo(todoID) {
 		kind, ok := wireEventKind(e.Kind, e.Detail)
 		if !ok {
 			continue
@@ -342,7 +357,7 @@ func (d *Devices) buildCoverageGaps(ctx context.Context, q usageTaskQuery, from,
 	if _, ok := d.opts.Store.(usageTaskStore); !ok {
 		return out, nil
 	}
-	records, _, _, _, _, err := d.loadAttribution(ctx, q, from, to)
+	records, _, err := d.loadDeduplicatedRecords(ctx, q, from, to)
 	if err != nil {
 		return out, err
 	}
