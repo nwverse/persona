@@ -545,7 +545,9 @@ go server/internal/assistant/sessionreview core
 go server/internal/assistant/sessionspatch core
 go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
+go server/internal/assistant/settings/doneclose core
 go server/internal/assistant/settings/integration core
+go server/internal/assistant/settings/modelprose core
 go server/internal/assistant/settingsmeta core
 go server/internal/assistant/setuproutes core
 go server/internal/assistant/sharedelegation core
@@ -588,6 +590,7 @@ go server/internal/assistant/task/events/eventsadapt core
 go server/internal/assistant/task/gates core
 go server/internal/assistant/task/links core
 go server/internal/assistant/task/links/linksadapt core
+go server/internal/assistant/task/permconfirm core
 go server/internal/assistant/task/planproposal core
 go server/internal/assistant/task/planproposal/integration core
 go server/internal/assistant/task/projection core
@@ -723,6 +726,7 @@ go server/internal/conversationlog/logwire core
 go server/internal/cronrule core
 go server/internal/db core
 go server/internal/db/dbtest core
+go server/internal/db/lockhealth core
 go server/internal/deeplink core
 go server/internal/depguard core
 go server/internal/devicecontrol core
@@ -788,6 +792,8 @@ go server/internal/hub/artifactrules core
 go server/internal/hub/clientop core
 go server/internal/hub/clientop/clientoptest core
 go server/internal/hub/extterminal core
+go server/internal/hub/extterminal/extsocket core
+go server/internal/hub/extterminal/extsocket/extsockettest core
 go server/internal/hub/federation core
 go server/internal/hub/httpauth core
 go server/internal/hub/hubttft core

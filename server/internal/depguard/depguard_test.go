@@ -162,3 +162,28 @@ func TestAgentDescIsShared(t *testing.T) {
 		t.Error("the hub must be allowed to link the Shared internal/agentdesc leaf")
 	}
 }
+
+// TestDualHostCollectorsAreRegistered pins the Wave 10 (#33387) dual-host
+// classification: usagemeter/local is a collector linked by both the manager
+// (embedded local node) and the standalone node, deliberately left at its
+// top-level path by W10-2; its parent usagemeter stays a Shared pure classifier
+// and the hub must not link the /local collector.
+func TestDualHostCollectorsAreRegistered(t *testing.T) {
+	if !slices.Contains(DualHostCollectors, "internal/usagemeter/local") {
+		t.Fatal("internal/usagemeter/local must be registered as a dual-host collector")
+	}
+	for _, pkg := range []string{"internal/usagemeter/local", "internal/usagemeter/local/sources"} {
+		if !IsDualHostCollector(pkg) {
+			t.Errorf("IsDualHostCollector(%q) = false, want true", pkg)
+		}
+	}
+	if IsDualHostCollector("internal/usagemeter") {
+		t.Error("the Shared pure classifier internal/usagemeter root is not itself the /local collector")
+	}
+	if !slices.Contains(Shared, "internal/usagemeter") {
+		t.Error("internal/usagemeter pure classifier must stay Shared")
+	}
+	if HubAllowed("internal/usagemeter/local") {
+		t.Error("the hub must not link the dual-host internal/usagemeter/local collector")
+	}
+}
