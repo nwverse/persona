@@ -278,15 +278,15 @@ type WebTelemetry struct {
 // its length in milliseconds, how it ended ("ok", "failed", "timeout", "hidden" or "cancelled"), and its attributes,
 // each a string or a number.
 type WebSpan struct {
-	TraceID  WebTraceID                 `json:"trace_id"`
-	SpanID   WebSpanID                  `json:"span_id"`
-	ParentID WebSpanID                  `json:"parent_id,omitempty"`
-	Kind     string                     `json:"kind"`
-	Name     string                     `json:"name"`
-	Start    float64                    `json:"start"`
-	Duration float64                    `json:"duration"`
-	Status   string                     `json:"status,omitempty"`
-	Attrs    map[string]json.RawMessage `json:"attrs,omitempty"`
+	TraceID  WebTraceID    `json:"trace_id"`
+	SpanID   WebSpanID     `json:"span_id"`
+	ParentID WebSpanID     `json:"parent_id,omitempty"`
+	Kind     WebSpanKind   `json:"kind"`
+	Name     string        `json:"name"`
+	Start    float64       `json:"start"`
+	Duration float64       `json:"duration"`
+	Status   WebSpanStatus `json:"status,omitempty"`
+	Attrs    WebSpanAttrs  `json:"attrs,omitempty"`
 }
 
 // WebMeasure is one of them: "ttfb", "dom_ready", "load", "lcp", "inp" or "long_frame" in milliseconds, or "cls",
@@ -295,6 +295,49 @@ type WebMeasure struct {
 	Name  string `json:"name"`
 	Value int64  `json:"value"`
 }
+
+// WebSpanKind is what a web span measured: a page view, an operation, a request or a long animation frame.
+type WebSpanKind string
+
+const (
+	WebSpanPage      WebSpanKind = "page"
+	WebSpanOp        WebSpanKind = "op"
+	WebSpanHTTP      WebSpanKind = "http"
+	WebSpanLongFrame WebSpanKind = "long_frame"
+)
+
+// Valid says whether k is one of the four.
+func (k WebSpanKind) Valid() bool {
+	switch k {
+	case WebSpanPage, WebSpanOp, WebSpanHTTP, WebSpanLongFrame:
+		return true
+	}
+	return false
+}
+
+// WebSpanStatus is how a web span ended; "" when the page did not say.
+type WebSpanStatus string
+
+const (
+	WebSpanOK        WebSpanStatus = "ok"
+	WebSpanFailed    WebSpanStatus = "failed"
+	WebSpanTimeout   WebSpanStatus = "timeout"
+	WebSpanHidden    WebSpanStatus = "hidden"
+	WebSpanCancelled WebSpanStatus = "cancelled"
+)
+
+// Valid says whether s is one of the five.
+func (s WebSpanStatus) Valid() bool {
+	switch s {
+	case WebSpanOK, WebSpanFailed, WebSpanTimeout, WebSpanHidden, WebSpanCancelled:
+		return true
+	}
+	return false
+}
+
+// WebSpanAttrs are a web span's attributes by name, each a JSON string or number: which of them leave, and with what
+// values, is internal/telemetry's allowlist (testdata/allowlist.txt).
+type WebSpanAttrs map[string]json.RawMessage
 
 // WebTraceID is a W3C trace id as the web app writes one: 32 lowercase hex characters, not all zeros.
 type WebTraceID string

@@ -122,7 +122,7 @@ func WebSpans(spans []extwire.WebSpan, source WebSource) int {
 func (w webSpan) span(res *resource.Resource, source WebSource, now time.Time) (sdktrace.ReadOnlySpan, bool) {
 	tid, terr := trace.TraceIDFromHex(string(w.TraceID))
 	sid, serr := trace.SpanIDFromHex(string(w.SpanID))
-	if terr != nil || serr != nil || !w.named() || w.Status != "" && !slices.Contains(keyWebStatus.values, w.Status) {
+	if terr != nil || serr != nil || !w.named() || w.Status != "" && !w.Status.Valid() {
 		return nil, false
 	}
 	var parent trace.SpanContext
@@ -185,14 +185,14 @@ func (w webSpan) named() bool {
 
 // attributes are w's kind and status, the attributes its kind carries whose values fit, and a long frame's source.
 func (w webSpan) attributes(source WebSource) []attribute.KeyValue {
-	out := []attribute.KeyValue{attribute.String(keyWebKind.name, w.Kind)}
+	out := []attribute.KeyValue{attribute.String(keyWebKind.name, string(w.Kind))}
 	if w.Status != "" {
-		out = append(out, attribute.String(keyWebStatus.name, w.Status))
+		out = append(out, attribute.String(keyWebStatus.name, string(w.Status)))
 	}
 	vals := w.values()
 	for _, name := range slices.Sorted(maps.Keys(vals)) {
 		a, ok := webAttrs[name]
-		if !ok || !slices.Contains(a.on, w.Kind) {
+		if !ok || !slices.Contains(a.on, string(w.Kind)) {
 			continue
 		}
 		switch v := vals[name].(type) {
