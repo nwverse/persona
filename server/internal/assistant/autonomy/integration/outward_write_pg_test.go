@@ -631,6 +631,64 @@ func TestDetachedExternalDataResultTaintsTheTurnItStarts(t *testing.T) {
 	}
 }
 
+// An outward write's card holds the calling turn only for its operation's own initial wait (an extension's outward
+// write asks for 2s), not for the assistant's default wait: once that ends, the call comes back detached while the
+// card stays with the owner, and the owner's later approval still runs the write and reports its outcome to the
+// conversation.
+func TestOutwardWriteCardHoldsTheTurnOnlyForItsInitialWait(t *testing.T) {
+	// What an extension's outward write asks for (extmgr's mcpOutwardInitialWait); the test's deadline is well short
+	// of the default wait (75s).
+	const initialWait = 2 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	sent := make(chan string, 16)
+	svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, nil, func(h *autonomyTestHub) assistant.Hub {
+		return &relayHub{autonomyTestHub: h, sent: sent}
+	})
+	svc.SetExtensions(&outwardExt{})
+	applied := make(chan struct{}, 1)
+	now := time.Now().UTC()
+	start := time.Now()
+	out, err := svc.AskPreparedCard(ctx, proto.Interaction{
+		ID: "ix_outward_wait", MachineID: "server", SessionID: "main-sess", Kind: proto.IxPermission,
+		ToolName: "exampleim_send", OutwardWrite: true, DecisionClass: proto.DecisionOutward, EditableText: "Hello team",
+		Summary: "Example IM: post to the channel", ToolInput: json.RawMessage(`{"to":"channel","text":"Hello team"}`),
+		CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute),
+	}, approval.Operation{OwnerOnly: true, InitialWait: initialWait, Apply: func(context.Context, proto.Resolution) (string, error) {
+		applied <- struct{}{}
+		return "Posted to the channel.", nil
+	}})
+	held := time.Since(start)
+	if err != nil || !out.Clarifying || out.Text != approval.WaitingText {
+		t.Fatalf("outward write after %v = %+v err=%v, want it detached as waiting on the owner", held, out, err)
+	}
+	if held < initialWait {
+		t.Fatalf("the outward write came back after %v, before its %v initial wait", held, initialWait)
+	}
+	var card proto.Interaction
+	select {
+	case card = <-hub.cards:
+	case <-ctx.Done():
+		t.Fatal("no card for the owner")
+	}
+	if card.ID != "ix_outward_wait" {
+		t.Fatalf("card %q, want ix_outward_wait", card.ID)
+	}
+	approveCard(t, ctx, svc, card.ID, "")
+	select {
+	case <-applied:
+	case <-ctx.Done():
+		t.Fatal("the owner's approval of the detached card did not run the write")
+	}
+	for delivered := ""; !strings.Contains(delivered, "Posted to the channel."); {
+		select {
+		case delivered = <-sent:
+		case <-ctx.Done():
+			t.Fatal("the approved write's outcome was not reported to the conversation")
+		}
+	}
+}
+
 func mcpResultText(res proto.ToolResult) string {
 	var b strings.Builder
 	for _, c := range res.Content {
