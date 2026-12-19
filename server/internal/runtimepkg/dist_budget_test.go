@@ -787,7 +787,8 @@ func TestDistBudget(t *testing.T) {
 	// (537,702 B -> 537,773 B, exact measured size by CI on the PR merge ref).
 	// Mapping an older agy settings.json model label to the catalog ID it spells, and sending a settings model to ACP only
 	// once the catalog resolves it (#35881, `integrations/antigravity/{src,lib}/models.{ts,js}` and `lib/runtime.js`),
-	// adds 220 B packed (537,773 B -> 537,993 B, exact measured size).
+	// adds 223 B packed (main measured 537,770 B at 9e44deb0fe, under its 537,773 B ceiling; 537,993 B with this
+	// change, exact measured size).
 	const budget = 537_993
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
