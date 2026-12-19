@@ -3,7 +3,6 @@
 package assistant
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"testing"
