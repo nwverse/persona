@@ -61,8 +61,10 @@ Where the settings apply:
   in its computer's data directory (`~/.persona`), as a node does.
 - **A node** (`node --attach`, `node --stdio`; never the short-lived node commands): its own environment, then a
   `hub.json` on its machine. A node on another computer gets nothing from the hub: set the variables in its service's
-  environment there if it should send too. A node never waits on a Collector: export runs in the background, what an
-  unreachable Collector cannot take is dropped, and a stopping node waits at most three seconds.
+  environment there if it should send its own logs and metrics too. Its part of a message's trace needs no Collector
+  there: while the manager sends traces, it takes each node's `message.node` spans and exports them
+  ([server.md](../server/server.md), "Node spans"). A node never waits on a Collector: export runs in the background,
+  what an unreachable Collector cannot take is dropped, and a stopping node waits at most three seconds.
 - **The web app**: never talks to a Collector. While the manager sends metrics, the hello's `features` has `telemetry`
   and the web app posts its own timings to the manager (`POST /api/v1/telemetry/web`).
 
@@ -84,12 +86,21 @@ the way out.
   - feedback latency (`persona.message.feedback`, receipt to Processing) and execution latency
     (`persona.message.execution`, receipt to the Agent having the message);
   - extension calls by extension, method and outcome;
+  - a manager's pulls of its nodes' spans by outcome (`persona.relay.pulls`: `ok`, `empty`, `refused`, `error`);
   - the web app's page load, largest paint, slowest interaction, long frames and layout shift.
 - **Traces**: a message's path through the hub (`message.send` with `message.processing`, `message.admission`,
-  `message.prepare`, `message.deliver`), each with an `ok` / `failed` / `unfinished` outcome. Every message that goes
-  ahead (told Processing, or handed to a node) is traced, whether or not the app gave it a client message id; a
-  duplicate that only joins the first leaves no trace. How many are kept is up to `OTEL_TRACES_SAMPLER`.
+  `message.prepare`, `message.deliver`, and `message.execute` from dispatch to the Agent's first token), each with an
+  `ok` / `failed` / `unfinished` outcome. Every message that goes ahead (told Processing, or handed to a node) is
+  traced, whether or not the app gave it a client message id; a duplicate that only joins the first leaves no trace.
+  - A request from one of the user's own devices that carries a W3C `traceparent` continues that trace: the hub's
+    `<METHOD> <route template>` span is its child, and the message it brings hangs below
+    ([server.md](../server/server.md), "Trace context").
+  - The node's part (`message.node`) runs from the node receiving the message to the Agent having it, whichever way it
+    goes in (`persona.node.route`), with each phase as its milliseconds
+    ([protocol.md](../protocol/protocol.md), "Spans a node relays").
+  - How many are kept is up to `OTEL_TRACES_SAMPLER`.
 - **Logs**: every line each program logs, `ERROR` for an error line and `INFO` otherwise, its text scrubbed as below.
+  While metrics are sent, the hub's per-minute totals lines go out as the metrics above, not also as log records.
   A line is an error line as the error reports judge it: by its own level when it states one, otherwise by its words,
   where a count of zero is not a failure ([Error reports](../extensions/extensions.md#error-reports)).
 - A metric export with no point in it is not sent.
@@ -99,8 +110,10 @@ the way out.
 Message text, conversation content, prompts, tool input and output, file names and contents, paths, URLs, addresses,
 emails, phone numbers, tokens and keys, machine, host and user names, device and session ids.
 
-- Free text (a log line) goes through the error reports' scrubbing (quoted spans, secrets, emails, addresses, home
-  directories, machine names), then loses every URL, path, run of non-ASCII text and long number, and is cut to 256
+- Free text (a log line) goes through the error reports' scrubbing: quoted spans, secrets, one-time codes named before
+  them (`setup code …`), emails, addresses, hosts with or without a scheme, home directories and machine names. It
+  then loses every URL, path, run of non-ASCII text and long number, and every bracketed word that may name a computer
+  becomes `[<machine>]`; a request line's id, a process tag, a number and an error code stay. It is cut to 256
   characters. Persona's code quotes what a person wrote (`%q`), so it is one of the quoted spans taken out.
 - The machine names to hide are read again for each export, so a computer that has just connected is hidden from the
   next export on. A name hidden once stays hidden until the program stops, because records still queued may carry it.
