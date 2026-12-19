@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/telemetry"
+	"github.com/nwverse/persona/server/internal/telemetry/webindex"
 )
 
 // The web app's own timings and spans (docs/web/web.md "Telemetry"): while this manager sends metrics to an OTLP
@@ -69,8 +70,9 @@ func (h *Manager) postWebTelemetry(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, reply)
 }
 
-// webSources names the source file a position in one of the web app's script files falls in, for its long frames.
-var webSources telemetry.WebSource
+// webSources names the source file a position in one of the web app's script files falls in, for its long frames: the
+// index the release built into this program (webindex).
+var webSources telemetry.WebSource = webindex.Source
 
 // webSpanBudget is each device's spans in the current minute: at most webSpansPerMinute are taken.
 type webSpanBudget struct {
