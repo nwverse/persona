@@ -339,15 +339,17 @@ func TestLauncherQuotaAnswersStaleWhileReading(t *testing.T) {
 		t.Fatal("a stale answer waited for the gateway instead of being given at once")
 	}
 	close(release)
-	deadline := time.Now().Add(5 * time.Second)
+	tick, deadline := time.NewTicker(10*time.Millisecond), time.After(5*time.Second)
+	defer tick.Stop()
 	for {
 		if got, age, ok := s.models.quotas.Recall("gw-stale"); ok && age < quotaFresh && got.report.KeyName == "new" {
 			break
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-tick.C:
+		case <-deadline:
 			t.Fatal("the background read did not replace the stale answer")
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	if n := httpCalls.Load(); n != 1 {
 		t.Fatalf("gateway reads = %d, want 1", n)
