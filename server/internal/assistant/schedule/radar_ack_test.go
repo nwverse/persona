@@ -30,7 +30,7 @@ func TestRoutineToolAcknowledgesAlertWithAudit(t *testing.T) {
 	component.sched.Tasks = []Task{{ID: "routine_ack", Title: "Example", Enabled: true}}
 	component.sched.now = func() time.Time { return now }
 
-	alertID := RadarAlertFailure + ":" + strconv.FormatInt(occurred.Unix(), 10)
+	alertID := string(RadarAlertFailure) + ":" + strconv.FormatInt(occurred.Unix(), 10)
 	args := []byte(`{"id":"routine_ack","ack_alert":"` + alertID + `","ack_note":"resolved through the replacement run"}`)
 	if _, err := component.ToolScheduleRoutine(context.Background(), "machine_example", "conv_other", args); err == nil {
 		t.Fatal("a non-supervisor conversation acknowledged the alert")

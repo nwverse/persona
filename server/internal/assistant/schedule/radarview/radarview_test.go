@@ -9,7 +9,7 @@ import (
 
 func TestAlertIDRoundTripAndAckAudit(t *testing.T) {
 	at := time.Date(2030, 1, 2, 4, 0, 0, 123, time.UTC)
-	id := assistantwire.RadarAlertMissed + ":" + "1893556800"
+	id := string(assistantwire.RadarAlertMissed) + ":" + "1893556800"
 	kind, parsed, ok := ParseAlertID(id)
 	if !ok || kind != assistantwire.RadarAlertMissed || !parsed.Equal(time.Unix(1893556800, 0).UTC()) {
 		t.Fatalf("parse %q: kind=%q at=%s ok=%v", id, kind, parsed, ok)

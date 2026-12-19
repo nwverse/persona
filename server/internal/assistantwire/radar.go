@@ -18,12 +18,20 @@ type RadarTaskID string
 type RadarTodoID string
 type RadarMachineID string
 
+// RadarAlertKind is the closed set of schedule radar alert categories.
+type RadarAlertKind string
+
 const (
 	// RadarAlertFailure is a scheduled execution that started and failed.
-	RadarAlertFailure = "failure"
+	RadarAlertFailure RadarAlertKind = "failure"
 	// RadarAlertMissed is an expected occurrence that never started.
-	RadarAlertMissed = "missed"
+	RadarAlertMissed RadarAlertKind = "missed"
 )
+
+// Valid reports whether k is a known alert category.
+func (k RadarAlertKind) Valid() bool {
+	return k == RadarAlertFailure || k == RadarAlertMissed
+}
 
 // ScheduleRadarFailure is one unresolved scheduled execution failure or missed occurrence.
 type ScheduleRadarFailure struct {
@@ -31,7 +39,7 @@ type ScheduleRadarFailure struct {
 	TodoID       RadarTodoID
 	Title, Owner string
 	MachineID    RadarMachineID
-	Kind         string
+	Kind         RadarAlertKind
 	Reason       string
 	At           time.Time
 	Count        int

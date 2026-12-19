@@ -72,9 +72,10 @@ func Observations(failures []assistantwire.ScheduleRadarFailure, todo func(strin
 }
 
 // ParseAlertID decodes kind:unix-seconds, the opaque id rendered in a radar row.
-func ParseAlertID(raw string) (string, time.Time, bool) {
-	kind, seconds, ok := strings.Cut(strings.TrimSpace(raw), ":")
-	if !ok || kind != assistantwire.RadarAlertFailure && kind != assistantwire.RadarAlertMissed {
+func ParseAlertID(raw string) (assistantwire.RadarAlertKind, time.Time, bool) {
+	kindText, seconds, ok := strings.Cut(strings.TrimSpace(raw), ":")
+	kind := assistantwire.RadarAlertKind(kindText)
+	if !ok || !kind.Valid() {
 		return "", time.Time{}, false
 	}
 	n, err := strconv.ParseInt(seconds, 10, 64)
