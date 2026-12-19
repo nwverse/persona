@@ -332,6 +332,11 @@ function assertValidWireOp(op: UIPlacementOp) {
     }
     return;
   }
+  if (op.op === "undo_grouped_adoption") {
+    // Revision-bound whole-batch restore: it has no target or scopes to validate.
+    expect(op.revision.length).toBeGreaterThan(0);
+    return;
+  }
   expect(op.target.scope.length).toBeGreaterThan(0);
   expect(op.target.region_id.length).toBeGreaterThan(0);
   switch (op.op) {

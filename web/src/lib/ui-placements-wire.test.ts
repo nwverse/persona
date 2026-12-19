@@ -89,11 +89,15 @@ describe("optional UI placements", () => {
     expect(zero?.limit).toBe(0);
     expect(expected.receipt.layout.revision).toBe(expected.invalidation.revision);
     expect(expected.receipt.layout.owner).toEqual(expected.invalidation.owner);
-    const editedScopes = input.patch.operations.flatMap((operation) =>
-      operation.op === "adopt_recommendation"
-        ? operation.confirmed.map(({ target }) => target.scope)
-        : [operation.target.scope],
-    );
+    const editedScopes = input.patch.operations.flatMap((operation) => {
+      if (operation.op === "adopt_recommendation") {
+        return operation.confirmed.map(({ target }) => target.scope);
+      }
+      // undo_grouped_adoption carries no target/scopes: the server derives invalidation scopes
+      // from the protected-undo marker, so it contributes no client-known scope here.
+      if (operation.op === "undo_grouped_adoption") return [];
+      return [operation.target.scope];
+    });
     expect(new Set(expected.invalidation.scopes)).toEqual(new Set(editedScopes));
     expect(expected.rejection).toEqual({ code: "revision_conflict", reread: true });
   });
