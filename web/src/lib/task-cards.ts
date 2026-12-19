@@ -29,14 +29,29 @@ export function upsertTaskCards(previous: TaskCardMetadata[], incoming?: TaskCar
   return [...cards.values()].sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.id.localeCompare(b.id));
 }
 
-/** Whether a task belongs in this conversation's tray: its origin, or a task it currently supervises in any
- *  state (a handed-over task is the supervisor's responsibility while it runs, #28499). An expired ask_user
- *  question (todo_ask_*, #1617) has no origin by design (it is no task), but its open ask carries the conversation
- *  the card came from, so it stays in that conversation's Needs-you tray until answered or closed. */
-export function taskInConversation(todo: Todo, conversation: string, everyTodo = false): boolean {
+/** The membership fields the conversation trays share. Kept structural so the workspace side panel can reuse the
+ *  exact same rule without importing the full `Todo` shape. */
+export interface ConversationMembership {
+  id: string;
+  origin?: string;
+  supervision?: { supervisor?: string } | null;
+  ask?: { ask_conversation?: string } | null;
+}
+
+/** Whether a to-do belongs in a conversation's tray: its origin, or a task it currently supervises in any state
+ *  (a handed-over task is the supervisor's responsibility while it runs, #28499). An expired ask_user question
+ *  (todo_ask_*, #1617) has no origin by design (it is no task), but its open ask carries the conversation the card
+ *  came from, so it stays in that conversation's Needs-you tray until answered or closed. This is the single rule
+ *  shared by the Tasks panel and the right-hand workspace roster (`workspace.chatTasks`). */
+export function todoBelongsToConversation(todo: ConversationMembership, conversation: string, everyTodo = false): boolean {
   const supervised = todo.supervision?.supervisor === conversation;
   const askedHere = todo.id.startsWith("todo_ask_") && todo.ask?.ask_conversation === conversation;
   return everyTodo || todo.origin === conversation || supervised || askedHere;
+}
+
+/** Whether a task belongs in this conversation's tray (#28499, #1617). */
+export function taskInConversation(todo: Todo, conversation: string, everyTodo = false): boolean {
+  return todoBelongsToConversation(todo, conversation, everyTodo);
 }
 
 /** Legacy hubs keep their audit events. Fold those events into the same plan-slot identities. `everyTodo`: the main

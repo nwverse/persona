@@ -15,6 +15,7 @@
 import { useSyncExternalStore } from "react";
 import { executionMachineId } from "./mesh";
 import { taskChatAgents, taskRoute } from "./handoff";
+import { todoBelongsToConversation, type ConversationMembership } from "./task-cards";
 import { canGoBack, closePanel, getPanel, openPanel, popPanel, subscribePanel, type Panel } from "./panel";
 import { routeAt, type Route } from "./router";
 import { getSession } from "./store";
@@ -66,12 +67,13 @@ export interface WorkspaceSubject {
 }
 
 /** A Persona chat's to-dos: the ones it opened or supervises, of its manager (`fallbackManager` stands for a to-do that
- *  names none). The same rule as the chat's Tasks panel (views/chat/ConversationTasksPanel.tsx conversationTasks; a test
- *  holds them equal), written here so the side panel does not load that panel's chunk to list the chat's Agents. */
-export function chatTasks<T extends { manager?: string; origin?: string; supervision?: { supervisor?: string } | null }>(
+ *  names none). The membership predicate is the exact same one as the chat's Tasks panel
+ *  (views/chat/ConversationTasksPanel.tsx conversationTasks → `todoBelongsToConversation`, #1617), shared here so the
+ *  side panel does not load that panel's chunk to list the chat's Agents; a test holds the two equal. */
+export function chatTasks<T extends ConversationMembership & { manager?: string }>(
   todos: readonly T[], sid: string, manager: string, fallbackManager: string,
 ): T[] {
-  return todos.filter((todo) => (todo.manager ?? fallbackManager) === manager && (todo.origin === sid || todo.supervision?.supervisor === sid));
+  return todos.filter((todo) => (todo.manager ?? fallbackManager) === manager && todoBelongsToConversation(todo, sid));
 }
 
 /** The conversation `route` shows: an Agent's (a session's page, or a tab's page at its pane, `/t/…/<sid>`, where an
