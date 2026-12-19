@@ -1,6 +1,4 @@
 {
-  "sidebar": "Sidebar",
-  "title": "Background AI",
   "intro": "View every capability that calls models in the background in one place. They are off by default, and enabling one requires your explicit authorization. You can change switches and model overrides here; items managed by config files or extensions remain read-only.",
   "stats_enabled": "Known enabled: {count}",
   "stats_calls_7d": "{calls} calls across model purposes in the last 7 days",

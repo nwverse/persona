@@ -10,7 +10,7 @@ import { draftFor, modelPatch, providersFor, resetPatch, saveModelPurpose, suppo
 import { useShownManager } from "../../lib/manager-choice";
 import { getAssistantModules, isAssistantModulesUnsupported, isModuleSavedEnabled, setAssistantModuleState, type AssistantModulesView } from "../../lib/settings/manager-modules";
 import { patchAssistant } from "../../lib/store";
-import { IconButton, Switch } from "../../ui/atoms";
+import { Switch } from "../../ui/atoms";
 
 type AssistantProfile = Record<string, unknown> & {
   auto_supervision_mode?: string;
@@ -284,7 +284,7 @@ type LoadState = {
   profile: AssistantProfile;
 };
 
-export function BackgroundAiPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
+export function BackgroundAiPage() {
   const manager = useShownManager();
   const [state, setState] = useState<LoadState>({ loading: true, error: "", purposes: new Map(), providers: [], profile: {} });
   const [switchBusy, setSwitchBusy] = useState<Set<string>>(new Set());
@@ -462,22 +462,9 @@ export function BackgroundAiPage({ onToggleSidebar }: { onToggleSidebar: () => v
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-page text-ink">
-      <header className="shrink-0 px-6 pt-8">
-        <div className="mx-auto flex max-w-5xl items-start gap-2">
-          <IconButton icon="sidebar" label={t("background-ai.sidebar")} onClick={onToggleSidebar} className="mt-1" />
-          <div className="min-w-0">
-            <h1 className="text-xl font-semibold">{t("background-ai.title")}</h1>
-            <p className="mt-1 text-meta text-ink-3">
-              {t("background-ai.intro")}
-            </p>
-          </div>
-        </div>
-      </header>
-
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <main className="mx-auto max-w-5xl px-6 pb-8">
-          <div className="mt-5 flex flex-wrap items-center gap-3 rounded-card border border-line bg-surface px-4 py-3 text-meta text-ink-2">
+    <div className="text-ink">
+      <p className="text-meta text-ink-3">{t("background-ai.intro")}</p>
+      <div className="mt-5 flex flex-wrap items-center gap-3 rounded-card border border-line bg-surface px-4 py-3 text-meta text-ink-2">
           <span>{tRich("background-ai.stats_enabled", { count: <b className="text-ink">{enabledCount}</b> })}</span>
           <span className="text-line-strong">|</span>
           <span>{tRich("background-ai.stats_calls_7d", { calls: <b className="text-ink">{fmt(totalCalls7d)}</b> })}</span>
@@ -676,8 +663,6 @@ export function BackgroundAiPage({ onToggleSidebar }: { onToggleSidebar: () => v
         <p className="mt-6 text-submeta text-ink-3">
           {t("background-ai.usage_footer")}
         </p>
-        </main>
-      </div>
     </div>
   );
 }

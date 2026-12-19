@@ -130,7 +130,6 @@ const ExtensionTerminalView = lazyPage(() => import("./views/extensions/Extensio
 const SubscriptionsPage = lazyPage(() => import("./views/subscriptions/SubscriptionsPage").then((m) => m.SubscriptionsPage), { routes: ["subscriptions"] });
 const SpacePage = lazyPage(() => import("./views/SpacePage").then((m) => m.SpacePage), { routes: ["space"] });
 const Settings = lazyPage(() => import("./views/Settings").then((m) => m.Settings), { routes: ["settings"] });
-const BackgroundAiPage = lazyPage(() => import("./pages/background-ai/BackgroundAiPage").then((m) => m.BackgroundAiPage), { routes: ["background-ai"] });
 const ReviewsPage = lazyPage(() => import("./views/ReviewsPage").then((m) => m.ReviewsPage), { routes: ["review-center"] });
 const SpaceExtensionEntry = lazyPage(() => import("./views/spaces/SpaceExtensionEntry").then((m) => m.SpaceExtensionEntry), { routes: ["track", "track-new"] });
 const Space = lazyPage(() => import("./views/spaces/Space").then((m) => m.Space), { routes: ["track"] });
@@ -905,9 +904,6 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       break;
     case "settings":
       main = <Settings onToggleSidebar={toggle} />;
-      break;
-    case "background-ai":
-      main = <BackgroundAiPage onToggleSidebar={toggle} />;
       break;
     case "subscriptions":
       main = <SubscriptionsPage onToggleSidebar={toggle} />;

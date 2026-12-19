@@ -19,6 +19,7 @@ export const AssistantPage = lazyPage(() => import("./AssistantPage").then((m) =
 export const MemoryPage = lazyPage(() => import("./MemoryPage").then((m) => m.MemoryPage));
 export const KnowledgePage = lazyPage(() => import("./KnowledgePage").then((m) => m.KnowledgePage));
 export const AutomationPage = lazyPage(() => import("./AutomationPage").then((m) => m.AutomationPage));
+export const BackgroundAiPage = lazyPage(() => import("../../pages/background-ai/BackgroundAiPage").then((m) => m.BackgroundAiPage));
 export const AdmissionSettingsPage = lazyPage(() =>
   import("./AdmissionSettingsPage").then((m) => m.AdmissionSettingsPage),
 );
@@ -43,6 +44,7 @@ const PAGE_OF: { [C in Exclude<SettingsCategoryId, "general">]: { preload: () =>
   knowledge: KnowledgePage,
   automation: AutomationPage,
   safety: PermissionsPage,
+  "background-ai": BackgroundAiPage,
   models: ModelsPageV2,
   agents: AgentsPage,
   repositories: RepositoriesPage,
