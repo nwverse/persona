@@ -573,6 +573,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			w := *t.Supervision.Waits
 			return "", taskapp.OwnerWaitError(t.ID, w.Reason)
 		}
+		if err := deliveryHoldAcceptError(t, a.Outcome, a.UserCheck, withdraw, note, a.Reason); err != nil {
+			return "", err
+		}
 		if a.Outcome != outcomeCannot && t.Supervision != nil {
 			var err error
 			if modelLed {
@@ -840,6 +843,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				}
 				if verdict == reviewAccepted {
 					findingErr = cur.requireMatterReport(readonly)
+					if findingErr == nil {
+						findingErr = deliveryHoldAcceptError(cur, a.Outcome, a.UserCheck, withdraw, note, a.Reason)
+					}
 					if findingErr == nil && !a.UserCheck {
 						findingErr = s.acceptMatterStep(ctx, cur, gapDisposition, coverReg.targetID != "", false)
 					}
@@ -1664,7 +1670,7 @@ func (s *Service) reviewInvestigationCloseErrorLocked(ctx context.Context, t Tod
 
 // reviewDoneTodoLocked commits the closure while todos.writing is held and returns its post-commit effects.
 func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *taskReviewClose, ledger *Supervision, ownerPass bool) (*db.TodoRow, func(), error) {
-	s.refreshLogicalIndex()
+	s.logicalHistory().RefreshLogicalIndex()
 	guard := func() error {
 		if t, ok := s.todoNow(id); ok {
 			if !ownerPass {
