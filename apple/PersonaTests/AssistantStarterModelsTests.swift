@@ -17,10 +17,10 @@ struct AssistantStarterModelsTests {
         "{\"launchers\":[{\"name\":\"team\",\"model\":\"\(model)\"}],\"default\":{\"provider\":\"launcher.team\",\"model\":\"\(model)\"}}"
     }
 
-    private func starter(_ hub: FakeHub, cache: AssistantStarterCache) -> AssistantStarterModels {
+    private func starter(_ hub: FakeHub, cache: AssistantStarterCache, clock: StarterClock? = nil) -> AssistantStarterModels {
         AssistantStarterModels(deps: .init(launchers: { machine, manager, _ in
             try await hub.client.manager(manager).launcherList(machine: machine.id, purpose: "assistant")
-        }, api: { _ in hub.client.showing("unrelated") }, cache: cache))
+        }, api: { _ in hub.client.showing("unrelated") }, cache: cache, now: { clock?.now ?? Date() }))
     }
 
     @Test func assistantCatalogRequestsNameTheShownManagerAndAgentRequestsDoNot() async throws {
@@ -90,6 +90,47 @@ struct AssistantStarterModelsTests {
         #expect(await reopened.load(box, launcher: "team", fallback: nil, manager: "work", revision: 3))
         #expect(reopened.options(for: source).map(\.id) == ["low", "high"])
         #expect(hub.requests.count == count)
+    }
+
+    /// A list read while the computer was slow can leave out a runtime it runs (agy). Reopened within a minute the menu
+    /// shows the cached list without a request; past that it shows the cached list at once and reads it again, with the
+    /// providers the hub says cannot run here (less one the list has as a launcher) and the verified efforts kept.
+    @Test func aStaleCachedListIsReadAgainWithTheProvidersThatCannotRunHere() async {
+        let hub = FakeHub()
+        hub.on("GET", launchersPath, json: launcherJSON())
+        hub.on("GET", modelsPath, json: catalog())
+        let cache = AssistantStarterCache()
+        let clock = StarterClock()
+        let source = AssistantStarterModels.source(box, launcher: "team", fallback: nil)
+        #expect(await starter(hub, cache: cache, clock: clock).load(box, launcher: "team", fallback: nil))
+        hub.on("GET", launchersPath, json: #"""
+            {"launchers":[{"name":"team","model":"chosen"},{"name":"agy","agent":"agy","source":"agy","assistant":true}],
+             "default":{"provider":"launcher.team","model":"chosen"},
+             "unavailable":[{"name":"gw","kind":"launcher","code":"launcher_own_service","reason":"Skips this computer's own service"},
+                            {"name":"team","reason":"listed already"}]}
+            """#)
+
+        clock.now += AssistantStarterModels.launchersFresh / 2
+        let fresh = starter(hub, cache: cache, clock: clock)
+        #expect(await fresh.load(box, launcher: "team", fallback: nil))
+        #expect(fresh.launchers.map(\.name) == ["team"])
+        #expect(hub.sent("GET", launchersPath).count == 1)
+
+        clock.now += AssistantStarterModels.launchersFresh
+        let stale = starter(hub, cache: cache, clock: clock)
+        #expect(await stale.load(box, launcher: "team", fallback: nil))
+        #expect(stale.launchers.map(\.name) == ["team", "agy"])
+        #expect(stale.unavailable.map(\.name) == ["gw"])
+        #expect(stale.unavailable.first?.reason == "Skips this computer's own service")
+        #expect(stale.options(for: source).map(\.id) == ["low", "high"])
+        #expect(hub.sent("GET", launchersPath).count == 2)
+        #expect(hub.sent("GET", modelsPath).count == 1)
+
+        let reopened = starter(hub, cache: cache, clock: clock)
+        #expect(await reopened.load(box, launcher: "team", fallback: nil))
+        #expect(reopened.launchers.map(\.name) == ["team", "agy"])
+        #expect(reopened.unavailable.map(\.name) == ["gw"])
+        #expect(hub.sent("GET", launchersPath).count == 2)
     }
 
     @Test func aFailedRefreshKeepsTheVerifiedChoiceAndUnknownSourcesKeepTheSavedChoice() async {
@@ -183,6 +224,10 @@ struct AssistantStarterModelsTests {
         let source = AssistantStarterModels.source(box, launcher: "team", fallback: nil, manager: "home")
         #expect(model.options(for: source).map(\.id) == ["low"])
     }
+}
+
+@MainActor private final class StarterClock {
+    var now = Date(timeIntervalSince1970: 1_000_000)
 }
 
 @MainActor private final class StarterReadGate {
