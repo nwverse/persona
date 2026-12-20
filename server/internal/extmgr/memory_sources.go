@@ -101,6 +101,10 @@ type memorySourcesTracker struct {
 	now             func() time.Time
 	caller          func(extension string) memoryCaller
 	procGen         func(*hubExtension) uint64
+
+	// methodMu guards optional-method downgrades and confirmations, keyed by process generation.
+	methodMu    sync.Mutex
+	methodCache map[memoryMethodCacheKey]memoryMethodCacheState
 }
 
 func (t *memorySourcesTracker) procGeneration(hp *hubExtension) uint64 {
