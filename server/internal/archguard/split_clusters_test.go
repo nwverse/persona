@@ -1330,6 +1330,10 @@ var movedClusters = []struct {
 	// every pushburst export (GradingConfig/GradingEffective/Option/TodoPushBook/...) from being
 	// redeclared as an exported root symbol.
 	{"hub", "hub/pushburst", nil, nil},
+	// #36386: the built-in manager supervisor's pause gate (assistantGate in quiesce.go) moved into hub/builtinmanager,
+	// beside the wait for that manager's first bus connection. The root keeps the supervisor loop and the snapshot
+	// pause/resume calls; with names nil no builtinmanager export comes back as a root symbol.
+	{"hub", "hub/builtinmanager", nil, nil},
 	// Phase 1a of the terminal architecture blueprint (#34788): the read-only
 	// effective push-grading sample split into a pure per-manager resolution
 	// library (hub/push/rules: NormalizeManager/Snapshot.ResolveForManager and
