@@ -9,13 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
-// ChainMessage is one message of a received batch.
-type ChainMessage struct {
-	Sender string     `json:"sender,omitempty"`
-	Text   string     `json:"text"`
-	At     *time.Time `json:"at,omitempty"`
-}
-
 // MailPreviewText also handles older mail extensions and stored snippets.
 // Once folded onto one line and clipped, a MIME part has no reliable
 // header/body separator. Hide it rather than guessing where the text starts.
@@ -40,8 +33,8 @@ func MailPreviewText(s string) string {
 }
 
 // CleanMailMessages leaves the stored batch intact and copies only when necessary.
-func CleanMailMessages(messages []ChainMessage) []ChainMessage {
-	var clean []ChainMessage
+func CleanMailMessages(messages []assistantwire.InboxChainMessage) []assistantwire.InboxChainMessage {
+	var clean []assistantwire.InboxChainMessage
 	for i, m := range messages {
 		if MailPreviewText(m.Text) == m.Text {
 			continue
@@ -58,8 +51,8 @@ func CleanMailMessages(messages []ChainMessage) []ChainMessage {
 }
 
 // MailMessages are the mails of a batch (those not in the item before) for its received entry.
-func MailMessages(unseen []assistantwire.InboxMailSummary, had []uint32, limit int) []ChainMessage {
-	var out []ChainMessage
+func MailMessages(unseen []assistantwire.InboxMailSummary, had []uint32, limit int) []assistantwire.InboxChainMessage {
+	var out []assistantwire.InboxChainMessage
 	for _, m := range unseen {
 		if slices.Contains(had, m.UID) {
 			continue
@@ -68,7 +61,7 @@ func MailMessages(unseen []assistantwire.InboxMailSummary, had []uint32, limit i
 		if sender == "" {
 			sender = m.From.Email
 		}
-		msg := ChainMessage{Sender: sender, Text: textfmt.Clip(textfmt.OneLine(MailPreviewText(m.Snippet)), limit)}
+		msg := assistantwire.InboxChainMessage{Sender: sender, Text: textfmt.Clip(textfmt.OneLine(MailPreviewText(m.Snippet)), limit)}
 		if d, err := time.Parse(time.RFC3339, m.Date); err == nil {
 			d = d.UTC()
 			msg.At = &d
