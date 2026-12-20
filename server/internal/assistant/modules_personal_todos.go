@@ -201,16 +201,12 @@ func (p personalTodoPort) projectOne(ctx context.Context, t Todo) (modapi.Person
 }
 
 func personalTodoItem(t Todo) modapi.PersonalTodo {
-	return modapi.PersonalTodo{ID: modapi.PersonalTodoID(t.ID), Title: t.Title, Notes: t.Notes,
-		CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, DoneAt: modapi.PersonalTodoTimeOf(t.DoneAt),
-		DueAt: modapi.PersonalTodoTimeOf(t.DueAt), DueDate: t.DueDate, RemindAt: modapi.PersonalTodoTimeOf(t.RemindAt),
-		RemindedAt: modapi.PersonalTodoTimeOf(t.RemindedAt), Priority: t.Priority,
-		SomedayUntil: modapi.PersonalTodoTimeOf(t.SomedayUntil), RestoredAt: modapi.PersonalTodoTimeOf(t.RestoredAt)}
+	return modapi.PersonalTodo{ID: modapi.PersonalTodoID(t.ID), Title: t.Title, Notes: t.Notes, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, DoneAt: modapi.PersonalTodoTimeOf(t.DoneAt), DueAt: modapi.PersonalTodoTimeOf(t.DueAt), DueDate: t.DueDate, RemindAt: modapi.PersonalTodoTimeOf(t.RemindAt),
+		RemindedAt: modapi.PersonalTodoTimeOf(t.RemindedAt), Priority: t.Priority, SomedayUntil: modapi.PersonalTodoTimeOf(t.SomedayUntil), RestoredAt: modapi.PersonalTodoTimeOf(t.RestoredAt)}
 }
 
 func personalTodoPlan(plan modapi.PersonalTodoPlan, e *db.TodoEdit) error {
-	in := todoPlanIn{DueAt: plan.DueAt.RawJSON(), DueDate: plan.DueDate.RawJSON(),
-		RemindAt: plan.RemindAt.RawJSON(), Priority: plan.Priority}
+	in := todoPlanIn{DueAt: plan.DueAt.RawJSON(), DueDate: plan.DueDate.RawJSON(), RemindAt: plan.RemindAt.RawJSON(), Priority: plan.Priority}
 	if err := in.edit(e); err != nil {
 		return fmt.Errorf("%w: %w", modapi.ErrPersonalTodoInvalid, err)
 	}
@@ -388,8 +384,7 @@ func (p personalTodoPort) ImportReminders(ctx context.Context, items []modapi.Im
 	}
 	imports := make([]importedReminder, len(items))
 	for i, item := range items {
-		imports[i] = importedReminder{ExternalID: string(item.ExternalID), Title: item.Title, Notes: item.Notes,
-			DueAt: item.DueAt.RawJSON(), DueDate: item.DueDate.RawJSON()}
+		imports[i] = importedReminder{ExternalID: string(item.ExternalID), Title: item.Title, Notes: item.Notes, DueAt: item.DueAt.RawJSON(), DueDate: item.DueDate.RawJSON()}
 	}
 	out, err := p.s.importReminders(ctx, imports)
 	if _, ok := errors.AsType[*badImport](err); ok {
