@@ -10077,7 +10077,7 @@ export interface KBRecordingMinutes {
   where?: string;
   attendees?: string[];
   points?: KBMinutesPoint[];
-  decisions?: KBMinutesItem[];
+  decisions?: KBMinutesPoint[];
   actions?: KBMinutesAction[];
   open?: KBMinutesItem[];
   /** An i18n code: what the minutes are written in. */
@@ -10087,7 +10087,7 @@ export interface KBRecordingMinutes {
 }
 
 /**
- * A decision or an open question of the minutes.
+ * An open question of the minutes.
  */
 export interface KBMinutesItem {
   text: string;
@@ -10099,7 +10099,7 @@ export interface KBMinutesItem {
 }
 
 /**
- * A point discussed; who only when the source names the person.
+ * A point or decision. Include who only when the source names the person.
  */
 export interface KBMinutesPoint {
   text: string;
