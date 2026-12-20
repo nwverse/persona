@@ -108,8 +108,11 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 	if !w.EndedAt.IsZero() {
 		end := w.EndedAt.UTC()
 		r.EndedAt, r.Duration = &end, end.Sub(r.StartedAt).Seconds()
-	} else if n := len(segs); n > 0 {
-		r.Duration = segs[n-1].End
+	} else {
+		// Segments are ordered by start. An earlier segment can end last.
+		for _, sg := range segs {
+			r.Duration = max(r.Duration, sg.End)
+		}
 	}
 	r.Title, r.Language, r.Kind, r.Complete = oneLine(w.Title), strings.TrimSpace(w.Language), RecordingMeeting, true
 	r.Segments, r.Chars = len(segs), chars

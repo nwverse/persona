@@ -74,6 +74,13 @@ func TestImportedMinutesPrecision(t *testing.T) {
 				t.Fatalf("new minutes: %+v, %v", m, err)
 			}
 
+			e.Store.recordingReadWait = func() { t.Error("normalized minutes triggered a metadata read") }
+			normalized, err := e.Store.ReadMinutes(id)
+			e.Store.recordingReadWait = nil
+			if err != nil || normalized.When != day {
+				t.Fatalf("normalized minutes: %+v, %v", normalized, err)
+			}
+
 			// Simulate the span a previous writer persisted, including an unknown field.
 			path := e.Store.path(KindRecording, id, "minutes.json")
 			legacy := []byte(`{"version":1,"when":"old","start":"2026-12-10T00:00:00Z","end":"2026-12-10T00:01:00Z","future":true}`)
@@ -139,5 +146,49 @@ func TestImportedMinutesPrecision(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRecordingDateDSTBoundaries(t *testing.T) {
+	zone, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := goldenEngine(t, nil)
+	if _, err := e.Store.Rezone(zone); err != nil {
+		t.Fatal(err)
+	}
+	for day, length := range map[string]time.Duration{"2026-03-08": 23 * time.Hour, "2026-11-01": 25 * time.Hour} {
+		t.Run(day, func(t *testing.T) {
+			start, end, ok := recordingwire.DayStart(day, zone)
+			if !ok || end.Sub(start) != length || start.Hour() != 0 || end.Hour() != 0 {
+				t.Fatalf("unexpected local day %v to %v", start, end)
+			}
+			entry := Entry{Kind: KindRecording, RecordingDate: day}
+			if !e.EntryInRange(entry, false, start.UTC(), end.UTC()) ||
+				e.EntryInRange(entry, false, start.Add(time.Nanosecond), end) ||
+				e.EntryInRange(entry, false, start, end.Add(-time.Nanosecond)) ||
+				e.EntryInRange(entry, false, start.AddDate(0, 0, -1), start) {
+				t.Fatalf("expected only the full %v calendar day to match", length)
+			}
+		})
+	}
+}
+
+func TestRecordingDurationUsesLatestSegmentEnd(t *testing.T) {
+	e := goldenEngine(t, nil)
+	at := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	w := extMinutesWrite("55555555-5555-4555-8555-555555555555", at, "Example")
+	w.EndedAt = time.Time{}
+	w.Transcript = []RecordingSegment{
+		{Start: 0, End: 75, Text: "Opening"},
+		{Start: 0, End: 0, Text: "Marker"},
+	}
+	if _, err := e.PutExtensionRecording(w, "notes", at); err != nil {
+		t.Fatal(err)
+	}
+	r, ok := e.Store.Recording(string(w.ID))
+	if !ok || r.Duration != 75 || !r.HasClock() || !recordingwire.InMatchWindow(r, at.Add(74*time.Second)) {
+		t.Fatalf("lost timed midnight recording: %+v", r)
 	}
 }

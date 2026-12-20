@@ -23,10 +23,19 @@ func (r *Recording) DateOnly() string {
 
 // StartLabel keeps a civil date independent of the reader's zone.
 func (r *Recording) StartLabel(zone *time.Location) string {
+	return r.startLabel(zone, "2006-01-02 15:04")
+}
+
+// StartLabelWithZone qualifies timed starts in handoffs and follow-ups.
+func (r *Recording) StartLabelWithZone(zone *time.Location) string {
+	return r.startLabel(zone, "2006-01-02 15:04 MST")
+}
+
+func (r *Recording) startLabel(zone *time.Location, layout string) string {
 	if date := r.DateOnly(); date != "" {
 		return date
 	}
-	return r.StartedAt.In(zone).Format("2006-01-02 15:04")
+	return r.StartedAt.In(zone).Format(layout)
 }
 
 // ListTime describes the available timing evidence in a recording list.

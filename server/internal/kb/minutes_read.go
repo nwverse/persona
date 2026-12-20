@@ -29,6 +29,11 @@ func (s *Store) ReadMinutes(id string) (*Minutes, error) {
 	if err != nil {
 		return nil, err
 	}
+	if m.Start.IsZero() && m.End.IsZero() {
+		if _, err := time.Parse(time.DateOnly, m.When); err == nil {
+			return m, nil
+		}
+	}
 	var r Recording
 	if ok, err := s.readEntityJSON(KindRecording, strings.ToLower(strings.TrimSpace(id)), &r); ok && err == nil {
 		m.UseRecordingDate(&r)
