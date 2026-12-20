@@ -207,11 +207,14 @@ func streamHelperInstall(ctx context.Context, src streamInstallSource) (streamHe
 	}
 	defer os.Remove(sidecarTmp)
 	if err := streamHelperRename(staged, streamHelperTarget()); err != nil {
-		if ended := streamInstallEnded(ctx, err); ended != nil {
-			return streamHelperState{}, &rpc.Error{Code: "download_failed", Message: ended.Error()}
-		}
+		// The swap's own class comes first: a target that is busy at the moment the install's context ends is still
+		// busy, and the hub must retry rather than download again. Only a swap error that is itself a context error
+		// says the install was cut short.
 		if streamHelperBusy(err) {
 			return streamHelperState{}, &rpc.Error{Code: "busy", Message: "persona-screen is in use; the hub retries later: " + err.Error()}
+		}
+		if ended := streamStepEnded(err); ended != nil {
+			return streamHelperState{}, &rpc.Error{Code: "download_failed", Message: ended.Error()}
 		}
 		return streamHelperState{}, &rpc.Error{Code: "install_failed", Message: "the new persona-screen could not be swapped in: " + err.Error()}
 	}
@@ -295,6 +298,13 @@ func streamInstallEnded(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
+	return streamStepEnded(err)
+}
+
+// streamStepEnded reports the context error a step itself returned (wrapped or not), or nil when it failed on its own
+// account. It does not look at the install's context: a step that failed with an ordinary OS error keeps that class
+// even when the install ended meanwhile.
+func streamStepEnded(err error) error {
 	switch {
 	case errors.Is(err, context.Canceled):
 		return context.Canceled

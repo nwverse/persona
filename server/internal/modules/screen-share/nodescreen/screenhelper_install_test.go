@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -956,9 +957,16 @@ func TestStreamHelperInstallReportsAnEndedProbeAsADownloadFailure(t *testing.T) 
 			defer closeSrv()
 			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 			defer cancel()
-			streamHelperVersion = func(ctx context.Context, _ string) (string, error) { return tc.probe(ctx, cancel) }
+			probed := false
+			streamHelperVersion = func(ctx context.Context, _ string) (string, error) {
+				probed = true
+				return tc.probe(ctx, cancel)
+			}
 
 			_, err := streamHelperInstall(ctx, src)
+			if !probed {
+				t.Fatal("the probe must have run: the failure must not come from the download path")
+			}
 			if installErrorCode(t, err) != "download_failed" {
 				t.Fatalf("err = %v, want download_failed", err)
 			}
@@ -1031,6 +1039,9 @@ func TestStreamHelperInstallStopsBeforeTheProbeWhenTheContextEnds(t *testing.T) 
 func TestRunStreamHelperVersionReportsAnEndedProbe(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("needs a POSIX shell to stand in for the helper")
+	}
+	if _, err := exec.LookPath("sleep"); err != nil {
+		t.Skip("needs sleep to stand in for the helper")
 	}
 	for _, tc := range []struct {
 		name string
@@ -1169,5 +1180,40 @@ func TestStreamHelperInstallDropsAStaleSidecarWhenTheNewRecordCannotBePlaced(t *
 	}
 	if !streamPreflightIsReset() {
 		t.Fatal("the preflight cache must be reset: the helper changed")
+	}
+}
+
+// An install whose context ends at the moment of the swap must still report the swap's own class: a busy target is
+// the hub's cue to retry, and an unclassified swap error is a permanent fault, not a download to repeat.
+func TestStreamHelperInstallClassifiesTheSwapErrorBeforeTheEndedContext(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		busy bool
+		want string
+	}{
+		{"a busy target", true, "busy"},
+		{"an unclassified swap error", false, "install_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withInstallSandbox(t)
+			src, closeSrv := serveHelper(t, gzipForTest(t, []byte("MZ fake helper")))
+			defer closeSrv()
+			swapErr := errors.New("swap: the process cannot access the file")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			streamHelperRename = func(string, string) error {
+				cancel() // the install's context ends just as the swap fails
+				return swapErr
+			}
+			streamHelperBusy = func(error) bool { return tc.busy }
+
+			_, err := streamHelperInstall(ctx, src)
+			if installErrorCode(t, err) != tc.want {
+				t.Fatalf("err = %v, want %s", err, tc.want)
+			}
+			if !strings.Contains(err.Error(), swapErr.Error()) {
+				t.Fatalf("err = %v, want the OS error text", err)
+			}
+		})
 	}
 }
