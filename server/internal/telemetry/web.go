@@ -29,6 +29,8 @@ const (
 	webProgram   = "persona-web"
 	webPrefix    = "persona.web."
 	webLongFrame = "long_frame"
+	webProbe     = "probe"
+	webProbeName = "layout" // the probe's one name: one forced layout and style pass, and the page's counts
 	webUnknown   = "unknown"
 	webMs        = 600000 // the longest a span, or any time a page measures, is: ten minutes in milliseconds
 	webCount     = 100000 // the most of anything a page counts (long frames, operations, scripts)
@@ -119,7 +121,7 @@ func WebSpans(spans []extwire.WebSpan, source WebSource) int {
 }
 
 // span is w as it is sent, taken at now; false when it breaks a rule: an id that is not lowercase hex or is all zeros,
-// a request or a long frame without a parent, a kind, name or status outside their sets, a start out of the window,
+// a request, a long frame or a probe without a parent, a kind, name or status outside their sets, a start out of the window,
 // a length out of range.
 func (w webSpan) span(res *resource.Resource, source WebSource, now time.Time) (sdktrace.ReadOnlySpan, bool) {
 	tid, terr := trace.TraceIDFromHex(string(w.TraceID))
@@ -134,7 +136,7 @@ func (w webSpan) span(res *resource.Resource, source WebSource, now time.Time) (
 			return nil, false
 		}
 		parent = trace.NewSpanContext(trace.SpanContextConfig{TraceID: tid, SpanID: pid, TraceFlags: trace.FlagsSampled})
-	} else if w.Kind == "http" || w.Kind == webLongFrame {
+	} else if w.Kind == "http" || w.Kind == webLongFrame || w.Kind == webProbe {
 		return nil, false
 	}
 	if math.IsNaN(w.Start) || math.IsInf(w.Start, 0) || !(w.Duration >= 0 && w.Duration <= webMs) {
@@ -181,6 +183,8 @@ func (w webSpan) named() bool {
 		return ok && slices.Contains(webMethods, method) && strings.HasPrefix(route, "/") && routeShape.MatchString(route)
 	case webLongFrame:
 		return w.Name == webLongFrame
+	case webProbe:
+		return w.Name == webProbeName
 	}
 	return false
 }

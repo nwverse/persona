@@ -99,6 +99,9 @@ func TestWebSpanRules(t *testing.T) {
 		"a request with a query":   {func(w *webSpan) { w.Kind, w.Name, w.ParentID = "http", "GET /search?q=trip", webOpID }, false},
 		"a request with no method": {func(w *webSpan) { w.Kind, w.Name, w.ParentID = "http", "/agents", webOpID }, false},
 		"a frame named otherwise":  {func(w *webSpan) { w.Kind, w.Name, w.ParentID = "long_frame", "chat.send", webOpID }, false},
+		"a layout probe":           {func(w *webSpan) { w.Kind, w.Name, w.ParentID, w.Status = "probe", "layout", webOpID, "" }, true},
+		"a probe without parent":   {func(w *webSpan) { w.Kind, w.Name, w.Status = "probe", "layout", "" }, false},
+		"a probe named otherwise":  {func(w *webSpan) { w.Kind, w.Name, w.ParentID = "probe", "chat.send", webOpID }, false},
 	} {
 		w := good
 		c.edit(&w)
@@ -167,6 +170,38 @@ func TestWebAttributes(t *testing.T) {
 				t.Errorf("source %q left as %q", bad, kv.Value.AsString())
 			}
 		}
+	}
+}
+
+// The layout probe carries its times, the page's counts, whether the inbox was shown and its ages, each an integer in
+// its range; a probe attribute on another kind of span, and an operation's on a probe, leave nothing.
+func TestWebProbeAttributes(t *testing.T) {
+	emitted := func(w webSpan) map[string]string {
+		got := map[string]string{}
+		for _, kv := range w.attributes(nil) {
+			got[string(kv.Key)] = kv.Value.Emit()
+		}
+		return got
+	}
+	got := emitted(webSpan{Kind: "probe", Attrs: webAttrsOf(t, map[string]any{
+		"page": "session.chat", "build": "6EAXKiiT", "layout_us": 24_100, "style_us": 3_000, "composer_us": 51_200,
+		"counts_us": 2_100, "elements": 2_498, "sheets": 32, "rules": 5_115, "has_rules": 66, "fonts": 2, "fonts_loading": 0,
+		"animations": 12, "inbox": 1, "since_route_s": 54, "age_s": 3_661,
+		"inbox2": 1, "keys": 3, "rules_text": ".a:has(.b)", "elements_x": 1.5,
+	})})
+	want := map[string]string{"persona.web.kind": "probe", "persona.web.page": "session.chat", "persona.web.build": "6EAXKiiT",
+		"persona.web.layout_us": "24100", "persona.web.style_us": "3000", "persona.web.composer_us": "51200",
+		"persona.web.counts_us": "2100", "persona.web.elements": "2498", "persona.web.sheets": "32", "persona.web.rules": "5115",
+		"persona.web.has_rules": "66", "persona.web.fonts": "2", "persona.web.fonts_loading": "0", "persona.web.animations": "12",
+		"persona.web.inbox": "1", "persona.web.since_route_s": "54", "persona.web.age_s": "3661"}
+	if !maps.Equal(got, want) {
+		t.Errorf("a probe's attributes:\n got %v\nwant %v", got, want)
+	}
+	if got := emitted(webSpan{Kind: "probe", Attrs: webAttrsOf(t, map[string]any{"inbox": 2, "layout_us": "24100", "rules": -1})}); len(got) != 1 {
+		t.Errorf("out of range or of the wrong kind, a probe left %v", got)
+	}
+	if got := emitted(webSpan{Kind: "op", Attrs: webAttrsOf(t, map[string]any{"layout_us": 24_100, "inbox": 1})}); len(got) != 1 {
+		t.Errorf("probe attributes left on an operation: %v", got)
 	}
 }
 
