@@ -8787,18 +8787,28 @@ export class ClientModel {
     }
     this.clearFilteredSearchRecovery();
   }
+  private affectsCommittedKnowledgeView(mutatedKnowledgeKind: string): boolean {
+    if (this.committedResourceListKind !== 'knowledge') return false;
+    if (this.committedResourceFiltered) return true;
+    const committedKind = this.committedKnowledgeKind || this.knowledgeKind;
+    return !mutatedKnowledgeKind || !committedKind || committedKind === mutatedKnowledgeKind;
+  }
   private async reconcileAfterSave(row: ResourceRow, generation: number, scope: string, target: string): Promise<void> {
     const selectedSeq = ++this.selectedRefreshSeq;
     const expectedPhoneChange = row.kind === 'todo' ? this.todoRead.change + 1 : (row.kind === 'inbox' ? this.inboxRead.change + 1 : 0);
+    const mutatedKnowledgeKind = row.kind === 'knowledge' ? (row.path || '').trim() : '';
+    const affectsCommittedKnowledge = row.kind === 'knowledge' && this.affectsCommittedKnowledgeView(mutatedKnowledgeKind);
     let postAckKnowledgeSeq = 0;
     let postAckFilteredRefreshSeq = 0;
     if (row.kind === 'knowledge') {
       this.knowledgeCacheSeq++;
       postAckKnowledgeSeq = this.knowledgeCacheSeq;
       this.clearKnowledgeCacheRecovery();
-      this.committedFilteredRefreshSeq++;
-      postAckFilteredRefreshSeq = this.committedFilteredRefreshSeq;
-      this.clearFilteredSearchRecovery();
+      if (affectsCommittedKnowledge) {
+        this.committedFilteredRefreshSeq++;
+        postAckFilteredRefreshSeq = this.committedFilteredRefreshSeq;
+        this.clearFilteredSearchRecovery();
+      }
     }
     const postAckListSeq = this.resourceListSeq;
     const postAckCommittedEpoch = this.committedResourceEpoch;
@@ -8824,10 +8834,11 @@ export class ClientModel {
         target,
         this.knowledgeKind
       );
-      const mutatedKnowledgeKind = row.kind === 'knowledge' ? (row.path || '').trim() : '';
-      await this.ensurePostMutationFilteredKnowledgeSearch(
-        postAckListSeq, postAckFilteredRefreshSeq, postAckCommittedEpoch, startedSameFilteredKnowledge, mutatedKnowledgeKind, generation, scope, target
-      );
+      if (affectsCommittedKnowledge) {
+        await this.ensurePostMutationFilteredKnowledgeSearch(
+          postAckListSeq, postAckFilteredRefreshSeq, postAckCommittedEpoch, startedSameFilteredKnowledge, mutatedKnowledgeKind, generation, scope, target
+        );
+      }
       return;
     }
     if (row.kind === 'todo' || row.kind === 'inbox') {
@@ -8896,15 +8907,19 @@ export class ClientModel {
         this.activeKnowledgeSearchQuery === this.committedKnowledgeSearchQuery;
       const deletedKey = row.key();
       const deletedKnowledgeKind = row.kind === 'knowledge' ? (row.path || '').trim() : '';
+      const affectsCommittedKnowledge = row.kind === 'knowledge' && this.affectsCommittedKnowledgeView(deletedKnowledgeKind);
       if (row.kind === 'knowledge') {
         needsKnowledgeCacheReplacement = this.knowledgeCacheInFlight > 0 || this.knowledgeCacheRecoveryAfterSeq >= 0;
-        needsFilteredSearchReplacement = this.committedFilteredRefreshInFlight > 0 || this.committedFilteredRecoveryAfterSeq >= 0;
+        needsFilteredSearchReplacement = affectsCommittedKnowledge &&
+          (this.committedFilteredRefreshInFlight > 0 || this.committedFilteredRecoveryAfterSeq >= 0);
         this.knowledgeCacheSeq++;
         postDeleteKnowledgeSeq = this.knowledgeCacheSeq;
         if (needsKnowledgeCacheReplacement) this.clearKnowledgeCacheRecovery();
-        this.committedFilteredRefreshSeq++;
-        postDeleteFilteredRefreshSeq = this.committedFilteredRefreshSeq;
-        if (needsFilteredSearchReplacement) this.clearFilteredSearchRecovery();
+        if (affectsCommittedKnowledge) {
+          this.committedFilteredRefreshSeq++;
+          postDeleteFilteredRefreshSeq = this.committedFilteredRefreshSeq;
+          if (needsFilteredSearchReplacement) this.clearFilteredSearchRecovery();
+        }
         const cacheMatchesRowKind = !deletedKnowledgeKind || !this.knowledgeCacheCommittedKind ||
           this.knowledgeCacheCommittedKind === deletedKnowledgeKind;
         if (cacheMatchesRowKind) {
