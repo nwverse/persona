@@ -630,9 +630,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 	}
 	if saved, err := s.saveAdmittedTasks(ctx, p, opts, nil); err != nil || !saved { // keep the todo ids
-		if err == nil {
-			err = errPlanNotOpen
-		}
+		err = cmp.Or(err, errPlanNotOpen)
 		s.logf("plan %s: %v", p.ID, err)
 		if len(opts.excluded) > 0 || slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.RequestGate != "" || task.HandoffID != "" }) {
 			for i := range p.Tasks {
