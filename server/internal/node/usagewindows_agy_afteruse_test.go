@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -223,38 +224,36 @@ func TestAgyAfterUseFollowsProfileTurnEnds(t *testing.T) {
 }
 
 func TestAgyAfterUseRunsOneReadPerUseBurst(t *testing.T) {
-	oldDelay := agyUsageAfterUseDelay
-	agyUsageAfterUseDelay = 20 * time.Millisecond
-	t.Cleanup(func() { agyUsageAfterUseDelay = oldDelay })
-	probe := useAfterUseProbe(t)
-	n := &Node{home: t.TempDir(), dir: t.TempDir()}
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		n.runAgyAfterUse(ctx)
-	}()
-	n.noteAgyProfileUse("agy@work")
-	n.noteAgyProfileUse("agy@work")
-	select {
-	case id := <-probe.read:
-		if id != "work" {
+	synctest.Test(t, func(t *testing.T) {
+		probe := useAfterUseProbe(t)
+		n := &Node{home: t.TempDir(), dir: t.TempDir()}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			n.runAgyAfterUse(ctx)
+		}()
+		used := time.Now()
+		n.noteAgyProfileUse("agy@work")
+		n.noteAgyProfileUse("agy@work")
+		if id := <-probe.read; id != "work" {
 			t.Fatalf("read %q", id)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timeout: no after-use read")
-	}
-	n.noteAgyProfileUse("agy@work") // a use right after the read: queued, then skipped for the gap
-	time.Sleep(10 * agyUsageAfterUseDelay)
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timeout: the after-use loop kept running")
-	}
-	if got := probe.count(); got != 1 {
-		t.Fatalf("verdict: %d reads, want 1", got)
-	}
+		if waited := time.Since(used); waited != agyUsageAfterUseDelay {
+			t.Fatalf("read %v after the use, want %v", waited, agyUsageAfterUseDelay)
+		}
+		n.noteAgyProfileUse("agy@work") // a use right after the read: queued, then skipped for the gap
+		<-time.After(3 * agyUsageAfterUseDelay)
+		synctest.Wait()
+		cancel()
+		<-done
+		n.usageWin.mu.Lock()
+		queued := len(n.usageWin.agyAfterUse)
+		n.usageWin.mu.Unlock()
+		if got := probe.count(); got != 1 || queued != 0 {
+			t.Fatalf("verdict: %d reads and %d still queued, want 1 and 0", got, queued)
+		}
+	})
 }
 
 // The two places a profile account is used queue its read: a runtime's session list in which its turn ended, and a
