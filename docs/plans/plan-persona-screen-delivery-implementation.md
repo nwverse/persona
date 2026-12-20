@@ -164,6 +164,12 @@ Expected: FAIL, the script does not exist.
 
 - [ ] **Step 3: write the script**
 
+> **Implementation record.** The script printed in this step was the starting point. The committed
+> `native/persona-screen/release.sh` was hardened through review: a neutral, uid-namespaced default target
+> directory; refusals for a target directory inside the checkout, `¤HOME` or the out dir; ownership and symlink
+> checks; a build log that lives inside the validated target dir; and 46 tests. Read the committed file for the
+> current text. The requirements this step states still hold.
+
 Create native/persona-screen/release.sh (mode 755), modelled on `native/iphone-bridge/release.sh`:
 
 ```bash
@@ -325,14 +331,17 @@ In `scripts/release/publish.sh`:
     [[ "${gz##*/}" =~ ^(personad|persona-node|persona-link|persona-iphone-bridge|persona-screen)-(linux|darwin|windows)-(amd64|arm64)(\.exe)?\.gz$ ]] && printf '%s\n' "$gz"
 ```
 
-2. After the bridge build block, add the helper build:
+2. After the bridge build block, add the helper build. The release script refuses a target directory inside `¤HOME`
+   or the checkout and exits 1 on a real failure, so call it with a neutral target directory (or none: its default is
+   neutral and uid-namespaced) and do NOT append `|| echo "note: ..."` — a skip already exits 0 with its own `note:`
+   line, and a swallowed non-zero exit would let a release ship without the Windows helper. Key on the exit status,
+   not on the summary line (a run that ends before the build prints no summary):
 
 ```bash
 # The Windows live-screen video helper (persona-screen, Rust, native/persona-screen): latest.json under helpers and
-# kept with the node builds under dl/<version>/, where a Windows node fetches it when the hub installs it. Never in
-# the release's way: without the Rust target or mingw-w64 it is left out with a note and the release goes on.
-CARGO_TARGET_DIR="${PERSONA_SCREEN_TARGET:-$HOME/.cache/persona/persona-screen-target}" \
-  native/persona-screen/release.sh "$OUT/bin" windows/amd64 || echo "note: the persona-screen build failed; this release goes without it" >&2
+# kept with the node builds under dl/<version>/, where a Windows node fetches it when the hub installs it. It exits
+# 0 with its own note when a toolchain is missing; any other non-zero exit is a real failure and must stop the release.
+native/persona-screen/release.sh "¤OUT/bin" windows/amd64
 ```
 
 3. In the gzip loop, add the new prefix:
@@ -358,6 +367,14 @@ Add a case to `scripts/release/test_check_bundle_privacy.py` that asserts
 case style), then run:
 `python3 scripts/release/test_check_bundle_privacy.py`
 Expected: OK.
+
+- [ ] **Step 6b: run the repo privacy gate on the built helper**
+
+Build the helper with the release script into a temp out dir (on the Devbox), then run the repository's privacy gate
+over that directory: `python3 scripts/release/check_bundle_privacy.py <temp out dir>` (use the Python 3.13 venv; the
+gate reads the machine's persona config for its private-value terms). If the gate cannot run on the Devbox, say so
+in the report and record the check as unverified — do not substitute a weaker check silently.
+Expected: exit 0, no private value reported.
 
 - [ ] **Step 7: commit**
 
