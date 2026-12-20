@@ -543,3 +543,71 @@ func TestAgySendReadsWorkingUntilHerdrShowsTheTurn(t *testing.T) {
 		t.Errorf("right after the send: %q, want working", got)
 	}
 }
+
+const agyEligibilityWarning = "⚠ Eligibility Check\n  ⎿  Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently\n     available in your location.\n"
+
+func TestAgyEligibilityPreemptsInput(t *testing.T) {
+	for _, text := range []string{
+		"> Explain this Eligibility check failed: message\n",
+		"> " + agyEligibilityWarning,
+		agyEligibilityWarning + ". /tmp/agent-start-123.sh\n",
+		agyEligibilityWarning + agyIdleScreen,
+		agyEligibilityWarning + "> a later turn\n",
+		"⚠ Eligibility Check\n  ⎿  Checking…\n",
+	} {
+		if agyEligibilityFailed(text) {
+			t.Fatalf("mistook a quote or stale failure for a refusal: %q", text)
+		}
+	}
+
+	x := newWorkFirstFixture(t, agyAgent, agentWithStatus(agyAgent, proto.StatusIdle))
+	const pane = "w1:p2"
+	x.f.setScreen(pane, agyEligibilityWarning+agyStatusLineScreen)
+	check := func(err error) {
+		t.Helper()
+		if rpcCode(err) != notDelivered || strings.Contains(err.Error(), "your location") {
+			t.Fatalf("want a safe, definite refusal, got %v", err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, _, err := x.n.waitWorkAgent(ctx, pane, agyAgent, nil, &agyWelcomeWatch{})
+	check(err)
+	check(x.n.agyTrustFolder(ctx, pane, nil, &agyWelcomeWatch{}))
+	check(x.n.workAgentFirst(ctx, pane, "example", agyAgent, agyFirstMessage))
+	if got := x.f.trace("agent.prompt", "pane.send_keys", "pane.send_input"); len(got) != 0 {
+		t.Fatalf("wrote to the refused start: %v", got)
+	}
+}
+
+func TestAgyEligibilityAfterSubmissionNeverRetries(t *testing.T) {
+	for _, status := range []string{proto.StatusIdle, proto.StatusUnknown} {
+		t.Run(status, func(t *testing.T) {
+			x := newWorkFirstFixture(t, agyAgent, func(submissions int, home string) any {
+				if submissions == 0 {
+					return agentWithStatus(agyAgent, proto.StatusIdle)(submissions, home)
+				}
+				return agentWithStatus(agyAgent, status)(submissions, home)
+			})
+			x.f.after(func(c herdrCall) {
+				if x.submissions.Load() > 0 {
+					x.f.setScreen("w1:p2", "> "+agyFirstMessage+"\n"+agyEligibilityWarning+agyStatusLineScreen)
+				}
+			})
+			id := x.start(t, agyAgent)
+			p, ok := x.n.lostFirst.get(id)
+			if x.submissions.Load() != 1 || !ok || p.why == lostTimeout || p.why != lostAgyEligibility(t.Context()) {
+				t.Fatalf("submissions = %d, lost = %t, reason = %q", x.submissions.Load(), ok, p.why)
+			}
+		})
+	}
+}
+
+func TestAgyEligibilityDuringRetryOverlay(t *testing.T) {
+	n, f, _ := herdrNode(t)
+	withAgyTrustWait(t, 5*time.Second)
+	f.setScreen("w1:p2", agyEligibilityWarning+agyStatusLineScreen)
+	if err := n.agyClearOverlay(t.Context(), "w1:p2", agyNoticeScreen); err != errAgyEligibility {
+		t.Fatalf("allowed a retry after dismissal: %v", err)
+	}
+}

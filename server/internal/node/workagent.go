@@ -404,7 +404,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		rawCmd = workAgentResume(agyAgent, rawCmd, resumeConv)
 	}
 	cmd := withHerdrAgent(typedHerdrAgent(launch, herdrName, shells...), rawCmd)
-	cmd = n.agentStartCommand(cmd, localShellQuote, shells...)
+	cmd = n.workAgentStartCommand(ctx, launch, kind, command, cmd, shells...)
 	if cdFirst(ctx) {
 		cmd = cdThen(cwd, cmd, shells...)
 	}

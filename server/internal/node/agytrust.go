@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -198,7 +199,40 @@ func agyColorPicker(text string) bool {
 	return false
 }
 
+// agyEligibilityFailed matches the CLI's two-line warning, not a mention of the error
+// in the user's prompt. A previous launch can still be visible in a reused pane.
+// Never forward the diagnostic itself: its detail can include account information.
+func agyEligibilityFailed(text string) bool {
+	if !strings.Contains(text, "Eligibility check failed:") {
+		return false
+	}
+	header, failed := false, false
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if header && strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(line, "⎿")), "Eligibility check failed:") {
+			failed = true
+		}
+		if strings.Contains(line, startScriptPrefix) || strings.Contains(line, "Antigravity CLI") || strings.HasPrefix(line, "> ") {
+			failed = false
+		}
+		header = line == "⚠ Eligibility Check" || line == "⚠️ Eligibility Check"
+	}
+	return failed
+}
+
+func agyEligibilityRefusal(ctx context.Context) error {
+	return refusal(notDelivered, i18n.T(i18n.From(ctx), "rpc-errors.agy_eligibility"), map[string]any{
+		"reason": "agy_eligibility", "retryable": false,
+	})
+}
+
 func (n *Node) checkAgyStartup(ctx context.Context, pane, text string, exited *paneStartExit, welcome *agyWelcomeWatch) error {
+	if agyEligibilityFailed(text) {
+		return agyEligibilityRefusal(ctx)
+	}
 	if reason := startupErrorLine(text, "CLI error:", "error: invalid model selection", "Error: invalid model selection",
 		"Error: Antigravity", "Invalid effort:", "Unknown model:"); reason != "" {
 		return errors.New(reason)
@@ -253,6 +287,8 @@ func (n *Node) agyClearOverlay(ctx context.Context, pane, text string) error {
 	return nil
 }
 
+var errAgyEligibility = errors.New("Antigravity eligibility check failed")
+
 func (n *Node) agyWaitOverlayGone(ctx context.Context, pane string, waitReady bool) error {
 	deadline := time.Now().Add(agyTrustWait)
 	for {
@@ -267,6 +303,9 @@ func (n *Node) agyWaitOverlayGone(ctx context.Context, pane string, waitReady bo
 		text, err := n.readPane(ctx, pane, "visible", 40)
 		if err != nil {
 			continue
+		}
+		if agyEligibilityFailed(text) {
+			return errAgyEligibility
 		}
 		if agyTrustKeys(text) != nil || agyStartNotice(text) {
 			continue
