@@ -1493,6 +1493,8 @@ export class ClientModel {
   private knowledgeCachePendingSeq: number = 0;
   private knowledgeCachePendingKind: string = '';
   private knowledgeCacheRecoveryAfterSeq: number = -1;
+  private knowledgeCacheRecoveryEpoch: number = -1;
+  private knowledgeRecoveryAttemptedKinds: Set<string> = new Set<string>();
   private knowledgeCacheRecoveryGen: number = 0;
   private knowledgeCacheRecoveryScope: string = '';
   private knowledgeCacheRecoveryTarget: string = '';
@@ -2228,6 +2230,7 @@ export class ClientModel {
     this.resourceListSeq++;
     this.knowledgeCacheSeq++;
     this.knowledgeMutationEpoch++;
+    this.knowledgeRecoveryAttemptedKinds.clear();
     this.knowledgeCacheCommittedSeq = 0;
     this.knowledgeCacheCommittedKind = '';
     this.knowledgeCachePendingSeq = 0;
@@ -8472,11 +8475,21 @@ export class ClientModel {
     );
     if (matched) this.selected = matched;
   }
-  private armKnowledgeCacheRecovery(afterSeq: number, generation: number, scope: string, target: string, kind: string): void {
-    if (afterSeq >= this.knowledgeCacheRecoveryAfterSeq ||
+  private armKnowledgeCacheRecovery(
+    afterSeq: number,
+    mutationEpoch: number,
+    generation: number,
+    scope: string,
+    target: string,
+    kind: string
+  ): void {
+    if (this.knowledgeCacheRecoveryEpoch < 0 ||
       this.knowledgeCacheRecoveryGen !== generation ||
-      this.knowledgeCacheRecoveryScope !== scope) {
+      this.knowledgeCacheRecoveryScope !== scope ||
+      mutationEpoch > this.knowledgeCacheRecoveryEpoch ||
+      (mutationEpoch === this.knowledgeCacheRecoveryEpoch && afterSeq >= this.knowledgeCacheRecoveryAfterSeq)) {
       this.knowledgeCacheRecoveryAfterSeq = afterSeq;
+      this.knowledgeCacheRecoveryEpoch = mutationEpoch;
       this.knowledgeCacheRecoveryGen = generation;
       this.knowledgeCacheRecoveryScope = scope;
       this.knowledgeCacheRecoveryTarget = target;
@@ -8485,6 +8498,7 @@ export class ClientModel {
   }
   private clearKnowledgeCacheRecovery(): void {
     this.knowledgeCacheRecoveryAfterSeq = -1;
+    this.knowledgeCacheRecoveryEpoch = -1;
     this.knowledgeCacheRecoveryGen = 0;
     this.knowledgeCacheRecoveryScope = '';
     this.knowledgeCacheRecoveryTarget = '';
@@ -8492,25 +8506,48 @@ export class ClientModel {
   }
   private async recoverDelegatedKnowledgeCacheIfNeeded(failedSeq: number): Promise<void> {
     const afterSeq = this.knowledgeCacheRecoveryAfterSeq;
-    if (afterSeq < 0 || failedSeq <= afterSeq) return;
+    const recoveryEpoch = this.knowledgeCacheRecoveryEpoch;
+    if (afterSeq < 0 || recoveryEpoch < 0 || failedSeq <= afterSeq) return;
     const gen = this.knowledgeCacheRecoveryGen;
     const scope = this.knowledgeCacheRecoveryScope;
     const target = this.knowledgeCacheRecoveryTarget;
-    if (!this.owns(gen, scope)) {
+    if (!this.owns(gen, scope) || this.knowledgeMutationEpoch !== recoveryEpoch) {
       this.clearKnowledgeCacheRecovery();
       return;
     }
-    const kind = this.knowledgeKind;
-    if (this.knowledgeCacheCommittedSeq > afterSeq && this.knowledgeCacheCommittedKind === kind) {
+    const initialKind = this.knowledgeKind;
+    if (this.knowledgeCacheCommittedSeq > afterSeq && this.knowledgeCacheCommittedKind === initialKind) {
       this.clearKnowledgeCacheRecovery();
       return;
     }
-    const hasNewerPending = this.knowledgeCachePendingSeq > afterSeq &&
+    if (this.knowledgeRecoveryAttemptedKinds.has(initialKind)) {
+      this.clearKnowledgeCacheRecovery();
+      return;
+    }
+    const initialPending = this.knowledgeCachePendingSeq > afterSeq &&
       this.knowledgeCachePendingSeq === this.knowledgeCacheSeq &&
-      this.knowledgeCachePendingKind === kind;
-    if (hasNewerPending) return;
+      this.knowledgeCachePendingKind === initialKind;
+    if (initialPending) return;
     this.clearKnowledgeCacheRecovery();
-    await this.refreshUnfilteredKnowledgeCache(gen, scope, target, kind);
+    for (let hop = 0; hop < 2; hop++) {
+      if (!this.owns(gen, scope) || this.knowledgeMutationEpoch !== recoveryEpoch) return;
+      const kind = this.knowledgeKind;
+      if (this.knowledgeCacheCommittedSeq > afterSeq && this.knowledgeCacheCommittedKind === kind) return;
+      if (this.knowledgeRecoveryAttemptedKinds.has(kind)) return;
+      const hasNewerPending = this.knowledgeCachePendingSeq > afterSeq &&
+        this.knowledgeCachePendingSeq === this.knowledgeCacheSeq &&
+        this.knowledgeCachePendingKind === kind;
+      if (hasNewerPending) {
+        if (this.knowledgeCacheRecoveryAfterSeq < 0) {
+          this.armKnowledgeCacheRecovery(afterSeq, recoveryEpoch, gen, scope, target, kind);
+        }
+        return;
+      }
+      this.knowledgeRecoveryAttemptedKinds.add(kind);
+      await this.refreshUnfilteredKnowledgeCache(gen, scope, target, kind);
+      if (!this.owns(gen, scope) || this.knowledgeMutationEpoch !== recoveryEpoch) return;
+      if (this.knowledgeKind === kind) return;
+    }
   }
   private commitUnfilteredKnowledgeSnapshot(
     rows: ResourceRow[],
@@ -8574,42 +8611,44 @@ export class ClientModel {
     let kind = initialKind;
     let startedDirect = startedUnfiltered;
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (!this.owns(generation, scope)) return;
+      if (!this.owns(generation, scope) || this.knowledgeMutationEpoch !== mutationEpoch) return;
       const hasCommit = this.knowledgeCacheCommittedSeq > afterSeq && this.knowledgeCacheCommittedKind === kind;
+      if (hasCommit || this.knowledgeRecoveryAttemptedKinds.has(kind)) return;
       const hasCurrentPending = this.knowledgeCachePendingSeq > afterSeq &&
         this.knowledgeCachePendingSeq === this.knowledgeCacheSeq &&
         this.knowledgeCachePendingKind === kind;
       const directUnfilteredFailed = startedDirect &&
         this.knowledgeCacheSeq === afterSeq + 1 && !hasCurrentPending;
-      if (hasCommit || directUnfilteredFailed) return;
-      if (hasCurrentPending) {
-        this.armKnowledgeCacheRecovery(afterSeq, generation, scope, target, kind);
+      if (directUnfilteredFailed) {
+        this.knowledgeRecoveryAttemptedKinds.add(kind);
         return;
       }
-      this.armKnowledgeCacheRecovery(afterSeq, generation, scope, target, kind);
+      if (hasCurrentPending) {
+        this.armKnowledgeCacheRecovery(afterSeq, mutationEpoch, generation, scope, target, kind);
+        return;
+      }
+      this.armKnowledgeCacheRecovery(afterSeq, mutationEpoch, generation, scope, target, kind);
       const refreshSeq = this.knowledgeCacheSeq + 1;
       await this.refreshUnfilteredKnowledgeCache(generation, scope, target, kind, afterSeq);
-      if (!this.owns(generation, scope)) return;
+      if (!this.owns(generation, scope) || this.knowledgeMutationEpoch !== mutationEpoch) return;
       if (this.knowledgeKind !== kind) {
-        if (this.knowledgeCacheCommittedSeq > afterSeq && this.knowledgeCacheCommittedKind === this.knowledgeKind) return;
-        const ownsRecoverySlot = this.knowledgeCacheRecoveryAfterSeq === afterSeq &&
+        const nextKind = this.knowledgeKind;
+        if (this.knowledgeCacheCommittedSeq > afterSeq && this.knowledgeCacheCommittedKind === nextKind) return;
+        if (this.knowledgeRecoveryAttemptedKinds.has(nextKind)) return;
+        if (this.knowledgeCacheRecoveryAfterSeq === afterSeq &&
+          this.knowledgeCacheRecoveryEpoch === mutationEpoch &&
           this.knowledgeCacheRecoveryGen === generation &&
           this.knowledgeCacheRecoveryScope === scope &&
-          this.knowledgeCacheRecoveryKind === kind;
-        const abandonedKindCommitted = this.knowledgeMutationEpoch === mutationEpoch &&
-          this.knowledgeCacheRecoveryAfterSeq < 0 &&
-          this.knowledgeCacheCommittedSeq > afterSeq &&
-          this.knowledgeCacheCommittedKind === kind;
-        if (ownsRecoverySlot || abandonedKindCommitted) {
-          if (ownsRecoverySlot) this.clearKnowledgeCacheRecovery();
-          kind = this.knowledgeKind;
-          startedDirect = false;
-          continue;
+          this.knowledgeCacheRecoveryKind === kind) {
+          this.clearKnowledgeCacheRecovery();
         }
-        return;
+        kind = nextKind;
+        startedDirect = false;
+        continue;
       }
       if (this.knowledgeCacheCommittedSeq > afterSeq && this.knowledgeCacheCommittedKind === kind) return;
       if (this.knowledgeCacheRecoveryAfterSeq !== afterSeq ||
+        this.knowledgeCacheRecoveryEpoch !== mutationEpoch ||
         this.knowledgeCacheRecoveryGen !== generation ||
         this.knowledgeCacheRecoveryScope !== scope ||
         this.knowledgeCacheRecoveryKind !== kind) {
@@ -8619,12 +8658,14 @@ export class ClientModel {
         const stillHasCurrentPending = this.knowledgeCachePendingSeq > afterSeq &&
           this.knowledgeCachePendingSeq === this.knowledgeCacheSeq &&
           this.knowledgeCachePendingKind === kind;
-        if (!stillHasCurrentPending) {
+        if (!stillHasCurrentPending && !this.knowledgeRecoveryAttemptedKinds.has(kind)) {
+          this.knowledgeRecoveryAttemptedKinds.add(kind);
           this.clearKnowledgeCacheRecovery();
           await this.refreshUnfilteredKnowledgeCache(generation, scope, target, kind);
         }
         return;
       }
+      this.knowledgeRecoveryAttemptedKinds.add(kind);
       this.clearKnowledgeCacheRecovery();
       return;
     }
@@ -8848,6 +8889,7 @@ export class ClientModel {
       this.knowledgeCacheSeq++;
       postAckKnowledgeSeq = this.knowledgeCacheSeq;
       postAckMutationEpoch = ++this.knowledgeMutationEpoch;
+      this.knowledgeRecoveryAttemptedKinds.clear();
       this.clearKnowledgeCacheRecovery();
       if (affectsCommittedKnowledge) {
         this.committedFilteredRefreshSeq++;
@@ -8963,6 +9005,7 @@ export class ClientModel {
         postDeleteKnowledgeSeq = this.knowledgeCacheSeq;
         if (needsKnowledgeCacheReplacement) {
           postDeleteMutationEpoch = ++this.knowledgeMutationEpoch;
+          this.knowledgeRecoveryAttemptedKinds.clear();
           this.clearKnowledgeCacheRecovery();
         }
         if (affectsCommittedKnowledge) {
