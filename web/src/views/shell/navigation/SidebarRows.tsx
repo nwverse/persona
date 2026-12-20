@@ -586,15 +586,16 @@ function renamesInPlace(s: Session, shown: string, preferTab: boolean): boolean 
  *  as the title's room and drawn over its line's padding rather than taller than the line, so the row keeps its height
  *  and the text its place. */
 function RowTitleEditor({ session, title, onDone }: { session: Session; title: string; onDone: () => void }) {
-  const { input, value, setValue, commit, keys } = useTitleEditor(session, title, onDone);
+  const [value, setValue] = useState(title);
+  const field = useTitleEditor(session, title, value, onDone);
   return (
     <input
-      ref={input}
+      ref={field.input}
       value={value}
       aria-label={t("chat-chatview.rename_title")}
       onChange={(e) => setValue(e.target.value)}
-      onBlur={commit}
-      onKeyDown={keys}
+      onBlur={field.commit}
+      onKeyDown={field.keys}
       className="-my-0.75 -ml-1.5 h-6 min-w-0 flex-1 rounded-control bg-inset px-1.5 text-meta text-ink shadow-hairline outline-none"
     />
   );

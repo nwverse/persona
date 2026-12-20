@@ -1,7 +1,7 @@
 // The chat's ⋯ menu dialogs: session info, rename (the agent / its space), delete, close, and the header's permission mode.
 // Session info and Rename / Rename space / Delete load as chunks of their own, with their worktree cleanup beside them;
 // what stays here is what the first screen uses.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { api, errorText, HubTimeoutError, pastHub, sessionPath } from "../../lib/api";
 import { BYPASS_MODE, renameUnifiedBody } from "../../lib/session-actions";
 import { bypassRestarts } from "../../lib/header-mode";
@@ -53,10 +53,10 @@ export async function renameTitle(session: Session, title: string): Promise<bool
 }
 
 /** What the title's in-place field does (#5421, cindy's SessionRenameInput), in the chat's top bar and on a sidebar row
- *  (#36309), each drawing its own field and naming it "Rename": Enter or leaving the field (`commit`) saves, Esc (`keys`)
- *  cancels and keeps Esc from stopping the Agent. An unchanged or empty title saves nothing. */
-export function useTitleEditor(session: Session, title: string, onDone: () => void) {
-  const [value, setValue] = useState(title);
+ *  (#36309), each drawing its own field, naming it "Rename" and holding its text (`value`): it takes the focus with the
+ *  title selected; Enter or leaving the field (`commit`) saves, Esc (`keys`) cancels and keeps Esc from stopping the
+ *  Agent. An unchanged or empty title saves nothing. */
+export function useTitleEditor(session: Session, title: string, value: string, onDone: () => void) {
   const done = useRef(false);
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -81,7 +81,7 @@ export function useTitleEditor(session: Session, title: string, onDone: () => vo
       onDone();
     }
   };
-  return { input, value, setValue, commit, keys };
+  return { input, commit, keys };
 }
 
 /** The hub gives a mode call 90 seconds. Five more lets its own refusal arrive first; a lost response still ends Apply. */
