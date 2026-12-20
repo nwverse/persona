@@ -143,9 +143,7 @@ func (h *Manager) finishScreenHelper(m *Machine, token uint64, next screenHelper
 		}
 	}
 	cur.State, cur.Err = next.State, next.Err
-	if next.Version != "" {
-		cur.Version = next.Version
-	}
+	cur.Version = next.Version // the view shows it for "installed" and "external" only, and only when this run has one
 }
 
 // maybeInstallScreenHelper decides, after a desktop.status answer, whether m needs the release's helper. It returns at

@@ -158,6 +158,13 @@ func (r *helperRig) report(d *proto.Desktop) {
 	r.mu.Unlock()
 }
 
+// installFailure is the screen.helper_install answer from now on (nil: a version).
+func (r *helperRig) installFailure(err error) {
+	r.mu.Lock()
+	r.installErr = err
+	r.mu.Unlock()
+}
+
 // holdInstalls makes each install send a token to arrived when it reaches the node and wait for a token from hold
 // before it answers. Call it before the install it should hold.
 func (r *helperRig) holdInstalls() (arrived, hold chan struct{}) {
@@ -604,6 +611,16 @@ func helperRunToken(t *testing.T, m *Machine) uint64 {
 	return m.screenHelper.run
 }
 
+// helperCheckWindow reads, under m.mu, whether a run is in flight and the facts the last concluded check depended on.
+func helperCheckWindow(m *Machine) (running bool, key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.screenHelper == nil {
+		return false, ""
+	}
+	return m.screenHelper.running, m.screenHelper.CheckedKey
+}
+
 func waitHelperVersion(t *testing.T, m *Machine, want string) screenHelperView {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -679,15 +696,18 @@ func TestHubChecksACurrentHelperOncePerWindow(t *testing.T) {
 	<-arrived
 	hold <- struct{}{}
 	waitHelperState(t, m, "installed")
+	_, checked := helperCheckWindow(m)
+	if checked == "" {
+		t.Fatal("the first check recorded no facts: there is no window to stay inside")
+	}
 
-	// Three more inside the window: no lookup, no install.
+	// Three more inside the window: no run starts, the facts stay as they were, no lookup, no install. The lookups are
+	// held, so a run a broken throttle started would still be in flight here.
 	for i := 0; i < 3; i++ {
 		h.refreshDesktop(context.Background(), m)
 	}
-	select {
-	case <-arrived:
-		t.Fatalf("a refresh inside the check window looked the release up again (lookups = %d)", src.asked.Load())
-	case <-time.After(200 * time.Millisecond):
+	if running, key := helperCheckWindow(m); running || key != checked {
+		t.Fatalf("inside the window: a run is in flight = %v, checked key = %q, want no run and %q", running, key, checked)
 	}
 	if src.asked.Load() != 1 || rig.installCount() != 0 {
 		t.Fatalf("lookups = %d, installs = %d, want 1 and 0", src.asked.Load(), rig.installCount())
@@ -713,6 +733,30 @@ func TestHubChecksACurrentHelperOncePerWindow(t *testing.T) {
 	waitHelperState(t, m, "installed")
 	if src.asked.Load() != 3 || rig.installCount() != 1 {
 		t.Fatalf("after POST: lookups = %d, installs = %d, want 3 and 1", src.asked.Load(), rig.installCount())
+	}
+}
+
+// A version belongs to a helper that is there: when a later run reports an externally managed helper (the node
+// answers externally_managed, which passes no version), the view must not keep the version of the build the hub
+// installed before.
+func TestHubDropsTheInstalledVersionWhenTheNodeReportsExternal(t *testing.T) {
+	h := newTestManager(t)
+	h.opts.Devices = &fakeHelperSource{file: currentHelperFile()}
+	rig := newHelperRig(t, h, "w18", "windows", helperDesktop(nil), nil)
+
+	h.refreshDesktop(context.Background(), rig.machine)
+	if v := waitHelperState(t, rig.machine, "installed"); v.Version != "0.1.0" {
+		t.Fatalf("view = %+v, want the hub-installed version", v)
+	}
+
+	// The manual action asks again, and the node says the helper is managed elsewhere.
+	rig.installFailure(&rpc.Error{Code: "externally_managed", Message: "PERSONA_SCREEN_HELPER names the helper"})
+	mux := h.routes()
+	if code, _ := call(t, mux, "POST", "/api/v1/machines/w18/desktop/helper", h.cfg.Token, ""); code != 200 {
+		t.Fatalf("POST = %d, want 200", code)
+	}
+	if v := waitHelperState(t, rig.machine, "external"); v.Version != "" {
+		t.Fatalf("view = %+v, want no version for a helper the hub does not own", v)
 	}
 }
 
