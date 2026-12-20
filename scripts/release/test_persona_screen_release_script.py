@@ -15,10 +15,12 @@ LINKER = "x86_64-w64-mingw32-gcc"
 # The outside commands the script runs. A test PATH carries these and nothing else, so no real cargo,
 # rustc or mingw linker on the machine can leak into a test.
 TOOLS = ("mkdir", "cp", "chmod", "rm", "dirname")
-# A stub cargo that "builds" the exe into CARGO_TARGET_DIR and records the RUSTFLAGS it was given.
+# A stub cargo that "builds" the exe into CARGO_TARGET_DIR and records the RUSTFLAGS and the target
+# directory it was given when asked.
 BUILD_OK = f"""mkdir -p "$CARGO_TARGET_DIR/{TARGET}/release"
 echo stub > "$CARGO_TARGET_DIR/{TARGET}/release/persona-screen.exe"
 [ -z "$PS_TEST_RECORD" ] || echo "$RUSTFLAGS" > "$PS_TEST_RECORD"
+[ -z "$PS_TEST_TARGET_RECORD" ] || echo "$CARGO_TARGET_DIR" > "$PS_TEST_TARGET_RECORD"
 exit 0"""
 
 
@@ -81,9 +83,19 @@ class PersonaScreenReleaseScript(unittest.TestCase):
         self.assertEqual(lines[-1], summary, out)
         self.assertEqual([line for line in lines if line.startswith("SCREEN-RELEASE:")], [summary], out)
 
+    def assert_refused(self, r, path):
+        """A refused target directory is a failed build: exit 1, an error naming the path and why, no artifact."""
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 1, out)
+        self.assertIn(str(path), out)
+        self.assertIn("would carry this computer's paths", out)
+        self.assert_summary(r, "0 built, 0 skipped, 1 failed")
+        self.assertFalse((self.out / "persona-screen-windows-amd64.exe").exists())
+
     def copy_script_to_tmp_crate(self):
-        """A copy of the script in <tmp>/native/persona-screen, so a build writes only under the temp dir."""
-        crate = self.tmp / "native" / "persona-screen"
+        """A copy of the script in <tmp>/checkout/native/persona-screen, so the checkout, $HOME and $TMPDIR are
+        separate directories and a build writes only under the temp dir."""
+        crate = self.tmp / "checkout" / "native" / "persona-screen"
         crate.mkdir(parents=True)
         script = crate / "release.sh"
         shutil.copy2(SCRIPT, script)
@@ -146,20 +158,81 @@ class PersonaScreenReleaseScript(unittest.TestCase):
         self.assert_summary(r, "0 built, 0 skipped, 1 failed")
 
     def test_relative_target_dir_is_used_for_both_the_build_and_the_copy(self):
+        """A relative CARGO_TARGET_DIR is read against the crate directory, as cargo does, not the caller's cwd."""
         crate, script = self.copy_script_to_tmp_crate()
         bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        record = self.tmp / "target-dir-relative"
         r = self.run_script(
-            "windows/amd64", path=bindir, env={"CARGO_TARGET_DIR": "rel-target"}, script=script,
+            "windows/amd64", path=bindir, script=script,
+            env={"CARGO_TARGET_DIR": "../../../outside-target", "PS_TEST_TARGET_RECORD": str(record)},
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assert_summary(r, "1 built, 0 skipped")
-        self.assertTrue((crate / "rel-target" / TARGET / "release" / "persona-screen.exe").is_file())
+        # <tmp>/checkout/native/persona-screen/../../../outside-target is <tmp>/outside-target.
+        expected = (crate / ".." / ".." / ".." / "outside-target").resolve()
+        self.assertEqual(expected, (self.tmp / "outside-target").resolve())
+        self.assertEqual(record.read_text().strip(), str(expected))
+        self.assertTrue((expected / TARGET / "release" / "persona-screen.exe").is_file())
         self.assertTrue((self.out / "persona-screen-windows-amd64.exe").is_file())
+
+    def test_unset_target_dir_is_neutral_outside_checkout_and_home(self):
+        _, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        record = self.tmp / "target-dir-default"
+        r = self.run_script(
+            "windows/amd64", path=bindir, script=script, env={"PS_TEST_TARGET_RECORD": str(record)},
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assert_summary(r, "1 built, 0 skipped")
+        target_dir = record.read_text().strip()
+        self.assertTrue(os.path.isabs(target_dir), target_dir)
+        self.assertEqual(target_dir, str((self.tmp / "persona-screen-target").resolve()))
+        for private in ((self.tmp / "checkout").resolve(), self.home.resolve()):
+            self.assertFalse(
+                target_dir == str(private) or target_dir.startswith(str(private) + "/"),
+                f"{target_dir} is inside {private}",
+            )
+
+    def test_target_dir_inside_checkout_is_refused(self):
+        crate, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        inside = crate / "target"
+        r = self.run_script(
+            "windows/amd64", path=bindir, script=script, env={"CARGO_TARGET_DIR": str(inside)},
+        )
+        self.assert_refused(r, inside.resolve())
+
+    def test_relative_target_dir_inside_checkout_is_refused(self):
+        crate, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        r = self.run_script(
+            "windows/amd64", path=bindir, script=script, env={"CARGO_TARGET_DIR": "rel-target"},
+        )
+        self.assert_refused(r, (crate / "rel-target").resolve())
+
+    def test_target_dir_inside_home_is_refused(self):
+        _, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        inside = self.home / "ps-target"
+        r = self.run_script(
+            "windows/amd64", path=bindir, script=script, env={"CARGO_TARGET_DIR": str(inside)},
+        )
+        self.assert_refused(r, inside.resolve())
+
+    def test_symlink_that_resolves_into_the_checkout_is_refused(self):
+        crate, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        hidden = crate / "hidden-target"
+        hidden.mkdir()
+        link = self.tmp / "looks-neutral"
+        link.symlink_to(hidden)
+        r = self.run_script("windows/amd64", path=bindir, script=script, env={"CARGO_TARGET_DIR": str(link)})
+        self.assert_refused(r, hidden.resolve())
 
     def test_home_remap_is_first_and_absent_when_home_is_empty(self):
         _, script = self.copy_script_to_tmp_crate()
         bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
-        repo = self.tmp.resolve()
+        repo = (self.tmp / "checkout").resolve()
 
         record = self.tmp / "rustflags-with-home"
         r = self.run_script("windows/amd64", path=bindir, env={"PS_TEST_RECORD": str(record)}, script=script)

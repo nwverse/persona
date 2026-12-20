@@ -8,6 +8,12 @@
 # the script exits 0: a release never waits for a missing helper toolchain. The last line is
 # "SCREEN-RELEASE: <n> built, <m> skipped". Exits 1 only when a build that could run failed.
 #
+# The build goes to CARGO_TARGET_DIR, or to ${TMPDIR:-/tmp}/persona-screen-target when that is unset. A relative
+# CARGO_TARGET_DIR is read against the crate directory, as cargo does. A target directory that resolves inside the
+# repository checkout or inside $HOME is refused and counted as a failed build (exit 1): rustc writes that path into
+# the import-library symbol names, which --remap-path-prefix cannot rewrite, so the binary would carry this
+# computer's paths (scripts/release/check_bundle_privacy.py rejects it).
+#
 # Paths of this computer (the home directory, the checkout) are cut from the binary's panic locations
 # (--remap-path-prefix), so it carries nothing private (scripts/release/check_bundle_privacy.py).
 set -uo pipefail
@@ -37,12 +43,60 @@ main() {
   [ "$failed" -eq 0 ]
 }
 
+# physical <absolute path>: the path with symlinks resolved, as `cd <path> && pwd -P`, for a path that need not
+# exist yet: the deepest existing ancestor is resolved and the missing tail is appended.
+physical() {
+  local path="$1" rest="" base
+  case "$path" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  while [ ! -d "$path" ]; do
+    rest="${path##*/}${rest:+/$rest}"
+    path="${path%/*}"
+    [ -n "$path" ] || { path="/"; break; }
+  done
+  base="$(cd "$path" 2>/dev/null && pwd -P)" || return 1
+  [ -n "$rest" ] || { echo "$base"; return 0; }
+  echo "${base%/}/$rest"
+}
+
 # build_one <crate dir> <out dir> <os>/<arch>: 0 built, 2 skipped (this computer cannot), 1 failed.
 build_one() {
-  local dir="$1" out="$2" os="${3%/*}" arch="${3#*/}" target log repo sysroot target_dir remap
+  local dir="$1" out="$2" os="${3%/*}" arch="${3#*/}" target log repo sysroot target_dir resolved home private remap
   if [ "$os" != windows ] || [ "$arch" != amd64 ]; then
     echo "note: persona-screen $os/$arch: no build (Windows amd64 only)"
     return 2
+  fi
+  repo="$(cd "$dir/../.." && pwd -P)" || return 1
+  # One absolute, symlink-free build directory, used for both cargo and the copy below. Without CARGO_TARGET_DIR the
+  # build goes to a neutral directory, never into the checkout: rustc writes the target directory's path into the
+  # import-library symbol names and --remap-path-prefix does not rewrite those.
+  target_dir="${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/persona-screen-target}"
+  # cargo reads a relative CARGO_TARGET_DIR against the crate directory; make it absolute so the copy agrees.
+  case "$target_dir" in
+    /*) ;;
+    *) target_dir="$dir/$target_dir" ;;
+  esac
+  if ! resolved="$(physical "$target_dir")"; then
+    echo "persona-screen $os/$arch: FAILED (cannot resolve target directory $target_dir)"
+    return 1
+  fi
+  target_dir="$resolved"
+  home=""
+  [ -z "${HOME:-}" ] || { home="$(physical "$HOME")" || home="${HOME%/}"; }
+  private=""
+  case "$target_dir" in
+    "$repo" | "$repo"/*) private="the repository checkout ($repo)" ;;
+  esac
+  if [ -z "$private" ] && [ -n "$home" ]; then
+    case "$target_dir" in
+      "$home" | "$home"/*) private="the home directory ($home)" ;;
+    esac
+  fi
+  if [ -n "$private" ]; then
+    echo "persona-screen $os/$arch: FAILED: target directory $target_dir is inside $private; the binary would carry this computer's paths, so set CARGO_TARGET_DIR outside the checkout and outside your home directory"
+    return 1
   fi
   if ! command -v cargo >/dev/null 2>&1; then
     echo "note: persona-screen $os/$arch: no Rust toolchain here (install rustup)"
@@ -63,16 +117,9 @@ build_one() {
     echo "note: persona-screen $os/$arch: needs the mingw-w64 linker x86_64-w64-mingw32-gcc"
     return 2
   fi
-  repo="$(cd "$dir/../.." && pwd -P)"
   # rustc keeps the last matching remap, so the checkout is remapped after (and wins over) the home directory.
   remap="--remap-path-prefix=$repo=."
   [ -z "${HOME:-}" ] || remap="--remap-path-prefix=$HOME=~ $remap"
-  # cargo reads a relative CARGO_TARGET_DIR against the crate directory; make it absolute so the copy agrees.
-  target_dir="${CARGO_TARGET_DIR:-$dir/target}"
-  case "$target_dir" in
-    /*) ;;
-    *) target_dir="$dir/$target_dir" ;;
-  esac
   # The build's output stays out of <out dir>: the release scans everything there for private values.
   log="${TMPDIR:-/tmp}/persona-screen-$os-$arch-$$.log"
   if ! (cd "$dir" && RUSTFLAGS="${RUSTFLAGS:-} $remap -C target-feature=+crt-static" \
