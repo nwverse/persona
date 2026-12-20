@@ -1,6 +1,10 @@
 package proto
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
 
 // The hub announces a desktop report when its video channel changes: a helper that appears or goes, or changes what
 // it can encode or whether capture is granted.
@@ -28,5 +32,25 @@ func TestScreenVideoEqual(t *testing.T) {
 		if base.Equal(other) {
 			t.Fatalf("a change of %s is a change", name)
 		}
+	}
+}
+
+// The helper identity rides desktop.status: absent when none is installed, kept through JSON when it is.
+func TestScreenVideoHelperJSON(t *testing.T) {
+	none := &ScreenVideo{Version: 1, Codecs: []string{"h264"}, Permission: "granted"}
+	if b, err := json.Marshal(none); err != nil || strings.Contains(string(b), "helper") {
+		t.Fatalf("no helper must be omitted: %s, %v", b, err)
+	}
+	with := &ScreenVideo{Version: 1, Helper: &ScreenVideoHelper{Version: "0.1.0", SHA256: "abc", Managed: "hub"}}
+	b, err := json.Marshal(with)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back ScreenVideo
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Helper == nil || *back.Helper != *with.Helper {
+		t.Fatalf("helper round-trip: %+v", back.Helper)
 	}
 }

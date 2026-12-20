@@ -87,7 +87,13 @@ func withInstallSandbox(t *testing.T) string {
 	streamHelperRename = os.Rename
 	streamSidecarRename = os.Rename
 	streamHelperBusy = func(error) bool { return false }
-	screenStreamHelper = func() string { return "" }
+	// The sandbox has no helper of its own, but PERSONA_SCREEN_HELPER still names one, as it does on a real computer.
+	screenStreamHelper = func() string {
+		if p := strings.TrimSpace(os.Getenv(screenStreamHelperEnv)); p != "" && streamHelperFile(p) {
+			return p
+		}
+		return ""
+	}
 	streamHelperSupported = func() bool { return true }
 	_ = os.Unsetenv(screenStreamHelperEnv)
 	t.Cleanup(func() {
@@ -1216,4 +1222,272 @@ func TestStreamHelperInstallClassifiesTheSwapErrorBeforeTheEndedContext(t *testi
 			}
 		})
 	}
+}
+
+func TestStreamScreenVideoReportCarriesTheHubInstalledHelper(t *testing.T) {
+	withInstallSandbox(t)
+	src, closeSrv := serveHelper(t, gzipForTest(t, []byte("MZ fake helper")))
+	defer closeSrv()
+	if _, err := streamHelperInstall(context.Background(), src); err != nil {
+		t.Fatal(err)
+	}
+	streamPreflightForTest = func(context.Context, string) streamPreflightAnswer {
+		return streamPreflightAnswer{permission: "granted", codecs: []string{"h264"}}
+	}
+	old := screenStreamHelper
+	screenStreamHelper = func() string { return streamHelperTarget() }
+	t.Cleanup(func() {
+		streamPreflightForTest = runStreamPreflight
+		screenStreamHelper = old
+	})
+
+	video := streamScreenVideoReport(context.Background())
+	if video == nil || video.Helper == nil || video.Helper.Managed != "hub" || video.Helper.Version != "0.1.0" || video.Helper.SHA256 != src.BinarySHA256 {
+		t.Fatalf("video = %+v", video)
+	}
+}
+
+func TestStreamScreenVideoReportMarksAnExternalHelper(t *testing.T) {
+	dir := withInstallSandbox(t)
+	external := filepath.Join(dir, "custom-screen.exe")
+	if err := os.WriteFile(external, []byte("MZ custom"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(screenStreamHelperEnv, external)
+	streamHelperVersion = func(context.Context, string) (string, error) { return "persona-screen 9.9.9 (wire 1)", nil }
+	streamPreflightForTest = func(context.Context, string) streamPreflightAnswer {
+		return streamPreflightAnswer{permission: "granted", codecs: []string{"h264"}}
+	}
+	t.Cleanup(func() { streamPreflightForTest = runStreamPreflight })
+
+	video := streamScreenVideoReport(context.Background())
+	if video == nil || video.Helper == nil || video.Helper.Managed != "external" || video.Helper.Version != "9.9.9" || video.Helper.SHA256 == "" {
+		t.Fatalf("video = %+v", video)
+	}
+}
+
+// The hub decides whether to install by comparing the reported sha256 with the release's, so a sidecar that no longer
+// describes the binary on disk must report no identity instead of vouching for a stale hash.
+func TestStreamScreenVideoReportIgnoresASidecarTheBinaryDisagreesWith(t *testing.T) {
+	withInstallSandbox(t)
+	src, closeSrv := serveHelper(t, gzipForTest(t, []byte("MZ fake helper")))
+	defer closeSrv()
+	if _, err := streamHelperInstall(context.Background(), src); err != nil {
+		t.Fatal(err)
+	}
+	// The binary in the helper copy directory was replaced; the sidecar still describes the previous one.
+	if err := os.WriteFile(streamHelperTarget(), []byte("MZ another build, other bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	streamPreflightForTest = func(context.Context, string) streamPreflightAnswer {
+		return streamPreflightAnswer{permission: "granted", codecs: []string{"h264"}}
+	}
+	old := screenStreamHelper
+	screenStreamHelper = func() string { return streamHelperTarget() }
+	t.Cleanup(func() {
+		streamPreflightForTest = runStreamPreflight
+		screenStreamHelper = old
+	})
+
+	video := streamScreenVideoReport(context.Background())
+	if video == nil || video.Helper != nil {
+		t.Fatalf("video = %+v, want a channel with no helper identity", video)
+	}
+}
+
+// Without a record that says which build the binary is, its origin is unknown and nothing is reported.
+func TestStreamScreenVideoReportOmitsTheHelperWhenTheSidecarSaysNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sidecar string
+	}{
+		{"no sidecar", ""},
+		{"a sidecar without a sha256", "{\"version\":\"0.1.0\"}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withInstallSandbox(t)
+			if err := os.WriteFile(streamHelperTarget(), []byte("MZ fake helper"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.sidecar != "" {
+				if err := os.WriteFile(streamHelperSidecarPath(), []byte(tc.sidecar), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			streamPreflightForTest = func(context.Context, string) streamPreflightAnswer {
+				return streamPreflightAnswer{permission: "granted", codecs: []string{"h264"}}
+			}
+			old := screenStreamHelper
+			screenStreamHelper = func() string { return streamHelperTarget() }
+			t.Cleanup(func() {
+				streamPreflightForTest = runStreamPreflight
+				screenStreamHelper = old
+			})
+
+			video := streamScreenVideoReport(context.Background())
+			if video == nil || video.Helper != nil {
+				t.Fatalf("video = %+v, want a channel with no helper identity", video)
+			}
+		})
+	}
+}
+
+// desktop.status is asked often: for a binary that has not changed the hash and the version probe are done once.
+func TestStreamScreenVideoReportCachesTheHelperIdentity(t *testing.T) {
+	dir := withInstallSandbox(t)
+	external := filepath.Join(dir, "custom-screen.exe")
+	if err := os.WriteFile(external, []byte("MZ custom"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(screenStreamHelperEnv, external)
+	var probes, hashes atomic.Int32
+	streamHelperVersion = func(context.Context, string) (string, error) {
+		probes.Add(1)
+		return "persona-screen 9.9.9 (wire 1)", nil
+	}
+	oldDigest := streamHelperDigest
+	streamHelperDigest = func(path string) (string, int64, error) {
+		hashes.Add(1)
+		return oldDigest(path)
+	}
+	streamPreflightForTest = func(context.Context, string) streamPreflightAnswer {
+		return streamPreflightAnswer{permission: "granted", codecs: []string{"h264"}}
+	}
+	t.Cleanup(func() {
+		streamPreflightForTest = runStreamPreflight
+		streamHelperDigest = oldDigest
+	})
+
+	want := sha256.Sum256([]byte("MZ custom"))
+	for i := 0; i < 2; i++ {
+		video := streamScreenVideoReport(context.Background())
+		if video == nil || video.Helper == nil || video.Helper.Managed != "external" ||
+			video.Helper.Version != "9.9.9" || video.Helper.SHA256 != hex.EncodeToString(want[:]) {
+			t.Fatalf("report %d: video = %+v", i+1, video)
+		}
+	}
+	if probes.Load() != 1 || hashes.Load() != 1 {
+		t.Fatalf("two asks of an unchanged binary: %d probes, %d hashes; want one of each", probes.Load(), hashes.Load())
+	}
+}
+
+// A binary with other bytes is learned again: the report carries the new hash and the new version.
+func TestStreamScreenVideoReportForgetsAReplacedHelper(t *testing.T) {
+	dir := withInstallSandbox(t)
+	external := filepath.Join(dir, "custom-screen.exe")
+	if err := os.WriteFile(external, []byte("MZ custom"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(screenStreamHelperEnv, external)
+	var probes, hashes atomic.Int32
+	version := "9.9.9"
+	streamHelperVersion = func(context.Context, string) (string, error) {
+		probes.Add(1)
+		return fmt.Sprintf("persona-screen %s (wire %d)", version, screenVideoVersion), nil
+	}
+	oldDigest := streamHelperDigest
+	streamHelperDigest = func(path string) (string, int64, error) {
+		hashes.Add(1)
+		return oldDigest(path)
+	}
+	streamPreflightForTest = func(context.Context, string) streamPreflightAnswer {
+		return streamPreflightAnswer{permission: "granted", codecs: []string{"h264"}}
+	}
+	t.Cleanup(func() {
+		streamPreflightForTest = runStreamPreflight
+		streamHelperDigest = oldDigest
+	})
+
+	first := sha256.Sum256([]byte("MZ custom"))
+	if video := streamScreenVideoReport(context.Background()); video == nil || video.Helper == nil ||
+		video.Helper.Version != "9.9.9" || video.Helper.SHA256 != hex.EncodeToString(first[:]) {
+		t.Fatalf("first video = %+v", video)
+	}
+
+	// A new build lands on the same path with other bytes (another size) and says another version.
+	replacement := []byte("MZ a different build")
+	if err := os.WriteFile(external, replacement, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	version = "9.9.10"
+
+	second := sha256.Sum256(replacement)
+	video := streamScreenVideoReport(context.Background())
+	if video == nil || video.Helper == nil || video.Helper.Version != "9.9.10" || video.Helper.SHA256 != hex.EncodeToString(second[:]) {
+		t.Fatalf("second video = %+v", video)
+	}
+	if probes.Load() != 2 || hashes.Load() != 2 {
+		t.Fatalf("after the replacement: %d probes, %d hashes; want two of each", probes.Load(), hashes.Load())
+	}
+}
+
+// A hash or probe that failed is not remembered: the next status answer tries again.
+func TestStreamScreenVideoReportDoesNotCacheAFailedIdentityStep(t *testing.T) {
+	t.Run("probe", func(t *testing.T) {
+		dir := withInstallSandbox(t)
+		external := filepath.Join(dir, "custom-screen.exe")
+		if err := os.WriteFile(external, []byte("MZ custom"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(screenStreamHelperEnv, external)
+		var probes atomic.Int32
+		streamHelperVersion = func(context.Context, string) (string, error) {
+			if probes.Add(1) == 1 {
+				return "", errors.New("the probe did not run")
+			}
+			return "persona-screen 9.9.9 (wire 1)", nil
+		}
+		streamPreflightForTest = func(context.Context, string) streamPreflightAnswer {
+			return streamPreflightAnswer{permission: "granted", codecs: []string{"h264"}}
+		}
+		t.Cleanup(func() { streamPreflightForTest = runStreamPreflight })
+
+		if video := streamScreenVideoReport(context.Background()); video == nil || video.Helper == nil || video.Helper.Version != "" || video.Helper.SHA256 == "" {
+			t.Fatalf("after a failed probe: video = %+v", video)
+		}
+		video := streamScreenVideoReport(context.Background())
+		if video == nil || video.Helper == nil || video.Helper.Version != "9.9.9" {
+			t.Fatalf("after the retry: video = %+v", video)
+		}
+		if probes.Load() != 2 {
+			t.Fatalf("probes = %d, want a retry", probes.Load())
+		}
+	})
+	t.Run("hash", func(t *testing.T) {
+		withInstallSandbox(t)
+		src, closeSrv := serveHelper(t, gzipForTest(t, []byte("MZ fake helper")))
+		defer closeSrv()
+		if _, err := streamHelperInstall(context.Background(), src); err != nil {
+			t.Fatal(err)
+		}
+		var hashes atomic.Int32
+		oldDigest := streamHelperDigest
+		streamHelperDigest = func(path string) (string, int64, error) {
+			if hashes.Add(1) == 1 {
+				return "", 0, errors.New("the binary could not be read")
+			}
+			return oldDigest(path)
+		}
+		streamPreflightForTest = func(context.Context, string) streamPreflightAnswer {
+			return streamPreflightAnswer{permission: "granted", codecs: []string{"h264"}}
+		}
+		old := screenStreamHelper
+		screenStreamHelper = func() string { return streamHelperTarget() }
+		t.Cleanup(func() {
+			streamPreflightForTest = runStreamPreflight
+			screenStreamHelper = old
+			streamHelperDigest = oldDigest
+		})
+
+		if video := streamScreenVideoReport(context.Background()); video == nil || video.Helper != nil {
+			t.Fatalf("after a failed hash: video = %+v, want no helper identity", video)
+		}
+		video := streamScreenVideoReport(context.Background())
+		if video == nil || video.Helper == nil || video.Helper.Managed != "hub" || video.Helper.SHA256 != src.BinarySHA256 {
+			t.Fatalf("after the retry: video = %+v", video)
+		}
+		if hashes.Load() != 2 {
+			t.Fatalf("hashes = %d, want a retry", hashes.Load())
+		}
+	})
 }
