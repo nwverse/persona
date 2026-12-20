@@ -2726,9 +2726,10 @@ request: the phone, the web; not the watch, pairing tokens or extension tokens; 
   before it is compressed. On the repository's mock data a page load's span batch was 448,630 bytes (20,121 gzipped)
   and a first replay segment 617,422 bytes (82,951 gzipped).
 - **Items forwarded**: `event`, `transaction`, `span`, `session`, `sessions`, `client_report`, `profile`,
-  `profile_chunk`, and a replay's `replay_event` and `replay_recording` (masked and scrubbed by the app).
-  Any other item (attachments such as screenshots or view hierarchies, feedback, logs,
-  metrics, check-ins) is dropped without an error; an envelope with nothing left is answered as forwarded. The
+  `profile_chunk`, a replay's `replay_event` and `replay_recording` (masked and scrubbed by the app), and
+  `trace_metric`, the SDK's own metrics (a name, a number and the few attributes the SDK
+  sets, such as the web SDK's back/forward cache restores; #36371). Any other item (attachments such as screenshots or
+  view hierarchies, feedback, logs, check-ins) is dropped without an error; an envelope with nothing left is answered as forwarded. The
   envelope header's `dsn` is dropped: the DSN an SDK needs in order to start is a placeholder of the app's own. An
   envelope over 64 KiB goes to the backend gzipped.
 - **Limits**: each device at most 120 envelopes and 24 MiB (as sent) a clock minute; beyond that `429` with
@@ -6638,6 +6639,11 @@ while it exports traces itself, about every 10 seconds.
   Claude is answered only once the node has looked for it in Claude's transcript, so its span runs on past
   `input_written` to `transcript_confirmed` (the transcript showed it) or `transcript_unconfirmed` (the look's window
   ran out without it).
+  An assistant send a runtime runs has `runtime_called` and `runtime_answered` around the node's `session.send` to it,
+  and between them the marks the runtime gave in its answer (`runtime_turn`, `runtime_credentials`, `runtime_worker`,
+  `runtime_process`, `runtime_session`, `runtime_sent`; the driver's `send` in
+  [runtimes.md](../integrations/runtimes.md)), each placed back from `runtime_answered` by how long before its answer it
+  came.
 - **Egress.** A span goes through the node's telemetry egress before it waits: an unlisted name or attribute key, or a
   value of the wrong kind, never leaves the node (`server/internal/telemetry`). The manager checks and exports what
   it takes under `persona-node`.
