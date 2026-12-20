@@ -1872,3 +1872,169 @@ test('P2-R14-01 & P2-R14-02: reset releases resourceListBusy and superseded muta
     stopClientTimers(mPutErr);
   }
 });
+
+test('P2-R15-01: unified post-mutation reconciliation covers same-kind races, search preservation, cross-kind ownership, and error isolation', async () => {
+  const makeRow = (id, kind, extra = {}) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', ...extra }, kind);
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // 1. Delayed knowledge DELETE vs newer same-kind GET completing BEFORE delete ack
+  const mBefore = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const k1 = makeRow('k-1', 'knowledge', { title: 'Doc 1' });
+    mBefore.resourceRows = [k1];
+    mBefore.knowledge = [k1];
+    let resolveRemove;
+    let deleted = false;
+    mBefore.repo = () => ({
+      remove: () => new Promise((r) => { resolveRemove = () => { deleted = true; r(undefined); }; }),
+      knowledge: async () => (deleted ? [] : [k1])
+    });
+    const delTask = mBefore.deleteResource(k1);
+    // Newer same-kind GET completes BEFORE delete ack with pre-delete [k-1]
+    await mBefore.listResources('knowledge');
+    assert.equal(mBefore.resourceRows.length, 1);
+    resolveRemove(undefined);
+    assert.equal(await delTask, true);
+    assert.equal(mBefore.resourceRows.length, 0, 'P2-R15-01(1): post-delete refresh must clear k-1 after pre-delete GET completed');
+  } finally {
+    stopClientTimers(mBefore);
+  }
+
+  // 2. Delayed knowledge DELETE vs newer same-kind GET completing AFTER delete ack
+  const mAfter = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const k1 = makeRow('k-1', 'knowledge', { title: 'Doc 1' });
+    mAfter.resourceRows = [k1];
+    let resolveRemove;
+    let resolveStaleGet;
+    let getCalls = 0;
+    mAfter.repo = () => ({
+      remove: () => new Promise((r) => { resolveRemove = r; }),
+      knowledge: () => {
+        getCalls++;
+        if (getCalls === 1) return new Promise((r) => { resolveStaleGet = r; });
+        return Promise.resolve([]);
+      }
+    });
+    const delTask = mAfter.deleteResource(k1);
+    const staleListTask = mAfter.listResources('knowledge');
+    resolveRemove(undefined);
+    assert.equal(await delTask, true);
+    assert.equal(mAfter.resourceRows.length, 0);
+    // Stale pre-delete GET resolves AFTER delete ack -> must be fenced!
+    resolveStaleGet([k1]);
+    await staleListTask;
+    assert.equal(mAfter.resourceRows.length, 0, 'P2-R15-01(2): stale pre-delete GET must not resurrect k-1');
+  } finally {
+    stopClientTimers(mAfter);
+  }
+
+  // 3. Equivalent inbox PUT and knowledge PUT (saveKnowledge) racing newer same-kind pre-mutation GET
+  const mInboxPut = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldIn = makeRow('in-1', 'inbox', { title: 'Old' });
+    const newIn = makeRow('in-1', 'inbox', { title: 'New' });
+    mInboxPut.resourceRows = [oldIn];
+    let resolveSave;
+    let saved = false;
+    mInboxPut.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = () => { saved = true; r(undefined); }; }),
+      inbox: async () => (saved ? [newIn] : [oldIn])
+    });
+    const saveTask = mInboxPut.saveResource(oldIn, 'New', '', false);
+    await mInboxPut.listResources('inbox');
+    assert.equal(mInboxPut.resourceRows[0]?.title, 'Old');
+    resolveSave(undefined);
+    assert.equal(await saveTask, true);
+    assert.equal(mInboxPut.resourceRows[0]?.title, 'New', 'P2-R15-01(3): inbox PUT reconciles newer same-kind GET');
+  } finally {
+    stopClientTimers(mInboxPut);
+  }
+
+  const mKnowPut = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeRow('k-1', 'knowledge', { title: 'Old', tags: 'a' });
+    const newK = makeRow('k-1', 'knowledge', { title: 'Old', tags: 'b' });
+    mKnowPut.resourceRows = [oldK];
+    let resolveSave;
+    let saved = false;
+    mKnowPut.repo = () => ({
+      saveKnowledge: () => new Promise((r) => { resolveSave = () => { saved = true; r(undefined); }; }),
+      knowledge: async () => (saved ? [newK] : [oldK])
+    });
+    const saveTask = mKnowPut.saveKnowledge(oldK, 'b', 'high');
+    await mKnowPut.listResources('knowledge');
+    resolveSave(undefined);
+    assert.equal(await saveTask, true);
+    assert.equal(mKnowPut.resourceRows[0]?.data().tags, 'b', 'P2-R15-01(3): knowledge PUT reconciles newer same-kind GET');
+  } finally {
+    stopClientTimers(mKnowPut);
+  }
+
+  // 4a. Knowledge search filter preservation across delayed knowledge DELETE
+  const mSearch = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const k1 = makeRow('k-1', 'knowledge', { title: 'filter hit' });
+    const seenQueries = [];
+    let resolveRemove;
+    let deleted = false;
+    mSearch.repo = () => ({
+      remove: () => new Promise((r) => { resolveRemove = () => { deleted = true; r(undefined); }; }),
+      knowledge: async (_kind, query) => {
+        seenQueries.push(query);
+        return deleted ? [] : [k1];
+      }
+    });
+    const delTask = mSearch.deleteResource(k1);
+    await mSearch.searchKnowledge('filter');
+    assert.equal(mSearch.resourceRows.length, 1);
+    resolveRemove(undefined);
+    assert.equal(await delTask, true);
+    assert.deepEqual(seenQueries, ['filter', 'filter'], 'P2-R15-01(4a): search filter preserved during post-delete reconciliation');
+    assert.equal(mSearch.resourceRows.length, 0);
+  } finally {
+    stopClientTimers(mSearch);
+  }
+
+  // 4b. Cross-kind view ownership: delayed knowledge DELETE after switching to inbox does NOT reclaim inbox
+  const mCross = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const k1 = makeRow('k-1', 'knowledge', { title: 'Doc 1' });
+    const in1 = makeRow('in-1', 'inbox', { title: 'Inbox 1' });
+    let resolveRemove;
+    let knowCalls = 0;
+    mCross.repo = () => ({
+      remove: () => new Promise((r) => { resolveRemove = r; }),
+      inbox: async () => [in1],
+      knowledge: async () => { knowCalls++; return []; }
+    });
+    const delTask = mCross.deleteResource(k1);
+    await mCross.listResources('inbox');
+    resolveRemove(undefined);
+    assert.equal(await delTask, true);
+    assert.equal(knowCalls, 0, 'P2-R15-01(4b): cross-kind switch must not trigger knowledge list takeover');
+    assert.equal(mCross.resourceRows[0]?.id, 'in-1');
+  } finally {
+    stopClientTimers(mCross);
+  }
+
+  // 5. Post-write reconciliation failure on same-kind knowledge DELETE & inbox PUT still returns true
+  const mErr = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const k1 = makeRow('k-1', 'knowledge', { title: 'Doc 1' });
+    const in1 = makeRow('in-1', 'inbox', { title: 'Inbox 1' });
+    mErr.repo = () => ({
+      remove: async () => {},
+      knowledge: async () => { throw new Error('know_get_down'); },
+      save: async () => {},
+      inbox: async () => { throw new Error('inbox_get_down'); }
+    });
+    assert.equal(await mErr.deleteResource(k1), true, 'P2-R15-01(5): knowledge DELETE stays true when post-write GET fails');
+    assert.equal(await mErr.saveResource(in1, 'New', '', false), true, 'P2-R15-01(5): inbox PUT stays true when post-write GET fails');
+  } finally {
+    stopClientTimers(mErr);
+  }
+});
