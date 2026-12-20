@@ -171,6 +171,11 @@ export function resolveListCachedCount(
   return base;
 }
 
+/**
+ * Bounded insertion-ordered LRU map with snapshot pruning and non-re-entrant eviction callbacks.
+ * Re-entrant evictions increment `evictedCount` while suppressing nested `onEvict` dispatch to guarantee termination,
+ * so `onEvict` should be treated as observational telemetry rather than a mandatory resource destructor.
+ */
 export class BoundedLruMap<K, V> {
   private readonly store: Map<K, V> = new Map<K, V>();
   private readonly maxEntries: number;
@@ -298,17 +303,17 @@ export class BoundedLruMap<K, V> {
 
   pruneWhere(predicate: (value: V, key: K) => boolean): number {
     const snapshot = Array.from(this.store.entries());
-    const keysToRemove: K[] = [];
+    const candidates: Array<[K, V]> = [];
     for (let i = 0; i < snapshot.length; i++) {
-      if (predicate(snapshot[i][1], snapshot[i][0])) keysToRemove.push(snapshot[i][0]);
+      if (predicate(snapshot[i][1], snapshot[i][0])) candidates.push(snapshot[i]);
     }
     const removed: Array<[K, V]> = [];
-    for (let i = 0; i < keysToRemove.length; i++) {
-      const key = keysToRemove[i];
-      if (this.store.has(key)) {
-        const value = this.store.get(key) as V;
+    for (let i = 0; i < candidates.length; i++) {
+      const key = candidates[i][0];
+      const selectedValue = candidates[i][1];
+      if (this.store.has(key) && Object.is(this.store.get(key), selectedValue)) {
         this.store.delete(key);
-        removed.push([key, value]);
+        removed.push([key, selectedValue]);
       }
     }
     this.evictedTotal += removed.length;

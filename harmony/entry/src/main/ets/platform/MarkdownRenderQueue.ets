@@ -103,12 +103,20 @@ function encodeBase64Bytes(buffer: ArrayBuffer): string {
   }
 }
 
-function computeRenderByteCost(widthVp: number, heightVp: number): number {
+function computeRenderByteCost(
+  widthVp: number,
+  heightVp: number,
+  pngBase64?: string,
+  svgMarkup?: string
+): number {
   if (!Number.isFinite(widthVp) || !Number.isFinite(heightVp) || widthVp <= 0 || heightVp <= 0) {
     return Number.NaN;
   }
-  const raw = widthVp * heightVp * 16;
-  return Number.isFinite(raw) ? Math.max(1024, Math.ceil(raw)) : Number.NaN;
+  const decoded = widthVp * heightVp * 16;
+  if (!Number.isFinite(decoded)) return Number.NaN;
+  const encoded = ((pngBase64?.length ?? 0) + (svgMarkup?.length ?? 0)) * 2;
+  const total = Math.max(1024, Math.ceil(decoded)) + encoded;
+  return Number.isFinite(total) ? total : Number.NaN;
 }
 
 /**
@@ -288,15 +296,15 @@ export class MarkdownRenderQueue {
           heightVp,
           pngBase64: base64 || undefined,
           diskPath: pngPath,
-          byteCost: computeRenderByteCost(widthVp, heightVp)
+          byteCost: computeRenderByteCost(widthVp, heightVp, base64 || undefined)
         };
         const stored = this.cache.storeSuccessChecked(entry);
         this.evictRawBytesForKeys(stored.evictedKeys);
-        if (stored.admitted) {
-          this.rememberRawBytes(key, buffer);
-        } else {
+        if (!stored.admitted) {
           this.removeRawBytes(key);
+          return undefined;
         }
+        this.rememberRawBytes(key, buffer);
         return entry;
       } finally {
         fileIo.closeSync(file);
@@ -414,8 +422,11 @@ export class MarkdownRenderQueue {
     this.drawing = true;
     try {
       const out = await this.executor(next);
+      if (!out || out.key !== next.key || out.kind !== next.kind) {
+        throw new Error('render_result_mismatch');
+      }
       const base64 = out.pngBytes ? encodeBase64Bytes(out.pngBytes) : undefined;
-      const byteCost = computeRenderByteCost(out.widthVp, out.heightVp);
+      const byteCost = computeRenderByteCost(out.widthVp, out.heightVp, base64 || undefined, out.svgMarkup);
       const cacheable = Number.isFinite(byteCost) && byteCost <= DEFAULT_RENDER_CACHE_MAX_BYTES;
       const entry: MarkdownRenderEntry = {
         key: out.key,
@@ -444,7 +455,8 @@ export class MarkdownRenderQueue {
       const reason = err instanceof Error && err.message ? err.message : 'render_failed';
       const transient = reason === 'web_process_exited' || reason === 'host_disposed' ||
         reason === 'render_timeout' || reason === 'renderer_not_ready' ||
-        reason === 'superseded' || reason.startsWith('js_eval_failed') || reason.startsWith('snapshot_failed');
+        reason === 'superseded' || reason === 'render_result_mismatch' ||
+        reason.startsWith('js_eval_failed') || reason.startsWith('snapshot_failed');
       if (transient) this.cache.abandonActive(next.key);
       else this.cache.failActive(next.key, reason);
       const list = this.waitersByKey.get(next.key) ?? [];

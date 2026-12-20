@@ -251,7 +251,15 @@ test('ClientModel enforces bounded trim tiers, computerStatus peek validation, s
     model.messageCardReplies.set('m-19999', { text: 'keep' });
     model.messageCardReplies.set('stale-card', { text: 'drop' });
 
+    // F08 + R2-F05: Instrument pruneNotIn() to assert keep-set cardinality is strictly 3 (NOT 40,000)
+    const keepSizes = [];
+    const origSidePrune = model.messageSideRequests.pruneNotIn.bind(model.messageSideRequests);
+    const origCardPrune = model.messageCardReplies.pruneNotIn.bind(model.messageCardReplies);
+    model.messageSideRequests.pruneNotIn = (s) => { keepSizes.push(['side', s.size]); return origSidePrune(s); };
+    model.messageCardReplies.pruneNotIn = (s) => { keepSizes.push(['card', s.size]); return origCardPrune(s); };
+
     model.trimMemory(1);
+    assert.deepEqual(keepSizes, [['side', 3], ['card', 3]]);
     assert.equal(model.memoryPressureTier, 'low');
     assert.equal(model.computerStatusCache.size, 0);
     assert.equal(model.expandedAttachments.size, 32);
@@ -261,10 +269,20 @@ test('ClientModel enforces bounded trim tiers, computerStatus peek validation, s
     assert.equal(model.messageCardReplies.has('m-19999'), true);
     assert.equal(model.messageCardReplies.has('stale-card'), false);
 
-    // Zero-scan fast path when both metadata caches are empty
+    // R2-F05: Proxy-instrument model.messages to deterministically prove zero scan when both caches are empty
     model.messageSideRequests.clear();
     model.messageCardReplies.clear();
+    let indexedReads = 0;
+    model.messages = new Proxy(model.messages, {
+      get(target, property, receiver) {
+        if (typeof property === 'string' && /^\d+$/.test(property)) {
+          indexedReads++;
+        }
+        return Reflect.get(target, property, receiver);
+      }
+    });
     model.trimMemory(2);
+    assert.equal(indexedReads, 0, 'empty metadata caches must not scan model.messages');
     assert.equal(model.memoryPressureTier, 'critical');
     assert.equal(model.expandedAttachments.size, 16);
     assert.equal(model.echoedMessages.size, 1);

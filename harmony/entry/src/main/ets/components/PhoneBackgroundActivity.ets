@@ -132,7 +132,6 @@ export struct PhoneBackgroundActivity {
 
   @Local taskRows: ResourceRow[] = [];
   @Local private env: NativeEnvironment = nativeEnvironment;
-  @Local viewport: number = 0;
   @Local rounds: BoundRow<BackgroundRound>[] = [];
   // Phase 4C: one coalesced heterogeneous summary row (total + category breakdown) and the
   // session-memory expansions of server scope="background" placeholders (never persisted).
@@ -1161,10 +1160,27 @@ export struct PhoneBackgroundActivity {
                 else if (row.item.event) this.auditRecord(row.item.event.value, row.item.at)
               }
             })
+            .template('review', (row: RepeatItem<BackgroundRecord>) => {
+              ListItem() {
+                if (row.item.reviewGroup) this.reviewGroupRecord(row.item)
+              }
+            })
+            .template('round', (row: RepeatItem<BackgroundRecord>) => {
+              ListItem() {
+                if (row.item.round) this.activity(row.item.round, row.item.at)
+              }
+            })
+            .template('audit', (row: RepeatItem<BackgroundRecord>) => {
+              ListItem() {
+                if (row.item.event) this.auditRecord(row.item.event.value, row.item.at)
+              }
+            })
+            .templateId((record: BackgroundRecord): string =>
+              record.reviewGroup ? 'review' : (record.round ? 'round' : 'audit'))
             .key((record: BackgroundRecord): string => record.key)
             .virtualScroll({
               totalCount: this.records.length,
-              reusable: true
+              reusable: false
             })
           if (this.more || this.cursor) {
             ListItem() {
@@ -1177,9 +1193,10 @@ export struct PhoneBackgroundActivity {
             }
           }
         }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
+          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
           .padding({ left: 16, right: 16, top: 12, bottom: 82 })
           .cachedCount(this.model.listCachedCount('background_activity', this.env.activePaneCount))
-          .onAreaChange((_old: Area, area: Area) => { this.viewport = Number(area.height); }).id('activity.scroll')
+          .id('activity.scroll')
       }
     }.width('100%').height('100%').backgroundColor(Colors.stylePage || $r('app.color.activity_sheet_fill')).id('background-activity-page')
       .bindSheet($$this.taskSheet, this.taskDetail(), { height: SheetSize.LARGE, dragBar: true, showClose: false,

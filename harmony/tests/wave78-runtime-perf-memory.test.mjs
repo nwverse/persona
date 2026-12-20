@@ -239,6 +239,29 @@ test('BoundedLruMap enforces LRU, prototype safety, consistent eviction counts (
   assert.equal(mutPred.size, 0);
   assert.equal(mutPred.evictedCount, 1);
 
+  // R2-F02: pruneWhere must NOT delete a replacement value that never satisfied the predicate
+  const selfReplace = new BoundedLruMap(4);
+  selfReplace.set('a', 1);
+  selfReplace.set('b', 2);
+  assert.equal(selfReplace.pruneWhere((v, k) => {
+    if (k === 'a') selfReplace.set('a', 100);
+    return v < 10;
+  }), 1);
+  assert.equal(selfReplace.get('a'), 100);
+  assert.equal(selfReplace.has('b'), false);
+
+  const sibReplaceEvents = [];
+  const sibReplace = new BoundedLruMap(4, (k, v) => sibReplaceEvents.push([k, v]));
+  sibReplace.set('a', 1);
+  sibReplace.set('b', 2);
+  assert.equal(sibReplace.pruneWhere((v, k) => {
+    if (k === 'b') sibReplace.set('a', 100);
+    return v < 10;
+  }), 1);
+  assert.equal(sibReplace.get('a'), 100);
+  assert.equal(sibReplace.has('b'), false);
+  assert.deepEqual(sibReplaceEvents, [['b', 2]]);
+
   // Re-entrant callback inserting a different key, calling clear(), trimToCapacity(), and throwing
   let throwOnce = true;
   const reentNotes = [];
@@ -448,9 +471,38 @@ test('ConversationMarkdownCache enforces cacheKey admission boundary (F01), trim
 test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions (F02/F04), empty keys (F07), and trim waiters', async () => {
   const trimListeners = [];
   const mockEnv = { activePaneCount: 1 };
+  const diskFiles = new Map();
+  globalThis.__wave78DiskFiles = diskFiles;
   const stubs = {
     '@kit.AbilityKit': 'export const common = {}; export const AbilityConstant = { MemoryLevel: { MEMORY_LEVEL_MODERATE: 0, MEMORY_LEVEL_LOW: 1, MEMORY_LEVEL_CRITICAL: 2 } };',
-    '@kit.CoreFileKit': 'export const fileIo = { OpenMode: { READ_ONLY: 0, CREATE: 1, WRITE_ONLY: 2, TRUNC: 4 }, accessSync() { return false; }, mkdirSync() {}, openSync() { throw new Error("no-disk"); }, closeSync() {}, writeSync() {}, statSync() { throw new Error("no-disk"); }, readTextSync() { return "{}"; } };',
+    '@kit.CoreFileKit': `
+      export const fileIo = {
+        OpenMode: { READ_ONLY: 0, CREATE: 1, WRITE_ONLY: 2, TRUNC: 4 },
+        accessSync(p) { return globalThis.__wave78DiskFiles.has(p); },
+        mkdirSync() {},
+        openSync(p) {
+          if (!globalThis.__wave78DiskFiles.has(p)) throw new Error('no-disk');
+          return { fd: p };
+        },
+        readSync(fd, buf) {
+          const data = globalThis.__wave78DiskFiles.get(fd);
+          if (!(data instanceof Uint8Array)) return 0;
+          new Uint8Array(buf).set(data);
+          return data.byteLength;
+        },
+        closeSync() {},
+        writeSync() {},
+        statSync(p) {
+          const data = globalThis.__wave78DiskFiles.get(p);
+          if (!(data instanceof Uint8Array)) throw new Error('no-disk');
+          return { size: data.byteLength };
+        },
+        readTextSync(p) {
+          const data = globalThis.__wave78DiskFiles.get(p);
+          return typeof data === 'string' ? data : '{}';
+        }
+      };
+    `,
     // Real functional Base64 stub so F05 stale-entry decode path is exercised
     '@kit.ArkTS': `
       export const util = {
@@ -512,7 +564,7 @@ test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions 
     let resolveExec;
     q.registerExecutor(() => new Promise((resolve) => { resolveExec = resolve; }));
 
-    const runRender = async (kind, source, widthVp, heightVp, pngBytes, keyOverride) => {
+    const runRender = async (kind, source, widthVp, heightVp, pngBytes, keyOverride, svgMarkup) => {
       const p = q.render(kind, source, false, 14);
       await new Promise((r) => setTimeout(r, 0));
       resolveExec({
@@ -520,7 +572,8 @@ test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions 
         kind,
         widthVp,
         heightVp,
-        pngBytes
+        pngBytes,
+        svgMarkup
       });
       return p;
     };
@@ -530,8 +583,81 @@ test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions 
     for (let i = 0; i < 4; i++) {
       completed.push(await runRender('mermaid', `graph TD; A${i}-->B${i};`, 100, 100, fiveMb.slice(0)));
     }
+    // R2-F01: 4 x (5 MiB PNG -> ~13.33 MiB UTF-16 Base64) = ~53.3 MiB > 48 MiB primary cap!
+    // Primary cache must evict entry 0 and stay <= 48 MiB in decoded+encoded cost.
+    assert.ok(q.cacheByteSize() <= DEFAULT_RENDER_CACHE_MAX_BYTES, `cacheByteSize=${q.cacheByteSize()} exceeded 48 MiB`);
+    assert.ok(q.cacheByteSize() >= 39 * 1024 * 1024, `expected encoded Base64 to be charged, got ${q.cacheByteSize()}`);
     assert.equal(q.rawByteSize(), 15 * 1024 * 1024);
     assert.ok(q.bytesForEntry(completed[1]));
+
+    // R2-F01: small dimensions (10x10) with large PNG or large SVG must charge encoded payload
+    const qEnc = new MarkdownRenderQueue();
+    let resolveEnc;
+    qEnc.registerExecutor(() => new Promise((resolve) => { resolveEnc = resolve; }));
+    const pSmallPng = qEnc.render('mermaid', 'small-dim-big-png', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    resolveEnc({ key: renderCacheKey('mermaid', 'small-dim-big-png', false, 14), kind: 'mermaid', widthVp: 10, heightVp: 10, pngBytes: fiveMb.slice(0) });
+    await pSmallPng;
+    assert.ok(qEnc.cacheByteSize() >= 13 * 1024 * 1024);
+    const pBigSvg = qEnc.render('inlineMath', 'big-svg', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    resolveEnc({ key: renderCacheKey('inlineMath', 'big-svg', false, 14), kind: 'inlineMath', widthVp: 10, heightVp: 10, svgMarkup: 'S'.repeat(10_000_000) });
+    await pBigSvg;
+    assert.ok(qEnc.cacheByteSize() >= 32 * 1024 * 1024, `expected >= 32 MiB combined encoded cost, got ${qEnc.cacheByteSize()}`);
+    // Positive-tier trims must shrink cache even when dimensions are only 10x10
+    qEnc.trimMemory(0, 1);
+    assert.ok(qEnc.cacheByteSize() <= 24 * 1024 * 1024);
+    qEnc.trimMemory(1, 1);
+    assert.ok(qEnc.cacheByteSize() <= 12 * 1024 * 1024);
+
+    // R2-F01 + Reviewer B P2 #1: readDiskCache rejects oversized entry (2048x2048 -> 64 MiB > 48 MiB) and returns undefined
+    const qDisk = new MarkdownRenderQueue();
+    qDisk.setCacheDir('/mock-cache');
+    const okKey = renderCacheKey('inlineMath', 'disk-ok', false, 14);
+    const okPng = new Uint8Array(1024).fill(7);
+    diskFiles.set(`/mock-cache/markdown-render/${okKey}.png`, okPng);
+    diskFiles.set(`/mock-cache/markdown-render/${okKey}.json`, JSON.stringify({ widthVp: 10, heightVp: 10 }));
+    const diskOk = qDisk.readDiskCache(okKey, 'inlineMath');
+    assert.ok(diskOk);
+    assert.ok(qDisk.cacheByteSize() > 1600, 'disk entry must charge both decoded + encoded Base64 bytes');
+    assert.equal(qDisk.rawByteSize(), 1024);
+    const cacheBeforeReject = qDisk.cacheByteSize();
+    const bigKey = renderCacheKey('mermaid', 'disk-huge', false, 14);
+    diskFiles.set(`/mock-cache/markdown-render/${bigKey}.png`, new Uint8Array(512).fill(9));
+    diskFiles.set(`/mock-cache/markdown-render/${bigKey}.json`, JSON.stringify({ widthVp: 2048, heightVp: 2048 }));
+    const diskHuge = qDisk.readDiskCache(bigKey, 'mermaid');
+    assert.equal(diskHuge, undefined, 'readDiskCache must return undefined when rejected by storeSuccessChecked');
+    assert.equal(qDisk.cacheByteSize(), cacheBeforeReject);
+    assert.equal(qDisk.rawByteSize(), 1024);
+
+    // R2-F03: mismatched executor key or kind must reject A cleanly, NOT poison B, and advance queue to B
+    const qMis = new MarkdownRenderQueue();
+    const dispatchedKeys = [];
+    const resolvers = [];
+    qMis.registerExecutor((spec) => {
+      dispatchedKeys.push(spec.key);
+      return new Promise((resolve) => { resolvers.push(resolve); });
+    });
+    const keyA = renderCacheKey('inlineMath', 'job-a', false, 14);
+    const keyB = renderCacheKey('inlineMath', 'job-b', false, 14);
+    const pA = qMis.render('inlineMath', 'job-a', false, 14);
+    const pB = qMis.render('inlineMath', 'job-b', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(dispatchedKeys, [keyA]);
+    resolvers[0]({ key: keyB, kind: 'inlineMath', widthVp: 10, heightVp: 10, pngBytes: new Uint8Array([1, 2]).buffer });
+    await assert.rejects(pA, /render_result_mismatch/);
+    assert.equal(qMis.cached('inlineMath', 'job-b', false, 14), undefined);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(dispatchedKeys, [keyA, keyB]);
+    resolvers[1]({ key: keyB, kind: 'inlineMath', widthVp: 20, heightVp: 12, pngBytes: new Uint8Array([3, 4, 5]).buffer });
+    const doneB = await pB;
+    assert.equal(doneB.key, keyB);
+    assert.equal(doneB.widthVp, 20);
+    // Mismatched kind also rejects and abandons cleanly
+    const pKind = qMis.render('mermaid', 'job-kind', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    resolvers[2]({ key: renderCacheKey('mermaid', 'job-kind', false, 14), kind: 'inlineMath', widthVp: 10, heightVp: 10 });
+    await assert.rejects(pKind, /render_result_mismatch/);
 
     // F04/F02: Oversized (2048x2048 -> 64 MiB > 48 MiB) and NaN completions deliver waiters without evicting valid entries or retaining orphan buffers
     const cacheBytesBefore = q.cacheByteSize();
@@ -613,6 +739,7 @@ test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions 
     hooks.deregister();
     delete globalThis.__wave78TrimListeners;
     delete globalThis.__wave78MockEnv;
+    delete globalThis.__wave78DiskFiles;
   }
 });
 
@@ -807,11 +934,44 @@ test('Behavioral ArkUI lifecycles: ReviewDocument listener, MarkdownText recycle
   conv.onMemoryTrim();
   assert.equal(docCache.entryCount(), 20);
 
-  // Guard checks that remain structurally important
+  // R2-F04: CoreTasksView taskRow(row: RepeatItem) rebinds in-place when Repeat mutates row.item
+  assert.ok(coreTasksSrc.includes('@Builder taskRow(row: RepeatItem<TasksKernelItemSummary>)'));
+  assert.ok(coreTasksSrc.includes('this.taskRow(row)'));
+  assert.equal(coreTasksSrc.includes('this.taskRow(row.item)'), false);
+  const taskRowStart = coreTasksSrc.indexOf('@Builder taskRow(row: RepeatItem<TasksKernelItemSummary>)');
+  const taskRowSlice = coreTasksSrc.slice(taskRowStart, coreTasksSrc.indexOf('@Builder listPane()', taskRowStart));
+  const clickExpr = taskRowSlice.match(/\.onClick\((\(\) => \{[\s\S]*?\})\)\s*\.id\(/)?.[1];
+  const idExpr = taskRowSlice.match(/\.id\(('core_tasks\.row\.' \+ row\.item\.id)\)/)?.[1];
+  assert.ok(clickExpr && idExpr, 'taskRow onClick and id expressions must be extractable');
+  const taskA = { id: 'task-a', manager: 'm1', title: 'Alpha', phase: 'active', updated_at: '1' };
+  const taskB = { id: 'task-b', manager: 'm1', title: 'Beta', phase: 'active', updated_at: '2' };
+  let openedTask = undefined;
+  const repeatBox = { item: taskA, index: 0 };
+  const taskSelf = {
+    boardPlacement: { visibility: new Map([['core/tasks.open-detail', 'pinned']]) },
+    openTask: (t) => { openedTask = t; }
+  };
+  const onClickFn = new Function('row', `return (${clickExpr});`).call(taskSelf, repeatBox).bind(taskSelf);
+  const evalId = () => new Function('row', `return (${idExpr});`)(repeatBox);
+  assert.equal(evalId(), 'core_tasks.row.task-a');
+  // Simulate ArkUI V2 Repeat reusing the same node & closure by mutating row.item in-place
+  repeatBox.item = taskB;
+  onClickFn();
+  assert.equal(openedTask, taskB, 'recycled taskRow click handler must open taskB, not stale taskA');
+  assert.equal(evalId(), 'core_tasks.row.task-b');
+
+  // Guard checks that remain structurally important (R2-F04 / Reviewer B P2 #2)
   const bgActSrc = readEts('components/PhoneBackgroundActivity.ets');
   const indexSrc = readEts('pages/Index.ets');
   assert.ok(bgActSrc.includes('if (this.unifiedSummary && this.unifiedSummary.total > 0) {\n            ListItem() {\n              this.unifiedSummaryRow()\n            }\n          }'));
   assert.ok(bgActSrc.includes('if (this.standaloneServerFolds.length > 0) {\n            ListItem() {\n              this.standaloneServerFoldRows()\n            }\n          }'));
+  assert.ok(bgActSrc.includes(".template('review',"));
+  assert.ok(bgActSrc.includes(".template('round',"));
+  assert.ok(bgActSrc.includes(".template('audit',"));
+  assert.ok(bgActSrc.includes('.templateId('));
+  assert.ok(bgActSrc.includes('reusable: false'));
+  assert.ok(bgActSrc.includes('.edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })'));
+  assert.equal(bgActSrc.includes('this.viewport'), false);
   assert.ok(readEts('entryability/EntryAbility.ets').includes('ClientModel.registerActivePaneCountProvider('));
   assert.ok(convSrc.trimEnd().split('\n').length < 6500);
   assert.ok(indexSrc.trimEnd().split('\n').length < 6800);

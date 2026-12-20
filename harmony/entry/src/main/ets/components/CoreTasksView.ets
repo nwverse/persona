@@ -1445,37 +1445,37 @@ export struct CoreTasksView {
     return actions[actions.length - 1]?.id === 'core/tasks.delete' ? actions.slice(-1) : [];
   }
 
-  @Builder taskRow(task: TasksKernelItemSummary) {
+  @Builder taskRow(row: RepeatItem<TasksKernelItemSummary>) {
     Row() {
       Button({ type: ButtonType.Normal }) {
         Column({ space: Tokens.spaceXs }) {
           Row({ space: Tokens.spaceS }) {
-            Text(task.title || task.id)
+            Text(row.item.title || row.item.id)
               .fontSize(Tokens.typeSize('cardTitle', this.isCompact))
               .minFontScale(Tokens.typeMinScale('cardTitle'))
               .maxFontScale(Tokens.typeMaxScale('cardTitle'))
               .fontWeight(FontWeight.Medium)
-              .fontColor(isTerminalCoreTaskPhase(task.phase) ? Colors.secondary : Colors.ink)
-              .decoration({ type: isTerminalCoreTaskPhase(task.phase) ? TextDecorationType.LineThrough : TextDecorationType.None })
+              .fontColor(isTerminalCoreTaskPhase(row.item.phase) ? Colors.secondary : Colors.ink)
+              .decoration({ type: isTerminalCoreTaskPhase(row.item.phase) ? TextDecorationType.LineThrough : TextDecorationType.None })
               .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
               .textAlign(TextAlign.Start)
             PersonaStatusPill({
-              tone: coreTaskPhaseTone(task.phase),
-              label: tr(formatCoreTaskStatusLabelKey(task))
+              tone: coreTaskPhaseTone(row.item.phase),
+              label: tr(formatCoreTaskStatusLabelKey(row.item))
             })
           }
           .width('100%')
           .alignItems(VerticalAlign.Top)
 
-          if (task.wait) {
+          if (row.item.wait) {
             Row({ space: Tokens.spaceXs }) {
               SymbolGlyph($r('sys.symbol.clock'))
                 .fontSize('13vp')
                 .fontColor([Colors.secondary])
                 .accessibilityLevel('no')
-              Text(formatCoreTaskWaitSummary(task.wait, (key: string) => tr(key)))
+              Text(formatCoreTaskWaitSummary(row.item.wait, (key: string) => tr(key)))
                 .fontSize(Tokens.typeSize('caption', this.isCompact))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1485,10 +1485,10 @@ export struct CoreTasksView {
                 .layoutWeight(1)
             }
             .width('100%')
-          } else if (hasDistinctIdleReason(task.phase, task.idle) || (task.phase === 'idle' && formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale()))) {
+          } else if (hasDistinctIdleReason(row.item.phase, row.item.idle) || (row.item.phase === 'idle' && formatTaskIdleSince(row.item.idle, formatWhen, Date.now(), this.activeLocale()))) {
             Row({ space: Tokens.spaceXs }) {
-              if (coreTaskIdleCueKey(task)) {
-                Text(tr(coreTaskIdleCueKey(task) || ''))
+              if (coreTaskIdleCueKey(row.item)) {
+                Text(tr(coreTaskIdleCueKey(row.item) || ''))
                   .fontSize(Tokens.typeSize('caption', this.isCompact))
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1496,8 +1496,8 @@ export struct CoreTasksView {
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
-              if (formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale())) {
-                Text(tr('core_tasks_idle_since').replace('{when}', formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale())))
+              if (formatTaskIdleSince(row.item.idle, formatWhen, Date.now(), this.activeLocale())) {
+                Text(tr('core_tasks_idle_since').replace('{when}', formatTaskIdleSince(row.item.idle, formatWhen, Date.now(), this.activeLocale())))
                   .fontSize(Tokens.typeSize('caption', this.isCompact))
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1517,14 +1517,14 @@ export struct CoreTasksView {
       .constraintSize({ minHeight: Tokens.controlBar })
       .padding(0)
       .backgroundColor(
-        this.selectedTaskId === task.id && this.selectedTaskManager === task.manager
+        this.selectedTaskId === row.item.id && this.selectedTaskManager === row.item.manager
           ? Colors.selection
           : Colors.surface
       )
       .borderRadius(PhoneStyle.cardRadius)
       .border({
         width: PhoneStyle.surfaceEdgeWidth(0.5),
-        color: this.selectedTaskId === task.id && this.selectedTaskManager === task.manager
+        color: this.selectedTaskId === row.item.id && this.selectedTaskManager === row.item.manager
           ? Colors.link
           : PhoneStyle.cardBorder(this.env.dark),
         radius: PhoneStyle.cardRadius
@@ -1532,12 +1532,12 @@ export struct CoreTasksView {
       .shadow(PhoneStyle.cardElevation(this.env.dark))
       .layoutWeight(1)
       .onClick(() => {
-        if (this.boardPlacement.visibility.get('core/tasks.open-detail') === 'pinned') void this.openTask(task);
+        if (this.boardPlacement.visibility.get('core/tasks.open-detail') === 'pinned') void this.openTask(row.item);
       })
-      .id('core_tasks.row.' + task.id)
+      .id('core_tasks.row.' + row.item.id)
       if (this.boardPlacement.visibility.get('core/tasks.open-detail') === 'more') {
         SecondaryMore({
-          items: [secondaryAction('core/tasks.open-detail', tr('conversation_layout_open_task'), true, this.taskActionTarget(task.id, task.manager))],
+          items: [secondaryAction('core/tasks.open-detail', tr('conversation_layout_open_task'), true, this.taskActionTarget(row.item.id, row.item.manager))],
           run: (item: SecondaryAction) => {
             const target = this.tasks.find((value: TasksKernelItemSummary) => this.taskActionTarget(value.id, value.manager) === item.identity);
             if (target && this.boardPlacement.visibility.get(item.id) === 'more') void this.openTask(target);
@@ -1693,7 +1693,7 @@ export struct CoreTasksView {
             Repeat<TasksKernelItemSummary>(this.displayedTasks)
               .each((row: RepeatItem<TasksKernelItemSummary>) => {
                 ListItem() {
-                  this.taskRow(row.item)
+                  this.taskRow(row)
                 }
               })
               .key((task: TasksKernelItemSummary): string => task.manager + '|' + task.id + '|' + task.phase + '|' + task.updated_at + '|' +
