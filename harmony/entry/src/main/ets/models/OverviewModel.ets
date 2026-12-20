@@ -547,7 +547,7 @@ export class OverviewModel {
     }
     if (todosOk || routinesOk || liveMeetings.length > 0 || this.lastLoadedMs === 0) {
       this.calendar = buildOverviewScheduleAndCalendar(liveMeetings, liveTodos, liveRoutines, Date.now());
-      if (!client.detached && client.profile.id) {
+      if (!client.isDetached() && client.profile.id) {
         const liveEntries: MeetingLiveScheduleEntry[] = liveMeetings.map((m: OverviewRawMeeting): MeetingLiveScheduleEntry => ({
           id: m.id,
           title: m.title,
