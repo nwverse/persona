@@ -171,7 +171,7 @@ func tomlTopLevel(text string) map[string]any {
 	entries := codexmodel.TomlTopLevelEntries(text)
 	out := make(map[string]any, len(entries))
 	for _, e := range entries {
-		out[e.Key] = e.Value
+		out[e.Key()] = e.Value()
 	}
 	return out
 }

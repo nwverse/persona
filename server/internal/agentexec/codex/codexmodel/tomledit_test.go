@@ -24,7 +24,7 @@ trust_level = "trusted"
 func tomlMap(entries []codexmodel.TomlEntry) map[string]any {
 	out := make(map[string]any, len(entries))
 	for _, e := range entries {
-		out[e.Key] = e.Value
+		out[e.Key()] = e.Value()
 	}
 	return out
 }
