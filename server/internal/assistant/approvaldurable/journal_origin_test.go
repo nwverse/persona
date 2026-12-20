@@ -3,6 +3,7 @@ package approvaldurable
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -50,20 +51,18 @@ func TestJournalResultOrigin(t *testing.T) {
 type retryOriginPort struct {
 	*handoverPort
 	flow                 JournalFlow
-	history, revocations int
+	history, revocations atomic.Int32
 }
 
 func (p *retryOriginPort) FinishRecovered(entry JournalEntry) error {
-	p.history++
-	if p.history == 1 {
+	if p.history.Add(1) == 1 {
 		return errors.New("history unavailable")
 	}
 	return p.flow.Finalized(p, context.Background(), entry)
 }
 
 func (p *retryOriginPort) RevokeDetachedGrant(context.Context, JournalEntry) error {
-	p.revocations++
-	if p.revocations == 1 {
+	if p.revocations.Add(1) == 1 {
 		return errors.New("grant store unavailable")
 	}
 	return nil
@@ -78,14 +77,18 @@ func TestJournalWithoutOriginRetriesOnlyUnfinishedWork(t *testing.T) {
 			t.Fatal(err)
 		}
 		p.flow.DeliverResults(p)
-		check := func(history, revocations int, pending bool) {
+		check := func(history, revocations int32, pending bool) {
 			t.Helper()
 			synctest.Wait()
+			p.flow.Mu.Lock()
+			retry := p.flow.Retry
+			p.flow.Mu.Unlock()
+			finished, revoked := p.history.Load(), p.revocations.Load()
 			got, found, err := p.flow.Find(p, t.Context(), func(a JournalEntry) bool { return a.ID == entry.ID })
 			if err != nil || found != pending || (found && got.Finalized != (history == 2)) ||
-				p.history != history || p.revocations != revocations || p.flow.Retry != pending || len(p.deliveries()) != 0 {
+				finished != history || revoked != revocations || retry != pending || len(p.deliveries()) != 0 {
 				t.Fatalf("found=%v finalized=%v history=%d revocations=%d retry=%v deliveries=%d err=%v",
-					found, got.Finalized, p.history, p.revocations, p.flow.Retry, len(p.deliveries()), err)
+					found, got.Finalized, finished, revoked, retry, len(p.deliveries()), err)
 			}
 		}
 		check(1, 0, true)
