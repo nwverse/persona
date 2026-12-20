@@ -74,9 +74,11 @@ struct TodosInteractiveWidget {
   private openNextMeeting(): void {
     const params: Record<string, Object> = {};
     params['personaWidgetDest'] = 'meetings';
-    if (this.nextMeetingId) params['meetingId'] = this.nextMeetingId;
-    if (this.profileId) params['profile'] = this.profileId;
-    if (this.managerId) params['manager'] = this.managerId;
+    if (this.nextMeetingId) {
+      params['meetingId'] = this.nextMeetingId;
+      if (this.profileId) params['profile'] = this.profileId;
+      if (this.managerId) params['manager'] = this.managerId;
+    }
     postCardAction(this, {
       action: 'router',
       abilityName: 'EntryAbility',
@@ -257,11 +259,13 @@ struct TodosInteractiveWidget {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
-          Text($r('app.string.widget_meeting_join'))
-            .fontSize(Tokens.cappedFontVp('badge', 1, true))
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.persona_ai'))
-            .maxLines(1)
+          if (this.nextMeetingId.length > 0) {
+            Text($r('app.string.widget_meeting_join'))
+              .fontSize(Tokens.cappedFontVp('badge', 1, true))
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.persona_ai'))
+              .maxLines(1)
+          }
         }
         .width('100%')
         .constraintSize({ minHeight: 44 })

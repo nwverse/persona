@@ -254,6 +254,12 @@ export class OverviewModel {
     const rev = ++this.loadRevision;
     this.loading = true;
     const stillCurrent = (): boolean => this.loadRevision === rev && client.owns(generation, scope);
+    const requestWidgetScope = typeof client.currentWidgetOwnerScope === 'function'
+      ? client.currentWidgetOwnerScope()
+      : `${client.profile?.id || ''}\0${client.profile?.manager || ''}\0${client.demo ? '1' : '0'}`;
+    const requestWidgetEpoch: number = typeof client.currentWidgetMeetingEpoch === 'function'
+      ? client.currentWidgetMeetingEpoch()
+      : 0;
     const owners = client.directoryOwners();
     const activeOwners = owners.length > 0 ? owners : [client];
 
@@ -562,7 +568,7 @@ export class OverviewModel {
         client.profile.manager
       ).catch(() => {});
       if (typeof client.updateWidgetMeetings === 'function') {
-        client.updateWidgetMeetings(projectedMeetings);
+        client.updateWidgetMeetings(projectedMeetings, requestWidgetScope, requestWidgetEpoch);
       }
     }
     this.recentNotificationsCount = nextNotifCount;

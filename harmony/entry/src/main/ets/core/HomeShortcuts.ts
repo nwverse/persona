@@ -75,8 +75,7 @@ const SENSITIVE_SHORTCUT_PATTERNS: readonly RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._\-]{8,}/i,
   /\bsk-[A-Za-z0-9_\-]{8,}/i,
   /\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{8,}/i,
-  /["']?(?:token|password|pwd|passcode|secret|apikey|api_key|access_token|refresh_token|client_secret|cookie)["']?\s*[:=]\s*["']?[^\s,"'}]+/i,
-  /\b(?:pwd|passcode)\s*[:=]\s*\S+/i,
+  /["']?(?:token|password|pwd|passcode|secret|apikey|api_key|access_token|refresh_token|client_secret|cookie)["']?\s*[:=]\s*\S+/i,
   /https?:\/\/[^/\s:@]+:[^/\s@]+@/i,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/i
 ];
@@ -374,9 +373,14 @@ export function parseHomeLaunchWant(
     ) {
       const route = makeRoute(widgetDest, 'widget');
       route.todoId = sanitizeId(params['personaTodoId'] || params['todoId']);
-      route.meetingId = sanitizeId(params['meetingId']);
-      route.profile = sanitizeId(params['profile']);
-      route.manager = sanitizeId(params['manager']);
+      const rawProfile = typeof params['profile'] === 'string' ? params['profile'].trim() : '';
+      const rawManager = typeof params['manager'] === 'string' ? params['manager'].trim() : '';
+      const safeProfile = sanitizeId(params['profile']);
+      const safeManager = sanitizeId(params['manager']);
+      const invalidScope = (rawProfile.length > 0 && !safeProfile) || (rawManager.length > 0 && !safeManager);
+      route.profile = invalidScope ? '' : safeProfile;
+      route.manager = invalidScope ? '' : safeManager;
+      route.meetingId = invalidScope ? '' : sanitizeId(params['meetingId']);
       route.autoStart = readBoolParam(params['autoStart']);
       return route;
     }

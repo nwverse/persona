@@ -44,9 +44,11 @@ struct PersonaWidgetCard {
     if (this.hasMeeting()) {
       const params: Record<string, Object> = {};
       params['personaWidgetDest'] = 'meetings';
-      if (this.nextMeetingId) params['meetingId'] = this.nextMeetingId;
-      if (this.profileId) params['profile'] = this.profileId;
-      if (this.managerId) params['manager'] = this.managerId;
+      if (this.nextMeetingId) {
+        params['meetingId'] = this.nextMeetingId;
+        if (this.profileId) params['profile'] = this.profileId;
+        if (this.managerId) params['manager'] = this.managerId;
+      }
       postCardAction(this, {
         action: 'router',
         abilityName: 'EntryAbility',

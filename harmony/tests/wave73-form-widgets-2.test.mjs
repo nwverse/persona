@@ -151,15 +151,40 @@ test('Wave 73: Swarm pulse projection, uncapped active count, single vs multi-sw
   assert.equal(multi.swarmMachine, '', 'multi-swarm must clear single session route');
   assert.equal(multi.swarmSession, '', 'multi-swarm must clear single session route');
 
-  // Sensitive Swarm title redacted cleanly
-  const redactedSwarm = buildWidgetCardsSnapshot({
-    swarms: [
-      { machine: 'mac-1', session: 's-1', swarmId: 'sw-sec', title: '{"access_token":"secretValue123"}', active: true, workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1 }
-    ],
+  // Sensitive Swarm title redacted cleanly (incl. whitespace/punctuation quoted values)
+  for (const title of [
+    '{"access_token":"secretValue123"}',
+    'password=" secretValue123"',
+    'token=",secretValue123"',
+    "secret='}secretValue123'"
+  ]) {
+    const redactedSwarm = buildWidgetCardsSnapshot({
+      swarms: [
+        { machine: 'mac-1', session: 's-1', swarmId: 'sw-sec', title, active: true, workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1 }
+      ],
+      nowMs: now
+    });
+    assert.equal(redactedSwarm.swarmTitle, '');
+    assert.doesNotMatch(serializeWidgetCardsSnapshot(redactedSwarm), /secretValue123/);
+    assert.doesNotMatch(JSON.stringify(toCardFormBindingObject('PersonaWidgetCard', redactedSwarm, '4*4', now)), /secretValue123/);
+  }
+
+  // Progress never fabricates 1% or 50%
+  const zeroProg = buildWidgetCardsSnapshot({
+    swarms: [{ machine: 'm', session: 's', swarmId: 'z', title: 'Zero', active: true, workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 10 }],
     nowMs: now
   });
-  assert.equal(redactedSwarm.swarmTitle, '');
-  assert.doesNotMatch(JSON.stringify(redactedSwarm), /secretValue123/);
+  assert.equal(zeroProg.swarmProgress, 0);
+  const waitOnly = buildWidgetCardsSnapshot({
+    swarms: [{ machine: 'm', session: 's', swarmId: 'w', title: 'Wait', active: true, workingCount: 0, waitingCount: 2, totalCount: 2, doneThreads: 0, totalThreads: 0 }],
+    nowMs: now
+  });
+  assert.equal(waitOnly.swarmProgress, 0);
+  const overDone = buildWidgetCardsSnapshot({
+    swarms: [{ machine: 'm', session: 's', swarmId: 'o', title: 'Over', active: true, workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 9, totalThreads: 5 }],
+    nowMs: now
+  });
+  assert.equal(overDone.swarmProgress, 100);
 });
 
 test('Wave 73: Next Meeting selection, fail-closed privacy, conflicting duplicate IDs, provider allowlist & countdown', () => {
@@ -201,21 +226,31 @@ test('Wave 73: Next Meeting selection, fail-closed privacy, conflicting duplicat
   assert.equal(privSnap.nextMeetingProvider, '');
   assert.doesNotMatch(JSON.stringify(privSnap), /Confidential Board|Zoom/);
 
-  // Sensitive title redacts BOTH title and provider
-  const secSnap = buildWidgetCardsSnapshot({
-    meetings: [
-      { id: 'm-sec', title: '{"password":"exampleValue123"}', provider: 'Zoom', startMs: now + 600_000, endMs: now + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
-    ],
-    nowMs: now
-  });
-  assert.equal(secSnap.nextMeetingRedacted, true);
-  assert.equal(secSnap.nextMeetingTitle, '');
-  assert.equal(secSnap.nextMeetingProvider, '');
-  assert.doesNotMatch(JSON.stringify(secSnap), /exampleValue123|Zoom/);
+  // Sensitive title redacts BOTH title and provider (incl. whitespace/punctuation quoted values)
+  for (const title of [
+    '{"password":"exampleValue123"}',
+    'password=" exampleValue123"',
+    'token=",exampleValue123"',
+    '{"password":" exampleValue123"}'
+  ]) {
+    const secSnap = buildWidgetCardsSnapshot({
+      meetings: [
+        { id: 'm-sec', title, provider: 'Zoom', startMs: now + 600_000, endMs: now + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+      ],
+      nowMs: now
+    });
+    assert.equal(secSnap.nextMeetingRedacted, true);
+    assert.equal(secSnap.nextMeetingTitle, '');
+    assert.equal(secSnap.nextMeetingProvider, '');
+    assert.doesNotMatch(serializeWidgetCardsSnapshot(secSnap), /exampleValue123|Zoom/);
+    assert.doesNotMatch(JSON.stringify(toCardFormBindingObject('TodosInteractiveWidget', secSnap, '2*4', now)), /exampleValue123|Zoom/);
+    const legacySec = buildWidgetSnapshot({ topTitle: title, updatedAt: now });
+    assert.doesNotMatch(JSON.stringify(legacySec), /exampleValue123/);
+  }
 
-  // Conflicting duplicate meeting IDs fail closed regardless of ordering
+  // Conflicting duplicate meeting IDs fail closed regardless of ordering (incl. canonicalized whitespace)
   const pubEntry = { id: 'm-dup', title: 'DupSecret', provider: 'Zoom', startMs: now + 120_000, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: false };
-  const privEntry = { id: 'm-dup', title: 'DupSecret', provider: 'Zoom', startMs: now + 180_000, endMs: now + 2_400_000, allDay: false, autoJoinEnabled: false, isPrivate: true };
+  const privEntry = { id: ' m-dup ', title: 'DupSecret', provider: 'Zoom', startMs: now + 180_000, endMs: now + 2_400_000, allDay: false, autoJoinEnabled: false, isPrivate: true };
   for (const order of [[pubEntry, privEntry], [privEntry, pubEntry]]) {
     const dup = buildWidgetCardsSnapshot({ meetings: order, nowMs: now });
     assert.equal(dup.nextMeetingRedacted, true);
@@ -242,7 +277,13 @@ test('Wave 73: Next Meeting selection, fail-closed privacy, conflicting duplicat
   assert.equal(upSnap.nextMeetingPhase, 'upcoming');
   assert.equal(formatWidgetMeetingCountdown('upcoming', upSnap.nextMeetingStartsAtMs, upSnap.nextMeetingEndsAtMs, now), '25m');
   assert.equal(reconcileWidgetMeetingAtTime(upSnap, now + 12 * 60_000).nextMeetingPhase, 'starting_soon');
-  assert.equal(reconcileWidgetMeetingAtTime(upSnap, now + 25 * 60_000).nextMeetingPhase, 'live');
+  const liveReconciled = reconcileWidgetMeetingAtTime(upSnap, now + 25 * 60_000);
+  assert.equal(liveReconciled.nextMeetingPhase, 'live');
+  // Bidirectional clock correction: rolling back moves live -> starting_soon / upcoming / none
+  assert.equal(reconcileWidgetMeetingAtTime(liveReconciled, now + 12 * 60_000).nextMeetingPhase, 'starting_soon');
+  assert.equal(reconcileWidgetMeetingAtTime(liveReconciled, now).nextMeetingPhase, 'upcoming');
+  assert.equal(formatWidgetMeetingCountdown('live', liveReconciled.nextMeetingStartsAtMs, liveReconciled.nextMeetingEndsAtMs, now), '25m');
+  assert.equal(reconcileWidgetMeetingAtTime(liveReconciled, now - 48 * 3_600_000).nextMeetingPhase, 'none');
   const exp = reconcileWidgetMeetingAtTime(upSnap, now + 55 * 60_000);
   assert.equal(exp.nextMeetingPhase, 'none');
   assert.equal(exp.nextMeetingId, '');
@@ -277,6 +318,68 @@ test('Wave 73: snapshot round-trip, legacy v1 compat, optimistic toggle & backgr
   assert.equal(legacyV1.swarmActiveCount, 0);
   assert.equal(legacyV1.nextMeetingPhase, 'none');
   assert.equal(legacyV1.needsYouCount, 2);
+
+  // Persisted snapshots fail closed on missing/malformed redaction flag, sensitive titles/providers, or invalid times
+  const missingFlag = parseWidgetCardsSnapshot(JSON.stringify({
+    version: 1, nextMeetingId: 'm-1', nextMeetingPhase: 'live', nextMeetingTitle: 'Board Review',
+    nextMeetingProvider: 'Zoom', nextMeetingStartsAtMs: now, nextMeetingEndsAtMs: now + 1_800_000
+  }));
+  assert.equal(missingFlag.nextMeetingRedacted, true);
+  assert.equal(missingFlag.nextMeetingTitle, '');
+  assert.equal(missingFlag.nextMeetingProvider, '');
+  const strFalse = parseWidgetCardsSnapshot(JSON.stringify({
+    version: 1, nextMeetingId: 'm-1', nextMeetingPhase: 'live', nextMeetingTitle: 'Board Review',
+    nextMeetingProvider: 'Zoom', nextMeetingRedacted: 'false', nextMeetingStartsAtMs: now, nextMeetingEndsAtMs: now + 1_800_000
+  }));
+  assert.equal(strFalse.nextMeetingRedacted, true);
+  assert.equal(strFalse.nextMeetingTitle, '');
+  assert.equal(strFalse.nextMeetingProvider, '');
+  const sensitivePersisted = parseWidgetCardsSnapshot(JSON.stringify({
+    version: 1, swarmTitle: '{"password":"persistedSecret1"}',
+    nextMeetingId: 'm-sec', nextMeetingPhase: 'live', nextMeetingTitle: '{"password":"persistedSecret2"}',
+    nextMeetingProvider: 'Zoom', nextMeetingRedacted: false, nextMeetingStartsAtMs: now, nextMeetingEndsAtMs: now + 1_800_000
+  }));
+  assert.equal(sensitivePersisted.swarmTitle, '');
+  assert.equal(sensitivePersisted.nextMeetingRedacted, true);
+  assert.equal(sensitivePersisted.nextMeetingTitle, '');
+  assert.equal(sensitivePersisted.nextMeetingProvider, '');
+  assert.doesNotMatch(JSON.stringify(toOverviewWidgetBindingObject(defaultWidgetSnapshot(), sensitivePersisted, '4*4', now)), /persistedSecret1|persistedSecret2|Zoom/);
+  const sensitiveProvider = parseWidgetCardsSnapshot(JSON.stringify({
+    version: 1, nextMeetingId: 'm-p', nextMeetingPhase: 'live', nextMeetingTitle: 'Public Sync',
+    nextMeetingProvider: 'https://zoom.us/j/1?password=persistedSecret3', nextMeetingRedacted: false,
+    nextMeetingStartsAtMs: now, nextMeetingEndsAtMs: now + 1_800_000
+  }));
+  assert.equal(sensitiveProvider.nextMeetingRedacted, true);
+  assert.equal(sensitiveProvider.nextMeetingTitle, '');
+  assert.equal(sensitiveProvider.nextMeetingProvider, '');
+  const missingEnd = parseWidgetCardsSnapshot(JSON.stringify({
+    version: 1, nextMeetingId: 'm-noend', nextMeetingPhase: 'live', nextMeetingTitle: 'Sync',
+    nextMeetingRedacted: false, nextMeetingStartsAtMs: now
+  }));
+  assert.equal(missingEnd.nextMeetingEndsAtMs, now + 3_600_000);
+  assert.equal(reconcileWidgetMeetingAtTime(missingEnd, now + 3_600_001).nextMeetingPhase, 'none');
+  const zeroEnd = parseWidgetCardsSnapshot(JSON.stringify({
+    version: 1, nextMeetingId: 'm-zero', nextMeetingPhase: 'live', nextMeetingTitle: 'Sync',
+    nextMeetingRedacted: false, nextMeetingStartsAtMs: now, nextMeetingEndsAtMs: 0
+  }));
+  assert.equal(updateWidgetCardsBackgroundMeta(zeroEnd, 0, 0, now + 3_600_001).nextMeetingPhase, 'none');
+  const invertedEnd = parseWidgetCardsSnapshot(JSON.stringify({
+    version: 1, nextMeetingId: 'm-inv', nextMeetingPhase: 'live', nextMeetingTitle: 'Sync',
+    nextMeetingRedacted: false, nextMeetingStartsAtMs: now + 1000, nextMeetingEndsAtMs: now
+  }));
+  assert.equal(invertedEnd.nextMeetingPhase, 'none');
+  const missingStart = parseWidgetCardsSnapshot(JSON.stringify({
+    version: 1, nextMeetingId: 'm-nostart', nextMeetingPhase: 'live', nextMeetingTitle: 'Sync',
+    nextMeetingRedacted: false
+  }));
+  assert.equal(missingStart.nextMeetingPhase, 'none');
+  const residualNone = parseWidgetCardsSnapshot(JSON.stringify({
+    version: 1, nextMeetingId: 'm-old', nextMeetingPhase: 'none', nextMeetingTitle: 'Leak',
+    nextMeetingProvider: 'Zoom', nextMeetingRedacted: false
+  }));
+  assert.equal(residualNone.nextMeetingId, '');
+  assert.equal(residualNone.nextMeetingTitle, '');
+  assert.equal(residualNone.nextMeetingProvider, '');
 
   // Optimistic todo toggle preserves Swarm & Meeting fields
   const toggled = applyOptimisticTodoToggle(full, [], 't-1', now + 1000);
@@ -338,12 +441,21 @@ test('Wave 73: HomeShortcuts meetings routing, secret rejection & NativeFormSync
   assert.equal(route.manager, 'mgr-a');
   assert.equal(JSON.parse(encodeHomeShortcutRoute(route)).meetingId, 'mtg-42');
 
-  // Sensitive credential in meetingId stripped
+  // Sensitive credential in meetingId or invalid scope stripped cleanly
   const badRoute = parseHomeLaunchWant('', {
     personaWidgetDest: 'meetings',
     meetingId: '{"password":"secretValue123"}'
   });
   assert.equal(badRoute.meetingId, '');
+  const badScopeRoute = parseHomeLaunchWant('', {
+    personaWidgetDest: 'meetings',
+    meetingId: 'mtg-42',
+    profile: 'token=secretValue123',
+    manager: 'mgr-a'
+  });
+  assert.equal(badScopeRoute.meetingId, '');
+  assert.equal(badScopeRoute.profile, '');
+  assert.equal(badScopeRoute.manager, '');
 
   // NativeFormSync extracts Swarm and ONLY same-scope meetings
   const now = Date.now();
@@ -379,6 +491,19 @@ test('Wave 73: HomeShortcuts meetings routing, secret rejection & NativeFormSync
   const mismatched = buildWidgetCardsSnapshotFromModel(makeModel('hub-b\u0000mgr-b\u00000'));
   assert.equal(mismatched.nextMeetingPhase, 'none', 'cross-scope meetings must never leak into active hub snapshot');
 
+  // Malformed endMs in adapter keeps duplicate-ID privacy restriction while losing selection eligibility
+  const malformedModel = makeModel('hub-a\u0000mgr-a\u00000');
+  malformedModel.widgetMeetings = [
+    { id: 'm-bad', title: 'Malformed Live', provider: 'Zoom', startMs: now - 1000, endMs: Number.NaN, allDay: false, autoJoinEnabled: false, isPrivate: false },
+    { id: 'm-good', title: 'Valid Future', provider: 'Feishu', startMs: now + 600_000, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: false },
+    { id: 'm-good', title: 'Private Duplicate', provider: 'Feishu', startMs: now + 600_000, endMs: 'invalid', allDay: false, autoJoinEnabled: false, isPrivate: true }
+  ];
+  const malformedSnap = buildWidgetCardsSnapshotFromModel(malformedModel);
+  assert.equal(malformedSnap.nextMeetingId, 'm-good');
+  assert.equal(malformedSnap.nextMeetingRedacted, true, 'malformed private duplicate must still restrict matching public meeting');
+  assert.equal(malformedSnap.nextMeetingTitle, '');
+  assert.equal(malformedSnap.nextMeetingProvider, '');
+
   // syncWidgetSnapshot pushes Wave 73 PersonaWidgetCard binding
   formMock.store.clear();
   formMock.updated.length = 0;
@@ -412,19 +537,198 @@ test('Wave 73: form_config.json 2*2 AgentsPulse, 4-locale i18n parity & UI gover
     }
   }
 
-  // Exact control-count baselines (no new Button / onClick AST nodes)
+  // Exact control-count baselines (no new Button / onClick AST nodes) on comment-stripped source
   const limits = {
     'ets/widget/pages/PersonaWidgetCard.ets': { buttons: 1, clicks: 5 },
     'ets/widget/pages/TodosInteractiveWidget.ets': { buttons: 2, clicks: 5 },
     'ets/widget/pages/AgentsPulseWidget.ets': { buttons: 1, clicks: 4 }
   };
-  for (const [rel, max] of Object.entries(limits)) {
+  for (const [rel, exact] of Object.entries(limits)) {
     const src = readText(rel);
-    const btnCount = (src.match(/Button\(/g) || []).length;
-    const clickCount = (src.match(/\.onClick\(/g) || []).length;
-    assert.ok(btnCount <= max.buttons, `${rel}: Button count ${btnCount} > ${max.buttons}`);
-    assert.ok(clickCount <= max.clicks, `${rel}: onClick count ${clickCount} > ${max.clicks}`);
     const codeOnly = src.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+    const btnCount = (codeOnly.match(/Button\(/g) || []).length;
+    const clickCount = (codeOnly.match(/\.onClick\(/g) || []).length;
+    assert.equal(btnCount, exact.buttons, `${rel}: Button count ${btnCount} !== ${exact.buttons}`);
+    assert.equal(clickCount, exact.clicks, `${rel}: onClick count ${clickCount} !== ${exact.clicks}`);
     assert.doesNotMatch(codeOnly, /minFontScale|maxFontScale/, `${rel}: ArkUI Form cards must not use minFontScale/maxFontScale`);
   }
+  assert.match(readText('ets/widget/pages/PersonaWidgetCard.ets'), /this\.openRoute\('hero'\)/);
+  assert.match(readText('ets/widget/pages/TodosInteractiveWidget.ets'), /this\.openAllTodos\(true\)/);
+  assert.match(readText('ets/widget/pages/TodosInteractiveWidget.ets'), /if \(this\.nextMeetingId\.length > 0\)/);
+  assert.match(readText('ets/widget/pages/AgentsPulseWidget.ets'), /if \(this\.swarmActiveCount > 0\)\s*\{\s*this\.openAgents\(\);/);
+
+  // ClientModel.updateWidgetMeetings enforces required sourceScope & monotonic epoch (A->B and A->B->A)
+  const clientSrc = readText('ets/models/ClientModel.ets');
+  assert.match(clientSrc, /if \(sourceScope !== currentScope \|\| sourceEpoch !== this\.widgetMeetingsEpoch\) return;/);
+  assert.equal((clientSrc.match(/this\.resetWidgetMeetings\(\)/g) || []).length, 4);
+  const overviewSrc = readText('ets/models/OverviewModel.ets');
+  assert.match(overviewSrc, /client\.updateWidgetMeetings\(projectedMeetings, requestWidgetScope, requestWidgetEpoch\)/);
+});
+
+test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & AgentsPulse 4-case routing', async () => {
+  const { stripTypeScriptTypes } = await import('node:module');
+
+  // 1. Runtime execution of real ClientModel widget-meeting owner/epoch methods
+  const clientSrc = readText('ets/models/ClientModel.ets');
+  const mStart = clientSrc.indexOf('  widgetMeetings: Object[] = [];');
+  const mEnd = clientSrc.indexOf('  private generation: number = 0;', mStart);
+  assert.ok(mStart > 0 && mEnd > mStart);
+  let syncCalls = 0;
+  const Harness = new Function('scheduleWidgetSnapshotSync', stripTypeScriptTypes(
+    `class Harness {\n  detached = false;\n  demo = false;\n  profile = { id: 'hub-a', manager: 'mgr-1' };\n  context = {};\n${clientSrc.slice(mStart, mEnd)}\n}`,
+    { mode: 'strip' }
+  ) + '\nreturn Harness;')(() => { syncCalls++; });
+  const h = new Harness();
+  const sA1 = h.currentWidgetOwnerScope();
+  const eA1 = h.currentWidgetMeetingEpoch();
+  const mA = [{ id: 'm-a', title: 'Secret A' }];
+
+  // A -> B switch: late A must not populate or schedule sync
+  h.profile = { id: 'hub-b', manager: 'mgr-1' };
+  h.resetWidgetMeetings();
+  h.updateWidgetMeetings(mA, sA1, eA1);
+  assert.equal(h.widgetMeetings.length, 0);
+  assert.equal(syncCalls, 0);
+
+  // M1 -> M2 manager switch within same hub
+  h.profile = { id: 'hub-a', manager: 'mgr-1' };
+  h.resetWidgetMeetings();
+  const sM1 = h.currentWidgetOwnerScope();
+  const eM1 = h.currentWidgetMeetingEpoch();
+  h.profile = { id: 'hub-a', manager: 'mgr-2' };
+  h.updateWidgetMeetings(mA, sM1, eM1);
+  assert.equal(h.widgetMeetings.length, 0);
+  assert.equal(syncCalls, 0);
+
+  // A -> B -> A: stale A epoch must be rejected even though scope tuple matches again
+  h.profile = { id: 'hub-a', manager: 'mgr-1' };
+  h.resetWidgetMeetings();
+  const sA2 = h.currentWidgetOwnerScope();
+  const eA2 = h.currentWidgetMeetingEpoch();
+  h.profile = { id: 'hub-b', manager: 'mgr-1' };
+  h.resetWidgetMeetings();
+  h.profile = { id: 'hub-a', manager: 'mgr-1' };
+  h.resetWidgetMeetings();
+  h.updateWidgetMeetings(mA, sA2, eA2);
+  assert.equal(h.widgetMeetings.length, 0);
+  assert.equal(syncCalls, 0);
+
+  // Real -> demo transition rejects stale real request
+  h.demo = false;
+  h.resetWidgetMeetings();
+  const sReal = h.currentWidgetOwnerScope();
+  const eReal = h.currentWidgetMeetingEpoch();
+  h.demo = true;
+  h.resetWidgetMeetings();
+  h.updateWidgetMeetings(mA, sReal, eReal);
+  assert.equal(h.widgetMeetings.length, 0);
+  assert.equal(syncCalls, 0);
+
+  // Forget active profile (detached/empty profile) rejects late write
+  h.demo = false;
+  h.resetWidgetMeetings();
+  const sForget = h.currentWidgetOwnerScope();
+  const eForget = h.currentWidgetMeetingEpoch();
+  h.profile = { id: '', manager: '' };
+  h.resetWidgetMeetings();
+  h.updateWidgetMeetings(mA, sForget, eForget);
+  assert.equal(h.widgetMeetings.length, 0);
+  assert.equal(syncCalls, 0);
+
+  // Matching current scope + epoch succeeds
+  h.profile = { id: 'hub-a', manager: 'mgr-1' };
+  h.resetWidgetMeetings();
+  h.updateWidgetMeetings(mA, h.currentWidgetOwnerScope(), h.currentWidgetMeetingEpoch());
+  assert.equal(h.widgetMeetings.length, 1);
+  assert.equal(syncCalls, 1);
+
+  // 2. Runtime execution of dispatchXiaoYiRoute for dest === 'meetings'
+  const rhSrc = readText('ets/pages/IndexRouteHelpers.ets');
+  const dStart = rhSrc.indexOf('export function dispatchXiaoYiRoute(');
+  const dEnd = rhSrc.indexOf('\nexport interface IndexContinuationHost', dStart);
+  assert.ok(dStart > 0 && dEnd > dStart);
+  const wireMock = {
+    parse: (raw) => JSON.parse(raw),
+    text: (obj, key) => (typeof obj[key] === 'string' ? obj[key] : '')
+  };
+  const dispatchFn = new Function(
+    'Wire', 'deviceFeatures', 'formatSharedDraftText', 'tr',
+    stripTypeScriptTypes(rhSrc.slice(dStart, dEnd).replace(/^export\s+/, ''), { mode: 'strip' }) + '\nreturn dispatchXiaoYiRoute;'
+  )(wireMock, { canStartVoice: () => true, voiceCallsOffer: false }, () => '', (k) => k);
+
+  const runDispatch = async (routeObj, currentProfile, switchOk) => {
+    const spaces = [];
+    const switchCalls = [];
+    const host = {
+      model: {
+        ready: true,
+        pendingXiaoYiRoute: encodeHomeShortcutRoute(routeObj),
+        profile: currentProfile,
+        scope: () => `${currentProfile.id}:${currentProfile.manager}`,
+        prepareShareHandoffTarget: async (p, m) => { switchCalls.push([p, m]); return switchOk; }
+      },
+      navigationRestoredScope: `${currentProfile.id}:${currentProfile.manager}`,
+      closeOverlays: () => {},
+      openSpace: (s) => spaces.push(s),
+      openTokenUsage: () => {},
+      openFullSearch: () => {},
+      newConversation: () => {},
+      routeOverview: () => {},
+      openLinkedResource: () => {},
+      openSpeechSetup: () => {},
+      openSettings: () => {},
+      openPhoneSettingsPage: () => {},
+      openInboxHistory: () => {},
+      showToast: () => {},
+      wide: () => false,
+      openMain: async () => {}
+    };
+    dispatchFn(host);
+    await new Promise((r) => setTimeout(r, 0));
+    return { spaces, switchCalls };
+  };
+
+  const validRoute = parseHomeLaunchWant('', { personaWidgetDest: 'meetings', meetingId: 'mtg-42', profile: 'hub-a', manager: 'mgr-1' });
+  const sameOwner = await runDispatch(validRoute, { id: 'hub-a', manager: 'mgr-1' }, false);
+  assert.deepEqual(sameOwner.spaces, ['recordings']);
+  assert.equal(sameOwner.switchCalls.length, 0);
+
+  const invalidIdRoute = parseHomeLaunchWant('', { personaWidgetDest: 'meetings', meetingId: 'token=secret123', profile: 'hub-a', manager: 'mgr-1' });
+  assert.equal(invalidIdRoute.meetingId, '');
+  const safeFallback = await runDispatch(invalidIdRoute, { id: 'hub-a', manager: 'mgr-1' }, false);
+  assert.deepEqual(safeFallback.spaces, ['recordings']);
+
+  const crossRejected = await runDispatch(validRoute, { id: 'hub-b', manager: 'mgr-2' }, false);
+  assert.deepEqual(crossRejected.switchCalls, [['hub-a', 'mgr-1']]);
+  assert.deepEqual(crossRejected.spaces, [], 'rejected cross-owner switch must not open recordings');
+
+  const crossAccepted = await runDispatch(validRoute, { id: 'hub-b', manager: 'mgr-2' }, true);
+  assert.deepEqual(crossAccepted.switchCalls, [['hub-a', 'mgr-1']]);
+  assert.deepEqual(crossAccepted.spaces, ['recordings']);
+
+  // 3. Runtime execution of AgentsPulseWidget openAgents/openTopAgent 4-case routing
+  const apSrc = readText('ets/widget/pages/AgentsPulseWidget.ets');
+  const aStart = apSrc.indexOf('  private openAgents(): void {');
+  const aEnd = apSrc.indexOf('  @Builder ', aStart);
+  assert.ok(aStart > 0 && aEnd > aStart);
+  const posted = [];
+  const postCardAction = (_self, action) => posted.push(action);
+  const makeAp = (props) => new Function(
+    'postCardAction',
+    stripTypeScriptTypes(
+      `class Ap {\n${apSrc.slice(aStart, aEnd)}\n}`,
+      { mode: 'strip' }
+    ) + '\nreturn Ap;'
+  )(postCardAction);
+  const runAp = (props) => {
+    posted.length = 0;
+    const Ap = makeAp(props);
+    const inst = Object.assign(new Ap(), props);
+    inst.openTopAgent();
+    return posted[0]?.params;
+  };
+  assert.deepEqual(runAp({ swarmActiveCount: 0, swarmMachine: '', swarmSession: '', topAgentMachine: 'mac-t', topAgentSession: 'ses-t', topAgentProfile: 'hub-a', topAgentManager: 'mgr-1' }), { personaWidgetDest: 'session', machine: 'mac-t', session: 'ses-t', profile: 'hub-a', manager: 'mgr-1' });
+  assert.deepEqual(runAp({ swarmActiveCount: 1, swarmMachine: 'mac-s', swarmSession: 'ses-s', topAgentMachine: 'mac-t', topAgentSession: 'ses-t', topAgentProfile: 'hub-a', topAgentManager: 'mgr-1' }), { personaWidgetDest: 'session', machine: 'mac-s', session: 'ses-s', profile: 'hub-a', manager: 'mgr-1' });
+  assert.deepEqual(runAp({ swarmActiveCount: 1, swarmMachine: '', swarmSession: '', topAgentMachine: 'other-m', topAgentSession: 'other-s', topAgentProfile: 'hub-a', topAgentManager: 'mgr-1' }), { personaWidgetDest: 'agents' });
+  assert.deepEqual(runAp({ swarmActiveCount: 2, swarmMachine: 'mac-s', swarmSession: 'ses-s', topAgentMachine: 'other-m', topAgentSession: 'other-s', topAgentProfile: 'hub-a', topAgentManager: 'mgr-1' }), { personaWidgetDest: 'agents' });
 });

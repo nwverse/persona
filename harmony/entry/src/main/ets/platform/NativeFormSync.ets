@@ -454,12 +454,14 @@ export function buildWidgetCardsSnapshotFromModel(
       if (!id) continue;
       const startRaw = rec['startMs'];
       const endRaw = rec['endMs'];
+      const endAbsent = endRaw === undefined || endRaw === null;
+      const endValid = endAbsent || (typeof endRaw === 'number' && Number.isFinite(endRaw));
       meetings.push({
         id: id,
         title: Wire.text(rec, 'title'),
         provider: Wire.text(rec, 'provider'),
-        startMs: typeof startRaw === 'number' && Number.isFinite(startRaw) ? startRaw : null,
-        endMs: typeof endRaw === 'number' && Number.isFinite(endRaw) ? endRaw : null,
+        startMs: endValid && typeof startRaw === 'number' && Number.isFinite(startRaw) ? startRaw : null,
+        endMs: endAbsent ? null : (typeof endRaw === 'number' && Number.isFinite(endRaw) ? endRaw : null),
         allDay: Wire.bool(rec, 'allDay', false),
         autoJoinEnabled: Wire.bool(rec, 'autoJoinEnabled', false),
         isPrivate: rec['isPrivate'] === false ? false : true

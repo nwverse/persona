@@ -57,7 +57,7 @@ struct AgentsPulseWidget {
       });
       return;
     }
-    if (this.swarmActiveCount > 1) {
+    if (this.swarmActiveCount > 0) {
       this.openAgents();
       return;
     }

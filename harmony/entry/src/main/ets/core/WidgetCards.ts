@@ -196,8 +196,7 @@ const SENSITIVE_PATTERNS: readonly RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._\-]{8,}/i,
   /\bsk-[A-Za-z0-9_\-]{8,}/i,
   /\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{8,}/i,
-  /["']?(?:token|password|pwd|passcode|secret|apikey|api_key|access_token|refresh_token|client_secret|cookie)["']?\s*[:=]\s*["']?[^\s,"'}]+/i,
-  /\b(?:pwd|passcode)\s*[:=]\s*\S+/i,
+  /["']?(?:token|password|pwd|passcode|secret|apikey|api_key|access_token|refresh_token|client_secret|cookie)["']?\s*[:=]\s*\S+/i,
   /https?:\/\/[^/\s:@]+:[^/\s@]+@/i,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/i
 ];
@@ -216,7 +215,9 @@ export function extractSafeWidgetProvider(raw: string): string {
 }
 
 function normalizeMeetingPhase(raw: Object | string | undefined): WidgetMeetingPhase {
-  if (raw === 'upcoming' || raw === 'starting_soon' || raw === 'live') return raw;
+  if (raw === 'upcoming') return 'upcoming';
+  if (raw === 'starting_soon') return 'starting_soon';
+  if (raw === 'live') return 'live';
   return 'none';
 }
 
@@ -227,17 +228,21 @@ export function formatWidgetMeetingCountdown(
   nowMs: number
 ): string {
   if (phase === 'none') return '';
-  if (endsAtMs > 0 && nowMs >= endsAtMs) return '';
-  if (phase === 'live') return 'LIVE';
-  if (startsAtMs <= 0) return '';
-  const deltaMs = startsAtMs - nowMs;
-  if (deltaMs <= 0) return 'LIVE';
-  const totalMinutes = Math.floor(deltaMs / 60_000);
-  if (totalMinutes < 1) return '<1m';
-  if (totalMinutes < 60) return `${totalMinutes}m`;
-  const hours = Math.floor(totalMinutes / 60);
-  const mins = totalMinutes % 60;
-  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  const effectiveEndMs = endsAtMs > 0
+    ? endsAtMs
+    : (startsAtMs > 0 ? startsAtMs + WIDGET_UNKNOWN_MEETING_DURATION_MS : 0);
+  if (effectiveEndMs <= 0 || nowMs >= effectiveEndMs) return '';
+  if (startsAtMs > 0) {
+    const deltaMs = startsAtMs - nowMs;
+    if (deltaMs <= 0) return 'LIVE';
+    const totalMinutes = Math.floor(deltaMs / 60_000);
+    if (totalMinutes < 1) return '<1m';
+    if (totalMinutes < 60) return `${totalMinutes}m`;
+    const hours = Math.floor(totalMinutes / 60);
+    const mins = totalMinutes % 60;
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  return phase === 'live' ? 'LIVE' : '';
 }
 
 export function reconcileWidgetMeetingAtTime(
@@ -246,7 +251,14 @@ export function reconcileWidgetMeetingAtTime(
 ): WidgetCardsSnapshot {
   if (snapshot.nextMeetingPhase === 'none') return snapshot;
   const effectiveNow = Number.isFinite(nowMs) && nowMs > 0 ? nowMs : Date.now();
-  if (snapshot.nextMeetingEndsAtMs > 0 && effectiveNow >= snapshot.nextMeetingEndsAtMs) {
+  const startsAtMs = snapshot.nextMeetingStartsAtMs;
+  const effectiveEndMs = snapshot.nextMeetingEndsAtMs > 0
+    ? snapshot.nextMeetingEndsAtMs
+    : (startsAtMs > 0 ? startsAtMs + WIDGET_UNKNOWN_MEETING_DURATION_MS : 0);
+  const delta = startsAtMs > 0 ? startsAtMs - effectiveNow : -1;
+  const expiredOrInvalid = startsAtMs <= 0 || effectiveEndMs <= startsAtMs || effectiveNow >= effectiveEndMs;
+  const outOfWindow = startsAtMs > 0 && delta > WIDGET_MEETING_UPCOMING_WINDOW_MS;
+  if (expiredOrInvalid || outOfWindow) {
     return {
       version: snapshot.version,
       profileId: snapshot.profileId,
@@ -290,14 +302,14 @@ export function reconcileWidgetMeetingAtTime(
     };
   }
   let nextPhase: WidgetMeetingPhase = snapshot.nextMeetingPhase;
-  if (snapshot.nextMeetingStartsAtMs > 0) {
-    if (effectiveNow >= snapshot.nextMeetingStartsAtMs) {
-      nextPhase = 'live';
-    } else if (nextPhase === 'upcoming' && snapshot.nextMeetingStartsAtMs - effectiveNow <= WIDGET_MEETING_SOON_WINDOW_MS) {
-      nextPhase = 'starting_soon';
-    }
+  if (delta <= 0) {
+    nextPhase = 'live';
+  } else if (delta <= WIDGET_MEETING_SOON_WINDOW_MS) {
+    nextPhase = 'starting_soon';
+  } else {
+    nextPhase = 'upcoming';
   }
-  if (nextPhase === snapshot.nextMeetingPhase) return snapshot;
+  if (nextPhase === snapshot.nextMeetingPhase && snapshot.nextMeetingEndsAtMs === effectiveEndMs) return snapshot;
   return {
     version: snapshot.version,
     profileId: snapshot.profileId,
@@ -335,7 +347,7 @@ export function reconcileWidgetMeetingAtTime(
     nextMeetingTitle: snapshot.nextMeetingTitle,
     nextMeetingProvider: snapshot.nextMeetingProvider,
     nextMeetingStartsAtMs: snapshot.nextMeetingStartsAtMs,
-    nextMeetingEndsAtMs: snapshot.nextMeetingEndsAtMs,
+    nextMeetingEndsAtMs: effectiveEndMs,
     nextMeetingAutoJoin: snapshot.nextMeetingAutoJoin,
     nextMeetingRedacted: snapshot.nextMeetingRedacted
   };
@@ -680,20 +692,25 @@ export function buildWidgetCardsSnapshot(input: WidgetCardsBuildInput): WidgetCa
   const swarmProgress = swarmActiveCount === 0
     ? 0
     : swarmTotalThreads > 0
-      ? Math.max(1, Math.min(100, Math.round((swarmClampedDone / swarmTotalThreads) * 100)))
-      : (swarmWorkingSum > 0 ? 0 : (swarmWaitingSum > 0 ? 50 : 0));
-  const swarmTitle = primarySwarm ? sanitizeWidgetLabel(primarySwarm.title, WIDGET_NAME_MAX_LEN) : '';
+      ? Math.min(100, Math.round((swarmClampedDone / swarmTotalThreads) * 100))
+      : 0;
+  const rawSwarmTitle = primarySwarm && typeof primarySwarm.title === 'string' ? primarySwarm.title : '';
+  const swarmTitle = primarySwarm && !hasSensitiveText(rawSwarmTitle)
+    ? sanitizeWidgetLabel(rawSwarmTitle, WIDGET_NAME_MAX_LEN)
+    : '';
   const singleSwarmMachine = swarmActiveCount === 1 && primarySwarm ? sanitizeWidgetId(primarySwarm.machine) : '';
   const singleSwarmSession = swarmActiveCount === 1 && primarySwarm ? sanitizeWidgetId(primarySwarm.session) : '';
   const hasSingleSwarmRoute = singleSwarmMachine.length > 0 && singleSwarmSession.length > 0;
 
-  // 5. Next meeting projection (fail-closed privacy + conflicting duplicate ID restriction)
+  // 5. Next meeting projection (fail-closed privacy + conflicting duplicate canonical ID restriction)
   const srcMeetings = input.meetings || [];
   const restrictedMeetingIds = new Set<string>();
   for (let i = 0; i < srcMeetings.length; i++) {
     const entry = srcMeetings[i];
+    const canonicalId = sanitizeWidgetId(entry.id);
+    if (!canonicalId) continue;
     if (entry.isPrivate !== false) {
-      restrictedMeetingIds.add(entry.id);
+      restrictedMeetingIds.add(canonicalId);
     }
   }
   let livePick: WidgetMeetingSource | undefined;
@@ -739,7 +756,7 @@ export function buildWidgetCardsSnapshot(input: WidgetCardsBuildInput): WidgetCa
         : (nextMeetingStartsAtMs + WIDGET_UNKNOWN_MEETING_DURATION_MS)
     );
     nextMeetingAutoJoin = meetingPick.autoJoinEnabled === true;
-    const isRestricted = meetingPick.isPrivate !== false || restrictedMeetingIds.has(meetingPick.id);
+    const isRestricted = meetingPick.isPrivate !== false || (nextMeetingId.length > 0 && restrictedMeetingIds.has(nextMeetingId));
     const rawTitle = typeof meetingPick.title === 'string' ? meetingPick.title : '';
     const rawProvider = typeof meetingPick.provider === 'string' ? meetingPick.provider : '';
     const sensitive = hasSensitiveText(rawTitle) || hasSensitiveText(rawProvider);
@@ -960,6 +977,37 @@ export function parseWidgetCardsSnapshot(raw: string | undefined | null): Widget
     const todayTokensStr = sanitizeWidgetLabel(rec['todayTokens'], 32) ||
       (rawTokens > 0 ? TokenFormat.count(rawTokens) : '0');
 
+    const rawSwarmTitle = typeof rec['swarmTitle'] === 'string' ? rec['swarmTitle'] : '';
+    const parsedSwarmTitle = hasSensitiveText(rawSwarmTitle)
+      ? ''
+      : sanitizeWidgetLabel(rawSwarmTitle, WIDGET_NAME_MAX_LEN);
+    const rawMeetingPhase = normalizeMeetingPhase(rec['nextMeetingPhase']);
+    const rawStart = rec['nextMeetingStartsAtMs'];
+    const rawEnd = rec['nextMeetingEndsAtMs'];
+    const parsedStart = typeof rawStart === 'number' && Number.isFinite(rawStart) && rawStart > 0
+      ? Math.floor(rawStart)
+      : 0;
+    const endAbsentOrZero = rawEnd === undefined || rawEnd === null || rawEnd === 0;
+    const parsedEnd = parsedStart <= 0
+      ? 0
+      : endAbsentOrZero
+        ? parsedStart + WIDGET_UNKNOWN_MEETING_DURATION_MS
+        : (typeof rawEnd === 'number' && Number.isFinite(rawEnd) && rawEnd > parsedStart ? Math.floor(rawEnd) : 0);
+    const hasValidMeeting = rawMeetingPhase !== 'none' && parsedStart > 0 && parsedEnd > parsedStart;
+    const rawMeetingTitle = typeof rec['nextMeetingTitle'] === 'string' ? rec['nextMeetingTitle'] : '';
+    const rawMeetingProvider = typeof rec['nextMeetingProvider'] === 'string' ? rec['nextMeetingProvider'] : '';
+    const sanitizedMeetingTitle = sanitizeWidgetLabel(rawMeetingTitle, WIDGET_NAME_MAX_LEN);
+    const parsedMeetingRedacted = hasValidMeeting && (
+      rec['nextMeetingRedacted'] !== false ||
+      !sanitizedMeetingTitle ||
+      hasSensitiveText(rawMeetingTitle) ||
+      hasSensitiveText(rawMeetingProvider)
+    );
+    const parsedMeetingId = hasValidMeeting ? sanitizeWidgetId(rec['nextMeetingId']) : '';
+    const parsedMeetingTitle = hasValidMeeting && !parsedMeetingRedacted ? sanitizedMeetingTitle : '';
+    const parsedMeetingProvider = hasValidMeeting && !parsedMeetingRedacted ? extractSafeWidgetProvider(rawMeetingProvider) : '';
+    const parsedMeetingAutoJoin = hasValidMeeting && rec['nextMeetingAutoJoin'] === true;
+
     return {
       version: clampNonNegativeInt(rec['version'], WIDGET_CARDS_VERSION) || WIDGET_CARDS_VERSION,
       profileId: sanitizeWidgetId(rec['profileId']),
@@ -989,17 +1037,17 @@ export function parseWidgetCardsSnapshot(raw: string | undefined | null): Widget
       swarmWaitingCount: clampNonNegativeInt(rec['swarmWaitingCount'], 0),
       swarmTotalCount: clampNonNegativeInt(rec['swarmTotalCount'], 0),
       swarmProgress: Math.min(100, clampNonNegativeInt(rec['swarmProgress'], 0)),
-      swarmTitle: sanitizeWidgetLabel(rec['swarmTitle'], WIDGET_NAME_MAX_LEN),
+      swarmTitle: parsedSwarmTitle,
       swarmMachine: sanitizeWidgetId(rec['swarmMachine']),
       swarmSession: sanitizeWidgetId(rec['swarmSession']),
-      nextMeetingId: sanitizeWidgetId(rec['nextMeetingId']),
-      nextMeetingPhase: normalizeMeetingPhase(rec['nextMeetingPhase']),
-      nextMeetingTitle: rec['nextMeetingRedacted'] === true ? '' : sanitizeWidgetLabel(rec['nextMeetingTitle'], WIDGET_NAME_MAX_LEN),
-      nextMeetingProvider: rec['nextMeetingRedacted'] === true ? '' : extractSafeWidgetProvider(typeof rec['nextMeetingProvider'] === 'string' ? rec['nextMeetingProvider'] : ''),
-      nextMeetingStartsAtMs: clampNonNegativeInt(rec['nextMeetingStartsAtMs'], 0),
-      nextMeetingEndsAtMs: clampNonNegativeInt(rec['nextMeetingEndsAtMs'], 0),
-      nextMeetingAutoJoin: rec['nextMeetingAutoJoin'] === true,
-      nextMeetingRedacted: rec['nextMeetingRedacted'] === true
+      nextMeetingId: parsedMeetingId,
+      nextMeetingPhase: hasValidMeeting ? rawMeetingPhase : 'none',
+      nextMeetingTitle: parsedMeetingTitle,
+      nextMeetingProvider: parsedMeetingProvider,
+      nextMeetingStartsAtMs: hasValidMeeting ? parsedStart : 0,
+      nextMeetingEndsAtMs: hasValidMeeting ? parsedEnd : 0,
+      nextMeetingAutoJoin: parsedMeetingAutoJoin,
+      nextMeetingRedacted: parsedMeetingRedacted
     };
   } catch (_) {
     return defaultWidgetCardsSnapshot();

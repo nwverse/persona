@@ -37,8 +37,7 @@ const SENSITIVE_VALUE_PATTERNS: RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._\-]{8,}/i,
   /\bsk-[A-Za-z0-9_\-]{8,}/i,
   /\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{8,}/i,
-  /["']?(?:token|password|pwd|passcode|secret|apikey|api_key|access_token|refresh_token|client_secret|cookie)["']?\s*[:=]\s*["']?[^\s,"'}]+/i,
-  /\b(?:pwd|passcode)\s*[:=]\s*\S+/i,
+  /["']?(?:token|password|pwd|passcode|secret|apikey|api_key|access_token|refresh_token|client_secret|cookie)["']?\s*[:=]\s*\S+/i,
   /https?:\/\/[^/\s:@]+:[^/\s@]+@/i,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/i
 ];
