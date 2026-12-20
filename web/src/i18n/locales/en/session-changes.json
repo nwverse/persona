@@ -6,8 +6,6 @@
   "review_git": "Review with Git",
   "scope_label": "Change scope",
   "files_label": "Edited files",
-  "touched_only": "Touched only",
-  "touched_only_title": "Show only files this Agent read, wrote or committed",
   "activity_read": "Read",
   "activity_write": "Written",
   "activity_commit": "Committed",

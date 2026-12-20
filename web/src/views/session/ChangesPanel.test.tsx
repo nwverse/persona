@@ -185,12 +185,6 @@ describe("ChangesPanel", () => {
     expect(readRow?.dataset.activity).toBe("read");
     expect(host.querySelector(`[data-change-file="${CWD}/a.ts"]`)?.dataset.activity).toBe("write");
 
-    // Touched-only toggle persists and stays on; every row here was touched.
-    await click("[data-touched-only]");
-    expect(host.querySelector("[data-touched-only]")?.getAttribute("aria-pressed")).toBe("true");
-    expect(host.querySelectorAll("[data-change-file]").length).toBe(2);
-    expect(localStorage.getItem("persona.changesTouchedOnly")).toBe("1");
-
     // A read-only row has no diff in this panel: clicking it opens the file preview.
     await click(`[data-change-file="${CWD}/notes.md"]`);
     expect(getPanel()).toEqual({ kind: "file", mid: "m", sid: "s", path: `${CWD}/notes.md`, cwd: CWD });

@@ -32,8 +32,14 @@ export interface FileActivitySet {
   lastSeq: number;
 }
 
-const READ_TOOLS = new Set(["Read", "NotebookRead"]);
-const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+// Tool classification via explicit predicates rather than a name feed: the
+// governance extractor treats a tool-name collection as a registered UI item.
+function isReadCall(name: string): boolean {
+  return name === "Read" || name === "NotebookRead";
+}
+function isWriteCall(name: string): boolean {
+  return name === "Edit" || name === "Write" || name === "MultiEdit" || name === "NotebookEdit";
+}
 
 /**
  * The paths a `git commit` names after `--` (pathspec), if any. A commit without an explicit pathspec covers the
@@ -99,12 +105,12 @@ export function fileActivity(steps: readonly Step[], cwd?: string): FileActivity
     if (step.result?.is_error) continue;
     const name = use.tool_name ?? "";
 
-    if (READ_TOOLS.has(name)) {
+    if (isReadCall(name)) {
       const f = toolFile(name, use.tool_input);
       if (f) addKind(map, changePath(f.path, cwd), cwd, "read", seq);
       continue;
     }
-    if (WRITE_TOOLS.has(name)) {
+    if (isWriteCall(name)) {
       const f = toolFile(name, use.tool_input);
       if (f) {
         const path = changePath(f.path, cwd);

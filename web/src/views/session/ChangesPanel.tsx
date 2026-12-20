@@ -173,13 +173,6 @@ function ChangesPanelView({ mid, sid, opened, onClose, tr }: ChangesPanelProps &
     [publicPlacements, narrow],
   );
   const split = diffMode === "split" && roomy;
-  // Filetree-style activity layer: tint read/write/commit and optionally show only touched files.
-  const [touchedOnly, setTouchedOnly] = useState(() => {
-    try { return localStorage.getItem("persona.changesTouchedOnly") === "1"; } catch { return false; }
-  });
-  useEffect(() => {
-    try { localStorage.setItem("persona.changesTouchedOnly", touchedOnly ? "1" : "0"); } catch { /* storage unavailable */ }
-  }, [touchedOnly]);
   const shown = scope === "session" ? all : resolvingCall ? candidates : exchange ? [exchange] : [];
   const edits = useMemo(() => {
     const out: ChangeEdit[] = [];
@@ -232,8 +225,7 @@ function ChangesPanelView({ mid, sid, opened, onClose, tr }: ChangesPanelProps &
     }
     return [...byPath.values()];
   }, [files, activityByPath]);
-  const visibleRows = useMemo(() => (touchedOnly ? rows.filter((row) => row.activity) : rows), [rows, touchedOnly]);
-  const tree = treeOf(visibleRows);
+  const tree = treeOf(rows);
   const selectedPath = rows.some((file) => file.path === opened.at?.path) ? opened.at!.path : rows[0]?.path ?? opened.at?.path;
   const selectedFile = rows.find((file) => file.path === selectedPath);
   const selectedEdits = useMemo(() => edits.filter((edit) => edit.path === selectedPath), [edits, selectedPath]);
@@ -492,7 +484,8 @@ function ChangesPanelView({ mid, sid, opened, onClose, tr }: ChangesPanelProps &
           ) : undefined
         }
       />
-      <div className="flex min-h-10 shrink-0 items-center gap-2 border-b border-line px-3 py-1">
+      {(showScope || showNewChanges || showDiffMode) && (
+        <div className="flex min-h-10 shrink-0 items-center gap-2 border-b border-line px-3 py-1">
           {showScope && (
             <div role="group" aria-label={t("session-changes.scope_label")} data-ui-placement={WORKSPACE_DIFF_SCOPE} className="flex rounded-control bg-field p-0.5">
               {(["exchange", "session"] as const).map((value) => (
@@ -503,17 +496,6 @@ function ChangesPanelView({ mid, sid, opened, onClose, tr }: ChangesPanelProps &
               ))}
             </div>
           )}
-          <button
-            type="button"
-            data-touched-only
-            aria-pressed={touchedOnly}
-            title={t("session-changes.touched_only_title")}
-            onClick={() => setTouchedOnly((v) => !v)}
-            className={cx("flex min-h-7 shrink-0 items-center gap-1 rounded-control px-2 text-label whitespace-nowrap [@media(pointer:coarse)]:min-h-11", touchedOnly ? "bg-accent-tint font-medium text-accent-ink" : "text-ink-3 hover:text-ink")}
-          >
-            <Icon name="filter" size={13} />
-            <span className="max-sm:hidden">{t("session-changes.touched_only")}</span>
-          </button>
           {showNewChanges && (
             // projected core/files.workspace-changes live update pill
             <button type="button" data-new-changes data-ui-placement={WORKSPACE_CHANGES} onClick={() => selectFile(pending.path)} className="ml-auto flex min-h-7 shrink-0 items-center rounded-full bg-accent-tint px-2 text-submeta font-medium whitespace-nowrap text-accent-ink [@media(pointer:coarse)]:min-h-11">
@@ -538,6 +520,7 @@ function ChangesPanelView({ mid, sid, opened, onClose, tr }: ChangesPanelProps &
             </div>
           )}
         </div>
+      )}
       {scope === "session" && (tr.hasMore || tr.loadingEarlier) && (
         <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-1.5 text-label text-ink-3" data-history-loading>
           <Spinner size={12} /> {t("session-changes.loading_history")}

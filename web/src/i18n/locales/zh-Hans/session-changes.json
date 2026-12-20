@@ -6,8 +6,6 @@
   "review_git": "使用 Git 评审",
   "scope_label": "变更范围",
   "files_label": "已编辑的文件",
-  "touched_only": "仅看触碰",
-  "touched_only_title": "只显示 Agent 读过、写过或提交过的文件",
   "activity_read": "读过",
   "activity_write": "已写入",
   "activity_commit": "已提交",

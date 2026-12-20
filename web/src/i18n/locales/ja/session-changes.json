@@ -6,8 +6,6 @@
   "review_git": "Git でレビュー",
   "scope_label": "変更の範囲",
   "files_label": "編集されたファイル",
-  "touched_only": "触れたファイルのみ",
-  "touched_only_title": "Agent が読み取り・書き込み・コミットしたファイルだけを表示",
   "activity_read": "読み取り",
   "activity_write": "書き込み",
   "activity_commit": "コミット",
