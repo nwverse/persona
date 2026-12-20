@@ -1,7 +1,16 @@
 /** Pure on-device A2A v1.0 orchestrator for XiaoYi AgentExtensionAbility. Zero platform imports. */
 
-import type { XiaoYiInteraction, XiaoYiStatusSummary } from './XiaoYiActions';
-import { buildApprovalPayload, recordingModuleRefusalText } from './XiaoYiActions';
+import type {
+  XiaoYiInteraction,
+  XiaoYiMeetingSummary,
+  XiaoYiStatusSummary,
+  XiaoYiSwarmSummary
+} from './XiaoYiActions';
+import {
+  buildApprovalPayload,
+  planXiaoYiVoiceCapture,
+  recordingModuleRefusalText
+} from './XiaoYiActions';
 import { buildXiaoYiRouteUri, createXiaoYiRoute } from './XiaoYiRoutes';
 
 /** Numeric task states aligned 1:1 with `@hms.ai.A2A.TaskState`. */
@@ -89,6 +98,21 @@ export interface A2AContextBinding {
   sessionId: string;
 }
 
+export interface A2AManageMeetingResult {
+  action: 'join' | 'skip';
+  title: string;
+  redacted: boolean;
+  deepLinkUri: string;
+}
+
+export interface A2AVoiceCaptureResult {
+  target: 'todo' | 'draft';
+  id: string;
+  text: string;
+  autoSend: boolean;
+  deepLinkUri: string;
+}
+
 export interface A2AHubBridge {
   askPersona(
     question: string,
@@ -100,6 +124,10 @@ export interface A2AHubBridge {
   ): Promise<A2AAskResult>;
   checkStatus(): Promise<XiaoYiStatusSummary>;
   isRecordingAllowed?(): Promise<boolean>;
+  checkNextMeeting?(): Promise<XiaoYiMeetingSummary>;
+  manageMeetingJoin?(action: 'join' | 'skip', target: string): Promise<A2AManageMeetingResult>;
+  checkSwarmStatus?(): Promise<XiaoYiSwarmSummary>;
+  quickVoiceCapture?(content: string, target: 'todo' | 'draft'): Promise<A2AVoiceCaptureResult>;
   addTodo(title: string, notes: string): Promise<A2ATodoResult>;
   logWater(amountMl?: number): Promise<A2AWaterResult>;
   searchKnowledge(query: string): Promise<A2AKnowledgeHit[]>;
@@ -114,6 +142,10 @@ export type A2AClassifiedKind =
   | 'status'
   | 'inspect_approval'
   | 'start_recording'
+  | 'next_meeting'
+  | 'manage_meeting'
+  | 'swarm_status'
+  | 'voice_capture'
   | 'add_todo'
   | 'log_water'
   | 'search_kb'
@@ -124,6 +156,8 @@ export interface A2AClassifiedIntent {
   kind: A2AClassifiedKind;
   arg: string;
   amountMl?: number;
+  meetingAction?: 'join' | 'skip';
+  captureTarget?: 'todo' | 'draft';
 }
 
 export interface A2ASuggestionChip {
@@ -227,6 +261,38 @@ export function classifyA2AIntent(prompt: string): A2AClassifiedIntent {
     return { kind: 'send_agent', arg: agentMatch[1].trim() };
   }
 
+  // Voice quick-capture into personal draft (never auto-sends)
+  const draftMatch = /^(?:(?:voice\s+)?(?:note|memo|capture)\s+(?:as\s+|to\s+)?draft|save\s+draft|速记(?:为|到)?草稿|语音速记(?:为|到)?草稿|记为草稿|下書きに保存|メモを下書き)\s*[:：]?\s*(.+)$/i.exec(clean);
+  if (draftMatch && draftMatch[1].trim()) {
+    return { kind: 'voice_capture', arg: draftMatch[1].trim(), captureTarget: 'draft' };
+  }
+
+  // Voice quick-capture into personal to-do
+  const voiceTodoMatch = /^(?:voice\s+(?:note|memo|capture)|quick\s+capture|语音速记|速记(?:待办)?|音声メモ)\s*[:：]?\s*(.+)$/i.exec(clean);
+  if (voiceTodoMatch && voiceTodoMatch[1].trim()) {
+    return { kind: 'voice_capture', arg: voiceTodoMatch[1].trim(), captureTarget: 'todo' };
+  }
+
+  // Manage meeting join/skip (strictly gated by lock-screen & module.recording)
+  const skipMeetingMatch = /^(?:skip\s+(?:next\s+)?meeting|跳过(?:下一场|这场)?会议|次の会議をスキップ)\s*[:：]?\s*(.*)$/i.exec(clean);
+  if (skipMeetingMatch) {
+    return { kind: 'manage_meeting', arg: (skipMeetingMatch[1] || '').trim(), meetingAction: 'skip' };
+  }
+  const joinMeetingMatch = /^(?:join\s+(?:next\s+)?meeting|加入(?:下一场|这场)?会议|入会|参加(?:下一场|这场)?会议|次の会議に参加)\s*[:：]?\s*(.*)$/i.exec(clean);
+  if (joinMeetingMatch) {
+    return { kind: 'manage_meeting', arg: (joinMeetingMatch[1] || '').trim(), meetingAction: 'join' };
+  }
+
+  // Check next / upcoming meeting
+  if (/^(?:next\s+meeting|upcoming\s+meetings?|what(?:'s| is)\s+my\s+next\s+meeting|下一场会议|即将开始的会议|查看(?:下一场)?会议|次の会議|予定の会議)/i.test(clean)) {
+    return { kind: 'next_meeting', arg: '' };
+  }
+
+  // Check Swarm collaboration status
+  if (/^(?:swarm\s+status|check\s+swarm|how(?:'s| is)\s+(?:the\s+)?swarm|查看\s*swarm(?:\s*状态)?|swarm\s*协作状态|swarm\s*进度|swarm\s*の状況|スウォーム状況)/i.test(clean)) {
+    return { kind: 'swarm_status', arg: '' };
+  }
+
   // Start meeting recording (strictly gated by the Hub's `module.recording` flag)
   if (/^(?:start\s+(?:a\s+)?(?:meeting\s+)?recording|record\s+(?:a\s+)?meeting|开始(?:会议)?录音|用\s*persona\s*录音|会議を録音|録音を開始)/i.test(clean)) {
     return { kind: 'start_recording', arg: '' };
@@ -272,6 +338,26 @@ function localizedAgentReceipt(sessionTitle: string, machineName: string, locale
   if (lang === 'zh-Hans') return `已发送至 ${sessionTitle}（${machineName}）。`;
   if (lang === 'ja') return `${sessionTitle}（${machineName}）へ送信しました。`;
   return `Sent to ${sessionTitle} (${machineName}).`;
+}
+
+function localizedDraftSaved(locale: string): string {
+  const lang = normalizeLang(locale);
+  if (lang === 'zh-Hans') return '已准备草稿（不会自动发送），打开 Persona 确认。';
+  if (lang === 'ja') return '下書きを準備しました（自動送信されません）。Persona で確認してください。';
+  return 'Draft prepared (not sent automatically). Open Persona to review.';
+}
+
+function localizedMeetingActionReceipt(action: 'join' | 'skip', title: string, redacted: boolean, locale: string): string {
+  const lang = normalizeLang(locale);
+  const label = redacted || !title ? '' : `: ${title}`;
+  if (action === 'skip') {
+    if (lang === 'zh-Hans') return `已跳过会议${label}`;
+    if (lang === 'ja') return `会議をスキップしました${label}`;
+    return `Skipped meeting${label}`;
+  }
+  if (lang === 'zh-Hans') return `已发起入会${label}`;
+  if (lang === 'ja') return `会議への参加を開始しました${label}`;
+  return `Joining meeting${label}`;
 }
 
 function localizedOpeningRecording(locale: string): string {
@@ -517,6 +603,184 @@ export class XiaoYiA2AEngine {
 
     try {
       const intent = classifyA2AIntent(prompt);
+
+      if (intent.kind === 'next_meeting') {
+        if (!this.bridge.checkNextMeeting) {
+          sink.updateStatus(req.taskId, A2ATaskState.REJECTED, 'Next meeting check unavailable');
+          return;
+        }
+        const summary = await this.bridge.checkNextMeeting();
+        if (handle.cancelled) return;
+        const extras: Record<string, Object> = {};
+        extras['liveCount'] = summary.liveCount;
+        extras['upcomingCount'] = summary.upcomingCount;
+        extras['redacted'] = summary.redacted;
+        extras['recordingAllowed'] = summary.recordingAllowed;
+        sink.addArtifact(req.taskId, {
+          artifactId: req.taskId + ':meeting',
+          name: 'persona_next_meeting',
+          parts: [{ text: summary.spokenText, mediaType: 'text/plain' }],
+          metadata: buildCardMetadata('meeting', summary.deepLinkUri, extras),
+          append: false,
+          lastChunk: true
+        });
+        sink.updateStatus(req.taskId, A2ATaskState.COMPLETED, summary.headline);
+        return;
+      }
+
+      if (intent.kind === 'manage_meeting') {
+        const meetingAction: 'join' | 'skip' = intent.meetingAction === 'skip' ? 'skip' : 'join';
+        const allowed = this.bridge.isRecordingAllowed ? await this.bridge.isRecordingAllowed() : true;
+        if (handle.cancelled) return;
+        if (!allowed) {
+          const refusal = recordingModuleRefusalText(req.locale);
+          const readOnlyUri = buildXiaoYiRouteUri(createXiaoYiRoute('recording'));
+          sink.addArtifact(req.taskId, {
+            artifactId: req.taskId + ':meeting_refused',
+            name: 'persona_meeting_refused',
+            parts: [{ text: refusal, mediaType: 'text/plain' }],
+            metadata: buildCardMetadata('meeting', readOnlyUri),
+            append: false,
+            lastChunk: true
+          });
+          sink.updateStatus(req.taskId, A2ATaskState.REJECTED, refusal);
+          return;
+        }
+        if (!this.bridge.manageMeetingJoin) {
+          sink.updateStatus(req.taskId, A2ATaskState.REJECTED, 'Meeting action unavailable');
+          return;
+        }
+        try {
+          const res = await this.bridge.manageMeetingJoin(meetingAction, intent.arg);
+          if (handle.cancelled) return;
+          const text = localizedMeetingActionReceipt(res.action, res.title, res.redacted, req.locale);
+          sink.addArtifact(req.taskId, {
+            artifactId: req.taskId + ':meeting_action',
+            name: 'persona_meeting_action_receipt',
+            parts: [{ text: text, mediaType: 'text/plain' }],
+            metadata: buildCardMetadata('meeting', res.deepLinkUri),
+            append: false,
+            lastChunk: true
+          });
+          sink.updateStatus(req.taskId, A2ATaskState.COMPLETED, text);
+          return;
+        } catch (meetingErr) {
+          if (handle.cancelled) return;
+          const mErr = meetingErr as Error;
+          if (mErr.message === 'xiaoyi_meeting_ambiguous') {
+            const msg = this.bridge.formatError(mErr);
+            sink.addArtifact(req.taskId, {
+              artifactId: req.taskId + ':meeting_ambiguous',
+              name: 'persona_meeting_ambiguous',
+              parts: [{ text: msg, mediaType: 'text/plain' }],
+              metadata: buildCardMetadata('meeting', buildXiaoYiRouteUri(createXiaoYiRoute('recording'))),
+              append: false,
+              lastChunk: true
+            });
+            sink.updateStatus(req.taskId, A2ATaskState.INPUT_REQUIRED, msg);
+            return;
+          }
+          if (mErr.message === 'xiaoyi_unlock_required' || mErr.message === 'xiaoyi_recording_module_off') {
+            const msg = mErr.message === 'xiaoyi_recording_module_off'
+              ? recordingModuleRefusalText(req.locale)
+              : this.bridge.formatError(mErr);
+            sink.addArtifact(req.taskId, {
+              artifactId: req.taskId + ':meeting_blocked',
+              name: 'persona_meeting_blocked',
+              parts: [{ text: msg, mediaType: 'text/plain' }],
+              metadata: buildCardMetadata('meeting', buildXiaoYiRouteUri(createXiaoYiRoute('recording'))),
+              append: false,
+              lastChunk: true
+            });
+            sink.updateStatus(req.taskId, A2ATaskState.REJECTED, msg);
+            return;
+          }
+          throw mErr;
+        }
+      }
+
+      if (intent.kind === 'swarm_status') {
+        if (!this.bridge.checkSwarmStatus) {
+          sink.updateStatus(req.taskId, A2ATaskState.REJECTED, 'Swarm status unavailable');
+          return;
+        }
+        const summary = await this.bridge.checkSwarmStatus();
+        if (handle.cancelled) return;
+        const extras: Record<string, Object> = {};
+        extras['activeCount'] = summary.activeCount;
+        extras['workingCount'] = summary.workingCount;
+        extras['totalWorkers'] = summary.totalWorkers;
+        extras['progressPercent'] = summary.progressPercent;
+        extras['redacted'] = summary.redacted;
+        sink.addArtifact(req.taskId, {
+          artifactId: req.taskId + ':swarm',
+          name: 'persona_swarm_status',
+          parts: [{ text: summary.spokenText, mediaType: 'text/plain' }],
+          metadata: buildCardMetadata('swarm', summary.deepLinkUri, extras),
+          append: false,
+          lastChunk: true
+        });
+        sink.updateStatus(req.taskId, A2ATaskState.COMPLETED, summary.headline);
+        return;
+      }
+
+      if (intent.kind === 'voice_capture') {
+        const capTarget: 'todo' | 'draft' = intent.captureTarget === 'draft' ? 'draft' : 'todo';
+        if (this.bridge.quickVoiceCapture) {
+          const cap = await this.bridge.quickVoiceCapture(intent.arg, capTarget);
+          if (handle.cancelled) return;
+          const text = cap.target === 'draft'
+            ? localizedDraftSaved(req.locale)
+            : localizedTodoReceipt(cap.text, req.locale);
+          const extras: Record<string, Object> = {};
+          extras['target'] = cap.target;
+          extras['autoSend'] = false;
+          sink.addArtifact(req.taskId, {
+            artifactId: req.taskId + ':capture',
+            name: 'persona_voice_capture',
+            parts: [{ text: text, mediaType: 'text/plain' }],
+            metadata: buildCardMetadata('receipt', cap.deepLinkUri, extras),
+            append: false,
+            lastChunk: true
+          });
+          sink.updateStatus(req.taskId, A2ATaskState.COMPLETED, text);
+          return;
+        }
+        const plan = planXiaoYiVoiceCapture(intent.arg, capTarget);
+        if (!plan.ok) {
+          sink.updateStatus(req.taskId, A2ATaskState.REJECTED, plan.errorCode);
+          return;
+        }
+        if (plan.target === 'draft') {
+          const text = localizedDraftSaved(req.locale);
+          const extras: Record<string, Object> = {};
+          extras['target'] = 'draft';
+          extras['autoSend'] = false;
+          sink.addArtifact(req.taskId, {
+            artifactId: req.taskId + ':capture',
+            name: 'persona_voice_capture',
+            parts: [{ text: text, mediaType: 'text/plain' }],
+            metadata: buildCardMetadata('receipt', plan.deepLinkUri, extras),
+            append: false,
+            lastChunk: true
+          });
+          sink.updateStatus(req.taskId, A2ATaskState.COMPLETED, text);
+          return;
+        }
+        const saved = await this.bridge.addTodo(plan.title, plan.notes);
+        if (handle.cancelled) return;
+        const text = localizedTodoReceipt(saved.title, req.locale);
+        sink.addArtifact(req.taskId, {
+          artifactId: req.taskId + ':capture',
+          name: 'persona_voice_capture',
+          parts: [{ text: text, mediaType: 'text/plain' }],
+          metadata: buildCardMetadata('receipt', saved.deepLinkUri),
+          append: false,
+          lastChunk: true
+        });
+        sink.updateStatus(req.taskId, A2ATaskState.COMPLETED, text);
+        return;
+      }
 
       if (intent.kind === 'start_recording') {
         const allowed = this.bridge.isRecordingAllowed ? await this.bridge.isRecordingAllowed() : true;

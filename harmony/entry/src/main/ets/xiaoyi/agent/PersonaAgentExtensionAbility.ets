@@ -17,6 +17,7 @@ import {
   A2AContextBinding,
   A2AHubBridge,
   A2AKnowledgeHit,
+  A2AManageMeetingResult,
   A2APart,
   A2ARequestSnapshot,
   A2ASendTaskResult,
@@ -24,10 +25,15 @@ import {
   A2ATaskState,
   A2ATaskStateValue,
   A2ATodoResult,
+  A2AVoiceCaptureResult,
   A2AWaterResult,
   XiaoYiA2AEngine
 } from '../../core/XiaoYiA2AEngine';
-import { XiaoYiStatusSummary } from '../../core/XiaoYiActions';
+import {
+  XiaoYiMeetingSummary,
+  XiaoYiStatusSummary,
+  XiaoYiSwarmSummary
+} from '../../core/XiaoYiActions';
 import { Strings } from '../../design/Strings';
 import { HeadlessHubService } from '../HeadlessHubService';
 import { XiaoYiRuntimeContext } from '../XiaoYiRuntimeContext';
@@ -115,6 +121,37 @@ class HeadlessA2ABridge implements A2AHubBridge {
 
   isRecordingAllowed(): Promise<boolean> {
     return this.hub.isRecordingModuleAllowed();
+  }
+
+  async checkNextMeeting(): Promise<XiaoYiMeetingSummary> {
+    const res = await this.hub.checkNextMeeting();
+    return res.summary;
+  }
+
+  async manageMeetingJoin(action: 'join' | 'skip', target: string): Promise<A2AManageMeetingResult> {
+    const res = await this.hub.manageMeetingJoin(action, target);
+    return {
+      action: res.action,
+      title: res.title,
+      redacted: res.redacted,
+      deepLinkUri: res.deepLinkUri
+    };
+  }
+
+  async checkSwarmStatus(): Promise<XiaoYiSwarmSummary> {
+    const res = await this.hub.checkSwarmStatus();
+    return res.summary;
+  }
+
+  async quickVoiceCapture(content: string, target: 'todo' | 'draft'): Promise<A2AVoiceCaptureResult> {
+    const res = await this.hub.quickVoiceCapture(content, target);
+    return {
+      target: res.target,
+      id: res.id,
+      text: res.text,
+      autoSend: false,
+      deepLinkUri: res.deepLinkUri
+    };
   }
 
   async addTodo(title: string, notes: string): Promise<A2ATodoResult> {

@@ -135,6 +135,90 @@ export interface XiaoYiWatchesSummary {
   spokenText: string;
 }
 
+export interface XiaoYiMeetingOccurrence {
+  id: string;
+  bookingId: string;
+  title: string;
+  provider: string;
+  startMs: number;
+  endMs: number;
+  status: string;
+  autoJoinEnabled: boolean;
+  canJoin: boolean;
+  canSkip: boolean;
+  isPrivate: boolean;
+}
+
+export interface XiaoYiMeetingSummary {
+  totalCount: number;
+  upcomingCount: number;
+  liveCount: number;
+  nextMeeting?: XiaoYiMeetingOccurrence;
+  headline: string;
+  detail: string;
+  spokenText: string;
+  redacted: boolean;
+  recordingAllowed: boolean;
+  deepLinkUri: string;
+}
+
+export interface XiaoYiMeetingTargetSelection {
+  ok: boolean;
+  meeting?: XiaoYiMeetingOccurrence;
+  action: 'join' | 'skip' | '';
+  errorCode:
+    | 'xiaoyi_meeting_not_found'
+    | 'xiaoyi_meeting_ambiguous'
+    | 'xiaoyi_meeting_not_skippable'
+    | 'xiaoyi_meeting_not_joinable'
+    | 'xiaoyi_invalid_meeting_action'
+    | '';
+  target: string;
+}
+
+export interface XiaoYiSwarmItem {
+  machine: string;
+  session: string;
+  swarmId: string;
+  title: string;
+  active: boolean;
+  workingCount: number;
+  waitingCount: number;
+  totalCount: number;
+  doneThreads: number;
+  totalThreads: number;
+}
+
+export interface XiaoYiSwarmSummary {
+  activeCount: number;
+  workingCount: number;
+  waitingCount: number;
+  totalWorkers: number;
+  doneThreads: number;
+  totalThreads: number;
+  progressPercent: number;
+  primaryTitle: string;
+  primaryMachine: string;
+  primarySession: string;
+  redacted: boolean;
+  headline: string;
+  detail: string;
+  spokenText: string;
+  deepLinkUri: string;
+}
+
+export interface XiaoYiVoiceCapturePlan {
+  ok: boolean;
+  errorCode: 'xiaoyi_empty_capture' | 'xiaoyi_unlock_required' | '';
+  target: 'todo' | 'draft';
+  title: string;
+  notes: string;
+  draftText: string;
+  deepLinkUri: string;
+  autoSend: boolean;
+  redacted: boolean;
+}
+
 export const XIAOYI_OUTBOX_MAX_ITEMS: number = 200;
 export const XIAOYI_OUTBOX_TTL_MS: number = 7 * 24 * 3600 * 1000;
 export const XIAOYI_OUTBOX_BATCH_SIZE: number = 20;
@@ -576,7 +660,13 @@ export function formatXiaoYiError(code: string, host: string = '', target: strin
     'xiaoyi_rate_limited',
     'xy2_watch_not_found',
     'xy2_watch_not_toggleable',
-    'xy2_watch_invalid_action'
+    'xy2_watch_invalid_action',
+    'xiaoyi_meeting_not_found',
+    'xiaoyi_meeting_ambiguous',
+    'xiaoyi_meeting_not_skippable',
+    'xiaoyi_meeting_not_joinable',
+    'xiaoyi_invalid_meeting_action',
+    'xiaoyi_empty_capture'
   ];
   for (let i = 0; i < known.length; i++) {
     if (known[i] === normalized) {
@@ -688,5 +778,503 @@ export function formatWatchesSummary(
     matchTotal: matchTotal,
     headline: headline,
     spokenText: spokenText
+  };
+}
+
+const XIAOYI_SENSITIVE_PATTERNS: readonly RegExp[] = [
+  /\bBearer\s+[A-Za-z0-9._\-]{8,}/i,
+  /\bsk-[A-Za-z0-9_\-]{8,}/i,
+  /\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{8,}/i,
+  /["']?(?:token|password|pwd|passcode|secret|apikey|api_key|access_token|refresh_token|client_secret|cookie)["']?\s*[:=]\s*\S+/i,
+  /https?:\/\/[^/\s:@]+:[^/\s@]+@/i,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/i
+];
+
+const XIAOYI_MEETING_UNKNOWN_DURATION_MS: number = 60 * 60 * 1000;
+const XIAOYI_CAPTURE_TITLE_MAX: number = 240;
+const XIAOYI_CAPTURE_BODY_MAX: number = 2000;
+
+/** Unified credential detector aligned with Wave 72 LiveView and Wave 73 Form Widgets. */
+export function hasSensitiveXiaoYiText(raw: string): boolean {
+  if (!raw) return false;
+  for (let i = 0; i < XIAOYI_SENSITIVE_PATTERNS.length; i++) {
+    if (XIAOYI_SENSITIVE_PATTERNS[i].test(raw)) return true;
+  }
+  return false;
+}
+
+function sanitizeXiaoYiId(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.length > 256 || /[\u0000-\u001f\u007f]/.test(trimmed)) return '';
+  if (hasSensitiveXiaoYiText(trimmed)) return '';
+  return trimmed;
+}
+
+function sanitizeXiaoYiLabel(raw: string, maxChars: number): string {
+  const cleaned = (raw || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  return truncateClip(cleaned, maxChars);
+}
+
+function sanitizeXiaoYiMultiline(raw: string, maxChars: number): string {
+  const cleaned = (raw || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
+  if (!cleaned) return '';
+  return truncateClip(cleaned, maxChars);
+}
+
+function extractSafeXiaoYiProvider(raw: string): string {
+  const lower = (raw || '').toLowerCase();
+  if (!lower) return '';
+  if (lower.includes('zoom.us') || /\bzoom\b/.test(lower)) return 'Zoom';
+  if (lower.includes('teams.microsoft.com') || /\bteams\b/.test(lower)) return 'Teams';
+  if (lower.includes('meet.google.com') || lower.includes('google meet')) return 'Google Meet';
+  if (lower.includes('feishu.cn') || lower.includes('larksuite.com') || /\bfeishu\b/.test(lower)) return 'Feishu';
+  if (lower.includes('webex.com') || /\bwebex\b/.test(lower)) return 'Webex';
+  if (lower.includes('meeting.tencent.com') || lower.includes('tencent meeting')) return 'Tencent Meeting';
+  if (lower.includes('dingtalk.com') || /\bdingtalk\b/.test(lower)) return 'DingTalk';
+  return '';
+}
+
+function buildXiaoYiScopedDeepLink(
+  dest: 'recording' | 'agents' | 'session' | 'todos' | 'share',
+  profileId: string = '',
+  managerId: string = '',
+  machine: string = '',
+  session: string = '',
+  text: string = ''
+): string {
+  const params: string[] = ['dest=' + encodeURIComponent(dest)];
+  const safeProfile = sanitizeXiaoYiId(profileId);
+  const safeManager = sanitizeXiaoYiId(managerId);
+  if (safeProfile) {
+    params.push('profile=' + encodeURIComponent(safeProfile));
+    if (safeManager) params.push('manager=' + encodeURIComponent(safeManager));
+  }
+  if (dest === 'session') {
+    const safeMachine = sanitizeXiaoYiId(machine);
+    const safeSession = sanitizeXiaoYiId(session);
+    if (safeMachine && safeSession) {
+      params.push('machine=' + encodeURIComponent(safeMachine));
+      params.push('session=' + encodeURIComponent(safeSession));
+    }
+  }
+  if (dest === 'share' && text) {
+    params.push('text=' + encodeURIComponent(text));
+  }
+  return 'persona://open?' + params.join('&');
+}
+
+function formatMeetingMinutesLabel(deltaMs: number, locale: string): string {
+  const lang = normalizeLocale(locale);
+  const totalMin = Math.max(0, Math.floor(deltaMs / 60000));
+  if (deltaMs <= 0) {
+    if (lang === 'zh-Hans') return '进行中';
+    if (lang === 'ja') return '開催中';
+    return 'In progress';
+  }
+  if (totalMin < 1) {
+    if (lang === 'zh-Hans') return '不到 1 分钟后';
+    if (lang === 'ja') return 'まもなく';
+    return 'in <1m';
+  }
+  if (totalMin < 60) {
+    if (lang === 'zh-Hans') return `${totalMin} 分钟后`;
+    if (lang === 'ja') return `${totalMin} 分後`;
+    return `in ${totalMin}m`;
+  }
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (lang === 'zh-Hans') return m > 0 ? `${h} 小时 ${m} 分钟后` : `${h} 小时后`;
+  if (lang === 'ja') return m > 0 ? `${h} 時間 ${m} 分後` : `${h} 時間後`;
+  return m > 0 ? `in ${h}h ${m}m` : `in ${h}h`;
+}
+
+function effectiveMeetingEndMs(m: XiaoYiMeetingOccurrence): number {
+  const startMs = Math.floor(m.startMs);
+  if (Number.isFinite(m.endMs) && Math.floor(m.endMs) > startMs) {
+    return Math.floor(m.endMs);
+  }
+  return startMs + XIAOYI_MEETING_UNKNOWN_DURATION_MS;
+}
+
+/**
+ * Summarize upcoming and live meetings for XiaoYi Intents & A2A with fail-closed lock-screen
+ * redaction, conflicting duplicate canonical-ID pre-scan, and recording-module refusal notice.
+ */
+export function summarizeXiaoYiNextMeetings(
+  meetings: readonly XiaoYiMeetingOccurrence[],
+  nowMs: number,
+  locked: boolean,
+  recordingAllowed: boolean,
+  locale: string = 'en',
+  profileId: string = '',
+  managerId: string = ''
+): XiaoYiMeetingSummary {
+  const lang = normalizeLocale(locale);
+  const effectiveNow = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
+  const deepLinkUri = buildXiaoYiScopedDeepLink('recording', profileId, managerId);
+
+  // Pre-scan duplicate IDs before filtering invalid/past entries so a private copy always restricts.
+  const restrictedIds = new Set<string>();
+  for (let i = 0; i < meetings.length; i++) {
+    const entry = meetings[i];
+    const canonicalId = sanitizeXiaoYiId(entry.id);
+    if (!canonicalId) continue;
+    if (entry.isPrivate !== false) {
+      restrictedIds.add(canonicalId);
+    }
+  }
+
+  let liveCount = 0;
+  let upcomingCount = 0;
+  let livePick: XiaoYiMeetingOccurrence | undefined;
+  let upcomingPick: XiaoYiMeetingOccurrence | undefined;
+
+  for (let i = 0; i < meetings.length; i++) {
+    const m = meetings[i];
+    if (!Number.isFinite(m.startMs) || m.startMs < 1) continue;
+    const startMs = Math.floor(m.startMs);
+    const hasExplicitBadEnd = m.endMs !== 0 && (!Number.isFinite(m.endMs) || Math.floor(m.endMs) <= startMs);
+    if (hasExplicitBadEnd) continue;
+    const endMs = effectiveMeetingEndMs(m);
+    if (endMs <= effectiveNow) continue;
+    if (startMs <= effectiveNow) {
+      liveCount++;
+      if (!livePick || startMs > Math.floor(livePick.startMs)) livePick = m;
+    } else {
+      upcomingCount++;
+      if (!upcomingPick || startMs < Math.floor(upcomingPick.startMs)) upcomingPick = m;
+    }
+  }
+
+  const totalCount = liveCount + upcomingCount;
+  const pick = livePick || upcomingPick;
+  if (!pick) {
+    let emptyHeadline = 'No upcoming meetings right now.';
+    if (lang === 'zh-Hans') emptyHeadline = '近期没有已安排的会议。';
+    else if (lang === 'ja') emptyHeadline = '予定されている次の会議はありません。';
+    const detail = recordingAllowed ? '' : recordingModuleRefusalText(locale);
+    return {
+      totalCount: 0,
+      upcomingCount: 0,
+      liveCount: 0,
+      headline: emptyHeadline,
+      detail: detail,
+      spokenText: detail ? emptyHeadline + ' ' + detail : emptyHeadline,
+      redacted: false,
+      recordingAllowed: recordingAllowed,
+      deepLinkUri: deepLinkUri
+    };
+  }
+
+  const canonicalId = sanitizeXiaoYiId(pick.id);
+  const rawTitle = typeof pick.title === 'string' ? pick.title : '';
+  const rawProvider = typeof pick.provider === 'string' ? pick.provider : '';
+  const redacted =
+    locked === true ||
+    pick.isPrivate !== false ||
+    canonicalId.length === 0 ||
+    restrictedIds.has(canonicalId) ||
+    hasSensitiveXiaoYiText(rawTitle) ||
+    hasSensitiveXiaoYiText(rawProvider);
+
+  const safeTitle = redacted ? '' : sanitizeXiaoYiLabel(rawTitle, 120);
+  const safeProvider = redacted ? '' : extractSafeXiaoYiProvider(rawProvider);
+  const isLive = Math.floor(pick.startMs) <= effectiveNow;
+  const whenText = formatMeetingMinutesLabel(Math.floor(pick.startMs) - effectiveNow, locale);
+  const finalRedacted = redacted || !safeTitle;
+
+  let headline: string;
+  if (finalRedacted) {
+    if (lang === 'zh-Hans') headline = isLive ? '有一场会议正在进行中（解锁查看详情）。' : `下一场会议${whenText}（解锁查看详情）。`;
+    else if (lang === 'ja') headline = isLive ? '進行中の会議があります（ロック解除で詳細表示）。' : `次の会議は${whenText}です（ロック解除で詳細表示）。`;
+    else headline = isLive ? 'Meeting in progress (unlock for details).' : `Next meeting ${whenText} (unlock for details).`;
+  } else {
+    const provSuffix = safeProvider ? ` (${safeProvider})` : '';
+    if (lang === 'zh-Hans') headline = isLive ? `正在进行：${safeTitle}${provSuffix}` : `下一场会议：${safeTitle}${provSuffix}，${whenText}`;
+    else if (lang === 'ja') headline = isLive ? `開催中：${safeTitle}${provSuffix}` : `次の会議：${safeTitle}${provSuffix}（${whenText}）`;
+    else headline = isLive ? `Live now: ${safeTitle}${provSuffix}` : `Next meeting: ${safeTitle}${provSuffix}, ${whenText}`;
+  }
+
+  const detailParts: string[] = [];
+  if (!recordingAllowed) detailParts.push(recordingModuleRefusalText(locale));
+  if (totalCount > 1) {
+    if (lang === 'zh-Hans') detailParts.push(`共 ${totalCount} 场待开或进行中会议`);
+    else if (lang === 'ja') detailParts.push(`合計 ${totalCount} 件の会議`);
+    else detailParts.push(`${totalCount} live or upcoming meetings`);
+  }
+  const detail = detailParts.join(' · ');
+
+  const sanitizedPick: XiaoYiMeetingOccurrence = {
+    id: canonicalId,
+    bookingId: finalRedacted ? '' : sanitizeXiaoYiId(pick.bookingId),
+    title: finalRedacted ? '' : safeTitle,
+    provider: finalRedacted ? '' : safeProvider,
+    startMs: Math.floor(pick.startMs),
+    endMs: effectiveMeetingEndMs(pick),
+    status: isLive ? 'live' : 'upcoming',
+    autoJoinEnabled: pick.autoJoinEnabled === true,
+    canJoin: pick.canJoin !== false,
+    canSkip: pick.canSkip === true && sanitizeXiaoYiId(pick.bookingId).length > 0,
+    isPrivate: pick.isPrivate !== false
+  };
+
+  return {
+    totalCount: totalCount,
+    upcomingCount: upcomingCount,
+    liveCount: liveCount,
+    nextMeeting: sanitizedPick,
+    headline: headline,
+    detail: detail,
+    spokenText: detail ? headline + ' ' + detail : headline,
+    redacted: finalRedacted,
+    recordingAllowed: recordingAllowed,
+    deepLinkUri: deepLinkUri
+  };
+}
+
+/**
+ * Select a single meeting occurrence for explicit `join` or `skip` actions.
+ * Ambiguous matches fail closed with `xiaoyi_meeting_ambiguous`.
+ */
+export function selectXiaoYiMeetingTarget(
+  meetings: readonly XiaoYiMeetingOccurrence[],
+  rawAction: string,
+  targetQuery: string = '',
+  nowMs: number = Date.now()
+): XiaoYiMeetingTargetSelection {
+  const cleanAction = (rawAction || '').trim().toLowerCase();
+  if (cleanAction !== 'join' && cleanAction !== 'skip') {
+    return { ok: false, action: '', errorCode: 'xiaoyi_invalid_meeting_action', target: (targetQuery || '').trim() };
+  }
+  const action: 'join' | 'skip' = cleanAction === 'skip' ? 'skip' : 'join';
+  const effectiveNow = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
+  const cleanQuery = (targetQuery || '').trim();
+
+  const eligible: XiaoYiMeetingOccurrence[] = [];
+  for (let i = 0; i < meetings.length; i++) {
+    const m = meetings[i];
+    if (!Number.isFinite(m.startMs) || m.startMs < 1) continue;
+    const startMs = Math.floor(m.startMs);
+    if (m.endMs !== 0 && (!Number.isFinite(m.endMs) || Math.floor(m.endMs) <= startMs)) continue;
+    if (effectiveMeetingEndMs(m) <= effectiveNow) continue;
+    eligible.push(m);
+  }
+
+  let matched: XiaoYiMeetingOccurrence | undefined;
+  if (!cleanQuery) {
+    if (eligible.length === 0) {
+      return { ok: false, action: action, errorCode: 'xiaoyi_meeting_not_found', target: '' };
+    }
+    const sorted = eligible.slice().sort((a: XiaoYiMeetingOccurrence, b: XiaoYiMeetingOccurrence): number => {
+      const aLive = Math.floor(a.startMs) <= effectiveNow ? 0 : 1;
+      const bLive = Math.floor(b.startMs) <= effectiveNow ? 0 : 1;
+      if (aLive !== bLive) return aLive - bLive;
+      return Math.floor(a.startMs) - Math.floor(b.startMs);
+    });
+    matched = sorted[0];
+  } else {
+    const exactMatches = eligible.filter((m: XiaoYiMeetingOccurrence): boolean =>
+      m.id === cleanQuery || (m.bookingId.length > 0 && m.bookingId === cleanQuery)
+    );
+    if (exactMatches.length === 1) {
+      matched = exactMatches[0];
+    } else if (exactMatches.length > 1) {
+      return { ok: false, action: action, errorCode: 'xiaoyi_meeting_ambiguous', target: cleanQuery };
+    } else {
+      const lowered = cleanQuery.toLowerCase();
+      const titleMatches = eligible.filter((m: XiaoYiMeetingOccurrence): boolean =>
+        m.isPrivate === false && m.title.toLowerCase().includes(lowered)
+      );
+      if (titleMatches.length === 1) matched = titleMatches[0];
+      else if (titleMatches.length > 1) {
+        return { ok: false, action: action, errorCode: 'xiaoyi_meeting_ambiguous', target: cleanQuery };
+      }
+    }
+  }
+
+  if (!matched) {
+    return { ok: false, action: action, errorCode: 'xiaoyi_meeting_not_found', target: cleanQuery };
+  }
+
+  const displayTarget = matched.isPrivate === false && !hasSensitiveXiaoYiText(matched.title)
+    ? (matched.title || matched.id)
+    : matched.id;
+
+  if (action === 'skip') {
+    if (!matched.bookingId || !matched.bookingId.trim() || matched.canSkip === false) {
+      return { ok: false, action: 'skip', errorCode: 'xiaoyi_meeting_not_skippable', target: displayTarget };
+    }
+  } else {
+    if (!matched.id || !matched.id.trim() || matched.canJoin === false) {
+      return { ok: false, action: 'join', errorCode: 'xiaoyi_meeting_not_joinable', target: displayTarget };
+    }
+  }
+
+  return {
+    ok: true,
+    meeting: matched,
+    action: action,
+    errorCode: '',
+    target: displayTarget
+  };
+}
+
+/**
+ * Summarize active Swarm teams for XiaoYi Intents & A2A with uncapped counting,
+ * lock-screen credential redaction, and single-swarm-only deep-link fencing.
+ */
+export function summarizeXiaoYiSwarmStatus(
+  swarms: readonly XiaoYiSwarmItem[],
+  locked: boolean,
+  locale: string = 'en',
+  profileId: string = '',
+  managerId: string = ''
+): XiaoYiSwarmSummary {
+  const lang = normalizeLocale(locale);
+  let activeCount = 0;
+  let workingCount = 0;
+  let waitingCount = 0;
+  let totalWorkers = 0;
+  let doneThreads = 0;
+  let totalThreads = 0;
+  let primary: XiaoYiSwarmItem | undefined;
+
+  for (let i = 0; i < swarms.length; i++) {
+    const sw = swarms[i];
+    const w = Math.max(0, Math.floor(Number.isFinite(sw.workingCount) ? sw.workingCount : 0));
+    const wait = Math.max(0, Math.floor(Number.isFinite(sw.waitingCount) ? sw.waitingCount : 0));
+    if (!sw.active && w === 0 && wait === 0) continue;
+    activeCount++;
+    workingCount += w;
+    waitingCount += wait;
+    const tc = Math.max(0, Math.floor(Number.isFinite(sw.totalCount) ? sw.totalCount : 0));
+    totalWorkers += Math.max(tc, w + wait);
+    doneThreads += Math.max(0, Math.floor(Number.isFinite(sw.doneThreads) ? sw.doneThreads : 0));
+    totalThreads += Math.max(0, Math.floor(Number.isFinite(sw.totalThreads) ? sw.totalThreads : 0));
+    if (!primary || (w > 0 && Math.max(0, Math.floor(primary.workingCount)) === 0)) {
+      primary = sw;
+    }
+  }
+
+  const clampedDone = Math.min(doneThreads, totalThreads);
+  const progressPercent = activeCount === 0 || totalThreads === 0
+    ? 0
+    : Math.min(100, Math.round((clampedDone / totalThreads) * 100));
+
+  const rawTitle = primary && typeof primary.title === 'string' ? primary.title : '';
+  const redacted = activeCount > 0 && (locked === true || hasSensitiveXiaoYiText(rawTitle));
+  const primaryTitle = redacted ? '' : sanitizeXiaoYiLabel(rawTitle, 120);
+  const safeMachine = activeCount === 1 && !locked && primary ? sanitizeXiaoYiId(primary.machine) : '';
+  const safeSession = activeCount === 1 && !locked && primary ? sanitizeXiaoYiId(primary.session) : '';
+  const deepLinkUri = safeMachine && safeSession
+    ? buildXiaoYiScopedDeepLink('session', profileId, managerId, safeMachine, safeSession)
+    : buildXiaoYiScopedDeepLink('agents', profileId, managerId);
+
+  let headline: string;
+  if (activeCount === 0) {
+    if (lang === 'zh-Hans') headline = '当前没有活跃的 Swarm 协作团队。';
+    else if (lang === 'ja') headline = '現在アクティブな Swarm チームはありません。';
+    else headline = 'No active Swarm teams right now.';
+  } else if (lang === 'zh-Hans') {
+    headline = `${activeCount} 个 Swarm 团队活跃，${workingCount}/${totalWorkers} 个成员工作中。`;
+  } else if (lang === 'ja') {
+    headline = `${activeCount} 件の Swarm が稼働中、メンバー ${workingCount}/${totalWorkers} 名が実行中。`;
+  } else {
+    headline = `${activeCount} active Swarm${activeCount === 1 ? '' : 's'}, ${workingCount}/${totalWorkers} workers active.`;
+  }
+
+  const detailParts: string[] = [];
+  if (activeCount > 0 && primaryTitle && !redacted) detailParts.push(primaryTitle);
+  if (totalThreads > 0) detailParts.push(`${clampedDone}/${totalThreads} (${progressPercent}%)`);
+  const detail = detailParts.join(' · ');
+
+  return {
+    activeCount: activeCount,
+    workingCount: workingCount,
+    waitingCount: waitingCount,
+    totalWorkers: totalWorkers,
+    doneThreads: clampedDone,
+    totalThreads: totalThreads,
+    progressPercent: progressPercent,
+    primaryTitle: primaryTitle,
+    primaryMachine: safeMachine,
+    primarySession: safeSession,
+    redacted: redacted,
+    headline: headline,
+    detail: detail,
+    spokenText: detail ? headline + ' ' + detail : headline,
+    deepLinkUri: deepLinkUri
+  };
+}
+
+/**
+ * Plan a quick voice capture into either a personal to-do or a non-auto-sending draft handoff.
+ * Rejects empty text and credential-bearing captures while the device is locked.
+ */
+export function planXiaoYiVoiceCapture(
+  rawText: string,
+  rawTarget: string = 'todo',
+  rawNotes: string = '',
+  locked: boolean = false,
+  profileId: string = '',
+  managerId: string = ''
+): XiaoYiVoiceCapturePlan {
+  const loweredTarget = (rawTarget || 'todo').trim().toLowerCase();
+  const target: 'todo' | 'draft' = loweredTarget === 'draft' || loweredTarget === '草稿' || loweredTarget === '下書き'
+    ? 'draft'
+    : 'todo';
+  const cleanedText = sanitizeXiaoYiMultiline(rawText, target === 'todo' ? XIAOYI_CAPTURE_TITLE_MAX : XIAOYI_CAPTURE_BODY_MAX);
+  const cleanedNotes = sanitizeXiaoYiMultiline(rawNotes, XIAOYI_CAPTURE_BODY_MAX);
+  if (!cleanedText) {
+    return {
+      ok: false,
+      errorCode: 'xiaoyi_empty_capture',
+      target: target,
+      title: '',
+      notes: '',
+      draftText: '',
+      deepLinkUri: buildXiaoYiScopedDeepLink(target === 'draft' ? 'share' : 'todos', profileId, managerId),
+      autoSend: false,
+      redacted: false
+    };
+  }
+  const hasSecret = hasSensitiveXiaoYiText(cleanedText) || hasSensitiveXiaoYiText(cleanedNotes);
+  if (locked && hasSecret) {
+    return {
+      ok: false,
+      errorCode: 'xiaoyi_unlock_required',
+      target: target,
+      title: '',
+      notes: '',
+      draftText: '',
+      deepLinkUri: buildXiaoYiScopedDeepLink(target === 'draft' ? 'share' : 'todos', profileId, managerId),
+      autoSend: false,
+      redacted: true
+    };
+  }
+  if (target === 'draft') {
+    return {
+      ok: true,
+      errorCode: '',
+      target: 'draft',
+      title: '',
+      notes: '',
+      draftText: cleanedText,
+      deepLinkUri: buildXiaoYiScopedDeepLink('share', profileId, managerId, '', '', cleanedText),
+      autoSend: false,
+      redacted: hasSecret
+    };
+  }
+  return {
+    ok: true,
+    errorCode: '',
+    target: 'todo',
+    title: cleanedText,
+    notes: cleanedNotes,
+    draftText: '',
+    deepLinkUri: buildXiaoYiScopedDeepLink('todos', profileId, managerId),
+    autoSend: false,
+    redacted: hasSecret
   };
 }
