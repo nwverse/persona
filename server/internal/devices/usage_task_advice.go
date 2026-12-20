@@ -13,6 +13,12 @@ import (
 // is todo_id-indexed and already newest-first; the cap keeps the pairing cheap.
 const usageAdviceLimit = 20
 
+// usageAdvicePairSkew bounds a non-exact "nearby" active pairing. System
+// trials copy the active row's timestamp exactly, so exact-instant is the
+// normal path; the nearest fallback only absorbs legacy/clock skew and must
+// not reach a different dispatch minutes or hours apart.
+const usageAdvicePairSkew = 15 * time.Minute
+
 // loadDispatchAdvice reads one todo's real model_routing rows (detail path
 // only, single indexed query) and pairs inactive shadow/trial candidates with
 // the active dispatch that actually ran. It never invents a suggestion: a
@@ -99,6 +105,9 @@ func matchActiveRouting(sh db.ModelRoutingRow, actives []db.ModelRoutingRow) (*d
 		delta := a.At.Sub(sh.At)
 		if delta < 0 {
 			delta = -delta
+		}
+		if delta > usageAdvicePairSkew {
+			continue
 		}
 		if best == nil || delta < bestDelta {
 			best, bestDelta = a, delta

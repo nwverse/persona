@@ -199,6 +199,25 @@ func TestBuildDispatchAdvicePairsShadowWithActual(t *testing.T) {
 	}
 }
 
+// TestBuildDispatchAdviceIgnoresFarActivePairing pins the proximity bound: a
+// shadow row whose nearest active row is far outside the pairing window must
+// stay a suggestion without ActualModel/Matched rather than borrowing a
+// different dispatch's model.
+func TestBuildDispatchAdviceIgnoresFarActivePairing(t *testing.T) {
+	at := time.Date(2026, 12, 16, 5, 0, 0, 0, time.UTC)
+	rows := []db.ModelRoutingRow{
+		{ID: 2, At: at.Add(2 * time.Hour), TodoID: "t1", Active: true, Tier: "dev", Model: "later-actual"},
+		{ID: 1, At: at, TodoID: "t1", Active: false, Tier: "dev", Model: "shadow-model"},
+	}
+	adv := buildDispatchAdvice(rows)
+	if len(adv) != 1 {
+		t.Fatalf("want one advice, got %d", len(adv))
+	}
+	if adv[0].ActualModel != "" || adv[0].Matched != nil {
+		t.Fatalf("far active row must not pair: %+v", adv[0])
+	}
+}
+
 // TestBuildTaskDetailAdviceEndToEnd proves the detail route loads routing rows
 // per single todo and emits advice, and that a store failure degrades to an
 // empty advice slice instead of failing the detail answer.
