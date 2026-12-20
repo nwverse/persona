@@ -54,7 +54,8 @@ class NativeHarmonyShareController {
   private providers: RegisteredProvider[] = [];
   private listeners: Map<number, WindowShareListeners> = new Map();
   private suspended: boolean = false;
-  private shareGeneration: number = 0;
+  private globalGeneration: number = 0;
+  private windowGenerations: Map<number, number> = new Map();
   private appBundleName: string = '';
 
   private isSupported(): boolean {
@@ -94,7 +95,7 @@ class NativeHarmonyShareController {
 
   register(id: string, windowId: number, provider: HarmonyShareProvider): void {
     if (!id || windowId <= 0 || !this.isSupported()) return;
-    this.shareGeneration++;
+    this.windowGenerations.set(windowId, (this.windowGenerations.get(windowId) || 0) + 1);
     this.providers = this.providers.filter((item: RegisteredProvider) => item.id !== id);
     this.providers.push({ id: id, windowId: windowId, provider: provider });
     if (!this.suspended) {
@@ -105,7 +106,7 @@ class NativeHarmonyShareController {
   unregister(id: string): void {
     const existing = this.providers.find((item: RegisteredProvider) => item.id === id);
     if (!existing) return;
-    this.shareGeneration++;
+    this.windowGenerations.set(existing.windowId, (this.windowGenerations.get(existing.windowId) || 0) + 1);
     this.providers = this.providers.filter((item: RegisteredProvider) => item.id !== id);
     const stillUsed = this.providers.some((item: RegisteredProvider) => item.windowId === existing.windowId);
     if (!stillUsed) {
@@ -114,7 +115,7 @@ class NativeHarmonyShareController {
   }
 
   suspend(): void {
-    this.shareGeneration++;
+    this.globalGeneration++;
     this.suspended = true;
     const ids = Array.from(this.listeners.keys());
     for (let i = 0; i < ids.length; i++) {
@@ -123,7 +124,7 @@ class NativeHarmonyShareController {
   }
 
   resume(): void {
-    this.shareGeneration++;
+    this.globalGeneration++;
     this.suspended = false;
     if (!this.isSupported()) return;
     for (let i = 0; i < this.providers.length; i++) {
@@ -132,7 +133,8 @@ class NativeHarmonyShareController {
   }
 
   unregisterAll(): void {
-    this.shareGeneration++;
+    this.globalGeneration++;
+    this.windowGenerations.clear();
     this.suspended = false;
     this.providers = [];
     const ids = Array.from(this.listeners.keys());
@@ -184,7 +186,8 @@ class NativeHarmonyShareController {
   }
 
   private async handleShareTarget(windowId: number, target: harmonyShare.SharableTarget): Promise<void> {
-    const generation = this.shareGeneration;
+    const globalGen = this.globalGeneration;
+    const winGen = this.windowGenerations.get(windowId) || 0;
     const active = this.topProviderForWindow(windowId);
     if (!active) {
       await this.clarifyOrReject(target, '');
@@ -193,7 +196,8 @@ class NativeHarmonyShareController {
     try {
       const outcome = await active.provider();
       if (
-        generation !== this.shareGeneration ||
+        globalGen !== this.globalGeneration ||
+        (this.windowGenerations.get(windowId) || 0) !== winGen ||
         this.suspended ||
         this.topProviderForWindow(windowId) !== active
       ) {

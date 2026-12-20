@@ -230,17 +230,26 @@ export function sanitizeSharedMediaUri(raw: string): string {
   return isSafeSharedMediaUri(trimmed) ? trimmed : '';
 }
 
+function decodeUriOnce(raw: string): string | undefined {
+  try {
+    return decodeURIComponent(raw);
+  } catch (_) {
+    return undefined;
+  }
+}
+
 /**
  * Structure-first canonical deduplication key for shared media URIs: strips query/fragment
- * BEFORE decoding so encoded `#`/`?` in distinct filenames never collide, while duplicate
- * variants (`FILE://...`, `?width=100`, encoded filename chars) collapse cleanly.
+ * BEFORE decoding and decodes path components exactly once so encoded `#`/`?` and distinct
+ * filenames (`report#1.png` vs `report%231.png`) never collide, while duplicate variants
+ * (`FILE://...`, `?width=100`, single-encoded filename chars) collapse cleanly.
  */
 export function canonicalSharedMediaKey(raw: string): string {
   const trimmed = (raw || '').trim();
   if (!trimmed) return '';
   const sepIdx = trimmed.indexOf('://');
   if (sepIdx < 0) {
-    const decodedBare = decodeUriRepeatedly(trimmed);
+    const decodedBare = decodeUriOnce(trimmed);
     return decodedBare !== undefined ? decodedBare : '';
   }
   const scheme = trimmed.slice(0, sepIdx).toLowerCase();
@@ -251,8 +260,8 @@ export function canonicalSharedMediaKey(raw: string): string {
   const slashIdx = structPart.indexOf('/');
   const rawAuthority = slashIdx >= 0 ? structPart.slice(0, slashIdx) : structPart;
   const rawPath = slashIdx >= 0 ? structPart.slice(slashIdx) : '';
-  const decodedAuthority = decodeUriRepeatedly(rawAuthority);
-  const decodedPath = decodeUriRepeatedly(rawPath);
+  const decodedAuthority = decodeUriOnce(rawAuthority);
+  const decodedPath = decodeUriOnce(rawPath);
   if (decodedAuthority === undefined || decodedPath === undefined) return '';
   const normAuthority = (scheme === 'file' || scheme === 'datashare')
     ? decodedAuthority.toLowerCase()

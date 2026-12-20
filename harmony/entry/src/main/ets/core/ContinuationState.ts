@@ -77,12 +77,17 @@ const CONTINUATION_SENSITIVE_PATTERNS: readonly RegExp[] = [
 ];
 
 const CONTROL_AND_INVISIBLE_RE: RegExp = /[\u0000-\u001f\u007f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+const NON_WS_CONTROL_AND_INVISIBLE_RE: RegExp = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const PERCENT_BYTES_RE: RegExp = /(?:%[0-9A-Fa-f]{2})+/g;
 const STRICT_SCOPE_FORBIDDEN_RE: RegExp = /[\u0000-\u0020\u007f]|:\/\/|[@?=#\s]/;
 const STRICT_SCOPE_KEYWORD_RE: RegExp = /\b(?:bearer|token|password|passwd|pwd|passcode|secret|cookie|auth|apikey|api_key|api-key)\b/i;
 
 function stripControlAndInvisible(raw: string): string {
   return raw.replace(CONTROL_AND_INVISIBLE_RE, '');
+}
+
+function stripNonWhitespaceControlAndInvisible(raw: string): string {
+  return raw.replace(NON_WS_CONTROL_AND_INVISIBLE_RE, '');
 }
 
 function collapseSpaceAndInvisible(raw: string): string {
@@ -123,9 +128,11 @@ export function containsSensitiveContinuationText(raw: string): boolean {
   const forms: readonly string[] = [
     raw,
     stripControlAndInvisible(raw),
+    stripNonWhitespaceControlAndInvisible(raw),
     collapseSpaceAndInvisible(raw),
     decoded,
     stripControlAndInvisible(decoded),
+    stripNonWhitespaceControlAndInvisible(decoded),
     collapseSpaceAndInvisible(decoded)
   ];
   for (let i = 0; i < forms.length; i++) {
@@ -147,16 +154,19 @@ function validateStrictId(value: Object | string | undefined): string | undefine
 function sanitizeDraftPreview(value: Object | string | undefined): string {
   if (typeof value !== 'string') return '';
   if (containsSensitiveContinuationText(value)) return '';
-  let clean = '';
-  for (let i = 0; i < value.length && clean.length < CONTINUATION_MAX_DRAFT_PREVIEW_LEN; i++) {
+  let untruncated = '';
+  for (let i = 0; i < value.length; i++) {
     const ch = value.charAt(i);
     const code = value.charCodeAt(i);
     if (ch === '\r') continue;
     if (ch === '\n' || ch === '\t' || (code >= 0x20 && code !== 0x7f)) {
-      clean += ch;
+      untruncated += ch;
     }
   }
-  return clean;
+  if (containsSensitiveContinuationText(untruncated)) return '';
+  return untruncated.length > CONTINUATION_MAX_DRAFT_PREVIEW_LEN
+    ? untruncated.slice(0, CONTINUATION_MAX_DRAFT_PREVIEW_LEN)
+    : untruncated;
 }
 
 function validateStrictScope(value: Object | string | undefined, maxLen: number): string | undefined {

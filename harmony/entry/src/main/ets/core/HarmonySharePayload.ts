@@ -74,11 +74,13 @@ const SENSITIVE_PATTERNS: readonly RegExp[] = [
 ];
 
 const CONTROL_AND_INVISIBLE_RE: RegExp = /[\u0000-\u001f\u007f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+const NON_WS_CONTROL_AND_INVISIBLE_RE: RegExp = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const PERCENT_BYTES_RE: RegExp = /(?:%[0-9A-Fa-f]{2})+/g;
 const SHARE_AUTHORITY_AT_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/?#\s]*@/i;
 const SHARE_FORBIDDEN_SYS_PATH_RE = /(?:^|\/)(?:etc|proc|sys|dev|root|system|vendor)(?:\/|$)|\/data\/(?:local|system)(?:\/|$)/i;
 const SHARE_UTD_RE = /^[a-z0-9][a-z0-9._-]{1,127}$/;
-const SHARE_HTTP_URL_RE = /^https?:\/\/[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d{1,5})?(?:[/?#][^\s]*)?$/i;
+const SHARE_HTTP_URL_RE = /^https?:\/\/[a-z0-9.-]+(?::\d{1,5})?(?:[/?#][^\s]*)?$/i;
+const SHARE_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const SHARE_PERSONA_URL_RE = /^persona:\/\/open(?:[/?#][^\s]*)?$/i;
 const SHARE_BUNDLE_NAME_RE = /^[a-z0-9][a-z0-9._-]{1,127}$/i;
 
@@ -89,6 +91,10 @@ const MAX_SHARE_HIGHLIGHT_LEN: number = 240;
 
 function stripControlAndInvisible(raw: string): string {
   return raw.replace(CONTROL_AND_INVISIBLE_RE, '');
+}
+
+function stripNonWhitespaceControlAndInvisible(raw: string): string {
+  return raw.replace(NON_WS_CONTROL_AND_INVISIBLE_RE, '');
 }
 
 function collapseSpaceAndInvisible(raw: string): string {
@@ -153,9 +159,11 @@ export function containsSensitiveShareData(raw: string): boolean {
   const forms: readonly string[] = [
     raw,
     stripControlAndInvisible(raw),
+    stripNonWhitespaceControlAndInvisible(raw),
     collapseSpaceAndInvisible(raw),
     decoded,
     stripControlAndInvisible(decoded),
+    stripNonWhitespaceControlAndInvisible(decoded),
     collapseSpaceAndInvisible(decoded)
   ];
   for (let i = 0; i < forms.length; i++) {
@@ -168,7 +176,7 @@ export function sanitizeShareTitle(raw: string, fallback: string = 'Persona'): s
   const source = raw || '';
   if (containsSensitiveShareData(source)) return fallback;
   const cleaned = source.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!cleaned) return fallback;
+  if (!cleaned || containsSensitiveShareData(cleaned)) return fallback;
   return cleaned.length > MAX_SHARE_TITLE ? cleaned.slice(0, MAX_SHARE_TITLE - 1).trimEnd() + '…' : cleaned;
 }
 
@@ -176,7 +184,7 @@ export function sanitizeShareText(raw: string): string {
   const source = raw || '';
   if (containsSensitiveShareData(source)) return '';
   const cleaned = source.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
-  if (!cleaned) return '';
+  if (!cleaned || containsSensitiveShareData(cleaned)) return '';
   return cleaned.length > MAX_SHARE_TEXT ? cleaned.slice(0, MAX_SHARE_TEXT - 1).trimEnd() + '…' : cleaned;
 }
 
@@ -184,7 +192,20 @@ function hasValidShareUrlSchemeAndAuthority(candidate: string): boolean {
   if (SHARE_HTTP_URL_RE.test(candidate)) {
     const afterScheme = candidate.slice(candidate.indexOf('://') + 3);
     const hostPort = afterScheme.split(/[/?#]/)[0];
-    if (!hostPort || hostPort.includes('..')) return false;
+    if (!hostPort) return false;
+    const colonIdx = hostPort.indexOf(':');
+    const host = colonIdx >= 0 ? hostPort.slice(0, colonIdx) : hostPort;
+    const portStr = colonIdx >= 0 ? hostPort.slice(colonIdx + 1) : '';
+    if (!host || host.length > 253) return false;
+    const labels = host.split('.');
+    for (let i = 0; i < labels.length; i++) {
+      if (!SHARE_DNS_LABEL_RE.test(labels[i])) return false;
+    }
+    if (colonIdx >= 0) {
+      if (!/^\d{1,5}$/.test(portStr)) return false;
+      const port = Number(portStr);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+    }
     return true;
   }
   if (SHARE_PERSONA_URL_RE.test(candidate)) return true;
@@ -248,16 +269,25 @@ export function isSafeHarmonyShareFileUri(raw: string, allowedBundleName: string
   return false;
 }
 
+function decodeUriOnce(raw: string): string | undefined {
+  try {
+    return decodeURIComponent(raw);
+  } catch (_) {
+    return undefined;
+  }
+}
+
 /**
  * Structure-first canonical URI key for HarmonyShare deduplication.
- * Strips query/fragment BEFORE decoding so encoded `#`/`?` in distinct filenames never collide.
+ * Strips query/fragment BEFORE decoding and decodes path components exactly once
+ * so encoded `#`/`?` and distinct filenames (`report#1.png` vs `report%231.png`) never collide.
  */
 export function canonicalHarmonyShareUriKey(raw: string): string {
   const trimmed = (raw || '').trim();
   if (!trimmed) return '';
   const sepIdx = trimmed.indexOf('://');
   if (sepIdx < 0) {
-    const decodedBare = decodeUriRepeatedly(trimmed);
+    const decodedBare = decodeUriOnce(trimmed);
     return decodedBare !== undefined ? decodedBare : '';
   }
   const scheme = trimmed.slice(0, sepIdx).toLowerCase();
@@ -268,8 +298,8 @@ export function canonicalHarmonyShareUriKey(raw: string): string {
   const slashIdx = structPart.indexOf('/');
   const rawAuthority = slashIdx >= 0 ? structPart.slice(0, slashIdx) : structPart;
   const rawPath = slashIdx >= 0 ? structPart.slice(slashIdx) : '';
-  const decodedAuthority = decodeUriRepeatedly(rawAuthority);
-  const decodedPath = decodeUriRepeatedly(rawPath);
+  const decodedAuthority = decodeUriOnce(rawAuthority);
+  const decodedPath = decodeUriOnce(rawPath);
   if (decodedAuthority === undefined || decodedPath === undefined) return '';
   const normAuthority = (scheme === 'file' || scheme === 'datashare')
     ? decodedAuthority.toLowerCase()

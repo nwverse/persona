@@ -125,6 +125,7 @@ test('1. ContinuationState v2 enforces strict identities, integer versions, v1 c
   const secrets = [
     'Bearer super_secret_token_999',
     'B\u0000earer super_secret_token_999',
+    'B\u0000earer\tabcdefgh12345678',
     'Bea\r\nrer super_secret_token_999',
     'Bea\trer super_secret_token_999',
     'Be\u200barer super_secret_token_999',
@@ -478,6 +479,8 @@ test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycl
   assert.equal(sharePayload.containsSensitiveShareData('ghp_1234567890abcdef'), true);
   assert.equal(sharePayload.containsSensitiveShareData('pass\u200bword=hunter2'), true);
   assert.equal(sharePayload.containsSensitiveShareData('Bea\r\nrer secret_value_123'), true);
+  assert.equal(sharePayload.containsSensitiveShareData('B\u0000earer\tabcdefgh12345678'), true);
+  assert.equal(sharePayload.sanitizeShareText('B\u0000earer\tabcdefgh12345678'), '');
   assert.equal(sharePayload.containsSensitiveShareData('password%3Dsecret123'), true);
   assert.equal(sharePayload.containsSensitiveShareData('a'.repeat(4200) + ' password=hunter2'), true);
   assert.equal(sharePayload.sanitizeShareText('Progress 85% complete'), 'Progress 85% complete');
@@ -489,17 +492,40 @@ test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycl
   assert.equal(sharePayload.sanitizeShareUrl('persona://open?dest=agents'), 'persona://open?dest=agents');
   assert.equal(sharePayload.sanitizeShareUrl('https://example.com/%252525252561'), '');
   assert.equal(sharePayload.sanitizeShareUrl('https://zoom.us/j/123?pwd=hide'), '');
+  // Strict TCP port & DNS label validation
+  assert.equal(sharePayload.sanitizeShareUrl('https://example.com:99999/path'), '');
+  assert.equal(sharePayload.sanitizeShareUrl('https://example.com:65536/path'), '');
+  assert.equal(sharePayload.sanitizeShareUrl('https://example.com:0/path'), '');
+  assert.equal(sharePayload.sanitizeShareUrl('https://-evil.example/path'), '');
+  assert.equal(sharePayload.sanitizeShareUrl('https://evil-.example/path'), '');
+  assert.equal(sharePayload.sanitizeShareUrl('https://a.-b.example/path'), '');
+  assert.equal(sharePayload.sanitizeShareUrl('https://sub-1.example.com:8443/ok'), 'https://sub-1.example.com:8443/ok');
 
   // Own-bundle-only file URI check (rejects foreign bundle & arbitrary content://)
   assert.equal(sharePayload.isSafeHarmonyShareFileUri('file://com.evil.other/data/storage/el2/base/a.png', 'com.example.persona'), false);
   assert.equal(sharePayload.isSafeHarmonyShareFileUri('file://com.example.persona/data/storage/el2/base/a.png', 'com.example.persona'), true);
   assert.equal(sharePayload.isSafeHarmonyShareFileUri('content://com.evil.provider/secret', 'com.example.persona'), false);
 
-  // Structure-first canonicalization keeps distinct encoded delimiters apart
+  // Structure-first single-pass canonicalization keeps distinct encoded delimiters & filenames apart
   assert.notEqual(
     sharePayload.canonicalHarmonyShareUriKey('file://media/Photo/1/foo%23a.png'),
     sharePayload.canonicalHarmonyShareUriKey('file://media/Photo/1/foo%23b.png')
   );
+  assert.notEqual(
+    sharePayload.canonicalHarmonyShareUriKey('file://media/Photo/1/report%231.png'),
+    sharePayload.canonicalHarmonyShareUriKey('file://media/Photo/1/report%25231.png')
+  );
+  const distinctEncodedBundle = sharePayload.buildMultiRecordShareBundle(
+    false,
+    'Reports',
+    '',
+    '',
+    [
+      { uri: 'file://media/Photo/1/report%231.png', utd: 'general.png' },
+      { uri: 'file://media/Photo/1/report%25231.png', utd: 'general.png' }
+    ]
+  );
+  assert.equal(distinctEncodedBundle.records.length, 2);
 
   // Sensitive bundle title produces accurate droppedCount (text + url + files = 4)
   const blocked = sharePayload.buildMultiRecordShareBundle(
@@ -623,6 +649,22 @@ test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycl
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(sharedCount, 0);
     assert.equal(rejectedCount, 2);
+
+    // Registering/unregistering Window B must NOT cancel Window A's in-flight share
+    let releaseWinA;
+    mod.nativeHarmonyShare.register('win-a', 101, () => new Promise((r) => { releaseWinA = r; }));
+    const knockA = events.filter((e) => e.op === 'on' && e.event === 'knockShare').at(-1).cb;
+    knockA({
+      async share() { sharedCount++; },
+      async clarifyNonShare() {},
+      async reject() { rejectedCount++; }
+    });
+    mod.nativeHarmonyShare.register('win-b', 202, async () => ({ data: mod.buildTextSharedData('B', 'Other window') }));
+    mod.nativeHarmonyShare.unregister('win-b');
+    releaseWinA({ data: mod.buildTextSharedData('A', 'Window A still valid') });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sharedCount, 1);
+    assert.equal(rejectedCount, 2);
     mod.nativeHarmonyShare.unregisterAll();
   } finally {
     shareHooks.deregister();
@@ -635,12 +677,14 @@ test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycl
 });
 
 test('5. ShareExtension 2.0 handles encoded delimiters, duplicate UTD upgrade, global scan budget, and JSON5 manifest', () => {
-  // Encoded delimiters keep distinct files separate
+  // Encoded delimiters & report#1.png vs report%231.png keep distinct files separate
   const distinct = shareFlow.normalizeShareExtensionPayload([
     { uri: 'file://media/Photo/1/foo%23a.png', utd: 'general.png' },
-    { uri: 'file://media/Photo/1/foo%23b.png', utd: 'general.png' }
+    { uri: 'file://media/Photo/1/foo%23b.png', utd: 'general.png' },
+    { uri: 'file://media/Photo/1/report%231.png', utd: 'general.png' },
+    { uri: 'file://media/Photo/1/report%25231.png', utd: 'general.png' }
   ]);
-  assert.equal(distinct.mediaUris.length, 2);
+  assert.equal(distinct.mediaUris.length, 4);
 
   // Duplicate with empty UTD first & valid general.png second upgrades metadata
   const upgraded = shareFlow.hydrateSharePayloadFromSerializedJson(JSON.stringify({
