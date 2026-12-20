@@ -6082,3 +6082,184 @@ test('P2-R36-01: newer unfiltered cache snapshot fences older committed-view rev
     stopClientTimers(m3);
   }
 });
+
+test('P2-R37-01: knowledge-kind switch back during post-save cache refresh performs bounded reconciliation without breaking foreground ownership', async () => {
+  const makeK = (id, title, path = 'projects') => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title, path }, 'knowledge');
+    r.manager = 'mgr-a';
+    r.path = path;
+    return r;
+  };
+  const makeIn = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'inbox');
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // Case 1 (Astra exact repro)
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectOld = makeK('k-p1', 'Old', 'projects');
+    const projectNew = makeK('k-p1', 'New', 'projects');
+    const noteB = makeK('k-n1', 'Note B', 'notes');
+    let saved = false;
+    let saveCalls = 0;
+    let resolveSave;
+    let resolveNotesCache;
+    let projectsUnfilteredCalls = 0;
+    let notesUnfilteredCalls = 0;
+    const archiveSubmissions = [];
+    m1.repo = () => ({
+      save: () => {
+        saveCalls++;
+        return new Promise((r) => { resolveSave = () => { saved = true; r(); }; });
+      },
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) return Promise.reject(new Error('search_down'));
+        if (kKind === 'projects') {
+          projectsUnfilteredCalls++;
+          return Promise.resolve(saved ? [projectNew] : [projectOld]);
+        }
+        notesUnfilteredCalls++;
+        return new Promise((r) => { resolveNotesCache = r; });
+      }
+    });
+    const origIndex = m1.indexKnowledgeArchive.bind(m1);
+    m1.indexKnowledgeArchive = (rows, kind) => {
+      archiveSubmissions.push({ kind, titles: rows.map((r) => r.title) });
+      origIndex(rows, kind);
+    };
+
+    m1.knowledgeKind = 'projects';
+    await m1.listResources('knowledge');
+    m1.selected = projectOld;
+
+    const saveTask = m1.saveResource(projectOld, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m1.knowledgeKind = 'notes';
+    await m1.searchKnowledge('Old'); // rejects, committed view remains unfiltered 'projects'
+
+    resolveSave(); // post-ack notes search rejects, holds bg unfiltered notes cache GET
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(notesUnfilteredCalls, 1, 'P2-R37-01(1): notes bg cache GET held');
+
+    m1.knowledgeKind = 'projects';
+    await m1.searchKnowledge('Old'); // rejects, committed view & epoch unchanged
+
+    resolveNotesCache([noteB]);
+    assert.equal(await saveTask, true, 'P2-R37-01(1): save returns true');
+    assert.equal(saveCalls, 1, 'P2-R37-01(1): zero duplicate mutation dispatches');
+    assert.equal(notesUnfilteredCalls, 1, 'P2-R37-01(1): single notes cache read');
+    assert.equal(projectsUnfilteredCalls, 2, 'P2-R37-01(1): bounded projects replacement read ran');
+    assert.deepEqual(m1.knowledge.map((r) => r.title), ['New']);
+    assert.deepEqual(m1.resourceRows.map((r) => r.title), ['New']);
+    assert.equal(m1.selected.title, 'New');
+    const projArchives = archiveSubmissions.filter((s) => s.kind === 'projects');
+    assert.deepEqual(projArchives[projArchives.length - 1]?.titles, ['New']);
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Case 2 (Control — bounded on failure, zero retry loop)
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectOld = makeK('k-p1', 'Old', 'projects');
+    const noteB = makeK('k-n1', 'Note B', 'notes');
+    let saveCalls = 0;
+    let resolveSave;
+    let resolveNotesCache;
+    let projectsUnfilteredCalls = 0;
+    m2.repo = () => ({
+      save: () => { saveCalls++; return new Promise((r) => { resolveSave = r; }); },
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) return Promise.reject(new Error('search_down'));
+        if (kKind === 'projects') {
+          projectsUnfilteredCalls++;
+          if (projectsUnfilteredCalls === 1) return Promise.resolve([projectOld]);
+          return Promise.reject(new Error('projects_replacement_down'));
+        }
+        return new Promise((r) => { resolveNotesCache = r; });
+      }
+    });
+    m2.knowledgeKind = 'projects';
+    await m2.listResources('knowledge');
+    m2.selected = projectOld;
+
+    const saveTask = m2.saveResource(projectOld, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m2.knowledgeKind = 'notes';
+    await m2.searchKnowledge('Old');
+
+    resolveSave();
+    await new Promise((r) => setTimeout(r, 5));
+
+    m2.knowledgeKind = 'projects';
+    await m2.searchKnowledge('Old');
+
+    resolveNotesCache([noteB]);
+    assert.equal(await saveTask, true, 'P2-R37-01(2): save returns true even when replacement rejects');
+    assert.equal(saveCalls, 1);
+    assert.equal(projectsUnfilteredCalls, 2, 'P2-R37-01(2): strictly 1 bounded replacement attempt');
+  } finally {
+    stopClientTimers(m2);
+  }
+
+  // Case 3 (Control — subsequent successful foreground navigation retains ownership)
+  const m3 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectOld = makeK('k-p1', 'Old', 'projects');
+    const projectNew = makeK('k-p1', 'New', 'projects');
+    const noteB = makeK('k-n1', 'Note B', 'notes');
+    const in1 = makeIn('in-1', 'Inbox 1');
+    let resolveSave;
+    let resolveNotesCache;
+    let resolveProjectsReplacement;
+    let projectsUnfilteredCalls = 0;
+    m3.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = r; }),
+      inbox: async () => [in1],
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) return Promise.reject(new Error('search_down'));
+        if (kKind === 'projects') {
+          projectsUnfilteredCalls++;
+          if (projectsUnfilteredCalls === 1) return Promise.resolve([projectOld]);
+          return new Promise((r) => { resolveProjectsReplacement = r; });
+        }
+        return new Promise((r) => { resolveNotesCache = r; });
+      }
+    });
+    m3.knowledgeKind = 'projects';
+    await m3.listResources('knowledge');
+    m3.selected = projectOld;
+
+    const saveTask = m3.saveResource(projectOld, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m3.knowledgeKind = 'notes';
+    await m3.searchKnowledge('Old');
+
+    resolveSave();
+    await new Promise((r) => setTimeout(r, 5));
+
+    m3.knowledgeKind = 'projects';
+    await m3.searchKnowledge('Old');
+
+    resolveNotesCache([noteB]);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(projectsUnfilteredCalls, 2, 'P2-R37-01(3): bounded projects replacement held in flight');
+
+    await m3.listResources('inbox');
+    const fgSnap = m3.resourceRows;
+    assert.deepEqual(fgSnap.map((r) => r.id), ['in-1']);
+
+    resolveProjectsReplacement([projectNew]);
+    assert.equal(await saveTask, true);
+    assert.equal(m3.resourceRows, fgSnap, 'P2-R37-01(3): foreground inbox reference identity preserved');
+    assert.deepEqual(m3.knowledge.map((r) => r.title), ['New']);
+    assert.equal(m3.selected.title, 'New');
+  } finally {
+    stopClientTimers(m3);
+  }
+});

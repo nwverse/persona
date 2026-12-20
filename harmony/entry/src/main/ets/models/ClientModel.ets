@@ -8566,41 +8566,59 @@ export class ClientModel {
     generation: number,
     scope: string,
     target: string,
-    kind: string
+    initialKind: string
   ): Promise<void> {
-    const hasCommit = this.knowledgeCacheCommittedSeq > afterSeq && this.knowledgeCacheCommittedKind === kind;
-    const hasCurrentPending = this.knowledgeCachePendingSeq > afterSeq &&
-      this.knowledgeCachePendingSeq === this.knowledgeCacheSeq &&
-      this.knowledgeCachePendingKind === kind;
-    const directUnfilteredFailed = startedUnfiltered &&
-      this.knowledgeCacheSeq === afterSeq + 1 && !hasCurrentPending;
-    if (hasCommit || directUnfilteredFailed) return;
-    if (hasCurrentPending) {
-      this.armKnowledgeCacheRecovery(afterSeq, generation, scope, target, kind);
-      return;
-    }
-    this.armKnowledgeCacheRecovery(afterSeq, generation, scope, target, kind);
-    const refreshSeq = this.knowledgeCacheSeq + 1;
-    await this.refreshUnfilteredKnowledgeCache(generation, scope, target, kind, afterSeq);
-    if (!this.owns(generation, scope) || this.knowledgeKind !== kind) return;
-    if (this.knowledgeCacheCommittedSeq > afterSeq && this.knowledgeCacheCommittedKind === kind) return;
-    if (this.knowledgeCacheRecoveryAfterSeq !== afterSeq ||
-      this.knowledgeCacheRecoveryGen !== generation ||
-      this.knowledgeCacheRecoveryScope !== scope ||
-      this.knowledgeCacheRecoveryKind !== kind) {
-      return;
-    }
-    if (this.knowledgeCacheSeq > refreshSeq) {
-      const stillHasCurrentPending = this.knowledgeCachePendingSeq > afterSeq &&
+    let kind = initialKind;
+    let startedDirect = startedUnfiltered;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!this.owns(generation, scope)) return;
+      const hasCommit = this.knowledgeCacheCommittedSeq > afterSeq && this.knowledgeCacheCommittedKind === kind;
+      const hasCurrentPending = this.knowledgeCachePendingSeq > afterSeq &&
         this.knowledgeCachePendingSeq === this.knowledgeCacheSeq &&
         this.knowledgeCachePendingKind === kind;
-      if (!stillHasCurrentPending) {
-        this.clearKnowledgeCacheRecovery();
-        await this.refreshUnfilteredKnowledgeCache(generation, scope, target, kind);
+      const directUnfilteredFailed = startedDirect &&
+        this.knowledgeCacheSeq === afterSeq + 1 && !hasCurrentPending;
+      if (hasCommit || directUnfilteredFailed) return;
+      if (hasCurrentPending) {
+        this.armKnowledgeCacheRecovery(afterSeq, generation, scope, target, kind);
+        return;
       }
+      this.armKnowledgeCacheRecovery(afterSeq, generation, scope, target, kind);
+      const refreshSeq = this.knowledgeCacheSeq + 1;
+      await this.refreshUnfilteredKnowledgeCache(generation, scope, target, kind, afterSeq);
+      if (!this.owns(generation, scope)) return;
+      if (this.knowledgeKind !== kind) {
+        if (this.knowledgeCacheRecoveryAfterSeq === afterSeq &&
+          this.knowledgeCacheRecoveryGen === generation &&
+          this.knowledgeCacheRecoveryScope === scope &&
+          this.knowledgeCacheRecoveryKind === kind) {
+          this.clearKnowledgeCacheRecovery();
+          kind = this.knowledgeKind;
+          startedDirect = false;
+          continue;
+        }
+        return;
+      }
+      if (this.knowledgeCacheCommittedSeq > afterSeq && this.knowledgeCacheCommittedKind === kind) return;
+      if (this.knowledgeCacheRecoveryAfterSeq !== afterSeq ||
+        this.knowledgeCacheRecoveryGen !== generation ||
+        this.knowledgeCacheRecoveryScope !== scope ||
+        this.knowledgeCacheRecoveryKind !== kind) {
+        return;
+      }
+      if (this.knowledgeCacheSeq > refreshSeq) {
+        const stillHasCurrentPending = this.knowledgeCachePendingSeq > afterSeq &&
+          this.knowledgeCachePendingSeq === this.knowledgeCacheSeq &&
+          this.knowledgeCachePendingKind === kind;
+        if (!stillHasCurrentPending) {
+          this.clearKnowledgeCacheRecovery();
+          await this.refreshUnfilteredKnowledgeCache(generation, scope, target, kind);
+        }
+        return;
+      }
+      this.clearKnowledgeCacheRecovery();
       return;
     }
-    this.clearKnowledgeCacheRecovery();
   }
   private hasCurrentPendingFilteredRead(
     afterListSeq: number,
