@@ -336,8 +336,32 @@ const CARD_ANSWER_RETRY: ReadonlySet<string> = new Set<string>([
   '前のターンでこのカードが処理されませんでした。このターンで対応してください。ユーザーが選んだ操作が実行済みか確認してから対応し、結果をユーザーに伝えてください。'
 ]);
 const CARD_ANSWER_RELAY_ID_RE: RegExp = /^segment-once:relay-[a-f0-9]{24}(?:-retry)?$/;
-const LEADING_CONTEXT_BLOCK_RE: RegExp = /^\s*<(persona-context|jarvis-context)\b([^>]*)>([\s\S]*?)<\/\1>\s*/;
-const LEADING_CONTEXT_BLOCKS_RE: RegExp = /^(?:\s*<(persona-context|jarvis-context)\b[^>]*>[\s\S]*?<\/\1>\s*)+/;
+const LEADING_CONTEXT_BLOCK_RE: RegExp = /^\s*<(persona-context|jarvis-context)(?=[\s>])([^>]*)>([\s\S]*?)<\/\1>\s*/;
+const LEADING_CONTEXT_BLOCKS_RE: RegExp = /^(?:\s*<(persona-context|jarvis-context)(?=[\s>])[^>]*>[\s\S]*?<\/\1>\s*)+/;
+const CONTEXT_ATTR_TOKEN_RE: RegExp = /([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+
+function hasExactMessageSourceKindAttr(attrs: string): boolean {
+  const re = new RegExp(CONTEXT_ATTR_TOKEN_RE.source, 'g');
+  let cursor = 0;
+  let kindMatches = 0;
+  for (;;) {
+    while (cursor < attrs.length && /\s/.test(attrs[cursor])) cursor++;
+    if (cursor >= attrs.length) break;
+    re.lastIndex = cursor;
+    const match = re.exec(attrs);
+    if (!match || match.index !== cursor) return false;
+    if (re.lastIndex < attrs.length && !/\s/.test(attrs[re.lastIndex])) return false;
+    const name = match[1];
+    const value = match[2] !== undefined ? match[2] : match[3];
+    if (name === 'kind') {
+      if (value !== 'message-source') return false;
+      kindMatches++;
+      if (kindMatches > 1) return false;
+    }
+    cursor = re.lastIndex;
+  }
+  return kindMatches === 1;
+}
 
 function stripLeadingContextBlocks(raw: string): string {
   return raw.replace(LEADING_CONTEXT_BLOCKS_RE, '');
@@ -372,7 +396,7 @@ function extractLeadingMessageSource(raw: string | undefined): LeadingMessageSou
   for (;;) {
     const m = LEADING_CONTEXT_BLOCK_RE.exec(rest);
     if (!m) return { found: false };
-    if (/\bkind="message-source"/.test(m[2])) {
+    if (hasExactMessageSourceKindAttr(m[2])) {
       try {
         const parsed: unknown = JSON.parse(m[3].trim());
         if (!isPlainRecord(parsed)) return { found: true };
@@ -457,13 +481,15 @@ function parsePersistedMessageSource(text: string | undefined): Record<string, u
 }
 
 function readOpeningSource(input: TranscriptItem): Record<string, unknown> | undefined {
+  const persistedMeta = extractLeadingMessageSource(input.text);
+  if (persistedMeta.found && !persistedMeta.source) return undefined;
   if (isPlainRecord(input.source)) {
     const src = input.source as Record<string, unknown>;
     const author = src['author'];
     if (author === 'user' || (author !== undefined && typeof author !== 'string')) return undefined;
     return src;
   }
-  return parsePersistedMessageSource(input.text);
+  return persistedMeta.source;
 }
 
 function isPotentialDispatcher(bareName: string): boolean {
@@ -709,7 +735,7 @@ function evaluateOptInDetachSafety(
     textCount++;
     const explicitSource = isPlainRecord(it.source) ? (it.source as Record<string, unknown>) : undefined;
     const persistedMeta = extractLeadingMessageSource(it.text);
-    if (!explicitSource && persistedMeta.found && !persistedMeta.source) return fail;
+    if (persistedMeta.found && !persistedMeta.source) return fail;
     const persistedSource = persistedMeta.source;
     const source = explicitSource ? readOpeningSource(it) : persistedSource;
     if (explicitSource && !source) return fail;

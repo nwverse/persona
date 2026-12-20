@@ -1410,3 +1410,121 @@ test('P2-R40-01: embedded, code-fenced, quoted, or user-sentinel message-source 
   assert.equal(p2.rounds[0].detachCategory, 'patrol');
   assert.equal(p2.timeline.length, 0);
 });
+
+test('P2-R41-01 & P2-R41-02: leading user-sentinel/malformed metadata overrides explicit structured source and tag/attribute boundaries are exact', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'assistant-r41',
+    role: 'assistant',
+    kind: 'text',
+    text: 'Explanation.'
+  };
+
+  // P2-R41-01 (1): explicit patrol source + leading {"author":"user"} sentinel stays inline
+  const explicitWithUserSentinel = [
+    {
+      id: 'owner-r41-1',
+      role: 'user',
+      kind: 'text',
+      source: { kind: 'patrol', push: 'asked' },
+      text: '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    },
+    reply
+  ];
+  const r1 = splitBackgroundRounds(explicitWithUserSentinel, false, false, true, active);
+  assert.equal(r1.rounds.length, 0, 'P2-R41-01(1): leading user sentinel must override explicit patrol source');
+  assert.equal(r1.timeline.length, 2);
+  assert.equal(classifyTranscriptRoundForDetach(explicitWithUserSentinel, false, true, undefined, active), '');
+
+  // P2-R41-01 (2a): explicit supervision source + malformed leading JSON (including legacy-eligible silent supervision_finish) stays inline
+  const malformedSilentSupervision = [
+    {
+      id: 'owner-r41-2a',
+      role: 'user',
+      kind: 'text',
+      source: { kind: 'supervision', title: 'Task A' },
+      text: '<persona-context kind="message-source">{not-json</persona-context>\nCheck this.'
+    },
+    {
+      id: 'sup-tu-2a',
+      role: 'assistant',
+      kind: 'tool_use',
+      tool_use_id: 'sf-r41-2a',
+      tool_name: 'supervision_finish',
+      tool_input: { visibility: 'silent' }
+    },
+    {
+      id: 'sup-tr-2a',
+      role: 'user',
+      kind: 'tool_result',
+      tool_use_id: 'sf-r41-2a',
+      text: '{"visibility":"silent"}'
+    }
+  ];
+  const r2a = splitBackgroundRounds(malformedSilentSupervision, false, false, true, active);
+  assert.equal(r2a.rounds.length, 0, 'P2-R41-01(2a): malformed leading JSON must block both strict and legacy detachment');
+  assert.equal(r2a.timeline.length, 3);
+  assert.equal(classifyTranscriptRoundForDetach(malformedSilentSupervision, false, false, undefined, active), '');
+
+  // P2-R41-01 (2b): explicit supervision source + non-string author (including legacy-eligible silent supervision_finish) stays inline
+  const nonStringAuthorSilentSupervision = [
+    {
+      id: 'owner-r41-2b',
+      role: 'user',
+      kind: 'text',
+      source: { kind: 'supervision', title: 'Task B' },
+      text: '<persona-context kind="message-source">{"kind":"patrol","author":123}</persona-context>\nCheck this.'
+    },
+    {
+      id: 'sup-tu-2b',
+      role: 'assistant',
+      kind: 'tool_use',
+      tool_use_id: 'sf-r41-2b',
+      tool_name: 'supervision_finish',
+      tool_input: { visibility: 'silent' }
+    },
+    {
+      id: 'sup-tr-2b',
+      role: 'user',
+      kind: 'tool_result',
+      tool_use_id: 'sf-r41-2b',
+      text: '{"visibility":"silent"}'
+    }
+  ];
+  const r2b = splitBackgroundRounds(nonStringAuthorSilentSupervision, false, false, true, active);
+  assert.equal(r2b.rounds.length, 0, 'P2-R41-01(2b): non-string author must block both strict and legacy detachment');
+  assert.equal(r2b.timeline.length, 3);
+  assert.equal(classifyTranscriptRoundForDetach(nonStringAuthorSilentSupervision, false, false, undefined, active), '');
+
+  // P2-R41-02 (3): non-protocol attribute names, quoted attr substring, duplicate kind, trailing junk, and hyphen-suffixed tag names stay inline
+  const boundaryNegatives = [
+    ['data-kind', '<persona-context data-kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nWhat does this example mean?'],
+    ['other-kind', '<persona-context other-kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nWhat does this example mean?'],
+    ['quoted-attr-substr', '<persona-context title=\'foo kind="message-source"\'>{"kind":"patrol","push":"asked"}</persona-context>\nWhat does this example mean?'],
+    ['duplicate-kind', '<persona-context kind="message-source" kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nDuplicate kind'],
+    ['trailing-junk', '<persona-context kind="message-source" junk>{"kind":"patrol","push":"asked"}</persona-context>\nTrailing junk'],
+    ['adjacent-attr', '<persona-context kind="message-source"title="">{"kind":"patrol","push":"asked"}</persona-context>\nAdjacent attr'],
+    ['hyphen-tag-persona', '<persona-context-example kind="message-source">{"kind":"patrol","push":"asked"}</persona-context-example>\nWhat does this example mean?'],
+    ['hyphen-tag-jarvis', '<jarvis-context-example kind="message-source">{"kind":"patrol","push":"asked"}</jarvis-context-example>\nWhat does this example mean?']
+  ];
+  for (const [label, text] of boundaryNegatives) {
+    const round = [{ id: `owner-r41-neg-${label}`, role: 'user', kind: 'text', text }, reply];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0, `P2-R41-02(${label}): must stay inline`);
+    assert.equal(res.timeline.length, 2, `P2-R41-02(${label}): timeline must retain both items`);
+    assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '', `P2-R41-02(${label}): classifier must return ''`);
+  }
+
+  // P2-R41-02 (4): legitimate positive controls still detach as 'patrol'
+  const boundaryPositives = [
+    ['persona-with-title', '<persona-context kind="message-source" title="">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check'],
+    ['jarvis-context', '<jarvis-context kind="message-source">{"kind":"patrol","push":"asked"}</jarvis-context>\nRoutine check']
+  ];
+  for (const [label, text] of boundaryPositives) {
+    const round = [{ id: `patrol-r41-pos-${label}`, role: 'user', kind: 'text', text }, reply];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 1, `P2-R41-02(${label}): legitimate metadata must detach`);
+    assert.equal(res.rounds[0].detachCategory, 'patrol');
+    assert.equal(res.timeline.length, 0);
+  }
+});
