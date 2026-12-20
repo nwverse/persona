@@ -257,7 +257,7 @@ import { FALLBACK_UNAVAILABLE, recoveryExhausted } from "../../../lib/model-fall
 import { BASE } from "../../../lib/base";
 import { usageLimitLabel } from "../../../lib/usage-limit";
 import { displayLines, feedClearFloorAt, getFeedState, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../../lib/feed";
-import { useMessageDisplayMode } from "./message-display-mode";
+import { useBackgroundActivityFolded, useMessageDisplayMode } from "./message-display-mode";
 import { useSessionFullLog } from "./use-session-full-log";
 import { splitBackgroundActivity } from "../../../lib/quiet-activity";
 import { CardConversation } from "../../../ui/AssistantCard";
@@ -809,7 +809,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // The #24004 opt-in detaches routine background rounds into the Background activity drawer; while detached the
   // inline fold request stays off and the drawer projects the rounds itself.
   const detachBackground = isMain && sid === assistantInfo?.main && assistantInfo.main_background_to_notifications === true;
-  const foldPolicyOn = Boolean(assistantInfo ? foldsBackgroundRounds(sid, assistantInfo) : isMain);
+  const backgroundPlacementFolded = useBackgroundActivityFolded();
+  const foldPolicyOn = Boolean(assistantInfo ? foldsBackgroundRounds(sid, assistantInfo, backgroundPlacementFolded) : isMain && backgroundPlacementFolded !== false);
   const requestFoldBackground = Boolean(
     foldPolicyOn
       && (isMain || Boolean(assistant && assistantInfo?.leaders?.includes(sid)))
@@ -3106,6 +3107,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // The low-frequency ··· escape hatch is only meaningful where the default fold actually applies.
   const foldLogToggle = foldPolicyOn ? { fullLog, onToggle: toggleFullLog } : undefined;
   const assistantPlans = useFeed((s) => (assistant ? s.plans : undefined));
+  // Live to-do settlement status lets the background fold keep running/failed/attention dispatches visible (#36137).
+  const assistantTodos = useStore((s) => s.todos);
   const activePending = useMemo<ActivePendingSignals | undefined>(() => {
     if (!assistant) return undefined;
     let activeToolUseIds: Set<string> | undefined;
@@ -3489,11 +3492,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       ? groupAssistantLines(assistantLines, {
         internalReviews: inlineBackgroundFold,
         coalesceBackground: inlineBackgroundFold,
+        plans: assistantPlans,
+        todos: assistantTodos,
         failedAnchorIds,
         blockedReviewIds,
       })
       : NO_DISPLAY_LINES),
-    [assistant, assistantLines, inlineBackgroundFold, failedAnchorIds, blockedReviewIds],
+    [assistant, assistantLines, inlineBackgroundFold, assistantPlans, assistantTodos, failedAnchorIds, blockedReviewIds],
   );
   // Whether the replacement page paints any row on the main timeline. A page whose rounds are all unpromoted
   // background rounds is split into Background activity and leaves the timeline empty; the rewrite cascade guard
