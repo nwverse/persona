@@ -1,7 +1,6 @@
 package larkgate
 
 import (
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -107,9 +106,4 @@ func GateUsageLineFilter(words []string) bool {
 // SafeCommandName reports whether name is a plain file name usable as a command on PATH.
 func SafeCommandName(s string) bool {
 	return CommandNameRe.MatchString(s) && s != "lark-cli"
-}
-
-// GateWrapperPath returns the skill-script path a gate wrapper references under launchCwd.
-func GateWrapperScriptPath(launchCwd, script string) string {
-	return filepath.Join(launchCwd, ".claude", "skills", filepath.FromSlash(script))
 }

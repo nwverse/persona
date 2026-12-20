@@ -24,10 +24,10 @@ var (
 // hasGateUsageWrapper checks the assistant's launch directory for a wrapper
 // that handles usage before loading any extension code.
 func (n *Node) hasGateUsageWrapper(launchCwd string, g proto.CommandGate) bool {
-	if launchCwd == "" || !safeCommandName(g.Command) || g.Script == "" {
+	script := n.gateScript(launchCwd, &g)
+	if launchCwd == "" || !safeCommandName(g.Command) || script == "" {
 		return false
 	}
-	script := larkgate.GateWrapperScriptPath(launchCwd, g.Script)
 	body, err := readSafeRegularBodyFile(filepath.Join(n.assistantBin(launchCwd), g.Command))
 	return err == nil && string(body) == gateCommandWrapper(g, script)
 }
