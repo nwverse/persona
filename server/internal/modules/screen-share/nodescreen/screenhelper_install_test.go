@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -74,6 +76,7 @@ func withInstallSandbox(t *testing.T) string {
 	dir := t.TempDir()
 	oldDir, oldName, oldVersion, oldRename := screenport.HelperCopyDir, streamHelperName, streamHelperVersion, streamHelperRename
 	oldBusy, oldResolve, oldSupported := streamHelperBusy, screenStreamHelper, streamHelperSupported
+	oldSidecarRename := streamSidecarRename
 	oldEnv, hadEnv := os.LookupEnv(screenStreamHelperEnv)
 	screenport.HelperCopyDir = func() string { return dir }
 	streamHelperName = func() string { return "persona-screen.exe" }
@@ -81,6 +84,7 @@ func withInstallSandbox(t *testing.T) string {
 		return fmt.Sprintf("persona-screen 0.1.0 (wire %d)", screenVideoVersion), nil
 	}
 	streamHelperRename = os.Rename
+	streamSidecarRename = os.Rename
 	streamHelperBusy = func(error) bool { return false }
 	screenStreamHelper = func() string { return "" }
 	streamHelperSupported = func() bool { return true }
@@ -88,6 +92,7 @@ func withInstallSandbox(t *testing.T) string {
 	t.Cleanup(func() {
 		screenport.HelperCopyDir, streamHelperName, streamHelperVersion, streamHelperRename = oldDir, oldName, oldVersion, oldRename
 		streamHelperBusy, screenStreamHelper, streamHelperSupported = oldBusy, oldResolve, oldSupported
+		streamSidecarRename = oldSidecarRename
 		if hadEnv {
 			_ = os.Setenv(screenStreamHelperEnv, oldEnv)
 		} else {
@@ -311,6 +316,11 @@ func TestStreamInstallURL(t *testing.T) {
 			t.Errorf("streamInstallURL(%q) = %v, want ok=%v", tc.raw, err, tc.ok)
 		}
 	}
+	// What the validator accepts is the trimmed address, and that is what the download must use.
+	u, err := streamInstallURL(" \t" + "https://example.com/persona-screen.exe.gz" + "\n")
+	if err != nil || u.String() != "https://example.com/persona-screen.exe.gz" {
+		t.Errorf("streamInstallURL with surrounding whitespace = %v, %v", u, err)
+	}
 }
 
 func TestStreamHelperInstallAcceptsAnUppercaseScheme(t *testing.T) {
@@ -531,20 +541,44 @@ func TestStreamHelperInstallReportsAFileErrorAsAnInstallFailure(t *testing.T) {
 	}
 }
 
-// The unpacked size is checked against the limit itself, not left to a later hash mismatch.
+// The unpacked size is checked against the limit itself, not left to a later hash mismatch. The limit is a parameter,
+// so this test unpacks a few kilobytes instead of the production 128 MiB.
 func TestGunzipStreamArchiveRefusesAnOversizedBinary(t *testing.T) {
+	if streamInstallMax != 128<<20 {
+		t.Fatalf("streamInstallMax = %d, want the production limit of 128 MiB", streamInstallMax)
+	}
 	dir := t.TempDir()
+	const limit = 4096
 	archive := filepath.Join(dir, "helper.gz")
-	if err := os.WriteFile(archive, gzipForTest(t, make([]byte, streamInstallMax+1)), 0o644); err != nil {
+	if err := os.WriteFile(archive, gzipForTest(t, make([]byte, limit+1)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	err := gunzipStreamArchive(archive, filepath.Join(dir, "helper.exe"), strings.Repeat("a", 64))
+	err := gunzipStreamArchive(archive, filepath.Join(dir, "helper.exe"), strings.Repeat("a", 64), limit)
 	if err == nil {
 		t.Fatal("an archive that unpacks past the limit must fail")
 	}
-	if !strings.Contains(err.Error(), strconv.Itoa(streamInstallMax)) {
-		t.Fatalf("err = %v, want it to name the %d byte limit", err, streamInstallMax)
+	if !strings.Contains(err.Error(), strconv.Itoa(limit)) {
+		t.Fatalf("err = %v, want it to name the %d byte limit", err, limit)
+	}
+}
+
+// The production limit still lets an ordinary build through.
+func TestGunzipStreamArchiveUnpacksUnderTheProductionLimit(t *testing.T) {
+	dir := t.TempDir()
+	bin := []byte("MZ fake helper")
+	archive := filepath.Join(dir, "helper.gz")
+	if err := os.WriteFile(archive, gzipForTest(t, bin), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(bin)
+	dest := filepath.Join(dir, "helper.exe")
+
+	if err := gunzipStreamArchive(archive, dest, hex.EncodeToString(sum[:]), streamInstallMax); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dest); err != nil || string(got) != string(bin) {
+		t.Fatalf("unpacked bytes = %q, %v", got, err)
 	}
 }
 
@@ -799,7 +833,12 @@ func TestStreamHelperInstallStopsTryingAddressesWhenTheContextEnds(t *testing.T)
 			}
 			tc.end(cancel)
 
-			err := <-errCh
+			var err error
+			select {
+			case err = <-errCh:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the install did not return after the context ended")
+			}
 			if installErrorCode(t, err) != "download_failed" {
 				t.Fatalf("err = %v", err)
 			}
@@ -888,5 +927,247 @@ func TestInstallHelperNeedsAHelperCapableComputer(t *testing.T) {
 
 	if _, err := (&Service{}).InstallHelper(context.Background(), raw); installErrorCode(t, err) != "video_unavailable" {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A probe that is cancelled or runs out of time says nothing about the build: answering bad_helper would make the hub
+// reject a good build.
+func TestStreamHelperInstallReportsAnEndedProbeAsADownloadFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		probe func(ctx context.Context, cancel context.CancelFunc) (string, error)
+		want  string
+	}{
+		{"cancelled probe", func(ctx context.Context, cancel context.CancelFunc) (string, error) {
+			cancel()
+			return "", ctx.Err()
+		}, context.Canceled.Error()},
+		{"install timeout during the probe", func(ctx context.Context, _ context.CancelFunc) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}, context.DeadlineExceeded.Error()},
+		{"probe timeout", func(context.Context, context.CancelFunc) (string, error) {
+			return "", fmt.Errorf("version probe: %w", context.DeadlineExceeded)
+		}, context.DeadlineExceeded.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := withInstallSandbox(t)
+			src, closeSrv := serveHelper(t, gzipForTest(t, []byte("MZ fake helper")))
+			defer closeSrv()
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			streamHelperVersion = func(ctx context.Context, _ string) (string, error) { return tc.probe(ctx, cancel) }
+
+			_, err := streamHelperInstall(ctx, src)
+			if installErrorCode(t, err) != "download_failed" {
+				t.Fatalf("err = %v, want download_failed", err)
+			}
+			var re *rpc.Error
+			if !errors.As(err, &re) || re.Message != tc.want {
+				t.Fatalf("err = %v, want the message %q", err, tc.want)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, "persona-screen.exe")); !os.IsNotExist(statErr) {
+				t.Fatalf("nothing may be installed, stat = %v", statErr)
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The context can end once the download is in hand but before the probe: the install must stop there instead of probing
+// (and judging) a binary it can no longer install.
+func TestStreamHelperInstallStopsBeforeTheProbeWhenTheContextEnds(t *testing.T) {
+	dir := withInstallSandbox(t)
+	gz := gzipForTest(t, []byte("MZ fake helper"))
+	src, closeSrv := serveHelper(t, gz)
+	defer closeSrv()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// The whole body is already in hand when the context ends, so the download itself still succeeds.
+	oldClient := streamInstallClient
+	streamInstallClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		cancel()
+		return &http.Response{
+			Status:        "200 OK",
+			StatusCode:    http.StatusOK,
+			Proto:         "HTTP/1.1",
+			ProtoMajor:    1,
+			ProtoMinor:    1,
+			Header:        make(http.Header),
+			Body:          io.NopCloser(bytes.NewReader(gz)),
+			ContentLength: int64(len(gz)),
+			Request:       r,
+		}, nil
+	})}
+	t.Cleanup(func() { streamInstallClient = oldClient })
+
+	probed := false
+	streamHelperVersion = func(context.Context, string) (string, error) {
+		probed = true
+		return fmt.Sprintf("persona-screen 0.1.0 (wire %d)", screenVideoVersion), nil
+	}
+
+	_, err := streamHelperInstall(ctx, src)
+	if installErrorCode(t, err) != "download_failed" {
+		t.Fatalf("err = %v, want download_failed", err)
+	}
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Message != context.Canceled.Error() {
+		t.Fatalf("err = %v, want the message %q", err, context.Canceled.Error())
+	}
+	if probed {
+		t.Fatal("the probe must not run after the context ended")
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "persona-screen.exe")); !os.IsNotExist(statErr) {
+		t.Fatalf("nothing may be installed, stat = %v", statErr)
+	}
+}
+
+// The probe's own timeout must surface as the context error: a probe that was killed says nothing about the binary.
+func TestRunStreamHelperVersionReportsAnEndedProbe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell to stand in for the helper")
+	}
+	for _, tc := range []struct {
+		name string
+		ctx  func() (context.Context, context.CancelFunc)
+		end  func(context.CancelFunc)
+		want error
+	}{
+		{"probe timeout", func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 200*time.Millisecond)
+		}, func(context.CancelFunc) {}, context.DeadlineExceeded},
+		{"cancelled", func() (context.Context, context.CancelFunc) {
+			return context.WithCancel(context.Background())
+		}, func(cancel context.CancelFunc) { time.AfterFunc(100*time.Millisecond, cancel) }, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			helper := filepath.Join(t.TempDir(), "persona-screen")
+			if err := os.WriteFile(helper, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := tc.ctx()
+			defer cancel()
+			tc.end(cancel)
+
+			_, err := runStreamHelperVersion(ctx, helper)
+			if !errors.Is(err, tc.want) {
+				var pathErr *os.PathError
+				if errors.As(err, &pathErr) && ctx.Err() == nil {
+					t.Skipf("this host cannot run a shell script from its temp dir: %v", err)
+				}
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// A later step that fails because the context ended is the same story: not a verdict on the build.
+func TestStreamHelperInstallReportsAnEndedSwapAsADownloadFailure(t *testing.T) {
+	dir := withInstallSandbox(t)
+	src, closeSrv := serveHelper(t, gzipForTest(t, []byte("MZ fake helper")))
+	defer closeSrv()
+	streamHelperRename = func(string, string) error { return fmt.Errorf("swap: %w", context.Canceled) }
+
+	_, err := streamHelperInstall(context.Background(), src)
+	if installErrorCode(t, err) != "download_failed" {
+		t.Fatalf("err = %v, want download_failed", err)
+	}
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Message != context.Canceled.Error() {
+		t.Fatalf("err = %v, want the message %q", err, context.Canceled.Error())
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "persona-screen.exe")); !os.IsNotExist(statErr) {
+		t.Fatalf("nothing may be installed, stat = %v", statErr)
+	}
+}
+
+// The address is validated trimmed, so the download must use it trimmed too.
+func TestStreamHelperInstallUsesTheValidatedAddress(t *testing.T) {
+	dir := withInstallSandbox(t)
+	src, closeSrv := serveHelper(t, gzipForTest(t, []byte("MZ fake helper")))
+	defer closeSrv()
+	src.URLs = []string{" \t" + src.URLs[0] + "\n"}
+
+	if _, err := streamHelperInstall(context.Background(), src); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "persona-screen.exe")); err != nil || string(got) != "MZ fake helper" {
+		t.Fatalf("installed bytes = %q, %v", got, err)
+	}
+}
+
+// A malformed request is refused on its own merits, even while another install holds the lock.
+func TestStreamHelperInstallRefusesAMalformedRequestWhileAnotherInstallRuns(t *testing.T) {
+	dir := withInstallSandbox(t)
+	src, closeSrv := serveHelper(t, gzipForTest(t, []byte("MZ fake helper")))
+	defer closeSrv()
+	streamInstallLock <- struct{}{}
+	defer func() { <-streamInstallLock }()
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*streamInstallSource)
+	}{
+		{"no address", func(s *streamInstallSource) { s.URLs = nil }},
+		{"a non-http address", func(s *streamInstallSource) { s.URLs = []string{"file:///tmp/persona-screen.gz"} }},
+		{"a malformed sha256", func(s *streamInstallSource) { s.SHA256 = "not-a-sha256" }},
+		{"no size", func(s *streamInstallSource) { s.Size = 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := src
+			tc.mutate(&bad)
+
+			if _, err := streamHelperInstall(context.Background(), bad); installErrorCode(t, err) != "bad_request" {
+				t.Fatalf("err = %v, want bad_request", err)
+			}
+		})
+	}
+	entries, readErr := os.ReadDir(dir)
+	if readErr != nil || len(entries) != 0 {
+		t.Fatalf("nothing may be written; left behind = %v, %v", entries, readErr)
+	}
+}
+
+// The swap succeeded, so an old sidecar would describe a binary that is gone: it must not survive the failed record
+// write.
+func TestStreamHelperInstallDropsAStaleSidecarWhenTheNewRecordCannotBePlaced(t *testing.T) {
+	dir := withInstallSandbox(t)
+	src, closeSrv := serveHelper(t, gzipForTest(t, []byte("MZ fake helper")))
+	defer closeSrv()
+	target := filepath.Join(dir, "persona-screen.exe")
+	sidecar := target + ".json"
+	if err := os.WriteFile(target, []byte("old helper"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := `{"version":"0.0.1","sha256":"` + strings.Repeat("0", 64) + `"}`
+	if err := os.WriteFile(sidecar, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	streamSidecarRename = func(string, string) error { return errors.New("the record could not be placed") }
+	seedStreamPreflight(t)
+
+	_, err := streamHelperInstall(context.Background(), src)
+	if installErrorCode(t, err) != "install_failed" {
+		t.Fatalf("err = %v", err)
+	}
+	if !strings.Contains(err.Error(), "installed") {
+		t.Fatalf("err = %v, want it to say the binary is already installed", err)
+	}
+	if got, readErr := os.ReadFile(target); readErr != nil || string(got) != "MZ fake helper" {
+		t.Fatalf("the new binary stays installed: %q, %v", got, readErr)
+	}
+	if _, statErr := os.Stat(sidecar); !os.IsNotExist(statErr) {
+		t.Fatalf("no sidecar may be left describing the old binary, stat = %v", statErr)
+	}
+	if _, statErr := os.Stat(sidecar + ".new"); !os.IsNotExist(statErr) {
+		t.Fatalf("the staged sidecar must be removed, stat = %v", statErr)
+	}
+	if !streamPreflightIsReset() {
+		t.Fatal("the preflight cache must be reset: the helper changed")
 	}
 }
