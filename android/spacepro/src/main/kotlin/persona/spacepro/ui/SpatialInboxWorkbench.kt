@@ -23,6 +23,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -77,7 +78,8 @@ internal fun SpatialInboxWorkbench(
     val playSound = rememberSpatialAudioFeedback()
     var filter by rememberSaveable { mutableStateOf(InboxWorkbenchFilter.Open) }
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
-    var replyDraft by rememberSaveable(expandedId) { mutableStateOf("") }
+    val replyDrafts = remember { mutableStateMapOf<String, String>() }
+    val appliedDraftEpochs = remember { mutableStateMapOf<String, Long>() }
     val mergedItems = remember(items, doneHistory, filter) {
         if (filter == InboxWorkbenchFilter.Open || doneHistory.isEmpty()) items
         else {
@@ -111,6 +113,21 @@ internal fun SpatialInboxWorkbench(
         listState.scrollToItem(0)
     }
 
+    LaunchedEffect(inboxState.draftsByItemId) {
+        if (inboxState.draftsByItemId.isEmpty()) {
+            appliedDraftEpochs.clear()
+        } else {
+            inboxState.draftsByItemId.forEach { (itemId, draftState) ->
+                val generated = draftState.generatedDraft
+                val applied = appliedDraftEpochs[itemId] ?: 0L
+                if (draftState.draftEpoch > applied && !generated.isNullOrBlank()) {
+                    appliedDraftEpochs[itemId] = draftState.draftEpoch
+                    replyDrafts[itemId] = generated
+                }
+            }
+        }
+    }
+
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
@@ -137,7 +154,7 @@ internal fun SpatialInboxWorkbench(
                     if (next != filter) {
                         filter = next
                         val fb = inboxState.feedback
-                        if (fb != null && !fb.isError && fb.undoToken == null) {
+                        if (fb != null && !fb.isError && inboxState.pendingBulkUndo == null) {
                             deepCallbacks.onDismissFeedback()
                         }
                     }
@@ -153,9 +170,10 @@ internal fun SpatialInboxWorkbench(
             callbacks = deepCallbacks,
         )
 
-        inboxState.feedback?.let { fb ->
+        if (inboxState.feedback != null || inboxState.pendingBulkUndo != null) {
             SpatialInboxFeedbackBanner(
-                feedback = fb,
+                feedback = inboxState.feedback,
+                undoToken = inboxState.pendingBulkUndo,
                 bulkRunning = inboxState.bulkRunning,
                 onUndo = deepCallbacks.onUndoBulk,
                 onDismiss = deepCallbacks.onDismissFeedback,
@@ -316,19 +334,11 @@ internal fun SpatialInboxWorkbench(
                     }
 
                     if (expanded) {
-                        var appliedDraftEpoch by remember(item.id) { mutableStateOf(draftState?.draftEpoch ?: 0L) }
-                        LaunchedEffect(item.id, draftState?.draftEpoch) {
-                            val epoch = draftState?.draftEpoch ?: 0L
-                            val generated = draftState?.generatedDraft
-                            if (epoch > appliedDraftEpoch && !generated.isNullOrBlank()) {
-                                appliedDraftEpoch = epoch
-                                replyDraft = generated
-                            }
-                        }
+                        val replyDraft = replyDrafts[item.id].orEmpty()
                         LaunchedEffect(item.id, thread?.failedReplyText) {
                             val failedDraft = thread?.failedReplyText
-                            if (!failedDraft.isNullOrBlank() && replyDraft.isBlank()) {
-                                replyDraft = failedDraft
+                            if (!failedDraft.isNullOrBlank() && replyDrafts[item.id].isNullOrBlank()) {
+                                replyDrafts[item.id] = failedDraft
                             }
                         }
                         Column(
@@ -426,7 +436,8 @@ internal fun SpatialInboxWorkbench(
                                     confirmHaptic()
                                     playSound(SpatialSoundCue.Success)
                                     onReply(item.id, item.feedId, trimmed)
-                                    replyDraft = ""
+                                    replyDrafts.remove(item.id)
+                                    deepCallbacks.onClearGeneratedDraft(item.id)
                                 }
                             }
                             Row(
@@ -455,7 +466,7 @@ internal fun SpatialInboxWorkbench(
                                     }
                                     BasicTextField(
                                         value = replyDraft,
-                                        onValueChange = { replyDraft = it },
+                                        onValueChange = { replyDrafts[item.id] = it },
                                         singleLine = true,
                                         textStyle = spatialBodyStyle().copy(color = PicoTheme.colorScheme.labelPrimary),
                                         cursorBrush = SolidColor(palette.accent),

@@ -305,7 +305,33 @@ internal class SpatialInboxCoordinator(
     fun dismissFeedback(expectedHubGen: Long? = null) {
         synchronized(hubStorageLock) {
             if (expectedHubGen != null && currentGenLocked() != expectedHubGen) return
-            state.update { it.copy(inboxWorkbench = it.inboxWorkbench.copy(feedback = null)) }
+            state.update {
+                it.copy(
+                    inboxWorkbench = it.inboxWorkbench.copy(
+                        feedback = null,
+                        pendingBulkUndo = null,
+                    ),
+                )
+            }
+        }
+    }
+
+    /** Clears only the cached generated draft text after the user sends it, preserving in-flight drafting & epoch. */
+    fun clearGeneratedDraft(itemId: String, expectedHubGen: Long? = null) {
+        val cleanId = itemId.trim()
+        if (cleanId.isEmpty()) return
+        synchronized(hubStorageLock) {
+            if (expectedHubGen != null && currentGenLocked() != expectedHubGen) return
+            val prev = state.value.inboxWorkbench.draftsByItemId[cleanId] ?: return
+            if (prev.generatedDraft == null) return
+            state.update { current ->
+                val cur = current.inboxWorkbench.draftsByItemId[cleanId] ?: return@update current
+                current.copy(
+                    inboxWorkbench = current.inboxWorkbench.copy(
+                        draftsByItemId = current.inboxWorkbench.draftsByItemId + (cleanId to cur.copy(generatedDraft = null)),
+                    ),
+                )
+            }
         }
     }
 
@@ -1127,7 +1153,7 @@ internal class SpatialInboxCoordinator(
             hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             if (state.value.inboxWorkbench.bulkRunning || bulkJob?.isActive == true) return
-            token = state.value.inboxWorkbench.feedback?.undoToken ?: return
+            token = state.value.inboxWorkbench.pendingBulkUndo ?: return
             if (token.targets.isEmpty()) return
             connection = activeLiveConnectionLocked()
             isDemo = isDemoLocked()
@@ -1163,7 +1189,14 @@ internal class SpatialInboxCoordinator(
         if (transport == null) {
             synchronized(hubStorageLock) {
                 if (currentGenLocked() == hubGen && bulkSeq == seq) {
-                    state.update { it.copy(inboxWorkbench = it.inboxWorkbench.copy(bulkRunning = false)) }
+                    state.update {
+                        it.copy(
+                            inboxWorkbench = it.inboxWorkbench.copy(
+                                bulkRunning = false,
+                                pendingBulkUndo = token,
+                            ),
+                        )
+                    }
                 }
             }
             return
@@ -1177,6 +1210,8 @@ internal class SpatialInboxCoordinator(
             var shouldRefresh = false
             try {
                 val reopenedAppIds = HashSet<String>()
+                val failedTargets = ArrayList<InboxDoneTarget>()
+                val failedAppIds = HashSet<String>()
                 var totalSkipped = 0
                 var succeededAny = false
                 var firstFailure: Throwable? = null
@@ -1198,6 +1233,10 @@ internal class SpatialInboxCoordinator(
                     }.onFailure { failure ->
                         if (firstFailure == null) firstFailure = failure
                         totalSkipped += groupTargets.size
+                        for (target in groupTargets) {
+                            failedTargets += target
+                            failedAppIds += SpatialParityCodecs.inboxAppId(target.id, mgr)
+                        }
                     }
                 }
                 synchronized(hubStorageLock) {
@@ -1212,6 +1251,7 @@ internal class SpatialInboxCoordinator(
                             current.copy(
                                 inboxWorkbench = current.inboxWorkbench.copy(
                                     bulkRunning = false,
+                                    pendingBulkUndo = token,
                                     feedback = SpatialInboxFeedback(
                                         noticeKind = if (unsupported) SpatialInboxNoticeKind.Unsupported else null,
                                         detail = if (unsupported) null else SpatialInboxModel.redactError(failure, current.selectedLanguageTag),
@@ -1222,12 +1262,21 @@ internal class SpatialInboxCoordinator(
                         }
                     } else {
                         shouldRefresh = reopenedAppIds.isNotEmpty() || totalSkipped > 0
+                        val remainingUndo = if (failedTargets.isNotEmpty()) {
+                            SpatialInboxUndoToken(
+                                action = token.action,
+                                targets = failedTargets,
+                                appIds = failedAppIds,
+                            )
+                        } else {
+                            null
+                        }
                         applyBulkMutationLocked(
                             changedAppIds = reopenedAppIds,
                             action = InboxBulkAction.Reopen,
                             noticeKind = SpatialInboxNoticeKind.BulkUndone,
                             skippedCount = totalSkipped,
-                            undoToken = null,
+                            undoToken = remainingUndo,
                         )
                     }
                 }
@@ -2096,12 +2145,12 @@ internal class SpatialInboxCoordinator(
                 inboxDoneHistory = nextHistory,
                 inboxWorkbench = current.inboxWorkbench.copy(
                     bulkRunning = false,
+                    pendingBulkUndo = undoToken,
                     folders = nextFolders,
                     feedback = SpatialInboxFeedback(
                         noticeKind = noticeKind,
                         count = changedAppIds.size,
                         skippedCount = skippedCount,
-                        undoToken = undoToken,
                     ),
                 ),
             )

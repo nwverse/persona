@@ -41,6 +41,7 @@ import persona.spacepro.state.SpatialInboxFeedback
 import persona.spacepro.state.SpatialInboxItemDraftState
 import persona.spacepro.state.SpatialInboxMuteEntry
 import persona.spacepro.state.SpatialInboxNoticeKind
+import persona.spacepro.state.SpatialInboxUndoToken
 import persona.spacepro.state.SpatialInboxWorkbenchState
 import persona.spacepro.state.SpatialTodosModel
 
@@ -53,6 +54,7 @@ data class InboxDeepCallbacks(
     val onSelectFolderFilter: (filter: String) -> Unit = {},
     val onMoveFolder: (itemId: String, move: InboxFolderMove) -> Unit = { _, _ -> },
     val onDraftReply: (itemId: String, instruction: String) -> Unit = { _, _ -> },
+    val onClearGeneratedDraft: (itemId: String) -> Unit = {},
     val onActOnSuggestion: (itemId: String, version: Long, action: String, text: String?) -> Unit = { _, _, _, _ -> },
     val onBulkAction: (itemIds: List<String>, action: InboxBulkAction) -> Unit = { _, _ -> },
     val onUndoBulk: () -> Unit = {},
@@ -78,13 +80,15 @@ private enum class InboxItemSubPanel {
 
 @Composable
 internal fun SpatialInboxFeedbackBanner(
-    feedback: SpatialInboxFeedback,
+    feedback: SpatialInboxFeedback?,
+    undoToken: SpatialInboxUndoToken?,
     bulkRunning: Boolean,
     onUndo: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    if (feedback == null && undoToken == null) return
     val palette = LocalSpatialPalette.current
-    val headline = when (feedback.noticeKind) {
+    val headline = when (feedback?.noticeKind) {
         SpatialInboxNoticeKind.Collected -> stringResource(R.string.spacepro_inbox_notice_collected)
         SpatialInboxNoticeKind.DraftReady -> stringResource(R.string.spacepro_inbox_notice_draft_ready)
         SpatialInboxNoticeKind.SuggestionConfirmed -> stringResource(R.string.spacepro_inbox_notice_sug_confirmed)
@@ -110,11 +114,21 @@ internal fun SpatialInboxFeedbackBanner(
         SpatialInboxNoticeKind.PersonalTodoSkipped -> stringResource(R.string.spacepro_inbox_notice_personal_todo_skipped)
         SpatialInboxNoticeKind.HandedOff -> stringResource(R.string.spacepro_inbox_notice_handed_off)
         SpatialInboxNoticeKind.Unsupported -> stringResource(R.string.spacepro_inbox_err_unsupported)
-        null -> stringResource(R.string.spacepro_inbox_err_failed)
+        null -> if (feedback != null) {
+            stringResource(R.string.spacepro_inbox_err_failed)
+        } else {
+            val pendingCount = undoToken?.targets?.size ?: 0
+            if (undoToken?.action == InboxBulkAction.Dismiss) {
+                stringResource(R.string.spacepro_inbox_notice_bulk_dismissed, pendingCount)
+            } else {
+                stringResource(R.string.spacepro_inbox_notice_bulk_done, pendingCount)
+            }
+        }
     }
-    val fill = if (feedback.isError) palette.dangerContainer else palette.readingInset
-    val borderColor = if (feedback.isError) palette.dangerAccent.copy(alpha = 0.45f) else palette.subtleBorder
-    val titleColor = if (feedback.isError) palette.dangerAccent else palette.positiveText
+    val isError = feedback?.isError == true
+    val fill = if (isError) palette.dangerContainer else palette.readingInset
+    val borderColor = if (isError) palette.dangerAccent.copy(alpha = 0.45f) else palette.subtleBorder
+    val titleColor = if (isError) palette.dangerAccent else palette.positiveText
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -133,7 +147,7 @@ internal fun SpatialInboxFeedbackBanner(
                 style = spatialBodyStyle().copy(fontWeight = FontWeight.Medium),
                 color = titleColor,
             )
-            feedback.detail?.takeIf(String::isNotBlank)?.let { detail ->
+            feedback?.detail?.takeIf(String::isNotBlank)?.let { detail ->
                 Text(
                     text = detail,
                     style = spatialMetaStyle(),
@@ -141,7 +155,7 @@ internal fun SpatialInboxFeedbackBanner(
                 )
             }
         }
-        if (feedback.undoToken != null) {
+        if (undoToken != null) {
             SpatialGitPillButton(
                 label = stringResource(R.string.spacepro_inbox_bulk_undo_cta),
                 onClick = onUndo,

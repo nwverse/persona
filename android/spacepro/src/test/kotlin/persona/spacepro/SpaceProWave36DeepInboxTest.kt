@@ -43,6 +43,7 @@ import persona.spacepro.state.SpatialInboxModel
 import persona.spacepro.state.SpatialInboxMuteOption
 import persona.spacepro.state.SpatialInboxNoticeKind
 import persona.spacepro.state.SpatialParityCodecs
+import persona.spacepro.state.SpatialParityCoordinator
 import persona.spacepro.state.SpatialUiState
 
 class SpaceProWave36DeepInboxTest {
@@ -387,7 +388,7 @@ class SpaceProWave36DeepInboxTest {
 
             // 5. Bulk dismiss across 2 managers -> Undo reopens both with manager routing!
             coordinator.bulkActOnItems(listOf("i-1", item2AppId), InboxBulkAction.Dismiss, expectedHubGen = 1L)
-            awaitCondition { !state.value.inboxWorkbench.bulkRunning && state.value.inboxWorkbench.feedback?.undoToken != null }
+            awaitCondition { !state.value.inboxWorkbench.bulkRunning && state.value.inboxWorkbench.pendingBulkUndo != null }
             assertTrue(state.value.hubParity.inboxItems.all { it.done })
             assertEquals(
                 listOf(
@@ -400,7 +401,7 @@ class SpaceProWave36DeepInboxTest {
             coordinator.undoLastBulk(expectedHubGen = 1L)
             awaitCondition { !state.value.inboxWorkbench.bulkRunning && state.value.inboxWorkbench.feedback?.noticeKind == SpatialInboxNoticeKind.BulkUndone }
             assertTrue(state.value.hubParity.inboxItems.none { it.done })
-            assertNull(state.value.inboxWorkbench.feedback?.undoToken)
+            assertNull(state.value.inboxWorkbench.pendingBulkUndo)
 
             // 6. Load mutes across both managers, mute item1, unmute ops-mgr mute with exact RequestManager!
             coordinator.loadMutes(force = true, expectedHubGen = 1L)
@@ -503,9 +504,10 @@ class SpaceProWave36DeepInboxTest {
 
             coordinator.bulkActOnItems(listOf("d-1", "d-2"), InboxBulkAction.Dismiss)
             assertTrue(state.value.hubParity.inboxItems.all { it.done })
-            assertNotNull(state.value.inboxWorkbench.feedback?.undoToken)
+            assertNotNull(state.value.inboxWorkbench.pendingBulkUndo)
             coordinator.undoLastBulk()
             assertTrue(state.value.hubParity.inboxItems.none { it.done })
+            assertNull(state.value.inboxWorkbench.pendingBulkUndo)
 
             coordinator.loadMutes(force = true)
             assertEquals(1, state.value.inboxWorkbench.mutes.size)
@@ -555,5 +557,148 @@ class SpaceProWave36DeepInboxTest {
         assertTrue(en.contains("Personal to-do created on the Persona server."))
         assertTrue(zh.contains("已在 Persona 服务器创建个人待办。"))
         assertTrue(ja.contains("Persona サーバー上に個人 ToDo を作成しました。"))
+    }
+
+    @Test
+    fun pendingBulkUndoSurvivesDraftCompletionsAndTotalOrPartialUndoFailures() {
+        val lock = Any()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val item1 = InboxItemSummary(id = "i-1", hubId = "i-1", title = "Default", preview = "", source = "github")
+        val item2Id = SpatialParityCodecs.inboxAppId("i-2", "ops-mgr")
+        val item2 = InboxItemSummary(id = item2Id, hubId = "i-2", title = "Ops", preview = "", source = "lark", manager = "ops-mgr")
+        val state = MutableStateFlow(SpatialUiState(hubParity = HubParitySnapshot(inboxItems = listOf(item1, item2))))
+
+        var undoMode = "fail-all"
+        var failDraft = false
+        val transport = FakeInboxTransport(
+            onBulk = { items, action ->
+                val mgr = currentCoroutineContext()[RequestManager]?.id.orEmpty()
+                if (action == InboxBulkAction.Reopen) {
+                    when (undoMode) {
+                        "fail-all" -> throw IllegalStateException("offline")
+                        "fail-ops" -> if (mgr == "ops-mgr") throw IllegalStateException("ops down")
+                    }
+                }
+                buildJsonObject {
+                    put("changed", buildJsonArray { items.forEach { add(buildJsonObject { put("id", it.id) }) } })
+                }
+            },
+        )
+        val actions = FakeInboxActions(
+            onDraft = { id, _ ->
+                if (failDraft) throw IllegalStateException("draft timeout")
+                "Generated for $id"
+            },
+        )
+        val coordinator = SpatialInboxCoordinator(
+            hubStorageLock = lock,
+            state = state,
+            defaultScope = scope,
+            currentGenLocked = { 1L },
+            activeScopeLocked = { scope },
+            activeLiveConnectionLocked = { null },
+            activeDemoHubLocked = { null },
+            activeInboxTransportLocked = { null },
+            activeInboxActionsLocked = { null },
+            transportProvider = { transport },
+            actionsProvider = { actions },
+        )
+        try {
+            coordinator.bulkActOnItems(listOf("i-1", item2Id), InboxBulkAction.Dismiss, expectedHubGen = 1L)
+            awaitCondition { !state.value.inboxWorkbench.bulkRunning && state.value.inboxWorkbench.pendingBulkUndo != null }
+            assertEquals(2, state.value.inboxWorkbench.pendingBulkUndo!!.targets.size)
+
+            // 1. Draft success AND draft failure MUST NOT destroy pendingBulkUndo!
+            coordinator.draftReply("i-1", "", expectedHubGen = 1L)
+            awaitCondition { state.value.inboxWorkbench.draftsByItemId["i-1"]?.draftEpoch == 1L }
+            assertEquals(2, state.value.inboxWorkbench.pendingBulkUndo?.targets?.size)
+            coordinator.clearGeneratedDraft("i-1", expectedHubGen = 1L)
+            assertNull(state.value.inboxWorkbench.draftsByItemId["i-1"]?.generatedDraft)
+            assertEquals(1L, state.value.inboxWorkbench.draftsByItemId["i-1"]?.draftEpoch)
+
+            failDraft = true
+            coordinator.draftReply("i-1", "", expectedHubGen = 1L)
+            awaitCondition { state.value.inboxWorkbench.draftsByItemId["i-1"]?.drafting == false && state.value.inboxWorkbench.draftsByItemId["i-1"]?.error != null }
+            assertEquals(2, state.value.inboxWorkbench.pendingBulkUndo?.targets?.size)
+
+            // 2. Total undo failure preserves pendingBulkUndo verbatim so user can retry!
+            coordinator.undoLastBulk(expectedHubGen = 1L)
+            awaitCondition { !state.value.inboxWorkbench.bulkRunning && state.value.inboxWorkbench.feedback?.isError == true }
+            assertEquals(2, state.value.inboxWorkbench.pendingBulkUndo?.targets?.size)
+
+            // 3. Partial undo failure reopens default manager AND narrows pendingBulkUndo to only ops-mgr!
+            undoMode = "fail-ops"
+            coordinator.undoLastBulk(expectedHubGen = 1L)
+            awaitCondition { !state.value.inboxWorkbench.bulkRunning && !state.value.hubParity.inboxItems.first { it.id == "i-1" }.done }
+            assertTrue(state.value.hubParity.inboxItems.first { it.id == item2Id }.done)
+            val remaining = state.value.inboxWorkbench.pendingBulkUndo
+            assertNotNull(remaining)
+            assertEquals(listOf("i-2"), remaining!!.targets.map { it.id })
+            assertEquals(listOf("ops-mgr"), remaining.targets.map { it.manager })
+
+            // 4. Final retry completes ops-mgr and clears pendingBulkUndo!
+            undoMode = "ok"
+            coordinator.undoLastBulk(expectedHubGen = 1L)
+            awaitCondition { !state.value.inboxWorkbench.bulkRunning && !state.value.hubParity.inboxItems.first { it.id == item2Id }.done }
+            assertNull(state.value.inboxWorkbench.pendingBulkUndo)
+        } finally {
+            synchronized(lock) { coordinator.clearLocked() }
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun demoParityRefreshPreservesWave36EnrichedFoldersSuggestionsAndMuteOptions() {
+        val lock = Any()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val demoJson = listOf(
+            File("../core/demo/src/main/assets/demo/Demo.en.json"),
+            File("android/core/demo/src/main/assets/demo/Demo.en.json"),
+        ).first { it.isFile }.readText()
+        val demoHub = DemoHub(demoJson, scope)
+        val rawDemo = SpatialParityCodecs.parseInboxItems(kotlinx.coroutines.runBlocking { demoHub.inbox() })
+        assertTrue(rawDemo.isNotEmpty())
+        val firstId = rawDemo.first().id
+        val enriched = rawDemo.mapIndexed { idx, item ->
+            if (idx == 0) {
+                item.copy(
+                    folder = "engineering/reviews",
+                    folderBy = "model",
+                    suggestion = InboxSuggestion(version = 1L, kind = "reply", text = "Ship it"),
+                    muteOptions = listOf(SpatialInboxMuteOption(tag = "repo", value = "org/app", name = "org/app")),
+                )
+            } else {
+                item
+            }
+        }
+        val state = MutableStateFlow(SpatialUiState(hubParity = HubParitySnapshot(inboxItems = enriched)))
+        val parity = SpatialParityCoordinator(
+            hubStorageLock = lock,
+            state = state,
+            defaultScope = scope,
+            currentGenLocked = { 1L },
+            activeScopeLocked = { scope },
+            activeLiveConnectionLocked = { null },
+            activeDemoHubLocked = { demoHub },
+            activeChatTransportLocked = { null },
+            activeInboxTransportLocked = { null },
+            activeTasksApiLocked = { null },
+            activeExtensionManagementLocked = { null },
+            activeTokenLocked = { null },
+            activeHubUrlLocked = { null },
+            isCurrentHubGen = { it == 1L },
+            isCurrentLiveConnection = { _, _ -> true },
+            onSelectAssistantSession = { _, _, _ -> },
+        )
+        try {
+            parity.refreshHubParity()
+            awaitCondition { !state.value.hubParity.loading && state.value.hubParity.inboxItems.isNotEmpty() }
+            val refreshedFirst = state.value.hubParity.inboxItems.first { it.id == firstId }
+            assertEquals("engineering/reviews", refreshedFirst.folder)
+            assertEquals(1L, refreshedFirst.suggestion?.version)
+            assertEquals(1, refreshedFirst.muteOptions.size)
+        } finally {
+            scope.cancel()
+        }
     }
 }

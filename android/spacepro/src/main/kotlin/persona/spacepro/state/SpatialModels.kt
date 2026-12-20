@@ -887,7 +887,6 @@ data class SpatialInboxFeedback(
     val count: Int = 0,
     val skippedCount: Int = 0,
     val isError: Boolean = false,
-    val undoToken: SpatialInboxUndoToken? = null,
 )
 
 /** Per-item AI draft generation state (`POST /api/v1/inbox/{id}/draft`). */
@@ -912,6 +911,8 @@ data class SpatialInboxWorkbenchState(
     val mutesError: String? = null,
     val mutesSupported: Boolean = true,
     val bulkRunning: Boolean = false,
+    /** Durable bulk-undo payload surviving failed/partial Undo retries and unrelated draft completions. */
+    val pendingBulkUndo: SpatialInboxUndoToken? = null,
     val actingItemIds: Set<String> = emptySet(),
     val draftsByItemId: Map<String, SpatialInboxItemDraftState> = emptyMap(),
     val personalTodoSections: List<String> = emptyList(),

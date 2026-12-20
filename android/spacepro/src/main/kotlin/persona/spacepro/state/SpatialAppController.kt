@@ -1146,6 +1146,8 @@ class SpatialAppController(
         inboxCoordinator.moveItemFolder(itemId, move, expectedHubGen)
     fun draftInboxReply(itemId: String, instruction: String = "", expectedHubGen: Long? = null) =
         inboxCoordinator.draftReply(itemId, instruction, expectedHubGen)
+    fun clearInboxGeneratedDraft(itemId: String, expectedHubGen: Long? = null) =
+        inboxCoordinator.clearGeneratedDraft(itemId, expectedHubGen)
     fun actOnInboxSuggestion(
         itemId: String,
         version: Long,

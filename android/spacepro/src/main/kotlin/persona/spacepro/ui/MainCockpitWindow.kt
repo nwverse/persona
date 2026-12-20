@@ -355,6 +355,7 @@ private fun CockpitContent(
             onSelectFolderFilter = { f -> controller.setInboxFolderFilter(f, expectedHubGen = hubGen) },
             onMoveFolder = { id, move -> controller.moveInboxItemFolder(id, move, expectedHubGen = hubGen) },
             onDraftReply = { id, instr -> controller.draftInboxReply(id, instr, expectedHubGen = hubGen) },
+            onClearGeneratedDraft = { id -> controller.clearInboxGeneratedDraft(id, expectedHubGen = hubGen) },
             onActOnSuggestion = { id, ver, act, txt ->
                 controller.actOnInboxSuggestion(id, ver, act, txt, expectedHubGen = hubGen)
             },
