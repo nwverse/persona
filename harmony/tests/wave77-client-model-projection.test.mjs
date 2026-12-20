@@ -4121,3 +4121,63 @@ test('P2-R27-01: late rejection of delegated unfiltered knowledge read triggers 
     stopClientTimers(m4);
   }
 });
+
+test('P2-R28-01: delegated recovery works from initial knowledgeCacheSeq === 0 after filtered-only read', async () => {
+  const makeK = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'knowledge');
+    r.manager = 'mgr-a';
+    return r;
+  };
+  const m = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    let saveCalls = 0;
+    let filteredCalls = 0;
+    let unfilteredCalls = 0;
+    let resolveFilteredA;
+    let rejectClearB;
+    const archiveCalls = [];
+    m.repo = () => ({
+      save: async () => { saveCalls++; },
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveFilteredA = r; });
+          return Promise.resolve([]);
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return new Promise((_r, rej) => { rejectClearB = rej; });
+        return Promise.resolve([newK]);
+      }
+    });
+
+    // NO initial listResources('knowledge'): knowledgeCacheSeq stays 0
+    await m.searchKnowledge('Old');
+    m.selected = oldK;
+    const origIndex = m.indexKnowledgeArchive.bind(m);
+    m.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+
+    const saveTask = m.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const clearTask = m.searchKnowledge(''); // kSeq = 1
+    resolveFilteredA([]);
+    assert.equal(await saveTask, true, 'P2-R28-01: save returns true while GET B pending');
+    assert.equal(unfilteredCalls, 1, 'P2-R28-01: no duplicate GET while delegated GET B is pending');
+
+    rejectClearB(new Error('clear_get_down'));
+    await clearTask;
+    assert.equal(unfilteredCalls, 2, 'P2-R28-01: exactly one recovery GET C issued from afterSeq === 0');
+    assert.equal(saveCalls, 1, 'P2-R28-01: zero duplicate mutation dispatches');
+    assert.equal(m.knowledge[0]?.title, 'New', 'P2-R28-01: knowledge cache converged to New');
+    assert.equal(m.selected.title, 'New', 'P2-R28-01: selected converged to New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New'], 'P2-R28-01: archive converged to [New]');
+    assert.deepEqual(m.resourceRows, [], 'P2-R28-01: committed filtered resourceRows is []');
+  } finally {
+    stopClientTimers(m);
+  }
+});

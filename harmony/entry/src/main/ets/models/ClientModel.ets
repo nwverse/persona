@@ -1475,7 +1475,7 @@ export class ClientModel {
   private knowledgeCacheInFlight: number = 0;
   private knowledgeCacheCommittedSeq: number = 0;
   private knowledgeCachePendingSeq: number = 0;
-  private knowledgeCacheRecoveryAfterSeq: number = 0;
+  private knowledgeCacheRecoveryAfterSeq: number = -1;
   private knowledgeCacheRecoveryGen: number = 0;
   private knowledgeCacheRecoveryScope: string = '';
   private knowledgeCacheRecoveryTarget: string = '';
@@ -8434,7 +8434,7 @@ export class ClientModel {
     }
   }
   private clearKnowledgeCacheRecovery(): void {
-    this.knowledgeCacheRecoveryAfterSeq = 0;
+    this.knowledgeCacheRecoveryAfterSeq = -1;
     this.knowledgeCacheRecoveryGen = 0;
     this.knowledgeCacheRecoveryScope = '';
     this.knowledgeCacheRecoveryTarget = '';
@@ -8442,7 +8442,7 @@ export class ClientModel {
   }
   private async recoverDelegatedKnowledgeCacheIfNeeded(failedSeq: number): Promise<void> {
     const afterSeq = this.knowledgeCacheRecoveryAfterSeq;
-    if (afterSeq <= 0 || failedSeq <= afterSeq) return;
+    if (afterSeq < 0 || failedSeq <= afterSeq) return;
     const gen = this.knowledgeCacheRecoveryGen;
     const scope = this.knowledgeCacheRecoveryScope;
     const target = this.knowledgeCacheRecoveryTarget;
@@ -8470,7 +8470,7 @@ export class ClientModel {
   ): boolean {
     if (!this.owns(generation, scope) || this.knowledgeKind !== kind || this.knowledgeCacheSeq !== kSeq) return false;
     this.knowledgeCacheCommittedSeq = kSeq;
-    if (this.knowledgeCacheRecoveryAfterSeq > 0 && kSeq > this.knowledgeCacheRecoveryAfterSeq) {
+    if (this.knowledgeCacheRecoveryAfterSeq >= 0 && kSeq > this.knowledgeCacheRecoveryAfterSeq) {
       this.clearKnowledgeCacheRecovery();
     }
     this.knowledge = rows;
