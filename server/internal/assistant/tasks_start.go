@@ -812,8 +812,9 @@ func (s *Service) supervisePlanTask(ctx context.Context, id, supervisor string, 
 		} else if s.supervisionRoleOf(ctx, supervisor).IsLeader() || s.liveSideSupervisor(ctx, supervisor) {
 			v.SupervisorSource = "plan"
 		}
-		if t.MultiIssueReport && v.Investigation == nil {
-			v.Investigation = &investigationFindings{}
+		if t.MultiIssueReport {
+			v.Investigation = cmp.Or(v.Investigation, &investigationFindings{})
+			v.Investigation.Required = true
 		}
 		if t.Continues == "" {
 			v.Supervisor, v.DoneWhen, v.ExpectMinutes = supervisor, cleanDoneWhen(t.DoneWhen), t.ExpectMinutes
@@ -838,7 +839,10 @@ func notReusable(id, why string) error {
 }
 
 func (s *Service) taskTodoForConversation(ctx context.Context, conversation, id string) (Todo, error) {
-	t, ok := s.todoNow(id)
+	t, ok, err := s.todo(ctx, id)
+	if err != nil {
+		return Todo{}, err
+	}
 	if !ok {
 		return Todo{}, notReusable(id, "there is no such todo")
 	}
@@ -2731,6 +2735,7 @@ func (s *Service) continueTask(ctx context.Context, cur Todo) (json.RawMessage, 
 		release()
 		return nil, err
 	}
+	s.tasks.softFail.Load().Reset(s.canonical(cut.MachineID), cut.SessionID)
 	s.logf("task %s: told %s/%s to go on after: %s", cur.ID, cut.MachineID, cut.SessionID, clip(oneLine(cut.TurnError), 120))
 	go func() {
 		defer release()
