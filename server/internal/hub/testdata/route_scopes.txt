@@ -186,6 +186,8 @@ todos.write          DELETE /api/v1/todos/{id}/spaces/{mid}/{space...}
 -                    GET /api/v1/admin/artifacts
 -                    GET /api/v1/admin/devices
 -                    GET /api/v1/admin/devices/{credential_id}/owner
+-                    GET /api/v1/admin/dr/status
+-                    GET /api/v1/admin/dr/uncertain
 -                    GET /api/v1/admin/extensions
 -                    GET /api/v1/admin/extensions/-/metrics
 -                    GET /api/v1/admin/extensions/{id}
@@ -304,6 +306,7 @@ health.archive.read  GET /api/v1/assistant/health/archive/status
 -                    GET /api/v1/assistant/integrations/{kind}/{id}
 leaders.read         GET /api/v1/assistant/leaders
 -                    GET /api/v1/assistant/live-calls
+machines.read        GET /api/v1/assistant/machine-capabilities
 machines.read        GET /api/v1/assistant/machine-resources
 -                    GET /api/v1/assistant/memory
 -                    GET /api/v1/assistant/memory/dreams
@@ -437,6 +440,8 @@ machines.read        GET /api/v1/execution/topology
 -                    GET /api/v1/hub/changelog/settings
 -                    GET /api/v1/hub/errors/summary
 -                    GET /api/v1/hub/recovery
+-                    GET /api/v1/hub/traces
+-                    GET /api/v1/hub/traces/{id}
 -                    GET /api/v1/hub/update
 -                    GET /api/v1/hub/update/backup-scope
 -                    GET /api/v1/hub/update/backups
@@ -794,6 +799,8 @@ todos.write          PATCH /api/v1/todos/{id}
 -                    POST /api/v1/admin/cli/bus-token
 -                    POST /api/v1/admin/devices/pair
 -                    POST /api/v1/admin/doctor
+-                    POST /api/v1/admin/dr/uncertain/{seq}/resolve
+-                    POST /api/v1/admin/dr/unquarantine
 -                    POST /api/v1/admin/extensions/install
 -                    POST /api/v1/admin/extensions/preview
 -                    POST /api/v1/admin/extensions/{id}/egress/allow
@@ -904,6 +911,7 @@ leaders.write        POST /api/v1/assistant/directions/{id}/progress
 -                    POST /api/v1/assistant/memory/dreams/proposals/{id}/approve
 -                    POST /api/v1/assistant/memory/dreams/proposals/{id}/reject
 -                    POST /api/v1/assistant/memory/dreams/{id}/undo
+-                    POST /api/v1/assistant/notifications/seen
 -                    POST /api/v1/assistant/notifications/{id}/ack
 -                    POST /api/v1/assistant/onboard-presets/apply
 -                    POST /api/v1/assistant/onboard-presets/preview

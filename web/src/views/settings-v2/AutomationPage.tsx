@@ -27,6 +27,7 @@ import type { AutoFreshSegmentSettings, GitHubAuthStatus, TodosV2AttentionPrefs 
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { DeliveryGateAuthStatus } from "../../ui/DeliveryGateAuthStatus";
 import { Group, Row, settingsFieldClass, SettingsHint, settingsInputClass, Switch } from "../settings/SettingsParts";
+import { MainBackgroundDetachPreview } from "../settings/MainBackgroundDetachPreview";
 import { TaskAttentionSettingsCard } from "../settings/TaskAttentionSettingsCard";
 import { TaskTrust } from "../settings/TaskTrust";
 import { TriageSettings } from "../settings/TriageSettings";
@@ -50,8 +51,8 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   manager?: string;
   main_tasks_quiet?: boolean;
   main_background_folded?: boolean;
+  main_background_to_notifications?: boolean;
   interject_background?: boolean;
-  fold_routine_relay_replies?: boolean;
   recent_task_chats?: boolean;
   next_suggestions?: boolean;
   dashboards?: boolean;
@@ -188,7 +189,6 @@ function AutomationPageInner({
   const [busyField, setBusyField] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
   const [inboxTwinEnabled, setInboxTwinEnabled] = useState<boolean>();
-  const relayHintId = useId();
   const inboxSignalsHintId = useId();
   const triageHintId = useId();
 
@@ -410,7 +410,6 @@ function AutomationPageInner({
   );
 
   const readOnly = !info || info.manager !== manager;
-  const relayNeedsBackground = info?.main_background_folded === false;
   const inboxSignalsNeedTwin = inboxTwinEnabled === false;
 
   return (
@@ -496,32 +495,35 @@ function AutomationPageInner({
               label={t("settings-assistantsettings.background_folded")}
             />
           </Row>
-          {typeof info.fold_routine_relay_replies === "boolean" && (
-            <Row
-              anchor="relay-replies"
-              label={t("settings-assistantsettings.relay_replies")}
-              hint={t(relayNeedsBackground ? "settings-assistantsettings.relay_replies_inactive_hint" : "settings-assistantsettings.relay_replies_footer")}
-              hintId={relayHintId}
-              indented
-              muted={relayNeedsBackground}
-              wrapHint
-              wrapLabel
-            >
-              <Switch
-                on={info.fold_routine_relay_replies}
-                disabled={busyField === "fold_routine_relay_replies"}
-                className={relayNeedsBackground ? "opacity-60" : undefined}
-                describedBy={relayHintId}
-                onChange={(on) => void patchConfirmed(
-                  "fold_routine_relay_replies",
-                  { fold_routine_relay_replies: on },
-                  (r) => r.fold_routine_relay_replies === on,
-                  "settings-assistantsettings.relay_unconfirmed",
-                  { refresh: true },
-                )}
-                label={t("settings-assistantsettings.relay_replies")}
-              />
-            </Row>
+          {typeof info.main_background_to_notifications === "boolean" && (
+            <div>
+              <Row
+                anchor="main-background-to-notifications"
+                label={t("settings-assistantsettings.main_background_to_notifications")}
+                hint={t("settings-assistantsettings.main_background_to_notifications_footer")}
+                wrapHint
+                wrapLabel
+              >
+                <Switch
+                  on={info.main_background_to_notifications}
+                  disabled={readOnlySession || readOnly || busyField === "main_background_to_notifications"}
+                  onChange={(on) => {
+                    if (readOnlySession || readOnly) return;
+                    void patchConfirmed(
+                      "main_background_to_notifications",
+                      { main_background_to_notifications: on },
+                      (r) => r.main_background_to_notifications === on,
+                      "settings-assistantsettings.main_background_to_notifications_unconfirmed",
+                      { refresh: true },
+                    );
+                  }}
+                  label={t("settings-assistantsettings.main_background_to_notifications")}
+                />
+              </Row>
+              <div className="px-4 pb-3 pt-0.5">
+                <MainBackgroundDetachPreview enabled={info.main_background_to_notifications} />
+              </div>
+            </div>
           )}
           {/* Unified follow-up delivery mode across Assistant and Agents (#32511): false = Queue (default), true = Steer. */}
           {typeof info.interject_background === "boolean" && (

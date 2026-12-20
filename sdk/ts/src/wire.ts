@@ -1633,6 +1633,12 @@ export interface MCPToolItem {
    * one under extension dev. Without it only the assistant's conversations get it.
    */
   agents?: boolean;
+  /**
+   * What the tool returns is third-party content (messages, transcripts, feeds, web pages). Read and mixed tools
+   * only. After a call returns, the hub marks the calling turn as an external-data turn: until the owner speaks again
+   * or the turn ends, no write in it is approved without the owner, even under autonomous policy.
+   */
+  external_data?: boolean;
 }
 
 /**
@@ -8933,19 +8939,34 @@ export interface KBHandle {
 }
 
 /**
- * kb.list: one kind's entities, ranked; pages are not a snapshot (deduplicate, read again when needed).
+ * kb.list: one kind's entities, ranked; pages are not a snapshot (deduplicate, read again when needed). With
+ * bodyless_only, kind may be empty for docs and meetings or name docs, meetings or events; untitled link-only stubs
+ * are included, sensitive entries hidden from the caller are omitted before paging, and limit defaults to 500 and may
+ * be at most 2000. bodyless_only cannot be combined with body_state, tag or since; exclude_source is valid only with
+ * bodyless_only.
  */
 export interface KBListParams {
-  kind: KBKind;
+  kind?: KBKind;
   /** Match any listed body state before pagination. An empty list allows all states. */
   body_state?: string[];
   include_untitled?: boolean;
   tag?: string;
-  /** 0 is 30. */
+  /** 0 is 30, or 500 with bodyless_only. Ordinary lists reject more than 200; bodyless_only allows up to 2000. */
   limit?: number;
   offset?: number;
   /** An RFC 3339 time: only entities updated at or after it (a chat: its last message). */
   since?: string;
+  /** Return only URL-bearing items with no stored body content or body hash. */
+  bodyless_only?: boolean;
+  /**
+   * Both list modes include entries whose updated (event or update time) or seen (first discovery in the KB) is at or
+   * after this RFC 3339 time. Repeated links and edits that leave both times unchanged cannot move an entry past a
+   * newer cutoff. Periodically page through the full list with time filters omitted to reconcile current state. Empty
+   * disables this filter.
+   */
+  observed_since?: string;
+  /** With bodyless_only, an optional connector/source id to skip. */
+  exclude_source?: string;
 }
 
 export interface KBListResult {
@@ -8955,6 +8976,8 @@ export interface KBListResult {
   total: number;
   /** Where the next page starts; none at the end. */
   next_offset?: number;
+  /** True when this answer is a bodyless_only request; absent from older hubs and ordinary lists. */
+  bodyless_only?: boolean;
 }
 
 export interface KBEntry {
@@ -8968,6 +8991,8 @@ export interface KBEntry {
   relevance: number;
   tags?: string[];
   updated: string;
+  /** When the KB first stored this item. Later sightings preserve this time. Omitted when unknown. */
+  seen?: string;
   body_state?: string;
   body_bytes?: number;
   body_fetched_at?: string;
@@ -9035,17 +9060,29 @@ export interface KBRecentResult {
 }
 
 /**
- * kb.get: one entity, with its most recent messages (recent_chars, none is 12000; 0 leaves them out). Live agents are
- * not in it.
+ * kb.get: ordered document batches by ids with optional bodies, or one entity, with its most recent messages
+ * (recent_chars, none is 12000; 0 leaves them out). Live agents are not in it.
  */
-export interface KBGetParams {
+export type KBGetParams = {
   kind: KBKind;
-  id: string;
+  include_body?: boolean;
   recent_chars?: number;
-}
+} & (
+  | { id: string; ids?: never }
+  | { id?: never; ids: KBDocID[] }
+);
 
 export interface KBGetResult {
   detail: KBDetail;
+  documents?: KBGetDocument[];
+}
+
+export interface KBGetDocument {
+  id: KBDocID;
+  status: string;
+  title?: string;
+  revision?: number;
+  body?: string;
 }
 
 export interface KBDetail {
@@ -10015,6 +10052,7 @@ export interface KBRegenerateRecapResult {
  * recording_days, its minutes until minutes_days.
  */
 export interface KBPutRecordingParams {
+  idempotency_key?: string;
   /** A UUID the extension picks; one derived from its own source id makes a retry land on the same recording. */
   id: KBRecordingID;
   title?: string;
@@ -10044,7 +10082,7 @@ export interface KBRecordingMinutes {
   where?: string;
   attendees?: string[];
   points?: KBMinutesPoint[];
-  decisions?: KBMinutesItem[];
+  decisions?: KBMinutesPoint[];
   actions?: KBMinutesAction[];
   open?: KBMinutesItem[];
   /** An i18n code: what the minutes are written in. */
@@ -10054,7 +10092,7 @@ export interface KBRecordingMinutes {
 }
 
 /**
- * A decision or an open question of the minutes.
+ * An open question of the minutes.
  */
 export interface KBMinutesItem {
   text: string;
@@ -10066,7 +10104,7 @@ export interface KBMinutesItem {
 }
 
 /**
- * A point discussed; who only when the source names the person.
+ * A point or decision. Include who only when the source names the person.
  */
 export interface KBMinutesPoint {
   text: string;
