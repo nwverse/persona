@@ -147,7 +147,9 @@ func New(opts ...Option) *Limiter {
 }
 
 // Configure updates runtime dependencies (pricer, location, notifier, logger)
-// on an existing Limiter (such as Default()) safely under lock.
+// on an existing Limiter (such as Default()) safely under lock. It re-evaluates
+// the breach and safety state but never calls the location: the assistant wires
+// it as a settings read, and wiring must not read them (the next call rolls over).
 func (l *Limiter) Configure(opts ...Option) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -157,7 +159,6 @@ func (l *Limiter) Configure(opts ...Option) {
 		}
 	}
 	now := l.now()
-	l.rolloverLocked(now)
 	l.refreshBreachStateLocked()
 	l.evalSafetyDailyLocked(now)
 	l.publishBreakerLocked()

@@ -157,17 +157,17 @@ func (l *Limiter) HydrateWindows(ctx context.Context) error {
 
 // hydrateLocked loads any unhydrated daily/monthly window for the current storeGen
 // and additively merges pre-hydrate in-memory increments onto the PG baseline.
-// Caller must hold l.persistMu.
+// Caller must hold l.persistMu. Without a store there is no window to pick, so the location is not read.
 func (l *Limiter) hydrateLocked(ctx context.Context) error {
 	l.mu.Lock()
-	now := l.now()
-	l.rolloverLocked(now)
 	st, storeGen := l.windowStore, l.storeGen
 	if st == nil {
 		l.publishBreakerLocked()
 		l.mu.Unlock()
 		return nil
 	}
+	now := l.now()
+	l.rolloverLocked(now)
 	ws := [2]*windowState{&l.daily, &l.monthly}
 	var need [2]bool
 	var starts [2]time.Time

@@ -587,3 +587,21 @@ func TestSpendCapSafetyEnvParsingConfigureReevalAndWarnOnlyNoticePersist(t *test
 		}
 	}
 }
+
+// The assistant wires the location as a settings read, and its Service must not read them while it is built (#36020).
+func TestSpendCapWiringWithoutStoreNeverReadsLocation(t *testing.T) {
+	t.Parallel()
+	var reads atomic.Int32
+	lim := spendcap.New()
+	lim.Configure(spendcap.WithLocation(func() *time.Location { reads.Add(1); return time.UTC }), spendcap.WithWindowStore(nil))
+	if err := lim.HydrateWindows(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("wiring read the location %d times, want 0", n)
+	}
+	_ = lim.Snapshot()
+	if reads.Load() == 0 {
+		t.Fatal("a snapshot must still roll the windows over in the configured location")
+	}
+}
