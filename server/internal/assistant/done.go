@@ -510,15 +510,16 @@ func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immedi
 		return
 	}
 	c, err := s.judgeTaskDone(ctx, t)
-	if immediateRetry && err != nil && !ai.IsPaused(err) && !ai.IsNotConfigured(err) && ctx.Err() == nil {
+	if immediateRetry && err != nil && !ai.IsPaused(err) && !ai.IsNotConfigured(err) && ctx.Err() == nil && !s.tasks.turns.judging.Stopped() {
 		// One failed call (a model service hiccup, a reply that was no verdict) is asked once more before the task is
 		// left unjudged (#3111); no model at all is not asked again.
 		s.logf("task %s: done judge: %v (asked again)", t.ID, err)
-		select {
-		case <-time.After(taskDoneRetryAfter):
+		if s.tasks.turns.judging.After(ctx, taskDoneRetryAfter) { // a stop ends the wait: not asked (drainInflight)
 			c, err = s.judgeTaskDone(ctx, t)
-		case <-ctx.Done():
 		}
+	}
+	if s.tasks.turns.judging.Stopped() { // stopped while judged: no failure is counted or deferred, the next service judges
+		return
 	}
 	c.run = run
 	stateCtx := ctx

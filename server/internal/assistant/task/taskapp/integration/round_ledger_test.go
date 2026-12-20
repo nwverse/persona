@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -758,6 +760,79 @@ func TestCloseWaitsForTheOwnersResultRelease(t *testing.T) {
 	})
 	if state := readStaleTodo(t, s, todoID).Supervision.State; err != nil || state != "rework" {
 		t.Fatalf("a review after the close: state=%q err=%v res=%s", state, err, res)
+	}
+}
+
+// TestCloseEndsTheRetryOfAFailedJudgment: a judgment whose model call fails (a reply with no verdict) as the service
+// closes is not asked again, and nothing of it is written. Close does not wait out the three seconds before the
+// second ask, longer than its two-second drain, and the turn ledger counts no failed judgment for the next service.
+func TestCloseEndsTheRetryOfAFailedJudgment(t *testing.T) {
+	restore := assistant.SetSuperviseTimings(10*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond)
+	t.Cleanup(restore)
+	parentID, peerID := "01a27901-retryclose-parent", "01a27901-retryclose-peer"
+	s, hub, database, todoID := ledgerTask(t, `{"verdict":"done","reason":"unused"}`, nil, parentID, peerID)
+	asked, answer, calls := heldJudge(t, hub)
+	roundEnds(t, s, hub, todoID, parentID, peerID, "retryclose", false)
+	if !pollUntil(5*time.Second, func() bool { return isClosed(asked) }) {
+		t.Fatal("no judgment asked the model")
+	}
+	closing, closed := time.Now(), make(chan struct{})
+	go func() {
+		defer close(closed)
+		s.Close()
+	}()
+	answer() // before or after Close stops the judgments: either way the failed call is not asked again
+	<-closed
+	if took := time.Since(closing); took >= 2*time.Second {
+		pollUntil(3*time.Second, func() bool { return calls.Load() > 1 }) // the judgment Close gave up on goes on
+		t.Errorf("Close waited %s, its whole drain, for a failed judgment's second ask", took)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("the closed service asked the model %d times, want only the call made before the close", n)
+	}
+	var doc struct {
+		Turns map[string]struct {
+			JudgeFailures int    `json:"judge_failures"`
+			JudgeError    string `json:"judge_error"`
+		} `json:"turns"`
+	}
+	if ok, err := database.Setting(t.Context(), "assistant.task_turns", &doc); err != nil {
+		t.Fatal(err)
+	} else if e := doc.Turns[todoID]; ok && (e.JudgeFailures != 0 || e.JudgeError != "") {
+		t.Errorf("the closed service counted a failed judgment in the turn ledger: %d (%q)", e.JudgeFailures, e.JudgeError)
+	}
+}
+
+// heldJudge has hub's model answer the done judge with no verdict, its first call (asked: it came) only once answer
+// is called; calls counts the judge's calls.
+func heldJudge(t *testing.T, hub *rrHub) (asked <-chan struct{}, answer func(), calls *atomic.Int32) {
+	t.Helper()
+	came, held := make(chan struct{}), make(chan struct{})
+	answer = sync.OnceFunc(func() { close(held) })
+	calls = new(atomic.Int32)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if body, _ := io.ReadAll(r.Body); strings.Contains(string(body), "verdict") && calls.Add(1) == 1 {
+			close(came)
+			<-held
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"content": []any{map[string]any{"type": "text", "text": "no verdict here"}}, "stop_reason": "end_turn",
+		})
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(answer) // runs first: the call held ends before the server closes
+	hub.resumeFakeHub.mu.Lock()
+	hub.hello.Models.AI.BaseURL = srv.URL
+	hub.resumeFakeHub.mu.Unlock()
+	return came, answer, calls
+}
+
+func isClosed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
 	}
 }
 
