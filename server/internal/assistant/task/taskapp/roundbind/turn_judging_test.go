@@ -2,6 +2,9 @@ package roundbind
 
 import (
 	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -82,4 +85,169 @@ func TestJudgingAfterEndsWithTheStop(t *testing.T) {
 	if j.After(t.Context(), time.Hour) {
 		t.Fatal("After waited on a stopped Judging")
 	}
+}
+
+// TestJudgingStopWakesEveryWait: Stop wakes every wait in After at once (and a second Stop is safe), Wait returns once
+// a turn end waiting in After ends, and a short wait racing Stop is race free.
+func TestJudgingStopWakesEveryWait(t *testing.T) {
+	t.Run("many_concurrent_waiters_wake_at_once_on_stop", func(t *testing.T) {
+		var j Judging
+		const n = 32
+		started := make(chan struct{}, n)
+		var trueCount atomic.Int32
+		var wg sync.WaitGroup
+		for range n {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				started <- struct{}{}
+				if j.After(t.Context(), time.Hour) {
+					trueCount.Add(1)
+				}
+			}()
+		}
+		for range n {
+			<-started
+		}
+		j.Stop()
+		j.Stop() // idempotent
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		tm := time.NewTimer(2 * time.Second)
+		defer tm.Stop()
+		select {
+		case <-done:
+		case <-tm.C:
+			t.Fatal("Judging.After waiters did not wake promptly after Stop")
+		}
+		if got := trueCount.Load(); got != 0 {
+			t.Fatalf("Judging.After returned true for %d waiter(s) after Stop", got)
+		}
+	})
+
+	t.Run("stop_then_wait_unblocks_once_inflight_after_exits", func(t *testing.T) {
+		var j Judging
+		if !j.Enter("t1") {
+			t.Fatal("Enter before Stop failed")
+		}
+		entered := make(chan struct{})
+		go func() {
+			defer j.Add("t1", -1)
+			close(entered)
+			if j.After(t.Context(), time.Hour) {
+				t.Error("After returned true after Stop")
+			}
+		}()
+		<-entered
+		j.Stop()
+		waited := make(chan struct{})
+		go func() {
+			j.Wait()
+			close(waited)
+		}()
+		tm := time.NewTimer(2 * time.Second)
+		defer tm.Stop()
+		select {
+		case <-waited:
+		case <-tm.C:
+			t.Fatal("Judging.Wait deadlocked on waiter in Judging.After")
+		}
+	})
+
+	t.Run("short_expiry_racing_stop_is_race_free", func(t *testing.T) {
+		for range 100 {
+			var j Judging
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_ = j.After(context.Background(), time.Microsecond)
+			}()
+			go func() {
+				defer wg.Done()
+				j.Stop()
+			}()
+			wg.Wait()
+			if !j.Stopped() {
+				t.Fatal("expected Stopped() == true")
+			}
+		}
+	})
+}
+
+// TestJudgingContextsEndWithTheStop: the contexts Ctx, Detach, Track and Go give out end when Stop is called, before it
+// returns, with ErrStopped as their cause; once stopped, Ctx and Detach give ended ones, and Track and Go refuse.
+func TestJudgingContextsEndWithTheStop(t *testing.T) {
+	var j Judging
+	parent, cancelParent := context.WithCancel(t.Context())
+	defer cancelParent()
+	ctx, release := j.Ctx(parent)
+	detached, releaseDetached := j.Detach(parent, time.Hour)
+	begun, leave, ok := j.Track(parent, "a")
+	if !ok || !j.Has("a") {
+		t.Fatal("Track before Stop counted nothing")
+	}
+	ran := make(chan context.Context, 1)
+	block := make(chan struct{})
+	if !j.Go(context.WithoutCancel(parent), "b", func(ctx context.Context) { <-block; ran <- ctx }) {
+		t.Fatal("Go before Stop ran nothing")
+	}
+	cancelParent()
+	if ctx.Err() == nil || begun.Err() == nil {
+		t.Fatal("Ctx and Track do not end with their parent")
+	}
+	if detached.Err() != nil {
+		t.Fatal("Detach ends with its parent")
+	}
+	j.Stop()
+	if !errors.Is(context.Cause(detached), ErrStopped) {
+		t.Fatalf("Detach's context after Stop: cause %v, want ErrStopped", context.Cause(detached))
+	}
+	close(block)
+	if got := <-ran; !errors.Is(context.Cause(got), ErrStopped) {
+		t.Fatalf("Go's context after Stop: cause %v, want ErrStopped", context.Cause(got))
+	}
+	release()
+	releaseDetached()
+	leave()
+	if j.Has("a") {
+		t.Fatal("leave did not end Track's count")
+	}
+	j.Wait() // Go's count ends with its run
+	late, lateRelease := j.Ctx(t.Context())
+	defer lateRelease()
+	lateDetached, lateDetachedRelease := j.Detach(t.Context(), time.Hour)
+	defer lateDetachedRelease()
+	if !errors.Is(context.Cause(late), ErrStopped) || !errors.Is(context.Cause(lateDetached), ErrStopped) {
+		t.Fatal("Ctx and Detach after Stop give a context not ended")
+	}
+	if _, _, ok := j.Track(t.Context(), "c"); ok || j.Has("c") {
+		t.Fatal("Track after Stop counted a turn end")
+	}
+	if j.Go(t.Context(), "c", func(context.Context) { t.Error("Go after Stop ran") }) {
+		t.Fatal("Go after Stop said it runs")
+	}
+}
+
+// TestJudgingContextReleasedIsForgotten: a context released before Stop is no longer held (Stop ends what is left),
+// and its end is context.Canceled, not ErrStopped.
+func TestJudgingContextReleasedIsForgotten(t *testing.T) {
+	var j Judging
+	for range 3 {
+		ctx, release := j.Ctx(t.Context())
+		release()
+		if !errors.Is(context.Cause(ctx), context.Canceled) {
+			t.Fatalf("released context: cause %v, want context.Canceled", context.Cause(ctx))
+		}
+	}
+	j.mu.Lock()
+	held := len(j.ends)
+	j.mu.Unlock()
+	if held != 0 {
+		t.Fatalf("%d released context(s) still held", held)
+	}
+	j.Stop()
 }

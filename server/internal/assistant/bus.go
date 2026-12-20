@@ -292,10 +292,11 @@ func (b *BusHub) Run(ctx context.Context, svc *Service) error {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	go svc.sourceSyncLoop(runCtx)
-	// The manager stops when runCtx ends: its turn judgments stop for good first (as on Close), then svc's work ends and
-	// drains, so none outlasting the drain writes. Service.Run's own end stops none: tests run a service again.
+	// The manager stops when runCtx ends: its supervision of tasks stops for good first (stopTasks, as on Close), then
+	// svc's work ends and drains, so none outlasting the drain writes. Service.Run's own end stops none: tests run a
+	// service again.
 	svcCtx, endSvc := context.WithCancel(context.WithoutCancel(runCtx))
-	defer context.AfterFunc(runCtx, func() { svc.tasks.turns.stop(); endSvc() })()
+	defer context.AfterFunc(runCtx, func() { stopTasks(svc); endSvc() })()
 	runDone := make(chan struct{})
 	var ranService atomic.Bool
 	go func() {
@@ -309,8 +310,8 @@ func (b *BusHub) Run(ctx context.Context, svc *Service) error {
 	cancelRun()
 	<-runDone
 	if !ranService.Load() {
-		svc.tasks.turns.stop()
-		svc.drainInflight(svc.shutdownDrainBudget())
+		stopTasks(svc)
+		shutdown(svc, svc.shutdownDrainBudget())
 	}
 	return err
 }

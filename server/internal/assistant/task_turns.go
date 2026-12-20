@@ -330,9 +330,6 @@ type turnsState struct {
 	recover          roundbind.RecoverGate
 }
 
-// stop stops turn judgments and recoveries for good (Close, BusHub.Run): one ending after applies nothing, none starts.
-func (b *turnsState) stop() { b.judging.Stop(); b.recover.Stop() }
-
 // judgmentOut counts the done judgments of a task being made, and what runs once the last one has ended.
 type judgmentOut struct {
 	n     int
@@ -366,12 +363,12 @@ func (s *Service) judgingTurn(todo string) (end func()) {
 			}
 		}
 		b.jmu.Unlock()
-		if len(after) > 0 {
-			go func() {
+		if len(after) > 0 { // counted for the drain, and none run once stopped for good (stopTasks)
+			b.judging.Go(context.Background(), todo, func(context.Context) {
 				for _, f := range after {
 					f()
 				}
-			}()
+			})
 		}
 	}
 }
@@ -984,7 +981,7 @@ func (s *Service) turnsUntold(ctx context.Context, list []superviseSignal) {
 // that came after the turn's end): that start took the check off the todo and the review wait off the ledger, and no
 // turn followed it. What the supervisor decided since the judgment stands.
 func (s *Service) turnAgain(ctx context.Context, t Todo, e taskTurn, last proto.Session, text string, replyAt, since time.Time, worked bool) {
-	if e.State != turnDone {
+	if e.State != turnDone || s.tasks.turns.judging.Stopped() { // stopped for good: the next service takes it up
 		return
 	}
 	j := e.Judged
@@ -1423,7 +1420,8 @@ func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session)
 			b.mu.Unlock()
 			b.recover.Done()
 		}()
-		recoveryCtx := context.WithoutCancel(ctx)
+		recoveryCtx, release := b.judging.Ctx(context.WithoutCancel(ctx)) // ended by the stop (stopTasks): no write after it
+		defer release()
 		if known && e.judgmentRetryDue(now) && taskAgentsSettledCurrent(t, probe, gone) {
 			for _, row := range probe {
 				if e.Machine == row.MachineID && e.Session == row.SessionID {
@@ -1580,7 +1578,7 @@ func (s *Service) recordTurnRetryLocked(key turnRecoveryKey, look turnLook, conn
 // holds, and durable dedup across restarts. It never bypasses settleTurn to call autoFinishTask on open/interrupted turns.
 func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []proto.Session, gone map[[2]string]bool) {
 	cur, ok := s.todoNow(t.ID)
-	if !ok || cur.DoneAt != nil || cur.Cancelled() || cur.Supervision == nil {
+	if !ok || cur.DoneAt != nil || cur.Cancelled() || cur.Supervision == nil || s.tasks.turns.judging.Stopped() {
 		return
 	}
 	if cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == autoRunning || s.taskStartOnWay(cur.ID) {
@@ -1640,7 +1638,9 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	b.mu.Unlock()
 
 	items, read := s.lastTurnItems(ctx, target.MachineID, target.SessionID)
-	if !read {
+	if b.judging.Stopped() {
+		return // stopped for good while the transcript was read: the next service recovers the round (stopTasks)
+	} else if !read {
 		b.mu.Lock()
 		s.recordTurnRetryLocked(key, look, conn)
 		b.mu.Unlock()
@@ -1722,8 +1722,8 @@ func (s *Service) restoreUnlinkedJudgment(ctx context.Context, t Todo, e taskTur
 	current, ok := s.todoNow(t.ID)
 	if !ok || current.Supervision == nil || current.Check == nil || current.Check.Verdict != verdictUnsure ||
 		!current.Check.WorkSince.Equal(e.Work) || current.Check.At.After(e.Judged.At) ||
-		autoDoneSkip(current, e.Work, true) != "" || !s.taskWorkCurrent(t.ID, e.Work) {
-		return
+		autoDoneSkip(current, e.Work, true) != "" || !s.taskWorkCurrent(t.ID, e.Work) || s.tasks.turns.judging.Stopped() {
+		return // ... or stopped for good while the nodes were asked: the next service restores it
 	}
 	for _, review := range current.Supervision.Reviews {
 		if review.At.After(e.Judged.At) {
@@ -1775,7 +1775,7 @@ func (s *Service) missingPendingTurnAgent(ctx context.Context, t Todo, agents []
 func (s *Service) recoverTurn(ctx context.Context, t Todo, last proto.Session) (looked bool) {
 	gen, conn := s.machineProofEpoch(last.MachineID)
 	items, read := s.lastTurnItems(ctx, last.MachineID, last.SessionID)
-	if !read {
+	if !read || s.tasks.turns.judging.Stopped() { // stopped for good while it was read: the next service looks
 		return false
 	}
 	end, closed := turnEndForSession(last, items)
@@ -1951,6 +1951,9 @@ func (s *Service) resumeTurn(ctx context.Context, t Todo, e taskTurn) (looked bo
 		if tries < turnJudgeTries {
 			return false // asked again, later each time (watchTurn)
 		}
+	}
+	if b.judging.Stopped() {
+		return false // stopped for good: the judgment was not made, which is no failed one (stopTasks)
 	}
 	s.logf("task %s: the judgment of its agent's turn did not land %d times: told unjudged", t.ID, turnJudgeTries)
 	return !s.applyTaskDone(ctx, t, stretch(), true, taskDoneCheck{}, errors.New("the judgment did not land")) // for the stretch as it is now

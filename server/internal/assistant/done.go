@@ -476,12 +476,15 @@ func (s *Service) autoFinishTaskRetry(t Todo, work time.Time, worked bool) {
 }
 
 func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immediateRetry bool, recovery *taskTurn) {
-	ctx, cancel := context.WithTimeout(context.Background(), taskDoneTimeout)
-	defer cancel()
-	if !s.tasks.turns.judging.Enter(t.ID) { // a closed service judges nothing: the next one judges the turn (Close)
+	// The sweep leaves a turn alone while it is judged (resumeTurn). A service stopped for good judges nothing (the next
+	// one judges the turn), and stopped meanwhile, its writes and model calls fail with base (stopTasks).
+	base, leave, ok := s.tasks.turns.judging.Track(context.Background(), t.ID)
+	if !ok {
 		return
 	}
-	defer s.tasks.turns.judging.Add(t.ID, -1) // the sweep leaves a turn alone while it is judged (resumeTurn)
+	defer leave()
+	ctx, cancel := context.WithTimeout(base, taskDoneTimeout)
+	defer cancel()
 	if skip := autoDoneSkip(t, work, worked); skip != "" {
 		if skip == "reopened" {
 			s.logf("task %s: reopened by the user and no new turn since: not judged", t.ID)
@@ -527,7 +530,7 @@ func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immedi
 		// A judge timeout expires its own context. Use a fresh one only to verify that this is still the same stopped
 		// stretch and to persist its retry; otherwise the timeout would bypass the service-failure budget entirely.
 		var cancelState context.CancelFunc
-		stateCtx, cancelState = context.WithTimeout(context.Background(), taskDoneTimeout)
+		stateCtx, cancelState = context.WithTimeout(base, taskDoneTimeout)
 		defer cancelState()
 	}
 	if !s.taskCompletionCurrent(stateCtx, t, work) {
@@ -738,10 +741,16 @@ func (s *Service) doneCheckRoute() {
 				return
 			}
 		}
+		ctx, leave, ok := s.tasks.turns.judging.Track(r.Context(), id) // the drain waits for it; stopped, its writes fail
+		if !ok {
+			apierr.Write(w, http.StatusServiceUnavailable, errors.New("todos service unavailable")) // stopped for good (stopTasks)
+			return
+		}
+		defer leave()
 		s.tasks.mu.Lock()
 		work, worked := s.tasks.working[id]
 		s.tasks.mu.Unlock()
-		ctx, cancel := context.WithTimeout(r.Context(), taskDoneTimeout)
+		ctx, cancel := context.WithTimeout(ctx, taskDoneTimeout)
 		defer cancel()
 		apply := in.Apply && autoDoneSkip(t, work, worked) == "" && s.taskRuntimeSettled(ctx, t)
 		if apply {
@@ -777,8 +786,10 @@ func (s *Service) doneCheckRoute() {
 			if !worked {
 				since = t.CreatedAt
 			}
-			if s.taskCompletionCurrent(ctx, t, since) { // nothing started or changed while it was judged
-				applied = !s.applyTaskDone(context.WithoutCancel(ctx), t, since, worked, c, nil)
+			if s.taskCompletionCurrent(ctx, t, since) && !s.tasks.turns.judging.Stopped() { // nothing started or changed while it was judged
+				actx, release := s.tasks.turns.judging.Detach(ctx, taskDoneTimeout) // not ended by the request's end, only by a stop
+				applied = !s.applyTaskDone(actx, t, since, worked, c, nil)
+				release()
 			}
 		}
 		if c.reasonKey == checkReasonAgyUnlinked {
@@ -839,7 +850,7 @@ func (s *Service) advanceFromLastReplies(ctx context.Context, t Todo) {
 			t = cur
 		}
 		if s.advanceTaskReplyAt(ctx, t, m.ID, a.SessionID, text, replyAt) {
-			go s.askAcceptance(t, m.ID, a.SessionID, text) // deployed: verified, by the supervising assistant or the owner
+			s.tasks.turns.judging.Go(ctx, t.ID, func(context.Context) { s.askAcceptance(t, m.ID, a.SessionID, text) }) // deployed: verified, by the supervising assistant or the owner
 		}
 	}
 }
