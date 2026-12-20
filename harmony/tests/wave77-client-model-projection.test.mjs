@@ -721,3 +721,92 @@ test('P2-R3-01, P2-R3-02, P2-R3-03: alias plan reconciliation, interaction_resol
     stopClientTimers(model);
   }
 });
+
+test('P2-R4-01 & P2-R4-02: backing session row precedence and sequence-aware plan reconciliation across delayed hydration', async () => {
+  const modelA = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    // P2-R4-01: Both conversations AND backing sessions populated
+    const convRow = ResourceRow.from({ id: 'conversation-42', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Main', role: 'main' }, 'conversation');
+    convRow.manager = 'mgr-a';
+    convRow.machine = 'mac-1';
+    const sessRow = ResourceRow.from({ id: 'session-93', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Session' }, 'session');
+    sessRow.manager = 'mgr-a';
+    sessRow.machine = 'mac-1';
+    modelA.mainId = 'conversation-42';
+    modelA.mainMachineId = 'mac-1';
+    modelA.selected = convRow;
+    modelA.conversations = [convRow];
+    modelA.sessions = [sessRow];
+    modelA.rawPendingInteractionsLoaded = true;
+    modelA.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+
+    // Direction 1: feed opens p1 under conversation-42, WS closes p1 under session-93 (must beat backing session exact match)
+    const seq0 = modelA.currentPlanAuthoritySeq();
+    modelA.recordFeedPlans('conversation-42', { p1: { id: 'p1', conversation: 'conversation-42', state: 'open' } }, 'mgr-a', seq0);
+    assert.equal(modelA.activePendingSignalsFor(convRow).activePlanIds.has('p1'), true);
+    modelA.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p1', conversation: 'session-93', manager: 'mgr-a', state: 'done' } }));
+    assert.equal(modelA.activePendingSignalsFor(convRow).activePlanIds.has('p1'), false, 'P2-R4-01: WS close under backing session must clear canonical plan');
+    // Delayed feed under conversation-42 cannot resurrect p1
+    modelA.recordFeedPlans('conversation-42', { p1: { id: 'p1', conversation: 'conversation-42', state: 'open' } }, 'mgr-a', seq0);
+    assert.equal(modelA.activePendingSignalsFor(convRow).activePlanIds.has('p1'), false, 'P2-R4-01: delayed feed must not resurrect p1');
+
+    // Direction 2: WS opens p2 under session-93, feed closes p2 under conversation-42, delayed session-93 feed cannot resurrect
+    modelA.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p2', conversation: 'session-93', manager: 'mgr-a', state: 'open' } }));
+    assert.equal(modelA.activePendingSignalsFor(convRow).activePlanIds.has('p2'), true);
+    const seqAfterP2 = modelA.currentPlanAuthoritySeq();
+    modelA.recordFeedPlans('conversation-42', { p2: { id: 'p2', conversation: 'conversation-42', state: 'done' } }, 'mgr-a', seqAfterP2);
+    assert.equal(modelA.activePendingSignalsFor(convRow).activePlanIds.has('p2'), false, 'P2-R4-01: canonical close must clear alias-opened p2');
+    // Delayed pre-close feed using session-93 must NOT resurrect p2
+    modelA.recordFeedPlans('session-93', { p2: { id: 'p2', conversation: 'session-93', state: 'open' } }, 'mgr-a', seqAfterP2 - 1);
+    assert.equal(modelA.activePendingSignalsFor(convRow).activePlanIds.has('p2'), false, 'P2-R4-01: delayed session-93 feed must not resurrect p2');
+
+    // Fresh feed reopening p1 after WS close stays open across subsequent unrelated reconciliation
+    const freshSeq = modelA.currentPlanAuthoritySeq();
+    modelA.recordFeedPlans('conversation-42', { p1: { id: 'p1', conversation: 'conversation-42', state: 'open' } }, 'mgr-a', freshSeq);
+    assert.equal(modelA.activePendingSignalsFor(convRow).activePlanIds.has('p1'), true, 'fresh feed reopen must stay open');
+    modelA.recordFeedPlans('conversation-42', { p99: { id: 'p99', conversation: 'conversation-42', state: 'done' } }, 'mgr-a', freshSeq);
+    assert.equal(modelA.activePendingSignalsFor(convRow).activePlanIds.has('p1'), true, 'unrelated feed must not undo fresh feed reopen');
+  } finally {
+    stopClientTimers(modelA);
+  }
+
+  // P2-R4-02: Delayed roster hydration with conflicting alias states
+  const modelB = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    modelB.conversations = [];
+    modelB.sessions = [];
+    modelB.selected = new ResourceRow();
+    modelB.rawPendingInteractionsLoaded = true;
+    modelB.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+
+    // seq 1: WS opens p1 under session-93 BEFORE roster hydration
+    modelB.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p1', conversation: 'session-93', manager: 'mgr-a', state: 'open' } }));
+    // seq 2: WS closes p1 under conversation-42 BEFORE roster hydration
+    modelB.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p1', conversation: 'conversation-42', manager: 'mgr-a', state: 'done' } }));
+
+    // Now hydrate roster with both conversation and backing session rows
+    const convRow = ResourceRow.from({ id: 'conversation-42', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Main', role: 'main' }, 'conversation');
+    convRow.manager = 'mgr-a';
+    convRow.machine = 'mac-1';
+    const sessRow = ResourceRow.from({ id: 'session-93', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Session' }, 'session');
+    sessRow.manager = 'mgr-a';
+    sessRow.machine = 'mac-1';
+    modelB.conversations = [convRow];
+    modelB.sessions = [sessRow];
+    modelB.selected = convRow;
+
+    // Immediately absent (read-only winning seq check)
+    assert.equal(modelB.activePendingSignalsFor(convRow).activePlanIds.has('p1'), false, 'P2-R4-02: seq 2 close must beat seq 1 open immediately after hydration');
+
+    // Unrelated feed plan triggers reconcilePlanAliasKeys('conversation-42', 'mgr-a') -> p1 must stay closed!
+    modelB.recordFeedPlans('conversation-42', { p9: { id: 'p9', conversation: 'conversation-42', state: 'open' } }, 'mgr-a', 2);
+    assert.equal(modelB.activePendingSignalsFor(convRow).activePlanIds.has('p1'), false, 'P2-R4-02: unrelated feed reconciliation must not resurrect closed p1');
+    assert.equal(modelB.activePendingSignalsFor(convRow).activePlanIds.has('p9'), true);
+
+    // Delayed feed with observedSeq = 1 claiming p1 is open -> must stay fenced and closed!
+    modelB.recordFeedPlans('conversation-42', { p1: { id: 'p1', conversation: 'conversation-42', state: 'open' } }, 'mgr-a', 1);
+    assert.equal(modelB.activePendingSignalsFor(convRow).activePlanIds.has('p1'), false, 'P2-R4-02: delayed feed seq 1 must not resurrect seq 2 closed p1');
+  } finally {
+    stopClientTimers(modelB);
+  }
+});

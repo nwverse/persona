@@ -429,6 +429,11 @@ export class SideLandingTarget {
   }
 }
 
+interface PlanAuthorityEntry {
+  open: boolean;
+  seq: number;
+}
+
 interface PlanAliasReconciliation {
   origCanonicalSet: ReadonlySet<string> | undefined;
   baseSet: Set<string>;
@@ -612,7 +617,7 @@ export class ClientModel {
   private rawPendingInteractionsLoaded: boolean = false;
   private openPlanIdsByConversation: Map<string, Set<string>> = new Map();
   private planAuthoritySeq: number = 0;
-  private wsPlanSeqByKey: Map<string, number> = new Map();
+  private wsPlanAuthorityByKey: Map<string, PlanAuthorityEntry> = new Map();
   private publishedPendingSignalsKey: string = '';
   private mainBackgroundOwnerManager: string = '';
   private readonly backgroundSeenStore: BackgroundSeenStore = new BackgroundSeenStore();
@@ -2161,7 +2166,7 @@ export class ClientModel {
     this.rawPendingInteractions = [];
     this.rawPendingInteractionsLoaded = isDemo;
     this.openPlanIdsByConversation.clear();
-    this.wsPlanSeqByKey.clear();
+    this.wsPlanAuthorityByKey.clear();
     this.planAuthoritySeq = 0;
     this.publishedPendingSignalsKey = '';
     this.pendingSignalsRev++;
@@ -3599,10 +3604,18 @@ export class ClientModel {
             if (scopeKey) {
               const prevMerged = this.reconcilePlanAliasKeys(canonicalConv, planMgr);
               const planKey = scopeKey + '\u0000' + planId;
-              this.wsPlanSeqByKey.set(planKey, ++this.planAuthoritySeq);
               const nextSet = new Set<string>(prevMerged.baseSet);
-              if (planState === 'open') nextSet.add(planId);
-              else if (planState) nextSet.delete(planId);
+              let nextOpen: boolean | undefined;
+              if (planState === 'open') {
+                nextOpen = true;
+                nextSet.add(planId);
+              } else if (planState) {
+                nextOpen = false;
+                nextSet.delete(planId);
+              }
+              if (nextOpen !== undefined) {
+                this.wsPlanAuthorityByKey.set(planKey, { open: nextOpen, seq: ++this.planAuthoritySeq });
+              }
               if (prevMerged.changed || !this.setsEqual(prevMerged.origCanonicalSet, nextSet)) {
                 if (nextSet.size > 0) this.openPlanIdsByConversation.set(scopeKey, nextSet);
                 else this.openPlanIdsByConversation.delete(scopeKey);
@@ -4904,21 +4917,29 @@ export class ClientModel {
     const raw = (idOrSession || '').trim();
     if (!raw) return '';
     const mgr = this.resolveAssistantManager(managerId);
-    const candidates: ResourceRow[] = [];
-    if (this.selected && (this.selected.id || this.selected.session)) candidates.push(this.selected);
-    for (let i = 0; i < this.conversations.length; i++) candidates.push(this.conversations[i]);
-    for (let i = 0; i < this.sessions.length; i++) candidates.push(this.sessions[i]);
-    for (let i = 0; i < candidates.length; i++) {
-      const row = candidates[i];
-      if (!row || (row.manager && mgr && row.manager !== mgr)) continue;
-      if ((row.id || '').trim() === raw) return raw;
+    const convRows: ResourceRow[] = [];
+    const sessRows: ResourceRow[] = [];
+    if (this.selected && (this.selected.id || this.selected.session)) {
+      if (this.selected.kind === 'conversation') convRows.push(this.selected);
+      else sessRows.push(this.selected);
     }
-    for (let i = 0; i < candidates.length; i++) {
-      const row = candidates[i];
-      if (!row || (row.manager && mgr && row.manager !== mgr)) continue;
-      const cid = (row.id || '').trim();
-      const rsid = (row.session || '').trim();
-      if (rsid === raw && cid) return cid;
+    for (let i = 0; i < this.conversations.length; i++) convRows.push(this.conversations[i]);
+    for (let i = 0; i < this.sessions.length; i++) sessRows.push(this.sessions[i]);
+    const tiers: ResourceRow[][] = [convRows, sessRows];
+    for (let t = 0; t < tiers.length; t++) {
+      const rows = tiers[t];
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (!row || (row.manager && mgr && row.manager !== mgr)) continue;
+        if ((row.id || '').trim() === raw) return raw;
+      }
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (!row || (row.manager && mgr && row.manager !== mgr)) continue;
+        const cid = (row.id || '').trim();
+        const rsid = (row.session || '').trim();
+        if (rsid === raw && cid) return cid;
+      }
     }
     return raw;
   }
@@ -4927,18 +4948,26 @@ export class ClientModel {
     const out: string[] = [];
     const seen = new Set<string>();
     const mgr = this.resolveAssistantManager(managerId);
-    const candidates: ResourceRow[] = [];
-    if (this.selected && (this.selected.id || this.selected.session)) candidates.push(this.selected);
-    for (let i = 0; i < this.conversations.length; i++) candidates.push(this.conversations[i]);
-    for (let i = 0; i < this.sessions.length; i++) candidates.push(this.sessions[i]);
-    for (let i = 0; i < candidates.length; i++) {
-      const row = candidates[i];
-      if (!row || (row.manager && mgr && row.manager !== mgr)) continue;
-      if ((row.id || '').trim() !== canonicalConv) continue;
-      const rsid = (row.session || '').trim();
-      if (rsid && rsid !== canonicalConv && !seen.has(rsid)) {
-        seen.add(rsid);
-        out.push(rsid);
+    const convRows: ResourceRow[] = [];
+    const sessRows: ResourceRow[] = [];
+    if (this.selected && (this.selected.id || this.selected.session)) {
+      if (this.selected.kind === 'conversation') convRows.push(this.selected);
+      else sessRows.push(this.selected);
+    }
+    for (let i = 0; i < this.conversations.length; i++) convRows.push(this.conversations[i]);
+    for (let i = 0; i < this.sessions.length; i++) sessRows.push(this.sessions[i]);
+    const tiers: ResourceRow[][] = [convRows, sessRows];
+    for (let t = 0; t < tiers.length; t++) {
+      const rows = tiers[t];
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (!row || (row.manager && mgr && row.manager !== mgr)) continue;
+        if ((row.id || '').trim() !== canonicalConv) continue;
+        const rsid = (row.session || '').trim();
+        if (rsid && rsid !== canonicalConv && !seen.has(rsid)) {
+          seen.add(rsid);
+          out.push(rsid);
+        }
       }
     }
     return out;
@@ -4961,28 +4990,52 @@ export class ClientModel {
     const baseSet = new Set<string>(origCanonicalSet ? Array.from(origCanonicalSet) : []);
     let changed = false;
     const aliases = this.planAliasesFor(canonicalConv, managerId);
+    const candidatePids = new Set<string>();
+    baseSet.forEach((pid: string) => candidatePids.add(pid));
+    const canonPrefix = canonicalScopeKey + '\u0000';
+    const existingKeys = Array.from(this.wsPlanAuthorityByKey.keys());
+    for (let j = 0; j < existingKeys.length; j++) {
+      const sk = existingKeys[j];
+      if (sk.startsWith(canonPrefix)) candidatePids.add(sk.slice(canonPrefix.length));
+    }
     for (let i = 0; i < aliases.length; i++) {
       const aliasScopeKey = this.planScopeKey(aliases[i], managerId);
       if (!aliasScopeKey || aliasScopeKey === canonicalScopeKey) continue;
       const aliasSet = this.openPlanIdsByConversation.get(aliasScopeKey);
       if (aliasSet) {
-        aliasSet.forEach((pid: string) => baseSet.add(pid));
+        aliasSet.forEach((pid: string) => {
+          candidatePids.add(pid);
+          baseSet.add(pid);
+        });
         this.openPlanIdsByConversation.delete(aliasScopeKey);
         changed = true;
       }
       const aliasPrefix = aliasScopeKey + '\u0000';
-      const seqKeys = Array.from(this.wsPlanSeqByKey.keys());
+      const seqKeys = Array.from(this.wsPlanAuthorityByKey.keys());
       for (let j = 0; j < seqKeys.length; j++) {
         const sk = seqKeys[j];
         if (!sk.startsWith(aliasPrefix)) continue;
         const pid = sk.slice(aliasPrefix.length);
-        const aliasSeq = this.wsPlanSeqByKey.get(sk) || 0;
-        const canonPlanKey = canonicalScopeKey + '\u0000' + pid;
-        const prevSeq = this.wsPlanSeqByKey.get(canonPlanKey) || 0;
-        if (aliasSeq > prevSeq) this.wsPlanSeqByKey.set(canonPlanKey, aliasSeq);
-        this.wsPlanSeqByKey.delete(sk);
+        candidatePids.add(pid);
+        const aliasEntry = this.wsPlanAuthorityByKey.get(sk);
+        if (aliasEntry) {
+          const canonPlanKey = canonPrefix + pid;
+          const prevEntry = this.wsPlanAuthorityByKey.get(canonPlanKey);
+          if (!prevEntry || aliasEntry.seq > prevEntry.seq) {
+            this.wsPlanAuthorityByKey.set(canonPlanKey, aliasEntry);
+          }
+        }
+        this.wsPlanAuthorityByKey.delete(sk);
       }
     }
+    candidatePids.forEach((pid: string) => {
+      const canonAuth = this.wsPlanAuthorityByKey.get(canonPrefix + pid);
+      if (canonAuth) {
+        if (canonAuth.open) baseSet.add(pid);
+        else baseSet.delete(pid);
+      }
+    });
+    if (!this.setsEqual(origCanonicalSet, baseSet)) changed = true;
     return { origCanonicalSet: origCanonicalSet, baseSet: baseSet, changed: changed };
   }
 
@@ -5011,9 +5064,15 @@ export class ClientModel {
       const state = Wire.text(plan, 'state').trim();
       if (!pid || !state) continue;
       const planKey = scopeKey + '\u0000' + pid;
-      if (observedSeq >= 0 && (this.wsPlanSeqByKey.get(planKey) || 0) > observedSeq) continue;
-      if (state === 'open') nextSet.add(pid);
+      const prevAuth = this.wsPlanAuthorityByKey.get(planKey);
+      if (observedSeq >= 0 && (prevAuth ? prevAuth.seq : 0) > observedSeq) continue;
+      const isOpen = state === 'open';
+      if (isOpen) nextSet.add(pid);
       else nextSet.delete(pid);
+      if (prevAuth) {
+        const nextSeq = observedSeq >= 0 ? Math.max(prevAuth.seq, observedSeq) : prevAuth.seq;
+        this.wsPlanAuthorityByKey.set(planKey, { open: isOpen, seq: nextSeq });
+      }
     }
     if (merged.changed || !this.setsEqual(merged.origCanonicalSet, nextSet)) {
       if (nextSet.size > 0) this.openPlanIdsByConversation.set(scopeKey, nextSet);
@@ -5061,26 +5120,48 @@ export class ClientModel {
       } catch (_) {}
     }
     const canonicalConv = this.canonicalPlanConversationId(convId || sid, rowMgr);
-    const convPlanKey = this.planScopeKey(canonicalConv, rowMgr);
-    const storedConvPlans = convPlanKey ? this.openPlanIdsByConversation.get(convPlanKey) : undefined;
-    if (storedConvPlans) {
-      storedConvPlans.forEach((pid: string) => activePlanIds.add(pid));
-    }
+    const planScopeKeys: string[] = [];
+    const seenPlanScopes = new Set<string>();
+    const pushPlanScope = (id: string): void => {
+      const sk = this.planScopeKey(id, rowMgr);
+      if (sk && !seenPlanScopes.has(sk)) {
+        seenPlanScopes.add(sk);
+        planScopeKeys.push(sk);
+      }
+    };
+    pushPlanScope(canonicalConv);
     const aliases = this.planAliasesFor(canonicalConv, rowMgr);
-    for (let i = 0; i < aliases.length; i++) {
-      const aliasPlanKey = this.planScopeKey(aliases[i], rowMgr);
-      const storedAliasPlans = aliasPlanKey ? this.openPlanIdsByConversation.get(aliasPlanKey) : undefined;
-      if (storedAliasPlans) {
-        storedAliasPlans.forEach((pid: string) => activePlanIds.add(pid));
+    for (let i = 0; i < aliases.length; i++) pushPlanScope(aliases[i]);
+    if (sid && sid !== canonicalConv) pushPlanScope(sid);
+    const candidatePlanIds = new Set<string>();
+    for (let i = 0; i < planScopeKeys.length; i++) {
+      const storedPlans = this.openPlanIdsByConversation.get(planScopeKeys[i]);
+      if (storedPlans) {
+        storedPlans.forEach((pid: string) => {
+          candidatePlanIds.add(pid);
+          activePlanIds.add(pid);
+        });
       }
     }
-    if (sid && sid !== canonicalConv) {
-      const sidPlanKey = this.planScopeKey(sid, rowMgr);
-      const storedSidPlans = sidPlanKey ? this.openPlanIdsByConversation.get(sidPlanKey) : undefined;
-      if (storedSidPlans) {
-        storedSidPlans.forEach((pid: string) => activePlanIds.add(pid));
+    const authKeys = Array.from(this.wsPlanAuthorityByKey.keys());
+    for (let i = 0; i < planScopeKeys.length; i++) {
+      const prefix = planScopeKeys[i] + '\u0000';
+      for (let j = 0; j < authKeys.length; j++) {
+        const ak = authKeys[j];
+        if (ak.startsWith(prefix)) candidatePlanIds.add(ak.slice(prefix.length));
       }
     }
+    candidatePlanIds.forEach((pid: string) => {
+      let winning: PlanAuthorityEntry | undefined;
+      for (let i = 0; i < planScopeKeys.length; i++) {
+        const entry = this.wsPlanAuthorityByKey.get(planScopeKeys[i] + '\u0000' + pid);
+        if (entry && (!winning || entry.seq > winning.seq)) winning = entry;
+      }
+      if (winning) {
+        if (winning.open) activePlanIds.add(pid);
+        else activePlanIds.delete(pid);
+      }
+    });
     for (let i = 0; i < this.todos.length; i++) {
       const todo = this.todos[i];
       const tData = todo.data();

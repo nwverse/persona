@@ -721,6 +721,37 @@ test('splitBackgroundRounds honors default-off, detaches opt-in routine rounds, 
     { id: 'mx-leg3', role: 'user', kind: 'tool_result', tool_use_id: 'mx-tu', text: '{"visibility":"silent"}' }
   ];
   assert.equal(splitBackgroundRounds(legacyMixedAbsorbed, false, true, true).rounds.length, 0);
+
+  // P1-R4-01: Contradictory structured task_review receipts MUST fail open across strict and legacy-eligible paths
+  for (const verdict of ['accepted', 'parked', 'rework']) {
+    for (const badReview of [
+      '{"background":true,"ok":false,"status":"failed"}',
+      '{"background":true,"state":"failed"}',
+      '{"background":true,"owner_action":true}',
+      '{"background":true,"ok":false}'
+    ]) {
+      const strictRevRound = [
+        { id: 'rv1', role: 'user', kind: 'text', text: 'Review task', source: { kind: 'patrol', push: 'asked' } },
+        { id: 'rv2', role: 'assistant', kind: 'tool_use', tool_use_id: 'rv-tu', tool_name: 'task_review', tool_input: { verdict } },
+        { id: 'rv3', role: 'user', kind: 'tool_result', tool_use_id: 'rv-tu', text: badReview }
+      ];
+      assert.equal(classifyTranscriptRoundForDetach(strictRevRound, false, false), '', `strict task_review ${verdict} must reject ${badReview}`);
+
+      const legacyRevRound = [
+        { id: 'lrv1', role: 'user', kind: 'text', text: 'Supervise task', source: { kind: 'supervision', title: 'T' }, injected: { state: 'supervise' } },
+        { id: 'lrv2', role: 'assistant', kind: 'tool_use', tool_use_id: 'lrv-tu', tool_name: 'task_review', tool_input: { verdict } },
+        { id: 'lrv3', role: 'user', kind: 'tool_result', tool_use_id: 'lrv-tu', text: badReview }
+      ];
+      assert.equal(splitBackgroundRounds(legacyRevRound, false, true, true).rounds.length, 0, `legacy task_review ${verdict} must reject ${badReview}`);
+    }
+  }
+  // Positive control: clean internal accepted task_review receipt still detaches
+  const cleanRevRound = [
+    { id: 'crv1', role: 'user', kind: 'text', text: 'Review task', source: { kind: 'patrol', push: 'asked' } },
+    { id: 'crv2', role: 'assistant', kind: 'tool_use', tool_use_id: 'crv-tu', tool_name: 'task_review', tool_input: { verdict: 'accepted' } },
+    { id: 'crv3', role: 'user', kind: 'tool_result', tool_use_id: 'crv-tu', text: '{"background":true}' }
+  ];
+  assert.equal(classifyTranscriptRoundForDetach(cleanRevRound, false, false), 'patrol');
 });
 
 test('BackgroundSeenStore preserves nanoseconds, per-session isolation, prototype safety & scheduled-run fail-open', () => {

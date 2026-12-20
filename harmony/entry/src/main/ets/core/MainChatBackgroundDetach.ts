@@ -199,10 +199,7 @@ export function isStrictInternalReviewReceipt(rawText: string | undefined, isErr
   if (isError) return false;
   const obj = parseStrictReceiptObject(rawText);
   if (!obj || obj['background'] !== true) return false;
-  if (Object.prototype.hasOwnProperty.call(obj, 'error')) {
-    const errVal = obj['error'];
-    return typeof errVal === 'string' && errVal.trim().length === 0;
-  }
+  if (hasReceiptContradiction(obj)) return false;
   return true;
 }
 
@@ -614,6 +611,8 @@ function evaluateOptInDetachSafety(
       if (bare === 'task_review') {
         const inp = isPlainRecord(it.tool_input) ? it.tool_input : undefined;
         if (!inp || isClippedRecord(inp) || isEscalatedReviewReceiptText(res.text)) return fail;
+        const revObj = parseStrictReceiptObject(res.text);
+        if (revObj && hasReceiptContradiction(revObj)) return fail;
         const verdict = inp['verdict'];
         if (verdict === 'needs_user') return fail;
         if (verdict === 'accepted' && (inp['user_check'] === true || !isStrictInternalReviewReceipt(res.text, res.is_error === true))) {
