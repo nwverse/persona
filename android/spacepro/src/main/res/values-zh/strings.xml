@@ -320,6 +320,13 @@
     <string name="spacepro_appearance_system">跟随系统</string>
     <string name="spacepro_appearance_light">浅色</string>
     <string name="spacepro_appearance_dark">深色</string>
+    <string name="spacepro_typography_scale_title">文字大小</string>
+    <string name="spacepro_typography_scale_subtitle">根据头显观看距离调整全部窗口的阅读文字密度。</string>
+    <string name="spacepro_typography_scale_compact">紧凑</string>
+    <string name="spacepro_typography_scale_standard">标准</string>
+    <string name="spacepro_typography_scale_comfortable">舒适</string>
+    <string name="spacepro_typography_scale_preview_title">Aa · 舒适清晰的头显阅读体验</string>
+    <string name="spacepro_typography_scale_preview_meta">即时应用于主对话、电脑会话与全部协作窗口。</string>
     <string name="spacepro_code_copy">复制</string>
     <string name="spacepro_code_copied">已复制</string>
     <string name="spacepro_quick_prompt_brief">给我做个今日简报</string>
@@ -392,7 +399,7 @@
     <string name="spacepro_remote_screen_key_right">→</string>
     <string name="spacepro_remote_screen_sessions">会话</string>
 
-    <string name="spacepro_subwindow_changes_tab">变更</string>
+    <string name="spacepro_subwindow_changes_tab">文件</string>
     <string name="spacepro_knowledge_kind_projects">项目</string>
     <string name="spacepro_knowledge_kind_people">人物</string>
     <string name="spacepro_knowledge_kind_topics">主题</string>
@@ -462,6 +469,31 @@
     <string name="spacepro_state_collapsed">已收起</string>
     <string name="spacepro_files_diff_unstaged">未暂存</string>
     <string name="spacepro_files_diff_staged">已暂存</string>
+    <string name="spacepro_files_tab_changes">变更</string>
+    <string name="spacepro_files_tab_browse">浏览</string>
+    <string name="spacepro_files_browse_up">上级</string>
+    <string name="spacepro_files_browse_root">根目录</string>
+    <string name="spacepro_files_browse_search_placeholder">搜索当前目录中的文件…</string>
+    <string name="spacepro_files_browse_search_clear">清除</string>
+    <string name="spacepro_files_browse_searching">正在搜索文件…</string>
+    <string name="spacepro_files_browse_search_empty">未找到匹配的文件。</string>
+    <plurals name="spacepro_files_browse_search_matches">
+        <item quantity="other">%1$d 个匹配</item>
+    </plurals>
+    <string name="spacepro_files_browse_search_local_only">仅限当前目录</string>
+    <string name="spacepro_files_browse_search_truncated">文件索引已截断，请细化关键词以缩小范围。</string>
+    <string name="spacepro_files_browse_loading">正在加载目录…</string>
+    <string name="spacepro_files_browse_unavailable">当前会话工作目录不可用。</string>
+    <string name="spacepro_files_browse_empty">当前目录为空。</string>
+    <string name="spacepro_files_browse_truncated">目录项较多，已截断部分结果。</string>
+    <string name="spacepro_files_browse_dir_badge">目录</string>
+    <string name="spacepro_files_browse_link_badge">链接</string>
+    <string name="spacepro_files_browse_broken_link">失效软链接</string>
+    <string name="spacepro_files_preview_loading">正在加载文件预览…</string>
+    <string name="spacepro_files_preview_too_large">文件超过 512 KB 内联预览上限。</string>
+    <string name="spacepro_files_preview_binary">二进制或流式媒体文件暂不支持文本内联预览。</string>
+    <string name="spacepro_files_preview_empty">该文件内容为空。</string>
+    <string name="spacepro_files_preview_truncated">预览内容较长，已截断显示。</string>
     <string name="spacepro_usage_cache_hit_unavailable">缓存命中 —</string>
     <string name="spacepro_usage_agent_historical">早期记录（未分 Agent）</string>
     <string name="spacepro_usage_project_home">主目录</string>
@@ -718,6 +750,22 @@
     <string name="spacepro_desk_preset_saved_feedback">已保存布局</string>
     <string name="spacepro_desk_preset_restore_saved">恢复已保存</string>
     <string name="spacepro_desk_preset_clear_saved">清除已保存</string>
+    <string name="spacepro_desk_custom_presets_title">自定义命名预设</string>
+    <string name="spacepro_desk_custom_presets_count">%1$d / %2$d</string>
+    <string name="spacepro_desk_custom_preset_name_placeholder">为当前桌面布局命名…</string>
+    <string name="spacepro_desk_custom_preset_save">保存预设</string>
+    <string name="spacepro_desk_custom_preset_apply">应用</string>
+    <string name="spacepro_desk_custom_presets_empty">当前 Persona 服务器还没有保存自定义预设。为当前窗口排布命名，即可随时一键切换恢复。</string>
+    <string name="spacepro_desk_custom_preset_delete">删除</string>
+    <string name="spacepro_desk_custom_preset_confirm_delete">确认删除</string>
+    <string name="spacepro_desk_custom_preset_replace_prompt">要用当前布局替换“%1$s”吗？</string>
+    <string name="spacepro_desk_custom_preset_replace_confirm">替换</string>
+    <string name="spacepro_desk_custom_preset_cap_hint">当前 Persona 服务器已达 %1$d 个预设上限，请先删除一个或输入已有名称进行替换。</string>
+    <string name="spacepro_desk_custom_preset_save_failed">暂时无法保存此预设，请稍后重试。</string>
+    <string name="spacepro_desk_custom_preset_apply_failed">暂时无法应用此预设。</string>
+    <plurals name="spacepro_desk_custom_preset_summary_windows">
+        <item quantity="other">%1$s · +%2$d 个协作窗口</item>
+    </plurals>
     <string name="spacepro_remote_ergo_safe_view_only">仅查看（安全）</string>
     <string name="spacepro_remote_ergo_live_control">实时控制已启用</string>
     <string name="spacepro_remote_ergo_input_unconfirmed">控制已开启（未确认）</string>

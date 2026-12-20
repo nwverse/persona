@@ -320,6 +320,13 @@
     <string name="spacepro_appearance_system">システム</string>
     <string name="spacepro_appearance_light">ライト</string>
     <string name="spacepro_appearance_dark">ダーク</string>
+    <string name="spacepro_typography_scale_title">文字サイズ</string>
+    <string name="spacepro_typography_scale_subtitle">ヘッドセットの視聴距離に合わせて全ウィンドウの文字の大きさを調整します。</string>
+    <string name="spacepro_typography_scale_compact">コンパクト</string>
+    <string name="spacepro_typography_scale_standard">標準</string>
+    <string name="spacepro_typography_scale_comfortable">ゆったり</string>
+    <string name="spacepro_typography_scale_preview_title">Aa · 空間ウィンドウで見やすい文字表示</string>
+    <string name="spacepro_typography_scale_preview_meta">会話、エージェント、すべてのコンパニオンウィンドウに即時反映されます。</string>
     <string name="spacepro_code_copy">コピー</string>
     <string name="spacepro_code_copied">コピー済み</string>
     <string name="spacepro_quick_prompt_brief">今日のブリーフィングを教えて</string>
@@ -392,7 +399,7 @@
     <string name="spacepro_remote_screen_key_right">→</string>
     <string name="spacepro_remote_screen_sessions">エージェント</string>
 
-    <string name="spacepro_subwindow_changes_tab">変更</string>
+    <string name="spacepro_subwindow_changes_tab">ファイル</string>
     <string name="spacepro_knowledge_kind_projects">プロジェクト</string>
     <string name="spacepro_knowledge_kind_people">人物</string>
     <string name="spacepro_knowledge_kind_topics">トピック</string>
@@ -462,6 +469,31 @@
     <string name="spacepro_state_collapsed">折りたたみ中</string>
     <string name="spacepro_files_diff_unstaged">未ステージ</string>
     <string name="spacepro_files_diff_staged">ステージ済み</string>
+    <string name="spacepro_files_tab_changes">変更</string>
+    <string name="spacepro_files_tab_browse">閲覧</string>
+    <string name="spacepro_files_browse_up">上へ</string>
+    <string name="spacepro_files_browse_root">ルート</string>
+    <string name="spacepro_files_browse_search_placeholder">フォルダ内のファイルを検索…</string>
+    <string name="spacepro_files_browse_search_clear">クリア</string>
+    <string name="spacepro_files_browse_searching">ファイルを検索中…</string>
+    <string name="spacepro_files_browse_search_empty">一致するファイルが見つかりません。</string>
+    <plurals name="spacepro_files_browse_search_matches">
+        <item quantity="other">%1$d 件一致</item>
+    </plurals>
+    <string name="spacepro_files_browse_search_local_only">現在のフォルダのみ</string>
+    <string name="spacepro_files_browse_search_truncated">検索インデックスが省略されました。キーワードを絞り込んでください。</string>
+    <string name="spacepro_files_browse_loading">フォルダを読み込み中…</string>
+    <string name="spacepro_files_browse_unavailable">このセッションの作業ディレクトリを利用できません。</string>
+    <string name="spacepro_files_browse_empty">このフォルダは空です。</string>
+    <string name="spacepro_files_browse_truncated">フォルダ項目が多いため一部のみ表示しています。</string>
+    <string name="spacepro_files_browse_dir_badge">フォルダ</string>
+    <string name="spacepro_files_browse_link_badge">リンク</string>
+    <string name="spacepro_files_browse_broken_link">リンク切れ</string>
+    <string name="spacepro_files_preview_loading">ファイルプレビューを読み込み中…</string>
+    <string name="spacepro_files_preview_too_large">ファイルが 512 KB のインラインプレビュー上限を超えています。</string>
+    <string name="spacepro_files_preview_binary">バイナリまたはストリームメディアはテキストとしてインライン表示できません。</string>
+    <string name="spacepro_files_preview_empty">このファイルは空です。</string>
+    <string name="spacepro_files_preview_truncated">プレビューが長いため一部を省略して表示しています。</string>
     <string name="spacepro_usage_cache_hit_unavailable">キャッシュヒット —</string>
     <string name="spacepro_usage_agent_historical">以前（未分類）</string>
     <string name="spacepro_usage_project_home">ホームフォルダ</string>
@@ -718,6 +750,22 @@
     <string name="spacepro_desk_preset_saved_feedback">配置を保存しました</string>
     <string name="spacepro_desk_preset_restore_saved">保存済みを復元</string>
     <string name="spacepro_desk_preset_clear_saved">保存済みをクリア</string>
+    <string name="spacepro_desk_custom_presets_title">名前付きカスタムプリセット</string>
+    <string name="spacepro_desk_custom_presets_count">%1$d / %2$d</string>
+    <string name="spacepro_desk_custom_preset_name_placeholder">このデスク配置に名前を付ける…</string>
+    <string name="spacepro_desk_custom_preset_save">プリセット保存</string>
+    <string name="spacepro_desk_custom_preset_apply">適用</string>
+    <string name="spacepro_desk_custom_presets_empty">この Persona サーバーにはカスタムプリセットがまだありません。現在のウィンドウ配置に名前を付けて保存すると、ワンタップで復元できます。</string>
+    <string name="spacepro_desk_custom_preset_delete">削除</string>
+    <string name="spacepro_desk_custom_preset_confirm_delete">削除を確定</string>
+    <string name="spacepro_desk_custom_preset_replace_prompt">「%1$s」を現在の配置で上書きしますか？</string>
+    <string name="spacepro_desk_custom_preset_replace_confirm">上書き</string>
+    <string name="spacepro_desk_custom_preset_cap_hint">この Persona サーバーの上限（%1$d 件）に達しています。不要なものを削除するか、既存の名前を入力して上書きしてください。</string>
+    <string name="spacepro_desk_custom_preset_save_failed">現在このプリセットを保存できません。しばらくしてからもう一度お試しください。</string>
+    <string name="spacepro_desk_custom_preset_apply_failed">現在このプリセットを適用できません。</string>
+    <plurals name="spacepro_desk_custom_preset_summary_windows">
+        <item quantity="other">%1$s・+%2$d ウィンドウ</item>
+    </plurals>
     <string name="spacepro_remote_ergo_safe_view_only">閲覧のみ（安全）</string>
     <string name="spacepro_remote_ergo_live_control">ライブ操作中</string>
     <string name="spacepro_remote_ergo_input_unconfirmed">操作オン（未確認）</string>

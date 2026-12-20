@@ -21,6 +21,8 @@ import persona.core.contracts.api.KnowledgeDetailResponse
 import persona.core.contracts.api.KnowledgeEntry
 import persona.core.contracts.api.KnowledgeHit
 import persona.core.contracts.api.KnowledgeKind
+import persona.core.contracts.api.SessionDirectory
+import persona.core.contracts.api.SessionFileContent
 import persona.core.contracts.api.SessionGitCommit
 import persona.core.contracts.api.SessionGitDiff
 import persona.core.contracts.api.SessionGitStatus
@@ -181,6 +183,34 @@ enum class SpatialAppearance(val prefKey: String) {
             "light", "frost", "solid" -> Light
             "dark", "midnight" -> Dark
             else -> System
+        }
+    }
+}
+
+/**
+ * Spatial Micro-OLED reading comfort scale persisted per headset user:
+ * - [Compact] (0.92x, floored >= 13 sp metadata / >= 15.5 sp body) for high-density multi-window review.
+ * - [Standard] (1.00x) canonical PICO Space Pro baseline (17 sp body / 14 sp meta).
+ * - [Comfortable] (1.14x) relaxed arm's-length reading scale.
+ */
+enum class SpatialTypographyScale(
+    val prefKey: String,
+    val factor: Float,
+) {
+    Compact("compact", 0.92f),
+    Standard("standard", 1.00f),
+    Comfortable("comfortable", 1.14f);
+
+    fun scaleSp(baseSp: Float, minSp: Float = MIN_READABLE_SP): Float =
+        (baseSp * factor).coerceAtLeast(minSp)
+
+    companion object {
+        const val MIN_READABLE_SP: Float = 13f
+
+        fun fromPrefKey(raw: String?): SpatialTypographyScale = when (raw?.trim()?.lowercase()) {
+            "compact", "dense", "small" -> Compact
+            "comfortable", "relaxed", "large" -> Comfortable
+            else -> Standard
         }
     }
 }
@@ -499,7 +529,10 @@ data class SpatialKnowledgeState(
     val error: String? = null,
 )
 
+enum class SpatialSessionFilesTab { Changes, Browse }
+
 data class SpatialSessionFilesState(
+    val activeTab: SpatialSessionFilesTab = SpatialSessionFilesTab.Changes,
     val status: SessionGitStatus? = null,
     val commits: List<SessionGitCommit> = emptyList(),
     val selectedDiffPath: String? = null,
@@ -508,6 +541,25 @@ data class SpatialSessionFilesState(
     val loading: Boolean = false,
     val diffLoading: Boolean = false,
     val error: String? = null,
+    val browseRootPath: String? = null,
+    val browsePath: String? = null,
+    val directory: SessionDirectory? = null,
+    val dirLoading: Boolean = false,
+    val dirError: String? = null,
+    val browseUnavailable: Boolean = false,
+    val findQuery: String = "",
+    val findRootPath: String? = null,
+    val findResults: List<String> = emptyList(),
+    val findLoading: Boolean = false,
+    val findTruncated: Boolean = false,
+    val findFallbackLocalOnly: Boolean = false,
+    val findError: String? = null,
+    val previewPath: String? = null,
+    val previewContent: SessionFileContent? = null,
+    val previewLoading: Boolean = false,
+    val previewError: String? = null,
+    val previewTooLarge: Boolean = false,
+    val previewBinary: Boolean = false,
 )
 
 /** Surface that owns the active inline dictation capture, preventing cross-window shortcut interruption. */
@@ -584,6 +636,7 @@ data class SpatialUiState(
     val dictationSettings: HubDictationSettings = HubDictationSettings(),
     val sidebarCollapsed: Boolean = false,
     val spatialAppearance: SpatialAppearance = SpatialAppearance.System,
+    val spatialTypographyScale: SpatialTypographyScale = SpatialTypographyScale.Standard,
     val selectedLanguageTag: String = "",
     val pairingLinkInput: String = "",
     val pairingTokenInput: String = "",
@@ -597,6 +650,8 @@ data class SpatialUiState(
     val quickSwitcherOpen: Boolean = false,
     val savedWorkspace: SpatialWorkspaceSnapshot? = null,
     val activeDeskPreset: SpatialDeskPresetKind? = null,
+    val customDeskPresets: List<SpatialCustomDeskPreset> = emptyList(),
+    val activeCustomDeskPresetId: String? = null,
     val hubFeatures: Set<String> = emptySet(),
     val sessionReviews: Map<SessionKey, SpatialSessionReviewState> = emptyMap(),
     val agentModes: SpatialAgentModesState = SpatialAgentModesState(),

@@ -485,6 +485,20 @@ private fun CockpitContent(
                                         onClearSavedLayout = { hubGen ->
                                             controller.clearSavedDeskLayout(context, expectedHubGen = hubGen)
                                         },
+                                        onSaveCustomPreset = { name, allowOverwrite, hubGen ->
+                                            controller.saveCustomDeskPreset(
+                                                context = context,
+                                                name = name,
+                                                allowOverwrite = allowOverwrite,
+                                                expectedHubGen = hubGen,
+                                            )
+                                        },
+                                        onApplyCustomPreset = { presetId, hubGen ->
+                                            controller.applyCustomDeskPreset(context, presetId, expectedHubGen = hubGen)
+                                        },
+                                        onDeleteCustomPreset = { presetId, hubGen ->
+                                            controller.deleteCustomDeskPreset(context, presetId, expectedHubGen = hubGen)
+                                        },
                                     )
                                 }
                                 val serverSettingsActions = remember(controller) {
@@ -557,6 +571,7 @@ private fun CockpitContent(
                                 onExitDemo = controller::exitDemo,
                                 onSelectLanguage = { tag -> controller.setLanguageSelection(context, tag) },
                                 onSelectAppearance = { appearance -> controller.setSpatialAppearance(context, appearance) },
+                                onSelectTypographyScale = { scale -> controller.setSpatialTypographyScale(context, scale) },
                                 onLaunchSystemQr = {
                                     if (!PicoOsHooks.launchPicoSystemQrCenter(context)) {
                                         QrPairingScanActivity.launch(context)
@@ -957,8 +972,32 @@ private fun CockpitDetail(
         onRefreshSessionReview = { key -> controller.refreshSessionReview(key, expectedHubGen = detailHubGen) },
         onStartSessionReview = { key, req -> controller.startSessionReview(key, req, expectedHubGen = detailHubGen) },
         onCloseSessionReviewPicker = { key -> controller.closeSessionReviewPicker(key, expectedHubGen = detailHubGen) },
-        onRefreshSessionFiles = controller::refreshSessionFiles,
-        onToggleSessionFileDiff = controller::toggleSessionFileDiff,
+        sessionFilesActions = remember(controller, detailHubGen) {
+            SessionFilesActions(
+                onRefreshChanges = { key -> controller.refreshSessionFiles(key, expectedHubGen = detailHubGen) },
+                onToggleDiff = { key, path, staged ->
+                    controller.toggleSessionFileDiff(key, path, staged, expectedHubGen = detailHubGen)
+                },
+                onSelectTab = { key, tab ->
+                    controller.selectSessionFilesTab(key, tab, expectedHubGen = detailHubGen)
+                },
+                onBrowseDirectory = { key, path, force ->
+                    controller.browseSessionDirectory(key, path, forceRefresh = force, expectedHubGen = detailHubGen)
+                },
+                onNavigateUp = { key ->
+                    controller.navigateSessionDirectoryUp(key, expectedHubGen = detailHubGen)
+                },
+                onUpdateFileSearch = { key, query ->
+                    controller.updateSessionFileSearch(key, query, expectedHubGen = detailHubGen)
+                },
+                onOpenFilePreview = { key, path ->
+                    controller.openSessionFilePreview(key, path, expectedHubGen = detailHubGen)
+                },
+                onCloseFilePreview = { key ->
+                    controller.closeSessionFilePreview(key, expectedHubGen = detailHubGen)
+                },
+            )
+        },
         agentLifecycleActions = remember(controller, detailHubGen) {
             AgentLifecycleActions(
                 onTogglePin = { key -> controller.toggleAgentPin(key, expectedHubGen = detailHubGen) },
