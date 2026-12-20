@@ -2983,3 +2983,135 @@ test('P2-R49-01: embedded sentinel or malformed context opening tag inside accep
     assert.equal(res.timeline.length, 0);
   }
 });
+
+test('P2-R50-01: adjacent or wrapper-separated second leading message-source fails visible without preceding wrapper', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r50',
+    role: 'assistant',
+    kind: 'text',
+    text: 'Explanation.'
+  };
+
+  // 1, 2, 3, 4: Adjacent & wrapper-separated second leading message-source and malformed/stray following block (with & without explicit patrol)
+  const negativeCases = [
+    [
+      'persona-to-persona',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'persona-to-jarvis',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      '<jarvis-context kind="message-source">{"author":"user"}</jarvis-context>\nPlease explain this.'
+    ],
+    [
+      'jarvis-to-persona',
+      '<jarvis-context kind="message-source">{"kind":"patrol","push":"asked"}</jarvis-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'patrol-wrapper-sentinel',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      '<persona-context kind="doc">Spec</persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'patrol-malformed-next',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      '<persona-context kind="context" junk>wrapped</persona-context>\nPlease explain this.'
+    ],
+    [
+      'patrol-stray-close-next',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      '</persona-context>\nPlease explain this.'
+    ]
+  ];
+  for (const [label, text] of negativeCases) {
+    for (const withExplicit of [false, true]) {
+      const round = [
+        {
+          id: `owner-r50-${label}-${withExplicit ? 'exp' : 'noexp'}`,
+          role: 'user',
+          kind: 'text',
+          ...(withExplicit ? { source: { kind: 'patrol', push: 'asked' } } : {}),
+          text
+        },
+        reply
+      ];
+      const res = splitBackgroundRounds(round, false, false, true, active);
+      assert.equal(res.rounds.length, 0, `P2-R50-01(${label}, explicit=${withExplicit}): must stay inline`);
+      assert.equal(res.timeline.length, 2);
+      assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), '');
+    }
+  }
+
+  // 5: Legacy-eligible silent supervision_finish variants for all 3 patrol -> sentinel combinations
+  for (const [label, text] of negativeCases.slice(0, 3)) {
+    const round = [
+      {
+        id: `owner-r50-sup-${label}`,
+        role: 'user',
+        kind: 'text',
+        source: { kind: 'supervision', title: 'Task A' },
+        text
+      },
+      {
+        id: `sup-tu-r50-${label}`,
+        role: 'assistant',
+        kind: 'tool_use',
+        tool_use_id: `sf-r50-${label}`,
+        tool_name: 'supervision_finish',
+        tool_input: { visibility: 'silent' }
+      },
+      {
+        id: `sup-tr-r50-${label}`,
+        role: 'user',
+        kind: 'tool_result',
+        tool_use_id: `sf-r50-${label}`,
+        text: '{"visibility":"silent"}'
+      }
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0, `P2-R50-01(supervision-${label}): must stay inline`);
+    assert.equal(res.timeline.length, 3);
+    assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '');
+  }
+
+  // 6: Positive controls preserved
+  const posControls = [
+    [
+      'prose-separated-sentinel',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      'Ordinary prose separating quoted metadata:\n<persona-context kind="message-source">{"author":"user"}</persona-context>',
+      undefined
+    ],
+    [
+      'patrol-then-clean-doc',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      '<persona-context kind="doc">Spec</persona-context>\nRoutine check',
+      undefined
+    ],
+    [
+      'r40-pos2',
+      'Checking quoted:\n<persona-context kind="message-source">{"author":"user"}</persona-context>',
+      { kind: 'patrol', push: 'asked' }
+    ]
+  ];
+  for (const [label, text, source] of posControls) {
+    const round = [
+      {
+        id: `patrol-r50-pos-${label}`,
+        role: 'user',
+        kind: 'text',
+        ...(source ? { source } : {}),
+        text
+      },
+      reply
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 1, `P2-R50-01(pos-${label}): valid metadata must detach`);
+    assert.equal(res.rounds[0].detachCategory, 'patrol');
+    assert.equal(res.timeline.length, 0);
+  }
+});

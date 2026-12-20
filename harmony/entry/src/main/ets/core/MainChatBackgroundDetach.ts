@@ -712,15 +712,10 @@ function extractLeadingMessageSource(raw: string | undefined): LeadingMessageSou
     }
     if (block.status === 'invalid') return { found: true };
     if (block.attrKind === 'message-source') {
-      if (firstMessageSource !== undefined) {
-        if (sawOtherContext) return { found: true };
-        offset = block.nextOffset !== undefined ? block.nextOffset : raw.length;
-        continue;
-      }
+      if (firstMessageSource !== undefined) return { found: true };
       const parsedResult = parseMessageSourceBody(block.body || '');
       if (!parsedResult.source) return parsedResult;
       firstMessageSource = parsedResult;
-      if (!sawOtherContext) return firstMessageSource;
       offset = block.nextOffset !== undefined ? block.nextOffset : raw.length;
       continue;
     }
