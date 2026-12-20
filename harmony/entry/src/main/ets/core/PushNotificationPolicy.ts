@@ -406,6 +406,8 @@ interface PendingInvalidationEntry {
   manager: string;
   scope: PushInvalidationScope;
   failureCount: number;
+  nextRetryAtMs: number;
+  exhausted: boolean;
   dirtyDuringFlight: boolean;
 }
 
@@ -433,6 +435,7 @@ export class PushInvalidationCoordinator {
   private inFlightOwnerKey: string = '';
   private lastStartedAtMs: number = 0;
   private timerHandle: number = -1;
+  private timerTargetAtMs: number = 0;
   private readonly throttleMs: number;
 
   constructor(throttleMs: number = PUSH_INVALIDATION_THROTTLE_MS) {
@@ -466,19 +469,43 @@ export class PushInvalidationCoordinator {
         clearTimeout(this.timerHandle);
       }
       this.timerHandle = -1;
+      this.timerTargetAtMs = 0;
     }
   }
 
-  private scheduleTrailing(host: PushInvalidationHost, delayMs: number): void {
-    if (this.timerHandle !== -1) return;
+  private scheduleTrailing(host: PushInvalidationHost, delayMs: number, nowMs: number): void {
     const delay = Math.max(1, Math.floor(delayMs));
+    const targetAtMs = nowMs + delay;
+    if (this.timerHandle !== -1) {
+      if (this.timerTargetAtMs > 0 && this.timerTargetAtMs <= targetAtMs) {
+        return;
+      }
+      this.clearTrailing(host);
+    }
     const cb = (): void => {
       this.timerHandle = -1;
+      this.timerTargetAtMs = 0;
       this.flush(host);
     };
+    this.timerTargetAtMs = targetAtMs;
     this.timerHandle = host.scheduleTimer
       ? host.scheduleTimer(cb, delay)
       : (setTimeout(cb, delay) as Object as number);
+  }
+
+  private recordOwnerFailure(latest: PendingInvalidationEntry, host: PushInvalidationHost): void {
+    latest.failureCount++;
+    if (latest.failureCount <= PUSH_INVALIDATION_MAX_RETRIES) {
+      const failNow = this.now(host);
+      const backoff = Math.max(1, this.throttleMs * Math.pow(2, latest.failureCount - 1));
+      latest.nextRetryAtMs = failNow + backoff;
+      if (host.isActive()) {
+        this.scheduleTrailing(host, backoff, failNow);
+      }
+    } else {
+      latest.exhausted = true;
+      latest.nextRetryAtMs = 0;
+    }
   }
 
   enqueue(scope: PushInvalidationScope, host: PushInvalidationHost, owner?: PushInvalidationOwner): void {
@@ -488,6 +515,9 @@ export class PushInvalidationCoordinator {
     const existing = this.pendingByOwner.get(key);
     if (existing) {
       existing.scope = mergeInvalidationScope(existing.scope, scope);
+      existing.failureCount = 0;
+      existing.nextRetryAtMs = 0;
+      existing.exhausted = false;
       if (this.inFlight && this.inFlightOwnerKey === key) {
         existing.dirtyDuringFlight = true;
       }
@@ -502,13 +532,15 @@ export class PushInvalidationCoordinator {
         manager: resolvedOwner.manager,
         scope: scope || 'all',
         failureCount: 0,
+        nextRetryAtMs: 0,
+        exhausted: false,
         dirtyDuringFlight: this.inFlight && this.inFlightOwnerKey === key
       });
     }
     this.flush(host);
   }
 
-  flush(host: PushInvalidationHost): void {
+  flush(host: PushInvalidationHost, forceResetRetry: boolean = false): void {
     if (this.inFlight) return;
     if (!host.isActive() || !host.isReady()) return;
     const curOwner = host.currentOwner();
@@ -516,13 +548,32 @@ export class PushInvalidationCoordinator {
     if (!key) return;
     const entry = this.pendingByOwner.get(key);
     if (!entry) return;
+    if (forceResetRetry) {
+      entry.failureCount = 0;
+      entry.nextRetryAtMs = 0;
+      entry.exhausted = false;
+    }
+    if (entry.exhausted) return;
     const nowMs = this.now(host);
+    let waitMs = 0;
+    if (entry.nextRetryAtMs > 0) {
+      const maxBackoff = Math.max(1, this.throttleMs) * Math.pow(2, PUSH_INVALIDATION_MAX_RETRIES);
+      if (entry.nextRetryAtMs - nowMs > maxBackoff) {
+        entry.nextRetryAtMs = nowMs + Math.max(1, this.throttleMs);
+      }
+      if (nowMs < entry.nextRetryAtMs) {
+        waitMs = Math.max(waitMs, entry.nextRetryAtMs - nowMs);
+      }
+    }
     if (this.lastStartedAtMs > 0 && nowMs >= this.lastStartedAtMs) {
       const elapsed = nowMs - this.lastStartedAtMs;
       if (elapsed < this.throttleMs) {
-        this.scheduleTrailing(host, this.throttleMs - elapsed);
-        return;
+        waitMs = Math.max(waitMs, this.throttleMs - elapsed);
       }
+    }
+    if (waitMs > 0) {
+      this.scheduleTrailing(host, waitMs, nowMs);
+      return;
     }
     this.clearTrailing(host);
     this.inFlight = true;
@@ -544,11 +595,7 @@ export class PushInvalidationCoordinator {
         this.flush(host);
         return;
       }
-      latest.failureCount++;
-      if (latest.failureCount <= PUSH_INVALIDATION_MAX_RETRIES && host.isActive()) {
-        const backoff = this.throttleMs * Math.pow(2, latest.failureCount - 1);
-        this.scheduleTrailing(host, Math.max(1, backoff));
-      }
+      this.recordOwnerFailure(latest, host);
     };
     Promise.resolve()
       .then((): Promise<boolean> => {
@@ -571,13 +618,11 @@ export class PushInvalidationCoordinator {
             this.pendingByOwner.delete(key);
           } else if (ok && stillSameOwner && latest.dirtyDuringFlight) {
             latest.failureCount = 0;
+            latest.nextRetryAtMs = 0;
+            latest.exhausted = false;
             this.flush(host);
           } else if (!ok && stillSameOwner) {
-            latest.failureCount++;
-            if (latest.failureCount <= PUSH_INVALIDATION_MAX_RETRIES && host.isActive()) {
-              const backoff = this.throttleMs * Math.pow(2, latest.failureCount - 1);
-              this.scheduleTrailing(host, Math.max(1, backoff));
-            }
+            this.recordOwnerFailure(latest, host);
           } else if (!stillSameOwner) {
             this.flush(host);
           }

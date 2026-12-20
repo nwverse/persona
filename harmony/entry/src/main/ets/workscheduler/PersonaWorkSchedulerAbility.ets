@@ -304,10 +304,10 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
             writes[WIDGET_STORE_RECONCILE_FLAG_KEY] = JSON.stringify({
               pendingCount: reconcileTotal,
               flaggedAt: nowMs,
-              reason: unknownMutationsCount > 0
-                ? 'unknown_mutations'
-                : scanResult.truncated
-                  ? 'scan_truncated'
+              reason: scanResult.truncated
+                ? 'scan_truncated'
+                : unknownMutationsCount > 0
+                  ? 'unknown_mutations'
                   : 'pending_widget_toggles'
             });
           }

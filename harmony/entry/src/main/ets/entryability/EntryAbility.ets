@@ -795,7 +795,7 @@ export default class EntryAbility extends UIAbility {
         this.dispatchXiaoYiRoute();
         this.consumeShareHandoffOnResume();
         this.reconcileBackgroundWorkOnResume();
-        this.pushInvalidationCoordinator.flush(this.pushInvalidationHost());
+        this.pushInvalidationCoordinator.flush(this.pushInvalidationHost(), true);
         clipboardOfferWatcher.onForeground(this.context, client).catch(() => {});
         nativeDesktopStatusBar.syncFromModel(client, this.context).catch(() => {});
         this.syncFloatWindowPulse(client);

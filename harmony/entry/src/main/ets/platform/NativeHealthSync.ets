@@ -132,9 +132,14 @@ class NativeHealthSyncController {
   private lastSnapshotRefreshByScope: Map<string, number> = new Map();
   private scopeWriteQueues: Map<string, Promise<void>> = new Map();
   private scopeDeletionGen: Map<string, number> = new Map();
+  private scopeRefreshGen: Map<string, number> = new Map();
 
   private currentDeletionGen(normScope: string): number {
     return this.scopeDeletionGen.get(normScope) || 0;
+  }
+
+  private currentRefreshGen(normScope: string): number {
+    return this.scopeRefreshGen.get(normScope) || 0;
   }
 
   private runSerializedForScope<T>(scope: string, task: () => Promise<T>): Promise<T> {
@@ -253,24 +258,36 @@ class NativeHealthSyncController {
     scope: string = 'default',
     repairClockSkew: boolean = false,
     authoritativeRefresh: boolean = false,
-    expectedDeletionGen?: number
-  ): Promise<void> {
-    if (isDemoHealthScope(scope)) return;
+    expectedDeletionGen?: number,
+    expectedRefreshGen?: number,
+    expectedPreReadAsOfMs?: number
+  ): Promise<boolean> {
+    if (isDemoHealthScope(scope)) return false;
     const normScope = normalizeScope(scope);
     const capturedGen = expectedDeletionGen !== undefined ? expectedDeletionGen : this.currentDeletionGen(normScope);
-    await this.runSerializedForScope<void>(normScope, async (): Promise<void> => {
-      if (this.currentDeletionGen(normScope) !== capturedGen) return;
+    return await this.runSerializedForScope<boolean>(normScope, async (): Promise<boolean> => {
+      if (this.currentDeletionGen(normScope) !== capturedGen) return false;
+      if (expectedRefreshGen !== undefined && this.currentRefreshGen(normScope) !== expectedRefreshGen) return false;
       const existing = await this.loadSummarySnapshot(backing, normScope);
-      if (this.currentDeletionGen(normScope) !== capturedGen) return;
-      // Repair persisted future timestamps on authoritative refreshes even after a cold restart (Astra P2-R2-06).
-      const persistedSkew = authoritativeRefresh && existing !== undefined && existing.asOfMs > snapshot.asOfMs;
+      if (this.currentDeletionGen(normScope) !== capturedGen) return false;
+      if (expectedRefreshGen !== undefined && this.currentRefreshGen(normScope) !== expectedRefreshGen) return false;
+      // Repair pre-existing future timestamps on authoritative refreshes even after a cold restart (Astra P2-R2-06),
+      // without ever treating a concurrently committed newer snapshot as clock skew (Astra P1-R3-02).
+      const persistedSkew = authoritativeRefresh &&
+        existing !== undefined &&
+        existing.asOfMs > snapshot.asOfMs &&
+        expectedPreReadAsOfMs !== undefined &&
+        existing.asOfMs === expectedPreReadAsOfMs;
       const shouldRepair = repairClockSkew || persistedSkew;
       const merged = mergeSummarySnapshots(existing, snapshot, shouldRepair);
       const key = summaryKeyFor(normScope);
       await this.writeBacking(backing, key, JSON.stringify(merged));
-      if (this.currentDeletionGen(normScope) === capturedGen) {
+      const stillCurrent = this.currentDeletionGen(normScope) === capturedGen &&
+        (expectedRefreshGen === undefined || this.currentRefreshGen(normScope) === expectedRefreshGen);
+      if (stillCurrent) {
         this.lastSnapshotRefreshByScope.set(normScope, shouldRepair ? snapshot.asOfMs : merged.asOfMs);
       }
+      return stillCurrent;
     });
   }
 
@@ -418,9 +435,20 @@ class NativeHealthSyncController {
     if (!isHealthSnapshotRefreshDue(lastMs, nowMs, HEALTH_SNAPSHOT_REFRESH_MS)) {
       return false;
     }
+    // Synchronously fence superseded overlapping authoritative refreshes (Astra P1-R3-02).
+    const refreshGen = this.currentRefreshGen(normScope) + 1;
+    this.scopeRefreshGen.set(normScope, refreshGen);
     try {
+      const preReadExisting = await this.loadSummarySnapshot(backing, normScope);
+      const preReadAsOfMs = preReadExisting ? preReadExisting.asOfMs : undefined;
+      if (this.currentDeletionGen(normScope) !== capturedGen || this.currentRefreshGen(normScope) !== refreshGen) {
+        return false;
+      }
       const status = await this.checkStatus(context);
       if (status !== 'ready') return false;
+      if (this.currentDeletionGen(normScope) !== capturedGen || this.currentRefreshGen(normScope) !== refreshGen) {
+        return false;
+      }
       const dailyType = healthStore.samplePointHelper.dailyActivities.DATA_TYPE;
       if (!dailyType) return false;
       const startDate = new Date(nowMs);
@@ -431,6 +459,10 @@ class NativeHealthSyncController {
         endTime: nowMs,
         samplePointDataType: dailyType
       });
+      // Fence empty AND non-empty reads against deletion/newer refresh (Astra P2-R3-03 / Reviewer B P2).
+      if (this.currentDeletionGen(normScope) !== capturedGen || this.currentRefreshGen(normScope) !== refreshGen) {
+        return false;
+      }
       if (!Array.isArray(samples) || samples.length === 0) {
         this.lastSnapshotRefreshByScope.set(normScope, nowMs);
         return false;
@@ -452,18 +484,16 @@ class NativeHealthSyncController {
         row['distance'] = Math.round(Math.min(MAX_DAILY_DISTANCE_METERS, prevDist + delta.distanceMeters) * 10) / 10;
         row['active_energy'] = Math.round(Math.min(MAX_DAILY_CALORIES_KCAL, prevEnergy + delta.caloriesKcal) * 10) / 10;
       }
-      if (this.currentDeletionGen(normScope) !== capturedGen) return false;
+      if (this.currentDeletionGen(normScope) !== capturedGen || this.currentRefreshGen(normScope) !== refreshGen) {
+        return false;
+      }
       const clockSkewDetected = lastMs > 0 && nowMs < lastMs;
-      await this.saveSummarySnapshot(backing, {
+      return await this.saveSummarySnapshot(backing, {
         asOfMs: nowMs,
         windowDays: 90,
         metrics: ['steps', 'distance', 'active_energy'],
         rows: rows
-      }, normScope, clockSkewDetected, true, capturedGen);
-      if (this.currentDeletionGen(normScope) === capturedGen) {
-        this.lastSnapshotRefreshByScope.set(normScope, nowMs);
-      }
-      return this.currentDeletionGen(normScope) === capturedGen;
+      }, normScope, clockSkewDetected, true, capturedGen, refreshGen, preReadAsOfMs);
     } catch (_) {
       return false;
     }

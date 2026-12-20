@@ -6,6 +6,8 @@ import { registerHooks, stripTypeScriptTypes } from 'node:module';
 const w76 = {
   // Bundle metadata mock
   bundleVersionCode: 100,
+  bundleInfoErr: null,
+  bundleInfoOverride: undefined,
   // LiveViewKit mock
   liveViews: new Map(),
   liveStarted: [],
@@ -38,7 +40,8 @@ const w76 = {
   // HealthKit mock
   healthAuthorized: true,
   healthDailySamples: [],
-  healthWorkouts: []
+  healthWorkouts: [],
+  healthReadHook: null
 };
 
 globalThis.canIUse = () => true;
@@ -75,7 +78,11 @@ const moduleMap = new Map([
     const s = globalThis.__w76;
     export const bundleManager = {
       BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 },
-      getBundleInfoForSelfSync() { return { name: 'com.example.persona.harmony', versionCode: s.bundleVersionCode }; }
+      getBundleInfoForSelfSync() {
+        if (s.bundleInfoErr) throw s.bundleInfoErr;
+        if (s.bundleInfoOverride !== undefined) return s.bundleInfoOverride;
+        return { name: 'com.example.persona.harmony', versionCode: s.bundleVersionCode };
+      }
     };
     export const wantAgent = {
       OperationType: { START_ABILITY: 1 },
@@ -257,6 +264,7 @@ const moduleMap = new Map([
         return { readDataTypes: s.healthAuthorized ? [{ id: 1 }, { id: 2 }] : [] };
       },
       async readData(req) {
+        if (s.healthReadHook && req.samplePointDataType) return await s.healthReadHook(req);
         if (req.samplePointDataType) return s.healthDailySamples;
         return s.healthWorkouts;
       },
@@ -479,6 +487,9 @@ function withFakeTimers(startMs, fn) {
 
 function resetW76() {
   w76.bundleVersionCode = 100;
+  w76.bundleVersionCode = 100;
+  w76.bundleInfoErr = null;
+  w76.bundleInfoOverride = undefined;
   w76.liveViews.clear();
   w76.liveStarted = [];
   w76.liveUpdated = [];
@@ -505,6 +516,7 @@ function resetW76() {
   w76.healthAuthorized = true;
   w76.healthDailySamples = [];
   w76.healthWorkouts = [];
+  w76.healthReadHook = null;
   widgetSharedStore.resetForTests();
   nativeHealthSync.resetMemoryCache();
 }
@@ -664,6 +676,125 @@ test('NativeLiveView rollover: back-to-back, private overlap, same-ID overlap, b
     await advanceBy(80 * 60_000);
     assert.equal(lvStop.meetingActive, false);
   });
+
+  // P1-R3-01: Single long-running meeting upcoming->live exhaustion preserves end deadline (no stranded view, no 0ms loop)
+  await withFakeTimers(base, async ({ getNow, advanceBy, timers }) => {
+    resetW76();
+    const lvSingle = new NativeLiveView();
+    lvSingle.enabled = true;
+    lvSingle.lockDetails = true;
+    await lvSingle.syncMeetingsFromSchedule([
+      { id: 'long-a', title: 'Long A', provider: 'Zoom', startMs: base + 10 * 60_000, endMs: base + 90 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], base, 'hub-a', 'mgr-a');
+    assert.equal(lvSingle.meetingActive, true);
+    assert.equal(lvSingle.meetingState.phase, 'starting_soon');
+    w76.liveUpdateErr = Object.assign(new Error('live_fail'), { code: 1003500099 });
+    // Advance to start (10m) and exhaust 4 retries (5s, 15s, 60s, 300s)
+    await advanceBy(10 * 60_000);
+    await advanceBy(5_000);
+    await advanceBy(15_000);
+    await advanceBy(60_000);
+    await advanceBy(300_000);
+    // Must still hold a strictly future end/cleanup deadline
+    assert.equal(lvSingle.meetingActive, true);
+    assert.equal(timers.size, 1, 'terminal exhaustion must preserve active meeting end deadline');
+    const remMs = [...timers.values()][0].at - getNow();
+    assert.ok(remMs > 60 * 60_000, `expected strictly future end deadline, got ${remMs}`);
+    w76.liveUpdateErr = null;
+    w76.liveStopErr = null;
+    await advanceBy(remMs);
+    assert.equal(lvSingle.meetingActive, false, 'expired active meeting must stop at end deadline');
+    assert.equal(w76.liveViews.has(MEETING_LIVE_VIEW_ID), false);
+  });
+
+  // P1-R3-01: Overlapping A->B exhaustion while A remains live still stops A at A's end deadline
+  await withFakeTimers(base, async ({ getNow, advanceBy, timers }) => {
+    resetW76();
+    const lvOv = new NativeLiveView();
+    lvOv.enabled = true;
+    lvOv.lockDetails = true;
+    await lvOv.syncMeetingsFromSchedule([
+      { id: 'ov-a', title: 'Active A', provider: 'Zoom', startMs: base - 10_000, endMs: base + 60 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false },
+      { id: 'ov-b', title: 'Overlap B', provider: 'Feishu', startMs: base + 10 * 60_000, endMs: base + 40 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], base, 'hub-a', 'mgr-a');
+    w76.liveUpdateErr = Object.assign(new Error('ov_fail'), { code: 1003500099 });
+    await advanceBy(10 * 60_000);
+    await advanceBy(5_000);
+    await advanceBy(15_000);
+    await advanceBy(60_000);
+    await advanceBy(300_000);
+    assert.equal(lvOv.meetingActive, true);
+    assert.equal(timers.size, 1, 'overlapping A->B exhaustion must preserve A end deadline');
+    const remMs = [...timers.values()][0].at - getNow();
+    assert.ok(remMs > 0);
+    w76.liveUpdateErr = null;
+    await advanceBy(remMs);
+    assert.equal(lvOv.meetingActive, false, 'no expired native view may remain after A ends');
+    assert.equal(w76.liveViews.has(MEETING_LIVE_VIEW_ID), false);
+  });
+
+  // P2-R3-04: Delayed rejection for occurrence A after same-ID occurrence B is current cannot mutate B
+  await withFakeTimers(base, async ({ advanceBy, timers }) => {
+    resetW76();
+    const lvOcc = new NativeLiveView();
+    lvOcc.enabled = true;
+    lvOcc.lockDetails = true;
+    await lvOcc.syncMeetingsFromSchedule([
+      { id: 'occ-same', title: 'Occ A', provider: 'Zoom', startMs: base - 10_000, endMs: base + 60 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false },
+      { id: 'occ-same', title: 'Occ B', provider: 'Feishu', startMs: base + 10 * 60_000, endMs: base + 90 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], base, 'hub-a', 'mgr-a');
+    await advanceBy(10 * 60_000);
+    assert.equal(lvOcc.meetingState.startsAtMs, base + 10 * 60_000);
+    lvOcc.meetingStatusCode = '';
+    const beforeAttempt = lvOcc.meetingRolloverRetryAttempt;
+    const beforeTimers = timers.size;
+    // Simulate a late rejection whose expectedStartsAtMs is occurrence A while B is active
+    w76.liveUpdateErr = Object.assign(new Error('late_reject_a'), { code: 1003500099 });
+    const capturedEpoch = lvOcc.meetingBoundaryEpoch;
+    // Call reconcile with stale occurrence A start time
+    await lvOcc.runMeetingBoundaryReconcile(capturedEpoch, 'hub-a', 'occ-same', base - 10_000);
+    assert.equal(lvOcc.meetingStatusCode, '', 'stale A rejection must not alter B status');
+    assert.equal(lvOcc.meetingRolloverRetryAttempt, beforeAttempt, 'stale A rejection must not alter B retry budget');
+    assert.equal(timers.size, beforeTimers, 'stale A rejection must not alter B timer');
+    w76.liveUpdateErr = null;
+  });
+
+  // P3-R3-01 (restored): Failed first gap wake retries & transient rollover recovers before exhaustion
+  await withFakeTimers(base, async ({ advanceBy, timers }) => {
+    resetW76();
+    const lvGap = new NativeLiveView();
+    lvGap.enabled = true;
+    lvGap.lockDetails = true;
+    await lvGap.syncMeetingsFromSchedule([
+      { id: 'gap-b', title: 'Gap B', provider: 'Zoom', startMs: base + 80 * 60_000, endMs: base + 110 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], base, 'hub-a', 'mgr-a');
+    assert.equal(lvGap.meetingActive, false);
+    w76.liveStartErr = Object.assign(new Error('gap_fail'), { code: 1003500099 });
+    await advanceBy(20 * 60_000); // enters 60m upcoming window and fails
+    assert.equal(lvGap.meetingActive, false);
+    assert.equal(timers.size, 1);
+    w76.liveStartErr = null;
+    await advanceBy(5_000); // retries and recovers
+    assert.equal(lvGap.meetingActive, true);
+    assert.equal(lvGap.meetingState.meetingId, 'gap-b');
+  });
+
+  await withFakeTimers(base, async ({ advanceBy }) => {
+    resetW76();
+    const lvRec = new NativeLiveView();
+    lvRec.enabled = true;
+    lvRec.lockDetails = true;
+    await lvRec.syncMeetingsFromSchedule([
+      { id: 'rec-a', title: 'Rec A', provider: 'Zoom', startMs: base - 10_000, endMs: base + 10 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false },
+      { id: 'rec-b', title: 'Rec B', provider: 'Feishu', startMs: base + 10 * 60_000, endMs: base + 40 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], base, 'hub-a', 'mgr-a');
+    w76.liveUpdateErr = Object.assign(new Error('transient_once'), { code: 1003500099 });
+    await advanceBy(10 * 60_000);
+    assert.equal(lvRec.meetingState.meetingId, 'rec-a');
+    w76.liveUpdateErr = null;
+    await advanceBy(5_000);
+    assert.equal(lvRec.meetingState.meetingId, 'rec-b', 'transient rollover must recover on retry 1');
+  });
 });
 
 test('WidgetCards suppresses secrets, reserves nearest future meeting, and rolls over with backward compat', () => {
@@ -702,24 +833,17 @@ test('WorkScheduler 2.0 enforces truncated scan safety, occurrence rollover, can
   assert.equal(computeAdaptiveWorkCycleMs({ baseCycleMs: 30 * 60_000, hasPendingWork: true }), WORK_SCHEDULER_MIN_CYCLE_MS);
   assert.equal(shouldSkipBackgroundRefresh({ lastSuccessAt: 1000, nowMs: 500 }), false);
 
-  // Truncated mutation scan (256 confirmed + 1 crashed pending at #257) conservatively flags reconcile (Astra P1-R2-03)
+  // P3-R3-01: Isolated truncated mutation scan (NO meeting rollover, NO toggles, NO pending delivery)
+  // Plus P3-R3-02: scan_truncated takes priority even when unknown mutations are present
   for (let i = 0; i < WORK_SCHEDULER_MAX_MUTATION_SCAN; i++) {
     w76.localMutationRows.set(`mutations:h1:p:ok-${String(i).padStart(3, '0')}`, '{"state":"pending","confirmedPending":true}');
   }
   w76.localMutationRows.set('mutations:h1:p:zzz-crash', '{"state":"pending","confirmedPending":false}');
   const now = Date.now();
-  const recentHealth = recordWorkSchedulerOutcome(parseWorkSchedulerHealth(''), { nowMs: now - 10_000, ok: true, refreshedForms: 1 });
-  const snapWithMeeting = buildWidgetCardsSnapshot({
-    profileId: 'h1',
-    managerId: 'p',
-    nowMs: now - 31 * 60_000,
-    meetings: [
-      { id: 'wm-a', title: 'Old Meeting', provider: 'Zoom', startMs: now - 40 * 60_000, endMs: now - 5 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false },
-      { id: 'wm-b', title: 'Rolled Meeting B', provider: 'Feishu', startMs: now - 5 * 60_000, endMs: now + 30 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
-    ]
-  });
+  const recentHealth = recordWorkSchedulerOutcome(parseWorkSchedulerHealth(''), { nowMs: now - 10_000, ok: true, refreshedForms: 1, pendingDelivery: false });
+  const idleSnap = buildWidgetCardsSnapshot({ profileId: 'h1', managerId: 'p', nowMs: now - 10_000, meetings: [] });
   await widgetSharedStore.putMany(ctx, {
-    [WIDGET_STORE_CARDS_KEY]: serializeWidgetCardsSnapshot(snapWithMeeting),
+    [WIDGET_STORE_CARDS_KEY]: serializeWidgetCardsSnapshot(idleSnap),
     [WIDGET_STORE_SNAPSHOT_KEY]: JSON.stringify({ openTodos: 0 }),
     [WIDGET_STORE_FORM_IDS_KEY]: JSON.stringify(['f-ok']),
     [WIDGET_STORE_FORM_DIMS_KEY]: JSON.stringify({ 'f-ok': '2*4' }),
@@ -728,10 +852,68 @@ test('WorkScheduler 2.0 enforces truncated scan safety, occurrence rollover, can
   });
   const ability = new PersonaWorkSchedulerAbility();
   ability.context = ctx;
-  assert.equal(await ability.runBackgroundMaintenance(), 1, 'truncated scan bypasses cooldown');
-  assert.equal(w76.formUpdates[0].data.nextMeetingTitle, 'Rolled Meeting B');
-  const flagRaw = w76.walTables.get(WIDGET_SHARED_DB_NAME).get(WIDGET_STORE_RECONCILE_FLAG_KEY);
-  assert.match(flagRaw, /scan_truncated/);
+  assert.equal(await ability.runBackgroundMaintenance(), 1, 'truncation ALONE must bypass cooldown');
+  const truncFlag = JSON.parse(w76.walTables.get(WIDGET_SHARED_DB_NAME).get(WIDGET_STORE_RECONCILE_FLAG_KEY));
+  assert.equal(truncFlag.reason, 'scan_truncated');
+  assert.ok(truncFlag.pendingCount >= 1);
+
+  // P3-R3-02: Truncated scan WITH unknown mutation still prioritizes scan_truncated
+  w76.localMutationRows.set('mutations:h1:p:000-unk', '{"state":"unknown"}');
+  await ability.runBackgroundMaintenance();
+  const truncFlagWithUnk = JSON.parse(w76.walTables.get(WIDGET_SHARED_DB_NAME).get(WIDGET_STORE_RECONCILE_FLAG_KEY));
+  assert.equal(truncFlagWithUnk.reason, 'scan_truncated');
+
+  // P3-R3-01 (restored): Combined 256-key shared scan budget (150 unknown + 106 pending)
+  w76.localMutationRows.clear();
+  w76.localGetCalls = 0;
+  for (let i = 0; i < 150; i++) {
+    w76.localMutationRows.set(`mutations:h1:p:u-${String(i).padStart(3, '0')}`, '{"state":"unknown"}');
+  }
+  for (let i = 0; i < 120; i++) {
+    w76.localMutationRows.set(`mutations:h1:p:p-${String(i).padStart(3, '0')}`, '{"state":"pending","confirmedPending":false}');
+  }
+  await ability.runBackgroundMaintenance();
+  assert.equal(w76.localGetCalls, 106, 'combined scan must read exactly 106 pending keys after 150 unknown (256 cap)');
+
+  // P3-R3-01 (restored): Mixed permanent + transient FormKit failure persists failure streak & prunes permanent
+  w76.localMutationRows.clear();
+  w76.formUpdates = [];
+  w76.formErrorsById.set('f-perm', Object.assign(new Error('invalid_form'), { code: 16501001 }));
+  w76.formErrorsById.set('f-temp', Object.assign(new Error('ipc_busy'), { code: 16501000 }));
+  await widgetSharedStore.putMany(ctx, {
+    [WIDGET_STORE_FORM_IDS_KEY]: JSON.stringify(['f-perm', 'f-temp']),
+    [WIDGET_STORE_FORM_DIMS_KEY]: JSON.stringify({ 'f-perm': '2*4', 'f-temp': '2*4' }),
+    [WIDGET_STORE_FORM_NAMES_KEY]: JSON.stringify({ 'f-perm': 'TodosInteractiveWidget', 'f-temp': 'TodosInteractiveWidget' }),
+    [WIDGET_STORE_BG_HEALTH_KEY]: serializeWorkSchedulerHealth(parseWorkSchedulerHealth(''))
+  });
+  await ability.runBackgroundMaintenance();
+  const afterMixedHealth = parseWorkSchedulerHealth(w76.walTables.get(WIDGET_SHARED_DB_NAME).get(WIDGET_STORE_BG_HEALTH_KEY));
+  assert.equal(afterMixedHealth.consecutiveFailures, 1);
+  assert.equal(afterMixedHealth.pendingDelivery, true);
+  assert.deepEqual(JSON.parse(w76.walTables.get(WIDGET_SHARED_DB_NAME).get(WIDGET_STORE_FORM_IDS_KEY)), ['f-temp']);
+  w76.formErrorsById.clear();
+
+  // P3-R3-01 (restored): Adaptive scheduling uses persisted failure backoff; health resets on forget
+  const adaptScheduler = new NativeWorkSchedulerController();
+  w76.workStarted = [];
+  const backoffHealth = recordWorkSchedulerOutcome(parseWorkSchedulerHealth(''), { nowMs: now, ok: false, refreshedForms: 0 });
+  const backoffHealth2 = recordWorkSchedulerOutcome(backoffHealth, { nowMs: now, ok: false, refreshedForms: 0 });
+  await widgetSharedStore.putMany(ctx, {
+    [WIDGET_STORE_BG_HEALTH_KEY]: serializeWorkSchedulerHealth(backoffHealth2),
+    [WIDGET_STORE_RECONCILE_FLAG_KEY]: ''
+  });
+  assert.equal(await adaptScheduler.scheduleAdaptiveRefresh(ctx), true);
+  assert.ok(w76.workStarted[0].repeatCycleTime > WORK_SCHEDULER_MIN_CYCLE_MS, 'persisted failures must apply backoff');
+  await widgetSharedStore.putMany(ctx, { [WIDGET_STORE_BG_HEALTH_KEY]: '' });
+  assert.equal(parseWorkSchedulerHealth(w76.walTables.get(WIDGET_SHARED_DB_NAME).get(WIDGET_STORE_BG_HEALTH_KEY)).consecutiveFailures, 0);
+
+  // Restore clean form registry for meeting rollover + stop/restart assertions
+  await widgetSharedStore.putMany(ctx, {
+    [WIDGET_STORE_FORM_IDS_KEY]: JSON.stringify(['f-ok']),
+    [WIDGET_STORE_FORM_DIMS_KEY]: JSON.stringify({ 'f-ok': '2*4' }),
+    [WIDGET_STORE_FORM_NAMES_KEY]: JSON.stringify({ 'f-ok': 'TodosInteractiveWidget' }),
+    [WIDGET_STORE_BG_HEALTH_KEY]: serializeWorkSchedulerHealth(recentHealth)
+  });
 
   // Same-ID, same-phase, different-start widget rollover within cooldown (Astra P2-R2-04)
   w76.localMutationRows.clear();
@@ -751,6 +933,7 @@ test('WorkScheduler 2.0 enforces truncated scan safety, occurrence rollover, can
     [WIDGET_STORE_BG_HEALTH_KEY]: serializeWorkSchedulerHealth(recordWorkSchedulerOutcome(parseWorkSchedulerHealth(''), { nowMs: now - 5_000, ok: true, refreshedForms: 1, pendingDelivery: false }))
   });
   assert.equal(await ability.runBackgroundMaintenance(), 1, 'same-ID different-start rollover must bypass cooldown');
+  assert.equal(w76.formUpdates[0].data.nextMeetingTitle, 'Occ 2');
 
   // Genuine stop/restart race with explicit barrier & real replacement worker (Astra P2-R2-07)
   const raceAbility = new PersonaWorkSchedulerAbility();
@@ -850,6 +1033,20 @@ test('PushKit 2.0 enforces shared query/fragment rules, oversized drop, owner-sc
   assert.deepEqual(await ext.onReceiveMessage({ type: 'DEFAULT', data: bigMultibyte }), {});
   assert.equal(parsePushPayload('DEFAULT', { data: bigMultibyte }).oversized, true);
 
+  // P3-R3-01 (restored): Remote notification forwards badge 0 explicitly
+  const badgeZeroContent = await ext.onReceiveMessage({
+    type: 'DEFAULT',
+    data: JSON.stringify({ title: 'Cleared', body: 'All read', badge: 0 })
+  });
+  assert.equal(badgeZeroContent.setBadgeNumber, 0);
+
+  // P3-R3-01 (restored): PushDedupeCache handles backward clock movement safely (treats future entry as stale & refreshes)
+  const dedupe = new PushDedupeCache(10);
+  assert.equal(dedupe.isDuplicateAndRecord('k1', 100_000, 60_000), false);
+  assert.equal(dedupe.isDuplicateAndRecord('k1', 90_000, 60_000), false, 'backward clock refreshes stale record');
+  assert.equal(dedupe.isDuplicateAndRecord('k1', 91_000, 60_000), true, 'refreshed key dedupes subsequent delivery');
+  assert.equal(dedupe.isDuplicateAndRecord('k1', 160_000, 60_000), false, 'expired key must re-allow after TTL');
+
   // NativePushKit drops oversized payloads without incrementing messageCount or calling onMessage
   const push = new NativePushKit();
   const seen = [];
@@ -940,6 +1137,88 @@ test('PushKit 2.0 enforces shared query/fragment rules, oversized drop, owner-sc
     assert.equal(calls.filter((c) => c.owner.profile === 'hub-b').length, 1);
     host.runRefresh = origRun;
   });
+
+  // P2-R3-01: Per-owner exponential backoff (3s, 6s, 12s) + exhaustion honored across routine flush(),
+  // reset by fresh enqueue() or explicit foreground flush(host, true), and owner-switch drains Hub B immediately
+  await withFakeTimers(20_000, async ({ getNow, advanceBy }) => {
+    const hubA = { profile: 'backoff-a', manager: 'm' };
+    const hubB = { profile: 'backoff-b', manager: 'm' };
+    let curOwner = hubA;
+    const calls = [];
+    let mode = 'false';
+    const coord = new PushInvalidationCoordinator(3_000);
+    const host = {
+      isActive: () => true,
+      isReady: () => true,
+      currentOwner: () => curOwner,
+      nowMs: () => getNow(),
+      scheduleTimer: (cb, d) => globalThis.setTimeout(cb, d),
+      cancelTimer: (h) => globalThis.clearTimeout(h),
+      runRefresh: async (scope, owner) => {
+        calls.push({ at: getNow(), scope, owner: owner.profile });
+        if (owner.profile === 'backoff-b') return true;
+        if (mode === 'reject') throw new Error('fail');
+        if (mode === 'false') return false;
+        return true;
+      }
+    };
+    // Initial attempt fails (false) -> 3s backoff
+    coord.enqueue('meetings', host, hubA);
+    await advanceBy(0);
+    assert.equal(calls.length, 1);
+    // Retry 1 at +3s fails -> 6s backoff
+    await advanceBy(3_000);
+    assert.equal(calls.length, 2);
+    // Routine model-sync flush at +3s inside 6s window MUST NOT fire
+    await advanceBy(3_000);
+    coord.flush(host);
+    await advanceBy(0);
+    assert.equal(calls.length, 2, 'routine flush must honor 6s retry backoff');
+    // Retry 2 at +6s total fails (rejection) -> 12s backoff
+    mode = 'reject';
+    await advanceBy(3_000);
+    assert.equal(calls.length, 3);
+    // Switching to Hub B while Hub A is in 12s backoff respects only the 3s global throttle (NOT Hub A's 12s backoff)
+    curOwner = hubB;
+    coord.enqueue('inbox', host, hubB);
+    await advanceBy(0);
+    assert.equal(calls.filter((c) => c.owner === 'backoff-b').length, 0, 'global 3s throttle still applies');
+    await advanceBy(3_000);
+    assert.equal(calls.filter((c) => c.owner === 'backoff-b').length, 1, 'Hub B must drain after 3s global throttle, not inherit Hub A 12s backoff');
+    // Switch back to Hub A -> routine flush inside remaining 9s window still waits
+    curOwner = hubA;
+    coord.flush(host);
+    await advanceBy(0);
+    assert.equal(calls.filter((c) => c.owner === 'backoff-a').length, 3);
+    // Retry 3 at +9s remaining (12s total since retry 2) fails -> EXHAUSTED (4 total attempts: initial + 3 retries)
+    await advanceBy(9_000);
+    assert.equal(calls.filter((c) => c.owner === 'backoff-a').length, 4);
+    // Routine flushes after exhaustion MUST NOT fire indefinitely
+    await advanceBy(60_000);
+    coord.flush(host);
+    await advanceBy(0);
+    assert.equal(calls.filter((c) => c.owner === 'backoff-a').length, 4, 'exhausted entry must ignore routine flush');
+    // Fresh enqueue restarts exhausted entry
+    mode = 'ok';
+    coord.enqueue('todos', host, hubA);
+    await advanceBy(0);
+    assert.equal(calls.filter((c) => c.owner === 'backoff-a').length, 5);
+    assert.equal(coord.hasPendingFor(hubA), false);
+
+    // Explicit foreground flush(host, true) also restarts an exhausted entry
+    mode = 'false';
+    coord.enqueue('inbox', host, hubA);
+    await advanceBy(0);
+    await advanceBy(3_000);
+    await advanceBy(6_000);
+    await advanceBy(12_000);
+    const beforeFg = calls.filter((c) => c.owner === 'backoff-a').length;
+    mode = 'ok';
+    coord.flush(host, true);
+    await advanceBy(0);
+    assert.equal(calls.filter((c) => c.owner === 'backoff-a').length, beforeFg + 1, 'foreground reset must restart exhausted entry');
+    assert.equal(coord.hasPendingFor(hubA), false);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -995,6 +1274,40 @@ test('BackupMigrationPolicy & EntryBackupAbility verify config, real versionCode
   assert.equal(JSON.parse(await backupAbility.onBackupEx(''))[0].errorCode, '-1');
   assert.equal(JSON.parse(w76.fsFiles.get(manifestPath)).appVersionCode, 150);
   w76.fsWriteLimit = Infinity;
+
+  // P3-R3-01 (restored): fsyncSync failure cleans temp file and preserves manifest
+  w76.fsFsyncErr = true;
+  assert.equal(JSON.parse(await backupAbility.onBackupEx(''))[0].errorCode, '-1');
+  assert.equal(w76.fsFiles.has(`/sandbox/backup/${BACKUP_MANIFEST_TMP_FILENAME}`), false);
+  assert.equal(JSON.parse(w76.fsFiles.get(manifestPath)).appVersionCode, 150);
+  w76.fsFsyncErr = false;
+
+  // P3-R3-01 (restored): Preference read failure aborts backup preserving existing manifest
+  w76.prefGetAllErrStores.add('persona_dictation');
+  assert.equal(JSON.parse(await backupAbility.onBackupEx(''))[0].errorInfo, 'backup_read_incomplete');
+  assert.equal(JSON.parse(w76.fsFiles.get(manifestPath)).appVersionCode, 150);
+  w76.prefGetAllErrStores.clear();
+
+  // P2-R3-02: Fail closed when installed bundle version metadata is unavailable (throw / missing / 0 / -1)
+  for (const setup of [
+    () => { w76.bundleInfoErr = new Error('bms_down'); w76.bundleInfoOverride = undefined; },
+    () => { w76.bundleInfoErr = null; w76.bundleInfoOverride = { name: 'com.example.persona.harmony' }; },
+    () => { w76.bundleInfoErr = null; w76.bundleInfoOverride = { name: 'com.example.persona.harmony', versionCode: 0 }; },
+    () => { w76.bundleInfoErr = null; w76.bundleInfoOverride = { name: 'com.example.persona.harmony', versionCode: -1 }; }
+  ]) {
+    setup();
+    const expRes = JSON.parse(await backupAbility.onBackupEx(''))[0];
+    assert.equal(expRes.errorCode, '-1');
+    assert.equal(expRes.errorInfo, 'installed_version_unavailable');
+    assert.equal(JSON.parse(w76.fsFiles.get(manifestPath)).appVersionCode, 150, 'failed export must preserve previous manifest');
+    w76.prefStores.clear();
+    const restRes = JSON.parse(await backupAbility.onRestoreEx({ code: 999 }, ''))[0];
+    assert.equal(restRes.errorCode, '-1');
+    assert.equal(restRes.errorInfo, 'installed_version_unavailable');
+    assert.equal(w76.prefStores.size, 0, 'failed restore must not touch preferences');
+  }
+  w76.bundleInfoErr = null;
+  w76.bundleInfoOverride = undefined;
 
   // Downgrade guard rejects restore when installed version (100) < manifest version (150)
   w76.bundleVersionCode = 100;
@@ -1095,6 +1408,64 @@ test('HealthKitBridge & NativeHealthSync enforce deletion fence, cold-restart sk
   assert.equal(await nativeHealthSync.refreshLockedSnapshotIfStale({}, backing, 1_790_000_000_000, 'hub-cold-skew'), true);
   assert.equal((await nativeHealthSync.loadSummarySnapshot(backing, 'hub-cold-skew')).asOfMs, 1_790_000_000_000);
   assert.equal(await nativeHealthSync.refreshLockedSnapshotIfStale({}, backing, 1_790_000_001_000, 'hub-cold-skew'), false);
+
+  // P1-R3-02: Older overlapping authoritative refresh A CANNOT regress newer committed refresh B
+  let readAEntered;
+  const readAEnteredP = new Promise((r) => { readAEntered = r; });
+  let releaseReadA;
+  const releaseReadAP = new Promise((r) => { releaseReadA = r; });
+  let readCount = 0;
+  w76.healthReadHook = async () => {
+    readCount++;
+    if (readCount === 1) {
+      readAEntered();
+      await releaseReadAP;
+      return [{ startTime: 100_000, fields: { step: 8000 } }];
+    }
+    return [{ startTime: 101_000, fields: { step: 9000 } }];
+  };
+  const refreshAP = nativeHealthSync.refreshLockedSnapshotIfStale({}, backing, 100_000, 'hub-overlap');
+  await readAEnteredP;
+  assert.equal(await nativeHealthSync.refreshLockedSnapshotIfStale({}, backing, 101_000, 'hub-overlap'), true);
+  releaseReadA();
+  assert.equal(await refreshAP, false, 'superseded refresh A must abort');
+  const overlapSnap = await nativeHealthSync.loadSummarySnapshot(backing, 'hub-overlap');
+  assert.equal(overlapSnap.asOfMs, 101_000, 'newer snapshot asOfMs must survive');
+  const dayB = Object.keys(overlapSnap.rows)[0];
+  assert.equal(overlapSnap.rows[dayB].steps, 9000, 'newer metrics must not be regressed by older read');
+  w76.healthReadHook = null;
+
+  // P2-R3-03 / Reviewer B P2: Empty HealthKit read after clearScopeData CANNOT recreate refresh watermark
+  let emptyEntered;
+  const emptyEnteredP = new Promise((r) => { emptyEntered = r; });
+  let releaseEmpty;
+  const releaseEmptyP = new Promise((r) => { releaseEmpty = r; });
+  w76.healthReadHook = async () => {
+    w76.healthReadHook = null;
+    emptyEntered();
+    await releaseEmptyP;
+    return [];
+  };
+  const emptyRefreshP = nativeHealthSync.refreshLockedSnapshotIfStale({}, backing, 1_790_010_000_000, 'hub-empty-del');
+  await emptyEnteredP;
+  await nativeHealthSync.clearScopeData(backing, 'hub-empty-del');
+  releaseEmpty();
+  assert.equal(await emptyRefreshP, false);
+  w76.healthDailySamples = [{ startTime: 1_790_010_001_000, fields: { step: 3333 } }];
+  assert.equal(
+    await nativeHealthSync.refreshLockedSnapshotIfStale({}, backing, 1_790_010_001_000, 'hub-empty-del'),
+    true,
+    'deleted scope must not be throttled by stale empty read'
+  );
+
+  // P3-R3-01 (restored): Concurrent summary saves preserve both distinct day rows
+  await Promise.all([
+    nativeHealthSync.saveSummarySnapshot(backing, { asOfMs: 5000, windowDays: 7, metrics: ['steps'], rows: { '2026-06-05': { steps: 1111 } } }, 'hub-conc'),
+    nativeHealthSync.saveSummarySnapshot(backing, { asOfMs: 5001, windowDays: 7, metrics: ['steps'], rows: { '2026-06-06': { steps: 2222 } } }, 'hub-conc')
+  ]);
+  const concSnap = await nativeHealthSync.loadSummarySnapshot(backing, 'hub-conc');
+  assert.equal(concSnap.rows['2026-06-05']?.steps, 1111);
+  assert.equal(concSnap.rows['2026-06-06']?.steps, 2222);
 
   // Negative wearable sample filtering in syncDailySummary restored
   w76.healthDailySamples = [

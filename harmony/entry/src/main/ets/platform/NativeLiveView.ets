@@ -581,21 +581,57 @@ export class NativeLiveView {
     }
     if (this.meetingRolloverRetryTimer !== -1) return;
     if (this.meetingRolloverRetryAttempt >= LIVE_VIEW_CLEANUP_RETRY_DELAYS_MS.length) {
-      // Terminal recovery (Astra P1-R2-02A): prune ended entries, clean up any expired native view,
-      // and arm a strictly future wake timer for the next distinct upcoming meeting so the schedule is never stranded.
+      // Terminal recovery (Astra P1-R2-02A / P1-R3-01): prune ended entries, stop expired active view fail-closed,
+      // preserve an active meeting's strictly future end/cleanup deadline, and keep future schedule wakeups armed.
       const now = this.currentRolloverNowMs();
       const remaining = normalizeMeetingRolloverSchedule(this.meetingRolloverSchedule, now);
       this.meetingRolloverSchedule = remaining;
-      if (this.meetingActive && reconcileMeetingStateAtTime(this.meetingState, now).phase === 'ended') {
-        this.enqueueMeetingVoid((): Promise<void> => this.stopPublishedMeetingFailClosed()).catch(() => {});
+      let activePhase = 'none';
+      if (this.meetingActive) {
+        activePhase = reconcileMeetingStateAtTime(this.meetingState, now).phase;
+        if (activePhase === 'ended' || activePhase === 'none') {
+          this.enqueueMeetingVoid((): Promise<void> => this.stopPublishedMeetingFailClosed()).catch(() => {});
+        }
       }
       const futureEntries = remaining.filter((item: MeetingLiveScheduleEntry): boolean =>
         (item.startMs as number) > now
       );
-      if (futureEntries.length > 0 &&
-        nextMeetingScheduleTransitionDelayMs(emptyMeetingLiveState(false), futureEntries, now) > 0) {
-        this.meetingRolloverRetryAttempt = 0;
-        const wakeDelay = nextMeetingScheduleTransitionDelayMs(emptyMeetingLiveState(false), futureEntries, now);
+      let futureWakeDelay = -1;
+      if (futureEntries.length > 0) {
+        const schedDelay = nextMeetingScheduleTransitionDelayMs(emptyMeetingLiveState(false), futureEntries, now);
+        futureWakeDelay = schedDelay > 0
+          ? schedDelay
+          : Math.max(1, Math.ceil((futureEntries[0].startMs as number) - now));
+      }
+      if (this.meetingActive && activePhase !== 'ended' && activePhase !== 'none') {
+        const activeEndsAtMs = this.meetingState.endsAtMs;
+        const activeEndDelay = typeof activeEndsAtMs === 'number' && Number.isFinite(activeEndsAtMs) && activeEndsAtMs > now
+          ? Math.max(1, Math.ceil(activeEndsAtMs - now))
+          : -1;
+        let nextDeadlineMs = -1;
+        if (activeEndDelay > 0 && futureWakeDelay > 0) {
+          nextDeadlineMs = Math.min(activeEndDelay, futureWakeDelay);
+        } else if (activeEndDelay > 0) {
+          nextDeadlineMs = activeEndDelay;
+        } else if (futureWakeDelay > 0) {
+          nextDeadlineMs = futureWakeDelay;
+        }
+        if (nextDeadlineMs > 0) {
+          this.cancelMeetingBoundaryTimer();
+          const capturedEpoch = this.meetingBoundaryEpoch;
+          const capturedOwner = this.publishedMeetingOwner;
+          const capturedId = this.meetingState.meetingId;
+          const capturedStartsAtMs = this.meetingState.startsAtMs;
+          this.meetingBoundaryTimer = setTimeout((): void => {
+            this.meetingBoundaryTimer = -1;
+            if (capturedEpoch !== this.meetingBoundaryEpoch) return;
+            this.meetingRolloverRetryAttempt = 0;
+            this.enqueueMeetingVoid((): Promise<void> =>
+              this.runMeetingBoundaryReconcile(capturedEpoch, capturedOwner, capturedId, capturedStartsAtMs)
+            ).catch(() => {});
+          }, nextDeadlineMs);
+        }
+      } else if (futureWakeDelay > 0) {
         this.cancelMeetingRolloverWakeTimer();
         const capturedEpoch = this.meetingRolloverWakeEpoch;
         const capturedOwner = this.meetingRolloverOwner;
@@ -604,29 +640,11 @@ export class NativeLiveView {
         this.meetingRolloverWakeTimer = setTimeout((): void => {
           this.meetingRolloverWakeTimer = -1;
           if (capturedEpoch !== this.meetingRolloverWakeEpoch) return;
+          this.meetingRolloverRetryAttempt = 0;
           this.enqueueMeetingVoid((): Promise<void> =>
             this.runMeetingRolloverWake(capturedEpoch, capturedOwner, capturedManager, capturedPrivacySeq)
           ).catch(() => {});
-        }, wakeDelay);
-      } else if (futureEntries.length > 0) {
-        // Earliest future meeting is already inside the upcoming window -> wait until its exact start time.
-        const nextStart = futureEntries[0].startMs as number;
-        if (nextStart > now) {
-          this.meetingRolloverRetryAttempt = 0;
-          this.cancelMeetingRolloverWakeTimer();
-          const capturedEpoch = this.meetingRolloverWakeEpoch;
-          const capturedOwner = this.meetingRolloverOwner;
-          const capturedManager = this.meetingRolloverManager;
-          const capturedPrivacySeq = this.meetingRolloverPrivacySeq;
-          const waitMs = Math.max(1, Math.ceil(nextStart - now));
-          this.meetingRolloverWakeTimer = setTimeout((): void => {
-            this.meetingRolloverWakeTimer = -1;
-            if (capturedEpoch !== this.meetingRolloverWakeEpoch) return;
-            this.enqueueMeetingVoid((): Promise<void> =>
-              this.runMeetingRolloverWake(capturedEpoch, capturedOwner, capturedManager, capturedPrivacySeq)
-            ).catch(() => {});
-          }, waitMs);
-        }
+        }, futureWakeDelay);
       }
       return;
     }
@@ -1075,8 +1093,13 @@ export class NativeLiveView {
         await this.stopPublishedMeetingFailClosed();
       } else if (expectedEpoch === this.meetingBoundaryEpoch &&
         this.meetingIntentSeq === capturedIntentSeq &&
+        this.meetingIntentKind === 'none' &&
         this.meetingActive &&
-        !this.meetingCleanupPending) {
+        !this.meetingCleanupPending &&
+        !this.discoveredMeetingView &&
+        this.publishedMeetingOwner === expectedOwner &&
+        this.meetingState.meetingId === expectedId &&
+        this.meetingState.startsAtMs === expectedStartsAtMs) {
         if (code === 1003500004 || code === 1003500005) this.meetingStatusCode = 'live_view_entitlement_required';
         else this.meetingStatusCode = 'live_view_unavailable';
         // Use bounded backoff retry for rollovers; for single non-schedule meetings, only re-arm strictly future deadlines.

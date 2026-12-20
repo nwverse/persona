@@ -162,7 +162,11 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
         // Never overwrite a known-good manifest with a partial export (Astra P1-07).
         return buildBackupExtensionResultJson(-1, 'backup_read_incomplete');
       }
-      const exported = sanitizeBackupManifestForExport(readResult.stores, Date.now(), this.resolveInstalledVersionCode());
+      const installedVer = this.resolveInstalledVersionCode();
+      if (installedVer <= 0) {
+        return buildBackupExtensionResultJson(-1, 'installed_version_unavailable');
+      }
+      const exported = sanitizeBackupManifestForExport(readResult.stores, Date.now(), installedVer);
       this.writeFileAtomically(targetPath, tmpPath, exported.json);
       hilog.info(
         DOMAIN,
@@ -205,7 +209,11 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
               : 'manifest_read_error'
         );
       }
-      const installedVer = this.resolveInstalledVersionCode() || (bundleVersion?.code || 0);
+      const installedVer = this.resolveInstalledVersionCode();
+      if (installedVer <= 0) {
+        hilog.info(DOMAIN, TAG, 'restore rejected reason=installed_version_unavailable');
+        return buildBackupExtensionResultJson(-1, 'installed_version_unavailable');
+      }
       const validation = parseAndValidateBackupManifestForRestore(
         readResult.content,
         installedVer,
