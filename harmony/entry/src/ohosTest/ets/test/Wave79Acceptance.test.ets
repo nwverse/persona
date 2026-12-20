@@ -1,0 +1,372 @@
+import { abilityDelegatorRegistry, Component, Driver, ON } from '@kit.TestKit';
+import { describe, expect, it } from '@ohos/hypium';
+import { nativeTestContext } from './NativeContext';
+import { fixtureArgument } from './NativeTransport.test';
+import { meetsWcagAA, resolveMorphVisualMetricsFromBand } from '../../../main/ets/core/VisualMorphMatrix';
+import { solveThreePaneBudget } from '../../../main/ets/core/WorkstationLayout';
+import { resolveFoldTargetKey, resolveHoverFlexLayout } from '../../../main/ets/core/HoverFlexContinuity';
+import {
+  ARKUI_SOURCE_TOOL_MOUSE,
+  ARKUI_SOURCE_TOOL_TOUCHPAD,
+  ARKUI_SOURCE_TYPE_MOUSE,
+  classifyPointerSource,
+  isPrecisionPointer
+} from '../../../main/ets/core/PeripheralInput';
+import { containsSensitiveShareData, isSafeHarmonyShareFileUri } from '../../../main/ets/core/HarmonySharePayload';
+import { decodeContinuationState, encodeContinuationState } from '../../../main/ets/core/ContinuationState';
+import { extractSafeWidgetProvider, sanitizeWidgetId } from '../../../main/ets/core/WidgetCards';
+import { normalizeTimestampToIso, compareIsoNano } from '../../../main/ets/core/MainChatBackgroundDetach';
+import { BoundedLruMap, planMemoryTrim, resolveListCachedCount } from '../../../main/ets/core/RuntimeMemoryBudget';
+import { MarkdownRenderMemoryCache } from '../../../main/ets/core/MarkdownRenderCache';
+import { ConversationMarkdownCache } from '../../../main/ets/core/Markdown';
+
+function logW79(message: string): void {
+  console.error('[Wave79Acceptance] ' + message);
+}
+
+function colorModeLabel(): string {
+  return fixtureArgument('cardDark') === '1' ? 'dark' : 'light';
+}
+
+async function captureW79Shot(driver: Driver, tag: string): Promise<void> {
+  const mode = colorModeLabel();
+  const path = nativeTestContext().filesDir + '/w79_' + mode + '_' + tag + '.png';
+  try {
+    await driver.delayMs(400);
+    const ok = await driver.screenCap(path);
+    logW79('SHOT:' + path + ' ok=' + String(ok));
+  } catch (err) {
+    logW79('SHOT:' + path + ' err=' + String(err));
+  }
+}
+
+async function tryFindId(driver: Driver, id: string, timeoutMs: number): Promise<Component | undefined> {
+  try {
+    const found = await driver.waitForComponent(ON.id(id), timeoutMs);
+    return found ?? undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
+
+async function waitForGone(driver: Driver, id: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const found = await driver.findComponent(ON.id(id));
+    if (!found) return;
+    await driver.delayMs(150);
+  }
+}
+
+async function dismissPermissionDialogs(driver: Driver): Promise<void> {
+  const ids: readonly string[] = ['permission_dialog_allow_button', 'Paf.Permission.button_confirm'];
+  for (let round = 0; round < 3; round++) {
+    let clicked = false;
+    for (const id of ids) {
+      const btn = await tryFindId(driver, id, 400);
+      if (btn) {
+        try {
+          await btn.click();
+          await driver.delayMs(350);
+          clicked = true;
+        } catch (_) {}
+      }
+    }
+    if (!clicked) break;
+  }
+}
+
+async function launchDemo(driver: Driver, bundleName: string): Promise<void> {
+  const delegator = abilityDelegatorRegistry.getAbilityDelegator();
+  await delegator.startAbility({
+    bundleName,
+    moduleName: 'entry',
+    abilityName: 'EntryAbility'
+  });
+  await driver.delayMs(1200);
+  await dismissPermissionDialogs(driver);
+  const demoBtn = await tryFindId(driver, 'welcome.demo', 5000);
+  if (demoBtn) {
+    await demoBtn.click();
+    await driver.delayMs(900);
+    await dismissPermissionDialogs(driver);
+    let tourBtn = await tryFindId(driver, 'tour.demo', 2500);
+    if (!tourBtn) {
+      try {
+        const size = await driver.getDisplaySize();
+        const x = Math.floor(size.x / 2);
+        await driver.swipe(x, Math.floor(size.y * 0.7), x, Math.floor(size.y * 0.35), 1200);
+        await driver.delayMs(300);
+      } catch (_) {}
+      tourBtn = await tryFindId(driver, 'tour.demo', 2500);
+    }
+    if (tourBtn) {
+      await tourBtn.click();
+      await driver.delayMs(1200);
+      await dismissPermissionDialogs(driver);
+    }
+  }
+  const paletteTrigger = await tryFindId(driver, 'shell.quick.palette', 10000);
+  expect(paletteTrigger !== undefined).assertTrue();
+}
+
+async function openPalette(driver: Driver, query: string): Promise<boolean> {
+  await waitForGone(driver, 'quick.palette.sheet', 3000);
+  for (let i = 0; i < 4; i++) {
+    const closeTask = await tryFindId(driver, 'core_tasks.detail.close', 300);
+    if (closeTask) {
+      await closeTask.click();
+      await waitForGone(driver, 'core_tasks.detail.close', 2500);
+    }
+    const closeAct = await tryFindId(driver, 'activity.close', 300);
+    if (closeAct) {
+      await closeAct.click();
+      await waitForGone(driver, 'activity.close', 2500);
+    }
+    const trigger = await tryFindId(driver, 'shell.quick.palette', 1000);
+    if (trigger) {
+      await trigger.click();
+      break;
+    }
+    const back = await tryFindId(driver, 'shell.back', 700);
+    if (back) {
+      await back.click();
+      await driver.delayMs(350);
+    }
+  }
+  const sheet = await tryFindId(driver, 'quick.palette.sheet', 5000);
+  if (!sheet) return false;
+  const search = await tryFindId(driver, 'quick.palette.search', 4000);
+  if (!search) return false;
+  if (query.length > 0) {
+    try {
+      await search.inputText(query, { paste: true, addition: false });
+    } catch (_) {
+      await search.inputText(query);
+    }
+    await driver.delayMs(400);
+  }
+  return true;
+}
+
+export default function wave79AcceptanceTests(): void {
+  describe('Wave79CoreE2E', (): void => {
+    it('verifies_waves_66_to_78_core_contracts_on_api26', 0, (): void => {
+      // Wave 71: VisualMorphMatrix + WCAG AA contrast
+      const slab = resolveMorphVisualMetricsFromBand('slab', 'standard', true, false);
+      const tri = resolveMorphVisualMetricsFromBand('tri_fold', 'standard', false, true);
+      expect(tri.maxReadingWidthVp >= slab.maxReadingWidthVp).assertTrue();
+      expect(meetsWcagAA('#FF000000', '#FFFFFFFF', false)).assertTrue();
+
+      // Wave 67: Three-pane budget
+      const budget3 = solveThreePaneBudget({
+        windowWidthVp: 1080,
+        railWidthVp: 64,
+        preferredMasterWidthVp: 260,
+        masterMinVp: 220,
+        masterMaxVp: 340,
+        detailMinVp: 360,
+        preferredInspectorWidthVp: 320,
+        inspectorMinVp: 260,
+        inspectorMaxVp: 420,
+        wantsInspector: true,
+        supportsInspector: true,
+        userCollapsed: false
+      });
+      expect(budget3.masterWidth + budget3.detailWidth + budget3.inspectorWidth <= 1080).assertTrue();
+      expect(budget3.detailWidth >= 360).assertTrue();
+
+      // Wave 68: HoverFlexContinuity
+      const hover = resolveHoverFlexLayout({
+        hoverMode: true,
+        windowHeightVp: 760,
+        creaseTopVp: 370,
+        creaseHeightVp: 20,
+        keyboardHeightVp: 0,
+        safeTopVp: 24,
+        safeBottomVp: 16
+      });
+      expect(hover.active).assertTrue();
+      expect(resolveFoldTargetKey(['s1', 's2'], 's2', 's1')).assertEqual('s2');
+
+      // Wave 70/71: PeripheralInput SourceTool enum alignment (API 26)
+      expect(ARKUI_SOURCE_TOOL_MOUSE).assertEqual(3);
+      expect(ARKUI_SOURCE_TOOL_TOUCHPAD).assertEqual(4);
+      expect(isPrecisionPointer(classifyPointerSource(ARKUI_SOURCE_TOOL_MOUSE, ARKUI_SOURCE_TYPE_MOUSE))).assertTrue();
+
+      // Wave 73/75: WidgetCards + ContinuationState + HarmonyShare redaction
+      expect(sanitizeWidgetId('ok_id-1')).assertEqual('ok_id-1');
+      expect(extractSafeWidgetProvider('https://evil.example/x')).assertEqual('');
+      expect(containsSensitiveShareData('Bearer sk-1234567890abcdef1234567890')).assertTrue();
+      expect(isSafeHarmonyShareFileUri('file://docs/other/secret.txt', 'com.example.persona.harmony')).assertFalse();
+      const encoded = encodeContinuationState({
+        section: 1,
+        routeKind: 'session',
+        machineId: 'm1',
+        sessionId: 's1',
+        draftPreview: 'hello',
+        workbenchTab: 0,
+        inspectorOpen: true,
+        demoMode: false,
+        profileScope: 'scope-a',
+        managerId: 'mgr-1'
+      });
+      const decoded = decodeContinuationState(encoded);
+      expect(decoded !== undefined).assertTrue();
+      expect(decoded?.version).assertEqual(2);
+      expect(decoded?.inspectorOpen).assertTrue();
+
+      // Wave 77: MainChatBackgroundDetach timestamp ordering
+      const t1 = normalizeTimestampToIso('2026-12-20T10:00:00.000000001Z');
+      const t2 = normalizeTimestampToIso('2026-12-20T10:00:00.000000002Z');
+      expect(compareIsoNano(t2, t1) > 0).assertTrue();
+
+      // Wave 78: RuntimeMemoryBudget + caches
+      const crit = planMemoryTrim(2, 3, false);
+      expect(crit.tier).assertEqual('critical');
+      expect(crit.renderCacheTargetBytes).assertEqual(0);
+      expect(resolveListCachedCount('transcript', 3, 'critical')).assertEqual(1);
+
+      const lru = new BoundedLruMap<string, number>(2);
+      lru.set('a', 1);
+      lru.set('b', 2);
+      expect(lru.get('a')).assertEqual(1);
+      lru.set('c', 3);
+      expect(lru.has('b')).assertFalse();
+
+      const rc = new MarkdownRenderMemoryCache(300, 4);
+      expect(rc.storeSuccessChecked({ key: 'bad', kind: 'inlineMath', widthVp: 1, heightVp: 1, byteCost: Number.NaN }).admitted).assertFalse();
+      expect(rc.storeSuccessChecked({ key: 'big', kind: 'mermaid', widthVp: 1, heightVp: 1, byteCost: 301 }).admitted).assertFalse();
+      expect(rc.byteSize()).assertEqual(0);
+
+      const mc = new ConversationMarkdownCache();
+      mc.parse('keep', false);
+      let limitStr = '';
+      for (let i = 0; i < 128 * 1024; i++) limitStr += 'x';
+      expect(mc.parse(limitStr, true).length >= 1).assertTrue();
+      expect(mc.entryCount()).assertEqual(1);
+    });
+  });
+
+  describe('Wave79VisualAcceptance', (): void => {
+    it('verifies_live_ui_surfaces_repeat_rebinding_and_captures_screenshots', 0, async (): Promise<void> => {
+      if (fixtureArgument('wave79Visual') !== '1') {
+        logW79('skipped: pass -s wave79Visual 1');
+        return;
+      }
+      const driver = Driver.create();
+      const args = abilityDelegatorRegistry.getArguments();
+      const bundleName = args.bundleName || 'com.example.persona.harmony';
+      await launchDemo(driver, bundleName);
+
+      if (fixtureArgument('cardDark') === '1') {
+        if (await openPalette(driver, 'Dark')) {
+          const themeItem = await tryFindId(driver, 'quick.palette.item.action:toggle_theme', 5000);
+          if (themeItem) {
+            await themeItem.click();
+            await waitForGone(driver, 'quick.palette.sheet', 4000);
+            await driver.delayMs(550);
+          }
+        }
+      }
+
+      // 01: Main chat
+      await captureW79Shot(driver, '01_main_chat');
+
+      // Wide/unfolded inspector check (Mate X7)
+      const inspToggle = await tryFindId(driver, 'fold.inspector.toggle', 1500);
+      if (inspToggle) {
+        const alreadyOpen = await tryFindId(driver, 'fold.inspector.panel', 500);
+        if (!alreadyOpen) {
+          await inspToggle.click();
+          await driver.delayMs(500);
+        }
+        const panel = await tryFindId(driver, 'fold.inspector.panel', 2500);
+        logW79('fold.inspector.panel present=' + String(panel !== undefined));
+        await captureW79Shot(driver, '06_wide_workspace');
+      }
+
+      // 02: CoreTasks list + live RepeatItem rebinding + @Computed displayedTasks search invalidation
+      const openedTodosPalette = await openPalette(driver, 'Todos');
+      expect(openedTodosPalette).assertTrue();
+      const todosItem = await tryFindId(driver, 'quick.palette.item.workspace:todos', 5000);
+      expect(todosItem !== undefined).assertTrue();
+      await todosItem!.click();
+      await waitForGone(driver, 'quick.palette.sheet', 4000);
+      await driver.delayMs(600);
+      await captureW79Shot(driver, '02_core_tasks_list');
+
+      // Open task A -> verify workflow -> close -> open task B -> verify PR auth notice
+      const releaseRow = await tryFindId(driver, 'core_tasks.row.demo-todo-release', 6000);
+      expect(releaseRow !== undefined).assertTrue();
+      await releaseRow!.click();
+      await driver.delayMs(500);
+      const wf = await tryFindId(driver, 'core_tasks.detail.workflow', 6000);
+      expect(wf !== undefined).assertTrue();
+      const closeRelease = await tryFindId(driver, 'core_tasks.detail.close', 1500);
+      if (closeRelease) {
+        await closeRelease.click();
+        await waitForGone(driver, 'core_tasks.detail.close', 4000);
+        await driver.delayMs(400);
+      }
+
+      const docsRow = await tryFindId(driver, 'core_tasks.row.demo-todo-docs', 6000);
+      expect(docsRow !== undefined).assertTrue();
+      await docsRow!.click();
+      await driver.delayMs(500);
+      const notice = await tryFindId(driver, 'core_tasks.detail.delivery_pr_auth_notice', 6000);
+      expect(notice !== undefined).assertTrue();
+      const closeDocs = await tryFindId(driver, 'core_tasks.detail.close', 1500);
+      if (closeDocs) {
+        await closeDocs.click();
+        await waitForGone(driver, 'core_tasks.detail.close', 4000);
+        await driver.delayMs(400);
+      }
+
+      // Live search invalidation check
+      const searchBox = await tryFindId(driver, 'core_tasks.search', 3000);
+      if (searchBox) {
+        try {
+          await searchBox.inputText('docs', { paste: true, addition: false });
+        } catch (_) {
+          await searchBox.inputText('docs');
+        }
+        await driver.delayMs(500);
+        await captureW79Shot(driver, '03_core_tasks_search');
+        try {
+          await searchBox.clearText();
+          await driver.delayMs(400);
+        } catch (_) {}
+      }
+
+      // 04: Agents list
+      if (await openPalette(driver, 'Agents')) {
+        const agentsItem = await tryFindId(driver, 'quick.palette.item.workspace:agents', 4000);
+        if (agentsItem) {
+          await agentsItem.click();
+          await waitForGone(driver, 'quick.palette.sheet', 4000);
+          await driver.delayMs(550);
+          await captureW79Shot(driver, '04_agents_list');
+        }
+      }
+
+      // 05: Background Activity sheet (if reachable in demo)
+      const bgTrigger = (await tryFindId(driver, 'inbox-background-activity', 1000)) ??
+        (await tryFindId(driver, 'background-activity-menu', 800));
+      if (bgTrigger) {
+        await bgTrigger.click();
+        await driver.delayMs(600);
+        const scroll = await tryFindId(driver, 'activity.scroll', 4000);
+        logW79('activity.scroll present=' + String(scroll !== undefined));
+        await captureW79Shot(driver, '05_background_activity');
+        const closeAct = await tryFindId(driver, 'activity.close', 1200);
+        if (closeAct) {
+          await closeAct.click();
+          await waitForGone(driver, 'activity.close', 2500);
+        }
+      } else {
+        logW79('optional background-activity trigger not visible in current posture');
+      }
+    });
+  });
+}
