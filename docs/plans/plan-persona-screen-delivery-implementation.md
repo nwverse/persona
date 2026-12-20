@@ -688,6 +688,15 @@ var (
 func streamHelperTarget() string       { return filepath.Join(screenport.HelperCopyDir(), streamHelperName()) }
 func streamHelperSidecarPath() string { return streamHelperTarget() + ".json" }
 
+// streamHelperStagedName is the unpacked binary's name before it is swapped in. It ends in .exe on Windows so the
+// self-identification step can run it.
+func streamHelperStagedName() string {
+	if runtime.GOOS == "windows" {
+		return "." + streamHelperBase + ".new.exe"
+	}
+	return "." + streamHelperBase + ".new"
+}
+
 // InstallHelper answers screen.helper_install.
 func (s *Service) InstallHelper(ctx context.Context, params json.RawMessage) (any, error) {
 	if !streamHelperSupported() {
@@ -729,8 +738,10 @@ func streamHelperInstall(ctx context.Context, src streamInstallSource) (streamHe
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return streamHelperState{}, &rpc.Error{Code: "install_failed", Message: err.Error()}
 	}
-	archive := filepath.Join(dir, "."+streamHelperName()+".download")
-	staged := filepath.Join(dir, "."+streamHelperName()+".new")
+	// The staged binary keeps an .exe suffix: Windows only executes files whose name ends in .exe, and the
+	// self-identification step runs it before it is swapped in.
+	archive := filepath.Join(dir, "."+streamHelperBase+".download.gz")
+	staged := filepath.Join(dir, streamHelperStagedName())
 	defer os.Remove(archive)
 	defer os.Remove(staged)
 
