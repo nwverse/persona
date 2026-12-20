@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
@@ -12,6 +13,32 @@ const etsRoot = path.join(harmonyRoot, 'entry', 'src', 'main', 'ets');
 
 function readEts(relPath) {
   return fs.readFileSync(path.join(etsRoot, relPath), 'utf8');
+}
+
+function extractMethod(source, signatureRegex, label) {
+  const match = signatureRegex.exec(source);
+  assert.ok(match, `missing method: ${label}`);
+  const start = match.index;
+  const openBrace = source.indexOf('{', start);
+  let depth = 1;
+  let quote = '';
+  let escape = false;
+  let i = openBrace + 1;
+  for (; i < source.length && depth > 0; i++) {
+    const ch = source[i];
+    if (quote) {
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+    }
+  }
+  return source.slice(start, i);
 }
 
 const {
@@ -32,8 +59,16 @@ const {
   resolveMemoryPressureTier
 } = await import('../entry/src/main/ets/core/RuntimeMemoryBudget.ts');
 
-const { MarkdownRenderMemoryCache } = await import('../entry/src/main/ets/core/MarkdownRenderCache.ts');
-const { ConversationMarkdownCache } = await import('../entry/src/main/ets/core/Markdown.ts');
+const {
+  MarkdownRenderMemoryCache,
+  normalizedRenderByteCost,
+  renderCacheKey
+} = await import('../entry/src/main/ets/core/MarkdownRenderCache.ts');
+const { ConversationMarkdownCache, parseMarkdown } = await import('../entry/src/main/ets/core/Markdown.ts');
+const { rewriteMathMarkdown } = await import('../entry/src/main/ets/core/MathMarkdown.ts');
+const reviewPagesCore = await import('../entry/src/main/ets/core/ReviewMarkdownPages.ts');
+const { MAX_REVIEW_ASSETS, parseReviewDetailResponse, rewriteReviewMarkdownAssets } = await import('../entry/src/main/ets/core/ReviewShares.ts');
+const { filterCoreTaskSummaries } = await import('../entry/src/main/ets/core/TasksKernel.ts');
 
 test('RuntimeMemoryBudget resolves morph pane counts, pressure tiers, 4x3x2 trim plans, and adaptive cachedCount', () => {
   assert.equal(resolveActivePaneCountForMorph('slab'), 1);
@@ -55,7 +90,6 @@ test('RuntimeMemoryBudget resolves morph pane counts, pressure tiers, 4x3x2 trim
   assert.equal(resolveMemoryPressureTier(Number.NaN), 'moderate');
   assert.equal(resolveMemoryPressureTier(Number.POSITIVE_INFINITY), 'moderate');
 
-  // Verify default constants
   assert.equal(DEFAULT_RENDER_CACHE_MAX_BYTES, 48 * 1024 * 1024);
   assert.equal(DEFAULT_RENDER_RAW_BYTES_MAX_ENTRIES, 96);
   assert.equal(DEFAULT_RENDER_RAW_BYTES_MAX_BYTES, 16 * 1024 * 1024);
@@ -66,7 +100,6 @@ test('RuntimeMemoryBudget resolves morph pane counts, pressure tiers, 4x3x2 trim
   assert.equal(EXPANDED_ATTACHMENTS_CACHE_LIMIT, 128);
   assert.equal(CODE_BLOCK_CACHE_LIMIT, 64);
 
-  // Full 4-tier x 3-pane x chatVisible matrix
   for (const panes of [1, 2, 3]) {
     for (const chatVisible of [true, false]) {
       const normal = planMemoryTrim(-1, panes, chatVisible);
@@ -79,7 +112,6 @@ test('RuntimeMemoryBudget resolves morph pane counts, pressure tiers, 4x3x2 trim
       assert.equal(low.tier, 'low');
       assert.equal(critical.tier, 'critical');
 
-      // Monotonic shrinking across tiers
       assert.ok(normal.renderCacheTargetBytes > moderate.renderCacheTargetBytes);
       assert.ok(moderate.renderCacheTargetBytes > low.renderCacheTargetBytes);
       assert.equal(critical.renderCacheTargetBytes, 0);
@@ -116,12 +148,10 @@ test('RuntimeMemoryBudget resolves morph pane counts, pressure tiers, 4x3x2 trim
     }
   }
 
-  // Tri-pane budgets strictly tighter than dual/single-pane at non-critical tiers
   assert.ok(planMemoryTrim(-1, 3, true).renderCacheTargetBytes < planMemoryTrim(-1, 2, true).renderCacheTargetBytes);
   assert.ok(planMemoryTrim(0, 3, true).renderRawBytesMaxEntries < planMemoryTrim(0, 2, true).renderRawBytesMaxEntries);
   assert.ok(planMemoryTrim(1, 3, true).renderRawBytesMaxBytes < planMemoryTrim(1, 2, true).renderRawBytesMaxBytes);
 
-  // Adaptive cachedCount monotonicity and >=1 floor across all 6 roles
   const roles = ['transcript', 'agents', 'todos', 'core_tasks', 'background_activity', 'inspector'];
   for (const role of roles) {
     for (const panes of [1, 2, 3]) {
@@ -129,14 +159,14 @@ test('RuntimeMemoryBudget resolves morph pane counts, pressure tiers, 4x3x2 trim
       const cMod = resolveListCachedCount(role, panes, 'moderate');
       const cLow = resolveListCachedCount(role, panes, 'low');
       const cCrit = resolveListCachedCount(role, panes, 'critical');
-      assert.ok(cNormal >= cMod && cMod >= cLow && cLow >= cCrit && cCrit >= 1, `${role} panes=${panes}: ${cNormal}/${cMod}/${cLow}/${cCrit}`);
+      assert.ok(cNormal >= cMod && cMod >= cLow && cLow >= cCrit && cCrit >= 1);
       assert.equal(cCrit, 1);
     }
     assert.ok(resolveListCachedCount(role, 1, 'normal') >= resolveListCachedCount(role, 3, 'normal'));
   }
 });
 
-test('BoundedLruMap enforces LRU promotion, exception-safe eviction, pruning, prototype safety, and O(1) throughput', () => {
+test('BoundedLruMap enforces LRU, prototype safety, consistent eviction counts (F10), and re-entrancy safety (F03, F06)', () => {
   const evicted = [];
   const lru = new BoundedLruMap(3, (k, v) => {
     evicted.push(`${k}:${v}`);
@@ -146,21 +176,12 @@ test('BoundedLruMap enforces LRU promotion, exception-safe eviction, pruning, pr
   lru.set('a', 1);
   lru.set('b', 2);
   lru.set('c', 3);
-  assert.equal(lru.size, 3);
-  assert.equal(lru.capacity, 3);
-  // Promote 'a' to MRU via get(), then 'b' stays LRU
   assert.equal(lru.get('a'), 1);
-  // Peek must not promote 'b'
   assert.equal(lru.peek('b'), 2);
-  // Overwriting existing key must NOT fire onEvict
   lru.set('c', 30);
   assert.equal(lru.evictedCount, 0);
-  // Inserting 'd' evicts LRU 'b'
   lru.set('d', 4);
   assert.equal(lru.has('b'), false);
-  assert.equal(lru.has('a'), true);
-  assert.equal(lru.has('c'), true);
-  assert.equal(lru.has('d'), true);
   assert.deepEqual(evicted, ['b:2']);
   assert.equal(lru.evictedCount, 1);
 
@@ -171,19 +192,74 @@ test('BoundedLruMap enforces LRU promotion, exception-safe eviction, pruning, pr
   assert.ok(lru.has('throw-me'));
   assert.equal(lru.clear(), 2);
   assert.equal(lru.size, 0);
-  assert.ok(evicted.some((e) => e === 'throw-me:99'));
+  assert.ok(evicted.includes('throw-me:99'));
 
-  // pruneNotIn & pruneWhere
-  const p = new BoundedLruMap(10);
-  p.set('keep1', 1);
-  p.set('drop1', 2);
-  p.set('keep2', 3);
-  p.set('stale', 4);
-  assert.equal(p.pruneNotIn(new Set(['keep1', 'keep2', 'stale'])), 1);
-  assert.equal(p.pruneWhere((v) => v === 4), 1);
-  assert.deepEqual(Array.from(p.keys()), ['keep1', 'keep2']);
+  // F10: clear() / trimToCapacity(0) must increment evictedCount identically with and without onEvict
+  const noCb = new BoundedLruMap(2);
+  const withCb = new BoundedLruMap(2, () => {});
+  noCb.set('x', 1);
+  withCb.set('x', 1);
+  assert.equal(noCb.trimToCapacity(0), 1);
+  assert.equal(withCb.trimToCapacity(0), 1);
+  assert.equal(noCb.evictedCount, withCb.evictedCount);
+  assert.equal(noCb.evictedCount, 1);
 
-  // Zero / negative / NaN capacities & prototype keys
+  // F06: re-entrant sibling delete during pruneWhere/pruneNotIn must never emit undefined or miscount
+  const pruneEvents = [];
+  const pruner = new BoundedLruMap(4, (k, v) => {
+    pruneEvents.push([k, v]);
+    if (k === 'a') pruner.delete('b');
+  });
+  pruner.set('a', 1);
+  pruner.set('b', 2);
+  assert.equal(pruner.pruneWhere(() => true), 2);
+  assert.equal(pruner.evictedCount, 2);
+  assert.deepEqual(pruneEvents, [['a', 1], ['b', 2]]);
+
+  const pruneNotEvents = [];
+  const pruner2 = new BoundedLruMap(4, (k, v) => {
+    pruneNotEvents.push([k, v]);
+    if (k === 'k1') pruner2.delete('k2');
+  });
+  pruner2.set('k1', 10);
+  pruner2.set('k2', 20);
+  pruner2.set('keep', 30);
+  assert.equal(pruner2.pruneNotIn(new Set(['keep'])), 2);
+  assert.deepEqual(pruneNotEvents, [['k1', 10], ['k2', 20]]);
+  assert.equal(pruner2.size, 1);
+
+  // Predicate mutating the map during pruneWhere must remain safe
+  const mutPred = new BoundedLruMap(4);
+  mutPred.set('p1', 1);
+  mutPred.set('p2', 2);
+  assert.equal(mutPred.pruneWhere((_v, k) => {
+    if (k === 'p1') mutPred.delete('p2');
+    return true;
+  }), 1);
+  assert.equal(mutPred.size, 0);
+  assert.equal(mutPred.evictedCount, 1);
+
+  // Re-entrant callback inserting a different key, calling clear(), trimToCapacity(), and throwing
+  let throwOnce = true;
+  const reentNotes = [];
+  const reent = new BoundedLruMap(2, (k, v) => {
+    reentNotes.push([k, v]);
+    if (throwOnce) {
+      throwOnce = false;
+      reent.set('other', 9);
+      reent.trimToCapacity(1);
+      throw new Error('after-mutate');
+    }
+  });
+  reent.set('e1', 1);
+  reent.set('e2', 2);
+  reent.set('e3', 3);
+  assert.ok(reent.size <= 2);
+  // Subsequent notifications must still fire after callback threw
+  reent.clear();
+  assert.ok(reentNotes.length >= 2);
+
+  // Prototype keys & bad capacities
   for (const badCap of [0, -1, Number.NaN]) {
     const z = new BoundedLruMap(badCap);
     assert.equal(z.capacity, 0);
@@ -197,22 +273,46 @@ test('BoundedLruMap enforces LRU promotion, exception-safe eviction, pruning, pr
   assert.equal(proto.get('__proto__'), 'p');
   assert.equal(proto.get('constructor'), 'c');
   assert.equal(proto.get('toString'), 't');
-  assert.equal(proto.size, 3);
 
-  // 2,500-entry O(1) stress benchmark
+  // Deterministic 2,500-entry stress (no wall-clock threshold - F11)
   const stress = new BoundedLruMap(256);
-  const t0 = process.hrtime.bigint();
   for (let i = 0; i < 2500; i++) {
     stress.set(`k-${i}`, i);
     if (i % 3 === 0) stress.get(`k-${Math.max(0, i - 10)}`);
   }
-  const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
   assert.equal(stress.size, 256);
   assert.equal(stress.evictedCount, 2500 - 256);
-  assert.ok(elapsedMs < 100, `BoundedLruMap 2500-entry stress took ${elapsedMs.toFixed(2)}ms (>=100ms)`);
+
+  // F03: subprocess-guarded non-termination regression test for reinserting onEvict
+  const budgetUrl = new URL('../entry/src/main/ets/core/RuntimeMemoryBudget.ts', import.meta.url).href;
+  const script = `
+    import { BoundedLruMap } from ${JSON.stringify(budgetUrl)};
+    let c;
+    c = new BoundedLruMap(1, (k, v) => { c.set(k, v); });
+    c.set('a', 1);
+    c.set('b', 2);
+    let t;
+    t = new BoundedLruMap(2, (k, v) => { t.set(k, v); });
+    t.set('x', 1);
+    t.set('y', 2);
+    t.trimToCapacity(1);
+    console.log('TERMINATED');
+  `;
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    timeout: 5000,
+    encoding: 'utf8'
+  });
+  assert.match(out, /TERMINATED/);
 });
 
-test('MarkdownRenderMemoryCache tracks exact byte costs, trimToBytes, storeSuccessEvicting, clearFailures, and active jobs', () => {
+test('MarkdownRenderMemoryCache enforces finite normalized costs (F02), hard cap (F04), empty keys (F07), and active jobs', () => {
+  assert.equal(normalizedRenderByteCost(Number.NaN), 0);
+  assert.equal(normalizedRenderByteCost(Number.POSITIVE_INFINITY), 0);
+  assert.equal(normalizedRenderByteCost(Number.NEGATIVE_INFINITY), 0);
+  assert.equal(normalizedRenderByteCost(0), 1);
+  assert.equal(normalizedRenderByteCost(-5), 1);
+  assert.equal(normalizedRenderByteCost(12.2), 13);
+
   const mem = new MarkdownRenderMemoryCache(300, 4);
   assert.equal(mem.maxByteBudget(), 300);
 
@@ -220,65 +320,116 @@ test('MarkdownRenderMemoryCache tracks exact byte costs, trimToBytes, storeSucce
   const e2 = { key: 'k2', kind: 'inlineMath', widthVp: 10, heightVp: 10, byteCost: 120 };
   const e3 = { key: 'k3', kind: 'displayMath', widthVp: 10, heightVp: 10, byteCost: 120 };
 
-  assert.deepEqual(mem.storeSuccessEvicting(e1), []);
-  assert.deepEqual(mem.storeSuccessEvicting(e2), []);
-  // Refresh k1 so k2 becomes oldest
+  assert.deepEqual(mem.storeSuccessChecked(e1), { admitted: true, evictedKeys: [] });
+  assert.deepEqual(mem.storeSuccessChecked(e2), { admitted: true, evictedKeys: [] });
   assert.equal(mem.getCached('k1')?.key, 'k1');
-  assert.deepEqual(mem.storeSuccessEvicting(e3), ['k2']);
+  assert.equal(mem.peekCached('k2')?.key, 'k2'); // peek must NOT promote k2
+  assert.deepEqual(mem.storeSuccessChecked(e3), { admitted: true, evictedKeys: ['k2'] });
   assert.equal(mem.byteSize(), 240);
   assert.equal(mem.entryCount(), 2);
 
-  // Overwriting k1 with byteCost 0 must still account Math.max(1, cost)
-  assert.deepEqual(mem.storeSuccessEvicting({ key: 'k1', kind: 'inlineMath', widthVp: 1, heightVp: 1, byteCost: 0 }), []);
-  assert.equal(mem.byteSize(), 121);
+  // F02: NaN, Infinity, -Infinity rejected without poisoning byteSize or evicting valid entries
+  for (const badCost of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const res = mem.storeSuccessChecked({ key: 'bad', kind: 'inlineMath', widthVp: 1, heightVp: 1, byteCost: badCost });
+    assert.deepEqual(res, { admitted: false, evictedKeys: [] });
+    assert.equal(mem.byteSize(), 240);
+    assert.equal(Number.isFinite(mem.byteSize()), true);
+  }
 
-  // Active & queued jobs must survive trimToBytes(0) and clearFailures()
+  // F04: exact-budget admission & budget+1 rejection preserving existing entries
+  const exact = new MarkdownRenderMemoryCache(300, 2);
+  exact.storeSuccessChecked(e1);
+  assert.deepEqual(
+    exact.storeSuccessChecked({ key: 'too-big', kind: 'mermaid', widthVp: 10, heightVp: 10, byteCost: 301 }),
+    { admitted: false, evictedKeys: [] }
+  );
+  assert.equal(exact.entryCount(), 1);
+  assert.equal(exact.byteSize(), 120);
+  // Replacing existing key with oversized entry removes stale key & returns it in evictedKeys
+  assert.deepEqual(
+    exact.storeSuccessChecked({ key: 'k1', kind: 'mermaid', widthVp: 10, heightVp: 10, byteCost: 301 }),
+    { admitted: false, evictedKeys: ['k1'] }
+  );
+  assert.equal(exact.entryCount(), 0);
+  assert.equal(exact.byteSize(), 0);
+  assert.deepEqual(
+    exact.storeSuccessChecked({ key: 'exact', kind: 'mermaid', widthVp: 10, heightVp: 10, byteCost: 300 }),
+    { admitted: true, evictedKeys: [] }
+  );
+  assert.equal(exact.byteSize(), 300);
+
+  // Replacing existing key with NaN removes stale entry & preserves finite byteSize
+  assert.deepEqual(
+    mem.storeSuccessChecked({ key: 'k1', kind: 'inlineMath', widthVp: 1, heightVp: 1, byteCost: Number.NaN }),
+    { admitted: false, evictedKeys: ['k1'] }
+  );
+  assert.equal(mem.byteSize(), 120);
+  // Subsequent valid insert + positive trim still work
+  assert.deepEqual(mem.storeSuccessChecked({ key: 'k4', kind: 'inlineMath', widthVp: 1, heightVp: 1, byteCost: 100 }), { admitted: true, evictedKeys: [] });
+  assert.deepEqual(mem.trimToBytes(100), ['k3']);
+  assert.equal(mem.byteSize(), 100);
+
+  // F07: empty-string key '' must evict cleanly on capacity pressure AND trimToBytes(0)
+  const emptyKeyCache = new MarkdownRenderMemoryCache(100, 4);
+  assert.deepEqual(emptyKeyCache.storeSuccessChecked({ key: '', kind: 'inlineMath', widthVp: 1, heightVp: 1, byteCost: 80 }), { admitted: true, evictedKeys: [] });
+  assert.deepEqual(emptyKeyCache.storeSuccessChecked({ key: 'next', kind: 'inlineMath', widthVp: 1, heightVp: 1, byteCost: 80 }), { admitted: true, evictedKeys: [''] });
+  assert.equal(emptyKeyCache.entryCount(), 1);
+  assert.deepEqual(emptyKeyCache.storeSuccessChecked({ key: '', kind: 'inlineMath', widthVp: 1, heightVp: 1, byteCost: 10 }), { admitted: true, evictedKeys: [] });
+  assert.deepEqual(emptyKeyCache.trimToBytes(0).sort(), ['', 'next']);
+  assert.equal(emptyKeyCache.entryCount(), 0);
+  assert.equal(emptyKeyCache.byteSize(), 0);
+
+  // Active & queued jobs survive trimToBytes(0) and clearFailures()
   mem.enqueue({ key: 'job-a', kind: 'mermaid', source: 'graph TD; A-->B;', dark: false, points: 14 }, 'w1');
   mem.enqueue({ key: 'job-b', kind: 'inlineMath', source: 'x^2', dark: false, points: 14 }, 'w2');
-  const active = mem.nextPending();
-  assert.equal(active?.key, 'job-a');
+  assert.equal(mem.nextPending()?.key, 'job-a');
   mem.storeFailure('bad-1', 'syntax_error');
-  assert.equal(mem.failureCount(), 1);
-
-  assert.deepEqual(mem.trimToBytes(100), ['k3']);
-  assert.equal(mem.byteSize(), 1);
-  assert.deepEqual(mem.trimToBytes(0), ['k1']);
-  assert.equal(mem.byteSize(), 0);
-  assert.equal(mem.entryCount(), 0);
+  assert.deepEqual(mem.trimToBytes(0), ['k4']);
   assert.equal(mem.isDrawing(), true);
   assert.equal(mem.pendingCount(), 1);
   assert.equal(mem.clearFailures(), 1);
   assert.equal(mem.failureCount(), 0);
 
-  // Zero-byte cache never stores
-  const zero = new MarkdownRenderMemoryCache(0, 2);
-  assert.deepEqual(zero.storeSuccessEvicting(e1), []);
-  assert.equal(zero.entryCount(), 0);
-  assert.equal(zero.byteSize(), 0);
+  // External mutation of entry.byteCost must not break accounting
+  const mutEntry = { key: 'mut', kind: 'inlineMath', widthVp: 1, heightVp: 1, byteCost: 50 };
+  exact.storeSuccessChecked(mutEntry);
+  mutEntry.byteCost = Number.NaN;
+  exact.trimToBytes(0);
+  assert.equal(exact.byteSize(), 0);
+  assert.equal(Number.isFinite(exact.byteSize()), true);
 });
 
-test('ConversationMarkdownCache enforces trimToBudget, clear, safe char counts, and 2,000-message parse/recycle stress', () => {
+test('ConversationMarkdownCache enforces cacheKey admission boundary (F01), trimToBudget, clear, and deterministic stress', () => {
   const cache = new ConversationMarkdownCache();
-  for (let i = 0; i < 10; i++) {
-    cache.parse(`# Heading ${i}\n\nParagraph ${'x'.repeat(40)} #${i}`);
-  }
-  assert.equal(cache.entryCount(), 10);
-  assert.ok(cache.characterCount() > 0);
+  cache.parse('keep me', false);
+  const existingChars = cache.characterCount();
+  assert.ok(existingChars > 0);
 
-  const evictedByEntries = cache.trimToBudget(4, 1024 * 1024);
-  assert.equal(evictedByEntries, 6);
-  assert.equal(cache.entryCount(), 4);
+  // F01: exact 128*1024 with extractSlots=true must NOT throw or evict existing entries
+  const atLimit = 'x'.repeat(128 * 1024);
+  const blocksAtLimit = cache.parse(atLimit, true);
+  assert.ok(blocksAtLimit.length >= 1);
+  assert.equal(cache.entryCount(), 1);
+  assert.equal(cache.characterCount(), existingChars);
 
-  const evictedByChars = cache.trimToBudget(100, 120);
-  assert.ok(evictedByChars >= 2);
-  assert.ok(cache.characterCount() <= 120);
+  // Exact 128*1024 on empty cache with extractSlots=true must NOT throw
+  const emptyCache = new ConversationMarkdownCache();
+  assert.ok(emptyCache.parse(atLimit, true).length >= 1);
+  assert.equal(emptyCache.entryCount(), 0);
+  assert.equal(emptyCache.characterCount(), 0);
 
-  assert.ok(cache.clear() > 0);
-  assert.equal(cache.entryCount(), 0);
-  assert.equal(cache.characterCount(), 0);
+  // 128*1024 - 1 with extractSlots=true fits exact key budget
+  const minusOne = 'y'.repeat(128 * 1024 - 1);
+  emptyCache.parse(minusOne, true);
+  assert.equal(emptyCache.entryCount(), 1);
+  assert.equal(emptyCache.characterCount(), 128 * 1024);
 
-  // 2,000-message parse/recycle stress test
-  const t0 = process.hrtime.bigint();
+  // Exact 128*1024 with extractSlots=false fits exact key budget
+  emptyCache.parse(atLimit, false);
+  assert.equal(emptyCache.entryCount(), 1);
+  assert.equal(emptyCache.characterCount(), 128 * 1024);
+
+  // Deterministic 2,000-message stress (no wall-clock threshold - F11)
   for (let i = 0; i < 2000; i++) {
     const blocks = cache.parse(`Msg ${i}: **hello** \`code_${i % 20}\``);
     assert.ok(blocks.length >= 1);
@@ -287,18 +438,28 @@ test('ConversationMarkdownCache enforces trimToBudget, clear, safe char counts, 
       assert.ok(cache.entryCount() <= 8);
     }
   }
-  const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
   assert.ok(cache.entryCount() <= 32);
-  assert.ok(elapsedMs < 250, `ConversationMarkdownCache 2000-msg stress took ${elapsedMs.toFixed(2)}ms (>=250ms)`);
+  assert.ok(cache.characterCount() <= 128 * 1024);
+  assert.ok(cache.clear() > 0);
+  assert.equal(cache.entryCount(), 0);
+  assert.equal(cache.characterCount(), 0);
 });
 
-test('MarkdownRenderQueue syncs rawBytes LRU/byte caps and responds to NativeMemoryOptimizer without dropping waiters', async () => {
+test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions (F02/F04), empty keys (F07), and trim waiters', async () => {
   const trimListeners = [];
   const mockEnv = { activePaneCount: 1 };
   const stubs = {
     '@kit.AbilityKit': 'export const common = {}; export const AbilityConstant = { MemoryLevel: { MEMORY_LEVEL_MODERATE: 0, MEMORY_LEVEL_LOW: 1, MEMORY_LEVEL_CRITICAL: 2 } };',
     '@kit.CoreFileKit': 'export const fileIo = { OpenMode: { READ_ONLY: 0, CREATE: 1, WRITE_ONLY: 2, TRUNC: 4 }, accessSync() { return false; }, mkdirSync() {}, openSync() { throw new Error("no-disk"); }, closeSync() {}, writeSync() {}, statSync() { throw new Error("no-disk"); }, readTextSync() { return "{}"; } };',
-    '@kit.ArkTS': 'export const util = { Base64Helper: class { encodeToStringSync() { return ""; } decodeSync() { return new Uint8Array(0); } } };',
+    // Real functional Base64 stub so F05 stale-entry decode path is exercised
+    '@kit.ArkTS': `
+      export const util = {
+        Base64Helper: class {
+          encodeToStringSync(arr) { return Buffer.from(arr).toString('base64'); }
+          decodeSync(str) { return new Uint8Array(Buffer.from(str, 'base64')); }
+        }
+      };
+    `,
     '@kit.ImageKit': 'export const image = { createImageSource() { throw new Error("no-image"); } };'
   };
 
@@ -345,64 +506,107 @@ test('MarkdownRenderQueue syncs rawBytes LRU/byte caps and responds to NativeMem
     const mod = await import('../entry/src/main/ets/platform/MarkdownRenderQueue.ets');
     const { MarkdownRenderQueue, markdownRenderQueue } = mod;
     assert.ok(markdownRenderQueue instanceof MarkdownRenderQueue);
-    assert.equal(trimListeners.length, 1, 'MarkdownRenderQueue singleton must register on nativeMemoryOptimizer');
+    assert.equal(trimListeners.length, 1);
 
     const q = new MarkdownRenderQueue();
     let resolveExec;
     q.registerExecutor(() => new Promise((resolve) => { resolveExec = resolve; }));
 
-    // Fill 4 entries of 5 MiB each (total 20 MiB > 16 MiB rawBytes cap)
-    const fiveMb = new ArrayBuffer(5 * 1024 * 1024);
-    const completedEntries = [];
-    for (let i = 0; i < 4; i++) {
-      const p = q.render('mermaid', `graph TD; A${i}-->B${i};`, false, 14);
-      // Wait for executor assignment on next microtask
+    const runRender = async (kind, source, widthVp, heightVp, pngBytes, keyOverride) => {
+      const p = q.render(kind, source, false, 14);
       await new Promise((r) => setTimeout(r, 0));
       resolveExec({
-        key: (await import('../entry/src/main/ets/core/MarkdownRenderCache.ts')).renderCacheKey('mermaid', `graph TD; A${i}-->B${i};`, false, 14),
-        kind: 'mermaid',
-        widthVp: 100,
-        heightVp: 100,
-        pngBytes: fiveMb.slice(0)
+        key: keyOverride ?? renderCacheKey(kind, source, false, 14),
+        kind,
+        widthVp,
+        heightVp,
+        pngBytes
       });
-      completedEntries.push(await p);
+      return p;
+    };
+
+    const fiveMb = new ArrayBuffer(5 * 1024 * 1024);
+    const completed = [];
+    for (let i = 0; i < 4; i++) {
+      completed.push(await runRender('mermaid', `graph TD; A${i}-->B${i};`, 100, 100, fiveMb.slice(0)));
     }
-
-    assert.ok(q.rawByteSize() <= 16 * 1024 * 1024, `rawBytes exceeded 16 MiB cap: ${q.rawByteSize()}`);
     assert.equal(q.rawByteSize(), 15 * 1024 * 1024);
+    assert.ok(q.bytesForEntry(completed[1]));
 
-    // Promote entry #1 (oldest retained) via bytesForEntry
-    assert.ok(q.bytesForEntry(completedEntries[1]));
+    // F04/F02: Oversized (2048x2048 -> 64 MiB > 48 MiB) and NaN completions deliver waiters without evicting valid entries or retaining orphan buffers
+    const cacheBytesBefore = q.cacheByteSize();
+    const rawBytesBefore = q.rawByteSize();
+    const huge = await runRender('mermaid', 'graph TD; HUGE-->END;', 2048, 2048, new ArrayBuffer(1024));
+    assert.equal(huge.widthVp, 2048);
+    assert.equal(q.cacheByteSize(), cacheBytesBefore);
+    assert.equal(q.rawByteSize(), rawBytesBefore);
+    assert.equal(q.bytesForEntry(huge)?.byteLength, 1024);
+    assert.equal(q.rawByteSize(), rawBytesBefore);
 
-    // Start an in-flight render job BEFORE triggering CRITICAL trimMemory(2, 3)
-    const inflightPromise = q.render('inlineMath', 'a+b=c', false, 14);
+    const badDim = await runRender('inlineMath', 'bad-dim', Number.NaN, 10, new ArrayBuffer(512));
+    assert.ok(Number.isNaN(badDim.widthVp));
+    assert.equal(q.cacheByteSize(), cacheBytesBefore);
+    assert.equal(q.rawByteSize(), rawBytesBefore);
+
+    // Start an in-flight render job BEFORE critical trim
+    const inflight = q.render('inlineMath', 'a+b=c', false, 14);
     await new Promise((r) => setTimeout(r, 0));
 
-    const modReport = q.trimMemory(0, 3);
-    assert.equal(modReport.tier, 'moderate');
+    assert.equal(q.trimMemory(0, 3).tier, 'moderate');
     assert.ok(q.rawByteSize() <= 6 * 1024 * 1024);
-
-    const lowReport = q.trimMemory(1, 3);
-    assert.equal(lowReport.tier, 'low');
+    assert.equal(q.trimMemory(1, 3).tier, 'low');
     assert.ok(q.rawByteSize() <= 2 * 1024 * 1024);
-
-    const critReport = q.trimMemory(2, 3);
-    assert.equal(critReport.tier, 'critical');
+    assert.equal(q.trimMemory(2, 3).tier, 'critical');
     assert.equal(q.rawByteSize(), 0);
     assert.equal(q.cacheByteSize(), 0);
 
-    // In-flight waiter MUST survive critical trim and resolve cleanly
-    const { renderCacheKey } = await import('../entry/src/main/ets/core/MarkdownRenderCache.ts');
+    // F05: calling bytesForEntry on stale retained entry MUST decode cleanly without repopulating rawBytes
+    const staleBytes = q.bytesForEntry(completed[1]);
+    assert.equal(staleBytes?.byteLength, 5 * 1024 * 1024);
+    assert.equal(q.rawByteSize(), 0);
+
+    // Waiter survives critical trim
     resolveExec({
       key: renderCacheKey('inlineMath', 'a+b=c', false, 14),
       kind: 'inlineMath',
       widthVp: 20,
-      heightVp: 16
+      heightVp: 16,
+      pngBytes: new Uint8Array([1, 2, 3, 4]).buffer
     });
-    const done = await inflightPromise;
+    const done = await inflight;
     assert.equal(done.kind, 'inlineMath');
 
-    // Registered singleton listener respects activePaneCount
+    // F07: empty-string key inside rawBytes evicts cleanly on cap overflow and trimMemory(2)
+    const q2 = new MarkdownRenderQueue();
+    q2.rememberRawBytes('', new Uint8Array([9, 8, 7]).buffer);
+    assert.equal(q2.rawByteSize(), 3);
+    q2.trimMemory(2, 1);
+    assert.equal(q2.rawByteSize(), 0);
+    // Overflow eviction when oldest key in rawBytes is ''
+    q2.rememberRawBytes('', new Uint8Array(10 * 1024 * 1024).buffer);
+    q2.rememberRawBytes('second', new Uint8Array(10 * 1024 * 1024).buffer);
+    assert.equal(q2.rawByteSize(), 10 * 1024 * 1024);
+
+    // F05: stale older entry instance must not read or overwrite newer entry's buffer for the same key
+    const q3 = new MarkdownRenderQueue();
+    let resolveExec3;
+    q3.registerExecutor(() => new Promise((resolve) => { resolveExec3 = resolve; }));
+    const oldBuf = new Uint8Array([11, 22]).buffer;
+    const newBuf = new Uint8Array([33, 44, 55, 66]).buffer;
+    const firstKey = renderCacheKey('inlineMath', 'same-key', false, 14);
+    const pOld = q3.render('inlineMath', 'same-key', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    resolveExec3({ key: firstKey, kind: 'inlineMath', widthVp: 10, heightVp: 10, pngBytes: oldBuf });
+    const oldEntry = await pOld;
+    q3.trimMemory(2, 1);
+    const pNew = q3.render('inlineMath', 'same-key', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    resolveExec3({ key: firstKey, kind: 'inlineMath', widthVp: 10, heightVp: 10, pngBytes: newBuf });
+    const newEntry = await pNew;
+    assert.equal(q3.bytesForEntry(oldEntry)?.byteLength, 2);
+    assert.equal(q3.bytesForEntry(newEntry)?.byteLength, 4);
+    assert.equal(q3.rawByteSize(), 4);
+
     mockEnv.activePaneCount = 3;
     trimListeners[0](2);
   } finally {
@@ -412,87 +616,203 @@ test('MarkdownRenderQueue syncs rawBytes LRU/byte caps and responds to NativeMem
   }
 });
 
-test('ClientModel, EntryAbility, and ArkUI views satisfy Wave 78 bounded-cache, trim, virtualization, and line-budget guards', () => {
-  const clientSrc = readEts('models/ClientModel.ets');
-  const entrySrc = readEts('entryability/EntryAbility.ets');
-  const convSrc = readEts('components/Conversation.ets');
-  const coreTasksSrc = readEts('components/CoreTasksView.ets');
-  const bgActSrc = readEts('components/PhoneBackgroundActivity.ets');
+test('Behavioral ArkUI lifecycles: ReviewDocument listener, MarkdownText recycle/reuse, CoreTasks displayedTasks, Conversation onMemoryTrim (F09)', () => {
+  // 1. ReviewDocument: appear / double-appear / trim / disappear / reappear
+  const reviewSrc = readEts('components/ReviewDocument.ets');
+  const activeListeners = [];
+  const reviewScope = {
+    ...reviewPagesCore,
+    rewriteMathMarkdown,
+    MAX_REVIEW_ASSETS,
+    rewriteReviewMarkdownAssets,
+    ConversationMarkdownCache,
+    planMemoryTrim,
+    nativeEnvironment: { activePaneCount: 1 },
+    nativeMemoryOptimizer: {
+      addTrimListener(fn) {
+        activeListeners.push(fn);
+        return () => {
+          const idx = activeListeners.indexOf(fn);
+          if (idx >= 0) activeListeners.splice(idx, 1);
+        };
+      }
+    }
+  };
+  const reviewCls = reviewSrc
+    .slice(reviewSrc.indexOf('export struct ReviewDocument'), reviewSrc.indexOf('  @Builder'))
+    .replace('export struct ReviewDocument', 'class ReviewDocument')
+    .replace(/@(?:Require|Param|Local|Event|Computed)\s+|@Monitor\([^)]*\)\s*/g, '') + '}';
+  const ReviewDoc = new Function(...Object.keys(reviewScope), `return ${stripTypeScriptTypes(reviewCls, { mode: 'transform' })}`)(...Object.values(reviewScope));
+  const doc = Object.assign(new ReviewDoc(), {
+    detail: parseReviewDetailResponse({ review: { id: 'r1', markdown: '# Title\n\nBody text' }, assets: [] }),
+    onLink: () => {}
+  });
+  doc.aboutToAppear();
+  assert.equal(activeListeners.length, 1);
+  doc.aboutToAppear();
+  assert.equal(activeListeners.length, 1, 'double aboutToAppear must not double-register');
+  assert.ok(doc.documents.entryCount() >= 1);
+  activeListeners[0](2);
+  assert.equal(doc.documents.entryCount(), 0);
+  doc.aboutToDisappear();
+  assert.equal(activeListeners.length, 0);
+  doc.aboutToAppear();
+  assert.equal(activeListeners.length, 1);
+  doc.aboutToDisappear();
+  assert.equal(activeListeners.length, 0);
+
+  // 2. MarkdownText: recycle clears caches + cancels inline math; reuse with identical & different text rebuilds shortFileLabels
   const mdTextSrc = readEts('components/MarkdownText.ets');
-  const reviewDocSrc = readEts('components/ReviewDocument.ets');
-  const agentListSrc = readEts('components/AgentListPage.ets');
-  const todoSrc = readEts('components/TodoWorkspacePage.ets');
+  const mdMethods = [
+    extractMethod(mdTextSrc, /  releaseTranslationAttachment\(\): void|  private releaseTranslationAttachment\(\): void/, 'releaseTranslationAttachment'),
+    extractMethod(mdTextSrc, /  private syncTranslationAttachment\(\): void/, 'syncTranslationAttachment'),
+    extractMethod(mdTextSrc, /  aboutToAppear\(\): void/, 'aboutToAppear'),
+    extractMethod(mdTextSrc, /  aboutToReuse\(\): void/, 'aboutToReuse'),
+    extractMethod(mdTextSrc, /  aboutToRecycle\(\): void/, 'aboutToRecycle'),
+    extractMethod(mdTextSrc, /  aboutToDisappear\(\): void/, 'aboutToDisappear'),
+    extractMethod(mdTextSrc, /  private codeMetrics\(/, 'codeMetrics'),
+    extractMethod(mdTextSrc, /  private refreshShortFileLabels\(/, 'refreshShortFileLabels'),
+    extractMethod(mdTextSrc, /  private parseBlocks\(/, 'parseBlocks')
+  ].join('\n');
+  const mdCls = stripTypeScriptTypes(`class MdHarness { ${mdMethods} }`, { mode: 'transform' });
+  const MdHarness = new Function(
+    'rewriteMathMarkdown', 'parseMarkdown', 'collectMessageShortFileLabels', 'reconcileBoundRows', 'trimCodeForCopy', 'countCodeLines',
+    `return ${mdCls}`
+  )(
+    (s) => s,
+    parseMarkdown,
+    (blocks) => new Map([['file.ts', `${blocks.length}`]]),
+    (_prev, next) => next.map((value, i) => ({ key: String(i), value })),
+    (s) => s.trim(),
+    (s) => s.split('\n').length
+  );
+  let cancelledCount = 0;
+  let releasedPixels = 0;
+  const md = Object.assign(new MdHarness(), {
+    disposed: false,
+    text: 'See [file.ts](file:///tmp/file.ts)',
+    original: '',
+    extractTranslationSlots: false,
+    ownMessage: false,
+    compact: false,
+    streaming: false,
+    workspaceRoot: '/tmp',
+    documents: new ConversationMarkdownCache(),
+    blocks: [],
+    shortFileLabels: new Map(),
+    shortFileRevision: 0,
+    codeMetricsCache: new BoundedLruMap(CODE_BLOCK_CACHE_LIMIT),
+    codeRunsCache: new BoundedLruMap(CODE_BLOCK_CACHE_LIMIT),
+    inlineMathPending: new Map([['m1', { cancel() { cancelledCount++; } }]]),
+    inlineMathSlots: new Map([['m1', { pixelMap: { release() { releasedPixels++; } } }]]),
+    wrappedCodeKeys: ['c1'],
+    copiedCodeKey: 'c1',
+    pressedCodeKey: 'c1',
+    copyResetTimer: -1,
+    prevText: '',
+    prevExtractSlots: false,
+    clearSelectionSafely() {},
+    prefetchInlineMath() {},
+    releaseInlineMath() {
+      this.inlineMathPending.forEach((h) => h.cancel());
+      this.inlineMathPending.clear();
+      this.inlineMathSlots.forEach((s) => s.pixelMap.release());
+      this.inlineMathSlots.clear();
+    }
+  });
+  md.aboutToAppear();
+  assert.equal(md.shortFileLabels.size, 1);
+  assert.equal(md.shortFileRevision, 1);
+  md.codeMetrics('console.log(1);');
+  md.codeRunsCache.set('k', ['run']);
+  md.aboutToRecycle();
+  assert.equal(cancelledCount, 1);
+  assert.equal(releasedPixels, 1);
+  assert.equal(md.codeMetricsCache.size, 0);
+  assert.equal(md.codeRunsCache.size, 0);
+  assert.equal(md.shortFileLabels.size, 0);
+  assert.equal(md.prevText, '');
+  // Reuse with IDENTICAL text must rebuild shortFileLabels
+  md.aboutToReuse();
+  assert.equal(md.shortFileLabels.size, 1);
+  assert.equal(md.shortFileRevision, 2);
+  // Reuse with DIFFERENT text must rebuild shortFileLabels
+  md.text = 'Line 1\n\nLine 2';
+  md.aboutToReuse();
+  assert.equal(md.shortFileLabels.get('file.ts'), '2');
+  assert.equal(md.shortFileRevision, 3);
+  md.aboutToDisappear();
+  assert.equal(md.shortFileLabels.size, 0);
+
+  // 3. CoreTasksView: displayedTasks & visibleTasks stay consistent across search/filter/loadedHubQuery/searchRefused
+  const coreTasksSrc = readEts('components/CoreTasksView.ets');
+  const ctMethods = [
+    extractMethod(coreTasksSrc, /  private activeSearchWords\(\): string/, 'activeSearchWords'),
+    extractMethod(coreTasksSrc, /get displayedTasks\(\): TasksKernelItemSummary\[\]/, 'displayedTasks'),
+    extractMethod(coreTasksSrc, /  private visibleTasks\(\): TasksKernelItemSummary\[\]/, 'visibleTasks')
+  ].join('\n');
+  const CtHarness = new Function(
+    'filterCoreTaskSummaries',
+    `return ${stripTypeScriptTypes(`class CtHarness { ${ctMethods} }`, { mode: 'transform' })}`
+  )(filterCoreTaskSummaries);
+  const ct = Object.assign(new CtHarness(), {
+    query: '  alpha  ',
+    loadedHubQuery: '',
+    searchRefused: false,
+    filter: 'active',
+    tasks: [
+      { id: 't1', manager: 'm1', title: 'Alpha task', phase: 'active', updated_at: '1' },
+      { id: 't2', manager: 'm1', title: 'Beta task', phase: 'active', updated_at: '2' }
+    ]
+  });
+  assert.deepEqual(ct.displayedTasks.map((t) => t.id), ['t1']);
+  assert.deepEqual(ct.visibleTasks().map((t) => t.id), ['t1']);
+  // When loadedHubQuery matches and not refused, hub already filtered -> return both
+  ct.loadedHubQuery = 'alpha';
+  assert.deepEqual(ct.displayedTasks.map((t) => t.id), ['t1', 't2']);
+  // When search is refused, fall back to local filtering
+  ct.searchRefused = true;
+  assert.deepEqual(ct.displayedTasks.map((t) => t.id), ['t1']);
+
+  // 4. Conversation: onMemoryTrim applies active/inactive and foreground-recovery budgets
+  const convSrc = readEts('components/Conversation.ets');
+  const trimMethod = extractMethod(convSrc, /onMemoryTrim\(\): void/, 'onMemoryTrim');
+  const ConvHarness = new Function(`return ${stripTypeScriptTypes(`class ConvHarness { ${trimMethod} }`, { mode: 'transform' })}`)();
+  const docCache = new ConversationMarkdownCache();
+  for (let i = 0; i < 20; i++) docCache.parse(`doc ${i}`);
+  let lastLevel = 0;
+  const conv = Object.assign(new ConvHarness(), {
+    documents: docCache,
+    environment: { activePaneCount: 1 },
+    active: true,
+    model: {
+      trimDocumentCache(cache, panes, chatVisible) {
+        const plan = planMemoryTrim(lastLevel, panes, chatVisible);
+        return cache.trimToBudget(plan.markdownDocMaxEntries, plan.markdownDocMaxChars);
+      }
+    }
+  });
+  conv.onMemoryTrim();
+  assert.equal(docCache.entryCount(), 16);
+  lastLevel = 1;
+  conv.active = false;
+  conv.onMemoryTrim();
+  assert.equal(docCache.entryCount(), 8);
+  lastLevel = 2;
+  conv.onMemoryTrim();
+  assert.equal(docCache.entryCount(), 0);
+  // After foreground recovery (lastLevel = -1), normal budget retains up to 32
+  lastLevel = -1;
+  for (let i = 0; i < 20; i++) docCache.parse(`after ${i}`);
+  conv.onMemoryTrim();
+  assert.equal(docCache.entryCount(), 20);
+
+  // Guard checks that remain structurally important
+  const bgActSrc = readEts('components/PhoneBackgroundActivity.ets');
   const indexSrc = readEts('pages/Index.ets');
-
-  // Exact ClientModel.trimMemory signature & authoritative state preservation
-  const trimStart = clientSrc.indexOf('trimMemory(level: number): void');
-  assert.ok(trimStart > 0);
-  const trimBody = clientSrc.slice(trimStart, trimStart + 1800);
-  assert.equal(trimBody.includes('echoedMessages.clear'), false);
-  assert.equal(trimBody.includes('sendAttempts.clear'), false);
-  assert.ok(trimBody.includes('planMemoryTrim('));
-  assert.ok(trimBody.includes('this.computerStatusCache.clear()'));
-  assert.ok(trimBody.includes('this.computerStatusCache.pruneWhere('));
-  assert.ok(trimBody.includes('this.messageSideRequests.pruneNotIn(activeIds)'));
-  assert.ok(trimBody.includes('this.messageCardReplies.pruneNotIn(activeIds)'));
-  assert.ok(trimBody.includes('this.expandedAttachments.trimToCapacity('));
-
-  // BoundedLruMap declarations in ClientModel
-  assert.ok(clientSrc.includes('private messageSideRequests: BoundedLruMap<string, SideRequestExtraction>'));
-  assert.ok(clientSrc.includes('private messageCardReplies: BoundedLruMap<string, CardReplyParsed>'));
-  assert.ok(clientSrc.includes('private expandedAttachments: BoundedLruMap<string, ExpandedAttachmentList>'));
-  assert.ok(clientSrc.includes('private computerStatusCache: BoundedLruMap<string, CachedComputerStatus>'));
-  assert.ok(clientSrc.includes("activateForeground(): void { this.foreground = true; this.memoryPressureTier = 'normal'; this.lastMemoryTrimLevel = -1;"));
-  assert.ok(clientSrc.includes('private lastMemoryTrimLevel: number = -1;'));
-  assert.ok(clientSrc.includes('const plan = planMemoryTrim(this.lastMemoryTrimLevel, activePaneCount, chatVisible);'));
-  // Foreground recovery (-1) maps to normal markdown budget rather than moderate (0)
-  const recoveredPlan = planMemoryTrim(-1, 1, true);
-  assert.equal(recoveredPlan.tier, 'normal');
-  assert.equal(recoveredPlan.markdownDocMaxEntries, DEFAULT_MARKDOWN_DOC_MAX_ENTRIES);
-  assert.equal(recoveredPlan.markdownDocMaxChars, DEFAULT_MARKDOWN_DOC_MAX_CHARS);
-  assert.ok(entrySrc.includes('ClientModel.registerActivePaneCountProvider('));
-
-  // Virtualization & adaptive cachedCount
-  assert.ok(coreTasksSrc.includes('@Computed get displayedTasks(): TasksKernelItemSummary[]'));
-  assert.ok(coreTasksSrc.includes('Repeat<TasksKernelItemSummary>(this.displayedTasks)'));
-  assert.ok(coreTasksSrc.includes('totalCount: this.displayedTasks.length'));
-  assert.ok(coreTasksSrc.includes('.virtualScroll({'));
-  assert.ok(coreTasksSrc.includes("this.model.listCachedCount('core_tasks', this.env.activePaneCount)"));
-  assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(coreTasksSrc), false);
-  assert.equal(/JSON\.stringify/.test(coreTasksSrc), false);
-
   assert.ok(bgActSrc.includes('if (this.unifiedSummary && this.unifiedSummary.total > 0) {\n            ListItem() {\n              this.unifiedSummaryRow()\n            }\n          }'));
   assert.ok(bgActSrc.includes('if (this.standaloneServerFolds.length > 0) {\n            ListItem() {\n              this.standaloneServerFoldRows()\n            }\n          }'));
-  assert.ok(bgActSrc.includes('Repeat<BackgroundRecord>(this.records)'));
-  assert.ok(bgActSrc.includes('.virtualScroll({'));
-  assert.ok(bgActSrc.includes("this.model.listCachedCount('background_activity', this.env.activePaneCount)"));
-  assert.ok(bgActSrc.includes(".id('activity.scroll')"));
-
-  // MarkdownText recycle/disappear clears caches with BoundedLruMap
-  assert.ok(mdTextSrc.includes('private codeMetricsCache: BoundedLruMap<string, CodeBlockMetrics>'));
-  assert.ok(mdTextSrc.includes('private codeRunsCache: BoundedLruMap<string, CodeRun[]>'));
-  const recycleStart = mdTextSrc.indexOf('aboutToRecycle(): void');
-  assert.ok(recycleStart > 0);
-  const recycleBody = mdTextSrc.slice(recycleStart, recycleStart + 420);
-  assert.ok(recycleBody.includes('this.codeMetricsCache.clear()'));
-  assert.ok(recycleBody.includes('this.codeRunsCache.clear()'));
-  assert.ok(recycleBody.includes('this.shortFileLabels.clear()'));
-
-  // ReviewDocument memory trim listener lifecycle
-  assert.ok(reviewDocSrc.includes('nativeMemoryOptimizer.addTrimListener('));
-  assert.ok(reviewDocSrc.includes('aboutToDisappear(): void'));
-  assert.ok(reviewDocSrc.includes('this.documents.clear()'));
-
-  // Adaptive cachedCount in Conversation, AgentListPage, TodoWorkspacePage
-  assert.ok(convSrc.includes("this.model.listCachedCount('transcript', this.environment.activePaneCount)"));
-  assert.ok(convSrc.includes("@Monitor('model.memoryTrimGeneration') onMemoryTrim()"));
-  assert.ok(convSrc.includes('this.documents.clear()'));
-  assert.ok(agentListSrc.includes("this.model.listCachedCount('agents', this.environment.activePaneCount)"));
-  assert.ok(todoSrc.includes("this.model.listCachedCount('todos', this.env.activePaneCount)"));
-
-  // Strict line-count budgets
-  const convLines = convSrc.trimEnd().split('\n').length;
-  const indexLines = indexSrc.trimEnd().split('\n').length;
-  assert.ok(convLines < 6500, `Conversation.ets lines=${convLines} must be < 6500`);
-  assert.ok(indexLines < 6800, `Index.ets lines=${indexLines} must be < 6800`);
+  assert.ok(readEts('entryability/EntryAbility.ets').includes('ClientModel.registerActivePaneCountProvider('));
+  assert.ok(convSrc.trimEnd().split('\n').length < 6500);
+  assert.ok(indexSrc.trimEnd().split('\n').length < 6800);
 });

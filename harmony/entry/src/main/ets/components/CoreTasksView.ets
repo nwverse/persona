@@ -688,7 +688,7 @@ export struct CoreTasksView {
   }
 
   @Computed get displayedTasks(): TasksKernelItemSummary[] {
-    const words = this.query.trim();
+    const words = this.activeSearchWords();
     const localQuery = this.loadedHubQuery && this.loadedHubQuery === words && !this.searchRefused ? '' : words;
     return filterCoreTaskSummaries(this.tasks, this.filter, localQuery);
   }

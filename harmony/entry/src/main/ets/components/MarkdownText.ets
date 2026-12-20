@@ -466,6 +466,8 @@ export struct MarkdownText {
     this.releaseTranslationAttachment();
     this.clearSelectionSafely();
     this.releaseInlineMath();
+    this.prevText = '';
+    this.prevExtractSlots = false;
     this.wrappedCodeKeys = [];
     this.copiedCodeKey = '';
     this.pressedCodeKey = '';

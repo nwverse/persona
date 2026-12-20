@@ -103,6 +103,18 @@ function encodeBase64Bytes(buffer: ArrayBuffer): string {
   }
 }
 
+function computeRenderByteCost(widthVp: number, heightVp: number): number {
+  if (!Number.isFinite(widthVp) || !Number.isFinite(heightVp) || widthVp <= 0 || heightVp <= 0) {
+    return Number.NaN;
+  }
+  const raw = widthVp * heightVp * 16;
+  return Number.isFinite(raw) ? Math.max(1024, Math.ceil(raw)) : Number.NaN;
+}
+
+/**
+ * Coordinates Web-rendered math/diagram requests with in-memory and disk caches.
+ * `trimMemory()` performs a one-shot snapshot trim; subsequent admissions enforce the default 48 MiB / 16 MiB caps.
+ */
 export class MarkdownRenderQueue {
   private readonly cache = new MarkdownRenderMemoryCache(DEFAULT_RENDER_CACHE_MAX_BYTES, 256);
   private readonly waitersByKey = new Map<string, QueueWaiter[]>();
@@ -157,16 +169,21 @@ export class MarkdownRenderQueue {
   }
 
   bytesForEntry(entry: MarkdownRenderEntry): ArrayBuffer | undefined {
-    const hit = this.rawBytes.get(entry.key);
-    if (hit) {
-      this.rawBytes.delete(entry.key);
-      this.rawBytes.set(entry.key, hit);
-      return hit;
+    const current = this.cache.peekCached(entry.key);
+    if (current === entry) {
+      const hit = this.rawBytes.get(entry.key);
+      if (hit) {
+        this.rawBytes.delete(entry.key);
+        this.rawBytes.set(entry.key, hit);
+        return hit;
+      }
     }
     if (entry.pngBase64) {
       const decoded = decodeBase64Bytes(entry.pngBase64);
       if (decoded) {
-        this.rememberRawBytes(entry.key, decoded);
+        if (current === entry) {
+          this.rememberRawBytes(entry.key, decoded);
+        }
         return decoded;
       }
     }
@@ -207,9 +224,9 @@ export class MarkdownRenderQueue {
       this.rawBytes.size > 0 &&
       (this.rawBytes.size >= this.rawBytesMaxEntries || this.rawBytesTotal + bytes.byteLength > this.rawBytesMaxBytes)
     ) {
-      const oldest = this.rawBytes.keys().next().value as string | undefined;
-      if (!oldest) break;
-      this.removeRawBytes(oldest);
+      const oldest = this.rawBytes.keys().next();
+      if (oldest.done) break;
+      this.removeRawBytes(oldest.value as string);
     }
     this.rawBytes.set(key, bytes);
     this.rawBytesTotal += bytes.byteLength;
@@ -228,9 +245,9 @@ export class MarkdownRenderQueue {
         this.rawBytes.size > 0 &&
         (this.rawBytes.size > plan.renderRawBytesMaxEntries || this.rawBytesTotal > plan.renderRawBytesMaxBytes)
       ) {
-        const oldest = this.rawBytes.keys().next().value as string | undefined;
-        if (!oldest) break;
-        if (this.removeRawBytes(oldest)) evictedRawBuffers++;
+        const oldest = this.rawBytes.keys().next();
+        if (oldest.done) break;
+        if (this.removeRawBytes(oldest.value as string)) evictedRawBuffers++;
       }
       if (this.rawBytes.size === 0) this.rawBytesTotal = 0;
     }
@@ -264,7 +281,6 @@ export class MarkdownRenderQueue {
         const read = fileIo.readSync(file.fd, buffer);
         if (read !== stat.size) return undefined;
         const base64 = encodeBase64Bytes(buffer);
-        this.rememberRawBytes(key, buffer);
         const entry: MarkdownRenderEntry = {
           key,
           kind,
@@ -272,10 +288,15 @@ export class MarkdownRenderQueue {
           heightVp,
           pngBase64: base64 || undefined,
           diskPath: pngPath,
-          byteCost: Math.max(1024, Math.ceil(widthVp * heightVp * 16))
+          byteCost: computeRenderByteCost(widthVp, heightVp)
         };
-        const evictedKeys = this.cache.storeSuccessEvicting(entry);
-        this.evictRawBytesForKeys(evictedKeys);
+        const stored = this.cache.storeSuccessChecked(entry);
+        this.evictRawBytesForKeys(stored.evictedKeys);
+        if (stored.admitted) {
+          this.rememberRawBytes(key, buffer);
+        } else {
+          this.removeRawBytes(key);
+        }
         return entry;
       } finally {
         fileIo.closeSync(file);
@@ -394,10 +415,8 @@ export class MarkdownRenderQueue {
     try {
       const out = await this.executor(next);
       const base64 = out.pngBytes ? encodeBase64Bytes(out.pngBytes) : undefined;
-      if (out.pngBytes) {
-        this.rememberRawBytes(out.key, out.pngBytes);
-        this.writeDiskCache(out.key, out.widthVp, out.heightVp, out.pngBytes);
-      }
+      const byteCost = computeRenderByteCost(out.widthVp, out.heightVp);
+      const cacheable = Number.isFinite(byteCost) && byteCost <= DEFAULT_RENDER_CACHE_MAX_BYTES;
       const entry: MarkdownRenderEntry = {
         key: out.key,
         kind: out.kind,
@@ -405,11 +424,17 @@ export class MarkdownRenderQueue {
         heightVp: out.heightVp,
         pngBase64: base64 || undefined,
         svgMarkup: out.svgMarkup,
-        diskPath: this.cacheRootDir && out.pngBytes ? this.cacheRootDir + '/' + out.key + PNG_SUFFIX : undefined,
-        byteCost: Math.max(1024, Math.ceil(out.widthVp * out.heightVp * 16))
+        diskPath: cacheable && this.cacheRootDir && out.pngBytes ? this.cacheRootDir + '/' + out.key + PNG_SUFFIX : undefined,
+        byteCost
       };
       const completed = this.cache.completeActiveEvicting(entry);
       this.evictRawBytesForKeys(completed.evictedKeys);
+      if (completed.admitted && out.pngBytes) {
+        this.rememberRawBytes(out.key, out.pngBytes);
+        this.writeDiskCache(out.key, out.widthVp, out.heightVp, out.pngBytes);
+      } else {
+        this.removeRawBytes(out.key);
+      }
       const list = this.waitersByKey.get(out.key) ?? [];
       this.waitersByKey.delete(out.key);
       for (const waiter of list) {

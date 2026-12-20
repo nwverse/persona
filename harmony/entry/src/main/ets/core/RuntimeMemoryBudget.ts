@@ -26,6 +26,10 @@ export const COMPUTER_STATUS_CACHE_LIMIT: number = 64;
 export const EXPANDED_ATTACHMENTS_CACHE_LIMIT: number = 128;
 export const CODE_BLOCK_CACHE_LIMIT: number = 64;
 
+/**
+ * One-shot snapshot trim plan computed for an `onMemoryLevel` event and active pane count.
+ * Subsequent cache admissions enforce each cache's configured default hard cap.
+ */
 export interface RuntimeMemoryPlan {
   readonly tier: MemoryPressureTier;
   readonly activePaneCount: number;
@@ -172,10 +176,23 @@ export class BoundedLruMap<K, V> {
   private readonly maxEntries: number;
   private readonly onEvict?: (key: K, value: V) => void;
   private evictedTotal: number = 0;
+  private dispatchingEvictions: boolean = false;
 
   constructor(maxEntries: number, onEvict?: (key: K, value: V) => void) {
     this.maxEntries = Number.isFinite(maxEntries) ? Math.max(0, Math.floor(maxEntries)) : 0;
     this.onEvict = onEvict;
+  }
+
+  private notifyEvictions(evicted: Array<[K, V]>): void {
+    if (!this.onEvict || evicted.length === 0 || this.dispatchingEvictions) return;
+    this.dispatchingEvictions = true;
+    try {
+      for (let i = 0; i < evicted.length; i++) {
+        try { this.onEvict(evicted[i][0], evicted[i][1]); } catch (_) {}
+      }
+    } finally {
+      this.dispatchingEvictions = false;
+    }
   }
 
   get size(): number {
@@ -218,18 +235,18 @@ export class BoundedLruMap<K, V> {
       this.store.set(key, value);
       return;
     }
+    const evicted: Array<[K, V]> = [];
     while (this.store.size >= this.maxEntries) {
       const oldest = this.store.keys().next();
       if (oldest.done) break;
       const oldKey = oldest.value as K;
       const oldValue = this.store.get(oldKey) as V;
       this.store.delete(oldKey);
-      this.evictedTotal++;
-      if (this.onEvict) {
-        try { this.onEvict(oldKey, oldValue); } catch (_) {}
-      }
+      evicted.push([oldKey, oldValue]);
     }
     this.store.set(key, value);
+    this.evictedTotal += evicted.length;
+    this.notifyEvictions(evicted);
   }
 
   delete(key: K): boolean {
@@ -239,70 +256,64 @@ export class BoundedLruMap<K, V> {
   clear(): number {
     const removed = this.store.size;
     if (removed === 0) return 0;
-    if (this.onEvict) {
-      const snapshot = Array.from(this.store.entries());
-      this.store.clear();
-      for (let i = 0; i < snapshot.length; i++) {
-        this.evictedTotal++;
-        try { this.onEvict(snapshot[i][0], snapshot[i][1]); } catch (_) {}
-      }
-      return removed;
-    }
+    const snapshot: Array<[K, V]> = this.onEvict ? Array.from(this.store.entries()) : [];
     this.store.clear();
+    this.evictedTotal += removed;
+    this.notifyEvictions(snapshot);
     return removed;
   }
 
   trimToCapacity(targetMax: number): number {
     const clamped = Number.isFinite(targetMax) ? Math.max(0, Math.floor(targetMax)) : 0;
     if (clamped === 0) return this.clear();
-    let evicted = 0;
+    const evicted: Array<[K, V]> = [];
     while (this.store.size > clamped) {
       const oldest = this.store.keys().next();
       if (oldest.done) break;
       const oldKey = oldest.value as K;
       const oldValue = this.store.get(oldKey) as V;
       this.store.delete(oldKey);
-      this.evictedTotal++;
-      evicted++;
-      if (this.onEvict) {
-        try { this.onEvict(oldKey, oldValue); } catch (_) {}
-      }
+      evicted.push([oldKey, oldValue]);
     }
-    return evicted;
+    this.evictedTotal += evicted.length;
+    this.notifyEvictions(evicted);
+    return evicted.length;
   }
 
   pruneNotIn(keepKeys: ReadonlySet<K>): number {
-    const toRemove: K[] = [];
-    this.store.forEach((_value: V, key: K): void => {
-      if (!keepKeys.has(key)) toRemove.push(key);
-    });
-    for (let i = 0; i < toRemove.length; i++) {
-      const key = toRemove[i];
-      const value = this.store.get(key) as V;
-      this.store.delete(key);
-      this.evictedTotal++;
-      if (this.onEvict) {
-        try { this.onEvict(key, value); } catch (_) {}
+    const snapshot = Array.from(this.store.entries());
+    const removed: Array<[K, V]> = [];
+    for (let i = 0; i < snapshot.length; i++) {
+      const key = snapshot[i][0];
+      if (!keepKeys.has(key) && this.store.has(key)) {
+        const value = this.store.get(key) as V;
+        this.store.delete(key);
+        removed.push([key, value]);
       }
     }
-    return toRemove.length;
+    this.evictedTotal += removed.length;
+    this.notifyEvictions(removed);
+    return removed.length;
   }
 
   pruneWhere(predicate: (value: V, key: K) => boolean): number {
-    const toRemove: K[] = [];
-    this.store.forEach((value: V, key: K): void => {
-      if (predicate(value, key)) toRemove.push(key);
-    });
-    for (let i = 0; i < toRemove.length; i++) {
-      const key = toRemove[i];
-      const value = this.store.get(key) as V;
-      this.store.delete(key);
-      this.evictedTotal++;
-      if (this.onEvict) {
-        try { this.onEvict(key, value); } catch (_) {}
+    const snapshot = Array.from(this.store.entries());
+    const keysToRemove: K[] = [];
+    for (let i = 0; i < snapshot.length; i++) {
+      if (predicate(snapshot[i][1], snapshot[i][0])) keysToRemove.push(snapshot[i][0]);
+    }
+    const removed: Array<[K, V]> = [];
+    for (let i = 0; i < keysToRemove.length; i++) {
+      const key = keysToRemove[i];
+      if (this.store.has(key)) {
+        const value = this.store.get(key) as V;
+        this.store.delete(key);
+        removed.push([key, value]);
       }
     }
-    return toRemove.length;
+    this.evictedTotal += removed.length;
+    this.notifyEvictions(removed);
+    return removed.length;
   }
 
   keys(): IterableIterator<K> {

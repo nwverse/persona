@@ -1342,7 +1342,10 @@ export function markdownVisibleText(blocks: MarkdownBlock[]): string {
   return pieces.join('\n');
 }
 
-/** A reading view owns this small cache; immutable syntax trees survive leaving and reentering the viewport. */
+/**
+ * A reading view owns this small cache; immutable syntax trees survive leaving and reentering the viewport.
+ * `trimToBudget()` performs a one-shot snapshot trim; subsequent admissions enforce the 32-entry / 128 KiB hard cap.
+ */
 export class ConversationMarkdownCache {
   private documents = new Map<string, MarkdownBlock[]>();
   private characters = 0;
@@ -1354,9 +1357,11 @@ export class ConversationMarkdownCache {
       return hit;
     }
     const blocks = parseMarkdown(source, extractSlots);
-    if (!source || source.length > 128 * 1024) return blocks;
-    while (this.documents.size >= 32 || this.characters + cacheKey.length > 128 * 1024) {
-      const first = this.documents.keys().next().value as string;
+    if (!source || cacheKey.length > 128 * 1024) return blocks;
+    while (this.documents.size > 0 && (this.documents.size >= 32 || this.characters + cacheKey.length > 128 * 1024)) {
+      const oldest = this.documents.keys().next();
+      if (oldest.done) break;
+      const first = oldest.value as string;
       this.documents.delete(first); this.characters = Math.max(0, this.characters - first.length);
     }
     this.documents.set(cacheKey, blocks); this.characters += cacheKey.length;
@@ -1373,7 +1378,9 @@ export class ConversationMarkdownCache {
     }
     let evicted = 0;
     while (this.documents.size > 0 && (this.documents.size > entriesCap || this.characters > charsCap)) {
-      const first = this.documents.keys().next().value as string;
+      const oldest = this.documents.keys().next();
+      if (oldest.done) break;
+      const first = oldest.value as string;
       this.documents.delete(first);
       this.characters = Math.max(0, this.characters - first.length);
       evicted++;

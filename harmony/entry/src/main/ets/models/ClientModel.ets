@@ -2173,12 +2173,16 @@ export class ClientModel {
         entry.generation !== curGen || entry.scope !== curScope || now - entry.fetchedAt > 30000
       );
     }
-    if (plan.pruneInactiveMessageMetadata) {
+    if (plan.pruneInactiveMessageMetadata && (this.messageSideRequests.size > 0 || this.messageCardReplies.size > 0)) {
       const activeIds = new Set<string>();
       for (let i = 0; i < this.messages.length; i++) {
         const msg = this.messages[i];
-        if (msg.id) activeIds.add(msg.id);
-        if (msg.itemId) activeIds.add(msg.itemId);
+        if (msg.id && (this.messageSideRequests.has(msg.id) || this.messageCardReplies.has(msg.id))) {
+          activeIds.add(msg.id);
+        }
+        if (msg.itemId && (this.messageSideRequests.has(msg.itemId) || this.messageCardReplies.has(msg.itemId))) {
+          activeIds.add(msg.itemId);
+        }
       }
       this.messageSideRequests.pruneNotIn(activeIds);
       this.messageCardReplies.pruneNotIn(activeIds);
@@ -10378,10 +10382,14 @@ export class ClientModel {
   cachedComputerStatus(row: ResourceRow, maxAgeMs: number = 30000): Record<string, Object> | undefined {
     if (!row || !row.id) return undefined;
     const key = (row.isLinuxDesktop() ? 'desktop:' : 'computer:') + row.id;
-    const entry = this.computerStatusCache.get(key);
+    const entry = this.computerStatusCache.peek(key);
     if (!entry) return undefined;
-    if (entry.generation !== this.generation || entry.scope !== this.scope()) return undefined;
+    if (entry.generation !== this.generation || entry.scope !== this.scope()) {
+      this.computerStatusCache.delete(key);
+      return undefined;
+    }
     if (Date.now() - entry.fetchedAt > maxAgeMs) return undefined;
+    this.computerStatusCache.get(key);
     return entry.data;
   }
 
