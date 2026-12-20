@@ -3690,3 +3690,168 @@ test('P2-R25-01 & P2-R25-02: obsolete pending replacement GET triggers current-g
     stopClientTimers(mRepRej);
   }
 });
+
+test('P2-R26-01: failed search clearing triggers fenced replacement unfiltered knowledge refresh without reclaiming foreground ownership', async () => {
+  const makeK = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'knowledge');
+    r.manager = 'mgr-a';
+    return r;
+  };
+  const makeIn = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'inbox');
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // Case 1: Astra's exact reproduction — filtered save GET A held -> searchKnowledge('') GET B rejects -> GET A releases []
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    let saved = false;
+    let saveCalls = 0;
+    let filteredCalls = 0;
+    let unfilteredCalls = 0;
+    let resolveFilteredA;
+    const archiveCalls = [];
+    m1.repo = () => ({
+      save: async () => { saveCalls++; saved = true; },
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveFilteredA = r; });
+          return Promise.resolve([]);
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        if (unfilteredCalls === 2) return Promise.reject(new Error('clear_get_down'));
+        return Promise.resolve(saved ? [newK] : [oldK]);
+      }
+    });
+    await m1.listResources('knowledge');
+    m1.selected = oldK;
+    const origIndex = m1.indexKnowledgeArchive.bind(m1);
+    m1.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m1.searchKnowledge('Old');
+
+    const saveTask = m1.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    await m1.searchKnowledge('');
+    resolveFilteredA([]);
+
+    assert.equal(await saveTask, true, 'P2-R26-01(1): acknowledged save returns true');
+    assert.equal(m1.knowledge[0]?.title, 'New', 'P2-R26-01(1): knowledge cache updated to New');
+    assert.equal(m1.selected.title, 'New', 'P2-R26-01(1): selected updated to New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New'], 'P2-R26-01(1): final archive snapshot is [New]');
+    assert.deepEqual(m1.resourceRows, [], 'P2-R26-01(1): committed filtered results are []');
+    assert.equal(saveCalls, 1, 'P2-R26-01(1): zero duplicate mutation dispatches');
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Case 2: searchKnowledge('') GET B is still PENDING when GET A releases -> no duplicate GET C, GET B updates all projections
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    let filteredCalls = 0;
+    let unfilteredCalls = 0;
+    let resolveFilteredA;
+    let resolveClearB;
+    const archiveCalls = [];
+    m2.repo = () => ({
+      save: async () => {},
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveFilteredA = r; });
+          return Promise.resolve([]);
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        return new Promise((r) => { resolveClearB = r; });
+      }
+    });
+    await m2.listResources('knowledge');
+    m2.selected = oldK;
+    const origIndex = m2.indexKnowledgeArchive.bind(m2);
+    m2.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m2.searchKnowledge('Old');
+
+    const saveTask = m2.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const clearTask = m2.searchKnowledge('');
+    resolveFilteredA([]);
+    assert.equal(await saveTask, true);
+    assert.equal(unfilteredCalls, 2, 'P2-R26-01(2): must NOT spawn duplicate GET C while current-gen GET B is pending');
+
+    resolveClearB([newK]);
+    await clearTask;
+    assert.equal(m2.knowledge[0]?.title, 'New');
+    assert.equal(m2.selected.title, 'New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New']);
+    assert.deepEqual(m2.resourceRows.map((r) => r.title), ['New']);
+  } finally {
+    stopClientTimers(m2);
+  }
+
+  // Case 3: Loaded cross-kind inbox view took foreground after failed searchKnowledge('') -> replacement refresh preserves inboxSnap identity
+  const m3 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    const in1 = makeIn('in-1', 'Inbox 1');
+    let saved = false;
+    let filteredCalls = 0;
+    let unfilteredCalls = 0;
+    let resolveFilteredA;
+    const archiveCalls = [];
+    m3.repo = () => ({
+      save: async () => { saved = true; },
+      inbox: async () => [in1],
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveFilteredA = r; });
+          return Promise.resolve([]);
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        if (unfilteredCalls === 2) return Promise.reject(new Error('clear_get_down'));
+        return Promise.resolve(saved ? [newK] : [oldK]);
+      }
+    });
+    await m3.listResources('knowledge');
+    m3.selected = oldK;
+    const origIndex = m3.indexKnowledgeArchive.bind(m3);
+    m3.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m3.searchKnowledge('Old');
+
+    const saveTask = m3.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    await m3.searchKnowledge('');
+    await m3.listResources('inbox');
+    const inboxSnap = m3.resourceRows;
+    resolveFilteredA([]);
+
+    assert.equal(await saveTask, true);
+    assert.equal(m3.knowledge[0]?.title, 'New', 'P2-R26-01(3): knowledge cache updated to New');
+    assert.equal(m3.selected.title, 'New', 'P2-R26-01(3): selected updated to New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New'], 'P2-R26-01(3): archive updated to [New]');
+    assert.equal(m3.resourceRows, inboxSnap, 'P2-R26-01(3): inbox foreground reference identity preserved');
+  } finally {
+    stopClientTimers(m3);
+  }
+});

@@ -1473,6 +1473,8 @@ export class ClientModel {
   private activeKnowledgeSearchQuery: string | undefined = undefined;
   private knowledgeCacheSeq: number = 0;
   private knowledgeCacheInFlight: number = 0;
+  private knowledgeCacheCommittedSeq: number = 0;
+  private knowledgeCachePendingSeq: number = 0;
   private selectedRefreshSeq: number = 0;
   @Trace detail: string = '';
   @Trace hasMoreMessages: boolean = false;
@@ -2197,6 +2199,8 @@ export class ClientModel {
     this.activeKnowledgeSearchQuery = undefined;
     this.resourceListSeq++;
     this.knowledgeCacheSeq++;
+    this.knowledgeCacheCommittedSeq = 0;
+    this.knowledgeCachePendingSeq = 0;
     this.selectedRefreshSeq++;
     if (this.resourceListBusy) {
       this.resourceListBusy = false;
@@ -8342,10 +8346,12 @@ export class ClientModel {
         const kSeq = ++this.knowledgeCacheSeq;
         let rows: ResourceRow[];
         this.knowledgeCacheInFlight++;
+        this.knowledgeCachePendingSeq = kSeq;
         try {
           rows = await this.repo().knowledge(kKind);
         } finally {
           this.knowledgeCacheInFlight = Math.max(0, this.knowledgeCacheInFlight - 1);
+          if (this.knowledgeCachePendingSeq === kSeq) this.knowledgeCachePendingSeq = 0;
         }
         this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kKind, kSeq);
         if (!this.owns(generation, scope) || this.resourceListSeq !== listSeq) return;
@@ -8411,6 +8417,7 @@ export class ClientModel {
     kSeq: number
   ): boolean {
     if (!this.owns(generation, scope) || this.knowledgeKind !== kind || this.knowledgeCacheSeq !== kSeq) return false;
+    this.knowledgeCacheCommittedSeq = kSeq;
     this.knowledge = rows;
     this.indexKnowledgeArchive(rows, kind);
     this.syncSelectedFromResourceRows('knowledge', rows);
@@ -8420,6 +8427,7 @@ export class ClientModel {
   private async refreshUnfilteredKnowledgeCache(generation: number, scope: string, target: string, kind: string): Promise<ResourceRow[]> {
     const kSeq = ++this.knowledgeCacheSeq;
     this.knowledgeCacheInFlight++;
+    this.knowledgeCachePendingSeq = kSeq;
     try {
       const rows = await this.repo().knowledge(kind);
       return this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kind, kSeq) ? rows : [];
@@ -8428,6 +8436,7 @@ export class ClientModel {
       return [];
     } finally {
       this.knowledgeCacheInFlight = Math.max(0, this.knowledgeCacheInFlight - 1);
+      if (this.knowledgeCachePendingSeq === kSeq) this.knowledgeCachePendingSeq = 0;
     }
   }
   private async revalidateCommittedKnowledgeSearch(generation: number, scope: string, target: string): Promise<void> {
@@ -8461,12 +8470,19 @@ export class ClientModel {
   private async reconcileAfterSave(row: ResourceRow, generation: number, scope: string, target: string): Promise<void> {
     const selectedSeq = ++this.selectedRefreshSeq;
     const expectedPhoneChange = row.kind === 'todo' ? this.todoRead.change + 1 : (row.kind === 'inbox' ? this.inboxRead.change + 1 : 0);
+    const postAckKnowledgeSeq = row.kind === 'knowledge' ? this.knowledgeCacheSeq : 0;
+    const startedUnfilteredKnowledge = row.kind === 'knowledge' &&
+      (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
+      this.activeKnowledgeSearchQuery === undefined;
     await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
     if (!this.owns(generation, scope)) return;
     if (row.kind === 'knowledge') {
-      const unfilteredActive = (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
-        this.activeKnowledgeSearchQuery === undefined;
-      if (!unfilteredActive) {
+      const hasPostAckCommit = this.knowledgeCacheCommittedSeq > postAckKnowledgeSeq;
+      const hasCurrentPostAckPending = this.knowledgeCachePendingSeq > postAckKnowledgeSeq &&
+        this.knowledgeCachePendingSeq === this.knowledgeCacheSeq;
+      const directUnfilteredFailed = startedUnfilteredKnowledge &&
+        this.knowledgeCacheSeq === postAckKnowledgeSeq + 1 && !hasCurrentPostAckPending;
+      if (!hasPostAckCommit && !hasCurrentPostAckPending && !directUnfilteredFailed) {
         await this.refreshUnfilteredKnowledgeCache(generation, scope, target, this.knowledgeKind);
       }
       if (this.owns(generation, scope) && this.committedResourceListKind === 'knowledge' &&
@@ -8529,10 +8545,15 @@ export class ClientModel {
       if (!this.owns(generation, scope)) return false;
       let needsKnowledgeCacheReplacement = false;
       let needsFilteredSearchReplacement = false;
+      let postDeleteKnowledgeSeq = 0;
+      const startedUnfilteredKnowledge = row.kind === 'knowledge' &&
+        (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
+        this.activeKnowledgeSearchQuery === undefined;
       if (row.kind === 'knowledge') {
         needsKnowledgeCacheReplacement = this.knowledgeCacheInFlight > 0;
         needsFilteredSearchReplacement = this.committedFilteredRefreshInFlight > 0;
         this.knowledgeCacheSeq++;
+        postDeleteKnowledgeSeq = this.knowledgeCacheSeq;
         this.committedFilteredRefreshSeq++;
         this.knowledge = this.knowledge.filter((item: ResourceRow) => item.key() !== row.key());
         this.indexKnowledgeArchive(this.knowledge, this.knowledgeKind);
@@ -8549,9 +8570,12 @@ export class ClientModel {
       }
       await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
       if (needsKnowledgeCacheReplacement && this.owns(generation, scope)) {
-        const unfilteredActive = (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
-          this.activeKnowledgeSearchQuery === undefined;
-        if (!unfilteredActive) {
+        const hasPostDeleteCommit = this.knowledgeCacheCommittedSeq > postDeleteKnowledgeSeq;
+        const hasCurrentPostDeletePending = this.knowledgeCachePendingSeq > postDeleteKnowledgeSeq &&
+          this.knowledgeCachePendingSeq === this.knowledgeCacheSeq;
+        const directUnfilteredFailed = startedUnfilteredKnowledge &&
+          this.knowledgeCacheSeq === postDeleteKnowledgeSeq + 1 && !hasCurrentPostDeletePending;
+        if (!hasPostDeleteCommit && !hasCurrentPostDeletePending && !directUnfilteredFailed) {
           await this.refreshUnfilteredKnowledgeCache(generation, scope, target, this.knowledgeKind);
         }
       }
@@ -9546,7 +9570,10 @@ export class ClientModel {
     const kSeq = isUnfiltered ? ++this.knowledgeCacheSeq : 0;
     this.activeResourceListKind = 'knowledge';
     this.activeKnowledgeSearchQuery = isUnfiltered ? undefined : query;
-    if (isUnfiltered) this.knowledgeCacheInFlight++;
+    if (isUnfiltered) {
+      this.knowledgeCacheInFlight++;
+      this.knowledgeCachePendingSeq = kSeq;
+    }
     try {
       const repo = this.repo(), rows = await repo.knowledge(kind, query);
       if (isUnfiltered) {
@@ -9560,6 +9587,7 @@ export class ClientModel {
     } finally {
       if (isUnfiltered) {
         this.knowledgeCacheInFlight = Math.max(0, this.knowledgeCacheInFlight - 1);
+        if (this.knowledgeCachePendingSeq === kSeq) this.knowledgeCachePendingSeq = 0;
       }
       if (this.owns(generation, scope) && this.resourceListSeq === listSeq && this.resourceListBusy) {
         this.resourceListBusy = false;
