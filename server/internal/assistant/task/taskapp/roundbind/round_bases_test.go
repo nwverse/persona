@@ -699,6 +699,9 @@ func TestRoundBasesMarkReadsTheTaskItself(t *testing.T) {
 		if got := RoundResumed(nil, true, started, born); !got.Equal(started) {
 			t.Fatalf("a first round's start kept by the service before was not taken: %v", got)
 		}
+		if got := RoundResumed(nil, true, time.Time{}, born); !got.IsZero() {
+			t.Fatalf("a first round with no start kept resumed: %v", got)
+		}
 		if got := RoundResumed(nil, true, born, born); !got.IsZero() {
 			t.Fatalf("a first round's start this service heard itself was taken: %v", got)
 		}
@@ -722,7 +725,9 @@ func TestRoundBasesMarkReadsTheTaskItself(t *testing.T) {
 		linked := task.opened.Add(time.Second)
 		task.link(&b, "todo", "P", linked, time.Time{}, false)
 		b.Mark(ctx, st, "todo", time.Time{}, task.read, online, ends(map[string]string{"P": "p0"}, new(int)))
-		reopened := time.Now().UTC().Add(-time.Millisecond) // stamped before Keep asks
+		_, before := b.Of(ctx, st, "todo")
+		_, markedBefore, _ := before(session("P"))
+		reopened := markedBefore.Add(time.Nanosecond) // after the round before was marked, and before Keep asks
 		marked := make(chan struct{})
 		b.Keep(ctx, st, func(string) bool {
 			task.mu.Lock()
@@ -750,6 +755,9 @@ func TestRoundBasesMarkReadsTheTaskItself(t *testing.T) {
 			}, base)
 			if _, r := link(session("P"), "p2"); !r.Counts() {
 				t.Fatalf("Keep forgot the reopened round's mark: known=%v base=%q", r.known, r.base)
+			}
+			if _, r := link(session("P"), "p1"); r.Counts() {
+				t.Fatalf("the reopened round's start counted as its end: base=%q, want p1 read by its Mark", r.base)
 			}
 		}
 	})

@@ -124,7 +124,7 @@ func RoundResumed(resumed *time.Time, first bool, started, born time.Time) time.
 	switch {
 	case resumed != nil:
 		return *resumed
-	case first && started.Before(born):
+	case first && !started.IsZero() && started.Before(born): // zero started: none kept
 		return started
 	}
 	return time.Time{}
