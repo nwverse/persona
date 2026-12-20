@@ -64,6 +64,14 @@ out of backups).
     seconds, thermal state and battery at start and end.
   - `app`, `page`, `thermal`, `power`, `battery`, `path`, `socket`, `request_error` (the first of each failing route and
     status in a minute).
+  - `selection_drag`: a text selection's handle was dragged (`DevSelectionProbe`), for a page that scrolls by itself while
+    a handle is held. A touch that starts on one of the system's selection handles is sampled about 30 times a second
+    until 1.5 s after the finger lifts, the newest 900 samples kept in a ring (`dropped` counts the rest), and written as
+    one line on the screen in front (`page`): `host` (the scroll view under it: `list`, `stack` or `none`), `duration_ms`
+    and `samples`, each the values `columns` names: `ms` since the touch, `touching`, the finger in the window, the scroll
+    view's `offset_y`, `content_height`, `view_height` and adjusted insets, the window's safe area, and the frames (x, y,
+    width, height in the window) of the handle nearest the finger, the loupe and the tab bar, or null. Geometry only: no
+    text of the page or the selection, no view's content, no class name. Every build, while the switch is on.
   - `hang` and `hang_end` (#28858): the main thread did not answer for a second or more (`DevHangRecorder`). Each `hang`
     line is one sample of the main thread while it hangs (up to 8, every half second): `blocked_ms` so far, `sample`, the
     screen (`page`) and `frames`, innermost first, each the binary's name, UUID and offset and the system's symbol where
@@ -86,7 +94,9 @@ with `.devScreen(…)` (`chat`, `assistant-chat`, `screen`, `knowledge`).
 **Cost while on**: no timer in the background; in front one wakeup a minute rolls the summary. Counters live in memory
 behind a lock and lines are appended in batches on a utility queue (crash reports and hangs are written at once). The
 hang recorder's thread asks the main run loop for an answer every half second while the switch is on. While off, the
-hooks (`DevProbe`, `HubRedirects.finished`) are nil checks and the hang recorder has no thread.
+hooks (`DevProbe`, `HubRedirects.finished`) are nil checks, the hang recorder has no thread and no window has the
+selection probe's recognizer. While on, that recognizer follows touches without taking them; a touch that starts on a
+selection handle walks the window's views once and runs a 30-a-second display link until the drag's line is written.
 
 ## Connection tally (iOS)
 
