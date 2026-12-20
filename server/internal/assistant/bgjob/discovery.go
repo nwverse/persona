@@ -31,7 +31,7 @@ func (m *Module) discoverLongRunning(ctx context.Context, st Store, now time.Tim
 	if now.Before(m.discoverNext) {
 		return
 	}
-	m.discoverNext = now.Add(discoveryInterval)
+
 	probes := m.probes()
 	if probes == nil {
 		return
@@ -48,7 +48,13 @@ func (m *Module) discoverLongRunning(ctx context.Context, st Store, now time.Tim
 	if !ok {
 		return
 	}
-	for _, provider := range lister.JobProviders() {
+	// Only providers with a registered probe or a jobs.changed hint are known.
+	providers := lister.JobProviders()
+	if len(providers) == 0 {
+		return
+	}
+	m.discoverNext = now.Add(discoveryInterval)
+	for _, provider := range providers {
 		if provider == "" || ctx.Err() != nil {
 			return
 		}
@@ -59,7 +65,7 @@ func (m *Module) discoverLongRunning(ctx context.Context, st Store, now time.Tim
 			continue
 		}
 		for _, snapshot := range result.Jobs {
-			if !snapshot.LongRunning || snapshot.JobKey == "" || ctx.Err() != nil {
+			if !snapshot.LongRunning || !validPart(snapshot.JobKey) || ctx.Err() != nil {
 				continue
 			}
 			m.ensureLongRunningJob(ctx, st, byDedup, provider, snapshot.JobKey, owner, now)

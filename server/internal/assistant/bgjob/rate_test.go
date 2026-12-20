@@ -1,6 +1,7 @@
 package bgjob
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -143,5 +144,90 @@ func TestRateLatchedEpisodeHoldsUntilHealthyBaselineRecovers(t *testing.T) {
 	got := tracker.observe(id, rateSnapshot(100), at, true)
 	if !got.hold {
 		t.Fatal("missing restart baseline must hold the existing episode")
+	}
+}
+
+func TestRateLowBaselineClimbsAndDetectsCollapse(t *testing.T) {
+	var tr rateTracker
+	at := time.Now()
+	at, _ = feedRate(t, &tr, "line", at, 0, 1, 30, false)
+	at, _ = feedRate(t, &tr, "line", at, 30, 200, 30, false)
+	_, v := feedRate(t, &tr, "line", at, 6030, 10, rateLowStreakNeeded, false)
+	if !v.degraded {
+		t.Fatal("low baseline froze the observation window")
+	}
+}
+
+func TestRateRestartRetainsHealthyReference(t *testing.T) {
+	var tr rateTracker
+	j := w.Job{ID: "line"}
+	now := time.Now()
+	var count int64
+	observe := func(delta int64) rateVerdict {
+		now = now.Add(time.Minute)
+		count += delta
+		return tr.observeJob(&j, rateSnapshot(count), now)
+	}
+	for range 15 {
+		observe(200)
+	}
+	for range rateLowStreakNeeded {
+		observe(15)
+	}
+	if j.ProbeSpec.HealthyRate != 200 {
+		t.Fatalf("missing reference: %+v", j)
+	}
+	j.AlertState, j.ReasonCode = "stalled", throughputDegraded
+	tr = rateTracker{}
+	for _, delta := range []int64{15, 1} {
+		for range 30 {
+			if v := observe(delta); !v.hold && !v.degraded {
+				t.Fatalf("accepted degraded restart plateau %d", delta)
+			}
+		}
+	}
+	if v := observe(200); !v.degraded {
+		t.Fatal("single interval cleared incident")
+	}
+	if v := observe(200); v.hold || v.degraded || j.ProbeSpec.HealthyRate != 0 {
+		t.Fatal("healthy throughput failed to recover")
+	}
+}
+
+func TestRateLegacyLatchRequiresSustainedRecovery(t *testing.T) {
+	var tr rateTracker
+	at, v := feedRate(t, &tr, "line", time.Now(), 0, 1, 30, true)
+	if !v.hold {
+		t.Fatal("forgot existing episode")
+	}
+	_, v = feedRate(t, &tr, "line", at, 30, 100, rateHealthyStreak, true)
+	if v.hold || v.degraded {
+		t.Fatal("legacy episode did not recover")
+	}
+}
+
+func TestRateFinishingCounterOnlyAdvancesOnce(t *testing.T) {
+	var tr rateTracker
+	at := time.Now()
+	tr.observe("line", rateSnapshot(99), at, false)
+	s := rateSnapshot(100)
+	s.Total = s.Processed
+	for i := 1; i <= 3; i++ {
+		if v := tr.observe("line", s, at.Add(time.Duration(i)*time.Minute), false); v.advanced != (i == 1) {
+			t.Fatalf("step %d: %+v", i, v)
+		}
+	}
+}
+
+func TestRateCapacityEvictsOldestOnly(t *testing.T) {
+	var tr rateTracker
+	at := time.Now()
+	for i := 0; i < rateMaxTrackedLines; i++ {
+		tr.observe(w.JobID(strconv.Itoa(i)), rateSnapshot(0), at.Add(time.Duration(i)*time.Second), false)
+	}
+	tr.observe("0", rateSnapshot(1), at.Add(5*time.Minute), false)
+	tr.observe("extra", rateSnapshot(0), at.Add(6*time.Minute), false)
+	if len(tr.lines) != rateMaxTrackedLines || tr.lines["1"] != nil || tr.lines["0"] == nil || tr.lines["extra"] == nil {
+		t.Fatal("capacity eviction discarded live history")
 	}
 }

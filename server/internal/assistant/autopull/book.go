@@ -47,6 +47,7 @@ type turnMark struct {
 
 // StatusSnapshot is a point-in-time read-only copy of Book fields for self-check.
 type StatusSnapshot struct {
+	idle                 assistantwire.SelfCheckIdleCapacity
 	firstSweepAt         time.Time
 	lastSweepAt          time.Time
 	lastSweepOutcome     assistantwire.SelfCheckAutopullOutcome
@@ -148,7 +149,7 @@ type Book struct {
 	idleLastCheck     time.Time
 	idleQuota         []idleQuotaSample
 	idleFirstEligible time.Time
-	idleLastWake      time.Time
+	idle              assistantwire.SelfCheckIdleCapacity
 }
 
 // Now returns the current time using any injected clock or time.Now.
@@ -709,6 +710,7 @@ func (b *Book) StatusSnapshot() StatusSnapshot {
 		cd = DirectionCooldown
 	}
 	return StatusSnapshot{
+		idle:                 b.idle,
 		firstSweepAt:         b.firstSweepAt,
 		lastSweepAt:          b.lastSweepAt,
 		lastSweepOutcome:     b.lastSweepOutcome,

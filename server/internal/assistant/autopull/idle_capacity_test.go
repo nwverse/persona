@@ -115,6 +115,7 @@ func TestIdleGateDebounceCooldownAndPreconditions(t *testing.T) {
 	if fire, why := b.IdleGate(t0.Add(16*time.Minute), 1, true, true); !fire || why != "wake" {
 		t.Fatalf("eligible observation: %v %q", fire, why)
 	}
+	b.RecordIdleWake(t0.Add(16 * time.Minute))
 	if fire, why := b.IdleGate(t0.Add(20*time.Minute), 1, true, true); fire || why != "cooldown" {
 		t.Fatalf("cooldown: %v %q", fire, why)
 	}
@@ -132,9 +133,9 @@ func TestIdleDueThrottlesAndOnceIDIsStable(t *testing.T) {
 	if !b.IdleDue(t0) || b.IdleDue(t0.Add(time.Minute)) || !b.IdleDue(t0.Add(11*time.Minute)) {
 		t.Fatal("unexpected idle throttle result")
 	}
-	a := IdleOnceID("conversation-a", []string{"task-b", "task-a"})
-	bb := IdleOnceID("conversation-a", []string{"task-a", "task-b"})
-	c := IdleOnceID("conversation-b", []string{"task-a", "task-b"})
+	a := IdleOnceID("conversation-a", []string{"task-b", "task-a"}, t0)
+	bb := IdleOnceID("conversation-a", []string{"task-a", "task-b"}, t0)
+	c := IdleOnceID("conversation-b", []string{"task-a", "task-b"}, t0)
 	if a != bb || a == c || !strings.HasPrefix(a, "idle-capacity:") {
 		t.Fatalf("unexpected once ids %q %q %q", a, bb, c)
 	}

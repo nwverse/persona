@@ -90,10 +90,12 @@ type JobHint struct {
 	JobKey      string
 }
 type ProbeSpec struct {
-	Args   wire.MCPToolArguments `json:"probe_args,omitempty"`
-	Source string                `json:"source,omitempty"`
-	JobKey string                `json:"job_key,omitempty"`
-	Tool   string                `json:"tool,omitempty"`
+	// Manager-owned recovery reference in the existing job JSON, never a probe argument.
+	HealthyRate float64               `json:"healthy_rate,omitempty"`
+	Args        wire.MCPToolArguments `json:"probe_args,omitempty"`
+	Source      string                `json:"source,omitempty"`
+	JobKey      string                `json:"job_key,omitempty"`
+	Tool        string                `json:"tool,omitempty"`
 }
 
 // Job is the persisted manager projection. Revision guards an observation

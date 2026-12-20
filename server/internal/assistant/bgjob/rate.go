@@ -41,6 +41,7 @@ type rateLine struct {
 	alerting      bool
 	rearmAt       time.Time
 	lastSeen      time.Time
+	healthyRate   float64
 }
 
 type rateVerdict struct {
@@ -54,17 +55,27 @@ type rateTracker struct {
 }
 
 func (t *rateTracker) observe(id w.JobID, s w.JobSnapshot, now time.Time, latched bool) rateVerdict {
+	return t.observeWithReference(id, s, now, latched, 0)
+}
+
+func (t *rateTracker) observeWithReference(id w.JobID, s w.JobSnapshot, now time.Time, latched bool, reference float64) rateVerdict {
 	if t.lines == nil {
 		t.lines = make(map[w.JobID]*rateLine)
 	}
-	if len(t.lines) >= rateMaxTrackedLines {
+	if t.lines[id] == nil && len(t.lines) >= rateMaxTrackedLines {
+		var oldest w.JobID
+		var seen time.Time
 		for key, line := range t.lines {
 			if now.Sub(line.lastSeen) > ratePruneAfter {
 				delete(t.lines, key)
+				continue
+			}
+			if oldest == "" || line.lastSeen.Before(seen) || line.lastSeen.Equal(seen) && key < oldest {
+				oldest, seen = key, line.lastSeen
 			}
 		}
 		if len(t.lines) >= rateMaxTrackedLines {
-			clear(t.lines)
+			delete(t.lines, oldest)
 		}
 	}
 	line := t.lines[id]
@@ -74,6 +85,9 @@ func (t *rateTracker) observe(id w.JobID, s w.JobSnapshot, now time.Time, latche
 	}
 	line.lastSeen = now
 	if latched {
+		if reference > 0 {
+			line.healthyRate = reference
+		}
 		line.alerting = true
 	}
 	if s.Processed == nil || now.IsZero() {
@@ -81,9 +95,9 @@ func (t *rateTracker) observe(id w.JobID, s w.JobSnapshot, now time.Time, latche
 	}
 	count := *s.Processed
 	if s.Total != nil && *s.Total > 0 && count >= *s.Total {
-		line.resetBaseline()
-		line.alerting = false
-		return rateVerdict{advanced: true}
+		advanced := line.haveLast && count > line.lastCount
+		*line = rateLine{haveLast: true, lastAt: now, lastCount: count, lastSeen: now}
+		return rateVerdict{advanced: advanced}
 	}
 	if !line.haveLast {
 		line.haveLast, line.lastAt, line.lastCount = true, now, count
@@ -108,9 +122,32 @@ func (t *rateTracker) observe(id w.JobID, s w.JobSnapshot, now time.Time, latche
 	delta := count - line.lastCount
 	line.lastAt, line.lastCount = now, count
 	advanced := delta > 0
+	sample := rateSample{at: now, delta: delta, rate: float64(delta) / dt.Minutes()}
+	for len(line.samples) > 0 && now.Sub(line.samples[0].at) > ratePruneAfter {
+		line.samples = line.samples[1:]
+	}
 	baselineRate, baselineDelta, _, ready := line.baseline(now)
+	if line.alerting {
+		// A restart must compare with the pre-incident median. Older episodes
+		// without a saved reference require a sustained jump over the low plateau.
+		if line.healthyRate > 0 {
+			baselineRate, baselineDelta, ready = line.healthyRate, rateMinMedianDelta, true
+		} else if ready {
+			if sample.delta >= rateMinMedianDelta && sample.rate > baselineRate*rateLowDenominator {
+				line.healthyStreak++
+				if line.healthyStreak >= rateHealthyStreak {
+					line.recover(now)
+					return rateVerdict{advanced: advanced}
+				}
+			} else {
+				line.healthyStreak = 0
+				line.append(sample)
+			}
+			return rateVerdict{hold: true, advanced: advanced}
+		}
+	}
 	if !ready {
-		line.append(rateSample{at: now, delta: delta, rate: float64(delta) / dt.Minutes()})
+		line.append(sample)
 		return rateVerdict{hold: latched, advanced: advanced}
 	}
 	if now.Before(line.rearmAt) && !line.alerting {
@@ -120,14 +157,16 @@ func (t *rateTracker) observe(id w.JobID, s w.JobSnapshot, now time.Time, latche
 	if baselineRate <= 0 || baselineDelta < rateMinMedianDelta {
 		// Tiny or idle baselines are too noisy for an order-of-magnitude rule.
 		line.lowStreak = 0
+		line.append(sample)
 		return rateVerdict{hold: latched, advanced: advanced}
 	}
-	currentRate := float64(delta) / dt.Minutes()
+	currentRate := sample.rate
 	low := currentRate*rateLowDenominator <= baselineRate*rateLowNumerator
 	if low {
 		line.healthyStreak = 0
 		line.lowStreak++
 		if line.lowStreak >= rateLowStreakNeeded {
+			line.healthyRate = baselineRate
 			line.alerting = true
 		}
 		return rateVerdict{degraded: line.alerting, hold: latched && !line.alerting, advanced: advanced}
@@ -138,14 +177,11 @@ func (t *rateTracker) observe(id w.JobID, s w.JobSnapshot, now time.Time, latche
 		if line.healthyStreak < rateHealthyStreak {
 			return rateVerdict{degraded: true, advanced: advanced}
 		}
-		line.alerting = false
-		line.healthyStreak = 0
-		line.rearmAt = now.Add(rateRearmCooldown)
-		line.resetBaseline()
+		line.recover(now)
 		return rateVerdict{advanced: advanced}
 	}
 	line.healthyStreak = 0
-	line.append(rateSample{at: now, delta: delta, rate: currentRate})
+	line.append(sample)
 	return rateVerdict{advanced: advanced}
 }
 
@@ -166,6 +202,7 @@ func (t *rateTracker) inactive(id w.JobID, state w.JobState) {
 
 func (l *rateLine) resetBaseline() {
 	l.samples = nil
+	l.lowStreak, l.healthyStreak = 0, 0
 }
 
 func (l *rateLine) append(sample rateSample) {
@@ -209,4 +246,20 @@ func throughputEpisodeLatched(j w.Job) bool {
 		return false
 	}
 	return j.ReasonCode == throughputDegraded || j.LatestReasonCode == throughputDegraded
+}
+
+func (l *rateLine) recover(now time.Time) {
+	l.alerting = false
+	l.healthyRate = 0
+	l.rearmAt = now.Add(rateRearmCooldown)
+	l.resetBaseline()
+}
+
+// Save the reference with the same revision as the incident. Eviction and
+// manager restarts then have identical recovery semantics.
+func (t *rateTracker) observeJob(j *w.Job, s w.JobSnapshot, now time.Time) rateVerdict {
+	latched := throughputEpisodeLatched(*j)
+	v := t.observeWithReference(j.ID, s, now, latched, j.ProbeSpec.HealthyRate)
+	j.ProbeSpec.HealthyRate = t.lines[j.ID].healthyRate
+	return v
 }

@@ -85,3 +85,25 @@ func TestLongRunningDiscoverySkipsUnroutableOwner(t *testing.T) {
 		t.Fatalf("unroutable line was enrolled: jobs=%d saves=%d", len(f.jobs), f.saves)
 	}
 }
+
+func TestDiscoveryLateBindingAndInvalidKeys(t *testing.T) {
+	f := newReconcileFixture()
+	var b Binding
+	m := WithExtensions(f, f, &b)
+	now := time.Now()
+	m.discoverLongRunning(t.Context(), f, now)
+	if !m.discoverNext.IsZero() || m.rates == nil {
+		t.Fatal("unbound scan consumed interval or tracker missing")
+	}
+	f.fixture.snapshots = []w.JobSnapshot{{JobKey: "bad|key", LongRunning: true}, {JobKey: " padded", LongRunning: true}, {JobKey: "valid", LongRunning: true}}
+	b.Bind(&discoveryFleet{reconcileFixture: f, providers: []string{"alpha"}})
+	m.discoverLongRunning(t.Context(), f, now.Add(time.Second))
+	if len(f.jobs) != 1 {
+		t.Fatalf("jobs: %+v", f.jobs)
+	}
+	for _, j := range f.jobs {
+		if j.ProbeSpec.JobKey != "valid" {
+			t.Fatal("invalid job key admitted")
+		}
+	}
+}

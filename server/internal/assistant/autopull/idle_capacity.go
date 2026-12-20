@@ -152,7 +152,7 @@ func (b *Book) appendIdleQuotaLocked(now time.Time, values map[idleQuotaKey]floa
 func (b *Book) IdleDue(now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.idleLastCheck.IsZero() && now.After(b.idleLastCheck) && now.Sub(b.idleLastCheck) < IdleCheckInterval {
+	if !b.idleLastCheck.IsZero() && now.Sub(b.idleLastCheck) < IdleCheckInterval {
 		return false
 	}
 	b.idleLastCheck = now
@@ -160,8 +160,7 @@ func (b *Book) IdleDue(now time.Time) bool {
 }
 
 // IdleGate applies debounce and a global wake cooldown after the three platform
-// preconditions have been evaluated. It records a wake when it fires, so a
-// failed relay is not retried on every tick.
+// preconditions have been evaluated. Only confirmed delivery commits cooldown.
 func (b *Book) IdleGate(now time.Time, ready int, slots bool, nearZero bool) (bool, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -177,7 +176,7 @@ func (b *Book) IdleGate(now time.Time, ready int, slots bool, nearZero bool) (bo
 		b.idleFirstEligible = time.Time{}
 		return false, "no_compute_slot"
 	}
-	if !b.idleLastWake.IsZero() && now.Sub(b.idleLastWake) < IdleCooldown {
+	if !b.idle.LastWakeAt.IsZero() && now.Sub(b.idle.LastWakeAt) < IdleCooldown {
 		return false, "cooldown"
 	}
 	if b.idleFirstEligible.IsZero() {
@@ -186,18 +185,16 @@ func (b *Book) IdleGate(now time.Time, ready int, slots bool, nearZero bool) (bo
 	if now.Sub(b.idleFirstEligible) < IdleDebounce {
 		return false, "debounce"
 	}
-	b.idleFirstEligible = time.Time{}
-	b.idleLastWake = now
 	return true, "wake"
 }
 
-// IdleOnceID is stable for one supervisor's same ready-task generation, so a
+// IdleOnceID is stable for one supervisor's same ready-task generation within a cooldown bucket, so a
 // retry or manager handover cannot send the same idle wake again.
-func IdleOnceID(supervisor string, taskKeys []string) string {
+func IdleOnceID(supervisor string, taskKeys []string, now time.Time) string {
 	keys := slices.Clone(taskKeys)
 	slices.Sort(keys)
 	sum := sha256.New()
-	_, _ = fmt.Fprintf(sum, "idle-capacity|%s|", supervisor)
+	_, _ = fmt.Fprintf(sum, "idle-capacity|%s|%d|", supervisor, now.UTC().Unix()/int64(IdleCooldown.Seconds()))
 	for _, key := range keys {
 		_, _ = fmt.Fprintf(sum, "%s,", key)
 	}

@@ -231,7 +231,7 @@ func (m *Module) poll(ctx context.Context, st Store, j w.Job, samples []w.JobSna
 				if m.rates == nil {
 					m.rates = &rateTracker{}
 				}
-				verdict := m.rates.observe(j.ID, s, now, latched)
+				verdict := m.rates.observeJob(&j, s, now)
 				rateDegraded, rateHold, workAdvanced = verdict.degraded, verdict.hold, verdict.advanced
 			}
 			j = modeladapt.ObserveWithRate(j, s, rateDegraded, rateHold, workAdvanced)
