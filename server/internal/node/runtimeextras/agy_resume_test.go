@@ -1,4 +1,4 @@
-package agyresume
+package runtimeextras
 
 import (
 	"errors"
@@ -79,10 +79,10 @@ func TestErrorCodeClassification(t *testing.T) {
 	if Settled("queue_changed") {
 		t.Fatal("review barrier is not settled")
 	}
-	if got := ErrorCode(&rpc.Error{Code: "queue_changed"}); got != "queue_changed" {
+	if got := RPCCode(&rpc.Error{Code: "queue_changed"}); got != "queue_changed" {
 		t.Fatalf("ErrorCode = %q", got)
 	}
-	if got := ErrorCode(errors.New("plain")); got != "" {
+	if got := RPCCode(errors.New("plain")); got != "" {
 		t.Fatalf("plain error code = %q", got)
 	}
 }
@@ -106,7 +106,7 @@ func (f *fakeSender) send(_ string) error {
 
 func newFastTracker(t *testing.T) (*Tracker, *fakeSender) {
 	t.Helper()
-	tr := NewTracker(Options{MaxAttempts: 3, Backoff: []time.Duration{time.Millisecond, time.Millisecond}})
+	tr := newTracker(resumeOptions{maxAttempts: 3, backoff: []time.Duration{time.Millisecond, time.Millisecond}})
 	return tr, &fakeSender{}
 }
 
