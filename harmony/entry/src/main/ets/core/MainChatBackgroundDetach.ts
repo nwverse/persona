@@ -360,18 +360,25 @@ interface LeadingContextBlockParse {
   readonly nextOffset?: number;
 }
 
+const INVISIBLE_SEPARATOR_RE: RegExp =
+  /[\u0000-\u0008\u000e-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202f\u2060-\u206f\u3164\ufeff\uffa0\ufff0-\ufffc]/;
+
+function isAsciiWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+
 function classifyContextAttrs(attrs: string): ContextAttrKind {
   const re = new RegExp(CONTEXT_ATTR_TOKEN_RE.source, 'g');
   const seenAttrNames = new Set<string>();
   let cursor = 0;
   let kindValue = '';
   for (;;) {
-    while (cursor < attrs.length && /\s/.test(attrs[cursor])) cursor++;
+    while (cursor < attrs.length && isAsciiWhitespace(attrs[cursor])) cursor++;
     if (cursor >= attrs.length) break;
     re.lastIndex = cursor;
     const match = re.exec(attrs);
     if (!match || match.index !== cursor) return 'invalid';
-    if (re.lastIndex < attrs.length && !/\s/.test(attrs[re.lastIndex])) return 'invalid';
+    if (re.lastIndex < attrs.length && !isAsciiWhitespace(attrs[re.lastIndex])) return 'invalid';
     const name = match[1];
     if (seenAttrNames.has(name)) return 'invalid';
     seenAttrNames.add(name);
@@ -383,7 +390,7 @@ function classifyContextAttrs(attrs: string): ContextAttrKind {
 }
 
 function isContextTagBoundary(raw: string, after: number): boolean {
-  return after === raw.length || /\s/.test(raw[after]) || !isTagNameChar(raw[after]);
+  return after === raw.length || /\s/.test(raw[after]) || INVISIBLE_SEPARATOR_RE.test(raw[after]) || !isTagNameChar(raw[after]);
 }
 
 function matchContextTagNameAt(raw: string, pos: number): string {
@@ -471,7 +478,8 @@ function isTagNameStart(ch: string): boolean {
     (code >= 0x2c00 && code <= 0x2fef) ||
     (code >= 0x3041 && code <= 0xd7ff) ||
     (code >= 0xf900 && code <= 0xfdcf) ||
-    (code >= 0xfdf0 && code <= 0xfffd)
+    (code >= 0xfdf0 && code <= 0xfefe) ||
+    (code >= 0xff00 && code <= 0xfffd)
   );
 }
 
@@ -587,11 +595,25 @@ function parseMessageSourceBody(rawBody: string): LeadingMessageSourceResult {
 
 function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBlockParse {
   let pos = offset;
-  while (pos < raw.length && /\s/.test(raw[pos])) pos++;
+  let sawInvisiblePrefix = false;
+  while (pos < raw.length) {
+    const ch = raw[pos];
+    if (isAsciiWhitespace(ch)) {
+      pos++;
+      continue;
+    }
+    if (/\s/.test(ch) || INVISIBLE_SEPARATOR_RE.test(ch)) {
+      sawInvisiblePrefix = true;
+      pos++;
+      continue;
+    }
+    break;
+  }
   if (pos >= raw.length) return { status: 'none' };
   if (startsWithClosingContextTagAt(raw, pos)) return { status: 'invalid' };
   const tag = matchContextTagNameAt(raw, pos);
   if (!tag) return { status: 'none' };
+  if (sawInvisiblePrefix) return { status: 'invalid' };
   const attrStart = pos + 1 + tag.length;
   if (attrStart >= raw.length) return { status: 'invalid' };
   const openEnd = findClosingAngleQuoteAware(raw, attrStart);
@@ -614,7 +636,7 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
         const body = raw.slice(bodyStart, nextLt);
         if (containsMessageSourceOrInvalidContextTag(body)) return { status: 'invalid' };
         let nextOffset = closeEnd;
-        while (nextOffset < raw.length && /\s/.test(raw[nextOffset])) nextOffset++;
+        while (nextOffset < raw.length && isAsciiWhitespace(raw[nextOffset])) nextOffset++;
         return {
           status: 'block',
           attrKind: attrKind,
@@ -638,7 +660,7 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
         const body = raw.slice(bodyStart, nextLt);
         if (containsMessageSourceOrInvalidContextTag(body)) return { status: 'invalid' };
         let nextOffset = closing.end;
-        while (nextOffset < raw.length && /\s/.test(raw[nextOffset])) nextOffset++;
+        while (nextOffset < raw.length && isAsciiWhitespace(raw[nextOffset])) nextOffset++;
         return {
           status: 'block',
           attrKind: attrKind,
