@@ -28,6 +28,16 @@ func (s *Service) readiness() *readiness.Component {
 // readinessWaitWarm is how long the warm-up waits for the node's self-check (profile.go).
 var readinessWaitWarm = readiness.WaitWarm
 
+// readinessQuick is the readiness without a probe within about within, or the last one kept (profile.go's warm-up).
+func (s *Service) readinessQuick(ctx context.Context, within time.Duration) *readiness.Readiness {
+	return s.readiness().Quick(ctx, within)
+}
+
+// rememberMainReadinessSuccess keeps a completed main-chat turn as the model step's evidence (spawned.go).
+func (s *Service) rememberMainReadinessSuccess(ctx context.Context, machine string, sess proto.Session) {
+	s.readiness().RememberMainSuccess(ctx, machine, sess)
+}
+
 // readinessMain is the main conversation as its machine lists it (decorated: its turn error read off its last words).
 func (s *Service) readinessMain(ctx context.Context, machine, main string) (proto.Session, bool) {
 	if main == "" {

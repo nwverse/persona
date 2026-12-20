@@ -31,7 +31,7 @@ func (s *Service) loadToolPlan(ctx context.Context, self string, tools []proto.T
 	deferring = deferring && !loadAll
 	opts := []toolfold.Option{
 		toolfold.WithDeferring(deferring), toolfold.WithLeader(deferring && s.supervisionRoleOf(ctx, self).IsLeader()),
-		toolfold.WithPageRoutine(deferring && s.pageRoutine().IsSession(ctx, self)), toolfold.WithGuide(guide),
+		toolfold.WithPageRoutine(deferring && s.isPageRoutineSession(ctx, self)), toolfold.WithGuide(guide),
 		toolfold.WithCleanRound(cleanRound), toolfold.WithTaskKernel(true),
 	}
 	if folding {

@@ -32,6 +32,11 @@ func (s *Service) larkAgentFollowsCurrentModel(ctx context.Context, machine, sid
 	return s.larkAgentModel().FollowsCurrentModel(ctx, machine, sid, params)
 }
 
+// larkAgentOverrideSaved reports whether the Lark /agent purpose has a binding of its own (start.go).
+func (s *Service) larkAgentOverrideSaved(ctx context.Context) bool {
+	return s.larkAgentModel().OverrideSaved(ctx)
+}
+
 // larkAgentChannelOrigin distinguishes the unified larkx channel's ordinary origin from the older explicit
 // lark_agent origin, whose existing follow-the-purpose behavior must stay active even with an empty override.
 func (s *Service) larkAgentChannelOrigin(ctx context.Context, machine, sid string) bool {

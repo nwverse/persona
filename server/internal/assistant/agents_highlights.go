@@ -81,7 +81,7 @@ func (s *Service) agentsHighlightsAt(ctx context.Context, nowTime time.Time, now
 
 		visible := make([]proto.Session, 0, len(shown))
 		for _, sess := range shown {
-			if s.agentPrefs().SessionHiddenByHubDeletion(m.ID, sess) {
+			if s.sessionHiddenByHubDeletion(m.ID, sess) {
 				continue
 			}
 			if reviewers[[2]string{m.ID, sess.SessionID}] || roundForks[[2]string{m.ID, sess.SessionID}] {

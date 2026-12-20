@@ -508,14 +508,14 @@ func TestLeaderReportLevel(t *testing.T) {
 	ctx := context.Background()
 	pushQuietFor(t, s, false)
 	for _, k := range []string{assistantwire.LeaderProgress, assistantwire.LeaderReached, assistantwire.LeaderDecision} {
-		if got := s.notifyGate().LeaderReportLevel(ctx, k); got != "" {
+		if got := s.leaderReportLevel(ctx, k); got != "" {
 			t.Errorf("off, %s: %q", k, got)
 		}
 	}
 	pushQuietFor(t, s, true)
 	for k, want := range map[string]string{assistantwire.LeaderProgress: "P1", assistantwire.LeaderReached: "P1",
 		assistantwire.LeaderStuck: "P1", assistantwire.LeaderDecision: "P0"} {
-		if got := s.notifyGate().LeaderReportLevel(ctx, k); got != want {
+		if got := s.leaderReportLevel(ctx, k); got != want {
 			t.Errorf("on, %s: %q, want %s", k, got, want)
 		}
 	}

@@ -270,7 +270,7 @@ func TestSupervisionStartupRejectsUnknownRole(t *testing.T) {
 	for _, word := range []string{"worker", "MAIN", "main"} {
 		ctx := context.WithValue(context.Background(), supervisionStartup{}, word)
 		p := map[string]any{}
-		if err := s.supervisionPolicyOf().PutInstructions(ctx, "server", "", p); err == nil {
+		if err := s.putSupervisionInstructions(ctx, "server", "", p); err == nil {
 			t.Fatalf("startup role %q silently received a policy", word)
 		}
 		if _, ok := p["supervision_instructions"]; ok {

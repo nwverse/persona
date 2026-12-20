@@ -139,7 +139,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 			continue // the list's preview can predate the loss of the pane's binding
 		}
 		ask, text := turnread.Exchange(items)
-		text = s.taskFiles().Answer(ctx, m.ID, a.SessionID, items, text)
+		text = s.taskAnswer(ctx, m.ID, a.SessionID, items, text)
 		from, source := taskTurnSource(t, items)
 		if source != "" {
 			current, ok := s.todoNow(t.ID)

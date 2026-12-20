@@ -140,7 +140,7 @@ func (s *Service) ownerConversationTools(ctx context.Context, machine, session s
 func (s *Service) extensionDiscoveryCaller(ctx context.Context, machine, session string) bool {
 	_, guest, err := s.guestOf(ctx, machine, session)
 	return err == nil && !guest && ctx.Value(asideCallerKey{}) == nil && !extwire.IsWebBundleReviewSession(session) &&
-		s.agentCallerSpace(ctx, machine, session) == "" && (s.externalSources().ToolCaller(ctx, machine, session) ||
+		s.agentCallerSpace(ctx, machine, session) == "" && (s.externalSourceToolCaller(ctx, machine, session) ||
 		s.userOpened(ctx, session) && s.startedAssistantOn(ctx, machine, session))
 }
 

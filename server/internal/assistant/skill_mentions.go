@@ -28,6 +28,10 @@ func (s *Service) skillCatalogFor(ctx context.Context, machine, sid string, para
 	return s.capabilityInventory().SkillCatalog(ctx, machine, sid, params)
 }
 
+func (s *Service) validateSkillSelections(ctx context.Context, machine, sid string, params map[string]any) error {
+	return s.capabilityInventory().ValidateSkillSelections(ctx, machine, sid, params)
+}
+
 func (s *Service) validateTaskSelections(ctx context.Context, machine, sid string, params map[string]any, promptSelections bool) error {
 	return s.capabilityInventory().ValidateTaskSelections(ctx, machine, sid, params, promptSelections)
 }

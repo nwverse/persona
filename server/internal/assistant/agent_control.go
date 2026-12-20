@@ -1407,7 +1407,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	// A task leader's worker has no owner briefing to wait for: its report goes to the leader at once, urgent or not.
 	saidLater := a.Urgent != nil && !*a.Urgent
-	byMode := a.Urgent == nil && a.Kind == upReportQuestion && s.attentionMode().DefersQuestion(ctx, t.Origin, supervisorOf(t), machine, session)
+	byMode := a.Urgent == nil && a.Kind == upReportQuestion && s.attentionDefersQuestion(ctx, t, machine, session)
 	notUrgent := (saidLater || byMode) && !s.agentSupervised(t)
 	if notUrgent && a.Kind == upReportQuestion {
 		answer, queued := s.reportLater(ctx, t, machine, session, text, evidence, byMode, now)

@@ -131,7 +131,7 @@ func TestLogicalAbsorptionKeepsDurableHistorySourceKeys(t *testing.T) {
 		})
 	}
 	s.NodeEvent("connected", "session.items", json.RawMessage(`{"session_id":"target-chat","items":[]}`))
-	if !s.durableHistory().Dirty(searchKey{"server", "target-chat"}.machine, searchKey{"server", "target-chat"}.session) {
+	if !s.historyDirty(searchKey{"server", "target-chat"}) {
 		t.Fatal("source-key history did not receive the synchronization hint")
 	}
 	s.historySweep(t.Context(), st)

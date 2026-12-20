@@ -67,7 +67,7 @@ func TestPromptRuntimeSlim(t *testing.T) {
 	}
 	roleParams := map[string]any{}
 	main := context.WithValue(ctx, supervisionStartup{}, supervisionrole.RoleMain())
-	if err := s.supervisionPolicyOf().PutInstructions(main, "server", "", roleParams); err != nil {
+	if err := s.putSupervisionInstructions(main, "server", "", roleParams); err != nil {
 		t.Fatal(err)
 	}
 	policy, _ := roleParams["supervision_instructions"].(string)

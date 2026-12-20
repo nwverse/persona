@@ -626,7 +626,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	if p.TaskExecution {
 		err = s.validateTaskSelections(ctx, machine, "", params, p.PromptSelections)
 	} else {
-		err = s.capabilityInventory().ValidateSkillSelections(ctx, machine, "", params)
+		err = s.validateSkillSelections(ctx, machine, "", params)
 	}
 	if err != nil {
 		return proto.Session{}, false, err
@@ -1181,7 +1181,7 @@ func (s *Service) replaceMain(ctx context.Context, carry bool, expect string, ro
 	}
 	now := time.Now().UTC()
 	handoff := mainHandoff{From: old, MachineID: machine, Until: now}
-	if carry && (found || s.durableHistory().Known(ctx, machine, old)) {
+	if carry && (found || s.historyKnown(ctx, machine, old)) {
 		var err error
 		handoff, err = s.prepareMainHandoff(ctx, machine, old)
 		handoff.Until = now
@@ -1724,7 +1724,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	if id, _ := p.Params["client_msg_id"].(string); id != "" {
 		s.availability().AvailOwnerSent(p.MachineID, p.SessionID, id, time.Now()) // a replay opens no reply wait (availability/availability.go)
 	}
-	s.autoCompact().NoteInput(p.MachineID, p.SessionID)
+	s.noteMainAutoCompactInput(p.MachineID, p.SessionID)
 	text, said := p.Params["text"].(string)
 	if said {
 		p.Params["text"] = prompts.ProtectUserMessage(text)
@@ -1746,7 +1746,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	}
 	params, own, err := s.sendParamsOwn(ctx, p)
 	if err == nil {
-		err = s.capabilityInventory().ValidateSkillSelections(ctx, p.MachineID, p.SessionID, params)
+		err = s.validateSkillSelections(ctx, p.MachineID, p.SessionID, params)
 	}
 	switch {
 	case (!p.Human && !p.ReplyInput) || !own || marked: // anyone else's id, a person's carrying another's words (a mail handed on, the
@@ -1861,7 +1861,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 	text, _ := params["text"].(string)
 	own := !contextTagRe.MatchString(text)
 	params["is_main"] = false
-	if err := s.supervisionPolicyOf().PutInstructions(ctx, p.MachineID, p.SessionID, params); err != nil {
+	if err := s.putSupervisionInstructions(ctx, p.MachineID, p.SessionID, params); err != nil {
 		return nil, false, err
 	}
 	if err := s.roomRefusesSend(ctx, p.MachineID, p.SessionID, p.Lang); err != nil {
@@ -2208,7 +2208,7 @@ func (s *Service) conversationModelPurpose(ctx context.Context, machine, sid str
 		return models.PurposeSupervise
 	}
 	if s.larkAgentConversation(ctx, machine, sid) &&
-		(!s.larkAgentChannelOrigin(ctx, machine, sid) || s.larkAgentModel().OverrideSaved(ctx)) {
+		(!s.larkAgentChannelOrigin(ctx, machine, sid) || s.larkAgentOverrideSaved(ctx)) {
 		return models.PurposeLarkAgent
 	}
 	return "assistant"

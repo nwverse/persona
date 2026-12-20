@@ -81,6 +81,10 @@ func (s *Service) isPageRoutineConversation(ctx context.Context, machine, sessio
 	return s.pageRoutine().IsConversation(ctx, machine, session)
 }
 
+func (s *Service) isPageRoutineSession(ctx context.Context, session string) bool {
+	return s.pageRoutine().IsSession(ctx, session)
+}
+
 func (s *Service) pageRoutineTask(ctx context.Context, id string) (schedule.Task, bool) {
 	return s.schedule().PeekTask(ctx, id)
 }
