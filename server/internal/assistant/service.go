@@ -18,8 +18,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/aisearch"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
@@ -198,13 +200,14 @@ type Service struct {
 	// sendFanout: whom each conversation woke with conversation_send lately (conversation_fanout.go).
 	sendFanout         sendFanout
 	machineHandoffWake chan struct{}
-	a2aWake            chan struct{}
-	a2aLogicalWrites   chan struct{}
-	a2aWakes           a2aWakeBook
-	a2aInTurn          inturn.Book[inTurnNote] // reports and chain cards for a conversation's next tool call (a2a_inturn.go)
-	history            durableHistoryRef       // durable conversation history, made on first use (durablehistory_wire.go)
-	notifs             notificationBook
-	branches           logicalHistoryRef // logical history and branches, made on first use (logicalhistory_wire.go)
+	// a2aHop is the stateful A2A delivery/wake/in-turn engine (a2ahop package).
+	a2aHop           *a2ahop.Engine
+	a2aLogicalWrites chan struct{}
+	a2aWakes         a2aWakeBook
+	a2aInTurn        inturn.Book[inTurnNote] // reports and chain cards for a conversation's next tool call (a2a_inturn.go)
+	history          durableHistoryRef       // durable conversation history, made on first use (durablehistory_wire.go)
+	notifs           notificationBook
+	branches         logicalHistoryRef // logical history and branches, made on first use (logicalhistory_wire.go)
 	// agentDirs keeps each computer's hidden Agent folders (hidden_agent_dirs.go); nil: none.
 	agentDirs AgentDirs
 	// projectReview relays owner input and task events to the configured review session (project_review.go); nil: off.
@@ -523,7 +526,7 @@ type Service struct {
 	deadlineSweeping   atomic.Bool
 	askTodos           askTodoBook                  // ask_todo.go: the questions nobody answered, now to-dos
 	askLaters          askround.Book                // ask_later.go: the questions asked without waiting, still out
-	approvals          approvalBook                 // approval_clarify.go: clarified prepared approvals and their result delivery
+	approvals          approvaldurable.JournalFlow  // approval journal + delivery/recovery flow (approvaldurable/journal_flow.go)
 	cards              cardLedger                   // card_layers.go: the cards pushed to the owner, counted by day, source and which of the six kinds
 	cardAsks           sync.Map                     // card_layers.go: the source of each card ask has up (interaction id → source)
 	ownerQuestions     *cardburst.OwnerQuestionGate // fleet_ix.go: one push per owner question
@@ -645,8 +648,11 @@ func New(o Options) *Service {
 	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
 		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig,
 		decisionScratchRoot: o.DecisionScratchRoot, startAutoRetry: o.StartAutoRetry,
-		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
+		machineHandoffWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
 		devicesList: devicelist.New[devicesListReply](time.Now)}
+	// The A2A engine owns its wake channel and shares the canonical wake/in-turn
+	// books below by pointer, so the Service and the engine are one writer per book.
+	s.a2aHop = a2ahop.New(newA2AHopDeps(s), &s.a2aWakes, &s.a2aInTurn)
 	if _, bus := o.Hub.(*BusHub); bus && !s.fleetOn() {
 		s.todoListResponses.sessions = new(todolist.SessionSnapshots)
 	}
@@ -1069,7 +1075,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 				p["message_source"] = source
 				p["text"] = prompts.MessageSourceText(text, source)
 			}
-			s.trackAutonomyTurnSource(device, p, source)
+			s.autonomyEngine().TrackTurnSource(s.canonical(device), p, source, meetingSource(p), time.Now())
 		}
 	}
 	if p, ok := params.(map[string]any); ok && sessionSend {
@@ -1270,6 +1276,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	laterTaken(err == nil)
 	if sent, ok := params.(map[string]any); ok && method == DeviceAssistantSend {
 		s.northStar().RecordManagerSend(device, sent, res, err) // the north star's availability (northstar/north_star.go)
+		s.autonomyEngine().TrackSendAnswer(s.canonical(device), sent, res, err == nil, err != nil && (sendNotTaken(err) || refusedForGood(err) || supervisequeue.IsConversationBusy(err)), time.Now())
 	}
 	if err != nil || out == nil || len(res) == 0 {
 		return err
@@ -1701,7 +1708,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.progressMade(r.MachineID, r.SessionID, time.Now()) // told something: a new stretch (supervise_progress.go)
 	// A meeting's turn under way is the user's from here on (meeting_turns.go).
 	s.meetingTurnUserSpoke(r.MachineID, r.SessionID)
-	s.clearAutonomyExternalTurn(r.MachineID, r.SessionID)
+	s.autonomyEngine().ClearExternalDataTurnForUserSpoke(ctx, s.canonical(r.MachineID), r.SessionID, clientMsgID, text)
 	s.clearAutopullQuietTurn(r.MachineID, r.SessionID)
 	s.clearAutopullReplenishTurn(r.MachineID, r.SessionID)
 	s.releasePushes(ctx, r.SessionID) // the new input may still be queued behind the supervision round
@@ -1721,6 +1728,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 // TurnStarted: one of a task's agents is working; what was going to be done about an agent's last turn is off.
 func (s *Service) TurnStarted(ctx context.Context, r SessionRef) {
 	s.todoListResponses.sessions.Invalidate(r.MachineID)
+	s.autonomyEngine().NoteExternalDataTurnStarted(s.canonical(r.MachineID), r.SessionID)
 	if s.meetingTurnStarted(r.MachineID, r.SessionID, true) {
 		return // a meeting's batch started it: a side exchange (meeting_turns.go)
 	}
@@ -1744,8 +1752,9 @@ func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
 	s.todoListResponses.sessions.Invalidate(r.MachineID)
 	s.clearDeliveryFollowupTurn(r.SessionID)
 	s.a2aRecipientIdle(ctx, a2aRef{r.MachineID, r.SessionID})
-	if ctx.Value(approvalEndHandledKey{}) == nil {
+	if ctx.Value(approvalEndHandledKey{}) == nil { // turnEndSeen did both already (fleet_sessions.go)
 		s.approvalAnswerTurnEnded(r)
+		s.autonomyEngine().ClearExternalDataTurnOnTurnEnded(s.canonical(r.MachineID), r.SessionID)
 	}
 	meeting := s.meetingTurnEnded(r.MachineID, r.SessionID)
 	if !meeting && ctx.Value(supervisionEndKey{}) == nil {
@@ -1758,7 +1767,6 @@ func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
 // turnEnded is TurnEnded; meeting: the turn was a meeting's batch's (meeting_turns.go), a side exchange that is
 // neither a task's progress nor triaged, mirrored or a reason to name the conversation.
 func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
-	s.clearAutonomyExternalTurn(r.MachineID, r.SessionID)
 	s.stopTurnEnded(r.MachineID, r.SessionID, time.Now()) // the turn a Stop interrupted, if one did (silent_turns.go)
 	s.clearToolLoop([2]string{r.MachineID, r.SessionID}, loopTurnChanged)
 	go s.viewsComp().RegisterInlineTurn(context.WithoutCancel(ctx), r)

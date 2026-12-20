@@ -1412,9 +1412,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	text := prompts.RenderSuperviseRework(prompts.SuperviseRework{Round: v.Round, Max: displayMax, Checks: taskapp.ReworkChecks(checks), Note: note})
 	// The task's origin still owns delivery. Attribute an owner-only refusal to the supervisor who tried this rework.
 	deliveryCtx := context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self))
-	if s.reworkEscalate(deliveryCtx, t, v, reworkescalation.LadderKind(a.ReworkKind, a.QualityDefect), text) {
+	if action, done := s.reworkEscalate(deliveryCtx, t, v, reworkescalation.LadderKind(a.ReworkKind, a.QualityDefect), text); done {
 		stalled := v.stalledReworkRounds()
-		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, "started on the next model candidate", a.ReworkKind, stalled, modelLed), nil
+		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, reworkescalation.SentNote(action), a.ReworkKind, stalled, modelLed), nil
 	}
 	sent, err := s.sendToTask(deliveryCtx, t, text)
 	if err != nil {
@@ -1424,21 +1424,21 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, sent, a.ReworkKind, stalled, modelLed), nil
 }
 
-// reworkEscalate reports whether the opt-in ladder handled delivery or an owner handoff.
-func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kind, text string) bool {
+// reworkEscalate reports the ladder action taken and whether it handled delivery or an owner handoff.
+func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kind, text string) (string, bool) {
 	cfg, err := reworkescalation.Load(ctx, s.store())
 	if err != nil || !cfg.Enabled() {
-		return false
+		return "", false
 	}
 	vs, ks := make([]string, len(v.Reviews)), make([]string, len(v.Reviews))
 	for i, r := range v.Reviews {
 		vs[i], ks[i] = r.Verdict, reworkescalation.LadderKind(r.ReworkKind, r.QualityDefect)
 	}
-	_, done, err := reworkescalation.NewBridge(s).Run(ctx, cfg, t.ID, "", kind, text, vs, ks)
+	action, done, err := reworkescalation.NewBridge(s).Run(ctx, cfg, t.ID, "", kind, text, vs, ks)
 	if err != nil {
 		s.logf("task %s: rework escalation fell back to ordinary send: %v", t.ID, err)
 	}
-	return done
+	return action, done
 }
 
 func (s *Service) ReworkRouting(ctx context.Context, id string) (*db.ModelRoutingRow, error) {
@@ -1504,7 +1504,7 @@ func followUpDecisionPiece(s *Service, ctx context.Context, self string, child T
 	for _, parentID := range taskapp.LinkedParentIDs(child.PartOf, child.After) {
 		parent, ok := s.todoNow(parentID)
 		if taskapp.FollowUpDecisionPieceAllowed(ok, parent.DoneAt != nil,
-			parent.Supervision != nil && parent.Supervision.Investigation != nil, parent.Supervision != nil,
+			parent.Supervision != nil && !parent.Supervision.Investigation.unreportedEmpty(), parent.Supervision != nil,
 			ok && s.canReviewLedger(ctx, self, parent, parent.Supervision), false, false, parentID != child.ID) {
 			return true
 		}
@@ -1513,7 +1513,7 @@ func followUpDecisionPiece(s *Service, ctx context.Context, self string, child T
 }
 
 func (t Todo) requireMatterReport(readonly bool) error {
-	return gate.RequireReport(readonly && t.Supervision != nil, false, t.Supervision != nil && t.Supervision.Investigation != nil)
+	return gate.RequireReport(readonly && t.Supervision != nil, false, t.Supervision != nil && !t.Supervision.Investigation.unreportedEmpty())
 }
 
 // acceptMatterStep runs under both writers. The two last siblings cannot
@@ -1661,7 +1661,7 @@ func (s *Service) commitReviewedTodo(ctx context.Context, id string, close *task
 
 func (s *Service) reviewInvestigationCloseErrorLocked(ctx context.Context, t Todo, allowStaleCancellation bool, cancelChecked []TodoAgent, cancelGone bool, staleChecked []TodoAgent, staleGone bool) error {
 	if allowStaleCancellation {
-		if t.Supervision == nil || t.Supervision.Investigation == nil || currentInvestigationCancelAllowed(t) || staleInvestigationCancelAllowed(t, cancelChecked, cancelGone) {
+		if t.Supervision == nil || t.Supervision.Investigation.unreportedEmpty() || currentInvestigationCancelAllowed(t) || staleInvestigationCancelAllowed(t, cancelChecked, cancelGone) {
 			return s.receivedFindingsCancelError(ctx, t)
 		}
 	}

@@ -1,7 +1,9 @@
 package persona.spacepro.state
 
 import android.content.Context
+import android.net.Network
 import android.view.View
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -696,12 +698,14 @@ class SpatialAppController(
         runtime.appContext = app
         val savedLang = SpatialLocale.loadSavedSelection(app)
         val savedAppearance = SpatialAppearance.fromPrefKey(SpatialLocale.loadAppearanceKey(app))
+        val savedTypographyScale = SpatialTypographyScale.fromPrefKey(SpatialLocale.loadTypographyScaleKey(app))
         val savedCollapsed = SpatialLocale.loadSidebarCollapsed(app)
         val savedWorkspace = SpatialWorkspacePrefs.load(app)
         _state.update {
             it.copy(
                 selectedLanguageTag = savedLang,
                 spatialAppearance = savedAppearance,
+                spatialTypographyScale = savedTypographyScale,
                 sidebarCollapsed = savedCollapsed,
                 savedWorkspace = savedWorkspace,
             )
@@ -727,6 +731,7 @@ class SpatialAppController(
             _state.update {
                 it.copy(
                     primaryDestination = destination,
+                    activeCustomDeskPresetId = if (destination != it.primaryDestination) null else it.activeCustomDeskPresetId,
                     settingsOpen = false,
                     activeWebDestination = null,
                     forceWebParity = false,
@@ -789,9 +794,26 @@ class SpatialAppController(
     fun updateKnowledgeSearch(query: String) = knowledgeAndFilesCoordinator.updateKnowledgeSearch(query)
     fun openKnowledgeEntry(kind: KnowledgeKind, id: String) = knowledgeAndFilesCoordinator.openKnowledgeEntry(kind, id)
     fun closeKnowledgeEntry() = knowledgeAndFilesCoordinator.closeKnowledgeEntry()
-    fun refreshSessionFiles(sessionKey: SessionKey) = knowledgeAndFilesCoordinator.refreshSessionFiles(sessionKey)
-    fun toggleSessionFileDiff(sessionKey: SessionKey, path: String, staged: Boolean) =
-        knowledgeAndFilesCoordinator.toggleSessionFileDiff(sessionKey, path, staged)
+    fun refreshSessionFiles(sessionKey: SessionKey, expectedHubGen: Long? = null) =
+        knowledgeAndFilesCoordinator.refreshSessionFiles(sessionKey, expectedHubGen)
+    fun toggleSessionFileDiff(sessionKey: SessionKey, path: String, staged: Boolean, expectedHubGen: Long? = null) =
+        knowledgeAndFilesCoordinator.toggleSessionFileDiff(sessionKey, path, staged, expectedHubGen)
+    fun selectSessionFilesTab(sessionKey: SessionKey, tab: SpatialSessionFilesTab, expectedHubGen: Long? = null) =
+        knowledgeAndFilesCoordinator.selectSessionFilesTab(sessionKey, tab, expectedHubGen)
+    fun browseSessionDirectory(
+        sessionKey: SessionKey,
+        path: String? = null,
+        forceRefresh: Boolean = false,
+        expectedHubGen: Long? = null,
+    ) = knowledgeAndFilesCoordinator.browseSessionDirectory(sessionKey, path, forceRefresh, expectedHubGen)
+    fun navigateSessionDirectoryUp(sessionKey: SessionKey, expectedHubGen: Long? = null) =
+        knowledgeAndFilesCoordinator.navigateSessionDirectoryUp(sessionKey, expectedHubGen)
+    fun updateSessionFileSearch(sessionKey: SessionKey, query: String, expectedHubGen: Long? = null) =
+        knowledgeAndFilesCoordinator.updateSessionFileSearch(sessionKey, query, expectedHubGen)
+    fun openSessionFilePreview(sessionKey: SessionKey, path: String, expectedHubGen: Long? = null) =
+        knowledgeAndFilesCoordinator.openSessionFilePreview(sessionKey, path, expectedHubGen)
+    fun closeSessionFilePreview(sessionKey: SessionKey, expectedHubGen: Long? = null) =
+        knowledgeAndFilesCoordinator.closeSessionFilePreview(sessionKey, expectedHubGen)
 
     fun refreshHubParity(automatic: Boolean = false) {
         parityCoordinator.refreshHubParity(coalesceIfActive = automatic)
@@ -1196,6 +1218,38 @@ class SpatialAppController(
         expectedHubGen = expectedHubGen,
     )
 
+    fun saveCustomDeskPreset(
+        context: Context?,
+        name: String,
+        allowOverwrite: Boolean = false,
+        expectedHubGen: Long? = null,
+    ): SpatialCustomPresetUpsertResult = workspaceCoordinator.saveCustomDeskPreset(
+        context = context,
+        rawName = name,
+        allowOverwrite = allowOverwrite,
+        expectedHubGen = expectedHubGen,
+    )
+
+    fun applyCustomDeskPreset(
+        context: Context?,
+        presetId: String,
+        expectedHubGen: Long? = null,
+    ): Boolean = workspaceCoordinator.applyCustomDeskPreset(
+        context = context,
+        presetId = presetId,
+        expectedHubGen = expectedHubGen,
+    )
+
+    fun deleteCustomDeskPreset(
+        context: Context?,
+        presetId: String,
+        expectedHubGen: Long? = null,
+    ): Boolean = workspaceCoordinator.deleteCustomDeskPreset(
+        context = context,
+        presetId = presetId,
+        expectedHubGen = expectedHubGen,
+    )
+
     fun handleBackNavigation(): Boolean {
         val current = _state.value
         if (current.quickSwitcherOpen) {
@@ -1301,9 +1355,12 @@ class SpatialAppController(
             hadSubwindow = _state.value.subwindowMode is SubwindowMode.AgentInspector ||
                 _state.value.subwindowMode is SubwindowMode.TerminalPane
             _state.update {
+                val layoutChanged = it.primaryDestination != PrimaryDestination.Agents ||
+                    it.selectedMachineFilterId != machineId
                 it.copy(
                     primaryDestination = PrimaryDestination.Agents,
                     selectedMachineFilterId = machineId,
+                    activeCustomDeskPresetId = if (layoutChanged) null else it.activeCustomDeskPresetId,
                     settingsOpen = false,
                     activeWebDestination = null,
                     forceWebParity = false,
@@ -1328,7 +1385,12 @@ class SpatialAppController(
             sessionStreamCoordinator.advanceTerminalNavigationTokenLocked()
             hadSubwindow = _state.value.subwindowMode is SubwindowMode.AgentInspector ||
                 _state.value.subwindowMode is SubwindowMode.TerminalPane
-            _state.update { it.copy(selectedMachineFilterId = machineId) }
+            _state.update {
+                it.copy(
+                    selectedMachineFilterId = machineId,
+                    activeCustomDeskPresetId = if (it.selectedMachineFilterId != machineId) null else it.activeCustomDeskPresetId,
+                )
+            }
         }
         if (hadSubwindow && runtime.isCurrentHubGen(capturedHubGen)) {
             closeSubwindow(expectedHubGen = capturedHubGen, restoreReturnDestination = false)
@@ -1336,7 +1398,12 @@ class SpatialAppController(
     }
 
     fun selectAgentFilter(filter: AgentQuickFilter) {
-        _state.update { it.copy(agentFilter = filter) }
+        _state.update {
+            it.copy(
+                agentFilter = filter,
+                activeCustomDeskPresetId = if (it.agentFilter != filter) null else it.activeCustomDeskPresetId,
+            )
+        }
     }
 
     fun updateDraft(sessionKey: SessionKey, draft: String, expectedHubGen: Long? = null) {
@@ -1575,7 +1642,7 @@ class SpatialAppController(
 
     fun toggleSidebarCollapsed(context: Context? = null) {
         val nextCollapsed = !_state.value.sidebarCollapsed
-        _state.update { it.copy(sidebarCollapsed = nextCollapsed) }
+        _state.update { it.copy(sidebarCollapsed = nextCollapsed, activeCustomDeskPresetId = null) }
         val app = (context ?: runtime.appContext)?.applicationContext
         if (app != null) {
             SpatialLocale.saveSidebarCollapsed(app, nextCollapsed)
@@ -1585,6 +1652,14 @@ class SpatialAppController(
     fun setSpatialAppearance(context: Context, appearance: SpatialAppearance) {
         SpatialLocale.saveAppearanceKey(context.applicationContext, appearance.prefKey)
         _state.update { it.copy(spatialAppearance = appearance) }
+    }
+
+    fun setSpatialTypographyScale(context: Context?, scale: SpatialTypographyScale) {
+        val app = (context ?: runtime.appContext)?.applicationContext
+        if (app != null) {
+            SpatialLocale.saveTypographyScaleKey(app, scale.prefKey)
+        }
+        _state.update { it.copy(spatialTypographyScale = scale) }
     }
 
     // ---- Voice Dictation & 3D Voice Orb ----
@@ -1809,6 +1884,39 @@ class SpatialAppController(
     // ---- Connection, Pairing, Demo, SSH Tunnel & WebView Auth ----
 
     fun reconnectHub() = connectionCoordinator.reconnectHub()
+    fun onAppForegroundChanged(foreground: Boolean, wake: Boolean) =
+        connectionCoordinator.onAppForegroundChanged(foreground, wake)
+    fun refreshSystemNetwork(lostNetwork: Network? = null) =
+        connectionCoordinator.refreshSystemNetwork(lostNetwork)
+    fun setSystemNetworkCallbackRegistered(registered: Boolean) =
+        connectionCoordinator.setSystemNetworkCallbackRegistered(registered)
+    val isSystemNetworkCallbackRegistered: Boolean
+        get() = connectionCoordinator.isSystemNetworkCallbackRegistered
+    internal var networkSnapshotProviderForTest: persona.spacepro.platform.SpatialNetworkSnapshotProvider
+        get() = connectionCoordinator.networkSnapshotProvider
+        set(value) { connectionCoordinator.networkSnapshotProvider = value }
+    internal var networkRefreshDispatcherForTest: CoroutineDispatcher
+        get() = connectionCoordinator.networkRefreshDispatcher
+        set(value) { connectionCoordinator.networkRefreshDispatcher = value }
+    internal var networkUpdateSinkForTest: ((persona.core.hub.HubNetwork) -> Unit)?
+        get() = connectionCoordinator.networkUpdateSinkForTest
+        set(value) { connectionCoordinator.networkUpdateSinkForTest = value }
+    internal var foregroundUpdateSinkForTest: ((Boolean, Boolean) -> Unit)?
+        get() = connectionCoordinator.foregroundUpdateSinkForTest
+        set(value) { connectionCoordinator.foregroundUpdateSinkForTest = value }
+    internal var activeConnectionIdentityOverrideForTest: (() -> Any?)?
+        get() = connectionCoordinator.activeConnectionIdentityOverrideForTest
+        set(value) { connectionCoordinator.activeConnectionIdentityOverrideForTest = value }
+    internal fun lastKnownNetworkForTest(): persona.core.hub.HubNetwork =
+        connectionCoordinator.lastKnownNetworkForTest()
+    internal fun lastKnownForegroundForTest(): Boolean =
+        connectionCoordinator.lastKnownForegroundForTest()
+    internal fun networkRefreshJobForTest(): kotlinx.coroutines.Job? =
+        connectionCoordinator.networkRefreshJobForTest()
+    internal fun advanceNetworkRefreshSeqForTest(): Long =
+        connectionCoordinator.advanceNetworkRefreshSeqForTest()
+    internal fun advanceLifecycleGenForTest(): Long =
+        connectionCoordinator.advanceLifecycleGenForTest()
     fun refreshLiveSnapshot() = connectionCoordinator.requestLiveSnapshotRefresh()
     fun probeLocalMacHub(endpoint: String = DEFAULT_LOCAL_HUB_URL) = connectionCoordinator.probeLocalMacHub(endpoint)
     fun connectDetectedLocalHub(context: Context) = connectionCoordinator.connectDetectedLocalHub(context)

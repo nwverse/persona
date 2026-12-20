@@ -32,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/artifactrules"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
@@ -91,7 +92,7 @@ func (h *Hub) routes() http.Handler {
 	shared := h.artifactsDispatcher(h.sharingDispatcher(local))
 	root := h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(shared)))
 	tunnelBase := idleBodies(root)
-	h.tunnel.handler.Store(&tunnelBase)
+	h.setTunnelBaseHandler(tunnelBase)
 	return root
 }
 
@@ -717,7 +718,7 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if q.Has("after_seq") { // what came after the app's newest item (background sync); has_more is meaningless here
 		params["after_seq"] = atoi(q.Get("after_seq"))
 	}
-	for _, key := range [...]string{"lazy_images", "fold_work"} {
+	for _, key := range [...]string{"lazy_images", "fold_work", "fold_background"} {
 		if q.Get(key) == "1" {
 			params[key] = true
 		}
@@ -1786,22 +1787,19 @@ type client struct {
 	desktop bool
 	// device, role and kind: whose credential opened the connection (devicetokens.go); device is empty for the pairing token.
 	device, role, kind string
-	// manager: the manager whose extension opened an extension's socket; extSpacesHidden: its spaces are hidden from it
-	// (extension_private.go, hub/extension_socket.go).
-	manager          string
-	extSpacesHidden  bool
-	devicePrefs      devicePrefSocket
-	scopes           []string
-	expiresAt        time.Time
-	uiConnection     string // hub-owned identity for targeted extension page transport
-	terminalCommands terminalQueue
-	endingViews      map[string]chan struct{} // under Hub.fulls.mu until the end frame enters out
-	fullViews        map[string]*fullRelay    // under Hub.fulls.mu
-	uiWork           sync.WaitGroup
-	uiRequests       chan struct{}
-	uiRoute          chan uiStreamRequest // one dispatcher per app reader
-	uiManagers       map[string]bool
-	extTerm          *extterminal.Conn // the extension terminals it opened (hub/extterminal)
+	devicePrefs        devicePrefSocket
+	scopes             []string
+	expiresAt          time.Time
+	uiConnection       string // hub-owned identity for targeted extension page transport
+	terminalCommands   terminalQueue
+	endingViews        map[string]chan struct{} // under Hub.fulls.mu until the end frame enters out
+	fullViews          map[string]*fullRelay    // under Hub.fulls.mu
+	uiWork             sync.WaitGroup
+	uiRequests         chan struct{}
+	uiRoute            chan uiStreamRequest // one dispatcher per app reader
+	uiManagers         map[string]bool
+	extTerm            *extterminal.Conn // the extension terminals it opened (hub/extterminal)
+	extSocket          extsocket.State   // the extension socket projection state (hub/extterminal/extsocket)
 	// pushDevice links the app registration to its paired credential.
 	pushDevice string
 	// delta clients retain the per-machine rows they last saw.
@@ -1819,10 +1817,6 @@ type client struct {
 	meta            clientMeta // what it said about itself in client_hello (clientmeta.go)
 	acceptLang      i18n.Lang  // its upgrade request's Accept-Language (locale.go)
 	deviceSessionID int64      // immutable after registration in Hub.clients
-	// seenInteractions: card ids this extension's socket forwarded, oldest first in order, capped at
-	// extensionSeenInteractionsMost; interaction_resolved is forwarded only for one of them (extension_socket.go).
-	seenInteractions     map[string]struct{}
-	seenInteractionOrder []string
 }
 
 // sendJSON queues a frame without blocking on slow clients.
@@ -2208,7 +2202,7 @@ type (
 )
 
 // itemsToSubscribers builds each language and feature variant once per batch.
-func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item, span itemSpan, moreAfter bool) {
+func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item, span itemSpan, moreAfter, batchMore bool) {
 	if h.conversationDeleted(machineID, sessionID) {
 		return
 	}
@@ -2223,6 +2217,7 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 			items:     items,
 			span:      span,
 			moreAfter: moreAfter,
+			batchMore: batchMore,
 		}, wsItemsFrameBudgetBytes, wsRewriteBroadcastMaxBytes, wsRewriteBroadcastMaxFrames)
 		if downgraded && !loggedDowngrade && h.logger != nil {
 			loggedDowngrade = true
@@ -2383,10 +2378,11 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 	c := &client{cancel: cancel, done: ctx.Done(), hub: h, conn: conn, subs: map[[2]string]bool{}, since: time.Now(),
 		device: who.ID, role: who.Role, kind: who.Kind, scopes: slices.Clone(who.Scopes), expiresAt: who.ExpiresAt,
-		manager: who.Manager, extSpacesHidden: who.Role == roleExtension && h.spacesHidden(r),
 		delta:    who.Role != roleScoped && who.Role != roleReadOnly && who.Role != roleExtension && wantsFeature(r, featureSessionsDelta),
 		listMode: who.Role != roleScoped && who.Role != roleExtension && wantsFeature(r, featureSessionsList), have: map[string]map[string][]byte{},
 		urlFeatures: urlFeatures(r), acceptLang: i18n.FromRequest(r), meta: requestClientOf(r.Context()).socketMeta(ctx.Done())}
+	c.extSocket = extsocket.New(who.Manager, c.scopes, who.Role == roleExtension && h.spacesHidden(r), h.machineOwner,
+		h.extensionSessionSpace, c.socketSubscribed)
 	c.devicePrefs.target.Name = clip(who.Name, 80)
 	appCtx := ctx
 	if c.role == roleReadOnly {
@@ -2596,10 +2592,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	if json.Unmarshal(data, &msg) != nil {
 		return
 	}
-	if c.role == roleScoped && !scopedSocketCommand(msg.Type) {
-		return
-	}
-	if c.role == roleExtension && !extensionSocketCommand(msg.Type) {
+	if c.role == roleScoped && !scopedSocketCommand(msg.Type) || c.role == roleExtension && !extsocket.Command(msg.Type) {
 		return
 	}
 	if c.role == roleReadOnly && (h.rejectDisabledReadOnly(c) || !readOnlySocketCommand(msg.Type)) {
@@ -2670,10 +2663,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		if m == nil {
 			return
 		}
-		if (c.role == roleScoped || c.role == roleReadOnly) && !h.scopedPublicSession(m.cfg.ID, msg.SessionID) {
-			return
-		}
-		if c.role == roleExtension && !c.extensionSessionVisible(m.cfg.ID, msg.SessionID) {
+		if (c.role == roleScoped || c.role == roleReadOnly) && !h.scopedPublicSession(m.cfg.ID, msg.SessionID) || c.role == roleExtension && !c.extSocket.SessionVisible(m.cfg.ID, msg.SessionID) {
 			return
 		}
 		// A deletion either clears this watch or is visible before it is added.
@@ -2819,7 +2809,10 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 		res.SetItems(items)
 		opts := itemsFrameOpts{
 			machineID: m.cfg.ID, sessionID: sid, items: items, backlog: true,
-			span:    itemSpan{History: res.History(), FromSeq: res.FromSeq(), ToSeq: res.ToSeq(), ClearFloorSeq: res.ClearFloorSeq()},
+			span: itemSpan{
+				History: res.History(), FromSeq: res.FromSeq(), ToSeq: res.ToSeq(),
+				ClearFloorSeq: res.ClearFloorSeq(), CommittedToSeq: res.CommittedToSeq(),
+			},
 			partial: res.Partial(), fallback: res.Fallback(), stale: res.Stale(),
 		}
 		if since == 0 {
@@ -2829,6 +2822,8 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 		nextAfter, more, capped := sessioncache.BacklogNext(since, page, backlogPages, res)
 		if capped {
 			opts.moreAfter = true
+		} else if more {
+			opts.batchMore = true
 		}
 		if frames, err := marshalItemsFrames(opts); err == nil {
 			if !m.queueConversationBacklog(sid, func() {
@@ -2854,8 +2849,9 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 
 // itemSpan passes the node's transcript bounds through to clients.
 type itemSpan struct {
-	History       string `json:"history,omitempty"`
-	FromSeq       *int   `json:"from_seq,omitempty"`
-	ToSeq         *int   `json:"to_seq,omitempty"`
-	ClearFloorSeq *int   `json:"clear_floor_seq,omitempty"`
+	History        string `json:"history,omitempty"`
+	FromSeq        *int   `json:"from_seq,omitempty"`
+	ToSeq          *int   `json:"to_seq,omitempty"`
+	ClearFloorSeq  *int   `json:"clear_floor_seq,omitempty"`
+	CommittedToSeq *int   `json:"committed_to_seq,omitempty"`
 }

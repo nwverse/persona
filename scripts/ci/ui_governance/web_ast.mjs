@@ -914,13 +914,109 @@ function discover(source, imports, line, offers, config, facts = {}) {
   // than the old exact statement/option spelling: a retired option may be removed (a base-only
   // identity), but its value may not be hard-coded and it may not be introduced into a host that
   // never owned it. The core fold decision stays derived and can never become a literal.
+  //
+  // `background`, `main` and `pushGrading` are the retained fold inputs: dropping one from a
+  // chatLines options object silently disables folding, so each surviving call also emits a
+  // presence filter whose loss fails the ratchet. Only the two retired legacy options are
+  // removal-tolerant.
+  const retainedChatOptions = new Set(["background", "main", "pushGrading"]);
+  // A fold value is a hard-coded constant when its boolean outcome is fixed without runtime
+  // input: a literal keyword/primitive, the global `undefined`/`NaN`/`Infinity`, `void …`,
+  // a unary composition of constants (`!true`, `-1`), or a binary composition whose result is
+  // forced by a constant side (`true || isMain`, `isMain && false`, `0 ?? isMain`). A reference
+  // such as `isMain` stays derived, including `!isMain` and `isMain || other`.
+  function foldTruthiness(node) {
+    // Tri-state: true/false when syntax fixes a node's truthiness, undefined when it depends on
+    // a runtime reference or on a composition this guard does not fold.
+    const value = unwrap(node);
+    if (!value) return undefined;
+    if (value.kind === ts.SyntaxKind.TrueKeyword) return true;
+    if (value.kind === ts.SyntaxKind.FalseKeyword || value.kind === ts.SyntaxKind.NullKeyword) return false;
+    if (value.kind === ts.SyntaxKind.NumericLiteral) return Number(value.text) !== 0;
+    if (value.kind === ts.SyntaxKind.StringLiteral || value.kind === ts.SyntaxKind.NoSubstitutionTemplateLiteral)
+      return value.text.length > 0;
+    if (value.kind === ts.SyntaxKind.Identifier) {
+      if (value.text === "undefined" || value.text === "NaN") return false;
+      if (value.text === "Infinity") return true;
+      return undefined;
+    }
+    if (value.kind === ts.SyntaxKind.VoidExpression) return false;
+    if (value.kind === ts.SyntaxKind.PrefixUnaryExpression) {
+      if (value.operator === ts.SyntaxKind.ExclamationToken) {
+        const inner = foldTruthiness(value.operand);
+        return inner === undefined ? undefined : !inner;
+      }
+      if (value.operator === ts.SyntaxKind.MinusToken || value.operator === ts.SyntaxKind.PlusToken) {
+        const operand = unwrap(value.operand);
+        if (operand && operand.kind === ts.SyntaxKind.NumericLiteral) return Number(operand.text) !== 0;
+      }
+    }
+    return undefined;
+  }
+  function foldNullish(node) {
+    // Tri-state for a `??` left operand: true for null/undefined/void, false for a constant
+    // defined value (0, false, "", ...), undefined for a runtime reference.
+    const value = unwrap(node);
+    if (!value) return undefined;
+    if (value.kind === ts.SyntaxKind.NullKeyword || value.kind === ts.SyntaxKind.VoidExpression) return true;
+    if (value.kind === ts.SyntaxKind.Identifier && value.text === "undefined") return true;
+    if ([ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NumericLiteral,
+         ts.SyntaxKind.StringLiteral, ts.SyntaxKind.NoSubstitutionTemplateLiteral].includes(value.kind))
+      return false;
+    // A unary `!` result is always a defined boolean, hence never nullish.
+    if (value.kind === ts.SyntaxKind.PrefixUnaryExpression &&
+        value.operator === ts.SyntaxKind.ExclamationToken) return false;
+    return undefined;
+  }
+  function foldShortCircuitConstant(value) {
+    const op = value.operatorToken.kind;
+    if (op === ts.SyntaxKind.BarBarToken) {
+      // `a || b` is forced truthy by a truthy constant on either side; a falsy constant left
+      // drops out and leaves the right side to decide.
+      const left = foldTruthiness(value.left);
+      const right = foldTruthiness(value.right);
+      if (left === true || right === true) return true;
+      if (left === false) return foldIsConstant(value.right);
+      return false;
+    }
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      // `a && b` is forced falsy by a falsy constant on either side; a truthy constant left
+      // drops out and leaves the right side to decide.
+      const left = foldTruthiness(value.left);
+      const right = foldTruthiness(value.right);
+      if (left === false || right === false) return true;
+      if (left === true) return foldIsConstant(value.right);
+      return false;
+    }
+    // `a ?? b`: a defined constant left wins; a nullish constant left leaves the right to decide.
+    const leftNullish = foldNullish(value.left);
+    if (leftNullish === false) return true;
+    if (leftNullish === true) return foldIsConstant(value.right);
+    return false;
+  }
+  function foldIsConstant(node) {
+    const value = unwrap(node);
+    if (!value) return false;
+    if ([ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword,
+         ts.SyntaxKind.NumericLiteral, ts.SyntaxKind.StringLiteral, ts.SyntaxKind.NoSubstitutionTemplateLiteral]
+        .includes(value.kind)) return true;
+    if (value.kind === ts.SyntaxKind.Identifier && ["undefined", "NaN", "Infinity"].includes(value.text))
+      return true;
+    if (value.kind === ts.SyntaxKind.VoidExpression) return true;
+    if (value.kind === ts.SyntaxKind.PrefixUnaryExpression) return foldIsConstant(value.operand);
+    if (ts.isBinaryExpression(value)) {
+      const op = value.operatorToken.kind;
+      if (op === ts.SyntaxKind.AmpersandAmpersandToken ||
+          op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken)
+        return foldShortCircuitConstant(value);
+      return foldIsConstant(value.left) && foldIsConstant(value.right);
+    }
+    return false;
+  }
   function foldClass(node) {
     const value = unwrap(node);
     if (!value) return "absent";
-    if ([ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword,
-         ts.SyntaxKind.NumericLiteral, ts.SyntaxKind.StringLiteral, ts.SyntaxKind.NoSubstitutionTemplateLiteral]
-        .includes(value.kind)) return "literal";
-    return "derived";
+    return foldIsConstant(value) ? "literal" : "derived";
   }
   // Value of an object-literal property; a shorthand `{ key }` resolves to the same-name reference.
   function objectPropertyValue(expression, name) {
@@ -939,14 +1035,20 @@ function discover(source, imports, line, offers, config, facts = {}) {
     if (name === "chatLines" || name === "projectChatLines") {
       const options = unwrap(node.arguments[1]);
       if (options && ts.isObjectLiteralExpression(options)) {
-        // One identity per option. Removing a retired option drops only that base-only identity
-        // (allowed); changing its value or adding it to another host adds a head identity (fails).
+        // One identity per option. Changing a value or adding an option to another host adds a head
+        // identity (fails). Removing a retired option drops only that base-only identity (allowed);
+        // removing a retained fold input additionally loses its presence filter below (fails).
         const props = options.properties.filter(p => ts.isSpreadAssignment(p) ||
           /^(background|main|leaderTimelineMode|foldRoutineRelayReplies|pushGrading)$/.test(ref(p.name)));
         if (props.length) {
           for (const prop of props) add(node, "display mode", {}, compact(prop), "", host);
         } else {
           add(node, "display mode", {}, "legacy", "", host);
+        }
+        for (const prop of props) {
+          if (ts.isSpreadAssignment(prop)) continue;
+          const option = ref(prop.name);
+          if (retainedChatOptions.has(option)) filters.push(host + ":chat-option:" + option);
         }
       } else if (options) {
         add(node, "display mode", {}, compact(options), "", host);

@@ -71,7 +71,15 @@ func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.
 				if err != nil {
 					return res, err
 				}
-				if merged != old { // mergeCanonical wrote the merged item when something changed
+				changed := merged != old
+				merged, removed, err := e.convergeCanonicalNeighbors(merged, append([]string{it.ID}, it.Aliases...))
+				if err != nil {
+					return res, err
+				}
+				if removed > 0 {
+					changed = true
+				}
+				if changed { // mergeCanonical wrote the merged item when something changed
 					res.Updated++
 				} else {
 					res.Skipped++
@@ -105,6 +113,25 @@ func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.
 				res.Skipped++
 				continue
 			}
+			if itemIsHollow(old) && itemIsHollow(&it) {
+				// A canonical record may already list this stub's ID as an alias (the reverse arrival order).
+				// Merge into that survivor instead of updating the hollow file, then deleting it.
+				if canonical, found := aligned.findCanonical(e.Store, &it); found && canonical.ID != old.ID {
+					merged, removed, err := e.convergeHollowPair(it.Kind, canonical.ID, old.ID, &it)
+					if err != nil {
+						return res, err
+					}
+					if merged != nil {
+						if removed {
+							aligned.repoint(it.Kind, old.ID, canonical.ID)
+							e.finishItemMerges([]itemRedirect{{kind: it.Kind, from: old.ID, to: canonical.ID, survivor: merged}})
+						}
+						aligned.add(merged)
+						res.Updated++
+						continue
+					}
+				}
+			}
 			if !it.bodyChanged(old) && old.Revision == it.Revision && old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) {
 				if !slices.Equal(kbwire.CanonicalSignals(old.Signals), it.Signals) { // canonical: a reordering is no change
 					// Only why it concerns the owner moved: keep them as the source says now, without tagging it again.
@@ -132,6 +159,25 @@ func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.
 				// Past its days already (an old document a source still lists): not written, as Prune would delete it.
 				if days, ok := sel.DocDays(DocFacts{Source: source, ID: it.ID, Signals: it.Signals}); ok && docExpired(&it, now, days) {
 					res.Skipped++
+					continue
+				}
+			}
+		}
+		if itemIsHollow(&it) && !ok {
+			// The canonical item was stored first and already knows this alias: never create the hollow file
+			// beside it. An unsaved sighting may add only the canonical fields another source may contribute.
+			if canonical, found := aligned.findCanonical(e.Store, &it); found {
+				if !e.restrictedSightingChanges(canonical, &it) {
+					res.Skipped++
+					continue
+				}
+				merged, _, err := e.convergeHollowPair(it.Kind, canonical.ID, "", &it)
+				if err != nil {
+					return res, err
+				}
+				if merged != nil {
+					aligned.add(merged)
+					res.Updated++
 					continue
 				}
 			}
@@ -213,10 +259,25 @@ func (e *Engine) FillCollectDocTitles(ctx context.Context, src ItemSource, sourc
 // Unlike List, untitled stubs (such as link stubs written by noteDoc) are included. Results are ordered newest first
 // (At, falling back to Seen) and capped at limit.
 func (e *Engine) BodylessItems(kinds []string, excludeSource string, limit int) []*Item {
+	out, _ := e.BodylessItemsFiltered(context.Background(), kinds, excludeSource, limit, time.Time{}, nil)
+	return out
+}
+
+// BodylessItemsFiltered is BodylessItems with visibility and observation-time filtering applied before the cap.
+func (e *Engine) BodylessItemsFiltered(ctx context.Context, kinds []string, excludeSource string, limit int,
+	observedSince time.Time, hide func(sensitive bool, category string) bool) ([]*Item, error) {
 	if limit <= 0 {
-		return nil
+		return nil, nil
 	}
+	return e.bodylessItemsFiltered(ctx, kinds, excludeSource, limit, observedSince, hide)
+}
+
+// bodylessItemsFiltered implements the read; a negative limit keeps every match for total-and-page callers.
+func (e *Engine) bodylessItemsFiltered(ctx context.Context, kinds []string, excludeSource string, limit int,
+	observedSince time.Time, hide func(sensitive bool, category string) bool) ([]*Item, error) {
+	filter := bodylessFilter{observedSince: observedSince, hide: hide}
 	sel := e.selection()
+	var memo VisibilityMemo
 	var out []*Item
 	for _, k := range kinds {
 		switch k {
@@ -224,8 +285,15 @@ func (e *Engine) BodylessItems(kinds []string, excludeSource string, limit int) 
 		default:
 			continue
 		}
-		for _, it := range e.Store.ItemsWithContent(k) {
-			if strings.TrimSpace(it.URL) == "" || strings.TrimSpace(it.Content) != "" || it.BodyHash != "" {
+		items, err := e.Store.ItemsContext(ctx, k)
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range items {
+			if it.Kind == "" {
+				it.Kind = k
+			}
+			if strings.TrimSpace(it.URL) == "" || itemHasBody(it) || it.BodyHash != "" {
 				continue
 			}
 			owner := e.itemSource(it)
@@ -236,6 +304,9 @@ func (e *Engine) BodylessItems(kinds []string, excludeSource string, limit int) 
 				if x := sel.Item(owner, ItemDoc, it.ID); x != nil && !x.Read {
 					continue
 				}
+			}
+			if !filter.allows(k, it, &memo) {
+				continue
 			}
 			out = append(out, it)
 		}
@@ -256,10 +327,10 @@ func (e *Engine) BodylessItems(kinds []string, excludeSource string, limit int) 
 		}
 		return out[i].ID < out[j].ID
 	})
-	if len(out) > limit {
+	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
-	return out
+	return out, nil
 }
 
 // itemSource recovers legacy attribution only from an existing source chat.
@@ -933,6 +1004,7 @@ func itemEntry(kind string, it *Item) Entry {
 		Relevance:           it.Relevance,
 		Tags:                it.Tags,
 		Updated:             it.At,
+		Seen:                it.Seen,
 		ModifiedAt:          it.ModifiedAt,
 		BodyState:           it.BodyState,
 		BodyBytes:           it.BodyBytes,
