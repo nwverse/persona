@@ -473,15 +473,20 @@ export class NativeLiveView {
 
   private async reconcilePublishedMeetingRedaction(): Promise<void> {
     if (!this.meetingActive || !this.meetingState.lockDetails || (this.lockDetails && this.publishedMeetingRawLockDetails)) return;
+    const capturedOwner = this.publishedMeetingOwner;
+    const capturedManager = this.publishedMeetingManager;
+    const capturedId = this.meetingState.meetingId;
+    const capturedAtMs = this.publishedMeetingAtMs;
+    const capturedWallMs = this.publishedMeetingWallMs;
     const evalWallMs = Date.now();
-    const wallDelta = this.publishedMeetingWallMs > 0 ? Math.max(0, evalWallMs - this.publishedMeetingWallMs) : 0;
-    const effectiveNow = this.publishedMeetingAtMs > 0 ? this.publishedMeetingAtMs + wallDelta : evalWallMs;
+    const wallDelta = capturedWallMs > 0 ? Math.max(0, evalWallMs - capturedWallMs) : 0;
+    const effectiveNow = capturedAtMs > 0 ? capturedAtMs + wallDelta : evalWallMs;
     const timedState = reconcileMeetingStateAtTime(this.meetingState, effectiveNow, wallDelta);
     if (timedState.phase === 'ended' || timedState.phase === 'none') {
       await this.stopPublishedMeetingFailClosed();
       return;
     }
-    const redactedState: MeetingLiveState = {
+    const preRedactedState: MeetingLiveState = {
       phase: timedState.phase,
       meetingId: timedState.meetingId,
       title: timedState.title,
@@ -494,14 +499,44 @@ export class NativeLiveView {
       lockDetails: false
     };
     try {
-      const spec = buildMeetingLiveViewSpec(redactedState, meetingStrings(), effectiveNow);
-      const payload = await this.buildNativePayload(spec, true, this.publishedMeetingOwner, this.publishedMeetingManager);
+      const preSpec = buildMeetingLiveViewSpec(preRedactedState, meetingStrings(), effectiveNow);
+      const click = await this.buildClickAction(preSpec, capturedOwner, capturedManager);
+      if (!this.meetingActive || this.publishedMeetingOwner !== capturedOwner || this.meetingState.meetingId !== capturedId) {
+        return;
+      }
+      const finalWallMs = Date.now();
+      const finalWallDelta = this.publishedMeetingWallMs > 0 ? Math.max(0, finalWallMs - this.publishedMeetingWallMs) : 0;
+      const finalNow = this.publishedMeetingAtMs > 0 ? this.publishedMeetingAtMs + finalWallDelta : finalWallMs;
+      const finalTimed = reconcileMeetingStateAtTime(this.meetingState, finalNow, finalWallDelta);
+      if (finalTimed.phase === 'ended' || finalTimed.phase === 'none') {
+        await this.stopPublishedMeetingFailClosed();
+        return;
+      }
+      const finalRedactedState: MeetingLiveState = {
+        phase: finalTimed.phase,
+        meetingId: finalTimed.meetingId,
+        title: finalTimed.title,
+        provider: finalTimed.provider,
+        startsAtMs: finalTimed.startsAtMs,
+        endsAtMs: finalTimed.endsAtMs,
+        elapsedMs: finalTimed.elapsedMs,
+        autoJoinEnabled: finalTimed.autoJoinEnabled,
+        participantCount: finalTimed.participantCount,
+        lockDetails: false
+      };
+      const finalSpec = buildMeetingLiveViewSpec(finalRedactedState, meetingStrings(), finalNow);
+      const payload = this.buildNativePayloadSync(finalSpec, true, click);
       await liveViewManager.updateLiveView(payload);
-      this.meetingState = redactedState;
-      this.publishedMeetingAtMs = effectiveNow;
-      this.publishedMeetingWallMs = evalWallMs;
+      if (!this.meetingActive || this.publishedMeetingOwner !== capturedOwner || this.meetingState.meetingId !== capturedId) {
+        return;
+      }
+      this.meetingState = finalRedactedState;
+      this.publishedMeetingAtMs = finalNow;
+      this.publishedMeetingWallMs = finalWallMs;
     } catch (_) {
-      await this.stopPublishedMeetingFailClosed();
+      if (this.meetingActive && this.publishedMeetingOwner === capturedOwner && this.meetingState.meetingId === capturedId) {
+        await this.stopPublishedMeetingFailClosed();
+      }
     }
   }
 
@@ -582,13 +617,16 @@ export class NativeLiveView {
       lockDetails: this.lockDetails && this.publishedMeetingRawLockDetails
     };
     try {
-      const spec = buildMeetingLiveViewSpec(effectiveState, meetingStrings(), effectiveNow);
-      const payload = await this.buildNativePayload(spec, true, capturedOwner, capturedManager);
+      const preSpec = buildMeetingLiveViewSpec(effectiveState, meetingStrings(), effectiveNow);
+      const click = await this.buildClickAction(preSpec, capturedOwner, capturedManager);
       // Revalidate authorization, identity, cleanup state, and intent sequence after async WantAgent creation.
       if (!this.enabled || !this.meetingActive || this.meetingCleanupPending ||
         this.meetingIntentKind !== 'none' || this.meetingIntentSeq !== capturedIntentSeq ||
         this.publishedMeetingOwner !== capturedOwner || this.meetingState.meetingId !== capturedId) {
-        if (this.meetingActive && this.meetingState.lockDetails && (!this.lockDetails || !this.publishedMeetingRawLockDetails)) {
+        if (this.meetingActive && this.publishedMeetingOwner === capturedOwner &&
+          this.meetingState.lockDetails &&
+          (!this.lockDetails || !this.publishedMeetingRawLockDetails ||
+            !this.isMeetingRawDisclosureAllowed(capturedOwner, capturedId, true, capturedPrivacySeq))) {
           await this.stopPublishedMeetingFailClosed();
         }
         return;
@@ -601,21 +639,56 @@ export class NativeLiveView {
         }
         return;
       }
+      const finalWallMs = Date.now();
+      const finalWallDelta = this.publishedMeetingWallMs > 0 ? Math.max(0, finalWallMs - this.publishedMeetingWallMs) : 0;
+      const finalNow = this.publishedMeetingAtMs > 0 ? this.publishedMeetingAtMs + finalWallDelta : finalWallMs;
+      const finalTimed = reconcileMeetingStateAtTime(this.meetingState, finalNow, finalWallDelta);
+      if (finalTimed.phase === 'ended' || finalTimed.phase === 'none') {
+        await this.stopPublishedMeetingFailClosed();
+        return;
+      }
+      const finalEffectiveState: MeetingLiveState = {
+        phase: finalTimed.phase,
+        meetingId: finalTimed.meetingId,
+        title: finalTimed.title,
+        provider: finalTimed.provider,
+        startsAtMs: finalTimed.startsAtMs,
+        endsAtMs: finalTimed.endsAtMs,
+        elapsedMs: finalTimed.elapsedMs,
+        autoJoinEnabled: finalTimed.autoJoinEnabled,
+        participantCount: finalTimed.participantCount,
+        lockDetails: this.lockDetails && this.publishedMeetingRawLockDetails
+      };
+      const finalSpec = buildMeetingLiveViewSpec(finalEffectiveState, meetingStrings(), finalNow);
+      const payload = this.buildNativePayloadSync(finalSpec, true, click);
       await liveViewManager.updateLiveView(payload);
-      this.meetingState = effectiveState;
-      this.publishedMeetingAtMs = effectiveNow;
-      this.publishedMeetingWallMs = evalWallMs;
-      if ((effectiveState.lockDetails &&
+      // Revalidate identity and intent BEFORE committing state or clearing status after updateLiveView().
+      if (!this.enabled || !this.meetingActive || this.meetingCleanupPending ||
+        this.meetingIntentKind !== 'none' || this.meetingIntentSeq !== capturedIntentSeq ||
+        this.publishedMeetingOwner !== capturedOwner || this.meetingState.meetingId !== capturedId) {
+        if (finalEffectiveState.lockDetails && this.meetingActive && this.publishedMeetingOwner === capturedOwner &&
+          (!this.lockDetails || !this.publishedMeetingRawLockDetails ||
+            !this.isMeetingRawDisclosureAllowed(capturedOwner, capturedId, true, capturedPrivacySeq))) {
+          await this.stopPublishedMeetingFailClosed();
+        }
+        return;
+      }
+      if (finalEffectiveState.lockDetails &&
         (!this.lockDetails || !this.publishedMeetingRawLockDetails ||
-          !this.isMeetingRawDisclosureAllowed(capturedOwner, capturedId, true, capturedPrivacySeq))) ||
-        this.meetingCleanupPending) {
+          !this.isMeetingRawDisclosureAllowed(capturedOwner, capturedId, true, capturedPrivacySeq))) {
         this.publishedMeetingRawLockDetails = false;
         await this.stopPublishedMeetingFailClosed();
         return;
       }
+      this.meetingState = finalEffectiveState;
+      this.publishedMeetingAtMs = finalNow;
+      this.publishedMeetingWallMs = finalWallMs;
       this.meetingStatusCode = '';
     } catch (err) {
-      if (this.meetingActive && this.meetingState.lockDetails && (!this.lockDetails || !this.publishedMeetingRawLockDetails)) {
+      if (this.meetingActive && this.publishedMeetingOwner === capturedOwner &&
+        this.meetingState.meetingId === capturedId && this.meetingState.lockDetails &&
+        (!this.lockDetails || !this.publishedMeetingRawLockDetails ||
+          !this.isMeetingRawDisclosureAllowed(capturedOwner, capturedId, true, capturedPrivacySeq))) {
         await this.stopPublishedMeetingFailClosed();
       } else if (this.meetingIntentSeq === capturedIntentSeq) {
         const code = Wire.number(Wire.record(err as Object), 'code', 0);
@@ -690,18 +763,31 @@ export class NativeLiveView {
         return;
       }
       await liveViewManager.updateLiveView(payload);
-      this.swarmState = effectiveState;
-      if ((effectiveState.lockDetails &&
+      // Revalidate identity and intent BEFORE committing state or clearing status after updateLiveView().
+      if (!this.enabled || !this.swarmActive || this.swarmCleanupPending ||
+        this.swarmIntentKind !== 'none' || this.swarmIntentSeq !== capturedIntentSeq ||
+        this.publishedSwarmOwner !== capturedOwner || this.swarmState.swarmId !== capturedId) {
+        if (effectiveState.lockDetails && this.swarmActive && this.publishedSwarmOwner === capturedOwner &&
+          (!this.lockDetails || !this.publishedSwarmRawLockDetails ||
+            !this.isSwarmRawDisclosureAllowed(capturedOwner, capturedId, true, capturedPrivacySeq))) {
+          await this.stopPublishedSwarmFailClosed();
+        }
+        return;
+      }
+      if (effectiveState.lockDetails &&
         (!this.lockDetails || !this.publishedSwarmRawLockDetails ||
-          !this.isSwarmRawDisclosureAllowed(capturedOwner, capturedId, true, capturedPrivacySeq))) ||
-        this.swarmCleanupPending) {
+          !this.isSwarmRawDisclosureAllowed(capturedOwner, capturedId, true, capturedPrivacySeq))) {
         this.publishedSwarmRawLockDetails = false;
         await this.stopPublishedSwarmFailClosed();
         return;
       }
+      this.swarmState = effectiveState;
       this.swarmStatusCode = '';
     } catch (err) {
-      if (this.swarmActive && this.swarmState.lockDetails && (!this.lockDetails || !this.publishedSwarmRawLockDetails)) {
+      if (this.swarmActive && this.publishedSwarmOwner === capturedOwner &&
+        this.swarmState.swarmId === capturedId && this.swarmState.lockDetails &&
+        (!this.lockDetails || !this.publishedSwarmRawLockDetails ||
+          !this.isSwarmRawDisclosureAllowed(capturedOwner, capturedId, true, capturedPrivacySeq))) {
         await this.stopPublishedSwarmFailClosed();
       } else if (this.swarmIntentSeq === capturedIntentSeq) {
         const code = Wire.number(Wire.record(err as Object), 'code', 0);
@@ -977,9 +1063,11 @@ export class NativeLiveView {
       const effectiveNow = targetAtMs + queueDelayMs;
       const timedState = reconcileMeetingStateAtTime(targetState, effectiveNow, queueDelayMs);
       if (timedState.phase === 'ended' || timedState.phase === 'none') {
-        if (seq === this.meetingIntentSeq) this.meetingIntentKind = 'none';
-        if (this.meetingActive && (!this.publishedMeetingOwner || this.publishedMeetingOwner === targetOwner)) {
-          await this.stopPublishedMeetingFailClosed();
+        if (seq === this.meetingIntentSeq) {
+          this.meetingIntentKind = 'none';
+          if (this.meetingActive && (!this.publishedMeetingOwner || this.publishedMeetingOwner === targetOwner)) {
+            await this.stopPublishedMeetingFailClosed();
+          }
         } else if (this.meetingActive && this.meetingState.lockDetails && (!this.lockDetails || !this.publishedMeetingRawLockDetails)) {
           await this.stopPublishedMeetingFailClosed();
         }
@@ -1003,24 +1091,50 @@ export class NativeLiveView {
         participantCount: timedState.participantCount,
         lockDetails: this.lockDetails && targetCurrentlyAllowed
       };
-      const spec = buildMeetingLiveViewSpec(effectiveState, meetingStrings(), effectiveNow);
-      const payload = await this.buildNativePayload(spec, true, targetOwner, targetManager);
+      const preSpec = buildMeetingLiveViewSpec(effectiveState, meetingStrings(), effectiveNow);
+      const click = await this.buildClickAction(preSpec, targetOwner, targetManager);
       if (seq !== this.meetingIntentSeq || !this.enabled || this.meetingIntentKind !== 'publish') {
         if (this.meetingActive && this.meetingState.lockDetails && (!this.lockDetails || !this.publishedMeetingRawLockDetails)) {
           await this.stopPublishedMeetingFailClosed();
         }
         return false;
       }
-      const postBuildNow = targetAtMs + Math.max(0, Date.now() - targetWallMs);
-      if (reconcileMeetingStateAtTime(effectiveState, postBuildNow, 0).phase === 'ended') {
-        if (seq === this.meetingIntentSeq) this.meetingIntentKind = 'none';
-        if (this.meetingActive && (!this.publishedMeetingOwner || this.publishedMeetingOwner === targetOwner)) {
-          await this.stopPublishedMeetingFailClosed();
+      // Final-boundary synchronous time/phase/disclosure reconciliation immediately before native submission.
+      const finalWallMs = Date.now();
+      const finalQueueDelayMs = Math.max(0, finalWallMs - targetWallMs);
+      const finalNow = targetAtMs + finalQueueDelayMs;
+      const finalTimed = reconcileMeetingStateAtTime(targetState, finalNow, finalQueueDelayMs);
+      if (finalTimed.phase === 'ended' || finalTimed.phase === 'none') {
+        if (seq === this.meetingIntentSeq) {
+          this.meetingIntentKind = 'none';
+          if (this.meetingActive && (!this.publishedMeetingOwner || this.publishedMeetingOwner === targetOwner)) {
+            await this.stopPublishedMeetingFailClosed();
+          }
         } else if (this.meetingActive && this.meetingState.lockDetails && (!this.lockDetails || !this.publishedMeetingRawLockDetails)) {
           await this.stopPublishedMeetingFailClosed();
         }
         return false;
       }
+      const finalAllowed = this.isMeetingRawDisclosureAllowed(
+        targetOwner,
+        finalTimed.meetingId,
+        targetRawLock,
+        targetPrivacySeq
+      );
+      const finalEffectiveState: MeetingLiveState = {
+        phase: finalTimed.phase,
+        meetingId: finalTimed.meetingId,
+        title: finalTimed.title,
+        provider: finalTimed.provider,
+        startsAtMs: finalTimed.startsAtMs,
+        endsAtMs: finalTimed.endsAtMs,
+        elapsedMs: finalTimed.elapsedMs,
+        autoJoinEnabled: finalTimed.autoJoinEnabled,
+        participantCount: finalTimed.participantCount,
+        lockDetails: this.lockDetails && finalAllowed
+      };
+      const finalSpec = buildMeetingLiveViewSpec(finalEffectiveState, meetingStrings(), finalNow);
+      const payload = this.buildNativePayloadSync(finalSpec, true, click);
       if (!this.meetingActive) {
         try {
           await liveViewManager.startLiveView(payload);
@@ -1060,13 +1174,13 @@ export class NativeLiveView {
         targetPrivacySeq
       );
       this.meetingActive = true;
-      this.meetingState = effectiveState;
+      this.meetingState = finalEffectiveState;
       this.publishedMeetingOwner = targetOwner;
       this.publishedMeetingManager = targetManager;
       this.publishedMeetingRawLockDetails = commitRawAllowed;
       this.meetingCleanupPending = false;
-      this.publishedMeetingAtMs = effectiveNow;
-      this.publishedMeetingWallMs = evalWallMs;
+      this.publishedMeetingAtMs = finalNow;
+      this.publishedMeetingWallMs = finalWallMs;
       if (this.meetingActive && this.meetingState.lockDetails && (!this.lockDetails || !this.publishedMeetingRawLockDetails)) {
         await this.stopPublishedMeetingFailClosed();
         if (seq === this.meetingIntentSeq) this.meetingIntentKind = 'none';
@@ -1618,13 +1732,11 @@ export class NativeLiveView {
     }
   }
 
-  private async buildNativePayload(
+  private buildNativePayloadSync(
     spec: FleetLiveViewSpec,
     alive: boolean,
-    ownerProfileOverride?: string,
-    ownerManagerOverride?: string
-  ): Promise<liveViewManager.LiveView> {
-    const click = alive ? await this.buildClickAction(spec, ownerProfileOverride, ownerManagerOverride) : undefined;
+    click: WantAgent | undefined
+  ): liveViewManager.LiveView {
     const seq = ++this.sequence;
 
     const primary: liveViewManager.PrimaryData = {
@@ -1730,6 +1842,16 @@ export class NativeLiveView {
       };
     }
     return view;
+  }
+
+  private async buildNativePayload(
+    spec: FleetLiveViewSpec,
+    alive: boolean,
+    ownerProfileOverride?: string,
+    ownerManagerOverride?: string
+  ): Promise<liveViewManager.LiveView> {
+    const click = alive ? await this.buildClickAction(spec, ownerProfileOverride, ownerManagerOverride) : undefined;
+    return this.buildNativePayloadSync(spec, alive, click);
   }
 }
 

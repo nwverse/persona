@@ -2252,3 +2252,207 @@ test('Wave 72 R9: affirmative lock-screen meeting auth, WantAgent privacy-refres
     Date.now = origDateNow;
   }
 });
+
+test('Wave 72 R10: final-boundary meeting phase/expiration reconciliation during WantAgent & post-updateLiveView identity/intent revalidation', async () => {
+  const now = 1_700_000_000_000;
+  const origDateNow = Date.now;
+  try {
+    // 1. R9-P2-01a: upcoming meeting crosses startsAtMs during delayWantAgent (not delayIsEnabled)
+    resetMock();
+    let fakeNow = now;
+    Date.now = () => fakeNow;
+    const lvCross = new NativeLiveView();
+    lvCross.enabled = true;
+    lvCross.lockDetails = true;
+    let waEntered;
+    const waEnteredP = new Promise((r) => { waEntered = r; });
+    let releaseWa;
+    liveState.onWantAgentEntered = (info) => {
+      if (info?.requestCode !== MEETING_LIVE_VIEW_ID) return false;
+      waEntered();
+      return true;
+    };
+    liveState.delayWantAgent = new Promise((r) => { releaseWa = r; });
+    const crossP = lvCross.syncMeetingsFromSchedule([
+      { id: 'm-wa-cross', title: 'Starting During WantAgent', provider: 'Zoom', startMs: fakeNow + 10_000, endMs: fakeNow + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a');
+    await waEnteredP;
+    fakeNow += 25_000;
+    releaseWa();
+    liveState.delayWantAgent = null;
+    assert.equal(await crossP, true);
+    const crossView = liveState.nativeViews.get(MEETING_LIVE_VIEW_ID);
+    assert.equal(crossView.liveViewData.primary.layoutData.abilityParameters.phase, 'live');
+    assert.equal(crossView.timer.isCountdown, false);
+    assert.equal(crossView.timer.time, 15_000);
+    assert.equal(lvCross.meetingState.phase, 'live');
+    assert.equal(lvCross.meetingState.elapsedMs, 15_000);
+
+    // 1b. R9-P2-01b: live meeting timer advances across delayWantAgent
+    resetMock();
+    fakeNow = now;
+    const lvDrift = new NativeLiveView();
+    lvDrift.enabled = true;
+    lvDrift.lockDetails = true;
+    let waDrift;
+    const waDriftP = new Promise((r) => { waDrift = r; });
+    let releaseDrift;
+    liveState.onWantAgentEntered = (info) => {
+      if (info?.requestCode !== MEETING_LIVE_VIEW_ID) return false;
+      waDrift();
+      return true;
+    };
+    liveState.delayWantAgent = new Promise((r) => { releaseDrift = r; });
+    const driftP = lvDrift.syncMeetingsFromSchedule([
+      { id: 'm-wa-drift', title: 'Live Drift Call', provider: 'Meet', startMs: fakeNow - 60_000, endMs: fakeNow + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a');
+    await waDriftP;
+    fakeNow += 20_000;
+    releaseDrift();
+    liveState.delayWantAgent = null;
+    assert.equal(await driftP, true);
+    assert.equal(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID).timer.time, 80_000);
+    assert.equal(lvDrift.meetingState.elapsedMs, 80_000);
+
+    // 2a. R9-P2-02: setLockDetails(true) crossing endsAtMs during delayWantAgent stops instead of updating expired view
+    resetMock();
+    fakeNow = now;
+    const lvRefExp = new NativeLiveView();
+    lvRefExp.enabled = true;
+    lvRefExp.lockDetails = false;
+    assert.equal(await lvRefExp.syncMeetingsFromSchedule([
+      { id: 'm-ref-exp', title: 'Expired Title Must Not Leak', provider: 'Zoom', startMs: fakeNow - 60_000, endMs: fakeNow + 5_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    let waRef;
+    const waRefP = new Promise((r) => { waRef = r; });
+    let releaseRef;
+    liveState.onWantAgentEntered = (info) => {
+      if (info?.requestCode !== MEETING_LIVE_VIEW_ID) return false;
+      waRef();
+      return true;
+    };
+    liveState.delayWantAgent = new Promise((r) => { releaseRef = r; });
+    const updBeforeRef = liveState.updated.length;
+    const refOnP = lvRefExp.setLockDetails(true);
+    await waRefP;
+    fakeNow += 30_000;
+    releaseRef();
+    liveState.delayWantAgent = null;
+    await refOnP;
+    const postRefUpdates = liveState.updated.slice(updBeforeRef).filter((v) => v.id === MEETING_LIVE_VIEW_ID);
+    assert.equal(postRefUpdates.length, 0, 'expired meeting must not emit any update during setLockDetails(true)');
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+    assert.equal(lvRefExp.meetingActive, false);
+    assert.doesNotMatch(JSON.stringify(liveState.updated), /Expired Title Must Not Leak/);
+
+    // 2b. R9-P2-02: redaction-only reconcilePublishedMeetingRedaction() crossing endsAtMs during delayWantAgent stops instead of updating
+    resetMock();
+    fakeNow = now;
+    const lvRedExp = new NativeLiveView();
+    lvRedExp.enabled = true;
+    lvRedExp.lockDetails = true;
+    assert.equal(await lvRedExp.syncMeetingsFromSchedule([
+      { id: 'm-red-exp', title: 'Redaction Expire Call', provider: 'Zoom', startMs: fakeNow - 60_000, endMs: fakeNow + 5_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    let waRed;
+    const waRedP = new Promise((r) => { waRed = r; });
+    let releaseRed;
+    liveState.onWantAgentEntered = (info) => {
+      if (info?.requestCode !== MEETING_LIVE_VIEW_ID) return false;
+      waRed();
+      return true;
+    };
+    liveState.delayWantAgent = new Promise((r) => { releaseRed = r; });
+    const updBeforeRed = liveState.updated.length;
+    // Queue setLockDetails(false) immediately followed by non-matching stop so reconcilePublishedMeetingRedaction runs
+    const privOffP = lvRedExp.setLockDetails(false);
+    const otherStopP = lvRedExp.stopMeeting('hub-b');
+    await waRedP;
+    fakeNow += 30_000;
+    releaseRed();
+    liveState.delayWantAgent = null;
+    await Promise.all([privOffP, otherStopP]);
+    const postRedUpdates = liveState.updated.slice(updBeforeRed).filter((v) => v.id === MEETING_LIVE_VIEW_ID);
+    assert.equal(postRedUpdates.length, 0, 'expired meeting must not emit any update during redaction-only reconcile');
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+    assert.equal(lvRedExp.meetingActive, false);
+
+    // 3. RevB P1-R9-01: post-updateLiveView identity & intent revalidation prevents stale state/status overwrite
+    resetMock();
+    fakeNow = now;
+    const lvPost = new NativeLiveView();
+    lvPost.enabled = true;
+    lvPost.lockDetails = false;
+    assert.equal(await lvPost.syncMeetingsFromSchedule([
+      { id: 'm-a-post', title: 'Hub A Post', provider: 'Zoom', startMs: fakeNow - 60_000, endMs: fakeNow + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    let updPost;
+    const updPostP = new Promise((r) => { updPost = r; });
+    let releaseUpdPost;
+    liveState.onUpdateEntered = () => updPost();
+    liveState.delayUpdateLiveView = new Promise((r) => { releaseUpdPost = r; });
+    const refPostP = lvPost.setLockDetails(true);
+    await updPostP;
+    // Hub B starts publishing while Hub A's privacy refresh is suspended in updateLiveView()
+    const hubBP = lvPost.syncMeetingsFromSchedule([
+      { id: 'm-b-post', title: 'Hub B Winner', provider: 'Meet', startMs: fakeNow - 30_000, endMs: fakeNow + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-b', 'mgr-b');
+    releaseUpdPost();
+    liveState.delayUpdateLiveView = null;
+    await Promise.all([refPostP, hubBP]);
+    assert.equal(lvPost.meetingState.meetingId, 'm-b-post', 'stale refresh completion must not overwrite Hub B state with Hub A');
+    assert.match(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Hub B Winner/);
+
+    // Same guard for stop during suspended updateLiveView()
+    resetMock();
+    fakeNow = now;
+    const lvPostStop = new NativeLiveView();
+    lvPostStop.enabled = true;
+    lvPostStop.lockDetails = false;
+    assert.equal(await lvPostStop.syncMeetingsFromSchedule([
+      { id: 'm-a-stop', title: 'Hub A Stop', provider: 'Zoom', startMs: fakeNow - 60_000, endMs: fakeNow + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    let updStop;
+    const updStopP = new Promise((r) => { updStop = r; });
+    let releaseUpdStop;
+    liveState.onUpdateEntered = () => updStop();
+    liveState.delayUpdateLiveView = new Promise((r) => { releaseUpdStop = r; });
+    const refStopP = lvPostStop.setLockDetails(true);
+    await updStopP;
+    const stopP = lvPostStop.stopMeeting('hub-a');
+    releaseUpdStop();
+    liveState.delayUpdateLiveView = null;
+    await Promise.all([refStopP, stopP]);
+    assert.equal(lvPostStop.meetingActive, false);
+    assert.equal(lvPostStop.meetingState.meetingId, '', 'stale refresh completion must not restore stopped meetingState');
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // Same post-updateLiveView guard for Swarm (RevB R9-P1-01): Hub B publish during suspended Swarm refresh
+    resetMock();
+    const lvSwPost = new NativeLiveView();
+    lvSwPost.enabled = true;
+    lvSwPost.lockDetails = false;
+    assert.equal(await lvSwPost.startOrUpdateSwarm({
+      phase: 'active', swarmId: 's-a-post', title: 'Swarm A Post', machine: 'mac', session: 's1',
+      workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true
+    }, fakeNow, 'hub-a', 'mgr-a'), true);
+    let swUpd;
+    const swUpdP = new Promise((r) => { swUpd = r; });
+    let releaseSwUpd;
+    liveState.onUpdateEntered = () => swUpd();
+    liveState.delayUpdateLiveView = new Promise((r) => { releaseSwUpd = r; });
+    const swRefP = lvSwPost.setLockDetails(true);
+    await swUpdP;
+    const swBP = lvSwPost.startOrUpdateSwarm({
+      phase: 'active', swarmId: 's-b-post', title: 'Swarm B Winner', machine: 'mac', session: 's2',
+      workingCount: 2, waitingCount: 0, totalCount: 2, doneThreads: 1, totalThreads: 2, lockDetails: true
+    }, fakeNow, 'hub-b', 'mgr-b');
+    releaseSwUpd();
+    liveState.delayUpdateLiveView = null;
+    await Promise.all([swRefP, swBP]);
+    assert.equal(lvSwPost.swarmState.swarmId, 's-b-post', 'stale swarm refresh completion must not overwrite Hub B state with Swarm A');
+    assert.match(JSON.stringify(liveState.nativeViews.get(SWARM_LIVE_VIEW_ID)), /Swarm B Winner/);
+  } finally {
+    Date.now = origDateNow;
+  }
+});
