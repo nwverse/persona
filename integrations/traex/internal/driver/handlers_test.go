@@ -239,3 +239,34 @@ func callHistory(t *testing.T, d *Driver, params map[string]any) map[string]any 
 	}
 	return out.(map[string]any)
 }
+
+func TestIdleProbeSeesLiveTurnBeforeTranscript(t *testing.T) {
+	d, _ := newHandlerTestDriver(t)
+	probe := func(want bool) {
+		t.Helper()
+		got, err := d.handlers()[runtimesdk.MethodRuntimeCheckIdle](context.Background(), runtimesdk.MethodRuntimeCheckIdle, nil)
+		idle, ok := got.(map[string]bool)
+		if err != nil || !ok || idle["idle"] != want {
+			t.Fatalf("idle=%v err=%v want=%t", got, err, want)
+		}
+	}
+	d.turns.register("working")
+	probe(false)
+	d.turns.complete("working")
+	probe(true)
+}
+
+func TestIdleProbeRejectsUnreadableOwner(t *testing.T) {
+	d, home := newHandlerTestDriver(t)
+	dir := filepath.Join(home, "thread-writer-locks")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "unknown.owner.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := d.handleIdle(context.Background(), "", nil)
+	if err != nil || out.(map[string]bool)["idle"] {
+		t.Fatal("incomplete native evidence accepted")
+	}
+}

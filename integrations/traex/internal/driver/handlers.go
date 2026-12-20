@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/integrations/codex-sdk-go/appserver"
 	runtimesdk "github.com/nwverse/persona/integrations/runtime-sdk-go"
 
+	"github.com/nwverse/persona/integrations/traex/internal/traexhome"
 	"github.com/nwverse/persona/integrations/traex/internal/traexstore"
 )
 
@@ -74,6 +75,7 @@ type watchParams struct {
 // not model natively (start/interrupt/close/items/history/modes/watch).
 func (d *Driver) handlers() map[string]runtimesdk.RequestHandler {
 	return map[string]runtimesdk.RequestHandler{
+		runtimesdk.MethodRuntimeCheckIdle: d.handleIdle,
 		runtimesdk.MethodSessionStart:     d.handleStart,
 		runtimesdk.MethodSessionInterrupt: d.handleInterrupt,
 		runtimesdk.MethodSessionClose:     d.handleClose,
@@ -647,4 +649,17 @@ func (d *Driver) handleModels(_ context.Context, _ runtimesdk.DriverModelsReques
 			}},
 	}
 	return runtimesdk.DriverModelsResult{Models: models, DefaultModel: "gpt-5"}, nil
+}
+
+// A turn can be live before its transcript is visible on disk.
+func (d *Driver) handleIdle(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
+	rows, err := d.snapshotRows()
+	idle := err == nil
+	for _, s := range rows {
+		if s.SessionID == "" || s.Starting || (s.Status != "idle" && s.Status != "offline" && s.Status != "done") {
+			idle = false
+			break
+		}
+	}
+	return map[string]bool{"idle": idle && traexhome.WritersQuiet(d.home) && d.turns.quiet() && ctx.Err() == nil}, nil
 }
