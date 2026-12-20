@@ -149,6 +149,7 @@ export struct PhoneBackgroundActivity {
   @Local cursor: string = '';
   @Local busy: boolean = true;
   @Local private markingSeen: boolean = false;
+  @Local private markSeenError: string = '';
   @Local error: string = '';
   @Local private stallTickNow: number = Date.now();
 
@@ -163,7 +164,6 @@ export struct PhoneBackgroundActivity {
   private target: string = '';
   private stallTimer: number = -1;
   private markSeenToken: number = 0;
-  private feedPlanIndex: Record<string, Record<string, Object>> = {};
   private latestTranscriptItems: readonly TranscriptItem[] = [];
   private latestTranscriptMore: boolean = false;
 
@@ -227,16 +227,17 @@ export struct PhoneBackgroundActivity {
     const latest = this.latestRoundIso();
     if (!this.current(ticket) || this.markingSeen || !sid || !latest || this.model.demo) return;
     this.markingSeen = true;
+    this.markSeenError = '';
     const token = ++this.markSeenToken;
     void this.model.markBackgroundActivitySeen('main', latest, sid, this.manager)
       .then((ok: boolean): void => {
-        if (!ok && this.current(ticket) && this.markSeenToken === token) {
-          this.error = 'failed';
+        if (this.current(ticket) && this.markSeenToken === token) {
+          this.markSeenError = ok ? '' : 'failed';
         }
       })
       .catch((): void => {
         if (this.current(ticket) && this.markSeenToken === token) {
-          this.error = 'failed';
+          this.markSeenError = 'failed';
         }
       })
       .finally((): void => {
@@ -280,10 +281,10 @@ export struct PhoneBackgroundActivity {
     this.ticket++;
     this.markSeenToken++;
     this.markingSeen = false;
+    this.markSeenError = '';
     this.owner = undefined;
     this.transcript?.close();
     this.transcript = undefined;
-    this.feedPlanIndex = {};
     this.latestTranscriptItems = [];
     if (this.stallTimer !== -1) {
       clearInterval(this.stallTimer);
@@ -297,7 +298,7 @@ export struct PhoneBackgroundActivity {
     const actual = this.model.mainActivityRow();
     const running = actual?.state === 'working' || actual?.state === 'running' || Wire.bool(actual?.data() || {}, 'working');
     const activeSignals = this.mainDetachEnabled()
-      ? this.model.activePendingSignalsFor(this.row, this.feedPlanIndex)
+      ? this.model.activePendingSignalsFor(this.row)
       : undefined;
     const projection = splitBackgroundRounds(items, running, this.rolesEnabled(), this.mainDetachEnabled(), activeSignals);
     const next = Array.from(projection.rounds);
@@ -327,11 +328,10 @@ export struct PhoneBackgroundActivity {
     const manager = this.model.managers.find((row: ResourceRow): boolean => row.id === this.manager);
     this.feedTail = supportsFeedTail(manager?.data());
     this.feedCursors.clear();
-    this.feedPlanIndex = {};
     this.latestTranscriptItems = [];
     this.latestTranscriptMore = false;
     this.taskRows = this.model.todos;
-    this.busy = true; this.markingSeen = false; this.error = ''; this.more = false; this.cursor = ''; this.feed = []; this.eventRows = []; this.rounds = []; this.opened = [];
+    this.busy = true; this.markingSeen = false; this.markSeenError = ''; this.error = ''; this.more = false; this.cursor = ''; this.feed = []; this.eventRows = []; this.rounds = []; this.opened = [];
     this.unifiedSummary = undefined; this.backgroundExpansions = new Map();
     this.standaloneServerFolds = []; this.backgroundExpansionGeneration.reset();
     try {
@@ -367,6 +367,7 @@ export struct PhoneBackgroundActivity {
     const conversation = this.row.id, manager = this.manager, repo = this.model.repo();
     const path = this.feedTail ? conversationFeedPath(conversation, manager, '', '', cursor ?
       { olderCursor: cursor, plansRef: true } : { tail: MAIN_FEED_TAIL_LIMIT, plansRef: true }) : conversationFeedPath(conversation, manager, cursor);
+    const observedPlanSeq = this.model.currentPlanAuthoritySeq();
     let page = await repo.call(path);
     if (!this.current(ticket)) return;
     // Even an exhausted tail has a string older_cursor. Plans and watermarks also occur on non-tail responses.
@@ -386,14 +387,8 @@ export struct PhoneBackgroundActivity {
       if (id && (!cursor || !items.has(id))) items.set(id, item);
     }
     const planIndex = extractFeedPlansIndex(page);
-    const planKeys = Object.keys(planIndex);
-    if (planKeys.length > 0) {
-      const mergedPlans: Record<string, Record<string, Object>> = {};
-      const oldKeys = Object.keys(this.feedPlanIndex);
-      for (let i = 0; i < oldKeys.length; i++) mergedPlans[oldKeys[i]] = this.feedPlanIndex[oldKeys[i]];
-      for (let i = 0; i < planKeys.length; i++) mergedPlans[planKeys[i]] = planIndex[planKeys[i]];
-      this.feedPlanIndex = mergedPlans;
-      this.model.recordFeedPlans(conversation, planIndex);
+    if (Object.keys(planIndex).length > 0) {
+      this.model.recordFeedPlans(conversation, planIndex, this.manager, observedPlanSeq);
       if (this.latestTranscriptItems.length > 0 && this.mainDetachEnabled()) {
         this.reprojectTranscript(this.latestTranscriptItems, this.latestTranscriptMore);
       }
@@ -1101,6 +1096,13 @@ export struct PhoneBackgroundActivity {
         onClose: () => this.onClose(),
         onTrailing: () => this.markAllSeen()
       })
+      if (this.markSeenError) {
+        Text(trError(this.markSeenError))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary).padding(12)
+      }
       if (this.error) {
         Text(trError(this.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))

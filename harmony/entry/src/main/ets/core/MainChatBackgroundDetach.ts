@@ -444,25 +444,45 @@ function isPotentialDispatcher(bareName: string): boolean {
   return bareName === 'persona_call' || bareName === 'persona_tool_call';
 }
 
-/**
- * Classifies one real transcript round strictly for opt-in `assistant.main_background_to_notifications`.
- * Returns `''` (fail-open, stays inline in Main Chat) on any owner signal, error, refusal, active card,
- * incomplete tool, or unknown source.
- */
-export function classifyTranscriptRoundForDetach(
+function hasAbsorbedOwnerMessage(value: unknown): boolean {
+  return isPlainRecord(value) && (
+    value['absorbed_owner_message'] === true ||
+    value['absorbedOwnerMessage'] === true
+  );
+}
+
+const CONTRADICTORY_STATES_RE: RegExp =
+  /^(?:error|failed|fail|pending|open|waiting|needs_user|rejected|aborted)$/i;
+
+function hasReceiptContradiction(obj: Record<string, unknown>): boolean {
+  if (obj['ok'] === false) return true;
+  if (Object.prototype.hasOwnProperty.call(obj, 'error')) {
+    const errVal = obj['error'];
+    if (!(typeof errVal === 'string' && errVal.trim().length === 0)) return true;
+  }
+  if (obj['needs_user'] === true || obj['needs_start'] === true || obj['owner_action'] === true) return true;
+  if (typeof obj['status'] === 'string' && CONTRADICTORY_STATES_RE.test((obj['status'] as string).trim())) return true;
+  if (typeof obj['state'] === 'string' && CONTRADICTORY_STATES_RE.test((obj['state'] as string).trim())) return true;
+  return false;
+}
+
+interface OptInSafetyCheckResult {
+  readonly safe: boolean;
+  readonly sawQuietRun: boolean;
+}
+
+function evaluateOptInDetachSafety(
   items: readonly TranscriptItem[],
   running: boolean,
   isLastRound: boolean,
-  results?: ReadonlyMap<string, TranscriptItem>,
   active?: ActivePendingSignals
-): MainChatDetachCategory {
-  if (!items || items.length === 0) return '';
-  if (running && isLastRound) return '';
-  if (active?.pendingStateUnknown === true) return '';
-  const resultMap = new Map<string, TranscriptItem>();
-  if (results) {
-    results.forEach((v, k) => { resultMap.set(k, v); });
-  }
+): OptInSafetyCheckResult {
+  const fail: OptInSafetyCheckResult = { safe: false, sawQuietRun: false };
+  if (!items || items.length === 0) return fail;
+  if (running && isLastRound) return fail;
+  if (active?.pendingStateUnknown === true) return fail;
+  // Strictly round-local 1-to-1 tool pairing: NEVER consult a transcript-wide/foreign result map.
+  const inRoundResults = new Map<string, TranscriptItem>();
   const useById = new Map<string, TranscriptItem>();
   const inRoundResultCount = new Map<string, number>();
   const failedOps = new Map<string, number>();
@@ -471,61 +491,61 @@ export function classifyTranscriptRoundForDetach(
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
     const rec = it as unknown as Record<string, unknown>;
-    if (isIncompleteTranscriptItem(it)) return '';
+    if (isIncompleteTranscriptItem(it)) return fail;
     if (
-      rec['absorbed_owner_message'] === true ||
-      rec['absorbedOwnerMessage'] === true ||
-      it.fold?.['absorbed_owner_message'] === true ||
-      (isPlainRecord(it.source) && (it.source as Record<string, unknown>)['absorbed_owner_message'] === true)
+      hasAbsorbedOwnerMessage(rec) ||
+      hasAbsorbedOwnerMessage(it.fold) ||
+      hasAbsorbedOwnerMessage(it.source) ||
+      hasAbsorbedOwnerMessage(readOpeningSource(it))
     ) {
-      return '';
+      return fail;
     }
     const tid = it.tool_use_id || it.toolUseId || '';
     if (it.kind === 'tool_result') {
-      if (!tid) return '';
+      if (!tid) return fail;
       const nextCount = (inRoundResultCount.get(tid) || 0) + 1;
-      if (nextCount > 1) return '';
+      if (nextCount > 1) return fail;
       inRoundResultCount.set(tid, nextCount);
-      resultMap.set(tid, it);
+      inRoundResults.set(tid, it);
     }
     if (it.kind === 'tool_use') {
-      if (!tid || useById.has(tid)) return '';
+      if (!tid || useById.has(tid)) return fail;
       useById.set(tid, it);
       useIdx.set(tid, i);
       useOpKey.set(tid, barePersonaToolName(it.tool_name));
     }
   }
-  // Every in-round tool_result must match an in-round tool_use (no orphan/unmatched results).
   const inRoundResultIds = Array.from(inRoundResultCount.keys());
   for (let i = 0; i < inRoundResultIds.length; i++) {
-    if (!useById.has(inRoundResultIds[i])) return '';
+    if (!useById.has(inRoundResultIds[i])) return fail;
   }
-  // Every in-round tool_use (including unknown tools and supervision_finish) must have one complete result.
   const inRoundUseIds = Array.from(useById.keys());
   for (let i = 0; i < inRoundUseIds.length; i++) {
-    const res = resultMap.get(inRoundUseIds[i]);
-    if (!res || isIncompleteTranscriptItem(res)) return '';
+    const useId = inRoundUseIds[i];
+    if (inRoundResultCount.get(useId) !== 1) return fail;
+    const res = inRoundResults.get(useId);
+    if (!res || isIncompleteTranscriptItem(res)) return fail;
     if (active?.activeInteractionIds && active.activeInteractionIds.size > 0) {
       const resObj = parseStrictReceiptObject(res.text);
       const resIid = resObj && typeof resObj['interaction_id'] === 'string' ? (resObj['interaction_id'] as string) : '';
-      if (resIid && active.activeInteractionIds.has(resIid)) return '';
+      if (resIid && active.activeInteractionIds.has(resIid)) return fail;
     }
   }
   let sawQuietRun = false;
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
     const rec = it as unknown as Record<string, unknown>;
-    if (rec['wake'] === true || it.supervision_user === true || it.fold?.['supervision_user'] === true) return '';
-    if (rec['model_refusal'] === true || rec['ownerAlertAttempt'] === true) return '';
-    if (foldHasOwnerAlert(it.fold) || legacyFoldMayHideAlert(it.fold) || foldHasUnrecoveredError(it.fold)) return '';
-    if (it.kind === 'notice' && it.is_error === true) return '';
+    if (rec['wake'] === true || it.supervision_user === true || it.fold?.['supervision_user'] === true) return fail;
+    if (rec['model_refusal'] === true || rec['ownerAlertAttempt'] === true) return fail;
+    if (foldHasOwnerAlert(it.fold) || legacyFoldMayHideAlert(it.fold) || foldHasUnrecoveredError(it.fold)) return fail;
+    if (it.kind === 'notice' && it.is_error === true) return fail;
     if (it.kind === 'notice') {
       const trimmed = (it.text || '').trimEnd();
-      if (INTERRUPT_MARKERS.has(trimmed)) return '';
-      if (trimmed && !trimmed.endsWith(RETRY_SUFFIX) && isCutOffReplyText(trimmed)) return '';
+      if (INTERRUPT_MARKERS.has(trimmed)) return fail;
+      if (trimmed && !trimmed.endsWith(RETRY_SUFFIX) && isCutOffReplyText(trimmed)) return fail;
     }
     if (it.role === 'assistant' && it.kind === 'text' && rec['narration'] !== true) {
-      if (it.is_error === true || isCutOffReplyText(it.text)) return '';
+      if (it.is_error === true || isCutOffReplyText(it.text)) return fail;
     }
     if (it.kind === 'tool_result') {
       const tid = it.tool_use_id || it.toolUseId || '';
@@ -540,42 +560,42 @@ export function classifyTranscriptRoundForDetach(
       }
       if (!it.is_error) {
         const paired = tid ? useById.get(tid) : undefined;
-        if (!paired) return '';
+        if (!paired) return fail;
         const inner = barePersonaToolName(paired.tool_name);
-        if (inner === 'task_review' && isEscalatedReviewReceiptText(it.text)) return '';
-        if (inner === 'task_plan' && isTaskPlanNeedsStartReceipt(it.text)) return '';
+        if (inner === 'task_review' && isEscalatedReviewReceiptText(it.text)) return fail;
+        if (inner === 'task_plan' && isTaskPlanNeedsStartReceipt(it.text)) return fail;
       }
       continue;
     }
     if (it.kind !== 'tool_use') continue;
     const tid = it.tool_use_id || it.toolUseId || '';
     const bare = barePersonaToolName(it.tool_name);
-    if (isPotentialDispatcher(bare) || isClippedRecord(it.tool_input)) return '';
-    const res = resultMap.get(tid);
-    if (!res || isIncompleteTranscriptItem(res)) return '';
+    if (isPotentialDispatcher(bare) || isClippedRecord(it.tool_input)) return fail;
+    const res = inRoundResults.get(tid);
+    if (!res || isIncompleteTranscriptItem(res)) return fail;
     if (KNOWN_OWNER_TOOLS.has(bare)) {
-      if (bare === 'ask_user' || bare === 'urgent_call' || bare === 'notify_user') return '';
+      if (bare === 'ask_user' || bare === 'urgent_call' || bare === 'notify_user') return fail;
       if (bare === 'supervision_finish') {
-        if (res.is_error === true) return '';
+        if (res.is_error === true) return fail;
         const inp = isPlainRecord(it.tool_input) ? it.tool_input : undefined;
-        if (inp && inp['visibility'] === 'user') return '';
+        if (inp && inp['visibility'] === 'user') return fail;
         const resObj = parseStrictReceiptObject(res.text);
-        if (!resObj) return '';
+        if (!resObj || hasReceiptContradiction(resObj)) return fail;
         const vis = resObj['visibility'];
-        if (vis !== undefined && vis !== 'silent') return '';
+        const affirmativeSilent = vis === 'silent' || (resObj['noop'] === true && resObj['background'] === true);
+        if (!affirmativeSilent) return fail;
         continue;
       }
       if (bare === 'task_plan') {
-        if (res.is_error === true) return '';
-        if (isTaskPlanNeedsStartReceipt(res.text)) return '';
+        if (res.is_error === true) return fail;
+        if (isTaskPlanNeedsStartReceipt(res.text)) return fail;
         const obj = parseStrictReceiptObject(res.text);
-        if (!obj) return '';
-        if (obj['needs_start'] === true || obj['state'] === 'open') return '';
+        if (!obj || hasReceiptContradiction(obj)) return fail;
         const planId = typeof obj['plan_id'] === 'string'
           ? (obj['plan_id'] as string)
           : (typeof obj['id'] === 'string' ? (obj['id'] as string) : '');
-        if (planId && active?.activePlanIds?.has(planId)) return '';
-        if (!planId && active?.activePlanIds && active.activePlanIds.size > 0) return '';
+        if (planId && active?.activePlanIds?.has(planId)) return fail;
+        if (!planId && active?.activePlanIds && active.activePlanIds.size > 0) return fail;
         const st = obj['state'];
         const status = obj['status'];
         const affirmativeSettled =
@@ -583,37 +603,37 @@ export function classifyTranscriptRoundForDetach(
           obj['started'] === true ||
           st === 'started' || st === 'running' || st === 'done' || st === 'settled' || st === 'cancelled' ||
           status === 'ok' || status === 'done' || status === 'started';
-        if (!affirmativeSettled) return '';
+        if (!affirmativeSettled) return fail;
         continue;
       }
       if (bare === 'task_review') {
         const inp = isPlainRecord(it.tool_input) ? it.tool_input : undefined;
-        if (!inp || isClippedRecord(inp) || isEscalatedReviewReceiptText(res.text)) return '';
+        if (!inp || isClippedRecord(inp) || isEscalatedReviewReceiptText(res.text)) return fail;
         const verdict = inp['verdict'];
-        if (verdict === 'needs_user') return '';
+        if (verdict === 'needs_user') return fail;
         if (verdict === 'accepted' && (inp['user_check'] === true || !isStrictInternalReviewReceipt(res.text, res.is_error === true))) {
-          return '';
+          return fail;
         }
         if ((verdict === 'parked' || verdict === 'rework') && res.is_error === true) {
-          return '';
+          return fail;
         }
         continue;
       }
       if (bare === 'ask_escalate') {
-        if (!isStrictInternalEscalateReceipt(res.text, res.is_error === true)) return '';
+        if (!isStrictInternalEscalateReceipt(res.text, res.is_error === true)) return fail;
         continue;
       }
     }
     if (bare === 'schedule_run_quiet') {
-      if (!strictQuietReceiptOk(res)) return '';
+      if (!strictQuietReceiptOk(res)) return fail;
       sawQuietRun = true;
     }
   }
-  if (failedOps.size > 0) return '';
+  if (failedOps.size > 0) return fail;
   if (active?.activeToolUseIds && active.activeToolUseIds.size > 0) {
     for (let i = 0; i < items.length; i++) {
       const tid = items[i].tool_use_id || items[i].toolUseId || '';
-      if (tid && active.activeToolUseIds.has(tid)) return '';
+      if (tid && active.activeToolUseIds.has(tid)) return fail;
     }
   }
   if (active?.activeInteractionIds && active.activeInteractionIds.size > 0) {
@@ -621,30 +641,78 @@ export function classifyTranscriptRoundForDetach(
       const rec = items[i] as unknown as Record<string, unknown>;
       const iidRaw = rec['interaction_id'] !== undefined ? rec['interaction_id'] : rec['interactionId'];
       const iid = typeof iidRaw === 'string' ? iidRaw : '';
-      if (iid && active.activeInteractionIds.has(iid)) return '';
+      if (iid && active.activeInteractionIds.has(iid)) return fail;
     }
   }
   const userItems = items.filter((it) => it.role === 'user' && it.kind !== 'tool_result');
-  if (userItems.length === 0) return '';
+  if (userItems.length === 0) return fail;
   const opening = userItems[0];
   const openingEntry = (opening.id || '').split('#')[0] || '';
-  let category: MainChatDetachCategory = '';
   let textCount = 0;
   for (let i = 0; i < userItems.length; i++) {
     const it = userItems[i];
     const rec = it as unknown as Record<string, unknown>;
     if (it.kind === 'image') {
       const entry = (it.id || '').split('#')[0] || '';
-      if (it === opening || rec['from'] || it.client_msg_id || entry !== openingEntry) return '';
+      if (it === opening || rec['from'] || it.client_msg_id || entry !== openingEntry) return fail;
       continue;
     }
-    if (it.kind !== 'text' || isIncompleteTranscriptItem(it)) return '';
-    if (rec['from']) return '';
+    if (it.kind !== 'text' || isIncompleteTranscriptItem(it)) return fail;
+    if (rec['from']) return fail;
     textCount++;
     const source = readOpeningSource(it);
     const inj = isPlainRecord(it.injected) ? (it.injected as Record<string, unknown>) : undefined;
-    if (!recognizedAutomatedClientId(it, source)) return '';
-    if (source?.['kind'] === 'notice' && source?.['title'] === 'Persona' && hasHistoricalCardAnswer(it)) return '';
+    if (!recognizedAutomatedClientId(it, source)) return fail;
+    if (source?.['kind'] === 'notice' && source?.['title'] === 'Persona' && hasHistoricalCardAnswer(it)) return fail;
+    if (
+      hasAbsorbedOwnerMessage(source) ||
+      hasOwnerRequestMarker(it.text || '') ||
+      source?.['owner_subscribed'] === true ||
+      source?.['owner_quoted'] === true ||
+      source?.['supervision_user'] === true ||
+      it.supervision_user === true ||
+      inj?.['level'] === 'user'
+    ) {
+      return fail;
+    }
+  }
+  return textCount > 0 ? { safe: true, sawQuietRun: sawQuietRun } : fail;
+}
+
+/**
+ * Common mandatory opt-in safety gate applied BEFORE either legacy or strict detachment
+ * may remove a round from Main Chat when `assistant.main_background_to_notifications` is on.
+ */
+export function roundPassesOptInDetachSafety(
+  items: readonly TranscriptItem[],
+  running: boolean,
+  isLastRound: boolean,
+  active?: ActivePendingSignals
+): boolean {
+  return evaluateOptInDetachSafety(items, running, isLastRound, active).safe;
+}
+
+/**
+ * Classifies one real transcript round strictly for opt-in `assistant.main_background_to_notifications`.
+ * Returns `''` (fail-open, stays inline in Main Chat) on any owner signal, error, refusal, active card,
+ * incomplete item, absorbed owner message, cross-round/unpaired tool, or unknown source.
+ */
+export function classifyTranscriptRoundForDetach(
+  items: readonly TranscriptItem[],
+  running: boolean,
+  isLastRound: boolean,
+  _results?: ReadonlyMap<string, TranscriptItem>,
+  active?: ActivePendingSignals
+): MainChatDetachCategory {
+  const safety = evaluateOptInDetachSafety(items, running, isLastRound, active);
+  if (!safety.safe) return '';
+  const userItems = items.filter((it) => it.role === 'user' && it.kind !== 'tool_result');
+  let category: MainChatDetachCategory = '';
+  for (let i = 0; i < userItems.length; i++) {
+    const it = userItems[i];
+    if (it.kind !== 'text') continue;
+    const source = readOpeningSource(it);
+    const inj = isPlainRecord(it.injected) ? (it.injected as Record<string, unknown>) : undefined;
     const ev: MainChatDetachEvidence = {
       has_items: true,
       source_kind: typeof source?.['kind'] === 'string' ? (source['kind'] as string) : '',
@@ -657,13 +725,14 @@ export function classifyTranscriptRoundForDetach(
       owner_request_context: hasOwnerRequestMarker(it.text || ''),
       owner_subscribed: source?.['owner_subscribed'] === true,
       owner_quoted: source?.['owner_quoted'] === true,
-      quiet_scheduled_run: sawQuietRun
+      absorbed_owner_message: hasAbsorbedOwnerMessage(it) || hasAbsorbedOwnerMessage(it.fold) || hasAbsorbedOwnerMessage(source),
+      quiet_scheduled_run: safety.sawQuietRun
     };
     const cat = classifyMainChatDetachEvidence(ev);
     if (!cat) return '';
     if (!category) category = cat;
   }
-  return textCount > 0 ? category : '';
+  return category;
 }
 
 // ---------------------------------------------------------------------------

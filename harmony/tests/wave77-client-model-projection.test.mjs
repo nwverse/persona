@@ -76,6 +76,10 @@ registerHooks({
       ['../core/OutboundSenders', '../core/ItemsLoadRecovery', '../core/SupervisionFleet', '../core/ConversationPins', '../core/DriverDescriptor'].includes(specifier)) {
       return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
     }
+    if (context.parentURL?.endsWith('/PhoneAgentSettings.ets') && specifier.startsWith('.')) {
+      const base = new URL(specifier, context.parentURL);
+      return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
+    }
     if ((context.parentURL?.endsWith('/AgentAttention.ets') || context.parentURL?.endsWith('/AgentViews.ets') || context.parentURL?.endsWith('/InteractionDecision.ets')) && specifier.startsWith('.')) {
       return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
     }
@@ -220,6 +224,7 @@ const { ResourceRow, Wire } = await import('../entry/src/main/ets/models/Wire.et
 const { reconcileBoundRows } = await import('../entry/src/main/ets/models/RowBinding.ets');
 const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
+const { PhoneAgentSettings } = await import('../entry/src/main/ets/models/PhoneAgentSettings.ets');
 const { EndpointConfig, HubProfile, LocalStore } = await import('w77cm-boundary:../platform/HubTransport');
 
 let nextModelTok = 1;
@@ -448,20 +453,170 @@ test('R2-09 & R2-10: strict seen acknowledgment, manager mismatch rejection, and
     seenResponder = async () => { throw new Error('network'); };
     page.markAllSeen();
     await new Promise((r) => setTimeout(r, 10));
-    assert.equal(page.error, 'failed');
+    assert.equal(page.markSeenError, 'failed');
+    assert.equal(page.error, '');
+    assert.equal(page.markingSeen, false);
+
+    // R3-11: Successful retry clears markSeenError without manual reset
+    seenResponder = async () => ({ manager: 'mgr-a', background_seen: { main_seen_by_session: { 'main-2': '2026-12-20T06:00:00Z' } } });
+    page.markAllSeen();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(page.markSeenError, '', 'successful retry must clear markSeenError');
     assert.equal(page.markingSeen, false);
 
     // Mid-flight ticket invalidation still clears markingSeen (Rev B P2 #4)
     let releaseSeen;
     const delayedSeen = new Promise((r) => { releaseSeen = r; });
     seenResponder = async () => delayedSeen;
-    page.error = '';
     page.markAllSeen();
     assert.equal(page.markingSeen, true);
     page.ticket++; // simulate ticket replacement without load() clearing the old request's finally
     releaseSeen({ background_seen: { main_seen_by_session: { 'main-2': '2026-12-20T06:00:00Z' } } });
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(page.markingSeen, false, 'markingSeen must reset even if ticket was invalidated mid-flight');
+  } finally {
+    stopClientTimers(model);
+  }
+});
+
+test('R3-06, R3-07, R3-08: mixed feed-plan transitions, stale feed vs WS done on open sheet, and distinct conversation/session IDs', async () => {
+  let feedHandler = async () => ({ items: [], plans: {}, older_cursor: '' });
+  const model = createModel('hub-1', 'mgr-a', async (path) => {
+    if (String(path).includes('/feed')) return feedHandler();
+    return {};
+  });
+  try {
+    const mainRow = makeMainRow('conversation-42', 'mac-1', 'mgr-a');
+    mainRow.session = 'session-93';
+    model.mainId = 'conversation-42';
+    model.mainMachineId = 'mac-1';
+    model.selected = mainRow;
+    model.rawPendingInteractionsLoaded = true;
+    model.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+
+    // R3-06: Closing last plan and opening another on the same page preserves newly open plan in BOTH orders
+    model.recordFeedPlans('conversation-42', { p1: { id: 'p1', conversation: 'conversation-42', state: 'open' } }, 'mgr-a');
+    model.recordFeedPlans('conversation-42', {
+      p1: { id: 'p1', conversation: 'conversation-42', state: 'done' },
+      p2: { id: 'p2', conversation: 'conversation-42', state: 'open' }
+    }, 'mgr-a');
+    assert.equal(model.activePendingSignalsFor(mainRow).activePlanIds.has('p2'), true, 'R3-06 forward order');
+    assert.equal(model.activePendingSignalsFor(mainRow).activePlanIds.has('p1'), false);
+
+    model.recordFeedPlans('conversation-42', {
+      p3: { id: 'p3', conversation: 'conversation-42', state: 'open' },
+      p2: { id: 'p2', conversation: 'conversation-42', state: 'done' }
+    }, 'mgr-a');
+    assert.equal(model.activePendingSignalsFor(mainRow).activePlanIds.has('p3'), true, 'R3-06 reverse order');
+    assert.equal(model.activePendingSignalsFor(mainRow).activePlanIds.has('p2'), false);
+
+    // R3-08: Distinct conversation ID (conversation-42) vs backing session ID (session-93)
+    const planItems = [
+      { id: 'dp1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'dp2', role: 'assistant', kind: 'tool_use', tool_use_id: 'tu-dp', tool_name: 'task_plan', tool_input: {} },
+      { id: 'dp3', role: 'user', kind: 'tool_result', tool_use_id: 'tu-dp', text: '{"plan_id":"plan-9","state":"started"}' }
+    ];
+    model.mainActivityRow = () => mainRow;
+    model.readActivityTranscript = (_row, publish) => ({
+      open: async () => publish(planItems, false),
+      close() {},
+      older: async () => {}
+    });
+    // Simulate feed response with plan-9 open, then WS done BEFORE a delayed stale feed arrives
+    let resolveDelayedFeed;
+    const delayedFeed = new Promise((r) => { resolveDelayedFeed = r; });
+    feedHandler = () => delayedFeed;
+    const page = createActivityPage(model, mainRow);
+    const loadTask = page.load();
+    // Feed reports plan-9 open via direct ingestion before WS close
+    model.recordFeedPlans('conversation-42', { 'plan-9': { id: 'plan-9', conversation: 'conversation-42', state: 'open' } }, 'mgr-a', model.currentPlanAuthoritySeq());
+    model.publishTranscript(planItems, false, true, true);
+    assert.equal(model.activityRounds.length, 0, 'R3-08: open plan-9 on conversation-42 keeps round inline');
+
+    // WS reports plan-9 done -> Main Chat AND open sheet both reproject cleanly
+    model.event(JSON.stringify({ type: 'task_plan', plan: { id: 'plan-9', conversation: 'conversation-42', manager: 'mgr-a', state: 'done' } }));
+    assert.equal(model.activityRounds.length, 1, 'R3-07: WS done detaches in Main Chat');
+    page.rolesChanged();
+    assert.equal(page.rounds.length, 1, 'R3-07: WS done updates open activity sheet without stale resurrection');
+
+    // Now the delayed pre-WS feed arrives claiming plan-9 is still open -> must NOT resurrect plan-9!
+    resolveDelayedFeed({ items: [], plans: { 'plan-9': { id: 'plan-9', conversation: 'conversation-42', state: 'open' } }, older_cursor: '' });
+    await loadTask;
+    assert.equal(model.activePendingSignalsFor(mainRow).activePlanIds.has('plan-9'), false, 'R3-07: stale feed must not resurrect WS-closed plan');
+    assert.equal(model.activityRounds.length, 1);
+    assert.equal(page.rounds.length, 1);
+  } finally {
+    stopClientTimers(model);
+  }
+});
+
+test('R3-09: WS interaction event and failed snapshot refresh invalidate pending certainty and fence stale GETs', async () => {
+  let decisionsHandler = async () => [];
+  const model = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const mainRow = makeMainRow('main-9', 'mac-1', 'mgr-a');
+    model.mainId = 'main-9';
+    model.mainMachineId = 'mac-1';
+    model.selected = mainRow;
+    model.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+    model.repository.decisions = () => decisionsHandler();
+
+    const patrol = [
+      { id: 'i1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'i2', role: 'assistant', kind: 'text', text: 'ok' }
+    ];
+    await model.readInteractionSnapshot();
+    model.publishTranscript(patrol, false, true, true);
+    assert.equal(model.activityRounds.length, 1);
+
+    // Start an older snapshot read, then WS interaction arrives -> fences older read & fails open!
+    let resolveOldRead;
+    decisionsHandler = () => new Promise((r) => { resolveOldRead = r; });
+    const oldTask = model.readInteractionSnapshot();
+    model.event(JSON.stringify({ type: 'interaction', id: 'ix-new' }));
+    assert.equal(model.activityRounds.length, 0, 'R3-09: WS interaction must immediately invalidate & keep inline');
+    resolveOldRead([]);
+    await oldTask;
+    assert.equal(model.activityRounds.length, 0, 'R3-09: fenced older empty GET must not restore stale certainty');
+
+    // Failed snapshot refresh keeps pending state unknown
+    decisionsHandler = async () => { throw new Error('decisions_down'); };
+    await assert.rejects(() => model.readInteractionSnapshot(), /decisions_down/);
+    assert.equal(model.activityRounds.length, 0, 'R3-09: failed snapshot refresh must stay inline');
+  } finally {
+    stopClientTimers(model);
+  }
+});
+
+test('R3-10: confirmed PhoneAgentSettings toggle updates ClientModel even after form.close()', async () => {
+  let resolvePut;
+  const putP = new Promise((r) => { resolvePut = r; });
+  const model = createModel('hub-1', 'mgr-a', async (path, method) => {
+    if (method === 'PUT') return putP;
+    return { manager: 'mgr-a', main_background_to_notifications: false };
+  });
+  try {
+    const mainRow = makeMainRow('main-10', 'mac-1', 'mgr-a');
+    model.mainId = 'main-10';
+    model.mainMachineId = 'mac-1';
+    model.selected = mainRow;
+    model.rawPendingInteractionsLoaded = true;
+    model.publishTranscript([
+      { id: 'p1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'p2', role: 'assistant', kind: 'text', text: 'ok' }
+    ], false, true, true);
+    assert.equal(model.activityRounds.length, 0);
+
+    const form = new PhoneAgentSettings();
+    await form.open(model, 'phone_agent_followup');
+    const togglePromise = form.setOption('main_background_to_notifications', true);
+    // Simulate user navigating away immediately before PUT resolves
+    form.close();
+    resolvePut({ manager: 'mgr-a', main_background_to_notifications: true });
+    const uiReturn = await togglePromise;
+    assert.equal(uiReturn, false, 'unmounted form suppresses UI toast return');
+    assert.equal(model.mainBackgroundToNotificationsFor('mgr-a'), true, 'R3-10: model must still accept confirmed PUT');
+    assert.equal(model.activityRounds.length, 1, 'R3-10: idle Main Chat must reproject after confirmed PUT');
   } finally {
     stopClientTimers(model);
   }

@@ -605,6 +605,8 @@ export class ClientModel {
   private rawPendingInteractions: Record<string, Object>[] = [];
   private rawPendingInteractionsLoaded: boolean = false;
   private openPlanIdsByConversation: Map<string, Set<string>> = new Map();
+  private planAuthoritySeq: number = 0;
+  private wsPlanSeqByKey: Map<string, number> = new Map();
   private publishedPendingSignalsKey: string = '';
   private mainBackgroundOwnerManager: string = '';
   private readonly backgroundSeenStore: BackgroundSeenStore = new BackgroundSeenStore();
@@ -2153,22 +2155,33 @@ export class ClientModel {
     this.rawPendingInteractions = [];
     this.rawPendingInteractionsLoaded = isDemo;
     this.openPlanIdsByConversation.clear();
+    this.wsPlanSeqByKey.clear();
+    this.planAuthoritySeq = 0;
     this.publishedPendingSignalsKey = '';
     this.pendingSignalsRev++;
   }
   private async readInteractionSnapshot(): Promise<Record<string, Object>[]> {
     const generation = this.generation, scope = this.scope(), revision = ++this.attentionReadRevision;
-    const values = await this.repo().decisions();
-    if (revision === this.attentionReadRevision && this.owns(generation, scope)) {
-      this.attentionCards = agentAttentionCards(values, this.profile.manager);
-      this.attentionOwner = JSON.stringify([generation, scope]);
-      this.rawPendingInteractions = values.slice();
-      this.rawPendingInteractionsLoaded = true;
-      this.pendingSignalsRev++;
-      this.refreshMainBackgroundProjection();
-      this.notifyStatusHooks();
+    try {
+      const values = await this.repo().decisions();
+      if (revision === this.attentionReadRevision && this.owns(generation, scope)) {
+        this.attentionCards = agentAttentionCards(values, this.profile.manager);
+        this.attentionOwner = JSON.stringify([generation, scope]);
+        this.rawPendingInteractions = values.slice();
+        this.rawPendingInteractionsLoaded = true;
+        this.pendingSignalsRev++;
+        this.refreshMainBackgroundProjection();
+        this.notifyStatusHooks();
+      }
+      return values;
+    } catch (error) {
+      if (revision === this.attentionReadRevision && this.owns(generation, scope)) {
+        this.rawPendingInteractionsLoaded = false;
+        this.pendingSignalsRev++;
+        this.refreshMainBackgroundProjection();
+      }
+      throw error as Error;
     }
-    return values;
   }
   // Old briefing rows name a waiting card without its chat. Resolve it only from this owner's current snapshot.
   briefWaitingSession(cardID: string): ResourceRow | undefined {
@@ -3526,6 +3539,12 @@ export class ClientModel {
           this.queueRefresh(true);
         }
       } else if (['interaction', 'interactions', 'interaction_resolved', 'session', 'sessions', 'sessions_delta', 'item', 'items', 'session_delta', 'todo', 'inbox', 'task_plan', 'assistant_feed', 'managers', 'machines'].includes(type)) {
+        if (type === 'interaction' || type === 'interactions') {
+          this.attentionReadRevision++;
+          this.rawPendingInteractionsLoaded = false;
+          this.pendingSignalsRev++;
+          this.refreshMainBackgroundProjection();
+        }
         if (type === 'interaction_resolved') {
           const ixObj = Wire.object(data, 'interaction');
           const resolvedId = Wire.text(data, 'id') || Wire.text(ixObj, 'id');
@@ -3555,25 +3574,29 @@ export class ClientModel {
         }
         if (type === 'task_plan') {
           const planObj = Wire.object(data, 'plan');
-          const planId = Wire.text(planObj, 'id') || Wire.text(data, 'plan_id') || Wire.text(data, 'id');
-          const conv = Wire.text(planObj, 'conversation') || Wire.text(data, 'conversation');
-          const planState = Wire.text(planObj, 'state') || Wire.text(data, 'state');
+          const planId = (Wire.text(planObj, 'id') || Wire.text(data, 'plan_id') || Wire.text(data, 'id')).trim();
+          const conv = (Wire.text(planObj, 'conversation') || Wire.text(data, 'conversation')).trim();
+          const planMgr = Wire.text(planObj, 'manager') || Wire.text(data, 'manager') || '';
+          const planState = (Wire.text(planObj, 'state') || Wire.text(data, 'state')).trim();
           if (planId && conv) {
-            let openSet = this.openPlanIdsByConversation.get(conv);
-            let planChanged = false;
-            if (planState === 'open') {
-              if (!openSet) {
-                openSet = new Set<string>();
-                this.openPlanIdsByConversation.set(conv, openSet);
+            const scopeKey = this.planScopeKey(conv, planMgr);
+            if (scopeKey) {
+              const planKey = scopeKey + '\u0000' + planId;
+              this.wsPlanSeqByKey.set(planKey, ++this.planAuthoritySeq);
+              const prevSet = this.openPlanIdsByConversation.get(scopeKey);
+              const nextSet = new Set<string>(prevSet ? Array.from(prevSet) : []);
+              let planChanged = false;
+              if (planState === 'open') {
+                if (!nextSet.has(planId)) { nextSet.add(planId); planChanged = true; }
+              } else if (planState) {
+                if (nextSet.delete(planId)) planChanged = true;
               }
-              if (!openSet.has(planId)) { openSet.add(planId); planChanged = true; }
-            } else if (planState && openSet && openSet.delete(planId)) {
-              if (openSet.size === 0) this.openPlanIdsByConversation.delete(conv);
-              planChanged = true;
-            }
-            if (planChanged) {
-              this.pendingSignalsRev++;
-              this.refreshMainBackgroundProjection();
+              if (planChanged) {
+                if (nextSet.size > 0) this.openPlanIdsByConversation.set(scopeKey, nextSet);
+                else this.openPlanIdsByConversation.delete(scopeKey);
+                this.pendingSignalsRev++;
+                this.refreshMainBackgroundProjection();
+              }
             }
           }
         }
@@ -4855,13 +4878,30 @@ export class ClientModel {
     if (changed) this.mainBackgroundToNotificationsRev++;
   }
 
-  recordFeedPlans(conversation: string, planIndex: Record<string, Record<string, Object>>): void {
+  currentPlanAuthoritySeq(): number {
+    return this.planAuthoritySeq;
+  }
+
+  private planScopeKey(conversation: string, managerId: string = ''): string {
+    const conv = (conversation || '').trim();
+    if (!conv) return '';
+    return this.resolveAssistantManager(managerId) + '\u0000' + conv;
+  }
+
+  recordFeedPlans(
+    conversation: string,
+    planIndex: Record<string, Record<string, Object>>,
+    managerId: string = '',
+    observedSeq: number = -1
+  ): void {
     const conv = (conversation || '').trim();
     if (!conv || !planIndex) return;
+    const scopeKey = this.planScopeKey(conv, managerId);
+    if (!scopeKey) return;
     const keys = Object.keys(planIndex);
     if (keys.length === 0) return;
-    let openSet = this.openPlanIdsByConversation.get(conv);
-    let changed = false;
+    const prevSet = this.openPlanIdsByConversation.get(scopeKey);
+    const nextSet = new Set<string>(prevSet ? Array.from(prevSet) : []);
     for (let i = 0; i < keys.length; i++) {
       const plan = planIndex[keys[i]];
       if (!plan) continue;
@@ -4870,27 +4910,27 @@ export class ClientModel {
       const pid = (Wire.text(plan, 'id') || keys[i]).trim();
       const state = Wire.text(plan, 'state').trim();
       if (!pid || !state) continue;
-      if (state === 'open') {
-        if (!openSet) {
-          openSet = new Set<string>();
-          this.openPlanIdsByConversation.set(conv, openSet);
-        }
-        if (!openSet.has(pid)) { openSet.add(pid); changed = true; }
-      } else if (openSet && openSet.delete(pid)) {
-        if (openSet.size === 0) this.openPlanIdsByConversation.delete(conv);
-        changed = true;
-      }
+      const planKey = scopeKey + '\u0000' + pid;
+      if (observedSeq >= 0 && (this.wsPlanSeqByKey.get(planKey) || 0) > observedSeq) continue;
+      if (state === 'open') nextSet.add(pid);
+      else nextSet.delete(pid);
+    }
+    let changed = nextSet.size !== (prevSet ? prevSet.size : 0);
+    if (!changed && prevSet) {
+      nextSet.forEach((pid: string) => {
+        if (!prevSet.has(pid)) changed = true;
+      });
     }
     if (changed) {
+      if (nextSet.size > 0) this.openPlanIdsByConversation.set(scopeKey, nextSet);
+      else this.openPlanIdsByConversation.delete(scopeKey);
       this.pendingSignalsRev++;
       this.refreshMainBackgroundProjection();
     }
   }
 
-  activePendingSignalsFor(
-    row: ResourceRow,
-    extraPlanIndex?: Record<string, Record<string, Object>>
-  ): ActivePendingSignals {
+  activePendingSignalsFor(row: ResourceRow): ActivePendingSignals {
+    const convId = (row.id || '').trim();
     const sid = row.session || row.id;
     const rowMgr = this.resolveAssistantManager(row.manager || Wire.text(row.data(), 'manager'));
     const activeToolUseIds = new Set<string>();
@@ -4926,28 +4966,23 @@ export class ClientModel {
         if (tid) activeToolUseIds.add(tid);
       } catch (_) {}
     }
-    const storedPlans = this.openPlanIdsByConversation.get(sid);
-    if (storedPlans) {
-      storedPlans.forEach((pid: string) => activePlanIds.add(pid));
+    const convPlanKey = this.planScopeKey(convId, rowMgr);
+    const storedConvPlans = convPlanKey ? this.openPlanIdsByConversation.get(convPlanKey) : undefined;
+    if (storedConvPlans) {
+      storedConvPlans.forEach((pid: string) => activePlanIds.add(pid));
     }
-    if (extraPlanIndex) {
-      const pKeys = Object.keys(extraPlanIndex);
-      for (let i = 0; i < pKeys.length; i++) {
-        const plan = extraPlanIndex[pKeys[i]];
-        if (!plan) continue;
-        const planConv = Wire.text(plan, 'conversation').trim();
-        if (planConv && planConv !== sid) continue;
-        if (Wire.text(plan, 'state') === 'open') {
-          const pid = (Wire.text(plan, 'id') || pKeys[i]).trim();
-          if (pid) activePlanIds.add(pid);
-        }
+    if (sid && sid !== convId) {
+      const sidPlanKey = this.planScopeKey(sid, rowMgr);
+      const storedSidPlans = sidPlanKey ? this.openPlanIdsByConversation.get(sidPlanKey) : undefined;
+      if (storedSidPlans) {
+        storedSidPlans.forEach((pid: string) => activePlanIds.add(pid));
       }
     }
     for (let i = 0; i < this.todos.length; i++) {
       const todo = this.todos[i];
       const tData = todo.data();
       const tSid = Wire.text(tData, 'conversation', Wire.text(tData, 'session_id'));
-      if (tSid && tSid !== sid) continue;
+      if (tSid && tSid !== convId && tSid !== sid) continue;
       const pid = Wire.text(tData, 'plan_id');
       if (pid && Wire.text(tData, 'plan_state') === 'open') activePlanIds.add(pid);
     }

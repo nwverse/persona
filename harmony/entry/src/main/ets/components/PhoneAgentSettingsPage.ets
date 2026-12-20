@@ -1706,11 +1706,7 @@ export struct PhoneAgentSettingsPage {
     void this.form.setOption(key,value).then((ok:boolean) => {
       if (!ok || !this.govMounted || this.page !== 'phone_agent_followup') return;
       if (isGovernanceGuardField(key) || key === 'main_background_to_notifications') {
-        if (key === 'main_background_to_notifications') {
-          this.model.acceptAssistantSettings(this.form.data, true);
-        }
         settingsV2StateStore.ingestAssistantRecord(this.model, this.form.data);
-        this.model.refreshAssistantSettings().catch(() => undefined);
         toastCenter.success(tr('saved'));
       }
     }).catch(() => undefined);

@@ -1,6 +1,6 @@
-import { classifyTranscriptRoundForDetach } from './MainChatBackgroundDetach.ts';
+import { classifyTranscriptRoundForDetach, roundPassesOptInDetachSafety } from './MainChatBackgroundDetach.ts';
 import type { ActivePendingSignals, MainChatDetachCategory } from './MainChatBackgroundDetach.ts';
-export { activePendingSignalsKey, BackgroundSeenStore, buildBackgroundSeenRequest, compareIsoNano, maxIsoNano, parseBackgroundSeen } from './MainChatBackgroundDetach.ts';
+export { activePendingSignalsKey, BackgroundSeenStore, buildBackgroundSeenRequest, compareIsoNano, maxIsoNano, parseBackgroundSeen, roundPassesOptInDetachSafety } from './MainChatBackgroundDetach.ts';
 export type { ActivePendingSignals, BackgroundSeenState, MainChatDetachCategory } from './MainChatBackgroundDetach.ts';
 import { supervisionInput, supervisionRun } from './SupervisionActivity.ts';
 import type { SupervisionActivity } from './SupervisionActivity.ts';
@@ -280,9 +280,10 @@ export function splitBackgroundRounds(
     const input = items[start];
     const group = items.slice(start, end);
     const supervision = supervisionInput(input, collaborationRoles);
-    const legacyEligible = (!running || end < items.length) && (supervision || backgroundInput(input)) && completedSilent(group, results);
-    const detachCategory: MainChatDetachCategory = !legacyEligible && detachMainBackground
-      ? classifyTranscriptRoundForDetach(group, running, end === items.length, results, activeSignals)
+    const optInSafe = !detachMainBackground || roundPassesOptInDetachSafety(group, running, end === items.length, activeSignals);
+    const legacyEligible = optInSafe && (!running || end < items.length) && (supervision || backgroundInput(input)) && completedSilent(group, results);
+    const detachCategory: MainChatDetachCategory = optInSafe && !legacyEligible && detachMainBackground
+      ? classifyTranscriptRoundForDetach(group, running, end === items.length, undefined, activeSignals)
       : '';
     if (legacyEligible || detachCategory !== '') {
       const source = object(input.source) || persistedSource(input.text || '');

@@ -83,6 +83,7 @@ function client(read, managers = [roster({ id: manager, feed_tail: true })], tra
     mainBackgroundToNotificationsFor: () => false,
     activePendingSignalsFor: () => ({}),
     pendingSignalsRev: 0,
+    currentPlanAuthoritySeq: () => 0,
     recordFeedPlans: () => {},
     unseenMainBackgroundCount: () => 0,
     backgroundSeenRev: 0,

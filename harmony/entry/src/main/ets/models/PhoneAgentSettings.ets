@@ -252,6 +252,9 @@ export class PhoneAgentSettings {
       !isAssistantProfileOwnerEditable(this.data, model.profile.manager)) return false;
     if (this.data[key] === value) return true;
     const before = this.data, serial = ++this.serial;
+    const generation = this.generation, scope = this.scope;
+    const ownerCurrent = (): boolean => model.owns(generation, scope) && model.connected &&
+      !Wire.bool(model as Object as Record<string, Object>, 'demo');
     this.saving = true; this.notice = '';
     const optimistic = Wire.parse(JSON.stringify(before));
     optimistic[key] = value;
@@ -260,15 +263,28 @@ export class PhoneAgentSettings {
       const confirmed = (row:Record<string,Object>):boolean =>
         verifyGovernanceGuardEcho(row, key, model.profile.manager || '', value);
       const reply = await model.repo().call('/api/v1/assistant','PUT',Wire.payload([key],[value]),'',
-        () => this.current(serial),false,confirmed);
-      if (!this.current(serial)) return false;
+        ownerCurrent,false,confirmed);
+      if (!ownerCurrent()) return false;
       if (!confirmed(reply)) throw new Error('unconfirmed');
+      const modelRec = model as Object as Record<string, Object>;
+      if (typeof modelRec['acceptAssistantSettings'] === 'function') {
+        model.acceptAssistantSettings(reply, true);
+      }
+      if (typeof modelRec['refreshAssistantSettings'] === 'function') {
+        void model.refreshAssistantSettings().catch(() => {});
+      }
+      if (!this.current(serial)) return false;
       this.data = reply;
       return true;
     } catch (_) {
       if (this.current(serial)) {
         this.data = before;
         this.notice = governanceGuardUnconfirmedKey(key);
+      } else if (ownerCurrent()) {
+        const modelRec = model as Object as Record<string, Object>;
+        if (typeof modelRec['refreshAssistantSettings'] === 'function') {
+          void model.refreshAssistantSettings().catch(() => {});
+        }
       }
       return false;
     } finally {

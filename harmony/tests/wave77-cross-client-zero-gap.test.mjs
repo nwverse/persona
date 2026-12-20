@@ -603,6 +603,78 @@ test('splitBackgroundRounds honors default-off, detaches opt-in routine rounds, 
   assert.equal(classifyTranscriptRoundForDetach([
     { id: 'ab3', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked', absorbed_owner_message: true } }
   ], false, false), '');
+
+  // R3-01 & R3-02: Legacy-eligible silent supervision_finish round MUST respect opt-in safety gate
+  const legacySilentRound = [
+    { id: 'ls1', role: 'user', kind: 'text', text: 'supervise', source: { kind: 'supervision', title: 'T' }, injected: { state: 'supervise' } },
+    { id: 'ls2', role: 'assistant', kind: 'tool_use', tool_use_id: 'ls-tu', tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+    { id: 'ls3', role: 'user', kind: 'tool_result', tool_use_id: 'ls-tu', text: '{"visibility":"silent"}' }
+  ];
+  assert.equal(splitBackgroundRounds(legacySilentRound, false, true, false).rounds.length, 1, 'default-off keeps legacy behavior');
+  assert.equal(splitBackgroundRounds(legacySilentRound, false, true, true, { pendingStateUnknown: true }).rounds.length, 0, 'R3-01: unknown pending state blocks legacy bypass');
+  assert.equal(splitBackgroundRounds(legacySilentRound, false, true, true, { activeToolUseIds: new Set(['ls-tu']) }).rounds.length, 0, 'R3-02: active tool blocks legacy bypass');
+  assert.equal(splitBackgroundRounds([
+    { ...legacySilentRound[0], interaction_id: 'ix-9' }, legacySilentRound[1], legacySilentRound[2]
+  ], false, true, true, { activeInteractionIds: new Set(['ix-9']) }).rounds.length, 0, 'R3-02: active interaction blocks legacy bypass');
+  assert.equal(splitBackgroundRounds([
+    legacySilentRound[0], legacySilentRound[1], legacySilentRound[2],
+    { id: 'ls-tp', role: 'assistant', kind: 'tool_use', tool_use_id: 'tp-tu', tool_name: 'task_plan', tool_input: {} },
+    { id: 'ls-tr', role: 'user', kind: 'tool_result', tool_use_id: 'tp-tu', text: '{"plan_id":"p-act","state":"started"}' }
+  ], false, true, true, { activePlanIds: new Set(['p-act']) }).rounds.length, 0, 'R3-02: active plan blocks legacy bypass');
+  assert.equal(splitBackgroundRounds([
+    legacySilentRound[0], legacySilentRound[1], legacySilentRound[2],
+    { id: 'ls-inc', role: 'assistant', kind: 'text', text: 'partial', stored: { complete: false } }
+  ], false, true, true).rounds.length, 0, 'R3-02: incomplete item blocks legacy bypass');
+  assert.equal(splitBackgroundRounds([
+    { ...legacySilentRound[0], absorbedOwnerMessage: true }, legacySilentRound[1], legacySilentRound[2]
+  ], false, true, true).rounds.length, 0, 'R3-02: absorbed owner blocks legacy bypass');
+
+  // R3-03: Unpaired tool cannot borrow matching result from another round / external result map
+  const foreignResults = new Map([
+    ['t-foreign', { id: 'other-res', role: 'user', kind: 'tool_result', tool_use_id: 't-foreign', text: 'ok' }]
+  ]);
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'fr1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+    { id: 'fr2', role: 'assistant', kind: 'tool_use', tool_use_id: 't-foreign', tool_name: 'read_file' }
+  ], false, false, foreignResults), '');
+  assert.equal(splitBackgroundRounds([
+    { id: 'cr1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+    { id: 'cr2', role: 'assistant', kind: 'tool_use', tool_use_id: 't-cross', tool_name: 'read_file' },
+    { id: 'cr3', role: 'user', kind: 'text', text: 'next user turn' },
+    { id: 'cr4', role: 'user', kind: 'tool_result', tool_use_id: 't-cross', text: 'ok' }
+  ], false, false, true).rounds.length, 0, 'R3-03: cross-round tool result cannot detach first round');
+
+  // R3-04: Empty, negative, failed, and contradictory settlement receipts fail open
+  for (const badReceipt of ['{}', '{"ok":false}', '{"error":"could not finish"}', '{"visibility":"silent","ok":false}']) {
+    assert.equal(classifyTranscriptRoundForDetach([
+      { id: 'sr1', role: 'user', kind: 'text', text: 'sup', source: { kind: 'supervision', title: 'T' } },
+      { id: 'sr2', role: 'assistant', kind: 'tool_use', tool_use_id: 'sr-tu', tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+      { id: 'sr3', role: 'user', kind: 'tool_result', tool_use_id: 'sr-tu', text: badReceipt }
+    ], false, false), '', `must reject supervision_finish receipt ${badReceipt}`);
+  }
+  for (const badPlan of ['{"plan_id":"p1","state":"done","ok":false}', '{"plan_id":"p1","background":true,"status":"failed"}']) {
+    assert.equal(classifyTranscriptRoundForDetach([
+      { id: 'tp1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'tp2', role: 'assistant', kind: 'tool_use', tool_use_id: 'tp-tu', tool_name: 'task_plan', tool_input: {} },
+      { id: 'tp3', role: 'user', kind: 'tool_result', tool_use_id: 'tp-tu', text: badPlan }
+    ], false, false), '', `must reject contradictory task_plan receipt ${badPlan}`);
+  }
+
+  // R3-05: Full permutation matrix for absorbed_owner_message & absorbedOwnerMessage
+  for (const field of ['absorbed_owner_message', 'absorbedOwnerMessage']) {
+    assert.equal(classifyTranscriptRoundForDetach([
+      { id: `m-it-${field}`, role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' }, [field]: true }
+    ], false, false), '');
+    assert.equal(classifyTranscriptRoundForDetach([
+      { id: `m-fo-${field}`, role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' }, fold: { [field]: true } }
+    ], false, false), '');
+    assert.equal(classifyTranscriptRoundForDetach([
+      { id: `m-sr-${field}`, role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked', [field]: true } }
+    ], false, false), '');
+    assert.equal(classifyTranscriptRoundForDetach([
+      { id: `m-ps-${field}`, role: 'user', kind: 'text', text: `<persona-context kind="message-source">{"kind":"patrol","push":"asked","${field}":true}</persona-context>\npatrol` }
+    ], false, false), '');
+  }
 });
 
 test('BackgroundSeenStore preserves nanoseconds, per-session isolation, prototype safety & scheduled-run fail-open', () => {
@@ -974,6 +1046,10 @@ test('ChatAttachments.prepareSend slices long screenshots, appends note, release
   assert.equal(w77.pixelMapReleases, w77.createPixelMapCalls.length);
   assert.equal(w77.packerReleases, 1);
   assert.equal(w77.sourceReleases, 2); // 1 up-front inspectImage + 1 encodeLongImageSlices
+
+  // R3-12: AttachmentStrip ForEach key includes item.sliceCount so ArkUI reconciles badge changes
+  const stripSrc = readFileSync(path.join(REPO_ROOT, 'harmony/entry/src/main/ets/components/AttachmentStrip.ets'), 'utf8');
+  assert.match(stripSrc, /item\.id \+ ':' \+ item\.status \+ ':' \+ item\.name \+ ':' \+ item\.previewUri \+ ':' \+ String\(item\.sliceCount\)/);
 });
 
 // ---------------------------------------------------------------------------
