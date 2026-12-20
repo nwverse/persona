@@ -8,7 +8,7 @@ import (
 )
 
 // W10-1d2 property tests for the relocated pure gate rules. They are fully
-// deterministic: no filesystem, network, clock or time.Sleep. The properties
+// deterministic: no filesystem, network, clock or sleeping timers. The properties
 // pin the security invariants the hand-written boundary tables also exercise,
 // so a one-line weakening of a cap, normalization or route rule turns a
 // generated case red.
