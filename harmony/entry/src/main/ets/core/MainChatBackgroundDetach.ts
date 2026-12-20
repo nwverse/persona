@@ -543,6 +543,32 @@ function parseXmlNumericEntityCodePoint(numStr: string): number {
   return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? cp : -1;
 }
 
+interface NumericEntityMatch {
+  readonly cp: number;
+  readonly len: number;
+}
+
+function matchXmlNumericEntityAt(raw: string, pos: number): NumericEntityMatch | undefined {
+  if (pos + 3 >= raw.length || raw[pos] !== '&' || raw[pos + 1] !== '#') return undefined;
+  let i = pos + 2;
+  let isHex = false;
+  if (raw[i] === 'x' || raw[i] === 'X') {
+    isHex = true;
+    i++;
+  }
+  const digitsStart = i;
+  while (i < raw.length) {
+    const c = raw.charCodeAt(i);
+    const isDigit = c >= 0x30 && c <= 0x39;
+    const isHexAlpha = isHex && ((c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66));
+    if (!isDigit && !isHexAlpha) break;
+    i++;
+  }
+  if (i === digitsStart || i >= raw.length || raw[i] !== ';') return undefined;
+  const cp = parseXmlNumericEntityCodePoint(raw.slice(pos + 2, i));
+  return cp >= 0 ? { cp: cp, len: i - pos + 1 } : undefined;
+}
+
 function matchXmlCharStep(
   raw: string,
   pos: number,
@@ -554,13 +580,8 @@ function matchXmlCharStep(
   if (pos >= raw.length) return 0;
   if (entityAware) {
     if (namedEntity.length > 0 && raw.startsWith(namedEntity, pos)) return namedEntity.length;
-    if (raw.startsWith('&#', pos)) {
-      const semi = raw.indexOf(';', pos + 2);
-      if (semi >= 0) {
-        const cp = parseXmlNumericEntityCodePoint(raw.slice(pos + 2, semi));
-        if (cp === targetCp) return semi - pos + 1;
-      }
-    }
+    const ncr = matchXmlNumericEntityAt(raw, pos);
+    if (ncr && ncr.cp === targetCp) return ncr.len;
   }
   return raw[pos] === literal ? 1 : 0;
 }
@@ -608,12 +629,10 @@ function matchComparisonOpStep(raw: string, pos: number, entityAware: boolean): 
 function matchXmlAsciiWhitespaceStep(raw: string, pos: number, entityAware: boolean): number {
   if (pos >= raw.length) return 0;
   if (isAsciiWhitespace(raw[pos])) return 1;
-  if (!entityAware || !raw.startsWith('&#', pos)) return 0;
-  const semi = raw.indexOf(';', pos + 2);
-  if (semi < 0) return 0;
-  const cp = parseXmlNumericEntityCodePoint(raw.slice(pos + 2, semi));
-  if (cp === 0x20 || cp === 0x09 || cp === 0x0a || cp === 0x0d) {
-    return semi - pos + 1;
+  if (!entityAware) return 0;
+  const ncr = matchXmlNumericEntityAt(raw, pos);
+  if (ncr && (ncr.cp === 0x20 || ncr.cp === 0x09 || ncr.cp === 0x0a || ncr.cp === 0x0d)) {
+    return ncr.len;
   }
   return 0;
 }
@@ -1411,8 +1430,11 @@ function findTrailingAttrStartBeforeQuote(raw: string, start: number, closeQ: nu
     }
     break;
   }
-  if (i >= nameEnd) return -1;
-  return tagNameStartStep(raw, i) > 0 ? i : -1;
+  while (i < nameEnd && tagNameStartStep(raw, i) === 0) {
+    const cp = raw.codePointAt(i);
+    i += cp !== undefined && cp > 0xffff ? 2 : 1;
+  }
+  return i < nameEnd ? i : -1;
 }
 
 function scanRecoveryAttrAt(raw: string, pos: number): RecoveryAttrScan {
@@ -1465,6 +1487,57 @@ function scanRecoveryAttrAt(raw: string, pos: number): RecoveryAttrScan {
   };
 }
 
+function isIndexInsideLaterOppositeQuotedSpan(
+  segment: string,
+  fromPos: number,
+  targetIdx: number,
+  targetQuote: string,
+  entityAwareRaw: boolean
+): boolean {
+  const otherQuote = targetQuote === '"' ? "'" : '"';
+  let p = fromPos;
+  while (p < targetIdx) {
+    const op = matchComparisonOpStep(segment, p, entityAwareRaw);
+    if (op) {
+      let qPos = p + op.len;
+      while (qPos < targetIdx) {
+        const wsStep = matchXmlAsciiWhitespaceStep(segment, qPos, entityAwareRaw);
+        if (wsStep > 0) {
+          qPos += wsStep;
+          continue;
+        }
+        break;
+      }
+      if (qPos < targetIdx && segment[qPos] === otherQuote) {
+        const endQ = segment.indexOf(otherQuote, qPos + 1);
+        if (endQ > targetIdx) return true;
+        if (endQ >= 0) {
+          p = endQ + 1;
+          continue;
+        }
+      }
+      p += op.len;
+      continue;
+    }
+    const attr = scanRecoveryAttrAt(segment, p);
+    if (attr.matched) {
+      const valEnd = attr.nextPos - 1;
+      if (segment[valEnd] === otherQuote && valEnd > targetIdx) {
+        return true;
+      }
+      p = attr.nextPos;
+      continue;
+    }
+    if (attr.nextPos > p) {
+      p = attr.nextPos;
+      continue;
+    }
+    const cp = segment.codePointAt(p);
+    p += cp !== undefined && cp > 0xffff ? 2 : 1;
+  }
+  return false;
+}
+
 function hasForbiddenContentInAttrBearingSegment(
   segment: string,
   allowEntityDecode: boolean,
@@ -1510,6 +1583,13 @@ function hasForbiddenContentInAttrBearingSegment(
             if (
               stolenAttr.matched &&
               stolenAttr.value !== undefined &&
+              !isIndexInsideLaterOppositeQuotedSpan(
+                segment,
+                closeQ + 1,
+                stolenAttr.nextPos - 1,
+                q,
+                entityAwareRaw
+              ) &&
               inspectAttributeValueForForbiddenTag(stolenAttr.value, allowEntityDecode)
             ) {
               return true;
