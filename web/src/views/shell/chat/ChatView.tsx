@@ -7059,12 +7059,16 @@ function useOverviewSlot(on: boolean, mid: string, sid: string): HTMLElement | n
  *  (and keeps Esc from stopping the Agent). An unchanged or empty title saves nothing (useTitleEditor, which a sidebar
  *  row's field shares, #36309). */
 function TitleEditor({ session, title, onDone }: { session: Session; title: string; onDone: () => void }) {
-  const field = useTitleEditor(session, title, onDone);
+  const { input, value, setValue, commit, keys } = useTitleEditor(session, title, onDone);
   return (
     <input
-      {...field}
+      ref={input}
+      value={value}
       aria-label={t("chat-chatview.rename_title")}
       data-chat-title-input
+      onChange={(e) => setValue(e.target.value)}
+      onBlur={commit}
+      onKeyDown={keys}
       className="h-7 w-72 max-w-[40vw] min-w-0 rounded-control bg-surface px-2 text-[14px] font-medium text-ink shadow-btn outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]"
     />
   );
