@@ -2464,3 +2464,164 @@ test('P2-R19-01 & P2-R19-02: filtered search never writes archive and filtered d
     stopClientTimers(mReplace);
   }
 });
+
+test('P2-R20-01: acknowledged delete prunes active foreground resourceRows even when post-delete GET fails without touching cross-kind views', async () => {
+  const makeRow = (id, kind, title = id) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, kind);
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // 1. Active filtered knowledge + rejected post-delete GET (+ fenced held pre-delete filtered GET)
+  const mFilt = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aRow = makeRow('k-a', 'knowledge', 'A');
+    const bRow = makeRow('k-b', 'knowledge', 'B');
+    const archiveCalls = [];
+    const seenQueries = [];
+    let filteredCalls = 0;
+    let resolvePreDelete;
+    mFilt.repo = () => ({
+      remove: async () => {},
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          seenQueries.push(query);
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([bRow]);
+          if (filteredCalls === 2) return new Promise((r) => { resolvePreDelete = r; });
+          return Promise.reject(new Error('filtered_get_down'));
+        }
+        return Promise.resolve([aRow, bRow]);
+      }
+    });
+    await mFilt.listResources('knowledge');
+    const origIndex = mFilt.indexKnowledgeArchive.bind(mFilt);
+    mFilt.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await mFilt.searchKnowledge('B');
+    assert.deepEqual(mFilt.resourceRows.map((r) => r.title), ['B']);
+
+    // Start held pre-delete filtered GET #2 before acknowledged delete
+    const heldPreDelete = mFilt.searchKnowledge('B');
+    assert.equal(await mFilt.deleteResource(bRow), true);
+    assert.deepEqual(mFilt.knowledge.map((r) => r.title), ['A'], 'P2-R20-01(1): knowledge cache pruned to [A]');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['A'], 'P2-R20-01(1): archive submission pruned to [A]');
+    assert.equal(mFilt.resourceRows.length, 0, 'P2-R20-01(1): filtered resourceRows pruned immediately on delete ack');
+    assert.deepEqual(seenQueries, ['B', 'B', 'B'], 'P2-R20-01(1): search query B preserved');
+
+    // Held pre-delete filtered GET #2 resolves with [B] -> fenced by resourceListSeq
+    resolvePreDelete([bRow]);
+    await heldPreDelete;
+    assert.equal(mFilt.resourceRows.length, 0, 'P2-R20-01(1): stale pre-delete filtered GET cannot resurrect B');
+  } finally {
+    stopClientTimers(mFilt);
+  }
+
+  // 2. Active unfiltered knowledge + rejected post-delete GET
+  const mUnfilt = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aRow = makeRow('k-a', 'knowledge', 'A');
+    const bRow = makeRow('k-b', 'knowledge', 'B');
+    const archiveCalls = [];
+    let failGet = false;
+    mUnfilt.repo = () => ({
+      remove: async () => {},
+      knowledge: async () => {
+        if (failGet) throw new Error('unfiltered_get_down');
+        return [aRow, bRow];
+      }
+    });
+    await mUnfilt.listResources('knowledge');
+    assert.deepEqual(mUnfilt.resourceRows.map((r) => r.title), ['A', 'B']);
+    const origIndex = mUnfilt.indexKnowledgeArchive.bind(mUnfilt);
+    mUnfilt.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    failGet = true;
+    assert.equal(await mUnfilt.deleteResource(bRow), true);
+    assert.deepEqual(mUnfilt.knowledge.map((r) => r.title), ['A'], 'P2-R20-01(2): knowledge cache pruned to [A]');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['A'], 'P2-R20-01(2): archive submission pruned to [A]');
+    assert.deepEqual(mUnfilt.resourceRows.map((r) => r.title), ['A'], 'P2-R20-01(2): unfiltered resourceRows pruned to [A]');
+  } finally {
+    stopClientTimers(mUnfilt);
+  }
+
+  // 3. Newer cross-kind foreground projection untouched
+  const mCross = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aRow = makeRow('k-a', 'knowledge', 'A');
+    const bRow = makeRow('k-b', 'knowledge', 'B');
+    const in1 = makeRow('k-b', 'inbox', 'Inbox Same ID');
+    let resolveRemove;
+    let knowCalls = 0;
+    mCross.repo = () => ({
+      remove: () => new Promise((r) => { resolveRemove = r; }),
+      inbox: async () => [in1],
+      knowledge: async () => {
+        knowCalls++;
+        return [aRow, bRow];
+      }
+    });
+    await mCross.listResources('knowledge');
+    assert.equal(knowCalls, 1);
+    const delTask = mCross.deleteResource(bRow);
+    await mCross.listResources('inbox');
+    const inboxSnapshot = mCross.resourceRows;
+    assert.deepEqual(inboxSnapshot.map((r) => r.id), ['k-b']);
+
+    resolveRemove(undefined);
+    assert.equal(await delTask, true);
+    assert.deepEqual(mCross.knowledge.map((r) => r.title), ['A'], 'P2-R20-01(3): knowledge cache pruned to [A]');
+    assert.equal(mCross.resourceRows, inboxSnapshot, 'P2-R20-01(3): inbox foreground resourceRows reference untouched');
+    assert.deepEqual(mCross.resourceRows.map((r) => r.id), ['k-b'], 'P2-R20-01(3): inbox row preserved');
+    assert.equal(knowCalls, 1, 'P2-R20-01(3): zero post-delete knowledge GET calls after cross-kind switch');
+  } finally {
+    stopClientTimers(mCross);
+  }
+
+  // 4. Symmetric inbox & todo delete with rejected post-delete GET
+  const mInbox = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1 = makeRow('in-1', 'inbox', 'In 1');
+    const in2 = makeRow('in-2', 'inbox', 'In 2');
+    let failGet = false;
+    mInbox.repo = () => ({
+      remove: async () => {},
+      inbox: async () => {
+        if (failGet) throw new Error('inbox_get_down');
+        return [in1, in2];
+      }
+    });
+    await mInbox.listResources('inbox');
+    failGet = true;
+    assert.equal(await mInbox.deleteResource(in2), true);
+    assert.deepEqual(mInbox.inbox.map((r) => r.id), ['in-1'], 'P2-R20-01(4): inbox pruned to [in-1]');
+    assert.deepEqual(mInbox.resourceRows.map((r) => r.id), ['in-1'], 'P2-R20-01(4): inbox resourceRows pruned to [in-1]');
+  } finally {
+    stopClientTimers(mInbox);
+  }
+
+  const mTodo = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const t1 = makeRow('t-1', 'todo', 'Todo 1');
+    const t2 = makeRow('t-2', 'todo', 'Todo 2');
+    let failGet = false;
+    mTodo.repo = () => ({
+      remove: async () => {},
+      todos: async () => {
+        if (failGet) throw new Error('todos_get_down');
+        return [t1, t2];
+      }
+    });
+    await mTodo.listResources('todo');
+    failGet = true;
+    assert.equal(await mTodo.deleteResource(t2), true);
+    assert.deepEqual(mTodo.todos.map((r) => r.id), ['t-1'], 'P2-R20-01(4): todos pruned to [t-1]');
+    assert.deepEqual(mTodo.resourceRows.map((r) => r.id), ['t-1'], 'P2-R20-01(4): todo resourceRows pruned to [t-1]');
+  } finally {
+    stopClientTimers(mTodo);
+  }
+});

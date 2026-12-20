@@ -8393,6 +8393,13 @@ export class ClientModel {
         this.indexKnowledgeArchive(this.knowledge, this.knowledgeKind);
       } else if (row.kind === 'inbox') {
         this.inbox = this.inbox.filter((item: ResourceRow) => item.key() !== row.key());
+      } else if (row.kind === 'todo') {
+        this.todos = this.todos.filter((item: ResourceRow) => item.key() !== row.key());
+        this.pendingSignalsRev++;
+        this.refreshMainBackgroundProjection();
+      }
+      if (this.activeResourceListKind === '' || this.activeResourceListKind === row.kind) {
+        this.resourceRows = this.resourceRows.filter((item: ResourceRow) => item.key() !== row.key());
       }
       await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
       if (needsKnowledgeCacheReplacement && this.owns(generation, scope)) {
