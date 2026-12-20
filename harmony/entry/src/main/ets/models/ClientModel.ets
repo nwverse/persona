@@ -8272,6 +8272,7 @@ export class ClientModel {
           if (this.knowledgeCacheSeq === kSeq) {
             this.knowledge = rows;
             this.indexKnowledgeArchive(rows, this.knowledgeKind);
+            this.syncSelectedFromKnowledgeRows(rows);
           }
         } else this.inbox = rows;
       }
@@ -8306,6 +8307,11 @@ export class ClientModel {
       await this.refreshTodosAfterSupersededMutation(generation, scope, target);
     }
   }
+  private syncSelectedFromKnowledgeRows(rows: readonly ResourceRow[]): void {
+    if (this.selected.kind !== 'knowledge') return;
+    const matched = rows.find((item: ResourceRow) => item.key() === this.selected.key());
+    if (matched) this.selected = matched;
+  }
   private async refreshUnfilteredKnowledgeCache(generation: number, scope: string, target: string, kind: string): Promise<ResourceRow[]> {
     const kSeq = ++this.knowledgeCacheSeq;
     try {
@@ -8313,10 +8319,34 @@ export class ClientModel {
       if (!this.owns(generation, scope) || this.knowledgeKind !== kind || this.knowledgeCacheSeq !== kSeq) return [];
       this.knowledge = rows;
       this.indexKnowledgeArchive(rows, kind);
+      this.syncSelectedFromKnowledgeRows(rows);
       return rows;
     } catch (error) {
       if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error);
       return [];
+    }
+  }
+  private async reconcileAfterSave(row: ResourceRow, generation: number, scope: string, target: string): Promise<void> {
+    const selectedSeq = ++this.selectedRefreshSeq;
+    await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
+    if (!this.owns(generation, scope)) return;
+    if (row.kind === 'knowledge') {
+      const unfilteredActive = (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
+        this.activeKnowledgeSearchQuery === undefined;
+      if (!unfilteredActive) {
+        await this.refreshUnfilteredKnowledgeCache(generation, scope, target, this.knowledgeKind);
+      }
+      return;
+    }
+    let refreshed: ResourceRow | undefined;
+    if (row.kind === 'todo') {
+      refreshed = this.todos.find((item: ResourceRow) => item.key() === row.key());
+    } else if (this.activeResourceListKind === '' || this.activeResourceListKind === row.kind) {
+      refreshed = this.resourceRows.find((item: ResourceRow) => item.key() === row.key());
+    }
+    if (refreshed && this.owns(generation, scope) && this.target() === target &&
+      this.selectedRefreshSeq === selectedSeq && this.selected.key() === row.key()) {
+      this.selected = refreshed;
     }
   }
   async saveResource(row: ResourceRow, title: string, content: string, done?: boolean): Promise<boolean> {
@@ -8325,29 +8355,8 @@ export class ClientModel {
     try {
       const repo = this.repo(); await repo.save(row, title, content, done);
       if (!this.owns(generation, scope)) return false;
-      const selectedSeq = ++this.selectedRefreshSeq;
-      await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
-      if (!this.owns(generation, scope) || this.target() !== target) return false;
-      let refreshed: ResourceRow | undefined;
-      if (row.kind === 'todo') {
-        refreshed = this.todos.find((item: ResourceRow) => item.key() === row.key());
-      } else if (row.kind === 'knowledge') {
-        const unfilteredActive = (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
-          this.activeKnowledgeSearchQuery === undefined;
-        if (unfilteredActive) {
-          refreshed = this.resourceRows.find((item: ResourceRow) => item.key() === row.key());
-        } else if (this.selected.key() === row.key()) {
-          const freshKnowledge = await this.refreshUnfilteredKnowledgeCache(generation, scope, target, this.knowledgeKind);
-          refreshed = freshKnowledge.find((item: ResourceRow) => item.key() === row.key());
-        }
-      } else if (this.activeResourceListKind === '' || this.activeResourceListKind === row.kind) {
-        refreshed = this.resourceRows.find((item: ResourceRow) => item.key() === row.key());
-      }
-      if (refreshed && this.owns(generation, scope) && this.target() === target &&
-        this.selectedRefreshSeq === selectedSeq && this.selected.key() === row.key()) {
-        this.selected = refreshed;
-      }
-      return true;
+      await this.reconcileAfterSave(row, generation, scope, target);
+      return this.owns(generation, scope) && this.target() === target;
     } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); return false; }
   }
   async deleteResource(row: ResourceRow): Promise<boolean> {
@@ -8356,6 +8365,13 @@ export class ClientModel {
     try {
       const repo = this.repo(); await repo.remove(row);
       if (!this.owns(generation, scope)) return false;
+      if (row.kind === 'knowledge') {
+        this.knowledgeCacheSeq++;
+        this.knowledge = this.knowledge.filter((item: ResourceRow) => item.key() !== row.key());
+        this.indexKnowledgeArchive(this.knowledge, this.knowledgeKind);
+      } else if (row.kind === 'inbox') {
+        this.inbox = this.inbox.filter((item: ResourceRow) => item.key() !== row.key());
+      }
       await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
       return this.owns(generation, scope) && this.target() === target;
     } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); return false; }
@@ -9327,17 +9343,7 @@ export class ClientModel {
     try {
       const repo = this.repo(); await repo.saveKnowledge(row, tags.split(',').map((value: string) => value.trim()).filter((value: string) => !!value), importance);
       if (!this.owns(generation, scope)) return false;
-      const selectedSeq = ++this.selectedRefreshSeq;
-      await this.reconcileActiveResourceAfterMutation('knowledge', generation, scope, target);
-      if (!this.owns(generation, scope) || this.target() !== target) return false;
-      if (this.selected.key() === row.key() && this.activeKnowledgeSearchQuery !== undefined) {
-        const freshKnowledge = await this.refreshUnfilteredKnowledgeCache(generation, scope, target, this.knowledgeKind);
-        const refreshed = freshKnowledge.find((item: ResourceRow) => item.key() === row.key());
-        if (refreshed && this.owns(generation, scope) && this.target() === target &&
-          this.selectedRefreshSeq === selectedSeq && this.selected.key() === row.key()) {
-          this.selected = refreshed;
-        }
-      }
+      await this.reconcileAfterSave(row, generation, scope, target);
       return this.owns(generation, scope) && this.target() === target;
     } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); return false; }
   }

@@ -2128,3 +2128,139 @@ test('P2-R16-01: filtered knowledge edit refreshes selected via fenced unfiltere
     stopClientTimers(m2);
   }
 });
+
+test('P2-R17-01, P2-R17-02, P2-R17-03: saveKnowledge cross-view refresh, superseding list selected sync, and filtered knowledge delete cache prune', async () => {
+  const makeK = (id, title, tags = 'a') => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title, tags }, 'knowledge');
+    r.manager = 'mgr-a';
+    return r;
+  };
+  const makeIn = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'inbox');
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // P2-R17-01(a): Delayed saveKnowledge vs cross-kind inbox switch (keeping selected = k-1)
+  const mCrossSave = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Doc', 'a');
+    const newK = makeK('k-1', 'Doc', 'b');
+    const in1 = makeIn('in-1', 'Inbox 1');
+    let saved = false;
+    let resolveSave;
+    mCrossSave.repo = () => ({
+      saveKnowledge: () => new Promise((r) => { resolveSave = () => { saved = true; r(undefined); }; }),
+      knowledge: async () => (saved ? [newK] : [oldK]),
+      inbox: async () => [in1]
+    });
+    await mCrossSave.listResources('knowledge');
+    mCrossSave.selected = oldK;
+    const saveTask = mCrossSave.saveKnowledge(oldK, 'b', 'high');
+    await mCrossSave.listResources('inbox');
+    assert.equal(mCrossSave.resourceRows[0]?.id, 'in-1');
+    resolveSave(undefined);
+    assert.equal(await saveTask, true);
+    assert.equal(mCrossSave.resourceRows[0]?.id, 'in-1', 'P2-R17-01(a): inbox view preserved');
+    assert.equal(mCrossSave.knowledge[0]?.data().tags, 'b', 'P2-R17-01(a): unfiltered knowledge cache refreshed');
+    assert.equal(mCrossSave.selected.data().tags, 'b', 'P2-R17-01(a): selected refreshed cross-view');
+  } finally {
+    stopClientTimers(mCrossSave);
+  }
+
+  // P2-R17-01(b): Unfiltered same-kind saveKnowledge refreshes resourceRows, knowledge, AND selected
+  const mSameSave = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Doc', 'a');
+    const newK = makeK('k-1', 'Doc', 'b');
+    let saved = false;
+    mSameSave.repo = () => ({
+      saveKnowledge: async () => { saved = true; },
+      knowledge: async () => (saved ? [newK] : [oldK])
+    });
+    await mSameSave.listResources('knowledge');
+    mSameSave.selected = oldK;
+    assert.equal(await mSameSave.saveKnowledge(oldK, 'b', 'high'), true);
+    assert.equal(mSameSave.resourceRows[0]?.data().tags, 'b');
+    assert.equal(mSameSave.knowledge[0]?.data().tags, 'b');
+    assert.equal(mSameSave.selected.data().tags, 'b', 'P2-R17-01(b): unfiltered saveKnowledge updates selected');
+  } finally {
+    stopClientTimers(mSameSave);
+  }
+
+  // P2-R17-02: Newer unfiltered listResources('knowledge') supersedes held background cache GET, updates selected, and fences stale cache GET
+  const mSup = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    let saved = false;
+    let resolveHeldCache;
+    let unfilteredCalls = 0;
+    mSup.repo = () => ({
+      save: async () => { saved = true; },
+      knowledge: (_kind, query) => {
+        if (query) return Promise.resolve(saved ? [] : [oldK]);
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return new Promise((r) => { resolveHeldCache = r; }); // held background cache GET
+        return Promise.resolve([newK]); // newer listResources('knowledge')
+      }
+    });
+    mSup.knowledge = [oldK];
+    mSup.selected = oldK;
+    await mSup.searchKnowledge('Old');
+    const saveTask = mSup.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    // Complete newer unfiltered listResources('knowledge') returning [New] while held cache GET is still pending
+    await mSup.listResources('knowledge');
+    assert.equal(mSup.resourceRows[0]?.title, 'New');
+    assert.equal(mSup.knowledge[0]?.title, 'New');
+    assert.equal(mSup.selected.title, 'New', 'P2-R17-02: newer listResources updates selected');
+    // Release held background cache GET returning STALE [Old] -> fenced by knowledgeCacheSeq!
+    resolveHeldCache([oldK]);
+    assert.equal(await saveTask, true);
+    assert.equal(mSup.knowledge[0]?.title, 'New', 'P2-R17-02: held cache GET fenced by knowledgeCacheSeq');
+    assert.equal(mSup.selected.title, 'New', 'P2-R17-02: stale cache GET cannot overwrite selected');
+  } finally {
+    stopClientTimers(mSup);
+  }
+
+  // P2-R17-03: Filtered knowledge DELETE prunes unfiltered cache & fences delayed background cache GET
+  const mDelCache = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const k1 = makeK('k-1', 'Keep match');
+    let deleted = false;
+    let resolveHeldBg;
+    let unfilteredCalls = 0;
+    const seenSearch = [];
+    mDelCache.repo = () => ({
+      save: async () => {},
+      remove: async () => { deleted = true; },
+      knowledge: (_kind, query) => {
+        if (query) {
+          seenSearch.push(query);
+          return Promise.resolve(deleted ? [] : [k1]);
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([k1]);
+        return new Promise((r) => { resolveHeldBg = r; });
+      }
+    });
+    await mDelCache.listResources('knowledge');
+    mDelCache.selected = k1;
+    await mDelCache.searchKnowledge('Keep');
+    // Start a filtered edit whose background unfiltered cache GET stalls returning pre-delete [k1]
+    const editTask = mDelCache.saveResource(k1, 'Keep match', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    // Now delete k1 while filtered search is active
+    assert.equal(await mDelCache.deleteResource(k1), true);
+    assert.equal(mDelCache.resourceRows.length, 0, 'P2-R17-03: filtered resourceRows cleared');
+    assert.equal(mDelCache.knowledge.length, 0, 'P2-R17-03: unfiltered knowledge cache immediately pruned on delete');
+    // Release pre-delete held background cache GET -> fenced by knowledgeCacheSeq!
+    resolveHeldBg([k1]);
+    await editTask;
+    assert.equal(mDelCache.knowledge.length, 0, 'P2-R17-03: pre-delete cache GET cannot resurrect deleted record');
+    assert.equal(seenSearch.every((q) => q === 'Keep'), true, 'P2-R17-03: search filter preserved');
+  } finally {
+    stopClientTimers(mDelCache);
+  }
+});
