@@ -5250,3 +5250,256 @@ test('P2-R32-01: overlapping knowledge saves fence stale filtered/unfiltered rev
     stopClientTimers(m4);
   }
 });
+
+test('P2-R33-01: same-query cross-knowledge-kind navigation does not suppress committed-kind filtered revalidation or unfiltered cache refresh', async () => {
+  const makeK = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'knowledge');
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // Case 1 (Astra exact repro — rejected kind-B navigation + rejected post-ack kind-B search)
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldA = makeK('k-a', 'Old');
+    const noteB = makeK('k-b', 'Note B');
+    let resolveSave;
+    let projectsFilteredCalls = 0;
+    let notesFilteredCalls = 0;
+    m1.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = r; }),
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) {
+          if (kKind === 'projects') {
+            projectsFilteredCalls++;
+            if (projectsFilteredCalls === 1) return Promise.resolve([oldA]);
+            return Promise.resolve([]); // revalidation after rename Old -> New
+          }
+          notesFilteredCalls++;
+          return Promise.reject(new Error('notes_filtered_down'));
+        }
+        return Promise.resolve(kKind === 'projects' ? [oldA] : [noteB]);
+      }
+    });
+    m1.knowledgeKind = 'projects';
+    await m1.listResources('knowledge');
+    m1.selected = oldA;
+    await m1.searchKnowledge('Old');
+    assert.deepEqual(m1.resourceRows.map((r) => r.title), ['Old']);
+
+    const saveTask = m1.saveResource(oldA, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m1.knowledgeKind = 'notes';
+    await m1.searchKnowledge('Old'); // rejects, leaving committed view on ('projects', 'Old')
+
+    resolveSave();
+    assert.equal(await saveTask, true, 'P2-R33-01(1): save returns true');
+    assert.equal(projectsFilteredCalls, 2, 'P2-R33-01(1): committed projects filtered view is revalidated');
+    assert.equal(notesFilteredCalls, 2, 'P2-R33-01(1): failed nav + failed post-ack active notes search');
+    assert.deepEqual(m1.resourceRows, [], 'P2-R33-01(1): stale [Old] replaced by []');
+    assert.deepEqual(m1.knowledge.map((r) => r.title), ['Note B'], 'P2-R33-01(1): active notes unfiltered cache refreshed');
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Case 2a (Control — successful kind-B navigation protects newer committed kind-B view on post-ack failure)
+  const m2a = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldA = makeK('k-a', 'Old');
+    const noteOld = makeK('k-b', 'Note Old');
+    let resolveSave;
+    let projectsFilteredCalls = 0;
+    let notesFilteredCalls = 0;
+    m2a.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = r; }),
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) {
+          if (kKind === 'projects') {
+            projectsFilteredCalls++;
+            return Promise.resolve([oldA]);
+          }
+          notesFilteredCalls++;
+          if (notesFilteredCalls === 1) return Promise.resolve([noteOld]);
+          return Promise.reject(new Error('notes_post_ack_down'));
+        }
+        return Promise.resolve(kKind === 'projects' ? [oldA] : [noteOld]);
+      }
+    });
+    m2a.knowledgeKind = 'projects';
+    await m2a.listResources('knowledge');
+    m2a.selected = oldA;
+    await m2a.searchKnowledge('Old');
+
+    const saveTask = m2a.saveResource(oldA, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m2a.knowledgeKind = 'notes';
+    await m2a.searchKnowledge('Old'); // succeeds -> commits ('notes', 'Old')
+    const notesSnap = m2a.resourceRows;
+
+    resolveSave();
+    assert.equal(await saveTask, true);
+    assert.equal(projectsFilteredCalls, 1, 'P2-R33-01(2a): replaced projects view is not revalidated');
+    assert.equal(notesFilteredCalls, 2, 'P2-R33-01(2a): direct same-kind post-ack failure does not retry');
+    assert.equal(m2a.resourceRows, notesSnap, 'P2-R33-01(2a): notesSnap reference identity preserved');
+  } finally {
+    stopClientTimers(m2a);
+  }
+
+  // Case 2b (Control — pending kind-B search resolves while kind-A revalidation is held -> epoch fence preserves notesSnap)
+  const m2b = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldA = makeK('k-a', 'Old');
+    const noteOld = makeK('k-b', 'Note Old');
+    let resolveSave;
+    let resolveProjectsReval;
+    let resolveNotesNav;
+    let projectsFilteredCalls = 0;
+    let notesFilteredCalls = 0;
+    m2b.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = r; }),
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) {
+          if (kKind === 'projects') {
+            projectsFilteredCalls++;
+            if (projectsFilteredCalls === 1) return Promise.resolve([oldA]);
+            return new Promise((r) => { resolveProjectsReval = r; });
+          }
+          notesFilteredCalls++;
+          if (notesFilteredCalls <= 2) return Promise.reject(new Error('notes_down'));
+          return new Promise((r) => { resolveNotesNav = r; });
+        }
+        return Promise.resolve(kKind === 'projects' ? [oldA] : [noteOld]);
+      }
+    });
+    m2b.knowledgeKind = 'projects';
+    await m2b.listResources('knowledge');
+    m2b.selected = oldA;
+    await m2b.searchKnowledge('Old');
+
+    const saveTask = m2b.saveResource(oldA, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m2b.knowledgeKind = 'notes';
+    await m2b.searchKnowledge('Old'); // rejects (#1), committed view stays on ('projects', 'Old')
+
+    resolveSave(); // post-ack notes search rejects (#2) -> holds kind-A revalidation
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(projectsFilteredCalls, 2, 'P2-R33-01(2b): kind-A revalidation held in flight');
+
+    const notesNavTask = m2b.searchKnowledge('Old'); // held pending (#3, newest listSeq)
+    resolveNotesNav([noteOld]);
+    await notesNavTask;
+    const notesSnap = m2b.resourceRows;
+    assert.deepEqual(notesSnap.map((r) => r.title), ['Note Old']);
+
+    resolveProjectsReval([]);
+    assert.equal(await saveTask, true);
+    assert.equal(m2b.resourceRows, notesSnap, 'P2-R33-01(2b): epoch fence discards held kind-A revalidation');
+  } finally {
+    stopClientTimers(m2b);
+  }
+
+  // Case 3 (Symmetric deleteResource across same-query distinct knowledge kinds)
+  const m3 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aOld = makeK('k-a', 'aOld');
+    const aNew = makeK('k-a', 'aNew');
+    const bRow = makeK('k-b', 'B');
+    let projectsFilteredCalls = 0;
+    let notesFilteredCalls = 0;
+    let resolveGetA;
+    m3.repo = () => ({
+      save: async () => {},
+      remove: async () => {},
+      inbox: () => Promise.reject(new Error('inbox_down')),
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) {
+          if (kKind === 'projects') {
+            projectsFilteredCalls++;
+            if (projectsFilteredCalls === 1) return Promise.resolve([aOld, bRow]);
+            if (projectsFilteredCalls === 2) return new Promise((r) => { resolveGetA = r; });
+            return Promise.resolve([aNew]);
+          }
+          notesFilteredCalls++;
+          return Promise.reject(new Error('notes_filtered_down'));
+        }
+        return Promise.resolve([aNew]);
+      }
+    });
+    m3.knowledgeKind = 'projects';
+    await m3.listResources('knowledge');
+    m3.selected = aOld;
+    await m3.searchKnowledge('Old');
+    await m3.listResources('inbox'); // rejected -> activeResourceListKind = 'inbox'
+
+    const save1Task = m3.saveResource(aOld, 'aNew', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(projectsFilteredCalls, 2, 'P2-R33-01(3): save #1 revalidation GET A held');
+
+    m3.knowledgeKind = 'notes';
+    await m3.searchKnowledge('Old'); // rejects, leaving committed view on ('projects', 'Old')
+
+    assert.equal(await m3.deleteResource(bRow), true, 'P2-R33-01(3): delete succeeds across kind switch');
+    assert.equal(notesFilteredCalls, 2, 'P2-R33-01(3): failed nav + failed post-ack notes search');
+    assert.equal(projectsFilteredCalls, 3, 'P2-R33-01(3): delete revalidates committed projects filtered view');
+
+    resolveGetA([aNew, bRow]);
+    await save1Task;
+    assert.deepEqual(m3.resourceRows.map((r) => r.title), ['aNew'], 'P2-R33-01(3): stale GET A fenced');
+  } finally {
+    stopClientTimers(m3);
+  }
+
+  // Case 4 (Unfiltered cache kind-switch control)
+  const m4 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldA = makeK('k-a', 'Old');
+    const newA = makeK('k-a', 'New');
+    const noteB = makeK('k-b', 'Note B');
+    let saved = false;
+    let resolveHeldProjFiltered;
+    let projUnfilteredCalls = 0;
+    const archiveCalls = [];
+    m4.repo = () => ({
+      save: async () => { saved = true; },
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) {
+          if (saved) return new Promise((r) => { resolveHeldProjFiltered = r; });
+          return Promise.resolve([oldA]);
+        }
+        if (kKind === 'projects') {
+          projUnfilteredCalls++;
+          return Promise.resolve(saved ? [newA] : [oldA]);
+        }
+        return Promise.resolve([noteB]);
+      }
+    });
+    m4.knowledgeKind = 'projects';
+    await m4.listResources('knowledge');
+    m4.selected = oldA;
+    const origIndex = m4.indexKnowledgeArchive.bind(m4);
+    m4.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m4.searchKnowledge('Old');
+
+    const saveTask = m4.saveResource(oldA, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m4.knowledgeKind = 'notes';
+    await m4.listResources('knowledge'); // sets knowledgeCacheCommittedKind = 'notes'
+    m4.knowledgeKind = 'projects';
+
+    resolveHeldProjFiltered([]);
+    assert.equal(await saveTask, true, 'P2-R33-01(4): save returns true');
+    assert.equal(projUnfilteredCalls, 2, 'P2-R33-01(4): projects unfiltered cache refreshed after notes commit');
+    assert.equal(m4.knowledge[0]?.title, 'New');
+    assert.equal(m4.selected.title, 'New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New']);
+  } finally {
+    stopClientTimers(m4);
+  }
+});
