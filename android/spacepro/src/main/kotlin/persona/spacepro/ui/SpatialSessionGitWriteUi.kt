@@ -613,9 +613,10 @@ internal fun SpatialGitBranchesAndStashesCard(
                         }
                     }
                     if (!branch.current) {
+                        val switchTarget = SpatialGitWriteModel.switchBranchTarget(branch.name, branch.remote)
                         SpatialGitPillButton(
                             label = stringResource(R.string.spacepro_git_branch_switch),
-                            onClick = { actions.onSwitchOrCreateBranch(sessionKey, branch.name, false) },
+                            onClick = { actions.onSwitchOrCreateBranch(sessionKey, switchTarget, false) },
                             enabled = !busy,
                         )
                     }
@@ -645,7 +646,7 @@ internal fun SpatialGitBranchesAndStashesCard(
                 color = palette.primaryInk,
                 modifier = Modifier.weight(1f),
             )
-            val canPushStash = !busy && status.files.isNotEmpty()
+            val canPushStash = !busy && !filesState.gitStashesLoading && status.files.isNotEmpty()
             SpatialGitPillButton(
                 label = stringResource(R.string.spacepro_git_stash_save),
                 onClick = { actions.onPushStash(sessionKey, null) },
@@ -669,7 +670,7 @@ internal fun SpatialGitBranchesAndStashesCard(
             visibleStashes.forEach { entry ->
                 val stashKey = "${entry.index}:${entry.oid.orEmpty()}"
                 val isDropArmed = armedDropOid == stashKey
-                val canMutate = !busy && entry.hasIdentity
+                val canMutate = !busy && !filesState.gitStashesLoading && entry.hasIdentity
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -831,27 +832,29 @@ internal fun SpatialGitPullRequestCard(
             return
         }
 
-        if (pr == null) {
-            val prErr = filesState.gitPullRequestError
-            if (prErr != null) {
-                val prErrTitle = localizedGitWriteError(prErr)
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        val prErr = filesState.gitPullRequestError
+        if (prErr != null) {
+            val prErrTitle = localizedGitWriteError(prErr)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = prErrTitle,
+                    style = spatialMetaStyle(),
+                    color = palette.dangerAccent,
+                )
+                if (!prErr.detail.isNullOrBlank() && prErr.detail != prErrTitle) {
                     Text(
-                        text = prErrTitle,
-                        style = spatialMetaStyle(),
-                        color = palette.dangerAccent,
+                        text = prErr.detail,
+                        style = spatialMetaStyle().copy(fontFamily = FontFamily.Monospace),
+                        color = palette.secondaryInk,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    if (!prErr.detail.isNullOrBlank() && prErr.detail != prErrTitle) {
-                        Text(
-                            text = prErr.detail,
-                            style = spatialMetaStyle().copy(fontFamily = FontFamily.Monospace),
-                            color = palette.secondaryInk,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
                 }
-            } else {
+            }
+        }
+
+        if (pr == null) {
+            if (prErr == null) {
                 Text(
                     text = stringResource(R.string.spacepro_git_pr_none),
                     style = spatialMetaStyle(),
