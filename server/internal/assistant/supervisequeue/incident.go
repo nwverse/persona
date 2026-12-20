@@ -3,23 +3,11 @@ package supervisequeue
 import (
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// Incident records a single stretch of inactivity and the latest wake receipt.
-type Incident struct {
-	Repeated             bool      `json:"repeated,omitempty"`
-	EscalationKey        string    `json:"escalation_key,omitempty"`
-	Key                  string    `json:"key"`
-	Cause                string    `json:"cause"`
-	Supervisor           string    `json:"supervisor,omitempty"`
-	Detail               string    `json:"detail,omitempty"`
-	WokeAt               time.Time `json:"woke_at"`
-	EscalatedAt          time.Time `json:"escalated_at,omitzero"`
-	HandledAt            time.Time `json:"handled_at,omitzero"`
-	ReceivedAt           time.Time `json:"received_at,omitzero"`
-	QueuedAt             time.Time `json:"queued_at,omitzero"`
-	EscalateAfterSeconds int       `json:"escalate_after_seconds,omitempty"` // watch-stall window; 0 = stuckEscalateAfter
-}
+type Incident = assistantwire.StuckIncident
 
 // OverdueSignal identifies deadline wakes that must stay revalidatable in the outbox.
 func OverdueSignal(key string) bool {
@@ -35,30 +23,35 @@ func (h Hold) DeferDeadline(now, notBefore time.Time, busyTo string) (Hold, time
 
 // Observation contains only facts collected before entering the ledger.
 type Observation struct {
-	Task                           string
-	Minutes                        int
-	Key, Cause, Supervisor, Detail string
-	Now, Progress                  time.Time
-	EscalateSeconds                int
+	task                           string
+	minutes                        int
+	key, cause, supervisor, detail string
+	now, progress                  time.Time
+	escalateSeconds                int
 }
 
-type Action int
+func ObserveStall(task, key, cause, supervisor, detail string, minutes, escalateSeconds int, now, progress time.Time) Observation {
+	return Observation{
+		task: task, key: key, cause: cause, supervisor: supervisor, detail: detail,
+		minutes: minutes, escalateSeconds: escalateSeconds, now: now, progress: progress,
+	}
+}
 
 const (
-	Quiet Action = iota
-	Wake
-	Escalate
+	quiet = iota
+	wake
+	escalate
 )
 
 // advance updates the ledger in place. Only a future deadline ends an open
 // overdue cycle. A changed past timestamp cannot buy a new initial wake.
 // Each repeat gets a distinct delivery identity and its own receipt.
-func (i *Incident) advance(o Observation, main string, grace time.Duration, budget bool) Action {
-	now := o.Now.UTC()
-	overdue := o.Cause == StuckOverdue
-	same := i.Cause == o.Cause && (i.Key == o.Key || overdue)
-	if overdue && o.Supervisor == "" {
-		return Quiet
+func advance(i *Incident, o Observation, main string, grace time.Duration, budget bool) int {
+	now := o.now.UTC()
+	overdue := o.cause == StuckOverdue
+	same := i.Cause == o.cause && (i.Key == o.key || overdue)
+	if overdue && o.supervisor == "" {
+		return quiet
 	}
 	if same && overdue {
 		gap := 2 * time.Hour
@@ -69,55 +62,48 @@ func (i *Incident) advance(o Observation, main string, grace time.Duration, budg
 			if !i.EscalatedAt.IsZero() && i.EscalationKey == "" {
 				i.EscalationKey = "escalated@" + i.Key
 			}
-			*i = Incident{Cause: o.Cause, Key: o.Key + "@" + now.Format(time.RFC3339Nano),
-				Detail: o.Detail, Supervisor: o.Supervisor, WokeAt: now, Repeated: true,
+			*i = Incident{Cause: o.cause, Key: o.key + "@" + now.Format(time.RFC3339Nano),
+				Detail: o.detail, Supervisor: o.supervisor, WokeAt: now, Repeated: true,
 				EscalatedAt: i.EscalatedAt, EscalationKey: i.EscalationKey}
-			return Wake
+			return wake
 		}
 	}
 	if !same {
 		if !budget {
-			return Quiet
+			return quiet
 		}
 		if overdue {
-			o.Key += "@" + now.Format(time.RFC3339Nano)
+			o.key += "@" + now.Format(time.RFC3339Nano)
 		}
-		*i = Incident{Key: o.Key, Cause: o.Cause, Supervisor: o.Supervisor, Detail: o.Detail,
-			WokeAt: now, EscalateAfterSeconds: o.EscalateSeconds}
-		return Wake
+		*i = Incident{Key: o.key, Cause: o.cause, Supervisor: o.supervisor, Detail: o.detail,
+			WokeAt: now, EscalateAfterSeconds: o.escalateSeconds}
+		return wake
 	}
 	if !i.HandledAt.IsZero() || !i.EscalatedAt.IsZero() && !overdue {
-		return Quiet
+		return quiet
 	}
-	if o.Progress.After(i.WokeAt) || o.Supervisor != i.Supervisor {
+	if o.progress.After(i.WokeAt) || o.supervisor != i.Supervisor {
 		i.HandledAt = now // its supervisor took it up, or it went to another one
-		return Quiet
+		return quiet
 	}
 	if !i.EscalatedAt.IsZero() {
-		return Quiet
+		return quiet
 	}
 	if i.EscalateAfterSeconds > 0 {
 		grace = time.Duration(i.EscalateAfterSeconds) * time.Second
 	}
 	if now.Sub(i.WokeAt) < grace || main == "" {
-		return Quiet
+		return quiet
 	}
 	if overdue {
 		if !budget || main == i.Supervisor {
-			return Quiet
+			return quiet
 		}
-		i.Detail = o.Detail
+		i.Detail = o.detail
 		i.EscalationKey = "escalated@" + i.Key
 	}
 	i.EscalatedAt = now
-	return Escalate
-}
-
-func (i Incident) MatchesEscalation(key string) bool {
-	if i.EscalationKey != "" {
-		return key == i.EscalationKey
-	}
-	return key == "escalated@"+i.Key
+	return escalate
 }
 
 // ForgetDeadline invalidates queued wakes even if the new deadline passes
@@ -132,28 +118,33 @@ func (incidents Incidents) ForgetDeadline(id string) bool {
 
 type Incidents map[string]*Incident
 
-func (m *Incidents) observe(id string, o Observation, main string, grace time.Duration, budget bool) (*Incident, Action, bool) {
+func (m *Incidents) observe(o Observation, main string, grace time.Duration, budget bool) (*Incident, int, bool) {
 	if *m == nil {
 		*m = make(Incidents)
 	}
-	inc := (*m)[id]
+	inc := (*m)[o.task]
 	if inc == nil {
 		inc = &Incident{}
 	}
 	before := *inc
-	action := inc.advance(o, main, grace, budget)
+	action := advance(inc, o, main, grace, budget)
 	if *inc != before {
-		(*m)[id] = inc
+		(*m)[o.task] = inc
 	}
 	return inc, action, *inc != before
 }
 
 // Notice is a snapshot so delivery never needs to hold the ledger lock.
 type Notice struct {
-	Task    string
-	Minutes int
-	Action  Action
-	Incident
+	task       string
+	minutes    int
+	escalation bool
+	incident   Incident
+}
+
+// Delivery returns a copy suitable for constructing the queued signal.
+func (n Notice) Delivery() (task string, minutes int, escalation bool, incident Incident) {
+	return n.task, n.minutes, n.escalation, n.incident
 }
 
 // Sweep shares one budget across initial wakes, repeats and deadline escalations.
@@ -162,16 +153,16 @@ func (m *Incidents) Sweep(cases []Observation, unread map[string]bool, main stri
 	changed := false
 	seen := make(map[string]bool, len(cases))
 	for _, o := range cases {
-		seen[o.Task] = true
-		inc, action, updated := m.observe(o.Task, o, main, grace, budget > 0)
+		seen[o.task] = true
+		inc, action, updated := m.observe(o, main, grace, budget > 0)
 		changed = changed || updated
-		if action == Quiet {
+		if action == quiet {
 			continue // the next pass takes it
 		}
-		if action == Wake || o.Cause == StuckOverdue {
+		if action == wake || o.cause == StuckOverdue {
 			budget--
 		}
-		notices = append(notices, Notice{Task: o.Task, Minutes: o.Minutes, Action: action, Incident: *inc})
+		notices = append(notices, Notice{task: o.task, minutes: o.minutes, escalation: action == escalate, incident: *inc})
 	}
 	for id := range *m {
 		if !seen[id] && !unread[id] {

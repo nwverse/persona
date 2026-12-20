@@ -121,8 +121,9 @@ func (s *Service) stuckWakeDelivery(ctx context.Context, cfg Settings, escalatio
 	if !inc.ReceivedAt.IsZero() {
 		since = cmp.Or(inc.QueuedAt, since)
 		until, phase, reason = inc.ReceivedAt, supervisequeue.WakeDelivered(), "assistant-conversations.stuck_wait_action"
-	} else if pos > 0 {
-		since = msg.queuedSince()
+	} else if pos > 0 || inc.Cause == stuckOverdue && phase == supervisequeue.WakeQueued() {
+		// A deferred deadline wake can still be in the outbox before relay admission.
+		since = cmp.Or(msg.queuedSince(), since)
 		machine := s.directionMachine(ctx, cfg, inc.Supervisor)
 		if reason = msg.attemptWaitKey(); reason != "" {
 			msg.TriedAt = cmp.Or(msg.TriedAt, msg.DoubtedAt)
@@ -451,10 +452,9 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 		if !ok {
 			continue
 		}
-		obs := supervisequeue.Observation{Task: t.ID, Cause: c.cause, Key: c.key, Minutes: c.minutes, Detail: c.detail,
-			Supervisor: s.effectiveSupervisor(ctx, cfg, t), Now: now, Progress: progress}
+		var escalateSeconds int
 		if watchstall.IsCause(c.cause) {
-			obs.EscalateSeconds = int(watchstall.EscalateDuration(cfg.Settings) / time.Second)
+			escalateSeconds = int(watchstall.EscalateDuration(cfg.Settings) / time.Second)
 		} else {
 			var retries *startAutoRetries
 			if c.cause == stuckFailed {
@@ -464,9 +464,10 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 			if c.cause == stuckStopped {
 				proven = s.roundProofs(ctx, t, agents).ProvenSet(agents)
 			}
-			obs.Detail = stuckDetail(t, c, retries, agents, proven)
+			c.detail = stuckDetail(t, c, retries, agents, proven)
 		}
-		cases = append(cases, obs)
+		cases = append(cases, supervisequeue.ObserveStall(t.ID, c.key, c.cause, s.effectiveSupervisor(ctx, cfg, t),
+			c.detail, c.minutes, escalateSeconds, now, progress))
 	}
 	var notices []supervisequeue.Notice
 	s.updateStuckLedger(ctx, func(doc *stuckLedger) bool {
@@ -482,11 +483,12 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 	})
 	var out []superviseSignal
 	for _, n := range notices {
-		g := superviseSignal{Todo: n.Task, Kind: sigStuck, Key: n.Key, Detail: n.Detail, Minutes: n.Minutes, At: now}
-		if n.Action == supervisequeue.Escalate {
-			g.Kind, g.To, g.Recipient = sigStuckEscalated, cfg.Main, n.Supervisor
-			g.Key, g.Minutes = "escalated@"+n.Key, int(now.Sub(n.WokeAt).Minutes())
-			delivery := s.stuckWakeDelivery(ctx, cfg, g, n.Incident)
+		id, minutes, escalation, inc := n.Delivery()
+		g := superviseSignal{Todo: id, Kind: sigStuck, Key: inc.Key, Detail: inc.Detail, Minutes: minutes, At: now}
+		if escalation {
+			g.Kind, g.To, g.Recipient = sigStuckEscalated, cfg.Main, inc.Supervisor
+			g.Key, g.Minutes = "escalated@"+inc.Key, int(now.Sub(inc.WokeAt).Minutes())
+			delivery := s.stuckWakeDelivery(ctx, cfg, g, inc)
 			g.WakeDelivery = &delivery
 			g.Detail = delivery.Phase.Detail(s.lang(ctx), time.Duration(delivery.QueueAgeSeconds)*time.Second, short(g.Recipient), delivery.Blocker, g.Detail)
 		}

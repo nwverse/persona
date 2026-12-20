@@ -8,8 +8,7 @@ import (
 )
 
 func deadlineObservation() Observation {
-	return Observation{Task: "sample", Supervisor: "lead", Cause: StuckOverdue, Key: "overdue@first",
-		Now: time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)}
+	return ObserveStall("sample", "overdue@first", StuckOverdue, "lead", "", 0, 0, time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC), time.Time{})
 }
 
 func restartIncidents(t *testing.T, m Incidents) Incidents {
@@ -27,89 +26,89 @@ func restartIncidents(t *testing.T, m Incidents) Incidents {
 
 func TestDeadlineFollowupSurvivesRestartsAndPastEdits(t *testing.T) {
 	o := deadlineObservation()
-	start := o.Now
+	start := o.now
 	var m Incidents
 	var escalation, last string
 	for _, step := range []struct {
 		elapsed time.Duration
-		want    Action
+		want    int
 	}{
-		{0, Wake},
-		{29 * time.Minute, Quiet},
-		{30 * time.Minute, Escalate},
-		{31 * time.Minute, Quiet},
-		{2*time.Hour - time.Second, Quiet},
-		{2 * time.Hour, Wake},
-		{2 * time.Hour, Quiet},
-		{3 * time.Hour, Quiet},
-		{8*time.Hour - time.Second, Quiet},
-		{8 * time.Hour, Wake},
-		{26 * time.Hour, Wake},
-		{26*time.Hour + time.Minute, Quiet},
+		{0, wake},
+		{29 * time.Minute, quiet},
+		{30 * time.Minute, escalate},
+		{31 * time.Minute, quiet},
+		{2*time.Hour - time.Second, quiet},
+		{2 * time.Hour, wake},
+		{2 * time.Hour, quiet},
+		{3 * time.Hour, quiet},
+		{8*time.Hour - time.Second, quiet},
+		{8 * time.Hour, wake},
+		{26 * time.Hour, wake},
+		{26*time.Hour + time.Minute, quiet},
 	} {
-		o.Now = start.Add(step.elapsed)
-		o.Minutes = int(step.elapsed.Minutes())
-		o.Detail = StuckTaskDetail(o.Cause, o.Minutes, "", "")
+		o.now = start.Add(step.elapsed)
+		o.minutes = int(step.elapsed.Minutes())
+		o.detail = StuckTaskDetail(o.cause, o.minutes, "", "")
 		got, changed := m.Sweep([]Observation{o}, nil, "main", 30*time.Minute, 1)
-		if step.want == Quiet {
+		if step.want == quiet {
 			if len(got) != 0 || changed {
 				t.Fatalf("unexpected change at %s: %+v", step.elapsed, got)
 			}
 			continue
 		}
-		if !changed || len(got) != 1 || got[0].Action != step.want || got[0].Detail != o.Detail {
+		if !changed || len(got) != 1 || got[0].escalation != (step.want == escalate) || got[0].incident.Detail != o.detail {
 			t.Fatalf("at %s: %+v", step.elapsed, got)
 		}
 		n := got[0]
-		if n.Action == Wake {
-			if !OverdueSignal(n.Key) || last == n.Key || !n.ReceivedAt.IsZero() {
+		if !n.escalation {
+			if !OverdueSignal(n.incident.Key) || last == n.incident.Key || !n.incident.ReceivedAt.IsZero() {
 				t.Fatalf("reused receipt: %+v", n)
 			}
-			last = n.Key
-			m[o.Task].ReceivedAt = o.Now.Add(time.Minute)
+			last = n.incident.Key
+			m[o.task].ReceivedAt = o.now.Add(time.Minute)
 		} else {
 			escalation = "escalated@" + last
-			if !OverdueSignal(escalation) || !n.ReceivedAt.Equal(start.Add(time.Minute)) || !strings.Contains(n.Detail, "30 minutes") {
+			if !OverdueSignal(escalation) || !n.incident.ReceivedAt.Equal(start.Add(time.Minute)) || !strings.Contains(n.incident.Detail, "30 minutes") {
 				t.Fatalf("missing context: %+v", n)
 			}
 		}
 		m = restartIncidents(t, m)
-		if escalation != "" && !m[o.Task].MatchesEscalation(escalation) {
+		if escalation != "" && !m[o.task].MatchesEscalation(escalation) {
 			t.Fatal("a repeat invalidated the deferred escalation")
 		}
-		o.Key = "overdue@earlier"
+		o.key = "overdue@earlier"
 	}
 }
 
 func TestDeadlineResetAndSuppression(t *testing.T) {
 	o := deadlineObservation()
 	var m Incidents
-	sweep := func(want Action) {
+	sweep := func(want int) {
 		t.Helper()
 		got, _ := m.Sweep([]Observation{o}, nil, "main", time.Hour, 1)
-		if want == Quiet && len(got) != 0 || want != Quiet && (len(got) != 1 || got[0].Action != want) {
+		if want == quiet && len(got) != 0 || want != quiet && (len(got) != 1 || got[0].escalation != (want == escalate)) {
 			t.Fatalf("want %v, got %+v", want, got)
 		}
 	}
-	sweep(Wake)
-	old := m[o.Task].Key
-	o.Now = o.Now.Add(time.Hour)
-	o.Progress = o.Now
-	sweep(Quiet)
-	if got, changed := m.Sweep(nil, map[string]bool{o.Task: true}, "main", time.Hour, 1); changed || len(got) != 0 || m[o.Task] == nil {
+	sweep(wake)
+	old := m[o.task].Key
+	o.now = o.now.Add(time.Hour)
+	o.progress = o.now
+	sweep(quiet)
+	if got, changed := m.Sweep(nil, map[string]bool{o.task: true}, "main", time.Hour, 1); changed || len(got) != 0 || m[o.task] == nil {
 		t.Fatal("temporary hold lost the cycle")
 	}
-	o.Now = o.Now.Add(time.Hour)
-	sweep(Wake)
-	o.Now = o.Now.Add(time.Hour)
-	sweep(Escalate)
-	if !m.ForgetDeadline(o.Task) || m.ForgetDeadline(o.Task) {
+	o.now = o.now.Add(time.Hour)
+	sweep(wake)
+	o.now = o.now.Add(time.Hour)
+	sweep(escalate)
+	if !m.ForgetDeadline(o.task) || m.ForgetDeadline(o.task) {
 		t.Fatal("future edit did not end exactly one cycle")
 	}
 	m = restartIncidents(t, m)
-	o.Now = o.Now.Add(time.Minute)
-	sweep(Wake)
-	if i := m[o.Task]; i.Repeated || i.Key == old || !i.EscalatedAt.IsZero() || i.MatchesEscalation("escalated@"+old) {
+	o.now = o.now.Add(time.Minute)
+	sweep(wake)
+	if i := m[o.task]; i.Repeated || i.Key == old || !i.EscalatedAt.IsZero() || i.MatchesEscalation("escalated@"+old) {
 		t.Fatalf("old cycle survived: %+v", i)
 	}
 	if got, changed := m.Sweep(nil, nil, "main", time.Hour, 1); !changed || len(got) != 0 || len(m) != 0 {
@@ -121,19 +120,19 @@ func TestDeadlineRequiresDistinctRecipientAndBudget(t *testing.T) {
 	for _, main := range []string{"", "lead", "main"} {
 		o := deadlineObservation()
 		peer := o
-		peer.Task = "peer"
+		peer.task = "peer"
 		var m Incidents
 		for pass := 0; pass < 2; pass++ {
 			got, _ := m.Sweep([]Observation{o, peer}, nil, main, time.Hour, 1)
-			if len(got) != 1 || got[0].Action != Wake {
+			if len(got) != 1 || got[0].escalation {
 				t.Fatalf("wake budget: %+v", got)
 			}
 		}
-		o.Now = o.Now.Add(time.Hour)
-		peer.Now = o.Now
+		o.now = o.now.Add(time.Hour)
+		peer.now = o.now
 		got, _ := m.Sweep([]Observation{o, peer}, nil, main, time.Hour, 1)
 		if main == "main" {
-			if len(got) != 1 || got[0].Action != Escalate || !m[peer.Task].EscalatedAt.IsZero() {
+			if len(got) != 1 || !got[0].escalation || !m[peer.task].EscalatedAt.IsZero() {
 				t.Fatalf("escalation budget: %+v", got)
 			}
 		} else if len(got) != 0 {
@@ -148,25 +147,25 @@ func TestLegacyDeadlineAndOtherStretches(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"sample":{"key":"overdue@legacy","cause":"overdue","supervisor":"lead","woke_at":"2026-01-01T10:00:00Z","escalated_at":"2026-01-01T10:30:00Z"}}`), &m); err != nil {
 		t.Fatal(err)
 	}
-	o.Now = o.Now.Add(2 * time.Hour)
+	o.now = o.now.Add(2 * time.Hour)
 	got, _ := m.Sweep([]Observation{o}, nil, "main", time.Hour, 1)
-	if len(got) != 1 || got[0].Action != Wake || !got[0].MatchesEscalation("escalated@overdue@legacy") {
+	if len(got) != 1 || got[0].escalation || !got[0].incident.MatchesEscalation("escalated@overdue@legacy") {
 		t.Fatalf("lost legacy evidence: %+v", got)
 	}
-	o.Key, o.Cause = "stopped@sample", StuckStopped
+	o.key, o.cause = "stopped@sample", StuckStopped
 	m.Sweep([]Observation{o}, nil, "main", time.Hour, 1)
-	if m.ForgetDeadline(o.Task) || OverdueSignal(o.Key) {
+	if m.ForgetDeadline(o.task) || OverdueSignal(o.key) {
 		t.Fatal("deadline reset touched another cause")
 	}
-	o.Now = o.Now.Add(10 * time.Hour)
+	o.now = o.now.Add(10 * time.Hour)
 	got, _ = m.Sweep([]Observation{o}, nil, "main", time.Hour, 1)
-	if len(got) != 1 || got[0].Action != Escalate {
+	if len(got) != 1 || !got[0].escalation {
 		t.Fatalf("other causes must not repeat: %+v", got)
 	}
 }
 
 func TestDeadlineRetryFloorSurvivesHoldLoss(t *testing.T) {
-	now := deadlineObservation().Now
+	now := deadlineObservation().now
 	for _, busy := range []string{"", "main"} {
 		var hold Hold
 		var floor time.Time
