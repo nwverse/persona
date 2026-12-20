@@ -761,10 +761,7 @@ func storeTurnsLocked(ctx context.Context, s *Service, kept func(taskTurnsDoc) b
 			return true
 		}
 	}
-	if s.saveTurnsLocked(ctx) == nil {
-		return true
-	}
-	return s.turnsReadLocked(ctx) && kept(s.tasks.turns.doc)
+	return s.saveTurnsLocked(ctx) == nil || s.turnsReadLocked(ctx) && kept(s.tasks.turns.doc)
 }
 
 // markClosed marks task id's round as closed at *closed once its caller returns (zero: none closed; markRound).
