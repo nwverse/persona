@@ -385,7 +385,7 @@ export default class EntryAbility extends UIAbility {
   onContinue(wantParam: Record<string, Object>): AbilityConstant.OnContinueResult {
     const profileId = client.profile ? (client.profile.id || '') : '';
     const managerId = client.demo ? '' : (client.profile ? (client.profile.manager || '') : '');
-    if (!client.ready || (!client.demo && !client.connected && !profileId)) {
+    if (!client.ready || (!client.demo && !profileId)) {
       return AbilityConstant.OnContinueResult.REJECT;
     }
     const selectedKind = client.selected ? (client.selected.kind || '') : '';

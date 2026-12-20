@@ -78,18 +78,34 @@ export struct ChatExportSheet {
       nativeHarmonyShare.register(this.harmonyShareId, winId, async () => {
         if (!this.mounted) return { clarifyMessage: tr('harmony_share_empty') };
         if (this.model.demo) return { clarifyMessage: tr('harmony_share_demo_blocked') };
+        const snapshotOwner = this.model;
+        const snapshotKey = snapshotOwner.target();
+        const snapshotTitle = this.chatTitle;
+        const appBundleName = host?.applicationInfo?.name || '';
         if (this.mode === 'card') {
-          if (this.cardModel.messages.length === 0 ||
-            this.cardModel.messages.some((m: ChatExportCardMessage): boolean => containsSensitiveShareData(m.text))) {
+          const snapshotCard = this.cardModel;
+          const cardHasSensitive = containsSensitiveShareData(snapshotTitle) ||
+            containsSensitiveShareData(snapshotCard.subtitle) ||
+            containsSensitiveShareData(snapshotCard.machineName) ||
+            containsSensitiveShareData(snapshotCard.modelName) ||
+            containsSensitiveShareData(snapshotCard.badgeText) ||
+            containsSensitiveShareData(snapshotCard.footerText) ||
+            snapshotCard.messages.some((m: ChatExportCardMessage): boolean =>
+              containsSensitiveShareData(m.speaker) || containsSensitiveShareData(m.text));
+          if (snapshotCard.messages.length === 0 || cardHasSensitive) {
             return { clarifyMessage: tr('harmony_share_empty') };
           }
           const pngUri = await this.captureCardPngUri();
+          if (!this.mounted || this.model !== snapshotOwner || this.model.demo ||
+            this.model.target() !== snapshotKey || this.mode !== 'card') {
+            return { clarifyMessage: tr('harmony_share_empty') };
+          }
           const fileData = pngUri
-            ? buildFileSharedData(uniformTypeDescriptor.UniformDataType.PNG, pngUri, this.chatTitle)
+            ? buildFileSharedData(uniformTypeDescriptor.UniformDataType.PNG, pngUri, snapshotTitle, '', appBundleName)
             : undefined;
           if (fileData) return { data: fileData };
         }
-        const textData = buildTextSharedData(this.chatTitle, this.exported.markdown);
+        const textData = buildTextSharedData(snapshotTitle, this.exported.markdown);
         if (!textData) return { clarifyMessage: tr('harmony_share_empty') };
         return { data: textData };
       });

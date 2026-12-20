@@ -13,7 +13,7 @@ import type { TodoEntityPrefill } from './NlpEntityFallback';
 import type { ShareRecordInput } from './SharePayload';
 
 export const MAX_SHARE_EXT_RECORDS: number = 16;
-export const MAX_SHARE_EXT_SCAN_RECORDS: number = 32;
+export const MAX_SHARE_EXT_SCAN_RECORDS: number = 64;
 export const MAX_SHARE_EXT_TITLE: number = 256;
 export const MAX_SHARE_EXT_TEXT: number = 8000;
 export const MAX_SHARE_EXT_URL: number = 2048;
@@ -49,6 +49,7 @@ export interface ShareExtensionPayload {
   mediaItems: ShareMediaItem[];
   rejectedUris: string[];
   overflowMediaCount: number;
+  scanTruncated: boolean;
   draftText: string;
 }
 
@@ -176,10 +177,14 @@ function decodeUriRepeatedly(raw: string): string | undefined {
     } catch (_) {
       return undefined;
     }
-    if (next === current) break;
+    if (next === current) return current;
     current = next;
   }
-  return current;
+  try {
+    return decodeURIComponent(current) === current ? current : undefined;
+  } catch (_) {
+    return undefined;
+  }
 }
 
 /**
@@ -226,28 +231,34 @@ export function sanitizeSharedMediaUri(raw: string): string {
 }
 
 /**
- * Canonical deduplication key for shared media URIs: decodes percent-encoding,
- * normalizes scheme/authority case, and strips query/fragment suffixes so duplicate
- * attachments never crowd out unique ones before `MAX_SHARE_EXT_MEDIA_URIS`.
+ * Structure-first canonical deduplication key for shared media URIs: strips query/fragment
+ * BEFORE decoding so encoded `#`/`?` in distinct filenames never collide, while duplicate
+ * variants (`FILE://...`, `?width=100`, encoded filename chars) collapse cleanly.
  */
 export function canonicalSharedMediaKey(raw: string): string {
   const trimmed = (raw || '').trim();
   if (!trimmed) return '';
-  const decoded = decodeUriRepeatedly(trimmed);
-  const basis = decoded !== undefined ? decoded : trimmed;
-  const noQuery = basis.split(/[?#]/)[0];
-  const sepIdx = noQuery.indexOf('://');
-  if (sepIdx < 0) return noQuery;
-  const scheme = noQuery.slice(0, sepIdx).toLowerCase();
-  const rest = noQuery.slice(sepIdx + 3);
-  if (scheme === 'file' || scheme === 'datashare') {
-    const slashIdx = rest.indexOf('/');
-    if (slashIdx >= 0) {
-      return scheme + '://' + rest.slice(0, slashIdx).toLowerCase() + rest.slice(slashIdx);
-    }
-    return scheme + '://' + rest.toLowerCase();
+  const sepIdx = trimmed.indexOf('://');
+  if (sepIdx < 0) {
+    const decodedBare = decodeUriRepeatedly(trimmed);
+    return decodedBare !== undefined ? decodedBare : '';
   }
-  return scheme + '://' + rest;
+  const scheme = trimmed.slice(0, sepIdx).toLowerCase();
+  const rawAfterScheme = trimmed.slice(sepIdx + 3);
+  const structPart = (scheme === 'file' || scheme === 'datashare')
+    ? rawAfterScheme.split(/[?#]/)[0]
+    : rawAfterScheme;
+  const slashIdx = structPart.indexOf('/');
+  const rawAuthority = slashIdx >= 0 ? structPart.slice(0, slashIdx) : structPart;
+  const rawPath = slashIdx >= 0 ? structPart.slice(slashIdx) : '';
+  const decodedAuthority = decodeUriRepeatedly(rawAuthority);
+  const decodedPath = decodeUriRepeatedly(rawPath);
+  if (decodedAuthority === undefined || decodedPath === undefined) return '';
+  const normAuthority = (scheme === 'file' || scheme === 'datashare')
+    ? decodedAuthority.toLowerCase()
+    : decodedAuthority;
+  const normPath = decodedPath.replace(/\/{2,}/g, '/');
+  return scheme + '://' + normAuthority + normPath;
 }
 
 export function extractUriFileName(uri: string): string {
@@ -322,7 +333,10 @@ export function normalizeShareExtensionPayload(
   const mediaItems: ShareMediaItem[] = [];
   const rejectedUris: string[] = [];
   const seenMedia = new Set<string>();
+  const mediaIndexByKey = new Map<string, number>();
   let overflowMediaCount = 0;
+  let scanTruncated = false;
+  let scannedCount = 0;
 
   const recordRejectedUri = (raw: string): void => {
     const clipped = cleanBoundedText(raw, MAX_SHARE_EXT_URI);
@@ -340,12 +354,26 @@ export function normalizeShareExtensionPayload(
     }
     if (isSafeSharedMediaUri(trimmed)) {
       const mediaKey = canonicalSharedMediaKey(trimmed);
-      if (!mediaKey || seenMedia.has(mediaKey)) return;
+      if (!mediaKey) {
+        recordRejectedUri(trimmed);
+        return;
+      }
+      if (seenMedia.has(mediaKey)) {
+        // Upgrade empty UTD metadata when a later duplicate carries a valid UTD.
+        const existingIdx = mediaIndexByKey.get(mediaKey);
+        const cleanUtd = cleanBoundedText(rawUtd, 128);
+        if (existingIdx !== undefined && cleanUtd && !mediaItems[existingIdx].utd) {
+          mediaItems[existingIdx].utd = cleanUtd;
+          mediaItems[existingIdx].isImage = isImageMediaHint(mediaItems[existingIdx].uri, cleanUtd);
+        }
+        return;
+      }
       seenMedia.add(mediaKey);
       if (mediaUris.length >= MAX_SHARE_EXT_MEDIA_URIS) {
         overflowMediaCount++;
         return;
       }
+      mediaIndexByKey.set(mediaKey, mediaItems.length);
       mediaUris.push(trimmed);
       const fileName = extractUriFileName(trimmed) || cleanBoundedText(rawTitle, 120) || 'shared-file';
       mediaItems.push({
@@ -359,9 +387,13 @@ export function normalizeShareExtensionPayload(
     recordRejectedUri(trimmed);
   };
 
-  const capped = records.slice(0, MAX_SHARE_EXT_SCAN_RECORDS);
-  for (let i = 0; i < capped.length; i++) {
-    const rec = capped[i];
+  for (let i = 0; i < records.length; i++) {
+    if (scannedCount >= MAX_SHARE_EXT_SCAN_RECORDS) {
+      scanTruncated = true;
+      break;
+    }
+    scannedCount++;
+    const rec = records[i];
     if (!rec) continue;
     const recTitle = cleanBoundedText(rec.title || '', MAX_SHARE_EXT_TITLE);
     const recContent = cleanBoundedText(rec.content || '', MAX_SHARE_EXT_TEXT);
@@ -413,13 +445,23 @@ export function normalizeShareExtensionPayload(
     }
     const streamRaw = fallbackParams['ability.params.stream'];
     if (Array.isArray(streamRaw)) {
-      for (let i = 0; i < streamRaw.length && i < MAX_SHARE_EXT_SCAN_RECORDS; i++) {
+      for (let i = 0; i < streamRaw.length; i++) {
+        if (scannedCount >= MAX_SHARE_EXT_SCAN_RECORDS) {
+          scanTruncated = true;
+          break;
+        }
+        scannedCount++;
         if (typeof streamRaw[i] === 'string') {
           considerUri(streamRaw[i] as string, '', title);
         }
       }
     } else if (typeof streamRaw === 'string') {
-      considerUri(streamRaw, '', title);
+      if (scannedCount >= MAX_SHARE_EXT_SCAN_RECORDS) {
+        scanTruncated = true;
+      } else {
+        scannedCount++;
+        considerUri(streamRaw, '', title);
+      }
     }
   }
 
@@ -439,6 +481,7 @@ export function normalizeShareExtensionPayload(
     mediaItems: mediaItems,
     rejectedUris: rejectedUris,
     overflowMediaCount: overflowMediaCount,
+    scanTruncated: scanTruncated,
     draftText: draftText
   };
 }
@@ -484,8 +527,13 @@ export function formatSharedMediaUrisSummary(mediaUris: readonly string[]): stri
 
 /**
  * Re-hydrate a serialized `ShareExtensionPayload` JSON from `PersonaShareExtensionAbility`
- * while preserving per-item `utd`/`fileName`, `rejectedUris`, and `overflowMediaCount`
- * and re-validating every URL/URI fail-closed.
+ * while keeping text/title/URL outside the media scan budget, merging duplicate candidates
+ * (preserving the first valid non-empty `utd` and `fileName`), enforcing a single global
+ * `MAX_SHARE_EXT_SCAN_RECORDS` counter (`scanTruncated`), and re-validating every URL/URI
+ * fail-closed.
+ *
+ * `overflowMediaCount` contract: upstream overflow count for the same original share batch,
+ * merged with recomputed overflow via `Math.max`.
  */
 export function hydrateSharePayloadFromSerializedJson(rawJson: string): ShareExtensionPayload {
   if (!rawJson || !rawJson.trim()) {
@@ -505,37 +553,87 @@ export function hydrateSharePayloadFromSerializedJson(rawJson: string): ShareExt
   const title = typeof parsed['title'] === 'string' ? (parsed['title'] as string) : '';
   const text = typeof parsed['text'] === 'string' ? (parsed['text'] as string) : '';
   const url = typeof parsed['url'] === 'string' ? (parsed['url'] as string) : '';
-  const records: ShareRecordInput[] = [];
-  if (title || text || url) {
-    records.push({ title: title, content: text, uri: url });
-  }
+
+  const mergedByKey = new Map<string, ShareRecordInput>();
   const fileNamesByKey = new Map<string, string>();
+  const rejectedFromScan: string[] = [];
+  let scanTruncated = parsed['scanTruncated'] === true;
+  let scannedMedia = 0;
+
+  const noteRejected = (raw: string): void => {
+    const clipped = cleanBoundedText(raw, MAX_SHARE_EXT_URI);
+    if (clipped && !rejectedFromScan.includes(clipped) && rejectedFromScan.length < MAX_SHARE_EXT_RECORDS) {
+      rejectedFromScan.push(clipped);
+    }
+  };
+
+  const considerSerializedMedia = (uri: string, utd: string, fileName: string): void => {
+    const trimmed = uri.trim();
+    if (!trimmed) return;
+    if (isSafeShareHttpUrl(trimmed)) return;
+    if (!isSafeSharedMediaUri(trimmed)) {
+      noteRejected(trimmed);
+      return;
+    }
+    const key = canonicalSharedMediaKey(trimmed);
+    if (!key) {
+      noteRejected(trimmed);
+      return;
+    }
+    const cleanUtd = cleanBoundedText(utd, 128);
+    const cleanName = cleanBoundedText(fileName, 120);
+    const existing = mergedByKey.get(key);
+    if (existing) {
+      if (!existing.utd && cleanUtd) {
+        existing.utd = cleanUtd;
+      }
+    } else {
+      mergedByKey.set(key, { uri: trimmed, utd: cleanUtd, title: '' });
+    }
+    if (cleanName && !fileNamesByKey.has(key)) {
+      fileNamesByKey.set(key, cleanName);
+    }
+  };
+
   const rawItems = parsed['mediaItems'];
   if (Array.isArray(rawItems)) {
-    for (let i = 0; i < rawItems.length && i < MAX_SHARE_EXT_SCAN_RECORDS; i++) {
+    for (let i = 0; i < rawItems.length; i++) {
+      if (scannedMedia >= MAX_SHARE_EXT_SCAN_RECORDS) {
+        scanTruncated = true;
+        break;
+      }
+      scannedMedia++;
       const row = rawItems[i] as Record<string, Object>;
       if (!row || typeof row !== 'object') continue;
       const uri = typeof row['uri'] === 'string' ? (row['uri'] as string) : '';
       const utd = typeof row['utd'] === 'string' ? (row['utd'] as string) : '';
-      const fileName = typeof row['fileName'] === 'string' ? cleanBoundedText(row['fileName'] as string, 120) : '';
-      if (uri) {
-        if (fileName && isSafeSharedMediaUri(uri)) {
-          const key = canonicalSharedMediaKey(uri);
-          if (key && !fileNamesByKey.has(key)) fileNamesByKey.set(key, fileName);
-        }
-        records.push({ uri: uri, utd: utd, title: '' });
-      }
+      const fileName = typeof row['fileName'] === 'string' ? (row['fileName'] as string) : '';
+      if (uri) considerSerializedMedia(uri, utd, fileName);
     }
   }
   const rawUris = parsed['mediaUris'];
   if (Array.isArray(rawUris)) {
-    for (let i = 0; i < rawUris.length && i < MAX_SHARE_EXT_SCAN_RECORDS; i++) {
+    for (let i = 0; i < rawUris.length; i++) {
+      if (scannedMedia >= MAX_SHARE_EXT_SCAN_RECORDS) {
+        scanTruncated = true;
+        break;
+      }
+      scannedMedia++;
       if (typeof rawUris[i] === 'string') {
-        records.push({ uri: rawUris[i] as string, title: '' });
+        considerSerializedMedia(rawUris[i] as string, '', '');
       }
     }
   }
-  const normalized = normalizeShareExtensionPayload(records, url);
+
+  // Keep text/title/URL record outside media scan cap by seeding via fallbackParams when media fills budget.
+  const mediaRecords: ShareRecordInput[] = Array.from(mergedByKey.values());
+  const fallbackParams: Record<string, Object> = {};
+  if (title) fallbackParams['title'] = title;
+  if (text) fallbackParams['text'] = text;
+  if (url) fallbackParams['url'] = url;
+  const normalized = normalizeShareExtensionPayload(mediaRecords, '', fallbackParams);
+  normalized.scanTruncated = normalized.scanTruncated || scanTruncated;
+
   for (let i = 0; i < normalized.mediaItems.length; i++) {
     const key = canonicalSharedMediaKey(normalized.mediaItems[i].uri);
     const preserved = key ? fileNamesByKey.get(key) : undefined;
@@ -543,11 +641,19 @@ export function hydrateSharePayloadFromSerializedJson(rawJson: string): ShareExt
       normalized.mediaItems[i].fileName = preserved;
     }
   }
+
+  for (let i = 0; i < rejectedFromScan.length && normalized.rejectedUris.length < MAX_SHARE_EXT_RECORDS; i++) {
+    if (!normalized.rejectedUris.includes(rejectedFromScan[i])) {
+      normalized.rejectedUris.push(rejectedFromScan[i]);
+    }
+  }
   const rawRejected = parsed['rejectedUris'];
   if (Array.isArray(rawRejected)) {
     for (let i = 0; i < rawRejected.length && normalized.rejectedUris.length < MAX_SHARE_EXT_RECORDS; i++) {
       if (typeof rawRejected[i] !== 'string') continue;
-      const clipped = cleanBoundedText(rawRejected[i] as string, MAX_SHARE_EXT_URI);
+      const candidate = (rawRejected[i] as string).trim();
+      if (!candidate || isSafeShareHttpUrl(candidate) || isSafeSharedMediaUri(candidate)) continue;
+      const clipped = cleanBoundedText(candidate, MAX_SHARE_EXT_URI);
       if (clipped && !normalized.rejectedUris.includes(clipped)) {
         normalized.rejectedUris.push(clipped);
       }

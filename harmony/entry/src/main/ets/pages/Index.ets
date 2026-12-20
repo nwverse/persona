@@ -2779,7 +2779,7 @@ struct Index {
       closeOverlays: (): void => { this.spacesShown = false; this.phoneSettingsShown = false; },
       openPickedChat: (row: ResourceRow): void => this.openPickedChat(row),
       openSpace: (space: string): void => this.openSpace(space),
-      switchFoldWorkbenchTab: (tab: number): void => this.switchFoldWorkbenchTab(tab)
+      switchFoldWorkbenchTab: (tab: number): void => this.switchFoldWorkbenchTab(tab), setFoldInspectorOpen: (open: boolean): void => this.setFoldInspectorOpen(open), setFoldWorkbenchTab: (tab: number): void => { this.persistFoldWorkbenchTab(tab); this.foldWorkbenchTabSignal++; }
     });
   }
   @Monitor('model.connected', 'model.demo', 'model.ready', 'model.pendingShareTodoRevision')

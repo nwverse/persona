@@ -21,7 +21,6 @@ export interface ContinuationState {
   draftPreview: string;
   workbenchTab: number;
   inspectorOpen: boolean;
-  focusId: string;
   demoMode: boolean;
   profileScope: string;
   managerId: string;
@@ -38,7 +37,6 @@ export interface ContinuationStateInput {
   draftPreview?: string;
   workbenchTab?: number;
   inspectorOpen?: boolean;
-  focusId?: string;
   demoMode?: boolean;
   profileScope?: string;
   managerId?: string;
@@ -78,36 +76,72 @@ const CONTINUATION_SENSITIVE_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i
 ];
 
-function stripControlCharsForScan(raw: string): string {
-  return raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+const CONTROL_AND_INVISIBLE_RE: RegExp = /[\u0000-\u001f\u007f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+const PERCENT_BYTES_RE: RegExp = /(?:%[0-9A-Fa-f]{2})+/g;
+const STRICT_SCOPE_FORBIDDEN_RE: RegExp = /[\u0000-\u0020\u007f]|:\/\/|[@?=#\s]/;
+const STRICT_SCOPE_KEYWORD_RE: RegExp = /\b(?:bearer|token|password|passwd|pwd|passcode|secret|cookie|auth|apikey|api_key|api-key)\b/i;
+
+function stripControlAndInvisible(raw: string): string {
+  return raw.replace(CONTROL_AND_INVISIBLE_RE, '');
 }
 
-/**
- * Check both raw text and control-char-stripped/whitespace-collapsed text BEFORE truncation
- * so credentials split by control bytes or placed past max length are rejected fail-closed.
- */
-export function containsSensitiveContinuationText(raw: string): boolean {
-  if (!raw) return false;
-  const stripped = stripControlCharsForScan(raw);
-  const collapsed = stripped.replace(/\s+/g, ' ');
+function collapseSpaceAndInvisible(raw: string): string {
+  return raw.replace(CONTROL_AND_INVISIBLE_RE, ' ').replace(/\s+/g, ' ');
+}
+
+function decodePercentSafe(raw: string): string {
+  let current = raw;
+  for (let pass = 0; pass < 4; pass++) {
+    const next = current.replace(PERCENT_BYTES_RE, (chunk: string): string => {
+      try {
+        return decodeURIComponent(chunk);
+      } catch (_) {
+        return chunk;
+      }
+    });
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function matchesAnySensitivePattern(candidate: string): boolean {
   for (let i = 0; i < CONTINUATION_SENSITIVE_PATTERNS.length; i++) {
-    const re = CONTINUATION_SENSITIVE_PATTERNS[i];
-    if (re.test(raw) || re.test(stripped) || re.test(collapsed)) return true;
+    if (CONTINUATION_SENSITIVE_PATTERNS[i].test(candidate)) return true;
   }
   return false;
 }
 
-function sanitizeIdField(value: Object | string | undefined): string {
-  if (typeof value !== 'string') return '';
-  if (containsSensitiveContinuationText(value)) return '';
-  let clean = '';
-  for (let i = 0; i < value.length && clean.length < CONTINUATION_MAX_ID_LEN; i++) {
-    const code = value.charCodeAt(i);
-    if (code >= 0x20 && code !== 0x7f) {
-      clean += value.charAt(i);
-    }
+/**
+ * Check raw, control/invisible-stripped, whitespace-collapsed, and percent-decoded
+ * representations BEFORE truncation so split, invisible-char, encoded, or trailing
+ * credentials are rejected fail-closed.
+ */
+export function containsSensitiveContinuationText(raw: string): boolean {
+  if (!raw) return false;
+  const decoded = decodePercentSafe(raw);
+  const forms: readonly string[] = [
+    raw,
+    stripControlAndInvisible(raw),
+    collapseSpaceAndInvisible(raw),
+    decoded,
+    stripControlAndInvisible(decoded),
+    collapseSpaceAndInvisible(decoded)
+  ];
+  for (let i = 0; i < forms.length; i++) {
+    if (matchesAnySensitivePattern(forms[i])) return true;
   }
-  return clean.trim();
+  return false;
+}
+
+function validateStrictId(value: Object | string | undefined): string | undefined {
+  if (value === undefined || value === '') return '';
+  if (typeof value !== 'string') return undefined;
+  if (value !== value.trim()) return undefined;
+  if (value.length > CONTINUATION_MAX_ID_LEN) return undefined;
+  if (/[\u0000-\u001f\u007f]/.test(value)) return undefined;
+  if (containsSensitiveContinuationText(value)) return undefined;
+  return value;
 }
 
 function sanitizeDraftPreview(value: Object | string | undefined): string {
@@ -125,21 +159,15 @@ function sanitizeDraftPreview(value: Object | string | undefined): string {
   return clean;
 }
 
-function sanitizeScopeField(value: Object | string | undefined, maxLen: number): string {
-  if (typeof value !== 'string') return '';
-  const trimmed = value.trim();
-  if (!trimmed) return '';
-  if (/:\/\/|[@?=#\s]/.test(trimmed)) return '';
-  if (/\b(?:bearer|token|password|passwd|pwd|passcode|secret|cookie|auth|apikey|api_key|api-key)\b/i.test(trimmed)) return '';
-  if (containsSensitiveContinuationText(value)) return '';
-  let clean = '';
-  for (let i = 0; i < trimmed.length && clean.length < maxLen; i++) {
-    const code = trimmed.charCodeAt(i);
-    if (code >= 0x21 && code !== 0x7f) {
-      clean += trimmed.charAt(i);
-    }
-  }
-  return clean;
+function validateStrictScope(value: Object | string | undefined, maxLen: number): string | undefined {
+  if (value === undefined || value === '') return '';
+  if (typeof value !== 'string') return undefined;
+  if (value !== value.trim()) return undefined;
+  if (value.length > maxLen) return undefined;
+  if (STRICT_SCOPE_FORBIDDEN_RE.test(value)) return undefined;
+  if (STRICT_SCOPE_KEYWORD_RE.test(value)) return undefined;
+  if (containsSensitiveContinuationText(value)) return undefined;
+  return value;
 }
 
 function sanitizeRouteKind(value: Object | string | undefined): string {
@@ -164,7 +192,6 @@ function hasRestorableContent(state: ContinuationState): boolean {
     state.draftPreview.trim().length > 0 ||
     state.workbenchTab > 0 ||
     state.inspectorOpen ||
-    state.focusId.length > 0 ||
     state.demoMode;
 }
 
@@ -173,31 +200,56 @@ export function buildContinuationState(input: ContinuationStateInput | Record<st
   const versionRaw = rec['version'];
   let version = CONTINUATION_STATE_VERSION;
   if (versionRaw !== undefined) {
-    if (typeof versionRaw !== 'number' || !Number.isFinite(versionRaw)) {
+    if (
+      typeof versionRaw !== 'number' ||
+      !Number.isInteger(versionRaw) ||
+      versionRaw < 1 ||
+      versionRaw > CONTINUATION_STATE_VERSION
+    ) {
       return undefined;
     }
-    const parsedVersion = Math.floor(versionRaw);
-    if (parsedVersion < 1 || parsedVersion > CONTINUATION_STATE_VERSION) {
-      return undefined;
-    }
-    version = parsedVersion;
+    version = versionRaw;
   }
   const demoMode = rec['demoMode'] === true;
-  const rawScope = sanitizeScopeField(rec['profileScope'], CONTINUATION_MAX_PROFILE_SCOPE_LEN);
-  const rawManager = sanitizeScopeField(rec['managerId'], CONTINUATION_MAX_MANAGER_ID_LEN);
+  let profileScope = 'demo';
+  let managerId = '';
+  if (!demoMode) {
+    const validScope = validateStrictScope(rec['profileScope'], CONTINUATION_MAX_PROFILE_SCOPE_LEN);
+    const validManager = validateStrictScope(rec['managerId'], CONTINUATION_MAX_MANAGER_ID_LEN);
+    if (validScope === undefined || validManager === undefined) return undefined;
+    if (validManager.length > 0 && validScope.length === 0) return undefined;
+    profileScope = validScope;
+    managerId = validManager;
+  }
+  const machineId = validateStrictId(rec['machineId']);
+  const sessionId = validateStrictId(rec['sessionId']);
+  if (machineId === undefined || sessionId === undefined) return undefined;
+  const routeKind = sanitizeRouteKind(rec['routeKind']);
+  const draftPreview = sanitizeDraftPreview(rec['draftPreview']);
+  if (
+    !demoMode &&
+    version >= 2 &&
+    profileScope.length === 0 &&
+    (draftPreview.length > 0 ||
+      machineId.length > 0 ||
+      sessionId.length > 0 ||
+      routeKind === 'session' ||
+      routeKind === 'conversation')
+  ) {
+    return undefined;
+  }
   const state: ContinuationState = {
     version: version,
     section: clampInt(rec['section'], 0, CONTINUATION_MAX_SECTION, 0),
-    routeKind: sanitizeRouteKind(rec['routeKind']),
-    machineId: sanitizeIdField(rec['machineId']),
-    sessionId: sanitizeIdField(rec['sessionId']),
-    draftPreview: sanitizeDraftPreview(rec['draftPreview']),
+    routeKind: routeKind,
+    machineId: machineId,
+    sessionId: sessionId,
+    draftPreview: draftPreview,
     workbenchTab: clampInt(rec['workbenchTab'], 0, CONTINUATION_MAX_WORKBENCH_TAB, 0),
     inspectorOpen: rec['inspectorOpen'] === true,
-    focusId: sanitizeIdField(rec['focusId']),
     demoMode: demoMode,
-    profileScope: demoMode ? 'demo' : rawScope,
-    managerId: demoMode ? '' : rawManager
+    profileScope: profileScope,
+    managerId: managerId
   };
   return hasRestorableContent(state) ? state : undefined;
 }

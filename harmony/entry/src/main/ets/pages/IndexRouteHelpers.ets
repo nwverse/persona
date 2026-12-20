@@ -314,6 +314,8 @@ export interface IndexContinuationHost {
   openPickedChat: (row: ResourceRow) => void;
   openSpace: (space: string) => void;
   switchFoldWorkbenchTab: (tab: number) => void;
+  setFoldInspectorOpen?: (open: boolean) => void;
+  setFoldWorkbenchTab?: (tab: number) => void;
 }
 
 export function dispatchPendingContinuation(host: IndexContinuationHost): void {
@@ -326,6 +328,7 @@ export function dispatchPendingContinuation(host: IndexContinuationHost): void {
     return;
   }
   const isDemo = model.demo;
+  const isMultiManager = Array.isArray(model.managers) && model.managers.length > 1;
   if (state.demoMode) {
     if (!isDemo && !!model.profile.id) {
       model.pendingContinuation = '';
@@ -334,10 +337,12 @@ export function dispatchPendingContinuation(host: IndexContinuationHost): void {
     }
     if (!isDemo && !model.profile.id) model.useDemo();
   } else {
-    if (isDemo ||
-      (!!state.managerId && !state.profileScope) ||
-      (!!state.profileScope && !!model.profile.id && model.profile.id !== state.profileScope) ||
-      (!!state.managerId && !!model.profile.id && model.profile.manager !== state.managerId)) {
+    const mismatchProfile = !state.profileScope || (!!model.profile.id && model.profile.id !== state.profileScope);
+    const mismatchManager = state.version >= 2
+      ? (!!model.profile.id && state.managerId !== model.profile.manager)
+      : ((!!state.managerId && !!model.profile.id && model.profile.manager !== state.managerId) ||
+        (!state.managerId && isMultiManager));
+    if (isDemo || mismatchProfile || mismatchManager) {
       model.pendingContinuation = '';
       model.clearPendingContinuationDraft();
       return;
@@ -347,8 +352,8 @@ export function dispatchPendingContinuation(host: IndexContinuationHost): void {
   const currentScope = model.demo ? 'demo' : model.profile.id;
   const currentManager = model.demo ? '' : model.profile.manager;
   if (!state.demoMode &&
-    ((state.profileScope && currentScope !== state.profileScope) ||
-      (state.managerId && currentManager !== state.managerId))) {
+    (currentScope !== state.profileScope ||
+      (state.version >= 2 ? state.managerId !== currentManager : (!state.managerId && isMultiManager) || (!!state.managerId && state.managerId !== currentManager)))) {
     model.pendingContinuation = '';
     model.clearPendingContinuationDraft();
     return;
@@ -362,6 +367,10 @@ export function dispatchPendingContinuation(host: IndexContinuationHost): void {
     if (space === 'knowledge' && !model.knowledgePageVisible()) return 'persona';
     return space;
   };
+  const explicitChatTarget = state.routeKind === 'session' ||
+    state.routeKind === 'conversation' ||
+    state.machineId.length > 0 ||
+    state.sessionId.length > 0;
   let matchedTarget: ResourceRow | undefined = undefined;
   if ((state.routeKind === 'session' || state.routeKind === 'conversation') && state.machineId && state.sessionId) {
     const pool = state.routeKind === 'session' ? model.sessions : model.conversations;
@@ -385,10 +394,17 @@ export function dispatchPendingContinuation(host: IndexContinuationHost): void {
     host.openSpace('overview');
   } else if (state.routeKind === 'resources') {
     host.openSpace('resources');
+  } else if (explicitChatTarget) {
+    // Never fall back an unresolved session/conversation draft into the main conversation.
+    model.clearPendingContinuationDraft();
+    const fallbackSpace = state.routeKind === 'session' ? 'agents' :
+      state.routeKind === 'conversation' ? 'persona' :
+        (state.section >= 0 && state.section < sectionSpaces.length ? guardHiddenSpace(sectionSpaces[state.section]) : 'persona');
+    host.openSpace(fallbackSpace);
   } else if (state.section >= 0 && state.section < sectionSpaces.length) {
     const targetSpace = guardHiddenSpace(sectionSpaces[state.section]);
     if (state.draftPreview && state.section === 0 && targetSpace === 'persona') {
-      if (model.selected.id && model.selected.id === model.mainId && !model.draftLoading) {
+      if (model.mainId && model.selected.id && model.selected.id === model.mainId && !model.draftLoading) {
         if (!model.draft.trim()) model.updateDraft(state.draftPreview);
       } else if (model.mainId) {
         model.setPendingContinuationDraft(currentScope, model.mainMachineId, model.mainId, state.draftPreview, currentManager);
@@ -396,8 +412,18 @@ export function dispatchPendingContinuation(host: IndexContinuationHost): void {
     }
     host.openSpace(targetSpace);
   }
-  if (host.supportsFoldInspector && (state.workbenchTab > 0 || state.inspectorOpen || state.routeKind === 'swarm')) {
-    host.switchFoldWorkbenchTab(state.workbenchTab);
+  if (host.supportsFoldInspector) {
+    if (state.version >= 2) {
+      const shouldOpen = state.inspectorOpen || state.routeKind === 'swarm';
+      if (host.setFoldWorkbenchTab && host.setFoldInspectorOpen) {
+        host.setFoldWorkbenchTab(state.workbenchTab);
+        host.setFoldInspectorOpen(shouldOpen);
+      } else if (shouldOpen) {
+        host.switchFoldWorkbenchTab(state.workbenchTab);
+      }
+    } else if (state.workbenchTab > 0) {
+      host.switchFoldWorkbenchTab(state.workbenchTab);
+    }
   }
 }
 
@@ -781,6 +807,7 @@ export async function runIndexApplyShareHandoff(
   host: IndexShareHandoffHost,
   handoff: ShareHandoffEnvelope
 ): Promise<void> {
+  if (!handoff || handoff.autoSend !== false) return;
   if (handoff.targetManagerId && !handoff.targetProfileId) return;
   const initialOwner = host.currentModel();
   if (handoff.targetProfileId) {
@@ -788,6 +815,8 @@ export async function runIndexApplyShareHandoff(
     if (!switched) return;
   }
   const targetOwner = host.currentModel();
+  if (handoff.targetProfileId && (targetOwner.demo || targetOwner.profile.id !== handoff.targetProfileId)) return;
+  if (handoff.targetManagerId && (targetOwner.demo || targetOwner.profile.manager !== handoff.targetManagerId)) return;
   const scope = targetOwner.scope();
   const generation = targetOwner.connectionGeneration();
   const profileScope = targetOwner.demo ? 'demo' : targetOwner.profile.id;

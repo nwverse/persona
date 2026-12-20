@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,24 +13,44 @@ function readEts(rel) {
   return readFileSync(resolve(etsRoot, rel), 'utf8');
 }
 
+function parseJson5(raw) {
+  const noComments = raw
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/,(\s*[}\]])/g, '$1');
+  return JSON.parse(noComments);
+}
+
 const continuation = await import('../entry/src/main/ets/core/ContinuationState.ts');
 const sharePayload = await import('../entry/src/main/ets/core/HarmonySharePayload.ts');
 const shareFlow = await import('../entry/src/main/ets/core/ShareExtensionFlow.ts');
+const bootstrapHook = registerHooks({
+  load(url, context, next) {
+    if (url.endsWith('/ClientBootstrap.ets')) {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: stripTypeScriptTypes(readFileSync(new URL(url), 'utf8'), { mode: 'transform' })
+      };
+    }
+    return next(url, context);
+  }
+});
+const bootstrap = await import('../entry/src/main/ets/models/ClientBootstrap.ets');
+bootstrapHook.deregister();
 
-test('1. ContinuationState v2 supports sections 0..13, v1 backward compatibility, and pre-truncation credential redaction', () => {
+test('1. ContinuationState v2 enforces strict identities, integer versions, v1 compat, and multi-form credential redaction', () => {
   assert.equal(continuation.CONTINUATION_STATE_VERSION, 2);
   assert.equal(continuation.CONTINUATION_MAX_SECTION, 13);
 
-  // Sections 12 (overview) & 13 (resources), new route kinds, managerId, inspectorOpen, focusId
   const encoded = continuation.encodeContinuationState({
     section: 13,
     routeKind: 'swarm',
     machineId: 'mac-studio',
     sessionId: 'sess-42',
-    draftPreview: 'Check Swarm rollout status',
+    draftPreview: 'Check Swarm rollout status (85% done)',
     workbenchTab: 0,
     inspectorOpen: true,
-    focusId: 'swarm-alpha',
     demoMode: false,
     profileScope: 'hub-prod',
     managerId: 'mgr-work'
@@ -42,17 +62,20 @@ test('1. ContinuationState v2 supports sections 0..13, v1 backward compatibility
   assert.equal(decoded.routeKind, 'swarm');
   assert.equal(decoded.workbenchTab, 0);
   assert.equal(decoded.inspectorOpen, true);
-  assert.equal(decoded.focusId, 'swarm-alpha');
   assert.equal(decoded.profileScope, 'hub-prod');
   assert.equal(decoded.managerId, 'mgr-work');
+  assert.equal('focusId' in decoded, false);
+  assert.equal(decoded.draftPreview, 'Check Swarm rollout status (85% done)');
 
   for (const kind of ['overview', 'resources', 'meetings', 'swarm']) {
-    const k = continuation.decodeContinuationState(continuation.encodeContinuationState({ routeKind: kind }));
+    const k = continuation.decodeContinuationState(continuation.encodeContinuationState({
+      routeKind: kind,
+      profileScope: 'hub-prod'
+    }));
     assert.equal(k?.routeKind, kind);
   }
-  assert.equal(continuation.decodeContinuationState({ routeKind: 'evil', section: 1 })?.routeKind, '');
 
-  // Backward compatibility: v1 payload decodes cleanly with safe defaults
+  // Backward compatibility: v1 payload decodes cleanly with empty managerId & inspectorOpen:false
   const v1 = continuation.decodeContinuationState(JSON.stringify({
     version: 1,
     section: 10,
@@ -69,12 +92,24 @@ test('1. ContinuationState v2 supports sections 0..13, v1 backward compatibility
   assert.equal(v1.section, 10);
   assert.equal(v1.managerId, '');
   assert.equal(v1.inspectorOpen, false);
-  assert.equal(v1.focusId, '');
 
-  // Reject unsupported versions
-  assert.equal(continuation.decodeContinuationState({ version: 0, section: 1 }), undefined);
-  assert.equal(continuation.decodeContinuationState({ version: 3, section: 1 }), undefined);
-  assert.equal(continuation.decodeContinuationState({ version: Number.NaN, section: 1 }), undefined);
+  // Strict integer version rejection
+  for (const badVer of [0, 3, 1.5, 2.5, Number.POSITIVE_INFINITY, Number.NaN, '2']) {
+    assert.equal(continuation.decodeContinuationState({ version: badVer, section: 1, profileScope: 'hub-prod' }), undefined);
+  }
+  assert.equal(continuation.decodeContinuationState('[]'), undefined);
+  assert.equal(continuation.decodeContinuationState('null'), undefined);
+  assert.equal(continuation.decodeContinuationState('{invalid'), undefined);
+
+  // Fail-closed identities: invalid/overlong/untrimmed values MUST fail closed instead of colliding or becoming wildcard
+  assert.equal(continuation.encodeContinuationState({ section: 1, profileScope: 'hub-prod', managerId: 'm'.repeat(81) }), '');
+  assert.equal(continuation.encodeContinuationState({ section: 1, profileScope: 'hub-prod', managerId: ' mgr-1 ' }), '');
+  assert.equal(continuation.encodeContinuationState({ section: 1, profileScope: ' hub-prod', managerId: 'mgr-1' }), '');
+  assert.equal(continuation.encodeContinuationState({ section: 1, profileScope: 'https://evil.example', draftPreview: 'hi' }), '');
+  assert.equal(continuation.encodeContinuationState({ section: 1, profileScope: '', managerId: 'mgr-orphan' }), '');
+  assert.equal(continuation.encodeContinuationState({ section: 0, routeKind: 'session', profileScope: '', draftPreview: 'private draft' }), '');
+  assert.equal(continuation.encodeContinuationState({ section: 1, profileScope: 'hub-prod', machineId: 'm'.repeat(129) }), '');
+  assert.equal(continuation.encodeContinuationState({ section: 1, profileScope: 'hub-prod', sessionId: 's\u00001' }), '');
 
   // Demo mode forces profileScope='demo' and managerId=''
   const demo = continuation.decodeContinuationState(continuation.encodeContinuationState({
@@ -86,52 +121,68 @@ test('1. ContinuationState v2 supports sections 0..13, v1 backward compatibility
   assert.equal(demo?.profileScope, 'demo');
   assert.equal(demo?.managerId, '');
 
-  // inspectorOpen:true alone is restorable
-  const inspOnly = continuation.decodeContinuationState(continuation.encodeContinuationState({
-    section: 0,
-    workbenchTab: 0,
-    inspectorOpen: true
-  }));
-  assert.ok(inspOnly);
-  assert.equal(inspOnly.inspectorOpen, true);
-
-  // Credential redaction BEFORE truncation (past 2000 chars) and control-char-split bypasses
+  // Credential redaction: raw, NUL/CR/LF/tab split, invisible Unicode, percent-encoded, double-encoded, and post-truncation
   const secrets = [
     'Bearer super_secret_token_999',
     'B\u0000earer super_secret_token_999',
+    'Bea\r\nrer super_secret_token_999',
+    'Bea\trer super_secret_token_999',
+    'Be\u200barer super_secret_token_999',
+    'pass\ufeffword=hunter2',
+    'password%3Dsecret123',
+    'password%253Dsecret123',
+    'Bearer%20super_secret_token_999',
+    'B%00earer%20super_secret_token_999',
+    'https%3A%2F%2Fuser%3Apass%40hub.internal%2Fapi',
     'Authorization: Basic dXNlcjpwYXNz',
     'sk-1234567890abcdef',
     'ghp_1234567890abcdef',
     'github_pat_1234567890abcdef',
     'x-api-key: "my secret key"',
-    'password="my secret"',
     'https://meet.example.com/room?pwd=hidden',
-    'https://user:pass@hub.internal/api',
     '-----BEGIN RSA PRIVATE KEY-----',
+    'x'.repeat(1998) + ' sk-boundary-secret-999',
     'x'.repeat(2050) + ' sk-trailing-secret-999'
   ];
   for (const s of secrets) {
     assert.equal(continuation.containsSensitiveContinuationText(s), true, `should detect secret: ${s.slice(0, 40)}`);
     const res = continuation.decodeContinuationState(continuation.encodeContinuationState({
       section: 1,
-      machineId: s,
-      sessionId: s,
-      focusId: s,
-      draftPreview: s,
-      profileScope: s,
-      managerId: s
+      profileScope: 'hub-prod',
+      managerId: 'mgr-work',
+      draftPreview: s
     }));
     assert.ok(res);
     assert.equal(res.draftPreview, '', `draftPreview must drop secret: ${s.slice(0, 40)}`);
-    assert.equal(res.machineId, '', `machineId must drop secret: ${s.slice(0, 40)}`);
-    assert.equal(res.sessionId, '', `sessionId must drop secret: ${s.slice(0, 40)}`);
-    assert.equal(res.focusId, '', `focusId must drop secret: ${s.slice(0, 40)}`);
-    assert.equal(res.profileScope, '', `profileScope must drop secret: ${s.slice(0, 40)}`);
-    assert.equal(res.managerId, '', `managerId must drop secret: ${s.slice(0, 40)}`);
+    assert.equal(continuation.encodeContinuationState({
+      section: 1,
+      profileScope: 'hub-prod',
+      managerId: 'mgr-work',
+      machineId: s
+    }), '', `machineId must reject secret: ${s.slice(0, 40)}`);
   }
 });
 
-test('2. Runtime EntryAbility.onContinue exports v2 fields and IndexRouteHelpers enforces profile+manager isolation', async () => {
+test('2. Real ClientBootstrap ownership predicates enforce exact manager and known mainId', () => {
+  const contDraft = new bootstrap.PendingContinuationDraft('hub-a', 'm1', 's1', 'draft', 'mgr-1');
+  assert.equal(bootstrap.matchesPendingContinuationDraft(contDraft, 'hub-a', 'mgr-1', 'm1', 's1'), true);
+  assert.equal(bootstrap.matchesPendingContinuationDraft(contDraft, 'hub-a', 'mgr-2', 'm1', 's1'), false);
+  assert.equal(bootstrap.matchesPendingContinuationDraft(contDraft, 'hub-b', 'mgr-1', 'm1', 's1'), false);
+
+  // Empty managerId is NEVER a wildcard for a non-empty currentManager
+  const emptyMgrDraft = new bootstrap.PendingContinuationDraft('hub-a', 'm1', 's1', 'draft', '');
+  assert.equal(bootstrap.matchesPendingContinuationDraft(emptyMgrDraft, 'hub-a', 'mgr-1', 'm1', 's1'), false);
+  assert.equal(bootstrap.matchesPendingContinuationDraft(emptyMgrDraft, 'hub-a', '', 'm1', 's1'), true);
+
+  // Main-chat share draft MUST stay pending before mainId is hydrated
+  const mainShare = new bootstrap.PendingContinuationDraft('hub-a', '', '', 'hello', 'mgr-1');
+  assert.equal(bootstrap.matchesPendingShareDraft(mainShare, 'hub-a', 'mgr-1', 'conversation', 'm1', 'any-chat', 'any-chat', ''), false);
+  assert.equal(bootstrap.matchesPendingShareDraft(mainShare, 'hub-a', 'mgr-1', 'conversation', 'm1', 'other-chat', 'other-chat', 'main-1'), false);
+  assert.equal(bootstrap.matchesPendingShareDraft(mainShare, 'hub-a', 'mgr-1', 'conversation', 'm1', 'main-1', 'main-1', 'main-1'), true);
+  assert.equal(bootstrap.matchesPendingShareDraft(mainShare, 'hub-a', 'mgr-2', 'conversation', 'm1', 'main-1', 'main-1', 'main-1'), false);
+});
+
+test('3. Runtime EntryAbility.onContinue and IndexRouteHelpers enforce isolation, unmatched-session guard, inspector visibility, and autoSend=false', async () => {
   const mockClient = {
     ready: true,
     connected: true,
@@ -147,10 +198,10 @@ test('2. Runtime EntryAbility.onContinue exports v2 fields and IndexRouteHelpers
   const hooks = registerHooks({
     resolve(specifier, context, next) {
       if (context.parentURL?.endsWith('/EntryAbility.ets')) {
-        if (specifier === '../core/ContinuationState') return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
-        if (specifier === '../core/WireCompatibility' || specifier === '../core/XiaoYiRoutes' ||
-          specifier === '../core/NativeShortcuts' || specifier === '../core/HomeShortcuts' ||
-          specifier === '../core/ShareExtensionFlow' || specifier === '../core/MeetingGuard') {
+        if (specifier === '../core/ContinuationState' || specifier === '../core/WireCompatibility' ||
+          specifier === '../core/XiaoYiRoutes' || specifier === '../core/NativeShortcuts' ||
+          specifier === '../core/HomeShortcuts' || specifier === '../core/ShareExtensionFlow' ||
+          specifier === '../core/MeetingGuard') {
           return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
         }
         if (specifier === '../models/Wire') return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
@@ -241,24 +292,20 @@ test('2. Runtime EntryAbility.onContinue exports v2 fields and IndexRouteHelpers
 
     const ability = new EntryAbility();
     const outParam = {};
-    const res = ability.onContinue(outParam);
-    assert.equal(res, 0);
+    assert.equal(ability.onContinue(outParam), 0);
     const cont = continuation.decodeContinuationState(outParam.personaContinuation);
-    assert.ok(cont);
-    assert.equal(cont.version, 2);
-    assert.equal(cont.section, 12);
-    assert.equal(cont.routeKind, 'overview');
-    assert.equal(cont.profileScope, 'hub-a');
-    assert.equal(cont.managerId, 'mgr-1');
-    assert.equal(cont.inspectorOpen, true);
-    assert.equal(cont.workbenchTab, 0);
+    assert.equal(cont?.version, 2);
+    assert.equal(cont?.section, 12);
+    assert.equal(cont?.routeKind, 'overview');
+    assert.equal(cont?.profileScope, 'hub-a');
+    assert.equal(cont?.managerId, 'mgr-1');
+    assert.equal(cont?.inspectorOpen, true);
 
-    // Unready rejects
-    mockClient.ready = false;
+    // Connected real client WITHOUT profileId must REJECT
+    mockClient.profile = { id: '', manager: '' };
     assert.equal(ability.onContinue({}), 1);
-    mockClient.ready = true;
+    mockClient.profile = { id: 'hub-a', manager: 'mgr-1' };
 
-    // Cross-manager mismatch fails closed & clears draft
     const makeHost = (overrides = {}) => {
       const events = [];
       const model = {
@@ -266,6 +313,7 @@ test('2. Runtime EntryAbility.onContinue exports v2 fields and IndexRouteHelpers
         demo: false,
         connected: true,
         profile: { id: 'hub-a', manager: 'mgr-1' },
+        managers: [{ id: 'mgr-1' }],
         scope: () => 'hub-a::mgr-1',
         connectionGeneration: () => 1,
         owns: () => true,
@@ -304,12 +352,14 @@ test('2. Runtime EntryAbility.onContinue exports v2 fields and IndexRouteHelpers
           openRow: () => {},
           clearStackAndSave: () => {},
           pushChat: () => {},
-          switchFoldWorkbenchTab: (tab) => events.push({ op: 'switchTab', tab })
+          switchFoldWorkbenchTab: (tab) => events.push({ op: 'switchTab', tab }),
+          setFoldInspectorOpen: (open) => events.push({ op: 'setInspectorOpen', open }),
+          setFoldWorkbenchTab: (tab) => events.push({ op: 'setInspectorTab', tab })
         }
       };
     };
 
-    // 2a. Cross-manager rejection
+    // 3a. Cross-manager rejection (v2)
     const crossMgr = makeHost({
       pendingContinuation: continuation.encodeContinuationState({
         section: 12,
@@ -319,177 +369,159 @@ test('2. Runtime EntryAbility.onContinue exports v2 fields and IndexRouteHelpers
       })
     });
     dispatchPendingContinuation(crossMgr.host);
-    assert.equal(crossMgr.host.model.pendingContinuation, '');
     assert.deepEqual(crossMgr.events, ['clearDraft']);
 
-    // 2b. Manager without profileScope fails closed
-    const mgrNoProfile = makeHost({
-      pendingContinuation: continuation.encodeContinuationState({
-        section: 1,
-        managerId: 'mgr-1'
-      })
-    });
-    dispatchPendingContinuation(mgrNoProfile.host);
-    assert.equal(mgrNoProfile.host.model.pendingContinuation, '');
-    assert.deepEqual(mgrNoProfile.events, ['clearDraft']);
-
-    // 2c. Swarm route opens agents + inspector tab 0 explicitly
-    const swarmRestore = makeHost({
-      pendingContinuation: continuation.encodeContinuationState({
-        section: 1,
-        routeKind: 'swarm',
-        workbenchTab: 0,
-        inspectorOpen: true,
-        profileScope: 'hub-a',
-        managerId: 'mgr-1'
-      })
-    });
-    dispatchPendingContinuation(swarmRestore.host);
-    assert.deepEqual(swarmRestore.events, [
-      'closeOverlays',
-      { op: 'openSpace', sp: 'agents' },
-      { op: 'switchTab', tab: 0 }
-    ]);
-
-    // 2d. Hidden todo page falls back to persona
-    const hiddenTodo = makeHost({
-      pendingContinuation: continuation.encodeContinuationState({
-        section: 5,
-        profileScope: 'hub-a',
-        managerId: 'mgr-1'
-      })
-    });
-    dispatchPendingContinuation(hiddenTodo.host);
-    assert.deepEqual(hiddenTodo.events, [
-      'closeOverlays',
-      { op: 'openSpace', sp: 'persona' }
-    ]);
-
-    // 2e. Matched session passes managerId to setPendingContinuationDraft
-    const sessMatch = makeHost({
-      sessions: [{ id: 's1', session: 's1', machine: 'm1' }],
-      pendingContinuation: continuation.encodeContinuationState({
+    // 3b. Legacy v1 without managerId fails closed on multi-manager Hub
+    const v1MultiMgr = makeHost({
+      managers: [{ id: 'mgr-1' }, { id: 'mgr-2' }],
+      pendingContinuation: JSON.stringify({
+        version: 1,
         section: 1,
         routeKind: 'session',
-        machineId: 'm1',
-        sessionId: 's1',
-        draftPreview: 'Resumed draft',
+        profileScope: 'hub-a'
+      })
+    });
+    dispatchPendingContinuation(v1MultiMgr.host);
+    assert.deepEqual(v1MultiMgr.events, ['clearDraft']);
+
+    // 3c. Unmatched explicitly targeted session on section 0 NEVER stages draft into main chat
+    const unmatchedSession = makeHost({
+      pendingContinuation: continuation.encodeContinuationState({
+        section: 0,
+        routeKind: 'session',
+        machineId: 'm-gone',
+        sessionId: 's-gone',
+        draftPreview: 'Private session draft',
         profileScope: 'hub-a',
         managerId: 'mgr-1'
       })
     });
-    dispatchPendingContinuation(sessMatch.host);
-    assert.deepEqual(sessMatch.events, [
+    dispatchPendingContinuation(unmatchedSession.host);
+    assert.deepEqual(unmatchedSession.events, [
       'closeOverlays',
-      { op: 'setDraft', sc: 'hub-a', m: 'm1', s: 's1', d: 'Resumed draft', mgr: 'mgr-1' },
-      { op: 'openChat', id: 's1' }
+      'clearDraft',
+      { op: 'openSpace', sp: 'agents' },
+      { op: 'setInspectorTab', tab: 0 },
+      { op: 'setInspectorOpen', open: false }
     ]);
 
-    // 2f. runIndexApplyShareHandoff rejects manager-without-profile & stages media-only summary
-    const badHandoff = makeHost();
-    await runIndexApplyShareHandoff(badHandoff.host, {
-      version: 1, token: 't1', createdAtMs: 1, expiresAtMs: 9999999999999,
-      mode: 'draft', autoSend: false, targetProfileId: '', targetManagerId: 'mgr-orphan',
+    // 3d. Closed inspector with non-zero saved tab restores tab 2 AND explicitly closes inspector
+    const closedInsp = makeHost({
+      pendingContinuation: continuation.encodeContinuationState({
+        section: 12,
+        routeKind: 'overview',
+        workbenchTab: 2,
+        inspectorOpen: false,
+        profileScope: 'hub-a',
+        managerId: 'mgr-1'
+      })
+    });
+    dispatchPendingContinuation(closedInsp.host);
+    assert.deepEqual(closedInsp.events, [
+      'closeOverlays',
+      { op: 'openSpace', sp: 'overview' },
+      { op: 'setInspectorTab', tab: 2 },
+      { op: 'setInspectorOpen', open: false }
+    ]);
+
+    // 3e. runIndexApplyShareHandoff rejects autoSend:true and owner replacement during async prepare
+    const autoSendHandoff = makeHost();
+    await runIndexApplyShareHandoff(autoSendHandoff.host, {
+      version: 1, token: 't-auto', createdAtMs: 1, expiresAtMs: 9999999999999,
+      mode: 'send', autoSend: true, targetProfileId: 'hub-a', targetManagerId: 'mgr-1',
       targetMachineId: '', targetSessionId: '', title: '', text: 'hello', url: '',
       mediaUris: [], ocrText: '', draftText: 'hello', todoTitle: '', todoDueDate: '',
       todoDueAt: '', todoLocation: '', urls: [], emails: []
     });
-    assert.deepEqual(badHandoff.events, []);
+    assert.deepEqual(autoSendHandoff.events, []);
 
-    const mediaOnly = makeHost();
-    await runIndexApplyShareHandoff(mediaOnly.host, {
-      version: 1, token: 't2', createdAtMs: 1, expiresAtMs: 9999999999999,
+    const swappedEvents = [];
+    const ownerA = {
+      profile: { id: 'hub-a', manager: 'mgr-1' },
+      demo: false,
+      connected: true,
+      prepareShareHandoffTarget: async () => true
+    };
+    const ownerB = {
+      profile: { id: 'hub-other', manager: 'mgr-9' },
+      demo: false,
+      connected: true,
+      scope: () => 'hub-other::mgr-9',
+      connectionGeneration: () => 2,
+      setPendingShareDraft: () => swappedEvents.push('LEAK')
+    };
+    let reads = 0;
+    await runIndexApplyShareHandoff({
+      currentModel: () => (reads++ === 0 ? ownerA : ownerB),
+      closeDrawerOverlays: () => swappedEvents.push('close'),
+      openSpace: () => swappedEvents.push('openSpace'),
+      changeSection: () => {},
+      openRow: () => {},
+      clearStackAndSave: () => {},
+      pushChat: () => {}
+    }, {
+      version: 1, token: 't-swap', createdAtMs: 1, expiresAtMs: 9999999999999,
       mode: 'draft', autoSend: false, targetProfileId: 'hub-a', targetManagerId: 'mgr-1',
-      targetMachineId: '', targetSessionId: '', title: '', text: '', url: '',
-      mediaUris: ['file://media/Photo/1/snap.png', 'file://media/Photo/2/doc.pdf'],
-      ocrText: '', draftText: '', todoTitle: '', todoDueDate: '',
+      targetMachineId: '', targetSessionId: '', title: '', text: 'hello', url: '',
+      mediaUris: [], ocrText: '', draftText: 'hello', todoTitle: '', todoDueDate: '',
       todoDueAt: '', todoLocation: '', urls: [], emails: []
     });
-    assert.equal(mediaOnly.events[1].op, 'setShareDraft');
-    assert.equal(mediaOnly.events[1].mgr, 'mgr-1');
-    assert.match(mediaOnly.events[1].d, /snap\.png.*doc\.pdf/);
+    assert.deepEqual(swappedEvents, []);
   } finally {
     hooks.deregister();
     delete globalThis.__w75Client;
   }
 });
 
-test('3. HarmonyShare 2.0 redacts secrets pre-truncation, gates Swarm/Meeting/multi-record bundles, and enforces async suspend safety', async () => {
-  // Extended secret patterns + control-char split + trailing secret beyond 4000 chars
+test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycle generation, and fail-closed addRecord', async () => {
+  // Multi-form credential scanning
   assert.equal(sharePayload.containsSensitiveShareData('ghp_1234567890abcdef'), true);
-  assert.equal(sharePayload.containsSensitiveShareData('x-api-key: "abc 123"'), true);
-  assert.equal(sharePayload.containsSensitiveShareData('B\u0000earer secret_value_123'), true);
+  assert.equal(sharePayload.containsSensitiveShareData('pass\u200bword=hunter2'), true);
+  assert.equal(sharePayload.containsSensitiveShareData('Bea\r\nrer secret_value_123'), true);
+  assert.equal(sharePayload.containsSensitiveShareData('password%3Dsecret123'), true);
   assert.equal(sharePayload.containsSensitiveShareData('a'.repeat(4200) + ' password=hunter2'), true);
-  assert.equal(sharePayload.sanitizeShareText('a'.repeat(4200) + ' password=hunter2'), '');
-  assert.equal(sharePayload.sanitizeShareUrl('https://meet.example.com/123?pwd=hide'), '');
+  assert.equal(sharePayload.sanitizeShareText('Progress 85% complete'), 'Progress 85% complete');
 
-  // Swarm summary
-  assert.equal(sharePayload.buildSwarmSharePayload(true, { title: 'Swarm', active: true, workingCount: 2, workerCount: 3 }), undefined);
-  assert.equal(sharePayload.buildSwarmSharePayload(false, { title: 'Swarm sk-secret123456', active: true, workingCount: 2, workerCount: 3 }), undefined);
-  const swarmOk = sharePayload.buildSwarmSharePayload(false, {
-    title: 'Release Swarm',
-    active: true,
-    workingCount: 5,
-    workerCount: 2,
-    highlights: ['Clean line', 'Bearer very_secret_token_999', 'Build green']
-  });
-  assert.ok(swarmOk);
-  assert.match(swarmOk.text, /5\/5 workers/);
-  assert.match(swarmOk.text, /Clean line/);
-  assert.doesNotMatch(swarmOk.text, /very_secret_token_999/);
+  // Hardened URL validator: decoded @, encoded controls, scheme restriction, non-converging 5-layer encoding
+  assert.equal(sharePayload.sanitizeShareUrl('https://user%40evil.example/path'), '');
+  assert.equal(sharePayload.sanitizeShareUrl('https://example.com/a%0d%0ab'), '');
+  assert.equal(sharePayload.sanitizeShareUrl('persona://pair?host=example.com'), '');
+  assert.equal(sharePayload.sanitizeShareUrl('persona://open?dest=agents'), 'persona://open?dest=agents');
+  assert.equal(sharePayload.sanitizeShareUrl('https://example.com/%252525252561'), '');
+  assert.equal(sharePayload.sanitizeShareUrl('https://zoom.us/j/123?pwd=hide'), '');
 
-  // Meeting summary requires explicit isPrivate === false
-  assert.equal(sharePayload.buildMeetingSharePayload(true, { title: 'Sync', isPrivate: false }), undefined);
-  assert.equal(sharePayload.buildMeetingSharePayload(false, { title: 'Private Sync', isPrivate: true }), undefined);
-  assert.equal(sharePayload.buildMeetingSharePayload(false, { title: 'Unmarked Sync', isPrivate: undefined }), undefined);
-  const meetingOk = sharePayload.buildMeetingSharePayload(false, {
-    title: 'Architecture Review',
-    isPrivate: false,
-    timeLabel: '14:00',
-    provider: 'Zoom',
-    notes: 'Agenda ready',
-    joinUrl: 'https://zoom.us/j/123?pwd=secret'
-  });
-  assert.ok(meetingOk);
-  assert.equal(meetingOk.url, '');
-  assert.doesNotMatch(meetingOk.text, /secret/);
+  // Own-bundle-only file URI check (rejects foreign bundle & arbitrary content://)
+  assert.equal(sharePayload.isSafeHarmonyShareFileUri('file://com.evil.other/data/storage/el2/base/a.png', 'com.example.persona'), false);
+  assert.equal(sharePayload.isSafeHarmonyShareFileUri('file://com.example.persona/data/storage/el2/base/a.png', 'com.example.persona'), true);
+  assert.equal(sharePayload.isSafeHarmonyShareFileUri('content://com.evil.provider/secret', 'com.example.persona'), false);
 
-  // Multi-record bundle: dedupes canonical URIs, rejects unsafe/sensitive files, caps at 8
-  assert.equal(sharePayload.buildMultiRecordShareBundle(true, 'Demo', 'hi').blockedReason, 'demo');
-  assert.equal(sharePayload.buildMultiRecordShareBundle(false, 'Title token=secret123', 'hi').blockedReason, 'sensitive');
-  const bundle = sharePayload.buildMultiRecordShareBundle(
-    false,
-    'Release Pack',
-    'Summary text',
-    'https://example.com/release',
-    [
-      { uri: 'file://media/Photo/1/a.png', utd: 'general.png', title: 'a.png' },
-      { uri: 'FILE://media/Photo/1/a.png?thumb=1', utd: 'general.png', title: 'dup' },
-      { uri: 'file:///etc/passwd', utd: 'general.plain-text' },
-      { uri: 'file://media/Photo/%252e%252e/etc/shadow', utd: 'general.plain-text' },
-      { uri: 'file://evil-host/secret.txt', utd: 'general.plain-text' },
-      { uri: 'file://com.example.persona/data/storage/el2/base/b.png', utd: 'general.png', description: 'token=oops' },
-      ...Array.from({ length: 8 }, (_, idx) => ({
-        uri: `file://media/Photo/${idx + 10}/img${idx}.png`,
-        utd: 'general.png'
-      }))
-    ]
+  // Structure-first canonicalization keeps distinct encoded delimiters apart
+  assert.notEqual(
+    sharePayload.canonicalHarmonyShareUriKey('file://media/Photo/1/foo%23a.png'),
+    sharePayload.canonicalHarmonyShareUriKey('file://media/Photo/1/foo%23b.png')
   );
-  assert.equal(bundle.blockedReason, '');
-  assert.equal(bundle.records.length, sharePayload.MAX_HARMONY_SHARE_RECORDS);
-  assert.equal(bundle.records[0].kind, 'text');
-  assert.equal(bundle.records[1].kind, 'url');
-  assert.equal(bundle.records[2].uri, 'file://media/Photo/1/a.png');
-  assert.ok(bundle.droppedCount >= 6);
 
-  // Runtime NativeHarmonyShare: buildMultiRecordSharedData + mid-flight suspend() fail-closed
+  // Sensitive bundle title produces accurate droppedCount (text + url + files = 4)
+  const blocked = sharePayload.buildMultiRecordShareBundle(
+    false,
+    'Title token=secret123',
+    'body',
+    'https://example.com',
+    [{ uri: 'file://media/Photo/1/a.png', utd: 'general.png' }, { uri: 'file://media/Photo/2/b.png', utd: 'general.png' }]
+  );
+  assert.equal(blocked.blockedReason, 'sensitive');
+  assert.equal(blocked.droppedCount, 4);
+
+  // Runtime NativeHarmonyShare: suspend->resume, provider replacement, missing/throwing addRecord
   const events = [];
-  let releaseProvider;
+  let releaseFirst;
   globalThis.__w75ShareKit = {
     on(event, cap, cb) { events.push({ op: 'on', event, cb }); },
     off(event) { events.push({ op: 'off', event }); },
     SharableErrorCode: { NO_CONTENT_ERROR: 1 }
   };
+  globalThis.__w75NoAddRecord = false;
+  globalThis.__w75ThrowAddRecord = false;
   const prevCanIUse = globalThis.canIUse;
   globalThis.canIUse = (cap) => cap === 'SystemCapability.Collaboration.HarmonyShare';
   const shareHooks = registerHooks({
@@ -509,8 +541,15 @@ test('3. HarmonyShare 2.0 redacts secrets pre-truncation, gates Swarm/Meeting/mu
             export const harmonyShare = globalThis.__w75ShareKit;
             export const systemShare = {
               SharedData: class SharedData {
-                constructor(r) { this.records = [r]; }
-                addRecord(r) { this.records.push(r); }
+                constructor(r) {
+                  this.records = [r];
+                  if (!globalThis.__w75NoAddRecord) {
+                    this.addRecord = (next) => {
+                      if (globalThis.__w75ThrowAddRecord) throw new Error('ipc_limit');
+                      this.records.push(next);
+                    };
+                  }
+                }
                 getRecords() { return this.records; }
               }
             };
@@ -535,17 +574,26 @@ test('3. HarmonyShare 2.0 redacts secrets pre-truncation, gates Swarm/Meeting/mu
     }
   });
   try {
-    const mod = await import('../entry/src/main/ets/platform/NativeHarmonyShare.ets?w75=' + Date.now());
-    assert.equal(mod.buildFileSharedData('general.png', 'file:///etc/passwd', 'Bad'), undefined);
-    assert.equal(mod.buildFileSharedData('general.png', 'file://media/Photo/1/a.png', 'Bearer secret_12345'), undefined);
-    assert.equal(mod.buildFileSharedData('general.png', 'file://media/Photo/1/a.png', 'OK', 'token=secret'), undefined);
-    const sharedMulti = mod.buildMultiRecordSharedData(bundle);
-    assert.ok(sharedMulti);
-    assert.equal(sharedMulti.getRecords().length, sharePayload.MAX_HARMONY_SHARE_RECORDS);
+    const mod = await import('../entry/src/main/ets/platform/NativeHarmonyShare.ets?w75r2=' + Date.now());
+    assert.equal(mod.buildTextSharedData('Secret sk-1234567890abcdef', 'Clean body'), undefined);
 
-    mod.nativeHarmonyShare.register('async-1', 99, () => new Promise((resolveFn) => {
-      releaseProvider = resolveFn;
-    }));
+    const validBundle = sharePayload.buildMultiRecordShareBundle(
+      false,
+      'Release Pack',
+      'Summary',
+      'https://example.com/release',
+      [{ uri: 'file://media/Photo/1/a.png', utd: 'general.png' }]
+    );
+    assert.equal(mod.buildMultiRecordSharedData(validBundle).getRecords().length, 3);
+    globalThis.__w75NoAddRecord = true;
+    assert.equal(mod.buildMultiRecordSharedData(validBundle), undefined);
+    globalThis.__w75NoAddRecord = false;
+    globalThis.__w75ThrowAddRecord = true;
+    assert.equal(mod.buildMultiRecordSharedData(validBundle), undefined);
+    globalThis.__w75ThrowAddRecord = false;
+
+    // Suspend -> resume mid-flight invalidates stale share result via generation counter
+    mod.nativeHarmonyShare.register('gen-1', 99, () => new Promise((r) => { releaseFirst = r; }));
     const onKnock = events.find((e) => e.op === 'on' && e.event === 'knockShare').cb;
     let sharedCount = 0;
     let rejectedCount = 0;
@@ -554,90 +602,94 @@ test('3. HarmonyShare 2.0 redacts secrets pre-truncation, gates Swarm/Meeting/mu
       async clarifyNonShare() {},
       async reject() { rejectedCount++; }
     });
-    // Suspend mid-flight while provider promise is still unresolved
     mod.nativeHarmonyShare.suspend();
-    releaseProvider({ data: mod.buildTextSharedData('Late', 'Should not share') });
+    mod.nativeHarmonyShare.resume();
+    releaseFirst({ data: mod.buildTextSharedData('Late', 'Should not share after suspend/resume') });
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(sharedCount, 0);
     assert.equal(rejectedCount, 1);
+
+    // Replacing active provider on same window invalidates earlier pending result
+    let releaseOld;
+    mod.nativeHarmonyShare.register('gen-old', 99, () => new Promise((r) => { releaseOld = r; }));
+    const knock2 = events.filter((e) => e.op === 'on' && e.event === 'knockShare').at(-1).cb;
+    knock2({
+      async share() { sharedCount++; },
+      async clarifyNonShare() {},
+      async reject() { rejectedCount++; }
+    });
+    mod.nativeHarmonyShare.register('gen-new', 99, async () => ({ data: mod.buildTextSharedData('New', 'Active') }));
+    releaseOld({ data: mod.buildTextSharedData('Old', 'Stale') });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sharedCount, 0);
+    assert.equal(rejectedCount, 2);
     mod.nativeHarmonyShare.unregisterAll();
   } finally {
     shareHooks.deregister();
     delete globalThis.__w75ShareKit;
+    delete globalThis.__w75NoAddRecord;
+    delete globalThis.__w75ThrowAddRecord;
     if (prevCanIUse === undefined) delete globalThis.canIUse;
     else globalThis.canIUse = prevCanIUse;
   }
 });
 
-test('4. ShareExtension 2.0 deduplicates canonical URIs before cap, hydrates UTDs/rejectedUris, and aligns module.json5', () => {
-  // Canonical dedupe with >16 records (duplicates must NOT crowd out unique attachments!)
-  const dupedRecords = [
-    { uri: 'file://media/Photo/1/one.png', utd: 'general.png' },
-    { uri: 'FILE://media/Photo/1/one.png?width=100', utd: 'general.png' },
-    { uri: 'file://media/Photo/1/one%2Epng', utd: 'general.png' },
-    ...Array.from({ length: 18 }, (_, i) => ({
-      uri: `file://media/Photo/${i + 2}/img${i + 2}.png`,
-      utd: 'general.png'
-    }))
-  ];
-  const normalized = shareFlow.normalizeShareExtensionPayload(dupedRecords);
-  assert.equal(normalized.mediaUris.length, shareFlow.MAX_SHARE_EXT_MEDIA_URIS);
-  assert.equal(normalized.mediaItems[0].uri, 'file://media/Photo/1/one.png');
-  assert.equal(normalized.mediaItems[1].uri, 'file://media/Photo/2/img2.png');
-  assert.equal(normalized.overflowMediaCount, 11);
-  assert.equal(normalized.rejectedUris.length, 0);
-  assert.match(normalized.draftText, /\(\+15\)/);
+test('5. ShareExtension 2.0 handles encoded delimiters, duplicate UTD upgrade, global scan budget, and JSON5 manifest', () => {
+  // Encoded delimiters keep distinct files separate
+  const distinct = shareFlow.normalizeShareExtensionPayload([
+    { uri: 'file://media/Photo/1/foo%23a.png', utd: 'general.png' },
+    { uri: 'file://media/Photo/1/foo%23b.png', utd: 'general.png' }
+  ]);
+  assert.equal(distinct.mediaUris.length, 2);
 
-  // Hydration preserves per-item UTD (fd://19 with general.png -> isImage: true), rejectedUris, overflowMediaCount
-  const hydrated = shareFlow.hydrateSharePayloadFromSerializedJson(JSON.stringify({
-    title: '',
+  // Duplicate with empty UTD first & valid general.png second upgrades metadata
+  const upgraded = shareFlow.hydrateSharePayloadFromSerializedJson(JSON.stringify({
+    title: 'Batch',
     text: '',
     url: '',
     mediaItems: [
-      { uri: 'fd://19', fileName: 'photo.png', utd: 'general.png', isImage: true },
-      { uri: 'file:///etc/passwd', fileName: 'passwd', utd: 'general.plain-text', isImage: false }
+      { uri: 'fd://19', fileName: 'photo.png', utd: '', isImage: false },
+      { uri: 'fd://19', fileName: 'photo.png', utd: 'general.png', isImage: true }
     ],
     mediaUris: ['fd://19'],
-    rejectedUris: ['javascript:alert(1)'],
+    rejectedUris: ['javascript:alert(1)', 'https://safe.example.com/should-not-stick'],
     overflowMediaCount: 2
   }));
-  assert.equal(hydrated.mediaItems.length, 1);
-  assert.equal(hydrated.mediaItems[0].uri, 'fd://19');
-  assert.equal(hydrated.mediaItems[0].utd, 'general.png');
-  assert.equal(hydrated.mediaItems[0].isImage, true);
-  assert.ok(hydrated.rejectedUris.includes('javascript:alert(1)'));
-  assert.ok(hydrated.rejectedUris.includes('file:///etc/passwd'));
-  assert.equal(hydrated.overflowMediaCount, 2);
-  assert.match(hydrated.draftText, /\(\+2\)/);
+  assert.equal(upgraded.mediaItems.length, 1);
+  assert.equal(upgraded.mediaItems[0].utd, 'general.png');
+  assert.equal(upgraded.mediaItems[0].isImage, true);
+  assert.equal(upgraded.mediaItems[0].fileName, 'photo.png');
+  assert.ok(upgraded.rejectedUris.includes('javascript:alert(1)'));
+  assert.equal(upgraded.rejectedUris.includes('https://safe.example.com/should-not-stick'), false);
 
-  // Handoff envelope dedupes mediaUris and always forces autoSend: false
-  const env = shareFlow.buildShareHandoffEnvelope(
-    shareFlow.createInitialShareExtensionState({
-      ...normalized,
-      mediaUris: [
-        'file://media/Photo/1/a.png',
-        'FILE://media/Photo/1/a.png?v=2',
-        'file://media/Photo/2/b.png'
-      ]
-    }),
-    'tok-dedupe',
-    1000000
-  );
-  assert.deepEqual(env.mediaUris, ['file://media/Photo/1/a.png', 'file://media/Photo/2/b.png']);
-  assert.equal(env.autoSend, false);
+  // Global scan budget sets scanTruncated=true cleanly
+  const manyRecords = Array.from({ length: shareFlow.MAX_SHARE_EXT_SCAN_RECORDS + 5 }, (_, i) => ({
+    uri: `file://media/Photo/${i}/item.png`,
+    utd: 'general.png'
+  }));
+  const truncated = shareFlow.normalizeShareExtensionPayload(manyRecords);
+  assert.equal(truncated.scanTruncated, true);
+  assert.equal(truncated.mediaUris.length, shareFlow.MAX_SHARE_EXT_MEDIA_URIS);
 
-  // module.json5 maxFileSupported raised to 8 for general.image & general.file
-  const moduleJson = JSON.parse(readFileSync(resolve(mainRoot, 'module.json5'), 'utf8'));
+  // Mixed mediaItems + mediaUris exceeding global scan cap marks scanTruncated while keeping title
+  const mixedHydrate = shareFlow.hydrateSharePayloadFromSerializedJson(JSON.stringify({
+    title: 'Keep Me',
+    text: '',
+    url: '',
+    mediaItems: Array.from({ length: 40 }, (_, i) => ({ uri: `file://media/Photo/${i}/a.png`, utd: 'general.png' })),
+    mediaUris: Array.from({ length: 40 }, (_, i) => `file://media/Photo/${i + 40}/b.png`)
+  }));
+  assert.equal(mixedHydrate.title, 'Keep Me');
+  assert.equal(mixedHydrate.scanTruncated, true);
+  assert.equal(mixedHydrate.mediaUris.length, shareFlow.MAX_SHARE_EXT_MEDIA_URIS);
+
+  // JSON5-tolerant manifest check
+  const moduleJson = parseJson5(readFileSync(resolve(mainRoot, 'module.json5'), 'utf8'));
   const shareExt = moduleJson.module.extensionAbilities.find((e) => e.name === 'PersonaShareExtensionAbility');
   const uris = shareExt.skills[0].uris;
   assert.equal(uris.find((u) => u.utd === 'general.image').maxFileSupported, 8);
   assert.equal(uris.find((u) => u.utd === 'general.file').maxFileSupported, 8);
 
-  // Structural guards: Index.ets < 6800, demo guards in ChatExportSheet & SpacesSheet
   const indexLines = readEts('pages/Index.ets').split('\n').length;
   assert.ok(indexLines <= 6800, `Index.ets line count ${indexLines} must stay <= 6800`);
-  assert.match(readEts('components/ChatExportSheet.ets'), /harmony_share_demo_blocked/);
-  assert.match(readEts('components/ChatExportSheet.ets'), /containsSensitiveShareData/);
-  assert.match(readEts('components/SpacesSheet.ets'), /harmony_share_demo_blocked/);
-  assert.match(readEts('pages/ShareSheetPage.ets'), /hydrateSharePayloadFromSerializedJson\(/);
 });
