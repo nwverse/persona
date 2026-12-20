@@ -154,13 +154,13 @@ type Calendar struct {
 	Location  string
 }
 
-// MinutesPoint is one point or decision the material keeps: text and who.
+// MinutesPoint is one discussed point the material keeps: text and who.
 type MinutesPoint struct {
 	Text string
 	Who  string
 }
 
-// MinutesItem is an open question the material keeps: its text.
+// MinutesItem is a decision or an open question the material keeps: its text.
 type MinutesItem struct {
 	Text string
 }
@@ -183,7 +183,7 @@ type Minutes struct {
 	When      string
 	Attendees []string
 	Points    []MinutesPoint
-	Decisions []MinutesPoint
+	Decisions []MinutesItem
 	Actions   []MinutesAction
 	Open      []MinutesItem
 }

@@ -295,7 +295,7 @@ func TestMaterialMinutes(t *testing.T) {
 	m := Minutes{
 		Title: "T", When: "W", Attendees: []string{"a", "b"},
 		Points:    []MinutesPoint{{Text: "p", Who: "ada"}},
-		Decisions: []MinutesPoint{{Text: "d", Who: "ada"}},
+		Decisions: []MinutesItem{{Text: "d"}},
 		Actions:   []MinutesAction{{Who: "ada", What: "do", By: "Fri", DueDate: "2026-11-13", TodoID: "t1"}},
 		Open:      []MinutesItem{{Text: "o"}},
 	}
@@ -306,7 +306,7 @@ func TestMaterialMinutes(t *testing.T) {
 	if len(got.Points) != 1 || got.Points[0] != (MinutesPoint{Text: "p", Who: "ada"}) {
 		t.Fatalf("points %+v", got.Points)
 	}
-	if len(got.Decisions) != 1 || got.Decisions[0].Text != "d" || got.Decisions[0].Who != "ada" {
+	if len(got.Decisions) != 1 || got.Decisions[0].Text != "d" {
 		t.Fatalf("decisions %+v", got.Decisions)
 	}
 	if len(got.Actions) != 1 || got.Actions[0].TodoID != "t1" || got.Actions[0].DueDate != "2026-11-13" {
