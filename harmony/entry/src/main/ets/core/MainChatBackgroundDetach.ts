@@ -579,25 +579,30 @@ function matchLogicalCombinatorStep(raw: string, pos: number, entityAware: boole
   return 0;
 }
 
-function matchComparisonOpStep(raw: string, pos: number, entityAware: boolean): number {
+interface ComparisonOpMatch {
+  readonly len: number;
+  readonly isEquality: boolean;
+}
+
+function matchComparisonOpStep(raw: string, pos: number, entityAware: boolean): ComparisonOpMatch | undefined {
   const firstEq = matchXmlCharStep(raw, pos, '=', 61, '', entityAware);
   if (firstEq > 0) {
     const secondEq = matchXmlCharStep(raw, pos + firstEq, '=', 61, '', entityAware);
     if (secondEq > 0) {
       const thirdEq = matchXmlCharStep(raw, pos + firstEq + secondEq, '=', 61, '', entityAware);
-      return firstEq + secondEq + thirdEq;
+      return { len: firstEq + secondEq + thirdEq, isEquality: true };
     }
-    return 0;
+    return undefined;
   }
   const bang = matchXmlCharStep(raw, pos, '!', 33, '', entityAware);
   if (bang > 0) {
     const eq1 = matchXmlCharStep(raw, pos + bang, '=', 61, '', entityAware);
     if (eq1 > 0) {
       const eq2 = matchXmlCharStep(raw, pos + bang + eq1, '=', 61, '', entityAware);
-      return bang + eq1 + eq2;
+      return { len: bang + eq1 + eq2, isEquality: false };
     }
   }
-  return 0;
+  return undefined;
 }
 
 function matchXmlAsciiWhitespaceStep(raw: string, pos: number, entityAware: boolean): number {
@@ -661,6 +666,9 @@ function hasMalformedContextTagTail(
   let sawHeaderQuote = false;
   let sawLogicalCombinator = false;
   let expectComparisonQuote = false;
+  let expectKindEqualityQuote = false;
+  let inKindEqualityQuote = false;
+  let lastIdentifier = '';
   let sawExemptedComparisonQuote = false;
   let sawMessageSourceComparison = false;
   let sawBareAttrAfterExemptQuote = false;
@@ -681,9 +689,13 @@ function hasMalformedContextTagTail(
           const exemptVal = raw.slice(exemptQuoteStart, scan);
           const trimmedRaw = exemptVal.trim();
           const trimmedDecoded = entityAware ? decodeXmlEntitiesOnce(exemptVal).trim() : trimmedRaw;
-          if (trimmedRaw === 'message-source' || trimmedDecoded === 'message-source') {
+          if (
+            inKindEqualityQuote &&
+            (trimmedRaw === 'message-source' || trimmedDecoded === 'message-source')
+          ) {
             sawMessageSourceComparison = true;
           }
+          inKindEqualityQuote = false;
           inExemptQuote = false;
           afterExemptQuote = true;
         }
@@ -698,15 +710,21 @@ function hasMalformedContextTagTail(
     if (combStep > 0) {
       sawLogicalCombinator = true;
       expectComparisonQuote = false;
+      expectKindEqualityQuote = false;
       afterExemptQuote = false;
+      lastIdentifier = '';
       scan += combStep;
       continue;
     }
-    const opLen = matchComparisonOpStep(raw, scan, entityAware);
-    if (opLen > 0) {
-      if (sawLogicalCombinator) expectComparisonQuote = true;
+    const op = matchComparisonOpStep(raw, scan, entityAware);
+    if (op) {
+      if (sawLogicalCombinator) {
+        expectComparisonQuote = true;
+        expectKindEqualityQuote = op.isEquality && lastIdentifier === 'kind';
+      }
       afterExemptQuote = false;
-      scan += opLen;
+      lastIdentifier = '';
+      scan += op.len;
       continue;
     }
     const dquoteStep = matchXmlCharStep(raw, scan, '"', 34, '&quot;', entityAware);
@@ -715,7 +733,9 @@ function hasMalformedContextTagTail(
     if (quoteStep > 0) {
       const matchedQuote = dquoteStep > 0 ? '"' : "'";
       if (expectComparisonQuote) {
+        inKindEqualityQuote = expectKindEqualityQuote;
         expectComparisonQuote = false;
+        expectKindEqualityQuote = false;
         inExemptQuote = true;
         sawExemptedComparisonQuote = true;
         exemptQuoteStart = scan + quoteStep;
@@ -723,6 +743,7 @@ function hasMalformedContextTagTail(
         sawHeaderQuote = true;
       }
       afterExemptQuote = false;
+      lastIdentifier = '';
       quote = matchedQuote;
       scan += quoteStep;
       continue;
@@ -765,7 +786,9 @@ function hasMalformedContextTagTail(
     if (sep > 0) {
       sawInvisibleOutsideQuotes = true;
       expectComparisonQuote = false;
+      expectKindEqualityQuote = false;
       afterExemptQuote = false;
+      lastIdentifier = '';
       scan += sep;
       continue;
     }
@@ -797,17 +820,23 @@ function hasMalformedContextTagTail(
       if (eqStep > 0 && matchXmlCharStep(raw, afterName + eqStep, '=', 61, '', entityAware) === 0) {
         sawAttrAssign = true;
         expectComparisonQuote = false;
+        expectKindEqualityQuote = false;
         afterExemptQuote = false;
+        lastIdentifier = '';
         scan = afterName + eqStep;
         continue;
       }
+      lastIdentifier = raw.slice(scan, nameEnd);
       expectComparisonQuote = false;
+      expectKindEqualityQuote = false;
       afterExemptQuote = false;
       scan = nameEnd;
       continue;
     }
     expectComparisonQuote = false;
+    expectKindEqualityQuote = false;
     afterExemptQuote = false;
+    lastIdentifier = '';
     scan++;
   }
   if (inExemptQuote || sawAttrAssign || sawHeaderQuote || sawSelfClose || sawQuotedTagClose) return true;
@@ -1011,7 +1040,8 @@ function findTagTailEndQuoteAware(raw: string, start: number): number {
 function parseOtherOpeningTag(
   raw: string,
   pos: number,
-  allowEntityDecode: boolean = true
+  allowEntityDecode: boolean = true,
+  entityAwareRaw: boolean = false
 ): OtherOpeningTagParse {
   const startStep = tagNameStartStep(raw, pos + 1);
   if (pos + 1 >= raw.length || raw[pos] !== '<' || startStep === 0) {
@@ -1040,16 +1070,17 @@ function parseOtherOpeningTag(
       }
       return { status: 'tag', end: openEnd + 1 };
     }
-    if (hasForbiddenQuotedAttrInSegment(attrs, allowEntityDecode)) {
+    if (hasForbiddenContentInAttrBearingSegment(attrs, allowEntityDecode, entityAwareRaw)) {
       return { status: 'forbidden-attr' };
     }
-    return { status: 'invalid' };
+    return { status: 'invalid', end: openEnd + 1 };
   }
   const tailEnd = findTagTailEndQuoteAware(raw, nameEnd);
-  if (hasForbiddenQuotedAttrInSegment(raw.slice(nameEnd, tailEnd), allowEntityDecode)) {
+  if (hasForbiddenContentInAttrBearingSegment(raw.slice(nameEnd, tailEnd), allowEntityDecode, entityAwareRaw)) {
     return { status: 'forbidden-attr' };
   }
-  return { status: 'invalid' };
+  const end = tailEnd < raw.length && raw[tailEnd] === '>' ? tailEnd + 1 : tailEnd;
+  return { status: 'invalid', end: end };
 }
 
 function isPlainLessThanProse(raw: string, pos: number): boolean {
@@ -1132,20 +1163,22 @@ function containsMessageSourceOrInvalidContextTag(
     }
     if (text.startsWith('<?', lt)) {
       const piEnd = text.indexOf('?>', lt + 2);
-      const piBody = text.slice(lt + 2, piEnd >= 0 ? piEnd : text.length);
-      if (hasForbiddenQuotedAttrInSegment(piBody, allowEntityDecode)) return true;
-      scan = lt + 1;
+      const segmentEnd = piEnd >= 0 ? piEnd : findTagTailEndQuoteAware(text, lt + 2);
+      const piBody = text.slice(lt + 2, segmentEnd);
+      if (hasForbiddenContentInAttrBearingSegment(piBody, allowEntityDecode, entityAwareRaw)) return true;
+      scan = piEnd >= 0 ? piEnd + 2 : (segmentEnd < text.length && text[segmentEnd] === '>' ? segmentEnd + 1 : segmentEnd);
       continue;
     }
     if (text.startsWith('</', lt)) {
       const closeTailEnd = findTagTailEndQuoteAware(text, lt + 2);
-      if (hasForbiddenQuotedAttrInSegment(text.slice(lt + 2, closeTailEnd), allowEntityDecode)) return true;
-      scan = lt + 1;
+      const closeBody = text.slice(lt + 2, closeTailEnd);
+      if (hasForbiddenContentInAttrBearingSegment(closeBody, allowEntityDecode, entityAwareRaw)) return true;
+      scan = closeTailEnd < text.length && text[closeTailEnd] === '>' ? closeTailEnd + 1 : closeTailEnd;
       continue;
     }
-    const otherTag = parseOtherOpeningTag(text, lt, allowEntityDecode);
+    const otherTag = parseOtherOpeningTag(text, lt, allowEntityDecode, entityAwareRaw);
     if (otherTag.status === 'forbidden-attr') return true;
-    if (otherTag.status === 'tag' && otherTag.end !== undefined) {
+    if ((otherTag.status === 'tag' || otherTag.status === 'invalid') && otherTag.end !== undefined) {
       scan = otherTag.end;
       continue;
     }
@@ -1185,13 +1218,31 @@ function inspectAttributeValueForForbiddenTag(value: string, allowEntityDecode: 
   return false;
 }
 
-function hasForbiddenQuotedAttrInSegment(segment: string, allowEntityDecode: boolean): boolean {
+function hasForbiddenContentInAttrBearingSegment(
+  segment: string,
+  allowEntityDecode: boolean,
+  entityAwareRaw: boolean
+): boolean {
   const re = new RegExp(CONTEXT_ATTR_TOKEN_RE.source, 'g');
+  let prevEnd = 0;
   let match: RegExpExecArray | null = re.exec(segment);
   while (match !== null) {
+    if (match.index > prevEnd) {
+      const between = segment.slice(prevEnd, match.index);
+      if (containsMessageSourceOrInvalidContextTag(between, allowEntityDecode, entityAwareRaw)) {
+        return true;
+      }
+    }
     const value = match[2] !== undefined ? match[2] : match[3];
     if (inspectAttributeValueForForbiddenTag(value, allowEntityDecode)) return true;
+    prevEnd = re.lastIndex;
     match = re.exec(segment);
+  }
+  if (prevEnd < segment.length) {
+    const tail = segment.slice(prevEnd);
+    if (containsMessageSourceOrInvalidContextTag(tail, allowEntityDecode, entityAwareRaw)) {
+      return true;
+    }
   }
   return false;
 }
