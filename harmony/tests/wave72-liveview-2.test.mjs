@@ -11,6 +11,7 @@ const liveState = {
   stopped: [],
   nativeViews: new Map(),
   startErrorCode: 0,
+  startErrorPredicate: null,
   updateErrorCode: 0,
   updateErrorPredicate: null,
   stopErrorCode: 0,
@@ -78,7 +79,14 @@ registerHooks({
                 if (fn(view) !== false) s.onStartEntered = null;
               }
               if (s.delayStartLiveView) await s.delayStartLiveView;
-              if (s.startErrorCode) { const e = new Error('start'); e.code = s.startErrorCode; s.startErrorCode = 0; throw e; }
+              if (s.startErrorPredicate && s.startErrorPredicate(view)) {
+                const e = new Error('start');
+                e.code = s.startErrorCode || 1003500099;
+                s.startErrorPredicate = null;
+                s.startErrorCode = 0;
+                throw e;
+              }
+              if (s.startErrorCode && !s.startErrorPredicate) { const e = new Error('start'); e.code = s.startErrorCode; s.startErrorCode = 0; throw e; }
               s.started.push(view);
               s.nativeViews.set(view.id, view);
               return { resultCode: 0, message: 'ok' };
@@ -188,6 +196,7 @@ function resetMock() {
   liveState.stopped.length = 0;
   liveState.nativeViews.clear();
   liveState.startErrorCode = 0;
+  liveState.startErrorPredicate = null;
   liveState.updateErrorCode = 0;
   liveState.updateErrorPredicate = null;
   liveState.stopErrorCode = 0;
@@ -1277,6 +1286,7 @@ test('Wave 72 R4: production wiring (schedule + syncFromModel), in-flight update
   assert.equal(liveState.nativeViews.get(SWARM_LIVE_VIEW_ID).liveViewData.capsule.progress, 25);
   await lvProd.syncFromModel(makeModel([]), now);
   assert.equal(liveState.nativeViews.has(SWARM_LIVE_VIEW_ID), false);
+  await lvProd.stopNow();
 
   // 4. In-flight updateLiveView cross-hub cancellation stops forgotten Hub B (R3-P1-02)
   for (const kind of ['meeting', 'swarm']) {
@@ -1518,6 +1528,7 @@ test('Wave 72 R5: fail-closed overview projection, bounded unknown-end meetings,
   liveState.delayStartLiveView = null;
   await Promise.all([syncP, stopRace]);
   assert.equal(liveState.nativeViews.has(SWARM_LIVE_VIEW_ID), false);
+  await lvSync.stopNow();
 
   // 7. Production false -> true privacy restoration (public meeting & swarm restore, private stays redacted) (R4-P2-01)
   resetMock();
@@ -1543,6 +1554,7 @@ test('Wave 72 R5: fail-closed overview projection, bounded unknown-end meetings,
     { id: 'm-priv', title: 'Confidential Review', location: '123 Main St', startMs: now + 60_000, endMs: now + 1_800_000, allDay: false, isPrivate: true }
   ]), now, 'hub-a', 'mgr-a');
   assert.doesNotMatch(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Confidential Review|123 Main St/);
+  await lvRest.stopNow();
 });
 
 test('Wave 72 R6: source-level privacy downgrade fail-closed, failed-teardown disclosure lock, empty refresh sync outside calendar gate & concurrent scoped stop retry', async () => {
@@ -1716,4 +1728,185 @@ test('Wave 72 R6: source-level privacy downgrade fail-closed, failed-teardown di
     assert.equal(kind === 'meeting' ? lv.meetingActive : lv.swarmActive, false, `${kind} scoped retry queued during stop_all must clear active state`);
     assert.equal(liveState.nativeViews.has(id), false, `${kind} scoped retry queued during stop_all must remove native view`);
   }
+});
+
+test('Wave 72 R7: monotonic identity-scoped revocation across stale native commits and schedule winner change', async () => {
+  const now = 1_700_000_000_000;
+
+  // 1. R6-P1-01: suspended public updateLiveView() AND initial startLiveView() followed by failing same-identity private update B
+  for (const kind of ['meeting', 'swarm']) {
+    for (const phase of ['update', 'initial_start', 'update_stop_fail_then_b_fail']) {
+      resetMock();
+      const lv = new NativeLiveView();
+      lv.enabled = true;
+      lv.lockDetails = true;
+      const id = kind === 'meeting' ? MEETING_LIVE_VIEW_ID : SWARM_LIVE_VIEW_ID;
+      const entityId = kind === 'meeting' ? 'm-stale' : 's-stale';
+      const secretTitle = kind === 'meeting' ? 'Stale Public Call' : 'Stale Public Swarm';
+      const isUpdatePhase = phase !== 'initial_start';
+
+      if (isUpdatePhase) {
+        assert.equal(await (kind === 'meeting'
+          ? lv.startOrUpdateMeeting({ phase: 'live', meetingId: entityId, title: secretTitle, provider: 'Zoom', startsAtMs: now - 60_000, elapsedMs: 60_000, autoJoinEnabled: false, participantCount: 2, lockDetails: true }, now, 'hub-a', 'mgr-a')
+          : lv.startOrUpdateSwarm({ phase: 'active', swarmId: entityId, title: secretTitle, machine: 'mac', session: 's1', workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true }, now, 'hub-a', 'mgr-a')), true);
+      }
+
+      let entered;
+      const enteredP = new Promise((r) => { entered = r; });
+      let release;
+      if (isUpdatePhase) {
+        liveState.onUpdateEntered = () => entered();
+        liveState.delayUpdateLiveView = new Promise((r) => { release = r; });
+      } else {
+        liveState.onStartEntered = () => entered();
+        liveState.delayStartLiveView = new Promise((r) => { release = r; });
+      }
+
+      const staleA = kind === 'meeting'
+        ? lv.startOrUpdateMeeting({ phase: 'live', meetingId: entityId, title: secretTitle, provider: 'Zoom', startsAtMs: now - 60_000, elapsedMs: 90_000, autoJoinEnabled: false, participantCount: 2, lockDetails: true }, now, 'hub-a', 'mgr-a')
+        : lv.startOrUpdateSwarm({ phase: 'active', swarmId: entityId, title: secretTitle, machine: 'mac', session: 's1', workingCount: 2, waitingCount: 0, totalCount: 2, doneThreads: 1, totalThreads: 2, lockDetails: true }, now, 'hub-a', 'mgr-a');
+      await enteredP;
+
+      const isRedactedTarget = (view) => {
+        const params = view?.liveViewData?.primary?.layoutData?.abilityParameters;
+        return kind === 'meeting'
+          ? params?.topic === 'live_view_meeting_redacted'
+          : params?.title === 'live_view_swarm_redacted';
+      };
+      // Fail private update B's redacted payload on both startLiveView and updateLiveView paths
+      liveState.startErrorCode = 1003500099;
+      liveState.startErrorPredicate = isRedactedTarget;
+      liveState.updateErrorCode = 1003500099;
+      liveState.updateErrorPredicate = isRedactedTarget;
+      if (phase === 'update_stop_fail_then_b_fail') {
+        liveState.stopErrorCode = 1003500099; // first fail-closed stop fails so B enters updateLiveView()
+      }
+
+      const privateB = kind === 'meeting'
+        ? lv.startOrUpdateMeeting({ phase: 'live', meetingId: entityId, title: secretTitle, provider: 'Zoom', startsAtMs: now - 60_000, elapsedMs: 120_000, autoJoinEnabled: false, participantCount: 2, lockDetails: false }, now, 'hub-a', 'mgr-a')
+        : lv.startOrUpdateSwarm({ phase: 'active', swarmId: entityId, title: secretTitle, machine: 'mac', session: 's1', workingCount: 2, waitingCount: 0, totalCount: 2, doneThreads: 1, totalThreads: 2, lockDetails: false }, now, 'hub-a', 'mgr-a');
+
+      release();
+      liveState.delayUpdateLiveView = null;
+      liveState.delayStartLiveView = null;
+      const [, bOk] = await Promise.all([staleA, privateB]);
+
+      assert.equal(bOk, false, `${kind} (${phase}) private B must fail via targeted predicate`);
+      assert.equal(liveState.nativeViews.has(id), false, `${kind} (${phase}) must not keep unredacted view after stale commit + failing private downgrade`);
+
+      const updatesBeforeToggle = liveState.updated.length;
+      await lv.setLockDetails(false);
+      await lv.setLockDetails(true);
+      assert.equal(liveState.nativeViews.has(id), false, `${kind} (${phase}) global false->true must not restore revoked content`);
+      assert.doesNotMatch(JSON.stringify(liveState.updated.slice(updatesBeforeToggle)), new RegExp(secretTitle));
+    }
+  }
+
+  // Newer authoritative public update (privacySeq > revSeq) CAN legitimately publish again
+  resetMock();
+  const lvReg = new NativeLiveView();
+  lvReg.enabled = true;
+  lvReg.lockDetails = true;
+  assert.equal(await lvReg.startOrUpdateMeeting({
+    phase: 'upcoming', meetingId: 'm-regrant', title: 'Initial Public', provider: 'Zoom',
+    startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 2, lockDetails: true
+  }, now, 'hub-a', 'mgr-a'), true);
+  assert.equal(await lvReg.startOrUpdateMeeting({
+    phase: 'upcoming', meetingId: 'm-regrant', title: 'Temp Private', provider: 'Zoom',
+    startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 2, lockDetails: false
+  }, now, 'hub-a', 'mgr-a'), true);
+  assert.equal(await lvReg.startOrUpdateMeeting({
+    phase: 'upcoming', meetingId: 'm-regrant', title: 'Regranted Public', provider: 'Zoom',
+    startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 2, lockDetails: true
+  }, now, 'hub-a', 'mgr-a'), true);
+  assert.match(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Regranted Public/);
+
+  // 2. R6-P1-02: schedule winner changes from public M1 to higher-priority public M2 while M1 becomes private / loses metadata
+  for (const mode of ['explicit_private', 'missing_privacy']) {
+    resetMock();
+    const lv = new NativeLiveView();
+    lv.enabled = true;
+    lv.lockDetails = true;
+    assert.equal(await lv.syncMeetingsFromSchedule(projectOverviewMeetingsForLiveView([
+      { id: 'm1', title: 'Quarterly Review M1', location: 'https://zoom.us/j/111', startMs: now - 600_000, endMs: now + 1_800_000, allDay: false, isPrivate: false }
+    ]), now, 'hub-a', 'mgr-a'), true);
+    assert.match(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Quarterly Review M1/);
+
+    liveState.updateErrorCode = 1003500099;
+    liveState.updateErrorPredicate = (view) => view?.liveViewData?.primary?.layoutData?.abilityParameters?.meetingId === 'm2';
+
+    const m1Entry = {
+      id: 'm1',
+      title: 'Quarterly Review M1',
+      location: 'https://zoom.us/j/111',
+      startMs: now - 600_000,
+      endMs: now + 1_800_000,
+      allDay: false
+    };
+    if (mode === 'explicit_private') m1Entry.isPrivate = true;
+    const ok = await lv.syncMeetingsFromSchedule(projectOverviewMeetingsForLiveView([
+      m1Entry,
+      { id: 'm2', title: 'Daily Sync M2', location: 'https://meet.google.com/abc', startMs: now - 60_000, endMs: now + 1_800_000, allDay: false, isPrivate: false }
+    ]), now, 'hub-a', 'mgr-a');
+    assert.equal(ok, false, `M2 replacement (${mode}) must fail via targeted predicate`);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false, `M1 (${mode}) must not stay visible when revoked before winner selection`);
+
+    await lv.setLockDetails(false);
+    await lv.setLockDetails(true);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false, `M1 (${mode}) must not be restored by global false->true`);
+  }
+
+  // Unrelated Hub B schedule marking same meetingId 'm1' private must NOT revoke Hub A's valid public M1
+  resetMock();
+  const lvIso = new NativeLiveView();
+  lvIso.enabled = true;
+  lvIso.lockDetails = true;
+  assert.equal(await lvIso.syncMeetingsFromSchedule(projectOverviewMeetingsForLiveView([
+    { id: 'm1', title: 'Hub A Public M1', location: 'https://zoom.us/j/111', startMs: now - 600_000, endMs: now + 1_800_000, allDay: false, isPrivate: false }
+  ]), now, 'hub-a', 'mgr-a'), true);
+  liveState.updateErrorCode = 1003500099;
+  liveState.updateErrorPredicate = (view) => view?.liveViewData?.primary?.layoutData?.abilityParameters?.meetingId === 'm2';
+  assert.equal(await lvIso.syncMeetingsFromSchedule(projectOverviewMeetingsForLiveView([
+    { id: 'm1', title: 'Hub B Private M1', location: '', startMs: now - 600_000, endMs: now + 1_800_000, allDay: false, isPrivate: true },
+    { id: 'm2', title: 'Hub B M2 Fail', location: '', startMs: now - 60_000, endMs: now + 1_800_000, allDay: false, isPrivate: false }
+  ]), now, 'hub-b', 'mgr-b'), false);
+  assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), true);
+  assert.match(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Hub A Public M1/);
+
+  // In-flight M1 revoked via syncMeetingsFromSchedule([M1 private, M2 public]) even after meetingIntentState was overwritten
+  resetMock();
+  const lvFlight = new NativeLiveView();
+  lvFlight.enabled = true;
+  lvFlight.lockDetails = true;
+  let m1StartEntered;
+  const m1StartEnteredP = new Promise((r) => { m1StartEntered = r; });
+  let releaseM1Start;
+  liveState.onStartEntered = () => m1StartEntered();
+  liveState.delayStartLiveView = new Promise((r) => { releaseM1Start = r; });
+  const m1StartP = lvFlight.startOrUpdateMeeting({
+    phase: 'live', meetingId: 'm1', title: 'InFlight M1 Secret', provider: 'Zoom',
+    startsAtMs: now - 600_000, elapsedMs: 600_000, autoJoinEnabled: false, participantCount: 2, lockDetails: true
+  }, now, 'hub-a', 'mgr-a');
+  await m1StartEnteredP;
+  // Overwrite meetingIntentState with M3 so only inFlightMeeting* identifies M1
+  const m3ReplaceP = lvFlight.startOrUpdateMeeting({
+    phase: 'upcoming', meetingId: 'm3', title: 'Interim M3', provider: 'Meet',
+    startsAtMs: now + 300_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 1, lockDetails: true
+  }, now, 'hub-a', 'mgr-a');
+  // Fail M2 and M3 so only revocation of in-flight M1 can clear the view
+  liveState.startErrorPredicate = (view) => view?.liveViewData?.primary?.layoutData?.abilityParameters?.meetingId !== 'm1';
+  liveState.startErrorCode = 1003500099;
+  liveState.updateErrorPredicate = (view) => view?.liveViewData?.primary?.layoutData?.abilityParameters?.meetingId !== 'm1';
+  liveState.updateErrorCode = 1003500099;
+  const schedRevokeP = lvFlight.syncMeetingsFromSchedule(projectOverviewMeetingsForLiveView([
+    { id: 'm1', title: 'InFlight M1 Secret', location: 'https://zoom.us/j/111', startMs: now - 600_000, endMs: now + 1_800_000, allDay: false, isPrivate: true },
+    { id: 'm2', title: 'M2 Winner Fail', location: '', startMs: now - 60_000, endMs: now + 1_800_000, allDay: false, isPrivate: false }
+  ]), now, 'hub-a', 'mgr-a');
+  releaseM1Start();
+  liveState.delayStartLiveView = null;
+  await Promise.all([m1StartP, m3ReplaceP, schedRevokeP]);
+  assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false, 'in-flight M1 revoked while intent was overwritten must not survive');
+  await lvFlight.setLockDetails(false);
+  await lvFlight.setLockDetails(true);
+  assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
 });

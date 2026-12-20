@@ -248,12 +248,17 @@ export class NativeLiveView {
   private publishedMeetingManager: string = '';
   private publishedMeetingRawLockDetails: boolean = false;
   private meetingCleanupPending: boolean = false;
+  private meetingPrivacySeq: number = 0;
+  private meetingRevokedSeqByKey: Map<string, number> = new Map<string, number>();
+  private inFlightMeetingOwner: string = '';
+  private inFlightMeetingId: string = '';
   private publishedMeetingAtMs: number = 0;
   private publishedMeetingWallMs: number = 0;
   private meetingIntentKind: 'none' | 'publish' | 'stop_all' | 'stop_hub' = 'none';
   private meetingIntentHub: string = '';
   private meetingIntentState: MeetingLiveState = emptyMeetingLiveState(false);
   private meetingIntentRawLockDetails: boolean = false;
+  private meetingIntentPrivacySeq: number = 0;
   private meetingIntentOwner: string = '';
   private meetingIntentManager: string = '';
   private meetingIntentAtMs: number = 0;
@@ -263,10 +268,13 @@ export class NativeLiveView {
   private publishedSwarmManager: string = '';
   private publishedSwarmRawLockDetails: boolean = false;
   private swarmCleanupPending: boolean = false;
+  private swarmPrivacySeq: number = 0;
+  private swarmRevokedSeqByKey: Map<string, number> = new Map<string, number>();
   private swarmIntentKind: 'none' | 'publish' | 'stop_all' | 'stop_hub' = 'none';
   private swarmIntentHub: string = '';
   private swarmIntentState: SwarmLiveState = emptySwarmLiveState(false);
   private swarmIntentRawLockDetails: boolean = false;
+  private swarmIntentPrivacySeq: number = 0;
   private swarmIntentOwner: string = '';
   private swarmIntentManager: string = '';
   private swarmIntentAtMs: number = 0;
@@ -727,6 +735,46 @@ export class NativeLiveView {
     } catch (_) {}
   }
 
+  private recordMeetingRevocation(owner: string, meetingId: string): void {
+    const key = `${owner}\u0000${meetingId}`;
+    const revSeq = ++this.meetingPrivacySeq;
+    this.meetingRevokedSeqByKey.delete(key);
+    this.meetingRevokedSeqByKey.set(key, revSeq);
+    if (this.meetingRevokedSeqByKey.size > 64) {
+      const oldest = this.meetingRevokedSeqByKey.keys().next();
+      if (!oldest.done) this.meetingRevokedSeqByKey.delete(oldest.value);
+    }
+    if (this.meetingActive && this.publishedMeetingOwner === owner && this.meetingState.meetingId === meetingId) {
+      this.publishedMeetingRawLockDetails = false;
+    }
+  }
+
+  private isMeetingRawDisclosureAllowed(owner: string, meetingId: string, capturedRawLock: boolean, capturedPrivacySeq: number): boolean {
+    if (!capturedRawLock) return false;
+    const revSeq = this.meetingRevokedSeqByKey.get(`${owner}\u0000${meetingId}`);
+    return revSeq === undefined || capturedPrivacySeq > revSeq;
+  }
+
+  private recordSwarmRevocation(owner: string, swarmId: string): void {
+    const key = `${owner}\u0000${swarmId}`;
+    const revSeq = ++this.swarmPrivacySeq;
+    this.swarmRevokedSeqByKey.delete(key);
+    this.swarmRevokedSeqByKey.set(key, revSeq);
+    if (this.swarmRevokedSeqByKey.size > 64) {
+      const oldest = this.swarmRevokedSeqByKey.keys().next();
+      if (!oldest.done) this.swarmRevokedSeqByKey.delete(oldest.value);
+    }
+    if (this.swarmActive && this.publishedSwarmOwner === owner && this.swarmState.swarmId === swarmId) {
+      this.publishedSwarmRawLockDetails = false;
+    }
+  }
+
+  private isSwarmRawDisclosureAllowed(owner: string, swarmId: string, capturedRawLock: boolean, capturedPrivacySeq: number): boolean {
+    if (!capturedRawLock) return false;
+    const revSeq = this.swarmRevokedSeqByKey.get(`${owner}\u0000${swarmId}`);
+    return revSeq === undefined || capturedPrivacySeq > revSeq;
+  }
+
   /** Derives and publishes Meeting LiveView (`id = 7003`) from calendar/schedule entries. */
   async syncMeetingsFromSchedule(
     entries: readonly MeetingLiveScheduleEntry[],
@@ -734,6 +782,24 @@ export class NativeLiveView {
     ownerProfile: string = '',
     ownerManager: string = ''
   ): Promise<boolean> {
+    const resolvedOwner = ownerProfile || this.ownerProfile;
+    // Reconcile source-level revocations for published/in-flight meetings of this owner before winner selection.
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry.isPrivate !== false) {
+        const matchesPublished = this.meetingActive &&
+          this.publishedMeetingOwner === resolvedOwner &&
+          this.meetingState.meetingId === entry.id;
+        const matchesPending = this.meetingIntentKind === 'publish' &&
+          this.meetingIntentOwner === resolvedOwner &&
+          this.meetingIntentState.meetingId === entry.id;
+        const matchesInFlight = this.inFlightMeetingOwner === resolvedOwner &&
+          this.inFlightMeetingId === entry.id;
+        if (matchesPublished || matchesPending || matchesInFlight) {
+          this.recordMeetingRevocation(resolvedOwner, entry.id);
+        }
+      }
+    }
     // Derive source-level disclosure eligibility independently of global lockDetails so false->true restores public views.
     const derived = deriveMeetingLiveStateFromSchedule(entries, true, nowMs);
     return this.startOrUpdateMeeting(derived, nowMs, ownerProfile, ownerManager);
@@ -756,11 +822,10 @@ export class NativeLiveView {
       await this.stopMeeting(resolvedOwner);
       return true;
     }
-    // Synchronously revoke disclosure eligibility on a source-level downgrade for the currently published meeting.
-    if (!state.lockDetails && this.meetingActive &&
-      this.publishedMeetingOwner === resolvedOwner &&
-      this.meetingState.meetingId === state.meetingId) {
-      this.publishedMeetingRawLockDetails = false;
+    // Synchronously record a monotonic identity-scoped revocation on a source-level downgrade.
+    const privacySeq = ++this.meetingPrivacySeq;
+    if (!state.lockDetails) {
+      this.recordMeetingRevocation(resolvedOwner, state.meetingId);
     }
     this.meetingIntentKind = 'publish';
     this.meetingIntentHub = '';
@@ -776,6 +841,7 @@ export class NativeLiveView {
       lockDetails: state.lockDetails
     };
     this.meetingIntentRawLockDetails = state.lockDetails;
+    this.meetingIntentPrivacySeq = privacySeq;
     this.meetingIntentOwner = resolvedOwner;
     this.meetingIntentManager = resolvedManager;
     this.meetingIntentAtMs = nowMs;
@@ -793,10 +859,13 @@ export class NativeLiveView {
     }
     const targetState = this.meetingIntentState;
     const targetRawLock = this.meetingIntentRawLockDetails;
+    const targetPrivacySeq = this.meetingIntentPrivacySeq;
     const targetOwner = this.meetingIntentOwner;
     const targetManager = this.meetingIntentManager;
     const targetAtMs = this.meetingIntentAtMs;
     const targetWallMs = this.meetingIntentWallMs;
+    this.inFlightMeetingOwner = targetOwner;
+    this.inFlightMeetingId = targetState.meetingId;
     try {
       const systemOn = await this.refreshSystemState();
       if (seq !== this.meetingIntentSeq || !this.enabled || this.meetingIntentKind !== 'publish') {
@@ -819,6 +888,12 @@ export class NativeLiveView {
       const effectiveElapsedMs = targetState.phase === 'live' && targetState.elapsedMs > 0
         ? targetState.elapsedMs + queueDelayMs
         : targetState.elapsedMs;
+      const targetCurrentlyAllowed = this.isMeetingRawDisclosureAllowed(
+        targetOwner,
+        targetState.meetingId,
+        targetRawLock,
+        targetPrivacySeq
+      );
       const effectiveState: MeetingLiveState = {
         phase: targetState.phase,
         meetingId: targetState.meetingId,
@@ -828,7 +903,7 @@ export class NativeLiveView {
         elapsedMs: effectiveElapsedMs,
         autoJoinEnabled: targetState.autoJoinEnabled,
         participantCount: targetState.participantCount,
-        lockDetails: this.lockDetails && targetRawLock
+        lockDetails: this.lockDetails && targetCurrentlyAllowed
       };
       const spec = buildMeetingLiveViewSpec(effectiveState, meetingStrings(), effectiveNow);
       const payload = await this.buildNativePayload(spec, true, targetOwner, targetManager);
@@ -870,20 +945,26 @@ export class NativeLiveView {
           }
         }
       }
+      const commitRawAllowed = this.isMeetingRawDisclosureAllowed(
+        targetOwner,
+        targetState.meetingId,
+        targetRawLock,
+        targetPrivacySeq
+      );
       this.meetingActive = true;
       this.meetingState = effectiveState;
       this.publishedMeetingOwner = targetOwner;
       this.publishedMeetingManager = targetManager;
-      this.publishedMeetingRawLockDetails = targetRawLock;
+      this.publishedMeetingRawLockDetails = commitRawAllowed;
       this.meetingCleanupPending = false;
       this.publishedMeetingAtMs = effectiveNow;
       this.publishedMeetingWallMs = evalWallMs;
-      if (seq !== this.meetingIntentSeq) {
-        if (this.meetingActive && this.meetingState.lockDetails && (!this.lockDetails || !this.publishedMeetingRawLockDetails)) {
-          await this.stopPublishedMeetingFailClosed();
-        }
+      if (this.meetingActive && this.meetingState.lockDetails && (!this.lockDetails || !this.publishedMeetingRawLockDetails)) {
+        await this.stopPublishedMeetingFailClosed();
+        if (seq === this.meetingIntentSeq) this.meetingIntentKind = 'none';
         return false;
       }
+      if (seq !== this.meetingIntentSeq) return false;
       this.meetingIntentKind = 'none';
       this.meetingStatusCode = '';
       return true;
@@ -900,6 +981,9 @@ export class NativeLiveView {
         }
       }
       return false;
+    } finally {
+      this.inFlightMeetingOwner = '';
+      this.inFlightMeetingId = '';
     }
   }
 
@@ -996,11 +1080,10 @@ export class NativeLiveView {
       await this.stopSwarm(resolvedOwner);
       return true;
     }
-    // Synchronously revoke disclosure eligibility on a source-level downgrade for the currently published swarm.
-    if (!state.lockDetails && this.swarmActive &&
-      this.publishedSwarmOwner === resolvedOwner &&
-      this.swarmState.swarmId === state.swarmId) {
-      this.publishedSwarmRawLockDetails = false;
+    // Synchronously record a monotonic identity-scoped revocation on a source-level downgrade.
+    const privacySeq = ++this.swarmPrivacySeq;
+    if (!state.lockDetails) {
+      this.recordSwarmRevocation(resolvedOwner, state.swarmId);
     }
     this.swarmIntentKind = 'publish';
     this.swarmIntentHub = '';
@@ -1018,6 +1101,7 @@ export class NativeLiveView {
       lockDetails: state.lockDetails
     };
     this.swarmIntentRawLockDetails = state.lockDetails;
+    this.swarmIntentPrivacySeq = privacySeq;
     this.swarmIntentOwner = resolvedOwner;
     this.swarmIntentManager = resolvedManager;
     this.swarmIntentAtMs = nowMs;
@@ -1034,6 +1118,7 @@ export class NativeLiveView {
     }
     const targetState = this.swarmIntentState;
     const targetRawLock = this.swarmIntentRawLockDetails;
+    const targetPrivacySeq = this.swarmIntentPrivacySeq;
     const targetOwner = this.swarmIntentOwner;
     const targetManager = this.swarmIntentManager;
     const targetAtMs = this.swarmIntentAtMs;
@@ -1053,6 +1138,12 @@ export class NativeLiveView {
         if (seq === this.swarmIntentSeq) this.swarmStatusCode = 'live_view_system_disabled';
         return false;
       }
+      const targetCurrentlyAllowed = this.isSwarmRawDisclosureAllowed(
+        targetOwner,
+        targetState.swarmId,
+        targetRawLock,
+        targetPrivacySeq
+      );
       const effectiveState: SwarmLiveState = {
         phase: targetState.phase,
         swarmId: targetState.swarmId,
@@ -1064,7 +1155,7 @@ export class NativeLiveView {
         totalCount: targetState.totalCount,
         doneThreads: targetState.doneThreads,
         totalThreads: targetState.totalThreads,
-        lockDetails: this.lockDetails && targetRawLock
+        lockDetails: this.lockDetails && targetCurrentlyAllowed
       };
       const spec = buildSwarmLiveViewSpec(effectiveState, swarmStrings(), targetAtMs);
       const payload = await this.buildNativePayload(spec, true, targetOwner, targetManager);
@@ -1106,18 +1197,24 @@ export class NativeLiveView {
           }
         }
       }
+      const commitRawAllowed = this.isSwarmRawDisclosureAllowed(
+        targetOwner,
+        targetState.swarmId,
+        targetRawLock,
+        targetPrivacySeq
+      );
       this.swarmActive = true;
       this.swarmState = effectiveState;
       this.publishedSwarmOwner = targetOwner;
       this.publishedSwarmManager = targetManager;
-      this.publishedSwarmRawLockDetails = targetRawLock;
+      this.publishedSwarmRawLockDetails = commitRawAllowed;
       this.swarmCleanupPending = false;
-      if (seq !== this.swarmIntentSeq) {
-        if (this.swarmActive && this.swarmState.lockDetails && (!this.lockDetails || !this.publishedSwarmRawLockDetails)) {
-          await this.stopPublishedSwarmFailClosed();
-        }
+      if (this.swarmActive && this.swarmState.lockDetails && (!this.lockDetails || !this.publishedSwarmRawLockDetails)) {
+        await this.stopPublishedSwarmFailClosed();
+        if (seq === this.swarmIntentSeq) this.swarmIntentKind = 'none';
         return false;
       }
+      if (seq !== this.swarmIntentSeq) return false;
       this.swarmIntentKind = 'none';
       this.swarmStatusCode = '';
       return true;
