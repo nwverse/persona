@@ -9,6 +9,7 @@ const liveState = {
   started: [],
   updated: [],
   stopped: [],
+  stopAttempts: 0,
   nativeViews: new Map(),
   startErrorCode: 0,
   startErrorPredicate: null,
@@ -109,6 +110,7 @@ registerHooks({
               return { resultCode: 0, message: 'ok' };
             },
             async stopLiveView(view) {
+              s.stopAttempts++;
               if (s.onStopEntered) { const fn = s.onStopEntered; s.onStopEntered = null; fn(view); }
               if (s.delayStopLiveView) await s.delayStopLiveView;
               if (s.stopErrorCode) { const e = new Error('stop'); e.code = s.stopErrorCode; s.stopErrorCode = 0; throw e; }
@@ -225,6 +227,7 @@ function resetMock() {
   liveState.started.length = 0;
   liveState.updated.length = 0;
   liveState.stopped.length = 0;
+  liveState.stopAttempts = 0;
   liveState.nativeViews.clear();
   liveState.startErrorCode = 0;
   liveState.startErrorPredicate = null;
@@ -3645,28 +3648,56 @@ test('Wave 72 R16: deadline-driven meeting phase transitions, expiration, privac
       relStop();
       liveState.delayStopLiveView = null;
       liveState.stopErrorCode = 1003500099;
+      const stopAttemptsBeforeAuto = liveState.stopAttempts; // includes initiating + in-flight explicit teardown
       // Ensure the queued 1st automatic retry also fails deterministically with 1003500099
       liveState.onStopEntered = () => { liveState.stopErrorCode = 1003500099; };
       await expStopP;
       await advanceBy(0);
+      assert.equal(liveState.stopAttempts - stopAttemptsBeforeAuto, 1, `${kind} exactly 1 automatic stop executed`);
       assert.equal(timers.size, 1, `${kind} single backoff timer armed after queued retry failed`);
       assert.equal([...timers.values()][0].at - fakeNow, 15_000, `${kind} 2nd retry delay must be 15s (not reset to 5s)`);
 
       // Execute retries 2 (15s), 3 (60s), and 4 (300s) -> after 4th execution, budget exhausted (0 timers)
       liveState.stopErrorCode = 1003500099;
       await advanceBy(15_000);
+      assert.equal(liveState.stopAttempts - stopAttemptsBeforeAuto, 2, `${kind} 2 automatic stops executed`);
       assert.equal(timers.size, 1);
       assert.equal([...timers.values()][0].at - fakeNow, 60_000, `${kind} 3rd retry delay must be 60s`);
 
       liveState.stopErrorCode = 1003500099;
       await advanceBy(60_000);
+      assert.equal(liveState.stopAttempts - stopAttemptsBeforeAuto, 3, `${kind} 3 automatic stops executed`);
       assert.equal(timers.size, 1);
       assert.equal([...timers.values()][0].at - fakeNow, 300_000, `${kind} 4th retry delay must be 300s`);
 
       liveState.stopErrorCode = 1003500099;
       await advanceBy(300_000);
+      assert.equal(liveState.stopAttempts - stopAttemptsBeforeAuto, 4, `${kind} exactly 4 automatic stop executions occurred`);
       assert.equal(timers.size, 0, `${kind} retry budget must be exhausted after exactly 4 automatic executions`);
       assert.equal(kind === 'meeting' ? lvBackoff.meetingActive : lvBackoff.swarmActive, true);
+    }
+
+    // 13. P2-R19-01: Conflicting schedule entries sharing a meeting ID fail closed in both orderings & missing privacy
+    const pubEntry = { id: 'm-conflict', title: 'ConflictSecret', provider: 'Zoom', startMs: baseNow - 10_000, endMs: baseNow + 600_000, allDay: false, autoJoinEnabled: false, isPrivate: false };
+    const privEntry = { id: 'm-conflict', title: 'ConflictSecret', provider: 'Zoom', startMs: baseNow - 60_000, endMs: baseNow + 300_000, allDay: false, autoJoinEnabled: false, isPrivate: true };
+    const missingEntry = { id: 'm-conflict', title: 'ConflictSecret', provider: 'Zoom', startMs: baseNow - 60_000, endMs: baseNow + 300_000, allDay: false, autoJoinEnabled: false };
+    const nullEntry = { id: 'm-conflict', title: 'ConflictSecret', provider: 'Zoom', startMs: baseNow - 60_000, endMs: baseNow + 300_000, allDay: false, autoJoinEnabled: false, isPrivate: null };
+    for (const [label, entries] of [
+      ['pub_then_priv', [pubEntry, privEntry]],
+      ['priv_then_pub', [privEntry, pubEntry]],
+      ['pub_then_missing', [pubEntry, missingEntry]],
+      ['null_then_pub', [nullEntry, pubEntry]]
+    ]) {
+      const derived = deriveMeetingLiveStateFromSchedule(entries, true, baseNow);
+      assert.equal(derived.lockDetails, false, `${label}: conflicting privacy metadata must withhold disclosure`);
+      resetMock();
+      timers.clear();
+      fakeNow = baseNow;
+      const lvConf = new NativeLiveView();
+      lvConf.enabled = true;
+      lvConf.lockDetails = true;
+      assert.equal(await lvConf.syncMeetingsFromSchedule(entries, fakeNow, 'hub-a', 'mgr-a'), true);
+      assert.doesNotMatch(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /ConflictSecret|Zoom/, `${label}: native view must be redacted`);
     }
   } finally {
     Date.now = origDateNow;

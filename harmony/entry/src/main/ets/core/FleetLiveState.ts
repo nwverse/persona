@@ -1139,6 +1139,14 @@ export function deriveMeetingLiveStateFromSchedule(
   let upcomingPick: MeetingLiveScheduleEntry | undefined;
   const soonWindowMs = MEETING_STARTING_SOON_WINDOW_MS;
   const upcomingWindowMs = 60 * 60 * 1000;
+  // Resolve conflicting privacy metadata across all entries sharing an ID before winner selection.
+  const restrictedIds = new Set<string>();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.isPrivate !== false) {
+      restrictedIds.add(entry.id);
+    }
+  }
 
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
@@ -1183,7 +1191,7 @@ export function deriveMeetingLiveStateFromSchedule(
       elapsedMs: Math.max(0, Math.floor(nowMs - startMs)),
       autoJoinEnabled: livePick.autoJoinEnabled,
       participantCount: 0,
-      lockDetails: lockDetails && livePick.isPrivate === false
+      lockDetails: lockDetails && livePick.isPrivate === false && !restrictedIds.has(livePick.id)
     };
   }
   const nextPick = soonPick || upcomingPick;
@@ -1202,7 +1210,7 @@ export function deriveMeetingLiveStateFromSchedule(
       elapsedMs: 0,
       autoJoinEnabled: nextPick.autoJoinEnabled,
       participantCount: 0,
-      lockDetails: lockDetails && nextPick.isPrivate === false
+      lockDetails: lockDetails && nextPick.isPrivate === false && !restrictedIds.has(nextPick.id)
     };
   }
   return emptyMeetingLiveState(lockDetails);

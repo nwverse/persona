@@ -429,9 +429,8 @@ export class NativeLiveView {
     } finally {
       if (expectedEpoch === this.meetingCleanupRetryEpoch) {
         this.meetingCleanupRetryInFlight = false;
-        if (this.meetingCleanupPending && (this.meetingActive || this.discoveredMeetingView) &&
-          this.meetingIntentKind !== 'publish') {
-          this.scheduleMeetingCleanupRetry();
+        if (this.meetingCleanupPending && (this.meetingActive || this.discoveredMeetingView)) {
+          this.ensureMeetingTimers();
         }
       }
     }
@@ -494,9 +493,8 @@ export class NativeLiveView {
     } finally {
       if (expectedEpoch === this.swarmCleanupRetryEpoch) {
         this.swarmCleanupRetryInFlight = false;
-        if (this.swarmCleanupPending && (this.swarmActive || this.discoveredSwarmView) &&
-          this.swarmIntentKind !== 'publish') {
-          this.scheduleSwarmCleanupRetry();
+        if (this.swarmCleanupPending && (this.swarmActive || this.discoveredSwarmView)) {
+          this.ensureSwarmCleanupRetry();
         }
       }
     }
