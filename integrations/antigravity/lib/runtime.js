@@ -503,9 +503,13 @@ async function models(params = {}, automatic = false) {
   }
   if ((!params.refresh || automatic) && now < (state.retryAt ?? 0)) {
     if (!params.refresh && lastGood()?.length) return cached();
-    // A discovery that failed on sign-in stops backing off once the sign-in changes, with or without a running agy acp.
-    if (!state.errorStamp || !await signInChangedSince(spec, state.errorStamp)) throw state.error;
+    // A discovery that failed on sign-in stops backing off once the sign-in differs from the one it started with, with or
+    // without a running agy acp.
+    const stamp = state.errorStamp;
+    if (!stamp || !await signInChangedSince(spec, stamp)) throw state.error;
     catalogAbort.signal.throwIfAborted();
+    // Another lookup may have retried meanwhile: judge by its newer outcome rather than clear the backoff it just set.
+    if (state.errorStamp !== stamp) return models(params, automatic);
     state.retryAt = state.failures = 0;
   }
 
@@ -522,6 +526,8 @@ async function models(params = {}, automatic = false) {
     const env = !isDefault && spec.env ? { ...base, ...spec.env } : base;
     if (profileIdOf(spec.id)) delete env.ANTIGRAVITY_GEMINI_DIR;
     const discover = provider ? discoverProviderModels : gatedDiscoverModels;
+    // The sign-in as this discovery starts: a sign-in completed while it runs then still lifts its failure's backoff.
+    const stampBefore = isNativeOAuthChannel(spec) ? oauthAccount(spec).readStamp() : undefined;
     const flight = discover(defaultSharedAcp().bin, {
       env, proxy, fetchImpl: options.fetchImpl, signal: catalogAbort.signal, timeout: options.modelsTimeoutMs,
     }).then(entries => {
@@ -552,7 +558,7 @@ async function models(params = {}, automatic = false) {
       if (isDefault) signedOut ||= SIGNED_OUT.test(error.message);
       if (state.error?.message !== error.message) log(`agy model discovery error: ${error.message}`);
       state.error = error;
-      state.errorStamp = isSignInError(error) && isNativeOAuthChannel(spec) ? oauthAccount(spec).readStamp() : undefined;
+      state.errorStamp = isSignInError(error) ? stampBefore : undefined;
       throw error;
     }).finally(() => {
       if (state.flight === flight) state.flight = undefined;

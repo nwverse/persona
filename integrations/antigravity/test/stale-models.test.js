@@ -562,6 +562,47 @@ test('a sign-in change lifts the catalog backoff with no agy acp running (#35881
   assert.equal(f.discoveries(), 2)
 })
 
+test('a sign-in completed while a failing discovery runs lifts its backoff (#35881)', async (t) => {
+  for (const [label, options, failed] of [
+    ['timeout', { holdDiscovery: true, modelsTimeoutMs: 400 }, /did not answer within/i],
+    ['slow sign-in failure', { holdDiscovery: true, modelsFail: 'Please sign in' }, /Please sign in/],
+  ]) {
+    await t.test(label, async (t) => {
+      let stamp = 'none'
+      const f = await fixture(t, NEON_CATALOG, OLD_NEON_NAME, { waitForCatalog: false, readCredentialStamp: async () => stamp, ...options })
+      await until('the first discovery', () => f.discoveries() >= 1)
+      stamp = 'signed-in' // the user signs in while that discovery still runs
+      if (!options.modelsTimeoutMs) f.holdDiscovery(false)
+      await until('the failed first discovery', () => f.logs.some((line) => failed.test(line)))
+      f.holdDiscovery(false)
+      rmSync(join(f.home, 'models-fail'), { force: true })
+
+      const result = await f.n.peer.call('launchers.models', {})
+      assert.deepEqual(result.models.map((entry) => entry.id), NEON_CATALOG.map((entry) => entry.modelId))
+      assert.equal(f.discoveries(), 2)
+    })
+  }
+})
+
+test('concurrent lookups after a sign-in change keep the backoff a failed retry just set (#35881)', async (t) => {
+  let stamp = 'signed-out', reads = 0, releaseSecond
+  const second = new Promise((resolve) => { releaseSecond = resolve })
+  // Read 1 is the first discovery's own; reads 2 and 3 are the two lookups', and the second one waits.
+  const readCredentialStamp = async () => (++reads === 3 && await second, stamp)
+  const f = await fixture(t, NEON_CATALOG, OLD_NEON_NAME, { waitForCatalog: false, modelsFail: 'Please sign in', readCredentialStamp })
+  await until('the failed first discovery', () => f.discoveries() >= 1 && f.logs.some((line) => /Please sign in/.test(line)))
+  stamp = 'signed-in'
+  writeFileSync(join(f.home, 'models-fail'), 'temporary network glitch')
+
+  const first = f.n.peer.call('launchers.models', {}).catch((error) => error)
+  const later = f.n.peer.call('launchers.models', {}).catch((error) => error)
+  await until('the retry failing', () => f.discoveries() >= 2 && f.logs.some((line) => /temporary network glitch/.test(line)))
+  assert.match((await first).message, /temporary network glitch/)
+  releaseSecond()
+  assert.match((await later).message, /temporary network glitch/)
+  assert.equal(f.discoveries(), 2, 'the second lookup does not clear the new backoff and run agy models again')
+})
+
 test('a failed availability check never reports an unresolved settings value as its model (#35881)', async (t) => {
   const f = await fixture(t, NEON_CATALOG, OLD_NEON_NAME, { waitForCatalog: false, modelsFail: 'Please sign in' })
   f.account({ models: NEON_CATALOG, omitAvailableModels: true })
