@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/herdr"
@@ -401,11 +402,11 @@ func (d updateDeps) IsDispatchReadonly(id string) bool    { return d.n.isDispatc
 func (d updateDeps) ValidModes(mode, effort string) error { return validModes(mode, effort) }
 func (d updateDeps) HasCodexPath(id string) bool          { return d.n.codexPath(id) != "" }
 func (d updateDeps) HasTraexPath(id string) bool          { return d.n.traexPath(id) != "" }
-func (d updateDeps) Refuse(code, message string, data map[string]any) error {
-	return refusal(code, message, data)
+func (d updateDeps) Refuse(code, message string, data json.RawMessage) error {
+	return refusal(code, message, rawMap(data))
 }
-func (d updateDeps) RefuseI18n(ctx context.Context, code, key string, data map[string]any) error {
-	return refusal(code, i18n.T(i18n.From(ctx), key), data)
+func (d updateDeps) RefuseI18n(ctx context.Context, code, key string, data json.RawMessage) error {
+	return refusal(code, i18n.T(i18n.From(ctx), key), rawMap(data))
 }
 func (d updateDeps) PartialErr(err error) error        { return partialModesErr(err) }
 func (d updateDeps) NoPaneForModes(id string) error    { return d.n.noPaneForModes(id) }
@@ -560,8 +561,13 @@ func (d updateDeps) AssistantEnv(h any, cwd, id string) any {
 	return env
 }
 func (d updateDeps) RuntimeAgent(h any) string { return h.(*runtimeConn).agent() }
-func (d updateDeps) ApplyAgySessionParams(ctx context.Context, h any, id, launcher string, params map[string]any) error {
-	return d.n.applyAgySessionParams(ctx, h.(*runtimeConn), id, launcher, params, false, true)
+func (d updateDeps) ApplyAgySessionParams(ctx context.Context, h any, id, launcher string, params json.RawMessage) (json.RawMessage, error) {
+	data := rawMap(params)
+	if err := d.n.applyAgySessionParams(ctx, h.(*runtimeConn), id, launcher, data, false, true); err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(data)
+	return b, err
 }
 func (d updateDeps) BeginOrigin(h any, token, origin, launcher, cwd, id string) any {
 	return d.n.runtimes.beginOriginStart(h.(*runtimeConn), token, origin, launcher, cwd, id)
@@ -577,7 +583,7 @@ func (d updateDeps) AbortGuestIfUnattested(rec any) (string, bool) {
 func (d updateDeps) CloseUnattested(ctx context.Context, h any, id string) {
 	d.n.closeUnattestedRuntimeSession(ctx, h.(*runtimeConn), id)
 }
-func (d updateDeps) CallSessionModes(ctx context.Context, h any, params map[string]any) (string, error) {
+func (d updateDeps) CallSessionModes(ctx context.Context, h any, params json.RawMessage) (string, error) {
 	rc := h.(*runtimeConn)
 	cctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(rc))
 	defer cancel()
@@ -840,8 +846,8 @@ func (d modesPaneDriver) PaneGone(err error) bool {
 }
 func (d modesPaneDriver) DeliveryRefusal(err error) error { return deliveryRefusal(err) }
 func (d modesPaneDriver) NoPaneForModes(id string) error  { return d.n.noPaneForModes(id) }
-func (d modesPaneDriver) Refuse(code, message string, data map[string]any) error {
-	return refusal(code, message, data)
+func (d modesPaneDriver) Refuse(code, message string, data json.RawMessage) error {
+	return refusal(code, message, rawMap(data))
 }
 func (d modesPaneDriver) Logf(format string, args ...any) { d.n.logf(format, args...) }
 
@@ -932,8 +938,8 @@ func (a assistantModesPort) ProcField(proc any, field, want string) (string, boo
 	}
 	return p.mode, p.needsRestartForLocked(want)
 }
-func (a assistantModesPort) ProcControl(ctx context.Context, proc any, req map[string]any) error {
-	return a.proc(proc).control(ctx, req)
+func (a assistantModesPort) ProcControl(ctx context.Context, proc any, req json.RawMessage) error {
+	return a.proc(proc).control(ctx, rawMap(req))
 }
 func (a assistantModesPort) RecordAssistantMode(proc any, field, value string, explicit bool) {
 	a.n.recordAssistantMode(a.proc(proc), field, value, explicit)

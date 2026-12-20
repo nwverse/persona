@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/agentexec"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/shellcmd"
@@ -205,56 +206,20 @@ func ChoosesProvider(args []string) bool {
 	return false
 }
 
-// setSourceOverride applies one `-c key=value` override into config, parsing
-// dotted keys as TOML paths so provider names containing punctuation work.
-func setSourceOverride(config map[string]any, raw string) error {
-	key, value, ok := strings.Cut(raw, "=")
-	if !ok {
-		return errors.New("invalid model provider override")
-	}
-	// Let TOML parse quoted dotted keys, including provider names containing punctuation.
-	var path map[string]any
-	if toml.Unmarshal([]byte(key+"=0"), &path) != nil {
-		return errors.New("invalid model provider override")
-	}
-	var wrapped struct {
-		Value any
-	}
-	if toml.Unmarshal([]byte("Value="+value), &wrapped) != nil {
-		wrapped.Value = value // Codex accepts unquoted strings in -c values.
-	}
-	current := config
-	for {
-		for name, entry := range path {
-			if nested, ok := entry.(map[string]any); ok {
-				next, _ := current[name].(map[string]any)
-				if next == nil {
-					next = map[string]any{}
-					current[name] = next
-				}
-				current, path = next, nested
-			} else {
-				current[name] = wrapped.Value
-				return nil
-			}
-			break
-		}
-	}
-}
-
 // CodexRunProvider reads the launcher's provider configuration and rewrites
 // run.Args so the -c/--config overrides are merged into the isolated config
 // instead of being passed to the CLI. It returns the config fragment to merge
-// into the isolated config.toml.
-func CodexRunProvider(runArgs []string, runEnv []string, profile string) ([]string, map[string]any, error) {
-	settings := map[string]any{}
+// into the isolated config.toml. The open TOML tree uses modelhttp's named
+// dynamic type so the execution domain stays free of untyped map payloads.
+func CodexRunProvider(runArgs []string, runEnv []string, profile string) ([]string, modelhttp.CodexConfigTree, error) {
+	settings := modelhttp.CodexConfigTree{}
 	if envValue(runEnv, "CODEX_HOME") != "" || ChoosesProvider(runArgs) {
 		raw, err := os.ReadFile(filepath.Join(profile, "config.toml"))
 		if !os.IsNotExist(err) && (err != nil || toml.Unmarshal(raw, &settings) != nil) {
 			return nil, nil, errors.New("codex: cannot read launcher provider configuration")
 		}
 	}
-	config := map[string]any{}
+	config := modelhttp.CodexConfigTree{}
 	args := slices.Clone(runArgs[:1])
 	for rest := runArgs[1:]; len(rest) > 0; {
 		arg := rest[0]
@@ -276,7 +241,7 @@ func CodexRunProvider(runArgs []string, runEnv []string, profile string) ([]stri
 			args = append(args, arg)
 			continue
 		}
-		if err := setSourceOverride(settings, override); err != nil {
+		if err := modelhttp.SetDottedOverride(settings, override); err != nil {
 			return nil, nil, err
 		}
 		key, _, _ := strings.Cut(override, "=")
@@ -286,10 +251,10 @@ func CodexRunProvider(runArgs []string, runEnv []string, profile string) ([]stri
 	}
 	if id, _ := settings["model_provider"].(string); id != "" {
 		config["model_provider"] = id
-		providers, _ := settings["model_providers"].(map[string]any)
-		if provider, ok := providers[id].(map[string]any); ok {
+		providers := settings.Tree("model_providers")
+		if provider := providers.Tree(id); provider != nil {
 			delete(provider, "model_catalog_url")
-			config["model_providers"] = map[string]any{id: provider}
+			config["model_providers"] = modelhttp.CodexConfigTree{id: provider}
 		}
 	}
 	return args, config, nil
@@ -489,11 +454,11 @@ func PrepareCodexExec(ctx context.Context, run *exec.Cmd, home string, p proto.M
 	}
 	run.Args = args
 	config["approval_policy"] = "never"
-	config["mcp_servers"] = map[string]any{}
+	config["mcp_servers"] = modelhttp.CodexConfigTree{}
 	config["web_search"] = "disabled"
 	config["agents"] = map[string]int{"max_depth": 0}
 	config["model_catalog_json"] = catalogPath
-	config["tools"] = map[string]any{
+	config["tools"] = modelhttp.CodexConfigTree{
 		"experimental_request_user_input": map[string]bool{"enabled": false},
 		"update_plan":                     map[string]bool{"enabled": false},
 	}

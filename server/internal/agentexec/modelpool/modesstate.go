@@ -1,6 +1,7 @@
 package modelpool
 
 import (
+	"encoding/json"
 	"slices"
 	"time"
 
@@ -17,14 +18,16 @@ import (
 // fills the detail when absent, and returns the i18n key for the summary plus whether the original message must be
 // appended (a non-RPC error with a message). The node owns the rpc.Error extraction, i18n lookup and JSON encoding;
 // the delivery sentinel and the "not_delivered" code are passed in from the node so the constants stay single-sourced.
-func ApplyPartialMode(data map[string]any, code, origMsg, deliveredUnknown, notDelivered string) (key string, appendOriginal bool) {
-	data["delivered"] = deliveredUnknown
-	data["partial"] = true
-	data["retryable"] = false
+func ApplyPartialMode(data map[string]json.RawMessage, code, origMsg, deliveredUnknown, notDelivered string) (key string, appendOriginal bool) {
+	data["delivered"] = rawJSON(deliveredUnknown)
+	data["partial"] = rawJSON(true)
+	data["retryable"] = rawJSON(false)
 	key = "rpc-errors.modes_partial_failed"
 	switch code {
 	case notDelivered:
-		if reason, _ := data["reason"].(string); reason == "terminal_finished" {
+		var reason string
+		_ = json.Unmarshal(data["reason"], &reason)
+		if reason == "terminal_finished" {
 			key = "rpc-errors.modes_partial_terminal_finished"
 		} else {
 			key = "rpc-errors.modes_partial_not_delivered"
@@ -35,7 +38,7 @@ func ApplyPartialMode(data map[string]any, code, origMsg, deliveredUnknown, notD
 		key = "rpc-errors.modes_bypass_unavailable"
 	}
 	if _, hasDetail := data["detail"]; !hasDetail && origMsg != "" {
-		data["detail"] = origMsg
+		data["detail"] = rawJSON(origMsg)
 	}
 	return key, code == "" && origMsg != ""
 }

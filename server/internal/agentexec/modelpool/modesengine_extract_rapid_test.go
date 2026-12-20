@@ -174,7 +174,7 @@ func contains(xs []string, x string) bool {
 
 type recordedControl struct {
 	field string
-	req   map[string]any
+	req   json.RawMessage
 }
 type recordedRecord struct {
 	field    string
@@ -227,8 +227,12 @@ func (f *fakeAssistant) ProcField(_ any, field, want string) (string, bool) {
 	}
 	return f.prevMode, f.restartM
 }
-func (f *fakeAssistant) ProcControl(_ context.Context, _ any, req map[string]any) error {
-	f.controls = append(f.controls, recordedControl{req["subtype"].(string), req})
+func (f *fakeAssistant) ProcControl(_ context.Context, _ any, req json.RawMessage) error {
+	var head struct {
+		Subtype string `json:"subtype"`
+	}
+	_ = json.Unmarshal(req, &head)
+	f.controls = append(f.controls, recordedControl{head.Subtype, req})
 	return f.ctrlErr
 }
 func (f *fakeAssistant) RecordAssistantMode(_ any, field, value string, explicit bool) {
@@ -312,9 +316,13 @@ func TestRapidModesAssistantLoopAutoNullLevel(t *testing.T) {
 		if len(f.controls) != 1 {
 			t.Fatalf("effort %q: want 1 control, got %d", tc.effort, len(f.controls))
 		}
-		settings, ok := f.controls[0].req["settings"].(map[string]any)
+		var body map[string]any
+		if err := json.Unmarshal(f.controls[0].req, &body); err != nil {
+			t.Fatal(err)
+		}
+		settings, ok := body["settings"].(map[string]any)
 		if !ok {
-			t.Fatalf("effort request missing settings: %+v", f.controls[0].req)
+			t.Fatalf("effort request missing settings: %s", f.controls[0].req)
 		}
 		if settings["effortLevel"] != tc.want {
 			t.Fatalf("effort %q level = %#v, want %#v", tc.effort, settings["effortLevel"], tc.want)

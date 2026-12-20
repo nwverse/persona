@@ -1,6 +1,7 @@
 package modelpool
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -184,13 +185,19 @@ func TestRapidModesStatePartial(t *testing.T) {
 		code := rapid.SampledFrom(codes).Draw(rt, "code")
 		reason := rapid.SampledFrom(reasons).Draw(rt, "reason")
 		orig := rapid.String().Draw(rt, "orig")
-		data := map[string]any{}
+		data := map[string]json.RawMessage{}
 		if reason != "" {
-			data["reason"] = reason
+			data["reason"] = rawJSON(reason)
 		}
 		key, appendOrig := ApplyPartialMode(data, code, orig, "unknown", "not_delivered")
-		if data["delivered"] != "unknown" || data["partial"] != true || data["retryable"] != false {
-			rt.Fatalf("flags not set: %v", data)
+		var flags struct {
+			Delivered string `json:"delivered"`
+			Partial   bool   `json:"partial"`
+			Retryable bool   `json:"retryable"`
+		}
+		_ = json.Unmarshal(rawJSON(data), &flags)
+		if flags.Delivered != "unknown" || !flags.Partial || flags.Retryable {
+			rt.Fatalf("flags not set: %s", rawJSON(data))
 		}
 		if key == "" || !startsWith(key, "rpc-errors.") {
 			rt.Fatalf("bad key %q", key)

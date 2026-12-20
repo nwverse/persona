@@ -366,16 +366,17 @@ func RunAgyModelCommandInDetailed(ctx context.Context, cancel context.CancelCaus
 
 // AgySettingsPorts are the node-owned inputs to the strict agy settings
 // document: the orchestrator projection and the on-disk settings reader used
-// to carry over only customModelsConfig.
+// to carry over only customModelsConfig. The reader returns the raw settings
+// JSON; this package projects the one allowed key itself.
 type AgySettingsPorts struct {
 	orchestratorSettings func(orch *proto.OrchestratorConfig, catalog []proto.AgentModel) map[string]string
-	readSettingsFile     func(path string) (map[string]any, error)
+	readSettingsFile     func(path string) (json.RawMessage, error)
 }
 
 // NewAgySettingsPorts builds the settings port set.
 func NewAgySettingsPorts(
 	orchestratorSettings func(orch *proto.OrchestratorConfig, catalog []proto.AgentModel) map[string]string,
-	readSettingsFile func(path string) (map[string]any, error),
+	readSettingsFile func(path string) (json.RawMessage, error),
 ) AgySettingsPorts {
 	return AgySettingsPorts{
 		orchestratorSettings: orchestratorSettings,
@@ -383,59 +384,59 @@ func NewAgySettingsPorts(
 	}
 }
 
+// agyPermissions is the strict zero-permission allow/ask/deny document.
+type agyPermissions struct {
+	Allow []string `json:"allow"`
+	Ask   []string `json:"ask"`
+	Deny  []string `json:"deny"`
+}
+
 // AgyModelRunSettingsFrom builds the strict, zero-permission settings payload
-// passed via `agy --settings` (cold) or written as the warm worker's own
-// isolated settings.json. provider is the model provider the run's launcher
-// implies ("gemini" sets modelProvider, "" leaves agy on its own Google
-// sign-in). The provider is never read from the user's settings.json, so one
-// launcher's channel cannot leak into another's run; only customModelsConfig
-// is kept from it. Permissions, hooks, statusLine, title and trustedWorkspaces
-// are never inherited.
+// passed via `agy --settings` (cold) or written as the warm worker's isolated
+// settings.json. The provider is the launcher-implied one ("gemini" sets
+// modelProvider, "" keeps agy's Google sign-in) and is never read from the
+// user's settings.json, so one launcher cannot leak into another's run; only
+// customModelsConfig is inherited. Permissions, hooks, statusLine, title and
+// trustedWorkspaces are never inherited.
 func AgyModelRunSettingsFrom(dataRoot, provider string, orch *proto.OrchestratorConfig, catalog []proto.AgentModel, ports AgySettingsPorts) ([]byte, error) {
-	cfg := map[string]any{
-		// agentMode "": forces default non-auto mode so auto/accept-edits cannot auto-approve any action.
-		"agentMode": "",
-		// toolPermission "strict": defense-in-depth requiring explicit approval for every tool action, overriding any allow rules.
-		"toolPermission": "strict",
-		// allowNonWorkspaceAccess false: forbids reading or writing paths outside the empty temporary directory.
-		"allowNonWorkspaceAccess": false,
-		// disableSlashCommands true: paired with --disable-slash-commands so prompts starting with `/` are sent verbatim.
-		"disableSlashCommands": true,
-		// Disable terminal bells, tips, feedback surveys, and shell-executed statusLine/title scripts.
-		"notifications":      false,
-		"showTips":           false,
-		"showFeedbackSurvey": false,
-		"statusLine":         map[string]any{"enabled": false},
-		"title":              map[string]any{"enabled": false},
-		// permissions.deny: hard-blocks all permissioned tool namespaces (Deny > Ask > Allow in Antigravity).
-		"permissions": map[string]any{
-			"allow": []string{},
-			"ask":   []string{},
-			"deny": []string{
-				"command(*)",
-				"read_file(*)",
-				"write_file(*)",
-				"read_url(*)",
-				"execute_url(*)",
-				"mcp(*)",
-				"unsandboxed(*)",
+	// RawMessage map (not map[string]any): typed execution payload, sorted JSON keys like the former map.
+	cfg := map[string]json.RawMessage{
+		"agentMode":               rawJSON(""),       // default non-auto: auto/accept-edits cannot auto-approve
+		"toolPermission":          rawJSON("strict"), // explicit approval for every tool action
+		"allowNonWorkspaceAccess": rawJSON(false),    // no reads/writes outside the empty temp dir
+		"disableSlashCommands":    rawJSON(true),     // prompts starting with `/` are sent verbatim
+		"notifications":           rawJSON(false),    // no terminal bells
+		"showTips":                rawJSON(false),
+		"showFeedbackSurvey":      rawJSON(false),
+		"statusLine":              rawJSON(map[string]bool{"enabled": false}), // no shell-executed statusLine
+		"title":                   rawJSON(map[string]bool{"enabled": false}),
+		// Deny > Ask > Allow in Antigravity: hard-block every permissioned namespace.
+		"permissions": rawJSON(agyPermissions{
+			Allow: []string{},
+			Ask:   []string{},
+			Deny: []string{
+				"command(*)", "read_file(*)", "write_file(*)", "read_url(*)",
+				"execute_url(*)", "mcp(*)", "unsandboxed(*)",
 			},
-		},
+		}),
 	}
 	if provider != "" {
-		cfg["modelProvider"] = provider
+		cfg["modelProvider"] = rawJSON(provider)
 	}
 	if om := ports.orchestratorSettings(orch, catalog); len(om) > 0 {
-		cfg["orchestrator"] = om
+		cfg["orchestrator"] = rawJSON(om)
 	}
 	if dataRoot != "" {
 		cfgPath := filepath.Join(dataRoot, "settings.json")
 		if real, err := filepath.EvalSymlinks(cfgPath); err == nil {
 			cfgPath = real
 		}
-		if existing, err := ports.readSettingsFile(cfgPath); err == nil {
-			if cm, ok := existing["customModelsConfig"]; ok && cm != nil {
-				cfg["customModelsConfig"] = cm
+		if raw, err := ports.readSettingsFile(cfgPath); err == nil {
+			var existing struct {
+				CustomModelsConfig json.RawMessage `json:"customModelsConfig"`
+			}
+			if json.Unmarshal(raw, &existing) == nil && len(existing.CustomModelsConfig) > 0 && string(existing.CustomModelsConfig) != "null" {
+				cfg["customModelsConfig"] = existing.CustomModelsConfig
 			}
 		}
 	}

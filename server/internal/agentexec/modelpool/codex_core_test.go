@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -91,11 +92,11 @@ wire_api = "responses"
 	if config["model_provider"] != "custom" {
 		t.Fatalf("model_provider = %v", config["model_provider"])
 	}
-	providers, ok := config["model_providers"].(map[string]any)
+	providers, ok := config["model_providers"].(modelhttp.CodexConfigTree)
 	if !ok {
 		t.Fatalf("model_providers type %T", config["model_providers"])
 	}
-	custom, ok := providers["custom"].(map[string]any)
+	custom, ok := providers["custom"].(modelhttp.CodexConfigTree)
 	if !ok {
 		t.Fatalf("custom provider %#v", providers)
 	}
@@ -115,7 +116,7 @@ func TestCodexRunProviderInlineTableOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	custom := config["model_providers"].(map[string]any)["custom"].(map[string]any)
+	custom := config["model_providers"].(modelhttp.CodexConfigTree)["custom"].(modelhttp.CodexConfigTree)
 	if custom["base_url"] != "https://gw.example.com/v1" || custom["wire_api"] != "responses" {
 		t.Fatalf("inline provider not merged: %#v", custom)
 	}

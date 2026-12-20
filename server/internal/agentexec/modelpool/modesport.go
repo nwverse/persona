@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -101,7 +102,7 @@ type PaneDriver interface {
 	// NoPaneForModes projects the no-pane refusal for a session id.
 	NoPaneForModes(id string) error
 	// Refuse builds a coded refusal with a literal message and detail data.
-	Refuse(code, message string, data map[string]any) error
+	Refuse(code, message string, data json.RawMessage) error
 	// Logf records a best-effort diagnostic.
 	Logf(format string, args ...any)
 }
@@ -120,7 +121,7 @@ func PartialModesErr(err error, deliveredUnknown, notDelivered string) error {
 	var re *rpc.Error
 	code := ""
 	origMsg := err.Error()
-	var data map[string]any
+	var data map[string]json.RawMessage
 	if errors.As(err, &re) {
 		code = re.Code
 		origMsg = re.Message
@@ -129,7 +130,7 @@ func PartialModesErr(err error, deliveredUnknown, notDelivered string) error {
 		}
 	}
 	if data == nil {
-		data = map[string]any{}
+		data = map[string]json.RawMessage{}
 	}
 	partialKey, appendOrig := ApplyPartialMode(data, code, origMsg, deliveredUnknown, notDelivered)
 	msg := i18n.T(i18n.Default, partialKey)
@@ -376,7 +377,7 @@ type AssistantModesPort interface {
 	// want would require a restart (the locked needsRestart helpers).
 	ProcField(proc any, field, want string) (previous string, restart bool)
 	// ProcControl sends one settings control request and waits for acceptance.
-	ProcControl(ctx context.Context, proc any, req map[string]any) error
+	ProcControl(ctx context.Context, proc any, req json.RawMessage) error
 	// RecordAssistantMode persists one accepted/restored field through the node
 	// recordAssistantMode effect (which resolves the owner node itself).
 	RecordAssistantMode(proc any, field, value string, explicit bool)
@@ -454,13 +455,13 @@ func SetAssistantModes(ctx context.Context, proc any, mode, effort string, expli
 		}
 		var err error
 		if want != previous {
-			req := map[string]any{"subtype": "set_permission_mode", "mode": want}
+			req := rawJSON(procControlRequest{Subtype: "set_permission_mode", Mode: want})
 			if field == "effort" {
 				var level any = want
 				if want == EffortAuto {
 					level = nil
 				}
-				req = map[string]any{"subtype": "apply_flag_settings", "settings": map[string]any{"effortLevel": level}}
+				req = rawJSON(procControlRequest{Subtype: "apply_flag_settings", Settings: &flagSettings{EffortLevel: level}})
 			}
 			err = p.ProcControl(ctx, proc, req)
 		}
@@ -512,13 +513,9 @@ func DriveTuiMode(ctx context.Context, d PaneDriver, id, pane, target string) (b
 		case TuiModeStepDone:
 			return changed, nil
 		case TuiModeStepDialog:
-			data := map[string]any{"delivered": "none"}
-			if dialogHead != "" {
-				data["dialog"] = dialogHead
-			}
-			return changed, d.Refuse(screen.DialogOpen, "终端里没看到 Claude Code 的输入框（可能有对话框挡着）", data)
+			return changed, d.Refuse(screen.DialogOpen, "终端里没看到 Claude Code 的输入框（可能有对话框挡着）", rawJSON(refusalData{Delivered: "none", Dialog: dialogHead}))
 		case TuiModeStepNoComposer:
-			return changed, d.Refuse(proto.CodeModesNoComposer, "终端里没看到 Claude Code 的输入框（可能有对话框挡着）", map[string]any{"delivered": "none", "retryable": true})
+			return changed, d.Refuse(proto.CodeModesNoComposer, "终端里没看到 Claude Code 的输入框（可能有对话框挡着）", rawJSON(refusalData{Delivered: "none", Retryable: boolPtr(true)}))
 		}
 		if err := d.SendKeys(ctx, pane, "shift+tab"); err != nil {
 			if d.PaneGone(err) {
@@ -533,9 +530,9 @@ func DriveTuiMode(ctx context.Context, d PaneDriver, id, pane, target string) (b
 		d.Wait(350 * time.Millisecond)
 	}
 	if target == proto.ModeBypass {
-		return changed, d.Refuse(proto.CodeModesBypassUnavailable, "「全部放行」只能在新开 Agent 时选，运行中切不过去", map[string]any{"delivered": "none"})
+		return changed, d.Refuse(proto.CodeModesBypassUnavailable, "「全部放行」只能在新开 Agent 时选，运行中切不过去", rawJSON(refusalData{Delivered: "none"}))
 	}
-	return changed, d.Refuse(proto.CodeModesTUIFailed, fmt.Sprintf("切换权限模式没成功：终端里循环一圈也没出现 %s", target), map[string]any{"mode": target, "retryable": true})
+	return changed, d.Refuse(proto.CodeModesTUIFailed, fmt.Sprintf("切换权限模式没成功：终端里循环一圈也没出现 %s", target), rawJSON(refusalData{Mode: target, Retryable: boolPtr(true)}))
 }
 
 // DriveEffort opens /effort, moves to level and follows the picker's
@@ -901,8 +898,8 @@ type UpdatePorts interface {
 	ValidModes(mode, effort string) error
 	HasCodexPath(id string) bool
 	HasTraexPath(id string) bool
-	Refuse(code, message string, data map[string]any) error
-	RefuseI18n(ctx context.Context, code, key string, data map[string]any) error
+	Refuse(code, message string, data json.RawMessage) error
+	RefuseI18n(ctx context.Context, code, key string, data json.RawMessage) error
 	PartialErr(err error) error
 	NoPaneForModes(id string) error
 	DialogMessage() string
@@ -954,14 +951,14 @@ type UpdatePorts interface {
 	GuestEnv(handle any) any
 	AssistantEnv(handle any, cwd, id string) any
 	RuntimeAgent(handle any) string
-	ApplyAgySessionParams(ctx context.Context, handle any, id, launcher string, params map[string]any) error
+	ApplyAgySessionParams(ctx context.Context, handle any, id, launcher string, params json.RawMessage) (json.RawMessage, error)
 	BeginOrigin(handle any, token, origin, launcher, cwd, id string) any
 	AbortOrigin(rec any)
 	BeginGuest(handle any, token, kind string, tools []string, launcher, cwd, roomID, id string) any
 	AbortGuest(rec any)
 	AbortGuestIfUnattested(rec any) (attestedID string, ok bool)
 	CloseUnattested(ctx context.Context, handle any, id string)
-	CallSessionModes(ctx context.Context, handle any, params map[string]any) (permissionMode string, err error)
+	CallSessionModes(ctx context.Context, handle any, params json.RawMessage) (permissionMode string, err error)
 	IsAgyAutoUnavailable(err error) bool
 	ClearPendingPlan(handle any, id string)
 	InboxRuntimePolicy(cwd string) any
@@ -1017,7 +1014,7 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 		}
 		isInbox := p.AssistantOrigin(id) == "inbox" && !isGuest
 		if isInbox && mode == "plan" && p.ConversationAgent(id) == "traex" {
-			return p.Refuse("modes_unsupported", "TRAE CLI Inbox does not support plan mode", map[string]any{"delivered": "none"})
+			return p.Refuse("modes_unsupported", "TRAE CLI Inbox does not support plan mode", rawJSON(refusalData{Delivered: "none"}))
 		}
 		if isInbox && (mode == "plan" || mode == "auto") && (p.RuntimeAssistant(id) || p.ConversationAgent(id) == "agy") {
 			return fmt.Errorf("Antigravity Inbox does not support %s mode", mode)
@@ -1074,7 +1071,7 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 				}
 				if isInbox && !p.RuntimeSupportsInbox(h) {
 					return p.RefuseI18n(ctx, "launcher_incompatible", "rpc-errors.inbox_launcher_unsupported",
-						map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"})
+						rawJSON(refusalData{Retryable: boolPtr(false), Reason: "inbox_launcher_unsupported"}))
 				}
 				st := p.RuntimeSessionFields(id)
 				if isGuest {
@@ -1091,45 +1088,52 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 				if isGuest {
 					sendMode = "default"
 				}
-				params := map[string]any{"session_id": id, "permission_mode": sendMode, "effort": effort, "assistant": true}
+				params := map[string]json.RawMessage{
+					"session_id": rawJSON(id), "permission_mode": rawJSON(sendMode),
+					"effort": rawJSON(effort), "assistant": rawJSON(true),
+				}
 				if isGuest {
 					if env := p.GuestEnv(h); env != nil {
-						params["env"] = env
+						params["env"] = rawJSON(env)
 					}
 				} else if env := p.AssistantEnv(h, cwd, id); env != nil {
-					params["env"] = env
+					params["env"] = rawJSON(env)
 				}
 				if p.RuntimeAgent(h) == "agy" && p.IsDispatchReadonly(id) && mode != "" {
 					return p.RefuseI18n(ctx, "modes_unsupported", "rpc-errors.session_modes_unavailable",
-						map[string]any{"delivered": "none", "reason": "session_modes_unavailable"})
+						rawJSON(refusalData{Delivered: "none", Reason: "session_modes_unavailable"}))
 				}
-				if err := p.ApplyAgySessionParams(ctx, h, id, st.Launcher(), params); err != nil {
+				augmented, err := p.ApplyAgySessionParams(ctx, h, id, st.Launcher(), rawJSON(params))
+				if err != nil {
 					return err
 				}
+				var enriched map[string]json.RawMessage
+				_ = json.Unmarshal(augmented, &enriched)
+				maps.Copy(params, enriched)
 				if isInbox {
 					modeToken := p.RandHex(16)
 					pendingOrigin := p.BeginOrigin(h, modeToken, "inbox", st.Launcher(), cwd, id)
 					defer p.AbortOrigin(pendingOrigin)
-					params["origin"] = "inbox"
-					params["origin_token"] = modeToken
-					params["inbox_policy"] = p.InboxRuntimePolicy(cwd)
+					params["origin"] = rawJSON("inbox")
+					params["origin_token"] = rawJSON(modeToken)
+					params["inbox_policy"] = rawJSON(p.InboxRuntimePolicy(cwd))
 				}
 				var pendingGuest any
 				if isGuest {
 					modeGuestToken := p.RandHex(16)
 					pendingGuest = p.BeginGuest(h, modeGuestToken, guestKind, guestTools, st.Launcher(), cwd, st.GuestRoom(), id)
 					defer p.AbortGuest(pendingGuest)
-					params["guest_policy"] = p.GuestPolicy(guestKind, slices.Clone(guestTools), cwd)
-					params["guest_token"] = modeGuestToken
+					params["guest_policy"] = rawJSON(p.GuestPolicy(guestKind, slices.Clone(guestTools), cwd))
+					params["guest_token"] = rawJSON(modeGuestToken)
 				}
 				if mode != "" {
 					p.SetRuntimeModeAck(id, h, "") // a switch in flight confirms nothing until the runtime answers (#25843)
 				}
-				permMode, err := p.CallSessionModes(ctx, h, params)
+				permMode, err := p.CallSessionModes(ctx, h, rawJSON(params))
 				if err != nil && !isInbox && !isGuest && mode == "auto" && p.RuntimeAgent(h) == "agy" && p.IsAgyAutoUnavailable(err) {
-					params["permission_mode"] = "bypassPermissions"
+					params["permission_mode"] = rawJSON("bypassPermissions")
 					var retryErr error
-					permMode, retryErr = p.CallSessionModes(ctx, h, params)
+					permMode, retryErr = p.CallSessionModes(ctx, h, rawJSON(params))
 					err = retryErr
 					if err == nil && permMode == "" {
 						permMode = "bypassPermissions"
@@ -1178,11 +1182,11 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 		return err
 	}
 	if p.HasCodexPath(id) || p.HasTraexPath(id) { // not driven through an app-server: no way to set either
-		return p.Refuse("modes_unsupported", "Codex / TRAE CLI 的会话不支持在手机上改权限模式和思考强度", map[string]any{"delivered": "none"})
+		return p.Refuse("modes_unsupported", "Codex / TRAE CLI 的会话不支持在手机上改权限模式和思考强度", rawJSON(refusalData{Delivered: "none"}))
 	}
 	if mode == "plan" && p.IsDispatchReadonly(id) {
 		return p.RefuseI18n(ctx, "modes_unsupported", "rpc-errors.session_modes_unavailable",
-			map[string]any{"delivered": "none", "reason": "session_modes_unavailable"})
+			rawJSON(refusalData{Delivered: "none", Reason: "session_modes_unavailable"}))
 	}
 	if queued == nil && mode == "" && effort != "" {
 		if handled, err := p.CcPluginSetSettings(ctx, id, "", effort); handled {
@@ -1242,7 +1246,7 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 					case procKnown:
 						// We confirmed the running claude process has no bypass flag and cannot be restarted automatically;
 						// do not press shift+tab blindly through the cycle.
-						return p.Refuse(proto.CodeModesBypassUnavailable, "「全部放行」只能在新开 Agent 时选，运行中切不过去", map[string]any{"delivered": "none"})
+						return p.Refuse(proto.CodeModesBypassUnavailable, "「全部放行」只能在新开 Agent 时选，运行中切不过去", rawJSON(refusalData{Delivered: "none"}))
 					}
 				}
 			}
@@ -1320,9 +1324,9 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 			}
 		}
 		if status, ok := p.OutsideStatus(id); ok && (status == "busy" || status == "waiting") {
-			err := p.Refuse("agent_busy", "Agent 正在工作，这一轮结束后再改思考强度", map[string]any{"delivered": "none"})
+			err := p.Refuse("agent_busy", "Agent 正在工作，这一轮结束后再改思考强度", rawJSON(refusalData{Delivered: "none"}))
 			if status == "waiting" { // a dialog holds it, not a turn (as a send to it is refused)
-				err = p.Refuse("dialog_open", p.DialogMessage(), map[string]any{"delivered": "none"})
+				err = p.Refuse("dialog_open", p.DialogMessage(), rawJSON(refusalData{Delivered: "none"}))
 			}
 			if applied {
 				return p.PartialErr(err)

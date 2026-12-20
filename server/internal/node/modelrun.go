@@ -378,7 +378,9 @@ func (n *Node) agyModelRunSettings(provider string, orch *proto.OrchestratorConf
 }
 
 func agySettingsPorts() modelpool.AgySettingsPorts {
-	return modelpool.NewAgySettingsPorts(agyOrchestratorSettingsMap, readSettingsFile)
+	return modelpool.NewAgySettingsPorts(agyOrchestratorSettingsMap, func(path string) (json.RawMessage, error) {
+		return os.ReadFile(path)
+	})
 }
 
 func (n *Node) agyModelRunSettingsFrom(dataRoot, provider string, orch *proto.OrchestratorConfig, catalog []proto.AgentModel) ([]byte, error) {
