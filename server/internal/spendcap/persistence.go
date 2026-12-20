@@ -42,14 +42,12 @@ type breakerCache struct {
 	clock   func() time.Time
 }
 
-// sameWindowStore never panics: a comparable struct type can hold an uncomparable value in an interface field, so
-// the value is checked (reflect.Value.Comparable), not the type. Such a store is never the same as another.
 func sameWindowStore(a, b WindowStore) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	va := reflect.ValueOf(a)
-	return va.Type() == reflect.TypeOf(b) && va.Comparable() && a == b
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	return ta == tb && reflect.ValueOf(a).Comparable() && a == b
 }
 
 func (w windowState) hasUsage() bool {
@@ -159,11 +157,13 @@ func (l *Limiter) HydrateWindows(ctx context.Context) error {
 
 // hydrateLocked loads any unhydrated daily/monthly window for the current storeGen
 // and additively merges pre-hydrate in-memory increments onto the PG baseline.
-// Caller must hold l.persistMu. Without a store there is no window to pick, so the location is not read.
+// Caller must hold l.persistMu.
 func (l *Limiter) hydrateLocked(ctx context.Context) error {
 	l.mu.Lock()
 	st, storeGen := l.windowStore, l.storeGen
 	if st == nil {
+		// Return before rolloverLocked so nil-store hydration stays a no-op
+		// and does not invoke the location callback during startup wiring.
 		l.publishBreakerLocked()
 		l.mu.Unlock()
 		return nil

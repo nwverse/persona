@@ -147,9 +147,7 @@ func New(opts ...Option) *Limiter {
 }
 
 // Configure updates runtime dependencies (pricer, location, notifier, logger)
-// on an existing Limiter (such as Default()) safely under lock. It re-evaluates
-// the breach and safety state but never calls the location: the assistant wires
-// it as a settings read, and wiring must not read them (the next call rolls over).
+// on an existing Limiter (such as Default()) safely under lock.
 func (l *Limiter) Configure(opts ...Option) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -158,6 +156,9 @@ func (l *Limiter) Configure(opts ...Option) {
 			opt(l)
 		}
 	}
+	// Avoid rolloverLocked here: invoking l.loc() during constructor wiring
+	// can read host configuration before startup or tests seed it. Active
+	// read, write, policy, and non-nil-store hydration paths roll over on use.
 	now := l.now()
 	l.refreshBreachStateLocked()
 	l.evalSafetyDailyLocked(now)
