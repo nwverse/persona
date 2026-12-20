@@ -17,8 +17,36 @@ type SnapshotRole struct {
 	FallbackModels                 []string
 	// Readonly is the role's hard read-only contract; DelegationMode is "always" when its work should be handed to
 	// an Agent on it rather than done in the conversation ("prefer", the default, is left out of the snapshot).
+	PipelineKind   string
 	Readonly       bool
 	DelegationMode string
+}
+
+// snapshotRoleContract derives the role's effective stage kind and read-only contract, matching rolepipeline.FromTier.
+func snapshotRoleContract(handle string, tier assistantwire.ModelTier) (assistantwire.RolePipelineStageKind, bool) {
+	kind, readonly := tier.PipelineKind, tier.Readonly
+	if !kind.Valid() {
+		switch handle {
+		case "codeinsight":
+			kind = assistantwire.RolePipelineStageKindInvestigate
+		case "review":
+			kind = assistantwire.RolePipelineStageKindReview
+		case "qa", "verify":
+			kind = assistantwire.RolePipelineStageKindVerify
+		case "architect", "design":
+			kind = assistantwire.RolePipelineStageKindDesign
+		default:
+			kind = assistantwire.RolePipelineStageKindImplement
+			if readonly {
+				kind = assistantwire.RolePipelineStageKindInvestigate
+			}
+		}
+		readonly = readonly || slices.Contains([]string{"codeinsight", "review", "qa", "verify", "architect", "design"}, handle)
+	}
+	if kind == assistantwire.RolePipelineStageKindReview || kind == assistantwire.RolePipelineStageKindVerify {
+		readonly = true
+	}
+	return kind, readonly
 }
 
 func snapshotFallbackModels(cands []assistantwire.TierCandidate, includeExecution bool) []string {
@@ -71,11 +99,12 @@ func (out *Snapshot) SetRoleCatalog(profile assistantwire.ModelProfile, defaultR
 		if strings.EqualFold(display, handle) {
 			display = ""
 		}
+		kind, readonly := snapshotRoleContract(handle, tier)
 		out.Roles = append(out.Roles, SnapshotRole{
 			Handle: handle, Name: display, Description: textfmt.Clip(textfmt.OneLine(tier.Description), 100),
 			Launcher: textfmt.Clip(textfmt.OneLine(binding.Launcher), 32), Model: textfmt.Clip(textfmt.OneLine(binding.Model), 44),
 			Effort: binding.Effort, Speed: binding.Speed, FallbackModels: snapshotFallbackModels(tier.List(), true),
-			Readonly: tier.Readonly, DelegationMode: textfmt.OneLine(tier.Delegation()),
+			PipelineKind: string(kind), Readonly: readonly, DelegationMode: textfmt.OneLine(tier.Delegation()),
 		})
 	}
 }

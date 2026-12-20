@@ -95,6 +95,19 @@ func TestSetRoleCatalogIncludesFallbackModels(t *testing.T) {
 				},
 				Description: "Implementation",
 			},
+			"review": {
+				Launcher:    "codex",
+				Description: "Independent review",
+			},
+			"codeinsight": {
+				Launcher:    "claude",
+				Description: "Read-only investigation",
+			},
+			"custom_check": {
+				Launcher:     "codex",
+				PipelineKind: assistantwire.RolePipelineStageKindVerify,
+				Description:  "Explicit verify role",
+			},
 		},
 	}
 	snap := Snapshot{
@@ -108,9 +121,11 @@ func TestSetRoleCatalogIncludesFallbackModels(t *testing.T) {
 		t.Fatalf("system role should not be offered for dispatch: %s", rendered)
 	}
 	for _, want := range []string{
-		"@dev",
-		"claude-opus-4-6",
+		"@dev (default) · implement · fast · claude-opus-4-6",
 		"fallback: backup · codex · gpt-5.4 · medium / codex",
+		"@review · review · codex · read-only — Independent review",
+		"@codeinsight · investigate · claude · read-only — Read-only investigation",
+		"@custom_check · verify · codex · read-only — Explicit verify role",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("role snapshot missing %q:\n%s", want, rendered)
