@@ -291,6 +291,79 @@ class DeltaTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, r"internal/p2.*TestP2"):
                 delta.failures(self.root, self.base, target=target)
 
+    def test_package_level_testmain_panic_and_fatal_error_fail_closed_on_base_red_pkg(self):
+        import json
+        target = delta.Target(name="pkg-crash", packages=("./internal/archguard",), include_continuations=True)
+        self.file.write_text(
+            'package archguard\nimport (\n"os"\n"testing"\n)\n'
+            'func TestMain(m *testing.M) { os.Exit(m.Run()) }\n'
+            'func TestA(t *testing.T) { t.Error("Violated: old") }\n'
+        )
+        self.git("add", ".")
+        self.git("-c", "user.name=test", "-c", "user.email=me@example.com", "commit", "-qm", "base-tm")
+        base_tm = self.git("rev-parse", "HEAD").strip()
+
+        # Real Go TestMain teardown panic after base-red TestA completes must fail closed.
+        self.file.write_text(
+            'package archguard\nimport (\n"os"\n"testing"\n)\n'
+            'var ran bool\n'
+            'func TestMain(m *testing.M) { code := m.Run(); if ran { panic("teardown boom") }; os.Exit(code) }\n'
+            'func TestA(t *testing.T) { ran = true; t.Error("Violated: old") }\n'
+        )
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, r"outside any test"):
+            delta.check(self.root, base_tm, suite="cross-cutting", targets=(target,))
+
+        # Fatal runtime throw (`fatal error: concurrent map writes`) outside any test must fail closed.
+        events = [
+            dict(Action="start", Package="example.com/server/internal/archguard"),
+            dict(Action="run", Package="example.com/server/internal/archguard", Test="TestA"),
+            dict(Action="output", Package="example.com/server/internal/archguard", Test="TestA",
+                 OutputType="error", Output="    guard_test.go:1: Violated: old\n"),
+            dict(Action="fail", Package="example.com/server/internal/archguard", Test="TestA"),
+            dict(Action="output", Package="example.com/server/internal/archguard",
+                 Output="fatal error: concurrent map writes\n"),
+            dict(Action="fail", Package="example.com/server/internal/archguard"),
+        ]
+        stdout = "\n".join(json.dumps(e) for e in events) + "\n"
+        def fake_fatal(cmd, *args, **kwargs):
+            if "-list" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "TestA\n", "")
+            return subprocess.CompletedProcess(cmd, 2, stdout, "")
+
+        with mock.patch.object(delta.subprocess, "run", side_effect=fake_fatal), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, r"outside any test"):
+                delta.failures(self.root, base_tm, target=target)
+
+    def test_top_level_union_mixing_subtests_and_followup_preserves_subtest_suffix(self):
+        self.file.write_text(
+            'package archguard\nimport "testing"\n'
+            'func TestP(t *testing.T) { t.Run("SubA", func(t *testing.T) {}) }\n'
+            'func TestQ(t *testing.T) {}\n'
+            'func TestR(t *testing.T) { t.Run("SubB", func(t *testing.T) {}) }\n'
+        )
+        for pat in ("^TestP$/^SubA$|^TestQ$", "^TestP$/^SubA$|^TestR$/^SubB$"):
+            t_ok = delta.Target(name="sub-union", packages=("./internal/archguard",), run=pat, include_continuations=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(0, delta.check(self.root, self.base, suite="cross-cutting", targets=(t_ok,)))
+
+        t_miss = delta.Target(
+            name="sub-union-miss",
+            packages=("./internal/archguard",),
+            run="^TestP$/^SubA$|^TestMissing$",
+            include_continuations=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, r"TestMissing"):
+            delta.check(self.root, self.base, suite="cross-cutting", targets=(t_miss,))
+
+        # Follow-up pattern helper preserves subtest suffixes for remaining top-level tests.
+        t_sub = delta.Target(
+            name="sub-follow",
+            packages=("./internal/archguard",),
+            run="^TestP$/^SubA$|^TestR$/^SubB$",
+            include_continuations=True,
+        )
+        self.assertEqual("^TestR$/^SubB$", delta._follow_up_run_pattern(t_sub, ["TestR"]))
+
     def test_cross_cutting_suite_targets_and_explicit_tests_exist_in_server(self):
         import re
         server = Path(__file__).resolve().parents[2] / "server"

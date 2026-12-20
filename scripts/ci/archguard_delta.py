@@ -316,10 +316,65 @@ def _parse_run_segment(segment, raw_pattern):
     return alternatives
 
 
+def _parse_run_branches(pattern):
+    """Parse a Go -run filter following Go's testing.splitRegexp order: top-level `|` first, then `/` per branch.
+
+    Returns a list of branches; each branch is a list of slash-separated segments, and each segment is a list of
+    (regex, anchored) alternatives.
+    """
+    branches = []
+    for raw_branch in _split_top_level(pattern, "|"):
+        if not raw_branch:
+            raise ValueError(f"empty alternative in -run pattern {pattern!r}")
+        segments = _split_top_level(raw_branch, "/")
+        branches.append([_parse_run_segment(seg, pattern) for seg in segments])
+    return branches
+
+
 def _parse_run_pattern(pattern):
-    """Parse a Go -run filter into slash-separated segments of (regex, anchored) alternatives."""
-    segments = _split_top_level(pattern, "/")
-    return [_parse_run_segment(seg, pattern) for seg in segments]
+    """Parse a Go -run filter, returning slash-separated segments for single-shape patterns or branches otherwise."""
+    branches = _parse_run_branches(pattern)
+    if all(len(branch) == 1 for branch in branches):
+        return [[alt for branch in branches for alt in branch[0]]]
+    if len(branches) == 1:
+        return branches[0]
+    return branches
+
+
+def _follow_up_run_pattern(target, remaining):
+    """Build a follow-up -run pattern for remaining top-level tests, preserving subtest `/` suffixes from target.run."""
+    default = "^(" + "|".join(re.escape(name) for name in remaining) + ")$"
+    if not target.run:
+        return default
+    try:
+        raw_branches = _split_top_level(target.run, "|")
+        parsed = []
+        for raw_branch in raw_branches:
+            raw_segs = _split_top_level(raw_branch, "/")
+            parsed.append((_parse_run_segment(raw_segs[0], target.run), raw_segs[1:]))
+    except ValueError:
+        return default
+    clauses = []
+    seen = set()
+    for name in remaining:
+        matched_branches = [
+            sub_segs for top_alts, sub_segs in parsed
+            if any((re.fullmatch if anchored else re.search)(alt, name) for alt, anchored in top_alts)
+        ]
+        if not matched_branches:
+            continue
+        exact_top = "^" + re.escape(name) + "$"
+        if any(not sub_segs for sub_segs in matched_branches):
+            if exact_top not in seen:
+                seen.add(exact_top)
+                clauses.append(exact_top)
+        else:
+            for sub_segs in matched_branches:
+                clause = "/".join([exact_top, *sub_segs])
+                if clause not in seen:
+                    seen.add(clause)
+                    clauses.append(clause)
+    return "|".join(clauses) if clauses else default
 
 
 def _go_test_cmd(target, packages, *, parallel=0, run_pattern=""):
@@ -351,6 +406,7 @@ def _new_parse_state():
         "unfinished_tests": set(),
         "panicked_tests": set(),
         "panicked_packages": set(),
+        "unattributed_pkg_crashes": set(),
     }
 
 
@@ -382,12 +438,13 @@ def _parse_json_events(stdout, target, root_prefix, state):
         if "Output" in event:
             text = event["Output"]
             state["output"][pkg, test].append(text)
-            # Go runtime panics (direct panic, timeout, late-goroutine panic) have no OutputType and
-            # begin with "panic:" at column 0. Structured test logs/errors carry an OutputType and indent
-            # continuation lines, so literals like t.Log("...\npanic: ...") are not misclassified.
+            # Go runtime panics and unrecoverable throws (direct panic, timeout, late-goroutine panic,
+            # fatal error: concurrent map writes / deadlock) have no OutputType and begin at column 0.
+            # Structured test logs/errors carry an OutputType and indent continuation lines, so literals
+            # like t.Log("...\npanic: ...") are not misclassified.
             if not event.get("OutputType"):
                 for raw_line in text.splitlines():
-                    if raw_line.startswith("panic:"):
+                    if raw_line.startswith(("panic:", "fatal error:")):
                         if pkg:
                             run_pkg_panic.add(pkg)
                         if pkg and test:
@@ -429,8 +486,9 @@ def _parse_json_events(stdout, target, root_prefix, state):
             for name in unfinished:
                 state["unfinished_tests"].add((pkg, name))
 
-    for pkg in run_pkg_failed - state["build_failed_pkgs"]:
+    for pkg in (run_pkg_failed | run_pkg_panic) - state["build_failed_pkgs"]:
         unfinished = run_started[pkg] - run_finished[pkg]
+        pkg_test_panics = {p_test for p_pkg, p_test in run_test_panic if p_pkg == pkg}
         if pkg in run_pkg_panic or unfinished or run_late_panic[pkg]:
             state["panicked_packages"].add(pkg)
             for name in unfinished:
@@ -439,17 +497,19 @@ def _parse_json_events(stdout, target, root_prefix, state):
             for name in run_late_panic[pkg]:
                 state["failed_tests"].add((pkg, name))
                 state["panicked_tests"].add((pkg, name))
-            for p_pkg, p_test in run_test_panic:
-                if p_pkg == pkg:
-                    state["failed_tests"].add((p_pkg, p_test))
-                    state["panicked_tests"].add((p_pkg, p_test))
+            for p_test in pkg_test_panics:
+                state["failed_tests"].add((pkg, p_test))
+                state["panicked_tests"].add((pkg, p_test))
+            if pkg in run_pkg_panic and not (unfinished or run_late_panic[pkg] or pkg_test_panics):
+                state["unattributed_pkg_crashes"].add(pkg)
 
 
 def _list_package_tests(root, target, pkg_arg, base):
     list_pattern = "."
     if target.run:
         try:
-            list_pattern = _split_top_level(target.run, "/")[0] or "."
+            top_parts = [_split_top_level(branch, "/")[0] for branch in _split_top_level(target.run, "|")]
+            list_pattern = "|".join(part for part in top_parts if part) or "."
         except ValueError:
             list_pattern = target.run
     cmd = ["go", "test", "-list", list_pattern]
@@ -490,33 +550,35 @@ def _verify_ran_tests(target, packages, module_path, ran_top_tests, ran_tests):
     all_ran_full = {name for names in ran_tests.values() for name in names}
     if target.run:
         try:
-            segments = _parse_run_pattern(target.run)
+            branches = _parse_run_branches(target.run)
         except ValueError as err:
             raise RuntimeError(f"{target.name}: {err}") from err
-        if len(segments) == 1:
-            missing = [
-                alt for alt, anchored in segments[0]
-                if not any((re.fullmatch if anchored else re.search)(alt, name) for name in all_ran_top)
-            ]
-            if missing:
-                raise RuntimeError(
-                    f"{target.name}: -run filter matched no top-level test(s) on HEAD: {', '.join(missing)}"
-                )
-            return
-        missing = []
-        for combo in itertools.product(*segments):
-            matched = False
-            for name in all_ran_full:
-                parts = name.split("/")
-                if len(parts) < len(segments):
-                    continue
-                if all((re.fullmatch if anchored else re.search)(alt, parts[i])
-                       for i, (alt, anchored) in enumerate(combo)):
-                    matched = True
-                    break
-            if not matched:
-                missing.append("/".join(alt for alt, _ in combo))
-        if missing:
+        missing_top = []
+        missing_sub = []
+        for branch in branches:
+            if len(branch) == 1:
+                for alt, anchored in branch[0]:
+                    if not any((re.fullmatch if anchored else re.search)(alt, name) for name in all_ran_top):
+                        missing_top.append(alt)
+            else:
+                for combo in itertools.product(*branch):
+                    matched = False
+                    for name in all_ran_full:
+                        parts = name.split("/")
+                        if len(parts) < len(branch):
+                            continue
+                        if all((re.fullmatch if anchored else re.search)(alt, parts[i])
+                               for i, (alt, anchored) in enumerate(combo)):
+                            matched = True
+                            break
+                    if not matched:
+                        missing_sub.append("/".join(alt for alt, _ in combo))
+        if missing_top and not missing_sub:
+            raise RuntimeError(
+                f"{target.name}: -run filter matched no top-level test(s) on HEAD: {', '.join(missing_top)}"
+            )
+        if missing_top or missing_sub:
+            missing = missing_top + missing_sub
             raise RuntimeError(
                 f"{target.name}: -run subtest filter matched no test(s) on HEAD: {', '.join(missing)}"
             )
@@ -584,7 +646,7 @@ def failures(root, base, only=(), *, target=None, parallel=0):
                 if not remaining:
                     break
                 before_ran = set(state["ran_top_tests"][pkg])
-                follow_run = "^(" + "|".join(re.escape(name) for name in remaining) + ")$"
+                follow_run = _follow_up_run_pattern(target, remaining)
                 follow_cmd = _go_test_cmd(target, (pkg_arg,), parallel=parallel, run_pattern=follow_run)
                 follow = subprocess.run(follow_cmd, cwd=Path(root) / "server",
                                         env=dict(os.environ, CI_BASE_SHA=base),
@@ -613,11 +675,26 @@ def failures(root, base, only=(), *, target=None, parallel=0):
                     f"{', '.join(remaining[:5])}"
                 )
 
+        if state["unattributed_pkg_crashes"]:
+            for lines in state["output"].values():
+                print("".join(lines), end="", file=sys.stderr)
+            crashed = ", ".join(sorted(state["unattributed_pkg_crashes"]))
+            raise RuntimeError(
+                f"{target.name}: package(s) crashed with runtime panic/fatal error outside any test: {crashed}"
+            )
+
         if not any_nonzero:
             _verify_ran_tests(target, packages, mod_path, state["ran_top_tests"], state["ran_tests"])
             return {}
     else:
         _check_complete_run(target, packages, mod_path, state, check_concrete_packages=False)
+        if state["unattributed_pkg_crashes"]:
+            for lines in state["output"].values():
+                print("".join(lines), end="", file=sys.stderr)
+            crashed = ", ".join(sorted(state["unattributed_pkg_crashes"]))
+            raise RuntimeError(
+                f"{target.name}: package(s) crashed with runtime panic/fatal error outside any test: {crashed}"
+            )
 
     for key in state["panicked_tests"]:
         state["errors"][key][PANIC_SENTINEL] += 1
