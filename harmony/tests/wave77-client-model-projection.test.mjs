@@ -3486,3 +3486,207 @@ test('P2-R24-01 & P2-R24-02: superseded inbox save + WS invalidation syncs selec
     stopClientTimers(mProc2);
   }
 });
+
+test('P2-R25-01 & P2-R25-02: obsolete pending replacement GET triggers current-gen refresh and replyTo preserves success across selection changes', async () => {
+  const makeRow = (id, kind, title = id) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, kind);
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // P2-R25-01(a): Inbox with two consecutive WS invalidations (N+1 held GET B, then N+2) + successful knowledge navigation
+  const mInOk = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1New = makeRow('in-1', 'inbox', 'In1-new');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    const k1 = makeRow('k-1', 'knowledge', 'K1');
+    let inboxCalls = 0;
+    let resolveA;
+    let resolveB;
+    mInOk.repo = () => ({
+      save: async () => {},
+      knowledge: async () => [k1],
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return Promise.resolve([in1Old, in2]);
+        if (inboxCalls === 2) return new Promise((r) => { resolveA = r; });
+        if (inboxCalls === 3) return new Promise((r) => { resolveB = r; });
+        return Promise.resolve([in1New, in2]);
+      }
+    });
+    await mInOk.listResources('inbox');
+    mInOk.selected = in1Old;
+    const saveTask = mInOk.saveResource(in1Old, 'In1-new', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    await mInOk.listResources('knowledge');
+    const kSnap = mInOk.resourceRows;
+
+    mInOk.event(JSON.stringify({ type: 'inbox', id: 'in-1' })); // N+1
+    const getBTask = mInOk.refreshInboxSnapshot(true); // GET B at N+1
+    mInOk.event(JSON.stringify({ type: 'inbox', id: 'in-1' })); // N+2 (GET B now obsolete)
+
+    resolveA([in1Old, in2]);
+    assert.equal(await saveTask, true, 'P2-R25-01(a): saveResource issues current-gen GET C and settles true');
+    resolveB([in1Old, in2]);
+    await getBTask;
+
+    assert.equal(inboxCalls, 4, 'P2-R25-01(a): initial + A + obsolete B + current-gen C');
+    assert.deepEqual(mInOk.inbox.map((r) => r.title), ['In1-new', 'In2']);
+    assert.equal(mInOk.selected.title, 'In1-new');
+    assert.equal(mInOk.resourceRows, kSnap, 'P2-R25-01(a): strict kSnap reference identity preserved');
+  } finally {
+    stopClientTimers(mInOk);
+  }
+
+  // P2-R25-01(b1): Inbox two-invalidation obsolete-GET-B race with REJECTED knowledge navigation
+  const mInRej = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1New = makeRow('in-1', 'inbox', 'In1-new');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    let inboxCalls = 0;
+    let resolveA;
+    let resolveB;
+    mInRej.repo = () => ({
+      save: async () => {},
+      knowledge: async () => { throw new Error('know_get_down'); },
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return Promise.resolve([in1Old, in2]);
+        if (inboxCalls === 2) return new Promise((r) => { resolveA = r; });
+        if (inboxCalls === 3) return new Promise((r) => { resolveB = r; });
+        return Promise.resolve([in1New, in2]);
+      }
+    });
+    await mInRej.listResources('inbox');
+    mInRej.selected = in1Old;
+    const saveTask = mInRej.saveResource(in1Old, 'In1-new', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    await mInRej.listResources('knowledge');
+    mInRej.event(JSON.stringify({ type: 'inbox', id: 'in-1' }));
+    const getBTask = mInRej.refreshInboxSnapshot(true);
+    mInRej.event(JSON.stringify({ type: 'inbox', id: 'in-1' }));
+
+    resolveA([in1Old, in2]);
+    assert.equal(await saveTask, true);
+    resolveB([in1Old, in2]);
+    await getBTask;
+
+    assert.equal(inboxCalls, 4);
+    assert.deepEqual(mInRej.inbox.map((r) => r.title), ['In1-new', 'In2']);
+    assert.equal(mInRej.selected.title, 'In1-new');
+    assert.deepEqual(mInRej.resourceRows.map((r) => r.title), ['In1-new', 'In2'], 'P2-R25-01(b1): committed resourceRows converges to In1-new');
+  } finally {
+    stopClientTimers(mInRej);
+  }
+
+  // P2-R25-01(b2): Symmetric todo two-invalidation obsolete-GET-B race with successful knowledge navigation
+  const mTodo = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const t1Old = makeRow('t-1', 'todo', 'T1-old');
+    const t1New = makeRow('t-1', 'todo', 'T1-new');
+    const t2 = makeRow('t-2', 'todo', 'T2');
+    const k1 = makeRow('k-1', 'knowledge', 'K1');
+    let todosCalls = 0;
+    let resolveA;
+    let resolveB;
+    mTodo.repo = () => ({
+      save: async () => {},
+      knowledge: async () => [k1],
+      todos: () => {
+        todosCalls++;
+        if (todosCalls === 1) return Promise.resolve([t1Old, t2]);
+        if (todosCalls === 2) return new Promise((r) => { resolveA = r; });
+        if (todosCalls === 3) return new Promise((r) => { resolveB = r; });
+        return Promise.resolve([t1New, t2]);
+      }
+    });
+    await mTodo.listResources('todo');
+    mTodo.selected = t1Old;
+    const saveTask = mTodo.saveResource(t1Old, 'T1-new', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    await mTodo.listResources('knowledge');
+    const kSnap = mTodo.resourceRows;
+
+    mTodo.event(JSON.stringify({ type: 'todo', id: 't-1' }));
+    const getBTask = mTodo.refreshTodosSnapshot(true);
+    mTodo.event(JSON.stringify({ type: 'todo', id: 't-1' }));
+
+    resolveA([t1Old, t2]);
+    assert.equal(await saveTask, true);
+    resolveB([t1Old, t2]);
+    await getBTask;
+
+    assert.equal(todosCalls, 4, 'P2-R25-01(b2): todo issues current-gen GET C');
+    assert.deepEqual(mTodo.todos.map((r) => r.title), ['T1-new', 'T2']);
+    assert.equal(mTodo.selected.title, 'T1-new');
+    assert.equal(mTodo.resourceRows, kSnap, 'P2-R25-01(b2): kSnap reference identity preserved');
+  } finally {
+    stopClientTimers(mTodo);
+  }
+
+  // P2-R25-02(a): replyTo() with post-reply GET held, selection changed to In2, GET resolves
+  const mRepRes = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1Rep = makeRow('in-1', 'inbox', 'In1-replied');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    let replyCalls = 0;
+    let inboxCalls = 0;
+    let resolvePostGet;
+    mRepRes.repo = () => ({
+      reply: async () => { replyCalls++; return in1Rep; },
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return Promise.resolve([in1Old, in2]);
+        return new Promise((r) => { resolvePostGet = r; });
+      }
+    });
+    await mRepRes.listResources('inbox');
+    mRepRes.selected = in1Old;
+    const repTask = mRepRes.replyTo(in1Old, 'ok');
+    await new Promise((r) => setTimeout(r, 5));
+    mRepRes.selected = in2;
+    resolvePostGet([in1Rep, in2]);
+    assert.equal(await repTask, true, 'P2-R25-02(a): replyTo stays true after selection change (GET resolves)');
+    assert.equal(replyCalls, 1, 'P2-R25-02(a): no duplicate reply dispatch');
+    assert.equal(mRepRes.selected.id, 'in-2', 'P2-R25-02(a): new selection preserved');
+    assert.deepEqual(mRepRes.inbox.map((r) => r.title), ['In1-replied', 'In2']);
+    assert.deepEqual(mRepRes.resourceRows.map((r) => r.title), ['In1-replied', 'In2']);
+  } finally {
+    stopClientTimers(mRepRes);
+  }
+
+  // P2-R25-02(b): replyTo() with post-reply GET held, selection changed to In2, GET rejects
+  const mRepRej = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1Rep = makeRow('in-1', 'inbox', 'In1-replied');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    let replyCalls = 0;
+    let inboxCalls = 0;
+    let rejectPostGet;
+    mRepRej.repo = () => ({
+      reply: async () => { replyCalls++; return in1Rep; },
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return Promise.resolve([in1Old, in2]);
+        return new Promise((_r, rej) => { rejectPostGet = rej; });
+      }
+    });
+    await mRepRej.listResources('inbox');
+    mRepRej.selected = in1Old;
+    const repTask = mRepRej.replyTo(in1Old, 'ok');
+    await new Promise((r) => setTimeout(r, 5));
+    mRepRej.selected = in2;
+    rejectPostGet(new Error('inbox_get_down'));
+    assert.equal(await repTask, true, 'P2-R25-02(b): replyTo stays true after selection change (GET rejects)');
+    assert.equal(replyCalls, 1, 'P2-R25-02(b): no duplicate reply dispatch');
+    assert.equal(mRepRej.selected.id, 'in-2', 'P2-R25-02(b): new selection preserved');
+    assert.deepEqual(mRepRej.inbox.map((r) => r.title), ['In1-replied', 'In2']);
+    assert.deepEqual(mRepRej.resourceRows.map((r) => r.title), ['In1-replied', 'In2']);
+  } finally {
+    stopClientTimers(mRepRej);
+  }
+});

@@ -8482,15 +8482,21 @@ export class ClientModel {
     }
     if (row.kind === 'todo' || row.kind === 'inbox') {
       const readState = row.kind === 'todo' ? this.todoRead : this.inboxRead;
-      if (readState.change > expectedPhoneChange && !readState.pending &&
-        readState.snapshot !== JSON.stringify([generation, scope, readState.change])) {
+      let attempts = 0;
+      while (this.owns(generation, scope) && attempts < 3) {
+        const currentKey = JSON.stringify([generation, scope, readState.change]);
+        const currentPending = readState.pending !== undefined && readState.pendingKey === currentKey;
+        if (readState.change <= expectedPhoneChange || currentPending || readState.snapshot === currentKey) break;
+        attempts++;
+        const beforeChange = readState.change;
         if (row.kind === 'todo') {
           await this.refreshTodosAfterSupersededMutation(generation, scope, target);
         } else {
           await this.refreshInboxAfterSupersededMutation(generation, scope, target);
         }
-        if (!this.owns(generation, scope)) return;
+        if (readState.change === beforeChange) break;
       }
+      if (!this.owns(generation, scope)) return;
     }
     let refreshed: ResourceRow | undefined;
     if (row.kind === 'todo') {
@@ -9588,7 +9594,7 @@ export class ClientModel {
       if (!this.owns(generation, scope)) return false;
       this.applyAcknowledgedInboxRow(row, next, target);
       await this.reconcileActiveResourceAfterMutation('inbox', generation, scope, target);
-      return this.owns(generation, scope) && this.target() === target;
+      return this.owns(generation, scope);
     } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); return false; }
   }
   async processInbox(row: ResourceRow): Promise<void> {
