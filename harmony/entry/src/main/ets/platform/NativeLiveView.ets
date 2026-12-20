@@ -192,9 +192,11 @@ export class NativeLiveView {
   private publishedMeetingManager: string = '';
   private publishedMeetingRawLockDetails: boolean = false;
   private publishedMeetingAtMs: number = 0;
+  private publishedMeetingSubmittedWallMs: number = 0;
   private desiredMeeting: MeetingLiveState = emptyMeetingLiveState(false);
   private desiredMeetingRawLockDetails: boolean = false;
   private desiredMeetingAtMs: number = 0;
+  private desiredMeetingSubmittedWallMs: number = 0;
   private desiredMeetingOwner: string = '';
   private desiredMeetingManager: string = '';
   private desiredMeetingActive: boolean = false;
@@ -285,6 +287,80 @@ export class NativeLiveView {
     }
   }
 
+  private restoreDesiredMeetingFromPublished(): void {
+    if (this.meetingActive) {
+      this.desiredMeeting = this.meetingState;
+      this.desiredMeetingRawLockDetails = this.publishedMeetingRawLockDetails;
+      this.desiredMeetingAtMs = this.publishedMeetingAtMs;
+      this.desiredMeetingSubmittedWallMs = this.publishedMeetingSubmittedWallMs;
+      this.desiredMeetingOwner = this.publishedMeetingOwner;
+      this.desiredMeetingManager = this.publishedMeetingManager;
+      this.desiredMeetingActive = true;
+    } else {
+      this.desiredMeetingActive = false;
+      this.desiredMeeting = emptyMeetingLiveState(this.lockDetails);
+      this.desiredMeetingRawLockDetails = false;
+      this.desiredMeetingAtMs = 0;
+      this.desiredMeetingSubmittedWallMs = 0;
+      this.desiredMeetingOwner = '';
+      this.desiredMeetingManager = '';
+    }
+  }
+
+  private restoreDesiredSwarmFromPublished(): void {
+    if (this.swarmActive) {
+      this.desiredSwarm = this.swarmState;
+      this.desiredSwarmRawLockDetails = this.publishedSwarmRawLockDetails;
+      this.desiredSwarmOwner = this.publishedSwarmOwner;
+      this.desiredSwarmManager = this.publishedSwarmManager;
+      this.desiredSwarmActive = true;
+    } else {
+      this.desiredSwarmActive = false;
+      this.desiredSwarm = emptySwarmLiveState(this.lockDetails);
+      this.desiredSwarmRawLockDetails = false;
+      this.desiredSwarmOwner = '';
+      this.desiredSwarmManager = '';
+    }
+  }
+
+  private clearMeetingDesired(): void {
+    this.desiredMeetingActive = false;
+    this.desiredMeeting = emptyMeetingLiveState(this.lockDetails);
+    this.desiredMeetingRawLockDetails = false;
+    this.desiredMeetingAtMs = 0;
+    this.desiredMeetingSubmittedWallMs = 0;
+    this.desiredMeetingOwner = '';
+    this.desiredMeetingManager = '';
+  }
+
+  private clearSwarmDesired(): void {
+    this.desiredSwarmActive = false;
+    this.desiredSwarm = emptySwarmLiveState(this.lockDetails);
+    this.desiredSwarmRawLockDetails = false;
+    this.desiredSwarmOwner = '';
+    this.desiredSwarmManager = '';
+  }
+
+  private clearMeetingPublished(): void {
+    this.publishedMeetingOwner = '';
+    this.publishedMeetingManager = '';
+    this.publishedMeetingRawLockDetails = false;
+    this.publishedMeetingAtMs = 0;
+    this.publishedMeetingSubmittedWallMs = 0;
+    this.meetingState = emptyMeetingLiveState(this.lockDetails);
+    this.meetingActive = false;
+    this.meetingStatusCode = '';
+  }
+
+  private clearSwarmPublished(): void {
+    this.publishedSwarmOwner = '';
+    this.publishedSwarmManager = '';
+    this.publishedSwarmRawLockDetails = false;
+    this.swarmState = emptySwarmLiveState(this.lockDetails);
+    this.swarmActive = false;
+    this.swarmStatusCode = '';
+  }
+
   async setEnabled(value: boolean): Promise<void> {
     if (this.busy) return;
     this.busy = true;
@@ -292,7 +368,7 @@ export class NativeLiveView {
     try {
       this.enabled = value;
       if (!value) {
-        await Promise.all([this.stopNow(), this.stopRecording(), this.stopMeeting(), this.stopSwarm(), this.savePrefs()]);
+        await Promise.all([this.stopNow(), this.stopRecording(), this.savePrefs()]);
       } else {
         await this.savePrefs();
         await this.refreshSystemState();
@@ -310,45 +386,54 @@ export class NativeLiveView {
     try {
       this.lockDetails = value;
       // Synchronously invalidate any in-flight meeting/swarm publication before awaiting savePrefs.
+      const meetingSource = this.desiredMeetingActive ? this.desiredMeeting : this.meetingState;
+      const meetingRawLock = this.desiredMeetingActive ? this.desiredMeetingRawLockDetails : this.publishedMeetingRawLockDetails;
+      const meetingAtMs = this.desiredMeetingActive ? this.desiredMeetingAtMs : this.publishedMeetingAtMs;
+      const meetingSubmittedWallMs = this.desiredMeetingActive ? this.desiredMeetingSubmittedWallMs : this.publishedMeetingSubmittedWallMs;
+      const meetingOwner = this.desiredMeetingActive ? this.desiredMeetingOwner : this.publishedMeetingOwner;
+      const meetingManager = this.desiredMeetingActive ? this.desiredMeetingManager : this.publishedMeetingManager;
       const shouldRefreshMeeting = (this.desiredMeetingActive || this.meetingActive) &&
-        this.desiredMeeting.phase !== 'none' && this.desiredMeeting.phase !== 'ended';
+        meetingSource.phase !== 'none' && meetingSource.phase !== 'ended';
+
+      const swarmSource = this.desiredSwarmActive ? this.desiredSwarm : this.swarmState;
+      const swarmRawLock = this.desiredSwarmActive ? this.desiredSwarmRawLockDetails : this.publishedSwarmRawLockDetails;
+      const swarmOwner = this.desiredSwarmActive ? this.desiredSwarmOwner : this.publishedSwarmOwner;
+      const swarmManager = this.desiredSwarmActive ? this.desiredSwarmManager : this.publishedSwarmManager;
       const shouldRefreshSwarm = (this.desiredSwarmActive || this.swarmActive) &&
-        this.desiredSwarm.phase !== 'none';
-      const meetingNow = Date.now();
+        swarmSource.phase !== 'none';
+
+      const wallDeltaMs = meetingSubmittedWallMs > 0 ? Math.max(0, Date.now() - meetingSubmittedWallMs) : 0;
+      const meetingNow = meetingAtMs > 0 ? (meetingAtMs + wallDeltaMs) : Date.now();
       const meetingSnapshot: MeetingLiveState | undefined = shouldRefreshMeeting
         ? {
-          phase: this.desiredMeeting.phase,
-          meetingId: this.desiredMeeting.meetingId,
-          title: this.desiredMeeting.title,
-          provider: this.desiredMeeting.provider,
-          startsAtMs: this.desiredMeeting.startsAtMs,
-          elapsedMs: this.desiredMeeting.phase === 'live' && this.desiredMeeting.elapsedMs > 0
-            ? this.desiredMeeting.elapsedMs + Math.max(0, meetingNow - this.desiredMeetingAtMs)
-            : this.desiredMeeting.elapsedMs,
-          autoJoinEnabled: this.desiredMeeting.autoJoinEnabled,
-          participantCount: this.desiredMeeting.participantCount,
-          lockDetails: this.desiredMeetingRawLockDetails
+          phase: meetingSource.phase,
+          meetingId: meetingSource.meetingId,
+          title: meetingSource.title,
+          provider: meetingSource.provider,
+          startsAtMs: meetingSource.startsAtMs,
+          elapsedMs: meetingSource.phase === 'live' && meetingSource.elapsedMs > 0
+            ? meetingSource.elapsedMs + wallDeltaMs
+            : meetingSource.elapsedMs,
+          autoJoinEnabled: meetingSource.autoJoinEnabled,
+          participantCount: meetingSource.participantCount,
+          lockDetails: meetingRawLock
         }
         : undefined;
-      const meetingOwner = this.desiredMeetingOwner || this.publishedMeetingOwner;
-      const meetingManager = this.desiredMeetingManager || this.publishedMeetingManager;
       const swarmSnapshot: SwarmLiveState | undefined = shouldRefreshSwarm
         ? {
-          phase: this.desiredSwarm.phase,
-          swarmId: this.desiredSwarm.swarmId,
-          title: this.desiredSwarm.title,
-          machine: this.desiredSwarm.machine,
-          session: this.desiredSwarm.session,
-          workingCount: this.desiredSwarm.workingCount,
-          waitingCount: this.desiredSwarm.waitingCount,
-          totalCount: this.desiredSwarm.totalCount,
-          doneThreads: this.desiredSwarm.doneThreads,
-          totalThreads: this.desiredSwarm.totalThreads,
-          lockDetails: this.desiredSwarmRawLockDetails
+          phase: swarmSource.phase,
+          swarmId: swarmSource.swarmId,
+          title: swarmSource.title,
+          machine: swarmSource.machine,
+          session: swarmSource.session,
+          workingCount: swarmSource.workingCount,
+          waitingCount: swarmSource.waitingCount,
+          totalCount: swarmSource.totalCount,
+          doneThreads: swarmSource.doneThreads,
+          totalThreads: swarmSource.totalThreads,
+          lockDetails: swarmRawLock
         }
         : undefined;
-      const swarmOwner = this.desiredSwarmOwner || this.publishedSwarmOwner;
-      const swarmManager = this.desiredSwarmManager || this.publishedSwarmManager;
 
       const meetingRefresh: Promise<boolean> = meetingSnapshot
         ? this.startOrUpdateMeeting(meetingSnapshot, meetingNow, meetingOwner, meetingManager)
@@ -374,9 +459,148 @@ export class NativeLiveView {
       this.currentState = rebuilt;
       if (this.active) await this.applyState(rebuilt, Date.now(), true);
       await Promise.all([meetingRefresh, swarmRefresh]);
+      // Fail closed on lock-screen privacy downgrade: if a published unredacted view could not be updated, stop it
+      // without discarding a newer valid redacted desired intent.
+      if (!this.lockDetails) {
+        const failClosedStops: Promise<void>[] = [];
+        if (this.meetingActive && this.meetingState.lockDetails) failClosedStops.push(this.stopUnredactedMeetingIfNeeded());
+        if (this.swarmActive && this.swarmState.lockDetails) failClosedStops.push(this.stopUnredactedSwarmIfNeeded());
+        if (failClosedStops.length > 0) await Promise.all(failClosedStops);
+      }
     } finally {
       this.busy = false;
     }
+  }
+
+  private async reconcilePublishedMeetingRedaction(): Promise<void> {
+    if (this.lockDetails || !this.meetingActive || !this.meetingState.lockDetails) return;
+    const redactedState: MeetingLiveState = {
+      phase: this.meetingState.phase,
+      meetingId: this.meetingState.meetingId,
+      title: this.meetingState.title,
+      provider: this.meetingState.provider,
+      startsAtMs: this.meetingState.startsAtMs,
+      elapsedMs: this.meetingState.elapsedMs,
+      autoJoinEnabled: this.meetingState.autoJoinEnabled,
+      participantCount: this.meetingState.participantCount,
+      lockDetails: false
+    };
+    const wallDelta = this.publishedMeetingSubmittedWallMs > 0
+      ? Math.max(0, Date.now() - this.publishedMeetingSubmittedWallMs)
+      : 0;
+    const effectiveNow = this.publishedMeetingAtMs > 0 ? this.publishedMeetingAtMs + wallDelta : Date.now();
+    if (redactedState.phase === 'live' && redactedState.elapsedMs > 0) {
+      redactedState.elapsedMs += wallDelta;
+    }
+    try {
+      const spec = buildMeetingLiveViewSpec(redactedState, meetingStrings(), effectiveNow);
+      const payload = await this.buildNativePayload(spec, true, this.publishedMeetingOwner, this.publishedMeetingManager);
+      await liveViewManager.updateLiveView(payload);
+      this.meetingState = redactedState;
+      this.publishedMeetingAtMs = effectiveNow;
+      this.publishedMeetingSubmittedWallMs = Date.now();
+    } catch (_) {
+      try {
+        const stopSpec = buildMeetingLiveViewSpec(emptyMeetingLiveState(false), meetingStrings(), Date.now());
+        const stopPayload = await this.buildNativePayload(stopSpec, false, '', '');
+        await liveViewManager.stopLiveView(stopPayload);
+        const keepNewerRedacted = this.desiredMeetingActive && !this.desiredMeeting.lockDetails;
+        if (!keepNewerRedacted) this.clearMeetingDesired();
+        this.clearMeetingPublished();
+      } catch (stopErr) {
+        const code = Wire.number(Wire.record(stopErr as Object), 'code', 0);
+        if (code === 1003500009 || code === 1003500010) {
+          const keepNewerRedacted = this.desiredMeetingActive && !this.desiredMeeting.lockDetails;
+          if (!keepNewerRedacted) this.clearMeetingDesired();
+          this.clearMeetingPublished();
+        } else {
+          this.meetingStatusCode = 'live_view_unavailable';
+        }
+      }
+    }
+  }
+
+  private async reconcilePublishedSwarmRedaction(): Promise<void> {
+    if (this.lockDetails || !this.swarmActive || !this.swarmState.lockDetails) return;
+    const redactedState: SwarmLiveState = {
+      phase: this.swarmState.phase,
+      swarmId: this.swarmState.swarmId,
+      title: this.swarmState.title,
+      machine: this.swarmState.machine,
+      session: this.swarmState.session,
+      workingCount: this.swarmState.workingCount,
+      waitingCount: this.swarmState.waitingCount,
+      totalCount: this.swarmState.totalCount,
+      doneThreads: this.swarmState.doneThreads,
+      totalThreads: this.swarmState.totalThreads,
+      lockDetails: false
+    };
+    try {
+      const spec = buildSwarmLiveViewSpec(redactedState, swarmStrings(), Date.now());
+      const payload = await this.buildNativePayload(spec, true, this.publishedSwarmOwner, this.publishedSwarmManager);
+      await liveViewManager.updateLiveView(payload);
+      this.swarmState = redactedState;
+    } catch (_) {
+      try {
+        const stopSpec = buildSwarmLiveViewSpec(emptySwarmLiveState(false), swarmStrings(), Date.now());
+        const stopPayload = await this.buildNativePayload(stopSpec, false, '', '');
+        await liveViewManager.stopLiveView(stopPayload);
+        const keepNewerRedacted = this.desiredSwarmActive && !this.desiredSwarm.lockDetails;
+        if (!keepNewerRedacted) this.clearSwarmDesired();
+        this.clearSwarmPublished();
+      } catch (stopErr) {
+        const code = Wire.number(Wire.record(stopErr as Object), 'code', 0);
+        if (code === 1003500009 || code === 1003500010) {
+          const keepNewerRedacted = this.desiredSwarmActive && !this.desiredSwarm.lockDetails;
+          if (!keepNewerRedacted) this.clearSwarmDesired();
+          this.clearSwarmPublished();
+        } else {
+          this.swarmStatusCode = 'live_view_unavailable';
+        }
+      }
+    }
+  }
+
+  private stopUnredactedMeetingIfNeeded(): Promise<void> {
+    return this.enqueueMeetingVoid(async (): Promise<void> => {
+      if (this.lockDetails || !this.meetingActive || !this.meetingState.lockDetails) return;
+      try {
+        const spec = buildMeetingLiveViewSpec(emptyMeetingLiveState(false), meetingStrings(), Date.now());
+        const payload = await this.buildNativePayload(spec, false, '', '');
+        await liveViewManager.stopLiveView(payload);
+        if (!this.desiredMeetingActive || this.desiredMeeting.lockDetails) this.clearMeetingDesired();
+        this.clearMeetingPublished();
+      } catch (err) {
+        const code = Wire.number(Wire.record(err as Object), 'code', 0);
+        if (code === 1003500009 || code === 1003500010) {
+          if (!this.desiredMeetingActive || this.desiredMeeting.lockDetails) this.clearMeetingDesired();
+          this.clearMeetingPublished();
+        } else {
+          this.meetingStatusCode = 'live_view_unavailable';
+        }
+      }
+    });
+  }
+
+  private stopUnredactedSwarmIfNeeded(): Promise<void> {
+    return this.enqueueSwarmVoid(async (): Promise<void> => {
+      if (this.lockDetails || !this.swarmActive || !this.swarmState.lockDetails) return;
+      try {
+        const spec = buildSwarmLiveViewSpec(emptySwarmLiveState(false), swarmStrings(), Date.now());
+        const payload = await this.buildNativePayload(spec, false, '', '');
+        await liveViewManager.stopLiveView(payload);
+        if (!this.desiredSwarmActive || this.desiredSwarm.lockDetails) this.clearSwarmDesired();
+        this.clearSwarmPublished();
+      } catch (err) {
+        const code = Wire.number(Wire.record(err as Object), 'code', 0);
+        if (code === 1003500009 || code === 1003500010) {
+          if (!this.desiredSwarmActive || this.desiredSwarm.lockDetails) this.clearSwarmDesired();
+          this.clearSwarmPublished();
+        } else {
+          this.swarmStatusCode = 'live_view_unavailable';
+        }
+      }
+    });
   }
 
   setForeground(foreground: boolean, hasPushRoute: boolean = true, isDemo: boolean = false): void {
@@ -505,6 +729,8 @@ export class NativeLiveView {
     };
     this.desiredMeetingRawLockDetails = state.lockDetails;
     this.desiredMeetingAtMs = nowMs;
+    const submittedWallMs = Date.now();
+    this.desiredMeetingSubmittedWallMs = submittedWallMs;
     this.desiredMeetingOwner = resolvedOwner;
     this.desiredMeetingManager = resolvedManager;
     this.desiredMeetingActive = true;
@@ -516,12 +742,14 @@ export class NativeLiveView {
         const systemOn = await this.refreshSystemState();
         if (capturedEpoch !== this.meetingEpoch || !this.enabled || !this.desiredMeetingActive) return false;
         if (!systemOn) {
+          this.restoreDesiredMeetingFromPublished();
           this.meetingStatusCode = 'live_view_system_disabled';
           return false;
         }
-        const effectiveNow = Math.max(nowMs, this.desiredMeetingAtMs);
-        const effectiveElapsedMs = state.phase === 'live' && state.elapsedMs > 0 && effectiveNow > nowMs
-          ? state.elapsedMs + (effectiveNow - nowMs)
+        const queueDelayMs = Math.max(0, Date.now() - submittedWallMs);
+        const effectiveNow = nowMs + queueDelayMs;
+        const effectiveElapsedMs = state.phase === 'live' && state.elapsedMs > 0
+          ? state.elapsedMs + queueDelayMs
           : state.elapsedMs;
         const effectiveState: MeetingLiveState = {
           phase: state.phase,
@@ -566,26 +794,13 @@ export class NativeLiveView {
         this.publishedMeetingManager = resolvedManager;
         this.publishedMeetingRawLockDetails = state.lockDetails;
         this.publishedMeetingAtMs = effectiveNow;
+        this.publishedMeetingSubmittedWallMs = Date.now();
         if (capturedEpoch !== this.meetingEpoch) return false;
         this.meetingStatusCode = '';
         return true;
       } catch (err) {
         if (capturedEpoch === this.meetingEpoch) {
-          if (this.meetingActive) {
-            this.desiredMeeting = this.meetingState;
-            this.desiredMeetingRawLockDetails = this.publishedMeetingRawLockDetails;
-            this.desiredMeetingAtMs = this.publishedMeetingAtMs;
-            this.desiredMeetingOwner = this.publishedMeetingOwner;
-            this.desiredMeetingManager = this.publishedMeetingManager;
-            this.desiredMeetingActive = true;
-          } else {
-            this.desiredMeetingActive = false;
-            this.desiredMeeting = emptyMeetingLiveState(this.lockDetails);
-            this.desiredMeetingRawLockDetails = false;
-            this.desiredMeetingAtMs = 0;
-            this.desiredMeetingOwner = '';
-            this.desiredMeetingManager = '';
-          }
+          this.restoreDesiredMeetingFromPublished();
           const code = Wire.number(Wire.record(err as Object), 'code', 0);
           if (code === 1003500004 || code === 1003500005) this.meetingStatusCode = 'live_view_entitlement_required';
           else this.meetingStatusCode = 'live_view_unavailable';
@@ -597,12 +812,11 @@ export class NativeLiveView {
 
   async stopMeeting(hubId: string = ''): Promise<void> {
     if (!hubId || !this.desiredMeetingOwner || this.desiredMeetingOwner === hubId) {
-      this.desiredMeetingActive = false;
-      this.desiredMeeting = emptyMeetingLiveState(this.lockDetails);
-      this.desiredMeetingRawLockDetails = false;
-      this.desiredMeetingAtMs = 0;
-      this.desiredMeetingOwner = '';
-      this.desiredMeetingManager = '';
+      if (hubId && this.meetingActive && this.publishedMeetingOwner && this.publishedMeetingOwner !== hubId) {
+        this.restoreDesiredMeetingFromPublished();
+      } else {
+        this.clearMeetingDesired();
+      }
       this.meetingEpoch++;
     }
     if (hubId && this.publishedMeetingOwner && this.publishedMeetingOwner !== hubId && this.desiredMeetingActive) {
@@ -610,29 +824,41 @@ export class NativeLiveView {
     }
     const capturedStopEpoch = this.meetingEpoch;
     return this.enqueueMeetingVoid(async (): Promise<void> => {
-      if (hubId && this.publishedMeetingOwner && this.publishedMeetingOwner !== hubId) return;
-      if (this.desiredMeetingActive && (!hubId || this.desiredMeetingOwner !== hubId || this.meetingEpoch !== capturedStopEpoch)) {
+      if (hubId && this.publishedMeetingOwner && this.publishedMeetingOwner !== hubId) {
+        if (!this.desiredMeetingActive) this.restoreDesiredMeetingFromPublished();
+        await this.reconcilePublishedMeetingRedaction();
         return;
       }
-      this.desiredMeetingActive = false;
-      this.desiredMeeting = emptyMeetingLiveState(this.lockDetails);
-      this.desiredMeetingRawLockDetails = false;
-      this.desiredMeetingAtMs = 0;
-      this.desiredMeetingOwner = '';
-      this.desiredMeetingManager = '';
-      this.publishedMeetingOwner = '';
-      this.publishedMeetingManager = '';
-      this.publishedMeetingRawLockDetails = false;
-      this.publishedMeetingAtMs = 0;
-      this.meetingState = emptyMeetingLiveState(this.lockDetails);
-      this.meetingStatusCode = '';
-      if (!this.meetingActive) return;
-      this.meetingActive = false;
+      // If unconditional stop was superseded by a newer start, keep the newer view.
+      if (!hubId && this.desiredMeetingActive) return;
+      // If scoped Forget Hub targets the currently published owner, ALWAYS stop the forgotten view even if another hub queued behind it.
+      const isForgottenPublishedOwner = !!hubId && this.meetingActive && this.publishedMeetingOwner === hubId;
+      if (!isForgottenPublishedOwner && this.desiredMeetingActive &&
+        (this.desiredMeetingOwner !== hubId || this.meetingEpoch !== capturedStopEpoch)) {
+        return;
+      }
+      const shouldClearDesired = !this.desiredMeetingActive || this.meetingEpoch === capturedStopEpoch;
+      if (!this.meetingActive) {
+        if (shouldClearDesired) this.clearMeetingDesired();
+        this.clearMeetingPublished();
+        return;
+      }
       try {
         const spec = buildMeetingLiveViewSpec(emptyMeetingLiveState(this.lockDetails), meetingStrings(), Date.now());
         const payload = await this.buildNativePayload(spec, false, '', '');
         await liveViewManager.stopLiveView(payload);
-      } catch (_) {}
+        if (shouldClearDesired) this.clearMeetingDesired();
+        this.clearMeetingPublished();
+      } catch (err) {
+        const code = Wire.number(Wire.record(err as Object), 'code', 0);
+        if (code === 1003500009 || code === 1003500010) {
+          if (shouldClearDesired) this.clearMeetingDesired();
+          this.clearMeetingPublished();
+        } else {
+          // Retain published ownership & active state so a retry stop can remove the OS view.
+          this.meetingStatusCode = 'live_view_unavailable';
+        }
+      }
     });
   }
 
@@ -679,6 +905,7 @@ export class NativeLiveView {
         const systemOn = await this.refreshSystemState();
         if (capturedEpoch !== this.swarmEpoch || !this.enabled || !this.desiredSwarmActive) return false;
         if (!systemOn) {
+          this.restoreDesiredSwarmFromPublished();
           this.swarmStatusCode = 'live_view_system_disabled';
           return false;
         }
@@ -731,19 +958,7 @@ export class NativeLiveView {
         return true;
       } catch (err) {
         if (capturedEpoch === this.swarmEpoch) {
-          if (this.swarmActive) {
-            this.desiredSwarm = this.swarmState;
-            this.desiredSwarmRawLockDetails = this.publishedSwarmRawLockDetails;
-            this.desiredSwarmOwner = this.publishedSwarmOwner;
-            this.desiredSwarmManager = this.publishedSwarmManager;
-            this.desiredSwarmActive = true;
-          } else {
-            this.desiredSwarmActive = false;
-            this.desiredSwarm = emptySwarmLiveState(this.lockDetails);
-            this.desiredSwarmRawLockDetails = false;
-            this.desiredSwarmOwner = '';
-            this.desiredSwarmManager = '';
-          }
+          this.restoreDesiredSwarmFromPublished();
           const code = Wire.number(Wire.record(err as Object), 'code', 0);
           if (code === 1003500004 || code === 1003500005) this.swarmStatusCode = 'live_view_entitlement_required';
           else this.swarmStatusCode = 'live_view_unavailable';
@@ -755,11 +970,11 @@ export class NativeLiveView {
 
   async stopSwarm(hubId: string = ''): Promise<void> {
     if (!hubId || !this.desiredSwarmOwner || this.desiredSwarmOwner === hubId) {
-      this.desiredSwarmActive = false;
-      this.desiredSwarm = emptySwarmLiveState(this.lockDetails);
-      this.desiredSwarmRawLockDetails = false;
-      this.desiredSwarmOwner = '';
-      this.desiredSwarmManager = '';
+      if (hubId && this.swarmActive && this.publishedSwarmOwner && this.publishedSwarmOwner !== hubId) {
+        this.restoreDesiredSwarmFromPublished();
+      } else {
+        this.clearSwarmDesired();
+      }
       this.swarmEpoch++;
     }
     if (hubId && this.publishedSwarmOwner && this.publishedSwarmOwner !== hubId && this.desiredSwarmActive) {
@@ -767,27 +982,38 @@ export class NativeLiveView {
     }
     const capturedStopEpoch = this.swarmEpoch;
     return this.enqueueSwarmVoid(async (): Promise<void> => {
-      if (hubId && this.publishedSwarmOwner && this.publishedSwarmOwner !== hubId) return;
-      if (this.desiredSwarmActive && (!hubId || this.desiredSwarmOwner !== hubId || this.swarmEpoch !== capturedStopEpoch)) {
+      if (hubId && this.publishedSwarmOwner && this.publishedSwarmOwner !== hubId) {
+        if (!this.desiredSwarmActive) this.restoreDesiredSwarmFromPublished();
+        await this.reconcilePublishedSwarmRedaction();
         return;
       }
-      this.desiredSwarmActive = false;
-      this.desiredSwarm = emptySwarmLiveState(this.lockDetails);
-      this.desiredSwarmRawLockDetails = false;
-      this.desiredSwarmOwner = '';
-      this.desiredSwarmManager = '';
-      this.publishedSwarmOwner = '';
-      this.publishedSwarmManager = '';
-      this.publishedSwarmRawLockDetails = false;
-      this.swarmState = emptySwarmLiveState(this.lockDetails);
-      this.swarmStatusCode = '';
-      if (!this.swarmActive) return;
-      this.swarmActive = false;
+      if (!hubId && this.desiredSwarmActive) return;
+      const isForgottenPublishedOwner = !!hubId && this.swarmActive && this.publishedSwarmOwner === hubId;
+      if (!isForgottenPublishedOwner && this.desiredSwarmActive &&
+        (this.desiredSwarmOwner !== hubId || this.swarmEpoch !== capturedStopEpoch)) {
+        return;
+      }
+      const shouldClearDesired = !this.desiredSwarmActive || this.swarmEpoch === capturedStopEpoch;
+      if (!this.swarmActive) {
+        if (shouldClearDesired) this.clearSwarmDesired();
+        this.clearSwarmPublished();
+        return;
+      }
       try {
         const spec = buildSwarmLiveViewSpec(emptySwarmLiveState(this.lockDetails), swarmStrings(), Date.now());
         const payload = await this.buildNativePayload(spec, false, '', '');
         await liveViewManager.stopLiveView(payload);
-      } catch (_) {}
+        if (shouldClearDesired) this.clearSwarmDesired();
+        this.clearSwarmPublished();
+      } catch (err) {
+        const code = Wire.number(Wire.record(err as Object), 'code', 0);
+        if (code === 1003500009 || code === 1003500010) {
+          if (shouldClearDesired) this.clearSwarmDesired();
+          this.clearSwarmPublished();
+        } else {
+          this.swarmStatusCode = 'live_view_unavailable';
+        }
+      }
     });
   }
 

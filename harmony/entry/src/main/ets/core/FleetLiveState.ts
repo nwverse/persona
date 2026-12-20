@@ -782,24 +782,50 @@ function clipLiveViewText(text: string, maxChars: number): string {
   return chars.slice(0, Math.max(1, maxChars - 1)).join('') + '…';
 }
 
+const INVISIBLE_BIDI_RE = /[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/g;
+
 function normalizeLiveViewInput(raw: string): string {
   const source = raw || '';
   const normalized = typeof source.normalize === 'function' ? source.normalize('NFKC') : source;
   return normalized
-    .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, '')
+    .replace(CONTROL_CHARS_RE, ' ')
+    .replace(INVISIBLE_BIDI_RE, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+const ROUTE_ID_FORBIDDEN_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
+
+function isLiveViewSensitive(raw: string): boolean {
+  const spaced = normalizeLiveViewInput(raw);
+  if (!spaced) return false;
+  const nfkc = typeof (raw || '').normalize === 'function' ? (raw || '').normalize('NFKC') : (raw || '');
+  const stripped = nfkc.replace(CONTROL_CHARS_RE, '').replace(INVISIBLE_BIDI_RE, '').trim();
+  for (let i = 0; i < LIVE_VIEW_SENSITIVE_PATTERNS.length; i++) {
+    const pattern = LIVE_VIEW_SENSITIVE_PATTERNS[i];
+    if (pattern.test(spaced) || pattern.test(stripped)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function sanitizeLiveViewLabel(raw: string, maxChars: number): LiveViewSanitizedLabel {
   const clean = normalizeLiveViewInput(raw);
   if (!clean) return { text: '', redacted: false };
-  for (let i = 0; i < LIVE_VIEW_SENSITIVE_PATTERNS.length; i++) {
-    if (LIVE_VIEW_SENSITIVE_PATTERNS[i].test(clean)) {
-      return { text: '', redacted: true };
-    }
+  if (isLiveViewSensitive(raw)) {
+    return { text: '', redacted: true };
   }
   return { text: clipLiveViewText(clean, maxChars), redacted: false };
+}
+
+function sanitizeLiveViewRouteId(raw: string, maxLen: number = 256): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.length > maxLen) return '';
+  if (ROUTE_ID_FORBIDDEN_RE.test(trimmed)) return '';
+  if (isLiveViewSensitive(trimmed)) return '';
+  return trimmed;
 }
 
 function nonNegativeInt(value: number): number {
@@ -870,8 +896,7 @@ export function buildMeetingLiveViewSpec(
   if (state.autoJoinEnabled) statusParts.push(strings.autoJoinBadge);
   const statusLine = statusParts.join(' · ');
   const body = clipLiveViewText(statusLine ? (topic + ' · ' + statusLine) : topic, 120);
-  const sanitizedMeetingId = sanitizeLiveViewLabel(state.meetingId, 128);
-  const safeMeetingId = sanitizedMeetingId.redacted ? '' : sanitizedMeetingId.text;
+  const safeMeetingId = sanitizeLiveViewRouteId(state.meetingId, 256);
   const safeHeaderTitle = clipLiveViewText(title, 120);
   const safeTopic = clipLiveViewText(topic, 120);
   const safeStatus = clipLiveViewText(statusLine, 120);
@@ -987,14 +1012,13 @@ export function buildSwarmLiveViewSpec(
 
   const rawMachine = (state.machine || '').trim();
   const rawSession = (state.session || '').trim();
-  const validMachine = rawMachine.length > 0 && rawMachine.length <= 256 && !sanitizeLiveViewLabel(rawMachine, 256).redacted;
-  const validSession = rawSession.length > 0 && rawSession.length <= 256 && !sanitizeLiveViewLabel(rawSession, 256).redacted;
+  const validMachine = rawMachine.length > 0 && rawMachine.length <= 256 && !isLiveViewSensitive(rawMachine);
+  const validSession = rawSession.length > 0 && rawSession.length <= 256 && !isLiveViewSensitive(rawSession);
   const hasValidSessionRoute = validMachine && validSession;
   const machine = hasValidSessionRoute ? rawMachine : '';
   const session = hasValidSessionRoute ? rawSession : '';
   const targetDest = hasValidSessionRoute ? 'session' : 'agents';
-  const sanitizedSwarmId = sanitizeLiveViewLabel(state.swarmId, 128);
-  const safeSwarmId = sanitizedSwarmId.redacted ? '' : sanitizedSwarmId.text;
+  const safeSwarmId = sanitizeLiveViewRouteId(state.swarmId, 256);
   const customParams: Record<string, string> = {
     mode: 'swarm',
     phase: state.phase,

@@ -108,9 +108,18 @@ struct LiveViewCardPage {
     return Math.min(100, Math.round(parsed));
   }
 
-  private swarmBadgeText(): string {
+  private swarmTotalLabel(): string {
     const w = (this.working || '').trim();
     const t = (this.total || '').trim();
+    const wn = Number(w);
+    const tn = Number(t);
+    if (!t || (Number.isFinite(wn) && Number.isFinite(tn) && tn < wn)) return w;
+    return t;
+  }
+
+  private swarmBadgeText(): string {
+    const w = (this.working || '').trim();
+    const t = this.swarmTotalLabel();
     if (w && t) return w + '/' + t;
     if (w) return w;
     return '';
@@ -118,7 +127,7 @@ struct LiveViewCardPage {
 
   private swarmBadgeA11yText(): string {
     const w = (this.working || '').trim();
-    const t = (this.total || '').trim();
+    const t = this.swarmTotalLabel();
     if (w && t) {
       return tr('live_view_swarm_workers_summary').replace('{working}', w).replace('{total}', t);
     }
