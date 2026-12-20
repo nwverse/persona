@@ -2042,28 +2042,20 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 	e.f.mu.Unlock()
 
 	todo, err := e.s.createTaskTodo(ctx, "Fix auth token refresh race", "Investigate and fix the refresh race.", "m1", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	brief, err := e.s.putTaskBrief(ctx, briefRecord{
 		StartedBy: briefByOwner, Conversation: "m1", Goal: "Eliminate duplicate refresh calls under concurrent 401s",
 		Request:  &BriefRequest{Text: "Fix the refresh race and add regression tests", At: time.Now().UTC()},
 		DoneWhen: []string{"go test -race passes", "no duplicate refresh requests"}, OutOfBounds: []string{"Do not change wire schema"},
 	}, todo.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.s.linkTodoAgent(ctx, todo.ID, "box", srcSess.SessionID, todo.Title, "/code/app", srcAgent); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
+	mustDo(t, e.s.linkTodoAgent(ctx, todo.ID, "box", srcSess.SessionID, todo.Title, "/code/app", srcAgent))
 	if st := e.s.todoDB(); st != nil {
 		_, err := st.InsertTodoDecision(ctx, db.TodoDecisionRow{
 			ID: "dec_1", TodoID: todo.ID, Question: "How should refresh be serialized?", Choice: "Single-flight per token key",
 			Reason: "Avoids lock contention across unrelated tokens", Source: db.DecisionCard, CreatedAt: time.Now().UTC(),
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 	}
 	srcSess.MachineID = "box"
 	srcSess.Cwd = "/code/app"

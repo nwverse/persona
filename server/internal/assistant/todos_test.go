@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -378,9 +379,7 @@ func todoDoneBoth(t *testing.T, e *todoEnv, database *db.DB, id string) (mem, ro
 		t.Fatalf("todo %s not listed", id)
 	}
 	stored, err := database.GetTodo(t.Context(), id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	return got.DoneAt != nil, stored.DoneAt != nil
 }
 
@@ -432,13 +431,9 @@ func TestUserCompletionWinsLateSupervisorAcceptance(t *testing.T) {
 	e := newTodoEnv(t, overrideDB(g.DB, g))
 	ctx := context.Background()
 	todo, err := e.s.createTodo(ctx, "Review rollout", "Choose a rollout", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	e.f.setSessions("box", idleAgent(time.Now().Add(-time.Hour)))
-	if err := e.s.linkTodoAgent(ctx, todo.ID, "box", "s1", "Rollout", "/code/app", "claude"); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, e.s.linkTodoAgent(ctx, todo.ID, "box", "s1", "Rollout", "/code/app", "claude"))
 	e.s.superviseTodo(ctx, todo.ID, "conv1", nil, 0)
 	var status int
 	var closed bool
@@ -916,5 +911,30 @@ func TestDelayedDoneCreationStoreKeepsManualChoice(t *testing.T) {
 	got := todoNow(s, "t_done")
 	if got.DoneAt == nil || len(got.Agents) != 1 || got.Agents[0].SessionID != "s_exact" {
 		t.Fatalf("done creation after the guarded store write = %+v", got)
+	}
+}
+
+func TestColdTodoProgressView(t *testing.T) {
+	st := todoTestDB(t)
+	ctx := t.Context()
+	old := time.Now().UTC().Add(-8 * 24 * time.Hour)
+	seedTodos(t, st, db.TodoRow{ID: "history", Title: "Finished", CreatedAt: old, UpdatedAt: old, DoneAt: &old})
+	mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "history", Supervisor: "owner", UpdatedAt: old}))
+	s := newTodoEnv(t, st).s
+	mustDo(t, s.ensureTodosLoaded(ctx))
+	read := func(text string) *TaskProgress {
+		p := &TaskProgress{Kind: upReportProgress, Text: text, Evidence: []string{"reference"}}
+		s.todos.mu.Lock()
+		s.todos.todos["history"].Supervision.Progress = p
+		s.todos.mu.Unlock()
+		row, ok, err := s.todo(ctx, "history")
+		if err != nil || !ok {
+			t.Fatalf("read history: %v", err)
+		}
+		return row.Supervision.Progress
+	}
+	read("working").Evidence[0] = "changed"
+	if todoNow(s, "history").Supervision.Progress.Evidence[0] != "reference" || read(i18n.T(i18n.Langs[0], codexRouteNoticeKey)) != nil {
+		t.Fatal("progress evidence aliased or route notice exposed")
 	}
 }

@@ -283,6 +283,15 @@ func (out *Supervision) setRecheck(v *Supervision) {
 	}
 }
 
+func (p *TaskProgress) view() *TaskProgress {
+	if p == nil || isCodexRouteProgress(p) {
+		return nil
+	}
+	out := *p
+	out.Evidence = slices.Clone(p.Evidence)
+	return &out
+}
+
 // view borrows immutable review history. Writers clone before editing and
 // replace the ledger under the book lock. Formatting owns state and criteria.
 func (v *Supervision) view() *Supervision {
@@ -300,14 +309,7 @@ func (v *Supervision) view() *Supervision {
 	if out.Criteria == nil {
 		out.Criteria = []db.TodoCriterion{}
 	}
-	out.Progress = ownCopy(v.Progress)
-	if out.Progress != nil {
-		if isCodexRouteProgress(out.Progress) {
-			out.Progress = nil
-		} else {
-			out.Progress.Evidence = slices.Clone(out.Progress.Evidence)
-		}
-	}
+	out.Progress = v.Progress.view()
 	out.AutoReviewRunning = out.AutoReview != nil && out.AutoReview.State == autoRunning
 	out.Parked = out.parked()
 	if out.Reviews == nil {
@@ -362,13 +364,7 @@ func (v *Supervision) clone() *Supervision {
 	if out.DoneWhen == nil {
 		out.DoneWhen = []string{}
 	}
-	if v.Progress != nil && !isCodexRouteProgress(v.Progress) {
-		p := *v.Progress
-		p.Evidence = slices.Clone(v.Progress.Evidence)
-		out.Progress = &p
-	} else {
-		out.Progress = nil
-	}
+	out.Progress = v.Progress.view()
 	out.OwnerWork = make([]ownerSessionWork, len(v.OwnerWork))
 	for i, w := range v.OwnerWork {
 		out.OwnerWork[i] = w

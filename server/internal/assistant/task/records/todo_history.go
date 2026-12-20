@@ -10,16 +10,16 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-type todoReader interface {
+type TodoReader interface {
 	TodoDetailsByID(context.Context, []string) ([]db.TodoDetail, error)
 }
 
-var _ todoReader = (*db.DB)(nil)
+var _ TodoReader = (*db.DB)(nil)
 
 // TodoHistory keeps only the identifiers of closed rows whose details are
 // absent from the book. The book lock protects membership, never database I/O.
 type TodoHistory[T any] struct {
-	reader  todoReader
+	reader  TodoReader
 	decode  func(db.TodoSupervisionRow) *T
 	cutoff  time.Time
 	cold    map[string]bool
@@ -33,7 +33,7 @@ type todoDetail[T any] struct {
 }
 
 func NewTodoHistory[T any](store any, decode func(db.TodoSupervisionRow) *T) *TodoHistory[T] {
-	reader, ok := store.(todoReader)
+	reader, ok := store.(TodoReader)
 	if !ok {
 		return nil
 	}
@@ -76,8 +76,8 @@ func (h *TodoHistory[T]) RowWritten(id string, hasLedger bool) {
 	h.written[id] = true
 }
 
-func (h *TodoHistory[T]) load(ctx context.Context, ids []string, out map[string]*todoDetail[T]) error {
-	rows, err := h.reader.TodoDetailsByID(ctx, ids)
+func (h *TodoHistory[T]) load(ctx context.Context, reader TodoReader, ids []string, out map[string]*todoDetail[T]) error {
+	rows, err := reader.TodoDetailsByID(ctx, ids)
 	if err != nil {
 		return err
 	}
@@ -101,7 +101,7 @@ func (h *TodoHistory[T]) load(ctx context.Context, ids []string, out map[string]
 
 // BatchLocked preselects only cold candidates. On return the caller holds
 // the same read lock, and must apply the result to current rows only.
-func (h *TodoHistory[T]) BatchLocked(ctx context.Context, mu *sync.RWMutex, selected map[string]bool, keep func(string) bool) (map[string]*todoDetail[T], error) {
+func (h *TodoHistory[T]) BatchLocked(ctx context.Context, mu *sync.RWMutex, selected map[string]bool, keep func(string) bool, tx ...TodoReader) (map[string]*todoDetail[T], error) {
 	if h == nil || len(h.cold) == 0 {
 		return nil, nil
 	}
@@ -119,7 +119,13 @@ func (h *TodoHistory[T]) BatchLocked(ctx context.Context, mu *sync.RWMutex, sele
 		return nil, nil
 	}
 	mu.RUnlock()
-	batch, err := h.fetch(ctx, ids, h.load)
+	reader := h.reader
+	if len(tx) != 0 {
+		reader = tx[0]
+	}
+	batch, err := h.fetch(ctx, ids, func(ctx context.Context, missing []string, out map[string]*todoDetail[T]) error {
+		return h.load(ctx, reader, missing, out)
+	})
 	mu.RLock()
 	if err != nil {
 		for _, id := range ids {
@@ -155,7 +161,9 @@ func (h *TodoHistory[T]) WarmLocked(ctx context.Context, mu *sync.RWMutex, id st
 		return nil
 	}
 	mu.Unlock()
-	batch, err := h.fetch(ctx, []string{id}, h.load)
+	batch, err := h.fetch(ctx, []string{id}, func(ctx context.Context, missing []string, out map[string]*todoDetail[T]) error {
+		return h.load(ctx, h.reader, missing, out)
+	})
 	mu.Lock()
 	if !h.cold[id] {
 		return nil
