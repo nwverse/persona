@@ -539,32 +539,27 @@ function hasInvisibleContextTagCandidateAt(raw: string, pos: number): boolean {
       break;
     }
   }
-  let collected = '';
-  while (i < raw.length && collected.length < 15) {
-    const sep = matchInvisibleOrNonAsciiSeparator(raw, i);
-    if (sep > 0) {
-      sawInvisible = true;
-      i += sep;
-      continue;
-    }
-    const ch = raw[i];
-    if ((ch >= 'a' && ch <= 'z') || ch === '-') {
-      collected += ch;
-      i++;
-      continue;
-    }
-    break;
-  }
-  if (!sawInvisible) return false;
-  let matched = false;
   for (let t = 0; t < CONTEXT_TAG_NAMES.length; t++) {
-    if (collected === CONTEXT_TAG_NAMES[t]) {
-      matched = true;
-      break;
+    const tag = CONTEXT_TAG_NAMES[t];
+    let cursor = i;
+    let matchedChars = 0;
+    let invisible = sawInvisible;
+    while (cursor < raw.length && matchedChars < tag.length) {
+      const sep = matchInvisibleOrNonAsciiSeparator(raw, cursor);
+      if (sep > 0) {
+        invisible = true;
+        cursor += sep;
+        continue;
+      }
+      if (raw[cursor] !== tag[matchedChars]) break;
+      cursor++;
+      matchedChars++;
+    }
+    if (invisible && matchedChars === tag.length && isContextTagBoundary(raw, cursor)) {
+      return true;
     }
   }
-  if (!matched) return false;
-  return isContextTagBoundary(raw, i);
+  return false;
 }
 
 function findClosingAngleQuoteAware(raw: string, start: number): number {
