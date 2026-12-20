@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The Persona Screen release script builds what the machine can and never blocks a release."""
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -8,30 +9,173 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "native" / "persona-screen" / "release.sh"
+BASH = shutil.which("bash") or "/bin/bash"
+TARGET = "x86_64-pc-windows-gnu"
+LINKER = "x86_64-w64-mingw32-gcc"
+# The outside commands the script runs. A test PATH carries these and nothing else, so no real cargo,
+# rustc or mingw linker on the machine can leak into a test.
+TOOLS = ("mkdir", "cp", "chmod", "rm", "dirname")
+# A stub cargo that "builds" the exe into CARGO_TARGET_DIR and records the RUSTFLAGS it was given.
+BUILD_OK = f"""mkdir -p "$CARGO_TARGET_DIR/{TARGET}/release"
+echo stub > "$CARGO_TARGET_DIR/{TARGET}/release/persona-screen.exe"
+[ -z "$PS_TEST_RECORD" ] || echo "$RUSTFLAGS" > "$PS_TEST_RECORD"
+exit 0"""
 
 
 class PersonaScreenReleaseScript(unittest.TestCase):
-    def run_script(self, platform, home=None, path=None):
-        with tempfile.TemporaryDirectory() as out:
-            env = dict(os.environ)
-            if home is not None:
-                env["HOME"] = home
-            if path is not None:
-                env["PATH"] = path
-            r = subprocess.run(["bash", str(SCRIPT), out, platform], capture_output=True, text=True, env=env)
-        return r
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.out = self.tmp / "out"
+        self.home = self.tmp / "home"
+
+    def write_stub(self, path, body):
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    def make_sysroot(self, installed):
+        sysroot = self.tmp / "sysroot"
+        if installed:
+            (sysroot / "lib" / "rustlib" / TARGET).mkdir(parents=True)
+        else:
+            sysroot.mkdir()
+        return sysroot
+
+    def make_bin(self, *, cargo=None, sysroot=None, linker=False):
+        """<tmp>/bin: the core tools plus a stub cargo, a stub rustc that prints sysroot, and maybe the linker."""
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        for name in TOOLS:
+            real = shutil.which(name)
+            self.assertIsNotNone(real, name)
+            os.symlink(real, bindir / name)
+        if cargo is not None:
+            self.write_stub(bindir / "cargo", cargo)
+        if sysroot is not None:
+            self.write_stub(bindir / "rustc", f'case "$*" in *"--print sysroot"*) echo "{sysroot}" ;; esac\nexit 0')
+        if linker:
+            self.write_stub(bindir / LINKER, "exit 0")
+        return bindir
+
+    def run_script(self, *platforms, path=None, home=None, env=None, unset=(), script=SCRIPT):
+        run_env = dict(os.environ)
+        for name in ("CARGO_TARGET_DIR", "RUSTFLAGS", *unset):
+            run_env.pop(name, None)
+        run_env["TMPDIR"] = str(self.tmp)
+        run_env["HOME"] = str(self.home if home is None else home)
+        if path is not None:
+            run_env["PATH"] = str(path)
+        run_env.update(env or {})
+        return subprocess.run(
+            [BASH, str(script), str(self.out), *platforms],
+            capture_output=True, text=True, env=run_env,
+        )
+
+    def assert_summary(self, r, expected):
+        """The summary is the last non-empty line of stdout, and the only SCREEN-RELEASE line."""
+        out = r.stdout + r.stderr
+        lines = [line for line in r.stdout.splitlines() if line.strip()]
+        self.assertTrue(lines, out)
+        summary = f"SCREEN-RELEASE: {expected}"
+        self.assertEqual(lines[-1], summary, out)
+        self.assertEqual([line for line in lines if line.startswith("SCREEN-RELEASE:")], [summary], out)
+
+    def copy_script_to_tmp_crate(self):
+        """A copy of the script in <tmp>/native/persona-screen, so a build writes only under the temp dir."""
+        crate = self.tmp / "native" / "persona-screen"
+        crate.mkdir(parents=True)
+        script = crate / "release.sh"
+        shutil.copy2(SCRIPT, script)
+        return crate, script
 
     def test_missing_toolchain_is_a_note_not_a_failure(self):
-        with tempfile.TemporaryDirectory() as empty_home:
-            r = self.run_script("windows/amd64", home=empty_home, path="/usr/bin:/bin")
-        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_script("windows/amd64", path=self.make_bin())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("note:", r.stdout + r.stderr)
-        self.assertIn("SCREEN-RELEASE: 0 built, 1 skipped", r.stdout)
+        self.assert_summary(r, "0 built, 1 skipped")
+
+    def test_summary_is_the_last_line(self):
+        r = self.run_script("windows/amd64", "plan9/amd64", path=self.make_bin())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("note:", r.stdout)
+        self.assert_summary(r, "0 built, 2 skipped")
+
+    def test_default_platform_is_windows_amd64(self):
+        r = self.run_script(path=self.make_bin())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("note: persona-screen windows/amd64:", r.stdout)
+        self.assert_summary(r, "0 built, 1 skipped")
 
     def test_unknown_platform_is_skipped(self):
-        r = self.run_script("plan9/amd64")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("SCREEN-RELEASE: 0 built, 1 skipped", r.stdout)
+        r = self.run_script("plan9/amd64", path=self.make_bin())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assert_summary(r, "0 built, 1 skipped")
+
+    def test_two_unknown_platforms_are_both_skipped(self):
+        r = self.run_script("plan9/amd64", "linux/arm64", path=self.make_bin())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assert_summary(r, "0 built, 2 skipped")
+
+    def test_unset_home_is_not_fatal(self):
+        r = self.run_script("windows/amd64", path=self.make_bin(), unset=("HOME",))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("note:", r.stdout + r.stderr)
+        self.assert_summary(r, "0 built, 1 skipped")
+
+    def test_missing_linker_is_a_note_and_a_skip(self):
+        bindir = self.make_bin(cargo="exit 0", sysroot=self.make_sysroot(True))
+        r = self.run_script("windows/amd64", path=bindir)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"note: persona-screen windows/amd64: needs the mingw-w64 linker {LINKER}", r.stdout)
+        self.assert_summary(r, "0 built, 1 skipped")
+
+    def test_missing_target_is_a_note_and_a_skip_without_rustup(self):
+        bindir = self.make_bin(cargo="exit 0", sysroot=self.make_sysroot(False), linker=True)
+        r = self.run_script("windows/amd64", path=bindir)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"note: persona-screen windows/amd64: the Rust target {TARGET} isn't installed", r.stdout)
+        self.assertIn("rustup target add", r.stdout)
+        self.assert_summary(r, "0 built, 1 skipped")
+
+    def test_failed_build_exits_1_and_is_counted(self):
+        bindir = self.make_bin(cargo="exit 1", sysroot=self.make_sysroot(True), linker=True)
+        r = self.run_script("windows/amd64", path=bindir)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAILED", r.stdout)
+        self.assert_summary(r, "0 built, 0 skipped, 1 failed")
+
+    def test_relative_target_dir_is_used_for_both_the_build_and_the_copy(self):
+        crate, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        r = self.run_script(
+            "windows/amd64", path=bindir, env={"CARGO_TARGET_DIR": "rel-target"}, script=script,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assert_summary(r, "1 built, 0 skipped")
+        self.assertTrue((crate / "rel-target" / TARGET / "release" / "persona-screen.exe").is_file())
+        self.assertTrue((self.out / "persona-screen-windows-amd64.exe").is_file())
+
+    def test_home_remap_is_first_and_absent_when_home_is_empty(self):
+        _, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        repo = self.tmp.resolve()
+
+        record = self.tmp / "rustflags-with-home"
+        r = self.run_script("windows/amd64", path=bindir, env={"PS_TEST_RECORD": str(record)}, script=script)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        flags = record.read_text()
+        home_remap = f"--remap-path-prefix={self.home}=~"
+        self.assertIn(home_remap, flags)
+        self.assertLess(flags.index(home_remap), flags.index(f"--remap-path-prefix={repo}=."))
+
+        record = self.tmp / "rustflags-empty-home"
+        r = self.run_script("windows/amd64", path=bindir, home="", env={"PS_TEST_RECORD": str(record)}, script=script)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        flags = record.read_text()
+        self.assertNotIn("=~", flags)
+        self.assertNotIn("--remap-path-prefix==", flags)
+        self.assertIn(f"--remap-path-prefix={repo}=.", flags)
 
 
 if __name__ == "__main__":
