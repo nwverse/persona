@@ -34,6 +34,50 @@ func procListsAll(info []byte) bool {
 	return mounted
 }
 
+// procStoresQuiet compares kernel paths with the physical stores. A
+// missing optional sidecar is normal, but a broken link is not a clean read.
+func procStoresQuiet(ctx context.Context, root string, stores []string) bool {
+	targets := make([]string, 0, len(stores))
+	for _, store := range stores {
+		if ctx.Err() != nil {
+			return false
+		}
+		name, err := filepath.Abs(store)
+		if err != nil {
+			return false
+		}
+		realDB, err := filepath.EvalSymlinks(name)
+		if err != nil {
+			return false
+		}
+		targets = append(targets, realDB)
+		for _, base := range []string{name, realDB} {
+			for _, suffix := range []string{"-wal", "-shm"} {
+				path := base + suffix
+				st, err := os.Lstat(path)
+				if os.IsNotExist(err) {
+					continue
+				}
+				if err != nil {
+					return false
+				}
+				if st.Mode()&os.ModeSymlink != 0 {
+					physical, err := filepath.EvalSymlinks(path)
+					if err != nil {
+						return false
+					}
+					targets = append(targets, physical)
+				}
+			}
+			if name == realDB {
+				break
+			}
+		}
+	}
+	found, complete := inspectOpenPaths(ctx, root, targets, 0)
+	return complete && len(found) == 0 && ctx.Err() == nil
+}
+
 // inspectOpenPaths reports matches separately from coverage. A disappearing
 // process, denied descriptor or cancelled scan cannot establish absence.
 func inspectOpenPaths(ctx context.Context, root string, targets []string, excludePID int) (map[string]int, bool) {

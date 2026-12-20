@@ -29,6 +29,5 @@ func cursorStoresQuiet(ctx context.Context, files []string) bool {
 	if err != nil || !procListsAll(info) {
 		return false
 	}
-	found, complete := inspectOpenPaths(ctx, "/proc", files, 0)
-	return complete && len(found) == 0 && ctx.Err() == nil
+	return procStoresQuiet(ctx, "/proc", files)
 }

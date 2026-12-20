@@ -67,3 +67,56 @@ func TestCursorProcScanRequiresEveryDescriptor(t *testing.T) {
 		t.Fatalf("partial positive match lost: %v %v", found, ok)
 	}
 }
+
+func TestCursorWriterScanResolvesLinkedStores(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	for _, id := range []int{os.Getpid(), os.Getpid() + 1} {
+		if err := os.MkdirAll(filepath.Join(proc, strconv.Itoa(id), "fd"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fd := filepath.Join(proc, strconv.Itoa(os.Getpid()+1), "fd", "8")
+	db := filepath.Join(root, "store.db")
+	resolved := filepath.Join(root, "real.db")
+	if err := os.WriteFile(resolved, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(resolved, db); err != nil {
+		t.Skipf("symlink not available: %v", err)
+	}
+	mapped, err := filepath.EvalSymlinks(resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quiet := func() bool {
+		return procStoresQuiet(t.Context(), proc, []string{db})
+	}
+	if !quiet() {
+		t.Fatal("quiet linked store rejected")
+	}
+	if err := os.Symlink(mapped, fd); err != nil {
+		t.Fatal(err)
+	}
+	if quiet() {
+		t.Error("open canonical database was missed")
+	}
+	if err := os.Remove(fd); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(resolved+"-wal", db+"-wal"); err != nil {
+		t.Fatal(err)
+	}
+	if quiet() {
+		t.Error("dangling sidecar link was ignored")
+	}
+	if err := os.WriteFile(resolved+"-wal", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(mapped+"-wal", fd); err != nil {
+		t.Fatal(err)
+	}
+	if quiet() {
+		t.Error("open linked WAL was missed")
+	}
+}
