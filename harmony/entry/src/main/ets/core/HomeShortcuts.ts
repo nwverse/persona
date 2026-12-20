@@ -381,6 +381,10 @@ export function parseHomeLaunchWant(
       route.profile = invalidScope ? '' : safeProfile;
       route.manager = invalidScope ? '' : safeManager;
       route.meetingId = invalidScope ? '' : sanitizeId(params['meetingId']);
+      if (widgetDest === 'meetings' && !route.meetingId) {
+        route.profile = '';
+        route.manager = '';
+      }
       route.autoStart = readBoolParam(params['autoStart']);
       return route;
     }

@@ -718,23 +718,23 @@ export function buildWidgetCardsSnapshot(input: WidgetCardsBuildInput): WidgetCa
   let upcomingPick: WidgetMeetingSource | undefined;
   for (let i = 0; i < srcMeetings.length; i++) {
     const entry = srcMeetings[i];
-    if (entry.allDay || entry.startMs === null || !Number.isFinite(entry.startMs)) continue;
-    const startMs = entry.startMs;
-    if (entry.endMs !== null && entry.endMs !== undefined && (!Number.isFinite(entry.endMs) || entry.endMs <= startMs)) {
+    if (entry.allDay || entry.startMs === null || !Number.isFinite(entry.startMs) || entry.startMs < 1) continue;
+    const startMs = Math.floor(entry.startMs);
+    if (entry.endMs !== null && entry.endMs !== undefined && (!Number.isFinite(entry.endMs) || Math.floor(entry.endMs) <= startMs)) {
       continue;
     }
     const effectiveEndMs = entry.endMs !== null && entry.endMs !== undefined
-      ? entry.endMs
+      ? Math.floor(entry.endMs)
       : (startMs + WIDGET_UNKNOWN_MEETING_DURATION_MS);
     if (startMs <= nowMs && effectiveEndMs > nowMs) {
-      if (!livePick || startMs > (livePick.startMs as number)) livePick = entry;
+      if (!livePick || startMs > Math.floor(livePick.startMs as number)) livePick = entry;
       continue;
     }
     const delta = startMs - nowMs;
     if (delta > 0 && delta <= WIDGET_MEETING_SOON_WINDOW_MS) {
-      if (!soonPick || startMs < (soonPick.startMs as number)) soonPick = entry;
+      if (!soonPick || startMs < Math.floor(soonPick.startMs as number)) soonPick = entry;
     } else if (delta > WIDGET_MEETING_SOON_WINDOW_MS && delta <= WIDGET_MEETING_UPCOMING_WINDOW_MS) {
-      if (!upcomingPick || startMs < (upcomingPick.startMs as number)) upcomingPick = entry;
+      if (!upcomingPick || startMs < Math.floor(upcomingPick.startMs as number)) upcomingPick = entry;
     }
   }
   let nextMeetingId = '';
@@ -756,7 +756,7 @@ export function buildWidgetCardsSnapshot(input: WidgetCardsBuildInput): WidgetCa
         : (nextMeetingStartsAtMs + WIDGET_UNKNOWN_MEETING_DURATION_MS)
     );
     nextMeetingAutoJoin = meetingPick.autoJoinEnabled === true;
-    const isRestricted = meetingPick.isPrivate !== false || (nextMeetingId.length > 0 && restrictedMeetingIds.has(nextMeetingId));
+    const isRestricted = meetingPick.isPrivate !== false || nextMeetingId.length === 0 || restrictedMeetingIds.has(nextMeetingId);
     const rawTitle = typeof meetingPick.title === 'string' ? meetingPick.title : '';
     const rawProvider = typeof meetingPick.provider === 'string' ? meetingPick.provider : '';
     const sensitive = hasSensitiveText(rawTitle) || hasSensitiveText(rawProvider);

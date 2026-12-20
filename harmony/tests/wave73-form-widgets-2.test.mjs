@@ -248,7 +248,7 @@ test('Wave 73: Next Meeting selection, fail-closed privacy, conflicting duplicat
     assert.doesNotMatch(JSON.stringify(legacySec), /exampleValue123/);
   }
 
-  // Conflicting duplicate meeting IDs fail closed regardless of ordering (incl. canonicalized whitespace)
+  // Conflicting duplicate meeting IDs fail closed regardless of ordering (incl. canonicalized whitespace & rejected IDs)
   const pubEntry = { id: 'm-dup', title: 'DupSecret', provider: 'Zoom', startMs: now + 120_000, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: false };
   const privEntry = { id: ' m-dup ', title: 'DupSecret', provider: 'Zoom', startMs: now + 180_000, endMs: now + 2_400_000, allDay: false, autoJoinEnabled: false, isPrivate: true };
   for (const order of [[pubEntry, privEntry], [privEntry, pubEntry]]) {
@@ -257,6 +257,43 @@ test('Wave 73: Next Meeting selection, fail-closed privacy, conflicting duplicat
     assert.equal(dup.nextMeetingTitle, '');
     assert.equal(dup.nextMeetingProvider, '');
   }
+  const rejPub = { id: 'token=exampleValue123', title: 'Confidential Deal', provider: 'Zoom', startMs: now + 60_000, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: false };
+  const rejPriv = { id: 'token=exampleValue123', title: 'Confidential Deal', provider: 'Zoom', startMs: now + 120_000, endMs: Number.NaN, allDay: false, autoJoinEnabled: false, isPrivate: true };
+  for (const order of [[rejPub, rejPriv], [rejPriv, rejPub]]) {
+    const rej = buildWidgetCardsSnapshot({ meetings: order, nowMs: now });
+    assert.equal(rej.nextMeetingId, '');
+    assert.equal(rej.nextMeetingRedacted, true);
+    assert.equal(rej.nextMeetingTitle, '');
+    assert.equal(rej.nextMeetingProvider, '');
+    assert.doesNotMatch(serializeWidgetCardsSnapshot(rej), /Confidential Deal|Zoom/);
+    assert.doesNotMatch(JSON.stringify(toCardFormBindingObject('TodosInteractiveWidget', rej, '2*4', now)), /Confidential Deal|Zoom/);
+    assert.doesNotMatch(JSON.stringify(toCardFormBindingObject('PersonaWidgetCard', rej, '4*4', now)), /Confidential Deal|Zoom/);
+  }
+
+  // Zero/negative source start timestamps must not suppress a valid upcoming meeting
+  for (const badStart of [0, -1000]) {
+    const startSnap = buildWidgetCardsSnapshot({
+      meetings: [
+        { id: 'invalid-start', title: 'Malformed Event', provider: 'Zoom', startMs: badStart, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: false },
+        { id: 'valid-next', title: 'Design Review', provider: 'Feishu', startMs: now + 300_000, endMs: now + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+      ],
+      nowMs: now
+    });
+    assert.equal(startSnap.nextMeetingId, 'valid-next');
+    assert.equal(startSnap.nextMeetingPhase, 'starting_soon');
+    const startBind = toCardFormBindingObject('TodosInteractiveWidget', startSnap, '2*4', now);
+    assert.equal(startBind.nextMeetingCountdown, '5m');
+    assert.equal(startBind.nextMeetingTitle, 'Design Review');
+  }
+  const privZeroStart = buildWidgetCardsSnapshot({
+    meetings: [
+      { id: 'm-z', title: 'Public Copy', provider: 'Zoom', startMs: now + 300_000, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: false },
+      { id: 'm-z', title: 'Private Copy', provider: 'Zoom', startMs: 0, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: true }
+    ],
+    nowMs: now
+  });
+  assert.equal(privZeroStart.nextMeetingRedacted, true);
+  assert.equal(privZeroStart.nextMeetingTitle, '');
 
   // Unknown-end bounded to 1h
   const oldNull = buildWidgetCardsSnapshot({
@@ -695,8 +732,19 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
 
   const invalidIdRoute = parseHomeLaunchWant('', { personaWidgetDest: 'meetings', meetingId: 'token=secret123', profile: 'hub-a', manager: 'mgr-1' });
   assert.equal(invalidIdRoute.meetingId, '');
-  const safeFallback = await runDispatch(invalidIdRoute, { id: 'hub-a', manager: 'mgr-1' }, false);
+  assert.equal(invalidIdRoute.profile, '');
+  assert.equal(invalidIdRoute.manager, '');
+  const encodedInvalid = JSON.parse(encodeHomeShortcutRoute(invalidIdRoute));
+  assert.equal(encodedInvalid.profile, undefined);
+  assert.equal(encodedInvalid.manager, undefined);
+  const safeFallback = await runDispatch(invalidIdRoute, { id: 'hub-b', manager: 'mgr-2' }, true);
+  assert.deepEqual(safeFallback.switchCalls, [], 'invalid meetingId must never trigger cross-owner switch');
   assert.deepEqual(safeFallback.spaces, ['recordings']);
+
+  // Incomplete manager-only scoped route fails closed without opening recordings
+  const managerOnly = await runDispatch({ dest: 'meetings', profile: '', manager: 'mgr-1', machine: '', session: '', todoId: '', meetingId: 'mtg-42', autoStart: false }, { id: 'hub-b', manager: 'mgr-2' }, true);
+  assert.deepEqual(managerOnly.switchCalls, []);
+  assert.deepEqual(managerOnly.spaces, [], 'manager-only route without profile must fail closed');
 
   const crossRejected = await runDispatch(validRoute, { id: 'hub-b', manager: 'mgr-2' }, false);
   assert.deepEqual(crossRejected.switchCalls, [['hub-a', 'mgr-1']]);

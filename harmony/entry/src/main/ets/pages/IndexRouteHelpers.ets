@@ -249,6 +249,9 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   if (dest === 'meetings') {
     const targetProfile = Wire.text(parsed, 'profile');
     const targetManager = Wire.text(parsed, 'manager');
+    if (targetManager && !targetProfile) {
+      return;
+    }
     if (targetProfile && (model.profile.id !== targetProfile || (targetManager && model.profile.manager !== targetManager))) {
       model.prepareShareHandoffTarget(targetProfile, targetManager).then((ok: boolean) => {
         if (ok) host.openSpace('recordings');
