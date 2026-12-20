@@ -347,6 +347,19 @@ class LoopbackTests(unittest.TestCase):
         home_lan = "192.168." + "1.10"
         self.assertIn(home_lan, pc.problems("at " + home_lan, []))
 
+    def test_cloud_metadata_endpoint_exempt_only_as_one_address(self):
+        # The single well-known cloud metadata endpoint is spelled literally by SSRF/DoH refusal tests.
+        metadata_ip = "169.254.169.254"
+        self.assertEqual(pc.problems("refuse " + metadata_ip + " in DoH tests", []), [])
+        self.assertEqual([str(ip) for ip in pc.METADATA_IPS], [metadata_ip])
+        # The exemption is exact-/32: another link-local address must still be flagged. Split the literal so the
+        # repository scan of this file cannot match it as a full address.
+        other_link_local = "169.254." + "1.1"
+        self.assertEqual(pc.problems("at " + other_link_local, []), [other_link_local])
+        # A nearby metadata-style suffix on another host is not covered either.
+        lookalike = "169.254." + "169.253"
+        self.assertEqual(pc.problems("at " + lookalike, []), [lookalike])
+
     def test_a_period_next_to_an_address_does_not_hide_it(self):
         # A sentence that ends on an address, or an ellipsis before one (#3924).
         for text in ("hub is at %s." % PRIVATE_IP, "hub is at %s..." % PRIVATE_IP, "...%s" % PRIVATE_IP,
