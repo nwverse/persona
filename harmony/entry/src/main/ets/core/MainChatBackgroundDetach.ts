@@ -523,6 +523,26 @@ function startsWithJsonBraceAfter(raw: string, pos: number): boolean {
   return i < raw.length && raw[i] === '{';
 }
 
+function parseXmlNumericEntityCodePoint(numStr: string): number {
+  if (numStr.length === 0) return -1;
+  let isHex = false;
+  let digitsStart = 0;
+  if (numStr[0] === 'x' || numStr[0] === 'X') {
+    isHex = true;
+    digitsStart = 1;
+  }
+  if (digitsStart >= numStr.length) return -1;
+  let firstNonZero = digitsStart;
+  while (firstNonZero < numStr.length && numStr[firstNonZero] === '0') firstNonZero++;
+  const sigLen = numStr.length - firstNonZero;
+  const maxSigLen = isHex ? 6 : 7;
+  if (sigLen > maxSigLen) return -1;
+  const digits = numStr.slice(digitsStart);
+  if (isHex ? !/^[0-9a-fA-F]+$/.test(digits) : !/^[0-9]+$/.test(digits)) return -1;
+  const cp = sigLen === 0 ? 0 : Number.parseInt(numStr.slice(firstNonZero), isHex ? 16 : 10);
+  return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? cp : -1;
+}
+
 function matchSingleAmpOrPipeStep(
   raw: string,
   pos: number,
@@ -534,17 +554,9 @@ function matchSingleAmpOrPipeStep(
   if (namedEntity.length > 0 && raw.startsWith(namedEntity, pos)) return namedEntity.length;
   if (raw.startsWith('&#', pos)) {
     const semi = raw.indexOf(';', pos + 2);
-    if (semi >= 0 && semi - pos <= 12) {
-      const numStr = raw.slice(pos + 2, semi);
-      if (numStr.length > 0) {
-        let cp = -1;
-        if (numStr[0] === 'x' || numStr[0] === 'X') {
-          if (/^[0-9a-fA-F]+$/.test(numStr.slice(1))) cp = Number.parseInt(numStr.slice(1), 16);
-        } else if (/^[0-9]+$/.test(numStr)) {
-          cp = Number.parseInt(numStr, 10);
-        }
-        if (cp === targetCp) return semi - pos + 1;
-      }
+    if (semi >= 0) {
+      const cp = parseXmlNumericEntityCodePoint(raw.slice(pos + 2, semi));
+      if (cp === targetCp) return semi - pos + 1;
     }
   }
   return raw[pos] === literal ? 1 : 0;
@@ -564,12 +576,17 @@ function matchLogicalCombinatorStep(raw: string, pos: number): number {
   return 0;
 }
 
-function hasAnyClosingContextTagAfter(raw: string, pos: number): boolean {
+function startsWithClosingContextTagFor(raw: string, pos: number, tag: string): boolean {
+  const close = '</' + tag;
+  return raw.startsWith(close, pos) && isContextTagBoundary(raw, pos + close.length);
+}
+
+function hasMatchingClosingContextTagAfter(raw: string, pos: number, tag: string): boolean {
   let scan = pos;
   while (scan < raw.length) {
     const lt = raw.indexOf('<', scan);
     if (lt < 0) return false;
-    if (startsWithClosingContextTagAt(raw, lt)) return true;
+    if (startsWithClosingContextTagFor(raw, lt, tag)) return true;
     scan = lt + 1;
   }
   return false;
@@ -578,7 +595,8 @@ function hasAnyClosingContextTagAfter(raw: string, pos: number): boolean {
 function hasMalformedContextTagTail(
   raw: string,
   cursor: number,
-  isClose: boolean
+  isClose: boolean,
+  tag: string
 ): boolean {
   let p = cursor;
   while (p < raw.length && isAsciiWhitespace(raw[p])) p++;
@@ -724,13 +742,13 @@ function hasMalformedContextTagTail(
     afterExemptQuote = false;
     scan++;
   }
-  if (sawAttrAssign || sawHeaderQuote || sawSelfClose || sawQuotedTagClose) return true;
+  if (inExemptQuote || sawAttrAssign || sawHeaderQuote || sawSelfClose || sawQuotedTagClose) return true;
   if (
     sawCloseAngle &&
     (isClose ||
       sawInvisibleOutsideQuotes ||
       startsWithJsonBraceAfter(raw, closeAnglePos + 1) ||
-      (sawExemptedComparisonQuote && hasAnyClosingContextTagAfter(raw, closeAnglePos + 1)))
+      (sawExemptedComparisonQuote && hasMatchingClosingContextTagAfter(raw, closeAnglePos + 1, tag)))
   ) {
     return true;
   }
@@ -794,7 +812,7 @@ function hasInvisibleContextTagCandidateAt(raw: string, pos: number, atLeadingPo
     if (matchedChars === tag.length && isContextTagBoundary(raw, cursor)) {
       if (
         invisible ||
-        (sawOpeningWhitespace && (atLeadingPos || hasMalformedContextTagTail(raw, cursor, isClose)))
+        (sawOpeningWhitespace && (atLeadingPos || hasMalformedContextTagTail(raw, cursor, isClose, tag)))
       ) {
         return true;
       }
@@ -830,7 +848,7 @@ function matchClosingContextTagEnd(raw: string, pos: number, tag: string): numbe
   return i < raw.length && raw[i] === '>' ? i + 1 : -1;
 }
 
-type OtherOpeningTagStatus = 'none' | 'invalid' | 'tag';
+type OtherOpeningTagStatus = 'none' | 'invalid' | 'forbidden-attr' | 'tag';
 
 interface ClosingContextTagMatch {
   readonly tag: string;
@@ -896,7 +914,11 @@ function tagNameCharStep(raw: string, pos: number): number {
   return cp > 0xffff ? 2 : 1;
 }
 
-function parseOtherOpeningTag(raw: string, pos: number): OtherOpeningTagParse {
+function parseOtherOpeningTag(
+  raw: string,
+  pos: number,
+  allowEntityDecode: boolean = true
+): OtherOpeningTagParse {
   const startStep = tagNameStartStep(raw, pos + 1);
   if (pos + 1 >= raw.length || raw[pos] !== '<' || startStep === 0) {
     return { status: 'none' };
@@ -922,7 +944,9 @@ function parseOtherOpeningTag(raw: string, pos: number): OtherOpeningTagParse {
     attrs = attrs.slice(0, -1);
   }
   if (classifyContextAttrs(attrs) === 'invalid') return { status: 'invalid' };
-  if (containsMessageSourceOrInvalidContextTagInAttrs(attrs)) return { status: 'invalid' };
+  if (containsMessageSourceOrInvalidContextTagInAttrs(attrs, allowEntityDecode)) {
+    return { status: 'forbidden-attr' };
+  }
   return { status: 'tag', end: openEnd + 1 };
 }
 
@@ -996,7 +1020,15 @@ function containsMessageSourceOrInvalidContextTag(text: string, allowEntityDecod
       if (openEnd < 0) return true;
       const innerAttrs = text.slice(attrStart, openEnd);
       if (classifyContextAttrs(innerAttrs) !== 'other-context') return true;
-      if (allowEntityDecode && containsMessageSourceOrInvalidContextTagInAttrs(innerAttrs, true)) return true;
+      if (containsMessageSourceOrInvalidContextTagInAttrs(innerAttrs, allowEntityDecode)) return true;
+      scan = openEnd + 1;
+      continue;
+    }
+    const otherTag = parseOtherOpeningTag(text, lt, allowEntityDecode);
+    if (otherTag.status === 'forbidden-attr') return true;
+    if (otherTag.status === 'tag' && otherTag.end !== undefined) {
+      scan = otherTag.end;
+      continue;
     }
     scan = lt + 1;
   }
@@ -1009,12 +1041,12 @@ function decodeXmlEntitiesOnce(raw: string): string {
   if (!raw.includes('&')) return raw;
   return raw.replace(XML_ENTITY_RE, (match: string, dec?: string, hex?: string): string => {
     if (dec !== undefined) {
-      const cp = Number.parseInt(dec, 10);
-      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+      const cp = parseXmlNumericEntityCodePoint(dec);
+      return cp >= 0 ? String.fromCodePoint(cp) : match;
     }
     if (hex !== undefined) {
-      const cp = Number.parseInt(hex, 16);
-      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+      const cp = parseXmlNumericEntityCodePoint('x' + hex);
+      return cp >= 0 ? String.fromCodePoint(cp) : match;
     }
     if (match === '&lt;') return '<';
     if (match === '&gt;') return '>';
@@ -1236,7 +1268,7 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
       continue;
     }
     const otherTag = parseOtherOpeningTag(raw, nextLt);
-    if (otherTag.status === 'invalid') return { status: 'invalid' };
+    if (otherTag.status === 'invalid' || otherTag.status === 'forbidden-attr') return { status: 'invalid' };
     if (otherTag.status === 'tag' && otherTag.end !== undefined) {
       scan = otherTag.end;
       continue;
