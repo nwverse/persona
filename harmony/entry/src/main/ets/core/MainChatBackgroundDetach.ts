@@ -455,7 +455,7 @@ function hasAbsorbedOwnerMessage(value: unknown): boolean {
 }
 
 const CONTRADICTORY_STATES_RE: RegExp =
-  /^(?:error|failed|fail|pending|open|waiting|needs_user|rejected|aborted)$/i;
+  /^(?:error|failed|fail|pending|open|waiting|waiting_on_owner|needs_user|rejected|aborted|escalated|blocked)$/i;
 
 function hasReceiptContradiction(obj: Record<string, unknown>): boolean {
   if (obj['ok'] === false) return true;
@@ -463,7 +463,23 @@ function hasReceiptContradiction(obj: Record<string, unknown>): boolean {
     const errVal = obj['error'];
     if (!(typeof errVal === 'string' && errVal.trim().length === 0)) return true;
   }
-  if (obj['needs_user'] === true || obj['needs_start'] === true || obj['owner_action'] === true) return true;
+  if (
+    obj['needs_user'] === true ||
+    obj['needs_start'] === true ||
+    obj['owner_action'] === true ||
+    obj['waiting_on_owner'] === true ||
+    obj['user_check'] === true ||
+    obj['escalated'] === true ||
+    obj['supervision_user'] === true
+  ) {
+    return true;
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, 'visibility')) {
+    const vis = obj['visibility'];
+    if (typeof vis !== 'string' || (vis.trim().length > 0 && vis.trim().toLowerCase() !== 'silent')) {
+      return true;
+    }
+  }
   if (typeof obj['status'] === 'string' && CONTRADICTORY_STATES_RE.test((obj['status'] as string).trim())) return true;
   if (typeof obj['state'] === 'string' && CONTRADICTORY_STATES_RE.test((obj['state'] as string).trim())) return true;
   return false;

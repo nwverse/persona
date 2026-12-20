@@ -823,6 +823,44 @@ test('splitBackgroundRounds honors default-off, detaches opt-in routine rounds, 
     ];
     assert.equal(classifyTranscriptRoundForDetach(unknownVerdict, false, false), '');
   }
+
+  // P1-R6-01: Explicit user-facing / non-silent / non-string receipt visibility MUST fail open across strict & legacy paths
+  for (const vis of ['"user"', '"USER"', 'true']) {
+    const visChecks = [
+      { name: 'schedule_run_quiet', input: {}, text: `{"quiet":true,"visibility":${vis}}` },
+      { name: 'task_review', input: { verdict: 'accepted' }, text: `{"background":true,"visibility":${vis}}` },
+      { name: 'task_review', input: { verdict: 'parked' }, text: `{"background":true,"visibility":${vis}}` },
+      { name: 'task_review', input: { verdict: 'rework' }, text: `{"background":true,"visibility":${vis}}` },
+      { name: 'task_plan', input: {}, text: `{"state":"done","visibility":${vis}}` }
+    ];
+    for (const c of visChecks) {
+      const strictVis = [
+        { id: 'sv1', role: 'user', kind: 'text', text: 'Routine patrol', source: { kind: 'patrol', push: 'asked' } },
+        { id: 'sv2', role: 'assistant', kind: 'tool_use', tool_use_id: 'sv-tu', tool_name: c.name, tool_input: c.input },
+        { id: 'sv3', role: 'user', kind: 'tool_result', tool_use_id: 'sv-tu', text: c.text }
+      ];
+      assert.equal(classifyTranscriptRoundForDetach(strictVis, false, false), '', `strict ${c.name} must reject visibility=${vis}`);
+      const legacyVis = [
+        { id: 'lv1', role: 'user', kind: 'text', text: 'Supervise', source: { kind: 'supervision', title: 'T' }, injected: { state: 'supervise' } },
+        { id: 'lv2', role: 'assistant', kind: 'tool_use', tool_use_id: 'lv-tu', tool_name: c.name, tool_input: c.input },
+        { id: 'lv3', role: 'user', kind: 'tool_result', tool_use_id: 'lv-tu', text: c.text }
+      ];
+      assert.equal(splitBackgroundRounds(legacyVis, false, true, true).rounds.length, 0, `legacy ${c.name} must reject visibility=${vis}`);
+    }
+  }
+  // Positive controls: visibility: "silent" still detaches cleanly
+  for (const c of [
+    { name: 'schedule_run_quiet', input: {}, text: '{"quiet":true,"visibility":"silent"}' },
+    { name: 'task_review', input: { verdict: 'accepted' }, text: '{"background":true,"visibility":"silent"}' },
+    { name: 'task_plan', input: {}, text: '{"state":"done","visibility":"silent"}' }
+  ]) {
+    const okSilent = [
+      { id: 'os1', role: 'user', kind: 'text', text: 'Routine patrol', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'os2', role: 'assistant', kind: 'tool_use', tool_use_id: 'os-tu', tool_name: c.name, tool_input: c.input },
+      { id: 'os3', role: 'user', kind: 'tool_result', tool_use_id: 'os-tu', text: c.text }
+    ];
+    assert.equal(classifyTranscriptRoundForDetach(okSilent, false, false), 'patrol', `${c.name} visibility=silent must still detach`);
+  }
 });
 
 test('BackgroundSeenStore preserves nanoseconds, per-session isolation, prototype safety & scheduled-run fail-open', () => {

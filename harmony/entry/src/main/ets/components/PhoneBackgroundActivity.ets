@@ -368,7 +368,7 @@ export struct PhoneBackgroundActivity {
     const conversation = this.row.id, manager = this.manager, repo = this.model.repo();
     const path = this.feedTail ? conversationFeedPath(conversation, manager, '', '', cursor ?
       { olderCursor: cursor, plansRef: true } : { tail: MAIN_FEED_TAIL_LIMIT, plansRef: true }) : conversationFeedPath(conversation, manager, cursor);
-    const observedPlanSeq = this.model.currentPlanAuthoritySeq();
+    let observedPlanSeq = this.model.currentPlanAuthoritySeq();
     let page = await repo.call(path);
     if (!this.current(ticket)) return;
     // Even an exhausted tail has a string older_cursor. Plans and watermarks also occur on non-tail responses.
@@ -376,6 +376,7 @@ export struct PhoneBackgroundActivity {
       this.feedTail = false;
       if (typeof page['next_cursor'] !== 'string') {
         // A manager that ignored tail may have sent an unpaged response. Establish a real forward boundary.
+        observedPlanSeq = this.model.currentPlanAuthoritySeq();
         page = await repo.call(conversationFeedPath(conversation, manager));
         if (!this.current(ticket)) return;
       }

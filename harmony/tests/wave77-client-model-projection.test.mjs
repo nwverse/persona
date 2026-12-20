@@ -897,3 +897,87 @@ test('P2-R5-02: total-order feed and WS plan authority across delayed alias hydr
     stopClientTimers(m3);
   }
 });
+
+test('P2-R6-01: PhoneBackgroundActivity.readFeed refreshes plan authority sequence before tail fallback GET', async () => {
+  const setupScenario = async (scenario) => {
+    const model = createModel('hub-1', 'mgr-a', async () => ({ items: [] }));
+    const convRow = ResourceRow.from({ id: 'conversation-42', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Main', role: 'main' }, 'conversation');
+    convRow.manager = 'mgr-a';
+    convRow.machine = 'mac-1';
+    model.mainId = 'conversation-42';
+    model.mainMachineId = 'mac-1';
+    model.selected = convRow;
+    model.conversations = [convRow];
+    model.rawPendingInteractionsLoaded = true;
+    model.mainActivityRow = () => convRow;
+    model.readActivityTranscript = (_row, publish) => ({
+      open: async () => publish([], false),
+      close() {},
+      older: async () => {}
+    });
+    let callCount = 0;
+    model.repo = () => ({
+      todos: async () => [],
+      call: async () => {
+        callCount++;
+        if (callCount === 1) {
+          // Simulate WS transition arriving during the initial tail GET (before fallback GET starts)
+          scenario.duringInitial(model);
+          return { items: [] }; // no older_cursor / no next_cursor -> triggers fallback GET
+        }
+        // Fallback GET
+        return scenario.duringFallback(model);
+      }
+    });
+    const page = createActivityPage(model, convRow);
+    page.owner = model;
+    page.generation = model.generation;
+    page.scope = model.scope();
+    page.target = model.target(convRow);
+    page.manager = 'mgr-a';
+    page.feedTail = true;
+    return { model, convRow, page, getCallCount: () => callCount };
+  };
+
+  // Scenario 1: WS close during initial tail request -> fresh fallback GET reopens p1
+  const s1 = await setupScenario({
+    duringInitial: (m) => m.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p1', conversation: 'conversation-42', manager: 'mgr-a', state: 'done' } })),
+    duringFallback: () => ({ items: [], plans: { p1: { id: 'p1', conversation: 'conversation-42', state: 'open' } } })
+  });
+  try {
+    await s1.page.readFeed(s1.page.ticket, '');
+    assert.equal(s1.getCallCount(), 2);
+    assert.equal(s1.model.activePendingSignalsFor(s1.convRow).activePlanIds.has('p1'), true, 'P2-R6-01(1): fresh fallback GET must reopen p1');
+  } finally {
+    stopClientTimers(s1.model);
+  }
+
+  // Scenario 2: WS open during initial tail request -> fresh fallback GET closes p2
+  const s2 = await setupScenario({
+    duringInitial: (m) => m.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p2', conversation: 'conversation-42', manager: 'mgr-a', state: 'open' } })),
+    duringFallback: () => ({ items: [], plans: { p2: { id: 'p2', conversation: 'conversation-42', state: 'done' } } })
+  });
+  try {
+    await s2.page.readFeed(s2.page.ticket, '');
+    assert.equal(s2.getCallCount(), 2);
+    assert.equal(s2.model.activePendingSignalsFor(s2.convRow).activePlanIds.has('p2'), false, 'P2-R6-01(2): fresh fallback GET must close p2');
+  } finally {
+    stopClientTimers(s2.model);
+  }
+
+  // Scenario 3: Newer WS close DURING fallback GET still fences stale fallback reopen of p3
+  const s3 = await setupScenario({
+    duringInitial: () => {},
+    duringFallback: (m) => {
+      m.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p3', conversation: 'conversation-42', manager: 'mgr-a', state: 'done' } }));
+      return { items: [], plans: { p3: { id: 'p3', conversation: 'conversation-42', state: 'open' } } };
+    }
+  });
+  try {
+    await s3.page.readFeed(s3.page.ticket, '');
+    assert.equal(s3.getCallCount(), 2);
+    assert.equal(s3.model.activePendingSignalsFor(s3.convRow).activePlanIds.has('p3'), false, 'P2-R6-01(3): newer WS close during fallback must fence stale reopen');
+  } finally {
+    stopClientTimers(s3.model);
+  }
+});
