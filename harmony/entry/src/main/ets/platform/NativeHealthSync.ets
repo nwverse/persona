@@ -133,6 +133,7 @@ class NativeHealthSyncController {
   private scopeWriteQueues: Map<string, Promise<void>> = new Map();
   private scopeDeletionGen: Map<string, number> = new Map();
   private scopeRefreshGen: Map<string, number> = new Map();
+  private scopeWriteRev: Map<string, number> = new Map();
 
   private currentDeletionGen(normScope: string): number {
     return this.scopeDeletionGen.get(normScope) || 0;
@@ -140,6 +141,10 @@ class NativeHealthSyncController {
 
   private currentRefreshGen(normScope: string): number {
     return this.scopeRefreshGen.get(normScope) || 0;
+  }
+
+  private currentWriteRev(normScope: string): number {
+    return this.scopeWriteRev.get(normScope) || 0;
   }
 
   private runSerializedForScope<T>(scope: string, task: () => Promise<T>): Promise<T> {
@@ -260,7 +265,8 @@ class NativeHealthSyncController {
     authoritativeRefresh: boolean = false,
     expectedDeletionGen?: number,
     expectedRefreshGen?: number,
-    expectedPreReadAsOfMs?: number
+    expectedPreReadAsOfMs?: number,
+    expectedPreReadWriteRev?: number
   ): Promise<boolean> {
     if (isDemoHealthScope(scope)) return false;
     const normScope = normalizeScope(scope);
@@ -271,17 +277,20 @@ class NativeHealthSyncController {
       const existing = await this.loadSummarySnapshot(backing, normScope);
       if (this.currentDeletionGen(normScope) !== capturedGen) return false;
       if (expectedRefreshGen !== undefined && this.currentRefreshGen(normScope) !== expectedRefreshGen) return false;
-      // Repair pre-existing future timestamps on authoritative refreshes even after a cold restart (Astra P2-R2-06),
-      // without ever treating a concurrently committed newer snapshot as clock skew (Astra P1-R3-02).
+      // Repair pre-existing future timestamps on authoritative refreshes ONLY when neither write revision
+      // nor persisted timestamp changed since pre-read (Astra P1-R3-02 / P1-R4-01).
       const persistedSkew = authoritativeRefresh &&
         existing !== undefined &&
-        existing.asOfMs > snapshot.asOfMs &&
         expectedPreReadAsOfMs !== undefined &&
-        existing.asOfMs === expectedPreReadAsOfMs;
-      const shouldRepair = repairClockSkew || persistedSkew;
+        expectedPreReadWriteRev !== undefined &&
+        this.currentWriteRev(normScope) === expectedPreReadWriteRev &&
+        existing.asOfMs === expectedPreReadAsOfMs &&
+        existing.asOfMs > snapshot.asOfMs;
+      const shouldRepair = authoritativeRefresh ? persistedSkew : repairClockSkew;
       const merged = mergeSummarySnapshots(existing, snapshot, shouldRepair);
       const key = summaryKeyFor(normScope);
       await this.writeBacking(backing, key, JSON.stringify(merged));
+      this.scopeWriteRev.set(normScope, this.currentWriteRev(normScope) + 1);
       const stillCurrent = this.currentDeletionGen(normScope) === capturedGen &&
         (expectedRefreshGen === undefined || this.currentRefreshGen(normScope) === expectedRefreshGen);
       if (stillCurrent) {
@@ -439,6 +448,7 @@ class NativeHealthSyncController {
     const refreshGen = this.currentRefreshGen(normScope) + 1;
     this.scopeRefreshGen.set(normScope, refreshGen);
     try {
+      const preReadWriteRev = this.currentWriteRev(normScope);
       const preReadExisting = await this.loadSummarySnapshot(backing, normScope);
       const preReadAsOfMs = preReadExisting ? preReadExisting.asOfMs : undefined;
       if (this.currentDeletionGen(normScope) !== capturedGen || this.currentRefreshGen(normScope) !== refreshGen) {
@@ -487,13 +497,12 @@ class NativeHealthSyncController {
       if (this.currentDeletionGen(normScope) !== capturedGen || this.currentRefreshGen(normScope) !== refreshGen) {
         return false;
       }
-      const clockSkewDetected = lastMs > 0 && nowMs < lastMs;
       return await this.saveSummarySnapshot(backing, {
         asOfMs: nowMs,
         windowDays: 90,
         metrics: ['steps', 'distance', 'active_energy'],
         rows: rows
-      }, normScope, clockSkewDetected, true, capturedGen, refreshGen, preReadAsOfMs);
+      }, normScope, false, true, capturedGen, refreshGen, preReadAsOfMs, preReadWriteRev);
     } catch (_) {
       return false;
     }

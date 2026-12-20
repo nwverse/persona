@@ -408,6 +408,7 @@ interface PendingInvalidationEntry {
   failureCount: number;
   nextRetryAtMs: number;
   exhausted: boolean;
+  retryEpoch: number;
   dirtyDuringFlight: boolean;
 }
 
@@ -493,13 +494,17 @@ export class PushInvalidationCoordinator {
       : (setTimeout(cb, delay) as Object as number);
   }
 
-  private recordOwnerFailure(latest: PendingInvalidationEntry, host: PushInvalidationHost): void {
+  private recordOwnerFailure(
+    latest: PendingInvalidationEntry,
+    host: PushInvalidationHost,
+    scheduleForCurrentOwner: boolean
+  ): void {
     latest.failureCount++;
     if (latest.failureCount <= PUSH_INVALIDATION_MAX_RETRIES) {
       const failNow = this.now(host);
       const backoff = Math.max(1, this.throttleMs * Math.pow(2, latest.failureCount - 1));
       latest.nextRetryAtMs = failNow + backoff;
-      if (host.isActive()) {
+      if (scheduleForCurrentOwner && host.isActive()) {
         this.scheduleTrailing(host, backoff, failNow);
       }
     } else {
@@ -518,6 +523,7 @@ export class PushInvalidationCoordinator {
       existing.failureCount = 0;
       existing.nextRetryAtMs = 0;
       existing.exhausted = false;
+      existing.retryEpoch++;
       if (this.inFlight && this.inFlightOwnerKey === key) {
         existing.dirtyDuringFlight = true;
       }
@@ -534,6 +540,7 @@ export class PushInvalidationCoordinator {
         failureCount: 0,
         nextRetryAtMs: 0,
         exhausted: false,
+        retryEpoch: 0,
         dirtyDuringFlight: this.inFlight && this.inFlightOwnerKey === key
       });
     }
@@ -541,18 +548,20 @@ export class PushInvalidationCoordinator {
   }
 
   flush(host: PushInvalidationHost, forceResetRetry: boolean = false): void {
-    if (this.inFlight) return;
-    if (!host.isActive() || !host.isReady()) return;
     const curOwner = host.currentOwner();
     const key = ownerKeyOf(curOwner);
-    if (!key) return;
-    const entry = this.pendingByOwner.get(key);
-    if (!entry) return;
-    if (forceResetRetry) {
-      entry.failureCount = 0;
-      entry.nextRetryAtMs = 0;
-      entry.exhausted = false;
+    const curEntry = key ? this.pendingByOwner.get(key) : undefined;
+    // Apply explicit foreground reset BEFORE single-flight/readiness guards so it is never lost (Astra P2-R4-01).
+    if (forceResetRetry && curEntry) {
+      curEntry.failureCount = 0;
+      curEntry.nextRetryAtMs = 0;
+      curEntry.exhausted = false;
+      curEntry.retryEpoch++;
     }
+    if (this.inFlight) return;
+    if (!host.isActive() || !host.isReady()) return;
+    if (!key || !curEntry) return;
+    const entry = curEntry;
     if (entry.exhausted) return;
     const nowMs = this.now(host);
     let waitMs = 0;
@@ -582,26 +591,31 @@ export class PushInvalidationCoordinator {
     entry.dirtyDuringFlight = false;
     const runScope = entry.scope || 'all';
     const runOwner: PushInvalidationOwner = { profile: entry.profile, manager: entry.manager };
+    const launchedEntry = entry;
+    const capturedRetryEpoch = entry.retryEpoch;
+    let dispatched = false;
     const handleFailure = (): void => {
       this.inFlight = false;
       this.inFlightOwnerKey = '';
       const latest = this.pendingByOwner.get(key);
-      if (!latest) {
-        this.flush(host);
-        return;
-      }
       const stillSameOwner = ownerKeyOf(host.currentOwner()) === key;
-      if (!stillSameOwner) {
-        this.flush(host);
+      const sameInstanceAndEpoch = latest === launchedEntry && latest.retryEpoch === capturedRetryEpoch;
+      if (dispatched && latest && sameInstanceAndEpoch) {
+        // Account dispatched failures even after an owner switch without arming old owner's timer over new owner (Astra P2-R4-02).
+        this.recordOwnerFailure(latest, host, stillSameOwner);
+        if (!stillSameOwner) {
+          this.flush(host);
+        }
         return;
       }
-      this.recordOwnerFailure(latest, host);
+      this.flush(host);
     };
     Promise.resolve()
       .then((): Promise<boolean> => {
         if (ownerKeyOf(host.currentOwner()) !== key) {
           return Promise.resolve(false);
         }
+        dispatched = true;
         return host.runRefresh(runScope, runOwner);
       })
       .then(
@@ -609,21 +623,21 @@ export class PushInvalidationCoordinator {
           this.inFlight = false;
           this.inFlightOwnerKey = '';
           const latest = this.pendingByOwner.get(key);
-          if (!latest) {
-            this.flush(host);
-            return;
-          }
           const stillSameOwner = ownerKeyOf(host.currentOwner()) === key;
-          if (ok && stillSameOwner && !latest.dirtyDuringFlight) {
+          const sameInstanceAndEpoch = latest === launchedEntry && latest.retryEpoch === capturedRetryEpoch;
+          if (ok && stillSameOwner && latest && sameInstanceAndEpoch && !latest.dirtyDuringFlight) {
             this.pendingByOwner.delete(key);
-          } else if (ok && stillSameOwner && latest.dirtyDuringFlight) {
+          } else if (ok && stillSameOwner && latest) {
             latest.failureCount = 0;
             latest.nextRetryAtMs = 0;
             latest.exhausted = false;
             this.flush(host);
-          } else if (!ok && stillSameOwner) {
-            this.recordOwnerFailure(latest, host);
-          } else if (!stillSameOwner) {
+          } else if (!ok && dispatched && latest && sameInstanceAndEpoch) {
+            this.recordOwnerFailure(latest, host, stillSameOwner);
+            if (!stillSameOwner) {
+              this.flush(host);
+            }
+          } else {
             this.flush(host);
           }
         },

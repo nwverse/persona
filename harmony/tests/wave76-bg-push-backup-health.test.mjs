@@ -14,6 +14,7 @@ const w76 = {
   liveUpdated: [],
   liveStopped: [],
   liveUpdateErr: null,
+  liveUpdateHook: null,
   liveStartErr: null,
   liveStopErr: null,
   // WorkScheduler mock
@@ -63,6 +64,7 @@ const moduleMap = new Map([
         s.liveViews.set(view.id, structuredClone(view));
       },
       async updateLiveView(view) {
+        if (s.liveUpdateHook) await s.liveUpdateHook(view);
         if (s.liveUpdateErr) throw s.liveUpdateErr;
         s.liveUpdated.push(structuredClone(view));
         s.liveViews.set(view.id, structuredClone(view));
@@ -382,7 +384,7 @@ const {
   serializeWorkSchedulerHealth,
   shouldSkipBackgroundRefresh
 } = await import('../entry/src/main/ets/core/WorkSchedulerPolicy.ts');
-const { NativeWorkSchedulerController, buildWidgetRefreshWorkInfo } =
+const { NativeWorkSchedulerController, buildWidgetRefreshWorkInfo, cancelWorkSchedulerOnForget } =
   await import('../entry/src/main/ets/platform/NativeWorkScheduler.ets');
 const { default: PersonaWorkSchedulerAbility } =
   await import('../entry/src/main/ets/workscheduler/PersonaWorkSchedulerAbility.ets');
@@ -495,6 +497,7 @@ function resetW76() {
   w76.liveUpdated = [];
   w76.liveStopped = [];
   w76.liveUpdateErr = null;
+  w76.liveUpdateHook = null;
   w76.liveStartErr = null;
   w76.liveStopErr = null;
   w76.workStarted = [];
@@ -733,30 +736,59 @@ test('NativeLiveView rollover: back-to-back, private overlap, same-ID overlap, b
     assert.equal(w76.liveViews.has(MEETING_LIVE_VIEW_ID), false);
   });
 
-  // P2-R3-04: Delayed rejection for occurrence A after same-ID occurrence B is current cannot mutate B
-  await withFakeTimers(base, async ({ advanceBy, timers }) => {
+  // P2-R3-04 / P3-R4-01 / Reviewer B R4 P1: Genuine async delayed rejection for occurrence A after same-ID
+  // occurrence B becomes current MUST NOT stop, clear, or mutate B (even with lockDetails=false!)
+  await withFakeTimers(base, async ({ getNow, timers }) => {
     resetW76();
     const lvOcc = new NativeLiveView();
     lvOcc.enabled = true;
     lvOcc.lockDetails = true;
     await lvOcc.syncMeetingsFromSchedule([
-      { id: 'occ-same', title: 'Occ A', provider: 'Zoom', startMs: base - 10_000, endMs: base + 60 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false },
-      { id: 'occ-same', title: 'Occ B', provider: 'Feishu', startMs: base + 10 * 60_000, endMs: base + 90 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+      { id: 'occ-same', title: 'Occ A', provider: 'Zoom', startMs: base + 10 * 60_000, endMs: base + 60 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
     ], base, 'hub-a', 'mgr-a');
-    await advanceBy(10 * 60_000);
+    assert.equal(lvOcc.meetingActive, true);
     assert.equal(lvOcc.meetingState.startsAtMs, base + 10 * 60_000);
+    // Advance clock to A's start boundary (starting_soon -> live) and invoke reconcile with A blocked inside updateLiveView
+    let enteredUpdate;
+    const enteredUpdateP = new Promise((r) => { enteredUpdate = r; });
+    let rejectUpdate;
+    const rejectUpdateP = new Promise((_res, rej) => { rejectUpdate = rej; });
+    let updateCalls = 0;
+    w76.liveUpdateHook = async () => {
+      w76.liveUpdateHook = null;
+      updateCalls++;
+      enteredUpdate();
+      await rejectUpdateP;
+    };
+    const capturedEpoch = lvOcc.meetingBoundaryEpoch;
+    // Move Date.now() to A's live transition without draining timers yet
+    const origNow = Date.now;
+    Date.now = () => base + 10 * 60_000;
+    const staleReconcileP = lvOcc.runMeetingBoundaryReconcile(capturedEpoch, 'hub-a', 'occ-same', base + 10 * 60_000);
+    await enteredUpdateP;
+    assert.equal(updateCalls, 1, 'occurrence A must genuinely enter updateLiveView');
+    // Swap current state to same-ID occurrence B while preserving epoch & intentSeq, and drop lockDetails
+    // so the first fail-closed catch branch WOULD stop B if expectedStartsAtMs were unchecked
+    lvOcc.meetingState = {
+      ...lvOcc.meetingState,
+      meetingId: 'occ-same',
+      startsAtMs: base + 20 * 60_000,
+      endsAtMs: base + 90 * 60_000,
+      phase: 'starting_soon'
+    };
+    lvOcc.lockDetails = false;
     lvOcc.meetingStatusCode = '';
     const beforeAttempt = lvOcc.meetingRolloverRetryAttempt;
-    const beforeTimers = timers.size;
-    // Simulate a late rejection whose expectedStartsAtMs is occurrence A while B is active
-    w76.liveUpdateErr = Object.assign(new Error('late_reject_a'), { code: 1003500099 });
-    const capturedEpoch = lvOcc.meetingBoundaryEpoch;
-    // Call reconcile with stale occurrence A start time
-    await lvOcc.runMeetingBoundaryReconcile(capturedEpoch, 'hub-a', 'occ-same', base - 10_000);
+    const beforeTimerSnapshot = [...timers.values()].map((t) => t.at);
+    rejectUpdate(Object.assign(new Error('late_reject_a'), { code: 1003500099 }));
+    await staleReconcileP;
+    Date.now = origNow;
+    assert.equal(lvOcc.meetingActive, true, 'stale A rejection must NOT stop or clear active occurrence B');
+    assert.equal(lvOcc.meetingState.startsAtMs, base + 20 * 60_000, 'occurrence B identity must remain intact');
     assert.equal(lvOcc.meetingStatusCode, '', 'stale A rejection must not alter B status');
     assert.equal(lvOcc.meetingRolloverRetryAttempt, beforeAttempt, 'stale A rejection must not alter B retry budget');
-    assert.equal(timers.size, beforeTimers, 'stale A rejection must not alter B timer');
-    w76.liveUpdateErr = null;
+    assert.deepEqual([...timers.values()].map((t) => t.at), beforeTimerSnapshot, 'stale A rejection must not alter B timer deadline');
+    assert.ok(getNow() >= base);
   });
 
   // P3-R3-01 (restored): Failed first gap wake retries & transient rollover recovers before exhaustion
@@ -903,9 +935,15 @@ test('WorkScheduler 2.0 enforces truncated scan safety, occurrence rollover, can
     [WIDGET_STORE_RECONCILE_FLAG_KEY]: ''
   });
   assert.equal(await adaptScheduler.scheduleAdaptiveRefresh(ctx), true);
-  assert.ok(w76.workStarted[0].repeatCycleTime > WORK_SCHEDULER_MIN_CYCLE_MS, 'persisted failures must apply backoff');
-  await widgetSharedStore.putMany(ctx, { [WIDGET_STORE_BG_HEALTH_KEY]: '' });
-  assert.equal(parseWorkSchedulerHealth(w76.walTables.get(WIDGET_SHARED_DB_NAME).get(WIDGET_STORE_BG_HEALTH_KEY)).consecutiveFailures, 0);
+  const backoffCycleMs = w76.workStarted[0].repeatCycleTime;
+  assert.ok(backoffCycleMs > WORK_SCHEDULER_MIN_CYCLE_MS, 'persisted failures must apply backoff');
+  // P3-R4-03: Invoke the REAL production forget helper (cancelWorkSchedulerOnForget)
+  w76.workStarted = [];
+  await cancelWorkSchedulerOnForget('h1', ctx, true);
+  const clearedHealth = parseWorkSchedulerHealth(w76.walTables.get(WIDGET_SHARED_DB_NAME).get(WIDGET_STORE_BG_HEALTH_KEY));
+  assert.equal(clearedHealth.consecutiveFailures, 0, 'production forget must clear scheduler health');
+  assert.equal(await adaptScheduler.scheduleAdaptiveRefresh(ctx), true);
+  assert.ok(w76.workStarted[0].repeatCycleTime < backoffCycleMs, 'rescheduling after forget must not inherit prior failure backoff');
 
   // Restore clean form registry for meeting rollover + stop/restart assertions
   await widgetSharedStore.putMany(ctx, {
@@ -1205,19 +1243,114 @@ test('PushKit 2.0 enforces shared query/fragment rules, oversized drop, owner-sc
     assert.equal(calls.filter((c) => c.owner === 'backoff-a').length, 5);
     assert.equal(coord.hasPendingFor(hubA), false);
 
-    // Explicit foreground flush(host, true) also restarts an exhausted entry
+    // P3-R4-02: Explicit foreground flush(host, true) restarts a GENUINELY exhausted entry
+    const fgStart = calls.length;
     mode = 'false';
     coord.enqueue('inbox', host, hubA);
+    await advanceBy(3_000);  // initial attempt (after 3s global throttle from previous run)
+    await advanceBy(3_000);  // retry 1
+    await advanceBy(6_000);  // retry 2
+    await advanceBy(12_000); // retry 3 -> EXHAUSTED
+    assert.equal(calls.length, fgStart + 4, 'must execute initial + 3 retries');
+    await advanceBy(60_000);
+    coord.flush(host);
+    await advanceBy(0);
+    assert.equal(calls.length, fgStart + 4, 'genuinely exhausted entry must ignore routine flush');
+    mode = 'ok';
+    coord.flush(host, true);
+    await advanceBy(0);
+    assert.equal(calls.length, fgStart + 5, 'foreground reset must restart genuinely exhausted entry');
+    assert.equal(coord.hasPendingFor(hubA), false);
+
+    // P2-R4-01: Foreground reset for exhausted Hub B while Hub A is in-flight is preserved and drains B automatically
+    await advanceBy(3_000);
+    mode = 'false';
+    curOwner = hubB;
+    const origRunRefresh = host.runRefresh;
+    let releaseA;
+    let aEntered;
+    const aEnteredP = new Promise((r) => { aEntered = r; });
+    const aBlockedP = new Promise((r) => { releaseA = r; });
+    host.runRefresh = async (scope, owner) => {
+      calls.push({ at: getNow(), scope, owner: owner.profile });
+      if (owner.profile === 'backoff-a') {
+        aEntered();
+        await aBlockedP;
+        return true;
+      }
+      return mode === 'ok';
+    };
+    coord.enqueue('inbox', host, hubB);
     await advanceBy(0);
     await advanceBy(3_000);
     await advanceBy(6_000);
     await advanceBy(12_000);
-    const beforeFg = calls.filter((c) => c.owner === 'backoff-a').length;
+    const bCountExhausted = calls.filter((c) => c.owner === 'backoff-b').length;
+    assert.equal(bCountExhausted, 5); // 1 earlier + 4 exhausted attempts
+    // Start Hub A blocked in-flight (wait 3s so global throttle allows immediate dispatch)
+    await advanceBy(3_000);
+    curOwner = hubA;
+    coord.enqueue('meetings', host, hubA);
+    await advanceBy(0);
+    await aEnteredP;
+    // Switch to Hub B while A is still in-flight and issue ONE explicit foreground reset
+    curOwner = hubB;
     mode = 'ok';
     coord.flush(host, true);
+    // Release A -> B must drain automatically after applicable global throttle
+    releaseA();
+    await advanceBy(3_000);
+    assert.equal(calls.filter((c) => c.owner === 'backoff-b').length, bCountExhausted + 1, 'foreground reset during in-flight A must survive and drain B');
+    assert.equal(coord.hasPendingFor(hubB), false);
+
+    // P2-R4-02: Dispatched Hub A failure after switching to Hub B still charges Hub A backoff & exhausts across switches
+    await advanceBy(3_000);
+    let rejectADispatch;
+    let aDispCount = 0;
+    host.runRefresh = async (scope, owner) => {
+      calls.push({ at: getNow(), scope, owner: owner.profile });
+      if (owner.profile === 'backoff-a') {
+        aDispCount++;
+        await new Promise((_res, rej) => {
+          rejectADispatch = rej;
+        });
+      }
+      return true;
+    };
+    curOwner = hubA;
+    coord.enqueue('meetings', host, hubA);
     await advanceBy(0);
-    assert.equal(calls.filter((c) => c.owner === 'backoff-a').length, beforeFg + 1, 'foreground reset must restart exhausted entry');
-    assert.equal(coord.hasPendingFor(hubA), false);
+    assert.equal(aDispCount, 1);
+    curOwner = hubB;
+    coord.enqueue('todos', host, hubB);
+    rejectADispatch(new Error('fail_after_switch_1'));
+    await advanceBy(3_000); // drains B cleanly at +3s (charges A's 3s backoff)
+    assert.equal(coord.hasPendingFor(hubB), false);
+    // Advance past B's global 3s throttle, switch back to Hub A -> Retry 1 starts and fails after switch (charges 6s backoff!)
+    await advanceBy(3_000);
+    curOwner = hubA;
+    coord.flush(host);
+    await advanceBy(0);
+    assert.equal(aDispCount, 2);
+    curOwner = hubB;
+    rejectADispatch(new Error('fail_after_switch_2'));
+    await advanceBy(0);
+    // Switch back to A -> A MUST wait 6s backoff (global 3s throttle alone is NOT enough!)
+    curOwner = hubA;
+    await advanceBy(3_000);
+    coord.flush(host);
+    await advanceBy(0);
+    assert.equal(aDispCount, 2, 'dispatched failure after switch must charge Hub A 6s backoff');
+    await advanceBy(3_000); // 6s elapsed -> retry 2 fires
+    assert.equal(aDispCount, 3);
+    // Clear + re-enqueue Hub A while old dispatch is in flight -> old rejection must NOT charge replacement entry
+    coord.clearOwner('backoff-a');
+    mode = 'ok';
+    host.runRefresh = origRunRefresh;
+    coord.enqueue('inbox', host, hubA);
+    rejectADispatch(new Error('stale_cleared_dispatch'));
+    await advanceBy(3_000);
+    assert.equal(coord.hasPendingFor(hubA), false, 'stale rejection must not charge replacement entry after clearOwner');
   });
 });
 
@@ -1408,6 +1541,35 @@ test('HealthKitBridge & NativeHealthSync enforce deletion fence, cold-restart sk
   assert.equal(await nativeHealthSync.refreshLockedSnapshotIfStale({}, backing, 1_790_000_000_000, 'hub-cold-skew'), true);
   assert.equal((await nativeHealthSync.loadSummarySnapshot(backing, 'hub-cold-skew')).asOfMs, 1_790_000_000_000);
   assert.equal(await nativeHealthSync.refreshLockedSnapshotIfStale({}, backing, 1_790_000_001_000, 'hub-cold-skew'), false);
+
+  // P1-R4-01: Warm-cache clock-skew override CANNOT overwrite a concurrent newer ordinary saveSummarySnapshot
+  w76.healthDailySamples = [{ startTime: 100_000, fields: { step: 1000 } }];
+  await nativeHealthSync.saveSummarySnapshot(backing, { asOfMs: 200_000, windowDays: 90, metrics: ['steps'], rows: { '1970-01-01': { steps: 5000 } } }, 'hub-warm-race');
+  let warmEntered;
+  const warmEnteredP = new Promise((r) => { warmEntered = r; });
+  let releaseWarm;
+  const releaseWarmP = new Promise((r) => { releaseWarm = r; });
+  w76.healthReadHook = async () => {
+    w76.healthReadHook = null;
+    warmEntered();
+    await releaseWarmP;
+    return [{ startTime: 100_000, fields: { step: 1000 } }];
+  };
+  const warmRefreshP = nativeHealthSync.refreshLockedSnapshotIfStale({}, backing, 100_000, 'hub-warm-race');
+  await warmEnteredP;
+  // Concurrent ordinary save advances both write revision AND timestamp while authoritative refresh is blocked
+  await nativeHealthSync.saveSummarySnapshot(backing, { asOfMs: 300_000, windowDays: 90, metrics: ['steps'], rows: { '1970-01-01': { steps: 9000 } } }, 'hub-warm-race');
+  releaseWarm();
+  await warmRefreshP;
+  const warmSnap = await nativeHealthSync.loadSummarySnapshot(backing, 'hub-warm-race');
+  assert.equal(warmSnap.asOfMs, 300_000, 'warm-cache skew repair must NOT regress newer concurrent ordinary save');
+  assert.equal(warmSnap.rows['1970-01-01'].steps, 9000, 'newer concurrent ordinary metrics must survive');
+
+  // Legitimate warm-cache clock-skew repair (no concurrent save) still repairs
+  w76.healthDailySamples = [{ startTime: 1_790_000_000_000, fields: { step: 2222, calorie: 100_000 } }];
+  await nativeHealthSync.saveSummarySnapshot(backing, { asOfMs: 2_000_000_000_000, windowDays: 90, metrics: ['steps'], rows: {} }, 'hub-warm-ok');
+  assert.equal(await nativeHealthSync.refreshLockedSnapshotIfStale({}, backing, 1_790_000_000_000, 'hub-warm-ok'), true);
+  assert.equal((await nativeHealthSync.loadSummarySnapshot(backing, 'hub-warm-ok')).asOfMs, 1_790_000_000_000);
 
   // P1-R3-02: Older overlapping authoritative refresh A CANNOT regress newer committed refresh B
   let readAEntered;
