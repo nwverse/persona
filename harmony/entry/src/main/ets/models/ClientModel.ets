@@ -3617,7 +3617,10 @@ export class ClientModel {
                 nextOpen = false;
                 nextSet.delete(planId);
               }
+              const prevAuth = this.wsPlanAuthorityByKey.get(planKey);
+              let authorityChanged = false;
               if (nextOpen !== undefined) {
+                if (!prevAuth || prevAuth.open !== nextOpen) authorityChanged = true;
                 this.wsPlanAuthorityByKey.set(planKey, {
                   open: nextOpen,
                   seq: ++this.planAuthoritySeq,
@@ -3625,9 +3628,12 @@ export class ClientModel {
                   order: ++this.planWriteOrder
                 });
               }
-              if (prevMerged.changed || !this.setsEqual(prevMerged.origCanonicalSet, nextSet)) {
+              const setChanged = prevMerged.changed || !this.setsEqual(prevMerged.origCanonicalSet, nextSet);
+              if (setChanged) {
                 if (nextSet.size > 0) this.openPlanIdsByConversation.set(scopeKey, nextSet);
                 else this.openPlanIdsByConversation.delete(scopeKey);
+              }
+              if (setChanged || authorityChanged) {
                 this.pendingSignalsRev++;
                 this.refreshMainBackgroundProjection();
               }
@@ -5070,6 +5076,7 @@ export class ClientModel {
     const merged = this.reconcilePlanAliasKeys(conv, managerId);
     const nextSet = new Set<string>(merged.baseSet);
     const aliases = new Set<string>(this.planAliasesFor(conv, managerId));
+    let authorityChanged = false;
     for (let i = 0; i < keys.length; i++) {
       const plan = planIndex[keys[i]];
       if (!plan) continue;
@@ -5082,6 +5089,7 @@ export class ClientModel {
       const prevAuth = this.wsPlanAuthorityByKey.get(planKey);
       if (observedSeq >= 0 && prevAuth && prevAuth.seq > observedSeq) continue;
       const isOpen = state === 'open';
+      if (!prevAuth || prevAuth.open !== isOpen) authorityChanged = true;
       if (isOpen) nextSet.add(pid);
       else nextSet.delete(pid);
       const effSeq = observedSeq >= 0 ? observedSeq : this.planAuthoritySeq;
@@ -5093,9 +5101,12 @@ export class ClientModel {
         order: ++this.planWriteOrder
       });
     }
-    if (merged.changed || !this.setsEqual(merged.origCanonicalSet, nextSet)) {
+    const setChanged = merged.changed || !this.setsEqual(merged.origCanonicalSet, nextSet);
+    if (setChanged) {
       if (nextSet.size > 0) this.openPlanIdsByConversation.set(scopeKey, nextSet);
       else this.openPlanIdsByConversation.delete(scopeKey);
+    }
+    if (setChanged || authorityChanged) {
       this.pendingSignalsRev++;
       this.refreshMainBackgroundProjection();
     }
@@ -5834,7 +5845,11 @@ export class ClientModel {
     const read = kind === 'todo' ? repo.todos() : repo.inbox();
     state.pending = read.then((rows: ResourceRow[]) => {
       if (!this.owns(generation, scope) || state.change !== change) return;
-      if (kind === 'todo') this.todos = rows;
+      if (kind === 'todo') {
+        this.todos = rows;
+        this.pendingSignalsRev++;
+        this.refreshMainBackgroundProjection();
+      }
       else this.inbox = rows;
       state.snapshot = key;
     }).finally(() => {
@@ -8203,7 +8218,11 @@ export class ClientModel {
       const rows = kind === 'todo' ? await this.repo().todos() : kind === 'knowledge' ? await this.repo().knowledge(this.knowledgeKind) : await this.repo().inbox();
       if (!this.owns(generation, scope)) return;
       this.resourceRows = rows;
-      if (kind === 'todo') this.todos = rows; else if (kind === 'knowledge') { this.knowledge = rows; this.indexKnowledgeArchive(rows, this.knowledgeKind); } else this.inbox = rows;
+      if (kind === 'todo') {
+        this.todos = rows;
+        this.pendingSignalsRev++;
+        this.refreshMainBackgroundProjection();
+      } else if (kind === 'knowledge') { this.knowledge = rows; this.indexKnowledgeArchive(rows, this.knowledgeKind); } else this.inbox = rows;
     } catch (error) { if (this.owns(generation, scope)) this.failure(error as Error); }
     finally { if (this.owns(generation, scope)) this.busy = false; }
   }

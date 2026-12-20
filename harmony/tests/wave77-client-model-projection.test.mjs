@@ -1061,3 +1061,107 @@ test('P1-R7-01 & P2-R7-01: liveActive tail stays inline and stale todo plan_stat
     stopClientTimers(model);
   }
 });
+
+test('P2-R8-01: first authoritative WS or feed closure immediately reprojects todo-blocked round & bumps pendingSignalsRev', async () => {
+  // Part 1: First authoritative WS closure under alias session-93
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const convRow = ResourceRow.from({ id: 'conversation-42', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Main', role: 'main' }, 'conversation');
+    convRow.manager = 'mgr-a';
+    convRow.machine = 'mac-1';
+    const sessRow = ResourceRow.from({ id: 'session-93', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Session' }, 'session');
+    sessRow.manager = 'mgr-a';
+    sessRow.machine = 'mac-1';
+    m1.mainId = 'conversation-42';
+    m1.mainMachineId = 'mac-1';
+    m1.selected = convRow;
+    m1.conversations = [convRow];
+    m1.sessions = [sessRow];
+    m1.rawPendingInteractionsLoaded = true;
+    m1.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+
+    const todoP1 = ResourceRow.from({ id: 't1', conversation: 'session-93', manager: 'mgr-a', plan_id: 'p1', plan_state: 'open' }, 'todo');
+    todoP1.manager = 'mgr-a';
+    m1.todos = [todoP1];
+
+    const planRoundP1 = [
+      { id: 'r1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'r2', role: 'assistant', kind: 'tool_use', tool_use_id: 'tu-p1', tool_name: 'task_plan', tool_input: {} },
+      { id: 'r3', role: 'user', kind: 'tool_result', tool_use_id: 'tu-p1', text: '{"plan_id":"p1","state":"done"}' }
+    ];
+    m1.publishTranscript(planRoundP1, false, true, true);
+    assert.equal(m1.activityRounds.length, 0, 'P2-R8-01(WS): open todo fallback keeps round inline');
+
+    m1.mainActivityRow = () => convRow;
+    const page1 = createActivityPage(m1, convRow);
+    page1.owner = m1;
+    page1.generation = m1.generation;
+    page1.scope = m1.scope();
+    page1.target = m1.target(convRow);
+    page1.manager = 'mgr-a';
+    page1.transcript = { liveActive: false };
+    page1.reprojectTranscript(planRoundP1, false);
+    assert.equal(page1.rounds.length, 0, 'P2-R8-01(WS): sheet keeps round inline initially');
+
+    const revBefore1 = m1.pendingSignalsRev;
+    // First authoritative WS closure under alias session-93 (no prior WS/feed authority entry!)
+    m1.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p1', conversation: 'session-93', manager: 'mgr-a', state: 'done' } }));
+    assert.ok(m1.pendingSignalsRev > revBefore1, 'P2-R8-01(WS): pendingSignalsRev must bump on first authoritative closure');
+    assert.equal(m1.activityRounds.length, 1, 'P2-R8-01(WS): Main Chat must reproject and detach immediately without manual republish');
+    page1.rolesChanged();
+    assert.equal(page1.rounds.length, 1, 'P2-R8-01(WS): open activity sheet updates via pendingSignalsRev monitor');
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Part 2: First authoritative feed closure under canonical conversation-42
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const convRow = ResourceRow.from({ id: 'conversation-42', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Main', role: 'main' }, 'conversation');
+    convRow.manager = 'mgr-a';
+    convRow.machine = 'mac-1';
+    const sessRow = ResourceRow.from({ id: 'session-93', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Session' }, 'session');
+    sessRow.manager = 'mgr-a';
+    sessRow.machine = 'mac-1';
+    m2.mainId = 'conversation-42';
+    m2.mainMachineId = 'mac-1';
+    m2.selected = convRow;
+    m2.conversations = [convRow];
+    m2.sessions = [sessRow];
+    m2.rawPendingInteractionsLoaded = true;
+    m2.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+
+    const todoP2 = ResourceRow.from({ id: 't2', conversation: 'conversation-42', manager: 'mgr-a', plan_id: 'p2', plan_state: 'open' }, 'todo');
+    todoP2.manager = 'mgr-a';
+    m2.todos = [todoP2];
+
+    const planRoundP2 = [
+      { id: 'r1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'r2', role: 'assistant', kind: 'tool_use', tool_use_id: 'tu-p2', tool_name: 'task_plan', tool_input: {} },
+      { id: 'r3', role: 'user', kind: 'tool_result', tool_use_id: 'tu-p2', text: '{"plan_id":"p2","state":"done"}' }
+    ];
+    m2.publishTranscript(planRoundP2, false, true, true);
+    assert.equal(m2.activityRounds.length, 0, 'P2-R8-01(Feed): open todo fallback keeps round inline');
+
+    m2.mainActivityRow = () => convRow;
+    const page2 = createActivityPage(m2, convRow);
+    page2.owner = m2;
+    page2.generation = m2.generation;
+    page2.scope = m2.scope();
+    page2.target = m2.target(convRow);
+    page2.manager = 'mgr-a';
+    page2.transcript = { liveActive: false };
+    page2.reprojectTranscript(planRoundP2, false);
+    assert.equal(page2.rounds.length, 0, 'P2-R8-01(Feed): sheet keeps round inline initially');
+
+    const revBefore2 = m2.pendingSignalsRev;
+    // First authoritative feed closure under canonical conversation-42 (no prior WS/feed authority entry!)
+    m2.recordFeedPlans('conversation-42', { p2: { id: 'p2', conversation: 'conversation-42', state: 'done' } }, 'mgr-a', m2.currentPlanAuthoritySeq());
+    assert.ok(m2.pendingSignalsRev > revBefore2, 'P2-R8-01(Feed): pendingSignalsRev must bump on first authoritative closure');
+    assert.equal(m2.activityRounds.length, 1, 'P2-R8-01(Feed): Main Chat must reproject and detach immediately without manual republish');
+    page2.rolesChanged();
+    assert.equal(page2.rounds.length, 1, 'P2-R8-01(Feed): open activity sheet updates via pendingSignalsRev monitor');
+  } finally {
+    stopClientTimers(m2);
+  }
+});
