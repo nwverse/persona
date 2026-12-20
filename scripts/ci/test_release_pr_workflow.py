@@ -105,13 +105,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     if step.get("name") == "Bind the verified downloads to the release plan")
         script = re.sub(r"\$\{\{.*?\}\}", "fixture", step["run"])
         required = ("install.sh", "bin/personad-linux-amd64.gz", "bin/VERSION",
-                    "bin/SHA256SUMS", "bin/latest.json", "bin/deployed-commits.txt")
+                    "bin/SHA256SUMS", "bin/latest.json")
         for missing in (None, *required):
             with self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 build = root / "build-publish"
                 (build / "bin").mkdir(parents=True)
-                for name in required:
+                for name in (*required, "bin/deployed-commits.txt"):
                     if name != missing:
                         (build / name).write_text("rendered installer" if name == "install.sh" else name)
                 # A stale file in bin must never replace the rendered build-root installer.
@@ -136,6 +136,25 @@ class ReleaseWorkflowTests(unittest.TestCase):
                                         capture_output=True, text=True, timeout=20)
                 self.assertEqual(failed.returncode, 37)
                 self.assertIn("unverified artifacts are diagnostic only", failed.stderr)
+
+        # A pinned green-CI target older than the history sidecar builds none: collection must still bind.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build = root / "build-publish"
+            (build / "bin").mkdir(parents=True)
+            for name in required:
+                (build / name).write_text("rendered installer" if name == "install.sh" else name)
+            commands = root / "commands"
+            commands.mkdir()
+            python = commands / "python3"
+            python.write_text('#!/bin/sh\nprintf called > bind-called\n')
+            python.chmod(0o755)
+            env = dict(os.environ, PATH=str(commands) + os.pathsep + os.environ["PATH"])
+            result = subprocess.run([host_bash.bash(), "-c", script], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse((root / "release/downloads/deployed-commits.txt").exists())
+            self.assertTrue((root / "bind-called").exists())
 
     def test_android_release_reuses_exact_source_shards_before_signing(self):
         workflow = (ROOT / ".github/workflows/android-test.yml").read_text()
