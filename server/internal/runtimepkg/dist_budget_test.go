@@ -792,9 +792,9 @@ func TestDistBudget(t *testing.T) {
 	// Mapping an older agy settings.json model label to the catalog ID it spells, and sending a settings model to ACP only
 	// once the catalog resolves it, on every entry including effort-only mode changes and their rollback, with the
 	// catalog's retry backoff lifted once the sign-in differs from the one a failed discovery started with (#35881,
-	// `integrations/antigravity/{src,lib}/models.{ts,js}` and `lib/runtime.js`), adds 560 B packed (main measured
-	// 538,009 B at d3def70937; 538,569 B with this change, exact measured size).
-	const budget = 538_569
+	// `integrations/antigravity/{src,lib}/models.{ts,js}` and `lib/runtime.js`), adds 582 B packed (main measured
+	// 538,006 B at f7a00c6969, under its 538,009 B ceiling; 538,588 B with this change, exact measured size).
+	const budget = 538_588
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
