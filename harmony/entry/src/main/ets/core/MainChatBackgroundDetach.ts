@@ -683,6 +683,7 @@ function isBenignContainerAttrTail(slice: string): boolean {
 interface ContextTagCandidateScan {
   readonly forbidden: boolean;
   readonly consumeEnd?: number;
+  readonly tailAttrStart?: number;
 }
 
 function scanMalformedContextTagTail(
@@ -723,6 +724,7 @@ function scanMalformedContextTagTail(
   let sawInvisibleOutsideQuotes = false;
   let sawCloseAngle = false;
   let closeAnglePos = -1;
+  let consumedTailStart = -1;
   let consumedTailEnd = -1;
   while (scan < raw.length) {
     const ch = raw[scan];
@@ -891,6 +893,7 @@ function scanMalformedContextTagTail(
             if (containsMessageSourceOrInvalidContextTagInAttrs(attrSlice, allowEntityDecode)) {
               return { forbidden: true };
             }
+            consumedTailStart = scan;
             consumedTailEnd = attrTailEnd;
             break;
           }
@@ -943,7 +946,9 @@ function scanMalformedContextTagTail(
     return { forbidden: true };
   }
   if (allowTrailingContainerAttrs) {
-    if (consumedTailEnd >= 0) return { forbidden: false, consumeEnd: consumedTailEnd };
+    if (consumedTailEnd >= 0) {
+      return { forbidden: false, consumeEnd: consumedTailEnd, tailAttrStart: consumedTailStart };
+    }
     if (sawCloseAngle) return { forbidden: false, consumeEnd: closeAnglePos + 1 };
     return { forbidden: false, consumeEnd: scan };
   }
@@ -996,6 +1001,7 @@ function scanInvisibleContextTagCandidateAt(
     }
   }
   let bestConsumeEnd: number | undefined = undefined;
+  let bestTailAttrStart: number | undefined = undefined;
   for (let t = 0; t < CONTEXT_TAG_NAMES.length; t++) {
     const tag = CONTEXT_TAG_NAMES[t];
     let cursor = i;
@@ -1032,11 +1038,14 @@ function scanInvisibleContextTagCandidateAt(
           (bestConsumeEnd === undefined || tailScan.consumeEnd > bestConsumeEnd)
         ) {
           bestConsumeEnd = tailScan.consumeEnd;
+          bestTailAttrStart = tailScan.tailAttrStart;
         }
       }
     }
   }
-  return bestConsumeEnd !== undefined ? { forbidden: false, consumeEnd: bestConsumeEnd } : { forbidden: false };
+  return bestConsumeEnd !== undefined
+    ? { forbidden: false, consumeEnd: bestConsumeEnd, tailAttrStart: bestTailAttrStart }
+    : { forbidden: false };
 }
 
 function hasInvisibleContextTagCandidateAt(
@@ -1272,13 +1281,19 @@ function hasAnyContextTagToken(raw: string, offset: number): boolean {
   return false;
 }
 
-function tryScanMarkupAtLt(
+interface MarkupAtLtScan {
+  readonly forbidden: boolean;
+  readonly consumeEnd: number;
+  readonly protectedStart?: number;
+}
+
+function scanMarkupAtLt(
   text: string,
   lt: number,
   allowEntityDecode: boolean,
   entityAwareRaw: boolean,
   allowTrailingContainerAttrs: boolean = false
-): number {
+): MarkupAtLtScan {
   const cand = scanInvisibleContextTagCandidateAt(
     text,
     lt,
@@ -1287,39 +1302,54 @@ function tryScanMarkupAtLt(
     allowTrailingContainerAttrs,
     allowEntityDecode
   );
-  if (cand.forbidden) return -1;
-  if (cand.consumeEnd !== undefined && cand.consumeEnd > lt) return cand.consumeEnd;
+  if (cand.forbidden) return { forbidden: true, consumeEnd: 0 };
+  if (cand.consumeEnd !== undefined && cand.consumeEnd > lt) {
+    return cand.tailAttrStart !== undefined
+      ? { forbidden: false, consumeEnd: cand.consumeEnd, protectedStart: cand.tailAttrStart }
+      : { forbidden: false, consumeEnd: cand.consumeEnd };
+  }
   const openTag = matchContextTagNameAt(text, lt);
   if (openTag) {
     const attrStart = lt + 1 + openTag.length;
     const openEnd = findClosingAngleQuoteAware(text, attrStart);
-    if (openEnd < 0) return -1;
+    if (openEnd < 0) return { forbidden: true, consumeEnd: 0 };
     const innerAttrs = text.slice(attrStart, openEnd);
-    if (classifyContextAttrs(innerAttrs) !== 'other-context') return -1;
-    if (containsMessageSourceOrInvalidContextTagInAttrs(innerAttrs, allowEntityDecode)) return -1;
-    return openEnd + 1;
+    if (classifyContextAttrs(innerAttrs) !== 'other-context') return { forbidden: true, consumeEnd: 0 };
+    if (containsMessageSourceOrInvalidContextTagInAttrs(innerAttrs, allowEntityDecode)) {
+      return { forbidden: true, consumeEnd: 0 };
+    }
+    return { forbidden: false, consumeEnd: openEnd + 1, protectedStart: lt };
   }
   if (text.startsWith('<?', lt)) {
     const piEnd = text.indexOf('?>', lt + 2);
     const segmentEnd = piEnd >= 0 ? piEnd : findTagTailEndQuoteAware(text, lt + 2);
     const piBody = text.slice(lt + 2, segmentEnd);
-    if (hasForbiddenContentInAttrBearingSegment(piBody, allowEntityDecode, entityAwareRaw, true)) return -1;
-    return piEnd >= 0
+    if (hasForbiddenContentInAttrBearingSegment(piBody, allowEntityDecode, entityAwareRaw, true)) {
+      return { forbidden: true, consumeEnd: 0 };
+    }
+    const end = piEnd >= 0
       ? piEnd + 2
       : (segmentEnd < text.length && text[segmentEnd] === '>' ? segmentEnd + 1 : segmentEnd);
+    return { forbidden: false, consumeEnd: end };
   }
   if (text.startsWith('</', lt)) {
     const closeTailEnd = findTagTailEndQuoteAware(text, lt + 2);
     const closeBody = text.slice(lt + 2, closeTailEnd);
-    if (hasForbiddenContentInAttrBearingSegment(closeBody, allowEntityDecode, entityAwareRaw)) return -1;
-    return closeTailEnd < text.length && text[closeTailEnd] === '>' ? closeTailEnd + 1 : closeTailEnd;
+    if (hasForbiddenContentInAttrBearingSegment(closeBody, allowEntityDecode, entityAwareRaw)) {
+      return { forbidden: true, consumeEnd: 0 };
+    }
+    const end = closeTailEnd < text.length && text[closeTailEnd] === '>' ? closeTailEnd + 1 : closeTailEnd;
+    return { forbidden: false, consumeEnd: end };
   }
   const otherTag = parseOtherOpeningTag(text, lt, allowEntityDecode, entityAwareRaw);
-  if (otherTag.status === 'forbidden-attr') return -1;
-  if ((otherTag.status === 'tag' || otherTag.status === 'invalid') && otherTag.end !== undefined) {
-    return otherTag.end;
+  if (otherTag.status === 'forbidden-attr') return { forbidden: true, consumeEnd: 0 };
+  if (otherTag.status === 'tag' && otherTag.end !== undefined) {
+    return { forbidden: false, consumeEnd: otherTag.end, protectedStart: lt };
   }
-  return 0;
+  if (otherTag.status === 'invalid' && otherTag.end !== undefined) {
+    return { forbidden: false, consumeEnd: otherTag.end };
+  }
+  return { forbidden: false, consumeEnd: 0 };
 }
 
 function containsMessageSourceOrInvalidContextTag(
@@ -1331,9 +1361,9 @@ function containsMessageSourceOrInvalidContextTag(
   while (scan < text.length) {
     const lt = text.indexOf('<', scan);
     if (lt < 0) return false;
-    const next = tryScanMarkupAtLt(text, lt, allowEntityDecode, entityAwareRaw);
-    if (next < 0) return true;
-    scan = next > lt ? next : lt + 1;
+    const scanRes = scanMarkupAtLt(text, lt, allowEntityDecode, entityAwareRaw);
+    if (scanRes.forbidden) return true;
+    scan = scanRes.consumeEnd > lt ? scanRes.consumeEnd : lt + 1;
   }
   return false;
 }
@@ -1498,16 +1528,29 @@ function findProtectedSpanContainingIndex(
   targetIdx: number,
   targetQuote: string,
   allowEntityDecode: boolean,
-  entityAwareRaw: boolean
+  entityAwareRaw: boolean,
+  allowTrailingContainerAttrs: boolean
 ): ProtectedSpanScan {
   const otherQuote = targetQuote === '"' ? "'" : '"';
   let p = fromPos;
   while (p < targetIdx) {
     if (segment[p] === '<') {
-      const next = tryScanMarkupAtLt(segment, p, allowEntityDecode, entityAwareRaw, false);
-      if (next < 0) return { forbidden: true };
-      if (next > targetIdx) return { forbidden: false, spanStart: p };
-      p = next > p ? next : p + 1;
+      const scanRes = scanMarkupAtLt(
+        segment,
+        p,
+        allowEntityDecode,
+        entityAwareRaw,
+        allowTrailingContainerAttrs
+      );
+      if (scanRes.forbidden) return { forbidden: true };
+      if (
+        scanRes.protectedStart !== undefined &&
+        scanRes.protectedStart <= targetIdx &&
+        scanRes.consumeEnd > targetIdx
+      ) {
+        return { forbidden: false, spanStart: scanRes.protectedStart };
+      }
+      p = scanRes.consumeEnd > p && scanRes.consumeEnd <= targetIdx ? scanRes.consumeEnd : p + 1;
       continue;
     }
     const op = matchComparisonOpStep(segment, p, entityAwareRaw);
@@ -1542,6 +1585,9 @@ function findProtectedSpanContainingIndex(
     if (attr.matched) {
       const valEnd = attr.nextPos - 1;
       if (segment[valEnd] === otherQuote && valEnd > targetIdx) {
+        if (attr.value !== undefined && inspectAttributeValueForForbiddenTag(attr.value, allowEntityDecode)) {
+          return { forbidden: true };
+        }
         return { forbidden: false, spanStart: p };
       }
       p = attr.nextPos;
@@ -1566,15 +1612,15 @@ function hasForbiddenContentInAttrBearingSegment(
   let pos = 0;
   while (pos < segment.length) {
     if (segment[pos] === '<') {
-      const next = tryScanMarkupAtLt(
+      const scanRes = scanMarkupAtLt(
         segment,
         pos,
         allowEntityDecode,
         entityAwareRaw,
         allowTrailingContainerAttrs
       );
-      if (next < 0) return true;
-      pos = next > pos ? next : pos + 1;
+      if (scanRes.forbidden) return true;
+      pos = scanRes.consumeEnd > pos ? scanRes.consumeEnd : pos + 1;
       continue;
     }
     const op = matchComparisonOpStep(segment, pos, entityAwareRaw);
@@ -1606,7 +1652,8 @@ function hasForbiddenContentInAttrBearingSegment(
                 stolenAttr.nextPos - 1,
                 q,
                 allowEntityDecode,
-                entityAwareRaw
+                entityAwareRaw,
+                allowTrailingContainerAttrs
               );
               if (protectedScan.forbidden) return true;
               if (protectedScan.spanStart !== undefined) {

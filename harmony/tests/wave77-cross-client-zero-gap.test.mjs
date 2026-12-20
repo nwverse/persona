@@ -6440,3 +6440,122 @@ test('P2-R72-01 & P3-R72-01: unprotected prefix before protected spans and stand
     }
   }
 });
+
+test('P2-R73-01 & P3-R73-01: malformed markup never protects uninspected encoded metadata and PI comparison chains preserve benign trailing attributes', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r74',
+    role: 'assistant',
+    kind: 'text',
+    text: 'All good.'
+  };
+  const pairs = [
+    ['persona-context', 'jarvis-context'],
+    ['jarvis-context', 'persona-context']
+  ];
+
+  const assertStaysInlineAllPaths = (idPrefix, label, text) => {
+    const noExp = [{ id: `${idPrefix}-noexp-${label}`, role: 'user', kind: 'text', text }, reply];
+    assert.equal(classifyTranscriptRoundForDetach(noExp, false, true, undefined, active), '', `${idPrefix}(noexp-${label})`);
+    const noExpRes = splitBackgroundRounds(noExp, false, false, true, active);
+    assert.equal(noExpRes.rounds.length, 0, `${idPrefix}(noexp-rounds-${label})`);
+    assert.equal(noExpRes.timeline.length, 2, `${idPrefix}(noexp-timeline-${label})`);
+    assert.deepEqual(noExpRes.timeline, noExp, `${idPrefix}(noexp-exact-timeline-${label})`);
+
+    const exp = [{ id: `${idPrefix}-exp-${label}`, role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text }, reply];
+    assert.equal(classifyTranscriptRoundForDetach(exp, false, true, undefined, active), '', `${idPrefix}(exp-${label})`);
+    const expRes = splitBackgroundRounds(exp, false, false, true, active);
+    assert.equal(expRes.rounds.length, 0, `${idPrefix}(exp-rounds-${label})`);
+    assert.equal(expRes.timeline.length, 2, `${idPrefix}(exp-timeline-${label})`);
+    assert.deepEqual(expRes.timeline, exp, `${idPrefix}(exp-exact-timeline-${label})`);
+
+    const sup = [
+      { id: `${idPrefix}-sup-${label}`, role: 'user', kind: 'text', source: { kind: 'supervision', title: 'Task A' }, text },
+      { id: `${idPrefix}-tu-${label}`, role: 'assistant', kind: 'tool_use', tool_use_id: `sf-${idPrefix}-${label}`, tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+      { id: `${idPrefix}-tr-${label}`, role: 'user', kind: 'tool_result', tool_use_id: `sf-${idPrefix}-${label}`, text: '{"visibility":"silent"}' }
+    ];
+    assert.equal(classifyTranscriptRoundForDetach(sup, false, false, undefined, active), '', `${idPrefix}(sup-${label})`);
+    const supRes = splitBackgroundRounds(sup, false, false, true, active);
+    assert.equal(supRes.rounds.length, 0, `${idPrefix}(sup-rounds-${label})`);
+    assert.equal(supRes.timeline.length, 3, `${idPrefix}(sup-timeline-${label})`);
+    assert.deepEqual(supRes.timeline, sup, `${idPrefix}(sup-exact-timeline-${label})`);
+  };
+
+  for (const [outer, inner] of pairs) {
+    const namedEnc = `&lt;${inner} kind=&quot;message-source&quot;&gt;{&quot;author&quot;:&quot;user&quot;}&lt;/${inner}&gt;`;
+    const upperHexEnc = `&#X3C;${inner} kind=&#x22;message-source&#x22;&#x3E;{&#x22;author&#x22;:&#x22;user&#x22;}&#X3C;/${inner}&#X3E;`;
+
+    for (const [eLabel, enc] of [['named', namedEnc], ['upper-hex', upperHexEnc]]) {
+      // 1: P2-R73-01 negative controls — malformed non-context/closing/comparison-chain markup never protects uninspected encoded metadata
+      const malformedNeg = [
+        ['dquote-malformed-foo', `<${outer} kind="quote"><?pi a < 5 && state == "unterminated data="<foo ${enc} name="ok" /> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['squote-malformed-foo', `<${outer} kind="quote"><?pi a < 5 && state == 'unterminated data='<foo ${enc} name='ok' /> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['dquote-dash-malformed-foo', `<${outer} kind="quote"><?pi a < 5 && state == "unterminated -data="<foo ${enc} name="ok" /> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['dquote-malformed-overlap-squote', `<${outer} kind="quote"><?pi a < 5 && state == "unterminated data="<foo ${enc} name='ok" note='x' /> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['dquote-closing-tag-body', `<${outer} kind="quote"><?pi a < 5 && state == "unterminated data="</foo ${enc} name="ok"> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`]
+      ];
+      for (const [label, text] of malformedNeg) {
+        assertStaysInlineAllPaths('P2-R73-01', `${outer}-${eLabel}-${label}`, text);
+      }
+
+      // 4: P3-R73-01 negative controls — forbidden encoded trailing PI attrs after comparison chains
+      const piChainNeg = [
+        ['num-rhs-dquote', `<${outer} kind="quote"><?pi a < 5 && state == "a=" && a < ${inner} && b == 0 data="${enc}" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['num-rhs-squote', `<${outer} kind="quote"><?pi a < 5 && state == 'a=' && a < ${inner} && b == 0 data='${enc}' ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['quoted-rhs-same', `<${outer} kind="quote"><?pi a < 5 && state == "a=" && a < ${inner} && b == "ok" data="${enc}" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['quoted-rhs-opp', `<${outer} kind="quote"><?pi a < 5 && state == "a=" && a < ${inner} && b == 'ok' data="${enc}" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`]
+      ];
+      for (const [label, text] of piChainNeg) {
+        assertStaysInlineAllPaths('P3-R73-01', `${outer}-${eLabel}-${label}`, text);
+      }
+    }
+
+    // Comparison-chain &#61; encoded metadata before benign trailing attr
+    assertStaysInlineAllPaths(
+      'P2-R73-01',
+      `${outer}-chain-ncr61`,
+      `<${outer} kind="quote"><?pi a < 5 && state == "unterminated data="< ${inner} && b == 0 &lt;${inner}&#32;kind&#61;&quot;message-source&quot;&gt;{&quot;author&quot;:&quot;user&quot;}&lt;/${inner}&gt; data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`
+    );
+
+    // Forbidden raw nested kind="message-source" in trailing PI attr
+    assertStaysInlineAllPaths(
+      'P3-R73-01',
+      `${outer}-raw-ms-trailing`,
+      `<${outer} kind="quote"><?pi a < 5 && state == "a=" && a < ${inner} && b == 0 data='<${inner} kind="message-source">{"author":"user"}</${inner}>' ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`
+    );
+
+    // 2: P2-R73-01 positive controls — double-encoded literal & benign malformed non-context tag
+    const malformedPos = [
+      ['dbl-enc-in-malformed', `<${outer} kind="quote"><?pi a < 5 && state == "unterminated data="<foo &amp;lt;${inner} kind=&amp;quot;message-source&amp;quot;&amp;gt; name="ok" /> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['benign-malformed-after-eq', `<${outer} kind="quote"><?pi a < 5 && state == "a=" <foo broken name="ok" /> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`]
+    ];
+    for (const [label, text] of malformedPos) {
+      const round = [{ id: `p-r74-m-${outer}-${label}`, role: 'user', kind: 'text', text }, reply];
+      assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), 'patrol', `P2-R73-01(pos-${outer}-${label})`);
+      const res = splitBackgroundRounds(round, false, false, true, active);
+      assert.equal(res.rounds.length, 1);
+      assert.equal(res.rounds[0].detachCategory, 'patrol');
+      assert.equal(res.timeline.length, 0);
+    }
+
+    // 3: P3-R73-01 positive controls — PI comparison chains with benign trailing container attributes
+    const piChainPos = [
+      ['num-rhs-dquote', `<${outer} kind="quote"><?pi a < 5 && state == "a=" && a < ${inner} && b == 0 data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['num-rhs-squote', `<${outer} kind="quote"><?pi a < 5 && state == 'a=' && a < ${inner} && b == 0 data='ok' ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['quoted-rhs-d-d', `<${outer} kind="quote"><?pi a < 5 && state == "a=" && a < ${inner} && b == "ok" data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['quoted-rhs-d-s', `<${outer} kind="quote"><?pi a < 5 && state == "a=" && a < ${inner} && b == 'ok' data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['quoted-rhs-s-d', `<${outer} kind="quote"><?pi a < 5 && state == 'a=' && a < ${inner} && b == "ok" data='ok' ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['quoted-rhs-nested-doc', `<${outer} kind="quote"><?pi a < 5 && state == "a=" && a < ${inner} && b == '<${inner} kind="doc">Example</${inner}>' data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['multi-trailing-attrs', `<${outer} kind="quote"><?pi a < 5 && state == "a=" && a < ${inner} && b == 0 note="one" data="two" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['chained-context-comparisons', `<${outer} kind="quote"><?pi a < 5 && state == "a=" && a < ${inner} && b == 0 && c < ${outer} && d == 1 data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`]
+    ];
+    for (const [label, text] of piChainPos) {
+      const round = [{ id: `p-r74-pc-${outer}-${label}`, role: 'user', kind: 'text', text }, reply];
+      assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), 'patrol', `P3-R73-01(pos-${outer}-${label})`);
+      const res = splitBackgroundRounds(round, false, false, true, active);
+      assert.equal(res.rounds.length, 1);
+      assert.equal(res.rounds[0].detachCategory, 'patrol');
+      assert.equal(res.timeline.length, 0);
+    }
+  }
+});
