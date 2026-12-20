@@ -91,7 +91,12 @@ func TestSessionStartFolderOnStandaloneNode(t *testing.T) {
 	if err := peer.Call(ready, "node.info", map[string]any{}, &info); err != nil {
 		t.Fatal(err)
 	}
-	if err := peer.Call(ready, "sessions.list", map[string]any{}, nil); err != nil {
+	// Open the listing gate through the current manager handshake. The
+	// legacy sessions.list fallback also scans unrelated local engines.
+	if err := peer.Call(ready, "node.configure", map[string]any{
+		"machine_id": "box", "persona_started_sessions_only": true,
+		"botmux": false, "herdr_autostart": false,
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	c, err := net.DialTimeout("unix", config.RuntimePath, 2*time.Second)
