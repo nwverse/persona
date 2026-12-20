@@ -1,3 +1,5 @@
+//go:build !node_shard || node_claude
+
 package node
 
 import (
@@ -65,16 +67,6 @@ func wantClaudeStartAsked(t *testing.T, asked func() []claudeStartAuthAsk, launc
 	if got := asked(); len(got) == 0 || got[0] != (claudeStartAuthAsk{launcher: launcher}) {
 		t.Fatalf("the gate asked %+v, want launcher %q with no pinned profile first", got, launcher)
 	}
-}
-
-// useSignedInClaudeProbe isolates restart tests from the developer machine's Claude login and CLI version.
-func useSignedInClaudeProbe(t *testing.T) {
-	t.Helper()
-	fakeClaudeHomeBash(t, `case " $* " in
-  *" auth status "*) echo '{"loggedIn":true,"authMethod":"api_key_helper","apiProvider":"firstParty"}'; exit 0 ;;
-  *" --version"*) echo '2.1.308' ;;
-esac
-`)
 }
 
 // A plain default Claude profile that is signed out must be refused before the start opens a tab, types the launch
