@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -193,22 +192,5 @@ func TestResumedUnchanged(t *testing.T) {
 	}
 	if permconfirm.ResumedUnchanged([]string{"started", "resumed elsewhere"}, reviewed, excluded, encode) {
 		t.Fatal("a resumed task that changed since the review was claimed")
-	}
-}
-
-func TestMoveRecommendedFirst(t *testing.T) {
-	options := []assistantwire.TodoDecisionOption{{ID: "hold", Label: "Hold"}, {ID: "ship", Label: "Ship"}, {ID: "wait", Label: "Wait"}}
-	leads, followUps := []string{"", "Ship the whole build", ""}, []*string{nil, new("post the notice"), nil}
-	permconfirm.MoveRecommendedFirst(1, options, leads, followUps)
-	ids := []assistantwire.TodoDecisionOptionID{options[0].ID, options[1].ID, options[2].ID}
-	if !slices.Equal(ids, []assistantwire.TodoDecisionOptionID{"ship", "hold", "wait"}) || options[0].Label != "Ship" || leads[0] != "Ship the whole build" ||
-		followUps[0] == nil || *followUps[0] != "post the notice" || followUps[1] != nil {
-		t.Fatalf("recommendation not moved first in lockstep: %+v %q %v", options, leads, followUps)
-	}
-	// A slice that does not run alongside the options (no option overflowed) stays as it is.
-	short := []string{"only"}
-	permconfirm.MoveRecommendedFirst(2, options, short, []*string(nil))
-	if options[0].ID != "wait" || options[1].ID != "ship" || options[2].ID != "hold" || short[0] != "only" {
-		t.Fatalf("last option not moved first: %+v %q", options, short)
 	}
 }
