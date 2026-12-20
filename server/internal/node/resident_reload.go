@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -31,12 +32,17 @@ type ResidentReload struct {
 	servingCond           *sync.Cond
 	logger                *log.Logger
 	draining              *proto.NodeUpdateDraining
-	bundleMu              sync.Mutex
-	bundleExit            func()
-	bundleParked          bool
-	bundleParkToken       string
-	bundleParkGen         uint64
-	bundleParkTimer       *time.Timer
+	// preflightFailure is a terminal update failure not yet delivered to a manager peer. The
+	// announcement exchange closes its peer on timeout, so the report can only reach the manager
+	// after it reconnects; the slot lets that first serving peer receive the real reason instead of
+	// the manager waiting out its confirmation window and reporting a misleading version mismatch.
+	preflightFailure *proto.NodeUpdatePreflightFailure
+	bundleMu         sync.Mutex
+	bundleExit       func()
+	bundleParked     bool
+	bundleParkToken  string
+	bundleParkGen    uint64
+	bundleParkTimer  *time.Timer
 }
 
 func (r *ResidentReload) enter() (func(), error) {
@@ -161,7 +167,6 @@ func (r *ResidentReload) peer(p *rpc.Peer, disconnect func(), revokeOutput ...fu
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.peers == nil {
 		r.peers = map[*rpc.Peer]residentReloadPeer{}
 	}
@@ -171,6 +176,13 @@ func (r *ResidentReload) peer(p *rpc.Peer, disconnect func(), revokeOutput ...fu
 			entry.revokeOutput = revokeOutput[0]
 		}
 		r.peers[p] = entry
+		// The announcement that failed closed the previous peer; a terminal preflight failure
+		// waiting for delivery goes to this freshly connected manager.
+		failure := r.preflightFailure
+		r.mu.Unlock()
+		if failure != nil {
+			go r.sendPreflightFailure(context.Background(), p, failure)
+		}
 		return
 	}
 	delete(r.peers, p)
@@ -180,6 +192,7 @@ func (r *ResidentReload) peer(p *rpc.Peer, disconnect func(), revokeOutput ...fu
 			r.servingCond.Broadcast()
 		}
 	}
+	r.mu.Unlock()
 }
 
 func (r *ResidentReload) servingCondLocked() *sync.Cond {
@@ -397,6 +410,7 @@ func (r *ResidentReload) ReportUpdateDraining(ctx context.Context, id, target st
 	draining := proto.NodeUpdateDraining{ID: proto.NodeUpdateID(id), Target: target}
 	r.mu.Lock()
 	r.draining = &draining
+	r.preflightFailure = nil // a new drain supersedes any undelivered terminal failure
 	peers := make([]*rpc.Peer, 0, len(r.peers))
 	for peer := range r.peers {
 		peers = append(peers, peer)
@@ -435,31 +449,58 @@ func (r *ResidentReload) Announce(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("send %s: %w", nodeproto.EventRestarting, err)
 		}
 		// The ordered request fences the announcement and drains manager calls before the old node closes.
 		if err := r.exchange(ctx, peer, func() error {
 			return peer.Call(ctx, "state.load", map[string]bool{"restart_barrier": true}, nil)
 		}); err != nil && !errors.Is(err, rpc.ErrClosed) {
-			return err
+			return fmt.Errorf("restart barrier state.load: %w", err)
 		}
 	}
 	return nil
 }
 
+// preflightFailureSendWait bounds one failure-event write so a stalled peer never holds the reload worker.
+const preflightFailureSendWait = 2 * time.Second
+
 // ReportUpdatePreflightFailure lets the manager stop waiting for a replacement while the current node keeps serving.
+// The failure is retained and also sent to any peer that registers later: the announce exchange closes its peer on
+// timeout, so the first report often has no live connection left and the manager would otherwise wait out its
+// confirmation window and report a misleading version mismatch.
 func (r *ResidentReload) ReportUpdatePreflightFailure(ctx context.Context, id string, err error) {
+	if r == nil || id == "" {
+		return
+	}
 	failure := proto.NodeUpdatePreflightFailure{ID: id, Error: err.Error()}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.preflightFailure = &failure
+	peers := make([]*rpc.Peer, 0, len(r.peers))
 	for peer := range r.peers {
-		// The notification must never stall the reload worker or interrupt the surviving connection.
-		go func() {
-			send, cancel := context.WithTimeout(ctx, time.Second)
-			defer cancel()
-			_ = peer.NotifyContext(send, nodeproto.EventUpdatePreflightFailed, failure)
-		}()
+		peers = append(peers, peer)
 	}
+	r.mu.Unlock()
+	for _, peer := range peers {
+		go r.sendPreflightFailure(ctx, peer, &failure)
+	}
+}
+
+// sendPreflightFailure writes one retained failure to peer and clears the slot once accepted. A failed write keeps the
+// slot for a peer that reconnects. It never returns an error to its caller: delivery is best-effort with a bounded wait.
+func (r *ResidentReload) sendPreflightFailure(ctx context.Context, peer *rpc.Peer, failure *proto.NodeUpdatePreflightFailure) {
+	if peer == nil || failure == nil {
+		return
+	}
+	send, cancel := context.WithTimeout(ctx, preflightFailureSendWait)
+	defer cancel()
+	if err := peer.NotifyContext(send, nodeproto.EventUpdatePreflightFailed, *failure); err != nil {
+		return
+	}
+	r.mu.Lock()
+	if r.preflightFailure == failure {
+		r.preflightFailure = nil
+	}
+	r.mu.Unlock()
 }
 
 // exchange also bounds an already-started write. Aborting an unconfirmed announcement must close the physical
