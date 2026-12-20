@@ -192,12 +192,17 @@ func currentHelperFile() update.File {
 
 func waitHelperState(t *testing.T, m *Machine, want string) screenHelperView {
 	t.Helper()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	for {
 		if v := m.screenHelperView(); v.State == want {
 			return v
 		}
-		time.Sleep(10 * time.Millisecond)
+		if !time.Now().Before(deadline) {
+			break
+		}
+		<-tick.C
 	}
 	t.Fatalf("state = %+v, want %s", m.screenHelperView(), want)
 	return screenHelperView{}
@@ -623,12 +628,17 @@ func helperCheckWindow(m *Machine) (running bool, key string) {
 
 func waitHelperVersion(t *testing.T, m *Machine, want string) screenHelperView {
 	t.Helper()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	for {
 		if v := m.screenHelperView(); v.Version == want {
 			return v
 		}
-		time.Sleep(10 * time.Millisecond)
+		if !time.Now().Before(deadline) {
+			break
+		}
+		<-tick.C
 	}
 	t.Fatalf("view = %+v, want version %s", m.screenHelperView(), want)
 	return screenHelperView{}
