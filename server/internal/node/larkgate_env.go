@@ -231,11 +231,8 @@ func removeLarkCLIWrapper(path string) {
 	}
 }
 
-const gateWrapperMark = "# a skill's gated command"
-
-// legacyWrapperMark is in the wrapper an older node wrote for the one gated command it had, before gates were the
-// extensions' ("# <helper> (<skill>), on the assistant's PATH (node/larkgate.go)."): it goes like any gone gate's.
-const legacyWrapperMark = ", on the assistant's PATH (node/larkgate.go)."
+// gateWrapperMark / legacyWrapperMark are defined with the shared wrapper rules
+// in larkgate_usage.go (W10-1d2) and re-exported from internal/larkgate.
 
 var envName = lazyre.New(`^[A-Z_][A-Z0-9_]*$`)
 
