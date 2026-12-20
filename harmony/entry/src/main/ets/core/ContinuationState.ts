@@ -77,11 +77,11 @@ const CONTINUATION_SENSITIVE_PATTERNS: readonly RegExp[] = [
 ];
 
 const CONTROL_AND_INVISIBLE_RE: RegExp = /[\u0000-\u001f\u007f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
-const NON_WS_CONTROL_AND_INVISIBLE_RE: RegExp = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+const NON_WS_CONTROL_AND_INVISIBLE_RE: RegExp = /[\u0000-\u0008\u000e-\u001f\u007f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const EMBEDDED_WS_SENSITIVE_PATTERNS: readonly RegExp[] = [
-  /\bB[\t\r\n]*e[\t\r\n]*a[\t\r\n]*r[\t\r\n]*e[\t\r\n]*r\s+\S{8,}/i,
-  /\bA[\t\r\n]*u[\t\r\n]*t[\t\r\n]*h[\t\r\n]*o[\t\r\n]*r[\t\r\n]*i[\t\r\n]*z[\t\r\n]*a[\t\r\n]*t[\t\r\n]*i[\t\r\n]*o[\t\r\n]*n[\t\r\n ]*[:=][\t\r\n ]*(?:B[\t\r\n]*e[\t\r\n]*a[\t\r\n]*r[\t\r\n]*e[\t\r\n]*r|B[\t\r\n]*a[\t\r\n]*s[\t\r\n]*i[\t\r\n]*c|D[\t\r\n]*i[\t\r\n]*g[\t\r\n]*e[\t\r\n]*s[\t\r\n]*t|T[\t\r\n]*o[\t\r\n]*k[\t\r\n]*e[\t\r\n]*n)\s+\S+/i,
-  /-----B[\t\r\n]*E[\t\r\n]*G[\t\r\n]*I[\t\r\n]*N[A-Z0-9 \t\r\n]*P[\t\r\n]*R[\t\r\n]*I[\t\r\n]*V[\t\r\n]*A[\t\r\n]*T[\t\r\n]*E[\s]+K[\t\r\n]*E[\t\r\n]*Y-----/i
+  /\bB[\t\r\n\v\f]*e[\t\r\n\v\f]*a[\t\r\n\v\f]*r[\t\r\n\v\f]*e[\t\r\n\v\f]*r\s+\S{8,}/i,
+  /\bA[\t\r\n\v\f]*u[\t\r\n\v\f]*t[\t\r\n\v\f]*h[\t\r\n\v\f]*o[\t\r\n\v\f]*r[\t\r\n\v\f]*i[\t\r\n\v\f]*z[\t\r\n\v\f]*a[\t\r\n\v\f]*t[\t\r\n\v\f]*i[\t\r\n\v\f]*o[\t\r\n\v\f]*n[\t\r\n\v\f ]*[:=][\t\r\n\v\f ]*(?:B[\t\r\n\v\f]*e[\t\r\n\v\f]*a[\t\r\n\v\f]*r[\t\r\n\v\f]*e[\t\r\n\v\f]*r|B[\t\r\n\v\f]*a[\t\r\n\v\f]*s[\t\r\n\v\f]*i[\t\r\n\v\f]*c|D[\t\r\n\v\f]*i[\t\r\n\v\f]*g[\t\r\n\v\f]*e[\t\r\n\v\f]*s[\t\r\n\v\f]*t|T[\t\r\n\v\f]*o[\t\r\n\v\f]*k[\t\r\n\v\f]*e[\t\r\n\v\f]*n)\s+\S+/i,
+  /-----B[\t\r\n\v\f]*E[\t\r\n\v\f]*G[\t\r\n\v\f]*I[\t\r\n\v\f]*N[\s]+(?:[A-Z0-9]+[\s]+)*P[\t\r\n\v\f]*R[\t\r\n\v\f]*I[\t\r\n\v\f]*V[\t\r\n\v\f]*A[\t\r\n\v\f]*T[\t\r\n\v\f]*E[\s]+K[\t\r\n\v\f]*E[\t\r\n\v\f]*Y-----/i
 ];
 const PERCENT_BYTES_RE: RegExp = /(?:%[0-9A-Fa-f]{2})+/g;
 const STRICT_SCOPE_FORBIDDEN_RE: RegExp = /[\u0000-\u0020\u007f]|:\/\/|[@?=#\s]/;
@@ -134,7 +134,7 @@ export function containsSensitiveContinuationText(raw: string): boolean {
   const strippedDecoded = stripNonWhitespaceControlAndInvisible(decoded);
   for (let i = 0; i < EMBEDDED_WS_SENSITIVE_PATTERNS.length; i++) {
     const re = EMBEDDED_WS_SENSITIVE_PATTERNS[i];
-    if (re.test(strippedRaw) || re.test(strippedDecoded)) return true;
+    if (re.test(raw) || re.test(decoded) || re.test(strippedRaw) || re.test(strippedDecoded)) return true;
   }
   const forms: readonly string[] = [
     raw,

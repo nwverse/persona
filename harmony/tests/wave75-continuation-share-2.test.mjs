@@ -132,6 +132,11 @@ test('1. ContinuationState v2 enforces strict identities, integer versions, v1 c
     'Bea%09rer%20secret_token_12345',
     'Auth\torization: Ba\tsic dXNlcjpwYXNz',
     '-----BE\tGIN RSA PRI\nVATE KEY-----',
+    'B\u0000earer\vabcdefgh12345678',
+    'Bea\frer\fabcdefgh12345678',
+    'Bearer\ufeffabcdefgh12345678',
+    'Be\ufeffarer\tabcdefgh12345678',
+    '-----BE\vGIN RSA\fPRI\nVATE\tKEY-----',
     'Bea\r\nrer super_secret_token_999',
     'Bea\trer super_secret_token_999',
     'Be\u200barer super_secret_token_999',
@@ -493,7 +498,12 @@ test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycl
     'B\u0000ea\trer\nsecret_token_12345',
     'Bea%09rer%20secret_token_12345',
     'Auth\torization: Ba\tsic dXNlcjpwYXNz',
-    '-----BE\tGIN RSA PRI\nVATE KEY-----'
+    '-----BE\tGIN RSA PRI\nVATE KEY-----',
+    'B\u0000earer\vabcdefgh12345678',
+    'Bea\frer\fabcdefgh12345678',
+    'Bearer\ufeffabcdefgh12345678',
+    'Be\ufeffarer\tabcdefgh12345678',
+    '-----BE\vGIN RSA\fPRI\nVATE\tKEY-----'
   ]) {
     assert.equal(sharePayload.containsSensitiveShareData(mixed), true, `should detect mixed ws: ${mixed}`);
     assert.equal(sharePayload.sanitizeShareText(mixed), '');
@@ -501,8 +511,10 @@ test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycl
   }
   assert.equal(sharePayload.containsSensitiveShareData('Be a reroute helper\tfor\nlong text 85% complete'), false);
   assert.equal(sharePayload.containsSensitiveShareData('Bearer of good news today'), false);
+  assert.equal(sharePayload.containsSensitiveShareData('-----BEGINPRIVATE KEY-----'), false);
   assert.equal(continuation.containsSensitiveContinuationText('Be a reroute helper\tfor\nlong text 85% complete'), false);
   assert.equal(continuation.containsSensitiveContinuationText('Bearer of good news today'), false);
+  assert.equal(continuation.containsSensitiveContinuationText('-----BEGINPRIVATE KEY-----'), false);
   assert.equal(sharePayload.containsSensitiveShareData('password%3Dsecret123'), true);
   assert.equal(sharePayload.containsSensitiveShareData('a'.repeat(4200) + ' password=hunter2'), true);
   assert.equal(sharePayload.sanitizeShareText('Progress 85% complete'), 'Progress 85% complete');
