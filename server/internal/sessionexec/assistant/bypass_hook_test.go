@@ -2,7 +2,7 @@ package assistant
 
 import "testing"
 
-func TestBypassHookTagMatching(t *testing.T) {
+func TestAssistantBypassHookTagMatching(t *testing.T) {
 	for _, tag := range BypassHookTags {
 		if !IsBypassHookCommand("extension hook --config-dir '/tmp/a b' " + tag) {
 			t.Errorf("existing tag not recognized: %s", tag)

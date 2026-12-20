@@ -35,7 +35,7 @@ func mcpFlag(t *testing.T, flags []string, key string) string {
 	return flags[i+1]
 }
 
-func TestCLIMCPFlagsForOS(t *testing.T) {
+func TestAssistantCLIMCPFlagsForOS(t *testing.T) {
 	for _, goos := range []string{"darwin", "linux", "windows"} {
 		t.Run(goos, func(t *testing.T) {
 			t.Setenv("HOME", filepath.Join(t.TempDir(), "home space café"))
@@ -96,7 +96,7 @@ func TestCLIMCPFlagsForOS(t *testing.T) {
 	}
 }
 
-func TestCLIMCPFlagsConcurrent(t *testing.T) {
+func TestAssistantCLIMCPFlagsConcurrent(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	dir := assistantMCPTestCache(t)
 	type result struct {
@@ -142,7 +142,7 @@ func TestCLIMCPFlagsConcurrent(t *testing.T) {
 	}
 }
 
-func TestCLIMCPFlagsRefusesUnavailableCache(t *testing.T) {
+func TestAssistantCLIMCPFlagsRefusesUnavailableCache(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	dir := assistantMCPTestCache(t)
 	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
