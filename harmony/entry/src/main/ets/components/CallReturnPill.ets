@@ -10,6 +10,7 @@ import { DeviceFeatures, deviceFeatures } from '../models/DeviceFeatures';
 import { UrgentCallCenter, urgentCallCenter } from '../models/UrgentCallCenter';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { shellBannerMetrics } from '../models/ShellBannerMetrics';
 
 @ComponentV2
 export struct CallReturnPill {
@@ -31,6 +32,7 @@ export struct CallReturnPill {
   }
 
   aboutToDisappear(): void {
+    shellBannerMetrics.setCallPillHeight(0);
     if (this.ticker !== -1) {
       clearInterval(this.ticker);
       this.ticker = -1;
@@ -301,6 +303,9 @@ export struct CallReturnPill {
     }
     .width('100%')
     .constraintSize({ maxWidth: Tokens.readingMax })
+    .onAreaChange((_old: Area, area: Area) => {
+      shellBannerMetrics.setCallPillHeight(Number(area.height));
+    })
     .id('call.return.container')
   }
 }

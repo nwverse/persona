@@ -1,4 +1,5 @@
 import { abilityDelegatorRegistry, Component, Driver, ON, On } from '@kit.TestKit';
+import { fileIo } from '@kit.CoreFileKit';
 import { describe, expect, it } from '@ohos/hypium';
 import { nativeTestContext } from './NativeContext';
 import { fixtureArgument } from './NativeTransport.test';
@@ -34,9 +35,12 @@ async function captureW79Shot(driver: Driver, tag: string): Promise<void> {
   try {
     await driver.delayMs(400);
     const ok = await driver.screenCap(path);
-    logW79('SHOT:' + path + ' ok=' + String(ok));
+    expect(ok).assertTrue();
+    const stat = fileIo.statSync(path);
+    expect(stat.size > 0).assertTrue();
+    logW79('SHOT:' + path + ' ok=true bytes=' + String(stat.size));
   } catch (err) {
-    logW79('SHOT:' + path + ' err=' + String(err));
+    throw new Error('Screenshot capture failed for ' + tag + ': ' + String(err));
   }
 }
 
@@ -49,12 +53,20 @@ async function tryFindId(driver: Driver, id: string, timeoutMs: number): Promise
   }
 }
 
-async function waitForGone(driver: Driver, id: string, timeoutMs: number): Promise<void> {
+async function tryWaitForGone(driver: Driver, id: string, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const found = await driver.findComponent(ON.id(id));
-    if (!found) return;
+    if (!found) return true;
     await driver.delayMs(150);
+  }
+  return false;
+}
+
+async function waitForGone(driver: Driver, id: string, timeoutMs: number): Promise<void> {
+  const gone = await tryWaitForGone(driver, id, timeoutMs);
+  if (!gone) {
+    throw new Error('Timed out waiting for component to disappear: ' + id);
   }
 }
 
@@ -109,7 +121,11 @@ async function waitOrScrollForId(
     const yLow = Math.floor(displaySize.y * 0.72);
     for (let swipeIdx = 0; swipeIdx < 3; swipeIdx++) {
       await driver.swipe(x, yLow, x, yHigh, 1400);
+      try {
       await driver.delayMs(250);
+    } catch (err) {
+      throw new Error('Launch poll delay failed: ' + String(err));
+    }
       const hit = await driver.findComponent(matcher);
       if (hit) return hit;
     }
@@ -143,9 +159,25 @@ async function launchDemo(driver: Driver, bundleName: string): Promise<void> {
     abilityName: 'EntryAbility'
   });
   await driver.delayMs(1200);
-  await dismissPermissionDialogs(driver);
-  const demoBtn = await tryFindId(driver, 'welcome.demo', 5000);
-  if (demoBtn) {
+  let demoBtn: Component | undefined = undefined;
+  let alreadyDemo = false;
+  const startDeadline = Date.now() + 30000;
+  while (Date.now() < startDeadline) {
+    demoBtn = await tryFindId(driver, 'welcome.demo', 400);
+    if (demoBtn) break;
+    const strip = await tryFindId(driver, 'demo.banner.strip', 400);
+    if (strip) {
+      alreadyDemo = true;
+      break;
+    }
+    try {
+      await driver.delayMs(250);
+    } catch (err) {
+      throw new Error('Launch poll delay failed: ' + String(err));
+    }
+  }
+  if (!alreadyDemo && demoBtn) {
+    await dismissPermissionDialogs(driver);
     await demoBtn.click();
     await driver.delayMs(900);
     await dismissPermissionDialogs(driver);
@@ -165,12 +197,40 @@ async function launchDemo(driver: Driver, bundleName: string): Promise<void> {
       await dismissPermissionDialogs(driver);
     }
   }
+  // Fail closed if the active profile is not Demo mode BEFORE any navigation, theme switch, or screenshot.
+  logW79('launchDemo state alreadyDemo=' + String(alreadyDemo) + ' demoBtn=' + String(demoBtn !== undefined));
+  const demoStrip = await tryFindId(driver, 'demo.banner.strip', 15000);
+  expect(demoStrip !== undefined).assertTrue();
   const paletteTrigger = await tryFindId(driver, 'shell.quick.palette', 10000);
   expect(paletteTrigger !== undefined).assertTrue();
 }
 
+async function ensureThemeMode(driver: Driver, wantDark: boolean): Promise<void> {
+  const targetId = wantDark ? 'demo.theme.dark' : 'demo.theme.light';
+  const currentDark = await tryFindId(driver, 'demo.theme.dark', 1500);
+  const currentLight = await tryFindId(driver, 'demo.theme.light', 1500);
+  expect(currentDark !== undefined || currentLight !== undefined).assertTrue();
+  const isCurrentlyDark = currentDark !== undefined;
+  if (isCurrentlyDark !== wantDark) {
+    const opened = await openPalette(driver, 'Dark');
+    expect(opened).assertTrue();
+    const themeItem = await tryFindId(driver, 'quick.palette.item.action:toggle_theme', 5000);
+    expect(themeItem !== undefined).assertTrue();
+    try {
+      await themeItem!.click();
+      await waitForGone(driver, 'quick.palette.sheet', 4000);
+      await driver.delayMs(600);
+    } catch (err) {
+      throw new Error('Theme toggle failed: ' + String(err));
+    }
+  }
+  const verified = await tryFindId(driver, targetId, 4000);
+  expect(verified !== undefined).assertTrue();
+  logW79('theme verified target=' + (wantDark ? 'dark' : 'light') + ' toggled=' + String(isCurrentlyDark !== wantDark));
+}
+
 async function openPalette(driver: Driver, query: string): Promise<boolean> {
-  await waitForGone(driver, 'quick.palette.sheet', 3000);
+  await tryWaitForGone(driver, 'quick.palette.sheet', 3000);
   for (let i = 0; i < 4; i++) {
     const closeTask = await tryFindId(driver, 'core_tasks.detail.close', 300);
     if (closeTask) {
@@ -312,8 +372,7 @@ export default function wave79AcceptanceTests(): void {
   describe('Wave79VisualAcceptance', (): void => {
     it('verifies_live_ui_surfaces_repeat_rebinding_and_captures_screenshots', 0, async (): Promise<void> => {
       if (fixtureArgument('wave79Visual') !== '1') {
-        logW79('skipped: pass -s wave79Visual 1');
-        return;
+        throw new Error('Wave79VisualAcceptance requires -s wave79Visual 1');
       }
       const driver = Driver.create();
       const args = abilityDelegatorRegistry.getArguments();
@@ -321,38 +380,33 @@ export default function wave79AcceptanceTests(): void {
       await launchDemo(driver, bundleName);
       logW79('launchDemo done mode=' + colorModeLabel());
 
-      if (fixtureArgument('cardDark') === '1') {
-        if (await openPalette(driver, 'Dark')) {
-          const themeItem = await tryFindId(driver, 'quick.palette.item.action:toggle_theme', 5000);
-          if (themeItem) {
-            await themeItem.click();
-            await waitForGone(driver, 'quick.palette.sheet', 4000);
-            await driver.delayMs(550);
-          }
-        }
-      }
+      await ensureThemeMode(driver, fixtureArgument('cardDark') === '1');
 
       // Ensure Main Chat / Assistant is shown before 01_main_chat
-      if (await openPalette(driver, 'Assistant')) {
-        const personaItem = await tryFindId(driver, 'quick.palette.item.workspace:persona', 4000);
-        if (personaItem) {
-          await personaItem.click();
-          await waitForGone(driver, 'quick.palette.sheet', 4000);
-          await driver.delayMs(600);
-        }
-      }
+      const openedAssistant = await openPalette(driver, 'Assistant');
+      expect(openedAssistant).assertTrue();
+      const personaItem = await tryFindId(driver, 'quick.palette.item.workspace:persona', 4000);
+      expect(personaItem !== undefined).assertTrue();
+      await personaItem!.click();
+      await waitForGone(driver, 'quick.palette.sheet', 4000);
+      await driver.delayMs(600);
 
-      // Verify zero vertical overlap between CallReturnPill and IndexActiveRecordingBanner
+      // Verify full 3-banner surface stack has zero vertical overlap (zero negative tolerance)
+      const demoStrip = await tryFindId(driver, 'demo.banner.strip', 4000);
+      const callContainer = await tryFindId(driver, 'call.return.container', 4000);
       const recBanner = await tryFindId(driver, 'shell.active_recording.banner', 4000);
-      const callEndBtn = await tryFindId(driver, 'call.live.remote.end', 4000);
+      expect(demoStrip !== undefined).assertTrue();
+      expect(callContainer !== undefined).assertTrue();
       expect(recBanner !== undefined).assertTrue();
-      expect(callEndBtn !== undefined).assertTrue();
-      if (recBanner && callEndBtn) {
-        const recBounds = await recBanner.getBounds();
-        const callBounds = await callEndBtn.getBounds();
-        logW79('banner bounds rec.top=' + String(recBounds.top) + ' call.bottom=' + String(callBounds.bottom));
-        expect(recBounds.top >= callBounds.bottom - 2).assertTrue();
-      }
+      const demoBounds = await demoStrip!.getBounds();
+      const callBounds = await callContainer!.getBounds();
+      const recBounds = await recBanner!.getBounds();
+      logW79('banner bounds demo.bottom=' + String(demoBounds.bottom) +
+        ' call.top=' + String(callBounds.top) +
+        ' call.bottom=' + String(callBounds.bottom) +
+        ' rec.top=' + String(recBounds.top));
+      expect(callBounds.top >= demoBounds.bottom).assertTrue();
+      expect(recBounds.top >= callBounds.bottom).assertTrue();
 
       // 01: Main chat
       await captureW79Shot(driver, '01_main_chat');
@@ -414,59 +468,55 @@ export default function wave79AcceptanceTests(): void {
 
       // Live search invalidation check ('notes' matches demo-todo-docs only)
       const searchBox = await tryFindId(driver, 'core_tasks.search', 3000);
-      if (searchBox) {
-        try {
-          await searchBox.inputText('notes', { paste: true, addition: false });
-        } catch (_) {
-          await searchBox.inputText('notes');
-        }
+      expect(searchBox !== undefined).assertTrue();
+      try {
+        await searchBox!.inputText('notes', { paste: true, addition: false });
+      } catch (_) {
+        await searchBox!.inputText('notes');
+      }
+      await driver.delayMs(500);
+      // Dismiss soft keyboard so filtered task cards are clearly visible in the screenshot.
+      try {
+        await driver.pressBack();
         await driver.delayMs(500);
-        // Dismiss soft keyboard so filtered task cards are clearly visible in the screenshot.
-        try {
-          await driver.pressBack();
-          await driver.delayMs(500);
-        } catch (_) {}
-        const stillInTasks = await tryFindId(driver, 'core_tasks.search', 2000);
-        expect(stillInTasks !== undefined).assertTrue();
-        const filteredDocs = await tryFindId(driver, 'core_tasks.row.demo-todo-docs', 4000);
-        const filteredRelease = await driver.findComponent(ON.id('core_tasks.row.demo-todo-release'));
-        expect(filteredDocs !== undefined).assertTrue();
-        expect(!filteredRelease).assertTrue();
-        logW79('search notes ok docs=' + String(filteredDocs !== undefined) + ' releaseGone=' + String(!filteredRelease));
-        await captureW79Shot(driver, '03_core_tasks_search');
-        try {
-          const box = await tryFindId(driver, 'core_tasks.search', 2000);
-          if (box) {
-            await box.clearText();
-            await driver.delayMs(400);
-          }
-        } catch (_) {}
-      }
+      } catch (_) {}
+      const stillInTasks = await tryFindId(driver, 'core_tasks.search', 2000);
+      expect(stillInTasks !== undefined).assertTrue();
+      const filteredDocs = await tryFindId(driver, 'core_tasks.row.demo-todo-docs', 4000);
+      const filteredRelease = await driver.findComponent(ON.id('core_tasks.row.demo-todo-release'));
+      expect(filteredDocs !== undefined).assertTrue();
+      expect(!filteredRelease).assertTrue();
+      logW79('search notes ok docs=' + String(filteredDocs !== undefined) + ' releaseGone=' + String(!filteredRelease));
+      await captureW79Shot(driver, '03_core_tasks_search');
+      const clearBox = await tryFindId(driver, 'core_tasks.search', 2000);
+      expect(clearBox !== undefined).assertTrue();
+      await clearBox!.clearText();
+      await driver.delayMs(400);
 
-      // 04: Agents list — assert zero errors/empty states and populated repos + agent rows
-      if (await openPalette(driver, 'Agents')) {
-        const agentsItem = await tryFindId(driver, 'quick.palette.item.workspace:agents', 4000);
-        expect(agentsItem !== undefined).assertTrue();
-        await agentsItem!.click();
-        await waitForGone(driver, 'quick.palette.sheet', 4000);
-        await driver.delayMs(900);
-        const projectErr = await driver.findComponent(ON.text('The project list could not be loaded.'));
-        const opErr = await driver.findComponent(ON.text('Could not complete the operation'));
-        const emptyProjects = await driver.findComponent(ON.text('No projects on the connected computers yet.'));
-        expect(!projectErr).assertTrue();
-        expect(!opErr).assertTrue();
-        expect(!emptyProjects).assertTrue();
-        const releaseRepo = await driver.waitForComponent(ON.text('ReleaseDesk'), 6000);
-        const reviewAgent = (await tryFindId(driver, 'agents.repo.session', 2500)) ??
-          (await driver.findComponent(ON.text('Review release checks'))) ??
-          (await driver.findComponent(ON.text('Prepare the changelog')));
-        logW79('agents ok errGone=' + String(!projectErr && !opErr && !emptyProjects) +
-          ' releaseRepo=' + String(releaseRepo !== undefined) +
-          ' reviewAgent=' + String(reviewAgent !== undefined && reviewAgent !== null));
-        expect(releaseRepo !== undefined).assertTrue();
-        expect(reviewAgent !== undefined && reviewAgent !== null).assertTrue();
-        await captureW79Shot(driver, '04_agents_list');
-      }
+      // 04: Agents list — mandatory; wait for positive content first, then assert zero late error/empty states
+      const openedAgents = await openPalette(driver, 'Agents');
+      expect(openedAgents).assertTrue();
+      const agentsItem = await tryFindId(driver, 'quick.palette.item.workspace:agents', 4000);
+      expect(agentsItem !== undefined).assertTrue();
+      await agentsItem!.click();
+      await waitForGone(driver, 'quick.palette.sheet', 4000);
+      const releaseRepo = await driver.waitForComponent(ON.text('ReleaseDesk'), 6000);
+      const reviewAgent = (await tryFindId(driver, 'agents.repo.session', 2500)) ??
+        (await driver.findComponent(ON.text('Review release checks'))) ??
+        (await driver.findComponent(ON.text('Prepare the changelog')));
+      expect(releaseRepo !== undefined).assertTrue();
+      expect(reviewAgent !== undefined && reviewAgent !== null).assertTrue();
+      await driver.delayMs(400);
+      const projectErr = await driver.findComponent(ON.text('The project list could not be loaded.'));
+      const opErr = await driver.findComponent(ON.text('Could not complete the operation'));
+      const emptyProjects = await driver.findComponent(ON.text('No projects on the connected computers yet.'));
+      expect(!projectErr).assertTrue();
+      expect(!opErr).assertTrue();
+      expect(!emptyProjects).assertTrue();
+      logW79('agents ok errGone=' + String(!projectErr && !opErr && !emptyProjects) +
+        ' releaseRepo=' + String(releaseRepo !== undefined) +
+        ' reviewAgent=' + String(reviewAgent !== undefined && reviewAgent !== null));
+      await captureW79Shot(driver, '04_agents_list');
 
       // 05: Background Activity sheet (if reachable in demo)
       const bgTrigger = (await tryFindId(driver, 'inbox-background-activity', 1000)) ??

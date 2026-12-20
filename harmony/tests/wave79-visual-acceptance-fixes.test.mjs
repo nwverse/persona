@@ -11,10 +11,18 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const harmonyRoot = path.resolve(__dirname, '..');
 const etsRoot = path.join(harmonyRoot, 'entry', 'src', 'main', 'ets');
+const resourcesRoot = path.join(harmonyRoot, 'entry', 'src', 'main', 'resources');
 const ohosTestRoot = path.join(harmonyRoot, 'entry', 'src', 'ohosTest', 'ets');
 
 function readText(absPath) {
   return fs.readFileSync(absPath, 'utf8');
+}
+
+function readColorValue(themeDir, name) {
+  const doc = JSON.parse(readText(path.join(resourcesRoot, themeDir, 'element', 'color.json')));
+  const entry = doc.color.find((item) => item.name === name);
+  assert.ok(entry, `missing color ${name} in ${themeDir}`);
+  return entry.value;
 }
 
 globalThis.__w79CoreSort = (input) => {
@@ -97,10 +105,13 @@ const { hostAgentViews } = await import('./agent-view-core.mjs');
 AgentViewCore.fallback = hostAgentViews;
 const { AgentWorkspace } = await import('../entry/src/main/ets/models/AgentWorkspace.ets');
 const {
+  BANNER_STACK_GAP_VP,
   isCallReturnPillVisible,
   computeCallReturnPillTopPadding,
   computeActiveRecordingBannerTopPadding
 } = await import('../entry/src/main/ets/core/ShellBannerLayout.ts');
+const { ShellBannerMetrics } = await import('../entry/src/main/ets/models/ShellBannerMetrics.ets');
+const { meetsWcagAA } = await import('../entry/src/main/ets/core/VisualMorphMatrix.ts');
 
 test('Wave 79: DemoRepository /api/v1/workspaces satisfies ProjectCatalog contract and notes work/repo_root', async () => {
   const repo = new DemoRepository();
@@ -133,7 +144,7 @@ test('Wave 79: DemoRepository /api/v1/workspaces satisfies ProjectCatalog contra
   assert.equal(releaseAgent.data().repo_root, '/demo/ReleaseDesk');
 });
 
-test('Wave 79: AgentWorkspace.open on DemoRepository decodes cleanly in Rust core', async () => {
+test('Wave 79: AgentWorkspace.open on DemoRepository decodes cleanly in Rust core and includes demo-agent-notes', async () => {
   const repo = new DemoRepository();
   const sessions = await repo.sessions();
   const machines = await repo.machines();
@@ -154,12 +165,17 @@ test('Wave 79: AgentWorkspace.open on DemoRepository decodes cleanly in Rust cor
     assert.equal(ws.error, '');
     assert.ok(ws.sourceRows.length >= 3, `expected >= 3 sourceRows, got ${ws.sourceRows.length}`);
     assert.ok(ws.groups.length > 0, `expected > 0 groups, got ${ws.groups.length}`);
+    const notesRow = ws.sourceRows.find((r) => r.id === 'demo-agent-notes');
+    assert.ok(notesRow, 'demo-agent-notes must be in sourceRows');
+    assert.equal(notesRow.data().repo_root, '/demo/Notes');
+    const inGroups = ws.groups.some((g) => g.rows.some((m) => m.id === 'demo-agent-notes'));
+    assert.ok(inGroups, 'demo-agent-notes must appear in projected groups');
   } finally {
     ws.hide();
   }
 });
 
-test('Wave 79: ShellBannerLayout computes CallReturnPill visibility and banner offsets', () => {
+test('Wave 79: ShellBannerLayout & ShellBannerMetrics enforce dynamic height invariants across all combinations', () => {
   const base = {
     hasProfile: true,
     overlayVisible: false,
@@ -182,42 +198,113 @@ test('Wave 79: ShellBannerLayout computes CallReturnPill visibility and banner o
   assert.equal(isCallReturnPillVisible({ ...base, starterCallPhase: 'binding' }), true);
   assert.equal(isCallReturnPillVisible({ ...base, starterCallPhase: 'opening', voiceActive: true, viewingActiveVoiceChat: true }), false);
 
-  assert.equal(computeCallReturnPillTopPadding(true, true, 0), 54);
-  assert.equal(computeCallReturnPillTopPadding(true, false, 0), 12);
-  assert.equal(computeCallReturnPillTopPadding(false, true, 0), 58);
-  assert.equal(computeCallReturnPillTopPadding(false, true, 10), 66);
-  assert.equal(computeCallReturnPillTopPadding(false, false, 0), 52);
-  assert.equal(computeCallReturnPillTopPadding(false, false, 10), 60);
+  // Verify dynamic height reservation across 1, 2, 3 remote rows and combined stacks in compact & wide, demo & live
+  for (const isWide of [false, true]) {
+    for (const isDemo of [false, true]) {
+      for (const demoHeight of [0, 44, 76]) {
+        for (const callHeight of [40, 88, 136, 148]) {
+          const callTop = computeCallReturnPillTopPadding(isWide, isDemo, 0, demoHeight);
+          const normalRecTop = isDemo ? (demoHeight > 0 ? demoHeight : (isWide ? 46 : 48)) : 0;
+          const recPad = computeActiveRecordingBannerTopPadding({
+            callPillVisible: true,
+            callPillTopVp: callTop,
+            callPillHeightVp: callHeight,
+            demoStripHeightVp: demoHeight,
+            isDemo,
+            isWide
+          });
+          if (isDemo && demoHeight > 0) {
+            assert.ok(callTop >= demoHeight + BANNER_STACK_GAP_VP, `call overlaps demo: wide=${isWide} demoH=${demoHeight} callTop=${callTop}`);
+          }
+          assert.ok(
+            normalRecTop + recPad >= callTop + callHeight + BANNER_STACK_GAP_VP,
+            `rec overlaps call: wide=${isWide} demo=${isDemo} demoH=${demoHeight} callH=${callHeight}`
+          );
+        }
+      }
+    }
+  }
 
-  assert.equal(computeActiveRecordingBannerTopPadding(false, false, false), 4);
-  assert.equal(computeActiveRecordingBannerTopPadding(false, true, true, 6), 6);
-  assert.equal(computeActiveRecordingBannerTopPadding(true, true, true), 62);
-  assert.equal(computeActiveRecordingBannerTopPadding(true, true, false), 60);
-  assert.equal(computeActiveRecordingBannerTopPadding(true, false, true), 64);
-  assert.equal(computeActiveRecordingBannerTopPadding(true, false, false), 56);
+  // Verify ShellBannerMetrics lifecycle transitions without restart (appear -> grow -> disappear -> demo exit)
+  const metrics = new ShellBannerMetrics();
+  metrics.setDemoStripHeight(44);
+  metrics.syncCallOverlay(true, false, true, 0);
+  metrics.setCallPillHeight(40);
+  const singlePad = metrics.activeRecordingBannerTopPadding(4);
+  metrics.setCallPillHeight(128);
+  const multiPad = metrics.activeRecordingBannerTopPadding(4);
+  assert.ok(multiPad >= singlePad + 88, `expected multi-row padding growth, single=${singlePad} multi=${multiPad}`);
+
+  // Max accessibility font scale (3.2x)
+  metrics.setDemoStripHeight(76);
+  metrics.setCallPillHeight(84);
+  const callTop32 = metrics.callReturnPillTopPadding();
+  const recPad32 = metrics.activeRecordingBannerTopPadding(4);
+  assert.ok(callTop32 >= 76 + BANNER_STACK_GAP_VP);
+  assert.ok(76 + recPad32 >= callTop32 + 84 + BANNER_STACK_GAP_VP);
+
+  // Call disappears -> height resets and recording banner returns to defaultTopVp
+  metrics.syncCallOverlay(false, false, true, 0);
+  assert.equal(metrics.callPillHeightVp, 0);
+  assert.equal(metrics.activeRecordingBannerTopPadding(4), 4);
+
+  // Demo exits & non-finite resilience
+  metrics.setDemoStripHeight(Number.NaN);
+  assert.equal(metrics.demoStripHeightVp, 0);
+  metrics.setCallPillHeight(-10);
+  assert.equal(metrics.callPillHeightVp, 0);
+  metrics.setCallPillHeight(Number.POSITIVE_INFINITY);
+  assert.equal(metrics.callPillHeightVp, 0);
+  metrics.reset();
+  assert.equal(metrics.activeRecordingBannerTopPadding(6), 6);
 });
 
-test('Wave 79: Static boundaries, concentric pill geometry, commit contrast, and Wave79 ohosTest wiring', () => {
+test('Wave 79: Commit metadata Colors.secondary meets WCAG AA >= 4.5:1 on both Light and Dark surfaces', () => {
+  const lightFg = readColorValue('base', 'persona_secondary');
+  const lightSurface = readColorValue('base', 'persona_surface');
+  const lightSheetCard = readColorValue('base', 'persona_sheet_card');
+  const darkFg = readColorValue('dark', 'persona_secondary');
+  const darkSurface = readColorValue('dark', 'persona_surface');
+  const darkSheetCard = readColorValue('dark', 'persona_sheet_card');
+
+  assert.ok(meetsWcagAA(lightFg, lightSurface, false), `Light ${lightFg} on ${lightSurface} failed AA`);
+  assert.ok(meetsWcagAA(lightFg, lightSheetCard, false), `Light ${lightFg} on ${lightSheetCard} failed AA`);
+  assert.ok(meetsWcagAA(darkFg, darkSurface, false), `Dark ${darkFg} on ${darkSurface} failed AA`);
+  assert.ok(meetsWcagAA(darkFg, darkSheetCard, false), `Dark ${darkFg} on ${darkSheetCard} failed AA`);
+});
+
+test('Wave 79: Static boundaries, dynamic metrics wiring, concentric pill geometry, and hardened Wave79 acceptance', () => {
   const indexSrc = readText(path.join(etsRoot, 'pages', 'Index.ets'));
   const convSrc = readText(path.join(etsRoot, 'components', 'Conversation.ets'));
   const overlaySrc = readText(path.join(etsRoot, 'components', 'ShellOverlayHost.ets'));
   const hostsSrc = readText(path.join(etsRoot, 'pages', 'IndexSheetHosts.ets'));
   const pillSrc = readText(path.join(etsRoot, 'components', 'CallReturnPill.ets'));
+  const removalSrc = readText(path.join(etsRoot, 'components', 'RemovalActions.ets'));
   const wfSrc = readText(path.join(etsRoot, 'components', 'RolePipelineWorkflowCard.ets'));
   const testAbilitySrc = readText(path.join(ohosTestRoot, 'testability', 'TestAbility.ets'));
   const listTestSrc = readText(path.join(ohosTestRoot, 'test', 'List.test.ets'));
+  const w79Src = readText(path.join(ohosTestRoot, 'test', 'Wave79Acceptance.test.ets'));
 
   assert.ok(indexSrc.split('\n').length < 6800, `Index.ets too large: ${indexSrc.split('\n').length}`);
   assert.ok(convSrc.split('\n').length < 6500, `Conversation.ets too large: ${convSrc.split('\n').length}`);
   assert.match(overlaySrc, /isCallReturnPillVisible\(/);
   assert.match(overlaySrc, /computeCallReturnPillTopPadding\(/);
-  assert.match(indexSrc, /isCallReturnPillVisible\(/);
-  assert.match(hostsSrc, /computeActiveRecordingBannerTopPadding\(/);
+  assert.match(overlaySrc, /shellBannerMetrics/);
+  assert.match(hostsSrc, /bannerMetrics\.activeRecordingBannerTopPadding\(/);
+  assert.match(pillSrc, /shellBannerMetrics\.setCallPillHeight\(/);
   assert.match(pillSrc, /\.controlSize\(ControlSize\.SMALL\)/);
   assert.match(pillSrc, /\.constraintSize\(\{ minHeight: 32 \}\)/);
   assert.match(pillSrc, /\.borderRadius\(20\)/);
+  assert.match(removalSrc, /shellBannerMetrics\.setDemoStripHeight\(/);
+  assert.match(removalSrc, /demo\.theme\.dark/);
+  assert.match(removalSrc, /demo\.theme\.light/);
   assert.equal(wfSrc.includes('Colors.tertiary'), false);
   assert.match(testAbilitySrc, /Wave79CoreE2E/);
   assert.match(testAbilitySrc, /Wave79VisualAcceptance/);
   assert.match(listTestSrc, /wave79AcceptanceTests/);
+  assert.match(w79Src, /demo\.banner\.strip/);
+  assert.match(w79Src, /call\.return\.container/);
+  assert.match(w79Src, /fileIo\.statSync/);
+  assert.match(w79Src, /ensureThemeMode\(/);
+  assert.match(w79Src, /Timed out waiting for component to disappear:/);
 });
