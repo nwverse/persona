@@ -621,3 +621,103 @@ test('R3-10: confirmed PhoneAgentSettings toggle updates ClientModel even after 
     stopClientTimers(model);
   }
 });
+
+test('P2-R3-01, P2-R3-02, P2-R3-03: alias plan reconciliation, interaction_resolved read fence, and numeric timestamps', async () => {
+  let decisionsHandler = async () => [];
+  let seenCalls = [];
+  const model = createModel('hub-1', 'mgr-a', async (path, method, body) => {
+    if (String(path).includes('/notifications/seen')) {
+      seenCalls.push({ path, method, body });
+      const parsed = typeof body === 'string' ? JSON.parse(body) : (body || {});
+      return { manager: 'mgr-a', background_seen: { main_seen_by_session: { [parsed.session_id || 'session-93']: parsed.observed_at } } };
+    }
+    return { items: [], plans: {}, older_cursor: '' };
+  });
+  try {
+    const mainRow = makeMainRow('conversation-42', 'mac-1', 'mgr-a');
+    mainRow.session = 'session-93';
+    model.mainId = 'conversation-42';
+    model.mainMachineId = 'mac-1';
+    model.selected = mainRow;
+    model.conversations = [mainRow];
+    model.repository.decisions = () => decisionsHandler();
+    model.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+
+    // P2-R3-01a: Feed opens p1 under conversation-42, legacy WS closes p1 under session-93 -> closed & fenced
+    const seqBefore = model.currentPlanAuthoritySeq();
+    model.recordFeedPlans('conversation-42', { p1: { id: 'p1', conversation: 'conversation-42', state: 'open' } }, 'mgr-a', seqBefore);
+    assert.equal(model.activePendingSignalsFor(mainRow).activePlanIds.has('p1'), true);
+    model.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p1', conversation: 'session-93', manager: 'mgr-a', state: 'done' } }));
+    assert.equal(model.activePendingSignalsFor(mainRow).activePlanIds.has('p1'), false, 'P2-R3-01a: WS close under alias must clear canonical plan');
+    // Delayed feed under canonical ID cannot resurrect WS-closed alias transition
+    model.recordFeedPlans('conversation-42', { p1: { id: 'p1', conversation: 'conversation-42', state: 'open' } }, 'mgr-a', seqBefore);
+    assert.equal(model.activePendingSignalsFor(mainRow).activePlanIds.has('p1'), false, 'P2-R3-01a: delayed feed must not resurrect p1');
+
+    // P2-R3-01b: Reverse direction — legacy WS opens p2 under session-93, canonical closes p2 under conversation-42
+    model.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p2', conversation: 'session-93', manager: 'mgr-a', state: 'open' } }));
+    assert.equal(model.activePendingSignalsFor(mainRow).activePlanIds.has('p2'), true);
+    model.recordFeedPlans('conversation-42', { p2: { id: 'p2', conversation: 'conversation-42', state: 'done' } }, 'mgr-a', model.currentPlanAuthoritySeq());
+    assert.equal(model.activePendingSignalsFor(mainRow).activePlanIds.has('p2'), false, 'P2-R3-01b: canonical close must clear alias-opened plan');
+
+    // P2-R3-02: Delayed GET with open ix-42 -> WS interaction_resolved -> delayed GET resolves -> stays resolved & detached
+    const openIx = [{ id: 'ix-42', machine_id: 'mac-1', session_id: 'session-93', manager: 'mgr-a', status: 'open' }];
+    decisionsHandler = async () => openIx;
+    await model.refreshDecisions();
+    const patrol = [
+      { id: 'r-ix1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'r-ix2', role: 'assistant', kind: 'text', interaction_id: 'ix-42', text: 'waiting' }
+    ];
+    model.publishTranscript(patrol, false, true, true);
+    assert.equal(model.activityRounds.length, 0);
+
+    let resolveStaleGet;
+    decisionsHandler = () => new Promise((r) => { resolveStaleGet = r; });
+    const staleRefreshTask = model.refreshDecisions();
+    model.event(JSON.stringify({ type: 'interaction_resolved', id: 'ix-42' }));
+    assert.equal(model.activityRounds.length, 1, 'WS resolution detaches round');
+    assert.equal(model.pendingDecisions.some((d) => d.id === 'ix-42'), false);
+    resolveStaleGet(openIx);
+    await staleRefreshTask;
+    assert.equal(model.pendingDecisions.some((d) => d.id === 'ix-42'), false, 'P2-R3-02: stale GET must not resurrect ix-42 in pendingDecisions');
+    assert.equal(model.activePendingSignalsFor(mainRow).activeInteractionIds.has('ix-42'), false, 'P2-R3-02: stale GET must not resurrect ix-42 in rawPendingInteractions');
+    assert.equal(model.activityRounds.length, 1, 'P2-R3-02: detached projection stays stable');
+
+    // P2-R3-03: Exclusively numeric epoch seconds & ms + mixed RFC3339Nano/numeric timestamps on PhoneBackgroundActivity
+    const secTs = 1766200000;
+    const msTs = 1766200500123;
+    const nanoTs = '2025-12-20T03:15:00.123000009Z';
+    model.mainActivityRow = () => mainRow;
+    model.readActivityTranscript = (_row, publish) => ({
+      open: async () => publish([
+        { id: 'n1', role: 'user', kind: 'text', text: 'patrol s', ts: secTs, source: { kind: 'patrol', push: 'asked' } },
+        { id: 'n2', role: 'user', kind: 'text', text: 'patrol ms', ts: msTs, source: { kind: 'patrol', push: 'asked' } }
+      ], false),
+      close() {},
+      older: async () => {}
+    });
+    const page = createActivityPage(model, mainRow);
+    await page.load();
+    assert.equal(page.unseenCount(), 2, 'P2-R3-03: numeric seconds & ms rounds must be counted as unseen');
+    assert.equal(page.latestRoundIso(), new Date(msTs).toISOString());
+    page.markAllSeen();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(page.markSeenError, '');
+    assert.equal(seenCalls.length, 1);
+    assert.equal(page.unseenCount(), 0, 'P2-R3-03: numeric mark-seen ack clears unseen count');
+
+    // Mixed RFC3339Nano + numeric preserves exact nanosecond string when newer
+    model.readActivityTranscript = (_row, publish) => ({
+      open: async () => publish([
+        { id: 'm1', role: 'user', kind: 'text', text: 'patrol mix', ts: msTs, source: { kind: 'patrol', push: 'asked' } },
+        { id: 'm2', role: 'assistant', kind: 'text', text: 'ok', ts: nanoTs }
+      ], false),
+      close() {},
+      older: async () => {}
+    });
+    const pageMix = createActivityPage(model, mainRow);
+    await pageMix.load();
+    assert.equal(pageMix.latestRoundIso(), nanoTs, 'P2-R3-03: mixed round preserves RFC3339Nano string precision');
+  } finally {
+    stopClientTimers(model);
+  }
+});

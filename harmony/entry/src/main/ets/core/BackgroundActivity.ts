@@ -1,6 +1,6 @@
 import { classifyTranscriptRoundForDetach, roundPassesOptInDetachSafety } from './MainChatBackgroundDetach.ts';
 import type { ActivePendingSignals, MainChatDetachCategory } from './MainChatBackgroundDetach.ts';
-export { activePendingSignalsKey, BackgroundSeenStore, buildBackgroundSeenRequest, compareIsoNano, maxIsoNano, parseBackgroundSeen, roundPassesOptInDetachSafety } from './MainChatBackgroundDetach.ts';
+export { activePendingSignalsKey, BackgroundSeenStore, buildBackgroundSeenRequest, compareIsoNano, maxIsoNano, normalizeTimestampToIso, parseBackgroundSeen, roundPassesOptInDetachSafety } from './MainChatBackgroundDetach.ts';
 export type { ActivePendingSignals, BackgroundSeenState, MainChatDetachCategory } from './MainChatBackgroundDetach.ts';
 import { supervisionInput, supervisionRun } from './SupervisionActivity.ts';
 import type { SupervisionActivity } from './SupervisionActivity.ts';

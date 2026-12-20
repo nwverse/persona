@@ -427,9 +427,8 @@ export function recognizedAutomatedClientId(
   return meta.kind === srcKind && (a2a ? meta.relayId === id : (!meta.relayId || id === 'segment-once:' + meta.relayId));
 }
 
-function readOpeningSource(input: TranscriptItem): Record<string, unknown> | undefined {
-  if (isPlainRecord(input.source)) return input.source as Record<string, unknown>;
-  const text = input.text || '';
+function parsePersistedMessageSource(text: string | undefined): Record<string, unknown> | undefined {
+  if (!text) return undefined;
   const m = /<persona-context\b[^>]*kind="message-source"[^>]*>([\s\S]*?)<\/persona-context>/.exec(text);
   if (!m) return undefined;
   try {
@@ -438,6 +437,11 @@ function readOpeningSource(input: TranscriptItem): Record<string, unknown> | und
   } catch (_) {
     return undefined;
   }
+}
+
+function readOpeningSource(input: TranscriptItem): Record<string, unknown> | undefined {
+  if (isPlainRecord(input.source)) return input.source as Record<string, unknown>;
+  return parsePersistedMessageSource(input.text);
 }
 
 function isPotentialDispatcher(bareName: string): boolean {
@@ -496,7 +500,7 @@ function evaluateOptInDetachSafety(
       hasAbsorbedOwnerMessage(rec) ||
       hasAbsorbedOwnerMessage(it.fold) ||
       hasAbsorbedOwnerMessage(it.source) ||
-      hasAbsorbedOwnerMessage(readOpeningSource(it))
+      hasAbsorbedOwnerMessage(parsePersistedMessageSource(it.text))
     ) {
       return fail;
     }
@@ -582,6 +586,7 @@ function evaluateOptInDetachSafety(
         const resObj = parseStrictReceiptObject(res.text);
         if (!resObj || hasReceiptContradiction(resObj)) return fail;
         const vis = resObj['visibility'];
+        if (vis !== undefined && vis !== 'silent') return fail;
         const affirmativeSilent = vis === 'silent' || (resObj['noop'] === true && resObj['background'] === true);
         if (!affirmativeSilent) return fail;
         continue;
@@ -660,16 +665,22 @@ function evaluateOptInDetachSafety(
     if (it.kind !== 'text' || isIncompleteTranscriptItem(it)) return fail;
     if (rec['from']) return fail;
     textCount++;
-    const source = readOpeningSource(it);
+    const explicitSource = isPlainRecord(it.source) ? (it.source as Record<string, unknown>) : undefined;
+    const persistedSource = parsePersistedMessageSource(it.text);
+    const source = explicitSource || persistedSource;
     const inj = isPlainRecord(it.injected) ? (it.injected as Record<string, unknown>) : undefined;
     if (!recognizedAutomatedClientId(it, source)) return fail;
     if (source?.['kind'] === 'notice' && source?.['title'] === 'Persona' && hasHistoricalCardAnswer(it)) return fail;
     if (
-      hasAbsorbedOwnerMessage(source) ||
+      hasAbsorbedOwnerMessage(explicitSource) ||
+      hasAbsorbedOwnerMessage(persistedSource) ||
       hasOwnerRequestMarker(it.text || '') ||
-      source?.['owner_subscribed'] === true ||
-      source?.['owner_quoted'] === true ||
-      source?.['supervision_user'] === true ||
+      explicitSource?.['owner_subscribed'] === true ||
+      persistedSource?.['owner_subscribed'] === true ||
+      explicitSource?.['owner_quoted'] === true ||
+      persistedSource?.['owner_quoted'] === true ||
+      explicitSource?.['supervision_user'] === true ||
+      persistedSource?.['supervision_user'] === true ||
       it.supervision_user === true ||
       inj?.['level'] === 'user'
     ) {
@@ -725,7 +736,7 @@ export function classifyTranscriptRoundForDetach(
       owner_request_context: hasOwnerRequestMarker(it.text || ''),
       owner_subscribed: source?.['owner_subscribed'] === true,
       owner_quoted: source?.['owner_quoted'] === true,
-      absorbed_owner_message: hasAbsorbedOwnerMessage(it) || hasAbsorbedOwnerMessage(it.fold) || hasAbsorbedOwnerMessage(source),
+      absorbed_owner_message: hasAbsorbedOwnerMessage(it) || hasAbsorbedOwnerMessage(it.fold) || hasAbsorbedOwnerMessage(it.source) || hasAbsorbedOwnerMessage(parsePersistedMessageSource(it.text)),
       quiet_scheduled_run: safety.sawQuietRun
     };
     const cat = classifyMainChatDetachEvidence(ev);
@@ -784,6 +795,24 @@ export function maxIsoNano(a: string | undefined, b: string | undefined): string
   const pb = parseIsoParts(b);
   if (pa && pb) return compareIsoNano(a, b) >= 0 ? a : b;
   return pa ? a : (pb ? b : undefined);
+}
+
+/**
+ * Normalizes a string RFC3339/ISO timestamp (preserving full nanosecond precision) or a positive finite
+ * numeric Unix timestamp (seconds `< 1e11`, else milliseconds, matching `auditTime`) into an ISO string.
+ */
+export function normalizeTimestampToIso(stamp: string | number | undefined | null): string | undefined {
+  if (typeof stamp === 'string') {
+    const trimmed = stamp.trim();
+    return trimmed && parseIsoParts(trimmed) ? trimmed : undefined;
+  }
+  if (typeof stamp === 'number' && Number.isFinite(stamp) && stamp > 0) {
+    const ms = stamp < 100000000000 ? Math.round(stamp * 1000) : Math.round(stamp);
+    if (!Number.isFinite(ms) || ms <= 0) return undefined;
+    const d = new Date(ms);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : undefined;
+  }
+  return undefined;
 }
 
 /** Prototype-safe decoder for `background_seen` snapshots from hub responses. */

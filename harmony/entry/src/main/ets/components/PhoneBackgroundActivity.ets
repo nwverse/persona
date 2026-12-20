@@ -2,7 +2,7 @@ import type { UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { SupervisionRoleActivity } from './SupervisionRoleActivity';
 import { resolveChatEntityNavigation } from '../models/SideSessions';
 import type { AuditTime, BackgroundRound, UnifiedBackgroundGroup, UnifiedBackgroundSummaryView, UnifiedCategoryView } from '../core/BackgroundActivity';
-import { activityFeedRound, auditTime, BackgroundExpansionGeneration, compareAuditTime, compareIsoNano, isServerBackgroundFold, maxIsoNano, selectStandaloneServerFolds, splitBackgroundRounds, summarizeInternalReviewGroup, unifiedBackgroundGroups, unifiedBackgroundSummary } from '../core/BackgroundActivity';
+import { activityFeedRound, auditTime, BackgroundExpansionGeneration, compareAuditTime, compareIsoNano, isServerBackgroundFold, maxIsoNano, normalizeTimestampToIso, selectStandaloneServerFolds, splitBackgroundRounds, summarizeInternalReviewGroup, unifiedBackgroundGroups, unifiedBackgroundSummary } from '../core/BackgroundActivity';
 import { extractFeedPlansIndex, hydrateFeedItemsWithPlans, MAIN_FEED_TAIL_LIMIT, supportsFeedTail } from '../core/FeedTailProtocol';
 import {
   parsePrerequisiteTodoRaw,
@@ -194,9 +194,10 @@ export struct PhoneBackgroundActivity {
       const items = this.rounds[i].value.items;
       let best: string | undefined;
       for (let j = 0; j < items.length; j++) {
-        const ts = items[j].ts;
-        if (typeof ts === 'string' && ts.trim().length > 0) {
-          best = maxIsoNano(best, ts.trim());
+        const rawTs = items[j].ts;
+        const iso = (typeof rawTs === 'string' || typeof rawTs === 'number') ? normalizeTimestampToIso(rawTs) : undefined;
+        if (iso) {
+          best = maxIsoNano(best, iso);
         }
       }
       if (best) out.push(best);

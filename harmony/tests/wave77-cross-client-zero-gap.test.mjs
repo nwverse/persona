@@ -274,6 +274,7 @@ const {
   classifyTranscriptRoundForDetach,
   compareIsoNano,
   maxIsoNano,
+  normalizeTimestampToIso,
   parseBackgroundSeen,
   partitionScheduledRunOutcomes
 } = await import('../entry/src/main/ets/core/MainChatBackgroundDetach.ts');
@@ -675,11 +676,64 @@ test('splitBackgroundRounds honors default-off, detaches opt-in routine rounds, 
       { id: `m-ps-${field}`, role: 'user', kind: 'text', text: `<persona-context kind="message-source">{"kind":"patrol","push":"asked","${field}":true}</persona-context>\npatrol` }
     ], false, false), '');
   }
+
+  // P1-R3-01: Contradictory user-facing visibility with noop+background MUST fail open in BOTH strict and legacy paths
+  const contradictorySup = [
+    { id: 'cs1', role: 'user', kind: 'text', text: 'supervise', source: { kind: 'supervision', title: 'T' }, injected: { state: 'supervise' } },
+    { id: 'cs2', role: 'assistant', kind: 'tool_use', tool_use_id: 'cs-tu', tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+    { id: 'cs3', role: 'user', kind: 'tool_result', tool_use_id: 'cs-tu', text: '{"visibility":"user","noop":true,"background":true}' }
+  ];
+  assert.equal(classifyTranscriptRoundForDetach(contradictorySup, false, false), '');
+  assert.equal(splitBackgroundRounds(contradictorySup, false, true, true).rounds.length, 0);
+  // Affirmative noop+background without contradictory visibility still passes
+  const validNoopSup = [
+    contradictorySup[0], contradictorySup[1],
+    { id: 'cs3b', role: 'user', kind: 'tool_result', tool_use_id: 'cs-tu', text: '{"noop":true,"background":true}' }
+  ];
+  assert.equal(classifyTranscriptRoundForDetach(validNoopSup, false, false), 'supervision');
+
+  // P1-R3-02: Coexisting explicit + persisted source metadata — neither may mask absorbed/owner markers
+  for (const field of ['absorbed_owner_message', 'absorbedOwnerMessage']) {
+    const explicitCleanPersistedAbsorbed = [{
+      id: `mx-pa-${field}`, role: 'user', kind: 'text',
+      source: { kind: 'patrol', push: 'asked' },
+      text: `<persona-context kind="message-source">{"kind":"patrol","push":"asked","${field}":true}</persona-context>\npatrol`
+    }];
+    assert.equal(classifyTranscriptRoundForDetach(explicitCleanPersistedAbsorbed, false, false), '');
+    assert.equal(splitBackgroundRounds(explicitCleanPersistedAbsorbed, false, true, true).rounds.length, 0);
+
+    const explicitAbsorbedPersistedClean = [{
+      id: `mx-ea-${field}`, role: 'user', kind: 'text',
+      source: { kind: 'patrol', push: 'asked', [field]: true },
+      text: '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\npatrol'
+    }];
+    assert.equal(classifyTranscriptRoundForDetach(explicitAbsorbedPersistedClean, false, false), '');
+    assert.equal(splitBackgroundRounds(explicitAbsorbedPersistedClean, false, true, true).rounds.length, 0);
+  }
+  const legacyMixedAbsorbed = [
+    {
+      id: 'mx-leg1', role: 'user', kind: 'text',
+      source: { kind: 'supervision', title: 'T' },
+      injected: { state: 'supervise' },
+      text: '<persona-context kind="message-source">{"kind":"supervision","absorbedOwnerMessage":true}</persona-context>\ncheck'
+    },
+    { id: 'mx-leg2', role: 'assistant', kind: 'tool_use', tool_use_id: 'mx-tu', tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+    { id: 'mx-leg3', role: 'user', kind: 'tool_result', tool_use_id: 'mx-tu', text: '{"visibility":"silent"}' }
+  ];
+  assert.equal(splitBackgroundRounds(legacyMixedAbsorbed, false, true, true).rounds.length, 0);
 });
 
 test('BackgroundSeenStore preserves nanoseconds, per-session isolation, prototype safety & scheduled-run fail-open', () => {
   assert.equal(compareIsoNano('2026-12-20T05:00:00.000000002Z', '2026-12-20T05:00:00.000000001Z'), 1);
   assert.equal(maxIsoNano('2026-12-20T05:00:00.000000001Z', '2026-12-20T05:00:00.000000009Z'), '2026-12-20T05:00:00.000000009Z');
+  // P2-R3-03: Numeric Unix seconds/ms normalization + RFC3339Nano preservation
+  assert.equal(normalizeTimestampToIso(1766200000), new Date(1766200000 * 1000).toISOString());
+  assert.equal(normalizeTimestampToIso(1766200000500), new Date(1766200000500).toISOString());
+  assert.equal(normalizeTimestampToIso('2026-12-20T05:00:00.000000009Z'), '2026-12-20T05:00:00.000000009Z');
+  assert.equal(normalizeTimestampToIso(0), undefined);
+  assert.equal(normalizeTimestampToIso(-100), undefined);
+  assert.equal(normalizeTimestampToIso(Number.NaN), undefined);
+  assert.equal(normalizeTimestampToIso('invalid'), undefined);
 
   assert.equal(buildBackgroundSeenRequest('main', '2026-12-20T05:00:00Z', ''), undefined);
   assert.equal(buildBackgroundSeenRequest('main', 'not-a-date', 's1'), undefined);
