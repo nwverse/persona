@@ -426,18 +426,6 @@ func (st todoStage) otherPRFacts() []TodoPRStatus {
 
 const reportStagesKey = db.TodoStagesKey
 
-// putReportStages persists the report-stage map. A dispatch-authorized context carries the
-// writer fence; the concrete manager DB checks that fence in the same transaction as the write.
-// Other Store implementations (tests, alternate hosts) keep the ordinary setting write.
-func putReportStages(ctx context.Context, st Store, stages map[string]todoStage) error {
-	if fenced, ok := st.(interface {
-		PutDispatchWriterSetting(context.Context, string, any) error
-	}); ok {
-		return fenced.PutDispatchWriterSetting(ctx, reportStagesKey, stages)
-	}
-	return st.PutSetting(ctx, reportStagesKey, stages)
-}
-
 // empty: st keeps nothing (its row can go).
 func (st todoStage) empty() bool {
 	return st.Stage == "" && st.Kind == "" && !st.Readonly && !st.ReadonlyOrigin && !st.Change && st.PR == "" && len(st.PRs) == 0 && st.Delivery == nil &&

@@ -135,7 +135,7 @@ func (s *Service) writeTaskDelivery(ctx context.Context, id string, d TodoDelive
 	next := maps.Clone(b.stages)
 	next[id] = cur
 	if st := s.store(); st != nil {
-		if err := putReportStages(ctx, st, next); err != nil {
+		if err := st.PutSetting(ctx, reportStagesKey, next); err != nil {
 			s.logf("task %s: delivery: %v", id, err)
 			b.mu.Unlock()
 			return false

@@ -387,7 +387,7 @@ func (s *Service) keepTodoStageWithClaimLocked(ctx context.Context, id string, s
 	if store := s.store(); store != nil {
 		var err error
 		if claim == nil {
-			err = putReportStages(ctx, store, next)
+			err = store.PutSetting(ctx, reportStagesKey, next)
 		} else {
 			err = putPRStatusClaim(ctx, store, *claim, next)
 		}
