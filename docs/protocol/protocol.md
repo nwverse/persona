@@ -6619,7 +6619,10 @@ while it exports traces itself, about every 10 seconds.
   session), `terminal`, `codex_app` (a Codex app-server's turn or queue), `runtime`, `outside` (an outside Claude's
   inbox) or `desktop_app`. Each phase on the way is `persona.node.t.<phase>`, its milliseconds since the node received
   the send: on a terminal's path `checkpoint_waited`, `typing_locked`, `preflight_done`, `input_written`
-  (`telemetry.NodeSendTiming`; the same marks are the node's `send_timing` lines).
+  (`telemetry.NodeSendTiming`; the same marks are the node's `send_timing` lines). A message typed into a terminal's
+  Claude is answered only once the node has looked for it in Claude's transcript, so its span runs on past
+  `input_written` to `transcript_confirmed` (the transcript showed it) or `transcript_unconfirmed` (the look's window
+  ran out without it).
 - **Egress.** A span goes through the node's telemetry egress before it waits: an unlisted name or attribute key, or a
   value of the wrong kind, never leaves the node (`server/internal/telemetry`). The manager checks and exports what
   it takes under `persona-node`.
@@ -7287,7 +7290,7 @@ Native Linux and macOS independent managers follow the confirmed build when `aut
 A machine's optional `deploy_source` records `hub_package` or `local_build` once the manager has verified
 the binary used for that deployment. See [Node packages](../operations/node-update.md#node-packages).
 
-The answer is `{name,role,managers:[{id,name,role,online}],owner,owner_notes,assistant:{machine_id,machines,standby?},done_delay_ms,persona_view?,html_views?,models?,notify?,locale?,mutes?,legacy_config?,secret_handoff_gate?,archived_apart?,sessions_patch?,approval_mirrors?,context_view_push?,question_body_push?}`:
+The answer is `{name,role,managers:[{id,name,role,online}],owner,owner_notes,assistant:{machine_id,machines,standby?},done_delay_ms,persona_view?,html_views?,models?,notify?,locale?,public_url?,mutes?,legacy_config?,secret_handoff_gate?,archived_apart?,sessions_patch?,approval_mirrors?,context_view_push?,question_body_push?}`:
 
 - `name`, `role`: the name and role the hub records for this identity (the hub's record wins; the role reported in hello doesn't count);
 - `legacy_config` (in the handshake's answer to a built-in manager whose hello's `deploy` is not `child`, not in `manager.updated`): the hub's `hub.json` sections the answer carried before `config.own`, raw (`assistant.owner` / `notes` / `machine` / `launcher`, `agents`, `kb`, `ai`, `hook_timeout_minutes`, `inbox.triage_ai` / `judge_ai` / `agent.machine`). The manager takes each over into its `manager.json` once, unless it has it already (`docs/assistant/managers.md` ("Configuration")).
@@ -7298,6 +7301,7 @@ The answer is `{name,role,managers:[{id,name,role,online}],owner,owner_notes,ass
 - `context_view_push: true` indicates that input notifications with visual evidence open the question for an answer. If absent, the manager uses a reply reminder pointing to the conversation.
 - `question_body_push: true` indicates the same protection for a question with a non-blank body. An older hub may support visual evidence only, so each protection is negotiated separately.
 - `todo_answer_delivery: true` indicates the hub takes `todo.answer_delivery` and settles the receipts of recorded answers by it (#25289); without it the manager sends none.
+- `public_url` (left out when hub.json has none, and by older hubs): the hub's web address as it runs with it now, without the trailing slash, the same one the apps' hello carries. The manager's links to tasks and conversations (`<public_url><path>`, `docs/protocol/deep-links.md`) start with it; without it the manager goes by the `public_url` it read from `hub.json` at its own start, which is older than the hub's when the address changed and only the hub was started again (#36081).
 - `assistant_name` (left out while it is the default, Persona, and by older hubs): what the owner calls this assistant, which its prompts use where they name the assistant itself (`docs/assistant/prompts.md`, "Template rules"). For the default manager it is the sign-in identity's name (the owner's custom name, else the chosen look's in the owner's language); for another manager, its own name. A rename (`PATCH /api/v1/managers/{id}`) or a look change sends `manager.updated`.
 - The rest is what the hub knows that the manager needs (`assistantwire.Hello`): `machines` are the machines this manager owns (`docs/assistant/managers.md` ("Ownership")), `assistant.machine_id` the hub's default machine (its own machine; failing that, the first one) when this manager owns it, else this manager's first own machine (a local one first; empty with none); a machine the manager stored or its `manager.json` names that isn't among them isn't used; `models.launchers` are its own machines' configured launchers. A machine moved between managers sends both a new answer (`manager.updated`);
   `standby`: this hub is a member of a linked group (scheduled tasks run on the center); `done_delay_ms` is hub.json notify's completion push delay (how long a task's Agent must be stopped to count as stopped), and `notify` `{done_delay_ms?,long_turn_ms?,background_hold_ms?}` are hub.json notify's push timings;
@@ -9365,7 +9369,9 @@ the current Manager cannot serve the contract.
   quota below the composer alongside the existing context meter. `core/conversation.chrome` covers the navigation
   rail, session relation, topics, pinned message, goal, running status and queued messages. The assistant task tray
   and its capsules are in `core/conversation.task-tray`. `core/usage.popover` covers the refresh, view and scale
-  controls, pinned accounts bar, reset timeline and unconnected providers.
+  controls, pinned accounts bar, reset timeline and unconnected providers. `core/shell.side-workspace` has the
+  right-hand workspace's New tab, `core/shell.side-workspace-new-tab`: its +, its page of what the conversation can
+  open and the New tab left when the last tab closes (Settings › Labs › Right-hand workspace, `docs/web/web.md`).
   These entries bind only Web. The remaining entries default to `pinned` at both widths.
   `core/message.process-blocks` recommends thinking, work steps, the answer body, turn sources and changed files in
   that order. All five default to `pinned` at both widths. Web has all five blocks. iOS and iPadOS have thinking,
