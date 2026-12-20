@@ -677,8 +677,9 @@ func newLarkGrantEnv(t *testing.T, seed decisionSeed) (*larkGrantEnv, string, st
 	svc := assistant.New(assistant.Options{
 		Hub:   hub,
 		Store: func() assistant.Store { return store },
-		Logf:  t.Logf,
+		Logf:  safeTestLogf(t),
 	})
+	t.Cleanup(svc.Close)
 	env := &larkGrantEnv{t: t, svc: svc, store: store, hub: hub, todoID: todoID}
 	cardID, askedAt := env.raiseDecision(seed)
 	return env, cardID, askedAt
@@ -766,8 +767,9 @@ func (e *larkGrantEnv) addReminderCardID(reminderID string) {
 	e.svc = assistant.New(assistant.Options{
 		Hub:   e.hub,
 		Store: func() assistant.Store { return e.store },
-		Logf:  e.t.Logf,
+		Logf:  safeTestLogf(e.t),
 	})
+	e.t.Cleanup(e.svc.Close)
 }
 
 func (e *larkGrantEnv) decisions() []db.TodoDecisionRow {
