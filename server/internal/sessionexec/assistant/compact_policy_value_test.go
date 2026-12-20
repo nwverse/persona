@@ -8,7 +8,7 @@ import (
 // TestAssistantCompactionDeclared is the root policy table's pure half,
 // moved verbatim in semantics (W10-1d3): a launcher's declaration decides the
 // env lines, the idle threshold and the Codex limit without a Node.
-func TestAssistantCompactionDeclared(t *testing.T) {
+func TestCompactPolicyDeclaredTable(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
 		c     compactPolicy
