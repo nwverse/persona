@@ -612,6 +612,39 @@ internal class SpatialConnectionCoordinator(
             val demoAssistantItems = initialAssistant?.key?.let { key ->
                 runCatching { demo.items(key, persona.core.contracts.api.ItemsQuery()).items }.getOrNull()
             }.orEmpty()
+            initialAssistant?.key?.let { key ->
+                val minSeq = demoAssistantItems.minOfOrNull { it.seq } ?: 0
+                if (minSeq >= 3) {
+                    val olderTs = demoNow.minusSeconds(21_600L).toString()
+                    val fullReportText = localizedContext.getString(R.string.spacepro_demo_older_report_full)
+                    val previewReportText = localizedContext.getString(R.string.spacepro_demo_older_report_preview)
+                    val reportId = "demo-older-report-1"
+                    val fullBytes = fullReportText.toByteArray(Charsets.UTF_8).size.coerceAtLeast(previewReportText.length + 512)
+                    val olderUser = Item(
+                        id = "demo-older-user-1",
+                        seq = minSeq - 2,
+                        ts = olderTs,
+                        role = "user",
+                        kind = "text",
+                        text = localizedContext.getString(R.string.spacepro_demo_older_user_prompt),
+                    )
+                    val truncatedReport = Item(
+                        id = reportId,
+                        seq = minSeq - 1,
+                        ts = demoNow.minusSeconds(21_540L).toString(),
+                        role = "assistant",
+                        kind = "text",
+                        text = previewReportText,
+                        fullSize = fullBytes,
+                    )
+                    val fullReport = truncatedReport.copy(text = fullReportText, fullSize = null)
+                    demoTransport.registerOlderOverlay(
+                        sessionKey = key,
+                        olderItems = listOf(olderUser, truncatedReport),
+                        fullItemsById = mapOf(reportId to fullReport),
+                    )
+                }
+            }
             val demoStarred = SpatialStarredMessagesModel.seedDemoState(
                 session = initialAssistant,
                 items = demoAssistantItems,
@@ -703,6 +736,8 @@ internal class SpatialConnectionCoordinator(
                             mutes = SpatialInboxModel.demoInitialMutes(demoNow),
                             personalTodoSections = SpatialInboxModel.demoPersonalTodoSections,
                             personalTodoSectionsLoaded = true,
+                            personalTodoSectionsByManager = mapOf("" to SpatialInboxModel.demoPersonalTodoSections),
+                            personalTodoSectionsLoadedManagers = setOf(""),
                         ),
                         machineTelemetry = SpatialMachineTelemetryState(hubGeneration = demoGen),
                         knowledge = SpatialKnowledgeWriteModel.demoEntries(KnowledgeKind.Projects).let { demoProjects ->
@@ -737,7 +772,7 @@ internal class SpatialConnectionCoordinator(
                     connection = demo,
                     hubGen = demoGen,
                     activeScope = childScope,
-                    chatTransport = demo,
+                    chatTransport = demoTransport,
                     hubScope = demo.hubScope,
                 )
                 noticeCollectorJob?.cancel()
@@ -752,10 +787,10 @@ internal class SpatialConnectionCoordinator(
             }
 
             initialAssistant?.key?.let { key ->
-                sessionStreamCoordinator.loadSessionItemsFor(key, demoGen, demo, demo.hubScope, childScope)
+                sessionStreamCoordinator.loadSessionItemsFor(key, demoGen, demoTransport, demo.hubScope, childScope)
             }
             initialAgent?.key?.let { key ->
-                sessionStreamCoordinator.loadSessionItemsFor(key, demoGen, demo, demo.hubScope, childScope)
+                sessionStreamCoordinator.loadSessionItemsFor(key, demoGen, demoTransport, demo.hubScope, childScope)
                 onEnsureTerminalPreview(key, demoGen, false)
             }
 
@@ -1798,11 +1833,60 @@ internal class SpaceProDemoTransport(
     private val state: MutableStateFlow<SpatialUiState>,
     private val replyText: String,
 ) : ChatTransport by delegate, MessageTransport by delegate {
+    private data class DemoOlderOverlay(
+        val olderItems: List<Item>,
+        val fullItemsById: Map<String, Item>,
+    )
+
     private val seenClientMessageIds = HashMap<String, Unit>()
+    private val olderOverlays = HashMap<SessionKey, DemoOlderOverlay>()
+
+    fun registerOlderOverlay(
+        sessionKey: SessionKey,
+        olderItems: List<Item>,
+        fullItemsById: Map<String, Item>,
+    ) {
+        synchronized(hubStorageLock) {
+            olderOverlays[sessionKey] = DemoOlderOverlay(
+                olderItems = olderItems.sortedBy { it.seq },
+                fullItemsById = fullItemsById,
+            )
+        }
+    }
 
     override suspend fun items(session: SessionKey, query: ItemsQuery): ItemsResponse {
-        val local = synchronized(hubStorageLock) { syntheticItems[session]?.toList() }
-        if (local == null) return delegate.items(session, query)
+        val (local, overlay) = synchronized(hubStorageLock) {
+            syntheticItems[session]?.toList() to olderOverlays[session]
+        }
+        if (local == null) {
+            if (overlay == null) return delegate.items(session, query)
+            val before = query.beforeSeq
+            if (before != null) {
+                val matchedOlder = overlay.olderItems.filter { it.seq < before }
+                val delegateResp = delegate.items(session, query)
+                val combined = SpatialParityCodecs.mergeSessionItems(matchedOlder, delegateResp.items)
+                return ItemsResponse(
+                    items = combined,
+                    history = delegateResp.history ?: "demo-local",
+                    fromSeq = combined.firstOrNull()?.seq ?: delegateResp.fromSeq,
+                    toSeq = combined.lastOrNull()?.seq ?: delegateResp.toSeq,
+                    hasMore = delegateResp.hasMore,
+                    moreAfter = delegateResp.moreAfter,
+                )
+            }
+            val resp = delegate.items(session, query)
+            val tailQuery = query.afterSeq == null && query.fromSeq == null
+            if (tailQuery && overlay.olderItems.isNotEmpty()) {
+                val minTailSeq = resp.fromSeq ?: resp.items.minOfOrNull { it.seq }
+                if (minTailSeq != null && overlay.olderItems.any { it.seq < minTailSeq }) {
+                    return resp.copy(
+                        hasMore = true,
+                        fromSeq = minTailSeq,
+                    )
+                }
+            }
+            return resp
+        }
         val before = query.beforeSeq
         val after = query.afterSeq
         val from = query.fromSeq
@@ -1824,8 +1908,10 @@ internal class SpaceProDemoTransport(
     }
 
     override suspend fun fullItem(session: SessionKey, itemId: String): Item {
-        val local = synchronized(hubStorageLock) { syntheticItems[session]?.firstOrNull { it.id == itemId } }
-        return local ?: delegate.fullItem(session, itemId)
+        val (local, overlayFull) = synchronized(hubStorageLock) {
+            syntheticItems[session]?.firstOrNull { it.id == itemId } to olderOverlays[session]?.fullItemsById?.get(itemId)
+        }
+        return local ?: overlayFull ?: delegate.fullItem(session, itemId)
     }
 
     override suspend fun send(request: MessageRequest): MessageTransportResult {

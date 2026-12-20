@@ -553,7 +553,7 @@ data class ToolStepSummary(
     val isError: Boolean = false,
 )
 
-/** Per-session `/items` tail-load recovery state (#22336). */
+/** Per-session `/items` tail-load, older-history paging, and full-item expansion state (#22336, Wave 37). */
 data class SessionItemsLoadState(
     val anchored: Boolean = false,
     val partial: Boolean = false,
@@ -561,6 +561,13 @@ data class SessionItemsLoadState(
     val errorMessage: String? = null,
     val retrying: Boolean = false,
     val autoRetryPending: Boolean = false,
+    val hasOlder: Boolean = false,
+    val oldestSeq: Int? = null,
+    val historyToken: String? = null,
+    val loadingOlder: Boolean = false,
+    val olderError: String? = null,
+    val expandingItemIds: Set<String> = emptySet(),
+    val itemExpandErrorsById: Map<String, String> = emptyMap(),
 )
 
 /** Per-session state for explicit independent session reviews in SpacePro. */
@@ -917,9 +924,20 @@ data class SpatialInboxWorkbenchState(
     val draftsByItemId: Map<String, SpatialInboxItemDraftState> = emptyMap(),
     val personalTodoSections: List<String> = emptyList(),
     val personalTodoSectionsLoaded: Boolean = false,
+    val personalTodoSectionsByManager: Map<String, List<String>> = emptyMap(),
+    val personalTodoSectionsLoadedManagers: Set<String> = emptySet(),
     val actionEpoch: Long = 0L,
     val feedback: SpatialInboxFeedback? = null,
-)
+) {
+    /** Returns cached personal-to-do sections strictly scoped to [manager] (blank/null/`assistant` for default manager). */
+    fun personalTodoSectionsFor(manager: String?): List<String> {
+        val key = manager?.trim()
+            ?.takeIf { it.isNotEmpty() && it != persona.core.contracts.api.ManagerRoster.ASSISTANT_MANAGER }
+            .orEmpty()
+        personalTodoSectionsByManager[key]?.let { return it }
+        return if (key.isEmpty()) personalTodoSections else emptyList()
+    }
+}
 
 enum class SpatialSessionFilesTab { Changes, Browse }
 

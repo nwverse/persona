@@ -234,13 +234,9 @@ internal class SpatialServerEventDispatcher(
                         val merged = SpatialParityCodecs.mergeSessionItems(current.itemsBySession[key].orEmpty(), event.items)
                         val nextLoads = if (authoritativeBacklog) {
                             current.itemsLoadBySession + (
-                                key to SessionItemsLoadState(
-                                    anchored = true,
-                                    partial = false,
-                                    errorKind = null,
-                                    errorMessage = null,
-                                    retrying = false,
-                                    autoRetryPending = false,
+                                key to SpatialTranscriptPagingModel.applyLiveBacklogLoadState(
+                                    prev = current.itemsLoadBySession[key],
+                                    mergedItems = merged,
                                 )
                             )
                         } else {
