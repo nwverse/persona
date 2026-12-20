@@ -513,6 +513,7 @@ A feature flag means the implementation supports it; `tls` does not mean the lis
 `session_start_service_tier` is a hub feature and an optional node capability for the native Codex tier on New Agent starts (see "Agent start speed").
 `codex_readonly_network_v1` is a hub feature and an optional node capability indicating that the node runs Codex read-only turns in the native `readOnly` sandbox with `networkAccess: true` (allowing loopback reporting to the node and read-only HTTPS access while disk writes remain kernel-denied) and approval policy `never`. Older nodes omit it and retain their conservative non-networked read-only mapping without loosening permissions.
 `session_host_v1` is a hub feature and an optional node capability indicating that the node hosts every running session in an independent SessionHost process (`server/internal/sessionhost`) and performs hot updates via the `persona.handover/v2` state machine without waiting for idle, reporting handover verification details in `node.info.handover`. During the node's `switching` handover window, the devices manager queues `session.send` and `assistant.send` requests within bounded wait and capacity limits and forwards them seamlessly once handover completes. Older nodes (including pre-handshake nodes) omit `session_host_v1` and remain on the isolated legacy deploy path (`server/internal/devices/deploy_legacy.go`) without loosening compatibility or verification checks.
+`machine.capability_manifest` is a hub feature and an optional node capability advertising the read-only `machine.capability_manifest` node RPC, `GET /api/v1/assistant/machine-capabilities` (scoped under `machines.read`), report-only fleet capability drift in `/api/v1/health/deep` and `personad hub doctor`, and opt-in declarative placement constraints (`required_clis`, `required_repo_origin`, `required_egress_class`, `required_skill_fingerprint`; default `observe` mode with zero exclusion). Older nodes omit the capability and remain unaffected for unconstrained placement.
 
 `session_start_speed` (a per-node capability) indicates that node's `session.start` and `session.start.work` can carry `speed`: a new terminal Codex or Claude Code Agent's explicit start speed. Faster choices toward a node without it return `409 node_outdated`; omitted and `standard` keep the old behavior (see "Agent start speed").
 `session_start_model_aliases` (a per-node capability) indicates that node's `session.start` and `session.start.work` can carry `model_aliases` for a new Claude Code terminal session. A nonempty object toward a node without it returns `409 node_outdated` instead of starting on the launcher's models (see "Per-start Claude model aliases" below).
@@ -9388,8 +9389,11 @@ the current Manager cannot serve the contract.
   right-hand workspace's New tab, `core/shell.side-workspace-new-tab`: its +, its page of what the conversation can
   open and the New tab left when the last tab closes (Settings › Labs › Right-hand workspace, `docs/web/web.md`).
   These entries bind only Web. The remaining entries default to `pinned` at both widths.
-  `core/message.process-blocks` recommends thinking, work steps, the answer body, turn sources and changed files in
-  that order. All five default to `pinned` at both widths. Web has all five blocks. iOS and iPadOS have thinking,
+  `core/message.process-blocks` recommends the background-activity fold switch, thinking, work steps, the answer body, turn sources and changed files in
+  that order. The background-activity leaf (`core/message.background-activity`, #36137) defaults to `hidden` at both widths on every host
+  (Web, iOS, macOS, Android, HarmonyOS) and accepts only `hidden` (folded by default) or `pinned` (fully expanded); it is bridged to
+  `assistant.main_background_folded` as the single source of truth, see `docs/assistant/assistant.md` "Background rounds". All five
+  vertical blocks default to `pinned` at both widths. Web has all five blocks. iOS and iPadOS have thinking,
   work steps, the answer body and changed files. The native macOS transcript has the answer body.
   Clients use the answer body's placement for ordering and keep the reply visible under host protection. They keep
   tool execution collapsed by default and apply the existing Changed files after each reply setting.

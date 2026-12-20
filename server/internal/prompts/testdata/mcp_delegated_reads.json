@@ -1537,12 +1537,10 @@
           "minimum": 0
         },
         "supervisor": {
-          "type": "string",
-          "description": "leader; omit=self"
+          "type": "string"
         },
         "preview_parents": {
-          "type": "boolean",
-          "description": "candidates+evidence"
+          "type": "boolean"
         },
         "tasks": {
           "type": "array",
@@ -1634,8 +1632,7 @@
                 "enum": [
                   "fixed",
                   "flexible"
-                ],
-                "description": "default fixed; flexible=overflow"
+                ]
               },
               "placement_constraints": {
                 "type": "object",
@@ -1673,6 +1670,22 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "required_clis": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "required_repo_origin": {
+                    "type": "string"
+                  },
+                  "required_egress_class": {
+                    "type": "string"
+                  },
+                  "required_skill_fingerprint": {
+                    "type": "string"
                   }
                 }
               },
@@ -1857,12 +1870,10 @@
                 "enum": [
                   "worker",
                   "leader"
-                ],
-                "description": "leader starts/reviews workers"
+                ]
               },
               "ultracode": {
-                "type": "boolean",
-                "description": "large tasks; not in prompt"
+                "type": "boolean"
               },
               "agy_mode": {
                 "type": "string",
@@ -1873,8 +1884,7 @@
                 ]
               },
               "multi_issue_report": {
-                "type": "boolean",
-                "description": "needs findings"
+                "type": "boolean"
               },
               "readonly": {
                 "type": "boolean"
@@ -2054,12 +2064,10 @@
           "minimum": 0
         },
         "supervisor": {
-          "type": "string",
-          "description": "leader; omit=self"
+          "type": "string"
         },
         "preview_parents": {
-          "type": "boolean",
-          "description": "candidates+evidence"
+          "type": "boolean"
         },
         "tasks": {
           "type": "array",
@@ -2151,8 +2159,7 @@
                 "enum": [
                   "fixed",
                   "flexible"
-                ],
-                "description": "default fixed; flexible=overflow"
+                ]
               },
               "placement_constraints": {
                 "type": "object",
@@ -2190,6 +2197,22 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "required_clis": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "required_repo_origin": {
+                    "type": "string"
+                  },
+                  "required_egress_class": {
+                    "type": "string"
+                  },
+                  "required_skill_fingerprint": {
+                    "type": "string"
                   }
                 }
               },
@@ -2374,12 +2397,10 @@
                 "enum": [
                   "worker",
                   "leader"
-                ],
-                "description": "leader starts/reviews workers"
+                ]
               },
               "ultracode": {
-                "type": "boolean",
-                "description": "large tasks; not in prompt"
+                "type": "boolean"
               },
               "agy_mode": {
                 "type": "string",
@@ -2390,8 +2411,7 @@
                 ]
               },
               "multi_issue_report": {
-                "type": "boolean",
-                "description": "needs findings"
+                "type": "boolean"
               },
               "readonly": {
                 "type": "boolean"
@@ -2571,12 +2591,10 @@
           "minimum": 0
         },
         "supervisor": {
-          "type": "string",
-          "description": "leader; omit=self"
+          "type": "string"
         },
         "preview_parents": {
-          "type": "boolean",
-          "description": "candidates+evidence"
+          "type": "boolean"
         },
         "tasks": {
           "type": "array",
@@ -2668,8 +2686,7 @@
                 "enum": [
                   "fixed",
                   "flexible"
-                ],
-                "description": "default fixed; flexible=overflow"
+                ]
               },
               "placement_constraints": {
                 "type": "object",
@@ -2707,6 +2724,22 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "required_clis": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "required_repo_origin": {
+                    "type": "string"
+                  },
+                  "required_egress_class": {
+                    "type": "string"
+                  },
+                  "required_skill_fingerprint": {
+                    "type": "string"
                   }
                 }
               },
@@ -2891,12 +2924,10 @@
                 "enum": [
                   "worker",
                   "leader"
-                ],
-                "description": "leader starts/reviews workers"
+                ]
               },
               "ultracode": {
-                "type": "boolean",
-                "description": "large tasks; not in prompt"
+                "type": "boolean"
               },
               "agy_mode": {
                 "type": "string",
@@ -2907,8 +2938,7 @@
                 ]
               },
               "multi_issue_report": {
-                "type": "boolean",
-                "description": "needs findings"
+                "type": "boolean"
               },
               "readonly": {
                 "type": "boolean"
