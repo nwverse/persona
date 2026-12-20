@@ -174,6 +174,7 @@ export interface XiaoYiMeetingTargetSelection {
   meeting?: XiaoYiMeetingOccurrence;
   action: 'join' | 'skip' | '';
   redacted: boolean;
+  transportProvider: string;
   errorCode:
     | 'xy2_meeting_not_found'
     | 'xy2_meeting_ambiguous'
@@ -792,9 +793,10 @@ export function formatWatchesSummary(
 
 const XIAOYI_SENSITIVE_PATTERNS: readonly RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._\-]{8,}/i,
+  /\bAuthorization\s*[:=]\s*(?:Basic|Bearer|Digest|Token)\s+\S+/i,
   /\bsk-[A-Za-z0-9_\-]{8,}/i,
   /\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{8,}/i,
-  /["']?(?:token|password|pwd|passcode|secret|apikey|api_key|access_token|refresh_token|client_secret|cookie)["']?\s*[:=]\s*\S+/i,
+  /["']?(?:x[-_]?)?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|auth[-_]?token|session[-_]?token|token|password|passwd|pwd|passcode|secret|cookie|authorization)["']?\s*[:=]\s*\S+/i,
   /https?:\/\/[^/\s:@]+:[^/\s@]+@/i,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/i
 ];
@@ -1088,7 +1090,7 @@ export function selectXiaoYiMeetingTarget(
   const displayQuery = rawMeetingId || rawBookingId || reqTitle || reqFree;
 
   if (cleanAction !== 'join' && cleanAction !== 'skip') {
-    return { ok: false, action: '', redacted: false, errorCode: 'xy2_meeting_invalid_action', target: displayQuery };
+    return { ok: false, action: '', redacted: false, transportProvider: '', errorCode: 'xy2_meeting_invalid_action', target: displayQuery };
   }
   const action: 'join' | 'skip' = cleanAction === 'skip' ? 'skip' : 'join';
   const effectiveNow = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
@@ -1108,7 +1110,7 @@ export function selectXiaoYiMeetingTarget(
 
   // Reject malformed explicit IDs immediately without falling back to title matching.
   if ((rawMeetingId.length > 0 && !reqMeetingId) || (rawBookingId.length > 0 && !reqBookingId)) {
-    return { ok: false, action: action, redacted: true, errorCode: 'xy2_meeting_not_found', target: '' };
+    return { ok: false, action: action, redacted: true, transportProvider: '', errorCode: 'xy2_meeting_not_found', target: '' };
   }
 
   let matched: XiaoYiMeetingOccurrence | undefined;
@@ -1124,9 +1126,9 @@ export function selectXiaoYiMeetingTarget(
     if (idMatches.length === 1) {
       matched = idMatches[0];
     } else if (idMatches.length > 1) {
-      return { ok: false, action: action, redacted: true, errorCode: 'xy2_meeting_ambiguous', target: '' };
+      return { ok: false, action: action, redacted: true, transportProvider: '', errorCode: 'xy2_meeting_ambiguous', target: '' };
     } else {
-      return { ok: false, action: action, redacted: false, errorCode: 'xy2_meeting_not_found', target: '' };
+      return { ok: false, action: action, redacted: false, transportProvider: '', errorCode: 'xy2_meeting_not_found', target: '' };
     }
   } else if (reqTitle) {
     const lowered = reqTitle.toLowerCase();
@@ -1135,7 +1137,7 @@ export function selectXiaoYiMeetingTarget(
     );
     if (titleMatches.length === 1) matched = titleMatches[0];
     else if (titleMatches.length > 1) {
-      return { ok: false, action: action, redacted: false, errorCode: 'xy2_meeting_ambiguous', target: reqTitle };
+      return { ok: false, action: action, redacted: false, transportProvider: '', errorCode: 'xy2_meeting_ambiguous', target: reqTitle };
     }
   } else if (reqFree) {
     const safeFreeId = sanitizeXiaoYiId(reqFree);
@@ -1147,7 +1149,7 @@ export function selectXiaoYiMeetingTarget(
     if (exactMatches.length === 1) {
       matched = exactMatches[0];
     } else if (exactMatches.length > 1) {
-      return { ok: false, action: action, redacted: true, errorCode: 'xy2_meeting_ambiguous', target: '' };
+      return { ok: false, action: action, redacted: true, transportProvider: '', errorCode: 'xy2_meeting_ambiguous', target: '' };
     } else {
       const lowered = reqFree.toLowerCase();
       const titleMatches = eligible.filter((m: XiaoYiMeetingOccurrence): boolean =>
@@ -1155,17 +1157,17 @@ export function selectXiaoYiMeetingTarget(
       );
       if (titleMatches.length === 1) matched = titleMatches[0];
       else if (titleMatches.length > 1) {
-        return { ok: false, action: action, redacted: false, errorCode: 'xy2_meeting_ambiguous', target: reqFree };
+        return { ok: false, action: action, redacted: false, transportProvider: '', errorCode: 'xy2_meeting_ambiguous', target: reqFree };
       }
     }
   } else {
     // Targetless default selection aligned with summarizeXiaoYiNextMeetings(), failing closed on ties / multiple live.
     if (eligible.length === 0) {
-      return { ok: false, action: action, redacted: false, errorCode: 'xy2_meeting_not_found', target: '' };
+      return { ok: false, action: action, redacted: false, transportProvider: '', errorCode: 'xy2_meeting_not_found', target: '' };
     }
     const live = eligible.filter((m: XiaoYiMeetingOccurrence): boolean => Math.floor(m.startMs) <= effectiveNow);
     if (live.length > 1) {
-      return { ok: false, action: action, redacted: true, errorCode: 'xy2_meeting_ambiguous', target: '' };
+      return { ok: false, action: action, redacted: true, transportProvider: '', errorCode: 'xy2_meeting_ambiguous', target: '' };
     }
     if (live.length === 1) {
       matched = live[0];
@@ -1177,14 +1179,14 @@ export function selectXiaoYiMeetingTarget(
       }
       const earliest = eligible.filter((m: XiaoYiMeetingOccurrence): boolean => Math.floor(m.startMs) === minStart);
       if (earliest.length > 1) {
-        return { ok: false, action: action, redacted: true, errorCode: 'xy2_meeting_ambiguous', target: '' };
+        return { ok: false, action: action, redacted: true, transportProvider: '', errorCode: 'xy2_meeting_ambiguous', target: '' };
       }
       matched = earliest[0];
     }
   }
 
   if (!matched) {
-    return { ok: false, action: action, redacted: false, errorCode: 'xy2_meeting_not_found', target: displayQuery };
+    return { ok: false, action: action, redacted: false, transportProvider: '', errorCode: 'xy2_meeting_not_found', target: displayQuery };
   }
 
   const redacted = isXiaoYiMeetingRedacted(matched, restrictedIds, locked);
@@ -1194,11 +1196,11 @@ export function selectXiaoYiMeetingTarget(
 
   if (action === 'skip') {
     if (!canonicalId || !canonicalBookingId || matched.canSkip !== true) {
-      return { ok: false, action: 'skip', redacted: redacted, errorCode: 'xy2_meeting_not_skippable', target: displayTarget };
+      return { ok: false, action: 'skip', redacted: redacted, transportProvider: '', errorCode: 'xy2_meeting_not_skippable', target: displayTarget };
     }
   } else {
     if (!canonicalId || matched.canJoin !== true) {
-      return { ok: false, action: 'join', redacted: redacted, errorCode: 'xy2_meeting_not_joinable', target: displayTarget };
+      return { ok: false, action: 'join', redacted: redacted, transportProvider: '', errorCode: 'xy2_meeting_not_joinable', target: displayTarget };
     }
   }
 
@@ -1221,6 +1223,7 @@ export function selectXiaoYiMeetingTarget(
     meeting: normalizedMatch,
     action: action,
     redacted: redacted,
+    transportProvider: (matched.provider || '').trim(),
     errorCode: '',
     target: displayTarget
   };
@@ -1316,10 +1319,18 @@ export function summarizeXiaoYiSwarmStatus(
   };
 }
 
+/** Shared capture-target normalization used by both planner and Intent error paths. */
+export function normalizeXiaoYiCaptureTarget(rawTarget: string = 'todo'): 'todo' | 'draft' {
+  const loweredTarget = (rawTarget || 'todo').trim().toLowerCase();
+  return loweredTarget === 'draft' || loweredTarget === '草稿' || loweredTarget === '下書き'
+    ? 'draft'
+    : 'todo';
+}
+
 /**
  * Plan a quick voice capture into either a personal to-do or a non-auto-sending draft handoff.
- * Requires the device to be unlocked; detects credentials before truncation; never embeds
- * sensitive text in a deep-link URI or receipt.
+ * Requires the device to be unlocked; detects credentials before truncation AND after control-char
+ * normalization; never embeds sensitive text in a deep-link URI or receipt.
  */
 export function planXiaoYiVoiceCapture(
   rawText: string,
@@ -1329,13 +1340,16 @@ export function planXiaoYiVoiceCapture(
   profileId: string = '',
   managerId: string = ''
 ): XiaoYiVoiceCapturePlan {
-  const loweredTarget = (rawTarget || 'todo').trim().toLowerCase();
-  const target: 'todo' | 'draft' = loweredTarget === 'draft' || loweredTarget === '草稿' || loweredTarget === '下書き'
-    ? 'draft'
-    : 'todo';
+  const target: 'todo' | 'draft' = normalizeXiaoYiCaptureTarget(rawTarget);
   const safeDest: 'todos' | 'share' = target === 'draft' ? 'share' : 'todos';
-  // Detect credentials BEFORE truncation so clipping never hides a secret.
-  const hasSecret = hasSensitiveXiaoYiText(rawText || '') || hasSensitiveXiaoYiText(rawNotes || '');
+  // Detect credentials BOTH on raw input (pre-truncation) AND after control-char removal.
+  const normText = (rawText || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
+  const normNotes = (rawNotes || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
+  const hasSecret =
+    hasSensitiveXiaoYiText(rawText || '') ||
+    hasSensitiveXiaoYiText(rawNotes || '') ||
+    hasSensitiveXiaoYiText(normText) ||
+    hasSensitiveXiaoYiText(normNotes);
   if (locked) {
     return {
       ok: false,

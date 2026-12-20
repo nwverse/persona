@@ -1,4 +1,5 @@
 import { InsightIntentEntry, InsightIntentEntryExecutor, insightIntent } from '@kit.AbilityKit';
+import { normalizeXiaoYiCaptureTarget } from '../../core/XiaoYiActions';
 import { tr } from '../../design/Strings';
 import { XiaoYiRuntimeContext } from '../XiaoYiRuntimeContext';
 import { PersonaActionResultEntity, errorIntentResult, okIntentResult } from './PersonaIntentEntities';
@@ -61,7 +62,7 @@ export default class QuickVoiceCaptureIntent extends InsightIntentEntryExecutor<
         result.deepLinkUri
       );
     } catch (error) {
-      const dest: 'share' | 'todos' = (this.target || '').toLowerCase() === 'draft' ? 'share' : 'todos';
+      const dest: 'share' | 'todos' = normalizeXiaoYiCaptureTarget(this.target || '') === 'draft' ? 'share' : 'todos';
       const errUri = await hub.scopedErrorDeepLink(dest);
       return errorIntentResult('capture:error', error as Error, errUri);
     } finally {

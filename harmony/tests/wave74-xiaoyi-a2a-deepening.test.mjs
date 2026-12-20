@@ -17,6 +17,7 @@ const {
   buildXiaoYiScopedDeepLink,
   formatXiaoYiError,
   hasSensitiveXiaoYiText,
+  normalizeXiaoYiCaptureTarget,
   planXiaoYiVoiceCapture,
   selectXiaoYiMeetingTarget,
   summarizeXiaoYiNextMeetings,
@@ -298,6 +299,27 @@ test('Wave 74: planXiaoYiVoiceCapture enforces unlock, pre-truncation secret che
   assert.equal(okDraft.ok, true);
   assert.equal(okDraft.autoSend, false);
   assert.equal(parseXiaoYiUri(okDraft.deepLinkUri)?.text, '明天发版前检查测试报告');
+
+  // Extended credential formats + control-char-split keys blocked on draft & redacted on todo
+  for (const cred of [
+    'api-key=exampleCred123',
+    'X-API-Key: exampleCred123',
+    'Authorization: Basic exampleCred123',
+    'a\u0000pi_key=exampleCred123'
+  ]) {
+    const d = planXiaoYiVoiceCapture(cred, 'draft', '', false, 'hub-1', 'mgr-1');
+    assert.equal(d.ok, false, `expected draft refusal for ${cred}`);
+    assert.equal(d.errorCode, 'xiaoyi_needs_screen');
+    assert.equal(d.redacted, true);
+    assert.doesNotMatch(d.deepLinkUri, /exampleCred123|text=/);
+    const t = planXiaoYiVoiceCapture(cred, 'todo', '', false, 'hub-1', 'mgr-1');
+    assert.equal(t.ok, true);
+    assert.equal(t.redacted, true);
+  }
+  assert.equal(normalizeXiaoYiCaptureTarget(' draft '), 'draft');
+  assert.equal(normalizeXiaoYiCaptureTarget('草稿'), 'draft');
+  assert.equal(normalizeXiaoYiCaptureTarget('下書き'), 'draft');
+  assert.equal(normalizeXiaoYiCaptureTarget('todo'), 'todo');
 });
 
 test('Wave 74: A2A grammar, fail-closed recording/capture capabilities, redaction & cancellation', async () => {
@@ -455,6 +477,53 @@ test('Wave 74: runtime HeadlessHubService boundary (POST payloads, lock transiti
 
   // 7. Scoped error deep link keeps active profile/manager
   assert.equal(await okJoin.h.scopedErrorDeepLink('recording'), 'persona://open?dest=recording&profile=hub-1&manager=mgr-1');
+
+  // 8. Cancellation during final pre-POST lock await prevents join POST, skip POST, and todo commit
+  let lockChecks = 0;
+  let cancelOnLock = false;
+  const cancelJoin = makeHub({
+    isDeviceLocked: async () => { lockChecks++; if (lockChecks === 2) cancelOnLock = true; return false; },
+    events: [{ provider: 'zoom', event_id: 'ev-1', title: 'Sync', start: futureStart, end: futureEnd, private: false }]
+  });
+  await assert.rejects(
+    () => cancelJoin.h.manageMeetingJoin('join', { meetingId: 'ev-1' }, undefined, '', undefined, () => cancelOnLock),
+    /xiaoyi_cancelled/
+  );
+  assert.equal(cancelJoin.requests.filter((r) => r.method === 'POST').length, 0);
+  assert.equal(cancelJoin.getClosed(), 1);
+
+  let todoChecks = 0;
+  let todoCancelled = false;
+  let addTodoCalled = false;
+  const cancelTodo = makeHub({
+    isDeviceLocked: async () => { todoChecks++; if (todoChecks === 2) todoCancelled = true; return false; }
+  });
+  cancelTodo.h.addTodo = async () => { addTodoCalled = true; return { id: 't1', title: 'x', deepLinkUri: '' }; };
+  await assert.rejects(
+    () => cancelTodo.h.quickVoiceCapture('Call Alex', 'todo', '', undefined, () => todoCancelled),
+    /xiaoyi_cancelled/
+  );
+  assert.equal(addTodoCalled, false);
+
+  // 9. Redacted private/duplicate/credential-titled meetings STILL send valid provider in join POST while redacting receipts
+  const expiredStart = new Date(Date.now() - 7_200_000).toISOString();
+  const expiredEnd = new Date(Date.now() - 3_600_000).toISOString();
+  const redactedJoinCases = [
+    { label: 'explicit private', events: [{ provider: 'zoom', event_id: 'ev-priv', title: 'Board', start: futureStart, end: futureEnd, private: true }], id: 'ev-priv' },
+    { label: 'expired private dup', events: [
+      { provider: 'zoom', event_id: 'ev-dup', title: 'PublicCopy', start: futureStart, end: futureEnd, private: false },
+      { provider: 'zoom', event_id: ' ev-dup ', title: 'PrivateCopy', start: expiredStart, end: expiredEnd, private: true }
+    ], id: 'ev-dup' },
+    { label: 'credential title', events: [{ provider: 'zoom', event_id: 'ev-cred', title: 'X-API-Key: secretVal', start: futureStart, end: futureEnd, private: false }], id: 'ev-cred' }
+  ];
+  for (const tc of redactedJoinCases) {
+    const hub = makeHub({ isDeviceLocked: async () => false, events: tc.events });
+    const res = await hub.h.manageMeetingJoin('join', { meetingId: tc.id });
+    assert.deepEqual(hub.requests[1].body, { provider: 'zoom', event_id: tc.id }, tc.label);
+    assert.equal(res.redacted, true, tc.label);
+    assert.equal(res.meetingId, '', tc.label);
+    assert.equal(res.title, '', tc.label);
+  }
 });
 
 test('Wave 74: 16-intent catalog (QuickVoiceCapture requiresUnlock=true) & 4-locale i18n parity', () => {

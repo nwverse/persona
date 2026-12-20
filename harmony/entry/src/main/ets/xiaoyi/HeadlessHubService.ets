@@ -1127,11 +1127,13 @@ export class HeadlessHubService {
     }
   }
 
-  async addTodo(title: string, notes: string = ''): Promise<HeadlessTodoResult> {
+  async addTodo(title: string, notes: string = '', isCancelled?: () => boolean): Promise<HeadlessTodoResult> {
     const cleanTitle = title.trim();
     if (!cleanTitle) throw new HeadlessHubFailure('xiaoyi_nothing_to_send');
+    if (isCancelled && isCancelled()) throw new HeadlessHubFailure('xiaoyi_cancelled');
     const conn = await this.openConnection();
     try {
+      if (isCancelled && isCancelled()) throw new HeadlessHubFailure('xiaoyi_cancelled');
       const body = Wire.payload(['title'], [cleanTitle]);
       const cleanNotes = notes.trim();
       if (cleanNotes) body['notes'] = cleanNotes;
@@ -1614,6 +1616,9 @@ export class HeadlessHubService {
       if (prePostLocked) {
         throw new HeadlessHubFailure('xiaoyi_unlock_required');
       }
+      if (isCancelled && isCancelled()) {
+        throw new HeadlessHubFailure('xiaoyi_cancelled');
+      }
       const meeting = picked.meeting;
       const opId = util.generateRandomUUID().toLowerCase();
       if (picked.action === 'skip') {
@@ -1625,7 +1630,8 @@ export class HeadlessHubService {
         }
         await this.requestJson(conn, skipPath, 'POST', skipBody, opId);
       } else {
-        const joinBody = buildMeetingJoinEventRequest(meeting.provider, meeting.id);
+        const requestProvider = picked.transportProvider || meeting.provider;
+        const joinBody = buildMeetingJoinEventRequest(requestProvider, meeting.id);
         if (!joinBody) {
           throw new HeadlessHubFailure('xy2_meeting_not_joinable', conn.host, picked.target);
         }
@@ -1760,6 +1766,9 @@ export class HeadlessHubService {
     if (preCommitLocked) {
       throw new HeadlessHubFailure('xiaoyi_unlock_required');
     }
+    if (isCancelled && isCancelled()) {
+      throw new HeadlessHubFailure('xiaoyi_cancelled');
+    }
     if (plan.target === 'draft') {
       return {
         target: 'draft',
@@ -1770,9 +1779,9 @@ export class HeadlessHubService {
         deepLinkUri: plan.deepLinkUri
       };
     }
-    const saved = await this.addTodo(plan.title, plan.notes);
+    const saved = await this.addTodo(plan.title, plan.notes, isCancelled);
     const postLocked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
-    const finalRedacted = plan.redacted || postLocked;
+    const finalRedacted = plan.redacted || postLocked || hasSensitiveXiaoYiText(saved.title);
     return {
       target: 'todo',
       id: finalRedacted ? '' : saved.id,
