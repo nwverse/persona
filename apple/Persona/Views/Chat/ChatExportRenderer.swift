@@ -1016,7 +1016,7 @@ struct ExportMathText: View {
     var body: some View {
         segments.reduce(Text(verbatim: "")) { $0 + $1 }
             .font(Theme.Font.secondary)
-            .formulaBaselines()
+            .textRenderer(InlineFormulaBaselines()) // it holds formulas
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1030,7 +1030,7 @@ struct ExportMathText: View {
             out.append(words(rest[..<open.lowerBound]))
             let tex = String(rest[hit.upperBound..<close]).removingPercentEncoding ?? ""
             if let img = MarkdownRenderer.shared.cached(.inlineMath, tex, dark: false, points: ExportRenderedFence.textPoints) {
-                // On the words' baseline (`InlineFormula`, `formulaBaselines()` above).
+                // On the words' baseline (`InlineFormula`, `InlineFormulaBaselines` above).
                 out.append(Text(InlineFormula.lineImage(img, points: ExportRenderedFence.textPoints)))
             } else {
                 out.append(Text(verbatim: tex).font(Theme.Font.code))

@@ -100,6 +100,13 @@ struct InlineMathBaselineTests {
         #expect((try? WebKitMarkdownRenderPage.bounds(from: [64, 64, 20, 24, 80] as [NSNumber]).get()) == nil)
     }
 
+    @Test func onlyRepliesWithFormulasAreDrawnByTheFormulaRenderer() {
+        #expect(AssistantRowText("每个格点记作 $L_i$，预算是 \\(B_{kv}\\)。").drawsFormulas)
+        #expect(!AssistantRowText("费用大约 $5 到 $10 一个月（这不是公式）。").drawsFormulas)
+        #expect(!AssistantRowText("No formula here, only `code` and **bold**.").drawsFormulas)
+        #expect(InlineFormula.mayBeIn("the share \\(a\\) is") && InlineFormula.mayBeIn("$x$") && !InlineFormula.mayBeIn("plain words"))
+    }
+
     @Test func formulasAreDrawnAtTheReadingSize() {
         let chosen = AppModel.shared.textSize
         defer { AppModel.shared.textSize = chosen }
@@ -134,7 +141,7 @@ struct InlineMathBaselineTests {
                     + Text(InlineFormula.lineImage(formula, points: points)).foregroundStyle(mark)
                     + Text(verbatim: "H").foregroundStyle(words)).font(font)
         // Room under the line, as a column of text has below a line: the picture only holds the view's own frame.
-        guard let set = Pixels(render(line.formulaBaselines().padding(.bottom, points))),
+        guard let set = Pixels(render(line.formulaBaselines().environment(\.drawsFormulas, true).padding(.bottom, points))),
               let alone = Pixels(render(Text(verbatim: "HH").font(font).padding(.bottom, points))) else { return nil }
         // The formula's H: its columns from the first marked one to the first without a mark.
         guard let first = (0..<set.width).first(where: { x in (0..<set.height).contains { set.isMark(x, $0) } }) else { return nil }

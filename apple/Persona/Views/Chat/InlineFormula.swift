@@ -171,7 +171,7 @@ nonisolated enum InlineFormula {
 
 /// Draws lines of text with their inline formulas on the baseline (`InlineFormula`): a picture the size of a formula's
 /// is drawn as much lower as the formula reaches under its baseline. The layout stays SwiftUI's, the line as tall as
-/// before. On the views whose words may hold formulas (`formulaBaselines()`).
+/// before. Only where words hold formulas (`formulaBaselines()`, `drawsFormulas`).
 nonisolated struct InlineFormulaBaselines: TextRenderer {
     var displayPadding: EdgeInsets { EdgeInsets(top: 0, leading: 0, bottom: InlineFormula.deepest, trailing: 0) }
 
@@ -202,7 +202,30 @@ nonisolated struct InlineFormulaBaselines: TextRenderer {
     }
 }
 
+extension InlineFormula {
+    /// Whether text may hold an inline formula: a `$` or a `\(` (a price too). For text still being written, which is not
+    /// rewritten yet; a written message asks its Markdown (`AssistantRowText.drawsFormulas`).
+    static func mayBeIn(_ text: String) -> Bool { text.contains("$") || text.contains("\\(") }
+}
+
+extension EnvironmentValues {
+    /// Set by a chat message whose words hold an inline formula (`AssistantRowText.drawsFormulas`, a streaming reply):
+    /// its blocks are drawn by `InlineFormulaBaselines`. Off everywhere else, where text is drawn as SwiftUI draws it: a
+    /// custom renderer costs every paragraph it is on (a long one took about 2.5 times as long to draw, measured in a
+    /// Debug build), and most replies have no formula.
+    @Entry var drawsFormulas = false
+}
+
 extension View {
-    /// Its text drawn with inline formulas on the baseline (`InlineFormulaBaselines`).
-    func formulaBaselines() -> some View { textRenderer(InlineFormulaBaselines()) }
+    /// Its text drawn with inline formulas on the baseline (`InlineFormulaBaselines`), in a message that sets
+    /// `drawsFormulas`; otherwise as it was.
+    func formulaBaselines() -> some View { modifier(FormulaBaselines()) }
+}
+
+private struct FormulaBaselines: ViewModifier {
+    @Environment(\.drawsFormulas) private var on
+
+    func body(content: Content) -> some View {
+        if on { content.textRenderer(InlineFormulaBaselines()) } else { content }
+    }
 }
