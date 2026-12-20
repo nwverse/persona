@@ -1,10 +1,12 @@
 import { t } from "../i18n";
+import { errorText } from "../lib/api";
+import { saveConversationOrder } from "../lib/conversation-order-save";
 import {
   DIRECTIONS_MAX_VISIBLE_DEFAULT, DIRECTIONS_MAX_VISIBLE_PRESETS, setDirectionsMaxVisible, useDirectionsMaxVisible,
 } from "../lib/sidebar-directions";
 import {
-  isDefaultRowDisplay, resetSidebarRowDisplay, restoreSidebarRowDisplay, toggleSidebarRowDisplayOption,
-  useSidebarRowDisplay,
+  DEFAULT_ROW_DISPLAY, isDefaultRowDisplay, resetSidebarRowDisplay, restoreSidebarRowDisplay,
+  toggleSidebarRowDisplayOption, useSidebarRowDisplay,
 } from "../lib/sidebar-display";
 import {
   DIRECTIONS_ORDER_DEFAULT,
@@ -19,9 +21,10 @@ import {
   type DirectionsOrder,
   type SidebarTimeSortMode,
 } from "../lib/sidebar-time-sort";
+import { getState, useStore } from "../lib/store";
 import { publicPlacementsSnapshot } from "../lib/ui-placements-client";
 import { Menu, toast, type MenuItem } from "../ui/atoms";
-import { SIDEBAR_ROW_META_DESCRIPTORS as rows, saveDisplayEdits, useDisplayLayout, visibilityEdit } from "./display-placement-edits";
+import { saveDisplayEdits, sidebarRowOptions, useDisplayLayout, visibilityEdit } from "./display-placement-edits";
 import { projectSidebarConversations, SIDEBAR_CONVERSATIONS_REGION } from "./sidebar-placements";
 
 const directionsOrderLabel = (value: DirectionsOrder) => t(`ui-look.directions_order_${value}`);
@@ -35,10 +38,14 @@ export function SidebarRowDisplayMenu({
   onClose: () => void;
 }) {
   const layout = useDisplayLayout();
+  const rows = sidebarRowOptions(layout);
   const prefs = useSidebarRowDisplay(layout && projectSidebarConversations(layout.base, layout.formFactor).rowDisplay);
   const maxDirections = useDirectionsMaxVisible();
   const directionsOrder = useDirectionsOrder();
   const timeSort = useSidebarTimeSort();
+  const savedOrder = useStore((s) => (s.readOnlySession ? undefined : s.assistant?.conversation_order));
+  const activeManualOrder = savedOrder?.length ? savedOrder : undefined;
+  const hasManualOrder = Boolean(activeManualOrder);
   const directionOptions: readonly number[] = (DIRECTIONS_MAX_VISIBLE_PRESETS as readonly number[]).includes(maxDirections)
     ? DIRECTIONS_MAX_VISIBLE_PRESETS
     : [...DIRECTIONS_MAX_VISIBLE_PRESETS, maxDirections].sort((left, right) => left - right);
@@ -48,6 +55,8 @@ export function SidebarRowDisplayMenu({
     const prevMaxDirections = maxDirections;
     const prevDirectionsOrder = directionsOrder;
     const prevTimeSort = timeSort;
+    const prevOrder = activeManualOrder ? [...activeManualOrder] : [];
+    const prevManager = getState().assistant?.manager;
     const resetLocal = () => {
       setDirectionsMaxVisible(DIRECTIONS_MAX_VISIBLE_DEFAULT);
       setDirectionsOrder(DIRECTIONS_ORDER_DEFAULT);
@@ -58,16 +67,45 @@ export function SidebarRowDisplayMenu({
       setDirectionsOrder(prevDirectionsOrder);
       setSidebarTimeSort(prevTimeSort);
     };
+    const restoreOrder = () => {
+      if (!prevOrder.length) return;
+      const current = getState().assistant;
+      if (current?.manager !== prevManager || current?.conversation_order?.length) {
+        toast(t("conversation-order.order_undo_stale"), "info");
+        return;
+      }
+      void saveConversationOrder(prevOrder).catch((error) => {
+        toast(t("conversation-order.order_save_failed", { error: errorText(error) }), "error");
+      });
+    };
+    if (prevOrder.length) {
+      try {
+        await saveConversationOrder([]);
+      } catch (error) {
+        toast(t("conversation-order.order_save_failed", { error: errorText(error) }), "error");
+        return;
+      }
+    }
     let undo = () => {
       restoreSidebarRowDisplay(prefs);
       restoreLocal();
+      restoreOrder();
     };
     if (layout) {
-      const saved = isDefaultRowDisplay(prefs) ? null : await saveDisplayEdits(layout, rows.map((row) => edit(row.placementId, true)));
-      if (!isDefaultRowDisplay(prefs) && !saved) return;
+      const saved = isDefaultRowDisplay(prefs) ? null : await saveDisplayEdits(layout, rows.map((row) => edit(row.placementId, DEFAULT_ROW_DISPLAY[row.key])));
+      if (!isDefaultRowDisplay(prefs) && !saved) {
+        if (prevOrder.length) {
+          const current = getState().assistant;
+          if (current?.manager === prevManager && !current?.conversation_order?.length) {
+            void saveConversationOrder(prevOrder).catch(() => {});
+          }
+        }
+        return;
+      }
       resetLocal();
       undo = () => {
         restoreLocal();
+        restoreOrder();
         if (!saved) return;
         const base = publicPlacementsSnapshot();
         const owner = layout.base.layout.owner;
@@ -86,7 +124,8 @@ export function SidebarRowDisplayMenu({
   const isAllDefault = isDefaultRowDisplay(prefs)
     && maxDirections === DIRECTIONS_MAX_VISIBLE_DEFAULT
     && directionsOrder === DIRECTIONS_ORDER_DEFAULT
-    && isDefaultTimeSort(timeSort);
+    && isDefaultTimeSort(timeSort)
+    && !hasManualOrder;
   const items: MenuItem[] = [
     ...rows.map(({ key, labelKey, icon, placementId }) => ({
       key, label: t(labelKey), icon, checkbox: true, checked: prefs[key], keepOpen: true,

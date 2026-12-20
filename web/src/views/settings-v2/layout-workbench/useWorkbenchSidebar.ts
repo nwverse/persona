@@ -7,6 +7,7 @@ import { useLoadedExtensionSlot } from "../../../lib/extension-slots";
 import { useChosenManager } from "../../../lib/manager-choice";
 import { useMessagesHome } from "../../../lib/messages-home";
 import {
+  DEFAULT_ROW_DISPLAY,
   isProtectedNavPage,
   resetHiddenNavPages,
   resetSidebarRowDisplay,
@@ -20,19 +21,8 @@ import {
   type SidebarRowDisplayKey,
 } from "../../../lib/sidebar-display";
 import { useSidebarIconMode } from "../../../lib/sidebar-icons";
-import {
-  addPageGroup,
-  arrangeSections,
-  movePage,
-  pageKey as canonicalPageKey,
-  readSidebarOmitted,
-  removePageGroup,
-  renamePageGroup,
-  placePage,
-  sidebarPageEnabled,
-  useSidebarOmitted,
-  type SidebarPrefs,
-} from "../../../lib/sidebar-pages";
+import { arrangeSections, pageKey as canonicalPageKey, readSidebarOmitted, removePageGroup, placePage, sidebarPageEnabled, useSidebarOmitted, type SidebarPrefs } from "../../../lib/sidebar-pages";
+import { addPageGroup, movePage, renamePageGroup } from "../../../lib/sidebar-page-more";
 import { useLoadedStarredCount, useStarredSetting } from "../../../lib/starred-summary";
 import { patchSidebarVisibility } from "../../../lib/start-page";
 import { useStore } from "../../../lib/store";
@@ -247,7 +237,7 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
   }, [localHiddenPages, pagesByKey, sharedOmittedPages, unmaskedArrangement]);
 
   const localHiddenRowEntries = useMemo(
-    () => SIDEBAR_ROW_META_DESCRIPTORS.filter((entry) => !localRowDisplay[entry.key]),
+    () => SIDEBAR_ROW_META_DESCRIPTORS.filter((entry) => DEFAULT_ROW_DISPLAY[entry.key] && !localRowDisplay[entry.key]),
     [localRowDisplay],
   );
 

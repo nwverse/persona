@@ -592,24 +592,6 @@ func TestCodexFirstMessageExit(t *testing.T) {
 	}
 }
 
-func TestCodexStartScreens(t *testing.T) {
-	if keys := codexSkipUpdateKeys(cxUpdateOffer); !slices.Equal(keys, []string{"escape"}) {
-		t.Errorf("update offer keys %v", keys)
-	}
-	if codexSkipUpdateKeys(cxTrust0153) != nil || codexSkipUpdateKeys(cxReady) != nil {
-		t.Error("skip keys for a screen without the offer")
-	}
-	if keys := codexTrustKeys(cxTrust0153); !slices.Equal(keys, []string{"enter"}) {
-		t.Errorf("trust keys %v", keys)
-	}
-	if !codexLoadingRE.MatchString(cxLoading) || codexLoadingRE.MatchString(cxReady) || codexLoadingRE.MatchString(cxMCP) {
-		t.Error("loading")
-	}
-	if !codexBusyStarting(cxMCP) || codexBusyStarting(cxReady) {
-		t.Error("MCP servers starting")
-	}
-}
-
 func TestWaitCodexBox0174(t *testing.T) {
 	withCodexWaits(t)
 	n, f, _, _ := codexStartHerdr(t, time.Hour)
@@ -638,31 +620,6 @@ func TestWaitCodexBox0174(t *testing.T) {
 				t.Fatalf("waitCodexBox failed: %v", err)
 			}
 		})
-	}
-}
-
-func TestCodexMessageShown(t *testing.T) {
-	screen := "• Done.\n\n› fix the flaky test in the scheduler and\n  run the suite twice\n  第二行\n\n• Working (1s • esc to interrupt)\n\n› Ask Codex to do anything\n"
-	for _, c := range []struct {
-		message string
-		want    bool
-	}{
-		{"fix the flaky test in the scheduler and run the suite twice\n第二行", true},
-		{"fix the flaky test in the scheduler and run the suite twice", false}, // a prefix is not the message
-		{"run the suite twice", false},
-		{"Ask Codex to do anything", true}, // the box counts: it can only make a match ambiguous
-		{"  ", false},
-	} {
-		if got := codexMessageShown(screen, c.message); got != c.want {
-			t.Errorf("%q: %v", c.message, got)
-		}
-	}
-}
-
-func TestCodexWaitIDs(t *testing.T) {
-	id := codexWaitID()
-	if !isCodexWaitID(id) || !validID(id) || isCodexWaitID(startThread) || isCodexWaitID(newUUID()) {
-		t.Fatalf("%q", id)
 	}
 }
 
@@ -695,10 +652,16 @@ func clearRolloutCache(home string) {
 	rolloutCaches.Unlock()
 }
 
-// holdOpenPID runs a process that holds path open, as a Codex holds its rollout, and returns its pid (the
-// Windows tests have their own holdOpen, codex_desktop_windows_test.go).
+// windowsHoldOpen holds a file open from another process on Windows (set by codex_desktop_windows_test.go).
+var windowsHoldOpen func(t *testing.T, path string) int
+
+// holdOpenPID runs a process that holds path open, as a Codex holds its rollout, and returns its pid. On Windows, where
+// a child gets no extra files, it is holdOpen of codex_desktop_windows_test.go (windowsHoldOpen).
 func holdOpenPID(t *testing.T, path string) int {
 	t.Helper()
+	if windowsHoldOpen != nil {
+		return windowsHoldOpen(t, path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)

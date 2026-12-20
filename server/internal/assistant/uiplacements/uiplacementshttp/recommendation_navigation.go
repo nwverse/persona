@@ -51,6 +51,7 @@ func globalNavigationBuckets() []assistantwire.UIPlacementBucket {
 				web("core/navigation.conversation-row-origin", pinned),
 				web("core/navigation.conversation-row-timestamp", pinned),
 				web("core/navigation.conversation-row-secondary-hints", pinned),
+				hostedPlacement("core/navigation.conversation-row-direction-badge", hidden, "web", "android", "harmony", "ios", "macos"),
 			},
 		},
 		{
@@ -111,6 +112,14 @@ func globalNavigationBuckets() []assistantwire.UIPlacementBucket {
 				web("core/usage.pinned-bar", pinned),
 				web("core/usage.reset-timeline", pinned),
 				web("core/usage.unconnected", pinned),
+			},
+		},
+		{
+			// The Web right-hand workspace's New tab (#35847, Settings › Labs › Right-hand workspace): + after its tabs and
+			// the page of what the conversation can open there. Shown wherever the trial is on, which is off by default.
+			Scope: "global", RegionID: "core/shell.side-workspace",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/shell.side-workspace-new-tab", pinned),
 			},
 		},
 		{

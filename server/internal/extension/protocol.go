@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/nwverse/persona/server/internal/browsersite"
+	"github.com/nwverse/persona/server/internal/extension/negotiation"
 )
 
 // Protocol is the version of the process plugin protocol: the hub sends it with initialize, the program answers with
@@ -65,8 +68,9 @@ const (
 	CodeNoContribution   = "no_contribution"
 	CodePermissionDenied = "permission_denied"
 	// CodeBrowserSiteDenied: browser.run tried to navigate an extension task space to an origin not in
-	// permissions.browser.sites. Data carries {"origin":"https://…"}.
-	CodeBrowserSiteDenied = "browser_site_denied"
+	// permissions.browser.sites. Data carries {"origin":"https://…"}. The wire-stable value is owned by the
+	// browsersite leaf so the node module emits the identical code without importing this core package.
+	CodeBrowserSiteDenied = browsersite.CodeDenied
 	// CodeBrowserSiteGuardUnavailable: the paired node cannot enforce an extension's declared browser sites, so
 	// browser.run is refused rather than silently running without the allowlist.
 	CodeBrowserSiteGuardUnavailable = "browser_site_guard_unavailable"
@@ -210,6 +214,9 @@ type InitializeResult struct {
 	ID          string                     `json:"id"`
 	Version     string                     `json:"version"`
 	Contributes map[string]json.RawMessage `json:"contributes,omitempty"`
+	// HostCapabilities is the extension's explicit declaration of host features it supports. Nil means an older peer
+	// with no declaration; a non-nil empty list opts into negotiation without claiming any capability.
+	HostCapabilities negotiation.Set `json:"host_capabilities,omitempty"`
 	// UIPageCancellation negotiates request-ID scoped rpc.cancel for page lifecycle calls only.
 	UIPageCancellation int `json:"ui_page_cancellation,omitempty"`
 }

@@ -188,7 +188,7 @@ func (s *Service) checkPRDeployment(ctx context.Context, pr string, checkMerge b
 		r = s.compareGitHub(ctx, repo, number, hub)
 		cacheable = !errors.Is(r.Err, errGitHubUnconfigured)
 		if hasList && (r.State == deployUnknown || r.State == deployUnverified) {
-			r.State = deployNotIn // as far as the file goes, not deployed
+			r.State, r.Err = l.ResolveUncertainDeploy(ctx, s.forge(), repo, r.State, r.Merge, r.Err)
 		}
 	}
 	if cacheable {
@@ -387,7 +387,7 @@ type deployWatch struct {
 // deployWatchMost is how long a held task is watched for its deploy.
 const deployWatchMost = 14 * 24 * time.Hour
 
-// deployRecheck is how often a watch whose check could not tell (or saw the PR open) asks again with the same hub.
+// deployRecheck paces unresolved deploy/PR rechecks and unchanged deployment observation read-time heartbeats.
 const deployRecheck = 10 * time.Minute
 
 func (s *Service) watchDeploy(ctx context.Context, id string, w deployWatch) {
@@ -508,10 +508,7 @@ func (s *Service) sweepPRs(ctx context.Context, now time.Time, hub string, watch
 	if hub == "" {
 		return
 	}
-	for _, t := range s.todosOf(ctx, "*") {
-		if t.DoneAt != nil || t.Cancelled() {
-			continue
-		}
+	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && !t.Cancelled() }) {
 		structured := t.hasTaskRuntime()
 		urls := []string{t.PRURL}
 		if structured {

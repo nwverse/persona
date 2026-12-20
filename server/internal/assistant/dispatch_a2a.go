@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/db"
@@ -42,7 +43,7 @@ func (s *Service) dispatchTasks(ctx context.Context, ref a2aRef) ([]dispatchTask
 		if task.Launch == nil {
 			continue
 		}
-		if task.target() == ref {
+		if task.Target() == ref {
 			child = true
 		}
 		if task.Owner == caller.Owner && s.a2aTaskVisible(ctx, cfg, caller, task) {
@@ -72,7 +73,7 @@ func (s *Service) admitDispatchA2A(ctx context.Context, from a2aRef, target, req
 			row, err := decodeA2A(st.A2ARequest(ctx, caller.Owner, requestID))
 			if row != nil || err != nil {
 				cfg := s.a2aConfig(ctx)
-				if !s.a2aToolAllowed(ctx, cfg, from) || row != nil && !s.a2aTaskEndpointAllowed(ctx, cfg, row.target(), row) {
+				if !s.a2aToolAllowed(ctx, cfg, from) || row != nil && !s.a2aTaskEndpointAllowed(ctx, cfg, row.Target(), row) {
 					return nil, false, errA2AUnavailable
 				}
 				launch.Dispatch, launch.Subagent = true, true
@@ -98,7 +99,8 @@ func (s *Service) checkDispatchCapacity(ctx context.Context, from a2aRef, now ti
 	if err != nil {
 		return err
 	}
-	limit, active := s.hello(ctx).Agents.Dispatch.Limit(), 0
+	limit, _ := s.dispatchLimit(ctx)
+	active := 0
 	for _, task := range tasks {
 		child = child || task.Machine == from.Machine && task.Session == from.Session
 		if task.FromMachine != from.Machine || task.FromSession != from.Session {
@@ -116,6 +118,23 @@ func (s *Service) checkDispatchCapacity(ctx context.Context, from a2aRef, now ti
 		return errors.New(dispatchlimit.Message(active, limit, surface))
 	}
 	return nil
+}
+
+// dispatchLimit resolves the configured per-conversation cap and the fleet-headroom basis. The
+// fleet total counts only reachable, non-dedicated computers that pass the existing hard lines.
+func (s *Service) dispatchLimit(ctx context.Context) (int, string) {
+	configured := s.hello(ctx).Agents.Dispatch.Limit()
+	cfg := s.admissionSettings(ctx)
+	if admissionline.DynamicSlotsMode(cfg) != admissionline.DynamicSlotsOn {
+		return dispatchlimit.AdvertisedHeadroom(configured, 0)
+	}
+	free := 0
+	for _, c := range s.rankedAdmissionCandidates(ctx, "", func(d Device) bool {
+		return !s.isHubDevice(ctx, d) && len(admissionline.DedicatedCapabilitiesFor(cfg, d.ID, s.canonical)) == 0
+	}) {
+		free += c.score.FreeSlots()
+	}
+	return dispatchlimit.AdvertisedHeadroom(configured, free)
 }
 
 func (s *Service) prepareDispatchA2A(ctx context.Context, from a2aRef, target, requestID, prompt string, launch a2aLaunch) (*dispatchA2AStart, bool, error) {
@@ -141,10 +160,10 @@ func (s *Service) prepareDispatchA2A(ctx context.Context, from a2aRef, target, r
 	task := &a2aTask{
 		A2ARow: db.A2ARow{ID: randomHex(16), Owner: caller.Owner, Request: requestID, Context: randomHex(16),
 			TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: from.Machine, SourceSession: from.Session},
-		a2aBody: a2aBody{Wake: true, Launch: &launch},
+		TaskBody: a2aBody{Wake: true, Launch: &launch},
 	}
-	task.append(a2aEvent{ID: requestID, Kind: "message", Text: relaypriority.CleanText(prompt), State: a2aSubmitted, Delivery: a2aSending, Attempted: now})
-	task.Body, err = json.Marshal(task.a2aBody)
+	task.Append(a2aEvent{ID: requestID, Kind: "message", Text: relaypriority.CleanText(prompt), State: a2aSubmitted, Delivery: a2aSending, Attempted: now})
+	task.Body, err = json.Marshal(task.TaskBody)
 	if err != nil {
 		return nil, false, err
 	}

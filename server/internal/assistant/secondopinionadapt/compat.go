@@ -23,10 +23,6 @@ const (
 	reviewPath = assistantwire.SecondOpinionPath + "/review"
 )
 
-type installationHost interface {
-	BuiltinInstallation(context.Context, string) (extmgr.Installation, error)
-}
-
 func Bind(host Host, extensions func() any, lang func(context.Context) i18n.Lang, register func(string, http.HandlerFunc)) *Client {
 	// Routes are sealed before the extension manager starts. Resolve the provider on each request.
 	client := &Client{host: host, language: lang, extensions: extensions}
@@ -37,18 +33,10 @@ func Bind(host Host, extensions func() any, lang func(context.Context) i18n.Lang
 }
 
 func (client *Client) installation(ctx context.Context) (extmgr.Installation, bool) {
-	slot, ok := client.provider(ctx)
-	return slot, ok && slot.Enabled()
-}
-
-func (client *Client) provider(ctx context.Context) (extmgr.Installation, bool) {
-	if client != nil && client.extensions != nil {
-		if host, ok := client.extensions().(installationHost); ok {
-			slot, err := host.BuiltinInstallation(ctx, ID)
-			return slot, err == nil
-		}
+	if client == nil || client.extensions == nil {
+		return extmgr.Installation{}, false
 	}
-	return extmgr.Installation{}, false
+	return extmgr.BindInstallation(ctx, client.extensions(), ID)
 }
 
 func (client *Client) Available(ctx context.Context) bool {
@@ -141,7 +129,7 @@ func (client *Client) Call(ctx context.Context, machine, session string, args js
 		return unavailable
 	}
 	var report assistantwire.SecondOpinionResponse
-	if _, live := slot.ReviewTool(ctx, Tool); !live || json.Unmarshal([]byte(result.Content[0].Text), &report) != nil {
+	if json.Unmarshal([]byte(result.Content[0].Text), &report) != nil {
 		return unavailable
 	}
 	caller := assistantwire.SecondOpinionCaller{MachineID: wireids.MachineID(machine), SessionID: wireids.SessionID(session)}
@@ -188,6 +176,11 @@ func (p *Client) complete(ctx context.Context, caller assistantwire.SecondOpinio
 	}
 	now := p.now()
 	p.mu.Lock()
+	slot, _ := ctx.Value(reviewInstallation{}).(extmgr.Installation)
+	if !slot.Current(ctx) {
+		p.mu.Unlock()
+		return assistantwire.SecondOpinionResponse{}, unavailableReviewer()
+	}
 	if record.cached != nil {
 		report = *record.cached
 		report.Cached = true
@@ -207,29 +200,29 @@ func unavailableReviewer() *assistantwire.SecondOpinionError {
 	return &assistantwire.SecondOpinionError{Code: assistantwire.SecondOpinionErrReviewerUnavailable, Message: "review unavailable", HTTPStatus: http.StatusServiceUnavailable}
 }
 
+// unusableReview is a reply the reviewer did give that cannot become a second opinion.
+func unusableReview(code assistantwire.SecondOpinionErrorCode, message string) *assistantwire.SecondOpinionError {
+	return &assistantwire.SecondOpinionError{Code: code, Message: message, HTTPStatus: http.StatusBadGateway}
+}
+
+func truncatedReview() *assistantwire.SecondOpinionError {
+	return unusableReview(assistantwire.SecondOpinionErrReviewTruncated, "the reviewer's reply reached its output limit before the review was complete")
+}
+
 func (client *Client) Review(ctx context.Context, caller assistantwire.SecondOpinionCaller, input assistantwire.SecondOpinionRequest) (assistantwire.SecondOpinionResponse, error) {
 	var report assistantwire.SecondOpinionResponse
 	if !caller.FromHTTP || len(input.ContextFiles) != 0 {
 		return report, &assistantwire.SecondOpinionError{Code: assistantwire.SecondOpinionErrWorktreeRequired, Message: "context files require a worktree session", HTTPStatus: http.StatusBadRequest}
 	}
-	slot, ok := client.installation(ctx)
+	slot, ok := ctx.Value(reviewInstallation{}).(extmgr.Installation)
 	if !ok {
-		return report, unavailableReviewer()
-	}
-	ctx = context.WithValue(ctx, reviewInstallation{}, slot)
-	current := func() bool {
-		if _, live := slot.ReviewTool(ctx, Tool); live {
-			return true
+		slot, ok = client.installation(ctx)
+		if !ok {
+			return report, unavailableReviewer()
 		}
-		next, ok := client.installation(ctx)
-		if !ok || !slot.SamePackage(next) {
-			return false
-		}
-		slot = next
-		_, live := slot.ReviewTool(ctx, Tool)
-		return live
+		ctx = context.WithValue(ctx, reviewInstallation{}, slot)
 	}
-	if !current() {
+	if _, live := slot.ReviewTool(ctx, Tool); !live {
 		return report, unavailableReviewer()
 	}
 	model, ok := client.directModel(ctx)
@@ -246,27 +239,31 @@ func (client *Client) Review(ctx context.Context, caller assistantwire.SecondOpi
 		return report, cardFailure(err, record.quota)
 	}
 	if record.cached != nil {
-		if !current() {
-			return report, unavailableReviewer()
-		}
 		return client.complete(ctx, caller, input, record, *record.cached)
 	}
 	card := map[string]any{"kind": input.Kind, "plan_id": input.PlanID, "todo_id": input.TodoID, "lang": lang}
 	raw, _ := json.Marshal(card)
 	var request wire.ReviewRunParams
-	if _, err = slot.CallJSON(ctx, http.MethodPost, reviewPath, raw, "", &request); err != nil || !current() {
+	if _, err = slot.CallJSON(ctx, http.MethodPost, reviewPath, raw, "", &request); err != nil {
 		return report, unavailableReviewer()
 	}
 	if !validInstructions(request) || len(target.document)+len(request.Instructions) > reviewInputBytes {
 		return report, cardFailure(reviewTooLarge, record.quota)
 	}
-	result, err := client.runModel(ctx, &ReviewScope{current: current}, target, model, nil, request)
+	result, err := client.runModel(ctx, &ReviewScope{current: func() bool { return slot.Current(ctx) }}, target, model, nil, request)
 	if err != nil {
 		return report, cardFailure(err, record.quota)
 	}
+	// The reviewer answered: a cut-off or unparseable reply is not an unavailable reviewer (#34734).
+	if result.Truncated {
+		return report, truncatedReview()
+	}
 	card["result"] = result
 	raw, _ = json.Marshal(card)
-	if _, err = slot.CallJSON(ctx, http.MethodPost, reviewPath, raw, "", &report); err != nil || !current() {
+	if _, err = slot.CallJSON(ctx, http.MethodPost, reviewPath, raw, "", &report); err != nil {
+		if status, ok := extmgr.AnswerStatus(err); ok && status == http.StatusUnprocessableEntity {
+			return assistantwire.SecondOpinionResponse{}, unusableReview(assistantwire.SecondOpinionErrReviewIncomplete, "the reviewer's reply was not a complete review")
+		}
 		return assistantwire.SecondOpinionResponse{}, unavailableReviewer()
 	}
 	record.bind(result)
@@ -281,6 +278,9 @@ func cardFailure(err error, quota assistantwire.SecondOpinionQuota) error {
 	}
 	if err == reviewTooLarge {
 		return invalidRequest(reviewTooLarge.Message)
+	}
+	if err == reviewTruncated {
+		return truncatedReview()
 	}
 	return &assistantwire.SecondOpinionError{Code: assistantwire.SecondOpinionErrReviewerUnavailable, Message: "review unavailable", HTTPStatus: http.StatusBadGateway}
 }

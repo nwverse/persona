@@ -51,6 +51,7 @@ import persona.core.contracts.UIPlacementEdit
 import persona.core.contracts.UIPlacementEditResult
 import persona.core.contracts.UIPlacementEditor
 import persona.core.contracts.UIPlacementEditorState
+import persona.core.contracts.UIPlacementGroupedUndoEdit
 import persona.core.contracts.UIPlacementSnapshot
 import persona.core.contracts.UIPlacementVisibilityEdit
 import persona.core.contracts.api.AssistantManagerChoice
@@ -66,6 +67,7 @@ import persona.core.contracts.generated.UIPlacementLayout
 import persona.core.contracts.generated.UIPlacementID
 import persona.core.contracts.generated.UIPlacementLeaf
 import persona.core.contracts.generated.UIPlacementMoveBefore
+import persona.core.contracts.generated.UIPlacementProtectedUndo
 import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementRegionID
 import persona.core.contracts.generated.UIPlacementRevision
@@ -73,6 +75,7 @@ import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetEntryVariant
 import persona.core.contracts.generated.UIPlacementSetVisibility
 import persona.core.contracts.generated.UIPlacementTarget
+import persona.core.contracts.generated.UIPlacementUndoGroupedAdoption
 import persona.core.contracts.generated.UIPlacementVisibility
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalWindowLayout
@@ -186,6 +189,49 @@ class ConversationPlacementSettingsTest {
         }
     }
 
+    @Test fun protectedUndoRowSendsTheRevisionBoundUndoAndHidesAfterRestore() {
+        val adopted = snapshot("adopted", Triple(phone, Action.Find, UIPlacementVisibility.Pinned))
+            .copy(protectedUndo = UIPlacementProtectedUndo(UIPlacementRevision("adopted"), listOf(phone)))
+        editor.state.value = UIPlacementEditorState(adopted, UIPlacementAccess.Ready)
+        show { ProtectedUndoPlacementItem(editor) }
+        rule.onNodeWithText("Undo last layout change").assertIsEnabled()
+        rule.onNodeWithText("Undo last layout change").performClick()
+        rule.runOnIdle {
+            val (preview, change) = editor.edits.single()
+            assertEquals("adopted", preview.layout.revision.raw)
+            assertTrue(change is UIPlacementGroupedUndoEdit)
+            assertEquals(UIPlacementRevision("adopted"), (change as UIPlacementGroupedUndoEdit).revision)
+            val operation = change.patch(preview).operations.single() as UIPlacementUndoGroupedAdoption
+            assertEquals(UIPlacementRevision("adopted"), operation.revision)
+            editor.complete(snapshot("restored", Triple(phone, Action.Find, UIPlacementVisibility.More)))
+        }
+        rule.runOnIdle {}
+        rule.onNodeWithText("Undo last layout change").assertDoesNotExist()
+    }
+
+    @Test fun protectedUndoConflictKeepsTheRereadStateAndShowsTheReconciledMessage() {
+        val adopted = snapshot("adopted", Triple(phone, Action.Find, UIPlacementVisibility.Pinned))
+            .copy(protectedUndo = UIPlacementProtectedUndo(UIPlacementRevision("adopted")))
+        editor.state.value = UIPlacementEditorState(adopted, UIPlacementAccess.Ready)
+        show { ProtectedUndoPlacementItem(editor) }
+        rule.onNodeWithText("Undo last layout change").performClick()
+        rule.runOnIdle {
+            assertEquals(1, editor.edits.size)
+            // The reader has already reread the newer owner state; its marker is gone.
+            editor.complete(snapshot("concurrent", Triple(phone, Action.Find, UIPlacementVisibility.Hidden)),
+                UIPlacementEditResult.Conflict)
+        }
+        rule.onNodeWithText("The layout has changed. Review the current choice and try again.").assertExists()
+        rule.onNodeWithText("Undo last layout change").assertDoesNotExist()
+    }
+
+    @Test fun protectedUndoRowIsAbsentOnOldHubsWithoutAMarker() {
+        editor.state.value = UIPlacementEditorState(snapshot("legacy"), UIPlacementAccess.Ready)
+        show { ProtectedUndoPlacementItem(editor) }
+        rule.onNodeWithText("Undo last layout change").assertDoesNotExist()
+        assertTrue(editor.edits.isEmpty())
+    }
+
     @Test fun privateEditorWritesTheVisibleAssistantsPromptAndDismissesTheOldSelectionOnSwitch() {
         val assistant = mutableStateOf(work)
         val prompts = mutableStateOf(listOf(review, summary))
@@ -221,6 +267,26 @@ class ConversationPlacementSettingsTest {
         rule.onNodeWithText("Loading layout…").assertExists()
         rule.runOnIdle { editor.state.value = privateState(home, prompts.value, UIPlacementVisibility.More) }
         row(summary.name, "In / menu").assertIsEnabled()
+    }
+
+    @Test fun selectionAndImageExportAreSeparateMessageChoices() {
+        val original = chatSnapshot(accepted = true)
+        showChatSections(UIPlacementEditorState(original, UIPlacementAccess.Ready))
+        open("Message actions")
+        for ((title, entry) in listOf(
+            "Select messages" to SecondaryAction.SelectMessages,
+            "Export selected messages as images" to SecondaryAction.ExportImage,
+        )) {
+            row(title, "Hide").performScrollTo().assertIsEnabled()
+            select(title, "Show in toolbar")
+            rule.runOnIdle {
+                val (preview, edit) = editor.edits.last()
+                val set = edit.patch(preview).operations.single() as UIPlacementSetVisibility
+                assertEquals(UIPlacementTarget(phone, MessageFooterAction.region.id, entry.id), set.target)
+                assertEquals(UIPlacementVisibility.Pinned, set.visibility)
+                editor.complete(original)
+            }
+        }
     }
 
     @Test fun composerAndMessageSectionsUseTheExistingEditorAndResetOnlyTheOpenSection() {
@@ -430,8 +496,9 @@ class ConversationPlacementSettingsTest {
         showChatSections(UIPlacementEditorState(chatSnapshot(accepted = true, pinnedLocal = true), UIPlacementAccess.Ready))
         open("Message actions")
         capture("$name-messages") { row("Quote", "Hide").assertIsEnabled() }
-        open("Message actions")
-        open("Composer tools")
+        capture("$name-selection") { row("Export selected messages as images", "Hide").performScrollTo().assertIsEnabled() }
+        rule.onNodeWithText("Message actions").performScrollTo().performClick()
+        rule.onNodeWithText("Composer tools").performScrollTo().performClick()
         capture("$name-composer") {
             row("Attach from this device", "Show in toolbar").assertIsEnabled()
             rule.onNodeWithText("Message actions").assertExists()
@@ -461,7 +528,7 @@ class ConversationPlacementSettingsTest {
     ): UIPlacementSnapshot {
         val host = UIPlacementBinding(hosts = listOf("android"))
         val catalog = baseline + listOf(
-            UIPlacementBucket(UIPlacementScope("global"), MessageFooterAction.region.id, entries = MessageFooterAction.entries.map {
+            UIPlacementBucket(UIPlacementScope("global"), MessageFooterAction.region.id, entries = MessageFooterAction.actions.map {
                 UIPlacementEntry(it.id, host, it.defaultVisibility)
             }),
             UIPlacementBucket(UIPlacementScope("global"), ComposerTool.region.id, entries = ComposerTool.entries.map {
@@ -476,6 +543,22 @@ class ConversationPlacementSettingsTest {
         }
         return UIPlacementSnapshot(UIPlacementLayout(revision = UIPlacementRevision("chat"), baseline = if (accepted) catalog else emptyList(),
             overrides = overrides), UIPlacementRecommendation("chat-catalog", catalog))
+    }
+
+    @Test fun directionBadgeCanBeShownInlineButHasNoOverflowMenu() {
+        showSecondaryPages(secondarySnapshot("old", accepted = false))
+        open("Conversation list")
+        row("Direction icon", "Hide").assertIsEnabled()
+        open("Direction icon")
+        choice("Move to More").assertDoesNotExist()
+        choice("Show").performClick()
+        rule.runOnIdle {
+            val (_, change) = editor.visibilityEdits.single()
+            assertEquals(SecondaryAction.ConversationDirectionMark.id, change.target.id)
+            assertEquals(phone, change.target.scope)
+            assertEquals(UIPlacementVisibility.Pinned, change.visibility)
+            assertTrue(change.adoptBinding)
+        }
     }
 
     @Test fun secondaryPagesEditAndRestoreTheCurrentWindow() {
@@ -534,6 +617,35 @@ class ConversationPlacementSettingsTest {
         rule.onNodeWithText("Layout editing is temporarily unavailable.", substring = true).assertExists()
         row("Wrap lines", "Move to More").assertIsNotEnabled()
         assertTrue(editor.edits.isEmpty())
+    }
+
+    @Test fun existingMenuToolsStayVisibleUntilTheUserHidesOne() {
+        showSecondaryPages(secondarySnapshot("old", accepted = false))
+        fun toggle(title: String) { rule.onNodeWithText(title).performScrollTo().performClick() }
+        toggle("Agents")
+        toggle("Agent menu")
+        capture("agent-menu") { row("Branch to new chat", "Move to More").performScrollTo().assertIsEnabled() }
+        row("Share conversation", "Move to More").assertIsEnabled()
+        toggle("Agents")
+        toggle("Files and Git")
+        toggle("File preview")
+        capture("file-preview") { row("Share", "Move to More").performScrollTo().assertIsEnabled() }
+        toggle("File preview")
+        toggle("File browser")
+        capture("file-browser") { row("Share", "Move to More").performScrollTo().assertIsEnabled() }
+        for (tool in listOf("Open terminal here", "Download folder as ZIP", "Compress")) {
+            row(tool, "Move to More").assertIsEnabled()
+        }
+        toggle("Files and Git")
+        toggle("Web and document previews")
+        capture("link-preview") { row("Share", "Move to More").performScrollTo().assertIsEnabled() }
+        row("Open in Lark", "Move to More").assertIsEnabled()
+        select("Share", "Hide")
+        val changes = editor.edits.single().let { (base, edit) -> edit.patch(base).operations }
+        val change = changes.filterIsInstance<UIPlacementSetVisibility>().single()
+        assertEquals(SecondaryAction.LinkShare.id, change.target.id)
+        assertEquals(phone, change.target.scope)
+        assertEquals(UIPlacementVisibility.Hidden, change.visibility)
     }
 
     @Test fun capturesTheSecondaryGroupsInEveryStyleAndAppearance() {

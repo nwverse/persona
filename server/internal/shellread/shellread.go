@@ -74,6 +74,9 @@ func stmtReads(st *syntax.Stmt) bool {
 		}
 	}
 	switch cmd := st.Cmd.(type) {
+	case *syntax.ForClause:
+		_, ok := fixedLoop(st, nil)
+		return ok
 	case *syntax.CallExpr:
 		return callReads(cmd)
 	case *syntax.BinaryCmd:
@@ -285,8 +288,33 @@ func Static(line string) bool { _, ok := SplitStatic(line); return ok }
 
 func SplitStatic(line string) ([][]string, bool) { return SplitPipeline(line, StreamFilter) }
 
+// SingleCommandName identifies a literal, bare command in an otherwise denied
+// invocation. It leaves compound or unparseable syntax unattributed.
+func SingleCommandName(line string) string {
+	if len(line) > maxCommandBytes {
+		return ""
+	}
+	file, err := syntax.NewParser().Parse(strings.NewReader(line), "")
+	if err != nil || len(file.Stmts) != 1 {
+		return ""
+	}
+	call, ok := file.Stmts[0].Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) == 0 {
+		return ""
+	}
+	if name, pattern, ok := wordLiteral(call.Args[0], false); ok && pattern == noPattern && BareName(name) {
+		return name
+	}
+	return ""
+}
+
 // SplitPipeline applies the caller's stdin policy to each downstream stage.
 func SplitPipeline(line string, filter func([]string) bool) ([][]string, bool) {
+	return CheckedPipeline(line, filter, nil)
+}
+
+// CheckedPipeline also validates every fixed loop operand in the caller's workspace.
+func CheckedPipeline(line string, filter func([]string) bool, check func(string) bool) ([][]string, bool) {
 	if len(line) > maxCommandBytes || strings.ContainsAny(line, "\x00\r") || strings.Contains(line, "\\\n") {
 		return nil, false
 	}
@@ -294,6 +322,14 @@ func SplitPipeline(line string, filter func([]string) bool) ([][]string, bool) {
 	if err != nil {
 		return nil, false
 	}
+	if len(file.Stmts) == 1 {
+		if _, ok := file.Stmts[0].Cmd.(*syntax.ForClause); ok {
+			return fixedLoop(file.Stmts[0], check)
+		}
+	}
+	return splitStatements(file.Stmts, filter)
+}
+func splitStatements(stmts []*syntax.Stmt, filter func([]string) bool) ([][]string, bool) {
 	var out [][]string
 	var visit func(*syntax.Stmt) bool
 	visit = func(st *syntax.Stmt) bool {
@@ -367,7 +403,7 @@ func SplitPipeline(line string, filter func([]string) bool) ([][]string, bool) {
 		}
 		return false
 	}
-	for _, st := range file.Stmts {
+	for _, st := range stmts {
 		if !visit(st) {
 			return nil, false
 		}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -443,7 +444,7 @@ func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 	})
 	t.Run("approval result", func(t *testing.T) {
 		s, f, tries := relayRefusalEnv(t, refusal)
-		if err := s.deliverApprovalResult(approvalJournalEntry{ID: "ix1", MachineID: "server", SessionID: "side1", Status: "resolved",
+		if err := s.deliverApprovalResult(approvaldurable.JournalEntry{ID: "ix1", MachineID: "server", SessionID: "side1", Status: "resolved",
 			Result: "Approval ix1 applied", UpdatedAt: time.Now().UTC()}); err != nil {
 			t.Fatal(err)
 		}
@@ -683,9 +684,7 @@ func TestRefusedChatReplyPushesOncePerConversation(t *testing.T) {
 	setRefusing(true)
 	h.round(migratedConnectorID, replyBatch(replyChat, KindGroup, now.Add(time.Second), "m5"))
 	dueNow()
-	if len(h.f.pushList()) != 2 {
-		t.Fatalf("%d pushes: a refusal after a reply went in is pushed again", len(h.f.pushList()))
-	}
+	waitFor(t, "a refusal after a reply went in is pushed again", func() bool { return len(h.f.pushList()) == 2 })
 }
 
 // When a conversation has multiple queued messages and delivery fails with a retryable error, each message gets one

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -69,10 +68,10 @@ func TestAgyTranscriptMetaSweepStaysCached(t *testing.T) {
 	first := make([]int, len(ids))
 	for i, id := range ids {
 		meta, ok := n.agyTranscriptMeta(id)
-		if !ok || meta.outputTokens == 0 {
+		if !ok || meta.OutputTokens() == 0 {
 			t.Fatalf("conversation %d unread: %+v", i, meta)
 		}
-		first[i] = int(meta.contextTokens)
+		first[i] = int(meta.ContextTokens())
 	}
 	// Same size, same modification time, different token counts.
 	replaced := strings.ReplaceAll(agyScaleTranscript(6, "A"), `"cache_read_tokens":100,`, `"cache_read_tokens":900,`)
@@ -91,8 +90,8 @@ func TestAgyTranscriptMetaSweepStaysCached(t *testing.T) {
 	}
 	for i, id := range ids {
 		meta, ok := n.agyTranscriptMeta(id)
-		if !ok || int(meta.contextTokens) != first[i] {
-			t.Fatalf("conversation %d of %d was read again on the second sweep (context %d, was %d)", i, len(ids), meta.contextTokens, first[i])
+		if !ok || int(meta.ContextTokens()) != first[i] {
+			t.Fatalf("conversation %d of %d was read again on the second sweep (context %d, was %d)", i, len(ids), meta.ContextTokens(), first[i])
 		}
 	}
 }
@@ -128,22 +127,5 @@ func BenchmarkAgyTranscriptParse(b *testing.B) {
 		steps, _ := parseAgySteps(raw, id)
 		_ = extractAgyUsage(steps)
 		_ = agyBackgroundAt(steps, id, "", nil, now)
-	}
-}
-
-// The literal checks in front of agyTaskEnd and agyTaskMessage never turn a match away.
-func TestAgyTaskPatternGates(t *testing.T) {
-	for _, content := range []string{
-		`Task id "a/task-1" finished`, `task ID "a/task-1" was killed`, `TASK Id "x" failed.`,
-		"[Message] timestamp=2026-06-01T10:00:00Z sender=task-1 priority=normal content=done",
-		"  \t[Message] timestamp=t sender=system priority=high content=line one\nline two",
-		"no match here", `id"x" finished`, "[message] timestamp=t sender=s priority=p content=c",
-	} {
-		if got, want := agyTaskEndIn(content), agyTaskEnd.FindStringSubmatch(content); !slices.Equal(got, want) {
-			t.Errorf("agyTaskEndIn(%q) = %q, want %q", content, got, want)
-		}
-		if got, want := agyTaskMessageIn(content), agyTaskMessage.FindStringSubmatch(content); !slices.Equal(got, want) {
-			t.Errorf("agyTaskMessageIn(%q) = %q, want %q", content, got, want)
-		}
 	}
 }

@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -211,7 +212,7 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 			return TaskBrief{}, errors.New("decision_id requires work_mode=execute")
 		}
 		pred, ok := s.todoPredecessor(ctx, t)
-		if !ok || pred.permission() != "plan" || !s.validContinuationDecision(ctx, t, pred, c.DecisionID, scopeAt) {
+		if _, valid := s.continuationDecision(ctx, t, pred, c.DecisionID, scopeAt); !ok || !pred.executionNeedsApproval() || !valid {
 			return TaskBrief{}, handoffBlockerError{
 				code: "permission_escalation",
 				msg:  "permission_escalation: decision_id must name a current owner card decision granting execution after this to-do's read-only predecessor started",
@@ -459,10 +460,7 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 	if t.Origin == "" {
 		return "", fmt.Errorf("%s is the user's own to-do, not a task that was handed out", t.ID)
 	}
-	supervisor := t.Origin
-	if t.Supervision != nil && t.Supervision.Supervisor != "" {
-		supervisor = t.Supervision.Supervisor
-	}
+	supervisor := cmp.Or(supervisorOf(t), t.Origin)
 	// Its supervisor only; the main conversation also for a task an earlier main conversation supervised (as task_review),
 	// and the background supervisor for the tasks no leader supervises (supervise_background.go).
 	if supervisor != self && !s.governsSpaceTask(ctx, self, t) && !(s.isMain(ctx, self) && !s.supervisionRoleOf(ctx, supervisor).IsLeader()) && !s.backgroundSupervises(ctx, self, t) {

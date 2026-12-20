@@ -60,6 +60,8 @@ GET /api/v1/hub/changelog # deployed build history and derived release highlight
 GET /api/v1/hub/changelog/settings # Hub upgrade notification preference
 GET /api/v1/hub/errors/summary # hub process diagnostics
 GET /api/v1/hub/recovery # hub installation administration: read-only whole-install inventory
+GET /api/v1/hub/traces # hub causal trace ring inspection
+GET /api/v1/hub/traces/{id} # hub causal trace ring lookup by trace_id or lineage_id
 GET /api/v1/hub/update
 GET /api/v1/hub/update/backup-scope # hub installation administration: declared local backup metadata
 GET /api/v1/hub/update/backups # hub installation administration: owned local recovery snapshots
@@ -128,6 +130,7 @@ GET /api/v1/sessions/{mid}/{sid}/items/{iid}/full
 GET /api/v1/sessions/{mid}/{sid}/items/{iid}/image
 GET /api/v1/sessions/{mid}/{sid}/items/{iid}/visualization
 GET /api/v1/sessions/{mid}/{sid}/screen
+GET /api/v1/sessions/{mid}/{sid}/swarm
 GET /api/v1/settings/account-language # account-wide assistant/hub language, full credentials only (locale_http.go)
 GET /api/v1/settings/fleet-autonomy # the owner's own switch in the built-in manager's manager.json, owner's signed-in device only (settings_fleet_autonomy.go)
 GET /api/v1/skills
@@ -375,3 +378,4 @@ PUT /api/v1/admin/artifacts/pause
 PUT /api/v1/sharing/site # the sharing site the hub routes: its own public ingress, set by a single-owner hub's owner (sharing_site.go)
 POST /api/v1/admin/artifacts/{id}/revoke
 POST /api/v1/admin/artifacts/{id}/permanent-delete
+GET /api/v1/auth/oauth/callback # fixed OAuth callback boundary, relays to manager

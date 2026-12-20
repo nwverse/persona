@@ -7,11 +7,17 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/spendcap"
 )
+
+// withCard tags a push's card-ledger source through the shared platform context key the assistant root reads.
+func withCard(ctx context.Context, source string) context.Context {
+	return platform.WithCardSource(ctx, source)
+}
 
 // SpendingCapRoutes wires the process-wide spending cap limiter with Persona's
 // model catalog/reference pricing, timezone, owner push notification, and
@@ -44,6 +50,7 @@ func (c *Component) SpendingCapRoutesWith(lim *spendcap.Limiter) {
 			}
 		}),
 		spendcap.WithNotify(c.notifySpendingCap),
+		spendcap.WithWindowStore(c.spendingCapWindowStore()),
 	)
 	c.loadSpendingCapPolicy(context.Background(), lim)
 
@@ -66,8 +73,20 @@ func (c *Component) SpendingCapRoutesWith(lim *spendcap.Limiter) {
 	)
 }
 
+func (c *Component) spendingCapWindowStore() spendcap.WindowStore {
+	if c == nil || c.host == nil {
+		return nil
+	}
+	ws, _ := c.host.Store().(spendcap.WindowStore)
+	return ws
+}
+
 func (c *Component) loadSpendingCapPolicy(ctx context.Context, lim *spendcap.Limiter) {
-	if c.host == nil {
+	if lim == nil {
+		return
+	}
+	lim.Configure(spendcap.WithWindowStore(c.spendingCapWindowStore()))
+	if c == nil || c.host == nil {
 		return
 	}
 	st := c.host.Store()
@@ -76,6 +95,9 @@ func (c *Component) loadSpendingCapPolicy(ctx context.Context, lim *spendcap.Lim
 	}
 	if err := spendcap.LoadPolicy(ctx, st, lim); err != nil {
 		c.host.Logf("spendcap: load policy: %v", err)
+	}
+	if err := lim.HydrateWindows(ctx); err != nil {
+		c.host.Logf("spendcap: hydrate windows: %v", err)
 	}
 }
 
@@ -121,7 +143,7 @@ func (c *Component) notifySpendingCap(ctx context.Context, notice assistantwire.
 		RelatedKey: "spending_cap:" + notice.Window,
 		GateClass:  assistantwire.PushGateUrgent,
 	}
-	c.host.Push(ctx, n)
+	c.host.Push(withCard(ctx, platform.CardSourceSpendingCap), n)
 	c.host.Event(ctx, map[string]any{
 		"type":   assistantwire.EventSpendingCapExceeded,
 		"notice": notice,

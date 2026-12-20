@@ -158,6 +158,10 @@ func (u *ChangelogUpgrade) CheckChangelog(t *testing.T, handler http.Handler, to
 		r := httptest.NewRequest(http.MethodGet, "/api/v1/hub/changelog"+query.suffix, nil)
 		r.RemoteAddr = "127.0.0.1:1234"
 		r.Header.Set("Authorization", "Bearer "+token)
+		// Current main enforces the client protocol floor in admission; the changelog request stands in for a
+		// first-party client and must present the same protocol headers the other route tests send.
+		r.Header.Set("X-Persona-Client-Protocol", fmt.Sprint(proto.MinClientProtocol))
+		r.Header.Set("X-Persona-Min-Hub-Protocol", fmt.Sprint(proto.Protocol))
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		if w.Code != http.StatusOK {

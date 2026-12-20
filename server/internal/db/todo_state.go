@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db/settingmap"
 )
 
 // ErrTodoStateConflict means the to-do, its supervision round, or its repository associations changed after the
@@ -106,7 +107,7 @@ func (d *DB) ListTodoStates(ctx context.Context, ids []string) (map[string]TodoS
 	return states, rows.Err()
 }
 
-const todoStateSelect = `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s.xmin::text, ''), s.updated_at,
+var todoStateSelect = `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s.xmin::text, ''), s.updated_at,
 		COALESCE(r.revision, 0), COALESCE(t.state_legacy_basis->0 = basis.value->0, false),
 		COALESCE(t.state_legacy_basis->1 = basis.value->1, false),
 		COALESCE(t.lifecycle, ''), COALESCE(t.close_reason, ''), COALESCE(t.execution_state, ''),
@@ -116,7 +117,7 @@ const todoStateSelect = `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s
 		t.done_at, t.someday_until, t.seen_at, t.reopened_at, t.done_by, t.done_reason, t.start_error,
 		t.auto_seen_undone, t.updated_at, COALESCE(s.state, ''), last_review.value, s.waits,
 		CASE WHEN s.state = 'needs_user' AND t.state_legacy_basis->1 IS DISTINCT FROM basis.value->1
-			THEN (SELECT value->t.id FROM settings WHERE key = 'assistant.acceptance') END
+			THEN (SELECT ` + settingmap.Entry("t.id") + ` FROM settings WHERE key = 'assistant.acceptance') END
 	FROM todos t
 	LEFT JOIN todo_supervision s ON s.todo_id = t.id
 	LEFT JOIN todo_repository_sets r ON r.todo_id = t.id
@@ -223,6 +224,11 @@ func WriteTodoStateTx(ctx context.Context, tx pgx.Tx, prior TodoStateRow, next T
 		legacy.SomedayUntil, legacy.SeenAt, legacy.ReopenedAt, legacy.AutoSeenUndone, legacy.UpdatedAt)
 	if err != nil {
 		return err
+	}
+	if (prior.Legacy.DoneAt == nil) != (legacy.DoneAt == nil) || projection.Supervision != nil {
+		if err := projectMatterReviewTx(ctx, tx, prior.id, legacy.DoneAt != nil, projection.Supervision); err != nil {
+			return err
+		}
 	}
 	if legacy.DoneBy == DoneByCancelled && prior.Legacy.DoneBy != DoneByCancelled ||
 		next.Lifecycle == "cancelled" && prior.State.Lifecycle != "cancelled" ||

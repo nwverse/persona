@@ -605,7 +605,7 @@ func TestUpdateNeverOnDevOrDocker(t *testing.T) {
 		h, _, _, _ := updatingHub(t, p, ch)
 		srv := httptest.NewServer(h.routes())
 		req, _ := http.NewRequest("POST", srv.URL+"/api/v1/hub/update", strings.NewReader(`{"now":true}`))
-		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+		req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -734,7 +734,7 @@ func TestUpdateSettings(t *testing.T) {
 	defer srv.Close()
 	call := func(method, path, body string) updateView {
 		req, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+		req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -1037,13 +1037,13 @@ func TestUpdateDelayedProbeCannotForceAnotherAttempt(t *testing.T) {
 	var once sync.Once
 	defer once.Do(func() { close(release) })
 	var calls atomic.Int32
-	u.services.state = func(bool, string) (bool, bool) {
+	u.services = u.services.WithState(func(bool, string) (bool, bool) {
 		if calls.Add(1) == 1 {
 			close(probing)
 			<-release
 		}
 		return false, true
-	}
+	})
 	done := make(chan error, 1)
 	go func() { done <- u.begin(ctx, true) }()
 	select {

@@ -33,6 +33,7 @@ import persona.core.contracts.UIPlacementEdit
 import persona.core.contracts.UIPlacementEditResult
 import persona.core.contracts.UIPlacementEditor
 import persona.core.contracts.UIPlacementEditorState
+import persona.core.contracts.UIPlacementGroupedUndoEdit
 import persona.core.contracts.api.SidebarNavigationStore
 import persona.core.contracts.generated.UIPlacementID
 import persona.core.contracts.generated.UIPlacementVisibility
@@ -53,6 +54,7 @@ import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.rememberToastState
+import persona.core.moduleapi.SecondaryAction
 import persona.core.moduleapi.SecondaryPlacement
 import persona.core.moduleapi.SecondaryPlacementRegion
 import persona.core.moduleapi.secondaryPlacementSnapshot
@@ -106,6 +108,7 @@ internal fun InterfaceLayoutSettingsPage(
             if (editor != null || hasPrompts) {
                 item("chat") { LayoutSectionHeading(R.string.settings_layout_chat) }
                 if (editor != null) {
+                    item("protected-undo-placement") { ProtectedUndoPlacementItem(editor) }
                     item("composer-tools-placement") { ComposerPlacementSettings(editor) }
                     item("conversation-header-placement") { ConversationHeaderPlacementSettings(editor, collapsible = true) }
                     item("message-footer-placement") { MessagePlacementSettings(editor) }
@@ -154,6 +157,58 @@ private fun placementForm() =
 private fun windowScope(form: UIPlacementFormFactor) = stringResource(
     if (form == UIPlacementFormFactor.Regular) R.string.settings_layout_regular else R.string.settings_layout_compact,
 )
+
+@Composable
+fun ProtectedUndoPlacementItem(editor: UIPlacementEditor) {
+    val state = key(editor) { editor.state.collectAsStateWithLifecycle().value }
+    val scope = rememberCoroutineScope()
+    var saving by remember(editor) { mutableStateOf(false) }
+    var note by remember(editor) { mutableStateOf<Int?>(null) }
+    val snapshot = state.snapshot
+    val undo = snapshot?.protectedUndo
+    if (undo == null && note == null) return
+    Column {
+        if (undo != null) {
+            JGroupItem(GroupPosition.Single) {
+                JRow(
+                    stringResource(R.string.settings_layout_undo_last_change),
+                    titleLines = 2,
+                    leadingIcon = PersonaIcons.undo,
+                    enabled = state.access == UIPlacementAccess.Ready && !saving,
+                    value = if (saving || state.access == UIPlacementAccess.Saving) {
+                        stringResource(R.string.settings_layout_saving)
+                    } else null,
+                    onClick = {
+                        val current = editor.state.value.snapshot
+                        val marker = current?.protectedUndo
+                        if (current == null || marker == null || saving) return@JRow
+                        saving = true
+                        note = null
+                        scope.launch {
+                            try {
+                                val outcome = editor.edit(current, UIPlacementGroupedUndoEdit(marker.revision))
+                                note = when (outcome) {
+                                    UIPlacementEditResult.Saved -> null
+                                    UIPlacementEditResult.Conflict -> R.string.settings_layout_conflict
+                                    UIPlacementEditResult.Unavailable -> R.string.settings_layout_unavailable
+                                    UIPlacementEditResult.Failed -> R.string.settings_layout_failed
+                                }
+                            } finally {
+                                saving = false
+                            }
+                        }
+                    },
+                )
+            }
+        }
+        note?.let { noteRes ->
+            Spacer(Modifier.height(Tokens.Space.s))
+            Text(stringResource(noteRes),
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
+        }
+    }
+}
 
 @Composable
 fun ConversationHeaderPlacementSettings(editor: UIPlacementEditor, collapsible: Boolean = false) {
@@ -383,7 +438,10 @@ private fun PlacementSettingsSection(
             onDismiss = { editing = null },
             multilineActions = true,
             actions = buildList {
-                UIPlacementVisibility.ALL.forEach { choice ->
+                val choices = if (picked.id == SecondaryAction.ConversationDirectionMark.id) {
+                    listOf(UIPlacementVisibility.Pinned, UIPlacementVisibility.Hidden)
+                } else UIPlacementVisibility.ALL
+                choices.forEach { choice ->
                     add(JAction(labels.getValue(choice), checked = picked.choice == choice,
                         enabled = picked.choice != choice || !target.hasOverride, onClick = { save(target.change(choice)) }))
                 }

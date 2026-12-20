@@ -47,12 +47,14 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				hostedPlacement("core/conversation.knowledge", more, "web", "android", "ios"),
 				hostedPlacement("core/conversation.ask-on-side", more, "web", "harmony"),
 				hostedPlacement("core/conversation.rename", more, "web", "android", "ios"),
+				web("core/conversation.auto-rename", hidden),
 				hostedPlacement("core/conversation.export", more, "web", "harmony"),
 				web("core/conversation.archive", more),
 				hostedPlacement(conversationTopics, more, "android", "harmony"),
 				// Web places this menu entry alongside its independent terminal switch.
 				hostedPlacement(conversationTerminal, more, "web", "android", "ios", "macos"),
 				web("core/conversation.compact", more),
+				web("core/conversation.new-segment", more),
 				web("core/conversation.clear", more),
 				web("core/conversation.new-main", more),
 				web("core/conversation.pin", more),
@@ -63,6 +65,7 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.delete", more),
 				web("core/conversation.move-direction", more),
 				web("core/conversation.background-activity", more),
+				web("core/conversation.direction-handoff", hidden),
 			},
 		},
 		{
@@ -129,6 +132,35 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			},
 		},
 		{
+			// The checkpoint-fork candidate bar is itself gated by the beta
+			// workspace_checkpoint_rewind capability. Its adopt/discard decisions are
+			// new optional entries, so they default hidden and stay reachable on feeds
+			// that predate the region (the Web projection preserves that exposure).
+			Scope: "global", RegionID: "core/conversation.checkpoint-fork",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/conversation.checkpoint-fork-adopt", hidden),
+				web("core/conversation.checkpoint-fork-discard", hidden),
+			},
+		},
+		{
+			// Detached background-activity drawer controls (#24004): opt-in behind
+			// assistant.main_background_to_notifications and registered hidden by default.
+			Scope: "global", RegionID: "core/conversation.background-drawer",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/conversation.background-mark-seen", hidden),
+				web("core/conversation.background-open-routines", hidden),
+			},
+		},
+		{
+			// AGY multi-account picker: selecting an account is the essential model
+			// path, while the shortcut to the machine account-management destination
+			// is an optional entry that defaults hidden on Web and iOS.
+			Scope: "global", RegionID: "core/model.agy-accounts",
+			Entries: []assistantwire.UIPlacementEntry{
+				hostedPlacement("core/model.agy-manage-accounts", hidden, "web", "ios"),
+			},
+		},
+		{
 			Scope: "global", RegionID: "core/conversation.task-tray",
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/conversation.task-tray-bar", pinned),
@@ -161,7 +193,12 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				hostedPlacement("core/message.use-as-context", more, "web", "android", "harmony"),
 				hostedPlacement("core/message.rewind-conversation", more, "web", "android", "harmony", "ios"),
 				hostedPlacement("core/message.rewind-code", more, "web", "android", "harmony", "ios"),
+				web("core/message.rewind-fork", hidden),
 				hostedPlacement("core/message.delete", more, "web", "android", "ios"),
+				hostedPlacement("core/message.select-messages", hidden, "android", "ios"),
+				hostedPlacement("core/message.export-image", hidden, "android"),
+				hostedPlacement("core/message.ask-on-side", hidden, "harmony"),
+				hostedPlacement("core/message.send-to-main", hidden, "harmony"),
 			},
 		},
 		{
@@ -209,6 +246,17 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/composer.reference-skill", more),
 				web("core/composer.permission-mode", pinned),
 				web("core/composer.follow-up-mode", hidden),
+				hostedPlacement("core/composer.reference-knowledge", hidden, "harmony", "ios"),
+				hostedPlacement("core/composer.reference-todo", hidden, "harmony", "ios"),
+				hostedPlacement("core/composer.reference-inbox", hidden, "harmony", "ios"),
+				hostedPlacement("core/composer.ask-on-side", hidden, "harmony"),
+				hostedPlacement("core/composer.mention", hidden, "harmony"),
+				hostedPlacement("core/composer.camera", hidden, "ios"),
+				hostedPlacement("core/composer.scan-document", hidden, "ios"),
+				hostedPlacement("module/glasses/photo", hidden, "ios"),
+				hostedPlacement("core/composer.extension-prompts", hidden, "ios"),
+				hostedPlacement("module/voice/call", hidden, "ios"),
+				hostedPlacement("core/composer.pin-conversation-model", hidden, "ios"),
 			},
 		},
 		{

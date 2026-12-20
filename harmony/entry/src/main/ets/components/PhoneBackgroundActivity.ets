@@ -1,9 +1,16 @@
 import type { UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { SupervisionRoleActivity } from './SupervisionRoleActivity';
 import { resolveChatEntityNavigation } from '../models/SideSessions';
-import type { AuditTime, BackgroundRound } from '../core/BackgroundActivity';
-import { activityFeedRound, auditTime, compareAuditTime, splitBackgroundRounds } from '../core/BackgroundActivity';
+import type { AuditTime, BackgroundRound, UnifiedBackgroundGroup, UnifiedBackgroundSummaryView, UnifiedCategoryView } from '../core/BackgroundActivity';
+import { activityFeedRound, auditTime, BackgroundExpansionGeneration, compareAuditTime, isServerBackgroundFold, selectStandaloneServerFolds, splitBackgroundRounds, summarizeInternalReviewGroup, unifiedBackgroundGroups, unifiedBackgroundSummary } from '../core/BackgroundActivity';
 import { extractFeedPlansIndex, hydrateFeedItemsWithPlans, MAIN_FEED_TAIL_LIMIT, supportsFeedTail } from '../core/FeedTailProtocol';
+import {
+  parsePrerequisiteTodoRaw,
+  resolveHandoffPrerequisites,
+  type HandoffPrerequisiteCopy,
+  type HandoffPrerequisiteResult,
+  type PrerequisiteTodoInput
+} from '../core/HandoffPrerequisites';
 import type { BackgroundStallPresentation } from '../core/HomeTerminal';
 import { resolveBackgroundStallPresentation } from '../core/HomeTerminal';
 import type { TranscriptItem } from '../core/Domain';
@@ -47,6 +54,8 @@ interface BackgroundRecord extends AuditTime {
   key: string;
   round?: BoundRow<BackgroundRound>;
   event?: BoundRow<Record<string, Object>>;
+  reviewGroup?: BoundRow<BackgroundRound>[];
+  reviewSummary?: string;
 }
 
 function reviewRound(body: Record<string, Object>): number {
@@ -125,6 +134,14 @@ export struct PhoneBackgroundActivity {
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local viewport: number = 0;
   @Local rounds: BoundRow<BackgroundRound>[] = [];
+  // Phase 4C: one coalesced heterogeneous summary row (total + category breakdown) and the
+  // session-memory expansions of server scope="background" placeholders (never persisted).
+  @Local unifiedSummary: UnifiedBackgroundSummaryView | undefined = undefined;
+  @Local backgroundExpansions: Map<string, TranscriptItem[]> = new Map();
+  // Server scope="background" folds that replace every loose round between owner messages and so
+  // are stranded in the timeline (no activity row). They still need a lazy-expand entry (#35940).
+  @Local standaloneServerFolds: TranscriptItem[] = [];
+  private backgroundExpansionGeneration: BackgroundExpansionGeneration = new BackgroundExpansionGeneration();
   @Local feed: Record<string, Object>[] = [];
   @Local private eventRows: BoundRow<Record<string, Object>>[] = [];
   @Local opened: string[] = [];
@@ -207,14 +224,33 @@ export struct PhoneBackgroundActivity {
     this.feedCursors.clear();
     this.taskRows = this.model.todos;
     this.busy = true; this.error = ''; this.more = false; this.cursor = ''; this.feed = []; this.eventRows = []; this.rounds = []; this.opened = [];
+    this.unifiedSummary = undefined; this.backgroundExpansions = new Map();
+    this.standaloneServerFolds = []; this.backgroundExpansionGeneration.reset();
     try {
       this.transcript = this.model.readActivityTranscript(this.row, (items: readonly TranscriptItem[], more: boolean): void => {
         if (!this.current(ticket)) return;
+        // A transcript-file replacement can reuse session/seq/fold ids. Drop stale rendered
+        // expansions at the model's history-generation boundary (the model cache clears too).
+        if (this.backgroundExpansionGeneration.observe(this.transcript?.historyGeneration)) {
+          this.backgroundExpansions = new Map();
+        }
         const actual = this.model.mainActivityRow();
         const running = actual?.state === 'working' || actual?.state === 'running' || Wire.bool(actual?.data() || {}, 'working');
-        const next = Array.from(splitBackgroundRounds(items, running, this.rolesEnabled()).rounds);
+        const projection = splitBackgroundRounds(items, running, this.rolesEnabled());
+        const next = Array.from(projection.rounds);
         this.rounds = reconcileBoundRows(this.rounds, next, (round: BackgroundRound) => round.id,
           this.model, this.model, this.scope, this.scope);
+        // Heterogeneous coalescing across the whole loaded tail: one summary with a category tally.
+        const groups = unifiedBackgroundGroups(items, running);
+        this.unifiedSummary = unifiedBackgroundSummary(groups);
+        // Server folds stranded outside managed rounds still need a reachable lazy-expand entry.
+        const renderedFoldIds = new Set<string>();
+        for (const round of projection.rounds) {
+          for (const item of round.items) {
+            if (item.kind === 'fold') renderedFoldIds.add(item.id);
+          }
+        }
+        this.standaloneServerFolds = selectStandaloneServerFolds(items, groups, renderedFoldIds);
         this.more = more;
       }, (error: Error): void => { if (this.current(ticket)) this.error = error.message; });
       await Promise.all([this.transcript?.open(), this.openFeed(ticket), this.readTasks(ticket)]);
@@ -324,7 +360,7 @@ export struct PhoneBackgroundActivity {
           !activityFeedRound(rounds, kind, time)) continue;
       records.push({ key: binding.key, at: time.at, nanosWithinMs: time.nanosWithinMs, event: binding });
     }
-    return records.sort((left: BackgroundRecord, right: BackgroundRecord): number => {
+    const sorted = records.sort((left: BackgroundRecord, right: BackgroundRecord): number => {
       const leftTime: AuditTime = isMeaningfulTime(left.at) ? left : { at: 0, nanosWithinMs: 0 };
       const rightTime: AuditTime = isMeaningfulTime(right.at) ? right : { at: 0, nanosWithinMs: 0 };
       const timeOrder = compareAuditTime(rightTime, leftTime);
@@ -335,6 +371,48 @@ export struct PhoneBackgroundActivity {
       }
       return 0;
     });
+
+    const coalesced: BackgroundRecord[] = [];
+    let i = 0;
+    while (i < sorted.length) {
+      const first = sorted[i];
+      if (first.round && first.round.value.internalCardReviewSource) {
+        const group: BackgroundRecord[] = [first];
+        let j = i + 1;
+        while (j < sorted.length) {
+          const next = sorted[j];
+          if (!next.round || !next.round.value.internalCardReviewSource) break;
+          group.push(next);
+          j++;
+        }
+        if (group.length >= 2) {
+          const sources: string[] = [];
+          const boundRounds: BoundRow<BackgroundRound>[] = [];
+          for (const g of group) {
+            const r = g.round!;
+            boundRounds.push(r);
+            const src = r.value.internalCardReviewSource || '';
+            if (src) sources.push(src);
+          }
+          const summary = summarizeInternalReviewGroup(sources, boundRounds.length);
+          const summaryText = tr(summary.key)
+            .replace('{count}', String(summary.count))
+            .replace('{source}', summary.source);
+          coalesced.push({
+            key: 'review-group:' + first.key,
+            at: first.at,
+            nanosWithinMs: first.nanosWithinMs,
+            reviewGroup: boundRounds,
+            reviewSummary: summaryText
+          });
+          i = j;
+          continue;
+        }
+      }
+      coalesced.push(first);
+      i++;
+    }
+    return coalesced;
   }
 
   private auditWhen(at: string | number): string {
@@ -379,8 +457,27 @@ export struct PhoneBackgroundActivity {
   }
 
   private changeFold(item: TranscriptItem): void {
+    if (isServerBackgroundFold(item)) { void this.expandBackgroundFold(item); return; }
     const ticket = this.ticket;
     this.transcript?.unfold(item.id).catch((error: Error): void => { if (this.current(ticket)) this.error = error.message; });
+  }
+
+  // Server scope="background" placeholders use the on-demand `from_seq..through_seq&fold_work=1`
+  // path and stay in session memory keyed by fold id (never the persistent history cache). Repeated
+  // taps continue a `more === true` page.
+  private async expandBackgroundFold(item: TranscriptItem): Promise<void> {
+    const ticket = this.ticket;
+    try {
+      const expansion = await this.transcript?.expandBackgroundFold(item.id);
+      if (!this.current(ticket) || !expansion) return;
+      const next = new Map(this.backgroundExpansions);
+      next.set(item.id, expansion.items.slice());
+      this.backgroundExpansions = next;
+    } catch (error) { if (this.current(ticket)) this.error = (error as Error).message; }
+  }
+
+  private backgroundExpansionItems(foldId: string): TranscriptItem[] {
+    return this.backgroundExpansions.get(foldId) ?? [];
   }
 
   private task(item: Record<string, Object>): ResourceRow | undefined {
@@ -440,12 +537,59 @@ export struct PhoneBackgroundActivity {
     return tr('activity_handoff_' + (['active', 'resumed', 'continuation'].includes(wake) ? wake : 'new'));
   }
 
+  private prerequisiteCopy(): HandoffPrerequisiteCopy {
+    return {
+      waitingStatus: tr('activity_waiting_prerequisites'),
+      waitingForTemplate: tr('activity_waiting_for_prerequisites'),
+      waitingForMoreTemplate: tr('activity_waiting_for_prerequisites_more'),
+      listSeparator: tr('activity_list_separator')
+    };
+  }
+
+  private prerequisiteState(item: Record<string, Object>, agent?: TodoWorkspaceAgent): HandoffPrerequisiteResult {
+    const empty: HandoffPrerequisiteResult = {
+      hadPrerequisites: false,
+      waiting: false,
+      titles: [],
+      statusText: '',
+      detailLine: ''
+    };
+    if (agent) return empty;
+    const task = this.task(item);
+    if (!task) return empty;
+    const todo = new TodoWorkspaceItem(task.data(), task.manager);
+    if (todo.startError || todo.doneAt || todo.cancelledAt) return empty;
+    const owner = this.row.manager || this.model.profile.manager;
+    const loaded: PrerequisiteTodoInput[] = [];
+    const seen = new Set<string>();
+    const addRows = (rows: readonly ResourceRow[]): void => {
+      for (const row of rows) {
+        if (!row.id || seen.has(row.id)) continue;
+        if (row.manager && row.manager !== owner) continue;
+        if (row.group && row.group !== this.row.group && row.group !== this.model.profile.id) continue;
+        const parsed = parsePrerequisiteTodoRaw(row.data());
+        if (parsed) {
+          seen.add(row.id);
+          loaded.push(parsed);
+        }
+      }
+    };
+    addRows(this.taskRows);
+    addRows(this.model.todos);
+    return resolveHandoffPrerequisites(todo, undefined, [], loaded, this.prerequisiteCopy());
+  }
+
   private status(item: Record<string, Object>, agent?: TodoWorkspaceAgent): string {
     const task = this.task(item);
     if (!task) return tr('activity_task_gone');
     const todo = new TodoWorkspaceItem(task.data(), task.manager);
     if (todo.startError) return tr('activity_start_failed');
-    if (!agent) return tr(todo.doneAt ? 'activity_closed' : 'activity_starting_agent');
+    if (!agent) {
+      if (todo.doneAt || todo.cancelledAt) return tr('activity_closed');
+      const prereq = this.prerequisiteState(item, agent);
+      if (prereq.waiting) return prereq.statusText;
+      return tr('activity_starting_agent');
+    }
     const stage = todoWorkspaceStatus(todo, this.model.sessions);
     const session = this.listed(agent);
     if (!session || Wire.bool(session.data(), 'starting')) return tr('activity_starting');
@@ -498,6 +642,66 @@ export struct PhoneBackgroundActivity {
     })
   }
 
+  private unifiedSummaryLabel(): string {
+    const summary = this.unifiedSummary;
+    if (!summary || summary.total <= 0) return tr('activity_record');
+    return tr('bg_unified_summary').replace('{count}', String(summary.total));
+  }
+
+  // One compact coalesced row for every heterogeneous background contribution in the loaded tail.
+  // Expanding it reveals the ordered category tally; the individual audit records remain below.
+  @Builder unifiedSummaryRow() {
+    if (this.unifiedSummary && this.unifiedSummary.total > 0) {
+      Column({ space: 8 }) {
+        this.disclosure(this.unifiedSummaryLabel(), 'unified-background', 'unified-background-summary')
+        if (this.opened.includes('unified-background')) {
+          Column({ space: 6 }) {
+            ForEach(this.unifiedSummary.categories.slice(), (category: UnifiedCategoryView) => {
+              Row() {
+                Text(tr(category.labelKey))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary).layoutWeight(1)
+                Text(String(category.count))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontFeature(Tokens.tabularNumerals).fontColor(Colors.activity)
+              }.width('100%')
+            }, (category: UnifiedCategoryView) => category.kind)
+          }.width('100%').padding({ left: Tokens.spaceM, right: Tokens.spaceM }).alignItems(HorizontalAlign.Start)
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start)
+    }
+  }
+
+  // Server `scope="background"` folds that replaced every loose round between owner messages have
+  // no activity row (`splitBackgroundRounds` parks them in the timeline). Render their lazy-expand
+  // entry here with the drawer's governed Disclosure primitive (the same one every other expandable
+  // row uses) so the on-demand range loader stays reachable in that common top-level case (#35940).
+  @Builder standaloneServerFoldRows() {
+    ForEach(this.standaloneServerFolds, (fold: TranscriptItem) => {
+      Column({ space: 4 }) {
+        Disclosure({
+          open: this.backgroundExpansionItems(fold.id).length > 0,
+          label: tr('activity_expand'),
+          tint: Colors.secondary,
+          compact: false,
+          fullWidth: true,
+          viewId: 'activity.fold.' + fold.id,
+          onToggle: (): void => this.changeFold(fold)
+        })
+        ForEach(this.backgroundExpansionItems(fold.id), (expanded: TranscriptItem) => {
+          if (this.transcriptLabel(expanded)) {
+            Text(this.transcriptLabel(expanded)).width('100%')
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.ink).textAlign(TextAlign.Start)
+          }
+        }, (expanded: TranscriptItem) => expanded.id)
+      }.width('100%').alignItems(HorizontalAlign.Start)
+    }, (fold: TranscriptItem) => fold.id)
+  }
+
   @Builder dispatch(item: Record<string, Object>, agent?: TodoWorkspaceAgent, disambiguate: boolean = false) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 12 }) {
@@ -512,14 +716,16 @@ export struct PhoneBackgroundActivity {
               .maxFontScale(Tokens.typeMaxScale('cardTitle'))
               .fontWeight(FontWeight.Medium)
               .fontColor(Colors.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-            Text(this.badge(item))
-              .fontSize(Tokens.typeSize('badge', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('badge'))
-              .maxFontScale(Tokens.typeMaxScale('badge'))
-              .fontWeight(FontWeight.Bold)
-              .fontColor(Wire.text(Wire.object(item, 'body'), 'wake') === 'active' ? Colors.ink : Colors.surface)
-              .backgroundColor(Wire.text(Wire.object(item, 'body'), 'wake') === 'active' ? Color.Transparent : Colors.ink)
-              .padding({ left: 6, right: 6, top: 1, bottom: 1 }).border({ width: 0.5, color: Colors.ink, radius: 10 }).maxLines(1).id('dispatch.badge')
+            if (!this.prerequisiteState(item, agent).waiting) {
+              Text(this.badge(item))
+                .fontSize(Tokens.typeSize('badge', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('badge'))
+                .maxFontScale(Tokens.typeMaxScale('badge'))
+                .fontWeight(FontWeight.Bold)
+                .fontColor(Wire.text(Wire.object(item, 'body'), 'wake') === 'active' ? Colors.ink : Colors.surface)
+                .backgroundColor(Wire.text(Wire.object(item, 'body'), 'wake') === 'active' ? Color.Transparent : Colors.ink)
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 }).border({ width: 0.5, color: Colors.ink, radius: 10 }).maxLines(1).id('dispatch.badge')
+            }
           }.width('100%')
           Row({ space: 4 }) {
             if (agent) {
@@ -537,6 +743,16 @@ export struct PhoneBackgroundActivity {
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.secondary).maxLines(2)
           }
+          if (this.prerequisiteState(item, agent).detailLine) {
+            Text(this.prerequisiteState(item, agent).detailLine)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .id('dispatch.prerequisites.' + Wire.text(item, 'ref'))
+          }
           if (this.dispatchStallText(item, agent)) {
             Text(this.dispatchStallText(item, agent))
               .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -550,7 +766,8 @@ export struct PhoneBackgroundActivity {
         if (this.task(item)) { SymbolGlyph($r('sys.symbol.arrow_up_right')).fontSize('13vp').fontColor([Colors.secondary]).accessibilityLevel('no') }
       }.width('100%').padding(12).constraintSize({ minHeight: 64 })
     }.width('100%').padding(0).backgroundColor(Colors.styleCard || $r('app.color.activity_task_card')).border({ width: 0.5, color: $r('app.color.activity_card_edge'), radius: 15 })
-      .accessibilityText(this.titleFor(item, agent) + ' · ' + this.status(item, agent))
+      .accessibilityText([this.titleFor(item, agent), this.status(item, agent), this.prerequisiteState(item, agent).detailLine]
+        .filter((part: string): boolean => !!part).join(' · '))
       .enabled(!!this.task(item)).onClick(() => this.follow(item, agent))
       .id('dispatch.task.' + Wire.text(item, 'ref') + (disambiguate && agent ? '.' + agent.sessionId : ''))
   }
@@ -653,6 +870,23 @@ export struct PhoneBackgroundActivity {
     return label ? label + ' · ' + outcome : outcome;
   }
 
+  @Builder reviewGroupRecord(record: BackgroundRecord) {
+    Column({ space: 12 }) {
+      this.disclosure(record.reviewSummary || '', record.key, 'internal-review-group')
+      if (this.auditWhen(record.at)) {
+        Text(this.auditWhen(record.at)).fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
+      }
+      if (this.opened.includes(record.key) && record.reviewGroup) {
+        Column({ space: 12 }) {
+          ForEach(record.reviewGroup, (binding: BoundRow<BackgroundRound>) => {
+            this.activity(binding, record.at)
+          }, (binding: BoundRow<BackgroundRound>) => binding.key)
+        }.width('100%').padding({ left: Tokens.spaceM }).alignItems(HorizontalAlign.Start)
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
   @Builder activity(binding: BoundRow<BackgroundRound>, at: number) {
     Column({ space: 16 }) {
       if (binding.value.supervisionActivity && this.rolesEnabled()) {
@@ -695,12 +929,25 @@ export struct PhoneBackgroundActivity {
         if (this.opened.includes('work:' + binding.value.id)) {
           ForEach(binding.value.items.slice(1), (item: TranscriptItem) => {
             if (item.kind === 'fold') {
-              Button(tr('activity_expand'))
-                .constraintSize({ minHeight: Tokens.controlBar })
-                .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
-                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-                .accessibilityText(tr('activity_expand')).onClick(() => this.changeFold(item)).id('activity.fold.' + item.id)
+              Column({ space: 4 }) {
+                Button(tr('activity_expand'))
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                  .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                  .accessibilityText(tr('activity_expand')).onClick(() => this.changeFold(item)).id('activity.fold.' + item.id)
+                if (isServerBackgroundFold(item)) {
+                  ForEach(this.backgroundExpansionItems(item.id), (expanded: TranscriptItem) => {
+                    if (this.transcriptLabel(expanded)) {
+                      Text(this.transcriptLabel(expanded)).width('100%')
+                        .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                        .minFontScale(Tokens.typeMinScale('secondary'))
+                        .maxFontScale(Tokens.typeMaxScale('secondary'))
+                        .fontColor(Colors.ink).textAlign(TextAlign.Start)
+                    }
+                  }, (expanded: TranscriptItem) => expanded.id)
+                }
+              }.width('100%').alignItems(HorizontalAlign.Start)
             } else if (this.transcriptLabel(item)) {
               Text(this.transcriptLabel(item)).width('100%')
                 .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
@@ -776,8 +1023,11 @@ export struct PhoneBackgroundActivity {
       } else {
         Scroll() {
           Column({ space: 16 }) {
+            this.unifiedSummaryRow()
+            this.standaloneServerFoldRows()
             ForEach(this.records, (record: BackgroundRecord) => {
-              if (record.round) this.activity(record.round, record.at)
+              if (record.reviewGroup) this.reviewGroupRecord(record)
+              else if (record.round) this.activity(record.round, record.at)
               else if (record.event) this.auditRecord(record.event.value, record.at)
             }, (record: BackgroundRecord): string => record.key)
             if (this.more || this.cursor) {

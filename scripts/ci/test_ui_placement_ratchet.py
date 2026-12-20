@@ -12,7 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import changed_ratchets
 import ui_placement_parity as parity
 import ui_placement_ratchet as ratchet
-from ui_governance import policy, registry, slots
+from ui_governance import approvals, discovery, gates, pages, policy, registry, slots
+from ui_governance.parity import Default, Key
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = "web/src/views/ConversationActions.tsx"
@@ -34,6 +35,12 @@ class GuardTests(unittest.TestCase):
         self.root = Path(temp.name)
         for path in (slots.PATH, registry.PROJECTIONS):
             self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+        # The production page policy lists real per-file pages and directory roots whose source
+        # files do not exist in this synthetic repository (e.g. the HarmonyOS pages seeded by
+        # #34465). This suite exercises the slot/parity/legacy gates, so own an empty neutral
+        # contract here, matching test_changed_ratchets.RepositoryCase, rather than copying the
+        # growing production manifest and tripping its missing-source audit.
+        self.write(pages.PATH, json.dumps({"pages": []}))
         for path in ratchet.parity_paths(ROOT):
             self.write(path, (ROOT / path).read_text(encoding="utf-8"))
         self.write(HOST, "export const view = <PlacementActions ids={ids} />;\n")
@@ -85,12 +92,49 @@ class GuardTests(unittest.TestCase):
         path, = [path for path, text in catalog_sources(self.root).items() if before in text]
         self.replace(path, before, after)
 
-    def test_page_controls_do_not_affect_either_gate(self):
+    def test_catalog_move_requires_live_bindings_against_the_merge_base(self):
+        old, new = "apple/PersonaWatch/Panel.swift", "apple/PersonaWatch/Shell/Panel.swift"
+        source = "struct Panel {}"
+        self.write(old, source)
+        data = json.loads((self.root / slots.PATH).read_bytes())
+        data["slots"].append(dict(client="watchos", surface="tools", adapter="swiftui",
+                                  binding={old: {"containers": ["Panel"]}}))
+        self.write(slots.PATH, json.dumps(data))
+        self.git("init", "-qb", "main")
+        base = self.commit("Register the watch host")
+        self.git("switch", "-qc", "change")
+        binding = data["slots"][-1]["binding"]
+        binding[new] = binding.pop(old)
+        data["migrations"] = [{"from": old, "to": new}]
+        self.write(slots.PATH, json.dumps(data))
+        (self.root / old).unlink()
+        self.assertIn("requires both live sources", self.run_guard("--base", base)[1])
+        self.write(new, source)
+        self.assertEqual(self.run_guard("--base", base)[0], 0)
+
+    def test_page_controls_are_incremental_only(self):
+        self.write("web/package-lock.json", (ROOT / "web/package-lock.json").read_text(encoding="utf-8"))
         self.git("init", "-qb", "main")
         base = self.commit("Register the current placements")
         self.write(HOST, "export const view = <><button /><IconButton /></>;")
         self.assertEqual(self.run_guard("--base", base)[0], 0)
         head = self.commit("Add page-local controls")
+        if (ROOT / "web/node_modules/typescript/lib/typescript.js").is_file():
+            self.assertIn("IconButton", str(changed_ratchets.check(self.root, base, head)[0]))
+        else:
+            with self.assertRaisesRegex(changed_ratchets.CheckError, "Missing TypeScript"):
+                changed_ratchets.check(self.root, base, head)
+
+    def test_copy_and_style_edits_leave_both_core_and_module_actions_unchanged(self):
+        for path in ("web/package-lock.json", discovery.CLASSIFICATION):
+            self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+        self.write(HOST, '<button className="plain" onClick={openCall}>Call</button>')
+        self.git("init", "-qb", "main")
+        self.write("web/src/modules/voice/Audio.tsx", '<button onClick={selectDevice}>Device</button>')
+        base = self.commit("Show a call button and device picker")
+        self.write(HOST, '<button className="accent" onClick={openCall}>Start call</button>')
+        self.write("web/src/modules/voice/Audio.tsx", '<button onClick={selectDevice}>Microphone</button>')
+        head = self.commit("Restyle the same action and edit module copy")
         self.assertEqual(changed_ratchets.check(self.root, base, head)[0], [])
 
     def test_fixture_only_change_checks_the_candidate_not_the_checkout(self):
@@ -115,6 +159,7 @@ class GuardTests(unittest.TestCase):
             (lambda data: data["web"]["entry_choices"][-2]["visibilities"].insert(1, "more"), "unsupported Web visibility"),
             (lambda data: data["cases"].pop(), "four distinct"),
             (lambda data: data["cases"][0]["after"].clear(), "non-minimal"),
+            (lambda data: data["cases"][0]["inComposer"].remove("module/voice/dictation"), "incomplete Web plan"),
             (lambda data: data["mixed"]["after"].pop(), "status reorder"),
             (lambda data: data["mixed"]["steps"][0].update(legacy="hidden"), "V1 fallback"),
             (lambda data: data["sidebar"]["expected"]["sidebar_omitted"].clear(), "sidebar mask"),
@@ -155,6 +200,43 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(status, 1, output)
         self.assertIn(f"{parity.BEHAVIOR}: mobile scopes", output)
         self.assertIn("ios: no server binding for core/composer.actions: core/composer.model", output)
+
+    def test_voice_call_promotion_fails_even_with_matching_go_projections(self):
+        self.git("init", "-qb", "main")
+        base = self.commit("Keep voice calls hidden by default")
+        chat = CATALOG + "recommendation_chat.go"
+        for value in ("more", "pinned"):
+            with self.subTest(value=value):
+                for path, old, new in (
+                    (chat, '"module/voice/call", hidden', f'"module/voice/call", {value}'),
+                    (registry.PROJECTIONS, "module/voice/call=hidden", f"module/voice/call={value}"),
+                ):
+                    self.write(path, (ROOT / path).read_text(encoding="utf-8").replace(old, new))
+                head = self.commit(f"Promote voice calls to {value}")
+                failures, _, _ = changed_ratchets.check(self.root, base, head)
+                self.assertNotIn("scoped Core defaults", "\n".join(failures))
+                for host, region in (("web", "trailing-actions"), ("ios", "actions")):
+                    for size in parity.SIZES:
+                        key = parity.Key(f"core/composer.{region}", "module/voice/call", host, size)
+                        self.assertIn(f"{key} increases exposure: hidden -> {value}", failures)
+                        # A shipped position for older hubs does not change the registered default.
+                        self.assertIn(f"{key} recommends {value} but the client defaults to hidden", failures)
+
+    def test_both_gates_require_dictation_on_all_four_clients(self):
+        self.git("init", "-qb", "main")
+        base = self.commit("Register dictation")
+        for path in (parity.WEB, parity.APPLE_ACTIONS, parity.ANDROID_ACTIONS, parity.HARMONY_CHAT):
+            self.replace(path, "module/voice/dictation", "module/voice/typo")
+        head = self.commit("Misspell dictation registrations")
+        status, output = self.run_guard()
+        self.assertEqual(status, 1, output)
+        failures, _, _ = changed_ratchets.check(self.root, base, head)
+        for host in ("web", "ios", "android", "harmony"):
+            for size in parity.SIZES:
+                diagnostic = (f"{host}: missing registration for core/composer.actions: "
+                              f"module/voice/dictation ({host}:{size})")
+                self.assertIn(diagnostic, output)
+                self.assertIn(diagnostic, failures)
 
     def test_both_gates_reject_missing_extra_and_misspelled_registrations(self):
         self.git("init", "-qb", "main")
@@ -197,6 +279,53 @@ class GuardTests(unittest.TestCase):
         self.assertIn("macos:regular core/conversation.header: core/conversation.tasks is newly supported", "\n".join(failures))
         self.assertIn("harmony: no server binding for core/conversation.header: core/conversation.files", "\n".join(failures))
         self.assertIn("macos: missing registration for core/conversation.header: core/conversation.tasks", "\n".join(failures))
+
+    def test_mac_secondary_defaults(self):
+        sources = {path: (self.root / path).read_text(encoding="utf-8") for path in ratchet.parity_paths(self.root)}
+        legacy = "isHostedOnMac ? .pinned : defaultVisibility"
+        per_action = "isHostedOnMac ? macDefaultVisibility : defaultVisibility"
+        swift = sources[parity.APPLE_SECONDARY]
+        override = "var macDefaultVisibility: UIPlacementVisibility { .pinned }"
+
+        def problems(source):
+            return ratchet.parity_failures({**sources, parity.APPLE_SECONDARY: source})
+
+        self.assertEqual(problems(swift), [])
+        old = swift.replace(per_action, legacy)
+        drift = problems(old.replace(legacy, "isHostedOnMac ? .hidden : defaultVisibility"))
+        self.assertIn("macos:regular core/agents.directory-actions: core/agents.directory-search "
+                      "recommends pinned but the client defaults to hidden", drift)
+        with self.assertRaisesRegex(parity.PlacementError, "isHostedOnMac"):
+            problems(old.replace(legacy, "defaultVisibility"))
+
+        # Supply the incoming Apple and catalog declarations until they land together.
+        if legacy in swift:
+            agents = "var isHostedOnMac: Bool { self == .search || self == .filters }"
+            swift = swift.replace(legacy, per_action).replace(agents, agents + "\n    public " + override)
+            fallback = "var macDefaultVisibility: UIPlacementVisibility { defaultVisibility }"
+            swift = swift.replace("var id:", fallback + "\n    var id:", 1)
+            swift = swift.replace("case inboxList =", 'case sidebar = "core/navigation.sidebar-conversations"\n'
+                                                     '    case inboxList =')
+            swift = swift.replace("case .inboxList:", "case .sidebar: SidebarPlacement.allCases\n        case .inboxList:")
+            swift += '''
+                enum SidebarPlacement: String, SecondaryPlacementAction {
+                    case badge = "core/navigation.conversation-row-direction-badge"
+                    var defaultVisibility: UIPlacementVisibility { .hidden }
+                    var isHostedOnMac: Bool { true }
+                }'''
+            catalog = CATALOG + "recommendation_navigation.go"
+            sources[catalog] = sources[catalog].replace(
+                'web("core/navigation.conversation-row-direction-badge", hidden)',
+                'hostedPlacement("core/navigation.conversation-row-direction-badge", hidden, "web", "ios", "macos")')
+        self.assertEqual(problems(swift), [])
+        for declaration, before, after, entry in (
+            (override, "pinned", "hidden", "agents.directory-search"),
+            ("var defaultVisibility: UIPlacementVisibility { .hidden }", "hidden", "pinned", "conversation-row-direction-badge"),
+        ):
+            with self.subTest(entry=entry):
+                drift = problems(swift.replace(declaration, declaration.replace(before, after), 1))
+                message = f"{entry} recommends {before} but the client defaults to {after}"
+                self.assertTrue(any("macos:regular" in p and message in p for p in drift), drift)
 
     def test_native_secondary_registry_and_web_runtime_bindings_are_checked(self):
         self.replace(parity.APPLE_SECONDARY, 'self == .search || self == .filters', 'self == .search')
@@ -371,22 +500,75 @@ class GuardTests(unittest.TestCase):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_rejects_client_maps_even_alongside_valid_slots(self):
+        live = json.loads((ROOT / slots.PATH).read_bytes())
+        client = {"watchos": {"menu.swift": {"builders": ["menuItems"]}}}
+        for data in (client, {**live, **client}, {"slots": []}):
+            with self.subTest(keys=list(data)), self.assertRaises(ValueError):
+                slots.Catalog(json.dumps(data))
+
+    def test_moving_a_binding_to_another_surface_or_adapter_loses_the_original_slot(self):
+        row = dict(client="watchos", surface="quick", adapter="swift",
+                   binding={"menu.swift": {"builders": ["menuItems"]}})
+        base = slots.Catalog(json.dumps({"slots": [row]}))
+        for change in ({"surface": "toolbar"}, {"adapter": "other"}):
+            with self.subTest(change=change):
+                candidate = slots.Catalog(json.dumps({"slots": [{**row, **change}]}))
+                self.assertIn("watchos / quick / swift / menu.swift / builders / menuItems", str(base.losses(candidate)))
+
+    def test_slot_roles_survive_client_specific_adapters(self):
+        data = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        self.assertIn("slots", data)
+        self.assertLessEqual(set(data), {"slots", "migrations", "retirements"})
+        catalog = slots.local()
+        self.assertIsNotNone(catalog.web)
+        for client in ("apple", "android", "harmony"):
+            self.assertIn(client, catalog.placements)
+        row = next(row for row in data["slots"] if row["client"] == "watchos")
+        roles = row["binding"]["apple/PersonaWatch/PersonaWatchApp.swift"]
+        roles["builders"] = roles.pop("bindings")
+        self.assertIn("bindings / WatchSyncButton", str(catalog.losses(slots.Catalog(json.dumps(data)))))
+        with self.assertRaises(ValueError):
+            slots.Catalog('{"slots":[{"client":"watchos","surface":"quick","binding":{}}]}')
+
+    def test_unknown_client_never_reads_harmony_declarations(self):
+        from unittest.mock import patch
+        from ui_governance import parity as impl
+        files = {path: (ROOT / path).read_text(encoding="utf-8") for path in ratchet.parity_paths(ROOT)}
+        files.update(catalog_sources(ROOT))
+        path = CATALOG + "recommendation_chat.go"
+        files[path] = files[path].replace('"harmony"', '"watchos"')
+        with self.assertRaisesRegex(parity.PlacementError, 'watchos'):
+            parity.snapshot(files)
+        key = parity.Key("core/watch", "core/watch.shortcuts", "watchos", "compact")
+
+        def watch(sources, host, size):
+            yield key.region, sources["watch"], parity.Default(True, "hidden")
+
+        with patch.dict(impl.SCOPES, {("watchos", "compact"): watch}):
+            files["watch"] = key.entry_id
+            clients = impl.client_projection(files, [])
+            self.assertEqual([k for k in clients if k.host == "watchos"], [key])
+            self.assertTrue(any(k.host == "watchos" and v.supported for k, v in impl.server_projection(files).items()))
+
     def test_public_catalog_matches_go_projection_in_every_scope(self):
         expected = {}
         for line in (ROOT / CATALOG / "testdata/public_projections.golden").read_text(encoding="utf-8").splitlines():
             scope, region, *entries = line.split()
             for item in entries:
                 entry, visibility = item.split("=")
-                if region.startswith("core/") and entry.startswith("core/"):
+                if region.startswith("core/"):
                     expected[parity.Key(region, entry, *scope.split(":"))] = visibility
         actual = parity.server_projection(catalog_sources(ROOT))
         self.assertEqual({key: value.default_visibility for key, value in actual.items() if value.supported}, expected)
-        self.assertEqual(len({key[2:] for key in expected}), 9)
-        triples = {(key.host, key.region, key.entry_id) for key in expected}
-        self.assertIn(("web", "core/conversation.header", "core/conversation.chat-width"), triples)
-        self.assertEqual(len({region for _, region, _ in triples}), 39)
-        self.assertEqual(len({(region, entry) for _, region, entry in triples}), 348)
-        self.assertEqual(len(triples), 652)
+        scopes = set(parity.SCOPES)
+        self.assertEqual({key[2:] for key in expected}, scopes)
+        for region in ("core/conversation.header", "core/inbox.list-toolbar", "core/agents.directory-actions"):
+            self.assertEqual({key[2:] for key in expected if key.region == region}, scopes, region)
+        self.assertIn(parity.Key("core/conversation.header", "core/conversation.chat-width", "web", "regular"), expected)
+        for size in ("compact", "regular"):
+            handoff = parity.Key("core/conversation.header", "core/conversation.direction-handoff", "web", size)
+            self.assertEqual(actual[handoff], parity.Default(True, "hidden"))
 
     def test_collaboration_is_opt_in_on_android_and_keeps_the_web_toolbar(self):
         defaults = parity.server_projection(catalog_sources(ROOT))
@@ -397,6 +579,25 @@ class InventoryTests(unittest.TestCase):
                 for host, visibility in (("android", "hidden"), ("web", "pinned")):
                     key = parity.Key("core/messages.workspace-toolbar", f"core/messages.{action}", host, size)
                     self.assertEqual(defaults[key], parity.Default(True, visibility), key)
+
+    def test_new_module_shortcuts_must_start_hidden_only_in_core_regions(self):
+        source = '''
+            func publicRecommendation() assistantwire.UIPlacementRecommendation {
+                return recommendation([]assistantwire.UIPlacementBucket{
+                    {Scope: "web:regular", RegionID: "core/composer.actions", Entries: []assistantwire.UIPlacementEntry{
+                        hostedPlacement("module/voice/example", pinned, "web"),
+                    }},
+                })
+            }'''
+
+        def additions(catalog):
+            return policy.failures({}, parity.server_projection({CATALOG + "recommendation.go": catalog}))
+
+        self.assertEqual(additions(source.replace("core/composer.actions", "module/voice/actions")), [])
+        self.assertEqual(additions(source.replace("pinned", "hidden")), [])
+        for value in ("more", "pinned"):
+            problem, = additions(source.replace("pinned", value))
+            self.assertIn(f"module/voice/example is newly supported: default must be hidden, not {value}", problem)
 
     def test_policy_uses_the_effective_scope_not_the_global_declaration(self):
         def project(global_default, compact_default, hosts='"web"'):
@@ -430,6 +631,407 @@ class InventoryTests(unittest.TestCase):
                 self.assertIn(f"must be hidden, not {value}", expanded)
         self.assertEqual(policy.failures({}, project("hidden", "hidden")), [])
         self.assertEqual(policy.failures(project("hidden", "hidden"), project("hidden", "hidden", '"web", "ios"')), [])
+
+    APPROVED_ROW = {"entry": "core/shell.example-entry", "region": "core/shell.example",
+                    "scopes": ["web:compact", "web:regular"], "default": "pinned",
+                    "approval": {"source": "#1", "date": "2026-12-20", "words": "Show it by default."}}
+
+    def test_an_approved_default_admits_only_its_own_scope_entry_and_value(self):
+        def project(value, hosts='"web"'):
+            return parity.server_projection({CATALOG + "recommendation.go": f'''
+                func publicRecommendation() assistantwire.UIPlacementRecommendation {{
+                    return recommendation([]assistantwire.UIPlacementBucket{{
+                        {{Scope: "global", RegionID: "core/shell.example", Entries: []assistantwire.UIPlacementEntry{{
+                            hostedPlacement("core/shell.example-entry", {value}, {hosts}),
+                        }}}},
+                    }})
+                }}'''})
+
+        approved = approvals.parse(json.dumps({"approved": [self.APPROVED_ROW]}))
+        self.assertEqual(policy.failures({}, project("pinned"), approved), [])
+        # Without the table the same default is refused at both sizes, as before.
+        self.assertEqual(len(policy.failures({}, project("pinned"))), 2)
+        # Another value is refused and names the approval it missed.
+        problems = policy.failures({}, project("more"), approved)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(all("must be hidden, not more (approved: pinned, #1)" in p for p in problems), problems)
+        # Another host is not approved.
+        problems = policy.failures({}, project("pinned", '"web", "android"'), approved)
+        self.assertEqual(sorted(p.split()[0] for p in problems), ["android:compact", "android:regular"], problems)
+        # It approves where an entry starts, not raising one that exists.
+        problems = policy.failures(project("hidden"), project("pinned"), approved)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(all("increases exposure: hidden -> pinned" in p for p in problems), problems)
+
+    def test_the_approved_defaults_table_names_each_row_exactly(self):
+        row = self.APPROVED_ROW
+        self.assertEqual(approvals.parse(None), {})
+        self.assertEqual(approvals.parse('{"approved": []}'), {})
+        parsed = approvals.parse(json.dumps({"approved": [row]}).encode())
+        self.assertEqual({str(key) for key in parsed}, {"web:compact core/shell.example: core/shell.example-entry",
+                                                         "web:regular core/shell.example: core/shell.example-entry"})
+        self.assertEqual(set(parsed.values()), {approvals.Approval("pinned", "#1", "2026-12-20")})
+        approval = row["approval"]
+        for name, edit in (
+            ("hidden needs no row", {"default": "hidden"}),
+            ("unknown value", {"default": "shown"}),
+            ("scope without a size", {"scopes": ["web"]}),
+            ("no scopes", {"scopes": []}),
+            ("a scope twice", {"scopes": ["web:regular", "web:regular"]}),
+            ("not a placement ID", {"entry": "shell.example-entry"}),
+            ("source without #", {"approval": {**approval, "source": "1"}}),
+            ("date out of shape", {"approval": {**approval, "date": "20-12-2026"}}),
+            ("no words", {"approval": {**approval, "words": " "}}),
+            ("approval field missing", {"approval": {"source": "#1", "date": "2026-12-20"}}),
+            ("extra field", {"note": "x"}),
+        ):
+            with self.subTest(name), self.assertRaises(ValueError):
+                approvals.parse(json.dumps({"approved": [{**row, **edit}]}))
+        for table in ('[]', '{"rows": []}', json.dumps({"approved": [row, row]})):
+            with self.subTest(table=table[:20]), self.assertRaises(ValueError):
+                approvals.parse(table)
+        # The repository's own table reads, and every row names a source and the owner's words.
+        own = approvals.parse((ROOT / approvals.PATH).read_bytes())
+        self.assertTrue(all(value.source.startswith("#") for value in own.values()))
+        before, after = approvals.parse(json.dumps({"approved": [row]})), approvals.parse(json.dumps({"approved": [
+            {**row, "scopes": ["web:regular"], "default": "more"}]}))
+        self.assertEqual(approvals.changes(before, after), [
+            "approved default removed: web:compact core/shell.example: core/shell.example-entry = pinned (#1, 2026-12-20)",
+            "approved default changed: web:regular core/shell.example: core/shell.example-entry = pinned -> more (#1, 2026-12-20)",
+        ])
+
+    APPROVAL_URL = "https://github.com/nwverse/persona/issues/35887#issuecomment-2600000000"
+
+    def test_freeze_requires_a_public_link_only_for_added_or_changed_rows(self):
+        row = {**self.APPROVED_ROW, "approval": {**self.APPROVED_ROW["approval"], "url": self.APPROVAL_URL}}
+        base = approvals.parse(json.dumps({"approved": [self.APPROVED_ROW]}))
+        # A brand-new row without a verifiable permalink is refused, once per named scope.
+        new_without_link = approvals.parse(json.dumps({"approved": [self.APPROVED_ROW,
+                                                                     {**self.APPROVED_ROW, "entry": "core/shell.new-entry"}]}))
+        problems = approvals.freeze_problems(base, new_without_link)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(all("needs approval.url" in p and "core/shell.new-entry" in p for p in problems))
+        self.assertTrue(all("github.com/nwverse/persona" in p for p in problems))
+        # The same row with a public issue/PR comment permalink passes.
+        new_with_link = approvals.parse(json.dumps({"approved": [self.APPROVED_ROW,
+                                                                  {**self.APPROVED_ROW, "entry": "core/shell.new-entry",
+                                                                   "approval": {**self.APPROVED_ROW["approval"],
+                                                                                "url": self.APPROVAL_URL}}]}))
+        self.assertEqual(approvals.freeze_problems(base, new_with_link), [])
+        # Editing a grandfathered row's default without a link is a changed row and is refused.
+        changed = approvals.parse(json.dumps({"approved": [{**self.APPROVED_ROW, "default": "more"}]}))
+        self.assertTrue(any("changed frozen transition row" in p for p in approvals.freeze_problems(base, changed)))
+        # Adding the missing link to the unchanged grandfathered row is the allowed upgrade.
+        linked = approvals.parse(json.dumps({"approved": [row]}))
+        self.assertEqual(approvals.freeze_problems(base, linked), [])
+        # A malformed link is rejected at parse time.
+        for bad in ("https://example.com/nwverse/persona/issues/1",
+                    "https://github.com/other/repo/issues/1",
+                    "https://github.com/nwverse/persona/issues/1#issuecomment-not-a-number",
+                    "#35887"):
+            with self.subTest(url=bad), self.assertRaises(ValueError):
+                approvals.parse(json.dumps({"approved": [{**row, "approval": {**row["approval"], "url": bad}}]}))
+
+    def test_the_real_frozen_table_and_its_grandfathered_row_stay_compatible(self):
+        table = json.loads((ROOT / approvals.PATH).read_text(encoding="utf-8"))
+        self.assertEqual(table["status"], "frozen-transitional")
+        self.assertIn("frozen", table["about"].lower())
+        self.assertIn("#36134", table["about"])
+        parsed = approvals.parse((ROOT / approvals.PATH).read_bytes())
+        # The single freeze-era row has no url and must still parse and be identical to the base itself.
+        self.assertEqual(len(parsed), 2)
+        self.assertTrue(all(value.url is None for value in parsed.values()))
+        self.assertEqual(approvals.freeze_problems(parsed, parsed), [])
+
+    GATE_MANIFEST = {"gates": [
+        {"region": "core/shell.gate-demo", "parent_gate": "feature:gate_lab"},
+        {"region": "core/shell.entry-gate", "entry": "core/shell.entry-gate-new",
+         "parent_gate": {"kind": "module", "id": "execution-pools"}},
+    ]}
+
+    def test_parent_gate_manifest_parses_strings_and_objects(self):
+        bindings = gates.parse(json.dumps(self.GATE_MANIFEST))
+        self.assertEqual([(b.region, b.entry, str(b.gate)) for b in bindings], [
+            ("core/shell.gate-demo", None, "feature:gate_lab"),
+            ("core/shell.entry-gate", "core/shell.entry-gate-new", "module:execution-pools"),
+        ])
+        for bad in ('{"gates": [{"region": "core/x", "parent_gate": "nope:id"}]}',
+                    '{"gates": [{"region": "shell/x", "parent_gate": "feature:x"}]}',
+                    '{"gates": [{"region": "core/x", "parent_gate": {"kind": "server", "id": "x"}}]}',
+                    '{"gates": [{"region": "core/x", "parent_gate": "feature:Bad-Id"}]}'):
+            with self.subTest(bad=bad[:40]), self.assertRaises(ValueError):
+                gates.parse(bad)
+
+    def test_feature_stages_come_from_the_registry_shape(self):
+        stages = gates.feature_stages(
+            "features:\n  - id: gate_lab\n    summary: x\n    stage: beta\n"
+            "  - id: shipped\n    stage: stable\n")
+        self.assertEqual(stages, {"gate_lab": "beta", "shipped": "stable"})
+        self.assertEqual(gates.feature_stages(None), {})
+
+    def test_removed_graduated_is_read_from_inline_and_block_shapes(self):
+        text = (
+            "features:\n"
+            "  - id: graduated_feature\n"
+            "    stage: removed\n"
+            "    removed: {graduated: true, ledger: [a.b]}\n"
+            "  - id: withdrawn_feature\n"
+            "    stage: removed\n"
+            "    removed: {graduated: false}\n"
+            "  - id: block_feature\n"
+            "    stage: removed\n"
+            "    removed:\n"
+            "      graduated: false\n"
+            "  - id: no_flag\n"
+            "    stage: removed\n"
+            "    removed: {ledger: [a.b]}\n"
+            "  - id: bad_flag\n"
+            "    stage: removed\n"
+            "    removed: {graduated: \"yes\"}\n"
+        )
+        self.assertEqual(gates.feature_removed_graduated(text),
+                         {"graduated_feature": True, "withdrawn_feature": False, "block_feature": False})
+        self.assertEqual(gates.feature_removed_graduated(None), {})
+
+    def test_removed_graduated_ignores_trailing_comment_decoys(self):
+        # A YAML '#' comment is not data: a decoy "graduated: false" after "removed:" must not hide the real nested
+        # "graduated: true" (the ma-review P1 bypass). Quote-aware stripping keeps a '#' inside a quoted scalar.
+        text = (
+            "features:\n"
+            "  - id: comment_attack\n"
+            "    stage: removed\n"
+            "    removed: # graduated: false\n"
+            "      graduated: true\n"
+            "  - id: inline_decoy\n"
+            "    stage: removed\n"
+            "    removed: {graduated: true} # graduated: false\n"
+            "  - id: nested_decoy\n"
+            "    stage: removed\n"
+            "    removed:\n"
+            "      graduated: true # graduated: false\n"
+            "  - id: comment_only\n"
+            "    stage: removed\n"
+            "    removed: # graduated: false\n"
+            "  - id: quoted_hash\n"
+            "    stage: removed\n"
+            '    removed: {graduated: true, ledger: ["a#b"]}\n'
+        )
+        flags = gates.feature_removed_graduated(text)
+        self.assertEqual(flags["comment_attack"], True)
+        self.assertEqual(flags["inline_decoy"], True)
+        self.assertEqual(flags["nested_decoy"], True)
+        self.assertEqual(flags["quoted_hash"], True)
+        # A comment carrying a false is not a real flag: absent -> fail closed, not off.
+        self.assertNotIn("comment_only", flags)
+        self.assertEqual(
+            gates.gate_state(gates.Gate("feature", "comment_only"),
+                             {"comment_only": "removed"}, frozenset(), flags)[0], "unknown")
+        # End-to-end through evaluate: the spoofed beta -> removed move still graduates.
+        bindings = gates.parse(json.dumps({"gates": [
+            {"region": "core/shell.gate-demo", "parent_gate": "feature:comment_attack"}]}))
+        evaluation = gates.evaluate(
+            bindings, bindings, {"comment_attack": "beta"}, {"comment_attack": "removed"},
+            frozenset(), frozenset(), {}, flags)
+        self.assertEqual(len(evaluation.graduations), 1)
+
+    def test_removed_gate_uses_graduated_flag_and_fails_closed_without_it(self):
+        gate = gates.Gate("feature", "withdrawn")
+        on_gate = gates.Gate("feature", "graduated")
+        missing_gate = gates.Gate("feature", "unmarked")
+        stages = {"withdrawn": "removed", "graduated": "removed", "unmarked": "removed"}
+        removed = {"withdrawn": False, "graduated": True}
+        self.assertEqual(gates.gate_state(gate, stages, frozenset(), removed)[0], "off")
+        self.assertEqual(gates.gate_state(on_gate, stages, frozenset(), removed)[0], "on")
+        state, detail = gates.gate_state(missing_gate, stages, frozenset(), removed)
+        self.assertEqual(state, "unknown")
+        self.assertIn("graduated", detail)
+        # No removed map at all (older callers) cannot prove a removed gate off.
+        self.assertEqual(gates.gate_state(gate, stages, frozenset())[0], "unknown")
+
+    def test_beta_to_removed_graduated_false_does_not_graduate_but_true_does(self):
+        bindings = gates.parse(json.dumps({"gates": [
+            {"region": "core/shell.gate-demo", "parent_gate": "feature:gate_lab"}]}))
+        for graduated, expect_event in ((False, False), (True, True)):
+            with self.subTest(graduated=graduated):
+                evaluation = gates.evaluate(
+                    bindings, bindings, {"gate_lab": "beta"}, {"gate_lab": "removed"},
+                    frozenset(), frozenset(), {}, {"gate_lab": graduated})
+                self.assertEqual(bool(evaluation.graduations), expect_event)
+                if not expect_event:
+                    # An explicitly withdrawn removal is still a provably off gate for the allow rule.
+                    self.assertIn("core/shell.gate-demo", evaluation.regions)
+                    self.assertEqual(evaluation.problems, [])
+
+    def test_opt_in_modules_ignores_commented_out_signatures(self):
+        forged_line_comment = (
+            "package modapi\n"
+            "// func OptInModules() []string { _ = \"execution-pools\" }\n"
+            "func OptInModules() []string {\n"
+            "\treturn []string{\"personal-todos\"}\n"
+            "}\n")
+        self.assertEqual(gates.opt_in_modules(forged_line_comment), frozenset({"personal-todos"}))
+        forged_block_comment = (
+            "package modapi\n"
+            "/* func OptInModules() []string {\n"
+            "   return []string{\"execution-pools\"}\n"
+            "} */\n"
+            "func OptInModules() []string { return []string{\"task-workspace\"} }\n")
+        self.assertEqual(gates.opt_in_modules(forged_block_comment), frozenset({"task-workspace"}))
+        # Comment markers inside quoted literals must not truncate the real function body.
+        literal_markers = (
+            "func OptInModules() []string {\n"
+            '\treturn []string{"execution-pools", "a//b", "c/*d"}\n'
+            "}\n")
+        modules = gates.opt_in_modules(literal_markers)
+        self.assertIn("execution-pools", modules)
+        self.assertIn("a//b", modules)
+        self.assertIn("c/*d", modules)
+
+    def _eval(self, stages, after=None, before=None, opt_in=frozenset()):
+        bindings = gates.parse(json.dumps(self.GATE_MANIFEST))
+        return gates.evaluate(before or [], after or bindings, stages, stages, opt_in, opt_in)
+
+    def test_trusted_off_parent_gate_allows_new_more_or_pinned_defaults(self):
+        stages = {"gate_lab": "beta"}
+        evaluation = self._eval(stages, opt_in=frozenset({"execution-pools"}))
+        self.assertIn("core/shell.gate-demo", evaluation.regions)
+        self.assertEqual(evaluation.problems, [])
+        # policy.failures lets a newly supported entry under the region gate start at either non-hidden value.
+        def keys(value):
+            return {Key("core/shell.gate-demo", "core/shell.gate-demo-new", "web", size):
+                    Default(True, value) for size in ("compact", "regular")}
+        for value in ("more", "pinned"):
+            with self.subTest(value=value):
+                self.assertEqual(policy.failures({}, keys(value), gated=evaluation), [])
+        # The same entry without a gate still must start hidden.
+        self.assertEqual(len(policy.failures({}, keys("pinned"))), 2)
+
+    def test_entry_level_gate_covers_only_the_named_entry(self):
+        evaluation = self._eval({"gate_lab": "beta"}, opt_in={"execution-pools"})
+        self.assertIn(("core/shell.entry-gate", "core/shell.entry-gate-new"), evaluation.entries)
+        self.assertEqual(evaluation.problems, [])
+        gated_key = Key("core/shell.entry-gate", "core/shell.entry-gate-new", "web", "regular")
+        other_key = Key("core/shell.entry-gate", "core/shell.entry-gate-other", "web", "regular")
+        self.assertTrue(policy.failures({}, {gated_key: Default(True, "pinned")}, gated=evaluation) == [])
+        self.assertEqual(len(policy.failures({}, {other_key: Default(True, "pinned")}, gated=evaluation)), 1)
+
+    def test_parent_gate_fail_closed_for_fake_or_on_gates(self):
+        bindings = gates.parse(json.dumps({"gates": [
+            {"region": "core/shell.fake", "parent_gate": "feature:fake_lab"}]}))
+        # The head's own features.yaml cannot invent an off gate: the trusted base lacks the id.
+        evaluation = gates.evaluate([], bindings, {}, {"fake_lab": "beta"}, frozenset(), frozenset())
+        self.assertEqual(evaluation.regions, frozenset())
+        self.assertEqual(len(evaluation.problems), 1)
+        self.assertIn("absent from the trusted base", evaluation.problems[0])
+        # A feature that is already stable (on by default) is refused even if the head says beta.
+        on_bindings = gates.parse(json.dumps({"gates": [
+            {"region": "core/shell.on", "parent_gate": "feature:shipped"}]}))
+        evaluation = gates.evaluate([], on_bindings, {"shipped": "stable"}, {"shipped": "beta"}, frozenset(), frozenset())
+        self.assertEqual(evaluation.regions, frozenset())
+        self.assertIn("on by default", evaluation.problems[0])
+        # An unknown module with no readable opt-in authority is refused; a non-opt-in module is on.
+        module_bindings = gates.parse(json.dumps({"gates": [
+            {"region": "core/shell.mod", "parent_gate": "module:unknown-module"}]}))
+        evaluation = gates.evaluate([], module_bindings, {}, {}, frozenset(), frozenset())
+        self.assertTrue(any("opt-in module list could not be read" in p for p in evaluation.problems))
+        evaluation = gates.evaluate([], module_bindings, {}, {}, frozenset({"execution-pools"}),
+                                     frozenset({"execution-pools"}))
+        self.assertTrue(any("on by default" in p for p in evaluation.problems))
+
+    def _default_map(self, entries):
+        return {Key(region, entry, "web", "regular"): Default(True, value) for region, entry, value in entries}
+
+    def test_graduation_gate_names_every_visible_entry_under_the_gate(self):
+        before = gates.parse(json.dumps(self.GATE_MANIFEST))
+        # Base: gate_lab beta/off. Merge: the feature moves to stable.
+        evaluation = gates.evaluate(before, before, {"gate_lab": "beta"}, {"gate_lab": "stable"},
+                                     frozenset({"execution-pools"}), frozenset({"execution-pools"}))
+        # Only the feature gate graduated; the opt-in module binding stays off and produces no event.
+        self.assertEqual([g.binding.gate.id for g in evaluation.graduations], ["gate_lab"])
+        defaults = self._default_map([
+            ("core/shell.gate-demo", "core/shell.gate-demo-a", "pinned"),
+            ("core/shell.gate-demo", "core/shell.gate-demo-b", "more"),
+            ("core/shell.gate-demo", "core/shell.gate-demo-hidden", "hidden"),
+            ("core/shell.other", "core/shell.other-x", "pinned"),
+        ])
+        lines = gates.graduation_failures(evaluation.graduations, defaults)
+        self.assertEqual(len(lines), 2, lines)
+        self.assertTrue(all("graduation exposure gate" in line for line in lines))
+        self.assertTrue(any("gate-demo-a" in line and "pinned" in line for line in lines))
+        self.assertTrue(any("gate-demo-b" in line and "more" in line for line in lines))
+        self.assertFalse(any("gate-demo-hidden" in line for line in lines))
+        self.assertFalse(any("other-x" in line for line in lines))
+
+    def test_removing_the_gate_binding_is_a_graduation(self):
+        before = gates.parse(json.dumps({"gates": [
+            {"region": "core/shell.gate-demo", "parent_gate": "feature:gate_lab"}]}))
+        evaluation = gates.evaluate(before, [], {"gate_lab": "beta"}, {"gate_lab": "beta"},
+                                    frozenset(), frozenset())
+        self.assertEqual(len(evaluation.graduations), 1)
+        self.assertIn("binding was removed", evaluation.graduations[0].reason)
+        defaults = self._default_map([("core/shell.gate-demo", "core/shell.gate-demo-a", "pinned")])
+        lines = gates.graduation_failures(evaluation.graduations, defaults)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("gate-demo-a", lines[0])
+
+    def test_simultaneous_gate_add_and_graduation_is_still_caught(self):
+        # The binding is new in the same change that flips beta -> stable; the base has no binding, so the stage
+        # transition alone must still graduate every visible entry the after manifest binds.
+        after = gates.parse(json.dumps({"gates": [
+            {"region": "core/shell.gate-demo", "parent_gate": "feature:gate_lab"}]}))
+        evaluation = gates.evaluate([], after, {"gate_lab": "beta"}, {"gate_lab": "stable"},
+                                    frozenset(), frozenset())
+        self.assertEqual(len(evaluation.graduations), 1)
+        defaults = self._default_map([("core/shell.gate-demo", "core/shell.gate-demo-a", "pinned")])
+        self.assertEqual(len(gates.graduation_failures(evaluation.graduations, defaults)), 1)
+
+    def test_a_still_off_gate_has_no_graduation_findings(self):
+        bindings = gates.parse(json.dumps(self.GATE_MANIFEST))
+        evaluation = gates.evaluate(bindings, bindings, {"gate_lab": "beta"}, {"gate_lab": "beta"},
+                                     frozenset({"execution-pools"}), frozenset({"execution-pools"}))
+        self.assertEqual(evaluation.graduations, [])
+        self.assertEqual(gates.graduation_failures(evaluation.graduations, {}), [])
+
+    def _graduation_event(self):
+        binding = gates.Binding("core/shell.gate-demo", None, gates.Gate("feature", "gate_lab"))
+        return gates.Graduation(binding, "parent gate feature:gate_lab graduated")
+
+    def test_graduation_accepts_a_trusted_base_approval_matching_scope_and_value(self):
+        event = self._graduation_event()
+        key = Key("core/shell.gate-demo", "core/shell.gate-demo-a", "web", "regular")
+        defaults = {key: Default(True, "pinned")}
+        approved = {key: approvals.Approval("pinned", "#36134", "2026-12-20",
+                                           "https://github.com/nwverse/persona/issues/36134")}
+        self.assertEqual(gates.graduation_failures([event], defaults, approved), [])
+
+    def test_graduation_rejects_an_approval_that_misses_scope_entry_or_value(self):
+        event = self._graduation_event()
+        key = Key("core/shell.gate-demo", "core/shell.gate-demo-a", "web", "regular")
+        defaults = {key: Default(True, "pinned")}
+        exact = approvals.Approval("pinned", "#36134", "2026-12-20")
+        cases = {
+            "another scope": {Key("core/shell.gate-demo", "core/shell.gate-demo-a", "web", "compact"): exact},
+            "another entry": {Key("core/shell.gate-demo", "core/shell.gate-demo-b", "web", "regular"): exact},
+            "another value": {key: approvals.Approval("more", "#36134", "2026-12-20")},
+        }
+        for label, approved in cases.items():
+            with self.subTest(label=label):
+                lines = gates.graduation_failures([event], defaults, approved)
+                self.assertEqual(len(lines), 1, lines)
+                self.assertIn("core/shell.gate-demo-a", lines[0])
+
+    def test_graduation_does_not_use_a_row_absent_from_the_trusted_base_map(self):
+        # The caller supplies only the base-parsed table. A row the graduating PR adds to its own head copy is not in
+        # this map, so it cannot exempt the exposure even though the head table contains the exact matching row.
+        event = self._graduation_event()
+        key = Key("core/shell.gate-demo", "core/shell.gate-demo-a", "web", "regular")
+        defaults = {key: Default(True, "pinned")}
+        head_only = {key: approvals.Approval("pinned", "#36134", "2026-12-20")}
+        self.assertEqual(gates.graduation_failures([event], defaults, {}),
+                         gates.graduation_failures([event], defaults))
+        self.assertEqual(len(gates.graduation_failures([event], defaults, {})), 1)
+        # Passing the head-only map would exempt it; the wiring must therefore pass the base map (covered e2e).
+        self.assertEqual(gates.graduation_failures([event], defaults, head_only), [])
 
     def test_policy_tracks_host_protection_and_removal_in_each_scope(self):
         sources = {path: (ROOT / path).read_text(encoding="utf-8") for path in ratchet.parity_paths(ROOT)}

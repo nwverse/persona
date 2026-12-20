@@ -30,9 +30,6 @@ func (s *Service) quickCaptures() *captures.Component {
 // that holds only its Host and the Service's wake, which nothing replaces.
 func (s *Service) captureRoutes() { s.quickCaptures().Routes() }
 
-// captureLoop sorts the captures until ctx ends (service_run.go starts it).
-func (s *Service) captureLoop(ctx context.Context) { s.quickCaptures().Loop(ctx) }
-
 // trackRowOf is e as quick capture reads it (tracks_api.go's trackRow), when ok.
 func trackRowOf(e trackEntry, ok bool) (captures.Track, bool) {
 	if !ok {
@@ -75,7 +72,7 @@ func (h *capturesHost) UserOnly(w http.ResponseWriter, r *http.Request) bool {
 
 // TrackInboxNode asks the physical devices, as every optional capability is asked here (nodeAnnouncer).
 func (h *capturesHost) TrackInboxNode(machine string) bool {
-	nodes, ok := h.s.physicalDevices().(nodeAnnouncer)
+	nodes, ok := h.s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
 	return ok && nodes.NodeAnnounced(machine, nodeproto.TrackInbox)
 }
 
