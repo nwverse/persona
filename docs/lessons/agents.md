@@ -310,6 +310,9 @@ Keep routing and `interaction_answer` admission aligned: a zero-push test alone 
 Exercise the actual answer, its assistant attribution, origin reload and expiry, with the interactive side chat as a
 negative control. Bypass still permits a conservative command gate to ask about an unresolved executable expansion;
 that card's recipient is a separate decision from whether the shell command was classified.
+A route can name a reviewer for a source the Agent list never shows (a desktop runtime's headless child agent):
+admission that resolves the source through `findAgent` then strands the card. Answer it from the card, and keep the
+private, unattended and hidden-folder refusals on the lookup.
 
 For native Codex children, test the reply at the app-server boundary too (#26078). Approval can arrive before the
 first inventory update. The same-home parent can identify the dispatch, while the original child and card occurrence
