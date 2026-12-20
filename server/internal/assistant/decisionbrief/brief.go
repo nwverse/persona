@@ -58,8 +58,10 @@ func (p Policy) CheckAskUserFindings(raw []byte, decisionScope, ownerAction stri
 		return nil
 	}
 	var a askUserWire
-	if json.Unmarshal(raw, &a) != nil {
-		return []error{p.Required(fmt.Errorf("invalid decision brief: use text for prior_decision, new_context, reason and recommend"))} // parseAskUserArgs reports malformed arguments before this point
+	if err := json.Unmarshal(raw, &a); err != nil {
+		// parseAskUserArgs reports malformed arguments before this point
+		// except for brief-only fields that its wire shape does not decode.
+		return []error{p.Required(fmt.Errorf("invalid decision brief: use text for prior_decision, new_context, reason and recommend: %w", err))}
 	}
 	recommends := make([]string, len(a.Questions))
 	for i := range a.Questions {
@@ -141,13 +143,18 @@ func refuse(missing []string) error {
 
 func (p Policy) missing(priorDecision, newContext string, recommends []string, questions, label bool) []string {
 	out := []string{}
-	if empty(priorDecision) && normalized(priorDecision) != "none" {
+	badPrior := empty(priorDecision) && normalized(priorDecision) != "none"
+	badChange := empty(newContext) || repeats(newContext, priorDecision)
+	if badPrior {
 		out = append(out, `prior_decision (the owner's earlier decision or position and its date; say "none" or "not previously discussed" when there is none)`)
 	}
-	if empty(newContext) || repeats(newContext, priorDecision) {
+	if badChange {
 		out = append(out, `new_context (what changed, or why the earlier decision does not cover this; e.g. "this request now covers production data")`)
 	}
-	if len(out) > 0 && p.ctx != nil && p.contextFields.Resolve(p.ctx, p.tool, refuse(out)) == nil {
+	// A stale schema can omit the new fields. Supplied placeholders are still invalid.
+	invalidPrior := priorDecision != "" && badPrior
+	invalidChange := newContext != "" && badChange
+	if len(out) > 0 && !invalidPrior && !invalidChange && p.ctx != nil && p.contextFields.Resolve(p.ctx, p.tool, refuse(out)) == nil {
 		out = out[:0]
 	}
 	for i, recommend := range recommends {

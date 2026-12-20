@@ -86,3 +86,13 @@ func TestReviewRejectsRepeatedHeadline(t *testing.T) {
 		t.Fatalf("review: %q", err)
 	}
 }
+
+func TestOwnerCardPersonalResend(t *testing.T) {
+	e := newAskerEnv(t)
+	const login = `{"owner_action":"login","wait":false,"questions":[{"question":"Sign in to continue?"}]}`
+	for range 2 {
+		if err := e.cardError("ask_user", login); err != "" {
+			t.Fatal(err)
+		}
+	}
+}
