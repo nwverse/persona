@@ -42,12 +42,14 @@ type breakerCache struct {
 	clock   func() time.Time
 }
 
+// sameWindowStore never panics: a comparable struct type can hold an uncomparable value in an interface field, so
+// the value is checked (reflect.Value.Comparable), not the type. Such a store is never the same as another.
 func sameWindowStore(a, b WindowStore) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
-	return ta == tb && ta.Comparable() && a == b
+	va := reflect.ValueOf(a)
+	return va.Type() == reflect.TypeOf(b) && va.Comparable() && a == b
 }
 
 func (w windowState) hasUsage() bool {

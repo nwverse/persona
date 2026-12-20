@@ -605,3 +605,25 @@ func TestSpendCapWiringWithoutStoreNeverReadsLocation(t *testing.T) {
 		t.Fatal("a snapshot must still roll the windows over in the configured location")
 	}
 }
+
+// taggedWindowStore is a comparable type whose interface field holds a func: == on two of them panics (#36020).
+type taggedWindowStore struct {
+	spendcap.WindowStore
+	tag any
+}
+
+func TestSpendCapWindowStoreSwapUncomparableValue(t *testing.T) {
+	t.Parallel()
+	ws := &memWindowStore{}
+	st := taggedWindowStore{WindowStore: ws, tag: func() {}}
+	lim := spendcap.New()
+	lim.Configure(spendcap.WithWindowStore(st))
+	lim.Configure(spendcap.WithWindowStore(st))
+	lim.RecordModelCall(context.Background(), "m1", "api", aiwire.Usage{InputTokens: 10}, false)
+	if err := lim.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ws.upserts.Load() == 0 {
+		t.Fatal("the swapped-in store received no writes")
+	}
+}
