@@ -430,6 +430,7 @@ func runStreamHelperVersion(ctx context.Context, path string) (string, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "version")
 	streamHelperSysProcAttr(cmd)
+	cmd.WaitDelay = time.Second // a wrapper's child that keeps stdout open does not hold the answer past the timeout
 	out, err := cmd.Output()
 	if err != nil {
 		// A probe that was cancelled or ran out of its time says nothing about the binary: surface the context error.

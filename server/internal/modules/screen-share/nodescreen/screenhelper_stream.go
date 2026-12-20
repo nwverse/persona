@@ -306,7 +306,10 @@ func streamHelperFileKeyOf(helper string) (streamHelperFileKey, bool) {
 // and starting it for every answer is wasteful: a hit returns what was learned, and another path, size or modtime
 // starts over. A hash or probe that failed is not remembered, so the next answer tries again.
 type streamHelperIdentityCache struct {
-	mu     sync.Mutex
+	mu sync.Mutex
+	// gen counts the resets: a hash or probe that started before one must not store what it learned, which is about
+	// the binary that was replaced.
+	gen    uint64
 	key    streamHelperFileKey
 	sum    string
 	hashed bool
@@ -325,6 +328,7 @@ var streamIdentityProbeWait = 3 * time.Second
 func (c *streamHelperIdentityCache) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen++
 	c.key, c.sum, c.hashed, c.line, c.probed = streamHelperFileKey{}, "", false, "", false
 }
 
@@ -345,14 +349,17 @@ func (c *streamHelperIdentityCache) digest(helper string, key streamHelperFileKe
 		c.mu.Unlock()
 		return sum, true
 	}
+	gen := c.gen
 	c.mu.Unlock()
 	sum, _, err := streamHelperDigest(helper)
 	if err != nil {
 		return "", false
 	}
 	c.mu.Lock()
-	c.rekey(key)
-	c.sum, c.hashed = sum, true
+	if c.gen == gen {
+		c.rekey(key)
+		c.sum, c.hashed = sum, true
+	}
 	c.mu.Unlock()
 	return sum, true
 }
@@ -368,14 +375,17 @@ func (c *streamHelperIdentityCache) version(ctx context.Context, helper string, 
 		c.mu.Unlock()
 		return line, true
 	}
+	gen := c.gen
 	c.mu.Unlock()
 	line, err := streamIdentityProbe(ctx, helper)
 	if err != nil {
 		return "", false
 	}
 	c.mu.Lock()
-	c.rekey(key)
-	c.line, c.probed = line, true
+	if c.gen == gen {
+		c.rekey(key)
+		c.line, c.probed = line, true
+	}
 	c.mu.Unlock()
 	return line, true
 }

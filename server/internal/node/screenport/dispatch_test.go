@@ -65,3 +65,19 @@ func TestScreenMethodRefusesAnUnknownMethod(t *testing.T) {
 		t.Fatal("want an error")
 	}
 }
+
+// A Media interface that holds a nil pointer is no media service either: it answers the unavailable errors instead of
+// being dereferenced.
+func TestScreenMethodTreatsATypedNilMediaAsAbsent(t *testing.T) {
+	var media *fakeMedia
+	for method, code := range map[string]string{
+		"screen.dial": "video_unavailable", "screen.phone": "unavailable",
+		"screen.helper_install": "video_unavailable", "screen.nope": "unknown_method",
+	} {
+		_, err := ScreenMethod(media, method, context.Background(), nil)
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != code {
+			t.Fatalf("%s: err = %v, want code %s", method, err, code)
+		}
+	}
+}

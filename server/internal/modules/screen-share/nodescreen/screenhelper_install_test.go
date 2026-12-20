@@ -1697,3 +1697,108 @@ func TestInstallHelperDropsTheIdentityCache(t *testing.T) {
 		t.Fatalf("hashes = %d, want the new build hashed afresh", hashes.Load())
 	}
 }
+
+// A helper that leaves a child holding stdout must not hold the probe past the kill: exec.Cmd waits for the pipe to
+// close, so the wait is bounded and Output() returns soon after the deadline.
+func TestRunStreamHelperVersionBoundsTheWaitForAChildHoldingStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell to stand in for the helper")
+	}
+	if _, err := exec.LookPath("sleep"); err != nil {
+		t.Skip("needs sleep to stand in for the helper")
+	}
+	helper := filepath.Join(t.TempDir(), "persona-screen")
+	// The shell dies at the deadline; the sleep it left behind keeps the stdout pipe open.
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nsleep 5 &\nwait\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := runStreamHelperVersion(ctx, helper)
+	took := time.Since(start)
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && ctx.Err() == nil {
+		t.Skipf("this host cannot run a shell script from its temp dir: %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want %v", err, context.DeadlineExceeded)
+	}
+	if took > 3*time.Second {
+		t.Fatalf("the probe took %v: a child that keeps stdout open must not hold it past the kill", took)
+	}
+}
+
+// A hash or probe that was in flight when the cache was reset must not repopulate it: what it learned is about the
+// binary the install replaced. The lookup that started it still gets its answer.
+func TestStreamHelperIdentityDoesNotStoreWhatOutlivesAReset(t *testing.T) {
+	for _, step := range []string{"hash", "probe"} {
+		t.Run(step, func(t *testing.T) {
+			dir := withInstallSandbox(t)
+			external := filepath.Join(dir, "custom-screen.exe")
+			if err := os.WriteFile(external, []byte("MZ custom"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(screenStreamHelperEnv, external)
+			key, ok := streamHelperFileKeyOf(external)
+			if !ok {
+				t.Fatal("the helper file is missing")
+			}
+			started, release := make(chan struct{}), make(chan struct{})
+			unblock := func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}
+			var runs atomic.Int32
+			blockFirst := func() {
+				if runs.Add(1) == 1 {
+					close(started)
+					<-release
+				}
+			}
+			oldDigest, oldVersion := streamHelperDigest, streamHelperVersion
+			streamHelperDigest = func(path string) (string, int64, error) {
+				blockFirst()
+				return oldDigest(path)
+			}
+			streamHelperVersion = func(context.Context, string) (string, error) {
+				blockFirst()
+				return fmt.Sprintf("persona-screen 9.9.9 (wire %d)", screenVideoVersion), nil
+			}
+			t.Cleanup(func() {
+				unblock()
+				streamHelperDigest, streamHelperVersion = oldDigest, oldVersion
+				streamHelperIdentities.reset()
+			})
+
+			lookup := func() (string, bool) {
+				if step == "hash" {
+					return streamHelperIdentities.digest(external, key)
+				}
+				return streamHelperIdentities.version(context.Background(), external, key)
+			}
+			type answer struct {
+				value string
+				ok    bool
+			}
+			answers := make(chan answer, 1)
+			go func() { value, ok := lookup(); answers <- answer{value, ok} }()
+			<-started
+			streamHelperIdentities.reset()
+			unblock()
+			first := <-answers
+			if !first.ok || first.value == "" {
+				t.Fatalf("the lookup that was in flight: %+v, want its answer", first)
+			}
+			if !streamIdentityIsReset() {
+				t.Fatal("what completed after reset() was stored: the cache must stay empty")
+			}
+			if value, ok := lookup(); !ok || value != first.value || runs.Load() != 2 {
+				t.Fatalf("the next lookup: %q, %v after %d runs; want it learned afresh", value, ok, runs.Load())
+			}
+		})
+	}
+}
