@@ -266,8 +266,11 @@ func (e *Engine) extensionMinutes(r *Recording, in *recordingwire.RecordingWrite
 	if m.Title == "" {
 		m.Title = r.Name
 	}
-	m.When = fmt.Sprintf("%s – %s", start.Format("2006-01-02 15:04"), end.Format("15:04"))
-	if old, err := e.Store.ReadMinutes(string(r.ID)); err == nil {
+	m.When = r.DateOnly()
+	if m.When == "" {
+		m.When = fmt.Sprintf("%s – %s", start.Format("2006-01-02 15:04"), end.Format("15:04"))
+	}
+	if old, err := e.Store.storedMinutes(string(r.ID)); err == nil {
 		m.Version = max(m.Version, old.Version+1)
 		todos := map[string]string{} // an action the user made a to-do of keeps it
 		for _, a := range old.Actions {

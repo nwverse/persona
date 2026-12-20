@@ -379,7 +379,7 @@ func addUnique(list []string, v ...string) []string {
 // minutesSpanOf gives minutes written before they had a span the one of their recording (the knowledge base's,
 // minutes_read.go).
 func minutesSpanOf(m *Minutes, r *Recording, zone *time.Location) {
-	if m.Start.IsZero() && r != nil && !r.StartedAt.IsZero() {
+	if !m.UseRecordingDate(r) && m.Start.IsZero() && r != nil && !r.StartedAt.IsZero() {
 		m.Start, m.End = minutesSpan(r, zone)
 	}
 }

@@ -374,11 +374,11 @@ func linkImported(r *Recording, it *Item) {
 // video call held). The selection algorithm is minutesalgo.MatchCalendar; this maps the writers' Item values and the
 // hub window bounds onto the extension's pure values.
 func matchCalendar(r *Recording, kinds ...[]*Item) *Item {
-	window := minutesalgo.CalendarWindow{
-		Start: r.StartedAt,
-		From:  r.StartedAt.Add(-recordingwire.CalendarAhead),
-		To:    recordingEnd(r),
+	from, to, ok := recordingwire.MatchWindow(r)
+	if !ok {
+		return nil
 	}
+	window := minutesalgo.CalendarWindow{Start: r.StartedAt, From: from, To: to}
 	extKinds := make([][]minutesalgo.CalendarItem, len(kinds))
 	for i, items := range kinds {
 		extKinds[i] = make([]minutesalgo.CalendarItem, len(items))
@@ -862,7 +862,7 @@ func untitledMinutes(r *Recording, zone *time.Location, lang i18n.Lang) string {
 	case r.AITitle != "":
 		return r.AITitle
 	}
-	return i18n.T(lang, "kb-minutes.untitled", i18n.Args{"when": r.StartedAt.In(zone).Format("2006-01-02 15:04")})
+	return i18n.T(lang, "kb-minutes.untitled", i18n.Args{"when": r.StartLabel(zone)})
 }
 
 // minutesLineWeight is the rune budget of l for chunkLines, including the optional 〔S…〕 speaker marker (#17674).
@@ -991,7 +991,7 @@ func (e *engine) buildMinutesWith(r *Recording, a minutesAnswer, read []minutesL
 		UntitledTitle:  untitledMinutes(r, zone, lang),
 		ModelTitle:     titleLine(a.Title),
 		When:           minutesWhen(r, zone),
-		Day:            r.StartedAt.In(zone).Format("2006-01-02"),
+		Day:            cmp.Or(r.DateOnly(), r.StartedAt.In(zone).Format(time.DateOnly)),
 		People:         people,
 		Joined:         joined,
 		StoreSpan:      r.HubTranscribed() && (r.Conv == nil || r.Conv.Speakers == nil || r.Conv.Speakers.State != SpeakerStateCleared),
@@ -1131,6 +1131,9 @@ func wordByte(text string, i int) bool { return minutesalgo.WordByte(text, i) }
 
 // minutesWhen is "2006-01-02 15:04–16:10" in the user's zone; the formatting is minutesalgo.MinutesWhen.
 func minutesWhen(r *Recording, zone *time.Location) string {
+	if date := r.DateOnly(); date != "" {
+		return date
+	}
 	return minutesalgo.MinutesWhen(r.StartedAt, recordingEnd(r), zone)
 }
 
