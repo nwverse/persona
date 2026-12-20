@@ -244,7 +244,7 @@ func readTaskReviewArgs(ctx context.Context, args json.RawMessage, modelLed bool
 			Reason:          a.Reason,
 			EvidenceDetail:  a.EvidenceDetail,
 			Recommend:       a.Recommend,
-			BriefMissing:    policy.Missing(a.PriorDecision, a.NewContext, a.Recommend),
+			BriefMissing:    policy.Review(a.PriorDecision, a.NewContext, a.Recommend, a.Headline, a.Reason, options),
 			CostOfWaiting:   a.CostOfWaiting,
 			Options:         options,
 			OptionFollowUps: followUps,
@@ -689,6 +689,15 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if parkRequested && coverReg.targetID != "" {
 		park.Evidence = nil
 	}
+	var intent decisionbrief.Intent
+	if verdict == reviewNeedsUser && !parkDelayConsent {
+		intent = decisionbrief.ReviewIntent(t.ID, decision.Headline, a.NewContext, decision.Options)
+		release, err := s.reserveDecision(ctx, "review_"+randomHex(8), t.ID, intent)
+		if err != nil {
+			return "", err
+		}
+		defer release()
+	}
 	var priorReply *decisionAgentReply
 	reworkOverPre, _, _ := t.Supervision.reworkBlockedWithLimit(a.ReworkKind, modelLed, reworkCap)
 	mayRaiseDecision := verdict == reviewNeedsUser || verdict == reviewRework && decided && reworkOverPre
@@ -983,6 +992,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			reviewedAt = r.At
 			v.applyChecks(checks, r.At, "supervisor:"+self)
 			if verdict == reviewNeedsUser {
+				r.DecisionKey = intent.Key()
 				r.WhyOwner, r.Headline, r.Reason, r.EvidenceDetail, r.Recommend = decision.WhyOwner, decision.Headline, decision.Reason, decision.EvidenceDetail, decision.Recommend
 				r.VisualEvidence = decision.VisualEvidence.Clone()
 				r.Options, r.CostOfWaiting, r.CanWait = decision.Options, decision.CostOfWaiting, held

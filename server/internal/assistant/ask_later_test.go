@@ -302,7 +302,7 @@ func TestAskUserNoWaitEndIsToldAgainAfterAFailedSend(t *testing.T) {
 func TestAskUserNoWaitIsBounded(t *testing.T) {
 	e := newAskTodoEnv(t, nil)
 	for i := 0; i < askLaterMax; i++ {
-		e.askLater(askLaterArgs)
+		e.askLater(strings.Replace(askLaterArgs, "release PR", "release PR "+time.Duration(i).String(), 1))
 	}
 	if _, err := e.s.toolAskUser(context.Background(), "server", "c1x1x1", json.RawMessage(askLaterArgs)); err == nil ||
 		!strings.Contains(err.Error(), "not asked") {
