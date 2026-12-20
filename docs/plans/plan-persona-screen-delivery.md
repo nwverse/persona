@@ -77,9 +77,11 @@ delivery, not enablement.
 - The `internal/node` root package forwards `screen.*` methods today with one case per method in
   `server/internal/node/node.go` and thin wrappers in `server/internal/node/modules.go`. Adding a case there
   would grow a root package whose line ratchet has no headroom. Instead the forwarding moves into
-  `internal/node/screenport` as one generic entry point, and the root package keeps a single forwarder whose
-  switch lists `screen.dial`, `screen.phone` and `screen.helper_install`. The root package ends with no more
-  lines than it has today.
+  `internal/node/screenport` as one generic entry point (`screenport.ScreenMethod`), and the root package keeps a
+  single forwarder (`screenMethod`). `handleMethod`'s switch keeps the two labels it has, `screen.dial` and
+  `screen.phone`: its labels are a frozen list, so `screen.helper_install` is registered in the node's method table
+  with `nodeRPC` in `server/internal/node/modules.go` instead, which is consulted before that switch and reaches the
+  same forwarder. The root package ends with no more lines than it has today.
 
 ### 3. Node-side install
 

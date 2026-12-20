@@ -1411,8 +1411,11 @@ hardware video channel ("Windows video channel" below).
 - **Windows video channel.** A Windows node whose screen-share module finds the Persona Screen helper
   (`native/persona-screen`: `persona-screen.exe` next to the node's executable or in `~/.persona/bin`;
   `PERSONA_SCREEN_HELPER` names it) advertises `screen_video` in `desktop.status`, and the hub projects it in
-  `Machine.desktop.screen_video`. The helper captures the desktop with DXGI desktop duplication (or with
-  Windows.Graphics.Capture, or GDI, where the desktop has no DXGI output), scales and
+  `Machine.desktop.screen_video`. The helper is installed by the hub: the release publishes it as a helper program,
+  and while the computer is online with the module on, the hub hands the node the addresses and hashes and the node
+  verifies and installs it into `~/.persona/bin` (`server/internal/extmgr/desktop_helper.go`); a helper named by
+  `PERSONA_SCREEN_HELPER` is the user's own and the hub never replaces it. The helper captures the desktop with DXGI
+  desktop duplication (or with Windows.Graphics.Capture, or GDI, where the desktop has no DXGI output), scales and
   converts to NV12 with the D3D11 video processor, and encodes with the Media Foundation hardware encoder (H.264
   High, HEVC Main where the GPU offers one) in low-latency mode. It speaks the same video wire as the Mac's
   Persona Screen, so the node joins it to the pair's screen session (`screenhelper_stream.go`), the phone and
