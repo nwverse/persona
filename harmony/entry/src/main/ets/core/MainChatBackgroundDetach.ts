@@ -510,8 +510,10 @@ function hasInvisibleContextTagCandidateAt(raw: string, pos: number): boolean {
   if (pos >= raw.length || raw[pos] !== '<') return false;
   let i = pos + 1;
   let sawInvisible = false;
+  let sawOpeningWhitespace = false;
   while (i < raw.length) {
     if (isAsciiWhitespace(raw[i])) {
+      sawOpeningWhitespace = true;
       i++;
       continue;
     }
@@ -527,6 +529,7 @@ function hasInvisibleContextTagCandidateAt(raw: string, pos: number): boolean {
     i++;
     while (i < raw.length) {
       if (isAsciiWhitespace(raw[i])) {
+        sawOpeningWhitespace = true;
         i++;
         continue;
       }
@@ -555,8 +558,13 @@ function hasInvisibleContextTagCandidateAt(raw: string, pos: number): boolean {
       cursor++;
       matchedChars++;
     }
-    if (invisible && matchedChars === tag.length && isContextTagBoundary(raw, cursor)) {
-      return true;
+    if (matchedChars === tag.length && isContextTagBoundary(raw, cursor)) {
+      let boundaryPos = cursor;
+      while (boundaryPos < raw.length && isAsciiWhitespace(raw[boundaryPos])) boundaryPos++;
+      const invisibleBoundary = matchInvisibleOrNonAsciiSeparator(raw, boundaryPos) > 0;
+      if (invisible || (sawOpeningWhitespace && invisibleBoundary)) {
+        return true;
+      }
     }
   }
   return false;
