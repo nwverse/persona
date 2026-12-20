@@ -2625,3 +2625,116 @@ test('P2-R20-01: acknowledged delete prunes active foreground resourceRows even 
     stopClientTimers(mTodo);
   }
 });
+
+test('P2-R21-01: acknowledged delete prunes committed resourceRows across rejected or pending cross-kind navigation', async () => {
+  const makeRow = (id, kind, title = id) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, kind);
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // 1. Knowledge DELETE racing a rejected inbox GET
+  const mRejInbox = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aRow = makeRow('k-a', 'knowledge', 'A');
+    const bRow = makeRow('k-b', 'knowledge', 'B');
+    const archiveCalls = [];
+    let resolveRemove;
+    let knowCalls = 0;
+    mRejInbox.repo = () => ({
+      remove: () => new Promise((r) => { resolveRemove = r; }),
+      inbox: async () => { throw new Error('inbox_get_down'); },
+      knowledge: async () => {
+        knowCalls++;
+        return [aRow, bRow];
+      }
+    });
+    await mRejInbox.listResources('knowledge');
+    assert.equal(knowCalls, 1);
+    const origIndex = mRejInbox.indexKnowledgeArchive.bind(mRejInbox);
+    mRejInbox.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+
+    const delTask = mRejInbox.deleteResource(bRow);
+    await mRejInbox.listResources('inbox');
+    // activeResourceListKind is now 'inbox', yet resourceRows still displays knowledge [A, B]
+    resolveRemove(undefined);
+    assert.equal(await delTask, true);
+    assert.deepEqual(mRejInbox.knowledge.map((r) => r.title), ['A'], 'P2-R21-01(1): knowledge cache pruned to [A]');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['A'], 'P2-R21-01(1): archive pruned to [A]');
+    assert.deepEqual(mRejInbox.resourceRows.map((r) => r.title), ['A'], 'P2-R21-01(1): committed resourceRows pruned despite rejected inbox GET');
+    assert.equal(knowCalls, 1, 'P2-R21-01(1): zero extra post-delete knowledge GET calls');
+  } finally {
+    stopClientTimers(mRejInbox);
+  }
+
+  // 2. Knowledge DELETE acked while inbox GET remains pending, followed by rejection
+  const mPendInbox = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aRow = makeRow('k-a', 'knowledge', 'A');
+    const bRow = makeRow('k-b', 'knowledge', 'B');
+    let rejectInbox;
+    mPendInbox.repo = () => ({
+      remove: async () => {},
+      inbox: () => new Promise((_r, rej) => { rejectInbox = rej; }),
+      knowledge: async () => [aRow, bRow]
+    });
+    await mPendInbox.listResources('knowledge');
+    const inboxTask = mPendInbox.listResources('inbox');
+    assert.equal(await mPendInbox.deleteResource(bRow), true);
+    assert.deepEqual(mPendInbox.knowledge.map((r) => r.title), ['A'], 'P2-R21-01(2): knowledge cache pruned to [A]');
+    assert.deepEqual(mPendInbox.resourceRows.map((r) => r.title), ['A'], 'P2-R21-01(2): committed resourceRows pruned immediately while inbox GET pending');
+    rejectInbox(new Error('inbox_timeout'));
+    await inboxTask;
+    assert.deepEqual(mPendInbox.resourceRows.map((r) => r.title), ['A'], 'P2-R21-01(2): B stays pruned after pending inbox GET rejects');
+  } finally {
+    stopClientTimers(mPendInbox);
+  }
+
+  // 3a. Reverse direction: inbox delete + rejected knowledge search
+  const mInboxRev = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1 = makeRow('in-1', 'inbox', 'In 1');
+    const in2 = makeRow('in-2', 'inbox', 'In 2');
+    let resolveRemove;
+    mInboxRev.repo = () => ({
+      remove: () => new Promise((r) => { resolveRemove = r; }),
+      inbox: async () => [in1, in2],
+      knowledge: async () => { throw new Error('know_search_down'); }
+    });
+    await mInboxRev.listResources('inbox');
+    const delTask = mInboxRev.deleteResource(in2);
+    await mInboxRev.searchKnowledge('q');
+    resolveRemove(undefined);
+    assert.equal(await delTask, true);
+    assert.deepEqual(mInboxRev.inbox.map((r) => r.id), ['in-1'], 'P2-R21-01(3a): inbox pruned to [in-1]');
+    assert.deepEqual(mInboxRev.resourceRows.map((r) => r.id), ['in-1'], 'P2-R21-01(3a): committed inbox resourceRows pruned despite rejected knowledge search');
+  } finally {
+    stopClientTimers(mInboxRev);
+  }
+
+  // 3b. Reverse direction: todo delete + rejected knowledge search
+  const mTodoRev = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const t1 = makeRow('t-1', 'todo', 'Todo 1');
+    const t2 = makeRow('t-2', 'todo', 'Todo 2');
+    let removed = false;
+    let resolveRemove;
+    mTodoRev.repo = () => ({
+      remove: () => new Promise((r) => { resolveRemove = () => { removed = true; r(undefined); }; }),
+      todos: async () => (removed ? [t1] : [t1, t2]),
+      knowledge: async () => { throw new Error('know_search_down'); }
+    });
+    await mTodoRev.listResources('todo');
+    const delTask = mTodoRev.deleteResource(t2);
+    await mTodoRev.searchKnowledge('q');
+    resolveRemove(undefined);
+    assert.equal(await delTask, true);
+    assert.deepEqual(mTodoRev.todos.map((r) => r.id), ['t-1'], 'P2-R21-01(3b): todos pruned to [t-1]');
+    assert.deepEqual(mTodoRev.resourceRows.map((r) => r.id), ['t-1'], 'P2-R21-01(3b): committed todo resourceRows pruned despite rejected knowledge search');
+  } finally {
+    stopClientTimers(mTodoRev);
+  }
+});

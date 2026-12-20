@@ -8398,8 +8398,9 @@ export class ClientModel {
         this.pendingSignalsRev++;
         this.refreshMainBackgroundProjection();
       }
-      if (this.activeResourceListKind === '' || this.activeResourceListKind === row.kind) {
-        this.resourceRows = this.resourceRows.filter((item: ResourceRow) => item.key() !== row.key());
+      const deletedKey = row.key();
+      if (this.resourceRows.some((item: ResourceRow) => item.kind === row.kind && item.key() === deletedKey)) {
+        this.resourceRows = this.resourceRows.filter((item: ResourceRow) => item.kind !== row.kind || item.key() !== deletedKey);
       }
       await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
       if (needsKnowledgeCacheReplacement && this.owns(generation, scope)) {
