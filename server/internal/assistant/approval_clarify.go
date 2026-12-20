@@ -258,10 +258,6 @@ func (s *Service) expirePreparedGen(p *pending, gen uint64) {
 	clarifyFlow.ExpirePreparedGen(clarifyPortFor(s), p, gen)
 }
 
-func (s *Service) detachPreparedGen(p *pending, gen uint64, expireOnError bool) bool {
-	return clarifyFlow.DetachPreparedGen(clarifyPortFor(s), p, gen, expireOnError)
-}
-
 func stopPreparedTimersLocked(a *approvaldurable.Prepared) {
 	a.StopTimersLocked()
 }
@@ -307,12 +303,6 @@ func (s *Service) withPreparedStaleness(ix proto.Interaction) proto.Interaction 
 		}
 	}
 	return approvaldurable.ApplyStalenessNotice(ix, lang, time.Now())
-}
-
-// Both new questions and decisions claim this window under fleet.mu. A late
-// timer cannot extend a released card's deadline by accepting either one.
-func detachedWaitElapsedLocked(p *pending) bool {
-	return p.prepared.DetachedWaitElapsedLocked(persistentOwnerProposal(p.ix), time.Now())
 }
 
 type clarifyingCardKey struct{}
