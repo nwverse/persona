@@ -4181,3 +4181,230 @@ test('P2-R28-01: delegated recovery works from initial knowledgeCacheSeq === 0 a
     stopClientTimers(m);
   }
 });
+
+test('P2-R29-01: mid-refresh supersession triggers one bounded recovery in both response orderings for save and delete', async () => {
+  const makeK = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'knowledge');
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // Ordering 1 (Astra's exact repro): superseded bg GET B resolves BEFORE newer searchKnowledge('') GET C rejects
+  const mOrd1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    let saved = false;
+    let saveCalls = 0;
+    let unfilteredCalls = 0;
+    let resolveBgB;
+    let rejectClearC;
+    const archiveCalls = [];
+    mOrd1.repo = () => ({
+      save: async () => { saveCalls++; saved = true; },
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) return Promise.resolve(saved ? [] : [oldK]);
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        if (unfilteredCalls === 2) return new Promise((r) => { resolveBgB = r; });
+        if (unfilteredCalls === 3) return new Promise((_r, rej) => { rejectClearC = rej; });
+        return Promise.resolve([newK]);
+      }
+    });
+    await mOrd1.listResources('knowledge');
+    mOrd1.selected = oldK;
+    const origIndex = mOrd1.indexKnowledgeArchive.bind(mOrd1);
+    mOrd1.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await mOrd1.searchKnowledge('Old');
+
+    const saveTask = mOrd1.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(unfilteredCalls, 2, 'P2-R29-01(1): bg GET B must be in flight');
+
+    const clearTask = mOrd1.searchKnowledge(''); // GET C supersedes GET B
+    resolveBgB([newK]); // GET B loses sequence fence
+    assert.equal(await saveTask, true);
+    assert.equal(unfilteredCalls, 3, 'P2-R29-01(1): no duplicate GET D while GET C pending');
+
+    rejectClearC(new Error('clear_get_down'));
+    await clearTask;
+    assert.equal(unfilteredCalls, 4, 'P2-R29-01(1): recovery GET D issued after GET C rejects');
+    assert.equal(saveCalls, 1, 'P2-R29-01(1): zero duplicate mutation dispatches');
+    assert.equal(mOrd1.knowledge[0]?.title, 'New');
+    assert.equal(mOrd1.selected.title, 'New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New']);
+    assert.deepEqual(mOrd1.resourceRows, []);
+  } finally {
+    stopClientTimers(mOrd1);
+  }
+
+  // Ordering 2a: newer GET C rejects BEFORE superseded bg GET B resolves (recovery GET D succeeds)
+  const mOrd2a = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    let saved = false;
+    let saveCalls = 0;
+    let unfilteredCalls = 0;
+    let resolveBgB;
+    let rejectClearC;
+    const archiveCalls = [];
+    mOrd2a.repo = () => ({
+      save: async () => { saveCalls++; saved = true; },
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) return Promise.resolve(saved ? [] : [oldK]);
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        if (unfilteredCalls === 2) return new Promise((r) => { resolveBgB = r; });
+        if (unfilteredCalls === 3) return new Promise((_r, rej) => { rejectClearC = rej; });
+        return Promise.resolve([newK]);
+      }
+    });
+    await mOrd2a.listResources('knowledge');
+    mOrd2a.selected = oldK;
+    const origIndex = mOrd2a.indexKnowledgeArchive.bind(mOrd2a);
+    mOrd2a.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await mOrd2a.searchKnowledge('Old');
+
+    const saveTask = mOrd2a.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const clearTask = mOrd2a.searchKnowledge('');
+    rejectClearC(new Error('clear_get_down'));
+    await clearTask;
+    resolveBgB([newK]);
+    assert.equal(await saveTask, true);
+
+    assert.equal(unfilteredCalls, 4, 'P2-R29-01(2a): exactly one recovery GET D, no duplicate GET E');
+    assert.equal(saveCalls, 1);
+    assert.equal(mOrd2a.knowledge[0]?.title, 'New');
+    assert.equal(mOrd2a.selected.title, 'New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New']);
+    assert.deepEqual(mOrd2a.resourceRows, []);
+  } finally {
+    stopClientTimers(mOrd2a);
+  }
+
+  // Ordering 2b: newer GET C rejects -> recovery GET D ALSO rejects -> THEN GET B resolves (strictly 1 bounded retry)
+  const mOrd2b = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    let saved = false;
+    let unfilteredCalls = 0;
+    let resolveBgB;
+    let rejectClearC;
+    mOrd2b.repo = () => ({
+      save: async () => { saved = true; },
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) return Promise.resolve(saved ? [] : [oldK]);
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        if (unfilteredCalls === 2) return new Promise((r) => { resolveBgB = r; });
+        if (unfilteredCalls === 3) return new Promise((_r, rej) => { rejectClearC = rej; });
+        return Promise.reject(new Error('recovery_also_down'));
+      }
+    });
+    await mOrd2b.listResources('knowledge');
+    await mOrd2b.searchKnowledge('Old');
+    const saveTask = mOrd2b.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const clearTask = mOrd2b.searchKnowledge('');
+    rejectClearC(new Error('clear_get_down'));
+    await clearTask;
+    resolveBgB([oldK]);
+    assert.equal(await saveTask, true);
+    assert.equal(unfilteredCalls, 4, 'P2-R29-01(2b): strictly 1 bounded recovery GET D, no GET E');
+  } finally {
+    stopClientTimers(mOrd2b);
+  }
+
+  // Case 3: Ordinary direct refresh failure (no supersession) -> strictly 0 retries
+  const mDirect = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    let saved = false;
+    let unfilteredCalls = 0;
+    mDirect.repo = () => ({
+      save: async () => { saved = true; },
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) return Promise.resolve(saved ? [] : [oldK]);
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        return Promise.reject(new Error('direct_bg_down'));
+      }
+    });
+    await mDirect.listResources('knowledge');
+    await mDirect.searchKnowledge('Old');
+    assert.equal(await mDirect.saveResource(oldK, 'New', '', false), true);
+    assert.equal(unfilteredCalls, 2, 'P2-R29-01(3): ordinary direct refresh failure does not retry');
+  } finally {
+    stopClientTimers(mDirect);
+  }
+
+  // Case 4: Symmetric deleteResource mid-refresh supersession (Ordering 1)
+  const mDel = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aOld = makeK('k-a', 'A-old');
+    const aNew = makeK('k-a', 'A-new');
+    const bRow = makeK('k-b', 'B');
+    let setupDone = false;
+    let savedA = false;
+    let postSetupUnfiltered = 0;
+    let resolveHeldSaveBg;
+    let resolveDelBgB;
+    let rejectClearC;
+    const archiveCalls = [];
+    mDel.repo = () => ({
+      save: async () => { savedA = true; },
+      remove: async () => {},
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) return Promise.resolve(savedA ? [aNew] : [aOld]);
+        if (!setupDone) return Promise.resolve([aOld, bRow]);
+        postSetupUnfiltered++;
+        if (postSetupUnfiltered === 1) return new Promise((r) => { resolveHeldSaveBg = r; });
+        if (postSetupUnfiltered === 2) return new Promise((r) => { resolveDelBgB = r; });
+        if (postSetupUnfiltered === 3) return new Promise((_r, rej) => { rejectClearC = rej; });
+        return Promise.resolve([aNew]);
+      }
+    });
+    await mDel.listResources('knowledge');
+    setupDone = true;
+    mDel.selected = aOld;
+    await mDel.searchKnowledge('A');
+    const origIndex = mDel.indexKnowledgeArchive.bind(mDel);
+    mDel.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+
+    const saveATask = mDel.saveResource(aOld, 'A-new', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const delTask = mDel.deleteResource(bRow);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(postSetupUnfiltered, 2, 'P2-R29-01(4): delete replacement bg GET B must be in flight');
+
+    const clearTask = mDel.searchKnowledge('');
+    resolveDelBgB([aNew]);
+    assert.equal(await delTask, true);
+    assert.equal(postSetupUnfiltered, 3, 'P2-R29-01(4): no duplicate GET D while GET C pending');
+
+    rejectClearC(new Error('clear_get_down'));
+    await clearTask;
+    assert.equal(postSetupUnfiltered, 4, 'P2-R29-01(4): recovery GET D issued after GET C rejects');
+    assert.deepEqual(mDel.knowledge.map((r) => r.title), ['A-new']);
+    assert.equal(mDel.selected.title, 'A-new');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['A-new']);
+
+    resolveHeldSaveBg([aNew, bRow]);
+    assert.equal(await saveATask, true);
+    assert.deepEqual(mDel.knowledge.map((r) => r.title), ['A-new'], 'P2-R29-01(4): stale GET #1 cannot resurrect B');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['A-new']);
+  } finally {
+    stopClientTimers(mDel);
+  }
+});

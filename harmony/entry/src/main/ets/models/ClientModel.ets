@@ -8494,6 +8494,46 @@ export class ClientModel {
       if (this.knowledgeCachePendingSeq === kSeq) this.knowledgeCachePendingSeq = 0;
     }
   }
+  private async ensurePostMutationKnowledgeCache(
+    afterSeq: number,
+    startedUnfiltered: boolean,
+    generation: number,
+    scope: string,
+    target: string,
+    kind: string
+  ): Promise<void> {
+    const hasCommit = this.knowledgeCacheCommittedSeq > afterSeq;
+    const hasCurrentPending = this.knowledgeCachePendingSeq > afterSeq &&
+      this.knowledgeCachePendingSeq === this.knowledgeCacheSeq;
+    const directUnfilteredFailed = startedUnfiltered &&
+      this.knowledgeCacheSeq === afterSeq + 1 && !hasCurrentPending;
+    if (hasCommit || directUnfilteredFailed) return;
+    if (hasCurrentPending) {
+      this.armKnowledgeCacheRecovery(afterSeq, generation, scope, target, kind);
+      return;
+    }
+    this.armKnowledgeCacheRecovery(afterSeq, generation, scope, target, kind);
+    const refreshSeq = this.knowledgeCacheSeq + 1;
+    await this.refreshUnfilteredKnowledgeCache(generation, scope, target, kind);
+    if (!this.owns(generation, scope) || this.knowledgeKind !== kind) return;
+    if (this.knowledgeCacheCommittedSeq > afterSeq) return;
+    if (this.knowledgeCacheRecoveryAfterSeq !== afterSeq ||
+      this.knowledgeCacheRecoveryGen !== generation ||
+      this.knowledgeCacheRecoveryScope !== scope ||
+      this.knowledgeCacheRecoveryKind !== kind) {
+      return;
+    }
+    if (this.knowledgeCacheSeq > refreshSeq) {
+      const stillHasCurrentPending = this.knowledgeCachePendingSeq > afterSeq &&
+        this.knowledgeCachePendingSeq === this.knowledgeCacheSeq;
+      if (!stillHasCurrentPending) {
+        this.clearKnowledgeCacheRecovery();
+        await this.refreshUnfilteredKnowledgeCache(generation, scope, target, kind);
+      }
+      return;
+    }
+    this.clearKnowledgeCacheRecovery();
+  }
   private async revalidateCommittedKnowledgeSearch(generation: number, scope: string, target: string): Promise<void> {
     if (this.committedResourceListKind !== 'knowledge' || !this.committedResourceFiltered ||
       this.committedKnowledgeSearchQuery === undefined) {
@@ -8532,16 +8572,9 @@ export class ClientModel {
     await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
     if (!this.owns(generation, scope)) return;
     if (row.kind === 'knowledge') {
-      const hasPostAckCommit = this.knowledgeCacheCommittedSeq > postAckKnowledgeSeq;
-      const hasCurrentPostAckPending = this.knowledgeCachePendingSeq > postAckKnowledgeSeq &&
-        this.knowledgeCachePendingSeq === this.knowledgeCacheSeq;
-      const directUnfilteredFailed = startedUnfilteredKnowledge &&
-        this.knowledgeCacheSeq === postAckKnowledgeSeq + 1 && !hasCurrentPostAckPending;
-      if (!hasPostAckCommit && !hasCurrentPostAckPending && !directUnfilteredFailed) {
-        await this.refreshUnfilteredKnowledgeCache(generation, scope, target, this.knowledgeKind);
-      } else if (!hasPostAckCommit && hasCurrentPostAckPending) {
-        this.armKnowledgeCacheRecovery(postAckKnowledgeSeq, generation, scope, target, this.knowledgeKind);
-      }
+      await this.ensurePostMutationKnowledgeCache(
+        postAckKnowledgeSeq, startedUnfilteredKnowledge, generation, scope, target, this.knowledgeKind
+      );
       if (this.owns(generation, scope) && this.committedResourceListKind === 'knowledge' &&
         this.committedResourceFiltered && this.committedKnowledgeSearchQuery !== undefined) {
         const activeFilteredSameQuery =
@@ -8627,16 +8660,9 @@ export class ClientModel {
       }
       await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
       if (needsKnowledgeCacheReplacement && this.owns(generation, scope)) {
-        const hasPostDeleteCommit = this.knowledgeCacheCommittedSeq > postDeleteKnowledgeSeq;
-        const hasCurrentPostDeletePending = this.knowledgeCachePendingSeq > postDeleteKnowledgeSeq &&
-          this.knowledgeCachePendingSeq === this.knowledgeCacheSeq;
-        const directUnfilteredFailed = startedUnfilteredKnowledge &&
-          this.knowledgeCacheSeq === postDeleteKnowledgeSeq + 1 && !hasCurrentPostDeletePending;
-        if (!hasPostDeleteCommit && !hasCurrentPostDeletePending && !directUnfilteredFailed) {
-          await this.refreshUnfilteredKnowledgeCache(generation, scope, target, this.knowledgeKind);
-        } else if (!hasPostDeleteCommit && hasCurrentPostDeletePending) {
-          this.armKnowledgeCacheRecovery(postDeleteKnowledgeSeq, generation, scope, target, this.knowledgeKind);
-        }
+        await this.ensurePostMutationKnowledgeCache(
+          postDeleteKnowledgeSeq, startedUnfilteredKnowledge, generation, scope, target, this.knowledgeKind
+        );
       }
       if (needsFilteredSearchReplacement && this.owns(generation, scope) &&
         this.committedResourceListKind === 'knowledge' && this.committedResourceFiltered &&
