@@ -8,9 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"runtime"
 	"slices"
@@ -20,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -189,10 +188,10 @@ func NewBusHub(o BusOptions) *BusHub {
 			devicewire.MethodSSHProbe:        true,
 		},
 		Hub: o.Hub, Token: o.Token, HTTPClient: o.HTTPClient, Logf: o.Logf, Backoff: o.Backoff,
-		StopWhenRevoked: o.StopWhenRevoked, StopWhenRejected: o.StopWhenRejected,
+		StopWhenRevoked: o.StopWhenRevoked, StopWhenRejected: o.StopWhenRejected, StopWhenSuperseded: true,
 		// The hub's own manager (its child, or the built-in one's service dialing the hub's local address) is on the
 		// hub's machine: compressing its messages saves no network, and costs both ends the compressor's state.
-		Uncompressed: o.Deploy == "child" || o.Deploy == DeployService && id == assistantwire.AssistantID && loopbackHub(o.Hub),
+		Uncompressed: o.Deploy == "child" || o.Deploy == DeployService && id == assistantwire.AssistantID && bus.IsLoopbackHub(o.Hub),
 		HelloMethod:  assistantwire.MethodHello, ManagerLanes: true,
 		HelloParams: func() any {
 			status := b.status.Hello()
@@ -206,6 +205,11 @@ func NewBusHub(o BusOptions) *BusHub {
 			}
 			if len(status.ModuleFeatures) > 0 {
 				params["features"] = status.ModuleFeatures
+			}
+			if svc := b.service(); svc != nil {
+				if lease := svc.boundWriterLease(); lease != nil && lease.Epoch > 0 {
+					params["writer_epoch"] = lease.Epoch
+				}
 			}
 			return params
 		},
@@ -256,7 +260,7 @@ func NewBusHub(o BusOptions) *BusHub {
 		assistantwire.CapabilityTodoRevision, assistantwire.CapabilityTodoPlaces, assistantwire.CapabilityTodoAsks, assistantwire.CapabilityTodoTimeline, assistantwire.CapabilityTodoImages, devicewire.SharingCapability, devicewire.DevelopmentPackagesCapability, devicewire.PublishedPackagesCapability,
 		assistantwire.CapabilityExtensionInfoAccessScoped, assistantwire.CapabilityConversationTopics, assistantwire.CapabilityConversationOrganize, assistantwire.CapabilityManagerRestart, devicewire.SSHProbeCapability, assistantwire.CapabilityBusLanes, devicewire.ContentSearchCapability}
 	capabilities = append(append(capabilities, taskCapabilities()...), handoffCapabilities()...)
-	capabilities = append(capabilities, assistantwire.CapabilityTodoDecisionLater, assistantwire.CapabilityTaskDecisionLater)
+	capabilities = append(capabilities, assistantwire.CapabilityTodoDecisionLater, assistantwire.CapabilityTaskDecisionLater, assistantwire.CapabilityPlanPermissionPreview)
 	if reviewEnabled {
 		capabilities = append(capabilities, assistantwire.CapabilityProjectReview)
 	}
@@ -282,37 +286,27 @@ func NewBusHub(o BusOptions) *BusHub {
 	return b
 }
 
-// loopbackHub says the hub's URL is this machine's loopback address.
-func loopbackHub(hub string) bool {
-	u, err := url.Parse(hub)
-	if err != nil {
-		return false
-	}
-	if u.Hostname() == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(u.Hostname())
-	return ip != nil && ip.IsLoopback()
-}
-
 // Run keeps the connection to the hub up and serves it with svc, and runs svc's own work (its schedule) from when it
 // first connected (it needs the hub's hello: where it runs, the user's time zone), until ctx ends.
 func (b *BusHub) Run(ctx context.Context, svc *Service) error {
-	go svc.sourceSyncLoop(ctx)
-	// The manager stops when ctx ends: its turn judgments stop for good first (as on Close), then svc's work ends and
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	go svc.sourceSyncLoop(runCtx)
+	// The manager stops when runCtx ends: its turn judgments stop for good first (as on Close), then svc's work ends and
 	// drains, so none outlasting the drain writes. Service.Run's own end stops none: tests run a service again.
-	runCtx, endRun := context.WithCancel(context.WithoutCancel(ctx))
-	defer context.AfterFunc(ctx, func() { svc.tasks.turns.stop(); endRun() })()
+	svcCtx, endSvc := context.WithCancel(context.WithoutCancel(runCtx))
+	defer context.AfterFunc(runCtx, func() { svc.tasks.turns.stop(); endSvc() })()
 	runDone := make(chan struct{})
 	var ranService atomic.Bool
 	go func() {
 		defer close(runDone)
-		if b.client.Wait(ctx) == nil {
+		if b.client.Wait(runCtx) == nil {
 			ranService.Store(true)
-			svc.Run(runCtx)
+			svc.Run(svcCtx)
 		}
 	}()
-	err := b.Serve(ctx, svc)
+	err := b.Serve(runCtx, svc)
+	cancelRun()
 	<-runDone
 	if !ranService.Load() {
 		svc.tasks.turns.stop()
@@ -1014,7 +1008,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 	case assistantwire.MethodHealthDeep:
 		return handleBusRequest(ctx, assistantwire.HealthDeepMethod, decode,
 			func(ctx context.Context, _ buswire.None) (assistantwire.HealthDeepReport, error) {
-				return dbpools.HealthDeep(ctx, s.store(), b.opts.Extensions), nil
+				return dbpools.HealthDeep(ctx, s.store(), b.opts.Extensions, dbpools.ManagerBreakerProbe(ctx, s.modelsComponent.Load(), s.cardBurstTracker(), b.opts.Extensions, s.background.rounds.breakerSnapshots)), nil
 			})
 	}
 	if out, ok, err := s.conversationsRequest(ctx, method, params); ok { // extensions' assistant.read (conversations_rpc.go)
@@ -1331,7 +1325,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 			s.noteOwnerInstruction(ctx, p.SessionRef, p.Text, p.Source, p.ClientMsgID.String(), p.At)
 			s.noteOwnerAgentInput(p.SessionRef, p.Text, p.Source, p.ClientMsgID.String(), p.At)
 		}
-		s.userSpokeMessage(ctx, p.SessionRef, p.Text, p.ClientMsgID.String(), p.CountsAsPersonInput())
+		s.userSpokeMessage(autonomy.MarkIndirectCtx(ctx, p.Indirect || !p.CountsAsPersonInput()), p.SessionRef, p.Text, p.ClientMsgID.String(), p.CountsAsPersonInput())
 	case assistantwire.EventUserStopped:
 		var p SessionRef
 		if err := decode(&p); err != nil {

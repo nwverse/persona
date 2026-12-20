@@ -92,7 +92,7 @@ func (h *Hub) routes() http.Handler {
 	shared := h.artifactsDispatcher(h.sharingDispatcher(local))
 	root := h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(shared)))
 	tunnelBase := idleBodies(root)
-	h.tunnel.handler.Store(&tunnelBase)
+	h.setTunnelBaseHandler(tunnelBase)
 	return root
 }
 
@@ -718,7 +718,7 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if q.Has("after_seq") { // what came after the app's newest item (background sync); has_more is meaningless here
 		params["after_seq"] = atoi(q.Get("after_seq"))
 	}
-	for _, key := range [...]string{"lazy_images", "fold_work"} {
+	for _, key := range [...]string{"lazy_images", "fold_work", "fold_background"} {
 		if q.Get(key) == "1" {
 			params[key] = true
 		}
