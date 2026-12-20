@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	larkgate "github.com/nwverse/persona/server/internal/larkgate"
 )
 
 // spaceMain is PERSONA_SPACE outside any space: the assistant's main conversations and the ones beside them.
@@ -26,7 +27,6 @@ func assistantSpace(cwd string) string {
 	}
 	return spaceMain
 }
-
 // assistantLarkEnv puts the skills in the assistant's directory (the user's from ~/.persona/skills, linked, the
 // built-in ones and the plugins', assistantskills) and gives its process what its gated commands need: each gate's
 // command on PATH (a wrapper running the skill's script, when the skill is there) and its env. A gate with Auth keeps
@@ -237,6 +237,4 @@ func removeLarkCLIWrapper(path string) {
 var envName = lazyre.New(`^[A-Z_][A-Z0-9_]*$`)
 
 // safeCommandName: a plain file name for a command on PATH.
-func safeCommandName(s string) bool {
-	return commandNameRe.MatchString(s) && s != "lark-cli"
-}
+func safeCommandName(s string) bool { return larkgate.SafeCommandName(s) }
