@@ -511,6 +511,23 @@ function hasAnyContextTagToken(raw: string, offset: number): boolean {
   return false;
 }
 
+function containsMessageSourceOrInvalidContextTag(text: string): boolean {
+  let scan = 0;
+  while (scan < text.length) {
+    const lt = text.indexOf('<', scan);
+    if (lt < 0) return false;
+    const openTag = matchContextTagNameAt(text, lt);
+    if (openTag) {
+      const attrStart = lt + 1 + openTag.length;
+      const openEnd = findClosingAngleQuoteAware(text, attrStart);
+      if (openEnd < 0) return true;
+      if (classifyContextAttrs(text.slice(attrStart, openEnd)) !== 'other-context') return true;
+    }
+    scan = lt + 1;
+  }
+  return false;
+}
+
 function parseMessageSourceBody(rawBody: string): LeadingMessageSourceResult {
   try {
     const body = rawBody.trim();
@@ -540,8 +557,12 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
   const attrStart = pos + 1 + tag.length;
   const openEnd = findClosingAngleQuoteAware(raw, attrStart);
   if (openEnd < 0) return { status: 'invalid' };
-  const attrKind = classifyContextAttrs(raw.slice(attrStart, openEnd));
+  const attrs = raw.slice(attrStart, openEnd);
+  const attrKind = classifyContextAttrs(attrs);
   if (attrKind === 'invalid') return { status: 'invalid' };
+  if (attrKind === 'other-context' && containsMessageSourceOrInvalidContextTag(attrs)) {
+    return { status: 'invalid' };
+  }
   const bodyStart = openEnd + 1;
   let scan = bodyStart;
   if (attrKind === 'message-source') {
@@ -572,12 +593,14 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
       if (tagStack[tagStack.length - 1] !== closing.tag) return { status: 'invalid' };
       tagStack.pop();
       if (tagStack.length === 0) {
+        const body = raw.slice(bodyStart, nextLt);
+        if (containsMessageSourceOrInvalidContextTag(body)) return { status: 'invalid' };
         let nextOffset = closing.end;
         while (nextOffset < raw.length && /\s/.test(raw[nextOffset])) nextOffset++;
         return {
           status: 'block',
           attrKind: attrKind,
-          body: raw.slice(bodyStart, nextLt),
+          body: body,
           nextOffset: nextOffset
         };
       }
@@ -588,7 +611,9 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
     if (nestedTag) {
       const nestedAttrStart = nextLt + 1 + nestedTag.length;
       const nestedOpenEnd = findClosingAngleQuoteAware(raw, nestedAttrStart);
-      if (nestedOpenEnd < 0 || classifyContextAttrs(raw.slice(nestedAttrStart, nestedOpenEnd)) === 'invalid') {
+      if (nestedOpenEnd < 0) return { status: 'invalid' };
+      const nestedKind = classifyContextAttrs(raw.slice(nestedAttrStart, nestedOpenEnd));
+      if (nestedKind === 'invalid' || nestedKind === 'message-source') {
         return { status: 'invalid' };
       }
       tagStack.push(nestedTag);
