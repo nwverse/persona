@@ -39,6 +39,7 @@ import persona.core.demo.DemoHub
 import persona.spacepro.state.HubParitySnapshot
 import persona.spacepro.state.InboxItemSummary
 import persona.spacepro.state.SpatialInboxCoordinator
+import persona.spacepro.state.SpatialInboxItemDraftState
 import persona.spacepro.state.SpatialInboxModel
 import persona.spacepro.state.SpatialInboxMuteOption
 import persona.spacepro.state.SpatialInboxNoticeKind
@@ -641,10 +642,50 @@ class SpaceProWave36DeepInboxTest {
             coordinator.undoLastBulk(expectedHubGen = 1L)
             awaitCondition { !state.value.inboxWorkbench.bulkRunning && !state.value.hubParity.inboxItems.first { it.id == item2Id }.done }
             assertNull(state.value.inboxWorkbench.pendingBulkUndo)
+
+            // 5. Explicit dismissFeedback clears both feedback and pendingBulkUndo!
+            coordinator.bulkActOnItems(listOf("i-1"), InboxBulkAction.Done, expectedHubGen = 1L)
+            awaitCondition { !state.value.inboxWorkbench.bulkRunning && state.value.inboxWorkbench.pendingBulkUndo != null }
+            coordinator.dismissFeedback(expectedHubGen = 1L)
+            assertNull(state.value.inboxWorkbench.feedback)
+            assertNull(state.value.inboxWorkbench.pendingBulkUndo)
         } finally {
             synchronized(lock) { coordinator.clearLocked() }
             scope.cancel()
         }
+    }
+
+    @Test
+    fun reconcileGeneratedDraftsAppliesCollapsedDraftsPreservesEditsAndAdvancesEpochs() {
+        val appliedEpochs = LinkedHashMap<String, Long>()
+        val replyDrafts = LinkedHashMap<String, String>()
+
+        // 1. Draft finishes while item is collapsed/scrolled out of composition -> reconciled into hoisted map!
+        val gen1 = mapOf("i-1" to SpatialInboxItemDraftState(drafting = false, generatedDraft = "AI draft v1", draftEpoch = 1L))
+        SpatialInboxModel.reconcileGeneratedDrafts(gen1, appliedEpochs, replyDrafts)
+        assertEquals("AI draft v1", replyDrafts["i-1"])
+        assertEquals(1L, appliedEpochs["i-1"])
+
+        // 2. User edits reply manually; unrelated draft map churn at the same epoch MUST NOT overwrite user edits!
+        replyDrafts["i-1"] = "AI draft v1 (user edited)"
+        val otherChurn = gen1 + ("i-2" to SpatialInboxItemDraftState(drafting = true, generatedDraft = null, draftEpoch = 0L))
+        SpatialInboxModel.reconcileGeneratedDrafts(otherChurn, appliedEpochs, replyDrafts)
+        assertEquals("AI draft v1 (user edited)", replyDrafts["i-1"])
+
+        // 3. Clearing generatedDraft after send does NOT resurrect stale text, and a fresh epoch 2 applies cleanly!
+        replyDrafts.remove("i-1")
+        val cleared = mapOf("i-1" to SpatialInboxItemDraftState(drafting = false, generatedDraft = null, draftEpoch = 1L))
+        SpatialInboxModel.reconcileGeneratedDrafts(cleared, appliedEpochs, replyDrafts)
+        assertNull(replyDrafts["i-1"])
+
+        val gen2 = mapOf("i-1" to SpatialInboxItemDraftState(drafting = false, generatedDraft = "AI draft v2", draftEpoch = 2L))
+        SpatialInboxModel.reconcileGeneratedDrafts(gen2, appliedEpochs, replyDrafts)
+        assertEquals("AI draft v2", replyDrafts["i-1"])
+        assertEquals(2L, appliedEpochs["i-1"])
+
+        // 4. Empty drafts map (teardown) resets appliedEpochs cleanly.
+        SpatialInboxModel.reconcileGeneratedDrafts(emptyMap(), appliedEpochs, replyDrafts)
+        assertTrue(appliedEpochs.isEmpty())
     }
 
     @Test
@@ -658,20 +699,35 @@ class SpaceProWave36DeepInboxTest {
         val demoHub = DemoHub(demoJson, scope)
         val rawDemo = SpatialParityCodecs.parseInboxItems(kotlinx.coroutines.runBlocking { demoHub.inbox() })
         assertTrue(rawDemo.isNotEmpty())
-        val firstId = rawDemo.first().id
+        val firstRaw = rawDemo.first()
+        val firstId = firstRaw.id
+        // Seed sentinel preview + loading=true so awaitCondition CANNOT succeed before the real Demo refresh merge runs!
         val enriched = rawDemo.mapIndexed { idx, item ->
             if (idx == 0) {
                 item.copy(
+                    preview = "stale-before-demo-refresh",
+                    done = true,
+                    doneBy = "dismissed",
+                    unread = false,
+                    version = "demo-v9",
                     folder = "engineering/reviews",
                     folderBy = "model",
                     suggestion = InboxSuggestion(version = 1L, kind = "reply", text = "Ship it"),
                     muteOptions = listOf(SpatialInboxMuteOption(tag = "repo", value = "org/app", name = "org/app")),
+                    linkedStatusLine = "Linked PR #42",
                 )
             } else {
                 item
             }
         }
-        val state = MutableStateFlow(SpatialUiState(hubParity = HubParitySnapshot(inboxItems = enriched)))
+        val state = MutableStateFlow(
+            SpatialUiState(
+                hubParity = HubParitySnapshot(
+                    inboxItems = enriched,
+                    loading = true,
+                ),
+            ),
+        )
         val parity = SpatialParityCoordinator(
             hubStorageLock = lock,
             state = state,
@@ -692,11 +748,20 @@ class SpaceProWave36DeepInboxTest {
         )
         try {
             parity.refreshHubParity()
-            awaitCondition { !state.value.hubParity.loading && state.value.hubParity.inboxItems.isNotEmpty() }
+            awaitCondition {
+                !state.value.hubParity.loading &&
+                    state.value.hubParity.inboxItems.first { it.id == firstId }.preview == firstRaw.preview
+            }
             val refreshedFirst = state.value.hubParity.inboxItems.first { it.id == firstId }
+            assertTrue(refreshedFirst.done)
+            assertEquals("dismissed", refreshedFirst.doneBy)
+            assertFalse(refreshedFirst.unread)
+            assertEquals("demo-v9", refreshedFirst.version)
             assertEquals("engineering/reviews", refreshedFirst.folder)
+            assertEquals("model", refreshedFirst.folderBy)
             assertEquals(1L, refreshedFirst.suggestion?.version)
-            assertEquals(1, refreshedFirst.muteOptions.size)
+            assertEquals("org/app", refreshedFirst.muteOptions.single().value)
+            assertEquals("Linked PR #42", refreshedFirst.linkedStatusLine)
         } finally {
             scope.cancel()
         }

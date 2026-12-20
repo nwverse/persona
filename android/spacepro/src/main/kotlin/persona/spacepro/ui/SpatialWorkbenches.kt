@@ -247,6 +247,7 @@ fun SpatialWorkbenchPane(
                 mutatingIds = state.mutatingInboxIds,
                 inboxState = state.inboxWorkbench,
                 deepCallbacks = inboxDeepCallbacks,
+                hubGeneration = state.machineTelemetry.hubGeneration,
                 badge = badge,
                 loading = state.hubParity.loading,
                 canOpenWeb = canOpenWeb,

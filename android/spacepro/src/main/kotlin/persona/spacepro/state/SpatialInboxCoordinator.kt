@@ -177,6 +177,31 @@ object SpatialInboxModel {
             .toSet() + target.id
     }
 
+    /**
+     * Reconciles newly generated AI drafts from [draftsByItemId] into hoisted per-item [replyDrafts]
+     * tracked by [appliedEpochs]. Applying at the workbench level ensures drafts arriving while an item
+     * is collapsed, switched, or scrolled out of `LazyColumn` are preserved without overwriting manual
+     * edits on already-applied epochs.
+     */
+    fun reconcileGeneratedDrafts(
+        draftsByItemId: Map<String, SpatialInboxItemDraftState>,
+        appliedEpochs: MutableMap<String, Long>,
+        replyDrafts: MutableMap<String, String>,
+    ) {
+        if (draftsByItemId.isEmpty()) {
+            appliedEpochs.clear()
+            return
+        }
+        draftsByItemId.forEach { (itemId, draftState) ->
+            val generated = draftState.generatedDraft
+            val applied = appliedEpochs[itemId] ?: 0L
+            if (draftState.draftEpoch > applied && !generated.isNullOrBlank()) {
+                appliedEpochs[itemId] = draftState.draftEpoch
+                replyDrafts[itemId] = generated
+            }
+        }
+    }
+
     fun redactError(err: Throwable, languageTag: String): String {
         val raw = SpatialErrorFormatting.formatUserFacingError(err, languageTag)
         val withoutBearer = BEARER_TOKEN_REGEX.replace(raw, "Bearer [redacted]")

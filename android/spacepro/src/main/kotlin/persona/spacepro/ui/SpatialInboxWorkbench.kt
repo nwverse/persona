@@ -62,6 +62,7 @@ internal fun SpatialInboxWorkbench(
     mutatingIds: Set<String>,
     inboxState: SpatialInboxWorkbenchState = SpatialInboxWorkbenchState(),
     deepCallbacks: InboxDeepCallbacks = InboxDeepCallbacks(),
+    hubGeneration: Long = 0L,
     badge: String?,
     loading: Boolean,
     canOpenWeb: Boolean,
@@ -78,8 +79,8 @@ internal fun SpatialInboxWorkbench(
     val playSound = rememberSpatialAudioFeedback()
     var filter by rememberSaveable { mutableStateOf(InboxWorkbenchFilter.Open) }
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
-    val replyDrafts = remember { mutableStateMapOf<String, String>() }
-    val appliedDraftEpochs = remember { mutableStateMapOf<String, Long>() }
+    val replyDrafts = remember(hubGeneration) { mutableStateMapOf<String, String>() }
+    val appliedDraftEpochs = remember(hubGeneration) { mutableStateMapOf<String, Long>() }
     val mergedItems = remember(items, doneHistory, filter) {
         if (filter == InboxWorkbenchFilter.Open || doneHistory.isEmpty()) items
         else {
@@ -113,19 +114,12 @@ internal fun SpatialInboxWorkbench(
         listState.scrollToItem(0)
     }
 
-    LaunchedEffect(inboxState.draftsByItemId) {
-        if (inboxState.draftsByItemId.isEmpty()) {
-            appliedDraftEpochs.clear()
-        } else {
-            inboxState.draftsByItemId.forEach { (itemId, draftState) ->
-                val generated = draftState.generatedDraft
-                val applied = appliedDraftEpochs[itemId] ?: 0L
-                if (draftState.draftEpoch > applied && !generated.isNullOrBlank()) {
-                    appliedDraftEpochs[itemId] = draftState.draftEpoch
-                    replyDrafts[itemId] = generated
-                }
-            }
-        }
+    LaunchedEffect(hubGeneration, inboxState.draftsByItemId) {
+        SpatialInboxModel.reconcileGeneratedDrafts(
+            draftsByItemId = inboxState.draftsByItemId,
+            appliedEpochs = appliedDraftEpochs,
+            replyDrafts = replyDrafts,
+        )
     }
 
     Column(
