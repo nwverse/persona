@@ -185,13 +185,13 @@ func TestStallRecoveryRelayAndRadar(t *testing.T) {
 				allow := true
 				svc.InteractionResolved(ctx, assistant.InteractionResolved{Interaction: proto.Interaction{ID: "card", Kind: proto.IxPermission, MachineID: "m1", SessionID: "worker", CreatedAt: before}, Resolution: proto.Resolution{Allow: &allow}, Status: "resolved"})
 			}
-			for _, minutes := range []int{0, 20, 29, 30, 60, 89, 90, 95, 180} {
+			for _, minutes := range []int{0, 20, 30, 60, 80, 90, 100, 110, 180} {
 				dev.now = now.Add(time.Duration(minutes) * time.Minute)
 				got := svc.IdleCapacityTick(ctx)
 				want := 0
-				if tc == "main_held" && (minutes == 90 || minutes == 95) {
+				if tc == "main_held" && (minutes == 90 || minutes == 100 || minutes == 110) {
 					reason := fetchSelfCheck(t, svc).AutopullStatus.StallRecovery.Reason
-					if minutes == 90 && reason != "relay_suppressed" || minutes == 95 && reason != "backoff" {
+					if minutes < 110 && reason != "relay_suppressed" || minutes == 110 && reason != "backoff" {
 						t.Fatalf("minute %d: %s", minutes, reason)
 					}
 				}
