@@ -292,6 +292,56 @@ describe("TaskOutcomesSection on", () => {
     expect(host.querySelector('[data-metric="等待可靠性"]')).not.toBeNull();
   });
 
+  it("uses net-new tokens as the row headline, keeps the total in the tooltip and shows column headers", async () => {
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    // Desktop column headers name every column so a bare percentage is never read as a score.
+    const head = host.querySelector("[data-task-table-head]");
+    expect(head).not.toBeNull();
+    expect(head?.textContent).toContain("任务");
+    expect(head?.textContent).toContain("净消耗");
+    expect(head?.textContent).toContain("缓存命中");
+    // t_1: in 12000 + cache_write 2000 + out 4000 = 18K net; cache_read 90000 is excluded from the headline.
+    const row = host.querySelector<HTMLButtonElement>("[data-task-row=t_1]")!;
+    expect(row.textContent).toContain("18K");
+    expect(row.getAttribute("title")).toBeNull(); // tooltip lives on the numeric cells, not the whole button
+    const netTipCell = [...row.querySelectorAll<HTMLElement>("[title]")].find((el) =>
+      el.getAttribute("title")?.includes("净新增消耗"));
+    expect(netTipCell?.getAttribute("title")).toContain("18K");
+    expect(netTipCell?.getAttribute("title")).toContain("108K");
+    expect(netTipCell?.getAttribute("title")).toContain("90K");
+    // The 100% on 2/2 upgrade card gets a tiny-sample caveat.
+    expect(host.querySelector('[data-metric="升级后解决率"]')?.textContent).toContain("样本过少");
+    // The reconcile strip carries the net-new explanation without changing the balance equation.
+    expect(host.querySelector("[data-net-strip]")?.textContent).toContain("净新增消耗");
+    expect(host.querySelector("[data-reconcile=ok]")?.textContent).toContain("125K");
+  });
+
+  it("shortens long technical model ids in rows while keeping the full id in the tooltip", async () => {
+    hub.fixture = {
+      ...OUTCOMES_FIXTURE,
+      tasks: [{
+        ...OUTCOMES_FIXTURE.tasks[0],
+        todo_id: "t_long_model",
+        models: [{
+          requested_model: "relay/model_api/seed-serving-dev-test-20261128",
+          requested_effort: null,
+          served_model: null, served_effort: null, evidence: "none", requests: 1,
+          tokens: { input: 1000, output: 200 },
+        }],
+      }],
+      open_tasks: [],
+    };
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_long_model]")).not.toBeNull());
+    const row = host.querySelector("[data-task-row=t_long_model]")!;
+    expect(row.textContent).toContain("seed-serving-dev");
+    expect(row.textContent).not.toContain("relay/model_api");
+    const modelLabel = [...row.querySelectorAll<HTMLElement>("[title]")].find((el) =>
+      el.getAttribute("title")?.includes("relay/model_api/seed-serving-dev-test-20261128"));
+    expect(modelLabel).toBeTruthy();
+  });
+
   it("opens the detail dialog with attempts and request evidence", async () => {
     await show(<TaskOutcomesSection range={2} />);
     await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
@@ -509,9 +559,10 @@ describe("TaskOutcomesSection unattributed breakdown", () => {
     expect(detail.querySelector("[data-unattributed=missing_evidence]")).not.toBeNull();
     const coverage = detail.querySelector("[data-coverage-line]");
     expect(coverage).toBe(detail.lastElementChild);
-    expect(coverage?.textContent).toContain("原生 Antigravity 缺关联证据请求：未知");
-    expect(coverage?.textContent).toContain("缺实际回执 6 条");
-    expect(coverage?.textContent).toContain("Magpie 仅用于核实，不叠加计量");
+    expect(coverage?.textContent).toContain("覆盖缺口说明");
+    expect(coverage?.textContent).toContain("条数待统计");
+    expect(coverage?.textContent).toContain("6 条缺少实际模型回执");
+    expect(coverage?.textContent).toContain("不与 Token 总量叠加");
     expect(host.querySelector("[data-reconcile=ok]")?.textContent).toBe(formula);
     await act(async () => toggle.click());
     expect(host.querySelector("[data-coverage-line]")).toBeNull();
@@ -524,7 +575,7 @@ describe("TaskOutcomesSection unattributed breakdown", () => {
     const toggle = host.querySelector<HTMLButtonElement>("[data-unattributed-toggle]")!;
     expect(toggle.textContent).toBe("未归因明细（点击展开）");
     await act(async () => toggle.click());
-    expect(host.querySelector("[data-unattributed-detail] [data-coverage-line]")?.textContent).toContain("缺实际回执 6 条");
+    expect(host.querySelector("[data-unattributed-detail] [data-coverage-line]")?.textContent).toContain("6 条缺少实际模型回执");
   });
 });
 

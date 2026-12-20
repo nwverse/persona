@@ -20,10 +20,15 @@ import {
   matchesTaskFilter,
   rateSample,
   rateText,
+  reconciliationCostSplit,
   reconciliationState,
   reconciliationTotals,
+  shortRouteLabels,
   taskCacheHit,
+  taskCacheReadTokens,
   taskEvidenceState,
+  taskNetTokens,
+  taskTokens,
   taskTypeLabel,
   type TaskFilter,
 } from "../../lib/dispatch-usage-view";
@@ -51,6 +56,10 @@ type NatureFilter = "real" | "drill" | "all";
 // A real 7-day window can hold 100+ tasks; show the first page by default so the
 // page's computers section stays reachable, with an explicit expand-all action.
 const TASK_LIST_PREVIEW = 10;
+
+// Desktop task grid columns: task / model / result / net use / cache hit / duration / drill chevron.
+// The header row and every OutcomeRow share this exact template so columns stay aligned.
+const DESKTOP_ROW_GRID = "grid grid-cols-[minmax(0,1.5fr)_minmax(0,1.2fr)_minmax(0,1fr)_72px_64px_56px_14px] items-center gap-x-3";
 
 function useOutcomes(days: number, active: boolean) {
   const [data, setData] = useState<TaskOutcomesResponse | null>(null);
@@ -119,25 +128,49 @@ function Metric({ label, value, sub, title }: { label: string; value: string; su
   );
 }
 
-function RateMetric({ label, rate, extra }: { label: string; rate: { value: number | null; numerator: number; denominator: number } | null | undefined; extra?: string }) {
-  return <Metric label={label} value={rateText(rate)} sub={`${rateSample(rate)}${extra ? ` · ${extra}` : ""}`} />;
+// A rate on fewer than this many judged tasks is too small to read as a verdict (e.g. 100% on 2/2).
+const SMALL_SAMPLE_DENOMINATOR = 5;
+
+function RateMetric({ label, rate, extra, smallSample }: {
+  label: string;
+  rate: { value: number | null; numerator: number; denominator: number } | null | undefined;
+  extra?: string;
+  smallSample?: boolean;
+}) {
+  const sampleHint = smallSample && (rate?.denominator ?? 0) > 0 && (rate?.denominator ?? 0) < SMALL_SAMPLE_DENOMINATOR
+    ? t("dispatch.sample.small")
+    : null;
+  const sub = [rateSample(rate), sampleHint, extra].filter(Boolean).join(" · ");
+  return <Metric label={label} value={rateText(rate)} sub={sub} />;
 }
 
 function ReconcileStrip({ data }: { data: TaskOutcomesResponse }) {
   const state = reconciliationState(data);
   const totals = reconciliationTotals(data);
+  const cost = reconciliationCostSplit(data);
   if (!state.known) return null;
   if (state.ok) {
     return (
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-control bg-green-tint px-3 py-2 text-label" data-reconcile="ok">
-        <Pill tone="green" size="sm"><Icon name="check" size={11} />{t("dispatch.reconcile.balanced")}</Pill>
-        <span className="text-ink">
-          {t("dispatch.reconcile.formula", {
-            attributed: formatTokens(totals.attributed),
-            unattributed: formatTokens(totals.unattributed),
-            total: formatTokens(totals.source),
-          })}
-        </span>
+      <div className="flex flex-col gap-1 rounded-control bg-green-tint px-3 py-2" data-reconcile="ok">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-label">
+          <Pill tone="green" size="sm"><Icon name="check" size={11} />{t("dispatch.reconcile.balanced")}</Pill>
+          <span className="text-ink">
+            {t("dispatch.reconcile.formula", {
+              attributed: formatTokens(totals.attributed),
+              unattributed: formatTokens(totals.unattributed),
+              total: formatTokens(totals.source),
+            })}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-submeta text-ink-3" data-net-strip>
+          <Icon name="info" size={12} className="shrink-0" />
+          <span className="text-ink-2 tabular-nums" title={t("dispatch.net.strip_hint", { cacheRead: formatTokens(cost.cacheRead) })}>
+            {t("dispatch.net.strip", { net: formatTokens(cost.net) })}
+          </span>
+          <span title={t("dispatch.net.strip_hint", { cacheRead: formatTokens(cost.cacheRead) })}>
+            {t("dispatch.net.strip_hint", { cacheRead: formatTokens(cost.cacheRead) })}
+          </span>
+        </div>
       </div>
     );
   }
@@ -152,18 +185,24 @@ function ReconcileStrip({ data }: { data: TaskOutcomesResponse }) {
 }
 
 function CoverageFootnote({ gaps }: { gaps: CoverageGapsResponse | null }) {
-  const unknown = (gaps?.gaps ?? []).filter((g) => g.status === "unknown");
+  // The coverage line speaks request counts, never token amounts: estimated requests from a gap row, falling back
+  // to the served-model missing receipt count. It must not read as a token figure or stack onto the total.
+  const estimatedRequests = (gaps?.gaps ?? []).reduce((sum, g) => sum + (g.estimatedRequests ?? g.observedRequests ?? 0), 0);
   const missing = gaps?.fieldMissingRates.find((f) => f.field === "served_model");
+  const hasRequestCount = estimatedRequests > 0 || (gaps?.gaps ?? []).some((g) => g.estimatedRequests != null || g.observedRequests != null);
   return (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-2 text-submeta text-ink-3" data-coverage-line>
-      <Icon name="info" size={12} />
-      <span>{t("dispatch.coverage.title")}</span>
-      <span className="text-ink-2">{t("dispatch.coverage.native_agy_unknown")}</span>
-      {unknown.length > 0 && <Pill size="sm">{unknown.length}</Pill>}
-      {missing && missing.missing > 0 && (
-        <span>{t("dispatch.coverage.served_missing", { count: missing.missing })}</span>
-      )}
-      <span>{t("dispatch.coverage.magpie_note")}</span>
+    <div className="flex flex-col gap-1 pt-2 text-submeta text-ink-3" data-coverage-line>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <Icon name="info" size={12} />
+        <span>{t("dispatch.coverage.title")}</span>
+        {hasRequestCount
+          ? <span className="text-ink-2 tabular-nums">{t("dispatch.coverage.gap_requests_estimated", { count: formatNumber(estimatedRequests) })}</span>
+          : <span className="text-ink-2">{t("dispatch.coverage.gap_requests_unknown")}</span>}
+        {missing && missing.missing > 0 && (
+          <span>{t("dispatch.coverage.served_missing", { count: formatNumber(missing.missing) })}</span>
+        )}
+      </div>
+      <span className="pl-5">{t("dispatch.coverage.not_double_counted")}</span>
     </div>
   );
 }
@@ -193,9 +232,19 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
       .filter((m): m is string => !!m),
   ));
   const routeLabel = route.join(" → ") || t("dispatch.detail.unknown_model");
+  // Dense rows show a short readable model label; the full technical id stays in the tooltip and detail dialog.
+  const shortRoute = shortRouteLabels(task);
+  const shortRouteLabel = shortRoute.join(" → ") || routeLabel;
   const projectLabel = task.projectName ?? task.projectKey ?? null;
   const knownType = !!task.taskType && task.taskType !== "unknown";
-  const tokens = (task.tokens.in ?? 0) + (task.tokens.out ?? 0) + (task.tokens.cache_read ?? 0) + (task.tokens.cache_write ?? 0);
+  const netTokens = taskNetTokens(task);
+  const totalTokens = taskTokens(task);
+  const cacheRead = taskCacheReadTokens(task);
+  const netTip = t("dispatch.net.row_tip", {
+    net: formatTokens(netTokens),
+    total: formatTokens(totalTokens),
+    cacheRead: formatTokens(cacheRead),
+  });
   const body = phone ? (
     <span className="flex flex-col gap-1">
       <span className="flex items-center gap-1.5">
@@ -205,12 +254,17 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
       </span>
       <span className="flex items-start gap-1.5 text-submeta text-ink-3">
         <Icon name="sparkles" size={12} className="mt-0.5 shrink-0" />
-        <span className="min-w-0 flex-1 wrap-anywhere font-mono">{routeLabel}</span>
+        <span className="min-w-0 flex-1 truncate font-mono" title={routeLabel}>{shortRouteLabel}</span>
         {evidence}
       </span>
       <span className="flex items-center justify-between gap-2 text-submeta text-ink-3">
         <span className="truncate">{result}</span>
-        <span className="shrink-0 tabular-nums">{formatTokens(tokens)}</span>
+        <span className="flex shrink-0 flex-col items-end gap-0.5 tabular-nums">
+          <span className="text-label font-medium text-ink-2" title={netTip}>{formatTokens(netTokens)}</span>
+          <span className="text-submeta text-ink-3" title={netTip}>
+            {t("dispatch.net.row_total_hint", { total: formatTokens(totalTokens), cache: hit === undefined ? t("dispatch.tasks.unknown") : `${Math.round(hit * 100)}%` })}
+          </span>
+        </span>
       </span>
     </span>
   ) : (
@@ -227,13 +281,13 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
       <span className="min-w-0">
         <span className="flex items-start gap-1 text-label text-ink-2">
           <Icon name="sparkles" size={12} className="mt-0.5 shrink-0 text-ink-3" />
-          <span className="min-w-0 wrap-anywhere font-mono">{routeLabel}</span>
+          <span className="min-w-0 truncate font-mono" title={routeLabel}>{shortRouteLabel}</span>
         </span>
         {evidence && <span className="mt-1 block">{evidence}</span>}
       </span>
       <span className="truncate text-label text-ink-2">{result}</span>
-      <span className="text-right text-label text-ink-2 tabular-nums">{formatTokens(tokens)}</span>
-      <span className="text-right text-label text-ink-3 tabular-nums">{hit === undefined ? t("dispatch.tasks.unknown") : `${Math.round(hit * 100)}%`}</span>
+      <span className="text-right text-label text-ink-2 tabular-nums" title={netTip}>{formatTokens(netTokens)}</span>
+      <span className="text-right text-label text-ink-3 tabular-nums" title={netTip}>{hit === undefined ? t("dispatch.tasks.unknown") : `${Math.round(hit * 100)}%`}</span>
       <span className="text-right text-label text-ink-3 tabular-nums">{durationText(task.durationSeconds)}</span>
       {projected.openDetailVisible
         ? <Icon name="chevronRight" size={14} className="text-ink-3" />
@@ -242,7 +296,7 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
   );
   const rowClass = cx(
     "tu-row w-full text-left",
-    phone ? "py-2" : "grid grid-cols-[minmax(0,1.5fr)_minmax(0,1.2fr)_minmax(0,1fr)_72px_64px_56px_14px] items-center gap-x-3 py-2",
+    phone ? "py-2" : cx(DESKTOP_ROW_GRID, "py-2"),
   );
   // open-detail is a governance-hidden entry by factory default. Hiding the entry must
   // only remove drill-down affordance, never the row's readable content (or it becomes an
@@ -419,7 +473,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
             <div className="grid grid-cols-2 gap-2 lg:grid-flow-col lg:auto-cols-fr lg:grid-cols-none">
               <RateMetric label={t("dispatch.metric.first_pass")} rate={rates?.firstPassRate ?? null} />
               <RateMetric label={t("dispatch.metric.rework")} rate={rates?.reworkRate ?? null} />
-              <RateMetric label={t("dispatch.metric.upgrade_resolved")} rate={rates?.upgradeResolutionRate ?? null} />
+              <RateMetric label={t("dispatch.metric.upgrade_resolved")} rate={rates?.upgradeResolutionRate ?? null} smallSample />
               {routeFulfillment && routeFulfillment.denominator > 0 && routeFulfillment.value !== null && (
                 <RateMetric
                   label={t("dispatch.metric.route_fulfillment")}
@@ -522,6 +576,17 @@ export function TaskOutcomesSection({ range }: { range: number }) {
 
             {tasks.length ? (
               <>
+                {!phone && (
+                  <div className={cx(DESKTOP_ROW_GRID, "border-b border-line pb-1 text-submeta")} data-task-table-head>
+                    <span className="truncate">{t("dispatch.table.col_task")}</span>
+                    <span className="truncate">{t("dispatch.table.col_model")}</span>
+                    <span className="truncate">{t("dispatch.table.col_result")}</span>
+                    <span className="text-right">{t("dispatch.table.col_net")}</span>
+                    <span className="text-right">{t("dispatch.table.col_cache")}</span>
+                    <span className="text-right">{t("dispatch.table.col_time")}</span>
+                    <span aria-hidden="true" />
+                  </div>
+                )}
                 <div className="divide-y divide-line">
                   {visibleDelivered.map((task) => (
                     <OutcomeRow key={task.todoId} task={task} phone={phone} onOpen={(x) => setOpenId(x.todoId)} />

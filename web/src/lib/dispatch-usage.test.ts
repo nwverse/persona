@@ -21,8 +21,12 @@ import {
   evidenceState,
   rateSample,
   rateText,
+  reconciliationCostSplit,
   reconciliationState,
+  shortModelName,
+  taskCacheReadTokens,
   taskEvidenceState,
+  taskNetTokens,
   taskTypeLabel,
 } from "./dispatch-usage-view";
 
@@ -230,6 +234,36 @@ describe("presentation rules", () => {
 
   it("keeps cost unknown without a verifiable price", () => {
     expect(costText({ estimatedCost: null, costCurrency: null } as never)).toBe("费用不可核账");
+  });
+
+  it("shows net-new consumption excluding cache reads while keeping the cache-read amount", () => {
+    const task = { tokens: { in: 12000, cache_read: 90000, cache_write: 2000, out: 4000 } } as never;
+    expect(taskNetTokens(task)).toBe(18000);
+    expect(taskCacheReadTokens(task)).toBe(90000);
+  });
+
+  it("splits reconciliation totals into net-new and cache reads", () => {
+    const decoded = decodeOutcomes({
+      ...sample,
+      reconciliation: {
+        ...sample.reconciliation,
+        by_token_type: [
+          { token_type: "in", source_total: 100, attributed: 0, unattributed: 100, diff: 0 },
+          { token_type: "cache_read", source_total: 9000, attributed: 0, unattributed: 9000, diff: 0 },
+          { token_type: "cache_write", source_total: 50, attributed: 0, unattributed: 50, diff: 0 },
+          { token_type: "out", source_total: 200, attributed: 0, unattributed: 200, diff: 0 },
+        ],
+      },
+    });
+    expect(reconciliationCostSplit(decoded)).toEqual({ net: 350, cacheRead: 9000, total: 9350 });
+  });
+
+  it("shortens dense model ids without losing the full id for the tooltip", () => {
+    expect(shortModelName("relay/model_api/seed-serving-dev-test-20261128")).toBe("seed-serving-dev");
+    expect(shortModelName("relay/model_api/seed-serving-dev-20261128")).toBe("seed-serving-dev");
+    expect(shortModelName("codex/gpt-6.3-astra")).toBe("gpt-6.3-astra");
+    expect(shortModelName("gemini-4-neon-high")).toBe("gemini-4-neon-high");
+    expect(shortModelName("relay/ark/kuka-t")).toBe("kuka-t");
   });
 });
 
