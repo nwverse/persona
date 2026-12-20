@@ -437,6 +437,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	}
 	m.mu.Unlock()
 	c.routeMu.Unlock()
+	m.fenceCapabilityManifest(!nodeHas(c.info, nodeproto.MachineCapabilityManifest))
 	if via == "ssh" && p.src != nil && p.src != m {
 		p.src.mu.Lock()
 		p.src.directFailed = time.Time{}
@@ -501,6 +502,9 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	finishResync()
 	close(listed)
 	m.firstTried()
+	if compat.Incompatible == "" && nodeHas(info, nodeproto.MachineCapabilityManifest) {
+		m.triggerCapabilityManifestRefresh(sctx, c.peer, true)
+	}
 	if updates {
 		go func() { m.nodeUpdateConnected(ctx, c.peer, info); m.updateOnConnect(ctx) }()
 	}
@@ -783,6 +787,7 @@ func (m *Machine) detach(err error, planned bool) {
 	m.forgetNetExposedLocked()
 	if quiet {
 		m.mu.Unlock()
+		m.fenceCapabilityManifest(false)
 		if stopping && m.d.machineByID(m.cfg.ID) == m {
 			m.d.noteReplay(m.cfg.ID, peer)
 		}
@@ -809,6 +814,7 @@ func (m *Machine) detach(err error, planned bool) {
 		}
 	}
 	m.mu.Unlock()
+	m.fenceCapabilityManifest(false)
 	if warm {
 		m.d.logf("[%s] disconnected: %v (shown as online for %s while it reconnects)", m.cfg.ID, err, m.reconnectGrace)
 		time.AfterFunc(m.reconnectGrace, func() { m.warmExpired(ch) })
