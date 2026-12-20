@@ -237,11 +237,13 @@ export class PhoneListRead {
 
 export class PendingContinuationDraft {
   readonly profileScope: string;
+  readonly managerId: string;
   readonly machineId: string;
   readonly sessionId: string;
   readonly draft: string;
-  constructor(profileScope: string, machineId: string, sessionId: string, draft: string) {
+  constructor(profileScope: string, machineId: string, sessionId: string, draft: string, managerId: string = '') {
     this.profileScope = profileScope;
+    this.managerId = managerId;
     this.machineId = machineId;
     this.sessionId = sessionId;
     this.draft = draft;

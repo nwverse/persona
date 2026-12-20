@@ -21,6 +21,7 @@ import {
   ChatExportMode
 } from '../core/ChatExportCard';
 import { chatTrace } from '../core/ChatDiagnostics';
+import { containsSensitiveShareData } from '../core/HarmonySharePayload';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { IconActions } from '../design/IconActions';
@@ -76,8 +77,10 @@ export struct ChatExportSheet {
     if (winId > 0) {
       nativeHarmonyShare.register(this.harmonyShareId, winId, async () => {
         if (!this.mounted) return { clarifyMessage: tr('harmony_share_empty') };
+        if (this.model.demo) return { clarifyMessage: tr('harmony_share_demo_blocked') };
         if (this.mode === 'card') {
-          if (this.cardModel.messages.length === 0) {
+          if (this.cardModel.messages.length === 0 ||
+            this.cardModel.messages.some((m: ChatExportCardMessage): boolean => containsSensitiveShareData(m.text))) {
             return { clarifyMessage: tr('harmony_share_empty') };
           }
           const pngUri = await this.captureCardPngUri();

@@ -1,7 +1,16 @@
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { harmonyShare, systemShare } from '@kit.ShareKit';
 import { UIContext, window } from '@kit.ArkUI';
-import { sanitizeShareText, sanitizeShareTitle } from '../core/HarmonySharePayload';
+import {
+  MAX_HARMONY_SHARE_RECORDS,
+  containsSensitiveShareData,
+  isSafeHarmonyShareFileUri,
+  sanitizeShareText,
+  sanitizeShareTitle,
+  sanitizeShareUrl,
+  sanitizeShareUtd
+} from '../core/HarmonySharePayload';
+import type { ShareBundlePayload } from '../core/HarmonySharePayload';
 
 export interface HarmonyShareOutcome {
   data?: systemShare.SharedData;
@@ -149,6 +158,10 @@ class NativeHarmonyShareController {
     }
     try {
       const outcome = await active.provider();
+      if (this.suspended || !this.providers.includes(active)) {
+        await this.clarifyOrReject(target, '');
+        return;
+      }
       if (outcome.data) {
         await target.share(outcome.data);
         return;
@@ -188,13 +201,72 @@ export function buildFileSharedData(
   title: string,
   description: string = ''
 ): systemShare.SharedData | undefined {
-  if (!fileUriString) return undefined;
+  const safeUtd = sanitizeShareUtd(utd);
+  const safeUri = (fileUriString || '').trim();
+  if (!safeUtd || !isSafeHarmonyShareFileUri(safeUri)) return undefined;
+  if (containsSensitiveShareData(title || '')) return undefined;
+  if (description && containsSensitiveShareData(description)) return undefined;
   return new systemShare.SharedData({
-    utd: utd,
-    uri: fileUriString,
+    utd: safeUtd,
+    uri: safeUri,
     title: sanitizeShareTitle(title),
     description: description ? sanitizeShareText(description) : undefined
   });
+}
+
+export function buildMultiRecordSharedData(bundle: ShareBundlePayload): systemShare.SharedData | undefined {
+  if (!bundle || bundle.blockedReason !== '' || !bundle.records || bundle.records.length === 0) {
+    return undefined;
+  }
+  const safeRecords: systemShare.SharedRecord[] = [];
+  const cap = Math.min(bundle.records.length, MAX_HARMONY_SHARE_RECORDS);
+  for (let i = 0; i < cap; i++) {
+    const rec = bundle.records[i];
+    if (!rec) continue;
+    const recTitle = rec.title || bundle.title;
+    if (containsSensitiveShareData(recTitle)) continue;
+    if (rec.kind === 'text') {
+      const safeText = sanitizeShareText(rec.text);
+      if (!safeText) continue;
+      safeRecords.push({
+        utd: uniformTypeDescriptor.UniformDataType.PLAIN_TEXT,
+        content: safeText,
+        title: sanitizeShareTitle(recTitle)
+      });
+    } else if (rec.kind === 'url') {
+      const safeUrl = sanitizeShareUrl(rec.uri);
+      const safeUtd = sanitizeShareUtd(rec.utd, 'general.hyperlink');
+      if (!safeUrl || !safeUtd) continue;
+      safeRecords.push({
+        utd: safeUtd,
+        content: safeUrl,
+        title: sanitizeShareTitle(recTitle)
+      });
+    } else if (rec.kind === 'file') {
+      const safeUtd = sanitizeShareUtd(rec.utd);
+      const safeUri = (rec.uri || '').trim();
+      if (!safeUtd || !isSafeHarmonyShareFileUri(safeUri)) continue;
+      if (rec.description && containsSensitiveShareData(rec.description)) continue;
+      safeRecords.push({
+        utd: safeUtd,
+        uri: safeUri,
+        title: sanitizeShareTitle(recTitle),
+        description: rec.description ? sanitizeShareText(rec.description) : undefined
+      });
+    }
+  }
+  if (safeRecords.length === 0) return undefined;
+  const shared = new systemShare.SharedData(safeRecords[0]);
+  if (safeRecords.length > 1 && typeof shared.addRecord === 'function') {
+    for (let i = 1; i < safeRecords.length; i++) {
+      try {
+        shared.addRecord(safeRecords[i]);
+      } catch (_) {
+        return undefined;
+      }
+    }
+  }
+  return shared;
 }
 
 export const nativeHarmonyShare: NativeHarmonyShareController = new NativeHarmonyShareController();
