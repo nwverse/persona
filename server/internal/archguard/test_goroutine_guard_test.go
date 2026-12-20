@@ -19,16 +19,22 @@ import (
 //go:embed testdata/test_goroutine_join_exemptions_baseline.txt
 var testGoroutineJoinExemptionsBaseline string
 
-func parseGoroutineJoinExemptions(raw string) map[string]int {
+func parseGoroutineJoinExemptions(raw string) (map[string]int, error) {
 	out := map[string]int{}
-	for _, line := range strings.Split(raw, "\n") {
+	for lineNo, line := range strings.Split(raw, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		out[trimmed]++
+		if _, dup := out[trimmed]; dup {
+			return nil, fmt.Errorf(
+				"duplicate exemption entry %q at line %d in server/internal/archguard/testdata/test_goroutine_join_exemptions_baseline.txt",
+				trimmed, lineNo+1,
+			)
+		}
+		out[trimmed] = 1
 	}
-	return out
+	return out, nil
 }
 
 // TestTestGoroutinesAreJoined guards against test goroutines calling t.Error/t.Fatal/t.Fail/t.Log/t.Skip
@@ -40,9 +46,12 @@ func parseGoroutineJoinExemptions(raw string) map[string]int {
 // later test.
 func TestTestGoroutinesAreJoined(t *testing.T) {
 	serverRoot := filepath.Join("..", "..")
-	exemptions := parseGoroutineJoinExemptions(testGoroutineJoinExemptionsBaseline)
+	exemptions, err := parseGoroutineJoinExemptions(testGoroutineJoinExemptionsBaseline)
+	if err != nil {
+		t.Fatalf("Violated: RULE test-goroutine-join %v", err)
+	}
 	var violations []string
-	err := filepath.WalkDir(serverRoot, func(path string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(serverRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -140,19 +149,16 @@ type fileMethodWaits struct {
 	methodDefs map[string]map[string]bool
 }
 
-func exprTypeName(expr ast.Expr) string {
+type fileFuncReturnTypes struct {
+	funcs   map[string][]string
+	methods map[string]map[string][]string
+}
+
+func typeExprName(expr ast.Expr) string {
 	for {
 		switch e := expr.(type) {
 		case *ast.StarExpr:
 			expr = e.X
-		case *ast.UnaryExpr:
-			if e.Op == token.AND {
-				expr = e.X
-			} else {
-				return ""
-			}
-		case *ast.CompositeLit:
-			expr = e.Type
 		case *ast.IndexExpr:
 			expr = e.X
 		case *ast.IndexListExpr:
@@ -161,14 +167,112 @@ func exprTypeName(expr ast.Expr) string {
 			expr = e.X
 		case *ast.Ident:
 			return e.Name
-		case *ast.CallExpr:
-			if id, ok := e.Fun.(*ast.Ident); ok && id.Name == "new" && len(e.Args) == 1 {
-				expr = e.Args[0]
-				continue
-			}
-			return ""
 		default:
 			return ""
+		}
+	}
+}
+
+func calleeFuncName(expr ast.Expr) string {
+	for {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		case *ast.Ident:
+			return e.Name
+		default:
+			return ""
+		}
+	}
+}
+
+func collectFileFuncReturnTypes(file *ast.File) fileFuncReturnTypes {
+	fr := fileFuncReturnTypes{
+		funcs:   map[string][]string{},
+		methods: map[string]map[string][]string{},
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Type.Results == nil || len(fn.Type.Results.List) == 0 {
+			continue
+		}
+		var rets []string
+		for _, res := range fn.Type.Results.List {
+			tName := typeExprName(res.Type)
+			count := len(res.Names)
+			if count == 0 {
+				count = 1
+			}
+			for i := 0; i < count; i++ {
+				rets = append(rets, tName)
+			}
+		}
+		if fn.Recv == nil || len(fn.Recv.List) == 0 {
+			fr.funcs[fn.Name.Name] = rets
+			continue
+		}
+		recvType := typeExprName(fn.Recv.List[0].Type)
+		if recvType == "" {
+			continue
+		}
+		if fr.methods[recvType] == nil {
+			fr.methods[recvType] = map[string][]string{}
+		}
+		fr.methods[recvType][fn.Name.Name] = rets
+	}
+	return fr
+}
+
+func valueExprTypes(expr ast.Expr, varTypes map[string]string, funcRets fileFuncReturnTypes) []string {
+	for {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.UnaryExpr:
+			if e.Op == token.AND {
+				expr = e.X
+			} else {
+				return nil
+			}
+		case *ast.CompositeLit:
+			if tName := typeExprName(e.Type); tName != "" {
+				return []string{tName}
+			}
+			return nil
+		case *ast.Ident:
+			if tName, ok := varTypes[e.Name]; ok && tName != "" {
+				return []string{tName}
+			}
+			return nil
+		case *ast.CallExpr:
+			if id, ok := e.Fun.(*ast.Ident); ok && id.Name == "new" && len(e.Args) == 1 {
+				if tName := typeExprName(e.Args[0]); tName != "" {
+					return []string{tName}
+				}
+				return nil
+			}
+			if name := calleeFuncName(e.Fun); name != "" {
+				if rets, ok := funcRets.funcs[name]; ok {
+					return rets
+				}
+				return nil
+			}
+			if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
+				if recvKey := exprKey(sel.X); recvKey != "" {
+					if recvType, ok := varTypes[recvKey]; ok {
+						if rets, ok := funcRets.methods[recvType][sel.Sel.Name]; ok {
+							return rets
+						}
+					}
+				}
+			}
+			return nil
+		default:
+			return nil
 		}
 	}
 }
@@ -179,7 +283,7 @@ func fieldTypes(fields *ast.FieldList) map[string]string {
 		return out
 	}
 	for _, f := range fields.List {
-		tName := exprTypeName(f.Type)
+		tName := typeExprName(f.Type)
 		if tName == "" {
 			continue
 		}
@@ -192,7 +296,7 @@ func fieldTypes(fields *ast.FieldList) map[string]string {
 	return out
 }
 
-func collectLocalVarTypes(body *ast.BlockStmt, base map[string]string) map[string]string {
+func collectLocalVarTypes(body *ast.BlockStmt, base map[string]string, funcRets fileFuncReturnTypes) map[string]string {
 	out := make(map[string]string, len(base))
 	for k, v := range base {
 		out[k] = v
@@ -206,24 +310,42 @@ func collectLocalVarTypes(body *ast.BlockStmt, base map[string]string) map[strin
 		}
 		switch node := n.(type) {
 		case *ast.AssignStmt:
-			if len(node.Lhs) == len(node.Rhs) {
+			if len(node.Rhs) == 1 && len(node.Lhs) > 1 {
+				rets := valueExprTypes(node.Rhs[0], out, funcRets)
+				for i, lhs := range node.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" && i < len(rets) && rets[i] != "" {
+						out[id.Name] = rets[i]
+					}
+				}
+			} else if len(node.Lhs) == len(node.Rhs) {
 				for i, lhs := range node.Lhs {
 					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
-						if tName := exprTypeName(node.Rhs[i]); tName != "" {
-							out[id.Name] = tName
+						if rets := valueExprTypes(node.Rhs[i], out, funcRets); len(rets) == 1 && rets[0] != "" {
+							out[id.Name] = rets[0]
 						}
 					}
 				}
 			}
 		case *ast.ValueSpec:
-			tName := exprTypeName(node.Type)
+			tName := typeExprName(node.Type)
+			if tName == "" && len(node.Values) == 1 && len(node.Names) > 1 {
+				rets := valueExprTypes(node.Values[0], out, funcRets)
+				for i, id := range node.Names {
+					if id.Name != "_" && i < len(rets) && rets[i] != "" {
+						out[id.Name] = rets[i]
+					}
+				}
+				break
+			}
 			for i, id := range node.Names {
 				if id.Name == "_" {
 					continue
 				}
 				resolved := tName
 				if resolved == "" && i < len(node.Values) {
-					resolved = exprTypeName(node.Values[i])
+					if rets := valueExprTypes(node.Values[i], out, funcRets); len(rets) == 1 {
+						resolved = rets[0]
+					}
 				}
 				if resolved != "" {
 					out[id.Name] = resolved
@@ -235,7 +357,7 @@ func collectLocalVarTypes(body *ast.BlockStmt, base map[string]string) map[strin
 	return out
 }
 
-func collectFileMethodWaits(file *ast.File) fileMethodWaits {
+func collectFileMethodWaits(file *ast.File, funcRets fileFuncReturnTypes) fileMethodWaits {
 	fm := fileMethodWaits{
 		byType:     map[string]map[string]methodFieldWaits{},
 		methodDefs: map[string]map[string]bool{},
@@ -246,7 +368,7 @@ func collectFileMethodWaits(file *ast.File) fileMethodWaits {
 		if !ok || fn.Recv == nil || len(fn.Recv.List) == 0 {
 			continue
 		}
-		recvType := exprTypeName(fn.Recv.List[0].Type)
+		recvType := typeExprName(fn.Recv.List[0].Type)
 		if recvType == "" {
 			continue
 		}
@@ -262,13 +384,13 @@ func collectFileMethodWaits(file *ast.File) fileMethodWaits {
 			if !ok || fn.Recv == nil || fn.Body == nil || len(fn.Recv.List) == 0 {
 				continue
 			}
-			recvType := exprTypeName(fn.Recv.List[0].Type)
+			recvType := typeExprName(fn.Recv.List[0].Type)
 			recvNames := paramNames(fn.Recv)
 			if recvType == "" || len(recvNames) == 0 {
 				continue
 			}
-			varTypes := collectLocalVarTypes(fn.Body, fieldTypes(fn.Recv))
-			w := collectWaitHandles(fn.Body, fm, varTypes)
+			varTypes := collectLocalVarTypes(fn.Body, fieldTypes(fn.Recv), funcRets)
+			w := collectWaitHandles(fn.Body, fm, varTypes, funcRets)
 			if fm.byType[recvType] == nil {
 				fm.byType[recvType] = map[string]methodFieldWaits{}
 			}
@@ -311,18 +433,18 @@ func collectFileMethodWaits(file *ast.File) fileMethodWaits {
 }
 
 func unjoinedTestGoroutines(fset *token.FileSet, file *ast.File, relPath string) []string {
-	return unjoinedTestGoroutinesWithExemptions(
-		fset,
-		file,
-		relPath,
-		parseGoroutineJoinExemptions(testGoroutineJoinExemptionsBaseline),
-	)
+	exemptions, err := parseGoroutineJoinExemptions(testGoroutineJoinExemptionsBaseline)
+	if err != nil {
+		return []string{fmt.Sprintf("Violated: RULE test-goroutine-join %v", err)}
+	}
+	return unjoinedTestGoroutinesWithExemptions(fset, file, relPath, exemptions)
 }
 
 func unjoinedTestGoroutinesWithExemptions(fset *token.FileSet, file *ast.File, relPath string, exemptions map[string]int) []string {
 	var out []string
 	st := parseSynctestImport(file)
-	methodWaits := collectFileMethodWaits(file)
+	funcRets := collectFileFuncReturnTypes(file)
+	methodWaits := collectFileMethodWaits(file, funcRets)
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Body == nil {
@@ -348,7 +470,12 @@ func unjoinedTestGoroutinesWithExemptions(fset *token.FileSet, file *ast.File, r
 			baseVarTypes[k] = v
 		}
 		funcKey := relPath + ":" + fn.Name.Name
-		inspectEnclosingFunc(fset, file.Comments, relPath, funcKey, fn.Body, tVars, callerHandles, baseVarTypes, st, methodWaits, exemptions, &out)
+		if fn.Recv != nil && len(fn.Recv.List) > 0 {
+			if recvType := typeExprName(fn.Recv.List[0].Type); recvType != "" {
+				funcKey = relPath + ":(" + recvType + ")." + fn.Name.Name
+			}
+		}
+		inspectEnclosingFunc(fset, file.Comments, relPath, funcKey, fn.Body, tVars, callerHandles, baseVarTypes, funcRets, st, methodWaits, exemptions, &out)
 	}
 	return out
 }
@@ -480,13 +607,14 @@ func inspectEnclosingFunc(
 	tVars map[string]bool,
 	callerHandles map[string]bool,
 	baseVarTypes map[string]string,
+	funcRets fileFuncReturnTypes,
 	st synctestImport,
 	methodWaits fileMethodWaits,
 	exemptions map[string]int,
 	out *[]string,
 ) {
-	rootVarTypes := collectLocalVarTypes(body, baseVarTypes)
-	waits := collectWaitHandles(body, methodWaits, rootVarTypes)
+	rootVarTypes := collectLocalVarTypes(body, baseVarTypes, funcRets)
+	waits := collectWaitHandles(body, methodWaits, rootVarTypes, funcRets)
 	var walk func(n ast.Node, scopeTVars map[string]bool, scopeCallerHandles map[string]bool, scopeVarTypes map[string]string, enclosingWaits waitHandles)
 	walk = func(n ast.Node, scopeTVars map[string]bool, scopeCallerHandles map[string]bool, scopeVarTypes map[string]string, enclosingWaits waitHandles) {
 		if n == nil {
@@ -519,8 +647,8 @@ func inspectEnclosingFunc(
 			for k, v := range fieldTypes(node.Type.Params) {
 				childBaseTypes[k] = v
 			}
-			childVarTypes := collectLocalVarTypes(node.Body, childBaseTypes)
-			childWaits := mergeWaitHandles(enclosingWaits, collectWaitHandles(node.Body, methodWaits, childVarTypes))
+			childVarTypes := collectLocalVarTypes(node.Body, childBaseTypes, funcRets)
+			childWaits := mergeWaitHandles(enclosingWaits, collectWaitHandles(node.Body, methodWaits, childVarTypes, funcRets))
 			for _, stmt := range node.Body.List {
 				walk(stmt, childTVars, childCallerHandles, childVarTypes, childWaits)
 			}
@@ -780,7 +908,7 @@ func applyMethodWaits(w *waitHandles, sel *ast.SelectorExpr, methodWaits fileMet
 // collectWaitHandles finds synchronization handles awaited, received from, passed to t.Cleanup,
 // joined via a same-file helper method, or returned outside any go statement in body. Also resolves
 // the standard Go pattern `go func() { wg.Wait(); close(done) }()` when `done` is awaited in body.
-func collectWaitHandles(body *ast.BlockStmt, methodWaits fileMethodWaits, varTypes map[string]string) waitHandles {
+func collectWaitHandles(body *ast.BlockStmt, methodWaits fileMethodWaits, varTypes map[string]string, funcRets fileFuncReturnTypes) waitHandles {
 	w := waitHandles{
 		waitGroups: map[string]bool{},
 		channels:   map[string]bool{},
@@ -869,7 +997,7 @@ func collectWaitHandles(body *ast.BlockStmt, methodWaits fileMethodWaits, varTyp
 				}
 				// Returning a closure that waits on wg/ch (e.g., return func() { <-done }).
 				if lit, ok := res.(*ast.FuncLit); ok {
-					sub := collectWaitHandles(lit.Body, methodWaits, collectLocalVarTypes(lit.Body, varTypes))
+					sub := collectWaitHandles(lit.Body, methodWaits, collectLocalVarTypes(lit.Body, varTypes, funcRets), funcRets)
 					w = mergeWaitHandles(w, sub)
 				}
 			}
@@ -1244,6 +1372,65 @@ func TestCollision(t *testing.T) {
 			wantCount: 1,
 		},
 		{
+			name: "constructor_returned_receiver_with_unrelated_same_method_name_is_joined",
+			src: `package sample
+import "testing"
+type A struct{ done chan struct{} }
+func newA() *A { return &A{done: make(chan struct{})} }
+func newAWithErr() (*A, error) { return &A{done: make(chan struct{})}, nil }
+func (a *A) Close() { <-a.done }
+type B struct{}
+func (b *B) Close() {}
+func TestConstructorJoined(t *testing.T) {
+	a := newA()
+	go func() { defer close(a.done); t.Log("joined via single-return ctor") }()
+	a.Close()
+
+	a2, err := newAWithErr()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { defer close(a2.done); t.Log("joined via multi-return ctor") }()
+	a2.Close()
+}
+`,
+			wantCount: 0,
+		},
+		{
+			name: "same_file_constructor_for_other_type_does_not_fallback_to_single_method_def",
+			src: `package sample
+import "testing"
+type A struct{ done chan struct{} }
+func (a *A) Close() { <-a.done }
+type extB struct{ done chan struct{} }
+func newExtB() *extB { return &extB{done: make(chan struct{})} }
+func TestOtherTypeCtorFlagged(t *testing.T) {
+	b := newExtB()
+	go func() { defer close(b.done); t.Error("late on extB") }()
+	b.Close()
+}
+`,
+			wantCount: 1,
+		},
+		{
+			name: "receiver_scoped_exemption_key_does_not_transfer_across_types",
+			src: `package sample
+import "testing"
+type R1 struct{}
+func (r *R1) Run(t *testing.T) {
+	// test-goroutine-join: joined via external harness cleanup
+	go func() { t.Error("r1") }()
+}
+type R2 struct{}
+func (r *R2) Run(t *testing.T) {
+	// test-goroutine-join: joined via external harness cleanup
+	go func() { t.Error("r2") }()
+}
+`,
+			exemptions: map[string]int{"internal/sample/sample_test.go:(R1).Run": 1},
+			wantCount:  1,
+		},
+		{
 			name: "signals_done_but_nobody_waits",
 			src: `package sample
 import "testing"
@@ -1310,5 +1497,20 @@ func TestNoTCall(t *testing.T) {
 				t.Fatalf("got %d violation(s), want %d:\n%s", len(got), tc.wantCount, strings.Join(got, "\n"))
 			}
 		})
+	}
+}
+
+func TestParseGoroutineJoinExemptionsRejectsDuplicates(t *testing.T) {
+	raw := "# header\ninternal/foo/foo_test.go:TestLeak\ninternal/foo/foo_test.go:TestLeak\n"
+	if _, err := parseGoroutineJoinExemptions(raw); err == nil {
+		t.Fatal("expected duplicate baseline entry to fail parsing, got nil error")
+	}
+	okRaw := "# header\ninternal/foo/foo_test.go:TestOne\ninternal/foo/foo_test.go:(R1).Run\n"
+	got, err := parseGoroutineJoinExemptions(okRaw)
+	if err != nil {
+		t.Fatalf("unexpected error for unique entries: %v", err)
+	}
+	if len(got) != 2 || got["internal/foo/foo_test.go:TestOne"] != 1 || got["internal/foo/foo_test.go:(R1).Run"] != 1 {
+		t.Fatalf("unexpected parsed exemptions: %#v", got)
 	}
 }
