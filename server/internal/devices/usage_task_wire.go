@@ -185,6 +185,11 @@ func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTas
 	}
 	out.Attempts = attemptsFromBindings(todoID, proj.bindings, proj.results)
 	out.Events = eventsForTask(todoID, factsBundle)
+	// Dispatch advice is a detail-only indexed read for this single todo;
+	// memory-only stores and read failures yield an omitted/empty slice.
+	if st, ok := d.opts.Store.(usageTaskStore); ok {
+		out.Advice = d.loadDispatchAdvice(ctx, st, todoID)
+	}
 	return out, nil
 }
 
@@ -292,13 +297,21 @@ func int64PtrOrNil(v int64) *int64 {
 // storage event name.
 var eventDetailAllowlist = map[string]bool{
 	"verdict": true, "accepted": true, "reason": true, "reason_code": true,
-	"tier": true, "round": true, "action": true,
+	"tier": true, "round": true, "action": true, "rework_kind": true,
 	"from_model": true, "from_effort": true, "to_model": true, "to_effort": true,
 	"failure_id": true, "trigger_id": true,
 }
 
+// eventSummarySkew bounds how far the ledger review timestamp may sit from the
+// emitted work event while still being treated as the same review. The ledger
+// is appended first and the event is emitted synchronously right after, so the
+// real gap is milliseconds; the bound only absorbs scheduling/clock skew and
+// excludes a review from an earlier cycle.
+const eventSummarySkew = 10 * time.Minute
+
 func eventsForTask(todoID string, b taskFactsBundle) []devicewire.UsageTaskEvent {
 	out := []devicewire.UsageTaskEvent{}
+	reviews := b.reviewSummariesFor(todoID)
 	for _, e := range b.eventsForTodo(todoID) {
 		kind, ok := wireEventKind(e.Kind, e.Detail)
 		if !ok {
@@ -309,6 +322,13 @@ func eventsForTask(todoID string, b taskFactsBundle) []devicewire.UsageTaskEvent
 			if eventDetailAllowlist[k] {
 				detail[k] = v
 			}
+		}
+		// The reviewer's own why-text lives in the durable review ledger, not in
+		// the work event payload. Attach a cleaned, bounded summary only when a
+		// unique matching review is provable; never duplicate the ledger as a
+		// second event row and never invent a summary.
+		if summary := eventSummaryFor(kind, e, reviews); summary != "" {
+			detail["summary"] = summary
 		}
 		if len(detail) == 0 {
 			detail = nil

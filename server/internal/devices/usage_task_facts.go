@@ -20,6 +20,20 @@ type taskReviewLite struct {
 	Round         int       `json:"round"`
 	ReworkKind    string    `json:"rework_kind"`
 	QualityDefect bool      `json:"quality_defect"`
+	// Reason/Note are the reviewer's own short why-text. They feed the safe
+	// ≤160-rune event summary only; the raw text never leaves this package
+	// without cleaning/truncation.
+	Reason string `json:"reason"`
+	Note   string `json:"note"`
+}
+
+// reviewSummaryFor picks the safe why-text for one ledger review: the explicit
+// reason first, then the note. It returns "" when neither carries usable text.
+func reviewSummaryFor(rv taskReviewLite) string {
+	if s := safeEventSummary(rv.Reason); s != "" {
+		return s
+	}
+	return safeEventSummary(rv.Note)
 }
 
 // handoffResolution is the per-hand-off first re-verification outcome.

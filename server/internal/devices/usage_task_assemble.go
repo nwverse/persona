@@ -52,8 +52,18 @@ func (d *Devices) buildTaskOutcomes(ctx context.Context, q usageTaskQuery, from,
 
 	// Split delivered vs open by review/delivery evidence; tasks with no
 	// attributed record but an open binding are not invented here.
+	// Default order is net-new consumption (input + cache write + output,
+	// excluding cache read, which is reused rather than newly billed); ties
+	// fall back to the four-dimension total then TodoID for determinism.
 	sort.Slice(projected, func(i, j int) bool {
-		return devicewireTokensTotal(projected[i].Tokens) > devicewireTokensTotal(projected[j].Tokens)
+		a, b := projected[i], projected[j]
+		if na, nb := devicewireNetNewTokens(a.Tokens), devicewireNetNewTokens(b.Tokens); na != nb {
+			return na > nb
+		}
+		if ta, tb := devicewireTokensTotal(a.Tokens), devicewireTokensTotal(b.Tokens); ta != tb {
+			return ta > tb
+		}
+		return a.TodoID < b.TodoID
 	})
 	for _, tw := range projected {
 		if tw.Status == "open" {
@@ -153,4 +163,11 @@ func wireTotals(tasks []devicewire.UsageTask) devicewire.UsageTaskOutcomeTotals 
 
 func devicewireTokensTotal(t devicewire.UsageTokens) int64 {
 	return t.Input + t.CacheWrite + t.CacheRead + t.Output
+}
+
+// devicewireNetNewTokens is the net-new consumption the list default sort uses:
+// input + cache write + output. Cache read is excluded because it is a reused
+// prefix, not newly generated consumption.
+func devicewireNetNewTokens(t devicewire.UsageTokens) int64 {
+	return t.Input + t.CacheWrite + t.Output
 }

@@ -60,6 +60,35 @@ func (d *DB) ModelRoutings(ctx context.Context, profile string, since time.Time)
 	return out, rows.Err()
 }
 
+// ModelRoutingsForTodo returns one todo's newest routing decisions (shadow
+// trials and executed active dispatches), newest first, bounded by limit. It is
+// the single detail-path read behind the task advice projection: the explicit
+// todo_id predicate matches the partial index model_routing_todo, so it never
+// scans the whole table. The table's time column is `at` (there is no
+// created_at column); id breaks same-instant ties deterministically.
+func (d *DB) ModelRoutingsForTodo(ctx context.Context, todoID string, limit int) ([]ModelRoutingRow, error) {
+	if todoID == "" || limit <= 0 {
+		return nil, nil
+	}
+	rows, err := d.pool.Query(ctx, `SELECT id, at, todo_id, plan_id, task_index, session_id, profile_id, active, tier,
+		candidate, of, launcher, model, effort, reason, detail FROM model_routing
+		WHERE todo_id = $1 ORDER BY at DESC, id DESC LIMIT $2`, todoID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ModelRoutingRow
+	for rows.Next() {
+		var r ModelRoutingRow
+		if err := rows.Scan(&r.ID, &r.At, &r.TodoID, &r.PlanID, &r.TaskIndex, &r.SessionID, &r.ProfileID, &r.Active, &r.Tier,
+			&r.Candidate, &r.Of, &r.Launcher, &r.Model, &r.Effort, &r.Reason, &r.Detail); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // FirstActiveDispatches returns the earliest ACTIVE model_routing time for
 // each requested todo, across the whole table (no window lower bound). It is a
 // single batched query using the todo_id index; callers pass the candidate

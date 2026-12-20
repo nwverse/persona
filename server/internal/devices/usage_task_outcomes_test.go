@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,9 @@ type fakeTaskStore struct {
 	sup             []db.TodoSupervisionRow
 	events          []db.WorkEvent
 	firstDispatches map[string]time.Time
+	routings        []db.ModelRoutingRow
+	routingErr      error
+	routingCalls    int
 }
 
 func (f *fakeTaskStore) Setting(_ context.Context, key string, out any) (bool, error) {
@@ -87,6 +91,30 @@ func (f *fakeTaskStore) FirstActiveDispatches(_ context.Context, ids []string) (
 		if t, ok := f.firstDispatches[id]; ok {
 			out[id] = t
 		}
+	}
+	return out, nil
+}
+
+func (f *fakeTaskStore) ModelRoutingsForTodo(_ context.Context, todoID string, limit int) ([]db.ModelRoutingRow, error) {
+	f.routingCalls++
+	if f.routingErr != nil {
+		return nil, f.routingErr
+	}
+	var out []db.ModelRoutingRow
+	for _, r := range f.routings {
+		if r.TodoID == todoID {
+			out = append(out, r)
+		}
+	}
+	// Mirror the DB order (newest first) and the bounded limit.
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].At.Equal(out[j].At) {
+			return out[i].ID > out[j].ID
+		}
+		return out[i].At.After(out[j].At)
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }

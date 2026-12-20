@@ -40,6 +40,10 @@ type usageTaskStore interface {
 	// FirstActiveDispatches returns the true earliest active dispatch for the
 	// candidate todos, independent of the query window.
 	FirstActiveDispatches(ctx context.Context, todoIDs []string) (map[string]time.Time, error)
+	// ModelRoutingsForTodo returns one todo's newest routing decisions
+	// (active executions and inactive shadow/trial candidates), newest first.
+	// Detail path only; the query is todo_id-indexed and bounded.
+	ModelRoutingsForTodo(ctx context.Context, todoID string, limit int) ([]db.ModelRoutingRow, error)
 }
 
 // usageTaskQuery is the parsed, validated request parameters.

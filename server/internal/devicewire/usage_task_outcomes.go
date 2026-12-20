@@ -257,6 +257,20 @@ type UsageTaskEvent struct {
 	Detail map[string]any `json:"detail,omitempty"`
 }
 
+// UsageDispatchAdvice is one real routing recommendation derived from
+// model_routing: a shadow/inactive candidate the policy would have chosen next
+// to the active dispatch that actually ran. It is evidence-only and never
+// fabricated: rows without a same-task pairing are omitted.
+type UsageDispatchAdvice struct {
+	At             string `json:"at"`
+	Mode           string `json:"mode"` // "shadow" | "live" | "active"
+	Tier           string `json:"tier,omitempty"`
+	SuggestedModel string `json:"suggested_model,omitempty"`
+	ActualModel    string `json:"actual_model,omitempty"`
+	Reason         string `json:"reason,omitempty"`  // safe summary, at most 160 runes
+	Matched        *bool  `json:"matched,omitempty"` // whether suggestion equalled actual at the paired moment
+}
+
 // UsageTaskDetail is GET /api/v1/usage/task-outcomes/detail body.
 type UsageTaskDetail struct {
 	SchemaVersion int                    `json:"schema_version"`
@@ -266,6 +280,7 @@ type UsageTaskDetail struct {
 	Attempts      []UsageAttempt         `json:"attempts"`
 	Requests      []UsageRequest         `json:"requests"`
 	Events        []UsageTaskEvent       `json:"events"`
+	Advice        []UsageDispatchAdvice  `json:"advice,omitempty"`
 	MissingFields UsageTaskMissingFields `json:"missing_fields"`
 	Page          UsagePage              `json:"page"`
 }
