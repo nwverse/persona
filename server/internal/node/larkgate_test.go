@@ -273,7 +273,7 @@ func TestAssistantLarkSpaceRuntimeSkillPath(t *testing.T) {
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
 	n, _, _, _ := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{}, proto.ModeDefault, false)
 	cwd := filepath.Join(n.dir, identity.SpaceHealth)
-	writeFile(t, filepath.Join(cwd, ".agents", "skills", "example", "scripts", "ol.sh"), "#!/bin/sh\n")
+	writeFile(t, filepath.Join(cwd, ".agents", "skills", "example", "scripts", "ol.sh"), "echo example\n")
 	env, release := n.assistantLarkEnv(cwd, testThread)
 	defer release()
 	bin := n.assistantBin(cwd)
