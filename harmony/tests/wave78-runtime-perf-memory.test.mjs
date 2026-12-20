@@ -472,7 +472,7 @@ test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions 
   const trimListeners = [];
   const mockEnv = { activePaneCount: 1 };
   const diskFiles = new Map();
-  const ioStats = { openSync: 0, readSync: 0, encodeToStringSync: 0, throwOnEncode: false };
+  const ioStats = { openSync: 0, readSync: 0, writeSync: 0, encodeToStringSync: 0, throwOnEncode: false };
   globalThis.__wave78DiskFiles = diskFiles;
   globalThis.__wave78IoStats = ioStats;
   const stubs = {
@@ -495,7 +495,7 @@ test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions 
           return data.byteLength;
         },
         closeSync() {},
-        writeSync() {},
+        writeSync() { globalThis.__wave78IoStats.writeSync++; },
         statSync(p) {
           const data = globalThis.__wave78DiskFiles.get(p);
           if (data instanceof Uint8Array) return { size: data.byteLength };
@@ -694,6 +694,65 @@ test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions 
     await new Promise((r) => setTimeout(r, 0));
     encResolvers.shift()({ key: renderCacheKey('inlineMath', 'enc-a', false, 14), kind: 'inlineMath', widthVp: 12, heightVp: 12, pngBytes: new Uint8Array([4, 5, 6]).buffer });
     assert.equal((await pEncARetry).widthVp, 12);
+
+    // R4-F01: Empty PNG / missing payload fail-closed matrix (all 5 cases)
+    const qPayload = new MarkdownRenderQueue();
+    qPayload.setCacheDir('/mock-cache');
+    const payResolvers = [];
+    qPayload.registerExecutor(() => new Promise((resolve) => { payResolvers.push(resolve); }));
+    const pPayExisting = qPayload.render('inlineMath', 'pay-existing', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    payResolvers.shift()({ key: renderCacheKey('inlineMath', 'pay-existing', false, 14), kind: 'inlineMath', widthVp: 10, heightVp: 10, pngBytes: new Uint8Array([1, 2]).buffer });
+    await pPayExisting;
+    const payCacheBefore = qPayload.cacheByteSize();
+    const payRawBefore = qPayload.rawByteSize();
+
+    // Case 1: Empty PNG, no SVG -> transient rejection, no cache admission, no disk write
+    ioStats.writeSync = 0;
+    const pEmptyNoSvg = qPayload.render('inlineMath', 'empty-no-svg', false, 14);
+    const pAfterEmpty = qPayload.render('inlineMath', 'after-empty', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    payResolvers.shift()({ key: renderCacheKey('inlineMath', 'empty-no-svg', false, 14), kind: 'inlineMath', widthVp: 10, heightVp: 10, pngBytes: new ArrayBuffer(0) });
+    await assert.rejects(pEmptyNoSvg, /render_encode_failed/);
+    assert.equal(qPayload.cached('inlineMath', 'empty-no-svg', false, 14), undefined);
+    assert.equal(ioStats.writeSync, 0);
+    assert.equal(qPayload.cacheByteSize(), payCacheBefore);
+    assert.equal(qPayload.rawByteSize(), payRawBefore);
+    // Case 5: Valid queued job immediately after empty-buffer failure executes normally
+    await new Promise((r) => setTimeout(r, 0));
+    payResolvers.shift()({ key: renderCacheKey('inlineMath', 'after-empty', false, 14), kind: 'inlineMath', widthVp: 11, heightVp: 11, pngBytes: new Uint8Array([3, 4]).buffer });
+    assert.equal((await pAfterEmpty).widthVp, 11);
+    const payCacheAfterQueued = qPayload.cacheByteSize();
+    const payRawAfterQueued = qPayload.rawByteSize();
+
+    // Case 2: Missing PNG and missing SVG -> transient rejection, no cache admission, no disk write
+    ioStats.writeSync = 0;
+    const pMissingAll = qPayload.render('inlineMath', 'missing-all', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    payResolvers.shift()({ key: renderCacheKey('inlineMath', 'missing-all', false, 14), kind: 'inlineMath', widthVp: 10, heightVp: 10, svgMarkup: '' });
+    await assert.rejects(pMissingAll, /render_encode_failed/);
+    assert.equal(qPayload.cached('inlineMath', 'missing-all', false, 14), undefined);
+    assert.equal(ioStats.writeSync, 0);
+    assert.equal(qPayload.cacheByteSize(), payCacheAfterQueued);
+    assert.equal(qPayload.rawByteSize(), payRawAfterQueued);
+
+    // Case 3: Empty PNG with valid SVG -> SVG success, no PNG disk path or write
+    ioStats.writeSync = 0;
+    const pEmptyWithSvg = qPayload.render('inlineMath', 'empty-with-svg', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    payResolvers.shift()({ key: renderCacheKey('inlineMath', 'empty-with-svg', false, 14), kind: 'inlineMath', widthVp: 10, heightVp: 10, pngBytes: new ArrayBuffer(0), svgMarkup: '<svg/>' });
+    const svgEntry = await pEmptyWithSvg;
+    assert.equal(svgEntry.svgMarkup, '<svg/>');
+    assert.equal(svgEntry.diskPath, undefined);
+    assert.equal(svgEntry.pngBase64, undefined);
+    assert.equal(ioStats.writeSync, 0);
+    assert.equal(qPayload.rawByteSize(), payRawAfterQueued);
+
+    // Case 4: Valid PNG retry after empty-buffer failure succeeds cleanly
+    const pEmptyRetry = qPayload.render('inlineMath', 'empty-no-svg', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    payResolvers.shift()({ key: renderCacheKey('inlineMath', 'empty-no-svg', false, 14), kind: 'inlineMath', widthVp: 14, heightVp: 14, pngBytes: new Uint8Array([5, 6, 7]).buffer });
+    assert.equal((await pEmptyRetry).widthVp, 14);
 
     // R2-F03: mismatched executor key or kind must reject A cleanly, NOT poison B, and advance queue to B
     const qMis = new MarkdownRenderQueue();

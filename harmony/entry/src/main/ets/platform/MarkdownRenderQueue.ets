@@ -457,11 +457,16 @@ export class MarkdownRenderQueue {
         throw new Error('render_result_mismatch');
       }
       const hasPng = !!out.pngBytes && out.pngBytes.byteLength > 0;
+      const hasSvg = !!out.svgMarkup && out.svgMarkup.length > 0;
+      if (!hasPng && !hasSvg) {
+        throw new Error('render_encode_failed');
+      }
       const base64 = hasPng ? encodeBase64Bytes(out.pngBytes!) : undefined;
       if (hasPng && !base64) {
         throw new Error('render_encode_failed');
       }
-      const byteCost = computeRenderByteCost(out.widthVp, out.heightVp, base64, out.svgMarkup);
+      const svgMarkup = hasSvg ? out.svgMarkup : undefined;
+      const byteCost = computeRenderByteCost(out.widthVp, out.heightVp, base64, svgMarkup);
       const cacheable = Number.isFinite(byteCost) && byteCost <= DEFAULT_RENDER_CACHE_MAX_BYTES;
       const entry: MarkdownRenderEntry = {
         key: out.key,
@@ -469,13 +474,13 @@ export class MarkdownRenderQueue {
         widthVp: out.widthVp,
         heightVp: out.heightVp,
         pngBase64: base64 || undefined,
-        svgMarkup: out.svgMarkup,
-        diskPath: cacheable && this.cacheRootDir && out.pngBytes ? this.cacheRootDir + '/' + out.key + PNG_SUFFIX : undefined,
+        svgMarkup,
+        diskPath: cacheable && this.cacheRootDir && hasPng ? this.cacheRootDir + '/' + out.key + PNG_SUFFIX : undefined,
         byteCost
       };
       const completed = this.cache.completeActiveEvicting(entry);
       this.evictRawBytesForKeys(completed.evictedKeys);
-      if (completed.admitted && out.pngBytes) {
+      if (completed.admitted && hasPng && out.pngBytes) {
         this.rememberRawBytes(out.key, out.pngBytes);
         this.writeDiskCache(out.key, out.widthVp, out.heightVp, out.pngBytes);
       } else {
