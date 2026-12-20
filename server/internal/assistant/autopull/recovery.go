@@ -162,6 +162,12 @@ func (r Recovery) Moved(times ...time.Time) bool {
 	return false
 }
 
+// A reminder to reissue the exact expired card is not a live question.
+// A replacement, including one with a reused ID, still blocks the wake.
+func (r Recovery) ExpiredOccurrence(id string, created time.Time) bool {
+	return r.Cause == proto.OutcomeExpired && r.MatchesCard(id) && r.Created.Equal(created)
+}
+
 func (r Recovery) MatchesCard(id string) bool { return r.Card != "" && r.Card == id }
 
 func (r Recovery) ReviewAllows(state string, updated time.Time) bool {

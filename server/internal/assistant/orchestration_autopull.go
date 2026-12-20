@@ -295,7 +295,7 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 			return "", ""
 		}
 		for _, a := range t.Agents {
-			if w := v.ownerSessionWork(a.MachineID, a.SessionID); r.Moved(a.LinkedAt) || w != nil && r.Moved(w.AssignedAt) {
+			if w := v.ownerSessionWork(a.MachineID, a.SessionID); r.Moved(a.LinkedAt) || a.active() && r.Moved(s.lastProgressAt(a.MachineID, a.SessionID)) || w != nil && r.Moved(w.AssignedAt) {
 				return "", ""
 			}
 			if a.active() {
@@ -318,7 +318,7 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 			}
 		}
 		machine, _, available := recipient(owner)
-		pending := s.autopullPendingCards()
+		pending := s.autopullPendingCards(r)
 		if !available || pending.HasSession(owner) || autopullPendingHasTodoCard(pending, t) || s.autopullAncestorsBlocked(ctx, machine, t, pending, now) || s.autopullTodoPolicyOrSpacesBlocked(ctx, machine, t) {
 			return "", ""
 		}
@@ -327,7 +327,7 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 	return s.autopull.SweepRecovery(ctx, s.store(), now, cfg.Main, inspect, func(r autopull.Recovery, to, text, once string) (bool, bool, bool) {
 		machine, c, ok := recipient(to)
 		msg := relayMsg{From: superviseTool, FromTitle: superviseTool, Tool: superviseTool, Text: text, Internal: true, At: now.UTC(), OnceID: once}
-		if owner, _ := inspect(r); !ok || !r.StillOwnedBy(owner, to) || s.autopullPendingCards().HasSession(to) ||
+		if owner, _ := inspect(r); !ok || !r.StillOwnedBy(owner, to) || s.autopullPendingCards(r).HasSession(to) ||
 			s.directRelayBlocked(ctx, machine, c, true, to, msg) || !s.autopull.Current(r) {
 			return false, true, false
 		}
@@ -807,7 +807,7 @@ func (s *Service) autopullDirectionActive(ctx context.Context, dirID string, ses
 	return live + claims
 }
 
-func (s *Service) autopullPendingCards() autopull.PendingSnapshot {
+func (s *Service) autopullPendingCards(recovery ...autopull.Recovery) autopull.PendingSnapshot {
 	snap := autopull.NewPendingSnapshot()
 	for _, ix := range s.pendingQuestions() {
 		snap.AddInteraction(ix)
@@ -824,7 +824,9 @@ func (s *Service) autopullPendingCards() autopull.PendingSnapshot {
 	}
 	s.ownerWaits.mu.Lock()
 	for _, w := range s.ownerWaits.cards {
-		snap.AddOwnerWait(w.SessionID, w.Supervisor, w.TodoID)
+		if len(recovery) == 0 || !recovery[0].ExpiredOccurrence(w.CardID, w.CreatedAt) {
+			snap.AddOwnerWait(w.SessionID, w.Supervisor, w.TodoID)
+		}
 	}
 	s.ownerWaits.mu.Unlock()
 	return snap

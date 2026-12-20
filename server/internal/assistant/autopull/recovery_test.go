@@ -132,6 +132,9 @@ func TestRecoveryGenerationAndQuietGates(t *testing.T) {
 	ix := proto.Interaction{ID: "card", TodoID: "task", Kind: proto.IxQuestion, CreatedAt: now.Add(-time.Minute)}
 	b.ObserveCard(ix, "expired", proto.Resolution{})
 	r := Recovery{"task", b.incidents["task"]}
+	if !r.ExpiredOccurrence(ix.ID, ix.CreatedAt) || r.ExpiredOccurrence(ix.ID, now) || r.ExpiredOccurrence("other", ix.CreatedAt) {
+		t.Fatal("wrong expiration generation")
+	}
 	_, key := r.message("lead", "one", now)
 	_, round := r.message("lead", "two", now)
 	_, bucket := r.message("lead", "one", now.Add(IdleCooldown))
@@ -214,5 +217,58 @@ func TestRecoveryBudgetAndReplacement(t *testing.T) {
 	}, send)
 	if sent != 1 {
 		t.Fatal("stale observation sent after concurrent replacement")
+	}
+}
+
+func TestRecoveryUncertainRetryCrossesBucket(t *testing.T) {
+	st := newMemSettingStore()
+	now := time.Date(2030, 1, 1, 13, 59, 0, 0, time.UTC)
+	b := new(Book)
+	b.ObserveDecision("sample", "review", now.Add(-2*time.Hour), now.Add(-time.Hour), time.Time{}, false)
+	inspect := func(Recovery) (string, string) { return "lead", "round" }
+	first := ""
+	for attempt := range 6 {
+		b.SweepRecovery(t.Context(), st, now, "main", inspect, func(r Recovery, to, text, key string) (bool, bool, bool) {
+			if first == "" {
+				first = key
+			}
+			if first != key {
+				t.Fatal("unconfirmed send lost its idempotency key")
+			}
+			return false, false, true
+		})
+		e := b.incidents["sample"]
+		if !e.Woke.IsZero() || e.Retry.Sub(now) != IdleCheckInterval<<min(attempt, 3) {
+			t.Fatalf("attempt %d: %+v", attempt, e)
+		}
+		now = e.Retry
+		b = new(Book)
+	}
+}
+
+func TestRecoveryDecisionAndHoldBoundaries(t *testing.T) {
+	now := time.Now().UTC()
+	r := Recovery{id: "task", incident: incident{Decision: true, Created: now.Add(-time.Hour), At: now, Card: "round"}}
+	if r.HeldByDecision(r.Created, now, false, false) || !r.HeldByDecision(r.Created, now, false, true) || !r.HeldByDecision(now, time.Time{}, false, false) {
+		t.Fatal("decision delivery gates")
+	}
+	if !r.ReviewAllows("rework", now.Add(time.Second)) {
+		t.Fatal("automatic decision settlement counted as progress")
+	}
+	r.Woke = now.Add(time.Hour)
+	if r.ReviewAllows("rework", r.Woke.Add(time.Second)) {
+		t.Fatal("post-wake state change ignored")
+	}
+	var b Book
+	for _, ix := range []proto.Interaction{
+		{Kind: proto.IxPermission, Private: true},
+		{Kind: proto.IxQuestion, ToolName: "ask_user", ToolInput: []byte(`{"decision_scope":"internal"}`)},
+		{Kind: proto.IxQuestion, MirrorOf: "original"},
+	} {
+		ix.TodoID, ix.ID, ix.CreatedAt = "task", "card", now
+		b.ObserveCard(ix, "expired", proto.Resolution{})
+	}
+	if len(b.incidents) > 0 {
+		t.Fatal("private or internal card leaked")
 	}
 }

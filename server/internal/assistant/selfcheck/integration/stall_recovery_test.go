@@ -109,7 +109,7 @@ func TestStallRecoveryRelayAndRadar(t *testing.T) {
 			defer svc.Close()
 			svc.SetAutopullNow(func() time.Time { return dev.now })
 			if tc == "guard" {
-				args, _ := json.Marshal(map[string]any{"tasks": []any{map[string]any{"title": "Implement example", "prompt": "Update the example", "continues": row.ID, "continues_why": "Apply the review", "cwd": root, "machine": "m1"}}})
+				args, _ := json.Marshal(map[string]any{"tasks": []any{map[string]any{"role": "worker", "title": "Implement example", "prompt": "Update the example", "continues": row.ID, "continues_why": "Apply the review", "cwd": root, "machine": "m1"}}})
 				result := svc.Tool(ctx, assistant.ToolCall{Name: "task_plan", MachineID: "m1", SessionID: "lead", Arguments: args})
 				if !result.IsError || !strings.Contains(resultText(result), "read-only") {
 					t.Fatalf("missing guard denial: %s", resultText(result))
