@@ -106,7 +106,7 @@ func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []assista
 		var answer string
 		if attributed {
 			_, preview := turnread.Exchange(items)
-			answer = s.taskAnswer(readCtx, agent.MachineID, agent.SessionID, items, preview)
+			answer = s.taskFiles().Answer(readCtx, agent.MachineID, agent.SessionID, items, preview)
 		}
 		cancel()
 		if !attributed {
@@ -223,7 +223,7 @@ func (s *Service) landingReportItems(ctx context.Context, t Todo) (string, []pro
 		ans := ""
 		if ok {
 			_, prev := turnread.Exchange(items)
-			ans = s.taskAnswer(c, ag.MachineID, ag.SessionID, items, prev)
+			ans = s.taskFiles().Answer(c, ag.MachineID, ag.SessionID, items, prev)
 		}
 		cancel()
 		if ok {

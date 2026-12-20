@@ -54,9 +54,6 @@ func (s *Service) pinsNow() assistantwire.Pins  { return s.agentPrefs().PinsNow(
 func (s *Service) setHubDeleted(d assistantwire.DeletedSessions) bool {
 	return s.agentPrefs().SetHubDeleted(d)
 }
-func (s *Service) sessionHiddenByHubDeletion(machine string, row proto.Session) bool {
-	return s.agentPrefs().SessionHiddenByHubDeletion(machine, row)
-}
 func (s *Service) withoutHubDeleted(machine string, list []proto.Session) []proto.Session {
 	return s.agentPrefs().WithoutHubDeleted(machine, list)
 }

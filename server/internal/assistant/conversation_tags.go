@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -52,12 +51,6 @@ func (tagsHost) WithGroupFields(record storedSettings, groups []assistantwire.Co
 	v := record.Value()
 	v.ConversationGroups, v.ConversationTagFilters = groups, filters
 	return record.With(v)
-}
-
-// stageConversationDefaultTagsLocked keeps a new channel conversation's defaults in the
-// transaction that delivers its receipt. The profile write lock precedes the channel and tag books.
-func (s *Service) stageConversationDefaultTagsLocked(ctx context.Context, st Store, run *channel.Run, tags []string, save func(map[string]int64, convtags.Records) (bool, error)) error {
-	return s.tagEditor().CommitDefaultsLocked(ctx, st, run.MachineID, run.SessionID, tags, titleByAssistant, save)
 }
 
 func (h tagsHost) LegacyGroups(ctx context.Context) []assistantwire.ConversationGroup {

@@ -62,26 +62,10 @@ func (s *Service) keepTaskFiles(id string, files []taskFile) []taskFile {
 	return taskFilesOf(s.todos.taskFiles.Keep(id, componentTaskFiles(files)))
 }
 
-// taskReceiver is the conversation told of task t's result, whose computer its files are copied to
-// (park_watch_route.go, supervise_digest.go, tasks_follow.go).
-func (s *Service) taskReceiver(ctx context.Context, t Todo) string {
-	return s.taskFiles().Receiver(ctx, taskFilesTask(t))
-}
-
 // deliverTaskFiles copies the files reply hands over from the Agent's computer (from) to the conversation's (to), and
 // answers everything task t handed over so far (supervise_digest.go, tasks_follow.go).
 func (s *Service) deliverTaskFiles(ctx context.Context, t Todo, from, to, reply string) []taskFile {
 	return taskFilesOf(s.taskFiles().Deliver(ctx, taskFilesTask(t), from, to, reply))
-}
-
-// taskAnswer is a turn's last assistant text whole (done.go, supervise_accept_gaps.go, tasks_follow.go).
-func (s *Service) taskAnswer(ctx context.Context, machine, sid string, items []proto.Item, text string) string {
-	return s.taskFiles().Answer(ctx, machine, sid, items, text)
-}
-
-// lastTurnAnswer is the latest turn's answer whole (supervise_digest.go, supervise_review_next.go).
-func (s *Service) lastTurnAnswer(ctx context.Context, machine, sid string) string {
-	return s.taskFiles().LastTurnAnswer(ctx, machine, sid)
 }
 
 // taskFilesOf is files under the root's name; nil when there are none.

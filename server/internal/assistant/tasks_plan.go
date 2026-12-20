@@ -379,7 +379,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			if err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
-			t.Attachments, t.Mentioned, t.AttachFrom = atts, s.mentionedAttachments(ctx, machine, sessionID, t.Prompt+"\n\n"+t.Context, atts), ""
+			t.Attachments, t.Mentioned, t.AttachFrom = atts, s.attachments().Mentioned(ctx, machine, sessionID, t.Prompt+"\n\n"+t.Context, atts), ""
 			t.Project = s.inheritedProject(ctx, sessionID, t.Project) // #31854
 			if t.Project, err = s.todoProject(ctx, t.Project); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
@@ -723,7 +723,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			cp.ID = pending.ID
 			auditPlan = &cp
 		}
-		if (!readonlyChange || eligible) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, policy.ConfirmOutbound, step, auditPlan, eligible) {
+		if (!readonlyChange || eligible) && s.autonomyEngine().RecordPlan(ctx, s.store(), s.autonomousCaller(ctx, machine, sessionID), policy.ConfirmOutbound, step, eligible, auditPlan.ID, len(auditPlan.Tasks), slices.ContainsFunc(auditPlan.Tasks, func(t PlanTask) bool { return t.RequestGate != "" })) {
 			automatic, auditedFleet = true, eligible
 			if readonlyChange {
 				ctx = taskapp.WithAuditedStart(ctx, machine)

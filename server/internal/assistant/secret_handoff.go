@@ -111,7 +111,7 @@ func (s *Service) handoffPrepare(ctx context.Context, machine, machineName strin
 		return nil, fmt.Errorf("%s is not connected by this manager: secrets can be handed only to an Agent on one of its own computers", machineName)
 	}
 	if !nodes.NodeAnnounced(machine, nodeproto.SecretEnv) {
-		return nil, s.secretNodeMissing(ctx, machine, nodes, "handed to an Agent")
+		return nil, s.secretFill().NodeMissing(ctx, machine, nodes, "handed to an Agent")
 	}
 	launcher, _ := params["launcher"].(string)
 	launcher = s.models().StartLauncher(ctx, launcher)

@@ -39,7 +39,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	if len(p.Ack) > 0 {
 		// The background supervisor's announcement is confirmed the same way (supervise_background.go).
 		if p.Ack = s.announcedBackground(ctx, p.SessionID, p.Ack); len(p.Ack) > 0 {
-			s.ackViewErrors(ctx, p)
+			s.viewsComp().AckViewErrors(ctx, p)
 		}
 		return ContextResult{}
 	}
@@ -96,7 +96,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		case direct: // memory and topics are read with the tools
 		case leaderDirect:
 			// The owner's rules and decisions for the direction stay; memory, project notes and topics are read with the tools.
-			snapshot = appendSnapshotSection(snapshot, s.leaderRulebooksSectionWith(ctx, p.MachineID, p.SessionID, dedup))
+			snapshot = appendSnapshotSection(snapshot, s.rulebooks().LeaderSection(ctx, p.MachineID, p.SessionID, dedup, s.ownersPersonal, normalizeMemoryLine))
 			snapshot = appendSnapshotSection(snapshot, s.leaderDecisionsSection(ctx, p.MachineID, p.SessionID))
 		default:
 			snapshot = s.withStandingMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
@@ -166,7 +166,7 @@ func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, sessi
 	snapshot = livesnapshot.Visible(snapshot, s.privateSeats(ctx, session), nil)
 	text := livesnapshot.Fit(livesnapshot.Scope(snapshot, session), autonomy.SnapshotBudget(cfg.OrchestrationPolicy, snapshotBudget))
 	text = appendSnapshotSection(text, prompts.RenderDirectionNotes(s.directionPrompt(ctx, session)))
-	text = appendSnapshotSection(text, s.leaderRulebooksSectionWith(ctx, machine, session, dedup))
+	text = appendSnapshotSection(text, s.rulebooks().LeaderSection(ctx, machine, session, dedup, s.ownersPersonal, normalizeMemoryLine))
 	return appendSnapshotSection(text, s.leaderDecisionsSection(ctx, machine, session))
 }
 

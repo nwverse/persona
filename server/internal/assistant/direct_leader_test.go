@@ -50,7 +50,7 @@ func TestDirectLeaderProfile(t *testing.T) {
 				t.Fatalf("direct=%v %s: the logged prompt profile is %v", direct, id, logged)
 			}
 			if direct {
-				for _, kept := range []string{s.leaderRulebooksSection(ctx, "server", id), s.leaderDecisionsSection(ctx, "server", id)} {
+				for _, kept := range []string{s.rulebooks().LeaderSection(ctx, "server", id, nil, s.ownersPersonal, normalizeMemoryLine), s.leaderDecisionsSection(ctx, "server", id)} {
 					if !strings.Contains(text, kept) {
 						t.Fatalf("direct %s context lost the owner's rules or decisions %q", id, kept)
 					}
@@ -112,7 +112,7 @@ func TestDirectLeaderProfileCoversOnlyOrdinaryLeaders(t *testing.T) {
 				t.Fatalf("the logged prompt profile is %v, want %s", logged, want)
 			}
 			p := map[string]any{"direct_leader": true} // a caller's value never survives
-			if err := s.putSupervisionInstructions(ctx, "server", "conv_lead", p); err != nil {
+			if err := s.supervisionPolicyOf().PutInstructions(ctx, "server", "conv_lead", p); err != nil {
 				t.Fatal(err)
 			}
 			if got, _ := p["direct_leader"].(bool); got != tc.direct || p["supervision_role"] != "leader" {
@@ -126,7 +126,7 @@ func TestDirectLeaderProfileCoversOnlyOrdinaryLeaders(t *testing.T) {
 		v.Main, v.MachineID, v.OrchestrationPolicy = "conv1", "server", orchestrationAutonomous
 	})
 	p := map[string]any{"direct_leader": true}
-	if err := s.putSupervisionInstructions(context.Background(), "server", "conv1", p); err != nil || p["direct_leader"] != nil {
+	if err := s.supervisionPolicyOf().PutInstructions(context.Background(), "server", "conv1", p); err != nil || p["direct_leader"] != nil {
 		t.Fatalf("the main conversation carried direct_leader: %v %v", p["direct_leader"], err)
 	}
 }

@@ -159,15 +159,6 @@ func (s *Service) meetingTurnNow(machine, session string) bool {
 func (s *Service) meetingTurnStarted(machine, session string, newTurn bool) bool {
 	return s.meetingHooks().TurnStarted(machine, session, newTurn)
 }
-func (s *Service) meetingTurnEnded(machine, session string) bool {
-	return s.meetingHooks().TurnEnded(machine, session)
-}
-func (s *Service) meetingTurnStopped(machine, session string, row proto.Session, restarted bool) bool {
-	return s.meetingHooks().TurnStopped(machine, session, row, restarted)
-}
-func (s *Service) meetingTurnPrompt(machine, session string, p map[string]any) {
-	s.meetingHooks().Prompt(machine, session, p)
-}
 func (s *Service) meetingTurnRunning(ctx context.Context, machine, session string) (bool, error) {
 	return s.meetingHooks().TurnRunning(ctx, machine, session)
 }

@@ -191,7 +191,7 @@ func testAntigravityHeldPromptDelivery(t *testing.T, dir string) {
 	start := func(want, message, cwd string) {
 		t.Helper()
 		params := map[string]any{"launcher": "fixture-agy", "text": message, "model": "fixture-model", "cwd": cwd, "is_main": want == id}
-		if err := s.putSupervisionInstructions(ctx, "server", want, params); err != nil {
+		if err := s.supervisionPolicyOf().PutInstructions(ctx, "server", want, params); err != nil {
 			t.Fatal(err)
 		}
 		var out struct {

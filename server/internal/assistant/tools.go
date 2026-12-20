@@ -451,7 +451,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		// Asked for explicitly: every device, the Feishu bot too, and no separate push when this turn ends. pushResult holds
 		// it to its track's push_cap (track_attention.go), and the track tells immersive mode where it is from.
-		decision := s.classifyNotifyAlert(ctx, machine, self, a.PushLevel, a.OwnerQuote, cardNotifyUser, time.Now())
+		decision := s.notifyGate().Classify(ctx, machine, self, a.PushLevel, a.OwnerQuote, cardNotifyUser, time.Now())
 		notifID := "ntf_" + randomHex(8)
 		suppressWake := s.inDeliveryFollowupTurn(self)
 		res, err := s.pushResult(withCard(ctx, decision.CardSource), Notification{ID: notifID, Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: a.Body,
@@ -1090,7 +1090,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		params["client_msg_id"] = inputID
 		var handed handedAttachments
-		if mentioned := s.mentionedAttachments(ctx, machine, self, a.Text, atts); len(atts)+len(mentioned) > 0 {
+		if mentioned := s.attachments().Mentioned(ctx, machine, self, a.Text, atts); len(atts)+len(mentioned) > 0 {
 			handed = s.handAttachments(ctx, machine, am.ID, atts, mentioned)
 			params["text"] = withAttachments(text, handed)
 		}
@@ -1557,7 +1557,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 		}
 		// The user's attachments, after any detour: to the machine the agent starts on (#2437).
-		if mentioned := s.mentionedAttachments(ctx, machine, self, a.Prompt, atts); len(atts)+len(mentioned) > 0 {
+		if mentioned := s.attachments().Mentioned(ctx, machine, self, a.Prompt, atts); len(atts)+len(mentioned) > 0 {
 			handed := s.handAttachments(sctx, machine, am.ID, atts, mentioned)
 			params["prompt"] = withAttachments(params["prompt"].(string), handed)
 			note += handed.said()

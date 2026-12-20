@@ -571,7 +571,7 @@ func (h directionHandoffHost) ValidateSource(ctx context.Context, oldID string) 
 	if n := s.leaderNames(ctx, []string{oldID})[oldID]; n != "" && n != oldID {
 		name = n
 	}
-	return machine, name, d.Project, found || s.historyKnown(ctx, machine, oldID), nil
+	return machine, name, d.Project, found || s.durableHistory().Known(ctx, machine, oldID), nil
 }
 
 func (h directionHandoffHost) ReadContext(ctx context.Context, machine, oldID string) (string, []prompts.HandoffTurn, error) {

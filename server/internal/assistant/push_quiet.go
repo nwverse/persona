@@ -30,9 +30,3 @@ func askKind(a *acceptAsk) string {
 	}
 	return "acceptance"
 }
-
-// leaderReportLevel is the push level a leader report carries to the extensions in low-distraction mode
-// (notifygate.Component.LeaderReportLevel).
-func (s *Service) leaderReportLevel(ctx context.Context, kind string) string {
-	return s.notifyGate().LeaderReportLevel(ctx, kind)
-}

@@ -31,7 +31,7 @@ import (
 func (s *Service) parkWatchReviewer(ctx context.Context, ask parkWatchAsk) string {
 	to := ""
 	if ask.Agent {
-		to = s.taskReceiver(ctx, ask.Todo)
+		to = s.taskFiles().Receiver(ctx, taskFilesTask(ask.Todo))
 	} else {
 		to, _ = s.internalReviewer(ctx, proto.Interaction{MachineID: ask.Machine, SessionID: ask.Session})
 	}

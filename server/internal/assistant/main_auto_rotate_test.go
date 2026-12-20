@@ -116,7 +116,7 @@ func TestMainAutoRotateGates(t *testing.T) {
 		}},
 		{name: "queued input", turns: 100, setup: func(_ *testing.T, _ *Service, row *proto.Session, _ time.Time) { row.Queued = []string{"Keep this"} }},
 		{name: "accepted input before node update", turns: 100, setup: func(_ *testing.T, s *Service, row *proto.Session, _ time.Time) {
-			s.noteMainAutoCompactInput(row.MachineID, row.SessionID)
+			s.autoCompact().NoteInput(row.MachineID, row.SessionID)
 		}},
 		{name: "ask_user before node update", turns: 100, setup: func(_ *testing.T, s *Service, row *proto.Session, _ time.Time) {
 			s.questions.mu.Lock()

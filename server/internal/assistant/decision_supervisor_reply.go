@@ -405,8 +405,8 @@ func (s *Service) deferSupervisorSettle(ctx context.Context, r SessionRef, clien
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	kept := false
-	if s.undeliveredLocked(ctx) {
-		m := s.keptLocked(r.SessionID, clientMsgID)
+	if s.keptMessages().LoadLocked(ctx) {
+		m := s.keptMessages().KeptLocked(r.SessionID, clientMsgID)
 		kept = m != nil && m.Machine == r.MachineID && m.State == proto.UndeliveredWaiting
 	}
 	b := &s.supervisorSettles
@@ -535,9 +535,9 @@ func (s *Service) reapSupervisorSettles(now time.Time) {
 	u := &s.undelivered
 	u.mu.Lock()
 	var gone [][3]string
-	if s.undeliveredLocked(context.Background()) {
+	if s.keptMessages().LoadLocked(context.Background()) {
 		for _, e := range kept {
-			m := s.keptLocked(e.key[1], e.key[2])
+			m := s.keptMessages().KeptLocked(e.key[1], e.key[2])
 			if m != nil && m.Machine != e.key[0] {
 				m = nil
 			}
