@@ -1487,16 +1487,29 @@ function scanRecoveryAttrAt(raw: string, pos: number): RecoveryAttrScan {
   };
 }
 
-function isIndexInsideLaterOppositeQuotedSpan(
+interface ProtectedSpanScan {
+  readonly forbidden: boolean;
+  readonly spanStart?: number;
+}
+
+function findProtectedSpanContainingIndex(
   segment: string,
   fromPos: number,
   targetIdx: number,
   targetQuote: string,
+  allowEntityDecode: boolean,
   entityAwareRaw: boolean
-): boolean {
+): ProtectedSpanScan {
   const otherQuote = targetQuote === '"' ? "'" : '"';
   let p = fromPos;
   while (p < targetIdx) {
+    if (segment[p] === '<') {
+      const next = tryScanMarkupAtLt(segment, p, allowEntityDecode, entityAwareRaw, false);
+      if (next < 0) return { forbidden: true };
+      if (next > targetIdx) return { forbidden: false, spanStart: p };
+      p = next > p ? next : p + 1;
+      continue;
+    }
     const op = matchComparisonOpStep(segment, p, entityAwareRaw);
     if (op) {
       let qPos = p + op.len;
@@ -1510,7 +1523,13 @@ function isIndexInsideLaterOppositeQuotedSpan(
       }
       if (qPos < targetIdx && segment[qPos] === otherQuote) {
         const endQ = segment.indexOf(otherQuote, qPos + 1);
-        if (endQ > targetIdx) return true;
+        if (endQ > targetIdx) {
+          const opVal = segment.slice(qPos + 1, endQ);
+          if (inspectAttributeValueForForbiddenTag(opVal, allowEntityDecode)) {
+            return { forbidden: true };
+          }
+          return { forbidden: false, spanStart: qPos };
+        }
         if (endQ >= 0) {
           p = endQ + 1;
           continue;
@@ -1523,7 +1542,7 @@ function isIndexInsideLaterOppositeQuotedSpan(
     if (attr.matched) {
       const valEnd = attr.nextPos - 1;
       if (segment[valEnd] === otherQuote && valEnd > targetIdx) {
-        return true;
+        return { forbidden: false, spanStart: p };
       }
       p = attr.nextPos;
       continue;
@@ -1535,7 +1554,7 @@ function isIndexInsideLaterOppositeQuotedSpan(
     const cp = segment.codePointAt(p);
     p += cp !== undefined && cp > 0xffff ? 2 : 1;
   }
-  return false;
+  return { forbidden: false };
 }
 
 function hasForbiddenContentInAttrBearingSegment(
@@ -1580,19 +1599,27 @@ function hasForbiddenContentInAttrBearingSegment(
           const stolenStart = findTrailingAttrStartBeforeQuote(segment, qPos + 1, closeQ);
           if (stolenStart >= 0) {
             const stolenAttr = scanRecoveryAttrAt(segment, stolenStart);
-            if (
-              stolenAttr.matched &&
-              stolenAttr.value !== undefined &&
-              !isIndexInsideLaterOppositeQuotedSpan(
+            if (stolenAttr.matched && stolenAttr.value !== undefined) {
+              const protectedScan = findProtectedSpanContainingIndex(
                 segment,
                 closeQ + 1,
                 stolenAttr.nextPos - 1,
                 q,
+                allowEntityDecode,
                 entityAwareRaw
-              ) &&
-              inspectAttributeValueForForbiddenTag(stolenAttr.value, allowEntityDecode)
-            ) {
-              return true;
+              );
+              if (protectedScan.forbidden) return true;
+              if (protectedScan.spanStart !== undefined) {
+                const unprotectedPrefix = segment.slice(closeQ + 1, protectedScan.spanStart);
+                if (
+                  unprotectedPrefix.length > 0 &&
+                  inspectAttributeValueForForbiddenTag(unprotectedPrefix, allowEntityDecode)
+                ) {
+                  return true;
+                }
+              } else if (inspectAttributeValueForForbiddenTag(stolenAttr.value, allowEntityDecode)) {
+                return true;
+              }
             }
           }
           pos = closeQ + 1;
