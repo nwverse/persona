@@ -700,6 +700,8 @@ test('failed discovery does not trigger recycleForModel worker replacement', { t
   t.after(async () => { await runtime.stop(); peer.close() })
   runtime.start()
   await hello
+  await assert.rejects(peer.call('launchers.models', {}), /Eligibility check failed/)
+  const callsBeforeBusy = readFileSync(modelCalls, 'utf8').trim().split('\n').length
   const other = mkdtempSync(join(tmpdir(), 'agy-recycle-other-'))
   t.after(() => rmSync(other, { recursive: true, force: true }))
   // Keep the idle default worker holding a permission request (separate from the cwd: other worker)
@@ -711,6 +713,7 @@ test('failed discovery does not trigger recycleForModel worker replacement', { t
   const spawned = readFileSync(pids, 'utf8').trim().split('\n')
   assert.equal(spawned.length, 1, 'deferred ACP-only catalog must not trigger recycleForModel replacement')
   const callsAfterBusy = existsSync(modelCalls) ? readFileSync(modelCalls, 'utf8').trim().split('\n').length : 0
+  assert.equal(callsAfterBusy, callsBeforeBusy, 'strict discovery must defer agy models while turnsBusy() is true')
 
   // Even once global turnsBusy() clears, strict discovery refuses ACP fallback and does not replace the worker.
   idleDefault.permissionRequests = 0
