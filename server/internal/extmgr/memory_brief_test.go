@@ -63,7 +63,10 @@ func newMemoryMethodFixture(t *testing.T, contributions map[string]string) *memo
 	h.extensions.reg = memorySourceRegistry(t, contributions)
 	f := &memoryMethodFixture{manager: h, callers: map[string]*fakeMemoryMethodCaller{}, generation: 1}
 	h.extensions.memory.caller = func(id string) memoryCaller {
-		return f.callers[id]
+		if caller := f.callers[id]; caller != nil {
+			return caller
+		}
+		return nil
 	}
 	h.extensions.memory.procGen = func(*hubExtension) uint64 { return f.generation }
 	return f
@@ -219,7 +222,7 @@ func TestMemoryTensionBriefResponseValidationAndModeCompatibility(t *testing.T) 
 		{name: "not object", raw: `[]`, wantErr: ErrMemoryResponseInvalid},
 		{name: "too many refs", raw: `{"analogies":[{"source_refs":["a","b","c","d"]}]}`, wantErr: ErrMemoryResponseInvalid},
 		{name: "ref too many bytes", raw: `{"analogies":[{"source_refs":["` + strings.Repeat("x", 129) + `"]}]}`, wantErr: ErrMemoryResponseInvalid},
-		{name: "three refs at byte limit", raw: `{"mode":"off","analogies":[{"source_refs":["` + strings.Repeat("x", 128) + `","b","c"]}]}`},
+		{name: "three refs at byte limit", raw: `{"mode":"off","analogies":[{"source_refs":["` + strings.Repeat("x", 128) + `","b","c"]}]}`, mode: "off"},
 		{name: "over final max bytes", raw: `{"mode":"off","analogies":[],"warnings":["` + strings.Repeat("x", 1600) + `"]}`, wantErr: ErrMemoryResponseTooLarge},
 	}
 	for _, tc := range cases {
