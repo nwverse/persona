@@ -104,37 +104,29 @@ func (f *fakeSender) send(_ string) error {
 	return &rpc.Error{Code: f.codes[i]}
 }
 
-func newFastTracker(t *testing.T) (*Tracker, *fakeSender) {
-	t.Helper()
-	tr := newTracker(resumeOptions{maxAttempts: 3, backoff: []time.Duration{time.Millisecond, time.Millisecond}})
-	return tr, &fakeSender{}
-}
-
-func waitCalls(t *testing.T, f *fakeSender, want int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for f.calls < want && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+// newSyncTracker builds a tracker whose retry loop runs inline, so each Observe
+// returns only after the attempt chain settles; no timing-based waiting.
+func newSyncTracker() *Tracker {
+	tr := &Tracker{
+		opts: resumeOptions{maxAttempts: 3, backoff: []time.Duration{time.Nanosecond, time.Nanosecond}},
+		m:    map[string]*state{},
 	}
-	if f.calls < want {
-		t.Fatalf("send calls = %d, want %d", f.calls, want)
-	}
+	tr.start = tr.drive
+	tr.wait = func(time.Duration) {}
+	return tr
 }
 
 func TestObserveSendsOnceAndDedupes(t *testing.T) {
-	tr, sender := newFastTracker(t)
-	sender.codes = []string{""}
+	tr := newSyncTracker()
+	sender := &fakeSender{codes: []string{""}}
 	s := row(proto.StatusDone, []string{"queued"}, nil)
 	tr.Observe(7, []proto.Session{s}, nil, sender.send)
-	waitCalls(t, sender, 1)
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for !tr.BlockingDone(7, s.SessionID) && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
 	tr.Observe(7, []proto.Session{s}, nil, sender.send)
-	time.Sleep(50 * time.Millisecond)
 	if sender.calls != 1 {
 		t.Fatalf("send calls = %d, want exactly 1", sender.calls)
+	}
+	if !tr.BlockingDone(7, s.SessionID) {
+		t.Fatal("entry must be done after the successful send")
 	}
 }
 
@@ -146,30 +138,33 @@ func (t *Tracker) BlockingDone(serial int, id string) bool {
 }
 
 func TestObserveRetriesTransientBusyAndParksReview(t *testing.T) {
-	tr, sender := newFastTracker(t)
-	sender.codes = []string{"busy", "", ""}
+	tr := newSyncTracker()
+	sender := &fakeSender{codes: []string{"busy", "", ""}}
 	s := row(proto.StatusDone, []string{"queued"}, nil)
 	tr.Observe(1, []proto.Session{s}, nil, sender.send)
-	waitCalls(t, sender, 2)
-
-	tr2, review := newFastTracker(t)
-	review.codes = []string{"queue_changed"}
-	tr2.Observe(2, []proto.Session{s}, nil, review.send)
-	waitCalls(t, review, 1)
-	time.Sleep(50 * time.Millisecond)
-	if review.calls != 1 {
-		t.Fatalf("review gate retried %d times", review.calls)
+	if sender.calls != 2 {
+		t.Fatalf("send calls = %d, want busy then success (2)", sender.calls)
 	}
-	if !tr2.Blocked(2, s.SessionID) {
+	if !tr.BlockingDone(1, s.SessionID) {
+		t.Fatal("transient busy followed by success must settle done")
+	}
+
+	review := newSyncTracker()
+	reviewSender := &fakeSender{codes: []string{"queue_changed"}}
+	review.Observe(2, []proto.Session{s}, nil, reviewSender.send)
+	if reviewSender.calls != 1 {
+		t.Fatalf("review gate retried %d times", reviewSender.calls)
+	}
+	if !review.Blocked(2, s.SessionID) {
 		t.Fatal("review gate must be marked blocked")
 	}
 }
 
 func TestForgetSerial(t *testing.T) {
-	tr, sender := newFastTracker(t)
+	tr := newSyncTracker()
+	sender := &fakeSender{codes: []string{""}}
 	s := row(proto.StatusDone, []string{"queued"}, nil)
 	tr.Observe(9, []proto.Session{s}, nil, sender.send)
-	waitCalls(t, sender, 1)
 	tr.ForgetSerial(9)
 	if tr.Attempts(9, s.SessionID) != 0 {
 		t.Fatal("ForgetSerial must drop the connection's state")

@@ -112,16 +112,12 @@ type Tracker struct {
 	mu      sync.Mutex
 	m       map[string]*state
 	serials []int
-	// start launches the bounded retry loop. Tests inject a synchronous or
-	// controlled runner; production wires the node's runtimeHandle call.
+	// start launches the bounded retry loop. Tests inject a synchronous runner;
+	// nil uses the production goroutine runner.
 	start func(key, id string, st *state, send SendNow, opts resumeOptions)
-}
-
-// newTracker builds a tracker with the default production loop.
-func newTracker(opts resumeOptions) *Tracker {
-	t := &Tracker{opts: normalizeResumeOptions(opts), m: map[string]*state{}}
-	t.start = t.run
-	return t
+	// wait backs off between transient retries. Tests replace it with an instant
+	// waiter so the retry loop runs deterministically without fixed sleeps.
+	wait func(time.Duration)
 }
 
 func normalizeResumeOptions(opts resumeOptions) resumeOptions {
@@ -238,35 +234,43 @@ func (t *Tracker) Reset() {
 }
 
 func (t *Tracker) run(key, id string, st *state, send SendNow, opts resumeOptions) {
-	go func() {
-		var code string
-		exhausted := false
-		for attempt := 0; attempt < opts.maxAttempts; attempt++ {
-			err := send(id)
-			code = RPCCode(err)
-			if Settled(code) {
-				t.finish(key, st, true)
-				return
-			}
-			if !Retryable(code) {
-				break // deliberate review/drift/echo barrier: park for the owner
-			}
-			if attempt == opts.maxAttempts-1 {
-				exhausted = true // transient busy survived the whole retry budget
-				break
-			}
-			wait := opts.backoff[min(attempt, len(opts.backoff)-1)]
-			time.Sleep(wait)
+	go t.drive(key, id, st, send, opts)
+}
+
+// drive runs the bounded retry loop and settles the entry. It is synchronous so
+// tests can invoke it through an injected start without fixed sleeps.
+func (t *Tracker) drive(key, id string, st *state, send SendNow, opts resumeOptions) {
+	var code string
+	exhausted := false
+	for attempt := 0; attempt < opts.maxAttempts; attempt++ {
+		err := send(id)
+		code = RPCCode(err)
+		if Settled(code) {
+			t.finish(key, st, true)
+			return
 		}
-		t.mu.Lock()
-		if t.m[key] == st {
-			st.inFlight = false
-			if exhausted || !Retryable(code) {
-				st.blocked = true
-			}
+		if !Retryable(code) {
+			break // deliberate review/drift/echo barrier: park for the owner
 		}
-		t.mu.Unlock()
-	}()
+		if attempt == opts.maxAttempts-1 {
+			exhausted = true // transient busy survived the whole retry budget
+			break
+		}
+		delay := opts.backoff[min(attempt, len(opts.backoff)-1)]
+		if t.wait != nil {
+			t.wait(delay)
+		} else {
+			time.Sleep(delay)
+		}
+	}
+	t.mu.Lock()
+	if t.m[key] == st {
+		st.inFlight = false
+		if exhausted || !Retryable(code) {
+			st.blocked = true
+		}
+	}
+	t.mu.Unlock()
 }
 
 func (t *Tracker) finish(key string, st *state, done bool) {
