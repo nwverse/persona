@@ -7,6 +7,19 @@ import {
   extractMeetingGuardRecordingId,
   extractPushNotificationCategory
 } from '../core/MeetingGuard';
+import {
+  PUSH_DEDUPE_DEFAULT_TTL_MS,
+  PUSH_SILENT_INV_TTL_MS,
+  PushDedupeCache,
+  classifyPushIntent,
+  computePushDedupeKey,
+  containsSensitivePushSecret,
+  normalizePushBadgeNumber,
+  sanitizePushDisplayText,
+  sanitizePushLink,
+  sanitizePushRouteField
+} from '../core/PushNotificationPolicy';
+import type { PushActionKind, PushInvalidationScope } from '../core/PushNotificationPolicy';
 
 export type PushChannelType = 'DEFAULT' | 'IM' | 'VoIP' | 'BACKGROUND';
 
@@ -25,6 +38,13 @@ export interface ParsedPushMessage {
   recordingId?: string;
   relatedKey?: string;
   link?: string;
+  messageId?: string;
+  silent?: boolean;
+  invalidationScope?: PushInvalidationScope;
+  actionKind?: PushActionKind;
+  badgeNumber?: number;
+  dedupeKey?: string;
+  redacted?: boolean;
 }
 
 export interface PushKitCallbacks {
@@ -58,27 +78,89 @@ export function parsePushPayload(channel: PushChannelType, payload: pushCommon.P
     } catch (_) {}
   }
   const nestedData = readObjectField(parsed, 'data') || parsed;
+  const aps = readObjectField(parsed, 'aps') || readObjectField(nestedData, 'aps');
   const fleet = readObjectField(parsed, 'fleet') || readObjectField(nestedData, 'fleet');
   const kind = readStringField(parsed, 'type') || readStringField(nestedData, 'type') || (fleet ? 'fleet' : channel.toLowerCase());
-  const category = extractPushNotificationCategory(parsed);
-  const recordingId = extractMeetingGuardRecordingId(parsed);
-  const relatedKey = readStringField(parsed, 'related_key') || readStringField(nestedData, 'related_key');
-  const link = readStringField(parsed, 'link') || readStringField(nestedData, 'link');
-  return {
+  const category = sanitizePushRouteField(extractPushNotificationCategory(parsed), 64);
+  const recordingId = sanitizePushRouteField(extractMeetingGuardRecordingId(parsed), 64);
+  const relatedKey = sanitizePushRouteField(
+    readStringField(parsed, 'related_key') || readStringField(nestedData, 'related_key'),
+    160
+  );
+  const link = sanitizePushLink(readStringField(parsed, 'link') || readStringField(nestedData, 'link'));
+  const rawTitle = readStringField(parsed, 'title') || readStringField(nestedData, 'title');
+  const rawBody = readStringField(parsed, 'body') || readStringField(nestedData, 'body') || readStringField(nestedData, 'text');
+  const titleRedacted = containsSensitivePushSecret(rawTitle);
+  const bodyRedacted = containsSensitivePushSecret(rawBody);
+  const title = rawTitle ? sanitizePushDisplayText(rawTitle, '', 120) : '';
+  const body = rawBody ? sanitizePushDisplayText(rawBody, '', 256) : '';
+  const profile = sanitizePushRouteField(readStringField(parsed, 'profile') || readStringField(nestedData, 'profile'), 128);
+  const manager = sanitizePushRouteField(readStringField(parsed, 'manager') || readStringField(nestedData, 'manager'), 128);
+  const machine = sanitizePushRouteField(
+    readStringField(parsed, 'machine') || readStringField(nestedData, 'machine') || readStringField(nestedData, 'machine_id'),
+    128
+  );
+  const session = sanitizePushRouteField(
+    readStringField(parsed, 'session') || readStringField(nestedData, 'session') || readStringField(nestedData, 'session_id'),
+    128
+  );
+  const messageId = sanitizePushRouteField(
+    readStringField(parsed, 'message_id') ||
+      readStringField(parsed, 'msg_id') ||
+      readStringField(parsed, 'id') ||
+      readStringField(nestedData, 'message_id') ||
+      readStringField(nestedData, 'msg_id'),
+    128
+  );
+  const badgeRaw: Object | undefined = parsed['badge'] !== undefined
+    ? parsed['badge']
+    : parsed['badge_number'] !== undefined
+      ? parsed['badge_number']
+      : aps?.['badge'] !== undefined
+        ? aps['badge']
+        : nestedData['badge'];
+  const badgeNumber = normalizePushBadgeNumber(badgeRaw);
+  const silentFlag = parsed['silent'] === true ||
+    nestedData['silent'] === true ||
+    aps?.['content-available'] === 1;
+  const intent = classifyPushIntent({
     channel: channel,
     kind: kind,
+    hasFleet: Boolean(fleet),
+    category: category || undefined,
+    hasSessionRoute: Boolean(machine && session),
+    silentFlag: silentFlag
+  });
+  const dedupeKey = computePushDedupeKey({
+    channel: channel,
+    action: intent.action,
+    messageId: messageId || undefined,
+    relatedKey: relatedKey || undefined,
+    profile: profile || undefined,
+    invalidationScope: intent.invalidationScope
+  });
+  return {
+    channel: channel,
+    kind: sanitizePushRouteField(kind, 64) || channel.toLowerCase(),
     rawData: raw,
-    title: readStringField(parsed, 'title') || readStringField(nestedData, 'title'),
-    body: readStringField(parsed, 'body') || readStringField(nestedData, 'body') || readStringField(nestedData, 'text'),
-    profile: readStringField(parsed, 'profile') || readStringField(nestedData, 'profile'),
-    manager: readStringField(parsed, 'manager') || readStringField(nestedData, 'manager'),
-    machine: readStringField(parsed, 'machine') || readStringField(nestedData, 'machine') || readStringField(nestedData, 'machine_id'),
-    session: readStringField(parsed, 'session') || readStringField(nestedData, 'session') || readStringField(nestedData, 'session_id'),
+    title: title,
+    body: body,
+    profile: profile,
+    manager: manager,
+    machine: machine,
+    session: session,
     fleet: fleet,
     category: category || undefined,
     recordingId: recordingId || undefined,
     relatedKey: relatedKey || undefined,
-    link: link || undefined
+    link: link || undefined,
+    messageId: messageId || undefined,
+    silent: intent.silent,
+    invalidationScope: intent.invalidationScope || undefined,
+    actionKind: intent.action,
+    badgeNumber: badgeNumber,
+    dedupeKey: dedupeKey || undefined,
+    redacted: (titleRedacted || bodyRedacted) ? true : undefined
   };
 }
 
@@ -99,6 +181,7 @@ export class NativePushKit {
   private callbacks: PushKitCallbacks | undefined;
   private tokenListener: ((token: string) => void) | undefined;
   private initialized: boolean = false;
+  private dedupeCache: PushDedupeCache = new PushDedupeCache();
 
   async initialize(ability: UIAbility, callbacks?: PushKitCallbacks): Promise<boolean> {
     this.callbacks = callbacks;
@@ -253,8 +336,20 @@ export class NativePushKit {
   }
 
   /** Public for deterministic host testing of PushKit message dispatch. */
-  handleIncoming(channel: PushChannelType, payload: pushCommon.PushPayload | undefined): ParsedPushMessage {
+  handleIncoming(
+    channel: PushChannelType,
+    payload: pushCommon.PushPayload | undefined,
+    nowMs: number = Date.now()
+  ): ParsedPushMessage {
     const parsed = parsePushPayload(channel, payload);
+    if (parsed.dedupeKey) {
+      const ttl = parsed.actionKind === 'silent_invalidate' && !parsed.messageId
+        ? PUSH_SILENT_INV_TTL_MS
+        : PUSH_DEDUPE_DEFAULT_TTL_MS;
+      if (this.dedupeCache.isDuplicateAndRecord(parsed.dedupeKey, nowMs, ttl)) {
+        return parsed;
+      }
+    }
     this.messageCount++;
     try {
       this.callbacks?.onMessage?.(parsed);
@@ -264,6 +359,7 @@ export class NativePushKit {
 
   shutdown(): void {
     this.initialized = false;
+    this.dedupeCache.clear();
     if (this.tokenListener) {
       const listener = this.tokenListener;
       this.tokenListener = undefined;

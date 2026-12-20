@@ -5,12 +5,29 @@ import {
   WIDGET_STORE_NAME,
   WIDGET_STORE_RECONCILE_FLAG_KEY
 } from '../core/WidgetCards';
+import {
+  WIDGET_STORE_BG_HEALTH_KEY,
+  WORK_SCHEDULER_DEFAULT_CYCLE_MS,
+  WORK_SCHEDULER_MIN_CYCLE_MS,
+  computeAdaptiveWorkCycleMs,
+  defaultWorkSchedulerHealth,
+  parseWorkSchedulerHealth
+} from '../core/WorkSchedulerPolicy';
+import type { WorkSchedulerHealthState } from '../core/WorkSchedulerPolicy';
 import { widgetSharedStore } from './WidgetSharedStore';
 
 export const WIDGET_REFRESH_WORK_ID: number = 2901;
 export const WORK_SCHEDULER_ABILITY_NAME: string = 'PersonaWorkSchedulerAbility';
-export const MIN_WORK_SCHEDULER_CYCLE_MS: number = 20 * 60 * 1000;
-export const DEFAULT_WORK_SCHEDULER_CYCLE_MS: number = 30 * 60 * 1000;
+export const MIN_WORK_SCHEDULER_CYCLE_MS: number = WORK_SCHEDULER_MIN_CYCLE_MS;
+export const DEFAULT_WORK_SCHEDULER_CYCLE_MS: number = WORK_SCHEDULER_DEFAULT_CYCLE_MS;
+
+export interface ScheduleRefreshOptions {
+  consecutiveFailures?: number;
+  lowBattery?: boolean;
+  hasPendingWork?: boolean;
+  batteryOkayOnly?: boolean;
+  storageOkayOnly?: boolean;
+}
 
 export interface ReconcileResumeFlag {
   pendingCount: number;
@@ -61,12 +78,20 @@ export function isWorkSchedulerSupported(): boolean {
 
 export function buildWidgetRefreshWorkInfo(
   context: common.Context | undefined,
-  cycleMs: number = DEFAULT_WORK_SCHEDULER_CYCLE_MS
+  cycleMs: number = DEFAULT_WORK_SCHEDULER_CYCLE_MS,
+  options?: ScheduleRefreshOptions
 ): workScheduler.WorkInfo {
-  const safeCycle = Number.isFinite(cycleMs)
-    ? Math.max(MIN_WORK_SCHEDULER_CYCLE_MS, Math.floor(cycleMs))
-    : DEFAULT_WORK_SCHEDULER_CYCLE_MS;
-  return {
+  const safeCycle = options
+    ? computeAdaptiveWorkCycleMs({
+        baseCycleMs: cycleMs,
+        consecutiveFailures: options.consecutiveFailures,
+        lowBattery: options.lowBattery,
+        hasPendingWork: options.hasPendingWork
+      })
+    : (Number.isFinite(cycleMs)
+        ? Math.max(MIN_WORK_SCHEDULER_CYCLE_MS, Math.floor(cycleMs))
+        : DEFAULT_WORK_SCHEDULER_CYCLE_MS);
+  const info: workScheduler.WorkInfo = {
     workId: WIDGET_REFRESH_WORK_ID,
     bundleName: resolveBundleName(context),
     abilityName: WORK_SCHEDULER_ABILITY_NAME,
@@ -75,6 +100,17 @@ export function buildWidgetRefreshWorkInfo(
     isPersisted: true,
     repeatCycleTime: safeCycle
   };
+  if (options?.batteryOkayOnly !== false) {
+    try {
+      info.batteryStatus = workScheduler.BatteryStatus.BATTERY_STATUS_OKAY;
+    } catch (_) {}
+  }
+  if (options?.storageOkayOnly !== false) {
+    try {
+      info.storageRequest = workScheduler.StorageRequest.STORAGE_LEVEL_OKAY;
+    } catch (_) {}
+  }
+  return info;
 }
 
 /**
@@ -91,10 +127,11 @@ export class NativeWorkSchedulerController {
 
   schedulePeriodicRefresh(
     context: common.Context,
-    cycleMs: number = DEFAULT_WORK_SCHEDULER_CYCLE_MS
+    cycleMs: number = DEFAULT_WORK_SCHEDULER_CYCLE_MS,
+    options?: ScheduleRefreshOptions
   ): boolean {
     if (!isWorkSchedulerSupported()) return false;
-    const workInfo = buildWidgetRefreshWorkInfo(context, cycleMs);
+    const workInfo = buildWidgetRefreshWorkInfo(context, cycleMs, options);
     try {
       workScheduler.startWork(workInfo);
       this.scheduled = true;
@@ -168,6 +205,23 @@ export class NativeWorkSchedulerController {
     return flag;
   }
 
+  async readBackgroundHealth(context: common.Context): Promise<WorkSchedulerHealthState> {
+    try {
+      const raw = await widgetSharedStore.get(context, WIDGET_STORE_BG_HEALTH_KEY, WIDGET_STORE_NAME);
+      return parseWorkSchedulerHealth(raw);
+    } catch (_) {
+      return defaultWorkSchedulerHealth();
+    }
+  }
+
+  async clearBackgroundHealth(context: common.Context): Promise<void> {
+    try {
+      const writes: Record<string, string> = {};
+      writes[WIDGET_STORE_BG_HEALTH_KEY] = '';
+      await widgetSharedStore.putMany(context, writes, WIDGET_STORE_NAME);
+    } catch (_) {}
+  }
+
   /**
    * Cancels WorkScheduler & clears reconcile flag ONLY when forgetting the active or last
    * remaining paired Hub (`shouldCancel === true`). Forgetting an inactive secondary Hub
@@ -181,6 +235,7 @@ export class NativeWorkSchedulerController {
     if (!shouldCancel) return;
     this.cancelPeriodicRefresh(context);
     await this.clearReconcileNeededOnResume(context);
+    await this.clearBackgroundHealth(context);
   }
 }
 

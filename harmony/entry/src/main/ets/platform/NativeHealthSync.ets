@@ -1,7 +1,18 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { healthStore } from '@kit.HealthServiceKit';
-import { buildHealthKitDailySummary } from '../core/HealthKitBridge';
+import {
+  MAX_DAILY_ACTIVE_MINUTES,
+  MAX_DAILY_CALORIES_KCAL,
+  MAX_DAILY_DISTANCE_METERS,
+  MAX_DAILY_STEPS,
+  buildHealthKitDailySummary,
+  dedupeAndSortWatchedSamples,
+  isDemoHealthScope,
+  isHealthSnapshotRefreshDue,
+  normalizeDailyActivitySample,
+  sanitizeHealthScopeKey
+} from '../core/HealthKitBridge';
 import type { HealthKitDailySummary, HealthKitSyncState } from '../core/HealthKitBridge';
 import type { HealthSummarySnapshot } from '../core/PhoneToolsCatalog';
 import { HEALTH_SNAPSHOT_REFRESH_MS, formatDayKey } from '../core/PhoneToolsCatalog';
@@ -38,8 +49,7 @@ export interface HealthSyncResult {
 }
 
 function normalizeScope(scope: string): string {
-  const clean = (scope || '').trim();
-  return clean || 'default';
+  return sanitizeHealthScopeKey(scope);
 }
 
 function summaryKeyFor(scope: string): string {
@@ -60,6 +70,13 @@ function mergeSummarySnapshots(
 ): HealthSummarySnapshot {
   const mergedRows: Record<string, Record<string, Object>> = {};
   const metricSet: Set<string> = new Set<string>();
+  const existingAsOf = existing && typeof existing.asOfMs === 'number' && Number.isFinite(existing.asOfMs)
+    ? existing.asOfMs
+    : 0;
+  const incomingAsOf = typeof incoming.asOfMs === 'number' && Number.isFinite(incoming.asOfMs)
+    ? incoming.asOfMs
+    : 0;
+  const incomingIsOlder = existing !== undefined && incomingAsOf > 0 && existingAsOf > 0 && incomingAsOf < existingAsOf;
   if (existing && existing.rows) {
     for (const m of existing.metrics || []) metricSet.add(m);
     for (const day of Object.keys(existing.rows)) {
@@ -79,7 +96,10 @@ function mergeSummarySnapshots(
       dst = {};
       mergedRows[day] = dst;
     }
-    for (const k of Object.keys(src)) dst[k] = src[k];
+    for (const k of Object.keys(src)) {
+      if (incomingIsOlder && dst[k] !== undefined) continue;
+      dst[k] = src[k];
+    }
   }
   // Enforce bounded RDB payload ceiling (<= 256 KiB) by pruning oldest days first.
   const days = Object.keys(mergedRows).sort();
@@ -90,7 +110,7 @@ function mergeSummarySnapshots(
       trimmedRows[days[i]] = mergedRows[days[i]];
     }
     return {
-      asOfMs: incoming.asOfMs,
+      asOfMs: Math.max(existingAsOf, incomingAsOf),
       windowDays: Math.max(existing?.windowDays || 0, incoming.windowDays),
       metrics: Array.from(metricSet),
       rows: trimmedRows
@@ -208,6 +228,7 @@ class NativeHealthSyncController {
     snapshot: HealthSummarySnapshot,
     scope: string = 'default'
   ): Promise<void> {
+    if (isDemoHealthScope(scope)) return;
     const existing = await this.loadSummarySnapshot(backing, scope);
     const merged = mergeSummarySnapshots(existing, snapshot);
     const key = summaryKeyFor(scope);
@@ -219,6 +240,7 @@ class NativeHealthSyncController {
     backing: HealthSnapshotBacking | undefined,
     scope: string = 'default'
   ): Promise<HealthSummarySnapshot | undefined> {
+    if (isDemoHealthScope(scope)) return undefined;
     const raw = await this.readBacking(backing, summaryKeyFor(scope));
     if (!raw) return undefined;
     try {
@@ -237,6 +259,7 @@ class NativeHealthSyncController {
     types: string[],
     scope: string = 'default'
   ): Promise<void> {
+    if (isDemoHealthScope(scope)) return;
     await this.writeBacking(backing, watchedTypesKeyFor(scope), JSON.stringify(types));
   }
 
@@ -244,6 +267,7 @@ class NativeHealthSyncController {
     backing: HealthSnapshotBacking | undefined,
     scope: string = 'default'
   ): Promise<string[]> {
+    if (isDemoHealthScope(scope)) return [];
     const raw = await this.readBacking(backing, watchedTypesKeyFor(scope));
     if (!raw) return [];
     try {
@@ -261,11 +285,16 @@ class NativeHealthSyncController {
     snapshot: HealthWatchedTypeSnapshot,
     scope: string = 'default'
   ): Promise<void> {
-    let samples = snapshot.samples.slice();
+    if (isDemoHealthScope(scope)) return;
+    let samples = dedupeAndSortWatchedSamples(snapshot.samples);
     let payload: HealthWatchedTypeSnapshot = { asOfMs: snapshot.asOfMs, type: snapshot.type, samples: samples };
     let encoded = JSON.stringify(payload);
-    while (encoded.length > HEALTH_SNAPSHOT_MAX_BYTES && samples.length > 1) {
-      samples = samples.slice(Math.ceil(samples.length / 4));
+    while (encoded.length > HEALTH_SNAPSHOT_MAX_BYTES && samples.length > 0) {
+      if (samples.length === 1) {
+        samples = [];
+      } else {
+        samples = samples.slice(Math.ceil(samples.length / 4));
+      }
       payload = { asOfMs: snapshot.asOfMs, type: snapshot.type, samples: samples };
       encoded = JSON.stringify(payload);
     }
@@ -277,6 +306,7 @@ class NativeHealthSyncController {
     typeName: string,
     scope: string = 'default'
   ): Promise<HealthWatchedTypeSnapshot | undefined> {
+    if (isDemoHealthScope(scope)) return undefined;
     const raw = await this.readBacking(backing, watchedSampleKeyFor(scope, typeName));
     if (!raw) return undefined;
     try {
@@ -296,16 +326,30 @@ class NativeHealthSyncController {
     await this.removeBacking(backing, watchedSampleKeyFor(scope, typeName));
   }
 
+  async clearScopeData(
+    backing: HealthSnapshotBacking | undefined,
+    scope: string
+  ): Promise<void> {
+    const normScope = normalizeScope(scope);
+    const watched = await this.loadWatchedTypes(backing, normScope);
+    for (let i = 0; i < watched.length; i++) {
+      await this.removeBacking(backing, watchedSampleKeyFor(normScope, watched[i]));
+    }
+    await this.removeBacking(backing, watchedTypesKeyFor(normScope));
+    await this.removeBacking(backing, summaryKeyFor(normScope));
+    this.lastSnapshotRefreshByScope.delete(normScope);
+  }
+
   async refreshLockedSnapshotIfStale(
     context: common.Context | undefined,
     backing: HealthSnapshotBacking | undefined,
     nowMs: number = Date.now(),
     scope: string = 'default'
   ): Promise<boolean> {
-    if (!context || !this.isCapable()) return false;
+    if (!context || !this.isCapable() || isDemoHealthScope(scope)) return false;
     const normScope = normalizeScope(scope);
     const lastMs = this.lastSnapshotRefreshByScope.get(normScope) || 0;
-    if (lastMs > 0 && nowMs - lastMs < HEALTH_SNAPSHOT_REFRESH_MS) {
+    if (!isHealthSnapshotRefreshDue(lastMs, nowMs, HEALTH_SNAPSHOT_REFRESH_MS)) {
       return false;
     }
     try {
@@ -327,26 +371,20 @@ class NativeHealthSyncController {
       }
       const rows: Record<string, Record<string, Object>> = {};
       for (const point of samples) {
+        const delta = normalizeDailyActivitySample(point.fields as Record<string, Object>);
+        if (!delta.hasValidMetric) continue;
         const day = formatDayKey(point.startTime || nowMs);
         let row = rows[day];
         if (!row) {
           row = {};
           rows[day] = row;
         }
-        const fields = point.fields as Record<string, Object>;
-        const stepVal = fields['step'];
-        const distVal = fields['distance'];
-        const calVal = fields['calorie'];
-        if (typeof stepVal === 'number' && Number.isFinite(stepVal)) {
-          row['steps'] = (typeof row['steps'] === 'number' ? (row['steps'] as number) : 0) + Math.round(stepVal);
-        }
-        if (typeof distVal === 'number' && Number.isFinite(distVal)) {
-          row['distance'] = Math.round(((typeof row['distance'] === 'number' ? (row['distance'] as number) : 0) + distVal) * 10) / 10;
-        }
-        // DailyActivities.calorie is reported in small calories (cal); convert to kcal (/ 1000).
-        if (typeof calVal === 'number' && Number.isFinite(calVal)) {
-          row['active_energy'] = Math.round(((typeof row['active_energy'] === 'number' ? (row['active_energy'] as number) : 0) + calVal / 1000) * 10) / 10;
-        }
+        const prevSteps = typeof row['steps'] === 'number' ? (row['steps'] as number) : 0;
+        const prevDist = typeof row['distance'] === 'number' ? (row['distance'] as number) : 0;
+        const prevEnergy = typeof row['active_energy'] === 'number' ? (row['active_energy'] as number) : 0;
+        row['steps'] = Math.min(MAX_DAILY_STEPS, prevSteps + delta.steps);
+        row['distance'] = Math.round(Math.min(MAX_DAILY_DISTANCE_METERS, prevDist + delta.distanceMeters) * 10) / 10;
+        row['active_energy'] = Math.round(Math.min(MAX_DAILY_CALORIES_KCAL, prevEnergy + delta.caloriesKcal) * 10) / 10;
       }
       await this.saveSummarySnapshot(backing, {
         asOfMs: nowMs,
@@ -419,8 +457,13 @@ class NativeHealthSyncController {
     }
   }
 
-  async syncDailySummary(context: common.UIAbilityContext | undefined, waterMl: number = 0, proteinGrams: number = 0): Promise<HealthSyncResult> {
-    if (!context || !this.isCapable()) {
+  async syncDailySummary(
+    context: common.UIAbilityContext | undefined,
+    waterMl: number = 0,
+    proteinGrams: number = 0,
+    isDemo: boolean = false
+  ): Promise<HealthSyncResult> {
+    if (!context || !this.isCapable() || isDemo) {
       return { state: 'unavailable', summary: undefined };
     }
     try {
@@ -451,12 +494,10 @@ class NativeHealthSyncController {
       };
       const samples = await healthStore.readData(sampleReq);
       for (const point of samples) {
-        const fields = point.fields as Record<string, Object>;
-        const stepVal = fields['step'];
-        const calVal = fields['calorie'];
-        if (typeof stepVal === 'number' && Number.isFinite(stepVal)) steps += stepVal;
-        // DailyActivities.calorie is in small calories (cal); convert to kcal.
-        if (typeof calVal === 'number' && Number.isFinite(calVal)) caloriesKcal += calVal / 1000;
+        const delta = normalizeDailyActivitySample(point.fields as Record<string, Object>);
+        if (!delta.hasValidMetric) continue;
+        steps = Math.min(MAX_DAILY_STEPS, steps + delta.steps);
+        caloriesKcal = Math.min(MAX_DAILY_CALORIES_KCAL, caloriesKcal + delta.caloriesKcal);
       }
 
       try {
@@ -468,10 +509,10 @@ class NativeHealthSyncController {
         const workouts = await healthStore.readData(workoutReq);
         workoutCount = workouts.length;
         for (const item of workouts) {
-          const dur = typeof item.duration === 'number' && item.duration > 0
+          const dur = typeof item.duration === 'number' && Number.isFinite(item.duration) && item.duration > 0
             ? item.duration
             : Math.max(0, item.endTime - item.startTime);
-          activeMinutes += Math.round(dur / 60000);
+          activeMinutes = Math.min(MAX_DAILY_ACTIVE_MINUTES, activeMinutes + Math.round(dur / 60000));
         }
       } catch (_) {}
 

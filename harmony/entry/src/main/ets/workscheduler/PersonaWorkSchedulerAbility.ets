@@ -14,12 +14,22 @@ import {
   normalizeWidgetFormName,
   parsePendingTodoToggles,
   parseWidgetCardsSnapshot,
+  reconcileWidgetMeetingAtTime,
   serializeWidgetCardsSnapshot,
   toCardFormBindingObject,
   toOverviewWidgetBindingObject,
   updateWidgetCardsBackgroundMeta
 } from '../core/WidgetCards';
 import type { WidgetCardsSnapshot, WidgetFormName } from '../core/WidgetCards';
+import {
+  WIDGET_STORE_BG_HEALTH_KEY,
+  WORK_SCHEDULER_MAX_MUTATION_SCAN,
+  parseWorkSchedulerHealth,
+  recordWorkSchedulerOutcome,
+  serializeWorkSchedulerHealth,
+  shouldSkipBackgroundRefresh
+} from '../core/WorkSchedulerPolicy';
+import type { WorkSchedulerHealthState } from '../core/WorkSchedulerPolicy';
 import { parseWidgetSnapshot } from '../core/WidgetSnapshot';
 import { LocalStore } from '../platform/LocalStore';
 import { widgetSharedStore } from '../platform/WidgetSharedStore';
@@ -64,6 +74,8 @@ function parseStringRecord(raw: string): Record<string, string> {
 }
 
 interface BackgroundMaintenanceSnapshot {
+  skipped: boolean;
+  health: WorkSchedulerHealthState;
   legacyRaw: string;
   updatedCards: WidgetCardsSnapshot;
   formIds: string[];
@@ -98,11 +110,13 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
       if (this.stopped) return 0;
       const pendingKeys = await local.keys('mutations:', '"state":"pending"');
       const unsettled = new Set<string>();
-      for (let i = 0; i < unknownKeys.length; i++) {
+      for (let i = 0; i < unknownKeys.length && i < WORK_SCHEDULER_MAX_MUTATION_SCAN; i++) {
+        if (this.stopped) return unsettled.size;
         unsettled.add(unknownKeys[i]);
       }
       // Crashed in-flight pending writes (`confirmedPending: false`) transition to 'unknown' on restore.
-      for (let i = 0; i < pendingKeys.length; i++) {
+      for (let i = 0; i < pendingKeys.length && i < WORK_SCHEDULER_MAX_MUTATION_SCAN; i++) {
+        if (this.stopped) return unsettled.size;
         const key = pendingKeys[i];
         if (unsettled.has(key)) continue;
         try {
@@ -136,7 +150,8 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
         WIDGET_STORE_PENDING_TOGGLES_KEY,
         WIDGET_STORE_FORM_IDS_KEY,
         WIDGET_STORE_FORM_DIMS_KEY,
-        WIDGET_STORE_FORM_NAMES_KEY
+        WIDGET_STORE_FORM_NAMES_KEY,
+        WIDGET_STORE_BG_HEALTH_KEY
       ];
 
       const prepared = await widgetSharedStore.update<BackgroundMaintenanceSnapshot>(
@@ -145,9 +160,46 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
         (current: Record<string, string>): WidgetStoreMutation<BackgroundMaintenanceSnapshot> => {
           const cardsSnapshot = parseWidgetCardsSnapshot(current[WIDGET_STORE_CARDS_KEY] || '');
           const pendingToggles = parsePendingTodoToggles(current[WIDGET_STORE_PENDING_TOGGLES_KEY] || '');
+          const prevHealth = parseWorkSchedulerHealth(current[WIDGET_STORE_BG_HEALTH_KEY] || '');
+          const rolledCards = reconcileWidgetMeetingAtTime(cardsSnapshot, nowMs);
+          const meetingNeedsRollover = rolledCards !== cardsSnapshot && (
+            rolledCards.nextMeetingPhase !== cardsSnapshot.nextMeetingPhase ||
+            rolledCards.nextMeetingId !== cardsSnapshot.nextMeetingId
+          );
           const reconcileTotal = unknownMutationsCount + pendingToggles.length;
+          const skip = shouldSkipBackgroundRefresh({
+            lastSuccessAt: prevHealth.lastSuccessAt,
+            nowMs: nowMs,
+            hasPendingToggles: pendingToggles.length > 0,
+            hasPendingReconcile: reconcileTotal > 0,
+            meetingNeedsRollover: meetingNeedsRollover
+          });
+
+          if (skip) {
+            const skippedHealth = recordWorkSchedulerOutcome(prevHealth, {
+              nowMs: nowMs,
+              ok: true,
+              skipped: true,
+              reason: 'cooldown_skip'
+            });
+            const skipWrites: Record<string, string> = {};
+            skipWrites[WIDGET_STORE_BG_HEALTH_KEY] = serializeWorkSchedulerHealth(skippedHealth);
+            return {
+              writes: skipWrites,
+              result: {
+                skipped: true,
+                health: skippedHealth,
+                legacyRaw: '',
+                updatedCards: rolledCards,
+                formIds: [],
+                dims: {},
+                names: {}
+              }
+            };
+          }
+
           const updatedCards: WidgetCardsSnapshot = updateWidgetCardsBackgroundMeta(
-            cardsSnapshot,
+            rolledCards,
             pendingToggles.length,
             reconcileTotal,
             nowMs
@@ -167,6 +219,8 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
           return {
             writes: writes,
             result: {
+              skipped: false,
+              health: prevHealth,
               legacyRaw: current[WIDGET_STORE_SNAPSHOT_KEY] || '',
               updatedCards: updatedCards,
               formIds: parseStringArray(current[WIDGET_STORE_FORM_IDS_KEY] || ''),
@@ -178,7 +232,7 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
         WIDGET_STORE_NAME
       );
 
-      if (this.stopped) return 0;
+      if (this.stopped || prepared.skipped) return 0;
 
       const legacySnapshot = parseWidgetSnapshot(prepared.legacyRaw);
       const staleIds: string[] = [];
@@ -203,31 +257,44 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
         }
       }
 
-      if (staleIds.length > 0 && !this.stopped) {
+      if (!this.stopped) {
+        const allTransientFailed = prepared.formIds.length > 0 && refreshedForms === 0 && staleIds.length === 0;
+        const nextHealth = recordWorkSchedulerOutcome(prepared.health, {
+          nowMs: nowMs,
+          ok: !allTransientFailed,
+          refreshedForms: refreshedForms,
+          reason: allTransientFailed ? 'forms_update_failed' : 'ok'
+        });
+        const finalReadKeys: string[] = staleIds.length > 0
+          ? [WIDGET_STORE_FORM_IDS_KEY, WIDGET_STORE_FORM_DIMS_KEY, WIDGET_STORE_FORM_NAMES_KEY]
+          : [];
         await widgetSharedStore.update<void>(
           this.context,
-          [WIDGET_STORE_FORM_IDS_KEY, WIDGET_STORE_FORM_DIMS_KEY, WIDGET_STORE_FORM_NAMES_KEY],
+          finalReadKeys,
           (current: Record<string, string>): WidgetStoreMutation<void> => {
-            const curIds = parseStringArray(current[WIDGET_STORE_FORM_IDS_KEY] || '');
-            const curDims = parseStringRecord(current[WIDGET_STORE_FORM_DIMS_KEY] || '');
-            const curNames = parseStringRecord(current[WIDGET_STORE_FORM_NAMES_KEY] || '');
-            const remaining = curIds.filter((id: string) => !staleIds.includes(id));
-            const nextDims: Record<string, string> = {};
-            const nextNames: Record<string, string> = {};
-            const dimKeys = Object.keys(curDims);
-            for (let i = 0; i < dimKeys.length; i++) {
-              const key = dimKeys[i];
-              if (!staleIds.includes(key)) nextDims[key] = curDims[key];
-            }
-            const nameKeys = Object.keys(curNames);
-            for (let i = 0; i < nameKeys.length; i++) {
-              const key = nameKeys[i];
-              if (!staleIds.includes(key)) nextNames[key] = curNames[key];
-            }
             const writes: Record<string, string> = {};
-            writes[WIDGET_STORE_FORM_IDS_KEY] = JSON.stringify(remaining);
-            writes[WIDGET_STORE_FORM_DIMS_KEY] = JSON.stringify(nextDims);
-            writes[WIDGET_STORE_FORM_NAMES_KEY] = JSON.stringify(nextNames);
+            writes[WIDGET_STORE_BG_HEALTH_KEY] = serializeWorkSchedulerHealth(nextHealth);
+            if (staleIds.length > 0) {
+              const curIds = parseStringArray(current[WIDGET_STORE_FORM_IDS_KEY] || '');
+              const curDims = parseStringRecord(current[WIDGET_STORE_FORM_DIMS_KEY] || '');
+              const curNames = parseStringRecord(current[WIDGET_STORE_FORM_NAMES_KEY] || '');
+              const remaining = curIds.filter((id: string) => !staleIds.includes(id));
+              const nextDims: Record<string, string> = {};
+              const nextNames: Record<string, string> = {};
+              const dimKeys = Object.keys(curDims);
+              for (let i = 0; i < dimKeys.length; i++) {
+                const key = dimKeys[i];
+                if (!staleIds.includes(key)) nextDims[key] = curDims[key];
+              }
+              const nameKeys = Object.keys(curNames);
+              for (let i = 0; i < nameKeys.length; i++) {
+                const key = nameKeys[i];
+                if (!staleIds.includes(key)) nextNames[key] = curNames[key];
+              }
+              writes[WIDGET_STORE_FORM_IDS_KEY] = JSON.stringify(remaining);
+              writes[WIDGET_STORE_FORM_DIMS_KEY] = JSON.stringify(nextDims);
+              writes[WIDGET_STORE_FORM_NAMES_KEY] = JSON.stringify(nextNames);
+            }
             return { writes: writes, result: undefined };
           },
           WIDGET_STORE_NAME

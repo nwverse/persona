@@ -114,6 +114,7 @@ export default class EntryAbility extends UIAbility {
   private pendingShareHandoffRecheck: boolean = false;
   private drainingWidgetToggles: boolean = false;
   private reconcilingBackgroundFlag: boolean = false;
+  private lastSilentPushRefreshMs: number = 0;
   private lastColdStartMs: number = 0;
   private unsubscribeNet: (() => void) | undefined;
   private unsubscribeTaskCancel: (() => void) | undefined;
@@ -662,9 +663,30 @@ export default class EntryAbility extends UIAbility {
     };
   }
   private handlePushMessage(message: ParsedPushMessage): void {
-    if (this.destroyed) return;
+    if (this.destroyed || client.demo) return;
+    if (message.profile && client.profile?.id && message.profile !== client.profile.id) {
+      return;
+    }
     if (message.fleet) {
       nativeLiveView.receiveFleetEvent(client, message.fleet).catch(() => {});
+      return;
+    }
+    if (message.actionKind === 'silent_invalidate') {
+      const scope = message.invalidationScope || 'all';
+      if (!this.visible) {
+        if (typeof nativeWorkScheduler.flagReconcileNeededOnResume === 'function') {
+          nativeWorkScheduler.flagReconcileNeededOnResume(this.context, 1, `push_invalidate:${scope}`).catch(() => {});
+        }
+        return;
+      }
+      if (client.ready && client.connected && typeof client.refresh === 'function') {
+        const nowMs = Date.now();
+        if (this.lastSilentPushRefreshMs > 0 && nowMs >= this.lastSilentPushRefreshMs && (nowMs - this.lastSilentPushRefreshMs) < 3000) {
+          return;
+        }
+        this.lastSilentPushRefreshMs = nowMs;
+        client.refresh(true).catch(() => {});
+      }
       return;
     }
     if (message.machine && message.session && this.visible && client.ready) {

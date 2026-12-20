@@ -25,7 +25,9 @@ import {
   emptyRecordingLiveState,
   emptySwarmLiveState,
   isFleetWorthUpdating,
+  nextMeetingScheduleTransitionDelayMs,
   nextMeetingTransitionDelayMs,
+  normalizeMeetingRolloverSchedule,
   reconcileMeetingStateAtTime,
   sampleFleetState,
   shouldClearFleetNow
@@ -269,6 +271,14 @@ export class NativeLiveView {
   private publishedMeetingWallMs: number = 0;
   private meetingBoundaryTimer: number = -1;
   private meetingBoundaryEpoch: number = 0;
+  private meetingRolloverOwner: string = '';
+  private meetingRolloverManager: string = '';
+  private meetingRolloverSchedule: MeetingLiveScheduleEntry[] = [];
+  private meetingRolloverPrivacySeq: number = 0;
+  private meetingRolloverAtMs: number = 0;
+  private meetingRolloverWallMs: number = 0;
+  private meetingRolloverWakeTimer: number = -1;
+  private meetingRolloverWakeEpoch: number = 0;
   private meetingCleanupRetryTimer: number = -1;
   private meetingCleanupRetryEpoch: number = 0;
   private meetingCleanupRetryAttempt: number = 0;
@@ -523,6 +533,118 @@ export class NativeLiveView {
     }
   }
 
+  private cancelMeetingRolloverWakeTimer(): void {
+    this.meetingRolloverWakeEpoch++;
+    if (this.meetingRolloverWakeTimer !== -1) {
+      clearTimeout(this.meetingRolloverWakeTimer);
+      this.meetingRolloverWakeTimer = -1;
+    }
+  }
+
+  private clearMeetingRollover(hubId: string = ''): void {
+    if (hubId && this.meetingRolloverOwner && this.meetingRolloverOwner !== hubId) {
+      return;
+    }
+    this.cancelMeetingRolloverWakeTimer();
+    this.meetingRolloverOwner = '';
+    this.meetingRolloverManager = '';
+    this.meetingRolloverSchedule = [];
+    this.meetingRolloverPrivacySeq = 0;
+    this.meetingRolloverAtMs = 0;
+    this.meetingRolloverWallMs = 0;
+  }
+
+  private currentRolloverNowMs(): number {
+    const wallMs = Date.now();
+    const delta = this.meetingRolloverWallMs > 0 ? Math.max(0, wallMs - this.meetingRolloverWallMs) : 0;
+    return this.meetingRolloverAtMs > 0 ? this.meetingRolloverAtMs + delta : wallMs;
+  }
+
+  private scheduleMeetingRolloverWakeTimer(referenceNowMs: number = this.currentRolloverNowMs()): void {
+    this.cancelMeetingRolloverWakeTimer();
+    if (!this.enabled || this.meetingCleanupPending || this.discoveredMeetingView ||
+      this.meetingActive || this.meetingRolloverSchedule.length === 0) {
+      return;
+    }
+    const delayMs = nextMeetingScheduleTransitionDelayMs(
+      emptyMeetingLiveState(false),
+      this.meetingRolloverSchedule,
+      referenceNowMs
+    );
+    if (delayMs < 0) return;
+    const capturedEpoch = this.meetingRolloverWakeEpoch;
+    const capturedOwner = this.meetingRolloverOwner;
+    const capturedManager = this.meetingRolloverManager;
+    const capturedPrivacySeq = this.meetingRolloverPrivacySeq;
+    this.meetingRolloverWakeTimer = setTimeout((): void => {
+      this.meetingRolloverWakeTimer = -1;
+      if (capturedEpoch !== this.meetingRolloverWakeEpoch) return;
+      this.enqueueMeetingVoid((): Promise<void> =>
+        this.runMeetingRolloverWake(capturedEpoch, capturedOwner, capturedManager, capturedPrivacySeq)
+      ).catch(() => {});
+    }, delayMs);
+  }
+
+  private async runMeetingRolloverWake(
+    expectedEpoch: number,
+    expectedOwner: string,
+    expectedManager: string,
+    expectedPrivacySeq: number
+  ): Promise<void> {
+    if (expectedEpoch !== this.meetingRolloverWakeEpoch ||
+      !this.enabled ||
+      this.meetingCleanupPending ||
+      this.discoveredMeetingView ||
+      this.meetingActive ||
+      this.meetingIntentKind !== 'none' ||
+      this.meetingRolloverOwner !== expectedOwner ||
+      this.meetingRolloverPrivacySeq !== expectedPrivacySeq ||
+      this.meetingRolloverSchedule.length === 0) {
+      return;
+    }
+    const evalWallMs = Date.now();
+    const wallDelta = this.meetingRolloverWallMs > 0 ? Math.max(0, evalWallMs - this.meetingRolloverWallMs) : 0;
+    const effectiveNow = this.meetingRolloverAtMs > 0 ? this.meetingRolloverAtMs + wallDelta : evalWallMs;
+    const reconciledSchedule = normalizeMeetingRolloverSchedule(this.meetingRolloverSchedule, effectiveNow);
+    this.meetingRolloverSchedule = reconciledSchedule;
+    this.meetingRolloverAtMs = effectiveNow;
+    this.meetingRolloverWallMs = evalWallMs;
+    const derived = deriveMeetingLiveStateFromSchedule(reconciledSchedule, true, effectiveNow);
+    if (derived.phase === 'none' || derived.phase === 'ended') {
+      if (reconciledSchedule.length > 0) {
+        this.scheduleMeetingRolloverWakeTimer(effectiveNow);
+      }
+      return;
+    }
+    const allowRaw = this.isMeetingRawDisclosureAllowed(
+      expectedOwner,
+      derived.meetingId,
+      derived.lockDetails,
+      expectedPrivacySeq
+    );
+    const effectiveDerived: MeetingLiveState = {
+      phase: derived.phase,
+      meetingId: derived.meetingId,
+      title: derived.title,
+      provider: derived.provider,
+      startsAtMs: derived.startsAtMs,
+      endsAtMs: derived.endsAtMs,
+      elapsedMs: derived.elapsedMs,
+      autoJoinEnabled: derived.autoJoinEnabled,
+      participantCount: derived.participantCount,
+      lockDetails: allowRaw
+    };
+    await this.startOrUpdateMeetingInternal(
+      effectiveDerived,
+      effectiveNow,
+      expectedOwner,
+      expectedManager,
+      true,
+      expectedPrivacySeq,
+      true
+    );
+  }
+
   private currentPublishedMeetingNowMs(): number {
     const wallMs = Date.now();
     const delta = this.publishedMeetingWallMs > 0 ? Math.max(0, wallMs - this.publishedMeetingWallMs) : 0;
@@ -537,7 +659,12 @@ export class NativeLiveView {
     if (!this.enabled || !this.meetingActive || this.meetingCleanupPending || this.discoveredMeetingView) {
       return;
     }
-    const delayMs = nextMeetingTransitionDelayMs(this.meetingState, referenceNowMs, skipReachedStartBoundaries);
+    const rolloverForOwner = this.meetingRolloverOwner === this.publishedMeetingOwner
+      ? this.meetingRolloverSchedule
+      : [];
+    const delayMs = rolloverForOwner.length > 0
+      ? nextMeetingScheduleTransitionDelayMs(this.meetingState, rolloverForOwner, referenceNowMs, skipReachedStartBoundaries)
+      : nextMeetingTransitionDelayMs(this.meetingState, referenceNowMs, skipReachedStartBoundaries);
     if (delayMs < 0) return;
     const capturedEpoch = this.meetingBoundaryEpoch;
     const capturedOwner = this.publishedMeetingOwner;
@@ -570,30 +697,64 @@ export class NativeLiveView {
     const wallDelta = this.publishedMeetingWallMs > 0 ? Math.max(0, evalWallMs - this.publishedMeetingWallMs) : 0;
     const effectiveNow = this.publishedMeetingAtMs > 0 ? this.publishedMeetingAtMs + wallDelta : evalWallMs;
     const timedState = reconcileMeetingStateAtTime(this.meetingState, effectiveNow, wallDelta);
+    const hasRolloverForOwner = this.meetingRolloverOwner === expectedOwner && this.meetingRolloverSchedule.length > 0;
+    const reconciledSchedule = hasRolloverForOwner
+      ? normalizeMeetingRolloverSchedule(this.meetingRolloverSchedule, effectiveNow)
+      : [];
+    const scheduleDerived = hasRolloverForOwner
+      ? deriveMeetingLiveStateFromSchedule(reconciledSchedule, true, effectiveNow)
+      : emptyMeetingLiveState(false);
+    const rollingToOtherMeeting = hasRolloverForOwner &&
+      scheduleDerived.phase !== 'none' &&
+      scheduleDerived.phase !== 'ended' &&
+      scheduleDerived.meetingId !== this.meetingState.meetingId;
+
     if (timedState.phase === 'ended' || timedState.phase === 'none') {
-      await this.stopPublishedMeetingFailClosed();
-      return;
+      if (hasRolloverForOwner) {
+        this.meetingRolloverSchedule = reconciledSchedule;
+        this.meetingRolloverAtMs = effectiveNow;
+        this.meetingRolloverWallMs = evalWallMs;
+      }
+      if (!rollingToOtherMeeting) {
+        await this.stopPublishedMeetingFailClosed();
+        if (hasRolloverForOwner &&
+          reconciledSchedule.length > 0 &&
+          this.enabled &&
+          !this.meetingActive &&
+          !this.meetingCleanupPending &&
+          !this.discoveredMeetingView &&
+          this.meetingIntentKind === 'none' &&
+          this.meetingRolloverOwner === expectedOwner) {
+          this.scheduleMeetingRolloverWakeTimer(effectiveNow);
+        }
+        return;
+      }
     }
-    if (timedState.phase === this.meetingState.phase) {
+
+    if (!rollingToOtherMeeting && timedState.phase === this.meetingState.phase) {
       this.scheduleMeetingBoundaryTimer(effectiveNow);
       return;
     }
+
     const capturedManager = this.publishedMeetingManager;
     const capturedIntentSeq = this.meetingIntentSeq;
-    const capturedPrivacySeq = this.meetingPrivacySeq;
+    const targetCandidate = rollingToOtherMeeting ? scheduleDerived : timedState;
+    const targetId = targetCandidate.meetingId;
+    const targetRawAllowed = rollingToOtherMeeting ? scheduleDerived.lockDetails : this.publishedMeetingRawLockDetails;
+    const capturedPrivacySeq = rollingToOtherMeeting ? this.meetingRolloverPrivacySeq : this.meetingPrivacySeq;
     const preAllowDisclosure = this.lockDetails &&
-      this.publishedMeetingRawLockDetails &&
-      this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, capturedPrivacySeq);
+      targetRawAllowed &&
+      this.isMeetingRawDisclosureAllowed(expectedOwner, targetId, true, capturedPrivacySeq);
     const preEffectiveState: MeetingLiveState = {
-      phase: timedState.phase,
-      meetingId: timedState.meetingId,
-      title: timedState.title,
-      provider: timedState.provider,
-      startsAtMs: timedState.startsAtMs,
-      endsAtMs: timedState.endsAtMs,
-      elapsedMs: timedState.elapsedMs,
-      autoJoinEnabled: timedState.autoJoinEnabled,
-      participantCount: timedState.participantCount,
+      phase: targetCandidate.phase,
+      meetingId: targetCandidate.meetingId,
+      title: targetCandidate.title,
+      provider: targetCandidate.provider,
+      startsAtMs: targetCandidate.startsAtMs,
+      endsAtMs: targetCandidate.endsAtMs,
+      elapsedMs: targetCandidate.elapsedMs,
+      autoJoinEnabled: targetCandidate.autoJoinEnabled,
+      participantCount: targetCandidate.participantCount,
       lockDetails: preAllowDisclosure
     };
     try {
@@ -611,14 +772,14 @@ export class NativeLiveView {
         if (this.isMeetingSurfaceExposed() && this.publishedMeetingOwner === expectedOwner &&
           this.meetingState.meetingId === expectedId &&
           (!this.lockDetails || !this.publishedMeetingRawLockDetails ||
-            !this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, capturedPrivacySeq))) {
+            !this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, this.meetingPrivacySeq))) {
           await this.stopPublishedMeetingFailClosed();
         }
         return;
       }
       if (preAllowDisclosure &&
-        (!this.lockDetails || !this.publishedMeetingRawLockDetails ||
-          !this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, capturedPrivacySeq))) {
+        (!this.lockDetails || !targetRawAllowed ||
+          !this.isMeetingRawDisclosureAllowed(expectedOwner, targetId, true, capturedPrivacySeq))) {
         if (this.isMeetingSurfaceExposed()) {
           await this.stopPublishedMeetingFailClosed();
         }
@@ -627,15 +788,28 @@ export class NativeLiveView {
       const finalWallMs = Date.now();
       const finalWallDelta = this.publishedMeetingWallMs > 0 ? Math.max(0, finalWallMs - this.publishedMeetingWallMs) : 0;
       const finalNow = this.publishedMeetingAtMs > 0 ? this.publishedMeetingAtMs + finalWallDelta : finalWallMs;
-      const finalTimed = reconcileMeetingStateAtTime(this.meetingState, finalNow, finalWallDelta);
+      const finalTimed = rollingToOtherMeeting
+        ? reconcileMeetingStateAtTime(scheduleDerived, finalNow, Math.max(0, finalNow - effectiveNow))
+        : reconcileMeetingStateAtTime(this.meetingState, finalNow, finalWallDelta);
       if (finalTimed.phase === 'ended' || finalTimed.phase === 'none') {
         await this.stopPublishedMeetingFailClosed();
+        if (hasRolloverForOwner &&
+          this.meetingRolloverOwner === expectedOwner &&
+          this.enabled &&
+          !this.meetingActive &&
+          !this.meetingCleanupPending &&
+          !this.discoveredMeetingView &&
+          this.meetingIntentKind === 'none') {
+          const remaining = normalizeMeetingRolloverSchedule(this.meetingRolloverSchedule, finalNow);
+          this.meetingRolloverSchedule = remaining;
+          if (remaining.length > 0) this.scheduleMeetingRolloverWakeTimer(finalNow);
+        }
         return;
       }
       const finalAllowDisclosure = preAllowDisclosure &&
         this.lockDetails &&
-        this.publishedMeetingRawLockDetails &&
-        this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, capturedPrivacySeq);
+        targetRawAllowed &&
+        this.isMeetingRawDisclosureAllowed(expectedOwner, targetId, true, capturedPrivacySeq);
       const finalEffectiveState: MeetingLiveState = {
         phase: finalTimed.phase,
         meetingId: finalTimed.meetingId,
@@ -674,22 +848,33 @@ export class NativeLiveView {
         if (finalEffectiveState.lockDetails && this.meetingActive &&
           this.publishedMeetingOwner === expectedOwner && this.meetingState.meetingId === expectedId &&
           (!this.lockDetails || !this.publishedMeetingRawLockDetails ||
-            !this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, capturedPrivacySeq))) {
+            !this.isMeetingRawDisclosureAllowed(expectedOwner, targetId, true, capturedPrivacySeq))) {
           await this.stopPublishedMeetingFailClosed();
         }
         return;
       }
       if (finalEffectiveState.lockDetails &&
-        (!this.lockDetails || !this.publishedMeetingRawLockDetails ||
-          !this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, capturedPrivacySeq))) {
+        (!this.lockDetails || !targetRawAllowed ||
+          !this.isMeetingRawDisclosureAllowed(expectedOwner, targetId, true, capturedPrivacySeq))) {
         this.publishedMeetingRawLockDetails = false;
         await this.stopPublishedMeetingFailClosed();
         return;
       }
       this.meetingState = finalEffectiveState;
+      this.publishedMeetingRawLockDetails = this.isMeetingRawDisclosureAllowed(
+        expectedOwner,
+        targetId,
+        targetRawAllowed,
+        capturedPrivacySeq
+      );
       this.nativeMeetingMayDisclose = finalEffectiveState.lockDetails;
       this.publishedMeetingAtMs = finalNow;
       this.publishedMeetingWallMs = finalWallMs;
+      if (hasRolloverForOwner && this.meetingRolloverOwner === expectedOwner) {
+        this.meetingRolloverSchedule = normalizeMeetingRolloverSchedule(this.meetingRolloverSchedule, finalNow);
+        this.meetingRolloverAtMs = finalNow;
+        this.meetingRolloverWallMs = finalWallMs;
+      }
       this.meetingStatusCode = '';
       this.scheduleMeetingBoundaryTimer();
     } catch (err) {
@@ -1493,7 +1678,8 @@ export class NativeLiveView {
     ownerManager: string = ''
   ): Promise<boolean> {
     const resolvedOwner = ownerProfile || this.ownerProfile;
-    // Reconcile source-level revocations for published/in-flight meetings of this owner before winner selection.
+    const resolvedManager = ownerManager || (resolvedOwner === this.ownerProfile ? this.ownerManager : '');
+    // Reconcile source-level revocations for published/in-flight/queued meetings of this owner before winner selection.
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
       if (entry.isPrivate !== false) {
@@ -1505,14 +1691,43 @@ export class NativeLiveView {
           this.meetingIntentState.meetingId === entry.id;
         const matchesInFlight = this.inFlightMeetingOwner === resolvedOwner &&
           this.inFlightMeetingId === entry.id;
-        if (matchesPublished || matchesPending || matchesInFlight) {
+        const matchesRollover = this.meetingRolloverOwner === resolvedOwner &&
+          this.meetingRolloverSchedule.some((item: MeetingLiveScheduleEntry): boolean => item.id === entry.id);
+        if (matchesPublished || matchesPending || matchesInFlight || matchesRollover) {
           this.recordMeetingRevocation(resolvedOwner, entry.id);
         }
       }
     }
     // Derive source-level disclosure eligibility independently of global lockDetails so false->true restores public views.
     const derived = deriveMeetingLiveStateFromSchedule(entries, true, nowMs);
-    return this.startOrUpdateMeeting(derived, nowMs, ownerProfile, ownerManager);
+    if (!this.enabled) {
+      this.clearMeetingRollover('');
+      await this.stopMeeting('');
+      return derived.phase === 'none' || derived.phase === 'ended';
+    }
+    const normalizedRollover = normalizeMeetingRolloverSchedule(entries, nowMs);
+    const rolloverPrivacySeq = ++this.meetingPrivacySeq;
+    this.cancelMeetingRolloverWakeTimer();
+    this.meetingRolloverOwner = resolvedOwner;
+    this.meetingRolloverManager = resolvedManager;
+    this.meetingRolloverSchedule = normalizedRollover;
+    this.meetingRolloverPrivacySeq = rolloverPrivacySeq;
+    this.meetingRolloverAtMs = nowMs;
+    this.meetingRolloverWallMs = Date.now();
+    if (derived.phase === 'none' || derived.phase === 'ended') {
+      await this.stopMeetingKeepingRollover(resolvedOwner);
+      if (normalizedRollover.length > 0 &&
+        this.enabled &&
+        !this.meetingActive &&
+        !this.meetingCleanupPending &&
+        !this.discoveredMeetingView &&
+        this.meetingRolloverOwner === resolvedOwner &&
+        this.meetingRolloverPrivacySeq === rolloverPrivacySeq) {
+        this.scheduleMeetingRolloverWakeTimer(nowMs);
+      }
+      return true;
+    }
+    return this.startOrUpdateMeetingInternal(derived, nowMs, ownerProfile, ownerManager, true, rolloverPrivacySeq);
   }
 
   /** Starts or updates the independent Meeting LiveView (`id = 7003`) with explicit 4-kind intent reconciliation. */
@@ -1522,18 +1737,47 @@ export class NativeLiveView {
     ownerProfile: string = '',
     ownerManager: string = ''
   ): Promise<boolean> {
+    this.clearMeetingRollover('');
+    return this.startOrUpdateMeetingInternal(state, nowMs, ownerProfile, ownerManager, false);
+  }
+
+  private async startOrUpdateMeetingInternal(
+    state: MeetingLiveState,
+    nowMs: number,
+    ownerProfile: string,
+    ownerManager: string,
+    preserveRollover: boolean,
+    explicitPrivacySeq?: number,
+    alreadyOnMeetingChain: boolean = false
+  ): Promise<boolean> {
     const resolvedOwner = ownerProfile || this.ownerProfile;
     const resolvedManager = ownerManager || (resolvedOwner === this.ownerProfile ? this.ownerManager : '');
     if (!this.enabled) {
-      await this.stopMeeting('');
+      if (alreadyOnMeetingChain) {
+        this.clearMeetingRollover('');
+        this.cancelMeetingBoundaryTimer();
+        this.meetingIntentKind = 'stop_all';
+        this.meetingIntentHub = '';
+        const stopSeq = ++this.meetingIntentSeq;
+        await this.runMeetingStop(stopSeq, '');
+      } else {
+        await this.stopMeeting('');
+      }
       return state.phase === 'none' || state.phase === 'ended';
     }
     if (state.phase === 'none' || state.phase === 'ended') {
-      await this.stopMeeting(resolvedOwner);
+      if (alreadyOnMeetingChain) {
+        if (!preserveRollover) this.clearMeetingRollover(resolvedOwner);
+        await this.stopPublishedMeetingFailClosed();
+      } else if (preserveRollover) {
+        await this.stopMeetingKeepingRollover(resolvedOwner);
+      } else {
+        await this.stopMeeting(resolvedOwner);
+      }
       return true;
     }
     // Synchronously record a monotonic identity-scoped revocation on a source-level downgrade.
-    const privacySeq = ++this.meetingPrivacySeq;
+    const privacySeq = explicitPrivacySeq !== undefined ? explicitPrivacySeq : ++this.meetingPrivacySeq;
     if (!state.lockDetails) {
       this.recordMeetingRevocation(resolvedOwner, state.meetingId);
     }
@@ -1558,6 +1802,9 @@ export class NativeLiveView {
     this.meetingIntentAtMs = nowMs;
     this.meetingIntentWallMs = Date.now();
     const seq = ++this.meetingIntentSeq;
+    if (alreadyOnMeetingChain) {
+      return this.runMeetingPublish(seq);
+    }
     return this.enqueueMeetingBool((): Promise<boolean> => this.runMeetingPublish(seq));
   }
 
@@ -1764,7 +2011,7 @@ export class NativeLiveView {
     }
   }
 
-  async stopMeeting(hubId: string = ''): Promise<void> {
+  private stopMeetingKeepingRollover(hubId: string = ''): Promise<void> {
     if (!hubId) {
       this.cancelMeetingBoundaryTimer();
       this.meetingIntentKind = 'stop_all';
@@ -1785,6 +2032,11 @@ export class NativeLiveView {
     this.meetingIntentHub = hubId;
     const seq = ++this.meetingIntentSeq;
     return this.enqueueMeetingVoid((): Promise<void> => this.runMeetingStop(seq, hubId));
+  }
+
+  async stopMeeting(hubId: string = ''): Promise<void> {
+    this.clearMeetingRollover(hubId);
+    return this.stopMeetingKeepingRollover(hubId);
   }
 
   private async runMeetingStop(seq: number, hubId: string): Promise<void> {
