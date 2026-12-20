@@ -4,6 +4,8 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import persona.core.contracts.AgentState
 import persona.core.contracts.ImagePayload
+import persona.core.contracts.InboxFolder
+import persona.core.contracts.InboxSuggestion
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.Machine
@@ -14,8 +16,11 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.SessionReviewStateResponse
 import persona.core.contracts.Todo
+import persona.core.contracts.TodoDecision
+import persona.core.contracts.TodoDecisionBatchResult
 import persona.core.contracts.TodoState
 import persona.core.contracts.api.AgentWorkspace
+import persona.core.contracts.api.TodoHistoryCursor
 import persona.core.contracts.api.ComputerOs
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.ExtensionCatalog
@@ -25,6 +30,8 @@ import persona.core.contracts.api.ExtensionFailedMember
 import persona.core.contracts.api.ExtensionOperation
 import persona.core.contracts.api.ExtensionPreview
 import persona.core.contracts.api.HubExtension
+import persona.core.contracts.api.InboxBulkAction
+import persona.core.contracts.api.InboxDoneTarget
 import persona.core.contracts.api.ItemsErrorKind
 import persona.core.contracts.api.KnowledgeDetailResponse
 import persona.core.contracts.api.KnowledgeEntry
@@ -275,6 +282,27 @@ internal fun SpatialUiState.withVoiceCapture(capture: VoiceOrbState): SpatialUiS
     voiceListening = capture.isListening,
 )
 
+/** One mute option advertised by an Inbox item (`mutes[]`: `repo`, `chat`, or `sender`). */
+data class SpatialInboxMuteOption(
+    val tag: String,
+    val value: String,
+    val name: String,
+) {
+    val shortName: String get() = if (tag == "repo") name.substringAfterLast('/') else name
+}
+
+/** One active Inbox mute entry returned by `GET /api/v1/inbox/mutes`. */
+data class SpatialInboxMuteEntry(
+    val id: String,
+    val source: String,
+    val sourceName: String? = null,
+    val tag: String,
+    val value: String,
+    val name: String,
+    val createdAt: String? = null,
+    val manager: String? = null,
+)
+
 data class InboxItemSummary(
     val id: String,
     val title: String,
@@ -294,6 +322,11 @@ data class InboxItemSummary(
     val feedId: String? = null,
     val hubId: String = id,
     val mailReplyTarget: persona.core.contracts.api.MailReplyTarget? = null,
+    val version: String? = null,
+    val folder: String? = null,
+    val folderBy: String? = null,
+    val suggestion: InboxSuggestion? = null,
+    val muteOptions: List<SpatialInboxMuteOption> = emptyList(),
 )
 
 data class InboxThreadMessage(
@@ -390,6 +423,7 @@ data class TokenUsageSummary(
 data class HubParitySnapshot(
     val inboxItems: List<InboxItemSummary> = emptyList(),
     val todos: List<Todo> = emptyList(),
+    val todoClosedCursors: List<TodoHistoryCursor> = emptyList(),
     val directions: List<DirectionSummary> = emptyList(),
     val tokenUsage: TokenUsageSummary = TokenUsageSummary(),
     val extensions: List<HubExtension> = emptyList(),
@@ -751,6 +785,142 @@ data class SpatialExtensionMarketsState(
     val feedback: SpatialMarketFeedback? = null,
 )
 
+/** Structured outcome notices for Wave 35 Deep Todos Workbench. */
+enum class SpatialTodoNoticeKind {
+    Saved,
+    PriorityUpdated,
+    DueUpdated,
+    DueCleared,
+    SeenUpdated,
+    Deleted,
+    HistoryLoaded,
+    HistoryUpToDate,
+    DecisionRecorded,
+    BatchSubmitted,
+    BatchPartial,
+    WatchChecked,
+    WatchStopped,
+    Unsupported,
+}
+
+data class SpatialTodoFeedback(
+    val noticeKind: SpatialTodoNoticeKind? = null,
+    val detail: String? = null,
+    val count: Int = 0,
+    val failedCount: Int = 0,
+    val isError: Boolean = false,
+)
+
+/** Per-to-do decision log state (`GET /api/v1/todos/{id}/decisions?all=1`). */
+data class SpatialTodoDecisionsEntry(
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val supported: Boolean = true,
+    val items: List<TodoDecision> = emptyList(),
+    val error: String? = null,
+    val adding: Boolean = false,
+    val saveEpoch: Long = 0L,
+)
+
+/** Staged explicit option or custom reply for one round in the Batch Pending Decisions queue. */
+data class SpatialBatchDecisionDraft(
+    val option: String? = null,
+    val reply: String? = null,
+) {
+    val isReady: Boolean get() = !option.isNullOrBlank() || !reply.isNullOrBlank()
+}
+
+/** Client-side paging progress anchored to the server's start cursor so window shifts reset cleanly. */
+data class SpatialHistoryCursorProgress(
+    val serverAnchorCursor: String,
+    val nextCursor: TodoHistoryCursor?,
+)
+
+/** State for Wave 35 Deep Todos Workbench (edit, priority, due, seen, delete, Done history, decisions, batch queue & watch controls). */
+data class SpatialTodosWorkbenchState(
+    val mutatingTodoIds: Set<String> = emptySet(),
+    val editSaveEpoch: Long = 0L,
+    val historyTodos: List<Todo> = emptyList(),
+    /** Client-side paging progress per manager key (`""` for default manager), bound to the server start cursor. */
+    val historyCursorProgress: Map<String, SpatialHistoryCursorProgress> = emptyMap(),
+    val historyLoading: Boolean = false,
+    val historyError: String? = null,
+    val decisionsByTodoId: Map<String, SpatialTodoDecisionsEntry> = emptyMap(),
+    val batchQueueOpen: Boolean = false,
+    val batchDraftsByRoundKey: Map<String, SpatialBatchDecisionDraft> = emptyMap(),
+    val submittingBatch: Boolean = false,
+    val batchResultsByRoundKey: Map<String, TodoDecisionBatchResult> = emptyMap(),
+    val feedback: SpatialTodoFeedback? = null,
+)
+
+/** Structured outcome notices for Wave 36 Deep Inbox Workbench. */
+enum class SpatialInboxNoticeKind {
+    Collected,
+    DraftReady,
+    SuggestionConfirmed,
+    SuggestionRejected,
+    SuggestionInstructed,
+    SuggestionStale,
+    BulkDone,
+    BulkDismissed,
+    BulkUndone,
+    FolderMoved,
+    Muted,
+    Unmuted,
+    TaskCreated,
+    PersonalTodoCreated,
+    PersonalTodoSkipped,
+    HandedOff,
+    Unsupported,
+}
+
+/** Undo payload retained after a bulk Done or Dismiss operation (`InboxBulkAction.Reopen`). */
+data class SpatialInboxUndoToken(
+    val action: InboxBulkAction,
+    val targets: List<InboxDoneTarget>,
+    val appIds: Set<String>,
+)
+
+data class SpatialInboxFeedback(
+    val noticeKind: SpatialInboxNoticeKind? = null,
+    val detail: String? = null,
+    val count: Int = 0,
+    val skippedCount: Int = 0,
+    val isError: Boolean = false,
+)
+
+/** Per-item AI draft generation state (`POST /api/v1/inbox/{id}/draft`). */
+data class SpatialInboxItemDraftState(
+    val drafting: Boolean = false,
+    val generatedDraft: String? = null,
+    val draftEpoch: Long = 0L,
+    val error: String? = null,
+)
+
+/** State for Wave 36 Deep Inbox Workbench (collect, drafts, suggestions, folders, mutes, bulk undo, task/todo creation & handoff). */
+data class SpatialInboxWorkbenchState(
+    val collecting: Boolean = false,
+    val folderFilter: String = "",
+    val foldersEnabled: Boolean = false,
+    val folders: List<InboxFolder> = emptyList(),
+    val foldersLoading: Boolean = false,
+    val foldersSupported: Boolean = true,
+    val mutesPanelOpen: Boolean = false,
+    val mutes: List<SpatialInboxMuteEntry> = emptyList(),
+    val mutesLoading: Boolean = false,
+    val mutesError: String? = null,
+    val mutesSupported: Boolean = true,
+    val bulkRunning: Boolean = false,
+    /** Durable bulk-undo payload surviving failed/partial Undo retries and unrelated draft completions. */
+    val pendingBulkUndo: SpatialInboxUndoToken? = null,
+    val actingItemIds: Set<String> = emptySet(),
+    val draftsByItemId: Map<String, SpatialInboxItemDraftState> = emptyMap(),
+    val personalTodoSections: List<String> = emptyList(),
+    val personalTodoSectionsLoaded: Boolean = false,
+    val actionEpoch: Long = 0L,
+    val feedback: SpatialInboxFeedback? = null,
+)
+
 enum class SpatialSessionFilesTab { Changes, Browse }
 
 enum class SpatialGitWriteNoticeKind {
@@ -1031,9 +1201,11 @@ data class SpatialUiState(
     val inboxThreads: Map<String, SpatialInboxThreadState> = emptyMap(),
     val inboxDoneHistory: List<InboxItemSummary> = emptyList(),
     val inboxDoneHistoryLoading: Boolean = false,
+    val inboxWorkbench: SpatialInboxWorkbenchState = SpatialInboxWorkbenchState(),
     val knowledge: SpatialKnowledgeState = SpatialKnowledgeState(),
     val extensions: SpatialExtensionsState = SpatialExtensionsState(),
     val extensionMarkets: SpatialExtensionMarketsState = SpatialExtensionMarketsState(),
+    val todosWorkbench: SpatialTodosWorkbenchState = SpatialTodosWorkbenchState(),
     val sessionFilesBySession: Map<SessionKey, SpatialSessionFilesState> = emptyMap(),
     val secondOpinions: Map<String, SpatialSecondOpinionState> = emptyMap(),
     val savedPrompts: SpatialSavedPromptsState = SpatialSavedPromptsState(),
