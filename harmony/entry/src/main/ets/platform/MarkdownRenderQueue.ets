@@ -11,6 +11,24 @@ import type {
   MarkdownRenderJobSpec,
   MarkdownRenderKind
 } from '../core/MarkdownRenderCache';
+import {
+  DEFAULT_RENDER_CACHE_MAX_BYTES,
+  DEFAULT_RENDER_RAW_BYTES_MAX_BYTES,
+  DEFAULT_RENDER_RAW_BYTES_MAX_ENTRIES,
+  planMemoryTrim
+} from '../core/RuntimeMemoryBudget';
+import type { MemoryPressureTier } from '../core/RuntimeMemoryBudget';
+import { nativeMemoryOptimizer } from './NativeMemoryOptimizer';
+import { nativeEnvironment } from './NativeEnvironment';
+
+export interface MarkdownRenderTrimReport {
+  readonly tier: MemoryPressureTier;
+  readonly evictedCacheKeys: number;
+  readonly evictedRawBuffers: number;
+  readonly remainingCacheBytes: number;
+  readonly remainingRawBytes: number;
+  readonly clearedFailures: number;
+}
 
 export interface MarkdownRenderOutput {
   readonly key: string;
@@ -86,9 +104,12 @@ function encodeBase64Bytes(buffer: ArrayBuffer): string {
 }
 
 export class MarkdownRenderQueue {
-  private readonly cache = new MarkdownRenderMemoryCache(48 * 1024 * 1024, 256);
+  private readonly cache = new MarkdownRenderMemoryCache(DEFAULT_RENDER_CACHE_MAX_BYTES, 256);
   private readonly waitersByKey = new Map<string, QueueWaiter[]>();
   private readonly rawBytes = new Map<string, ArrayBuffer>();
+  private rawBytesTotal: number = 0;
+  private readonly rawBytesMaxEntries: number = DEFAULT_RENDER_RAW_BYTES_MAX_ENTRIES;
+  private readonly rawBytesMaxBytes: number = DEFAULT_RENDER_RAW_BYTES_MAX_BYTES;
   private readonly hostReadyWaiters: Array<() => void> = [];
   private executor: MarkdownRenderExecutor | undefined = undefined;
   private hostAvailable: boolean = false;
@@ -137,7 +158,11 @@ export class MarkdownRenderQueue {
 
   bytesForEntry(entry: MarkdownRenderEntry): ArrayBuffer | undefined {
     const hit = this.rawBytes.get(entry.key);
-    if (hit) return hit;
+    if (hit) {
+      this.rawBytes.delete(entry.key);
+      this.rawBytes.set(entry.key, hit);
+      return hit;
+    }
     if (entry.pngBase64) {
       const decoded = decodeBase64Bytes(entry.pngBase64);
       if (decoded) {
@@ -148,14 +173,76 @@ export class MarkdownRenderQueue {
     return undefined;
   }
 
-  private rememberRawBytes(key: string, bytes: ArrayBuffer): void {
+  rawByteSize(): number {
+    return this.rawBytesTotal;
+  }
+
+  cacheByteSize(): number {
+    return this.cache.byteSize();
+  }
+
+  private removeRawBytes(key: string): boolean {
+    const prev = this.rawBytes.get(key);
+    if (!prev) return false;
     this.rawBytes.delete(key);
-    this.rawBytes.set(key, bytes);
-    while (this.rawBytes.size > 96) {
+    this.rawBytesTotal = Math.max(0, this.rawBytesTotal - prev.byteLength);
+    if (this.rawBytes.size === 0) this.rawBytesTotal = 0;
+    return true;
+  }
+
+  private evictRawBytesForKeys(keys: readonly string[]): number {
+    let removed = 0;
+    for (let i = 0; i < keys.length; i++) {
+      if (this.removeRawBytes(keys[i])) removed++;
+    }
+    return removed;
+  }
+
+  private rememberRawBytes(key: string, bytes: ArrayBuffer): void {
+    this.removeRawBytes(key);
+    if (bytes.byteLength <= 0 || bytes.byteLength > this.rawBytesMaxBytes || this.rawBytesMaxEntries <= 0) {
+      return;
+    }
+    while (
+      this.rawBytes.size > 0 &&
+      (this.rawBytes.size >= this.rawBytesMaxEntries || this.rawBytesTotal + bytes.byteLength > this.rawBytesMaxBytes)
+    ) {
       const oldest = this.rawBytes.keys().next().value as string | undefined;
       if (!oldest) break;
-      this.rawBytes.delete(oldest);
+      this.removeRawBytes(oldest);
     }
+    this.rawBytes.set(key, bytes);
+    this.rawBytesTotal += bytes.byteLength;
+  }
+
+  trimMemory(level: number, activePaneCount: number = 1): MarkdownRenderTrimReport {
+    const plan = planMemoryTrim(level, activePaneCount, true);
+    const evictedKeys = this.cache.trimToBytes(plan.renderCacheTargetBytes);
+    let evictedRawBuffers = this.evictRawBytesForKeys(evictedKeys);
+    if (plan.renderRawBytesMaxEntries <= 0 || plan.renderRawBytesMaxBytes <= 0) {
+      evictedRawBuffers += this.rawBytes.size;
+      this.rawBytes.clear();
+      this.rawBytesTotal = 0;
+    } else {
+      while (
+        this.rawBytes.size > 0 &&
+        (this.rawBytes.size > plan.renderRawBytesMaxEntries || this.rawBytesTotal > plan.renderRawBytesMaxBytes)
+      ) {
+        const oldest = this.rawBytes.keys().next().value as string | undefined;
+        if (!oldest) break;
+        if (this.removeRawBytes(oldest)) evictedRawBuffers++;
+      }
+      if (this.rawBytes.size === 0) this.rawBytesTotal = 0;
+    }
+    const clearedFailures = plan.clearRenderFailures ? this.cache.clearFailures() : 0;
+    return {
+      tier: plan.tier,
+      evictedCacheKeys: evictedKeys.length,
+      evictedRawBuffers,
+      remainingCacheBytes: this.cache.byteSize(),
+      remainingRawBytes: this.rawBytesTotal,
+      clearedFailures
+    };
   }
 
   private readDiskCache(key: string, kind: MarkdownRenderKind): MarkdownRenderEntry | undefined {
@@ -187,7 +274,8 @@ export class MarkdownRenderQueue {
           diskPath: pngPath,
           byteCost: Math.max(1024, Math.ceil(widthVp * heightVp * 16))
         };
-        this.cache.storeSuccess(entry);
+        const evictedKeys = this.cache.storeSuccessEvicting(entry);
+        this.evictRawBytesForKeys(evictedKeys);
         return entry;
       } finally {
         fileIo.closeSync(file);
@@ -320,7 +408,8 @@ export class MarkdownRenderQueue {
         diskPath: this.cacheRootDir && out.pngBytes ? this.cacheRootDir + '/' + out.key + PNG_SUFFIX : undefined,
         byteCost: Math.max(1024, Math.ceil(out.widthVp * out.heightVp * 16))
       };
-      this.cache.completeActive(entry);
+      const completed = this.cache.completeActiveEvicting(entry);
+      this.evictRawBytesForKeys(completed.evictedKeys);
       const list = this.waitersByKey.get(out.key) ?? [];
       this.waitersByKey.delete(out.key);
       for (const waiter of list) {
@@ -348,3 +437,7 @@ export class MarkdownRenderQueue {
 }
 
 export const markdownRenderQueue: MarkdownRenderQueue = new MarkdownRenderQueue();
+
+nativeMemoryOptimizer.addTrimListener((level: number): void => {
+  markdownRenderQueue.trimMemory(level, nativeEnvironment.activePaneCount);
+});

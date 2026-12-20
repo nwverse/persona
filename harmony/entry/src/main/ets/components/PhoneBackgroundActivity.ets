@@ -1142,16 +1142,28 @@ export struct PhoneBackgroundActivity {
           .fontColor(Colors.secondary).margin({ top: 6 }).id('background-activity-empty')
         Blank()
       } else {
-        Scroll() {
-          Column({ space: 16 }) {
+        List({ space: 16 }) {
+          ListItem() {
             this.unifiedSummaryRow()
+          }
+          ListItem() {
             this.standaloneServerFoldRows()
-            ForEach(this.records, (record: BackgroundRecord) => {
-              if (record.reviewGroup) this.reviewGroupRecord(record)
-              else if (record.round) this.activity(record.round, record.at)
-              else if (record.event) this.auditRecord(record.event.value, record.at)
-            }, (record: BackgroundRecord): string => record.key)
-            if (this.more || this.cursor) {
+          }
+          Repeat<BackgroundRecord>(this.records)
+            .each((row: RepeatItem<BackgroundRecord>) => {
+              ListItem() {
+                if (row.item.reviewGroup) this.reviewGroupRecord(row.item)
+                else if (row.item.round) this.activity(row.item.round, row.item.at)
+                else if (row.item.event) this.auditRecord(row.item.event.value, row.item.at)
+              }
+            })
+            .key((record: BackgroundRecord): string => record.key)
+            .virtualScroll({
+              totalCount: this.records.length,
+              reusable: true
+            })
+          if (this.more || this.cursor) {
+            ListItem() {
               Button(tr('load_more'))
                 .constraintSize({ minHeight: Tokens.controlBar })
                 .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
@@ -1159,9 +1171,10 @@ export struct PhoneBackgroundActivity {
                 .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                 .accessibilityText(tr('load_more')).enabled(!this.busy).onClick(() => this.older()).id('activity.older')
             }
-          }.width('100%').constraintSize({ minHeight: this.viewport }).justifyContent(FlexAlign.Start)
-            .padding({ left: 16, right: 16, top: 12, bottom: 82 })
-        }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+          }
+        }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
+          .padding({ left: 16, right: 16, top: 12, bottom: 82 })
+          .cachedCount(this.model.listCachedCount('background_activity', this.env.activePaneCount))
           .onAreaChange((_old: Area, area: Area) => { this.viewport = Number(area.height); }).id('activity.scroll')
       }
     }.width('100%').height('100%').backgroundColor(Colors.stylePage || $r('app.color.activity_sheet_fill')).id('background-activity-page')

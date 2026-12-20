@@ -278,22 +278,70 @@ export class MarkdownRenderMemoryCache {
   }
 
   storeSuccess(entry: MarkdownRenderEntry): void {
+    this.storeSuccessEvicting(entry);
+  }
+
+  storeSuccessEvicting(entry: MarkdownRenderEntry): string[] {
+    const evicted: string[] = [];
     const prev = this.entries.get(entry.key);
     if (prev) {
-      this.totalBytes = Math.max(0, this.totalBytes - prev.byteCost);
+      this.totalBytes = Math.max(0, this.totalBytes - Math.max(1, prev.byteCost));
       this.entries.delete(entry.key);
     }
     this.failures.delete(entry.key);
+    if (this.maxBytes <= 0) {
+      this.entries.forEach((_value: MarkdownRenderEntry, key: string): void => {
+        evicted.push(key);
+      });
+      this.entries.clear();
+      this.totalBytes = 0;
+      return evicted;
+    }
     const cost = Math.max(1, entry.byteCost);
     while (this.entries.size > 0 && this.totalBytes + cost > this.maxBytes) {
       const oldestKey = this.entries.keys().next().value as string | undefined;
       if (!oldestKey) break;
       const oldest = this.entries.get(oldestKey);
       this.entries.delete(oldestKey);
-      if (oldest) this.totalBytes = Math.max(0, this.totalBytes - oldest.byteCost);
+      if (oldest) this.totalBytes = Math.max(0, this.totalBytes - Math.max(1, oldest.byteCost));
+      evicted.push(oldestKey);
     }
     this.entries.set(entry.key, entry);
     this.totalBytes += cost;
+    return evicted;
+  }
+
+  trimToBytes(targetMaxBytes: number): string[] {
+    const budget = Number.isFinite(targetMaxBytes) ? Math.max(0, Math.floor(targetMaxBytes)) : 0;
+    const evicted: string[] = [];
+    while (this.entries.size > 0 && (budget === 0 || this.totalBytes > budget)) {
+      const oldestKey = this.entries.keys().next().value as string | undefined;
+      if (!oldestKey) break;
+      const oldest = this.entries.get(oldestKey);
+      this.entries.delete(oldestKey);
+      if (oldest) this.totalBytes = Math.max(0, this.totalBytes - Math.max(1, oldest.byteCost));
+      evicted.push(oldestKey);
+    }
+    if (this.entries.size === 0) this.totalBytes = 0;
+    return evicted;
+  }
+
+  clearFailures(): number {
+    const count = this.failures.size;
+    this.failures.clear();
+    return count;
+  }
+
+  entryCount(): number {
+    return this.entries.size;
+  }
+
+  failureCount(): number {
+    return this.failures.size;
+  }
+
+  maxByteBudget(): number {
+    return this.maxBytes;
   }
 
   storeFailure(key: string, reason: string): void {
@@ -349,6 +397,14 @@ export class MarkdownRenderMemoryCache {
     this.jobs.delete(entry.key);
     if (this.activeKey === entry.key) this.activeKey = '';
     return waiters;
+  }
+
+  completeActiveEvicting(entry: MarkdownRenderEntry): { waiters: string[]; evictedKeys: string[] } {
+    const evictedKeys = this.storeSuccessEvicting(entry);
+    const waiters = Array.from(this.jobs.get(entry.key)?.waiters ?? []);
+    this.jobs.delete(entry.key);
+    if (this.activeKey === entry.key) this.activeKey = '';
+    return { waiters, evictedKeys };
   }
 
   failActive(key: string, reason: string): string[] {

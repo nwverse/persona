@@ -1357,10 +1357,38 @@ export class ConversationMarkdownCache {
     if (!source || source.length > 128 * 1024) return blocks;
     while (this.documents.size >= 32 || this.characters + cacheKey.length > 128 * 1024) {
       const first = this.documents.keys().next().value as string;
-      this.documents.delete(first); this.characters -= first.length;
+      this.documents.delete(first); this.characters = Math.max(0, this.characters - first.length);
     }
     this.documents.set(cacheKey, blocks); this.characters += cacheKey.length;
     return blocks;
+  }
+  trimToBudget(maxEntries: number, maxCharacters: number): number {
+    const entriesCap = Number.isFinite(maxEntries) ? Math.max(0, Math.floor(maxEntries)) : 0;
+    const charsCap = Number.isFinite(maxCharacters) ? Math.max(0, Math.floor(maxCharacters)) : 0;
+    if (entriesCap === 0 || charsCap === 0) {
+      const cleared = this.documents.size;
+      this.documents.clear();
+      this.characters = 0;
+      return cleared;
+    }
+    let evicted = 0;
+    while (this.documents.size > 0 && (this.documents.size > entriesCap || this.characters > charsCap)) {
+      const first = this.documents.keys().next().value as string;
+      this.documents.delete(first);
+      this.characters = Math.max(0, this.characters - first.length);
+      evicted++;
+    }
+    if (this.documents.size === 0) this.characters = 0;
+    return evicted;
+  }
+  clear(): number {
+    return this.trimToBudget(0, 0);
+  }
+  entryCount(): number {
+    return this.documents.size;
+  }
+  characterCount(): number {
+    return this.characters;
   }
 }
 

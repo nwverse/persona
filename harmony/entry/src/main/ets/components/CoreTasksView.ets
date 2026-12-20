@@ -1686,14 +1686,20 @@ export struct CoreTasksView {
               .width('100%')
             }
           } else {
-            ForEach(this.visibleTasks(), (task: TasksKernelItemSummary) => {
-              ListItem() {
-                this.taskRow(task)
-              }
-            }, (task: TasksKernelItemSummary) => task.manager + '|' + task.id + '|' + task.phase + '|' + task.updated_at + '|' +
-              (task.wait ? task.wait.kind + '|' + task.wait.reason + '|' +
-                (task.wait.blocked_by ? task.wait.blocked_by.map((p: TasksKernelWaitPrerequisite) => p.id + ':' + p.title).join(',') : '') : '') + '|' +
-              (task.idle ? task.idle.reason + '|' + (task.idle.since || '') : ''))
+            Repeat<TasksKernelItemSummary>(this.visibleTasks())
+              .each((row: RepeatItem<TasksKernelItemSummary>) => {
+                ListItem() {
+                  this.taskRow(row.item)
+                }
+              })
+              .key((task: TasksKernelItemSummary): string => task.manager + '|' + task.id + '|' + task.phase + '|' + task.updated_at + '|' +
+                (task.wait ? task.wait.kind + '|' + task.wait.reason + '|' +
+                  (task.wait.blocked_by ? task.wait.blocked_by.map((p: TasksKernelWaitPrerequisite) => p.id + ':' + p.title).join(',') : '') : '') + '|' +
+                (task.idle ? task.idle.reason + '|' + (task.idle.since || '') : ''))
+              .virtualScroll({
+                totalCount: this.visibleTasks().length,
+                reusable: true
+              })
 
             if (this.isLoadedOnlySearch()) {
               ListItem() {
@@ -1732,7 +1738,7 @@ export struct CoreTasksView {
             }
           }
         }
-        .cachedCount(5)
+        .cachedCount(this.model.listCachedCount('core_tasks', this.env.activePaneCount))
         .width('100%')
         .height('100%')
       }

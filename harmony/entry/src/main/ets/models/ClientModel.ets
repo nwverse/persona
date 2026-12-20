@@ -89,7 +89,16 @@ import {
 import type { CollaborationRoleCatalog, CollaborationRoleInput, CollaborationRoleTransport } from '../core/CollaborationRoles';
 import { parseBranchGroup } from '../core/RewindEdit';
 import type { HubAccess } from '../core/HubAccess';
-import { extractAssistantReplyFiles, liftedMessageWords, markdownVisibleText, parseMarkdown } from '../core/Markdown';
+import { ConversationMarkdownCache, extractAssistantReplyFiles, liftedMessageWords, markdownVisibleText, parseMarkdown } from '../core/Markdown';
+import {
+  BoundedLruMap,
+  COMPUTER_STATUS_CACHE_LIMIT,
+  EXPANDED_ATTACHMENTS_CACHE_LIMIT,
+  MESSAGE_METADATA_CACHE_LIMIT,
+  planMemoryTrim,
+  resolveListCachedCount
+} from '../core/RuntimeMemoryBudget';
+import type { ListCacheRole, MemoryPressureTier } from '../core/RuntimeMemoryBudget';
 import type { ConversationRecapItem } from './Wire';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AssistantViewModel } from './AssistantView';
@@ -458,6 +467,10 @@ export class ClientModel {
   private static memoryTrimHooks: Set<(level: number) => void> = new Set();
   static registerMemoryTrimHook(hook: (level: number) => void): void {
     ClientModel.memoryTrimHooks.add(hook);
+  }
+  private static activePaneCountProvider: (() => number) | undefined = undefined;
+  static registerActivePaneCountProvider(provider: (() => number) | undefined): void {
+    ClientModel.activePaneCountProvider = provider;
   }
   private static modelSyncHooks: Set<(model: ClientModel, context: common.Context) => void> = new Set();
   static registerModelSyncHook(hook: (model: ClientModel, context: common.Context) => void): void {
@@ -989,8 +1002,11 @@ export class ClientModel {
   private pendingStreamTurnReset: boolean = false;
   @Trace localOutboxRevision: number = 0;
   private settlingWithdrawnQueued: Set<string> = new Set<string>();
-  private messageSideRequests: Map<string, SideRequestExtraction> = new Map<string, SideRequestExtraction>();
-  private messageCardReplies: Map<string, CardReplyParsed> = new Map<string, CardReplyParsed>();
+  @Trace memoryPressureTier: MemoryPressureTier = 'normal';
+  @Trace memoryTrimGeneration: number = 0;
+  private lastMemoryTrimLevel: number = -1;
+  private messageSideRequests: BoundedLruMap<string, SideRequestExtraction> = new BoundedLruMap<string, SideRequestExtraction>(MESSAGE_METADATA_CACHE_LIMIT);
+  private messageCardReplies: BoundedLruMap<string, CardReplyParsed> = new BoundedLruMap<string, CardReplyParsed>(MESSAGE_METADATA_CACHE_LIMIT);
   private cachedHeldReceiptKind(targetKey: string): 'conversation' | 'session' {
     try {
       const parts = JSON.parse(targetKey) as Object;
@@ -1535,7 +1551,7 @@ export class ClientModel {
   private publishedCollaborationRoles: boolean = false;
   private revisionItemsVersion: number = 0;
   get transcriptVersion(): number { return this.revisionItemsVersion; }
-  private expandedAttachments: Map<string, ExpandedAttachmentList> = new Map();
+  private expandedAttachments: BoundedLruMap<string, ExpandedAttachmentList> = new BoundedLruMap<string, ExpandedAttachmentList>(EXPANDED_ATTACHMENTS_CACHE_LIMIT);
   private planReplay: ConversationPlanReplay | undefined;
   private planFromStart: boolean = true;
   executionPlan(report?: JsonObject): ConversationPlan | undefined {
@@ -2134,15 +2150,55 @@ export class ClientModel {
   }
   /** Trims truly disposable in-memory caches in response to `UIAbility.onMemoryLevel` without touching authoritative send/echo state. */
   trimMemory(level: number): void {
+    let activePaneCount = 1;
+    if (ClientModel.activePaneCountProvider) {
+      try { activePaneCount = ClientModel.activePaneCountProvider(); } catch (_) { activePaneCount = 1; }
+    }
+    const plan = planMemoryTrim(level, activePaneCount, this.chatVisible);
+    this.memoryPressureTier = plan.tier;
+    this.lastMemoryTrimLevel = level;
+    this.memoryTrimGeneration++;
     if (!this.detached) {
       for (const hook of ClientModel.memoryTrimHooks) {
         try { hook(level); } catch (_) {}
       }
     }
-    if (level >= 1 && !this.chatVisible && this.context && (this.profile.hubId || this.profile.id)) {
+    if (plan.clearComputerStatusCache) {
+      this.computerStatusCache.clear();
+    } else if (plan.pruneStaleComputerStatus) {
+      const curGen = this.generation;
+      const curScope = this.scope();
+      const now = Date.now();
+      this.computerStatusCache.pruneWhere((entry: CachedComputerStatus): boolean =>
+        entry.generation !== curGen || entry.scope !== curScope || now - entry.fetchedAt > 30000
+      );
+    }
+    if (plan.pruneInactiveMessageMetadata) {
+      const activeIds = new Set<string>();
+      for (let i = 0; i < this.messages.length; i++) {
+        const msg = this.messages[i];
+        if (msg.id) activeIds.add(msg.id);
+        if (msg.itemId) activeIds.add(msg.itemId);
+      }
+      this.messageSideRequests.pruneNotIn(activeIds);
+      this.messageCardReplies.pruneNotIn(activeIds);
+    }
+    this.expandedAttachments.trimToCapacity(plan.expandedAttachmentsMaxEntries);
+    if (plan.clearImagePreviews && this.context && (this.profile.hubId || this.profile.id)) {
       try { clearImagePreviews(this.context, this.profile.hubId || this.profile.id); } catch (_) {}
     }
     for (const view of this.views.values()) view.trimMemory(level);
+  }
+  listCachedCount(role: ListCacheRole, activePaneCount: number = 1): number {
+    return resolveListCachedCount(role, activePaneCount, this.memoryPressureTier);
+  }
+  trimDocumentCache(
+    cache: ConversationMarkdownCache,
+    activePaneCount: number = 1,
+    chatVisible: boolean = this.chatVisible
+  ): number {
+    const plan = planMemoryTrim(this.lastMemoryTrimLevel, activePaneCount, chatVisible);
+    return cache.trimToBudget(plan.markdownDocMaxEntries, plan.markdownDocMaxChars);
   }
   private applyHubCompatRejection(compat: HubCompatState, detail: string = ''): void {
     if (compat === 'ok') return;
@@ -10225,7 +10281,7 @@ export class ClientModel {
     repository?.close();
     for (const view of this.views.values()) view.suspendBackgroundTransport();
   }
-  activateForeground(): void { this.foreground = true; this.scheduleCenterRecheck(); if (!this.detached) { nativeLiveView.setForeground(true); replyTranslationStore.resumeAll(); } this.feedbackChanged(); for (const view of this.views.values()) view.activateForeground(); }
+  activateForeground(): void { this.foreground = true; this.memoryPressureTier = 'normal'; this.scheduleCenterRecheck(); if (!this.detached) { nativeLiveView.setForeground(true); replyTranslationStore.resumeAll(); } this.feedbackChanged(); for (const view of this.views.values()) view.activateForeground(); }
   async foregrounded(): Promise<void> { if (this.retired) return; this.activateForeground(); await this.retryCleanup(); if (this.retired || !this.foreground) return; if (this.profile.id && !this.demo && !this.connected && this.hubCompat !== 'appTooOld') await this.selectProfile(this.profile, true); await this.flushNotification(); }
   async shutdown(): Promise<void> { await this.background(); this.retireViews(); if (!this.detached) { await this.local.close(); await this.archiveStore.close(); await this.localAiBridge.release(); } }
 
@@ -10316,7 +10372,7 @@ export class ClientModel {
     return true;
   }
 
-  private computerStatusCache: Map<string, CachedComputerStatus> = new Map();
+  private computerStatusCache: BoundedLruMap<string, CachedComputerStatus> = new BoundedLruMap<string, CachedComputerStatus>(COMPUTER_STATUS_CACHE_LIMIT);
   private computerStatusPending: Map<string, Promise<Record<string, Object> | undefined>> = new Map();
 
   cachedComputerStatus(row: ResourceRow, maxAgeMs: number = 30000): Record<string, Object> | undefined {
