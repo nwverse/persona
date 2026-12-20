@@ -2974,3 +2974,258 @@ test('P2-R22-01: acknowledged saves reconcile committed foreground resourceRows 
     stopClientTimers(m5);
   }
 });
+
+test('P2-R23-01, P2-R23-02, P2-R23-03: filtered knowledge query revalidation, post-save inbox supersession, and inboxRead.change fencing', async () => {
+  const makeRow = (id, kind, title = id) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, kind);
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // P2-R23-01(a): Membership-dropping rename under committed filtered query 'A-old' + rejected inbox navigation
+  const mRen = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aOld = makeRow('k-a', 'knowledge', 'A-old');
+    const aRenamed = makeRow('k-a', 'knowledge', 'Completely renamed');
+    const bRow = makeRow('k-b', 'knowledge', 'B');
+    let saved = false;
+    let resolveSave;
+    const seenQueries = [];
+    mRen.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = () => { saved = true; r(undefined); }; }),
+      inbox: async () => { throw new Error('inbox_get_down'); },
+      knowledge: async (_kind, query) => {
+        if (query && query.trim()) {
+          seenQueries.push(query);
+          return saved ? [] : [aOld];
+        }
+        return saved ? [aRenamed, bRow] : [aOld, bRow];
+      }
+    });
+    await mRen.listResources('knowledge');
+    await mRen.searchKnowledge('A-old');
+    assert.deepEqual(mRen.resourceRows.map((r) => r.title), ['A-old']);
+    mRen.selected = aOld;
+
+    const saveTask = mRen.saveResource(aOld, 'Completely renamed', '', false);
+    await mRen.listResources('inbox');
+    resolveSave(undefined);
+    assert.equal(await saveTask, true);
+    assert.deepEqual(mRen.knowledge.map((r) => r.title), ['Completely renamed', 'B'], 'P2-R23-01(a): unfiltered knowledge cache updated');
+    assert.equal(mRen.selected.title, 'Completely renamed', 'P2-R23-01(a): selected updated');
+    assert.deepEqual(mRen.resourceRows, [], 'P2-R23-01(a): non-matching renamed row dropped from committed filtered projection');
+    assert.deepEqual(seenQueries, ['A-old', 'A-old'], 'P2-R23-01(a): authoritative search revalidated with committed query');
+  } finally {
+    stopClientTimers(mRen);
+  }
+
+  // P2-R23-01(b1): Pending inbox SUCCEEDS after revalidation held -> epoch fence preserves inboxSnap identity
+  const mEp1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aOld = makeRow('k-a', 'knowledge', 'A-old');
+    const aRenamed = makeRow('k-a', 'knowledge', 'Completely renamed');
+    const bRow = makeRow('k-b', 'knowledge', 'B');
+    const in1 = makeRow('in-1', 'inbox', 'Inbox 1');
+    let saved = false;
+    let resolveInbox;
+    let resolveReval;
+    let searchCalls = 0;
+    mEp1.repo = () => ({
+      save: async () => { saved = true; },
+      inbox: () => new Promise((r) => { resolveInbox = r; }),
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          searchCalls++;
+          if (searchCalls === 1) return Promise.resolve([aOld]);
+          return new Promise((r) => { resolveReval = r; });
+        }
+        return Promise.resolve(saved ? [aRenamed, bRow] : [aOld, bRow]);
+      }
+    });
+    await mEp1.listResources('knowledge');
+    await mEp1.searchKnowledge('A-old');
+    mEp1.selected = aOld;
+    const inboxTask = mEp1.listResources('inbox');
+    const saveTask = mEp1.saveResource(aOld, 'Completely renamed', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(searchCalls, 2, 'P2-R23-01(b1): revalidation search must be in flight');
+
+    resolveInbox([in1]);
+    await inboxTask;
+    const inboxSnap = mEp1.resourceRows;
+    assert.deepEqual(inboxSnap.map((r) => r.id), ['in-1']);
+
+    resolveReval([]);
+    assert.equal(await saveTask, true);
+    assert.equal(mEp1.resourceRows, inboxSnap, 'P2-R23-01(b1): stale revalidation fenced by committedResourceEpoch');
+  } finally {
+    stopClientTimers(mEp1);
+  }
+
+  // P2-R23-01(b2): Pending inbox SUCCEEDS AFTER revalidation completes -> commits [in1]
+  const mEp2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aOld = makeRow('k-a', 'knowledge', 'A-old');
+    const aRenamed = makeRow('k-a', 'knowledge', 'Completely renamed');
+    const bRow = makeRow('k-b', 'knowledge', 'B');
+    const in1 = makeRow('in-1', 'inbox', 'Inbox 1');
+    let saved = false;
+    let resolveInbox;
+    mEp2.repo = () => ({
+      save: async () => { saved = true; },
+      inbox: () => new Promise((r) => { resolveInbox = r; }),
+      knowledge: async (_kind, query) => {
+        if (query && query.trim()) return saved ? [] : [aOld];
+        return saved ? [aRenamed, bRow] : [aOld, bRow];
+      }
+    });
+    await mEp2.listResources('knowledge');
+    await mEp2.searchKnowledge('A-old');
+    const inboxTask = mEp2.listResources('inbox');
+    assert.equal(await mEp2.saveResource(aOld, 'Completely renamed', '', false), true);
+    assert.deepEqual(mEp2.resourceRows, [], 'P2-R23-01(b2): revalidation updates filtered projection before inbox settles');
+    resolveInbox([in1]);
+    await inboxTask;
+    assert.deepEqual(mEp2.resourceRows.map((r) => r.id), ['in-1'], 'P2-R23-01(b2): pending inbox remains eligible to commit');
+  } finally {
+    stopClientTimers(mEp2);
+  }
+
+  // P2-R23-01(b3): Concurrent deleteResource(A2) while save's filtered revalidation GET is held
+  const mDelReval = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const a1Old = makeRow('k-1', 'knowledge', 'A-old');
+    const a1New = makeRow('k-1', 'knowledge', 'A-new');
+    const a2Row = makeRow('k-2', 'knowledge', 'A-2');
+    let saved = false;
+    let deleted = false;
+    let resolveHeldReval;
+    let searchCalls = 0;
+    mDelReval.repo = () => ({
+      save: async () => { saved = true; },
+      remove: async () => { deleted = true; },
+      inbox: async () => { throw new Error('inbox_get_down'); },
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          searchCalls++;
+          if (searchCalls === 1) return Promise.resolve([a1Old, a2Row]);
+          if (searchCalls === 2) return new Promise((r) => { resolveHeldReval = r; });
+          return Promise.resolve(deleted ? [a1New] : [a1New, a2Row]);
+        }
+        if (deleted) return Promise.resolve([a1New]);
+        return Promise.resolve(saved ? [a1New, a2Row] : [a1Old, a2Row]);
+      }
+    });
+    await mDelReval.listResources('knowledge');
+    await mDelReval.searchKnowledge('A');
+    const saveTask = mDelReval.saveResource(a1Old, 'A-new', '', false);
+    await mDelReval.listResources('inbox');
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(searchCalls, 2, 'P2-R23-01(b3): save revalidation GET must be in flight');
+
+    assert.equal(await mDelReval.deleteResource(a2Row), true);
+    assert.equal(searchCalls, 3, 'P2-R23-01(b3): delete schedules replacement revalidation GET');
+    assert.deepEqual(mDelReval.resourceRows.map((r) => r.title), ['A-new']);
+
+    resolveHeldReval([a1New, a2Row]);
+    assert.equal(await saveTask, true);
+    assert.deepEqual(mDelReval.resourceRows.map((r) => r.title), ['A-new'], 'P2-R23-01(b3): pre-delete revalidation cannot resurrect A-2');
+  } finally {
+    stopClientTimers(mDelReval);
+  }
+
+  // P2-R23-02(a): Inbox post-save GET held -> listResources('knowledge') starts & rejects -> held GET still updates inbox, selected, and resourceRows
+  const mInSup = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1New = makeRow('in-1', 'inbox', 'In1-new');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    let inboxCalls = 0;
+    let resolvePostSave;
+    mInSup.repo = () => ({
+      save: async () => {},
+      knowledge: async () => { throw new Error('know_get_down'); },
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return Promise.resolve([in1Old, in2]);
+        return new Promise((r) => { resolvePostSave = r; });
+      }
+    });
+    await mInSup.listResources('inbox');
+    mInSup.selected = in1Old;
+    const saveTask = mInSup.saveResource(in1Old, 'In1-new', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(inboxCalls, 2, 'P2-R23-02(a): post-save inbox GET must be in flight');
+
+    await mInSup.listResources('knowledge');
+    resolvePostSave([in1New, in2]);
+    assert.equal(await saveTask, true);
+    assert.deepEqual(mInSup.inbox.map((r) => r.title), ['In1-new', 'In2'], 'P2-R23-02(a): inbox cache updated after supersession');
+    assert.equal(mInSup.selected.title, 'In1-new', 'P2-R23-02(a): selected updated after supersession');
+    assert.deepEqual(mInSup.resourceRows.map((r) => r.title), ['In1-new', 'In2'], 'P2-R23-02(a): committed resourceRows updated after rejected knowledge navigation');
+  } finally {
+    stopClientTimers(mInSup);
+  }
+
+  // P2-R23-02(b): Inbox post-save GET held -> listResources('knowledge') SUCCEEDS -> inbox & selected update while kSnap identity preserved
+  const mInOk = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1New = makeRow('in-1', 'inbox', 'In1-new');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    const k1 = makeRow('k-1', 'knowledge', 'K1');
+    let inboxCalls = 0;
+    let resolvePostSave;
+    mInOk.repo = () => ({
+      save: async () => {},
+      knowledge: async () => [k1],
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return Promise.resolve([in1Old, in2]);
+        return new Promise((r) => { resolvePostSave = r; });
+      }
+    });
+    await mInOk.listResources('inbox');
+    mInOk.selected = in1Old;
+    const saveTask = mInOk.saveResource(in1Old, 'In1-new', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    await mInOk.listResources('knowledge');
+    const kSnap = mInOk.resourceRows;
+    resolvePostSave([in1New, in2]);
+    assert.equal(await saveTask, true);
+    assert.deepEqual(mInOk.inbox.map((r) => r.title), ['In1-new', 'In2'], 'P2-R23-02(b): inbox cache updated');
+    assert.equal(mInOk.selected.title, 'In1-new', 'P2-R23-02(b): selected updated');
+    assert.equal(mInOk.resourceRows, kSnap, 'P2-R23-02(b): loaded knowledge reference identity preserved');
+  } finally {
+    stopClientTimers(mInOk);
+  }
+
+  // P2-R23-03: Foreground listResources('inbox') shares inboxRead.change fence with refreshInboxSnapshot
+  const mFence = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const inOld = makeRow('in-1', 'inbox', 'In1-old');
+    const inNew = makeRow('in-1', 'inbox', 'In1-new');
+    let inboxCalls = 0;
+    let resolveStale;
+    mFence.repo = () => ({
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return new Promise((r) => { resolveStale = r; });
+        return Promise.resolve([inNew]);
+      }
+    });
+    const listTask = mFence.listResources('inbox');
+    mFence.event(JSON.stringify({ type: 'inbox', id: 'in-1' }));
+    await mFence.refreshInboxSnapshot(true);
+    assert.deepEqual(mFence.inbox.map((r) => r.title), ['In1-new']);
+    assert.deepEqual(mFence.resourceRows.map((r) => r.title), ['In1-new']);
+
+    resolveStale([inOld]);
+    await listTask;
+    assert.equal(inboxCalls, 2, 'P2-R23-03: reuses authoritative snapshot without redundant GET #3');
+    assert.deepEqual(mFence.inbox.map((r) => r.title), ['In1-new'], 'P2-R23-03: stale foreground GET cannot regress inbox cache');
+    assert.deepEqual(mFence.resourceRows.map((r) => r.title), ['In1-new'], 'P2-R23-03: stale foreground GET cannot regress resourceRows');
+  } finally {
+    stopClientTimers(mFence);
+  }
+});

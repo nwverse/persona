@@ -1464,6 +1464,10 @@ export class ClientModel {
   private committedResourceListKind: string = '';
   private committedResourceFiltered: boolean = false;
   private committedKnowledgeKind: string = '';
+  private committedKnowledgeSearchQuery: string | undefined = undefined;
+  private committedResourceEpoch: number = 0;
+  private committedFilteredRefreshSeq: number = 0;
+  private committedFilteredRefreshInFlight: number = 0;
   private resourceListSeq: number = 0;
   private resourceListBusy: boolean = false;
   private activeKnowledgeSearchQuery: string | undefined = undefined;
@@ -2187,6 +2191,9 @@ export class ClientModel {
     this.committedResourceListKind = '';
     this.committedResourceFiltered = false;
     this.committedKnowledgeKind = '';
+    this.committedKnowledgeSearchQuery = undefined;
+    this.committedResourceEpoch++;
+    this.committedFilteredRefreshSeq++;
     this.activeKnowledgeSearchQuery = undefined;
     this.resourceListSeq++;
     this.knowledgeCacheSeq++;
@@ -3662,7 +3669,10 @@ export class ClientModel {
             }
           }
         }
-        if (type === 'inbox') this.inboxRead.change++;
+        if (type === 'inbox') {
+          this.inboxRead.change++;
+          this.repository?.invalidateInFlightGets?.('/api/v1/inbox');
+        }
         if (type === 'todo' || type === 'todos' || type === 'task' || type === 'tasks') {
           this.todoRead.change++;
           this.repository?.invalidateInFlightGets?.('/api/v1/todos');
@@ -5894,6 +5904,11 @@ export class ClientModel {
     if (!this.connected || this.demo) return this.todos;
     await this.refreshPhoneList('todo', this.repo(), this.generation, this.scope(), force);
     return this.todos;
+  }
+  async refreshInboxSnapshot(force: boolean = true): Promise<ResourceRow[]> {
+    if (!this.connected || this.demo) return this.inbox;
+    await this.refreshPhoneList('inbox', this.repo(), this.generation, this.scope(), force);
+    return this.inbox;
   }
   phoneTodoBadge(): number {
     if (!this.connected) return 0;
@@ -8250,11 +8265,19 @@ export class ClientModel {
     // A refresh failure cannot turn an acknowledged approval into another sendable decision.
     try { await this.loadChat(row); } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); }
   }
-  private commitResourceRows(rows: ResourceRow[], kind: string, filtered: boolean, knowledgeKind: string = ''): void {
+  private commitResourceRows(
+    rows: ResourceRow[],
+    kind: string,
+    filtered: boolean,
+    knowledgeKind: string = '',
+    query: string | undefined = undefined
+  ): void {
     this.resourceRows = rows;
     this.committedResourceListKind = kind;
     this.committedResourceFiltered = filtered;
     this.committedKnowledgeKind = kind === 'knowledge' ? knowledgeKind : '';
+    this.committedKnowledgeSearchQuery = kind === 'knowledge' && filtered ? query : undefined;
+    this.committedResourceEpoch++;
   }
   private reconcileCommittedResourceRows(kind: string, rows: readonly ResourceRow[], knowledgeKind: string = ''): void {
     if (this.committedResourceListKind === kind && !this.committedResourceFiltered &&
@@ -8262,28 +8285,22 @@ export class ClientModel {
       this.resourceRows = rows.slice();
       return;
     }
+    if (kind === 'knowledge' && this.committedResourceListKind === 'knowledge' && this.committedResourceFiltered) {
+      return;
+    }
     if (!this.resourceRows.some((item: ResourceRow) => item.kind === kind)) return;
     const byKey = new Map<string, ResourceRow>();
     for (const item of rows) byKey.set(item.key(), item);
     let changed = false;
-    const next: ResourceRow[] = [];
-    const pruneMissing = this.committedResourceListKind === kind && this.committedResourceFiltered &&
-      (kind !== 'knowledge' || this.committedKnowledgeKind === knowledgeKind);
-    for (const item of this.resourceRows) {
-      if (item.kind !== kind) {
-        next.push(item);
-        continue;
-      }
+    const next = this.resourceRows.map((item: ResourceRow) => {
+      if (item.kind !== kind) return item;
       const updated = byKey.get(item.key());
-      if (updated) {
-        if (updated !== item) changed = true;
-        next.push(updated);
-      } else if (pruneMissing) {
+      if (updated && updated !== item) {
         changed = true;
-      } else {
-        next.push(item);
+        return updated;
       }
-    }
+      return item;
+    });
     if (changed) this.resourceRows = next;
   }
   async listResources(kind: string): Promise<void> {
@@ -8293,48 +8310,45 @@ export class ClientModel {
     this.activeResourceListKind = kind;
     this.activeKnowledgeSearchQuery = undefined;
     try {
-      if (kind === 'todo') {
+      if (kind === 'todo' || kind === 'inbox') {
         if (this.demo) {
-          const rows = await this.repo().todos();
+          const rows = kind === 'todo' ? await this.repo().todos() : await this.repo().inbox();
           if (!this.owns(generation, scope) || this.resourceListSeq !== listSeq) return;
-          this.commitResourceRows(rows, 'todo', false);
-          this.todos = rows;
+          this.commitResourceRows(rows, kind, false);
+          if (kind === 'todo') this.todos = rows;
+          else this.inbox = rows;
         } else {
+          const readState = kind === 'todo' ? this.todoRead : this.inboxRead;
           let attempts = 0;
           while (this.owns(generation, scope) && this.resourceListSeq === listSeq && attempts < 3) {
             attempts++;
-            const change = this.todoRead.change;
-            const rows = await this.refreshTodosSnapshot(true);
+            const change = readState.change;
+            const rows = kind === 'todo' ? await this.refreshTodosSnapshot(true) : await this.refreshInboxSnapshot(true);
             if (!this.owns(generation, scope) || this.resourceListSeq !== listSeq) return;
-            if (this.todoRead.change === change) {
-              this.commitResourceRows(rows, 'todo', false);
+            if (readState.change === change) {
+              this.commitResourceRows(rows, kind, false);
               break;
             }
-            if (this.todoRead.snapshot === JSON.stringify([generation, scope, this.todoRead.change])) {
-              this.commitResourceRows(this.todos, 'todo', false);
+            if (readState.snapshot === JSON.stringify([generation, scope, readState.change])) {
+              this.commitResourceRows(kind === 'todo' ? this.todos : this.inbox, kind, false);
               break;
             }
           }
         }
       } else {
         const kKind = this.knowledgeKind;
-        const kSeq = kind === 'knowledge' ? ++this.knowledgeCacheSeq : 0;
+        const kSeq = ++this.knowledgeCacheSeq;
         let rows: ResourceRow[];
-        if (kind === 'knowledge') {
-          this.knowledgeCacheInFlight++;
-          try {
-            rows = await this.repo().knowledge(kKind);
-          } finally {
-            this.knowledgeCacheInFlight = Math.max(0, this.knowledgeCacheInFlight - 1);
-          }
-          this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kKind, kSeq);
-        } else {
-          rows = await this.repo().inbox();
+        this.knowledgeCacheInFlight++;
+        try {
+          rows = await this.repo().knowledge(kKind);
+        } finally {
+          this.knowledgeCacheInFlight = Math.max(0, this.knowledgeCacheInFlight - 1);
         }
+        this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kKind, kSeq);
         if (!this.owns(generation, scope) || this.resourceListSeq !== listSeq) return;
-        if (kind === 'knowledge' && this.knowledgeKind !== kKind) return;
-        this.commitResourceRows(rows, kind, false, kind === 'knowledge' ? kKind : '');
-        if (kind !== 'knowledge') this.inbox = rows;
+        if (this.knowledgeKind !== kKind) return;
+        this.commitResourceRows(rows, 'knowledge', false, kKind);
       }
     } catch (error) { if (this.owns(generation, scope) && this.resourceListSeq === listSeq) this.failure(error as Error); }
     finally {
@@ -8356,7 +8370,7 @@ export class ClientModel {
   private async refreshInboxAfterSupersededMutation(generation: number, scope: string, target: string): Promise<void> {
     if (!this.connected || this.demo) return;
     try {
-      await this.refreshPhoneList('inbox', this.repo(), generation, scope, true);
+      await this.refreshInboxSnapshot(true);
     } catch (error) {
       if (this.owns(generation, scope) && this.target() === target) {
         this.failure(error as Error);
@@ -8365,7 +8379,10 @@ export class ClientModel {
   }
   private async reconcileActiveResourceAfterMutation(kind: string, generation: number, scope: string, target: string): Promise<void> {
     if (kind === 'todo') this.todoRead.change++;
-    else if (kind === 'inbox') this.inboxRead.change++;
+    else if (kind === 'inbox') {
+      this.inboxRead.change++;
+      this.repository?.invalidateInFlightGets?.('/api/v1/inbox');
+    }
     const activeKind = this.activeResourceListKind;
     if (activeKind === '' || activeKind === kind) {
       if (kind === 'knowledge' && this.activeKnowledgeSearchQuery !== undefined) {
@@ -8411,6 +8428,34 @@ export class ClientModel {
       this.knowledgeCacheInFlight = Math.max(0, this.knowledgeCacheInFlight - 1);
     }
   }
+  private async revalidateCommittedKnowledgeSearch(generation: number, scope: string, target: string): Promise<void> {
+    if (this.committedResourceListKind !== 'knowledge' || !this.committedResourceFiltered ||
+      this.committedKnowledgeSearchQuery === undefined) {
+      return;
+    }
+    const query = this.committedKnowledgeSearchQuery;
+    const kKind = this.committedKnowledgeKind || this.knowledgeKind;
+    const epoch = this.committedResourceEpoch;
+    const seq = ++this.committedFilteredRefreshSeq;
+    this.committedFilteredRefreshInFlight++;
+    try {
+      const rows = await this.repo().knowledge(kKind, query);
+      if (!this.owns(generation, scope)) return;
+      if (this.committedResourceEpoch !== epoch || this.committedFilteredRefreshSeq !== seq) return;
+      if (this.committedResourceListKind !== 'knowledge' || !this.committedResourceFiltered ||
+        this.committedKnowledgeKind !== kKind || this.committedKnowledgeSearchQuery !== query) {
+        return;
+      }
+      this.resourceRows = rows;
+    } catch (error) {
+      if (this.owns(generation, scope) && this.target() === target &&
+        this.committedResourceEpoch === epoch && this.committedFilteredRefreshSeq === seq) {
+        this.failure(error as Error);
+      }
+    } finally {
+      this.committedFilteredRefreshInFlight = Math.max(0, this.committedFilteredRefreshInFlight - 1);
+    }
+  }
   private async reconcileAfterSave(row: ResourceRow, generation: number, scope: string, target: string): Promise<void> {
     const selectedSeq = ++this.selectedRefreshSeq;
     await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
@@ -8420,6 +8465,15 @@ export class ClientModel {
         this.activeKnowledgeSearchQuery === undefined;
       if (!unfilteredActive) {
         await this.refreshUnfilteredKnowledgeCache(generation, scope, target, this.knowledgeKind);
+      }
+      if (this.owns(generation, scope) && this.committedResourceListKind === 'knowledge' &&
+        this.committedResourceFiltered && this.committedKnowledgeSearchQuery !== undefined) {
+        const activeFilteredSameQuery =
+          (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
+          this.activeKnowledgeSearchQuery === this.committedKnowledgeSearchQuery;
+        if (!activeFilteredSameQuery) {
+          await this.revalidateCommittedKnowledgeSearch(generation, scope, target);
+        }
       }
       return;
     }
@@ -8453,9 +8507,12 @@ export class ClientModel {
       const repo = this.repo(); await repo.remove(row);
       if (!this.owns(generation, scope)) return false;
       let needsKnowledgeCacheReplacement = false;
+      let needsFilteredSearchReplacement = false;
       if (row.kind === 'knowledge') {
         needsKnowledgeCacheReplacement = this.knowledgeCacheInFlight > 0;
+        needsFilteredSearchReplacement = this.committedFilteredRefreshInFlight > 0;
         this.knowledgeCacheSeq++;
+        this.committedFilteredRefreshSeq++;
         this.knowledge = this.knowledge.filter((item: ResourceRow) => item.key() !== row.key());
         this.indexKnowledgeArchive(this.knowledge, this.knowledgeKind);
       } else if (row.kind === 'inbox') {
@@ -8475,6 +8532,16 @@ export class ClientModel {
           this.activeKnowledgeSearchQuery === undefined;
         if (!unfilteredActive) {
           await this.refreshUnfilteredKnowledgeCache(generation, scope, target, this.knowledgeKind);
+        }
+      }
+      if (needsFilteredSearchReplacement && this.owns(generation, scope) &&
+        this.committedResourceListKind === 'knowledge' && this.committedResourceFiltered &&
+        this.committedKnowledgeSearchQuery !== undefined) {
+        const activeFilteredSameQuery =
+          (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
+          this.activeKnowledgeSearchQuery === this.committedKnowledgeSearchQuery;
+        if (!activeFilteredSameQuery) {
+          await this.revalidateCommittedKnowledgeSearch(generation, scope, target);
         }
       }
       return this.owns(generation, scope) && this.target() === target;
@@ -9465,7 +9532,7 @@ export class ClientModel {
         this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kind, kSeq);
       }
       if (this.owns(generation, scope) && this.knowledgeKind === kind && this.resourceListSeq === listSeq) {
-        this.commitResourceRows(rows, 'knowledge', !isUnfiltered, kind);
+        this.commitResourceRows(rows, 'knowledge', !isUnfiltered, kind, isUnfiltered ? undefined : query);
       }
     } catch (error) {
       if (this.owns(generation, scope) && this.knowledgeKind === kind && this.resourceListSeq === listSeq) this.failure(error as Error);
