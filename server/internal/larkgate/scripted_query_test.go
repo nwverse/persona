@@ -26,7 +26,7 @@ func TestScriptedQueryDenialScope(t *testing.T) {
 		{name: "preserved flow", command: `ol GET "/items/$id"`, preserve: true, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v := ClassifyLarkRelaxed(tc.command, cfg.Gates, "", nil, false)
+			v := ClassifyLarkRelaxed(tc.command, cfg.Gates, "", nil, nil, false)
 			reason := ScriptedQueryDenial(tc.command, v, cfg, tc.write, tc.preserve, i18n.En)
 			if got := reason != ""; got != tc.want {
 				t.Fatalf("denial = %v (%q), want %v; verdict=%+v", got, reason, tc.want, v)
