@@ -91,12 +91,15 @@ func TestJournalWithoutOriginRetriesOnlyUnfinishedWork(t *testing.T) {
 					found, got.Finalized, finished, revoked, retry, len(p.deliveries()), err)
 			}
 		}
+		// Observe the journal at successive retry boundaries on the fake clock.
+		ticks := time.NewTicker(resultRetryDelay)
+		defer ticks.Stop()
 		check(1, 0, true)
-		time.Sleep(time.Minute)
+		<-ticks.C
 		check(2, 1, true)
-		time.Sleep(time.Minute)
+		<-ticks.C
 		check(2, 2, false)
-		time.Sleep(time.Minute)
+		<-ticks.C
 		check(2, 2, false)
 	})
 }
