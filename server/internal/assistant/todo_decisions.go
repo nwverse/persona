@@ -309,6 +309,7 @@ func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interact
 		s.signal(superviseSignal{Todo: todoID, Kind: sigOwnerWords, Key: ownerwait.CardAnswerWakeKey(ix.ID),
 			Detail: "The owner answered the task's ask_user card."})
 	}
+	s.observeRecoveryCard(ctx, ix, status, r)
 	todo, ok := askround.DecisionTodo(ix, r, status)
 	if !ok {
 		return
@@ -566,4 +567,17 @@ func (s *Service) withTodoDecisionsForAgent(ctx context.Context, todoID, agent, 
 		return agentprompt.WithContext(agent, text, c)
 	}
 	return text
+}
+
+// Permission and plan cards carry a session instead of a question binding.
+// A newer assignment must never inherit an older card.
+func (s *Service) observeRecoveryCard(ctx context.Context, ix proto.Interaction, status string, r proto.Resolution) {
+	if ix.TodoID == "" && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan || ix.Kind == proto.IxElicitation) {
+		if t, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID); ok {
+			if at := taskRepositoryAgentLinkedAt(t, ix.MachineID, ix.SessionID); !at.IsZero() && !at.After(ix.CreatedAt) {
+				ix.TodoID = wireids.TodoID(t.ID)
+			}
+		}
+	}
+	s.autopull.ObserveCard(ix, status, r)
 }
