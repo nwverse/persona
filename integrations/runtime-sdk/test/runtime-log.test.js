@@ -17,6 +17,9 @@ test('matches the slog connected event after #35985', () => {
   const dsh = 'level=INFO msg="runtime connected" event=connected runtime=dsh '
     + 'serial=3 detail=0.4.2'
   assert.ok(runtimeConnectedPattern('dsh', '0.4.2').test(dsh))
+  // Attribute order must not matter.
+  const reordered = 'msg="runtime connected" detail=0.4.2 serial=3 runtime=dsh event=connected'
+  assert.ok(runtimeConnectedPattern('dsh', '0.4.2').test(reordered))
 })
 
 test('does not match a different runtime or a version prefix', () => {

@@ -20,9 +20,11 @@ export function runtimeConnectedPattern(runtime, version) {
   const rt = escapeRegExp(runtime)
   const ver = escapeRegExp(version)
   const legacy = `runtime ${rt} ${ver} #\\d+ connected`
-  // `detail=<version>` is the last attribute of the connected event; the
-  // trailing lookahead stops a prerelease suffix of a different version from
-  // matching on a prefix (e.g. 1.0.0 must not match detail=1.0.0-rc1).
-  const slog = `msg="runtime connected"[^\\n]*?runtime=${rt}[^\\n]*?detail=${ver}(?=\\s|$)`
+  // Order-independent attribute match. The version lookahead stops a
+  // prerelease suffix of a different version from matching on a prefix
+  // (e.g. 1.0.0 must not match detail=1.0.0-rc1).
+  const slog = `msg="runtime connected"`
+    + `(?=[^\\n]*\\bruntime=${rt}(?:\\s|$))`
+    + `(?=[^\\n]*\\bdetail=${ver}(?:\\s|$))`
   return new RegExp(`(?:${legacy}|${slog})`)
 }
