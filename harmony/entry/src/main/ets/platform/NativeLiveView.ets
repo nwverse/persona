@@ -250,6 +250,7 @@ export class NativeLiveView {
   private meetingCleanupPending: boolean = false;
   private meetingPrivacySeq: number = 0;
   private meetingRevokedSeqByKey: Map<string, number> = new Map<string, number>();
+  private meetingRevocationEvictedWatermark: number = 0;
   private inFlightMeetingOwner: string = '';
   private inFlightMeetingId: string = '';
   private publishedMeetingAtMs: number = 0;
@@ -270,6 +271,7 @@ export class NativeLiveView {
   private swarmCleanupPending: boolean = false;
   private swarmPrivacySeq: number = 0;
   private swarmRevokedSeqByKey: Map<string, number> = new Map<string, number>();
+  private swarmRevocationEvictedWatermark: number = 0;
   private swarmIntentKind: 'none' | 'publish' | 'stop_all' | 'stop_hub' = 'none';
   private swarmIntentHub: string = '';
   private swarmIntentState: SwarmLiveState = emptySwarmLiveState(false);
@@ -742,7 +744,13 @@ export class NativeLiveView {
     this.meetingRevokedSeqByKey.set(key, revSeq);
     if (this.meetingRevokedSeqByKey.size > 64) {
       const oldest = this.meetingRevokedSeqByKey.keys().next();
-      if (!oldest.done) this.meetingRevokedSeqByKey.delete(oldest.value);
+      if (!oldest.done) {
+        const evictedSeq = this.meetingRevokedSeqByKey.get(oldest.value);
+        if (evictedSeq !== undefined) {
+          this.meetingRevocationEvictedWatermark = Math.max(this.meetingRevocationEvictedWatermark, evictedSeq);
+        }
+        this.meetingRevokedSeqByKey.delete(oldest.value);
+      }
     }
     if (this.meetingActive && this.publishedMeetingOwner === owner && this.meetingState.meetingId === meetingId) {
       this.publishedMeetingRawLockDetails = false;
@@ -752,7 +760,10 @@ export class NativeLiveView {
   private isMeetingRawDisclosureAllowed(owner: string, meetingId: string, capturedRawLock: boolean, capturedPrivacySeq: number): boolean {
     if (!capturedRawLock) return false;
     const revSeq = this.meetingRevokedSeqByKey.get(`${owner}\u0000${meetingId}`);
-    return revSeq === undefined || capturedPrivacySeq > revSeq;
+    if (revSeq !== undefined) {
+      return capturedPrivacySeq > revSeq;
+    }
+    return capturedPrivacySeq > this.meetingRevocationEvictedWatermark;
   }
 
   private recordSwarmRevocation(owner: string, swarmId: string): void {
@@ -762,7 +773,13 @@ export class NativeLiveView {
     this.swarmRevokedSeqByKey.set(key, revSeq);
     if (this.swarmRevokedSeqByKey.size > 64) {
       const oldest = this.swarmRevokedSeqByKey.keys().next();
-      if (!oldest.done) this.swarmRevokedSeqByKey.delete(oldest.value);
+      if (!oldest.done) {
+        const evictedSeq = this.swarmRevokedSeqByKey.get(oldest.value);
+        if (evictedSeq !== undefined) {
+          this.swarmRevocationEvictedWatermark = Math.max(this.swarmRevocationEvictedWatermark, evictedSeq);
+        }
+        this.swarmRevokedSeqByKey.delete(oldest.value);
+      }
     }
     if (this.swarmActive && this.publishedSwarmOwner === owner && this.swarmState.swarmId === swarmId) {
       this.publishedSwarmRawLockDetails = false;
@@ -772,7 +789,10 @@ export class NativeLiveView {
   private isSwarmRawDisclosureAllowed(owner: string, swarmId: string, capturedRawLock: boolean, capturedPrivacySeq: number): boolean {
     if (!capturedRawLock) return false;
     const revSeq = this.swarmRevokedSeqByKey.get(`${owner}\u0000${swarmId}`);
-    return revSeq === undefined || capturedPrivacySeq > revSeq;
+    if (revSeq !== undefined) {
+      return capturedPrivacySeq > revSeq;
+    }
+    return capturedPrivacySeq > this.swarmRevocationEvictedWatermark;
   }
 
   /** Derives and publishes Meeting LiveView (`id = 7003`) from calendar/schedule entries. */

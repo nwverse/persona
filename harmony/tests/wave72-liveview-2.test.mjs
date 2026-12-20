@@ -1910,3 +1910,158 @@ test('Wave 72 R7: monotonic identity-scoped revocation across stale native commi
   await lvFlight.setLockDetails(true);
   assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
 });
+
+test('Wave 72 R8: revocation eviction watermark, direct schedule missing/null isPrivate & pwd/passcode redaction', async () => {
+  const now = 1_700_000_000_000;
+
+  // 1. R7-P1-01: bounded 64-entry map eviction watermark preserves revocation for suspended initial start
+  for (const kind of ['meeting', 'swarm']) {
+    resetMock();
+    const lv = new NativeLiveView();
+    lv.enabled = true;
+    lv.lockDetails = true;
+    const id = kind === 'meeting' ? MEETING_LIVE_VIEW_ID : SWARM_LIVE_VIEW_ID;
+    const targetId = kind === 'meeting' ? 'm-evict-orig' : 's-evict-orig';
+    const finalId = kind === 'meeting' ? 'm-evict-64' : 's-evict-64';
+    const secretTitle = kind === 'meeting' ? 'Evicted Secret Call' : 'Evicted Secret Swarm';
+
+    let startEntered;
+    const startEnteredP = new Promise((r) => { startEntered = r; });
+    let releaseStart;
+    liveState.onStartEntered = () => startEntered();
+    liveState.delayStartLiveView = new Promise((r) => { releaseStart = r; });
+
+    const origStart = kind === 'meeting'
+      ? lv.startOrUpdateMeeting({ phase: 'live', meetingId: targetId, title: secretTitle, provider: 'Zoom', startsAtMs: now - 60_000, elapsedMs: 60_000, autoJoinEnabled: false, participantCount: 2, lockDetails: true }, now, 'hub-a', 'mgr-a')
+      : lv.startOrUpdateSwarm({ phase: 'active', swarmId: targetId, title: secretTitle, machine: 'mac', session: 's1', workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true }, now, 'hub-a', 'mgr-a');
+    await startEnteredP;
+
+    // Revoke original identity, then push 65 distinct additional revocations to force eviction past 64
+    const pending = [origStart];
+    pending.push(kind === 'meeting'
+      ? lv.startOrUpdateMeeting({ phase: 'live', meetingId: targetId, title: secretTitle, provider: 'Zoom', startsAtMs: now - 60_000, elapsedMs: 65_000, autoJoinEnabled: false, participantCount: 2, lockDetails: false }, now, 'hub-a', 'mgr-a')
+      : lv.startOrUpdateSwarm({ phase: 'active', swarmId: targetId, title: secretTitle, machine: 'mac', session: 's1', workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: false }, now, 'hub-a', 'mgr-a'));
+
+    // Fail the final replacement on both startLiveView and updateLiveView
+    const isFinalTarget = (view) => {
+      const params = view?.liveViewData?.primary?.layoutData?.abilityParameters;
+      return kind === 'meeting' ? params?.meetingId === finalId : params?.swarmId === finalId;
+    };
+    liveState.startErrorCode = 1003500099;
+    liveState.startErrorPredicate = isFinalTarget;
+    liveState.updateErrorCode = 1003500099;
+    liveState.updateErrorPredicate = isFinalTarget;
+
+    for (let i = 0; i < 65; i++) {
+      const eid = kind === 'meeting' ? `m-evict-${i}` : `s-evict-${i}`;
+      pending.push(kind === 'meeting'
+        ? lv.startOrUpdateMeeting({ phase: 'upcoming', meetingId: eid, title: `Evict ${i}`, provider: 'Meet', startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 1, lockDetails: false }, now, 'hub-a', 'mgr-a')
+        : lv.startOrUpdateSwarm({ phase: 'active', swarmId: eid, title: `Evict ${i}`, machine: 'mac', session: 's1', workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: false }, now, 'hub-a', 'mgr-a'));
+    }
+
+    releaseStart();
+    liveState.delayStartLiveView = null;
+    await Promise.all(pending);
+
+    const view = liveState.nativeViews.get(id);
+    if (view) {
+      assert.doesNotMatch(JSON.stringify(view), new RegExp(secretTitle), `${kind} evicted revocation must not leave raw original view visible`);
+    }
+
+    const updatesBeforeToggle = liveState.updated.length;
+    await lv.setLockDetails(false);
+    await lv.setLockDetails(true);
+    const postToggleView = liveState.nativeViews.get(id);
+    if (postToggleView) {
+      assert.doesNotMatch(JSON.stringify(postToggleView), new RegExp(secretTitle), `${kind} global false->true must not restore evicted raw content`);
+    }
+    assert.doesNotMatch(JSON.stringify(liveState.updated.slice(updatesBeforeToggle)), new RegExp(secretTitle));
+
+    // A fresh authoritative public publish (privacySeq > watermark) must still succeed unredacted
+    const freshTitle = kind === 'meeting' ? 'Fresh Authorized Call' : 'Fresh Authorized Swarm';
+    assert.equal(await (kind === 'meeting'
+      ? lv.startOrUpdateMeeting({ phase: 'upcoming', meetingId: 'm-fresh-after-evict', title: freshTitle, provider: 'Zoom', startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 2, lockDetails: true }, now, 'hub-a', 'mgr-a')
+      : lv.startOrUpdateSwarm({ phase: 'active', swarmId: 's-fresh-after-evict', title: freshTitle, machine: 'mac', session: 's1', workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true }, now, 'hub-a', 'mgr-a')), true);
+    assert.match(JSON.stringify(liveState.nativeViews.get(id)), new RegExp(freshTitle));
+  }
+
+  // 2. R7-P1-02: direct deriveMeetingLiveStateFromSchedule & syncMeetingsFromSchedule WITHOUT projectOverviewMeetingsForLiveView
+  for (const privacyVal of [undefined, null]) {
+    const liveEntry = { id: 'm-raw-live', title: 'Missing Meta Live', provider: 'Zoom', startMs: now - 60_000, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false };
+    const upEntry = { id: 'm-raw-up', title: 'Missing Meta Upcoming', provider: 'Zoom', startMs: now + 1_800_000, endMs: now + 3_600_000, allDay: false, autoJoinEnabled: false };
+    if (privacyVal === null) {
+      liveEntry.isPrivate = null;
+      upEntry.isPrivate = null;
+    }
+    assert.equal(deriveMeetingLiveStateFromSchedule([liveEntry], true, now).lockDetails, false);
+    assert.equal(deriveMeetingLiveStateFromSchedule([upEntry], true, now).lockDetails, false);
+  }
+
+  // Publish explicitly public M1, then call syncMeetingsFromSchedule directly with missing/null isPrivate -> redacted, never restored on false->true
+  for (const mode of ['missing', 'null']) {
+    resetMock();
+    const lv = new NativeLiveView();
+    lv.enabled = true;
+    lv.lockDetails = true;
+    assert.equal(await lv.syncMeetingsFromSchedule([
+      { id: 'm1', title: 'Explicit Public M1', provider: 'Zoom', startMs: now - 60_000, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], now, 'hub-a', 'mgr-a'), true);
+    assert.match(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Explicit Public M1/);
+
+    const revokedEntry = { id: 'm1', title: 'Explicit Public M1', provider: 'Zoom', startMs: now - 60_000, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false };
+    if (mode === 'null') revokedEntry.isPrivate = null;
+    assert.equal(await lv.syncMeetingsFromSchedule([revokedEntry], now, 'hub-a', 'mgr-a'), true);
+    assert.doesNotMatch(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Explicit Public M1|Zoom/);
+
+    const updatesBefore = liveState.updated.length;
+    await lv.setLockDetails(false);
+    await lv.setLockDetails(true);
+    assert.doesNotMatch(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Explicit Public M1|Zoom/);
+    assert.doesNotMatch(JSON.stringify(liveState.updated.slice(updatesBefore)), /Explicit Public M1|Zoom/);
+
+    // Explicit isPrivate: false re-authorizes disclosure
+    assert.equal(await lv.syncMeetingsFromSchedule([
+      { id: 'm1', title: 'Explicit Public M1', provider: 'Zoom', startMs: now - 60_000, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], now, 'hub-a', 'mgr-a'), true);
+    assert.match(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Explicit Public M1/);
+  }
+
+  // 3. R7-P2-01: Zoom URL with pwd and passcode redacted in titles, providers, route IDs, and lock-screen text
+  const credSamples = [
+    { raw: 'https://zoom.us/j/123456789?pwd=AbC123xyz', leak: 'AbC123xyz' },
+    { raw: 'Join passcode=987654 now', leak: '987654' },
+    { raw: 'https://meet.example.com/room?meeting_passcode=PassCode77', leak: 'PassCode77' }
+  ];
+  for (const sample of credSamples) {
+    const mTitle = buildMeetingLiveViewSpec({
+      phase: 'live', meetingId: 'm-cred', title: sample.raw, provider: 'Zoom',
+      startsAtMs: now - 60_000, elapsedMs: 60_000, autoJoinEnabled: false, participantCount: 2, lockDetails: true
+    }, meetingStrings, now);
+    assert.equal(mTitle.pickupTitle, 'Scheduled meeting');
+    assert.doesNotMatch(JSON.stringify(mTitle), new RegExp(sample.leak));
+
+    const mProv = buildMeetingLiveViewSpec({
+      phase: 'live', meetingId: 'm-cred', title: 'Weekly Sync', provider: sample.raw,
+      startsAtMs: now - 60_000, elapsedMs: 60_000, autoJoinEnabled: false, participantCount: 2, lockDetails: true
+    }, meetingStrings, now);
+    assert.equal(mProv.pickupTitle, 'Scheduled meeting');
+    assert.doesNotMatch(JSON.stringify(mProv), new RegExp(sample.leak));
+
+    const mRoute = buildMeetingLiveViewSpec({
+      phase: 'upcoming', meetingId: sample.raw, title: 'Weekly Sync', provider: 'Zoom',
+      startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 2, lockDetails: true
+    }, meetingStrings, now);
+    assert.equal(mRoute.customAbilityParams?.meetingId, '');
+    assert.doesNotMatch(JSON.stringify(mRoute), new RegExp(sample.leak));
+
+    const sw = buildSwarmLiveViewSpec({
+      phase: 'active', swarmId: sample.raw, title: sample.raw, machine: 'mac', session: 's1',
+      workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true
+    }, swarmStrings, now);
+    assert.equal(sw.customAbilityParams?.title, 'Team run');
+    assert.equal(sw.customAbilityParams?.swarmId, '');
+    assert.doesNotMatch(JSON.stringify(sw), new RegExp(sample.leak));
+
+    assert.deepEqual(sanitizeLockScreenText(sample.raw), { text: '', redacted: true });
+  }
+});

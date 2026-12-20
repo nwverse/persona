@@ -793,7 +793,7 @@ export function sampleFleetState(phase: string, lockDetails: boolean, nowMs: num
 const LIVE_VIEW_SENSITIVE_PATTERNS: readonly RegExp[] = [
   /\b(?:(?:sk|pk)[-_]|(?:ghp|gho|ghs|glpat|xoxb|xoxp|AKIA|AIza)[-_]?)[A-Za-z0-9_-]{8,}/,
   /\bbearer\s+[A-Za-z0-9._\-]{8,}/i,
-  /(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|cookie))\s*[:=]\s*\S+/i,
+  /(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|passcode|pwd|cookie))\s*[:=]\s*\S+/i,
   /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i,
   /\bbypasspermissions\b/i,
   /\bssh(?::\/\/|\s+-[a-zA-Z]|\s+[^\s]+@)/i,
@@ -802,7 +802,7 @@ const LIVE_VIEW_SENSITIVE_PATTERNS: readonly RegExp[] = [
   /\bsecret_handoff\b|\bsecret_run\b/i,
   /---\s*a\/|\+\+\+\s*b\//,
   /\bsudo\s+|\brm\s+-rf\b/i,
-  /[?&][A-Za-z0-9_-]*(?:token|key|secret|sig|signature|auth|passwd|password)=[^&\s]+/i
+  /[?&][A-Za-z0-9_-]*(?:token|key|secret|sig|signature|auth|passwd|password|passcode|pwd)=[^&\s]+/i
 ];
 
 interface LiveViewSanitizedLabel {
@@ -1174,7 +1174,7 @@ export function deriveMeetingLiveStateFromSchedule(
       elapsedMs: Math.max(0, Math.floor(nowMs - startMs)),
       autoJoinEnabled: livePick.autoJoinEnabled,
       participantCount: 0,
-      lockDetails: lockDetails && !livePick.isPrivate
+      lockDetails: lockDetails && livePick.isPrivate === false
     };
   }
   const nextPick = soonPick || upcomingPick;
@@ -1188,7 +1188,7 @@ export function deriveMeetingLiveStateFromSchedule(
       elapsedMs: 0,
       autoJoinEnabled: nextPick.autoJoinEnabled,
       participantCount: 0,
-      lockDetails: lockDetails && !nextPick.isPrivate
+      lockDetails: lockDetails && nextPick.isPrivate === false
     };
   }
   return emptyMeetingLiveState(lockDetails);

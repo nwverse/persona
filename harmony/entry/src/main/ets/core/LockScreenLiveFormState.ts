@@ -58,9 +58,9 @@ const LOCKSCREEN_SENSITIVE_PATTERNS: readonly RegExp[] = [
   /---\s*a\/|\+\+\+\s*b\//,
   /\bsecret_handoff\b|\bsecret_run\b/i,
   /\bbearer\s+[A-Za-z0-9._\-]{8,}/i,
-  /(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd))\s*[:=]\s*\S+/i,
+  /(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|passcode|pwd))\s*[:=]\s*\S+/i,
   /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i,
-  /[?&][A-Za-z0-9_-]*(?:token|key|secret|sig|signature|auth|passwd|password)=[^&\s]+/i
+  /[?&][A-Za-z0-9_-]*(?:token|key|secret|sig|signature|auth|passwd|password|passcode|pwd)=[^&\s]+/i
 ];
 
 function readStr(map: Record<string, Object>, key: string): string {
