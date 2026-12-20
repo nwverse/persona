@@ -1468,6 +1468,16 @@ export class ClientModel {
   private committedResourceEpoch: number = 0;
   private committedFilteredRefreshSeq: number = 0;
   private committedFilteredRefreshInFlight: number = 0;
+  private filteredSearchPendingSeq: number = 0;
+  private filteredSearchPendingKind: string = '';
+  private filteredSearchPendingQuery: string = '';
+  private committedFilteredRecoveryAfterSeq: number = -1;
+  private committedFilteredRecoveryEpoch: number = -1;
+  private committedFilteredRecoveryGen: number = 0;
+  private committedFilteredRecoveryScope: string = '';
+  private committedFilteredRecoveryTarget: string = '';
+  private committedFilteredRecoveryKind: string = '';
+  private committedFilteredRecoveryQuery: string = '';
   private resourceListSeq: number = 0;
   private resourceListBusy: boolean = false;
   private activeKnowledgeSearchQuery: string | undefined = undefined;
@@ -2201,6 +2211,10 @@ export class ClientModel {
     this.committedKnowledgeSearchQuery = undefined;
     this.committedResourceEpoch++;
     this.committedFilteredRefreshSeq++;
+    this.filteredSearchPendingSeq = 0;
+    this.filteredSearchPendingKind = '';
+    this.filteredSearchPendingQuery = '';
+    this.clearFilteredSearchRecovery();
     this.activeKnowledgeSearchQuery = undefined;
     this.resourceListSeq++;
     this.knowledgeCacheSeq++;
@@ -8290,6 +8304,7 @@ export class ClientModel {
     this.committedKnowledgeKind = kind === 'knowledge' ? knowledgeKind : '';
     this.committedKnowledgeSearchQuery = kind === 'knowledge' && filtered ? query : undefined;
     this.committedResourceEpoch++;
+    this.clearFilteredSearchRecovery();
   }
   private reconcileCommittedResourceRows(kind: string, rows: readonly ResourceRow[], knowledgeKind: string = ''): void {
     if (this.committedResourceListKind === kind && !this.committedResourceFiltered &&
@@ -8553,6 +8568,9 @@ export class ClientModel {
         return;
       }
       this.resourceRows = rows;
+      if (this.committedFilteredRecoveryEpoch === epoch) {
+        this.clearFilteredSearchRecovery();
+      }
     } catch (error) {
       if (this.owns(generation, scope) && this.target() === target &&
         this.committedResourceEpoch === epoch && this.committedFilteredRefreshSeq === seq) {
@@ -8562,28 +8580,141 @@ export class ClientModel {
       this.committedFilteredRefreshInFlight = Math.max(0, this.committedFilteredRefreshInFlight - 1);
     }
   }
+  private armFilteredSearchRecovery(
+    afterSeq: number,
+    epoch: number,
+    generation: number,
+    scope: string,
+    target: string,
+    kind: string,
+    query: string
+  ): void {
+    if (afterSeq >= this.committedFilteredRecoveryAfterSeq ||
+      this.committedFilteredRecoveryEpoch !== epoch ||
+      this.committedFilteredRecoveryGen !== generation ||
+      this.committedFilteredRecoveryScope !== scope) {
+      this.committedFilteredRecoveryAfterSeq = afterSeq;
+      this.committedFilteredRecoveryEpoch = epoch;
+      this.committedFilteredRecoveryGen = generation;
+      this.committedFilteredRecoveryScope = scope;
+      this.committedFilteredRecoveryTarget = target;
+      this.committedFilteredRecoveryKind = kind;
+      this.committedFilteredRecoveryQuery = query;
+    }
+  }
+  private clearFilteredSearchRecovery(): void {
+    this.committedFilteredRecoveryAfterSeq = -1;
+    this.committedFilteredRecoveryEpoch = -1;
+    this.committedFilteredRecoveryGen = 0;
+    this.committedFilteredRecoveryScope = '';
+    this.committedFilteredRecoveryTarget = '';
+    this.committedFilteredRecoveryKind = '';
+    this.committedFilteredRecoveryQuery = '';
+  }
+  private async recoverDelegatedFilteredSearchIfNeeded(failedListSeq: number): Promise<void> {
+    const afterSeq = this.committedFilteredRecoveryAfterSeq;
+    if (afterSeq < 0 || failedListSeq <= afterSeq) return;
+    const epoch = this.committedFilteredRecoveryEpoch;
+    const gen = this.committedFilteredRecoveryGen;
+    const scope = this.committedFilteredRecoveryScope;
+    const target = this.committedFilteredRecoveryTarget;
+    const kind = this.committedFilteredRecoveryKind;
+    const query = this.committedFilteredRecoveryQuery;
+    if (!this.owns(gen, scope) ||
+      this.committedResourceEpoch !== epoch ||
+      this.committedResourceListKind !== 'knowledge' ||
+      !this.committedResourceFiltered ||
+      this.committedKnowledgeKind !== kind ||
+      this.committedKnowledgeSearchQuery !== query) {
+      this.clearFilteredSearchRecovery();
+      return;
+    }
+    const hasNewerPending = this.filteredSearchPendingSeq > afterSeq &&
+      this.filteredSearchPendingSeq === this.resourceListSeq &&
+      this.filteredSearchPendingKind === kind &&
+      this.filteredSearchPendingQuery === query;
+    if (hasNewerPending) return;
+    this.clearFilteredSearchRecovery();
+    await this.revalidateCommittedKnowledgeSearch(gen, scope, target);
+  }
+  private async ensurePostMutationFilteredKnowledgeSearch(
+    afterListSeq: number,
+    startEpoch: number,
+    startedSameFiltered: boolean,
+    generation: number,
+    scope: string,
+    target: string
+  ): Promise<void> {
+    if (!this.owns(generation, scope) ||
+      this.committedResourceEpoch !== startEpoch ||
+      this.committedResourceListKind !== 'knowledge' ||
+      !this.committedResourceFiltered ||
+      this.committedKnowledgeSearchQuery === undefined) {
+      return;
+    }
+    const query = this.committedKnowledgeSearchQuery;
+    const kind = this.committedKnowledgeKind || this.knowledgeKind;
+    const hasCurrentPending = this.filteredSearchPendingSeq > afterListSeq &&
+      this.filteredSearchPendingSeq === this.resourceListSeq &&
+      this.filteredSearchPendingKind === kind &&
+      this.filteredSearchPendingQuery === query;
+    const directFilteredFailed = startedSameFiltered &&
+      this.resourceListSeq === afterListSeq + 1 && !hasCurrentPending;
+    if (directFilteredFailed) return;
+    if (hasCurrentPending) {
+      this.armFilteredSearchRecovery(afterListSeq, startEpoch, generation, scope, target, kind, query);
+      return;
+    }
+    this.armFilteredSearchRecovery(afterListSeq, startEpoch, generation, scope, target, kind, query);
+    const revalSeq = this.committedFilteredRefreshSeq + 1;
+    const listSeqBefore = this.resourceListSeq;
+    await this.revalidateCommittedKnowledgeSearch(generation, scope, target);
+    if (!this.owns(generation, scope) || this.committedResourceEpoch !== startEpoch) return;
+    if (this.committedFilteredRecoveryAfterSeq !== afterListSeq ||
+      this.committedFilteredRecoveryEpoch !== startEpoch ||
+      this.committedFilteredRecoveryGen !== generation ||
+      this.committedFilteredRecoveryScope !== scope ||
+      this.committedFilteredRecoveryKind !== kind ||
+      this.committedFilteredRecoveryQuery !== query) {
+      return;
+    }
+    if (this.resourceListSeq > listSeqBefore || this.committedFilteredRefreshSeq > revalSeq) {
+      const stillHasCurrentPending = this.filteredSearchPendingSeq > afterListSeq &&
+        this.filteredSearchPendingSeq === this.resourceListSeq &&
+        this.filteredSearchPendingKind === kind &&
+        this.filteredSearchPendingQuery === query;
+      if (!stillHasCurrentPending) {
+        this.clearFilteredSearchRecovery();
+        await this.revalidateCommittedKnowledgeSearch(generation, scope, target);
+      }
+      return;
+    }
+    this.clearFilteredSearchRecovery();
+  }
   private async reconcileAfterSave(row: ResourceRow, generation: number, scope: string, target: string): Promise<void> {
     const selectedSeq = ++this.selectedRefreshSeq;
     const expectedPhoneChange = row.kind === 'todo' ? this.todoRead.change + 1 : (row.kind === 'inbox' ? this.inboxRead.change + 1 : 0);
     const postAckKnowledgeSeq = row.kind === 'knowledge' ? this.knowledgeCacheSeq : 0;
+    const postAckListSeq = this.resourceListSeq;
+    const postAckCommittedEpoch = this.committedResourceEpoch;
     const startedUnfilteredKnowledge = row.kind === 'knowledge' &&
       (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
       this.activeKnowledgeSearchQuery === undefined;
+    const startedSameFilteredKnowledge = row.kind === 'knowledge' &&
+      this.committedResourceListKind === 'knowledge' &&
+      this.committedResourceFiltered &&
+      this.committedKnowledgeSearchQuery !== undefined &&
+      (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
+      this.activeKnowledgeSearchQuery === this.committedKnowledgeSearchQuery;
     await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
     if (!this.owns(generation, scope)) return;
     if (row.kind === 'knowledge') {
       await this.ensurePostMutationKnowledgeCache(
         postAckKnowledgeSeq, startedUnfilteredKnowledge, generation, scope, target, this.knowledgeKind
       );
-      if (this.owns(generation, scope) && this.committedResourceListKind === 'knowledge' &&
-        this.committedResourceFiltered && this.committedKnowledgeSearchQuery !== undefined) {
-        const activeFilteredSameQuery =
-          (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
-          this.activeKnowledgeSearchQuery === this.committedKnowledgeSearchQuery;
-        if (!activeFilteredSameQuery) {
-          await this.revalidateCommittedKnowledgeSearch(generation, scope, target);
-        }
-      }
+      await this.ensurePostMutationFilteredKnowledgeSearch(
+        postAckListSeq, postAckCommittedEpoch, startedSameFilteredKnowledge, generation, scope, target
+      );
       return;
     }
     if (row.kind === 'todo' || row.kind === 'inbox') {
@@ -8636,9 +8767,17 @@ export class ClientModel {
       let needsKnowledgeCacheReplacement = false;
       let needsFilteredSearchReplacement = false;
       let postDeleteKnowledgeSeq = 0;
+      const postDeleteListSeq = this.resourceListSeq;
+      const postDeleteCommittedEpoch = this.committedResourceEpoch;
       const startedUnfilteredKnowledge = row.kind === 'knowledge' &&
         (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
         this.activeKnowledgeSearchQuery === undefined;
+      const startedSameFilteredKnowledge = row.kind === 'knowledge' &&
+        this.committedResourceListKind === 'knowledge' &&
+        this.committedResourceFiltered &&
+        this.committedKnowledgeSearchQuery !== undefined &&
+        (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
+        this.activeKnowledgeSearchQuery === this.committedKnowledgeSearchQuery;
       if (row.kind === 'knowledge') {
         needsKnowledgeCacheReplacement = this.knowledgeCacheInFlight > 0;
         needsFilteredSearchReplacement = this.committedFilteredRefreshInFlight > 0;
@@ -8664,15 +8803,10 @@ export class ClientModel {
           postDeleteKnowledgeSeq, startedUnfilteredKnowledge, generation, scope, target, this.knowledgeKind
         );
       }
-      if (needsFilteredSearchReplacement && this.owns(generation, scope) &&
-        this.committedResourceListKind === 'knowledge' && this.committedResourceFiltered &&
-        this.committedKnowledgeSearchQuery !== undefined) {
-        const activeFilteredSameQuery =
-          (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
-          this.activeKnowledgeSearchQuery === this.committedKnowledgeSearchQuery;
-        if (!activeFilteredSameQuery) {
-          await this.revalidateCommittedKnowledgeSearch(generation, scope, target);
-        }
+      if (needsFilteredSearchReplacement && this.owns(generation, scope)) {
+        await this.ensurePostMutationFilteredKnowledgeSearch(
+          postDeleteListSeq, postDeleteCommittedEpoch, startedSameFilteredKnowledge, generation, scope, target
+        );
       }
       return this.owns(generation, scope) && this.target() === target;
     } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); return false; }
@@ -9658,6 +9792,10 @@ export class ClientModel {
     if (isUnfiltered) {
       this.knowledgeCacheInFlight++;
       this.knowledgeCachePendingSeq = kSeq;
+    } else {
+      this.filteredSearchPendingSeq = listSeq;
+      this.filteredSearchPendingKind = kind;
+      this.filteredSearchPendingQuery = query;
     }
     let readFailed = false;
     try {
@@ -9675,13 +9813,21 @@ export class ClientModel {
       if (isUnfiltered) {
         this.knowledgeCacheInFlight = Math.max(0, this.knowledgeCacheInFlight - 1);
         if (this.knowledgeCachePendingSeq === kSeq) this.knowledgeCachePendingSeq = 0;
+      } else if (this.filteredSearchPendingSeq === listSeq) {
+        this.filteredSearchPendingSeq = 0;
+        this.filteredSearchPendingKind = '';
+        this.filteredSearchPendingQuery = '';
       }
       if (this.owns(generation, scope) && this.resourceListSeq === listSeq && this.resourceListBusy) {
         this.resourceListBusy = false;
         this.busy = false;
       }
-      if (isUnfiltered && readFailed) {
-        await this.recoverDelegatedKnowledgeCacheIfNeeded(kSeq);
+      if (readFailed) {
+        if (isUnfiltered) {
+          await this.recoverDelegatedKnowledgeCacheIfNeeded(kSeq);
+        } else {
+          await this.recoverDelegatedFilteredSearchIfNeeded(listSeq);
+        }
       }
     }
   }
