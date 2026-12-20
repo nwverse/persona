@@ -5,14 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -28,15 +25,10 @@ type SwitchAdmission struct {
 	validUntil, heldUntil time.Time
 }
 
+// StartsWork runs before aliases are rewritten. Only known reads and the
+// idle handshake may bypass admission, so new work methods default to guarded.
 func StartsWork(method string) bool {
-	switch method {
-	case "assistant.send", "assistant.warm", "assistant.segment.prepare", "assistant.segment.turn",
-		assistantwire.DeviceChannelStart, assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceSessionSendOnce,
-		"session.send", proto.MethodSessionSendUnseen, "session.queue.send_now", "session.a2a.send", "session.fork",
-		"session.keys", "session.answer", "session.resolve", "session.compact", "session.rewind":
-		return true
-	}
-	return devicewire.IsSessionStart(method)
+	return method != nodeproto.MethodUpdateCheckIdle && !resident.IsReadOnlyManagerEpochMethod(method)
 }
 
 func (a *SwitchAdmission) Enter() (func(), error) {

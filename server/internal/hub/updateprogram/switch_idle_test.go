@@ -11,6 +11,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func idleNodeInfo() proto.NodeInfo {
+	return proto.NodeInfo{MachineUID: "node", Capabilities: []string{nodeproto.NativeIdle}}
+}
+
 type switchProbePeer struct {
 	check func(map[string]string) map[string]any
 }
@@ -70,7 +74,7 @@ func TestPlannedSwitchRequiresSameFleetAndNativeProof(t *testing.T) {
 				if mode == "offline" || mode == "warm" {
 					return IdleSource{}
 				}
-				return NewIdleSource(peer, connected, "node", "owner", rows)
+				return NewIdleSource(peer, connected, idleNodeInfo(), "owner", "box", rows, nil)
 			}
 			if got := VerifyIdleRoster(func() []string { return roster }, source, func() bool { return false }, true); got != (mode == "quiet") {
 				t.Fatalf("%s authorized=%t", mode, got)
@@ -89,8 +93,47 @@ func TestPlannedSwitchPrecheckDoesNotHoldAdmission(t *testing.T) {
 		return map[string]any{"proof": "not-redeemed"}
 	}}
 	t0 := time.Now()
-	source := func(string) IdleSource { return NewIdleSource(peer, t0, "node", "owner", []proto.Session{}) }
+	source := func(string) IdleSource {
+		return NewIdleSource(peer, t0, idleNodeInfo(), "owner", "box", []proto.Session{}, nil)
+	}
 	if !VerifyIdleRoster(func() []string { return []string{"box"} }, source, func() bool { return false }, false) || checks != 1 {
 		t.Fatal("a speculative precheck must inspect once without reserving")
+	}
+}
+
+func TestPlannedSwitchSeparatesUnknownAndEmptyFleet(t *testing.T) {
+	for _, mode := range []string{"unreported", "disappeared", "joined", "busy", "empty"} {
+		t.Run(mode, func(t *testing.T) {
+			reads := 0
+			roster := func() []string {
+				reads++
+				if mode == "unreported" || reads > 1 && mode == "disappeared" {
+					return nil
+				}
+				if mode == "joined" && reads > 1 {
+					return []string{"new"}
+				}
+				return []string{}
+			}
+			got := VerifyIdleRoster(roster, func(string) IdleSource { return IdleSource{} }, func() bool { return mode == "busy" }, true)
+			if got != (mode == "empty") {
+				t.Errorf("authorized=%v", got)
+			}
+		})
+	}
+}
+
+func TestPlannedSwitchRequiresAdvertisedIdleProbe(t *testing.T) {
+	info := idleNodeInfo()
+	info.Capabilities = []string{nodeproto.NodeUpdateIdle, nodeproto.SessionHost}
+	peer := &switchProbePeer{check: func(map[string]string) map[string]any {
+		t.Error("sent a new RPC to an older node")
+		return nil
+	}}
+	source := func(string) IdleSource {
+		return NewIdleSource(peer, time.Time{}, info, "owner", "box", []proto.Session{}, nil)
+	}
+	if VerifyIdleRoster(func() []string { return []string{"box"} }, source, func() bool { return false }, true) {
+		t.Error("legacy readiness authorized handover")
 	}
 }

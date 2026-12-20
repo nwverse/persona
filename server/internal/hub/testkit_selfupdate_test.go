@@ -40,6 +40,7 @@ func updatingHub(t *testing.T, p *fakePublisher, channel string) (*Hub, *Machine
 	execs := func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(execd) }
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "ssh"})
 	m.online, m.listedOnce, m.info.MachineUID = true, true, "box"
+	m.info.Capabilities = []string{nodeproto.NativeIdle}
 	m.peer, _ = testRPCPair(t, nil, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 		var req map[string]string
 		if method != nodeproto.MethodUpdateCheckIdle || json.Unmarshal(raw, &req) != nil || req["machine_uid"] != "box" {
@@ -62,7 +63,9 @@ func setSessions(m *Machine, ss ...proto.Session) {
 
 func waitFor(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); <-poll.C {
 		if ok() {
 			return
 		}

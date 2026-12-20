@@ -103,6 +103,21 @@ func gz(b []byte) []byte {
 	return buf.Bytes()
 }
 
+func TestPlannedSwitchRequiresReportedEmptyFleet(t *testing.T) {
+	h := newTestHub(t)
+	if h.verifyIdleRoster(true) {
+		t.Fatal("no inventory report")
+	}
+	h.devices.upOpen = map[string]bool{h.devicesOwner(): true}
+	if !h.verifyIdleRoster(true) {
+		t.Fatal("stable, explicitly empty fleet blocked")
+	}
+	h.cfg.Machines = []MachineConfig{{ID: "missing"}}
+	if h.verifyIdleRoster(true) {
+		t.Fatal("missing configured peer")
+	}
+}
+
 func TestUpdateWithoutEdgeNeedsNativeProof(t *testing.T) {
 	for _, stage := range []string{"before install", "at watchdog start"} {
 		t.Run(stage, func(t *testing.T) {

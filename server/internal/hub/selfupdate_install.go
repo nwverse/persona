@@ -736,7 +736,7 @@ func (u *updater) healthURL() string {
 // without holding the turn"), so such a card does not hold the update back.
 func (h *Hub) updateBusy() []busyItem {
 	var out []busyItem
-	unwaited := h.unwaitedCards()
+	unwaited := updateprogram.UnwaitedCards(h.pendingInteractions())
 	for _, m := range h.machinesNow() {
 		if m.snapshot().Deploying {
 			out = append(out, busyItem{MachineID: m.cfg.ID, Machine: m.name(), Title: su(h.userLang(), "busy_redeploying"), Code: busyMachineRedeploying})
@@ -747,26 +747,6 @@ func (h *Hub) updateBusy() []busyItem {
 		list, archived := m.keptWhole()
 		out = updateprogram.AppendBlockers(out, m.cfg.ID, m.name(), info, m.cfg.Kind == "local", h.slot != nil,
 			h.slot != nil && !h.upd.nodesEnabled(), list, archived, unwaited, agentTitle)
-	}
-	return out
-}
-
-// unwaitedCards counts each session's authoritative pending cards (by machine and session): all of them, and those
-// that no live turn waits on and restart recovery restores without changing the decision. Display copies never make a
-// destination conversation block a restart on their own.
-func (h *Hub) unwaitedCards() map[[2]string][2]int {
-	out := map[[2]string][2]int{}
-	for _, ix := range h.pendingInteractions() {
-		if ix.MirrorOf != "" {
-			continue // restart interruption is counted from authoritative operations only
-		}
-		k := [2]string{ix.MachineID, ix.SessionID}
-		n := out[k]
-		n[0]++
-		if ix.UnwaitedAcrossRestart() {
-			n[1]++
-		}
-		out[k] = n
 	}
 	return out
 }
@@ -789,12 +769,28 @@ func (u *updater) nodeSigningConfigPath() string {
 
 // verifyIdleRoster checks the live fleet. Only the final check reserves admission.
 func (h *Hub) verifyIdleRoster(reserve bool) bool {
-	return updateprogram.VerifyIdleRoster(h.machinesNow, func(m *Machine) updateprogram.IdleSource {
+	roster := func() []*Machine {
+		ms := h.machinesNow()
+		for _, entry := range h.knownEntries() {
+			if h.machineByID(entry.ID) == nil {
+				return nil
+			}
+		}
+		if len(ms) == 0 {
+			if !h.devicesUp() {
+				return nil
+			}
+			return []*Machine{} // an explicit, reported empty fleet
+		}
+		return ms
+	}
+	return updateprogram.VerifyIdleRoster(roster, func(m *Machine) updateprogram.IdleSource {
+		cards := updateprogram.UnwaitedCards(h.pendingInteractions())
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if !m.online || !m.listedOnce || time.Now().Before(m.warmUntil) {
 			return updateprogram.IdleSource{}
 		}
-		return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.info.MachineUID, m.owner, m.sessions)
+		return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.info, m.owner, m.cfg.ID, m.sessions, cards)
 	}, func() bool { return len(h.updateBusy()) != 0 }, reserve)
 }

@@ -24,26 +24,40 @@ type IdleSource struct {
 	uid, owner string
 }
 
-func NewIdleSource(peer idlePeer, connected time.Time, uid, owner string, rows []proto.Session) IdleSource {
-	if peer == nil || !reflect.TypeOf(peer).Comparable() || uid == "" || slices.ContainsFunc(rows, proto.BlocksPlannedSwitch) {
+// NewIdleSource only uses the new RPC on a peer announcing NativeIdle.
+// Legacy nodes continue serving normally. Defer planned release until they
+// can attest to native activity and guard admission, even with update_busy=false.
+func NewIdleSource(peer idlePeer, connected time.Time, info proto.NodeInfo, owner, mid string, rows []proto.Session, cards map[[2]string][2]int) IdleSource {
+	if peer == nil || !reflect.TypeOf(peer).Comparable() || info.MachineUID == "" || !slices.Contains(info.Capabilities, nodeproto.NativeIdle) {
 		return IdleSource{}
+	}
+	for _, row := range rows {
+		// Clear only the Hub's card projection on this copy. Native activity,
+		// queued work, uncertain states and actual waiting prompts still block.
+		if row.State == proto.StateNeedsYou && waitsOnlyUnwaited(&row, cards[[2]string{mid, row.SessionID}]) {
+			row.State, row.PendingInteractions = "", 0
+		}
+		if proto.BlocksPlannedSwitch(row) {
+			return IdleSource{}
+		}
 	}
 	select {
 	case <-peer.Done():
 		return IdleSource{}
 	default:
 	}
-	return IdleSource{peer, connected, uid, owner}
+	return IdleSource{peer, connected, info.MachineUID, owner}
 }
 
 // VerifyIdleRoster pins fleet membership independently of the filtered list.
 // No admission is paused until the whole roster returns fresh native proof.
+// A nil roster is unknown. An authoritative empty roster needs no node RPC.
 // The deadline is below Edge's idleCheckWait, including the final native read.
 func VerifyIdleRoster[T comparable](roster func() []T, source func(T) IdleSource, busy func() bool, reserve bool) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	machines := roster()
-	if len(machines) == 0 || busy() {
+	if machines == nil || busy() {
 		return false
 	}
 	targets := make([]IdleSource, len(machines))
@@ -85,7 +99,8 @@ func VerifyIdleRoster[T comparable](roster func() []T, source func(T) IdleSource
 			})
 		}
 		wg.Wait()
-		if ctx.Err() != nil || slices.Contains(ok, false) || !slices.Equal(machines, roster()) || busy() {
+		current := roster()
+		if ctx.Err() != nil || slices.Contains(ok, false) || current == nil || !slices.Equal(machines, current) || busy() {
 			return false
 		}
 		for i, t := range targets {
@@ -98,6 +113,26 @@ func VerifyIdleRoster[T comparable](roster func() []T, source func(T) IdleSource
 		}
 	}
 	return ctx.Err() == nil
+}
+
+// UnwaitedCards counts each session's authoritative pending cards (by machine and session): all of them, and those
+// that no live turn waits on and restart recovery restores without changing the decision. Display copies never make a
+// destination conversation block a restart on their own.
+func UnwaitedCards(cards []proto.Interaction) map[[2]string][2]int {
+	out := map[[2]string][2]int{}
+	for _, ix := range cards {
+		if ix.MirrorOf != "" {
+			continue // restart interruption is counted from authoritative operations only
+		}
+		k := [2]string{ix.MachineID, ix.SessionID}
+		n := out[k]
+		n[0]++
+		if ix.UnwaitedAcrossRestart() {
+			n[1]++
+		}
+		out[k] = n
+	}
+	return out
 }
 
 // AppendBlockers projects the restart blockers shown to the caller. A planned
@@ -140,7 +175,7 @@ func AppendBlockers(out []BusyItem, mid, name string, info proto.NodeInfo, local
 
 // waitsOnlyUnwaited: s needs the user only for cards no turn waits on: its turn is not running, nothing blocks its
 // terminal, and every card it counts is one from proto.Interaction.UnwaitedAcrossRestart (cards, all and unwaited,
-// from unwaitedCards). A card the manager counts that the hub was not shown keeps it busy.
+// from UnwaitedCards). A card the manager counts that the hub was not shown keeps it busy.
 func waitsOnlyUnwaited(s *proto.Session, cards [2]int) bool {
 	all, unwaited := cards[0], cards[1]
 	return s.Status != proto.StatusWorking && s.Status != proto.StatusBlocked && unwaited > 0 && unwaited == all &&
