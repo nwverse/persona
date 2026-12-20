@@ -29,6 +29,11 @@ func (s *Service) ApproveSecretFill(ctx context.Context, convMachine, session, m
 	return s.secretFill().Approve(ctx, convMachine, session, machine, site, items, card)
 }
 
+// secretNodeMissing is why machine's node cannot take a secret, and what fixes it (secretfill's NodeMissing).
+func (s *Service) secretNodeMissing(ctx context.Context, machine string, nodes nodeAnnouncer, done string) error {
+	return s.secretFill().NodeMissing(ctx, machine, nodes, done)
+}
+
 // secretFillHost is the fill's Host: the Service it forwards to, held in a field (platform_host.go says why).
 type secretFillHost struct {
 	platform.Base

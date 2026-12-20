@@ -81,17 +81,17 @@ func TestAttentionRoutes(t *testing.T) {
 	}
 	// A question from the session in focus goes at once; one from elsewhere waits.
 	task := Todo{ID: "t1", Supervision: &Supervision{Supervisor: "lead"}}
-	if s.attentionMode().DefersQuestion(context.Background(), task.Origin, supervisorOf(task), "mac", "s1") {
+	if s.attentionDefersQuestion(context.Background(), task, "mac", "s1") {
 		t.Error("the focused session's question was deferred")
 	}
-	if !s.attentionMode().DefersQuestion(context.Background(), task.Origin, supervisorOf(task), "mac", "s2") {
+	if !s.attentionDefersQuestion(context.Background(), task, "mac", "s2") {
 		t.Error("a question outside the focus was not deferred")
 	}
 	// A focus on the task's supervising conversation takes its questions from any session; a task with none waits.
 	if code, _ := attentionCall(t, s, http.MethodPut, roleFull, `{"mode":"immersive","minutes":30,"focus":{"session_id":"lead"}}`); code != http.StatusOK {
 		t.Fatalf("PUT the supervisor in focus: %d", code)
 	}
-	if s.attentionMode().DefersQuestion(context.Background(), task.Origin, supervisorOf(task), "mac", "s2") || !s.attentionMode().DefersQuestion(context.Background(), Todo{ID: "t2"}.Origin, supervisorOf(Todo{ID: "t2"}), "mac", "s2") {
+	if s.attentionDefersQuestion(context.Background(), task, "mac", "s2") || !s.attentionDefersQuestion(context.Background(), Todo{ID: "t2"}, "mac", "s2") {
 		t.Error("the focused supervisor's task's question was deferred, or one of a task without a supervisor was not")
 	}
 

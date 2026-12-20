@@ -927,7 +927,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalhistory.Lo
 			if leader {
 				pctx, carry = withNotesCarry(ctx)
 			}
-			policyErr := s.supervisionPolicyOf().PutInstructions(pctx, c.MachineID, c.SessionID, instructions)
+			policyErr := s.putSupervisionInstructions(pctx, c.MachineID, c.SessionID, instructions)
 			var preparedPolicy string
 			if leader {
 				preparedPolicy, _ = instructions["supervision_instructions"].(string)
@@ -1322,7 +1322,7 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalhistory.Logic
 		pctx, carry = withNotesCarry(ctx)
 		defer func() { s.notesSendOutcome(ctx, carry, notesTaken) }()
 	}
-	if err = s.supervisionPolicyOf().PutInstructions(pctx, c.MachineID, c.SessionID, queued.Params); err != nil {
+	if err = s.putSupervisionInstructions(pctx, c.MachineID, c.SessionID, queued.Params); err != nil {
 		return err
 	}
 	if a.Ordinal > 1 {

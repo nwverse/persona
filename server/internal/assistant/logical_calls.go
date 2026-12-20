@@ -387,12 +387,12 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			if current.Switch != nil && (method != assistantwire.DeviceAssistantResumeTurn || current.Switch.Phase != "active") {
 				return logicalRefusal(ctx, "busy")
 			}
-			if err := s.supervisionPolicyOf().PutInstructions(ctx, machine, id, p); err != nil {
+			if err := s.putSupervisionInstructions(ctx, machine, id, p); err != nil {
 				return err
 			}
 		}
 		if logicalSendMethod(method) {
-			if err := s.supervisionPolicyOf().PutInstructions(ctx, machine, id, p); err != nil {
+			if err := s.putSupervisionInstructions(ctx, machine, id, p); err != nil {
 				return err
 			}
 			// Queues are used throughout a switch, including its first target turn.

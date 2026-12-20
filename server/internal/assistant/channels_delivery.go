@@ -362,7 +362,7 @@ func (s *Service) commitChannelAdmission(ctx context.Context, binding threadBind
 	}
 	var err error
 	if run != nil && len(tagDefaults) > 0 {
-		err = s.tagEditor().CommitDefaultsLocked(write, d.store, run.MachineID, run.SessionID, tagDefaults, titleByAssistant, save)
+		err = s.stageConversationDefaultTagsLocked(write, d.store, run, tagDefaults, save)
 		if refusal, ok := errors.AsType[*rpc.Error](err); ok && refusal.Code == "conversation_deleted" {
 			// A tombstone is permanent. Retire only the receipt; none of the proposed
 			// tags, channel binding or reply ownership may escape this path, even on retry.

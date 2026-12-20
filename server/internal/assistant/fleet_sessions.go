@@ -154,7 +154,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 			}
 			// Stopped with no end seen (a restart, an interrupt, a card): a meeting turn there is over (meeting_turns.go).
 			s.clearDeliveryFollowupTurn(sess.SessionID)
-			s.meetingHooks().TurnStopped(machine, sess.SessionID, sess, prev == "")
+			s.meetingTurnStopped(machine, sess.SessionID, sess, prev == "")
 			if sess.Status == proto.StatusInterrupted || sess.Status == proto.StatusOffline {
 				s.clearAutopullQuietTurn(machine, sess.SessionID)
 				s.clearAutopullReplenishTurn(machine, sess.SessionID)
@@ -230,7 +230,7 @@ func (s *Service) turnEndSeen(machine string, sess proto.Session, now time.Time)
 	}
 	b.mu.Unlock()
 	ref := SessionRef{MachineID: machine, SessionID: sess.SessionID}
-	if s.meetingHooks().TurnEnded(machine, sess.SessionID) { // no finished push, and the other turns' stay as they were
+	if s.meetingTurnEnded(machine, sess.SessionID) { // no finished push, and the other turns' stay as they were
 		s.inOrder(func() { go s.turnEnded(context.Background(), ref, true) })
 		return
 	}
@@ -897,7 +897,7 @@ func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 		return s.deletedRow(context.Background(), row), true
 	}
 	if row, ok := s.listedSession(machine, sid); ok {
-		if s.agentPrefs().SessionHiddenByHubDeletion(machine, row) {
+		if s.sessionHiddenByHubDeletion(machine, row) {
 			return proto.Session{}, false
 		}
 		return row, true
@@ -909,7 +909,7 @@ func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 	if !ok {
 		return proto.Session{}, false
 	}
-	if s.agentPrefs().SessionHiddenByHubDeletion(machine, row) {
+	if s.sessionHiddenByHubDeletion(machine, row) {
 		return proto.Session{}, false
 	}
 	row.SetHiddenByDirectory(s.hiddenByDirectory(machine, row))

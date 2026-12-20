@@ -27,7 +27,7 @@ const agyHistoryTestSession = "agy-11111111-2222-4333-8444-555555555555"
 
 func TestDurableHistoryDefaultOnAssistantScopeAndOfflineRestart(t *testing.T) {
 	s, f, database, rt := historyFixture(t)
-	if s.durableHistory().DB(t.Context()) == nil {
+	if s.historyDB(t.Context()) == nil {
 		t.Fatal("missing setting must enable database-first history")
 	}
 	s.historySweep(t.Context(), database) // no UI watch or subscription
@@ -123,7 +123,7 @@ func TestDurableHistoryIncrementalGenerationAndRollback(t *testing.T) {
 	if r := request(s, "PUT", "/api/v1/assistant/history", `{"enabled":false}`); r.Code != 200 {
 		t.Fatalf("rollback %d %s", r.Code, r.Body.String())
 	}
-	if s.durableHistory().DB(t.Context()) != nil {
+	if s.historyDB(t.Context()) != nil {
 		t.Fatal("rollback did not disable reads/sync")
 	}
 	rt.mu.Lock()

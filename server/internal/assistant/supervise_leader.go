@@ -335,7 +335,7 @@ func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal)
 			return cfg.Main
 		}
 		// The explicit capable-runtime topology is the one side-chat exception to universal main supervision.
-		if sup != cfg.Main && sup == t.Origin && !s.supervisionRoleOf(ctx, sup).IsLeader() && s.supervisionPolicyOf().RuntimeWith(ctx, s.directionMachine(ctx, cfg, sup), sup) {
+		if sup != cfg.Main && sup == t.Origin && !s.supervisionRoleOf(ctx, sup).IsLeader() && s.runtimeWithSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, sup), sup) {
 			return sup
 		}
 	}

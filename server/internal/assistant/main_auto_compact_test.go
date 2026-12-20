@@ -648,7 +648,7 @@ func TestMainAutoCompactTurnEndPreemptsQueuedSupervisionAndDrainsAfterDone(t *te
 	events, _, _ := wireCompactAndSendRecorder(f, nil)
 
 	// Fast (<5s inputQuiet) prior supervision turn whose SessionsChanged(StatusDone) arrives before TurnEnded.
-	s.autoCompact().NoteInput("server", mainID)
+	s.noteMainAutoCompactInput("server", mainID)
 	workingRow := proto.Session{
 		SessionID: mainID, Assistant: true, Agent: "agy", Launcher: "agy",
 		Status: proto.StatusWorking, Rev: 19, ContextTokens: 65_000, ContextWindow: 1_048_576,

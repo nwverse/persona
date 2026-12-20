@@ -63,8 +63,15 @@ func (h *autoCompactHost) SchedulePendingSupervision() { h.s.schedulePendingSupe
 
 // The names service.go, start.go and the root's tests call (the component's NoteInput, NoteTurnEnded, Schedule and
 // TurnSettled).
+
+func (s *Service) noteMainAutoCompactInput(machine, sid string) {
+	s.autoCompact().NoteInput(machine, sid)
+}
 func (s *Service) noteMainAutoCompactTurnEnded(ctx context.Context, machine, sid string) {
 	s.autoCompact().NoteTurnEnded(ctx, machine, sid)
+}
+func (s *Service) scheduleMainAutoCompact(ctx context.Context, settled func(context.Context, string, string), machine, sid string) {
+	s.autoCompact().Schedule(ctx, settled, machine, sid)
 }
 func (s *Service) mainAutoCompactTurnSettled(ctx context.Context, machine, sid string) {
 	s.autoCompact().TurnSettled(ctx, machine, sid)

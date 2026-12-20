@@ -190,7 +190,7 @@ func TestMeetingTurnToolsOnlyRead(t *testing.T) {
 		t.Error("another session's tools refused")
 	}
 	s.meetingTurnStarted("server", "c1", false)
-	s.meetingHooks().TurnEnded("server", "c1")
+	s.meetingTurnEnded("server", "c1")
 	if _, refused := s.meetingRefuses(ctx, "server", "c1", "todo_add", false); refused {
 		t.Error("tools refused after the meeting turn ended")
 	}
@@ -264,7 +264,7 @@ func TestMeetingTurnSessionlessAgentCalls(t *testing.T) {
 		t.Error("another session that names itself refused")
 	}
 
-	s.meetingHooks().TurnEnded("server", "a1")
+	s.meetingTurnEnded("server", "a1")
 	if res := call("phone_notify"); !toPhone(res) {
 		t.Fatalf("after the meeting turn ended: %+v", res)
 	}
@@ -362,12 +362,12 @@ func TestMeetingTurnStuckEnds(t *testing.T) {
 	stale.UpdatedAt = sent.Add(-time.Second)
 	blocked := work
 	blocked.Status, blocked.UpdatedAt = proto.StatusBlocked, time.Now()
-	if s.meetingHooks().TurnStopped("mac", "s1", stale, false) || s.meetingHooks().TurnStopped("mac", "s1", blocked, true) || !running(s) {
+	if s.meetingTurnStopped("mac", "s1", stale, false) || s.meetingTurnStopped("mac", "s1", blocked, true) || !running(s) {
 		t.Fatal("a row from before the batch, or one waiting on a card, ended the meeting turn")
 	}
 	fresh := done
 	fresh.UpdatedAt = sent.Add(time.Second)
-	if !s.meetingHooks().TurnStopped("mac", "s1", fresh, false) || running(s) {
+	if !s.meetingTurnStopped("mac", "s1", fresh, false) || running(s) {
 		t.Fatal("a stopped row from after the batch did not end it")
 	}
 

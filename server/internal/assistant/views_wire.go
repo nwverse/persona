@@ -256,6 +256,10 @@ func (s *Service) viewErrors(ctx context.Context, p ContextParams) (string, []as
 	return s.viewsComp().ViewErrors(ctx, p)
 }
 
+func (s *Service) ackViewErrors(ctx context.Context, p ContextParams) {
+	s.viewsComp().AckViewErrors(ctx, p)
+}
+
 // mainChat is the main conversation and the computer it is routed to, as the settings name them.
 func (s *Service) mainChat(ctx context.Context) (machine, session string) {
 	cfg := s.settings(ctx)
@@ -387,7 +391,7 @@ func (s *Service) readTimelineImportanceItems(ctx context.Context, machine, sid,
 			}
 		}
 	}
-	if st := s.durableHistory().DB(ctx); st != nil {
+	if st := s.historyDB(ctx); st != nil {
 		if h, err := st.ConversationHistory(ctx, machine, sid); err == nil && h != nil && h.History != "" && h.TailSeq != nil && *h.TailSeq > 0 {
 			if wantHistory != "" && h.History != wantHistory {
 				return "", nil, false
@@ -654,7 +658,7 @@ func (s *Service) planAwaitsOwnerStart(ctx context.Context, p *TaskPlan) bool {
 }
 
 func (s *Service) loadHighlightItemMeta(ctx context.Context, machine, session, history string, inputs []proto.UserInputPosition, stars []saved.Star) map[string]db.ConversationItemSummary {
-	st := s.durableHistory().DB(ctx)
+	st := s.historyDB(ctx)
 	if st == nil {
 		return nil
 	}
