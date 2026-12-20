@@ -122,6 +122,7 @@ export interface MeetingLiveState {
   title: string;
   provider: string;
   startsAtMs: number;
+  endsAtMs?: number;
   elapsedMs: number;
   autoJoinEnabled: boolean;
   participantCount: number;
@@ -880,6 +881,7 @@ export function emptyMeetingLiveState(lockDetails: boolean = false): MeetingLive
     title: '',
     provider: '',
     startsAtMs: 0,
+    endsAtMs: 0,
     elapsedMs: 0,
     autoJoinEnabled: false,
     participantCount: 0,
@@ -1165,12 +1167,16 @@ export function deriveMeetingLiveStateFromSchedule(
 
   if (livePick) {
     const startMs = Math.floor(livePick.startMs as number);
+    const liveEffectiveEndMs = livePick.endMs !== null
+      ? livePick.endMs
+      : (startMs + DEFAULT_UNKNOWN_MEETING_DURATION_MS);
     return {
       phase: 'live',
       meetingId: livePick.id,
       title: livePick.title,
       provider: livePick.provider,
       startsAtMs: startMs,
+      endsAtMs: Math.floor(liveEffectiveEndMs),
       elapsedMs: Math.max(0, Math.floor(nowMs - startMs)),
       autoJoinEnabled: livePick.autoJoinEnabled,
       participantCount: 0,
@@ -1179,12 +1185,17 @@ export function deriveMeetingLiveStateFromSchedule(
   }
   const nextPick = soonPick || upcomingPick;
   if (nextPick) {
+    const startMs = Math.floor(nextPick.startMs as number);
+    const nextEffectiveEndMs = nextPick.endMs !== null
+      ? nextPick.endMs
+      : (startMs + DEFAULT_UNKNOWN_MEETING_DURATION_MS);
     return {
       phase: soonPick ? 'starting_soon' : 'upcoming',
       meetingId: nextPick.id,
       title: nextPick.title,
       provider: nextPick.provider,
-      startsAtMs: Math.floor(nextPick.startMs as number),
+      startsAtMs: startMs,
+      endsAtMs: Math.floor(nextEffectiveEndMs),
       elapsedMs: 0,
       autoJoinEnabled: nextPick.autoJoinEnabled,
       participantCount: 0,
@@ -1192,6 +1203,81 @@ export function deriveMeetingLiveStateFromSchedule(
     };
   }
   return emptyMeetingLiveState(lockDetails);
+}
+
+/**
+ * Re-evaluates a meeting's phase and elapsed timer at `effectiveNow` so delayed publications
+ * never emit expired meetings as live or leave upcoming meetings stuck at a zero countdown.
+ */
+export function reconcileMeetingStateAtTime(
+  state: MeetingLiveState,
+  effectiveNow: number,
+  queueDelayMs: number = 0
+): MeetingLiveState {
+  if (state.phase === 'none' || state.phase === 'ended') {
+    return state;
+  }
+  const endMs = state.endsAtMs;
+  if (typeof endMs === 'number' && Number.isFinite(endMs) && endMs > 0 && effectiveNow >= Math.floor(endMs)) {
+    return {
+      phase: 'ended',
+      meetingId: state.meetingId,
+      title: state.title,
+      provider: state.provider,
+      startsAtMs: state.startsAtMs,
+      endsAtMs: Math.floor(endMs),
+      elapsedMs: 0,
+      autoJoinEnabled: state.autoJoinEnabled,
+      participantCount: state.participantCount,
+      lockDetails: false
+    };
+  }
+  if ((state.phase === 'upcoming' || state.phase === 'starting_soon') && state.startsAtMs > 0) {
+    if (effectiveNow >= state.startsAtMs) {
+      return {
+        phase: 'live',
+        meetingId: state.meetingId,
+        title: state.title,
+        provider: state.provider,
+        startsAtMs: state.startsAtMs,
+        endsAtMs: state.endsAtMs,
+        elapsedMs: Math.max(0, Math.floor(effectiveNow - state.startsAtMs)),
+        autoJoinEnabled: state.autoJoinEnabled,
+        participantCount: state.participantCount,
+        lockDetails: state.lockDetails
+      };
+    }
+    if (state.phase === 'upcoming' && state.startsAtMs - effectiveNow <= 15 * 60 * 1000) {
+      return {
+        phase: 'starting_soon',
+        meetingId: state.meetingId,
+        title: state.title,
+        provider: state.provider,
+        startsAtMs: state.startsAtMs,
+        endsAtMs: state.endsAtMs,
+        elapsedMs: state.elapsedMs,
+        autoJoinEnabled: state.autoJoinEnabled,
+        participantCount: state.participantCount,
+        lockDetails: state.lockDetails
+      };
+    }
+    return state;
+  }
+  if (state.phase === 'live' && state.elapsedMs > 0) {
+    return {
+      phase: state.phase,
+      meetingId: state.meetingId,
+      title: state.title,
+      provider: state.provider,
+      startsAtMs: state.startsAtMs,
+      endsAtMs: state.endsAtMs,
+      elapsedMs: state.elapsedMs + Math.max(0, Math.floor(queueDelayMs)),
+      autoJoinEnabled: state.autoJoinEnabled,
+      participantCount: state.participantCount,
+      lockDetails: state.lockDetails
+    };
+  }
+  return state;
 }
 
 export function deriveSwarmLiveStateFromSessions(

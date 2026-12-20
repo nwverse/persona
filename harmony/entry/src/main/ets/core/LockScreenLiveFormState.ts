@@ -151,12 +151,17 @@ export function parseLockScreenState(params?: Record<string, Object>): LockScree
         : 'none';
   const rawMeetingLabel = readStr(map, 'meetingLabel') || readStr(map, 'meetingTitle');
   const sanitizedMeeting = sanitizeLockScreenText(rawMeetingLabel);
-  const lockDetailsAllowed = !(
-    map['lockDetails'] === false ||
-    map['lockDetails'] === 0 ||
+  const rawLockDetails = map['lockDetails'];
+  const statusDetailsDenied =
+    rawLockDetails === false ||
+    rawLockDetails === 0 ||
     readStr(map, 'lockDetails') === '0' ||
-    readStr(map, 'lockDetails') === 'false'
-  );
+    readStr(map, 'lockDetails') === 'false';
+  const meetingDetailsAllowed =
+    rawLockDetails === true ||
+    rawLockDetails === 1 ||
+    readStr(map, 'lockDetails') === '1' ||
+    readStr(map, 'lockDetails') === 'true';
   const swarmWorkingCount = readNum(map, 'swarmWorkingCount') || readNum(map, 'swarmWorking');
   const swarmTotalCount = Math.max(
     readNum(map, 'swarmTotalCount') || readNum(map, 'swarmTotal'),
@@ -177,9 +182,9 @@ export function parseLockScreenState(params?: Record<string, Object>): LockScree
     pendingCount: pendingCount,
     unreadCount: unreadCount,
     phase: phase,
-    statusLabel: anyRedacted || !lockDetailsAllowed ? '' : sanitized.text,
+    statusLabel: anyRedacted || statusDetailsDenied ? '' : sanitized.text,
     meetingPhase: meetingPhase,
-    meetingLabel: anyRedacted || !lockDetailsAllowed ? '' : sanitizedMeeting.text,
+    meetingLabel: anyRedacted || !meetingDetailsAllowed ? '' : sanitizedMeeting.text,
     swarmWorkingCount: swarmWorkingCount,
     swarmTotalCount: swarmTotalCount,
     canApproveOnLockScreen: false,

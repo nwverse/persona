@@ -20,10 +20,12 @@ const liveState = {
   delayStartLiveView: null,
   delayUpdateLiveView: null,
   delayStopLiveView: null,
+  delayWantAgent: null,
   onIsEnabledEntered: null,
   onStartEntered: null,
   onUpdateEntered: null,
-  onStopEntered: null
+  onStopEntered: null,
+  onWantAgentEntered: null
 };
 globalThis.__wave72LiveViewMock = liveState;
 
@@ -132,7 +134,15 @@ registerHooks({
           export const wantAgent = {
             OperationType: { START_ABILITY: 0 },
             WantAgentFlags: { UPDATE_PRESENT_FLAG: 0 },
-            async getWantAgent(info) { s.wants.push(info); return info; }
+            async getWantAgent(info) {
+              if (s.onWantAgentEntered) {
+                const fn = s.onWantAgentEntered;
+                if (fn(info) !== false) s.onWantAgentEntered = null;
+              }
+              if (s.delayWantAgent) await s.delayWantAgent;
+              s.wants.push(info);
+              return info;
+            }
           };
         `
       };
@@ -205,10 +215,12 @@ function resetMock() {
   liveState.delayStartLiveView = null;
   liveState.delayUpdateLiveView = null;
   liveState.delayStopLiveView = null;
+  liveState.delayWantAgent = null;
   liveState.onIsEnabledEntered = null;
   liveState.onStartEntered = null;
   liveState.onUpdateEntered = null;
   liveState.onStopEntered = null;
+  liveState.onWantAgentEntered = null;
 }
 
 test('buildMeetingLiveViewSpec handles countdown, starting_soon, live timer, ended teardown, and privacy redaction', () => {
@@ -2063,5 +2075,180 @@ test('Wave 72 R8: revocation eviction watermark, direct schedule missing/null is
     assert.doesNotMatch(JSON.stringify(sw), new RegExp(sample.leak));
 
     assert.deepEqual(sanitizeLockScreenText(sample.raw), { text: '', redacted: true });
+  }
+});
+
+test('Wave 72 R9: affirmative lock-screen meeting auth, WantAgent privacy-refresh revalidation & queued meeting expiration', async () => {
+  const now = 1_700_000_000_000;
+
+  // 1. R8-P1-01: omitted/null/empty/malformed/falsy lockDetails suppress meetingLabel while keeping phase/counts
+  for (const raw of [undefined, null, '', 'yes', false, 0, '0', 'false']) {
+    const input = { workingCount: 2, pendingCount: 1, meetingPhase: 'live', meetingLabel: 'Confidential Acquisition Review' };
+    if (raw !== undefined) input.lockDetails = raw;
+    const parsed = parseLockScreenState(input);
+    assert.equal(parsed.meetingPhase, 'live');
+    assert.equal(parsed.workingCount, 2);
+    assert.equal(parsed.pendingCount, 1);
+    assert.equal(parsed.meetingLabel, '', `expected meetingLabel withheld for lockDetails=${JSON.stringify(raw)}`);
+  }
+  for (const allowed of [true, 1, '1', 'true']) {
+    const parsed = parseLockScreenState({ meetingPhase: 'live', meetingLabel: 'Weekly Sync', lockDetails: allowed });
+    assert.equal(parsed.meetingLabel, 'Weekly Sync', `expected meetingLabel allowed for lockDetails=${JSON.stringify(allowed)}`);
+  }
+  const sensEvenAuth = parseLockScreenState({ meetingPhase: 'live', meetingLabel: 'https://zoom.us/j/123?pwd=SecretVal99', lockDetails: true });
+  assert.equal(sensEvenAuth.meetingLabel, '');
+  assert.equal(sensEvenAuth.redacted, true);
+
+  // 2. R8-P1-02: privacy refresh suspended inside wantAgent.getWantAgent() does NOT emit stale raw update after revocation
+  for (const kind of ['meeting', 'swarm']) {
+    resetMock();
+    const lv = new NativeLiveView();
+    lv.enabled = true;
+    lv.lockDetails = false;
+    const secretTitle = kind === 'meeting' ? 'Revoked During WantAgent Call' : 'Revoked During WantAgent Swarm';
+    if (kind === 'meeting') {
+      assert.equal(await lv.syncMeetingsFromSchedule([
+        { id: 'm-wa', title: secretTitle, provider: 'Zoom', startMs: now - 60_000, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+      ], now, 'hub-a', 'mgr-a'), true);
+    } else {
+      assert.equal(await lv.startOrUpdateSwarm({
+        phase: 'active', swarmId: 's-wa', title: secretTitle, machine: 'mac', session: 's1',
+        workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true
+      }, now, 'hub-a', 'mgr-a'), true);
+    }
+    const id = kind === 'meeting' ? MEETING_LIVE_VIEW_ID : SWARM_LIVE_VIEW_ID;
+    assert.doesNotMatch(JSON.stringify(liveState.nativeViews.get(id)), new RegExp(secretTitle));
+
+    let waEntered;
+    const waEnteredP = new Promise((r) => { waEntered = r; });
+    let releaseWa;
+    liveState.onWantAgentEntered = (info) => {
+      if (info?.requestCode !== id) return false;
+      waEntered();
+      return true;
+    };
+    liveState.delayWantAgent = new Promise((r) => { releaseWa = r; });
+
+    const refreshOnP = lv.setLockDetails(true);
+    await waEnteredP;
+    const updatesAtRevoke = liveState.updated.length;
+
+    // Revoke same identity BEFORE WantAgent finishes
+    const revokeP = kind === 'meeting'
+      ? lv.syncMeetingsFromSchedule([
+          { id: 'm-wa', title: secretTitle, provider: 'Zoom', startMs: now - 60_000, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: true }
+        ], now, 'hub-a', 'mgr-a')
+      : lv.startOrUpdateSwarm({
+          phase: 'active', swarmId: 's-wa', title: secretTitle, machine: 'mac', session: 's1',
+          workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: false
+        }, now, 'hub-a', 'mgr-a');
+
+    releaseWa();
+    liveState.delayWantAgent = null;
+    await Promise.all([refreshOnP, revokeP]);
+
+    // Inspect FULL update history after revocation, not only final nativeViews
+    const postRevokeUpdates = liveState.updated.slice(updatesAtRevoke);
+    assert.doesNotMatch(JSON.stringify(postRevokeUpdates), new RegExp(secretTitle), `${kind} must not submit raw update after WantAgent revocation`);
+    assert.doesNotMatch(JSON.stringify(liveState.nativeViews.get(id)), new RegExp(secretTitle));
+  }
+
+  // 3. R8-P2-01: meeting phase and expiration revalidated after queue latency
+  const origDateNow = Date.now;
+  try {
+    // 3a. Live meeting expires during 30s delay -> returns false, not published
+    resetMock();
+    let fakeNow = now;
+    Date.now = () => fakeNow;
+    const lvExp = new NativeLiveView();
+    lvExp.enabled = true;
+    lvExp.lockDetails = true;
+    let enEntered;
+    const enEnteredP = new Promise((r) => { enEntered = r; });
+    let releaseEn;
+    liveState.onIsEnabledEntered = () => enEntered();
+    liveState.delayIsEnabled = new Promise((r) => { releaseEn = r; });
+    const expP = lvExp.syncMeetingsFromSchedule([
+      { id: 'm-exp', title: 'Expiring Call', provider: 'Zoom', startMs: fakeNow - 60_000, endMs: fakeNow + 5_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a');
+    await enEnteredP;
+    fakeNow += 30_000;
+    releaseEn();
+    liveState.delayIsEnabled = null;
+    assert.equal(await expP, false);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 3b. Upcoming meeting crosses startMs during 25s delay -> transitions to live with elapsed 15_000
+    resetMock();
+    fakeNow = now;
+    const lvLive = new NativeLiveView();
+    lvLive.enabled = true;
+    lvLive.lockDetails = true;
+    let enEntered2;
+    const enEntered2P = new Promise((r) => { enEntered2 = r; });
+    let releaseEn2;
+    liveState.onIsEnabledEntered = () => enEntered2();
+    liveState.delayIsEnabled = new Promise((r) => { releaseEn2 = r; });
+    const upP = lvLive.syncMeetingsFromSchedule([
+      { id: 'm-cross', title: 'Starting Now', provider: 'Meet', startMs: fakeNow + 10_000, endMs: fakeNow + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a');
+    await enEntered2P;
+    fakeNow += 25_000;
+    releaseEn2();
+    liveState.delayIsEnabled = null;
+    assert.equal(await upP, true);
+    const liveView = liveState.nativeViews.get(MEETING_LIVE_VIEW_ID);
+    assert.equal(liveView.liveViewData.primary.layoutData.abilityParameters.phase, 'live');
+    assert.equal(liveView.timer.isCountdown, false);
+    assert.equal(liveView.timer.time, 15_000);
+
+    // 3c. Unknown-end meeting crosses its 1h effective deadline during 120s delay -> returns false, not published
+    resetMock();
+    fakeNow = now;
+    const lvNull = new NativeLiveView();
+    lvNull.enabled = true;
+    lvNull.lockDetails = true;
+    let enEntered3;
+    const enEntered3P = new Promise((r) => { enEntered3 = r; });
+    let releaseEn3;
+    liveState.onIsEnabledEntered = () => enEntered3();
+    liveState.delayIsEnabled = new Promise((r) => { releaseEn3 = r; });
+    const nullP = lvNull.syncMeetingsFromSchedule([
+      { id: 'm-null', title: 'Unknown End Call', provider: 'Zoom', startMs: fakeNow - 59 * 60_000, endMs: null, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a');
+    await enEntered3P;
+    fakeNow += 120_000;
+    releaseEn3();
+    liveState.delayIsEnabled = null;
+    assert.equal(await nullP, false);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 3d. Unrelated Hub B meeting expiring during queue delay does NOT tear down Hub A's valid published meeting
+    resetMock();
+    fakeNow = now;
+    const lvIso = new NativeLiveView();
+    lvIso.enabled = true;
+    lvIso.lockDetails = true;
+    assert.equal(await lvIso.syncMeetingsFromSchedule([
+      { id: 'm-a-valid', title: 'Hub A Valid Meeting', provider: 'Zoom', startMs: fakeNow - 60_000, endMs: fakeNow + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    let enEntered4;
+    const enEntered4P = new Promise((r) => { enEntered4 = r; });
+    let releaseEn4;
+    liveState.onIsEnabledEntered = () => enEntered4();
+    liveState.delayIsEnabled = new Promise((r) => { releaseEn4 = r; });
+    const bExpP = lvIso.syncMeetingsFromSchedule([
+      { id: 'm-b-exp', title: 'Hub B Expiring', provider: 'Meet', startMs: fakeNow - 60_000, endMs: fakeNow + 5_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-b', 'mgr-b');
+    await enEntered4P;
+    fakeNow += 30_000;
+    releaseEn4();
+    liveState.delayIsEnabled = null;
+    assert.equal(await bExpP, false);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), true);
+    assert.match(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Hub A Valid Meeting/);
+    assert.equal(lvIso.meetingActive, true);
+  } finally {
+    Date.now = origDateNow;
   }
 });
