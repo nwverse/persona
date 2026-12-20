@@ -85,8 +85,8 @@ func TestCodexGlobalStateSQLiteOverridesStaleJSON(t *testing.T) {
 	ownerMigrationKey := "electron-owner-value:app-server-projects-migration-by-host:owner-hash"
 	writeGlobalStateSQLite(t, home, map[string]any{
 		"local-projects": map[string]appdb.CodexAppProject{
-			"legacy":  appdb.NewCodexAppProject("Old SQLite Name", []string{filepath.Join(home, "alpha")}),
-			"second":  appdb.NewCodexAppProject("Beta", []string{filepath.Join(home, "beta")}),
+			"legacy": appdb.NewCodexAppProject("Old SQLite Name", []string{filepath.Join(home, "alpha")}),
+			"second": appdb.NewCodexAppProject("Beta", []string{filepath.Join(home, "beta")}),
 		},
 		"project-order":          []string{"second", "legacy"},
 		"projectless-thread-ids": []string{threadProjectless},

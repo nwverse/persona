@@ -559,4 +559,3 @@ INSERT INTO threads VALUES ('old-null', NULL, 0), ('native-chat', 'native', 0);`
 		})
 	}
 }
-

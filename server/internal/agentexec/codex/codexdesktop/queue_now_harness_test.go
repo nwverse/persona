@@ -22,10 +22,10 @@ type queueWireCall struct {
 }
 
 type queueFakeRemote struct {
-	mu       sync.Mutex
-	calls    []queueWireCall
-	responses map[string]func(params map[string]any) (any, error)
-	turnState func(ctx context.Context, id string) (string, bool, bool)
+	mu         sync.Mutex
+	calls      []queueWireCall
+	responses  map[string]func(params map[string]any) (any, error)
+	turnState  func(ctx context.Context, id string) (string, bool, bool)
 	threadView *ThreadInfo
 	applyStart []string
 }
@@ -61,9 +61,9 @@ func (r *queueFakeRemote) WireCall(_ context.Context, method string, params any,
 	return nil
 }
 
-func (r *queueFakeRemote) HasWire() bool { return true }
+func (r *queueFakeRemote) HasWire() bool            { return true }
 func (r *queueFakeRemote) Context() context.Context { return context.Background() }
-func (r *queueFakeRemote) SpecHome() string       { return "home" }
+func (r *queueFakeRemote) SpecHome() string         { return "home" }
 func (r *queueFakeRemote) ThreadView(string) (ThreadInfo, bool) {
 	if r.threadView != nil {
 		return *r.threadView, true
@@ -112,14 +112,14 @@ func (h *queueFakeHost) InputTurn(context.Context, string) (func(), error) {
 	return func() {}, nil
 }
 func (h *queueFakeHost) LastCodexRow(string) (proto.Session, bool) { return h.row, h.rowOK }
-func (h *queueFakeHost) NotifyCodex()                            {}
-func (h *queueFakeHost) NotifySessionsSoon()                     {}
-func (h *queueFakeHost) Logf(string, ...any)                    {}
+func (h *queueFakeHost) NotifyCodex()                              {}
+func (h *queueFakeHost) NotifySessionsSoon()                       {}
+func (h *queueFakeHost) Logf(string, ...any)                       {}
 
 type queueFakeCache struct {
-	mu     sync.Mutex
-	texts  map[string][]string
-	calls  int
+	mu    sync.Mutex
+	texts map[string][]string
+	calls int
 }
 
 func newQueueFakeCache() *queueFakeCache { return &queueFakeCache{texts: map[string][]string{}} }
@@ -144,9 +144,9 @@ func (c *queueFakeCache) Refresh(string, Remote, QueueSnapshotFunc, QueueAfterFu
 type queueFakeWithdrawals struct{}
 
 func (queueFakeWithdrawals) NoteQueued(string, string, string, string, int, time.Time) {}
-func (queueFakeWithdrawals) MarkConsumed(string, string, time.Time)                     {}
-func (queueFakeWithdrawals) MarkWithdrawn(string, string, time.Time) bool                { return false }
-func (queueFakeWithdrawals) DropTracking(string, string)                                 {}
+func (queueFakeWithdrawals) MarkConsumed(string, string, time.Time)                    {}
+func (queueFakeWithdrawals) MarkWithdrawn(string, string, time.Time) bool              { return false }
+func (queueFakeWithdrawals) DropTracking(string, string)                               {}
 func (queueFakeWithdrawals) ObserveSnapshot(string, string, string, []string, int, bool, time.Time, time.Duration, func(string, string) bool) []Candidate {
 	return nil
 }
