@@ -1398,7 +1398,11 @@ object SpatialMarkdownParser {
         return -1
     }
 
-    /** Bounded, cancellable table cell splitter that never allocates beyond [maxCells] cells on wide adversarial rows. */
+    /**
+     * Zero-allocation cancellable predicate matching [splitTableRowBounded]'s non-empty cell check,
+     * used to drain remaining pipe-delimited rows after hitting the table row/cell budget.
+     * Assumes callers pass trimmed lines when zero-allocation is required.
+     */
     private fun hasTableRowContent(
         line: String,
         checkActive: (() -> Unit)? = null,
@@ -1427,6 +1431,7 @@ object SpatialMarkdownParser {
         return false
     }
 
+    /** Bounded, cancellable table cell splitter that never allocates beyond [maxCells] cells on wide adversarial rows. */
     internal fun splitTableRowBounded(
         line: String,
         maxCells: Int,

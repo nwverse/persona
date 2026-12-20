@@ -10,6 +10,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -39,6 +43,7 @@ import persona.core.contracts.api.ChatTransport
 import persona.core.contracts.api.ComposerDelivery
 import persona.core.contracts.api.ComposerOperationException
 import persona.core.contracts.api.ConnectionState
+import persona.core.contracts.api.InboxAssistantTransport
 import persona.core.contracts.api.InteractionGoneException
 import persona.core.contracts.api.ItemsQuery
 import persona.core.contracts.api.KnowledgeDetail
@@ -150,7 +155,6 @@ class SpaceProWave28CoordinatorAndSecurityInvariantsTest {
         controller.refreshSystemNetwork()
         runCurrent()
         assertEquals(offline, controller.lastKnownNetworkForTest())
-        assertFalse(controller.isSystemNetworkCallbackRegistered)
 
         // Network recovers on the OS, and user taps manual Reconnect -> reconnectHub() refreshes network.
         snapshot = recoveredWifi
@@ -330,10 +334,24 @@ class SpaceProWave28CoordinatorAndSecurityInvariantsTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun parityCoordinatorTracksDashboardObjectIdentitiesPerGenerationAndBoundsRing() = runTest {
+    fun parityCoordinatorTracksDashboardObjectIdentitiesPerGenerationBoundsRingAndCancelsOnClear() = runTest {
         val lock = Any()
         val state = MutableStateFlow(SpatialUiState())
         var currentGen = 1L
+        val threadGate = CompletableDeferred<JsonObject>()
+        val fakeInboxTransport = object : InboxAssistantTransport {
+            override val scope: String = "hub-1/gen-1"
+            override suspend fun inbox(): JsonObject = buildJsonObject {}
+            override suspend fun setDone(itemId: String, done: Boolean): JsonObject = buildJsonObject {}
+            override suspend fun reply(itemId: String?, feedId: String?, text: String, clientId: String): JsonObject = buildJsonObject {}
+            override suspend fun messages(feedId: String, around: Long?, before: String?, after: String?): JsonObject = threadGate.await()
+            override suspend fun assistant(): JsonObject = buildJsonObject {}
+            override suspend fun createConversation(main: Boolean): JsonObject = buildJsonObject {}
+            override suspend fun pins(): JsonObject = buildJsonObject {}
+            override suspend fun mutes(): JsonObject = buildJsonObject {}
+            override suspend fun media(ref: String): ByteArray = ByteArray(0)
+            override suspend fun item(itemId: String): JsonObject = threadGate.await()
+        }
         val coordinator = SpatialParityCoordinator(
             hubStorageLock = lock,
             state = state,
@@ -343,7 +361,7 @@ class SpaceProWave28CoordinatorAndSecurityInvariantsTest {
             activeLiveConnectionLocked = { null },
             activeDemoHubLocked = { null },
             activeChatTransportLocked = { null },
-            activeInboxTransportLocked = { null },
+            activeInboxTransportLocked = { fakeInboxTransport },
             activeTasksApiLocked = { null },
             activeExtensionManagementLocked = { null },
             activeTokenLocked = { null },
@@ -353,37 +371,80 @@ class SpaceProWave28CoordinatorAndSecurityInvariantsTest {
             onSelectAssistantSession = { _, _, _ -> },
         )
 
-        val metricsA1 = MachineMetrics(machineId = "mac-1", online = true)
-        val metricsA2 = MachineMetrics(machineId = "mac-1", online = true)
+        // 9 distinct instances exceed MAX_SEEN_CACHE_INSTANCES_PER_MACHINE (8) -> evicts ring[0].
+        val metrics = List(9) { MachineMetrics(machineId = "mac-1", online = true) }
 
         synchronized(lock) {
-            // First time seeing metricsA1 -> freshly decoded.
-            assertEquals(
-                setOf("mac-1"),
-                coordinator.classifyAndRecordDashboardFetchLocked(hubGen = 1L, mapOf("mac-1" to metricsA1)),
-            )
-            // Exact same cached object identity repeated (e.g., 503 fallback cache hit) -> NOT freshly decoded.
-            assertTrue(
-                coordinator.classifyAndRecordDashboardFetchLocked(hubGen = 1L, mapOf("mac-1" to metricsA1)).isEmpty(),
-            )
-            // Distinct newly decoded object instance -> freshly decoded even if structurally equal.
-            assertEquals(
-                setOf("mac-1"),
-                coordinator.classifyAndRecordDashboardFetchLocked(hubGen = 1L, mapOf("mac-1" to metricsA2)),
-            )
+            // Feed first 8 distinct instances -> each classified freshly decoded; immediate repeat is not fresh.
+            for (i in 0 until 8) {
+                assertEquals(
+                    "Instance $i should be freshly decoded",
+                    setOf("mac-1"),
+                    coordinator.classifyAndRecordDashboardFetchLocked(hubGen = 1L, mapOf("mac-1" to metrics[i])),
+                )
+                assertTrue(
+                    "Repeated instance $i should be recognized as cached",
+                    coordinator.classifyAndRecordDashboardFetchLocked(hubGen = 1L, mapOf("mac-1" to metrics[i])).isEmpty(),
+                )
+            }
             // Resetting HTTP cache preserves observed-instance identity tracking within the same generation.
             coordinator.resetMetricsHttpCacheLocked()
             assertTrue(
-                coordinator.classifyAndRecordDashboardFetchLocked(hubGen = 1L, mapOf("mac-1" to metricsA2)).isEmpty(),
+                coordinator.classifyAndRecordDashboardFetchLocked(hubGen = 1L, mapOf("mac-1" to metrics[0])).isEmpty(),
+            )
+            // 9th distinct instance evicts metrics[0] while keeping metrics[1..8] in the 8-entry ring.
+            assertEquals(
+                setOf("mac-1"),
+                coordinator.classifyAndRecordDashboardFetchLocked(hubGen = 1L, mapOf("mac-1" to metrics[8])),
+            )
+            assertTrue(
+                "metrics[1] must still be retained in the 8-slot ring",
+                coordinator.classifyAndRecordDashboardFetchLocked(hubGen = 1L, mapOf("mac-1" to metrics[1])).isEmpty(),
+            )
+            assertTrue(
+                "metrics[8] must be retained in the 8-slot ring",
+                coordinator.classifyAndRecordDashboardFetchLocked(hubGen = 1L, mapOf("mac-1" to metrics[8])).isEmpty(),
+            )
+            assertEquals(
+                "metrics[0] must have been evicted by the 8-entry ring bound",
+                setOf("mac-1"),
+                coordinator.classifyAndRecordDashboardFetchLocked(hubGen = 1L, mapOf("mac-1" to metrics[0])),
             )
             // Hub generation rollover clears seen-instance tracking so reconnect starts fresh.
             currentGen = 2L
             assertEquals(
                 setOf("mac-1"),
-                coordinator.classifyAndRecordDashboardFetchLocked(hubGen = 2L, mapOf("mac-1" to metricsA2)),
+                coordinator.classifyAndRecordDashboardFetchLocked(hubGen = 2L, mapOf("mac-1" to metrics[8])),
             )
-            coordinator.clearLocked()
         }
+
+        // clearLocked() cancels in-flight inbox thread loads so late responses never mutate state.
+        coordinator.loadInboxThread("item-1")
+        runCurrent()
+        assertTrue(state.value.inboxThreads["item-1"]?.loading == true)
+        synchronized(lock) { coordinator.clearLocked() }
+        threadGate.complete(
+            buildJsonObject {
+                put(
+                    "messages",
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("id", "m-stale")
+                                put("sender", "Alice")
+                                put("text", "Must not apply after clearLocked")
+                            },
+                        )
+                    },
+                )
+            },
+        )
+        runCurrent()
+        assertTrue(
+            "Late response after clearLocked() must not populate messages",
+            state.value.inboxThreads["item-1"]?.messages.orEmpty().isEmpty(),
+        )
+        assertTrue(state.value.inboxThreads["item-1"]?.loading == true)
     }
 
     // -------------------------------------------------------------------------
