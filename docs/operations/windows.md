@@ -70,7 +70,10 @@ picture stay on VNC, so nothing changes for a viewer when the helper is absent.
   requires `persona-screen <version> (wire <n>)` with the wire number this node speaks, swaps it into `~/.persona/bin`
   with one rename and records a sidecar next to it
   (`server/internal/modules/screen-share/nodescreen/screenhelper_install.go`). The node still looks next to its own
-  executable first and in `~/.persona/bin` second; without a helper `screen.dial` answers `video_unavailable`.
+  executable first and in `~/.persona/bin` second; without a helper `screen.dial` answers `video_unavailable`. A
+  `persona-screen.exe` next to the node's own executable is the user's own as well: the node resolves it ahead of the
+  hub's copy and reports no helper identity for it, so the hub sees no helper and its install is refused with
+  `externally_managed`. The computer then shows `external` with that error until that file is removed.
 - **`PERSONA_SCREEN_HELPER`.** It names a helper explicitly, for a build kept elsewhere. Such a helper is the user's
   own: the node answers `externally_managed` and the hub never replaces it.
 - **What the hub checks.** `desktop.status` reports `screen_video.helper` with the installed `version`, its `sha256`
@@ -79,10 +82,14 @@ picture stay on VNC, so nothing changes for a viewer when the helper is absent.
   most every 10 minutes. A failed install waits 10 minutes before the next try, and three consecutive failures stop
   the automatic retries until the user asks again or the computer reconnects.
 - **The state and the manual install.** `GET /api/v1/machines/{mid}/desktop/helper` returns this computer's state:
-  `installing`, `installed`, `failed` with the reason, `unavailable` when the release has no build for this computer,
-  `external` when the helper is managed elsewhere; a version is shown only for a helper that is there and only when
-  the node reported one. It answers 404 while the `screen-share` module is off. `POST` to the same address installs or
-  reinstalls the release's helper now, clearing the backoff and the give-up.
+  `installing`, `installed`, `failed` with the reason, `unavailable` when the hub has no release source for helpers,
+  the release has no build for this computer, the node answers `video_unavailable` (its screen-share module is off or
+  it has no helper support) or the node is too old to know `screen.helper_install`, and `external` when the helper is
+  managed elsewhere; a version is shown only for a helper that is there and only when the node reported one. It
+  answers 404 while the `screen-share` module is off or the computer is not a Linux or Windows computer. `POST` to the
+  same address installs or reinstalls the release's helper now, clearing the backoff and the give-up; it answers 409
+  while the module is off, the computer is not a Windows computer, the computer is offline or an install is already
+  running.
 - **How the node starts it.** One loopback TCP connection per stream and a one-time token as the helper's first
   line (`server/internal/modules/screen-share/nodescreen/screenhelper_stream.go`); the helper carries the video
   wire (`spec/fixtures/screen-video`) and the node joins it to the pair's screen session. `--preflight` answers

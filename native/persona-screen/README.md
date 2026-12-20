@@ -78,9 +78,11 @@ the line must name `persona-screen` and carry the wire number that node speaks, 
 platform is `windows/amd64`; another platform is skipped with a `note:` line. The build needs cargo, the Rust target
 `x86_64-pc-windows-gnu` and the mingw-w64 linker `x86_64-w64-mingw32-gcc`; a machine without them skips the platform
 with a `note:` line and exits 0, so a release is never blocked by a missing helper toolchain. The last line is
-`SCREEN-RELEASE: <n> built, <m> skipped`; a build that could run and failed exits 1, and the caller must not swallow
-that. The build goes to a target directory outside the checkout and outside `$HOME`, and this computer's paths are
-remapped out of the binary (`scripts/release/check_bundle_privacy.py` scans the release for them).
+`SCREEN-RELEASE: <n> built, <m> skipped`, with `, <k> failed` appended when a build failed; a run that ends before the
+builds prints no such line at all, and the caller must treat a missing one as a failure. A build that could run and
+failed exits 1, and the caller must not swallow that. The build goes to a target directory outside the checkout and
+outside `$HOME`, and this computer's paths are remapped out of the binary
+(`scripts/release/check_bundle_privacy.py` scans the release for them).
 
 ## Status
 
