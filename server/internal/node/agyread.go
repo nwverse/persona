@@ -342,12 +342,8 @@ func agyPrepareInputs(steps []agyStep, steered *agyinput.Steered, retrySets ...*
 }
 
 func isAgyCompactCommand(text string) bool { return agytext.IsCompactCommand(text) }
-func agyWorkspaceCwd(raw string) string    { return agytext.WorkspaceCwd(raw) }
-func agySystemMessageMeta(raw string) (string, string) {
-	return agytext.SystemMessageMeta(raw)
-}
-func agyUserText(text string) string   { return compat.CleanAgyUserText(text) }
-func agyToolOutput(text string) string { return agytext.ToolOutput(text) }
+func agyUserText(text string) string       { return compat.CleanAgyUserText(text) }
+func agyToolOutput(text string) string     { return agytext.ToolOutput(text) }
 func agyAttachedImagePaths(text string) map[string]bool {
 	return agytext.AttachedImagePaths(text)
 }
