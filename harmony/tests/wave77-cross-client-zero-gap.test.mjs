@@ -1,0 +1,874 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+
+// ---------------------------------------------------------------------------
+// Module hooks so Node executes real ChatAttachments.ets with mock ImageKit
+// ---------------------------------------------------------------------------
+const w77 = {
+  db: new Map(),
+  files: new Map(),
+  directories: new Set(),
+  fds: new Map(),
+  nextFd: 1,
+  imageMime: 'image/png',
+  imageWidth: 1080,
+  imageHeight: 8400,
+  packSizes: [],
+  packErrorAt: -1,
+  packCalls: 0,
+  createPixelMapCalls: [],
+  pixelMapReleases: 0,
+  sourceReleases: 0,
+  packerReleases: 0,
+  putCalls: 0
+};
+globalThis.__w77 = w77;
+
+const mockModules = new Map([
+  ['@kit.AbilityKit', `
+    export const common = {};
+    export const wantConstant = { Flags: { FLAG_AUTH_READ_URI_PERMISSION: 1 } };
+  `],
+  ['@kit.ArkTS', `
+    export const util = {
+      generateRandomUUID: () => globalThis.__w77Uuid(),
+      TextEncoder: { create: () => ({ encodeInto: (s) => new globalThis.TextEncoder().encode(s) }) },
+      Base64Helper: class {
+        encodeToStringSync(bytes) { return Buffer.from(bytes).toString('base64'); }
+      }
+    };
+  `],
+  ['@kit.ArkData', `
+    export const dataSharePredicates = { DataSharePredicates: class { equalTo() { return this; } } };
+  `],
+  ['@kit.MediaLibraryKit', `
+    export const photoAccessHelper = {
+      PhotoViewMIMETypes: { IMAGE_TYPE: 'image/*' },
+      PhotoType: { IMAGE: 1 },
+      PhotoSelectOptions: class {},
+      PhotoViewPicker: class { async select() { return { photoUris: [] }; } },
+      getPhotoAccessHelper: () => ({ async getAssets() { return { getCount: () => 0, async getFirstObject() { return undefined; }, close() {} }; } })
+    };
+  `],
+  ['@kit.CoreFileKit', `
+    const s = globalThis.__w77;
+    export const picker = { DocumentSelectOptions: class {}, DocumentViewPicker: class { async select() { return []; } } };
+    export const fileUri = {
+      FileUri: class { constructor(u) { this.name = u.split('/').pop() || 'file'; } },
+      getUriFromPath: (p) => 'file://' + p
+    };
+    export const fileIo = {
+      OpenMode: { READ_ONLY: 0, WRITE_ONLY: 1, CREATE: 2, TRUNC: 4 },
+      statSync(p) {
+        if (s.directories.has(p)) return { size: 0 };
+        const buf = s.files.get(p);
+        if (!buf) throw new Error('ENOENT');
+        return { size: buf.byteLength };
+      },
+      mkdirSync(p) { s.directories.add(p); },
+      unlinkSync(p) { s.files.delete(p); },
+      openSync(p, mode) {
+        const fd = s.nextFd++;
+        if (mode === 0) {
+          const buf = s.files.get(p);
+          if (!buf) throw new Error('ENOENT');
+          s.fds.set(fd, { p, read: true, buf, pos: 0 });
+        } else {
+          s.fds.set(fd, { p, read: false, chunks: [] });
+        }
+        return { fd };
+      },
+      readSync(fd, dst, opts) {
+        const h = s.fds.get(fd);
+        const take = Math.min(opts?.length ?? dst.byteLength, h.buf.byteLength - h.pos);
+        if (take <= 0) return 0;
+        new Uint8Array(dst).set(h.buf.subarray(h.pos, h.pos + take));
+        h.pos += take;
+        return take;
+      },
+      writeSync(fd, src, opts) {
+        const h = s.fds.get(fd);
+        const len = opts?.length ?? src.byteLength;
+        h.chunks.push(new Uint8Array(src.slice(0, len)));
+        return len;
+      },
+      closeSync(fd) {
+        const h = s.fds.get(fd);
+        if (h && !h.read) {
+          const total = h.chunks.reduce((a, b) => a + b.byteLength, 0);
+          const merged = new Uint8Array(total);
+          let off = 0;
+          for (const c of h.chunks) { merged.set(c, off); off += c.byteLength; }
+          s.files.set(h.p, merged);
+        }
+        s.fds.delete(fd);
+      }
+    };
+  `],
+  ['@kit.ImageKit', `
+    const s = globalThis.__w77;
+    export const image = {
+      CropAndScaleStrategy: { SCALE_FIRST: 0, CROP_FIRST: 1 },
+      createImageSource(path) {
+        return {
+          async getImageInfo() {
+            return { mimeType: s.imageMime, size: { width: s.imageWidth, height: s.imageHeight } };
+          },
+          async createPixelMap(opts) {
+            s.createPixelMapCalls.push(structuredClone(opts || {}));
+            return {
+              async release() { s.pixelMapReleases++; }
+            };
+          },
+          async release() { s.sourceReleases++; }
+        };
+      },
+      createImagePacker() {
+        return {
+          async packToData(_pm, opts) {
+            const idx = s.packCalls++;
+            if (s.packErrorAt >= 0 && idx === s.packErrorAt) throw new Error('pack_boom');
+            const size = idx < s.packSizes.length ? s.packSizes[idx] : 1024;
+            const out = new Uint8Array(size);
+            out.fill((opts?.quality || 75) & 0xff);
+            return out.buffer;
+          },
+          async release() { s.packerReleases++; }
+        };
+      }
+    };
+  `],
+  ['w77:strings', `
+    const table = {
+      chat_long_image_note: '(Long image split into {total} parts, in order)',
+      chat_long_image_note_partial: '(Long image split into {total} parts, in order; only the first {attached} are attached)',
+      chat_long_image_slices_badge: '{count} parts'
+    };
+    export const tr = (k) => table[k] || k;
+  `],
+  ['w77:transport', `
+    export class HttpFailure extends Error {
+      constructor(status, code, resultUnknown = false, resultPending = false) {
+        super(code);
+        this.status = status;
+        this.code = code;
+        this.resultUnknown = resultUnknown;
+        this.resultPending = resultPending;
+      }
+    }
+  `],
+  ['w77:local-store', `
+    const s = globalThis.__w77;
+    export class LocalStore {
+      async open() {}
+      async close() {}
+      revision() { return 1; }
+      accepts() { return true; }
+      async keys() { return Array.from(s.db.keys()); }
+      async get(k) { return s.db.get(k) || ''; }
+      async put(k, v) { s.putCalls++; s.db.set(k, v); }
+      async remove(k) { s.db.delete(k); }
+    }
+  `],
+  ['w77:wire', `
+    export class ImageLimits {}
+    export class ResourceRow {
+      constructor(id = '', machine = '', session = '', manager = '') {
+        this.id = id; this.machine = machine; this.session = session; this.manager = manager;
+        this._data = {};
+      }
+      data() { return this._data; }
+    }
+    export const Wire = {
+      maxBytes: 1024 * 1024,
+      text: (o, k, d = '') => (o && typeof o[k] === 'string' ? o[k] : d),
+      bool: (o, k, d = false) => (o && typeof o[k] === 'boolean' ? o[k] : d),
+      number: (o, k, d = 0) => (o && typeof o[k] === 'number' && Number.isFinite(o[k]) ? o[k] : d),
+      rows: (o, k) => (o && Array.isArray(o[k]) ? o[k] : []),
+      parse: (s) => JSON.parse(s),
+      payload: (keys, values) => {
+        const out = {};
+        for (let i = 0; i < keys.length; i++) out[keys[i]] = values[i];
+        return out;
+      }
+    };
+  `]
+]);
+
+globalThis.__w77Uuid = () => randomUUID();
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (mockModules.has(specifier)) return { url: 'w77-mod:' + specifier, shortCircuit: true };
+    if (specifier.endsWith('/design/Strings')) return { url: 'w77-mod:w77:strings', shortCircuit: true };
+    if (context.parentURL?.endsWith('/ChatAttachments.ets')) {
+      if (specifier === '../platform/HubTransport') return { url: 'w77-mod:w77:transport', shortCircuit: true };
+      if (specifier === '../platform/LocalStore') return { url: 'w77-mod:w77:local-store', shortCircuit: true };
+      if (specifier === './Wire') return { url: 'w77-mod:w77:wire', shortCircuit: true };
+    }
+    if ((specifier.startsWith('./') || specifier.startsWith('../')) && !/\.(ts|ets|mjs|js)$/.test(specifier)) {
+      const parentPath = context.parentURL?.startsWith('file://') ? path.dirname(fileURLToPath(context.parentURL)) : '';
+      if (parentPath) {
+        if (existsSync(path.join(parentPath, specifier + '.ts'))) {
+          return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+        }
+        if (existsSync(path.join(parentPath, specifier + '.ets'))) {
+          return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
+        }
+      }
+    }
+    return next(specifier, context);
+  },
+  load(url, context, next) {
+    if (url.startsWith('w77-mod:')) {
+      return { format: 'module', shortCircuit: true, source: mockModules.get(url.slice('w77-mod:'.length)) };
+    }
+    if (url.endsWith('.ets')) {
+      let src = readFileSync(fileURLToPath(url), 'utf8');
+      src = src.replace(/@ObservedV2\b/g, '').replace(/@Trace\b/g, '');
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: stripTypeScriptTypes(src, { mode: 'strip', sourceUrl: url })
+      };
+    }
+    return next(url, context);
+  }
+});
+
+const {
+  LONG_IMAGE_MIN_SHORT_SIDE,
+  LONG_IMAGE_RATIO,
+  LONG_IMAGE_SLICE_OVERLAP,
+  appendLongImageSliceNote,
+  chooseLongImageSlices,
+  estimateLongImageSliceCount,
+  longImageShortSides,
+  longImageSliceSteps,
+  planLongImageSlices,
+  shouldSliceLongImage,
+  sliceLongImageRanges
+} = await import('../entry/src/main/ets/core/LongImageSlices.ts');
+
+const {
+  BackgroundSeenStore,
+  buildBackgroundSeenRequest,
+  classifyMainChatDetachEvidence,
+  classifyTranscriptRoundForDetach,
+  compareIsoNano,
+  maxIsoNano,
+  parseBackgroundSeen,
+  partitionScheduledRunOutcomes
+} = await import('../entry/src/main/ets/core/MainChatBackgroundDetach.ts');
+
+const { splitBackgroundRounds } = await import('../entry/src/main/ets/core/BackgroundActivity.ts');
+const {
+  AUTOMATION_GUARD_FIELDS,
+  governanceGuardUnconfirmedKey,
+  isConfirmedAssistantFollowField,
+  isGovernanceGuardField,
+  verifyGovernanceGuardEcho
+} = await import('../entry/src/main/ets/core/AutomationGovernanceGuards.ts');
+const { ChatAttachments, ChatAttachment } = await import('../entry/src/main/ets/models/ChatAttachments.ets');
+
+// ---------------------------------------------------------------------------
+// 1. Cross-client tracking 67-item zero-gap audit (read-only on YAML)
+// ---------------------------------------------------------------------------
+const SUPPLEMENTAL_HARMONY_EVIDENCE = new Map([
+  ['selective-background-unread', [
+    'harmony/entry/src/main/ets/core/UnreadQuietRules.ts',
+    'harmony/entry/src/main/ets/components/PhoneAgentSettingsPage.ets',
+    'harmony/tests/wave63-unread-quiet-idle-close-inbox-automation.test.mjs'
+  ]],
+  ['assistant-view-v15', [
+    'harmony/tests/assistant-view.test.mjs',
+    'harmony/entry/src/main/ets/models/AssistantView.ets'
+  ]],
+  ['extension-client-platforms', [
+    'harmony/entry/src/main/ets/core/ExtensionSchedulesClients.ts',
+    'harmony/tests/wave63-unread-quiet-idle-close-inbox-automation.test.mjs'
+  ]],
+  ['model-inheritance-catalog', [
+    'harmony/entry/src/main/ets/core/ModelProfiles.ts',
+    'harmony/tests/wave61-models-switch-all-quota.test.mjs'
+  ]],
+  ['model-override-reset-restore', [
+    'harmony/entry/src/main/ets/core/AssistantModelSwitchLogic.ts',
+    'harmony/tests/wave61-models-switch-all-quota.test.mjs'
+  ]],
+  ['model-switch-all', [
+    'harmony/entry/src/main/ets/core/ModelSwitchAll.ts',
+    'harmony/tests/wave61-models-switch-all-quota.test.mjs'
+  ]],
+  ['model-pick-pin', [
+    'harmony/entry/src/main/ets/core/ModelDisplay.ts',
+    'harmony/tests/wave61-models-switch-all-quota.test.mjs'
+  ]],
+  ['long-picture-slices', [
+    'harmony/entry/src/main/ets/core/LongImageSlices.ts',
+    'harmony/entry/src/main/ets/models/ChatAttachments.ets',
+    'harmony/entry/src/main/ets/components/AttachmentStrip.ets',
+    'harmony/tests/wave77-cross-client-zero-gap.test.mjs'
+  ]],
+  ['main-background-to-notifications', [
+    'harmony/entry/src/main/ets/core/MainChatBackgroundDetach.ts',
+    'harmony/entry/src/main/ets/core/BackgroundActivity.ts',
+    'harmony/entry/src/main/ets/models/ClientModel.ets',
+    'harmony/entry/src/main/ets/components/PhoneBackgroundActivity.ets',
+    'harmony/tests/wave77-cross-client-zero-gap.test.mjs'
+  ]]
+]);
+
+test('Wave 77 zero-gap audit covers all 67 spec/cross-client-tracking.yaml items with existing Harmony evidence', () => {
+  const raw = readFileSync(path.join(REPO_ROOT, 'spec/cross-client-tracking.yaml'), 'utf8').replace(/\r\n/g, '\n');
+  const chunks = raw.split('\n  - id: ');
+  assert.ok(chunks.length >= 68, `expected >= 67 items, got ${chunks.length - 1}`);
+  const missing = [];
+  const missingFiles = [];
+  for (let i = 1; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    const id = chunk.splitlines ? '' : chunk.split('\n')[0].trim();
+    const yamlPaths = Array.from(chunk.matchAll(/-\s+(harmony\/[^\s]+)/g)).map((m) => m[1]);
+    const extraPaths = SUPPLEMENTAL_HARMONY_EVIDENCE.get(id) || [];
+    const combined = Array.from(new Set([...yamlPaths, ...extraPaths]));
+    if (combined.length === 0) {
+      missing.push(id);
+      continue;
+    }
+    const existing = combined.filter((p) => existsSync(path.join(REPO_ROOT, p)));
+    if (existing.length === 0) {
+      missingFiles.push({ id, combined });
+    }
+  }
+  assert.deepEqual(missing, [], `unmapped tracking items: ${missing.join(', ')}`);
+  assert.deepEqual(missingFiles, [], `items with no existing Harmony evidence files: ${JSON.stringify(missingFiles)}`);
+});
+
+// ---------------------------------------------------------------------------
+// 2. main-background-to-notifications (#24004) — 100% shared fixture parity
+// ---------------------------------------------------------------------------
+test('MainChatBackgroundDetach matches 100% of spec/fixtures/main-chat-background/cases.json', () => {
+  const fixture = JSON.parse(readFileSync(path.join(REPO_ROOT, 'spec/fixtures/main-chat-background/cases.json'), 'utf8'));
+  assert.ok(Array.isArray(fixture.cases) && fixture.cases.length >= 40);
+  for (const tc of fixture.cases) {
+    const actual = classifyMainChatDetachEvidence(tc.evidence);
+    assert.equal(actual, tc.expect, `fixture mismatch for "${tc.name}": expected=${JSON.stringify(tc.expect)} actual=${JSON.stringify(actual)}`);
+  }
+});
+
+test('splitBackgroundRounds honors default-off, detaches opt-in routine rounds, and keeps owner/error/pending rounds inline', () => {
+  const patrolRound = [
+    {
+      id: 'p1',
+      role: 'user',
+      kind: 'text',
+      text: 'patrol check',
+      ts: '2026-12-20T05:00:00.000000001Z',
+      source: { kind: 'patrol', title: 'Health check', push: 'asked' }
+    },
+    { id: 'p2', role: 'assistant', kind: 'text', text: 'all good', ts: '2026-12-20T05:00:01Z' }
+  ];
+  const ownerAlertRound = [
+    {
+      id: 'a1',
+      role: 'user',
+      kind: 'text',
+      text: 'patrol alert',
+      ts: '2026-12-20T05:01:00Z',
+      source: { kind: 'patrol', title: 'Health check', push: 'asked' }
+    },
+    {
+      id: 'a2',
+      role: 'assistant',
+      kind: 'tool_use',
+      tool_use_id: 'tu-1',
+      tool_name: 'mcp__persona__notify_user',
+      tool_input: { text: 'Action required' }
+    }
+  ];
+  const errorRound = [
+    {
+      id: 'e1',
+      role: 'user',
+      kind: 'text',
+      text: 'scheduled',
+      ts: '2026-12-20T05:02:00Z',
+      source: { kind: 'scheduled_task', title: 'Digest' }
+    },
+    { id: 'e2', role: 'assistant', kind: 'text', is_error: true, text: 'Please run /login · API Error: 403' }
+  ];
+  const all = [...patrolRound, ...ownerAlertRound, ...errorRound];
+
+  // Default OFF preserves exact legacy behavior (asked patrol stays inline if no supervision_finish)
+  const off = splitBackgroundRounds(all, false, false, false);
+  assert.ok(off.timeline.some((it) => it.id === 'p1'), 'default-off must keep patrol inline');
+
+  // Opt-in ON detaches verified routine patrol while keeping notify_user & error rounds inline
+  const on = splitBackgroundRounds(all, false, false, true);
+  assert.ok(!on.timeline.some((it) => it.id === 'p1'), 'opt-in must detach routine patrol');
+  assert.equal(on.rounds.length, 1);
+  assert.equal(on.rounds[0].detachCategory, 'patrol');
+  assert.ok(on.timeline.some((it) => it.id === 'a1'), 'owner alert round must stay inline');
+  assert.ok(on.timeline.some((it) => it.id === 'e1'), 'cut-off/error round must stay inline');
+
+  // Running last round is never detached
+  assert.equal(classifyTranscriptRoundForDetach(patrolRound, true, true), '');
+  // AutomationGovernanceGuards keeps exact 4 Wave-47 fields; main_background_to_notifications uses isConfirmedAssistantFollowField
+  assert.deepEqual(Array.from(AUTOMATION_GUARD_FIELDS), [
+    'park_watch_auto_approve',
+    'accept_goal_landing_check',
+    'accept_unlanded_followup_required',
+    'handoff_requires_structure'
+  ]);
+  assert.equal(isGovernanceGuardField('main_background_to_notifications'), false);
+  assert.equal(isConfirmedAssistantFollowField('main_background_to_notifications'), true);
+  assert.equal(isConfirmedAssistantFollowField('park_watch_auto_approve'), true);
+  assert.equal(governanceGuardUnconfirmedKey('main_background_to_notifications'), 'main_background_to_notifications_unconfirmed');
+  assert.equal(verifyGovernanceGuardEcho({ manager: 'm1' }, 'main_background_to_notifications', 'm1', true), false);
+  assert.equal(verifyGovernanceGuardEcho({ manager: 'm1', main_background_to_notifications: true }, 'main_background_to_notifications', 'm1', true), true);
+  assert.equal(verifyGovernanceGuardEcho({ manager: 'm2', main_background_to_notifications: true }, 'main_background_to_notifications', 'm1', true), false);
+
+  // Hardening regression 1: Absorbed owner message as 2nd user item fails open ('')
+  const absorbedOwnerRound = [
+    {
+      id: 'sup1',
+      role: 'user',
+      kind: 'text',
+      text: 'supervise task',
+      source: { kind: 'supervision', title: 'Task A' }
+    },
+    { id: 'sup2', role: 'assistant', kind: 'text', text: 'checking...' },
+    { id: 'sup3', role: 'user', kind: 'text', text: 'owner interjection with no source' }
+  ];
+  assert.equal(classifyTranscriptRoundForDetach(absorbedOwnerRound, false, false), '');
+
+  // Hardening regression 2: client_msg_id strict recognition
+  const unknownClientIdRound = [
+    {
+      id: 'c1',
+      role: 'user',
+      kind: 'text',
+      client_msg_id: 'owner-client-123',
+      text: 'a2a lookalike',
+      source: { kind: 'conversation', title: 'Peer' }
+    }
+  ];
+  assert.equal(classifyTranscriptRoundForDetach(unknownClientIdRound, false, false), '');
+  const validA2aRound = [
+    {
+      id: 'c2',
+      role: 'user',
+      kind: 'text',
+      client_msg_id: 'persona-a2a-abc123',
+      text: '<persona-context kind="message-source">{"kind":"conversation","relay_id":"persona-a2a-abc123"}</persona-context>\nhello',
+      source: { kind: 'conversation', title: 'Peer' }
+    }
+  ];
+  assert.equal(classifyTranscriptRoundForDetach(validA2aRound, false, false), 'conversation');
+
+  // Hardening regression 3: Historical ask_user card-answer Persona notice stays inline
+  const cardAnswerNoticeRound = [
+    {
+      id: 'ca1',
+      role: 'user',
+      kind: 'text',
+      text: [
+        '🔔 你 12-20 10:00 用 ask_user 问过用户（wait: false，当时没有等回答）：\n- 部署到哪？',
+        '用户在卡片上回答了：\n- 部署到哪？ → 生产环境',
+        '照用户的回答接着做，做了什么、还要用户做什么，简短告诉用户。',
+        '（这是 Persona 的通知，不是用户在这里发的消息。）'
+      ].join('\n\n'),
+      source: { kind: 'notice', title: 'Persona' }
+    }
+  ];
+  assert.equal(classifyTranscriptRoundForDetach(cardAnswerNoticeRound, false, false), '');
+
+  // Hardening regression 4: Incomplete tool item & activeInteractionIds fail open
+  const incompleteToolRound = [
+    {
+      id: 'it1',
+      role: 'user',
+      kind: 'text',
+      text: 'patrol',
+      source: { kind: 'patrol', title: 'Check', push: 'asked' }
+    },
+    {
+      id: 'it2',
+      role: 'assistant',
+      kind: 'tool_use',
+      tool_use_id: 'tu-inc',
+      tool_name: 'read_file',
+      stored: { complete: false }
+    }
+  ];
+  assert.equal(classifyTranscriptRoundForDetach(incompleteToolRound, false, false), '');
+  const activeInteractionRound = [
+    {
+      id: 'ai1',
+      role: 'user',
+      kind: 'text',
+      text: 'patrol',
+      source: { kind: 'patrol', title: 'Check', push: 'asked' }
+    },
+    { id: 'ai2', role: 'assistant', kind: 'text', interaction_id: 'int-42', text: 'waiting' }
+  ];
+  assert.equal(
+    classifyTranscriptRoundForDetach(activeInteractionRound, false, false, undefined, { activeInteractionIds: new Set(['int-42']) }),
+    ''
+  );
+});
+
+test('BackgroundSeenStore preserves nanoseconds, per-session isolation, prototype safety & scheduled-run fail-open', () => {
+  assert.equal(compareIsoNano('2026-12-20T05:00:00.000000002Z', '2026-12-20T05:00:00.000000001Z'), 1);
+  assert.equal(maxIsoNano('2026-12-20T05:00:00.000000001Z', '2026-12-20T05:00:00.000000009Z'), '2026-12-20T05:00:00.000000009Z');
+
+  assert.equal(buildBackgroundSeenRequest('main', '2026-12-20T05:00:00Z', ''), undefined);
+  assert.equal(buildBackgroundSeenRequest('main', 'not-a-date', 's1'), undefined);
+  assert.equal(buildBackgroundSeenRequest('main', '2026-12-20T05:00:00Z', '__proto__'), undefined);
+  assert.deepEqual(buildBackgroundSeenRequest('main', '2026-12-20T05:00:00Z', 's1'), {
+    surface: 'main',
+    session_id: 's1',
+    observed_at: '2026-12-20T05:00:00Z'
+  });
+  assert.deepEqual(buildBackgroundSeenRequest('routines', '2026-12-20T05:00:00Z'), {
+    surface: 'routines',
+    observed_at: '2026-12-20T05:00:00Z'
+  });
+
+  const parsed = parseBackgroundSeen(JSON.parse('{"main_seen_by_session":{"s1":"2026-12-20T05:00:00.000000005Z","__proto__":"2026-12-20T09:00:00Z"}}'));
+  assert.equal(Object.prototype.hasOwnProperty.call(parsed.main_seen_by_session, '__proto__'), false);
+
+  const store = new BackgroundSeenStore();
+  store.merge('hub-a', 'mgr-1', parsed);
+  // Older timestamp cannot regress
+  store.merge('hub-a', 'mgr-1', { main_seen_by_session: { s1: '2026-12-20T05:00:00.000000001Z' } });
+  assert.equal(store.mainSeenForSession('hub-a', 'mgr-1', 's1'), '2026-12-20T05:00:00.000000005Z');
+  // Session s2 and hub-b stay isolated
+  assert.equal(store.mainSeenForSession('hub-a', 'mgr-1', 's2'), '');
+  assert.equal(store.mainSeenForSession('hub-b', 'mgr-1', 's1'), '');
+  assert.equal(
+    store.countUnseenTimestamps('hub-a', 'mgr-1', 's1', [
+      '2026-12-20T05:00:00.000000004Z',
+      '2026-12-20T05:00:00.000000005Z',
+      '2026-12-20T05:00:00.000000006Z'
+    ]),
+    1
+  );
+  store.clearHub('hub-a');
+  assert.equal(store.mainSeenForSession('hub-a', 'mgr-1', 's1'), '');
+
+  // Scheduled run partitioning: attention-first failures + unseen completions, fail-open on incomplete signals
+  const runs = [
+    { id: 'r-quiet', quiet: true, completedAt: '2026-12-20T06:00:00Z' },
+    { id: 'r-seen', quiet: false, completedAt: '2026-12-20T04:00:00Z' },
+    { id: 'r-unseen', quiet: false, completedAt: '2026-12-20T05:30:00Z' },
+    { id: 'r-fail', failed: true, completedAt: '2026-12-20T03:00:00Z' }
+  ];
+  const part = partitionScheduledRunOutcomes(runs, '2026-12-20T05:00:00Z');
+  assert.deepEqual(part.attention.map((r) => r.id), ['r-fail', 'r-unseen']);
+  assert.deepEqual(part.quiet.map((r) => r.id), ['r-quiet', 'r-seen']);
+  assert.equal(part.failOpenAllVisible, false);
+  const inc = partitionScheduledRunOutcomes(runs, '2026-12-20T05:00:00Z', { scheduleIncomplete: true });
+  assert.equal(inc.failOpenAllVisible, true);
+  assert.equal(inc.attention.length, 4);
+  assert.equal(inc.quiet.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 3. long-picture-slices (#35106 / #35218 / #35244) — geometry, budget & runtime
+// ---------------------------------------------------------------------------
+test('LongImageSlices matches Web/Android protocol constants, geometry, stepping, prefix & notes', async () => {
+  assert.equal(LONG_IMAGE_RATIO, 2);
+  assert.equal(LONG_IMAGE_SLICE_OVERLAP, 48);
+  assert.equal(LONG_IMAGE_MIN_SHORT_SIDE, 720);
+
+  // Thresholds
+  assert.equal(shouldSliceLongImage(1080, 8400, 1600), true);
+  assert.equal(shouldSliceLongImage(8400, 1080, 1600), true);
+  assert.equal(shouldSliceLongImage(1080, 2160, 1600), false, 'exact 2:1 must not slice');
+  assert.equal(shouldSliceLongImage(400, 1000, 1600), false, 'already within maxSide must not slice');
+  assert.equal(estimateLongImageSliceCount(1080, 8400, 1600), 6);
+
+  // Tall 1080x8400 with 48px overlap & far-edge alignment
+  const tallRects = planLongImageSlices(1080, 8400, 1080, 1600);
+  assert.equal(tallRects.length, 6);
+  assert.equal(tallRects[0].sy, 0);
+  assert.equal(tallRects[0].sh, 1600);
+  assert.equal(tallRects[1].sy, 1600 - 48);
+  const lastTall = tallRects[tallRects.length - 1];
+  assert.equal(lastTall.sy + lastTall.sh, 8400);
+  assert.equal(lastTall.sh, 1600);
+
+  // Wide 8400x1080 slices left-to-right
+  const wideRects = planLongImageSlices(8400, 1080, 1080, 1600);
+  assert.equal(wideRects.length, 6);
+  assert.equal(wideRects[0].sx, 0);
+  assert.equal(wideRects[wideRects.length - 1].sx + wideRects[wideRects.length - 1].sw, 8400);
+  assert.deepEqual(sliceLongImageRanges(1000, 1000, 1000, 1600), [{ start: 0, length: 1000 }]);
+
+  // Stepping order
+  assert.deepEqual(longImageShortSides(1080), [1080, 864, 720]);
+  assert.deepEqual(longImageSliceSteps(1080), [
+    { short: 1080, quality: 75 },
+    { short: 1080, quality: 60 },
+    { short: 864, quality: 60 },
+    { short: 720, quality: 60 }
+  ]);
+
+  // Budget fallback: quality 75 too big -> quality 60 fits all
+  const qSeen = [];
+  const allChoice = await chooseLongImageSlices(
+    1080, 8400, { maxSide: 1600, imageBytes: 500 }, { count: 8, bytes: 10_000 },
+    async (rect, q) => {
+      qSeen.push(`${rect.width}:${q}`);
+      return q === 75
+        ? { mime: 'image/jpeg', data: 'a'.repeat(800), bytes: 600 }
+        : { mime: 'image/jpeg', data: 'b'.repeat(400), bytes: 300 };
+    }
+  );
+  assert.equal(allChoice.kind, 'all');
+  assert.equal(allChoice.slices.length, 6);
+  assert.equal(allChoice.total, 6);
+  assert.equal(qSeen[0], '1080:75');
+  assert.equal(qSeen[1], '1080:60');
+
+  // Prefix truncation when final step still exceeds count room
+  const prefixChoice = await chooseLongImageSlices(
+    1080, 8400, { maxSide: 1600, imageBytes: 500 }, { count: 2, bytes: 10_000 },
+    async () => ({ mime: 'image/jpeg', data: 'c'.repeat(100), bytes: 75 })
+  );
+  assert.equal(prefixChoice.kind, 'prefix');
+  assert.equal(prefixChoice.slices.length, 2);
+  assert.ok(prefixChoice.total > 2);
+
+  // None/count & none/bytes
+  assert.equal((await chooseLongImageSlices(1080, 8400, { maxSide: 1600, imageBytes: 500 }, { count: 0, bytes: 10_000 }, async () => ({ mime: 'image/jpeg', data: 'd', bytes: 1 }))).why, 'count');
+  assert.equal((await chooseLongImageSlices(1080, 8400, { maxSide: 1600, imageBytes: 500 }, { count: 4, bytes: 5 }, async () => ({ mime: 'image/jpeg', data: 'dddddddddd', bytes: 8 }))).why, 'bytes');
+
+  // Note formatting EN / ZH / JA
+  assert.equal(
+    appendLongImageSliceNote('Check this', 6, 6, '(Long image split into {total} parts, in order)', '(Long image split into {total} parts, in order; only the first {attached} are attached)'),
+    'Check this\n(Long image split into 6 parts, in order)'
+  );
+  assert.equal(
+    appendLongImageSliceNote('请看', 2, 6, '（长图按顺序切成 {total} 张）', '（长图按顺序切成 {total} 张，只附上了前 {attached} 张）'),
+    '请看\n（长图按顺序切成 6 张，只附上了前 2 张）'
+  );
+  assert.equal(
+    appendLongImageSliceNote('', 4, 4, '（長い画像を順番に {total} 枚に分割）', '（長い画像を順番に {total} 枚に分割、最初の {attached} 枚のみ添付）'),
+    '（長い画像を順番に 4 枚に分割）'
+  );
+});
+
+test('ChatAttachments.prepareSend slices long screenshots, appends note, releases PixelMaps & preserves ordinary photos', async () => {
+  const ctx = { filesDir: '/sandbox', cacheDir: '/cache' };
+  const row = { id: 's1', machine: 'm1', session: 's1', manager: 'mgr1', data: () => ({}) };
+  const repo = {};
+  const model = {
+    demo: false,
+    features: ['upload_attachment'],
+    profile: { id: 'h1', hubId: 'h1', manager: 'mgr1', pin: 'p1' },
+    selected: row,
+    target: () => 'h1:mgr1:m1:s1',
+    scope: () => 'h1:mgr1',
+    pairingRevision: () => 1,
+    connectionGeneration: () => 1,
+    owns: () => true,
+    canSend: () => true,
+    repo: () => repo,
+    imageLimits: () => ({ perMessage: 8, maxSide: 1600, imageBytes: 100 * 1024, requestBytes: 4 * 1024 * 1024 })
+  };
+
+  // Case A: Long 1080x8400 screenshot -> 6 ordered JPEG slices + note + full PixelMap release
+  Object.assign(w77, {
+    db: new Map(), files: new Map(), directories: new Set(['/sandbox/chat-attachments']),
+    fds: new Map(), nextFd: 1, imageMime: 'image/png', imageWidth: 1080, imageHeight: 8400,
+    packSizes: [], packErrorAt: -1, packCalls: 0, createPixelMapCalls: [],
+    pixelMapReleases: 0, sourceReleases: 0, packerReleases: 0, putCalls: 0
+  });
+  const idLong = '11111111-1111-4111-8111-111111111111';
+  const pathLong = `/sandbox/chat-attachments/${idLong}.png`;
+  w77.files.set(pathLong, new Uint8Array(64));
+  const target = JSON.stringify(['h1', 'mgr1', 'm1', 's1']);
+  w77.db.set('attachments:' + target, JSON.stringify({
+    target,
+    selectionRevision: 1,
+    attachments: [{
+      id: idLong, kind: 'image', name: 'scroll.png', localPath: pathLong,
+      previewUri: 'file://' + pathLong, mime: 'image/png', size: 64,
+      width: 1080, height: 8400, status: 'selected', remotePath: '', remoteName: '',
+      overflowReason: '', revision: 1
+    }]
+  }));
+  const att = new ChatAttachments();
+  await att.open(model, ctx, row);
+  assert.equal(att.attachments[0].sliceCount, 6);
+  const prepared = await att.prepareSend('Read this');
+  assert.equal(prepared.images.length, 6);
+  assert.ok(prepared.images.every((img) => img.mime === 'image/jpeg'));
+  assert.match(prepared.text, /Read this\n\(Long image split into 6 parts, in order\)/);
+  assert.equal(w77.createPixelMapCalls[0].cropAndScaleStrategy, 1, 'must request CROP_FIRST');
+  assert.equal(w77.pixelMapReleases, w77.createPixelMapCalls.length, 'every PixelMap must be released');
+  assert.equal(w77.sourceReleases, 1);
+  assert.equal(w77.packerReleases, 1);
+
+  // Case B: Pack failure rejects cleanly AND releases PixelMap / ImageSource / ImagePacker
+  w77.packErrorAt = 0;
+  w77.packCalls = 0;
+  w77.pixelMapReleases = 0;
+  w77.sourceReleases = 0;
+  w77.packerReleases = 0;
+  w77.createPixelMapCalls = [];
+  await assert.rejects(() => att.prepareSend('Fail me'), /chat_attachment_image_unsupported/);
+  assert.equal(w77.pixelMapReleases, w77.createPixelMapCalls.length);
+  assert.equal(w77.sourceReleases, 1);
+  assert.equal(w77.packerReleases, 1);
+
+  // Case C: Ordinary 1200x900 photo stays single-image with sliceCount === 0 and no note
+  w77.packErrorAt = -1;
+  w77.imageWidth = 1200;
+  w77.imageHeight = 900;
+  w77.db.clear();
+  const idNorm = '22222222-2222-4222-8222-222222222222';
+  const pathNorm = `/sandbox/chat-attachments/${idNorm}.png`;
+  w77.files.set(pathNorm, new Uint8Array(64));
+  w77.db.set('attachments:' + target, JSON.stringify({
+    target,
+    selectionRevision: 1,
+    attachments: [{
+      id: idNorm, kind: 'image', name: 'photo.png', localPath: pathNorm,
+      previewUri: 'file://' + pathNorm, mime: 'image/png', size: 64,
+      width: 1200, height: 900, status: 'selected', remotePath: '', remoteName: '',
+      overflowReason: '', revision: 1
+    }]
+  }));
+  const attNorm = new ChatAttachments();
+  await attNorm.open(model, ctx, row);
+  assert.equal(attNorm.attachments[0].sliceCount, 0);
+  const prepNorm = await attNorm.prepareSend('Normal photo');
+  assert.equal(prepNorm.images.length, 1);
+  assert.equal(prepNorm.text, 'Normal photo');
+
+  // Case D: Long image budget exhaustion falls back to uploadAttachment with overflowNoticeKey
+  const uploadCalls = [];
+  const uploadRepo = {
+    async upload(uploadPath) {
+      uploadCalls.push(uploadPath);
+      return { path: '/remote/scroll.png', name: 'scroll.png' };
+    }
+  };
+  const makeBudgetModel = (limits) => ({
+    ...model,
+    repo: () => uploadRepo,
+    imageLimits: () => limits
+  });
+  Object.assign(w77, {
+    db: new Map(), files: new Map([[pathLong, new Uint8Array(64)]]),
+    directories: new Set(['/sandbox/chat-attachments']),
+    fds: new Map(), nextFd: 1, imageMime: 'image/png', imageWidth: 1080, imageHeight: 8400,
+    packSizes: [], packErrorAt: -1, packCalls: 0, createPixelMapCalls: [],
+    pixelMapReleases: 0, sourceReleases: 0, packerReleases: 0, putCalls: 0
+  });
+  w77.db.set('attachments:' + target, JSON.stringify({
+    target,
+    selectionRevision: 1,
+    attachments: [{
+      id: idLong, kind: 'image', name: 'scroll.png', localPath: pathLong,
+      previewUri: 'file://' + pathLong, mime: 'image/png', size: 64,
+      width: 1080, height: 8400, status: 'selected', remotePath: '', remoteName: '',
+      overflowReason: '', revision: 1
+    }]
+  }));
+  const attCountOv = new ChatAttachments();
+  await attCountOv.open(makeBudgetModel({ perMessage: 0, maxSide: 1600, imageBytes: 100 * 1024, requestBytes: 4 * 1024 * 1024 }), ctx, row);
+  const prepCountOv = await attCountOv.prepareSend('No room');
+  assert.equal(prepCountOv.images.length, 0);
+  assert.equal(prepCountOv.overflowNoticeKey, 'chat_attachment_photos_count_as_files');
+  assert.equal(uploadCalls.length, 1);
+  assert.match(prepCountOv.text, /\/remote\/scroll\.png/);
+
+  w77.db.set('attachments:' + target, JSON.stringify({
+    target,
+    selectionRevision: 1,
+    attachments: [{
+      id: idLong, kind: 'image', name: 'scroll.png', localPath: pathLong,
+      previewUri: 'file://' + pathLong, mime: 'image/png', size: 64,
+      width: 1080, height: 8400, status: 'selected', remotePath: '', remoteName: '',
+      overflowReason: '', revision: 1
+    }]
+  }));
+  const attSizeOv = new ChatAttachments();
+  await attSizeOv.open(makeBudgetModel({ perMessage: 8, maxSide: 1600, imageBytes: 100 * 1024, requestBytes: 200000 + 2 }), ctx, row);
+  const prepSizeOv = await attSizeOv.prepareSend('Tiny room');
+  assert.equal(prepSizeOv.images.length, 0);
+  assert.equal(prepSizeOv.overflowNoticeKey, 'chat_attachment_photos_size_as_files');
+  assert.equal(uploadCalls.length, 2);
+
+  // Case E: Stale draft long-image metadata whose disk image is ordinary 800x600 falls through cleanly
+  Object.assign(w77, {
+    db: new Map(), files: new Map([[pathLong, new Uint8Array(64)]]),
+    directories: new Set(['/sandbox/chat-attachments']),
+    fds: new Map(), nextFd: 1, imageMime: 'image/png', imageWidth: 800, imageHeight: 600,
+    packSizes: [], packErrorAt: -1, packCalls: 0, createPixelMapCalls: [],
+    pixelMapReleases: 0, sourceReleases: 0, packerReleases: 0, putCalls: 0
+  });
+  w77.db.set('attachments:' + target, JSON.stringify({
+    target,
+    selectionRevision: 1,
+    attachments: [{
+      id: idLong, kind: 'image', name: 'scroll.png', localPath: pathLong,
+      previewUri: 'file://' + pathLong, mime: 'image/png', size: 64,
+      width: 1080, height: 8400, status: 'selected', remotePath: '', remoteName: '',
+      overflowReason: '', revision: 1
+    }]
+  }));
+  const attStale = new ChatAttachments();
+  await attStale.open(model, ctx, row);
+  const prepStale = await attStale.prepareSend('Stale draft');
+  assert.equal(prepStale.images.length, 1);
+  assert.equal(prepStale.text, 'Stale draft');
+  assert.equal(attStale.attachments[0].sliceCount, 0);
+  assert.equal(w77.sourceReleases, 2);
+});
+
+// ---------------------------------------------------------------------------
+// 4. 4-locale string parity for all new Wave 77 keys
+// ---------------------------------------------------------------------------
+test('All 9 new Wave 77 localization keys exist with identical placeholders across base, en_US, zh_CN, ja_JP', () => {
+  const keys = [
+    'chat_long_image_note',
+    'chat_long_image_note_partial',
+    'chat_long_image_slices_badge',
+    'main_background_to_notifications',
+    'main_background_to_notifications_hint',
+    'main_background_to_notifications_unconfirmed',
+    'background_activity_mark_seen',
+    'background_activity_unseen_badge',
+    'background_activity_all_seen'
+  ];
+  const extractPlaceholders = (s) => Array.from(s.matchAll(/\{[a-zA-Z0-9_]+\}/g)).map((m) => m[0]).sort();
+  const baseMap = new Map(
+    JSON.parse(readFileSync(path.join(REPO_ROOT, 'harmony/entry/src/main/resources/base/element/string.json'), 'utf8'))
+      .string.map((entry) => [entry.name, entry.value])
+  );
+  for (const locale of ['en_US', 'zh_CN', 'ja_JP']) {
+    const locMap = new Map(
+      JSON.parse(readFileSync(path.join(REPO_ROOT, `harmony/entry/src/main/resources/${locale}/element/string.json`), 'utf8'))
+        .string.map((entry) => [entry.name, entry.value])
+    );
+    for (const k of keys) {
+      assert.ok(baseMap.has(k), `missing base key ${k}`);
+      assert.ok(locMap.has(k), `missing ${locale} key ${k}`);
+      assert.deepEqual(extractPlaceholders(locMap.get(k)), extractPlaceholders(baseMap.get(k)), `placeholder mismatch for ${locale}:${k}`);
+    }
+  }
+});

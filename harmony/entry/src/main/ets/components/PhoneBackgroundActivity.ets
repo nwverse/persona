@@ -2,7 +2,7 @@ import type { UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { SupervisionRoleActivity } from './SupervisionRoleActivity';
 import { resolveChatEntityNavigation } from '../models/SideSessions';
 import type { AuditTime, BackgroundRound, UnifiedBackgroundGroup, UnifiedBackgroundSummaryView, UnifiedCategoryView } from '../core/BackgroundActivity';
-import { activityFeedRound, auditTime, BackgroundExpansionGeneration, compareAuditTime, isServerBackgroundFold, selectStandaloneServerFolds, splitBackgroundRounds, summarizeInternalReviewGroup, unifiedBackgroundGroups, unifiedBackgroundSummary } from '../core/BackgroundActivity';
+import { activityFeedRound, auditTime, BackgroundExpansionGeneration, compareAuditTime, compareIsoNano, isServerBackgroundFold, maxIsoNano, selectStandaloneServerFolds, splitBackgroundRounds, summarizeInternalReviewGroup, unifiedBackgroundGroups, unifiedBackgroundSummary } from '../core/BackgroundActivity';
 import { extractFeedPlansIndex, hydrateFeedItemsWithPlans, MAIN_FEED_TAIL_LIMIT, supportsFeedTail } from '../core/FeedTailProtocol';
 import {
   parsePrerequisiteTodoRaw,
@@ -148,6 +148,7 @@ export struct PhoneBackgroundActivity {
   @Local more: boolean = false;
   @Local cursor: string = '';
   @Local busy: boolean = true;
+  @Local private markingSeen: boolean = false;
   @Local error: string = '';
   @Local private stallTickNow: number = Date.now();
 
@@ -169,8 +170,56 @@ export struct PhoneBackgroundActivity {
       (main.manager || this.model.profile.manager) === this.manager && (this.row.manager || this.model.profile.manager) === this.manager;
   }
 
-  @Monitor('model.collaborationRolesEnabled')
+  @Monitor('model.collaborationRolesEnabled', 'model.mainBackgroundToNotificationsRev')
   rolesChanged(): void { if (this.current(this.ticket)) void this.load(); }
+
+  private mainDetachEnabled(): boolean {
+    return this.model.mainBackgroundToNotificationsFor(this.manager);
+  }
+
+  private roundTimestamps(): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < this.rounds.length; i++) {
+      const items = this.rounds[i].value.items;
+      let best: string | undefined;
+      for (let j = 0; j < items.length; j++) {
+        const ts = items[j].ts;
+        if (typeof ts === 'string' && ts.trim().length > 0) {
+          best = maxIsoNano(best, ts.trim());
+        }
+      }
+      if (best) out.push(best);
+    }
+    return out;
+  }
+
+  private unseenCount(): number {
+    if (!this.mainDetachEnabled()) return 0;
+    const _rev = this.model.backgroundSeenRev;
+    void _rev;
+    const sid = this.row.session || this.row.id;
+    return this.model.unseenMainBackgroundCount(sid, this.manager, this.roundTimestamps());
+  }
+
+  private latestRoundIso(): string {
+    const list = this.roundTimestamps();
+    let best = '';
+    for (let i = 0; i < list.length; i++) {
+      if (!best || compareIsoNano(list[i], best) > 0) best = list[i];
+    }
+    return best;
+  }
+
+  private markAllSeen(): void {
+    const sid = this.row.session || this.row.id;
+    const latest = this.latestRoundIso();
+    if (this.markingSeen || !sid || !latest || this.model.demo) return;
+    this.markingSeen = true;
+    const ticket = this.ticket;
+    void this.model.markBackgroundActivitySeen('main', latest, sid, this.manager).finally(() => {
+      if (this.current(ticket)) this.markingSeen = false;
+    });
+  }
 
   private rolesEnabled(): boolean {
     return this.model.collaborationRolesEnabledFor(this.row.manager);
@@ -223,7 +272,7 @@ export struct PhoneBackgroundActivity {
     this.feedTail = supportsFeedTail(manager?.data());
     this.feedCursors.clear();
     this.taskRows = this.model.todos;
-    this.busy = true; this.error = ''; this.more = false; this.cursor = ''; this.feed = []; this.eventRows = []; this.rounds = []; this.opened = [];
+    this.busy = true; this.markingSeen = false; this.error = ''; this.more = false; this.cursor = ''; this.feed = []; this.eventRows = []; this.rounds = []; this.opened = [];
     this.unifiedSummary = undefined; this.backgroundExpansions = new Map();
     this.standaloneServerFolds = []; this.backgroundExpansionGeneration.reset();
     try {
@@ -236,7 +285,7 @@ export struct PhoneBackgroundActivity {
         }
         const actual = this.model.mainActivityRow();
         const running = actual?.state === 'working' || actual?.state === 'running' || Wire.bool(actual?.data() || {}, 'working');
-        const projection = splitBackgroundRounds(items, running, this.rolesEnabled());
+        const projection = splitBackgroundRounds(items, running, this.rolesEnabled(), this.mainDetachEnabled());
         const next = Array.from(projection.rounds);
         this.rounds = reconcileBoundRows(this.rounds, next, (round: BackgroundRound) => round.id,
           this.model, this.model, this.scope, this.scope);
@@ -986,8 +1035,16 @@ export struct PhoneBackgroundActivity {
       Row().width(60).height(4).borderRadius(2).backgroundColor($r('app.color.activity_grabber')).margin({ top: 5, bottom: 4 }).accessibilityLevel('no')
       PersonaSheetHeader({
         title: tr('background_activity'),
+        subtitle: this.unseenCount() > 0 && !this.model.demo
+          ? tr('background_activity_unseen_badge').replace('{count}', String(this.unseenCount()))
+          : '',
         closeIdentity: 'activity.close',
-        onClose: () => this.onClose()
+        trailingLabel: this.unseenCount() > 0 && !this.model.demo
+          ? (this.markingSeen ? tr('sending') : tr('background_activity_mark_seen'))
+          : '',
+        trailingIdentity: 'activity.mark_seen',
+        onClose: () => this.onClose(),
+        onTrailing: () => this.markAllSeen()
       })
       if (this.error) {
         Text(trError(this.error))

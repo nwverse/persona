@@ -1,0 +1,861 @@
+// Strict Main Chat background detachment, per-conversation monotonic `background_seen` watermarks,
+// and attention-first scheduled-run partitioning (#24004).
+// Matches `spec/fixtures/main-chat-background/cases.json` 100% identically to Go (`server/internal/transcript`)
+// and Web (`web/src/lib/main-chat-fold.ts`). Zero `@kit.*` or ArkUI imports.
+
+import type { TranscriptFold, TranscriptItem } from './Domain';
+
+export type MainChatDetachCategory =
+  | ''
+  | 'supervision'
+  | 'conversation'
+  | 'patrol'
+  | 'scheduled_task'
+  | 'internal_review'
+  | 'settled_approval'
+  | 'extension'
+  | 'notice';
+
+export interface ActivePendingSignals {
+  readonly activeToolUseIds?: ReadonlySet<string>;
+  readonly activeInteractionIds?: ReadonlySet<string>;
+  readonly activePlanIds?: ReadonlySet<string>;
+}
+
+/**
+ * Shared fixture evidence structure matching `spec/fixtures/main-chat-background/cases.json`.
+ */
+export interface MainChatDetachEvidence {
+  readonly has_items?: boolean;
+  readonly source_kind?: string;
+  readonly source_title?: string;
+  readonly source_push?: string;
+  readonly injected_kind?: string;
+  readonly injected_state?: string;
+  readonly supervision_user?: boolean;
+  readonly supervision_level?: string;
+  readonly owner_request_context?: boolean;
+  readonly owner_subscribed?: boolean;
+  readonly owner_quoted?: boolean;
+  readonly quiet_scheduled_run?: boolean;
+  readonly has_notify_user?: boolean;
+  readonly has_ask_user?: boolean;
+  readonly has_urgent_call?: boolean;
+  readonly has_user_facing_task_review?: boolean;
+  readonly waiting_on_owner?: boolean;
+  readonly has_terminal_error_or_refusal?: boolean;
+  readonly absorbed_owner_message?: boolean;
+  readonly ask_escalate_receipt?: string;
+  readonly legacy_fold_tool_names?: readonly string[];
+  readonly task_plan_receipt?: string;
+  readonly task_review_verdict?: string;
+  readonly task_review_receipt?: string;
+  readonly notice_error_text?: string;
+  readonly reply_text?: string;
+  readonly owner_alert?: string;
+  readonly unrecovered_error?: string;
+  readonly wake?: boolean;
+}
+
+const KNOWN_OWNER_TOOLS: ReadonlySet<string> = new Set<string>([
+  'ask_user',
+  'urgent_call',
+  'notify_user',
+  'ask_escalate',
+  'task_review',
+  'supervision_finish',
+  'task_plan',
+  'persona_call',
+  'persona_tool_call'
+]);
+
+const INTERRUPT_MARKERS: ReadonlySet<string> = new Set<string>([
+  '已中断',
+  'Interrupted',
+  '中断しました'
+]);
+
+const RETRY_SUFFIX: string = '（正在重试）';
+const LEGACY_ESCALATE_RE: RegExp =
+  /^(?:The card went one level up its custody chain, to [^\s.]+\.|[1-9]\d* card\(s\) of task [^\s,]+ went one level up, to [^\s,]+, with your reason; the owner is not asked\. Tell the main conversation how it ends with conversation_send when that matters\.)$/;
+const PLAN_NEEDS_START_RE: RegExp = /^Plan\s+([^\s]+)\s+needs the user's Start\b/;
+const JSON_TOKEN_RE: RegExp = /"(?:\\.|[^"\\])*"|[{}[\],:]/g;
+const CUTOFF_REPLY_RE: RegExp =
+  /^(?:Please run \/login|Login expired ·|OAuth token revoked ·|Login reached its time limit ·|Individual quota reached\b|Request rejected \(429\) · upstream account quota usage limit has been reached; an account becomes available again at |The '[^'\r\n]+' model is not supported when using [^\r\n]+$|You(?:'|’)ve hit your [^·\n.]{0,40}\blimit\b|this conversation was compacted natively by |request inline media budget exceeded\b)/i;
+const AGY_TS_HEADER_RE: RegExp =
+  /^(?:Created At: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\r?\nCompleted At: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})(?:\r?\n|$))+/;
+const ESCALATED_REVIEW_MARKERS: readonly string[] = [
+  'The owner was asked whether to postpone it',
+  'waits for the user',
+  'started on the next model candidate'
+];
+const PROTO_KEYS: ReadonlySet<string> = new Set<string>(['__proto__', 'constructor', 'prototype']);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isClippedRecord(value: unknown): boolean {
+  return isPlainRecord(value) && Object.prototype.hasOwnProperty.call(value, 'zz_persona_clipped');
+}
+
+function stripTimestampHeaders(text: string): string {
+  if (!text.startsWith('Created At: ')) return text;
+  const match = AGY_TS_HEADER_RE.exec(text);
+  return match ? text.slice(match[0].length).replace(/^Output:\r?\n/, '') : text;
+}
+
+function barePersonaToolName(rawName: unknown): string {
+  if (typeof rawName !== 'string') return '';
+  const trimmed = rawName.trim();
+  if (!trimmed) return '';
+  const single = /^mcp_(?:persona|openclaw)(?:_[0-9a-f]{8,16})?_([a-z][a-z0-9_]*)$/i.exec(trimmed);
+  if (single) return single[1];
+  const dbl = /^mcp__(?:plugin_)?(?:persona|openclaw)__([a-z][a-z0-9_]*)$/.exec(trimmed);
+  if (dbl) return dbl[1];
+  return trimmed;
+}
+
+function hasDuplicateTopLevelKey(raw: string): boolean {
+  const seen = new Set<string>();
+  let depth = 0;
+  let expectKey = true;
+  const re = new RegExp(JSON_TOKEN_RE.source, 'g');
+  let m: RegExpExecArray | null = re.exec(raw);
+  while (m !== null) {
+    const tok = m[0];
+    if (tok === '{' || tok === '[') {
+      depth++;
+      if (depth === 1) expectKey = true;
+    } else if (tok === '}' || tok === ']') {
+      depth--;
+    } else if (tok === ',' && depth === 1) {
+      expectKey = true;
+    } else if (tok === ':' && depth === 1) {
+      expectKey = false;
+    } else if (depth === 1 && expectKey && tok[0] === '"') {
+      let key: string;
+      try {
+        key = JSON.parse(tok) as string;
+      } catch (_) {
+        return true;
+      }
+      if (seen.has(key)) return true;
+      seen.add(key);
+      expectKey = false;
+    }
+    m = re.exec(raw);
+  }
+  return false;
+}
+
+function parseStrictReceiptObject(rawText: string | undefined): Record<string, unknown> | undefined {
+  const raw = stripTimestampHeaders(rawText || '').trim();
+  if (!raw.startsWith('{') || hasDuplicateTopLevelKey(raw)) return undefined;
+  try {
+    const value: unknown = JSON.parse(raw);
+    return isPlainRecord(value) ? value : undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
+
+export function isStrictInternalEscalateReceipt(rawText: string | undefined, isError: boolean = false): boolean {
+  if (isError) return false;
+  const raw = stripTimestampHeaders(rawText || '');
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    const obj = parseStrictReceiptObject(rawText);
+    if (!obj || obj['background'] !== true) return false;
+    const keys = Object.keys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === 'background') continue;
+      if (k === 'message' && typeof obj['message'] === 'string') continue;
+      return false;
+    }
+    return true;
+  }
+  return LEGACY_ESCALATE_RE.test(trimmed);
+}
+
+export function isStrictInternalReviewReceipt(rawText: string | undefined, isError: boolean = false): boolean {
+  if (isError) return false;
+  const obj = parseStrictReceiptObject(rawText);
+  if (!obj || obj['background'] !== true) return false;
+  if (Object.prototype.hasOwnProperty.call(obj, 'error')) {
+    const errVal = obj['error'];
+    return typeof errVal === 'string' && errVal.trim().length === 0;
+  }
+  return true;
+}
+
+export function isEscalatedReviewReceiptText(rawText: string | undefined): boolean {
+  const raw = stripTimestampHeaders(rawText || '').trim();
+  if (!raw) return false;
+  for (let i = 0; i < ESCALATED_REVIEW_MARKERS.length; i++) {
+    if (raw.includes(ESCALATED_REVIEW_MARKERS[i])) return true;
+  }
+  const obj = parseStrictReceiptObject(rawText);
+  return Boolean(obj && (obj['needs_user'] === true || obj['owner_action'] === true || obj['verdict'] === 'needs_user'));
+}
+
+export function isTaskPlanNeedsStartReceipt(rawText: string | undefined): boolean {
+  const raw = stripTimestampHeaders(rawText || '').trim();
+  if (!raw) return false;
+  if (PLAN_NEEDS_START_RE.test(raw)) return true;
+  const obj = parseStrictReceiptObject(rawText);
+  return Boolean(obj && (obj['needs_start'] === true || obj['state'] === 'open'));
+}
+
+export function isCutOffReplyText(rawText: string | undefined): boolean {
+  const s = (rawText || '').trim();
+  if (!s) return false;
+  return CUTOFF_REPLY_RE.test(s);
+}
+
+export function legacyToolNamesMayHideOwnerAlert(toolNames: readonly string[] | undefined): boolean {
+  if (!toolNames || toolNames.length === 0) return false;
+  if (toolNames.length >= 10) return true;
+  for (let i = 0; i < toolNames.length; i++) {
+    if (KNOWN_OWNER_TOOLS.has(barePersonaToolName(toolNames[i]))) return true;
+  }
+  return false;
+}
+
+/**
+ * Classifies one shared fixture evidence object (`spec/fixtures/main-chat-background/cases.json`)
+ * strictly fail-open: returns `''` whenever any signal is uncertain, owner-facing, or unrecognized.
+ */
+export function classifyMainChatDetachEvidence(ev: MainChatDetachEvidence): MainChatDetachCategory {
+  if (!ev || ev.has_items !== true) return '';
+  if (ev.wake === true) return '';
+  if (ev.supervision_user === true || ev.supervision_level === 'user') return '';
+  if (ev.owner_request_context === true || ev.owner_subscribed === true || ev.owner_quoted === true) return '';
+  if (ev.has_notify_user === true || ev.has_ask_user === true || ev.has_urgent_call === true) return '';
+  if (ev.has_user_facing_task_review === true || ev.waiting_on_owner === true) return '';
+  if (ev.has_terminal_error_or_refusal === true || ev.absorbed_owner_message === true) return '';
+  if (ev.notice_error_text && ev.notice_error_text.trim().length > 0) return '';
+  if (ev.reply_text && isCutOffReplyText(ev.reply_text)) return '';
+  if (ev.owner_alert && ev.owner_alert !== 'none') return '';
+  if (ev.unrecovered_error && ev.unrecovered_error !== 'none') return '';
+  if (!ev.owner_alert && legacyToolNamesMayHideOwnerAlert(ev.legacy_fold_tool_names)) return '';
+  if (ev.ask_escalate_receipt !== undefined && !isStrictInternalEscalateReceipt(ev.ask_escalate_receipt)) return '';
+  if (ev.task_plan_receipt !== undefined && isTaskPlanNeedsStartReceipt(ev.task_plan_receipt)) return '';
+  if (ev.task_review_verdict === 'needs_user') return '';
+  if (ev.task_review_receipt !== undefined) {
+    if (isEscalatedReviewReceiptText(ev.task_review_receipt)) return '';
+    if (ev.task_review_verdict === 'accepted' && !isStrictInternalReviewReceipt(ev.task_review_receipt)) return '';
+  }
+  const injState = ev.injected_state || '';
+  if (injState === 'limit_continue' || injState === 'limit_fallback' || injState === 'wake') return '';
+  if (ev.injected_kind === 'task_notice') return injState === 'done' ? 'notice' : '';
+  if (ev.injected_kind === 'extension_event') return injState === 'info' ? 'extension' : '';
+  const srcKind = ev.source_kind || '';
+  if (srcKind === 'supervision' || (!srcKind && injState === 'supervise')) return 'supervision';
+  if (srcKind === 'conversation') return 'conversation';
+  if (srcKind === 'patrol') {
+    return ev.source_push === 'asked' || ev.quiet_scheduled_run === true ? 'patrol' : '';
+  }
+  if (srcKind === 'followup') {
+    const titled = Boolean(ev.source_title && ev.source_title.trim().length > 0);
+    return titled && (ev.source_push === 'asked' || ev.quiet_scheduled_run === true) ? 'patrol' : '';
+  }
+  if (srcKind === 'scheduled_task') return 'scheduled_task';
+  return '';
+}
+
+function foldHasOwnerAlert(fold: TranscriptFold | undefined): boolean {
+  if (!fold) return false;
+  const oa = fold['owner_alert'];
+  return typeof oa === 'string' && oa.length > 0 && oa !== 'none';
+}
+
+function foldHasUnrecoveredError(fold: TranscriptFold | undefined): boolean {
+  if (!fold) return false;
+  const ue = fold['unrecovered_error'];
+  if (typeof ue === 'string' && ue.length > 0) return ue !== 'none';
+  const errs = fold['errors'];
+  return typeof errs === 'number' && errs > 0;
+}
+
+function legacyFoldMayHideAlert(fold: TranscriptFold | undefined): boolean {
+  if (!fold) return false;
+  if (typeof fold['owner_alert'] === 'string' && fold['owner_alert'].length > 0) return false;
+  const tools = fold['tools'];
+  const rawNames = fold['tool_names'];
+  const names: string[] = Array.isArray(rawNames)
+    ? (rawNames as unknown[]).filter((n: unknown): n is string => typeof n === 'string')
+    : [];
+  if (typeof tools === 'number' && tools > 0 && names.length === 0) return true;
+  return legacyToolNamesMayHideOwnerAlert(names);
+}
+
+function strictQuietReceiptOk(result: TranscriptItem | undefined): boolean {
+  if (!result || result.is_error === true) return false;
+  const obj = parseStrictReceiptObject(result.text);
+  if (!obj || obj['quiet'] !== true) return false;
+  if (Object.prototype.hasOwnProperty.call(obj, 'error')) {
+    if (typeof obj['error'] !== 'string' || (obj['error'] as string).trim().length > 0) return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, 'ok') && obj['ok'] !== true) return false;
+  if (Object.prototype.hasOwnProperty.call(obj, 'status')) {
+    const st = obj['status'];
+    if (typeof st !== 'string' || !/^(?:ok|quiet)$/i.test(st.trim())) return false;
+  }
+  return true;
+}
+
+function hasOwnerRequestMarker(text: string): boolean {
+  return /<persona-owner-request\b|owner_request_context/i.test(text);
+}
+
+const CARD_ANSWER_HEADER_RE: RegExp = /^🔔 你 \d{2}-\d{2} \d{2}:\d{2} 用 ask_user 问过用户（wait: false，当时没有等回答）：$/;
+const CARD_ANSWER_MARKER: string = '用户在卡片上回答了：';
+const CARD_ANSWER_NEXT: string = '照用户的回答接着做，做了什么、还要用户做什么，简短告诉用户。';
+const CARD_ANSWER_PARTIAL: string = '当时问了几个问题，上面没列出的用户没有答，需要的话再问（ask_user）。';
+const CARD_ANSWER_FOOTER: string = '（这是 Persona 的通知，不是用户在这里发的消息。）';
+const CARD_ANSWER_RETRY: ReadonlySet<string> = new Set<string>([
+  "The previous turn left this card unhandled. Take action in this turn. Check whether the user's choice was already carried out before proceeding, and tell the user the result.",
+  '上一个回合没有处理这张卡片。请在本回合处理。先核对用户选定的操作是否已执行，再继续处理并告诉用户结果。',
+  '前のターンでこのカードが処理されませんでした。このターンで対応してください。ユーザーが選んだ操作が実行済みか確認してから対応し、結果をユーザーに伝えてください。'
+]);
+const CARD_ANSWER_RELAY_ID_RE: RegExp = /^segment-once:relay-[a-f0-9]{24}(?:-retry)?$/;
+const LEADING_CONTEXT_BLOCKS_RE: RegExp = /^(?:\s*<persona-context\b[^>]*>[\s\S]*?<\/persona-context>\s*)+/;
+
+function stripLeadingContextBlocks(raw: string): string {
+  return raw.replace(LEADING_CONTEXT_BLOCKS_RE, '');
+}
+
+function cardAnswerBullets(text: string): string[] {
+  if (!text.startsWith('- ')) return [];
+  const bullets = text.slice(2).split('\n- ');
+  for (let i = 0; i < bullets.length; i++) {
+    if (/\n(?! {6})/.test(bullets[i])) return [];
+  }
+  return bullets;
+}
+
+interface SourceMetadataInfo {
+  readonly found: boolean;
+  readonly kind?: string;
+  readonly relayId?: string;
+}
+
+function sourceMetadataKind(raw: string): SourceMetadataInfo {
+  const m = /<persona-context\b[^>]*kind="message-source"[^>]*>([\s\S]*?)<\/persona-context>/.exec(raw);
+  if (!m) return { found: false };
+  try {
+    const parsed: unknown = JSON.parse(m[1]);
+    if (!isPlainRecord(parsed)) return { found: true };
+    const kind = typeof parsed['kind'] === 'string' ? (parsed['kind'] as string) : undefined;
+    const relayId = typeof parsed['relay_id'] === 'string' ? (parsed['relay_id'] as string) : undefined;
+    return { found: true, kind: kind, relayId: relayId };
+  } catch (_) {
+    return { found: true };
+  }
+}
+
+function isIncompleteTranscriptItem(it: TranscriptItem): boolean {
+  const rec = it as unknown as Record<string, unknown>;
+  const stored = rec['stored'];
+  if (isPlainRecord(stored) && stored['complete'] === false) return true;
+  return typeof rec['full_size'] === 'number';
+}
+
+function hasHistoricalCardAnswer(input: TranscriptItem): boolean {
+  const rec = input as unknown as Record<string, unknown>;
+  const raw = input.text || '';
+  const clientId = typeof input.client_msg_id === 'string' ? input.client_msg_id : '';
+  if (rec['from'] || (clientId && !CARD_ANSWER_RELAY_ID_RE.test(clientId))) return false;
+  const metadata = sourceMetadataKind(raw);
+  if (metadata.found && metadata.kind !== 'notice') return false;
+  if (clientId && metadata.relayId && clientId !== 'segment-once:' + metadata.relayId) return false;
+  const sections = stripLeadingContextBlocks(raw).trim().split('\n\n');
+  if (sections.length > 0 && CARD_ANSWER_RETRY.has(sections[0])) sections.shift();
+  if (sections.length !== 4) return false;
+  const questions = sections[0];
+  const answers = sections[1];
+  const next = sections[2];
+  const footer = sections[3];
+  const headerEnd = questions.indexOf('\n');
+  if (headerEnd < 0 || !CARD_ANSWER_HEADER_RE.test(questions.slice(0, headerEnd))) return false;
+  if (cardAnswerBullets(questions.slice(headerEnd + 1)).length === 0) return false;
+  if (footer !== CARD_ANSWER_FOOTER) return false;
+  if (next !== CARD_ANSWER_NEXT && next !== CARD_ANSWER_NEXT + CARD_ANSWER_PARTIAL) return false;
+  if (!answers.startsWith(CARD_ANSWER_MARKER + '\n')) return false;
+  const choices = cardAnswerBullets(answers.slice(CARD_ANSWER_MARKER.length + 1));
+  if (choices.length === 0) return false;
+  for (let i = 0; i < choices.length; i++) {
+    if (!choices[i].includes(' → ')) return false;
+  }
+  return true;
+}
+
+export function recognizedAutomatedClientId(
+  it: TranscriptItem,
+  src: Record<string, unknown> | undefined
+): boolean {
+  const id = typeof it.client_msg_id === 'string' ? it.client_msg_id : '';
+  if (!id) return true;
+  if (!src) return false;
+  const srcKind = typeof src['kind'] === 'string' ? (src['kind'] as string) : '';
+  const a2a = id.startsWith('persona-a2a-');
+  if (!a2a && !id.startsWith('segment-once:relay-')) return false;
+  if (a2a ? srcKind !== 'conversation' : (srcKind !== 'supervision' && srcKind !== 'notice')) return false;
+  const meta = sourceMetadataKind(it.text || '');
+  if (!meta.found) {
+    const itSrc = isPlainRecord(it.source) ? (it.source as Record<string, unknown>) : undefined;
+    return a2a ? (itSrc?.['kind'] === 'conversation') : Boolean(itSrc);
+  }
+  return meta.kind === srcKind && (a2a ? meta.relayId === id : (!meta.relayId || id === 'segment-once:' + meta.relayId));
+}
+
+function readOpeningSource(input: TranscriptItem): Record<string, unknown> | undefined {
+  if (isPlainRecord(input.source)) return input.source as Record<string, unknown>;
+  const text = input.text || '';
+  const m = /<persona-context\b[^>]*kind="message-source"[^>]*>([\s\S]*?)<\/persona-context>/.exec(text);
+  if (!m) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(m[1]);
+    return isPlainRecord(parsed) ? parsed : undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
+
+function isPotentialDispatcher(bareName: string): boolean {
+  return bareName === 'persona_call' || bareName === 'persona_tool_call';
+}
+
+/**
+ * Classifies one real transcript round strictly for opt-in `assistant.main_background_to_notifications`.
+ * Returns `''` (fail-open, stays inline in Main Chat) on any owner signal, error, refusal, active card,
+ * incomplete tool, or unknown source.
+ */
+export function classifyTranscriptRoundForDetach(
+  items: readonly TranscriptItem[],
+  running: boolean,
+  isLastRound: boolean,
+  results?: ReadonlyMap<string, TranscriptItem>,
+  active?: ActivePendingSignals
+): MainChatDetachCategory {
+  if (!items || items.length === 0) return '';
+  if (running && isLastRound) return '';
+  const resultMap = new Map<string, TranscriptItem>();
+  if (results) {
+    results.forEach((v, k) => { resultMap.set(k, v); });
+  }
+  const useById = new Map<string, TranscriptItem | null>();
+  const failedOps = new Map<string, number>();
+  const useIdx = new Map<string, number>();
+  const useOpKey = new Map<string, string>();
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const tid = it.tool_use_id || it.toolUseId || '';
+    if (it.kind === 'tool_result' && tid) {
+      resultMap.set(tid, it);
+    }
+    if (it.kind === 'tool_use' && tid) {
+      useById.set(tid, useById.has(tid) ? null : it);
+      useIdx.set(tid, i);
+      useOpKey.set(tid, barePersonaToolName(it.tool_name));
+    }
+  }
+  let sawQuietRun = false;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const rec = it as unknown as Record<string, unknown>;
+    if (rec['wake'] === true || it.supervision_user === true || it.fold?.['supervision_user'] === true) return '';
+    if (rec['model_refusal'] === true || rec['ownerAlertAttempt'] === true) return '';
+    if (foldHasOwnerAlert(it.fold) || legacyFoldMayHideAlert(it.fold) || foldHasUnrecoveredError(it.fold)) return '';
+    if (it.kind === 'notice' && it.is_error === true) return '';
+    if (it.kind === 'notice') {
+      const trimmed = (it.text || '').trimEnd();
+      if (INTERRUPT_MARKERS.has(trimmed)) return '';
+      if (trimmed && !trimmed.endsWith(RETRY_SUFFIX) && isCutOffReplyText(trimmed)) return '';
+    }
+    if (it.role === 'assistant' && it.kind === 'text' && rec['narration'] !== true) {
+      if (it.is_error === true || isCutOffReplyText(it.text)) return '';
+    }
+    if (it.kind === 'tool_result') {
+      if (isIncompleteTranscriptItem(it)) return '';
+      const tid = it.tool_use_id || it.toolUseId || '';
+      const opKey = tid ? (useOpKey.get(tid) || '') : '';
+      if (it.is_error === true) {
+        failedOps.set(opKey, i);
+      } else if (opKey) {
+        const errIdx = failedOps.get(opKey);
+        if (errIdx !== undefined && (useIdx.get(tid) ?? -1) > errIdx) {
+          failedOps.delete(opKey);
+        }
+      }
+      if (!it.is_error) {
+        const paired = tid ? useById.get(tid) : undefined;
+        if (paired === null) return '';
+        if (paired) {
+          const inner = barePersonaToolName(paired.tool_name);
+          if (inner === 'task_review' && isEscalatedReviewReceiptText(it.text)) return '';
+          if (inner === 'task_plan' && isTaskPlanNeedsStartReceipt(it.text)) return '';
+        } else if (isEscalatedReviewReceiptText(it.text) || isTaskPlanNeedsStartReceipt(it.text)) {
+          return '';
+        }
+      }
+      continue;
+    }
+    if (it.kind !== 'tool_use') continue;
+    if (isIncompleteTranscriptItem(it)) return '';
+    const tid = it.tool_use_id || it.toolUseId || '';
+    const bare = barePersonaToolName(it.tool_name);
+    if (isPotentialDispatcher(bare) || isClippedRecord(it.tool_input)) return '';
+    if (KNOWN_OWNER_TOOLS.has(bare)) {
+      const res = tid ? resultMap.get(tid) : undefined;
+      if (bare === 'ask_user' || bare === 'urgent_call' || bare === 'notify_user') return '';
+      if (bare === 'supervision_finish') {
+        const inp = isPlainRecord(it.tool_input) ? it.tool_input : undefined;
+        if (inp && inp['visibility'] === 'user') return '';
+        const resObj = parseStrictReceiptObject(res?.text);
+        if (resObj && resObj['visibility'] === 'user') return '';
+        continue;
+      }
+      if (bare === 'task_plan') {
+        if (!res || res.is_error === true) return '';
+        if (isTaskPlanNeedsStartReceipt(res.text)) return '';
+        const obj = parseStrictReceiptObject(res.text);
+        const planId = obj && typeof obj['plan_id'] === 'string' ? (obj['plan_id'] as string) : '';
+        if (planId && active?.activePlanIds?.has(planId)) return '';
+        continue;
+      }
+      if (bare === 'task_review') {
+        const inp = isPlainRecord(it.tool_input) ? it.tool_input : undefined;
+        if (!inp || isClippedRecord(inp) || isEscalatedReviewReceiptText(res?.text)) return '';
+        const verdict = inp['verdict'];
+        if (verdict === 'needs_user') return '';
+        if (verdict === 'accepted' && (inp['user_check'] === true || !isStrictInternalReviewReceipt(res?.text, res?.is_error === true))) {
+          return '';
+        }
+        if ((verdict === 'parked' || verdict === 'rework') && (!res || res.is_error === true)) return '';
+        continue;
+      }
+      if (bare === 'ask_escalate') {
+        if (!isStrictInternalEscalateReceipt(res?.text, res?.is_error === true)) return '';
+        continue;
+      }
+    }
+    if (bare === 'schedule_run_quiet') {
+      const res = tid ? resultMap.get(tid) : undefined;
+      if (!strictQuietReceiptOk(res)) return '';
+      sawQuietRun = true;
+    }
+  }
+  if (failedOps.size > 0) return '';
+  if (active?.activeToolUseIds && active.activeToolUseIds.size > 0) {
+    for (let i = 0; i < items.length; i++) {
+      const tid = items[i].tool_use_id || items[i].toolUseId || '';
+      if (tid && active.activeToolUseIds.has(tid)) return '';
+    }
+  }
+  if (active?.activeInteractionIds && active.activeInteractionIds.size > 0) {
+    for (let i = 0; i < items.length; i++) {
+      const rec = items[i] as unknown as Record<string, unknown>;
+      const iidRaw = rec['interaction_id'] !== undefined ? rec['interaction_id'] : rec['interactionId'];
+      const iid = typeof iidRaw === 'string' ? iidRaw : '';
+      if (iid && active.activeInteractionIds.has(iid)) return '';
+    }
+  }
+  const userItems = items.filter((it) => it.role === 'user' && it.kind !== 'tool_result');
+  if (userItems.length === 0) return '';
+  const opening = userItems[0];
+  const openingEntry = (opening.id || '').split('#')[0] || '';
+  let category: MainChatDetachCategory = '';
+  let textCount = 0;
+  for (let i = 0; i < userItems.length; i++) {
+    const it = userItems[i];
+    const rec = it as unknown as Record<string, unknown>;
+    if (it.kind === 'image') {
+      const entry = (it.id || '').split('#')[0] || '';
+      if (it === opening || rec['from'] || it.client_msg_id || entry !== openingEntry) return '';
+      continue;
+    }
+    if (it.kind !== 'text' || isIncompleteTranscriptItem(it)) return '';
+    if (rec['from']) return '';
+    textCount++;
+    const source = readOpeningSource(it);
+    const inj = isPlainRecord(it.injected) ? (it.injected as Record<string, unknown>) : undefined;
+    if (!recognizedAutomatedClientId(it, source)) return '';
+    if (source?.['kind'] === 'notice' && source?.['title'] === 'Persona' && hasHistoricalCardAnswer(it)) return '';
+    const ev: MainChatDetachEvidence = {
+      has_items: true,
+      source_kind: typeof source?.['kind'] === 'string' ? (source['kind'] as string) : '',
+      source_title: typeof source?.['title'] === 'string' ? (source['title'] as string) : '',
+      source_push: typeof source?.['push'] === 'string' ? (source['push'] as string) : '',
+      injected_kind: typeof inj?.['kind'] === 'string' ? (inj['kind'] as string) : '',
+      injected_state: typeof inj?.['state'] === 'string' ? (inj['state'] as string) : '',
+      supervision_user: source?.['supervision_user'] === true || it.supervision_user === true,
+      supervision_level: typeof inj?.['level'] === 'string' ? (inj['level'] as string) : '',
+      owner_request_context: hasOwnerRequestMarker(it.text || ''),
+      owner_subscribed: source?.['owner_subscribed'] === true,
+      owner_quoted: source?.['owner_quoted'] === true,
+      quiet_scheduled_run: sawQuietRun
+    };
+    const cat = classifyMainChatDetachEvidence(ev);
+    if (!cat) return '';
+    if (!category) category = cat;
+  }
+  return textCount > 0 ? category : '';
+}
+
+// ---------------------------------------------------------------------------
+// Per-conversation monotonic `background_seen` watermarks (#24004)
+// ---------------------------------------------------------------------------
+
+export interface BackgroundSeenState {
+  readonly main_seen_at?: string;
+  readonly main_seen_by_session?: Record<string, string>;
+  readonly routines_seen_at?: string;
+}
+
+export interface BackgroundSeenRequest {
+  readonly surface: 'main' | 'routines';
+  readonly observed_at: string;
+  readonly session_id?: string;
+}
+
+interface ParsedIsoParts {
+  readonly ms: number;
+  readonly subMs: string;
+}
+
+function parseIsoParts(raw: string | undefined | null): ParsedIsoParts | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return undefined;
+  const fracMatch = /\.(\d+)(?:Z|[+-]\d{2}:?\d{2})?$/i.exec(trimmed);
+  const frac = fracMatch ? fracMatch[1] : '';
+  return { ms: ms, subMs: frac.slice(3, 9).padEnd(6, '0') };
+}
+
+/** Compares RFC3339 / ISO timestamps preserving sub-millisecond fractional precision up to nanoseconds. */
+export function compareIsoNano(a: string | undefined, b: string | undefined): number {
+  const pa = parseIsoParts(a);
+  const pb = parseIsoParts(b);
+  if (!pa && !pb) return 0;
+  if (!pa) return -1;
+  if (!pb) return 1;
+  if (pa.ms !== pb.ms) return pa.ms < pb.ms ? -1 : 1;
+  if (pa.subMs === pb.subMs) return 0;
+  return pa.subMs < pb.subMs ? -1 : 1;
+}
+
+export function maxIsoNano(a: string | undefined, b: string | undefined): string | undefined {
+  const pa = parseIsoParts(a);
+  const pb = parseIsoParts(b);
+  if (pa && pb) return compareIsoNano(a, b) >= 0 ? a : b;
+  return pa ? a : (pb ? b : undefined);
+}
+
+/** Prototype-safe decoder for `background_seen` snapshots from hub responses. */
+export function parseBackgroundSeen(raw: unknown): BackgroundSeenState | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const mainSeenAt = typeof raw['main_seen_at'] === 'string' && parseIsoParts(raw['main_seen_at'])
+    ? (raw['main_seen_at'] as string).trim()
+    : undefined;
+  const routinesSeenAt = typeof raw['routines_seen_at'] === 'string' && parseIsoParts(raw['routines_seen_at'])
+    ? (raw['routines_seen_at'] as string).trim()
+    : undefined;
+  let bySession: Record<string, string> | undefined;
+  const rawMap = raw['main_seen_by_session'];
+  if (isPlainRecord(rawMap)) {
+    const out: Record<string, string> = {};
+    const keys = Object.keys(rawMap);
+    let count = 0;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (!k || PROTO_KEYS.has(k)) continue;
+      const v = rawMap[k];
+      if (typeof v === 'string' && parseIsoParts(v)) {
+        out[k] = v.trim();
+        count++;
+      }
+    }
+    if (count > 0) bySession = out;
+  }
+  if (!mainSeenAt && !bySession && !routinesSeenAt) return undefined;
+  return {
+    main_seen_at: mainSeenAt,
+    main_seen_by_session: bySession,
+    routines_seen_at: routinesSeenAt
+  };
+}
+
+/** Builds a validated `POST /api/v1/assistant/notifications/seen` body; returns `undefined` if invalid. */
+export function buildBackgroundSeenRequest(
+  surface: 'main' | 'routines',
+  observedAt: string,
+  sessionId?: string
+): BackgroundSeenRequest | undefined {
+  if (surface !== 'main' && surface !== 'routines') return undefined;
+  if (!parseIsoParts(observedAt)) return undefined;
+  const sid = (sessionId || '').trim();
+  if (surface === 'main' && (!sid || PROTO_KEYS.has(sid))) return undefined;
+  if (surface === 'main') {
+    return { surface: surface, session_id: sid, observed_at: observedAt.trim() };
+  }
+  return { surface: surface, observed_at: observedAt.trim() };
+}
+
+/**
+ * Per-`(hubId, managerId)` monotonic watermark store so switching hubs or Main Chat conversations
+ * never regresses or leaks seen timestamps across boundaries.
+ */
+export class BackgroundSeenStore {
+  private readonly byScope: Map<string, BackgroundSeenState> = new Map<string, BackgroundSeenState>();
+
+  private scopeKey(hubId: string, managerId: string): string {
+    const h = (hubId || '').trim();
+    const m = (managerId || '').trim();
+    return h ? h + '\u0000' + m : '';
+  }
+
+  merge(hubId: string, managerId: string, next: BackgroundSeenState | undefined): BackgroundSeenState | undefined {
+    const key = this.scopeKey(hubId, managerId);
+    if (!key) return undefined;
+    const prev = this.byScope.get(key);
+    if (!next) return prev;
+    const mainSeenAt = maxIsoNano(prev?.main_seen_at, next.main_seen_at);
+    const routinesSeenAt = maxIsoNano(prev?.routines_seen_at, next.routines_seen_at);
+    let mergedSessions: Record<string, string> | undefined;
+    if (prev?.main_seen_by_session || next.main_seen_by_session) {
+      const out: Record<string, string> = {};
+      if (prev?.main_seen_by_session) {
+        const pk = Object.keys(prev.main_seen_by_session);
+        for (let i = 0; i < pk.length; i++) {
+          const sid = pk[i];
+          if (!PROTO_KEYS.has(sid) && parseIsoParts(prev.main_seen_by_session[sid])) {
+            out[sid] = prev.main_seen_by_session[sid];
+          }
+        }
+      }
+      if (next.main_seen_by_session) {
+        const nk = Object.keys(next.main_seen_by_session);
+        for (let i = 0; i < nk.length; i++) {
+          const sid = nk[i];
+          if (PROTO_KEYS.has(sid)) continue;
+          const maxTs = maxIsoNano(out[sid], next.main_seen_by_session[sid]);
+          if (maxTs) out[sid] = maxTs;
+        }
+      }
+      if (Object.keys(out).length > 0) mergedSessions = out;
+    }
+    if (!mainSeenAt && !mergedSessions && !routinesSeenAt) return prev;
+    const merged: BackgroundSeenState = {
+      main_seen_at: mainSeenAt,
+      main_seen_by_session: mergedSessions,
+      routines_seen_at: routinesSeenAt
+    };
+    this.byScope.set(key, merged);
+    return merged;
+  }
+
+  mainSeenForSession(hubId: string, managerId: string, sessionId: string): string {
+    const sid = (sessionId || '').trim();
+    if (!sid || PROTO_KEYS.has(sid)) return '';
+    const state = this.byScope.get(this.scopeKey(hubId, managerId));
+    return (state?.main_seen_by_session && state.main_seen_by_session[sid]) || '';
+  }
+
+  routinesSeenAt(hubId: string, managerId: string): string {
+    const state = this.byScope.get(this.scopeKey(hubId, managerId));
+    return state?.routines_seen_at || '';
+  }
+
+  countUnseenTimestamps(hubId: string, managerId: string, sessionId: string, timestamps: readonly string[]): number {
+    const seen = this.mainSeenForSession(hubId, managerId, sessionId);
+    let unseen = 0;
+    for (let i = 0; i < timestamps.length; i++) {
+      const ts = timestamps[i];
+      if (!parseIsoParts(ts)) continue;
+      if (!seen || compareIsoNano(ts, seen) > 0) unseen++;
+    }
+    return unseen;
+  }
+
+  latestTimestamp(timestamps: readonly string[]): string {
+    let best: string | undefined;
+    for (let i = 0; i < timestamps.length; i++) {
+      best = maxIsoNano(best, timestamps[i]);
+    }
+    return best || '';
+  }
+
+  clearHub(hubId: string): void {
+    const prefix = (hubId || '').trim() + '\u0000';
+    if (!prefix || prefix === '\u0000') return;
+    const keys = Array.from(this.byScope.keys());
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].startsWith(prefix)) this.byScope.delete(keys[i]);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Attention-first scheduled run partitioning (#24004)
+// ---------------------------------------------------------------------------
+
+export interface ScheduledRunSummaryEntry {
+  readonly id: string;
+  readonly failed?: boolean;
+  readonly quiet?: boolean;
+  readonly completedAt?: string;
+  readonly summary?: string;
+}
+
+export interface ScheduledRunCompleteness {
+  readonly scheduleIncomplete?: boolean;
+  readonly unhandledRoutineCount?: number;
+  readonly handledRunIdsComplete?: boolean;
+}
+
+export interface ScheduledRunPartition {
+  readonly attention: ScheduledRunSummaryEntry[];
+  readonly quiet: ScheduledRunSummaryEntry[];
+  readonly failOpenAllVisible: boolean;
+}
+
+export function partitionScheduledRunOutcomes(
+  runs: readonly ScheduledRunSummaryEntry[],
+  routinesSeenAt: string,
+  completeness?: ScheduledRunCompleteness
+): ScheduledRunPartition {
+  const failOpenAllVisible = Boolean(
+    completeness && (
+      completeness.scheduleIncomplete === true ||
+      (typeof completeness.unhandledRoutineCount === 'number' && completeness.unhandledRoutineCount > 0) ||
+      completeness.handledRunIdsComplete === false
+    )
+  );
+  const attention: ScheduledRunSummaryEntry[] = [];
+  const quiet: ScheduledRunSummaryEntry[] = [];
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i];
+    if (failOpenAllVisible || run.failed === true) {
+      attention.push(run);
+    } else if (run.quiet === true) {
+      quiet.push(run);
+    } else if (!routinesSeenAt || !run.completedAt || compareIsoNano(run.completedAt, routinesSeenAt) > 0) {
+      attention.push(run);
+    } else {
+      quiet.push(run);
+    }
+  }
+  attention.sort((a, b) => {
+    const fa = a.failed === true ? 0 : 1;
+    const fb = b.failed === true ? 0 : 1;
+    if (fa !== fb) return fa - fb;
+    return compareIsoNano(b.completedAt, a.completedAt);
+  });
+  return { attention: attention, quiet: quiet, failOpenAllVisible: failOpenAllVisible };
+}

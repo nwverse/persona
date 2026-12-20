@@ -3,7 +3,7 @@ import { ResourceRow, Wire } from './Wire';
 import {
   governanceGuardUnconfirmedKey,
   isAssistantProfileOwnerEditable,
-  isGovernanceGuardField,
+  isConfirmedAssistantFollowField,
   verifyGovernanceGuardEcho
 } from '../core/AutomationGovernanceGuards';
 import { conversationPermissionModes } from '../core/PhoneSettingsPermissions';
@@ -18,6 +18,7 @@ export const FOLLOW_FIELDS: Record<string,string> = {
   'start_requested_tasks':'phone_follow_start_requested', 'main_supervises_own_tasks':'phone_follow_supervise',
   'agent_tasks':'phone_follow_agent_tasks', 'close_ended_terminals':'phone_follow_close_ended', 'agent_auto_naming':'phone_follow_naming',
   'park_watch_auto_approve':'park_watch_auto_approve',
+  'main_background_to_notifications':'main_background_to_notifications',
   'accept_goal_landing_check':'accept_goal_landing_check',
   'accept_unlanded_followup_required':'accept_unlanded_followup_required',
   'handoff_requires_structure':'handoff_requires_structure'
@@ -25,6 +26,7 @@ export const FOLLOW_FIELDS: Record<string,string> = {
 
 export const FOLLOW_FIELD_HINTS: Record<string,string> = {
   'park_watch_auto_approve':'park_watch_auto_approve_hint',
+  'main_background_to_notifications':'main_background_to_notifications_hint',
   'accept_goal_landing_check':'accept_goal_landing_check_hint',
   'accept_unlanded_followup_required':'accept_unlanded_followup_required_hint',
   'handoff_requires_structure':'handoff_requires_structure_hint'
@@ -234,7 +236,7 @@ export class PhoneAgentSettings {
     if (!this.model?.connected || !this.current(this.serial) || this.loading || this.saving || this.error) return false;
     if (this.page === 'phone_agent_followup') {
       if (!FOLLOW_FIELDS[key] || typeof this.data[key] !== 'boolean' || typeof value !== 'boolean') return false;
-      if (isGovernanceGuardField(key)) return this.setGovernanceGuard(key, value);
+      if (isConfirmedAssistantFollowField(key)) return this.setGovernanceGuard(key, value);
       return this.data[key] === value || await this.write(Wire.payload([key],[value]));
     }
     const option = Wire.rows(this.data,'settings').find((row:Record<string,Object>) => Wire.text(row,'key') === key);

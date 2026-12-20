@@ -93,8 +93,22 @@ export struct AttachmentStrip {
       this.preparingTile(item)
     } else {
     Row({ space: Tokens.gap }) {
-      if (item.kind === 'image') Image(item.previewUri).width(42).height(42).borderRadius(Tokens.radiusBadge).objectFit(ImageFit.Cover)
-        .accessibilityText(item.name).onClick(() => this.onPreview(item)).bindContextMenu(this.imageMenu(item), ResponseType.LongPress)
+      if (item.kind === 'image') {
+        Stack({ alignContent: Alignment.BottomEnd }) {
+          Image(item.previewUri).width(42).height(42).borderRadius(Tokens.radiusBadge).objectFit(ImageFit.Cover)
+            .accessibilityText(item.name).onClick(() => this.onPreview(item)).bindContextMenu(this.imageMenu(item), ResponseType.LongPress)
+          if (item.sliceCount > 1) {
+            Text(tr('chat_long_image_slices_badge').replace('{count}', String(item.sliceCount)))
+              .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab))
+              .fontColor(Colors.onAction)
+              .backgroundColor(Colors.action)
+              .borderRadius(Tokens.radiusCapsule)
+              .padding({ left: 4, right: 4, top: 1, bottom: 1 })
+              .margin({ right: 2, bottom: 2 })
+              .hitTestBehavior(HitTestMode.None)
+          }
+        }.width(42).height(42)
+      }
       else SymbolGlyph(Symbols.document).fontSize(Tokens.symbolFont).fontColor([Colors.link])
       Column({ space: Tokens.fine }) {
         Text(item.name)
