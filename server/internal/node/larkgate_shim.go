@@ -55,6 +55,7 @@ var larkPattern = larkgate.LarkPattern
 var gateRawRouteSuspectsOutbound = larkgate.GateRawRouteSuspectsOutbound
 var larkSummary = larkgate.LarkSummary
 var larkSummaryWithContext = larkgate.LarkSummaryWithContext
+var larkMessageSummary = larkgate.LarkMessageSummary
 var prettyBody = larkgate.PrettyBody
 var larkBypassSafe = larkgate.LarkBypassSafe
 var larkCallCanBypass = larkgate.LarkCallCanBypass
