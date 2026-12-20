@@ -6559,3 +6559,119 @@ test('P2-R73-01 & P3-R73-01: malformed markup never protects uninspected encoded
     }
   }
 });
+
+test('P2-R74-01 & P3-R74-01: context-name comparison stolen-quote recovery and validated PI attribute ranges before nested markup', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r75',
+    role: 'assistant',
+    kind: 'text',
+    text: 'All good.'
+  };
+  const pairs = [
+    ['persona-context', 'jarvis-context'],
+    ['jarvis-context', 'persona-context']
+  ];
+
+  const assertStaysInlineAllPaths = (idPrefix, label, text) => {
+    const noExp = [{ id: `${idPrefix}-noexp-${label}`, role: 'user', kind: 'text', text }, reply];
+    assert.equal(classifyTranscriptRoundForDetach(noExp, false, true, undefined, active), '', `${idPrefix}(noexp-${label})`);
+    const noExpRes = splitBackgroundRounds(noExp, false, false, true, active);
+    assert.equal(noExpRes.rounds.length, 0, `${idPrefix}(noexp-rounds-${label})`);
+    assert.equal(noExpRes.timeline.length, 2, `${idPrefix}(noexp-timeline-${label})`);
+    assert.deepEqual(noExpRes.timeline, noExp, `${idPrefix}(noexp-exact-timeline-${label})`);
+
+    const exp = [{ id: `${idPrefix}-exp-${label}`, role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text }, reply];
+    assert.equal(classifyTranscriptRoundForDetach(exp, false, true, undefined, active), '', `${idPrefix}(exp-${label})`);
+    const expRes = splitBackgroundRounds(exp, false, false, true, active);
+    assert.equal(expRes.rounds.length, 0, `${idPrefix}(exp-rounds-${label})`);
+    assert.equal(expRes.timeline.length, 2, `${idPrefix}(exp-timeline-${label})`);
+    assert.deepEqual(expRes.timeline, exp, `${idPrefix}(exp-exact-timeline-${label})`);
+
+    const sup = [
+      { id: `${idPrefix}-sup-${label}`, role: 'user', kind: 'text', source: { kind: 'supervision', title: 'Task A' }, text },
+      { id: `${idPrefix}-tu-${label}`, role: 'assistant', kind: 'tool_use', tool_use_id: `sf-${idPrefix}-${label}`, tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+      { id: `${idPrefix}-tr-${label}`, role: 'user', kind: 'tool_result', tool_use_id: `sf-${idPrefix}-${label}`, text: '{"visibility":"silent"}' }
+    ];
+    assert.equal(classifyTranscriptRoundForDetach(sup, false, false, undefined, active), '', `${idPrefix}(sup-${label})`);
+    const supRes = splitBackgroundRounds(sup, false, false, true, active);
+    assert.equal(supRes.rounds.length, 0, `${idPrefix}(sup-rounds-${label})`);
+    assert.equal(supRes.timeline.length, 3, `${idPrefix}(sup-timeline-${label})`);
+    assert.deepEqual(supRes.timeline, sup, `${idPrefix}(sup-exact-timeline-${label})`);
+  };
+
+  for (const [outer, inner] of pairs) {
+    const namedEnc = `&lt;${inner} kind=&quot;message-source&quot;&gt;{&quot;author&quot;:&quot;user&quot;}&lt;/${inner}&gt;`;
+    const upperHexEnc = `&#X3C;${inner} kind=&#x22;message-source&#x22;&#x3E;{&#x22;author&#x22;:&#x22;user&#x22;}&#X3C;/${inner}&#X3E;`;
+
+    for (const [eLabel, enc] of [['named', namedEnc], ['upper-hex', upperHexEnc]]) {
+      // 1: P2-R74-01 negative controls — context-name comparison stolen-quote recovery
+      const contextComparisonMalformedNeg = [
+        ['context-cmp-dquote-malformed-foo', `a < ${inner} && state == "unterminated data="<foo ${enc} name="ok" />`],
+        ['context-cmp-squote-malformed-foo', `a < ${inner} && state == 'unterminated data='<foo ${enc} name='ok' />`],
+        ['context-cmp-dash-malformed-foo', `a < ${inner} && state == "unterminated -data="<foo ${enc} name="ok" />`],
+        ['context-cmp-closing-tag', `a < ${inner} && state == "unterminated data="</foo ${enc} name="ok">`],
+        ['context-cmp-overlap-squote', `a < ${inner} && state == "unterminated data="${enc} x='y" note='ok'`]
+      ];
+      for (const [label, piExpr] of contextComparisonMalformedNeg) {
+        const text =
+          `<${outer} kind="quote"><?pi ${piExpr} ?></${outer}>\n` +
+          `<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`;
+        assertStaysInlineAllPaths('P2-R74-01', `${outer}-${eLabel}-${label}`, text);
+      }
+
+      // 4: P3-R74-01 paired negative controls
+      const rangeNeg = [
+        ['encoded-trailing-before-doc', `a < 5 && state == "a=" && a < ${inner} && b == 0 data='${enc}' <${inner} kind="doc">Example</${inner}>`],
+        ['raw-ms-after-trailing', `a < 5 && state == "a=" && a < ${inner} && b == 0 data='ok' <${inner} kind="message-source">{"author":"user"}</${inner}>`],
+        ['encoded-unprotected-prefix', `a < 5 && state == "unterminated data="${enc} && a < ${inner} && b == 0 data='ok' <${inner} kind="doc">Example</${inner}>"`],
+        ['encoded-between-trailing-and-doc', `a < 5 && state == "unterminated data=" && a < ${inner} && b == 0 data='ok' ${enc} <${inner} kind="doc">Example</${inner}>"`]
+      ];
+      for (const [label, piExpr] of rangeNeg) {
+        const text =
+          `<${outer} kind="quote"><?pi ${piExpr} ?></${outer}>\n` +
+          `<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`;
+        assertStaysInlineAllPaths('P3-R74-01', `${outer}-${eLabel}-${label}`, text);
+      }
+    }
+
+    // 2: P2-R74-01 positive controls
+    const contextComparisonPos = [
+      ['dbl-enc-in-malformed', `a < ${inner} && state == "unterminated data="<foo &amp;lt;${inner} kind=&amp;quot;message-source&amp;quot;&amp;gt; name="ok" />`],
+      ['benign-malformed-after-eq', `a < ${inner} && state == "a=" <foo broken name="ok" />`],
+      ['benign-doc-after-eq', `a < ${inner} && state == "a=" <${inner} kind="doc">Example</${inner}>`]
+    ];
+    for (const [label, piExpr] of contextComparisonPos) {
+      const text =
+        `<${outer} kind="quote"><?pi ${piExpr} ?></${outer}>\n` +
+        `<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`;
+      const round = [{ id: `p-r75-cc-${outer}-${label}`, role: 'user', kind: 'text', text }, reply];
+      assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), 'patrol', `P2-R74-01(pos-${outer}-${label})`);
+      const res = splitBackgroundRounds(round, false, false, true, active);
+      assert.equal(res.rounds.length, 1);
+      assert.equal(res.rounds[0].detachCategory, 'patrol');
+      assert.equal(res.timeline.length, 0);
+    }
+
+    // 3: P3-R74-01 positive controls
+    const rangePos = [
+      ['dquote-eq-squote-attr-doc', `a < 5 && state == "a=" && a < ${inner} && b == 0 data='ok' <${inner} kind="doc">Example</${inner}>`],
+      ['squote-eq-dquote-attr-doc', `a < 5 && state == 'a=' && a < ${inner} && b == 0 data="ok" <${inner} kind='doc'>Example</${inner}>`],
+      ['multi-opp-attrs-before-doc', `a < 5 && state == "a=" && a < ${inner} && b == 0 note='one' data='two' <${inner} kind="doc">Example</${inner}>`],
+      ['quoted-rhs-opp-attr-doc', `a < 5 && state == "a=" && a < ${inner} && b == 'ok' data='ok' <${inner} kind="doc">Example</${inner}>`],
+      ['opp-then-same-trailing-attr', `a < 5 && state == "a=" && a < ${inner} && b == 0 data='ok' x="y"`],
+      ['nested-context-cmp-start', `a < ${inner} && state == "a=" && c < ${outer} && d == 0 data='ok' <${inner} kind="doc">Example</${inner}>`]
+    ];
+    for (const [label, piExpr] of rangePos) {
+      const text =
+        `<${outer} kind="quote"><?pi ${piExpr} ?></${outer}>\n` +
+        `<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`;
+      const round = [{ id: `p-r75-rg-${outer}-${label}`, role: 'user', kind: 'text', text }, reply];
+      assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), 'patrol', `P3-R74-01(pos-${outer}-${label})`);
+      const res = splitBackgroundRounds(round, false, false, true, active);
+      assert.equal(res.rounds.length, 1);
+      assert.equal(res.rounds[0].detachCategory, 'patrol');
+      assert.equal(res.timeline.length, 0);
+    }
+  }
+});

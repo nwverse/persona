@@ -744,11 +744,24 @@ function scanMalformedContextTagTail(
           ) {
             sawMessageSourceComparison = true;
           }
-          if (
-            allowTrailingContainerAttrs &&
-            hasForbiddenContentInAttrBearingSegment(exemptVal, allowEntityDecode, entityAware, false)
-          ) {
-            return { forbidden: true };
+          if (allowTrailingContainerAttrs) {
+            if (hasForbiddenContentInAttrBearingSegment(exemptVal, allowEntityDecode, entityAware, false)) {
+              return { forbidden: true };
+            }
+            if (
+              closeStep === 1 &&
+              hasForbiddenStolenQuoteAt(
+                raw,
+                exemptQuoteStart,
+                scan,
+                quote,
+                allowEntityDecode,
+                entityAware,
+                true
+              )
+            ) {
+              return { forbidden: true };
+            }
           }
           sawCompletedComparisonClause = true;
           awaitingComparisonRhs = false;
@@ -1517,12 +1530,7 @@ function scanRecoveryAttrAt(raw: string, pos: number): RecoveryAttrScan {
   };
 }
 
-interface ProtectedSpanScan {
-  readonly forbidden: boolean;
-  readonly spanStart?: number;
-}
-
-function findProtectedSpanContainingIndex(
+function hasForbiddenStolenAttrSpan(
   segment: string,
   fromPos: number,
   targetIdx: number,
@@ -1530,9 +1538,10 @@ function findProtectedSpanContainingIndex(
   allowEntityDecode: boolean,
   entityAwareRaw: boolean,
   allowTrailingContainerAttrs: boolean
-): ProtectedSpanScan {
+): boolean {
   const otherQuote = targetQuote === '"' ? "'" : '"';
   let p = fromPos;
+  let uninspectedStart = fromPos;
   while (p < targetIdx) {
     if (segment[p] === '<') {
       const scanRes = scanMarkupAtLt(
@@ -1542,13 +1551,23 @@ function findProtectedSpanContainingIndex(
         entityAwareRaw,
         allowTrailingContainerAttrs
       );
-      if (scanRes.forbidden) return { forbidden: true };
-      if (
-        scanRes.protectedStart !== undefined &&
-        scanRes.protectedStart <= targetIdx &&
-        scanRes.consumeEnd > targetIdx
-      ) {
-        return { forbidden: false, spanStart: scanRes.protectedStart };
+      if (scanRes.forbidden) return true;
+      if (scanRes.protectedStart !== undefined && scanRes.protectedStart <= targetIdx) {
+        if (
+          scanRes.protectedStart > uninspectedStart &&
+          inspectAttributeValueForForbiddenTag(
+            segment.slice(uninspectedStart, scanRes.protectedStart),
+            allowEntityDecode
+          )
+        ) {
+          return true;
+        }
+        if (scanRes.consumeEnd > targetIdx) {
+          return false;
+        }
+        p = scanRes.consumeEnd > p ? scanRes.consumeEnd : p + 1;
+        uninspectedStart = p;
+        continue;
       }
       p = scanRes.consumeEnd > p && scanRes.consumeEnd <= targetIdx ? scanRes.consumeEnd : p + 1;
       continue;
@@ -1569,9 +1588,18 @@ function findProtectedSpanContainingIndex(
         if (endQ > targetIdx) {
           const opVal = segment.slice(qPos + 1, endQ);
           if (inspectAttributeValueForForbiddenTag(opVal, allowEntityDecode)) {
-            return { forbidden: true };
+            return true;
           }
-          return { forbidden: false, spanStart: qPos };
+          if (
+            qPos > uninspectedStart &&
+            inspectAttributeValueForForbiddenTag(
+              segment.slice(uninspectedStart, qPos),
+              allowEntityDecode
+            )
+          ) {
+            return true;
+          }
+          return false;
         }
         if (endQ >= 0) {
           p = endQ + 1;
@@ -1586,9 +1614,18 @@ function findProtectedSpanContainingIndex(
       const valEnd = attr.nextPos - 1;
       if (segment[valEnd] === otherQuote && valEnd > targetIdx) {
         if (attr.value !== undefined && inspectAttributeValueForForbiddenTag(attr.value, allowEntityDecode)) {
-          return { forbidden: true };
+          return true;
         }
-        return { forbidden: false, spanStart: p };
+        if (
+          p > uninspectedStart &&
+          inspectAttributeValueForForbiddenTag(
+            segment.slice(uninspectedStart, p),
+            allowEntityDecode
+          )
+        ) {
+          return true;
+        }
+        return false;
       }
       p = attr.nextPos;
       continue;
@@ -1600,7 +1637,37 @@ function findProtectedSpanContainingIndex(
     const cp = segment.codePointAt(p);
     p += cp !== undefined && cp > 0xffff ? 2 : 1;
   }
-  return { forbidden: false };
+  if (
+    uninspectedStart < targetIdx &&
+    inspectAttributeValueForForbiddenTag(segment.slice(uninspectedStart, targetIdx), allowEntityDecode)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasForbiddenStolenQuoteAt(
+  segment: string,
+  operandStart: number,
+  closeQ: number,
+  quote: string,
+  allowEntityDecode: boolean,
+  entityAwareRaw: boolean,
+  allowTrailingContainerAttrs: boolean
+): boolean {
+  const stolenStart = findTrailingAttrStartBeforeQuote(segment, operandStart, closeQ);
+  if (stolenStart < 0) return false;
+  const stolenAttr = scanRecoveryAttrAt(segment, stolenStart);
+  if (!stolenAttr.matched || stolenAttr.value === undefined) return false;
+  return hasForbiddenStolenAttrSpan(
+    segment,
+    closeQ + 1,
+    stolenAttr.nextPos - 1,
+    quote,
+    allowEntityDecode,
+    entityAwareRaw,
+    allowTrailingContainerAttrs
+  );
 }
 
 function hasForbiddenContentInAttrBearingSegment(
@@ -1642,32 +1709,18 @@ function hasForbiddenContentInAttrBearingSegment(
           if (hasForbiddenContentInAttrBearingSegment(operand, allowEntityDecode, entityAwareRaw, false)) {
             return true;
           }
-          const stolenStart = findTrailingAttrStartBeforeQuote(segment, qPos + 1, closeQ);
-          if (stolenStart >= 0) {
-            const stolenAttr = scanRecoveryAttrAt(segment, stolenStart);
-            if (stolenAttr.matched && stolenAttr.value !== undefined) {
-              const protectedScan = findProtectedSpanContainingIndex(
-                segment,
-                closeQ + 1,
-                stolenAttr.nextPos - 1,
-                q,
-                allowEntityDecode,
-                entityAwareRaw,
-                allowTrailingContainerAttrs
-              );
-              if (protectedScan.forbidden) return true;
-              if (protectedScan.spanStart !== undefined) {
-                const unprotectedPrefix = segment.slice(closeQ + 1, protectedScan.spanStart);
-                if (
-                  unprotectedPrefix.length > 0 &&
-                  inspectAttributeValueForForbiddenTag(unprotectedPrefix, allowEntityDecode)
-                ) {
-                  return true;
-                }
-              } else if (inspectAttributeValueForForbiddenTag(stolenAttr.value, allowEntityDecode)) {
-                return true;
-              }
-            }
+          if (
+            hasForbiddenStolenQuoteAt(
+              segment,
+              qPos + 1,
+              closeQ,
+              q,
+              allowEntityDecode,
+              entityAwareRaw,
+              allowTrailingContainerAttrs
+            )
+          ) {
+            return true;
           }
           pos = closeQ + 1;
           continue;
