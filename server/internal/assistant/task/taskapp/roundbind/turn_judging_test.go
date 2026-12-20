@@ -251,3 +251,37 @@ func TestJudgingContextReleasedIsForgotten(t *testing.T) {
 	}
 	j.Stop()
 }
+
+// TestJudgingWriteIsTheGateOfTheStop: a write under way when Stop is called is counted (Wait waits for it) and ends
+// on its caller's context, the stop does not cut it short; once stopped, Write runs nothing and says ErrStopped,
+// whatever context it is given.
+func TestJudgingWriteIsTheGateOfTheStop(t *testing.T) {
+	var j Judging
+	in, finish, out := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		out <- j.Write(context.WithoutCancel(t.Context()), func(ctx context.Context) error {
+			close(in)
+			<-finish
+			return ctx.Err()
+		})
+	}()
+	<-in
+	j.Stop()
+	waited := make(chan struct{})
+	go func() { j.Wait(); close(waited) }()
+	j.mu.Lock()
+	counted := len(j.n)
+	j.mu.Unlock()
+	if counted != 1 {
+		t.Fatalf("a write under way counted %d times, want once (what Wait waits for)", counted)
+	}
+	close(finish)
+	if err := <-out; err != nil {
+		t.Fatalf("the write under way at the stop ended with %v, want it to finish on its own context", err)
+	}
+	<-waited
+	ran := false
+	if err := j.Write(context.Background(), func(context.Context) error { ran = true; return nil }); !errors.Is(err, ErrStopped) || ran {
+		t.Fatalf("Write after Stop: err %v, ran %v; want ErrStopped and nothing run", err, ran)
+	}
+}

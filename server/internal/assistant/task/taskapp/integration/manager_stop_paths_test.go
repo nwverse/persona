@@ -77,7 +77,8 @@ func restartOnHoldingHub(t *testing.T, hub *holdingHub, st assistant.Store) (*as
 	return s, devs
 }
 
-// holdingHub is rrHub whose next node call of a method, for one session, is held until released (armHold).
+// holdingHub is rrHub whose next node call of a method, for one session, is held until released (armHold), or every
+// such call (armHoldEvery).
 type holdingHub struct {
 	*rrHub
 
@@ -85,7 +86,9 @@ type holdingHub struct {
 	holdMethod     string
 	holdTargetSess string
 	holdActive     bool
+	holdEvery      bool
 	holdEntered    chan struct{}
+	holdIn         bool // holdEntered is closed
 	holdRelease    chan struct{}
 }
 
@@ -94,12 +97,22 @@ func (h *holdingHub) armHold(method, sessionID string) (entered <-chan struct{},
 	defer h.holdMu.Unlock()
 	h.holdMethod = method
 	h.holdTargetSess = sessionID
-	h.holdActive = true
+	h.holdActive, h.holdEvery, h.holdIn = true, false, false
 	h.holdEntered = make(chan struct{})
 	h.holdRelease = make(chan struct{})
 	rel := h.holdRelease
 	var once sync.Once
 	return h.holdEntered, func() { once.Do(func() { close(rel) }) }
+}
+
+// armHoldEvery is armHold for every call of method for sessionID until released, not only the next one: entered
+// closes as the first is held.
+func (h *holdingHub) armHoldEvery(method, sessionID string) (entered <-chan struct{}, release func()) {
+	entered, release = h.armHold(method, sessionID)
+	h.holdMu.Lock()
+	h.holdEvery = true
+	h.holdMu.Unlock()
+	return entered, release
 }
 
 func (h *holdingHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
@@ -113,14 +126,17 @@ func (h *holdingHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (js
 		_ = json.Unmarshal(raw, &args)
 		match = args.SessionID == h.holdTargetSess
 	}
-	var entered, release chan struct{}
+	var release chan struct{}
 	if match {
-		h.holdActive = false
-		entered, release = h.holdEntered, h.holdRelease
+		h.holdActive = h.holdEvery
+		release = h.holdRelease
+		if !h.holdIn {
+			h.holdIn = true
+			close(h.holdEntered)
+		}
 	}
 	h.holdMu.Unlock()
 	if match {
-		close(entered)
 		<-release
 	}
 	return h.rrHub.DeviceCall(ctx, p)
@@ -578,7 +594,8 @@ func TestManagerStopEndsTheRecoveryUnderWay(t *testing.T) {
 		t.Fatalf("PUT peer = %d: %s", c, b)
 	}
 
-	// A result held back; the service closes, and the owner's send-result on it is stored for the next one to release.
+	// A result held back; the service closes with the owner's send-result taken and nothing released (a send-result on
+	// a stopped service is refused now: the ledger says so instead), for the next one to release.
 	now := time.Now().UTC()
 	hub.setConnectedAt("box", now)
 	pWork := rr5Codex(parentID, "box", "Parent", proto.StatusWorking, proto.StateWorking, now, 11)
@@ -598,9 +615,7 @@ func TestManagerStopEndsTheRecoveryUnderWay(t *testing.T) {
 		t.Fatal("no deferred result created")
 	}
 	s.Close()
-	if c, b := resumeHTTPJSON(t, s, http.MethodPost, "/api/v1/todos/"+todoID+"/send-result", map[string]any{"result_id": resultID}); c != http.StatusOK && c != http.StatusAccepted {
-		t.Fatalf("POST send-result = %d: %s", c, b)
-	}
+	markResultReleased(t, database, todoID, resultID)
 
 	// The next manager, whose sweep's recovery reads the peer's transcript first (the round's representative): that
 	// read is held, before anything is released.
@@ -626,6 +641,27 @@ func TestManagerStopEndsTheRecoveryUnderWay(t *testing.T) {
 	s2.Close()
 	if wroteReview {
 		t.Fatalf("in-flight watchTurn recovery goroutine wrote pending_review to Postgres AFTER BusHub.Run stopped and returned")
+	}
+}
+
+// markResultReleased marks task id's held result released on the turn ledger in the database, as a send-result taken
+// before its service stopped leaves it: the next service releases it.
+func markResultReleased(t *testing.T, database *db.DB, id, resultID string) {
+	t.Helper()
+	var doc map[string]any
+	if ok, err := database.Setting(t.Context(), "assistant.task_turns", &doc); err != nil || !ok {
+		t.Fatalf("read assistant.task_turns: ok=%v err=%v", ok, err)
+	}
+	turns, _ := doc["turns"].(map[string]any)
+	turn, _ := turns[id].(map[string]any)
+	judged, _ := turn["judged"].(map[string]any)
+	deferred, _ := judged["deferred"].(map[string]any)
+	if deferred == nil || deferred["result_id"] != resultID {
+		t.Fatalf("no held result %s on the ledger: %v", resultID, turn)
+	}
+	deferred["released"] = true
+	if err := database.PutSetting(t.Context(), "assistant.task_turns", doc); err != nil {
+		t.Fatalf("mark the result released: %v", err)
 	}
 }
 
