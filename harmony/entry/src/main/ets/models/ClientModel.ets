@@ -8220,14 +8220,24 @@ export class ClientModel {
   async listResources(kind: string): Promise<void> {
     this.error = ''; this.busy = true; const generation = this.generation, scope = this.scope();
     try {
-      const rows = kind === 'todo' ? await this.repo().todos() : kind === 'knowledge' ? await this.repo().knowledge(this.knowledgeKind) : await this.repo().inbox();
-      if (!this.owns(generation, scope)) return;
-      this.resourceRows = rows;
       if (kind === 'todo') {
-        this.todos = rows;
-        this.pendingSignalsRev++;
-        this.refreshMainBackgroundProjection();
-      } else if (kind === 'knowledge') { this.knowledge = rows; this.indexKnowledgeArchive(rows, this.knowledgeKind); } else this.inbox = rows;
+        if (this.demo) {
+          const rows = await this.repo().todos();
+          if (!this.owns(generation, scope)) return;
+          this.resourceRows = rows;
+          this.todos = rows;
+        } else {
+          const change = this.todoRead.change;
+          const rows = await this.refreshTodosSnapshot(true);
+          if (!this.owns(generation, scope) || this.todoRead.change !== change) return;
+          this.resourceRows = rows;
+        }
+      } else {
+        const rows = kind === 'knowledge' ? await this.repo().knowledge(this.knowledgeKind) : await this.repo().inbox();
+        if (!this.owns(generation, scope)) return;
+        this.resourceRows = rows;
+        if (kind === 'knowledge') { this.knowledge = rows; this.indexKnowledgeArchive(rows, this.knowledgeKind); } else this.inbox = rows;
+      }
     } catch (error) { if (this.owns(generation, scope)) this.failure(error as Error); }
     finally { if (this.owns(generation, scope)) this.busy = false; }
   }
@@ -8237,6 +8247,7 @@ export class ClientModel {
     try {
       const repo = this.repo(); await repo.save(row, title, content, done);
       if (!this.owns(generation, scope)) return false;
+      if (row.kind === 'todo') this.todoRead.change++;
       await this.listResources(row.kind);
       if (!this.owns(generation, scope) || this.target() !== target) return false;
       const refreshed = this.resourceRows.find((item: ResourceRow) => item.key() === row.key());

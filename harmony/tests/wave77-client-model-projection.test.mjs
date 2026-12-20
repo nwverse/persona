@@ -1309,3 +1309,125 @@ test('P2-R9-01: PhoneBackgroundActivity.readTasks uses fenced ClientModel.refres
     stopClientTimers(m3);
   }
 });
+
+test('P2-R10-01: listResources(todo) shares todoRead.change fence with refreshTodosSnapshot in both race directions', async () => {
+  const makeConvRow = () => {
+    const convRow = ResourceRow.from({ id: 'conversation-42', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Main', role: 'main' }, 'conversation');
+    convRow.manager = 'mgr-a';
+    convRow.machine = 'mac-1';
+    return convRow;
+  };
+  const makeOpenTodo = (id, planId) => {
+    const t = ResourceRow.from({ id, conversation: 'conversation-42', manager: 'mgr-a', plan_id: planId, plan_state: 'open' }, 'todo');
+    t.manager = 'mgr-a';
+    return t;
+  };
+  const planRound = [
+    { id: 'r1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+    { id: 'r2', role: 'assistant', kind: 'tool_use', tool_use_id: 'tu-p1', tool_name: 'task_plan', tool_input: {} },
+    { id: 'r3', role: 'user', kind: 'tool_result', tool_use_id: 'tu-p1', text: '{"plan_id":"p1","state":"done"}' }
+  ];
+
+  // Direction 1: stale empty listResources('todo') vs newer open p1 snapshot
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({ items: [] }));
+  try {
+    const convRow = makeConvRow();
+    m1.mainId = 'conversation-42';
+    m1.mainMachineId = 'mac-1';
+    m1.selected = convRow;
+    m1.conversations = [convRow];
+    m1.todos = [];
+    m1.rawPendingInteractionsLoaded = true;
+    m1.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+    m1.publishTranscript(planRound, false, true, true);
+    assert.equal(m1.activityRounds.length, 1);
+
+    m1.mainActivityRow = () => convRow;
+    const page1 = createActivityPage(m1, convRow);
+    page1.owner = m1;
+    page1.generation = m1.generation;
+    page1.scope = m1.scope();
+    page1.target = m1.target(convRow);
+    page1.manager = 'mgr-a';
+    page1.transcript = { liveActive: false };
+    page1.reprojectTranscript(planRound, false);
+    assert.equal(page1.rounds.length, 1);
+
+    let resolveGetA;
+    let calls = 0;
+    m1.repo = () => ({
+      todos: () => {
+        calls++;
+        if (calls === 1) return new Promise((r) => { resolveGetA = r; });
+        return Promise.resolve([makeOpenTodo('t-p1', 'p1')]);
+      }
+    });
+    const listTask = m1.listResources('todo');
+    m1.event(JSON.stringify({ type: 'todo', id: 't-p1' }));
+    await m1.refreshTodosSnapshot(true);
+    assert.equal(m1.todos.length, 1);
+    assert.equal(m1.activityRounds.length, 0, 'P2-R10-01(1): fresh open p1 pulls Main Chat inline');
+    page1.rolesChanged();
+    assert.equal(page1.rounds.length, 0, 'P2-R10-01(1): open sheet reflects inline p1');
+
+    resolveGetA([]);
+    await listTask;
+    assert.equal(m1.todos.length, 1, 'P2-R10-01(1): stale empty listResources must not overwrite newer p1');
+    assert.equal(m1.todos[0].id, 't-p1');
+    assert.equal(m1.activityRounds.length, 0, 'P2-R10-01(1): Main Chat stays inline after stale empty listResources');
+    page1.rolesChanged();
+    assert.equal(page1.rounds.length, 0, 'P2-R10-01(1): sheet stays consistent');
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Direction 2: reverse — stale open p1 listResources('todo') vs newer empty snapshot
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({ items: [] }));
+  try {
+    const convRow = makeConvRow();
+    m2.mainId = 'conversation-42';
+    m2.mainMachineId = 'mac-1';
+    m2.selected = convRow;
+    m2.conversations = [convRow];
+    m2.todos = [makeOpenTodo('t-p1', 'p1')];
+    m2.rawPendingInteractionsLoaded = true;
+    m2.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+    m2.publishTranscript(planRound, false, true, true);
+    assert.equal(m2.activityRounds.length, 0);
+
+    m2.mainActivityRow = () => convRow;
+    const page2 = createActivityPage(m2, convRow);
+    page2.owner = m2;
+    page2.generation = m2.generation;
+    page2.scope = m2.scope();
+    page2.target = m2.target(convRow);
+    page2.manager = 'mgr-a';
+    page2.transcript = { liveActive: false };
+    page2.reprojectTranscript(planRound, false);
+    assert.equal(page2.rounds.length, 0);
+
+    let resolveGetA;
+    let calls = 0;
+    m2.repo = () => ({
+      todos: () => {
+        calls++;
+        if (calls === 1) return new Promise((r) => { resolveGetA = r; });
+        return Promise.resolve([]);
+      }
+    });
+    const listTask = m2.listResources('todo');
+    m2.event(JSON.stringify({ type: 'todo', id: 't-p1' }));
+    await m2.refreshTodosSnapshot(true);
+    assert.equal(m2.todos.length, 0);
+    assert.equal(m2.activityRounds.length, 1, 'P2-R10-01(2): fresh empty snapshot detaches round');
+
+    resolveGetA([makeOpenTodo('t-stale-p1', 'p1')]);
+    await listTask;
+    assert.equal(m2.todos.length, 0, 'P2-R10-01(2): stale open p1 listResources must not resurrect todo');
+    assert.equal(m2.activityRounds.length, 1, 'P2-R10-01(2): Main Chat stays detached');
+    page2.rolesChanged();
+    assert.equal(page2.rounds.length, 1, 'P2-R10-01(2): sheet stays consistent');
+  } finally {
+    stopClientTimers(m2);
+  }
+});
