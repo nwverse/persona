@@ -794,7 +794,7 @@ export function sampleFleetState(phase: string, lockDetails: boolean, nowMs: num
 const LIVE_VIEW_SENSITIVE_PATTERNS: readonly RegExp[] = [
   /\b(?:(?:sk|pk)[-_]|(?:ghp|gho|ghs|glpat|xoxb|xoxp|AKIA|AIza)[-_]?)[A-Za-z0-9_-]{8,}/,
   /\bbearer\s+[A-Za-z0-9._\-]{8,}/i,
-  /(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|passcode|pwd|cookie))\s*[:=]\s*\S+/i,
+  /(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|passcode|pwd|cookie))["']?\s*[:=]\s*\S+/i,
   /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i,
   /\bbypasspermissions\b/i,
   /\bssh(?::\/\/|\s+-[a-zA-Z]|\s+[^\s]+@)/i,
@@ -1144,10 +1144,12 @@ export function deriveMeetingLiveStateFromSchedule(
     const entry = entries[i];
     if (entry.allDay || entry.startMs === null || !Number.isFinite(entry.startMs)) continue;
     const startMs = entry.startMs;
-    if (entry.endMs !== null && (!Number.isFinite(entry.endMs) || entry.endMs <= startMs)) {
+    if (entry.endMs !== null && entry.endMs !== undefined && (!Number.isFinite(entry.endMs) || entry.endMs <= startMs)) {
       continue;
     }
-    const effectiveEndMs = entry.endMs !== null ? entry.endMs : (startMs + DEFAULT_UNKNOWN_MEETING_DURATION_MS);
+    const effectiveEndMs = entry.endMs !== null && entry.endMs !== undefined
+      ? entry.endMs
+      : (startMs + DEFAULT_UNKNOWN_MEETING_DURATION_MS);
     if (startMs <= nowMs && effectiveEndMs > nowMs) {
       if (!livePick || startMs > (livePick.startMs as number)) {
         livePick = entry;
@@ -1168,7 +1170,7 @@ export function deriveMeetingLiveStateFromSchedule(
 
   if (livePick) {
     const startMs = Math.floor(livePick.startMs as number);
-    const liveEffectiveEndMs = livePick.endMs !== null
+    const liveEffectiveEndMs = livePick.endMs !== null && livePick.endMs !== undefined
       ? livePick.endMs
       : (startMs + DEFAULT_UNKNOWN_MEETING_DURATION_MS);
     return {
@@ -1187,7 +1189,7 @@ export function deriveMeetingLiveStateFromSchedule(
   const nextPick = soonPick || upcomingPick;
   if (nextPick) {
     const startMs = Math.floor(nextPick.startMs as number);
-    const nextEffectiveEndMs = nextPick.endMs !== null
+    const nextEffectiveEndMs = nextPick.endMs !== null && nextPick.endMs !== undefined
       ? nextPick.endMs
       : (startMs + DEFAULT_UNKNOWN_MEETING_DURATION_MS);
     return {
