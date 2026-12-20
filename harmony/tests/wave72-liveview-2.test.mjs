@@ -3132,7 +3132,7 @@ test('Wave 72 R16: deadline-driven meeting phase transitions, expiration, privac
       entry.fn();
       await flushMicrotasks();
     }
-    fakeNow = target;
+    fakeNow = Math.max(fakeNow, target);
     await flushMicrotasks();
   };
 
@@ -3316,6 +3316,170 @@ test('Wave 72 R16: deadline-driven meeting phase transitions, expiration, privac
     await advanceBy(60_000);
     assert.equal(lvGone.meetingActive, false);
     assert.equal(liveState.started.length, startsBeforeGone);
+    assert.equal(timers.size, 0);
+
+    // 6a. P2-R16-01: Delayed successful startLiveView crossing endsAtMs schedules immediate expiration (delay 0)
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvLatStart = new NativeLiveView();
+    lvLatStart.enabled = true;
+    lvLatStart.lockDetails = true;
+    let stEnter;
+    const stEnterP = new Promise((r) => { stEnter = r; });
+    let relSt;
+    liveState.onStartEntered = () => stEnter();
+    liveState.delayStartLiveView = new Promise((r) => { relSt = r; });
+    const pubLatP = lvLatStart.syncMeetingsFromSchedule([
+      { id: 'm-lat-start', title: 'Slow Start', provider: 'Zoom', startMs: fakeNow - 10_000, endMs: fakeNow + 5_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a');
+    await stEnterP;
+    fakeNow += 30_000;
+    relSt();
+    liveState.delayStartLiveView = null;
+    assert.equal(await pubLatP, true);
+    assert.equal(timers.size, 1);
+    await advanceBy(0);
+    assert.equal(lvLatStart.meetingActive, false, 'expired meeting after slow startLiveView must stop immediately without extra wait');
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 6b. P2-R16-01: Delayed successful updateLiveView during boundary crossing endsAtMs stops immediately
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvLatUpd = new NativeLiveView();
+    lvLatUpd.enabled = true;
+    lvLatUpd.lockDetails = true;
+    assert.equal(await lvLatUpd.syncMeetingsFromSchedule([
+      { id: 'm-lat-upd', title: 'Slow Boundary Update', provider: 'Zoom', startMs: fakeNow + 60_000, endMs: fakeNow + 65_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    let buEnter;
+    const buEnterP = new Promise((r) => { buEnter = r; });
+    let relBu;
+    liveState.onUpdateEntered = () => buEnter();
+    liveState.delayUpdateLiveView = new Promise((r) => { relBu = r; });
+    const advBuP = advanceBy(60_000);
+    await buEnterP;
+    fakeNow += 30_000;
+    relBu();
+    liveState.delayUpdateLiveView = null;
+    await advBuP;
+    assert.equal(timers.size, 1);
+    await advanceBy(0);
+    assert.equal(lvLatUpd.meetingActive, false, 'expired meeting after slow boundary updateLiveView must stop immediately');
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 7a. P2-R16-02: Unrelated stopMeeting('hub-b') while boundary suspended in WantAgent rearms Hub A's timer
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvUnrelWa = new NativeLiveView();
+    lvUnrelWa.enabled = true;
+    lvUnrelWa.lockDetails = true;
+    assert.equal(await lvUnrelWa.syncMeetingsFromSchedule([
+      { id: 'm-unrel-wa', title: 'Hub A Keep WA', provider: 'Meet', startMs: fakeNow + 60_000, endMs: fakeNow + 120_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    let waU;
+    const waUP = new Promise((r) => { waU = r; });
+    let relWaU;
+    liveState.onWantAgentEntered = (info) => {
+      if (info?.requestCode !== MEETING_LIVE_VIEW_ID) return false;
+      waU();
+      return true;
+    };
+    liveState.delayWantAgent = new Promise((r) => { relWaU = r; });
+    const advUP = advanceBy(60_000);
+    await waUP;
+    const stopBP = lvUnrelWa.stopMeeting('hub-b');
+    relWaU();
+    liveState.delayWantAgent = null;
+    await Promise.all([advUP, stopBP]);
+    assert.equal(lvUnrelWa.meetingActive, true);
+    assert.equal(timers.size, 1, 'unrelated scoped stop must rearm consumed boundary timer');
+    await advanceBy(60_000);
+    assert.equal(lvUnrelWa.meetingActive, false);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 7b. P2-R16-02: Unrelated stopMeeting('hub-b') while boundary suspended in updateLiveView rearms Hub A's timer
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvUnrelUpd = new NativeLiveView();
+    lvUnrelUpd.enabled = true;
+    lvUnrelUpd.lockDetails = true;
+    assert.equal(await lvUnrelUpd.syncMeetingsFromSchedule([
+      { id: 'm-unrel-u', title: 'Hub A Keep Upd', provider: 'Meet', startMs: fakeNow + 60_000, endMs: fakeNow + 120_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    let uUn;
+    const uUnP = new Promise((r) => { uUn = r; });
+    let relUUn;
+    liveState.onUpdateEntered = () => uUn();
+    liveState.delayUpdateLiveView = new Promise((r) => { relUUn = r; });
+    const advUnP = advanceBy(60_000);
+    await uUnP;
+    const stopBUnP = lvUnrelUpd.stopMeeting('hub-b');
+    relUUn();
+    liveState.delayUpdateLiveView = null;
+    await Promise.all([advUnP, stopBUnP]);
+    assert.equal(lvUnrelUpd.meetingActive, true);
+    assert.equal(timers.size, 1, 'unrelated scoped stop after updateLiveView must rearm timer');
+    await advanceBy(60_000);
+    assert.equal(lvUnrelUpd.meetingActive, false);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 7c. P2-R16-02: Expired cross-hub replacement preserves Hub A's timer so Hub A still expires
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvExpRep = new NativeLiveView();
+    lvExpRep.enabled = true;
+    lvExpRep.lockDetails = true;
+    assert.equal(await lvExpRep.syncMeetingsFromSchedule([
+      { id: 'm-keep-a', title: 'Keep A', provider: 'Meet', startMs: fakeNow - 10_000, endMs: fakeNow + 120_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    let enExp;
+    const enExpP = new Promise((r) => { enExp = r; });
+    let relEnExp;
+    liveState.onIsEnabledEntered = () => enExp();
+    liveState.delayIsEnabled = new Promise((r) => { relEnExp = r; });
+    const repExpP = lvExpRep.syncMeetingsFromSchedule([
+      { id: 'm-exp-b', title: 'Expire B', provider: 'Zoom', startMs: fakeNow - 10_000, endMs: fakeNow + 5_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-b', 'mgr-b');
+    await enExpP;
+    fakeNow += 20_000;
+    relEnExp();
+    liveState.delayIsEnabled = null;
+    assert.equal(await repExpP, false);
+    assert.equal(lvExpRep.meetingActive, true);
+    assert.equal(timers.size, 1);
+    await advanceBy(100_000);
+    assert.equal(lvExpRep.meetingActive, false);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 8. P2-R16-03: Transient expiration stopLiveView failure schedules bounded-backoff stop-only retry
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvRetryStop = new NativeLiveView();
+    lvRetryStop.enabled = true;
+    lvRetryStop.lockDetails = true;
+    assert.equal(await lvRetryStop.syncMeetingsFromSchedule([
+      { id: 'm-retry-exp', title: 'Retry Stop Expire', provider: 'Zoom', startMs: fakeNow - 10_000, endMs: fakeNow + 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    const startsBeforeRetry = liveState.started.length;
+    const updatesBeforeRetry = liveState.updated.length;
+    liveState.stopErrorCode = 1003500099;
+    await advanceBy(60_000);
+    assert.equal(lvRetryStop.meetingActive, true, 'meeting stays tracked after transient expiration stop failure');
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), true);
+    assert.equal(timers.size, 1, 'bounded-backoff stop retry timer must be scheduled');
+    await advanceBy(4_999);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), true, 'retry must wait for backoff delay');
+    await advanceBy(1);
+    assert.equal(lvRetryStop.meetingActive, false, 'automatic stop-only retry must remove expired view');
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+    assert.equal(liveState.started.length, startsBeforeRetry, 'stop retry must never call startLiveView');
+    assert.equal(liveState.updated.length, updatesBeforeRetry, 'stop retry must never call updateLiveView');
     assert.equal(timers.size, 0);
   } finally {
     Date.now = origDateNow;

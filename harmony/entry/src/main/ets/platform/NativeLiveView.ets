@@ -61,6 +61,7 @@ interface PreparedMeetingSubmission {
 
 const LIVE_VIEW_PREFS_KEY: string = 'live_view_prefs';
 const LIVE_VIEW_ICON: string = 'live_view_icon.png';
+const MEETING_CLEANUP_RETRY_DELAYS_MS: number[] = [5_000, 15_000, 60_000, 300_000];
 
 function fleetStrings(): FleetStrings {
   return {
@@ -268,6 +269,9 @@ export class NativeLiveView {
   private publishedMeetingWallMs: number = 0;
   private meetingBoundaryTimer: number = -1;
   private meetingBoundaryEpoch: number = 0;
+  private meetingCleanupRetryTimer: number = -1;
+  private meetingCleanupRetryEpoch: number = 0;
+  private meetingCleanupRetryAttempt: number = 0;
   private meetingIntentKind: 'none' | 'publish' | 'stop_all' | 'stop_hub' = 'none';
   private meetingIntentHub: string = '';
   private meetingIntentState: MeetingLiveState = emptyMeetingLiveState(false);
@@ -370,6 +374,50 @@ export class NativeLiveView {
     } catch (_) {
       this.systemEnabled = false;
       return false;
+    }
+  }
+
+  private cancelMeetingCleanupRetryTimer(): void {
+    this.meetingCleanupRetryEpoch++;
+    if (this.meetingCleanupRetryTimer !== -1) {
+      clearTimeout(this.meetingCleanupRetryTimer);
+      this.meetingCleanupRetryTimer = -1;
+    }
+  }
+
+  private scheduleMeetingCleanupRetry(): void {
+    this.cancelMeetingCleanupRetryTimer();
+    if (!this.meetingCleanupPending || (!this.meetingActive && !this.discoveredMeetingView)) {
+      return;
+    }
+    if (this.meetingCleanupRetryAttempt >= MEETING_CLEANUP_RETRY_DELAYS_MS.length) {
+      return;
+    }
+    const delayMs = MEETING_CLEANUP_RETRY_DELAYS_MS[this.meetingCleanupRetryAttempt];
+    this.meetingCleanupRetryAttempt++;
+    const capturedEpoch = this.meetingCleanupRetryEpoch;
+    this.meetingCleanupRetryTimer = setTimeout((): void => {
+      this.meetingCleanupRetryTimer = -1;
+      if (capturedEpoch !== this.meetingCleanupRetryEpoch) return;
+      this.enqueueMeetingVoid((): Promise<void> => this.runMeetingCleanupRetry(capturedEpoch)).catch(() => {});
+    }, delayMs);
+  }
+
+  private async runMeetingCleanupRetry(expectedEpoch: number): Promise<void> {
+    if (expectedEpoch !== this.meetingCleanupRetryEpoch ||
+      !this.meetingCleanupPending ||
+      (!this.meetingActive && !this.discoveredMeetingView) ||
+      this.meetingIntentKind === 'publish') {
+      return;
+    }
+    await this.stopPublishedMeetingFailClosed();
+  }
+
+  private ensureMeetingBoundaryTimer(): void {
+    if (this.enabled && this.meetingActive && !this.meetingCleanupPending &&
+      !this.discoveredMeetingView && this.meetingBoundaryTimer === -1 &&
+      this.meetingIntentKind === 'none') {
+      this.scheduleMeetingBoundaryTimer();
     }
   }
 
@@ -549,7 +597,7 @@ export class NativeLiveView {
       this.publishedMeetingAtMs = finalNow;
       this.publishedMeetingWallMs = finalWallMs;
       this.meetingStatusCode = '';
-      this.scheduleMeetingBoundaryTimer(finalNow);
+      this.scheduleMeetingBoundaryTimer();
     } catch (err) {
       const code = Wire.number(Wire.record(err as Object), 'code', 0);
       if ((code === 1003500009 || code === 1003500010) &&
@@ -581,6 +629,8 @@ export class NativeLiveView {
 
   private clearMeetingPublished(): void {
     this.cancelMeetingBoundaryTimer();
+    this.cancelMeetingCleanupRetryTimer();
+    this.meetingCleanupRetryAttempt = 0;
     this.publishedMeetingOwner = '';
     this.publishedMeetingManager = '';
     this.publishedMeetingRawLockDetails = false;
@@ -676,6 +726,8 @@ export class NativeLiveView {
       this.meetingIntentKind = 'none';
       if (this.meetingActive && (!this.publishedMeetingOwner || this.publishedMeetingOwner === targetOwner)) {
         await this.stopPublishedMeetingFailClosed();
+      } else {
+        this.ensureMeetingBoundaryTimer();
       }
     } else if (this.isMeetingSurfaceExposed() && this.isMeetingDisclosureUnauthorized()) {
       await this.stopPublishedMeetingFailClosed();
@@ -736,6 +788,7 @@ export class NativeLiveView {
 
   private async stopPublishedMeetingFailClosed(): Promise<void> {
     this.cancelMeetingBoundaryTimer();
+    this.cancelMeetingCleanupRetryTimer();
     if (!this.meetingActive && !this.discoveredMeetingView) return;
     try {
       const stopSpec = buildMeetingLiveViewSpec(emptyMeetingLiveState(false), meetingStrings(), Date.now());
@@ -750,6 +803,7 @@ export class NativeLiveView {
         this.meetingCleanupPending = true;
         this.publishedMeetingRawLockDetails = false;
         this.meetingStatusCode = 'live_view_unavailable';
+        this.scheduleMeetingCleanupRetry();
       }
     }
   }
@@ -853,7 +907,7 @@ export class NativeLiveView {
       this.meetingState = finalRedactedState;
       this.publishedMeetingAtMs = finalNow;
       this.publishedMeetingWallMs = finalWallMs;
-      this.scheduleMeetingBoundaryTimer(finalNow);
+      this.scheduleMeetingBoundaryTimer();
     } catch (_) {
       if (this.meetingActive && this.publishedMeetingOwner === capturedOwner && this.meetingState.meetingId === capturedId) {
         await this.stopPublishedMeetingFailClosed();
@@ -1051,7 +1105,7 @@ export class NativeLiveView {
       this.publishedMeetingAtMs = finalNow;
       this.publishedMeetingWallMs = finalWallMs;
       this.meetingStatusCode = '';
-      this.scheduleMeetingBoundaryTimer(finalNow);
+      this.scheduleMeetingBoundaryTimer();
     } catch (err) {
       if (this.isMeetingSurfaceExposed() && this.publishedMeetingOwner === capturedOwner &&
         this.meetingState.meetingId === capturedId &&
@@ -1439,10 +1493,7 @@ export class NativeLiveView {
           await this.stopPublishedMeetingFailClosed();
         }
         if (seq === this.meetingIntentSeq) this.meetingStatusCode = 'live_view_system_disabled';
-        if (this.meetingActive && !this.meetingCleanupPending && !this.discoveredMeetingView &&
-          this.meetingBoundaryTimer === -1 && this.meetingIntentKind === 'none') {
-          this.scheduleMeetingBoundaryTimer();
-        }
+        this.ensureMeetingBoundaryTimer();
         return false;
       }
       const evalWallMs = Date.now();
@@ -1573,6 +1624,8 @@ export class NativeLiveView {
       this.publishedMeetingManager = targetManager;
       this.publishedMeetingRawLockDetails = commitRawAllowed;
       this.meetingCleanupPending = false;
+      this.cancelMeetingCleanupRetryTimer();
+      this.meetingCleanupRetryAttempt = 0;
       this.publishedMeetingAtMs = submission.nowMs;
       this.publishedMeetingWallMs = submission.wallMs;
       if (this.isMeetingSurfaceExposed() && this.isMeetingDisclosureUnauthorized()) {
@@ -1580,7 +1633,7 @@ export class NativeLiveView {
         if (seq === this.meetingIntentSeq) this.meetingIntentKind = 'none';
         return false;
       }
-      this.scheduleMeetingBoundaryTimer(submission.nowMs);
+      this.scheduleMeetingBoundaryTimer();
       if (seq !== this.meetingIntentSeq) return false;
       this.meetingIntentKind = 'none';
       this.meetingStatusCode = '';
@@ -1596,10 +1649,7 @@ export class NativeLiveView {
           if (code === 1003500004 || code === 1003500005) this.meetingStatusCode = 'live_view_entitlement_required';
           else this.meetingStatusCode = 'live_view_unavailable';
         }
-        if (this.meetingActive && !this.meetingCleanupPending && !this.discoveredMeetingView &&
-          this.meetingBoundaryTimer === -1 && this.meetingIntentKind === 'none') {
-          this.scheduleMeetingBoundaryTimer();
-        }
+        this.ensureMeetingBoundaryTimer();
       } else if (this.discoveredMeetingView) {
         await this.stopPublishedMeetingFailClosed();
       }
@@ -1656,6 +1706,7 @@ export class NativeLiveView {
           this.meetingCleanupPending = true;
           this.publishedMeetingRawLockDetails = false;
           this.meetingStatusCode = 'live_view_unavailable';
+          this.scheduleMeetingCleanupRetry();
           if (this.meetingIntentSeq === seq) this.meetingIntentKind = 'none';
         }
       }
@@ -1687,6 +1738,7 @@ export class NativeLiveView {
           this.meetingCleanupPending = true;
           this.publishedMeetingRawLockDetails = false;
           this.meetingStatusCode = 'live_view_unavailable';
+          this.scheduleMeetingCleanupRetry();
           if (seq >= 0 && this.meetingIntentSeq === seq) this.meetingIntentKind = 'none';
         }
       }
@@ -1697,6 +1749,8 @@ export class NativeLiveView {
       this.clearMeetingPublished();
     } else if (this.isMeetingSurfaceExposed() && this.isMeetingDisclosureUnauthorized()) {
       await this.reconcilePublishedMeetingRedaction();
+    } else {
+      this.ensureMeetingBoundaryTimer();
     }
   }
 
