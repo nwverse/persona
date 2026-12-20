@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/spendcap"
 )
 
 // Run runs what the assistant does on its own until ctx ends: the scheduled tasks, closing finished tasks' agents, the
@@ -97,6 +98,7 @@ func (s *Service) Close() {
 	stopTasks(s)
 	s.stopReceiptRechecks()
 	shutdown(s, 2*time.Second)
+	_ = spendcap.Default().FlushWithTimeout(2 * time.Second)
 }
 
 // stopTasks stops the supervision of tasks for good, at once and waiting for nothing: turn judgments, recoveries,
