@@ -2345,7 +2345,7 @@ test('Wave 72 R10: final-boundary meeting phase/expiration reconciliation during
     assert.equal(lvRefExp.meetingActive, false);
     assert.doesNotMatch(JSON.stringify(liveState.updated), /Expired Title Must Not Leak/);
 
-    // 2b. R9-P2-02: redaction-only reconcilePublishedMeetingRedaction() crossing endsAtMs during delayWantAgent stops instead of updating
+    // 2b. R9-P2-02 (fixed per R10-P2-02): genuinely drives reconcilePublishedMeetingRedaction() via stale refresh + newer Hub B publish
     resetMock();
     fakeNow = now;
     const lvRedExp = new NativeLiveView();
@@ -2358,24 +2358,29 @@ test('Wave 72 R10: final-boundary meeting phase/expiration reconciliation during
     const waRedP = new Promise((r) => { waRed = r; });
     let releaseRed;
     liveState.onWantAgentEntered = (info) => {
-      if (info?.requestCode !== MEETING_LIVE_VIEW_ID) return false;
+      const p = info?.wants?.[0]?.parameters;
+      if (p?.meetingId !== 'm-red-exp') return false;
       waRed();
       return true;
     };
     liveState.delayWantAgent = new Promise((r) => { releaseRed = r; });
     const updBeforeRed = liveState.updated.length;
-    // Queue setLockDetails(false) immediately followed by non-matching stop so reconcilePublishedMeetingRedaction runs
+    // Queue setLockDetails(false) immediately followed by a newer Hub B publish so meetingIntentKind==='publish' && seq!==meetingIntentSeq
     const privOffP = lvRedExp.setLockDetails(false);
-    const otherStopP = lvRedExp.stopMeeting('hub-b');
+    const hubBNewP = lvRedExp.syncMeetingsFromSchedule([
+      { id: 'm-hub-b-new', title: 'Hub B Fresh Meeting', provider: 'Meet', startMs: fakeNow + 120_000, endMs: fakeNow + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-b', 'mgr-b');
     await waRedP;
     fakeNow += 30_000;
     releaseRed();
     liveState.delayWantAgent = null;
-    await Promise.all([privOffP, otherStopP]);
-    const postRedUpdates = liveState.updated.slice(updBeforeRed).filter((v) => v.id === MEETING_LIVE_VIEW_ID);
-    assert.equal(postRedUpdates.length, 0, 'expired meeting must not emit any update during redaction-only reconcile');
-    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
-    assert.equal(lvRedExp.meetingActive, false);
+    await Promise.all([privOffP, hubBNewP]);
+    const postRedHubAUpdates = liveState.updated.slice(updBeforeRed).filter((v) =>
+      v.id === MEETING_LIVE_VIEW_ID && v.liveViewData?.primary?.layoutData?.abilityParameters?.meetingId === 'm-red-exp'
+    );
+    assert.equal(postRedHubAUpdates.length, 0, 'expired Hub A must not emit any update during reconcilePublishedMeetingRedaction');
+    const finalBView = liveState.nativeViews.get(MEETING_LIVE_VIEW_ID);
+    assert.equal(finalBView?.liveViewData?.primary?.layoutData?.abilityParameters?.meetingId, 'm-hub-b-new', 'newer Hub B publish must succeed unaffected');
 
     // 3. RevB P1-R9-01: post-updateLiveView identity & intent revalidation prevents stale state/status overwrite
     resetMock();
@@ -2452,6 +2457,246 @@ test('Wave 72 R10: final-boundary meeting phase/expiration reconciliation during
     await Promise.all([swRefP, swBP]);
     assert.equal(lvSwPost.swarmState.swarmId, 's-b-post', 'stale swarm refresh completion must not overwrite Hub B state with Swarm A');
     assert.match(JSON.stringify(liveState.nativeViews.get(SWARM_LIVE_VIEW_ID)), /Swarm B Winner/);
+  } finally {
+    Date.now = origDateNow;
+  }
+});
+
+test('Wave 72 R11: native surface disclosure tracking, no refresh disclosure widening, redaction-only post-update guard & recovery time reconciliation', async () => {
+  const now = 1_700_000_000_000;
+  const origDateNow = Date.now;
+  try {
+    // 1. Astra R10-P1-01 (Meeting & Swarm): invalidated raw refresh + subsequent failing downgrade stops fail-closed
+    for (const kind of ['meeting', 'swarm']) {
+      for (const invalidator of ['unrelated_stop', 'failing_cross_hub', 'failing_source_downgrade']) {
+        resetMock();
+        const lv = new NativeLiveView();
+        lv.enabled = true;
+        lv.lockDetails = false;
+        const id = kind === 'meeting' ? MEETING_LIVE_VIEW_ID : SWARM_LIVE_VIEW_ID;
+        const secretTitle = kind === 'meeting' ? 'Tracked Native Meeting Secret' : 'Tracked Native Swarm Secret';
+        if (kind === 'meeting') {
+          assert.equal(await lv.syncMeetingsFromSchedule([
+            { id: 'm-trk', title: secretTitle, provider: 'Zoom', startMs: now - 60_000, endMs: now + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+          ], now, 'hub-a', 'mgr-a'), true);
+        } else {
+          assert.equal(await lv.startOrUpdateSwarm({
+            phase: 'active', swarmId: 's-trk', title: secretTitle, machine: 'mac', session: 's1',
+            workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true
+          }, now, 'hub-a', 'mgr-a'), true);
+        }
+        let updEntered;
+        const updEnteredP = new Promise((r) => { updEntered = r; });
+        let releaseUpd;
+        liveState.onUpdateEntered = () => updEntered();
+        liveState.delayUpdateLiveView = new Promise((r) => { releaseUpd = r; });
+        const refOnP = lv.setLockDetails(true);
+        await updEnteredP;
+
+        let invP;
+        if (invalidator === 'unrelated_stop') {
+          invP = kind === 'meeting' ? lv.stopMeeting('hub-b') : lv.stopSwarm('hub-b');
+        } else if (invalidator === 'failing_cross_hub') {
+          liveState.updateErrorCode = 1003500099;
+          liveState.updateErrorPredicate = (view) => {
+            const p = view?.liveViewData?.primary?.layoutData?.abilityParameters;
+            return kind === 'meeting' ? p?.meetingId === 'm-b-fail' : p?.swarmId === 's-b-fail';
+          };
+          invP = kind === 'meeting'
+            ? lv.syncMeetingsFromSchedule([{ id: 'm-b-fail', title: 'Hub B Fail', provider: 'Meet', startMs: now - 10_000, endMs: now + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }], now, 'hub-b', 'mgr-b')
+            : lv.startOrUpdateSwarm({ phase: 'active', swarmId: 's-b-fail', title: 'Hub B Fail', machine: 'mac', session: 's2', workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true }, now, 'hub-b', 'mgr-b');
+        } else {
+          liveState.updateErrorCode = 1003500099;
+          liveState.updateErrorPredicate = (view) => {
+            const p = view?.liveViewData?.primary?.layoutData?.abilityParameters;
+            return kind === 'meeting' ? p?.topic === 'live_view_meeting_redacted' : p?.title === 'live_view_swarm_redacted';
+          };
+          invP = kind === 'meeting'
+            ? lv.syncMeetingsFromSchedule([{ id: 'm-trk', title: secretTitle, provider: 'Zoom', startMs: now - 60_000, endMs: now + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: true }], now, 'hub-a', 'mgr-a')
+            : lv.startOrUpdateSwarm({ phase: 'active', swarmId: 's-trk', title: secretTitle, machine: 'mac', session: 's1', workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: false }, now, 'hub-a', 'mgr-a');
+        }
+        releaseUpd();
+        liveState.delayUpdateLiveView = null;
+        await Promise.all([refOnP, invP]);
+
+        // Now fail the subsequent global lockDetails(false) downgrade update -> must stop fail-closed
+        liveState.updateErrorCode = 1003500099;
+        await lv.setLockDetails(false);
+        const remaining = liveState.nativeViews.get(id);
+        if (remaining) {
+          assert.doesNotMatch(JSON.stringify(remaining), new RegExp(secretTitle), `${kind} (${invalidator}) must not retain unredacted view after failed downgrade`);
+        } else {
+          assert.equal(liveState.nativeViews.has(id), false);
+        }
+      }
+    }
+
+    // 2. RevB R10 shard_02 P1: redacted meeting refresh must NOT widen to raw if setLockDetails(true) fires during delayWantAgent
+    resetMock();
+    const lvNoWiden = new NativeLiveView();
+    lvNoWiden.enabled = true;
+    lvNoWiden.lockDetails = true;
+    assert.equal(await lvNoWiden.syncMeetingsFromSchedule([
+      { id: 'm-widen', title: 'No Widen Secret', provider: 'Zoom', startMs: now - 60_000, endMs: now + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], now, 'hub-a', 'mgr-a'), true);
+    let waWiden;
+    const waWidenP = new Promise((r) => { waWiden = r; });
+    let releaseWiden;
+    liveState.onWantAgentEntered = (info) => {
+      if (info?.requestCode !== MEETING_LIVE_VIEW_ID) return false;
+      waWiden();
+      return true;
+    };
+    liveState.delayWantAgent = new Promise((r) => { releaseWiden = r; });
+    const updBeforeWiden = liveState.updated.length;
+    const redP = lvNoWiden.setLockDetails(false);
+    await waWidenP;
+    // Flip lockDetails=true while the redacted refresh is suspended in WantAgent creation
+    lvNoWiden.lockDetails = true;
+    releaseWiden();
+    liveState.delayWantAgent = null;
+    await redP;
+    const widenUpdates = liveState.updated.slice(updBeforeWiden);
+    assert.doesNotMatch(JSON.stringify(widenUpdates), /No Widen Secret/, 'redacted refresh must not widen to raw payload during WantAgent await');
+
+    // 3. RevB P1-R10-01: redaction-only reconcilePublishedMeetingRedaction() suspended in updateLiveView while newer intent runs
+    resetMock();
+    const lvRedGuard = new NativeLiveView();
+    lvRedGuard.enabled = true;
+    lvRedGuard.lockDetails = true;
+    assert.equal(await lvRedGuard.syncMeetingsFromSchedule([
+      { id: 'm-rg', title: 'Redaction Guard Call', provider: 'Zoom', startMs: now - 60_000, endMs: now + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], now, 'hub-a', 'mgr-a'), true);
+    let updRg;
+    const updRgP = new Promise((r) => { updRg = r; });
+    let releaseRg;
+    liveState.onUpdateEntered = (view) => {
+      if (view?.liveViewData?.primary?.layoutData?.abilityParameters?.topic !== 'live_view_meeting_redacted') return;
+      updRg();
+    };
+    liveState.delayUpdateLiveView = new Promise((r) => { releaseRg = r; });
+    // Force stale-refresh branch into reconcilePublishedMeetingRedaction() while global lockDetails=false
+    const offRgP = lvRedGuard.setLockDetails(false);
+    const repBP = lvRedGuard.syncMeetingsFromSchedule([
+      { id: 'm-rg-other', title: 'Other Hub Safe', provider: 'Meet', startMs: now - 30_000, endMs: now + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], now, 'hub-b', 'mgr-b');
+    await updRgP;
+    releaseRg();
+    liveState.delayUpdateLiveView = null;
+    await Promise.all([offRgP, repBP]);
+    assert.equal(lvRedGuard.meetingState.meetingId, 'm-rg-other');
+    assert.equal(lvRedGuard.meetingState.lockDetails, false, 'Hub B published under global lockDetails=false stays redacted');
+    // Subsequent setLockDetails(true) restores public Hub B, and setLockDetails(false) redacts it cleanly
+    await lvRedGuard.setLockDetails(true);
+    assert.equal(lvRedGuard.meetingState.lockDetails, true);
+    assert.match(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Other Hub Safe/);
+    await lvRedGuard.setLockDetails(false);
+    assert.equal(lvRedGuard.meetingState.lockDetails, false);
+    assert.doesNotMatch(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Other Hub Safe/);
+
+    // 4. Astra R10-P2-01: all 4 recovery matrix cases with delayStartLiveView / delayUpdateLiveView
+    // 4a. Start 1003500006 + live -> expired: no expired recovery updateLiveView
+    resetMock();
+    let fakeNow = now;
+    Date.now = () => fakeNow;
+    const lvR1 = new NativeLiveView();
+    lvR1.enabled = true;
+    lvR1.lockDetails = true;
+    let s1;
+    const s1P = new Promise((r) => { s1 = r; });
+    let rel1;
+    liveState.onStartEntered = () => s1();
+    liveState.delayStartLiveView = new Promise((r) => { rel1 = r; });
+    liveState.startErrorCode = 1003500006;
+    const r1P = lvR1.syncMeetingsFromSchedule([
+      { id: 'm-r1', title: 'Start 06 Expire', provider: 'Zoom', startMs: fakeNow - 60_000, endMs: fakeNow + 5_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a');
+    await s1P;
+    fakeNow += 30_000;
+    rel1();
+    liveState.delayStartLiveView = null;
+    assert.equal(await r1P, false);
+    assert.equal(liveState.updated.length, 0, 'expired 1003500006 recovery must not call updateLiveView');
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 4b. Update 1003500009 + live -> expired: no recovery startLiveView
+    resetMock();
+    fakeNow = now;
+    const lvR2 = new NativeLiveView();
+    lvR2.enabled = true;
+    lvR2.lockDetails = true;
+    assert.equal(await lvR2.syncMeetingsFromSchedule([
+      { id: 'm-r2', title: 'Update 09 Expire', provider: 'Zoom', startMs: fakeNow - 60_000, endMs: fakeNow + 5_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    const startsBeforeR2 = liveState.started.length;
+    let u2;
+    const u2P = new Promise((r) => { u2 = r; });
+    let rel2;
+    liveState.onUpdateEntered = () => u2();
+    liveState.delayUpdateLiveView = new Promise((r) => { rel2 = r; });
+    liveState.updateErrorCode = 1003500009;
+    const r2P = lvR2.syncMeetingsFromSchedule([
+      { id: 'm-r2', title: 'Update 09 Expire', provider: 'Zoom', startMs: fakeNow - 60_000, endMs: fakeNow + 5_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a');
+    await u2P;
+    fakeNow += 30_000;
+    rel2();
+    liveState.delayUpdateLiveView = null;
+    assert.equal(await r2P, false);
+    assert.equal(liveState.started.length, startsBeforeR2, 'expired 1003500009 recovery must not call startLiveView');
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 4c. Update 1003500010 + upcoming -> live: fresh live count-up recovery payload
+    resetMock();
+    fakeNow = now;
+    const lvR3 = new NativeLiveView();
+    lvR3.enabled = true;
+    lvR3.lockDetails = true;
+    assert.equal(await lvR3.syncMeetingsFromSchedule([
+      { id: 'm-r3', title: 'Update 10 Cross', provider: 'Meet', startMs: fakeNow + 10_000, endMs: fakeNow + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    let u3;
+    const u3P = new Promise((r) => { u3 = r; });
+    let rel3;
+    liveState.onUpdateEntered = () => u3();
+    liveState.delayUpdateLiveView = new Promise((r) => { rel3 = r; });
+    liveState.updateErrorCode = 1003500010;
+    const r3P = lvR3.syncMeetingsFromSchedule([
+      { id: 'm-r3', title: 'Update 10 Cross', provider: 'Meet', startMs: fakeNow + 10_000, endMs: fakeNow + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a');
+    await u3P;
+    fakeNow += 25_000;
+    rel3();
+    liveState.delayUpdateLiveView = null;
+    assert.equal(await r3P, true);
+    const r3View = liveState.nativeViews.get(MEETING_LIVE_VIEW_ID);
+    assert.equal(r3View.liveViewData.primary.layoutData.abilityParameters.phase, 'live');
+    assert.equal(r3View.timer.isCountdown, false);
+    assert.equal(r3View.timer.time, 15_000);
+    assert.equal(lvR3.meetingState.phase, 'live');
+
+    // 4d. Start 1003500006 + live +20s: accurate elapsed timer committed
+    resetMock();
+    fakeNow = now;
+    const lvR4 = new NativeLiveView();
+    lvR4.enabled = true;
+    lvR4.lockDetails = true;
+    let s4;
+    const s4P = new Promise((r) => { s4 = r; });
+    let rel4;
+    liveState.onStartEntered = () => s4();
+    liveState.delayStartLiveView = new Promise((r) => { rel4 = r; });
+    liveState.startErrorCode = 1003500006;
+    const r4P = lvR4.syncMeetingsFromSchedule([
+      { id: 'm-r4', title: 'Start 06 Drift', provider: 'Zoom', startMs: fakeNow - 60_000, endMs: fakeNow + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a');
+    await s4P;
+    fakeNow += 20_000;
+    rel4();
+    liveState.delayStartLiveView = null;
+    assert.equal(await r4P, true);
+    assert.equal(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID).timer.time, 80_000);
+    assert.equal(lvR4.meetingState.elapsedMs, 80_000);
   } finally {
     Date.now = origDateNow;
   }

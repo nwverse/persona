@@ -1093,6 +1093,7 @@ export function buildSwarmLiveViewSpec(
 }
 
 const DEFAULT_UNKNOWN_MEETING_DURATION_MS: number = 60 * 60 * 1000;
+const MEETING_STARTING_SOON_WINDOW_MS: number = 15 * 60 * 1000;
 
 function extractSafeMeetingProvider(location: string): string {
   const lower = (location || '').toLowerCase();
@@ -1136,7 +1137,7 @@ export function deriveMeetingLiveStateFromSchedule(
   let livePick: MeetingLiveScheduleEntry | undefined;
   let soonPick: MeetingLiveScheduleEntry | undefined;
   let upcomingPick: MeetingLiveScheduleEntry | undefined;
-  const soonWindowMs = 15 * 60 * 1000;
+  const soonWindowMs = MEETING_STARTING_SOON_WINDOW_MS;
   const upcomingWindowMs = 60 * 60 * 1000;
 
   for (let i = 0; i < entries.length; i++) {
@@ -1247,7 +1248,7 @@ export function reconcileMeetingStateAtTime(
         lockDetails: state.lockDetails
       };
     }
-    if (state.phase === 'upcoming' && state.startsAtMs - effectiveNow <= 15 * 60 * 1000) {
+    if (state.phase === 'upcoming' && state.startsAtMs - effectiveNow <= MEETING_STARTING_SOON_WINDOW_MS) {
       return {
         phase: 'starting_soon',
         meetingId: state.meetingId,
@@ -1263,7 +1264,12 @@ export function reconcileMeetingStateAtTime(
     }
     return state;
   }
-  if (state.phase === 'live' && state.elapsedMs > 0) {
+  if (state.phase === 'live') {
+    const nextElapsedMs = state.elapsedMs > 0
+      ? state.elapsedMs + Math.max(0, Math.floor(queueDelayMs))
+      : state.startsAtMs > 0
+        ? Math.max(0, Math.floor(effectiveNow - state.startsAtMs))
+        : Math.max(0, Math.floor(queueDelayMs));
     return {
       phase: state.phase,
       meetingId: state.meetingId,
@@ -1271,7 +1277,7 @@ export function reconcileMeetingStateAtTime(
       provider: state.provider,
       startsAtMs: state.startsAtMs,
       endsAtMs: state.endsAtMs,
-      elapsedMs: state.elapsedMs + Math.max(0, Math.floor(queueDelayMs)),
+      elapsedMs: nextElapsedMs,
       autoJoinEnabled: state.autoJoinEnabled,
       participantCount: state.participantCount,
       lockDetails: state.lockDetails
