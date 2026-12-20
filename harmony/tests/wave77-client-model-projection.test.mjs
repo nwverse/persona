@@ -6263,3 +6263,268 @@ test('P2-R37-01: knowledge-kind switch back during post-save cache refresh perfo
     stopClientTimers(m3);
   }
 });
+
+test('P2-R38-01: superseding read for abandoned knowledge kind settling first still performs bounded kind-switch recovery', async () => {
+  const makeK = (id, title, path = 'projects') => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title, path }, 'knowledge');
+    r.manager = 'mgr-a';
+    r.path = path;
+    return r;
+  };
+  const makeIn = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'inbox');
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // Case 1 (Astra exact repro — GET B discarded FIRST, THEN GET A resolves)
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectOld = makeK('k-p1', 'Old', 'projects');
+    const projectNew = makeK('k-p1', 'New', 'projects');
+    const noteB = makeK('k-n1', 'Note B', 'notes');
+    let saved = false;
+    let saveCalls = 0;
+    let resolveSave;
+    let resolveGetA;
+    let resolveGetB;
+    let projectsUnfilteredCalls = 0;
+    let notesUnfilteredCalls = 0;
+    const archiveSubmissions = [];
+    m1.repo = () => ({
+      save: () => { saveCalls++; return new Promise((r) => { resolveSave = () => { saved = true; r(); }; }); },
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) return Promise.reject(new Error('search_down'));
+        if (kKind === 'projects') {
+          projectsUnfilteredCalls++;
+          return Promise.resolve(saved ? [projectNew] : [projectOld]);
+        }
+        notesUnfilteredCalls++;
+        if (notesUnfilteredCalls === 1) return new Promise((r) => { resolveGetA = r; });
+        return new Promise((r) => { resolveGetB = r; });
+      }
+    });
+    const origIndex = m1.indexKnowledgeArchive.bind(m1);
+    m1.indexKnowledgeArchive = (rows, kind) => {
+      archiveSubmissions.push({ kind, titles: rows.map((r) => r.title) });
+      origIndex(rows, kind);
+    };
+
+    m1.knowledgeKind = 'projects';
+    await m1.listResources('knowledge');
+    m1.selected = projectOld;
+
+    const saveTask = m1.saveResource(projectOld, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m1.knowledgeKind = 'notes';
+    await m1.searchKnowledge('Old');
+
+    resolveSave(); // holds bg unfiltered notes GET A
+    await new Promise((r) => setTimeout(r, 5));
+    const listBTask = m1.listResources('knowledge'); // holds superseding notes GET B
+    assert.equal(notesUnfilteredCalls, 2);
+
+    m1.knowledgeKind = 'projects';
+    await m1.searchKnowledge('Old'); // rejects
+
+    resolveGetB([noteB]); // discarded first -> recovers active 'projects'
+    await listBTask;
+    assert.equal(projectsUnfilteredCalls, 2, 'P2-R38-01(1): GET B triggers bounded projects recovery');
+
+    resolveGetA([noteB]);
+    assert.equal(await saveTask, true, 'P2-R38-01(1): save returns true');
+    assert.equal(saveCalls, 1);
+    assert.equal(notesUnfilteredCalls, 2);
+    assert.equal(projectsUnfilteredCalls, 2, 'P2-R38-01(1): zero duplicate projects recovery GET');
+    assert.deepEqual(m1.knowledge.map((r) => r.title), ['New']);
+    assert.deepEqual(m1.resourceRows.map((r) => r.title), ['New']);
+    assert.equal(m1.selected.title, 'New');
+    const projArchives = archiveSubmissions.filter((s) => s.kind === 'projects');
+    assert.deepEqual(projArchives[projArchives.length - 1]?.titles, ['New']);
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Case 2 (Bounded failure control — GET B recovery rejects, THEN GET A resolves -> strictly 1 attempt)
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectOld = makeK('k-p1', 'Old', 'projects');
+    const noteB = makeK('k-n1', 'Note B', 'notes');
+    let saveCalls = 0;
+    let resolveSave;
+    let resolveGetA;
+    let resolveGetB;
+    let projectsUnfilteredCalls = 0;
+    let notesUnfilteredCalls = 0;
+    m2.repo = () => ({
+      save: () => { saveCalls++; return new Promise((r) => { resolveSave = r; }); },
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) return Promise.reject(new Error('search_down'));
+        if (kKind === 'projects') {
+          projectsUnfilteredCalls++;
+          if (projectsUnfilteredCalls === 1) return Promise.resolve([projectOld]);
+          return Promise.reject(new Error('projects_recovery_down'));
+        }
+        notesUnfilteredCalls++;
+        if (notesUnfilteredCalls === 1) return new Promise((r) => { resolveGetA = r; });
+        return new Promise((r) => { resolveGetB = r; });
+      }
+    });
+    m2.knowledgeKind = 'projects';
+    await m2.listResources('knowledge');
+    m2.selected = projectOld;
+
+    const saveTask = m2.saveResource(projectOld, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m2.knowledgeKind = 'notes';
+    await m2.searchKnowledge('Old');
+
+    resolveSave();
+    await new Promise((r) => setTimeout(r, 5));
+    const listBTask = m2.listResources('knowledge');
+
+    m2.knowledgeKind = 'projects';
+    await m2.searchKnowledge('Old');
+
+    resolveGetB([noteB]);
+    await listBTask;
+    resolveGetA([noteB]);
+    assert.equal(await saveTask, true);
+    assert.equal(saveCalls, 1);
+    assert.equal(projectsUnfilteredCalls, 2, 'P2-R38-01(2): strictly 1 bounded projects recovery attempt');
+  } finally {
+    stopClientTimers(m2);
+  }
+
+  // Case 3 (Reverse ordering — GET B commits 'notes' BEFORE user switches back to 'projects', THEN GET A resolves)
+  const m3 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectOld = makeK('k-p1', 'Old', 'projects');
+    const projectNew = makeK('k-p1', 'New', 'projects');
+    const noteB = makeK('k-n1', 'Note B', 'notes');
+    let saved = false;
+    let resolveSave;
+    let resolveGetA;
+    let resolveGetB;
+    let projectsUnfilteredCalls = 0;
+    let notesUnfilteredCalls = 0;
+    const archiveSubmissions = [];
+    m3.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = () => { saved = true; r(); }; }),
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) return Promise.reject(new Error('search_down'));
+        if (kKind === 'projects') {
+          projectsUnfilteredCalls++;
+          return Promise.resolve(saved ? [projectNew] : [projectOld]);
+        }
+        notesUnfilteredCalls++;
+        if (notesUnfilteredCalls === 1) return new Promise((r) => { resolveGetA = r; });
+        return new Promise((r) => { resolveGetB = r; });
+      }
+    });
+    const origIndex = m3.indexKnowledgeArchive.bind(m3);
+    m3.indexKnowledgeArchive = (rows, kind) => {
+      archiveSubmissions.push({ kind, titles: rows.map((r) => r.title) });
+      origIndex(rows, kind);
+    };
+
+    m3.knowledgeKind = 'projects';
+    await m3.listResources('knowledge');
+    m3.selected = projectOld;
+
+    const saveTask = m3.saveResource(projectOld, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m3.knowledgeKind = 'notes';
+    await m3.searchKnowledge('Old');
+
+    resolveSave();
+    await new Promise((r) => setTimeout(r, 5));
+    const listBTask = m3.listResources('knowledge');
+
+    resolveGetB([noteB]); // commits 'notes' and clears recovery slot
+    await listBTask;
+    const notesSnap = m3.resourceRows;
+    assert.deepEqual(notesSnap.map((r) => r.title), ['Note B']);
+
+    m3.knowledgeKind = 'projects';
+    await m3.searchKnowledge('Old'); // rejects
+
+    resolveGetA([noteB]);
+    assert.equal(await saveTask, true, 'P2-R38-01(3): save returns true');
+    assert.equal(projectsUnfilteredCalls, 2, 'P2-R38-01(3): abandonedKindCommitted triggers 1 bounded projects replacement');
+    assert.deepEqual(m3.knowledge.map((r) => r.title), ['New']);
+    assert.equal(m3.resourceRows, notesSnap, 'P2-R38-01(3): committed notes foreground view identity preserved');
+    assert.equal(m3.selected.title, 'New');
+    const projArchives = archiveSubmissions.filter((s) => s.kind === 'projects');
+    assert.deepEqual(projArchives[projArchives.length - 1]?.titles, ['New']);
+  } finally {
+    stopClientTimers(m3);
+  }
+
+  // Case 4 (Foreground navigation ownership control — inbox wins while projects recovery GET C is held)
+  const m4 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectOld = makeK('k-p1', 'Old', 'projects');
+    const projectNew = makeK('k-p1', 'New', 'projects');
+    const noteB = makeK('k-n1', 'Note B', 'notes');
+    const in1 = makeIn('in-1', 'Inbox 1');
+    let resolveSave;
+    let resolveGetA;
+    let resolveGetB;
+    let resolveProjectsRecovery;
+    let projectsUnfilteredCalls = 0;
+    let notesUnfilteredCalls = 0;
+    m4.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = r; }),
+      inbox: async () => [in1],
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) return Promise.reject(new Error('search_down'));
+        if (kKind === 'projects') {
+          projectsUnfilteredCalls++;
+          if (projectsUnfilteredCalls === 1) return Promise.resolve([projectOld]);
+          return new Promise((r) => { resolveProjectsRecovery = r; });
+        }
+        notesUnfilteredCalls++;
+        if (notesUnfilteredCalls === 1) return new Promise((r) => { resolveGetA = r; });
+        return new Promise((r) => { resolveGetB = r; });
+      }
+    });
+    m4.knowledgeKind = 'projects';
+    await m4.listResources('knowledge');
+    m4.selected = projectOld;
+
+    const saveTask = m4.saveResource(projectOld, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m4.knowledgeKind = 'notes';
+    await m4.searchKnowledge('Old');
+
+    resolveSave();
+    await new Promise((r) => setTimeout(r, 5));
+    const listBTask = m4.listResources('knowledge');
+
+    m4.knowledgeKind = 'projects';
+    await m4.searchKnowledge('Old');
+
+    resolveGetB([noteB]);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(projectsUnfilteredCalls, 2, 'P2-R38-01(4): projects recovery GET C held');
+
+    await m4.listResources('inbox');
+    const fgSnap = m4.resourceRows;
+    assert.deepEqual(fgSnap.map((r) => r.id), ['in-1']);
+
+    resolveProjectsRecovery([projectNew]);
+    await listBTask;
+    resolveGetA([noteB]);
+    assert.equal(await saveTask, true);
+    assert.equal(m4.resourceRows, fgSnap, 'P2-R38-01(4): foreground inbox identity preserved');
+    assert.deepEqual(m4.knowledge.map((r) => r.title), ['New']);
+    assert.equal(m4.selected.title, 'New');
+  } finally {
+    stopClientTimers(m4);
+  }
+});
