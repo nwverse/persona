@@ -749,9 +749,19 @@ func (s *Service) sweepIdleCapacity(ctx context.Context, now time.Time) {
 		if s.isWorkspaceDispatching(t.ID) {
 			continue
 		}
-		readiness, err := s.readTodoReadiness(ctx, t, PlanTask{}, false)
+		task, err := s.readinessPlan(ctx, t)
+		if err != nil {
+			s.logf("idle_capacity: plan readiness read failed: %v", err)
+			s.autopull.IdleGate(now, 0, false, false)
+			return
+		}
+		if task.Queue != nil {
+			continue
+		}
+		readiness, err := s.readTodoReadiness(ctx, t, task, false)
 		if err != nil {
 			s.logf("idle_capacity: readiness read failed: %v", err)
+			s.autopull.IdleGate(now, 0, false, false)
 			return
 		}
 		if readiness.ready() {
