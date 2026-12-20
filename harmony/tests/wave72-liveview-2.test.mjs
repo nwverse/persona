@@ -3481,6 +3481,128 @@ test('Wave 72 R16: deadline-driven meeting phase transitions, expiration, privac
     assert.equal(liveState.started.length, startsBeforeRetry, 'stop retry must never call startLiveView');
     assert.equal(liveState.updated.length, updatesBeforeRetry, 'stop retry must never call updateLiveView');
     assert.equal(timers.size, 0);
+
+    // 9. P2-R17-02: Repeated failed explicit teardowns before the first 5s retry do NOT exhaust retry budget
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvNoExhaust = new NativeLiveView();
+    lvNoExhaust.enabled = true;
+    lvNoExhaust.lockDetails = true;
+    assert.equal(await lvNoExhaust.syncMeetingsFromSchedule([
+      { id: 'm-noex', title: 'No Exhaust', provider: 'Zoom', startMs: fakeNow - 10_000, endMs: fakeNow + 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    liveState.stopErrorCode = 1003500099;
+    await advanceBy(60_000);
+    assert.equal(lvNoExhaust.meetingActive, true);
+    assert.equal(timers.size, 1);
+    const firstDeadline = [...timers.values()][0].at;
+    for (let i = 0; i < 5; i++) {
+      await advanceBy(500);
+      liveState.stopErrorCode = 1003500099;
+      await lvNoExhaust.stopNow('hub-a');
+      assert.equal(lvNoExhaust.meetingActive, true);
+      assert.equal(timers.size, 1);
+      assert.equal([...timers.values()][0].at, firstDeadline, 'repeated explicit teardown failure must preserve existing retry deadline');
+    }
+    liveState.stopErrorCode = 0;
+    await advanceBy(firstDeadline - fakeNow);
+    assert.equal(lvNoExhaust.meetingActive, false, 'first automatic retry must execute and remove view');
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+    assert.equal(timers.size, 0);
+
+    // 10. P2-R17-01: Cleanup retry skipped during pending expiring Hub B publish is rearmed when Hub B exits
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvRearm = new NativeLiveView();
+    lvRearm.enabled = true;
+    lvRearm.lockDetails = true;
+    assert.equal(await lvRearm.syncMeetingsFromSchedule([
+      { id: 'm-rearm-a', title: 'Rearm A', provider: 'Zoom', startMs: fakeNow - 10_000, endMs: fakeNow + 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    liveState.stopErrorCode = 1003500099;
+    await advanceBy(60_000);
+    assert.equal(lvRearm.meetingActive, true);
+    assert.equal(timers.size, 1);
+    let enRearm;
+    const enRearmP = new Promise((r) => { enRearm = r; });
+    let relEnRearm;
+    liveState.onIsEnabledEntered = () => enRearm();
+    liveState.delayIsEnabled = new Promise((r) => { relEnRearm = r; });
+    const hubBP = lvRearm.syncMeetingsFromSchedule([
+      { id: 'm-rearm-b', title: 'Expiring B', provider: 'Meet', startMs: fakeNow - 10_000, endMs: fakeNow + 2_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-b', 'mgr-b');
+    await enRearmP;
+    // Fire the 5s cleanup retry timer while Hub B publish is suspended in delayIsEnabled -> skips without clearing
+    await advanceBy(5_000);
+    assert.equal(lvRearm.meetingActive, true);
+    assert.equal(timers.size, 0, 'retry fired and skipped while publish pending');
+    // Now Hub B expires and exits -> must rearm Hub A's cleanup retry!
+    relEnRearm();
+    liveState.delayIsEnabled = null;
+    assert.equal(await hubBP, false);
+    assert.equal(timers.size, 1, 'exiting expiring publish must rearm cleanup retry');
+    await advanceBy(5_000);
+    assert.equal(lvRearm.meetingActive, false, 'rearmed stop-only retry must remove Hub A');
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+    assert.equal(timers.size, 0);
+
+    // 11. P2-R17-03: Swarm privacy cleanup retries automatically (stop-only, executed-count, rearmed after failed Hub B publish)
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvSwRetry = new NativeLiveView();
+    lvSwRetry.enabled = true;
+    lvSwRetry.lockDetails = true;
+    assert.equal(await lvSwRetry.startOrUpdateSwarm({
+      phase: 'active', swarmId: 'sw-r18', title: 'PrivateSwarmR18', machine: 'mac', session: 's1',
+      workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true
+    }, fakeNow, 'hub-a', 'mgr-a'), true);
+    const swStartsBefore = liveState.started.length;
+    liveState.updateErrorCode = 1003500099;
+    liveState.stopErrorCode = 1003500099;
+    await lvSwRetry.setLockDetails(false);
+    const swUpdatesAfterFail = liveState.updated.length;
+    assert.equal(lvSwRetry.swarmActive, true);
+    assert.equal(liveState.nativeViews.has(SWARM_LIVE_VIEW_ID), true);
+    assert.equal(timers.size, 1, 'swarm cleanup retry must be scheduled after privacy downgrade + stop failure');
+    const swDeadline = [...timers.values()][0].at;
+    // Repeated failed explicit stops must preserve deadline and not exhaust budget
+    for (let i = 0; i < 5; i++) {
+      await advanceBy(400);
+      liveState.stopErrorCode = 1003500099;
+      await lvSwRetry.stopSwarm('hub-a');
+      assert.equal(timers.size, 1);
+      assert.equal([...timers.values()][0].at, swDeadline);
+    }
+    // Failing Hub B publish while retry fires -> rearm retry
+    let swEnB;
+    const swEnBP = new Promise((r) => { swEnB = r; });
+    let relSwEnB;
+    liveState.onIsEnabledEntered = () => swEnB();
+    liveState.delayIsEnabled = new Promise((r) => { relSwEnB = r; });
+    liveState.systemEnabled = false;
+    const swBP = lvSwRetry.startOrUpdateSwarm({
+      phase: 'active', swarmId: 'sw-r18-b', title: 'Fail B', machine: 'mac', session: 's2',
+      workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: false
+    }, fakeNow, 'hub-b', 'mgr-b');
+    await swEnBP;
+    await advanceBy(swDeadline - fakeNow);
+    assert.equal(timers.size, 0, 'swarm retry skipped while publish pending');
+    liveState.stopErrorCode = 1003500099;
+    relSwEnB();
+    liveState.delayIsEnabled = null;
+    assert.equal(await swBP, false);
+    assert.equal(timers.size, 1, 'failed swarm publish must rearm cleanup retry');
+    liveState.systemEnabled = true;
+    liveState.stopErrorCode = 0;
+    await advanceBy(5_000);
+    assert.equal(lvSwRetry.swarmActive, false, 'rearmed swarm stop-only retry must remove unredacted view');
+    assert.equal(liveState.nativeViews.has(SWARM_LIVE_VIEW_ID), false);
+    assert.equal(liveState.started.length, swStartsBefore, 'swarm cleanup retry must never call startLiveView');
+    assert.equal(liveState.updated.length, swUpdatesAfterFail, 'swarm cleanup retry must never call updateLiveView');
+    assert.equal(timers.size, 0);
   } finally {
     Date.now = origDateNow;
     globalThis.setTimeout = origSetTimeout;

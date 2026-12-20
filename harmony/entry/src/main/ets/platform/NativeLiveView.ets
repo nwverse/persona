@@ -61,7 +61,7 @@ interface PreparedMeetingSubmission {
 
 const LIVE_VIEW_PREFS_KEY: string = 'live_view_prefs';
 const LIVE_VIEW_ICON: string = 'live_view_icon.png';
-const MEETING_CLEANUP_RETRY_DELAYS_MS: number[] = [5_000, 15_000, 60_000, 300_000];
+const LIVE_VIEW_CLEANUP_RETRY_DELAYS_MS: number[] = [5_000, 15_000, 60_000, 300_000];
 
 function fleetStrings(): FleetStrings {
   return {
@@ -288,6 +288,9 @@ export class NativeLiveView {
   private nativeSwarmMayDisclose: boolean = false;
   private discoveredSwarmView: boolean = false;
   private swarmCleanupPending: boolean = false;
+  private swarmCleanupRetryTimer: number = -1;
+  private swarmCleanupRetryEpoch: number = 0;
+  private swarmCleanupRetryAttempt: number = 0;
   private swarmPrivacySeq: number = 0;
   private swarmRevokedSeqByKey: Map<string, number> = new Map<string, number>();
   private swarmRevocationEvictedWatermark: number = 0;
@@ -386,15 +389,17 @@ export class NativeLiveView {
   }
 
   private scheduleMeetingCleanupRetry(): void {
-    this.cancelMeetingCleanupRetryTimer();
     if (!this.meetingCleanupPending || (!this.meetingActive && !this.discoveredMeetingView)) {
       return;
     }
-    if (this.meetingCleanupRetryAttempt >= MEETING_CLEANUP_RETRY_DELAYS_MS.length) {
+    // Preserve an already-armed deadline across repeated explicit teardown failures.
+    if (this.meetingCleanupRetryTimer !== -1) {
       return;
     }
-    const delayMs = MEETING_CLEANUP_RETRY_DELAYS_MS[this.meetingCleanupRetryAttempt];
-    this.meetingCleanupRetryAttempt++;
+    if (this.meetingCleanupRetryAttempt >= LIVE_VIEW_CLEANUP_RETRY_DELAYS_MS.length) {
+      return;
+    }
+    const delayMs = LIVE_VIEW_CLEANUP_RETRY_DELAYS_MS[this.meetingCleanupRetryAttempt];
     const capturedEpoch = this.meetingCleanupRetryEpoch;
     this.meetingCleanupRetryTimer = setTimeout((): void => {
       this.meetingCleanupRetryTimer = -1;
@@ -410,7 +415,64 @@ export class NativeLiveView {
       this.meetingIntentKind === 'publish') {
       return;
     }
+    this.meetingCleanupRetryAttempt++;
     await this.stopPublishedMeetingFailClosed();
+  }
+
+  private ensureMeetingTimers(): void {
+    if (this.meetingCleanupPending && (this.meetingActive || this.discoveredMeetingView)) {
+      if (this.meetingIntentKind !== 'publish') {
+        this.scheduleMeetingCleanupRetry();
+      }
+      return;
+    }
+    this.ensureMeetingBoundaryTimer();
+  }
+
+  private cancelSwarmCleanupRetryTimer(): void {
+    this.swarmCleanupRetryEpoch++;
+    if (this.swarmCleanupRetryTimer !== -1) {
+      clearTimeout(this.swarmCleanupRetryTimer);
+      this.swarmCleanupRetryTimer = -1;
+    }
+  }
+
+  private scheduleSwarmCleanupRetry(): void {
+    if (!this.swarmCleanupPending || (!this.swarmActive && !this.discoveredSwarmView)) {
+      return;
+    }
+    // Preserve an already-armed deadline across repeated explicit teardown failures.
+    if (this.swarmCleanupRetryTimer !== -1) {
+      return;
+    }
+    if (this.swarmCleanupRetryAttempt >= LIVE_VIEW_CLEANUP_RETRY_DELAYS_MS.length) {
+      return;
+    }
+    const delayMs = LIVE_VIEW_CLEANUP_RETRY_DELAYS_MS[this.swarmCleanupRetryAttempt];
+    const capturedEpoch = this.swarmCleanupRetryEpoch;
+    this.swarmCleanupRetryTimer = setTimeout((): void => {
+      this.swarmCleanupRetryTimer = -1;
+      if (capturedEpoch !== this.swarmCleanupRetryEpoch) return;
+      this.enqueueSwarmVoid((): Promise<void> => this.runSwarmCleanupRetry(capturedEpoch)).catch(() => {});
+    }, delayMs);
+  }
+
+  private async runSwarmCleanupRetry(expectedEpoch: number): Promise<void> {
+    if (expectedEpoch !== this.swarmCleanupRetryEpoch ||
+      !this.swarmCleanupPending ||
+      (!this.swarmActive && !this.discoveredSwarmView) ||
+      this.swarmIntentKind === 'publish') {
+      return;
+    }
+    this.swarmCleanupRetryAttempt++;
+    await this.stopPublishedSwarmFailClosed();
+  }
+
+  private ensureSwarmCleanupRetry(): void {
+    if (this.swarmCleanupPending && (this.swarmActive || this.discoveredSwarmView) &&
+      this.swarmIntentKind !== 'publish') {
+      this.scheduleSwarmCleanupRetry();
+    }
   }
 
   private ensureMeetingBoundaryTimer(): void {
@@ -645,6 +707,8 @@ export class NativeLiveView {
   }
 
   private clearSwarmPublished(): void {
+    this.cancelSwarmCleanupRetryTimer();
+    this.swarmCleanupRetryAttempt = 0;
     this.publishedSwarmOwner = '';
     this.publishedSwarmManager = '';
     this.publishedSwarmRawLockDetails = false;
@@ -727,10 +791,12 @@ export class NativeLiveView {
       if (this.meetingActive && (!this.publishedMeetingOwner || this.publishedMeetingOwner === targetOwner)) {
         await this.stopPublishedMeetingFailClosed();
       } else {
-        this.ensureMeetingBoundaryTimer();
+        this.ensureMeetingTimers();
       }
     } else if (this.isMeetingSurfaceExposed() && this.isMeetingDisclosureUnauthorized()) {
       await this.stopPublishedMeetingFailClosed();
+    } else {
+      this.ensureMeetingTimers();
     }
   }
 
@@ -788,7 +854,6 @@ export class NativeLiveView {
 
   private async stopPublishedMeetingFailClosed(): Promise<void> {
     this.cancelMeetingBoundaryTimer();
-    this.cancelMeetingCleanupRetryTimer();
     if (!this.meetingActive && !this.discoveredMeetingView) return;
     try {
       const stopSpec = buildMeetingLiveViewSpec(emptyMeetingLiveState(false), meetingStrings(), Date.now());
@@ -823,6 +888,7 @@ export class NativeLiveView {
         this.swarmCleanupPending = true;
         this.publishedSwarmRawLockDetails = false;
         this.swarmStatusCode = 'live_view_unavailable';
+        this.scheduleSwarmCleanupRetry();
       }
     }
   }
@@ -1467,6 +1533,8 @@ export class NativeLiveView {
     if (seq !== this.meetingIntentSeq || !this.enabled || this.meetingIntentKind !== 'publish') {
       if (this.isMeetingSurfaceExposed() && this.isMeetingDisclosureUnauthorized()) {
         await this.stopPublishedMeetingFailClosed();
+      } else {
+        this.ensureMeetingTimers();
       }
       return false;
     }
@@ -1484,6 +1552,8 @@ export class NativeLiveView {
       if (seq !== this.meetingIntentSeq || !this.enabled || this.meetingIntentKind !== 'publish') {
         if (this.isMeetingSurfaceExposed() && this.isMeetingDisclosureUnauthorized()) {
           await this.stopPublishedMeetingFailClosed();
+        } else {
+          this.ensureMeetingTimers();
         }
         return false;
       }
@@ -1493,7 +1563,7 @@ export class NativeLiveView {
           await this.stopPublishedMeetingFailClosed();
         }
         if (seq === this.meetingIntentSeq) this.meetingStatusCode = 'live_view_system_disabled';
-        this.ensureMeetingBoundaryTimer();
+        this.ensureMeetingTimers();
         return false;
       }
       const evalWallMs = Date.now();
@@ -1527,6 +1597,8 @@ export class NativeLiveView {
       if (seq !== this.meetingIntentSeq || !this.enabled || this.meetingIntentKind !== 'publish') {
         if (this.isMeetingSurfaceExposed() && this.isMeetingDisclosureUnauthorized()) {
           await this.stopPublishedMeetingFailClosed();
+        } else {
+          this.ensureMeetingTimers();
         }
         return false;
       }
@@ -1649,7 +1721,7 @@ export class NativeLiveView {
           if (code === 1003500004 || code === 1003500005) this.meetingStatusCode = 'live_view_entitlement_required';
           else this.meetingStatusCode = 'live_view_unavailable';
         }
-        this.ensureMeetingBoundaryTimer();
+        this.ensureMeetingTimers();
       } else if (this.discoveredMeetingView) {
         await this.stopPublishedMeetingFailClosed();
       }
@@ -1750,7 +1822,7 @@ export class NativeLiveView {
     } else if (this.isMeetingSurfaceExposed() && this.isMeetingDisclosureUnauthorized()) {
       await this.reconcilePublishedMeetingRedaction();
     } else {
-      this.ensureMeetingBoundaryTimer();
+      this.ensureMeetingTimers();
     }
   }
 
@@ -1804,6 +1876,8 @@ export class NativeLiveView {
     if (seq !== this.swarmIntentSeq || !this.enabled || this.swarmIntentKind !== 'publish') {
       if (this.isSwarmSurfaceExposed() && this.isSwarmDisclosureUnauthorized()) {
         await this.stopPublishedSwarmFailClosed();
+      } else {
+        this.ensureSwarmCleanupRetry();
       }
       return false;
     }
@@ -1818,6 +1892,8 @@ export class NativeLiveView {
       if (seq !== this.swarmIntentSeq || !this.enabled || this.swarmIntentKind !== 'publish') {
         if (this.isSwarmSurfaceExposed() && this.isSwarmDisclosureUnauthorized()) {
           await this.stopPublishedSwarmFailClosed();
+        } else {
+          this.ensureSwarmCleanupRetry();
         }
         return false;
       }
@@ -1827,6 +1903,7 @@ export class NativeLiveView {
           await this.stopPublishedSwarmFailClosed();
         }
         if (seq === this.swarmIntentSeq) this.swarmStatusCode = 'live_view_system_disabled';
+        this.ensureSwarmCleanupRetry();
         return false;
       }
       const targetCurrentlyAllowed = this.isSwarmRawDisclosureAllowed(
@@ -1853,6 +1930,8 @@ export class NativeLiveView {
       if (seq !== this.swarmIntentSeq || !this.enabled || this.swarmIntentKind !== 'publish') {
         if (this.isSwarmSurfaceExposed() && this.isSwarmDisclosureUnauthorized()) {
           await this.stopPublishedSwarmFailClosed();
+        } else {
+          this.ensureSwarmCleanupRetry();
         }
         return false;
       }
@@ -1905,6 +1984,8 @@ export class NativeLiveView {
       this.publishedSwarmManager = targetManager;
       this.publishedSwarmRawLockDetails = commitRawAllowed;
       this.swarmCleanupPending = false;
+      this.cancelSwarmCleanupRetryTimer();
+      this.swarmCleanupRetryAttempt = 0;
       if (this.isSwarmSurfaceExposed() && this.isSwarmDisclosureUnauthorized()) {
         await this.stopPublishedSwarmFailClosed();
         if (seq === this.swarmIntentSeq) this.swarmIntentKind = 'none';
@@ -1925,6 +2006,7 @@ export class NativeLiveView {
           if (code === 1003500004 || code === 1003500005) this.swarmStatusCode = 'live_view_entitlement_required';
           else this.swarmStatusCode = 'live_view_unavailable';
         }
+        this.ensureSwarmCleanupRetry();
       } else if (this.discoveredSwarmView) {
         await this.stopPublishedSwarmFailClosed();
       }
@@ -1973,6 +2055,7 @@ export class NativeLiveView {
           this.swarmCleanupPending = true;
           this.publishedSwarmRawLockDetails = false;
           this.swarmStatusCode = 'live_view_unavailable';
+          this.scheduleSwarmCleanupRetry();
           if (this.swarmIntentSeq === seq) this.swarmIntentKind = 'none';
         }
       }
@@ -2003,6 +2086,7 @@ export class NativeLiveView {
           this.swarmCleanupPending = true;
           this.publishedSwarmRawLockDetails = false;
           this.swarmStatusCode = 'live_view_unavailable';
+          this.scheduleSwarmCleanupRetry();
           if (seq >= 0 && this.swarmIntentSeq === seq) this.swarmIntentKind = 'none';
         }
       }
@@ -2013,6 +2097,8 @@ export class NativeLiveView {
       this.clearSwarmPublished();
     } else if (this.isSwarmSurfaceExposed() && this.isSwarmDisclosureUnauthorized()) {
       await this.reconcilePublishedSwarmRedaction();
+    } else {
+      this.ensureSwarmCleanupRetry();
     }
   }
 
