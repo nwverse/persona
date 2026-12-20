@@ -72,4 +72,3 @@ func OpenWaitAnchor(created time.Time, reopened, restored *time.Time, realEvents
 	}
 	return anchor
 }
-
