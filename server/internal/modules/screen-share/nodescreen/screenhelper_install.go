@@ -15,10 +15,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,7 +51,7 @@ const (
 )
 
 var (
-	streamInstallClient = &http.Client{Timeout: 0}
+	streamInstallClient = &http.Client{Timeout: 0, CheckRedirect: checkStreamInstallRedirect}
 	// streamHelperName is the installed file name: persona-screen.exe on Windows.
 	streamHelperName = func() string {
 		if runtime.GOOS == "windows" {
@@ -61,6 +63,12 @@ var (
 	streamHelperRename = os.Rename
 	// streamHelperVersion runs a binary's `version` and returns its line; a seam so tests need no Windows binary.
 	streamHelperVersion = runStreamHelperVersion
+	// streamHelperBusy says whether a failed swap means the target is in use (the hub retries) or a permanent fault;
+	// a seam so tests on any host can stand in either answer.
+	streamHelperBusy = streamHelperInUse
+	// streamInstallLock serializes installs: they share fixed staging paths. A caller that finds it taken answers
+	// busy without touching a file.
+	streamInstallLock = make(chan struct{}, 1)
 )
 
 func streamHelperTarget() string {
@@ -100,17 +108,29 @@ func (s *Service) InstallHelper(ctx context.Context, params json.RawMessage) (an
 	return map[string]any{"version": state.Version, "sha256": state.SHA256}, nil
 }
 
-// streamHelperInstall downloads, verifies and installs the helper described by src.
+// streamHelperInstall downloads, verifies and installs the helper described by src. One install runs at a time: the
+// staging paths are fixed, so a second caller is told the computer is busy before it touches a file.
 func streamHelperInstall(ctx context.Context, src streamInstallSource) (streamHelperState, error) {
+	select {
+	case streamInstallLock <- struct{}{}:
+		defer func() { <-streamInstallLock }()
+	default:
+		return streamHelperState{}, &rpc.Error{Code: "busy", Message: "a helper install is already running; the hub retries later"}
+	}
 	sha, okSHA := normalizeStreamSHA256(src.SHA256)
 	binSHA, okBin := normalizeStreamSHA256(src.BinarySHA256)
 	if len(src.URLs) == 0 || src.Size <= 0 || src.Size > streamInstallMax || !okSHA || !okBin {
 		return streamHelperState{}, &rpc.Error{Code: "bad_request", Message: "screen.helper_install: no build to install"}
 	}
 	for _, u := range src.URLs {
-		if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
-			return streamHelperState{}, &rpc.Error{Code: "bad_request", Message: "a build's address must be http(s)"}
+		if _, err := streamInstallURL(u); err != nil {
+			return streamHelperState{}, &rpc.Error{Code: "bad_request", Message: err.Error()}
 		}
+	}
+	// The node looks for the helper next to its own executable before the copy directory, so a build installed into
+	// the copy directory is never used while another persona-screen shadows it.
+	if resolved := screenStreamHelper(); resolved != "" && !streamSameHelper(resolved, streamHelperTarget()) {
+		return streamHelperState{}, &rpc.Error{Code: "externally_managed", Message: "this computer runs " + resolved + ", not the hub's copy of persona-screen; the hub leaves it alone"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, streamInstallTimeout)
 	defer cancel()
@@ -125,32 +145,32 @@ func streamHelperInstall(ctx context.Context, src streamInstallSource) (streamHe
 	defer os.Remove(archive)
 	defer os.Remove(staged)
 
+	// Several addresses are tried in order; the class of the last failure is the answer.
 	var lastErr error
-	integrity := false
+	lastCode := "download_failed"
 	for _, u := range src.URLs {
-		lastErr = downloadStreamArchive(ctx, u, archive, src.Size)
+		if err := ctx.Err(); err != nil {
+			return streamHelperState{}, &rpc.Error{Code: "download_failed", Message: err.Error()}
+		}
+		lastCode, lastErr = fetchStreamArchive(ctx, u, archive, src.Size, sha)
 		if lastErr == nil {
-			var sum string
-			var n int64
-			sum, n, lastErr = streamFileSHA256(archive)
-			if lastErr == nil && n == src.Size && sum == sha {
-				break
-			}
-			integrity = true
-			if lastErr == nil {
-				lastErr = errors.New("the download is not the release's build (size or sha256)")
-			}
+			break
 		}
 	}
 	if lastErr != nil {
-		code := "download_failed"
-		if integrity {
-			code = "checksum_mismatch"
+		if err := ctx.Err(); err != nil {
+			return streamHelperState{}, &rpc.Error{Code: "download_failed", Message: err.Error()}
 		}
-		return streamHelperState{}, &rpc.Error{Code: code, Message: lastErr.Error()}
+		return streamHelperState{}, &rpc.Error{Code: lastCode, Message: lastErr.Error()}
 	}
 	if err := gunzipStreamArchive(archive, staged, binSHA); err != nil {
-		return streamHelperState{}, &rpc.Error{Code: "checksum_mismatch", Message: err.Error()}
+		// A file error is this computer's fault; a hash mismatch or a corrupt archive is the build's.
+		code := "checksum_mismatch"
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			code = "install_failed"
+		}
+		return streamHelperState{}, &rpc.Error{Code: code, Message: err.Error()}
 	}
 	line, err := streamHelperVersion(ctx, staged)
 	if err != nil {
@@ -160,12 +180,27 @@ func streamHelperInstall(ctx context.Context, src streamInstallSource) (streamHe
 	if !ok {
 		return streamHelperState{}, &rpc.Error{Code: "bad_helper", Message: "the download does not say it is persona-screen"}
 	}
-	if err := streamHelperRename(staged, streamHelperTarget()); err != nil {
-		return streamHelperState{}, &rpc.Error{Code: "busy", Message: "persona-screen is in use; the hub retries later"}
+	if wire, ok := streamWireField(line); !ok || wire != screenVideoVersion {
+		return streamHelperState{}, &rpc.Error{Code: "bad_helper", Message: "the download does not speak this node's video wire (wire " + strconv.Itoa(screenVideoVersion) + "): " + line}
 	}
 	state := streamHelperState{Version: version, SHA256: binSHA, InstalledAt: time.Now().UTC()}
-	if err := writeStreamSidecar(state); err != nil {
-		return streamHelperState{}, &rpc.Error{Code: "install_failed", Message: err.Error()}
+	// The sidecar is staged before the swap, so a record that cannot be written leaves the running binary alone
+	// and the swap is the last step that can fail.
+	sidecarTmp, err := stageStreamSidecar(state)
+	if err != nil {
+		return streamHelperState{}, &rpc.Error{Code: "install_failed", Message: "the install record could not be staged: " + err.Error()}
+	}
+	defer os.Remove(sidecarTmp)
+	if err := streamHelperRename(staged, streamHelperTarget()); err != nil {
+		if streamHelperBusy(err) {
+			return streamHelperState{}, &rpc.Error{Code: "busy", Message: "persona-screen is in use; the hub retries later: " + err.Error()}
+		}
+		return streamHelperState{}, &rpc.Error{Code: "install_failed", Message: "the new persona-screen could not be swapped in: " + err.Error()}
+	}
+	if err := os.Rename(sidecarTmp, streamHelperSidecarPath()); err != nil {
+		// The new binary is already in place: the cached preflight answer no longer describes it.
+		streamPreflights.reset()
+		return streamHelperState{}, &rpc.Error{Code: "install_failed", Message: "the new persona-screen is installed, but its record could not be written: " + err.Error()}
 	}
 	return state, nil
 }
@@ -177,6 +212,60 @@ func streamVersionField(line string) (string, bool) {
 		return "", false
 	}
 	return fields[1], true
+}
+
+// streamWireField reads the wire number out of a `persona-screen <version> (wire <n>)` line.
+func streamWireField(line string) (int, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 4 || fields[2] != "(wire" {
+		return 0, false
+	}
+	digits, ok := strings.CutSuffix(fields[3], ")")
+	if !ok {
+		return 0, false
+	}
+	wire, err := strconv.Atoi(digits)
+	if err != nil || wire <= 0 {
+		return 0, false
+	}
+	return wire, true
+}
+
+// streamInstallURL parses a build address: http or https (in any case) with a host, nothing else.
+func streamInstallURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, err
+	}
+	if scheme := strings.ToLower(u.Scheme); scheme != "http" && scheme != "https" {
+		return nil, errors.New("a build's address must be http(s)")
+	}
+	if u.Host == "" {
+		return nil, errors.New("a build's address has no host")
+	}
+	return u, nil
+}
+
+// checkStreamInstallRedirect re-applies the address rule to every redirect target and refuses to step down from
+// https to http: the bytes must keep the protection the manifest's address promised.
+func checkStreamInstallRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if _, err := streamInstallURL(req.URL.String()); err != nil {
+		return err
+	}
+	for _, prev := range via {
+		if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return errors.New("a build's address must not step down from https to http")
+		}
+	}
+	return nil
+}
+
+// streamSameHelper compares two helper paths, cleaned and case-insensitively (a Windows path is case-insensitive).
+func streamSameHelper(a, b string) bool {
+	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 }
 
 func normalizeStreamSHA256(s string) (string, bool) {
@@ -191,11 +280,30 @@ func normalizeStreamSHA256(s string) (string, bool) {
 	return hex.EncodeToString(b), true
 }
 
-func downloadStreamArchive(ctx context.Context, url, dest string, size int64) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+// fetchStreamArchive downloads one address into dest and checks it against the release's size and sha256. It returns
+// the contract code of a failure, so the caller reports the class of the last address it tried.
+func fetchStreamArchive(ctx context.Context, rawURL, dest string, size int64, sha string) (string, error) {
+	if err := downloadStreamArchive(ctx, rawURL, dest, size); err != nil {
+		return "download_failed", err
+	}
+	sum, n, err := streamFileSHA256(dest)
+	if err != nil {
+		return "install_failed", err
+	}
+	if n != size || sum != sha {
+		return "checksum_mismatch", errors.New("the download is not the release's build (size or sha256)")
+	}
+	return "", nil
+}
+
+func downloadStreamArchive(ctx context.Context, rawURL, dest string, size int64) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
+	// Ask for the bytes as they are: a site that serves the .gz with Content-Encoding: gzip must not have it
+	// unpacked on the way in, or the size and hash checks would see the binary instead of the archive.
+	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := streamInstallClient.Do(req)
 	if err != nil {
 		return err
@@ -252,13 +360,16 @@ func gunzipStreamArchive(archive, dest, wantSHA string) error {
 		return err
 	}
 	h := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(zr, streamInstallMax+1))
+	n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(zr, streamInstallMax+1))
 	closeErr := out.Close()
 	if copyErr != nil {
 		return copyErr
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	if n > streamInstallMax {
+		return fmt.Errorf("the archive unpacks to more than %d bytes", streamInstallMax)
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != wantSHA {
 		return errors.New("the archive does not unpack to the binary the manifest lists")
@@ -278,21 +389,19 @@ func runStreamHelperVersion(ctx context.Context, path string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-func writeStreamSidecar(state streamHelperState) error {
+// stageStreamSidecar writes the sidecar to its temp file and returns that path; the caller renames it into place
+// once the binary is swapped in. A temp file that cannot be written is removed.
+func stageStreamSidecar(state streamHelperState) (string, error) {
 	data, err := json.Marshal(state)
 	if err != nil {
-		return err
+		return "", err
 	}
-	path := streamHelperSidecarPath()
-	tmp := path + ".new"
+	tmp := streamHelperSidecarPath() + ".new"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
-		return err
+		return "", err
 	}
-	return nil
+	return tmp, nil
 }
 
 // readStreamSidecar reads what the last install recorded; an error means no hub-installed helper is known.
