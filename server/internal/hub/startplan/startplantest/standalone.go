@@ -14,7 +14,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -74,12 +77,12 @@ func FolderOnStandaloneNode(t *testing.T, attach func(*testing.T, *rpc.Peer, []a
 	ready, stop := context.WithTimeout(ctx, 10*time.Second)
 	defer stop()
 	var info proto.NodeInfo
-	if err := peer.Call(ready, "node.info", map[string]any{}, &info); err != nil {
+	if err := peer.Call(ready, devicewire.MethodNodeInfo, map[string]any{}, &info); err != nil {
 		t.Fatal(err)
 	}
 	// Open the listing gate through the current manager handshake. The
 	// legacy sessions.list fallback also scans unrelated local engines.
-	if err := peer.Call(ready, "node.configure", map[string]any{
+	if err := peer.Call(ready, nodeproto.MethodConfigure, map[string]any{
 		"machine_id": "box", "persona_started_sessions_only": true,
 		"botmux": false, "herdr_autostart": false,
 	}, nil); err != nil {
@@ -115,7 +118,7 @@ func FolderOnStandaloneNode(t *testing.T, attach func(*testing.T, *rpc.Peer, []a
 		return map[string]any{"session": proto.Session{SessionID: "accepted-" + p.Launcher, Agent: p.Launcher, Cwd: p.Cwd, Status: proto.StatusIdle}}, nil
 	}
 	go func() { _ = companion.Serve(ctx, c) }()
-	if err := companion.Call(ready, "runtime.hello", map[string]any{"runtime": "test-runtime", "name": "Local test", "launchers": offers, "caps": map[string]bool{"start": true, "send": true}}, nil); err != nil {
+	if err := companion.Call(ready, runtimeextras.MethodRuntimeHello, map[string]any{"runtime": "test-runtime", "name": "Local test", "launchers": offers, "caps": map[string]bool{"start": true, "send": true}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	post := connect()
