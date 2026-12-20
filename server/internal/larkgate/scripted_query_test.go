@@ -5,10 +5,11 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestScriptedQueryDenialScope(t *testing.T) {
-	cfg := olCfg()
+	cfg := olCfg(proto.LarkRule{Method: "GET", Path: "/denied", Action: "deny"})
 	cfg.Gates[0].Command = "ol"
 	for _, tc := range []struct {
 		name, command string
