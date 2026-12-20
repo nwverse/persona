@@ -526,8 +526,7 @@ function startsWithJsonBraceAfter(raw: string, pos: number): boolean {
 function hasMalformedContextTagTail(
   raw: string,
   cursor: number,
-  isClose: boolean,
-  atLeadingPos: boolean
+  isClose: boolean
 ): boolean {
   let p = cursor;
   while (p < raw.length && isAsciiWhitespace(raw[p])) p++;
@@ -628,7 +627,7 @@ function hasMalformedContextTagTail(
   if (sawAttrAssign || sawQuote || sawSelfClose) return true;
   if (
     sawCloseAngle &&
-    (isClose || atLeadingPos || sawInvisibleOutsideQuotes || startsWithJsonBraceAfter(raw, closeAnglePos + 1))
+    (isClose || sawInvisibleOutsideQuotes || startsWithJsonBraceAfter(raw, closeAnglePos + 1))
   ) {
     return true;
   }
@@ -690,7 +689,10 @@ function hasInvisibleContextTagCandidateAt(raw: string, pos: number, atLeadingPo
       matchedChars++;
     }
     if (matchedChars === tag.length && isContextTagBoundary(raw, cursor)) {
-      if (invisible || (sawOpeningWhitespace && hasMalformedContextTagTail(raw, cursor, isClose, atLeadingPos))) {
+      if (
+        invisible ||
+        (sawOpeningWhitespace && (atLeadingPos || hasMalformedContextTagTail(raw, cursor, isClose)))
+      ) {
         return true;
       }
     }
@@ -895,6 +897,52 @@ function containsMessageSourceOrInvalidContextTag(text: string): boolean {
   return false;
 }
 
+function containsMessageSourceOrInvalidContextTagInAttrs(attrs: string): boolean {
+  const re = new RegExp(CONTEXT_ATTR_TOKEN_RE.source, 'g');
+  let cursor = 0;
+  for (;;) {
+    while (cursor < attrs.length && isAsciiWhitespace(attrs[cursor])) cursor++;
+    if (cursor >= attrs.length) break;
+    re.lastIndex = cursor;
+    const match = re.exec(attrs);
+    if (!match || match.index !== cursor) return true;
+    const value = match[2] !== undefined ? match[2] : match[3];
+    if (containsMessageSourceOrInvalidContextTag(value)) return true;
+    cursor = re.lastIndex;
+  }
+  return false;
+}
+
+function containsMessageSourceOrInvalidContextTagInJsonBody(rawBody: string): boolean {
+  const body = trimAsciiWhitespace(rawBody);
+  if (!body.startsWith('{') || !body.endsWith('}')) {
+    return containsMessageSourceOrInvalidContextTag(rawBody);
+  }
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (!isPlainRecord(parsed)) return containsMessageSourceOrInvalidContextTag(rawBody);
+  } catch (_) {
+    return containsMessageSourceOrInvalidContextTag(rawBody);
+  }
+  const re = new RegExp(JSON_TOKEN_RE.source, 'g');
+  let match: RegExpExecArray | null = re.exec(body);
+  while (match !== null) {
+    const token = match[0];
+    if (token.startsWith('"')) {
+      try {
+        const decoded: unknown = JSON.parse(token);
+        if (typeof decoded === 'string' && containsMessageSourceOrInvalidContextTag(decoded)) {
+          return true;
+        }
+      } catch (_) {
+        return true;
+      }
+    }
+    match = re.exec(body);
+  }
+  return false;
+}
+
 function parseMessageSourceBody(rawBody: string): LeadingMessageSourceResult {
   try {
     const body = trimAsciiWhitespace(rawBody);
@@ -949,7 +997,7 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
   if (attrs.trimEnd().endsWith('/')) return { status: 'invalid' };
   const attrKind = classifyContextAttrs(attrs);
   if (attrKind === 'invalid') return { status: 'invalid' };
-  if (containsMessageSourceOrInvalidContextTag(attrs)) {
+  if (containsMessageSourceOrInvalidContextTagInAttrs(attrs)) {
     return { status: 'invalid' };
   }
   const bodyStart = openEnd + 1;
@@ -961,7 +1009,7 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
       const closeEnd = matchClosingContextTagEnd(raw, nextLt, tag);
       if (closeEnd >= 0) {
         const body = raw.slice(bodyStart, nextLt);
-        if (containsMessageSourceOrInvalidContextTag(body)) return { status: 'invalid' };
+        if (containsMessageSourceOrInvalidContextTagInJsonBody(body)) return { status: 'invalid' };
         let nextOffset = closeEnd;
         while (nextOffset < raw.length && isAsciiWhitespace(raw[nextOffset])) nextOffset++;
         return {

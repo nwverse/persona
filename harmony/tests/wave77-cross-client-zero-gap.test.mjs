@@ -4878,3 +4878,154 @@ test('P2-R59-01: ASCII opening gaps with malformed or attribute-bearing protocol
     assert.equal(res.timeline.length, 0);
   }
 });
+
+test('P2-R61-01 & P3-R61-01: unterminated leading opening-gap headers fail visible and persisted JSON/attr comparison strings detach', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r62',
+    role: 'assistant',
+    kind: 'text',
+    text: 'Explanation.'
+  };
+  const tags = ['persona-context', 'jarvis-context'];
+  const fields = ['absorbed_owner_message', 'absorbedOwnerMessage'];
+  const gaps = [
+    ['space', ' '],
+    ['tab', '\t'],
+    ['newline', '\n'],
+    ['crlf', '\r\n'],
+    ['mixed', ' \t']
+  ];
+
+  // 1: P2-R61-01 unterminated leading opening-gap headers across both tag names and all 5 ASCII opening gaps
+  for (const tag of tags) {
+    for (const [gLabel, gap] of gaps) {
+      const headers = [
+        ['bare-open', `<${gap}${tag}`],
+        ['bare-attr', `<${gap}${tag} junk`],
+        ['punct-bare-attr', `<${gap}${tag} ; junk`],
+        ['close-after-slash', `</${gap}${tag}`],
+        ['close-before-slash', `<${gap}/${tag} junk`]
+      ];
+      for (const [hLabel, header] of headers) {
+        const sentinel = `<${tag} kind="message-source">{"author":"user"}</${tag}>`;
+
+        // 1a: Explicit patrol + unterminated leading header followed by user sentinel
+        const expRound = [
+          { id: `u-r62-exp-${tag}-${gLabel}-${hLabel}`, role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: `${header}\n${sentinel}\nPlease explain.` },
+          reply
+        ];
+        assert.equal(classifyTranscriptRoundForDetach(expRound, false, true, undefined, active), '', `P2-R61-01(exp-${tag}-${gLabel}-${hLabel})`);
+        const eRes = splitBackgroundRounds(expRound, false, false, true, active);
+        assert.equal(eRes.rounds.length, 0);
+        assert.equal(eRes.timeline.length, 2);
+
+        // 1b: Persisted patrol + adjacent unterminated header followed by user sentinel
+        const adjRound = [
+          {
+            id: `u-r62-adj-${tag}-${gLabel}-${hLabel}`,
+            role: 'user',
+            kind: 'text',
+            text: `<${tag} kind="message-source">{"kind":"patrol","push":"asked"}</${tag}>\n${header}\n${sentinel}\nPlease explain.`
+          },
+          reply
+        ];
+        assert.equal(classifyTranscriptRoundForDetach(adjRound, false, true, undefined, active), '', `P2-R61-01(adj-${tag}-${gLabel}-${hLabel})`);
+        const aRes = splitBackgroundRounds(adjRound, false, false, true, active);
+        assert.equal(aRes.rounds.length, 0);
+        assert.equal(aRes.timeline.length, 2);
+
+        // 1c: Legacy-eligible silent supervision_finish + unterminated header followed by user sentinel
+        const supRound = [
+          { id: `u-r62-sup-${tag}-${gLabel}-${hLabel}`, role: 'user', kind: 'text', source: { kind: 'supervision', title: 'Task A' }, text: `${header}\n${sentinel}\nCheck.` },
+          { id: `tu-r62-sup-${tag}-${gLabel}-${hLabel}`, role: 'assistant', kind: 'tool_use', tool_use_id: `sf-r62-${tag}-${gLabel}-${hLabel}`, tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+          { id: `tr-r62-sup-${tag}-${gLabel}-${hLabel}`, role: 'user', kind: 'tool_result', tool_use_id: `sf-r62-${tag}-${gLabel}-${hLabel}`, text: '{"visibility":"silent"}' }
+        ];
+        assert.equal(classifyTranscriptRoundForDetach(supRound, false, false, undefined, active), '', `P2-R61-01(sup-${tag}-${gLabel}-${hLabel})`);
+        const sRes = splitBackgroundRounds(supRound, false, false, true, active);
+        assert.equal(sRes.rounds.length, 0);
+        assert.equal(sRes.timeline.length, 3);
+
+        // 1d & 1e: Assistant unterminated leading header followed by absorbed-owner metadata (both spellings)
+        for (const field of fields) {
+          const absText = `${header}\n<${tag} kind="message-source">{"kind":"patrol","${field}":true}</${tag}>\nAbsorbed.`;
+          const absStrict = [
+            { id: `u-r62-abs-${tag}-${field}-${gLabel}-${hLabel}`, role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: 'Routine patrol' },
+            { id: `a-r62-abs-${tag}-${field}-${gLabel}-${hLabel}`, role: 'assistant', kind: 'text', text: absText }
+          ];
+          assert.equal(classifyTranscriptRoundForDetach(absStrict, false, true, undefined, active), '', `P2-R61-01(abs-${tag}-${field}-${gLabel}-${hLabel})`);
+          const asRes = splitBackgroundRounds(absStrict, false, false, true, active);
+          assert.equal(asRes.rounds.length, 0);
+          assert.equal(asRes.timeline.length, 2);
+
+          const absLegacy = [
+            { id: `u-r62-labs-${tag}-${field}-${gLabel}-${hLabel}`, role: 'user', kind: 'text', source: { kind: 'supervision', title: 'Task A' }, text: 'Check.' },
+            { id: `tu-r62-labs-${tag}-${field}-${gLabel}-${hLabel}`, role: 'assistant', kind: 'tool_use', tool_use_id: `sf-r62-la-${tag}-${field}-${gLabel}-${hLabel}`, tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+            { id: `tr-r62-labs-${tag}-${field}-${gLabel}-${hLabel}`, role: 'user', kind: 'tool_result', tool_use_id: `sf-r62-la-${tag}-${field}-${gLabel}-${hLabel}`, text: '{"visibility":"silent"}' },
+            { id: `a-r62-labs-${tag}-${field}-${gLabel}-${hLabel}`, role: 'assistant', kind: 'text', text: absText }
+          ];
+          assert.equal(classifyTranscriptRoundForDetach(absLegacy, false, false, undefined, active), '', `P2-R61-01(labs-${tag}-${field}-${gLabel}-${hLabel})`);
+          const alRes = splitBackgroundRounds(absLegacy, false, false, true, active);
+          assert.equal(alRes.rounds.length, 0);
+          assert.equal(alRes.timeline.length, 4);
+        }
+      }
+
+      // EOF-truncated bare opening
+      const eofHeader = `<${gap}${tag}`;
+      const eofExp = [
+        { id: `u-r62-eof-exp-${tag}-${gLabel}`, role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: eofHeader },
+        reply
+      ];
+      assert.equal(classifyTranscriptRoundForDetach(eofExp, false, true, undefined, active), '', `P2-R61-01(eof-exp-${tag}-${gLabel})`);
+      assert.equal(splitBackgroundRounds(eofExp, false, false, true, active).rounds.length, 0);
+
+      const eofSup = [
+        { id: `u-r62-eof-sup-${tag}-${gLabel}`, role: 'user', kind: 'text', source: { kind: 'supervision', title: 'Task A' }, text: eofHeader },
+        { id: `tu-r62-eof-${tag}-${gLabel}`, role: 'assistant', kind: 'tool_use', tool_use_id: `sf-r62-eof-${tag}-${gLabel}`, tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+        { id: `tr-r62-eof-${tag}-${gLabel}`, role: 'user', kind: 'tool_result', tool_use_id: `sf-r62-eof-${tag}-${gLabel}`, text: '{"visibility":"silent"}' }
+      ];
+      assert.equal(classifyTranscriptRoundForDetach(eofSup, false, false, undefined, active), '', `P2-R61-01(eof-sup-${tag}-${gLabel})`);
+      assert.equal(splitBackgroundRounds(eofSup, false, false, true, active).rounds.length, 0);
+    }
+  }
+
+  // 2: P3-R61-01 positive controls — comparison expressions inside valid persisted JSON strings and XML attributes
+  const posDetached = [
+    ['json-persona-and-eq', '<persona-context kind="message-source">{"kind":"patrol","push":"asked","title":"a < persona-context && b == 0"}</persona-context>\nRoutine check', undefined],
+    ['json-key-after-cmp', '<persona-context kind="message-source">{"kind":"patrol","title":"a < persona-context && b == 0","push":"asked"}</persona-context>\nRoutine check', undefined],
+    ['json-jarvis-or', '<jarvis-context kind="message-source">{"kind":"patrol","push":"asked","title":"a < jarvis-context || flag"}</jarvis-context>\nRoutine check', undefined],
+    ['json-persona-plus', '<persona-context kind="message-source">{"kind":"patrol","push":"asked","title":"a < persona-context + 1"}</persona-context>\nRoutine check', undefined],
+    ['json-jarvis-div', '<jarvis-context kind="message-source">{"kind":"patrol","push":"asked","title":"a < jarvis-context / 2"}</jarvis-context>\nRoutine check', undefined],
+    ['json-jarvis-eq', '<jarvis-context kind="message-source">{"kind":"patrol","push":"asked","title":"a < jarvis-context == 0"}</jarvis-context>\nRoutine check', undefined],
+    ['json-nested-meta-cmp', '<persona-context kind="message-source">{"kind":"patrol","push":"asked","meta":{"expr":"a < persona-context && b > 0"}}</persona-context>\nRoutine check', undefined],
+    ['attr-persona-cmp', '<persona-context kind="message-source" title="a < persona-context && b == 0" note="ok">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check', undefined],
+    ['attr-jarvis-cmp', '<jarvis-context kind="message-source" title="a < jarvis-context || flag" note="ok">{"kind":"patrol","push":"asked"}</jarvis-context>\nRoutine check', undefined],
+    ['extended-unterminated', '< persona-context-example junk\nRoutine check', { kind: 'patrol', push: 'asked' }]
+  ];
+  for (const [label, text, source] of posDetached) {
+    const round = [
+      { id: `p-r62-pos-${label}`, role: 'user', kind: 'text', ...(source ? { source } : {}), text },
+      reply
+    ];
+    assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), 'patrol', `P3-R61-01(pos-${label}): classifier must return 'patrol'`);
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 1, `P3-R61-01(pos-${label}): valid round must detach`);
+    assert.equal(res.rounds[0].detachCategory, 'patrol');
+    assert.equal(res.timeline.length, 0);
+  }
+
+  // 3: Negative controls — R49 embedded metadata inside JSON strings (incl. escaped quotes & \u003c) still fails visible
+  const negEmbedded = [
+    ['json-escaped-persona', '<persona-context kind="message-source">{"kind":"patrol","push":"asked","title":"<persona-context kind=\\"message-source\\">{\\"author\\":\\"user\\"}</persona-context>"}</persona-context>\nExplain.'],
+    ['json-unicode-lt-jarvis', '<persona-context kind="message-source">{"kind":"patrol","push":"asked","title":"\\u003cjarvis-context kind=\\"message-source\\">{\\"author\\":\\"user\\"}\\u003c/jarvis-context>"}</persona-context>\nExplain.'],
+    ['json-opening-gap-semi', '<persona-context kind="message-source">{"kind":"patrol","push":"asked","title":"< persona-context ; kind=\\"message-source\\">{\\"author\\":\\"user\\"}</persona-context>"}</persona-context>\nExplain.']
+  ];
+  for (const [label, text] of negEmbedded) {
+    const round = [{ id: `n-r62-emb-${label}`, role: 'user', kind: 'text', text }, reply];
+    assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), '', `R49/R62(neg-${label}): classifier must return ''`);
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0, `R49/R62(neg-${label}): must stay inline`);
+    assert.equal(res.timeline.length, 2);
+  }
+});
