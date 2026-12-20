@@ -158,6 +158,7 @@ import { availableWorkstationPanes, cycleWorkstationPane, resolveGlobalShortcut 
 import type { WorkstationPaneId } from '../core/KeyboardShortcuts';
 import { formatCrossPaneComposerSnippet, formatCrossPaneDropChipLabel, mergeDroppedTextIntoDraft } from '../core/DragDropPayload';
 import type { CrossPaneDropPayload } from '../core/DragDropPayload';
+import { canPublishMainSelection, OverflowToastTracker } from '../core/DetachedWindowSync';
 import { FoldInspectorPanel } from '../components/FoldInspectorPanel';
 import { ShellOverlayHost } from '../components/ShellOverlayHost';
 import { ShellHoverDeck } from '../components/ShellHoverDeck';
@@ -1419,8 +1420,8 @@ struct Index {
   }
   private showFoldInspector(): boolean { return this.cockpitBudget.showInspector; }
   private applyPostureTransitionPlan(plan: PostureTransitionPlan): void {
-    this.lastFoldPosture = plan.nextPosture; this.foldInspectorOpen = plan.inspectorOpen; this.foldInspectorUserToggled = plan.inspectorUserToggled; this.collapsed = plan.collapsed; this.foldInspectorCollapsedRail = plan.inspectorCollapsedRail;
-    if (plan.inspectorTabChanged) { this.foldWorkbenchTab = plan.inspectorTab; this.foldWorkbenchTabSignal++; }
+    this.lastFoldPosture = plan.nextPosture; this.foldInspectorOpen = plan.inspectorOpen; this.model.continuationInspectorOpen = plan.inspectorOpen; this.foldInspectorUserToggled = plan.inspectorUserToggled; this.collapsed = plan.collapsed; this.foldInspectorCollapsedRail = plan.inspectorCollapsedRail;
+    if (plan.inspectorTabChanged) { this.foldWorkbenchTab = plan.inspectorTab; this.model.continuationWorkbenchTab = plan.inspectorTab; this.foldWorkbenchTabSignal++; }
     if (plan.clearPhoneHeaderHeight) this.phoneHeaderHeight = 0;
     if (plan.clearNarrowFullscreen) { this.narrowFullscreen = false; this.environment.setComputerImmersive(false); }
   }
@@ -1430,7 +1431,7 @@ struct Index {
   private setFoldInspectorOpen(next: boolean): void {
     const l = this.activeFoldLayout;
     Motion.run(this.getUIContext(), Motion.layout(this.environment.reduceMotion), () => {
-      this.foldInspectorUserToggled = true; this.foldInspectorOpen = next;
+      this.foldInspectorUserToggled = true; this.foldInspectorOpen = next; this.model.continuationInspectorOpen = next;
       if (l.supportsInspector) { this.workstationLayout = applyInspectorOpenForPosture(this.workstationLayout, l.posture, next); if (!this.workstationHydrated) this.workstationDirty.inspectorOpen[l.posture] = true; }
       if (next && l.collapseRailForInspector && !this.collapsed) { this.foldInspectorCollapsedRail = true; this.collapsed = true; }
       else if (!next && this.foldInspectorCollapsedRail) { this.foldInspectorCollapsedRail = false; this.collapsed = false; }
@@ -1676,9 +1677,11 @@ struct Index {
     }
     this.flushPendingDropSnippet();
   }
-  @Monitor('detailModel', 'detailModel.selected', 'detailModel.draftLoading')
+  @Monitor('detailModel', 'detailModel.selected', 'detailModel.draftLoading', 'detailModel.connected', 'foldWorkbenchTab')
   onDetailDraftReadyForDrop(): void {
-    this.flushPendingDropSnippet();
+    const owner = this.detailModel; const sel = owner.selected;
+    if (sel && canPublishMainSelection(owner.connected, owner.demo, owner.profile.id, owner.isChat(), sel.machine || '', sel.session || sel.id || '')) this.floatWindow.publishMainSelection(owner.scope(), owner.profile.id, sel.machine || '', sel.session || sel.id, sel.title || '', this.foldWorkbenchTab);
+    this.flushPendingDropSnippet(); this.tryDrainPendingDrops(true);
   }
   private flushPendingDropSnippet(): void {
     if (!this.pendingDropSnippet || !this.detailModel.isChat() || this.detailModel.draftLoading || !this.detailModel.canCompose()) return;
@@ -2297,7 +2300,7 @@ struct Index {
     return false;
   }
   private persistFoldWorkbenchTab(tab: number): void {
-    const l = this.activeFoldLayout; this.foldWorkbenchTab = tab;
+    const l = this.activeFoldLayout; this.foldWorkbenchTab = tab; this.model.continuationWorkbenchTab = tab;
     if (l.supportsInspector) { this.workstationLayout = applyInspectorTabForPosture(this.workstationLayout, l.posture, tab); if (!this.workstationHydrated) this.workstationDirty.inspectorTabs[l.posture] = true; this.persistWorkstationLayout(); }
   }
   private switchFoldWorkbenchTab(tab: number): void {
@@ -2653,9 +2656,10 @@ struct Index {
       this.handleCodeDetachToggle();
     }
   }
-  @Monitor('floatWindow.codeSubWindowOpen') floatCodeWindowChanged(): void {
-    this.desktopStatusBar.setCodeDetached(this.floatWindow.codeSubWindowOpen || this.workstationLayout.codeDetached);
-  }
+  @Monitor('floatWindow.codeSubWindowOpen') floatCodeWindowChanged(): void { this.desktopStatusBar.setCodeDetached(this.floatWindow.codeSubWindowOpen || this.workstationLayout.codeDetached); }
+  private dropOverflowToast: OverflowToastTracker = new OverflowToastTracker(); private tryDrainPendingDrops(notifyOnFull: boolean = true): void { const owner = this.detailModel; const sel = owner.selected; if (!owner.profile.id || !owner.isChat() || owner.draftLoading || !owner.canCompose() || !sel) return; const scope = owner.scope(), hubId = owner.profile.id, machine = sel.machine || '', session = sel.session || sel.id || ''; const res = this.floatWindow.drainFittingDropsForMain(scope, hubId, machine, session, owner.draft, Tokens.maxMessage); if (res.mergedCount > 0) owner.updateDraft(res.nextDraft); if (this.dropOverflowToast.shouldNotify(scope, hubId, machine, session, res.overflowKey, notifyOnFull)) toastCenter.info(tr('composer_drop_limit_reached')); }
+  @Monitor('floatWindow.syncRevision') floatSyncRevisionChanged(): void { this.tryDrainPendingDrops(true); }
+  @Monitor('detailModel.draft') onDraftSpaceChanged(): void { if (this.floatWindow.syncHub.pendingDropCount > 0) this.tryDrainPendingDrops(false); }
   @Monitor('model', 'model.profile', 'model.connected')
   directionTreeOwnerChanged(): void { if (this.sidebarMounted) this.sidebarDirectionTree.bind(this.model); }
   @Monitor('model.conversations', 'model.mainId', 'model.mainMachineId', 'model.sidebarConfig', 'model.conversationOrder', 'model.connected', 'spacesShown', 'breakpoint', 'collapsed', 'sidebarTaskHistory.revision',
@@ -2775,7 +2779,7 @@ struct Index {
       closeOverlays: (): void => { this.spacesShown = false; this.phoneSettingsShown = false; },
       openPickedChat: (row: ResourceRow): void => this.openPickedChat(row),
       openSpace: (space: string): void => this.openSpace(space),
-      switchFoldWorkbenchTab: (tab: number): void => this.switchFoldWorkbenchTab(tab)
+      switchFoldWorkbenchTab: (tab: number): void => this.switchFoldWorkbenchTab(tab), setFoldInspectorOpen: (open: boolean): void => this.setFoldInspectorOpen(open), setFoldWorkbenchTab: (tab: number): void => { this.persistFoldWorkbenchTab(tab); this.foldWorkbenchTabSignal++; }
     });
   }
   @Monitor('model.connected', 'model.demo', 'model.ready', 'model.pendingShareTodoRevision')

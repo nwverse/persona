@@ -129,7 +129,6 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.goal-bar", pinned),
 				web("core/conversation.running-status-bar", pinned),
 				web("core/conversation.queue-strip", pinned),
-				web("core/conversation.leader-timeline", hidden),
 			},
 		},
 		{
@@ -141,6 +140,15 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/conversation.checkpoint-fork-adopt", hidden),
 				web("core/conversation.checkpoint-fork-discard", hidden),
+			},
+		},
+		{
+			// Detached background-activity drawer controls (#24004): opt-in behind
+			// assistant.main_background_to_notifications and registered hidden by default.
+			Scope: "global", RegionID: "core/conversation.background-drawer",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/conversation.background-mark-seen", hidden),
+				web("core/conversation.background-open-routines", hidden),
 			},
 		},
 		{
