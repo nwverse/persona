@@ -1,5 +1,14 @@
 # Lessons: hub / node and networking
 
+## A lease renewed on the run's context lapses during the stop (#35996)
+
+The manager renewed its writer lease on its run context and released the lease at the end of its stop. A stop began
+by cancelling that context, so renewal ended first and the lease expired one TTL later, while the process still
+drained work and held machine connections; a waiting manager took the lease and delivered an approval result the old
+process was still sending. A lease that is released last must be renewed until that release: run the renewal on a
+context that outlives the run (bounded, so a stop that hangs still lets a successor start), and test the handover by
+cancelling the run and waiting past the TTL before the release.
+
 ## A live node.configure sent on the raw connection loses the node's Claude directories (#35540)
 
 The node takes a `node.configure` without `claude_dirs` as a full configuration unless it carries one of its partial

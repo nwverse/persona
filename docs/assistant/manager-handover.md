@@ -92,7 +92,9 @@ These were checked against the current code.
   - Nothing preempts.
 - **Stop order.** `drainInflight` runs first: it marks the service stopping, disarms the relay and supervise timers, and
   waits up to 5 s for tracked work. Then devices stop (they hand machines over through `hub.warm_machines`), then
-  extensions (the manager's child processes). The renewal stops and the lease is released last.
+  extensions (the manager's child processes). The renewal stops and the lease is released last: renewal goes on after
+  the run's context ends, for at most `WriterLeaseStopHold` (30 s, `server/internal/assistant/dbpools/writer_lease.go`),
+  so the lease cannot lapse while the old process still drains or holds machine connections (#35996).
 - **Lost lease.** A renewal or a fenced write that finds the lease lost stops the manager (`onLost`).
 - **What the DB fence covers.** `checkWriterLeaseTx` locks the lease row `FOR KEY SHARE` inside the write transaction
   (compatible with same-holder `FOR NO KEY UPDATE` expiry renewals while still serializing with `FOR UPDATE` epoch/release

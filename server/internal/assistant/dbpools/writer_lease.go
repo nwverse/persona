@@ -92,3 +92,100 @@ func AcquireWriterLease(ctx context.Context, acquire func(context.Context, strin
 		}
 	}
 }
+
+// WriterLeaseStopHold bounds how long a stopping manager keeps renewing its writer lease after its run ended. Its stop
+// drains in-flight work, stops its machine connections and extensions and releases the lease last (assistant/main.go),
+// and a successor must not get the lease by its expiry before that. The hold outlasts every supervisor's stop budget
+// (the hub's 10 s child wait, Docker's 15 s grace, the 20 s of systemd's TimeoutStopSec and of the hub edge's release
+// wait), so only a stop that hangs past it lets the lease lapse before its release.
+const WriterLeaseStopHold = 30 * time.Second
+
+// LeaseExtend extends a held writer lease by ttl: a *db.DB's RenewManagerWriterLease or ReclaimManagerWriterLease.
+type LeaseExtend func(context.Context, *db.ManagerWriterLease, time.Duration) error
+
+// RenewWriterLease keeps lease extended with renew every ttl/3 until the returned stop is called. The end of ctx (the
+// manager's run) does not end it: renewal goes on for at most WriterLeaseStopHold more, while the manager stops. A
+// lease that expired during a process pause is taken back with reclaim; a superseded or released one calls onLost so
+// the stale manager stops.
+func RenewWriterLease(ctx context.Context, renew, reclaim LeaseExtend, lease *db.ManagerWriterLease, ttl time.Duration, onLost func(), logf func(string, ...any)) func() {
+	return renewWriterLease(ctx, renew, reclaim, lease, ttl, WriterLeaseStopHold, onLost, logf)
+}
+
+func renewWriterLease(ctx context.Context, renew, reclaim LeaseExtend, lease *db.ManagerWriterLease, ttl, hold time.Duration, onLost func(), logf func(string, ...any)) func() {
+	interval := max(ttl/3, 50*time.Millisecond)
+	timeout := min(interval, 5*time.Second)
+	slow := WriterLeaseSlowThreshold(ttl)
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	renewCtx, cancel := context.WithCancel(context.WithoutCancel(db.Control(ctx)))
+	stopHold := context.AfterFunc(ctx, func() { // the run ended: the hold starts, and stop ends it sooner
+		held := time.AfterFunc(hold, func() {
+			if renewCtx.Err() == nil {
+				logf("writer lease (epoch %d): still stopping after %s; renewal ends and the lease lapses", lease.Epoch, hold)
+				cancel()
+			}
+		})
+		context.AfterFunc(renewCtx, func() { held.Stop() })
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-t.C:
+			}
+			var timing db.WriterLeaseTiming
+			timedCtx := db.WithWriterLeaseTiming(renewCtx, &timing)
+			callCtx, callCancel := context.WithTimeout(timedCtx, timeout)
+			start := time.Now()
+			err := renew(callCtx, lease, ttl)
+			total := time.Since(start)
+			callCancel()
+			if err == nil && total >= slow {
+				logf("writer lease renew slow (epoch %d, %s)", lease.Epoch, WriterLeaseDiag(&timing, nil, total))
+			}
+			if errors.Is(err, db.ErrWriterLeaseLost) && renewCtx.Err() == nil {
+				timing = db.WriterLeaseTiming{}
+				start = time.Now()
+				err = ReclaimWriterLease(timedCtx, reclaim, lease, ttl, timeout, logf)
+				total = time.Since(start)
+			}
+			if err == nil {
+				continue
+			}
+			if renewCtx.Err() != nil {
+				return
+			}
+			if errors.Is(err, db.ErrWriterLeaseLost) {
+				logf("writer lease lost (epoch %d superseded or released, %s): stopping manager", lease.Epoch, WriterLeaseDiag(&timing, err, total))
+				if onLost != nil {
+					onLost()
+				}
+				return
+			}
+			logf("writer lease renew failed (epoch %d, %s): %v", lease.Epoch, WriterLeaseDiag(&timing, err, total), err)
+		}
+	}()
+	return func() {
+		stopHold()
+		cancel()
+		<-done
+	}
+}
+
+// ReclaimWriterLease extends lease with reclaim within timeout, also after it expired, as long as no other manager
+// acquired it meanwhile.
+func ReclaimWriterLease(ctx context.Context, reclaim LeaseExtend, lease *db.ManagerWriterLease, ttl, timeout time.Duration, logf func(string, ...any)) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err := reclaim(ctx, lease, ttl)
+	if err == nil && logf != nil {
+		logf("writer lease reclaimed (epoch %d)", lease.Epoch)
+	}
+	return err
+}
