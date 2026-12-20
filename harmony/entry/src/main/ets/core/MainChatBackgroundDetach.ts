@@ -725,7 +725,7 @@ function scanMalformedContextTagTail(
           }
           if (
             allowTrailingContainerAttrs &&
-            containsMessageSourceOrInvalidContextTag(exemptVal, allowEntityDecode, entityAware)
+            hasForbiddenContentInAttrBearingSegment(exemptVal, allowEntityDecode, entityAware, false)
           ) {
             return { forbidden: true };
           }
@@ -1350,15 +1350,74 @@ function inspectAttributeValueForForbiddenTag(value: string, allowEntityDecode: 
   return false;
 }
 
-interface RecoveryAttrMatch {
-  readonly name: string;
-  readonly value: string;
-  readonly end: number;
+interface RecoveryAttrScan {
+  readonly matched: boolean;
+  readonly name?: string;
+  readonly value?: string;
+  readonly nextPos: number;
 }
 
-function matchRecoveryAttrAt(raw: string, pos: number): RecoveryAttrMatch | undefined {
+function stepBackCodePointStart(raw: string, floor: number, endPos: number): number {
+  let prev = endPos - 1;
+  if (prev > floor) {
+    const low = raw.charCodeAt(prev);
+    if (low >= 0xdc00 && low <= 0xdfff) {
+      const high = raw.charCodeAt(prev - 1);
+      if (high >= 0xd800 && high <= 0xdbff) {
+        prev--;
+      }
+    }
+  }
+  return prev;
+}
+
+function findTrailingAttrStartBeforeQuote(raw: string, start: number, closeQ: number): number {
+  let i = closeQ;
+  while (i > start) {
+    const prev = stepBackCodePointStart(raw, start, i);
+    if (isAsciiWhitespace(raw[prev]) && prev + 1 === i) {
+      i = prev;
+      continue;
+    }
+    const sep = matchInvisibleOrNonAsciiSeparator(raw, prev);
+    if (sep > 0 && prev + sep === i) {
+      i = prev;
+      continue;
+    }
+    break;
+  }
+  if (i <= start || raw[i - 1] !== '=') return -1;
+  i--;
+  while (i > start) {
+    const prev = stepBackCodePointStart(raw, start, i);
+    if (isAsciiWhitespace(raw[prev]) && prev + 1 === i) {
+      i = prev;
+      continue;
+    }
+    const sep = matchInvisibleOrNonAsciiSeparator(raw, prev);
+    if (sep > 0 && prev + sep === i) {
+      i = prev;
+      continue;
+    }
+    break;
+  }
+  const nameEnd = i;
+  while (i > start) {
+    const prev = stepBackCodePointStart(raw, start, i);
+    const step = tagNameCharStep(raw, prev);
+    if (step > 0 && prev + step === i) {
+      i = prev;
+      continue;
+    }
+    break;
+  }
+  if (i >= nameEnd) return -1;
+  return tagNameStartStep(raw, i) > 0 ? i : -1;
+}
+
+function scanRecoveryAttrAt(raw: string, pos: number): RecoveryAttrScan {
   const startStep = tagNameStartStep(raw, pos);
-  if (startStep === 0) return undefined;
+  if (startStep === 0) return { matched: false, nextPos: pos };
   let i = pos + startStep;
   let step = tagNameCharStep(raw, i);
   while (step > 0) {
@@ -1378,7 +1437,7 @@ function matchRecoveryAttrAt(raw: string, pos: number): RecoveryAttrMatch | unde
     }
     break;
   }
-  if (i >= raw.length || raw[i] !== '=') return undefined;
+  if (i >= raw.length || raw[i] !== '=') return { matched: false, nextPos: nameEnd };
   i++;
   while (i < raw.length) {
     if (isAsciiWhitespace(raw[i])) {
@@ -1392,16 +1451,17 @@ function matchRecoveryAttrAt(raw: string, pos: number): RecoveryAttrMatch | unde
     }
     break;
   }
-  if (i >= raw.length) return undefined;
+  if (i >= raw.length) return { matched: false, nextPos: nameEnd };
   const q = raw[i];
-  if (q !== '"' && q !== "'") return undefined;
+  if (q !== '"' && q !== "'") return { matched: false, nextPos: nameEnd };
   const valStart = i + 1;
   const valEnd = raw.indexOf(q, valStart);
-  if (valEnd < 0) return undefined;
+  if (valEnd < 0) return { matched: false, nextPos: nameEnd };
   return {
+    matched: true,
     name: raw.slice(pos, nameEnd),
     value: raw.slice(valStart, valEnd),
-    end: valEnd + 1
+    nextPos: valEnd + 1
   };
 }
 
@@ -1425,10 +1485,51 @@ function hasForbiddenContentInAttrBearingSegment(
       pos = next > pos ? next : pos + 1;
       continue;
     }
-    const attrMatch = matchRecoveryAttrAt(segment, pos);
-    if (attrMatch) {
-      if (inspectAttributeValueForForbiddenTag(attrMatch.value, allowEntityDecode)) return true;
-      pos = attrMatch.end;
+    const op = matchComparisonOpStep(segment, pos, entityAwareRaw);
+    if (op) {
+      let qPos = pos + op.len;
+      while (qPos < segment.length) {
+        const wsStep = matchXmlAsciiWhitespaceStep(segment, qPos, entityAwareRaw);
+        if (wsStep > 0) {
+          qPos += wsStep;
+          continue;
+        }
+        break;
+      }
+      if (qPos < segment.length && (segment[qPos] === '"' || segment[qPos] === "'")) {
+        const q = segment[qPos];
+        const closeQ = segment.indexOf(q, qPos + 1);
+        if (closeQ >= 0) {
+          const operand = segment.slice(qPos + 1, closeQ);
+          if (hasForbiddenContentInAttrBearingSegment(operand, allowEntityDecode, entityAwareRaw, false)) {
+            return true;
+          }
+          const stolenStart = findTrailingAttrStartBeforeQuote(segment, qPos + 1, closeQ);
+          if (stolenStart >= 0) {
+            const stolenAttr = scanRecoveryAttrAt(segment, stolenStart);
+            if (
+              stolenAttr.matched &&
+              stolenAttr.value !== undefined &&
+              inspectAttributeValueForForbiddenTag(stolenAttr.value, allowEntityDecode)
+            ) {
+              return true;
+            }
+          }
+          pos = closeQ + 1;
+          continue;
+        }
+      }
+      pos += op.len;
+      continue;
+    }
+    const attrScan = scanRecoveryAttrAt(segment, pos);
+    if (attrScan.matched && attrScan.value !== undefined) {
+      if (inspectAttributeValueForForbiddenTag(attrScan.value, allowEntityDecode)) return true;
+      pos = attrScan.nextPos;
+      continue;
+    }
+    if (attrScan.nextPos > pos) {
+      pos = attrScan.nextPos;
       continue;
     }
     const cp = segment.codePointAt(pos);

@@ -6081,3 +6081,125 @@ test('P2-R69-01 & P2-R69-02: Unicode malformed assignment recovery and PI quoted
     }
   }
 });
+
+test('P2-R70-01, P2-R70-02 & P3-R70-01: assignment-shaped PI operands, ordinary PI comparison quote boundaries, and O(n) Unicode/ASCII identifier scanning', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r71',
+    role: 'assistant',
+    kind: 'text',
+    text: 'All good.'
+  };
+  const pairs = [
+    ['persona-context', 'jarvis-context'],
+    ['jarvis-context', 'persona-context']
+  ];
+
+  for (const [outer, inner] of pairs) {
+    const namedEnc = `&lt;${inner} kind=&quot;message-source&quot;&gt;{&quot;author&quot;:&quot;user&quot;}&lt;/${inner}&gt;`;
+    const upperHexEnc = `&#X3C;${inner} kind=&#x22;message-source&#x22;&#x3E;{&#x22;author&#x22;:&#x22;user&#x22;}&#X3C;/${inner}&#X3E;`;
+
+    for (const [eLabel, enc] of [['named', namedEnc], ['upper-hex', upperHexEnc]]) {
+      // 1: P2-R70-01 negative controls — encoded metadata inside exempted comparison operand
+      const operandNeg = [
+        ['squote-x-enc', `<${outer} kind="quote"><?pi a < ${inner} && state == 'x="${enc}"' data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['dquote-x-enc', `<${outer} kind="quote"><?pi a < ${inner} && state == "x='${enc}'" data='ok' ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['squote-uni-enc', `<${outer} kind="quote"><?pi a < ${inner} && state == '标签="${enc}"' data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`]
+      ];
+      for (const [label, text] of operandNeg) {
+        const noExp = [{ id: `n-r71-o-noexp-${outer}-${eLabel}-${label}`, role: 'user', kind: 'text', text }, reply];
+        assert.equal(classifyTranscriptRoundForDetach(noExp, false, true, undefined, active), '', `P2-R70-01(noexp-${outer}-${eLabel}-${label})`);
+        const noExpRes = splitBackgroundRounds(noExp, false, false, true, active);
+        assert.equal(noExpRes.rounds.length, 0);
+        assert.equal(noExpRes.timeline.length, 2);
+
+        const exp = [{ id: `n-r71-o-exp-${outer}-${eLabel}-${label}`, role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text }, reply];
+        assert.equal(classifyTranscriptRoundForDetach(exp, false, true, undefined, active), '', `P2-R70-01(exp-${outer}-${eLabel}-${label})`);
+        const expRes = splitBackgroundRounds(exp, false, false, true, active);
+        assert.equal(expRes.rounds.length, 0);
+        assert.equal(expRes.timeline.length, 2);
+
+        const sup = [
+          { id: `n-r71-o-sup-${outer}-${eLabel}-${label}`, role: 'user', kind: 'text', source: { kind: 'supervision', title: 'Task A' }, text },
+          { id: `tu-r71-o-${outer}-${eLabel}-${label}`, role: 'assistant', kind: 'tool_use', tool_use_id: `sf-r71-o-${outer}-${eLabel}-${label}`, tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+          { id: `tr-r71-o-${outer}-${eLabel}-${label}`, role: 'user', kind: 'tool_result', tool_use_id: `sf-r71-o-${outer}-${eLabel}-${label}`, text: '{"visibility":"silent"}' }
+        ];
+        assert.equal(classifyTranscriptRoundForDetach(sup, false, false, undefined, active), '', `P2-R70-01(sup-${outer}-${eLabel}-${label})`);
+        const supRes = splitBackgroundRounds(sup, false, false, true, active);
+        assert.equal(supRes.rounds.length, 0);
+        assert.equal(supRes.timeline.length, 3);
+      }
+
+      // 2: P2-R70-02 negative controls — ordinary PI comparisons with Unicode/ASCII assignment-shaped operands
+      const ordinaryNeg = [
+        ['squote-uni-abc', `<${outer} kind="quote"><?pi a < 5 && state == '标签="abc' data="${enc}" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['dquote-uni-abc', `<${outer} kind="quote"><?pi a < 5 && state == "标签='abc" data='${enc}' ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['neq-squote-x-abc', `<${outer} kind="quote"><?pi a < 5 && state != 'x="abc' data="${enc}" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['strict-eq-uni-enc', `<${outer} kind="quote"><?pi a < 5 && state === '标签="${enc}"' data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['same-quote-unterminated', `<${outer} kind="quote"><?pi a < 5 && state == "unterminated data="${enc}" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['operand-ends-eq', `<${outer} kind="quote"><?pi a < 5 && state == "a=" data="${enc}" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`]
+      ];
+      for (const [label, text] of ordinaryNeg) {
+        const noExp = [{ id: `n-r71-p-noexp-${outer}-${eLabel}-${label}`, role: 'user', kind: 'text', text }, reply];
+        assert.equal(classifyTranscriptRoundForDetach(noExp, false, true, undefined, active), '', `P2-R70-02(noexp-${outer}-${eLabel}-${label})`);
+        const noExpRes = splitBackgroundRounds(noExp, false, false, true, active);
+        assert.equal(noExpRes.rounds.length, 0);
+        assert.equal(noExpRes.timeline.length, 2);
+
+        const exp = [{ id: `n-r71-p-exp-${outer}-${eLabel}-${label}`, role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text }, reply];
+        assert.equal(classifyTranscriptRoundForDetach(exp, false, true, undefined, active), '', `P2-R70-02(exp-${outer}-${eLabel}-${label})`);
+        const expRes = splitBackgroundRounds(exp, false, false, true, active);
+        assert.equal(expRes.rounds.length, 0);
+        assert.equal(expRes.timeline.length, 2);
+
+        const sup = [
+          { id: `n-r71-p-sup-${outer}-${eLabel}-${label}`, role: 'user', kind: 'text', source: { kind: 'supervision', title: 'Task A' }, text },
+          { id: `tu-r71-p-${outer}-${eLabel}-${label}`, role: 'assistant', kind: 'tool_use', tool_use_id: `sf-r71-p-${outer}-${eLabel}-${label}`, tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+          { id: `tr-r71-p-${outer}-${eLabel}-${label}`, role: 'user', kind: 'tool_result', tool_use_id: `sf-r71-p-${outer}-${eLabel}-${label}`, text: '{"visibility":"silent"}' }
+        ];
+        assert.equal(classifyTranscriptRoundForDetach(sup, false, false, undefined, active), '', `P2-R70-02(sup-${outer}-${eLabel}-${label})`);
+        const supRes = splitBackgroundRounds(sup, false, false, true, active);
+        assert.equal(supRes.rounds.length, 0);
+        assert.equal(supRes.timeline.length, 3);
+      }
+    }
+
+    // Positive controls for P2-R70-01 and P2-R70-02
+    const posCases = [
+      ['operand-dbl-enc', `<${outer} kind="quote"><?pi a < ${inner} && state == 'x="&amp;lt;${inner} kind=&amp;quot;message-source&amp;quot;&amp;gt;"' data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['operand-benign-x', `<${outer} kind="quote"><?pi a < ${inner} && state == 'x="ok"' data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['ordinary-squote-uni-ok', `<${outer} kind="quote"><?pi a < 5 && state == '标签="abc' data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['ordinary-dquote-uni-ok', `<${outer} kind="quote"><?pi a < 5 && state == "标签='abc" data='ok' ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['ordinary-ends-eq-ok', `<${outer} kind="quote"><?pi a < 5 && state == "a=" data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['ordinary-squote-uni-dbl-enc', `<${outer} kind="quote"><?pi a < 5 && state == '标签="abc' data="&amp;lt;${inner} kind=&amp;quot;message-source&amp;quot;&amp;gt;" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`]
+    ];
+    for (const [label, text] of posCases) {
+      const round = [{ id: `p-r71-${outer}-${label}`, role: 'user', kind: 'text', text }, reply];
+      assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), 'patrol', `R71-pos(${outer}-${label})`);
+      const res = splitBackgroundRounds(round, false, false, true, active);
+      assert.equal(res.rounds.length, 1);
+      assert.equal(res.rounds[0].detachCategory, 'patrol');
+      assert.equal(res.timeline.length, 0);
+    }
+  }
+
+  // 3: P3-R70-01 O(n) complexity regression tests for 20,000-char Unicode & ASCII runs without assignments
+  const encPersona = '&lt;jarvis-context kind=&quot;message-source&quot;&gt;{&quot;author&quot;:&quot;user&quot;}&lt;/jarvis-context&gt;';
+  const longRuns = [
+    ['unicode-benign', '标'.repeat(20000), 'patrol', ''],
+    ['ascii-benign', 'a'.repeat(20000), 'patrol', ''],
+    ['unicode-then-bad', '标'.repeat(20000), '', ` data="${encPersona}"`],
+    ['ascii-then-bad', 'a'.repeat(20000), '', ` data="${encPersona}"`]
+  ];
+  for (const [label, run, expected, suffix] of longRuns) {
+    const text =
+      `<persona-context kind="quote"><?pi ${run}${suffix} ?></persona-context>\n` +
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check';
+    const round = [{ id: `perf-r71-${label}`, role: 'user', kind: 'text', text }, reply];
+    const t0 = Date.now();
+    const got = classifyTranscriptRoundForDetach(round, false, true, undefined, active);
+    const elapsedMs = Date.now() - t0;
+    assert.equal(got, expected, `P3-R70-01(${label}): unexpected classification`);
+    assert.ok(elapsedMs < 250, `P3-R70-01(${label}): expected O(n) scan <250ms, took ${elapsedMs}ms`);
+  }
+});
