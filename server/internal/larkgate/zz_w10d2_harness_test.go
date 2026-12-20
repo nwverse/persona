@@ -7,11 +7,32 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/modules/lark/larkgate"
+	"github.com/nwverse/persona/server/extensions/lark/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// w10d2ExtGate is the test-only port adapter over the portable extension
+// classifier, matching internal/modules/lark/larkgate.Gate (which is the
+// composition-root wrapper the node binary registers). The engine package must
+// not import internal/modules, so the relocated suites wire the same rules
+// through the extension leaf directly.
+type w10d2ExtGate struct{ larkgate.Classifier }
+
+func (g w10d2ExtGate) CLIBotOutbound(path string, args []string) bool {
+	return (path == "/im/+messages-send" || path == "/im/+messages-reply") && g.CLIBotActor(args)
+}
+
+func (g w10d2ExtGate) CLIBypassSafe(path, risk string, args []string) bool {
+	if g.CLIRead("CLI", risk) {
+		return true
+	}
+	if _, boundary, ok := g.ClassifyAction("CLI", path); ok && boundary != larkgate.BoundaryOrdinary {
+		return boundary == larkgate.BoundaryOutbound && g.CLIBotOutbound(path, args)
+	}
+	return risk == "write"
+}
 
 // shellQuote is the node root package's osproc.ShellQuote alias, used by the
 // relocated shell-script fixture tests.
@@ -54,7 +75,7 @@ func w10d2WireModuleGate() {
 		// Same provider the composition root registers under the "lark" id. The
 		// zero moduleswitch.Set has every module on, as a node without a hub
 		// feature marker runs.
-		larkgateport.Provide("lark", larkgate.New())
+		larkgateport.Provide("lark", w10d2ExtGate{})
 	})
 }
 
