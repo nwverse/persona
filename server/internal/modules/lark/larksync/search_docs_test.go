@@ -96,7 +96,7 @@ func newSearchPlatform(t *testing.T, clk *fakeClock) *searchPlatform {
 			writeCode(w, http.StatusBadRequest, 1061004, "forbidden folder")
 		case "fldS":
 			writeData(w, map[string]any{"files": []any{
-				map[string]any{"token": "doxF", "name": "In a shared folder", "type": "docx", "url": "https://tenant.feishu.cn/docx/doxF", "modified_time": secs(testNow.Add(-400 * 24 * time.Hour))},
+				map[string]any{"token": "dox000000000017xxxxxxxxxxxx", "name": "In a shared folder", "type": "docx", "url": "https://tenant.feishu.cn/docx/dox000000000017xxxxxxxxxxxx", "modified_time": secs(testNow.Add(-400 * 24 * time.Hour))},
 			}})
 		default:
 			t.Errorf("folder %q", r.URL.Query().Get("folder_token"))
@@ -133,16 +133,16 @@ func newSearchPlatform(t *testing.T, clk *fakeClock) *searchPlatform {
 				return
 			}
 			writeData(w, map[string]any{"res_units": []any{
-				searchUnitOf("DOC", "doxS", "DOCX", "https://tenant.feishu.cn/docx/doxS", searchEdited),
+				searchUnitOf("DOC", "dox000000000048xxxxxxxxxxxx", "DOCX", "https://tenant.feishu.cn/docx/dox000000000048xxxxxxxxxxxx", searchEdited),
 			}})
 		case ws == w0Start && page == "":
 			writeData(w, map[string]any{"has_more": true, "page_token": "p2", "res_units": []any{
-				searchUnitOf("DOC", "doxS", "DOCX", "https://tenant.feishu.cn/docx/doxS", searchEdited),
-				searchUnitOf("DOC", "doxL", "DOCX", "https://tenant.feishu.cn/docx/doxL", testNow.Add(-200*24*time.Hour)),
+				searchUnitOf("DOC", "dox000000000048xxxxxxxxxxxx", "DOCX", "https://tenant.feishu.cn/docx/dox000000000048xxxxxxxxxxxx", searchEdited),
+				searchUnitOf("DOC", "dox000000000025xxxxxxxxxxxx", "DOCX", "https://tenant.feishu.cn/docx/dox000000000025xxxxxxxxxxxx", testNow.Add(-200*24*time.Hour)),
 			}})
 		case ws == w0Start && page == "p2":
 			writeData(w, map[string]any{"res_units": []any{
-				searchUnitOf("WIKI", "wikX", "", "https://tenant.feishu.cn/wiki/wikX", testNow.Add(-300*24*time.Hour)),
+				searchUnitOf("WIKI", "wik000000000018xxxxxxxxxxxx", "", "https://tenant.feishu.cn/wiki/wik000000000018xxxxxxxxxxxx", testNow.Add(-300*24*time.Hour)),
 			}})
 		case ws <= w2At && w2At <= we:
 			writeData(w, map[string]any{"res_units": []any{
@@ -153,11 +153,11 @@ func newSearchPlatform(t *testing.T, clk *fakeClock) *searchPlatform {
 			writeData(w, map[string]any{"res_units": []any{}})
 		}
 	})
-	p.data("/open-apis/wiki/v2/spaces/get_node", map[string]any{"node": map[string]any{"node_token": "wikX", "obj_token": "doxW", "obj_type": "docx", "title": "Shared wiki page", "obj_edit_time": secs(testNow.Add(-300 * 24 * time.Hour))}})
-	docxDoc(p.fakeOpen, "doxS", 2, "shared body")
-	docxDoc(p.fakeOpen, "doxL", 3, "linked body")
+	p.data("/open-apis/wiki/v2/spaces/get_node", map[string]any{"node": map[string]any{"node_token": "wik000000000018xxxxxxxxxxxx", "obj_token": "doxW", "obj_type": "docx", "title": "Shared wiki page", "obj_edit_time": secs(testNow.Add(-300 * 24 * time.Hour))}})
+	docxDoc(p.fakeOpen, "dox000000000048xxxxxxxxxxxx", 2, "shared body")
+	docxDoc(p.fakeOpen, "dox000000000025xxxxxxxxxxxx", 3, "linked body")
 	docxDoc(p.fakeOpen, "doxW", 5, "wiki body")
-	docxDoc(p.fakeOpen, "doxF", 1, "folder body")
+	docxDoc(p.fakeOpen, "dox000000000017xxxxxxxxxxxx", 1, "folder body")
 	return p
 }
 
@@ -187,7 +187,7 @@ func TestDocSearchFindsSharedDocumentsAndDedupsLinkedOnes(t *testing.T) {
 	b := binding(p.fakeOpen, "primary~a1", larksyncwire.TierDocs)
 	idx := newMemIndex()
 	linkRef := larksyncwire.SourceRef{Channel: larksyncwire.ConnectorID, Binding: b.Key, Account: b.AccountID, Entry: larksyncwire.EntryMessage, SeenAt: testNow.Add(-time.Hour)}
-	idx.recs[larksyncwire.KeyDoc+"doxL"] = larksyncwire.IndexRecord{Key: larksyncwire.KeyDoc + "doxL", Kind: recDoc, Revision: 3, BodyHash: hashOf("linked body"), Sources: []larksyncwire.SourceRef{linkRef}}
+	idx.recs[larksyncwire.KeyDoc+"dox000000000025xxxxxxxxxxxx"] = larksyncwire.IndexRecord{Key: larksyncwire.KeyDoc + "dox000000000025xxxxxxxxxxxx", Kind: recDoc, Revision: 3, BodyHash: hashOf("linked body"), Sources: []larksyncwire.SourceRef{linkRef}}
 
 	res, err := s.Run(t.Context(), b, staticToken("tok"), nil, idx)
 	if err != nil {
@@ -196,7 +196,7 @@ func TestDocSearchFindsSharedDocumentsAndDedupsLinkedOnes(t *testing.T) {
 	if len(res.Errors) != 0 || res.Partial {
 		t.Fatalf("errors %+v partial %v", res.Errors, res.Partial)
 	}
-	for tok, body := range map[string]string{"doxS": "shared body", "doxW": "wiki body", "doxF": "folder body"} {
+	for tok, body := range map[string]string{"dox000000000048xxxxxxxxxxxx": "shared body", "doxW": "wiki body", "dox000000000017xxxxxxxxxxxx": "folder body"} {
 		d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+tok)
 		if !ok || d.Body != body {
 			t.Errorf("%s = %+v (docs %d)", tok, d, len(res.Docs))
@@ -206,18 +206,18 @@ func TestDocSearchFindsSharedDocumentsAndDedupsLinkedOnes(t *testing.T) {
 			t.Errorf("%s sources = %v", tok, got)
 		}
 	}
-	if w, _ := docByKey(res.Docs, larksyncwire.KeyDoc+"doxW"); !slices.Equal(w.Aliases, []string{"wikX"}) || w.URL != "https://tenant.feishu.cn/wiki/wikX" {
+	if w, _ := docByKey(res.Docs, larksyncwire.KeyDoc+"doxW"); !slices.Equal(w.Aliases, []string{"wik000000000018xxxxxxxxxxxx"}) || w.URL != "https://tenant.feishu.cn/wiki/wik000000000018xxxxxxxxxxxx" {
 		t.Errorf("wiki hit = %+v, want known by its node token", w)
 	}
-	if _, again := docByKey(res.Docs, larksyncwire.KeyDoc+"doxL"); again {
+	if _, again := docByKey(res.Docs, larksyncwire.KeyDoc+"dox000000000025xxxxxxxxxxxx"); again {
 		t.Error("a document the knowledge base holds at this revision was handed over again")
 	}
-	if n := p.count("/open-apis/docx/v1/documents/doxL/blocks"); n != 0 {
-		t.Errorf("doxL's body read %d times, want 0", n)
+	if n := p.count("/open-apis/docx/v1/documents/dox000000000025xxxxxxxxxxxx/blocks"); n != 0 {
+		t.Errorf("dox000000000025xxxxxxxxxxxx's body read %d times, want 0", n)
 	}
-	rec, _ := idx.get(larksyncwire.KeyDoc + "doxL")
+	rec, _ := idx.get(larksyncwire.KeyDoc + "dox000000000025xxxxxxxxxxxx")
 	if got := entries(rec.Sources); rec.Revision != 3 || !slices.Equal(got, []string{b.Key + "/doc_search", b.Key + "/message_link"}) {
-		t.Errorf("doxL record = rev %d sources %v", rec.Revision, got)
+		t.Errorf("dox000000000025xxxxxxxxxxxx record = rev %d sources %v", rec.Revision, got)
 	}
 	prog := searchCursor(t, res.Cursors[larksyncwire.ResDocSearch])
 	if prog.Version != searchProgressV2 || !prog.Done || prog.Since != testNow.Unix() || prog.Newest != searchEdited.Unix() || prog.LastHits != 5 || prog.WindowsChecked == 0 || prog.ZeroRuns != 0 {
@@ -252,7 +252,7 @@ func TestDocSearchFindsSharedDocumentsAndDedupsLinkedOnes(t *testing.T) {
 
 	// The later pass: incremental window [Since - editOverlap, now] across open_time + creator phases, without re-reading unchanged docs.
 	n := len(p.seen())
-	blocks := p.count("/open-apis/docx/v1/documents/doxS/blocks")
+	blocks := p.count("/open-apis/docx/v1/documents/dox000000000048xxxxxxxxxxxx/blocks")
 	res, err = s.Run(t.Context(), b, staticToken("tok"), res.Cursors, idx)
 	if err != nil || len(res.Errors) != 0 {
 		t.Fatalf("second run: %v %+v", err, res.Errors)
@@ -260,7 +260,7 @@ func TestDocSearchFindsSharedDocumentsAndDedupsLinkedOnes(t *testing.T) {
 	if len(res.Docs) != 0 {
 		t.Errorf("second run handed over %d documents, want none (nothing changed)", len(res.Docs))
 	}
-	if p.count("/open-apis/docx/v1/documents/doxS/blocks") != blocks {
+	if p.count("/open-apis/docx/v1/documents/dox000000000048xxxxxxxxxxxx/blocks") != blocks {
 		t.Error("an unchanged shared document was read again")
 	}
 	later := p.seen()[n:]
@@ -300,7 +300,7 @@ func TestDocSearchFailureKeepsTheCursorAndRateLimitIsWaitedOut(t *testing.T) {
 	if _, moved := res.Cursors[larksyncwire.ResDocSearch]; moved {
 		t.Errorf("a failed search moved its cursor: %v", res.Cursors)
 	}
-	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxS"); ok {
+	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"dox000000000048xxxxxxxxxxxx"); ok {
 		t.Error("what a failed search found was handed over")
 	}
 
@@ -321,7 +321,7 @@ func TestDocSearchFailureKeepsTheCursorAndRateLimitIsWaitedOut(t *testing.T) {
 	if !slices.Contains(s.slept(), 3*time.Second) {
 		t.Errorf("slept %v, want the 3 s Retry-After", s.slept())
 	}
-	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxS"); !ok || !searchCursor(t, res.Cursors[larksyncwire.ResDocSearch]).Done {
+	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"dox000000000048xxxxxxxxxxxx"); !ok || !searchCursor(t, res.Cursors[larksyncwire.ResDocSearch]).Done {
 		t.Errorf("after the wait: docs %d, cursor %q", len(res.Docs), res.Cursors[larksyncwire.ResDocSearch])
 	}
 }
@@ -347,7 +347,7 @@ func TestDocSearchResumesWhereTheBudgetStopped(t *testing.T) {
 	if !res.Partial {
 		t.Error("a run that ran out of budget is not partial")
 	}
-	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxS"); !ok {
+	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"dox000000000048xxxxxxxxxxxx"); !ok {
 		t.Fatal("what the first page read was dropped")
 	}
 	prog := searchCursor(t, res.Cursors[larksyncwire.ResDocSearch])
@@ -367,8 +367,8 @@ func TestDocSearchResumesWhereTheBudgetStopped(t *testing.T) {
 	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxW"); !ok {
 		t.Error("the rest of the pass was not read")
 	}
-	if c := p.count("/open-apis/docx/v1/documents/doxS/blocks"); c != 1 {
-		t.Errorf("doxS read %d times, want once", c)
+	if c := p.count("/open-apis/docx/v1/documents/dox000000000048xxxxxxxxxxxx/blocks"); c != 1 {
+		t.Errorf("dox000000000048xxxxxxxxxxxx read %d times, want once", c)
 	}
 	if !searchCursor(t, res.Cursors[larksyncwire.ResDocSearch]).Done {
 		t.Error("the pass did not finish")
@@ -393,19 +393,19 @@ func TestDocSearchIncrementalMidPageBudgetKeepsCursorAndMarksPartial(t *testing.
 			return
 		}
 		writeData(w, map[string]any{"res_units": []any{
-			searchUnitOf("DOC", "doxNew1", "DOCX", "https://tenant.feishu.cn/docx/doxNew1", new1Edited),
-			searchUnitOf("DOC", "doxNew2", "DOCX", "https://tenant.feishu.cn/docx/doxNew2", new2Edited),
-			searchUnitOf("DOC", "doxOld", "DOCX", "https://tenant.feishu.cn/docx/doxOld", testNow.Add(-30*24*time.Hour)),
+			searchUnitOf("DOC", "dox000000000034xxxxxxxxxxxx", "DOCX", "https://tenant.feishu.cn/docx/dox000000000034xxxxxxxxxxxx", new1Edited),
+			searchUnitOf("DOC", "dox000000000035xxxxxxxxxxxx", "DOCX", "https://tenant.feishu.cn/docx/dox000000000035xxxxxxxxxxxx", new2Edited),
+			searchUnitOf("DOC", "dox000000000040xxxxxxxxxxxx", "DOCX", "https://tenant.feishu.cn/docx/dox000000000040xxxxxxxxxxxx", testNow.Add(-30*24*time.Hour)),
 		}})
 	})
-	docxDoc(f, "doxNew1", 1, "first body")
-	docxDoc(f, "doxNew2", 1, "second body")
-	docxDoc(f, "doxOld", 1, "old body")
-	f.handle("/open-apis/docx/v1/documents/doxNew1/blocks", func(w http.ResponseWriter, _ *http.Request) {
+	docxDoc(f, "dox000000000034xxxxxxxxxxxx", 1, "first body")
+	docxDoc(f, "dox000000000035xxxxxxxxxxxx", 1, "second body")
+	docxDoc(f, "dox000000000040xxxxxxxxxxxx", 1, "old body")
+	f.handle("/open-apis/docx/v1/documents/dox000000000034xxxxxxxxxxxx/blocks", func(w http.ResponseWriter, _ *http.Request) {
 		clk.advance(2 * time.Minute) // exhaust budget after reading the first hit on the page
 		writeData(w, map[string]any{"items": []any{
-			map[string]any{"block_id": "doxNew1", "block_type": 1, "children": []string{"x"}},
-			map[string]any{"block_id": "x", "parent_id": "doxNew1", "block_type": 2, "text": map[string]any{"elements": []any{map[string]any{"text_run": map[string]any{"content": "first body"}}}}},
+			map[string]any{"block_id": "dox000000000034xxxxxxxxxxxx", "block_type": 1, "children": []string{"x"}},
+			map[string]any{"block_id": "x", "parent_id": "dox000000000034xxxxxxxxxxxx", "block_type": 2, "text": map[string]any{"elements": []any{map[string]any{"text_run": map[string]any{"content": "first body"}}}}},
 		}})
 	})
 
@@ -427,11 +427,11 @@ func TestDocSearchIncrementalMidPageBudgetKeepsCursorAndMarksPartial(t *testing.
 	if !res.Partial {
 		t.Fatal("incremental run that ran out of budget mid-page was not marked partial")
 	}
-	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxNew1"); !ok {
-		t.Fatal("doxNew1 read before budget ran out was dropped")
+	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"dox000000000034xxxxxxxxxxxx"); !ok {
+		t.Fatal("dox000000000034xxxxxxxxxxxx read before budget ran out was dropped")
 	}
-	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxNew2"); ok {
-		t.Fatal("doxNew2 should not have been read after budget expired")
+	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"dox000000000035xxxxxxxxxxxx"); ok {
+		t.Fatal("dox000000000035xxxxxxxxxxxx should not have been read after budget expired")
 	}
 	if raw, moved := res.Cursors[larksyncwire.ResDocSearch]; moved {
 		t.Fatalf("docs_search cursor advanced past unread hits on mid-page budget exhaustion: %s", raw)
@@ -443,11 +443,11 @@ func TestDocSearchIncrementalMidPageBudgetKeepsCursorAndMarksPartial(t *testing.
 	if err != nil || len(res.Errors) != 0 || res.Partial {
 		t.Fatalf("second run: err=%v errors=%+v partial=%v", err, res.Errors, res.Partial)
 	}
-	if d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxNew2"); !ok || d.Body != "second body" {
-		t.Fatalf("doxNew2 = %+v (ok=%v), want delivered on next run", d, ok)
+	if d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"dox000000000035xxxxxxxxxxxx"); !ok || d.Body != "second body" {
+		t.Fatalf("dox000000000035xxxxxxxxxxxx = %+v (ok=%v), want delivered on next run", d, ok)
 	}
-	if c := f.count("/open-apis/docx/v1/documents/doxNew1/blocks"); c != 1 {
-		t.Errorf("doxNew1 blocks read %d times, want 1", c)
+	if c := f.count("/open-apis/docx/v1/documents/dox000000000034xxxxxxxxxxxx/blocks"); c != 1 {
+		t.Errorf("dox000000000034xxxxxxxxxxxx blocks read %d times, want 1", c)
 	}
 	if prog := searchCursor(t, res.Cursors[larksyncwire.ResDocSearch]); !prog.Done || prog.Newest != new1Edited.Unix() || prog.LastHits != 3 {
 		t.Errorf("cursor = %+v, want done with newest=%d last_hits=3", prog, new1Edited.Unix())
@@ -480,9 +480,9 @@ func TestDocSearchIncrementalContinuesPastTimestampLessPage(t *testing.T) {
 						"entity_type":       "DOC",
 						"title_highlighted": "No Timestamp",
 						"result_meta": map[string]any{
-							"token":     "doxNoTime",
+							"token":     "dox000000000038xxxxxxxxxxxx",
 							"doc_types": "DOCX",
-							"url":       "https://tenant.feishu.cn/docx/doxNoTime",
+							"url":       "https://tenant.feishu.cn/docx/dox000000000038xxxxxxxxxxxx",
 						},
 					},
 				},
@@ -490,7 +490,7 @@ func TestDocSearchIncrementalContinuesPastTimestampLessPage(t *testing.T) {
 		case "inc2":
 			writeData(w, map[string]any{
 				"res_units": []any{
-					searchUnitOf("DOC", "doxPage2", "DOCX", "https://tenant.feishu.cn/docx/doxPage2", page2Edited),
+					searchUnitOf("DOC", "dox000000000047xxxxxxxxxxxx", "DOCX", "https://tenant.feishu.cn/docx/dox000000000047xxxxxxxxxxxx", page2Edited),
 				},
 			})
 		default:
@@ -498,8 +498,8 @@ func TestDocSearchIncrementalContinuesPastTimestampLessPage(t *testing.T) {
 			writeData(w, map[string]any{"res_units": []any{}})
 		}
 	})
-	docxDoc(f, "doxNoTime", 1, "no time body")
-	docxDoc(f, "doxPage2", 1, "page two body")
+	docxDoc(f, "dox000000000038xxxxxxxxxxxx", 1, "no time body")
+	docxDoc(f, "dox000000000047xxxxxxxxxxxx", 1, "page two body")
 
 	s := newTestSyncer(t, clk)
 	b := binding(f, "primary~a1", larksyncwire.TierDocs)
@@ -514,8 +514,8 @@ func TestDocSearchIncrementalContinuesPastTimestampLessPage(t *testing.T) {
 	if err != nil || len(res.Errors) != 0 || res.Partial {
 		t.Fatalf("run: err=%v errors=%+v partial=%v", err, res.Errors, res.Partial)
 	}
-	if d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxPage2"); !ok || d.Body != "page two body" {
-		t.Fatalf("doxPage2 = %+v (ok=%v), want delivered from page 2", d, ok)
+	if d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"dox000000000047xxxxxxxxxxxx"); !ok || d.Body != "page two body" {
+		t.Fatalf("dox000000000047xxxxxxxxxxxx = %+v (ok=%v), want delivered from page 2", d, ok)
 	}
 	if prog := searchCursor(t, res.Cursors[larksyncwire.ResDocSearch]); !prog.Done || prog.Newest != page2Edited.Unix() || prog.LastHits != 2 {
 		t.Errorf("cursor = %+v, want done with newest=%d last_hits=2", prog, page2Edited.Unix())
@@ -584,8 +584,8 @@ func TestDocSearchLegacyCursorUpgradesToTimeWindowedPass(t *testing.T) {
 	if err != nil || len(res.Errors) != 0 {
 		t.Fatalf("run: %v %+v", err, res.Errors)
 	}
-	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxF"); !ok {
-		t.Fatal("legacy cursor upgrade did not backfill historical window document doxF")
+	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"dox000000000017xxxxxxxxxxxx"); !ok {
+		t.Fatal("legacy cursor upgrade did not backfill historical window document dox000000000017xxxxxxxxxxxx")
 	}
 	if prog := searchCursor(t, res.Cursors[larksyncwire.ResDocSearch]); prog.Version != searchProgressV2 || !prog.Done {
 		t.Fatalf("upgraded cursor = %+v", prog)
@@ -603,7 +603,7 @@ func TestDriveAndWikiCatchUpBeforeTheirFirstCompleteWalk(t *testing.T) {
 	idx := newMemIndex()
 	// What the older hub's 30-day first run left: cursors at the newest edit, doxA and doxM held.
 	cursors := map[string]string{"drive": secs(testNow.Add(-10 * time.Minute)), "wiki:sp1": secs(testNow.Add(-10 * time.Minute))}
-	for tok, rev := range map[string]int64{"doxA": 1, "doxM": 4} {
+	for tok, rev := range map[string]int64{"dox000000000004xxxxxxxxxxxx": 1, "doxM": 4} {
 		idx.recs[larksyncwire.KeyDoc+tok] = larksyncwire.IndexRecord{Key: larksyncwire.KeyDoc + tok, Kind: recDoc, Revision: rev, BodyHash: "held"}
 	}
 
@@ -614,7 +614,7 @@ func TestDriveAndWikiCatchUpBeforeTheirFirstCompleteWalk(t *testing.T) {
 	if od, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"old"); !ok || od.Body != "old body" {
 		t.Fatalf("catch-up: old = %+v, want read", od)
 	}
-	for _, held := range []string{"doxA", "doxM"} {
+	for _, held := range []string{"dox000000000004xxxxxxxxxxxx", "doxM"} {
 		if _, again := docByKey(res.Docs, larksyncwire.KeyDoc+held); again {
 			t.Errorf("%s, held at its revision, was handed over again", held)
 		}
@@ -698,13 +698,13 @@ func TestWikiBudgetCapPreventsStarvingSearchAndLinkedDocs(t *testing.T) {
 		ws, we, mode := docSearchRange(t, body)
 		if mode == "open_time" && we >= testNow.Unix() && ws == testNow.Add(-docSearchWindow).Unix() {
 			writeData(w, map[string]any{"res_units": []any{
-				searchUnitOf("DOC", "doxAfterWiki", "DOCX", "https://tenant.feishu.cn/docx/doxAfterWiki", searchEdited),
+				searchUnitOf("DOC", "dox000000000005xxxxxxxxxxxx", "DOCX", "https://tenant.feishu.cn/docx/dox000000000005xxxxxxxxxxxx", searchEdited),
 			}})
 			return
 		}
 		writeData(w, map[string]any{"res_units": []any{}})
 	})
-	docxDoc(f, "doxAfterWiki", 1, "found despite slow wiki")
+	docxDoc(f, "dox000000000005xxxxxxxxxxxx", 1, "found despite slow wiki")
 
 	s := newTestSyncer(t, clk)
 	b := binding(f, "primary~a1", larksyncwire.TierDocs)
@@ -726,7 +726,7 @@ func TestWikiBudgetCapPreventsStarvingSearchAndLinkedDocs(t *testing.T) {
 	if len(walked) == 0 || walked[0] != "spSlow" {
 		t.Fatalf("walked order = %v, want unfinished spSlow prioritized before spDone", walked)
 	}
-	if d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxAfterWiki"); !ok || d.Body != "found despite slow wiki" {
+	if d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"dox000000000005xxxxxxxxxxxx"); !ok || d.Body != "found despite slow wiki" {
 		t.Fatalf("doc_search was starved by readWiki: docs=%+v", res.Docs)
 	}
 	if res.Cursors[larksyncwire.ResDocSearch] == "" || res.Cursors[larksyncwire.ResMinuteSearch] == "" {
@@ -935,7 +935,7 @@ func TestLogUnreadableNamesMinutesAndCountsDocuments(t *testing.T) {
 	w.svc.logUnreadable("primary~a1", larksyncwire.Result{Docs: []larksyncwire.Doc{
 		{ObjType: "minutes", ObjToken: "obcnM2", Note: "unreadable: get minute (permission denied, code 2091005)"},
 		{ObjType: "docx", ObjToken: "doxN", Note: "unreadable: docx blocks (forbidden, code 1770032)"},
-		{ObjType: "docx", ObjToken: "doxOK", Body: "fine"},
+		{ObjType: "docx", ObjToken: "dox000000000039xxxxxxxxxxxx", Body: "fine"},
 	}})
 	logs := w.host.logged()
 	if len(logs) != 2 || !strings.Contains(logs[0], "minute obcnM2") || !strings.Contains(logs[0], "permission denied") || !strings.Contains(logs[1], "1 documents") {
@@ -952,24 +952,24 @@ func TestDocsStandardBackfillsExternalKBDocWikiAndMinuteLinks(t *testing.T) {
 	f := newFakeOpen(t, clk)
 	emptyDocs(f)
 	f.data("/open-apis/wiki/v2/spaces/get_node", map[string]any{"node": map[string]any{
-		"node_token": "wikExt1", "obj_token": "doxFromWiki", "obj_type": "docx",
+		"node_token": "wik000000000005xxxxxxxxxxxx", "obj_token": "doxFromWiki", "obj_type": "docx",
 		"title": "External Wiki Page", "obj_edit_time": secs(testNow.Add(-2 * time.Hour)),
 	}})
 	f.handle("/open-apis/drive/v1/metas/batch_query", func(w http.ResponseWriter, _ *http.Request) {
 		writeData(w, map[string]any{"metas": []any{
-			map[string]any{"doc_token": "doxExt1", "doc_type": "docx", "title": "External Doc", "latest_modify_time": secs(testNow.Add(-time.Hour)), "url": "https://tenant.feishu.cn/docx/doxExt1"},
-			map[string]any{"doc_token": "doxDenied", "doc_type": "docx", "title": "Private Doc", "latest_modify_time": secs(testNow.Add(-time.Hour)), "url": "https://tenant.feishu.cn/docx/doxDenied"},
+			map[string]any{"doc_token": "dox000000000016xxxxxxxxxxxx", "doc_type": "docx", "title": "External Doc", "latest_modify_time": secs(testNow.Add(-time.Hour)), "url": "https://tenant.feishu.cn/docx/dox000000000016xxxxxxxxxxxx"},
+			map[string]any{"doc_token": "dox000000000010xxxxxxxxxxxx", "doc_type": "docx", "title": "Private Doc", "latest_modify_time": secs(testNow.Add(-time.Hour)), "url": "https://tenant.feishu.cn/docx/dox000000000010xxxxxxxxxxxx"},
 		}})
 	})
-	docxDoc(f, "doxExt1", 2, "external doc body")
+	docxDoc(f, "dox000000000016xxxxxxxxxxxx", 2, "external doc body")
 	docxDoc(f, "doxFromWiki", 4, "external wiki body")
-	f.handle("/open-apis/docx/v1/documents/doxDenied", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/docx/v1/documents/dox000000000010xxxxxxxxxxxx", func(w http.ResponseWriter, _ *http.Request) {
 		writeCode(w, http.StatusForbidden, 1770032, "forbidden")
 	})
-	f.handle("/open-apis/docx/v1/documents/doxDenied/blocks", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/docx/v1/documents/dox000000000010xxxxxxxxxxxx/blocks", func(w http.ResponseWriter, _ *http.Request) {
 		writeCode(w, http.StatusForbidden, 1770032, "forbidden")
 	})
-	f.handle("/open-apis/docx/v1/documents/doxDenied/raw_content", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/docx/v1/documents/dox000000000010xxxxxxxxxxxx/raw_content", func(w http.ResponseWriter, _ *http.Request) {
 		writeCode(w, http.StatusForbidden, 1770032, "forbidden")
 	})
 	f.data("/open-apis/minutes/v1/minutes/obcnExt1", map[string]any{"minute": map[string]any{
@@ -985,10 +985,10 @@ func TestDocsStandardBackfillsExternalKBDocWikiAndMinuteLinks(t *testing.T) {
 	w.svc.newSyncer = func() larksyncwire.Syncer { return newTestSyncer(t, clk) }
 	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_owner", "tok", "ref", 2*time.Hour)
 	w.host.bodylessKB = []kbwire.Item{
-		{Kind: "docs", ID: "doxExt1", Source: "lark", URL: "https://tenant.feishu.cn/docx/doxExt1", At: testNow.Add(-time.Hour)},
-		{Kind: "docs", ID: "wikExt1", Source: "extchat", URL: "https://tenant.feishu.cn/wiki/wikExt1", At: testNow.Add(-2 * time.Hour)},
+		{Kind: "docs", ID: "dox000000000016xxxxxxxxxxxx", Source: "lark", URL: "https://tenant.feishu.cn/docx/dox000000000016xxxxxxxxxxxx", At: testNow.Add(-time.Hour)},
+		{Kind: "docs", ID: "wik000000000005xxxxxxxxxxxx", Source: "extchat", URL: "https://tenant.feishu.cn/wiki/wik000000000005xxxxxxxxxxxx", At: testNow.Add(-2 * time.Hour)},
 		{Kind: "meetings", ID: "obcnExt1", Source: "extchat", URL: "https://tenant.feishu.cn/minutes/obcnExt1", At: testNow.Add(-3 * time.Hour)},
-		{Kind: "docs", ID: "doxDenied", Source: "extchat", URL: "https://tenant.feishu.cn/docx/doxDenied", At: testNow.Add(-time.Hour)},
+		{Kind: "docs", ID: "dox000000000010xxxxxxxxxxxx", Source: "extchat", URL: "https://tenant.feishu.cn/docx/dox000000000010xxxxxxxxxxxx", At: testNow.Add(-time.Hour)},
 		{Kind: "docs", ID: "nonLark", Source: "extchat", URL: "https://example.com/docs/ignore", At: testNow.Add(-time.Hour)},
 	}
 
@@ -1003,10 +1003,10 @@ func TestDocsStandardBackfillsExternalKBDocWikiAndMinuteLinks(t *testing.T) {
 	for _, it := range items {
 		byKey[it.CanonicalKey] = it
 	}
-	if it, ok := byKey[larksyncwire.KeyDoc+"doxExt1"]; !ok || it.Kind != "docs" || it.Content != "external doc body" || !hasSourceChannel(it.Sources, larksyncwire.ConnectorID) {
+	if it, ok := byKey[larksyncwire.KeyDoc+"dox000000000016xxxxxxxxxxxx"]; !ok || it.Kind != "docs" || it.Content != "external doc body" || !hasSourceChannel(it.Sources, larksyncwire.ConnectorID) {
 		t.Fatalf("external doc item = %+v (ok=%v)", it, ok)
 	}
-	if it, ok := byKey[larksyncwire.KeyDoc+"doxFromWiki"]; !ok || it.Kind != "docs" || it.Content != "external wiki body" || !slices.Contains(it.Aliases, "wikExt1") || !hasSourceChannel(it.Sources, larksyncwire.ConnectorID) {
+	if it, ok := byKey[larksyncwire.KeyDoc+"doxFromWiki"]; !ok || it.Kind != "docs" || it.Content != "external wiki body" || !slices.Contains(it.Aliases, "wik000000000005xxxxxxxxxxxx") || !hasSourceChannel(it.Sources, larksyncwire.ConnectorID) {
 		t.Fatalf("external wiki item = %+v (ok=%v)", it, ok)
 	}
 	if it, ok := byKey[larksyncwire.KeyMinute+"obcnExt1"]; !ok || it.Kind != "meetings" || it.Content != "Speaker: external minute transcript" || !hasSourceChannel(it.Sources, larksyncwire.ConnectorID) {
@@ -1014,13 +1014,13 @@ func TestDocsStandardBackfillsExternalKBDocWikiAndMinuteLinks(t *testing.T) {
 	}
 
 	// Second run 5 minutes later: doxDenied stays in links_queue backoff and is not re-fetched; already-indexed items are skipped.
-	deniedCalls := f.count("/open-apis/docx/v1/documents/doxDenied")
+	deniedCalls := f.count("/open-apis/docx/v1/documents/dox000000000010xxxxxxxxxxxx")
 	clk.advance(5 * time.Minute)
 	w.clock = clk.t
 	if err := w.svc.runSync(t.Context(), key); err != nil {
 		t.Fatalf("second runSync: %v", err)
 	}
-	if got := f.count("/open-apis/docx/v1/documents/doxDenied"); got != deniedCalls {
+	if got := f.count("/open-apis/docx/v1/documents/dox000000000010xxxxxxxxxxxx"); got != deniedCalls {
 		t.Errorf("forbidden external link was retried during backoff: calls %d -> %d", deniedCalls, got)
 	}
 }
@@ -1239,25 +1239,25 @@ func TestDocSearchRecoversFromExpiredPageToken(t *testing.T) {
 				})
 			case "":
 				writeData(w, map[string]any{"has_more": true, "page_token": "fresh_doc_2", "res_units": []any{
-					searchUnitOf("DOC", "doxHeld", "DOCX", "https://tenant.feishu.cn/docx/doxHeld", searchEdited),
+					searchUnitOf("DOC", "dox000000000022xxxxxxxxxxxx", "DOCX", "https://tenant.feishu.cn/docx/dox000000000022xxxxxxxxxxxx", searchEdited),
 				}})
 			case "fresh_doc_2":
 				writeData(w, map[string]any{"res_units": []any{
-					searchUnitOf("DOC", "doxFresh", "DOCX", "https://tenant.feishu.cn/docx/doxFresh", searchEdited),
+					searchUnitOf("DOC", "dox000000000021xxxxxxxxxxxx", "DOCX", "https://tenant.feishu.cn/docx/dox000000000021xxxxxxxxxxxx", searchEdited),
 				}})
 			default:
 				t.Errorf("unexpected docs page_token %q", page)
 				writeData(w, map[string]any{"res_units": []any{}})
 			}
 		})
-		docxDoc(f, "doxHeld", 2, "held body")
-		docxDoc(f, "doxFresh", 1, "fresh body")
+		docxDoc(f, "dox000000000022xxxxxxxxxxxx", 2, "held body")
+		docxDoc(f, "dox000000000021xxxxxxxxxxxx", 1, "fresh body")
 
 		s := newTestSyncer(t, clk)
 		b := binding(f, "primary~a1", larksyncwire.TierDocs)
 		idx := newMemIndex()
-		idx.recs[larksyncwire.KeyDoc+"doxHeld"] = larksyncwire.IndexRecord{
-			Key:      larksyncwire.KeyDoc + "doxHeld",
+		idx.recs[larksyncwire.KeyDoc+"dox000000000022xxxxxxxxxxxx"] = larksyncwire.IndexRecord{
+			Key:      larksyncwire.KeyDoc + "dox000000000022xxxxxxxxxxxx",
 			Kind:     recDoc,
 			Revision: 2,
 			BodyHash: hashOf("held body"),
@@ -1287,14 +1287,14 @@ func TestDocSearchRecoversFromExpiredPageToken(t *testing.T) {
 		if want := []string{"stale_doc_tok", "", "fresh_doc_2"}; !slices.Equal(openPages, want) {
 			t.Errorf("doc_search page_tokens = %v, want %v", openPages, want)
 		}
-		if c := f.count("/open-apis/docx/v1/documents/doxHeld/blocks"); c != 0 {
-			t.Errorf("already-indexed doxHeld blocks read %d times, want 0", c)
+		if c := f.count("/open-apis/docx/v1/documents/dox000000000022xxxxxxxxxxxx/blocks"); c != 0 {
+			t.Errorf("already-indexed dox000000000022xxxxxxxxxxxx blocks read %d times, want 0", c)
 		}
-		if _, dup := docByKey(res.Docs, larksyncwire.KeyDoc+"doxHeld"); dup {
-			t.Error("already-indexed doxHeld was handed over again")
+		if _, dup := docByKey(res.Docs, larksyncwire.KeyDoc+"dox000000000022xxxxxxxxxxxx"); dup {
+			t.Error("already-indexed dox000000000022xxxxxxxxxxxx was handed over again")
 		}
-		if d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxFresh"); !ok || d.Body != "fresh body" {
-			t.Fatalf("doxFresh = %+v (ok=%v), want delivered", d, ok)
+		if d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"dox000000000021xxxxxxxxxxxx"); !ok || d.Body != "fresh body" {
+			t.Fatalf("dox000000000021xxxxxxxxxxxx = %+v (ok=%v), want delivered", d, ok)
 		}
 		if prog := searchCursor(t, res.Cursors[larksyncwire.ResDocSearch]); !prog.Done || prog.Page != "" {
 			t.Fatalf("cursor = %+v, want done with empty page", prog)
@@ -1478,7 +1478,7 @@ func TestDocSearchIncrementalPageCapMarksPartialAndResumes(t *testing.T) {
 			seen = append(seen, fmt.Sprintf("%s:%d..%d:%s", mode, ws, we, page))
 			if mode == "creator" {
 				writeData(w, map[string]any{"res_units": []any{
-					searchUnitOf("DOC", "doxCreated", "DOCX", "https://tenant.feishu.cn/docx/doxCreated", createdEdited),
+					searchUnitOf("DOC", "dox000000000009xxxxxxxxxxxx", "DOCX", "https://tenant.feishu.cn/docx/dox000000000009xxxxxxxxxxxx", createdEdited),
 				}})
 				return
 			}
@@ -1505,7 +1505,7 @@ func TestDocSearchIncrementalPageCapMarksPartialAndResumes(t *testing.T) {
 			docxDoc(f, fmt.Sprintf("doxP%d", i), 1, fmt.Sprintf("body %d", i))
 		}
 		docxDoc(f, "doxOverflow", 1, "overflow body")
-		docxDoc(f, "doxCreated", 1, "created body")
+		docxDoc(f, "dox000000000009xxxxxxxxxxxx", 1, "created body")
 
 		s := newTestSyncer(t, clk)
 		b := binding(f, "primary~a1", larksyncwire.TierDocs)
@@ -1527,8 +1527,8 @@ func TestDocSearchIncrementalPageCapMarksPartialAndResumes(t *testing.T) {
 		if _, ok := docByKey(res1.Docs, larksyncwire.KeyDoc+"doxOverflow"); ok {
 			t.Fatal("doxOverflow should not have been fetched in run 1")
 		}
-		if _, ok := docByKey(res1.Docs, larksyncwire.KeyDoc+"doxCreated"); ok {
-			t.Fatal("doxCreated should not have been fetched in run 1")
+		if _, ok := docByKey(res1.Docs, larksyncwire.KeyDoc+"dox000000000009xxxxxxxxxxxx"); ok {
+			t.Fatal("dox000000000009xxxxxxxxxxxx should not have been fetched in run 1")
 		}
 		prog1 := searchCursor(t, res1.Cursors[larksyncwire.ResDocSearch])
 		if !prog1.Done || prog1.Since != prevSince.Unix() || prog1.Started != testNow.Unix() || prog1.Phase != 0 || prog1.Page != fmt.Sprintf("p%d", totalOpenPages) {
@@ -1545,8 +1545,8 @@ func TestDocSearchIncrementalPageCapMarksPartialAndResumes(t *testing.T) {
 		if d, ok := docByKey(res2.Docs, larksyncwire.KeyDoc+"doxOverflow"); !ok || d.Body != "overflow body" {
 			t.Fatalf("doxOverflow = %+v (ok=%v), want delivered in run 2", d, ok)
 		}
-		if d, ok := docByKey(res2.Docs, larksyncwire.KeyDoc+"doxCreated"); !ok || d.Body != "created body" {
-			t.Fatalf("doxCreated = %+v (ok=%v), want delivered in run 2", d, ok)
+		if d, ok := docByKey(res2.Docs, larksyncwire.KeyDoc+"dox000000000009xxxxxxxxxxxx"); !ok || d.Body != "created body" {
+			t.Fatalf("dox000000000009xxxxxxxxxxxx = %+v (ok=%v), want delivered in run 2", d, ok)
 		}
 		wantWindow := fmt.Sprintf("%d..%d", prevSince.Add(-editOverlap).Unix(), testNow.Unix())
 		wantRun2 := []string{
@@ -1577,7 +1577,7 @@ func TestDocSearchIncrementalPageCapMarksPartialAndResumes(t *testing.T) {
 			seen = append(seen, fmt.Sprintf("%s:%d..%d:%s", mode, ws, we, page))
 			if mode == "creator" {
 				writeData(w, map[string]any{"res_units": []any{
-					searchUnitOf("DOC", "doxCreated", "DOCX", "https://tenant.feishu.cn/docx/doxCreated", createdEdited),
+					searchUnitOf("DOC", "dox000000000009xxxxxxxxxxxx", "DOCX", "https://tenant.feishu.cn/docx/dox000000000009xxxxxxxxxxxx", createdEdited),
 				}})
 				return
 			}
@@ -1598,7 +1598,7 @@ func TestDocSearchIncrementalPageCapMarksPartialAndResumes(t *testing.T) {
 		for i := 1; i <= docSearchIncPages; i++ {
 			docxDoc(f, fmt.Sprintf("doxExact%d", i), 1, fmt.Sprintf("exact body %d", i))
 		}
-		docxDoc(f, "doxCreated", 1, "created body")
+		docxDoc(f, "dox000000000009xxxxxxxxxxxx", 1, "created body")
 
 		s := newTestSyncer(t, clk)
 		b := binding(f, "primary~a1", larksyncwire.TierDocs)
@@ -1628,8 +1628,8 @@ func TestDocSearchIncrementalPageCapMarksPartialAndResumes(t *testing.T) {
 		if err != nil || len(res2.Errors) != 0 || res2.Partial {
 			t.Fatalf("run 2: err=%v errors=%+v partial=%v", err, res2.Errors, res2.Partial)
 		}
-		if d, ok := docByKey(res2.Docs, larksyncwire.KeyDoc+"doxCreated"); !ok || d.Body != "created body" {
-			t.Fatalf("doxCreated = %+v (ok=%v), want delivered in run 2", d, ok)
+		if d, ok := docByKey(res2.Docs, larksyncwire.KeyDoc+"dox000000000009xxxxxxxxxxxx"); !ok || d.Body != "created body" {
+			t.Fatalf("dox000000000009xxxxxxxxxxxx = %+v (ok=%v), want delivered in run 2", d, ok)
 		}
 		wantWindow := fmt.Sprintf("%d..%d", prevSince.Add(-editOverlap).Unix(), testNow.Unix())
 		wantRun2 := []string{fmt.Sprintf("creator:%s:", wantWindow)}

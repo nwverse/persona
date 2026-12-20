@@ -89,6 +89,30 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		late bool // stored with a later message of the owner's: older than lines written before it
 	}
 	var picks []pick
+	// replayDocs de-duplicates links seen on duplicate or replayed messages in this batch. Such messages do not go
+	// through buildLine (their body is not written again), but a replay is a live sighting too: an older archive or a
+	// cross-source alignment may not have created the document stub.
+	replayDocs := map[string]struct{}{}
+	noteReplayDocs := func(m SourceMessage) {
+		if !strings.Contains(m.Text, "http") {
+			return
+		}
+		if selecting {
+			d := sel.Evaluate(ret, facts, MessageFactsOf(m))
+			if !d.Store || m.At.Before(e.CutoffFor(d.Days)) {
+				return
+			}
+		} else if m.At.Before(cut) {
+			return
+		}
+		for _, u := range messageDocLinks(m.Text) {
+			if _, done := replayDocs[u]; done {
+				continue
+			}
+			replayDocs[u] = struct{}{}
+			e.noteDoc(u, c, m.At)
+		}
+	}
 	// dups: messages another source already archived (Engine.Align), by ID: received, never written.
 	var dups map[string]time.Time
 	// repairs: already-received larksync messages arriving with a resolved SenderName to backfill pre-#15486 "?:" lines.
@@ -100,6 +124,7 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 			return 0, err
 		}
 		if _, seen := r.IDs[m.ID]; m.ID != "" && seen {
+			noteReplayDocs(m)
 			if exists && syncSource(src) && !m.Mine && strings.TrimSpace(m.SenderName) != "" {
 				if lr, hasLine := r.Lines[m.ID]; hasLine && !lr.Mine && lr.Hash != "" {
 					repairs = append(repairs, m)
@@ -113,6 +138,7 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 			continue
 		}
 		if e.Align != nil && e.Align(src, sc, m) {
+			noteReplayDocs(m)
 			if m.ID != "" {
 				if dups == nil {
 					dups = map[string]time.Time{}
@@ -123,6 +149,9 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		}
 		if selecting && span > 0 {
 			if idx, wm, ok := win.lookup(m.ID); ok {
+				if wm.Stored {
+					noteReplayDocs(m)
+				}
 				if wm.Stored || !(m.ReactionsUpdated || len(m.Reactions) > 0) {
 					continue
 				}
@@ -202,6 +231,7 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 			continue
 		}
 		if _, seen := r.IDs[m.ID]; m.ID != "" && seen {
+			noteReplayDocs(m)
 			continue
 		}
 		l := e.buildLine(ctx, src.Download, c, m, false, p.d.AttachmentDays)

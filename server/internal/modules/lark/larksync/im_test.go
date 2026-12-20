@@ -521,9 +521,9 @@ func TestMessageTextByType(t *testing.T) {
 	}{
 		{"text with a mention", msg("text", map[string]string{"text": "hi @_user_1"}, map[string]string{"key": "@_user_1", "name": "Alex"}), "hi @Alex", nil},
 		{"post", msg("post", map[string]any{"zh_cn": map[string]any{"title": "Plan", "content": []any{
-			[]any{map[string]any{"tag": "text", "text": "see "}, map[string]any{"tag": "a", "text": "doc", "href": "https://x.feishu.cn/docx/doxA"}},
+			[]any{map[string]any{"tag": "text", "text": "see "}, map[string]any{"tag": "a", "text": "doc", "href": "https://x.feishu.cn/docx/dox000000000004xxxxxxxxxxxx"}},
 			[]any{map[string]any{"tag": "at", "user_name": "Sam"}, map[string]any{"tag": "img", "image_key": "img_1"}},
-		}}}), "Plan\nsee doc (https://x.feishu.cn/docx/doxA)\n@Sam[image]", []larksyncwire.Attachment{{Ref: "img_1", Kind: "image"}}},
+		}}}), "Plan\nsee doc (https://x.feishu.cn/docx/dox000000000004xxxxxxxxxxxx)\n@Sam[image]", []larksyncwire.Attachment{{Ref: "img_1", Kind: "image"}}},
 		{"image", msg("image", map[string]string{"image_key": "img_2"}), "[image]", []larksyncwire.Attachment{{Ref: "img_2", Kind: "image"}}},
 		{"file", msg("file", map[string]string{"file_key": "file_1", "file_name": "a.pdf"}), "[file a.pdf]", []larksyncwire.Attachment{{Ref: "file_1", Name: "a.pdf", Kind: "file"}}},
 		{"card", msg("interactive", map[string]any{"header": map[string]any{"title": map[string]any{"content": "Alert"}}, "elements": []any{map[string]any{"tag": "div", "text": map[string]any{"content": "disk full"}}}}), "Alert\ndisk full", nil},
