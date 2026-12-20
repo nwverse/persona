@@ -132,31 +132,43 @@ function barePersonaToolName(rawName: unknown): string {
 }
 
 function hasDuplicateTopLevelKey(raw: string): boolean {
-  const seen = new Set<string>();
-  let depth = 0;
-  let expectKey = true;
+  const containerStack: string[] = [];
+  const keyStack: Set<string>[] = [];
+  let expectKey = false;
   const re = new RegExp(JSON_TOKEN_RE.source, 'g');
   let m: RegExpExecArray | null = re.exec(raw);
   while (m !== null) {
     const tok = m[0];
-    if (tok === '{' || tok === '[') {
-      depth++;
-      if (depth === 1) expectKey = true;
-    } else if (tok === '}' || tok === ']') {
-      depth--;
-    } else if (tok === ',' && depth === 1) {
+    if (tok === '{') {
+      containerStack.push('{');
+      keyStack.push(new Set<string>());
       expectKey = true;
-    } else if (tok === ':' && depth === 1) {
+    } else if (tok === '[') {
+      containerStack.push('[');
       expectKey = false;
-    } else if (depth === 1 && expectKey && tok[0] === '"') {
+    } else if (tok === '}') {
+      if (containerStack.length === 0 || containerStack[containerStack.length - 1] !== '{') return true;
+      containerStack.pop();
+      keyStack.pop();
+      expectKey = false;
+    } else if (tok === ']') {
+      if (containerStack.length === 0 || containerStack[containerStack.length - 1] !== '[') return true;
+      containerStack.pop();
+      expectKey = false;
+    } else if (tok === ',') {
+      expectKey = containerStack.length > 0 && containerStack[containerStack.length - 1] === '{';
+    } else if (tok === ':') {
+      expectKey = false;
+    } else if (expectKey && containerStack.length > 0 && containerStack[containerStack.length - 1] === '{' && tok[0] === '"') {
       let key: string;
       try {
         key = JSON.parse(tok) as string;
       } catch (_) {
         return true;
       }
-      if (seen.has(key)) return true;
-      seen.add(key);
+      const currentKeys = keyStack[keyStack.length - 1];
+      if (currentKeys.has(key)) return true;
+      currentKeys.add(key);
       expectKey = false;
     }
     m = re.exec(raw);
@@ -409,10 +421,43 @@ function matchClosingContextTagEnd(raw: string, pos: number, tag: string): numbe
   return i < raw.length && raw[i] === '>' ? i + 1 : -1;
 }
 
+const OTHER_OPEN_TAG_RE: RegExp = /^<([a-zA-Z][a-zA-Z0-9_-]*)(?=[\s>/])/;
+
+interface ClosingContextTagMatch {
+  readonly tag: string;
+  readonly end: number;
+}
+
+function matchAnyClosingContextTag(raw: string, pos: number): ClosingContextTagMatch | undefined {
+  for (let i = 0; i < CONTEXT_TAG_NAMES.length; i++) {
+    const tag = CONTEXT_TAG_NAMES[i];
+    const end = matchClosingContextTagEnd(raw, pos, tag);
+    if (end >= 0) return { tag: tag, end: end };
+  }
+  return undefined;
+}
+
+function findOtherOpeningTagEnd(raw: string, pos: number): number {
+  const m = OTHER_OPEN_TAG_RE.exec(raw.slice(pos, Math.min(raw.length, pos + 64)));
+  if (!m) return -1;
+  const tagName = m[1];
+  const attrStart = pos + 1 + tagName.length;
+  const openEnd = findClosingAngleQuoteAware(raw, attrStart);
+  if (openEnd < 0) return -1;
+  let attrs = raw.slice(attrStart, openEnd);
+  const trimmedAttrs = attrs.trimEnd();
+  if (trimmedAttrs.endsWith('/')) {
+    attrs = trimmedAttrs.slice(0, -1);
+  }
+  if (classifyContextAttrs(attrs) === 'invalid') return -1;
+  return openEnd + 1;
+}
+
 function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBlockParse {
   let pos = offset;
   while (pos < raw.length && /\s/.test(raw[pos])) pos++;
   if (pos >= raw.length) return { status: 'none' };
+  if (matchAnyClosingContextTag(raw, pos)) return { status: 'invalid' };
   const tag = matchContextTagNameAt(raw, pos);
   if (!tag) return { status: 'none' };
   const attrStart = pos + 1 + tag.length;
@@ -422,14 +467,12 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
   if (attrKind === 'invalid') return { status: 'invalid' };
   const bodyStart = openEnd + 1;
   let scan = bodyStart;
-  let depth = 1;
-  while (scan < raw.length) {
-    const nextLt = raw.indexOf('<', scan);
-    if (nextLt < 0) return { status: 'invalid' };
-    const closeEnd = matchClosingContextTagEnd(raw, nextLt, tag);
-    if (closeEnd >= 0) {
-      depth--;
-      if (depth === 0) {
+  if (attrKind === 'message-source') {
+    while (scan < raw.length) {
+      const nextLt = raw.indexOf('<', scan);
+      if (nextLt < 0) return { status: 'invalid' };
+      const closeEnd = matchClosingContextTagEnd(raw, nextLt, tag);
+      if (closeEnd >= 0) {
         let nextOffset = closeEnd;
         while (nextOffset < raw.length && /\s/.test(raw[nextOffset])) nextOffset++;
         return {
@@ -439,16 +482,46 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
           nextOffset: nextOffset
         };
       }
-      scan = closeEnd;
+      scan = nextLt + 1;
+    }
+    return { status: 'invalid' };
+  }
+  const tagStack: string[] = [tag];
+  while (scan < raw.length) {
+    const nextLt = raw.indexOf('<', scan);
+    if (nextLt < 0) return { status: 'invalid' };
+    const closing = matchAnyClosingContextTag(raw, nextLt);
+    if (closing) {
+      if (tagStack[tagStack.length - 1] !== closing.tag) return { status: 'invalid' };
+      tagStack.pop();
+      if (tagStack.length === 0) {
+        let nextOffset = closing.end;
+        while (nextOffset < raw.length && /\s/.test(raw[nextOffset])) nextOffset++;
+        return {
+          status: 'block',
+          attrKind: attrKind,
+          body: raw.slice(bodyStart, nextLt),
+          nextOffset: nextOffset
+        };
+      }
+      scan = closing.end;
       continue;
     }
-    if (attrKind === 'other-context' && matchContextTagNameAt(raw, nextLt) === tag) {
-      const nestedOpenEnd = findClosingAngleQuoteAware(raw, nextLt + 1 + tag.length);
-      if (nestedOpenEnd >= 0) {
-        depth++;
-        scan = nestedOpenEnd + 1;
-        continue;
+    const nestedTag = matchContextTagNameAt(raw, nextLt);
+    if (nestedTag) {
+      const nestedAttrStart = nextLt + 1 + nestedTag.length;
+      const nestedOpenEnd = findClosingAngleQuoteAware(raw, nestedAttrStart);
+      if (nestedOpenEnd < 0 || classifyContextAttrs(raw.slice(nestedAttrStart, nestedOpenEnd)) === 'invalid') {
+        return { status: 'invalid' };
       }
+      tagStack.push(nestedTag);
+      scan = nestedOpenEnd + 1;
+      continue;
+    }
+    const otherEnd = findOtherOpeningTagEnd(raw, nextLt);
+    if (otherEnd >= 0) {
+      scan = otherEnd;
+      continue;
     }
     scan = nextLt + 1;
   }
@@ -496,7 +569,9 @@ function extractLeadingMessageSource(raw: string | undefined): LeadingMessageSou
     if (block.status === 'invalid') return { found: true };
     if (block.attrKind === 'message-source') {
       try {
-        const parsed: unknown = JSON.parse((block.body || '').trim());
+        const body = (block.body || '').trim();
+        if (!body.startsWith('{') || hasDuplicateTopLevelKey(body)) return { found: true };
+        const parsed: unknown = JSON.parse(body);
         if (!isPlainRecord(parsed)) return { found: true };
         const author = parsed['author'];
         const kindRaw = parsed['kind'];
