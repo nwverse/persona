@@ -5,7 +5,7 @@ import "testing"
 // Moved verbatim from server/internal/node/codex_takeover_activate_unix_test.go
 // (#33387, W10-1a3): ComposerQuitReady is the node-free rule behind the
 // node codexQuitComposer shim. The table keeps every screen assertion.
-func TestComposerQuitReadyUnknownViewOrDraft(t *testing.T) {
+func TestCodexTakeoverNeverQuitsAnUnknownViewOrDraft(t *testing.T) {
 	for _, text := range []string{
 		"",
 		"ordinary shell $",
