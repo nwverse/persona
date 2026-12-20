@@ -98,9 +98,7 @@ func TestGatedCommandOnlyWithTheSkill(t *testing.T) {
 
 // zsh precommand modifiers must not hide a gated call, and emulate -c is opaque when its code names a gate.
 
-
 // Every ex write is confirmed: followed ones by their calls, the rest whole through olWriteRe.
-
 
 // Every assistant process learns its conversation's space from its trusted directory, so a command meant for the
 // health space alone need not trust its working directory, which a `cd` changes (#6003).
@@ -126,7 +124,6 @@ func TestAssistantProcessKnowsItsSpace(t *testing.T) {
 		}
 	}
 }
-
 
 // Full access can approve classified calls. Mixed scripts still cannot obtain
 // proxy grants, and explicit denials and credential protection take precedence.

@@ -1,19 +1,17 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	larkgate "github.com/nwverse/persona/server/internal/larkgate"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // spaceMain is PERSONA_SPACE outside any space: the assistant's main conversations and the ones beside them.
@@ -27,6 +25,7 @@ func assistantSpace(cwd string) string {
 	}
 	return spaceMain
 }
+
 // assistantLarkEnv puts the skills in the assistant's directory (the user's from ~/.persona/skills, linked, the
 // built-in ones and the plugins', assistantskills) and gives its process what its gated commands need: each gate's
 // command on PATH (a wrapper running the skill's script, when the skill is there) and its env. A gate with Auth keeps
@@ -217,19 +216,7 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 }
 
 // Only the two historical Persona headers identify a managed lark-cli script.
-func removeLarkCLIWrapper(path string) {
-	b, err := os.ReadFile(path)
-	if err != nil || bytes.IndexByte(b, 0) >= 0 || !utf8.Valid(b) {
-		return
-	}
-	for line := range bytes.Lines(b) {
-		if bytes.HasPrefix(line, []byte("# lark-cli as manager.json")) ||
-			bytes.HasPrefix(line, []byte("# lark-cli runtime approval; not a credential sandbox.")) {
-			_ = os.Remove(path)
-			return
-		}
-	}
-}
+func removeLarkCLIWrapper(path string) { larkgate.RemoveLegacyLarkCLIWrapper(path) }
 
 // gateWrapperMark / legacyWrapperMark are defined with the shared wrapper rules
 // in larkgate_usage.go (W10-1d2) and re-exported from internal/larkgate.

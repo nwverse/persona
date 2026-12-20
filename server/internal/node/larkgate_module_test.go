@@ -6,7 +6,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // needsLarkGate skips tests of Feishu/Lark-specific lark-cli gate rules when the build leaves out the lark module
@@ -42,7 +41,5 @@ func larkCLIActor(args []string) string {
 // TestOpenAPIIMHTTPWriteRequiresConfirmationWithoutLark keeps the OpenAPI IM write boundary in core.
 // This test runs in every build tag matrix, so it also covers builds that exclude the lark module entirely.
 
-
 // TestLarkGateDisabledDegradesCleanly verifies that with the lark module switched off (or omitted by build tags),
 // generic proto.CommandGate rules and boundaries keep working identically while lark-cli calls fail closed.
-

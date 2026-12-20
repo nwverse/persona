@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
-	larkgate "github.com/nwverse/persona/server/internal/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -333,4 +332,43 @@ func TestLarkDownloadPolicyMatrix(t *testing.T) {
 	})
 }
 
-
+// TestLarkDownloadCaseFoldedStartupPathsViaNode keeps the *Node gate outcome
+// coverage for case-folded startup/LaunchAgents output paths. The pure path
+// predicates live in internal/larkgate's relocated
+// TestLarkDownloadTargetHardening table (W10-1d2).
+func TestLarkDownloadCaseFoldedStartupPathsViaNode(t *testing.T) {
+	needsLarkGate(t)
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("requires Unix path ownership and permission checks")
+	}
+	const dl = `lark-cli im +messages-resources-download --message-id om_1 --file-key img_1 --type image`
+	n, fh, _, work := newDownloadPolicyTestNode(t, proto.CommandGatePolicy{AllowLocalDownloadPaths: true}, proto.ModeDefault)
+	for _, tc := range []struct {
+		name string
+		out  string
+	}{
+		{"upper .CONFIG", "~/.CONFIG/git/config"},
+		{"mixed .Config", "~/.Config/app/settings.json"},
+		{"upper .LOCAL/bin", "~/.LOCAL/bin/git"},
+		{"mixed .local/BIN", "~/.local/BIN/git"},
+		{"upper .LOCAL/BIN", "~/.LOCAL/BIN/tool"},
+		{"macOS LaunchAgents", "~/Library/LaunchAgents/com.example.agent.plist"},
+		{"lowercase launchagents", "~/library/launchagents/com.example.agent.plist"},
+		{"upper LIBRARY LaunchAgents", "~/LIBRARY/LaunchAgents/com.example.agent.plist"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(fh.interactions())
+			res, err := n.larkCheckOutcome(context.Background(), testThread, work, dl+" --output "+tc.out,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.decision == "allow" {
+				t.Fatalf("%s (%s) was auto-allowed; want confirm or deny", tc.name, tc.out)
+			}
+			if len(fh.interactions()) == before && res.decision != "deny" {
+				t.Fatalf("%s (%s): decision=%q with no card", tc.name, tc.out, res.decision)
+			}
+		})
+	}
+}

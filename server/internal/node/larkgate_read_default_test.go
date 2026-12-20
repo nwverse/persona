@@ -55,7 +55,6 @@ func TestCommandGateReadsDoNotConfirmButWritesKeepTheirActionCard(t *testing.T) 
 	}
 }
 
-
 func TestCommandGateDeletionGETAndHEADStillConfirm(t *testing.T) {
 	for _, mode := range []string{proto.ModeDefault, proto.ModeBypass} {
 		for _, method := range []string{http.MethodGet, http.MethodHead} {

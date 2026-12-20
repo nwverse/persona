@@ -2,19 +2,12 @@ package node
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/proto"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
-	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestLarkCheckProducesCleanGatewayCardSummary(t *testing.T) {
