@@ -2,6 +2,7 @@ package archguard
 
 import (
 	"bytes"
+	_ "embed"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -15,14 +16,31 @@ import (
 	"testing"
 )
 
+//go:embed testdata/test_goroutine_join_exemptions_baseline.txt
+var testGoroutineJoinExemptionsBaseline string
+
+func parseGoroutineJoinExemptions(raw string) map[string]int {
+	out := map[string]int{}
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		out[trimmed]++
+	}
+	return out
+}
+
 // TestTestGoroutinesAreJoined guards against test goroutines calling t.Error/t.Fatal/t.Fail/t.Log/t.Skip
 // without synchronizing with the enclosing test (via WaitGroup.Wait, channel receive, defer, t.Cleanup,
 // testing/synctest.Test, a caller-owned parameter/receiver handle, a same-file helper wait method, returning
-// the synchronization handle, or an explicit `// test-goroutine-join: <reason>` exemption). An unjoined
-// goroutine that reports after its test returns panics the whole test binary ("Fail/Log in goroutine after
-// Test... has completed") and hides every later test.
+// the synchronization handle, or a registry-backed `// test-goroutine-join: <reason>` exemption listed in
+// testdata/test_goroutine_join_exemptions_baseline.txt). An unjoined goroutine that reports after its test
+// returns panics the whole test binary ("Fail/Log in goroutine after Test... has completed") and hides every
+// later test.
 func TestTestGoroutinesAreJoined(t *testing.T) {
 	serverRoot := filepath.Join("..", "..")
+	exemptions := parseGoroutineJoinExemptions(testGoroutineJoinExemptionsBaseline)
 	var violations []string
 	err := filepath.WalkDir(serverRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -55,11 +73,19 @@ func TestTestGoroutinesAreJoined(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		violations = append(violations, unjoinedTestGoroutines(fset, file, filepath.ToSlash(rel))...)
+		violations = append(violations, unjoinedTestGoroutinesWithExemptions(fset, file, filepath.ToSlash(rel), exemptions)...)
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for key, unused := range exemptions {
+		if unused > 0 {
+			violations = append(violations, fmt.Sprintf(
+				"Violated: RULE test-goroutine-join stale exemption %s (%d unused) in server/internal/archguard/testdata/test_goroutine_join_exemptions_baseline.txt. Fix: Drop unused entries so the baseline only shrinks.",
+				key, unused,
+			))
+		}
 	}
 	sort.Strings(violations)
 	for _, v := range violations {
@@ -109,21 +135,144 @@ type methodFieldWaits struct {
 	channels   map[string]bool
 }
 
-func collectFileMethodWaits(file *ast.File) map[string]methodFieldWaits {
-	methods := map[string]methodFieldWaits{}
+type fileMethodWaits struct {
+	byType     map[string]map[string]methodFieldWaits
+	methodDefs map[string]map[string]bool
+}
+
+func exprTypeName(expr ast.Expr) string {
+	for {
+		switch e := expr.(type) {
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.UnaryExpr:
+			if e.Op == token.AND {
+				expr = e.X
+			} else {
+				return ""
+			}
+		case *ast.CompositeLit:
+			expr = e.Type
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.Ident:
+			return e.Name
+		case *ast.CallExpr:
+			if id, ok := e.Fun.(*ast.Ident); ok && id.Name == "new" && len(e.Args) == 1 {
+				expr = e.Args[0]
+				continue
+			}
+			return ""
+		default:
+			return ""
+		}
+	}
+}
+
+func fieldTypes(fields *ast.FieldList) map[string]string {
+	out := map[string]string{}
+	if fields == nil {
+		return out
+	}
+	for _, f := range fields.List {
+		tName := exprTypeName(f.Type)
+		if tName == "" {
+			continue
+		}
+		for _, n := range f.Names {
+			if n.Name != "" && n.Name != "_" {
+				out[n.Name] = tName
+			}
+		}
+	}
+	return out
+}
+
+func collectLocalVarTypes(body *ast.BlockStmt, base map[string]string) map[string]string {
+	out := make(map[string]string, len(base))
+	for k, v := range base {
+		out[k] = v
+	}
+	if body == nil {
+		return out
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if _, isGo := n.(*ast.GoStmt); isGo {
+			return false
+		}
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			if len(node.Lhs) == len(node.Rhs) {
+				for i, lhs := range node.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+						if tName := exprTypeName(node.Rhs[i]); tName != "" {
+							out[id.Name] = tName
+						}
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			tName := exprTypeName(node.Type)
+			for i, id := range node.Names {
+				if id.Name == "_" {
+					continue
+				}
+				resolved := tName
+				if resolved == "" && i < len(node.Values) {
+					resolved = exprTypeName(node.Values[i])
+				}
+				if resolved != "" {
+					out[id.Name] = resolved
+				}
+			}
+		}
+		return true
+	})
+	return out
+}
+
+func collectFileMethodWaits(file *ast.File) fileMethodWaits {
+	fm := fileMethodWaits{
+		byType:     map[string]map[string]methodFieldWaits{},
+		methodDefs: map[string]map[string]bool{},
+	}
+	// First record every receiver type that declares each method name so cross-type collisions stay unambiguous.
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv == nil || len(fn.Recv.List) == 0 {
+			continue
+		}
+		recvType := exprTypeName(fn.Recv.List[0].Type)
+		if recvType == "" {
+			continue
+		}
+		if fm.methodDefs[fn.Name.Name] == nil {
+			fm.methodDefs[fn.Name.Name] = map[string]bool{}
+		}
+		fm.methodDefs[fn.Name.Name][recvType] = true
+	}
 	// Two passes resolve one hop of helper-method delegation (e.g., close() calling wait()).
 	for pass := 0; pass < 2; pass++ {
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Recv == nil || fn.Body == nil {
+			if !ok || fn.Recv == nil || fn.Body == nil || len(fn.Recv.List) == 0 {
 				continue
 			}
+			recvType := exprTypeName(fn.Recv.List[0].Type)
 			recvNames := paramNames(fn.Recv)
-			if len(recvNames) == 0 {
+			if recvType == "" || len(recvNames) == 0 {
 				continue
 			}
-			w := collectWaitHandles(fn.Body, methods)
-			mw, exists := methods[fn.Name.Name]
+			varTypes := collectLocalVarTypes(fn.Body, fieldTypes(fn.Recv))
+			w := collectWaitHandles(fn.Body, fm, varTypes)
+			if fm.byType[recvType] == nil {
+				fm.byType[recvType] = map[string]methodFieldWaits{}
+			}
+			mw, exists := fm.byType[recvType][fn.Name.Name]
 			if !exists {
 				mw = methodFieldWaits{
 					waitGroups: map[string]bool{},
@@ -154,14 +303,23 @@ func collectFileMethodWaits(file *ast.File) map[string]methodFieldWaits {
 				}
 			}
 			if len(mw.waitGroups) > 0 || len(mw.channels) > 0 {
-				methods[fn.Name.Name] = mw
+				fm.byType[recvType][fn.Name.Name] = mw
 			}
 		}
 	}
-	return methods
+	return fm
 }
 
 func unjoinedTestGoroutines(fset *token.FileSet, file *ast.File, relPath string) []string {
+	return unjoinedTestGoroutinesWithExemptions(
+		fset,
+		file,
+		relPath,
+		parseGoroutineJoinExemptions(testGoroutineJoinExemptionsBaseline),
+	)
+}
+
+func unjoinedTestGoroutinesWithExemptions(fset *token.FileSet, file *ast.File, relPath string, exemptions map[string]int) []string {
 	var out []string
 	st := parseSynctestImport(file)
 	methodWaits := collectFileMethodWaits(file)
@@ -185,7 +343,12 @@ func unjoinedTestGoroutines(fset *token.FileSet, file *ast.File, relPath string)
 				callerHandles[name] = true
 			}
 		}
-		inspectEnclosingFunc(fset, file.Comments, relPath, fn.Body, tVars, callerHandles, st, methodWaits, &out)
+		baseVarTypes := fieldTypes(fn.Type.Params)
+		for k, v := range fieldTypes(fn.Recv) {
+			baseVarTypes[k] = v
+		}
+		funcKey := relPath + ":" + fn.Name.Name
+		inspectEnclosingFunc(fset, file.Comments, relPath, funcKey, fn.Body, tVars, callerHandles, baseVarTypes, st, methodWaits, exemptions, &out)
 	}
 	return out
 }
@@ -241,18 +404,53 @@ func isSynctestCall(call *ast.CallExpr, st synctestImport) bool {
 	return false
 }
 
-func hasValidExemptionDirective(commentText string) bool {
-	text := strings.TrimSpace(commentText)
-	if strings.HasPrefix(text, "//") {
-		text = strings.TrimPrefix(text, "//")
-	} else if strings.HasPrefix(text, "/*") {
-		text = strings.TrimSuffix(strings.TrimPrefix(text, "/*"), "*/")
-	}
-	_, after, ok := strings.Cut(text, "test-goroutine-join:")
-	if !ok {
+func isNonTrivialExemptionReason(reason string) bool {
+	trimmed := strings.TrimSpace(reason)
+	if len(trimmed) < 12 {
 		return false
 	}
-	return strings.TrimSpace(after) != ""
+	fields := strings.Fields(trimmed)
+	if len(fields) < 2 {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, placeholder := range []string{"todo", "fixme", "hack", "wip", "temp", "xxx", "tbd", "none", "n/a"} {
+		if lower == placeholder || strings.HasPrefix(lower, placeholder+" ") || strings.HasPrefix(lower, placeholder+":") {
+			return false
+		}
+	}
+	alphaWords := 0
+	for _, w := range fields {
+		letters := 0
+		for _, r := range w {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+				letters++
+			}
+		}
+		if letters >= 2 {
+			alphaWords++
+		}
+	}
+	return alphaWords >= 2
+}
+
+func hasValidExemptionDirective(commentText string) bool {
+	if strings.ContainsAny(commentText, "\r\n") {
+		return false
+	}
+	text := strings.TrimSpace(commentText)
+	if strings.HasPrefix(text, "//") {
+		text = strings.TrimSpace(strings.TrimPrefix(text, "//"))
+	} else if strings.HasPrefix(text, "/*") && strings.HasSuffix(text, "*/") {
+		text = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(text, "/*"), "*/"))
+	} else {
+		return false
+	}
+	const prefix = "test-goroutine-join:"
+	if !strings.HasPrefix(text, prefix) {
+		return false
+	}
+	return isNonTrivialExemptionReason(strings.TrimPrefix(text, prefix))
 }
 
 func hasGoroutineJoinExemption(fset *token.FileSet, comments []*ast.CommentGroup, goLine int) bool {
@@ -260,16 +458,10 @@ func hasGoroutineJoinExemption(fset *token.FileSet, comments []*ast.CommentGroup
 		if group == nil || len(group.List) == 0 {
 			continue
 		}
-		endLine := fset.Position(group.End()).Line
-		if endLine == goLine-1 {
-			for _, c := range group.List {
-				if hasValidExemptionDirective(c.Text) {
-					return true
-				}
-			}
-		}
 		for _, c := range group.List {
-			if fset.Position(c.Pos()).Line == goLine && hasValidExemptionDirective(c.Text) {
+			startLine := fset.Position(c.Pos()).Line
+			endLine := fset.Position(c.End()).Line
+			if startLine == endLine && (startLine == goLine-1 || startLine == goLine) && hasValidExemptionDirective(c.Text) {
 				return true
 			}
 		}
@@ -283,16 +475,20 @@ func inspectEnclosingFunc(
 	fset *token.FileSet,
 	comments []*ast.CommentGroup,
 	relPath string,
+	funcKey string,
 	body *ast.BlockStmt,
 	tVars map[string]bool,
 	callerHandles map[string]bool,
+	baseVarTypes map[string]string,
 	st synctestImport,
-	methodWaits map[string]methodFieldWaits,
+	methodWaits fileMethodWaits,
+	exemptions map[string]int,
 	out *[]string,
 ) {
-	waits := collectWaitHandles(body, methodWaits)
-	var walk func(n ast.Node, scopeTVars map[string]bool, scopeCallerHandles map[string]bool, enclosingWaits waitHandles)
-	walk = func(n ast.Node, scopeTVars map[string]bool, scopeCallerHandles map[string]bool, enclosingWaits waitHandles) {
+	rootVarTypes := collectLocalVarTypes(body, baseVarTypes)
+	waits := collectWaitHandles(body, methodWaits, rootVarTypes)
+	var walk func(n ast.Node, scopeTVars map[string]bool, scopeCallerHandles map[string]bool, scopeVarTypes map[string]string, enclosingWaits waitHandles)
+	walk = func(n ast.Node, scopeTVars map[string]bool, scopeCallerHandles map[string]bool, scopeVarTypes map[string]string, enclosingWaits waitHandles) {
 		if n == nil {
 			return
 		}
@@ -316,9 +512,17 @@ func inspectEnclosingFunc(
 				childTVars[name] = true
 				delete(childCallerHandles, name)
 			}
-			childWaits := mergeWaitHandles(enclosingWaits, collectWaitHandles(node.Body, methodWaits))
+			childBaseTypes := make(map[string]string, len(scopeVarTypes))
+			for k, v := range scopeVarTypes {
+				childBaseTypes[k] = v
+			}
+			for k, v := range fieldTypes(node.Type.Params) {
+				childBaseTypes[k] = v
+			}
+			childVarTypes := collectLocalVarTypes(node.Body, childBaseTypes)
+			childWaits := mergeWaitHandles(enclosingWaits, collectWaitHandles(node.Body, methodWaits, childVarTypes))
 			for _, stmt := range node.Body.List {
-				walk(stmt, childTVars, childCallerHandles, childWaits)
+				walk(stmt, childTVars, childCallerHandles, childVarTypes, childWaits)
 			}
 			return
 		case *ast.GoStmt:
@@ -337,19 +541,30 @@ func inspectEnclosingFunc(
 			if len(methods) == 0 {
 				return
 			}
-			pos := fset.Position(node.Pos())
-			if hasGoroutineJoinExemption(fset, comments, pos.Line) {
+			signals := collectGoroutineSignals(lit.Body)
+			if signals.joinedBy(enclosingWaits, scopeCallerHandles) {
 				return
 			}
-			signals := collectGoroutineSignals(lit.Body)
-			if !signals.joinedBy(enclosingWaits, scopeCallerHandles) {
+			pos := fset.Position(node.Pos())
+			if hasGoroutineJoinExemption(fset, comments, pos.Line) {
+				if exemptions != nil && exemptions[funcKey] > 0 {
+					exemptions[funcKey]--
+					return
+				}
 				*out = append(*out, fmt.Sprintf(
-					"Violated: RULE test-goroutine-join %s:%d launches an unjoined goroutine calling %s. "+
+					"Violated: RULE test-goroutine-join %s:%d has an unregistered // test-goroutine-join: exemption for an unjoined goroutine calling %s. "+
 						"Fix: Join the goroutine via t.Cleanup (or testkit.Go / wg.Wait / done channel) before the test returns, "+
-						"send errors to a channel checked on the test goroutine, or document an external join with // test-goroutine-join: <reason>.",
-					relPath, pos.Line, strings.Join(methods, ", "),
+						"or register %s in server/internal/archguard/testdata/test_goroutine_join_exemptions_baseline.txt for review.",
+					relPath, pos.Line, strings.Join(methods, ", "), funcKey,
 				))
+				return
 			}
+			*out = append(*out, fmt.Sprintf(
+				"Violated: RULE test-goroutine-join %s:%d launches an unjoined goroutine calling %s. "+
+					"Fix: Join the goroutine via t.Cleanup (or testkit.Go / wg.Wait / done channel) before the test returns, "+
+					"or send errors to a channel checked on the test goroutine.",
+				relPath, pos.Line, strings.Join(methods, ", "),
+			))
 			return
 		}
 		ast.Inspect(n, func(child ast.Node) bool {
@@ -362,14 +577,14 @@ func inspectEnclosingFunc(
 					return false
 				}
 			case *ast.FuncLit, *ast.GoStmt:
-				walk(child, scopeTVars, scopeCallerHandles, enclosingWaits)
+				walk(child, scopeTVars, scopeCallerHandles, scopeVarTypes, enclosingWaits)
 				return false
 			}
 			return true
 		})
 	}
 	for _, stmt := range body.List {
-		walk(stmt, tVars, callerHandles, waits)
+		walk(stmt, tVars, callerHandles, rootVarTypes, waits)
 	}
 }
 
@@ -531,16 +746,27 @@ func mergeWaitHandles(a, b waitHandles) waitHandles {
 	return out
 }
 
-func applyMethodWaits(w *waitHandles, sel *ast.SelectorExpr, methodWaits map[string]methodFieldWaits) {
-	if methodWaits == nil {
-		return
-	}
-	mw, ok := methodWaits[sel.Sel.Name]
-	if !ok {
+func applyMethodWaits(w *waitHandles, sel *ast.SelectorExpr, methodWaits fileMethodWaits, varTypes map[string]string) {
+	if len(methodWaits.byType) == 0 {
 		return
 	}
 	recvKey := exprKey(sel.X)
 	if recvKey == "" {
+		return
+	}
+	methodName := sel.Sel.Name
+	var recvType string
+	if tName, ok := varTypes[recvKey]; ok {
+		recvType = tName
+	} else if defs := methodWaits.methodDefs[methodName]; len(defs) == 1 {
+		for onlyType := range defs {
+			recvType = onlyType
+		}
+	} else {
+		return
+	}
+	mw, ok := methodWaits.byType[recvType][methodName]
+	if !ok {
 		return
 	}
 	for field := range mw.waitGroups {
@@ -554,7 +780,7 @@ func applyMethodWaits(w *waitHandles, sel *ast.SelectorExpr, methodWaits map[str
 // collectWaitHandles finds synchronization handles awaited, received from, passed to t.Cleanup,
 // joined via a same-file helper method, or returned outside any go statement in body. Also resolves
 // the standard Go pattern `go func() { wg.Wait(); close(done) }()` when `done` is awaited in body.
-func collectWaitHandles(body *ast.BlockStmt, methodWaits map[string]methodFieldWaits) waitHandles {
+func collectWaitHandles(body *ast.BlockStmt, methodWaits fileMethodWaits, varTypes map[string]string) waitHandles {
 	w := waitHandles{
 		waitGroups: map[string]bool{},
 		channels:   map[string]bool{},
@@ -605,7 +831,7 @@ func collectWaitHandles(body *ast.BlockStmt, methodWaits map[string]methodFieldW
 						w.waitGroups[key] = true
 					}
 				}
-				applyMethodWaits(&w, sel, methodWaits)
+				applyMethodWaits(&w, sel, methodWaits, varTypes)
 				if sel.Sel.Name == "Cleanup" && len(node.Args) == 1 {
 					// t.Cleanup(wg.Wait) or t.Cleanup(s.wait)
 					if argSel, ok := node.Args[0].(*ast.SelectorExpr); ok {
@@ -614,7 +840,7 @@ func collectWaitHandles(body *ast.BlockStmt, methodWaits map[string]methodFieldW
 								w.waitGroups[key] = true
 							}
 						}
-						applyMethodWaits(&w, argSel, methodWaits)
+						applyMethodWaits(&w, argSel, methodWaits, varTypes)
 					}
 				}
 			}
@@ -643,7 +869,7 @@ func collectWaitHandles(body *ast.BlockStmt, methodWaits map[string]methodFieldW
 				}
 				// Returning a closure that waits on wg/ch (e.g., return func() { <-done }).
 				if lit, ok := res.(*ast.FuncLit); ok {
-					sub := collectWaitHandles(lit.Body, methodWaits)
+					sub := collectWaitHandles(lit.Body, methodWaits, collectLocalVarTypes(lit.Body, varTypes))
 					w = mergeWaitHandles(w, sub)
 				}
 			}
@@ -683,9 +909,10 @@ func exprKey(expr ast.Expr) string {
 
 func TestTestGoroutinesAreJoinedPlanted(t *testing.T) {
 	cases := []struct {
-		name      string
-		src       string
-		wantCount int
+		name       string
+		src        string
+		exemptions map[string]int
+		wantCount  int
 	}{
 		{
 			name: "pre_35665_answerPhoneSettingsCard_unjoined",
@@ -896,7 +1123,7 @@ func (r *runner) start(t *testing.T) {
 			wantCount: 0,
 		},
 		{
-			name: "exemption_comment_above_with_reason",
+			name: "exemption_comment_above_unregistered_is_rejected",
 			src: `package sample
 import "testing"
 func TestExemptAbove(t *testing.T) {
@@ -906,10 +1133,24 @@ func TestExemptAbove(t *testing.T) {
 	}()
 }
 `,
-			wantCount: 0,
+			wantCount: 1,
 		},
 		{
-			name: "exemption_comment_same_line_with_reason",
+			name: "exemption_comment_above_registered_with_reason",
+			src: `package sample
+import "testing"
+func TestExemptAbove(t *testing.T) {
+	// test-goroutine-join: joined via cross-file harness.Close() in t.Cleanup
+	go func() {
+		t.Error("joined externally")
+	}()
+}
+`,
+			exemptions: map[string]int{"internal/sample/sample_test.go:TestExemptAbove": 1},
+			wantCount:  0,
+		},
+		{
+			name: "exemption_comment_same_line_registered_with_reason",
 			src: `package sample
 import "testing"
 func TestExemptInline(t *testing.T) {
@@ -918,7 +1159,59 @@ func TestExemptInline(t *testing.T) {
 	}()
 }
 `,
-			wantCount: 0,
+			exemptions: map[string]int{"internal/sample/sample_test.go:TestExemptInline": 1},
+			wantCount:  0,
+		},
+		{
+			name: "exemption_comment_trivial_reason_is_rejected_even_when_registered",
+			src: `package sample
+import "testing"
+func TestExemptTrivial(t *testing.T) {
+	// test-goroutine-join: x
+	go func() {
+		t.Error("trivial single char")
+	}()
+	go func() { // test-goroutine-join: todo
+		t.Fatal("trivial todo")
+	}()
+}
+`,
+			exemptions: map[string]int{"internal/sample/sample_test.go:TestExemptTrivial": 2},
+			wantCount:  2,
+		},
+		{
+			name: "exemption_comment_substring_and_distant_group_line_rejected_even_when_registered",
+			src: `package sample
+import "testing"
+func TestExemptStrictMatch(t *testing.T) {
+	// do not use test-goroutine-join: fix the leak instead
+	go func() {
+		t.Error("substring comment must not exempt")
+	}()
+	// test-goroutine-join: joined via cross-file harness.Close() in t.Cleanup
+	// unrelated second line
+	// unrelated third line
+	go func() {
+		t.Error("distant line in comment group must not exempt")
+	}()
+}
+`,
+			exemptions: map[string]int{"internal/sample/sample_test.go:TestExemptStrictMatch": 2},
+			wantCount:  2,
+		},
+		{
+			name: "exemption_budget_bounds_multiple_leaks",
+			src: `package sample
+import "testing"
+func TestExemptBudget(t *testing.T) {
+	// test-goroutine-join: joined via cross-file harness.Close() in t.Cleanup
+	go func() { t.Error("first registered") }()
+	// test-goroutine-join: joined via cross-file harness.Close() in t.Cleanup
+	go func() { t.Error("second exceeds budget") }()
+}
+`,
+			exemptions: map[string]int{"internal/sample/sample_test.go:TestExemptBudget": 1},
+			wantCount:  1,
 		},
 		{
 			name: "exemption_comment_without_reason_is_rejected",
@@ -929,6 +1222,23 @@ func TestExemptNoReason(t *testing.T) {
 	go func() {
 		t.Error("missing reason")
 	}()
+}
+`,
+			exemptions: map[string]int{"internal/sample/sample_test.go:TestExemptNoReason": 1},
+			wantCount:  1,
+		},
+		{
+			name: "method_wait_name_collision_across_receiver_types_is_flagged",
+			src: `package sample
+import "testing"
+type A struct{ done chan struct{} }
+func (a *A) Close() { <-a.done }
+type B struct{ done chan struct{} }
+func (b *B) Close() {}
+func TestCollision(t *testing.T) {
+	b := &B{done: make(chan struct{})}
+	go func() { defer close(b.done); t.Error("late on B") }()
+	b.Close()
 }
 `,
 			wantCount: 1,
@@ -986,7 +1296,16 @@ func TestNoTCall(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := unjoinedTestGoroutines(fset, file, "internal/sample/sample_test.go")
+			var got []string
+			if tc.exemptions != nil {
+				copied := make(map[string]int, len(tc.exemptions))
+				for k, v := range tc.exemptions {
+					copied[k] = v
+				}
+				got = unjoinedTestGoroutinesWithExemptions(fset, file, "internal/sample/sample_test.go", copied)
+			} else {
+				got = unjoinedTestGoroutines(fset, file, "internal/sample/sample_test.go")
+			}
 			if len(got) != tc.wantCount {
 				t.Fatalf("got %d violation(s), want %d:\n%s", len(got), tc.wantCount, strings.Join(got, "\n"))
 			}
