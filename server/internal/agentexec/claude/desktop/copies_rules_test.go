@@ -8,7 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func w10ByID(list []proto.Session) map[string]proto.Session {
+func copiesByID(list []proto.Session) map[string]proto.Session {
 	m := map[string]proto.Session{}
 	for _, s := range list {
 		m[s.SessionID] = s
@@ -16,8 +16,8 @@ func w10ByID(list []proto.Session) map[string]proto.Session {
 	return m
 }
 
-func w10RowAliases(s proto.Session) []string { return s.Aliases() }
-func w10RowParent(s proto.Session) string    { return s.ParentAgentID() }
+func rowAliasView(s proto.Session) []string { return s.Aliases() }
+func rowParentView(s proto.Session) string  { return s.ParentAgentID() }
 
 func TestDesktopSessionsTakeTheNewestCopyWithoutOtherWord(t *testing.T) {
 	const (
@@ -71,22 +71,22 @@ func TestFoldDesktopEarlierKeepsWhatItDoesNotOwn(t *testing.T) {
 	shared := rest(now)
 	shared.SetParentAgentID(missing) // a hierarchy the list's copies share
 	list := []proto.Session{shared, rest(old), rest(gap), rest(archivedOld)}
-	got := w10ByID(FoldEarlier(slices.Clone(list), earlier, before, nil))
+	got := copiesByID(FoldEarlier(slices.Clone(list), earlier, before, nil))
 	if _, ok := got[old]; ok || len(got) != 2 {
 		t.Fatalf("rows = %v", got)
 	}
 	if _, ok := got[gap]; !ok {
 		t.Error("an earlier transcript whose session's current one is not listed went: the session would not be listed at all")
 	}
-	if !slices.Equal(w10RowAliases(got[now]), []string{old}) || w10RowParent(got[now]) != missing {
-		t.Errorf("aliases = %v, parent %q", w10RowAliases(got[now]), w10RowParent(got[now]))
+	if !slices.Equal(rowAliasView(got[now]), []string{old}) || rowParentView(got[now]) != missing {
+		t.Errorf("aliases = %v, parent %q", rowAliasView(got[now]), rowParentView(got[now]))
 	}
 	if list[0].Aliases() != nil {
 		t.Error("the aliases were set on the hierarchy another copy of the row shares")
 	}
 	// At rest with no source of its own (a transcript a terminal once took up): it goes as the scan hides it.
 	plain := proto.Session{SessionID: old, Agent: "claude", Status: proto.StatusOffline}
-	if got := w10ByID(FoldEarlier([]proto.Session{rest(now), plain}, earlier, before, nil)); len(got) != 1 {
+	if got := copiesByID(FoldEarlier([]proto.Session{rest(now), plain}, earlier, before, nil)); len(got) != 1 {
 		t.Error("a resting earlier transcript with no source stayed")
 	}
 	for name, s := range map[string]proto.Session{
@@ -97,21 +97,21 @@ func TestFoldDesktopEarlierKeepsWhatItDoesNotOwn(t *testing.T) {
 		"terminal":  {SessionID: old, Agent: "claude", Status: proto.StatusIdle, SourceKind: proto.SourceClaudeTerminal},
 		"blocked":   {SessionID: old, Agent: "claude", Status: proto.StatusBlocked, SourceKind: proto.SourceClaudeDesktop},
 	} {
-		got := w10ByID(FoldEarlier([]proto.Session{rest(now), s}, earlier, before, nil))
+		got := copiesByID(FoldEarlier([]proto.Session{rest(now), s}, earlier, before, nil))
 		if _, ok := got[old]; !ok {
 			t.Errorf("%s: the row went", name)
 		}
-		if len(w10RowAliases(got[now])) != 0 {
+		if len(rowAliasView(got[now])) != 0 {
 			t.Errorf("%s: the session's row names a listed row as an alias", name)
 		}
 	}
-	if got := w10ByID(FoldEarlier([]proto.Session{rest(now), rest(old)}, earlier, before, map[string]bool{old: true})); len(got) != 2 {
+	if got := copiesByID(FoldEarlier([]proto.Session{rest(now), rest(old)}, earlier, before, map[string]bool{old: true})); len(got) != 2 {
 		t.Error("a kept session went")
 	}
 	// A claude of the app still running an earlier transcript only archived sessions ran: running, it is not judged by
 	// the archive (at rest it goes, above).
 	live := proto.Session{SessionID: archivedOld, Agent: "claude", Status: proto.StatusWorking, SourceKind: proto.SourceClaudeDesktop}
-	if got := w10ByID(FoldEarlier([]proto.Session{rest(now), live}, earlier, before, nil)); len(got) != 2 {
+	if got := copiesByID(FoldEarlier([]proto.Session{rest(now), live}, earlier, before, nil)); len(got) != 2 {
 		t.Error("a running claude of an archived session's earlier transcript went")
 	}
 }
