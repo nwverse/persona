@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -78,8 +79,11 @@ func (n *Node) workAgentFirst(ctx context.Context, pane, id, kind, prompt string
 	unlock := n.execution().Writes().Take(id)
 	// A slow eligibility check can finish between the readiness poll and this write.
 	if kind == agyAgent && n.agyPaneIneligible(ctx, pane) {
+		// The tab is already registered. Keep that session as the retry target.
+		n.lostFirst.set(id, i18n.T(i18n.From(ctx), "rpc-errors.agy_eligibility"), time.Now())
 		unlock()
-		return agyEligibilityRefusal(ctx)
+		n.notifySessions()
+		return nil
 	}
 	since := time.Now()
 	if err := n.hostPrompt(ctx, pane, prompt); err != nil {
@@ -108,7 +112,7 @@ func (n *Node) workAgentFirst(ctx context.Context, pane, id, kind, prompt string
 
 func (n *Node) agyPaneIneligible(ctx context.Context, pane string) bool {
 	text, err := n.readPane(ctx, pane, "visible", 40)
-	return err == nil && agyEligibilityFailed(text)
+	return err == nil && panebind.EligibilityFailed(text)
 }
 
 // The terminal may have received a paste. Do not claim non-delivery or recommend
@@ -139,7 +143,7 @@ func (n *Node) confirmWorkFirst(ctx context.Context, pane, kind, prompt string) 
 		// agy keeps a message it did not submit in its input box, a long one as "[Pasted text #N +M lines]", and shows
 		// one it took above the box: typing it again is safe only when none of that is on the screen.
 		s, err := n.readPane(ctx, pane, "visible", 80)
-		if err == nil && kind == agyAgent && agyEligibilityFailed(s) {
+		if err == nil && kind == agyAgent && panebind.EligibilityFailed(s) {
 			return lostAgyEligibility(ctx)
 		}
 		if err != nil || promptShown(s, prompt) {

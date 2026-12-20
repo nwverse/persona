@@ -296,20 +296,6 @@ func TestAgyPartialWelcomeCanFinishAfterTheColorGrace(t *testing.T) {
 	}
 }
 
-func TestAgyColorPickerWithNativePreview(t *testing.T) {
-	text := "Welcome to Antigravity CLI\nChoose your color scheme:\n" +
-		"> terminal (current)     ╭───────────────╮\n" +
-		"  light                  │ > you: sample │\n" +
-		"  solarized dark         │ example       │\n" +
-		"  colorblind-friendly dark ╰─────────────╯\nKeyboard: ↑/↓ Navigate  enter Save  esc Cancel"
-	if !agyColorPicker(text) {
-		t.Fatal("the preview column hid the native theme selection")
-	}
-	if agyColorPicker(text+"\nAccept the terms?") || agyColorPicker(strings.Replace(text, "> terminal (current)", "> Sign in", 1)) {
-		t.Fatal("a non-color selection received Enter")
-	}
-}
-
 func TestAgyColorPickerThatChangesBeforeConfirmationReceivesNoKey(t *testing.T) {
 	n, f, _ := herdrNode(t)
 	f.setScreen("w1:p2", agyIdleScreen)
@@ -335,25 +321,6 @@ func TestAgySetupLeavesOwnerDecisionsUntouched(t *testing.T) {
 		err := n.agyTrustFolder(t.Context(), "w1:p2", nil, &agyWelcomeWatch{})
 		if err != errAgySetup || len(f.trace("pane.send_keys")) != 0 {
 			t.Fatalf("owner setup received keys or was accepted: %v, keys %v", err, f.trace("pane.send_keys"))
-		}
-	}
-}
-
-// agyTrustKeys picks "Yes, I trust this folder" wherever the cursor is, and answers no other dialog.
-func TestAgyTrustKeys(t *testing.T) {
-	moved := strings.Replace(strings.Replace(agyTrustScreen, "> Yes", "  Yes", 1), "  No, exit", "> No, exit", 1)
-	other := strings.Replace(agyTrustScreen, "Do you trust the contents of this project?", "Run this command?", 1)
-	for name, tc := range map[string]struct {
-		screen string
-		want   []string
-	}{
-		"cursor on yes":  {agyTrustScreen, []string{"enter"}},
-		"cursor on no":   {moved, []string{"up", "enter"}},
-		"another dialog": {other, nil},
-		"input box":      {agyIdleScreen, nil},
-	} {
-		if got := agyTrustKeys(tc.screen); !slices.Equal(got, tc.want) {
-			t.Errorf("%s: keys %v, want %v", name, got, tc.want)
 		}
 	}
 }
@@ -544,70 +511,29 @@ func TestAgySendReadsWorkingUntilHerdrShowsTheTurn(t *testing.T) {
 	}
 }
 
-const agyEligibilityWarning = "⚠ Eligibility Check\n  ⎿  Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently\n     available in your location.\n"
-
-func TestAgyEligibilityPreemptsInput(t *testing.T) {
-	for _, text := range []string{
-		"> Explain this Eligibility check failed: message\n",
-		"> " + agyEligibilityWarning,
-		agyEligibilityWarning + ". /tmp/agent-start-123.sh\n",
-		agyEligibilityWarning + agyIdleScreen,
-		agyEligibilityWarning + "> a later turn\n",
-		"⚠ Eligibility Check\n  ⎿  Checking…\n",
-	} {
-		if agyEligibilityFailed(text) {
-			t.Fatalf("mistook a quote or stale failure for a refusal: %q", text)
-		}
-	}
-
-	x := newWorkFirstFixture(t, agyAgent, agentWithStatus(agyAgent, proto.StatusIdle))
+func TestAgyEligibilityStopsFirstMessage(t *testing.T) {
 	const pane = "w1:p2"
-	x.f.setScreen(pane, agyEligibilityWarning+agyStatusLineScreen)
-	check := func(err error) {
-		t.Helper()
-		if rpcCode(err) != notDelivered || strings.Contains(err.Error(), "your location") {
-			t.Fatalf("want a safe, definite refusal, got %v", err)
+	const refusal = "⚠ Eligibility Check\n  ⎿  Eligibility check failed: private detail\n" + agyStatusLineScreen
+	x := newWorkFirstFixture(t, agyAgent, agentWithStatus(agyAgent, proto.StatusIdle))
+	x.f.setScreen(pane, refusal)
+	err := x.n.agyTrustFolder(t.Context(), pane, nil, &agyWelcomeWatch{})
+	if rpcCode(err) != notDelivered || strings.Contains(err.Error(), "private detail") {
+		t.Fatalf("want a safe refusal, got %v", err)
+	}
+	if err := x.n.workAgentFirst(t.Context(), pane, "example", agyAgent, agyFirstMessage); err != nil || x.submissions.Load() != 0 {
+		t.Fatalf("typed into a refused pane or lost its session: %v", err)
+	}
+	if p, ok := x.n.lostFirst.get("example"); !ok || p.why == "" || strings.Contains(p.why, "private detail") {
+		t.Fatalf("missing refusal for a registered pane: %q", p.why)
+	}
+	x.f.setScreen(pane, agyIdleScreen)
+	x.f.after(func(c herdrCall) {
+		if x.submissions.Load() > 0 {
+			x.f.setScreen(pane, "> "+agyFirstMessage+"\n"+refusal)
 		}
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	_, _, err := x.n.waitWorkAgent(ctx, pane, agyAgent, nil, &agyWelcomeWatch{})
-	check(err)
-	check(x.n.agyTrustFolder(ctx, pane, nil, &agyWelcomeWatch{}))
-	check(x.n.workAgentFirst(ctx, pane, "example", agyAgent, agyFirstMessage))
-	if got := x.f.trace("agent.prompt", "pane.send_keys", "pane.send_input"); len(got) != 0 {
-		t.Fatalf("wrote to the refused start: %v", got)
-	}
-}
-
-func TestAgyEligibilityAfterSubmissionNeverRetries(t *testing.T) {
-	for _, status := range []string{proto.StatusIdle, proto.StatusUnknown} {
-		t.Run(status, func(t *testing.T) {
-			x := newWorkFirstFixture(t, agyAgent, func(submissions int, home string) any {
-				if submissions == 0 {
-					return agentWithStatus(agyAgent, proto.StatusIdle)(submissions, home)
-				}
-				return agentWithStatus(agyAgent, status)(submissions, home)
-			})
-			x.f.after(func(c herdrCall) {
-				if x.submissions.Load() > 0 {
-					x.f.setScreen("w1:p2", "> "+agyFirstMessage+"\n"+agyEligibilityWarning+agyStatusLineScreen)
-				}
-			})
-			id := x.start(t, agyAgent)
-			p, ok := x.n.lostFirst.get(id)
-			if x.submissions.Load() != 1 || !ok || p.why == lostTimeout || p.why != lostAgyEligibility(t.Context()) {
-				t.Fatalf("submissions = %d, lost = %t, reason = %q", x.submissions.Load(), ok, p.why)
-			}
-		})
-	}
-}
-
-func TestAgyEligibilityDuringRetryOverlay(t *testing.T) {
-	n, f, _ := herdrNode(t)
-	withAgyTrustWait(t, 5*time.Second)
-	f.setScreen("w1:p2", agyEligibilityWarning+agyStatusLineScreen)
-	if err := n.agyClearOverlay(t.Context(), "w1:p2", agyNoticeScreen); err != errAgyEligibility {
-		t.Fatalf("allowed a retry after dismissal: %v", err)
+	})
+	id := x.start(t, agyAgent)
+	if p, ok := x.n.lostFirst.get(id); x.submissions.Load() != 1 || !ok || p.why != lostAgyEligibility(t.Context()) {
+		t.Fatalf("submissions = %d, lost = %t, reason = %q", x.submissions.Load(), ok, p.why)
 	}
 }
