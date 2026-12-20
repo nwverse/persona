@@ -1085,7 +1085,7 @@ func (c *extensionClient) drain(ctx context.Context, inv extensionInvocation, ou
 	}
 	id, ok := inv.value("--id")
 	if ok {
-		req.ExtensionIDs = []string{id}
+		req.ExtensionIDs = drainIDs([]string{id})
 	}
 	var report ExtensionDrainReport
 	ctx, cancel := context.WithTimeout(ctx, timeout+2*time.Second)

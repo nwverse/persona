@@ -1,16 +1,17 @@
 package extmgr
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
@@ -34,13 +35,13 @@ func (h *Manager) DrainExtensions(ctx context.Context, req ExtensionDrainRequest
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	procs := make(map[string]*host.Proc)
+	procs := make(map[wireids.ExtensionID]*host.Proc)
 	report := ExtensionDrainReport{AllSafe: true, Drained: true, Extensions: []ExtensionDrainItem{}}
 	if ps := h.extensions; ps != nil {
 		ps.mu.Lock()
 		for id, hp := range ps.byID {
-			if hp != nil && hp.proc != nil && (len(req.ExtensionIDs) == 0 || slices.Contains(req.ExtensionIDs, id)) {
-				procs[id] = hp.proc
+			if hp != nil && hp.proc != nil && (len(req.ExtensionIDs) == 0 || slices.Contains(req.ExtensionIDs, wireids.ExtensionID(id))) {
+				procs[wireids.ExtensionID(id)] = hp.proc
 			}
 		}
 		ps.mu.Unlock()
@@ -51,7 +52,7 @@ func (h *Manager) DrainExtensions(ctx context.Context, req ExtensionDrainRequest
 			report.Extensions = append(report.Extensions, ExtensionDrainItem{ID: id})
 		}
 	}
-	slices.SortFunc(report.Extensions, func(a, b ExtensionDrainItem) int { return strings.Compare(a.ID, b.ID) })
+	slices.SortFunc(report.Extensions, func(a, b ExtensionDrainItem) int { return cmp.Compare(a.ID, b.ID) })
 	for i := range report.Extensions {
 		item := &report.Extensions[i]
 		wg.Go(func() { runDrain(ctx, procs[item.ID], req, item) })
@@ -103,9 +104,17 @@ func runDrain(ctx context.Context, p *host.Proc, req ExtensionDrainRequest, item
 }
 
 func (h *Manager) ResumeExtensions(ctx context.Context, ids []string) ExtensionDrainReport {
-	return h.DrainExtensions(ctx, ExtensionDrainRequest{Action: extension.DrainActionResume, ExtensionIDs: ids})
+	return h.DrainExtensions(ctx, ExtensionDrainRequest{Action: extension.DrainActionResume, ExtensionIDs: drainIDs(ids)})
 }
 
 func (h *Manager) DrainStatus(ctx context.Context, ids []string) ExtensionDrainReport {
-	return h.DrainExtensions(ctx, ExtensionDrainRequest{Action: extension.DrainActionStatus, ExtensionIDs: ids})
+	return h.DrainExtensions(ctx, ExtensionDrainRequest{Action: extension.DrainActionStatus, ExtensionIDs: drainIDs(ids)})
+}
+
+func drainIDs(ids []string) []wireids.ExtensionID {
+	out := make([]wireids.ExtensionID, len(ids))
+	for i, id := range ids {
+		out[i] = wireids.ExtensionID(id)
+	}
+	return out
 }
