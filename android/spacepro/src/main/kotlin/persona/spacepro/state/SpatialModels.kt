@@ -886,6 +886,7 @@ data class SpatialInboxUndoToken(
     val action: InboxBulkAction,
     val targets: List<InboxDoneTarget>,
     val appIds: Set<String>,
+    val appIdByTargetKey: Map<String, String> = emptyMap(),
 )
 
 data class SpatialInboxFeedback(
@@ -926,17 +927,25 @@ data class SpatialInboxWorkbenchState(
     val personalTodoSectionsLoaded: Boolean = false,
     val personalTodoSectionsByManager: Map<String, List<String>> = emptyMap(),
     val personalTodoSectionsLoadedManagers: Set<String> = emptySet(),
+    val personalTodoSectionsErrorsByManager: Map<String, String> = emptyMap(),
     val actionEpoch: Long = 0L,
     val feedback: SpatialInboxFeedback? = null,
 ) {
     /** Returns cached personal-to-do sections strictly scoped to [manager] (blank/null/`assistant` for default manager). */
     fun personalTodoSectionsFor(manager: String?): List<String> {
-        val key = manager?.trim()
-            ?.takeIf { it.isNotEmpty() && it != persona.core.contracts.api.ManagerRoster.ASSISTANT_MANAGER }
-            .orEmpty()
+        val key = normalizedManagerKey(manager)
         personalTodoSectionsByManager[key]?.let { return it }
         return if (key.isEmpty()) personalTodoSections else emptyList()
     }
+
+    /** Returns the redacted personal-to-do sections fetch error strictly scoped to [manager], if any. */
+    fun personalTodoSectionsErrorFor(manager: String?): String? =
+        personalTodoSectionsErrorsByManager[normalizedManagerKey(manager)]
+
+    private fun normalizedManagerKey(manager: String?): String =
+        manager?.trim()
+            ?.takeIf { it.isNotEmpty() && it != persona.core.contracts.api.ManagerRoster.ASSISTANT_MANAGER }
+            .orEmpty()
 }
 
 enum class SpatialSessionFilesTab { Changes, Browse }

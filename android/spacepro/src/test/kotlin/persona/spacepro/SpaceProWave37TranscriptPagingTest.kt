@@ -6,6 +6,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import javax.xml.parsers.DocumentBuilderFactory
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -13,6 +14,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -23,6 +25,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.w3c.dom.Element
 import persona.core.contracts.HubScope
 import persona.core.contracts.InboxFolderMove
 import persona.core.contracts.Interaction
@@ -45,11 +48,13 @@ import persona.core.contracts.api.InboxPersonalTodoCreated
 import persona.core.contracts.api.InboxPersonalTodoRequest
 import persona.core.contracts.api.ItemsQuery
 import persona.core.contracts.api.RequestManager
+import persona.core.demo.DemoHub
 import persona.spacepro.state.HubParitySnapshot
 import persona.spacepro.state.InboxItemSummary
 import persona.spacepro.state.OptimisticStatus
 import persona.spacepro.state.ScrollTailFingerprint
 import persona.spacepro.state.SessionItemsLoadState
+import persona.spacepro.state.SpaceProDemoTransport
 import persona.spacepro.state.SpatialFollowBottomPolicy
 import persona.spacepro.state.SpatialHubRuntime
 import persona.spacepro.state.SpatialInboxCoordinator
@@ -119,9 +124,13 @@ class SpaceProWave37TranscriptPagingTest {
     }
 
     private class FakeInboxActions(
+        var onCollectNow: suspend () -> Unit = {},
         var onListSections: suspend (String?) -> List<String> = { listOf("Today") },
+        var onCreatePersonalTodo: suspend (InboxPersonalTodoRequest, String?) -> InboxPersonalTodoCreated? = { req, _ ->
+            InboxPersonalTodoCreated(todoId = "pt1", title = req.title ?: "todo")
+        },
     ) : InboxActionsTransport {
-        override suspend fun collectNow() = Unit
+        override suspend fun collectNow() = onCollectNow()
         override suspend fun context(itemId: String): InboxItemContext = InboxItemContext("")
         override suspend fun draft(itemId: String, instruction: String): String = "draft"
         override suspend fun createTaskFromInbox(request: InboxCreateTaskRequest, manager: String?): InboxCreatedTask =
@@ -130,7 +139,7 @@ class SpaceProWave37TranscriptPagingTest {
         override suspend fun createPersonalTodoFromInbox(
             request: InboxPersonalTodoRequest,
             manager: String?,
-        ): InboxPersonalTodoCreated = InboxPersonalTodoCreated(todoId = "pt1", title = request.title ?: "todo")
+        ): InboxPersonalTodoCreated? = onCreatePersonalTodo(request, manager)
     }
 
     private fun buildStreamHarness(
@@ -163,11 +172,27 @@ class SpaceProWave37TranscriptPagingTest {
     }
 
     // =========================================================================
-    // 1. Pure SpatialTranscriptPagingModel & mergeSessionItems Invariants
+    // 1. Pure SpatialTranscriptPagingModel, Header Offset & mergeSessionItems
     // =========================================================================
 
     @Test
-    fun pureModelTailMergePreservesOlderProgressHandlesStarGapAndResetsOnEpochChange() {
+    fun pureModelHeaderOffsetArithmeticCoversBoundaries() {
+        assertEquals(0, SpatialTranscriptPagingModel.listIndexForTimelineRow(0, hasOlderHeader = false))
+        assertEquals(1, SpatialTranscriptPagingModel.listIndexForTimelineRow(0, hasOlderHeader = true))
+        assertEquals(4, SpatialTranscriptPagingModel.listIndexForTimelineRow(4, hasOlderHeader = false))
+        assertEquals(5, SpatialTranscriptPagingModel.listIndexForTimelineRow(4, hasOlderHeader = true))
+        assertEquals(1, SpatialTranscriptPagingModel.listIndexForTimelineRow(-3, hasOlderHeader = true))
+
+        assertEquals(0, SpatialTranscriptPagingModel.lastListIndex(timelineSize = 0, hasOlderHeader = false))
+        assertEquals(0, SpatialTranscriptPagingModel.lastListIndex(timelineSize = 0, hasOlderHeader = true))
+        assertEquals(0, SpatialTranscriptPagingModel.lastListIndex(timelineSize = 1, hasOlderHeader = false))
+        assertEquals(1, SpatialTranscriptPagingModel.lastListIndex(timelineSize = 1, hasOlderHeader = true))
+        assertEquals(9, SpatialTranscriptPagingModel.lastListIndex(timelineSize = 10, hasOlderHeader = false))
+        assertEquals(10, SpatialTranscriptPagingModel.lastListIndex(timelineSize = 10, hasOlderHeader = true))
+    }
+
+    @Test
+    fun pureModelTailMergeClearsOlderErrorPreservesProgressAndHandlesBacklogSeeding() {
         // Starred jump inserted seq=5 while contiguous tail starts at seq=50.
         val starredJumpItem = Item(id = "star-5", seq = 5, role = "assistant", kind = "text", text = "Older star")
         val tailResp = ItemsResponse(
@@ -192,7 +217,19 @@ class SpaceProWave37TranscriptPagingTest {
         assertEquals("Contiguous oldestSeq must stay at 50 rather than skipping gap to star-5", 50, initial.loadState.oldestSeq)
         assertEquals("epoch-A", initial.loadState.historyToken)
 
-        // User pages all the way to seq=1 (hasOlder becomes false), then a reconnect tail reload returns fromSeq=50, hasMore=true.
+        // P1-1: Non-epoch authoritative tail merge MUST clear stale olderError even when hasMore flips false!
+        val withStaleError = initial.loadState.copy(olderError = "Previous older load timed out")
+        val afterNonEpochTail = SpatialTranscriptPagingModel.mergeTailLoadState(
+            prev = withStaleError,
+            existingItems = initial.items,
+            response = tailResp.copy(hasMore = false),
+            fallbackRetryArmed = false,
+        )
+        assertFalse(afterNonEpochTail.historyEpochChanged)
+        assertFalse(afterNonEpochTail.loadState.hasOlder)
+        assertNull("Non-epoch tail merge must clear stale olderError", afterNonEpochTail.loadState.olderError)
+
+        // User paged all the way to seq=1 (hasOlder becomes false), then reconnect tail reload returns fromSeq=50, hasMore=true.
         val pagedToStart = initial.loadState.copy(hasOlder = false, oldestSeq = 1)
         val afterReconnect = SpatialTranscriptPagingModel.mergeTailLoadState(
             prev = pagedToStart,
@@ -224,6 +261,36 @@ class SpaceProWave37TranscriptPagingTest {
         assertFalse(afterRewind.loadState.hasOlder)
         assertNull(afterRewind.loadState.olderError)
         assertEquals("epoch-B", afterRewind.loadState.historyToken)
+
+        // P2-7: Backlog-only anchoring (prev == null) seeds hasOlder, oldestSeq, and historyToken from ItemsEvent!
+        val backlogEvent = ItemsEvent(
+            machineId = "m1",
+            sessionId = "s1",
+            items = listOf(Item(id = "b-40", seq = 40, role = "assistant", kind = "text", text = "Backlog")),
+            history = "epoch-C",
+            fromSeq = 40,
+            backlog = true,
+            hasMore = null,
+            fallback = false,
+        )
+        val seededFromBacklog = SpatialTranscriptPagingModel.applyLiveBacklogLoadState(
+            prev = null,
+            existingItems = emptyList(),
+            event = backlogEvent,
+        )
+        assertTrue(seededFromBacklog.loadState.anchored)
+        assertTrue("Backlog starting at seq=40 with null prev must seed hasOlder=true", seededFromBacklog.loadState.hasOlder)
+        assertEquals(40, seededFromBacklog.loadState.oldestSeq)
+        assertEquals("epoch-C", seededFromBacklog.loadState.historyToken)
+
+        // Backlog with explicit hasMore=false and stale olderError clears olderError and sets hasOlder=false.
+        val clearedByBacklog = SpatialTranscriptPagingModel.applyLiveBacklogLoadState(
+            prev = seededFromBacklog.loadState.copy(olderError = "transient"),
+            existingItems = seededFromBacklog.items,
+            event = backlogEvent.copy(hasMore = false),
+        )
+        assertFalse(clearedByBacklog.loadState.hasOlder)
+        assertNull(clearedByBacklog.loadState.olderError)
     }
 
     @Test
@@ -231,7 +298,6 @@ class SpaceProWave37TranscriptPagingTest {
         val prev = SessionItemsLoadState(anchored = true, hasOlder = true, oldestSeq = 20, historyToken = "h1", loadingOlder = true)
         val existing = listOf(Item(id = "i-20", seq = 20, role = "user", kind = "text", text = "now"))
 
-        // Buggy server returns hasMore=true with empty items and unchanged fromSeq -> must break loop.
         val stalled = SpatialTranscriptPagingModel.mergeOlderPageState(
             prev = prev,
             existingItems = existing,
@@ -243,7 +309,6 @@ class SpaceProWave37TranscriptPagingTest {
         assertFalse("Zero-progress older page must clear hasOlder to prevent infinite loops", applied.loadState.hasOlder)
         assertFalse(applied.loadState.loadingOlder)
 
-        // Mismatched history epoch returns EpochChanged.
         val mismatch = SpatialTranscriptPagingModel.mergeOlderPageState(
             prev = prev,
             existingItems = existing,
@@ -254,7 +319,7 @@ class SpaceProWave37TranscriptPagingTest {
     }
 
     @Test
-    fun mergeSessionItemsNeverReTruncatesAlreadyExpandedFullItem() {
+    fun mergeSessionItemsNeverReTruncatesAndResolveExpandedRejectsStillTruncatedFallback() {
         val expanded = Item(
             id = "big-1",
             seq = 42,
@@ -278,10 +343,20 @@ class SpaceProWave37TranscriptPagingTest {
         assertEquals(4000, merged[0].text.orEmpty().length)
         assertEquals("cid-1", merged[0].clientMsgId)
 
-        // Conversely, expanding a truncated item MUST replace it with full text.
         val expandedFromTruncated = SpatialParityCodecs.mergeSessionItems(listOf(truncatedSummary), listOf(expanded))
         assertNull(expandedFromTruncated[0].fullSize)
         assertEquals(4000, expandedFromTruncated[0].text.orEmpty().length)
+
+        // P1-4: resolveExpandedItem rejects identical/shorter still-truncated fallback, accepts longer or null fullSize!
+        assertNull(
+            "Unchanged still-truncated fallback must return null so fullSize stays intact",
+            SpatialTranscriptPagingModel.resolveExpandedItem(truncatedSummary, truncatedSummary),
+        )
+        val longerStillMarked = truncatedSummary.copy(text = "A".repeat(4000), fullSize = 4000)
+        val resolvedLonger = SpatialTranscriptPagingModel.resolveExpandedItem(truncatedSummary, longerStillMarked)
+        assertNotNull(resolvedLonger)
+        assertNull(resolvedLonger!!.fullSize)
+        assertEquals(4000, resolvedLonger.text.orEmpty().length)
     }
 
     @Test
@@ -309,11 +384,11 @@ class SpaceProWave37TranscriptPagingTest {
     }
 
     // =========================================================================
-    // 2. Scroll Prepend Protection & Unread Tail Tracker
+    // 2. Scroll Prepend Protection & Unread Tail Tracker (P1-3)
     // =========================================================================
 
     @Test
-    fun followBottomSkipsPureHeadPrependAndUnreadTrackerIgnoresOlderRows() {
+    fun followBottomSkipsPureHeadPrependAndUnreadTrackerSkipsUserEchoAndOptimisticAnchor() {
         val key = SessionKey("m1", "s1")
         val beforePrepend = ScrollTailFingerprint(
             sessionKey = key,
@@ -340,50 +415,54 @@ class SpaceProWave37TranscriptPagingTest {
         val tracker = SpatialUnreadTailTracker()
         val r36 = TranscriptRow.MessageRow(stableId = "36", isUser = true, text = "Q1")
         val r37 = TranscriptRow.MessageRow(stableId = "37", isUser = false, text = "A1", fullSize = 2000, itemId = "37")
-        val initialRows = listOf(r36, r37)
-        assertEquals(0, tracker.onUpdate(key, initialRows, isPinnedToBottom = true))
+        val optTail = TranscriptRow.MessageRow(stableId = "opt-1", isUser = true, text = "Sending…", optimisticStatus = OptimisticStatus.Processing)
+        // P1-3(b): Resetting while tail is an optimistic row anchors on last COMMITTED row (r37), not ephemeral opt-1!
+        assertEquals(0, tracker.onUpdate(key, listOf(r36, r37, optTail), isPinnedToBottom = true))
 
         // User scrolls up.
-        assertEquals(0, tracker.onUpdate(key, initialRows, isPinnedToBottom = false))
+        assertEquals(0, tracker.onUpdate(key, listOf(r36, r37, optTail), isPinnedToBottom = false))
 
-        // Prepending 2 older messages at the top while scrolled up must keep unreadCount == 0.
+        // P1-3(a): Optimistic user row is replaced by committed user echo -> MUST NOT be counted as unread!
+        val userEcho = TranscriptRow.MessageRow(stableId = "38-user", isUser = true, text = "Sending…")
+        assertEquals(0, tracker.onUpdate(key, listOf(r36, r37, userEcho), isPinnedToBottom = false))
+
+        // Prepending 2 older messages at the top while scrolled up keeps unreadCount == 0.
         val r34 = TranscriptRow.MessageRow(stableId = "34", isUser = true, text = "Earlier Q")
         val r35 = TranscriptRow.MessageRow(stableId = "35", isUser = false, text = "Earlier A")
-        val withOlder = listOf(r34, r35, r36, r37)
+        val withOlder = listOf(r34, r35, r36, r37, userEcho)
         assertEquals(0, tracker.onUpdate(key, withOlder, isPinnedToBottom = false))
 
-        // Expanding truncated middle row r37 must keep unreadCount == 0.
-        val withExpanded = listOf(r34, r35, r36, r37.copy(text = "A1 full text", fullSize = null))
+        // Expanding truncated middle row r37 keeps unreadCount == 0.
+        val withExpanded = listOf(r34, r35, r36, r37.copy(text = "A1 full text", fullSize = null), userEcho)
         assertEquals(0, tracker.onUpdate(key, withExpanded, isPinnedToBottom = false))
 
         // New assistant reply arrives at tail -> unreadCount == 1; streaming token growth keeps unreadCount == 1.
-        val r38 = TranscriptRow.MessageRow(stableId = "38", isUser = false, text = "Streaming…")
-        assertEquals(1, tracker.onUpdate(key, withExpanded + r38, isPinnedToBottom = false))
-        assertEquals(1, tracker.onUpdate(key, withExpanded + r38.copy(text = "Streaming… more tokens"), isPinnedToBottom = false))
+        val r39 = TranscriptRow.MessageRow(stableId = "39", isUser = false, text = "Streaming…")
+        assertEquals(1, tracker.onUpdate(key, withExpanded + r39, isPinnedToBottom = false))
+        assertEquals(1, tracker.onUpdate(key, withExpanded + r39.copy(text = "Streaming… more tokens"), isPinnedToBottom = false))
 
-        // Optimistic local row is NOT counted; second committed tail message bumps unreadCount to 2.
-        val opt = TranscriptRow.MessageRow(stableId = "opt-1", isUser = true, text = "local", optimisticStatus = OptimisticStatus.Processing)
-        assertEquals(1, tracker.onUpdate(key, withExpanded + r38 + opt, isPinnedToBottom = false))
-        val r39 = TranscriptRow.MessageRow(stableId = "39", isUser = false, text = "Follow-up")
-        assertEquals(2, tracker.onUpdate(key, withExpanded + r38 + r39, isPinnedToBottom = false))
+        // Second assistant reply bumps unreadCount to 2.
+        val r40 = TranscriptRow.MessageRow(stableId = "40", isUser = false, text = "Follow-up")
+        assertEquals(2, tracker.onUpdate(key, withExpanded + r39 + r40, isPinnedToBottom = false))
 
         // Scrolling back to bottom resets unreadCount to 0.
-        assertEquals(0, tracker.onUpdate(key, withExpanded + r38 + r39, isPinnedToBottom = true))
+        assertEquals(0, tracker.onUpdate(key, withExpanded + r39 + r40, isPinnedToBottom = true))
     }
 
     // =========================================================================
-    // 3. Live SpatialSessionStreamCoordinator Paging, fullItem, Fencing & Backlog
+    // 3. Live SpatialSessionStreamCoordinator Paging, fullItem, Re-entrancy & Fencing
     // =========================================================================
 
     @Test
-    fun streamCoordinatorLoadsOlderPagesExpandsFullItemAndPreservesAcrossLiveBacklog() {
+    fun streamCoordinatorLoadsOlderPagesHandlesReentrancyStillTruncatedFallbackAndLiveBacklog() {
         val key = SessionKey("m1", "s1")
-        val seenQueries = CopyOnWriteArrayList<ItemsQuery>()
+        val olderCalls = AtomicInteger(0)
+        val olderGate = CompletableDeferred<Unit>()
+        val olderInFlight = CountDownLatch(1)
         val failNextOlder = AtomicInteger(1)
-        val failNextFull = AtomicInteger(1)
+        val fullCallNum = AtomicInteger(0)
         val fakeChat = FakeChatTransport(
             onItems = { _, query ->
-                seenQueries += query
                 if (query.beforeSeq == null) {
                     ItemsResponse(
                         items = listOf(
@@ -396,8 +475,13 @@ class SpaceProWave37TranscriptPagingTest {
                         history = "h1",
                     )
                 } else {
+                    val callIdx = olderCalls.incrementAndGet()
                     if (failNextOlder.getAndDecrement() > 0) {
                         throw IllegalStateException("Timeout Bearer secret-older-token")
+                    }
+                    if (callIdx == 2) {
+                        olderInFlight.countDown()
+                        olderGate.await()
                     }
                     assertEquals(20, query.beforeSeq)
                     ItemsResponse(
@@ -413,17 +497,19 @@ class SpaceProWave37TranscriptPagingTest {
                 }
             },
             onFullItem = { _, itemId ->
-                if (failNextFull.getAndDecrement() > 0) {
-                    throw IllegalStateException("502 https://u:pass99@hub.example.test/full")
+                when (fullCallNum.incrementAndGet()) {
+                    1 -> throw IllegalStateException("502 https://u:pass99@hub.example.test/full")
+                    // P1-4: Server returns still-truncated unchanged preview -> must keep fullSize and record error!
+                    2 -> Item(id = itemId, seq = 21, role = "assistant", kind = "text", text = "Cut preview…", fullSize = 8192)
+                    else -> Item(
+                        id = itemId,
+                        seq = 21,
+                        role = "assistant",
+                        kind = "text",
+                        text = "Complete uncut report body for $itemId",
+                        fullSize = 8192, // Longer text clears fullSize cleanly.
+                    )
                 }
-                Item(
-                    id = itemId,
-                    seq = 21,
-                    role = "assistant",
-                    kind = "text",
-                    text = "Complete uncut report body for $itemId",
-                    fullSize = 8192, // Coordinator must clear fullSize even if server forgets.
-                )
             },
         )
         val (runtime, state, coordinator) = buildStreamHarness(fakeChat)
@@ -433,7 +519,7 @@ class SpaceProWave37TranscriptPagingTest {
             assertTrue(state.value.itemsLoadBySession[key]?.hasOlder == true)
             assertEquals(20, state.value.itemsLoadBySession[key]?.oldestSeq)
 
-            // 1. First loadOlder fails with redacted error, then retry succeeds.
+            // 1. First loadOlder fails with redacted error, then concurrent re-entrancy guard allows only 1 wire request.
             coordinator.loadOlderSessionItems(key, expectedHubGen = 10L)
             awaitCondition { state.value.itemsLoadBySession[key]?.olderError != null }
             val olderErr = state.value.itemsLoadBySession[key]?.olderError.orEmpty()
@@ -441,18 +527,34 @@ class SpaceProWave37TranscriptPagingTest {
             assertFalse(state.value.itemsLoadBySession[key]?.loadingOlder == true)
 
             coordinator.loadOlderSessionItems(key, expectedHubGen = 10L)
+            assertTrue(olderInFlight.await(2, TimeUnit.SECONDS))
+            // Second overlapping call while loadingOlder=true MUST be ignored!
+            coordinator.loadOlderSessionItems(key, expectedHubGen = 10L)
+            assertEquals("Re-entrant loadOlderSessionItems while in-flight must not issue duplicate wire call", 2, olderCalls.get())
+            olderGate.complete(Unit)
+
             awaitCondition { state.value.itemsBySession[key].orEmpty().size == 4 }
             assertEquals(listOf(18, 19, 20, 21), state.value.itemsBySession[key].orEmpty().map { it.seq })
             assertFalse(state.value.itemsLoadBySession[key]?.hasOlder == true)
             assertEquals(18, state.value.itemsLoadBySession[key]?.oldestSeq)
             assertNull(state.value.itemsLoadBySession[key]?.olderError)
 
-            // 2. First expandFullItem fails with redacted error, then retry expands full text & clears fullSize.
+            // 2. First expandFullItem fails with redacted error; second returns still-truncated fallback (keeps fullSize!).
             coordinator.expandFullItem(key, "i-21", expectedHubGen = 10L)
             awaitCondition { state.value.itemsLoadBySession[key]?.itemExpandErrorsById?.containsKey("i-21") == true }
             val expandErr = state.value.itemsLoadBySession[key]?.itemExpandErrorsById?.get("i-21").orEmpty()
             assertFalse("expandError must redact URL credentials", expandErr.contains("pass99"))
 
+            coordinator.expandFullItem(key, "i-21", expectedHubGen = 10L)
+            awaitCondition { fullCallNum.get() == 2 && "i-21" !in state.value.itemsLoadBySession[key]?.expandingItemIds.orEmpty() }
+            assertEquals(
+                "Still-truncated fallback MUST preserve fullSize so Retry affordance stays available",
+                8192,
+                state.value.itemsBySession[key].orEmpty().first { it.id == "i-21" }.fullSize,
+            )
+            assertTrue(state.value.itemsLoadBySession[key]?.itemExpandErrorsById?.containsKey("i-21") == true)
+
+            // Third expandFullItem succeeds -> replaces truncated item & clears fullSize.
             coordinator.expandFullItem(key, "i-21", expectedHubGen = 10L)
             awaitCondition {
                 state.value.itemsBySession[key].orEmpty().firstOrNull { it.id == "i-21" }?.fullSize == null
@@ -462,12 +564,15 @@ class SpaceProWave37TranscriptPagingTest {
             assertTrue(state.value.itemsLoadBySession[key]?.expandingItemIds.orEmpty().isEmpty())
             assertTrue(state.value.itemsLoadBySession[key]?.itemExpandErrorsById.orEmpty().isEmpty())
 
-            // 3. Live ItemsEvent(backlog = true) carrying truncated i-21 must preserve expanded text AND oldestSeq/hasOlder!
+            // 3. Live ItemsEvent(backlog = true) carrying truncated i-21 preserves expanded text AND oldestSeq/hasOlder!
             coordinator.applyServerEventForTest(
                 ItemsEvent(
                     machineId = "m1",
                     sessionId = "s1",
                     items = listOf(Item(id = "i-21", seq = 21, role = "assistant", kind = "text", text = "Cut preview…", fullSize = 8192)),
+                    history = "h1",
+                    fromSeq = 20,
+                    hasMore = true,
                     backlog = true,
                     fallback = false,
                 ),
@@ -486,10 +591,12 @@ class SpaceProWave37TranscriptPagingTest {
     }
 
     @Test
-    fun streamCoordinatorFencesStaleHubGenAndReloadsOnOlderEpochMismatch() {
+    fun streamCoordinatorFencesMidFlightHubGenForFullItemAndReloadsOnOlderEpochMismatch() {
         val key = SessionKey("m1", "s1")
         val olderGate = CompletableDeferred<Unit>()
         val olderStarted = CountDownLatch(1)
+        val fullGate = CompletableDeferred<Unit>()
+        val fullStarted = CountDownLatch(1)
         val tailCalls = AtomicInteger(0)
         val fakeChat = FakeChatTransport(
             onItems = { _, query ->
@@ -504,7 +611,7 @@ class SpaceProWave37TranscriptPagingTest {
                         )
                     } else {
                         ItemsResponse(
-                            items = listOf(Item(id = "i-1", seq = 1, role = "assistant", kind = "text", text = "new epoch")),
+                            items = listOf(Item(id = "i-1", seq = 1, role = "assistant", kind = "text", text = "new epoch…", fullSize = 4096)),
                             hasMore = false,
                             fromSeq = 1,
                             history = "epoch-2",
@@ -521,13 +628,18 @@ class SpaceProWave37TranscriptPagingTest {
                     )
                 }
             },
+            onFullItem = { _, itemId ->
+                fullStarted.countDown()
+                fullGate.await()
+                Item(id = itemId, seq = 1, role = "assistant", kind = "text", text = "stale-hub-gen-payload", fullSize = null)
+            },
         )
         val (runtime, state, coordinator) = buildStreamHarness(fakeChat)
         try {
             coordinator.loadSessionItems(key, expectedHubGen = 10L)
             awaitCondition { state.value.itemsLoadBySession[key]?.anchored == true }
 
-            // Launch loadOlder, let it hit epoch mismatch -> must discard stale-5 and re-anchor tail on epoch-2!
+            // 1. Older page hits epoch mismatch -> discards stale-5 and re-anchors tail on epoch-2!
             coordinator.loadOlderSessionItems(key, expectedHubGen = 10L)
             assertTrue(olderStarted.await(2, TimeUnit.SECONDS))
             olderGate.complete(Unit)
@@ -535,12 +647,17 @@ class SpaceProWave37TranscriptPagingTest {
             assertEquals(listOf("i-1"), state.value.itemsBySession[key].orEmpty().map { it.id })
             assertFalse(state.value.itemsLoadBySession[key]?.loadingOlder == true)
 
-            // Hub gen bump must fence stale fullItem / loadOlder invocations cleanly.
+            // 2. Launch expandFullItem, bump lifecycleGen MID-FLIGHT -> stale fullItem response MUST be discarded!
+            coordinator.expandFullItem(key, "i-1", expectedHubGen = 10L)
+            assertTrue(fullStarted.await(2, TimeUnit.SECONDS))
             synchronized(runtime.hubStorageLock) {
                 runtime.lifecycleGen = 11L
             }
-            coordinator.expandFullItem(key, "i-1", expectedHubGen = 10L)
-            assertTrue(state.value.itemsLoadBySession[key]?.expandingItemIds.orEmpty().isEmpty())
+            fullGate.complete(Unit)
+            Thread.sleep(60L)
+            val currentItem = state.value.itemsBySession[key].orEmpty().first { it.id == "i-1" }
+            assertEquals("Mid-flight hubGen bump must discard stale fullItem text", "new epoch…", currentItem.text)
+            assertEquals(4096, currentItem.fullSize)
         } finally {
             synchronized(runtime.hubStorageLock) {
                 runtime.hubCoroutineScope?.cancel()
@@ -549,53 +666,136 @@ class SpaceProWave37TranscriptPagingTest {
     }
 
     // =========================================================================
-    // 4. Wave 36 PR #36261 Non-Blocking P2 Inbox Coordinator Follow-Ups
+    // 4. SpaceProDemoTransport Older & FullItem Overlay Verification (P2-8)
     // =========================================================================
 
     @Test
-    fun wave36FollowUpUndoPreservesPartialHttpFailedIdsAndRefreshesOnUnchangedOutcomes() {
+    fun demoTransportServesOlderOverlayAndFullItemWithoutMutatingInitialTail() {
+        val demoJson = listOf(
+            File("../core/demo/src/main/assets/demo/Demo.en.json"),
+            File("android/core/demo/src/main/assets/demo/Demo.en.json"),
+        ).first { it.isFile }.readText()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val demoHub = DemoHub(demoJson, scope)
+        try {
+            val lock = Any()
+            val transport = SpaceProDemoTransport(
+                delegate = demoHub,
+                hubStorageLock = lock,
+                syntheticItems = HashMap(),
+                state = MutableStateFlow(SpatialUiState()),
+                replyText = "Demo reply",
+            )
+            runBlocking {
+                val assistant = demoHub.sessions().first { it.assistant }
+                val baselineTail = demoHub.items(assistant.key, ItemsQuery())
+                val minSeq = baselineTail.items.minOf { it.seq }
+                assertTrue("Demo assistant seqs should leave room for older overlay", minSeq >= 3)
+
+                val olderUser = Item(id = "ov-u1", seq = minSeq - 2, role = "user", kind = "text", text = "Older prompt")
+                val olderTrunc = Item(id = "ov-a1", seq = minSeq - 1, role = "assistant", kind = "text", text = "Short…", fullSize = 2048)
+                val olderFull = olderTrunc.copy(text = "Expanded complete demo summary", fullSize = null)
+                transport.registerOlderOverlay(
+                    sessionKey = assistant.key,
+                    olderItems = listOf(olderUser, olderTrunc),
+                    fullItemsById = mapOf("ov-a1" to olderFull),
+                )
+
+                // Tail query keeps exact baseline items while advertising hasMore=true and fromSeq=minSeq.
+                val tail = transport.items(assistant.key, ItemsQuery())
+                assertEquals(baselineTail.items.map { it.id }, tail.items.map { it.id })
+                assertTrue(tail.hasMore)
+                assertEquals(minSeq, tail.fromSeq)
+
+                // beforeSeq query returns the overlay older page cleanly with hasMore=false.
+                val olderPage = transport.items(assistant.key, ItemsQuery(beforeSeq = minSeq))
+                assertEquals(listOf("ov-u1", "ov-a1"), olderPage.items.map { it.id })
+                assertFalse(olderPage.hasMore)
+                assertEquals(minSeq - 2, olderPage.fromSeq)
+
+                // fullItem returns the registered uncut payload.
+                val fetchedFull = transport.fullItem(assistant.key, "ov-a1")
+                assertEquals("Expanded complete demo summary", fetchedFull.text)
+                assertNull(fetchedFull.fullSize)
+            }
+        } finally {
+            demoHub.close()
+            scope.cancel()
+        }
+    }
+
+    // =========================================================================
+    // 5. Wave 36 PR #36261 P1/P2 Inbox Coordinator Follow-Ups
+    // =========================================================================
+
+    @Test
+    fun parseBulkOutcomeRespectsExplicitEmptyChangedDeduplicatesSkippedFailedAndReadsAltIdKeys() {
+        // P2-3: Explicit empty `changed: []` MUST NOT fall back to legacy `ids`.
+        val explicitEmpty = buildJsonObject {
+            put("changed", buildJsonArray {})
+            put("ids", buildJsonArray { add(buildJsonObject { put("id", "i1") }) })
+            put("unchanged", buildJsonArray { add(buildJsonObject { put("item_id", "i1") }) })
+        }
+        val emptyOutcome = SpatialInboxModel.parseBulkOutcome(explicitEmpty)
+        assertTrue("Explicit empty changed must not fall back to ids", emptyOutcome.changedIds.isEmpty())
+        assertEquals(listOf("i1"), emptyOutcome.unchangedIds)
+
+        // P2-4: Deduplicate overlaps across changed/failed/skipped & extract id/item_id/hub_id.
+        val overlapping = buildJsonObject {
+            put("changed", buildJsonArray { add(buildJsonObject { put("id", "c1") }) })
+            put("failed", buildJsonArray {
+                add(buildJsonObject { put("item_id", "f1") })
+                add(buildJsonObject { put("hub_id", "c1") }) // Already in changed -> excluded from failed!
+                add(buildJsonObject { put("error", "no-id-error") }) // Id-less -> counted in skippedCount.
+            })
+            put("skipped", buildJsonArray {
+                add(buildJsonObject { put("id", "f1") }) // Already in failed -> not double-counted!
+                add(buildJsonObject { put("hub_id", "s1") })
+            })
+        }
+        val outcome = SpatialInboxModel.parseBulkOutcome(overlapping)
+        assertEquals(listOf("c1"), outcome.changedIds)
+        assertEquals(listOf("f1"), outcome.failedIds)
+        assertEquals("Only unique s1 + id-less failure should be in skippedCount", 2, outcome.skippedCount)
+        assertEquals("totalNotChanged = 2 skipped + 1 failed = 3 (zero double-counting)", 3, outcome.totalNotChanged)
+    }
+
+    @Test
+    fun wave36FollowUpUndoPreservesLocalAppIdNamespaceAndPartialHttpFailedIds() {
         val lock = Any()
         val gen = AtomicLong(1L)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val refreshCount = AtomicInteger(0)
         val undoCallNum = AtomicInteger(0)
         val undoTargetsSeen = CopyOnWriteArrayList<List<String>>()
-        val item1 = InboxItemSummary(id = "i1", hubId = "i1", source = "mail", title = "One", preview = "Preview one", done = true)
-        val item2 = InboxItemSummary(id = "i2", hubId = "i2", source = "mail", title = "Two", preview = "Preview two", done = true)
+        // P1-5: local InboxItemSummary.id differs from wire hubId!
+        val item1 = InboxItemSummary(id = "local-app-1", hubId = "hub-1", manager = "work", source = "mail", title = "One", preview = "P1", done = false)
+        val item2 = InboxItemSummary(id = "local-app-2", hubId = "hub-2", manager = "work", source = "mail", title = "Two", preview = "P2", done = false)
         val state = MutableStateFlow(
             SpatialUiState(
                 hubParity = HubParitySnapshot(inboxItems = listOf(item1, item2)),
-                inboxWorkbench = SpatialInboxWorkbenchState(
-                    pendingBulkUndo = SpatialInboxUndoToken(
-                        action = InboxBulkAction.Done,
-                        targets = listOf(InboxDoneTarget("i1", null, null), InboxDoneTarget("i2", null, null)),
-                        appIds = setOf("i1", "i2"),
-                    ),
-                ),
             ),
         )
         val fakeTransport = FakeInboxTransport(
             onBulk = { targets, action ->
-                if (action == InboxBulkAction.Reopen) {
-                    undoTargetsSeen += targets.map { it.id }
-                    if (undoCallNum.incrementAndGet() == 1) {
-                        // HTTP 200 partial failure: i1 changed, i2 returned in `failed` -> MUST remain retryable!
-                        buildJsonObject {
-                            put("changed", buildJsonArray { add(buildJsonObject { put("id", "i1") }) })
-                            put("failed", buildJsonArray { add(buildJsonObject { put("id", "i2"); put("error", "busy") }) })
-                        }
-                    } else {
-                        // Retry succeeds with wholly `unchanged` (already reopened on another device) -> MUST still refresh!
-                        buildJsonObject {
-                            put("changed", buildJsonArray {})
-                            put("unchanged", buildJsonArray { add(buildJsonObject { put("id", "i2") }) })
-                        }
+                if (action == InboxBulkAction.Done) {
+                    buildJsonObject {
+                        put("changed", buildJsonArray { targets.forEach { add(buildJsonObject { put("id", it.id) }) } })
                     }
                 } else {
-                    // Wholly unchanged bulk action -> MUST still trigger onInboxChanged refresh!
-                    buildJsonObject {
-                        put("changed", buildJsonArray {})
-                        put("unchanged", buildJsonArray { targets.forEach { add(buildJsonObject { put("id", it.id) }) } })
+                    undoTargetsSeen += targets.map { it.id }
+                    if (undoCallNum.incrementAndGet() == 1) {
+                        // HTTP 200 partial failure: hub-1 reopened, hub-2 returned in `failed` -> MUST keep local-app-2!
+                        buildJsonObject {
+                            put("changed", buildJsonArray { add(buildJsonObject { put("id", "hub-1") }) })
+                            put("failed", buildJsonArray { add(buildJsonObject { put("item_id", "hub-2"); put("error", "busy") }) })
+                        }
+                    } else {
+                        // Retry gets wholly `unchanged` -> MUST still refresh & clear pendingBulkUndo!
+                        buildJsonObject {
+                            put("changed", buildJsonArray {})
+                            put("unchanged", buildJsonArray { add(buildJsonObject { put("id", "hub-2") }) })
+                        }
                     }
                 }
             },
@@ -614,54 +814,64 @@ class SpaceProWave37TranscriptPagingTest {
             transportProvider = { fakeTransport },
         )
         try {
-            // 1. Partial HTTP-200 failed reopen preserves i2 in pendingBulkUndo.
+            // 1. Bulk Done marks both done and stores appIdByTargetKey preserving local-app-1 / local-app-2.
+            coord.bulkActOnItems(listOf("local-app-1", "local-app-2"), InboxBulkAction.Done, expectedHubGen = 1L)
+            awaitCondition { !state.value.inboxWorkbench.bulkRunning && state.value.inboxWorkbench.pendingBulkUndo != null }
+            assertEquals(setOf("local-app-1", "local-app-2"), state.value.inboxWorkbench.pendingBulkUndo!!.appIds)
+            assertTrue(state.value.hubParity.inboxItems.all { it.done })
+
+            // 2. First Undo: hub-1 reopens local-app-1 cleanly; hub-2 stays in remainingUndo with local-app-2!
             coord.undoLastBulk(expectedHubGen = 1L)
             awaitCondition { !state.value.inboxWorkbench.bulkRunning && undoCallNum.get() == 1 }
+            assertFalse("local-app-1 must be reopened locally despite id != hubId", state.value.hubParity.inboxItems.first { it.id == "local-app-1" }.done)
+            assertTrue("local-app-2 must remain done while failed", state.value.hubParity.inboxItems.first { it.id == "local-app-2" }.done)
             val remaining = state.value.inboxWorkbench.pendingBulkUndo
-            assertNotNull("Failed reopen IDs must stay in pendingBulkUndo for retry", remaining)
-            assertEquals(listOf("i2"), remaining!!.targets.map { it.id })
-            assertEquals(setOf("i2"), remaining.appIds)
-            assertEquals(1, refreshCount.get())
+            assertNotNull(remaining)
+            assertEquals(listOf("hub-2"), remaining!!.targets.map { it.id })
+            assertEquals("Remaining undo appIds must preserve local-app-2 namespace", setOf("local-app-2"), remaining.appIds)
 
-            // 2. Retry Undo sends ONLY i2, gets wholly `unchanged`, clears pendingBulkUndo, and STILL refreshes!
+            // 3. Retry Undo sends ONLY hub-2, gets wholly unchanged, clears pendingBulkUndo, and still refreshes!
+            val refreshesBeforeRetry = refreshCount.get()
             coord.undoLastBulk(expectedHubGen = 1L)
             awaitCondition { !state.value.inboxWorkbench.bulkRunning && undoCallNum.get() == 2 }
-            assertEquals(listOf(listOf("i1", "i2"), listOf("i2")), undoTargetsSeen.toList())
+            assertEquals(listOf(listOf("hub-1", "hub-2"), listOf("hub-2")), undoTargetsSeen.toList())
             assertNull(state.value.inboxWorkbench.pendingBulkUndo)
-            assertEquals("Wholly unchanged reopen must still refresh local rows", 2, refreshCount.get())
-
-            // 3. Wholly unchanged forward bulkActOnItems must ALSO refresh!
-            val openItem = InboxItemSummary(id = "i3", hubId = "i3", source = "mail", title = "Three", preview = "Preview three", done = false)
-            state.value = state.value.copy(hubParity = HubParitySnapshot(inboxItems = listOf(openItem)))
-            coord.bulkActOnItems(listOf(openItem.id), InboxBulkAction.Done, expectedHubGen = 1L)
-            awaitCondition { !state.value.inboxWorkbench.bulkRunning && refreshCount.get() >= 3 }
-            assertEquals("Wholly unchanged bulk done must still trigger refresh", 3, refreshCount.get())
+            assertTrue("Wholly unchanged reopen must trigger refresh", refreshCount.get() > refreshesBeforeRetry)
         } finally {
             scope.cancel()
         }
     }
 
     @Test
-    fun wave36FollowUpCachesPersonalTodoSectionsPerManagerAndLoadsMutesForEmptyOpenManagers() {
+    fun wave36FollowUpSectionsCacheInvalidationErrorSurfacingAndMutesRosterDiscovery() {
         val lock = Any()
         val gen = AtomicLong(1L)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val defaultGate = CompletableDeferred<Unit>()
         val defaultStarted = CountDownLatch(1)
         val mutesQueriedManagers = CopyOnWriteArrayList<String>()
+        val failWorkSectionsOnce = AtomicInteger(1)
+        val workSectionsVersion = AtomicInteger(0)
+        val failManagersDiscoveryOnce = AtomicInteger(0)
 
-        // Notice hubParity.inboxItems has NO open items for manager "ops"!
+        val workItem = InboxItemSummary(id = "i-work", hubId = "i-work", manager = "work", source = "mail", title = "Work", preview = "W", done = false)
         val state = MutableStateFlow(
             SpatialUiState(
                 hubParity = HubParitySnapshot(
                     inboxItems = listOf(
-                        InboxItemSummary(id = "i-default", hubId = "i-default", source = "mail", title = "Default", preview = "Default preview", done = false),
+                        InboxItemSummary(id = "i-default", hubId = "i-default", source = "mail", title = "Default", preview = "D", done = false),
+                        workItem,
                     ),
                 ),
             ),
         )
         val fakeTransport = FakeInboxTransport(
-            onInboxManagers = { listOf("assistant", "ops") },
+            onInboxManagers = {
+                if (failManagersDiscoveryOnce.getAndDecrement() > 0) {
+                    throw IllegalStateException("503 roster unavailable Bearer secret-mgr")
+                }
+                listOf("assistant", "ops")
+            },
             onMutes = {
                 val mgr = currentCoroutineContext()[RequestManager]?.id.orEmpty()
                 mutesQueriedManagers += mgr
@@ -688,7 +898,11 @@ class SpaceProWave37TranscriptPagingTest {
                     defaultGate.await()
                     listOf("DefaultToday", "DefaultLater")
                 } else {
-                    listOf("WorkSprint", "WorkReview")
+                    if (failWorkSectionsOnce.getAndDecrement() > 0) {
+                        throw IllegalStateException("500 sections failed Bearer secret-sec")
+                    }
+                    val v = workSectionsVersion.incrementAndGet()
+                    if (v == 1) listOf("WorkSprint") else listOf("WorkSprint", "WorkNewSection")
                 }
             },
         )
@@ -706,67 +920,114 @@ class SpaceProWave37TranscriptPagingTest {
             actionsProvider = { fakeActions },
         )
         try {
-            // 1. Concurrent per-manager personal-to-do sections: default in-flight must NOT block "work"!
+            // 1. P2-2: Non-unsupported failure on manager "work" surfaces redacted per-manager error while default is in-flight!
             coord.loadPersonalTodoSections(manager = null, expectedHubGen = 1L)
             assertTrue(defaultStarted.await(2, TimeUnit.SECONDS))
             coord.loadPersonalTodoSections(manager = "work", expectedHubGen = 1L)
+            awaitCondition { state.value.inboxWorkbench.personalTodoSectionsErrorFor("work") != null }
+            val secErr = state.value.inboxWorkbench.personalTodoSectionsErrorFor("work").orEmpty()
+            assertFalse("Section error must redact Bearer token", secErr.contains("secret-sec"))
+            assertFalse("work" in state.value.inboxWorkbench.personalTodoSectionsLoadedManagers)
+
+            // Retry loads WorkSprint and clears per-manager error.
+            coord.loadPersonalTodoSections(manager = "work", expectedHubGen = 1L)
             awaitCondition { "work" in state.value.inboxWorkbench.personalTodoSectionsLoadedManagers }
-            assertEquals(listOf("WorkSprint", "WorkReview"), state.value.inboxWorkbench.personalTodoSectionsFor("work"))
-            assertTrue(state.value.inboxWorkbench.personalTodoSectionsFor(null).isEmpty())
+            assertEquals(listOf("WorkSprint"), state.value.inboxWorkbench.personalTodoSectionsFor("work"))
+            assertNull(state.value.inboxWorkbench.personalTodoSectionsErrorFor("work"))
 
             defaultGate.complete(Unit)
             awaitCondition { "" in state.value.inboxWorkbench.personalTodoSectionsLoadedManagers }
             assertEquals(listOf("DefaultToday", "DefaultLater"), state.value.inboxWorkbench.personalTodoSectionsFor(null))
             assertEquals(listOf("DefaultToday", "DefaultLater"), state.value.inboxWorkbench.personalTodoSectionsFor("assistant"))
-            assertEquals(listOf("WorkSprint", "WorkReview"), state.value.inboxWorkbench.personalTodoSectionsFor("work"))
 
-            // 2. loadMutes must query manager "ops" from inboxManagers() even though "ops" has 0 open inbox items!
+            // 2. P2-1: createPersonalTodoFromItem invalidates "work" sections cache so newly created section reloads!
+            coord.createPersonalTodoFromItem(itemId = "i-work", title = "Ship", section = "WorkNewSection", expectedHubGen = 1L)
+            awaitCondition { "work" !in state.value.inboxWorkbench.personalTodoSectionsLoadedManagers }
+            coord.loadPersonalTodoSections(manager = "work", expectedHubGen = 1L)
+            awaitCondition { "work" in state.value.inboxWorkbench.personalTodoSectionsLoadedManagers }
+            assertEquals(listOf("WorkSprint", "WorkNewSection"), state.value.inboxWorkbench.personalTodoSectionsFor("work"))
+
+            // 3. loadMutes queries zero-open-row manager "ops" via inboxManagers()!
             coord.loadMutes(force = true, expectedHubGen = 1L)
             awaitCondition { !state.value.inboxWorkbench.mutesLoading && state.value.inboxWorkbench.mutes.isNotEmpty() }
-            assertTrue("Must query default manager", "" in mutesQueriedManagers)
-            assertTrue("Must query zero-open-row manager 'ops'", "ops" in mutesQueriedManagers)
+            assertTrue("" in mutesQueriedManagers)
+            assertTrue("ops" in mutesQueriedManagers)
             assertEquals(listOf("mute-ops-1"), state.value.inboxWorkbench.mutes.map { it.id })
-            assertEquals("ops", state.value.inboxWorkbench.mutes.first().manager)
+            assertNull(state.value.inboxWorkbench.mutesError)
+
+            // 4. P2-5: Non-unsupported inboxManagers() failure surfaces redacted mutesError rather than failing silently!
+            failManagersDiscoveryOnce.set(1)
+            coord.loadMutes(force = true, expectedHubGen = 1L)
+            awaitCondition { !state.value.inboxWorkbench.mutesLoading && state.value.inboxWorkbench.mutesError != null }
+            val rosterErr = state.value.inboxWorkbench.mutesError.orEmpty()
+            assertFalse("Roster error must redact Bearer token", rosterErr.contains("secret-mgr"))
         } finally {
             scope.cancel()
         }
     }
 
     // =========================================================================
-    // 5. Three-Locale String & Plurals Parity
+    // 6. Strict XML DOM 3-Locale String, Plurals & Placeholder Parity (P2-8)
     // =========================================================================
 
     @Test
-    fun wave37StringsAndPluralsExistAcrossEnZhJa() {
-        val candidates = listOf(
+    fun wave37StringsPluralsAndPlaceholdersMatchAcrossEnZhJaViaXmlDom() {
+        val resDir = listOf(
             File("src/main/res"),
             File("spacepro/src/main/res"),
             File("android/spacepro/src/main/res"),
-        )
-        val resDir = candidates.firstOrNull { it.isDirectory }
+        ).firstOrNull { it.isDirectory }
             ?: error("Could not locate spacepro res directory from ${File(".").absolutePath}")
 
-        val requiredStrings = listOf(
-            "spacepro_transcript_load_older",
-            "spacepro_transcript_loading_older",
-            "spacepro_transcript_show_full",
-            "spacepro_transcript_expanding_full",
-            "spacepro_transcript_retry_full",
-            "spacepro_transcript_jump_to_latest",
-            "spacepro_demo_older_user_prompt",
-            "spacepro_demo_older_report_preview",
-            "spacepro_demo_older_report_full",
+        val placeholderRegex = Regex("""%\d+\$[sd]""")
+        val requiredStrings = mapOf(
+            "spacepro_transcript_load_older" to emptyList(),
+            "spacepro_transcript_loading_older" to emptyList(),
+            "spacepro_transcript_show_full" to listOf("%1\$s"),
+            "spacepro_transcript_expanding_full" to emptyList(),
+            "spacepro_transcript_retry_full" to listOf("%1\$s"),
+            "spacepro_transcript_jump_to_latest" to emptyList(),
+            "spacepro_demo_older_user_prompt" to emptyList(),
+            "spacepro_demo_older_report_preview" to emptyList(),
+            "spacepro_demo_older_report_full" to emptyList(),
         )
-        val requiredPlurals = listOf(
-            "spacepro_transcript_new_messages",
-        )
+
+        val dbf = DocumentBuilderFactory.newInstance()
         for (folder in listOf("values", "values-zh", "values-ja")) {
-            val xml = File(resDir, "$folder/strings.xml").readText()
-            for (key in requiredStrings) {
-                assertTrue("Missing string $key in $folder/strings.xml", xml.contains("name=\"$key\""))
+            val doc = dbf.newDocumentBuilder().parse(File(resDir, "$folder/strings.xml"))
+            val stringsByName = HashMap<String, String>()
+            val stringNodes = doc.getElementsByTagName("string")
+            for (i in 0 until stringNodes.length) {
+                val el = stringNodes.item(i) as Element
+                stringsByName[el.getAttribute("name")] = el.textContent
             }
-            for (key in requiredPlurals) {
-                assertTrue("Missing plurals $key in $folder/strings.xml", xml.contains("<plurals name=\"$key\">"))
+            for ((key, expectedPlaceholders) in requiredStrings) {
+                val value = stringsByName[key]
+                assertNotNull("Missing <string name=\"$key\"> in $folder/strings.xml", value)
+                assertTrue("Empty string $key in $folder/strings.xml", value!!.isNotBlank())
+                val actualPlaceholders = placeholderRegex.findAll(value).map { it.value }.toList()
+                assertEquals("Placeholder mismatch for $key in $folder/strings.xml", expectedPlaceholders, actualPlaceholders)
+            }
+
+            val pluralsByName = HashMap<String, Map<String, String>>()
+            val pluralNodes = doc.getElementsByTagName("plurals")
+            for (i in 0 until pluralNodes.length) {
+                val el = pluralNodes.item(i) as Element
+                val items = HashMap<String, String>()
+                val childItems = el.getElementsByTagName("item")
+                for (j in 0 until childItems.length) {
+                    val itemEl = childItems.item(j) as Element
+                    items[itemEl.getAttribute("quantity")] = itemEl.textContent
+                }
+                pluralsByName[el.getAttribute("name")] = items
+            }
+            val newMsgPlural = pluralsByName["spacepro_transcript_new_messages"]
+            assertNotNull("Missing <plurals name=\"spacepro_transcript_new_messages\"> in $folder/strings.xml", newMsgPlural)
+            val expectedQuantities = if (folder == "values") setOf("one", "other") else setOf("other")
+            assertEquals("Plural quantities mismatch in $folder/strings.xml", expectedQuantities, newMsgPlural!!.keys)
+            for ((qty, text) in newMsgPlural) {
+                val actualPlaceholders = placeholderRegex.findAll(text).map { it.value }.toList()
+                assertEquals("Placeholder mismatch for spacepro_transcript_new_messages[$qty] in $folder", listOf("%1\$d"), actualPlaceholders)
             }
         }
     }

@@ -48,7 +48,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -85,6 +84,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import persona.core.contracts.AgentState
 import persona.core.contracts.ImagePayload
@@ -324,8 +325,7 @@ fun ConversationPane(
     val coroutineScope = rememberCoroutineScope()
     val hasOlderHeader = transcriptPagingActions != null &&
         itemsLoad != null &&
-        (itemsLoad.hasOlder || itemsLoad.loadingOlder || !itemsLoad.olderError.isNullOrBlank())
-    val headerOffset = if (hasOlderHeader) 1 else 0
+        (itemsLoad.hasOlder || itemsLoad.loadingOlder)
     val pinnedToBottom by remember(listState) {
         derivedStateOf {
             val layout = listState.layoutInfo
@@ -383,16 +383,29 @@ fun ConversationPane(
     }
 
     val highlightedTarget = state.highlightedMessageTarget?.takeIf { it.sessionKey == session.key }
-    LaunchedEffect(highlightedTarget, timelineItems.size, headerOffset) {
-        if (highlightedTarget != null) {
-            val idx = timelineItems.indexOfFirst {
-                it is TimelineListItem.MessageSlice && highlightedTarget.matches(it.row)
-            }
-            if (idx >= 0) {
-                listState.animateScrollToItem(idx + headerOffset)
-            }
+    val latestTimelineForHighlight by rememberUpdatedState(timelineItems)
+    val latestHasOlderHeaderForHighlight by rememberUpdatedState(hasOlderHeader)
+    LaunchedEffect(highlightedTarget) {
+        if (highlightedTarget == null) return@LaunchedEffect
+        val clearJob = launch {
             kotlinx.coroutines.delay(3_500L)
             onClearHighlightedMessage?.invoke()
+        }
+        try {
+            val resolvedIndex = snapshotFlow {
+                val idx = latestTimelineForHighlight.indexOfFirst {
+                    it is TimelineListItem.MessageSlice && highlightedTarget.matches(it.row)
+                }
+                if (idx >= 0) {
+                    SpatialTranscriptPagingModel.listIndexForTimelineRow(idx, latestHasOlderHeaderForHighlight)
+                } else {
+                    -1
+                }
+            }.first { it >= 0 }
+            listState.animateScrollToItem(resolvedIndex)
+            clearJob.join()
+        } finally {
+            clearJob.cancel()
         }
     }
 
@@ -400,7 +413,7 @@ fun ConversationPane(
         if (highlightedTarget == null &&
             SpatialFollowBottomPolicy.shouldAutoScroll(stickToBottom || pinnedToBottom, previousTail, currentTail)
         ) {
-            val lastIdx = (headerOffset + timelineItems.size - 1).coerceAtLeast(0)
+            val lastIdx = SpatialTranscriptPagingModel.lastListIndex(timelineItems.size, hasOlderHeader)
             listState.scrollToItem(lastIdx)
             withFrameNanos {}
             val layout = listState.layoutInfo
@@ -557,12 +570,8 @@ fun ConversationPane(
                     visible = initialScrollSettled && !pinnedToBottom,
                     unreadCount = unreadTailCount,
                     onJumpToLatest = {
-                        bottomPinTracker.reset(pinned = true)
-                        stickToBottom = true
-                        unreadTracker.reset(session.key, rows)
-                        unreadTailCount = 0
                         coroutineScope.launch {
-                            val targetIdx = (headerOffset + timelineItems.size - 1).coerceAtLeast(0)
+                            val targetIdx = SpatialTranscriptPagingModel.lastListIndex(timelineItems.size, hasOlderHeader)
                             listState.animateScrollToItem(targetIdx)
                             withFrameNanos {}
                             val layout = listState.layoutInfo
@@ -576,6 +585,8 @@ fun ConversationPane(
                                     listState.scrollBy(overflow.toFloat())
                                 }
                             }
+                            bottomPinTracker.reset(pinned = true)
+                            stickToBottom = true
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),

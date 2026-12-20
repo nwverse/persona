@@ -51,7 +51,15 @@ internal fun SpatialOlderHistoryHeader(
     ) {
         val errorText = loadState.olderError?.takeIf(String::isNotBlank)
         when {
-            errorText != null -> {
+            loadState.loadingOlder -> {
+                SpatialGitPillButton(
+                    label = stringResource(R.string.spacepro_transcript_loading_older),
+                    onClick = {},
+                    enabled = false,
+                    tone = SpatialGitButtonTone.Neutral,
+                )
+            }
+            loadState.hasOlder && errorText != null -> {
                 Row(
                     modifier = Modifier
                         .adaptiveGlassSurface(
@@ -78,14 +86,6 @@ internal fun SpatialOlderHistoryHeader(
                         tone = SpatialGitButtonTone.Neutral,
                     )
                 }
-            }
-            loadState.loadingOlder -> {
-                SpatialGitPillButton(
-                    label = stringResource(R.string.spacepro_transcript_loading_older),
-                    onClick = {},
-                    enabled = false,
-                    tone = SpatialGitButtonTone.Neutral,
-                )
             }
             loadState.hasOlder -> {
                 SpatialGitPillButton(

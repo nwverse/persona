@@ -156,22 +156,53 @@ object SpatialInboxModel {
         )
     }
 
+    /** Stable lookup key mapping a wire `(manager, hubId)` pair back to its local `InboxItemSummary.id`. */
+    fun undoTargetKey(hubId: String, manager: String?): String {
+        val normMgr = manager?.trim()
+            ?.takeIf { it.isNotEmpty() && it != persona.core.contracts.api.ManagerRoster.ASSISTANT_MANAGER }
+            .orEmpty()
+        return "$normMgr\u001F$hubId"
+    }
+
     /**
      * Extracts changed, unchanged, and retryable failed hub item IDs plus skipped count from
      * `POST /api/v1/inbox/bulk` or fallback `POST /api/v1/inbox/done`.
+     * - Falls back to legacy `ids` ONLY when `changed` is absent (never when `changed: []`).
+     * - Recognizes `id`, `item_id`, and `hub_id` object keys.
+     * - Deduplicates overlaps across `changed`, `failed`, and `skipped` to prevent double-counting.
      */
     fun parseBulkOutcome(root: JsonObject): SpatialInboxBulkOutcome {
-        fun extractIds(key: String): List<String> =
-            (root[key] as? JsonArray).orEmpty().mapNotNull { elem ->
-                (elem as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
-                    ?: ((elem as? JsonObject)?.get("id") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+        fun extractIdFromElement(elem: kotlinx.serialization.json.JsonElement): String? {
+            (elem as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)?.let { return it }
+            val obj = elem as? JsonObject ?: return null
+            for (field in arrayOf("id", "item_id", "hub_id")) {
+                (obj[field] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)?.let { return it }
             }
-        val changedIds = extractIds("changed").ifEmpty { extractIds("ids") }
-        val unchangedIds = extractIds("unchanged")
-        val failedRaw = (root["failed"] as? JsonArray).orEmpty()
-        val failedIds = extractIds("failed")
-        val failedWithoutId = (failedRaw.size - failedIds.size).coerceAtLeast(0)
-        val skippedCount = (root["skipped"] as? JsonArray).orEmpty().size + failedWithoutId
+            return null
+        }
+        fun extractIdsWithMissingCount(key: String): Pair<List<String>, Int> {
+            val arr = (root[key] as? JsonArray).orEmpty()
+            val ids = ArrayList<String>(arr.size)
+            var missing = 0
+            for (elem in arr) {
+                val id = extractIdFromElement(elem)
+                if (id != null) ids += id else missing++
+            }
+            return ids.distinct() to missing
+        }
+        val changedIds = if (root.containsKey("changed")) {
+            extractIdsWithMissingCount("changed").first
+        } else {
+            extractIdsWithMissingCount("ids").first
+        }
+        val changedSet = changedIds.toHashSet()
+        val unchangedIds = extractIdsWithMissingCount("unchanged").first.filter { it !in changedSet }
+        val (rawFailedIds, failedWithoutId) = extractIdsWithMissingCount("failed")
+        val failedIds = rawFailedIds.filter { it !in changedSet }
+        val failedSet = failedIds.toHashSet()
+        val (rawSkippedIds, skippedWithoutId) = extractIdsWithMissingCount("skipped")
+        val uniqueSkippedIds = rawSkippedIds.filter { it !in changedSet && it !in failedSet }
+        val skippedCount = uniqueSkippedIds.size + skippedWithoutId + failedWithoutId
         return SpatialInboxBulkOutcome(
             changedIds = changedIds,
             unchangedIds = unchangedIds,
@@ -345,14 +376,23 @@ internal class SpatialInboxCoordinator(
         return listOf<String?>(null) + extras
     }
 
+    private data class ResolvedInboxManagers(
+        val managers: List<String?>,
+        val discoveryError: Throwable? = null,
+    )
+
     private suspend fun resolveInboxManagers(
         transport: InboxAssistantTransport?,
         baseline: List<String?>,
-    ): List<String?> {
+    ): ResolvedInboxManagers {
+        var discoveryError: Throwable? = null
         val fromHub = if (transport != null) {
             val res = runCatching { transport.inboxManagers() }
             val err = res.exceptionOrNull()
             if (err is CancellationException) throw err
+            if (err != null && !isRouteUnsupported(err)) {
+                discoveryError = err
+            }
             res.getOrNull().orEmpty()
         } else {
             emptyList()
@@ -368,7 +408,21 @@ internal class SpatialInboxCoordinator(
         addMgr(null)
         fromHub.forEach(::addMgr)
         baseline.forEach(::addMgr)
-        return merged
+        return ResolvedInboxManagers(managers = merged, discoveryError = discoveryError)
+    }
+
+    /** Caller MUST hold [hubStorageLock]. Invalidates cached personal-to-do sections for [mgrKey] (or all when null). */
+    private fun invalidatePersonalTodoSectionsLocked(mgrKey: String? = null) {
+        if (mgrKey == null) {
+            sectionsJobs.values.forEach { it.cancel() }
+            sectionsJobs.clear()
+            for (k in sectionsSeqs.keys.toList()) {
+                sectionsSeqs[k] = (sectionsSeqs[k] ?: 0L) + 1L
+            }
+        } else {
+            sectionsJobs.remove(mgrKey)?.cancel()
+            sectionsSeqs[mgrKey] = (sectionsSeqs[mgrKey] ?: 0L) + 1L
+        }
     }
 
     private fun ensureDemoMutesLocked(): MutableList<SpatialInboxMuteEntry> =
@@ -487,8 +541,8 @@ internal class SpatialInboxCoordinator(
             var succeededAny = false
             var firstFailure: Throwable? = null
             try {
-                val managers = resolveInboxManagers(transport, baselineManagers)
-                for (mgr in managers) {
+                val resolved = resolveInboxManagers(transport, baselineManagers)
+                for (mgr in resolved.managers) {
                     val res = runCatching {
                         withContext(RequestManager(mgr.orEmpty())) { actions.collectNow() }
                     }
@@ -506,11 +560,23 @@ internal class SpatialInboxCoordinator(
                     }
                     collectJob = null
                     if (succeededAny) {
-                        state.update {
-                            it.copy(
-                                inboxWorkbench = it.inboxWorkbench.copy(
+                        invalidatePersonalTodoSectionsLocked(null)
+                        val rosterFailure = resolved.discoveryError
+                        state.update { current ->
+                            current.copy(
+                                inboxWorkbench = current.inboxWorkbench.copy(
                                     collecting = false,
-                                    feedback = SpatialInboxFeedback(noticeKind = SpatialInboxNoticeKind.Collected),
+                                    personalTodoSectionsLoaded = false,
+                                    personalTodoSectionsLoadedManagers = emptySet(),
+                                    personalTodoSectionsErrorsByManager = emptyMap(),
+                                    feedback = if (rosterFailure != null) {
+                                        SpatialInboxFeedback(
+                                            detail = SpatialInboxModel.redactError(rosterFailure, current.selectedLanguageTag),
+                                            isError = true,
+                                        )
+                                    } else {
+                                        SpatialInboxFeedback(noticeKind = SpatialInboxNoticeKind.Collected)
+                                    },
                                 ),
                             )
                         }
@@ -1131,6 +1197,7 @@ internal class SpatialInboxCoordinator(
             try {
                 val changedAppIds = HashSet<String>()
                 val undoTargets = ArrayList<InboxDoneTarget>()
+                val undoAppIdByTargetKey = LinkedHashMap<String, String>()
                 var totalSkipped = 0
                 var totalUnchanged = 0
                 var succeededAny = false
@@ -1152,6 +1219,7 @@ internal class SpatialInboxCoordinator(
                             val appId = appIdByHubId[hid] ?: SpatialParityCodecs.inboxAppId(hid, mgr)
                             if (changedAppIds.add(appId)) {
                                 undoTargets += InboxDoneTarget(id = hid, version = null, manager = mgr)
+                                undoAppIdByTargetKey[SpatialInboxModel.undoTargetKey(hid, mgr)] = appId
                             }
                         }
                     }.onFailure { failure ->
@@ -1182,7 +1250,12 @@ internal class SpatialInboxCoordinator(
                     } else {
                         shouldRefresh = changedAppIds.isNotEmpty() || totalSkipped > 0 || totalUnchanged > 0
                         val token = if (undoTargets.isNotEmpty()) {
-                            SpatialInboxUndoToken(action = action, targets = undoTargets, appIds = changedAppIds.toSet())
+                            SpatialInboxUndoToken(
+                                action = action,
+                                targets = undoTargets,
+                                appIds = changedAppIds.toSet(),
+                                appIdByTargetKey = undoAppIdByTargetKey,
+                            )
                         } else {
                             null
                         }
@@ -1226,12 +1299,20 @@ internal class SpatialInboxCoordinator(
         val isDemo: Boolean
         val scope: CoroutineScope
         val transport: InboxAssistantTransport?
+        val appIdLookup = LinkedHashMap<String, String>()
         synchronized(hubStorageLock) {
             hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             if (state.value.inboxWorkbench.bulkRunning || bulkJob?.isActive == true) return
             token = state.value.inboxWorkbench.pendingBulkUndo ?: return
             if (token.targets.isEmpty()) return
+            for (item in state.value.hubParity.inboxItems) {
+                appIdLookup[SpatialInboxModel.undoTargetKey(item.hubId, item.manager)] = item.id
+            }
+            for (item in state.value.inboxDoneHistory) {
+                appIdLookup.putIfAbsent(SpatialInboxModel.undoTargetKey(item.hubId, item.manager), item.id)
+            }
+            appIdLookup.putAll(token.appIdByTargetKey)
             connection = activeLiveConnectionLocked()
             isDemo = isDemoLocked()
             scope = activeScopeLocked() ?: defaultScope
@@ -1289,10 +1370,13 @@ internal class SpatialInboxCoordinator(
                 val reopenedAppIds = HashSet<String>()
                 val failedTargets = ArrayList<InboxDoneTarget>()
                 val failedAppIds = HashSet<String>()
+                val failedAppIdByTargetKey = LinkedHashMap<String, String>()
                 var totalSkipped = 0
                 var totalUnchanged = 0
                 var succeededAny = false
                 var firstFailure: Throwable? = null
+                fun resolveLocalAppId(hubId: String, mgr: String?): String =
+                    appIdLookup[SpatialInboxModel.undoTargetKey(hubId, mgr)] ?: SpatialParityCodecs.inboxAppId(hubId, mgr)
                 for ((mgr, groupTargets) in grouped) {
                     val targetById = groupTargets.associateBy { it.id }
                     val res = runCatching {
@@ -1308,21 +1392,23 @@ internal class SpatialInboxCoordinator(
                         totalSkipped += outcome.totalNotChanged
                         totalUnchanged += outcome.unchangedIds.size
                         for (hid in outcome.changedIds) {
-                            reopenedAppIds += SpatialParityCodecs.inboxAppId(hid, mgr)
+                            reopenedAppIds += resolveLocalAppId(hid, mgr)
                         }
                         for (fid in outcome.failedIds) {
-                            val appId = SpatialParityCodecs.inboxAppId(fid, mgr)
+                            val appId = resolveLocalAppId(fid, mgr)
                             if (failedAppIds.add(appId)) {
                                 failedTargets += targetById[fid] ?: InboxDoneTarget(id = fid, version = null, manager = mgr)
+                                failedAppIdByTargetKey[SpatialInboxModel.undoTargetKey(fid, mgr)] = appId
                             }
                         }
                     }.onFailure { failure ->
                         if (firstFailure == null) firstFailure = failure
                         totalSkipped += groupTargets.size
                         for (target in groupTargets) {
-                            val appId = SpatialParityCodecs.inboxAppId(target.id, mgr)
+                            val appId = resolveLocalAppId(target.id, mgr)
                             if (failedAppIds.add(appId)) {
                                 failedTargets += target
+                                failedAppIdByTargetKey[SpatialInboxModel.undoTargetKey(target.id, mgr)] = appId
                             }
                         }
                     }
@@ -1355,6 +1441,7 @@ internal class SpatialInboxCoordinator(
                                 action = token.action,
                                 targets = failedTargets,
                                 appIds = failedAppIds,
+                                appIdByTargetKey = failedAppIdByTargetKey,
                             )
                         } else {
                             null
@@ -1452,8 +1539,8 @@ internal class SpatialInboxCoordinator(
                 val seenKeys = HashSet<Pair<String?, String>>()
                 var anySucceeded = false
                 var firstFailure: Throwable? = null
-                val managers = resolveInboxManagers(transport, baselineManagers)
-                for (mgr in managers) {
+                val resolved = resolveInboxManagers(transport, baselineManagers)
+                for (mgr in resolved.managers) {
                     val res = runCatching {
                         withContext(RequestManager(mgr.orEmpty())) { transport.inboxMutes() }
                     }
@@ -1477,12 +1564,15 @@ internal class SpatialInboxCoordinator(
                     mutesJob = null
                     if (anySucceeded) {
                         val sorted = combined.sortedByDescending { it.createdAt.orEmpty() }
+                        val rosterErr = resolved.discoveryError
                         state.update { current ->
                             current.copy(
                                 inboxWorkbench = current.inboxWorkbench.copy(
                                     mutes = sorted,
                                     mutesLoading = false,
-                                    mutesError = null,
+                                    mutesError = rosterErr?.let {
+                                        SpatialInboxModel.redactError(it, current.selectedLanguageTag)
+                                    },
                                     mutesSupported = true,
                                 ),
                             )
@@ -1858,7 +1948,11 @@ internal class SpatialInboxCoordinator(
         registerItemActionJobLocked(hubGen, connection, cleanId, seq, job)
     }
 
-    fun loadPersonalTodoSections(manager: String? = null, expectedHubGen: Long? = null) {
+    fun loadPersonalTodoSections(
+        manager: String? = null,
+        force: Boolean = false,
+        expectedHubGen: Long? = null,
+    ) {
         val cleanMgr = manager?.trim()?.takeIf {
             it.isNotEmpty() && it != persona.core.contracts.api.ManagerRoster.ASSISTANT_MANAGER
         }
@@ -1873,14 +1967,25 @@ internal class SpatialInboxCoordinator(
             hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val wb = state.value.inboxWorkbench
-            if (mgrKey in wb.personalTodoSectionsLoadedManagers || sectionsJobs[mgrKey]?.isActive == true) return
+            if (!force && (mgrKey in wb.personalTodoSectionsLoadedManagers || sectionsJobs[mgrKey]?.isActive == true)) return
             connection = activeLiveConnectionLocked()
             isDemo = isDemoLocked()
             scope = activeScopeLocked() ?: defaultScope
             actions = if (isDemo) null else activeActionsLocked(hubGen)
-            sectionsJobs.remove(mgrKey)?.cancel()
+            if (force) {
+                sectionsJobs.remove(mgrKey)?.cancel()
+            }
             seq = (sectionsSeqs[mgrKey] ?: 0L) + 1L
             sectionsSeqs[mgrKey] = seq
+            if (mgrKey in wb.personalTodoSectionsErrorsByManager) {
+                state.update { cur ->
+                    cur.copy(
+                        inboxWorkbench = cur.inboxWorkbench.copy(
+                            personalTodoSectionsErrorsByManager = cur.inboxWorkbench.personalTodoSectionsErrorsByManager - mgrKey,
+                        ),
+                    )
+                }
+            }
         }
 
         if (isDemo) {
@@ -1895,6 +2000,7 @@ internal class SpatialInboxCoordinator(
                             personalTodoSectionsLoaded = if (mgrKey.isEmpty()) true else prev.personalTodoSectionsLoaded,
                             personalTodoSectionsByManager = prev.personalTodoSectionsByManager + (mgrKey to demoSections),
                             personalTodoSectionsLoadedManagers = prev.personalTodoSectionsLoadedManagers + mgrKey,
+                            personalTodoSectionsErrorsByManager = prev.personalTodoSectionsErrorsByManager - mgrKey,
                         ),
                     )
                 }
@@ -1924,6 +2030,7 @@ internal class SpatialInboxCoordinator(
                                     personalTodoSectionsLoaded = if (mgrKey.isEmpty()) true else prev.personalTodoSectionsLoaded,
                                     personalTodoSectionsByManager = prev.personalTodoSectionsByManager + (mgrKey to sections),
                                     personalTodoSectionsLoadedManagers = prev.personalTodoSectionsLoadedManagers + mgrKey,
+                                    personalTodoSectionsErrorsByManager = prev.personalTodoSectionsErrorsByManager - mgrKey,
                                 ),
                             )
                         }
@@ -1937,6 +2044,17 @@ internal class SpatialInboxCoordinator(
                                         personalTodoSectionsLoaded = if (mgrKey.isEmpty()) true else prev.personalTodoSectionsLoaded,
                                         personalTodoSectionsByManager = prev.personalTodoSectionsByManager + (mgrKey to emptyList()),
                                         personalTodoSectionsLoadedManagers = prev.personalTodoSectionsLoadedManagers + mgrKey,
+                                        personalTodoSectionsErrorsByManager = prev.personalTodoSectionsErrorsByManager - mgrKey,
+                                    ),
+                                )
+                            }
+                        } else {
+                            state.update { current ->
+                                val prev = current.inboxWorkbench
+                                val msg = SpatialInboxModel.redactError(failure, current.selectedLanguageTag)
+                                current.copy(
+                                    inboxWorkbench = prev.copy(
+                                        personalTodoSectionsErrorsByManager = prev.personalTodoSectionsErrorsByManager + (mgrKey to msg),
                                     ),
                                 )
                             }
@@ -2048,11 +2166,29 @@ internal class SpatialInboxCoordinator(
                     itemActionSeqs.remove(cleanId)
                     res.onSuccess { created ->
                         shouldRefresh = created != null
+                        val mgrKey = target.manager?.trim()
+                            ?.takeIf { it.isNotEmpty() && it != persona.core.contracts.api.ManagerRoster.ASSISTANT_MANAGER }
+                            .orEmpty()
+                        if (created != null) {
+                            invalidatePersonalTodoSectionsLocked(mgrKey)
+                        }
                         state.update { current ->
+                            val prevWb = current.inboxWorkbench
                             current.copy(
-                                inboxWorkbench = current.inboxWorkbench.copy(
-                                    actingItemIds = current.inboxWorkbench.actingItemIds - cleanId,
-                                    actionEpoch = current.inboxWorkbench.actionEpoch + 1L,
+                                inboxWorkbench = prevWb.copy(
+                                    actingItemIds = prevWb.actingItemIds - cleanId,
+                                    actionEpoch = prevWb.actionEpoch + 1L,
+                                    personalTodoSectionsLoaded = if (created != null && mgrKey.isEmpty()) false else prevWb.personalTodoSectionsLoaded,
+                                    personalTodoSectionsLoadedManagers = if (created != null) {
+                                        prevWb.personalTodoSectionsLoadedManagers - mgrKey
+                                    } else {
+                                        prevWb.personalTodoSectionsLoadedManagers
+                                    },
+                                    personalTodoSectionsErrorsByManager = if (created != null) {
+                                        prevWb.personalTodoSectionsErrorsByManager - mgrKey
+                                    } else {
+                                        prevWb.personalTodoSectionsErrorsByManager
+                                    },
                                     feedback = if (created != null) {
                                         SpatialInboxFeedback(
                                             noticeKind = SpatialInboxNoticeKind.PersonalTodoCreated,

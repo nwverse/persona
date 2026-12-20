@@ -151,6 +151,7 @@ internal class SpatialSessionStreamCoordinator(
             itemsAutoRetryJobs.remove(key)?.cancel()
             itemsAutoRetryAttempts.remove(key)
         },
+        onCancelPagingForSessionLocked = ::cancelPagingForSessionLocked,
         onReconcileEchoedItemsLocked = ::reconcileEchoedItemsLocked,
         onUpdatePendingInteraction = { interactionId, replacement, expectedHubGen, expectedHubScope, chatTransport, childScope, reloadResolvedSession ->
             updatePendingInteraction(
@@ -1520,7 +1521,16 @@ internal class SpatialSessionStreamCoordinator(
         synchronized(runtime.hubStorageLock) {
             if (expectedHubGen != null && runtime.lifecycleGen != expectedHubGen) return
             val prevLoad = state.value.itemsLoadBySession[sessionKey] ?: return
-            if (!prevLoad.hasOlder || prevLoad.loadingOlder || olderLoadJobs[sessionKey]?.isActive == true) return
+            if (!prevLoad.hasOlder) {
+                if (prevLoad.olderError != null) {
+                    state.update { current ->
+                        val cur = current.itemsLoadBySession[sessionKey] ?: return@update current
+                        current.copy(itemsLoadBySession = current.itemsLoadBySession + (sessionKey to cur.copy(olderError = null)))
+                    }
+                }
+                return
+            }
+            if (prevLoad.loadingOlder || olderLoadJobs[sessionKey]?.isActive == true) return
             val candidateBefore = prevLoad.oldestSeq ?: state.value.itemsBySession[sessionKey]?.minOfOrNull { it.seq }
             if (candidateBefore == null || candidateBefore <= 0) return
             transport = runtime.activeChatTransport ?: return
@@ -1529,7 +1539,6 @@ internal class SpatialSessionStreamCoordinator(
             hubGen = runtime.lifecycleGen
             beforeSeq = candidateBefore
             expectedHistory = prevLoad.historyToken
-            olderLoadJobs.remove(sessionKey)?.cancel()
             seq = (olderLoadSeqs[sessionKey] ?: 0L) + 1L
             olderLoadSeqs[sessionKey] = seq
             state.update { current ->
@@ -1661,7 +1670,6 @@ internal class SpatialSessionStreamCoordinator(
             hubScope = runtime.activeHubScope ?: return
             activeScope = runtime.hubCoroutineScope ?: defaultScope
             hubGen = runtime.lifecycleGen
-            fullItemJobs.remove(keyPair)?.cancel()
             seq = (fullItemSeqs[keyPair] ?: 0L) + 1L
             fullItemSeqs[keyPair] = seq
             state.update { current ->
@@ -1679,7 +1687,7 @@ internal class SpatialSessionStreamCoordinator(
 
         val job = activeScope.launch {
             try {
-                val fetched = transport.fullItem(sessionKey, cleanId).copy(fullSize = null)
+                val rawFetched = transport.fullItem(sessionKey, cleanId)
                 synchronized(runtime.hubStorageLock) {
                     if (runtime.lifecycleGen != hubGen ||
                         runtime.activeHubScope !== hubScope ||
@@ -1688,21 +1696,41 @@ internal class SpatialSessionStreamCoordinator(
                         return@launch
                     }
                     fullItemJobs.remove(keyPair)
-                    state.update { current ->
-                        val existing = current.itemsBySession[sessionKey].orEmpty()
-                        val merged = SpatialParityCodecs.mergeSessionItems(existing, listOf(fetched))
-                        val cur = current.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
-                        current.copy(
-                            itemsBySession = current.itemsBySession + (sessionKey to merged),
-                            itemsLoadBySession = current.itemsLoadBySession + (
-                                sessionKey to cur.copy(
-                                    expandingItemIds = cur.expandingItemIds - cleanId,
-                                    itemExpandErrorsById = cur.itemExpandErrorsById - cleanId,
-                                )
-                            ),
+                    val existingItems = state.value.itemsBySession[sessionKey].orEmpty()
+                    val existingRow = existingItems.firstOrNull { it.id == cleanId }
+                    val resolved = SpatialTranscriptPagingModel.resolveExpandedItem(existingRow, rawFetched)
+                    if (resolved != null) {
+                        state.update { current ->
+                            val existing = current.itemsBySession[sessionKey].orEmpty()
+                            val merged = SpatialParityCodecs.mergeSessionItems(existing, listOf(resolved))
+                            val cur = current.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+                            current.copy(
+                                itemsBySession = current.itemsBySession + (sessionKey to merged),
+                                itemsLoadBySession = current.itemsLoadBySession + (
+                                    sessionKey to cur.copy(
+                                        expandingItemIds = cur.expandingItemIds - cleanId,
+                                        itemExpandErrorsById = cur.itemExpandErrorsById - cleanId,
+                                    )
+                                ),
+                            )
+                        }
+                        reconcileEchoedItemsLocked(sessionKey, listOf(resolved))
+                    } else {
+                        val unavailableMsg = SpatialTranscriptPagingModel.fullItemUnavailableMessage(
+                            state.value.selectedLanguageTag,
                         )
+                        state.update { current ->
+                            val cur = current.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+                            current.copy(
+                                itemsLoadBySession = current.itemsLoadBySession + (
+                                    sessionKey to cur.copy(
+                                        expandingItemIds = cur.expandingItemIds - cleanId,
+                                        itemExpandErrorsById = cur.itemExpandErrorsById + (cleanId to unavailableMsg),
+                                    )
+                                ),
+                            )
+                        }
                     }
-                    reconcileEchoedItemsLocked(sessionKey, listOf(fetched))
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled

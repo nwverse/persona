@@ -1867,7 +1867,7 @@ internal class SpaceProDemoTransport(
                 val combined = SpatialParityCodecs.mergeSessionItems(matchedOlder, delegateResp.items)
                 return ItemsResponse(
                     items = combined,
-                    history = delegateResp.history ?: "demo-local",
+                    history = delegateResp.history,
                     fromSeq = combined.firstOrNull()?.seq ?: delegateResp.fromSeq,
                     toSeq = combined.lastOrNull()?.seq ?: delegateResp.toSeq,
                     hasMore = delegateResp.hasMore,
@@ -1890,10 +1890,11 @@ internal class SpaceProDemoTransport(
         val before = query.beforeSeq
         val after = query.afterSeq
         val from = query.fromSeq
+        val through = query.throughSeq
         val matches = local.filter {
             (before == null || it.seq < before) &&
                 (after == null || it.seq > after) &&
-                (from == null || it.seq in from..query.throughSeq!!)
+                (from == null || (through != null && it.seq in from..through))
         }
         val forward = query.afterSeq != null || query.fromSeq != null
         val selected = if (forward) matches.take(50) else matches.takeLast(50)

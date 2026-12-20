@@ -1177,8 +1177,8 @@ class SpatialAppController(
         markDone: Boolean = false,
         expectedHubGen: Long? = null,
     ) = inboxCoordinator.createTaskFromItem(itemId, title, notes, markDone, expectedHubGen)
-    fun loadPersonalTodoSections(manager: String? = null, expectedHubGen: Long? = null) =
-        inboxCoordinator.loadPersonalTodoSections(manager, expectedHubGen)
+    fun loadPersonalTodoSections(manager: String? = null, force: Boolean = false, expectedHubGen: Long? = null) =
+        inboxCoordinator.loadPersonalTodoSections(manager = manager, force = force, expectedHubGen = expectedHubGen)
     fun createPersonalTodoFromInboxItem(
         itemId: String,
         title: String,
