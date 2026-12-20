@@ -2974,9 +2974,7 @@ func seedTodos(t *testing.T, database *db.DB, rows ...db.TodoRow) {
 
 // newTodo makes a todo through the API, its id.
 func (e *todoEnv) newTodo(title string) string {
-	var created struct{ Todo Todo }
-	_ = json.Unmarshal(e.must("POST", "/api/v1/todos", `{"title":"`+title+`"}`).Body.Bytes(), &created)
-	return created.Todo.ID
+	return e.create(title).ID
 }
 
 // todoTool runs one of the todo tools from conversation conv1.
@@ -2988,12 +2986,8 @@ func (e *todoEnv) tool(name string, args map[string]any) (string, error) {
 // todoByID is the todo as the apps read it now.
 func (e *todoEnv) todo(id string) (Todo, bool) {
 	e.t.Helper()
-	var res struct{ Todos []Todo }
-	_ = json.Unmarshal(e.must("GET", "/api/v1/todos", "").Body.Bytes(), &res)
-	for _, t := range res.Todos {
-		if t.ID == id {
-			return t, true
-		}
+	if row := e.get(id); row != nil {
+		return *row, true
 	}
 	return Todo{}, false
 }

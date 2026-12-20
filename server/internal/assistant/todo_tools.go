@@ -129,17 +129,15 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 		project = slug
 	}
 
-	var list []Todo
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		list = append(list, formatOwnedTodo(copyTodoLocked(t)))
+	list, err := projectBookRows(ctx, &s.todos, nil, func(t *Todo) bool {
+		return !(status == "open" && t.DoneAt != nil && t.StartError == "" || status == "done" && t.DoneAt == nil) &&
+			(project == "" || t.Project == project) && (waitingKind == "" || t.WaitingKind == waitingKind) &&
+			(kind == "" || (kind == db.KindConcern) == t.isConcern())
+	}, formatOwnedTodo)
+	if err != nil {
+		return "", err
 	}
-	s.todos.mu.RUnlock()
 	list = slices.DeleteFunc(list, func(t Todo) bool {
-		done := t.DoneAt != nil
-		if status == "open" && done && t.StartError == "" || status == "done" && !done {
-			return true
-		}
 		by, hasDue := t.dueBy(loc)
 		if (!before.IsZero() || !after.IsZero()) && !hasDue || !before.IsZero() && by.After(before) || !after.IsZero() && by.Before(after) {
 			return true
@@ -150,16 +148,7 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 		if a.WithAgents != nil && *a.WithAgents != todoHasAgents(t) {
 			return true
 		}
-		if project != "" && t.Project != project {
-			return true
-		}
-		if kind == db.KindConcern && !t.isConcern() || kind == "todo" && t.isConcern() {
-			return true
-		}
 		if convID != "" && !s.todoMatchesConversation(ctx, t, convID) {
-			return true
-		}
-		if waitingKind != "" && t.WaitingKind != waitingKind {
 			return true
 		}
 		return q != "" && !strings.Contains(strings.ToLower(t.Title+"\n"+t.Notes), q)

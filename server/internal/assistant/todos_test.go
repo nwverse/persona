@@ -377,17 +377,11 @@ func todoDoneBoth(t *testing.T, e *todoEnv, database *db.DB, id string) (mem, ro
 	if got == nil {
 		t.Fatalf("todo %s not listed", id)
 	}
-	rows, err := database.ListTodos(context.Background())
+	stored, err := database.GetTodo(t.Context(), id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, r := range rows {
-		if r.ID == id {
-			return got.DoneAt != nil, r.DoneAt != nil
-		}
-	}
-	t.Fatalf("todo %s not in the store", id)
-	return false, false
+	return got.DoneAt != nil, stored.DoneAt != nil
 }
 
 // Two devices: A's PATCH {done:true} commits, B's {done:false} commits after it. Memory ends as the store does
@@ -411,9 +405,13 @@ func TestTodoPatchOrder(t *testing.T) {
 // reopenTodo (a rejected acceptance) against the user's PATCH {done:true} committed after it: memory ends done.
 func TestTodoReopenOrder(t *testing.T) {
 	g := newGatedTodoStore(todoTestDB(t))
+	at := time.Now().UTC().Add(-8 * 24 * time.Hour)
+	seedTodos(t, g.DB, db.TodoRow{ID: "history", Title: "reopened", Notes: "retain", CreatedAt: at, UpdatedAt: at, DoneAt: &at})
 	e := newTodoEnv(t, overrideDB(g.DB, g))
-	todo := e.create("reopened")
-	e.must("PATCH", "/api/v1/todos/"+todo.ID, `{"done":true}`)
+	todo, ok, err := e.s.todo(t.Context(), "history")
+	if err != nil || !ok || todo.Notes != "retain" || todoNow(e.s, "history").Notes != "" {
+		t.Fatal("historical details", err)
+	}
 	var reopenErr error
 	var b int
 	raceTodoWrites(e.s, g,
@@ -422,7 +420,7 @@ func TestTodoReopenOrder(t *testing.T) {
 	if reopenErr != nil || b != http.StatusOK {
 		t.Fatalf("reopen %v, PATCH %d", reopenErr, b)
 	}
-	if mem, row := todoDoneBoth(t, e, g.DB, todo.ID); !mem || !row {
+	if mem, row := todoDoneBoth(t, e, g.DB, todo.ID); !mem || !row || todoNow(e.s, todo.ID).Notes != "retain" {
 		t.Fatalf("done in memory %v, in the store %v; want both done", mem, row)
 	}
 }
@@ -500,9 +498,7 @@ func TestTodosConcurrencyRace(t *testing.T) {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	loop := func(f func(i int)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := 0; ; i++ {
 				select {
 				case <-stop:
@@ -512,7 +508,7 @@ func TestTodosConcurrencyRace(t *testing.T) {
 					time.Sleep(2 * time.Millisecond)
 				}
 			}
-		}()
+		})
 	}
 	loop(func(i int) { e.do("PATCH", "/api/v1/todos/"+todo.ID, fmt.Sprintf(`{"done":%v}`, i%2 == 0)) })
 	loop(func(i int) {

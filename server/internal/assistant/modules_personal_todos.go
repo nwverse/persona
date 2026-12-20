@@ -46,13 +46,10 @@ func (p personalTodoPort) List(ctx context.Context) ([]modapi.PersonalTodo, erro
 	if err := p.load(ctx); err != nil {
 		return nil, err
 	}
-	b := &p.s.todos
-	b.mu.RLock()
-	rows := make([]Todo, 0, len(b.todos))
-	for _, t := range b.todos {
-		rows = append(rows, copyTodoLocked(t))
+	rows, err := p.s.todos.read(ctx, nil, nil)
+	if err != nil {
+		return nil, err
 	}
-	b.mu.RUnlock()
 	items, err := p.project(ctx, rows)
 	if err != nil {
 		return nil, err
