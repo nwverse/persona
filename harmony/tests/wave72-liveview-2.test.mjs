@@ -17,9 +17,11 @@ const liveState = {
   delayIsEnabled: null,
   delayStartLiveView: null,
   delayUpdateLiveView: null,
+  delayStopLiveView: null,
   onIsEnabledEntered: null,
   onStartEntered: null,
-  onUpdateEntered: null
+  onUpdateEntered: null,
+  onStopEntered: null
 };
 globalThis.__wave72LiveViewMock = liveState;
 
@@ -86,6 +88,8 @@ registerHooks({
               return { resultCode: 0, message: 'ok' };
             },
             async stopLiveView(view) {
+              if (s.onStopEntered) { const fn = s.onStopEntered; s.onStopEntered = null; fn(view); }
+              if (s.delayStopLiveView) await s.delayStopLiveView;
               if (s.stopErrorCode) { const e = new Error('stop'); e.code = s.stopErrorCode; s.stopErrorCode = 0; throw e; }
               s.stopped.push(view);
               s.nativeViews.delete(view.id);
@@ -130,6 +134,8 @@ const {
   buildMeetingLiveViewSpec,
   buildSwarmLiveViewSpec,
   computeSwarmProgressPercent,
+  deriveMeetingLiveStateFromSchedule,
+  deriveSwarmLiveStateFromSessions,
   emptyMeetingLiveState,
   emptySwarmLiveState,
   parseLiveViewOpenRoute
@@ -176,9 +182,11 @@ function resetMock() {
   liveState.delayIsEnabled = null;
   liveState.delayStartLiveView = null;
   liveState.delayUpdateLiveView = null;
+  liveState.delayStopLiveView = null;
   liveState.onIsEnabledEntered = null;
   liveState.onStartEntered = null;
   liveState.onUpdateEntered = null;
+  liveState.onStopEntered = null;
 }
 
 test('buildMeetingLiveViewSpec handles countdown, starting_soon, live timer, ended teardown, and privacy redaction', () => {
@@ -1075,7 +1083,7 @@ test('Wave 72 R3: separator/isolate redaction, meetingId round-trip lengths, fai
   assert.equal(liveState.nativeViews.has(SWARM_LIVE_VIEW_ID), false);
   assert.equal(lvForget.swarmActive, false);
 
-  // 6. !systemOn restores desired to still-published hub-a so Forget-A still stops hub-a
+  // 6. !systemOn preserves published tracking WITHOUT manual state repair (both Meeting & Swarm)
   resetMock();
   const lvSys = new NativeLiveView();
   lvSys.enabled = true;
@@ -1084,16 +1092,28 @@ test('Wave 72 R3: separator/isolate redaction, meetingId round-trip lengths, fai
     phase: 'upcoming', meetingId: 'm-sa', title: 'Sys A', provider: 'Meet',
     startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 2, lockDetails: true
   }, now, 'hub-a', 'mgr-a'), true);
+  assert.equal(await lvSys.startOrUpdateSwarm({
+    phase: 'active', swarmId: 's-sa', title: 'Sys Swarm A', machine: 'mac', session: 's1',
+    workingCount: 1, waitingCount: 0, totalCount: 2, doneThreads: 1, totalThreads: 2, lockDetails: true
+  }, now, 'hub-a', 'mgr-a'), true);
   liveState.systemEnabled = false;
   assert.equal(await lvSys.startOrUpdateMeeting({
     phase: 'upcoming', meetingId: 'm-sb', title: 'Sys B', provider: 'Zoom',
     startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 2, lockDetails: true
   }, now, 'hub-b', 'mgr-b'), false);
   assert.equal(lvSys.meetingStatusCode, 'live_view_system_disabled');
+  assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), true);
+  assert.equal(lvSys.meetingActive, true);
+  assert.equal(lvSys.swarmActive, true);
   liveState.systemEnabled = true;
-  lvSys.meetingActive = true; // OS kept view while toggled off
+  await lvSys.setLockDetails(false);
+  assert.equal(liveState.wants.filter((w) => w.requestCode === MEETING_LIVE_VIEW_ID).at(-1).wants[0].parameters.profile, 'hub-a');
+  assert.doesNotMatch(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Sys A/);
+  assert.doesNotMatch(JSON.stringify(liveState.nativeViews.get(SWARM_LIVE_VIEW_ID)), /Sys Swarm A/);
   await lvSys.stopMeeting('hub-a');
+  await lvSys.stopSwarm('hub-a');
   assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+  assert.equal(liveState.nativeViews.has(SWARM_LIVE_VIEW_ID), false);
 
   // 7. Queue-latency timer advancement (suspended in isLiveViewEnabled for +30s -> timer.time === 90_000)
   resetMock();
@@ -1142,12 +1162,205 @@ test('Wave 72 R3: separator/isolate redaction, meetingId round-trip lengths, fai
     startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 2, lockDetails: true
   }, now, 'hub-b', '');
   await pairEnteredP;
+  const wantsBeforePriv = liveState.wants.length;
   const privPair = lvPair.setLockDetails(false);
   releasePair();
   liveState.delayIsEnabled = null;
   await repPairB;
   await privPair;
+  assert.ok(liveState.wants.length > wantsBeforePriv, 'privacy refresh must emit an updated Want');
   const lastWant = liveState.wants.at(-1).wants[0].parameters;
   assert.equal(lastWant.profile, 'hub-b');
   assert.equal(lastWant.manager, '');
+});
+
+test('Wave 72 R4: production wiring (schedule + syncFromModel), in-flight updateLiveView cancel, no stop resurrection, stopNow vs unrelated scoped stop, new start during suspended stop & raw route ID rejection', async () => {
+  const now = 1_700_000_000_000;
+
+  // 1. Raw route ID rejection BEFORE trimming (R3-P2-02)
+  for (const badId of ['\nmtg-123', 'mtg-123\t', '\uFEFFmtg-123', 'm'.repeat(256) + '\n', ' mtg-123', 'mtg-123 ']) {
+    const mSpec = buildMeetingLiveViewSpec({
+      phase: 'upcoming', meetingId: badId, title: 'Bad ID', provider: 'Meet',
+      startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 2, lockDetails: true
+    }, meetingStrings, now);
+    assert.equal(mSpec.customAbilityParams?.meetingId, '', `meetingId should reject ${JSON.stringify(badId)}`);
+    const swSpec = buildSwarmLiveViewSpec({
+      phase: 'active', swarmId: badId, title: 'Bad Swarm', machine: badId, session: 's1',
+      workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true
+    }, swarmStrings, now);
+    assert.equal(swSpec.customAbilityParams?.swarmId, '', `swarmId should reject ${JSON.stringify(badId)}`);
+    assert.equal(swSpec.targetDest, 'agents');
+    assert.deepEqual(parseLiveViewOpenRoute({ dest: 'meetings', profile: 'hub-a', manager: 'mgr-a', meetingId: badId }), { kind: 'none', routeJson: '' });
+  }
+
+  // 2. Production Meeting schedule derivation & wiring (R3-P1-01)
+  const overviewSrc = readRepoFile('entry/src/main/ets/models/OverviewModel.ets');
+  assert.match(overviewSrc, /nativeLiveView\.syncMeetingsFromSchedule\(/);
+
+  const liveMtg = deriveMeetingLiveStateFromSchedule([
+    { id: 'allday', title: 'Holiday', provider: '', startMs: now - 1000, endMs: now + 86_400_000, allDay: true, autoJoinEnabled: false, isPrivate: false },
+    { id: 'live-1', title: 'Private Live', provider: 'Feishu', startMs: now - 120_000, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: true },
+    { id: 'soon-1', title: 'Soon', provider: 'Zoom', startMs: now + 300_000, endMs: now + 3_600_000, allDay: false, autoJoinEnabled: true, isPrivate: false }
+  ], true, now);
+  assert.equal(liveMtg.phase, 'live');
+  assert.equal(liveMtg.elapsedMs, 120_000);
+  assert.equal(liveMtg.lockDetails, false); // isPrivate forces redaction even when lockDetails=true
+
+  const soonMtg = deriveMeetingLiveStateFromSchedule([
+    { id: 'soon-1', title: 'Design Sync', provider: 'Zoom', startMs: now + 300_000, endMs: now + 3_600_000, allDay: false, autoJoinEnabled: true, isPrivate: false }
+  ], true, now);
+  assert.equal(soonMtg.phase, 'starting_soon');
+  const upMtg = deriveMeetingLiveStateFromSchedule([
+    { id: 'up-1', title: 'Roadmap', provider: 'Meet', startMs: now + 2_400_000, endMs: now + 4_200_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+  ], true, now);
+  assert.equal(upMtg.phase, 'upcoming');
+
+  resetMock();
+  const lvProd = new NativeLiveView();
+  lvProd.enabled = true;
+  lvProd.lockDetails = true;
+  assert.equal(await lvProd.syncMeetingsFromSchedule([
+    { id: 'mtg-prod', title: 'Prod Standup', provider: 'Feishu', startMs: now + 180_000, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+  ], now, 'hub-p', 'mgr-p'), true);
+  assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), true);
+  assert.equal(await lvProd.syncMeetingsFromSchedule([], now, 'hub-p', 'mgr-p'), true);
+  assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+  // 3. Production Swarm wiring via syncFromModel (R3-P1-01)
+  const swDerived = deriveSwarmLiveStateFromSessions([
+    { machine: 'mac', session: 's1', swarmId: 'sw-1', title: 'Squad 1', active: true, workingCount: 2, waitingCount: 0, totalCount: 3, doneThreads: 1, totalThreads: 4 }
+  ], true);
+  assert.equal(swDerived.phase, 'active');
+  assert.equal(swDerived.machine, 'mac');
+  const swMulti = deriveSwarmLiveStateFromSessions([
+    { machine: 'mac', session: 's1', swarmId: 'sw-1', title: 'Squad 1', active: true, workingCount: 1, waitingCount: 0, totalCount: 2, doneThreads: 1, totalThreads: 2 },
+    { machine: 'mac', session: 's2', swarmId: 'sw-2', title: 'Squad 2', active: true, workingCount: 0, waitingCount: 1, totalCount: 1, doneThreads: 0, totalThreads: 2 }
+  ], true);
+  assert.equal(swMulti.machine, '');
+  assert.equal(swMulti.session, '');
+
+  const makeModel = (rows) => ({
+    profile: { id: 'hub-p', manager: 'mgr-p' },
+    directoryReady: true,
+    directorySessions: rows,
+    sessions: rows,
+    machineName: (id) => id,
+    assistantReplyWorking: () => false
+  });
+  const swarmRow = {
+    kind: 'session',
+    id: 's1',
+    machine: 'mac-studio',
+    session: 's1',
+    title: 'Squad Alpha',
+    state: 'working',
+    detail: '',
+    data: () => ({
+      swarm: { present: true, swarm_id: 'sw-prod', title: 'Squad Alpha', active: true, working_count: 2, waiting_count: 1, worker_count: 4, done_threads: 1, total_threads: 4 }
+    })
+  };
+  await lvProd.syncFromModel(makeModel([swarmRow]), now);
+  assert.equal(liveState.nativeViews.has(SWARM_LIVE_VIEW_ID), true);
+  assert.equal(liveState.nativeViews.get(SWARM_LIVE_VIEW_ID).liveViewData.capsule.progress, 25);
+  await lvProd.syncFromModel(makeModel([]), now);
+  assert.equal(liveState.nativeViews.has(SWARM_LIVE_VIEW_ID), false);
+
+  // 4. In-flight updateLiveView cross-hub cancellation stops forgotten Hub B (R3-P1-02)
+  for (const kind of ['meeting', 'swarm']) {
+    resetMock();
+    const lv = new NativeLiveView();
+    lv.enabled = true;
+    lv.lockDetails = true;
+    if (kind === 'meeting') {
+      await lv.startOrUpdateMeeting({ phase: 'upcoming', meetingId: 'ma', title: 'A', provider: 'Meet', startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 1, lockDetails: true }, now, 'hub-a', 'mgr-a');
+    } else {
+      await lv.startOrUpdateSwarm({ phase: 'active', swarmId: 'sa', title: 'A', machine: 'mac', session: 's1', workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true }, now, 'hub-a', 'mgr-a');
+    }
+    let updEntered;
+    const updEnteredP = new Promise((r) => { updEntered = r; });
+    let releaseUpd;
+    liveState.onUpdateEntered = () => updEntered();
+    liveState.delayUpdateLiveView = new Promise((r) => { releaseUpd = r; });
+    const repB = kind === 'meeting'
+      ? lv.startOrUpdateMeeting({ phase: 'upcoming', meetingId: 'mb', title: 'Hub B Secret', provider: 'Zoom', startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 1, lockDetails: true }, now, 'hub-b', 'mgr-b')
+      : lv.startOrUpdateSwarm({ phase: 'active', swarmId: 'sb', title: 'Hub B Secret', machine: 'mac', session: 's2', workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true }, now, 'hub-b', 'mgr-b');
+    await updEnteredP;
+    const stopB = kind === 'meeting' ? lv.stopMeeting('hub-b') : lv.stopSwarm('hub-b');
+    releaseUpd();
+    liveState.delayUpdateLiveView = null;
+    await repB;
+    await stopB;
+    const id = kind === 'meeting' ? MEETING_LIVE_VIEW_ID : SWARM_LIVE_VIEW_ID;
+    assert.equal(liveState.nativeViews.has(id), false, `${kind} forgotten Hub B must not remain published`);
+  }
+
+  // 5. No resurrection on concurrent stop + setLockDetails(false/true) or unconditional stop + setLockDetails(false) (R3-P1-04)
+  for (const kind of ['meeting', 'swarm']) {
+    for (const mode of ['scoped_off', 'scoped_on', 'all_off']) {
+      resetMock();
+      const lv = new NativeLiveView();
+      lv.enabled = true;
+      lv.lockDetails = mode !== 'scoped_on';
+      if (kind === 'meeting') {
+        await lv.startOrUpdateMeeting({ phase: 'upcoming', meetingId: 'm-nr', title: 'No Resurrect', provider: 'Meet', startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 1, lockDetails: true }, now, 'hub-a', 'mgr-a');
+      } else {
+        await lv.startOrUpdateSwarm({ phase: 'active', swarmId: 's-nr', title: 'No Resurrect', machine: 'mac', session: 's1', workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true }, now, 'hub-a', 'mgr-a');
+      }
+      const stopP = mode === 'all_off'
+        ? (kind === 'meeting' ? lv.stopMeeting() : lv.stopSwarm())
+        : (kind === 'meeting' ? lv.stopMeeting('hub-a') : lv.stopSwarm('hub-a'));
+      const privP = lv.setLockDetails(mode === 'scoped_on');
+      await Promise.all([stopP, privP]);
+      const id = kind === 'meeting' ? MEETING_LIVE_VIEW_ID : SWARM_LIVE_VIEW_ID;
+      assert.equal(liveState.nativeViews.has(id), false, `${kind} ${mode} must not resurrect stopped view`);
+    }
+  }
+
+  // 6. Unrelated scoped stop does NOT cancel pending unconditional stop (RevB R3 shard_03 P1)
+  resetMock();
+  const lvUnc = new NativeLiveView();
+  lvUnc.enabled = true;
+  lvUnc.lockDetails = true;
+  let stEntered;
+  const stEnteredP = new Promise((r) => { stEntered = r; });
+  let releaseSt;
+  liveState.onStartEntered = () => stEntered();
+  liveState.delayStartLiveView = new Promise((r) => { releaseSt = r; });
+  const initA = lvUnc.startOrUpdateMeeting({ phase: 'upcoming', meetingId: 'mu', title: 'Uncond', provider: 'Meet', startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 1, lockDetails: true }, now, 'hub-a', 'mgr-a');
+  await stEnteredP;
+  const stopAll = lvUnc.stopNow();
+  const stopOther = lvUnc.stopNow('hub-x');
+  releaseSt();
+  liveState.delayStartLiveView = null;
+  await Promise.all([initA, stopAll, stopOther]);
+  assert.equal(liveState.nativeViews.size, 0);
+
+  // 7. New Hub B start arriving while native stopLiveView is suspended is NOT wiped out (R3-P2-01)
+  for (const kind of ['meeting', 'swarm']) {
+    resetMock();
+    const lv = new NativeLiveView();
+    lv.enabled = true;
+    lv.lockDetails = true;
+    if (kind === 'meeting') {
+      await lv.startOrUpdateMeeting({ phase: 'upcoming', meetingId: 'ma', title: 'Hub A', provider: 'Meet', startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 1, lockDetails: true }, now, 'hub-a', 'mgr-a');
+    } else {
+      await lv.startOrUpdateSwarm({ phase: 'active', swarmId: 'sa', title: 'Hub A', machine: 'mac', session: 's1', workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true }, now, 'hub-a', 'mgr-a');
+    }
+    let stopEntered;
+    const stopEnteredP = new Promise((r) => { stopEntered = r; });
+    let releaseStop;
+    liveState.onStopEntered = () => stopEntered();
+    liveState.delayStopLiveView = new Promise((r) => { releaseStop = r; });
+    const stopA = kind === 'meeting' ? lv.stopMeeting('hub-a') : lv.stopSwarm('hub-a');
+    await stopEnteredP;
+    const startB = kind === 'meeting'
+      ? lv.startOrUpdateMeeting({ phase: 'upcoming', meetingId: 'mb', title: 'Hub B New', provider: 'Zoom', startsAtMs: now + 120_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 1, lockDetails: true }, now, 'hub-b', 'mgr-b')
+      : lv.startOrUpdateSwarm({ phase: 'active', swarmId: 'sb', title: 'Hub B New', machine: 'mac', session: 's2', workingCount: 2, waitingCount: 0, totalCount: 2, doneThreads: 1, totalThreads: 2, lockDetails: true }, now, 'hub-b', 'mgr-b');
+    releaseStop();
+    liveState.delayStopLiveView = null;
+    await stopA;
+    assert.equal(await startB, true, `${kind} Hub B starting during suspended stop must succeed`);
+    const id = kind === 'meeting' ? MEETING_LIVE_VIEW_ID : SWARM_LIVE_VIEW_ID;
+    assert.match(JSON.stringify(liveState.nativeViews.get(id)), /Hub B New/);
+  }
 });

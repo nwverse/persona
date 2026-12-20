@@ -171,6 +171,30 @@ export interface LiveViewOpenRouteDecision {
   readonly routeJson: string;
 }
 
+export interface MeetingLiveScheduleEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly provider: string;
+  readonly startMs: number | null;
+  readonly endMs: number | null;
+  readonly allDay: boolean;
+  readonly autoJoinEnabled: boolean;
+  readonly isPrivate: boolean;
+}
+
+export interface SwarmSessionLiveInput {
+  readonly machine: string;
+  readonly session: string;
+  readonly swarmId: string;
+  readonly title: string;
+  readonly active: boolean;
+  readonly workingCount: number;
+  readonly waitingCount: number;
+  readonly totalCount: number;
+  readonly doneThreads: number;
+  readonly totalThreads: number;
+}
+
 export type RecordingLivePhase = 'recording' | 'paused' | 'uploading' | 'none';
 
 export interface RecordingLiveState {
@@ -821,11 +845,12 @@ function sanitizeLiveViewLabel(raw: string, maxChars: number): LiveViewSanitized
 }
 
 function sanitizeLiveViewRouteId(raw: string, maxLen: number = 256): string {
-  const trimmed = (raw || '').trim();
-  if (!trimmed || trimmed.length > maxLen) return '';
-  if (ROUTE_ID_FORBIDDEN_RE.test(trimmed)) return '';
-  if (isLiveViewSensitive(trimmed)) return '';
-  return trimmed;
+  const value = raw || '';
+  if (!value || value.length > maxLen) return '';
+  if (value !== value.trim()) return '';
+  if (ROUTE_ID_FORBIDDEN_RE.test(value)) return '';
+  if (isLiveViewSensitive(value)) return '';
+  return value;
 }
 
 function nonNegativeInt(value: number): number {
@@ -1010,13 +1035,11 @@ export function buildSwarmLiveViewSpec(
   const safeHeaderTitle = clipLiveViewText(headerTitle, 120);
   const countRatio = workingLabel + '/' + totalLabel;
 
-  const rawMachine = (state.machine || '').trim();
-  const rawSession = (state.session || '').trim();
-  const validMachine = rawMachine.length > 0 && rawMachine.length <= 256 && !isLiveViewSensitive(rawMachine);
-  const validSession = rawSession.length > 0 && rawSession.length <= 256 && !isLiveViewSensitive(rawSession);
-  const hasValidSessionRoute = validMachine && validSession;
-  const machine = hasValidSessionRoute ? rawMachine : '';
-  const session = hasValidSessionRoute ? rawSession : '';
+  const validMachine = sanitizeLiveViewRouteId(state.machine, 256);
+  const validSession = sanitizeLiveViewRouteId(state.session, 256);
+  const hasValidSessionRoute = validMachine.length > 0 && validSession.length > 0;
+  const machine = hasValidSessionRoute ? validMachine : '';
+  const session = hasValidSessionRoute ? validSession : '';
   const targetDest = hasValidSessionRoute ? 'session' : 'agents';
   const safeSwarmId = sanitizeLiveViewRouteId(state.swarmId, 256);
   const customParams: Record<string, string> = {
@@ -1057,25 +1080,140 @@ export function buildSwarmLiveViewSpec(
   };
 }
 
+export function deriveMeetingLiveStateFromSchedule(
+  entries: readonly MeetingLiveScheduleEntry[],
+  lockDetails: boolean,
+  nowMs: number = Date.now()
+): MeetingLiveState {
+  let livePick: MeetingLiveScheduleEntry | undefined;
+  let soonPick: MeetingLiveScheduleEntry | undefined;
+  let upcomingPick: MeetingLiveScheduleEntry | undefined;
+  const soonWindowMs = 15 * 60 * 1000;
+  const upcomingWindowMs = 60 * 60 * 1000;
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.allDay || entry.startMs === null || !Number.isFinite(entry.startMs)) continue;
+    const startMs = entry.startMs;
+    const endMs = entry.endMs !== null && Number.isFinite(entry.endMs) ? entry.endMs : null;
+    if (startMs <= nowMs && (endMs === null || endMs > nowMs)) {
+      if (!livePick || startMs > (livePick.startMs as number)) {
+        livePick = entry;
+      }
+      continue;
+    }
+    const delta = startMs - nowMs;
+    if (delta > 0 && delta <= soonWindowMs) {
+      if (!soonPick || startMs < (soonPick.startMs as number)) {
+        soonPick = entry;
+      }
+    } else if (delta > soonWindowMs && delta <= upcomingWindowMs) {
+      if (!upcomingPick || startMs < (upcomingPick.startMs as number)) {
+        upcomingPick = entry;
+      }
+    }
+  }
+
+  if (livePick) {
+    const startMs = Math.floor(livePick.startMs as number);
+    return {
+      phase: 'live',
+      meetingId: livePick.id,
+      title: livePick.title,
+      provider: livePick.provider,
+      startsAtMs: startMs,
+      elapsedMs: Math.max(0, Math.floor(nowMs - startMs)),
+      autoJoinEnabled: livePick.autoJoinEnabled,
+      participantCount: 0,
+      lockDetails: lockDetails && !livePick.isPrivate
+    };
+  }
+  const nextPick = soonPick || upcomingPick;
+  if (nextPick) {
+    return {
+      phase: soonPick ? 'starting_soon' : 'upcoming',
+      meetingId: nextPick.id,
+      title: nextPick.title,
+      provider: nextPick.provider,
+      startsAtMs: Math.floor(nextPick.startMs as number),
+      elapsedMs: 0,
+      autoJoinEnabled: nextPick.autoJoinEnabled,
+      participantCount: 0,
+      lockDetails: lockDetails && !nextPick.isPrivate
+    };
+  }
+  return emptyMeetingLiveState(lockDetails);
+}
+
+export function deriveSwarmLiveStateFromSessions(
+  sessions: readonly SwarmSessionLiveInput[],
+  lockDetails: boolean
+): SwarmLiveState {
+  const activeList: SwarmSessionLiveInput[] = [];
+  let workingSum = 0;
+  let waitingSum = 0;
+  let totalSum = 0;
+  let doneThreadsSum = 0;
+  let totalThreadsSum = 0;
+
+  for (let i = 0; i < sessions.length; i++) {
+    const s = sessions[i];
+    const w = nonNegativeInt(s.workingCount);
+    const wait = nonNegativeInt(s.waitingCount);
+    if (!s.active && w === 0 && wait === 0) continue;
+    activeList.push(s);
+    workingSum += w;
+    waitingSum += wait;
+    totalSum += Math.max(nonNegativeInt(s.totalCount), w + wait);
+    doneThreadsSum += nonNegativeInt(s.doneThreads);
+    totalThreadsSum += nonNegativeInt(s.totalThreads);
+  }
+
+  if (activeList.length === 0) {
+    return emptySwarmLiveState(lockDetails);
+  }
+
+  const primary = activeList.find((s: SwarmSessionLiveInput): boolean => nonNegativeInt(s.workingCount) > 0) || activeList[0];
+  const single = activeList.length === 1;
+  return {
+    phase: workingSum > 0 ? 'active' : 'waiting',
+    swarmId: primary.swarmId,
+    title: primary.title,
+    machine: single ? primary.machine : '',
+    session: single ? primary.session : '',
+    workingCount: workingSum,
+    waitingCount: waitingSum,
+    totalCount: Math.max(totalSum, workingSum + waitingSum),
+    doneThreads: Math.min(doneThreadsSum, totalThreadsSum),
+    totalThreads: totalThreadsSum,
+    lockDetails: lockDetails
+  };
+}
+
 export function parseLiveViewOpenRoute(
   params: Record<string, Object> | undefined | null
 ): LiveViewOpenRouteDecision {
   if (!params || typeof params !== 'object' || Array.isArray(params)) {
     return { kind: 'none', routeJson: '' };
   }
-  const dest = readString(params, 'dest').trim();
-  const profile = readString(params, 'profile').trim();
-  const manager = readString(params, 'manager').trim();
-  const machine = readString(params, 'machine').trim();
-  const session = readString(params, 'session').trim();
-  const meetingId = readString(params, 'meetingId').trim();
-  if ([dest, profile, manager, machine, session, meetingId].some((v: string): boolean => v.length > 256)) {
-    return { kind: 'none', routeJson: '' };
+  const dest = readString(params, 'dest');
+  const profile = readString(params, 'profile');
+  const manager = readString(params, 'manager');
+  const machine = readString(params, 'machine');
+  const session = readString(params, 'session');
+  const meetingId = readString(params, 'meetingId');
+  const fields: string[] = [dest, profile, manager, machine, session, meetingId];
+  for (let i = 0; i < fields.length; i++) {
+    const v = fields[i];
+    if (v.length > 256 || v !== v.trim() || ROUTE_ID_FORBIDDEN_RE.test(v)) {
+      return { kind: 'none', routeJson: '' };
+    }
   }
   if (dest === 'meetings') {
+    const safeMeetingId = meetingId ? sanitizeLiveViewRouteId(meetingId, 256) : '';
     return {
       kind: 'route',
-      routeJson: JSON.stringify({ dest: 'meetings', profile, manager, meetingId })
+      routeJson: JSON.stringify({ dest: 'meetings', profile, manager, meetingId: safeMeetingId })
     };
   }
   if (dest === 'agents') {
