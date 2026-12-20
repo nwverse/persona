@@ -349,7 +349,7 @@ const CARD_ANSWER_RETRY: ReadonlySet<string> = new Set<string>([
 ]);
 const CARD_ANSWER_RELAY_ID_RE: RegExp = /^segment-once:relay-[a-f0-9]{24}(?:-retry)?$/;
 const CONTEXT_TAG_NAMES: readonly string[] = ['persona-context', 'jarvis-context'];
-const CONTEXT_ATTR_TOKEN_RE: RegExp = /([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const CONTEXT_ATTR_TOKEN_RE: RegExp = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 
 type ContextAttrKind = 'message-source' | 'other-context' | 'invalid';
 
@@ -443,23 +443,23 @@ function matchAnyClosingContextTag(raw: string, pos: number): ClosingContextTagM
 }
 
 function isTagNameStart(ch: string): boolean {
-  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === ':' || ch.charCodeAt(0) >= 0x80;
 }
 
 function isTagNameChar(ch: string): boolean {
-  return isTagNameStart(ch) || (ch >= '0' && ch <= '9') || ch === '_' || ch === '-' || ch === ':';
+  return isTagNameStart(ch) || (ch >= '0' && ch <= '9') || ch === '-' || ch === '.';
 }
 
 function parseOtherOpeningTag(raw: string, pos: number): OtherOpeningTagParse {
-  if (pos + 2 >= raw.length || raw[pos] !== '<' || !isTagNameStart(raw[pos + 1])) {
+  if (pos + 1 >= raw.length || raw[pos] !== '<' || !isTagNameStart(raw[pos + 1])) {
     return { status: 'none' };
   }
   let nameEnd = pos + 2;
   while (nameEnd < raw.length && isTagNameChar(raw[nameEnd])) nameEnd++;
-  if (nameEnd >= raw.length) return { status: 'none' };
+  if (nameEnd >= raw.length) return { status: 'invalid' };
   const delim = raw[nameEnd];
   if (delim !== '>' && delim !== '/' && !/\s/.test(delim)) {
-    return { status: 'none' };
+    return { status: 'invalid' };
   }
   if (delim === '/' && (nameEnd + 1 >= raw.length || raw[nameEnd + 1] !== '>')) {
     return { status: 'invalid' };
@@ -473,6 +473,21 @@ function parseOtherOpeningTag(raw: string, pos: number): OtherOpeningTagParse {
   }
   if (classifyContextAttrs(attrs) === 'invalid') return { status: 'invalid' };
   return { status: 'tag', end: openEnd + 1 };
+}
+
+function isPlainLessThanProse(raw: string, pos: number): boolean {
+  const nextPos = pos + 1;
+  if (nextPos >= raw.length) return true;
+  const ch = raw[nextPos];
+  if (/\s/.test(ch) || ch === '=' || ch === '<' || ch === '>') return true;
+  if (ch >= '0' && ch <= '9') {
+    let i = nextPos + 1;
+    while (i < raw.length && ((raw[i] >= '0' && raw[i] <= '9') || raw[i] === '.')) i++;
+    if (i >= raw.length) return true;
+    const after = raw[i];
+    return /\s/.test(after) || '),;]}&|=!+-*/'.includes(after);
+  }
+  return false;
 }
 
 function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBlockParse {
@@ -552,12 +567,34 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
       scan = cdataEnd + 3;
       continue;
     }
+    if (raw.startsWith('<?', nextLt)) {
+      const piEnd = raw.indexOf('?>', nextLt + 2);
+      if (piEnd < 0) return { status: 'invalid' };
+      scan = piEnd + 2;
+      continue;
+    }
+    if (raw.startsWith('<!', nextLt)) {
+      const declEnd = findClosingAngleQuoteAware(raw, nextLt + 2);
+      if (declEnd < 0) return { status: 'invalid' };
+      scan = declEnd + 1;
+      continue;
+    }
+    if (raw.startsWith('</', nextLt)) {
+      if (nextLt + 2 >= raw.length || !isTagNameStart(raw[nextLt + 2])) return { status: 'invalid' };
+      let closeNameEnd = nextLt + 3;
+      while (closeNameEnd < raw.length && isTagNameChar(raw[closeNameEnd])) closeNameEnd++;
+      while (closeNameEnd < raw.length && /\s/.test(raw[closeNameEnd])) closeNameEnd++;
+      if (closeNameEnd >= raw.length || raw[closeNameEnd] !== '>') return { status: 'invalid' };
+      scan = closeNameEnd + 1;
+      continue;
+    }
     const otherTag = parseOtherOpeningTag(raw, nextLt);
     if (otherTag.status === 'invalid') return { status: 'invalid' };
     if (otherTag.status === 'tag' && otherTag.end !== undefined) {
       scan = otherTag.end;
       continue;
     }
+    if (!isPlainLessThanProse(raw, nextLt)) return { status: 'invalid' };
     scan = nextLt + 1;
   }
   return { status: 'invalid' };

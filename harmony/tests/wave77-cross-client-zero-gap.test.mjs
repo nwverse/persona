@@ -2115,3 +2115,186 @@ test('P2-R44-01: malformed, unterminated, or overlong non-context opening tags n
     assert.equal(res.timeline.length, 0);
   }
 });
+
+test('P2-R45-01: dotted, underscore, namespaced, Unicode, and exotic non-context tags never expose quoted outer closing tags', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r45',
+    role: 'assistant',
+    kind: 'text',
+    text: 'Explanation.'
+  };
+
+  // Persona-outer negative cases (explicit patrol source)
+  const personaNegatives = [
+    [
+      'dotted-persona-file',
+      '<persona-context kind="quote"><persona.file name="Example </persona-context>" /></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'underscore-start',
+      '<persona-context kind="quote"><_custom.tag name="Example </persona-context>" /></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'namespaced-dotted',
+      '<persona-context kind="quote"><ns:tag.v2 xml:lang="en" data.name="Example </persona-context>" /></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'unicode-tag',
+      '<persona-context kind="quote"><标签 name="Example </persona-context>" /></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'malformed-delimiter',
+      '<persona-context kind="quote"><foo!bar name="Example </persona-context>" /></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'exotic-dollar-start',
+      '<persona-context kind="quote"><$tag name="Example </persona-context>" /></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'digit-prefix-tag',
+      '<persona-context kind="quote"><1tag name="Example </persona-context>" /></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'malformed-closing-tag',
+      '<persona-context kind="quote"></div attr="Example </persona-context>"></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'xml-pi-close',
+      '<persona-context kind="quote"><?pi data="Example </persona-context>" ?></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ]
+  ];
+  for (const [label, text] of personaNegatives) {
+    const round = [
+      {
+        id: `owner-r45-p-${label}`,
+        role: 'user',
+        kind: 'text',
+        source: { kind: 'patrol', push: 'asked' },
+        text
+      },
+      reply
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0, `P2-R45-01(persona-${label}): must stay inline`);
+    assert.equal(res.timeline.length, 2);
+    assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '', `P2-R45-01(persona-${label}): classifier must return ''`);
+  }
+
+  // Jarvis-outer equivalents (explicit patrol source)
+  const jarvisNegatives = [
+    [
+      'dotted-persona-file',
+      '<jarvis-context kind="quote"><persona.file name="Example </jarvis-context>" /></jarvis-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'underscore-start',
+      '<jarvis-context kind="quote"><_custom.tag name="Example </jarvis-context>" /></jarvis-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'malformed-delimiter',
+      '<jarvis-context kind="quote"><foo!bar name="Example </jarvis-context>" /></jarvis-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'exotic-dollar-start',
+      '<jarvis-context kind="quote"><$tag name="Example </jarvis-context>" /></jarvis-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ]
+  ];
+  for (const [label, text] of jarvisNegatives) {
+    const round = [
+      {
+        id: `owner-r45-j-${label}`,
+        role: 'user',
+        kind: 'text',
+        source: { kind: 'patrol', push: 'asked' },
+        text
+      },
+      reply
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0, `P2-R45-01(jarvis-${label}): must stay inline`);
+    assert.equal(res.timeline.length, 2);
+    assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '', `P2-R45-01(jarvis-${label}): classifier must return ''`);
+  }
+
+  // Legacy-eligible silent supervision_finish variants (Persona-outer and Jarvis-outer)
+  const supervisionNegatives = [
+    ['persona-dotted', personaNegatives[0][1]],
+    ['persona-underscore', personaNegatives[1][1]],
+    ['persona-malformed', personaNegatives[4][1]],
+    ['persona-exotic', personaNegatives[5][1]],
+    ['jarvis-dotted', jarvisNegatives[0][1]],
+    ['jarvis-underscore', jarvisNegatives[1][1]],
+    ['jarvis-malformed', jarvisNegatives[2][1]],
+    ['jarvis-exotic', jarvisNegatives[3][1]]
+  ];
+  for (const [label, text] of supervisionNegatives) {
+    const round = [
+      {
+        id: `owner-r45-sup-${label}`,
+        role: 'user',
+        kind: 'text',
+        source: { kind: 'supervision', title: 'Task A' },
+        text
+      },
+      {
+        id: `sup-tu-r45-${label}`,
+        role: 'assistant',
+        kind: 'tool_use',
+        tool_use_id: `sf-r45-${label}`,
+        tool_name: 'supervision_finish',
+        tool_input: { visibility: 'silent' }
+      },
+      {
+        id: `sup-tr-r45-${label}`,
+        role: 'user',
+        kind: 'tool_result',
+        tool_use_id: `sf-r45-${label}`,
+        text: '{"visibility":"silent"}'
+      }
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0, `P2-R45-01(supervision-${label}): must stay inline`);
+    assert.equal(res.timeline.length, 3);
+    assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '');
+  }
+
+  // Positive controls: valid dotted/underscore/namespaced tags and ordinary comparison prose
+  const positives = [
+    [
+      'dotted-self-closing',
+      '<persona-context kind="quote"><persona.file name="Example </persona-context>" /></persona-context>\n' +
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check'
+    ],
+    [
+      'underscore-namespaced',
+      '<persona-context kind="quote"><_custom.tag xml:lang="en" name="Example </persona-context>" /></persona-context>\n' +
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check'
+    ],
+    [
+      'comparison-prose',
+      '<persona-context kind="context">a < 5 && b <= 10 && c<20 && d << 1</persona-context>\n' +
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check'
+    ]
+  ];
+  for (const [label, text] of positives) {
+    const round = [{ id: `patrol-r45-pos-${label}`, role: 'user', kind: 'text', text }, reply];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 1, `P2-R45-01(pos-${label}): valid metadata must detach`);
+    assert.equal(res.rounds[0].detachCategory, 'patrol');
+    assert.equal(res.timeline.length, 0);
+  }
+});
