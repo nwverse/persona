@@ -16,13 +16,9 @@ import (
 // ended in a whole session list for the manager. While its socket looks the same it waits 5, 10, 20, 40 s, then
 // 60 s between attempts; any change to the socket (it appears, is replaced, its directory or alias target changes)
 // is tried at once, so a restarted app-server is joined as fast as before. WebSocket endpoints keep the 5 s retry.
-const (
-	codexRetryFirst = 5 * time.Second
-	codexRetryMost  = time.Minute
-	// codexRetrySlack: runCodex's calls come every 5 s, later by its own work in between; an attempt due within half
-	// a tick goes with this call rather than the next.
-	codexRetrySlack = codexRetryFirst / 2
-)
+// codexRetrySlack: runCodex's calls come every 5 s, later by its own work in between; an attempt due within half
+// a tick goes with this call rather than the next. The schedule and slack live in agentexec/codex policy.
+const codexRetrySlack = codex.RetrySlack
 
 // codexSlowRetry is one slow-read thread's attempt stamp inside a codexRemote
 // refresh book (codex_remote.go). It is a node-local value, unrelated to the
