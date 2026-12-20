@@ -407,7 +407,7 @@ const stamp=state.errorStamp,error=state.error;
 if(!stamp||provider)return fail(error);
 const changed=await signInChangedSince(spec,stamp);
 if(catalogAbort.signal.throwIfAborted(),state.errorStamp===stamp){if(!changed)throw error;state.retryAt=state.failures=0}else{if(!params.refresh&&usable())return cached();if(!state.flight&&Date.now()<(state.retryAt??0))return fail(state.error??error)}}
-if(!strict&&!state.flight&&usable()&&turnsBusy())return deferCatalog(spec.key,params,automatic||!params.refresh),cached();
+if(!state.flight&&usable()&&turnsBusy())return deferCatalog(spec.key,params,automatic||!params.refresh),strict&&state.acp?{agent:RUNTIME,models:[]}:cached();
 if(!state.flight){
 catalogDeferred.delete(spec.key);
 const generation=processSequence,binGen=currentBinaryGen,base=isDefault&&provider?providerEnv:stripNativeEnv(providerEnv),env=!isDefault&&spec.env?{...base,...spec.env}:base;
