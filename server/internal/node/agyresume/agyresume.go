@@ -30,9 +30,13 @@ type Options struct {
 	Backoff     []time.Duration
 }
 
-// DefaultOptions is the production cold-start retry budget.
+// DefaultOptions is the production cold-start retry budget. It covers the short
+// window where the reconnecting ACP worker is still loading the session; a busy
+// queue that survives it stays parked for this connection, and a later reconnect
+// (new serial) or the enforce reconcile patrol retries it. Review/drift gates
+// park permanently for the owner's explicit Send Now.
 func DefaultOptions() Options {
-	return Options{MaxAttempts: 3, Backoff: []time.Duration{80 * time.Millisecond, 250 * time.Millisecond}}
+	return Options{MaxAttempts: 3, Backoff: []time.Duration{150 * time.Millisecond, 500 * time.Millisecond}}
 }
 
 // Evaluate reports whether a projected row is a restart-recovered runtime queue
