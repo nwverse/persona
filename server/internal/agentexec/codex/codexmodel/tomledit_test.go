@@ -21,9 +21,17 @@ model = "not-top-level"
 trust_level = "trusted"
 `
 
+func tomlMap(entries []codexmodel.TomlEntry) map[string]any {
+	out := make(map[string]any, len(entries))
+	for _, e := range entries {
+		out[e.Key] = e.Value
+	}
+	return out
+}
+
 // Only top-level strings and bools are read; a key of the same name inside a table is not the setting.
 func TestCodexTopLevel(t *testing.T) {
-	v := codexmodel.TomlTopLevel(sampleCodexConfig)
+	v := tomlMap(codexmodel.TomlTopLevel(sampleCodexConfig))
 	if v["model"] != "gpt-old" || v["model_reasoning_effort"] != "high" || v["hide_agent_reasoning"] != false {
 		t.Fatalf("%v", v)
 	}
@@ -66,14 +74,14 @@ sandbox_mode = "workspace-write"
 	if got := codexmodel.TomlSet("", "model", `a "quoted" one`); got != "model = \"a \\\"quoted\\\" one\"\n" {
 		t.Fatalf("empty file: %q", got)
 	}
-	if v := codexmodel.TomlTopLevel(codexmodel.TomlSet("", "model", `a "quoted" one`)); v["model"] != `a "quoted" one` {
+	if v := tomlMap(codexmodel.TomlTopLevel(codexmodel.TomlSet("", "model", `a "quoted" one`))); v["model"] != `a "quoted" one` {
 		t.Fatalf("round trip: %v", v)
 	}
 }
 
 func TestCodexTopLevelAndSetRespectMultilineValues(t *testing.T) {
 	in := "instructions = \"\"\"\n[not_a_table]\nmodel = \"inside-string\"\n\"\"\"\nmodel = \"gpt-old\"\n\n[profiles.fast]\nmodel = \"table-model\"\n"
-	vals := codexmodel.TomlTopLevel(in)
+	vals := tomlMap(codexmodel.TomlTopLevel(in))
 	if vals["model"] != "gpt-old" {
 		t.Fatalf("tomlTopLevel misread model across multiline string: %v", vals)
 	}

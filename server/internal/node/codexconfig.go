@@ -167,7 +167,14 @@ var (
 	tomlKV    = lazyre.New(`^\s*([A-Za-z0-9_-]+)\s*=\s*(.*)$`)
 )
 
-func tomlTopLevel(text string) map[string]any { return codexmodel.TomlTopLevel(text) }
+func tomlTopLevel(text string) map[string]any {
+	entries := codexmodel.TomlTopLevelEntries(text)
+	out := make(map[string]any, len(entries))
+	for _, e := range entries {
+		out[e.Key] = e.Value
+	}
+	return out
+}
 
 func tomlScalar(raw string) (any, bool) { return codexmodel.TomlScalar(raw) }
 

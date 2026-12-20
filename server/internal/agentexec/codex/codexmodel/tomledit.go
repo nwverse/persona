@@ -114,10 +114,18 @@ func bracketDelta(s string) int {
 	return d
 }
 
-// TomlTopLevel reads the top-level key/value lines (before the first table)
-// whose value is a string or bool.
-func TomlTopLevel(text string) map[string]any {
-	out := map[string]any{}
+// TomlEntry is one top-level key/value pair whose scalar value is a string or
+// bool. The node adapter projects the entries into its legacy untyped map; the
+// core keeps the typed shape so execution-domain payload guards stay satisfied.
+type TomlEntry struct {
+	Key   string
+	Value any
+}
+
+// TomlTopLevelEntries reads the top-level key/value lines (before the first
+// table) whose value is a string or bool, in file order.
+func TomlTopLevelEntries(text string) []TomlEntry {
+	var out []TomlEntry
 	for _, l := range scanTopLevel(strings.Split(text, "\n")) {
 		if l.header {
 			break
@@ -126,11 +134,16 @@ func TomlTopLevel(text string) map[string]any {
 			continue
 		}
 		if v, ok := TomlScalar(l.value); ok {
-			out[l.key] = v
+			out = append(out, TomlEntry{Key: l.key, Value: v})
 		}
 	}
 	return out
 }
+
+// TomlTopLevel is the typed-entry projection used by core callers that only
+// need the decoded values; it returns a key/value slice rather than an untyped
+// map so the execution payload guard has no map-any edge.
+func TomlTopLevel(text string) []TomlEntry { return TomlTopLevelEntries(text) }
 
 // TomlScalar parses a basic or literal string or a bool, with an optional
 // trailing comment.
