@@ -536,7 +536,8 @@ function hasMalformedContextTagTail(
   let scan = p;
   let quote = '';
   let sawAttrAssign = false;
-  let sawQuote = false;
+  let sawHeaderQuote = false;
+  let sawLogicalCombinator = false;
   let sawSelfClose = false;
   let sawInvisibleOutsideQuotes = false;
   let sawCloseAngle = false;
@@ -548,8 +549,13 @@ function hasMalformedContextTagTail(
       scan++;
       continue;
     }
+    if (raw.startsWith('&&', scan) || raw.startsWith('||', scan)) {
+      sawLogicalCombinator = true;
+      scan += 2;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
-      sawQuote = true;
+      if (!sawLogicalCombinator) sawHeaderQuote = true;
       quote = ch;
       scan++;
       continue;
@@ -624,7 +630,7 @@ function hasMalformedContextTagTail(
     }
     scan++;
   }
-  if (sawAttrAssign || sawQuote || sawSelfClose) return true;
+  if (sawAttrAssign || sawHeaderQuote || sawSelfClose) return true;
   if (
     sawCloseAngle &&
     (isClose || sawInvisibleOutsideQuotes || startsWithJsonBraceAfter(raw, closeAnglePos + 1))
@@ -897,6 +903,28 @@ function containsMessageSourceOrInvalidContextTag(text: string): boolean {
   return false;
 }
 
+const XML_ENTITY_RE: RegExp = /&(?:lt|gt|quot|apos|amp|#([0-9]+)|#[xX]([0-9a-fA-F]+));/g;
+
+function decodeXmlEntitiesOnce(raw: string): string {
+  if (!raw.includes('&')) return raw;
+  return raw.replace(XML_ENTITY_RE, (match: string, dec?: string, hex?: string): string => {
+    if (dec !== undefined) {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    if (hex !== undefined) {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    if (match === '&lt;') return '<';
+    if (match === '&gt;') return '>';
+    if (match === '&quot;') return '"';
+    if (match === '&apos;') return "'";
+    if (match === '&amp;') return '&';
+    return match;
+  });
+}
+
 function containsMessageSourceOrInvalidContextTagInAttrs(attrs: string): boolean {
   const re = new RegExp(CONTEXT_ATTR_TOKEN_RE.source, 'g');
   let cursor = 0;
@@ -908,6 +936,8 @@ function containsMessageSourceOrInvalidContextTagInAttrs(attrs: string): boolean
     if (!match || match.index !== cursor) return true;
     const value = match[2] !== undefined ? match[2] : match[3];
     if (containsMessageSourceOrInvalidContextTag(value)) return true;
+    const decoded = decodeXmlEntitiesOnce(value);
+    if (decoded !== value && containsMessageSourceOrInvalidContextTag(decoded)) return true;
     cursor = re.lastIndex;
   }
   return false;
