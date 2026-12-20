@@ -12,6 +12,7 @@ const liveState = {
   nativeViews: new Map(),
   startErrorCode: 0,
   updateErrorCode: 0,
+  updateErrorPredicate: null,
   stopErrorCode: 0,
   wants: [],
   delayIsEnabled: null,
@@ -85,7 +86,14 @@ registerHooks({
             async updateLiveView(view) {
               if (s.onUpdateEntered) { const fn = s.onUpdateEntered; s.onUpdateEntered = null; fn(view); }
               if (s.delayUpdateLiveView) await s.delayUpdateLiveView;
-              if (s.updateErrorCode) { const e = new Error('update'); e.code = s.updateErrorCode; s.updateErrorCode = 0; throw e; }
+              if (s.updateErrorPredicate && s.updateErrorPredicate(view)) {
+                const e = new Error('update');
+                e.code = s.updateErrorCode || 1003500099;
+                s.updateErrorPredicate = null;
+                s.updateErrorCode = 0;
+                throw e;
+              }
+              if (s.updateErrorCode && !s.updateErrorPredicate) { const e = new Error('update'); e.code = s.updateErrorCode; s.updateErrorCode = 0; throw e; }
               s.updated.push(view);
               s.nativeViews.set(view.id, view);
               return { resultCode: 0, message: 'ok' };
@@ -181,6 +189,7 @@ function resetMock() {
   liveState.nativeViews.clear();
   liveState.startErrorCode = 0;
   liveState.updateErrorCode = 0;
+  liveState.updateErrorPredicate = null;
   liveState.stopErrorCode = 0;
   liveState.wants.length = 0;
   liveState.delayIsEnabled = null;
@@ -1420,11 +1429,18 @@ test('Wave 72 R5: fail-closed overview projection, bounded unknown-end meetings,
       await lv.startOrUpdateSwarm({ phase: 'active', swarmId: 's-a', title: 'Unredacted Swarm A', machine: 'mac', session: 's1', workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true }, now, 'hub-a', 'mgr-a');
     }
     liveState.updateErrorCode = 1003500099;
+    liveState.updateErrorPredicate = (view) => {
+      const params = view?.liveViewData?.primary?.layoutData?.abilityParameters;
+      return kind === 'meeting'
+        ? params?.meetingId === 'm-b'
+        : params?.swarmId === 's-b';
+    };
     const privOff = lv.setLockDetails(false);
     const replaceB = kind === 'meeting'
       ? lv.startOrUpdateMeeting({ phase: 'upcoming', meetingId: 'm-b', title: 'Fail B', provider: 'Meet', startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 1, lockDetails: true }, now, 'hub-b', 'mgr-b')
       : lv.startOrUpdateSwarm({ phase: 'active', swarmId: 's-b', title: 'Fail B', machine: 'mac', session: 's2', workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true }, now, 'hub-b', 'mgr-b');
     await Promise.all([privOff, replaceB]);
+    assert.equal(await replaceB, false, `${kind} replacement B must fail via targeted predicate`);
     const id = kind === 'meeting' ? MEETING_LIVE_VIEW_ID : SWARM_LIVE_VIEW_ID;
     const view = liveState.nativeViews.get(id);
     if (view) {
@@ -1527,4 +1543,177 @@ test('Wave 72 R5: fail-closed overview projection, bounded unknown-end meetings,
     { id: 'm-priv', title: 'Confidential Review', location: '123 Main St', startMs: now + 60_000, endMs: now + 1_800_000, allDay: false, isPrivate: true }
   ]), now, 'hub-a', 'mgr-a');
   assert.doesNotMatch(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Confidential Review|123 Main St/);
+});
+
+test('Wave 72 R6: source-level privacy downgrade fail-closed, failed-teardown disclosure lock, empty refresh sync outside calendar gate & concurrent scoped stop retry', async () => {
+  const now = 1_700_000_000_000;
+
+  // 1. R5-P1-01: same (hub-a, m-pub) public -> isPrivate: true and public -> missing isPrivate with update failure stops fail-closed
+  for (const mode of ['explicit_private', 'missing_privacy']) {
+    resetMock();
+    const lv = new NativeLiveView();
+    lv.enabled = true;
+    lv.lockDetails = true;
+    assert.equal(await lv.syncMeetingsFromSchedule(projectOverviewMeetingsForLiveView([
+      { id: 'm-pub', title: 'Public Quarterly Sync', location: 'https://zoom.us/j/123', startMs: now + 60_000, endMs: now + 1_800_000, allDay: false, isPrivate: false }
+    ]), now, 'hub-a', 'mgr-a'), true);
+    assert.match(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Public Quarterly Sync/);
+
+    liveState.updateErrorCode = 1003500099;
+    const entry = {
+      id: 'm-pub',
+      title: 'Public Quarterly Sync',
+      location: 'https://zoom.us/j/123',
+      startMs: now + 60_000,
+      endMs: now + 1_800_000,
+      allDay: false
+    };
+    if (mode === 'explicit_private') entry.isPrivate = true;
+    const downgradeOk = await lv.syncMeetingsFromSchedule(projectOverviewMeetingsForLiveView([entry]), now, 'hub-a', 'mgr-a');
+    assert.equal(downgradeOk, false, `meeting downgrade (${mode}) update should fail`);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false, `meeting downgrade (${mode}) must stop fail-closed`);
+    assert.equal(lv.meetingActive, false);
+
+    // Subsequent global false -> true toggle must NOT restore the previously public title
+    await lv.setLockDetails(false);
+    await lv.setLockDetails(true);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+    assert.doesNotMatch(JSON.stringify(liveState.updated), /Public Quarterly Sync/);
+  }
+
+  // Same (hub-a, m-pub) public -> private where BOTH update and stop fail must NOT restore title on false -> true
+  resetMock();
+  const lvDoubleFail = new NativeLiveView();
+  lvDoubleFail.enabled = true;
+  lvDoubleFail.lockDetails = true;
+  assert.equal(await lvDoubleFail.syncMeetingsFromSchedule(projectOverviewMeetingsForLiveView([
+    { id: 'm-pub', title: 'Revoked Public Sync', location: 'https://zoom.us/j/123', startMs: now + 60_000, endMs: now + 1_800_000, allDay: false, isPrivate: false }
+  ]), now, 'hub-a', 'mgr-a'), true);
+  liveState.updateErrorCode = 1003500099;
+  liveState.stopErrorCode = 1003500099;
+  assert.equal(await lvDoubleFail.syncMeetingsFromSchedule(projectOverviewMeetingsForLiveView([
+    { id: 'm-pub', title: 'Revoked Public Sync', location: 'https://zoom.us/j/123', startMs: now + 60_000, endMs: now + 1_800_000, allDay: false, isPrivate: true }
+  ]), now, 'hub-a', 'mgr-a'), false);
+  const updatesBeforeToggle = liveState.updated.length;
+  await lvDoubleFail.setLockDetails(false);
+  await lvDoubleFail.setLockDetails(true);
+  assert.equal(liveState.updated.length, updatesBeforeToggle, 'pending failed teardown must never send disclosure update');
+  assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false, 'retry during setLockDetails removes revoked view');
+
+  // Same (hub-a, s-pub) swarm source downgrade with update failure stops fail-closed
+  resetMock();
+  const lvSwDown = new NativeLiveView();
+  lvSwDown.enabled = true;
+  lvSwDown.lockDetails = true;
+  assert.equal(await lvSwDown.startOrUpdateSwarm({
+    phase: 'active', swarmId: 's-pub', title: 'Public Swarm', machine: 'mac', session: 's1',
+    workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true
+  }, now, 'hub-a', 'mgr-a'), true);
+  liveState.updateErrorCode = 1003500099;
+  assert.equal(await lvSwDown.startOrUpdateSwarm({
+    phase: 'active', swarmId: 's-pub', title: 'Public Swarm', machine: 'mac', session: 's1',
+    workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: false
+  }, now, 'hub-a', 'mgr-a'), false);
+  assert.equal(liveState.nativeViews.has(SWARM_LIVE_VIEW_ID), false);
+  assert.equal(lvSwDown.swarmActive, false);
+
+  // Unrelated Hub B failing with lockDetails=false must NOT stop Hub A's valid public view
+  resetMock();
+  const lvCross = new NativeLiveView();
+  lvCross.enabled = true;
+  lvCross.lockDetails = true;
+  assert.equal(await lvCross.startOrUpdateMeeting({
+    phase: 'upcoming', meetingId: 'm-a', title: 'Hub A Valid Public', provider: 'Zoom',
+    startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 2, lockDetails: true
+  }, now, 'hub-a', 'mgr-a'), true);
+  liveState.updateErrorCode = 1003500099;
+  assert.equal(await lvCross.startOrUpdateMeeting({
+    phase: 'upcoming', meetingId: 'm-a', title: 'Hub B Private Fail', provider: 'Meet',
+    startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 1, lockDetails: false
+  }, now, 'hub-b', 'mgr-b'), false);
+  assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), true);
+  assert.match(JSON.stringify(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID)), /Hub A Valid Public/);
+  assert.equal(lvCross.meetingActive, true);
+
+  // 2. R5-P1-02: redacted Hub A -> failed stopNow('hub-a') -> setLockDetails(true) NEVER discloses A; subsequent retry removes view
+  for (const kind of ['meeting', 'swarm']) {
+    resetMock();
+    const lv = new NativeLiveView();
+    lv.enabled = true;
+    lv.lockDetails = false;
+    if (kind === 'meeting') {
+      assert.equal(await lv.startOrUpdateMeeting({
+        phase: 'upcoming', meetingId: 'm-forget', title: 'Forgotten Hub A Secret', provider: 'Zoom',
+        startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 2, lockDetails: true
+      }, now, 'hub-a', 'mgr-a'), true);
+    } else {
+      assert.equal(await lv.startOrUpdateSwarm({
+        phase: 'active', swarmId: 's-forget', title: 'Forgotten Hub A Secret', machine: 'mac', session: 's1',
+        workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true
+      }, now, 'hub-a', 'mgr-a'), true);
+    }
+    const id = kind === 'meeting' ? MEETING_LIVE_VIEW_ID : SWARM_LIVE_VIEW_ID;
+    assert.doesNotMatch(JSON.stringify(liveState.nativeViews.get(id)), /Forgotten Hub A Secret/);
+
+    liveState.stopErrorCode = 1003500099;
+    await lv.stopNow('hub-a');
+    assert.equal(kind === 'meeting' ? lv.meetingActive : lv.swarmActive, true);
+    assert.equal(liveState.nativeViews.has(id), true);
+
+    // Keep stop failing while enabling lockDetails so update behavior is strictly verified
+    liveState.stopErrorCode = 1003500099;
+    const updBefore = liveState.updated.length;
+    await lv.setLockDetails(true);
+    assert.equal(liveState.updated.length, updBefore, `${kind} setLockDetails(true) must not update retained view after failed stop`);
+    assert.doesNotMatch(JSON.stringify(liveState.updated), /Forgotten Hub A Secret/);
+
+    // Subsequent retry succeeds and removes the view
+    await lv.stopNow('hub-a');
+    assert.equal(kind === 'meeting' ? lv.meetingActive : lv.swarmActive, false);
+    assert.equal(liveState.nativeViews.has(id), false);
+  }
+
+  // 3. R5-P2-01: OverviewModel syncMeetingsFromSchedule is outside the calendar rebuild gate
+  const overviewSrc = readRepoFile('entry/src/main/ets/models/OverviewModel.ets');
+  const gateIdx = overviewSrc.indexOf('if (todosOk || routinesOk || liveMeetings.length > 0 || this.lastLoadedMs === 0)');
+  const closeIdx = overviewSrc.indexOf('}', gateIdx);
+  const syncIdx = overviewSrc.indexOf('nativeLiveView.syncMeetingsFromSchedule(');
+  assert.ok(gateIdx > 0 && closeIdx > gateIdx, 'calendar rebuild gate must exist');
+  assert.ok(syncIdx > closeIdx, 'syncMeetingsFromSchedule must be invoked outside the calendar rebuild condition');
+
+  // 4. R5-P2-02: scoped stop submitted during suspended failing unconditional stop still removes native view
+  for (const kind of ['meeting', 'swarm']) {
+    resetMock();
+    const lv = new NativeLiveView();
+    lv.enabled = true;
+    lv.lockDetails = true;
+    if (kind === 'meeting') {
+      assert.equal(await lv.startOrUpdateMeeting({
+        phase: 'upcoming', meetingId: 'm-conc', title: 'Concurrent Stop', provider: 'Zoom',
+        startsAtMs: now + 60_000, elapsedMs: 0, autoJoinEnabled: false, participantCount: 1, lockDetails: true
+      }, now, 'hub-a', 'mgr-a'), true);
+    } else {
+      assert.equal(await lv.startOrUpdateSwarm({
+        phase: 'active', swarmId: 's-conc', title: 'Concurrent Stop', machine: 'mac', session: 's1',
+        workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true
+      }, now, 'hub-a', 'mgr-a'), true);
+    }
+    let stopEntered;
+    const stopEnteredP = new Promise((r) => { stopEntered = r; });
+    let releaseStop;
+    liveState.onStopEntered = () => stopEntered();
+    liveState.delayStopLiveView = new Promise((r) => { releaseStop = r; });
+    liveState.stopErrorCode = 1003500099; // fail first (unconditional) stop only
+
+    const stopAll = kind === 'meeting' ? lv.stopMeeting('') : lv.stopSwarm('');
+    await stopEnteredP;
+    const stopScoped = kind === 'meeting' ? lv.stopMeeting('hub-a') : lv.stopSwarm('hub-a');
+    releaseStop();
+    liveState.delayStopLiveView = null;
+    await Promise.all([stopAll, stopScoped]);
+
+    const id = kind === 'meeting' ? MEETING_LIVE_VIEW_ID : SWARM_LIVE_VIEW_ID;
+    assert.equal(kind === 'meeting' ? lv.meetingActive : lv.swarmActive, false, `${kind} scoped retry queued during stop_all must clear active state`);
+    assert.equal(liveState.nativeViews.has(id), false, `${kind} scoped retry queued during stop_all must remove native view`);
+  }
 });

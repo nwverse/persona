@@ -552,14 +552,14 @@ export class OverviewModel {
     }
     if (todosOk || routinesOk || liveMeetings.length > 0 || this.lastLoadedMs === 0) {
       this.calendar = buildOverviewScheduleAndCalendar(liveMeetings, liveTodos, liveRoutines, Date.now());
-      if (meetingsLoaded && !client.isDetached() && client.profile.id) {
-        nativeLiveView.syncMeetingsFromSchedule(
-          projectOverviewMeetingsForLiveView(liveMeetings),
-          Date.now(),
-          client.profile.id,
-          client.profile.manager
-        ).catch(() => {});
-      }
+    }
+    if (meetingsLoaded && !client.isDetached() && client.profile.id) {
+      nativeLiveView.syncMeetingsFromSchedule(
+        projectOverviewMeetingsForLiveView(liveMeetings),
+        Date.now(),
+        client.profile.id,
+        client.profile.manager
+      ).catch(() => {});
     }
     this.recentNotificationsCount = nextNotifCount;
     if (digestSettledOk) {
