@@ -232,6 +232,7 @@ func (t *Tracker) Reset() {
 func (t *Tracker) run(key, id string, st *state, send SendNow, opts Options) {
 	go func() {
 		var code string
+		exhausted := false
 		for attempt := 0; attempt < opts.MaxAttempts; attempt++ {
 			err := send(id)
 			code = ErrorCode(err)
@@ -239,18 +240,20 @@ func (t *Tracker) run(key, id string, st *state, send SendNow, opts Options) {
 				t.finish(key, st, true)
 				return
 			}
-			if !Retryable(code) || attempt == opts.MaxAttempts-1 {
+			if !Retryable(code) {
+				break // deliberate review/drift/echo barrier: park for the owner
+			}
+			if attempt == opts.MaxAttempts-1 {
+				exhausted = true // transient busy survived the whole retry budget
 				break
 			}
 			wait := opts.Backoff[min(attempt, len(opts.Backoff)-1)]
 			time.Sleep(wait)
 		}
-		retryable := Retryable(code)
 		t.mu.Lock()
-		cur := t.m[key]
-		if cur == st {
+		if t.m[key] == st {
 			st.inFlight = false
-			if !retryable || st.attempts >= opts.MaxAttempts {
+			if exhausted || !Retryable(code) {
 				st.blocked = true
 			}
 		}
