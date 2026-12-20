@@ -645,12 +645,29 @@ function hasAnyClosingContextTagAfter(raw: string, pos: number): boolean {
   return false;
 }
 
+function isBenignContainerAttrTail(slice: string): boolean {
+  if (classifyContextAttrs(slice) !== 'other-context') return false;
+  const re = new RegExp(CONTEXT_ATTR_TOKEN_RE.source, 'g');
+  let match: RegExpExecArray | null = re.exec(slice);
+  while (match !== null) {
+    if (match[1] === 'kind') {
+      const value = match[2] !== undefined ? match[2] : match[3];
+      if (value.trim() === 'message-source' || decodeXmlEntitiesOnce(value).trim() === 'message-source') {
+        return false;
+      }
+    }
+    match = re.exec(slice);
+  }
+  return true;
+}
+
 function hasMalformedContextTagTail(
   raw: string,
   cursor: number,
   isClose: boolean,
   tag: string,
-  entityAware: boolean = false
+  entityAware: boolean = false,
+  allowTrailingContainerAttrs: boolean = false
 ): boolean {
   let p = cursor;
   while (p < raw.length && isAsciiWhitespace(raw[p])) p++;
@@ -665,6 +682,8 @@ function hasMalformedContextTagTail(
   let sawAttrAssign = false;
   let sawHeaderQuote = false;
   let sawLogicalCombinator = false;
+  let sawCompletedComparisonClause = false;
+  let awaitingComparisonRhs = false;
   let expectComparisonQuote = false;
   let expectKindEqualityQuote = false;
   let inKindEqualityQuote = false;
@@ -695,6 +714,8 @@ function hasMalformedContextTagTail(
           ) {
             sawMessageSourceComparison = true;
           }
+          sawCompletedComparisonClause = true;
+          awaitingComparisonRhs = false;
           inKindEqualityQuote = false;
           inExemptQuote = false;
           afterExemptQuote = true;
@@ -709,6 +730,8 @@ function hasMalformedContextTagTail(
     const combStep = matchLogicalCombinatorStep(raw, scan, entityAware);
     if (combStep > 0) {
       sawLogicalCombinator = true;
+      sawCompletedComparisonClause = false;
+      awaitingComparisonRhs = false;
       expectComparisonQuote = false;
       expectKindEqualityQuote = false;
       afterExemptQuote = false;
@@ -721,6 +744,8 @@ function hasMalformedContextTagTail(
       if (sawLogicalCombinator) {
         expectComparisonQuote = true;
         expectKindEqualityQuote = op.isEquality && lastIdentifier === 'kind';
+        awaitingComparisonRhs = true;
+        sawCompletedComparisonClause = false;
       }
       afterExemptQuote = false;
       lastIdentifier = '';
@@ -794,7 +819,6 @@ function hasMalformedContextTagTail(
     }
     const startStep = tagNameStartStep(raw, scan);
     if (startStep > 0) {
-      if (afterExemptQuote) sawBareAttrAfterExemptQuote = true;
       let nameEnd = scan + startStep;
       let step = tagNameCharStep(raw, nameEnd);
       while (step > 0) {
@@ -818,6 +842,21 @@ function hasMalformedContextTagTail(
       }
       const eqStep = matchXmlCharStep(raw, afterName, '=', 61, '', entityAware);
       if (eqStep > 0 && matchXmlCharStep(raw, afterName + eqStep, '=', 61, '', entityAware) === 0) {
+        if (
+          allowTrailingContainerAttrs &&
+          sawLogicalCombinator &&
+          sawCompletedComparisonClause &&
+          !awaitingComparisonRhs
+        ) {
+          const attrTailEnd = findTagTailEndQuoteAware(raw, scan);
+          if (
+            (attrTailEnd >= raw.length || raw[attrTailEnd] !== '>') &&
+            isBenignContainerAttrTail(raw.slice(scan, attrTailEnd))
+          ) {
+            break;
+          }
+        }
+        if (afterExemptQuote) sawBareAttrAfterExemptQuote = true;
         sawAttrAssign = true;
         expectComparisonQuote = false;
         expectKindEqualityQuote = false;
@@ -826,12 +865,21 @@ function hasMalformedContextTagTail(
         scan = afterName + eqStep;
         continue;
       }
+      if (afterExemptQuote) sawBareAttrAfterExemptQuote = true;
+      if (sawLogicalCombinator) {
+        sawCompletedComparisonClause = true;
+        awaitingComparisonRhs = false;
+      }
       lastIdentifier = raw.slice(scan, nameEnd);
       expectComparisonQuote = false;
       expectKindEqualityQuote = false;
       afterExemptQuote = false;
       scan = nameEnd;
       continue;
+    }
+    if (sawLogicalCombinator && ((ch >= '0' && ch <= '9') || ch === ')')) {
+      sawCompletedComparisonClause = true;
+      awaitingComparisonRhs = false;
     }
     expectComparisonQuote = false;
     expectKindEqualityQuote = false;
@@ -860,7 +908,8 @@ function hasInvisibleContextTagCandidateAt(
   raw: string,
   pos: number,
   atLeadingPos: boolean = false,
-  entityAware: boolean = false
+  entityAware: boolean = false,
+  allowTrailingContainerAttrs: boolean = false
 ): boolean {
   if (pos >= raw.length || raw[pos] !== '<') return false;
   let i = pos + 1;
@@ -918,7 +967,9 @@ function hasInvisibleContextTagCandidateAt(
     if (matchedChars === tag.length && isContextTagBoundary(raw, cursor)) {
       if (
         invisible ||
-        (sawOpeningWhitespace && (atLeadingPos || hasMalformedContextTagTail(raw, cursor, isClose, tag, entityAware)))
+        (sawOpeningWhitespace &&
+          (atLeadingPos ||
+            hasMalformedContextTagTail(raw, cursor, isClose, tag, entityAware, allowTrailingContainerAttrs)))
       ) {
         return true;
       }
@@ -1070,13 +1121,17 @@ function parseOtherOpeningTag(
       }
       return { status: 'tag', end: openEnd + 1 };
     }
-    if (hasForbiddenContentInAttrBearingSegment(attrs, allowEntityDecode, entityAwareRaw)) {
+    let invalidSeg = raw.slice(pos + 1, openEnd);
+    if (invalidSeg.endsWith('/')) {
+      invalidSeg = invalidSeg.slice(0, -1);
+    }
+    if (hasForbiddenContentInAttrBearingSegment(invalidSeg, allowEntityDecode, entityAwareRaw)) {
       return { status: 'forbidden-attr' };
     }
     return { status: 'invalid', end: openEnd + 1 };
   }
   const tailEnd = findTagTailEndQuoteAware(raw, nameEnd);
-  if (hasForbiddenContentInAttrBearingSegment(raw.slice(nameEnd, tailEnd), allowEntityDecode, entityAwareRaw)) {
+  if (hasForbiddenContentInAttrBearingSegment(raw.slice(pos + 1, tailEnd), allowEntityDecode, entityAwareRaw)) {
     return { status: 'forbidden-attr' };
   }
   const end = tailEnd < raw.length && raw[tailEnd] === '>' ? tailEnd + 1 : tailEnd;
@@ -1144,9 +1199,10 @@ function tryScanMarkupAtLt(
   text: string,
   lt: number,
   allowEntityDecode: boolean,
-  entityAwareRaw: boolean
+  entityAwareRaw: boolean,
+  allowTrailingContainerAttrs: boolean = false
 ): number {
-  if (hasInvisibleContextTagCandidateAt(text, lt, false, entityAwareRaw)) return -1;
+  if (hasInvisibleContextTagCandidateAt(text, lt, false, entityAwareRaw, allowTrailingContainerAttrs)) return -1;
   const openTag = matchContextTagNameAt(text, lt);
   if (openTag) {
     const attrStart = lt + 1 + openTag.length;
@@ -1161,7 +1217,7 @@ function tryScanMarkupAtLt(
     const piEnd = text.indexOf('?>', lt + 2);
     const segmentEnd = piEnd >= 0 ? piEnd : findTagTailEndQuoteAware(text, lt + 2);
     const piBody = text.slice(lt + 2, segmentEnd);
-    if (hasForbiddenContentInAttrBearingSegment(piBody, allowEntityDecode, entityAwareRaw)) return -1;
+    if (hasForbiddenContentInAttrBearingSegment(piBody, allowEntityDecode, entityAwareRaw, true)) return -1;
     return piEnd >= 0
       ? piEnd + 2
       : (segmentEnd < text.length && text[segmentEnd] === '>' ? segmentEnd + 1 : segmentEnd);
@@ -1230,13 +1286,20 @@ function inspectAttributeValueForForbiddenTag(value: string, allowEntityDecode: 
 function hasForbiddenContentInAttrBearingSegment(
   segment: string,
   allowEntityDecode: boolean,
-  entityAwareRaw: boolean
+  entityAwareRaw: boolean,
+  allowTrailingContainerAttrs: boolean = false
 ): boolean {
   const attrRe = new RegExp(CONTEXT_ATTR_TOKEN_RE.source, 'y');
   let pos = 0;
   while (pos < segment.length) {
     if (segment[pos] === '<') {
-      const next = tryScanMarkupAtLt(segment, pos, allowEntityDecode, entityAwareRaw);
+      const next = tryScanMarkupAtLt(
+        segment,
+        pos,
+        allowEntityDecode,
+        entityAwareRaw,
+        allowTrailingContainerAttrs
+      );
       if (next < 0) return true;
       pos = next > pos ? next : pos + 1;
       continue;

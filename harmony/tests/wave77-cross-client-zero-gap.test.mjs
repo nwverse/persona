@@ -5837,3 +5837,124 @@ test('P2-R67-01 & P3-R67-01: nested markup inside PIs preserves complete protoco
     }
   }
 });
+
+test('P2-R68-01 & P3-R68-01: malformed assignment-shaped markup preserves attr inspection and PI comparisons stop before benign container attrs', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r69',
+    role: 'assistant',
+    kind: 'text',
+    text: 'All good.'
+  };
+  const pairs = [
+    ['persona-context', 'jarvis-context'],
+    ['jarvis-context', 'persona-context']
+  ];
+
+  // 1: P2-R68-01 negative controls (both directions, both quote styles, named & numeric hex NCR, 3 eligibility paths)
+  for (const [outer, inner] of pairs) {
+    const namedEnc = `&lt;${inner} kind=&quot;message-source&quot;&gt;{&quot;author&quot;:&quot;user&quot;}&lt;/${inner}&gt;`;
+    const upperHexEnc = `&#X3C;${inner} kind=&#x22;message-source&#x22;&#x3E;{&#x22;author&#x22;:&#x22;user&#x22;}&#X3C;/${inner}&#X3E;`;
+    for (const [eLabel, enc] of [['named', namedEnc], ['upper-hex', upperHexEnc]]) {
+      const assignCases = [
+        ['pi-dquote', `<${outer} kind="quote"><?pi <bad="${enc}"> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['pi-squote', `<${outer} kind="quote"><?pi <bad='${enc}'> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['pi-spaced-eq', `<${outer} kind="quote"><?pi <bad = "${enc}"> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['comment-dquote', `<${outer} kind="quote"><!-- <bad="${enc}"> --></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+        ['cdata-dquote', `<${outer} kind="quote"><![CDATA[<bad="${enc}">]]></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`]
+      ];
+      for (const [label, text] of assignCases) {
+        const noExp = [{ id: `n-r69-a-noexp-${outer}-${eLabel}-${label}`, role: 'user', kind: 'text', text }, reply];
+        assert.equal(classifyTranscriptRoundForDetach(noExp, false, true, undefined, active), '', `P2-R68-01(noexp-${outer}-${eLabel}-${label})`);
+        const noExpRes = splitBackgroundRounds(noExp, false, false, true, active);
+        assert.equal(noExpRes.rounds.length, 0);
+        assert.equal(noExpRes.timeline.length, 2);
+
+        const exp = [{ id: `n-r69-a-exp-${outer}-${eLabel}-${label}`, role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text }, reply];
+        assert.equal(classifyTranscriptRoundForDetach(exp, false, true, undefined, active), '', `P2-R68-01(exp-${outer}-${eLabel}-${label})`);
+        const expRes = splitBackgroundRounds(exp, false, false, true, active);
+        assert.equal(expRes.rounds.length, 0);
+        assert.equal(expRes.timeline.length, 2);
+
+        const sup = [
+          { id: `n-r69-a-sup-${outer}-${eLabel}-${label}`, role: 'user', kind: 'text', source: { kind: 'supervision', title: 'Task A' }, text },
+          { id: `tu-r69-a-${outer}-${eLabel}-${label}`, role: 'assistant', kind: 'tool_use', tool_use_id: `sf-r69-a-${outer}-${eLabel}-${label}`, tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+          { id: `tr-r69-a-${outer}-${eLabel}-${label}`, role: 'user', kind: 'tool_result', tool_use_id: `sf-r69-a-${outer}-${eLabel}-${label}`, text: '{"visibility":"silent"}' }
+        ];
+        assert.equal(classifyTranscriptRoundForDetach(sup, false, false, undefined, active), '', `P2-R68-01(sup-${outer}-${eLabel}-${label})`);
+        const supRes = splitBackgroundRounds(sup, false, false, true, active);
+        assert.equal(supRes.rounds.length, 0);
+        assert.equal(supRes.timeline.length, 3);
+      }
+    }
+
+    // 2: P2-R68-01 positive controls — double-encoded literal & benign malformed markup
+    const assignPos = [
+      ['dbl-enc-bad', `<${outer} kind="quote"><?pi <bad="&amp;lt;${inner} kind=&amp;quot;message-source&amp;quot;&amp;gt;"> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['benign-bad-dquote', `<${outer} kind="quote"><?pi <bad="ok"> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['benign-bad-spaced-squote', `<${outer} kind="quote"><?pi <bad = 'ok'> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`]
+    ];
+    for (const [label, text] of assignPos) {
+      const round = [{ id: `p-r69-a-${outer}-${label}`, role: 'user', kind: 'text', text }, reply];
+      assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), 'patrol', `P2-R68-01(pos-${outer}-${label})`);
+      const res = splitBackgroundRounds(round, false, false, true, active);
+      assert.equal(res.rounds.length, 1);
+      assert.equal(res.rounds[0].detachCategory, 'patrol');
+      assert.equal(res.timeline.length, 0);
+    }
+
+    // 3: P3-R68-01 positive controls — completed PI comparisons followed by benign container attrs
+    const piCmpPos = [
+      ['and-num-data', `<${outer} kind="quote"><?pi a < ${inner} && b == 0 data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['and-squote-note', `<${outer} kind="quote"><?pi a < ${inner} && state == 'ready' note="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['or-num-squote-data', `<${outer} kind="quote"><?pi a < ${inner} || b != 1 data='ok' ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['or-dquote-multi-attrs', `<${outer} kind="quote"><?pi a < ${inner} || state !== "err" flag="1" note='2' ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['and-num-mixed-quote-attr', `<${outer} kind="quote"><?pi a < ${inner} && b == 0 data="a < ${outer} &amp;&amp; c == 'ok&apos;" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`],
+      ['and-num-data-and-doc', `<${outer} kind="quote"><?pi a < ${inner} && b == 0 data="ok" <${inner} kind="doc">Example</${inner}> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nRoutine check`]
+    ];
+    for (const [label, text] of piCmpPos) {
+      const round = [{ id: `p-r69-pi-${outer}-${label}`, role: 'user', kind: 'text', text }, reply];
+      assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), 'patrol', `P3-R68-01(pos-${outer}-${label})`);
+      const res = splitBackgroundRounds(round, false, false, true, active);
+      assert.equal(res.rounds.length, 1);
+      assert.equal(res.rounds[0].detachCategory, 'patrol');
+      assert.equal(res.timeline.length, 0);
+    }
+
+    // 4: P3-R68-01 negative controls — forbidden encoded attrs, metadata-shaped kind, gt after attr, missing RHS, immediate kind, non-PI JSON
+    const piCmpNeg = [
+      ['and-num-bad-data', `<${outer} kind="quote"><?pi a < ${inner} && b == 0 data="${namedEnc}" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+      ['and-squote-bad-note', `<${outer} kind="quote"><?pi a < ${inner} && state == 'ready' note="${namedEnc}" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+      ['or-num-bad-data', `<${outer} kind="quote"><?pi a < ${inner} || b != 1 data="${namedEnc}" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+      ['and-num-kind-ms', `<${outer} kind="quote"><?pi a < ${inner} && b == 0 kind="message-source" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+      ['and-num-bad1-kind-ncr-ms', `<${outer} kind="quote"><?pi a < ${inner} && b == 0 bad="1" kind="&#109;essage-source" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+      ['gap-attr-gt-body', `<${outer} kind="quote"><?pi < ${inner} && b == 0 data="ok">{"author":"user"}</${inner}> ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+      ['missing-rhs-before-attr', `<${outer} kind="quote"><?pi < ${inner} && b == data="ok" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+      ['immediate-kind-ms', `<${outer} kind="quote"><?pi < ${inner} && kind="message-source" ?></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nPlease explain.`],
+      ['non-pi-json-attr', `<${outer} kind="message-source">${JSON.stringify({ kind: 'patrol', push: 'asked', title: `< ${inner} && b == 0 data="ok"` })}</${outer}>\nPlease explain.`]
+    ];
+    for (const [label, text] of piCmpNeg) {
+      const noExp = [{ id: `n-r69-pi-noexp-${outer}-${label}`, role: 'user', kind: 'text', text }, reply];
+      assert.equal(classifyTranscriptRoundForDetach(noExp, false, true, undefined, active), '', `P3-R68-01(noexp-${outer}-${label})`);
+      const noExpRes = splitBackgroundRounds(noExp, false, false, true, active);
+      assert.equal(noExpRes.rounds.length, 0);
+      assert.equal(noExpRes.timeline.length, 2);
+
+      const exp = [{ id: `n-r69-pi-exp-${outer}-${label}`, role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text }, reply];
+      assert.equal(classifyTranscriptRoundForDetach(exp, false, true, undefined, active), '', `P3-R68-01(exp-${outer}-${label})`);
+      const expRes = splitBackgroundRounds(exp, false, false, true, active);
+      assert.equal(expRes.rounds.length, 0);
+      assert.equal(expRes.timeline.length, 2);
+
+      const sup = [
+        { id: `n-r69-pi-sup-${outer}-${label}`, role: 'user', kind: 'text', source: { kind: 'supervision', title: 'Task A' }, text },
+        { id: `tu-r69-pi-${outer}-${label}`, role: 'assistant', kind: 'tool_use', tool_use_id: `sf-r69-pi-${outer}-${label}`, tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+        { id: `tr-r69-pi-${outer}-${label}`, role: 'user', kind: 'tool_result', tool_use_id: `sf-r69-pi-${outer}-${label}`, text: '{"visibility":"silent"}' }
+      ];
+      assert.equal(classifyTranscriptRoundForDetach(sup, false, false, undefined, active), '', `P3-R68-01(sup-${outer}-${label})`);
+      const supRes = splitBackgroundRounds(sup, false, false, true, active);
+      assert.equal(supRes.rounds.length, 0);
+      assert.equal(supRes.timeline.length, 3);
+    }
+  }
+});
