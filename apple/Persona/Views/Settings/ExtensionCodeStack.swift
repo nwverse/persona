@@ -218,22 +218,8 @@ struct CodeBlockStack: View {
         case .hunk(_, let d, let i, let header):
             CodeHunkHeader(header: header, expand: d.context != nil ? nil : d.expand.map { a in { run(a, ["path": d.path, "hunk": String(i), "direction": "up"]) } })
                 .padding(.horizontal, Theme.Space.page)
-        case .diffLine(_, let key, let d, let line, let language, let digits):
-            CodeDiffRow(line: line, language: language, digits: digits,
-                        comment: d.comment == nil ? nil : { compose(key, line) })
-                .overlay { if picked(key, line) { pickedFill } }
-                .padding(.horizontal, Theme.Space.page)
-        case .diffPair(_, let key, let d, let left, let right, let language, let digits):
-            CodeDiffPairRow(left: left, right: right, language: language, digits: digits,
-                            comment: d.comment == nil ? nil : { compose(key, $0) })
-                .overlay { if picked(key, left) || picked(key, right) { pickedFill } }
-                .padding(.horizontal, Theme.Space.page)
-        case .diffNote(_, let text):
-            Text(text).font(Theme.Font.secondary).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(Theme.Space.m)
-                .background(Theme.Fill.chip.opacity(0.5))
-                .padding(.horizontal, Theme.Space.page)
+        case .diffLine, .diffPair, .diffNote:
+            diffRow(b)
         case .diffLoad(_, let d):
             Button { if let a = d.load { run(a, ["path": d.path]) } } label: {
                 HStack(spacing: Theme.Space.s) {
@@ -258,6 +244,28 @@ struct CodeBlockStack: View {
             .foregroundStyle(Theme.accent)
             .background(Theme.Fill.chip)
             .padding(.horizontal, Theme.Space.page)
+        default: EmptyView()
+        }
+    }
+
+    @ViewBuilder private func diffRow(_ b: CodePageBlock) -> some View {
+        switch b {
+        case .diffLine(_, let key, let d, let line, let language, let digits):
+            CodeDiffRow(line: line, language: language, digits: digits,
+                        comment: d.comment == nil ? nil : { compose(key, line) })
+                .overlay { if picked(key, line) { pickedFill } }
+                .padding(.horizontal, Theme.Space.page)
+        case .diffPair(_, let key, let d, let left, let right, let language, let digits):
+            CodeDiffPairRow(left: left, right: right, language: language, digits: digits,
+                            comment: d.comment == nil ? nil : { compose(key, $0) })
+                .overlay { if picked(key, left) || picked(key, right) { pickedFill } }
+                .padding(.horizontal, Theme.Space.page)
+        case .diffNote(_, let text):
+            Text(text).font(Theme.Font.secondary).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(Theme.Space.m)
+                .background(Theme.Fill.chip.opacity(0.5))
+                .padding(.horizontal, Theme.Space.page)
         default: EmptyView()
         }
     }
