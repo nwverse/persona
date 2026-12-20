@@ -136,6 +136,28 @@ func TestRapidMergeFallbackRefusalProjection(t *testing.T) {
 	})
 }
 
+// TestMergeFallbackOffsetBoundary pins the exact off<=size admission boundary
+// deterministically so a one-line predicate mutation is caught on every run.
+func TestMergeFallbackOffsetBoundary(t *testing.T) {
+	q := modelswitch.QuickMetaView{Size: 100}
+	for _, tc := range []struct {
+		name string
+		off  int64
+		want bool
+	}{
+		{"offset at tail size applies", 100, true},
+		{"offset one past tail rejects", 101, false},
+		{"offset zero applies", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, apply := modelswitch.MergeFallback(q, modelswitch.FallbackScanView{Off: tc.off})
+			if apply != tc.want {
+				t.Fatalf("off=%d apply=%v, want %v", tc.off, apply, tc.want)
+			}
+		})
+	}
+}
+
 // TestRapidMergeFallbackDeterministic checks equal inputs yield equal outputs.
 func TestRapidMergeFallbackDeterministic(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
