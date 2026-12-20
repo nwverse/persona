@@ -35,6 +35,10 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
     "owner_cancel_decision_id": {
       "type":"string"
     },
+    "owner_delivery_decision_id": {
+      "type":"string",
+      "description": "accepted only. The exact current owner decision (card press or ask-bound manual decision) that changed the delivery form: the PR was closed and delivery moved to configuration release/deployment, or a merged PR has no machine-verifiable deployment target. The decision is provenance-, time- and snapshot-checked; it never waives unmerged, measured not-live, open-issue or unverifiable-lookup facts."
+    },
     "findings_review": {
       "type": "object",
       "required": ["version"],
