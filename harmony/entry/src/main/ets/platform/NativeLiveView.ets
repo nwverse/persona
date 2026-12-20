@@ -25,6 +25,7 @@ import {
   emptyRecordingLiveState,
   emptySwarmLiveState,
   isFleetWorthUpdating,
+  nextMeetingTransitionDelayMs,
   reconcileMeetingStateAtTime,
   sampleFleetState,
   shouldClearFleetNow
@@ -265,6 +266,8 @@ export class NativeLiveView {
   private inFlightMeetingId: string = '';
   private publishedMeetingAtMs: number = 0;
   private publishedMeetingWallMs: number = 0;
+  private meetingBoundaryTimer: number = -1;
+  private meetingBoundaryEpoch: number = 0;
   private meetingIntentKind: 'none' | 'publish' | 'stop_all' | 'stop_hub' = 'none';
   private meetingIntentHub: string = '';
   private meetingIntentState: MeetingLiveState = emptyMeetingLiveState(false);
@@ -370,7 +373,214 @@ export class NativeLiveView {
     }
   }
 
+  private cancelMeetingBoundaryTimer(): void {
+    this.meetingBoundaryEpoch++;
+    if (this.meetingBoundaryTimer !== -1) {
+      clearTimeout(this.meetingBoundaryTimer);
+      this.meetingBoundaryTimer = -1;
+    }
+  }
+
+  private currentPublishedMeetingNowMs(): number {
+    const wallMs = Date.now();
+    const delta = this.publishedMeetingWallMs > 0 ? Math.max(0, wallMs - this.publishedMeetingWallMs) : 0;
+    return this.publishedMeetingAtMs > 0 ? this.publishedMeetingAtMs + delta : wallMs;
+  }
+
+  private scheduleMeetingBoundaryTimer(
+    referenceNowMs: number = this.currentPublishedMeetingNowMs(),
+    skipReachedStartBoundaries: boolean = false
+  ): void {
+    this.cancelMeetingBoundaryTimer();
+    if (!this.enabled || !this.meetingActive || this.meetingCleanupPending || this.discoveredMeetingView) {
+      return;
+    }
+    const delayMs = nextMeetingTransitionDelayMs(this.meetingState, referenceNowMs, skipReachedStartBoundaries);
+    if (delayMs < 0) return;
+    const capturedEpoch = this.meetingBoundaryEpoch;
+    const capturedOwner = this.publishedMeetingOwner;
+    const capturedId = this.meetingState.meetingId;
+    this.meetingBoundaryTimer = setTimeout((): void => {
+      this.meetingBoundaryTimer = -1;
+      if (capturedEpoch !== this.meetingBoundaryEpoch) return;
+      this.enqueueMeetingVoid((): Promise<void> =>
+        this.runMeetingBoundaryReconcile(capturedEpoch, capturedOwner, capturedId)
+      ).catch(() => {});
+    }, delayMs);
+  }
+
+  private async runMeetingBoundaryReconcile(
+    expectedEpoch: number,
+    expectedOwner: string,
+    expectedId: string
+  ): Promise<void> {
+    if (expectedEpoch !== this.meetingBoundaryEpoch ||
+      !this.enabled ||
+      !this.meetingActive ||
+      this.meetingCleanupPending ||
+      this.discoveredMeetingView ||
+      this.meetingIntentKind !== 'none' ||
+      this.publishedMeetingOwner !== expectedOwner ||
+      this.meetingState.meetingId !== expectedId) {
+      return;
+    }
+    const evalWallMs = Date.now();
+    const wallDelta = this.publishedMeetingWallMs > 0 ? Math.max(0, evalWallMs - this.publishedMeetingWallMs) : 0;
+    const effectiveNow = this.publishedMeetingAtMs > 0 ? this.publishedMeetingAtMs + wallDelta : evalWallMs;
+    const timedState = reconcileMeetingStateAtTime(this.meetingState, effectiveNow, wallDelta);
+    if (timedState.phase === 'ended' || timedState.phase === 'none') {
+      await this.stopPublishedMeetingFailClosed();
+      return;
+    }
+    if (timedState.phase === this.meetingState.phase) {
+      this.scheduleMeetingBoundaryTimer(effectiveNow);
+      return;
+    }
+    const capturedManager = this.publishedMeetingManager;
+    const capturedIntentSeq = this.meetingIntentSeq;
+    const capturedPrivacySeq = this.meetingPrivacySeq;
+    const preAllowDisclosure = this.lockDetails &&
+      this.publishedMeetingRawLockDetails &&
+      this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, capturedPrivacySeq);
+    const preEffectiveState: MeetingLiveState = {
+      phase: timedState.phase,
+      meetingId: timedState.meetingId,
+      title: timedState.title,
+      provider: timedState.provider,
+      startsAtMs: timedState.startsAtMs,
+      endsAtMs: timedState.endsAtMs,
+      elapsedMs: timedState.elapsedMs,
+      autoJoinEnabled: timedState.autoJoinEnabled,
+      participantCount: timedState.participantCount,
+      lockDetails: preAllowDisclosure
+    };
+    try {
+      const preSpec = buildMeetingLiveViewSpec(preEffectiveState, meetingStrings(), effectiveNow);
+      const click = await this.buildClickAction(preSpec, expectedOwner, capturedManager);
+      if (expectedEpoch !== this.meetingBoundaryEpoch ||
+        !this.enabled ||
+        !this.meetingActive ||
+        this.meetingCleanupPending ||
+        this.discoveredMeetingView ||
+        this.meetingIntentKind !== 'none' ||
+        this.meetingIntentSeq !== capturedIntentSeq ||
+        this.publishedMeetingOwner !== expectedOwner ||
+        this.meetingState.meetingId !== expectedId) {
+        if (this.isMeetingSurfaceExposed() && this.publishedMeetingOwner === expectedOwner &&
+          this.meetingState.meetingId === expectedId &&
+          (!this.lockDetails || !this.publishedMeetingRawLockDetails ||
+            !this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, capturedPrivacySeq))) {
+          await this.stopPublishedMeetingFailClosed();
+        }
+        return;
+      }
+      if (preAllowDisclosure &&
+        (!this.lockDetails || !this.publishedMeetingRawLockDetails ||
+          !this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, capturedPrivacySeq))) {
+        if (this.isMeetingSurfaceExposed()) {
+          await this.stopPublishedMeetingFailClosed();
+        }
+        return;
+      }
+      const finalWallMs = Date.now();
+      const finalWallDelta = this.publishedMeetingWallMs > 0 ? Math.max(0, finalWallMs - this.publishedMeetingWallMs) : 0;
+      const finalNow = this.publishedMeetingAtMs > 0 ? this.publishedMeetingAtMs + finalWallDelta : finalWallMs;
+      const finalTimed = reconcileMeetingStateAtTime(this.meetingState, finalNow, finalWallDelta);
+      if (finalTimed.phase === 'ended' || finalTimed.phase === 'none') {
+        await this.stopPublishedMeetingFailClosed();
+        return;
+      }
+      const finalAllowDisclosure = preAllowDisclosure &&
+        this.lockDetails &&
+        this.publishedMeetingRawLockDetails &&
+        this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, capturedPrivacySeq);
+      const finalEffectiveState: MeetingLiveState = {
+        phase: finalTimed.phase,
+        meetingId: finalTimed.meetingId,
+        title: finalTimed.title,
+        provider: finalTimed.provider,
+        startsAtMs: finalTimed.startsAtMs,
+        endsAtMs: finalTimed.endsAtMs,
+        elapsedMs: finalTimed.elapsedMs,
+        autoJoinEnabled: finalTimed.autoJoinEnabled,
+        participantCount: finalTimed.participantCount,
+        lockDetails: finalAllowDisclosure
+      };
+      const finalSpec = buildMeetingLiveViewSpec(finalEffectiveState, meetingStrings(), finalNow);
+      const payload = this.buildNativePayloadSync(finalSpec, true, click);
+      await liveViewManager.updateLiveView(payload);
+      // Record actual native surface exposure conservatively even if a newer intent changed owner/id.
+      if (finalEffectiveState.lockDetails) {
+        if (this.meetingActive || this.meetingCleanupPending || this.discoveredMeetingView) {
+          this.nativeMeetingMayDisclose = true;
+        }
+      } else if (this.meetingActive && this.publishedMeetingOwner === expectedOwner &&
+        this.meetingState.meetingId === expectedId && !this.meetingCleanupPending &&
+        this.meetingIntentSeq === capturedIntentSeq && this.meetingIntentKind === 'none' &&
+        this.meetingBoundaryEpoch === expectedEpoch) {
+        this.nativeMeetingMayDisclose = false;
+      }
+      if (expectedEpoch !== this.meetingBoundaryEpoch ||
+        !this.enabled ||
+        !this.meetingActive ||
+        this.meetingCleanupPending ||
+        this.discoveredMeetingView ||
+        this.meetingIntentKind !== 'none' ||
+        this.meetingIntentSeq !== capturedIntentSeq ||
+        this.publishedMeetingOwner !== expectedOwner ||
+        this.meetingState.meetingId !== expectedId) {
+        if (finalEffectiveState.lockDetails && this.meetingActive &&
+          this.publishedMeetingOwner === expectedOwner && this.meetingState.meetingId === expectedId &&
+          (!this.lockDetails || !this.publishedMeetingRawLockDetails ||
+            !this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, capturedPrivacySeq))) {
+          await this.stopPublishedMeetingFailClosed();
+        }
+        return;
+      }
+      if (finalEffectiveState.lockDetails &&
+        (!this.lockDetails || !this.publishedMeetingRawLockDetails ||
+          !this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, capturedPrivacySeq))) {
+        this.publishedMeetingRawLockDetails = false;
+        await this.stopPublishedMeetingFailClosed();
+        return;
+      }
+      this.meetingState = finalEffectiveState;
+      this.nativeMeetingMayDisclose = finalEffectiveState.lockDetails;
+      this.publishedMeetingAtMs = finalNow;
+      this.publishedMeetingWallMs = finalWallMs;
+      this.meetingStatusCode = '';
+      this.scheduleMeetingBoundaryTimer(finalNow);
+    } catch (err) {
+      const code = Wire.number(Wire.record(err as Object), 'code', 0);
+      if ((code === 1003500009 || code === 1003500010) &&
+        expectedEpoch === this.meetingBoundaryEpoch &&
+        this.meetingActive &&
+        this.publishedMeetingOwner === expectedOwner &&
+        this.meetingState.meetingId === expectedId &&
+        this.meetingIntentSeq === capturedIntentSeq &&
+        this.meetingIntentKind === 'none') {
+        this.clearMeetingPublished();
+        return;
+      }
+      if (this.isMeetingSurfaceExposed() && this.publishedMeetingOwner === expectedOwner &&
+        this.meetingState.meetingId === expectedId &&
+        (!this.lockDetails || !this.publishedMeetingRawLockDetails ||
+          !this.isMeetingRawDisclosureAllowed(expectedOwner, expectedId, true, capturedPrivacySeq))) {
+        await this.stopPublishedMeetingFailClosed();
+      } else if (expectedEpoch === this.meetingBoundaryEpoch &&
+        this.meetingIntentSeq === capturedIntentSeq &&
+        this.meetingActive &&
+        !this.meetingCleanupPending) {
+        if (code === 1003500004 || code === 1003500005) this.meetingStatusCode = 'live_view_entitlement_required';
+        else this.meetingStatusCode = 'live_view_unavailable';
+        // Skip already-reached start boundaries to avoid tight-looping on transient errors while preserving future deadlines.
+        this.scheduleMeetingBoundaryTimer(this.currentPublishedMeetingNowMs(), true);
+      }
+    }
+  }
+
   private clearMeetingPublished(): void {
+    this.cancelMeetingBoundaryTimer();
     this.publishedMeetingOwner = '';
     this.publishedMeetingManager = '';
     this.publishedMeetingRawLockDetails = false;
@@ -525,6 +735,7 @@ export class NativeLiveView {
   }
 
   private async stopPublishedMeetingFailClosed(): Promise<void> {
+    this.cancelMeetingBoundaryTimer();
     if (!this.meetingActive && !this.discoveredMeetingView) return;
     try {
       const stopSpec = buildMeetingLiveViewSpec(emptyMeetingLiveState(false), meetingStrings(), Date.now());
@@ -642,6 +853,7 @@ export class NativeLiveView {
       this.meetingState = finalRedactedState;
       this.publishedMeetingAtMs = finalNow;
       this.publishedMeetingWallMs = finalWallMs;
+      this.scheduleMeetingBoundaryTimer(finalNow);
     } catch (_) {
       if (this.meetingActive && this.publishedMeetingOwner === capturedOwner && this.meetingState.meetingId === capturedId) {
         await this.stopPublishedMeetingFailClosed();
@@ -839,6 +1051,7 @@ export class NativeLiveView {
       this.publishedMeetingAtMs = finalNow;
       this.publishedMeetingWallMs = finalWallMs;
       this.meetingStatusCode = '';
+      this.scheduleMeetingBoundaryTimer(finalNow);
     } catch (err) {
       if (this.isMeetingSurfaceExposed() && this.publishedMeetingOwner === capturedOwner &&
         this.meetingState.meetingId === capturedId &&
@@ -1226,6 +1439,10 @@ export class NativeLiveView {
           await this.stopPublishedMeetingFailClosed();
         }
         if (seq === this.meetingIntentSeq) this.meetingStatusCode = 'live_view_system_disabled';
+        if (this.meetingActive && !this.meetingCleanupPending && !this.discoveredMeetingView &&
+          this.meetingBoundaryTimer === -1 && this.meetingIntentKind === 'none') {
+          this.scheduleMeetingBoundaryTimer();
+        }
         return false;
       }
       const evalWallMs = Date.now();
@@ -1363,6 +1580,7 @@ export class NativeLiveView {
         if (seq === this.meetingIntentSeq) this.meetingIntentKind = 'none';
         return false;
       }
+      this.scheduleMeetingBoundaryTimer(submission.nowMs);
       if (seq !== this.meetingIntentSeq) return false;
       this.meetingIntentKind = 'none';
       this.meetingStatusCode = '';
@@ -1378,6 +1596,10 @@ export class NativeLiveView {
           if (code === 1003500004 || code === 1003500005) this.meetingStatusCode = 'live_view_entitlement_required';
           else this.meetingStatusCode = 'live_view_unavailable';
         }
+        if (this.meetingActive && !this.meetingCleanupPending && !this.discoveredMeetingView &&
+          this.meetingBoundaryTimer === -1 && this.meetingIntentKind === 'none') {
+          this.scheduleMeetingBoundaryTimer();
+        }
       } else if (this.discoveredMeetingView) {
         await this.stopPublishedMeetingFailClosed();
       }
@@ -1390,10 +1612,14 @@ export class NativeLiveView {
 
   async stopMeeting(hubId: string = ''): Promise<void> {
     if (!hubId) {
+      this.cancelMeetingBoundaryTimer();
       this.meetingIntentKind = 'stop_all';
       this.meetingIntentHub = '';
       const seq = ++this.meetingIntentSeq;
       return this.enqueueMeetingVoid((): Promise<void> => this.runMeetingStop(seq, ''));
+    }
+    if (this.meetingActive && (!this.publishedMeetingOwner || this.publishedMeetingOwner === hubId)) {
+      this.cancelMeetingBoundaryTimer();
     }
     if (this.meetingIntentKind === 'stop_all') {
       return this.enqueueMeetingVoid((): Promise<void> => this.runMeetingStop(-1, hubId));
@@ -1426,6 +1652,7 @@ export class NativeLiveView {
           this.clearMeetingPublished();
           if (this.meetingIntentSeq === seq) this.meetingIntentKind = 'none';
         } else {
+          this.cancelMeetingBoundaryTimer();
           this.meetingCleanupPending = true;
           this.publishedMeetingRawLockDetails = false;
           this.meetingStatusCode = 'live_view_unavailable';
@@ -1456,6 +1683,7 @@ export class NativeLiveView {
           this.clearMeetingPublished();
           if (seq >= 0 && this.meetingIntentSeq === seq) this.meetingIntentKind = 'none';
         } else {
+          this.cancelMeetingBoundaryTimer();
           this.meetingCleanupPending = true;
           this.publishedMeetingRawLockDetails = false;
           this.meetingStatusCode = 'live_view_unavailable';

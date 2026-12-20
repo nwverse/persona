@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
@@ -158,6 +158,7 @@ registerHooks({
 });
 
 const {
+  MAX_MEETING_TIMER_DELAY_MS,
   MEETING_LIVE_VIEW_ID,
   SWARM_LIVE_VIEW_ID,
   buildMeetingLiveViewSpec,
@@ -167,11 +168,31 @@ const {
   deriveSwarmLiveStateFromSessions,
   emptyMeetingLiveState,
   emptySwarmLiveState,
+  nextMeetingTransitionDelayMs,
   parseLiveViewOpenRoute,
   projectOverviewMeetingsForLiveView
 } = await import('../entry/src/main/ets/core/FleetLiveState.ts');
 const { parseLockScreenState, sanitizeLockScreenText } = await import('../entry/src/main/ets/core/LockScreenLiveFormState.ts');
-const { NativeLiveView } = await import('../entry/src/main/ets/platform/NativeLiveView.ets');
+const { NativeLiveView: RawNativeLiveView } = await import('../entry/src/main/ets/platform/NativeLiveView.ets');
+
+const createdControllers = [];
+class NativeLiveView extends RawNativeLiveView {
+  constructor() {
+    super();
+    createdControllers.push(this);
+  }
+}
+
+afterEach(async () => {
+  resetMock();
+  for (const c of createdControllers) {
+    try {
+      await c.stopNow();
+    } catch (_) {}
+  }
+  createdControllers.length = 0;
+  resetMock();
+});
 
 const meetingStrings = {
   upcomingTitle: 'Upcoming meeting',
@@ -3048,5 +3069,257 @@ test('Wave 72 R13: discovered native view cleanup preserved and retried across h
     }
   } finally {
     Date.now = origDateNow;
+  }
+});
+
+test('Wave 72 R16: deadline-driven meeting phase transitions, expiration, privacy & timer lifecycle (P2-R15-01)', async () => {
+  const baseNow = 1_700_000_000_000;
+
+  // 0. Pure unit checks for nextMeetingTransitionDelayMs
+  assert.equal(nextMeetingTransitionDelayMs(emptyMeetingLiveState(false), baseNow), -1);
+  assert.equal(nextMeetingTransitionDelayMs({
+    phase: 'ended', meetingId: 'm-e', title: 'E', provider: '', startsAtMs: baseNow - 60_000, endsAtMs: baseNow - 1000,
+    elapsedMs: 0, autoJoinEnabled: false, participantCount: 0, lockDetails: false
+  }, baseNow), -1);
+  assert.equal(nextMeetingTransitionDelayMs({
+    phase: 'live', meetingId: 'm-nots', title: 'N', provider: '', startsAtMs: 0, endsAtMs: 0,
+    elapsedMs: 0, autoJoinEnabled: false, participantCount: 0, lockDetails: false
+  }, baseNow), -1);
+  assert.equal(nextMeetingTransitionDelayMs({
+    phase: 'live', meetingId: 'm-past', title: 'P', provider: '', startsAtMs: baseNow - 60_000, endsAtMs: baseNow - 1,
+    elapsedMs: 60_000, autoJoinEnabled: false, participantCount: 0, lockDetails: false
+  }, baseNow), 0);
+  assert.equal(nextMeetingTransitionDelayMs({
+    phase: 'upcoming', meetingId: 'm-far', title: 'F', provider: '',
+    startsAtMs: baseNow + 40 * 24 * 3_600_000, endsAtMs: baseNow + 41 * 24 * 3_600_000,
+    elapsedMs: 0, autoJoinEnabled: false, participantCount: 0, lockDetails: false
+  }, baseNow), MAX_MEETING_TIMER_DELAY_MS);
+  assert.equal(nextMeetingTransitionDelayMs({
+    phase: 'starting_soon', meetingId: 'm-skip', title: 'S', provider: '',
+    startsAtMs: baseNow - 1000, endsAtMs: baseNow + 30_000,
+    elapsedMs: 0, autoJoinEnabled: false, participantCount: 0, lockDetails: false
+  }, baseNow, true), 30_000);
+
+  // Deterministic fake clock + timers
+  const origDateNow = Date.now;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let fakeNow = baseNow;
+  let nextId = 1;
+  const timers = new Map();
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 12; i++) {
+      await Promise.resolve();
+    }
+  };
+  const advanceBy = async (deltaMs) => {
+    const target = fakeNow + deltaMs;
+    let safety = 0;
+    while (safety++ < 50) {
+      let earliestId = -1;
+      let earliestAt = Infinity;
+      for (const [id, t] of timers.entries()) {
+        if (t.at <= target && t.at < earliestAt) {
+          earliestAt = t.at;
+          earliestId = id;
+        }
+      }
+      if (earliestId === -1) break;
+      const entry = timers.get(earliestId);
+      timers.delete(earliestId);
+      fakeNow = Math.max(fakeNow, entry.at);
+      entry.fn();
+      await flushMicrotasks();
+    }
+    fakeNow = target;
+    await flushMicrotasks();
+  };
+
+  Date.now = () => fakeNow;
+  globalThis.setTimeout = (fn, delay = 0) => {
+    const id = nextId++;
+    timers.set(id, { at: fakeNow + Math.max(0, Number(delay) || 0), fn });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    timers.delete(id);
+  };
+
+  try {
+    // 1. Full upcoming -> starting_soon -> live -> ended lifecycle WITHOUT any external refresh
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lv = new NativeLiveView();
+    lv.enabled = true;
+    lv.lockDetails = true;
+    assert.equal(await lv.syncMeetingsFromSchedule([
+      { id: 'm-life', title: 'Lifecycle Sync', provider: 'Zoom', startMs: fakeNow + 20 * 60_000, endMs: fakeNow + 50 * 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    assert.equal(lv.meetingState.phase, 'upcoming');
+    assert.equal(timers.size, 1);
+
+    await advanceBy(5 * 60_000);
+    assert.equal(lv.meetingState.phase, 'starting_soon');
+    assert.equal(liveState.nativeViews.get(MEETING_LIVE_VIEW_ID).liveViewData.primary.layoutData.abilityParameters.phase, 'starting_soon');
+
+    await advanceBy(15 * 60_000);
+    const liveView = liveState.nativeViews.get(MEETING_LIVE_VIEW_ID);
+    assert.equal(lv.meetingState.phase, 'live');
+    assert.equal(liveView.liveViewData.primary.layoutData.abilityParameters.phase, 'live');
+    assert.equal(liveView.timer.isCountdown, false);
+    assert.equal(liveView.timer.time, 0);
+
+    await advanceBy(30 * 60_000);
+    assert.equal(lv.meetingActive, false);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+    assert.equal(timers.size, 0);
+
+    // 2a. Redacted/private meeting stays redacted across starting_soon -> live transition
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvPriv = new NativeLiveView();
+    lvPriv.enabled = true;
+    lvPriv.lockDetails = false;
+    assert.equal(await lvPriv.syncMeetingsFromSchedule([
+      { id: 'm-priv-b', title: 'SecretBoardCall', provider: 'Zoom', startMs: fakeNow + 60_000, endMs: fakeNow + 120_000, allDay: false, autoJoinEnabled: false, isPrivate: true }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    const updBeforePriv = liveState.updated.length;
+    await advanceBy(60_000);
+    assert.equal(lvPriv.meetingState.phase, 'live');
+    assert.doesNotMatch(JSON.stringify(liveState.updated.slice(updBeforePriv)), /SecretBoardCall|Zoom/);
+    await advanceBy(60_000);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 2b. Privacy revocation during boundary delayWantAgent fails closed (stops view, zero leaked live update)
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvRev = new NativeLiveView();
+    lvRev.enabled = true;
+    lvRev.lockDetails = true;
+    assert.equal(await lvRev.syncMeetingsFromSchedule([
+      { id: 'm-rev-b', title: 'BoundaryRevokeSecret', provider: 'Zoom', startMs: fakeNow + 60_000, endMs: fakeNow + 120_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    let waEntered;
+    const waEnteredP = new Promise((r) => { waEntered = r; });
+    let releaseWa;
+    liveState.onWantAgentEntered = (info) => {
+      if (info?.requestCode !== MEETING_LIVE_VIEW_ID) return false;
+      waEntered();
+      return true;
+    };
+    liveState.delayWantAgent = new Promise((r) => { releaseWa = r; });
+    const updBeforeRev = liveState.updated.length;
+    const advP = advanceBy(60_000);
+    await waEnteredP;
+    const offP = lvRev.setLockDetails(false);
+    releaseWa();
+    liveState.delayWantAgent = null;
+    await Promise.all([advP, offP]);
+    assert.doesNotMatch(JSON.stringify(liveState.updated.slice(updBeforeRev)), /BoundaryRevokeSecret/);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 3a. stopMeeting('hub-a') cancels pending timer (zero native calls when advancing past start/end)
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvStop = new NativeLiveView();
+    lvStop.enabled = true;
+    lvStop.lockDetails = true;
+    assert.equal(await lvStop.syncMeetingsFromSchedule([
+      { id: 'm-stop-t', title: 'Stop Cancel', provider: 'Meet', startMs: fakeNow + 60_000, endMs: fakeNow + 120_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    assert.equal(timers.size, 1);
+    await lvStop.stopMeeting('hub-a');
+    assert.equal(timers.size, 0);
+    const callsBefore = liveState.started.length + liveState.updated.length + liveState.stopped.length;
+    await advanceBy(180_000);
+    assert.equal(liveState.started.length + liveState.updated.length + liveState.stopped.length, callsBefore);
+
+    // 3b. Replacing Hub A with Hub B cancels Hub A's timer and schedules Hub B's timer
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvRep = new NativeLiveView();
+    lvRep.enabled = true;
+    lvRep.lockDetails = true;
+    assert.equal(await lvRep.syncMeetingsFromSchedule([
+      { id: 'm-rep-a', title: 'Hub A Short', provider: 'Meet', startMs: fakeNow - 10_000, endMs: fakeNow + 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    assert.equal(await lvRep.syncMeetingsFromSchedule([
+      { id: 'm-rep-b', title: 'Hub B Long', provider: 'Zoom', startMs: fakeNow - 10_000, endMs: fakeNow + 300_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-b', 'mgr-b'), true);
+    assert.equal(timers.size, 1);
+    await advanceBy(120_000);
+    assert.equal(lvRep.meetingActive, true);
+    assert.equal(lvRep.meetingState.meetingId, 'm-rep-b');
+    await advanceBy(180_000);
+    assert.equal(lvRep.meetingActive, false);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 4. Failed cross-hub replacement (!systemOn) preserves Hub A's boundary timer so Hub A still expires
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvSys = new NativeLiveView();
+    lvSys.enabled = true;
+    lvSys.lockDetails = true;
+    assert.equal(await lvSys.syncMeetingsFromSchedule([
+      { id: 'm-sys-a', title: 'Sys Keep A', provider: 'Meet', startMs: fakeNow - 10_000, endMs: fakeNow + 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    liveState.systemEnabled = false;
+    assert.equal(await lvSys.syncMeetingsFromSchedule([
+      { id: 'm-sys-b', title: 'Sys Fail B', provider: 'Zoom', startMs: fakeNow - 10_000, endMs: fakeNow + 300_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-b', 'mgr-b'), false);
+    assert.equal(timers.size, 1);
+    await advanceBy(60_000);
+    assert.equal(lvSys.meetingActive, false);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 5a. Transient updateLiveView failure (1003500099) does NOT tight-loop, yet still expires cleanly at endsAtMs
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvErr = new NativeLiveView();
+    lvErr.enabled = true;
+    lvErr.lockDetails = true;
+    assert.equal(await lvErr.syncMeetingsFromSchedule([
+      { id: 'm-err-b', title: 'Transient Err', provider: 'Zoom', startMs: fakeNow + 60_000, endMs: fakeNow + 120_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    liveState.updateErrorCode = 1003500099;
+    await advanceBy(60_000);
+    assert.equal(lvErr.meetingStatusCode, 'live_view_unavailable');
+    assert.equal(lvErr.meetingActive, true);
+    assert.equal(timers.size, 1);
+    // Advance up to just before endMs -> no tight-loop retry timer
+    await advanceBy(59_000);
+    assert.equal(lvErr.meetingActive, true);
+    await advanceBy(1_000);
+    assert.equal(lvErr.meetingActive, false);
+    assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
+
+    // 5b. 1003500009 on boundary transition clears published state without calling startLiveView
+    resetMock();
+    timers.clear();
+    fakeNow = baseNow;
+    const lvGone = new NativeLiveView();
+    lvGone.enabled = true;
+    lvGone.lockDetails = true;
+    assert.equal(await lvGone.syncMeetingsFromSchedule([
+      { id: 'm-gone-b', title: 'Dismissed View', provider: 'Zoom', startMs: fakeNow + 60_000, endMs: fakeNow + 120_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ], fakeNow, 'hub-a', 'mgr-a'), true);
+    const startsBeforeGone = liveState.started.length;
+    liveState.updateErrorCode = 1003500009;
+    await advanceBy(60_000);
+    assert.equal(lvGone.meetingActive, false);
+    assert.equal(liveState.started.length, startsBeforeGone);
+    assert.equal(timers.size, 0);
+  } finally {
+    Date.now = origDateNow;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
   }
 });

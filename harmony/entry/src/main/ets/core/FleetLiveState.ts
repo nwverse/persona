@@ -1288,6 +1288,44 @@ export function reconcileMeetingStateAtTime(
   return state;
 }
 
+export const MAX_MEETING_TIMER_DELAY_MS: number = 2_000_000_000;
+
+/**
+ * Computes milliseconds until the next meeting phase boundary (`starting_soon`, `live`, or `ended`),
+ * returning `-1` when no timer is needed or `0` when a boundary has already been reached.
+ */
+export function nextMeetingTransitionDelayMs(
+  state: MeetingLiveState,
+  nowMs: number,
+  skipReachedStartBoundaries: boolean = false
+): number {
+  if (state.phase === 'none' || state.phase === 'ended') {
+    return -1;
+  }
+  const endMs = typeof state.endsAtMs === 'number' && Number.isFinite(state.endsAtMs) && state.endsAtMs > 0
+    ? Math.floor(state.endsAtMs)
+    : 0;
+  const startMs = Number.isFinite(state.startsAtMs) && state.startsAtMs > 0
+    ? state.startsAtMs
+    : 0;
+  let targetMs = 0;
+  const consider = (candidate: number): void => {
+    if (candidate <= 0 || !Number.isFinite(candidate)) return;
+    if (targetMs === 0 || candidate < targetMs) targetMs = candidate;
+  };
+  if (state.phase === 'upcoming' && startMs > 0) {
+    const soonAt = startMs - MEETING_STARTING_SOON_WINDOW_MS;
+    if (!skipReachedStartBoundaries || soonAt > nowMs) consider(soonAt);
+    if (!skipReachedStartBoundaries || startMs > nowMs) consider(startMs);
+  } else if (state.phase === 'starting_soon' && startMs > 0) {
+    if (!skipReachedStartBoundaries || startMs > nowMs) consider(startMs);
+  }
+  if (endMs > 0) consider(endMs);
+  if (targetMs <= 0) return -1;
+  if (targetMs <= nowMs) return 0;
+  return Math.min(MAX_MEETING_TIMER_DELAY_MS, Math.max(1, Math.ceil(targetMs - nowMs)));
+}
+
 export function deriveSwarmLiveStateFromSessions(
   sessions: readonly SwarmSessionLiveInput[],
   lockDetails: boolean
