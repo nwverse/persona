@@ -120,3 +120,43 @@ func TestCursorWriterScanResolvesLinkedStores(t *testing.T) {
 		t.Error("open linked WAL was missed")
 	}
 }
+
+func TestCursorWriterScanRegularSidecarBesideLinkedDatabase(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	for _, pid := range []int{os.Getpid(), os.Getpid() + 1} {
+		if err := os.MkdirAll(filepath.Join(proc, strconv.Itoa(pid), "fd"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realDB := filepath.Join(root, "data")
+	alias := filepath.Join(root, "store.db")
+	if err := os.WriteFile(realDB, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDB, alias); err != nil {
+		t.Skipf("symlink not available: %v", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.WriteFile(alias+suffix, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		physical, err := filepath.EvalSymlinks(alias + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fd := filepath.Join(proc, strconv.Itoa(os.Getpid()+1), "fd", "12")
+		if err := os.Symlink(physical, fd); err != nil {
+			t.Fatal(err)
+		}
+		if procStoresQuiet(t.Context(), proc, []string{alias}) {
+			t.Errorf("missed regular %s next to linked DB", suffix)
+		}
+		if err := os.Remove(fd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !procStoresQuiet(t.Context(), proc, []string{alias}) {
+		t.Fatal("closed sidecars held admission")
+	}
+}

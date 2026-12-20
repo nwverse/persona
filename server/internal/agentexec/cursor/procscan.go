@@ -50,27 +50,33 @@ func procStoresQuiet(ctx context.Context, root string, stores []string) bool {
 		if err != nil {
 			return false
 		}
-		targets = append(targets, realDB)
-		for _, base := range []string{name, realDB} {
+		// SQLite can put regular sidecars next to the link or the target.
+		// Cover both directories even if a sidecar appears during the scan.
+		dir, err := filepath.EvalSymlinks(filepath.Dir(name))
+		if err != nil {
+			return false
+		}
+		alias := filepath.Join(dir, filepath.Base(name))
+		bases := []string{realDB}
+		if alias != realDB {
+			bases = append(bases, alias)
+		}
+		for _, base := range bases {
+			targets = append(targets, base)
 			for _, suffix := range []string{"-wal", "-shm"} {
 				path := base + suffix
-				st, err := os.Lstat(path)
-				if os.IsNotExist(err) {
+				if _, err := os.Lstat(path); os.IsNotExist(err) {
 					continue
+				} else if err != nil {
+					return false
 				}
+				physical, err := filepath.EvalSymlinks(path)
 				if err != nil {
 					return false
 				}
-				if st.Mode()&os.ModeSymlink != 0 {
-					physical, err := filepath.EvalSymlinks(path)
-					if err != nil {
-						return false
-					}
+				if physical != path {
 					targets = append(targets, physical)
 				}
-			}
-			if name == realDB {
-				break
 			}
 		}
 	}
