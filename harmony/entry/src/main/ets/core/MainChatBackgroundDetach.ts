@@ -506,11 +506,106 @@ function startsWithClosingContextTagAt(raw: string, pos: number): boolean {
   return false;
 }
 
+function hasMalformedContextTagTail(raw: string, cursor: number, isClose: boolean): boolean {
+  let p = cursor;
+  while (p < raw.length && isAsciiWhitespace(raw[p])) p++;
+  if (p >= raw.length) return false;
+  if (matchInvisibleOrNonAsciiSeparator(raw, p) > 0) return true;
+  if (raw[p] === '>') return true;
+  if (!isClose && raw[p] === '/') {
+    let slashNext = p + 1;
+    while (slashNext < raw.length) {
+      if (isAsciiWhitespace(raw[slashNext])) {
+        slashNext++;
+        continue;
+      }
+      const sep = matchInvisibleOrNonAsciiSeparator(raw, slashNext);
+      if (sep > 0) {
+        slashNext += sep;
+        continue;
+      }
+      break;
+    }
+    if (slashNext < raw.length && raw[slashNext] === '>') return true;
+  }
+  let scan = p;
+  let quote = '';
+  let sawAttrAssign = false;
+  let sawInvisibleOutsideQuotes = false;
+  let sawCloseAngle = false;
+  while (scan < raw.length) {
+    const ch = raw[scan];
+    if (quote.length > 0) {
+      if (ch === quote) quote = '';
+      scan++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      scan++;
+      continue;
+    }
+    if (ch === '<') break;
+    if (ch === '>') {
+      sawCloseAngle = true;
+      break;
+    }
+    if (isAsciiWhitespace(ch)) {
+      scan++;
+      continue;
+    }
+    const sep = matchInvisibleOrNonAsciiSeparator(raw, scan);
+    if (sep > 0) {
+      sawInvisibleOutsideQuotes = true;
+      scan += sep;
+      continue;
+    }
+    if (!sawAttrAssign && '&|;,()[]{}?!+*'.includes(ch)) {
+      return false;
+    }
+    const startStep = tagNameStartStep(raw, scan);
+    if (startStep > 0) {
+      let nameEnd = scan + startStep;
+      let step = tagNameCharStep(raw, nameEnd);
+      while (step > 0) {
+        nameEnd += step;
+        step = tagNameCharStep(raw, nameEnd);
+      }
+      let afterName = nameEnd;
+      while (afterName < raw.length) {
+        if (isAsciiWhitespace(raw[afterName])) {
+          afterName++;
+          continue;
+        }
+        const afterSep = matchInvisibleOrNonAsciiSeparator(raw, afterName);
+        if (afterSep > 0) {
+          sawInvisibleOutsideQuotes = true;
+          afterName += afterSep;
+          continue;
+        }
+        break;
+      }
+      if (afterName < raw.length && raw[afterName] === '=' && raw[afterName + 1] !== '=') {
+        sawAttrAssign = true;
+        scan = afterName + 1;
+        continue;
+      }
+      scan = nameEnd;
+      continue;
+    }
+    scan++;
+  }
+  if (sawAttrAssign) return true;
+  if (sawCloseAngle && (isClose || sawInvisibleOutsideQuotes)) return true;
+  return false;
+}
+
 function hasInvisibleContextTagCandidateAt(raw: string, pos: number): boolean {
   if (pos >= raw.length || raw[pos] !== '<') return false;
   let i = pos + 1;
   let sawInvisible = false;
   let sawOpeningWhitespace = false;
+  let isClose = false;
   while (i < raw.length) {
     if (isAsciiWhitespace(raw[i])) {
       sawOpeningWhitespace = true;
@@ -526,6 +621,7 @@ function hasInvisibleContextTagCandidateAt(raw: string, pos: number): boolean {
     break;
   }
   if (i < raw.length && raw[i] === '/') {
+    isClose = true;
     i++;
     while (i < raw.length) {
       if (isAsciiWhitespace(raw[i])) {
@@ -559,10 +655,7 @@ function hasInvisibleContextTagCandidateAt(raw: string, pos: number): boolean {
       matchedChars++;
     }
     if (matchedChars === tag.length && isContextTagBoundary(raw, cursor)) {
-      let boundaryPos = cursor;
-      while (boundaryPos < raw.length && isAsciiWhitespace(raw[boundaryPos])) boundaryPos++;
-      const invisibleBoundary = matchInvisibleOrNonAsciiSeparator(raw, boundaryPos) > 0;
-      if (invisible || (sawOpeningWhitespace && invisibleBoundary)) {
+      if (invisible || (sawOpeningWhitespace && hasMalformedContextTagTail(raw, cursor, isClose))) {
         return true;
       }
     }

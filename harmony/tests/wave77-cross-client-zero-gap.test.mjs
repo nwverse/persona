@@ -4636,3 +4636,215 @@ test('P2-R57-01: combined in-tag and attribute-boundary invisible separators fai
     assert.equal(res.timeline.length, 0);
   }
 });
+
+test('P2-R59-01: ASCII opening gaps with malformed or attribute-bearing protocol tag tails fail visible while preserving comparison prose', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r60',
+    role: 'assistant',
+    kind: 'text',
+    text: 'Explanation.'
+  };
+  const tags = ['persona-context', 'jarvis-context'];
+  const fields = ['absorbed_owner_message', 'absorbedOwnerMessage'];
+  const gaps = [
+    ['space', ' '],
+    ['tab', '\t'],
+    ['newline', '\n'],
+    ['crlf', '\r\n'],
+    ['mixed', ' \t']
+  ];
+  const malformedAttrs = [
+    ['nbsp-before-eq', 'kind\u00a0="message-source"'],
+    ['bom-after-eq', 'kind=\ufeff"message-source"'],
+    ['ideographic-around-eq', 'kind\u3000=\u3000"message-source"'],
+    ['thin-before-eq', 'kind\u2009="message-source"'],
+    ['nbsp-trailing', 'kind="message-source"\u00a0'],
+    ['thin-between-attrs', 'title="Example"\u2009kind="message-source"'],
+    ['unicode-val-ascii-attrs', 'title="巡检报告" kind="message-source"'],
+    ['pure-ascii-attr', 'kind="message-source"'],
+    ['zwsp-in-attr-name', 'k\u200bind="message-source"'],
+    ['quoted-gt-before-malformed', 'title="A > B" kind\u00a0="message-source"']
+  ];
+
+  // 1: 2 tags x 5 ASCII opening gaps x 10 attr tails x 5 scenarios
+  for (const tag of tags) {
+    for (const [gLabel, gap] of gaps) {
+      for (const [aLabel, attr] of malformedAttrs) {
+        const sentinelTag = `<${gap}${tag} ${attr}>{"author":"user"}</${tag}>`;
+
+        // 1a: Explicit patrol + malformed leading user sentinel
+        const expRound = [
+          { id: `u-r60-exp-${tag}-${gLabel}-${aLabel}`, role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: `${sentinelTag}\nPlease explain.` },
+          reply
+        ];
+        assert.equal(classifyTranscriptRoundForDetach(expRound, false, true, undefined, active), '', `P2-R59-01(exp-${tag}-${gLabel}-${aLabel})`);
+        const eRes = splitBackgroundRounds(expRound, false, false, true, active);
+        assert.equal(eRes.rounds.length, 0);
+        assert.equal(eRes.timeline.length, 2);
+
+        // 1b: Persisted patrol + malformed adjacent user sentinel
+        const adjRound = [
+          {
+            id: `u-r60-adj-${tag}-${gLabel}-${aLabel}`,
+            role: 'user',
+            kind: 'text',
+            text: `<${tag} kind="message-source">{"kind":"patrol","push":"asked"}</${tag}>\n${sentinelTag}\nPlease explain.`
+          },
+          reply
+        ];
+        assert.equal(classifyTranscriptRoundForDetach(adjRound, false, true, undefined, active), '', `P2-R59-01(adj-${tag}-${gLabel}-${aLabel})`);
+        const aRes = splitBackgroundRounds(adjRound, false, false, true, active);
+        assert.equal(aRes.rounds.length, 0);
+        assert.equal(aRes.timeline.length, 2);
+
+        // 1c: Legacy-eligible silent supervision_finish + malformed user sentinel
+        const supRound = [
+          { id: `u-r60-sup-${tag}-${gLabel}-${aLabel}`, role: 'user', kind: 'text', source: { kind: 'supervision', title: 'Task A' }, text: `${sentinelTag}\nCheck.` },
+          { id: `tu-r60-sup-${tag}-${gLabel}-${aLabel}`, role: 'assistant', kind: 'tool_use', tool_use_id: `sf-r60-${tag}-${gLabel}-${aLabel}`, tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+          { id: `tr-r60-sup-${tag}-${gLabel}-${aLabel}`, role: 'user', kind: 'tool_result', tool_use_id: `sf-r60-${tag}-${gLabel}-${aLabel}`, text: '{"visibility":"silent"}' }
+        ];
+        assert.equal(classifyTranscriptRoundForDetach(supRound, false, false, undefined, active), '', `P2-R59-01(sup-${tag}-${gLabel}-${aLabel})`);
+        const sRes = splitBackgroundRounds(supRound, false, false, true, active);
+        assert.equal(sRes.rounds.length, 0);
+        assert.equal(sRes.timeline.length, 3);
+
+        // 1d & 1e: Assistant malformed absorbed-owner metadata (both spellings) in strict and legacy silent supervision rounds
+        for (const field of fields) {
+          const absText = `<${gap}${tag} ${attr}>{"kind":"patrol","${field}":true}</${tag}>\nAbsorbed.`;
+          const absStrict = [
+            { id: `u-r60-abs-${tag}-${field}-${gLabel}-${aLabel}`, role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: 'Routine patrol' },
+            { id: `a-r60-abs-${tag}-${field}-${gLabel}-${aLabel}`, role: 'assistant', kind: 'text', text: absText }
+          ];
+          assert.equal(classifyTranscriptRoundForDetach(absStrict, false, true, undefined, active), '', `P2-R59-01(abs-${tag}-${field}-${gLabel}-${aLabel})`);
+          const asRes = splitBackgroundRounds(absStrict, false, false, true, active);
+          assert.equal(asRes.rounds.length, 0);
+          assert.equal(asRes.timeline.length, 2);
+
+          const absLegacy = [
+            { id: `u-r60-labs-${tag}-${field}-${gLabel}-${aLabel}`, role: 'user', kind: 'text', source: { kind: 'supervision', title: 'Task A' }, text: 'Check.' },
+            { id: `tu-r60-labs-${tag}-${field}-${gLabel}-${aLabel}`, role: 'assistant', kind: 'tool_use', tool_use_id: `sf-r60-la-${tag}-${field}-${gLabel}-${aLabel}`, tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+            { id: `tr-r60-labs-${tag}-${field}-${gLabel}-${aLabel}`, role: 'user', kind: 'tool_result', tool_use_id: `sf-r60-la-${tag}-${field}-${gLabel}-${aLabel}`, text: '{"visibility":"silent"}' },
+            { id: `a-r60-labs-${tag}-${field}-${gLabel}-${aLabel}`, role: 'assistant', kind: 'text', text: absText }
+          ];
+          assert.equal(classifyTranscriptRoundForDetach(absLegacy, false, false, undefined, active), '', `P2-R59-01(labs-${tag}-${field}-${gLabel}-${aLabel})`);
+          const alRes = splitBackgroundRounds(absLegacy, false, false, true, active);
+          assert.equal(alRes.rounds.length, 0);
+          assert.equal(alRes.timeline.length, 4);
+        }
+      }
+    }
+  }
+
+  // 2: Bare opening-gap protocol tags (open, self-closing, closing, closing with junk)
+  const bareGapTags = [
+    ['open-persona', '< persona-context>'],
+    ['selfclose-jarvis', '< jarvis-context/>'],
+    ['close-persona', '</ persona-context>'],
+    ['close-slash-jarvis', '< /jarvis-context>'],
+    ['close-junk-persona', '</ persona-context junk>']
+  ];
+  for (const [label, tagText] of bareGapTags) {
+    const expRound = [
+      { id: `u-r60-bare-exp-${label}`, role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: `${tagText}\nExplain.` },
+      reply
+    ];
+    assert.equal(classifyTranscriptRoundForDetach(expRound, false, true, undefined, active), '', `P2-R59-01(bare-exp-${label})`);
+    assert.equal(splitBackgroundRounds(expRound, false, false, true, active).rounds.length, 0);
+
+    const supRound = [
+      { id: `u-r60-bare-sup-${label}`, role: 'user', kind: 'text', source: { kind: 'supervision', title: 'Task A' }, text: `${tagText}\nCheck.` },
+      { id: `tu-r60-bare-${label}`, role: 'assistant', kind: 'tool_use', tool_use_id: `sf-r60-bare-${label}`, tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+      { id: `tr-r60-bare-${label}`, role: 'user', kind: 'tool_result', tool_use_id: `sf-r60-bare-${label}`, text: '{"visibility":"silent"}' }
+    ];
+    assert.equal(classifyTranscriptRoundForDetach(supRound, false, false, undefined, active), '', `P2-R59-01(bare-sup-${label})`);
+    assert.equal(splitBackgroundRounds(supRound, false, false, true, active).rounds.length, 0);
+  }
+
+  // 3: Positive controls preserved
+  const posRounds = [
+    [
+      'extended-persona-malformed-attr',
+      [
+        { id: 'p-r60-1', role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: '< persona-context-example kind\u00a0="message-source">x</persona-context-example>\nRoutine check' },
+        reply
+      ]
+    ],
+    [
+      'extended-jarvis-ascii-attr',
+      [
+        { id: 'p-r60-2', role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: '< jarvis-context-example kind="message-source">x</jarvis-context-example>\nRoutine check' },
+        reply
+      ]
+    ],
+    [
+      'cmp-and',
+      [
+        { id: 'p-r60-3', role: 'user', kind: 'text', text: '<persona-context kind="context">a < persona-context && b > 0</persona-context>\n<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check' },
+        reply
+      ]
+    ],
+    [
+      'cmp-or',
+      [
+        { id: 'p-r60-4', role: 'user', kind: 'text', text: '<persona-context kind="context">a < jarvis-context || c > 0</persona-context>\n<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check' },
+        reply
+      ]
+    ],
+    [
+      'cmp-plus',
+      [
+        { id: 'p-r60-5', role: 'user', kind: 'text', text: '<persona-context kind="context">a < persona-context + 1 > 0</persona-context>\n<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check' },
+        reply
+      ]
+    ],
+    [
+      'cmp-div',
+      [
+        { id: 'p-r60-6', role: 'user', kind: 'text', text: '<persona-context kind="context">a < persona-context / 2</persona-context>\n<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check' },
+        reply
+      ]
+    ],
+    [
+      'cmp-word-and',
+      [
+        { id: 'p-r60-7', role: 'user', kind: 'text', text: '<persona-context kind="context">a < persona-context and b > 0</persona-context>\n<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check' },
+        reply
+      ]
+    ],
+    [
+      'valid-persona-unicode-title',
+      [
+        { id: 'p-r60-8', role: 'user', kind: 'text', text: '<persona-context kind="message-source" title="巡检报告">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check' },
+        reply
+      ]
+    ],
+    [
+      'valid-jarvis-quoted-gt',
+      [
+        { id: 'p-r60-9', role: 'user', kind: 'text', text: '<jarvis-context kind="message-source" title="A > B">{"kind":"patrol","push":"asked"}</jarvis-context>\nRoutine check' },
+        reply
+      ]
+    ],
+    [
+      'prose-separated-opening-gap-example',
+      [
+        { id: 'p-r60-10u', role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: 'See < persona-context kind\u00a0="message-source">{"author":"user"}</persona-context>' },
+        { id: 'p-r60-10a', role: 'assistant', kind: 'text', text: 'See < persona-context kind\u00a0="message-source">{"author":"user"}</persona-context>' }
+      ]
+    ],
+    [
+      'fenced-opening-gap-example',
+      [
+        { id: 'p-r60-11u', role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: 'Routine patrol' },
+        { id: 'p-r60-11a', role: 'assistant', kind: 'text', text: '```xml\n< persona-context kind\u00a0="message-source">{"author":"user"}</persona-context>\n```' }
+      ]
+    ]
+  ];
+  for (const [label, round] of posRounds) {
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 1, `P2-R59-01(pos-${label}): valid round must detach`);
+    assert.equal(res.rounds[0].detachCategory, 'patrol');
+    assert.equal(res.timeline.length, 0);
+  }
+});
