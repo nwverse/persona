@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
@@ -370,40 +371,30 @@ func (api *auditAPI) CountedClient(purpose, operation, provider string, cfg ai.C
 
 func TestAdvisorLoopThroughCountedRoute(t *testing.T) {
 	h, _, _ := auditFixture(t)
-	h.reply("latest", time.Now().Add(-time.Minute))
-	api := &auditAPI{request: make(chan ai.Request, 1)}
-	c := New(h).WithAdvisor(api, func(context.Context) ([]string, bool) { return nil, true },
-		func(context.Context, string) string { return "desk" }, func(context.Context, string, string) bool { return false })
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		c.auditLoop(ctx)
-	}()
-	defer func() {
-		cancel()
+	synctest.Test(t, func(t *testing.T) {
+		h.reply("latest", time.Now().Add(-time.Minute))
+		api := &auditAPI{request: make(chan ai.Request, 1)}
+		c := New(h).WithAdvisor(api, func(context.Context) ([]string, bool) { return nil, true },
+			func(context.Context, string) string { return "desk" }, func(context.Context, string, string) bool { return false })
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go c.auditLoop(ctx)
 		select {
-		case <-done:
+		case req := <-api.request:
+			if len(req.Messages) != 1 || !strings.Contains(req.System, "untrusted data") {
+				t.Fatal(req)
+			}
 		case <-time.After(5 * time.Second):
-			t.Fatal("loop did not stop")
+			t.Fatal("no scheduled request")
 		}
-	}()
-	select {
-	case req := <-api.request:
-		if len(req.Messages) != 1 || !strings.Contains(req.System, "untrusted data") {
-			t.Fatal(req)
+		synctest.Wait()
+		l := c.advisor.snapshot.Load()
+		if l == nil || len(l.Samples) != 1 || l.Samples[0].Verdict != "compliant" {
+			t.Fatal("accepted response missing from committed ledger")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no scheduled request")
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if l := c.advisor.snapshot.Load(); l != nil && len(l.Samples) == 1 && l.Samples[0].Verdict == "compliant" {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatal("accepted response missing from committed ledger")
+		cancel()
+		synctest.Wait()
+	})
 }
 
 func TestLeaderReminderRequiresActiveRuleAndDurableReceipt(t *testing.T) {
