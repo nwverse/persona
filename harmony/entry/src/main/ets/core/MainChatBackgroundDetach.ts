@@ -349,7 +349,7 @@ const CARD_ANSWER_RETRY: ReadonlySet<string> = new Set<string>([
 ]);
 const CARD_ANSWER_RELAY_ID_RE: RegExp = /^segment-once:relay-[a-f0-9]{24}(?:-retry)?$/;
 const CONTEXT_TAG_NAMES: readonly string[] = ['persona-context', 'jarvis-context'];
-const CONTEXT_ATTR_TOKEN_RE: RegExp = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const CONTEXT_ATTR_TOKEN_RE: RegExp = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)[ \t\r\n]*=[ \t\r\n]*(?:"([^"]*)"|'([^']*)')/g;
 
 type ContextAttrKind = 'message-source' | 'other-context' | 'invalid';
 
@@ -360,11 +360,60 @@ interface LeadingContextBlockParse {
   readonly nextOffset?: number;
 }
 
-const INVISIBLE_SEPARATOR_RE: RegExp =
-  /[\u0000-\u0008\u000e-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202f\u2060-\u206f\u3164\ufeff\uffa0\ufff0-\ufffc]/;
-
 function isAsciiWhitespace(ch: string): boolean {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+
+function trimAsciiWhitespace(raw: string): string {
+  let start = 0;
+  let end = raw.length;
+  while (start < end && isAsciiWhitespace(raw[start])) start++;
+  while (end > start && isAsciiWhitespace(raw[end - 1])) end--;
+  return raw.slice(start, end);
+}
+
+function isInvisibleOrNonAsciiSeparatorCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x0000 && cp <= 0x0008) ||
+    (cp >= 0x000b && cp <= 0x000c) ||
+    (cp >= 0x000e && cp <= 0x001f) ||
+    (cp >= 0x007f && cp <= 0x00a0) ||
+    cp === 0x00ad ||
+    cp === 0x034f ||
+    (cp >= 0x0600 && cp <= 0x0605) ||
+    cp === 0x061c ||
+    cp === 0x06dd ||
+    cp === 0x070f ||
+    (cp >= 0x0890 && cp <= 0x0891) ||
+    cp === 0x08e2 ||
+    (cp >= 0x115f && cp <= 0x1160) ||
+    cp === 0x1680 ||
+    (cp >= 0x17b4 && cp <= 0x17b5) ||
+    (cp >= 0x180b && cp <= 0x180f) ||
+    (cp >= 0x2000 && cp <= 0x200f) ||
+    (cp >= 0x2028 && cp <= 0x202f) ||
+    (cp >= 0x205f && cp <= 0x206f) ||
+    cp === 0x3000 ||
+    cp === 0x3164 ||
+    (cp >= 0xd800 && cp <= 0xdfff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    cp === 0xfeff ||
+    cp === 0xffa0 ||
+    (cp >= 0xfff0 && cp <= 0xfffc) ||
+    cp === 0x110bd ||
+    cp === 0x110cd ||
+    (cp >= 0x13430 && cp <= 0x1343f) ||
+    (cp >= 0x1bca0 && cp <= 0x1bca3) ||
+    (cp >= 0x1d173 && cp <= 0x1d17a) ||
+    (cp >= 0xe0000 && cp <= 0xe0fff)
+  );
+}
+
+function matchInvisibleOrNonAsciiSeparator(raw: string, pos: number): number {
+  if (pos >= raw.length) return 0;
+  const cp = raw.codePointAt(pos);
+  if (cp === undefined || !isInvisibleOrNonAsciiSeparatorCodePoint(cp)) return 0;
+  return cp > 0xffff ? 2 : 1;
 }
 
 function classifyContextAttrs(attrs: string): ContextAttrKind {
@@ -390,7 +439,12 @@ function classifyContextAttrs(attrs: string): ContextAttrKind {
 }
 
 function isContextTagBoundary(raw: string, after: number): boolean {
-  return after === raw.length || /\s/.test(raw[after]) || INVISIBLE_SEPARATOR_RE.test(raw[after]) || !isTagNameChar(raw[after]);
+  return (
+    after >= raw.length ||
+    isAsciiWhitespace(raw[after]) ||
+    matchInvisibleOrNonAsciiSeparator(raw, after) > 0 ||
+    tagNameCharStep(raw, after) === 0
+  );
 }
 
 function matchContextTagNameAt(raw: string, pos: number): string {
@@ -437,7 +491,7 @@ function matchClosingContextTagEnd(raw: string, pos: number, tag: string): numbe
   const close = '</' + tag;
   if (!raw.startsWith(close, pos)) return -1;
   let i = pos + close.length;
-  while (i < raw.length && /\s/.test(raw[i])) i++;
+  while (i < raw.length && isAsciiWhitespace(raw[i])) i++;
   return i < raw.length && raw[i] === '>' ? i + 1 : -1;
 }
 
@@ -462,49 +516,65 @@ function matchAnyClosingContextTag(raw: string, pos: number): ClosingContextTagM
   return undefined;
 }
 
-function isTagNameStart(ch: string): boolean {
-  if (ch.length === 0) return false;
-  const code = ch.charCodeAt(0);
-  if ((code >= 0x61 && code <= 0x7a) || (code >= 0x41 && code <= 0x5a) || code === 0x5f || code === 0x3a) {
+function isTagNameStartCodePoint(cp: number): boolean {
+  if (isInvisibleOrNonAsciiSeparatorCodePoint(cp)) return false;
+  if ((cp >= 0x61 && cp <= 0x7a) || (cp >= 0x41 && cp <= 0x5a) || cp === 0x5f || cp === 0x3a) {
     return true;
   }
   return (
-    (code >= 0x00c0 && code <= 0x00d6) ||
-    (code >= 0x00d8 && code <= 0x00f6) ||
-    (code >= 0x00f8 && code <= 0x02ff) ||
-    (code >= 0x0370 && code <= 0x037d) ||
-    (code >= 0x037f && code <= 0x1fff) ||
-    (code >= 0x2070 && code <= 0x218f) ||
-    (code >= 0x2c00 && code <= 0x2fef) ||
-    (code >= 0x3041 && code <= 0xd7ff) ||
-    (code >= 0xf900 && code <= 0xfdcf) ||
-    (code >= 0xfdf0 && code <= 0xfefe) ||
-    (code >= 0xff00 && code <= 0xfffd)
+    (cp >= 0x00c0 && cp <= 0x00d6) ||
+    (cp >= 0x00d8 && cp <= 0x00f6) ||
+    (cp >= 0x00f8 && cp <= 0x02ff) ||
+    (cp >= 0x0370 && cp <= 0x037d) ||
+    (cp >= 0x037f && cp <= 0x1fff) ||
+    (cp >= 0x2070 && cp <= 0x218f) ||
+    (cp >= 0x2c00 && cp <= 0x2fef) ||
+    (cp >= 0x3041 && cp <= 0xd7ff) ||
+    (cp >= 0xf900 && cp <= 0xfdcf) ||
+    (cp >= 0xfdf0 && cp <= 0xfffd)
   );
 }
 
-function isTagNameChar(ch: string): boolean {
-  if (ch.length === 0) return false;
-  if (isTagNameStart(ch)) return true;
-  const code = ch.charCodeAt(0);
+function isTagNameCharCodePoint(cp: number): boolean {
+  if (isInvisibleOrNonAsciiSeparatorCodePoint(cp)) return false;
+  if (isTagNameStartCodePoint(cp)) return true;
   return (
-    (code >= 0x30 && code <= 0x39) ||
-    code === 0x2d ||
-    code === 0x2e ||
-    code === 0x00b7 ||
-    (code >= 0x0300 && code <= 0x036f)
+    (cp >= 0x30 && cp <= 0x39) ||
+    cp === 0x2d ||
+    cp === 0x2e ||
+    cp === 0x00b7 ||
+    (cp >= 0x0300 && cp <= 0x036f)
   );
+}
+
+function tagNameStartStep(raw: string, pos: number): number {
+  if (pos >= raw.length) return 0;
+  const cp = raw.codePointAt(pos);
+  if (cp === undefined || !isTagNameStartCodePoint(cp)) return 0;
+  return cp > 0xffff ? 2 : 1;
+}
+
+function tagNameCharStep(raw: string, pos: number): number {
+  if (pos >= raw.length) return 0;
+  const cp = raw.codePointAt(pos);
+  if (cp === undefined || !isTagNameCharCodePoint(cp)) return 0;
+  return cp > 0xffff ? 2 : 1;
 }
 
 function parseOtherOpeningTag(raw: string, pos: number): OtherOpeningTagParse {
-  if (pos + 1 >= raw.length || raw[pos] !== '<' || !isTagNameStart(raw[pos + 1])) {
+  const startStep = tagNameStartStep(raw, pos + 1);
+  if (pos + 1 >= raw.length || raw[pos] !== '<' || startStep === 0) {
     return { status: 'none' };
   }
-  let nameEnd = pos + 2;
-  while (nameEnd < raw.length && isTagNameChar(raw[nameEnd])) nameEnd++;
+  let nameEnd = pos + 1 + startStep;
+  let step = tagNameCharStep(raw, nameEnd);
+  while (step > 0) {
+    nameEnd += step;
+    step = tagNameCharStep(raw, nameEnd);
+  }
   if (nameEnd >= raw.length) return { status: 'invalid' };
   const delim = raw[nameEnd];
-  if (delim !== '>' && delim !== '/' && !/\s/.test(delim)) {
+  if (delim !== '>' && delim !== '/' && !isAsciiWhitespace(delim)) {
     return { status: 'invalid' };
   }
   if (delim === '/' && (nameEnd + 1 >= raw.length || raw[nameEnd + 1] !== '>')) {
@@ -513,9 +583,8 @@ function parseOtherOpeningTag(raw: string, pos: number): OtherOpeningTagParse {
   const openEnd = findClosingAngleQuoteAware(raw, nameEnd);
   if (openEnd < 0) return { status: 'invalid' };
   let attrs = raw.slice(nameEnd, openEnd);
-  const trimmedAttrs = attrs.trimEnd();
-  if (trimmedAttrs.endsWith('/')) {
-    attrs = trimmedAttrs.slice(0, -1);
+  if (attrs.endsWith('/')) {
+    attrs = attrs.slice(0, -1);
   }
   if (classifyContextAttrs(attrs) === 'invalid') return { status: 'invalid' };
   return { status: 'tag', end: openEnd + 1 };
@@ -576,7 +645,7 @@ function containsMessageSourceOrInvalidContextTag(text: string): boolean {
 
 function parseMessageSourceBody(rawBody: string): LeadingMessageSourceResult {
   try {
-    const body = rawBody.trim();
+    const body = trimAsciiWhitespace(rawBody);
     if (!body.startsWith('{') || hasDuplicateTopLevelKey(body)) return { found: true };
     const parsed: unknown = JSON.parse(body);
     if (!isPlainRecord(parsed)) return { found: true };
@@ -597,14 +666,14 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
   let pos = offset;
   let sawInvisiblePrefix = false;
   while (pos < raw.length) {
-    const ch = raw[pos];
-    if (isAsciiWhitespace(ch)) {
+    if (isAsciiWhitespace(raw[pos])) {
       pos++;
       continue;
     }
-    if (/\s/.test(ch) || INVISIBLE_SEPARATOR_RE.test(ch)) {
+    const sepStep = matchInvisibleOrNonAsciiSeparator(raw, pos);
+    if (sepStep > 0) {
       sawInvisiblePrefix = true;
-      pos++;
+      pos += sepStep;
       continue;
     }
     break;
@@ -709,10 +778,15 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
       continue;
     }
     if (raw.startsWith('</', nextLt)) {
-      if (nextLt + 2 >= raw.length || !isTagNameStart(raw[nextLt + 2])) return { status: 'invalid' };
-      let closeNameEnd = nextLt + 3;
-      while (closeNameEnd < raw.length && isTagNameChar(raw[closeNameEnd])) closeNameEnd++;
-      while (closeNameEnd < raw.length && /\s/.test(raw[closeNameEnd])) closeNameEnd++;
+      const closeStartStep = tagNameStartStep(raw, nextLt + 2);
+      if (nextLt + 2 >= raw.length || closeStartStep === 0) return { status: 'invalid' };
+      let closeNameEnd = nextLt + 2 + closeStartStep;
+      let closeStep = tagNameCharStep(raw, closeNameEnd);
+      while (closeStep > 0) {
+        closeNameEnd += closeStep;
+        closeStep = tagNameCharStep(raw, closeNameEnd);
+      }
+      while (closeNameEnd < raw.length && isAsciiWhitespace(raw[closeNameEnd])) closeNameEnd++;
       if (closeNameEnd >= raw.length || raw[closeNameEnd] !== '>') return { status: 'invalid' };
       scan = closeNameEnd + 1;
       continue;

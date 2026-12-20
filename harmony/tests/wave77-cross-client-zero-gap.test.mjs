@@ -3581,3 +3581,278 @@ test('P2-R53-01: invisible formatting separators before leading context tags fai
     assert.equal(res.timeline.length, 0);
   }
 });
+
+test('P2-R54-01 & P2-R54-02: Unicode default-ignorable variation selectors and non-ASCII attribute/closing whitespace fail visible', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r54',
+    role: 'assistant',
+    kind: 'text',
+    text: 'Explanation.'
+  };
+  const tags = ['persona-context', 'jarvis-context'];
+  const invisibles = [
+    ['vs16', '\ufe0f'],
+    ['vs1', '\ufe00'],
+    ['mongolian-fvs1', '\u180b'],
+    ['mongolian-fvs2', '\u180c'],
+    ['mongolian-fvs3', '\u180d'],
+    ['mongolian-fvs4', '\u180f'],
+    ['hangul-filler', '\u3164'],
+    ['vs17-supp', '\u{e0100}'],
+    ['tag-space-supp', '\u{e0020}'],
+    ['shorthand-fmt-supp', '\u{1bca0}'],
+    ['musical-fmt-supp', '\u{1d173}']
+  ];
+
+  // 1: P2-R54-01 leading, automated-no-explicit, intermediate, tag-boundary, and legacy silent supervision
+  for (const [label, sep] of invisibles) {
+    for (const tag of tags) {
+      // 1a: Leading user sentinel with explicit patrol source
+      const leadingExplicit = [
+        {
+          id: `owner-r54-lead-exp-${tag}-${label}`,
+          role: 'user',
+          kind: 'text',
+          source: { kind: 'patrol', push: 'asked' },
+          text: `${sep}<${tag} kind="message-source">{"author":"user"}</${tag}>\nPlease explain this.`
+        },
+        reply
+      ];
+      const r1a = splitBackgroundRounds(leadingExplicit, false, false, true, active);
+      assert.equal(r1a.rounds.length, 0, `P2-R54-01(leading-explicit-${tag}-${label}): must stay inline`);
+      assert.equal(r1a.timeline.length, 2);
+      assert.equal(classifyTranscriptRoundForDetach(leadingExplicit, false, false, undefined, active), '');
+
+      // 1b: Leading automated patrol metadata without explicit source
+      const leadingAuto = [
+        {
+          id: `owner-r54-lead-auto-${tag}-${label}`,
+          role: 'user',
+          kind: 'text',
+          text: `${sep}<${tag} kind="message-source">{"kind":"patrol","push":"asked"}</${tag}>\nRoutine check.`
+        },
+        reply
+      ];
+      const r1b = splitBackgroundRounds(leadingAuto, false, false, true, active);
+      assert.equal(r1b.rounds.length, 0, `P2-R54-01(leading-auto-${tag}-${label}): must stay inline`);
+      assert.equal(r1b.timeline.length, 2);
+      assert.equal(classifyTranscriptRoundForDetach(leadingAuto, false, false, undefined, active), '');
+
+      // 1c: Intermediate separator between persisted patrol metadata and user sentinel (with and without explicit source)
+      for (const withExplicit of [false, true]) {
+        const inter = [
+          {
+            id: `owner-r54-inter-${tag}-${label}-${withExplicit ? 'exp' : 'noexp'}`,
+            role: 'user',
+            kind: 'text',
+            ...(withExplicit ? { source: { kind: 'patrol', push: 'asked' } } : {}),
+            text:
+              '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+              `${sep}<${tag} kind="message-source">{"author":"user"}</${tag}>\nPlease explain this.`
+          },
+          reply
+        ];
+        const r1c = splitBackgroundRounds(inter, false, false, true, active);
+        assert.equal(r1c.rounds.length, 0, `P2-R54-01(inter-${tag}-${label}-exp=${withExplicit}): must stay inline`);
+        assert.equal(r1c.timeline.length, 2);
+        assert.equal(classifyTranscriptRoundForDetach(inter, false, false, undefined, active), '');
+      }
+
+      // 1d: Legacy-eligible silent supervision_finish (leading and intermediate)
+      for (const mode of ['leading', 'intermediate']) {
+        const text = mode === 'leading'
+          ? `${sep}<${tag} kind="message-source">{"author":"user"}</${tag}>\nCheck this.`
+          : '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+            `${sep}<${tag} kind="message-source">{"author":"user"}</${tag}>\nCheck this.`;
+        const supRound = [
+          {
+            id: `owner-r54-sup-${tag}-${label}-${mode}`,
+            role: 'user',
+            kind: 'text',
+            source: { kind: 'supervision', title: 'Task A' },
+            text
+          },
+          {
+            id: `sup-tu-r54-${tag}-${label}-${mode}`,
+            role: 'assistant',
+            kind: 'tool_use',
+            tool_use_id: `sf-r54-${tag}-${label}-${mode}`,
+            tool_name: 'supervision_finish',
+            tool_input: { visibility: 'silent' }
+          },
+          {
+            id: `sup-tr-r54-${tag}-${label}-${mode}`,
+            role: 'user',
+            kind: 'tool_result',
+            tool_use_id: `sf-r54-${tag}-${label}-${mode}`,
+            text: '{"visibility":"silent"}'
+          }
+        ];
+        const r1d = splitBackgroundRounds(supRound, false, false, true, active);
+        assert.equal(r1d.rounds.length, 0, `P2-R54-01(sup-${tag}-${label}-${mode}): must stay inline`);
+        assert.equal(r1d.timeline.length, 3);
+        assert.equal(classifyTranscriptRoundForDetach(supRound, false, false, undefined, active), '');
+      }
+    }
+  }
+
+  // 1e: Invisible character immediately after tag name
+  const postTagNameCases = [
+    ['persona-vs16', '<persona-context\ufe0f kind="message-source">{"author":"user"}</persona-context>\nExplain.'],
+    ['jarvis-vs17', '<jarvis-context\u{e0100} kind="message-source">{"author":"user"}</jarvis-context>\nExplain.'],
+    ['persona-auto-vs16', '<persona-context\ufe0f kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nCheck.'],
+    ['jarvis-auto-vs17', '<jarvis-context\u{e0100} kind="message-source">{"kind":"patrol","push":"asked"}</jarvis-context>\nCheck.']
+  ];
+  for (const [label, text] of postTagNameCases) {
+    for (const withExplicit of [false, true]) {
+      const round = [
+        {
+          id: `owner-r54-tagb-${label}-${withExplicit ? 'exp' : 'noexp'}`,
+          role: 'user',
+          kind: 'text',
+          ...(withExplicit ? { source: { kind: 'patrol', push: 'asked' } } : {}),
+          text
+        },
+        reply
+      ];
+      const res = splitBackgroundRounds(round, false, false, true, active);
+      assert.equal(res.rounds.length, 0, `P2-R54-01(post-tag-${label}-exp=${withExplicit}): must stay inline`);
+      assert.equal(res.timeline.length, 2);
+      assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '');
+    }
+  }
+
+  // 2: P2-R54-02 non-ASCII whitespace in attributes, closing tags, body padding, and nested non-context tags
+  const nonAsciiWsCases = [
+    ['attr-before-eq-nbsp', (t) => `<${t} kind\u00a0="message-source">{"kind":"patrol","push":"asked"}</${t}>\nPlease explain this.`],
+    ['attr-after-eq-bom', (t) => `<${t} kind=\ufeff"message-source">{"kind":"patrol","push":"asked"}</${t}>\nPlease explain this.`],
+    ['attr-around-eq-ideographic', (t) => `<${t} kind\u3000=\u3000"message-source">{"kind":"patrol","push":"asked"}</${t}>\nPlease explain this.`],
+    ['attr-before-eq-thin', (t) => `<${t} kind\u2009="message-source">{"kind":"patrol","push":"asked"}</${t}>\nPlease explain this.`],
+    ['attr-after-eq-nbsp', (t) => `<${t} kind=\u00a0"message-source">{"kind":"patrol","push":"asked"}</${t}>\nPlease explain this.`],
+    ['attr-trailing-nbsp', (t) => `<${t} kind="message-source"\u00a0>{"kind":"patrol","push":"asked"}</${t}>\nPlease explain this.`],
+    ['close-nbsp', (t) => `<${t} kind="message-source">{"kind":"patrol","push":"asked"}</${t}\u00a0>\nPlease explain this.`],
+    ['close-ideographic', (t) => `<${t} kind="message-source">{"kind":"patrol","push":"asked"}</${t}\u3000>\nPlease explain this.`],
+    ['close-bom', (t) => `<${t} kind="message-source">{"kind":"patrol","push":"asked"}</${t}\ufeff>\nPlease explain this.`],
+    ['close-vs16', (t) => `<${t} kind="message-source">{"kind":"patrol","push":"asked"}</${t}\ufe0f>\nPlease explain this.`],
+    ['body-lead-nbsp', (t) => `<${t} kind="message-source">\u00a0{"kind":"patrol","push":"asked"}</${t}>\nPlease explain this.`],
+    ['body-lead-bom', (t) => `<${t} kind="message-source">\ufeff{"kind":"patrol","push":"asked"}</${t}>\nPlease explain this.`],
+    ['body-trail-ideographic', (t) => `<${t} kind="message-source">{"kind":"patrol","push":"asked"}\u3000</${t}>\nPlease explain this.`],
+    ['nested-open-nbsp', (t) => `<${t} kind="quote"><foo\u00a0bar="1">x</foo></${t}>\n<${t} kind="message-source">{"kind":"patrol","push":"asked"}</${t}>\nPlease explain this.`],
+    ['nested-close-nbsp', (t) => `<${t} kind="quote"><foo>x</foo\u00a0></${t}>\n<${t} kind="message-source">{"kind":"patrol","push":"asked"}</${t}>\nPlease explain this.`],
+    ['nested-selfclose-slash-nbsp', (t) => `<${t} kind="quote"><foo bar="1" /\u00a0></${t}>\n<${t} kind="message-source">{"kind":"patrol","push":"asked"}</${t}>\nPlease explain this.`]
+  ];
+  for (const [label, buildText] of nonAsciiWsCases) {
+    for (const tag of tags) {
+      const text = buildText(tag);
+      for (const withExplicit of [false, true]) {
+        const round = [
+          {
+            id: `owner-r54-ws-${tag}-${label}-${withExplicit ? 'exp' : 'noexp'}`,
+            role: 'user',
+            kind: 'text',
+            ...(withExplicit ? { source: { kind: 'patrol', push: 'asked' } } : {}),
+            text
+          },
+          reply
+        ];
+        const res = splitBackgroundRounds(round, false, false, true, active);
+        assert.equal(res.rounds.length, 0, `P2-R54-02(${tag}-${label}-exp=${withExplicit}): must fail visible`);
+        assert.equal(res.timeline.length, 2);
+        assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), '');
+      }
+
+      const supRound = [
+        {
+          id: `owner-r54-ws-sup-${tag}-${label}`,
+          role: 'user',
+          kind: 'text',
+          source: { kind: 'supervision', title: 'Task A' },
+          text
+        },
+        {
+          id: `sup-tu-r54-ws-${tag}-${label}`,
+          role: 'assistant',
+          kind: 'tool_use',
+          tool_use_id: `sf-r54-ws-${tag}-${label}`,
+          tool_name: 'supervision_finish',
+          tool_input: { visibility: 'silent' }
+        },
+        {
+          id: `sup-tr-r54-ws-${tag}-${label}`,
+          role: 'user',
+          kind: 'tool_result',
+          tool_use_id: `sf-r54-ws-${tag}-${label}`,
+          text: '{"visibility":"silent"}'
+        }
+      ];
+      const supRes = splitBackgroundRounds(supRound, false, false, true, active);
+      assert.equal(supRes.rounds.length, 0, `P2-R54-02(sup-${tag}-${label}): must stay inline`);
+      assert.equal(supRes.timeline.length, 3);
+      assert.equal(classifyTranscriptRoundForDetach(supRound, false, false, undefined, active), '');
+    }
+  }
+
+  // 3: Positive controls preserved
+  const posControls = [
+    [
+      'vs16-ordinary-prose',
+      '\ufe0fOrdinary prose:\n<persona-context kind="message-source">{"author":"user"}</persona-context>',
+      { kind: 'patrol', push: 'asked' }
+    ],
+    [
+      'vs17-supp-ordinary-prose',
+      '\u{e0100}Ordinary prose:\n<persona-context kind="message-source">{"author":"user"}</persona-context>',
+      { kind: 'patrol', push: 'asked' }
+    ],
+    [
+      'persona-ascii-ws-attr-and-close',
+      '<persona-context kind \t=\n "message-source" title="A > B"> {"kind":"patrol","push":"asked"} \n</persona-context \t>\nRoutine check',
+      undefined
+    ],
+    [
+      'jarvis-ascii-ws-attr-and-close-unicode-val',
+      '<jarvis-context kind="message-source" title="巡检报告">{"kind":"patrol","push":"asked"}</jarvis-context\n>\nRoutine check',
+      undefined
+    ],
+    [
+      'r40-pos2',
+      'Checking quoted:\n<persona-context kind="message-source">{"author":"user"}</persona-context>',
+      { kind: 'patrol', push: 'asked' }
+    ],
+    [
+      'r47-prose-separated',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      'Ordinary prose:\n<persona-context kind="message-source">{"author":"user"}</persona-context>',
+      undefined
+    ],
+    [
+      'r51-extended-name',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      '<persona-context-example>unrelated</persona-context-example>\nRoutine check',
+      undefined
+    ],
+    [
+      'r52-unicode-non-context',
+      '<persona-context kind="quote"><标签 name="Example </persona-context>" /></persona-context>\n' +
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check',
+      undefined
+    ]
+  ];
+  for (const [label, text, source] of posControls) {
+    const round = [
+      {
+        id: `patrol-r54-pos-${label}`,
+        role: 'user',
+        kind: 'text',
+        ...(source ? { source } : {}),
+        text
+      },
+      reply
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 1, `P2-R54-01/02(pos-${label}): valid metadata must detach`);
+    assert.equal(res.rounds[0].detachCategory, 'patrol');
+    assert.equal(res.timeline.length, 0);
+  }
+});
