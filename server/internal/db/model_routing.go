@@ -72,7 +72,7 @@ func (d *DB) ModelRoutingsForTodo(ctx context.Context, todoID string, limit int)
 	}
 	rows, err := d.pool.Query(ctx, `SELECT id, at, todo_id, plan_id, task_index, session_id, profile_id, active, tier,
 		candidate, of, launcher, model, effort, reason, detail FROM model_routing
-		WHERE todo_id = $1 ORDER BY at DESC, id DESC LIMIT $2`, todoID, limit)
+		WHERE todo_id <> '' AND todo_id = $1 ORDER BY at DESC, id DESC LIMIT $2`, todoID, limit)
 	if err != nil {
 		return nil, err
 	}
