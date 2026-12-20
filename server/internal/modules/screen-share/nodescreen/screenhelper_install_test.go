@@ -106,6 +106,7 @@ func withInstallSandbox(t *testing.T) string {
 			_ = os.Unsetenv(screenStreamHelperEnv)
 		}
 		streamPreflights.reset()
+		streamHelperIdentities.reset()
 	})
 	return dir
 }
@@ -133,6 +134,23 @@ func streamPreflightIsReset() bool {
 	streamPreflights.mu.Lock()
 	defer streamPreflights.mu.Unlock()
 	return streamPreflights.helper == "" && streamPreflights.at.IsZero() && streamPreflights.value.permission == ""
+}
+
+// seedStreamIdentity puts an identity in the cache, as a status answer that has already learned one holds it.
+func seedStreamIdentity(t *testing.T) {
+	t.Helper()
+	streamHelperIdentities.mu.Lock()
+	defer streamHelperIdentities.mu.Unlock()
+	streamHelperIdentities.key = streamHelperFileKey{path: "persona-screen.exe", size: 1, modTime: time.Now()}
+	streamHelperIdentities.sum, streamHelperIdentities.hashed = strings.Repeat("a", 64), true
+	streamHelperIdentities.line, streamHelperIdentities.probed = "persona-screen 0.1.0 (wire 1)", true
+}
+
+func streamIdentityIsReset() bool {
+	streamHelperIdentities.mu.Lock()
+	defer streamHelperIdentities.mu.Unlock()
+	c := streamHelperIdentities
+	return c.key == (streamHelperFileKey{}) && c.sum == "" && c.line == "" && !c.hashed && !c.probed
 }
 
 func TestStreamHelperInstallVerifiesThenInstalls(t *testing.T) {
@@ -652,6 +670,7 @@ func TestStreamHelperInstallResetsThePreflightCacheWhenTheSidecarCannotBePlaced(
 		t.Fatal(err)
 	}
 	seedStreamPreflight(t)
+	seedStreamIdentity(t)
 
 	_, err := streamHelperInstall(context.Background(), src)
 	if installErrorCode(t, err) != "install_failed" {
@@ -669,6 +688,9 @@ func TestStreamHelperInstallResetsThePreflightCacheWhenTheSidecarCannotBePlaced(
 	if !streamPreflightIsReset() {
 		t.Fatal("the preflight cache must be reset: the helper changed")
 	}
+	if !streamIdentityIsReset() {
+		t.Fatal("the identity cache must be reset: the helper changed")
+	}
 }
 
 func TestInstallHelperResetsThePreflightCache(t *testing.T) {
@@ -676,6 +698,7 @@ func TestInstallHelperResetsThePreflightCache(t *testing.T) {
 	src, closeSrv := serveHelper(t, gzipForTest(t, []byte("MZ fake helper")))
 	defer closeSrv()
 	seedStreamPreflight(t)
+	seedStreamIdentity(t)
 	raw, err := json.Marshal(src)
 	if err != nil {
 		t.Fatal(err)
@@ -691,6 +714,9 @@ func TestInstallHelperResetsThePreflightCache(t *testing.T) {
 	}
 	if !streamPreflightIsReset() {
 		t.Fatal("a successful install must reset the preflight cache")
+	}
+	if !streamIdentityIsReset() {
+		t.Fatal("a successful install must reset the identity cache")
 	}
 }
 
@@ -1275,10 +1301,6 @@ func TestStreamScreenVideoReportIgnoresASidecarTheBinaryDisagreesWith(t *testing
 	if _, err := streamHelperInstall(context.Background(), src); err != nil {
 		t.Fatal(err)
 	}
-	// The binary in the helper copy directory was replaced; the sidecar still describes the previous one.
-	if err := os.WriteFile(streamHelperTarget(), []byte("MZ another build, other bytes"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	streamPreflightForTest = func(context.Context, string) streamPreflightAnswer {
 		return streamPreflightAnswer{permission: "granted", codecs: []string{"h264"}}
 	}
@@ -1288,6 +1310,16 @@ func TestStreamScreenVideoReportIgnoresASidecarTheBinaryDisagreesWith(t *testing
 		streamPreflightForTest = runStreamPreflight
 		screenStreamHelper = old
 	})
+
+	// One report first: the node has already answered a status with this helper, so the identity is warm.
+	if video := streamScreenVideoReport(context.Background()); video == nil || video.Helper == nil || video.Helper.SHA256 != src.BinarySHA256 {
+		t.Fatalf("before the replacement: video = %+v", video)
+	}
+	// The binary in the helper copy directory is replaced with other bytes (another size); the sidecar still
+	// describes the previous one.
+	if err := os.WriteFile(streamHelperTarget(), []byte("MZ another build, other bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	video := streamScreenVideoReport(context.Background())
 	if video == nil || video.Helper != nil {
@@ -1490,4 +1522,178 @@ func TestStreamScreenVideoReportDoesNotCacheAFailedIdentityStep(t *testing.T) {
 			t.Fatalf("hashes = %d, want a retry", hashes.Load())
 		}
 	})
+}
+
+// A sidecar someone edited by hand may spell the hash in upper case: it still describes the binary on disk.
+func TestStreamScreenVideoReportAcceptsAnUppercaseSidecarHash(t *testing.T) {
+	withInstallSandbox(t)
+	src, closeSrv := serveHelper(t, gzipForTest(t, []byte("MZ fake helper")))
+	defer closeSrv()
+	if _, err := streamHelperInstall(context.Background(), src); err != nil {
+		t.Fatal(err)
+	}
+	state, err := readStreamSidecar()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.SHA256 = strings.ToUpper(state.SHA256)
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(streamHelperSidecarPath(), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	streamPreflightForTest = func(context.Context, string) streamPreflightAnswer {
+		return streamPreflightAnswer{permission: "granted", codecs: []string{"h264"}}
+	}
+	old := screenStreamHelper
+	screenStreamHelper = func() string { return streamHelperTarget() }
+	t.Cleanup(func() {
+		streamPreflightForTest = runStreamPreflight
+		screenStreamHelper = old
+	})
+
+	video := streamScreenVideoReport(context.Background())
+	if video == nil || video.Helper == nil || video.Helper.Managed != "hub" || video.Helper.SHA256 != src.BinarySHA256 {
+		t.Fatalf("video = %+v", video)
+	}
+}
+
+// desktop.status probes a helper's version under its own short deadline and without the identity cache's lock: a
+// probe that hangs answers no version, is not remembered, and does not hold up another caller past its deadline.
+func TestStreamHelperIdentityBoundsTheStatusProbe(t *testing.T) {
+	dir := withInstallSandbox(t)
+	external := filepath.Join(dir, "custom-screen.exe")
+	if err := os.WriteFile(external, []byte("MZ custom"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(screenStreamHelperEnv, external)
+	oldWait := streamIdentityProbeWait
+	streamIdentityProbeWait = 100 * time.Millisecond
+	streamPreflightForTest = func(context.Context, string) streamPreflightAnswer {
+		return streamPreflightAnswer{permission: "granted", codecs: []string{"h264"}}
+	}
+	release := make(chan struct{})
+	var probes atomic.Int32
+	streamHelperVersion = func(context.Context, string) (string, error) {
+		n := probes.Add(1)
+		if n <= 2 {
+			<-release // a helper that hangs, whatever its context says
+		}
+		return fmt.Sprintf("persona-screen 9.9.%d (wire %d)", n, screenVideoVersion), nil
+	}
+	t.Cleanup(func() {
+		close(release)
+		streamIdentityProbeWait = oldWait
+		streamPreflightForTest = runStreamPreflight
+		streamHelperIdentities.reset()
+	})
+
+	type report struct {
+		version, sha256 string
+		took            time.Duration
+	}
+	reports := make(chan report, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			start := time.Now()
+			video := streamScreenVideoReport(context.Background())
+			r := report{took: time.Since(start)}
+			if video != nil && video.Helper != nil {
+				r.version, r.sha256 = video.Helper.Version, video.Helper.SHA256
+			}
+			reports <- r
+		}()
+	}
+	const bound = 2 * time.Second
+	for i := 0; i < 2; i++ {
+		select {
+		case r := <-reports:
+			if r.sha256 == "" {
+				t.Fatalf("caller %d: report = %+v, want the hashed helper without a version", i+1, r)
+			}
+			if r.version != "" {
+				t.Fatalf("caller %d: version = %q, want none: the probe outlived the deadline", i+1, r.version)
+			}
+			if r.took < streamIdentityProbeWait || r.took > bound {
+				t.Fatalf("caller %d took %v, want at least the status deadline %v and no more than %v", i+1, r.took, streamIdentityProbeWait, bound)
+			}
+		case <-time.After(bound):
+			t.Fatalf("caller %d is still blocked after %v: a hanging probe holds up a status answer", i+1, bound)
+		}
+	}
+	if probes.Load() != 2 {
+		t.Fatalf("probes = %d, want 2: a probe that timed out must not answer a later caller", probes.Load())
+	}
+	video := streamScreenVideoReport(context.Background())
+	if video == nil || video.Helper == nil || video.Helper.Version != "9.9.3" {
+		t.Fatalf("after the timeouts: video = %+v, want the version of a fresh probe", video)
+	}
+	if probes.Load() != 3 {
+		t.Fatalf("probes = %d, want a retry: a timed-out probe is not cached", probes.Load())
+	}
+}
+
+// An install swaps the binary: what a status answer learned about the previous one must not outlive it. A new build
+// is learned afresh even where it lands on the same path with the same size and modtime, the one replacement the
+// cache key alone cannot see.
+func TestInstallHelperDropsTheIdentityCache(t *testing.T) {
+	withInstallSandbox(t)
+	srcA, closeA := serveHelper(t, gzipForTest(t, []byte("MZ build A")))
+	defer closeA()
+	if _, err := streamHelperInstall(context.Background(), srcA); err != nil {
+		t.Fatal(err)
+	}
+	var hashes atomic.Int32
+	oldDigest := streamHelperDigest
+	streamHelperDigest = func(path string) (string, int64, error) {
+		hashes.Add(1)
+		return oldDigest(path)
+	}
+	old := screenStreamHelper
+	screenStreamHelper = func() string { return streamHelperTarget() }
+	streamPreflightForTest = func(context.Context, string) streamPreflightAnswer {
+		return streamPreflightAnswer{permission: "granted", codecs: []string{"h264"}}
+	}
+	t.Cleanup(func() {
+		streamHelperDigest = oldDigest
+		screenStreamHelper = old
+		streamPreflightForTest = runStreamPreflight
+	})
+
+	if video := streamScreenVideoReport(context.Background()); video == nil || video.Helper == nil || video.Helper.SHA256 != srcA.BinarySHA256 {
+		t.Fatalf("before the install: video = %+v", video)
+	}
+	key, ok := streamHelperFileKeyOf(streamHelperTarget())
+	if !ok {
+		t.Fatal("the installed binary is missing")
+	}
+
+	srcB, closeB := serveHelper(t, gzipForTest(t, []byte("MZ build B")))
+	defer closeB()
+	raw, err := json.Marshal(srcB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&Service{}).InstallHelper(context.Background(), raw); err != nil {
+		t.Fatal(err)
+	}
+	// The new build has the same size; put its modtime back too, so only the reset tells the cache it is another binary.
+	if err := os.Chtimes(streamHelperTarget(), key.modTime, key.modTime); err != nil {
+		t.Fatal(err)
+	}
+	if after, ok := streamHelperFileKeyOf(streamHelperTarget()); !ok || !after.same(key) {
+		t.Fatalf("the installed binary's key is %+v (ok=%v), want the previous key %+v", after, ok, key)
+	}
+	if !streamIdentityIsReset() {
+		t.Fatal("an install must drop the identity cache")
+	}
+	video := streamScreenVideoReport(context.Background())
+	if video == nil || video.Helper == nil || video.Helper.SHA256 != srcB.BinarySHA256 {
+		t.Fatalf("after the install: video = %+v, want the new build", video)
+	}
+	if hashes.Load() != 2 {
+		t.Fatalf("hashes = %d, want the new build hashed afresh", hashes.Load())
+	}
 }

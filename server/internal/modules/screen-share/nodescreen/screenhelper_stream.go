@@ -317,6 +317,17 @@ type streamHelperIdentityCache struct {
 // streamHelperIdentities caches the installed helper's identity.
 var streamHelperIdentities = &streamHelperIdentityCache{}
 
+// streamIdentityProbeWait bounds the version probe a status answer starts: desktop.status is asked often and a
+// hanging helper must not stall it. Independent of the install path's streamVersionTimeout. A variable for tests.
+var streamIdentityProbeWait = 3 * time.Second
+
+// reset drops everything the cache learned: a new helper binary was installed.
+func (c *streamHelperIdentityCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.key, c.sum, c.hashed, c.line, c.probed = streamHelperFileKey{}, "", false, "", false
+}
+
 // rekey forgets what was learned about a different binary; the caller holds the lock.
 func (c *streamHelperIdentityCache) rekey(key streamHelperFileKey) {
 	if !c.key.same(key) {
@@ -325,36 +336,71 @@ func (c *streamHelperIdentityCache) rekey(key streamHelperFileKey) {
 }
 
 // digest is the binary's sha256, hashed once per file identity; false when it cannot be hashed (not remembered).
+// The hash runs without the lock: a slow read must not hold up another status answer.
 func (c *streamHelperIdentityCache) digest(helper string, key streamHelperFileKey) (string, bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.rekey(key)
 	if c.hashed {
-		return c.sum, true
+		sum := c.sum
+		c.mu.Unlock()
+		return sum, true
 	}
+	c.mu.Unlock()
 	sum, _, err := streamHelperDigest(helper)
 	if err != nil {
 		return "", false
 	}
+	c.mu.Lock()
+	c.rekey(key)
 	c.sum, c.hashed = sum, true
+	c.mu.Unlock()
 	return sum, true
 }
 
-// version is the binary's `version` line, probed once per file identity; false when the probe failed (not
-// remembered).
+// version is the binary's `version` line, probed once per file identity; false when the probe failed or ran out
+// of the status path's deadline (not remembered). The probe runs without the lock: a helper that hangs must not
+// hold up another status answer.
 func (c *streamHelperIdentityCache) version(ctx context.Context, helper string, key streamHelperFileKey) (string, bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.rekey(key)
 	if c.probed {
-		return c.line, true
+		line := c.line
+		c.mu.Unlock()
+		return line, true
 	}
-	line, err := streamHelperVersion(ctx, helper)
+	c.mu.Unlock()
+	line, err := streamIdentityProbe(ctx, helper)
 	if err != nil {
 		return "", false
 	}
+	c.mu.Lock()
+	c.rekey(key)
 	c.line, c.probed = line, true
+	c.mu.Unlock()
 	return line, true
+}
+
+// streamIdentityProbe runs a binary's `version` probe under the status path's own short deadline. The probe may
+// ignore its context and outlive the deadline: the caller stops waiting when it passes and the late answer is
+// dropped, so a probe that timed out is never cached.
+func streamIdentityProbe(ctx context.Context, helper string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, streamIdentityProbeWait)
+	defer cancel()
+	type answer struct {
+		line string
+		err  error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		line, err := streamHelperVersion(ctx, helper)
+		done <- answer{line, err}
+	}()
+	select {
+	case a := <-done:
+		return a.line, a.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 // streamScreenVideoReport is screen_video for a computer that runs the stream helper: nil without one.
@@ -375,8 +421,8 @@ func streamScreenVideoReport(ctx context.Context) *proto.ScreenVideo {
 // streamHelperIdentity is what desktop.status reports of the installed helper, nil when its origin is unknown.
 // PERSONA_SCREEN_HELPER names a binary the hub never replaces: it is reported as external, hashed and asked for its
 // version. Otherwise the hub-installed build is reported from its sidecar, but only while the binary on disk still
-// hashes to what the sidecar recorded: a missing sidecar, or one that disagrees with the binary, reports nothing, so
-// the hub installs again.
+// hashes to what the sidecar recorded (in either letter case: a hand-edited sidecar may use upper case): a missing
+// sidecar, or one that disagrees with the binary, reports nothing, so the hub installs again.
 func streamHelperIdentity(ctx context.Context, helper string) *proto.ScreenVideoHelper {
 	if strings.TrimSpace(os.Getenv(screenStreamHelperEnv)) != "" {
 		id := &proto.ScreenVideoHelper{Managed: "external"}
@@ -391,15 +437,19 @@ func streamHelperIdentity(ctx context.Context, helper string) *proto.ScreenVideo
 		return id
 	}
 	state, err := readStreamSidecar()
-	if err != nil || state.SHA256 == "" {
+	if err != nil {
+		return nil
+	}
+	recorded, ok := normalizeStreamSHA256(state.SHA256)
+	if !ok {
 		return nil
 	}
 	key, ok := streamHelperFileKeyOf(helper)
 	if !ok {
 		return nil
 	}
-	if sum, ok := streamHelperIdentities.digest(helper, key); !ok || sum != state.SHA256 {
+	if sum, ok := streamHelperIdentities.digest(helper, key); !ok || sum != recorded {
 		return nil
 	}
-	return &proto.ScreenVideoHelper{Version: state.Version, SHA256: state.SHA256, Managed: "hub"}
+	return &proto.ScreenVideoHelper{Version: state.Version, SHA256: recorded, Managed: "hub"}
 }

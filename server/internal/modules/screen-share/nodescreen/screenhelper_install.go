@@ -108,6 +108,7 @@ func (s *Service) InstallHelper(ctx context.Context, params json.RawMessage) (an
 		return nil, err
 	}
 	streamPreflights.reset()
+	streamHelperIdentities.reset()
 	return map[string]any{"version": state.Version, "sha256": state.SHA256}, nil
 }
 
@@ -220,9 +221,10 @@ func streamHelperInstall(ctx context.Context, src streamInstallSource) (streamHe
 	}
 	if err := streamSidecarRename(sidecarTmp, streamHelperSidecarPath()); err != nil {
 		// The new binary is already in place, so an old record would describe a binary that is gone: drop it instead of
-		// leaving a sidecar that disagrees with what runs, and forget the cached preflight answer.
+		// leaving a sidecar that disagrees with what runs, and forget what the status answers cached about the old one.
 		_ = os.Remove(streamHelperSidecarPath())
 		streamPreflights.reset()
+		streamHelperIdentities.reset()
 		return streamHelperState{}, &rpc.Error{Code: "install_failed", Message: "the new persona-screen is installed, but its record could not be written: " + err.Error()}
 	}
 	return state, nil
