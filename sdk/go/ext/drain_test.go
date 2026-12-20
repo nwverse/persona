@@ -54,3 +54,35 @@ func TestDrainDispatch(t *testing.T) {
 		t.Fatal("invalid action accepted")
 	}
 }
+
+func TestDrainGateAdmission(t *testing.T) {
+	var g DrainGate
+	call := g.Handler()
+	drain := wire.DrainParams{Action: wire.DrainActionDrain}
+	if _, err := call(t.Context(), drain); err == nil {
+		t.Fatal("accepted drain without negotiation")
+	}
+	g.Enable(true)
+	finish, ok := g.Begin()
+	if !ok {
+		t.Fatal("admission initially paused")
+	}
+	if res, err := call(t.Context(), drain); err != nil || res.SafeToCutover || res.Drained {
+		t.Fatalf("active: %+v %v", res, err)
+	}
+	if _, ok := g.Begin(); ok {
+		t.Fatal("admitted new work")
+	}
+	finish()
+	if res, err := call(t.Context(), wire.DrainParams{Action: wire.DrainActionStatus}); err != nil || !res.Drained || !res.SafeToCutover {
+		t.Fatalf("idle: %+v %v", res, err)
+	}
+	if res, err := call(t.Context(), wire.DrainParams{Action: wire.DrainActionResume}); err != nil || !res.Resumed {
+		t.Fatalf("resume: %+v %v", res, err)
+	}
+	finish, ok = g.Begin()
+	if !ok {
+		t.Fatal("admission still paused")
+	}
+	finish()
+}

@@ -62,20 +62,26 @@ func serveDrainWorker() {
 		}
 	}()
 	_ = ext.Serve(ctx, os.Stdin, os.Stdout, ext.Program{ID: "worker", Version: "1.0.0",
-		Drain: func(ctx context.Context, req wire.DrainParams) (wire.DrainResult, error) {
+		Drain: func(callCtx context.Context, req wire.DrainParams) (wire.DrainResult, error) {
 			mu.Lock()
 			switch req.Action {
 			case wire.DrainActionDrain:
 				paused = true
 				if mode == "stall" {
 					mu.Unlock()
-					<-ctx.Done()
-					return wire.DrainResult{}, ctx.Err()
+					<-callCtx.Done()
+					return wire.DrainResult{}, callCtx.Err()
 				}
 				if mode == "commit" && !committing {
 					committing = true
 					go func() {
-						time.Sleep(1500 * time.Millisecond)
+						commit := time.NewTimer(1500 * time.Millisecond)
+						defer commit.Stop()
+						select {
+						case <-ctx.Done():
+							return
+						case <-commit.C:
+						}
 						mu.Lock()
 						persist()
 						committing = false
@@ -224,6 +230,14 @@ func TestDrainRoutesAndCLI(t *testing.T) {
 		mux.ServeHTTP(rec, req.WithContext(withPrincipal(req.Context(), principal{Admin: true, Role: roleFull})))
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("%s allowed non-owner: %d", tc.path, rec.Code)
+		}
+	}
+	for _, tc := range []struct{ method, path string }{{"GET", "drain"}, {"POST", "drain-status"}} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, "/api/v1/extensions/-/"+tc.path, nil)
+		mux.ServeHTTP(rec, req.WithContext(withPrincipal(req.Context(), principal{Owner: true, Role: roleFull})))
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("wrong method reached proxy: %s %d", tc.path, rec.Code)
 		}
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

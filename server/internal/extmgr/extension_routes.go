@@ -438,7 +438,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			f(w, r)
 		}
 	}
-	api.HandleFunc("POST /api/v1/extensions/-/drain", owner(func(w http.ResponseWriter, r *http.Request) {
+	drain := owner(func(w http.ResponseWriter, r *http.Request) {
 		var req ExtensionDrainRequest
 		if !readExtensionJSON(w, r, &req) {
 			return
@@ -449,10 +449,10 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		}
 		req.Reason = "manager_roll"
 		writeJSON(w, h.DrainExtensions(r.Context(), req))
-	}))
-	api.HandleFunc("GET /api/v1/extensions/-/drain-status", owner(func(w http.ResponseWriter, r *http.Request) {
+	})
+	drainStatus := owner(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, h.DrainStatus(r.Context(), r.URL.Query()["id"]))
-	}))
+	})
 	// marketOr is owner for installing, upgrading, rolling back and removing, or a device with full rights when it is a
 	// plugin of a registered market (its package pinned by the market's index; docs/extensions/extensions.md "Extension marketplace").
 	marketOr := func(w http.ResponseWriter, r *http.Request, ofMarket func() bool) bool {
@@ -817,6 +817,27 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	// A plugin's program on a computer: the app's requests to it (extension_nodes.go).
 	api.HandleFunc("/api/v1/extensions/{id}/-/machines/{mid}/", h.serveNodeExtensionHTTP)
 	api.HandleFunc("/api/v1/extensions/{id}/", func(w http.ResponseWriter, r *http.Request) {
+		// Resolve the reserved owner controls before looking up a program or forwarding any bytes.
+		if r.PathValue("id") == "-" {
+			switch r.URL.Path {
+			case "/api/v1/extensions/-/drain":
+				if r.Method != http.MethodPost {
+					w.Header().Set("Allow", http.MethodPost)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				drain(w, r)
+				return
+			case "/api/v1/extensions/-/drain-status":
+				if r.Method != http.MethodGet {
+					w.Header().Set("Allow", http.MethodGet)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				drainStatus(w, r)
+				return
+			}
+		}
 		// A plugin can do anything the hub can (it may hold its token): not for an answer-only device. An extension
 		// gets here with the scope to call this one (extensions.call:<id>).
 		if answerOnly(r) {

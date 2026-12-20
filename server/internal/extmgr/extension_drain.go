@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 const (
@@ -18,27 +19,9 @@ const (
 	shutdownDrainGrace  = 4 * time.Second
 )
 
-type ExtensionDrainRequest struct {
-	Action       extension.DrainAction `json:"action,omitempty"`
-	TimeoutMS    int                   `json:"timeout_ms,omitempty"`
-	ExtensionIDs []string              `json:"extension_ids,omitempty"`
-	Reason       string                `json:"reason,omitempty"`
-}
-
-type ExtensionDrainItem struct {
-	ID        string                `json:"id"`
-	Supported bool                  `json:"supported"`
-	Result    extension.DrainResult `json:"result"`
-	Error     string                `json:"error,omitempty"`
-	TimedOut  bool                  `json:"timed_out,omitempty"`
-}
-
-type ExtensionDrainReport struct {
-	AllSafe    bool                 `json:"all_safe"`
-	Drained    bool                 `json:"drained"`
-	TimedOut   bool                 `json:"timed_out"`
-	Extensions []ExtensionDrainItem `json:"extensions"`
-}
+type ExtensionDrainRequest = extwire.ExtensionDrainRequest
+type ExtensionDrainItem = extwire.ExtensionDrainItem
+type ExtensionDrainReport = extwire.ExtensionDrainReport
 
 // DrainExtensions shares one deadline across every process and all subsequent status checks.
 func (h *Manager) DrainExtensions(ctx context.Context, req ExtensionDrainRequest) ExtensionDrainReport {
@@ -71,7 +54,7 @@ func (h *Manager) DrainExtensions(ctx context.Context, req ExtensionDrainRequest
 	slices.SortFunc(report.Extensions, func(a, b ExtensionDrainItem) int { return strings.Compare(a.ID, b.ID) })
 	for i := range report.Extensions {
 		item := &report.Extensions[i]
-		wg.Go(func() { item.run(ctx, procs[item.ID], req) })
+		wg.Go(func() { runDrain(ctx, procs[item.ID], req, item) })
 	}
 	wg.Wait()
 	for _, item := range report.Extensions {
@@ -86,7 +69,7 @@ func (h *Manager) DrainExtensions(ctx context.Context, req ExtensionDrainRequest
 	return report
 }
 
-func (item *ExtensionDrainItem) run(ctx context.Context, p *host.Proc, req ExtensionDrainRequest) {
+func runDrain(ctx context.Context, p *host.Proc, req ExtensionDrainRequest, item *ExtensionDrainItem) {
 	deadline, _ := ctx.Deadline()
 	params := extension.DrainParams{Action: req.Action, Reason: req.Reason}
 	for {
