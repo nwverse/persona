@@ -37,7 +37,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "task_type": {
             "type": "string",
             "enum": ["architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose", "unknown"],
-            "description": "Kind; omit if unsure."
+            "description": "Kind."
           },
           "read_scopes": {{template "shared/read_scopes_schema" .}},
           "title": {
@@ -49,7 +49,10 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "type": "string"
           },
           "agent_notes": {{template "shared/agent_notes_schema" .}},
-          "skip_project_memory": {"type": "boolean", "description": "Default false."},
+          "skip_project_memory": {
+            "type": "boolean",
+            "description": "default false; no project/direction memory in prompt"
+          },
 {{if .ExecutionPools}}          "pool": {
             "type": "string",
             "description": "id/alias"
@@ -134,7 +137,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "readonly": {
             "type": "boolean"
           },
-          "work_mode": {"type": "string", "enum": ["execute", "research", "coordinate"], "description": "Research checks another PR."},
+          "work_mode": {"type": "string", "enum": ["execute", "research", "coordinate"], "description": "Research only."},
           "completion_mode": {
             "type": "string",
             "enum": ["inherit", "draft", "ready", "landed", "verified"]
@@ -169,7 +172,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "description": "{{if eq .Lang "en"}}Forbidden (English){{else if eq .Lang "ja"}}禁止事項・対象外（日本語）。{{else}}Forbidden (Chinese){{end}}"
           },
           "due": {"type": "string", "description": "RFC3339/2h/3d"},
-          "continues": {"type": "string", "description": "Prior todo id."},
+          "continues": {"type": "string", "description": "Prior todo"},
           "scope_revision": {
             "type": "string"
           },
@@ -197,10 +200,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             },
             "description": "per open todo: why"
           },
-          "started_why": {
-            "type": "string",
-            "description": "why unrequested"
-          },
+          "started_why": {"type": "string", "description": "why unrequested"},
           "attachments": {
             "type": "array",
             "maxItems": 8,
@@ -216,11 +216,11 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "type": "string",
             "description": "existing kb"
           },
-          "audience": {"type": "string", "enum": ["human", "autonomous"], "description": "Caller or owner."},
+          "audience": {"type": "string", "enum": ["human", "autonomous"], "description": "Caller/owner."},
           "direction_id": {
             "type": "string"
           },
-          "part_of": {"type": "string", "description": "Matter root."},
+          "part_of": {"type": "string", "description": "Matter root"},
           "after": {
             "type": "array",
             "items": {
@@ -228,7 +228,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             },
             "description": "start prereqs only"
           },
-          "todo_id": {"type": "string", "description": "Own todo."},
+          "todo_id": {"type": "string", "description": "Own todo"},
           "inbox_item": {
             "type": "string",
             "description": "id/none"

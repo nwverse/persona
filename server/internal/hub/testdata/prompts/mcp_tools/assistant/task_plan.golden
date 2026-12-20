@@ -46,7 +46,7 @@
                 "diagnose",
                 "unknown"
               ],
-              "description": "Kind; omit if unsure."
+              "description": "Kind."
             },
             "read_scopes": {
               "type": "object",
@@ -96,7 +96,7 @@
             },
             "skip_project_memory": {
               "type": "boolean",
-              "description": "Default false."
+              "description": "default false; no project/direction memory in prompt"
             },
             "machine": {
               "type": "string",
@@ -371,7 +371,7 @@
                 "research",
                 "coordinate"
               ],
-              "description": "Research checks another PR."
+              "description": "Research only."
             },
             "completion_mode": {
               "type": "string",
@@ -425,7 +425,7 @@
             },
             "continues": {
               "type": "string",
-              "description": "Prior todo id."
+              "description": "Prior todo"
             },
             "scope_revision": {
               "type": "string"
@@ -479,14 +479,14 @@
                 "human",
                 "autonomous"
               ],
-              "description": "Caller or owner."
+              "description": "Caller/owner."
             },
             "direction_id": {
               "type": "string"
             },
             "part_of": {
               "type": "string",
-              "description": "Matter root."
+              "description": "Matter root"
             },
             "after": {
               "type": "array",
@@ -497,7 +497,7 @@
             },
             "todo_id": {
               "type": "string",
-              "description": "Own todo."
+              "description": "Own todo"
             },
             "inbox_item": {
               "type": "string",
