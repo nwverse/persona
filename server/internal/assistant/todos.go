@@ -1526,7 +1526,7 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusBadRequest, errors.New("title cannot be empty"))
 			return
 		}
-		kind, err := todoKind(in.Kind)
+		kind, err := tododir.Kind(in.Kind)
 		if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return

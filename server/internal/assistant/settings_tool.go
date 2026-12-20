@@ -912,7 +912,7 @@ func missingManagedSettingErr(key string) error {
 	if key == settings.RetiredModelLedBundleKey {
 		return settings.ErrModelLedBundleRetired
 	}
-	if _, ok := directionPromptSettingID(key); ok {
+	if _, ok := settings.DirectionPromptID(key); ok {
 		return errNoDirection
 	}
 	if _, ok := directionAutoReviewPolicySettingID(key); ok {
