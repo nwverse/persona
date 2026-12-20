@@ -5893,3 +5893,192 @@ test('P2-R35-01: unrelated cross-kind save or delete does not cancel held unfilt
     stopClientTimers(m3);
   }
 });
+
+test('P2-R36-01: newer unfiltered cache snapshot fences older committed-view revalidation while preserving cross-kind and filtered isolation', async () => {
+  const makeK = (id, title, path = 'projects') => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title, path }, 'knowledge');
+    r.manager = 'mgr-a';
+    r.path = path;
+    return r;
+  };
+
+  // Case 1 (Astra exact repro)
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectOld = makeK('k-p1', 'Old', 'projects');
+    const projectNew = makeK('k-p1', 'New', 'projects');
+    const projectNewest = makeK('k-p1', 'Newest', 'projects');
+    const noteB = makeK('k-n1', 'Note B', 'notes');
+    let resolveProjectSave;
+    let resolveGetA;
+    let resolveGetB;
+    let projectsUnfilteredCalls = 0;
+    const archiveSubmissions = [];
+    m1.repo = () => ({
+      save: () => new Promise((r) => { resolveProjectSave = r; }),
+      inbox: () => Promise.reject(new Error('inbox_down')),
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) return Promise.reject(new Error('notes_search_down'));
+        if (kKind === 'projects') {
+          projectsUnfilteredCalls++;
+          if (projectsUnfilteredCalls === 1) return Promise.resolve([projectOld]);
+          if (projectsUnfilteredCalls === 2) return new Promise((r) => { resolveGetA = r; });
+          return new Promise((r) => { resolveGetB = r; });
+        }
+        return Promise.resolve([noteB]);
+      }
+    });
+    const origIndex = m1.indexKnowledgeArchive.bind(m1);
+    m1.indexKnowledgeArchive = (rows, kind) => {
+      archiveSubmissions.push({ kind, titles: rows.map((r) => r.title) });
+      origIndex(rows, kind);
+    };
+
+    m1.knowledgeKind = 'projects';
+    await m1.listResources('knowledge');
+    m1.selected = projectOld;
+
+    const saveProjectTask = m1.saveResource(projectOld, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m1.knowledgeKind = 'notes';
+    await m1.searchKnowledge('Old');
+
+    resolveProjectSave(); // rejects post-ack notes search, allows notes cache [noteB], holds projects GET A
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(projectsUnfilteredCalls, 2, 'P2-R36-01(1): projects revalidation GET A held');
+
+    m1.knowledgeKind = 'projects';
+    const listBTask = m1.listResources('knowledge'); // holds newer unfiltered GET B
+    await m1.listResources('inbox'); // rejects, bumping resourceListSeq without committedResourceEpoch
+
+    resolveGetB([projectNewest]);
+    await listBTask;
+    assert.deepEqual(m1.knowledge.map((r) => r.title), ['Newest']);
+    assert.deepEqual(m1.resourceRows.map((r) => r.title), ['Newest']);
+    assert.equal(m1.selected.title, 'Newest');
+    const projArchivesAfterB = archiveSubmissions.filter((s) => s.kind === 'projects');
+    assert.deepEqual(projArchivesAfterB[projArchivesAfterB.length - 1]?.titles, ['Newest']);
+
+    resolveGetA([projectNew]); // older GET A must be fenced out
+    assert.equal(await saveProjectTask, true);
+    assert.equal(projectsUnfilteredCalls, 3, 'P2-R36-01(1): zero extra projects GETs issued');
+    assert.deepEqual(m1.knowledge.map((r) => r.title), ['Newest']);
+    assert.deepEqual(m1.resourceRows.map((r) => r.title), ['Newest'], 'P2-R36-01(1): resourceRows must not regress to New');
+    assert.equal(m1.selected.title, 'Newest', 'P2-R36-01(1): selected must not regress to New');
+    const projArchivesFinal = archiveSubmissions.filter((s) => s.kind === 'projects');
+    assert.deepEqual(projArchivesFinal[projArchivesFinal.length - 1]?.titles, ['Newest']);
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Case 2 (Control — unrelated notes snapshot with colliding same ID does not clobber projects view or fence GET A)
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectOld = makeK('shared-1', 'Old', 'projects');
+    const projectNew = makeK('shared-1', 'New', 'projects');
+    const noteSameId = makeK('shared-1', 'Note Same ID', 'notes');
+    let resolveProjectSave;
+    let resolveGetA;
+    let resolveNotesList;
+    let projectsUnfilteredCalls = 0;
+    let notesUnfilteredCalls = 0;
+    m2.repo = () => ({
+      save: () => new Promise((r) => { resolveProjectSave = r; }),
+      inbox: () => Promise.reject(new Error('inbox_down')),
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) return Promise.reject(new Error('notes_search_down'));
+        if (kKind === 'projects') {
+          projectsUnfilteredCalls++;
+          if (projectsUnfilteredCalls === 1) return Promise.resolve([projectOld]);
+          return new Promise((r) => { resolveGetA = r; });
+        }
+        notesUnfilteredCalls++;
+        if (notesUnfilteredCalls === 1) return Promise.resolve([noteSameId]);
+        return new Promise((r) => { resolveNotesList = r; });
+      }
+    });
+    m2.knowledgeKind = 'projects';
+    await m2.listResources('knowledge');
+    m2.selected = projectOld;
+
+    const saveProjectTask = m2.saveResource(projectOld, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m2.knowledgeKind = 'notes';
+    await m2.searchKnowledge('Old');
+
+    resolveProjectSave();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(projectsUnfilteredCalls, 2);
+
+    const notesListTask = m2.listResources('knowledge');
+    await m2.listResources('inbox'); // rejects, keeping committed view on unfiltered 'projects'
+    resolveNotesList([noteSameId]);
+    await notesListTask;
+
+    assert.deepEqual(m2.resourceRows.map((r) => r.title), ['Old'], 'P2-R36-01(2): colliding notes ID must not overwrite projects view');
+    assert.equal(m2.selected.title, 'Old', 'P2-R36-01(2): colliding notes ID must not overwrite selected project');
+
+    resolveGetA([projectNew]);
+    assert.equal(await saveProjectTask, true);
+    assert.deepEqual(m2.resourceRows.map((r) => r.title), ['New'], 'P2-R36-01(2): GET A was not fenced by unrelated notes commit');
+    assert.equal(m2.selected.title, 'New');
+    assert.deepEqual(m2.knowledge.map((r) => r.title), ['Note Same ID']);
+  } finally {
+    stopClientTimers(m2);
+  }
+
+  // Case 3 (Control — filtered committed view membership preserved when unfiltered snapshot reconciles)
+  const m3 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectOld = makeK('k-p1', 'Old', 'projects');
+    const projectNewest = makeK('k-p1', 'Newest', 'projects');
+    let saved = false;
+    let resolveGetA;
+    let resolveUnfilteredB;
+    let filteredCalls = 0;
+    let unfilteredCalls = 0;
+    m3.repo = () => ({
+      save: async () => { saved = true; },
+      inbox: () => Promise.reject(new Error('inbox_down')),
+      knowledge: (_kKind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([projectOld]);
+          return new Promise((r) => { resolveGetA = r; });
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([projectOld]);
+        if (unfilteredCalls === 2) return Promise.resolve([projectOld]);
+        return new Promise((r) => { resolveUnfilteredB = r; });
+      }
+    });
+    m3.knowledgeKind = 'projects';
+    await m3.listResources('knowledge');
+    m3.selected = projectOld;
+    await m3.searchKnowledge('Old');
+    await m3.listResources('inbox'); // rejected -> activeResourceListKind = 'inbox', committed filtered 'Old'
+
+    const saveTask = m3.saveResource(projectOld, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(filteredCalls, 2, 'P2-R36-01(3): filtered revalidation GET A held');
+
+    const listBTask = m3.listResources('knowledge');
+    await m3.listResources('inbox'); // rejects, keeping committed view on filtered ('projects', 'Old')
+    resolveUnfilteredB([projectNewest]);
+    await listBTask;
+
+    assert.deepEqual(m3.knowledge.map((r) => r.title), ['Newest']);
+    assert.deepEqual(m3.resourceRows.map((r) => r.title), ['Old'], 'P2-R36-01(3): filtered membership not replaced by unfiltered snapshot');
+    assert.equal(m3.selected.title, 'Newest');
+
+    resolveGetA([]);
+    assert.equal(await saveTask, true);
+    assert.deepEqual(m3.resourceRows, [], 'P2-R36-01(3): filtered GET A was not fenced and cleared stale [Old]');
+    assert.deepEqual(m3.knowledge.map((r) => r.title), ['Newest']);
+    assert.equal(m3.selected.title, 'Newest');
+  } finally {
+    stopClientTimers(m3);
+  }
+});

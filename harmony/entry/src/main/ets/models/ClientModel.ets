@@ -8321,10 +8321,20 @@ export class ClientModel {
     if (this.committedResourceListKind === kind && !this.committedResourceFiltered &&
       (kind !== 'knowledge' || this.committedKnowledgeKind === knowledgeKind)) {
       this.resourceRows = rows.slice();
+      if (kind === 'knowledge') {
+        const seq = ++this.committedFilteredRefreshSeq;
+        this.committedFilteredRefreshCommittedSeq = seq;
+        if (this.committedFilteredRecoveryEpoch === this.committedResourceEpoch &&
+          !this.committedFilteredRecoveryFiltered &&
+          this.committedFilteredRecoveryKind === knowledgeKind) {
+          this.clearFilteredSearchRecovery();
+        }
+      }
       return;
     }
-    if (kind === 'knowledge' && this.committedResourceListKind === 'knowledge' && this.committedResourceFiltered) {
-      return;
+    if (kind === 'knowledge' && this.committedResourceListKind === 'knowledge') {
+      if (this.committedResourceFiltered) return;
+      if (this.committedKnowledgeKind && knowledgeKind && this.committedKnowledgeKind !== knowledgeKind) return;
     }
     if (!this.resourceRows.some((item: ResourceRow) => item.kind === kind)) return;
     const byKey = new Map<string, ResourceRow>();
@@ -8332,8 +8342,10 @@ export class ClientModel {
     let changed = false;
     const next = this.resourceRows.map((item: ResourceRow) => {
       if (item.kind !== kind) return item;
+      if (kind === 'knowledge' && knowledgeKind && item.path && item.path !== knowledgeKind) return item;
       const updated = byKey.get(item.key());
-      if (updated && updated !== item) {
+      if (updated && updated !== item &&
+        (kind !== 'knowledge' || !item.path || !updated.path || item.path === updated.path)) {
         changed = true;
         return updated;
       }
@@ -8449,9 +8461,13 @@ export class ClientModel {
       await this.refreshInboxAfterSupersededMutation(generation, scope, target);
     }
   }
-  private syncSelectedFromResourceRows(kind: string, rows: readonly ResourceRow[]): void {
+  private syncSelectedFromResourceRows(kind: string, rows: readonly ResourceRow[], knowledgeKind: string = ''): void {
     if (this.selected.kind !== kind) return;
-    const matched = rows.find((item: ResourceRow) => item.key() === this.selected.key());
+    if (kind === 'knowledge' && knowledgeKind && this.selected.path && this.selected.path !== knowledgeKind) return;
+    const matched = rows.find((item: ResourceRow) =>
+      item.key() === this.selected.key() &&
+      (kind !== 'knowledge' || !this.selected.path || !item.path || item.path === this.selected.path)
+    );
     if (matched) this.selected = matched;
   }
   private armKnowledgeCacheRecovery(afterSeq: number, generation: number, scope: string, target: string, kind: string): void {
@@ -8509,7 +8525,7 @@ export class ClientModel {
     }
     this.knowledge = rows;
     this.indexKnowledgeArchive(rows, kind);
-    this.syncSelectedFromResourceRows('knowledge', rows);
+    this.syncSelectedFromResourceRows('knowledge', rows, kind);
     this.reconcileCommittedResourceRows('knowledge', rows, kind);
     return true;
   }
@@ -8633,7 +8649,7 @@ export class ClientModel {
       }
       this.committedFilteredRefreshCommittedSeq = seq;
       this.resourceRows = rows;
-      if (!isFiltered) this.syncSelectedFromResourceRows('knowledge', rows);
+      if (!isFiltered) this.syncSelectedFromResourceRows('knowledge', rows, kKind);
       committed = true;
       if (this.committedFilteredRecoveryEpoch === epoch &&
         this.committedFilteredRecoveryAfterRefreshSeq >= 0 &&
