@@ -587,7 +587,7 @@ function renamesInPlace(s: Session, shown: string, preferTab: boolean): boolean 
  *  and the text its place. */
 function RowTitleEditor({ session, title, onDone }: { session: Session; title: string; onDone: () => void }) {
   const field = useTitleEditor(session, title, onDone);
-  return <input {...field} className="-my-0.75 -ml-1.5 h-6 min-w-0 flex-1 rounded-control bg-inset px-1.5 text-meta text-ink shadow-hairline outline-none" />;
+  return <input {...field} aria-label={t("chat-chatview.rename_title")} className="-my-0.75 -ml-1.5 h-6 min-w-0 flex-1 rounded-control bg-inset px-1.5 text-meta text-ink shadow-hairline outline-none" />;
 }
 
 export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, hover, active, to, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, keepTrailing = false, hideTitleDetail, leading, directionId, subline, onRowClick, hasPopover = false, popoverOpen = false, hintAction, pinned = false, isDirection = false, noNativeDrag = false, background, taskChats, alignDirectionEnd = false }: SessionRowProps) {

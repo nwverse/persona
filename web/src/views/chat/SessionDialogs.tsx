@@ -53,8 +53,8 @@ export async function renameTitle(session: Session, title: string): Promise<bool
 }
 
 /** What the title's in-place field does (#5421, cindy's SessionRenameInput), in the chat's top bar and on a sidebar row
- *  (#36309), each drawing its own field with these props: Enter or leaving the field saves, Esc cancels (and keeps Esc
- *  from stopping the Agent). An unchanged or empty title saves nothing. */
+ *  (#36309), each drawing its own field with these props and its name, "Rename": Enter or leaving the field saves, Esc
+ *  cancels (and keeps Esc from stopping the Agent). An unchanged or empty title saves nothing. */
 export function useTitleEditor(session: Session, title: string, onDone: () => void) {
   const [value, setValue] = useState(title);
   const done = useRef(false);
@@ -72,7 +72,6 @@ export function useTitleEditor(session: Session, title: string, onDone: () => vo
   return {
     ref: input,
     value,
-    "aria-label": t("chat-chatview.rename_title"),
     onChange: (e: React.ChangeEvent<HTMLInputElement>) => setValue(e.target.value),
     onBlur: commit,
     onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => {

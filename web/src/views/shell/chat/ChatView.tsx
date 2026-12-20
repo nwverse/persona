@@ -7063,6 +7063,7 @@ function TitleEditor({ session, title, onDone }: { session: Session; title: stri
   return (
     <input
       {...field}
+      aria-label={t("chat-chatview.rename_title")}
       data-chat-title-input
       className="h-7 w-72 max-w-[40vw] min-w-0 rounded-control bg-surface px-2 text-[14px] font-medium text-ink shadow-btn outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]"
     />
