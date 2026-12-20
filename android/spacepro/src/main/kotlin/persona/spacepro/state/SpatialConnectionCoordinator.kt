@@ -95,6 +95,7 @@ internal class SpatialConnectionCoordinator(
     private val terminalCoordinator: SpatialTerminalCoordinator,
     private val parityCoordinator: SpatialParityCoordinator,
     private val knowledgeAndFilesCoordinator: SpatialKnowledgeAndFilesCoordinator,
+    private val sessionGitWriteCoordinator: SpatialSessionGitWriteCoordinator? = null,
     private val savedPromptsCoordinator: SpatialSavedPromptsCoordinator,
     private val starredMessagesCoordinator: SpatialStarredMessagesCoordinator,
     private val agentLifecycleCoordinator: SpatialAgentLifecycleCoordinator,
@@ -178,6 +179,7 @@ internal class SpatialConnectionCoordinator(
     )
 
     fun reconnectHub() {
+        refreshSystemNetwork()
         runtime.activeLiveConnection?.reconnect()
     }
 
@@ -1494,6 +1496,7 @@ internal class SpatialConnectionCoordinator(
         val previousResources = runtime.clearHandlesForTeardownLocked(preserveFocusEpochs = preserveFocusEpochs)
         approvalCoordinator.clearForTeardownLocked()
         knowledgeAndFilesCoordinator.clearLocked()
+        sessionGitWriteCoordinator?.clearLocked()
         savedPromptsCoordinator.clearLocked()
         starredMessagesCoordinator.clearLocked()
         agentLifecycleCoordinator.clearLocked()
