@@ -99,6 +99,10 @@ describe("a Persona chat's row", () => {
     // the first click opened it; the second did not open it again
     expect(go).toHaveBeenCalledTimes(1);
     expect(host.querySelector("a")).toBeNull();
+    // the field has the row's room: the ⋯ and what follows the title step aside until it is done
+    expect(host.querySelector('button[aria-haspopup="menu"]')).toBeNull();
+    await key("Escape");
+    expect(host.querySelector('button[aria-haspopup="menu"]')).not.toBeNull();
   });
 
   it("saves on Enter through the session's rename call, the new title drawn at once", async () => {

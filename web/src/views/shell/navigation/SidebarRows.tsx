@@ -1035,89 +1035,94 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
       ) : (
         named(cx(hasInlineOrigin ? "min-w-0" : "flex-1", "truncate text-meta", titleMin, titleFirst, active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))
       )}
-      {(!isConvRow || rowDisplay.originMark) && origin && (
-        <OriginMark
-          origin={origin}
-          size={isConvRow ? 14 : 16}
-          placementId={NAV_CONVERSATION_ROW_ORIGIN}
-          className={cx(isConvRow ? "-ml-1 mr-auto" : aside, asideItemsGiveWay)}
-          session={s}
-        />
-      )}
-      {host && <span className={cx("shrink-0 rounded bg-hover px-1 text-[10px] leading-4 text-ink-3", aside, asideItemsGiveWay)}>{host}</span>}
-      {renderConversationRowDecorations({
-        rowDisplay, isDirection, todo: showTodoTag && !thin ? s.todo : undefined, className: cx(aside, asideItemsGiveWay),
-      })}
-      {(!isConvRow || rowDisplay.secondaryHints) && pinned && <Icon name="pin" size={10} stroke={2} className={cx("shrink-0 text-ink-3", aside, asideItemsGiveWay)} />}
-      {(!isConvRow || rowDisplay.machineBadge) && execMachine && (
-        <span
-          {...conversationMachineProps(s, execMachine, cx(aside, capsuleGiveWay))}
-          data-ui-placement={NAV_CONVERSATION_ROW_MACHINE}
-        >
-          {execMachine}
-        </span>
-      )}
-      {/* the row's ⋯ takes the end on hover: urgent counts (#6214) glide left instead of disappearing. When the row
-          click no longer opens the derived popover, this registered secondary-hint node itself is the opener. */}
-      {(!isConvRow || rowDisplay.secondaryHints) && tail && (
-        <span
-          data-derived-open={hintAction ? "" : undefined}
-          data-conversation-hint={compactChatHint || undefined}
-          data-ui-placement={isConvRow ? NAV_CONVERSATION_ROW_SECONDARY_HINTS : undefined}
-          role={hintAction ? "button" : undefined}
-          tabIndex={hintAction ? 0 : undefined}
-          aria-haspopup={hintAction ? "dialog" : undefined}
-          aria-expanded={hintAction ? hintAction.open : undefined}
-          aria-label={hintAction?.label}
-          title={hintAction?.label}
-          onKeyDown={hintAction ? (event) => {
-            if (event.key !== "Enter" && event.key !== " ") return;
-            event.preventDefault();
-            // Route through the row link's delegated click so click-detail tracking marks keyboard activation.
-            event.currentTarget.click();
-          } : undefined}
-          className={cx(
-            hintFull ? "min-w-0 shrink-[20] truncate tabular-nums" : "max-w-[72px] min-w-6 shrink-[20] truncate",
-            compactChatHint && "[@media(pointer:coarse)_and_(width<64rem)]:max-w-3/5 [@media(pointer:coarse)_and_(width<64rem)]:shrink-0",
-            "text-[11px] text-ink-3",
-            hintAction && "cursor-pointer rounded transition-colors hover:text-ink-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent",
-            hasUrgentTail ? (pendingCount === 0 ? urgentShift : undefined) : aside,
-            asideItemsGiveWay,
+      {/* while the title is a field (#36309) it has the row's room: what follows the title steps aside until it is done */}
+      {!editing && (
+        <>
+          {(!isConvRow || rowDisplay.originMark) && origin && (
+            <OriginMark
+              origin={origin}
+              size={isConvRow ? 14 : 16}
+              placementId={NAV_CONVERSATION_ROW_ORIGIN}
+              className={cx(isConvRow ? "-ml-1 mr-auto" : aside, asideItemsGiveWay)}
+              session={s}
+            />
           )}
-        >
-          {tail}
-        </span>
-      )}
-      {/* the row's end says one thing (S-D4): what waits on you when something does (a count, or Awaiting reply, its mark the
-          same green), else when it last moved, by the one time rule (<When>, DESIGN_SYSTEM.md "5.8 Times": "Just now",
-          minutes, hours within today, the date before it; the exact time on hover), as the phone's list does;
-          a Lark group or desktop app keeps its mark, which opens where it came from, while a terminal (most rows) needs none */}
-      {source && source !== "terminal" && pendingCount === 0 && <SourceTag s={s} className={cx(aside, asideItemsGiveWay)} />}
-      {thin && awaiting && pendingCount === 0 && <span className={cx("shrink-0 whitespace-nowrap text-submeta font-medium text-green", aside, asideItemsGiveWay)}>{stateName("awaits_reply")}</span>}
-      {endsInTime && <When at={s.updated_at} className={cx("min-w-6 shrink-0 whitespace-nowrap text-right text-submeta text-ink-3", aside, timeGiveWay)} />}
-      {!chatRow && result ? (
-        <span className={cx("inline-flex shrink-0 items-center gap-1", urgentShift)}>
-          <UnseenResultMark small />
-          {pendingBadge}
-        </span>
-      ) : pendingBadge}
-      {/* Pure right-aligned timestamp column at R0 without fixed flex-basis gaps; min-w-6 clears the hover ⋯ button cleanly. */}
-      {rowDisplay.timestamp && chatRow && !tail && s.updated_at && (
-        <When
-          at={s.updated_at}
-          placementId={NAV_CONVERSATION_ROW_TIMESTAMP}
-          className={cx(
-            "min-w-6 shrink-[20] truncate whitespace-nowrap text-right text-submeta text-ink-3 [@media(pointer:coarse)_and_(width<64rem)]:hidden",
-            aside,
-            timeGiveWay,
+          {host && <span className={cx("shrink-0 rounded bg-hover px-1 text-[10px] leading-4 text-ink-3", aside, asideItemsGiveWay)}>{host}</span>}
+          {renderConversationRowDecorations({
+            rowDisplay, isDirection, todo: showTodoTag && !thin ? s.todo : undefined, className: cx(aside, asideItemsGiveWay),
+          })}
+          {(!isConvRow || rowDisplay.secondaryHints) && pinned && <Icon name="pin" size={10} stroke={2} className={cx("shrink-0 text-ink-3", aside, asideItemsGiveWay)} />}
+          {(!isConvRow || rowDisplay.machineBadge) && execMachine && (
+            <span
+              {...conversationMachineProps(s, execMachine, cx(aside, capsuleGiveWay))}
+              data-ui-placement={NAV_CONVERSATION_ROW_MACHINE}
+            >
+              {execMachine}
+            </span>
           )}
-        />
+          {/* the row's ⋯ takes the end on hover: urgent counts (#6214) glide left instead of disappearing. When the row
+              click no longer opens the derived popover, this registered secondary-hint node itself is the opener. */}
+          {(!isConvRow || rowDisplay.secondaryHints) && tail && (
+            <span
+              data-derived-open={hintAction ? "" : undefined}
+              data-conversation-hint={compactChatHint || undefined}
+              data-ui-placement={isConvRow ? NAV_CONVERSATION_ROW_SECONDARY_HINTS : undefined}
+              role={hintAction ? "button" : undefined}
+              tabIndex={hintAction ? 0 : undefined}
+              aria-haspopup={hintAction ? "dialog" : undefined}
+              aria-expanded={hintAction ? hintAction.open : undefined}
+              aria-label={hintAction?.label}
+              title={hintAction?.label}
+              onKeyDown={hintAction ? (event) => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                // Route through the row link's delegated click so click-detail tracking marks keyboard activation.
+                event.currentTarget.click();
+              } : undefined}
+              className={cx(
+                hintFull ? "min-w-0 shrink-[20] truncate tabular-nums" : "max-w-[72px] min-w-6 shrink-[20] truncate",
+                compactChatHint && "[@media(pointer:coarse)_and_(width<64rem)]:max-w-3/5 [@media(pointer:coarse)_and_(width<64rem)]:shrink-0",
+                "text-[11px] text-ink-3",
+                hintAction && "cursor-pointer rounded transition-colors hover:text-ink-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent",
+                hasUrgentTail ? (pendingCount === 0 ? urgentShift : undefined) : aside,
+                asideItemsGiveWay,
+              )}
+            >
+              {tail}
+            </span>
+          )}
+          {/* the row's end says one thing (S-D4): what waits on you when something does (a count, or Awaiting reply, its mark the
+              same green), else when it last moved, by the one time rule (<When>, DESIGN_SYSTEM.md "5.8 Times": "Just now",
+              minutes, hours within today, the date before it; the exact time on hover), as the phone's list does;
+              a Lark group or desktop app keeps its mark, which opens where it came from, while a terminal (most rows) needs none */}
+          {source && source !== "terminal" && pendingCount === 0 && <SourceTag s={s} className={cx(aside, asideItemsGiveWay)} />}
+          {thin && awaiting && pendingCount === 0 && <span className={cx("shrink-0 whitespace-nowrap text-submeta font-medium text-green", aside, asideItemsGiveWay)}>{stateName("awaits_reply")}</span>}
+          {endsInTime && <When at={s.updated_at} className={cx("min-w-6 shrink-0 whitespace-nowrap text-right text-submeta text-ink-3", aside, timeGiveWay)} />}
+          {!chatRow && result ? (
+            <span className={cx("inline-flex shrink-0 items-center gap-1", urgentShift)}>
+              <UnseenResultMark small />
+              {pendingBadge}
+            </span>
+          ) : pendingBadge}
+          {/* Pure right-aligned timestamp column at R0 without fixed flex-basis gaps; min-w-6 clears the hover ⋯ button cleanly. */}
+          {rowDisplay.timestamp && chatRow && !tail && s.updated_at && (
+            <When
+              at={s.updated_at}
+              placementId={NAV_CONVERSATION_ROW_TIMESTAMP}
+              className={cx(
+                "min-w-6 shrink-[20] truncate whitespace-nowrap text-right text-submeta text-ink-3 [@media(pointer:coarse)_and_(width<64rem)]:hidden",
+                aside,
+                timeGiveWay,
+              )}
+            />
+          )}
+        </>
       )}
     </RowTag>
   );
   // Desktop hover/focus fades ⋯ in over R0 transparently (no double-alpha scrim over the row highlight);
   // timestamps fade to opacity-0 while holding >=24px clearance, and touch devices keep ⋯ visible with safe padding.
-  const menuOverlay = onMenu ? (
+  const menuOverlay = onMenu && !editing ? (
     <span
       data-row-more-overlay
       className="pointer-events-none absolute inset-y-0 right-0 z-20 flex items-center rounded-r-row pr-2 opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-hover/row:pointer-events-auto group-hover/row:opacity-100 group-focus-within/row:pointer-events-auto group-focus-within/row:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:pr-0 [@media(hover:none)]:opacity-100"
