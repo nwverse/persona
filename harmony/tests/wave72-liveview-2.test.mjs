@@ -3014,4 +3014,39 @@ test('Wave 72 R13: discovered native view cleanup preserved and retried across h
     await lv.stopNow();
     assert.equal(liveState.nativeViews.has(id), false, 'stopNow() after failing empty syncFromModel() must remove discovered swarm view');
   }
+
+  // 7. Meeting early expiration during refreshSystemState() after failed discovery cleanup stops discovered view (P1-R14-01)
+  const origDateNow = Date.now;
+  try {
+    for (const failAgain of [false, true]) {
+      let fakeNow = now;
+      Date.now = () => fakeNow;
+      const { lv, id } = await seedFailedDiscovery('meeting');
+      liveState.startErrorCode = 0;
+      liveState.updateErrorCode = 0;
+      liveState.stopErrorCode = failAgain ? 1003500099 : 0;
+      let enEntered;
+      const enEnteredP = new Promise((r) => { enEntered = r; });
+      let relEn;
+      liveState.onIsEnabledEntered = () => enEntered();
+      liveState.delayIsEnabled = new Promise((r) => { relEn = r; });
+      const pubP = lv.syncMeetingsFromSchedule([
+        { id: 'm-r15-exp', title: 'Expiring Follow-Up', provider: 'Zoom', startMs: fakeNow - 60_000, endMs: fakeNow + 5_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+      ], fakeNow, 'hub-a', 'mgr-a');
+      await enEnteredP;
+      fakeNow += 30_000;
+      relEn();
+      liveState.delayIsEnabled = null;
+      assert.equal(await pubP, false, 'expired meeting publish must return false');
+      if (!failAgain) {
+        assert.equal(liveState.nativeViews.has(id), false, 'early expiration must remove discovered meeting view');
+      } else {
+        assert.equal(liveState.nativeViews.has(id), true, 'discovered meeting view retained when early-expiration stop fails');
+        await lv.stopNow();
+        assert.equal(liveState.nativeViews.has(id), false, 'subsequent stopNow() must remove retained discovered meeting view');
+      }
+    }
+  } finally {
+    Date.now = origDateNow;
+  }
 });

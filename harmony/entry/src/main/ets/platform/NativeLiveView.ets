@@ -1233,14 +1233,7 @@ export class NativeLiveView {
       const effectiveNow = targetAtMs + queueDelayMs;
       const timedState = reconcileMeetingStateAtTime(targetState, effectiveNow, queueDelayMs);
       if (timedState.phase === 'ended' || timedState.phase === 'none') {
-        if (seq === this.meetingIntentSeq) {
-          this.meetingIntentKind = 'none';
-          if (this.meetingActive && (!this.publishedMeetingOwner || this.publishedMeetingOwner === targetOwner)) {
-            await this.stopPublishedMeetingFailClosed();
-          }
-        } else if (this.isMeetingSurfaceExposed() && this.isMeetingDisclosureUnauthorized()) {
-          await this.stopPublishedMeetingFailClosed();
-        }
+        await this.handleExpiredMeetingPublish(seq, targetOwner);
         return false;
       }
       const targetCurrentlyAllowed = this.isMeetingRawDisclosureAllowed(
