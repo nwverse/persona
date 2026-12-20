@@ -270,3 +270,25 @@ func TestIdleProbeRejectsUnreadableOwner(t *testing.T) {
 		t.Fatal("incomplete native evidence accepted")
 	}
 }
+
+func TestIdleRowsRequireKnownStoppedSessions(t *testing.T) {
+	if idleRows(nil) || !idleRows([]runtimesdk.SessionRow{}) {
+		t.Fatal("missing and empty inventory are different")
+	}
+	for _, status := range []string{"idle", "offline", "done", "interrupted", "working", "blocked", "unknown", "future", ""} {
+		row := runtimesdk.SessionRow{SessionID: "s", Status: status}
+		want := status == "idle" || status == "offline" || status == "done" || status == "interrupted"
+		if idleRows([]runtimesdk.SessionRow{row}) != want {
+			t.Errorf("status %q", status)
+		}
+		row.Starting = true
+		if idleRows([]runtimesdk.SessionRow{row}) {
+			t.Errorf("accepted a launch in state %q", status)
+		}
+		row.Starting = false
+		row.SessionID = ""
+		if idleRows([]runtimesdk.SessionRow{row}) {
+			t.Errorf("accepted a missing identity in state %q", status)
+		}
+	}
+}

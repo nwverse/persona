@@ -654,12 +654,23 @@ func (d *Driver) handleModels(_ context.Context, _ runtimesdk.DriverModelsReques
 // A turn can be live before its transcript is visible on disk.
 func (d *Driver) handleIdle(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
 	rows, err := d.snapshotRows()
-	idle := err == nil
+	idle := err == nil && idleRows(rows) && traexhome.WritersQuiet(d.home) && d.turns.quiet() && ctx.Err() == nil
+	return map[string]bool{"idle": idle}, nil
+}
+
+func idleRows(rows []runtimesdk.SessionRow) bool {
+	if rows == nil {
+		return false
+	}
 	for _, s := range rows {
-		if s.SessionID == "" || s.Starting || (s.Status != "idle" && s.Status != "offline" && s.Status != "done") {
-			idle = false
-			break
+		if s.SessionID == "" || s.Starting {
+			return false
+		}
+		switch s.Status {
+		case "idle", "offline", "done", "interrupted":
+		default:
+			return false
 		}
 	}
-	return map[string]bool{"idle": idle && traexhome.WritersQuiet(d.home) && d.turns.quiet() && ctx.Err() == nil}, nil
+	return true
 }
