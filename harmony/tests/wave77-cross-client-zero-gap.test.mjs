@@ -29,6 +29,8 @@ const w77 = {
   pixelMapReleases: 0,
   sourceReleases: 0,
   packerReleases: 0,
+  packerReleaseThrows: false,
+  pixelMapReleaseThrows: false,
   putCalls: 0
 };
 globalThis.__w77 = w77;
@@ -126,7 +128,10 @@ const mockModules = new Map([
           async createPixelMap(opts) {
             s.createPixelMapCalls.push(structuredClone(opts || {}));
             return {
-              async release() { s.pixelMapReleases++; }
+              async release() {
+                s.pixelMapReleases++;
+                if (s.pixelMapReleaseThrows) throw new Error('pixelmap_release_boom');
+              }
             };
           },
           async release() { s.sourceReleases++; }
@@ -142,7 +147,10 @@ const mockModules = new Map([
             out.fill((opts?.quality || 75) & 0xff);
             return out.buffer;
           },
-          async release() { s.packerReleases++; }
+          async release() {
+            s.packerReleases++;
+            if (s.packerReleaseThrows) throw new Error('packer_release_boom');
+          }
         };
       }
     };
@@ -328,7 +336,7 @@ const SUPPLEMENTAL_HARMONY_EVIDENCE = new Map([
   ]]
 ]);
 
-test('Wave 77 zero-gap audit covers all 67 spec/cross-client-tracking.yaml items with existing Harmony evidence', () => {
+test('Wave 77 evidence-path audit covers all 67 spec/cross-client-tracking.yaml items with existing Harmony implementation files', () => {
   const raw = readFileSync(path.join(REPO_ROOT, 'spec/cross-client-tracking.yaml'), 'utf8').replace(/\r\n/g, '\n');
   const chunks = raw.split('\n  - id: ');
   assert.ok(chunks.length >= 68, `expected >= 67 items, got ${chunks.length - 1}`);
@@ -336,7 +344,7 @@ test('Wave 77 zero-gap audit covers all 67 spec/cross-client-tracking.yaml items
   const missingFiles = [];
   for (let i = 1; i < chunks.length; i++) {
     const chunk = chunks[i];
-    const id = chunk.splitlines ? '' : chunk.split('\n')[0].trim();
+    const id = chunk.split('\n')[0].trim();
     const yamlPaths = Array.from(chunk.matchAll(/-\s+(harmony\/[^\s]+)/g)).map((m) => m[1]);
     const extraPaths = SUPPLEMENTAL_HARMONY_EVIDENCE.get(id) || [];
     const combined = Array.from(new Set([...yamlPaths, ...extraPaths]));
@@ -347,6 +355,13 @@ test('Wave 77 zero-gap audit covers all 67 spec/cross-client-tracking.yaml items
     const existing = combined.filter((p) => existsSync(path.join(REPO_ROOT, p)));
     if (existing.length === 0) {
       missingFiles.push({ id, combined });
+      continue;
+    }
+    if (extraPaths.length > 0) {
+      const implExisting = extraPaths.filter((p) => !p.includes('/tests/') && existsSync(path.join(REPO_ROOT, p)));
+      if (implExisting.length === 0) {
+        missingFiles.push({ id, extraPaths });
+      }
     }
   }
   assert.deepEqual(missing, [], `unmapped tracking items: ${missing.join(', ')}`);
@@ -525,6 +540,69 @@ test('splitBackgroundRounds honors default-off, detaches opt-in routine rounds, 
     classifyTranscriptRoundForDetach(activeInteractionRound, false, false, undefined, { activeInteractionIds: new Set(['int-42']) }),
     ''
   );
+
+  // R2-03: Incomplete assistant text, notice, and same-entry user image all fail open ('')
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'ia1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+    { id: 'ia2', role: 'assistant', kind: 'text', text: 'Partial response', stored: { complete: false } }
+  ], false, true), '');
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'in1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+    { id: 'in2', role: 'assistant', kind: 'notice', text: 'note', full_size: 4096 }
+  ], false, false), '');
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'im1#0', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+    { id: 'im1#1', role: 'user', kind: 'image', text: '', stored: { complete: false } }
+  ], false, false), '');
+
+  // R2-04: Unpaired tool_use, supervision_finish without result, duplicate/unmatched tool items, malformed task_plan, pendingStateUnknown, direct absorbed_owner_message
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'up1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+    { id: 'up2', role: 'assistant', kind: 'tool_use', tool_use_id: 'pending-1', tool_name: 'read_file', tool_input: {} }
+  ], false, false), '');
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'sf1', role: 'user', kind: 'text', text: 'sup', source: { kind: 'supervision', title: 'T' } },
+    { id: 'sf2', role: 'assistant', kind: 'tool_use', tool_use_id: 'sf-1', tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } }
+  ], false, false), '');
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'sf1', role: 'user', kind: 'text', text: 'sup', source: { kind: 'supervision', title: 'T' } },
+    { id: 'sf2', role: 'assistant', kind: 'tool_use', tool_use_id: 'sf-1', tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+    { id: 'sf3', role: 'user', kind: 'tool_result', tool_use_id: 'sf-1', text: '{"visibility":"silent"}' }
+  ], false, false), 'supervision');
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'dup1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+    { id: 'dup2', role: 'assistant', kind: 'tool_use', tool_use_id: 'd1', tool_name: 'read_file' },
+    { id: 'dup3', role: 'assistant', kind: 'tool_use', tool_use_id: 'd1', tool_name: 'read_file' },
+    { id: 'dup4', role: 'user', kind: 'tool_result', tool_use_id: 'd1', text: 'ok' }
+  ], false, false), '');
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'or1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+    { id: 'or2', role: 'user', kind: 'tool_result', tool_use_id: 'orphan-1', text: 'ok' }
+  ], false, false), '');
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'tp1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+    { id: 'tp2', role: 'assistant', kind: 'tool_use', tool_use_id: 'tp-1', tool_name: 'task_plan', tool_input: {} },
+    { id: 'tp3', role: 'user', kind: 'tool_result', tool_use_id: 'tp-1', text: 'not json' }
+  ], false, false), '');
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'tp1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+    { id: 'tp2', role: 'assistant', kind: 'tool_use', tool_use_id: 'tp-1', tool_name: 'task_plan', tool_input: {} },
+    { id: 'tp3', role: 'user', kind: 'tool_result', tool_use_id: 'tp-1', text: '{"plan_id":"p1","state":"done"}' }
+  ], false, false), 'patrol');
+  assert.equal(
+    classifyTranscriptRoundForDetach(patrolRound, false, false, undefined, { pendingStateUnknown: true }),
+    ''
+  );
+  // Rev B P1 #2: direct absorbed_owner_message on transcript item, fold, or source fails open ('')
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'ab1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' }, absorbed_owner_message: true }
+  ], false, false), '');
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'ab2', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' }, fold: { absorbed_owner_message: true } }
+  ], false, false), '');
+  assert.equal(classifyTranscriptRoundForDetach([
+    { id: 'ab3', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked', absorbed_owner_message: true } }
+  ], false, false), '');
 });
 
 test('BackgroundSeenStore preserves nanoseconds, per-session isolation, prototype safety & scheduled-run fail-open', () => {
@@ -581,6 +659,15 @@ test('BackgroundSeenStore preserves nanoseconds, per-session isolation, prototyp
   assert.equal(inc.failOpenAllVisible, true);
   assert.equal(inc.attention.length, 4);
   assert.equal(inc.quiet.length, 0);
+
+  // P3-R1-02: Invalid non-empty completedAt stays visible in attention unless quiet === true
+  const invalidRuns = [
+    { id: 'r-bad-ts', quiet: false, completedAt: 'not-a-timestamp' },
+    { id: 'r-bad-quiet', quiet: true, completedAt: 'not-a-timestamp' }
+  ];
+  const badPart = partitionScheduledRunOutcomes(invalidRuns, '2026-12-20T05:00:00Z');
+  assert.deepEqual(badPart.attention.map((r) => r.id), ['r-bad-ts']);
+  assert.deepEqual(badPart.quiet.map((r) => r.id), ['r-bad-quiet']);
 });
 
 // ---------------------------------------------------------------------------
@@ -718,7 +805,7 @@ test('ChatAttachments.prepareSend slices long screenshots, appends note, release
   assert.match(prepared.text, /Read this\n\(Long image split into 6 parts, in order\)/);
   assert.equal(w77.createPixelMapCalls[0].cropAndScaleStrategy, 1, 'must request CROP_FIRST');
   assert.equal(w77.pixelMapReleases, w77.createPixelMapCalls.length, 'every PixelMap must be released');
-  assert.equal(w77.sourceReleases, 1);
+  assert.equal(w77.sourceReleases, 2); // 1 up-front inspectImage + 1 encodeLongImageSlices
   assert.equal(w77.packerReleases, 1);
 
   // Case B: Pack failure rejects cleanly AND releases PixelMap / ImageSource / ImagePacker
@@ -730,7 +817,7 @@ test('ChatAttachments.prepareSend slices long screenshots, appends note, release
   w77.createPixelMapCalls = [];
   await assert.rejects(() => att.prepareSend('Fail me'), /chat_attachment_image_unsupported/);
   assert.equal(w77.pixelMapReleases, w77.createPixelMapCalls.length);
-  assert.equal(w77.sourceReleases, 1);
+  assert.equal(w77.sourceReleases, 2); // 1 up-front inspectImage + 1 encodeLongImageSlices
   assert.equal(w77.packerReleases, 1);
 
   // Case C: Ordinary 1200x900 photo stays single-image with sliceCount === 0 and no note
@@ -813,13 +900,15 @@ test('ChatAttachments.prepareSend slices long screenshots, appends note, release
   assert.equal(prepSizeOv.overflowNoticeKey, 'chat_attachment_photos_size_as_files');
   assert.equal(uploadCalls.length, 2);
 
-  // Case E: Stale draft long-image metadata whose disk image is ordinary 800x600 falls through cleanly
+  // Case E (R2-11): Stale draft long-image metadata (1080x8400) whose disk image is ordinary 800x600
+  // falls through cleanly AND durably persists corrected dimensions & sliceCount=0 across reopen.
   Object.assign(w77, {
     db: new Map(), files: new Map([[pathLong, new Uint8Array(64)]]),
     directories: new Set(['/sandbox/chat-attachments']),
     fds: new Map(), nextFd: 1, imageMime: 'image/png', imageWidth: 800, imageHeight: 600,
     packSizes: [], packErrorAt: -1, packCalls: 0, createPixelMapCalls: [],
-    pixelMapReleases: 0, sourceReleases: 0, packerReleases: 0, putCalls: 0
+    pixelMapReleases: 0, sourceReleases: 0, packerReleases: 0, packerReleaseThrows: false,
+    pixelMapReleaseThrows: false, putCalls: 0
   });
   w77.db.set('attachments:' + target, JSON.stringify({
     target,
@@ -837,7 +926,54 @@ test('ChatAttachments.prepareSend slices long screenshots, appends note, release
   assert.equal(prepStale.images.length, 1);
   assert.equal(prepStale.text, 'Stale draft');
   assert.equal(attStale.attachments[0].sliceCount, 0);
-  assert.equal(w77.sourceReleases, 2);
+  assert.equal(attStale.attachments[0].width, 800);
+  assert.equal(attStale.attachments[0].height, 600);
+  attStale.close();
+  const attStaleReopened = new ChatAttachments();
+  await attStaleReopened.open(model, ctx, row);
+  assert.equal(attStaleReopened.attachments[0].width, 800);
+  assert.equal(attStaleReopened.attachments[0].height, 600);
+  assert.equal(attStaleReopened.attachments[0].sliceCount, 0);
+
+  // Case F (R2-12): Reverse mismatch — ordinary stored 800x600 draft whose disk image is actually long 1080x8400
+  Object.assign(w77, {
+    db: new Map(), files: new Map([[pathLong, new Uint8Array(64)]]),
+    directories: new Set(['/sandbox/chat-attachments']),
+    fds: new Map(), nextFd: 1, imageMime: 'image/png', imageWidth: 1080, imageHeight: 8400,
+    packSizes: [], packErrorAt: -1, packCalls: 0, createPixelMapCalls: [],
+    pixelMapReleases: 0, sourceReleases: 0, packerReleases: 0, packerReleaseThrows: false,
+    pixelMapReleaseThrows: false, putCalls: 0
+  });
+  w77.db.set('attachments:' + target, JSON.stringify({
+    target,
+    selectionRevision: 1,
+    attachments: [{
+      id: idLong, kind: 'image', name: 'scroll.png', localPath: pathLong,
+      previewUri: 'file://' + pathLong, mime: 'image/png', size: 64,
+      width: 800, height: 600, status: 'selected', remotePath: '', remoteName: '',
+      overflowReason: '', revision: 1
+    }]
+  }));
+  const attRev = new ChatAttachments();
+  await attRev.open(model, ctx, row);
+  assert.equal(attRev.attachments[0].sliceCount, 0);
+  const prepRev = await attRev.prepareSend('Actually long');
+  assert.equal(prepRev.images.length, 6);
+  assert.match(prepRev.text, /Actually long\n\(Long image split into 6 parts, in order\)/);
+  assert.equal(attRev.attachments[0].width, 1080);
+  assert.equal(attRev.attachments[0].height, 8400);
+  assert.equal(attRev.attachments[0].sliceCount, 6);
+
+  // Case G (P3-R1-01): Throwing packer.release() still releases source; throwing pixelMap.release() preserves pack error
+  Object.assign(w77, {
+    packErrorAt: 0, packCalls: 0, createPixelMapCalls: [],
+    pixelMapReleases: 0, sourceReleases: 0, packerReleases: 0,
+    packerReleaseThrows: true, pixelMapReleaseThrows: true
+  });
+  await assert.rejects(() => attRev.prepareSend('Release failure'), /chat_attachment_image_unsupported/);
+  assert.equal(w77.pixelMapReleases, w77.createPixelMapCalls.length);
+  assert.equal(w77.packerReleases, 1);
+  assert.equal(w77.sourceReleases, 2); // 1 up-front inspectImage + 1 encodeLongImageSlices
 });
 
 // ---------------------------------------------------------------------------

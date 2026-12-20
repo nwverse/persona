@@ -428,8 +428,8 @@ test('background activity reads plan references and the edited text actually sen
     {id:'f',kind:'message',body:{draft:'Obsolete draft',text:'Incoming message',sent_at:'2026-12-01T09:00:00Z'}}
   ], plans:{p2:{conversation,tasks:[{title:'Indexed'}]}, other:{conversation:'another',tasks:[{title:'Foreign'}]}},
     older_cursor:'', pending_items:[], watermark:'2026-12-01T10:00:01Z'};
-  const page = Object.assign(new Page(), {feed:[],eventRows:[],row:{id:conversation,manager:'owner'},scope:'scope',
-    manager:'owner', feedTail:true, feedCursors:new Set(), current:() => true, model:{connected:true,repo:() => ({call:async path => {
+  const page = Object.assign(new Page(), {feed:[],eventRows:[],feedPlanIndex:{},latestTranscriptItems:[],latestTranscriptMore:false,row:{id:conversation,manager:'owner'},scope:'scope',
+    manager:'owner', feedTail:true, feedCursors:new Set(), current:() => true, model:{connected:true,recordFeedPlans:() => {},mainBackgroundToNotificationsFor:() => false,repo:() => ({call:async path => {
       assert.equal(path, buildConversationFeedPath(conversation, 'owner', '', '', {tail:MAIN_FEED_TAIL_LIMIT,plansRef:true}));
       return response;
     }})}});

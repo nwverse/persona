@@ -20,6 +20,21 @@ export interface ActivePendingSignals {
   readonly activeToolUseIds?: ReadonlySet<string>;
   readonly activeInteractionIds?: ReadonlySet<string>;
   readonly activePlanIds?: ReadonlySet<string>;
+  readonly pendingStateUnknown?: boolean;
+}
+
+function sortedSetKey(set?: ReadonlySet<string>): string {
+  if (!set || set.size === 0) return '';
+  return Array.from(set).sort().join('\u0001');
+}
+
+/** Deterministic fingerprint of active pending signals so projections refresh on non-transcript changes. */
+export function activePendingSignalsKey(active?: ActivePendingSignals): string {
+  if (!active) return '';
+  return (active.pendingStateUnknown === true ? '1' : '0') + '\u0002' +
+    sortedSetKey(active.activeToolUseIds) + '\u0002' +
+    sortedSetKey(active.activeInteractionIds) + '\u0002' +
+    sortedSetKey(active.activePlanIds);
 }
 
 /**
@@ -443,24 +458,57 @@ export function classifyTranscriptRoundForDetach(
 ): MainChatDetachCategory {
   if (!items || items.length === 0) return '';
   if (running && isLastRound) return '';
+  if (active?.pendingStateUnknown === true) return '';
   const resultMap = new Map<string, TranscriptItem>();
   if (results) {
     results.forEach((v, k) => { resultMap.set(k, v); });
   }
-  const useById = new Map<string, TranscriptItem | null>();
+  const useById = new Map<string, TranscriptItem>();
+  const inRoundResultCount = new Map<string, number>();
   const failedOps = new Map<string, number>();
   const useIdx = new Map<string, number>();
   const useOpKey = new Map<string, string>();
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
+    const rec = it as unknown as Record<string, unknown>;
+    if (isIncompleteTranscriptItem(it)) return '';
+    if (
+      rec['absorbed_owner_message'] === true ||
+      rec['absorbedOwnerMessage'] === true ||
+      it.fold?.['absorbed_owner_message'] === true ||
+      (isPlainRecord(it.source) && (it.source as Record<string, unknown>)['absorbed_owner_message'] === true)
+    ) {
+      return '';
+    }
     const tid = it.tool_use_id || it.toolUseId || '';
-    if (it.kind === 'tool_result' && tid) {
+    if (it.kind === 'tool_result') {
+      if (!tid) return '';
+      const nextCount = (inRoundResultCount.get(tid) || 0) + 1;
+      if (nextCount > 1) return '';
+      inRoundResultCount.set(tid, nextCount);
       resultMap.set(tid, it);
     }
-    if (it.kind === 'tool_use' && tid) {
-      useById.set(tid, useById.has(tid) ? null : it);
+    if (it.kind === 'tool_use') {
+      if (!tid || useById.has(tid)) return '';
+      useById.set(tid, it);
       useIdx.set(tid, i);
       useOpKey.set(tid, barePersonaToolName(it.tool_name));
+    }
+  }
+  // Every in-round tool_result must match an in-round tool_use (no orphan/unmatched results).
+  const inRoundResultIds = Array.from(inRoundResultCount.keys());
+  for (let i = 0; i < inRoundResultIds.length; i++) {
+    if (!useById.has(inRoundResultIds[i])) return '';
+  }
+  // Every in-round tool_use (including unknown tools and supervision_finish) must have one complete result.
+  const inRoundUseIds = Array.from(useById.keys());
+  for (let i = 0; i < inRoundUseIds.length; i++) {
+    const res = resultMap.get(inRoundUseIds[i]);
+    if (!res || isIncompleteTranscriptItem(res)) return '';
+    if (active?.activeInteractionIds && active.activeInteractionIds.size > 0) {
+      const resObj = parseStrictReceiptObject(res.text);
+      const resIid = resObj && typeof resObj['interaction_id'] === 'string' ? (resObj['interaction_id'] as string) : '';
+      if (resIid && active.activeInteractionIds.has(resIid)) return '';
     }
   }
   let sawQuietRun = false;
@@ -480,7 +528,6 @@ export function classifyTranscriptRoundForDetach(
       if (it.is_error === true || isCutOffReplyText(it.text)) return '';
     }
     if (it.kind === 'tool_result') {
-      if (isIncompleteTranscriptItem(it)) return '';
       const tid = it.tool_use_id || it.toolUseId || '';
       const opKey = tid ? (useOpKey.get(tid) || '') : '';
       if (it.is_error === true) {
@@ -493,58 +540,71 @@ export function classifyTranscriptRoundForDetach(
       }
       if (!it.is_error) {
         const paired = tid ? useById.get(tid) : undefined;
-        if (paired === null) return '';
-        if (paired) {
-          const inner = barePersonaToolName(paired.tool_name);
-          if (inner === 'task_review' && isEscalatedReviewReceiptText(it.text)) return '';
-          if (inner === 'task_plan' && isTaskPlanNeedsStartReceipt(it.text)) return '';
-        } else if (isEscalatedReviewReceiptText(it.text) || isTaskPlanNeedsStartReceipt(it.text)) {
-          return '';
-        }
+        if (!paired) return '';
+        const inner = barePersonaToolName(paired.tool_name);
+        if (inner === 'task_review' && isEscalatedReviewReceiptText(it.text)) return '';
+        if (inner === 'task_plan' && isTaskPlanNeedsStartReceipt(it.text)) return '';
       }
       continue;
     }
     if (it.kind !== 'tool_use') continue;
-    if (isIncompleteTranscriptItem(it)) return '';
     const tid = it.tool_use_id || it.toolUseId || '';
     const bare = barePersonaToolName(it.tool_name);
     if (isPotentialDispatcher(bare) || isClippedRecord(it.tool_input)) return '';
+    const res = resultMap.get(tid);
+    if (!res || isIncompleteTranscriptItem(res)) return '';
     if (KNOWN_OWNER_TOOLS.has(bare)) {
-      const res = tid ? resultMap.get(tid) : undefined;
       if (bare === 'ask_user' || bare === 'urgent_call' || bare === 'notify_user') return '';
       if (bare === 'supervision_finish') {
+        if (res.is_error === true) return '';
         const inp = isPlainRecord(it.tool_input) ? it.tool_input : undefined;
         if (inp && inp['visibility'] === 'user') return '';
-        const resObj = parseStrictReceiptObject(res?.text);
-        if (resObj && resObj['visibility'] === 'user') return '';
+        const resObj = parseStrictReceiptObject(res.text);
+        if (!resObj) return '';
+        const vis = resObj['visibility'];
+        if (vis !== undefined && vis !== 'silent') return '';
         continue;
       }
       if (bare === 'task_plan') {
-        if (!res || res.is_error === true) return '';
+        if (res.is_error === true) return '';
         if (isTaskPlanNeedsStartReceipt(res.text)) return '';
         const obj = parseStrictReceiptObject(res.text);
-        const planId = obj && typeof obj['plan_id'] === 'string' ? (obj['plan_id'] as string) : '';
+        if (!obj) return '';
+        if (obj['needs_start'] === true || obj['state'] === 'open') return '';
+        const planId = typeof obj['plan_id'] === 'string'
+          ? (obj['plan_id'] as string)
+          : (typeof obj['id'] === 'string' ? (obj['id'] as string) : '');
         if (planId && active?.activePlanIds?.has(planId)) return '';
+        if (!planId && active?.activePlanIds && active.activePlanIds.size > 0) return '';
+        const st = obj['state'];
+        const status = obj['status'];
+        const affirmativeSettled =
+          obj['background'] === true ||
+          obj['started'] === true ||
+          st === 'started' || st === 'running' || st === 'done' || st === 'settled' || st === 'cancelled' ||
+          status === 'ok' || status === 'done' || status === 'started';
+        if (!affirmativeSettled) return '';
         continue;
       }
       if (bare === 'task_review') {
         const inp = isPlainRecord(it.tool_input) ? it.tool_input : undefined;
-        if (!inp || isClippedRecord(inp) || isEscalatedReviewReceiptText(res?.text)) return '';
+        if (!inp || isClippedRecord(inp) || isEscalatedReviewReceiptText(res.text)) return '';
         const verdict = inp['verdict'];
         if (verdict === 'needs_user') return '';
-        if (verdict === 'accepted' && (inp['user_check'] === true || !isStrictInternalReviewReceipt(res?.text, res?.is_error === true))) {
+        if (verdict === 'accepted' && (inp['user_check'] === true || !isStrictInternalReviewReceipt(res.text, res.is_error === true))) {
           return '';
         }
-        if ((verdict === 'parked' || verdict === 'rework') && (!res || res.is_error === true)) return '';
+        if ((verdict === 'parked' || verdict === 'rework') && res.is_error === true) {
+          return '';
+        }
         continue;
       }
       if (bare === 'ask_escalate') {
-        if (!isStrictInternalEscalateReceipt(res?.text, res?.is_error === true)) return '';
+        if (!isStrictInternalEscalateReceipt(res.text, res.is_error === true)) return '';
         continue;
       }
     }
     if (bare === 'schedule_run_quiet') {
-      const res = tid ? resultMap.get(tid) : undefined;
       if (!strictQuietReceiptOk(res)) return '';
       sawQuietRun = true;
     }
@@ -845,7 +905,7 @@ export function partitionScheduledRunOutcomes(
       attention.push(run);
     } else if (run.quiet === true) {
       quiet.push(run);
-    } else if (!routinesSeenAt || !run.completedAt || compareIsoNano(run.completedAt, routinesSeenAt) > 0) {
+    } else if (!routinesSeenAt || !parseIsoParts(run.completedAt) || compareIsoNano(run.completedAt, routinesSeenAt) > 0) {
       attention.push(run);
     } else {
       quiet.push(run);

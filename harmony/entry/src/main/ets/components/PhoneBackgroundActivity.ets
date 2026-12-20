@@ -162,6 +162,10 @@ export struct PhoneBackgroundActivity {
   private scope: string = '';
   private target: string = '';
   private stallTimer: number = -1;
+  private markSeenToken: number = 0;
+  private feedPlanIndex: Record<string, Record<string, Object>> = {};
+  private latestTranscriptItems: readonly TranscriptItem[] = [];
+  private latestTranscriptMore: boolean = false;
 
   private current(ticket: number): boolean {
     if (this.ticket !== ticket || this.owner !== this.model || !this.model.owns(this.generation, this.scope)) return false;
@@ -170,8 +174,15 @@ export struct PhoneBackgroundActivity {
       (main.manager || this.model.profile.manager) === this.manager && (this.row.manager || this.model.profile.manager) === this.manager;
   }
 
-  @Monitor('model.collaborationRolesEnabled', 'model.mainBackgroundToNotificationsRev')
-  rolesChanged(): void { if (this.current(this.ticket)) void this.load(); }
+  @Monitor('model.collaborationRolesEnabled', 'model.mainBackgroundToNotificationsRev', 'model.pendingSignalsRev')
+  rolesChanged(): void {
+    if (!this.current(this.ticket)) return;
+    if (this.transcript !== undefined) {
+      this.reprojectTranscript(this.latestTranscriptItems, this.latestTranscriptMore);
+    } else {
+      void this.load();
+    }
+  }
 
   private mainDetachEnabled(): boolean {
     return this.model.mainBackgroundToNotificationsFor(this.manager);
@@ -211,14 +222,28 @@ export struct PhoneBackgroundActivity {
   }
 
   private markAllSeen(): void {
+    const ticket = this.ticket;
     const sid = this.row.session || this.row.id;
     const latest = this.latestRoundIso();
-    if (this.markingSeen || !sid || !latest || this.model.demo) return;
+    if (!this.current(ticket) || this.markingSeen || !sid || !latest || this.model.demo) return;
     this.markingSeen = true;
-    const ticket = this.ticket;
-    void this.model.markBackgroundActivitySeen('main', latest, sid, this.manager).finally(() => {
-      if (this.current(ticket)) this.markingSeen = false;
-    });
+    const token = ++this.markSeenToken;
+    void this.model.markBackgroundActivitySeen('main', latest, sid, this.manager)
+      .then((ok: boolean): void => {
+        if (!ok && this.current(ticket) && this.markSeenToken === token) {
+          this.error = 'failed';
+        }
+      })
+      .catch((): void => {
+        if (this.current(ticket) && this.markSeenToken === token) {
+          this.error = 'failed';
+        }
+      })
+      .finally((): void => {
+        if (this.markSeenToken === token) {
+          this.markingSeen = false;
+        }
+      });
   }
 
   private rolesEnabled(): boolean {
@@ -253,17 +278,48 @@ export struct PhoneBackgroundActivity {
   }
   aboutToDisappear(): void {
     this.ticket++;
+    this.markSeenToken++;
+    this.markingSeen = false;
     this.owner = undefined;
     this.transcript?.close();
     this.transcript = undefined;
+    this.feedPlanIndex = {};
+    this.latestTranscriptItems = [];
     if (this.stallTimer !== -1) {
       clearInterval(this.stallTimer);
       this.stallTimer = -1;
     }
   }
 
+  private reprojectTranscript(items: readonly TranscriptItem[], more: boolean): void {
+    this.latestTranscriptItems = items;
+    this.latestTranscriptMore = more;
+    const actual = this.model.mainActivityRow();
+    const running = actual?.state === 'working' || actual?.state === 'running' || Wire.bool(actual?.data() || {}, 'working');
+    const activeSignals = this.mainDetachEnabled()
+      ? this.model.activePendingSignalsFor(this.row, this.feedPlanIndex)
+      : undefined;
+    const projection = splitBackgroundRounds(items, running, this.rolesEnabled(), this.mainDetachEnabled(), activeSignals);
+    const next = Array.from(projection.rounds);
+    this.rounds = reconcileBoundRows(this.rounds, next, (round: BackgroundRound) => round.id,
+      this.model, this.model, this.scope, this.scope);
+    // Heterogeneous coalescing across the whole loaded tail: one summary with a category tally.
+    const groups = unifiedBackgroundGroups(items, running);
+    this.unifiedSummary = unifiedBackgroundSummary(groups);
+    // Server folds stranded outside managed rounds still need a reachable lazy-expand entry.
+    const renderedFoldIds = new Set<string>();
+    for (const round of projection.rounds) {
+      for (const item of round.items) {
+        if (item.kind === 'fold') renderedFoldIds.add(item.id);
+      }
+    }
+    this.standaloneServerFolds = selectStandaloneServerFolds(items, groups, renderedFoldIds);
+    this.more = more;
+  }
+
   private async load(): Promise<void> {
     const ticket = ++this.ticket;
+    this.markSeenToken++;
     this.transcript?.close(); this.transcript = undefined;
     this.owner = this.model;
     this.generation = this.model.connectionGeneration(); this.scope = this.model.scope(); this.target = this.model.target(this.row);
@@ -271,6 +327,9 @@ export struct PhoneBackgroundActivity {
     const manager = this.model.managers.find((row: ResourceRow): boolean => row.id === this.manager);
     this.feedTail = supportsFeedTail(manager?.data());
     this.feedCursors.clear();
+    this.feedPlanIndex = {};
+    this.latestTranscriptItems = [];
+    this.latestTranscriptMore = false;
     this.taskRows = this.model.todos;
     this.busy = true; this.markingSeen = false; this.error = ''; this.more = false; this.cursor = ''; this.feed = []; this.eventRows = []; this.rounds = []; this.opened = [];
     this.unifiedSummary = undefined; this.backgroundExpansions = new Map();
@@ -283,24 +342,7 @@ export struct PhoneBackgroundActivity {
         if (this.backgroundExpansionGeneration.observe(this.transcript?.historyGeneration)) {
           this.backgroundExpansions = new Map();
         }
-        const actual = this.model.mainActivityRow();
-        const running = actual?.state === 'working' || actual?.state === 'running' || Wire.bool(actual?.data() || {}, 'working');
-        const projection = splitBackgroundRounds(items, running, this.rolesEnabled(), this.mainDetachEnabled());
-        const next = Array.from(projection.rounds);
-        this.rounds = reconcileBoundRows(this.rounds, next, (round: BackgroundRound) => round.id,
-          this.model, this.model, this.scope, this.scope);
-        // Heterogeneous coalescing across the whole loaded tail: one summary with a category tally.
-        const groups = unifiedBackgroundGroups(items, running);
-        this.unifiedSummary = unifiedBackgroundSummary(groups);
-        // Server folds stranded outside managed rounds still need a reachable lazy-expand entry.
-        const renderedFoldIds = new Set<string>();
-        for (const round of projection.rounds) {
-          for (const item of round.items) {
-            if (item.kind === 'fold') renderedFoldIds.add(item.id);
-          }
-        }
-        this.standaloneServerFolds = selectStandaloneServerFolds(items, groups, renderedFoldIds);
-        this.more = more;
+        this.reprojectTranscript(items, more);
       }, (error: Error): void => { if (this.current(ticket)) this.error = error.message; });
       await Promise.all([this.transcript?.open(), this.openFeed(ticket), this.readTasks(ticket)]);
     } catch (error) {
@@ -343,7 +385,20 @@ export struct PhoneBackgroundActivity {
       const id = Wire.text(item, 'id');
       if (id && (!cursor || !items.has(id))) items.set(id, item);
     }
-    this.feed = hydrateFeedItemsWithPlans(Array.from(items.values()), extractFeedPlansIndex(page), conversation)
+    const planIndex = extractFeedPlansIndex(page);
+    const planKeys = Object.keys(planIndex);
+    if (planKeys.length > 0) {
+      const mergedPlans: Record<string, Record<string, Object>> = {};
+      const oldKeys = Object.keys(this.feedPlanIndex);
+      for (let i = 0; i < oldKeys.length; i++) mergedPlans[oldKeys[i]] = this.feedPlanIndex[oldKeys[i]];
+      for (let i = 0; i < planKeys.length; i++) mergedPlans[planKeys[i]] = planIndex[planKeys[i]];
+      this.feedPlanIndex = mergedPlans;
+      this.model.recordFeedPlans(conversation, planIndex);
+      if (this.latestTranscriptItems.length > 0 && this.mainDetachEnabled()) {
+        this.reprojectTranscript(this.latestTranscriptItems, this.latestTranscriptMore);
+      }
+    }
+    this.feed = hydrateFeedItemsWithPlans(Array.from(items.values()), planIndex, conversation)
       .sort((left: Record<string, Object>, right: Record<string, Object>): number => {
         const leftTime = auditTime(Wire.text(left, 'at'));
         const rightTime = auditTime(Wire.text(right, 'at'));

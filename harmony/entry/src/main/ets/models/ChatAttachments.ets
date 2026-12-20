@@ -1026,8 +1026,18 @@ export class ChatAttachments {
         if (item.kind === 'image') {
           // Reevaluate unsent photos against this selection and the hub's current limits.
           if (item.status === 'selected' || item.status === 'failed') {
+            // Inspect disk metadata once so stale draft dimensions are repaired durably in both directions.
+            const disk = await this.inspectImage(item.localPath);
+            if (disk.mime !== item.mime) throw new Error('chat_attachment_image_unsupported');
+            const diskSliceCount = estimateLongImageSliceCount(disk.width, disk.height, limits.maxSide);
+            if (item.width !== disk.width || item.height !== disk.height || item.sliceCount !== diskSliceCount) {
+              item.width = disk.width;
+              item.height = disk.height;
+              item.sliceCount = diskSliceCount;
+              await this.replaceItemAndSave(operation, item);
+            }
             // Long scrolling screenshots (> 2:1 and still past maxSide) travel as ordered JPEG slices (#35106).
-            let handledAsLong = shouldSliceLongImage(item.width, item.height, limits.maxSide);
+            const handledAsLong = shouldSliceLongImage(disk.width, disk.height, limits.maxSide);
             if (handledAsLong) {
               const room: LongImageSliceRoom = {
                 count: Math.max(0, limits.perMessage - imagePayloads.length),
@@ -1036,54 +1046,30 @@ export class ChatAttachments {
               let choice: LongImageSliceChoice | undefined;
               if (room.count >= 1 && room.bytes >= 4) {
                 choice = await ChatAttachments.encodeLongImageSlices(item.localPath, item.mime, limits, room);
-                if (choice === undefined) {
-                  handledAsLong = false;
-                  if (item.sliceCount !== 0) {
-                    item.sliceCount = 0;
-                    await this.replaceItemAndSave(operation, item);
-                  }
-                }
-              } else {
-                const original = await this.inspectImage(item.localPath);
-                if (original.mime !== item.mime) throw new Error('chat_attachment_image_unsupported');
-                if (!shouldSliceLongImage(original.width, original.height, limits.maxSide)) {
-                  handledAsLong = false;
-                  if (item.sliceCount !== 0) {
-                    item.sliceCount = 0;
-                    await this.replaceItemAndSave(operation, item);
-                  }
-                }
               }
-              if (handledAsLong) {
-                if (choice && (choice.kind === 'all' || choice.kind === 'prefix')) {
-                  if (item.overflowReason !== '') {
-                    item.overflowReason = '';
-                    await this.replaceItemAndSave(operation, item);
-                  }
-                  for (let s = 0; s < choice.slices.length; s++) {
-                    const sl = choice.slices[s];
-                    imagePayloads.push(new ChatImagePayload(sl.mime, sl.data));
-                    base64Room -= sl.data.length;
-                  }
-                  sliceNotes.push({ attached: choice.slices.length, total: choice.total });
-                  continue;
-                }
-                const sliceOverflowReason = choice && choice.why ? choice.why : (room.count < 1 ? 'count' : 'bytes');
-                if (item.overflowReason !== sliceOverflowReason) {
-                  item.overflowReason = sliceOverflowReason;
+              if (choice && (choice.kind === 'all' || choice.kind === 'prefix')) {
+                if (item.overflowReason !== '') {
+                  item.overflowReason = '';
                   await this.replaceItemAndSave(operation, item);
                 }
+                for (let s = 0; s < choice.slices.length; s++) {
+                  const sl = choice.slices[s];
+                  imagePayloads.push(new ChatImagePayload(sl.mime, sl.data));
+                  base64Room -= sl.data.length;
+                }
+                sliceNotes.push({ attached: choice.slices.length, total: choice.total });
+                continue;
               }
-            }
-            if (!handledAsLong) {
+              const sliceOverflowReason = choice && choice.why ? choice.why : (room.count < 1 ? 'count' : 'bytes');
+              if (item.overflowReason !== sliceOverflowReason) {
+                item.overflowReason = sliceOverflowReason;
+                await this.replaceItemAndSave(operation, item);
+              }
+            } else {
               const overCount = imagePayloads.length >= limits.perMessage;
               let encoded: EncodedAttachmentImage | undefined;
               if (!overCount && base64Room >= 4) {
                 encoded = await this.encodeImage(item, limits);
-              } else {
-                // Even if the budget skips encoding, only a verified photo can take the overflow path.
-                const original = await this.inspectImage(item.localPath);
-                if (original.mime !== item.mime) throw new Error('chat_attachment_image_unsupported');
               }
               const fits = encoded !== undefined && 4 * Math.ceil(encoded.data.byteLength / 3) <= base64Room;
               const reason = overCount ? 'count' : fits ? '' : 'bytes';
@@ -1496,7 +1482,9 @@ export class ChatAttachments {
           } catch (_) {
             return null;
           } finally {
-            await pixels?.release();
+            if (pixels) {
+              try { await pixels.release(); } catch (_) {}
+            }
           }
         }
       );
@@ -1506,8 +1494,12 @@ export class ChatAttachments {
       if (error instanceof Error && error.message.startsWith('chat_attachment_')) throw error;
       throw new Error('chat_attachment_image_unsupported');
     } finally {
-      await packer?.release();
-      await source?.release();
+      if (packer) {
+        try { await packer.release(); } catch (_) {}
+      }
+      if (source) {
+        try { await source.release(); } catch (_) {}
+      }
     }
   }
 

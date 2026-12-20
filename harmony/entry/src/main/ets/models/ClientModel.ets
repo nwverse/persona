@@ -76,7 +76,7 @@ import type {
 } from './ClientBootstrap';
 import type { BotmuxAttachmentMeta, BotmuxDisplayMode, BotmuxMessage } from '../core/BotmuxPresentation';
 import type { BackgroundRound } from '../core/BackgroundActivity';
-import { activityFeedRound, type BackgroundSeenState, BackgroundSeenStore, buildBackgroundSeenRequest, parseBackgroundSeen, splitBackgroundRounds } from '../core/BackgroundActivity';
+import { activePendingSignalsKey, type ActivePendingSignals, activityFeedRound, type BackgroundSeenState, BackgroundSeenStore, buildBackgroundSeenRequest, compareIsoNano, parseBackgroundSeen, splitBackgroundRounds } from '../core/BackgroundActivity';
 import type { TailBranchSummary, ViewerRole } from '../core/RewindEdit';
 import { isDuplicateMentionContext } from '../core/MentionMenu';
 import type { MentionContextPayload } from '../core/MentionMenu';
@@ -601,6 +601,12 @@ export class ClientModel {
   @Trace mainBackgroundToNotifications: boolean = false;
   @Trace mainBackgroundToNotificationsRev: number = 0;
   @Trace backgroundSeenRev: number = 0;
+  @Trace pendingSignalsRev: number = 0;
+  private rawPendingInteractions: Record<string, Object>[] = [];
+  private rawPendingInteractionsLoaded: boolean = false;
+  private openPlanIdsByConversation: Map<string, Set<string>> = new Map();
+  private publishedPendingSignalsKey: string = '';
+  private mainBackgroundOwnerManager: string = '';
   private readonly backgroundSeenStore: BackgroundSeenStore = new BackgroundSeenStore();
   private readonly mainBackgroundByManager: Map<string, boolean> = new Map();
   private publishedMainBackgroundDetach: boolean = false;
@@ -2139,6 +2145,16 @@ export class ClientModel {
     this.pendingDecisions = [];
     this.personaQuestions = [];
     this.decision = undefined;
+    this.rawPendingInteractions = [];
+    this.rawPendingInteractionsLoaded = this.demo;
+    this.pendingSignalsRev++;
+  }
+  private resetPendingSignalState(isDemo: boolean = false): void {
+    this.rawPendingInteractions = [];
+    this.rawPendingInteractionsLoaded = isDemo;
+    this.openPlanIdsByConversation.clear();
+    this.publishedPendingSignalsKey = '';
+    this.pendingSignalsRev++;
   }
   private async readInteractionSnapshot(): Promise<Record<string, Object>[]> {
     const generation = this.generation, scope = this.scope(), revision = ++this.attentionReadRevision;
@@ -2146,6 +2162,10 @@ export class ClientModel {
     if (revision === this.attentionReadRevision && this.owns(generation, scope)) {
       this.attentionCards = agentAttentionCards(values, this.profile.manager);
       this.attentionOwner = JSON.stringify([generation, scope]);
+      this.rawPendingInteractions = values.slice();
+      this.rawPendingInteractionsLoaded = true;
+      this.pendingSignalsRev++;
+      this.refreshMainBackgroundProjection();
       this.notifyStatusHooks();
     }
     return values;
@@ -2250,6 +2270,8 @@ export class ClientModel {
     this.personaQuestions = next.filter((request: Decision): boolean => isPersonaAskUserQuestion(request, this.selected.kind));
     this.decision = firstBlockingDecision(next, this.selected.kind);
     this.decisionReadyTarget = target;
+    this.pendingSignalsRev++;
+    this.refreshMainBackgroundProjection();
     if (this.transcript?.liveActive || this.transcript?.liveThinking) this.publishMessages();
   }
   async refreshDecisions(): Promise<void> {
@@ -2662,7 +2684,7 @@ export class ClientModel {
     this.resetCollaborationRoles();
     this.clearPendingDecisions();
     this.unresolvedWrites = []; this.operationState = '';
-    if (!keep) { this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.navEditSequence++; this.todayTokens = 0; this.resetWidgetMeetings(); this.questionReadsBook.reset(); this.questionReadsRevision++; this.rosterDefaultId = ''; this.mainId = ''; this.mainMachineId = ''; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.resetUnreadQuietState(); this.resetMainBackgroundState(); this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined; this.publishedImageLimits = {}; this.managers = []; this.pushGradingEnabled = undefined; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; this.hubCompatDetail = ''; if (!this.detached) replyTranslationStore.resetAll(); }
+    if (!keep) { this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.navEditSequence++; this.todayTokens = 0; this.resetWidgetMeetings(); this.questionReadsBook.reset(); this.questionReadsRevision++; this.rosterDefaultId = ''; this.mainId = ''; this.mainMachineId = ''; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.resetUnreadQuietState(); this.resetMainBackgroundState(true); this.resetPendingSignalState(false); this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined; this.publishedImageLimits = {}; this.managers = []; this.pushGradingEnabled = undefined; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; this.hubCompatDetail = ''; if (!this.detached) replyTranslationStore.resetAll(); }
     void this.loadBotmuxDisplayMode();
     if (!keep && previousHub !== this.activeHubKey()) { this.countsViews = {}; this.countsRevision++; }
     this.demo = false; this.demoRepository = undefined;
@@ -3181,7 +3203,7 @@ export class ClientModel {
       this.clearPendingDecisions();
       this.clearDelegatedState();
       this.messages = []; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.offlineQueueItems = []; this.offlineQueueOptIn = false; this.offlineQueueBusy = false; this.detail = ''; this.reply = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.resetWidgetMeetings(); this.questionReadsBook.reset(); this.questionReadsRevision++;
-      this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.continuationInspectorOpen = false; this.continuationWorkbenchTab = 0; this.pendingContinuationDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.resetUnreadQuietState(); this.resetMainBackgroundState(); this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
+      this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.continuationInspectorOpen = false; this.continuationWorkbenchTab = 0; this.pendingContinuationDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.resetUnreadQuietState(); this.resetMainBackgroundState(true); this.resetPendingSignalState(false); this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
       this.todosV2Prefs = defaultClientTodosV2Prefs(); this.labsSeen = null; this.todosV2Saving = false; this.todosV2Error = ''; this.timelineHighlights = false; this.timelineHighlightsSupported = false; this.timelineHighlightsSaving = false; this.timelineHighlightsConflict = false; this.timelineHighlightsError = ''; this.timelineHighlightsEventConversation = ''; this.timelineHighlightsRevision++; this.dictationTranscriptionMode = ''; this.dictationTranscriptionExtension = ''; this.dictationTranscriptionReady = false; this.interjectBackground = false; this.interjectBackgroundSupported = false; this.interjectBackgroundSaving = false; this.interjectBackgroundError = ''; this.interjectBackgroundRevision++; this.assistantSettingsRevision++; this.assistantLabsRevision++; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; this.hubCompatDetail = ''; if (!this.detached) replyTranslationStore.resetAll();
       this.namingAgentKeys = [];
       this.launchDisplayModels.clear();
@@ -3520,6 +3542,38 @@ export class ClientModel {
             }
             if (matched && resInfo.answered_by === 'assistant') {
               this.keepDelegatedAnswer(matched, resInfo.answered_by, resInfo.reason, resInfo.answers);
+            }
+            if (matched) matched.status = 'resolved';
+            this.rawPendingInteractions = this.rawPendingInteractions.filter((item: Record<string, Object>) => {
+              const nested = Wire.object(item, 'interaction');
+              const itemId = Wire.text(item, 'id') || Wire.text(nested, 'id');
+              return itemId !== resolvedId;
+            });
+            this.pendingSignalsRev++;
+            this.refreshMainBackgroundProjection();
+          }
+        }
+        if (type === 'task_plan') {
+          const planObj = Wire.object(data, 'plan');
+          const planId = Wire.text(planObj, 'id') || Wire.text(data, 'plan_id') || Wire.text(data, 'id');
+          const conv = Wire.text(planObj, 'conversation') || Wire.text(data, 'conversation');
+          const planState = Wire.text(planObj, 'state') || Wire.text(data, 'state');
+          if (planId && conv) {
+            let openSet = this.openPlanIdsByConversation.get(conv);
+            let planChanged = false;
+            if (planState === 'open') {
+              if (!openSet) {
+                openSet = new Set<string>();
+                this.openPlanIdsByConversation.set(conv, openSet);
+              }
+              if (!openSet.has(planId)) { openSet.add(planId); planChanged = true; }
+            } else if (planState && openSet && openSet.delete(planId)) {
+              if (openSet.size === 0) this.openPlanIdsByConversation.delete(conv);
+              planChanged = true;
+            }
+            if (planChanged) {
+              this.pendingSignalsRev++;
+              this.refreshMainBackgroundProjection();
             }
           }
         }
@@ -4769,9 +4823,13 @@ export class ClientModel {
     return this.profile.manager || this.collaborationRolesManagerId || this.rosterDefaultId;
   }
 
+  private resolveAssistantManager(explicit: string = ''): string {
+    return (explicit || this.profile.manager || this.rosterDefaultId || '').trim();
+  }
+
   private mainBackgroundScopeKey(owner: string = ''): string {
     const hubId = (this.profile.hubId || this.profile.id || '').trim();
-    const mgr = (owner || this.profile.manager || '').trim();
+    const mgr = this.resolveAssistantManager(owner);
     return hubId && mgr ? hubId + '\u0000' + mgr : '';
   }
 
@@ -4784,31 +4842,146 @@ export class ClientModel {
     }
   }
 
-  private resetMainBackgroundState(): void {
-    const changed = this.mainBackgroundToNotificationsSupported || this.mainBackgroundToNotifications;
+  private resetMainBackgroundState(clearMap: boolean = true): void {
+    const hadMap = clearMap && this.mainBackgroundByManager.size > 0;
+    const changed = this.mainBackgroundToNotificationsSupported ||
+      this.mainBackgroundToNotifications ||
+      this.mainBackgroundOwnerManager !== '' ||
+      hadMap;
     this.mainBackgroundToNotificationsSupported = false;
     this.mainBackgroundToNotifications = false;
+    this.mainBackgroundOwnerManager = '';
+    if (clearMap) this.mainBackgroundByManager.clear();
     if (changed) this.mainBackgroundToNotificationsRev++;
+  }
+
+  recordFeedPlans(conversation: string, planIndex: Record<string, Record<string, Object>>): void {
+    const conv = (conversation || '').trim();
+    if (!conv || !planIndex) return;
+    const keys = Object.keys(planIndex);
+    if (keys.length === 0) return;
+    let openSet = this.openPlanIdsByConversation.get(conv);
+    let changed = false;
+    for (let i = 0; i < keys.length; i++) {
+      const plan = planIndex[keys[i]];
+      if (!plan) continue;
+      const planConv = Wire.text(plan, 'conversation').trim();
+      if (planConv && planConv !== conv) continue;
+      const pid = (Wire.text(plan, 'id') || keys[i]).trim();
+      const state = Wire.text(plan, 'state').trim();
+      if (!pid || !state) continue;
+      if (state === 'open') {
+        if (!openSet) {
+          openSet = new Set<string>();
+          this.openPlanIdsByConversation.set(conv, openSet);
+        }
+        if (!openSet.has(pid)) { openSet.add(pid); changed = true; }
+      } else if (openSet && openSet.delete(pid)) {
+        if (openSet.size === 0) this.openPlanIdsByConversation.delete(conv);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.pendingSignalsRev++;
+      this.refreshMainBackgroundProjection();
+    }
+  }
+
+  activePendingSignalsFor(
+    row: ResourceRow,
+    extraPlanIndex?: Record<string, Record<string, Object>>
+  ): ActivePendingSignals {
+    const sid = row.session || row.id;
+    const rowMgr = this.resolveAssistantManager(row.manager || Wire.text(row.data(), 'manager'));
+    const activeToolUseIds = new Set<string>();
+    const activeInteractionIds = new Set<string>();
+    const activePlanIds = new Set<string>();
+    const sideFold = this.features.includes('sessions_side_fold');
+    for (let i = 0; i < this.rawPendingInteractions.length; i++) {
+      const data = this.rawPendingInteractions[i];
+      const nested = Wire.object(data, 'interaction');
+      const status = Wire.text(data, 'status', Wire.text(nested, 'status'));
+      if (status === 'resolved') continue;
+      const manager = Wire.text(data, 'manager', Wire.text(data, 'manager_id', Wire.text(nested, 'manager', Wire.text(nested, 'manager_id'))));
+      if (manager && rowMgr && manager !== rowMgr) continue;
+      const machine = Wire.text(data, 'machine_id', Wire.text(nested, 'machine_id'));
+      const sessionId = Wire.text(data, 'session_id', Wire.text(nested, 'session_id'));
+      const matchesOwn = (!machine && !sessionId) || (machine === row.machine && sessionId === sid) || (!machine && sessionId === sid);
+      const home = matchesOwn ? undefined : requestHome(data, sideFold);
+      if (!matchesOwn && !(home && home.machine === row.machine && home.session === sid)) continue;
+      const iid = Wire.text(data, 'id', Wire.text(nested, 'id'));
+      if (iid) activeInteractionIds.add(iid);
+      const tid = Wire.text(data, 'tool_use_id', Wire.text(nested, 'tool_use_id'));
+      if (tid) activeToolUseIds.add(tid);
+    }
+    const rowTarget = this.target(row);
+    for (let i = 0; i < this.pendingDecisions.length; i++) {
+      const d = this.pendingDecisions[i];
+      if (d.status === 'resolved') continue;
+      if (this.pendingDecisionTarget !== rowTarget && d.session !== sid) continue;
+      if (d.id) activeInteractionIds.add(d.id);
+      try {
+        const parsed = Wire.parse(d.raw);
+        const tid = Wire.text(parsed, 'tool_use_id');
+        if (tid) activeToolUseIds.add(tid);
+      } catch (_) {}
+    }
+    const storedPlans = this.openPlanIdsByConversation.get(sid);
+    if (storedPlans) {
+      storedPlans.forEach((pid: string) => activePlanIds.add(pid));
+    }
+    if (extraPlanIndex) {
+      const pKeys = Object.keys(extraPlanIndex);
+      for (let i = 0; i < pKeys.length; i++) {
+        const plan = extraPlanIndex[pKeys[i]];
+        if (!plan) continue;
+        const planConv = Wire.text(plan, 'conversation').trim();
+        if (planConv && planConv !== sid) continue;
+        if (Wire.text(plan, 'state') === 'open') {
+          const pid = (Wire.text(plan, 'id') || pKeys[i]).trim();
+          if (pid) activePlanIds.add(pid);
+        }
+      }
+    }
+    for (let i = 0; i < this.todos.length; i++) {
+      const todo = this.todos[i];
+      const tData = todo.data();
+      const tSid = Wire.text(tData, 'conversation', Wire.text(tData, 'session_id'));
+      if (tSid && tSid !== sid) continue;
+      const pid = Wire.text(tData, 'plan_id');
+      if (pid && Wire.text(tData, 'plan_state') === 'open') activePlanIds.add(pid);
+    }
+    const rowData = row.data();
+    const pendingStateUnknown = !this.demo && (
+      !this.rawPendingInteractionsLoaded ||
+      ((Wire.number(rowData, 'pending_interactions') > 0 || row.state === 'needs_you') &&
+        activeInteractionIds.size === 0 && activeToolUseIds.size === 0)
+    );
+    return { activeToolUseIds, activeInteractionIds, activePlanIds, pendingStateUnknown };
   }
 
   mainBackgroundToNotificationsFor(owner: string): boolean {
     if (this.demo) return false;
-    const scopeKey = this.mainBackgroundScopeKey(owner);
+    const targetMgr = this.resolveAssistantManager(owner);
+    if (!targetMgr) return false;
+    const scopeKey = this.mainBackgroundScopeKey(targetMgr);
     if (scopeKey && this.mainBackgroundByManager.has(scopeKey)) {
       return this.mainBackgroundByManager.get(scopeKey) === true;
     }
-    if (owner && this.profile.manager && owner !== this.profile.manager) return false;
-    return this.mainBackgroundToNotificationsSupported && this.mainBackgroundToNotifications;
+    if (this.mainBackgroundOwnerManager && targetMgr === this.mainBackgroundOwnerManager) {
+      return this.mainBackgroundToNotificationsSupported && this.mainBackgroundToNotifications;
+    }
+    return false;
   }
 
   mainBackgroundSeenAt(sessionId: string, managerId: string = ''): string {
     const hubId = this.profile.hubId || this.profile.id;
-    return this.backgroundSeenStore.mainSeenForSession(hubId, managerId || this.profile.manager, sessionId);
+    return this.backgroundSeenStore.mainSeenForSession(hubId, this.resolveAssistantManager(managerId), sessionId);
   }
 
   unseenMainBackgroundCount(sessionId: string, managerId: string = '', timestamps: readonly string[] = []): number {
     const hubId = this.profile.hubId || this.profile.id;
-    return this.backgroundSeenStore.countUnseenTimestamps(hubId, managerId || this.profile.manager, sessionId, timestamps);
+    return this.backgroundSeenStore.countUnseenTimestamps(hubId, this.resolveAssistantManager(managerId), sessionId, timestamps);
   }
 
   async markBackgroundActivitySeen(
@@ -4821,7 +4994,7 @@ export class ClientModel {
     const body = buildBackgroundSeenRequest(surface, observedAt, sessionId);
     if (!body) return false;
     const hubId = this.profile.hubId || this.profile.id;
-    const manager = managerId || this.profile.manager;
+    const manager = this.resolveAssistantManager(managerId);
     const generation = this.generation;
     const scope = this.scope();
     const repo = this.repository;
@@ -4843,20 +5016,50 @@ export class ClientModel {
         managerHeaderMap(manager)
       );
       if (!admits()) return false;
-      const merged = parseBackgroundSeen(Wire.object(result, 'background_seen'));
-      if (merged && hubId) {
-        this.backgroundSeenStore.merge(hubId, manager, merged);
-        this.backgroundSeenRev++;
-      } else if (hubId && surface === 'main' && body.session_id) {
+      const resultManager = Wire.text(result, 'manager').trim();
+      if (manager && resultManager && resultManager !== manager) return false;
+      const parent = this.directoryParent;
+      const syncParent = parent && parent.scope() === this.scope() && parent.profile.hubId === this.profile.hubId;
+      if (Wire.has(result, 'background_seen')) {
+        const merged = parseBackgroundSeen(Wire.object(result, 'background_seen'));
+        if (merged && hubId) {
+          this.backgroundSeenStore.merge(hubId, manager, merged);
+          this.backgroundSeenRev++;
+          if (syncParent && parent) {
+            parent.backgroundSeenStore.merge(hubId, manager, merged);
+            parent.backgroundSeenRev++;
+          }
+        }
+        if (surface === 'main') {
+          const ackTs = body.session_id && merged?.main_seen_by_session ? merged.main_seen_by_session[body.session_id] : '';
+          return Boolean(ackTs && compareIsoNano(ackTs, body.observed_at) >= 0);
+        }
+        const ackTs = merged?.routines_seen_at || '';
+        return Boolean(ackTs && compareIsoNano(ackTs, body.observed_at) >= 0);
+      }
+      if (hubId && surface === 'main' && body.session_id) {
         const fallbackMap: Record<string, string> = {};
         fallbackMap[body.session_id] = body.observed_at;
-        this.backgroundSeenStore.merge(hubId, manager, { main_seen_by_session: fallbackMap });
+        const patch: BackgroundSeenState = { main_seen_by_session: fallbackMap };
+        this.backgroundSeenStore.merge(hubId, manager, patch);
         this.backgroundSeenRev++;
-      } else if (hubId && surface === 'routines') {
-        this.backgroundSeenStore.merge(hubId, manager, { routines_seen_at: body.observed_at });
-        this.backgroundSeenRev++;
+        if (syncParent && parent) {
+          parent.backgroundSeenStore.merge(hubId, manager, patch);
+          parent.backgroundSeenRev++;
+        }
+        return true;
       }
-      return true;
+      if (hubId && surface === 'routines') {
+        const patch: BackgroundSeenState = { routines_seen_at: body.observed_at };
+        this.backgroundSeenStore.merge(hubId, manager, patch);
+        this.backgroundSeenRev++;
+        if (syncParent && parent) {
+          parent.backgroundSeenStore.merge(hubId, manager, patch);
+          parent.backgroundSeenRev++;
+        }
+        return true;
+      }
+      return false;
     } catch (_) {
       return false;
     }
@@ -5103,15 +5306,18 @@ export class ClientModel {
       this.dictationTranscriptionReady = Wire.bool(assistant, 'dictation_transcription_ready');
     }
     const detachSupported = typeof assistant['main_background_to_notifications'] === 'boolean';
-    const mgrKey = Wire.text(assistant, 'manager') || this.profile.manager || '';
+    const mgrKey = this.resolveAssistantManager(Wire.text(assistant, 'manager'));
     const detachScopeKey = this.mainBackgroundScopeKey(mgrKey);
+    let selfDetachChanged = false;
     if (fullSnapshot || Wire.has(assistant, 'main_background_to_notifications') || detachSupported) {
       const nextDetach = detachSupported && assistant['main_background_to_notifications'] === true;
       const prevSupported = this.mainBackgroundToNotificationsSupported;
       const prevDetach = this.mainBackgroundToNotifications;
+      const prevOwner = this.mainBackgroundOwnerManager;
       const prevMapVal = detachScopeKey ? this.mainBackgroundByManager.get(detachScopeKey) : undefined;
       this.mainBackgroundToNotificationsSupported = detachSupported;
       this.mainBackgroundToNotifications = nextDetach;
+      this.mainBackgroundOwnerManager = detachSupported ? mgrKey : '';
       let nextMapVal: boolean | undefined = prevMapVal;
       if (detachSupported && detachScopeKey) {
         this.mainBackgroundByManager.set(detachScopeKey, nextDetach);
@@ -5120,8 +5326,9 @@ export class ClientModel {
         this.mainBackgroundByManager.delete(detachScopeKey);
         nextMapVal = undefined;
       }
-      if (prevDetach !== nextDetach || prevSupported !== detachSupported || prevMapVal !== nextMapVal) {
+      if (prevDetach !== nextDetach || prevSupported !== detachSupported || prevOwner !== this.mainBackgroundOwnerManager || prevMapVal !== nextMapVal) {
         this.mainBackgroundToNotificationsRev++;
+        selfDetachChanged = true;
       }
     }
     let parsedBgSeen: BackgroundSeenState | undefined = undefined;
@@ -5134,10 +5341,14 @@ export class ClientModel {
         this.backgroundSeenRev++;
       }
     }
+    if (selfDetachChanged) {
+      this.refreshMainBackgroundProjection();
+    }
     this.todosV2Prefs = nextPrefs;
     if (nextSeen !== null) this.labsSeen = nextSeen;
     const parent = this.directoryParent;
     if (confirmedEdit && parent && parent.scope() === this.scope() && parent.profile.hubId === this.profile.hubId) {
+      parent.assistantSettingsReadRev++;
       parent.todosV2Prefs = this.todosV2Prefs;
       parent.timelineHighlightsSupported = this.timelineHighlightsSupported;
       parent.timelineHighlights = this.timelineHighlights;
@@ -5152,12 +5363,15 @@ export class ClientModel {
       parent.intelligentUIV1 = this.intelligentUIV1;
       parent.visualAnswersDensitySupported = this.visualAnswersDensitySupported;
       parent.visualAnswersDensity = this.visualAnswersDensity;
+      let parentDetachChanged = false;
       if (fullSnapshot || Wire.has(assistant, 'main_background_to_notifications') || detachSupported) {
         const parentPrevSupported = parent.mainBackgroundToNotificationsSupported;
         const parentPrevDetach = parent.mainBackgroundToNotifications;
+        const parentPrevOwner = parent.mainBackgroundOwnerManager;
         const parentPrevMapVal = detachScopeKey ? parent.mainBackgroundByManager.get(detachScopeKey) : undefined;
         parent.mainBackgroundToNotificationsSupported = this.mainBackgroundToNotificationsSupported;
         parent.mainBackgroundToNotifications = this.mainBackgroundToNotifications;
+        parent.mainBackgroundOwnerManager = this.mainBackgroundOwnerManager;
         let parentNextMapVal: boolean | undefined = parentPrevMapVal;
         if (this.mainBackgroundToNotificationsSupported && detachScopeKey) {
           parent.mainBackgroundByManager.set(detachScopeKey, this.mainBackgroundToNotifications);
@@ -5168,8 +5382,10 @@ export class ClientModel {
         }
         if (parentPrevDetach !== parent.mainBackgroundToNotifications ||
           parentPrevSupported !== parent.mainBackgroundToNotificationsSupported ||
+          parentPrevOwner !== parent.mainBackgroundOwnerManager ||
           parentPrevMapVal !== parentNextMapVal) {
           parent.mainBackgroundToNotificationsRev++;
+          parentDetachChanged = true;
         }
       }
       if (parsedBgSeen && seenHub) {
@@ -5178,6 +5394,9 @@ export class ClientModel {
       }
       if (this.labsSeen !== null) parent.labsSeen = this.labsSeen;
       parent.assistantSettingsRevision++;
+      if (parentDetachChanged) {
+        parent.refreshMainBackgroundProjection();
+      }
     }
   }
   async refreshAssistantSettings(): Promise<Record<string, Object>> {
@@ -6383,6 +6602,11 @@ export class ClientModel {
     if (!this.selected.id || (!this.publishedSource && !this.revisionItems.length)) return;
     this.publishTranscript(this.publishedSource || this.revisionItems, this.turnWorking(), !this.hasMoreMessages, true);
   }
+  private refreshMainBackgroundProjection(): void {
+    if (!this.selected.id || !this.isMainActivityRow(this.selected)) return;
+    if (!this.publishedSource && !this.revisionItems.length) return;
+    this.publishTranscript(this.publishedSource || this.revisionItems, this.turnWorking(), !this.hasMoreMessages, true);
+  }
   private publishTranscript(
     items: readonly TranscriptItem[],
     running: boolean,
@@ -6435,14 +6659,16 @@ export class ClientModel {
       }
     }
     const collaborationRoles = this.chatCollaborationRolesEnabled();
-    const detachMainBg = this.mainBackgroundToNotificationsFor(this.selected.manager);
+    const detachMainBg = this.mainBackgroundToNotificationsFor(this.selected.manager || Wire.text(this.selected.data(), 'manager'));
+    const isMain = this.isMainActivityRow(this.selected);
+    const activeSignals = isMain && detachMainBg ? this.activePendingSignalsFor(this.selected) : undefined;
+    const pendingSignalsKey = activeSignals ? activePendingSignalsKey(activeSignals) : '';
     if (changed || this.publishedRunning !== working || this.publishedCollaborationRoles !== collaborationRoles ||
-      this.publishedMainBackgroundDetach !== detachMainBg) {
+      this.publishedMainBackgroundDetach !== detachMainBg || this.publishedPendingSignalsKey !== pendingSignalsKey) {
       const liveSid = this.selected.session || this.selected.id;
       const historyLegs = this.selected.kind === 'session' ? Wire.rows(this.sessionRow().data(), 'engine_history') : [];
       const activeItems = historyLegs.length ? this.sliceLiveEngineStretch(rawVisible, historyLegs, liveSid) : rawVisible;
-      const isMain = this.isMainActivityRow(this.selected);
-      const projection = isMain ? splitBackgroundRounds(activeItems, running, collaborationRoles, detachMainBg) : undefined;
+      const projection = isMain ? splitBackgroundRounds(activeItems, running, collaborationRoles, detachMainBg, activeSignals) : undefined;
       this.activityOwner = isMain ? this.target() : '';
       this.activityRounds = projection?.rounds || [];
       this.renderedMessages = this.projectMessages(projection?.timeline || activeItems, running);
@@ -6459,6 +6685,7 @@ export class ClientModel {
     this.publishedRunning = working;
     this.publishedCollaborationRoles = collaborationRoles;
     this.publishedMainBackgroundDetach = detachMainBg;
+    this.publishedPendingSignalsKey = pendingSignalsKey;
     this.reconcileMessageCopies();
   }
   private reconcileMessageCopies(): void {
@@ -8804,7 +9031,7 @@ export class ClientModel {
     this.resetCollaborationRoles();
     this.features = []; this.rememberedHubModules = null; this.sidebarConfig = ''; this.navigationSyncStatus = 'localOnly'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.resetWidgetMeetings(); this.questionReadsBook.reset(); this.questionReadsRevision++;
     this.countsViews = {}; this.countsRevision++; this.pushGradingEnabled = undefined;
-    this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = true; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.resetUnreadQuietState(); this.resetMainBackgroundState(); this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined;
+    this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = true; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.resetUnreadQuietState(); this.resetMainBackgroundState(true); this.resetPendingSignalState(true); this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined;
     void this.loadBotmuxDisplayMode();
     this.nextSuggestionsValue = true; this.nextSuggestionsLoaded = true; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
     this.interjectBackground = false; this.interjectBackgroundSupported = false; this.interjectBackgroundSaving = false; this.interjectBackgroundError = ''; this.interjectBackgroundRevision++;

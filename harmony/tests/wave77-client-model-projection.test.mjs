@@ -1,0 +1,468 @@
+import { registerSnapshotTaskpool } from './support/session-snapshot-taskpool.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import { stopClientTimers } from './support/test-resources.mjs';
+
+const backgroundMod = await import('../entry/src/main/ets/core/BackgroundActivity.ts');
+const feedMod = await import('../entry/src/main/ets/core/FeedTailProtocol.ts');
+const { isMeaningfulTime } = await import('../entry/src/main/ets/core/TimeRule.ts');
+const { phoneWhenText } = await import('../entry/src/main/ets/core/PhoneDate.ts');
+
+const strings = new Map();
+const elements = new URL('../entry/src/main/resources/en_US/element/', import.meta.url);
+for (const file of readdirSync(elements).filter((name) => name.endsWith('.json'))) {
+  for (const { name, value } of JSON.parse(readFileSync(new URL(file, elements))).string || []) {
+    strings.set(name, value);
+  }
+}
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === '@kit.ArkTS') return { url: 'w77cm-boundary:' + specifier, shortCircuit: true };
+    if (specifier === '../core/SessionSnapshot' ||
+      (context.parentURL?.endsWith('/SessionSnapshot.ts') && specifier === './TranscriptCache') ||
+      (context.parentURL?.endsWith('/BotmuxSettings.ts') && (specifier === './BotmuxPresentation' || specifier === './UnreadQuietRules')) ||
+      (context.parentURL?.endsWith('/WithdrawnMessages.ts') && specifier === './WireCompatibility') ||
+      (context.parentURL?.endsWith('/BackgroundActivity.ts') && specifier.startsWith('.'))) {
+      const target = specifier.endsWith('.ts') ? specifier : specifier + '.ts';
+      return { url: new URL(target, context.parentURL).href, shortCircuit: true };
+    }
+    if (context.parentURL?.endsWith('/ClientModel.ets')) {
+      if (['./Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext',
+        './ChatDraftStore', './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility', './InteractionDecision',
+        '../core/RequestSource', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents',
+        '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent',
+        '../core/MessageImageGallery', '../core/TranscriptCache', '../core/FeedCacheSync', '../core/BackgroundActivity',
+        '../core/ChatSendFeedback', '../core/DictationLanguage', '../core/HubDictationWire', '../core/UnreadQuietRules', './AgentAttention', './SessionArchive',
+        './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/HubCompat',
+        '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CardReplyPlace',
+        '../core/SideRequest', '../core/WithdrawnMessages', '../core/InterjectionPlacement', '../core/CountsView', '../core/NotificationSettings',
+        '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation',
+        '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover',
+        '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet',
+        '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings',
+        '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery', '../core/PendingWriteSummary', '../core/PhoneInterfaceStyle',
+        '../core/ChatForwardWire', '../core/Markdown'].includes(specifier)) {
+        const base = new URL(specifier, context.parentURL);
+        return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
+      }
+      return { url: 'w77cm-boundary:' + specifier, shortCircuit: true };
+    }
+    if (context.parentURL?.endsWith('/DemoRepository.ets') || context.parentURL?.endsWith('/DemoTransport.ets') ||
+      context.parentURL?.endsWith('/HubRepository.ets') || context.parentURL?.endsWith('/MutationStore.ets')) {
+      if (['./Wire', './TodoViewWire', './IDsWire', './HubRepository', './InteractionDecision', './MutationStore', './DemoTransport', './TaskRouteCompat'].includes(specifier)) {
+        return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
+      }
+      if (['../core/StorageOwnership', '../core/DemoRichMediaFixtures', '../core/ClientLocale', '../core/SupervisionFleet'].includes(specifier)) {
+        return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+      }
+      return { url: 'w77cm-boundary:' + specifier, shortCircuit: true };
+    }
+    if (context.parentURL?.endsWith('/AssistantView.ets') && specifier.startsWith('.')) {
+      const base = new URL(specifier, context.parentURL);
+      return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
+    }
+    if ((context.parentURL?.endsWith('/SessionArchive.ets') || context.parentURL?.endsWith('/SessionRelations.ets') ||
+      context.parentURL?.endsWith('/NavigationContext.ets') || context.parentURL?.endsWith('/ChatDraftStore.ets') ||
+      context.parentURL?.endsWith('/Compatibility.ets')) && specifier === './Wire') {
+      return { url: new URL('./Wire.ets', context.parentURL).href, shortCircuit: true };
+    }
+    if (context.parentURL?.endsWith('/Compatibility.ets') && specifier === '../core/ChatForwardWire') {
+      return { url: new URL('../core/ChatForwardWire.ts', context.parentURL).href, shortCircuit: true };
+    }
+    if (context.parentURL?.endsWith('.ets') &&
+      ['../core/OutboundSenders', '../core/ItemsLoadRecovery', '../core/SupervisionFleet', '../core/ConversationPins', '../core/DriverDescriptor'].includes(specifier)) {
+      return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+    }
+    if ((context.parentURL?.endsWith('/AgentAttention.ets') || context.parentURL?.endsWith('/AgentViews.ets') || context.parentURL?.endsWith('/InteractionDecision.ets')) && specifier.startsWith('.')) {
+      return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+  load(url, context, next) {
+    if (url.startsWith('w77cm-boundary:')) {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `
+          export const hilog = { info() {} };
+          export class HttpFailure extends Error {
+            constructor(status = 0, code = 'request_failed', resultUnknown = false, resultPending = false, userMessage = '',
+              requestId = '', todoId = '', todoTitle = '', todoUrl = '', rawBody = '') {
+              super(code || 'request_failed');
+              Object.assign(this, { status, code, resultUnknown, resultPending, userMessage, requestId, todoId, todoTitle, todoUrl, rawBody });
+            }
+          }
+          export class HubTransport {
+            constructor(config) { this.config = config; }
+            async request(...args) {
+              const byKey = globalThis.__w77cmByKey;
+              const fn = (byKey && byKey.get(this.config?.token)) || globalThis.__w77cmRequest;
+              const res = await fn(...args);
+              return typeof res === 'string' ? res : JSON.stringify(res);
+            }
+            async requestBytes() { throw new Error('unused'); }
+            send() {}
+            close() {}
+          }
+          export class EndpointConfig {
+            constructor(baseUrl = '', hubId = '', token = '', pin = '', managerId = '') {
+              Object.assign(this, { baseUrl, hubId, token, pin, managerId });
+            }
+          }
+          export class LocalStore {
+            data = new Map();
+            revision() { return 0; }
+            accepts() { return true; }
+            async put(k, v) { this.data.set(k, v); }
+            async get(k) { return this.data.get(k) || ''; }
+            async remove(k) { this.data.delete(k); }
+            allowHub() {}
+            async purgeHub() {}
+          }
+          export class CredentialVault {}
+          export class TranscriptModel { async open() {} close() {} }
+          export class SessionWorkspace {}
+          export class SshTunnel { initialize() {} stop() {} async bind() {} async acquire() {} async forget() {} }
+          export class KnowledgeRecording { static async forgetProfile() {} }
+          export const dictationPreference = { choice: 'auto', last: '', load() {}, remember() {} };
+          export const deviceLook = { async forgetHub() {} };
+          export const url = { URL: { parseURL: value => new URL(value) } };
+          export const util = {
+            TextEncoder: class { static create() { return new this(); } encodeInto(v) { return new TextEncoder().encode(v); } },
+            generateRandomUUID: () => crypto.randomUUID(),
+            TextDecoder: { create: () => ({ decodeToString: () => '' }) }
+          };
+          export const bundleManager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ versionCode: 1000000 }) };
+          export const common = {};
+          export const preferences = { async getPreferences() { return { getSync: () => '', putSync() {}, async flush() {} }; } };
+          export const i18n = { getSystemLanguage: () => 'en-US', System: { getSystemLanguage: () => 'en-US', setAppPreferredLanguage() {} } };
+          export const nativeNotifications = { receive() {}, async clear() {}, features() { return ['elicitation']; } };
+          export const nativeLiveView = { async initialize() {}, async syncFromModel() {}, async receiveFleetEvent() {}, async stopNow() {}, setForeground() {} };
+          export const replyTranslationStore = { pauseAll() {}, resumeAll() {}, resetAll() {}, async loadLocalPrefs() {}, toggle() {}, retry() {}, async setDefaultReplyMode() {}, async fetchRemotePrefs() { return { enabled: false, target: 'zh-Hans', mail: true }; }, async saveRemotePrefs() { return true; } };
+          export class ReplyTranslationOwner { constructor(scopeKey = '', callDirect = async () => ({}), deviceId = async () => '') { Object.assign(this, { scopeKey, callDirect, deviceId }); } }
+          export const conversationTopicsStore = { forgetHub() {}, reconnect() {}, invalidate() {} };
+          export class ChatAttachments { static allowHub() {} static async forgetHub() {} static suppressStoredSnapshot() {} static async commitStoredSnapshot() {} }
+          export function clearImagePreviews() {}
+          export function scheduleWidgetSnapshotSync() {}
+          export async function clearWidgetSnapshot() {}
+          export function decodeContinuationState() { return undefined; }
+          export function tr(key) { return key; }
+          export const Strings = { refresh() {}, get(k) { return k; } };
+          export const segment = encodeURIComponent;
+          export const withSourceContext = text => text;
+          export const messageDisplay = text => text;
+          export class IndexedArchiveStore { allowHub() {} hubEpoch() { return 0; } scopeFor(h, m, e = 0) { return JSON.stringify([h, m, e]); } isOpen() { return false; } isScopeCurrent() { return true; } async open() {} async close() {} async purgeHub() {} async clearOnDemo() {} async search() { return []; } async indexConversations() {} async indexMessages() {} async indexKnowledge() {} }
+          export const nativePushKit = { diagnosticsSnapshot() { return { status: 'idle', registered: false, hasToken: false, maskedToken: '', tokenLength: 0, tokenFingerprint: '', lastCheckedAtMs: 0, messageCount: 0 }; }, async inspectToken() { return { status: 'unavailable', registered: false, hasToken: false, maskedToken: '', tokenLength: 0, tokenFingerprint: '', lastCheckedAtMs: 0, messageCount: 0 }; }, getTokenForCopy() { return ''; } };
+          export class PairingTarget {}
+          export const UIPlacementReads = class { connect() {} disconnect() {} async invalidate() {} async patch() {} async retry() {} };
+          export const PrivateUIPlacementReads = class { carrier = ''; connectOwner() {} disconnect() {} async setCarrierAvailable() {} async invalidate() {} async patch() {} async retry() {} };
+          export const UI_PLACEMENTS_FEATURE = 'ui_placements_v1';
+          export function publicPlacementAccess() { return false; }
+          export function conversationHeaderPatch() {}
+          export function conversationPlacementPatch() {}
+          export function conversationPlacementReset() {}
+          export function composerModelVariantPatch() {}
+          export function secondaryPlacementPatch() {}
+          export function secondaryPlacementReset() {}
+          export function savedPromptPlacementPatch() {}
+          export function savedPromptPlacementReset() {}
+          export function savedPromptsConcernsManager() { return false; }
+          export function collaborationRoleDispatchSupported() { return false; }
+          export function readCollaborationRoles() { return null; }
+          export function saveCollaborationRole() { return null; }
+          export function deleteCollaborationRole() { return null; }
+          export function isDuplicateMentionContext() { return false; }
+          export function parseBranchGroup() { return null; }
+          export function extractAssistantReplyFiles() { return []; }
+          export function liftedMessageWords() { return ''; }
+          export function markdownVisibleText() { return ''; }
+          export function parseMarkdown() { return []; }
+          export class AssistantViewModel { static forgetProfile() {} }
+          export const chatTrace = { mark() {}, event() {} };
+          export function parseReplyTokenUsage() { return null; }
+          export class SnapshotIndexCache { clear() {} get() { return undefined; } }
+          export function applyOptimisticArchivedToRows(rows) { return rows; }
+          export function canDeleteSessionRecord() { return false; }
+          export function acceptConversationTrayRecord() {}
+          export function parseConversationTrayRecord() { return null; }
+          export function isDeletedConversation(d) { return d?.deleted === true; }
+          export function resolveVisualAnswersDensity() { return 'auto'; }
+          export class HubProfile { constructor(id = '', name = '', baseUrl = '') { Object.assign(this, { id, name, baseUrl, hubId: id, manager: '', addresses: [], manualAddressOrder: false, viaAddresses: [], pin: '' }); } }
+          export class Pairing { static async selectRoutes() { return { winner: null, attempts: [] }; } }
+          export class PersonalTodoRequest {}
+          export class UIPlacementPatch {}
+          export class ConfidentialVault { probeCapability() { return {}; } async remove() {} async redactForLocalInference(_h, t) { return { redactedText: t, redactionCount: 0, categories: [] }; } }
+          export class LocalAiBridge { allowHub() {} async initialize() {} async release() {} async purgeHub() {} async indexImage() { return false; } async searchImages() { return []; } async answerFromArchive() { return {}; } getDiagnostics() { return {}; } }
+          export const deviceFeatures = {};
+          export const phoneInterfaceStyleID = () => 'default';
+          export const storedPhoneInterfaceStyle = () => 'default';
+          export class TodoRead { change = 0; }
+          export const UI_PLACEMENTS_SYNC_INTERVAL_MS = 0;
+        `
+      };
+    }
+    if (url.endsWith('.ets')) {
+      const source = readFileSync(new URL(url), 'utf8')
+        .replace(/@ObservedV2\s*/g, '')
+        .replace(/@Trace\s+/g, '')
+        .replace(/@Computed\s+/g, '');
+      return { format: 'module', source: stripTypeScriptTypes(source), shortCircuit: true };
+    }
+    return next(url, context);
+  }
+});
+registerSnapshotTaskpool();
+
+const { ResourceRow, Wire } = await import('../entry/src/main/ets/models/Wire.ets');
+const { reconcileBoundRows } = await import('../entry/src/main/ets/models/RowBinding.ets');
+const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
+const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
+const { EndpointConfig, HubProfile, LocalStore } = await import('w77cm-boundary:../platform/HubTransport');
+
+let nextModelTok = 1;
+globalThis.__w77cmByKey = new Map();
+function createModel(hubId, manager, transportFn) {
+  const tok = 'tok-' + (nextModelTok++);
+  globalThis.__w77cmByKey.set(tok, transportFn);
+  globalThis.__w77cmRequest = transportFn;
+  const model = new ClientModel();
+  const profile = new HubProfile(hubId, hubId, 'https://hub.example');
+  profile.hubId = hubId;
+  profile.manager = manager;
+  model.profile = profile;
+  model.local = new LocalStore();
+  model.connected = true;
+  model.demo = false;
+  model.repository = new HubRepository(new EndpointConfig('https://hub.example', hubId, tok, 'pin', manager));
+  return model;
+}
+
+function makeMainRow(id = 'main-1', machine = 'mac-1', manager = 'mgr-a') {
+  const row = ResourceRow.from({ id, session: id, machine, manager, title: 'Main', role: 'main' }, 'conversation');
+  row.manager = manager;
+  row.machine = machine;
+  return row;
+}
+
+function createActivityPage(model, row) {
+  const text = readFileSync(new URL('../entry/src/main/ets/components/PhoneBackgroundActivity.ets', import.meta.url), 'utf8');
+  const plain = text.slice(text.indexOf('const VERDICT_LABELS'))
+    .replace(/^  (?:@Builder (\w+)|build)\([^\n]*\) \{[\s\S]*?^  \}$/gm, '')
+    .replace(/@Monitor\([^\n]*\)/g, '')
+    .replace(/@(ComponentV2|Require|Param|Event|Local|Computed|Builder)\b\s*/g, '')
+    .replace('export struct PhoneBackgroundActivity', 'class PhoneBackgroundActivity');
+  const bindings = {
+    ...backgroundMod, ...feedMod, conversationFeedPath: feedMod.buildConversationFeedPath,
+    Wire, ResourceRow, reconcileBoundRows, isMeaningfulTime, phoneWhenText,
+    nativeEnvironment: { reduceMotion: true }, Haptics: { tap() {} },
+    Motion: { layout() {}, run(_c, _m, fn) { fn(); } },
+    tr: (k) => strings.get(k) ?? k,
+    Tokens: new Proxy({}, { get: () => () => 0 }), Colors: {}, HorizontalAlign: {}, TextAlign: {}, FontWeight: {}
+  };
+  const Page = new Function(...Object.keys(bindings), stripTypeScriptTypes(plain, { mode: 'transform' }) + '\nreturn PhoneBackgroundActivity;')(...Object.values(bindings));
+  return Object.assign(new Page(), { model, row, getUIContext: () => undefined });
+}
+
+test('R2-01 & R2-02: real ClientModel projection gates on pendingStateUnknown, active interaction/tool/plan, and reprojects on WS resolution', async () => {
+  const model = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const mainRow = makeMainRow('main-1', 'mac-1', 'mgr-a');
+    model.mainId = 'main-1';
+    model.mainMachineId = 'mac-1';
+    model.selected = mainRow;
+    model.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+
+    const patrolWithInteraction = [
+      {
+        id: 'ai1',
+        role: 'user',
+        kind: 'text',
+        text: 'patrol check',
+        ts: '2026-12-20T05:00:00Z',
+        source: { kind: 'patrol', title: 'Health', push: 'asked' }
+      },
+      {
+        id: 'ai2',
+        role: 'assistant',
+        kind: 'text',
+        interaction_id: 'int-42',
+        text: 'waiting on owner',
+        ts: '2026-12-20T05:00:01Z'
+      }
+    ];
+
+    // Before readInteractionSnapshot(), pendingStateUnknown keeps round inline!
+    model.publishTranscript(patrolWithInteraction, false, true, true);
+    assert.equal(model.activityRounds.length, 0, 'unknown pending state must keep round inline');
+
+    // Load authoritative pending snapshot containing int-42 -> still inline
+    model.repository.decisions = async () => [{ id: 'int-42', machine_id: 'mac-1', session_id: 'main-1', manager: 'mgr-a', status: 'open' }];
+    await model.readInteractionSnapshot();
+    assert.equal(model.activityRounds.length, 0, 'active interaction int-42 must keep round inline');
+
+    // Resolve int-42 via WS event WITHOUT any transcript mutation -> immediately detaches!
+    model.event(JSON.stringify({ type: 'interaction_resolved', id: 'int-42' }));
+    assert.equal(model.activityRounds.length, 1, 'resolved interaction must immediately reproject and detach');
+    assert.equal(model.activityRounds[0].detachCategory, 'patrol');
+
+    // Open task_plan via feed index keeps round inline; WS closed state detaches!
+    const planItems = [
+      {
+        id: 'pl1',
+        role: 'user',
+        kind: 'text',
+        text: 'patrol plan',
+        source: { kind: 'patrol', title: 'Health', push: 'asked' }
+      },
+      { id: 'pl2', role: 'assistant', kind: 'tool_use', tool_use_id: 'tu-pl', tool_name: 'task_plan', tool_input: {} },
+      { id: 'pl3', role: 'user', kind: 'tool_result', tool_use_id: 'tu-pl', text: '{"plan_id":"plan-9","state":"started"}' }
+    ];
+    model.publishTranscript(planItems, false, true, true);
+    assert.equal(model.activityRounds.length, 1);
+    model.recordFeedPlans('main-1', { 'plan-9': { id: 'plan-9', conversation: 'main-1', state: 'open' } });
+    assert.equal(model.activityRounds.length, 0, 'open plan-9 must keep round inline');
+    model.event(JSON.stringify({ type: 'task_plan', plan: { id: 'plan-9', conversation: 'main-1', state: 'done' } }));
+    assert.equal(model.activityRounds.length, 1, 'closed plan-9 must immediately detach');
+  } finally {
+    stopClientTimers(model);
+  }
+});
+
+test('R2-05, R2-06, R2-07: managerless isolation, A->B->A & A->demo->A reset, and idle open chat live reprojection', async () => {
+  const model = createModel('hub-a', '', async () => ({}));
+  try {
+    // R2-05: Managerless profile with rosterDefaultId 'A' opts in A; unknown manager B stays false!
+    model.rosterDefaultId = 'A';
+    model.acceptAssistantSettings({ manager: 'A', main_background_to_notifications: true }, false, true);
+    assert.equal(model.mainBackgroundToNotificationsFor('A'), true);
+    assert.equal(model.mainBackgroundToNotificationsFor('B'), false, 'unknown manager B must stay default-off');
+
+    // R2-06: A -> B -> A clears mainBackgroundByManager (no stale opt-in revival)
+    model.resetMainBackgroundState(true);
+    assert.equal(model.mainBackgroundToNotificationsFor('A'), false);
+
+    // R2-06: A -> demo -> A also clears mainBackgroundByManager
+    model.acceptAssistantSettings({ manager: 'A', main_background_to_notifications: true }, false, true);
+    assert.equal(model.mainBackgroundToNotificationsFor('A'), true);
+    model.demo = true;
+    assert.equal(model.mainBackgroundToNotificationsFor('A'), false);
+    model.resetMainBackgroundState(true);
+    model.demo = false;
+    assert.equal(model.mainBackgroundToNotificationsFor('A'), false);
+
+    // R2-07: Idle open Main Chat reprojects immediately on confirmed enable AND disable without transcript event
+    model.profile.manager = 'A';
+    const mainRow = makeMainRow('main-1', 'mac-1', 'A');
+    model.mainId = 'main-1';
+    model.mainMachineId = 'mac-1';
+    model.selected = mainRow;
+    model.rawPendingInteractionsLoaded = true;
+    const patrol = [
+      { id: 'p1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', title: 'P', push: 'asked' } },
+      { id: 'p2', role: 'assistant', kind: 'text', text: 'ok' }
+    ];
+    model.publishTranscript(patrol, false, true, true);
+    assert.equal(model.activityRounds.length, 0);
+    model.acceptAssistantSettings({ manager: 'A', main_background_to_notifications: true }, true, false);
+    assert.equal(model.activityRounds.length, 1, 'confirmed enable must reproject idle open chat');
+    model.acceptAssistantSettings({ manager: 'A', main_background_to_notifications: false }, true, false);
+    assert.equal(model.activityRounds.length, 0, 'confirmed disable must immediately restore inline round');
+  } finally {
+    stopClientTimers(model);
+  }
+});
+
+test('R2-08: pre-edit parent refreshAssistantSettings GET cannot overwrite confirmed child propagation', async () => {
+  let resolveParentGet;
+  const parentGetP = new Promise((r) => { resolveParentGet = r; });
+  const parent = createModel('hub-1', 'mgr-a', async () => parentGetP);
+  const child = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    child.directoryParent = parent;
+    const mainRow = makeMainRow('main-1', 'mac-1', 'mgr-a');
+    parent.mainId = 'main-1';
+    parent.mainMachineId = 'mac-1';
+    parent.selected = mainRow;
+    parent.rawPendingInteractionsLoaded = true;
+    parent.publishTranscript([
+      { id: 'p1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', title: 'P', push: 'asked' } },
+      { id: 'p2', role: 'assistant', kind: 'text', text: 'ok' }
+    ], false, true, true);
+
+    // Start parent GET before child PUT confirms
+    const getTask = parent.refreshAssistantSettings();
+    // Child confirms PUT true and propagates to parent (must fence parent.assistantSettingsReadRev!)
+    child.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, true, false);
+    assert.equal(parent.mainBackgroundToNotificationsFor('mgr-a'), true);
+    assert.equal(parent.activityRounds.length, 1);
+
+    // Now stale pre-edit parent GET resolves with false -> must be ignored!
+    resolveParentGet({ manager: 'mgr-a', main_background_to_notifications: false });
+    await getTask;
+    assert.equal(parent.mainBackgroundToNotificationsFor('mgr-a'), true, 'stale parent GET must not clobber confirmed child edit');
+    assert.equal(parent.activityRounds.length, 1);
+  } finally {
+    stopClientTimers(parent);
+    stopClientTimers(child);
+  }
+});
+
+test('R2-09 & R2-10: strict seen acknowledgment, manager mismatch rejection, and stale-ticket markAllSeen recovery', async () => {
+  let seenResponder = async () => ({});
+  const model = createModel('hub-1', 'mgr-a', async (path, method) => {
+    if (String(path).includes('/notifications/seen')) return seenResponder(method, path);
+    return { items: [], older_cursor: '' };
+  });
+  try {
+    // R2-09a: Response with background_seen lacking requested session must return false
+    seenResponder = async () => ({ background_seen: { main_seen_at: '2026-12-20T05:00:00Z' } });
+    assert.equal(await model.markBackgroundActivitySeen('main', '2026-12-20T05:00:00Z', 'main-1', 'mgr-a'), false);
+    assert.equal(model.mainBackgroundSeenAt('main-1', 'mgr-a'), '');
+
+    // R2-09b: Response with mismatched manager must be rejected before merging
+    seenResponder = async () => ({ manager: 'mgr-b', background_seen: { main_seen_by_session: { 'main-1': '2026-12-20T05:00:00Z' } } });
+    assert.equal(await model.markBackgroundActivitySeen('main', '2026-12-20T05:00:00Z', 'main-1', 'mgr-a'), false);
+    assert.equal(model.mainBackgroundSeenAt('main-1', 'mgr-a'), '');
+
+    // R2-09c: Matching manager + session ack succeeds
+    seenResponder = async () => ({ manager: 'mgr-a', background_seen: { main_seen_by_session: { 'main-1': '2026-12-20T05:00:00Z' } } });
+    assert.equal(await model.markBackgroundActivitySeen('main', '2026-12-20T05:00:00Z', 'main-1', 'mgr-a'), true);
+    assert.equal(model.mainBackgroundSeenAt('main-1', 'mgr-a'), '2026-12-20T05:00:00Z');
+
+    // R2-10: PhoneBackgroundActivity.markAllSeen surfaces failure, clears markingSeen even across ticket replacement
+    const row = makeMainRow('main-2', 'mac-1', 'mgr-a');
+    model.mainActivityRow = () => row;
+    model.readActivityTranscript = (_row, publish) => ({
+      open: async () => publish([{ id: 'r1', role: 'user', kind: 'text', text: 'patrol', ts: '2026-12-20T06:00:00Z', source: { kind: 'patrol', push: 'asked' } }], false),
+      close() {},
+      older: async () => {}
+    });
+    model.repo = () => ({ todos: async () => [], call: async (path) => seenResponder('POST', path) });
+    model.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+    model.rawPendingInteractionsLoaded = true;
+    const page = createActivityPage(model, row);
+    await page.load();
+    seenResponder = async () => { throw new Error('network'); };
+    page.markAllSeen();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(page.error, 'failed');
+    assert.equal(page.markingSeen, false);
+
+    // Mid-flight ticket invalidation still clears markingSeen (Rev B P2 #4)
+    let releaseSeen;
+    const delayedSeen = new Promise((r) => { releaseSeen = r; });
+    seenResponder = async () => delayedSeen;
+    page.error = '';
+    page.markAllSeen();
+    assert.equal(page.markingSeen, true);
+    page.ticket++; // simulate ticket replacement without load() clearing the old request's finally
+    releaseSeen({ background_seen: { main_seen_by_session: { 'main-2': '2026-12-20T06:00:00Z' } } });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(page.markingSeen, false, 'markingSeen must reset even if ticket was invalidated mid-flight');
+  } finally {
+    stopClientTimers(model);
+  }
+});
