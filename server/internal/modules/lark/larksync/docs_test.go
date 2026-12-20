@@ -278,14 +278,14 @@ func TestFullRunReadsDocumentsBeforeChatsAndSharesTheBudget(t *testing.T) {
 		clk.advance(time.Minute)
 		text := "chatter"
 		if n == 1 {
-			text = "notes: https://tenant.feishu.cn/minutes/obcnM1"
+			text = "notes: https://tenant.feishu.cn/minutes/obcnM10000000000"
 		}
 		id := "om_" + strconv.Itoa(int(n))
 		writeData(w, map[string]any{"items": []any{textMsg(id, "oc_busy", "ou_peer", text, testNow.Add(-24*time.Hour+time.Duration(n)*time.Minute))},
 			"has_more": true, "page_token": "p" + strconv.Itoa(int(n)+1)})
 	})
-	p.data("/open-apis/minutes/v1/minutes/obcnM1", map[string]any{"minute": map[string]any{"title": "Standup", "create_time": msgTime(testNow.Add(-2 * time.Hour)), "url": "https://tenant.feishu.cn/minutes/obcnM1"}})
-	p.handle("/open-apis/minutes/v1/minutes/obcnM1/transcript", func(w http.ResponseWriter, _ *http.Request) {
+	p.data("/open-apis/minutes/v1/minutes/obcnM10000000000", map[string]any{"minute": map[string]any{"title": "Standup", "create_time": msgTime(testNow.Add(-2 * time.Hour)), "url": "https://tenant.feishu.cn/minutes/obcnM10000000000"}})
+	p.handle("/open-apis/minutes/v1/minutes/obcnM10000000000/transcript", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("Speaker 1: hello\n"))
 	})
 
@@ -299,7 +299,7 @@ func TestFullRunReadsDocumentsBeforeChatsAndSharesTheBudget(t *testing.T) {
 	if !docsBeforeChats.Load() {
 		t.Error("the chats were read before Drive and the wiki")
 	}
-	for _, key := range []string{larksyncwire.KeyDoc + "dox000000000004xxxxxxxxxxxx", larksyncwire.KeyDoc + "doxM", larksyncwire.KeyMinute + "obcnM1"} {
+	for _, key := range []string{larksyncwire.KeyDoc + "dox000000000004xxxxxxxxxxxx", larksyncwire.KeyDoc + "doxM", larksyncwire.KeyMinute + "obcnM10000000000"} {
 		if d, ok := docByKey(res.Docs, key); !ok || d.Body == "" {
 			t.Errorf("%s = %+v (found %v), want read despite the chat backlog", key, d, ok)
 		}
@@ -503,15 +503,15 @@ func TestMinutesFromAMessageLink(t *testing.T) {
 	b := binding(f, "primary~a1", larksyncwire.TierFull)
 	f.data("/open-apis/im/v1/chats", map[string]any{"items": []any{map[string]any{"chat_id": "oc_a"}}})
 	f.data("/open-apis/im/v1/messages", map[string]any{"items": []any{
-		textMsg("om_1", "oc_a", "ou_peer", "notes: https://tenant.feishu.cn/minutes/obcnM1.", testNow.Add(-time.Hour)),
+		textMsg("om_1", "oc_a", "ou_peer", "notes: https://tenant.feishu.cn/minutes/obcnM10000000000.", testNow.Add(-time.Hour)),
 	}})
 	emptySearch(f)
 	f.data("/open-apis/drive/v1/files", map[string]any{"files": []any{
-		map[string]any{"token": "obcnM2", "name": "Standup", "type": "minutes", "url": "https://tenant.feishu.cn/minutes/obcnM2", "modified_time": secs(testNow.Add(-time.Hour))},
+		map[string]any{"token": "obcnM20000000000", "name": "Standup", "type": "minutes", "url": "https://tenant.feishu.cn/minutes/obcnM20000000000", "modified_time": secs(testNow.Add(-time.Hour))},
 	}})
 	f.data("/open-apis/wiki/v2/spaces", map[string]any{"items": []any{}})
 	created := testNow.Add(-2 * time.Hour)
-	for _, tok := range []string{"obcnM1", "obcnM2"} {
+	for _, tok := range []string{"obcnM10000000000", "obcnM20000000000"} {
 		f.data("/open-apis/minutes/v1/minutes/"+tok, map[string]any{"minute": map[string]any{"title": "Meeting " + tok, "create_time": msgTime(created), "url": "https://tenant.feishu.cn/minutes/" + tok}})
 		f.handle("/open-apis/minutes/v1/minutes/"+tok+"/transcript", func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Query().Get("need_speaker") != "true" || r.URL.Query().Get("file_format") != "txt" {
@@ -525,14 +525,14 @@ func TestMinutesFromAMessageLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m1, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnM1")
-	if !ok || m1.Kind != "meetings" || m1.ObjType != "minutes" || m1.Body != "Speaker 1: hello" || m1.Revision != created.Unix() || m1.Title != "Meeting obcnM1" {
+	m1, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnM10000000000")
+	if !ok || m1.Kind != "meetings" || m1.ObjType != "minutes" || m1.Body != "Speaker 1: hello" || m1.Revision != created.Unix() || m1.Title != "Meeting obcnM10000000000" {
 		t.Fatalf("minute 1 = %+v (docs %+v)", m1, res.Docs)
 	}
 	if got := entries(m1.Sources); !slices.Equal(got, []string{b.Key + "/message_link"}) {
 		t.Errorf("minute 1 sources = %v", got)
 	}
-	m2, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnM2")
+	m2, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnM20000000000")
 	if !ok || !slices.Equal(entries(m2.Sources), []string{b.Key + "/drive"}) {
 		t.Errorf("minute 2 = %+v", m2)
 	}
@@ -573,9 +573,9 @@ func TestLinkedCloudDocsInMessages(t *testing.T) {
 	}
 	shareText := "Cloud docs shared:\n" +
 		"1. https://my.feishu.cn/docx/dox000000000050xxxxxxxxxxxx，请查收\n" +
-		"2. https://my.feishu.cn/file/boxMd1\n" +
-		"3. https://my.feishu.cn/file/boxTxt1\n" +
-		"4. https://my.feishu.cn/file/boxPdf1\n" +
+		"2. https://my.feishu.cn/file/boxMd10000000000\n" +
+		"3. https://my.feishu.cn/file/boxTxt1000000000\n" +
+		"4. https://my.feishu.cn/file/boxPdf1000000000\n" +
 		"5. https://my.feishu.cn/sheets/sht000000000006xxxxxxx?sheet=s1\n" +
 		"6. https://my.feishu.cn/base/bsc000000000001xxxxxxxxxxxx\n" +
 		"7. https://my.feishu.cn/wiki/wik000000000013xxxxxxxxxxxx\n"
@@ -609,9 +609,9 @@ func TestLinkedCloudDocsInMessages(t *testing.T) {
 		all := map[string]map[string]any{
 			"dox000000000050xxxxxxxxxxxx": {"doc_token": "dox000000000050xxxxxxxxxxxx", "doc_type": "docx", "title": "Shared Report", "latest_modify_time": edited, "url": "https://my.feishu.cn/docx/dox000000000050xxxxxxxxxxxx"},
 			"dox000000000008xxxxxxxxxxxx": {"doc_token": "dox000000000008xxxxxxxxxxxx", "doc_type": "docx", "title": "Card Doc", "latest_modify_time": edited, "url": "https://my.feishu.cn/docx/dox000000000008xxxxxxxxxxxx"},
-			"boxMd1":                      {"doc_token": "boxMd1", "doc_type": "file", "title": "summary.md", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxMd1"},
-			"boxTxt1":                     {"doc_token": "boxTxt1", "doc_type": "file", "title": "notes.TXT", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxTxt1"},
-			"boxPdf1":                     {"doc_token": "boxPdf1", "doc_type": "file", "title": "slides.pdf", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxPdf1"},
+			"boxMd10000000000":            {"doc_token": "boxMd10000000000", "doc_type": "file", "title": "summary.md", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxMd10000000000"},
+			"boxTxt1000000000":            {"doc_token": "boxTxt1000000000", "doc_type": "file", "title": "notes.TXT", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxTxt1000000000"},
+			"boxPdf1000000000":            {"doc_token": "boxPdf1000000000", "doc_type": "file", "title": "slides.pdf", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxPdf1000000000"},
 			"sht000000000006xxxxxxx":      {"doc_token": "sht000000000006xxxxxxx", "doc_type": "sheet", "title": "Metrics", "latest_modify_time": edited, "url": "https://my.feishu.cn/sheets/sht000000000006xxxxxxx"},
 			"bsc000000000001xxxxxxxxxxxx": {"doc_token": "bsc000000000001xxxxxxxxxxxx", "doc_type": "bitable", "title": "Tracker", "latest_modify_time": edited, "url": "https://my.feishu.cn/base/bsc000000000001xxxxxxxxxxxx"},
 		}
@@ -644,10 +644,10 @@ func TestLinkedCloudDocsInMessages(t *testing.T) {
 			}}},
 		}})
 	}
-	f.handle("/open-apis/drive/v1/files/boxMd1/download", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/drive/v1/files/boxMd10000000000/download", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("\xef\xbb\xbf# Daily Notes\n\nAll good.\n"))
 	})
-	f.handle("/open-apis/drive/v1/files/boxTxt1/download", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/drive/v1/files/boxTxt1000000000/download", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("plain text line"))
 	})
 	f.data("/open-apis/sheets/v3/spreadsheets/sht000000000006xxxxxxx/sheets/query", map[string]any{"sheets": []any{
@@ -685,19 +685,19 @@ func TestLinkedCloudDocsInMessages(t *testing.T) {
 	if !ok || dw.Body != "wiki docx body" || !slices.Equal(dw.Aliases, []string{"wik000000000013xxxxxxxxxxxx"}) || !slices.Equal(entries(dw.Sources), []string{b.Key + "/message_link"}) {
 		t.Fatalf("doxWiki1 = %+v", dw)
 	}
-	md, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"boxMd1")
+	md, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"boxMd10000000000")
 	if !ok || md.ObjType != "file" || md.Title != "summary.md" || md.Body != "# Daily Notes\n\nAll good." || md.Note != "" {
-		t.Fatalf("boxMd1 = %+v", md)
+		t.Fatalf("boxMd10000000000 = %+v", md)
 	}
-	txt, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"boxTxt1")
+	txt, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"boxTxt1000000000")
 	if !ok || txt.Body != "plain text line" {
-		t.Fatalf("boxTxt1 = %+v", txt)
+		t.Fatalf("boxTxt1000000000 = %+v", txt)
 	}
-	pdf, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"boxPdf1")
+	pdf, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"boxPdf1000000000")
 	if !ok || pdf.ObjType != "file" || pdf.Title != "slides.pdf" || pdf.Body != "" || !strings.Contains(pdf.Note, "non-text") {
-		t.Fatalf("boxPdf1 = %+v", pdf)
+		t.Fatalf("boxPdf1000000000 = %+v", pdf)
 	}
-	if n := f.count("/open-apis/drive/v1/files/boxPdf1/download"); n != 0 {
+	if n := f.count("/open-apis/drive/v1/files/boxPdf1000000000/download"); n != 0 {
 		t.Errorf("non-text pdf was downloaded %d times", n)
 	}
 	sh, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"sht000000000006xxxxxxx")
@@ -710,7 +710,7 @@ func TestLinkedCloudDocsInMessages(t *testing.T) {
 	}
 
 	// Second run with the same revisions: deduplicated by obj_token + revision, zero downloads repeated.
-	mdBefore := f.count("/open-apis/drive/v1/files/boxMd1/download")
+	mdBefore := f.count("/open-apis/drive/v1/files/boxMd10000000000/download")
 	blocksBefore := f.count("/open-apis/docx/v1/documents/dox000000000050xxxxxxxxxxxx/blocks")
 	res2, err := s.Run(t.Context(), b, staticToken("user-tok"), nil, idx)
 	if err != nil {
@@ -719,7 +719,7 @@ func TestLinkedCloudDocsInMessages(t *testing.T) {
 	if len(res2.Docs) != 0 {
 		t.Fatalf("second run emitted duplicate docs: %+v", res2.Docs)
 	}
-	if f.count("/open-apis/drive/v1/files/boxMd1/download") != mdBefore || f.count("/open-apis/docx/v1/documents/dox000000000050xxxxxxxxxxxx/blocks") != blocksBefore {
+	if f.count("/open-apis/drive/v1/files/boxMd10000000000/download") != mdBefore || f.count("/open-apis/docx/v1/documents/dox000000000050xxxxxxxxxxxx/blocks") != blocksBefore {
 		t.Errorf("unchanged linked docs were re-downloaded")
 	}
 
@@ -753,9 +753,9 @@ func TestLinkedCloudDocsUnreadableRecordedWithoutBlocking(t *testing.T) {
 	f.data("/open-apis/im/v1/messages", map[string]any{"items": []any{
 		textMsg("om_1", "oc_dm", "ou_peer",
 			"1. https://my.feishu.cn/docx/dox000000000003xxxxxxxxxxxx\n"+
-				"2. https://my.feishu.cn/file/boxNoExport\n"+
+				"2. https://my.feishu.cn/file/boxNoExport00000\n"+
 				"3. https://my.feishu.cn/wiki/wik000000000002xxxxxxxxxxxx\n"+
-				"4. https://my.feishu.cn/file/boxHuge\n"+
+				"4. https://my.feishu.cn/file/boxHuge000000000\n"+
 				"5. https://my.feishu.cn/docx/dox000000000039xxxxxxxxxxxx",
 			testNow.Add(-10*time.Minute)),
 	}})
@@ -768,8 +768,8 @@ func TestLinkedCloudDocsUnreadableRecordedWithoutBlocking(t *testing.T) {
 	f.handle("/open-apis/drive/v1/metas/batch_query", func(w http.ResponseWriter, _ *http.Request) {
 		writeData(w, map[string]any{
 			"metas": []any{
-				map[string]any{"doc_token": "boxNoExport", "doc_type": "file", "title": "secret.md", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxNoExport"},
-				map[string]any{"doc_token": "boxHuge", "doc_type": "file", "title": "huge.txt", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxHuge"},
+				map[string]any{"doc_token": "boxNoExport00000", "doc_type": "file", "title": "secret.md", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxNoExport00000"},
+				map[string]any{"doc_token": "boxHuge000000000", "doc_type": "file", "title": "huge.txt", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxHuge000000000"},
 				map[string]any{"doc_token": "dox000000000039xxxxxxxxxxxx", "doc_type": "docx", "title": "Readable Doc", "latest_modify_time": edited, "url": "https://my.feishu.cn/docx/dox000000000039xxxxxxxxxxxx"},
 			},
 			"failed_list": []any{
@@ -799,10 +799,10 @@ func TestLinkedCloudDocsUnreadableRecordedWithoutBlocking(t *testing.T) {
 	f.handle("/open-apis/docx/v1/documents/dox000000000003xxxxxxxxxxxx/raw_content", func(w http.ResponseWriter, _ *http.Request) {
 		writeCode(w, http.StatusForbidden, 1770032, "forbidden")
 	})
-	f.handle("/open-apis/drive/v1/files/boxNoExport/download", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/drive/v1/files/boxNoExport00000/download", func(w http.ResponseWriter, _ *http.Request) {
 		writeCode(w, http.StatusForbidden, 1061004, "export disabled")
 	})
-	f.handle("/open-apis/drive/v1/files/boxHuge/download", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/drive/v1/files/boxHuge000000000/download", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", "99999999")
 		w.WriteHeader(http.StatusOK)
 	})
@@ -823,9 +823,9 @@ func TestLinkedCloudDocsUnreadableRecordedWithoutBlocking(t *testing.T) {
 	}
 	for _, want := range []struct{ key, substr string }{
 		{larksyncwire.KeyDoc + "dox000000000003xxxxxxxxxxxx", "forbidden"},
-		{larksyncwire.KeyDoc + "boxNoExport", "export disabled"},
+		{larksyncwire.KeyDoc + "boxNoExport00000", "export disabled"},
 		{larksyncwire.KeyDoc + "wik000000000002xxxxxxxxxxxx", "permission denied"},
-		{larksyncwire.KeyDoc + "boxHuge", "too large"},
+		{larksyncwire.KeyDoc + "boxHuge000000000", "too large"},
 	} {
 		d, ok := docByKey(res.Docs, want.key)
 		if !ok || d.Revision != 0 || d.Body != "" || !strings.Contains(d.Note, want.substr) {
@@ -861,20 +861,20 @@ func TestLinkedCloudDocsDownloadRateLimitAndScopeIsolation(t *testing.T) {
 	f.data("/open-apis/im/v1/chats", map[string]any{"items": []any{map[string]any{"chat_id": "oc_1"}}})
 	f.data("/open-apis/im/v1/messages", map[string]any{"items": []any{
 		textMsg("om_1", "oc_1", "ou_peer",
-			"https://my.feishu.cn/sheets/sht000000000005xxxxxxx https://my.feishu.cn/file/boxRetry1",
+			"https://my.feishu.cn/sheets/sht000000000005xxxxxxx https://my.feishu.cn/file/boxRetry10000000",
 			testNow.Add(-5*time.Minute)),
 	}})
 	emptySearch(f)
 	emptyDocs(f)
 	f.data("/open-apis/drive/v1/metas/batch_query", map[string]any{"metas": []any{
 		map[string]any{"doc_token": "sht000000000005xxxxxxx", "doc_type": "sheet", "title": "Sheet", "latest_modify_time": edited},
-		map[string]any{"doc_token": "boxRetry1", "doc_type": "file", "title": "memo.md", "latest_modify_time": edited},
+		map[string]any{"doc_token": "boxRetry10000000", "doc_type": "file", "title": "memo.md", "latest_modify_time": edited},
 	}})
 	f.handle("/open-apis/sheets/v3/spreadsheets/sht000000000005xxxxxxx/sheets/query", func(w http.ResponseWriter, _ *http.Request) {
 		writeCode(w, http.StatusBadRequest, 99991672, "missing sheets scope")
 	})
 	var dlCalls atomic.Int32
-	f.handle("/open-apis/drive/v1/files/boxRetry1/download", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/drive/v1/files/boxRetry10000000/download", func(w http.ResponseWriter, _ *http.Request) {
 		if dlCalls.Add(1) == 1 {
 			writeCode(w, http.StatusTooManyRequests, codeDriveDownloadRateLimited, "rate limited")
 			return
@@ -889,9 +889,9 @@ func TestLinkedCloudDocsDownloadRateLimitAndScopeIsolation(t *testing.T) {
 	if len(res.Errors) != 1 || !isScopeGap(res.Errors[0]) || res.Errors[0].Resource != scopeGapResource+"sheet" {
 		t.Fatalf("errors = %+v, want a sheet scope gap", res.Errors)
 	}
-	md, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"boxRetry1")
+	md, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"boxRetry10000000")
 	if !ok || md.Body != "after retry" || dlCalls.Load() != 2 {
-		t.Fatalf("boxRetry1 = %+v (calls %d)", md, dlCalls.Load())
+		t.Fatalf("boxRetry10000000 = %+v (calls %d)", md, dlCalls.Load())
 	}
 }
 
@@ -1005,7 +1005,7 @@ func TestIMIncrementalModeSkipsDriveAndWikiAndFollowsLinks(t *testing.T) {
 		map[string]any{"chat_id": "oc_team", "name": "Team", "chat_mode": "group"},
 	}})
 	f.data("/open-apis/im/v1/messages", map[string]any{"items": []any{
-		textMsg("om_new", "oc_team", "ou_peer", "new file: https://my.feishu.cn/file/boxInc1", testNow.Add(-2*time.Minute)),
+		textMsg("om_new", "oc_team", "ou_peer", "new file: https://my.feishu.cn/file/boxInc1000000000", testNow.Add(-2*time.Minute)),
 	}})
 	f.handle("/open-apis/search/v2/message", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]string
@@ -1018,9 +1018,9 @@ func TestIMIncrementalModeSkipsDriveAndWikiAndFollowsLinks(t *testing.T) {
 	// Note: /open-apis/drive/v1/files and /open-apis/wiki/v2/spaces are intentionally NOT registered on fakeOpen,
 	// so any call to them fails the test.
 	f.data("/open-apis/drive/v1/metas/batch_query", map[string]any{"metas": []any{
-		map[string]any{"doc_token": "boxInc1", "doc_type": "file", "title": "update.md", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxInc1"},
+		map[string]any{"doc_token": "boxInc1000000000", "doc_type": "file", "title": "update.md", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxInc1000000000"},
 	}})
-	f.handle("/open-apis/drive/v1/files/boxInc1/download", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/drive/v1/files/boxInc1000000000/download", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("incremental body"))
 	})
 
@@ -1035,7 +1035,7 @@ func TestIMIncrementalModeSkipsDriveAndWikiAndFollowsLinks(t *testing.T) {
 	if len(res.Messages) != 1 || res.Messages[0].ID != "om_new" {
 		t.Fatalf("messages = %+v", res.Messages)
 	}
-	d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"boxInc1")
+	d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"boxInc1000000000")
 	if !ok || d.Body != "incremental body" || !slices.Equal(entries(d.Sources), []string{b.Key + "/message_link"}) {
 		t.Fatalf("linked doc = %+v", d)
 	}

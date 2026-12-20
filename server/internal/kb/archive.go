@@ -446,7 +446,7 @@ func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) e
 // (noteDoc) keyed by its token, which a source that reads the content itself (the Lark user sync) later fills in
 // (CollectItems' link-token alignment, items_canonical.go). The token is only a leading alphanumeric run;
 // parseKBDocURL applies the per-kind length and truncation rules before a stub is written.
-var docLink = lazyre.New(`https?://[A-Za-z0-9_.-]+/(?:drive/)?(?:docx|docs|doc|wiki|sheets|sheet|base|bitable|mindnotes|slides|minutes|file)/[A-Za-z0-9]+`)
+var docLink = lazyre.New(`(?i)https?://(?:[\w-]+\.)*(?:feishu\.cn|larksuite\.com|larkoffice\.com)/(?:[\w.~-]+/)*?(?:docx|docs|doc|wiki|sheets|sheet|base|bitable|mindnotes|slides|minutes|file)/[A-Za-z0-9]+`)
 
 // parseKBDocURL recognises the same Lark document hosts and path kinds as the link-token alignment. known is false
 // for any other host or path; noteDoc keeps accepting those because its tests and generic callers use arbitrary
@@ -505,7 +505,7 @@ func validDocTokenLength(kind, token string) bool {
 	case "sheets", "sheet":
 		return len(token) == 22 || len(token) == 27
 	default:
-		return true
+		return len(token) >= 16
 	}
 }
 
@@ -515,19 +515,19 @@ func docLinkEllipsis(s string) bool {
 	if strings.HasPrefix(s, "…") || strings.HasPrefix(s, "...") {
 		return true
 	}
-	lower := strings.ToLower(s)
-	return strings.HasPrefix(lower, "%e2%80%a6") || strings.HasPrefix(lower, "%2e%2e%2e")
+	const encodedLen = len("%E2%80%A6")
+	return len(s) >= encodedLen && (strings.EqualFold(s[:encodedLen], "%E2%80%A6") || strings.EqualFold(s[:encodedLen], "%2E%2E%2E"))
 }
 
 // messageDocLinks returns the valid document links in message text, at most five as before. The text after each
 // regexp match is inspected too: the match ends before CJK text and punctuation, so a trailing Unicode ellipsis is
 // not part of the URL it returned.
 func messageDocLinks(text string) []string {
-	matches := docLink.FindAllStringIndex(text, 5)
+	matches := docLink.FindAllStringIndex(text, -1)
 	if len(matches) == 0 {
 		return nil
 	}
-	links := make([]string, 0, len(matches))
+	links := make([]string, 0, min(5, len(matches)))
 	for _, loc := range matches {
 		u := text[loc[0]:loc[1]]
 		if docLinkEllipsis(text[loc[1]:]) {
@@ -537,6 +537,9 @@ func messageDocLinks(text string) []string {
 			continue
 		}
 		links = append(links, u)
+		if len(links) == 5 {
+			break
+		}
 	}
 	return links
 }
@@ -769,7 +772,8 @@ func (e *Engine) notePerson(c *Chat, source string, m SourceMessage) {
 // has no signals), so neither an excluded nor a pruned document comes back through an old message that links it.
 func (e *Engine) noteDoc(u string, chat *Chat, at time.Time) {
 	id := SafeID(u[strings.LastIndex(u, "/")+1:])
-	if _, token, known, valid := parseKBDocURL(u); known {
+	pathKind, token, known, valid := parseKBDocURL(u)
+	if known {
 		if !valid {
 			return
 		}
@@ -779,10 +783,10 @@ func (e *Engine) noteDoc(u string, chat *Chat, at time.Time) {
 	// A minutes link is a meeting: the Lark user sync files the minutes themselves under meetings with the same token,
 	// so the stub and the synced minutes are one item.
 	kind := KindDoc
-	if strings.Contains(u, "/minutes/") {
+	if pathKind == "minutes" || (!known && strings.Contains(u, "/minutes/")) {
 		kind = KindMeeting
 	}
-	if _, ok := e.Store.Item(kind, id); ok {
+	if _, ok, err := e.Store.itemMetadata(context.Background(), kind, id); err != nil || ok {
 		return
 	}
 	now := time.Now().UTC()

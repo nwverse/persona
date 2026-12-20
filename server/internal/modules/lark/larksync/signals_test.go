@@ -112,16 +112,16 @@ func TestDocSignalsByDiscoverySource(t *testing.T) {
 		ct, _ := body.Filter["create_time"].(map[string]any)
 		if ct["start_time"] == testNow.Add(-minuteSearchWindow).UTC().Format(time.RFC3339) && body.Filter["owner_ids"] == nil && body.Filter["participant_ids"] == nil {
 			writeData(w, map[string]any{"items": []any{
-				map[string]any{"token": "obcnM1", "meta_data": map[string]any{"app_link": "https://tenant.feishu.cn/minutes/obcnM1"}},
+				map[string]any{"token": "obcnM10000000000", "meta_data": map[string]any{"app_link": "https://tenant.feishu.cn/minutes/obcnM10000000000"}},
 			}})
 			return
 		}
 		writeData(w, map[string]any{"items": []any{}})
 	})
-	f.data("/open-apis/minutes/v1/minutes/obcnM1", map[string]any{"minute": map[string]any{
-		"title": "Weekly Sync", "create_time": strconv.FormatInt(edited.UnixMilli(), 10), "url": "https://tenant.feishu.cn/minutes/obcnM1",
+	f.data("/open-apis/minutes/v1/minutes/obcnM10000000000", map[string]any{"minute": map[string]any{
+		"title": "Weekly Sync", "create_time": strconv.FormatInt(edited.UnixMilli(), 10), "url": "https://tenant.feishu.cn/minutes/obcnM10000000000",
 	}})
-	f.handle("/open-apis/minutes/v1/minutes/obcnM1/transcript", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/minutes/v1/minutes/obcnM10000000000/transcript", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("transcript text"))
 	})
 	for _, tok := range []string{
@@ -155,7 +155,7 @@ func TestDocSignalsByDiscoverySource(t *testing.T) {
 		larksyncwire.KeyDoc + "dox000000000019xxxxxxxxxxxx": {kbwire.SignalAuthored, kbwire.SignalViewed},
 		larksyncwire.KeyDoc + "dox000000000028xxxxxxxxxxxx": {kbwire.SignalMentions},
 		larksyncwire.KeyDoc + "dox000000000027xxxxxxxxxxxx": {kbwire.SignalMentions, kbwire.SignalAuthored},
-		larksyncwire.KeyMinute + "obcnM1":                   nil,
+		larksyncwire.KeyMinute + "obcnM10000000000":         nil,
 	}
 	for key, wantSigs := range want {
 		d, ok := docByKey(res.Docs, key)
@@ -617,9 +617,9 @@ func TestOutboxRowsPropagateDocSignals(t *testing.T) {
 				Signals:  []string{kbwire.SignalViewed, kbwire.SignalAuthored, kbwire.SignalViewed},
 			},
 			{
-				Key:      larksyncwire.KeyMinute + "obcn1",
+				Key:      larksyncwire.KeyMinute + "obcn100000000000",
 				Kind:     "meetings",
-				ObjToken: "obcn1",
+				ObjToken: "obcn100000000000",
 				ObjType:  "minutes",
 				Title:    "Weekly Sync",
 				Revision: 1,

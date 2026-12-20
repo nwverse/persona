@@ -735,9 +735,9 @@ func TestWikiBudgetCapPreventsStarvingSearchAndLinkedDocs(t *testing.T) {
 }
 
 // minutesPlatform lists minutes in bounded create_time windows across three phases:
-//   - phase 0 (create_time only): obcnM4 (visible/shared minute not in owner/participant) and obcnM1
-//   - phase 1 (owner_ids + create_time): obcnM1 (page 1) and obcnM2 (page 2, permission denied)
-//   - phase 2 (participant_ids + create_time): obcnM1 again and obcnM3 (transcript export forbidden)
+//   - phase 0 (create_time only): obcnM40000000000 (visible/shared minute not in owner/participant) and obcnM10000000000
+//   - phase 1 (owner_ids + create_time): obcnM10000000000 (page 1) and obcnM20000000000 (page 2, permission denied)
+//   - phase 2 (participant_ids + create_time): obcnM10000000000 again and obcnM30000000000 (transcript export forbidden)
 type minutesPlatform struct {
 	*fakeOpen
 	mu     sync.Mutex
@@ -778,32 +778,32 @@ func newMinutesPlatform(t *testing.T, clk *fakeClock) *minutesPlatform {
 		}
 		switch {
 		case filter["owner_ids"] == nil && filter["participant_ids"] == nil:
-			writeData(w, map[string]any{"items": []any{item("obcnM4"), item("obcnM1")}})
+			writeData(w, map[string]any{"items": []any{item("obcnM40000000000"), item("obcnM10000000000")}})
 		case filter["owner_ids"] != nil && r.URL.Query().Get("page_token") == "":
-			writeData(w, map[string]any{"has_more": true, "page_token": "o2", "items": []any{item("obcnM1")}})
+			writeData(w, map[string]any{"has_more": true, "page_token": "o2", "items": []any{item("obcnM10000000000")}})
 		case filter["owner_ids"] != nil:
-			writeData(w, map[string]any{"items": []any{item("obcnM2")}})
+			writeData(w, map[string]any{"items": []any{item("obcnM20000000000")}})
 		case filter["participant_ids"] != nil:
-			writeData(w, map[string]any{"items": []any{item("obcnM1"), item("obcnM3")}})
+			writeData(w, map[string]any{"items": []any{item("obcnM10000000000"), item("obcnM30000000000")}})
 		default:
 			t.Errorf("filter = %v", filter)
 			writeData(w, map[string]any{"items": []any{}})
 		}
 	})
 	created := testNow.Add(-5 * 24 * time.Hour)
-	for _, tok := range []string{"obcnM1", "obcnM3", "obcnM4"} {
+	for _, tok := range []string{"obcnM10000000000", "obcnM30000000000", "obcnM40000000000"} {
 		p.data("/open-apis/minutes/v1/minutes/"+tok, map[string]any{"minute": map[string]any{"title": "Meeting " + tok, "create_time": msgTime(created), "url": "https://tenant.feishu.cn/minutes/" + tok}})
 	}
-	p.handle("/open-apis/minutes/v1/minutes/obcnM1/transcript", func(w http.ResponseWriter, _ *http.Request) {
+	p.handle("/open-apis/minutes/v1/minutes/obcnM10000000000/transcript", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("Speaker 1: hello\n"))
 	})
-	p.handle("/open-apis/minutes/v1/minutes/obcnM4/transcript", func(w http.ResponseWriter, _ *http.Request) {
+	p.handle("/open-apis/minutes/v1/minutes/obcnM40000000000/transcript", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("Speaker 2: shared minute\n"))
 	})
-	p.handle("/open-apis/minutes/v1/minutes/obcnM3/transcript", func(w http.ResponseWriter, _ *http.Request) {
+	p.handle("/open-apis/minutes/v1/minutes/obcnM30000000000/transcript", func(w http.ResponseWriter, _ *http.Request) {
 		writeCode(w, http.StatusForbidden, 2091005, "export not allowed")
 	})
-	p.handle("/open-apis/minutes/v1/minutes/obcnM2", func(w http.ResponseWriter, _ *http.Request) {
+	p.handle("/open-apis/minutes/v1/minutes/obcnM20000000000", func(w http.ResponseWriter, _ *http.Request) {
 		writeCode(w, http.StatusForbidden, 2091005, "permission denied")
 	})
 	return p
@@ -823,26 +823,26 @@ func TestMinuteSearchListsTheOwnersMinutesAndRecordsWhyOneIsUnreadable(t *testin
 	if err != nil || len(res.Errors) != 0 {
 		t.Fatalf("run: %v %+v", err, res.Errors)
 	}
-	m1, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnM1")
+	m1, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnM10000000000")
 	if !ok || m1.Body != "Speaker 1: hello" || m1.Kind != "meetings" || m1.Revision <= 0 {
-		t.Fatalf("obcnM1 = %+v", m1)
+		t.Fatalf("obcnM10000000000 = %+v", m1)
 	}
-	m4, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnM4")
+	m4, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnM40000000000")
 	if !ok || m4.Body != "Speaker 2: shared minute" || m4.Kind != "meetings" || m4.Revision <= 0 {
-		t.Fatalf("obcnM4 (time-window-only phase) = %+v", m4)
+		t.Fatalf("obcnM40000000000 (time-window-only phase) = %+v", m4)
 	}
 	if got := entries(m1.Sources); !slices.Equal(got, []string{b.Key + "/minute_search"}) {
-		t.Errorf("obcnM1 sources = %v", got)
+		t.Errorf("obcnM10000000000 sources = %v", got)
 	}
-	if n := p.count("/open-apis/minutes/v1/minutes/obcnM1"); n != 1 {
-		t.Errorf("obcnM1 read %d times, want once though listed across all three phases", n)
+	if n := p.count("/open-apis/minutes/v1/minutes/obcnM10000000000"); n != 1 {
+		t.Errorf("obcnM10000000000 read %d times, want once though listed across all three phases", n)
 	}
-	m2, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnM2")
-	if !ok || m2.Revision != 0 || !strings.HasPrefix(m2.Note, "unreadable: get minute") || m2.Title != "https://tenant.feishu.cn/minutes/obcnM2" {
+	m2, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnM20000000000")
+	if !ok || m2.Revision != 0 || !strings.HasPrefix(m2.Note, "unreadable: get minute") || m2.Title != "https://tenant.feishu.cn/minutes/obcnM20000000000" {
 		t.Errorf("unreadable minute = %+v, want its link and the reason at revision 0", m2)
 	}
-	m3, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnM3")
-	if !ok || m3.Revision != 0 || m3.Title != "Meeting obcnM3" || !strings.HasPrefix(m3.Note, "unreadable: minute transcript") {
+	m3, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnM30000000000")
+	if !ok || m3.Revision != 0 || m3.Title != "Meeting obcnM30000000000" || !strings.HasPrefix(m3.Note, "unreadable: minute transcript") {
 		t.Errorf("minute without its transcript = %+v", m3)
 	}
 	var prog minuteSearchProgress
@@ -871,10 +871,10 @@ func TestMinuteSearchListsTheOwnersMinutesAndRecordsWhyOneIsUnreadable(t *testin
 			t.Errorf("later pass create_time = %v, want [%s, %s]", ct, wantStart, wantEnd)
 		}
 	}
-	if n := p.count("/open-apis/minutes/v1/minutes/obcnM1"); n != 1 {
+	if n := p.count("/open-apis/minutes/v1/minutes/obcnM10000000000"); n != 1 {
 		t.Errorf("a held minute was read again (%d)", n)
 	}
-	if n := p.count("/open-apis/minutes/v1/minutes/obcnM2"); n != 2 {
+	if n := p.count("/open-apis/minutes/v1/minutes/obcnM20000000000"); n != 2 {
 		t.Errorf("the unreadable minute was tried %d times, want again on the second run", n)
 	}
 	if len(res.Docs) != 0 {
@@ -911,18 +911,18 @@ func TestLinkedMinuteUnreadableIsKeptWithItsReason(t *testing.T) {
 	b := binding(f, "primary~a1", larksyncwire.TierFull)
 	f.data("/open-apis/im/v1/chats", map[string]any{"items": []any{map[string]any{"chat_id": "oc_a"}}})
 	f.data("/open-apis/im/v1/messages", map[string]any{"items": []any{
-		textMsg("om_1", "oc_a", "ou_peer", "notes: https://tenant.feishu.cn/minutes/obcnX", testNow.Add(-time.Hour)),
+		textMsg("om_1", "oc_a", "ou_peer", "notes: https://tenant.feishu.cn/minutes/obcnX00000000000", testNow.Add(-time.Hour)),
 	}})
 	emptySearch(f)
 	emptyDocs(f)
-	f.handle("/open-apis/minutes/v1/minutes/obcnX", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/minutes/v1/minutes/obcnX00000000000", func(w http.ResponseWriter, _ *http.Request) {
 		writeCode(w, http.StatusForbidden, 2091005, "permission denied")
 	})
 	res, err := s.Run(t.Context(), b, staticToken("tok"), nil, newMemIndex())
 	if err != nil || len(res.Errors) != 0 {
 		t.Fatalf("run: %v %+v", err, res.Errors)
 	}
-	m, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnX")
+	m, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnX00000000000")
 	if !ok || m.Revision != 0 || !strings.Contains(m.Note, "permission denied") || !slices.Equal(entries(m.Sources), []string{b.Key + "/message_link"}) {
 		t.Fatalf("linked unreadable minute = %+v", m)
 	}
@@ -933,12 +933,12 @@ func TestLinkedMinuteUnreadableIsKeptWithItsReason(t *testing.T) {
 func TestLogUnreadableNamesMinutesAndCountsDocuments(t *testing.T) {
 	w := newServiceWorld(t)
 	w.svc.logUnreadable("primary~a1", larksyncwire.Result{Docs: []larksyncwire.Doc{
-		{ObjType: "minutes", ObjToken: "obcnM2", Note: "unreadable: get minute (permission denied, code 2091005)"},
+		{ObjType: "minutes", ObjToken: "obcnM20000000000", Note: "unreadable: get minute (permission denied, code 2091005)"},
 		{ObjType: "docx", ObjToken: "doxN", Note: "unreadable: docx blocks (forbidden, code 1770032)"},
 		{ObjType: "docx", ObjToken: "dox000000000039xxxxxxxxxxxx", Body: "fine"},
 	}})
 	logs := w.host.logged()
-	if len(logs) != 2 || !strings.Contains(logs[0], "minute obcnM2") || !strings.Contains(logs[0], "permission denied") || !strings.Contains(logs[1], "1 documents") {
+	if len(logs) != 2 || !strings.Contains(logs[0], "minute obcnM20000000000") || !strings.Contains(logs[0], "permission denied") || !strings.Contains(logs[1], "1 documents") {
 		t.Fatalf("logs = %q", logs)
 	}
 }
@@ -972,10 +972,10 @@ func TestDocsStandardBackfillsExternalKBDocWikiAndMinuteLinks(t *testing.T) {
 	f.handle("/open-apis/docx/v1/documents/dox000000000010xxxxxxxxxxxx/raw_content", func(w http.ResponseWriter, _ *http.Request) {
 		writeCode(w, http.StatusForbidden, 1770032, "forbidden")
 	})
-	f.data("/open-apis/minutes/v1/minutes/obcnExt1", map[string]any{"minute": map[string]any{
-		"title": "External Minute", "create_time": msgTime(testNow.Add(-3 * time.Hour)), "url": "https://tenant.feishu.cn/minutes/obcnExt1",
+	f.data("/open-apis/minutes/v1/minutes/obcnExt100000000", map[string]any{"minute": map[string]any{
+		"title": "External Minute", "create_time": msgTime(testNow.Add(-3 * time.Hour)), "url": "https://tenant.feishu.cn/minutes/obcnExt100000000",
 	}})
-	f.handle("/open-apis/minutes/v1/minutes/obcnExt1/transcript", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/minutes/v1/minutes/obcnExt100000000/transcript", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("Speaker: external minute transcript\n"))
 	})
 
@@ -987,7 +987,7 @@ func TestDocsStandardBackfillsExternalKBDocWikiAndMinuteLinks(t *testing.T) {
 	w.host.bodylessKB = []kbwire.Item{
 		{Kind: "docs", ID: "dox000000000016xxxxxxxxxxxx", Source: "lark", URL: "https://tenant.feishu.cn/docx/dox000000000016xxxxxxxxxxxx", At: testNow.Add(-time.Hour)},
 		{Kind: "docs", ID: "wik000000000005xxxxxxxxxxxx", Source: "extchat", URL: "https://tenant.feishu.cn/wiki/wik000000000005xxxxxxxxxxxx", At: testNow.Add(-2 * time.Hour)},
-		{Kind: "meetings", ID: "obcnExt1", Source: "extchat", URL: "https://tenant.feishu.cn/minutes/obcnExt1", At: testNow.Add(-3 * time.Hour)},
+		{Kind: "meetings", ID: "obcnExt100000000", Source: "extchat", URL: "https://tenant.feishu.cn/minutes/obcnExt100000000", At: testNow.Add(-3 * time.Hour)},
 		{Kind: "docs", ID: "dox000000000010xxxxxxxxxxxx", Source: "extchat", URL: "https://tenant.feishu.cn/docx/dox000000000010xxxxxxxxxxxx", At: testNow.Add(-time.Hour)},
 		{Kind: "docs", ID: "nonLark", Source: "extchat", URL: "https://example.com/docs/ignore", At: testNow.Add(-time.Hour)},
 	}
@@ -1009,7 +1009,7 @@ func TestDocsStandardBackfillsExternalKBDocWikiAndMinuteLinks(t *testing.T) {
 	if it, ok := byKey[larksyncwire.KeyDoc+"doxFromWiki"]; !ok || it.Kind != "docs" || it.Content != "external wiki body" || !slices.Contains(it.Aliases, "wik000000000005xxxxxxxxxxxx") || !hasSourceChannel(it.Sources, larksyncwire.ConnectorID) {
 		t.Fatalf("external wiki item = %+v (ok=%v)", it, ok)
 	}
-	if it, ok := byKey[larksyncwire.KeyMinute+"obcnExt1"]; !ok || it.Kind != "meetings" || it.Content != "Speaker: external minute transcript" || !hasSourceChannel(it.Sources, larksyncwire.ConnectorID) {
+	if it, ok := byKey[larksyncwire.KeyMinute+"obcnExt100000000"]; !ok || it.Kind != "meetings" || it.Content != "Speaker: external minute transcript" || !hasSourceChannel(it.Sources, larksyncwire.ConnectorID) {
 		t.Fatalf("external minute item = %+v (ok=%v)", it, ok)
 	}
 
@@ -1057,16 +1057,16 @@ func TestMinuteSearchRecoversFromExpiredPageToken(t *testing.T) {
 			case "stale_tok":
 				writeCode(w, http.StatusBadRequest, 2091002, "page_token is invalid or expired, please start a new search")
 			case "":
-				writeData(w, map[string]any{"has_more": true, "page_token": "fresh_2", "items": []any{item("obcnOld")}})
+				writeData(w, map[string]any{"has_more": true, "page_token": "fresh_2", "items": []any{item("obcnOld000000000")}})
 			case "fresh_2":
-				writeData(w, map[string]any{"items": []any{item("obcnNew")}})
+				writeData(w, map[string]any{"items": []any{item("obcnNew000000000")}})
 			default:
 				t.Errorf("unexpected page_token %q", tok)
 				writeData(w, map[string]any{"items": []any{}})
 			}
 		})
 		created := testNow.Add(-2 * time.Hour)
-		for _, tok := range []string{"obcnOld", "obcnNew"} {
+		for _, tok := range []string{"obcnOld000000000", "obcnNew000000000"} {
 			f.data("/open-apis/minutes/v1/minutes/"+tok, map[string]any{"minute": map[string]any{"title": "Meeting " + tok, "create_time": msgTime(created), "url": "https://tenant.feishu.cn/minutes/" + tok}})
 			f.handle("/open-apis/minutes/v1/minutes/"+tok+"/transcript", func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = w.Write([]byte("Speaker: " + tok + "\n"))
@@ -1076,11 +1076,11 @@ func TestMinuteSearchRecoversFromExpiredPageToken(t *testing.T) {
 		s := newTestSyncer(t, clk)
 		b := binding(f, "primary~a1", larksyncwire.TierDocs)
 		idx := newMemIndex()
-		idx.recs[larksyncwire.KeyMinute+"obcnOld"] = larksyncwire.IndexRecord{
-			Key:      larksyncwire.KeyMinute + "obcnOld",
+		idx.recs[larksyncwire.KeyMinute+"obcnOld000000000"] = larksyncwire.IndexRecord{
+			Key:      larksyncwire.KeyMinute + "obcnOld000000000",
 			Kind:     recMinute,
 			Revision: created.Unix(),
-			BodyHash: hashOf("Speaker: obcnOld"),
+			BodyHash: hashOf("Speaker: obcnOld000000000"),
 			Sources:  []larksyncwire.SourceRef{{Channel: larksyncwire.ConnectorID, Binding: b.Key, Account: b.AccountID, Entry: larksyncwire.EntryMinuteSearch, SeenAt: testNow.Add(-time.Hour)}},
 		}
 		staleCursor, _ := json.Marshal(minuteSearchProgress{
@@ -1107,14 +1107,14 @@ func TestMinuteSearchRecoversFromExpiredPageToken(t *testing.T) {
 		if want := []string{"stale_tok", "", "fresh_2"}; !slices.Equal(phase0Pages, want) {
 			t.Errorf("phase 0 page_tokens = %v, want %v", phase0Pages, want)
 		}
-		if c := f.count("/open-apis/minutes/v1/minutes/obcnOld"); c != 0 {
-			t.Errorf("already-indexed obcnOld fetched %d times, want 0", c)
+		if c := f.count("/open-apis/minutes/v1/minutes/obcnOld000000000"); c != 0 {
+			t.Errorf("already-indexed obcnOld000000000 fetched %d times, want 0", c)
 		}
-		if _, dup := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnOld"); dup {
-			t.Error("already-indexed obcnOld was handed over again")
+		if _, dup := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnOld000000000"); dup {
+			t.Error("already-indexed obcnOld000000000 was handed over again")
 		}
-		if m, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnNew"); !ok || m.Body != "Speaker: obcnNew" {
-			t.Fatalf("obcnNew = %+v (ok=%v), want delivered after restart", m, ok)
+		if m, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnNew000000000"); !ok || m.Body != "Speaker: obcnNew000000000" {
+			t.Fatalf("obcnNew000000000 = %+v (ok=%v), want delivered after restart", m, ok)
 		}
 		var prog minuteSearchProgress
 		if err := json.Unmarshal([]byte(res.Cursors[larksyncwire.ResMinuteSearch]), &prog); err != nil || !prog.Done || prog.Page != "" {
@@ -1143,16 +1143,16 @@ func TestMinuteSearchRecoversFromExpiredPageToken(t *testing.T) {
 			case "inc_stale":
 				writeCode(w, http.StatusBadRequest, 2091002, "page_token is invalid or expired, please start a new search")
 			case "":
-				writeData(w, map[string]any{"has_more": true, "page_token": "inc_fresh", "items": []any{item("obcnInc1")}})
+				writeData(w, map[string]any{"has_more": true, "page_token": "inc_fresh", "items": []any{item("obcnInc100000000")}})
 			case "inc_fresh":
-				writeData(w, map[string]any{"items": []any{item("obcnInc2")}})
+				writeData(w, map[string]any{"items": []any{item("obcnInc200000000")}})
 			default:
 				t.Errorf("unexpected incremental page_token %q", tok)
 				writeData(w, map[string]any{"items": []any{}})
 			}
 		})
 		created := testNow.Add(-90 * time.Minute)
-		for _, tok := range []string{"obcnInc1", "obcnInc2"} {
+		for _, tok := range []string{"obcnInc100000000", "obcnInc200000000"} {
 			f.data("/open-apis/minutes/v1/minutes/"+tok, map[string]any{"minute": map[string]any{"title": "Meeting " + tok, "create_time": msgTime(created), "url": "https://tenant.feishu.cn/minutes/" + tok}})
 			f.handle("/open-apis/minutes/v1/minutes/"+tok+"/transcript", func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = w.Write([]byte("Speaker: " + tok + "\n"))
@@ -1162,11 +1162,11 @@ func TestMinuteSearchRecoversFromExpiredPageToken(t *testing.T) {
 		s := newTestSyncer(t, clk)
 		b := binding(f, "primary~a1", larksyncwire.TierDocs)
 		idx := newMemIndex()
-		idx.recs[larksyncwire.KeyMinute+"obcnInc1"] = larksyncwire.IndexRecord{
-			Key:      larksyncwire.KeyMinute + "obcnInc1",
+		idx.recs[larksyncwire.KeyMinute+"obcnInc100000000"] = larksyncwire.IndexRecord{
+			Key:      larksyncwire.KeyMinute + "obcnInc100000000",
 			Kind:     recMinute,
 			Revision: created.Unix(),
-			BodyHash: hashOf("Speaker: obcnInc1"),
+			BodyHash: hashOf("Speaker: obcnInc100000000"),
 			Sources:  []larksyncwire.SourceRef{{Channel: larksyncwire.ConnectorID, Binding: b.Key, Account: b.AccountID, Entry: larksyncwire.EntryMinuteSearch, SeenAt: resumedEnd}},
 		}
 		staleCursor, _ := json.Marshal(minuteSearchProgress{
@@ -1191,11 +1191,11 @@ func TestMinuteSearchRecoversFromExpiredPageToken(t *testing.T) {
 		if want := []string{"inc_stale", "", "inc_fresh"}; !slices.Equal(phase0Pages, want) {
 			t.Errorf("incremental phase 0 page_tokens = %v, want %v", phase0Pages, want)
 		}
-		if c := f.count("/open-apis/minutes/v1/minutes/obcnInc1"); c != 0 {
-			t.Errorf("already-indexed obcnInc1 fetched %d times, want 0", c)
+		if c := f.count("/open-apis/minutes/v1/minutes/obcnInc100000000"); c != 0 {
+			t.Errorf("already-indexed obcnInc100000000 fetched %d times, want 0", c)
 		}
-		if m, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnInc2"); !ok || m.Body != "Speaker: obcnInc2" {
-			t.Fatalf("obcnInc2 = %+v (ok=%v), want delivered", m, ok)
+		if m, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnInc200000000"); !ok || m.Body != "Speaker: obcnInc200000000" {
+			t.Fatalf("obcnInc200000000 = %+v (ok=%v), want delivered", m, ok)
 		}
 		var prog minuteSearchProgress
 		if err := json.Unmarshal([]byte(res.Cursors[larksyncwire.ResMinuteSearch]), &prog); err != nil || !prog.Done || prog.Page != "" || prog.Started != 0 || prog.Since != resumedEnd.Unix() {

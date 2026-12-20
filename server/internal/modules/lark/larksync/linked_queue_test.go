@@ -444,7 +444,7 @@ func TestPendingLinkedDocsForbiddenAndScopeMissingAutoRetryOnRecovery(t *testing
 				"1. https://my.feishu.cn/docx/dox000000000003xxxxxxxxxxxx\n"+
 					"2. https://my.feishu.cn/sheets/sht000000000005xxxxxxx\n"+
 					"3. https://my.feishu.cn/wiki/wik000000000012xxxxxxxxxxxx\n"+
-					"4. https://my.feishu.cn/file/boxMetaScope1\n"+
+					"4. https://my.feishu.cn/file/boxMetaScope1000\n"+
 					"5. https://my.feishu.cn/docx/dox000000000039xxxxxxxxxxxx",
 				testNow.Add(-5*time.Minute)),
 		}})
@@ -468,7 +468,7 @@ func TestPendingLinkedDocsForbiddenAndScopeMissingAutoRetryOnRecovery(t *testing
 			return
 		}
 		writeData(w, map[string]any{"metas": []any{
-			map[string]any{"doc_token": "boxMetaScope1", "doc_type": "file", "title": "notes.md", "latest_modify_time": secs(testNow), "url": "https://my.feishu.cn/file/boxMetaScope1"},
+			map[string]any{"doc_token": "boxMetaScope1000", "doc_type": "file", "title": "notes.md", "latest_modify_time": secs(testNow), "url": "https://my.feishu.cn/file/boxMetaScope1000"},
 			map[string]any{"doc_token": "sht000000000005xxxxxxx", "doc_type": "sheet", "title": "Metrics", "latest_modify_time": "0", "url": "https://my.feishu.cn/sheets/sht000000000005xxxxxxx"},
 		}})
 	})
@@ -516,7 +516,7 @@ func TestPendingLinkedDocsForbiddenAndScopeMissingAutoRetryOnRecovery(t *testing
 	f.data("/open-apis/sheets/v2/spreadsheets/sht000000000005xxxxxxx/values/s1!A1:T200", map[string]any{
 		"valueRange": map[string]any{"values": [][]any{{"Col"}, {"Val"}}},
 	})
-	f.handle("/open-apis/drive/v1/files/boxMetaScope1/download", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/drive/v1/files/boxMetaScope1000/download", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("recovered markdown file"))
 	})
 
@@ -539,7 +539,7 @@ func TestPendingLinkedDocsForbiddenAndScopeMissingAutoRetryOnRecovery(t *testing
 	if byTok1["dox000000000003xxxxxxxxxxxx"].Status != linkStatusForbidden || !strings.Contains(byTok1["dox000000000003xxxxxxxxxxxx"].Reason, "forbidden") {
 		t.Fatalf("dox000000000003xxxxxxxxxxxx queued state = %+v", byTok1["dox000000000003xxxxxxxxxxxx"])
 	}
-	for _, tok := range []string{"sht000000000005xxxxxxx", "wik000000000012xxxxxxxxxxxx", "boxMetaScope1"} {
+	for _, tok := range []string{"sht000000000005xxxxxxx", "wik000000000012xxxxxxxxxxxx", "boxMetaScope1000"} {
 		if byTok1[tok].Status != linkStatusScopeMissing || byTok1[tok].Reason == "" {
 			t.Fatalf("%s queued state = %+v, want scope_missing with reason", tok, byTok1[tok])
 		}
@@ -567,7 +567,7 @@ func TestPendingLinkedDocsForbiddenAndScopeMissingAutoRetryOnRecovery(t *testing
 	}
 
 	// Run 3 (10 minutes later, scopes recovered via re-auth / expanded GrantedScopes):
-	// shtScope1, wikScope1, and boxMetaScope1 immediately wake up and succeed (even with edited==0 on shtScope1!),
+	// shtScope1, wikScope1, and boxMetaScope1000 immediately wake up and succeed (even with edited==0 on shtScope1!),
 	// while dox403 is still 403 and remains queued without emitting a duplicate rev-0 stub.
 	clk.advance(10 * time.Minute)
 	allowSheetScope.Store(true)
@@ -589,8 +589,8 @@ func TestPendingLinkedDocsForbiddenAndScopeMissingAutoRetryOnRecovery(t *testing
 	if d, ok := docByKey(res3.Docs, larksyncwire.KeyDoc+"doxFromWik1"); !ok || d.Body != "wiki recovered body" || !slices.Equal(d.Aliases, []string{"wik000000000012xxxxxxxxxxxx"}) {
 		t.Fatalf("run 3 recovered wik000000000012xxxxxxxxxxxx = %+v", d)
 	}
-	if d, ok := docByKey(res3.Docs, larksyncwire.KeyDoc+"boxMetaScope1"); !ok || d.Body != "recovered markdown file" {
-		t.Fatalf("run 3 recovered boxMetaScope1 = %+v", d)
+	if d, ok := docByKey(res3.Docs, larksyncwire.KeyDoc+"boxMetaScope1000"); !ok || d.Body != "recovered markdown file" {
+		t.Fatalf("run 3 recovered boxMetaScope1000 = %+v", d)
 	}
 	if d, ok := docByKey(res3.Docs, larksyncwire.KeyDoc+"dox000000000003xxxxxxxxxxxx"); ok {
 		t.Fatalf("still-403 doc should not emit duplicate rev-0 stub: %+v", d)
@@ -626,7 +626,7 @@ func TestPendingLinkedDocsForbiddenAndScopeMissingAutoRetryOnRecovery(t *testing
 func TestExtractDocLinksAndMergePendingLinksIdempotent(t *testing.T) {
 	s := NewSyncer(nil, nil)
 	got := s.ExtractDocLinks("see https://my.feishu.cn/docx/dox000000000001xxxxxxxxxxxx, https://my.larksuite.com/sheets/sht000000000001xxxxxxx, " +
-		"https://my.feishu.cn/wiki/wik000000000001xxxxxxxxxxxx, https://my.feishu.cn/minutes/obcn1, and https://example.com/docx/nope")
+		"https://my.feishu.cn/wiki/wik000000000001xxxxxxxxxxxx, https://my.feishu.cn/minutes/obcn100000000000, and https://example.com/docx/nope")
 	var tokens []string
 	for _, c := range got {
 		tokens = append(tokens, string(c.ObjType)+":"+c.Token)

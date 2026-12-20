@@ -24,6 +24,8 @@ func TestDocumentTokenValidation(t *testing.T) {
 		token   string
 		ok      bool
 	}{
+		{"uppercase path", "HTTPS://TENANT.FEISHU.CN/drive/DOCX/" + validDocxToken, "doc", ObjDocx, validDocxToken, true},
+		{"adjacent text", "https://feishu.cn/docx/" + validDocxToken + "\u4e2d", "doc", ObjDocx, validDocxToken, true},
 		{"docx", "https://tenant.feishu.cn/docx/" + validDocxToken, "doc", ObjDocx, validDocxToken, true},
 		{"wiki", "https://tenant.feishu.cn/wiki/" + validWikiToken, "wiki", ObjWiki, validWikiToken, true},
 		{"base", "https://tenant.larksuite.com/base/" + validBaseToken, "doc", ObjBitable, validBaseToken, true},
@@ -59,19 +61,42 @@ func TestDocumentTokenValidation(t *testing.T) {
 	}
 }
 
-func TestTrimLinkURLKeepsTruncationEvidence(t *testing.T) {
-	link := "https://tenant.feishu.cn/docx/" + validDocxToken
-	for _, suffix := range []string{"...", "…", "...).", "…!"} {
-		raw := link + suffix
-		if got := TrimLinkURL(raw); got != raw {
-			t.Errorf("TrimLinkURL(%q) = %q, want the truncation suffix preserved", raw, got)
-		}
-		if _, _, ok := DocLinkFromURL(TrimLinkURL(raw)); ok {
-			t.Errorf("truncated link %q was accepted", raw)
+func TestLegacyTokenLengths(t *testing.T) {
+	for _, path := range []string{"docs", "doc", "slides", "mindnotes", "file", "minutes"} {
+		for _, n := range []int{1, 5, 15, 16, 22, 27} {
+			u := "https://tenant.feishu.cn/" + path + "/" + validDocxToken[:n]
+			_, token := TokenFromURL(u)
+			_, docToken, ok := DocLinkFromURL(u)
+			want := ""
+			if n >= 16 {
+				want = validDocxToken[:n]
+			}
+			if token != want || docToken != want || ok != (want != "") {
+				t.Errorf("%s: got %q and %q (ok %v), want %q", u, token, docToken, ok, want)
+			}
 		}
 	}
-	if got := TrimLinkURL(link + ")."); got != link {
-		t.Errorf("ordinary sentence punctuation was not trimmed: %q", got)
+}
+
+func TestTrimLinkURLKeepsTruncationEvidence(t *testing.T) {
+	link := "https://tenant.feishu.cn/docx/" + validDocxToken
+	for _, tc := range []struct {
+		suffix, want string
+		valid        bool
+	}{
+		{"...", "...", false}, {"…", "…", false}, {"...).", "...", false}, {"…!", "…", false},
+		{"...more).", "...more", false}, {").", "", true},
+		{"?q=a...b).", "?q=a...b", true}, {"#section…more!", "#section…more", true},
+		{"?q=a…b#part...two.']", "?q=a…b#part...two", true},
+	} {
+		raw := link + tc.suffix
+		got := TrimLinkURL(raw)
+		if got != link+tc.want {
+			t.Errorf("TrimLinkURL(%q) = %q, want %q", raw, got, link+tc.want)
+		}
+		if _, _, ok := DocLinkFromURL(got); ok != tc.valid {
+			t.Errorf("DocLinkFromURL(%q) valid = %v, want %v", got, ok, tc.valid)
+		}
 	}
 }
 

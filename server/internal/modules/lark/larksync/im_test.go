@@ -352,7 +352,7 @@ func TestTokenRefusedStopsTheRunWithAnAuthError(t *testing.T) {
 	emptyDocs(f)
 	f.data("/open-apis/im/v1/chats", map[string]any{"items": []any{map[string]any{"chat_id": "oc_a"}}})
 	f.data("/open-apis/im/v1/messages", map[string]any{"items": []any{
-		textMsg("om_1", "oc_a", "ou_peer", "notes: https://tenant.feishu.cn/minutes/obcnM1", testNow.Add(-time.Hour)),
+		textMsg("om_1", "oc_a", "ou_peer", "notes: https://tenant.feishu.cn/minutes/obcnM10000000000", testNow.Add(-time.Hour)),
 	}})
 	var calls atomic.Int32
 	var atSearch []int32
@@ -1281,7 +1281,7 @@ func TestModeIMLargeTopicBacklogAdvancesCursorAndNeverStarvesOtherChatsOrSteps(t
 			writeData(w, map[string]any{"items": bigReplies[cid]})
 		case cid == "oc_after":
 			writeData(w, map[string]any{"items": []any{
-				textMsg("om_after_1", "oc_after", "ou_other", "doc: https://my.feishu.cn/file/boxAfter1", afterAt),
+				textMsg("om_after_1", "oc_after", "ou_other", "doc: https://my.feishu.cn/file/boxAfter10000000", afterAt),
 			}})
 		case cid == "oc_p2p_new":
 			writeData(w, map[string]any{"items": []any{
@@ -1303,9 +1303,9 @@ func TestModeIMLargeTopicBacklogAdvancesCursorAndNeverStarvesOtherChatsOrSteps(t
 		textMsg("om_p2p_1", "oc_p2p_new", "ou_friend", "hello dm", p2pAt),
 	}})
 	f.data("/open-apis/drive/v1/metas/batch_query", map[string]any{"metas": []any{
-		map[string]any{"doc_token": "boxAfter1", "doc_type": "file", "title": "notes.md", "latest_modify_time": secs(afterAt), "url": "https://my.feishu.cn/file/boxAfter1"},
+		map[string]any{"doc_token": "boxAfter10000000", "doc_type": "file", "title": "notes.md", "latest_modify_time": secs(afterAt), "url": "https://my.feishu.cn/file/boxAfter10000000"},
 	}})
-	f.handle("/open-apis/drive/v1/files/boxAfter1/download", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/drive/v1/files/boxAfter10000000/download", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("linked doc body"))
 	})
 
@@ -1346,7 +1346,7 @@ func TestModeIMLargeTopicBacklogAdvancesCursorAndNeverStarvesOtherChatsOrSteps(t
 	if _, ok := byID1["om_p2p_1"]; !ok {
 		t.Errorf("run 1 starved readP2PDiscovery")
 	}
-	if len(res1.Docs) != 1 || res1.Docs[0].ObjToken != "boxAfter1" || res1.Docs[0].Body != "linked doc body" {
+	if len(res1.Docs) != 1 || res1.Docs[0].ObjToken != "boxAfter10000000" || res1.Docs[0].Body != "linked doc body" {
 		t.Fatalf("run 1 starved readLinkedDocs: docs = %+v", res1.Docs)
 	}
 
@@ -1415,7 +1415,7 @@ func TestModeIMReservedSlicesAndRoundRobinRotation(t *testing.T) {
 		case "oc_slow":
 			if q.Get("page_token") == "" {
 				writeData(w, map[string]any{
-					"items":      []any{textMsg("om_s1", "oc_slow", "ou_a", "slow p1 https://my.feishu.cn/file/boxSlow1", tSlow1)},
+					"items":      []any{textMsg("om_s1", "oc_slow", "ou_a", "slow p1 https://my.feishu.cn/file/boxSlow100000000", tSlow1)},
 					"has_more":   true,
 					"page_token": "p2",
 				})
@@ -1439,7 +1439,7 @@ func TestModeIMReservedSlicesAndRoundRobinRotation(t *testing.T) {
 	f.handle("/open-apis/drive/v1/metas/batch_query", func(w http.ResponseWriter, _ *http.Request) {
 		linkedMetaRan.Store(true)
 		writeData(w, map[string]any{"metas": []any{
-			map[string]any{"doc_token": "boxSlow1", "doc_type": "file", "title": "info.bin", "latest_modify_time": secs(tSlow1)},
+			map[string]any{"doc_token": "boxSlow100000000", "doc_type": "file", "title": "info.bin", "latest_modify_time": secs(tSlow1)},
 		}})
 	})
 
@@ -2118,7 +2118,7 @@ func TestIMRestrictedChatIsSkippedAndDocumentsStillSync(t *testing.T) {
 				"The chat type is not supported, ext=Chat open Restricted Mode, don't allow copying or forwarding messages")
 		case "oc_good":
 			writeData(w, map[string]any{"items": []any{
-				textMsg("om_g1", "oc_good", "ou_peer", "notes: https://tenant.feishu.cn/minutes/obcnM1.", testNow.Add(-time.Hour)),
+				textMsg("om_g1", "oc_good", "ou_peer", "notes: https://tenant.feishu.cn/minutes/obcnM10000000000.", testNow.Add(-time.Hour)),
 			}})
 		default:
 			t.Errorf("messages of %q", r.URL.Query().Get("container_id"))
@@ -2126,10 +2126,10 @@ func TestIMRestrictedChatIsSkippedAndDocumentsStillSync(t *testing.T) {
 	})
 	emptySearch(f)
 	f.data("/open-apis/drive/v1/files", map[string]any{"files": []any{
-		map[string]any{"token": "obcnM2", "name": "Standup", "type": "minutes", "url": "https://tenant.feishu.cn/minutes/obcnM2", "modified_time": secs(testNow.Add(-time.Hour))},
+		map[string]any{"token": "obcnM20000000000", "name": "Standup", "type": "minutes", "url": "https://tenant.feishu.cn/minutes/obcnM20000000000", "modified_time": secs(testNow.Add(-time.Hour))},
 	}})
 	f.data("/open-apis/wiki/v2/spaces", map[string]any{"items": []any{}})
-	for _, tok := range []string{"obcnM1", "obcnM2"} {
+	for _, tok := range []string{"obcnM10000000000", "obcnM20000000000"} {
 		f.data("/open-apis/minutes/v1/minutes/"+tok, map[string]any{"minute": map[string]any{"title": "Meeting " + tok, "create_time": msgTime(testNow.Add(-2 * time.Hour)), "url": "https://tenant.feishu.cn/minutes/" + tok}})
 		f.handle("/open-apis/minutes/v1/minutes/"+tok+"/transcript", func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte("Speaker 1: hello\n"))
@@ -2163,7 +2163,7 @@ func TestIMRestrictedChatIsSkippedAndDocumentsStillSync(t *testing.T) {
 		!strings.Contains(e.Detail, "Restricted Mode") {
 		t.Errorf("error = %+v, want oc_restricted unreadable with its name", e)
 	}
-	for _, tok := range []string{"obcnM1", "obcnM2"} {
+	for _, tok := range []string{"obcnM10000000000", "obcnM20000000000"} {
 		if d, ok := docByKey(res.Docs, larksyncwire.KeyMinute+tok); !ok || d.Body == "" {
 			t.Errorf("minute %s = %+v (found %v), want read despite the restricted chat", tok, d, ok)
 		}

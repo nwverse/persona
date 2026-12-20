@@ -51,10 +51,10 @@ func TestExternalLinksRespectLiveWindow(t *testing.T) {
 	refs := ExternalLinks([]LinkReference{
 		{URL: "https://tenant.feishu.cn/wiki/" + tok, At: cut},
 		{URL: " https://tenant.feishu.cn/docx/" + tok + " ", At: cut.Add(-time.Hour)},
-		{URL: "https://tenant.feishu.cn/minutes/def", At: cut.Add(-time.Nanosecond)},
+		{URL: "https://tenant.feishu.cn/minutes/defghijklmnopqrs", At: cut.Add(-time.Nanosecond)},
 	})
 	got, n := MergePendingLinks("", refs, now)
-	want := `{"items":[{"token":"` + tok + `","obj_type":"wiki","url":"https://tenant.feishu.cn/docx/` + tok + `","message_at":1799913600},{"token":"def","obj_type":"minutes","url":"https://tenant.feishu.cn/minutes/def","message_at":1799913599,"backfill":true}]}`
+	want := `{"items":[{"token":"` + tok + `","obj_type":"wiki","url":"https://tenant.feishu.cn/docx/` + tok + `","message_at":1799913600},{"token":"defghijklmnopqrs","obj_type":"minutes","url":"https://tenant.feishu.cn/minutes/defghijklmnopqrs","message_at":1799913599,"backfill":true}]}`
 	if n != 2 || got != want {
 		t.Fatalf("added %d links: %s", n, got)
 	}

@@ -14,7 +14,7 @@ import (
 // LinkPattern finds web links in a message or a document, stopping before whitespace, quotes, brackets, parentheses
 // (Markdown / post links) and non-ASCII characters (such as CJK punctuation or adjacent text). The Unicode ellipsis
 // is included so parseDocURL can reject a link cut off by a preview instead of silently dropping the evidence.
-const LinkPattern = `https?://[A-Za-z0-9._~:/?#@!$&'*+,;=%…-]+`
+const LinkPattern = `(?i)https?://[A-Za-z0-9._~:/?#@!$&'*+,;=%…-]+`
 
 // docHosts are the sites of the two clouds' documents and minutes (a tenant's site is a subdomain).
 var docHosts = []string{"feishu.cn", "larksuite.com", "larkoffice.com"}
@@ -125,8 +125,8 @@ func parseDocURL(u string) (seg, token string, ok bool) {
 }
 
 // validTokenLength applies the known cloud-document token shapes. docx, wiki and base tokens are 27 characters; older
-// spreadsheets use 22 and current ones 27. Other kinds have older, variable-length identifiers, so they keep the
-// non-empty leading-token check rather than risking a false rejection of a real document.
+// spreadsheets use 22 and current ones 27. For variable-length legacy identifiers, reject short preview fragments
+// without requiring a single fixed length.
 func validTokenLength(kind, token string) bool {
 	switch kind {
 	case "docx", "wiki", "base", "bitable":
@@ -134,7 +134,7 @@ func validTokenLength(kind, token string) bool {
 	case "sheets", "sheet":
 		return len(token) == 22 || len(token) == 27
 	default:
-		return true
+		return len(token) >= 16
 	}
 }
 
@@ -149,11 +149,14 @@ func hasLinkEllipsis(s string) bool {
 }
 
 func TrimLinkURL(u string) string {
-	// Do not trim ASCII dots from a truncated link: parseDocURL needs the ellipsis to reject it.
-	if strings.Contains(u, "…") || strings.Contains(u, "...") {
-		return u
+	// Strip sentence punctuation but leave a terminal ellipsis for parseDocURL, even inside closing brackets.
+	for {
+		u = strings.TrimRight(u, ",;:!?)]}>\"'")
+		if !strings.HasSuffix(u, ".") || strings.HasSuffix(u, "...") {
+			return u
+		}
+		u = strings.TrimRight(u, ".")
 	}
-	return strings.TrimRight(u, ".,;:!?)]}>\"'")
 }
 
 // leadingToken is s's leading run of letters and digits (a token, without what a sentence put after it).
