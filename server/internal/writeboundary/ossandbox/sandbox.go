@@ -12,9 +12,31 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 const Command = "assistant-write-sandbox"
+
+var supportedOverride atomic.Pointer[func() bool]
+
+// Supported reports whether the host OS supports process write sandboxing.
+func Supported() bool {
+	if fn := supportedOverride.Load(); fn != nil && *fn != nil {
+		return (*fn)()
+	}
+	return supportedOS()
+}
+
+// SetSupportedForTest replaces Supported for the duration of a test and returns
+// a restore function.
+func SetSupportedForTest(fn func() bool) func() {
+	var next *func() bool
+	if fn != nil {
+		next = &fn
+	}
+	prev := supportedOverride.Swap(next)
+	return func() { supportedOverride.Store(prev) }
+}
 
 // Prefix returns the argv used before a native engine's executable.
 func Prefix(bin string, roots []string) ([]string, error) {
