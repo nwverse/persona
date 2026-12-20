@@ -603,6 +603,68 @@ test('concurrent lookups after a sign-in change keep the backoff a failed retry 
   assert.equal(f.discoveries(), 2, 'the second lookup does not clear the new backoff and run agy models again')
 })
 
+test('lookups waiting on their sign-in check never lift a backoff another lookup renewed (#35881)', async (t) => {
+  const signedOut = async (t, readCredentialStamp) => {
+    const f = await fixture(t, NEON_CATALOG, OLD_NEON_NAME, { waitForCatalog: false, modelsFail: 'Please sign in', readCredentialStamp })
+    await until('the failed first discovery', () => f.discoveries() >= 1 && f.logs.some((line) => /Please sign in/.test(line)))
+    return f
+  }
+  const lookup = (f, params = {}) => f.n.peer.call('launchers.models', params).catch((error) => error)
+
+  await t.test('one lookup while others keep failing', async (t) => {
+    let stamp = 's0', hold = null, held = 0
+    const f = await signedOut(t, async () => (hold && (held++, await hold.promise), stamp))
+    let release
+    hold = { promise: new Promise((resolve) => { release = resolve }) }
+    stamp = 's1'
+    const waiting = lookup(f)
+    await until('the lookup checking the sign-in', () => held === 1)
+    hold = null
+    await lookup(f, { refresh: true }) // another lookup retries meanwhile and fails again
+    stamp = 's2'
+    release()
+    assert.match((await waiting).message, /Please sign in/)
+    assert.equal(held, 1)
+    assert.equal(f.discoveries(), 2, 'the waiting lookup keeps the renewed backoff instead of checking and retrying again')
+  })
+
+  await t.test('a wave of lookups under a flipping sign-in', async (t) => {
+    // Read 1 is the first discovery's own; reads 2 to 4 are the three lookups', held; later reads flip between accounts.
+    let reads = 0
+    const gates = []
+    const f = await signedOut(t, async () => {
+      const read = ++reads
+      if (read === 1) return 'acct-a'
+      if (read <= 4) return await new Promise((resolve) => { gates.push(() => resolve('acct-b')) })
+      return read % 2 ? 'acct-a' : 'acct-b'
+    })
+    const wave = [lookup(f), lookup(f), lookup(f)]
+    await until('three lookups checking the sign-in', () => gates.length === 3)
+    for (const [i, open] of gates.entries()) {
+      open()
+      assert.match((await wave[i]).message, /Please sign in/)
+    }
+    assert.equal(f.discoveries(), 2, 'one retry for the whole wave')
+  })
+
+  await t.test('two lookups with the sign-in flipping back', async (t) => {
+    let reads = 0, releaseSecond
+    const second = new Promise((resolve) => { releaseSecond = resolve })
+    const stamps = { 1: 'acct-a', 2: 'acct-b', 4: 'acct-a' }
+    const f = await signedOut(t, async () => {
+      const read = ++reads
+      if (read === 3) await second
+      return stamps[read] ?? 'acct-b'
+    })
+    const first = lookup(f), later = lookup(f)
+    await until('the retry failing', () => f.discoveries() >= 2)
+    assert.match((await first).message, /Please sign in/)
+    releaseSecond()
+    assert.match((await later).message, /Please sign in/)
+    assert.equal(f.discoveries(), 2)
+  })
+})
+
 test('a failed availability check never reports an unresolved settings value as its model (#35881)', async (t) => {
   const f = await fixture(t, NEON_CATALOG, OLD_NEON_NAME, { waitForCatalog: false, modelsFail: 'Please sign in' })
   f.account({ models: NEON_CATALOG, omitAvailableModels: true })
