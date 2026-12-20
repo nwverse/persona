@@ -35,10 +35,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
     "owner_cancel_decision_id": {
       "type":"string"
     },
-    "owner_delivery_decision_id": {
-      "type":"string",
-      "description": "accepted only. The exact current owner decision (card press or ask-bound manual decision) that changed the delivery form: the PR was closed and delivery moved to configuration release/deployment, or a merged PR has no machine-verifiable deployment target. The decision is provenance-, time- and snapshot-checked; it never waives unmerged, measured not-live, open-issue or unverifiable-lookup facts."
-    },
+    "owner_delivery_decision_id": {"type":"string"},
     "findings_review": {
       "type": "object",
       "required": ["version"],
@@ -115,7 +112,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
     "waiting_on": {
       "type": "string",
       "enum": ["someone_else", "external_event", "date"],
-      "description": "parked req. someone_else prefers wake_on. 14d max unless date+evidence.target=RFC3339 owner decision ID"
+      "description": "parked; someone_else prefers wake_on; max 14d unless date target is RFC3339 owner decision ID"
     },
     "until": {
       "type": "string"
@@ -292,7 +289,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
           }
         }
       },
-      "description": "owner=card ID/needs_user. ready=PR. Group wake_on needs from. reply=lark-cli IDs. watch: read-only check, match_regex=Go RE2, match={{template "shared/watch_match" .}}. max_wait_s/stall_after_s(same hash): 0=4h/90m,-1=off"
+      "description": "owner=card ID/needs_user. ready=PR. reply=lark-cli IDs. watch: read-only check, match_regex=Go RE2, match={{template "shared/watch_match" .}}. max_wait_s/stall_after_s: 0=4h/90m,-1=off"
     }
   }
 }
