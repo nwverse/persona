@@ -554,12 +554,16 @@ export class OverviewModel {
       this.calendar = buildOverviewScheduleAndCalendar(liveMeetings, liveTodos, liveRoutines, Date.now());
     }
     if (meetingsLoaded && !client.isDetached() && client.profile.id) {
+      const projectedMeetings = projectOverviewMeetingsForLiveView(liveMeetings);
       nativeLiveView.syncMeetingsFromSchedule(
-        projectOverviewMeetingsForLiveView(liveMeetings),
+        projectedMeetings,
         Date.now(),
         client.profile.id,
         client.profile.manager
       ).catch(() => {});
+      if (typeof client.updateWidgetMeetings === 'function') {
+        client.updateWidgetMeetings(projectedMeetings);
+      }
     }
     this.recentNotificationsCount = nextNotifCount;
     if (digestSettledOk) {
