@@ -299,18 +299,23 @@ func loopbackHub(hub string) bool {
 // first connected (it needs the hub's hello: where it runs, the user's time zone), until ctx ends.
 func (b *BusHub) Run(ctx context.Context, svc *Service) error {
 	go svc.sourceSyncLoop(ctx)
+	// The manager stops when ctx ends: its turn judgments stop for good first (as on Close), then svc's work ends and
+	// drains, so none outlasting the drain writes. Service.Run's own end stops none: tests run a service again.
+	runCtx, endRun := context.WithCancel(context.WithoutCancel(ctx))
+	defer context.AfterFunc(ctx, func() { svc.tasks.turns.stop(); endRun() })()
 	runDone := make(chan struct{})
 	var ranService atomic.Bool
 	go func() {
 		defer close(runDone)
 		if b.client.Wait(ctx) == nil {
 			ranService.Store(true)
-			svc.Run(ctx)
+			svc.Run(runCtx)
 		}
 	}()
 	err := b.Serve(ctx, svc)
 	<-runDone
 	if !ranService.Load() {
+		svc.tasks.turns.stop()
 		svc.drainInflight(svc.shutdownDrainBudget())
 	}
 	return err

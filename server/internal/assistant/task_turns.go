@@ -330,6 +330,9 @@ type turnsState struct {
 	recover          roundbind.RecoverGate
 }
 
+// stop stops turn judgments and recoveries for good (Close, BusHub.Run): one ending after applies nothing, none starts.
+func (b *turnsState) stop() { b.judging.Stop(); b.recover.Stop() }
+
 // judgmentOut counts the done judgments of a task being made, and what runs once the last one has ended.
 type judgmentOut struct {
 	n     int
