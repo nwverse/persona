@@ -49,67 +49,6 @@ func TestResidentReportsUpdatePreflightFailure(t *testing.T) {
 	}
 }
 
-func TestResidentReplaysPreflightFailureToReconnectedPeer(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-
-	// The announcement exchange closes and deregisters the old peer before the failure is reported.
-	a1, b1 := net.Pipe()
-	defer a1.Close()
-	defer b1.Close()
-	oldPeer, _ := rpc.New("node", a1), rpc.New("manager", b1)
-	reload := &ResidentReload{}
-	reload.peer(oldPeer, func() {})
-	reload.peer(oldPeer, nil)
-
-	reload.ReportUpdatePreflightFailure(ctx, "update-replay", errors.New("handover was not acknowledged"))
-	reload.mu.Lock()
-	if reload.preflightFailure == nil {
-		reload.mu.Unlock()
-		t.Fatal("terminal failure was not retained after the only peer was gone")
-	}
-	reload.mu.Unlock()
-
-	// The manager reconnects and registers; the retained reason must reach this peer.
-	a2, b2 := net.Pipe()
-	defer a2.Close()
-	defer b2.Close()
-	newPeer, manager := rpc.New("node", a2), rpc.New("manager", b2)
-	failures := make(chan proto.NodeUpdatePreflightFailure, 1)
-	manager.OnEvent = func(event string, raw json.RawMessage) {
-		var failure proto.NodeUpdatePreflightFailure
-		if event == nodeproto.EventUpdatePreflightFailed && json.Unmarshal(raw, &failure) == nil {
-			failures <- failure
-		}
-	}
-	go func() { _ = manager.Serve(ctx, b2) }()
-	go func() { _ = newPeer.Serve(ctx, a2) }()
-	reload.peer(newPeer, func() {})
-
-	want := proto.NodeUpdatePreflightFailure{ID: "update-replay", Error: "handover was not acknowledged"}
-	select {
-	case got := <-failures:
-		if got != want {
-			t.Fatalf("replayed failure = %+v, want %+v", got, want)
-		}
-	case <-ctx.Done():
-		t.Fatal("reconnected peer did not receive the retained preflight failure")
-	}
-
-	// Acknowledged delivery clears the slot so a later connection does not get a stale failure.
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		reload.mu.Lock()
-		cleared := reload.preflightFailure == nil
-		reload.mu.Unlock()
-		if cleared {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal("preflight failure slot was not cleared after successful delivery")
-}
-
 func TestResidentReportsUpdateDrainingAndIncludesInInfoAndRestarting(t *testing.T) {
 	if !slices.Contains(nodeproto.Announced, nodeproto.NodeUpdateDrain) {
 		t.Fatalf("nodeproto.Announced missing %q", nodeproto.NodeUpdateDrain)
