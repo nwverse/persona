@@ -18794,13 +18794,15 @@ if os.environ.get("MOCK_CHAT_READ") == "1":
     mock_chat_read()
 
 # MOCK_MATH_INLINE=1: formulas inside lines of text, for where they sit on the line (InlineMathBaselineTests): one letter,
-# subscripts, a sub- and superscript, a sum, a fraction, in Chinese and English lines, list items, bold and inline code.
+# subscripts, a sub- and superscript, a sum, a fraction, in Chinese and English lines, list items, inline code, and inside
+# bold, italics, strikethrough and a link (#36113).
 MATH_INLINE = "a1f3c2d4-0000-4000-8000-0000000ba5e1"
 MATH_INLINE_REPLY = (
     "预报按格点算，每个格点的降雨量记作 $L_i$，整片区域的预算是 $B_{kv}$。\n\n"
     "- 每小时汇总一次 $\\sum L_i$，超过预算 $K$ 就提醒。\n"
     "- 方差按 $x_i^2$ 累加，占比写成 $\\frac{a}{b}$，**粗体里的 $L_i$** 和 `rain_mm` 并排也对齐。\n"
-    "- 求和带上下限：$\\sum_{i=1}^{n} x_i$，括号写法 \\(e^{-z}\\) 也一样。\n\n"
+    "- 求和带上下限：$\\sum_{i=1}^{n} x_i$，括号写法 \\(e^{-z}\\) 也一样。\n"
+    "- 别的写法里也要有：*斜体里的 $x_i^2$*、~~删除线里的 $K$~~、[链接里的 $B_{kv}$](https://example.com/budget)、**$\\frac{a}{b}$** 单独加粗。\n\n"
     "In English: the total $\\sum L_i$ stays under $B_{kv}$, with $K$ grid cells and a share of $\\frac{a}{b}$ each.")
 
 
