@@ -104,33 +104,38 @@ async function waitOrScrollForId(
   timeoutMs: number = 6000,
   step: string = 'waitOrScrollForId'
 ): Promise<Component | undefined> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
   const matcher = ON.id(id);
-  const direct = await tryFindId(driver, id, Math.min(timeoutMs, 2000));
+  const directWait = Math.min(Math.max(0, deadline - Date.now()), 2000);
+  const direct = await tryFindId(driver, id, directWait);
   if (direct) return direct;
+  if (Date.now() >= deadline) return undefined;
 
   const listDown = await scrollSearchContainers(driver, 'List', matcher, step, true);
   if (listDown) return listDown;
+  if (Date.now() >= deadline) return undefined;
 
   const scrollDown = await scrollSearchContainers(driver, 'Scroll', matcher, step, true);
   if (scrollDown) return scrollDown;
+  if (Date.now() >= deadline) return undefined;
 
   try {
     const displaySize = await driver.getDisplaySize();
     const x = Math.floor(displaySize.x / 2);
     const yHigh = Math.floor(displaySize.y * 0.35);
     const yLow = Math.floor(displaySize.y * 0.72);
-    for (let swipeIdx = 0; swipeIdx < 3; swipeIdx++) {
+    for (let swipeIdx = 0; swipeIdx < 3 && Date.now() < deadline; swipeIdx++) {
       await driver.swipe(x, yLow, x, yHigh, 1400);
-      try {
       await driver.delayMs(250);
-    } catch (err) {
-      throw new Error('Launch poll delay failed: ' + String(err));
-    }
       const hit = await driver.findComponent(matcher);
       if (hit) return hit;
     }
-  } catch (_) {}
-  return await tryFindId(driver, id, 1500);
+  } catch (err) {
+    logW79(step + ' swipe failed for ' + id + ': ' + String(err));
+  }
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return undefined;
+  return await tryFindId(driver, id, Math.min(remaining, 1500));
 }
 
 async function dismissPermissionDialogs(driver: Driver): Promise<void> {
@@ -268,7 +273,7 @@ async function openPalette(driver: Driver, query: string): Promise<boolean> {
   return true;
 }
 
-export default function wave79AcceptanceTests(): void {
+export function wave79CoreTests(): void {
   describe('Wave79CoreE2E', (): void => {
     it('verifies_waves_66_to_78_core_contracts_on_api26', 0, (): void => {
       // Wave 71: VisualMorphMatrix + WCAG AA contrast
@@ -368,7 +373,9 @@ export default function wave79AcceptanceTests(): void {
       expect(mc.entryCount()).assertEqual(1);
     });
   });
+}
 
+export function wave79VisualTests(): void {
   describe('Wave79VisualAcceptance', (): void => {
     it('verifies_live_ui_surfaces_repeat_rebinding_and_captures_screenshots', 0, async (): Promise<void> => {
       if (fixtureArgument('wave79Visual') !== '1') {
@@ -382,14 +389,22 @@ export default function wave79AcceptanceTests(): void {
 
       await ensureThemeMode(driver, fixtureArgument('cardDark') === '1');
 
-      // Ensure Main Chat / Assistant is shown before 01_main_chat
+      // Ensure Main Chat / Assistant is shown before measuring banners or capturing 01_main_chat
       const openedAssistant = await openPalette(driver, 'Assistant');
       expect(openedAssistant).assertTrue();
       const personaItem = await tryFindId(driver, 'quick.palette.item.workspace:persona', 4000);
       expect(personaItem !== undefined).assertTrue();
       await personaItem!.click();
       await waitForGone(driver, 'quick.palette.sheet', 4000);
-      await driver.delayMs(600);
+      const mainChatSurface = (await tryFindId(driver, 'chat.decisions.position', 6000)) ??
+        (await tryFindId(driver, 'chat.transcript', 1500)) ??
+        (await tryFindId(driver, 'chat.composer', 1500));
+      expect(mainChatSurface !== undefined).assertTrue();
+      const strayTasksSearch = await tryFindId(driver, 'core_tasks.search', 200);
+      const strayAgentsRepo = await tryFindId(driver, 'agents.repo.session', 200);
+      expect(!strayTasksSearch).assertTrue();
+      expect(!strayAgentsRepo).assertTrue();
+      logW79('main chat verified');
 
       // Verify full 3-banner surface stack has zero vertical overlap (zero negative tolerance)
       const demoStrip = await tryFindId(driver, 'demo.banner.strip', 4000);
@@ -411,17 +426,31 @@ export default function wave79AcceptanceTests(): void {
       // 01: Main chat
       await captureW79Shot(driver, '01_main_chat');
 
-      // Wide/unfolded inspector check (Mate X7)
-      const inspToggle = await tryFindId(driver, 'fold.inspector.toggle', 1500);
+      // Wide/unfolded inspector check (fail-closed when expected or when toggle is present)
+      const expectInspector = fixtureArgument('wave79ExpectInspector') === '1';
+      const inspToggle = (await tryFindId(driver, 'shell.fold.inspector', expectInspector ? 4000 : 1500)) ??
+        (await tryFindId(driver, 'fold.inspector.toggle', expectInspector ? 1500 : 800));
+      if (expectInspector) {
+        expect(inspToggle !== undefined).assertTrue();
+      }
       if (inspToggle) {
         const alreadyOpen = await tryFindId(driver, 'fold.inspector.panel', 500);
         if (!alreadyOpen) {
           await inspToggle.click();
-          await driver.delayMs(500);
         }
-        const panel = await tryFindId(driver, 'fold.inspector.panel', 2500);
-        logW79('fold.inspector.panel present=' + String(panel !== undefined));
+        const panel = await tryFindId(driver, 'fold.inspector.panel', 4000);
+        expect(panel !== undefined).assertTrue();
+        logW79('fold.inspector.panel present=true');
         await captureW79Shot(driver, '06_wide_workspace');
+        if (!alreadyOpen) {
+          const closeInsp = (await tryFindId(driver, 'fold.inspector.close', 1000)) ?? inspToggle;
+          try {
+            await closeInsp.click();
+          } catch (err) {
+            throw new Error('Closing inspector failed: ' + String(err));
+          }
+          await waitForGone(driver, 'fold.inspector.panel', 4000);
+        }
       }
 
       // 02: CoreTasks list + live RepeatItem rebinding + @Computed displayedTasks search invalidation
@@ -431,16 +460,15 @@ export default function wave79AcceptanceTests(): void {
       expect(todosItem !== undefined).assertTrue();
       await todosItem!.click();
       await waitForGone(driver, 'quick.palette.sheet', 4000);
-      await driver.delayMs(600);
+      const releaseRow = await tryFindId(driver, 'core_tasks.row.demo-todo-release', 6000);
+      expect(releaseRow !== undefined).assertTrue();
       await captureW79Shot(driver, '02_core_tasks_list');
       logW79('todos opened');
 
       // Open task A -> verify workflow -> close -> open task B -> verify PR auth notice
-      const releaseRow = await tryFindId(driver, 'core_tasks.row.demo-todo-release', 6000);
-      expect(releaseRow !== undefined).assertTrue();
       await releaseRow!.click();
       await driver.delayMs(600);
-      const wf = await waitOrScrollForId(driver, 'core_tasks.detail.workflow', 8000, 'release_workflow');
+      const wf = await waitOrScrollForId(driver, 'core_tasks.detail.workflow', 30000, 'release_workflow');
       expect(wf !== undefined).assertTrue();
       await captureW79Shot(driver, '02b_core_tasks_release_detail');
       logW79('release ok');
@@ -455,7 +483,7 @@ export default function wave79AcceptanceTests(): void {
       expect(docsRow !== undefined).assertTrue();
       await docsRow!.click();
       await driver.delayMs(600);
-      const notice = await waitOrScrollForId(driver, 'core_tasks.detail.delivery_pr_auth_notice', 8000, 'docs_pr_auth_notice');
+      const notice = await waitOrScrollForId(driver, 'core_tasks.detail.delivery_pr_auth_notice', 20000, 'docs_pr_auth_notice');
       expect(notice !== undefined).assertTrue();
       await captureW79Shot(driver, '02c_core_tasks_docs_detail');
       logW79('docs ok');
@@ -518,14 +546,14 @@ export default function wave79AcceptanceTests(): void {
         ' reviewAgent=' + String(reviewAgent !== undefined && reviewAgent !== null));
       await captureW79Shot(driver, '04_agents_list');
 
-      // 05: Background Activity sheet (if reachable in demo)
+      // 05: Background Activity sheet (trigger optional per posture; once clicked, destination is mandatory)
       const bgTrigger = (await tryFindId(driver, 'inbox-background-activity', 1000)) ??
         (await tryFindId(driver, 'background-activity-menu', 800));
       if (bgTrigger) {
         await bgTrigger.click();
-        await driver.delayMs(600);
         const scroll = await tryFindId(driver, 'activity.scroll', 4000);
-        logW79('activity.scroll present=' + String(scroll !== undefined));
+        expect(scroll !== undefined).assertTrue();
+        logW79('activity.scroll present=true');
         await captureW79Shot(driver, '05_background_activity');
         const closeAct = await tryFindId(driver, 'activity.close', 1200);
         if (closeAct) {
@@ -537,4 +565,11 @@ export default function wave79AcceptanceTests(): void {
       }
     });
   });
+}
+
+export default function wave79AcceptanceTests(): void {
+  wave79CoreTests();
+  if (fixtureArgument('wave79Visual') === '1') {
+    wave79VisualTests();
+  }
 }

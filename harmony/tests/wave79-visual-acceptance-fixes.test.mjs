@@ -198,28 +198,33 @@ test('Wave 79: ShellBannerLayout & ShellBannerMetrics enforce dynamic height inv
   assert.equal(isCallReturnPillVisible({ ...base, starterCallPhase: 'binding' }), true);
   assert.equal(isCallReturnPillVisible({ ...base, starterCallPhase: 'opening', voiceActive: true, viewingActiveVoiceChat: true }), false);
 
-  // Verify dynamic height reservation across 1, 2, 3 remote rows and combined stacks in compact & wide, demo & live
+  // Verify dynamic height reservation across 1, 2, 3 remote rows and combined stacks in compact & wide, demo & live, and nonzero compactNavInset
   for (const isWide of [false, true]) {
     for (const isDemo of [false, true]) {
-      for (const demoHeight of [0, 44, 76]) {
-        for (const callHeight of [40, 88, 136, 148]) {
-          const callTop = computeCallReturnPillTopPadding(isWide, isDemo, 0, demoHeight);
-          const normalRecTop = isDemo ? (demoHeight > 0 ? demoHeight : (isWide ? 46 : 48)) : 0;
-          const recPad = computeActiveRecordingBannerTopPadding({
-            callPillVisible: true,
-            callPillTopVp: callTop,
-            callPillHeightVp: callHeight,
-            demoStripHeightVp: demoHeight,
-            isDemo,
-            isWide
-          });
-          if (isDemo && demoHeight > 0) {
-            assert.ok(callTop >= demoHeight + BANNER_STACK_GAP_VP, `call overlaps demo: wide=${isWide} demoH=${demoHeight} callTop=${callTop}`);
+      for (const compactNavInset of (isWide ? [0] : [0, 56])) {
+        for (const demoHeight of [0, 44, 76]) {
+          for (const callHeight of [40, 88, 136, 148]) {
+            const callTop = computeCallReturnPillTopPadding(isWide, isDemo, compactNavInset, demoHeight);
+            const normalRecTop = isDemo ? (demoHeight > 0 ? demoHeight : (isWide ? 46 : 48)) : 0;
+            const recPad = computeActiveRecordingBannerTopPadding({
+              callPillVisible: true,
+              callPillTopVp: callTop,
+              callPillHeightVp: callHeight,
+              demoStripHeightVp: demoHeight,
+              isDemo,
+              isWide
+            });
+            if (isDemo && demoHeight > 0) {
+              assert.ok(callTop >= demoHeight + BANNER_STACK_GAP_VP, `call overlaps demo: wide=${isWide} inset=${compactNavInset} demoH=${demoHeight} callTop=${callTop}`);
+            }
+            if (!isWide && compactNavInset > 0) {
+              assert.ok(callTop >= compactNavInset, `call violates compactNavInset: inset=${compactNavInset} callTop=${callTop}`);
+            }
+            assert.ok(
+              normalRecTop + recPad >= callTop + callHeight + BANNER_STACK_GAP_VP,
+              `rec overlaps call: wide=${isWide} demo=${isDemo} inset=${compactNavInset} demoH=${demoHeight} callH=${callHeight}`
+            );
           }
-          assert.ok(
-            normalRecTop + recPad >= callTop + callHeight + BANNER_STACK_GAP_VP,
-            `rec overlaps call: wide=${isWide} demo=${isDemo} demoH=${demoHeight} callH=${callHeight}`
-          );
         }
       }
     }
@@ -299,12 +304,28 @@ test('Wave 79: Static boundaries, dynamic metrics wiring, concentric pill geomet
   assert.match(removalSrc, /demo\.theme\.dark/);
   assert.match(removalSrc, /demo\.theme\.light/);
   assert.equal(wfSrc.includes('Colors.tertiary'), false);
-  assert.match(testAbilitySrc, /Wave79CoreE2E/);
-  assert.match(testAbilitySrc, /Wave79VisualAcceptance/);
-  assert.match(listTestSrc, /wave79AcceptanceTests/);
+  assert.match(testAbilitySrc, /Wave79CoreE2E#/);
+  assert.match(testAbilitySrc, /Wave79VisualAcceptance#/);
+  assert.match(testAbilitySrc, /wave79CoreTests\(\)/);
+  assert.match(testAbilitySrc, /wave79VisualTests\(\)/);
+  assert.match(listTestSrc, /wave79CoreTests/);
+  assert.equal(listTestSrc.includes('wave79VisualTests'), false);
   assert.match(w79Src, /demo\.banner\.strip/);
   assert.match(w79Src, /call\.return\.container/);
+  assert.match(w79Src, /chat\.decisions\.position/);
+  assert.match(w79Src, /chat\.transcript/);
+  assert.match(w79Src, /shell\.fold\.inspector/);
+  assert.match(w79Src, /fold\.inspector\.toggle/);
+  assert.match(w79Src, /wave79ExpectInspector/);
   assert.match(w79Src, /fileIo\.statSync/);
   assert.match(w79Src, /ensureThemeMode\(/);
   assert.match(w79Src, /Timed out waiting for component to disappear:/);
+  const waitOrScrollBody = w79Src.slice(
+    w79Src.indexOf('async function waitOrScrollForId'),
+    w79Src.indexOf('async function dismissPermissionDialogs')
+  );
+  assert.equal(waitOrScrollBody.includes('Launch poll delay failed'), false);
+  assert.match(w79Src, /const deadline = Date\.now\(\) \+ Math\.max\(0, timeoutMs\);/);
+  assert.match(w79Src, /expect\(scroll !== undefined\)\.assertTrue\(\);/);
+  assert.match(w79Src, /expect\(panel !== undefined\)\.assertTrue\(\);/);
 });
