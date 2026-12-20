@@ -116,10 +116,57 @@ func TestAttributeMachineTimeMultiBinding(t *testing.T) {
 		{TodoID: "t1", MachineID: "m1", Start: start.Add(-time.Hour), End: start.Add(time.Hour)},
 		{TodoID: "t2", MachineID: "m1", Start: start.Add(-time.Hour), End: start.Add(time.Hour)},
 	}
+	// A sessionless bucket lacks session correlation evidence rather than
+	// proving one session bound two tasks: it must land in missing_evidence
+	// (with candidates and MatchMachineTime), never multi_binding.
 	r := Record{Source: "machine_usage", DedupKey: "z", Start: start, MachineID: "m1"}
 	res := Attribute([]Record{r}, bindings)[0]
-	if res.Reason != ReasonMultiBinding || len(res.Candidates) != 2 {
-		t.Fatalf("res = %+v", res)
+	if res.Reason != ReasonMissingEvidence || res.MatchLevel != MatchMachineTime || len(res.Candidates) != 2 {
+		t.Fatalf("res = %+v, want missing_evidence + machine_time + 2 candidates", res)
+	}
+}
+
+func TestAttributeKnownSessionUnboundAndPartialMinuteOverlap(t *testing.T) {
+	minute := at(10)
+	bindings := []Binding{
+		// Two concurrent tasks on OTHER sessions on the same machine.
+		{TodoID: "t-other-1", MachineID: "m1", SessionID: "s-other-1", Start: minute.Add(-time.Hour), End: minute.Add(time.Hour)},
+		{TodoID: "t-other-2", MachineID: "m1", SessionID: "s-other-2", Start: minute.Add(-time.Hour), End: minute.Add(time.Hour)},
+		// Single mid-minute binding on s-partial (linked 20s into the minute).
+		{TodoID: "t-partial", MachineID: "m1", SessionID: "s-partial", Start: minute.Add(20 * time.Second), End: minute.Add(time.Hour)},
+		// Two distinct todos partially overlapping the same minute on s-multi.
+		{TodoID: "t-m1", MachineID: "m1", SessionID: "s-multi", Start: minute.Add(-5 * time.Minute), End: minute.Add(25 * time.Second)},
+		{TodoID: "t-m2", MachineID: "m1", SessionID: "s-multi", Start: minute.Add(35 * time.Second), End: minute.Add(5 * time.Minute)},
+		// Adjacent non-overlapping bindings on s-adj: ends at minute start, starts at minute end.
+		{TodoID: "t-prev", MachineID: "m1", SessionID: "s-adj", Start: minute.Add(-5 * time.Minute), End: minute},
+		{TodoID: "t-next", MachineID: "m1", SessionID: "s-adj", Start: minute.Add(time.Minute), End: minute.Add(5 * time.Minute)},
+	}
+	records := []Record{
+		{Source: "usage_session_shard", DedupKey: "unbound-wm", MachineID: "m1", SessionID: "s-main", Start: minute, WholeMinute: true, Tokens: Tokens{In: 10}},
+		{Source: "transcript", DedupKey: "unbound-pt", MachineID: "m1", SessionID: "s-main", Start: minute, WholeMinute: false, Tokens: Tokens{In: 20}},
+		{Source: "usage_session_shard", DedupKey: "partial-one", MachineID: "m1", SessionID: "s-partial", Start: minute, WholeMinute: true, Tokens: Tokens{In: 30}},
+		{Source: "usage_session_shard", DedupKey: "partial-two", MachineID: "m1", SessionID: "s-multi", Start: minute, WholeMinute: true, Tokens: Tokens{In: 40}},
+		{Source: "usage_session_shard", DedupKey: "adj-none", MachineID: "m1", SessionID: "s-adj", Start: minute, WholeMinute: true, Tokens: Tokens{In: 50}},
+	}
+	got := Attribute(records, bindings)
+	byKey := map[string]Result{}
+	for _, r := range got {
+		byKey[r.Record.DedupKey] = r
+	}
+	if r := byKey["unbound-wm"]; r.Reason != ReasonNoBinding || len(r.Candidates) != 0 {
+		t.Fatalf("unbound-wm = %+v, want no_binding with no candidates", r)
+	}
+	if r := byKey["unbound-pt"]; r.Reason != ReasonNoBinding || len(r.Candidates) != 0 {
+		t.Fatalf("unbound-pt = %+v, want no_binding with no candidates", r)
+	}
+	if r := byKey["partial-one"]; r.Reason != ReasonMissingEvidence || len(r.Candidates) != 1 || r.Candidates[0] != "t-partial" {
+		t.Fatalf("partial-one = %+v, want missing_evidence [t-partial]", r)
+	}
+	if r := byKey["partial-two"]; r.Reason != ReasonMultiBinding || len(r.Candidates) != 2 || r.Candidates[0] != "t-m1" || r.Candidates[1] != "t-m2" {
+		t.Fatalf("partial-two = %+v, want multi_binding [t-m1 t-m2]", r)
+	}
+	if r := byKey["adj-none"]; r.Reason != ReasonNoBinding || len(r.Candidates) != 0 {
+		t.Fatalf("adj-none = %+v, want no_binding", r)
 	}
 }
 

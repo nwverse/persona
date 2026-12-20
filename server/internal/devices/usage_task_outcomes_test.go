@@ -210,8 +210,12 @@ func TestBuildTaskOutcomesMultiBindingUnattributed(t *testing.T) {
 	from := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
 	to := from.Add(24 * time.Hour)
 	linked := from.Add(time.Hour)
+	minute := from.Add(2 * time.Hour)
+	// Sessionless aggregated bucket with two concurrent tasks on different
+	// sessions lacks session correlation evidence -> missing_evidence (not
+	// multi_binding).
 	st := &fakeTaskStore{
-		buckets: []db.UsageBucketRow{taskBucket(from.Add(2*time.Hour), "m1", "seed", 100)},
+		buckets: []db.UsageBucketRow{taskBucket(minute, "m1", "seed", 100)},
 		agents: []db.TodoAgentRow{
 			{TodoID: "t1", MachineID: "m1", SessionID: "s1", LinkedAt: linked},
 			{TodoID: "t2", MachineID: "m1", SessionID: "s2", LinkedAt: linked},
@@ -224,16 +228,46 @@ func TestBuildTaskOutcomesMultiBindingUnattributed(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(ans.Tasks) != 0 {
-		t.Fatalf("multi-bound bucket must attribute to no task, got %+v", ans.Tasks)
+		t.Fatalf("sessionless bucket must attribute to no task, got %+v", ans.Tasks)
 	}
-	found := false
+	foundMissing := false
 	for _, r := range ans.Reconciliation.UnattributedReasons {
-		if r.Reason == "multi_binding" && r.Tokens.Input == 100 {
-			found = true
+		if r.Reason == "multi_binding" && r.Tokens.Input != 0 {
+			t.Fatalf("sessionless bucket must not land in multi_binding: %+v", ans.Reconciliation.UnattributedReasons)
+		}
+		if r.Reason == "missing_evidence" && r.Tokens.Input == 100 {
+			foundMissing = true
 		}
 	}
-	if !found {
-		t.Fatalf("missing multi_binding partition: %+v", ans.Reconciliation.UnattributedReasons)
+	if !foundMissing {
+		t.Fatalf("missing missing_evidence partition for sessionless bucket: %+v", ans.Reconciliation.UnattributedReasons)
+	}
+
+	// Same-session shard bound to two overlapping todos -> multi_binding.
+	stSame := &fakeTaskStore{
+		buckets: []db.UsageBucketRow{taskBucket(minute, "m1", "seed", 100)},
+		shards: []db.UsageSessionShardRow{{
+			MachineID: "m1", Ts: minute, Model: "seed", Agent: "claude", SessionID: "s-shared",
+			Input: 100, CacheRead: 100, Output: 10, Requests: 1,
+		}},
+		agents: []db.TodoAgentRow{
+			{TodoID: "t1", MachineID: "m1", SessionID: "s-shared", LinkedAt: linked},
+			{TodoID: "t2", MachineID: "m1", SessionID: "s-shared", LinkedAt: linked},
+		},
+		todos: []db.TodoRow{{ID: "t1"}, {ID: "t2"}},
+	}
+	ansSame, err := newTaskTestDevices(stSame).buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundMulti := false
+	for _, r := range ansSame.Reconciliation.UnattributedReasons {
+		if r.Reason == "multi_binding" && r.Tokens.Input == 100 {
+			foundMulti = true
+		}
+	}
+	if !foundMulti {
+		t.Fatalf("same-session multi-todo shard must land in multi_binding: %+v", ansSame.Reconciliation.UnattributedReasons)
 	}
 }
 
@@ -397,5 +431,138 @@ func TestReportedModelIsNotServedEvidence(t *testing.T) {
 	}
 	if att.Requested.Model != nil || att.Requested.Effort != nil {
 		t.Fatalf("attempt requested must be null: %+v", att.Requested)
+	}
+}
+
+// TestStep600And3600RollupAlignsMinuteShards verifies that 10-minute (step=600)
+// and hourly (step=3600) rolled-up machine_usage rows align all their 1-minute
+// usage_session_shards via epoch date_bin flooring, preserving minute-level
+// attribution when conserved and failing closed to missing_evidence when a
+// shard is missing.
+func TestStep600And3600RollupAlignsMinuteShards(t *testing.T) {
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	from := base.Add(-time.Hour)
+	to := base.Add(3 * time.Hour)
+	link := base.Add(-10 * time.Minute)
+	release := base.Add(2 * time.Hour)
+
+	b600 := db.UsageBucketRow{
+		MachineID: "m1", Ts: base, Step: db.UsageRolledStep, Model: "seed", Agent: "claude", Dir: "~/w/a",
+		Input: 350, CacheWrite: 30, CacheRead: 1500, Output: 35, Requests: 4,
+	}
+	b600Incomplete := db.UsageBucketRow{
+		MachineID: "m1", Ts: base.Add(10 * time.Minute), Step: db.UsageRolledStep, Model: "seed", Agent: "claude", Dir: "~/w/b",
+		Input: 500, CacheWrite: 0, CacheRead: 2000, Output: 50, Requests: 5,
+	}
+	b3600 := db.UsageBucketRow{
+		MachineID: "m1", Ts: base.Add(time.Hour), Step: db.UsageHourStep, Model: "seed", Agent: "claude", Dir: "~/w/c",
+		Input: 200, CacheWrite: 10, CacheRead: 800, Output: 20, Requests: 2,
+	}
+
+	st := &fakeTaskStore{
+		enabled: true,
+		buckets: []db.UsageBucketRow{b600, b600Incomplete, b3600},
+		shards: []db.UsageSessionShardRow{
+			{MachineID: "m1", Ts: base, Model: "seed", Agent: "claude", Dir: "~/w/a", SessionID: "s1", Input: 100, CacheWrite: 10, CacheRead: 500, Output: 10, Requests: 1},
+			{MachineID: "m1", Ts: base.Add(3 * time.Minute), Model: "seed", Agent: "claude", Dir: "~/w/a", SessionID: "s1", Input: 150, CacheWrite: 10, CacheRead: 600, Output: 15, Requests: 2},
+			{MachineID: "m1", Ts: base.Add(7 * time.Minute), Model: "seed", Agent: "claude", Dir: "~/w/a", SessionID: "s-main", Input: 100, CacheWrite: 10, CacheRead: 400, Output: 10, Requests: 1},
+			// Incomplete shard sum (200 vs 500) -> fail-closed to bucketToRecord.
+			{MachineID: "m1", Ts: base.Add(12 * time.Minute), Model: "seed", Agent: "claude", Dir: "~/w/b", SessionID: "s1", Input: 200, CacheWrite: 0, CacheRead: 800, Output: 20, Requests: 2},
+			{MachineID: "m1", Ts: base.Add(83 * time.Minute), Model: "seed", Agent: "claude", Dir: "~/w/c", SessionID: "s2", Input: 200, CacheWrite: 10, CacheRead: 800, Output: 20, Requests: 2},
+		},
+		agents: []db.TodoAgentRow{
+			{TodoID: "t1", MachineID: "m1", SessionID: "s1", LinkedAt: link, ReleasedAt: &release},
+			{TodoID: "t2", MachineID: "m1", SessionID: "s2", LinkedAt: link, ReleasedAt: &release},
+		},
+		todos: []db.TodoRow{
+			{ID: "t1", Title: "rolled 600", CreatedAt: link, DoneAt: &release, DoneBy: db.DoneByReview},
+			{ID: "t2", Title: "rolled 3600", CreatedAt: link, DoneAt: &release, DoneBy: db.DoneByReview},
+		},
+	}
+	ans, err := newTaskTestDevices(st).buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ans.Reconciliation.Reconciled {
+		t.Fatalf("reconciliation failed: %+v", ans.Reconciliation.ByTokenType)
+	}
+	for _, p := range ans.Reconciliation.ByTokenType {
+		if p.Diff != 0 {
+			t.Fatalf("token %s diff=%d", p.TokenType, p.Diff)
+		}
+	}
+	byID := map[string]devicewire.UsageTask{}
+	for _, tw := range ans.Tasks {
+		byID[string(tw.TodoID)] = tw
+	}
+	if byID["t1"].Tokens.Input != 250 || byID["t1"].Tokens.Requests != 3 {
+		t.Fatalf("t1 tokens=%+v, want in=250 req=3", byID["t1"].Tokens)
+	}
+	if byID["t2"].Tokens.Input != 200 || byID["t2"].Tokens.Requests != 2 {
+		t.Fatalf("t2 tokens=%+v, want in=200 req=2", byID["t2"].Tokens)
+	}
+	byReason := map[string]devicewire.UsageReasonPartition{}
+	for _, r := range ans.Reconciliation.UnattributedReasons {
+		byReason[r.Reason] = r
+	}
+	if byReason["no_binding"].Tokens.Input != 100 {
+		t.Fatalf("no_binding=%+v, want in=100", byReason["no_binding"])
+	}
+	if byReason["missing_evidence"].Tokens.Input != 500 {
+		t.Fatalf("missing_evidence=%+v, want in=500", byReason["missing_evidence"])
+	}
+	if byReason["multi_binding"].Tokens.Input != 0 {
+		t.Fatalf("multi_binding=%+v, want 0", byReason["multi_binding"])
+	}
+}
+
+// TestSessionPartialMinuteOverlapSingleAndMultiTodo pins 2a classification on
+// known sessions: 0 overlap -> no_binding, 1 mid-minute overlap ->
+// missing_evidence, >=2 overlapping todos on the same session -> multi_binding.
+func TestSessionPartialMinuteOverlapSingleAndMultiTodo(t *testing.T) {
+	minute := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	from := minute.Add(-time.Hour)
+	to := minute.Add(time.Hour)
+	parent := db.UsageBucketRow{
+		MachineID: "m1", Ts: minute, Step: 60, Model: "seed", Agent: "claude",
+		Input: 330, CacheRead: 990, Output: 33, Requests: 3,
+	}
+	st := &fakeTaskStore{
+		enabled: true,
+		buckets: []db.UsageBucketRow{parent},
+		shards: []db.UsageSessionShardRow{
+			{MachineID: "m1", Ts: minute, Model: "seed", Agent: "claude", SessionID: "s-unbound", Input: 100, CacheRead: 300, Output: 10, Requests: 1},
+			{MachineID: "m1", Ts: minute, Model: "seed", Agent: "claude", SessionID: "s-one", Input: 110, CacheRead: 330, Output: 11, Requests: 1},
+			{MachineID: "m1", Ts: minute, Model: "seed", Agent: "claude", SessionID: "s-two", Input: 120, CacheRead: 360, Output: 12, Requests: 1},
+		},
+		agents: []db.TodoAgentRow{
+			// Concurrent active task on another session must not contaminate s-unbound.
+			{TodoID: "t-bg", MachineID: "m1", SessionID: "s-bg", LinkedAt: minute.Add(-5 * time.Minute)},
+			// s-one starts 20s into the minute -> partial single overlap -> missing_evidence.
+			{TodoID: "t-one", MachineID: "m1", SessionID: "s-one", LinkedAt: minute.Add(20 * time.Second)},
+			// s-two overlaps t-a (ends at +20s) and t-b (starts at +40s) -> multi_binding.
+			{TodoID: "t-a", MachineID: "m1", SessionID: "s-two", LinkedAt: minute.Add(-5 * time.Minute), ReleasedAt: ptrTaskTime(minute.Add(20 * time.Second))},
+			{TodoID: "t-b", MachineID: "m1", SessionID: "s-two", LinkedAt: minute.Add(40 * time.Second)},
+		},
+	}
+	ans, err := newTaskTestDevices(st).buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ans.Reconciliation.Reconciled {
+		t.Fatalf("reconciliation broken: %+v", ans.Reconciliation.ByTokenType)
+	}
+	byReason := map[string]devicewire.UsageReasonPartition{}
+	for _, r := range ans.Reconciliation.UnattributedReasons {
+		byReason[r.Reason] = r
+	}
+	if byReason["no_binding"].Tokens.Input != 100 {
+		t.Fatalf("no_binding=%+v, want 100", byReason["no_binding"])
+	}
+	if byReason["missing_evidence"].Tokens.Input != 110 {
+		t.Fatalf("missing_evidence=%+v, want 110", byReason["missing_evidence"])
+	}
+	if byReason["multi_binding"].Tokens.Input != 120 {
+		t.Fatalf("multi_binding=%+v, want 120", byReason["multi_binding"])
 	}
 }

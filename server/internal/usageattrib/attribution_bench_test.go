@@ -146,17 +146,17 @@ func bruteForceAttributeOne(r Record, bindings []Binding) Result {
 			return res
 		}
 		if r.WholeMinute {
-			var mm []Binding
+			var om []Binding
 			for _, b := range bindings {
-				if b.MachineID == r.MachineID && b.CoversMinute(r.Start) {
-					mm = append(mm, b)
+				if b.MachineID == r.MachineID && b.SessionID == r.SessionID && overlapsMinute(b, r.Start) {
+					om = append(om, b)
 				}
 			}
-			if len(mm) == 0 {
+			if len(om) == 0 {
 				res.Reason = ReasonNoBinding
 				return res
 			}
-			todos := collectTodos(mm)
+			todos := collectTodos(om)
 			if len(todos) > 1 {
 				res.Reason = ReasonMultiBinding
 				res.Candidates = todos
@@ -166,6 +166,8 @@ func bruteForceAttributeOne(r Record, bindings []Binding) Result {
 			res.Candidates = todos
 			return res
 		}
+		res.Reason = ReasonNoBinding
+		return res
 	}
 	var mm []Binding
 	for _, b := range bindings {
@@ -178,11 +180,6 @@ func bruteForceAttributeOne(r Record, bindings []Binding) Result {
 		return res
 	}
 	todos := collectTodos(mm)
-	if len(todos) > 1 {
-		res.Reason = ReasonMultiBinding
-		res.Candidates = todos
-		return res
-	}
 	res.Reason = ReasonMissingEvidence
 	res.Candidates = todos
 	res.MatchLevel = MatchMachineTime

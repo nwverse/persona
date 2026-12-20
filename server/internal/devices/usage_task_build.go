@@ -20,6 +20,24 @@ var taskEventKinds = []string{
 	"task_reviewed", "rework_escalated", "todo_reopened",
 }
 
+func normalizeBucketStep(step int16) int64 {
+	if step <= 0 {
+		return db.UsageMinuteStep
+	}
+	return int64(step)
+}
+
+// alignUnixStep floors t to a step-second boundary relative to Unix epoch,
+// matching Postgres date_bin(make_interval(secs => step), ts, timestamptz 'epoch').
+func alignUnixStep(t time.Time, step int64) int64 {
+	sec := t.Unix()
+	rem := sec % step
+	if rem < 0 {
+		rem += step
+	}
+	return sec - rem
+}
+
 // loadDeduplicatedRecords reads the usage universe (buckets + conserved session
 // shards) and deduplicates it without loading todo bindings or running
 // attribution. Shared by loadAttribution and buildCoverageGaps.
@@ -44,8 +62,10 @@ func (d *Devices) loadDeduplicatedRecords(ctx context.Context, q usageTaskQuery,
 			return nil, usageattrib.DedupStats{}, err
 		}
 	}
-	// Index shards by parent bucket identity using numeric timestamp fields so
-	// we avoid per-row RFC3339Nano string formatting allocations.
+	// Index 1-minute session shards per distinct parent bucket step actually
+	// present in rows (typically 60s for recent data and 600s/3600s after
+	// RollupUsage), aligning shard timestamps with the same epoch floor as
+	// Postgres date_bin so rolled-up buckets still match their minute shards.
 	type parentKey struct {
 		machine  string
 		tsSec    int64
@@ -55,10 +75,28 @@ func (d *Devices) loadDeduplicatedRecords(ctx context.Context, q usageTaskQuery,
 		agent    string
 		dir      string
 	}
-	shardByParent := make(map[parentKey][]db.UsageSessionShardRow, len(rows))
-	for _, sh := range shards {
-		k := parentKey{sh.MachineID, sh.Ts.Unix(), int32(sh.Ts.Nanosecond()), sh.Model, sh.Launcher, sh.Agent, sh.Dir}
-		shardByParent[k] = append(shardByParent[k], sh)
+	stepRowCounts := make(map[int64]int, 2)
+	for _, r := range rows {
+		stepRowCounts[normalizeBucketStep(r.Step)]++
+	}
+	shardsByStep := make(map[int64]map[parentKey][]db.UsageSessionShardRow, len(stepRowCounts))
+	if len(shards) > 0 {
+		for step, rowCount := range stepRowCounts {
+			m := make(map[parentKey][]db.UsageSessionShardRow, rowCount)
+			for _, sh := range shards {
+				var tsSec int64
+				var tsNsec int32
+				if step == db.UsageMinuteStep {
+					tsSec = sh.Ts.Unix()
+					tsNsec = int32(sh.Ts.Nanosecond())
+				} else {
+					tsSec = alignUnixStep(sh.Ts, step)
+				}
+				k := parentKey{sh.MachineID, tsSec, tsNsec, sh.Model, sh.Launcher, sh.Agent, sh.Dir}
+				m[k] = append(m[k], sh)
+			}
+			shardsByStep[step] = m
+		}
 	}
 	capHint := len(rows)
 	if len(shards) > capHint {
@@ -72,8 +110,17 @@ func (d *Devices) loadDeduplicatedRecords(ctx context.Context, q usageTaskQuery,
 				continue
 			}
 		}
-		k := parentKey{r.MachineID, r.Ts.Unix(), int32(r.Ts.Nanosecond()), r.Model, r.Launcher, r.Agent, r.Dir}
-		parentShards := shardByParent[k]
+		step := normalizeBucketStep(r.Step)
+		var tsSec int64
+		var tsNsec int32
+		if step == db.UsageMinuteStep {
+			tsSec = r.Ts.Unix()
+			tsNsec = int32(r.Ts.Nanosecond())
+		} else {
+			tsSec = alignUnixStep(r.Ts, step)
+		}
+		k := parentKey{r.MachineID, tsSec, tsNsec, r.Model, r.Launcher, r.Agent, r.Dir}
+		parentShards := shardsByStep[step][k]
 		if recs, ok := shardRecordsForBucket(r, parentShards); ok {
 			records = append(records, recs...)
 			continue

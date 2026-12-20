@@ -154,9 +154,8 @@ type intervalIndex struct {
 }
 
 type machineIndex struct {
-	raw         []Binding
-	contains    intervalIndex
-	wholeMinute intervalIndex
+	raw      []Binding
+	contains intervalIndex
 }
 
 type bindingIndex struct {
@@ -194,20 +193,9 @@ func (idx *bindingIndex) machineContains(machine usageattribwire.MachineID, t ti
 		return false, nil
 	}
 	if !m.contains.built {
-		m.contains = buildIntervalIndex(m.raw, false)
+		m.contains = buildIntervalIndex(m.raw)
 	}
 	return m.contains.lookup(t)
-}
-
-func (idx *bindingIndex) machineCoversMinute(machine usageattribwire.MachineID, minute time.Time) (bool, []usageattribwire.TodoID) {
-	m := idx.byMachine[machine]
-	if m == nil {
-		return false, nil
-	}
-	if !m.wholeMinute.built {
-		m.wholeMinute = buildIntervalIndex(m.raw, true)
-	}
-	return m.wholeMinute.lookup(minute)
 }
 
 type sweepEvent struct {
@@ -218,37 +206,17 @@ type sweepEvent struct {
 
 // buildIntervalIndex compresses a machine's bindings into disjoint elementary
 // time segments recording whether any binding covers the segment and up to two
-// distinct sorted TodoIDs (sufficient to distinguish no_binding, unique
-// candidate missing_evidence, and multi_binding).
-//
-// When wholeMinute is true, each binding [Start, End) covers minute start m iff
-// Start <= m and (End == 0 || m + 1m <= End), which is the half-open range
-// [Start, End - 1m + 1ns) in discrete time.Time.
-func buildIntervalIndex(bindings []Binding, wholeMinute bool) intervalIndex {
+// distinct sorted TodoIDs (sufficient to distinguish no_binding from
+// missing_evidence with candidate coverage on sessionless buckets).
+func buildIntervalIndex(bindings []Binding) intervalIndex {
 	events := make([]sweepEvent, 0, len(bindings)*2)
 	for _, b := range bindings {
 		start := b.Start.Round(0)
-		if !wholeMinute {
-			if !b.End.IsZero() {
-				end := b.End.Round(0)
-				if !start.Before(end) {
-					continue
-				}
-				events = append(events,
-					sweepEvent{at: start, delta: 1, todo: b.TodoID},
-					sweepEvent{at: end, delta: -1, todo: b.TodoID},
-				)
-			} else {
-				events = append(events, sweepEvent{at: start, delta: 1, todo: b.TodoID})
-			}
-			continue
-		}
 		if !b.End.IsZero() {
-			lastStart := b.End.Round(0).Add(-time.Minute)
-			if lastStart.Before(start) {
+			end := b.End.Round(0)
+			if !start.Before(end) {
 				continue
 			}
-			end := lastStart.Add(1)
 			events = append(events,
 				sweepEvent{at: start, delta: 1, todo: b.TodoID},
 				sweepEvent{at: end, delta: -1, todo: b.TodoID},
@@ -449,50 +417,87 @@ func attributeOne(r Record, idx *bindingIndex) Result {
 			}
 			return res
 		}
-		// A session shard whose minute is not wholly covered stays ambiguous or
-		// unbound rather than falling through to machine-time guessing.
+		// A session shard whose minute is not wholly covered must NEVER consult
+		// other sessions on the same machine. Check only whether THIS
+		// (machine, session)'s bindings partially overlap [Start, Start+60s):
+		//   - 0 overlapping bindings (main chat, supervisor, unbound session) -> no_binding
+		//   - 1 overlapping todo (mid-minute bind/release) -> missing_evidence
+		//   - >=2 distinct overlapping todos on this session -> multi_binding
 		if r.WholeMinute {
-			m, cands := idx.machineCoversMinute(r.MachineID, r.Start)
-			if !m {
+			var overlapMatched bool
+			var ovFirst, ovSecond usageattribwire.TodoID
+			for _, b := range sessionBindings {
+				if !overlapsMinute(b, r.Start) {
+					continue
+				}
+				overlapMatched = true
+				if b.TodoID != "" {
+					if ovFirst == "" {
+						ovFirst = b.TodoID
+					} else if b.TodoID != ovFirst {
+						ovSecond = b.TodoID
+						break
+					}
+				}
+			}
+			if !overlapMatched {
 				res.Reason = ReasonNoBinding
 				return res
 			}
-			if len(cands) > 1 {
+			if ovSecond != "" {
+				a, b := ovFirst, ovSecond
+				if b < a {
+					a, b = b, a
+				}
 				res.Reason = ReasonMultiBinding
-				res.Candidates = cands
+				res.Candidates = []usageattribwire.TodoID{a, b}
 				return res
 			}
 			res.Reason = ReasonMissingEvidence
-			res.Candidates = cands
+			if ovFirst != "" {
+				res.Candidates = []usageattribwire.TodoID{ovFirst}
+			}
 			return res
 		}
+		// Known session at a point instant with no binding on this session:
+		// unbound session, never attribute or mislabel via other sessions.
+		res.Reason = ReasonNoBinding
+		return res
 	}
 
 	// No session identity: an aggregated machine/time bucket (the stored
 	// machine_usage rows carry no session column) can never be deterministically
-	// attributed to one task — even when exactly one binding happens to cover
-	// the instant, another concurrent session or an unbound session could own
-	// the tokens. Such records stay unattributed:
+	// attributed to one task — even when one or more tasks ran on the machine,
+	// the record itself lacks session correlation evidence rather than proving a
+	// single session was bound to multiple tasks:
 	//   - no machine/time binding at all -> no_binding
-	//   - several distinct todos overlap  -> multi_binding (ambiguous)
-	//   - exactly one candidate but no correlation receipt -> missing_evidence
-	// The candidate is kept for coverage reporting but is never counted as
-	// attributed. Real attribution requires session/request identity from the
-	// metering source (the collection-point work tracked with this slice).
+	//   - >=1 candidate on machine/time  -> missing_evidence (keep candidates
+	//     and MatchMachineTime for coverage reporting; never multi_binding)
 	m, cands := idx.machineContains(r.MachineID, r.Start)
 	if !m {
 		res.Reason = ReasonNoBinding
-		return res
-	}
-	if len(cands) > 1 {
-		res.Reason = ReasonMultiBinding
-		res.Candidates = cands
 		return res
 	}
 	res.Reason = ReasonMissingEvidence
 	res.Candidates = cands
 	res.MatchLevel = MatchMachineTime
 	return res
+}
+
+// overlapsMinute reports whether half-open binding [b.Start, b.End) intersects
+// half-open minute [minute, minute+60s). Empty/inverted bindings never overlap.
+func overlapsMinute(b Binding, minute time.Time) bool {
+	if !b.End.IsZero() && !b.Start.Before(b.End) {
+		return false
+	}
+	minuteEnd := minute.Add(time.Minute)
+	if !b.Start.Before(minuteEnd) {
+		return false
+	}
+	if !b.End.IsZero() && !b.End.After(minute) {
+		return false
+	}
+	return true
 }
 
 // Reconcile builds the partition from attribution results. Every result is
