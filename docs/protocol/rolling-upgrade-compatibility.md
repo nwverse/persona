@@ -1305,6 +1305,11 @@ default manager.
 - An older manager that writes the settings back keeps `feature_channel`, `feature_seen_stage` and
   `feature_kept_previous`, as it keeps every field it does not know. It does not apply `feature_kept_previous`, so a
   manager downgraded past it decides those features by their channel until it is upgraded again.
+- `memory_dreaming` and `sota_tool_surface` follow the channel from the version that lists them (#35758). Its first
+  start on `beta` or `dev` records them in `feature_kept_previous`, so the upgrade turns neither on; on `stable` nothing
+  changes. `memory_dreaming` keeps its JSON key, so an older manager reads the saved choice as before.
+- `attention_decay` and `memrecall_snr` are listed from the same version, locked to `manager.json`'s
+  `assistant.attention_decay` and `PERSONA_MEMRECALL_SNR` (unset is off), so no channel changes them.
 
 ## Collaboration roles (`model_roles`)
 

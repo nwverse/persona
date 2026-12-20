@@ -6,10 +6,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel/featurechanneladapt"
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -112,5 +114,76 @@ func TestSeeFeatureStagesWritesOnlyItsRecord(t *testing.T) {
 	SeeFeatureStages(ctx, st, ProfileKey, func() { changed++ }, t.Logf)
 	if st.writes != 1 || changed != 1 {
 		t.Fatalf("an unchanged record was written again: %d writes", st.writes)
+	}
+}
+
+// manager.json's assistant.memory_dreaming is a default the channel does not override, false included; without it,
+// the channel decides, and a saved choice wins over both (#35758).
+func TestMemoryDreamingFollowsTheFileThenTheChannel(t *testing.T) {
+	no := false
+	for _, tc := range []struct {
+		name    string
+		channel string
+		saved   *bool
+		h       assistantwire.Placement
+		want    bool
+	}{
+		{"stable, nothing", "stable", nil, assistantwire.Placement{}, false},
+		{"stable, the file on", "stable", nil, assistantwire.Placement{MemoryDreaming: true}, true},
+		{"beta, nothing", "beta", nil, assistantwire.Placement{}, true},
+		{"beta, the file off", "beta", nil, assistantwire.Placement{MemoryDreamingSet: true}, false},
+		{"beta, saved off", "beta", &no, assistantwire.Placement{MemoryDreaming: true}, false},
+	} {
+		r := featurechanneladapt.Record{FeatureChannel: tc.channel, MemoryDreaming: tc.saved}
+		if got := MemoryDreamingOn(assistantwire.UILabs{}, r, tc.h); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The tool surface's channel default follows the channel and a kept previous behavior, not the saved mode or the file,
+// which ResolveToolSurface applies.
+func TestToolSurfaceChannelDefault(t *testing.T) {
+	if ToolSurfaceChannelOn(assistantwire.UILabs{}, featurechanneladapt.Record{}) {
+		t.Error("on with stable")
+	}
+	if !ToolSurfaceChannelOn(assistantwire.UILabs{}, featurechanneladapt.Record{FeatureChannel: "beta"}) {
+		t.Error("off with beta")
+	}
+	kept := featurechanneladapt.Record{FeatureChannel: "beta", FeatureKeptPrevious: []string{"sota_tool_surface"}}
+	if ToolSurfaceChannelOn(assistantwire.UILabs{}, kept) {
+		t.Error("on with beta while kept on its previous behavior")
+	}
+	view := featurechanneladapt.Channels(assistantwire.UILabs{}, FeatureRecord(featurechanneladapt.Record{FeatureChannel: "beta"},
+		assistantwire.Placement{}, assistantwire.ToolSurfaceLegacy, assistantwire.ToolSurfaceCompact), true)
+	for _, d := range view.Features {
+		if d.Feature == "sota_tool_surface" && (!d.Effective || d.Source != "lock") {
+			t.Errorf("with the file compact over a saved legacy: %+v", d)
+		}
+	}
+}
+
+// memrecall_snr follows PERSONA_MEMRECALL_SNR exactly as memrecall reads it, unset being off, through the registry's
+// lock; attention_decay follows what manager.json says (#35758).
+func TestServerLocksFollowTheFileAndTheEnvironment(t *testing.T) {
+	for value, want := range map[string]bool{"": false, "0": false, "off": false, "1": true, "on": true, "YES": true} {
+		t.Setenv(memrecall.EnvRecallSNR, value)
+		if got := RecallSNROn(); got != want || got != memrecall.RecallSNREnabled(os.Getenv) {
+			t.Errorf("%q: %v, want %v", value, got, want)
+		}
+	}
+	t.Setenv(memrecall.EnvRecallSNR, "")
+	view := featurechanneladapt.Channels(assistantwire.UILabs{}, ServerLocks(featurechanneladapt.Record{FeatureChannel: "dev"}, true), true)
+	for _, d := range view.Features {
+		switch d.Feature {
+		case "attention_decay":
+			if !d.Effective || d.Source != "lock" {
+				t.Errorf("attention_decay with the file on: %+v", d)
+			}
+		case "memrecall_snr":
+			if d.Effective || d.Source != "lock" {
+				t.Errorf("memrecall_snr unset on dev: %+v", d)
+			}
+		}
 	}
 }
