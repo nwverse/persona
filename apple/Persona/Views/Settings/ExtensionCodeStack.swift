@@ -143,6 +143,67 @@ struct CodeBlockStack: View {
         case .code(_, let c):
             CodeFileBlock(code: c, model: model, link: $link, fills: false)
                 .padding(.horizontal, Theme.Space.page).padding(.vertical, Theme.Space.s)
+        case .diffHeader, .hunk, .diffLine, .diffPair, .diffNote, .diffLoad, .diffMore:
+            diffBlock(b)
+        case .inlineThread(let id, let d, let t):
+            inlineThread(id: id, d, t).id(Self.threadAnchor(id))
+        case .diffFolded(_, let key, let note):
+            Button {
+                withAnimation(Theme.Motion.state) { state.setFolded(key, false, initially: true) }
+            } label: {
+                HStack(spacing: Theme.Space.s) {
+                    Text(note).foregroundStyle(.secondary)
+                    Text("Show").foregroundStyle(Theme.accent)
+                }
+                .font(Theme.Font.caption)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(Theme.Space.m)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .background(Theme.Fill.chip.opacity(0.5))
+            .padding(.horizontal, Theme.Space.page)
+            .accessibilityIdentifier("code-diff-folded-\(key)")
+        case .reviewTools(_, let files, let viewed, let open):
+            reviewTools(files: files, viewed: viewed, open: open)
+        case .gapBar(_, let key, let d, let g, let hidden, let first, let last, let header):
+            CodeGapBar(name: "code-gap-\(key)-\(g.at)", hidden: hidden, first: first, last: last, header: header,
+                       busy: state.gapBusy.contains(CodePageState.gapKey(key, g.at))) { way in showGap(d, key: key, g, way) }
+                .padding(.horizontal, Theme.Space.page)
+        case .inlineComposer(let id, let d, let anchor):
+            inlineComposer(id: id, d: d, anchor: anchor)
+        case .threadTitle(_, let title, let resolved):
+            HStack(spacing: Theme.Space.s) {
+                Text(title).font(Theme.Font.sectionHeader).foregroundStyle(.secondary).lineLimit(1)
+                if resolved { Chip(text: String(localized: "Resolved"), look: .tint(Theme.positive)).lineLimit(1) }
+            }
+            .padding(.horizontal, Theme.Space.page + Theme.Space.xs)
+            .padding(.top, Theme.Space.m)
+            .padding(.bottom, Theme.Space.xs)
+        case .comment(_, let c):
+            CodeCommentView(author: c.author, avatar: c.avatar?.url, at: c.at, markdown: c.body ?? "",
+                            badge: c.badge.map { ($0.text, $0.tone) }, event: c.event == true, link: $link)
+                .padding(.horizontal, Theme.Space.page + Theme.Space.xs)
+                .padding(.vertical, Theme.Space.s)
+        case .reply(let id, let action, let placeholder):
+            CodeComposerView(placeholder: placeholder, text: draft(id),
+                             buttons: [(String(localized: "Reply"), nil, action.id, { send(action, id: id, ["body": draftText(id)]) })],
+                             running: model.running, identifier: "code-reply-\(id)")
+                .padding(.horizontal, Theme.Space.page).padding(.vertical, Theme.Space.s)
+        case .composer(_, let c):
+            CodeComposerView(placeholder: c.placeholder ?? "", text: Binding(get: { model.values[c.name] ?? "" }, set: { model.values[c.name] = $0 }),
+                             buttons: c.buttons.map { b in (b.title, b.tone, b.action.id, { composerRun(b, name: c.name) }) },
+                             running: model.running, identifier: "code-composer-\(c.name)")
+                .padding(.horizontal, Theme.Space.page).padding(.vertical, Theme.Space.s)
+        case .gap:
+            Color.clear.frame(height: Theme.Space.l)
+        }
+    }
+
+    // Keep the large diff payloads and their view temporaries out of the other rows' Debug stack frame.
+    @ViewBuilder private func diffBlock(_ b: CodePageBlock) -> some View {
+        switch b {
         case .diffHeader(_, let key, let d, let folded):
             CodeDiffFileHeader(path: d.path, oldPath: d.oldPath, status: d.status, additions: d.additions,
                                deletions: d.deletions, folded: folded,
@@ -197,59 +258,7 @@ struct CodeBlockStack: View {
             .foregroundStyle(Theme.accent)
             .background(Theme.Fill.chip)
             .padding(.horizontal, Theme.Space.page)
-        case .inlineThread(let id, let d, let t):
-            inlineThread(id: id, d, t).id(Self.threadAnchor(id))
-        case .diffFolded(_, let key, let note):
-            Button {
-                withAnimation(Theme.Motion.state) { state.setFolded(key, false, initially: true) }
-            } label: {
-                HStack(spacing: Theme.Space.s) {
-                    Text(note).foregroundStyle(.secondary)
-                    Text("Show").foregroundStyle(Theme.accent)
-                }
-                .font(Theme.Font.caption)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity)
-                .padding(Theme.Space.m)
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .background(Theme.Fill.chip.opacity(0.5))
-            .padding(.horizontal, Theme.Space.page)
-            .accessibilityIdentifier("code-diff-folded-\(key)")
-        case .reviewTools(_, let files, let viewed, let open):
-            reviewTools(files: files, viewed: viewed, open: open)
-        case .gapBar(_, let key, let d, let g, let hidden, let first, let last, let header):
-            CodeGapBar(name: "code-gap-\(key)-\(g.at)", hidden: hidden, first: first, last: last, header: header,
-                       busy: state.gapBusy.contains(CodePageState.gapKey(key, g.at))) { way in showGap(d, key: key, g, way) }
-                .padding(.horizontal, Theme.Space.page)
-        case .inlineComposer(let id, let d, let anchor):
-            inlineComposer(id: id, d: d, anchor: anchor)
-        case .threadTitle(_, let title, let resolved):
-            HStack(spacing: Theme.Space.s) {
-                Text(title).font(Theme.Font.sectionHeader).foregroundStyle(.secondary).lineLimit(1)
-                if resolved { Chip(text: String(localized: "Resolved"), look: .tint(Theme.positive)).lineLimit(1) }
-            }
-            .padding(.horizontal, Theme.Space.page + Theme.Space.xs)
-            .padding(.top, Theme.Space.m)
-            .padding(.bottom, Theme.Space.xs)
-        case .comment(_, let c):
-            CodeCommentView(author: c.author, avatar: c.avatar?.url, at: c.at, markdown: c.body ?? "",
-                            badge: c.badge.map { ($0.text, $0.tone) }, event: c.event == true, link: $link)
-                .padding(.horizontal, Theme.Space.page + Theme.Space.xs)
-                .padding(.vertical, Theme.Space.s)
-        case .reply(let id, let action, let placeholder):
-            CodeComposerView(placeholder: placeholder, text: draft(id),
-                             buttons: [(String(localized: "Reply"), nil, action.id, { send(action, id: id, ["body": draftText(id)]) })],
-                             running: model.running, identifier: "code-reply-\(id)")
-                .padding(.horizontal, Theme.Space.page).padding(.vertical, Theme.Space.s)
-        case .composer(_, let c):
-            CodeComposerView(placeholder: c.placeholder ?? "", text: Binding(get: { model.values[c.name] ?? "" }, set: { model.values[c.name] = $0 }),
-                             buttons: c.buttons.map { b in (b.title, b.tone, b.action.id, { composerRun(b, name: c.name) }) },
-                             running: model.running, identifier: "code-composer-\(c.name)")
-                .padding(.horizontal, Theme.Space.page).padding(.vertical, Theme.Space.s)
-        case .gap:
-            Color.clear.frame(height: Theme.Space.l)
+        default: EmptyView()
         }
     }
 
