@@ -71,8 +71,9 @@ delivery, not enablement.
 - New node method `screen.helper_install` with the same parameter shape the iPhone bridge already receives:
   `{urls: [..], size, sha256, binary_sha256}`. The hub resolves the addresses with the existing `HelperDownload`
   (`dl/<version>/` first, then `latest.json`), so no new lookup path is introduced.
-- The implementation lives in the screen-share module behind `screenport.Media` (a new `InstallHelper` method in
-  `server/internal/node/screenport/media.go`).
+- The implementation lives in the screen-share module behind an optional `screenport.HelperInstaller` capability
+  (`server/internal/node/screenport/media.go`). It is kept out of `Media` so existing implementations and test doubles
+  do not change and the node root package's line ratchet is untouched.
 - The `internal/node` root package forwards `screen.*` methods today with one case per method in
   `server/internal/node/node.go` and thin wrappers in `server/internal/node/modules.go`. Adding a case there
   would grow a root package whose line ratchet has no headroom. Instead the forwarding moves into

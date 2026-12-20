@@ -394,7 +394,8 @@ git commit -m "build(release): publish persona-screen as a helper program"
 - Test: server/internal/modules/screen-share/nodescreen/screenhelper_install_test.go
 
 **Interfaces:**
-- Produces: `screenport.Media.InstallHelper(ctx, params json.RawMessage) (any, error)` answering `screen.helper_install`;
+- Produces: `screenport.HelperInstaller` (an optional capability: `InstallHelper(ctx, params json.RawMessage) (any, error)`)
+  answering `screen.helper_install`;
   in nodescreen: `streamInstallSource`, `streamHelperState`, `streamHelperInstall`, `readStreamSidecar`,
   `streamVersionField`, `streamFileSHA256`, the seams `streamHelperVersion`, `streamHelperRename`, `streamHelperName`,
   and `streamPreflights.reset()`.
@@ -585,22 +586,23 @@ func TestInstallHelperLeavesAnExternalHelperAlone(t *testing.T) {
 Run (Devbox, in `server`): `go test ./internal/modules/screen-share/nodescreen/ -run 'StreamHelperInstall|InstallHelper'`
 Expected: FAIL to compile, undefined `streamInstallSource` and friends.
 
-- [ ] **Step 3: extend the Media port**
+- [ ] **Step 3: declare the optional installer capability**
 
-In `server/internal/node/screenport/media.go`, add to the `Media` interface:
-
-```go
-	// InstallHelper answers screen.helper_install: download the release's helper for this computer, verify it and
-	// install it in the helper copy directory.
-	InstallHelper(ctx context.Context, params json.RawMessage) (any, error)
-```
-
-Every implementation of `Media` must gain the method or the node package stops compiling. Add it to the existing
-fake in `server/internal/node/screenlink_test.go`:
+In `server/internal/node/screenport/media.go`, add a separate interface rather than a new method on `Media`: an added
+`Media` method would force every existing implementation and test double to change, and the fake in
+`server/internal/node/screenlink_test.go` lives in the node root package, whose line ratchet has no headroom.
 
 ```go
-func (m *fakeLinkMedia) InstallHelper(context.Context, json.RawMessage) (any, error) { return nil, nil }
+// HelperInstaller is an optional capability of a Media service: install the release's helper for this
+// computer (screen.helper_install). Kept separate from Media so a build or test double that only serves the
+// live screen does not have to provide it.
+type HelperInstaller interface {
+    InstallHelper(ctx context.Context, params json.RawMessage) (any, error)
+}
 ```
+
+The screen-share module's `Service` implements it in Step 5. Do NOT change any file under `server/internal/node` in
+this task (root or component).
 
 - [ ] **Step 4: let the preflight cache be dropped**
 
@@ -932,10 +934,11 @@ func readStreamSidecar() (streamHelperState, error) {
 Run: `go test ./internal/modules/screen-share/nodescreen/...`
 Expected: PASS.
 
-- [ ] **Step 7: cross-compile for Windows**
+- [ ] **Step 7: prove the node package still compiles, and cross-compile for Windows**
 
-Run: `GOOS=windows go build ./internal/node/screenport/... ./internal/modules/screen-share/nodescreen/...`
-Expected: no output, exit 0.
+Run: `go test ./internal/node/ -run '^$'` (compiles the node root tests without running them; no node root file was
+changed), then `GOOS=windows go build ./internal/node/screenport/... ./internal/modules/screen-share/nodescreen/...`
+Expected: exit 0, no output from the build.
 
 - [ ] **Step 8: commit**
 
@@ -1131,7 +1134,7 @@ git commit -m "feat(proto,nodescreen): report the installed screen helper in des
 
 **Interfaces:**
 - Produces: `screenport.ScreenMethod(m Media, method string, ctx context.Context, params json.RawMessage) (any, error)`.
-- Consumes: `Media.Dial`, `Media.Phone`, `Media.InstallHelper`.
+- Consumes: `Media.Dial`, `Media.Phone`, and the optional `HelperInstaller`.
 
 - [ ] **Step 1: write the failing test**
 
@@ -1186,6 +1189,17 @@ func TestScreenMethodWithoutTheModuleKeepsTheUnavailableErrors(t *testing.T) {
 	}
 }
 
+// A media service that only serves the live screen (no HelperInstaller) refuses the install.
+type bareMedia struct{ Media }
+
+func TestScreenMethodWithoutAnInstallerRefusesTheInstall(t *testing.T) {
+	_, err := ScreenMethod(bareMedia{}, "screen.helper_install", context.Background(), nil)
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != "video_unavailable" {
+		t.Fatalf("err = %v, want video_unavailable", err)
+	}
+}
+
 func TestScreenMethodRefusesAnUnknownMethod(t *testing.T) {
 	if _, err := ScreenMethod(&fakeMedia{}, "screen.nope", context.Background(), nil); err == nil {
 		t.Fatal("want an error")
@@ -1228,8 +1242,8 @@ func ScreenMethod(m Media, method string, ctx context.Context, params json.RawMe
 		}
 		return nil, &rpc.Error{Code: "unavailable", Message: "phone screen needs a Mac"}
 	case "screen.helper_install":
-		if m != nil {
-			return m.InstallHelper(ctx, params)
+		if inst, ok := m.(HelperInstaller); ok {
+			return inst.InstallHelper(ctx, params)
 		}
 		return nil, &rpc.Error{Code: "video_unavailable", Message: "no live-screen video helper on this node"}
 	}
