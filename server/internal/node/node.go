@@ -184,7 +184,7 @@ type Node struct {
 
 	personaStartedSessionsOnly atomic.Bool
 	sessionListingPending      atomic.Bool
-	switching                  switchAdmission
+	switching                  nodekit.SwitchAdmission
 	listIncomplete             atomic.Bool
 	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
 	assistantConfigReady       chan struct{} // closed by the first full node.configure
@@ -1175,8 +1175,8 @@ func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelE
 }
 
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
-	if startsWork(method) {
-		done, err := n.switching.enter()
+	if nodekit.StartsWork(method) {
+		done, err := n.switching.Enter()
 		if err != nil {
 			return nil, err
 		}

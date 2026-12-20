@@ -9,14 +9,12 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -731,41 +729,11 @@ func (h *Hub) updateBusy() []busyItem {
 			out = append(out, busyItem{MachineID: m.cfg.ID, Machine: m.name(), Title: su(h.userLang(), "busy_redeploying"), Code: busyMachineRedeploying})
 		}
 		m.mu.Lock()
-		resident := m.info.NodeUpdate // advertised only by a resident supervisor
-		// Sessions hosted by the node's session host (session_host_v1) outlive a Hub restart whatever else the node
-		// advertises: the host is unconditional in current nodes, and node_update only says whether the node can
-		// update itself right now, which says nothing about the sessions. Requiring it kept such sessions "busy" for
-		// hours (the node could not self-update). The legacy node_runner_v1 opt-in keeps its original conditions.
-		sessionHost := m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionHost)
-		legacyRunner := m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.NodeRunner)
+		info := m.info
 		m.mu.Unlock()
-		// Only read, and no copies of them: the manager stamp is not read here. The archived rows told apart
-		// (Machine.archived) as well, as when they were in the list.
 		list, archived := m.keptWhole()
-		for _, rows := range [2][]proto.Session{list, archived} {
-			for i := range rows {
-				s := &rows[i]
-				// Terminal-host sessions outlive the node transport: herdr's and the Herdr App's panes, and Orca's
-				// terminals and chats, belong to that app's own process. Unknown hosts and direct assistant
-				// processes still wait: an ephemeral SSH node may own them.
-				if m.cfg.Kind != "local" && (sessionHost || h.slot != nil && resident && legacyRunner) {
-					continue
-				}
-				if h.slot != nil && !h.upd.nodesEnabled() && m.cfg.Kind != "local" &&
-					(resident || s.Host == proto.EngineHerdr || s.Host == proto.EngineHerdrCore || s.Host == proto.EngineOrca) {
-					continue
-				}
-				// On a turn, not working on in the background (#2228): a server an agent left running would hold the
-				// update back for as long as it runs, and the restart does not stop it.
-				if s.Status == proto.StatusWorking || s.State == proto.StateNeedsYou && !waitsOnlyUnwaited(s, unwaited[[2]string{m.cfg.ID, s.SessionID}]) {
-					code := busyConversationNeedsYou
-					if s.Status == proto.StatusWorking {
-						code = busyConversationTurn
-					}
-					out = append(out, busyItem{MachineID: m.cfg.ID, Machine: m.name(), SessionID: s.SessionID, Title: agentTitle(*s), Code: code})
-				}
-			}
-		}
+		out = updateprogram.AppendBlockers(out, m.cfg.ID, m.name(), info, m.cfg.Kind == "local", h.slot != nil,
+			h.slot != nil && !h.upd.nodesEnabled(), list, archived, unwaited, agentTitle)
 	}
 	return out
 }
@@ -790,15 +758,6 @@ func (h *Hub) unwaitedCards() map[[2]string][2]int {
 	return out
 }
 
-// waitsOnlyUnwaited: s needs the user only for cards no turn waits on: its turn is not running, nothing blocks its
-// terminal, and every card it counts is one from proto.Interaction.UnwaitedAcrossRestart (cards, all and unwaited,
-// from unwaitedCards). A card the manager counts that the hub was not shown keeps it busy.
-func waitsOnlyUnwaited(s *proto.Session, cards [2]int) bool {
-	all, unwaited := cards[0], cards[1]
-	return s.Status != proto.StatusWorking && s.Status != proto.StatusBlocked && unwaited > 0 && unwaited == all &&
-		s.PendingInteractions <= unwaited
-}
-
 // agentTitle is an agent's title for the update's busy list.
 func agentTitle(s proto.Session) string {
 	t := transcript.Title(s.Title)
@@ -813,4 +772,16 @@ func (u *updater) nodeSigningConfigPath() string {
 		return filepath.Join(u.h.cfg.dir, update.MacSignFile)
 	}
 	return update.MacSignPath()
+}
+
+// verifyIdleRelease asks the current roster for fresh evidence before the Edge releases its slot.
+func (h *Hub) verifyIdleRelease() bool {
+	return updateprogram.VerifyIdleRoster(h.machinesNow, func(m *Machine) updateprogram.IdleSource {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if !m.online || !m.listedOnce || time.Now().Before(m.warmUntil) {
+			return updateprogram.IdleSource{}
+		}
+		return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.info.MachineUID, m.owner, m.sessions)
+	}, func() bool { return len(h.updateBusy()) != 0 })
 }

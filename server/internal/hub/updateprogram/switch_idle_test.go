@@ -1,4 +1,4 @@
-package hub
+package updateprogram
 
 import (
 	"context"
@@ -12,7 +12,6 @@ import (
 )
 
 type switchProbePeer struct {
-	nodeCaller
 	check func(map[string]string) map[string]any
 }
 
@@ -32,24 +31,15 @@ func (p *switchProbePeer) Call(_ context.Context, method string, params, out any
 	return json.Unmarshal(data, out)
 }
 func TestPlannedSwitchRequiresSameFleetAndNativeProof(t *testing.T) {
-	pub := newPublisher(t, "v2-202611021700", 202611021700)
-	h, m, _, _ := updatingHub(t, pub, "release")
 	for _, mode := range []string{"offline", "warm", "unknown", "missing", "timeout", "native-work", "reconnected", "new-machine", "late-work", "late-timeout", "quiet"} {
 		t.Run(mode, func(t *testing.T) {
-			m.mu.Lock()
-			m.info.MachineUID = "node"
-			m.listedOnce = true
-			m.online = mode != "offline"
-			m.connectedAt = time.Now()
-			m.warmUntil = time.Time{}
-			if mode == "warm" {
-				m.warmUntil = time.Now().Add(time.Minute)
-			}
-			m.sessions = []proto.Session{{SessionID: "s", Status: proto.StatusDone}}
+			roster := []string{"box"}
+			connected := time.Now()
+			rows := []proto.Session{{SessionID: "s", Status: proto.StatusDone}}
 			if mode == "unknown" {
-				m.sessions[0].State = proto.StateUnknown
+				rows[0].State = proto.StateUnknown
 			}
-			m.peer = &switchProbePeer{check: func(p map[string]string) map[string]any {
+			peer := &switchProbePeer{check: func(p map[string]string) map[string]any {
 				if p["machine_uid"] != "node" {
 					return nil
 				}
@@ -62,14 +52,9 @@ func TestPlannedSwitchRequiresSameFleetAndNativeProof(t *testing.T) {
 					case "native-work":
 						return map[string]any{"proof": ""}
 					case "reconnected":
-						m.mu.Lock()
-						m.connectedAt = m.connectedAt.Add(time.Second)
-						m.mu.Unlock()
+						connected = connected.Add(time.Second)
 					case "new-machine":
-						other := newMachine(h, MachineConfig{ID: "added"})
-						h.fleet.mu.Lock()
-						h.machines = append(h.machines, other)
-						h.fleet.mu.Unlock()
+						roster = append(roster, "other")
 					}
 					return map[string]any{"proof": "one-shot"}
 				}
@@ -77,15 +62,17 @@ func TestPlannedSwitchRequiresSameFleetAndNativeProof(t *testing.T) {
 					return nil
 				}
 				if mode == "late-work" {
-					setSessions(m, proto.Session{SessionID: "s", Status: proto.StatusWorking})
+					rows[0].Status = proto.StatusWorking
 				}
 				return map[string]any{"held": p["confirm"] == "one-shot"}
 			}}
-			m.mu.Unlock()
-			if mode == "new-machine" {
-				defer func() { h.fleet.mu.Lock(); h.machines = h.machines[:len(h.machines)-1]; h.fleet.mu.Unlock() }()
+			source := func(string) IdleSource {
+				if mode == "offline" || mode == "warm" {
+					return IdleSource{}
+				}
+				return NewIdleSource(peer, connected, "node", "owner", rows)
 			}
-			if got := h.verifyIdleRelease(); got != (mode == "quiet") {
+			if got := VerifyIdleRoster(func() []string { return roster }, source, func() bool { return false }); got != (mode == "quiet") {
 				t.Fatalf("%s authorized=%t", mode, got)
 			}
 		})
