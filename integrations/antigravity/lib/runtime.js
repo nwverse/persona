@@ -506,7 +506,7 @@ async function models(params = {}, automatic = false) {
     // A discovery that failed on sign-in stops backing off once the sign-in differs from the one it started with, with or
     // without a running agy acp.
     const stamp = state.errorStamp, error = state.error;
-    if (!stamp) throw error;
+    if (!stamp || provider) throw error; // an API key has no sign-in to change
     const changed = await signInChangedSince(spec, stamp);
     catalogAbort.signal.throwIfAborted();
     if (state.errorStamp === stamp) {

@@ -665,6 +665,18 @@ test('lookups waiting on their sign-in check never lift a backoff another lookup
   })
 })
 
+test('a channel switched to an API key keeps a sign-in failure\'s backoff without reading the sign-in (#35881)', async (t) => {
+  let reads = 0
+  const f = await fixture(t, NEON_CATALOG, OLD_NEON_NAME, { waitForCatalog: false, modelsFail: 'Please sign in', readCredentialStamp: async () => (reads++, 'signed-out') })
+  await until('the failed first discovery', () => f.discoveries() >= 1 && f.logs.some((line) => /Please sign in/.test(line)))
+  writeFileSync(join(f.agyDir, 'settings.json'), JSON.stringify({ model: OLD_NEON_NAME, modelProvider: 'gemini' }))
+  const before = reads
+
+  await assert.rejects(f.n.peer.call('launchers.models', {}), /Please sign in/)
+  assert.equal(reads, before, 'no sign-in stamp is read for an API-key channel')
+  assert.equal(f.discoveries(), 1)
+})
+
 test('a failed availability check never reports an unresolved settings value as its model (#35881)', async (t) => {
   const f = await fixture(t, NEON_CATALOG, OLD_NEON_NAME, { waitForCatalog: false, modelsFail: 'Please sign in' })
   f.account({ models: NEON_CATALOG, omitAvailableModels: true })
