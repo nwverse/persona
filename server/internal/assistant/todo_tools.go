@@ -174,11 +174,10 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 }
 
 func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
-	t, err := s.toolTodoArg(args)
+	t, err := s.toolTodoArg(ctx, args)
 	if err != nil {
 		return "", err
 	}
-	t = formatTodo(t)
 	now, loc := time.Now(), s.location(ctx)
 	var b strings.Builder
 	b.WriteString(todoLine(t, now, loc) + "\n")
@@ -626,7 +625,10 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
 	}
-	t, ok := s.todoNow(strings.TrimSpace(a.ID))
+	t, ok, readErr := s.todo(ctx, strings.TrimSpace(a.ID))
+	if readErr != nil {
+		return "", readErr
+	}
 	if !ok {
 		return "", fmt.Errorf("no to-do %q: todo_list has their ids", a.ID)
 	}
@@ -841,7 +843,7 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 			return s.reopenAndResumeTodo(ctx, machine, self, req)
 		}
 	}
-	t, err := s.toolTodoArg(args)
+	t, err := s.toolTodoArg(ctx, args)
 	if err != nil {
 		return "", err
 	}
@@ -1002,14 +1004,17 @@ func todoNotAllowed(outcome string, err error) (string, error) {
 // ---- helpers ----
 
 // toolTodoArg is the todo the arguments' id names.
-func (s *Service) toolTodoArg(args json.RawMessage) (Todo, error) {
+func (s *Service) toolTodoArg(ctx context.Context, args json.RawMessage) (Todo, error) {
 	var a struct {
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return Todo{}, fmt.Errorf("arguments: %w", err)
 	}
-	t, ok := s.todoNow(strings.TrimSpace(a.ID))
+	t, ok, err := s.todo(ctx, strings.TrimSpace(a.ID))
+	if err != nil {
+		return Todo{}, err
+	}
 	if !ok {
 		return Todo{}, fmt.Errorf("no to-do %q: todo_list has their ids", a.ID)
 	}

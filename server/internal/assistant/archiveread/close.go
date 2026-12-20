@@ -12,9 +12,16 @@ import (
 // Publication protects the one field updated in place in a published record.
 // Structural writes still replace the map. The archive gate serializes writers.
 type Publication struct {
-	sync.RWMutex
-	atomic.Pointer[map[string]Record]
+	mu      sync.RWMutex
+	current atomic.Pointer[map[string]Record]
 }
+
+// Load identifies the current record set. Hold Read or the archive gate
+// while inspecting its members.
+func (p *Publication) Load() *map[string]Record { return p.current.Load() }
+
+// Store publishes a new record set while the archive gate is held.
+func (p *Publication) Store(records *map[string]Record) { p.current.Store(records) }
 
 type settingWriter interface {
 	PutSetting(context.Context, string, any) error
@@ -34,8 +41,8 @@ func (u closeUpdate) ArchiveClose() (string, time.Time, time.Time) {
 }
 
 func (u closeUpdate) MarshalJSON() ([]byte, error) {
-	u.pub.Lock()
-	defer u.pub.Unlock()
+	u.pub.mu.Lock()
+	defer u.pub.mu.Unlock()
 	old := u.rows[u.key]
 	u.rows[u.key] = u.next
 	defer func() { u.rows[u.key] = old }()
@@ -53,11 +60,11 @@ func (p *Publication) Close(ctx context.Context, store settingWriter, setting st
 	if err := store.PutSetting(ctx, setting, closeUpdate{p, records, key, next}); err != nil {
 		return err
 	}
-	p.Lock()
+	p.mu.Lock()
 	next.StampWrite(writes.Add(1))
 	records[key] = next
 	p.Store(&records)
-	p.Unlock()
+	p.mu.Unlock()
 	return nil
 }
 
@@ -67,6 +74,6 @@ func (p *Publication) Read() func() {
 	if p == nil {
 		return func() {}
 	}
-	p.RLock()
-	return p.RUnlock
+	p.mu.RLock()
+	return p.mu.RUnlock
 }

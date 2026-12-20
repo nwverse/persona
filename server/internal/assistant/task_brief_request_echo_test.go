@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 func TestRequestEchoIsNotAnExtraAcceptanceCriterion(t *testing.T) {
 	request := "Use the research agent; wait for my approval before closing."
 	original := Todo{Supervision: &Supervision{DoneWhen: []string{"Report opens", request}, Reviews: []TaskReview{{Checks: []ReviewCheck{{Criterion: request}, {Criterion: "Report opens", Met: true}}}}}}
+	original.Supervision.Criteria = db.AlignTodoCriteria(original.Supervision.DoneWhen, nil)
 	before, _ := json.Marshal(original)
 	brief := TaskBrief{briefRecord: briefRecord{Request: &BriefRequest{Text: request}}, Criteria: []string{"Report opens"}}
 	view := formatOwnedTodo(copyTodoLocked(&original))

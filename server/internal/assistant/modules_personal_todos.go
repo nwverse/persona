@@ -48,7 +48,7 @@ func (p personalTodoPort) List(ctx context.Context) ([]modapi.PersonalTodo, erro
 	}
 	rows, err := p.s.todos.read(ctx, nil, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", modapi.ErrPersonalTodoUnavailable, err)
 	}
 	items, err := p.project(ctx, rows)
 	if err != nil {
@@ -95,10 +95,10 @@ func (p personalTodoPort) Get(ctx context.Context, id modapi.PersonalTodoID) (mo
 }
 
 func (p personalTodoPort) getItem(ctx context.Context, id modapi.PersonalTodoID) (modapi.PersonalTodo, error) {
-	if err := p.load(ctx); err != nil {
-		return modapi.PersonalTodo{}, err
+	t, ok, err := p.s.todo(ctx, string(id))
+	if err != nil {
+		return modapi.PersonalTodo{}, fmt.Errorf("%w: %w", modapi.ErrPersonalTodoUnavailable, err)
 	}
-	t, ok := p.s.todoNow(string(id))
 	if !ok {
 		return modapi.PersonalTodo{}, modapi.ErrPersonalTodoNotFound
 	}

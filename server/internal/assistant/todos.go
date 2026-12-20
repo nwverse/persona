@@ -1058,6 +1058,8 @@ func (b *todoBook) warm(ctx context.Context, id string) error {
 	})
 }
 
+// projectBookRows snapshots selected rows after one unlocked history read.
+// Both the selection and projection run under the book read lock.
 func projectBookRows[R any](ctx context.Context, b *todoBook, ids map[string]bool, keep func(*Todo) bool, project func(Todo) R) ([]R, error) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
