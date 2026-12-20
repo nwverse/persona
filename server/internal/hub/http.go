@@ -1535,6 +1535,15 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		replay.nodeCalled, replay.nodeErr = true, err
 	}
 	if err != nil {
+		// Before directory refusals carried a code the node returned these
+		// exact words. Match only this start's own path and an uncoded reply.
+		var legacy *rpc.Error
+		if errors.As(err, &legacy) && legacy.Code == "" && len(legacy.Data) == 0 {
+			if dir := startCwd(m, p.Cwd); dir != "" && legacy.Message == "directory "+dir+" does not exist" {
+				data, _ := json.Marshal(map[string]any{"directory": dir, "delivered": "none", "retryable": false})
+				err = &rpc.Error{Code: proto.CodeDirectoryMissing, Message: legacy.Message, Data: data}
+			}
+		}
 		if canHold && errors.Is(err, errOffline) && h.tryHoldStart(ctx, w, r, m, orig, opID, false) {
 			return
 		}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -158,21 +159,41 @@ func agyBrainHolders(ctx context.Context) (map[string][]int, bool) {
 	if err != nil {
 		return nil, false
 	}
-	open := map[string][]int{}
+	var terminals []int
 	self := os.Getpid()
 	for pid, p := range procs {
-		if p.cmd != agyAgent || procUnder(procs, pid, self) || agyIsACP(pid) {
-			continue
+		if p.cmd == agyAgent && !procUnder(procs, pid, self) && !agyIsACP(pid) {
+			terminals = append(terminals, pid)
 		}
-		files, ok := agyProcFiles(ctx, pid)
-		if !ok {
-			if !alive(pid) {
-				continue
-			}
+	}
+	// On macOS each read starts lsof. Serial reads can use up the shared
+	// deadline, making every conversation appear held. Bound parallelism
+	// and still require a complete scan of all live terminal processes.
+	const batchSize = 4
+	open := map[string][]int{}
+	for batch := range slices.Chunk(terminals, batchSize) {
+		if ctx.Err() != nil {
 			return nil, false
 		}
-		for _, conversation := range agyBrainConversations(files) {
-			open[conversation] = append(open[conversation], pid)
+		var results [batchSize]struct {
+			files []string
+			ok    bool
+		}
+		var wg sync.WaitGroup
+		for i, pid := range batch {
+			wg.Go(func() { results[i].files, results[i].ok = agyProcFiles(ctx, pid) })
+		}
+		wg.Wait()
+		for i, pid := range batch {
+			if !results[i].ok {
+				if !alive(pid) {
+					continue
+				}
+				return nil, false
+			}
+			for _, conversation := range agyBrainConversations(results[i].files) {
+				open[conversation] = append(open[conversation], pid)
+			}
 		}
 	}
 	return open, ctx.Err() == nil
