@@ -5879,6 +5879,7 @@ export class ClientModel {
       if (!this.owns(generation, scope) || state.change !== change) return;
       if (kind === 'todo') {
         this.todos = rows;
+        this.syncSelectedFromResourceRows('todo', rows);
         if (this.activeResourceListKind === 'todo') {
           this.commitResourceRows(rows, 'todo', false);
         } else {
@@ -5888,6 +5889,7 @@ export class ClientModel {
         this.refreshMainBackgroundProjection();
       } else {
         this.inbox = rows;
+        this.syncSelectedFromResourceRows('inbox', rows);
         if (this.activeResourceListKind === 'inbox') {
           this.commitResourceRows(rows, 'inbox', false);
         } else {
@@ -8396,8 +8398,8 @@ export class ClientModel {
       await this.refreshInboxAfterSupersededMutation(generation, scope, target);
     }
   }
-  private syncSelectedFromKnowledgeRows(rows: readonly ResourceRow[]): void {
-    if (this.selected.kind !== 'knowledge') return;
+  private syncSelectedFromResourceRows(kind: string, rows: readonly ResourceRow[]): void {
+    if (this.selected.kind !== kind) return;
     const matched = rows.find((item: ResourceRow) => item.key() === this.selected.key());
     if (matched) this.selected = matched;
   }
@@ -8411,7 +8413,7 @@ export class ClientModel {
     if (!this.owns(generation, scope) || this.knowledgeKind !== kind || this.knowledgeCacheSeq !== kSeq) return false;
     this.knowledge = rows;
     this.indexKnowledgeArchive(rows, kind);
-    this.syncSelectedFromKnowledgeRows(rows);
+    this.syncSelectedFromResourceRows('knowledge', rows);
     this.reconcileCommittedResourceRows('knowledge', rows, kind);
     return true;
   }
@@ -8458,6 +8460,7 @@ export class ClientModel {
   }
   private async reconcileAfterSave(row: ResourceRow, generation: number, scope: string, target: string): Promise<void> {
     const selectedSeq = ++this.selectedRefreshSeq;
+    const expectedPhoneChange = row.kind === 'todo' ? this.todoRead.change + 1 : (row.kind === 'inbox' ? this.inboxRead.change + 1 : 0);
     await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
     if (!this.owns(generation, scope)) return;
     if (row.kind === 'knowledge') {
@@ -8476,6 +8479,18 @@ export class ClientModel {
         }
       }
       return;
+    }
+    if (row.kind === 'todo' || row.kind === 'inbox') {
+      const readState = row.kind === 'todo' ? this.todoRead : this.inboxRead;
+      if (readState.change > expectedPhoneChange && !readState.pending &&
+        readState.snapshot !== JSON.stringify([generation, scope, readState.change])) {
+        if (row.kind === 'todo') {
+          await this.refreshTodosAfterSupersededMutation(generation, scope, target);
+        } else {
+          await this.refreshInboxAfterSupersededMutation(generation, scope, target);
+        }
+        if (!this.owns(generation, scope)) return;
+      }
     }
     let refreshed: ResourceRow | undefined;
     if (row.kind === 'todo') {
@@ -9546,14 +9561,34 @@ export class ClientModel {
       }
     }
   }
+  private applyAcknowledgedInboxRow(row: ResourceRow, next: ResourceRow, target: string): void {
+    this.selectedRefreshSeq++;
+    const key = row.key();
+    if (this.target() === target && this.selected.key() === key) this.selected = next;
+    let matched = false;
+    const updatedInbox = this.inbox.map((item: ResourceRow) => {
+      if (item.key() === key) {
+        matched = true;
+        return next;
+      }
+      return item;
+    });
+    if (matched) {
+      this.inbox = updatedInbox;
+      this.reconcileCommittedResourceRows('inbox', this.inbox);
+    } else if (this.resourceRows.some((item: ResourceRow) => item.kind === 'inbox' && item.key() === key)) {
+      this.resourceRows = this.resourceRows.map((item: ResourceRow) => item.kind === 'inbox' && item.key() === key ? next : item);
+    }
+  }
   async replyTo(row: ResourceRow, text: string): Promise<boolean> {
     const generation = this.generation, scope = this.scope(), target = this.target();
     if (row.manager !== this.profile.manager) return false;
     try {
       const repo = this.repo(), next = await repo.reply(row, text, util.generateRandomUUID());
       if (!this.owns(generation, scope)) return false;
-      if (this.target() === target && this.selected.key() === row.key()) this.selected = next;
-      this.inbox = this.inbox.map((item: ResourceRow) => item.key() === row.key() ? next : item); return true;
+      this.applyAcknowledgedInboxRow(row, next, target);
+      await this.reconcileActiveResourceAfterMutation('inbox', generation, scope, target);
+      return this.owns(generation, scope) && this.target() === target;
     } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); return false; }
   }
   async processInbox(row: ResourceRow): Promise<void> {
@@ -9562,8 +9597,8 @@ export class ClientModel {
     try {
       const repo = this.repo(), next = await repo.processInbox(row);
       if (!this.owns(generation, scope)) return;
-      if (this.target() === target && this.selected.key() === row.key()) this.selected = next;
-      this.inbox = this.inbox.map((item: ResourceRow) => item.key() === row.key() ? next : item);
+      this.applyAcknowledgedInboxRow(row, next, target);
+      await this.reconcileActiveResourceAfterMutation('inbox', generation, scope, target);
     } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); }
   }
   private refreshDemo(): void {

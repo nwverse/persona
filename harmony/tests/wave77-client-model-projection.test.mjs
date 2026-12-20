@@ -3229,3 +3229,260 @@ test('P2-R23-01, P2-R23-02, P2-R23-03: filtered knowledge query revalidation, po
     stopClientTimers(mFence);
   }
 });
+
+test('P2-R24-01 & P2-R24-02: superseded inbox save + WS invalidation syncs selected and replyTo/processInbox share inbox change fence', async () => {
+  const makeRow = (id, kind, title = id) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, kind);
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // P2-R24-01(a): Combined R23-02 + R23-03 with SUCCESSFUL knowledge navigation (GET A released BEFORE GET B resolves)
+  const mCombOk = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1New = makeRow('in-1', 'inbox', 'In1-new');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    const k1 = makeRow('k-1', 'knowledge', 'K1');
+    let inboxCalls = 0;
+    let resolveA;
+    let resolveB;
+    mCombOk.repo = () => ({
+      save: async () => {},
+      knowledge: async () => [k1],
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return Promise.resolve([in1Old, in2]);
+        if (inboxCalls === 2) return new Promise((r) => { resolveA = r; });
+        return new Promise((r) => { resolveB = r; });
+      }
+    });
+    await mCombOk.listResources('inbox');
+    mCombOk.selected = in1Old;
+    const saveTask = mCombOk.saveResource(in1Old, 'In1-new', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    await mCombOk.listResources('knowledge');
+    const kSnap = mCombOk.resourceRows;
+
+    mCombOk.event(JSON.stringify({ type: 'inbox', id: 'in-1' }));
+    const getBTask = mCombOk.refreshInboxSnapshot(true);
+    // Release stale GET A BEFORE replacement GET B resolves
+    resolveA([in1Old, in2]);
+    assert.equal(await saveTask, true, 'P2-R24-01(a): saveResource settles cleanly when GET B already in flight');
+    assert.equal(mCombOk.resourceRows, kSnap, 'P2-R24-01(a): loaded knowledge reference identity preserved');
+
+    resolveB([in1New, in2]);
+    await getBTask;
+    assert.deepEqual(mCombOk.inbox.map((r) => r.title), ['In1-new', 'In2'], 'P2-R24-01(a): inbox cache updated by GET B');
+    assert.equal(mCombOk.selected.title, 'In1-new', 'P2-R24-01(a): selected synced when replacement GET B completes');
+    assert.equal(mCombOk.resourceRows, kSnap, 'P2-R24-01(a): kSnap identity still preserved');
+  } finally {
+    stopClientTimers(mCombOk);
+  }
+
+  // P2-R24-01(b): Same combined interleaving with REJECTED knowledge navigation
+  const mCombRej = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1New = makeRow('in-1', 'inbox', 'In1-new');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    let inboxCalls = 0;
+    let resolveA;
+    let resolveB;
+    mCombRej.repo = () => ({
+      save: async () => {},
+      knowledge: async () => { throw new Error('know_get_down'); },
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return Promise.resolve([in1Old, in2]);
+        if (inboxCalls === 2) return new Promise((r) => { resolveA = r; });
+        return new Promise((r) => { resolveB = r; });
+      }
+    });
+    await mCombRej.listResources('inbox');
+    mCombRej.selected = in1Old;
+    const saveTask = mCombRej.saveResource(in1Old, 'In1-new', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    await mCombRej.listResources('knowledge');
+    mCombRej.event(JSON.stringify({ type: 'inbox', id: 'in-1' }));
+    const getBTask = mCombRej.refreshInboxSnapshot(true);
+
+    resolveA([in1Old, in2]);
+    assert.equal(await saveTask, true);
+    resolveB([in1New, in2]);
+    await getBTask;
+    assert.deepEqual(mCombRej.inbox.map((r) => r.title), ['In1-new', 'In2']);
+    assert.equal(mCombRej.selected.title, 'In1-new', 'P2-R24-01(b): selected synced on GET B');
+    assert.deepEqual(mCombRej.resourceRows.map((r) => r.title), ['In1-new', 'In2'], 'P2-R24-01(b): committed resourceRows updated on GET B');
+  } finally {
+    stopClientTimers(mCombRej);
+  }
+
+  // P2-R24-01(c): WS inbox invalidation with NO manually started GET B -> reconcileAfterSave triggers replacement GET B automatically
+  const mAutoB = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1New = makeRow('in-1', 'inbox', 'In1-new');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    let inboxCalls = 0;
+    let resolveA;
+    mAutoB.repo = () => ({
+      save: async () => {},
+      knowledge: async () => { throw new Error('know_get_down'); },
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return Promise.resolve([in1Old, in2]);
+        if (inboxCalls === 2) return new Promise((r) => { resolveA = r; });
+        return Promise.resolve([in1New, in2]);
+      }
+    });
+    await mAutoB.listResources('inbox');
+    mAutoB.selected = in1Old;
+    const saveTask = mAutoB.saveResource(in1Old, 'In1-new', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    await mAutoB.listResources('knowledge');
+    mAutoB.event(JSON.stringify({ type: 'inbox', id: 'in-1' }));
+    resolveA([in1Old, in2]);
+    assert.equal(await saveTask, true);
+    assert.equal(inboxCalls, 3, 'P2-R24-01(c): reconcileAfterSave automatically issues replacement GET B');
+    assert.deepEqual(mAutoB.inbox.map((r) => r.title), ['In1-new', 'In2']);
+    assert.equal(mAutoB.selected.title, 'In1-new');
+    assert.deepEqual(mAutoB.resourceRows.map((r) => r.title), ['In1-new', 'In2']);
+  } finally {
+    stopClientTimers(mAutoB);
+  }
+
+  // P2-R24-02(a): replyTo() with held pre-mutation GET, rejected post-mutation GET, and cross-kind knowledge variant
+  const mRep1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1Rep = makeRow('in-1', 'inbox', 'In1-replied');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    let inboxCalls = 0;
+    let resolvePreGet;
+    mRep1.repo = () => ({
+      reply: async () => in1Rep,
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return Promise.resolve([in1Old, in2]);
+        if (inboxCalls === 2) return new Promise((r) => { resolvePreGet = r; });
+        return Promise.reject(new Error('inbox_get_down'));
+      }
+    });
+    await mRep1.listResources('inbox');
+    mRep1.selected = in1Old;
+    const preGet = mRep1.refreshInboxSnapshot(true);
+    assert.equal(await mRep1.replyTo(in1Old, 'ok'), true, 'P2-R24-02(a1): replyTo returns true despite post-mutation GET failure');
+    assert.deepEqual(mRep1.inbox.map((r) => r.title), ['In1-replied', 'In2']);
+    assert.equal(mRep1.selected.title, 'In1-replied');
+    assert.deepEqual(mRep1.resourceRows.map((r) => r.title), ['In1-replied', 'In2']);
+
+    resolvePreGet([in1Old, in2]);
+    await preGet;
+    assert.deepEqual(mRep1.inbox.map((r) => r.title), ['In1-replied', 'In2'], 'P2-R24-02(a1): stale pre-mutation GET fenced');
+    assert.equal(mRep1.selected.title, 'In1-replied', 'P2-R24-02(a1): selected stays replied');
+    assert.deepEqual(mRep1.resourceRows.map((r) => r.title), ['In1-replied', 'In2'], 'P2-R24-02(a1): committed resourceRows stays replied');
+  } finally {
+    stopClientTimers(mRep1);
+  }
+
+  const mRep2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1Rep = makeRow('in-1', 'inbox', 'In1-replied');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    const k1 = makeRow('k-1', 'knowledge', 'K1');
+    let inboxCalls = 0;
+    let resolvePreGet;
+    mRep2.repo = () => ({
+      reply: async () => in1Rep,
+      knowledge: async () => [k1],
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return Promise.resolve([in1Old, in2]);
+        if (inboxCalls === 2) return new Promise((r) => { resolvePreGet = r; });
+        return Promise.resolve([in1Rep, in2]);
+      }
+    });
+    await mRep2.listResources('inbox');
+    mRep2.selected = in1Old;
+    const preGet = mRep2.refreshInboxSnapshot(true);
+    await mRep2.listResources('knowledge');
+    const kSnap = mRep2.resourceRows;
+    assert.equal(await mRep2.replyTo(in1Old, 'ok'), true);
+    resolvePreGet([in1Old, in2]);
+    await preGet;
+    assert.deepEqual(mRep2.inbox.map((r) => r.title), ['In1-replied', 'In2']);
+    assert.equal(mRep2.selected.title, 'In1-replied');
+    assert.equal(mRep2.resourceRows, kSnap, 'P2-R24-02(a2): cross-kind knowledge reference identity preserved');
+  } finally {
+    stopClientTimers(mRep2);
+  }
+
+  // P2-R24-02(b): processInbox() mirror
+  const mProc1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1Done = makeRow('in-1', 'inbox', 'In1-done');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    let inboxCalls = 0;
+    let resolvePreGet;
+    mProc1.repo = () => ({
+      processInbox: async () => in1Done,
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return Promise.resolve([in1Old, in2]);
+        if (inboxCalls === 2) return new Promise((r) => { resolvePreGet = r; });
+        return Promise.reject(new Error('inbox_get_down'));
+      }
+    });
+    await mProc1.listResources('inbox');
+    mProc1.selected = in1Old;
+    const preGet = mProc1.refreshInboxSnapshot(true);
+    await mProc1.processInbox(in1Old);
+    assert.deepEqual(mProc1.inbox.map((r) => r.title), ['In1-done', 'In2']);
+    assert.equal(mProc1.selected.title, 'In1-done');
+    assert.deepEqual(mProc1.resourceRows.map((r) => r.title), ['In1-done', 'In2']);
+
+    resolvePreGet([in1Old, in2]);
+    await preGet;
+    assert.deepEqual(mProc1.inbox.map((r) => r.title), ['In1-done', 'In2'], 'P2-R24-02(b1): stale pre-mutation GET fenced');
+    assert.equal(mProc1.selected.title, 'In1-done');
+    assert.deepEqual(mProc1.resourceRows.map((r) => r.title), ['In1-done', 'In2']);
+  } finally {
+    stopClientTimers(mProc1);
+  }
+
+  const mProc2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1Done = makeRow('in-1', 'inbox', 'In1-done');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    const k1 = makeRow('k-1', 'knowledge', 'K1');
+    let inboxCalls = 0;
+    let resolvePreGet;
+    mProc2.repo = () => ({
+      processInbox: async () => in1Done,
+      knowledge: async () => [k1],
+      inbox: () => {
+        inboxCalls++;
+        if (inboxCalls === 1) return Promise.resolve([in1Old, in2]);
+        if (inboxCalls === 2) return new Promise((r) => { resolvePreGet = r; });
+        return Promise.resolve([in1Done, in2]);
+      }
+    });
+    await mProc2.listResources('inbox');
+    mProc2.selected = in1Old;
+    const preGet = mProc2.refreshInboxSnapshot(true);
+    await mProc2.listResources('knowledge');
+    const kSnap = mProc2.resourceRows;
+    await mProc2.processInbox(in1Old);
+    resolvePreGet([in1Old, in2]);
+    await preGet;
+    assert.deepEqual(mProc2.inbox.map((r) => r.title), ['In1-done', 'In2']);
+    assert.equal(mProc2.selected.title, 'In1-done');
+    assert.equal(mProc2.resourceRows, kSnap, 'P2-R24-02(b2): cross-kind knowledge reference identity preserved');
+  } finally {
+    stopClientTimers(mProc2);
+  }
+});
