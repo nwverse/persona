@@ -1506,3 +1506,110 @@ test('P2-R11-01: deleteResource(todo) bumps todoRead.change so post-delete refre
     stopClientTimers(model);
   }
 });
+
+test('P2-R12-01: concurrent WS todo invalidation keeps resourceRows atomically synced and prevents view-switch overwrite', async () => {
+  const makeConvRow = () => {
+    const convRow = ResourceRow.from({ id: 'conversation-42', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Main', role: 'main' }, 'conversation');
+    convRow.manager = 'mgr-a';
+    convRow.machine = 'mac-1';
+    return convRow;
+  };
+  const planRound = [
+    { id: 'r1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+    { id: 'r2', role: 'assistant', kind: 'tool_use', tool_use_id: 'tu-p1', tool_name: 'task_plan', tool_input: {} },
+    { id: 'r3', role: 'user', kind: 'tool_result', tool_use_id: 'tu-p1', text: '{"plan_id":"p1","state":"done"}' }
+  ];
+
+  // Part 1: Post-delete WS invalidation supersession keeps BOTH todos and resourceRows empty without redundant GET #3
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({ items: [] }));
+  try {
+    const convRow = makeConvRow();
+    const todoP1 = ResourceRow.from({ id: 't-p1', conversation: 'conversation-42', manager: 'mgr-a', plan_id: 'p1', plan_state: 'open' }, 'todo');
+    todoP1.manager = 'mgr-a';
+    m1.mainId = 'conversation-42';
+    m1.mainMachineId = 'mac-1';
+    m1.selected = convRow;
+    m1.conversations = [convRow];
+    m1.todos = [todoP1];
+    m1.resourceRows = [todoP1];
+    m1.rawPendingInteractionsLoaded = true;
+    m1.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+    m1.publishTranscript(planRound, false, true, true);
+    assert.equal(m1.activityRounds.length, 0);
+
+    m1.mainActivityRow = () => convRow;
+    const page = createActivityPage(m1, convRow);
+    page.owner = m1;
+    page.generation = m1.generation;
+    page.scope = m1.scope();
+    page.target = m1.target(convRow);
+    page.manager = 'mgr-a';
+    page.transcript = { liveActive: false };
+    page.reprojectTranscript(planRound, false);
+    assert.equal(page.rounds.length, 0);
+
+    let resolveGet1;
+    let todosCalls = 0;
+    m1.repo = () => ({
+      remove: async () => {},
+      todos: () => {
+        todosCalls++;
+        if (todosCalls === 1) return new Promise((r) => { resolveGet1 = r; });
+        return Promise.resolve([]);
+      }
+    });
+
+    const deleteTask = m1.deleteResource(todoP1);
+    await new Promise((r) => setTimeout(r, 5));
+    // WS invalidation arrives while post-delete GET #1 is held pending
+    m1.event(JSON.stringify({ type: 'todo', id: 't-p1' }));
+    // Newer authoritative empty snapshot completes as GET #2
+    await m1.refreshTodosSnapshot(true);
+    assert.equal(todosCalls, 2);
+    assert.equal(m1.todos.length, 0);
+    assert.equal(m1.resourceRows.length, 0, 'P2-R12-01(1): resourceRows must sync with accepted replacement todo snapshot');
+    assert.equal(m1.activityRounds.length, 1);
+    page.rolesChanged();
+    assert.equal(page.rounds.length, 1);
+
+    // Release superseded GET #1 with deleted open todo -> both lists stay empty and no GET #3 needed
+    resolveGet1([todoP1]);
+    assert.equal(await deleteTask, true);
+    assert.equal(todosCalls, 2, 'P2-R12-01(1): deleteResource must reuse already-authoritative snapshot without redundant GET #3');
+    assert.equal(m1.todos.length, 0);
+    assert.equal(m1.resourceRows.length, 0, 'P2-R12-01(1): resourceRows stays empty after superseded GET #1 releases');
+    assert.equal(m1.activityRounds.length, 1);
+    page.rolesChanged();
+    assert.equal(page.rounds.length, 1);
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Part 2: Switching active resource view from todo to knowledge prevents delayed todo refresh from overwriting resourceRows
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const todoP1 = ResourceRow.from({ id: 't-p1', conversation: 'conversation-42', manager: 'mgr-a', plan_id: 'p1', plan_state: 'open' }, 'todo');
+    todoP1.manager = 'mgr-a';
+    const knowledgeK1 = ResourceRow.from({ id: 'k-1', manager: 'mgr-a', title: 'Doc 1' }, 'knowledge');
+    knowledgeK1.manager = 'mgr-a';
+    let resolveTodo;
+    m2.repo = () => ({
+      todos: () => new Promise((r) => { resolveTodo = r; }),
+      knowledge: async () => [knowledgeK1]
+    });
+
+    const todoTask = m2.listResources('todo');
+    await m2.listResources('knowledge');
+    assert.equal(m2.resourceRows.length, 1);
+    assert.equal(m2.resourceRows[0].id, 'k-1');
+
+    resolveTodo([todoP1]);
+    await todoTask;
+    assert.equal(m2.todos.length, 1, 'P2-R12-01(2): model.todos still receives fresh todo snapshot');
+    assert.equal(m2.todos[0].id, 't-p1');
+    assert.equal(m2.resourceRows.length, 1, 'P2-R12-01(2): delayed todo refresh must not overwrite knowledge resourceRows');
+    assert.equal(m2.resourceRows[0].id, 'k-1');
+  } finally {
+    stopClientTimers(m2);
+  }
+});
