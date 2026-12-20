@@ -104,7 +104,7 @@ func (s *Service) followStagePRs(ctx context.Context, id string, urls []string) 
 			stages[k] = v
 		}
 		stages[id] = cur
-		if err := st.PutSetting(ctx, reportStagesKey, stages); err != nil {
+		if err := putReportStages(ctx, st, stages); err != nil {
 			b.mu.Unlock()
 			s.logf("task %s: follow linked delivery PRs: %v", id, err)
 			return

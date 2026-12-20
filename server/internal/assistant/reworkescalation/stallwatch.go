@@ -1,8 +1,9 @@
 package reworkescalation
 
 import (
-	"regexp"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // One-week observation trial for execution stalls (owner decision 2026-12-16):
@@ -41,18 +42,25 @@ const (
 
 var (
 	// spinnerGlyphs are the braille/block frames a TUI redraws every tick.
-	spinnerGlyphs = regexp.MustCompile(`[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷]`)
+	spinnerGlyphs = lazyre.New(`[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷]`)
 	// dynamicNumbers strips counters, elapsed seconds, percentages and ids that make
 	// semantically identical TUI frames look like different activity lines (the
 	// "TUI false negative": raw-line dedup counted zero calls for animated frames).
-	dynamicNumbers = regexp.MustCompile(`[0-9]+(?:[.,][0-9]+)?\s*(?:ms|msec|s|sec|secs|second|seconds|min|mins|minute|minutes|h|hr|hour|hours|%|fps|行|秒|分|分钟|小时)?`)
+	// The CJK units match observed TUI output from Chinese runtimes, not product copy.
+	// i18n-ignore: pattern matches observed TUI output, not user-facing copy
+	dynamicNumbers = lazyre.New(`[0-9]+(?:[.,][0-9]+)?\s*(?:ms|msec|s|sec|secs|second|seconds|min|mins|minute|minutes|h|hr|hour|hours|%|fps|行|秒|分|分钟|小时)?`)
 	// ordinalWords strips retry/round counters ("attempt 2", "第 3 轮", "(第2次)")
 	// that label the same episode rather than change its semantics.
-	ordinalWords = regexp.MustCompile(`(?:attempt|try|retry|round)[\s#:：-]*[0-9一二三四五六七八九十百]+|第\s*[0-9一二三四五六七八九十百]+\s*[轮次遍回]`)
+	// i18n-ignore: pattern matches observed TUI output, not user-facing copy
+	ordinalWords = lazyre.New(`(?:attempt|try|retry|round)[\s#:：-]*[0-9一二三四五六七八九十百]+|第\s*[0-9一二三四五六七八九十百]+\s*[轮次遍回]`)
 	// emptyParens cleans the brackets left after their number/ordinal content is gone.
-	emptyParens = regexp.MustCompile(`[（(]\s*[）)]`)
+	// i18n-ignore: bracket class includes full-width characters from observed output
+	emptyParens = lazyre.New(`[（(]\s*[）)]`)
 	// whitespace runs collapse.
-	whitespace = regexp.MustCompile(`\s+`)
+	whitespace = lazyre.New(`\s+`)
+	// resultNumbers strips only numbers carrying a time/percentage unit, not bare counters.
+	// i18n-ignore: pattern matches observed TUI output, not user-facing copy
+	resultNumbers = lazyre.New(`[0-9]+(?:[.,][0-9]+)?\s*(?:ms|msec|s|sec|secs|second|seconds|min|mins|minute|minutes|h|hr|hour|hours|%|fps|秒|分|分钟|小时)`)
 )
 
 // NormalizeSemantic reduces an activity/conclusion/promise line to its semantic
@@ -79,7 +87,7 @@ func normalize(line string, stripBareNumbers bool) string {
 		s = dynamicNumbers.ReplaceAllString(s, " ")
 	} else {
 		// Strip only numbers carrying a time/percentage unit, not bare counters.
-		s = regexp.MustCompile(`[0-9]+(?:[.,][0-9]+)?\s*(?:ms|msec|s|sec|secs|second|seconds|min|mins|minute|minutes|h|hr|hour|hours|%|fps|秒|分|分钟|小时)`).ReplaceAllString(s, " ")
+		s = resultNumbers.ReplaceAllString(s, " ")
 	}
 	s = emptyParens.ReplaceAllString(s, " ")
 	s = strings.ToLower(s)

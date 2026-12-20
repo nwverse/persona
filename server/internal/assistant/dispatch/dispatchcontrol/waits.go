@@ -3,8 +3,9 @@ package dispatchcontrol
 import (
 	"context"
 	"encoding/json"
-	"regexp"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // WaitDB is the manager database's revisioned JSON storage. Writer leases and
@@ -17,7 +18,7 @@ type WaitDB interface {
 
 const waitPrefix = "assistant.dispatch_wait/"
 
-var waitKey = regexp.MustCompile("^dw1_[a-f0-9]{32}$")
+var waitKey = lazyre.New("^dw1_[a-f0-9]{32}$")
 
 // WaitStore adapts the wait component's own record type without importing an
 // unmerged producer. The record contains the durable outcome and wake ID.

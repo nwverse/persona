@@ -62,7 +62,7 @@ func PendingTransfer(t *testing.T, d *db.DB, todo, revision string) {
 		t.Fatalf("source wrote while pending: %v", err)
 	}
 	writer := db.WithDispatchWriter(ctx, todo, "box", "agent01")
-	if err := d.PutSetting(writer, db.TodoStagesKey, map[string]any{}); !errors.Is(err, db.ErrTodoRunChanged) {
+	if err := d.PutDispatchWriterSetting(writer, db.TodoStagesKey, map[string]any{}); !errors.Is(err, db.ErrTodoRunChanged) {
 		t.Fatalf("stale stage: %v", err)
 	}
 	if err := d.PutTodoSupervision(writer, db.TodoSupervisionRow{TodoID: todo}); !errors.Is(err, db.ErrTodoRunChanged) {

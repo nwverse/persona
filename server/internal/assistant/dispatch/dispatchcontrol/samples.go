@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -12,6 +11,7 @@ import (
 	r "github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 const samplePrefix = "assistant.dispatch_sample.v1/"
@@ -60,7 +60,10 @@ func publish(ctx context.Context, store any, id, project string, row sample) (bo
 
 // A repeated dashboard reading alone is not a conclusion. Do not feed
 // isolated counters to the semantic classifier, even as free-form reports.
-var counters = regexp.MustCompile(`(?i)(?:duration|elapsed|time|wall|spent|tokens?|calls?|tools?|changed|changes?|diff|lines?|files?|added|removed|edits?|total|input|output|count|size|seconds?|minutes?|hours?|ms|sec|min|[hms]|耗时|用时|时长|秒|分钟|小时|调用|工具|次数|改动|量|行|文件|个|次|消耗|输入|输出|总计|累计|[[:punct:][:space:]0-9，。：、％]+)`)
+// The CJK alternatives match counters in observed agent/tool output (data from another program),
+// not user-facing copy; they must stay byte-accurate across Chinese runtimes.
+// i18n-ignore: pattern matches counters in observed tool output, not product copy
+var counters = lazyre.New(`(?i)(?:duration|elapsed|time|wall|spent|tokens?|calls?|tools?|changed|changes?|diff|lines?|files?|added|removed|edits?|total|input|output|count|size|seconds?|minutes?|hours?|ms|sec|min|[hms]|耗时|用时|时长|秒|分钟|小时|调用|工具|次数|改动|量|行|文件|个|次|消耗|输入|输出|总计|累计|[[:punct:][:space:]0-9，。：、％]+)`)
 
 func counterOnly(line string) bool {
 	return strings.TrimSpace(counters.ReplaceAllString(line, "")) == ""

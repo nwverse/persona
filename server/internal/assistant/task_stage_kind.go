@@ -73,7 +73,7 @@ func (s *Service) restage(ctx context.Context, id string, mark func(*todoStage))
 	}
 	b.stages[id] = cur
 	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, reportStagesKey, b.stages); err != nil {
+		if err := putReportStages(ctx, st, b.stages); err != nil {
 			s.logf("task %s: stage kind: %v", id, err)
 		}
 	}

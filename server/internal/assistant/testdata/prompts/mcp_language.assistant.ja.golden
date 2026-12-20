@@ -3563,6 +3563,22 @@
               "why"
             ],
             "properties": {
+              "task_type": {
+                "type": "string",
+                "enum": [
+                  "architecture",
+                  "complex_plan",
+                  "plan",
+                  "research",
+                  "development",
+                  "frontend",
+                  "review",
+                  "visual",
+                  "diagnose",
+                  "unknown"
+                ],
+                "description": "Deliverable type, independent of tier; research vs complex plan; reassess per stage; omit if unsure."
+              },
               "read_scopes": {
                 "type": "object",
                 "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",

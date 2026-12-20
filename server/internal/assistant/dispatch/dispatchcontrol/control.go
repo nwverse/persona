@@ -9,10 +9,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"regexp"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 type Snapshot = assistantwire.DispatchSnapshot
@@ -33,7 +33,7 @@ func WithActionKey(s Snapshot) Snapshot {
 	return s
 }
 
-var identifier = regexp.MustCompile("^[a-zA-Z0-9_.-]{1,80}$")
+var identifier = lazyre.New("^[a-zA-Z0-9_.-]{1,80}$")
 
 func decode(b []byte, out any) bool {
 	if len(b) > 4096 {
