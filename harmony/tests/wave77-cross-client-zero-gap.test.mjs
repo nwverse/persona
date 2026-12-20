@@ -3856,3 +3856,299 @@ test('P2-R54-01 & P2-R54-02: Unicode default-ignorable variation selectors and n
     assert.equal(res.timeline.length, 0);
   }
 });
+
+test('P2-R55-01 & P2-R55-02: non-user absorbed-owner evidence, nested non-ASCII < whitespace, and lone surrogates fail visible', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r55',
+    role: 'assistant',
+    kind: 'text',
+    text: 'Explanation.'
+  };
+  const tags = ['persona-context', 'jarvis-context'];
+  const fields = ['absorbed_owner_message', 'absorbedOwnerMessage'];
+
+  // 1: P2-R55-01 non-user (assistant) absorbed-owner evidence across both spellings and both tag names
+  const buildAbsorbedCases = (tag, field) => [
+    ['lead-nbsp', `<${tag} kind="message-source">\u00a0{"kind":"patrol","${field}":true}</${tag}>\nOwner message absorbed.`],
+    ['trail-ideographic', `<${tag} kind="message-source">{"kind":"patrol","${field}":true}\u3000</${tag}>\nOwner message absorbed.`],
+    ['bom-and-vs16', `<${tag} kind="message-source">\ufeff{"kind":"patrol","${field}":true}\ufe0f</${tag}>\nOwner message absorbed.`],
+    ['attr-nbsp', `<${tag} kind\u00a0="message-source">{"kind":"patrol","${field}":true}</${tag}>\nOwner message absorbed.`],
+    ['close-nbsp', `<${tag} kind="message-source">{"kind":"patrol","${field}":true}</${tag}\u00a0>\nOwner message absorbed.`],
+    ['lead-vs16-prefix', `\ufe0f<${tag} kind="message-source">{"kind":"patrol","${field}":true}</${tag}>\nOwner message absorbed.`],
+    [
+      'malformed-nested-wrapper',
+      `<${tag} kind="quote"><foo\u00a0bar="1">x</foo></${tag}>\n` +
+      `<${tag} kind="message-source">{"kind":"patrol","${field}":true}</${tag}>\nOwner message absorbed.`
+    ]
+  ];
+  for (const tag of tags) {
+    for (const field of fields) {
+      for (const [label, assistantText] of buildAbsorbedCases(tag, field)) {
+        // 1a: Strict explicit patrol round
+        const strictRound = [
+          {
+            id: `owner-r55-abs-${tag}-${field}-${label}`,
+            role: 'user',
+            kind: 'text',
+            source: { kind: 'patrol', push: 'asked' },
+            text: 'Routine patrol'
+          },
+          {
+            id: `asst-r55-abs-${tag}-${field}-${label}`,
+            role: 'assistant',
+            kind: 'text',
+            text: assistantText
+          }
+        ];
+        assert.equal(
+          classifyTranscriptRoundForDetach(strictRound, false, true, undefined, active),
+          '',
+          `P2-R55-01(strict-${tag}-${field}-${label}): classifier must return ''`
+        );
+        const sRes = splitBackgroundRounds(strictRound, false, false, true, active);
+        assert.equal(sRes.rounds.length, 0, `P2-R55-01(strict-${tag}-${field}-${label}): must stay inline`);
+        assert.equal(sRes.timeline.length, 2);
+
+        // 1b: Legacy-eligible silent supervision_finish round
+        const legacyRound = [
+          {
+            id: `owner-r55-sup-abs-${tag}-${field}-${label}`,
+            role: 'user',
+            kind: 'text',
+            source: { kind: 'supervision', title: 'Task A' },
+            text: 'Check status'
+          },
+          {
+            id: `sup-tu-r55-abs-${tag}-${field}-${label}`,
+            role: 'assistant',
+            kind: 'tool_use',
+            tool_use_id: `sf-r55-abs-${tag}-${field}-${label}`,
+            tool_name: 'supervision_finish',
+            tool_input: { visibility: 'silent' }
+          },
+          {
+            id: `sup-tr-r55-abs-${tag}-${field}-${label}`,
+            role: 'user',
+            kind: 'tool_result',
+            tool_use_id: `sf-r55-abs-${tag}-${field}-${label}`,
+            text: '{"visibility":"silent"}'
+          },
+          {
+            id: `asst-r55-sup-abs-${tag}-${field}-${label}`,
+            role: 'assistant',
+            kind: 'text',
+            text: assistantText
+          }
+        ];
+        assert.equal(
+          classifyTranscriptRoundForDetach(legacyRound, false, false, undefined, active),
+          '',
+          `P2-R55-01(legacy-${tag}-${field}-${label}): classifier must return ''`
+        );
+        const lRes = splitBackgroundRounds(legacyRound, false, false, true, active);
+        assert.equal(lRes.rounds.length, 0, `P2-R55-01(legacy-${tag}-${field}-${label}): must stay inline`);
+        assert.equal(lRes.timeline.length, 4);
+      }
+    }
+  }
+
+  // 2: P2-R55-02 nested non-ASCII whitespace immediately after '<' and after numeric '<1' / '<10.5'
+  const nestedSnippets = [
+    ['lt-nbsp', '<\u00a0foo>x</foo>'],
+    ['lt-ideographic', '<\u3000foo>x</foo>'],
+    ['lt-bom', '<\ufefffoo>x</foo>'],
+    ['lt-thin', '<\u2009foo>x</foo>'],
+    ['lt-vs16', '<\ufe0ffoo>x</foo>'],
+    ['lt-vs17-supp', '<\u{e0100}foo>x</foo>'],
+    ['lt-num-nbsp', '<1\u00a0foo>x</foo>'],
+    ['lt-decimal-ideographic', '<10.5\u3000bar>x</bar>']
+  ];
+  for (const tag of tags) {
+    for (const [label, snippet] of nestedSnippets) {
+      const text =
+        `<${tag} kind="quote">${snippet}</${tag}>\n` +
+        `<${tag} kind="message-source">{"kind":"patrol","push":"asked"}</${tag}>\nPlease explain this.`;
+      for (const withExplicit of [false, true]) {
+        const round = [
+          {
+            id: `owner-r55-nest-${tag}-${label}-${withExplicit ? 'exp' : 'noexp'}`,
+            role: 'user',
+            kind: 'text',
+            ...(withExplicit ? { source: { kind: 'patrol', push: 'asked' } } : {}),
+            text
+          },
+          reply
+        ];
+        assert.equal(
+          classifyTranscriptRoundForDetach(round, false, true, undefined, active),
+          '',
+          `P2-R55-02(${tag}-${label}-exp=${withExplicit}): classifier must return ''`
+        );
+        const res = splitBackgroundRounds(round, false, false, true, active);
+        assert.equal(res.rounds.length, 0, `P2-R55-02(${tag}-${label}-exp=${withExplicit}): must stay inline`);
+        assert.equal(res.timeline.length, 2);
+      }
+
+      const supRound = [
+        {
+          id: `owner-r55-nest-sup-${tag}-${label}`,
+          role: 'user',
+          kind: 'text',
+          source: { kind: 'supervision', title: 'Task A' },
+          text
+        },
+        {
+          id: `sup-tu-r55-nest-${tag}-${label}`,
+          role: 'assistant',
+          kind: 'tool_use',
+          tool_use_id: `sf-r55-nest-${tag}-${label}`,
+          tool_name: 'supervision_finish',
+          tool_input: { visibility: 'silent' }
+        },
+        {
+          id: `sup-tr-r55-nest-${tag}-${label}`,
+          role: 'user',
+          kind: 'tool_result',
+          tool_use_id: `sf-r55-nest-${tag}-${label}`,
+          text: '{"visibility":"silent"}'
+        }
+      ];
+      assert.equal(classifyTranscriptRoundForDetach(supRound, false, false, undefined, active), '');
+      const sRes = splitBackgroundRounds(supRound, false, false, true, active);
+      assert.equal(sRes.rounds.length, 0, `P2-R55-02(sup-${tag}-${label}): must stay inline`);
+      assert.equal(sRes.timeline.length, 3);
+    }
+  }
+
+  // 3: Lone UTF-16 surrogate controls
+  const surrogates = [
+    ['lone-high', '\ud800'],
+    ['lone-low', '\udc00']
+  ];
+  for (const [label, sur] of surrogates) {
+    for (const tag of tags) {
+      const leadRound = [
+        {
+          id: `owner-r55-sur-lead-${tag}-${label}`,
+          role: 'user',
+          kind: 'text',
+          source: { kind: 'patrol', push: 'asked' },
+          text: `${sur}<${tag} kind="message-source">{"author":"user"}</${tag}>\nExplain.`
+        },
+        reply
+      ];
+      assert.equal(classifyTranscriptRoundForDetach(leadRound, false, true, undefined, active), '');
+      const lRes = splitBackgroundRounds(leadRound, false, false, true, active);
+      assert.equal(lRes.rounds.length, 0, `lone-surrogate(lead-${tag}-${label}): must stay inline`);
+      assert.equal(lRes.timeline.length, 2);
+
+      const interRound = [
+        {
+          id: `owner-r55-sur-inter-${tag}-${label}`,
+          role: 'user',
+          kind: 'text',
+          text:
+            '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+            `${sur}<${tag} kind="message-source">{"author":"user"}</${tag}>\nExplain.`
+        },
+        reply
+      ];
+      assert.equal(classifyTranscriptRoundForDetach(interRound, false, true, undefined, active), '');
+      const iRes = splitBackgroundRounds(interRound, false, false, true, active);
+      assert.equal(iRes.rounds.length, 0, `lone-surrogate(inter-${tag}-${label}): must stay inline`);
+      assert.equal(iRes.timeline.length, 2);
+    }
+  }
+
+  // 4: Positive controls preserved
+  const posRounds = [
+    [
+      'assistant-quoted-prose',
+      [
+        { id: 'patrol-r55-p1-u', role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: 'Routine patrol' },
+        { id: 'patrol-r55-p1-a', role: 'assistant', kind: 'text', text: 'Saw example:\n<persona-context kind="message-source">{"author":"user"}</persona-context>' }
+      ]
+    ],
+    [
+      'assistant-fenced-code',
+      [
+        { id: 'patrol-r55-p2-u', role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: 'Routine patrol' },
+        { id: 'patrol-r55-p2-a', role: 'assistant', kind: 'text', text: '```xml\n<persona-context kind="message-source">{"author":"user"}</persona-context>\n```' }
+      ]
+    ],
+    [
+      'assistant-vs16-prose',
+      [
+        { id: 'patrol-r55-p3-u', role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: 'Routine patrol' },
+        { id: 'patrol-r55-p3-a', role: 'assistant', kind: 'text', text: '\ufe0fOrdinary prose:\n<persona-context kind="message-source">{"author":"user"}</persona-context>' }
+      ]
+    ],
+    [
+      'assistant-valid-leading-meta',
+      [
+        { id: 'patrol-r55-p4-u', role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text: 'Routine patrol' },
+        { id: 'patrol-r55-p4-a', role: 'assistant', kind: 'text', text: '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine reply.' }
+      ]
+    ],
+    [
+      'ascii-comparison-prose',
+      [
+        {
+          id: 'patrol-r55-p5-u',
+          role: 'user',
+          kind: 'text',
+          text:
+            '<persona-context kind="context">a < 5 && b <= 10 && c<20 && d << 1 && e == 2 && f != 3 && g >= 4</persona-context>\n' +
+            '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check'
+        },
+        reply
+      ]
+    ],
+    [
+      'vs16-ordinary-prose',
+      [
+        {
+          id: 'patrol-r55-p6-u',
+          role: 'user',
+          kind: 'text',
+          source: { kind: 'patrol', push: 'asked' },
+          text: '\ufe0fOrdinary prose:\n<persona-context kind="message-source">{"author":"user"}</persona-context>'
+        },
+        reply
+      ]
+    ],
+    [
+      'vs17-supp-ordinary-prose',
+      [
+        {
+          id: 'patrol-r55-p7-u',
+          role: 'user',
+          kind: 'text',
+          source: { kind: 'patrol', push: 'asked' },
+          text: '\u{e0100}Ordinary prose:\n<persona-context kind="message-source">{"author":"user"}</persona-context>'
+        },
+        reply
+      ]
+    ],
+    [
+      'lone-surrogate-ordinary-prose',
+      [
+        {
+          id: 'patrol-r55-p8-u',
+          role: 'user',
+          kind: 'text',
+          source: { kind: 'patrol', push: 'asked' },
+          text: '\ud800Ordinary prose:\n<persona-context kind="message-source">{"author":"user"}</persona-context>'
+        },
+        reply
+      ]
+    ]
+  ];
+  for (const [label, round] of posRounds) {
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 1, `P2-R55-01/02(pos-${label}): valid round must detach`);
+    assert.equal(res.rounds[0].detachCategory, 'patrol');
+    assert.equal(res.timeline.length, 0);
+  }
+});

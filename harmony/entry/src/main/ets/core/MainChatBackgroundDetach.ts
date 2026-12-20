@@ -416,6 +416,39 @@ function matchInvisibleOrNonAsciiSeparator(raw: string, pos: number): number {
   return cp > 0xffff ? 2 : 1;
 }
 
+function trimAllLeadingTrailingSeparators(raw: string): string {
+  let start = 0;
+  while (start < raw.length) {
+    if (isAsciiWhitespace(raw[start])) {
+      start++;
+      continue;
+    }
+    const step = matchInvisibleOrNonAsciiSeparator(raw, start);
+    if (step > 0) {
+      start += step;
+      continue;
+    }
+    break;
+  }
+  let end = raw.length;
+  while (end > start) {
+    if (isAsciiWhitespace(raw[end - 1])) {
+      end--;
+      continue;
+    }
+    if (end - 2 >= start && matchInvisibleOrNonAsciiSeparator(raw, end - 2) === 2) {
+      end -= 2;
+      continue;
+    }
+    if (matchInvisibleOrNonAsciiSeparator(raw, end - 1) === 1) {
+      end--;
+      continue;
+    }
+    break;
+  }
+  return raw.slice(start, end);
+}
+
 function classifyContextAttrs(attrs: string): ContextAttrKind {
   const re = new RegExp(CONTEXT_ATTR_TOKEN_RE.source, 'g');
   const seenAttrNames = new Set<string>();
@@ -595,7 +628,7 @@ function isPlainLessThanProse(raw: string, pos: number): boolean {
   if (nextPos >= raw.length) return true;
   const ch = raw[nextPos];
   let plausible = false;
-  if (/\s/.test(ch) || ch === '=' || ch === '<' || ch === '>') {
+  if (isAsciiWhitespace(ch) || ch === '=' || ch === '<' || ch === '>') {
     plausible = true;
   } else if (ch >= '0' && ch <= '9') {
     let i = nextPos + 1;
@@ -604,7 +637,7 @@ function isPlainLessThanProse(raw: string, pos: number): boolean {
       plausible = true;
     } else {
       const after = raw[i];
-      plausible = /\s/.test(after) || '),;]}&|=!+-*/'.includes(after);
+      plausible = isAsciiWhitespace(after) || '),;]}&|=!+-*/'.includes(after);
     }
   }
   if (!plausible) return false;
@@ -646,9 +679,14 @@ function containsMessageSourceOrInvalidContextTag(text: string): boolean {
 function parseMessageSourceBody(rawBody: string): LeadingMessageSourceResult {
   try {
     const body = trimAsciiWhitespace(rawBody);
-    if (!body.startsWith('{') || hasDuplicateTopLevelKey(body)) return { found: true };
-    const parsed: unknown = JSON.parse(body);
+    const strictEligible = body.startsWith('{') && !hasDuplicateTopLevelKey(body);
+    const candidate = strictEligible ? body : trimAllLeadingTrailingSeparators(rawBody);
+    if (!candidate.startsWith('{')) return { found: true };
+    const parsed: unknown = JSON.parse(candidate);
     if (!isPlainRecord(parsed)) return { found: true };
+    if (!strictEligible) {
+      return { found: true, raw: parsed };
+    }
     const author = parsed['author'];
     const kindRaw = parsed['kind'];
     const kind = typeof kindRaw === 'string' && kindRaw.trim().length > 0 ? kindRaw.trim() : undefined;
@@ -1000,11 +1038,13 @@ function evaluateOptInDetachSafety(
     const it = items[i];
     const rec = it as unknown as Record<string, unknown>;
     if (isIncompleteTranscriptItem(it)) return fail;
+    const leadingMeta = extractLeadingMessageSource(it.text);
     if (
       hasAbsorbedOwnerMessage(rec) ||
       hasAbsorbedOwnerMessage(it.fold) ||
       hasAbsorbedOwnerMessage(it.source) ||
-      hasAbsorbedOwnerMessage(extractLeadingMessageSource(it.text).raw)
+      hasAbsorbedOwnerMessage(leadingMeta.raw) ||
+      (leadingMeta.found && !leadingMeta.source)
     ) {
       return fail;
     }
