@@ -158,6 +158,10 @@ type Settings struct {
 	IdleAutoCompact        *bool     `json:"idle_auto_compact,omitempty"`
 	IdleAutoCompactMinutes *int      `json:"idle_auto_compact_minutes,omitempty"`
 	IdleAutoCompactTokens  *int      `json:"idle_auto_compact_tokens,omitempty"`
+	// IdleAutoCompactMainLeadsOnly is opt-in (nil is off, preserving the default behaviour): when true, proactive idle
+	// compaction of Assistant conversations is limited to the main conversation and direction leads; one-off side
+	// conversations are released without an idle compaction. Pre-input compaction and task Agents are unaffected.
+	IdleAutoCompactMainLeadsOnly *bool `json:"idle_auto_compact_main_leads_only,omitempty"`
 	// MainAutoCompactTokens: optional token threshold for post-turn auto-compaction of the main conversation
 	// (main_auto_compact.go); nil or 0 uses 75% of the effective compaction window.
 	MainAutoCompactTokens *int `json:"main_auto_compact_tokens,omitempty"`
@@ -974,30 +978,6 @@ func inboxTriageEnabledOf(v Settings) bool    { return quietOn(v.InboxTriageEnab
 func inboxTranslateEnabledOf(v Settings) bool { return quietOn(v.InboxTranslateEnabled) }
 func schedulesPausedOf(v Settings) bool       { return v.SchedulesPaused != nil && *v.SchedulesPaused }
 
-// inboxTriagePurpose covers Sorting's own legacy purpose and each of its Inbox operations. Drafts, translation and
-// Agent naming are separate actions and do not follow the inbox triage switch.
-func inboxTriagePurpose(purpose string) bool {
-	return purpose == purposeTriage || purpose == purposeJudge || strings.HasPrefix(purpose, "inbox.triage.")
-}
-
-type inboxTriageCallKey struct{}
-
-func withInboxTriageCall(ctx context.Context) context.Context {
-	return context.WithValue(ctx, inboxTriageCallKey{}, true)
-}
-
-// inboxTriageModelAllowed keeps the shared legacy purpose available to todo categorization and changelog summaries;
-// only the Inbox's own wrappers mark that use. The operation-specific purposes belong only to the Inbox.
-func inboxTriageModelAllowed(ctx context.Context, v Settings, purpose string) bool {
-	if !inboxTriagePurpose(purpose) {
-		return true
-	}
-	if purpose == purposeTriage && ctx.Value(inboxTriageCallKey{}) == nil {
-		return true
-	}
-	return inboxTriageEnabledOf(v)
-}
-
 // mainTasksQuiet: a task opened from the main conversation now is quiet (main_tasks_quiet, on by default).
 func (s *Service) mainTasksQuiet(ctx context.Context) bool {
 	return quietOn(s.settings(ctx).MainTasksQuiet)
@@ -1382,6 +1362,7 @@ type assistantView struct {
 	IdleAutoCompact               bool                             `json:"idle_auto_compact"`
 	IdleAutoCompactMinutes        int                              `json:"idle_auto_compact_minutes"`
 	IdleAutoCompactTokens         int                              `json:"idle_auto_compact_tokens"`
+	IdleAutoCompactMainLeadsOnly  bool                             `json:"idle_auto_compact_main_leads_only"`
 	MainAutoCompactTokens         int                              `json:"main_auto_compact_tokens"`
 	MainAutoCompactTurnEnd        bool                             `json:"main_auto_compact_turn_end"`
 	IdleAutoRotate                bool                             `json:"idle_auto_rotate"`
@@ -1632,7 +1613,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		HerdrTerminalGraceMinutes: idleclose.TerminalGraceMinutes(v.HerdrTerminalGraceMinutes),
 		RecordingTextDays:         recordingTextDaysOf(v), MinutesDays: kb.MinutesDaysFor(minutesDaysSetting(v), recordingTextDaysOf(v)),
 		IdleAutoCompact: idleAutoCompactOf(v), IdleAutoCompactMinutes: idleAutoCompactMinutesOf(v), IdleAutoCompactTokens: idleAutoCompactTokensOf(v),
-		MainAutoCompactTokens: mainAutoCompactTokensOf(v), MainAutoCompactTurnEnd: mainAutoCompactTurnEndOf(v),
+		IdleAutoCompactMainLeadsOnly: idleAutoCompactMainLeadsOnlyOf(v),
+		MainAutoCompactTokens:        mainAutoCompactTokensOf(v), MainAutoCompactTurnEnd: mainAutoCompactTurnEndOf(v),
 		IdleAutoRotate: rotation.enabled, IdleAutoRotateMinutes: rotation.minutes, IdleAutoRotateTurns: rotation.turns, IdleAutoRotateDays: rotation.days,
 		AutoFreshSegment:   s.autoFreshSegmentView(v.AutoFreshSegment),
 		AgyIdleAutoCompact: agyIdleAutoCompactOf(v), AgyIdleAutoCompactMinutes: agyIdleAutoCompactMinutesOf(v), AgyIdleAutoCompactTokens: agyIdleAutoCompactTokensOf(v),

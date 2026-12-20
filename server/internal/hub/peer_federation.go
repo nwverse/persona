@@ -149,6 +149,17 @@ func (p federationPort) ProposeGroupLocked(cur, g federation.Group, promote bool
 	got, err := p.Hub.proposeGroupLocked(meshGroup{Center: cur.Center, Term: cur.Term}, meshGroup{Center: g.Center, Term: g.Term}, promote)
 	return federation.Group{Center: got.Center, Term: got.Term}, err
 }
+func (p federationPort) DRSelfFenced() bool       { return p.Hub.drSelfFenced() }
+func (p federationPort) DRCenterInstance() string { return p.Hub.drCenterInstance() }
+func (p federationPort) RememberDRCenterInstance(id, inst string) {
+	p.Hub.admin.dr.RememberInstance(id, inst)
+}
+func (p federationPort) CheckDRPeerHello(peerHubID string, hello federation.Hello) error {
+	return p.Hub.checkDRPeerHello(peerHubID, hello)
+}
+func (p federationPort) ApplyDRPeerHello(l *federation.Link) error {
+	return p.Hub.applyDRPeerHello(l)
+}
 func (p federationPort) PersistGroup(ctx context.Context, qr func(context.Context, string, ...any) pgx.Row, self string, g federation.Group, promote bool) (federation.Group, error) {
 	got, err := persistGroup(ctx, qr, self, meshGroup{Center: g.Center, Term: g.Term}, promote)
 	return federation.Group{Center: got.Center, Term: got.Term}, err
@@ -222,7 +233,7 @@ func (h *Hub) meshHandleLocked() *federation.Mesh {
 // no TryLock; construction only takes field addresses and needs no lock.
 func (h *Hub) peerComponent() *federation.Peer {
 	h.peerFedOnce.Do(func() {
-		h.peerFed = federation.NewPeer(federationPort{h}, h.meshHandleLocked(), &h.tunnel)
+		h.peerFed = federation.NewPeer(federationPort{h}, h.meshHandleLocked(), &h.tunnel, federation.DecodeMachineCfg[MachineConfig])
 	})
 	return h.peerFed
 }

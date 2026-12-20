@@ -486,6 +486,7 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 				// Keep the ID an older manager may already have sent. New
 				q[i].OnceID = legacyRelayMsgID(to, q[i])
 			}
+			s.autonomyEngine().RestoreRelayMark(to, relayMsgID(to, q[i]), q[i].Text, q[i].source(), q[i].DeliveryQueued, q[i].TriedAt, q[i].DoubtedAt) // a restart's taint (autonomy/taint)
 		}
 		rs.Queue[to] = q
 	}
@@ -875,6 +876,9 @@ func (s *Service) QueueWake(_ context.Context, to, from, fromTitle, tool, wakeRe
 
 // RunConversationPatrol executes one level-triggered conversation reconciliation sweep.
 func (s *Service) RunConversationPatrol(ctx context.Context, now time.Time) reconcile.PatrolReport {
+	if h := s.hello(ctx).Assistant; h.Standby || h.DRQuarantine {
+		return reconcile.PatrolReport{}
+	}
 	p := s.relays.patrol.Load()
 	if p == nil {
 		p = reconcile.NewConversationPatrol(conversationPatrolSource{s})

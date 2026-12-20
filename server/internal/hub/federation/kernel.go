@@ -12,7 +12,9 @@ import (
 // same wire shape as the root hub's hubRecord; the exported Record alias lets
 // the root share the type while the domain ratchet sees no new exported
 // defined record. Cfg is opaque to federation: the root stores its
-// MachineConfig value and only JSON-marshals it at the handover boundary.
+// MachineConfig value (local records directly, remote records decoded through
+// the injected MachineCfgDecoder) and only JSON-marshals it at the handover
+// boundary, so unknown fields are filtered and zero fields normalized.
 type record struct {
 	HubID                  string          `json:"hub_id"`
 	Name                   string          `json:"name"`
@@ -26,6 +28,8 @@ type record struct {
 	Neighbors              []neighbor      `json:"neighbors,omitempty"`
 	Center                 string          `json:"center,omitempty"`
 	Term                   int64           `json:"term,omitempty"`
+	Instance               string          `json:"instance,omitempty"`
+	CenterInstance         string          `json:"center_instance,omitempty"`
 	Machines               []recMachine    `json:"machines,omitempty"`
 	AppOrigins             []string        `json:"app_origins,omitempty"`
 	ShareOrigins           []string        `json:"share_origins,omitempty"`
