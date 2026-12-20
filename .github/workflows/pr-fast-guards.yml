@@ -102,6 +102,8 @@ jobs:
               b"web/src/lib/kb-map.ts",
               b"apple/Persona/Views/Knowledge/KBTopics.swift",
               b"android/module/knowledge-ui/src/main/kotlin/persona/module/knowledge/KnowledgeMap.kt",
+              b"harmony/entry/src/main/ets/core/KnowledgeMapOutline.ts",
+              b"scripts/ci/wire_types_baseline.json",
               b"scripts/ci/archguard_delta.py",
               b".github/workflows/pr-fast-guards.yml",
           }
@@ -326,6 +328,7 @@ jobs:
             web/src/lib
             apple/Persona/Views/Knowledge
             android/module/knowledge-ui/src/main/kotlin/persona/module/knowledge
+            harmony/entry/src/main/ets/core
             scripts/ci
             scripts/test
       - id: go
@@ -364,7 +367,7 @@ jobs:
   archguard:
     name: Go archguard Delta Gate
     needs: [static, archguard-checks, cross-cutting-guards]
-    if: "always() && !cancelled() && needs.static.result == 'success' && (needs.static.outputs.archguard == 'true' || needs.static.outputs.cross_cutting == 'true')"
+    if: "!cancelled() && (needs.static.outputs.archguard == 'true' || needs.static.outputs.cross_cutting == 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

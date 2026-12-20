@@ -33,22 +33,28 @@ and report into the **`Go archguard Delta Gate`** aggregate job:
   `spec/fixtures/token-count/**`, `spec/fixtures/injected/**`, `docs/assistant/prompts.md`, `docs/extensions/**`,
   `web/src/lib/kb-map.ts`, `apple/Persona/Views/Knowledge/KBTopics.swift`,
   `android/module/knowledge-ui/src/main/kotlin/persona/module/knowledge/KnowledgeMap.kt`,
+  `harmony/entry/src/main/ets/core/KnowledgeMapOutline.ts`, `scripts/ci/wire_types_baseline.json`,
   `scripts/ci/archguard_delta.py`, `.github/workflows/pr-fast-guards.yml`): runs the cross-cutting Go guards that break
   in packages a PR did not touch — whole-package guards (`internal/i18n`, `internal/lazyre`, `internal/tzguard`,
   `internal/hub/storeguard`, `plugins`, `internal/prompts`, `internal/mcptoolgolden`, `internal/extension/conformance`,
   `internal/assistant/tooltelemetry`), binary link and policy guards (`cmd/persona-hub`, `cmd/persona-manager`,
-  `cmd/persona-node`, `internal/update`, `internal/upgrade`, `internal/hubcli`), the Lark migration inventory
-  (`internal/modules/lark -run '^TestLarkMigrationInventory$'`), hub architecture and MCP tool golden guards
+  `cmd/persona-node`, `cmd/personad`, `internal/update`, `internal/upgrade`, `internal/hubcli`), the Lark migration
+  inventory (`internal/modules/lark -run '^TestLarkMigrationInventory$'`), hub architecture and MCP tool golden guards
   (`internal/hub` with `-dwarf=false -ldflags=-w`), and the shard-tagged assistant prompt size/budget/golden guards
   (`internal/assistant` with `-tags assistant_shard,assistant_tools_prompts,assistant_supervise,assistant_approvals_asks`
   and `-dwarf=false -ldflags=-w` so the test binary stays well within the 16 GiB hosted runner). Docs-only PRs that do
   not touch a guard-read doc skip both Go jobs.
 
-Both Go jobs use delta semantics (`scripts/ci/archguard_delta.py`): a passing run needs no second checkout; on failure,
-only the failing packages and tests rerun in a temporary checkout of the first parent. A failure already present on the
-base prints a warning, while any new failing test, extra error line (including multi-line continuation diagnostics in
-`TestHardcodedChineseBaseline` and `TestDefaultIdentityPromptsUnchanged`), raised count, or build/incomplete failure
-fails the job and fails `Go archguard Delta Gate`. Run these from a checkout of the merge to reproduce the delta checks:
+Both Go jobs use delta semantics (`scripts/ci/archguard_delta.py`): a passing run needs no second checkout, and every
+`-run` alternative and whole-package target must execute at least one top-level test on HEAD or fail closed. On failure,
+only non-panicking failing packages and tests rerun in a temporary checkout of the first parent. A test ending in a
+panic on HEAD is never inherited (remaining unrun tests in the panicked package are listed with `go test -list` and
+executed in fresh follow-up processes, or the gate fails closed). A non-panic failure with identical or non-increasing
+diagnostics already present on the base prints a warning, while any new failing test, extra error or continuation line
+(such as multi-line diagnostics in `TestHardcodedChineseBaseline`, `TestHardcodedTerminalBaseline`, and
+`TestDefaultIdentityPromptsUnchanged`), raised count, panic, missing `-run` match, or build/incomplete failure fails the
+job and fails `Go archguard Delta Gate` (even when `Python Static Delta Guards` also failed). Run these from a checkout
+of the merge to reproduce the delta checks:
 
 ```sh
 python3 scripts/ci/changed_ratchets.py --pr-static --base origin/main --head HEAD

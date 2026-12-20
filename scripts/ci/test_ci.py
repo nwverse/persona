@@ -294,6 +294,8 @@ class PullRequestBaseTests(unittest.TestCase):
             ("docs/guide.md", [], False),
             ("docs/assistant/prompts.md", ["cross_cutting=true"], False),
             ("docs/extensions/lark-migration-inventory.md", ["cross_cutting=true"], False),
+            ("harmony/entry/src/main/ets/core/KnowledgeMapOutline.ts", ["cross_cutting=true"], False),
+            ("scripts/ci/wire_types_baseline.json", ["cross_cutting=true"], False),
             ("sdk/go/wire/wire_gen.go", ["cross_cutting=true"], True),
             ("server/internal/db/migrations/CLAUDE.md", ["archguard=true", "cross_cutting=true", "migrations=true", "guides=true"], True),
             ("schema/example.txt", ["archguard=true", "cross_cutting=true"], False),
@@ -626,9 +628,14 @@ class ManualWorkflowTests(unittest.TestCase):
         self.assertIn("needs.static.outputs.archguard == 'true'", jobs['archguard-checks']['if'])
         self.assertEqual(jobs['cross-cutting-guards']['needs'], 'static')
         self.assertIn("needs.static.outputs.cross_cutting == 'true'", jobs['cross-cutting-guards']['if'])
+        cross_checkout = next(
+            step for step in jobs['cross-cutting-guards']['steps'] if str(step.get('uses', '')).startswith('actions/checkout@')
+        )
+        self.assertIn('harmony/entry/src/main/ets/core', cross_checkout['with']['sparse-checkout'].splitlines())
         self.assertEqual(jobs['archguard']['name'], 'Go archguard Delta Gate')
         self.assertEqual(jobs['archguard']['needs'], ['static', 'archguard-checks', 'cross-cutting-guards'])
-        self.assertIn("always()", jobs['archguard']['if'])
+        self.assertIn("!cancelled()", jobs['archguard']['if'])
+        self.assertNotIn("needs.static.result", jobs['archguard']['if'])
         self.assertIn("needs.static.outputs.archguard == 'true'", jobs['archguard']['if'])
         self.assertIn("needs.static.outputs.cross_cutting == 'true'", jobs['archguard']['if'])
 

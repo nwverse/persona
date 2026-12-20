@@ -112,6 +112,95 @@ class DeltaTests(unittest.TestCase):
         self.assertTrue(delta.inherited("TestPromptSizeRatchet", delta.Counter([old]), delta.Counter([shrunk])))
         self.assertFalse(delta.inherited("TestPromptSizeRatchet", delta.Counter([old]), delta.Counter([grew])))
 
+    def test_panic_on_base_does_not_hide_new_failure_in_later_test(self):
+        target = delta.Target(name="panic-base", packages=("./internal/archguard",), include_continuations=True)
+        self.file.write_text(
+            'package archguard\nimport "testing"\n'
+            'func TestA(t *testing.T) { var m map[string]int; m["x"] = 1 }\n'
+            'func TestB(t *testing.T) {}\n'
+        )
+        self.git("add", ".")
+        self.git("-c", "user.name=test", "-c", "user.email=me@example.com", "commit", "-qm", "base-panic")
+        base_panic = self.git("rev-parse", "HEAD").strip()
+
+        # Even with TestB passing, a test ending in panic on HEAD is never inherited.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(1, delta.check(self.root, base_panic, suite="cross-cutting", targets=(target,)))
+        self.assertRegex(out.getvalue(), r"::error::.*TestA")
+
+        # When TestB also fails on HEAD, panic follow-up runs TestB and reports both failures.
+        self.file.write_text(
+            'package archguard\nimport "testing"\n'
+            'func TestA(t *testing.T) { var m map[string]int; m["x"] = 1 }\n'
+            'func TestB(t *testing.T) { t.Error("Violated: NEW violation in TestB") }\n'
+        )
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(1, delta.check(self.root, base_panic, suite="cross-cutting", targets=(target,)))
+        self.assertRegex(out.getvalue(), r"::error::.*TestA")
+        self.assertRegex(out.getvalue(), r"::error::.*TestB")
+        self.assertIn("NEW violation in TestB", out.getvalue())
+
+    def test_new_panic_replacing_old_error_is_not_inherited(self):
+        target = delta.Target(name="panic-replace", packages=("./internal/archguard",), include_continuations=True)
+        self.file.write_text(
+            'package archguard\nimport "testing"\n'
+            'func TestA(t *testing.T) { t.Error("Violated: old") }\n'
+            'func TestB(t *testing.T) {}\n'
+        )
+        self.git("add", ".")
+        self.git("-c", "user.name=test", "-c", "user.email=me@example.com", "commit", "-qm", "base-old-err")
+        base_err = self.git("rev-parse", "HEAD").strip()
+
+        self.file.write_text(
+            'package archguard\nimport "testing"\n'
+            'func TestA(t *testing.T) { var p *int; _ = *p; t.Error("Violated: old") }\n'
+            'func TestB(t *testing.T) { t.Error("Violated: NEW in TestB") }\n'
+        )
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(1, delta.check(self.root, base_err, suite="cross-cutting", targets=(target,)))
+        self.assertRegex(out.getvalue(), r"::error::.*TestA")
+        self.assertRegex(out.getvalue(), r"::error::.*TestB")
+        self.assertIn("NEW in TestB", out.getvalue())
+
+    def test_report_all_walk_catches_second_violation_when_first_source_errors(self):
+        target = delta.Target(name="walk-all", packages=("./internal/archguard",), include_continuations=True)
+        walk = (
+            'package archguard\nimport "testing"\n'
+            'func TestWalk(t *testing.T) {\n'
+            '  for _, src := range []string{"gone.go", "cli.go"} {\n'
+            '    if src == "gone.go" { t.Errorf("%s: lstat %s: no such file or directory", src, src); continue }\n'
+            '    if VIOLATIONS > 0 { t.Errorf("%s: %d hard-coded strings (baseline 0)", src, VIOLATIONS) }\n'
+            '  }\n'
+            '}\n'
+        )
+        self.file.write_text(walk.replace("VIOLATIONS", "0"))
+        self.git("add", ".")
+        self.git("-c", "user.name=test", "-c", "user.email=me@example.com", "commit", "-qm", "base-walk")
+        base_walk = self.git("rev-parse", "HEAD").strip()
+
+        self.file.write_text(walk.replace("VIOLATIONS", "1"))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(1, delta.check(self.root, base_walk, suite="cross-cutting", targets=(target,)))
+        self.assertRegex(out.getvalue(), r"::error::.*TestWalk")
+        self.assertIn("cli.go: 1 hard-coded strings", out.getvalue())
+
+    def test_stale_run_filter_and_empty_whole_package_fail_closed(self):
+        filtered = delta.Target(
+            name="filtered",
+            packages=("./internal/archguard",),
+            run="^(TestGuard|TestMissing)$",
+            include_continuations=True,
+        )
+        self.file.write_text('package archguard\nimport "testing"\nfunc TestGuard(t *testing.T) {}\n')
+        with self.assertRaisesRegex(RuntimeError, r"TestMissing"):
+            delta.check(self.root, self.base, suite="cross-cutting", targets=(filtered,))
+
+        # Whole-package target with no top-level Test* functions also fails closed.
+        whole = delta.Target(name="empty-pkg", packages=("./internal/archguard",), include_continuations=True)
+        self.file.write_text('package archguard\n')
+        with self.assertRaisesRegex(RuntimeError, r"ran no top-level tests"):
+            delta.check(self.root, self.base, suite="cross-cutting", targets=(whole,))
+
     def test_cross_cutting_suite_targets_and_explicit_tests_exist_in_server(self):
         import re
         server = Path(__file__).resolve().parents[2] / "server"
