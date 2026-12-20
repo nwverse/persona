@@ -789,7 +789,12 @@ func TestDistBudget(t *testing.T) {
 	// FIFO queue-handoff decision to the packed runtime; the releasecheck
 	// generation path measures 538,009 B on Linux (537,773 B -> 538,009 B,
 	// +236 B). Raise the measured ceiling rather than weakening the gate.
-	const budget = 538_009
+	// Antigravity Desktop native archive/unarchive, dedicated session.archive_guarded with compensating unarchive
+	// recovery, reversible guarded/force close, strict step/settlement/conversation validation, evidence-ledger &
+	// retirement-token fencing, and SDK AbortSignal/data_dir handling (`integrations/antigravity/lib/desktop.js`,
+	// `integrations/runtime-sdk/lib/runtime.js`, #35263): exact measured packed runtime size on the rebased tree is
+	// 553,467 B (+15,458 B over 538,009 B, zero spare headroom).
+	const budget = 553_467
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
