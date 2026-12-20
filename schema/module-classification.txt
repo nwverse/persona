@@ -120,6 +120,7 @@ go server/internal/agentexec/agy/profile core
 go server/internal/agentexec/agy/promptnotice core
 go server/internal/agentexec/agy/quota core
 go server/internal/agentexec/agy/transcript core
+go server/internal/agentexec/agy/turnfsm core
 go server/internal/agentexec/agy/usagedir core
 go server/internal/agentexec/builtin core
 go server/internal/agentexec/cindy core
@@ -146,6 +147,7 @@ go server/internal/agentexec/codex/codexstart core
 go server/internal/agentexec/codex/codextakeover core
 go server/internal/agentexec/codex/traex core
 go server/internal/agentexec/light core
+go server/internal/agentexec/modelpool core
 go server/internal/agentexec/modelswitch core
 go server/internal/agentexec/remotedriver core
 go server/internal/agentexec/runtimereg core
@@ -528,6 +530,7 @@ go server/internal/assistant/saved core
 go server/internal/assistant/savedplaces core
 go server/internal/assistant/sceneuse core
 go server/internal/assistant/schedule core
+go server/internal/assistant/schedule/radarview core
 go server/internal/assistant/schedule/scheduletest core
 go server/internal/assistant/schedulebackoff core
 go server/internal/assistant/scheduledrun core
