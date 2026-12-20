@@ -302,7 +302,7 @@ type turnsState struct {
 	mu     sync.Mutex
 	loaded bool
 	doc    taskTurnsDoc
-	rev    int64 // the ledger's revision as read or written here last (settingRevisionCAS): none is written over another
+	rev    int64 // the ledger's revision as read or written here last (roundbind.Judging.WriteWhole): none is written over another
 	// again: the judgment on the ledger is being put back (turnAgain): the signal it raises is the one told already.
 	again map[string]bool
 	// looked and retry are per task/recipient: one unreadable transcript must not hold up a peer.

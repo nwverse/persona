@@ -57,32 +57,64 @@ func (w *ledgerStore) holdRun() (entered <-chan struct{}, release func()) {
 }
 
 func (w *ledgerStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == "assistant.task_turns" && w.down.Load() && w.unreadDown.Load() {
-		return false, errors.New("simulated transient database outage reading the turn ledger")
-	}
-	if key == "assistant.task_rounds" && w.roundsUnread.Load() {
-		w.roundsRefused.Add(1)
-		return false, errors.New("simulated transient error reading the round record")
+	if err := w.readFault(key); err != nil {
+		return false, err
 	}
 	return w.DB.Setting(ctx, key, out)
 }
 
+// SettingWithRevision is how the turn ledger is read: it fails as Setting does.
+func (w *ledgerStore) SettingWithRevision(ctx context.Context, key string, out any) (int64, bool, error) {
+	if err := w.readFault(key); err != nil {
+		return 0, false, err
+	}
+	return w.DB.SettingWithRevision(ctx, key, out)
+}
+
+// readFault is the error a read of key fails with, nil when it is read.
+func (w *ledgerStore) readFault(key string) error {
+	if key == "assistant.task_turns" && w.down.Load() && w.unreadDown.Load() {
+		return errors.New("simulated transient database outage reading the turn ledger")
+	}
+	if key == "assistant.task_rounds" && w.roundsUnread.Load() {
+		w.roundsRefused.Add(1)
+		return errors.New("simulated transient error reading the round record")
+	}
+	return nil
+}
+
 func (w *ledgerStore) PutSetting(ctx context.Context, key string, v any) error {
+	_, err := w.write(ctx, key, v, func() (bool, error) { return true, w.DB.PutSetting(ctx, key, v) })
+	return err
+}
+
+// CompareSettingRevision is how the turn ledger is written: it fails and holds as PutSetting does.
+func (w *ledgerStore) CompareSettingRevision(ctx context.Context, key string, rev int64, v any) (int64, bool, error) {
+	var next int64
+	saved, err := w.write(ctx, key, v, func() (saved bool, err error) {
+		next, saved, err = w.DB.CompareSettingRevision(ctx, key, rev, v)
+		return saved, err
+	})
+	return next, saved, err
+}
+
+// write stores v under key through store, the database's own write, unless a fault refuses or holds it first.
+func (w *ledgerStore) write(ctx context.Context, key string, v any, store func() (bool, error)) (bool, error) {
 	raw, _ := json.Marshal(v)
 	if key == db.TodoStagesKey && strings.Contains(string(raw), `"check":{`) && w.outage.CompareAndSwap(true, false) {
 		w.down.Store(true)
 	}
 	if w.down.Load() {
 		w.refused.Add(1)
-		return errors.New("simulated transient database write outage")
+		return false, errors.New("simulated transient database write outage")
 	}
 	if key != "assistant.task_turns" {
-		return w.DB.PutSetting(ctx, key, v)
+		return store()
 	}
 	judged := strings.Contains(string(raw), `"judged":{`)
 	if judged && w.turnsRefuse.CompareAndSwap(true, false) {
 		w.refused.Add(1)
-		return errors.New("simulated transient error: the turn ledger was not stored")
+		return false, errors.New("simulated transient error: the turn ledger was not stored")
 	}
 	w.mu.Lock()
 	hold, entered, letGo := w.holding, w.entered, w.letGo
@@ -93,15 +125,15 @@ func (w *ledgerStore) PutSetting(ctx context.Context, key string, v any) error {
 		select {
 		case <-letGo:
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		}
 	}
-	err := w.DB.PutSetting(ctx, key, v)
-	if err == nil && judged && w.turnsErr.CompareAndSwap(true, false) {
+	saved, err := store()
+	if err == nil && saved && judged && w.turnsErr.CompareAndSwap(true, false) {
 		w.turnsErred.Add(1)
-		return errors.New("simulated connection reset after the turn ledger was stored")
+		return true, errors.New("simulated connection reset after the turn ledger was stored")
 	}
-	return err
+	return saved, err
 }
 
 func (w *ledgerStore) ReadTodoRun(ctx context.Context, id string) (db.TodoRun, error) {
