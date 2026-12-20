@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -140,16 +141,24 @@ func TestOwnerCardWithdrawReopen(t *testing.T) {
 		}
 	}
 	review(ownerReview(id))
+	original, _, pending := fx.readAsk(id)
+	if !pending {
+		t.Fatal("initial review did not open a decision")
+	}
 	review(map[string]any{"todo_id": id, "verdict": "accepted", "withdraw_needs_user": true, "note": "Both designs passed and the choice can be deferred.", "checks": acceptChecks()})
 	if row, err := store.GetTodo(t.Context(), id); err != nil || row.DoneAt == nil {
 		t.Fatalf("withdraw: %+v %v", row, err)
 	}
-	if code, body := resumeHTTPJSON(t, fx.s, http.MethodPatch, "/api/v1/todos/"+id, map[string]any{"done": false}); code != http.StatusOK {
-		t.Fatalf("reopen: %d %s", code, body)
+	// This in-memory fixture has no PostgreSQL topology transaction. Reopen
+	// the stored task without touching its history, then reload both from storage.
+	done := false
+	row, err := store.EditTodo(t.Context(), id, db.TodoEdit{Done: &done}, time.Now().UTC())
+	if err != nil || row == nil || row.DoneAt != nil || row.DoneBy != "" {
+		t.Fatalf("reopen: %+v %v", row, err)
 	}
 	fx.s = newServiceWithStore(t, fx, store)
 	review(ownerReview(id))
-	if _, _, open := fx.readAsk(id); !open {
+	if current, _, open := fx.readAsk(id); !open || current == original {
 		t.Fatal("no new decision after withdrawal")
 	}
 }
