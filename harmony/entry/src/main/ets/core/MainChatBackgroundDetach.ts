@@ -421,11 +421,16 @@ function matchClosingContextTagEnd(raw: string, pos: number, tag: string): numbe
   return i < raw.length && raw[i] === '>' ? i + 1 : -1;
 }
 
-const OTHER_OPEN_TAG_RE: RegExp = /^<([a-zA-Z][a-zA-Z0-9_-]*)(?=[\s>/])/;
+type OtherOpeningTagStatus = 'none' | 'invalid' | 'tag';
 
 interface ClosingContextTagMatch {
   readonly tag: string;
   readonly end: number;
+}
+
+interface OtherOpeningTagParse {
+  readonly status: OtherOpeningTagStatus;
+  readonly end?: number;
 }
 
 function matchAnyClosingContextTag(raw: string, pos: number): ClosingContextTagMatch | undefined {
@@ -437,20 +442,37 @@ function matchAnyClosingContextTag(raw: string, pos: number): ClosingContextTagM
   return undefined;
 }
 
-function findOtherOpeningTagEnd(raw: string, pos: number): number {
-  const m = OTHER_OPEN_TAG_RE.exec(raw.slice(pos, Math.min(raw.length, pos + 64)));
-  if (!m) return -1;
-  const tagName = m[1];
-  const attrStart = pos + 1 + tagName.length;
-  const openEnd = findClosingAngleQuoteAware(raw, attrStart);
-  if (openEnd < 0) return -1;
-  let attrs = raw.slice(attrStart, openEnd);
+function isTagNameStart(ch: string): boolean {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
+function isTagNameChar(ch: string): boolean {
+  return isTagNameStart(ch) || (ch >= '0' && ch <= '9') || ch === '_' || ch === '-' || ch === ':';
+}
+
+function parseOtherOpeningTag(raw: string, pos: number): OtherOpeningTagParse {
+  if (pos + 2 >= raw.length || raw[pos] !== '<' || !isTagNameStart(raw[pos + 1])) {
+    return { status: 'none' };
+  }
+  let nameEnd = pos + 2;
+  while (nameEnd < raw.length && isTagNameChar(raw[nameEnd])) nameEnd++;
+  if (nameEnd >= raw.length) return { status: 'none' };
+  const delim = raw[nameEnd];
+  if (delim !== '>' && delim !== '/' && !/\s/.test(delim)) {
+    return { status: 'none' };
+  }
+  if (delim === '/' && (nameEnd + 1 >= raw.length || raw[nameEnd + 1] !== '>')) {
+    return { status: 'invalid' };
+  }
+  const openEnd = findClosingAngleQuoteAware(raw, nameEnd);
+  if (openEnd < 0) return { status: 'invalid' };
+  let attrs = raw.slice(nameEnd, openEnd);
   const trimmedAttrs = attrs.trimEnd();
   if (trimmedAttrs.endsWith('/')) {
     attrs = trimmedAttrs.slice(0, -1);
   }
-  if (classifyContextAttrs(attrs) === 'invalid') return -1;
-  return openEnd + 1;
+  if (classifyContextAttrs(attrs) === 'invalid') return { status: 'invalid' };
+  return { status: 'tag', end: openEnd + 1 };
 }
 
 function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBlockParse {
@@ -518,9 +540,22 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
       scan = nestedOpenEnd + 1;
       continue;
     }
-    const otherEnd = findOtherOpeningTagEnd(raw, nextLt);
-    if (otherEnd >= 0) {
-      scan = otherEnd;
+    if (raw.startsWith('<!--', nextLt)) {
+      const commentEnd = raw.indexOf('-->', nextLt + 4);
+      if (commentEnd < 0) return { status: 'invalid' };
+      scan = commentEnd + 3;
+      continue;
+    }
+    if (raw.startsWith('<![CDATA[', nextLt)) {
+      const cdataEnd = raw.indexOf(']]>', nextLt + 9);
+      if (cdataEnd < 0) return { status: 'invalid' };
+      scan = cdataEnd + 3;
+      continue;
+    }
+    const otherTag = parseOtherOpeningTag(raw, nextLt);
+    if (otherTag.status === 'invalid') return { status: 'invalid' };
+    if (otherTag.status === 'tag' && otherTag.end !== undefined) {
+      scan = otherTag.end;
       continue;
     }
     scan = nextLt + 1;

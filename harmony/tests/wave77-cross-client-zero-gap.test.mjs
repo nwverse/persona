@@ -1947,3 +1947,171 @@ test('P2-R43-01 & P2-R43-02: mixed-tag nested wrappers use a tag stack and dupli
   assert.equal(vcRes.rounds.length, 1, 'P2-R43-02(pos-conv): valid persisted conversation detaches');
   assert.equal(vcRes.rounds[0].detachCategory, 'conversation');
 });
+
+test('P2-R44-01: malformed, unterminated, or overlong non-context opening tags never expose quoted outer closing tags', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r44',
+    role: 'assistant',
+    kind: 'text',
+    text: 'Explanation.'
+  };
+  const longTag = 'custom-tag-' + 'x'.repeat(80);
+
+  // Persona-outer negative cases (explicit patrol source)
+  const personaNegatives = [
+    [
+      'bare-trailing-attr',
+      '<persona-context kind="quote"><persona-file name="Example </persona-context>" broken /></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'duplicate-attr',
+      '<persona-context kind="quote"><persona-file name="a" name="Example </persona-context>" /></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'unterminated-quote-with-gt',
+      '<persona-context kind="quote"><persona-file name="unterminated </persona-context>></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'unterminated-quote-eof',
+      '<persona-context kind="quote"><persona-file name="unterminated </persona-context>'
+    ],
+    [
+      'overlong-tag-valid-attr',
+      `<persona-context kind="quote"><${longTag} name="Example </persona-context>" /></persona-context>\n` +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'overlong-tag-bare-attr',
+      `<persona-context kind="quote"><${longTag} name="Example </persona-context>" broken /></persona-context>\n` +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'xml-comment-close',
+      '<persona-context kind="quote"><!-- Example </persona-context> --></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'cdata-close',
+      '<persona-context kind="quote"><![CDATA[Example </persona-context>]]></persona-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ]
+  ];
+  for (const [label, text] of personaNegatives) {
+    const round = [
+      {
+        id: `owner-r44-p-${label}`,
+        role: 'user',
+        kind: 'text',
+        source: { kind: 'patrol', push: 'asked' },
+        text
+      },
+      reply
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0, `P2-R44-01(persona-${label}): must stay inline`);
+    assert.equal(res.timeline.length, 2);
+    assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '', `P2-R44-01(persona-${label}): classifier must return ''`);
+  }
+
+  // Jarvis-outer negative equivalents (explicit patrol source)
+  const jarvisNegatives = [
+    [
+      'bare-trailing-attr',
+      '<jarvis-context kind="quote"><persona-file name="Example </jarvis-context>" broken /></jarvis-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'duplicate-attr',
+      '<jarvis-context kind="quote"><persona-file name="a" name="Example </jarvis-context>" /></jarvis-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'unterminated-quote',
+      '<jarvis-context kind="quote"><persona-file name="unterminated </jarvis-context>></jarvis-context>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'overlong-tag',
+      `<jarvis-context kind="quote"><${longTag} name="Example </jarvis-context>" /></jarvis-context>\n` +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ]
+  ];
+  for (const [label, text] of jarvisNegatives) {
+    const round = [
+      {
+        id: `owner-r44-j-${label}`,
+        role: 'user',
+        kind: 'text',
+        source: { kind: 'patrol', push: 'asked' },
+        text
+      },
+      reply
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0, `P2-R44-01(jarvis-${label}): must stay inline`);
+    assert.equal(res.timeline.length, 2);
+    assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '', `P2-R44-01(jarvis-${label}): classifier must return ''`);
+  }
+
+  // Legacy-eligible silent supervision_finish variants (Persona-outer and Jarvis-outer)
+  const supervisionNegatives = [
+    ...personaNegatives.slice(0, 6).map(([l, t]) => [`persona-${l}`, t]),
+    ...jarvisNegatives.map(([l, t]) => [`jarvis-${l}`, t])
+  ];
+  for (const [label, text] of supervisionNegatives) {
+    const round = [
+      {
+        id: `owner-r44-sup-${label}`,
+        role: 'user',
+        kind: 'text',
+        source: { kind: 'supervision', title: 'Task A' },
+        text
+      },
+      {
+        id: `sup-tu-r44-${label}`,
+        role: 'assistant',
+        kind: 'tool_use',
+        tool_use_id: `sf-r44-${label}`,
+        tool_name: 'supervision_finish',
+        tool_input: { visibility: 'silent' }
+      },
+      {
+        id: `sup-tr-r44-${label}`,
+        role: 'user',
+        kind: 'tool_result',
+        tool_use_id: `sf-r44-${label}`,
+        text: '{"visibility":"silent"}'
+      }
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0, `P2-R44-01(supervision-${label}): must stay inline`);
+    assert.equal(res.timeline.length, 3);
+    assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '');
+  }
+
+  // Positive controls: valid non-context self-closing tags (normal and overlong) followed by legitimate patrol metadata
+  const overlongPosTag = 'custom-tag-'.repeat(8) + 'end';
+  const positives = [
+    [
+      'normal-self-closing',
+      '<persona-context kind="quote"><persona-file name="Example </persona-context>" /></persona-context>\n' +
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check'
+    ],
+    [
+      'overlong-self-closing',
+      `<persona-context kind="quote"><${overlongPosTag} name="Example </persona-context>" /></persona-context>\n` +
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check'
+    ]
+  ];
+  for (const [label, text] of positives) {
+    const round = [{ id: `patrol-r44-pos-${label}`, role: 'user', kind: 'text', text }, reply];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 1, `P2-R44-01(pos-${label}): valid self-closing non-context tag detaches`);
+    assert.equal(res.rounds[0].detachCategory, 'patrol');
+    assert.equal(res.timeline.length, 0);
+  }
+});
