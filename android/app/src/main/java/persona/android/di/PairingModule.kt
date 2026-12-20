@@ -90,6 +90,9 @@ private class SelectedGroupAssistantSettings(
     override suspend fun pinConversation(session: SessionKey) = api().pinConversation(session)
     override suspend fun unpinConversation(session: SessionKey) = api().unpinConversation(session)
     override suspend fun endDirectionAndPin(session: SessionKey) = api().endDirectionAndPin(session)
+    override suspend fun fileSessionToDirection(session: SessionKey, direction: String?) = api().fileSessionToDirection(session, direction)
+    override suspend fun conversationProject(session: SessionKey) = api().conversationProject(session)
+    override suspend fun setConversationProject(session: SessionKey, project: String) = api().setConversationProject(session, project)
     override suspend fun saveConversationGroups(
         groups: List<ConversationGroup>,
         expected: List<ConversationGroup>,
@@ -129,6 +132,21 @@ private class SelectedGroupAssistantSettings(
     override suspend fun outboundMessages() = api().outboundMessages()
     override suspend fun setAgentCommunication(enabled: Boolean) = api().setAgentCommunication(enabled)
     override suspend fun outboundApprovalStatus(approvalId: String) = api().outboundApprovalStatus(approvalId)
+    override suspend fun skills() = api().skills()
+    override suspend fun capabilityUsage(window: CapabilityWindow, scene: CapabilityScene) =
+        api().capabilityUsage(window, scene)
+    override suspend fun capabilityPinning() = api().capabilityPinning()
+    override suspend fun updateCapabilityPinning(update: CapabilityPinUpdate) =
+        api().updateCapabilityPinning(update)
+    override suspend fun toolVisibility() = api().toolVisibility()
+    override suspend fun updateToolVisibility(policies: ToolVisibilityPolicies) =
+        api().updateToolVisibility(policies)
+    override suspend fun toolSurface() = api().toolSurface()
+    override suspend fun updateToolSurface(mode: ToolSurfaceMode, expectedMode: ToolSurfaceMode) =
+        api().updateToolSurface(mode, expectedMode)
+    override suspend fun managedMcpServers() = api().managedMcpServers()
+    override suspend fun updateManagedMcpServer(update: McpServerUpdate) =
+        api().updateManagedMcpServer(update)
 }
 
 /** Selected-group fallback [CapabilitiesCatalogApi] for standalone Settings entries outside [persona.android.ui.PersonaShell]. */

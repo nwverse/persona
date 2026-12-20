@@ -43,6 +43,7 @@ object AssistantSidebarShade {
     const val Knowledge = "knowledge"
     const val Machines = "machines"
     const val Terminal = "terminal"
+    const val Published = "published"
     const val Schedule = "schedule"
     const val Health = "health"
     const val None = "none"
@@ -132,6 +133,7 @@ fun AssistantSidebarContent(
     overviewDot: Boolean = false,
     tasksSplit: SidebarTasksSplit? = null,
     onHomeTerminal: (() -> Unit)? = null,
+    onPublishedPages: (() -> Unit)? = null,
     pendingRequests: List<persona.core.contracts.Interaction> = emptyList(),
 ) {
     val choice by AssistantManagerChoice.current.collectAsStateWithLifecycle()
@@ -184,6 +186,7 @@ fun AssistantSidebarContent(
     var busy by remember { mutableStateOf(false) }
     // Direction role transitions (Make / End / Convert to pinned) ask before the hub call (#6214, #31269).
     var leaderConfirm by remember { mutableStateOf<DirectionActionConfirm?>(null) }
+    var directionMembership by remember(management, demo) { mutableStateOf<Session?>(null) }
     var leaderArchiveConfirm by remember(management, demo) { mutableStateOf<Session?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     fun failed(error: Exception) {
@@ -252,7 +255,7 @@ fun AssistantSidebarContent(
     val previewedSnapshot = groupController.applyPreview(orderedSnapshot)
     val conversationTreeEnabled = sidebarConversationTreeEnabled()
     val groups = remember(conversationTreeEnabled, previewedSnapshot, query, ended, archived, history.deleted, words, history.titles, history.tagEdits, history.activeTag) {
-        conversationGroups(previewedSnapshot.copy(conversations = history.tagged(previewedSnapshot.conversations.filter {
+        orthogonalConversationGroups(previewedSnapshot.copy(conversations = history.tagged(previewedSnapshot.conversations.filter {
             !it.deleted && it.key !in archived && it.key !in history.deleted
         }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
@@ -312,6 +315,7 @@ fun AssistantSidebarContent(
                 others = if (conversationArrangeUi.arranging) groups.others
                     else groups.others.filterNot { chat -> groups.recent.any { it.key == chat.key } },
             )
+            CompositionLocalProvider(LocalSidebarPublishedPagesAction provides onPublishedPages) {
             AssistantDrawer(query, { query = it }, visibleGroups, active = active, hasMain = received.mainSession != null,
                 onEnd = management?.takeUnless { demo }?.let { target -> { session: Session -> ending = session to target } },
                 onMain = { received.mainSession?.let(onOpen) ?: onAction(AssistantSidebarAction.MainConversation) },
@@ -341,13 +345,17 @@ fun AssistantSidebarContent(
                     mutations.togglePin(session, session.sessionId in groups.pinnedIds, received.conversationPins)
                 }) else null,
                 onLeader = if (management != null && !demo) ({ session: Session ->
-                    leaderConfirm = if (session.sessionId in received.leaders) {
-                        DirectionActionConfirm.End(session)
+                    if (received.conversationPinsOrthogonal) {
+                        directionMembership = session
                     } else {
-                        DirectionActionConfirm.Make(session)
+                        leaderConfirm = if (session.sessionId in received.leaders) {
+                            DirectionActionConfirm.End(session)
+                        } else {
+                            DirectionActionConfirm.Make(session)
+                        }
                     }
                 }) else null,
-                onEndDirectionAndPin = if (management != null && !demo && received.conversationPinsSupported) ({ session: Session ->
+                onEndDirectionAndPin = if (management != null && !demo && received.conversationPinsSupported && !received.conversationPinsOrthogonal) ({ session: Session ->
                     leaderConfirm = DirectionActionConfirm.EndAndPin(session)
                 }) else null,
                 onRename = if (management != null && !demo) ({ session: Session -> history.renaming = session }) else null,
@@ -392,7 +400,9 @@ fun AssistantSidebarContent(
                 navigation = sidebarNavigation?.state?.collectAsStateWithLifecycle()?.value ?: SidebarNavigationState(sidebarPrefs),
                 onOverview = onOverview, overviewCount = overviewCount, overviewDot = overviewDot,
                 tasksSplit = tasksSplit,
-                onHomeTerminal = onHomeTerminal)
+                onHomeTerminal = onHomeTerminal,
+                orthogonalPins = received.conversationPinsOrthogonal)
+            }
             JToastHost(toast, Modifier.align(Alignment.TopCenter))
         }
     }
@@ -470,6 +480,17 @@ fun AssistantSidebarContent(
                 is DirectionActionConfirm.Make, is DirectionActionConfirm.End -> mutations.setLeader(action.session, received.leaders)
                 is DirectionActionConfirm.EndAndPin -> mutations.endDirectionAndPin(action.session)
             }
+        },
+    )
+    DirectionMembershipSheet(
+        session = directionMembership,
+        snapshot = received,
+        words = words,
+        onDismiss = { directionMembership = null },
+        onMakeDirection = { mutations.setLeader(it, received.leaders) },
+        onEndDirection = { mutations.setLeader(it, received.leaders) },
+        onFileToDirection = { session, directionId, directionName ->
+            mutations.fileToDirection(session, directionId, directionName)
         },
     )
     LeaderArchiveConfirmDialog(

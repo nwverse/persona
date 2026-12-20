@@ -13,29 +13,40 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// editable is a plugin the user may switch and configure (not hub.json's).
-func (r *Registry) editable(id string) (*Extension, error) {
-	p := r.Get(id)
-	if p == nil {
-		return nil, i18n.Err("extension-status.extension_missing", i18n.Args{"id": id})
+// Keep the localized message intact while preserving errors.Is(err, ErrIdentity).
+type identityConflictError struct{ error }
+
+func (e identityConflictError) Unwrap() []error { return []error{e.error, ErrIdentity} }
+
+// ReadOnlyError returns the conflict code and localized reason for refusing edits.
+func (p *Extension) ReadOnlyError() (string, error) {
+	code := p.readOnlyCode()
+	switch code {
+	case "identity_conflict":
+		return code, identityConflictError{i18n.Err("extension-status.identity_conflict", i18n.Args{"id": p.Record.ID})}
+	case "bootstrap_failed":
+		return code, i18n.Err("extension-status.bootstrap_failed", i18n.Args{"id": p.Record.ID})
+	case "read_only":
+		return code, i18n.Err("extension-status.read_only", i18n.Args{"id": p.Record.ID})
 	}
-	if p.ReadOnly() {
-		return nil, i18n.Err("extension-status.read_only", i18n.Args{"id": id})
-	}
-	if p.Record.Source == SourceDev {
-		return nil, i18n.Err("extension-status.dev_read_only", i18n.Args{"id": id})
-	}
-	return p, nil
+	return "", nil
 }
 
-// editableSnapshot is editable's stable record/configuration snapshot for preparation outside the operation lock.
+func (r *Registry) editable(id string) (*Extension, error) {
+	return checkEditable(id, r.Get(id))
+}
+
+// editableSnapshot checks a stable snapshot for preparation outside the operation lock.
 func (r *Registry) editableSnapshot(id string) (*Extension, error) {
-	p := r.Snapshot(id)
+	return checkEditable(id, r.Snapshot(id))
+}
+
+func checkEditable(id string, p *Extension) (*Extension, error) {
 	if p == nil {
 		return nil, i18n.Err("extension-status.extension_missing", i18n.Args{"id": id})
 	}
-	if p.ReadOnly() {
-		return nil, i18n.Err("extension-status.read_only", i18n.Args{"id": id})
+	if _, err := p.ReadOnlyError(); err != nil {
+		return nil, err
 	}
 	if p.Record.Source == SourceDev {
 		return nil, i18n.Err("extension-status.dev_read_only", i18n.Args{"id": id})
@@ -329,20 +340,33 @@ var ErrSecretNotCleared = i18n.Err("extension-status.secret_not_cleared")
 // SetConfigClearing is SetConfig saying which secrets the change deleted. Entry-list removals and address changes
 // commit their secret deletions with the configuration. BoundSecrets retains its legacy fail-closed cleanup.
 func (r *Registry) SetConfigClearing(ctx context.Context, id string, raw json.RawMessage, actor string) (cleared []string, err error) {
-	return r.saveConfig(ctx, id, raw, actor, false, false, nil)
+	return r.saveConfig(ctx, id, raw, actor, nil, nil, nil)
 }
 
 // SaveConfig commits a draft at its expected revision and checks it under the operation lock. An empty revision
 // never matches a saved configuration.
 func (r *Registry) SaveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveLists bool, expected string) ([]string, error) {
-	if program := r.Snapshot(id); program != nil && program.Schema.hasMeetingSwitch() {
+	return r.saveDraft(ctx, id, raw, actor, listSelector(preserveLists, preserveLists), expected)
+}
+
+func listSelector(entries, objects bool) func(*Schema) map[string]bool {
+	return func(s *Schema) map[string]bool { return s.preservedLists(entries, objects) }
+}
+
+// SaveConfigPreservingFields restores the named lists from the revision being edited.
+func (r *Registry) SaveConfigPreservingFields(ctx context.Context, id string, raw json.RawMessage, actor string, preserved map[string]bool, expected string) ([]string, error) {
+	return r.saveDraft(ctx, id, raw, actor, func(*Schema) map[string]bool { return preserved }, expected)
+}
+
+func (r *Registry) saveDraft(ctx context.Context, id string, raw json.RawMessage, actor string, selectLists func(*Schema) map[string]bool, expected string) ([]string, error) {
+	if program := r.Snapshot(id); program != nil && program.Schema.HasMeetingSwitch() {
 		var err error
 		raw, _, err = meetingDraft(raw)
 		if err != nil {
 			return nil, err
 		}
 	}
-	return r.saveConfig(ctx, id, raw, actor, preserveLists, preserveLists, &expected)
+	return r.saveConfig(ctx, id, raw, actor, selectLists, &expected, nil)
 }
 
 // SaveConfigPreserving commits a draft like SaveConfig while preserving secret entry lists and plain object lists
@@ -350,24 +374,34 @@ func (r *Registry) SaveConfig(ctx context.Context, id string, raw json.RawMessag
 func (r *Registry) SaveConfigPreserving(ctx context.Context, id string, raw json.RawMessage, actor string, preserveEntryLists, preserveObjectLists bool, expected string) ([]string, error) {
 	program := r.Snapshot(id)
 	var want *bool
-	if program != nil && program.Schema.hasMeetingSwitch() {
+	if program != nil && program.Schema.HasMeetingSwitch() {
 		var err error
 		raw, want, err = meetingDraft(raw)
 		if err != nil {
 			return nil, err
 		}
 		if want != nil && (r.MeetingTranscription == nil || !program.SpeechAllowed()) {
+			if program.PendingSpeechPermission() {
+				return nil, ErrPendingPermissions
+			}
 			return nil, ErrSettingsMoved
 		}
 	}
-	cleared, err := r.saveConfig(ctx, id, raw, actor, preserveEntryLists, preserveObjectLists, &expected)
+	cleared, err := r.saveConfig(ctx, id, raw, actor, listSelector(preserveEntryLists, preserveObjectLists), &expected, nil)
 	if err == nil && want != nil {
 		_, err = r.MeetingTranscription(ctx, program, want)
 	}
 	return cleared, err
 }
 
-func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveEntryLists, preserveObjectLists bool, expected *string) (cleared []string, err error) {
+// SaveRuntimeConfig returns the exact commit revision while the operation lock is held.
+func (r *Registry) SaveRuntimeConfig(ctx context.Context, id string, raw json.RawMessage, expected string) (string, error) {
+	var committed string
+	_, err := r.saveConfig(ctx, id, raw, "assistant", listSelector(true, true), &expected, &committed)
+	return committed, err
+}
+
+func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, selectLists func(*Schema) map[string]bool, expected *string, committed *string) (cleared []string, err error) {
 	p, err := r.editableSnapshot(id)
 	if err != nil {
 		return nil, err
@@ -375,7 +409,11 @@ func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessag
 	if expected != nil && *expected != configRevision(p) {
 		return nil, ErrSettingsMoved
 	}
-	prepared, err := prepareEntryConfig(p, raw, preserveEntryLists, preserveObjectLists)
+	var preserved map[string]bool
+	if selectLists != nil {
+		preserved = selectLists(p.Schema)
+	}
+	prepared, err := prepareEntryConfig(p, raw, preserved)
 	if err != nil {
 		return nil, err
 	}
@@ -394,13 +432,16 @@ func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessag
 	}
 	id = p.Record.ID
 	current, currentRevision := r.savedSnapshot(p)
-	if (expected != nil && *expected != currentRevision) || !sameJSON(compactConfig(current), prepared.base) {
+	if (expected != nil && *expected != currentRevision) || !bytes.Equal(compactConfig(current), prepared.base) {
 		return nil, ErrSettingsMoved
 	}
 	if err := r.stillChecked(p, checked); err != nil {
 		return nil, err
 	}
-	if expected != nil && sameJSON(prepared.raw, prepared.base) {
+	if committed != nil && (p.Schema.HasMeetingSwitch() || len(prepared.deleted) > 0 || (r.BoundSecrets != nil && len(r.BoundSecrets(p, r.Config(p), p.Schema.Effective(prepared.raw))) > 0)) {
+		return nil, ErrSettingsMoved
+	}
+	if expected != nil && bytes.Equal(compactConfig(prepared.raw), prepared.base) {
 		return nil, nil
 	}
 	var had map[string]string
@@ -457,6 +498,9 @@ func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessag
 	r.mu.Lock()
 	p.Record.Config = prepared.raw
 	p.Record.UpdatedAt = revision
+	if committed != nil {
+		*committed = configRevision(p)
+	}
 	r.mu.Unlock()
 	return finish(nil)
 }
@@ -685,6 +729,9 @@ func (r *Registry) Secrets(ctx context.Context, id string) (map[string]string, e
 	if p == nil {
 		return nil, nil
 	}
+	if p.PendingSpeechPermission() {
+		return nil, ErrPendingPermissions
+	}
 	if !p.SpeechAllowed() || p.SpeechProvider() != nil && epoch%2 != 0 {
 		return nil, ErrSettingsMoved
 	}
@@ -721,6 +768,9 @@ func (r *Registry) Secrets(ctx context.Context, id string) (map[string]string, e
 	}
 	if p.SpeechProvider() != nil {
 		live, latest := r.SnapshotExactWithSettingsEpoch(id)
+		if live.PendingSpeechPermission() {
+			return nil, ErrPendingPermissions
+		}
 		if epoch != latest || live == nil || !live.SpeechAllowed() || !p.sameProvider(live) {
 			return nil, ErrSettingsMoved
 		}
@@ -789,11 +839,14 @@ func (r *Registry) MissingWithReadError(ctx context.Context, p *Extension) ([]st
 // ErrSettingsMoved: the settings changed while a change of them was being checked (settings_check); nothing saved.
 var ErrSettingsMoved = i18n.Err("extension-status.settings_moved")
 
+// ErrPendingPermissions: an updated built-in extension is waiting for the owner to approve expanded permissions.
+var ErrPendingPermissions = i18n.Err("extension-status.pending_permissions")
+
 // checkConfigSettings checks exactly the post-cleanup state: no removed entry secret and no credential whose bound
 // address is changing is given to the extension together with the proposed configuration.
 func (r *Registry) checkConfigSettings(ctx context.Context, p *Extension, prepared preparedConfig) (*settingsChecked, error) {
 	checked := &settingsChecked{config: r.Config(p), manifest: slices.Clone(p.Record.Manifest), provider: p}
-	if !p.Manifest.SettingsCheck || r.SettingsCheck == nil || p.Schema.hasMeetingSwitch() && sameJSON(prepared.raw, prepared.base) {
+	if !p.Manifest.SettingsCheck || r.SettingsCheck == nil || p.Schema.HasMeetingSwitch() && bytes.Equal(compactConfig(prepared.raw), prepared.base) {
 		return checked, nil
 	}
 	secrets, err := r.Secrets(ctx, p.Record.ID)
@@ -833,6 +886,9 @@ type settingsChecked struct {
 
 func (r *Registry) checkSettings(ctx context.Context, id string, expected *Extension, name, value string) (*settingsChecked, error) {
 	p := r.Snapshot(id)
+	if p.PendingSpeechPermission() {
+		return nil, ErrPendingPermissions
+	}
 	if expected != nil && (p == nil || !p.sameProvider(expected) || !p.SpeechAllowed()) {
 		return nil, ErrSettingsMoved
 	}
@@ -875,6 +931,10 @@ func (r *Registry) stillChecked(p *Extension, c *settingsChecked) error {
 		return nil
 	}
 	r.mu.Lock()
+	if p.PendingSpeechPermission() {
+		r.mu.Unlock()
+		return ErrPendingPermissions
+	}
 	if c.provider != nil && c.provider.SpeechProvider() != nil && (!c.provider.sameProvider(p) || !p.SpeechAllowed()) {
 		r.mu.Unlock()
 		return ErrSettingsMoved

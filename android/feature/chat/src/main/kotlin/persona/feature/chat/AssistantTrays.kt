@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -73,6 +74,7 @@ import persona.core.domain.tasks.trayNeedsYou
 import persona.core.domain.tasks.RunningEntry
 import persona.core.domain.tasks.TaskState
 import persona.core.domain.tasks.Interruption
+import persona.core.domain.tasks.isBlockedDecision
 import persona.core.domain.tasks.notDoneReason
 import persona.core.domain.tasks.orphanedLine
 import persona.core.domain.tasks.planTaskOf
@@ -204,9 +206,10 @@ internal fun trayProgress(todos: List<Todo>, plans: List<TaskPlan>, host: Assist
             pr = todo.prUrl?.takeIf(String::isNotBlank), whyNotDone = whyNotDone,
             orphaned = todo.orphanedLine.takeUnless { done || cancelled || todo.ask != null || state == TaskState.NeedsYou })
     }
-    val pending = plans.filter { it.conversation == host.conversation && it.state == "open" }.flatMap { plan ->
+    val pending = plans.filter { it.conversation == host.conversation && it.isPendingStart }.flatMap { plan ->
         plan.tasks.mapIndexedNotNull { index, task ->
-            if (task.todoId != null && task.todoId in todosById) null
+            if (plan.state == "started" && task.permissionDeferred != true) null
+            else if (task.todoId != null && task.todoId in todosById) null
             else TrayProgress("plan:${plan.id}:$index", task.title, plan = plan, text = task.why, blocked = task.error != null)
         }
     }
@@ -354,6 +357,21 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     }
     val bySession = remember(host.sessions) { host.sessions.associateBy { it.key } }
     val context = LocalContext.current
+    val resources = LocalResources.current
+    val feedback = LocalAppFeedback.current
+    val finishedStore = remember(context) { FinishedClearedStore(context) }
+    var finishedRevision by remember(finishedStore) { mutableIntStateOf(0) }
+    DisposableEffect(finishedStore) {
+        val unregister = finishedStore.observe { finishedRevision++ }
+        onDispose { unregister() }
+    }
+    val cleared = remember(finishedStore, finishedRevision) { finishedStore.read() }
+    fun clearFinished(completions: Map<String, Long>, message: String) {
+        finishedStore.clear(completions)
+        feedback?.notice(message, FeedbackAction(resources.getString(R.string.chat_tray_finished_undo)) {
+            finishedStore.undo(completions)
+        })
+    }
     val restores = remember(context) { TodoRestores(context) }
     var restoredMap by remember(restores) { mutableStateOf(restores.read()) }
     DisposableEffect(restores) {
@@ -372,7 +390,15 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     val trayApplied = remember(ownEntries, hubTray, todos) {
         withTrayRunning(ownEntries, hubTray, todos)
     }
-    val entries = trayApplied.entries
+    val entries = remember(trayApplied.entries, cleared) {
+        val all = trayApplied.entries
+        if (cleared.isEmpty()) all else all.copy(finished = all.finished.filterNot { entry ->
+            cleared[entry.todo.id]?.let { it >= entry.at } == true
+        })
+    }
+    val seen = remember(entries.finished) {
+        entries.finished.filterNot { it.fresh }.associate { it.todo.id to it.at }
+    }
     val runningProjection = rememberRunningTrayProjection(
         entries = entries,
         todos = todos,
@@ -385,8 +411,11 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     )
     // "Later" is only a local, card-scoped choice; it never hides a newer draft for the same source item.
     // The rows, their order and their count come from the shared projection the home-screen widget reads too (#23995).
-    val needs = remember(entries, requests, inbox, host.conversation, groupByOrigin) {
-        trayNeedsYou(host.conversation, entries, requests, inbox, groupByOrigin)
+    val needs = remember(entries, requests, inbox, host.conversation, groupByOrigin, main) {
+        trayNeedsYou(
+            host.conversation, entries, requests, inbox, groupByOrigin,
+            includeSessionlessOwnerCards = main == host.conversation,
+        )
     }
     val own = needs.own
     val asking = needs.asking
@@ -480,6 +509,9 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                                 enabled = enabled,
                                 busy = busy,
                                 heldLoading = heldLoading,
+                                onDismissSeen = if (seen.isEmpty()) null else ({
+                                    clearFinished(seen, resources.getString(R.string.chat_tray_finished_cleared_seen))
+                                }),
                             ),
                         )
                     }
@@ -543,7 +575,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                                     val row = progressByTodo[todo.id]
                                     val gate = todo.hold?.takeIf { it.unblock == HoldUnblock.User }?.gate
                                     when {
-                                        todo.ask?.outcome == "decide" -> TaskDecisionCard(
+                                        todo.ask?.outcome == "decide" || todo.isBlockedDecision -> TaskDecisionCard(
                                             todo = todo,
                                             host = host,
                                             enabled = enabled,
@@ -604,7 +636,10 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                                 JEmptyState(stringResource(R.string.chat_tray_finished_empty), "", icon = PersonaIcons.success)
                             }
                             items(entries.finished, key = { "finished:${it.key}" }) { entry ->
-                                FinishedRow(entry, host, feed, bySession, scope)
+                                FinishedRow(entry, host, feed, bySession, scope) {
+                                    clearFinished(mapOf(entry.todo.id to entry.at),
+                                        resources.getString(R.string.chat_tray_finished_removed, entry.todo.title))
+                                }
                             }
                         }
                         AssistantTray.HeldPushes -> {
@@ -828,6 +863,7 @@ private fun trayPanelAction(
     enabled: Boolean,
     busy: Boolean,
     heldLoading: Boolean,
+    onDismissSeen: (() -> Unit)?,
 ): (@Composable RowScope.() -> Unit)? = when {
     tray == AssistantTray.NeedsYou && (acceptBatch != null || approvals.isNotEmpty()) -> ({
         if (approvals.isNotEmpty()) {
@@ -857,6 +893,14 @@ private fun trayPanelAction(
         }
     })
     tray == AssistantTray.Running || tray == AssistantTray.Parked || tray == AssistantTray.Finished -> ({
+        if (tray == AssistantTray.Finished) onDismissSeen?.let { onDismiss ->
+            JButton(
+                text = stringResource(R.string.chat_tray_finished_clear_seen),
+                onClick = onDismiss,
+                kind = JButtonKind.Quiet,
+                size = JButtonSize.Small,
+            )
+        }
         JButton(
             stringResource(R.string.chat_tasks_dock_all, dockCount),
             { host.sheet.value = TaskSheet.Board },
@@ -903,13 +947,21 @@ private fun AssistantTrayEntries(
             val reveal = remember { BringIntoViewRequester() }
             val open = state.expanded == tray
             LaunchedEffect(open) { if (open) reveal.bringIntoView() }
-            AssistantTrayEntry(stringResource(tray.label), when (tray) {
+            val count = when (tray) {
                 AssistantTray.NeedsYou -> needsCount
                 AssistantTray.Running -> runningCount
                 AssistantTray.Parked -> parkedCount
                 AssistantTray.Finished -> finishedCount
                 AssistantTray.HeldPushes -> heldCount
-            }, when (tray) {
+            }
+            val hint = stringResource(when (tray) {
+                AssistantTray.NeedsYou -> if (count > 0) R.string.chat_tray_hint_needs else R.string.chat_tray_hint_needs_empty
+                AssistantTray.Running -> if (count > 0) R.string.chat_tray_hint_running else R.string.chat_tray_hint_running_empty
+                AssistantTray.Parked -> R.string.chat_tray_hint_parked
+                AssistantTray.Finished -> R.string.chat_tray_hint_finished
+                AssistantTray.HeldPushes -> R.string.chat_tray_hint_held
+            })
+            AssistantTrayEntry(stringResource(tray.label), count, when (tray) {
                 AssistantTray.NeedsYou -> AssistantTrayTone.Pending
                 AssistantTray.Running -> AssistantTrayTone.Progress
                 AssistantTray.Parked -> AssistantTrayTone.Parked
@@ -918,7 +970,7 @@ private fun AssistantTrayEntries(
             }, open,
                 stringResource(if (open) R.string.chat_tray_expanded else R.string.chat_tray_collapsed),
                 { state.toggle(tray) }, Modifier.testTag("assistant-entry-${tray.tag}").bringIntoViewRequester(reveal),
-                enabled = true)
+                enabled = true, hint = hint)
         }
     }
 }
@@ -1648,7 +1700,7 @@ private fun TrayOutcomeRow(entry: NeedsYouEntry.Task, host: AssistantTaskHost, e
  */
 @Composable
 private fun FinishedRow(entry: FinishedEntry, host: AssistantTaskHost, feed: List<FeedItem>, sessions: Map<SessionKey, Session>,
-    scope: kotlinx.coroutines.CoroutineScope) {
+    scope: kotlinx.coroutines.CoroutineScope, onDismiss: () -> Unit) {
     val palette = PersonaTheme.palette
     val todo = entry.todo
     val lead = host.tasks.lead(todo, sessions.values.toList())
@@ -1672,7 +1724,16 @@ private fun FinishedRow(entry: FinishedEntry, host: AssistantTaskHost, feed: Lis
             }
         } else JIcon(PersonaIcons.done, decorative = true, size = Tokens.Size.iconXS, tint = palette.positive)
     }, trailing = {
-        Text(if (entry.fresh) CoreText.of(CoreText.Key.StateJustFinished).text() else stringResource(R.string.chat_tray_finished_done),
-            style = PersonaTheme.type.micro, color = if (entry.fresh) unseen.text else palette.ink3, maxLines = 1)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(if (entry.fresh) CoreText.of(CoreText.Key.StateJustFinished).text() else stringResource(R.string.chat_tray_finished_done),
+                style = PersonaTheme.type.micro, color = if (entry.fresh) unseen.text else palette.ink3, maxLines = 1)
+            JIconButton(
+                icon = PersonaIcons.close,
+                contentDescription = stringResource(R.string.chat_tray_finished_remove, todo.title),
+                onClick = onDismiss,
+                raised = false,
+                tint = palette.ink3,
+            )
+        }
     })
 }

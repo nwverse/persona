@@ -14,6 +14,9 @@ const state = vi.hoisted(() => ({
 vi.mock("../../lib/agents", async (original) => ({
   ...(await original<typeof import("../../lib/agents")>()),
   useAgentList: () => state.list,
+}));
+vi.mock("../../lib/agent-more", async (original) => ({
+  ...(await original<typeof import("../../lib/agent-more")>()),
   fetchHiddenSessions: async () => [],
   fetchMessages: (id: string) => state.messages(id),
   markRead: async () => {},
@@ -23,8 +26,8 @@ vi.mock("../../lib/store", async (original) => ({
   useStore: <T,>(select: (s: { features: string[] }) => T): T => select({ features: state.features }),
 }));
 // hub media signs its address asynchronously; here it is the route's own address at once
-vi.mock("../../lib/url-sign", async (original) => ({
-  ...(await original<typeof import("../../lib/url-sign")>()),
+vi.mock("../../lib/url-sign-reads", async (original) => ({
+  ...(await original<typeof import("../../lib/url-sign-reads")>()),
   useSignedURL: (src: string) => src,
 }));
 // the paged list fetches its own rows; the notice is what is under test

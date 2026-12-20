@@ -14,20 +14,30 @@ type uiLabField struct {
 	field func(*assistantwire.UILabs) *assistantwire.LabChoice
 }
 
-// Only these preferences are exposed through persona_settings.
-var toolLabs = []uiLabField{
+var mainContextMenu = &uiLabField{"main_context_menu", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.MainContextMenu }}
+
+var uiLabFields = []*uiLabField{
+	{"health_main_chat", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.HealthMainChat }},
 	{"todo_detail_layout", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.TodoDetailLayout }},
 	{"verify_drawer", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.VerifyDrawer }},
 	{"review_report", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.ReviewReport }},
 	{"sidebar_keep_place", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.SidebarKeepPlace }},
 	{"code_projects", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.CodeProjects }},
+	{"focused_directions", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.FocusedDirections }},
+	{"task_detail_tabs", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.TaskDetailTabs }},
+	{"rpg_role_icons", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.RPGRoleIcons }},
+	mainContextMenu,
+	{"hide_leader_view_bar", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.HideLeaderViewBar }}, {"sidebar_derived_click_popover", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.SidebarDerivedClickPopover }},
 }
 
-var uiLabFields = append(toolLabs,
-	uiLabField{"focused_directions", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.FocusedDirections }},
-	uiLabField{"task_detail_tabs", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.TaskDetailTabs }},
-	uiLabField{"rpg_role_icons", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.RPGRoleIcons }},
-)
+// UILabIDs returns the shared UI preferences advertised by the assistant profile.
+func UILabIDs() []string {
+	ids := make([]string, len(uiLabFields))
+	for i, lab := range uiLabFields {
+		ids[i] = lab.id
+	}
+	return ids
+}
 
 // UILabResets distinguishes an explicit null with an expectation from an omitted field.
 func UILabResets(raw json.RawMessage, patch assistantwire.UILabs, expected map[string]*bool) map[string]bool {
@@ -43,11 +53,45 @@ func UILabResets(raw json.RawMessage, patch assistantwire.UILabs, expected map[s
 	return resets
 }
 
+// OnlyMenu accepts a menu field and its optional preconditions. Check the
+// keys, since a null or zero-valued sibling can itself be an edit.
+func (fields ProfileFields) OnlyMenu(patch assistantwire.UILabs, expected map[string]*bool, resets map[string]bool) *MenuIntent {
+	menu := false
+	for key := range fields {
+		switch {
+		case strings.EqualFold(key, mainContextMenu.id):
+			menu = true
+		case !strings.EqualFold(key, "expected_ui_labs"):
+			return nil
+		}
+	}
+	if !menu {
+		return nil
+	}
+	return new(menuIntent(patch, expected, resets))
+}
+
+func menuIntent(patch assistantwire.UILabs, expected map[string]*bool, resets map[string]bool) MenuIntent {
+	var want *assistantwire.LabChoice
+	if v, ok := expected[mainContextMenu.id]; ok {
+		want = new(assistantwire.LabChoiceOf(v))
+	}
+	return menuPatchIntent(patch.MainContextMenu, resets[mainContextMenu.id], want)
+}
+
 // PatchUILabs checks the device's last read inside the settings transaction.
 func PatchUILabs(current *assistantwire.UILabs, patch assistantwire.UILabs, expected map[string]*bool, resets map[string]bool) error {
 	updated := *current
 	for _, lab := range uiLabFields {
 		next := *lab.field(&patch)
+		if lab == mainContextMenu {
+			plan, err := PlanMenu(updated.MainContextMenu, menuIntent(patch, expected, resets))
+			if err != nil {
+				return err
+			}
+			plan.Apply(&updated)
+			continue
+		}
 		if next == assistantwire.LabUnset && !resets[lab.id] {
 			continue
 		}

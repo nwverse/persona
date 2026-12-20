@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/cliport"
+	"github.com/nwverse/persona/server/internal/collabwire"
 
 	"github.com/coder/websocket"
 
@@ -33,8 +34,12 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
+	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -97,10 +102,15 @@ type Options struct {
 	// Assistant asks the assistant in this process what the hub used to ask it over the bus (same methods and
 	// params: channels.receive, feishu.message, inbox.collected, kb.*…); nil: none here (tests).
 	Assistant func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
+	// DispatchCollabTurn is an in-process port. No extension or model may issue a permit.
+	DispatchCollabTurn func(context.Context, collabwire.TurnDispatchRequest, func(context.Context) error) (collabwire.TurnDispatchOutput, error)
 	// AssistantEvent tells the assistant an event the hub used to send it (feishu.owner).
 	AssistantEvent func(event string, params json.RawMessage)
 	WorkspaceTurns func() WorkspaceTurns
-	ScopedReview   scopedReviewer
+	// GuestDM is the neutral one-to-one visitor-DM service. The composition root
+	// injects the concrete extmgr/larkxdm service; nil uses a fail-closed nop.
+	GuestDM      guestdm.Service
+	ScopedReview scopedReviewer
 	// AssistantSocket serves the assistant's WebSocket routes (assistantwire.SocketRoutes: a meeting's audio socket),
 	// which the hub relays here over a relay stream like the extensions' routes; nil: they are 404 (tests).
 	AssistantSocket http.HandlerFunc
@@ -142,16 +152,27 @@ type Options struct {
 	// Lang and Timezone are the user's language and zone ("" when not known).
 	Lang     func() i18n.Lang
 	Timezone func() string
+	// PublicURL is the hub's web address as the hub runs with it now (its hello, #36081). hub.json's public_url as
+	// this process read it at its start is older when the address changed and only the hub was started again; nil,
+	// or "" (an older hub, or one with none): that copy.
+	PublicURL func() string
 	// Pages draws the assistant's pages (Dashboards, #15017) under the reserved extension id PagesExtension
 	// (pages_hook.go); nil: there are none (only the default manager has them).
 	Pages Pages
+	// OnSendFact receives settled send facts asynchronously strictly after DB persistence and outside locks.
+	OnSendFact func(connectorwire.SentAsUser, int64)
+	// DRQuarantine reports whether the manager is in disaster-recovery quarantine safe mode.
+	DRQuarantine func() bool
 	// LegacyUIPlaces filters the existing UI discovery feed at the Manager's export boundary.
 	LegacyUIPlaces func([]UIPlace) []UIPlace
 }
 
 // Manager is the extensions, connectors and bots as the manager runs them.
 type Manager struct {
-	localUsage machineUsageCache
+	connectorOAuth connectorOAuthStore
+	localUsage     machineUsageCache
+	// meetingsL: the meetings the assistant joins and books, at any provider (meetings_api.go).
+	meetingsL meetingsLayer
 	// handoffRulesMu: one change of the hand-off rules at a time (secret_handoff_rules.go).
 	handoffRulesMu sync.Mutex
 	// ownerUITokens are the one-use owner tokens ui.action hands extensions granted assistant.entries.write
@@ -161,6 +182,10 @@ type Manager struct {
 	inboxReads sourceReads
 	// errReports: the error reports' pipeline (error_reports.go).
 	errReports errorReports
+	// webSpans: each device's web spans this minute (web_telemetry.go).
+	webSpans webSpanBudget
+	// sdkEnvelopes: each device's Sentry SDK envelopes this minute (sdk_envelope.go).
+	sdkEnvelopes sdkEnvelopeBudget
 	// browserBackends: pluggable BrowserBackend registry for extension browser.machines / browser.run (#12866).
 	browserBackends browserRegistry
 	// iphoneTurns: one iphone_do at a time per iPhone, across conversations (iphone.go, iphoneTurn).
@@ -184,12 +209,16 @@ type Manager struct {
 	// inside the locked transition). Production leaves it nil.
 	mcpToolsKeyHook func(key string)
 
-	opts          Options
-	cfg           *Config
+	opts Options
+	cfg  *Config
+	// larkxPeerUser overrides the direct-chat peer lookup used by the
+	// same-source send guard; nil uses the concrete *db.DB inbox projection.
+	larkxPeerUser func(ctx context.Context, chatID string) (string, bool, error)
 	version       string
 	build         update.Build
 	logger        *log.Logger
 	store         Store
+	kbHealth      kbHealthCache
 	sourceSyncNow func() time.Time // test clock for source observations
 	secret        *secretkey.Box
 
@@ -215,23 +244,20 @@ type Manager struct {
 	//	providerReader.mu, kbPostsMu).
 	//
 	// addExtensionConnector and removeExtensionConnector hold connectorChange(imessage).mu and deliberately do not
-	// take imessageSettingsMu; removeExtensionConnector re-runs applyIMessage only after releasing that lock. The
+	// take imessageSettingsMu. The runtime reconciler publishes the reader after the old process stops. The
 	// preference reconciler (retryConnectorPreferences, listedConnectors) runs under ch.mu and never takes
 	// imessageSettingsMu, the runtime lock or ch.restart. AI paths never restart the extension, so they never take
 	// the runtime lock. Lock-free readers (the nodes.call content gate, imessageHeld, the connectors presentation,
 	// extension contributions) take no lock beyond connectorOnForProgram's registering.
 	imessageSettingsMu imessageContextLock
 	imessageArchive    imessageArchiveFence
+	imessageReads      sync.RWMutex // joins node calls before the next reader starts
+	imessageEpoch      atomic.Uint64
 	imessageAIPending  atomic.Bool
-	// imessageProvider is the host-side reader bridge for the approved official imessage package row (#16271,
-	// T16271-6): it asks the picked Mac directly with the scoped list/chats/older reads and serves the same
-	// /api/v1/imessage routes as the module Remote. The pointer is published through atomic.Pointer so the
-	// lock-free decision reads (imessageHeld, the nodes.call gate, the route surface) each load one snapshot even
-	// while applyIMessage replaces or stops the bridge under imessageSettingsMu; the providerReader's own status
-	// fields have their mutex.
+	// Owner routes and sharing gates observe the same selected Mac and revision.
 	imessageProvider atomic.Pointer[providerReader]
 	// imessageSwitch is the single derived switch record for id imessage (#16271, T16271-7): the connector
-	// regime (none/builtin/package/other/outgoing), the owner's stored generic choice G and whether it is known,
+	// regime (none/package/other/outgoing), the owner's stored generic choice G and whether it is known,
 	// the preferences-unread flag, bridge readiness, the effective registry switch E, hostOff (the last registry
 	// write was the package derivation and may differ from G), the published Inbox-visibility capability bit and
 	// the sampled V. It is written only under connectorChange(imessage).mu by imessageSwitchLocked; lock-free
@@ -255,6 +281,7 @@ type Manager struct {
 	avatars          *remoteimage.Fetcher // the avatars route's (avatars.go)
 	mapTiles         *mapTiles            // the map tiles routes' (map_tiles.go)
 	recalls          recallLocks
+	jobProbes        jobProbes
 	extensions       *extensions
 	moduleUpdates    sync.Mutex // orders module reconciliation with extension startup
 	moduleSwitch     atomic.Pointer[moduleswitch.Set]
@@ -266,6 +293,7 @@ type Manager struct {
 	uiPages          pageSessions
 	uploads          uploads // files on their way to an extension's page (extension_uploads.go)
 	uiDelivery       pageDelivery
+	extTerms         extTerminalManager
 	agents           *agents.Service
 	// orcaBots are the Orca bots found on the computers (orcabots.go, #16891), each an Agents → Bots source.
 	orcaBots orcaBotDiscovery
@@ -276,6 +304,10 @@ type Manager struct {
 	collabLark collabLark
 	channels   channelsHub
 	chans      struct{ in inbound }
+	// guestDM is the domain-neutral visitor-DM port. The composition root
+	// injects the concrete extmgr/larkxdm service; the fail-closed nop keeps
+	// managers assembled without that component (tests, relayed managers) safe.
+	guestDM guestdm.Service
 	// clarificationProofs are one-time owner-question attestations issued after
 	// a fresh channel action, never reusable approval capabilities.
 	clarificationProofs clarificationProofBook
@@ -298,11 +330,14 @@ type Manager struct {
 	apiMux *http.ServeMux
 
 	// machines, byID: the computers (machines.go); fleetMu guards them.
-	fleetMu     sync.Mutex
-	machines    []*Machine
-	byID        map[string]*Machine
-	isMemberNow atomic.Bool
-	hello       atomic.Pointer[assistantwire.Hello]
+	fleetMu            sync.Mutex
+	machines           []*Machine
+	byID               map[string]*Machine
+	isMemberNow        atomic.Bool
+	drQuarantinedNow   atomic.Bool
+	drLocalQuarantined atomic.Bool
+	roleMemberApplied  atomic.Bool
+	hello              atomic.Pointer[assistantwire.Hello]
 
 	// cuaSessions is what is known of the Cua Driver session labels the computer tools call under (computer_session.go).
 	cuaSessions cuaSessionBook
@@ -312,6 +347,10 @@ type Manager struct {
 
 	// schedules is the extension job arm/pause loop (#13402, schedules.go); created in New and started from Run.
 	schedules *scheduler
+	// jobRunner dispatches due pending storage queue jobs for queues that
+	// explicitly opt in with dispatch: true (extension_jobrunner.go). It stays
+	// disabled by default until explicitly enabled.
+	jobRunner *jobrunner.Runner
 
 	reportMu            sync.Mutex
 	reportSent          []byte
@@ -360,8 +399,12 @@ func New(opts Options) *Manager {
 	}
 	modules := opts.Modules
 	opts.Modules = moduleswitch.Set{}
+	guestDM := opts.GuestDM
+	if guestDM == nil {
+		guestDM = guestdm.NopService{}
+	}
 	h := &Manager{opts: opts, cfg: cfg, version: opts.Build.Version, build: opts.Build, store: opts.Store,
-		logger: log.New(logWriter(opts.Logf), "", 0)}
+		logger: log.New(logWriter(opts.Logf), "", 0), guestDM: guestDM}
 	if prepare := usageProvider.Load(); prepare != nil {
 		h.localUsage.prepare = *prepare
 	}
@@ -372,6 +415,7 @@ func New(opts Options) *Manager {
 	h.started = make(chan struct{})
 	h.stopped = make(chan struct{})
 	h.schedules = newScheduler(h)
+	h.jobRunner = h.newJobRunner()
 	h.extTokens.dropped = h.tellHubDropped
 	h.droppedWait = time.Second
 	h.avatars = newAvatars(cfg.dir, h.avatarDoH, opts.Logf)
@@ -394,6 +438,20 @@ func (l logWriter) Write(p []byte) (int, error) {
 func (h *Manager) logf(format string, args ...any) { h.opts.Logf(format, args...) }
 
 // ---- what the code moved from the hub asks of the hub's parts, here ----
+
+// publicURL is the hub's web address, which its links start with: the one the hub runs with now when it says
+// (Options.PublicURL), else hub.json's public_url as this process read it at its start; "" with neither.
+func (h *Manager) publicURL() string {
+	if h.opts.PublicURL != nil {
+		if u := strings.TrimSpace(h.opts.PublicURL()); u != "" {
+			return u
+		}
+	}
+	if h.cfg == nil {
+		return ""
+	}
+	return h.cfg.PublicURL
+}
 
 // userLang is the user's language (the hub's hello says it).
 func (h *Manager) userLang() i18n.Lang {
@@ -424,8 +482,48 @@ func (h *Manager) ownerName() string {
 	return ""
 }
 
-// isMember: this hub is a member of a mesh group (its center runs what runs once).
-func (h *Manager) isMember() bool { return h.isMemberNow.Load() }
+// isMember: this hub is a member of a mesh group (its center runs what runs once),
+// or DR quarantine safe mode is active (suppressing autonomous loops/bots until unquarantined).
+func (h *Manager) isMember() bool { return h.isMemberNow.Load() || h.drQuarantined() }
+
+type drQuarantineReader interface {
+	GetManagerDRQuarantine(ctx context.Context) (db.DRQuarantine, error)
+}
+
+func (h *Manager) drQuarantined() bool {
+	if h == nil {
+		return false
+	}
+	if h.opts.DRQuarantine != nil && h.opts.DRQuarantine() {
+		return true
+	}
+	return h.drQuarantinedNow.Load() || h.drLocalQuarantined.Load()
+}
+
+func (h *Manager) refreshLocalDRQuarantine(ctx context.Context) {
+	if h == nil || h.store == nil {
+		return
+	}
+	r, ok := h.store.(drQuarantineReader)
+	if !ok {
+		return
+	}
+	q, err := r.GetManagerDRQuarantine(ctx)
+	if err != nil {
+		// Fail closed on read error.
+		h.drLocalQuarantined.Store(true)
+		h.logf("dr: extmgr fail-closed quarantine: %v", err)
+		return
+	}
+	h.drLocalQuarantined.Store(q.Active)
+}
+
+// SetDRQuarantine overrides the local DR quarantine state (intended for tests).
+func (h *Manager) SetDRQuarantine(active bool) {
+	if h != nil {
+		h.drLocalQuarantined.Store(active)
+	}
+}
 
 func (h *Manager) sealKey(plain string) (string, error) { return h.secret.Seal(plain) }
 
@@ -601,7 +699,7 @@ func (h *Manager) waitPrepared(ctx context.Context, ix proto.Interaction, op app
 		return approval.Outcome{Text: op.Unanswered}, nil
 	}
 	switch {
-	case r.UserAllowed() || proto.AutonomousAllowed(ix, r, time.Now()):
+	case r.UserAllowed() || !op.OwnerOnly && proto.AutonomousAllowed(ix, r, time.Now()): // an OwnerOnly write takes the owner's own answer
 		text, err := op.Apply(ctx, r)
 		return approval.Outcome{Text: text}, err
 	case r.UserDenied():
@@ -700,13 +798,22 @@ func (h *Manager) modules() moduleswitch.Set {
 	return moduleswitch.Set{}
 }
 
+// notifySendFact dispatches a settled send fact via the configured non-blocking observer.
+func (h *Manager) notifySendFact(row connectorwire.SentAsUser, settledSeq int64) {
+	if h == nil || h.opts.OnSendFact == nil {
+		return
+	}
+	h.opts.OnSendFact(row, settledSeq)
+}
+
 // SyncModules applies the Assistant's published module choices, in the order of its settings writes.
 func (h *Manager) SyncModules(modules moduleswitch.Set) {
 	h.moduleUpdates.Lock()
 	defer h.moduleUpdates.Unlock()
 	h.moduleSwitch.Store(&modules)
 	if h.startedNow() {
-		if h.syncGitHubConnector() && h.opts.MCPToolsChanged != nil {
+		mailChanged := h.syncMailConnector()
+		if (h.syncGitHubConnector() || mailChanged) && h.opts.MCPToolsChanged != nil {
 			h.opts.MCPToolsChanged()
 		}
 	}

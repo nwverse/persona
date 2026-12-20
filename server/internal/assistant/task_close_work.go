@@ -37,11 +37,11 @@ func (s *Service) taskCloseWorkSnapshot(t Todo, now time.Time) *taskCloseWork {
 		if a.ReleasedAt != nil || a.DismissedAt != nil || a.SessionID == "" {
 			continue
 		}
-		m, known := s.deviceSummaryNoDB(a.MachineID)
+		m, known := s.logicalHistory().DeviceSummaryNoDB(a.MachineID)
 		if !known || !m.Online {
 			continue
 		}
-		c, ok := s.nodeSessionNoDB(a.MachineID, a.SessionID)
+		c, ok := s.logicalHistory().NodeSessionNoDB(a.MachineID, a.SessionID)
 		if !ok || c.Status == proto.StatusOffline || c.State == proto.StateOffline || c.Archived {
 			continue
 		}
@@ -54,7 +54,7 @@ func (s *Service) taskCloseWorkSnapshot(t Todo, now time.Time) *taskCloseWork {
 			items, kinds = append(items, "loop ("+c.Loop.Kind+")"), append(kinds, assistantwire.TodoStillRunningKindLoop)
 		}
 		background, monitor := false, false
-		for _, bg := range c.Background {
+		for bg := range c.BlockingBackground() {
 			if bg.EndedAt != nil || bg.ExpiresAt != nil && !bg.ExpiresAt.After(now) {
 				continue
 			}

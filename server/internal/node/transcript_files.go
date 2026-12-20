@@ -92,8 +92,13 @@ func (n *Node) knownSession(id string) bool {
 // A read of any other session without one is not_found (readErr): what it had to read is gone, or it never got a
 // message (#11388, #11450).
 func (n *Node) startingSession(id string) bool {
+	return n.startingSessionAfter(id, 0)
+}
+
+// Only a later recorded stop can supersede a recent start time. Live holds always win.
+func (n *Node) startingSessionAfter(id string, stoppedAt int64) bool {
 	n.mu.Lock()
-	_, proc := n.procs[id]
+	proc := n.processes.Has(id)
 	n.mu.Unlock()
 	if proc || n.externalStarts.has(id) || n.codexLoaded(id) {
 		return true
@@ -101,12 +106,12 @@ func (n *Node) startingSession(id string) bool {
 	if _, live := n.agent(id); live {
 		return true
 	}
-	if n.starts.get(id) != nil || n.startsBegun.within(id, n.startWait()) {
+	if n.starts.get(id) != nil || n.startsBegun.withinAfter(id, n.startWait(), stoppedAt) {
 		return true
 	}
 	st, ok := n.state.get(id)
 	if ok && (st.AwaitingFirstMessage || isCodexWaitID(id) && st.Pane != "" ||
-		!st.StartedAt.IsZero() && time.Since(st.StartedAt) < n.startWait()) {
+		!st.StartedAt.IsZero() && st.StartedAt.UnixNano() >= stoppedAt && time.Since(st.StartedAt) < n.startWait()) {
 		return true
 	}
 	_, live := n.outsideClaude(id)
@@ -147,10 +152,14 @@ func (b *startsBegun) begin(id string, keep time.Duration) (drop func()) {
 
 // within: a start of id began less than d ago.
 func (b *startsBegun) within(id string, d time.Duration) bool {
+	return b.withinAfter(id, d, 0)
+}
+
+func (b *startsBegun) withinAfter(id string, d time.Duration, stoppedAt int64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	at, ok := b.m[id]
-	return ok && time.Since(at) < d
+	return ok && at.UnixNano() >= stoppedAt && time.Since(at) < d
 }
 
 // codexLoaded: a ready Codex app-server of this machine has session id's thread loaded (codexOwner), with or without
@@ -215,7 +224,7 @@ func (n *Node) findTranscriptPath(id string, pass *codexListPass) string {
 }
 
 func (n *Node) findOwnTranscriptPath(id string, pass *codexListPass) string {
-	if n.codexBlocked(id) {
+	if n.codexBlockedIn(id, pass) {
 		return ""
 	}
 	if src, ok := n.codexSource(id); ok && !n.ownedAssistantSource(id) {
@@ -261,7 +270,7 @@ func (n *Node) findOwnTranscriptPath(id string, pass *codexListPass) string {
 		return p
 	}
 	if _, ok := n.traexThreadIn(id, pass); ok {
-		if p := n.traexPath(id); p != "" {
+		if p := n.traexPathIn(id, pass); p != "" {
 			n.setPath(id, p)
 			return p
 		}
@@ -286,13 +295,13 @@ func (n *Node) findOwnTranscriptPath(id string, pass *codexListPass) string {
 	if kind != "" {
 		found := ""
 		if kind == traexAgent {
-			found = n.traexPath(id)
+			found = n.traexPathIn(id, pass)
 		}
 		if found == "" {
 			found = n.codexPathIn(id, pass)
 		}
 		if found == "" && kind != traexAgent {
-			found = n.traexPath(id)
+			found = n.traexPathIn(id, pass)
 		}
 		if found != "" {
 			n.setPath(id, found)
@@ -315,7 +324,7 @@ func (n *Node) findOwnTranscriptPath(id string, pass *codexListPass) string {
 	if len(matches) == 0 {
 		if p := n.codexPathIn(id, pass); p != "" {
 			matches = []string{p}
-		} else if p := n.traexPath(id); p != "" {
+		} else if p := n.traexPathIn(id, pass); p != "" {
 			matches = []string{p}
 		} else {
 			return ""
@@ -518,7 +527,7 @@ func (n *Node) evictFiles() {
 			if _, live := n.agents[id]; live {
 				continue
 			}
-			if p := n.procs[id]; p != nil && p.alive() {
+			if p := n.processes.Session(id); p != nil && p.alive() {
 				continue
 			}
 			if t := n.fileUse[id]; oldest == "" || t < at {

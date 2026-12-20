@@ -474,12 +474,26 @@ class GroupRoutingTest {
             override suspend fun deleteUndelivered(session: Session, messageId: String) {
                 calls += "delete ${session.key.path} $messageId"
             }
+            override suspend fun stopBackgroundAndSendUndelivered(session: Session, messageId: String) {
+                calls += "stop-bg ${session.key.path} $messageId"
+            }
         }
         val wrapped = source.inGroup(other)
         val merged = Session("macbook~g0a1b2c3d", "conversation")
         wrapped.retryUndelivered(merged, "message")
         wrapped.deleteUndelivered(merged, "message")
-        assertEquals(listOf("retry macbook/conversation message", "delete macbook/conversation message"), calls)
+        wrapped.stopBackgroundAndSendUndelivered(merged, "message")
+        val routed = routedChatActions(lookup = { if (it == merged.machineId) wrapped else null })
+        routed.stopBackgroundAndSendUndelivered(merged, "message-2")
+        assertEquals(
+            listOf(
+                "retry macbook/conversation message",
+                "delete macbook/conversation message",
+                "stop-bg macbook/conversation message",
+                "stop-bg macbook/conversation message-2",
+            ),
+            calls,
+        )
     }
 
     @Test fun continuingAGroupedStartUsesRawIdsAndNamespacesTheReturnedRow() = runBlocking<Unit> {
@@ -844,6 +858,55 @@ class GroupRoutingTest {
         }
         source.inGroup(other).deleteConversation(SessionKey("macbook~g0a1b2c3d", "side-1"))
         assertEquals(listOf(SessionKey("macbook", "side-1")), deleted)
+        assertSame(source, source.inGroup(primary))
+    }
+
+    @Test fun anotherGroupsConversationProjectTranslatesSessionKeyAndMachineId() = runBlocking<Unit> {
+        val reads = mutableListOf<SessionKey>()
+        val writes = mutableListOf<Pair<SessionKey, String>>()
+        val source = object : AssistantManagement {
+            override suspend fun warm() = Unit
+            override suspend fun endConversation(session: SessionKey) = Unit
+            override suspend fun conversationProject(session: SessionKey): ConversationProject {
+                reads += session
+                return ConversationProject(
+                    conversationId = session.sessionId,
+                    machineId = "macbook",
+                    project = "",
+                    suggestions = listOf(ConversationProjectSuggestion("release", "Release train")),
+                )
+            }
+            override suspend fun setConversationProject(session: SessionKey, project: String): ConversationProject {
+                writes += session to project
+                return ConversationProject(
+                    conversationId = session.sessionId,
+                    machineId = "macbook",
+                    project = project,
+                    name = if (project.isNotEmpty()) "Release train" else "",
+                )
+            }
+            override suspend fun tasks(): List<ScheduledTask> = emptyList()
+            override suspend fun saveTask(task: ScheduledTask): ScheduledTask = task
+            override suspend fun deleteTask(id: String) = Unit
+            override suspend fun runTask(id: String): SessionKey = error("unused")
+            override suspend fun freshTask(id: String): ScheduledTask = error("unused")
+            override suspend fun runs(): List<Run> = emptyList()
+            override suspend fun notes() = AssistantNotes()
+            override suspend fun setNotes(text: String) = Unit
+            override suspend fun memory(): List<MemoryFile> = emptyList()
+            override suspend fun saveMemory(name: String, content: String) = Unit
+            override suspend fun deleteMemory(name: String) = Unit
+        }
+        val grouped = source.inGroup(other)
+        val key = SessionKey("macbook~g0a1b2c3d", "side-1")
+        val loaded = grouped.conversationProject(key)
+        assertEquals("macbook~g0a1b2c3d", loaded?.machineId)
+        assertEquals(listOf(SessionKey("macbook", "side-1")), reads)
+
+        val saved = grouped.setConversationProject(key, "release")
+        assertEquals("macbook~g0a1b2c3d", saved.machineId)
+        assertEquals("release", saved.project)
+        assertEquals(listOf(SessionKey("macbook", "side-1") to "release"), writes)
         assertSame(source, source.inGroup(primary))
     }
 

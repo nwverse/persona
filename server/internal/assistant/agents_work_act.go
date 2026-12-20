@@ -20,23 +20,18 @@ import (
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // ---- acting ----
 
-// accountExhaustionRetryAllowed applies the opt-in account-pool budget across all conversations.
-func accountExhaustionRetryAllowed(c proto.Session, retries, limit int) bool {
-	return !modelretry.AccountExhausted(c.TurnError) || retries < max(limit, 0)
-}
-
 const maxRateLimitRetries = 2
+const repeatedUpstreamStopReason = "repeated no-progress upstream failures"
 
-func stoppedTransientLine(l i18n.Lang, c proto.Session, errText string) string {
+func stoppedTransientLine(l i18n.Lang, c proto.Session, errText string, repeatedNoProgress bool) string {
 	up := sessionTurnErrorCode(c) == proto.TurnErrorUpstreamUnavailable || c.TurnErrorCode == proto.TurnErrorUpstreamUnavailable ||
 		modelretry.GatewayOrUpstreamFailure(c.TurnError)
-	return turnrecovery.StoppedTransientLine(l, c.Assistant, transientRateLimited(c), capacityUnavailableTurn(c), up, errText)
+	return turnrecovery.StoppedTransientLine(l, c.Assistant, transientRateLimited(c), capacityUnavailableTurn(c), up, errText, repeatedNoProgress)
 }
 
 // stopTransientRetry applies the same policy when scheduling and before sending a continuation.
@@ -56,20 +51,28 @@ func (s *Service) stopTransientRetry(ctx context.Context, machine string, c prot
 	switch {
 	case modelretry.LocalNetworkFailure(fullErr):
 		reason = "local network or DNS failure"
-	case !accountExhaustionRetryAllowed(c, e.Retries, cfg.AccountExhaustionMaxRetries):
+	case !models.AccountPoolRetryAllowed(c, e.Retries, cfg.AccountExhaustionMaxRetries):
 		reason = fmt.Sprintf("account pool exhausted (budget %d, sent %d)", cfg.AccountExhaustionMaxRetries, e.Retries)
-	case !desyncRetryAllowed(c, e.Retries):
+	case !turnrecovery.DesyncRetryAllowed(c, e.Retries):
 		e.WakeAt, w.WakeAt, e.Retries = nil, time.Time{}, 0
-		w.Line = desyncStoppedLine(s.lang(ctx), errText)
+		w.Line = turnrecovery.StoppedLine(s.lang(ctx), "runtime_step_desync_stopped", errText)
 		s.logf("work %s/%s: not continued: the runtime cancelled its own tool steps again", machine, short(c.SessionID))
 		return true, false
-	case upstreamInvalidArgument(c) && !s.invalidArgumentGoesOn(ctx, machine, c, e.Retries):
-		e.WakeAt, w.WakeAt, e.Retries = nil, time.Time{}, 0
-		w.Line = turnrecovery.StoppedLine(s.lang(ctx), "upstream_invalid_argument_stopped", errText)
-		s.logf("work %s/%s: not continued: the service refused the turn with a bare 400 (sent %d)", machine, short(c.SessionID), w.Attempts)
-		return true, false
+	case upstreamInvalidArgument(c):
+		auto := s.autonomousOrchestration(ctx) && s.triageSwitches(ctx).transientOn()
+		if goOn, _ := turnrecovery.InvalidArgumentContinue(auto, e.Retries, auto && e.Retries == 1 && s.invalidArgumentModel(ctx, machine, c) != ""); !goOn {
+			e.WakeAt, w.WakeAt, e.Retries = nil, time.Time{}, 0
+			w.Line = turnrecovery.StoppedLine(s.lang(ctx), "upstream_invalid_argument_stopped", errText)
+			s.logf("work %s/%s: not continued: the service refused the turn with a bare 400 (sent %d)", machine, short(c.SessionID), w.Attempts)
+			return true, false
+		}
 	case limited && e.RateLimitRetries >= w.Max:
 		reason = fmt.Sprintf("rate-limit retry budget exhausted (sent %d, budget %d)", e.RateLimitRetries, w.Max)
+	case turnrecovery.EarlyUpstreamStop(sessionTurnErrorCode(c), c.TurnErrorCode, modelretry.AccountExhausted(fullErr), capacityUnavailableTurn(c)):
+		// The node's streak survives a new wake and a reset of e.Retries. After two consecutive no-work failures,
+		// replaying the same context is more likely to repeat a deterministic rejection than to recover; stop now
+		// instead of spending the whole retry budget, and let the configured gateway fallback try another channel.
+		reason = repeatedUpstreamStopReason
 	case e.Retries >= maxRetries:
 		reason = fmt.Sprintf("transient retry budget exhausted (sent %d, budget %d)", e.Retries, maxRetries)
 	case c.Launcher != "":
@@ -81,10 +84,10 @@ func (s *Service) stopTransientRetry(ctx context.Context, machine string, c prot
 		return false, false
 	}
 	e.WakeAt, w.WakeAt = nil, time.Time{}
-	w.Line = stoppedTransientLine(s.lang(ctx), c, errText)
+	w.Line = stoppedTransientLine(s.lang(ctx), c, errText, reason == repeatedUpstreamStopReason)
 	s.logf("work %s/%s: not continued: %s", machine, short(c.SessionID), reason)
-	return true, c.Assistant && !modelretry.AccountExhausted(c.TurnError) && !modelretry.LocalNetworkFailure(fullErr) && modelretry.GatewayOrUpstreamFailure(c.TurnError) &&
-		!upstreamInvalidArgument(c)
+	return true, turnrecovery.GatewayBackupAllowed(c.Assistant, modelretry.AccountExhausted(c.TurnError),
+		modelretry.LocalNetworkFailure(fullErr), modelretry.GatewayOrUpstreamFailure(c.TurnError), upstreamInvalidArgument(c))
 }
 
 // A policy stop keeps its retry budget in the work state. A sent or cancelled
@@ -147,23 +150,18 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 	switch w.On {
 	case proto.WaitTransient:
 		if !sw.transientOn() {
-			w.Line = stoppedTransientLine(l, c, w.Wait)
+			w.Line = stoppedTransientLine(l, c, w.Wait, false)
 			return
 		}
 		if stopped, backup := s.stopTransientRetry(ctx, machine, c, e, cfg); stopped {
 			if upstreamInvalidArgument(c) && !c.Assistant {
-				*w = invalidArgumentStoppedWork(l, cmp.Or(w.Wait, c.TurnError), w.TurnAt, w.At)
+				*w = turnrecovery.InvalidArgumentStoppedWork(l, cmp.Or(w.Wait, c.TurnError), answerLabel(l, answerHandled), answerLabel(l, answerSkip), w.TurnAt, w.At)
 				break
 			}
 			return backup
 		}
 		capacityQueued := capacityUnavailableTurn(c)
-		defaultBase := 15
-		if capacityQueued {
-			defaultBase = int(models.AgyCapacityCooldownInitial / time.Second)
-		}
-		ceiling := modelretry.Ceiling(time.Duration(min(cmp0(cfg.RetryBaseSeconds, defaultBase), 1800))*time.Second, e.Retries, modelretry.RateLimited(c.TurnError) || transientRateLimited(c))
-		after := modelretry.DelayWithHint(ceiling, 0, modelretry.MaxDelay, 0, transcript.ProviderRetryAfter(c.TurnError, now), true)
+		after := s.models().TransientWakeDelay(ctx, machine, c, e.Retries, cfg, capacityQueued, now)
 		at := now.Add(after).UTC()
 		e.WakeAt, w.WakeAt = &at, at
 		if capacityQueued {

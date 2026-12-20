@@ -73,8 +73,10 @@ func TestRestoredScheduledRetryKeepsDeadline(t *testing.T) {
 		t.Fatalf("retry ran before its original deadline: %+v", p)
 	case <-time.After(75 * time.Millisecond):
 	}
+	var retryText string
 	select {
-	case <-sent:
+	case p := <-sent:
+		retryText, _ = p["text"].(string)
 	case <-time.After(2 * time.Second):
 		t.Fatal("retry did not run at its original deadline")
 	}
@@ -82,7 +84,8 @@ func TestRestoredScheduledRetryKeepsDeadline(t *testing.T) {
 		doc, err := second.schedule().ReadDelayedWaits(context.Background())
 		return err == nil && len(doc.Waits) == 1 && doc.Waits[0].Dispatch != nil && doc.Waits[0].Dispatch.RunID != ""
 	})
-	n.setItems(proto.Item{ID: "restored-retry-reply", Role: "assistant", Kind: proto.KindText, Text: "Done"})
+	n.setItems(proto.Item{ID: "restored-retry-prompt", Role: "user", Kind: proto.KindText, Text: retryText},
+		proto.Item{ID: "restored-retry-reply", Role: "assistant", Kind: proto.KindText, Text: "Done"}, turnDurationItem())
 	n.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Cwd: "/assistant",
 		Status: proto.StatusDone, State: proto.StateIdle, LastText: "Done", UpdatedAt: time.Now()})
 	waitFor(t, "the completed retry to leave the backlog", func() bool {
@@ -467,8 +470,10 @@ func TestScheduledRetryStopAfterClaimReleasesWithoutSending(t *testing.T) {
 					t.Fatalf("release failure did not retain conservative recovery: waits=%+v err=%v sends=%d", doc.Waits, err, n.sent())
 				}
 			} else {
-				n.onAssistantSend = func(f *fakeHub, _ map[string]any) {
-					f.items = []proto.Item{{ID: "stop-retry-reply", Role: "assistant", Kind: proto.KindText, Text: "Done"}}
+				n.onAssistantSend = func(f *fakeHub, p map[string]any) {
+					retryText, _ := p["text"].(string)
+					f.items = []proto.Item{{ID: "stop-retry-prompt", Role: "user", Kind: proto.KindText, Text: retryText},
+						{ID: "stop-retry-reply", Role: "assistant", Kind: proto.KindText, Text: "Done"}, turnDurationItem()}
 					f.sessions["server"] = []proto.Session{{MachineID: "server", SessionID: "s1", Assistant: true,
 						Status: proto.StatusDone, State: proto.StateIdle, LastText: "Done", UpdatedAt: time.Now()}}
 				}
@@ -611,14 +616,14 @@ func TestUnknownRetryOutcomeSurvivesHistoryTruncation(t *testing.T) {
 }
 
 type releaseSessionsHub struct {
-	Hub
+	Hub     Hub
 	once    sync.Once
 	read    chan struct{}
 	release chan struct{}
 	limited proto.Session
 }
 
-func (h *releaseSessionsHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *releaseSessionsHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Method == DeviceSessionsList {
 		h.once.Do(func() {
 			close(h.read)
@@ -660,7 +665,7 @@ func TestPartialRestoreDoesNotRequeueLiveReceiptClaim(t *testing.T) {
 	limited := limitTurn("s1", time.Now().Add(time.Hour), true)
 	limited.MachineID, limited.Agent, limited.UpdatedAt = "box", "claude", time.Now()
 	hub := &releaseSessionsHub{Hub: f, read: make(chan struct{}), release: make(chan struct{}), limited: limited}
-	second.hub = hub
+	second.hub = &hubOver{Hub: f, deviceCall: hub.deviceCall}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	second.running.Store(&ctx)

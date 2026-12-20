@@ -32,6 +32,10 @@ import (
 // TestMain doubles as a plugin: re-run with PERSONA_TEST_PLUGIN=1 the test binary serves on PERSONA_PLUGIN_SOCKET.
 // Otherwise the tests run on a database of their own (dbtest, #583).
 func TestMain(m *testing.M) {
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "drain" {
+		serveDrainWorker()
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "run-fixture" {
 		builtinext.RegisterStandard(standardFixture())
 	}
@@ -70,14 +74,6 @@ func TestMain(m *testing.M) {
 		if err := run(ctx, "test"); err != nil {
 			log.Fatal(err)
 		}
-		return
-	}
-	if os.Getenv("PERSONA_TEST_PLUGIN") == "eventer" { // assistant.event from a real program (extension_assistant_event_test.go)
-		serveEventExtensionForTest()
-		return
-	}
-	if os.Getenv("PERSONA_TEST_PLUGIN") == "boxed" {
-		serveBoxedExtensionForTest()
 		return
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "1" {
@@ -237,7 +233,9 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv("PERSONA_TEST_LARKSYNC_UNTHROTTLED", "1"); err != nil {
 		log.Fatal(err)
 	}
-	os.Exit(dbtest.Main(m))
+	code := dbtest.Main(m)
+	removeSandboxProgram()
+	os.Exit(code)
 }
 
 func serveExtensionForTest() {

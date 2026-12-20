@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,8 @@ func interleavedHistory(t *testing.T) *historyTest {
 	src.convs["g"] = historyConv("g", 11, recentStart(11, time.Minute), time.Minute)
 	src.convs["g"][5].Mentioned = true
 	ht := newHistoryTest(t, src)
+	// Exercise checkpoint and selection changes immediately after the first page.
+	ht.cfg.Sources[0].SwitchChatPages = &history.KBRange{1, 1}
 	ht.selection(func(s *testSelection) {
 		days := 3
 		s.History = map[string]testHistorySelection{testSource: {BackDays: &days}}
@@ -125,7 +128,7 @@ func TestWholeWritesBeforeAnchorsFinish(t *testing.T) {
 	}
 }
 
-func TestAnchorDiscoveryStillRequiresApproval(t *testing.T) {
+func TestAnchorDiscoveryKeepsCoveredApproval(t *testing.T) {
 	ht := interleavedHistory(t)
 	answer := ht.src.anchorHook
 	ht.src.anchorHook = func(q history.HistoryAnchorsQuery) (history.HistoryAnchors, error, bool) {
@@ -135,17 +138,16 @@ func TestAnchorDiscoveryStillRequiresApproval(t *testing.T) {
 		}
 		return page, err, ok
 	}
+	before, _, _ := ht.e.LoadPlan(testSource)
+	ht.src.convs["new"] = ht.src.convs["g"]
 	ht.run()
 	p, ok, err := ht.e.LoadPlan(testSource)
-	// Listed chat g was already approved and may read its discovered anchor window incrementally (still running,
-	// not done), while the newly discovered unlisted chat "new" must never be read before owner approval.
-	if err != nil || !ok || p.ApprovedAt() != nil || chatOf(p, "new") == nil || chatOf(p, "new").Kind != Unlisted ||
-		ht.src.count("page a") == 0 || ht.src.count("page new") != 0 || ht.state("g").State != history.HistoryRunning {
-		t.Fatalf("new chat must wait for approval and g must not finish early: %+v, g=%+v, %v, %v", p, ht.state("g"), err, ht.src.calls)
+	if strings.Count(readAllLogs(t, ht.data), `"event":"plan_expanded"`) != 1 {
+		t.Fatal("missing expansion event")
 	}
-	ht.src.convs["new"] = ht.src.convs["g"]
-	ht.approve(p)
-	ht.run()
+	if err != nil || !ok || p.ApprovedAt() == nil || !p.ApprovedAt().Equal(*before.ApprovedAt()) || len(ht.notices) != 0 {
+		t.Fatalf("covered discovery lost approval: %v, %v", err, ht.notices)
+	}
 	if st := ht.state("a"); st.State != history.HistoryDone || !slices.Equal(ht.kept("a"), span(0, 44)) {
 		t.Fatalf("chat a incomplete after approval: %+v", st)
 	}
@@ -363,9 +365,8 @@ func TestCompletedSearchRecoversMissingChat(t *testing.T) {
 			saveAnchorJournalTestCache(t, ht.data, cache, 0)
 			ht.run()
 			p, ok, err := ht.e.LoadPlan(testSource)
-			if err != nil || !ok || p.ApprovedAt() != nil || chatOf(p, "missing") == nil || chatOf(p, "missing").Kind != Unlisted ||
-				len(ht.notices) != 1 || src.pages != 0 || src.count("anchors") != 0 || ht.state("a").Cursor != st.Cursor {
-				t.Fatalf("missing approval check on restart: %+v, %v, %v", p, err, src.calls)
+			if err != nil || !ok || p.ApprovedAt() == nil || chatOf(p, "missing") == nil || len(ht.notices) != 0 || src.count("anchors") != 0 || src.count("page missing") == 0 || ht.state("a").State != history.HistoryDone {
+				t.Fatalf("missing work on restart: %v, %v", err, src.calls)
 			}
 		})
 	}
@@ -420,6 +421,7 @@ func TestWholeCursorClearedWithoutBufferedContext(t *testing.T) {
 func TestWholeNarrowedStartsSearch(t *testing.T) {
 	src := directChat(45)
 	ht := newHistoryTest(t, src)
+	ht.cfg.Sources[0].SwitchChatPages = &history.KBRange{1, 1}
 	src.info.HistoryAnchors = true
 	setDays := func(days int) {
 		ht.selection(func(s *testSelection) {
@@ -463,6 +465,7 @@ func TestWholeNarrowedStartsSearch(t *testing.T) {
 func TestWholeWritesBeforeResumingJournalMonth(t *testing.T) {
 	src := directChat(45)
 	ht := newHistoryTest(t, src)
+	ht.cfg.Sources[0].SwitchChatPages = &history.KBRange{1, 1}
 	src.info.HistoryAnchors = true
 	ht.plan(true, nil)
 	now := ht.clock.Now()
@@ -548,6 +551,7 @@ func TestInactivePersonalReadsDoNotExtendCompletedSearch(t *testing.T) {
 func TestHistoryLiveRequeueDuringRemoteAnchorRest(t *testing.T) {
 	ht := interleavedHistory(t)
 	ht.src.info.HistoryFill = "local"
+	ht.src.pageCap = 10 // Keep a second page to defer even with a 200-message local request.
 	end := ht.clock.Now().Add(10 * time.Minute)
 	ht.d.setStatus(testSource, func(st *sourceStatus) {
 		st.Pace = &historyPaceState{Waiting: "resting", NotBefore: end}
@@ -582,5 +586,72 @@ func TestHistoryLiveRequeueDuringRemoteAnchorRest(t *testing.T) {
 	ht.run()
 	if !resumed || ht.src.count("anchors") != 3 || ht.src.most.Load() != 1 || ht.d.status(testSource).State != "done" || !slices.Equal(ht.kept("a"), span(0, 44)) {
 		t.Fatalf("unexpected import %v", ht.src.calls)
+	}
+}
+
+func TestReadyHistoryYieldsToAnchorSearch(t *testing.T) {
+	ht := interleavedHistory(t)
+	ht.cfg.Sources[0].SwitchChatPages = nil
+	ht.src.convs["a"] = historyConv("a", 165, recentStart(165, time.Minute), time.Minute)
+	answer := ht.src.anchorHook
+	var pagesAtSearch []int
+	ht.src.anchorHook = func(q history.HistoryAnchorsQuery) (history.HistoryAnchors, error, bool) {
+		pagesAtSearch = append(pagesAtSearch, ht.src.pages)
+		page, err, ok := answer(q)
+		page.Anchors = nil
+		return page, err, ok
+	}
+	ht.run()
+	if !slices.Equal(pagesAtSearch, []int{3, 6, 9}) || !slices.Equal(ht.kept("a"), span(0, 164)) || ht.d.status(testSource).State != "done" {
+		t.Fatalf("search checkpoints %v, calls %v", pagesAtSearch, ht.src.calls)
+	}
+}
+
+func TestSearchPageBudgets(t *testing.T) {
+	for _, tc := range []struct{ hits, want int }{{0, 3}, {7, 10}, {60, 50}} {
+		ht := interleavedHistory(t)
+		ht.cfg.Sources[0].SwitchChatPages = &history.KBRange{100, 100}
+		src := ht.src
+		src.info.HistoryFill = "ephemeral"
+		src.convs["a"] = historyConv("a", 930, recentStart(930, time.Minute), time.Minute)
+		reader := &fakeHistory{convs: src.convs}
+		src.hook = func(n int, q history.HistoryQuery) (history.HistoryPage, error, bool) {
+			page, err := reader.Page(context.Background(), testSource, q)
+			page.LocalOnly = n <= tc.hits
+			return page, err, true
+		}
+		anchor := src.anchorHook
+		searched := false
+		src.anchorHook = func(q history.HistoryAnchorsQuery) (history.HistoryAnchors, error, bool) {
+			searched = true
+			if q.Cursor == "" && src.pages != tc.want {
+				t.Fatalf("%d local pages: yielded after %d, want %d", tc.hits, src.pages, tc.want)
+			}
+			return anchor(q)
+		}
+		ht.run()
+		if !searched {
+			t.Fatal("search never ran")
+		}
+	}
+}
+
+func TestAnchorDiscoveryRejectsOverride(t *testing.T) {
+	ht := interleavedHistory(t)
+	ht.item("new", "full")
+	answer := ht.src.anchorHook
+	ht.src.anchorHook = func(q history.HistoryAnchorsQuery) (history.HistoryAnchors, error, bool) {
+		page, err, ok := answer(q)
+		if q.Cursor == "last" {
+			page.Anchors = append(page.Anchors, history.HistoryAnchor{Chat: "new", Position: "5", Mention: true})
+		}
+		return page, err, ok
+	}
+	ht.run()
+	ht.run()
+	p, _, _ := ht.e.LoadPlan(testSource)
+	st := ht.d.status(testSource)
+	if p.ApprovedAt() != nil || ht.src.count("page new") != 0 || len(ht.notices) != 1 || st.State != "not_approved" || st.LastStop == nil || st.LastStop.Code != "plan_changed" {
+		t.Fatalf("unexpected expansion: %v, %v, %v", ht.src.calls, ht.notices, st.LastStop)
 	}
 }

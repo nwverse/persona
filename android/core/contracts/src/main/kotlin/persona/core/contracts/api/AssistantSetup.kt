@@ -52,7 +52,10 @@ data class AssistantConfig(
     /** Whether the connected hub and selected manager support ordinary conversation pins (#31269). */
     @Serializable(with = StrictOptionalBooleanSerializer::class)
     @SerialName("conversation_pins_supported") val conversationPinsSupported: Boolean? = null,
-    /** Ordered ordinary pinned conversations (newest first, read-only projection, #31269). */
+    /** Whether conversation pins and directions are orthogonal (`P ∩ {M, B} = ∅`, #32533). */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("conversation_pins_orthogonal") val conversationPinsOrthogonal: Boolean? = null,
+    /** Ordered pinned conversations (newest first, read-only projection, #31269, #32533). */
     @SerialName("pinned_conversations") val conversationPins: List<ConversationPin> = emptyList(),
     /**
      * "Notify only in the main chat": tasks the main conversation sends out stay out of pushes and the badge (the main conversation
@@ -158,6 +161,8 @@ data class AssistantConfig(
     @SerialName("schedule_launcher_fallback") val scheduleLauncherFallback: Boolean? = null,
     /** Supervisor scope for ordinary Agents' cards (`agent_card_supervision` on `GET` / `PUT /api/v1/assistant`). */
     @SerialName("agent_card_supervision") val agentCardSupervision: String? = null,
+    /** Legacy boolean mirrored with `agent_card_supervision` (`true` == `"off"`). */
+    @SerialName("agent_cards_to_owner") val agentCardsToOwner: Boolean? = null,
     /** Automatic learning of task lessons from accepted tasks (`task_lessons` on `GET` / `PUT /api/v1/assistant`). */
     @SerialName("task_lessons") val taskLessons: Boolean? = null,
     /** Opt-in idle direction autopull under autonomous (`autopull_idle_directions` on `GET` / `PUT /api/v1/assistant`). */
@@ -304,6 +309,9 @@ data class AssistantConfig(
     /** Whether the connected hub and selected manager advertise ordinary conversation pins (#31269). */
     val supportsConversationPins: Boolean get() = conversationPinsSupported == true
 
+    /** Whether the connected hub and selected manager advertise orthogonal conversation pins and directions (#32533). */
+    val supportsOrthogonalConversationPins: Boolean get() = conversationPinsOrthogonal == true
+
     /** Whether the connected hub and selected manager support atomic conversation group editing (#25940, #30681). */
     val supportsConversationGroupEdits: Boolean get() = conversationGroupsConditional == true
 
@@ -383,7 +391,7 @@ object BackgroundSupervisor {
  * PUT /api/v1/assistant. Only the fields that are set go on the wire and change; the hub keeps the rest.
  * [notes] set to "" is sent (it clears what the user wrote, unlike leaving it null).
  */
-@Serializable
+@Serializable(with = AssistantConfigUpdateSerializer::class)
 data class AssistantConfigUpdate(
     @SerialName("machine_id") val machineId: String? = null,
     val launcher: String? = null,
@@ -404,6 +412,8 @@ data class AssistantConfigUpdate(
     @SerialName("main_supervises_own_tasks") val mainSupervisesOwnTasks: Boolean? = null,
     @SerialName("close_ended_terminals") val closeEndedTerminals: Boolean? = null,
     @SerialName("default_permission_mode") val defaultPermissionMode: String? = null,
+    @SerialName("agent_card_supervision") val agentCardSupervision: String? = null,
+    @SerialName("agent_cards_to_owner") val agentCardsToOwner: Boolean? = null,
     @SerialName("owner_reply_approval") val ownerReplyApproval: Boolean? = null,
     @SerialName("persistent_owner_action_cards") val persistentOwnerActionCards: Boolean? = null,
     @SerialName("owner_reply_approval_phrases") val ownerReplyApprovalPhrases: List<String>? = null,

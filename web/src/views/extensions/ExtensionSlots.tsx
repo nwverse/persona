@@ -163,7 +163,7 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
         ) : (
           heading
         )}
-        {name && <span className="hidden min-w-0 truncate text-[12px] text-ink-3 sm:inline">{name}</span>}
+        {name && <span className="hidden min-w-0 truncate text-label text-ink-3 sm:inline">{name}</span>}
         <span className="flex-1" />
         {sidePanel && (
           <IconButton
@@ -185,7 +185,7 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
           className={cx(
             "flex flex-col",
             fullViewport
-              ? "min-h-0 w-full flex-1 p-2 sm:p-3"
+              ? "min-h-0 w-full flex-1"
               : cx("mx-auto px-4 py-6 sm:px-8", wide ? "max-w-[1680px]" : "max-w-[880px]"),
           )}
         >

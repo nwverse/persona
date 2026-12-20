@@ -15,6 +15,7 @@ import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
+import persona.core.contracts.GroupKeys
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Item
 import persona.core.contracts.Session
@@ -90,8 +91,14 @@ data class ChatAppBindings(
     val translationSettings: TranslationSettings? = null,
     /** Skill catalog queries scoped to this hub group's connection; null when unavailable. */
     val skillCatalog: SkillCatalogApi? = null,
+    /** Read-only Live Swarm Board API scoped to this hub group's connection; null when unavailable. */
+    val swarmBoard: SwarmBoardApi? = null,
     /** Terminal panes API for Put in terminal on shell code blocks; null when unavailable. */
     val terminalPanes: TerminalPanes? = null,
+    /** Web Publishing API scoped to this hub group's connection; null when unavailable. */
+    val artifacts: ArtifactsApi? = null,
+    /** Normalized Hub origins (primary + alternates) belonging to this hub group for preview origin isolation. */
+    val artifactsHubOrigins: () -> Set<String> = { emptySet() },
 )
 
 interface ChatWiringSource {
@@ -322,9 +329,39 @@ fun ChatDestination(
     val activeReview = resolveChatReviewApi(wiring?.review, LocalReviewApi.current, historyReadOnly)
     val translationSettings = wiring?.translationSettings
     val translationPrefs = translationSettings?.prefs?.collectAsStateWithLifecycle()?.value
+    val managerGroup = persona.core.designsystem.LocalManagerGroup.current
+    val existingArtifactsHost = LocalArtifactsChatHost.current
+    val currentWiring = wiring
+    val resolvedArtifactsHost = remember(currentWiring?.artifacts, currentWiring?.artifactsHubOrigins, currentWiring?.scope?.path, existingArtifactsHost, navigator) {
+        val api = currentWiring?.artifacts
+        val groupScopePath = currentWiring?.scope?.path.orEmpty()
+        when {
+            api != null -> {
+                val sameHub = existingArtifactsHost != null &&
+                    (existingArtifactsHost.hubScopePath.isBlank() || existingArtifactsHost.hubScopePath == groupScopePath)
+                val groupOrigins = currentWiring.artifactsHubOrigins
+                ArtifactsChatHost(
+                    api = api,
+                    hubOrigin = if (sameHub) existingArtifactsHost.hubOrigin else "",
+                    hubOrigins = {
+                        buildSet {
+                            addAll(groupOrigins())
+                            if (sameHub) addAll(existingArtifactsHost.currentHubOrigins())
+                        }
+                    },
+                    hubScopePath = groupScopePath,
+                    publishingOrigin = if (sameHub) existingArtifactsHost.publishingOrigin else "",
+                    onOpenPublishedPages = { navigator.navigate(persona.core.navigation.PublishedPagesRoute) },
+                    onOpenExternalUrl = existingArtifactsHost?.onOpenExternalUrl,
+                )
+            }
+            else -> existingArtifactsHost
+        }
+    }
     androidx.compose.runtime.CompositionLocalProvider(
         LocalUsageRead provides wiring?.usage,
         LocalReviewApi provides activeReview,
+        LocalArtifactsChatHost provides resolvedArtifactsHost,
         persona.core.moduleapi.LocalUIPlacementState provides wiring?.uiPlacements?.state,
         LocalSavedPromptDraftOwner provides roleSession?.let {
             savedPromptDraftOwner(wiring?.scope?.hubId, it.manager?.takeIf(String::isNotBlank) ?: managerChoice.defaultId)
@@ -386,6 +423,7 @@ fun ChatDestination(
                     review = wiring?.review.takeUnless { historyReadOnly },
                     translation = wiring?.translation,
                     skillCatalog = wiring?.skillCatalog.takeUnless { historyReadOnly },
+                    swarmBoard = wiring?.swarmBoard,
                     directionMentions = directionMentions,
                     replyTranslationMode = translationPrefs?.replyMode ?: ReplyTranslationMode.Bilingual,
                     onReplyTranslationModeChange = translationSettings?.let { settings ->
@@ -394,7 +432,30 @@ fun ChatDestination(
                     terminalPanes = (terminalPanes ?: wiring?.terminalPanes).takeUnless { historyReadOnly },
                     onOpenHomeTerminal = if (historyReadOnly) null else ({ mid, tid ->
                         navigator.navigate(HomeTerminalRoute(machineId = mid, terminal = tid))
-                    })),
+                    }),
+                    onOpenTerminal = if (historyReadOnly) null else { key ->
+                        val hubNamespace = GroupKeys.namespaceOf(session.machineId) ?: managerGroup
+                        val scoped = if (hubNamespace.isNullOrBlank() || GroupKeys.namespaceOf(key.machineId) != null) key
+                            else GroupKeys.key(key, hubNamespace)
+                        if (onTerminal != null) onTerminal(scoped)
+                        else navigator.navigate(TerminalRoute(scoped.machineId, scoped.sessionId))
+                    },
+                    // Ask in the owning direction chat (#33365): carry the decision quote into the leader
+                    // conversation's composer without sending, then open it; the card stays pending.
+                    onAskDecisionInChat = if (historyReadOnly) null else { targetSid, quote ->
+                        val targetMachine = assistantSnapshot.conversations.firstOrNull { it.sessionId == targetSid }?.machineId
+                            ?.takeIf { it.isNotBlank() }
+                            ?: metadata.firstOrNull { it.sessionId == targetSid }?.machineId?.takeIf { it.isNotBlank() }
+                            ?: assistantSnapshot.mainSession?.machineId?.takeIf { it.isNotBlank() }
+                            ?: session.machineId
+                        val target = SessionKey(targetMachine, targetSid)
+                        AssistDraftBus.publish(
+                            id = "ask-direction:$targetSid:${java.util.UUID.randomUUID()}",
+                            text = quote,
+                        )
+                        AssistDraftBus.claim(AssistDraftTarget.Session(target))
+                        navigator.navigate(conversationRoute(target, assistant = true))
+                    }),
                 renderStyle = style,
                 embedded = embedded, showTopBar = showTopBar,
                 historyReadOnly = historyReadOnly, historyFooter = historyFooter, historySession = historySession,

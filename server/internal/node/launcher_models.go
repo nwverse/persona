@@ -21,6 +21,8 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/nwverse/persona/server/internal/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -351,7 +353,7 @@ func (n *Node) launcherModelsAgent(ctx context.Context, name, agentType string) 
 			return h.agent()
 		}
 	}
-	if d := n.launcherProbeCached(ctx, name); d.Agent != "" {
+	if d, _ := n.launcherProbeCached(ctx, name); d.Agent != "" {
 		return d.Agent
 	}
 	return "claude" // a probe that failed: as claude, like every other start
@@ -408,7 +410,7 @@ func (n *Node) agentModelsCommand(ctx context.Context, name, agent, dir string, 
 	switch agent {
 	case agyAgent:
 		launcher += " models"
-		if a := agyFileSignInAssignment(n.agyDataRoot()); a != "" {
+		if a := agy.FileSignInAssignment(n.agyDataRoot()); a != "" {
 			launcher = "export " + a + "; " + launcher
 		}
 	case cursorAgent:
@@ -877,7 +879,7 @@ func discoverAgyModels(ctx context.Context, cmd *exec.Cmd, name string) ([]proto
 		return nil, fmt.Errorf("%s models: %w", name, ctx.Err())
 	}
 	if err := errors.Join(parseErr, waitErr); err != nil {
-		if detail := catalogErrorDetail(stderr.String(), stdoutTail.String()); detail != "" {
+		if detail := catalogErrorDetail(dropShellStartupNoise(stderr.String()), stdoutTail.String()); detail != "" {
 			return nil, fmt.Errorf("%s models failed: %w (%s)", name, err, detail)
 		}
 		return nil, fmt.Errorf("%s models failed: %w", name, err)
@@ -928,21 +930,22 @@ func agyModelListWithWindows(r io.Reader) ([]proto.AgentModel, map[string]int, e
 			}
 		}
 	}
+	groups := proto.CatalogVariantGroups(models)
 	for i := range models {
 		model := &models[i]
 		if proto.IsOrchestratorModelID(model.ID) {
 			model.Orchestrator = inferAgyOrchestratorSpec(model.ID, seen)
 			continue
 		}
-		base := model.ID
-		for _, level := range proto.EffortLevels {
-			if prefix, ok := strings.CutSuffix(base, "-"+level); ok {
-				model.DefaultEffort, base = level, prefix
-				break
-			}
+		base := proto.TrimModelWindow(model.ID)
+		if prefix, level, ok := proto.SplitModelEffortSuffix(base); ok && len(groups[strings.ToLower(prefix)]) > 1 {
+			model.DefaultEffort, base = level, prefix
 		}
+		// A lone suffix is part of the name. It cannot establish a fixed
+		// effort for the row merely by appearing in its own catalog.
+		variants := groups[strings.ToLower(base)]
 		for _, level := range proto.EffortLevels {
-			if seen[base+"-"+level] {
+			if variants[level] != "" {
 				model.Efforts = append(model.Efforts, level)
 			}
 		}
@@ -1200,24 +1203,4 @@ func jsonLines(r io.Reader, fn func([]byte) (bool, error)) error {
 	return io.ErrUnexpectedEOF
 }
 
-// tailBuffer keeps the last 8 KB written to it (a process's stderr, for the error message).
-type tailBuffer struct {
-	mu  sync.Mutex
-	buf []byte
-}
-
-func (t *tailBuffer) Write(p []byte) (int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.buf = append(t.buf, p...)
-	if len(t.buf) > 8<<10 {
-		t.buf = t.buf[len(t.buf)-8<<10:]
-	}
-	return len(p), nil
-}
-
-func (t *tailBuffer) String() string {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return string(t.buf)
-}
+type tailBuffer = osproc.TailBuffer

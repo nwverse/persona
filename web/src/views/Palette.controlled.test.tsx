@@ -10,7 +10,7 @@ import type { Route } from "../lib/router";
 import type { PanesResponse } from "../lib/terminals";
 import type { AssistantInfo, Machine, Session } from "../lib/types";
 import type { AssistantSearchAnswer } from "../lib/assistant-search";
-import type { PaletteNavPage, PaletteProps, PaletteRuntimeSearch, PaletteSavedSearches } from "./Palette";
+import type { PaletteNavPage, PaletteProps, PaletteRuntimeSearch, PaletteSavedSearches } from "./shell/overlays/Palette";
 import type { FileRow } from "./palette/FilesSection";
 
 const mocks = vi.hoisted(() => ({
@@ -27,7 +27,7 @@ const mocks = vi.hoisted(() => ({
   contextCommands: vi.fn((..._args: unknown[]): PaletteCommand[] => []),
   useInbox: vi.fn((..._args: unknown[]): unknown => []),
   itemRoute: vi.fn((it: { id: string }) => ({ name: "inbox", id: it.id }) as Route),
-  useNavPages: vi.fn((): { all: PaletteNavPage[] } => ({ all: [] })),
+  useNavPages: vi.fn((): { all: PaletteNavPage[]; prefs?: import("../lib/sidebar-pages").SidebarPrefs; hiddenNavPages?: Set<string> } => ({ all: [] })),
   useScope: vi.fn(() => ({ several: false })),
   filterAgentList: vi.fn((..._args: unknown[]) => {}),
   conversationPage: vi.fn((sid: string) => ({ name: "persona", sid }) as Route),
@@ -90,6 +90,7 @@ vi.mock("../lib/api", () => ({
 }));
 
 vi.mock("../lib/manager-choice", () => ({
+  onManagerChoice: vi.fn(),
   useShownManager: () => mocks.useShownManager(),
   shownManager: () => mocks.shownManager(),
 }));
@@ -119,7 +120,7 @@ vi.mock("../lib/inbox", async (importOriginal) => ({
   itemRoute: (...args: unknown[]) => mocks.itemRoute(...(args as [{ id: string }])),
 }));
 
-vi.mock("./Sidebar", () => ({
+vi.mock("./shell/navigation/Sidebar", () => ({
   useNavPages: () => mocks.useNavPages(),
 }));
 
@@ -193,7 +194,7 @@ vi.hoisted(() => {
   (g.Element as { prototype: { scrollIntoView?: () => void } }).prototype.scrollIntoView = () => {};
 });
 
-const { Palette } = await import("./Palette");
+const { Palette } = await import("./shell/overlays/Palette");
 const { t } = await import("../i18n");
 const agentSearchReal = await import("../lib/agent-search");
 await import("./palette/AgentConditionsMenu");
@@ -410,6 +411,15 @@ describe("Palette with controlled props", () => {
     onNotify: vi.fn(),
     closeOnBack: false,
     ...overrides,
+  });
+
+  it("keeps an unchosen Core page out of both the default list and typed results", async () => {
+    const pages: PaletteNavPage[] = [...PAGES, { k: "future", label: "Future page", icon: "grid", to: { name: "home" } }];
+    for (const query of ["", "Future page"]) {
+      await mount(controlledBase({ pages, query }));
+      expect(optionByText("Future page")).toBeUndefined();
+      if (!query) expect(optionByText("Shell Settings")).toBeDefined();
+    }
   });
 
   it("renders controlled jump results and routes session, inbox, place, file, filter, and condition-menu actions with zero default singleton calls", async () => {
@@ -843,7 +853,16 @@ describe("Palette default compatibility", () => {
     mocks.useStore.mockImplementation((selector: unknown) => (selector as (s: typeof storeState) => unknown)(storeState));
     mocks.useAgentSessions.mockReturnValue([AGENT_SESSION]);
     mocks.useInbox.mockImplementation((selector: unknown) => (selector as (s: { items: InboxItem[] }) => unknown)({ items: INBOX_ITEMS }));
-    mocks.useNavPages.mockReturnValue({ all: [{ k: "settings", label: "Settings", icon: "settings", to: { name: "settings" } }] });
+    mocks.useNavPages.mockReturnValue({
+      all: [
+        { k: "settings", label: "Settings", icon: "settings", to: { name: "settings" } },
+        { k: "review-center", label: "Omitted reviews", icon: "read", to: { name: "review-center" } },
+        { k: "future", label: "Future page", icon: "grid", to: { name: "home" } },
+        { k: "chosen", label: "Chosen page", icon: "grid", to: { name: "home" } },
+      ],
+      prefs: { order: ["future"], shown: [], hidden: ["chosen"] },
+      hiddenNavPages: new Set(["review-center", "chosen"]),
+    });
     mocks.usePalette.mockReturnValue({ open: false, query: "" });
     const onClose = vi.fn();
     const onNewAgent = vi.fn();
@@ -867,6 +886,9 @@ describe("Palette default compatibility", () => {
     expect(mocks.useStore).toHaveBeenCalled();
     expect(mocks.useInbox).toHaveBeenCalled();
     expect(mocks.useNavPages).toHaveBeenCalled();
+    expect(optionByText("Omitted reviews")).toBeDefined();
+    expect(optionByText("Chosen page")).toBeDefined();
+    expect(optionByText("Future page")).toBeUndefined();
     expect(mocks.useSavedSearches).toHaveBeenCalled();
     expect(mocks.useRuntimeSearch).toHaveBeenCalled();
     expect(mocks.usePaletteFiles).toHaveBeenCalled();

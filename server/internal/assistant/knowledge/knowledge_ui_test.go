@@ -13,7 +13,7 @@ import (
 // toolUI is the knowledge-history module's layer answering its tools with the tool's name.
 type toolUI struct{ knowledgeuihost.Layer }
 
-func (toolUI) Tool(_ context.Context, name string, _ json.RawMessage) (string, error) {
+func (toolUI) Call(_ context.Context, name string, _ json.RawMessage) (string, error) {
 	return "ran " + name, nil
 }
 
@@ -78,5 +78,22 @@ func TestUIHostAnswersFromTheComponent(t *testing.T) {
 	}
 	if asked := f.appParams(assistantwire.AppConnectors, assistantwire.ConnectorsHistoryChats); len(asked) != 1 || asked[0]["id"] != "chat" {
 		t.Fatalf("the source's chats were asked with %+v", asked)
+	}
+}
+
+func TestSupervisedJobsHistoryDisabled(t *testing.T) {
+	c := newKBService(t, newFakeHub())
+	if jobs := c.JobSnapshots(t.Context()); len(jobs) != 1 || jobs[0].State != "unavailable" {
+		t.Fatal(jobs)
+	}
+	h := knowledgeUIHost{c}
+	h.JobWake("archive")
+	select {
+	case source := <-c.JobWakes():
+		if source != "archive" {
+			t.Fatal(source)
+		}
+	default:
+		t.Fatal("stop hint was lost")
 	}
 }

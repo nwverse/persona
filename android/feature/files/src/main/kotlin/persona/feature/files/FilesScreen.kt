@@ -67,6 +67,10 @@ fun SessionFilesScreen(
     machineOs: String? = null,
     /** Optional callback opening a terminal tab in [folder] (`POST /api/v1/machines/{mid}/panes`, `pane_cwd`). */
     onOpenTerminalHere: (suspend (folder: String) -> Unit)? = null,
+    /** Optional callback inserting formatted code-review notes into the active chat composer draft (never auto-sends). */
+    onInsertReviewText: ((String) -> Unit)? = null,
+    /** Optional initial stacked page (e.g. opening code review directly). */
+    initialSelection: FileSelection? = null,
 ) {
     val asked = initialPath?.trim()?.takeIf { it.isNotEmpty() }
     // A path from the conversation that names its machine fully can open before the session's folder is known.
@@ -85,14 +89,19 @@ fun SessionFilesScreen(
             val resources = LocalResources.current
             val controller = remember { FilesController(api, session.machineId, base, scope, { filesLoadError(resources, it) },
                 { resources.getString(if (it) R.string.files_git_pulled else R.string.files_git_pull_current) }, connection,
-                findUnsupported = { resources.getString(R.string.files_find_unsupported) }) }
+                findUnsupported = { resources.getString(R.string.files_find_unsupported) },
+                sessionId = session.sessionId,
+                parseRefusal = { parseGitWriteRefusal(resources, it) }) }
             val images = remember { MarkdownImages(api, session.machineId, base) }
             val downloads = rememberFileDownloadHandle(controller)
             val state by controller.state.collectAsStateWithLifecycle()
             var pane by rememberSaveable { mutableStateOf(if (asked != null) FilesPane.Files else initialPane) }
             var previewInfoTarget by remember { mutableStateOf<FileInfoTarget?>(null) }
             var previewPermTarget by remember { mutableStateOf<PermissionsTarget?>(null) }
-            LaunchedEffect(controller) { controller.start(asked, initialLine) }
+            LaunchedEffect(controller) {
+                controller.start(asked, initialLine)
+                if (asked == null && initialSelection != null) controller.push(initialSelection)
+            }
             DisposableEffect(context) {
                 val appCacheDir = context.cacheDir
                 onDispose {
@@ -122,6 +131,13 @@ fun SessionFilesScreen(
                     is FileSelection.CommitFile -> CommitFilePage(top, state, controller, back)
                     is FileSelection.Compare -> ComparePage(top, state, controller, back)
                     is FileSelection.ArchiveEntry -> ArchiveEntryPage(top, controller, images, back, downloads)
+                    is FileSelection.Review -> SessionReviewPage(state, controller, onInsertReviewText, back)
+                    FileSelection.Branches -> GitBranchesPage(state, controller, back)
+                    FileSelection.Stashes -> GitStashesPage(state, controller, back)
+                    FileSelection.PullRequest -> GitPullRequestDetailPage(state, controller, onInsertReviewText, back)
+                    FileSelection.CreatePullRequest -> GitPullRequestCreatePage(state, controller, back) {
+                        controller.preview(FileSelection.PullRequest)
+                    }
                     is FileSelection.File -> {
                         val openArchive = state.archive
                         if (openArchive != null) ArchiveBrowserPage(openArchive, controller, downloads, back)
@@ -309,7 +325,8 @@ private fun FilesBrowser(
         }
     }
 
-    val workspaceActions = workspace.order(listOf(WorkspaceBrowser, WorkspaceGit, GitRefresh, GitHistory))
+    val workspaceActions = workspace.order(SecondaryPlacementRegion.FileWorkspace.actions).filter(workspace::shown)
+    val gitActions = if (showingGit) gitWorkspaceActions(state, controller, workspaceActions) else emptyMap()
     val overflow = workspaceActions.filter(workspace::more).mapNotNull { action ->
         when (action) {
             WorkspaceBrowser -> JAction(filesLabel, PersonaIcons.folder, checked = !showingGit) { onPane(FilesPane.Files) }
@@ -318,16 +335,16 @@ private fun FilesBrowser(
             GitHistory -> if (showingGit && state.git?.isRepo == true) JAction(historyLabel, PersonaIcons.time, checked = showHistory) {
                 showHistory = !showHistory
             } else null
-            else -> null
+            else -> gitActions[action]
         }
     }
     val resolvedSession = sessionFolder?.let { FilesPaths.normalize(it) }
     val awayFromSession = resolvedSession != null && FilesPaths.normalize(shown) != resolvedSession
     val folderActions = placement.menu(buildList {
         openTerminal?.let { launchTerminal ->
-            add(null to JAction(stringResource(R.string.files_open_terminal_here), PersonaIcons.terminal, enabled = !openingTerminal) {
+            add(placement.bind(FileTerminalHere, JAction(stringResource(R.string.files_open_terminal_here), PersonaIcons.terminal, enabled = !openingTerminal) {
                 launchTerminal(shown)
-            })
+            }))
         }
         add(null to JAction(stringResource(R.string.files_info), PersonaIcons.info) {
             infoTarget = FileInfoTarget(shown)
@@ -343,14 +360,14 @@ private fun FilesBrowser(
         }
         if (canZipDownload) {
             add(
-                null to JAction(
+                placement.bind(FileFolderZip, JAction(
                     stringResource(R.string.files_download_folder_zip),
                     PersonaIcons.down,
                     enabled = activeDownload == null,
                 ) {
                     val zipName = FilesPaths.ensureZipExtension(FilesPaths.name(shown).takeIf { it != "/" } ?: archiveDefaultName)
                     downloads.saveDefault(FileDownloadTarget.forZip(listOf(shown), zipName))
-                },
+                }),
             )
         }
         add(FileHidden to JAction(stringResource(R.string.files_show_hidden), PersonaIcons.view, checked = hidden, separatorBefore = true) { hidden = !hidden })
@@ -400,7 +417,7 @@ private fun FilesBrowser(
                         canDownload = selectionCanDownload,
                         canCopy = controller.copiesFiles && writable,
                         canMove = controller.editsFiles && writable,
-                        canCompress = controller.zipsFiles && writable,
+                        canCompress = controller.zipsFiles && writable && placement.shown(FileCompress),
                         canTrash = controller.editsFiles && writable,
                         busy = opBusy,
                         onDownload = {
@@ -540,7 +557,11 @@ private fun FilesBrowser(
                     trash = if (canEdit) ({ trashing = listOf(it) }) else null,
                 )
             }
-        } else gitBrowser(state, controller, includeHistory = workspace.pinned(GitHistory) || workspace.more(GitHistory) && showHistory)
+        } else gitBrowser(
+            state, controller,
+            pinned = gitActions.filterKeys(workspace::pinned),
+            includeHistory = workspace.pinned(GitHistory) || workspace.more(GitHistory) && showHistory,
+        )
     }
     FilesBrowserOverlays(
         here = shown,
@@ -572,6 +593,9 @@ private fun FilesBrowser(
         onOpenPermissions = { permissionsTarget = it },
         onDismissPermissions = { permissionsTarget = null },
     )
+    state.gitWriteRefusal?.let { refusal ->
+        GitWriteRefusalDialog(refusal, controller::dismissGitWriteRefusal)
+    }
 }
 
 @Composable
@@ -842,7 +866,7 @@ private fun FileRow(
     }
     val subtitleColor = if (entry.linkBroken) palette.danger.text else palette.ink2
     val actions = placement.menu(buildList {
-        openTerminal?.let { add(null to JAction(stringResource(R.string.files_open_terminal_here), PersonaIcons.terminal, onClick = it)) }
+        openTerminal?.let { add(placement.bind(FileTerminalHere, JAction(stringResource(R.string.files_open_terminal_here), PersonaIcons.terminal, onClick = it))) }
         info?.let { add(null to JAction(stringResource(R.string.files_info), PersonaIcons.info, onClick = it)) }
         permissions?.let { add(null to JAction(stringResource(R.string.files_perm_menu), PersonaIcons.protection, onClick = it)) }
         add(null to JAction(stringResource(R.string.files_insert_path), PersonaIcons.insert, separatorBefore = openTerminal != null || info != null || permissions != null, onClick = insert))
@@ -853,7 +877,7 @@ private fun FileRow(
             add(DownloadPlacement to JAction(label, PersonaIcons.down, enabled = !downloadBusy, separatorBefore = true, onClick = it))
         }
         saveAs?.let { add(null to JAction(stringResource(R.string.files_save_as), PersonaIcons.folder, enabled = !downloadBusy, separatorBefore = download == null, onClick = it)) }
-        share?.let { add(null to JAction(stringResource(R.string.files_share), PersonaIcons.share, enabled = !downloadBusy, separatorBefore = download == null && saveAs == null, onClick = it)) }
+        share?.let { add(placement.bind(FileBrowserShare, JAction(stringResource(R.string.files_share), PersonaIcons.share, enabled = !downloadBusy, separatorBefore = download == null && saveAs == null, onClick = it))) }
         var editSeparated = false
         rename?.let {
             add(FileRename to JAction(stringResource(R.string.files_rename), PersonaIcons.edit, separatorBefore = !editSeparated, onClick = it))
@@ -872,7 +896,7 @@ private fun FileRow(
             editSeparated = true
         }
         compress?.let {
-            add(null to JAction(stringResource(R.string.files_compress), PersonaIcons.archive, separatorBefore = !editSeparated, onClick = it))
+            add(placement.bind(FileCompress, JAction(stringResource(R.string.files_compress), PersonaIcons.archive, separatorBefore = !editSeparated, onClick = it)))
             editSeparated = true
         }
         trash?.let {

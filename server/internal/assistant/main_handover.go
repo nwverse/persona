@@ -59,14 +59,8 @@ type alwaysCopyStore interface {
 // isInboxSession reports whether session is recorded as an Inbox-origin conversation on any machine
 // (fail closed when the origin book cannot be loaded).
 func (s *Service) isInboxSession(ctx context.Context, session string) bool {
-	b := &s.origins
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.originsLocked(ctx) {
-		return true
-	}
-	o := b.m[session]
-	return o != nil && o.Origin == OriginInbox
+	o, known := s.originOf(ctx, session)
+	return !known || o != nil && o.Origin == OriginInbox
 }
 
 // handOverMainAlways copies "Always allow in this conversation" grants from a replaced main conversation to
@@ -135,8 +129,13 @@ func (s *Service) handOverMainScheduledTasks(ctx context.Context, from, to strin
 	if from == "" || to == "" || from == to || s.isLeaderRef(from) || s.supervisionRoleOf(ctx, from).IsLeader() {
 		return 0
 	}
-	cfg := s.settings(ctx)
-	toMachine := s.mainTargetMachine(ctx, cfg, to)
+	return s.handOverScheduledTasks(ctx, from, to, s.mainTargetMachine(ctx, s.settings(ctx), to))
+}
+
+func (s *Service) handOverScheduledTasks(ctx context.Context, from, to, toMachine string) int {
+	if from == "" || to == "" || from == to {
+		return 0
+	}
 	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return 0

@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.runtime.*
+import persona.core.contracts.DriverFamily
 import persona.core.contracts.Session
 import persona.core.contracts.api.AgentCreationService
 import persona.core.contracts.api.AgentModel
@@ -75,10 +76,39 @@ object SessionModes {
         Option("ultra", R.string.chat_modes_effort_ultra, R.string.chat_modes_codex_ultra_detail),
     )
 
-    /** A running session's effort choices: its own levels when the hub lists them (a Codex thread on its app-server), Claude Code's otherwise. */
-    fun effortOptions(session: Session): List<Option> =
-        if (session.efforts.isEmpty()) effortLevels
-        else session.efforts.map { id -> codexEffortLevels.firstOrNull { it.id == id } ?: Option(id, 0, 0, raw = id) }
+    /** Whether [session] runs on a companion driver (AGY or a descriptor declaring `dispatch.companion`). */
+    private fun isCompanionDriver(session: Session): Boolean =
+        session.driver?.let { it.family == DriverFamily.Agy || it.dispatch?.companion == true }
+            ?: (session.agent == "agy")
+
+    /**
+     * A running session's effort choices: its own [Session.efforts] when the hub lists them, else the driver
+     * descriptor's known effort levels (empty for unknown drivers without advertised levels), else Claude Code's.
+     */
+    fun effortOptions(session: Session): List<Option> {
+        if (session.efforts.isNotEmpty()) {
+            return session.efforts.map { id -> codexEffortLevels.firstOrNull { it.id == id } ?: Option(id, 0, 0, raw = id) }
+        }
+        session.driver?.let { d ->
+            val known = d.knownEffortLevels
+            if (known.isNotEmpty()) {
+                val preferCodex = d.family == DriverFamily.Codex || d.family == DriverFamily.Traex
+                val primary = if (preferCodex) codexEffortLevels else effortLevels
+                val secondary = if (preferCodex) effortLevels else codexEffortLevels
+                return known.map { level ->
+                    primary.firstOrNull { it.id == level.raw }
+                        ?: secondary.firstOrNull { it.id == level.raw }
+                        ?: Option(level.raw, 0, 0, raw = level.raw)
+                }
+            }
+            return when (d.family) {
+                DriverFamily.Claude -> effortLevels
+                DriverFamily.Codex, DriverFamily.Traex -> codexEffortLevels
+                DriverFamily.Agy, is DriverFamily.Unknown -> emptyList()
+            }
+        }
+        return effortLevels
+    }
 
     /** Claude Code's `/model` aliases (iOS PromptItems.claudeModels): picking one sends `/model <alias>`. */
     val claudeModels = listOf(
@@ -95,7 +125,7 @@ object SessionModes {
      * a Persona conversation.
      */
     fun bypassRestarts(session: Session): Boolean = !session.assistant && !session.stoppedClaudeModes &&
-        session.agent != "agy" && session.canChangeModes &&
+        !isCompanionDriver(session) && session.canChangeModes &&
         session.isClaude && !session.hasSource && !session.paneId.isNullOrBlank() && session.canSend && session.canTerminal &&
         !session.bypassAvailable && session.permissionMode != BYPASS
 
@@ -150,7 +180,7 @@ object SessionModes {
         val note = bypassNote(session)
         // where it can take it while it runs it says what it does, not "only when starting"; else when it takes effect
         val bypass = Option(BYPASS, R.string.chat_modes_bypass, note ?: R.string.chat_modes_bypass_detail_running)
-        val base = if (session.assistant || session.agent == "agy" || session.bypassAvailable || bypassRestarts(session) || stopped) {
+        val base = if (session.assistant || isCompanionDriver(session) || session.bypassAvailable || bypassRestarts(session) || stopped) {
             permissionModes.map {
                 when {
                     it.id == BYPASS -> bypass
@@ -161,7 +191,11 @@ object SessionModes {
         } else {
             permissionModes.filter { it.id != BYPASS }
         }
-        val allowed = session.capabilities?.permissionModes?.takeIf { it.isNotEmpty() }
+        val descriptorAllowed = session.driver?.let { d ->
+            val modes = d.knownChatPermissionModes.ifEmpty { d.knownPermissionModes }
+            modes.map { it.raw }.takeIf { it.isNotEmpty() }
+        }
+        val allowed = session.capabilities?.permissionModes?.takeIf { it.isNotEmpty() } ?: descriptorAllowed
         val list = if (allowed != null) base.filter { it.id in allowed } else base
         val current = session.permissionMode
         if (current.isNullOrEmpty() || list.any { it.id == current } || (allowed != null && current !in allowed)) return list
@@ -178,7 +212,7 @@ object SessionModes {
         if (session.listedModes != null) return false
         val allowed = session.capabilities?.permissionModes?.takeIf { it.isNotEmpty() } ?: return false
         if ("auto" in allowed) return false
-        return session.capabilities?.modes == true || session.assistant || session.agent == "agy"
+        return session.capabilities?.modes == true || session.assistant || isCompanionDriver(session)
     }
 
     /** Localized notice for mode menus when `Auto` was degraded or omitted by the runtime/server (#17279). */
@@ -207,7 +241,7 @@ object SessionModes {
     /** Allow Everything shown but not offered, saying why, where the agent cannot take it while it runs (iOS `bypassUnavailable`). */
     fun bypassUnavailable(session: Session): Option? =
         permissionModes.first { it.id == BYPASS }.takeIf {
-            !session.assistant && session.agent != "agy" && session.canChangeModes && !session.bypassAvailable && session.permissionMode != BYPASS &&
+            !session.assistant && !isCompanionDriver(session) && session.canChangeModes && !session.bypassAvailable && session.permissionMode != BYPASS &&
                 !bypassRestarts(session)
         }
 
@@ -219,7 +253,7 @@ object SessionModes {
      * session lists (#8261) are a switch both ways: only going into Allow Everything asks.
      */
     fun confirmation(session: Session, to: String): Confirmation? = when {
-        session.assistant || session.agent == "agy" || to == current(session) -> null
+        session.assistant || isCompanionDriver(session) || to == current(session) -> null
         to == BYPASS -> Confirmation.AllowEverything
         session.canConfigureStoppedClaudeModes -> null
         session.listedModes != null -> null
@@ -265,7 +299,9 @@ object SessionModes {
      * The header's tone and symbol for [session]'s mode: a listed session's own approval as a mode not known, in no tone
      * under the plain permissions shield, never the raised hand.
      */
-    fun headerTone(session: Session): ModeTone = headerTone(current(session).takeUnless { ownApproval(session) })
+    fun headerTone(session: Session): ModeTone =
+        if (session.bypassPending) ModeTone.AllowsAllPending
+        else headerTone(current(session).takeUnless { ownApproval(session) })
     fun headerIcon(session: Session): PhIcon = headerIcon(current(session).takeUnless { ownApproval(session) })
 
     /**
@@ -537,13 +573,14 @@ internal fun ChatModeBar(
     val models = lists.list(machine, launcher, host)
     val running = AgentModelPanel.currentModelRow(models.list?.models.orEmpty(), session?.model)
     val bypass = session?.permissionMode == SessionModes.BYPASS
+    val bypassPending = session?.bypassPending == true
     val ultracodeOffered = Ultracode.offered(session, LocalHubFeatures.current)
     var ultracodeAsk by remember(session?.key) { mutableStateOf<Ultracode.Ask?>(null) }
     val latest by rememberUpdatedState(session)
     LaunchedEffect(session, ultracodeAsk) { ultracodeAsk?.let { ask -> if (session != null && Ultracode.spent(session, ask)) ultracodeAsk = null } }
-    // Allow Everything in the danger red, as the header, iOS and the web (#3957); amber read as Working.
+    // Keep Full access calm at rest; reserve danger tint strictly for pending switches requiring attention (#26541).
     JIconButton(PhIcons.SlidersHorizontal, stringResource(if (bypass) R.string.chat_modes_button_bypass else R.string.chat_modes_button), { open = true },
-        tint = if (bypass) PersonaTheme.palette.danger.text else null)
+        tint = if (bypassPending) PersonaTheme.palette.danger.text else null)
     var asked by remember(session?.key) { mutableStateOf<Pair<SessionModes.Confirmation, String>?>(null) }
     asked?.let { (kind, mode) ->
         if (session != null) ModeConfirmDialog(kind, mode, onDismiss = { asked = null }, note = SessionModes.bypassNote(session)?.let { stringResource(it) }) {
@@ -775,15 +812,22 @@ internal fun HeaderModeButton(
     val editable = state.available && online && switchable
     // A restart into Allow Everything that waits for the turn (#6513): the button keeps the mode the agent runs in and says it.
     val pending = SessionModes.pendingNote(session, resources)
+    val options = SessionModes.switchable(session)
+    val currentDetail = options.firstOrNull { it.id == mode }?.detail(resources)?.takeIf { it.isNotBlank() }
     fun change(to: String) {
         changing = true
         state.run(session, ChatAction.Modes(permissionMode = to)) { changing = false }
     }
     Box {
-        JModeButton(SessionModes.headerIcon(session), SessionModes.headerTone(session),
-            pending?.let { words + resources.getString(R.string.chat_modes_hint_separator) + it } ?: words, { open = true },
-            Modifier.testTag("chat-mode"), changing = changing)
-        val options = SessionModes.switchable(session)
+        JModeButton(
+            SessionModes.headerIcon(session),
+            SessionModes.headerTone(session),
+            pending?.let { words + resources.getString(R.string.chat_modes_hint_separator) + it } ?: words,
+            { open = true },
+            Modifier.testTag("chat-mode"),
+            changing = changing,
+            stateDescription = pending ?: currentDetail,
+        )
         val actions = options.mapIndexed { i, option ->
             JAction(option.title(resources), checked = option.id == mode, enabled = editable, subtitle = option.detail(resources).ifEmpty { null },
                 section = if (i == 0) words else null) {
@@ -792,8 +836,9 @@ internal fun HeaderModeButton(
         } + listOfNotNull(SessionModes.bypassUnavailable(session)?.let { option ->
             JAction(option.title(resources), enabled = false, subtitle = option.detail(resources)) {}
         })
-        // Why nothing can be picked: not running (or a runtime that can't), or the hub out of reach; else a restart that waits.
-        val baseNote = if (!editable) stringResource(if (!switchable) R.string.chat_modes_locked else R.string.chat_modes_offline) else pending
+        // Why nothing can be picked: not running (or a runtime that can't), or the hub out of reach; else a restart that waits or the mode's plain explanation.
+        val baseNote = if (!editable) stringResource(if (!switchable) R.string.chat_modes_locked else R.string.chat_modes_offline)
+        else pending ?: currentDetail
         val autoNote = SessionModes.autoDegradedNote(session)?.let { stringResource(it) }
         JMenu(open, { open = false }, actions, content = if (baseNote == null && autoNote == null) null else ({
             Column(Modifier.padding(horizontal = MenuTokens.itemPadding, vertical = MenuTokens.sectionPadding),

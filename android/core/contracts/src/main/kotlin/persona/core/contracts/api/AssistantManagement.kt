@@ -123,6 +123,18 @@ interface AssistantManagement {
     suspend fun setConversationTags(session: SessionKey, tags: List<String>): Unit =
         throw UnsupportedOperationException("Conversation tags unavailable")
     /**
+     * Reads one assistant conversation's knowledge-base project binding and suggestions
+     * (`GET /api/v1/assistant/conversations/{id}/project`, #31854).
+     * Returns null on older hubs without the route (404 / 405 / 501).
+     */
+    suspend fun conversationProject(session: SessionKey): ConversationProject? = null
+    /**
+     * Binds [session] to knowledge-base [project] (slug, name or alias), or unbinds it when [project] is empty
+     * (`PUT /api/v1/assistant/conversations/{id}/project`, #31854). Answers the updated binding as saved by the hub.
+     */
+    suspend fun setConversationProject(session: SessionKey, project: String): ConversationProject =
+        throw UnsupportedOperationException("Conversation project unavailable")
+    /**
      * Atomically replaces the ordered sidebar conversation group list (`PUT /api/v1/assistant/conversation-groups`,
      * #25940 / #30681) when [expected] matches the manager's current list in order and color.
      */
@@ -199,6 +211,12 @@ interface AssistantManagement {
      */
     suspend fun endDirectionAndPin(session: SessionKey): EndAndPinReceipt =
         throw UnsupportedOperationException("Conversation pins unavailable")
+    /**
+     * Files [session] under [direction] (`PUT /api/v1/assistant/sessions/{mid}/{sid}/direction`, #32533):
+     * a direction id, `""` for standalone (remove from direction), or `null` to clear its filing entry.
+     */
+    suspend fun fileSessionToDirection(session: SessionKey, direction: String?): DirectionFilingResult =
+        throw UnsupportedOperationException("Direction sessions unavailable")
     /**
      * Puts the main conversation away for a new one (POST /api/v1/assistant/main/new, hub feature `assistant_main_new`):
      * it is renamed and archived, and the next message to the main conversation starts a new one. [carrySummary] brings
@@ -427,6 +445,40 @@ interface AssistantManagement {
     /** Restores a recently removed repository using its undo receipt (POST /api/v1/assistant/repositories/{id}/restore). */
     suspend fun restoreRepository(id: String, receipt: String): RepositoryBinding =
         throw UnsupportedOperationException("Repositories unavailable")
+
+    /** Capability usage analytics and eager budget report (`GET /api/v1/assistant/capabilities/usage`, #28440). */
+    suspend fun capabilityUsage(
+        window: CapabilityWindow = CapabilityWindow.DAYS_7,
+        scene: CapabilityScene = CapabilityScene.MAIN,
+    ): CapabilityUsage = throw CapabilityUnsupportedException()
+
+    /** Owner's capability pinning overrides (`GET /api/v1/assistant/capabilities/pinning`, #28440). */
+    suspend fun capabilityPinning(): CapabilityPinning = throw CapabilityUnsupportedException()
+
+    /** Updates one, a batch, or resets all capability pinning overrides (`PUT /api/v1/assistant/capabilities/pinning`, #28440). */
+    suspend fun updateCapabilityPinning(update: CapabilityPinUpdate): CapabilityPinning =
+        throw CapabilityUnsupportedException()
+
+    /** Owner's role-level tool visibility policies (`GET /api/v1/assistant/tool-visibility`, #28440). */
+    suspend fun toolVisibility(): ToolVisibilityPolicies = throw CapabilityUnsupportedException()
+
+    /** Saves role-level tool visibility policies (`PUT /api/v1/assistant/tool-visibility`, #28440). */
+    suspend fun updateToolVisibility(policies: ToolVisibilityPolicies): ToolVisibilityPolicies =
+        throw CapabilityUnsupportedException()
+
+    /** Current compact vs legacy tool surface status (`GET /api/v1/assistant/capabilities/tool-surface`, #28440). */
+    suspend fun toolSurface(): ToolSurfaceStatus = throw CapabilityUnsupportedException()
+
+    /** Switches tool surface mode with optimistic concurrency (`PUT /api/v1/assistant/capabilities/tool-surface`, #28440). */
+    suspend fun updateToolSurface(mode: ToolSurfaceMode, expectedMode: ToolSurfaceMode): ToolSurfaceStatus =
+        throw CapabilityUnsupportedException()
+
+    /** Lists custom and extension managed MCP servers (`GET /api/v1/assistant/capabilities/mcp-servers`, #28440). */
+    suspend fun managedMcpServers(): ManagedMcpServers = throw CapabilityUnsupportedException()
+
+    /** Creates, updates, pins, or deletes a managed MCP server (`PUT /api/v1/assistant/capabilities/mcp-servers`, #28440). */
+    suspend fun updateManagedMcpServer(update: McpServerUpdate): ManagedMcpServers =
+        throw CapabilityUnsupportedException()
 }
 
 /** One message a chat was found by (`docs/protocol/protocol.md` "Assistant chat search"). `ranges` are UTF-16 `[start, end)` in [snippet]. */
@@ -464,6 +516,26 @@ data class AssistantSearchAnswer(
     /** Some chats are not in the index yet, or it could not be searched this time. */
     val partial: Boolean = false,
     val indexed: AssistantSearchIndexed? = null,
+)
+
+/** One project a conversation's title and tags suggest (`server/internal/assistantwire/conversation_projects.go`). */
+@Serializable
+data class ConversationProjectSuggestion(
+    val project: String = "",
+    val name: String = "",
+)
+
+/**
+ * One assistant conversation's knowledge-base project binding (`GET`/`PUT /api/v1/assistant/conversations/{id}/project`,
+ * #31854). [project] is the bound project slug ("" for none); [suggestions] come only while unbound, best first.
+ */
+@Serializable
+data class ConversationProject(
+    @SerialName("conversation_id") val conversationId: String = "",
+    @SerialName("machine_id") val machineId: String = "",
+    val project: String = "",
+    val name: String = "",
+    val suggestions: List<ConversationProjectSuggestion> = emptyList(),
 )
 
 /** One remembered "Always allow": the tool it covers and when; only the key's hash is stored, not the exact scope. */

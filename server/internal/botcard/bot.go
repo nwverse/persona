@@ -14,7 +14,7 @@ import (
 // Domains of the two clouds; a hub.json domain may also be a full URL (a private deployment).
 const (
 	DomainFeishu = "https://open.feishu.cn"
-	DomainLark   = "https://open" + ".larksuite.com" // two parts: the joined host trips the source name scan
+	DomainLark   = "https://open.larksuite.com"
 )
 
 // ResolveDomain turns the configured domain ("", "feishu", "lark" or a URL) into a base URL.
@@ -39,6 +39,19 @@ func WithOfficialConnection(ctx context.Context) context.Context {
 // FromOfficialConnection reports whether the WebSocket client verified the callback transport.
 func FromOfficialConnection(ctx context.Context) bool {
 	return ctx.Value(officialConnectionKey{}) == true
+}
+
+type verifiedOwnerProofKey struct{}
+
+// WithVerifiedOwnerProof marks a card press the bot manager verified as the paired owner through the official
+// connection (the assistantwire.FeishuAction.VerifiedOwnerButton proof). The callback event itself can never set it.
+func WithVerifiedOwnerProof(ctx context.Context) context.Context {
+	return context.WithValue(ctx, verifiedOwnerProofKey{}, true)
+}
+
+// VerifiedOwnerProofFromContext reports whether the press carried the verified owner-button proof.
+func VerifiedOwnerProofFromContext(ctx context.Context) bool {
+	return ctx.Value(verifiedOwnerProofKey{}) == true
 }
 
 // BotInfo is the app's bot: its name and open id (GET /open-apis/bot/v3/info). Asking for it also checks the app's
@@ -124,7 +137,7 @@ func AppConsoleURL(domain, appID string) string {
 // The accounts sites of the two clouds (device-code registration).
 const (
 	AccountsFeishu = "https://accounts.feishu.cn"
-	AccountsLark   = "https://accounts" + ".larksuite.com" // two parts: the joined host trips the source name scan
+	AccountsLark   = "https://accounts.larksuite.com"
 )
 
 // Registration polling's answers (RegisterTicket.Status).

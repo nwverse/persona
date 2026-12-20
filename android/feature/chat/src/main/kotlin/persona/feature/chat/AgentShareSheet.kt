@@ -2,7 +2,6 @@ package persona.feature.chat
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -690,7 +689,7 @@ private fun ShareEditPanel(model: AgentShareModel) {
                     model.sealedMessages.forEach { message ->
                         ShareMessageChoiceRow(
                             message = message,
-                            targetKind = model.targetKind,
+                            targetKind = model.sealedTargetKind,
                             assistantName = model.sealedAgentLabel,
                             radio = false,
                             checked = message.messageId !in model.removed,
@@ -757,15 +756,13 @@ private fun ShareCatalogSelection(model: AgentShareModel, title: String) {
             JNotice(stringResource(R.string.chat_agent_share_automated_summary_warning), status = Status.NeedsYou, icon = PersonaIcons.error)
         }
         Text(stringResource(R.string.chat_agent_share_selection), style = PersonaTheme.type.bodyStrong, color = palette.ink)
-        Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-            JSegmented(
-                options = segments,
-                selected = selectedIdx,
-                onSelect = { idx -> if (!model.busy) model.mode(modeKeys[idx]) },
-                modifier = Modifier.testTag("agent-share-mode-segmented"),
-                compact = true,
-            )
-        }
+        JSegmented(
+            options = segments,
+            selected = selectedIdx,
+            onSelect = { idx -> if (!model.busy) model.mode(modeKeys[idx]) },
+            modifier = Modifier.testTag("agent-share-mode-segmented"),
+            compact = true,
+        )
         if (model.selection == ShareSelection.All) {
             val total = catalog.totalMessages.takeIf { it > 0 } ?: model.catalogMessages.size
             val range = formatShareTimeRange(catalog.firstMessageAt, catalog.lastMessageAt)
@@ -775,7 +772,14 @@ private fun ShareCatalogSelection(model: AgentShareModel, title: String) {
             JCard(Modifier.fillMaxWidth().testTag("agent-share-summary"), padding = Tokens.Space.m) {
                 Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                     if (title.isNotBlank()) {
-                        Text(title, style = PersonaTheme.type.bodyStrong, color = palette.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            title,
+                            Modifier.testTag("agent-share-summary-title"),
+                            style = PersonaTheme.type.bodyStrong,
+                            color = palette.ink,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     val countText = pluralStringResource(R.plurals.chat_agent_share_summary_messages, total, total)
                     Text(
@@ -788,7 +792,7 @@ private fun ShareCatalogSelection(model: AgentShareModel, title: String) {
                         recent.forEach { message ->
                             ShareMessageSnippet(
                                 message = message,
-                                targetKind = model.targetKind,
+                                targetKind = model.catalogTargetKind,
                                 assistantName = catalog.agentLabel,
                             )
                         }
@@ -823,7 +827,7 @@ private fun ShareCatalogSelection(model: AgentShareModel, title: String) {
                     }
                     ShareMessageChoiceRow(
                         message = ShareMessage(msg.messageId, msg.role, msg.text),
-                        targetKind = model.targetKind,
+                        targetKind = model.catalogTargetKind,
                         assistantName = catalog.agentLabel,
                         radio = model.selection is ShareSelection.From,
                         checked = checked,
@@ -959,15 +963,13 @@ private fun ShareOptionsSection(model: AgentShareModel) {
                         JSegment(stringResource(R.string.chat_agent_share_open_at_start)),
                         JSegment(stringResource(R.string.chat_agent_share_open_at_latest)),
                     )
-                    Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                        JSegmented(
-                            options = openOptions,
-                            selected = if (model.openAt == ShareOpenAt.Latest) 1 else 0,
-                            onSelect = { idx -> if (!blocked) model.selectOpenAt(if (idx == 1) ShareOpenAt.Latest else ShareOpenAt.Start) },
-                            modifier = Modifier.testTag("agent-share-open-at"),
-                            compact = true,
-                        )
-                    }
+                    JSegmented(
+                        options = openOptions,
+                        selected = if (model.openAt == ShareOpenAt.Latest) 1 else 0,
+                        onSelect = { idx -> if (!blocked) model.selectOpenAt(if (idx == 1) ShareOpenAt.Latest else ShareOpenAt.Start) },
+                        modifier = Modifier.testTag("agent-share-open-at"),
+                        compact = true,
+                    )
                 }
             }
         }
@@ -1087,13 +1089,17 @@ private fun ShareMessageSnippet(
     Column(modifier.fillMaxWidth().testTag("agent-share-snippet"), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
         Text(
             shareSpeakerLabel(targetKind, message.role, assistantName),
+            Modifier.testTag("agent-share-speaker"),
             style = type.labelSmall,
             color = palette.ink3,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
         if (message.role == "user") {
             // Owner's own messages stay plain text as typed, never rewriting characters.
             Text(
                 message.text,
+                Modifier.testTag("agent-share-snippet-plain"),
                 style = type.callout,
                 color = palette.ink,
                 maxLines = 3,
@@ -1106,6 +1112,7 @@ private fun ShareMessageSnippet(
             }
             Text(
                 annotated,
+                Modifier.testTag("agent-share-snippet-markdown"),
                 style = type.callout,
                 color = palette.ink,
                 maxLines = 3,
@@ -1201,7 +1208,7 @@ private fun ShareFullPreviewOverlay(
                     items(model.previewMessages, key = { it.messageId }) { message ->
                         ShareFullPreviewMessage(
                             message = message,
-                            targetKind = model.targetKind,
+                            targetKind = model.previewTargetKind,
                             assistantName = preview.agentLabel,
                         )
                     }
@@ -1238,7 +1245,14 @@ private fun ShareFullPreviewMessage(
     val palette = PersonaTheme.palette
     JCard(Modifier.fillMaxWidth(), padding = Tokens.Space.m) {
         Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-            Text(shareSpeakerLabel(targetKind, message.role, assistantName), style = PersonaTheme.type.label, color = palette.ink2)
+            Text(
+                shareSpeakerLabel(targetKind, message.role, assistantName),
+                Modifier.testTag("agent-share-speaker"),
+                style = PersonaTheme.type.label,
+                color = palette.ink2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (message.role == "user") {
                 Text(message.text, style = PersonaTheme.type.body, color = palette.ink)
             } else {
@@ -1308,12 +1322,36 @@ private fun ShareOmissionLine(omissions: List<String>, counts: Map<String, Int>,
     )
 }
 
-@Composable
-private fun shareSpeakerLabel(targetKind: ShareTargetKind, role: String, assistantName: String?): String = when {
-    role == "user" -> stringResource(R.string.chat_agent_share_user)
-    targetKind != ShareTargetKind.Assistant -> stringResource(R.string.chat_agent_share_assistant)
-    else -> assistantName?.trim()?.takeIf { it.isNotEmpty() } ?: stringResource(R.string.chat_agent_share_brand)
+/**
+ * Resolves the visible speaker label for a shared message across recent messages, picker rows,
+ * full preview, and sealed share edit lists (#27437, matching #27354 / #27744 / #30724):
+ * - Owner messages always show the localized user label ("You").
+ * - Agent sessions keep the generic Agent role word regardless of any runtime label.
+ * - Assistant conversations show the frozen snapshot `agent_label`, falling back to untranslated "Persona".
+ */
+internal fun resolveShareSpeakerLabel(
+    targetKind: ShareTargetKind,
+    role: String,
+    assistantName: String?,
+    userLabel: String,
+    agentLabel: String,
+    brandLabel: String,
+): String = when {
+    role == "user" -> userLabel
+    targetKind != ShareTargetKind.Assistant -> agentLabel
+    else -> assistantName?.trim()?.takeIf { it.isNotEmpty() } ?: brandLabel
 }
+
+@Composable
+private fun shareSpeakerLabel(targetKind: ShareTargetKind, role: String, assistantName: String?): String =
+    resolveShareSpeakerLabel(
+        targetKind = targetKind,
+        role = role,
+        assistantName = assistantName,
+        userLabel = stringResource(R.string.chat_agent_share_user),
+        agentLabel = stringResource(R.string.chat_agent_share_assistant),
+        brandLabel = stringResource(R.string.chat_agent_share_brand),
+    )
 
 @Composable
 private fun formatShareTime(raw: String): String {
