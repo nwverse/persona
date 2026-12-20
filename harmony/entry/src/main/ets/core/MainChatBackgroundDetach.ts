@@ -506,33 +506,42 @@ function startsWithClosingContextTagAt(raw: string, pos: number): boolean {
   return false;
 }
 
-function hasMalformedContextTagTail(raw: string, cursor: number, isClose: boolean): boolean {
+function startsWithJsonBraceAfter(raw: string, pos: number): boolean {
+  let i = pos;
+  while (i < raw.length) {
+    if (isAsciiWhitespace(raw[i])) {
+      i++;
+      continue;
+    }
+    const sep = matchInvisibleOrNonAsciiSeparator(raw, i);
+    if (sep > 0) {
+      i += sep;
+      continue;
+    }
+    break;
+  }
+  return i < raw.length && raw[i] === '{';
+}
+
+function hasMalformedContextTagTail(
+  raw: string,
+  cursor: number,
+  isClose: boolean,
+  atLeadingPos: boolean
+): boolean {
   let p = cursor;
   while (p < raw.length && isAsciiWhitespace(raw[p])) p++;
   if (p >= raw.length) return false;
   if (matchInvisibleOrNonAsciiSeparator(raw, p) > 0) return true;
   if (raw[p] === '>') return true;
-  if (!isClose && raw[p] === '/') {
-    let slashNext = p + 1;
-    while (slashNext < raw.length) {
-      if (isAsciiWhitespace(raw[slashNext])) {
-        slashNext++;
-        continue;
-      }
-      const sep = matchInvisibleOrNonAsciiSeparator(raw, slashNext);
-      if (sep > 0) {
-        slashNext += sep;
-        continue;
-      }
-      break;
-    }
-    if (slashNext < raw.length && raw[slashNext] === '>') return true;
-  }
   let scan = p;
   let quote = '';
   let sawAttrAssign = false;
+  let sawQuote = false;
+  let sawSelfClose = false;
   let sawInvisibleOutsideQuotes = false;
   let sawCloseAngle = false;
+  let closeAnglePos = -1;
   while (scan < raw.length) {
     const ch = raw[scan];
     if (quote.length > 0) {
@@ -541,6 +550,7 @@ function hasMalformedContextTagTail(raw: string, cursor: number, isClose: boolea
       continue;
     }
     if (ch === '"' || ch === "'") {
+      sawQuote = true;
       quote = ch;
       scan++;
       continue;
@@ -548,7 +558,30 @@ function hasMalformedContextTagTail(raw: string, cursor: number, isClose: boolea
     if (ch === '<') break;
     if (ch === '>') {
       sawCloseAngle = true;
+      closeAnglePos = scan;
       break;
+    }
+    if (!isClose && ch === '/') {
+      let slashNext = scan + 1;
+      while (slashNext < raw.length) {
+        if (isAsciiWhitespace(raw[slashNext])) {
+          slashNext++;
+          continue;
+        }
+        const slashSep = matchInvisibleOrNonAsciiSeparator(raw, slashNext);
+        if (slashSep > 0) {
+          sawInvisibleOutsideQuotes = true;
+          slashNext += slashSep;
+          continue;
+        }
+        break;
+      }
+      if (slashNext < raw.length && raw[slashNext] === '>') {
+        sawSelfClose = true;
+        sawCloseAngle = true;
+        closeAnglePos = slashNext;
+        break;
+      }
     }
     if (isAsciiWhitespace(ch)) {
       scan++;
@@ -559,9 +592,6 @@ function hasMalformedContextTagTail(raw: string, cursor: number, isClose: boolea
       sawInvisibleOutsideQuotes = true;
       scan += sep;
       continue;
-    }
-    if (!sawAttrAssign && '&|;,()[]{}?!+*'.includes(ch)) {
-      return false;
     }
     const startStep = tagNameStartStep(raw, scan);
     if (startStep > 0) {
@@ -595,12 +625,17 @@ function hasMalformedContextTagTail(raw: string, cursor: number, isClose: boolea
     }
     scan++;
   }
-  if (sawAttrAssign) return true;
-  if (sawCloseAngle && (isClose || sawInvisibleOutsideQuotes)) return true;
+  if (sawAttrAssign || sawQuote || sawSelfClose) return true;
+  if (
+    sawCloseAngle &&
+    (isClose || atLeadingPos || sawInvisibleOutsideQuotes || startsWithJsonBraceAfter(raw, closeAnglePos + 1))
+  ) {
+    return true;
+  }
   return false;
 }
 
-function hasInvisibleContextTagCandidateAt(raw: string, pos: number): boolean {
+function hasInvisibleContextTagCandidateAt(raw: string, pos: number, atLeadingPos: boolean = false): boolean {
   if (pos >= raw.length || raw[pos] !== '<') return false;
   let i = pos + 1;
   let sawInvisible = false;
@@ -655,7 +690,7 @@ function hasInvisibleContextTagCandidateAt(raw: string, pos: number): boolean {
       matchedChars++;
     }
     if (matchedChars === tag.length && isContextTagBoundary(raw, cursor)) {
-      if (invisible || (sawOpeningWhitespace && hasMalformedContextTagTail(raw, cursor, isClose))) {
+      if (invisible || (sawOpeningWhitespace && hasMalformedContextTagTail(raw, cursor, isClose, atLeadingPos))) {
         return true;
       }
     }
@@ -902,7 +937,7 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
   }
   if (pos >= raw.length) return { status: 'none' };
   if (startsWithClosingContextTagAt(raw, pos)) return { status: 'invalid' };
-  if (hasInvisibleContextTagCandidateAt(raw, pos)) return { status: 'invalid' };
+  if (hasInvisibleContextTagCandidateAt(raw, pos, true)) return { status: 'invalid' };
   const tag = matchContextTagNameAt(raw, pos);
   if (!tag) return { status: 'none' };
   if (sawInvisiblePrefix) return { status: 'invalid' };
