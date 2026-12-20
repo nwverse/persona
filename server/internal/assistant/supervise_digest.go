@@ -537,11 +537,6 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	s.remedyGoesTo(to, list) // a failed start is ended by this conversation's turn, no other's (start_remedy.go)
 	for _, g := range list {
 		if e, ok, deferRetry := s.digestEntryChecked(ctx, g, web); ok {
-			if g.deadlineWake() && to == here.Main && here.mainBackgroundHoldsTurn() {
-				g.hold, g.NotBefore = g.hold.DeferDeadline(now, g.NotBefore, "")
-				retry = append(retry, g)
-				continue
-			}
 			entries = append(entries, e)
 			if g.Kind == sigAsk {
 				g.Cards = e.Asks // receipt names exactly the cards this rendered delivery contains

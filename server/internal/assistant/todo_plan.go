@@ -108,7 +108,7 @@ func (t Todo) dueBy(loc *time.Location) (time.Time, bool) {
 // overdue: t is open and its due moment has passed.
 func (t Todo) overdue(now time.Time, loc *time.Location) bool {
 	by, ok := t.dueBy(loc)
-	return ok && t.DoneAt == nil && now.After(by)
+	return ok && t.DoneAt == nil && !now.Before(by)
 }
 
 // dueText is t's due date as the user reads it ("" without one): "11-12 18:00" or the day "11-12".

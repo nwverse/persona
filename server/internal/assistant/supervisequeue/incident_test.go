@@ -49,7 +49,7 @@ func TestDeadlineFollowupSurvivesRestartsAndPastEdits(t *testing.T) {
 		o.now = start.Add(step.elapsed)
 		o.minutes = int(step.elapsed.Minutes())
 		o.detail = StuckTaskDetail(o.cause, o.minutes, "", "")
-		got, changed := m.Sweep([]Observation{o}, nil, "main", 30*time.Minute, 1)
+		got, changed := m.Sweep([]Observation{o}, nil, nil, "main", 30*time.Minute, 1)
 		if step.want == quiet {
 			if len(got) != 0 || changed {
 				t.Fatalf("unexpected change at %s: %+v", step.elapsed, got)
@@ -85,7 +85,7 @@ func TestDeadlineResetAndSuppression(t *testing.T) {
 	var m Incidents
 	sweep := func(want int) {
 		t.Helper()
-		got, _ := m.Sweep([]Observation{o}, nil, "main", time.Hour, 1)
+		got, _ := m.Sweep([]Observation{o}, nil, nil, "main", time.Hour, 1)
 		if want == quiet && len(got) != 0 || want != quiet && (len(got) != 1 || got[0].escalation != (want == escalate)) {
 			t.Fatalf("want %v, got %+v", want, got)
 		}
@@ -95,7 +95,7 @@ func TestDeadlineResetAndSuppression(t *testing.T) {
 	o.now = o.now.Add(time.Hour)
 	o.progress = o.now
 	sweep(quiet)
-	if got, changed := m.Sweep(nil, map[string]bool{o.task: true}, "main", time.Hour, 1); changed || len(got) != 0 || m[o.task] == nil {
+	if got, changed := m.Sweep(nil, nil, map[string]bool{o.task: true}, "main", time.Hour, 1); changed || len(got) != 0 || m[o.task] == nil {
 		t.Fatal("temporary hold lost the cycle")
 	}
 	o.now = o.now.Add(time.Hour)
@@ -111,7 +111,7 @@ func TestDeadlineResetAndSuppression(t *testing.T) {
 	if i := m[o.task]; i.Repeated || i.Key == old || !i.EscalatedAt.IsZero() || i.MatchesEscalation("escalated@"+old) {
 		t.Fatalf("old cycle survived: %+v", i)
 	}
-	if got, changed := m.Sweep(nil, nil, "main", time.Hour, 1); !changed || len(got) != 0 || len(m) != 0 {
+	if got, changed := m.Sweep(nil, nil, nil, "main", time.Hour, 1); !changed || len(got) != 0 || len(m) != 0 {
 		t.Fatal("closed task retained")
 	}
 }
@@ -123,14 +123,14 @@ func TestDeadlineRequiresDistinctRecipientAndBudget(t *testing.T) {
 		peer.task = "peer"
 		var m Incidents
 		for pass := 0; pass < 2; pass++ {
-			got, _ := m.Sweep([]Observation{o, peer}, nil, main, time.Hour, 1)
+			got, _ := m.Sweep([]Observation{o, peer}, nil, nil, main, time.Hour, 1)
 			if len(got) != 1 || got[0].escalation {
 				t.Fatalf("wake budget: %+v", got)
 			}
 		}
 		o.now = o.now.Add(time.Hour)
 		peer.now = o.now
-		got, _ := m.Sweep([]Observation{o, peer}, nil, main, time.Hour, 1)
+		got, _ := m.Sweep([]Observation{o, peer}, nil, nil, main, time.Hour, 1)
 		if main == "main" {
 			if len(got) != 1 || !got[0].escalation || !m[peer.task].EscalatedAt.IsZero() {
 				t.Fatalf("escalation budget: %+v", got)
@@ -148,17 +148,17 @@ func TestLegacyDeadlineAndOtherStretches(t *testing.T) {
 		t.Fatal(err)
 	}
 	o.now = o.now.Add(2 * time.Hour)
-	got, _ := m.Sweep([]Observation{o}, nil, "main", time.Hour, 1)
+	got, _ := m.Sweep([]Observation{o}, nil, nil, "main", time.Hour, 1)
 	if len(got) != 1 || got[0].escalation || !got[0].incident.MatchesEscalation("escalated@overdue@legacy") {
 		t.Fatalf("lost legacy evidence: %+v", got)
 	}
 	o.key, o.cause = "stopped@sample", StuckStopped
-	m.Sweep([]Observation{o}, nil, "main", time.Hour, 1)
+	m.Sweep([]Observation{o}, nil, nil, "main", time.Hour, 1)
 	if m.ForgetDeadline(o.task) || OverdueSignal(o.key) {
 		t.Fatal("deadline reset touched another cause")
 	}
 	o.now = o.now.Add(10 * time.Hour)
-	got, _ = m.Sweep([]Observation{o}, nil, "main", time.Hour, 1)
+	got, _ = m.Sweep([]Observation{o}, nil, nil, "main", time.Hour, 1)
 	if len(got) != 1 || !got[0].escalation {
 		t.Fatalf("other causes must not repeat: %+v", got)
 	}
@@ -176,5 +176,45 @@ func TestDeadlineRetryFloorSurvivesHoldLoss(t *testing.T) {
 			}
 			now = floor
 		}
+	}
+}
+
+func TestDeadlineHoldsOnlyPreserveDeadlineIncidents(t *testing.T) {
+	for _, cause := range []string{StuckOverdue, StuckStopped, StuckNoProgress, StuckNotStarted} {
+		m := Incidents{"held": {Cause: cause}, "unread": {Cause: cause}}
+		got, changed := m.Sweep(nil, map[string]bool{"unread": true}, map[string]bool{"held": true}, "main", time.Hour, 1)
+		if len(got) > 0 || m["unread"] == nil || (m["held"] != nil) != (cause == StuckOverdue) || changed != (cause != StuckOverdue) {
+			t.Fatalf("incorrect retention for %s: %+v", cause, m)
+		}
+	}
+}
+
+func TestDeadlineTransferPreservesEscalationAndRespectsBudget(t *testing.T) {
+	var m Incidents
+	o := deadlineObservation()
+	sweep := func(budget int) []Notice {
+		got, _ := m.Sweep([]Observation{o}, nil, nil, "main", time.Hour, budget)
+		return got
+	}
+	sweep(1)
+	o.now = o.now.Add(time.Hour)
+	sweep(1)
+	key := m[o.task].EscalationKey
+	if key == "" {
+		t.Fatal("missing escalation")
+	}
+	o.now = o.now.Add(time.Minute)
+	o.supervisor = "next"
+	if got := sweep(0); len(got) != 0 || m[o.task].Supervisor != "lead" {
+		t.Fatal("transfer consumed without budget")
+	}
+	got := sweep(1)
+	if len(got) != 1 || got[0].escalation || m[o.task].Supervisor != "next" || m[o.task].EscalationKey != key || m[o.task].EscalatedAt.IsZero() {
+		t.Fatalf("lost transfer or original escalation: %+v", got)
+	}
+	m = restartIncidents(t, m)
+	o.now = o.now.Add(time.Hour)
+	if len(sweep(1)) != 0 {
+		t.Fatal("duplicate escalation after transfer")
 	}
 }

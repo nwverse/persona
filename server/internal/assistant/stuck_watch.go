@@ -365,6 +365,7 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 	var cases []supervisequeue.Observation
 	pending := s.autopullPendingCards()
 	open := map[string]bool{}
+	heldDeadline := map[string]bool{}
 	unread := map[string]bool{} // its machines could not be asked: its stretch, if any, is kept as it is
 	for _, t := range tasks {
 		open[t.ID] = true
@@ -374,27 +375,18 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 		due, has := t.dueBy(loc)
 		past := has && !now.Before(due) && t.DoneAt == nil
 		if past && t.Supervision.parking() == nil && (autopullPendingHasTodoCard(pending, t) || s.deadlineHeld(t)) {
-			unread[t.ID] = true
+			heldDeadline[t.ID] = true
 			continue
 		}
 		var agents []proto.Session
 		var dispatchedAt time.Time
 		starting := false
 		if t.DoneAt == nil {
-			unknown := false
-			for _, a := range activeTodoAgents(t) {
-				l, ok := lists[a.MachineID]
-				if !ok {
-					l.list, l.err = s.sessions(ctx, a.MachineID)
-					lists[a.MachineID] = l
-				}
-				unknown = unknown || l.err != nil
-			}
-			if unknown {
+			agents = s.taskAgentsIn(ctx, t, lists)
+			if slices.ContainsFunc(activeTodoAgents(t), func(a TodoAgent) bool { return lists[a.MachineID].err != nil }) {
 				unread[t.ID] = true
 				continue // a machine that did not answer is not evidence of a stop
 			}
-			agents = s.taskAgentsIn(ctx, t, lists)
 			if len(t.Agents) == 0 {
 				dispatchedAt, starting = s.stuckStart(ctx, t, reads.history)
 			} else {
@@ -405,7 +397,10 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 		var ok bool
 		moved := []time.Time{s.realProgressAt(agents)}
 		progress := stuckHandledAt(t.Supervision)
-		if past && !starting && !s.stuckParentWaiting(t, dispatchedAt) {
+		if t.failedStart() || len(t.Agents) > 0 || !dispatchedAt.IsZero() {
+			c, ok = stuckOf(t, agents, starting, stallpolicy.Later(dispatchedAt, moved[0]), now)
+		}
+		if past && !starting && c.cause != stuckStopped && !s.stuckParentWaiting(t, dispatchedAt) {
 			plan, i, _ := s.currentPlanAssignmentIn(ctx, t, reads.history)
 			cur := stallpolicy.CurrentTask{}
 			if plan != nil && i >= 0 {
@@ -427,24 +422,18 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 			if eligible && (!taskprojection.MovingWithin(agents, moved, now, stuckAfter) || !committedDue(t, plan, loc).IsZero()) {
 				c = stuckCase{cause: oc.Cause(), since: oc.Since(), minutes: oc.Minutes(), key: oc.Key()}
 				ok = true
-				for _, agent := range agents {
-					progress = stallpolicy.Later(progress, taskprojection.LastSessionProgress(agent))
-				}
-				for _, at := range moved {
-					progress = stallpolicy.Later(progress, at)
+				for _, a := range activeTodoAgents(t) {
+					progress = stallpolicy.Later(progress, a.LinkedAt)
 				}
 			} else if !now.Before(due) {
-				unread[t.ID] = true
+				heldDeadline[t.ID] = true
 				if v.parking() == nil {
 					continue
 				}
 			}
 		}
 		if past && starting {
-			unread[t.ID] = true
-		}
-		if !ok && (t.failedStart() || len(t.Agents) > 0 || !dispatchedAt.IsZero()) {
-			c, ok = stuckOf(t, agents, starting, stallpolicy.Later(dispatchedAt, moved[0]), now)
+			heldDeadline[t.ID] = true
 		}
 		if !ok {
 			c, ok = s.watchStallCase(ctx, t, now)
@@ -472,7 +461,7 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 	var notices []supervisequeue.Notice
 	s.updateStuckLedger(ctx, func(doc *stuckLedger) bool {
 		var changed bool
-		notices, changed = doc.Incidents.Sweep(cases, unread, cfg.Main, stuckEscalateAfter, stuckWakesPerPass)
+		notices, changed = doc.Incidents.Sweep(cases, unread, heldDeadline, cfg.Main, stuckEscalateAfter, stuckWakesPerPass)
 		for id := range doc.Retries {
 			if !open[id] {
 				delete(doc.Retries, id) // closed for good: its retries are history
@@ -577,9 +566,14 @@ func (s *Service) stuckSignalHolds(ctx context.Context, g superviseSignal) bool 
 	}
 	if g.deadlineWake() {
 		cfg := s.settings(ctx)
+		if resumed := t.Supervision.ResumedAt; resumed != nil && resumed.After(wokeAt) {
+			plan, _, err := s.currentPlanAssignmentIn(ctx, t, nil)
+			if err != nil && !errors.Is(err, errTaskNotInPlan) || committedDue(t, plan, s.location(ctx)).IsZero() {
+				return false
+			}
+		}
 		if !t.overdue(time.Now(), s.location(ctx)) || s.deadlineHeld(t) || autopullPendingHasTodoCard(s.autopullPendingCards(), t) ||
-			g.Kind == sigStuckEscalated && (g.To != cfg.Main || g.Recipient == cfg.Main || g.Recipient != s.effectiveSupervisor(ctx, cfg, t)) ||
-			t.Supervision.Progress != nil && t.Supervision.Progress.At.After(wokeAt) {
+			g.Kind == sigStuckEscalated && (g.To != cfg.Main || g.Recipient == cfg.Main || g.Recipient != s.effectiveSupervisor(ctx, cfg, t)) {
 			return false
 		}
 	}

@@ -695,6 +695,9 @@ func (s *Service) restoreDigest(signals []superviseSignal, at, prev time.Time) {
 			b.pending[g.id()] = joinOutageRecovery(g, cur)
 		}
 		if p := b.pending[g.id()]; newer && p.Key == g.Key {
+			if p.deadlineWake() && g.NotBefore.After(p.NotBefore) {
+				p.NotBefore = g.NotBefore
+			}
 			p.hold = p.hold.Later(g.hold) // the same stretch raised meanwhile keeps the longer hold
 			b.pending[g.id()] = p
 		}

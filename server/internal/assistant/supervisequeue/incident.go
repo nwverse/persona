@@ -58,12 +58,16 @@ func advance(i *Incident, o Observation, main string, grace time.Duration, budge
 		if i.Repeated {
 			gap = 6 * time.Hour
 		}
-		if now.Sub(i.WokeAt) >= gap && budget {
+		reassigned := o.supervisor != i.Supervisor
+		if reassigned && !budget {
+			return quiet
+		}
+		if reassigned || now.Sub(i.WokeAt) >= gap && budget {
 			if !i.EscalatedAt.IsZero() && i.EscalationKey == "" {
 				i.EscalationKey = "escalated@" + i.Key
 			}
 			*i = Incident{Cause: o.cause, Key: o.key + "@" + now.Format(time.RFC3339Nano),
-				Detail: o.detail, Supervisor: o.supervisor, WokeAt: now, Repeated: true,
+				Detail: o.detail, Supervisor: o.supervisor, WokeAt: now, Repeated: i.Repeated || !reassigned,
 				EscalatedAt: i.EscalatedAt, EscalationKey: i.EscalationKey}
 			return wake
 		}
@@ -148,7 +152,7 @@ func (n Notice) Delivery() (task string, minutes int, escalation bool, incident 
 }
 
 // Sweep shares one budget across initial wakes, repeats and deadline escalations.
-func (m *Incidents) Sweep(cases []Observation, unread map[string]bool, main string, grace time.Duration, budget int) ([]Notice, bool) {
+func (m *Incidents) Sweep(cases []Observation, unread, heldDeadline map[string]bool, main string, grace time.Duration, budget int) ([]Notice, bool) {
 	var notices []Notice
 	changed := false
 	seen := make(map[string]bool, len(cases))
@@ -164,7 +168,10 @@ func (m *Incidents) Sweep(cases []Observation, unread map[string]bool, main stri
 		}
 		notices = append(notices, Notice{task: o.task, minutes: o.minutes, escalation: action == escalate, incident: *inc})
 	}
-	for id := range *m {
+	for id, inc := range *m {
+		if heldDeadline[id] && inc != nil && inc.Cause == StuckOverdue {
+			continue
+		}
 		if !seen[id] && !unread[id] {
 			delete(*m, id) // moving again, closed, or waiting on purpose: the stretch is over
 			changed = true
