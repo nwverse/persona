@@ -24,11 +24,11 @@ const (
 	codexRetrySlack = codexRetryFirst / 2
 )
 
-// codexRetry is an endpoint's attempts that did not reach the handshake, since the last that did.
-type codexRetry struct {
-	spec  proto.CodexServer // what was dialled
-	at    time.Time         // when the last attempt started
-	print string            // the socket as it looked then (codexEndpointPrint)
+// codexSlowRetry is one slow-read thread's attempt stamp inside a codexRemote
+// refresh book (codex_remote.go). It is a node-local value, unrelated to the
+// registry endpoint retry schedule that moved to codexdaemon.RetryBook.
+type codexSlowRetry struct {
+	at    time.Time // when the last read attempt ended
 	fails int
 }
 
@@ -38,38 +38,17 @@ func codexRetryWait(fails int) time.Duration { return codex.RetryWait(fails) }
 
 // retryDue: spec may be dialled at now, its socket looking like print. Callers hold r.mu.
 func (r *codexRegistry) retryDue(spec proto.CodexServer, now time.Time, print string) bool {
-	b, ok := r.retries[spec.ID]
-	if !ok || b.fails == 0 || b.spec != spec || print == "" || print != b.print {
-		return true
-	}
-	return now.Sub(b.at) >= codexRetryWait(b.fails)-codexRetrySlack
+	return r.retryBook.Due(spec.ID, spec, now, print)
 }
 
 // attempted: spec is being dialled from now, its socket looking like print. Callers hold r.mu.
 func (r *codexRegistry) attempted(spec proto.CodexServer, now time.Time, print string) {
-	b := r.retries[spec.ID]
-	if b.spec != spec {
-		b = codexRetry{spec: spec}
-	}
-	b.at, b.print = now, print
-	if r.retries == nil {
-		r.retries = map[string]codexRetry{}
-	}
-	r.retries[spec.ID] = b
+	r.retryBook.Begin(spec.ID, spec, now, print)
 }
 
 // attemptEnded: the connection to spec ended; reached: its handshake had gone through. Callers hold r.mu.
 func (r *codexRegistry) attemptEnded(spec proto.CodexServer, reached bool) {
-	b, ok := r.retries[spec.ID]
-	if !ok || b.spec != spec {
-		return
-	}
-	if reached {
-		delete(r.retries, spec.ID)
-		return
-	}
-	b.fails++
-	r.retries[spec.ID] = b
+	r.retryBook.End(spec.ID, spec, reached)
 }
 
 // codexEndpointPrint is how a Unix control endpoint's socket looks now: its directory and the path, and for an alias
