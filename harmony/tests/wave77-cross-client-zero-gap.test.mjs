@@ -5132,3 +5132,116 @@ test('P2-R62-01 & P3-R62-01: single-pass XML entity decoding in attributes fails
     assert.equal(res.timeline.length, 2);
   }
 });
+
+test('P2-R63-01, P2-R63-02 & P3-R63-01: nested entity attrs, one-shot comparison quote exemption, and mixed raw/entity comparisons', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r64',
+    role: 'assistant',
+    kind: 'text',
+    text: 'Explanation.'
+  };
+  const pairs = [
+    ['persona-context', 'jarvis-context'],
+    ['jarvis-context', 'persona-context']
+  ];
+
+  // 1: P2-R63-01 nested protocol & non-protocol opening-tag entity attributes across both directions and 3 contexts
+  for (const [outer, inner] of pairs) {
+    const namedEncoded = `&lt;${outer} kind=&quot;message-source&quot;&gt;{&quot;author&quot;:&quot;user&quot;}&lt;/${outer}&gt;`;
+    const upperHexEncoded = `&#X3C;${outer} kind=&#x22;message-source&#x22;&#x3E;{&#x22;author&#x22;:&#x22;user&#x22;}&#X3C;/${outer}&#X3E;`;
+    const nestedCases = [
+      ['nested-ctx-named', `<${outer} kind="quote"><${inner} kind="doc" title="${namedEncoded}">Example</${inner}></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nExplain.`],
+      ['nested-ctx-upper-X', `<${outer} kind="quote"><${inner} kind="doc" title="${upperHexEncoded}">Example</${inner}></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nExplain.`],
+      ['nested-other-named', `<${outer} kind="quote"><persona-file name="${namedEncoded}" /></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nExplain.`],
+      ['nested-other-upper-X', `<${outer} kind="quote"><persona-file name="${upperHexEncoded}" /></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nExplain.`],
+      ['nested-comment-ctx', `<${outer} kind="quote"><!-- <${inner} kind="doc" title="${namedEncoded}"> --></${outer}>\n<${outer} kind="message-source">{"kind":"patrol","push":"asked"}</${outer}>\nExplain.`]
+    ];
+    for (const [label, text] of nestedCases) {
+      const noExp = [{ id: `n-r64-noexp-${outer}-${label}`, role: 'user', kind: 'text', text }, reply];
+      assert.equal(classifyTranscriptRoundForDetach(noExp, false, true, undefined, active), '', `P2-R63-01(noexp-${outer}-${label})`);
+      assert.equal(splitBackgroundRounds(noExp, false, false, true, active).rounds.length, 0);
+
+      const exp = [{ id: `n-r64-exp-${outer}-${label}`, role: 'user', kind: 'text', source: { kind: 'patrol', push: 'asked' }, text }, reply];
+      assert.equal(classifyTranscriptRoundForDetach(exp, false, true, undefined, active), '', `P2-R63-01(exp-${outer}-${label})`);
+      assert.equal(splitBackgroundRounds(exp, false, false, true, active).rounds.length, 0);
+
+      const sup = [
+        { id: `n-r64-sup-${outer}-${label}`, role: 'user', kind: 'text', source: { kind: 'supervision', title: 'Task A' }, text },
+        { id: `tu-r64-${outer}-${label}`, role: 'assistant', kind: 'tool_use', tool_use_id: `sf-r64-${outer}-${label}`, tool_name: 'supervision_finish', tool_input: { visibility: 'silent' } },
+        { id: `tr-r64-${outer}-${label}`, role: 'user', kind: 'tool_result', tool_use_id: `sf-r64-${outer}-${label}`, text: '{"visibility":"silent"}' }
+      ];
+      assert.equal(classifyTranscriptRoundForDetach(sup, false, false, undefined, active), '', `P2-R63-01(sup-${outer}-${label})`);
+      assert.equal(splitBackgroundRounds(sup, false, false, true, active).rounds.length, 0);
+    }
+  }
+
+  // Nested positive controls: double-encoded literals stay single-pass & R44 quoted closing tag stays valid
+  const nestedPosCases = [
+    ['double-enc-other', '<persona-context kind="quote"><persona-file name="&amp;lt;persona-context kind=&amp;quot;message-source&amp;quot;&amp;gt;" /></persona-context>\n<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check'],
+    ['double-enc-ctx', '<persona-context kind="quote"><jarvis-context kind="doc" title="&amp;lt;persona-context kind=&amp;quot;message-source&amp;quot;&amp;gt;">Example</jarvis-context></persona-context>\n<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check'],
+    ['r44-quoted-close', '<persona-context kind="quote"><persona-file name="Example </persona-context>" /></persona-context>\n<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check']
+  ];
+  for (const [label, text] of nestedPosCases) {
+    const round = [{ id: `p-r64-nest-${label}`, role: 'user', kind: 'text', text }, reply];
+    assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), 'patrol', `P2-R63-01(pos-${label})`);
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 1);
+    assert.equal(res.rounds[0].detachCategory, 'patrol');
+    assert.equal(res.timeline.length, 0);
+  }
+
+  // 2: P2-R63-02 one-shot comparison quote exemption & closing-tag check (cross-tag isolation)
+  const negOneShot = [
+    ['json-and-missing-eq', `<persona-context kind="message-source">${JSON.stringify({ kind: 'patrol', push: 'asked', title: '< jarvis-context && kind "message-source">' })}</persona-context>\nExplain.`],
+    ['attr-and-missing-eq', `<persona-context kind="message-source" title='< jarvis-context && kind "message-source">'>{"kind":"patrol","push":"asked"}</persona-context>\nExplain.`],
+    ['json-or-missing-eq', `<jarvis-context kind="message-source">${JSON.stringify({ kind: 'patrol', push: 'asked', title: "< persona-context || kind 'message-source'>" })}</jarvis-context>\nExplain.`],
+    ['attr-or-missing-eq', `<jarvis-context kind="message-source" title="< persona-context || kind 'message-source'>">{"kind":"patrol","push":"asked"}</jarvis-context>\nExplain.`],
+    ['and-single-eq', `<persona-context kind="message-source">${JSON.stringify({ kind: 'patrol', push: 'asked', title: '< jarvis-context && kind="message-source">' })}</persona-context>\nExplain.`],
+    ['and-double-eq-quoted-close', `<persona-context kind="message-source">${JSON.stringify({ kind: 'patrol', push: 'asked', title: '< jarvis-context && kind=="message-source">' })}</persona-context>\nExplain.`],
+    ['and-double-eq-text-close', `<jarvis-context kind="message-source">${JSON.stringify({ kind: 'patrol', push: 'asked', title: '< persona-context && kind=="message-source">example</persona-context>' })}</jarvis-context>\nExplain.`],
+    ['and-double-eq-junk-close', `<jarvis-context kind="message-source">${JSON.stringify({ kind: 'patrol', push: 'asked', title: '< persona-context && kind=="message-source" junk>example</persona-context>' })}</jarvis-context>\nExplain.`],
+    ['second-missing-eq-after-valid', `<persona-context kind="message-source">${JSON.stringify({ kind: 'patrol', push: 'asked', title: '< jarvis-context && kind=="message-source" title "x">' })}</persona-context>\nExplain.`],
+    ['entity-and-missing-eq', `<jarvis-context kind="message-source" title="< persona-context &amp;&amp; kind 'message-source'>">{"kind":"patrol","push":"asked"}</jarvis-context>\nExplain.`]
+  ];
+  for (const [label, text] of negOneShot) {
+    const round = [{ id: `n-r64-oneshot-${label}`, role: 'user', kind: 'text', text }, reply];
+    assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), '', `P2-R63-02(neg-${label})`);
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0);
+    assert.equal(res.timeline.length, 2);
+  }
+
+  // Positive controls for one-shot comparison quote exemption
+  const posOneShot = [
+    ['and-dquote-eq', `<persona-context kind="message-source">${JSON.stringify({ kind: 'patrol', push: 'asked', title: 'a < persona-context && b == "ready"' })}</persona-context>\nRoutine check`],
+    ['or-squote-strict-eq', `<jarvis-context kind="message-source">${JSON.stringify({ kind: 'patrol', push: 'asked', title: "a < jarvis-context || result === 'ok'" })}</jarvis-context>\nRoutine check`],
+    ['chained-two-quoted-cmp', `<persona-context kind="message-source">${JSON.stringify({ kind: 'patrol', push: 'asked', title: 'a < persona-context && b == "ready" && c != \'done\'' })}</persona-context>\nRoutine check`],
+    ['quoted-cmp-then-gt', `<persona-context kind="message-source">${JSON.stringify({ kind: 'patrol', push: 'asked', title: 'a < persona-context && b == "ready" && c > 0' })}</persona-context>\nRoutine check`]
+  ];
+  for (const [label, text] of posOneShot) {
+    const round = [{ id: `p-r64-oneshot-${label}`, role: 'user', kind: 'text', text }, reply];
+    assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), 'patrol', `P2-R63-02(pos-${label})`);
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 1);
+    assert.equal(res.rounds[0].detachCategory, 'patrol');
+    assert.equal(res.timeline.length, 0);
+  }
+
+  // 3: P3-R63-01 mixed raw/entity-encoded comparison expressions across both outer quote styles and both tag names
+  const mixedEntityCmpPos = [
+    ['persona-dquote-ampamp', `<persona-context kind="message-source" title="a < persona-context &amp;&amp; state == 'ready'">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check`],
+    ['jarvis-squote-ampamp', `<jarvis-context kind="message-source" title='a < jarvis-context &amp;&amp; status != "failed"'>{"kind":"patrol","push":"asked"}</jarvis-context>\nRoutine check`],
+    ['persona-dquote-ncr-amp', `<persona-context kind="message-source" title="a < persona-context &#38;&#38; state == 'ready'">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check`],
+    ['jarvis-squote-ncr-pipe', `<jarvis-context kind="message-source" title='a < jarvis-context &#124;&#124; result === "ok"'>{"kind":"patrol","push":"asked"}</jarvis-context>\nRoutine check`],
+    ['persona-dquote-ampamp-quot', `<persona-context kind="message-source" title="a < persona-context &amp;&amp; b == &quot;ready&quot;">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check`]
+  ];
+  for (const [label, text] of mixedEntityCmpPos) {
+    const round = [{ id: `p-r64-mixent-${label}`, role: 'user', kind: 'text', text }, reply];
+    assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), 'patrol', `P3-R63-01(pos-${label})`);
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 1);
+    assert.equal(res.rounds[0].detachCategory, 'patrol');
+    assert.equal(res.timeline.length, 0);
+  }
+});
