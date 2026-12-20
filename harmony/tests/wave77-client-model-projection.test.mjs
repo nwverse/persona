@@ -4921,3 +4921,332 @@ test('P2-R31-01: delegated filtered GET discarded after failed or pending cross-
     stopClientTimers(m4);
   }
 });
+
+test('P2-R32-01: overlapping knowledge saves fence stale filtered/unfiltered revalidations and preserve newer delegated recovery', async () => {
+  const makeK = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'knowledge');
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // Case 1a (Astra exact repro — rejected GET B)
+  const m1a = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const old2K = makeK('k-1', 'Old2');
+    const newK = makeK('k-1', 'New');
+    let saveCalls = 0;
+    let unfilteredCalls = 0;
+    let filteredCalls = 0;
+    let resolveGetA;
+    let rejectGetB;
+    let resolveSave2Unfiltered;
+    const archiveCalls = [];
+    m1a.repo = () => ({
+      save: async () => { saveCalls++; },
+      inbox: () => Promise.reject(new Error('inbox_down')),
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveGetA = r; });
+          if (filteredCalls === 3) return new Promise((_r, rej) => { rejectGetB = rej; });
+          return Promise.resolve([]);
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        if (unfilteredCalls === 2) return Promise.resolve([old2K]);
+        return new Promise((r) => { resolveSave2Unfiltered = r; });
+      }
+    });
+    await m1a.listResources('knowledge');
+    m1a.selected = oldK;
+    const origIndex = m1a.indexKnowledgeArchive.bind(m1a);
+    m1a.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m1a.searchKnowledge('Old');
+    await m1a.listResources('inbox'); // rejected, activeResourceListKind = 'inbox', committed filtered 'Old'
+
+    const save1Task = m1a.saveResource(oldK, 'Old2', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(filteredCalls, 2, 'P2-R32-01(1a): save #1 filtered revalidation GET A held');
+
+    const save2Task = m1a.saveResource(old2K, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const searchBTask = m1a.searchKnowledge('Old');
+    resolveSave2Unfiltered([newK]);
+    assert.equal(await save2Task, true, 'P2-R32-01(1a): save #2 returns true delegating to GET B');
+    assert.equal(filteredCalls, 3, 'P2-R32-01(1a): no duplicate GET C while GET B pending');
+
+    resolveGetA([old2K]);
+    assert.equal(await save1Task, true, 'P2-R32-01(1a): save #1 finishes after fenced GET A');
+    assert.deepEqual(m1a.resourceRows.map((r) => r.title), ['Old'], 'P2-R32-01(1a): stale GET A cannot commit [Old2]');
+
+    rejectGetB(new Error('get_b_down'));
+    await searchBTask;
+    assert.equal(filteredCalls, 4, 'P2-R32-01(1a): recovery GET C runs after GET B rejects');
+    assert.equal(saveCalls, 2);
+    assert.equal(m1a.knowledge[0]?.title, 'New');
+    assert.equal(m1a.selected.title, 'New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New']);
+    assert.deepEqual(m1a.resourceRows, [], 'P2-R32-01(1a): recovery GET C clears resourceRows to []');
+  } finally {
+    stopClientTimers(m1a);
+  }
+
+  // Case 1b (Astra exact repro — discarded successful GET B after rejected inbox)
+  const m1b = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const old2K = makeK('k-1', 'Old2');
+    const newK = makeK('k-1', 'New');
+    let saveCalls = 0;
+    let unfilteredCalls = 0;
+    let filteredCalls = 0;
+    let resolveGetA;
+    let resolveGetB;
+    let resolveSave2Unfiltered;
+    const archiveCalls = [];
+    m1b.repo = () => ({
+      save: async () => { saveCalls++; },
+      inbox: () => Promise.reject(new Error('inbox_down')),
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveGetA = r; });
+          if (filteredCalls === 3) return new Promise((r) => { resolveGetB = r; });
+          return Promise.resolve([]);
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        if (unfilteredCalls === 2) return Promise.resolve([old2K]);
+        return new Promise((r) => { resolveSave2Unfiltered = r; });
+      }
+    });
+    await m1b.listResources('knowledge');
+    m1b.selected = oldK;
+    const origIndex = m1b.indexKnowledgeArchive.bind(m1b);
+    m1b.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m1b.searchKnowledge('Old');
+    await m1b.listResources('inbox');
+
+    const save1Task = m1b.saveResource(oldK, 'Old2', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const save2Task = m1b.saveResource(old2K, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const searchBTask = m1b.searchKnowledge('Old');
+    resolveSave2Unfiltered([newK]);
+    assert.equal(await save2Task, true);
+
+    resolveGetA([old2K]);
+    assert.equal(await save1Task, true);
+    assert.deepEqual(m1b.resourceRows.map((r) => r.title), ['Old'], 'P2-R32-01(1b): stale GET A fenced');
+
+    await m1b.listResources('inbox'); // rejects, advancing resourceListSeq without committedResourceEpoch
+    resolveGetB([]); // succeeds, discarded by resourceListSeq
+    await searchBTask;
+    assert.equal(filteredCalls, 4, 'P2-R32-01(1b): discarded successful GET B triggers recovery GET C');
+    assert.equal(saveCalls, 2);
+    assert.equal(m1b.knowledge[0]?.title, 'New');
+    assert.equal(m1b.selected.title, 'New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New']);
+    assert.deepEqual(m1b.resourceRows, []);
+  } finally {
+    stopClientTimers(m1b);
+  }
+
+  // Case 2: GET A resolves BEFORE save #2 completes unfiltered refresh
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const old2K = makeK('k-1', 'Old2');
+    const newK = makeK('k-1', 'New');
+    let unfilteredCalls = 0;
+    let filteredCalls = 0;
+    let resolveGetA;
+    let rejectGetB;
+    let resolveSave2Unfiltered;
+    const archiveCalls = [];
+    m2.repo = () => ({
+      save: async () => {},
+      inbox: () => Promise.reject(new Error('inbox_down')),
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveGetA = r; });
+          if (filteredCalls === 3) return new Promise((_r, rej) => { rejectGetB = rej; });
+          return Promise.resolve([]);
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        if (unfilteredCalls === 2) return Promise.resolve([old2K]);
+        return new Promise((r) => { resolveSave2Unfiltered = r; });
+      }
+    });
+    await m2.listResources('knowledge');
+    m2.selected = oldK;
+    const origIndex = m2.indexKnowledgeArchive.bind(m2);
+    m2.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m2.searchKnowledge('Old');
+    await m2.listResources('inbox');
+
+    const save1Task = m2.saveResource(oldK, 'Old2', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const save2Task = m2.saveResource(old2K, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const searchBTask = m2.searchKnowledge('Old');
+
+    resolveGetA([old2K]);
+    assert.equal(await save1Task, true);
+    assert.equal(filteredCalls, 3, 'P2-R32-01(2): fenced GET A causes zero stray GET');
+    assert.deepEqual(m2.resourceRows.map((r) => r.title), ['Old']);
+
+    resolveSave2Unfiltered([newK]);
+    assert.equal(await save2Task, true);
+    assert.equal(filteredCalls, 3, 'P2-R32-01(2): save #2 delegates to GET B without extra GET');
+
+    rejectGetB(new Error('get_b_down'));
+    await searchBTask;
+    assert.equal(filteredCalls, 4, 'P2-R32-01(2): recovery GET C runs after GET B rejects');
+    assert.equal(m2.knowledge[0]?.title, 'New');
+    assert.equal(m2.selected.title, 'New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New']);
+    assert.deepEqual(m2.resourceRows, []);
+  } finally {
+    stopClientTimers(m2);
+  }
+
+  // Case 3: Symmetric unfiltered cache mirror
+  const m3 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const old2K = makeK('k-1', 'Old2');
+    const newK = makeK('k-1', 'New');
+    let unfilteredCalls = 0;
+    let filteredCalls = 0;
+    let resolveSave2Filtered;
+    let resolveU1;
+    let rejectU2;
+    const archiveCalls = [];
+    m3.repo = () => ({
+      save: async () => {},
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return Promise.resolve([]);
+          if (filteredCalls === 3) return new Promise((r) => { resolveSave2Filtered = r; });
+          return Promise.resolve([]);
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        if (unfilteredCalls === 2) return new Promise((r) => { resolveU1 = r; });
+        if (unfilteredCalls === 3) return new Promise((_r, rej) => { rejectU2 = rej; });
+        return Promise.resolve([newK]);
+      }
+    });
+    await m3.listResources('knowledge');
+    m3.selected = oldK;
+    const origIndex = m3.indexKnowledgeArchive.bind(m3);
+    m3.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m3.searchKnowledge('Old');
+
+    const save1Task = m3.saveResource(oldK, 'Old2', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(unfilteredCalls, 2, 'P2-R32-01(3): save #1 bg unfiltered GET U1 held');
+
+    const save2Task = m3.saveResource(old2K, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const clearU2Task = m3.searchKnowledge('');
+    resolveSave2Filtered([]);
+    assert.equal(await save2Task, true, 'P2-R32-01(3): save #2 delegates unfiltered recovery to GET U2');
+    assert.equal(unfilteredCalls, 3);
+
+    resolveU1([old2K]);
+    assert.equal(await save1Task, true);
+    assert.notEqual(m3.knowledge[0]?.title, 'Old2', 'P2-R32-01(3): fenced U1 cannot commit Old2');
+    assert.equal(archiveCalls.some((snap) => snap.includes('Old2')), false, 'P2-R32-01(3): archive never receives Old2');
+
+    rejectU2(new Error('u2_down'));
+    await clearU2Task;
+    assert.equal(unfilteredCalls, 4, 'P2-R32-01(3): recovery GET U3 runs after U2 rejects');
+    assert.equal(m3.knowledge[0]?.title, 'New');
+    assert.equal(m3.selected.title, 'New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New']);
+    assert.deepEqual(m3.resourceRows, []);
+  } finally {
+    stopClientTimers(m3);
+  }
+
+  // Case 4: deleteResource taking over save #1's delegated filtered recovery
+  const m4 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aOld = makeK('k-a', 'aOld');
+    const aNew = makeK('k-a', 'aNew');
+    const bRow = makeK('k-b', 'B');
+    let saved = false;
+    let deleted = false;
+    let filteredCalls = 0;
+    let resolveGetA;
+    let resolveGetB;
+    const archiveCalls = [];
+    m4.repo = () => ({
+      save: async () => { saved = true; },
+      remove: async () => { deleted = true; },
+      inbox: () => Promise.reject(new Error('inbox_down')),
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([aOld, bRow]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveGetA = r; });
+          if (filteredCalls === 3) return new Promise((r) => { resolveGetB = r; });
+          return Promise.resolve([aNew]);
+        }
+        if (deleted) return Promise.resolve([aNew]);
+        return Promise.resolve(saved ? [aNew, bRow] : [aOld, bRow]);
+      }
+    });
+    await m4.listResources('knowledge');
+    m4.selected = aOld;
+    const origIndex = m4.indexKnowledgeArchive.bind(m4);
+    m4.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m4.searchKnowledge('A');
+
+    const save1Task = m4.saveResource(aOld, 'aNew', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const searchBTask = m4.searchKnowledge('A');
+    resolveGetA([aNew, bRow]);
+    assert.equal(await save1Task, true, 'P2-R32-01(4): save #1 delegates filtered recovery to GET B');
+    assert.equal(filteredCalls, 3);
+
+    await m4.listResources('inbox'); // rejected -> activeResourceListKind = 'inbox'
+    assert.equal(await m4.deleteResource(bRow), true, 'P2-R32-01(4): deleteResource takes over delegated filtered recovery');
+    assert.equal(filteredCalls, 4, 'P2-R32-01(4): deleteResource revalidates committed filtered search');
+
+    resolveGetB([aNew, bRow]); // stale pre-delete GET B must be discarded
+    await searchBTask;
+    assert.equal(filteredCalls, 4, 'P2-R32-01(4): stale GET B triggers zero extra GET');
+    assert.deepEqual(m4.resourceRows.map((r) => r.title), ['aNew']);
+    assert.deepEqual(m4.knowledge.map((r) => r.title), ['aNew']);
+    assert.equal(m4.selected.title, 'aNew');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['aNew']);
+  } finally {
+    stopClientTimers(m4);
+  }
+});
