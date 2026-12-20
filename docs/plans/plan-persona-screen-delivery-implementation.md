@@ -355,7 +355,8 @@ In `scripts/release/check_bundle_privacy.py`, widen the program pattern in `is_p
 
 Add a case to `scripts/release/test_check_bundle_privacy.py` that asserts
 `is_public_go_archive_member("persona-screen-windows-amd64.exe")` is true (follow the file's existing import and
-case style), then run that file with unittest the way its own header documents.
+case style), then run:
+`python3 scripts/release/test_check_bundle_privacy.py`
 Expected: OK.
 
 - [ ] **Step 7: commit**
@@ -575,6 +576,13 @@ In `server/internal/node/screenport/media.go`, add to the `Media` interface:
 	// InstallHelper answers screen.helper_install: download the release's helper for this computer, verify it and
 	// install it in the helper copy directory.
 	InstallHelper(ctx context.Context, params json.RawMessage) (any, error)
+```
+
+Every implementation of `Media` must gain the method or the node package stops compiling. Add it to the existing
+fake in `server/internal/node/screenlink_test.go`:
+
+```go
+func (m *fakeLinkMedia) InstallHelper(context.Context, json.RawMessage) (any, error) { return nil, nil }
 ```
 
 - [ ] **Step 4: let the preflight cache be dropped**
@@ -1107,6 +1115,7 @@ package screenport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"testing"
 
@@ -1143,7 +1152,7 @@ func TestScreenMethodWithoutTheModuleKeepsTheUnavailableErrors(t *testing.T) {
 	for method, code := range map[string]string{"screen.dial": "video_unavailable", "screen.phone": "unavailable", "screen.helper_install": "video_unavailable"} {
 		_, err := ScreenMethod(nil, method, context.Background(), nil)
 		var re *rpc.Error
-		if !errorsAs(err, &re) || re.Code != code {
+		if !errors.As(err, &re) || re.Code != code {
 			t.Fatalf("%s: err = %v, want code %s", method, err, code)
 		}
 	}
@@ -1155,9 +1164,6 @@ func TestScreenMethodRefusesAnUnknownMethod(t *testing.T) {
 	}
 }
 ```
-
-In that file, use `errors.As` directly (import `errors`) rather than a helper; the helper name `errorsAs` above is
-only a placeholder for readability and must not be invented.
 
 - [ ] **Step 2: run it and watch it fail**
 
@@ -1233,6 +1239,11 @@ func (n *Node) screenMethod(ctx context.Context, method string, params json.RawM
 
 Remove the now-unused `rpc` import from `modules.go` if nothing else in that file uses it.
 
+In `server/internal/node/screenlink_test.go`, update the three call sites that used the removed methods:
+`r.n.screenDial(context.Background(), body)` and `n.screenDial(context.Background(), body)` become
+`n.screenMethod(context.Background(), "screen.dial", body)`; `n.screenPhone(context.Background(), body)` becomes
+`n.screenMethod(context.Background(), "screen.phone", body)`.
+
 - [ ] **Step 5: run the tests**
 
 Run: `go test ./internal/node/screenport/ ./internal/node/ -run 'ScreenMethod|Screen|Desktop'`
@@ -1283,6 +1294,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/update"
@@ -1423,8 +1435,21 @@ func TestHubBacksOffAfterAFailure(t *testing.T) {
 }
 ```
 
-The tests use the manager constructor the existing `desktop_test.go` uses; if its helper is named differently, follow
-that file's name rather than inventing one.
+func TestHubSkipsTheHelperWhenTheModuleIsOff(t *testing.T) {
+	h := newTestManagerWithModules(t, moduleswitch.Off("screen-share"))
+	h.opts.Devices = fakeHelperSource{file: currentHelperFile()}
+	answer := &proto.Desktop{VNC: true, Port: 5900, ScreenVideo: &proto.ScreenVideo{Version: 1}}
+	m, installs := helperNode(t, h, "w6", answer, nil)
+
+	h.refreshDesktop(context.Background(), m)
+	if installs() != 0 || m.screenHelperView().State != "" {
+		t.Fatalf("installs = %d, view = %+v", installs(), m.screenHelperView())
+	}
+}
+```
+
+The test helpers are the ones `desktop_test.go` uses (`newTestManager`, `newMachine`); the module-off test uses
+`newTestManagerWithModules` from `server/internal/extmgr/harness_test.go`.
 
 - [ ] **Step 2: run them and watch them fail**
 
