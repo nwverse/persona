@@ -9,6 +9,7 @@ package local
 
 import (
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -117,5 +118,19 @@ func TestUnixModeKeepsSpecialBits(t *testing.T) {
 	}
 	if m := fileinfo.UnixMode(os.ModeSetgid | 0o640); m != 0o2640 {
 		t.Fatalf("mode %o, want 2640", m)
+	}
+}
+
+// TestMachineDriveRootsFromWindowsList is migrated verbatim from node
+// machine_files_test.go; it pins the NUL-separated UTF-16 drive-list decode.
+func TestMachineDriveRootsFromWindowsList(t *testing.T) {
+	raw := []uint16{'c', ':', '\\', 0, 'D', ':', '/', 0, 'C', ':', 0, 0}
+	got := machinefile.DriveRootsFromUTF16(raw)
+	want := []string{`C:\`, `D:\`}
+	if !slices.Equal(got, want) {
+		t.Fatalf("drive roots = %v, want %v", got, want)
+	}
+	if got := machinefile.DriveRootsFromUTF16([]uint16{0}); got != nil {
+		t.Fatalf("empty list = %v", got)
 	}
 }
