@@ -417,10 +417,7 @@ func TestCodexDesktopHeldDeliveryFailureReplacesQueuedSuccess(t *testing.T) {
 				t.Cleanup(func() { codexdesktop.HoldMax = max })
 			}
 			thread := codexDesktopQueue.thread(src)
-			thread.SeedHeld([]codexdesktop.Message{
-				codexdesktop.NewMessage("", "held", nil, clientID, ""),
-				codexdesktop.NewMessage("", "also held", nil, secondID, ""),
-			}, true)
+			thread.SeedHeld([]codexdesktop.Message{codexdesktop.NewMessage("", "held", nil, clientID, ""), codexdesktop.NewMessage("", "also held", nil, secondID, "")}, true)
 			if err := n.execution().Deliveries().Once(clientID, func() error { return nil }); err != nil {
 				t.Fatal(err)
 			}
