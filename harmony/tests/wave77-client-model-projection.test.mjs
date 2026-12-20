@@ -2242,7 +2242,8 @@ test('P2-R17-01, P2-R17-02, P2-R17-03: saveKnowledge cross-view refresh, superse
         }
         unfilteredCalls++;
         if (unfilteredCalls === 1) return Promise.resolve([k1]);
-        return new Promise((r) => { resolveHeldBg = r; });
+        if (unfilteredCalls === 2) return new Promise((r) => { resolveHeldBg = r; });
+        return Promise.resolve([]);
       }
     });
     await mDelCache.listResources('knowledge');
@@ -2360,5 +2361,106 @@ test('P2-R18-01 & P2-R18-02: clearing search updates unfiltered cache/selected a
     assert.equal(mThree.selected.title, 'New', 'P2-R18-02: stale GET A cannot overwrite selected');
   } finally {
     stopClientTimers(mThree);
+  }
+});
+
+test('P2-R19-01 & P2-R19-02: filtered search never writes archive and filtered delete replaces invalidated unfiltered cache read', async () => {
+  const makeK = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'knowledge');
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // P2-R19-01: Held filtered search must NOT overwrite archive indexed by newer unfiltered refresh
+  const mArch = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    const archiveCalls = [];
+    const origIndex = mArch.indexKnowledgeArchive.bind(mArch);
+    mArch.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    let resolveFiltered;
+    mArch.repo = () => ({
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) return new Promise((r) => { resolveFiltered = r; });
+        return Promise.resolve([newK]);
+      }
+    });
+    mArch.selected = oldK;
+    const searchTask = mArch.searchKnowledge('Old');
+    await mArch.refreshUnfilteredKnowledgeCache(mArch.generation, mArch.scope(), mArch.target(), mArch.knowledgeKind);
+    assert.deepEqual(archiveCalls, [['New']], 'P2-R19-01: unfiltered refresh writes [New] to archive');
+    resolveFiltered([oldK]);
+    await searchTask;
+    assert.equal(mArch.resourceRows[0]?.title, 'Old', 'P2-R19-01: foreground resourceRows receives filtered [Old]');
+    assert.deepEqual(archiveCalls, [['New']], 'P2-R19-01: filtered search must never write to archive');
+    assert.equal(mArch.knowledge[0]?.title, 'New', 'P2-R19-01: knowledge cache remains New');
+    assert.equal(mArch.selected.title, 'New', 'P2-R19-01: selected remains New');
+  } finally {
+    stopClientTimers(mArch);
+  }
+
+  // P2-R19-02: Filtered delete invalidating an unrelated in-flight unfiltered save refresh schedules replacement read
+  const mReplace = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aOld = makeK('k-a', 'A-old');
+    const aNew = makeK('k-a', 'A-new');
+    const bRow = makeK('k-b', 'B');
+    let savedA = false;
+    let deletedB = false;
+    let resolveHeldBg;
+    let postSetupUnfiltered = 0;
+    let setupDone = false;
+    const archiveCalls = [];
+    const seenSearch = [];
+    mReplace.repo = () => ({
+      save: async () => { savedA = true; },
+      remove: async () => { deletedB = true; },
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          seenSearch.push(query);
+          return Promise.resolve(savedA ? [aNew] : [aOld]);
+        }
+        if (!setupDone) return Promise.resolve([aOld, bRow]);
+        postSetupUnfiltered++;
+        if (postSetupUnfiltered === 1) return new Promise((r) => { resolveHeldBg = r; });
+        return Promise.resolve(deletedB ? [aNew] : [aNew, bRow]);
+      }
+    });
+    await mReplace.listResources('knowledge');
+    setupDone = true;
+    mReplace.selected = aOld;
+    await mReplace.searchKnowledge('A');
+    assert.equal(mReplace.resourceRows[0]?.title, 'A-old');
+
+    const origIndex = mReplace.indexKnowledgeArchive.bind(mReplace);
+    mReplace.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+
+    const saveATask = mReplace.saveResource(aOld, 'A-new', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(postSetupUnfiltered, 1, 'P2-R19-02: saveA background unfiltered GET must be in flight');
+
+    assert.equal(await mReplace.deleteResource(bRow), true);
+    assert.equal(postSetupUnfiltered, 2, 'P2-R19-02: deleteResource must schedule replacement unfiltered GET');
+    assert.deepEqual(mReplace.knowledge.map((r) => r.title), ['A-new'], 'P2-R19-02: knowledge cache updated to [A-new] without B');
+    assert.equal(mReplace.selected.title, 'A-new', 'P2-R19-02: selected updated to A-new');
+    assert.deepEqual(mReplace.resourceRows.map((r) => r.title), ['A-new'], 'P2-R19-02: active filtered search projection preserved');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['A-new'], 'P2-R19-02: final archive snapshot is [A-new]');
+    assert.equal(seenSearch.every((q) => q === 'A'), true, 'P2-R19-02: search filter stayed A');
+
+    // Release saveA's invalidated pre-delete GET [A-new, B] -> fenced, cannot resurrect B
+    resolveHeldBg([aNew, bRow]);
+    assert.equal(await saveATask, true);
+    assert.deepEqual(mReplace.knowledge.map((r) => r.title), ['A-new'], 'P2-R19-02: invalidated GET cannot resurrect B');
+    assert.equal(mReplace.selected.title, 'A-new', 'P2-R19-02: selected remains A-new');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['A-new'], 'P2-R19-02: archive remains [A-new]');
+  } finally {
+    stopClientTimers(mReplace);
   }
 });

@@ -1465,6 +1465,7 @@ export class ClientModel {
   private resourceListBusy: boolean = false;
   private activeKnowledgeSearchQuery: string | undefined = undefined;
   private knowledgeCacheSeq: number = 0;
+  private knowledgeCacheInFlight: number = 0;
   private selectedRefreshSeq: number = 0;
   @Trace detail: string = '';
   @Trace hasMoreMessages: boolean = false;
@@ -8266,9 +8267,17 @@ export class ClientModel {
       } else {
         const kKind = this.knowledgeKind;
         const kSeq = kind === 'knowledge' ? ++this.knowledgeCacheSeq : 0;
-        const rows = kind === 'knowledge' ? await this.repo().knowledge(kKind) : await this.repo().inbox();
+        let rows: ResourceRow[];
         if (kind === 'knowledge') {
+          this.knowledgeCacheInFlight++;
+          try {
+            rows = await this.repo().knowledge(kKind);
+          } finally {
+            this.knowledgeCacheInFlight = Math.max(0, this.knowledgeCacheInFlight - 1);
+          }
           this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kKind, kSeq);
+        } else {
+          rows = await this.repo().inbox();
         }
         if (!this.owns(generation, scope) || this.resourceListSeq !== listSeq) return;
         if (kind === 'knowledge' && this.knowledgeKind !== kKind) return;
@@ -8326,12 +8335,15 @@ export class ClientModel {
   }
   private async refreshUnfilteredKnowledgeCache(generation: number, scope: string, target: string, kind: string): Promise<ResourceRow[]> {
     const kSeq = ++this.knowledgeCacheSeq;
+    this.knowledgeCacheInFlight++;
     try {
       const rows = await this.repo().knowledge(kind);
       return this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kind, kSeq) ? rows : [];
     } catch (error) {
       if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error);
       return [];
+    } finally {
+      this.knowledgeCacheInFlight = Math.max(0, this.knowledgeCacheInFlight - 1);
     }
   }
   private async reconcileAfterSave(row: ResourceRow, generation: number, scope: string, target: string): Promise<void> {
@@ -8373,7 +8385,9 @@ export class ClientModel {
     try {
       const repo = this.repo(); await repo.remove(row);
       if (!this.owns(generation, scope)) return false;
+      let needsKnowledgeCacheReplacement = false;
       if (row.kind === 'knowledge') {
+        needsKnowledgeCacheReplacement = this.knowledgeCacheInFlight > 0;
         this.knowledgeCacheSeq++;
         this.knowledge = this.knowledge.filter((item: ResourceRow) => item.key() !== row.key());
         this.indexKnowledgeArchive(this.knowledge, this.knowledgeKind);
@@ -8381,6 +8395,13 @@ export class ClientModel {
         this.inbox = this.inbox.filter((item: ResourceRow) => item.key() !== row.key());
       }
       await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
+      if (needsKnowledgeCacheReplacement && this.owns(generation, scope)) {
+        const unfilteredActive = (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
+          this.activeKnowledgeSearchQuery === undefined;
+        if (!unfilteredActive) {
+          await this.refreshUnfilteredKnowledgeCache(generation, scope, target, this.knowledgeKind);
+        }
+      }
       return this.owns(generation, scope) && this.target() === target;
     } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); return false; }
   }
@@ -9362,6 +9383,7 @@ export class ClientModel {
     const kSeq = isUnfiltered ? ++this.knowledgeCacheSeq : 0;
     this.activeResourceListKind = 'knowledge';
     this.activeKnowledgeSearchQuery = isUnfiltered ? undefined : query;
+    if (isUnfiltered) this.knowledgeCacheInFlight++;
     try {
       const repo = this.repo(), rows = await repo.knowledge(kind, query);
       if (isUnfiltered) {
@@ -9369,11 +9391,13 @@ export class ClientModel {
       }
       if (this.owns(generation, scope) && this.knowledgeKind === kind && this.resourceListSeq === listSeq) {
         this.resourceRows = rows;
-        if (!isUnfiltered) this.indexKnowledgeArchive(rows, kind);
       }
     } catch (error) {
       if (this.owns(generation, scope) && this.knowledgeKind === kind && this.resourceListSeq === listSeq) this.failure(error as Error);
     } finally {
+      if (isUnfiltered) {
+        this.knowledgeCacheInFlight = Math.max(0, this.knowledgeCacheInFlight - 1);
+      }
       if (this.owns(generation, scope) && this.resourceListSeq === listSeq && this.resourceListBusy) {
         this.resourceListBusy = false;
         this.busy = false;
