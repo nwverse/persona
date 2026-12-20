@@ -10,28 +10,28 @@ import (
 	"pgregory.net/rapid"
 )
 
-// TestRapidW10C1PruneCleanPrefixInvariant generates arbitrary clean turn
+// TestRapidPruneCleanPrefixInvariant generates arbitrary clean turn
 // prefixes followed by a synthetic overflow or refusal tail and proves both
 // pruners cut exactly back to the last clean turn: the clean prefix survives
 // byte-for-byte, no synthetic entry remains, and the file keeps a trailing
 // newline. This is the property behind the hand-written boundary tables.
-func TestRapidW10C1PruneCleanPrefixInvariant(t *testing.T) {
+func TestRapidPruneCleanPrefixInvariant(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		kind := rapid.IntRange(0, 1).Draw(rt, "kind")
 		cleanTurns := rapid.IntRange(1, 6).Draw(rt, "cleanTurns")
 		var prefixLines []string
 		for i := 0; i < cleanTurns; i++ {
 			text := rapid.StringMatching(`[a-z ]{1,40}`).Draw(rt, "cleanText")
-			prefixLines = append(prefixLines, cleanTurn("c"+itoaW10(i)+text)...)
+			prefixLines = append(prefixLines, cleanTurn("c"+rapidItoa(i)+text)...)
 		}
 		prefix := strings.Join(prefixLines, "\n") + "\n"
 
 		var poisonedLines []string
 		if kind == 0 {
 			prompt := rapid.StringMatching(`[a-z ]{0,60}`).Draw(rt, "overflowPrompt")
-			poisonedLines = overflowTurnLines("ov"+itoaW10(cleanTurns), prompt, overflowFixtureText, true)
+			poisonedLines = overflowTurnLines("ov"+rapidItoa(cleanTurns), prompt, overflowFixtureText, true)
 		} else {
-			poisonedLines = refusalTurnLines("rf" + itoaW10(cleanTurns))
+			poisonedLines = refusalTurnLines("rf" + rapidItoa(cleanTurns))
 		}
 		full := prefix + strings.Join(poisonedLines, "\n") + "\n"
 
@@ -65,17 +65,17 @@ func TestRapidW10C1PruneCleanPrefixInvariant(t *testing.T) {
 	})
 }
 
-// TestRapidW10C1PruneCleanOnlyNeverMutates generates transcripts with no
+// TestRapidPruneCleanOnlyNeverMutates generates transcripts with no
 // synthetic terminal failure and asserts both pruners report untouched and
 // leave the bytes exactly as written.
-func TestRapidW10C1PruneCleanOnlyNeverMutates(t *testing.T) {
+func TestRapidPruneCleanOnlyNeverMutates(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		kind := rapid.IntRange(0, 1).Draw(rt, "kind")
 		turns := rapid.IntRange(1, 5).Draw(rt, "turns")
 		var lines []string
 		for i := 0; i < turns; i++ {
 			text := rapid.StringMatching(`[a-z ]{1,30}`).Draw(rt, "text")
-			lines = append(lines, cleanTurn("k"+itoaW10(i)+text)...)
+			lines = append(lines, cleanTurn("k"+rapidItoa(i)+text)...)
 		}
 		body := strings.Join(lines, "\n") + "\n"
 		path := filepath.Join(t.TempDir(), "clean.jsonl")
@@ -105,7 +105,7 @@ func TestRapidW10C1PruneCleanOnlyNeverMutates(t *testing.T) {
 	})
 }
 
-func itoaW10(i int) string {
+func rapidItoa(i int) string {
 	if i == 0 {
 		return "0"
 	}
