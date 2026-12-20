@@ -50,7 +50,7 @@ func (h *browserTestHost) RealPath(path string) (string, error) {
 }
 
 func (h *browserTestHost) IsPathGuardError(error) bool { return false }
-func (h *browserTestHost) IsLinkLoopError(error) bool { return false }
+func (h *browserTestHost) IsLinkLoopError(error) bool  { return false }
 
 func (h *browserTestHost) OffLimitsResolved(real string) error {
 	if h.offLimits != nil {
@@ -60,7 +60,7 @@ func (h *browserTestHost) OffLimitsResolved(real string) error {
 }
 
 func (h *browserTestHost) ExplainDenied(path string, err error) error { return err }
-func (h *browserTestHost) ExplainRename(_ string, err error) error   { return err }
+func (h *browserTestHost) ExplainRename(_ string, err error) error    { return err }
 
 func (h *browserTestHost) StatSafe(path string) (string, os.FileInfo, error) {
 	real, err := h.RealPath(path)

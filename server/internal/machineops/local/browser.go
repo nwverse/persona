@@ -111,7 +111,9 @@ func (e *BrowserEngine) BuildEntry(displayPath, canonicalPath, rootPath string, 
 }
 
 // ProtectedEntry exposes the protected-path classifier to the node shells/tests.
-func (e *BrowserEngine) ProtectedEntry(canonical string) bool { return e.machineProtectedEntry(canonical) }
+func (e *BrowserEngine) ProtectedEntry(canonical string) bool {
+	return e.machineProtectedEntry(canonical)
+}
 
 // UploadRegistry is the zero-record alias for the open-upload session registry.
 // The concrete registry has only unexported fields, so the alias adds no

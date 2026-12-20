@@ -50,7 +50,9 @@ func (h browserHost) IsHome(p string) bool { return isHome(p, h.n.home) }
 
 func (h browserHost) IsManagerDir(dir string) bool { return isManagerDir(dir) }
 
-func (h browserHost) HasProtectedDescendant(real string) bool { return h.n.hasProtectedDescendant(real) }
+func (h browserHost) HasProtectedDescendant(real string) bool {
+	return h.n.hasProtectedDescendant(real)
+}
 
 func (h browserHost) InDataDirs(p string) []string { return h.n.inDataDirs(p) }
 
@@ -206,7 +208,9 @@ func trimLeadingPartialRune(b []byte) []byte { return machinefile.TrimLeadingPar
 
 func sha256HexBytes(b []byte) string { return machinefile.SHA256HexBytes(b) }
 
-func validateMachineEntryName(name string) (string, error) { return machinefile.ValidateEntryName(name) }
+func validateMachineEntryName(name string) (string, error) {
+	return machinefile.ValidateEntryName(name)
+}
 
 func validateMachineEntryNameForOS(name string, isWin bool) (string, error) {
 	return machinefile.ValidateEntryNameForOS(name, isWin)
@@ -218,7 +222,7 @@ func validateMachineUTF8Text(path string, data []byte) error {
 
 func dataSecretAncestor(rel string) bool { return machinefile.DataSecretAncestor(rel) }
 
-func machineBinaryError(msg string) error  { return machinefile.BinaryError(msg) }
+func machineBinaryError(msg string) error   { return machinefile.BinaryError(msg) }
 func machineTooLargeError(msg string) error { return machinefile.TooLargeError(msg) }
 func machineNotEmptyError() error           { return machinefile.NotEmptyError() }
 

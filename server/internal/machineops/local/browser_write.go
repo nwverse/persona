@@ -411,4 +411,3 @@ func (e *BrowserEngine) Delete(req proto.MachineFileDeleteRequest) (*proto.Machi
 		Deleted:       true,
 	}, nil
 }
-
