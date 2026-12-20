@@ -78,6 +78,18 @@ func (f *memoryMethodFixture) caller(id string) *fakeMemoryMethodCaller {
 	return c
 }
 
+func (f *memoryMethodFixture) replaceRuntime(id string) *hubExtension {
+	runtime := &hubExtension{id: id}
+	ps := f.manager.extensions
+	ps.mu.Lock()
+	if ps.byID == nil {
+		ps.byID = map[string]*hubExtension{}
+	}
+	ps.byID[id] = runtime
+	ps.mu.Unlock()
+	return runtime
+}
+
 func memorySourceManifest(_, methods string) string {
 	if methods == "" {
 		return `{"memory_sources":[{"id":"contribution-a","name":"Memory A"}]}`
@@ -108,7 +120,7 @@ func validBriefParams() wire.MemoryTensionBriefParams {
 
 func validFeedbackParams() wire.MemoryLedgerFeedbackParams {
 	return wire.MemoryLedgerFeedbackParams{
-		BatchID: "batch-a", SessionID: "session-a", Trigger: "topic_close", EmittedAt: "2026-12-20T12:00:00Z",
+		BatchID: "batch-001", SessionID: "session-a", Trigger: "topic_close", EmittedAt: "2026-12-20T12:00:00Z",
 		Auth: wire.MemoryFeedbackAuth{ActorRole: "system", OriginType: "auto_compact", HubVerified: false},
 		Events: []wire.MemoryLedgerFeedbackEvent{{
 			IdempotencyKey: "key-a", EventType: "negative_transfer", Domain: "general", RecordedAt: "2026-12-20T12:00:00Z",
@@ -373,5 +385,323 @@ func TestMemorySourceMethodsManifestValidation(t *testing.T) {
 	source.Methods = []string{"ledger_feedback"}
 	if !source.SupportsMethod(extension.MemorySourceLedgerFeedbackMethod) || source.SupportsMethod(extension.MemorySourceTensionBriefMethod) {
 		t.Fatalf("declared methods not honored: %+v", source)
+	}
+}
+
+func TestMemoryMethodCacheRejectsZeroGenerationAndRuntimeCollision(t *testing.T) {
+	tracker := &memorySourcesTracker{}
+	runtimeA := &hubExtension{id: "provider-a"}
+	runtimeB := &hubExtension{id: "provider-a"}
+	target := memoryMethodTarget{extension: "provider-a", runtime: runtimeA, generation: 1}
+	tracker.rememberMethod(target, extwire.MethodMemoryTensionBrief, false, true)
+	if got := tracker.cachedMethod(runtimeA, "provider-a", extwire.MethodMemoryTensionBrief, 1); !got.unknown {
+		t.Fatalf("same runtime/generation was not cached: %+v", got)
+	}
+	if got := tracker.cachedMethod(runtimeB, "provider-a", extwire.MethodMemoryTensionBrief, 1); got.unknown {
+		t.Fatal("a replacement runtime reused the old negative cache")
+	}
+	tracker.dropExtension("provider-a")
+	if got := tracker.cachedMethod(runtimeA, "provider-a", extwire.MethodMemoryTensionBrief, 1); got.unknown {
+		t.Fatal("dropExtension did not clear the method cache")
+	}
+
+	zero := memoryMethodTarget{extension: "provider-a", runtime: runtimeA}
+	tracker.rememberMethod(zero, extwire.MethodMemoryTensionBrief, false, true)
+	if got := tracker.cachedMethod(runtimeA, "provider-a", extwire.MethodMemoryTensionBrief, 0); got.unknown || got.supported {
+		t.Fatalf("generation zero read returned cache state: %+v", got)
+	}
+	if len(tracker.methodCache) != 0 {
+		t.Fatalf("generation zero write populated %d entries", len(tracker.methodCache))
+	}
+
+	for i := 0; i < memoryMethodCacheMost+64; i++ {
+		tracker.rememberMethod(memoryMethodTarget{extension: fmt.Sprintf("provider-%d", i), generation: 1},
+			extwire.MethodMemoryTensionBrief, false, true)
+	}
+	tracker.methodMu.Lock()
+	size := len(tracker.methodCache)
+	tracker.methodMu.Unlock()
+	if size > memoryMethodCacheMost {
+		t.Fatalf("method cache grew to %d above %d", size, memoryMethodCacheMost)
+	}
+}
+
+func TestMemoryTensionBriefTransientFailuresDoNotPoisonCache(t *testing.T) {
+	cases := []struct {
+		name  string
+		first func(context.Context) (json.RawMessage, error)
+	}{
+		{name: "transport EOF", first: func(context.Context) (json.RawMessage, error) { return nil, errors.New("transport eof") }},
+		{name: "malformed JSON", first: func(context.Context) (json.RawMessage, error) { return json.RawMessage(`{"analogies":`), nil }},
+		{name: "trailing JSON", first: func(context.Context) (json.RawMessage, error) {
+			return json.RawMessage(`{"analogies":[]} {}`), nil
+		}},
+		{name: "timeout", first: func(ctx context.Context) (json.RawMessage, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", `"tension_brief"`)})
+			caller := f.caller("provider-a")
+			attempts := 0
+			caller.handle = func(ctx context.Context, _ string, _ any) (json.RawMessage, error) {
+				attempts++
+				if attempts == 1 {
+					return tc.first(ctx)
+				}
+				return briefResult("off"), nil
+			}
+			params := validBriefParams()
+			params.BudgetMs = 30
+			if _, err := f.manager.MemoryTensionBrief(t.Context(), "", params); err == nil {
+				t.Fatal("first call unexpectedly succeeded")
+			}
+			if _, err := f.manager.MemoryTensionBrief(t.Context(), "", params); err != nil {
+				t.Fatalf("transient failure poisoned the next call: %v", err)
+			}
+			if attempts != 2 {
+				t.Fatalf("attempts = %d, want 2", attempts)
+			}
+		})
+	}
+}
+
+func TestMemoryTensionBriefRuntimeReplacementAndRollbackProbe(t *testing.T) {
+	f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", "")})
+	caller := f.caller("provider-a")
+	runtimeA := f.replaceRuntime("provider-a")
+	f.generation = 1
+	caller.handle = func(context.Context, string, any) (json.RawMessage, error) {
+		return nil, &rpc.Error{Code: buswire.CodeUnknownMethod, Message: "unknown method"}
+	}
+	if _, err := f.manager.MemoryTensionBrief(t.Context(), "", validBriefParams()); !errors.Is(err, ErrMemoryMethodUnknown) {
+		t.Fatal(err)
+	}
+	if _, err := f.manager.MemoryTensionBrief(t.Context(), "", validBriefParams()); !errors.Is(err, ErrMemoryMethodUnknown) {
+		t.Fatal(err)
+	}
+	if got := len(caller.snapshot()); got != 1 {
+		t.Fatalf("negative cache calls = %d, want 1", got)
+	}
+
+	runtimeB := f.replaceRuntime("provider-a")
+	caller.handle = func(_ context.Context, _ string, params any) (json.RawMessage, error) {
+		if params.(wire.MemoryTensionBriefParams).CurrentFork == memoryBriefProbeFork {
+			return briefResult("off"), nil
+		}
+		return briefResult("shadow"), nil
+	}
+	if _, err := f.manager.MemoryTensionBrief(t.Context(), "", validBriefParams()); err != nil {
+		t.Fatalf("replacement runtime did not retry: %v", err)
+	}
+	calls := caller.snapshot()
+	if len(calls) != 3 {
+		t.Fatalf("calls after replacement = %d, want probe and actual", len(calls))
+	}
+	if p := calls[1].params.(wire.MemoryTensionBriefParams); p.CurrentFork != memoryBriefProbeFork {
+		t.Fatalf("replacement runtime first call was not a clean probe: %+v", p)
+	}
+
+	f.replaceRuntime("provider-a")
+	caller.handle = func(context.Context, string, any) (json.RawMessage, error) {
+		return nil, &rpc.Error{Code: buswire.CodeUnknownMethod, Message: "unknown method"}
+	}
+	if _, err := f.manager.MemoryTensionBrief(t.Context(), "", validBriefParams()); !errors.Is(err, ErrMemoryMethodUnknown) {
+		t.Fatal(err)
+	}
+	calls = caller.snapshot()
+	if len(calls) != 4 {
+		t.Fatalf("rollback runtime calls = %d, want a fresh probe", len(calls))
+	}
+	if p := calls[3].params.(wire.MemoryTensionBriefParams); p.CurrentFork != memoryBriefProbeFork {
+		t.Fatalf("rollback bypassed the clean probe: %+v", p)
+	}
+	_ = runtimeA
+	_ = runtimeB
+}
+
+func TestMemoryTensionBriefGenerationAdvancesRecovery(t *testing.T) {
+	f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", `"tension_brief"`)})
+	caller := f.caller("provider-a")
+	caller.handle = func(context.Context, string, any) (json.RawMessage, error) {
+		return nil, &rpc.Error{Code: buswire.CodeUnknownMethod, Message: "unknown method"}
+	}
+	if _, err := f.manager.MemoryTensionBrief(t.Context(), "", validBriefParams()); !errors.Is(err, ErrMemoryMethodUnknown) {
+		t.Fatal(err)
+	}
+	f.generation++
+	caller.handle = func(context.Context, string, any) (json.RawMessage, error) { return briefResult("off"), nil }
+	if _, err := f.manager.MemoryTensionBrief(t.Context(), "", validBriefParams()); err != nil {
+		t.Fatalf("new generation did not recover: %v", err)
+	}
+}
+
+func TestMemoryTensionBriefProbeAndActualShareDeadline(t *testing.T) {
+	f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", "")})
+	caller := f.caller("provider-a")
+	var deadlines []time.Time
+	var budgets []int
+	caller.handle = func(ctx context.Context, _ string, params any) (json.RawMessage, error) {
+		deadline, _ := ctx.Deadline()
+		deadlines = append(deadlines, deadline)
+		budgets = append(budgets, params.(wire.MemoryTensionBriefParams).BudgetMs)
+		return briefResult("off"), nil
+	}
+	params := validBriefParams()
+	params.BudgetMs = 500
+	if _, err := f.manager.MemoryTensionBrief(t.Context(), "", params); err != nil {
+		t.Fatal(err)
+	}
+	if len(deadlines) != 2 || !deadlines[0].Equal(deadlines[1]) {
+		t.Fatalf("probe and actual deadlines differ: %v", deadlines)
+	}
+	if len(budgets) != 2 || budgets[1] > budgets[0] {
+		t.Fatalf("actual budget did not use the remaining time: %v", budgets)
+	}
+}
+
+func TestMemoryMethodRawResponseCapThroughRPC(t *testing.T) {
+	oversized := json.RawMessage(`{"analogies":[],"warnings":["` + strings.Repeat("x", memoryMethodMaxResponseByte) + `"]}`)
+	t.Run("brief", func(t *testing.T) {
+		f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", `"tension_brief"`)})
+		caller := f.caller("provider-a")
+		caller.handle = func(context.Context, string, any) (json.RawMessage, error) { return oversized, nil }
+		_, err := f.manager.MemoryTensionBrief(t.Context(), "", validBriefParams())
+		if !errors.Is(err, ErrMemoryResponseTooLarge) {
+			t.Fatalf("got %v, want response_too_large", err)
+		}
+	})
+	t.Run("feedback", func(t *testing.T) {
+		f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", `"ledger_feedback"`)})
+		caller := f.caller("provider-a")
+		caller.handle = func(context.Context, string, any) (json.RawMessage, error) { return oversized, nil }
+		_, err := f.manager.MemoryLedgerFeedback(t.Context(), "", validFeedbackParams())
+		if !errors.Is(err, ErrMemoryResponseTooLarge) {
+			t.Fatalf("got %v, want response_too_large", err)
+		}
+	})
+}
+
+func TestMemoryLedgerFeedbackTransientFailuresDoNotPoisonCache(t *testing.T) {
+	cases := []struct {
+		name    string
+		first   func(context.Context) (json.RawMessage, error)
+		timeout bool
+	}{
+		{name: "malformed", first: func(context.Context) (json.RawMessage, error) { return json.RawMessage(`{"batch_id":`), nil }},
+		{name: "trailing", first: func(context.Context) (json.RawMessage, error) {
+			return json.RawMessage(`{"batch_id":"batch-001"} {}`), nil
+		}},
+		{name: "timeout", timeout: true, first: func(ctx context.Context) (json.RawMessage, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", `"ledger_feedback"`)})
+			caller := f.caller("provider-a")
+			attempts := 0
+			caller.handle = func(ctx context.Context, _ string, params any) (json.RawMessage, error) {
+				attempts++
+				if attempts == 1 {
+					return tc.first(ctx)
+				}
+				return feedbackReceipt(string(params.(wire.MemoryLedgerFeedbackParams).BatchID)), nil
+			}
+			ctx := t.Context()
+			if tc.timeout {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 20*time.Millisecond)
+				defer cancel()
+			}
+			if _, err := f.manager.MemoryLedgerFeedback(ctx, "", validFeedbackParams()); err == nil {
+				t.Fatal("first call unexpectedly succeeded")
+			}
+			if _, err := f.manager.MemoryLedgerFeedback(t.Context(), "", validFeedbackParams()); err != nil {
+				t.Fatalf("transient failure poisoned the next call: %v", err)
+			}
+			if attempts != 2 {
+				t.Fatalf("attempts = %d, want 2", attempts)
+			}
+		})
+	}
+}
+
+func TestMemoryLedgerFeedbackUnknownCacheAndRuntimeReplacement(t *testing.T) {
+	f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", `"ledger_feedback"`)})
+	caller := f.caller("provider-a")
+	f.replaceRuntime("provider-a")
+	caller.handle = func(context.Context, string, any) (json.RawMessage, error) {
+		return nil, &rpc.Error{Code: buswire.CodeUnknownMethod, Message: "unknown method"}
+	}
+	if _, err := f.manager.MemoryLedgerFeedback(t.Context(), "", validFeedbackParams()); !errors.Is(err, ErrMemoryMethodUnknown) {
+		t.Fatal(err)
+	}
+	if _, err := f.manager.MemoryLedgerFeedback(t.Context(), "", validFeedbackParams()); !errors.Is(err, ErrMemoryMethodUnknown) {
+		t.Fatal(err)
+	}
+	if got := len(caller.snapshot()); got != 1 {
+		t.Fatalf("cached unknown made %d calls, want 1", got)
+	}
+	f.replaceRuntime("provider-a")
+	caller.handle = func(_ context.Context, _ string, params any) (json.RawMessage, error) {
+		return feedbackReceipt(string(params.(wire.MemoryLedgerFeedbackParams).BatchID)), nil
+	}
+	if _, err := f.manager.MemoryLedgerFeedback(t.Context(), "", validFeedbackParams()); err != nil {
+		t.Fatalf("replacement runtime did not retry: %v", err)
+	}
+	if got := len(caller.snapshot()); got != 2 {
+		t.Fatalf("calls after replacement = %d, want 2", got)
+	}
+}
+
+func TestMemoryMethodProviderSelectionAdditionalCases(t *testing.T) {
+	t.Run("two declared providers ambiguous", func(t *testing.T) {
+		f := newMemoryMethodFixture(t, map[string]string{
+			"provider-a": memorySourceManifest("provider-a", `"ledger_feedback"`),
+			"provider-b": memorySourceManifest("provider-b", `"ledger_feedback"`),
+		})
+		a, b := f.caller("provider-a"), f.caller("provider-b")
+		if _, err := f.manager.MemoryLedgerFeedback(t.Context(), "", validFeedbackParams()); !errors.Is(err, ErrMemoryProviderAmbiguous) {
+			t.Fatalf("got %v, want provider_ambiguous", err)
+		}
+		if len(a.snapshot()) != 0 || len(b.snapshot()) != 0 {
+			t.Fatal("ambiguous declared providers received a call")
+		}
+	})
+
+	t.Run("disabled and contribution id are not provider ids", func(t *testing.T) {
+		f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", `"ledger_feedback"`)})
+		caller := f.caller("provider-a")
+		if _, err := f.manager.MemoryLedgerFeedback(t.Context(), "contribution-a", validFeedbackParams()); !errors.Is(err, ErrMemoryProviderMissing) {
+			t.Fatalf("contribution id matched provider: %v", err)
+		}
+		if err := f.manager.extensions.reg.SetContribution(t.Context(), "provider-a", "memory_sources", "contribution-a", false, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.manager.MemoryLedgerFeedback(t.Context(), "provider-a", validFeedbackParams()); !errors.Is(err, ErrMemoryProviderMissing) {
+			t.Fatalf("disabled provider: got %v, want provider_unavailable", err)
+		}
+		if got := len(caller.snapshot()); got != 0 {
+			t.Fatalf("disabled/contribution-only provider received %d calls", got)
+		}
+	})
+}
+
+func TestMemoryLedgerFeedbackRejectsShortBatchBeforeCall(t *testing.T) {
+	f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", `"ledger_feedback"`)})
+	caller := f.caller("provider-a")
+	for _, batchID := range []string{"", "batch-a"} {
+		params := validFeedbackParams()
+		params.BatchID = wire.MemoryBatchID(batchID)
+		if _, err := f.manager.MemoryLedgerFeedback(t.Context(), "", params); !errors.Is(err, ErrMemoryRequestInvalid) {
+			t.Fatalf("batch %q: got %v, want request_invalid", batchID, err)
+		}
+	}
+	if got := len(caller.snapshot()); got != 0 {
+		t.Fatalf("invalid batch reached the provider %d times", got)
 	}
 }

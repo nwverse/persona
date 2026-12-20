@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -31,6 +32,7 @@ const (
 	memorySourceRefsMost     = 3
 	memorySourceRefBytesMost = 128
 	memoryFeedbackEventsMost = 32
+	memoryMethodCacheMost    = 256
 )
 
 // Transport outcomes are stable English codes that callers can match with errors.Is. They never contain request or
@@ -51,29 +53,67 @@ type memoryMethodCacheKey struct {
 }
 
 type memoryMethodCacheState struct {
+	runtime    *hubExtension
 	generation uint64
 	supported  bool
 	unknown    bool
 }
 
-func (t *memorySourcesTracker) cachedMethod(extension, method string, generation uint64) memoryMethodCacheState {
+func (t *memorySourcesTracker) cachedMethod(runtime *hubExtension, extension, method string, generation uint64) memoryMethodCacheState {
+	if generation == 0 {
+		return memoryMethodCacheState{}
+	}
 	t.methodMu.Lock()
 	defer t.methodMu.Unlock()
 	state := t.methodCache[memoryMethodCacheKey{extension: extension, method: method}]
-	if state.generation != generation {
+	if generation == 0 || state.runtime != runtime || state.generation != generation {
 		return memoryMethodCacheState{}
 	}
 	return state
 }
 
-func (t *memorySourcesTracker) rememberMethod(extension, method string, generation uint64, supported, unknown bool) {
+func (t *memorySourcesTracker) rememberMethod(target memoryMethodTarget, method string, supported, unknown bool) {
+	if target.generation == 0 {
+		return
+	}
 	t.methodMu.Lock()
 	defer t.methodMu.Unlock()
 	if t.methodCache == nil {
 		t.methodCache = make(map[memoryMethodCacheKey]memoryMethodCacheState)
 	}
-	t.methodCache[memoryMethodCacheKey{extension: extension, method: method}] = memoryMethodCacheState{
-		generation: generation, supported: supported, unknown: unknown,
+	key := memoryMethodCacheKey{extension: target.extension, method: method}
+	if _, exists := t.methodCache[key]; !exists && len(t.methodCache) >= memoryMethodCacheMost {
+		// The cache is only a best-effort downgrade memo. Evict one arbitrary entry rather than
+		// allowing process restarts or extension churn to grow it without bound.
+		for oldKey := range t.methodCache {
+			delete(t.methodCache, oldKey)
+			break
+		}
+	}
+	t.methodCache[key] = memoryMethodCacheState{
+		runtime: target.runtime, generation: target.generation, supported: supported, unknown: unknown,
+	}
+}
+
+// rememberCurrentMethod writes only while target still identifies the current runtime and process generation.
+// Test callers without a hub runtime use the injected procGeneration function and a nil runtime on both sides.
+func (ps *extensions) rememberCurrentMethod(target memoryMethodTarget, method string, supported, unknown bool) {
+	if ps.get(target.extension) != target.runtime {
+		return
+	}
+	if ps.memory.procGeneration(target.runtime) != target.generation {
+		return
+	}
+	ps.memory.rememberMethod(target, method, supported, unknown)
+}
+
+func (t *memorySourcesTracker) dropMethods(ids ...string) {
+	t.methodMu.Lock()
+	defer t.methodMu.Unlock()
+	for key := range t.methodCache {
+		if slices.Contains(ids, key.extension) {
+			delete(t.methodCache, key)
+		}
 	}
 }
 
@@ -81,6 +121,7 @@ type memoryMethodTarget struct {
 	extension    string
 	contribution string
 	declared     bool
+	runtime      *hubExtension
 	generation   uint64
 	caller       memoryCaller
 }
@@ -96,14 +137,14 @@ func (ps *extensions) memoryMethodTargets(provider, method string) ([]memoryMeth
 		if !src.On {
 			continue
 		}
-		if provider != "" && src.Extension != provider && src.Contribution != provider {
+		if provider != "" && src.Extension != provider {
 			continue
 		}
 		hp := ps.get(src.Extension)
 		var caller memoryCaller
 		if ps.memory.caller != nil {
 			caller = ps.memory.caller(src.Extension)
-		} else if hp != nil && hp.proc != nil {
+		} else if hp != nil && hp.proc != nil && hp.proc.Ready() {
 			caller = hp.proc
 		}
 		if caller == nil {
@@ -111,7 +152,7 @@ func (ps *extensions) memoryMethodTargets(provider, method string) ([]memoryMeth
 		}
 		targets = append(targets, memoryMethodTarget{
 			extension: src.Extension, contribution: src.Contribution,
-			declared: src.SupportsMethod(method), generation: ps.memory.procGeneration(hp), caller: caller,
+			declared: src.SupportsMethod(method), runtime: hp, generation: ps.memory.procGeneration(hp), caller: caller,
 		})
 	}
 	if provider != "" && len(targets) == 0 {
@@ -211,43 +252,59 @@ func (h *Manager) MemoryTensionBrief(ctx context.Context, provider string, param
 	if err != nil {
 		return zero, err
 	}
-	cached := h.extensions.memory.cachedMethod(target.extension, extwire.MethodMemoryTensionBrief, target.generation)
+	cached := h.extensions.memory.cachedMethod(target.runtime, target.extension, extwire.MethodMemoryTensionBrief, target.generation)
 	if cached.unknown {
 		return zero, fmt.Errorf("%w: %s", ErrMemoryMethodUnknown, target.extension)
 	}
 	timeout := memoryMethodTimeout(params.BudgetMs)
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	maxBytes := memoryBriefMaxBytes(params.MaxBytes)
 	params.Contribution = target.contribution
-	params.BudgetMs = int(timeout / time.Millisecond)
+	params.BudgetMs = memoryMethodRemainingMS(callCtx)
 	params.MaxBytes = maxBytes
 
 	if !target.declared && !cached.supported {
-		probe := memoryBriefProbe(target.contribution, timeout)
-		raw, callErr := callMemoryMethodRaw(ctx, target, extwire.MemoryTensionBriefRawMethod, probe, timeout)
+		probe := memoryBriefProbe(target.contribution, time.Duration(params.BudgetMs)*time.Millisecond)
+		raw, callErr := callMemoryMethodRaw(callCtx, target, extwire.MemoryTensionBriefRawMethod, probe, timeout)
 		if callErr != nil {
 			if errors.Is(callErr, ErrMemoryMethodUnknown) {
-				h.extensions.memory.rememberMethod(target.extension, extwire.MethodMemoryTensionBrief, target.generation, false, true)
+				h.extensions.rememberCurrentMethod(target, extwire.MethodMemoryTensionBrief, false, true)
 			}
 			return zero, callErr
 		}
 		if _, parseErr := parseMemoryTensionBrief(raw, memoryBriefMinMaxBytes); parseErr != nil {
 			return zero, parseErr
 		}
-		h.extensions.memory.rememberMethod(target.extension, extwire.MethodMemoryTensionBrief, target.generation, true, false)
+		h.extensions.rememberCurrentMethod(target, extwire.MethodMemoryTensionBrief, true, false)
 	}
 
-	raw, err := callMemoryMethodRaw(ctx, target, extwire.MemoryTensionBriefRawMethod, params, timeout)
+	// The probe and real request share callCtx's single deadline. Report only the time left so the program never
+	// plans around a fresh full budget after a slow probe.
+	params.BudgetMs = memoryMethodRemainingMS(callCtx)
+	raw, err := callMemoryMethodRaw(callCtx, target, extwire.MemoryTensionBriefRawMethod, params, timeout)
 	if err != nil {
 		if errors.Is(err, ErrMemoryMethodUnknown) {
-			h.extensions.memory.rememberMethod(target.extension, extwire.MethodMemoryTensionBrief, target.generation, false, true)
+			h.extensions.rememberCurrentMethod(target, extwire.MethodMemoryTensionBrief, false, true)
 		}
 		return zero, err
 	}
 	result, err := parseMemoryTensionBrief(raw, maxBytes)
 	if err == nil {
-		h.extensions.memory.rememberMethod(target.extension, extwire.MethodMemoryTensionBrief, target.generation, true, false)
+		h.extensions.rememberCurrentMethod(target, extwire.MethodMemoryTensionBrief, true, false)
 	}
 	return result, err
+}
+
+func memoryMethodRemainingMS(ctx context.Context) int {
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining < time.Millisecond {
+			return 1
+		}
+		return int(remaining / time.Millisecond)
+	}
+	return int(memoryMethodDefaultTimeout / time.Millisecond)
 }
 
 // MemoryLedgerFeedback sends one delayed batch only to a provider that explicitly declared ledger_feedback (or was
@@ -257,6 +314,9 @@ func (h *Manager) MemoryLedgerFeedback(ctx context.Context, provider string, par
 	var zero wire.MemoryLedgerFeedbackResult
 	if h == nil || h.extensions == nil {
 		return zero, ErrMemoryProviderMissing
+	}
+	if len(params.BatchID) < 8 || len(params.BatchID) > 128 {
+		return zero, fmt.Errorf("%w: batch_id must be 8 to 128 bytes", ErrMemoryRequestInvalid)
 	}
 	if len(params.Events) == 0 || len(params.Events) > memoryFeedbackEventsMost {
 		return zero, fmt.Errorf("%w: events must contain 1 to %d items", ErrMemoryRequestInvalid, memoryFeedbackEventsMost)
@@ -269,7 +329,7 @@ func (h *Manager) MemoryLedgerFeedback(ctx context.Context, provider string, par
 	if err != nil {
 		return zero, err
 	}
-	cached := h.extensions.memory.cachedMethod(target.extension, extwire.MethodMemoryLedgerFeedback, target.generation)
+	cached := h.extensions.memory.cachedMethod(target.runtime, target.extension, extwire.MethodMemoryLedgerFeedback, target.generation)
 	if cached.unknown {
 		return zero, fmt.Errorf("%w: %s", ErrMemoryMethodUnknown, target.extension)
 	}
@@ -281,13 +341,13 @@ func (h *Manager) MemoryLedgerFeedback(ctx context.Context, provider string, par
 	raw, err := callMemoryMethodRaw(ctx, target, extwire.MemoryLedgerFeedbackRawMethod, params, timeout)
 	if err != nil {
 		if errors.Is(err, ErrMemoryMethodUnknown) {
-			h.extensions.memory.rememberMethod(target.extension, extwire.MethodMemoryLedgerFeedback, target.generation, false, true)
+			h.extensions.rememberCurrentMethod(target, extwire.MethodMemoryLedgerFeedback, false, true)
 		}
 		return zero, err
 	}
 	result, err := parseMemoryLedgerFeedback(raw, params.BatchID)
 	if err == nil {
-		h.extensions.memory.rememberMethod(target.extension, extwire.MethodMemoryLedgerFeedback, target.generation, true, false)
+		h.extensions.rememberCurrentMethod(target, extwire.MethodMemoryLedgerFeedback, true, false)
 	}
 	return result, err
 }
@@ -300,7 +360,7 @@ func callMemoryMethodRaw[P any](ctx context.Context, target memoryMethodTarget, 
 		switch {
 		case buswire.IsUnknownMethodErr(err):
 			return nil, fmt.Errorf("%w: %s: %v", ErrMemoryMethodUnknown, target.extension, err)
-		case cctx.Err() != nil && ctx.Err() == nil:
+		case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(cctx.Err(), context.DeadlineExceeded):
 			return nil, fmt.Errorf("memory method timeout after %s: %w", timeout, context.DeadlineExceeded)
 		case ctx.Err() != nil:
 			return nil, fmt.Errorf("memory method canceled: %w", ctx.Err())
