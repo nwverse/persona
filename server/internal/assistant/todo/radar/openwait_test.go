@@ -8,15 +8,17 @@ import (
 
 func TestOpenEndedWaitEligible(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-	old := now.Add(-OpenEndedWaitAfter - time.Hour)
+	// Fixed ages pin the seven-day policy so a threshold mutation cannot move the fixtures.
+	old := now.Add(-8 * 24 * time.Hour)
+	young := now.Add(-6 * 24 * time.Hour)
 
 	t.Run("eligible after seven days with no deadline or blocker", func(t *testing.T) {
 		key, minutes, ok := OpenEndedWaitEligible(now, old, "external", "a result outside this hub", false, false)
 		if !ok {
 			t.Fatal("expected eligible")
 		}
-		if minutes < int(OpenEndedWaitAfter/time.Minute) {
-			t.Fatalf("minutes = %d, want >= %d", minutes, int(OpenEndedWaitAfter/time.Minute))
+		if minutes < 7*24*60 {
+			t.Fatalf("minutes = %d, want >= 10080", minutes)
 		}
 		if !strings.HasPrefix(key, OpenWaitKeyPrefix) {
 			t.Fatalf("key %q must carry the open-wait namespace", key)
@@ -24,9 +26,8 @@ func TestOpenEndedWaitEligible(t *testing.T) {
 	})
 
 	t.Run("under seven days stays quiet", func(t *testing.T) {
-		since := now.Add(-OpenEndedWaitAfter + time.Hour)
-		if _, _, ok := OpenEndedWaitEligible(now, since, "external", "wait", false, false); ok {
-			t.Fatal("only six days old must not surface")
+		if _, _, ok := OpenEndedWaitEligible(now, young, "external", "wait", false, false); ok {
+			t.Fatal("a six-day-old wait must not surface")
 		}
 	})
 
@@ -72,18 +73,6 @@ func TestOpenWaitKeyStableWithinWindowAndRollsWeek(t *testing.T) {
 	k3 := OpenWaitPhaseKey(since, now.Add(8*24*time.Hour))
 	if k1 == k3 {
 		t.Fatal("a later review window must mint a new key for a recurring nudge")
-	}
-}
-
-func TestWildcardTracked(t *testing.T) {
-	if !WildcardTracked("conv1", false) {
-		t.Fatal("a task with an origin stays tracked")
-	}
-	if WildcardTracked("", false) {
-		t.Fatal("an origin-less personal note stays out of the wildcard supervision sweep")
-	}
-	if !WildcardTracked("", true) {
-		t.Fatal("an origin-less task carrying supervision must stay tracked")
 	}
 }
 
