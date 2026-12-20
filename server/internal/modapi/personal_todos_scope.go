@@ -134,7 +134,10 @@ func FilterPersonalTodoHandoffs(handoffs []PersonalTodoHandoff, visible map[stri
 	}
 	out := make([]PersonalTodoHandoff, 0, len(handoffs))
 	for _, handoff := range handoffs {
-		if handoff.SessionID != "" && visible[PersonalTodoRefKey(handoff.MachineID, handoff.SessionID)] {
+		// A session id is only unique on one computer, so the proof key is the machine/session
+		// composite; a receipt missing either half cannot be proven and is removed fail-closed.
+		if handoff.MachineID != "" && handoff.SessionID != "" &&
+			visible[PersonalTodoRefKey(handoff.MachineID, handoff.SessionID)] {
 			out = append(out, handoff)
 		}
 	}
@@ -203,16 +206,22 @@ func PersonalTodoVerdictIDs(items []PersonalTodo) []string {
 	return ids
 }
 
-// PersonalTodoHandoffSessions returns the distinct destination session ids of the items' hand-offs,
-// the set the core classifies with its conversation-space verdict engine.
-func PersonalTodoHandoffSessions(items []PersonalTodo) []string {
+// PersonalTodoHandoffRefs returns the distinct machine/session composite keys of the items'
+// hand-off destinations, the precise identity the core classifies with its conversation-space
+// engine. A bare session id is not unique across computers, so the machine half is mandatory and
+// the key is PersonalTodoRefKey.
+func PersonalTodoHandoffRefs(items []PersonalTodo) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, item := range items {
 		for _, h := range item.Handoffs {
-			if h.SessionID != "" && !seen[h.SessionID] {
-				seen[h.SessionID] = true
-				out = append(out, h.SessionID)
+			if h.MachineID == "" || h.SessionID == "" {
+				continue
+			}
+			key := PersonalTodoRefKey(h.MachineID, h.SessionID)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, key)
 			}
 		}
 	}
@@ -220,18 +229,21 @@ func PersonalTodoHandoffSessions(items []PersonalTodo) []string {
 }
 
 // VisiblePersonalTodoHandoffRefs builds the machine/session ref set that is positively visible from
-// the core's conversation-space verdict map. The map keys every session the engine could not prove
-// visible: a known-hidden space carries true and an unknowable space carries false. Either way the
-// key's presence blocks the receipt (the bool value is the hidden/untold distinction only); only a
-// session absent from the map is proven outside a hidden space and is kept.
+// the core's conversation-space verdict map, itself keyed by the same machine/session composite.
+// The map keys every ref the engine could not prove visible: a known-hidden space carries true and
+// an unknowable space carries false. Either way the key's presence blocks the receipt (the bool
+// value is the hidden/untold distinction only); only a ref absent from the map is proven outside a
+// hidden space and is kept. A receipt without both identity halves is never proven and is omitted.
 func VisiblePersonalTodoHandoffRefs(items []PersonalTodo, unshown map[string]bool) map[string]bool {
 	visible := map[string]bool{}
 	for _, item := range items {
 		for _, h := range item.Handoffs {
-			if h.SessionID != "" {
-				if _, blocked := unshown[h.SessionID]; !blocked {
-					visible[PersonalTodoRefKey(h.MachineID, h.SessionID)] = true
-				}
+			if h.MachineID == "" || h.SessionID == "" {
+				continue
+			}
+			key := PersonalTodoRefKey(h.MachineID, h.SessionID)
+			if _, blocked := unshown[key]; !blocked {
+				visible[key] = true
 			}
 		}
 	}

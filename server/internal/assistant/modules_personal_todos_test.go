@@ -253,8 +253,7 @@ func TestPersonalTodoDetailsValidation(t *testing.T) {
 		t.Fatalf("valid rune and checklist limits: %+v, %v", edit, err)
 	}
 	for _, plan := range []modapi.PersonalTodoPlan{
-		{Section: new(section + "界")},
-		{Checklist: checklist},
+		{Section: new(section + "界")}, {Checklist: checklist},
 		{Checklist: []modapi.PersonalTodoStep{{ID: "  ", Title: "A step"}}},
 		{Checklist: []modapi.PersonalTodoStep{{ID: "step", Title: "A step"}, {ID: " step ", Title: "Another step"}}},
 	} {
@@ -265,8 +264,7 @@ func TestPersonalTodoDetailsValidation(t *testing.T) {
 }
 
 func TestPersonalTodoVisibilitiesExplicitSwitch(t *testing.T) {
-	cases := map[todoVerdict]modapi.PersonalTodoVisibility{todoShown: modapi.PersonalTodoShown, todoHidden: modapi.PersonalTodoHidden, todoUntold: modapi.PersonalTodoUntold, 99: modapi.PersonalTodoUntold}
-	for v, want := range cases {
+	for v, want := range map[todoVerdict]modapi.PersonalTodoVisibility{todoShown: modapi.PersonalTodoShown, todoHidden: modapi.PersonalTodoHidden, todoUntold: modapi.PersonalTodoUntold, 99: modapi.PersonalTodoUntold} {
 		if got := personalTodoVisibilities(map[string]todoVerdict{"x": v})["x"]; got != want {
 			t.Fatalf("verdict %d -> %d, want %d", v, got, want)
 		}
@@ -288,8 +286,7 @@ func TestPersonalTodosBatchLinkedTaskSummaries(t *testing.T) {
 	now := time.Now().UTC()
 	ctx := t.Context()
 	for _, row := range []db.TodoRow{
-		{ID: "todo_open", Title: "An open task", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}, {ID: "todo_done", Title: "A completed task", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now},
-		{ID: "todo_unrelated", Title: "Unrelated task", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now},
+		{ID: "todo_open", Title: "An open task", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}, {ID: "todo_done", Title: "A completed task", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}, {ID: "todo_unrelated", Title: "Unrelated task", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now},
 	} {
 		if err := st.Store.CreateTodo(ctx, row); err != nil {
 			t.Fatal(err)
@@ -352,13 +349,10 @@ func TestPersonalTodosKeepMixedHistoryOnTheSameID(t *testing.T) {
 		method, path, body string
 		status             int
 	}{
-		{"GET", personalItems + "/todo_task", "", 404}, {"POST", personalItems + "/todo_task/delegate", "", 404},
-		{"POST", personalItems + "/todo_missing/delegate", "", 404}, {"GET", personalItems + "/todo_task/handoff", "", 404},
-		{"POST", personalItems + "/todo_task/handoff", `{"text":"Investigate"}`, 404},
-		{"GET", path + "/handoff", "", 409}, {"POST", path + "/handoff", `{"text":"Investigate"}`, 409},
-		{"PATCH", path, `{"title":"Replace shared title"}`, 409}, {"PATCH", path, `{"done":true}`, 409},
-		{"PATCH", path, `{"section":"Shared work"}`, 409}, {"PATCH", path, `{"checklist":[]}`, 409},
-		{"DELETE", path, "", 409},
+		{"GET", personalItems + "/todo_task", "", 404}, {"POST", personalItems + "/todo_task/delegate", "", 404}, {"POST", personalItems + "/todo_missing/delegate", "", 404},
+		{"GET", personalItems + "/todo_task/handoff", "", 404}, {"POST", personalItems + "/todo_task/handoff", `{"text":"Investigate"}`, 404},
+		{"GET", path + "/handoff", "", 409}, {"POST", path + "/handoff", `{"text":"Investigate"}`, 409}, {"DELETE", path, "", 409},
+		{"PATCH", path, `{"title":"Replace shared title"}`, 409}, {"PATCH", path, `{"done":true}`, 409}, {"PATCH", path, `{"section":"Shared work"}`, 409}, {"PATCH", path, `{"checklist":[]}`, 409},
 	} {
 		if w := e.do(req.method, req.path, req.body); w.Code != req.status {
 			t.Errorf("%s %s: %d %s, want %d", req.method, req.path, w.Code, w.Body, req.status)

@@ -239,6 +239,47 @@ func TestFilterPersonalTodoHandoffs(t *testing.T) {
 	}
 }
 
+// TestPersonalTodoHandoffsUseMachineSessionIdentity pins the P1 fix: a session id is unique only on
+// one computer, so the visibility map is keyed by the machine/session composite. A visible session
+// "shared" on server must not prove the same-named hidden session on box visible.
+func TestPersonalTodoHandoffsUseMachineSessionIdentity(t *testing.T) {
+	handoff := func(machine, sid, title string) PersonalTodoHandoff {
+		return PersonalTodoHandoff{
+			SessionRef: assistantwire.SessionRef{MachineID: machine, SessionID: sid},
+			Kind:       PersonalTodoHandoffConversation, Title: title,
+		}
+	}
+	items := []PersonalTodo{{Handoffs: []PersonalTodoHandoff{
+		handoff("server", "shared", "Server visible chat"),
+		handoff("box", "shared", "Box hidden health chat"),
+		handoff("box", "unknown", "Box undecidable chat"),
+		handoff("", "main", "No machine identity"),
+	}}}
+
+	refs := PersonalTodoHandoffRefs(items)
+	wantRefs := map[string]bool{"server/shared": true, "box/shared": true, "box/unknown": true}
+	if len(refs) != len(wantRefs) {
+		t.Fatalf("refs=%v, want composite keys %v", refs, wantRefs)
+	}
+	for _, key := range refs {
+		if !wantRefs[key] {
+			t.Fatalf("unexpected ref key %q in %v", key, refs)
+		}
+	}
+
+	// box/shared is known hidden (true); box/unknown is undecidable (false); server/shared is absent
+	// and therefore proven visible. A bare "shared" key must never be consulted.
+	blocked := map[string]bool{"box/shared": true, "box/unknown": false, "shared": true}
+	visible := VisiblePersonalTodoHandoffRefs(items, blocked)
+	kept := FilterPersonalTodoHandoffs(items[0].Handoffs, visible)
+	if len(kept) != 1 {
+		t.Fatalf("kept %d handoffs %+v, want only server/shared", len(kept), kept)
+	}
+	if kept[0].MachineID != "server" || kept[0].SessionID != "shared" {
+		t.Fatalf("kept handoff = %+v, want server/shared", kept[0])
+	}
+}
+
 // TestFilterExtensionListComposition pins the end-to-end extension boundary the assistant port
 // applies in one pass: hidden parents vanish, hidden linked tasks are dropped, untold linked tasks
 // fail closed, and hand-off receipts to hidden/undecidable conversations are stripped.
@@ -268,8 +309,8 @@ func TestFilterExtensionListComposition(t *testing.T) {
 		"t-hidden-parent": PersonalTodoHidden,
 	}
 	// h0 is known hidden (true); ghost is undecidable (false) and must be blocked by key presence;
-	// conv1 is absent -> proven visible.
-	blocked := map[string]bool{"h0": true, "ghost": false}
+	// conv1 is absent -> proven visible. Keys are the machine/session composite.
+	blocked := map[string]bool{"server/h0": true, "server/ghost": false}
 
 	got, err := FilterExtensionList(items, verdicts, nil, blocked)
 	if err != nil {

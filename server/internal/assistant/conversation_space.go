@@ -379,7 +379,7 @@ func (s *Service) conversationSpaces(ctx context.Context, ids []string) map[stri
 			out[c] = spaceTold{known: true}
 			continue
 		}
-		if machine, sid, ok := parseLeaderRef(c); ok && s.isLeaderSession(machine, sid) {
+		if machine, sid, ok := parseLeaderRef(c); ok { // resolve the composite ref on its own machine
 			space, known := s.leaderSpace(ctx, s.canonical(machine), sid)
 			out[c] = spaceTold{space, known}
 			continue
