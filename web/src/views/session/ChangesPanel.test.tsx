@@ -183,7 +183,7 @@ describe("ChangesPanel", () => {
     await until(() => host.querySelectorAll("[data-change-file]").length === 2);
     const readRow = host.querySelector<HTMLElement>(`[data-change-file="${CWD}/notes.md"]`);
     expect(readRow?.dataset.activity).toBe("read");
-    expect(host.querySelector(`[data-change-file="${CWD}/a.ts"]`)?.dataset.activity).toBe("write");
+    expect(host.querySelector<HTMLElement>(`[data-change-file="${CWD}/a.ts"]`)?.dataset.activity).toBe("write");
 
     // A read-only row has no diff in this panel: clicking it opens the file preview.
     await click(`[data-change-file="${CWD}/notes.md"]`);
