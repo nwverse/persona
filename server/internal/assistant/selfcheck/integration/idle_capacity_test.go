@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -12,12 +13,28 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type idleDevices struct {
 	*receiptTestDevices
-	now time.Time
+	now  time.Time
+	root string
+}
+
+// A live fleet derives assistant identity from the manager directory and
+// recomputes pending cards from the manager's records.
+func (d *idleDevices) Summary(id string) (devices.Summary, bool) {
+	summary, ok := d.receiptTestDevices.Summary(id)
+	summary.Home, summary.DataDir = d.root, d.root
+	return summary, ok
+}
+
+func (d *idleDevices) List() []devices.Summary {
+	summary, _ := d.Summary(d.machineID)
+	return []devices.Summary{summary}
 }
 
 func (d *idleDevices) UsageAccounts(context.Context) []proto.UsageAccount {
@@ -31,10 +48,14 @@ func (*idleDevices) CapacitySnapshot(context.Context) proto.CapacitySnapshot {
 
 type idleStore struct {
 	*blockedTodoStore
-	queued bool
+	queued  bool
+	pending bool
 }
 
 func (st *idleStore) TaskPlans(_ context.Context, id string) ([]db.TaskPlanRow, error) {
+	if st.pending {
+		return []db.TaskPlanRow{{ID: "pending", State: "open", Conversation: id, Tasks: json.RawMessage("[]")}}, nil
+	}
 	if !st.queued {
 		return nil, nil
 	}
@@ -47,8 +68,9 @@ func TestIdleCapacityAdmissionAndDelivery(t *testing.T) {
 			ctx := t.Context()
 			now := time.Now().UTC().Truncate(time.Second)
 			row := db.TodoRow{ID: "todo-a", Title: "Add coverage", DirectionID: "dir-a", CreatedAt: now, UpdatedAt: now}
-			leader := proto.Session{SessionID: "dir-a", MachineID: "m1", Assistant: true, Agent: "claude", Launcher: "claude", Status: proto.StatusIdle}
-			dev := &idleDevices{receiptTestDevices: &receiptTestDevices{machineID: "m1", sessions: []proto.Session{leader}, connectedAt: now.Add(-time.Hour)}}
+			root := t.TempDir()
+			leader := proto.Session{Cwd: path.Join(root, identity.AssistantDirName("")), SessionID: "dir-a", MachineID: "m1", Assistant: true, Agent: "claude", Launcher: "claude", Status: proto.StatusIdle}
+			dev := &idleDevices{root: root, receiptTestDevices: &receiptTestDevices{machineID: "m1", sessions: []proto.Session{leader}, connectedAt: now.Add(-time.Hour)}}
 			st := &idleStore{blockedTodoStore: &blockedTodoStore{integrationStore: &integrationStore{MemStore: &platformtest.MemStore{}}, plans: map[string]db.TaskPlanRow{}}}
 			dirs := []string{"dir-a"}
 			switch tc {
@@ -56,7 +78,7 @@ func TestIdleCapacityAdmissionAndDelivery(t *testing.T) {
 				row.PlanID = "approval"
 				st.plans[row.PlanID] = db.TaskPlanRow{ID: row.PlanID, Conversation: "other", State: "open", Tasks: json.RawMessage("[]")}
 			case "pending_card":
-				dev.sessions[0].PendingInteractions = 1
+				st.pending = true
 			case "ancestor":
 				row.PartOf = "missing-parent"
 			case "policy":
@@ -97,9 +119,11 @@ func TestIdleCapacityAdmissionAndDelivery(t *testing.T) {
 				return json.RawMessage(`{"ok":true}`), nil
 			}}
 			var reason string
+			var candidates, ready int
 			svc := assistant.New(assistant.Options{Hub: hub, Devices: dev, Store: func() assistant.Store { return st }, Logf: func(format string, args ...any) {
 				if strings.HasPrefix(format, "idle_capacity:") {
 					reason, _ = args[0].(string)
+					candidates, ready = args[1].(int), args[2].(int)
 				}
 			}})
 			defer svc.Close()
@@ -107,6 +131,9 @@ func TestIdleCapacityAdmissionAndDelivery(t *testing.T) {
 			for i := 0; i <= 7; i++ {
 				dev.now = now.Add(time.Duration(i) * autopull.IdleCheckInterval)
 				got := svc.IdleCapacityTick(ctx)
+				if tc == "priority_budget" && i >= 5 && (candidates != 2 || ready != 2) {
+					t.Fatalf("step=%d candidates=%d ready=%d reason=%s", i, candidates, ready, reason)
+				}
 				if tc == "priority_budget" && i == 7 {
 					if got != 1 || len(sent) != 1 || sent[0] != "dir-b" || reason != "wake" {
 						t.Fatalf("wakes=%d sent=%v reason=%s", got, sent, reason)
@@ -114,6 +141,9 @@ func TestIdleCapacityAdmissionAndDelivery(t *testing.T) {
 				} else if got != 0 || len(sent) != 0 {
 					t.Fatalf("unexpected delivery at %d: %v", i, sent)
 				}
+			}
+			if (tc == "open_plan" || tc == "ancestor" || tc == "policy") && (candidates != 1 || ready != 0) {
+				t.Fatalf("expected a blocked task on an eligible direction, candidates=%d ready=%d", candidates, ready)
 			}
 			if tc == "in_flight" && reason != "session_in_flight" {
 				t.Fatalf("reason=%s", reason)
