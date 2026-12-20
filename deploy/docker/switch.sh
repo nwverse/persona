@@ -118,7 +118,7 @@ compose() {
 manager_drain() {
   local seconds="$1"
   shift
-  timeout "$((seconds + 5))" docker compose -f "$COMPOSE_FILE" exec -T edge personad extension drain --timeout "${seconds}s" "$@"
+  timeout "$((seconds + 5))" docker compose -f "$COMPOSE_FILE" exec -T edge personad extension drain --timeout "${seconds}s" --manager assistant "$@"
 }
 
 resume_manager() {
@@ -126,7 +126,7 @@ resume_manager() {
 }
 
 roll_manager() {
-  local output
+  local output rc
   if [ "$DRAIN_TIMEOUT" -gt 0 ]; then
     trap resume_manager EXIT
     trap 'exit 130' INT
@@ -134,17 +134,26 @@ roll_manager() {
     if output="$(manager_drain "$DRAIN_TIMEOUT" --json 2>&1)"; then
       echo "switch: extensions ready for manager restart"
     else
-      case "$output" in
-        *'unknown extension command'*|*'unknown command'*|*'404'*)
-          echo "switch: warning: extension drain unavailable on previous image" >&2
-          trap - EXIT
+      rc=$?
+      printf '%s\n' "$output" >&2
+      # An interrupted request or partial result may have paused some workers.
+      # Keep the resume trap armed unless the endpoint could not be reached.
+      case "$rc:$output" in
+        124:*|*'"all_safe":false'*|*'"timed_out":true'*)
+          echo "switch: warning: incomplete drain, continuing with graceful stop" >&2
           ;;
-        *'"timed_out":true'*)
-          echo "switch: warning: drain deadline reached, continuing with graceful stop" >&2
+        *'unknown extension command'*|*'unknown command'*|*'unknown option'*|*'404'*|*'503'*|\
+        *'assistant_offline'*|*'hub_too_old'*|*'have this endpoint'*|*'connection refused'*)
+          trap - EXIT
+          echo "switch: warning: extension drain unavailable, continuing with graceful stop" >&2
+          ;;
+        *'HTTP 401'*|*'HTTP 403'*)
+          trap - EXIT
+          echo "switch: local owner authorization failed" >&2
+          return 1
           ;;
         *)
-          echo "switch: manager drain failed, aborting rollout" >&2
-          return 1
+          echo "switch: warning: drain failed (exit $rc), continuing with graceful stop" >&2
           ;;
       esac
     fi

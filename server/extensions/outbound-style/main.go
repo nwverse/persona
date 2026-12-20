@@ -36,7 +36,7 @@ func Program() ext.Program {
 		// model.complete. Until then the completer fails open as unconfigured.
 		Drain: completer.drain.Handler(),
 		Init: func(_ context.Context, init *ext.Init, hub *ext.Hub) (map[string]any, error) {
-			completer.drain.Enable(slices.Contains(init.Hub.Capabilities, wire.HubCapabilityExtensionDrain))
+			completer.drain.Enable(init != nil && slices.Contains(init.Hub.Capabilities, wire.HubCapabilityExtensionDrain))
 			completer.setHub(hub)
 			return nil, nil
 		},

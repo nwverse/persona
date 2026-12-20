@@ -34,7 +34,7 @@ import (
 // `personad ext …` is the same, and so is `personad plugin …` (its name before #1844).
 
 const extensionUsage = `usage: personad extension <command> (also: personad ext, personad plugin)
-  drain [--resume | --status] [--timeout 30s] [--id <ext>] [--json]
+  drain [--resume | --status] [--manager <id>] [--timeout 30s] [--id <ext>] [--json]
                                     pause background work, resume it or inspect cutover safety
   list                              the extensions and their state
   show <id>                         one extension: permissions, settings, secrets set or not
@@ -566,7 +566,7 @@ func extensionWrite(min, max int, options ...string) extensionArgs {
 // extensionCommandArgs are the hub commands and their arguments; `audit` parses its own, and new / test / pack need
 // no hub.
 var extensionCommandArgs = map[string]extensionArgs{
-	"drain":           {options: []string{"--resume", "--status", "--json"}, valueOptions: append(slices.Clone(extensionTargetOptions), "--id", "--timeout"), writes: true},
+	"drain":           {options: []string{"--resume", "--status", "--json"}, valueOptions: append(slices.Clone(extensionTargetOptions), "--id", "--timeout", "--manager")},
 	"list":            {},
 	"upgrades":        {},
 	"show":            {min: 1, max: 1},
@@ -673,6 +673,10 @@ func checkExtensionArgs(args []string) (extensionInvocation, error) {
 	}
 	inv.writes = spec.writes
 	if name == "drain" {
+		inv.writes = !inv.hasOption("--status")
+		if manager, ok := inv.value("--manager"); ok && strings.TrimSpace(manager) == "" {
+			return inv, mistake("--manager needs a value")
+		}
 		if inv.hasOption("--resume") && inv.hasOption("--status") {
 			return inv, mistake("--resume and --status do not go together")
 		}
@@ -980,7 +984,7 @@ func (c *extensionClient) call(ctx context.Context, method, path string, body, o
 	req.Header.Set("Accept-Language", string(c.l()))
 	transport := &http.Transport{Proxy: nil, DialContext: managerconf.CLIDial}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Timeout: 10 * time.Minute, Transport: transport} // a download may take a while
+	client := &http.Client{Timeout: maxDrainTimeout + 5*time.Second, Transport: transport} // a download may take a while
 	res, err := client.Do(req)
 	if err != nil {
 		var ne *net.OpError
@@ -1090,16 +1094,26 @@ func (c *extensionClient) drain(ctx context.Context, inv extensionInvocation, ou
 	var report ExtensionDrainReport
 	ctx, cancel := context.WithTimeout(ctx, timeout+2*time.Second)
 	defer cancel()
+	query := url.Values{}
+	if manager, named := inv.value("--manager"); named {
+		query.Set("manager", manager)
+	}
 	if inv.hasOption("--status") {
-		path := "/api/v1/extensions/-/drain-status"
+		query.Set("timeout_ms", strconv.Itoa(req.TimeoutMS))
 		if ok {
-			path += "?id=" + url.QueryEscape(id)
+			query.Set("id", id)
 		}
-		if err := c.do(ctx, "GET", path, nil, &report); err != nil {
+		if err := c.do(ctx, "GET", "/api/v1/extensions/-/drain-status?"+query.Encode(), nil, &report); err != nil {
 			return err
 		}
-	} else if err := c.do(ctx, "POST", "/api/v1/extensions/-/drain", req, &report); err != nil {
-		return err
+	} else {
+		path := "/api/v1/extensions/-/drain"
+		if len(query) > 0 {
+			path += "?" + query.Encode()
+		}
+		if err := c.do(ctx, "POST", path, req, &report); err != nil {
+			return err
+		}
 	}
 	if inv.hasOption("--json") {
 		if err := json.NewEncoder(out).Encode(report); err != nil {
@@ -1110,6 +1124,17 @@ func (c *extensionClient) drain(ctx context.Context, inv extensionInvocation, ou
 			fmt.Fprintf(out, "%s supported=%t drained=%t resumed=%t safe=%t committing=%t detail=%q error=%q\n", item.ID, item.Supported, item.Result.Drained, item.Result.Resumed, item.Result.SafeToCutover, item.Result.Committing, item.Result.Detail, item.Error)
 		}
 		fmt.Fprintf(out, "all_safe=%t timed_out=%t\n", report.AllSafe, report.TimedOut)
+	}
+	if inv.hasOption("--resume") {
+		if report.TimedOut {
+			return errors.New("extension resume timed out")
+		}
+		for _, item := range report.Extensions {
+			if item.Error != "" || item.Supported && !item.Result.Resumed {
+				return fmt.Errorf("extension %s did not resume", item.ID)
+			}
+		}
+		return nil
 	}
 	if !report.AllSafe {
 		return errors.New("extensions are not safe to cut over")

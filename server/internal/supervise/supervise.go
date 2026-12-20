@@ -242,7 +242,7 @@ func (e *env) hubContainer(ctx context.Context) error {
 }
 
 // Allow in-flight requests, extension drain and both process stop phases to finish.
-const managerStopWait = 20 * time.Second
+const managerStopWait = 22 * time.Second
 
 // managerOnly is the built-in manager's own container: the manager, bound to the hub at hubURL, each time hub.json
 // says assistant.mode service (the hub starts its own child otherwise). hub.json is read again before each start:

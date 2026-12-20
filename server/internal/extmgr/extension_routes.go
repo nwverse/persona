@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/extension"
@@ -451,7 +452,17 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		writeJSON(w, h.DrainExtensions(r.Context(), req))
 	})
 	drainStatus := owner(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, h.DrainStatus(r.Context(), r.URL.Query()["id"]))
+		q := r.URL.Query()
+		req := ExtensionDrainRequest{Action: extension.DrainActionStatus, ExtensionIDs: drainIDs(q["id"])}
+		if q.Has("timeout_ms") {
+			ms, err := strconv.Atoi(q.Get("timeout_ms"))
+			if err != nil || ms <= 0 || ms > int(maxDrainTimeout.Milliseconds()) {
+				writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid status timeout"))
+				return
+			}
+			req.TimeoutMS = ms
+		}
+		writeJSON(w, h.DrainExtensions(r.Context(), req))
 	})
 	// marketOr is owner for installing, upgrading, rolling back and removing, or a device with full rights when it is a
 	// plugin of a registered market (its package pinned by the market's index; docs/extensions/extensions.md "Extension marketplace").

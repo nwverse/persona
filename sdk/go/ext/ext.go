@@ -312,11 +312,8 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, UnknownMethod(method)
 		}
 		var req wire.DrainParams
-		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, err
-		}
-		if !req.Action.Valid() || req.TimeoutMS < 0 {
-			return nil, fmt.Errorf("invalid drain request")
+		if err := json.Unmarshal(params, &req); err != nil || !req.Action.Valid() || req.TimeoutMS < 0 {
+			return nil, &Error{Code: "invalid_params", Message: "invalid drain request"}
 		}
 		return s.prog.Drain(ctx, req)
 	}

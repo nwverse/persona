@@ -831,7 +831,7 @@ func TestManagerOnlyRespectsStopWaitBudget(t *testing.T) {
 		override string
 		want     time.Duration
 	}{
-		{0, "", 20 * time.Second}, {5, "invalid", 20 * time.Second}, {35, "0", 36 * time.Second}, {35, "25", 25 * time.Second},
+		{0, "", 22 * time.Second}, {5, "invalid", 22 * time.Second}, {35, "0", 36 * time.Second}, {35, "25", 25 * time.Second},
 	} {
 		t.Run(fmt.Sprintf("config-%d-env-%s", tc.config, tc.override), func(t *testing.T) {
 			t.Setenv("PERSONA_MANAGER_STOP_WAIT_SECONDS", tc.override)

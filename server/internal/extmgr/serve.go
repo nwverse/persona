@@ -149,10 +149,10 @@ func (h *Manager) shutdown() {
 	h.extTerminalDropExtension("")
 	h.webBundleUses.cancel("")
 	if h.extensions != nil {
-		h.DrainExtensions(context.Background(), ExtensionDrainRequest{Reason: "manager_shutdown", TimeoutMS: int(shutdownDrainGrace.Milliseconds())})
 		if h.extensions.stopProcesses != nil {
-			h.extensions.stopProcesses()
+			defer h.extensions.stopProcesses()
 		}
+		h.DrainExtensions(context.Background(), ExtensionDrainRequest{Reason: "manager_shutdown", TimeoutMS: int(shutdownDrainGrace.Milliseconds())})
 	}
 	h.stopExtensions()
 	h.stopCollab() // the group turns in flight (collab_host.go)

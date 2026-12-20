@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension/host"
 )
 
@@ -67,6 +67,10 @@ func serveDrainWorker() {
 			switch req.Action {
 			case wire.DrainActionDrain:
 				paused = true
+				if mode == "once" && req.Reason == "manager_shutdown" {
+					mu.Unlock()
+					return wire.DrainResult{}, fmt.Errorf("duplicate shutdown request")
+				}
 				if mode == "stall" {
 					mu.Unlock()
 					<-callCtx.Done()
@@ -90,8 +94,16 @@ func serveDrainWorker() {
 				} else if !committing {
 					persist()
 				}
+			case wire.DrainActionStatus:
+				if mode == "active" && (req.TimeoutMS <= 0 || req.TimeoutMS > 2000) {
+					mu.Unlock()
+					return wire.DrainResult{}, fmt.Errorf("invalid status timeout %d", req.TimeoutMS)
+				}
 			case wire.DrainActionResume:
 				paused = false
+				if mode == "active" {
+					committing = true
+				}
 			}
 			defer mu.Unlock()
 			return wire.DrainResult{Drained: paused && !committing, SafeToCutover: !committing, Committing: committing, Resumed: !paused, Detail: strconv.Itoa(next)}, nil
@@ -241,6 +253,10 @@ func TestDrainRoutesAndCLI(t *testing.T) {
 		}
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if assistantwire.NamedManager(r) != assistantwire.AssistantID {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		if r.Header.Get("Authorization") != "Bearer "+h.cfg.Token {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -255,22 +271,131 @@ func TestDrainRoutesAndCLI(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "hub.json"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
-	startDrainWorker(t, h, "worker", t.TempDir(), "")
+	startDrainWorker(t, h, "worker", t.TempDir(), "active")
 	for _, action := range []string{"", "--status", "--resume"} {
-		args := []string{"drain", "--timeout", "2s", "--id", "worker", "--json"}
+		args := []string{"drain", "--manager", assistantwire.AssistantID, "--timeout", "2s", "--id", "worker", "--json"}
 		if action != "" {
 			args = append(args, action)
 		}
-		var out bytes.Buffer
-		if err := ExtensionCommand(t.Context(), args, nil, &out, io.Discard); err != nil {
+		var out, diagnostic bytes.Buffer
+		if err := ExtensionCommand(t.Context(), args, nil, &out, &diagnostic); err != nil {
 			t.Fatal(err)
 		}
+		if action == "--status" && diagnostic.Len() != 0 {
+			t.Fatalf("read-only command printed target %q", diagnostic.String())
+		}
 		var report ExtensionDrainReport
-		if err := json.Unmarshal(out.Bytes(), &report); err != nil || len(report.Extensions) != 1 || !report.AllSafe || report.Extensions[0].Result.Resumed != (action == "--resume") {
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil || len(report.Extensions) != 1 || report.AllSafe != (action != "--resume") || report.Extensions[0].Result.Resumed != (action == "--resume") {
 			t.Fatalf("response %s: %v", out.String(), err)
 		}
 	}
+	if _, err := checkExtensionArgs([]string{"drain", "--manager", "  "}); err == nil {
+		t.Fatal("empty manager could select another owner")
+	}
 	if _, err := checkExtensionArgs([]string{"drain", "--status", "--resume"}); err == nil {
 		t.Fatal("accepted conflicting actions")
+	}
+}
+
+func TestInvalidDrainRequests(t *testing.T) {
+	h := newTestManager(t)
+	h.extensions = newExtensions(t.TempDir(), nil, t.Logf)
+	mux := http.NewServeMux()
+	h.extensionRoutes(mux)
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", "drain", `{"action":"other"}`},
+		{"POST", "drain", `{"timeout_ms":-1}`},
+		{"POST", "drain", `{"timeout_ms":600001}`},
+		{"GET", "drain-status?timeout_ms=bad", ""},
+		{"GET", "drain-status?timeout_ms=-1", ""},
+		{"GET", "drain-status?timeout_ms=600001", ""},
+	} {
+		r := httptest.NewRequest(tc.method, "/api/v1/extensions/-/"+tc.path, strings.NewReader(tc.body))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, r.WithContext(withPrincipal(r.Context(), principal{Owner: true, Role: roleFull})))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s %s returned %d", tc.path, tc.body, rec.Code)
+		}
+	}
+}
+
+func TestDrainConcurrentResume(t *testing.T) {
+	h := newTestManager(t)
+	h.extensions = newExtensions(t.TempDir(), nil, t.Logf)
+	dir := t.TempDir()
+	startDrainWorker(t, h, "worker", dir, "commit")
+	waitDrainUnit(t, dir, 1)
+	done := make(chan ExtensionDrainReport, 1)
+	go func() { done <- h.DrainExtensions(t.Context(), ExtensionDrainRequest{TimeoutMS: 5000}) }()
+	waitLong(t, "commit in progress", func() bool {
+		status := h.DrainStatus(t.Context(), nil)
+		return len(status.Extensions) == 1 && status.Extensions[0].Result.Committing
+	})
+	resumed := h.ResumeExtensions(t.Context(), nil)
+	report := <-done
+	if resumed.AllSafe || len(resumed.Extensions) != 1 || !resumed.Extensions[0].Result.Resumed {
+		t.Fatalf("resume during commit: %+v", resumed)
+	}
+	if !report.AllSafe || report.Drained || report.TimedOut {
+		t.Fatalf("late status: %+v", report)
+	}
+	waitDrainUnit(t, dir, drainCheckpoint(t, dir)+1)
+}
+
+func TestShutdownSkipsPreDrainedWorker(t *testing.T) {
+	h := newTestManager(t)
+	h.extensions = newExtensions(t.TempDir(), nil, t.Logf)
+	startDrainWorker(t, h, "worker", t.TempDir(), "once")
+	before := h.DrainExtensions(t.Context(), ExtensionDrainRequest{})
+	after := h.DrainExtensions(t.Context(), ExtensionDrainRequest{Reason: "manager_shutdown"})
+	if !before.Drained || !after.Drained || len(after.Extensions) != 1 || !after.Extensions[0].Supported {
+		t.Fatalf("before %+v after %+v", before, after)
+	}
+}
+
+func TestDrainSkipsStartingAndHTTPOnly(t *testing.T) {
+	h := newTestManager(t)
+	h.extensions = newExtensions(t.TempDir(), nil, t.Logf)
+	starting := host.Start(t.Context(), host.Spec{ID: "starting", Startup: true, RPC: true, Check: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }})
+	defer starting.Stop()
+	socket := filepath.Join(shortTempDir(t), "worker.sock")
+	ctx, cancel := context.WithCancel(t.Context())
+	serve, err := ext.BindHTTP(ctx, socket, http.NotFoundHandler())
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- serve() }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	httpOnly := host.Start(t.Context(), host.Spec{ID: "http", Startup: true, HTTP: true, Socket: socket, Attached: true})
+	defer httpOnly.Stop()
+	waitLong(t, "HTTP worker ready", httpOnly.Ready)
+	h.extensions.byID["starting"] = &hubExtension{proc: starting}
+	h.extensions.byID["http"] = &hubExtension{proc: httpOnly}
+	report := h.DrainExtensions(t.Context(), ExtensionDrainRequest{TimeoutMS: 200})
+	if state, _ := starting.Status(); state != host.StateStarting || !report.AllSafe || len(report.Extensions) != 1 || report.Extensions[0].ID != "http" || report.Extensions[0].Supported {
+		t.Fatalf("state=%s report=%+v", state, report)
+	}
+}
+
+func TestResumeRejectsIncompleteReports(t *testing.T) {
+	for _, report := range []ExtensionDrainReport{
+		{AllSafe: true, TimedOut: true},
+		{AllSafe: true, Extensions: []ExtensionDrainItem{{Error: "unavailable"}}},
+		{AllSafe: true, Extensions: []ExtensionDrainItem{{Supported: true}}},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, report) }))
+		client := extensionClient{cfg: &Config{Listen: strings.TrimPrefix(srv.URL, "http://")}}
+		err := client.drain(t.Context(), extensionInvocation{options: []string{"--resume"}}, new(bytes.Buffer))
+		srv.Close()
+		if err == nil {
+			t.Fatalf("accepted incomplete resume: %+v", report)
+		}
 	}
 }

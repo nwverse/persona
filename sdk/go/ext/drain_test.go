@@ -50,8 +50,11 @@ func TestDrainDispatch(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("drain blocked behind business handler")
 	}
-	if _, err := s.handle(ctx, wire.MethodDrain, json.RawMessage(`{"action":"invalid"}`)); err == nil {
-		t.Fatal("invalid action accepted")
+	for _, bad := range []string{`{"action":"invalid"}`, `{"action":"status","timeout_ms":-1}`, `{"action":false}`} {
+		_, err := s.handle(ctx, wire.MethodDrain, json.RawMessage(bad))
+		if !errors.As(err, &remote) || remote.Code != "invalid_params" {
+			t.Fatalf("invalid request %s: %v", bad, err)
+		}
 	}
 }
 

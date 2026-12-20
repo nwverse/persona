@@ -148,9 +148,15 @@ case "$*" in
     case "$FAIL" in
       old) echo 'unknown extension command "drain"' >&2; exit 1 ;;
       timeout) echo '{"timed_out":true}'; exit 1 ;;
-      auth) exit 1 ;;
+      auth) echo 'HTTP 403 forbidden' >&2; exit 1 ;;
+      offline*) echo '503 assistant_offline' >&2; exit 1 ;;
+      missing*) echo "The hub doesn't have this endpoint" >&2; exit 1 ;;
+      legacy*) echo "The hub doesn’t have this endpoint" >&2; exit 1 ;;
+      partial*) echo '{"all_safe":false,"timed_out":false,"detail":"HTTP 403"}'; exit 1 ;;
+      outer*) echo 'deadline expired' >&2; exit 124 ;;
+      other) echo 'unclassified transport error' >&2; exit 1 ;;
     esac ;;
-  *'stop -t '*' manager') if [ "$FAIL" = stop ]; then exit 1; fi ;;
+  *'stop -t '*' manager') case "$FAIL" in *stop) exit 1 ;; esac ;;
   *'--force-recreate manager') if [ "$FAIL" = up ]; then exit 1; fi ;;
 esac
 """, encoding="utf-8")
@@ -164,7 +170,7 @@ esac
     def test_switch_order(self):
         log, _ = self.switch("--with-manager", "example:next")
         calls = ["stop -t 15 hub-blue", "--to green --hub-only",
-                 "exec -T edge personad extension drain --timeout 30s",
+                 "exec -T edge personad extension drain --timeout 30s --manager assistant",
                  "stop -t 30 manager", "--force-recreate manager image=example:next"]
         offsets = [log.index(call) for call in calls]
         self.assertEqual(offsets, sorted(offsets))
@@ -189,10 +195,35 @@ esac
             self.assertIn("--force-recreate manager", log)
             self.assertNotIn("--resume", log)
 
-    def test_resume_on_abort(self):
-        for failure in ("auth", "stop", "up"):
+    def test_drain_diagnostics_never_block_recovery(self):
+        for failure, diagnostic in (("offline", "503 assistant_offline"),
+                                    ("partial", '{"all_safe":false,"timed_out":false'),
+                                    ("outer", "deadline expired"), ("other", "transport error"),
+                                    ("missing", "have this endpoint"), ("legacy", "have this endpoint")):
+            with self.subTest(failure=failure):
+                log, err = self.switch("--manager-only", failure=failure)
+                self.assertIn(diagnostic, err)
+                self.assertIn("warning", err)
+                self.assertIn("stop -t 30 manager", log)
+                self.assertIn("--force-recreate manager", log)
+                self.assertNotIn("--resume", log)
+
+    def test_unreachable_endpoint_disarms_resume(self):
+        for failure in ("offline-stop", "missing-stop", "legacy-stop"):
             log, _ = self.switch("--manager-only", failure=failure, success=False)
-            self.assertIn("--resume", log.splitlines()[-1])
+            self.assertIn("stop -t 30 manager", log)
+            self.assertNotIn("--resume", log)
+
+    def test_local_authorization_failure(self):
+        log, err = self.switch("--manager-only", failure="auth", success=False)
+        self.assertIn("HTTP 403", err)
+        self.assertNotIn("stop -t", log)
+        self.assertNotIn("--resume", log)
+
+    def test_resume_on_abort(self):
+        for failure in ("stop", "up", "partial-stop", "outer-stop"):
+            log, _ = self.switch("--manager-only", failure=failure, success=False)
+            self.assertIn("--manager assistant --resume", log.splitlines()[-1])
             if failure != "up":
                 self.assertNotIn("--force-recreate manager", log)
 

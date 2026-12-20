@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -30,6 +31,8 @@ func serveDrainFixture() {
 		}},
 		Drain: func(ctx context.Context, req wire.DrainParams) (wire.DrainResult, error) {
 			switch req.Reason {
+			case "delayed":
+				waitGate(os.Getenv("HOST_TEST_GATE_ADDR"))
 			case "slow":
 				<-ctx.Done()
 				return wire.DrainResult{}, ctx.Err()
@@ -40,7 +43,7 @@ func serveDrainFixture() {
 				close(release)
 				return wire.DrainResult{Resumed: true}, nil
 			}
-			return wire.DrainResult{Drained: true, SafeToCutover: true}, nil
+			return wire.DrainResult{Drained: true, SafeToCutover: true, Detail: req.Reason}, nil
 		},
 	})
 }
@@ -121,5 +124,58 @@ func TestProcDrainSupported(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProcDrainLateReplyAfterResume(t *testing.T) {
+	for _, action := range []extension.DrainAction{extension.DrainActionDrain, extension.DrainActionStatus} {
+		t.Run(string(action), func(t *testing.T) {
+			ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			s := spec(t, "drain")
+			s.Startup = true
+			s.Env = append(s.Env, "HOST_TEST_GATE_ADDR="+ln.Addr().String())
+			p := Start(t.Context(), s)
+			defer p.Stop()
+			waitState(t, p, StateRunning)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := ln.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				res, ok, err := p.Drain(ctx, extension.DrainParams{Action: action, Reason: "delayed"})
+				if err == nil && (!ok || !res.Drained) {
+					err = errors.New("missing delayed drain reply")
+				}
+				done <- err
+			}()
+			conn, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The old reply is still withheld when resume completes.
+			resumed, ok, err := p.Drain(ctx, extension.DrainParams{Action: extension.DrainActionResume})
+			conn.Close()
+			if delayedErr := <-done; delayedErr != nil {
+				t.Fatal(delayedErr)
+			}
+			if err != nil || !ok || !resumed.Resumed {
+				t.Fatalf("resume: %+v %v", resumed, err)
+			}
+			shutdown := extension.DrainParams{Action: extension.DrainActionDrain, Reason: "manager_shutdown"}
+			result, ok, err := p.Drain(ctx, shutdown)
+			if err != nil || !ok || result.Detail != shutdown.Reason {
+				t.Fatalf("shutdown skipped after resume: %+v %v", result, err)
+			}
+			result, ok, err = p.Drain(ctx, shutdown)
+			if err != nil || !ok || !result.Drained || result.Detail != "" {
+				t.Fatalf("redundant shutdown RPC: %+v %v", result, err)
+			}
+		})
 	}
 }

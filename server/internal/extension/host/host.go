@@ -228,7 +228,8 @@ func (r refused) Unwrap() error { return r.error }
 
 // session is one run's protocol connection.
 type session struct {
-	drained  bool // guarded by Proc.mu, valid only for this run
+	drainSeq uint64 // orders lifecycle calls under Proc.mu
+	drained  bool   // guarded by Proc.mu, valid only for this run
 	lifetime context.Context
 	run      string // host-minted identity of callbacks from this exact process attempt
 	peer     *rpc.Peer
@@ -631,6 +632,8 @@ func (p *Proc) Drain(ctx context.Context, params extension.DrainParams) (res ext
 		p.mu.Unlock()
 		return extension.DrainResult{Drained: true, SafeToCutover: true}, true, nil
 	}
+	s.drainSeq++
+	seq := s.drainSeq
 	if params.Action == extension.DrainActionResume {
 		s.drained = false
 	}
@@ -642,7 +645,9 @@ func (p *Proc) Drain(ctx context.Context, params extension.DrainParams) (res ext
 	}
 	if err == nil && params.Action != extension.DrainActionResume {
 		p.mu.Lock()
-		s.drained = res.Drained && res.SafeToCutover && !res.Committing
+		if p.sess == s && s.drainSeq == seq {
+			s.drained = res.Drained && res.SafeToCutover && !res.Committing
+		}
 		p.mu.Unlock()
 	}
 	return res, true, err
