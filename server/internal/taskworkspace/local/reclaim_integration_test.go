@@ -236,3 +236,77 @@ func TestSelectedReclaimRechecksStoppedLeaseAndReplays(t *testing.T) {
 		}
 	}
 }
+
+func TestReclaimLocalSourceBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+	}{
+		{"existing branch", "upstream_unverified"},
+		{"detached source", "upstream_unverified"},
+		{"reset primary", "worktree_unmerged"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := workspaceTemp(t)
+			s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
+			s.host = reclaimHost{}
+			repo := initLocalTestRepo(t, "trunk")
+			in := taskworkspace.LocalSourceRequest{Cwd: repo}
+			switch tc.name {
+			case "existing branch":
+				in.TaskBranch = "topic/keep"
+				workspaceGit(t, repo, "branch", in.TaskBranch)
+			case "detached source":
+				workspaceGit(t, repo, "switch", "--detach")
+			}
+			ready, req := executeLocalSourcePrepare(t, t.Context(), s, in)
+			if ready.State != "ready" || ready.Error != nil {
+				t.Fatalf("prepare: %+v", ready.Error)
+			}
+			r := ready.Repositories[0]
+			switch tc.name {
+			case "existing branch":
+				if !r.Input.Local.ExistingBranch || r.TaskBranch != in.TaskBranch {
+					t.Fatalf("expected existing branch: %+v", r)
+				}
+			case "detached source":
+				if r.Input.RequestedRef.Kind != "commit" {
+					t.Fatal(r.Input.RequestedRef)
+				}
+				workspaceGit(t, repo, "switch", "trunk")
+			case "reset primary":
+				workspaceGit(t, repo, "reset", "--hard", "HEAD~1")
+			}
+			req.UseID = "launch_old"
+			if got := reclaimCall(t, s, "acquire", req); got.Error != nil {
+				t.Fatal(got.Error)
+			}
+			e, lock, err := s.LockBackendReceipt(req.WorkspaceID, "start", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			h := &leaseHost{row: proto.Session{SessionID: "stopped", Cwd: ready.Plan.RootPath, Status: proto.StatusInterrupted}, stopped: true}
+			s.host = h
+			if err := e.Launch(req.UseID, true, false).BeforeDispatch(h.row.SessionID); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.RecordLaunchSession(h.row.SessionID); err != nil {
+				t.Fatal(err)
+			}
+			if err := lock.Close(); err != nil {
+				t.Fatal(err)
+			}
+			req.Reclaim = &taskworkspace.ReclaimRequest{Attempt: 1, ReconcileLaunches: true}
+			for range 2 {
+				got := reclaimCall(t, s, taskworkspace.ReclaimMethod, req)
+				if got.Error == nil || got.Error.Code != tc.reason || got.Cleanup != nil || got.Repositories[0].Removed ||
+					got.Launch != nil || len(got.Uses) != 0 || got.ReconciledAttempt != req.Reclaim.Attempt {
+					t.Fatalf("expected retained checkout and retired lease: %+v", got)
+				}
+				if head := strings.TrimSpace(workspaceGit(t, r.Path, "rev-parse", "HEAD")); head != r.ResolvedCommit {
+					t.Fatalf("checkout head changed to %s", head)
+				}
+			}
+		})
+	}
+}

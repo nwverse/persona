@@ -143,10 +143,11 @@ func (e launchInventory) terminalLaunchStopped(ctx context.Context, id string, c
 	if err := n.refreshHostInventory(ctx, true); err != nil {
 		return false
 	}
-	if _, live := n.agent(id); live || n.restarting(id) || n.externalStarts.has(id) || n.codexLoaded(id) {
-		return false
+	var stoppedAt int64
+	if st, ok := n.state.get(id); ok && st.StopCause != proto.StopUnknown {
+		stoppedAt = st.StopCauseAt
 	}
-	if start := n.starts.get(id); start != nil && start.ended.IsZero() {
+	if n.restarting(id) || n.startingSessionAfter(id, stoppedAt) {
 		return false
 	}
 	if n.stopCause(id) != proto.StopUnknown {
@@ -172,10 +173,8 @@ func (e launchInventory) terminalLaunchStopped(ctx context.Context, id string, c
 		}
 		return false
 	}
-	if !confirmedStarted {
-		return false
-	}
-	if !n.recordsLoaded() || n.startingSession(id) || n.runtimes.transcriptOf(id) != "" || n.desktopSession(id) {
+	if !confirmedStarted || !n.recordsLoaded() || n.startingSession(id) ||
+		n.runtimes.transcriptOf(id) != "" || n.desktopSession(id) {
 		return false
 	}
 	f, err := n.file(id)

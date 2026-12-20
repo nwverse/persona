@@ -63,7 +63,8 @@ func TestReclaimGeneratedFilesRequireIgnoredRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"web/dist/notes.txt", "web/dist/.env", "pkg/__pycache__/source.py", ".pytest_cache/notes",
-		"web/node_modules/notes", "web/node_modules/tool/.env", "web/node_modules/unknown/source", ".env"} {
+		"web/dist/.ENV.js", "web/node_modules/tool/.ENV", "web/node_modules/tool/.Env.local",
+		"web/node_modules/tool/.NPMRC", "web/node_modules/notes", "web/node_modules/tool/.env", "web/node_modules/unknown/source", ".env"} {
 		p := write(name, "keep")
 		check("worktree_ignored_files")
 		if err := os.Remove(p); err != nil {
@@ -99,5 +100,63 @@ func TestGeneratedPathsRefuseAliasesAndNestedStores(t *testing.T) {
 		if make(dependencyRoots).generated(wt, rel) {
 			t.Fatalf("accepted %q", rel)
 		}
+	}
+}
+
+func TestReclaimIgnoredDirectoryBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, dir, want string
+	}{
+		{"linked output", "web/dist/sub", "worktree_ignored_files"},
+		{"linked dependency", "web/node_modules/pkg", "worktree_ignored_files"},
+		{"nested output repository", "web/dist/nested", "worktree_ignored_files"},
+		{"nested dependency repository", "web/node_modules/nested", "worktree_ignored_files"},
+		{"mixed output", "web/dist", "worktree_dirty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wt, common := reclaimRepo(t)
+			write := func(name, text string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(name, []byte(text), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(filepath.Join(wt, ".gitignore"), "/web/dist/*\n!/web/dist/keep.txt\n/web/node_modules/\n")
+			write(filepath.Join(wt, "web", "package.json"), "{}")
+			write(filepath.Join(wt, "web", "package-lock.json"), "{}")
+			runGitReclaimTest(t, wt, "add", ".")
+			runGitReclaimTest(t, wt, "-c", "user.name=Example", "-c", "user.email=me@example.com", "commit", "-m", "Track ignore rules")
+			write(filepath.Join(wt, "web", "dist", "app.js"), "bundle")
+			if code, reason := CheckReclaim(t.Context(), wt, common); code != "" {
+				t.Fatalf("clean control: %s %s", code, reason)
+			}
+			dir := filepath.Join(wt, tc.dir)
+			switch tc.name {
+			case "linked output", "linked dependency":
+				outside := t.TempDir()
+				write(filepath.Join(outside, "package.json"), "{}")
+				write(filepath.Join(outside, "app.js"), "keep")
+				if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, dir); err != nil {
+					t.Fatal(err)
+				}
+			case "mixed output":
+				write(filepath.Join(dir, "keep.txt"), "keep")
+			default:
+				runGitReclaimTest(t, wt, "init", "-b", "main", dir)
+				write(filepath.Join(dir, "app.js"), "keep")
+				if tc.dir == "web/node_modules/nested" {
+					write(filepath.Join(dir, "package.json"), "{}")
+				}
+			}
+			if code, reason := CheckReclaim(t.Context(), wt, common); code != tc.want {
+				t.Fatalf("got %q (%s), want %q", code, reason, tc.want)
+			}
+		})
 	}
 }

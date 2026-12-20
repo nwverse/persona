@@ -24,16 +24,28 @@ func (roots dependencyRoots) generated(checkout, rel string) bool {
 	}
 	parts := strings.Split(rel, "/")
 	for _, part := range parts {
-		if strings.EqualFold(part, ".git") || strings.HasPrefix(part, ".env") || part == ".npmrc" {
+		lower := strings.ToLower(part)
+		if lower == ".git" || strings.HasPrefix(lower, ".env") || lower == ".npmrc" {
 			return false
 		}
 	}
 	file := filepath.Join(checkout, filepath.FromSlash(rel))
-	info, err := os.Lstat(file)
-	if err != nil || NoLinks(filepath.Dir(file)) != nil {
+	if NoLinks(filepath.Dir(file)) != nil {
 		return false
 	}
 	dirs := parts[:len(parts)-1]
+	// Git may enumerate individual ignored files inside an unborn repository.
+	parent := checkout
+	for _, name := range dirs {
+		parent = filepath.Join(parent, name)
+		if _, err := os.Lstat(filepath.Join(parent, ".git")); !os.IsNotExist(err) {
+			return false
+		}
+	}
+	info, err := os.Lstat(file)
+	if err != nil {
+		return false
+	}
 	if i := slices.Index(dirs, "node_modules"); i >= 0 {
 		root := path.Dir(strings.Join(parts[:i+1], "/"))
 		if _, seen := roots[root]; !seen {

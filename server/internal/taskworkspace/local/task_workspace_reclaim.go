@@ -89,17 +89,22 @@ func (e *Executor) reclaimCheckouts(ctx context.Context, req taskworkspace.Recla
 			}
 			continue
 		}
-		if problem := e.checkReclaimCheckout(ctx, r); problem != nil {
-			// A stopped session need not pin a dirty checkout. Recheck
-			// occupancy after Git inspection before retiring its lease.
-			if (problem.Code == "worktree_dirty" || problem.Code == "worktree_ignored_files") &&
-				req.ReconcileLaunches && e.checkReclaimLeases(ctx, req) == "" {
-				e.settleReclaimLeases(req)
+		problem := e.checkReclaimCheckout(ctx, r)
+		if problem == nil {
+			if code := e.proveReclaimHead(ctx, r, merges, true); code != "" {
+				problem = e.reclaimProblem(code, r.RepoID, r.Path)
+			}
+		}
+		if problem != nil {
+			// A stopped session need not pin a dirty or unmerged checkout.
+			// Recheck occupancy after Git inspection before retiring its lease.
+			switch problem.Code {
+			case "worktree_dirty", "worktree_ignored_files", "worktree_unmerged", "upstream_unverified":
+				if req.ReconcileLaunches && e.checkReclaimLeases(ctx, req) == "" {
+					e.settleReclaimLeases(req)
+				}
 			}
 			return problem
-		}
-		if code := e.proveReclaimHead(ctx, r, merges, true); code != "" {
-			return e.reclaimProblem(code, r.RepoID, r.Path)
 		}
 	}
 	if !missingRoot {
