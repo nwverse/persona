@@ -574,6 +574,13 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			fail(err)
 			return
 		}
+		// Without an Edge there is no final ask_idle. Both the direct exec
+		// and the controlled stop must check native turns before starting the watchdog.
+		if u.handover == nil && !u.forceRequested() && !u.h.verifyIdleRelease() {
+			restore()
+			fail(errUpdateBusy)
+			return
+		}
 		if p.ControlledReady {
 			if err := secretkey.SyncDir(u.dir); err != nil {
 				restore()

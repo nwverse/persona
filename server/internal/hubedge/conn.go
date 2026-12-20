@@ -278,8 +278,8 @@ func (s *Slot) SwitchIfIdle(ctx context.Context, binary, prev, kind string, expe
 }
 
 // SwitchControlled holds the Edge's route through the candidate's stopped backup and migration.
-func (s *Slot) SwitchControlled(ctx context.Context, binary string, expect int64) error {
-	return s.switchRequest(ctx, Msg{T: MsgSwitch, Binary: binary, Kind: KindUpdate, Expect: expect, Controlled: true})
+func (s *Slot) SwitchControlled(ctx context.Context, binary string, expect int64, idle bool) error {
+	return s.switchRequest(ctx, Msg{T: MsgSwitch, Binary: binary, Kind: KindUpdate, Expect: expect, Controlled: true, Idle: idle})
 }
 
 type switchReceipt struct {

@@ -97,7 +97,7 @@ func (u *updater) switchControlled(p update.Pending) error {
 	ctx := context.Background()
 	u.cutoverShutdown.Store(&p)
 	if u.h.slot != nil {
-		err := u.h.slot.SwitchControlled(ctx, p.RunPath(), p.ToBuild)
+		err := u.h.slot.SwitchControlled(ctx, p.RunPath(), p.ToBuild, !u.forceRequested())
 		if err != nil {
 			u.cutoverShutdown.Store(nil)
 		}

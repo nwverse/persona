@@ -103,30 +103,26 @@ func gz(b []byte) []byte {
 	return buf.Bytes()
 }
 
-// updatingHub is a hub of build 202611021500 that updates from p, running target (its "binary"), with one machine.
-// execs returns a copy of the paths the hub exec'd so far: the update runs exec on its own goroutine.
-func updatingHub(t *testing.T, p *fakePublisher, channel string) (*Hub, *Machine, string, func() []string) {
-	t.Helper()
-	h := newTestHub(t)
-	h.build = update.Make("v1-202611021500", channel, "202611021500", p.srv.URL+"/dl")
-	h.version = h.build.Version
-	u := h.upd
-	u.client = p.srv.Client()
-	u.idleEvery, u.confirmIn, u.manualIdle = 20*time.Millisecond, 300*time.Millisecond, 2*time.Second
-	target := filepath.Join(t.TempDir(), "personad")
-	if err := os.WriteFile(target, []byte("#!/bin/sh\necho old\n"), 0o755); err != nil {
+func TestUpdateWithoutEdgeNeedsNativeProof(t *testing.T) {
+	p := newPublisher(t, "v2-202611021700", 202611021700)
+	h, m, target, execs := updatingHub(t, p, "release")
+	m.peer = nil
+	setSessions(m, proto.Session{SessionID: "s", Status: proto.StatusIdle})
+	ctx := context.Background()
+	h.upd.manualIdle = 150 * time.Millisecond
+	if _, err := h.upd.check(ctx); err != nil {
 		t.Fatal(err)
 	}
-	u.target = func() (string, error) { return target, nil }
-	u.services = serviceFinder{} // not this computer's
-	var mu sync.Mutex
-	var execd []string
-	u.exec = func(path string) error { mu.Lock(); execd = append(execd, path); mu.Unlock(); return nil }
-	execs := func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(execd) }
-	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "ssh"})
-	m.online = true
-	h.machines, h.byID["box"] = append(h.machines, m), m
-	return h, m, target, execs
+	if err := h.upd.begin(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "deferred or exec", func() bool { return h.upd.view().State == "failed" || len(execs()) != 0 })
+	if len(execs()) != 0 {
+		t.Fatal("standalone restart accepted a display-only list without a native check")
+	}
+	if b, _ := os.ReadFile(target); string(b) != "#!/bin/sh\necho old\n" {
+		t.Fatal("replaced the serving program")
+	}
 }
 
 func waitFor(t *testing.T, what string, ok func() bool) {
@@ -163,12 +159,6 @@ func updateStacks() string {
 		}
 	}
 	return strings.Join(out, "\n\n")
-}
-
-func setSessions(m *Machine, ss ...proto.Session) {
-	m.mu.Lock()
-	m.sessions = ss
-	m.mu.Unlock()
 }
 
 func TestUpdateViewReleaseTimestamp(t *testing.T) {
@@ -835,7 +825,12 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	if _, err := h.upd.check(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.upd.begin(context.Background(), false); err != nil {
+	// A never-connected machine cannot prove idle. Exercise the platform
+	// download contract with the operator-confirmed path instead.
+	if h.verifyIdleRelease() {
+		t.Fatal("a never-connected node authorized a planned restart")
+	}
+	if err := h.upd.begin(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "the restart", func() bool { return len(execs()) == 1 })

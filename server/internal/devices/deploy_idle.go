@@ -95,8 +95,19 @@ func (m *Machine) listForUpdate(ctx context.Context, handoff bool) (sessions []p
 }
 
 func uncertainUpdateRow(s proto.Session) bool {
-	return s.SessionID == "" || s.State == proto.StateUnknown || s.Status == proto.StatusUnknown ||
-		s.Status == "" && s.State == ""
+	// Older providers may supply only one field. Every supplied value has
+	// to be understood before the usual restart ownership rules apply.
+	switch s.Status {
+	case "", proto.StatusIdle, proto.StatusDone, proto.StatusWorking, proto.StatusBlocked, proto.StatusOffline:
+	default:
+		return true
+	}
+	switch s.State {
+	case "", proto.StateIdle, proto.StateUnread, proto.StateWorking, proto.StateNeedsYou, proto.StateOffline:
+	default:
+		return true
+	}
+	return s.SessionID == "" || s.Status == "" && s.State == ""
 }
 
 // sessionAtWork: the old commit check (nodes before node_update_idle) refuses while s is at work.

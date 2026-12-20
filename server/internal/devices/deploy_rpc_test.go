@@ -710,3 +710,25 @@ func TestIncompleteListNeverPermitsUpdate(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateUnrecognizedRowBlocksEvenNodeIdleReply(t *testing.T) {
+	for _, row := range []proto.Session{
+		{SessionID: "s", Status: "future-status", State: proto.StateIdle},
+		{SessionID: "s", Status: proto.StatusIdle, State: "future-state"},
+		{SessionID: "s", Status: proto.StatusUnknown, State: proto.StateIdle},
+		{SessionID: "s", Status: proto.StatusIdle, State: proto.StateUnknown},
+		{SessionID: "s"},
+	} {
+		_, m, n, _ := linkedDeployFixture(t, kindLink)
+		m.mu.Lock()
+		m.info.Capabilities = append(m.info.Capabilities, nodeproto.NodeUpdateIdle)
+		m.mu.Unlock()
+		n.mu.Lock()
+		n.sessions = []proto.Session{row}
+		n.updateBusy = new(false)
+		n.mu.Unlock()
+		if busy, err := m.nodeUpdateBusy(t.Context(), false); !busy && err == nil {
+			t.Errorf("accepted status %q and state %q", row.Status, row.State)
+		}
+	}
+}
