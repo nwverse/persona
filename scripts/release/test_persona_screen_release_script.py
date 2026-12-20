@@ -3,6 +3,7 @@
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -14,15 +15,17 @@ BASH = shutil.which("bash") or "/bin/bash"
 TARGET = "x86_64-pc-windows-gnu"
 LINKER = "x86_64-w64-mingw32-gcc"
 # The outside commands the script runs. A test PATH carries these and nothing else, so no real cargo,
-# rustc or mingw linker on the machine can leak into a test.
-TOOLS = ("mkdir", "cp", "chmod", "rm", "dirname", "id")
+# rustc or mingw linker on the machine can leak into a test, and the script must need nothing else
+# (id is deliberately absent: the default target dir's uid comes from the shell's EUID).
+TOOLS = ("mkdir", "cp", "chmod", "rm", "dirname")
 # A stub cargo that "builds" the exe into CARGO_TARGET_DIR and records the RUSTFLAGS, the target
-# directory and the fact that it ran at all when asked.
+# directory, its argv and the fact that it ran at all when asked.
 BUILD_OK = f"""mkdir -p "$CARGO_TARGET_DIR/{TARGET}/release"
 echo stub > "$CARGO_TARGET_DIR/{TARGET}/release/persona-screen.exe"
 [ -z "$PS_TEST_RECORD" ] || echo "$RUSTFLAGS" > "$PS_TEST_RECORD"
 [ -z "$PS_TEST_TARGET_RECORD" ] || echo "$CARGO_TARGET_DIR" > "$PS_TEST_TARGET_RECORD"
 [ -z "$PS_TEST_CALLED" ] || echo "$CARGO_TARGET_DIR" > "$PS_TEST_CALLED"
+[ -z "$PS_TEST_ARGV" ] || printf '%s\\n' "$@" > "$PS_TEST_ARGV"
 exit 0"""
 
 
@@ -85,10 +88,10 @@ class PersonaScreenReleaseScript(unittest.TestCase):
             run_env.pop(name, None)
         return run_env
 
-    def run_script(self, *platforms, path=None, home=None, env=None, unset=(), script=SCRIPT, out=None):
+    def run_script(self, *platforms, path=None, home=None, env=None, unset=(), script=SCRIPT, out=None, cwd=None):
         return subprocess.run(
             [BASH, str(script), str(self.out if out is None else out), *platforms],
-            capture_output=True, text=True,
+            capture_output=True, text=True, cwd=cwd,
             env=self.script_env(path=path, home=home, env=env, unset=unset),
         )
 
@@ -399,9 +402,10 @@ class PersonaScreenReleaseScript(unittest.TestCase):
 
     def test_default_target_dir_is_namespaced_by_uid(self):
         """The default target directory carries the current uid, so in a shared /tmp it is not a fixed name another
-        user can occupy first."""
+        user can occupy first. The uid comes from the shell's EUID: the test PATH has no id command."""
         _, script = self.copy_script_to_tmp_crate()
         bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        self.assertFalse((bindir / "id").exists())
         record = self.tmp / "target-dir-uid"
         r = self.run_script(
             "windows/amd64", path=bindir, script=script, env={"PS_TEST_TARGET_RECORD": str(record)},
@@ -560,8 +564,8 @@ class PersonaScreenReleaseScript(unittest.TestCase):
         self.assert_failed(r, "the build tree would land in the release output", out.resolve(), out=out)
 
     def test_build_log_is_not_written_inside_the_out_dir(self):
-        """With TMPDIR resolving inside <out dir> the build log must fall back elsewhere. A failing build keeps its
-        log, so this is where the path matters."""
+        """The build log never lands in <out dir>, whatever TMPDIR says. A failing build keeps its log, so this is
+        where the path matters."""
         _, script = self.copy_script_to_tmp_crate()
         bindir = self.make_bin(cargo="exit 1", sysroot=self.make_sysroot(True), linker=True)
         out = self.tmp / "out-is-tmp"
@@ -584,7 +588,7 @@ class PersonaScreenReleaseScript(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in out.iterdir()), [], r.stdout + r.stderr)
 
     def test_successful_build_with_tmpdir_inside_out_dir_leaves_only_the_artifact(self):
-        """The log fallback also works when the build succeeds and the build directory does not exist yet: the
+        """The build log lives in the build directory, which may not exist yet: the directory is created first. The
         output directory ends up with the artifact and nothing else."""
         _, script = self.copy_script_to_tmp_crate()
         bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
@@ -598,6 +602,7 @@ class PersonaScreenReleaseScript(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assert_summary(r, "1 built, 0 skipped")
         self.assertEqual(sorted(p.name for p in out.iterdir()), ["persona-screen-windows-amd64.exe"])
+        self.assertTrue((target / TARGET / "release" / "persona-screen.exe").is_file())
 
     def test_symlinked_home_is_remapped_in_physical_form_too(self):
         """The refusal compares against the physical home, so the remap has to cover the physical home as well as
@@ -620,6 +625,147 @@ class PersonaScreenReleaseScript(unittest.TestCase):
             flags.index(physical_remap),
             flags.index(f"--remap-path-prefix={(self.tmp / 'checkout').resolve()}=."),
         )
+
+    def test_cargo_is_invoked_with_locked_release_and_the_windows_target(self):
+        """The stub cargo records its argv: the build must be locked, a release build, for the Windows GNU target,
+        and nothing else."""
+        _, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        record = self.tmp / "cargo-argv"
+        r = self.run_script("windows/amd64", path=bindir, script=script, env={"PS_TEST_ARGV": str(record)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assert_summary(r, "1 built, 0 skipped")
+        self.assertEqual(record.read_text().splitlines(), ["build", "--locked", "--release", "--target", TARGET])
+
+    def test_successful_build_leaves_the_artifact_with_mode_755(self):
+        _, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        r = self.run_script("windows/amd64", path=bindir, script=script)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        artifact = self.out / "persona-screen-windows-amd64.exe"
+        self.assertTrue(artifact.is_file(), r.stdout + r.stderr)
+        self.assertEqual(stat.S_IMODE(artifact.stat().st_mode), 0o755)
+
+    def test_sysroot_probe_runs_in_the_crate_directory(self):
+        """cargo builds in the crate directory; the sysroot probe must run there too, so a toolchain pinned by the
+        crate selects the same one for the probe and the build, whatever the caller's working directory is."""
+        crate, script = self.copy_script_to_tmp_crate()
+        sysroot = self.make_sysroot(True)
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=sysroot, linker=True)
+        record = self.tmp / "rustc-cwd"
+        self.write_stub(bindir / "rustc", f'pwd > "{record}"\necho "{sysroot}"\nexit 0')
+        r = self.run_script("windows/amd64", path=bindir, script=script, cwd=self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assert_summary(r, "1 built, 0 skipped")
+        self.assertEqual(Path(record.read_text().strip()).resolve(), crate.resolve())
+
+    def test_build_log_lives_inside_the_target_dir(self):
+        """A failing build keeps its log. It must be inside the validated target directory, with the pid in its
+        name, and nothing may be logged to the shared temp directory."""
+        _, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(cargo="exit 1", sysroot=self.make_sysroot(True), linker=True)
+        target = self.tmp / "explicit-target"
+        r = self.run_script(
+            "windows/amd64", path=bindir, script=script, env={"CARGO_TARGET_DIR": str(target)},
+        )
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        match = re.search(r"FAILED \(see (.+)\)", r.stdout)
+        self.assertIsNotNone(match, r.stdout + r.stderr)
+        log = Path(match.group(1))
+        self.assertEqual(log.parent, target.resolve())
+        self.assertTrue(log.is_file(), r.stdout + r.stderr)
+        self.assertRegex(log.name, r"^persona-screen-windows-amd64-\d+\.log$")
+        self.assertEqual(list(self.tmp.resolve().glob("persona-screen-windows-amd64-*.log")), [])
+
+    def log_plant_wrapper(self, script, target, plant):
+        """A wrapper that plants an entry at the build-log name under the pid the script will have, then execs the
+        script (exec keeps the pid, so $$ is the same in both). The entry goes in the target dir and in TMPDIR: a
+        script that still logged to the shared temp directory would meet it too. plant is sh code run with $1 as
+        the path to plant at."""
+        wrapper = self.tmp / "plant-and-run"
+        pidfile = self.tmp / "wrapper-pid"
+        name = "persona-screen-windows-amd64-$$.log"
+        self.write_stub(wrapper, "\n".join([
+            f'echo "$$" > "{pidfile}"',
+            "plant() {",
+            f"  {plant}",
+            "}",
+            f'plant "{target.resolve()}/{name}"',
+            f'plant "{self.tmp.resolve()}/{name}"',
+            f'exec "{BASH}" "{script}" "$@"',
+        ]))
+        return wrapper, pidfile
+
+    def test_planted_symlink_at_the_build_log_is_not_followed(self):
+        """A symlink planted at the log name must be refused, not written through: the redirect must not truncate
+        the file it points at, and the build must fail with a clear error."""
+        _, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(
+            cargo='echo "stub cargo output"\n' + BUILD_OK, sysroot=self.make_sysroot(True), linker=True,
+        )
+        target = self.tmp / "log-target"
+        target.mkdir()
+        victim = self.tmp / "victim"
+        victim.write_text("keep me")
+        called = self.tmp / "cargo-was-called"
+        ln = shutil.which("ln")
+        self.assertIsNotNone(ln)
+        wrapper, pidfile = self.log_plant_wrapper(script, target, f'"{ln}" -s "{victim}" "$1"')
+        r = self.run_script(
+            "windows/amd64", path=bindir, script=wrapper,
+            env={"CARGO_TARGET_DIR": str(target), "PS_TEST_CALLED": str(called)},
+        )
+        self.assertEqual(victim.read_text(), "keep me", "the build wrote through the planted symlink")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("unsafe build log path", r.stdout + r.stderr)
+        self.assert_summary(r, "0 built, 0 skipped, 1 failed")
+        self.assertFalse(called.exists())
+        planted = target.resolve() / f"persona-screen-windows-amd64-{pidfile.read_text().strip()}.log"
+        self.assertTrue(planted.is_symlink(), "the symlink must be refused, not replaced")
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), [])
+
+    def test_file_at_the_build_log_is_refused_not_truncated(self):
+        """A file already at the log name (a leftover, or one another user planted) is refused, not truncated, and
+        the failure names the path instead of reporting an unexplained build failure."""
+        _, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(
+            cargo='echo "stub cargo output"\n' + BUILD_OK, sysroot=self.make_sysroot(True), linker=True,
+        )
+        target = self.tmp / "log-target"
+        target.mkdir()
+        called = self.tmp / "cargo-was-called"
+        wrapper, pidfile = self.log_plant_wrapper(script, target, "printf 'keep me\\n' > \"$1\"")
+        r = self.run_script(
+            "windows/amd64", path=bindir, script=wrapper,
+            env={"CARGO_TARGET_DIR": str(target), "PS_TEST_CALLED": str(called)},
+        )
+        planted = target.resolve() / f"persona-screen-windows-amd64-{pidfile.read_text().strip()}.log"
+        self.assertEqual(planted.read_text(), "keep me\n", "the build truncated the file at the log path")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("unsafe build log path", r.stdout + r.stderr)
+        self.assert_summary(r, "0 built, 0 skipped, 1 failed")
+        self.assertFalse(called.exists())
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), [])
+
+    def test_tmpdir_default_inside_checkout_or_home_falls_back_and_is_validated(self):
+        """A TMPDIR that resolves inside the checkout or $HOME (a relative TMPDIR is read against the crate
+        directory) must not make the script fail on its own default: it falls back to
+        /tmp/persona-screen-target-<uid>. The fallback goes through the same privacy check, so with HOME=/tmp it is
+        refused too, which names the path that was chosen without the build writing anything."""
+        crate, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        fallback = (Path("/tmp") / f"persona-screen-target-{os.getuid()}").resolve()
+        for tmpdir in (str(crate), "rel-tmp", "/tmp"):
+            with self.subTest(tmpdir=tmpdir):
+                called = self.tmp / "cargo-was-called"
+                r = self.run_script(
+                    "windows/amd64", path=bindir, script=script, home="/tmp",
+                    env={"TMPDIR": tmpdir, "PS_TEST_CALLED": str(called)},
+                )
+                self.assert_refused(r, fallback)
+                self.assertIn("the home directory", r.stdout + r.stderr)
+                self.assertFalse(called.exists())
+                self.assertEqual(list(crate.rglob("persona-screen-target-*")), [])
 
 
 if __name__ == "__main__":
