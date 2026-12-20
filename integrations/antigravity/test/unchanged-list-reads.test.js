@@ -60,13 +60,24 @@ function exchange(index, answer) {
 }
 
 // Counts every read of a file's content or of a folder under root, by path.
+function isWriteOpenFlag(flags) {
+  // openSync/open accept a numeric flag (O_WRONLY=1 / O_RDWR=2 in the low two
+  // bits) or a string mode ('w', 'a', 'r+', ...). The list helper drives a
+  // rename that persists .persona-title, so a write open must not be counted
+  // as a read of the unchanged list.
+  if (typeof flags === 'number') return (flags & 3) !== 0
+  if (typeof flags === 'string') return /[wa+]/.test(flags)
+  return false
+}
+
 function countReads(t, root) {
   const reads = []
   let on = false
   const wrap = (target, name) => {
     const original = target[name]
     target[name] = function (path, ...args) {
-      if (on && String(path).startsWith(root)) reads.push(`${name} ${String(path).slice(root.length)}`)
+      const writeOpen = (name === 'openSync' || name === 'open') && isWriteOpenFlag(args[0])
+      if (on && !writeOpen && String(path).startsWith(root)) reads.push(`${name} ${String(path).slice(root.length)}`)
       return original.call(this, path, ...args)
     }
     t.after(() => { target[name] = original })
