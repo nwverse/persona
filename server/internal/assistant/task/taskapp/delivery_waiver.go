@@ -166,11 +166,11 @@ func waiverChoiceTokens(s string) map[string]struct{} {
 
 // deliveryWaiverNegativePhrases are CJK/mixed phrases that withhold or defer the
 // close/delivery confirmation; matched after compacting.
-var deliveryWaiverNegativePhrases = []string{
-	"先不", "暂不", "暂时不", "先别", "不要合", "不合", "不合并", "别合", "别并",
-	"不通过", "未通过", "不同意", "不可以", "不能", "不准", "不可", "拒绝", "暂缓", "推迟", "延后", "延期", "等等再",
-	"再看", "再观察", "再复盘", "复盘", "保持现状", "保持resolved", "保持resolv",
-	"保持", "别关", "不要关", "不关闭", "先不关", "等回归", "等完整", "等完整回归", "未完成",
+var deliveryWaiverNegativePhrases = []string{ // i18n-ignore: literal owner decision data matched by original text
+	"先不", "暂不", "暂时不", "先别", "不要合", "不合", "不合并", "别合", "别并", // i18n-ignore
+	"不通过", "未通过", "不同意", "不可以", "不能", "不准", "不可", "拒绝", "暂缓", "推迟", "延后", "延期", "等等再", // i18n-ignore
+	"再看", "再观察", "再复盘", "复盘", "保持现状", "保持resolved", "保持resolv", // i18n-ignore
+	"保持", "别关", "不要关", "不关闭", "先不关", "等回归", "等完整", "等完整回归", "未完成", // i18n-ignore
 }
 
 // deliveryWaiverNegativeWords are whole ASCII tokens that refuse or defer.
@@ -181,11 +181,11 @@ var deliveryWaiverNegativeWords = []string{
 
 // deliveryWaiverAffirmativePhrases are CJK/mixed phrases that close the task or
 // confirm the delivery/deployment. Literal decision data, not product copy.
-var deliveryWaiverAffirmativePhrases = []string{
-	"结项", "关单", "关闭任务", "任务关闭", "可以关", "直接关", "确认关", "同意关",
-	"通过", "验收", "同意", "确认", "可以", "没问题",
-	"已上线", "上线完成", "确认上线", "可以上线", "部署完成", "已部署", "确认部署", "已经上线",
-	"参考链接后关", "改成参考链接", "改参考链接", "参考链接",
+var deliveryWaiverAffirmativePhrases = []string{ // i18n-ignore: literal owner decision data matched by original text
+	"结项", "关单", "关闭任务", "任务关闭", "可以关", "直接关", "确认关", "同意关", // i18n-ignore
+	"通过", "验收", "同意", "确认", "可以", "没问题", // i18n-ignore
+	"已上线", "上线完成", "确认上线", "可以上线", "部署完成", "已部署", "确认部署", "已经上线", // i18n-ignore
+	"参考链接后关", "改成参考链接", "改参考链接", "参考链接", // i18n-ignore
 }
 
 // deliveryWaiverAffirmativeWords are whole ASCII tokens affirming close/live.
