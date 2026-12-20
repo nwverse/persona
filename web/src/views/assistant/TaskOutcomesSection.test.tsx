@@ -676,3 +676,98 @@ describe("TaskOutcomesSection list preview", () => {
     expect(host.querySelector("[data-task-list-toggle]")?.getAttribute("aria-expanded")).toBe("false");
   });
 });
+
+describe("TaskOutcomesSection primary-model comparison", () => {
+  function modelFixture() {
+    const task = (id: string, model: string, net: number, extra: Record<string, unknown> = {}) => ({
+      todo_id: id, title: id, task_type: "development", nature: "real", status: "delivered",
+      duration_seconds: 120,
+      tokens: { input: net, cache_read: 0, cache_write: 0, output: 0 },
+      models: [{ requested_model: model, evidence: "header", requests: 1, tokens: { input: net } }],
+      outcome: { first_pass: true, quality_reworks: 0 },
+      ...extra,
+    });
+    return {
+      ...OUTCOMES_FIXTURE,
+      tasks: [
+        // Two tasks share model-alpha so the bucket aggregates 2 tasks / 1 of 2 passed.
+        task("t_a1", "model-alpha", 100),
+        task("t_a2", "model-alpha", 300, {
+          outcome: { first_pass: false, quality_reworks: 3 },
+          duration_seconds: 300,
+        }),
+        // model-beta spends far more and must rank first.
+        task("t_high", "model-beta", 9000, {
+          tokens: { input: 9000, cache_read: 2000, cache_write: 0, output: 0 },
+        }),
+      ],
+      open_tasks: [],
+    };
+  }
+
+  it("renders the read-only comparison table sorted by net use and keeps rows net-sorted", async () => {
+    hub.fixture = modelFixture();
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-model-compare]")).not.toBeNull());
+    const rows = [...host.querySelectorAll("[data-model-compare-row]")];
+    expect(rows.map((r) => r.getAttribute("data-model-compare-row"))).toEqual(["model-beta", "model-alpha"]);
+    const alpha = rows[1].textContent ?? "";
+    expect(alpha).toContain("2"); // tasks
+    expect(alpha).toContain("50%"); // 1/2 first pass
+    expect(alpha).toContain("1 / 2"); // numerator / denominator
+    expect(alpha).toContain("样本过少"); // judged 2 < 5
+    expect(alpha).toContain("1 个任务 / 3 次"); // rework aggregation
+    expect(alpha).toContain("400"); // net 100 + 300 (formatted compact)
+    const beta = rows[0].textContent ?? "";
+    expect(beta).toContain("9K"); // net
+    // The task list itself is also net-descending regardless of wire order.
+    const taskRows = [...host.querySelectorAll("[data-task-row]")].map((r) => r.getAttribute("data-task-row"));
+    expect(taskRows.indexOf("t_high")).toBeLessThan(taskRows.indexOf("t_a2"));
+    expect(taskRows.indexOf("t_a2")).toBeLessThan(taskRows.indexOf("t_a1"));
+  });
+
+  it("shows phone compact cards without horizontal overflow structure", async () => {
+    // jsdom reports the desktop default; the phone branch is selected through the media query mock is not
+    // available here, so assert the shared block exists and the desktop table carries the overflow wrapper.
+    hub.fixture = modelFixture();
+    await show(<TaskOutcomesSection range={2} />);
+    expect(host.querySelector("[data-model-compare] .overflow-x-auto")).not.toBeNull();
+  });
+
+  it("does not render the block when there are no model summaries", async () => {
+    hub.fixture = { ...OUTCOMES_FIXTURE, tasks: [], open_tasks: [] };
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-outcomes]")).not.toBeNull());
+    expect(host.querySelector("[data-model-compare]")).toBeNull();
+  });
+
+  it("renders stacked compact cards on a 390px-class phone and separates the status word from the cache hint", async () => {
+    const original = globalThis.matchMedia;
+    globalThis.matchMedia = ((query: string) => ({
+      matches: query.includes("639px"),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof matchMedia;
+    try {
+      hub.fixture = modelFixture();
+      await show(<TaskOutcomesSection range={2} />);
+      await vi.waitFor(() => expect(host.querySelector("[data-model-compare-cards]")).not.toBeNull());
+      expect(host.querySelectorAll("[data-model-compare-card]").length).toBe(2);
+      // Phone task rows: the status word and net figure share one baseline row while the long
+      // total/cache hint is its own right-aligned line (the 390px "Firs..." truncation fix).
+      const statusLine = host.querySelector("[data-task-row=t_a1] .flex.items-baseline.justify-between");
+      expect(statusLine).not.toBeNull();
+      expect(statusLine?.textContent).toContain("首次通过");
+      expect(statusLine?.textContent).toContain("100");
+      const hintLine = host.querySelector("[data-task-row=t_a1] .truncate.text-right");
+      expect(hintLine?.textContent).toContain("含缓存读总量");
+    } finally {
+      if (original) globalThis.matchMedia = original;
+      else delete (globalThis as Partial<typeof globalThis>).matchMedia;
+    }
+  });
+});

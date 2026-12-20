@@ -414,6 +414,20 @@ export async function fetchTaskOutcomes(q: OutcomeQuery = {}): Promise<TaskOutco
   }
 }
 
+/**
+ * One dispatch-policy advice record from the parallel backend contract (#33504 follow-up). Every field is tolerant:
+ * an older hub omits `advice` entirely and the UI keeps the unavailable note, never synthesising a recommendation.
+ */
+export interface DispatchAdvice {
+  at: string | null;
+  mode: string | null; // "shadow" | "live" | "active" (unknown wire values pass through verbatim)
+  tier: string | null;
+  suggestedModel: string | null;
+  actualModel: string | null;
+  reason: string | null;
+  matched: boolean | null;
+}
+
 export interface TaskDetailResponse {
   schemaVersion: number | null;
   todoId: string;
@@ -422,6 +436,7 @@ export interface TaskDetailResponse {
   attempts: TaskAttempt[];
   requests: TaskRequestEvidence[];
   events: TaskOutcomeEvent[];
+  advice: DispatchAdvice[];
   missingFields: MissingFields | null;
   nextCursor: string | null;
 }
@@ -468,10 +483,27 @@ export interface TaskRequestEvidence {
   attribution: string | null;
 }
 
+/**
+ * The small set of read-only detail fields the timeline renders as a compact reason line. Everything else in the
+ * wire `detail` stays in {@link TaskOutcomeEvent.detail} untouched; only these safe keys are typed here so the UI
+ * never reaches into an arbitrary record.
+ */
+export interface TaskEventDetail {
+  summary: string | null;
+  reason: string | null;
+  note: string | null;
+  verdict: string | null;
+  round: number | null;
+  reworkKind: string | null;
+  fromModel: string | null;
+  toModel: string | null;
+}
+
 export interface TaskOutcomeEvent {
   at: string | null;
   kind: string;
   detail: Record<string, unknown>;
+  safeDetail: TaskEventDetail;
 }
 
 function decodeAttempt(v: unknown): TaskAttempt | null {
@@ -537,10 +569,39 @@ function decodeRequest(v: unknown): TaskRequestEvidence | null {
   };
 }
 
+function decodeEventDetail(v: unknown): TaskEventDetail {
+  const o = obj(v) ?? {};
+  return {
+    summary: str(o.summary),
+    reason: str(o.reason),
+    note: str(o.note),
+    verdict: str(o.verdict),
+    round: int(o.round),
+    reworkKind: str(o.rework_kind),
+    fromModel: str(o.from_model),
+    toModel: str(o.to_model),
+  };
+}
+
 function decodeEvent(v: unknown): TaskOutcomeEvent | null {
   const o = obj(v);
   if (!o || !str(o.kind)) return null;
-  return { at: str(o.at), kind: str(o.kind) as string, detail: obj(o.detail) ?? {} };
+  const detail = obj(o.detail) ?? {};
+  return { at: str(o.at), kind: str(o.kind) as string, detail, safeDetail: decodeEventDetail(detail) };
+}
+
+function decodeAdvice(v: unknown): DispatchAdvice | null {
+  const o = obj(v);
+  if (!o) return null;
+  return {
+    at: str(o.at),
+    mode: str(o.mode),
+    tier: str(o.tier),
+    suggestedModel: str(o.suggested_model),
+    actualModel: str(o.actual_model),
+    reason: str(o.reason),
+    matched: bool(o.matched),
+  };
 }
 
 export function decodeDetail(raw: unknown): TaskDetailResponse {
@@ -554,6 +615,7 @@ export function decodeDetail(raw: unknown): TaskDetailResponse {
     attempts: Array.isArray(o.attempts) ? o.attempts.map(decodeAttempt).filter((x): x is TaskAttempt => x !== null) : [],
     requests: Array.isArray(o.requests) ? o.requests.map(decodeRequest).filter((x): x is TaskRequestEvidence => x !== null) : [],
     events: Array.isArray(o.events) ? o.events.map(decodeEvent).filter((x): x is TaskOutcomeEvent => x !== null) : [],
+    advice: Array.isArray(o.advice) ? o.advice.map(decodeAdvice).filter((x): x is DispatchAdvice => x !== null) : [],
     missingFields: decodeMissing(o.missing_fields),
     nextCursor: page ? str(page.next_cursor) : null,
   };

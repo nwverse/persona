@@ -24,12 +24,15 @@ import {
   reconciliationState,
   reconciliationTotals,
   shortRouteLabels,
+  sortTasksByNet,
+  summarizeByPrimaryModel,
   taskCacheHit,
   taskCacheReadTokens,
   taskEvidenceState,
   taskNetTokens,
   taskTokens,
   taskTypeLabel,
+  type PrimaryModelSummary,
   type TaskFilter,
 } from "../../lib/dispatch-usage-view";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
@@ -142,6 +145,115 @@ function RateMetric({ label, rate, extra, smallSample }: {
     : null;
   const sub = [rateSample(rate), sampleHint, extra].filter(Boolean).join(" · ");
   return <Metric label={label} value={rateText(rate)} sub={sub} />;
+}
+
+// Desktop model-comparison columns: model / tasks / first pass / rework / net / cache hit / P50 duration.
+// Shares one template for the header and every row so numbers stay column-aligned.
+const MODEL_COMPARE_GRID = "grid grid-cols-[minmax(0,1.4fr)_44px_minmax(0,1.1fr)_64px_72px_56px_52px] items-center gap-x-2";
+
+function ModelCompareRow({ s }: { s: PrimaryModelSummary }) {
+  const rate = s.firstPass;
+  const rateLabel = rateText(rate);
+  const sample = rateSample(rate);
+  const small = s.smallSample ? t("dispatch.sample.small") : null;
+  const rateTitle = [sample, small].filter(Boolean).join(" · ");
+  const techTitle = s.technicalIds.length ? s.technicalIds.join("\n") : undefined;
+  const reworkText = t("dispatch.compare.rework_cell", { tasks: s.reworkTasks, count: s.reworkCount });
+  return (
+    <>
+      <span className="min-w-0">
+        <span className="block truncate text-label text-ink" title={techTitle ?? s.model}>{s.model}</span>
+      </span>
+      <span className="text-right text-label text-ink-2 tabular-nums">{s.tasks}</span>
+      <span className="min-w-0 text-right text-label text-ink-2 tabular-nums" title={rateTitle}>
+        {rateLabel}
+        <span className="ml-1 text-submeta text-ink-3">{sample}</span>
+        {small && <span className="ml-1 text-submeta text-ink-3">{small}</span>}
+      </span>
+      <span className="min-w-0 truncate text-right text-label text-ink-2 tabular-nums" title={reworkText}>{reworkText}</span>
+      <span className="text-right text-label font-medium text-ink-2 tabular-nums">{formatTokens(s.netTokens)}</span>
+      <span className="text-right text-label text-ink-3 tabular-nums">
+        {s.cacheHit === undefined ? t("dispatch.tasks.unknown") : `${Math.round(s.cacheHit * 100)}%`}
+      </span>
+      <span className="text-right text-label text-ink-3 tabular-nums">{durationText(s.p50Seconds)}</span>
+    </>
+  );
+}
+
+/**
+ * Read-only comparison by each task's net-new-primary model. Pure data presentation: no filter, toggle or other
+ * interactive control (the governance red line for this block). Desktop is an aligned grid; phones get stacked
+ * compact cards so nothing overflows horizontally at 390px.
+ */
+function ModelCompareBlock({ summaries, phone }: { summaries: PrimaryModelSummary[]; phone: boolean }) {
+  if (!summaries.length) return null;
+  return (
+    <section className="rounded-control border border-line p-2.5" data-model-compare>
+      <div className="mb-1.5 flex items-center gap-1.5">
+        <h3 className="text-label font-medium text-ink-2">{t("dispatch.compare.title")}</h3>
+        <span className="text-submeta text-ink-3">{t("dispatch.compare.hint")}</span>
+      </div>
+      {phone ? (
+        <div className="flex flex-col gap-1.5" data-model-compare-cards>
+          {summaries.map((s) => {
+            const rate = s.firstPass;
+            return (
+              <article key={s.model} className="min-w-0 rounded-card bg-inset p-2" data-model-compare-card={s.model}>
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="min-w-0 truncate text-meta font-medium text-ink" title={s.technicalIds.join("\n") || s.model}>{s.model}</span>
+                  <span className="shrink-0 text-label font-medium text-ink-2 tabular-nums">{formatTokens(s.netTokens)}</span>
+                </div>
+                <dl className="mt-1 grid grid-cols-2 gap-x-2 gap-y-0.5 text-submeta">
+                  <div className="flex min-w-0 items-baseline justify-between gap-1">
+                    <dt className="shrink-0 text-ink-3">{t("dispatch.compare.col_tasks")}</dt>
+                    <dd className="truncate tabular-nums text-ink-2">{s.tasks}</dd>
+                  </div>
+                  <div className="flex min-w-0 items-baseline justify-between gap-1" title={[rateSample(rate), s.smallSample ? t("dispatch.sample.small") : null].filter(Boolean).join(" · ")}>
+                    <dt className="shrink-0 text-ink-3">{t("dispatch.compare.col_first_pass")}</dt>
+                    <dd className="truncate tabular-nums text-ink-2">
+                      {rateText(rate)} <span className="text-ink-3">{rateSample(rate)}</span>
+                      {s.smallSample && <span className="text-ink-3"> · {t("dispatch.sample.small")}</span>}
+                    </dd>
+                  </div>
+                  <div className="flex min-w-0 items-baseline justify-between gap-1">
+                    <dt className="shrink-0 text-ink-3">{t("dispatch.compare.col_rework")}</dt>
+                    <dd className="truncate tabular-nums text-ink-2">{t("dispatch.compare.rework_cell", { tasks: s.reworkTasks, count: s.reworkCount })}</dd>
+                  </div>
+                  <div className="flex min-w-0 items-baseline justify-between gap-1">
+                    <dt className="shrink-0 text-ink-3">{t("dispatch.compare.col_cache")}</dt>
+                    <dd className="truncate tabular-nums text-ink-2">{s.cacheHit === undefined ? t("dispatch.tasks.unknown") : `${Math.round(s.cacheHit * 100)}%`}</dd>
+                  </div>
+                  <div className="col-span-2 flex min-w-0 items-baseline justify-between gap-1">
+                    <dt className="shrink-0 text-ink-3">{t("dispatch.compare.col_p50")}</dt>
+                    <dd className="truncate tabular-nums text-ink-2">{durationText(s.p50Seconds)}</dd>
+                  </div>
+                </dl>
+              </article>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <div className={cx(MODEL_COMPARE_GRID, "border-b border-line pb-1 text-submeta text-ink-3")} data-model-compare-head>
+            <span className="truncate">{t("dispatch.compare.col_model")}</span>
+            <span className="text-right">{t("dispatch.compare.col_tasks")}</span>
+            <span className="text-right">{t("dispatch.compare.col_first_pass")}</span>
+            <span className="text-right">{t("dispatch.compare.col_rework")}</span>
+            <span className="text-right">{t("dispatch.compare.col_net")}</span>
+            <span className="text-right">{t("dispatch.compare.col_cache")}</span>
+            <span className="text-right">{t("dispatch.compare.col_p50")}</span>
+          </div>
+          <div className="divide-y divide-line">
+            {summaries.map((s) => (
+              <div key={s.model} className={cx(MODEL_COMPARE_GRID, "py-1.5")} data-model-compare-row={s.model}>
+                <ModelCompareRow s={s} />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </section>
+  );
 }
 
 function ReconcileStrip({ data }: { data: TaskOutcomesResponse }) {
@@ -257,13 +369,16 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
         <span className="min-w-0 flex-1 truncate font-mono" title={routeLabel}>{shortRouteLabel}</span>
         {evidence}
       </span>
-      <span className="flex items-center justify-between gap-2 text-submeta text-ink-3">
-        <span className="truncate">{result}</span>
-        <span className="flex shrink-0 flex-col items-end gap-0.5 tabular-nums">
-          <span className="text-label font-medium text-ink-2" title={netTip}>{formatTokens(netTokens)}</span>
-          <span className="text-submeta text-ink-3" title={netTip}>
-            {t("dispatch.net.row_total_hint", { total: formatTokens(totalTokens), cache: hit === undefined ? t("dispatch.tasks.unknown") : `${Math.round(hit * 100)}%` })}
-          </span>
+      {/* Two-layer stacking: the status word owns its own line instead of fighting the long cache-read hint on one
+          row (which truncated "First pass" to "Firs..." at 390px). The net figure sits beside the status; the
+          secondary total/hit hint wraps to its own right-aligned line and truncates only itself. */}
+      <span className="flex flex-col gap-0.5 text-submeta text-ink-3">
+        <span className="flex items-baseline justify-between gap-2">
+          <span className="shrink-0 text-label text-ink-2">{result}</span>
+          <span className="shrink-0 text-label font-medium text-ink-2 tabular-nums" title={netTip}>{formatTokens(netTokens)}</span>
+        </span>
+        <span className="min-w-0 truncate text-right" title={netTip}>
+          {t("dispatch.net.row_total_hint", { total: formatTokens(totalTokens), cache: hit === undefined ? t("dispatch.tasks.unknown") : `${Math.round(hit * 100)}%` })}
         </span>
       </span>
     </span>
@@ -396,7 +511,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   }, [data]);
 
   const tasks = useMemo(() => {
-    return allTasks.filter((task) => {
+    const filtered = allTasks.filter((task) => {
       if (nature === "real") {
         // Only an explicitly marked drill is excluded; the hub still emits
         // nature="unknown" for ordinary tasks, which stay in the real list.
@@ -408,7 +523,13 @@ export function TaskOutcomesSection({ range }: { range: number }) {
       if (typeFilter !== "all" && task.taskType !== typeFilter) return false;
       return true;
     });
+    // Client-side net-new ordering makes the default order correct even against an older hub
+    // that only returns its own token/duration ordering.
+    return sortTasksByNet(filtered);
   }, [allTasks, nature, filter, typeFilter]);
+
+  // The model comparison follows the same filtered slice as the list; it is a pure read-only aggregate.
+  const modelSummaries = useMemo(() => summarizeByPrimaryModel(tasks), [tasks]);
 
   // Pure render derivation from the memoized task list; kept out of a hook dependency
   // array so the governance extractor does not read [allTasks] as an options list.
@@ -499,6 +620,8 @@ export function TaskOutcomesSection({ range }: { range: number }) {
                 })}
               />
             </div>
+
+            <ModelCompareBlock summaries={modelSummaries} phone={phone} />
 
             <div className="flex flex-wrap items-center gap-1.5">
               {projected.filterAllVisible && (

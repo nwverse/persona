@@ -24,6 +24,8 @@ import {
   reconciliationCostSplit,
   reconciliationState,
   shortModelName,
+  sortTasksByNet,
+  summarizeByPrimaryModel,
   taskCacheReadTokens,
   taskEvidenceState,
   taskNetTokens,
@@ -171,6 +173,51 @@ describe("decodeDetail", () => {
     expect((d.requests[0] as unknown as Record<string, unknown>).dedup_key).toBeUndefined();
     expect(d.events[0].kind).toBe("quality_rework");
   });
+
+  it("decodes dispatch advice with snake_case fields and tolerates an old hub without advice", () => {
+    const d = decodeDetail({
+      todo_id: "t_advice",
+      advice: [{
+        at: "2026-12-16T03:00:00Z", mode: "shadow", tier: "core",
+        suggested_model: "gemini-4-neon-xhigh", actual_model: "agy-neon-medium",
+        reason: "complex architecture", matched: false,
+      }],
+    });
+    expect(d.advice).toHaveLength(1);
+    expect(d.advice[0]).toEqual({
+      at: "2026-12-16T03:00:00Z", mode: "shadow", tier: "core",
+      suggestedModel: "gemini-4-neon-xhigh", actualModel: "agy-neon-medium",
+      reason: "complex architecture", matched: false,
+    });
+    // An old hub omits advice: the decoded list is empty, never a fabricated record.
+    expect(decodeDetail({ todo_id: "t_old" }).advice).toEqual([]);
+  });
+
+  it("decodes only the safe event detail keys while preserving the raw record", () => {
+    const d = decodeDetail({
+      todo_id: "t_ev",
+      events: [{
+        at: "2026-12-16T03:00:00Z", kind: "upgrade",
+        detail: {
+          summary: "escalate for complexity", reason: "low first pass", note: "n",
+          verdict: "fail", round: 2, rework_kind: "quality",
+          from_model: "seed", to_model: "sol-max",
+          // Unknown keys stay in raw detail but are not promoted to typed fields.
+          internal_code: "X",
+        },
+      }],
+    });
+    const e = d.events[0];
+    expect(e.safeDetail.summary).toBe("escalate for complexity");
+    expect(e.safeDetail.round).toBe(2);
+    expect(e.safeDetail.fromModel).toBe("seed");
+    expect(e.safeDetail.toModel).toBe("sol-max");
+    expect((e.detail as Record<string, unknown>).internal_code).toBe("X");
+    // Missing detail stays all-null rather than throwing.
+    const bare = decodeDetail({ todo_id: "t_bare", events: [{ kind: "retry" }] }).events[0];
+    expect(bare.safeDetail.summary).toBeNull();
+    expect(bare.safeDetail.round).toBeNull();
+  });
 });
 
 describe("decodeCoverage", () => {
@@ -264,6 +311,103 @@ describe("presentation rules", () => {
     expect(shortModelName("codex/gpt-6.3-astra")).toBe("gpt-6.3-astra");
     expect(shortModelName("gemini-4-neon-high")).toBe("gemini-4-neon-high");
     expect(shortModelName("relay/ark/kuka-t")).toBe("kuka-t");
+  });
+
+  it("picks the primary model by net-new use with four-kind total as the tie-breaker", () => {
+    const tasks = [
+      {
+        todoId: "t_a",
+        tokens: { in: 500, cache_read: 9000, out: 300 },
+        models: [
+          // Small net but huge cache reads must not win.
+          { requestedModel: "cheap", reportedModel: null, tokens: { in: 100, cache_read: 9000, cache_write: 0, out: 0 } },
+          { requestedModel: "costly", reportedModel: null, tokens: { in: 400, cache_write: 0, out: 300 } },
+        ],
+      },
+      {
+        todoId: "t_b",
+        tokens: { in: 1000, cache_read: 9010, out: 500 },
+        models: [
+          // Equal net; the larger four-kind total wins.
+          { requestedModel: "tie-low", reportedModel: null, tokens: { in: 500, cache_read: 10, out: 500 } },
+          { requestedModel: "tie-high", reportedModel: null, tokens: { in: 500, cache_read: 9000, out: 500 } },
+        ],
+      },
+    ] as never;
+    const rows = summarizeByPrimaryModel(tasks);
+    expect(rows.map((r) => r.model).sort()).toEqual(["costly", "tie-high"]);
+    // t_b's primary net is 1000 (tie-high), t_a's is 700 (costly): net descending.
+    expect(rows[0].model).toBe("tie-high");
+    expect(rows[1].model).toBe("costly");
+  });
+
+  it("aggregates the primary-model table: samples, reworks, net, cache hit and median, sorted by net", () => {
+    const mk = (id: string, net: number, opts: Partial<{
+      firstPass: boolean | null; reworks: number; duration: number | null; cacheRead: number;
+      model: string;
+    }> = {}) => ({
+      todoId: id,
+      durationSeconds: opts.duration ?? null,
+      tokens: { in: net, cache_write: 0, out: 0, cache_read: opts.cacheRead ?? 0 },
+      models: [{
+        requestedModel: opts.model ?? "m-a", reportedModel: null,
+        tokens: { in: net, cache_read: opts.cacheRead ?? 0, out: 0 },
+      }],
+      outcome: { firstPass: opts.firstPass ?? null, qualityReworks: opts.reworks ?? 0 },
+    });
+    const tasks = [
+      mk("t1", 1000, { firstPass: true, duration: 100, cacheRead: 300, model: "alpha" }),
+      mk("t2", 3000, { firstPass: false, reworks: 2, duration: 300, cacheRead: 100, model: "alpha" }),
+      mk("t3", 5000, { firstPass: true, duration: 200, model: "beta" }),
+      mk("t4", 500, { firstPass: null, duration: null, model: "gamma" }),
+    ] as never;
+    const rows = summarizeByPrimaryModel(tasks);
+    // beta 5000 > alpha 4000 > gamma 500.
+    expect(rows.map((r) => r.model)).toEqual(["beta", "alpha", "gamma"]);
+    const alpha = rows.find((r) => r.model === "alpha")!;
+    expect(alpha.tasks).toBe(2);
+    expect(alpha.judged).toBe(2);
+    expect(alpha.firstPass).toMatchObject({ numerator: 1, denominator: 2, value: 0.5 });
+    expect(alpha.smallSample).toBe(true); // denominator 2 < 5
+    expect(alpha.reworkTasks).toBe(1);
+    expect(alpha.reworkCount).toBe(2);
+    expect(alpha.netTokens).toBe(4000);
+    // Nearest-rank P50 over [100, 300]: ceil(0.5*2)-1 = index 0 -> 100 (same rule as the page metric).
+    expect(alpha.p50Seconds).toBe(100);
+    // Cache hit across the bucket: reads 400 / prompt (4000 + 400).
+    expect(alpha.cacheHit).toBeCloseTo(400 / 4400);
+    const gamma = rows.find((r) => r.model === "gamma")!;
+    expect(gamma.judged).toBe(0);
+    expect(gamma.firstPass?.value).toBeNull();
+    expect(gamma.smallSample).toBe(false);
+    expect(gamma.p50Seconds).toBeNull();
+  });
+
+  it("buckets tasks without model evidence as unknown and records raw technical ids for tooltips", () => {
+    const tasks = [
+      {
+        todoId: "t1", tokens: { in: 10 }, models: [], outcome: null,
+      },
+      {
+        todoId: "t2",
+        tokens: { in: 20 },
+        models: [{ requestedModel: "relay/model_api/seed-serving-dev-test-20261128", reportedModel: null, tokens: { in: 20 } }],
+        outcome: null,
+      },
+    ] as never;
+    const rows = summarizeByPrimaryModel(tasks);
+    expect(rows.find((r) => r.model === "未知")?.tasks).toBe(1);
+    const seed = rows.find((r) => r.model === "seed-serving-dev")!;
+    expect(seed.technicalIds).toContain("relay/model_api/seed-serving-dev-test-20261128");
+  });
+
+  it("sorts tasks by net-new descending then four-kind total without mutating the input", () => {
+    const a = { todoId: "a", tokens: { in: 100, cache_read: 9000, out: 0 } } as never;
+    const b = { todoId: "b", tokens: { in: 300, cache_read: 0, out: 0 } } as never;
+    const input = [a, b];
+    const sorted = sortTasksByNet(input);
+    expect(sorted.map((t) => t.todoId)).toEqual(["b", "a"]); // 300 net > 100 net despite smaller total
+    expect(input.map((t) => t.todoId)).toEqual(["a", "b"]);
   });
 });
 

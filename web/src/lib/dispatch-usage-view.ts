@@ -48,6 +48,155 @@ export function taskCacheReadTokens(task: OutcomeTask): number {
   return task.tokens.cache_read ?? 0;
 }
 
+/** Four-kind token total of one model evidence group (cache reads included), used only for tie-breaking. */
+function modelTotalTokens(m: OutcomeTask["models"][number]): number {
+  const t = m.tokens;
+  return (t.in ?? 0) + (t.cache_write ?? 0) + (t.out ?? 0) + (t.cache_read ?? 0);
+}
+
+/** Net-new tokens of one model evidence group: fresh input + cache write + output. */
+function modelNetTokens(m: OutcomeTask["models"][number]): number {
+  const t = m.tokens;
+  return (t.in ?? 0) + (t.cache_write ?? 0) + (t.out ?? 0);
+}
+
+/**
+ * The task's primary model: the model group with the highest net-new consumption (in + cache_write + out).
+ * Ties fall back to the four-kind total so a cache-read-heavy group never wins on reuse tokens. A task without
+ * model evidence resolves to the unknown bucket; the raw technical ids of every winning group are kept for the
+ * tooltip. Returns null when there is no usable model label (the caller still buckets it as unknown).
+ */
+export function primaryModelOf(task: OutcomeTask): { short: string; technicalIds: string[] } {
+  const unknown = { short: t("dispatch.tasks.unknown"), technicalIds: [] as string[] };
+  if (!task.models.length) return unknown;
+  let winner = task.models[0];
+  for (const m of task.models.slice(1)) {
+    const net = modelNetTokens(m);
+    const winNet = modelNetTokens(winner);
+    if (net > winNet || (net === winNet && modelTotalTokens(m) > modelTotalTokens(winner))) winner = m;
+  }
+  const raw = winner.requestedModel || winner.reportedModel;
+  if (!raw) return unknown;
+  return { short: shortModelName(raw), technicalIds: [raw] };
+}
+
+/** A rate on fewer than this many judged tasks is too small to read as a verdict. */
+export const SMALL_SAMPLE_DENOMINATOR = 5;
+
+/** Median (nearest-rank P50, same rule as the page latency metric) of positive durations; null without evidence. */
+function medianSeconds(xs: number[]): number | null {
+  const sorted = xs.filter((x) => x > 0).sort((a, b) => a - b);
+  if (!sorted.length) return null;
+  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(0.5 * sorted.length) - 1))] ?? null;
+}
+
+export interface PrimaryModelSummary {
+  /** Short readable model name (unknown bucket uses the localized unknown label). */
+  model: string;
+  /** Raw technical ids observed for this bucket's primary groups, deduped in first-seen order (tooltip only). */
+  technicalIds: string[];
+  tasks: number;
+  /** Tasks with a judged first-pass verdict (`outcome.firstPass != null`). */
+  judged: number;
+  firstPass: Rate | null;
+  /** 0 < judged < 5: the rate is too small to read as a verdict. */
+  smallSample: boolean;
+  /** Tasks carrying at least one quality rework. */
+  reworkTasks: number;
+  /** Sum of quality rework counts across tasks. */
+  reworkCount: number;
+  netTokens: number;
+  /** Aggregated cache-read hit rate across the bucket's task-level prompt tokens; undefined without a denominator. */
+  cacheHit: number | undefined;
+  p50Seconds: number | null;
+}
+
+/**
+ * Aggregate tasks by their net-new-primary model and sort buckets by net-new consumption descending. The primary
+ * model is a pure per-task derivation; this never mutates tasks and never invents a model for missing evidence.
+ */
+export function summarizeByPrimaryModel(tasks: OutcomeTask[]): PrimaryModelSummary[] {
+  const buckets = new Map<string, {
+    model: string;
+    technicalIds: string[];
+    tasks: number;
+    judged: number;
+    passed: number;
+    reworkTasks: number;
+    reworkCount: number;
+    netTokens: number;
+    promptTokens: number;
+    cacheReadTokens: number;
+    durations: number[];
+  }>();
+  for (const task of tasks) {
+    const primary = primaryModelOf(task);
+    const key = primary.short;
+    let b = buckets.get(key);
+    if (!b) {
+      b = {
+        model: primary.short, technicalIds: [], tasks: 0, judged: 0, passed: 0,
+        reworkTasks: 0, reworkCount: 0, netTokens: 0, promptTokens: 0, cacheReadTokens: 0, durations: [],
+      };
+      buckets.set(key, b);
+    }
+    if (primary.technicalIds.length) {
+      for (const id of primary.technicalIds) if (!b.technicalIds.includes(id)) b.technicalIds.push(id);
+    }
+    b.tasks += 1;
+    const firstPass = task.outcome?.firstPass;
+    if (firstPass !== null && firstPass !== undefined) {
+      b.judged += 1;
+      if (firstPass) b.passed += 1;
+    }
+    const reworks = task.outcome?.qualityReworks ?? 0;
+    if (reworks > 0) {
+      b.reworkTasks += 1;
+      b.reworkCount += reworks;
+    }
+    b.netTokens += taskNetTokens(task);
+    const tok = task.tokens;
+    const prompt = (tok.in ?? 0) + (tok.cache_write ?? 0) + (tok.cache_read ?? 0);
+    b.promptTokens += prompt;
+    b.cacheReadTokens += tok.cache_read ?? 0;
+    if (task.durationSeconds !== null && task.durationSeconds > 0) b.durations.push(task.durationSeconds);
+  }
+  return [...buckets.values()]
+    .map((b) => {
+      const denominator = b.judged;
+      const firstPass: Rate | null = denominator > 0
+        ? { value: b.passed / denominator, numerator: b.passed, denominator }
+        : { value: null, numerator: 0, denominator: 0 };
+      return {
+        model: b.model,
+        technicalIds: b.technicalIds,
+        tasks: b.tasks,
+        judged: b.judged,
+        firstPass,
+        smallSample: denominator > 0 && denominator < SMALL_SAMPLE_DENOMINATOR,
+        reworkTasks: b.reworkTasks,
+        reworkCount: b.reworkCount,
+        netTokens: b.netTokens,
+        cacheHit: b.promptTokens > 0 ? b.cacheReadTokens / b.promptTokens : undefined,
+        p50Seconds: medianSeconds(b.durations),
+      };
+    })
+    .sort((a, b) => b.netTokens - a.netTokens || b.tasks - a.tasks || a.model.localeCompare(b.model));
+}
+
+/**
+ * Default task order for the list: net-new consumption descending, four-kind total as the tie-breaker. The sort is
+ * stable, so fully tied tasks keep the hub's own order (which older backends may already have sorted). Works against
+ * an older hub that returns its own ordering: the client re-sorts immediately.
+ */
+export function sortTasksByNet(tasks: OutcomeTask[]): OutcomeTask[] {
+  return [...tasks].sort((a, b) => {
+    const net = taskNetTokens(b) - taskNetTokens(a);
+    if (net !== 0) return net;
+    return taskTokens(b) - taskTokens(a);
+  });
+}
+
 /**
  * Short human-readable model label for dense rows: strip provider/relay prefixes (`relay/model_api/`, `codex/`,
  * `ade/`, `relay/ark/`), a trailing YYYYMMDD date stamp and the trailing `-test` environment tag. The full wire
