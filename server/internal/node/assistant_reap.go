@@ -28,8 +28,8 @@ type assistantRelease struct {
 
 // releaseOf reads a policy's release fields via the node-free assistant core; one out of range stays zero.
 func releaseOf(c assistantwire.IdleCompaction) assistantRelease {
-	r := assistant.ReleaseFromPolicy(c)
-	return assistantRelease{after: r.After, compactAt: r.CompactAt}
+	after, compactAt := assistant.ReleaseWindow(c)
+	return assistantRelease{after: after, compactAt: compactAt}
 }
 
 // assistantReleases returns the release policy of each managed conversation (the main conversation
