@@ -560,7 +560,7 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
   const attrs = raw.slice(attrStart, openEnd);
   const attrKind = classifyContextAttrs(attrs);
   if (attrKind === 'invalid') return { status: 'invalid' };
-  if (attrKind === 'other-context' && containsMessageSourceOrInvalidContextTag(attrs)) {
+  if (containsMessageSourceOrInvalidContextTag(attrs)) {
     return { status: 'invalid' };
   }
   const bodyStart = openEnd + 1;
@@ -571,12 +571,14 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
       if (nextLt < 0) return { status: 'invalid' };
       const closeEnd = matchClosingContextTagEnd(raw, nextLt, tag);
       if (closeEnd >= 0) {
+        const body = raw.slice(bodyStart, nextLt);
+        if (containsMessageSourceOrInvalidContextTag(body)) return { status: 'invalid' };
         let nextOffset = closeEnd;
         while (nextOffset < raw.length && /\s/.test(raw[nextOffset])) nextOffset++;
         return {
           status: 'block',
           attrKind: attrKind,
-          body: raw.slice(bodyStart, nextLt),
+          body: body,
           nextOffset: nextOffset
         };
       }
