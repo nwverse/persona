@@ -852,6 +852,8 @@ class SpatialAppController(
         knowledgeCoordinator.closeKnowledgeEntry(expectedHubGen)
     fun dismissKnowledgeFeedback(expectedHubGen: Long? = null) =
         knowledgeCoordinator.dismissFeedback(expectedHubGen)
+    fun dismissKnowledgeLessonConflictDraft(expectedHubGen: Long? = null) =
+        knowledgeCoordinator.dismissLessonConflictDraft(expectedHubGen)
     fun saveKnowledgeEntryMetadata(
         kind: KnowledgeKind,
         id: String,

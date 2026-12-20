@@ -1,5 +1,8 @@
 package persona.spacepro.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +29,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -39,8 +43,10 @@ import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
+import kotlinx.coroutines.delay
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
+import persona.core.domain.ShareRedact
 import persona.core.contracts.api.KnowledgeChatInboxItem
 import persona.core.contracts.api.KnowledgeChatInboxStatus
 import persona.core.contracts.api.KnowledgeChatInboxTier
@@ -71,6 +77,7 @@ data class KnowledgeWorkbenchCallbacks(
     val onOpenEntry: (KnowledgeKind, String, String?) -> Unit = { _, _, _ -> },
     val onCloseEntry: () -> Unit = {},
     val onDismissFeedback: () -> Unit = {},
+    val onDismissLessonConflictDraft: () -> Unit = {},
     val onSaveEntryMetadata: (KnowledgeKind, String, SpatialKnowledgeEditDraft) -> Unit = { _, _, _ -> },
     val onMutateMilestone: (String, KnowledgeMilestoneEdit) -> Unit = { _, _ -> },
     val onUndoTreeEdit: (String) -> Unit = {},
@@ -932,7 +939,8 @@ internal fun SpatialKnowledgeProjectTreeCard(
                                         KnowledgeMilestoneEdit(
                                             id = ms.id,
                                             title = editTitle.trim(),
-                                            target = editTarget.trim().ifEmpty { null },
+                                            // Explicit "" clears the target date on server/internal/kb/project_tree.go; null omits the field.
+                                            target = editTarget.trim(),
                                             state = KnowledgeMilestoneState.fromWire(editStateName),
                                         ),
                                     )
@@ -995,13 +1003,25 @@ internal fun SpatialKnowledgeProjectLessonsCard(
     onReload: () -> Unit,
     onEditLesson: (lessonId: String, text: String) -> Unit,
     onDeleteLesson: (lessonId: String) -> Unit,
+    onDismissConflictDraft: () -> Unit,
 ) {
     val palette = LocalSpatialPalette.current
+    val context = LocalContext.current
+    val confirmHaptic = rememberSpatialConfirmHaptic()
+    val playSound = rememberSpatialAudioFeedback()
     var expanded by rememberSaveable(projectId) { mutableStateOf(false) }
     var editingLessonId by rememberSaveable(projectId) { mutableStateOf<String?>(null) }
     var editLessonDraft by rememberSaveable(projectId) { mutableStateOf("") }
     var confirmingDeleteId by rememberSaveable(projectId) { mutableStateOf<String?>(null) }
     var lastObservedSaveEpoch by rememberSaveable(projectId) { mutableStateOf(knowledge.lessonSaveEpoch) }
+    var draftCopied by remember(projectId) { mutableStateOf(false) }
+
+    LaunchedEffect(draftCopied) {
+        if (draftCopied) {
+            delay(1_600L)
+            draftCopied = false
+        }
+    }
 
     // Close edit/delete only on confirmed success (NOT on 409 lesson_changed conflict!).
     LaunchedEffect(knowledge.lessonSaveEpoch) {
@@ -1012,6 +1032,19 @@ internal fun SpatialKnowledgeProjectLessonsCard(
             confirmingDeleteId = null
         }
     }
+
+    val projectEntryKey = "${KnowledgeKind.Projects.wire}/$projectId"
+    val conflictDraft = knowledge.lessonConflictDraft?.takeIf { it.entryKey == projectEntryKey }
+    val orphanedLocalDraft = if (
+        editingLessonId != null &&
+        editLessonDraft.isNotBlank() &&
+        knowledge.lessons.none { it.id == editingLessonId }
+    ) {
+        editLessonDraft
+    } else {
+        null
+    }
+    val preservedDraftText = conflictDraft?.text ?: orphanedLocalDraft
 
     val toggleLabel = if (knowledge.lessonsLoaded && knowledge.lessons.isNotEmpty()) {
         stringResource(R.string.spacepro_knowledge_lessons_toggle_count, knowledge.lessons.size)
@@ -1074,6 +1107,60 @@ internal fun SpatialKnowledgeProjectLessonsCard(
                 style = spatialMetaStyle(),
                 color = palette.dangerAccent,
             )
+        }
+
+        if (!preservedDraftText.isNullOrBlank()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
+                    .background(palette.dangerContainer)
+                    .border(1.dp, palette.dangerAccent.copy(alpha = 0.45f), RoundedCornerShape(SpatialTokens.ControlRadius))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.spacepro_knowledge_lesson_draft_title),
+                    style = spatialMetaStyle().copy(fontWeight = FontWeight.SemiBold),
+                    color = palette.dangerAccent,
+                )
+                Text(
+                    text = preservedDraftText,
+                    style = spatialBodyStyle(),
+                    color = palette.primaryInk,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy)) {
+                    SpatialGitPillButton(
+                        label = stringResource(
+                            if (draftCopied) R.string.spacepro_code_copied
+                            else R.string.spacepro_knowledge_lesson_draft_copy,
+                        ),
+                        onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(
+                                ClipData.newPlainText(
+                                    "lesson_draft",
+                                    ShareRedact.stripHubCredentialsInText(preservedDraftText),
+                                ),
+                            )
+                            confirmHaptic()
+                            playSound(SpatialSoundCue.Success)
+                            draftCopied = true
+                        },
+                        tone = SpatialGitButtonTone.Primary,
+                    )
+                    SpatialGitPillButton(
+                        label = stringResource(R.string.spacepro_knowledge_lesson_draft_discard),
+                        onClick = {
+                            if (editingLessonId != null && knowledge.lessons.none { it.id == editingLessonId }) {
+                                editingLessonId = null
+                                editLessonDraft = ""
+                            }
+                            onDismissConflictDraft()
+                        },
+                    )
+                }
+            }
         }
 
         if (knowledge.lessonsLoaded && !knowledge.lessonsEnabled && knowledge.lessons.isEmpty()) {

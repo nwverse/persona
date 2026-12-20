@@ -554,6 +554,13 @@ data class SpatialKnowledgeTreeUndo(
     val undo: KnowledgeProjectTreeUndo,
 )
 
+/** Preserved unsaved lesson draft when a 409 `lesson_changed` conflict supersedes the edited lesson ID. */
+data class SpatialKnowledgeLessonConflictDraft(
+    val entryKey: String,
+    val lessonId: String,
+    val text: String,
+)
+
 data class SpatialKnowledgeState(
     val selectedKind: KnowledgeKind = KnowledgeKind.Projects,
     val selectedTag: String? = null,
@@ -580,6 +587,7 @@ data class SpatialKnowledgeState(
     val lessonsError: String? = null,
     val mutatingLessonIds: Set<String> = emptySet(),
     val lessonSaveEpoch: Long = 0L,
+    val lessonConflictDraft: SpatialKnowledgeLessonConflictDraft? = null,
     val topicsCurationSupported: Boolean = true,
     val topicsCurationLoaded: Boolean = false,
     val topicsCurationEnabled: Boolean? = null,

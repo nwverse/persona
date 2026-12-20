@@ -219,6 +219,7 @@ private fun CockpitContent(
             onOpenEntry = { kind, id, query -> controller.openKnowledgeEntry(kind, id, query, expectedHubGen = hubGen) },
             onCloseEntry = { controller.closeKnowledgeEntry(expectedHubGen = hubGen) },
             onDismissFeedback = { controller.dismissKnowledgeFeedback(expectedHubGen = hubGen) },
+            onDismissLessonConflictDraft = { controller.dismissKnowledgeLessonConflictDraft(expectedHubGen = hubGen) },
             onSaveEntryMetadata = { kind, id, draft ->
                 controller.saveKnowledgeEntryMetadata(kind, id, draft, expectedHubGen = hubGen)
             },

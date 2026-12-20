@@ -702,6 +702,7 @@ private fun SpatialKnowledgeDetailPane(
                             onReload = { callbacks.onReloadLessons(resolvedId) },
                             onEditLesson = { lessonId, text -> callbacks.onEditLesson(resolvedId, lessonId, text) },
                             onDeleteLesson = { lessonId -> callbacks.onDeleteLesson(resolvedId, lessonId) },
+                            onDismissConflictDraft = callbacks.onDismissLessonConflictDraft,
                         )
                     }
                 }

@@ -213,17 +213,25 @@ class SpaceProWave32WritableKnowledgeTest {
 
         val slowListStarted = CountDownLatch(1)
         val slowListRelease = CompletableDeferred<Unit>()
+        val slowListCompleted = CountDownLatch(1)
         val listCalls = AtomicInteger(0)
         val recordedUpdates = mutableListOf<KnowledgeUpdate>()
         var lessonEditMode = "conflict"
         var curationValue = true
+        val curationSetStarted = CountDownLatch(1)
+        val curationSetRelease = CompletableDeferred<Unit>()
+        var gateNextCurationSet = false
 
         val fakeRepo = FakeKnowledgeRepository(
             onList = { kind, tag ->
                 val call = listCalls.incrementAndGet()
                 if (call == 1) {
                     slowListStarted.countDown()
-                    slowListRelease.await()
+                    try {
+                        slowListRelease.await()
+                    } finally {
+                        slowListCompleted.countDown()
+                    }
                     KnowledgeList(
                         items = listOf(KnowledgeEntry(kind = kind.wire, id = "stale", name = "Stale")),
                         tags = listOf("stale"),
@@ -297,6 +305,11 @@ class SpaceProWave32WritableKnowledgeTest {
             },
             onTopicsCurationGet = { curationValue },
             onTopicsCurationSet = { next ->
+                if (gateNextCurationSet) {
+                    gateNextCurationSet = false
+                    curationSetStarted.countDown()
+                    curationSetRelease.await()
+                }
                 curationValue = next
                 next
             },
@@ -327,7 +340,10 @@ class SpaceProWave32WritableKnowledgeTest {
                 !kb.loading && kb.selectedTag == "spatial" && kb.entries.singleOrNull()?.id == "pico-space-pro"
             }
             slowListRelease.complete(Unit)
-            Thread.sleep(50L)
+            assertTrue(slowListCompleted.await(2, TimeUnit.SECONDS))
+            // Dispatch a follow-up read that settles after the cancelled stale list to prove deterministically it never overwrote state.
+            coordinator.refreshKnowledge(KnowledgeKind.Projects, tag = "spatial", expectedHubGen = 1L)
+            awaitCondition { !state.value.knowledge.loading }
             assertEquals("pico-space-pro", state.value.knowledge.entries.single().id)
 
             // 2. Contextual search open populates matches AND loads project lessons.
@@ -375,6 +391,16 @@ class SpaceProWave32WritableKnowledgeTest {
             assertEquals(SpatialKnowledgeNoticeKind.TreeUndone, state.value.knowledge.feedback?.noticeKind)
             assertEquals(1, recordedUpdates.last().milestones?.size)
 
+            // 5b. Clearing a milestone target date sends explicit "" (NOT null) on the wire so server clears it.
+            coordinator.mutateProjectMilestone(
+                "pico-space-pro",
+                KnowledgeMilestoneEdit(id = "ms-1", title = "Worktree Manager", target = "", state = KnowledgeMilestoneState.Accepted),
+                expectedHubGen = 1L,
+            )
+            awaitCondition { !state.value.knowledge.savingEntry && recordedUpdates.last().milestone?.id == "ms-1" }
+            assertEquals("", recordedUpdates.last().milestone?.target)
+            assertEquals(SpatialKnowledgeNoticeKind.MilestoneSaved, state.value.knowledge.feedback?.noticeKind)
+
             // 6. Link remove (with lockLists=true) and restore send exact wire fields.
             coordinator.removeRelatedLink(KnowledgeKind.Projects, "pico-space-pro", KnowledgeKind.People, "alex-chen", lockLists = true, expectedHubGen = 1L)
             awaitCondition { state.value.knowledge.mutatingLinkKeys.isEmpty() && state.value.knowledge.feedback?.noticeKind == SpatialKnowledgeNoticeKind.LinkRemoved }
@@ -385,32 +411,55 @@ class SpaceProWave32WritableKnowledgeTest {
             awaitCondition { state.value.knowledge.mutatingLinkKeys.isEmpty() && state.value.knowledge.feedback?.noticeKind == SpatialKnowledgeNoticeKind.LinkRestored }
             assertEquals(listOf("archived-reviewer"), recordedUpdates.last().allowPeople)
 
-            // 7. Project lesson 409 lesson_changed refreshes hub list WITHOUT bumping lessonSaveEpoch (preserving draft!).
+            // 7. Project lesson 409 lesson_changed refreshes hub list WITHOUT bumping lessonSaveEpoch
+            // and preserves the typed draft in lessonConflictDraft even though lesson-1 is superseded by lesson-remote.
             val epochBeforeConflict = state.value.knowledge.lessonSaveEpoch
             coordinator.editProjectLesson("pico-space-pro", "lesson-1", "My unsaved revision", expectedHubGen = 1L)
             awaitCondition { state.value.knowledge.mutatingLessonIds.isEmpty() && state.value.knowledge.feedback?.noticeKind == SpatialKnowledgeNoticeKind.LessonConflict }
             assertEquals(epochBeforeConflict, state.value.knowledge.lessonSaveEpoch)
             assertTrue(state.value.knowledge.feedback!!.isError)
             assertEquals("lesson-remote", state.value.knowledge.lessons.single().id)
+            assertEquals("projects/pico-space-pro", state.value.knowledge.lessonConflictDraft?.entryKey)
+            assertEquals("lesson-1", state.value.knowledge.lessonConflictDraft?.lessonId)
+            assertEquals("My unsaved revision", state.value.knowledge.lessonConflictDraft?.text)
 
-            // Succeeding edit bumps lessonSaveEpoch and clears error; delete removes lesson.
+            // Dismissing the conflict draft explicitly clears it.
+            coordinator.dismissLessonConflictDraft(expectedHubGen = 1L)
+            assertNull(state.value.knowledge.lessonConflictDraft)
+
+            // Re-trigger conflict, then verify a succeeding edit clears lessonConflictDraft and bumps lessonSaveEpoch.
+            coordinator.editProjectLesson("pico-space-pro", "lesson-1", "Second unsaved draft", expectedHubGen = 1L)
+            awaitCondition { state.value.knowledge.lessonConflictDraft?.text == "Second unsaved draft" }
             lessonEditMode = "ok"
             coordinator.editProjectLesson("pico-space-pro", "lesson-remote", "Merged revision", expectedHubGen = 1L)
             awaitCondition { state.value.knowledge.lessonSaveEpoch == epochBeforeConflict + 1L }
+            assertNull(state.value.knowledge.lessonConflictDraft)
             assertEquals("Merged revision", state.value.knowledge.lessons.single().text)
 
             coordinator.deleteProjectLesson("pico-space-pro", "lesson-remote", expectedHubGen = 1L)
             awaitCondition { state.value.knowledge.lessons.isEmpty() && state.value.knowledge.feedback?.noticeKind == SpatialKnowledgeNoticeKind.LessonDeleted }
 
-            // 8. Topics curation toggle updates state cleanly; 404 degrades gracefully to unsupported.
+            // 8. Topics curation toggle must NOT get stuck disabled when selectKnowledgeKind(Topics) / refresh runs mid-toggle.
             coordinator.selectKnowledgeKind(KnowledgeKind.Topics, expectedHubGen = 1L)
             awaitCondition { state.value.knowledge.topicsCurationLoaded && state.value.knowledge.topicsCurationEnabled == true }
+            gateNextCurationSet = true
             coordinator.setTopicsCurationEnabled(false, expectedHubGen = 1L)
+            assertTrue(curationSetStarted.await(2, TimeUnit.SECONDS))
+            assertTrue(state.value.knowledge.togglingTopicsCuration)
+            // Triggering Topics selection and read refresh while PUT is in flight must never cancel or wedge the toggle.
+            coordinator.selectKnowledgeKind(KnowledgeKind.Topics, expectedHubGen = 1L)
+            coordinator.refreshTopicsCuration(expectedHubGen = 1L)
+            curationSetRelease.complete(Unit)
             awaitCondition { !state.value.knowledge.togglingTopicsCuration && state.value.knowledge.topicsCurationEnabled == false }
 
+            // 404 degrades gracefully to unsupported, and a subsequent transient failure must not flip supported back to true.
             fakeRepo.onTopicsCurationGet = { throw HubFailure(HubError.Protocol, status = 404) }
             coordinator.refreshTopicsCuration(expectedHubGen = 1L)
             awaitCondition { !state.value.knowledge.topicsCurationSupported }
+            fakeRepo.onTopicsCurationSet = { throw RuntimeException("network blip") }
+            coordinator.setTopicsCurationEnabled(true, expectedHubGen = 1L)
+            awaitCondition { !state.value.knowledge.togglingTopicsCuration && state.value.knowledge.feedback?.isError == true }
+            assertFalse(state.value.knowledge.topicsCurationSupported)
         } finally {
             synchronized(lock) { coordinator.clearLocked() }
             scope.cancel()
@@ -462,15 +511,27 @@ class SpaceProWave32WritableKnowledgeTest {
                 SpatialKnowledgeWriteModel.extractMeta(state.value.knowledge.selectedDetail!!.detail).tags.contains("wave32"),
             )
 
-            // Add milestone + Undo in Demo mode!
+            // Add milestone, clear its target date with explicit "", then Undo in Demo mode!
             coordinator.mutateProjectMilestone(
                 "pico-space-pro",
                 KnowledgeMilestoneEdit(title = "Demo Milestone", target = "2026-12-28", state = KnowledgeMilestoneState.Open),
             )
             assertEquals(3, state.value.knowledge.selectedDetail?.tree?.milestones?.size)
+            val addedMilestone = state.value.knowledge.selectedDetail?.tree?.milestones?.last()!!
+            assertEquals("2026-12-28", addedMilestone.target)
+            coordinator.mutateProjectMilestone(
+                "pico-space-pro",
+                KnowledgeMilestoneEdit(id = addedMilestone.id, title = "Demo Milestone", target = "", state = KnowledgeMilestoneState.Open),
+            )
+            assertNull(
+                state.value.knowledge.selectedDetail?.tree?.milestones?.first { it.id == addedMilestone.id }?.target,
+            )
             assertNotNull(state.value.knowledge.pendingTreeUndo)
             coordinator.undoProjectTreeEdit("pico-space-pro")
-            assertEquals(2, state.value.knowledge.selectedDetail?.tree?.milestones?.size)
+            assertEquals(
+                "2026-12-28",
+                state.value.knowledge.selectedDetail?.tree?.milestones?.first { it.id == addedMilestone.id }?.target,
+            )
             assertNull(state.value.knowledge.pendingTreeUndo)
 
             // Exclude + restore related link in Demo mode!
@@ -523,6 +584,9 @@ class SpaceProWave32WritableKnowledgeTest {
             "spacepro_knowledge_lessons_toggle_count",
             "spacepro_knowledge_lesson_save_cta",
             "spacepro_knowledge_lesson_delete_confirm",
+            "spacepro_knowledge_lesson_draft_title",
+            "spacepro_knowledge_lesson_draft_copy",
+            "spacepro_knowledge_lesson_draft_discard",
             "spacepro_knowledge_topics_curation_title",
             "spacepro_knowledge_link_exclude_confirm",
             "spacepro_knowledge_link_lock_lists",

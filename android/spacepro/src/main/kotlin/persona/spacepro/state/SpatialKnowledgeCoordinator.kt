@@ -626,8 +626,10 @@ internal class SpatialKnowledgeCoordinator(
     private var detailSeq: Long = 0L
     private var lessonsJob: Job? = null
     private var lessonsSeq: Long = 0L
-    private var curationJob: Job? = null
-    private var curationSeq: Long = 0L
+    private var curationReadJob: Job? = null
+    private var curationReadSeq: Long = 0L
+    private var curationWriteJob: Job? = null
+    private var curationWriteSeq: Long = 0L
     private var writeJob: Job? = null
     private val linkJobs = mutableMapOf<String, Job>()
     private val lessonMutationJobs = mutableMapOf<String, Job>()
@@ -645,7 +647,8 @@ internal class SpatialKnowledgeCoordinator(
         searchJob?.cancel(); searchJob = null; searchSeq++
         detailJob?.cancel(); detailJob = null; detailSeq++
         lessonsJob?.cancel(); lessonsJob = null; lessonsSeq++
-        curationJob?.cancel(); curationJob = null; curationSeq++
+        curationReadJob?.cancel(); curationReadJob = null; curationReadSeq++
+        curationWriteJob?.cancel(); curationWriteJob = null; curationWriteSeq++
         writeJob?.cancel(); writeJob = null
         linkJobs.values.forEach { it.cancel() }; linkJobs.clear()
         lessonMutationJobs.values.forEach { it.cancel() }; lessonMutationJobs.clear()
@@ -680,6 +683,13 @@ internal class SpatialKnowledgeCoordinator(
         }
     }
 
+    fun dismissLessonConflictDraft(expectedHubGen: Long? = null) {
+        synchronized(hubStorageLock) {
+            if (expectedHubGen != null && currentGenLocked() != expectedHubGen) return
+            state.update { it.copy(knowledge = it.knowledge.copy(lessonConflictDraft = null)) }
+        }
+    }
+
     fun selectKnowledgeKind(kind: KnowledgeKind, expectedHubGen: Long? = null) {
         val shouldRefreshCuration: Boolean
         synchronized(hubStorageLock) {
@@ -711,6 +721,7 @@ internal class SpatialKnowledgeCoordinator(
                         lessons = emptyList(),
                         lessonsError = null,
                         mutatingLessonIds = emptySet(),
+                        lessonConflictDraft = null,
                         feedback = null,
                         error = null,
                     ),
@@ -986,6 +997,7 @@ internal class SpatialKnowledgeCoordinator(
                         lessons = if (sameEntry) it.knowledge.lessons else emptyList(),
                         lessonsError = null,
                         mutatingLessonIds = emptySet(),
+                        lessonConflictDraft = if (sameEntry) it.knowledge.lessonConflictDraft else null,
                         error = null,
                     ),
                 )
@@ -1094,6 +1106,7 @@ internal class SpatialKnowledgeCoordinator(
                         lessons = emptyList(),
                         lessonsError = null,
                         mutatingLessonIds = emptySet(),
+                        lessonConflictDraft = null,
                         feedback = null,
                         error = null,
                     ),
@@ -1893,6 +1906,7 @@ internal class SpatialKnowledgeCoordinator(
                             lessons = updated.lessons,
                             mutatingLessonIds = current.knowledge.mutatingLessonIds - lessonId,
                             lessonSaveEpoch = current.knowledge.lessonSaveEpoch + 1L,
+                            lessonConflictDraft = null,
                             feedback = SpatialKnowledgeFeedback(
                                 noticeKind = if (isDelete) SpatialKnowledgeNoticeKind.LessonDeleted else SpatialKnowledgeNoticeKind.LessonUpdated,
                             ),
@@ -1946,6 +1960,7 @@ internal class SpatialKnowledgeCoordinator(
                                     lessonsLoaded = true,
                                     mutatingLessonIds = current.knowledge.mutatingLessonIds - lessonId,
                                     lessonSaveEpoch = current.knowledge.lessonSaveEpoch + 1L,
+                                    lessonConflictDraft = null,
                                     feedback = SpatialKnowledgeFeedback(
                                         noticeKind = if (isDelete) SpatialKnowledgeNoticeKind.LessonDeleted else SpatialKnowledgeNoticeKind.LessonUpdated,
                                     ),
@@ -1957,7 +1972,16 @@ internal class SpatialKnowledgeCoordinator(
                                     lessons = outcome.list.lessons,
                                     lessonsLoaded = true,
                                     mutatingLessonIds = current.knowledge.mutatingLessonIds - lessonId,
-                                    // Preserve user's edit draft by NOT incrementing lessonSaveEpoch on 409 conflict!
+                                    // Preserve user's edit draft even after the old lesson ID is superseded by a 409 conflict.
+                                    lessonConflictDraft = if (!isDelete && !newText.isNullOrBlank()) {
+                                        SpatialKnowledgeLessonConflictDraft(
+                                            entryKey = key,
+                                            lessonId = lessonId,
+                                            text = newText,
+                                        )
+                                    } else {
+                                        current.knowledge.lessonConflictDraft
+                                    },
                                     feedback = SpatialKnowledgeFeedback(
                                         noticeKind = SpatialKnowledgeNoticeKind.LessonConflict,
                                         isError = true,
@@ -1994,7 +2018,8 @@ internal class SpatialKnowledgeCoordinator(
 
     fun refreshTopicsCuration(expectedHubGen: Long? = null) {
         val hubGen: Long
-        val seq: Long
+        val readSeq: Long
+        val writeSeq: Long
         val connection: OkHttpHubConnection?
         val isDemo: Boolean
         val scope: CoroutineScope
@@ -2002,17 +2027,27 @@ internal class SpatialKnowledgeCoordinator(
         synchronized(hubStorageLock) {
             hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
+            // Never let a read cancel or out-sequence an in-flight curation toggle write.
+            if (state.value.knowledge.togglingTopicsCuration || curationWriteJob?.isActive == true) return
             connection = activeLiveConnectionLocked()
             isDemo = isDemoLocked()
             scope = activeScopeLocked() ?: defaultScope
             repo = if (isDemo) null else activeRepositoryLocked(hubGen)
-            curationJob?.cancel()
-            seq = ++curationSeq
+            curationReadJob?.cancel()
+            readSeq = ++curationReadSeq
+            writeSeq = curationWriteSeq
         }
 
         if (isDemo) {
             synchronized(hubStorageLock) {
-                if (currentGenLocked() != hubGen || curationSeq != seq) return
+                if (
+                    currentGenLocked() != hubGen ||
+                    curationReadSeq != readSeq ||
+                    curationWriteSeq != writeSeq ||
+                    state.value.knowledge.togglingTopicsCuration
+                ) {
+                    return
+                }
                 state.update {
                     it.copy(
                         knowledge = it.knowledge.copy(
@@ -2033,8 +2068,16 @@ internal class SpatialKnowledgeCoordinator(
             val err = result.exceptionOrNull()
             if (err is CancellationException) throw err
             synchronized(hubStorageLock) {
-                if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== connection || curationSeq != seq) return@launch
-                curationJob = null
+                if (
+                    currentGenLocked() != hubGen ||
+                    activeLiveConnectionLocked() !== connection ||
+                    curationReadSeq != readSeq ||
+                    curationWriteSeq != writeSeq ||
+                    state.value.knowledge.togglingTopicsCuration
+                ) {
+                    return@launch
+                }
+                curationReadJob = null
                 result.onSuccess { enabled ->
                     state.update {
                         it.copy(
@@ -2060,8 +2103,14 @@ internal class SpatialKnowledgeCoordinator(
             }
         }
         synchronized(hubStorageLock) {
-            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === connection && curationSeq == seq) {
-                if (job.isActive) curationJob = job
+            if (
+                currentGenLocked() == hubGen &&
+                activeLiveConnectionLocked() === connection &&
+                curationReadSeq == readSeq &&
+                curationWriteSeq == writeSeq &&
+                !state.value.knowledge.togglingTopicsCuration
+            ) {
+                if (job.isActive) curationReadJob = job
             } else {
                 job.cancel()
             }
@@ -2078,13 +2127,16 @@ internal class SpatialKnowledgeCoordinator(
         synchronized(hubStorageLock) {
             hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
-            if (state.value.knowledge.togglingTopicsCuration) return
+            if (state.value.knowledge.togglingTopicsCuration || curationWriteJob?.isActive == true) return
             connection = activeLiveConnectionLocked()
             isDemo = isDemoLocked()
             scope = activeScopeLocked() ?: defaultScope
             repo = if (isDemo) null else activeRepositoryLocked(hubGen)
-            curationJob?.cancel()
-            seq = ++curationSeq
+            curationReadJob?.cancel()
+            curationReadJob = null
+            curationReadSeq++
+            curationWriteJob?.cancel()
+            seq = ++curationWriteSeq
             state.update {
                 it.copy(
                     knowledge = it.knowledge.copy(
@@ -2097,7 +2149,7 @@ internal class SpatialKnowledgeCoordinator(
 
         if (isDemo) {
             synchronized(hubStorageLock) {
-                if (currentGenLocked() != hubGen || curationSeq != seq) return
+                if (currentGenLocked() != hubGen || curationWriteSeq != seq) return
                 demoTopicsCurationEnabled = enabled
                 state.update {
                     it.copy(
@@ -2116,7 +2168,7 @@ internal class SpatialKnowledgeCoordinator(
 
         if (repo == null) {
             synchronized(hubStorageLock) {
-                if (currentGenLocked() == hubGen) {
+                if (currentGenLocked() == hubGen && curationWriteSeq == seq) {
                     state.update { it.copy(knowledge = it.knowledge.copy(togglingTopicsCuration = false)) }
                 }
             }
@@ -2124,44 +2176,57 @@ internal class SpatialKnowledgeCoordinator(
         }
 
         val job = scope.launch(Dispatchers.IO) {
-            val result = runCatching { repo.setTopicsCurationEnabled(enabled) }
-            val err = result.exceptionOrNull()
-            if (err is CancellationException) throw err
-            synchronized(hubStorageLock) {
-                if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== connection || curationSeq != seq) return@launch
-                curationJob = null
-                result.onSuccess { confirmed ->
-                    state.update {
-                        it.copy(
-                            knowledge = it.knowledge.copy(
-                                topicsCurationSupported = true,
-                                topicsCurationLoaded = true,
-                                topicsCurationEnabled = confirmed,
-                                togglingTopicsCuration = false,
-                                feedback = SpatialKnowledgeFeedback(noticeKind = SpatialKnowledgeNoticeKind.TopicsCurationUpdated),
-                            ),
-                        )
+            try {
+                val result = runCatching { repo.setTopicsCurationEnabled(enabled) }
+                val err = result.exceptionOrNull()
+                if (err is CancellationException) throw err
+                synchronized(hubStorageLock) {
+                    if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== connection || curationWriteSeq != seq) {
+                        return@launch
                     }
-                }.onFailure { failure ->
-                    val unsupported = isRouteUnsupported(failure)
-                    state.update { current ->
-                        current.copy(
-                            knowledge = current.knowledge.copy(
-                                topicsCurationSupported = !unsupported,
-                                togglingTopicsCuration = false,
-                                feedback = SpatialKnowledgeFeedback(
-                                    detail = SpatialKnowledgeWriteModel.redactError(failure, current.selectedLanguageTag),
-                                    isError = true,
+                    curationWriteJob = null
+                    result.onSuccess { confirmed ->
+                        state.update {
+                            it.copy(
+                                knowledge = it.knowledge.copy(
+                                    topicsCurationSupported = true,
+                                    topicsCurationLoaded = true,
+                                    topicsCurationEnabled = confirmed,
+                                    togglingTopicsCuration = false,
+                                    feedback = SpatialKnowledgeFeedback(noticeKind = SpatialKnowledgeNoticeKind.TopicsCurationUpdated),
                                 ),
-                            ),
-                        )
+                            )
+                        }
+                    }.onFailure { failure ->
+                        val unsupported = isRouteUnsupported(failure)
+                        state.update { current ->
+                            current.copy(
+                                knowledge = current.knowledge.copy(
+                                    topicsCurationSupported = current.knowledge.topicsCurationSupported && !unsupported,
+                                    togglingTopicsCuration = false,
+                                    feedback = SpatialKnowledgeFeedback(
+                                        detail = SpatialKnowledgeWriteModel.redactError(failure, current.selectedLanguageTag),
+                                        isError = true,
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                }
+            } finally {
+                synchronized(hubStorageLock) {
+                    if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === connection && curationWriteSeq == seq) {
+                        curationWriteJob = null
+                        if (state.value.knowledge.togglingTopicsCuration) {
+                            state.update { it.copy(knowledge = it.knowledge.copy(togglingTopicsCuration = false)) }
+                        }
                     }
                 }
             }
         }
         synchronized(hubStorageLock) {
-            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === connection && curationSeq == seq) {
-                if (job.isActive) curationJob = job
+            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === connection && curationWriteSeq == seq) {
+                if (job.isActive) curationWriteJob = job
             } else {
                 job.cancel()
             }
@@ -2307,7 +2372,11 @@ internal class SpatialKnowledgeCoordinator(
                 if (ms.id != edit.id) ms
                 else ms.copy(
                     title = edit.title ?: ms.title,
-                    target = edit.target ?: ms.target,
+                    // Explicit empty string clears the target date; null leaves it unchanged.
+                    target = when (val rawTarget = edit.target) {
+                        null -> ms.target
+                        else -> rawTarget.trim().takeIf(String::isNotEmpty)
+                    },
                     state = edit.state ?: ms.state,
                 )
             }

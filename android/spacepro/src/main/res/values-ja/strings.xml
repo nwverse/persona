@@ -1111,6 +1111,9 @@
     <string name="spacepro_knowledge_lesson_save_cta">教訓を保存</string>
     <string name="spacepro_knowledge_lesson_delete_cta">削除</string>
     <string name="spacepro_knowledge_lesson_delete_confirm">削除を確定</string>
+    <string name="spacepro_knowledge_lesson_draft_title">未保存の教訓下書き</string>
+    <string name="spacepro_knowledge_lesson_draft_copy">下書きをコピー</string>
+    <string name="spacepro_knowledge_lesson_draft_discard">破棄</string>
     <string name="spacepro_knowledge_topics_curation_title">バックグラウンドトピック整理</string>
     <string name="spacepro_knowledge_topics_curation_subtitle">この Persona サーバー上で知識ポイントを自動的にトピックへ整理します。</string>
     <string name="spacepro_knowledge_link_exclude_cta">除外</string>

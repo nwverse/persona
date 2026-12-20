@@ -1111,6 +1111,9 @@
     <string name="spacepro_knowledge_lesson_save_cta">保存经验</string>
     <string name="spacepro_knowledge_lesson_delete_cta">删除</string>
     <string name="spacepro_knowledge_lesson_delete_confirm">确认删除</string>
+    <string name="spacepro_knowledge_lesson_draft_title">未保存的经验草稿</string>
+    <string name="spacepro_knowledge_lesson_draft_copy">复制草稿</string>
+    <string name="spacepro_knowledge_lesson_draft_discard">丢弃</string>
     <string name="spacepro_knowledge_topics_curation_title">后台主题整理</string>
     <string name="spacepro_knowledge_topics_curation_subtitle">在此 Persona 服务器上自动将知识要点归纳为主题。</string>
     <string name="spacepro_knowledge_link_exclude_cta">排除</string>

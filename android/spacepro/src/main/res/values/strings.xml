@@ -1135,6 +1135,9 @@
     <string name="spacepro_knowledge_lesson_save_cta">Save lesson</string>
     <string name="spacepro_knowledge_lesson_delete_cta">Delete</string>
     <string name="spacepro_knowledge_lesson_delete_confirm">Confirm delete</string>
+    <string name="spacepro_knowledge_lesson_draft_title">Unsaved lesson draft</string>
+    <string name="spacepro_knowledge_lesson_draft_copy">Copy draft</string>
+    <string name="spacepro_knowledge_lesson_draft_discard">Discard</string>
     <string name="spacepro_knowledge_topics_curation_title">Background topic curation</string>
     <string name="spacepro_knowledge_topics_curation_subtitle">Automatically organize knowledge points into topics on this Persona server.</string>
     <string name="spacepro_knowledge_link_exclude_cta">Exclude</string>
