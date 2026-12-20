@@ -225,7 +225,7 @@ func newUpdater(h *Hub) *updater {
 	if h.slot != nil {
 		u.exec = u.slotExec
 		h.slot.SetIdle(u.canHandoverIdle)
-		h.slot.SetReleaseCheck(h.verifyIdleRelease)
+		h.slot.SetReleaseCheck(func() bool { return h.verifyIdleRoster(true) })
 		u.handover = func(ctx context.Context, target string, build int64) error {
 			if u.forceRequested() {
 				return h.slot.Switch(ctx, target, "", hubedge.KindUpdate, build)

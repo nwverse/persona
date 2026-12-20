@@ -104,61 +104,45 @@ func gz(b []byte) []byte {
 }
 
 func TestUpdateWithoutEdgeNeedsNativeProof(t *testing.T) {
-	p := newPublisher(t, "v2-202611021700", 202611021700)
-	h, m, target, execs := updatingHub(t, p, "release")
-	m.peer = nil
-	setSessions(m, proto.Session{SessionID: "s", Status: proto.StatusIdle})
-	ctx := context.Background()
-	h.upd.manualIdle = 150 * time.Millisecond
-	if _, err := h.upd.check(ctx); err != nil {
-		t.Fatal(err)
+	for _, stage := range []string{"before install", "at watchdog start"} {
+		t.Run(stage, func(t *testing.T) {
+			p := newPublisher(t, "v2-202611021700", 202611021700)
+			h, m, target, execs := updatingHub(t, p, "release")
+			setSessions(m, proto.Session{SessionID: "s", Status: proto.StatusIdle})
+			var watched atomic.Bool
+			if stage == "before install" {
+				m.peer = nil
+			}
+			h.upd.startWatch = func(string, string) error {
+				watched.Store(true)
+				m.mu.Lock()
+				m.peer = nil
+				m.mu.Unlock()
+				return nil
+			}
+			ctx := context.Background()
+			h.upd.manualIdle = 300 * time.Millisecond
+			if _, err := h.upd.check(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.upd.begin(ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "deferred or exec", func() bool { return h.upd.view().State == "failed" || len(execs()) != 0 })
+			if len(execs()) != 0 {
+				t.Fatal("standalone restart accepted a display-only list without a native check")
+			}
+			if watched.Load() != (stage == "at watchdog start") {
+				t.Fatalf("unexpected watchdog state %v", watched.Load())
+			}
+			if b, _ := os.ReadFile(target); string(b) != "#!/bin/sh\necho old\n" {
+				t.Fatal("replaced the serving program")
+			}
+			if _, err := os.Stat(update.PendingPath(h.upd.dir)); !os.IsNotExist(err) {
+				t.Fatalf("pending marker after refusal: %v", err)
+			}
+		})
 	}
-	if err := h.upd.begin(ctx, false); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "deferred or exec", func() bool { return h.upd.view().State == "failed" || len(execs()) != 0 })
-	if len(execs()) != 0 {
-		t.Fatal("standalone restart accepted a display-only list without a native check")
-	}
-	if b, _ := os.ReadFile(target); string(b) != "#!/bin/sh\necho old\n" {
-		t.Fatal("replaced the serving program")
-	}
-}
-
-func waitFor(t *testing.T, what string, ok func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if ok() {
-			return
-		}
-	}
-	t.Fatalf("timed out waiting for %s", what)
-}
-
-// waitForUpdate is waitFor for an update in progress: when it runs out it says where the update stood and where its
-// goroutines were, so a run that stalls on a loaded machine shows what it waited on.
-func waitForUpdate(t *testing.T, u *updater, what string, ok func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); <-time.After(10 * time.Millisecond) {
-		if ok() {
-			return
-		}
-	}
-	v := u.view()
-	t.Fatalf("timed out waiting for %s: update %q %q %q\n%s", what, v.State, v.Progress, v.Error, updateStacks())
-}
-
-// updateStacks are the stacks of the goroutines in an update (the hub's updater, internal/update).
-func updateStacks() string {
-	buf := make([]byte, 1<<22)
-	buf = buf[:runtime.Stack(buf, true)]
-	var out []string
-	for _, g := range strings.Split(string(buf), "\n\n") {
-		if strings.Contains(g, "hub.(*updater)") || strings.Contains(g, "/internal/update.") {
-			out = append(out, g)
-		}
-	}
-	return strings.Join(out, "\n\n")
 }
 
 func TestUpdateViewReleaseTimestamp(t *testing.T) {
@@ -827,7 +811,7 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	}
 	// A never-connected machine cannot prove idle. Exercise the platform
 	// download contract with the operator-confirmed path instead.
-	if h.verifyIdleRelease() {
+	if h.verifyIdleRoster(true) {
 		t.Fatal("a never-connected node authorized a planned restart")
 	}
 	if err := h.upd.begin(context.Background(), true); err != nil {

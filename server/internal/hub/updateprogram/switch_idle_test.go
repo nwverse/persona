@@ -72,9 +72,25 @@ func TestPlannedSwitchRequiresSameFleetAndNativeProof(t *testing.T) {
 				}
 				return NewIdleSource(peer, connected, "node", "owner", rows)
 			}
-			if got := VerifyIdleRoster(func() []string { return roster }, source, func() bool { return false }); got != (mode == "quiet") {
+			if got := VerifyIdleRoster(func() []string { return roster }, source, func() bool { return false }, true); got != (mode == "quiet") {
 				t.Fatalf("%s authorized=%t", mode, got)
 			}
 		})
+	}
+}
+
+func TestPlannedSwitchPrecheckDoesNotHoldAdmission(t *testing.T) {
+	checks := 0
+	peer := &switchProbePeer{check: func(p map[string]string) map[string]any {
+		checks++
+		if p["confirm"] != "" {
+			return nil
+		}
+		return map[string]any{"proof": "not-redeemed"}
+	}}
+	t0 := time.Now()
+	source := func(string) IdleSource { return NewIdleSource(peer, t0, "node", "owner", []proto.Session{}) }
+	if !VerifyIdleRoster(func() []string { return []string{"box"} }, source, func() bool { return false }, false) || checks != 1 {
+		t.Fatal("a speculative precheck must inspect once without reserving")
 	}
 }

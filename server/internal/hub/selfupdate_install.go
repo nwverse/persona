@@ -460,6 +460,12 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 				return
 			}
 		}
+		// Don't replace files or close writer admission on display-only
+		// evidence. This first pass never reserves the nodes.
+		if !u.forceRequested() && !u.h.verifyIdleRoster(false) {
+			retryBusy = true
+			continue
+		}
 		p := update.Pending{FromVersion: u.h.version, FromBuild: u.h.build.Number, ToVersion: m.Version, ToBuild: m.Build,
 			Target: target, Started: started, Online: u.onlineIDs(), Auto: auto, PID: os.Getpid(), Args: os.Args,
 			HealthURL: u.healthURL(), Nodes: nodes, HubPreflight: m.HubPreflight, Development: r.Development, Backup: backup}
@@ -574,13 +580,6 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			fail(err)
 			return
 		}
-		// Without an Edge there is no final ask_idle. Both the direct exec
-		// and the controlled stop must check native turns before starting the watchdog.
-		if u.handover == nil && !u.forceRequested() && !u.h.verifyIdleRelease() {
-			restore()
-			fail(errUpdateBusy)
-			return
-		}
 		if p.ControlledReady {
 			if err := secretkey.SyncDir(u.dir); err != nil {
 				restore()
@@ -621,6 +620,13 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		u.set("restarting", "", "")
 		u.h.logf("update: restarting into %s", m.Version)
 		time.Sleep(500 * time.Millisecond) // the apps get the restarting event before the socket goes
+		// No Edge: a node may have started work or gone away while the
+		// watchdog was starting. Restoring removes its pending marker.
+		if !u.forceRequested() && !u.h.verifyIdleRoster(true) {
+			restore()
+			fail(errUpdateBusy)
+			return
+		}
 		if err := u.exec(p.RunPath()); err != nil {
 			restore()
 			fail(err)
@@ -781,8 +787,8 @@ func (u *updater) nodeSigningConfigPath() string {
 	return update.MacSignPath()
 }
 
-// verifyIdleRelease asks the current roster for fresh evidence before the Edge releases its slot.
-func (h *Hub) verifyIdleRelease() bool {
+// verifyIdleRoster checks the live fleet. Only the final check reserves admission.
+func (h *Hub) verifyIdleRoster(reserve bool) bool {
 	return updateprogram.VerifyIdleRoster(h.machinesNow, func(m *Machine) updateprogram.IdleSource {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -790,5 +796,5 @@ func (h *Hub) verifyIdleRelease() bool {
 			return updateprogram.IdleSource{}
 		}
 		return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.info.MachineUID, m.owner, m.sessions)
-	}, func() bool { return len(h.updateBusy()) != 0 })
+	}, func() bool { return len(h.updateBusy()) != 0 }, reserve)
 }

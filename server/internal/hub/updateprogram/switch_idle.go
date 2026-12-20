@@ -39,7 +39,7 @@ func NewIdleSource(peer idlePeer, connected time.Time, uid, owner string, rows [
 // VerifyIdleRoster pins fleet membership independently of the filtered list.
 // No admission is paused until the whole roster returns fresh native proof.
 // The deadline is below Edge's idleCheckWait, including the final native read.
-func VerifyIdleRoster[T comparable](roster func() []T, source func(T) IdleSource, busy func() bool) bool {
+func VerifyIdleRoster[T comparable](roster func() []T, source func(T) IdleSource, busy func() bool, reserve bool) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	machines := roster()
@@ -92,6 +92,9 @@ func VerifyIdleRoster[T comparable](roster func() []T, source func(T) IdleSource
 			if t != source(machines[i]) {
 				return false
 			}
+		}
+		if !reserve {
+			break
 		}
 	}
 	return ctx.Err() == nil
