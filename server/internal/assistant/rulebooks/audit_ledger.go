@@ -92,6 +92,7 @@ func (l *auditLedger) seen(message string) bool {
 func (a *advisor) edit(ctx context.Context, store auditStore, now time.Time, change func(*auditLedger) bool) error {
 	var state auditLedger
 	_, err := store.UpdateSetting(ctx, auditKey, func(raw json.RawMessage) (json.RawMessage, error) {
+		state = auditLedger{}
 		if len(raw) != 0 {
 			if err := json.Unmarshal(raw, &state); err != nil {
 				return nil, err
@@ -105,14 +106,22 @@ func (a *advisor) edit(ctx context.Context, store auditStore, now time.Time, cha
 		return json.Marshal(state)
 	})
 	if err == nil {
-		for {
-			prev := a.snapshot.Load()
-			if prev != nil && prev.Revision >= state.Revision || a.snapshot.CompareAndSwap(prev, &state) {
-				break
-			}
-		}
+		a.publish(&state)
 	}
 	return err
+}
+
+// A cold read can finish after a concurrent audit or reminder claim.
+func (a *advisor) publish(state *auditLedger) *auditLedger {
+	for {
+		prev := a.snapshot.Load()
+		if prev != nil && prev.Revision >= state.Revision {
+			return prev
+		}
+		if a.snapshot.CompareAndSwap(prev, state) {
+			return state
+		}
+	}
 }
 
 // AuditHistory is a read-only projection shared by self-check and the weekly command.

@@ -233,8 +233,13 @@ func DailyReadouts(ctx context.Context, manager, hub *db.DB, in Input) ([][]nort
 	return days, nil
 }
 
+type weeklyStore interface {
+	Setting(context.Context, string, any) (bool, error)
+	WorkEventsBetween(context.Context, time.Time, time.Time, []string) ([]db.WorkEvent, error)
+}
+
 // Build computes the report from the daily windows and the root's already-read records.
-func Build(ctx context.Context, manager *db.DB, in Input, days [][]northstar.Readout) (Report, error) {
+func Build(ctx context.Context, manager weeklyStore, in Input, days [][]northstar.Readout) (Report, error) {
 	out := Report{
 		readingDay: in.readingDay,
 		timeZone:   in.timeZone,

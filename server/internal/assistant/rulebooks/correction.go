@@ -12,12 +12,12 @@ import (
 // candidate coalesces the latest lapse into one reminder per conversation.
 // A newer compliant reply clears pending advice. Only a fresh lapse after the
 // cooldown can qualify again, even if the manager has restarted.
-func (l *auditLedger) candidate(t auditTarget, cfg auditConfig, now time.Time) (int, violationCount) {
+func (l *auditLedger) candidate(t auditTarget, cfg auditConfig, now time.Time, active map[assistantwire.LedgerEntryID]string) (int, violationCount) {
 	var best violationCount
 	latest := -1
 	for i := len(l.Samples) - 1; i >= 0; i-- {
 		s := l.Samples[i]
-		if s.Target != t {
+		if s.Target != t || (s.Verdict == "uncertain" && s.Reminded == 0) {
 			continue
 		}
 		if latest < 0 {
@@ -37,6 +37,9 @@ func (l *auditLedger) candidate(t auditTarget, cfg auditConfig, now time.Time) (
 		return -1, best
 	}
 	for _, count := range l.Counts {
+		if active != nil && active[count.RuleID] == "" {
+			continue
+		}
 		if count.Target != t || count.Count < cfg.Threshold || count.Count <= best.Count {
 			continue
 		}
@@ -62,13 +65,24 @@ func (c *Component) Correction(ctx context.Context, machine, session string, now
 	}
 	l := a.snapshot.Load()
 	if l == nil {
-		return ""
+		if !c.host.StoreInstalled() {
+			return ""
+		}
+		read, cancel := context.WithTimeout(ctx, time.Second)
+		var loaded auditLedger
+		_, err := c.host.Store().Setting(read, auditKey, &loaded)
+		cancel()
+		if err != nil {
+			return ""
+		}
+		loaded.trim(now)
+		l = a.publish(&loaded)
 	}
 	t := auditTarget{Machine: machine, Session: session}
 	if session != c.host.MainConversation(ctx) {
 		t.Direction = session
 	}
-	i, count := l.candidate(t, a.cfg, now)
+	i, _ := l.candidate(t, a.cfg, now, nil)
 	if i < 0 {
 		return ""
 	}
@@ -77,8 +91,12 @@ func (c *Component) Correction(ctx context.Context, machine, session string, now
 	if current, ok := c.target(ctx, session); !ok || current != t {
 		return ""
 	}
-	rules, err := c.auditRules(ctx, t, now)
-	if err != nil || rules[count.RuleID].text == "" {
+	rules, err := c.auditRules(ctx, t, now, now, l.Samples[i].Findings)
+	if err != nil || len(rules) == 0 {
+		return ""
+	}
+	i, count := l.candidate(t, a.cfg, now, rules)
+	if i < 0 {
 		return ""
 	}
 	st, ok := c.host.Store().(auditStore)
@@ -87,7 +105,8 @@ func (c *Component) Correction(ctx context.Context, machine, session string, now
 	}
 	claimed := false
 	err = a.edit(ctx, st, now, func(current *auditLedger) bool {
-		j, next := current.candidate(t, a.cfg, now)
+		claimed = false
+		j, next := current.candidate(t, a.cfg, now, rules)
 		if j < 0 || next != count || current.Samples[j].Message != l.Samples[i].Message {
 			return false
 		}

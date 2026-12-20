@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/ai"
@@ -67,7 +68,9 @@ func (c *Component) WithAdvisor(router auditRouter, leaders func(context.Context
 	cfg.IntervalMinutes = cmp.Or(cfg.IntervalMinutes, 60)
 	cfg.Threshold = cmp.Or(cfg.Threshold, 2)
 	cfg.CooldownHours = cmp.Or(cfg.CooldownHours, 24)
-	if strings.TrimSpace(cfg.Provider) == "" || strings.TrimSpace(cfg.Model) == "" ||
+	cfg.Provider = strings.TrimSpace(cfg.Provider)
+	cfg.Model = strings.TrimSpace(cfg.Model)
+	if cfg.Provider == "" || cfg.Model == "" ||
 		cfg.IntervalMinutes < 15 || cfg.IntervalMinutes > 1440 || cfg.Threshold < 1 || cfg.Threshold > maxSamples ||
 		cfg.CooldownHours < 1 || cfg.CooldownHours > 168 {
 		c.host.Logf("rulebooks: missing advisor route or invalid limits")
@@ -108,24 +111,31 @@ func (c *Component) auditLoop(ctx context.Context) {
 // restores both the rotation and the next eligible time before any transcript read.
 func (c *Component) auditTick(ctx context.Context, now time.Time) (time.Time, error) {
 	a := c.advisor
-	if a == nil || !c.host.StoreInstalled() {
+	if a == nil {
 		return now.Add(time.Hour), nil
 	}
-	next := now.Add(time.Duration(a.cfg.IntervalMinutes) * time.Minute)
+	retry := now.Add(time.Minute)
+	if !c.host.StoreInstalled() {
+		return retry, nil
+	}
+	interval := time.Duration(a.cfg.IntervalMinutes) * time.Minute
+	next := now.Add(interval)
 	st, ok := c.host.Store().(auditStore)
 	if !ok {
-		return next, errors.New("audit store unavailable")
+		return retry, errors.New("audit store unavailable")
 	}
 	ids, ok := a.leaders(ctx)
 	if !ok {
-		return next, errors.New("direction inventory unavailable")
+		return retry, errors.New("direction inventory unavailable")
 	}
 	ids = append(slices.Clone(ids), c.host.MainConversation(ctx))
 	slices.Sort(ids)
 	ids = slices.DeleteFunc(slices.Compact(ids), func(id string) bool { return id == "" || len(id) > 256 })
 	var session string
 	err := a.edit(ctx, st, now, func(l *auditLedger) bool {
-		due := time.Unix(l.Last, 0).Add(time.Duration(a.cfg.IntervalMinutes) * time.Minute)
+		session = ""
+		next = now.Add(interval)
+		due := time.Unix(l.Last, 0).Add(interval)
 		if l.Last != 0 && now.Before(due) {
 			next = due
 			return false
@@ -141,8 +151,11 @@ func (c *Component) auditTick(ctx context.Context, now time.Time) (time.Time, er
 		}
 		return true
 	})
-	if err != nil || session == "" {
-		return next, err
+	if err != nil {
+		return retry, err
+	}
+	if session == "" {
+		return next, nil
 	}
 	target, ok := c.target(ctx, session)
 	if !ok {
@@ -167,14 +180,9 @@ func (c *Component) target(ctx context.Context, session string) (auditTarget, bo
 	return t, ok && s.Assistant && !s.Archived
 }
 
-type activeRule struct {
-	text string
-	at   time.Time
-}
-
-// Use the rulebook audience. Only rules active when
-// the reply was written and still active now can support a finding.
-func (c *Component) auditRules(ctx context.Context, t auditTarget, now time.Time) (map[assistantwire.LedgerEntryID]activeRule, error) {
+// Apply the audience and reply timestamp before spending the evaluator's budget.
+// A reminder only checks the sampled IDs against current visibility.
+func (c *Component) auditRules(ctx context.Context, t auditTarget, now, asOf time.Time, findings []finding) (map[assistantwire.LedgerEntryID]string, error) {
 	personal := t.Machine == c.host.OwnMachine(ctx)
 	project := ""
 	if t.Direction != "" {
@@ -184,7 +192,7 @@ func (c *Component) auditRules(ctx context.Context, t auditTarget, now time.Time
 			return nil, nil
 		}
 	}
-	rules := map[assistantwire.LedgerEntryID]activeRule{}
+	rules := map[assistantwire.LedgerEntryID]string{}
 	budget := 24000
 	for _, b := range c.LoadRulebooks(ctx) {
 		if t.Direction == "" {
@@ -204,10 +212,19 @@ func (c *Component) auditRules(ctx context.Context, t auditTarget, now time.Time
 		for _, e := range entries {
 			id := assistantwire.LedgerEntryID(e.ID)
 			text := strings.TrimSpace(cmp.Or(e.Rule.CompactText, e.Text))
-			if !Active(e, now) || e.At.After(now) || id == "" || len(id) > 256 || text == "" || len(text) > budget {
+			if !Active(e, now) || e.At.After(asOf) || id == "" || len(id) > 256 || text == "" {
 				continue
 			}
-			rules[id] = activeRule{text, e.At}
+			if findings != nil {
+				if slices.ContainsFunc(findings, func(f finding) bool { return f.RuleID == id }) {
+					rules[id] = text
+				}
+				continue
+			}
+			if len(text) > budget {
+				continue
+			}
+			rules[id] = text
 			budget -= len(text)
 			if len(rules) == 64 {
 				return rules, nil
@@ -238,19 +255,21 @@ func recentReply(items []proto.Item, now time.Time) (proto.Item, string) {
 			continue
 		}
 		if it.Role == "user" {
-			if reply.ID != "" {
-				if text, ok := searchtext.IndexText(it); ok && len(text) <= 4096 {
-					return reply, text
-				}
+			text, ok := searchtext.IndexText(it)
+			if reply.ID == "" && !ok {
+				continue
+			}
+			if reply.ID != "" && ok && len(text) <= 4096 {
+				return reply, text
 			}
 			break
 		}
 		if it.Role == "assistant" && reply.ID == "" {
-			if it.ID == "" || it.TS.After(now) || now.Sub(it.TS) > 24*time.Hour || len(it.Text) > 12000 {
+			if it.ID == "" || it.TS.After(now) || now.Sub(it.TS) > 24*time.Hour {
 				break
 			}
 			text, ok := searchtext.IndexText(it)
-			if !ok {
+			if !ok || len(text) > 12000 {
 				break
 			}
 			reply = it
@@ -262,10 +281,6 @@ func recentReply(items []proto.Item, now time.Time) (proto.Item, string) {
 
 func (c *Component) auditReply(ctx context.Context, st auditStore, t auditTarget, now time.Time) error {
 	a := c.advisor
-	active, err := c.auditRules(ctx, t, now)
-	if err != nil || len(active) == 0 {
-		return err
-	}
 	var page transcriptPage
 	params := map[string]any{"session_id": t.Session, "limit": 32, "lazy_images": true}
 	if err := c.host.NodeCall(ctx, t.Machine, assistantwire.DeviceSessionItems, params, &page); err != nil || page.Partial {
@@ -279,14 +294,9 @@ func (c *Component) auditReply(ctx context.Context, st auditStore, t auditTarget
 	if a.snapshot.Load().seen(message) {
 		return nil
 	}
-	rules := make(map[assistantwire.LedgerEntryID]string, len(active))
-	for id, rule := range active {
-		if !rule.at.After(reply.TS) {
-			rules[id] = rule.text
-		}
-	}
-	if len(rules) == 0 {
-		return nil
+	rules, err := c.auditRules(ctx, t, now, reply.TS, nil)
+	if err != nil || len(rules) == 0 {
+		return err
 	}
 	input, err := json.Marshal(auditInput{Rules: rules, Request: request, Reply: reply.Text})
 	if err != nil {
@@ -302,8 +312,11 @@ func (c *Component) auditReply(ctx context.Context, st auditStore, t auditTarget
 	s := sample{Target: t, Message: message, At: now.Unix(), Verdict: answer.Verdict}
 	seen := map[assistantwire.LedgerEntryID]bool{}
 	for _, f := range answer.Findings {
+		if strings.IndexFunc(f.Summary, unicode.IsControl) >= 0 {
+			return errors.New("control character in audit summary")
+		}
 		f.Summary = strings.Join(strings.Fields(f.Summary), " ")
-		if rules[f.RuleID] == "" || f.Summary == "" || utf8.RuneCountInString(f.Summary) > 160 || strings.ContainsRune(f.Summary, 0) {
+		if rules[f.RuleID] == "" || f.Summary == "" || utf8.RuneCountInString(f.Summary) > 160 {
 			return errors.New("unrecognized rule or invalid summary")
 		}
 		if !seen[f.RuleID] {

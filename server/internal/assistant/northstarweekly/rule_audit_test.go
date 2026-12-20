@@ -1,13 +1,16 @@
 package northstarweekly
 
 import (
+	"context"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/rulebooks"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 func TestWeeklyRuleAuditReadout(t *testing.T) {
@@ -45,5 +48,36 @@ func TestWeeklyRuleAuditReadout(t *testing.T) {
 	s := cells[3].(*assistantwire.RuleAuditSummary)
 	if s.Violations != 2 || len(s.TopRepeated) != 1 || s.TopRepeated[0].Count != 2 || s.Examples[0].Summary != "Missing heading." {
 		t.Fatal(s)
+	}
+}
+
+type weeklyFixture struct {
+	*platformtest.MemStore
+	reads int
+}
+
+func (w *weeklyFixture) Setting(ctx context.Context, key string, out any) (bool, error) {
+	w.reads++
+	return w.MemStore.Setting(ctx, key, out)
+}
+
+func (*weeklyFixture) WorkEventsBetween(context.Context, time.Time, time.Time, []string) ([]db.WorkEvent, error) {
+	return nil, nil
+}
+
+func TestBuildPreservesStandardRowsWithCorruptAuditHistory(t *testing.T) {
+	store := &weeklyFixture{MemStore: platformtest.NewBase(t).MemStore()}
+	in, err := NewInput(time.UTC, "", time.Now()).Calendar()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := Build(t.Context(), store, in, nil)
+	if err != nil || len(want.Rows()) != 8 {
+		t.Fatal(want, err)
+	}
+	store.SetRaw("assistant.rulebook_audits", []byte("{"))
+	got, err := Build(t.Context(), store, in, nil)
+	if err != nil || store.reads != 2 || !reflect.DeepEqual(got.Rows(), want.Rows()) {
+		t.Fatal(got, err, store.reads)
 	}
 }

@@ -319,6 +319,7 @@ func (*fakeRouter) CountedClient(string, string, string, ai.Config) *ai.Client {
 
 func TestAdvisorExplicitRouteOnly(t *testing.T) {
 	h, _, _ := auditFixture(t)
+	t.Setenv(advisorEnv, `{"enabled":true,"provider":" launcher.audit ","model":" review "}`)
 	r := &fakeRouter{}
 	c := New(h).WithAdvisor(r, nil, nil, nil)
 	if err := c.advisor.model.JSON(t.Context(), "system", "user", nil); err == nil || r.binding.Provider != "launcher.audit" || r.binding.Model != "review" {

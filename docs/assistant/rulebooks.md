@@ -159,8 +159,10 @@ An atomic manager setting keeps up to 3,360 samples for 35 days, pruned on audit
 It stores hashed message keys, conversation and direction references, verdicts, short
 model-generated descriptions and counts. Each reply counts once per violated ledger entry.
 A changed rule with a new entry ID starts its own count. Uncertain judgments are separate
-from compliance and violations. A threshold crossing gives the responsible conversation one
-private reminder on its next context read within 24 hours. A new lapse after cooldown can
+from compliance and violations. They leave pending reminders intact. A compliant reply
+clears pending advice. A threshold crossing gives the responsible conversation one
+private reminder on its next context read within 24 hours, including after a restart.
+The highest-count rule that still applies to the sampled reply takes precedence. A new lapse after cooldown can
 qualify again. The reminder includes only the entry ID and count. It opens no approval card.
 
 The existing self-check response includes `rule_audit` when enabled and sampled. The
