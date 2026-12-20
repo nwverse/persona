@@ -416,7 +416,7 @@ function matchInvisibleOrNonAsciiSeparator(raw: string, pos: number): number {
   return cp > 0xffff ? 2 : 1;
 }
 
-function trimAllLeadingTrailingSeparators(raw: string): string {
+export function trimAllLeadingTrailingSeparators(raw: string): string {
   let start = 0;
   while (start < raw.length) {
     if (isAsciiWhitespace(raw[start])) {
@@ -436,12 +436,17 @@ function trimAllLeadingTrailingSeparators(raw: string): string {
       end--;
       continue;
     }
-    if (end - 2 >= start && matchInvisibleOrNonAsciiSeparator(raw, end - 2) === 2) {
-      end -= 2;
-      continue;
+    let previous = end - 1;
+    const last = raw.charCodeAt(previous);
+    if (last >= 0xdc00 && last <= 0xdfff && previous > start) {
+      const high = raw.charCodeAt(previous - 1);
+      if (high >= 0xd800 && high <= 0xdbff) {
+        previous--;
+      }
     }
-    if (matchInvisibleOrNonAsciiSeparator(raw, end - 1) === 1) {
-      end--;
+    const step = matchInvisibleOrNonAsciiSeparator(raw, previous);
+    if (step > 0 && previous + step === end) {
+      end = previous;
       continue;
     }
     break;
@@ -499,6 +504,67 @@ function startsWithClosingContextTagAt(raw: string, pos: number): boolean {
     }
   }
   return false;
+}
+
+function hasInvisibleContextTagCandidateAt(raw: string, pos: number): boolean {
+  if (pos >= raw.length || raw[pos] !== '<') return false;
+  let i = pos + 1;
+  let sawInvisible = false;
+  while (i < raw.length) {
+    if (isAsciiWhitespace(raw[i])) {
+      i++;
+      continue;
+    }
+    const sep = matchInvisibleOrNonAsciiSeparator(raw, i);
+    if (sep > 0) {
+      sawInvisible = true;
+      i += sep;
+      continue;
+    }
+    break;
+  }
+  if (i < raw.length && raw[i] === '/') {
+    i++;
+    while (i < raw.length) {
+      if (isAsciiWhitespace(raw[i])) {
+        i++;
+        continue;
+      }
+      const sep = matchInvisibleOrNonAsciiSeparator(raw, i);
+      if (sep > 0) {
+        sawInvisible = true;
+        i += sep;
+        continue;
+      }
+      break;
+    }
+  }
+  let collected = '';
+  while (i < raw.length && collected.length < 15) {
+    const sep = matchInvisibleOrNonAsciiSeparator(raw, i);
+    if (sep > 0) {
+      sawInvisible = true;
+      i += sep;
+      continue;
+    }
+    const ch = raw[i];
+    if ((ch >= 'a' && ch <= 'z') || ch === '-') {
+      collected += ch;
+      i++;
+      continue;
+    }
+    break;
+  }
+  if (!sawInvisible) return false;
+  let matched = false;
+  for (let t = 0; t < CONTEXT_TAG_NAMES.length; t++) {
+    if (collected === CONTEXT_TAG_NAMES[t]) {
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) return false;
+  return isContextTagBoundary(raw, i);
 }
 
 function findClosingAngleQuoteAware(raw: string, start: number): number {
@@ -628,7 +694,15 @@ function isPlainLessThanProse(raw: string, pos: number): boolean {
   if (nextPos >= raw.length) return true;
   const ch = raw[nextPos];
   let plausible = false;
-  if (isAsciiWhitespace(ch) || ch === '=' || ch === '<' || ch === '>') {
+  if (isAsciiWhitespace(ch)) {
+    let wsEnd = nextPos;
+    while (wsEnd < raw.length && isAsciiWhitespace(raw[wsEnd])) wsEnd++;
+    if (matchInvisibleOrNonAsciiSeparator(raw, wsEnd) > 0) return false;
+    plausible = true;
+  } else if (ch === '=' || ch === '<' || ch === '>') {
+    let wsEnd = nextPos + 1;
+    while (wsEnd < raw.length && isAsciiWhitespace(raw[wsEnd])) wsEnd++;
+    if (matchInvisibleOrNonAsciiSeparator(raw, wsEnd) > 0) return false;
     plausible = true;
   } else if (ch >= '0' && ch <= '9') {
     let i = nextPos + 1;
@@ -637,7 +711,14 @@ function isPlainLessThanProse(raw: string, pos: number): boolean {
       plausible = true;
     } else {
       const after = raw[i];
-      plausible = isAsciiWhitespace(after) || '),;]}&|=!+-*/'.includes(after);
+      if (isAsciiWhitespace(after)) {
+        let wsEnd = i;
+        while (wsEnd < raw.length && isAsciiWhitespace(raw[wsEnd])) wsEnd++;
+        if (matchInvisibleOrNonAsciiSeparator(raw, wsEnd) > 0) return false;
+        plausible = true;
+      } else {
+        plausible = '),;]}&|=!+-*/'.includes(after);
+      }
     }
   }
   if (!plausible) return false;
@@ -653,7 +734,13 @@ function hasAnyContextTagToken(raw: string, offset: number): boolean {
   while (scan < raw.length) {
     const lt = raw.indexOf('<', scan);
     if (lt < 0) return false;
-    if (matchContextTagNameAt(raw, lt) || startsWithClosingContextTagAt(raw, lt)) return true;
+    if (
+      matchContextTagNameAt(raw, lt) ||
+      startsWithClosingContextTagAt(raw, lt) ||
+      hasInvisibleContextTagCandidateAt(raw, lt)
+    ) {
+      return true;
+    }
     scan = lt + 1;
   }
   return false;
@@ -664,6 +751,7 @@ function containsMessageSourceOrInvalidContextTag(text: string): boolean {
   while (scan < text.length) {
     const lt = text.indexOf('<', scan);
     if (lt < 0) return false;
+    if (hasInvisibleContextTagCandidateAt(text, lt)) return true;
     const openTag = matchContextTagNameAt(text, lt);
     if (openTag) {
       const attrStart = lt + 1 + openTag.length;
@@ -679,7 +767,7 @@ function containsMessageSourceOrInvalidContextTag(text: string): boolean {
 function parseMessageSourceBody(rawBody: string): LeadingMessageSourceResult {
   try {
     const body = trimAsciiWhitespace(rawBody);
-    const strictEligible = body.startsWith('{') && !hasDuplicateTopLevelKey(body);
+    const strictEligible = body.startsWith('{') && body.endsWith('}') && !hasDuplicateTopLevelKey(body);
     const candidate = strictEligible ? body : trimAllLeadingTrailingSeparators(rawBody);
     if (!candidate.startsWith('{')) return { found: true };
     const parsed: unknown = JSON.parse(candidate);
@@ -718,6 +806,7 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
   }
   if (pos >= raw.length) return { status: 'none' };
   if (startsWithClosingContextTagAt(raw, pos)) return { status: 'invalid' };
+  if (hasInvisibleContextTagCandidateAt(raw, pos)) return { status: 'invalid' };
   const tag = matchContextTagNameAt(raw, pos);
   if (!tag) return { status: 'none' };
   if (sawInvisiblePrefix) return { status: 'invalid' };
@@ -791,6 +880,7 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
       scan = nestedOpenEnd + 1;
       continue;
     }
+    if (hasInvisibleContextTagCandidateAt(raw, nextLt)) return { status: 'invalid' };
     if (raw.startsWith('<!--', nextLt)) {
       const commentEnd = raw.indexOf('-->', nextLt + 4);
       if (commentEnd < 0) return { status: 'invalid' };
