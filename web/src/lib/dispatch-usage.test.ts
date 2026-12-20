@@ -12,6 +12,7 @@ import {
   decodeDetail,
   decodeOutcomes,
   fetchTaskOutcomeDetail,
+  type OutcomeTask,
 } from "./dispatch-usage";
 import {
   bareModel,
@@ -402,8 +403,8 @@ describe("presentation rules", () => {
   });
 
   it("sorts tasks by net-new descending then four-kind total without mutating the input", () => {
-    const a = { todoId: "a", tokens: { in: 100, cache_read: 9000, out: 0 } } as never;
-    const b = { todoId: "b", tokens: { in: 300, cache_read: 0, out: 0 } } as never;
+    const a = { todoId: "a", tokens: { in: 100, cache_read: 9000, out: 0 } } as unknown as OutcomeTask;
+    const b = { todoId: "b", tokens: { in: 300, cache_read: 0, out: 0 } } as unknown as OutcomeTask;
     const input = [a, b];
     const sorted = sortTasksByNet(input);
     expect(sorted.map((t) => t.todoId)).toEqual(["b", "a"]); // 300 net > 100 net despite smaller total
