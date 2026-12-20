@@ -9,8 +9,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/modules/lark/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// shellQuote is the node root package's osproc.ShellQuote alias, used by the
+// relocated shell-script fixture tests.
+var shellQuote = osproc.ShellQuote
 
 // W10-1d2 engine twin of node's Full-access bypass classification harness
 // (internal/node/assistant_bypass_test.go assertAssistantBypassClassification).
