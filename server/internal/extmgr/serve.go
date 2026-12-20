@@ -231,17 +231,6 @@ func (h *Manager) ready(ctx context.Context) bool {
 	}
 }
 
-// appCallStartWait bounds how long an app call waits for Run to start everything: the assistant answers the routes
-// the hub relays as soon as it is on the bus, before the extensions here have started. A policy budget.
-const appCallStartWait = 3 * time.Second
-
-// readyWithin is ready, waiting at most within.
-func (h *Manager) readyWithin(ctx context.Context, within time.Duration) bool {
-	ctx, cancel := context.WithTimeout(ctx, within)
-	defer cancel()
-	return h.ready(ctx)
-}
-
 // routes are the routes the hub relays here (extwire.Routes), as the hub had them.
 func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.botRoutes(api)
@@ -850,7 +839,7 @@ func (h *Manager) AppCall(ctx context.Context, p assistantwire.AppCall) (result 
 	default:
 		return nil, false, nil
 	}
-	if !h.readyWithin(ctx, appCallStartWait) {
+	if !h.startedNow() {
 		return nil, true, errAssistantOffline
 	}
 	handled, failure = true, errAssistantOffline
