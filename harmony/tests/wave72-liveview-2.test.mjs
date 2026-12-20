@@ -3542,9 +3542,9 @@ test('Wave 72 R16: deadline-driven meeting phase transitions, expiration, privac
     relEnRearm();
     liveState.delayIsEnabled = null;
     assert.equal(await hubBP, false);
-    assert.equal(timers.size, 1, 'exiting expiring publish must rearm cleanup retry');
-    await advanceBy(5_000);
-    assert.equal(lvRearm.meetingActive, false, 'rearmed stop-only retry must remove Hub A');
+    assert.equal(timers.size, 0, 'queued retry remains in-flight behind expiring publish without scheduling a duplicate timer');
+    await advanceBy(0);
+    assert.equal(lvRearm.meetingActive, false, 'queued stop-only retry must execute after expiring publish and remove Hub A');
     assert.equal(liveState.nativeViews.has(MEETING_LIVE_VIEW_ID), false);
     assert.equal(timers.size, 0);
 
@@ -3594,15 +3594,80 @@ test('Wave 72 R16: deadline-driven meeting phase transitions, expiration, privac
     relSwEnB();
     liveState.delayIsEnabled = null;
     assert.equal(await swBP, false);
-    assert.equal(timers.size, 1, 'failed swarm publish must rearm cleanup retry');
+    assert.equal(timers.size, 0, 'queued swarm retry remains in-flight behind failed publish without scheduling a duplicate timer');
     liveState.systemEnabled = true;
     liveState.stopErrorCode = 0;
-    await advanceBy(5_000);
-    assert.equal(lvSwRetry.swarmActive, false, 'rearmed swarm stop-only retry must remove unredacted view');
+    await advanceBy(0);
+    assert.equal(lvSwRetry.swarmActive, false, 'queued swarm stop-only retry must execute after failed publish and remove unredacted view');
     assert.equal(liveState.nativeViews.has(SWARM_LIVE_VIEW_ID), false);
     assert.equal(liveState.started.length, swStartsBefore, 'swarm cleanup retry must never call startLiveView');
     assert.equal(liveState.updated.length, swUpdatesAfterFail, 'swarm cleanup retry must never call updateLiveView');
     assert.equal(timers.size, 0);
+
+    // 12. P2-R18-01 & P3-R18-01: Suspended explicit teardown across retry deadline never schedules duplicate timer;
+    // exact 5s / 15s / 60s / 300s backoff and stops after exactly 4 automatic executions (both Meeting & Swarm)
+    for (const kind of ['meeting', 'swarm']) {
+      resetMock();
+      timers.clear();
+      fakeNow = baseNow;
+      const lvBackoff = new NativeLiveView();
+      lvBackoff.enabled = true;
+      lvBackoff.lockDetails = true;
+      if (kind === 'meeting') {
+        assert.equal(await lvBackoff.syncMeetingsFromSchedule([
+          { id: 'm-bo', title: 'Backoff Meeting', provider: 'Zoom', startMs: fakeNow - 10_000, endMs: fakeNow + 60_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+        ], fakeNow, 'hub-a', 'mgr-a'), true);
+        liveState.stopErrorCode = 1003500099;
+        await advanceBy(60_000);
+      } else {
+        assert.equal(await lvBackoff.startOrUpdateSwarm({
+          phase: 'active', swarmId: 'sw-bo', title: 'Backoff Swarm', machine: 'mac', session: 's1',
+          workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true
+        }, fakeNow, 'hub-a', 'mgr-a'), true);
+        liveState.updateErrorCode = 1003500099;
+        liveState.stopErrorCode = 1003500099;
+        await lvBackoff.setLockDetails(false);
+      }
+      assert.equal(timers.size, 1, `${kind} initial 5s retry armed`);
+      assert.equal([...timers.values()][0].at - fakeNow, 5_000);
+
+      // Suspend an explicit teardown across the 5s deadline -> timer fires & queues retry, teardown fails -> NO duplicate 5s timer!
+      let stopEnt;
+      const stopEntP = new Promise((r) => { stopEnt = r; });
+      let relStop;
+      liveState.onStopEntered = () => stopEnt();
+      liveState.delayStopLiveView = new Promise((r) => { relStop = r; });
+      liveState.stopErrorCode = 1003500099;
+      const expStopP = lvBackoff.stopNow('hub-a');
+      await stopEntP;
+      await advanceBy(5_000);
+      assert.equal(timers.size, 0, `${kind} queued retry has consumed timer handle`);
+      relStop();
+      liveState.delayStopLiveView = null;
+      liveState.stopErrorCode = 1003500099;
+      // Ensure the queued 1st automatic retry also fails deterministically with 1003500099
+      liveState.onStopEntered = () => { liveState.stopErrorCode = 1003500099; };
+      await expStopP;
+      await advanceBy(0);
+      assert.equal(timers.size, 1, `${kind} single backoff timer armed after queued retry failed`);
+      assert.equal([...timers.values()][0].at - fakeNow, 15_000, `${kind} 2nd retry delay must be 15s (not reset to 5s)`);
+
+      // Execute retries 2 (15s), 3 (60s), and 4 (300s) -> after 4th execution, budget exhausted (0 timers)
+      liveState.stopErrorCode = 1003500099;
+      await advanceBy(15_000);
+      assert.equal(timers.size, 1);
+      assert.equal([...timers.values()][0].at - fakeNow, 60_000, `${kind} 3rd retry delay must be 60s`);
+
+      liveState.stopErrorCode = 1003500099;
+      await advanceBy(60_000);
+      assert.equal(timers.size, 1);
+      assert.equal([...timers.values()][0].at - fakeNow, 300_000, `${kind} 4th retry delay must be 300s`);
+
+      liveState.stopErrorCode = 1003500099;
+      await advanceBy(300_000);
+      assert.equal(timers.size, 0, `${kind} retry budget must be exhausted after exactly 4 automatic executions`);
+      assert.equal(kind === 'meeting' ? lvBackoff.meetingActive : lvBackoff.swarmActive, true);
+    }
   } finally {
     Date.now = origDateNow;
     globalThis.setTimeout = origSetTimeout;

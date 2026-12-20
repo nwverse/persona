@@ -272,6 +272,7 @@ export class NativeLiveView {
   private meetingCleanupRetryTimer: number = -1;
   private meetingCleanupRetryEpoch: number = 0;
   private meetingCleanupRetryAttempt: number = 0;
+  private meetingCleanupRetryInFlight: boolean = false;
   private meetingIntentKind: 'none' | 'publish' | 'stop_all' | 'stop_hub' = 'none';
   private meetingIntentHub: string = '';
   private meetingIntentState: MeetingLiveState = emptyMeetingLiveState(false);
@@ -291,6 +292,7 @@ export class NativeLiveView {
   private swarmCleanupRetryTimer: number = -1;
   private swarmCleanupRetryEpoch: number = 0;
   private swarmCleanupRetryAttempt: number = 0;
+  private swarmCleanupRetryInFlight: boolean = false;
   private swarmPrivacySeq: number = 0;
   private swarmRevokedSeqByKey: Map<string, number> = new Map<string, number>();
   private swarmRevocationEvictedWatermark: number = 0;
@@ -382,6 +384,7 @@ export class NativeLiveView {
 
   private cancelMeetingCleanupRetryTimer(): void {
     this.meetingCleanupRetryEpoch++;
+    this.meetingCleanupRetryInFlight = false;
     if (this.meetingCleanupRetryTimer !== -1) {
       clearTimeout(this.meetingCleanupRetryTimer);
       this.meetingCleanupRetryTimer = -1;
@@ -392,8 +395,8 @@ export class NativeLiveView {
     if (!this.meetingCleanupPending || (!this.meetingActive && !this.discoveredMeetingView)) {
       return;
     }
-    // Preserve an already-armed deadline across repeated explicit teardown failures.
-    if (this.meetingCleanupRetryTimer !== -1) {
+    // Preserve an already-armed deadline or queued/in-flight automatic retry.
+    if (this.meetingCleanupRetryTimer !== -1 || this.meetingCleanupRetryInFlight) {
       return;
     }
     if (this.meetingCleanupRetryAttempt >= LIVE_VIEW_CLEANUP_RETRY_DELAYS_MS.length) {
@@ -404,19 +407,34 @@ export class NativeLiveView {
     this.meetingCleanupRetryTimer = setTimeout((): void => {
       this.meetingCleanupRetryTimer = -1;
       if (capturedEpoch !== this.meetingCleanupRetryEpoch) return;
+      this.meetingCleanupRetryInFlight = true;
       this.enqueueMeetingVoid((): Promise<void> => this.runMeetingCleanupRetry(capturedEpoch)).catch(() => {});
     }, delayMs);
   }
 
   private async runMeetingCleanupRetry(expectedEpoch: number): Promise<void> {
-    if (expectedEpoch !== this.meetingCleanupRetryEpoch ||
-      !this.meetingCleanupPending ||
+    if (expectedEpoch !== this.meetingCleanupRetryEpoch) {
+      return;
+    }
+    if (!this.meetingCleanupPending ||
       (!this.meetingActive && !this.discoveredMeetingView) ||
-      this.meetingIntentKind === 'publish') {
+      this.meetingIntentKind === 'publish' ||
+      this.meetingCleanupRetryAttempt >= LIVE_VIEW_CLEANUP_RETRY_DELAYS_MS.length) {
+      this.meetingCleanupRetryInFlight = false;
       return;
     }
     this.meetingCleanupRetryAttempt++;
-    await this.stopPublishedMeetingFailClosed();
+    try {
+      await this.stopPublishedMeetingFailClosed();
+    } finally {
+      if (expectedEpoch === this.meetingCleanupRetryEpoch) {
+        this.meetingCleanupRetryInFlight = false;
+        if (this.meetingCleanupPending && (this.meetingActive || this.discoveredMeetingView) &&
+          this.meetingIntentKind !== 'publish') {
+          this.scheduleMeetingCleanupRetry();
+        }
+      }
+    }
   }
 
   private ensureMeetingTimers(): void {
@@ -431,6 +449,7 @@ export class NativeLiveView {
 
   private cancelSwarmCleanupRetryTimer(): void {
     this.swarmCleanupRetryEpoch++;
+    this.swarmCleanupRetryInFlight = false;
     if (this.swarmCleanupRetryTimer !== -1) {
       clearTimeout(this.swarmCleanupRetryTimer);
       this.swarmCleanupRetryTimer = -1;
@@ -441,8 +460,8 @@ export class NativeLiveView {
     if (!this.swarmCleanupPending || (!this.swarmActive && !this.discoveredSwarmView)) {
       return;
     }
-    // Preserve an already-armed deadline across repeated explicit teardown failures.
-    if (this.swarmCleanupRetryTimer !== -1) {
+    // Preserve an already-armed deadline or queued/in-flight automatic retry.
+    if (this.swarmCleanupRetryTimer !== -1 || this.swarmCleanupRetryInFlight) {
       return;
     }
     if (this.swarmCleanupRetryAttempt >= LIVE_VIEW_CLEANUP_RETRY_DELAYS_MS.length) {
@@ -453,19 +472,34 @@ export class NativeLiveView {
     this.swarmCleanupRetryTimer = setTimeout((): void => {
       this.swarmCleanupRetryTimer = -1;
       if (capturedEpoch !== this.swarmCleanupRetryEpoch) return;
+      this.swarmCleanupRetryInFlight = true;
       this.enqueueSwarmVoid((): Promise<void> => this.runSwarmCleanupRetry(capturedEpoch)).catch(() => {});
     }, delayMs);
   }
 
   private async runSwarmCleanupRetry(expectedEpoch: number): Promise<void> {
-    if (expectedEpoch !== this.swarmCleanupRetryEpoch ||
-      !this.swarmCleanupPending ||
+    if (expectedEpoch !== this.swarmCleanupRetryEpoch) {
+      return;
+    }
+    if (!this.swarmCleanupPending ||
       (!this.swarmActive && !this.discoveredSwarmView) ||
-      this.swarmIntentKind === 'publish') {
+      this.swarmIntentKind === 'publish' ||
+      this.swarmCleanupRetryAttempt >= LIVE_VIEW_CLEANUP_RETRY_DELAYS_MS.length) {
+      this.swarmCleanupRetryInFlight = false;
       return;
     }
     this.swarmCleanupRetryAttempt++;
-    await this.stopPublishedSwarmFailClosed();
+    try {
+      await this.stopPublishedSwarmFailClosed();
+    } finally {
+      if (expectedEpoch === this.swarmCleanupRetryEpoch) {
+        this.swarmCleanupRetryInFlight = false;
+        if (this.swarmCleanupPending && (this.swarmActive || this.discoveredSwarmView) &&
+          this.swarmIntentKind !== 'publish') {
+          this.scheduleSwarmCleanupRetry();
+        }
+      }
+    }
   }
 
   private ensureSwarmCleanupRetry(): void {
