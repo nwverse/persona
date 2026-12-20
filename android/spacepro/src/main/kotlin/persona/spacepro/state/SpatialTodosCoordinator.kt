@@ -82,6 +82,29 @@ object SpatialTodosModel {
     }
 
     /**
+     * Projects the server's [serverCursors] through client-side per-manager paging [progressByManager]
+     * so parity refreshes never rewind already-consumed history pages or drop sibling managers.
+     */
+    fun effectiveClosedCursors(
+        serverCursors: List<TodoHistoryCursor>,
+        progressByManager: Map<String, TodoHistoryCursor?>,
+    ): List<TodoHistoryCursor> {
+        if (serverCursors.isEmpty()) return emptyList()
+        val result = ArrayList<TodoHistoryCursor>(serverCursors.size)
+        val seenManagers = HashSet<String>(serverCursors.size)
+        for (sc in serverCursors) {
+            val mgrKey = sc.manager.orEmpty()
+            if (!seenManagers.add(mgrKey)) continue
+            if (mgrKey in progressByManager) {
+                progressByManager[mgrKey]?.let(result::add)
+            } else {
+                result.add(sc)
+            }
+        }
+        return result
+    }
+
+    /**
      * Batch-answerable pending decisions strictly excluding blocked rounds, irreversible/visible-to-others
      * confirmation asks, and execution-permission offers so high-impact decisions always stay individual.
      */
@@ -98,7 +121,8 @@ object SpatialTodosModel {
 
     fun redactError(err: Throwable, languageTag: String): String {
         val raw = SpatialErrorFormatting.formatUserFacingError(err, languageTag)
-        val redacted = ShareRedact.stripHubCredentialsInText(raw).trim()
+        val withoutBearer = BEARER_TOKEN_REGEX.replace(raw, "Bearer [redacted]")
+        val redacted = ShareRedact.stripHubCredentialsInText(withoutBearer).trim()
         return SpatialKnowledgeWriteModel.truncateSurrogateSafe(redacted, 320)
     }
 
@@ -553,7 +577,10 @@ internal class SpatialTodosCoordinator(
             hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             if (state.value.todosWorkbench.historyLoading || historyJob?.isActive == true) return
-            cursor = state.value.hubParity.todoClosedCursors.firstOrNull() ?: return
+            cursor = SpatialTodosModel.effectiveClosedCursors(
+                state.value.hubParity.todoClosedCursors,
+                state.value.todosWorkbench.historyCursorProgress,
+            ).firstOrNull() ?: return
             connection = activeLiveConnectionLocked()
             isDemo = isDemoLocked()
             scope = activeScopeLocked() ?: defaultScope
@@ -828,7 +855,13 @@ internal class SpatialTodosCoordinator(
                     }
                 }
                 list += created
-                applyAddedDecisionLocked(cleanId, created, cleanSupersedes)
+                applyAddedDecisionLocked(
+                    todoId = cleanId,
+                    created = created,
+                    supersedesId = cleanSupersedes,
+                    markLoaded = true,
+                    overrideItems = list.toList(),
+                )
             }
             return
         }
@@ -844,6 +877,7 @@ internal class SpatialTodosCoordinator(
         }
 
         val job = scope.launch(Dispatchers.IO) {
+            var needsHydration = false
             try {
                 val res = runCatching { api.addTodoDecision(cleanId, cleanQ, cleanChoice, cleanReason, cleanSupersedes) }
                 val err = res.exceptionOrNull()
@@ -855,7 +889,14 @@ internal class SpatialTodosCoordinator(
                     decisionWriteJobs.remove(cleanId)
                     decisionWriteSeqs.remove(cleanId)
                     res.onSuccess { created ->
-                        applyAddedDecisionLocked(cleanId, created, cleanSupersedes)
+                        val wasLoaded = state.value.todosWorkbench.decisionsByTodoId[cleanId]?.loaded == true
+                        needsHydration = !wasLoaded
+                        applyAddedDecisionLocked(
+                            todoId = cleanId,
+                            created = created,
+                            supersedesId = cleanSupersedes,
+                            markLoaded = wasLoaded,
+                        )
                     }.onFailure { failure ->
                         val unsupported = isRouteUnsupported(failure)
                         state.update { current ->
@@ -878,6 +919,9 @@ internal class SpatialTodosCoordinator(
                             )
                         }
                     }
+                }
+                if (needsHydration) {
+                    loadTodoDecisions(cleanId, force = true, expectedHubGen = hubGen)
                 }
             } finally {
                 synchronized(hubStorageLock) {
@@ -920,7 +964,12 @@ internal class SpatialTodosCoordinator(
                 } else {
                     drafts + (roundKey to SpatialBatchDecisionDraft(option = cleanOpt, reply = null))
                 }
-                current.copy(todosWorkbench = current.todosWorkbench.copy(batchDraftsByRoundKey = next))
+                current.copy(
+                    todosWorkbench = current.todosWorkbench.copy(
+                        batchDraftsByRoundKey = next,
+                        batchResultsByRoundKey = current.todosWorkbench.batchResultsByRoundKey - roundKey,
+                    ),
+                )
             }
         }
     }
@@ -937,7 +986,12 @@ internal class SpatialTodosCoordinator(
                 } else {
                     drafts + (roundKey to SpatialBatchDecisionDraft(option = null, reply = reply))
                 }
-                current.copy(todosWorkbench = current.todosWorkbench.copy(batchDraftsByRoundKey = next))
+                current.copy(
+                    todosWorkbench = current.todosWorkbench.copy(
+                        batchDraftsByRoundKey = next,
+                        batchResultsByRoundKey = current.todosWorkbench.batchResultsByRoundKey - roundKey,
+                    ),
+                )
             }
         }
     }
@@ -994,7 +1048,7 @@ internal class SpatialTodosCoordinator(
                 val answeredByTodoId = stagedPairs.associate { (item, wire) -> item.todoId to wire }
                 val succeededKeys = stagedPairs.mapTo(HashSet()) { (item, _) -> item.roundKey }
                 val results = stagedPairs.associate { (item, _) ->
-                    item.todoId to TodoDecisionBatchResult(todoId = item.todoId, ok = true, status = 200)
+                    item.roundKey to TodoDecisionBatchResult(todoId = item.todoId, ok = true, status = 200)
                 }
                 state.update { current ->
                     val nextTodos = current.hubParity.todos.map { todo ->
@@ -1012,7 +1066,7 @@ internal class SpatialTodosCoordinator(
                         todosWorkbench = current.todosWorkbench.copy(
                             submittingBatch = false,
                             batchDraftsByRoundKey = remainingDrafts,
-                            batchResultsByTodoId = results,
+                            batchResultsByRoundKey = results,
                             feedback = SpatialTodoFeedback(
                                 noticeKind = SpatialTodoNoticeKind.BatchSubmitted,
                                 count = stagedPairs.size,
@@ -1048,8 +1102,13 @@ internal class SpatialTodosCoordinator(
                     batchJob = null
                     res.onSuccess { resp ->
                         shouldRefresh = resp.succeeded > 0 || resp.results.any { it.status == 409 }
-                        val sanitized = resp.results.associate { r ->
-                            r.todoId to r.copy(error = SpatialTodosModel.redactText(r.error))
+                        val sanitizedByRoundKey = buildMap<String, TodoDecisionBatchResult> {
+                            for (r in resp.results) {
+                                val rk = roundKeyByTodoId[r.todoId] ?: continue
+                                if (!r.ok) {
+                                    put(rk, r.copy(error = SpatialTodosModel.redactText(r.error)))
+                                }
+                            }
                         }
                         val okRoundKeys = resp.results
                             .filter { it.ok }
@@ -1066,7 +1125,7 @@ internal class SpatialTodosCoordinator(
                                 todosWorkbench = current.todosWorkbench.copy(
                                     submittingBatch = false,
                                     batchDraftsByRoundKey = nextDrafts,
-                                    batchResultsByTodoId = sanitized,
+                                    batchResultsByRoundKey = sanitizedByRoundKey,
                                     feedback = SpatialTodoFeedback(
                                         noticeKind = notice,
                                         count = resp.succeeded,
@@ -1082,6 +1141,7 @@ internal class SpatialTodosCoordinator(
                             current.copy(
                                 todosWorkbench = current.todosWorkbench.copy(
                                     submittingBatch = false,
+                                    batchResultsByRoundKey = emptyMap(),
                                     feedback = SpatialTodoFeedback(
                                         noticeKind = if (unsupported) SpatialTodoNoticeKind.Unsupported else null,
                                         detail = if (unsupported) null else SpatialTodosModel.redactError(failure, current.selectedLanguageTag),
@@ -1312,6 +1372,7 @@ internal class SpatialTodosCoordinator(
     }
 
     private fun applyDeletedTodoLocked(todoId: String) {
+        val roundPrefix = "${todoId.length}:$todoId|"
         state.update { current ->
             current.copy(
                 hubParity = current.hubParity.copy(
@@ -1321,7 +1382,10 @@ internal class SpatialTodosCoordinator(
                     mutatingTodoIds = current.todosWorkbench.mutatingTodoIds - todoId,
                     historyTodos = current.todosWorkbench.historyTodos.filterNot { it.id == todoId },
                     decisionsByTodoId = current.todosWorkbench.decisionsByTodoId - todoId,
-                    batchResultsByTodoId = current.todosWorkbench.batchResultsByTodoId - todoId,
+                    batchDraftsByRoundKey = current.todosWorkbench.batchDraftsByRoundKey
+                        .filterKeys { !it.startsWith(roundPrefix) },
+                    batchResultsByRoundKey = current.todosWorkbench.batchResultsByRoundKey
+                        .filterKeys { !it.startsWith(roundPrefix) },
                     feedback = SpatialTodoFeedback(noticeKind = SpatialTodoNoticeKind.Deleted),
                 ),
             )
@@ -1334,56 +1398,55 @@ internal class SpatialTodosCoordinator(
         nextCursor: String?,
     ) {
         state.update { current ->
-            val prevCursors = current.hubParity.todoClosedCursors
-            val consumedIdx = prevCursors.indexOf(consumedCursor)
-            val rest = if (consumedIdx >= 0) {
-                prevCursors.filterIndexed { i, _ -> i != consumedIdx }
-            } else {
-                prevCursors.drop(1)
-            }
+            val mgrKey = consumedCursor.manager.orEmpty()
             val cleanNext = nextCursor?.trim()?.takeIf(String::isNotEmpty)
-            val nextCursors = if (cleanNext != null) {
-                listOf(consumedCursor.copy(cursor = cleanNext)) + rest
-            } else {
-                rest
-            }
+            val nextCursorObj = cleanNext?.let { consumedCursor.copy(cursor = it) }
+            val nextProgress = current.todosWorkbench.historyCursorProgress + (mgrKey to nextCursorObj)
             val primaryIds = current.hubParity.todos.mapTo(HashSet()) { it.id }
             val existingIds = current.todosWorkbench.historyTodos.mapTo(HashSet()) { it.id }
             val newlyAdded = pageTodos.filter { it.isDone && it.id !in primaryIds && existingIds.add(it.id) }
             val merged = (current.todosWorkbench.historyTodos + newlyAdded)
                 .sortedByDescending { it.done?.toEpochMilli() ?: it.updated?.toEpochMilli() ?: Long.MIN_VALUE }
             current.copy(
-                hubParity = current.hubParity.copy(todoClosedCursors = nextCursors),
                 todosWorkbench = current.todosWorkbench.copy(
                     historyTodos = merged,
+                    historyCursorProgress = nextProgress,
                     historyLoading = false,
                     historyError = null,
                     feedback = if (newlyAdded.isNotEmpty()) {
                         SpatialTodoFeedback(noticeKind = SpatialTodoNoticeKind.HistoryLoaded, count = newlyAdded.size)
                     } else {
-                        current.todosWorkbench.feedback
+                        SpatialTodoFeedback(noticeKind = SpatialTodoNoticeKind.HistoryUpToDate)
                     },
                 ),
             )
         }
     }
 
-    private fun applyAddedDecisionLocked(todoId: String, created: TodoDecision, supersedesId: String) {
+    private fun applyAddedDecisionLocked(
+        todoId: String,
+        created: TodoDecision,
+        supersedesId: String,
+        markLoaded: Boolean,
+        overrideItems: List<TodoDecision>? = null,
+    ) {
         state.update { current ->
             val prev = current.todosWorkbench.decisionsByTodoId[todoId] ?: SpatialTodoDecisionsEntry()
-            val updatedItems = prev.items.map { item ->
-                if (supersedesId.isNotEmpty() && item.id == supersedesId && item.supersededBy.isEmpty()) {
-                    item.copy(supersededBy = created.id)
-                } else {
-                    item
-                }
-            } + created
+            val updatedItems = overrideItems ?: (
+                prev.items.map { item ->
+                    if (supersedesId.isNotEmpty() && item.id == supersedesId && item.supersededBy.isEmpty()) {
+                        item.copy(supersededBy = created.id)
+                    } else {
+                        item
+                    }
+                } + created
+                )
             current.copy(
                 todosWorkbench = current.todosWorkbench.copy(
                     decisionsByTodoId = current.todosWorkbench.decisionsByTodoId + (
                         todoId to prev.copy(
                             loading = false,
-                            loaded = true,
+                            loaded = prev.loaded || markLoaded,
                             supported = true,
                             items = updatedItems,
                             adding = false,

@@ -83,6 +83,7 @@ internal fun SpatialTodoFeedbackBanner(
         SpatialTodoNoticeKind.SeenUpdated -> stringResource(R.string.spacepro_todo_notice_seen)
         SpatialTodoNoticeKind.Deleted -> stringResource(R.string.spacepro_todo_notice_deleted)
         SpatialTodoNoticeKind.HistoryLoaded -> stringResource(R.string.spacepro_todo_notice_history_loaded, feedback.count)
+        SpatialTodoNoticeKind.HistoryUpToDate -> stringResource(R.string.spacepro_todo_notice_history_up_to_date)
         SpatialTodoNoticeKind.DecisionRecorded -> stringResource(R.string.spacepro_todo_notice_decision_saved)
         SpatialTodoNoticeKind.BatchSubmitted -> stringResource(R.string.spacepro_todo_notice_batch_ok, feedback.count)
         SpatialTodoNoticeKind.BatchPartial -> stringResource(
@@ -202,7 +203,7 @@ internal fun SpatialTodoBatchDecisionsPanel(
 
         items.forEach { item ->
             val draft = todosState.batchDraftsByRoundKey[item.roundKey]
-            val result = todosState.batchResultsByTodoId[item.todoId]
+            val result = todosState.batchResultsByRoundKey[item.roundKey]
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -700,7 +701,7 @@ internal fun SpatialTodoManagePanel(
                                 decChoice = ""
                                 decReason = ""
                             },
-                            enabled = decisionsEntry?.adding != true,
+                            enabled = decisionsEntry?.adding != true && decisionsEntry?.loading != true,
                         )
                     }
                 }
@@ -781,7 +782,7 @@ internal fun SpatialTodoManagePanel(
                                             decChoice = ""
                                             decReason = ""
                                         },
-                                        enabled = decisionsEntry.adding != true,
+                                        enabled = decisionsEntry.adding != true && !decisionsEntry.loading,
                                     )
                                 }
                             }
@@ -790,7 +791,7 @@ internal fun SpatialTodoManagePanel(
                 }
 
                 if (addingDecision) {
-                    val busyAdding = decisionsEntry?.adding == true
+                    val busyAdding = decisionsEntry?.adding == true || decisionsEntry?.loading == true
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (revisingId.isNotEmpty()) {
                             Text(

@@ -15,12 +15,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -108,6 +110,13 @@ internal fun SpatialTodosWorkbench(
         }
     }
     val batchableDecisions = remember(todos) { SpatialTodosModel.batchableDecisions(todos) }
+    val effectiveCursors = remember(closedCursors, todosState.historyCursorProgress) {
+        SpatialTodosModel.effectiveClosedCursors(closedCursors, todosState.historyCursorProgress)
+    }
+    val listState = rememberLazyListState()
+    LaunchedEffect(filter) {
+        listState.scrollToItem(0)
+    }
 
     Column(
         modifier = modifier,
@@ -127,10 +136,16 @@ internal fun SpatialTodosWorkbench(
                     stringResource(R.string.spacepro_todos_filter_done) to (filter == TodosWorkbenchFilter.Done),
                 ),
                 onSelectIndex = { idx ->
-                    filter = when (idx) {
+                    val next = when (idx) {
                         0 -> TodosWorkbenchFilter.Open
                         1 -> TodosWorkbenchFilter.Waiting
                         else -> TodosWorkbenchFilter.Done
+                    }
+                    if (next != filter) {
+                        filter = next
+                        if (todosState.feedback?.isError == false) {
+                            deepCallbacks.onDismissFeedback()
+                        }
                     }
                 },
             )
@@ -204,7 +219,7 @@ internal fun SpatialTodosWorkbench(
             )
         }
 
-        if (visible.isEmpty() && !(filter == TodosWorkbenchFilter.Done && closedCursors.isNotEmpty())) {
+        if (visible.isEmpty() && !(filter == TodosWorkbenchFilter.Done && effectiveCursors.isNotEmpty())) {
             val emptyRes = when (filter) {
                 TodosWorkbenchFilter.Open -> R.string.spacepro_todos_empty_open
                 TodosWorkbenchFilter.Waiting -> R.string.spacepro_todos_empty_waiting
@@ -217,6 +232,7 @@ internal fun SpatialTodosWorkbench(
         val zone = remember { ZoneId.systemDefault() }
         val today = remember(visible) { Instant.now().atZone(zone).toLocalDate() }
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(bottom = 140.dp),
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
@@ -657,10 +673,10 @@ internal fun SpatialTodosWorkbench(
                     }
                 }
             }
-            if (filter == TodosWorkbenchFilter.Done && (closedCursors.isNotEmpty() || !todosState.historyError.isNullOrBlank())) {
+            if (filter == TodosWorkbenchFilter.Done && (effectiveCursors.isNotEmpty() || !todosState.historyError.isNullOrBlank())) {
                 item(key = "todos_history_footer") {
                     SpatialTodoHistoryFooter(
-                        hasMore = closedCursors.isNotEmpty(),
+                        hasMore = effectiveCursors.isNotEmpty(),
                         loading = todosState.historyLoading,
                         error = todosState.historyError,
                         onLoadMore = deepCallbacks.onLoadMoreHistory,

@@ -1310,6 +1310,7 @@
     <string name="spacepro_todo_notice_seen">完了確認状態を更新しました。</string>
     <string name="spacepro_todo_notice_deleted">ToDo を削除しました。</string>
     <string name="spacepro_todo_notice_history_loaded">過去の完了済み ToDo を %1$d 件読み込みました。</string>
+    <string name="spacepro_todo_notice_history_up_to_date">これ以上古い完了済み ToDo は見つかりませんでした。</string>
     <string name="spacepro_todo_notice_decision_saved">判断を記録しました。</string>
     <string name="spacepro_todo_notice_batch_ok">%1$d 件の判断を一括送信しました。</string>
     <string name="spacepro_todo_notice_batch_partial">%1$d 件を送信しました（%2$d 件は要確認）。</string>

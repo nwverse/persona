@@ -1334,6 +1334,7 @@
     <string name="spacepro_todo_notice_seen">Completion status updated.</string>
     <string name="spacepro_todo_notice_deleted">To-do deleted.</string>
     <string name="spacepro_todo_notice_history_loaded">Loaded %1$d older completed to-dos.</string>
+    <string name="spacepro_todo_notice_history_up_to_date">No additional older completed to-dos found.</string>
     <string name="spacepro_todo_notice_decision_saved">Decision recorded.</string>
     <string name="spacepro_todo_notice_batch_ok">Submitted %1$d decisions.</string>
     <string name="spacepro_todo_notice_batch_partial">Submitted %1$d decisions; %2$d need attention.</string>

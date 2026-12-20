@@ -764,6 +764,7 @@ enum class SpatialTodoNoticeKind {
     SeenUpdated,
     Deleted,
     HistoryLoaded,
+    HistoryUpToDate,
     DecisionRecorded,
     BatchSubmitted,
     BatchPartial,
@@ -804,13 +805,15 @@ data class SpatialTodosWorkbenchState(
     val mutatingTodoIds: Set<String> = emptySet(),
     val editSaveEpoch: Long = 0L,
     val historyTodos: List<Todo> = emptyList(),
+    /** Client-side paging progress per manager key (`""` for default manager); `null` value means exhausted. */
+    val historyCursorProgress: Map<String, TodoHistoryCursor?> = emptyMap(),
     val historyLoading: Boolean = false,
     val historyError: String? = null,
     val decisionsByTodoId: Map<String, SpatialTodoDecisionsEntry> = emptyMap(),
     val batchQueueOpen: Boolean = false,
     val batchDraftsByRoundKey: Map<String, SpatialBatchDecisionDraft> = emptyMap(),
     val submittingBatch: Boolean = false,
-    val batchResultsByTodoId: Map<String, TodoDecisionBatchResult> = emptyMap(),
+    val batchResultsByRoundKey: Map<String, TodoDecisionBatchResult> = emptyMap(),
     val feedback: SpatialTodoFeedback? = null,
 )
 

@@ -45,9 +45,11 @@ import persona.core.demo.DemoHub
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
 import persona.spacepro.state.HubParitySnapshot
+import persona.spacepro.state.SpatialParityCoordinator
 import persona.spacepro.state.SpatialTodoNoticeKind
 import persona.spacepro.state.SpatialTodosCoordinator
 import persona.spacepro.state.SpatialTodosModel
+import persona.spacepro.state.SpatialTodosWorkbenchState
 import persona.spacepro.state.SpatialUiState
 
 class SpaceProWave35DeepTodosTest {
@@ -380,15 +382,32 @@ class SpaceProWave35DeepTodosTest {
             coordinator.loadMoreDoneHistory(expectedHubGen = 1L)
             awaitCondition { !state.value.todosWorkbench.historyLoading && state.value.todosWorkbench.historyError != null }
             assertFalse(state.value.todosWorkbench.historyError!!.contains("leak-token"))
-            assertEquals("cur-1", state.value.hubParity.todoClosedCursors.single().cursor)
+            assertEquals(
+                "cur-1",
+                SpatialTodosModel.effectiveClosedCursors(
+                    state.value.hubParity.todoClosedCursors,
+                    state.value.todosWorkbench.historyCursorProgress,
+                ).single().cursor,
+            )
 
             coordinator.loadMoreDoneHistory(expectedHubGen = 1L)
             awaitCondition { !state.value.todosWorkbench.historyLoading && state.value.todosWorkbench.historyTodos.size == 1 }
-            assertEquals("cur-2", state.value.hubParity.todoClosedCursors.single().cursor)
+            assertEquals(
+                "cur-2",
+                SpatialTodosModel.effectiveClosedCursors(
+                    state.value.hubParity.todoClosedCursors,
+                    state.value.todosWorkbench.historyCursorProgress,
+                ).single().cursor,
+            )
 
             coordinator.loadMoreDoneHistory(expectedHubGen = 1L)
             awaitCondition { !state.value.todosWorkbench.historyLoading && state.value.todosWorkbench.historyTodos.size == 2 }
-            assertTrue(state.value.hubParity.todoClosedCursors.isEmpty())
+            assertTrue(
+                SpatialTodosModel.effectiveClosedCursors(
+                    state.value.hubParity.todoClosedCursors,
+                    state.value.todosWorkbench.historyCursorProgress,
+                ).isEmpty(),
+            )
 
             // 3. Decisions: 404 sets supported=false; write cancels gated read without stranding loading=true & marks supersededBy!
             coordinator.loadTodoDecisions("t-2", expectedHubGen = 1L)
@@ -417,11 +436,12 @@ class SpaceProWave35DeepTodosTest {
             coordinator.stageBatchDecisionOption(c1.roundKey, "Merge", expectedHubGen = 1L)
             coordinator.stageBatchDecisionReply(c2.roundKey, "Ship next week", expectedHubGen = 1L)
             coordinator.submitStagedBatchDecisions(expectedHubGen = 1L)
-            awaitCondition { !state.value.todosWorkbench.submittingBatch && state.value.todosWorkbench.batchResultsByTodoId.isNotEmpty() }
+            awaitCondition { !state.value.todosWorkbench.submittingBatch && state.value.todosWorkbench.batchResultsByRoundKey.isNotEmpty() }
             assertEquals(SpatialTodoNoticeKind.BatchPartial, state.value.todosWorkbench.feedback?.noticeKind)
             assertNull("Succeeded round draft must be cleared", state.value.todosWorkbench.batchDraftsByRoundKey[c1.roundKey])
             assertNotNull("Failed 409 round draft must be preserved", state.value.todosWorkbench.batchDraftsByRoundKey[c2.roundKey])
-            assertFalse(state.value.todosWorkbench.batchResultsByTodoId["t-2"]!!.error.orEmpty().contains("tok-xyz"))
+            assertNull("Succeeded round must not retain error entry", state.value.todosWorkbench.batchResultsByRoundKey[c1.roundKey])
+            assertFalse(state.value.todosWorkbench.batchResultsByRoundKey[c2.roundKey]!!.error.orEmpty().contains("tok-xyz"))
             val sent = capturedBatch.single()
             assertEquals("Merge", sent.first { it.todoId == "t-1" }.option)
             assertEquals(c1.askedAt, sent.first { it.todoId == "t-1" }.expectedAskedAt)
@@ -533,7 +553,12 @@ class SpaceProWave35DeepTodosTest {
 
             coordinator.loadMoreDoneHistory()
             assertEquals(2, state.value.todosWorkbench.historyTodos.size)
-            assertTrue(state.value.hubParity.todoClosedCursors.isEmpty())
+            assertTrue(
+                SpatialTodosModel.effectiveClosedCursors(
+                    state.value.hubParity.todoClosedCursors,
+                    state.value.todosWorkbench.historyCursorProgress,
+                ).isEmpty(),
+            )
 
             coordinator.loadTodoDecisions("demo-todo-1")
             assertEquals(1, state.value.todosWorkbench.decisionsByTodoId["demo-todo-1"]!!.items.size)
@@ -585,5 +610,311 @@ class SpaceProWave35DeepTodosTest {
         assertTrue(en.contains("Delete this to-do permanently from the Persona server?"))
         assertTrue(zh.contains("确定从 Persona 服务器永久删除此待办吗？"))
         assertTrue(ja.contains("この ToDo を Persona サーバーから完全に削除しますか？"))
+    }
+
+    @Test
+    fun historyCursorProgressSurvivesParityRefreshesAndMultiManagerShifts() {
+        val lock = Any()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val initialCursors = listOf(
+            TodoHistoryCursor("mgr-a", "a-1"),
+            TodoHistoryCursor("mgr-b", "b-1"),
+        )
+        val state = MutableStateFlow(
+            SpatialUiState(
+                hubParity = HubParitySnapshot(
+                    todos = listOf(Todo(id = "primary-done", title = "Primary", doneAt = "2026-12-20T09:00:00Z")),
+                    todoClosedCursors = initialCursors,
+                ),
+            ),
+        )
+        val requestedCursors = mutableListOf<TodoHistoryCursor>()
+        val fakeApi = FakeTasksApi(
+            onHistory = { cursor ->
+                synchronized(requestedCursors) { requestedCursors += cursor }
+                when (cursor) {
+                    TodoHistoryCursor("mgr-a", "a-1") -> {
+                        // Simulate a concurrent parity refresh that removes mgr-a from the head while mgr-a is in flight.
+                        state.value = state.value.copy(
+                            hubParity = state.value.hubParity.copy(
+                                todoClosedCursors = listOf(
+                                    TodoHistoryCursor("mgr-b", "b-1"),
+                                    TodoHistoryCursor("mgr-a", "a-1"),
+                                ),
+                            ),
+                        )
+                        TodoHistoryPage(
+                            todos = listOf(Todo(id = "hist-a1", title = "A1", doneAt = "2026-12-19T10:00:00Z")),
+                            nextCursor = "a-2",
+                        )
+                    }
+                    TodoHistoryCursor("mgr-b", "b-1") -> TodoHistoryPage(
+                        // Duplicate only — must emit HistoryUpToDate instead of silently leaving feedback unchanged.
+                        todos = listOf(Todo(id = "primary-done", title = "Primary", doneAt = "2026-12-20T09:00:00Z")),
+                        nextCursor = null,
+                    )
+                    TodoHistoryCursor("mgr-a", "a-2") -> TodoHistoryPage(
+                        todos = listOf(Todo(id = "hist-a2", title = "A2", doneAt = "2026-12-18T10:00:00Z")),
+                        nextCursor = null,
+                    )
+                    else -> TodoHistoryPage(emptyList(), nextCursor = null)
+                }
+            },
+        )
+        val coordinator = SpatialTodosCoordinator(
+            hubStorageLock = lock,
+            state = state,
+            defaultScope = scope,
+            currentGenLocked = { 1L },
+            activeScopeLocked = { scope },
+            activeLiveConnectionLocked = { null },
+            activeDemoHubLocked = { null },
+            activeTasksApiLocked = { null },
+            apiProvider = { fakeApi },
+        )
+        try {
+            // Page 1 consumes mgr-a/a-1 -> advances mgr-a to a-2 WITHOUT dropping mgr-b/b-1!
+            coordinator.loadMoreDoneHistory(expectedHubGen = 1L)
+            awaitCondition { !state.value.todosWorkbench.historyLoading && state.value.todosWorkbench.historyTodos.size == 1 }
+            // Simulate a full stateless server parity refresh resetting todoClosedCursors back to initialCursors.
+            state.value = state.value.copy(hubParity = state.value.hubParity.copy(todoClosedCursors = initialCursors))
+            val effectiveAfterRefresh = SpatialTodosModel.effectiveClosedCursors(
+                state.value.hubParity.todoClosedCursors,
+                state.value.todosWorkbench.historyCursorProgress,
+            )
+            assertEquals(
+                listOf(TodoHistoryCursor("mgr-a", "a-2"), TodoHistoryCursor("mgr-b", "b-1")),
+                effectiveAfterRefresh,
+            )
+
+            // Next tap fetches mgr-a/a-2 (NOT mgr-a/a-1 again!).
+            coordinator.loadMoreDoneHistory(expectedHubGen = 1L)
+            awaitCondition { !state.value.todosWorkbench.historyLoading && state.value.todosWorkbench.historyTodos.size == 2 }
+            assertEquals(
+                listOf(TodoHistoryCursor("mgr-b", "b-1")),
+                SpatialTodosModel.effectiveClosedCursors(
+                    state.value.hubParity.todoClosedCursors,
+                    state.value.todosWorkbench.historyCursorProgress,
+                ),
+            )
+
+            // Final tap fetches mgr-b/b-1 which returns only duplicates -> surfaces HistoryUpToDate feedback!
+            coordinator.loadMoreDoneHistory(expectedHubGen = 1L)
+            awaitCondition { !state.value.todosWorkbench.historyLoading && state.value.todosWorkbench.feedback?.noticeKind == SpatialTodoNoticeKind.HistoryUpToDate }
+            assertEquals(
+                listOf(
+                    TodoHistoryCursor("mgr-a", "a-1"),
+                    TodoHistoryCursor("mgr-a", "a-2"),
+                    TodoHistoryCursor("mgr-b", "b-1"),
+                ),
+                requestedCursors,
+            )
+            assertTrue(
+                SpatialTodosModel.effectiveClosedCursors(
+                    state.value.hubParity.todoClosedCursors,
+                    state.value.todosWorkbench.historyCursorProgress,
+                ).isEmpty(),
+            )
+        } finally {
+            synchronized(lock) { coordinator.clearLocked() }
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun addingDecisionDuringFirstInFlightReadRehydratesFullServerLog() {
+        val lock = Any()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val state = MutableStateFlow(
+            SpatialUiState(
+                hubParity = HubParitySnapshot(todos = listOf(Todo(id = "t-1", title = "Task 1"))),
+            ),
+        )
+        val firstReadStarted = CountDownLatch(1)
+        val firstReadGate = CompletableDeferred<Unit>()
+        val readCalls = AtomicInteger(0)
+        val serverDecisions = mutableListOf(
+            TodoDecision(id = "d-old", todoId = "t-1", question = "Old Q", choice = "Old C", source = "manual"),
+        )
+        val fakeApi = FakeTasksApi(
+            onDecisions = { _ ->
+                if (readCalls.incrementAndGet() == 1) {
+                    firstReadStarted.countDown()
+                    firstReadGate.await()
+                }
+                synchronized(serverDecisions) { serverDecisions.toList() }
+            },
+            onAddDecision = { id, q, c, r, sup ->
+                val created = TodoDecision(
+                    id = "d-new",
+                    todoId = id,
+                    question = q,
+                    choice = c,
+                    reason = r,
+                    supersedesId = sup,
+                    source = "manual",
+                )
+                synchronized(serverDecisions) { serverDecisions += created }
+                created
+            },
+        )
+        val coordinator = SpatialTodosCoordinator(
+            hubStorageLock = lock,
+            state = state,
+            defaultScope = scope,
+            currentGenLocked = { 1L },
+            activeScopeLocked = { scope },
+            activeLiveConnectionLocked = { null },
+            activeDemoHubLocked = { null },
+            activeTasksApiLocked = { null },
+            apiProvider = { fakeApi },
+        )
+        try {
+            coordinator.loadTodoDecisions("t-1", expectedHubGen = 1L)
+            assertTrue(firstReadStarted.await(2, TimeUnit.SECONDS))
+            assertFalse(state.value.todosWorkbench.decisionsByTodoId["t-1"]!!.loaded)
+
+            // Save a new decision BEFORE the initial read finishes: must re-hydrate instead of truncating to [d-new].
+            coordinator.addTodoDecision("t-1", "New Q", "New C", expectedHubGen = 1L)
+            awaitCondition {
+                val entry = state.value.todosWorkbench.decisionsByTodoId["t-1"]
+                entry != null && !entry.adding && !entry.loading && entry.loaded && entry.items.size == 2
+            }
+            val ids = state.value.todosWorkbench.decisionsByTodoId["t-1"]!!.items.map { it.id }
+            assertEquals(listOf("d-old", "d-new"), ids)
+            assertTrue("Expected re-hydration read after preempted first load", readCalls.get() >= 2)
+        } finally {
+            firstReadGate.complete(Unit)
+            synchronized(lock) { coordinator.clearLocked() }
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun reopeningPagedInHistoryTodoRehomesItAndRollsBackOnFailure() {
+        val lock = Any()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val histTodo = Todo(id = "t-hist-1", title = "Older done", doneAt = "2026-12-18T10:00:00Z")
+        val primaryTodo = Todo(id = "t-open", title = "Open")
+        val state = MutableStateFlow(
+            SpatialUiState(
+                hubParity = HubParitySnapshot(todos = listOf(primaryTodo)),
+                todosWorkbench = SpatialTodosWorkbenchState(historyTodos = listOf(histTodo)),
+            ),
+        )
+        var failNextPatch = true
+        val patchedCalls = mutableListOf<Pair<String, Boolean?>>()
+        val fakeApi = FakeTasksApi(
+            onPatchTodo = { id, _, _, done ->
+                synchronized(patchedCalls) { patchedCalls += (id to done) }
+                if (failNextPatch) {
+                    failNextPatch = false
+                    throw IllegalStateException("transient 500")
+                }
+                histTodo.copy(doneAt = if (done == true) "2026-12-20T10:00:00Z" else null, reopenedAt = "2026-12-20T10:00:00Z")
+            },
+        )
+        val parity = SpatialParityCoordinator(
+            hubStorageLock = lock,
+            state = state,
+            defaultScope = scope,
+            currentGenLocked = { 1L },
+            activeScopeLocked = { scope },
+            activeLiveConnectionLocked = { null },
+            activeDemoHubLocked = { null },
+            activeChatTransportLocked = { null },
+            activeInboxTransportLocked = { null },
+            activeTasksApiLocked = { fakeApi },
+            activeExtensionManagementLocked = { null },
+            activeTokenLocked = { null },
+            activeHubUrlLocked = { null },
+            isCurrentHubGen = { it == 1L },
+            isCurrentLiveConnection = { _, _ -> true },
+            onSelectAssistantSession = { _, _, _ -> },
+        )
+        try {
+            // 1. Failed reopen rolls back cleanly into historyTodos and removes from primary.
+            parity.setTodoDone("t-hist-1", done = false)
+            awaitCondition { "t-hist-1" !in state.value.mutatingTodoIds && state.value.bannerNotice != null }
+            assertTrue(state.value.hubParity.todos.none { it.id == "t-hist-1" })
+            assertEquals(listOf("t-hist-1"), state.value.todosWorkbench.historyTodos.map { it.id })
+
+            // 2. Successful reopen removes from historyTodos and re-homes open row in hubParity.todos.
+            parity.setTodoDone("t-hist-1", done = false)
+            awaitCondition { "t-hist-1" !in state.value.mutatingTodoIds && state.value.hubParity.todos.any { it.id == "t-hist-1" } }
+            assertFalse(state.value.hubParity.todos.first { it.id == "t-hist-1" }.isDone)
+            assertTrue(state.value.todosWorkbench.historyTodos.none { it.id == "t-hist-1" })
+            assertEquals(listOf("t-hist-1" to false, "t-hist-1" to false), patchedCalls)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun batchResultsAreRoundScopedAndClearedOnWholesaleFailure() {
+        val lock = Any()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val askRound1 = TodoAsk(
+            outcome = "decide",
+            askedAt = "2026-12-20T09:00:00Z",
+            question = "Round 1?",
+            options = listOf(TodoDecisionOption(label = "Opt A")),
+        )
+        val askRound2 = TodoAsk(
+            outcome = "decide",
+            askedAt = "2026-12-20T09:05:00Z",
+            question = "Round 2?",
+            options = listOf(TodoDecisionOption(label = "Opt B")),
+        )
+        val state = MutableStateFlow(
+            SpatialUiState(
+                hubParity = HubParitySnapshot(todos = listOf(Todo(id = "t-1", title = "Task 1", ask = askRound1))),
+            ),
+        )
+        var failWholesale = false
+        val fakeApi = FakeTasksApi(
+            onBatch = { _ ->
+                if (failWholesale) throw IllegalStateException("gateway timeout")
+                TodoDecisionBatchResponse(
+                    results = listOf(TodoDecisionBatchResult(todoId = "t-1", ok = false, status = 409, error = "stale round")),
+                    succeeded = 0,
+                    failed = 1,
+                )
+            },
+        )
+        val coordinator = SpatialTodosCoordinator(
+            hubStorageLock = lock,
+            state = state,
+            defaultScope = scope,
+            currentGenLocked = { 1L },
+            activeScopeLocked = { scope },
+            activeLiveConnectionLocked = { null },
+            activeDemoHubLocked = { null },
+            activeTasksApiLocked = { null },
+            apiProvider = { fakeApi },
+        )
+        try {
+            val round1 = SpatialTodosModel.batchableDecisions(state.value.hubParity.todos).single()
+            coordinator.stageBatchDecisionOption(round1.roundKey, "Opt A", expectedHubGen = 1L)
+            coordinator.submitStagedBatchDecisions(expectedHubGen = 1L)
+            awaitCondition { !state.value.todosWorkbench.submittingBatch && round1.roundKey in state.value.todosWorkbench.batchResultsByRoundKey }
+
+            // Refresh swaps t-1 to askRound2 -> new roundKey MUST NOT inherit round1's 409 error!
+            state.value = state.value.copy(
+                hubParity = HubParitySnapshot(todos = listOf(Todo(id = "t-1", title = "Task 1", ask = askRound2))),
+            )
+            val round2 = SpatialTodosModel.batchableDecisions(state.value.hubParity.todos).single()
+            assertNull(state.value.todosWorkbench.batchResultsByRoundKey[round2.roundKey])
+
+            // Wholesale failure on round2 clears stale batchResultsByRoundKey cleanly.
+            failWholesale = true
+            coordinator.stageBatchDecisionOption(round2.roundKey, "Opt B", expectedHubGen = 1L)
+            coordinator.submitStagedBatchDecisions(expectedHubGen = 1L)
+            awaitCondition { !state.value.todosWorkbench.submittingBatch && state.value.todosWorkbench.feedback?.isError == true }
+            assertTrue(state.value.todosWorkbench.batchResultsByRoundKey.isEmpty())
+        } finally {
+            synchronized(lock) { coordinator.clearLocked() }
+            scope.cancel()
+        }
     }
 }

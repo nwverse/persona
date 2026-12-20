@@ -1310,6 +1310,7 @@
     <string name="spacepro_todo_notice_seen">完成状态已更新。</string>
     <string name="spacepro_todo_notice_deleted">待办已删除。</string>
     <string name="spacepro_todo_notice_history_loaded">已加载 %1$d 条更早完成的待办。</string>
+    <string name="spacepro_todo_notice_history_up_to_date">没有找到更多更早完成的待办。</string>
     <string name="spacepro_todo_notice_decision_saved">已记录决策。</string>
     <string name="spacepro_todo_notice_batch_ok">已批量提交 %1$d 项决策。</string>
     <string name="spacepro_todo_notice_batch_partial">已提交 %1$d 项决策，另有 %2$d 项需要处理。</string>
