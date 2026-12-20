@@ -438,6 +438,21 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			f(w, r)
 		}
 	}
+	api.HandleFunc("POST /api/v1/extensions/-/drain", owner(func(w http.ResponseWriter, r *http.Request) {
+		var req ExtensionDrainRequest
+		if !readExtensionJSON(w, r, &req) {
+			return
+		}
+		if req.Action != "" && !req.Action.Valid() || req.TimeoutMS < 0 || req.TimeoutMS > int(maxDrainTimeout.Milliseconds()) {
+			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid drain action or timeout"))
+			return
+		}
+		req.Reason = "manager_roll"
+		writeJSON(w, h.DrainExtensions(r.Context(), req))
+	}))
+	api.HandleFunc("GET /api/v1/extensions/-/drain-status", owner(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, h.DrainStatus(r.Context(), r.URL.Query()["id"]))
+	}))
 	// marketOr is owner for installing, upgrading, rolling back and removing, or a device with full rights when it is a
 	// plugin of a registered market (its package pinned by the market's index; docs/extensions/extensions.md "Extension marketplace").
 	marketOr := func(w http.ResponseWriter, r *http.Request, ofMarket func() bool) bool {

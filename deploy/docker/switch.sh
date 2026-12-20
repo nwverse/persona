@@ -13,13 +13,16 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-usage: switch.sh [--image <ref>] [--compose-file <path>] [--standby-timeout <sec>] [--stop-timeout <sec>] [--with-manager] [<image>]
+usage: switch.sh [--image <ref>] [--compose-file <path>] [--standby-timeout <sec>] [--stop-timeout <sec>] [--with-manager | --manager-only] [--drain-timeout <sec>] [--manager-stop-timeout <sec>] [<image>]
 
 Performs a zero-refusal blue-green hot cutover between hub-blue and hub-green behind the resident edge container.
   --image <ref>           Container image tag for the new slot (defaults to PERSONA_IMAGE from env/.env)
   --compose-file <path>   Path to compose.yaml (default: compose.yaml beside this script or in cwd)
   --standby-timeout <sec> Seconds to wait for standby self-check (default: 90)
   --stop-timeout <sec>    SIGTERM grace seconds when stopping the old slot (default: 15)
+  --manager-only          Roll only the manager, leaving both hub slots untouched
+  --drain-timeout <sec>   Wait for extension checkpoints (default: 30, 0 skips, maximum: 600)
+  --manager-stop-timeout <sec>  Manager SIGTERM grace (default: 30)
   --with-manager          After hub cutover succeeds, gracefully roll the manager container to the same image
 EOF
 }
@@ -29,6 +32,9 @@ NEW_IMAGE=""
 STANDBY_TIMEOUT=90
 STOP_TIMEOUT=15
 WITH_MANAGER=0
+MANAGER_ONLY=0
+DRAIN_TIMEOUT=30
+MANAGER_STOP_TIMEOUT=30
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -54,6 +60,21 @@ while [ "$#" -gt 0 ]; do
     --stop-timeout)
       [ "$#" -ge 2 ] || { echo "switch.sh: --stop-timeout requires seconds" >&2; exit 2; }
       STOP_TIMEOUT="$2"
+      shift 2
+      ;;
+    --manager-only)
+      MANAGER_ONLY=1
+      shift
+      ;;
+    --drain-timeout|--manager-stop-timeout)
+      [[ ${2:-} =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "switch: $1 requires whole seconds" >&2; exit 2; }
+      if [ "$1" = --drain-timeout ]; then
+        [ "$2" -le 600 ] || { echo "switch: drain timeout exceeds 600 seconds" >&2; exit 2; }
+        DRAIN_TIMEOUT="$2"
+      else
+        [ "$2" -gt 0 ] || { echo "switch: manager stop timeout must be positive" >&2; exit 2; }
+        MANAGER_STOP_TIMEOUT="$2"
+      fi
       shift 2
       ;;
     --with-manager)
@@ -92,6 +113,56 @@ fi
 compose() {
   docker compose -f "$COMPOSE_FILE" "$@"
 }
+
+# Only edge owns the loopback listener. Its personad wrapper selects the shared state volume.
+manager_drain() {
+  local seconds="$1"
+  shift
+  timeout "$((seconds + 5))" docker compose -f "$COMPOSE_FILE" exec -T edge personad extension drain --timeout "${seconds}s" "$@"
+}
+
+resume_manager() {
+  manager_drain 4 --resume || echo "switch: warning: could not resume extensions" >&2
+}
+
+roll_manager() {
+  local output
+  if [ "$DRAIN_TIMEOUT" -gt 0 ]; then
+    trap resume_manager EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if output="$(manager_drain "$DRAIN_TIMEOUT" --json 2>&1)"; then
+      echo "switch: extensions ready for manager restart"
+    else
+      case "$output" in
+        *'unknown extension command'*|*'unknown command'*|*'404'*)
+          echo "switch: warning: extension drain unavailable on previous image" >&2
+          trap - EXIT
+          ;;
+        *'"timed_out":true'*)
+          echo "switch: warning: drain deadline reached, continuing with graceful stop" >&2
+          ;;
+        *)
+          echo "switch: manager drain failed, aborting rollout" >&2
+          return 1
+          ;;
+      esac
+    fi
+  fi
+  compose stop -t "$MANAGER_STOP_TIMEOUT" manager
+  if [ -n "$NEW_IMAGE" ]; then
+    PERSONA_IMAGE="$NEW_IMAGE" compose up -d --no-deps --force-recreate manager
+  else
+    compose up -d --no-deps --force-recreate manager
+  fi
+  trap - EXIT INT TERM
+}
+
+if [ "$MANAGER_ONLY" -eq 1 ]; then
+  [ "$WITH_MANAGER" -eq 0 ] || { echo "switch: conflicting manager options" >&2; exit 2; }
+  roll_manager
+  exit 0
+fi
 
 compose_slot() {
   local slot="$1"
@@ -231,11 +302,5 @@ echo "switch: cutover complete"
 edge_status
 
 if [ "$WITH_MANAGER" -eq 1 ]; then
-  echo "switch: rolling manager container gracefully..."
-  compose stop -t "$STOP_TIMEOUT" manager || true
-  if [ -n "$NEW_IMAGE" ]; then
-    PERSONA_IMAGE="$NEW_IMAGE" compose up -d --no-deps --force-recreate manager
-  else
-    compose up -d --no-deps --force-recreate manager
-  fi
+  roll_manager
 fi

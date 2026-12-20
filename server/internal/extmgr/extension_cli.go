@@ -34,6 +34,8 @@ import (
 // `personad ext …` is the same, and so is `personad plugin …` (its name before #1844).
 
 const extensionUsage = `usage: personad extension <command> (also: personad ext, personad plugin)
+  drain [--resume | --status] [--timeout 30s] [--id <ext>] [--json]
+                                    pause background work, resume it or inspect cutover safety
   list                              the extensions and their state
   show <id>                         one extension: permissions, settings, secrets set or not
   install <source> [--yes] [--discard-retained]
@@ -117,11 +119,17 @@ func ExtensionCommand(ctx context.Context, args []string, stdin io.Reader, stdou
 	}
 	positional := inv.positional // as many as extensionCommandArgs allows
 	if inv.writes {
-		if err := checkExtensionTarget(l, stdout, c, inv); err != nil {
+		target := stdout
+		if args[0] == "drain" && flag("--json") {
+			target = stderr
+		}
+		if err := checkExtensionTarget(l, target, c, inv); err != nil {
 			return err
 		}
 	}
 	switch args[0] {
+	case "drain":
+		return c.drain(ctx, inv, stdout)
 	case "dev":
 		return c.dev(ctx, dirArg(positional), stdout, stderr)
 	case "list":
@@ -558,6 +566,7 @@ func extensionWrite(min, max int, options ...string) extensionArgs {
 // extensionCommandArgs are the hub commands and their arguments; `audit` parses its own, and new / test / pack need
 // no hub.
 var extensionCommandArgs = map[string]extensionArgs{
+	"drain":           {options: []string{"--resume", "--status", "--json"}, valueOptions: append(slices.Clone(extensionTargetOptions), "--id", "--timeout"), writes: true},
 	"list":            {},
 	"upgrades":        {},
 	"show":            {min: 1, max: 1},
@@ -663,6 +672,14 @@ func checkExtensionArgs(args []string) (extensionInvocation, error) {
 		return inv, mistake("--keep-data and --purge do not go together")
 	}
 	inv.writes = spec.writes
+	if name == "drain" {
+		if inv.hasOption("--resume") && inv.hasOption("--status") {
+			return inv, mistake("--resume and --status do not go together")
+		}
+		if id, ok := inv.value("--id"); ok && strings.TrimSpace(id) == "" {
+			return inv, mistake("--id needs a value")
+		}
+	}
 	if spec.writesWhen != nil {
 		inv.writes = spec.writesWhen(inv.positional)
 	}
@@ -1051,4 +1068,51 @@ func signatureLabel(l i18n.Lang, s MarketSignatureView) string {
 		return i18n.T(l, "extmgr-cli.signature_key_changed", i18n.Args{"key": s.KeyID})
 	}
 	return i18n.T(l, "extmgr-cli.signature_unsigned")
+}
+
+func (c *extensionClient) drain(ctx context.Context, inv extensionInvocation, out io.Writer) error {
+	timeout := defaultDrainTimeout
+	if raw, ok := inv.value("--timeout"); ok {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < time.Millisecond || d > maxDrainTimeout {
+			return errors.New("drain timeout must be between 1ms and 10m")
+		}
+		timeout = d
+	}
+	req := ExtensionDrainRequest{Action: extension.DrainActionDrain, TimeoutMS: int(timeout.Milliseconds())}
+	if inv.hasOption("--resume") {
+		req.Action = extension.DrainActionResume
+	}
+	id, ok := inv.value("--id")
+	if ok {
+		req.ExtensionIDs = []string{id}
+	}
+	var report ExtensionDrainReport
+	ctx, cancel := context.WithTimeout(ctx, timeout+2*time.Second)
+	defer cancel()
+	if inv.hasOption("--status") {
+		path := "/api/v1/extensions/-/drain-status"
+		if ok {
+			path += "?id=" + url.QueryEscape(id)
+		}
+		if err := c.do(ctx, "GET", path, nil, &report); err != nil {
+			return err
+		}
+	} else if err := c.do(ctx, "POST", "/api/v1/extensions/-/drain", req, &report); err != nil {
+		return err
+	}
+	if inv.hasOption("--json") {
+		if err := json.NewEncoder(out).Encode(report); err != nil {
+			return err
+		}
+	} else {
+		for _, item := range report.Extensions {
+			fmt.Fprintf(out, "%s supported=%t drained=%t resumed=%t safe=%t committing=%t detail=%q error=%q\n", item.ID, item.Supported, item.Result.Drained, item.Result.Resumed, item.Result.SafeToCutover, item.Result.Committing, item.Result.Detail, item.Error)
+		}
+		fmt.Fprintf(out, "all_safe=%t timed_out=%t\n", report.AllSafe, report.TimedOut)
+	}
+	if !report.AllSafe {
+		return errors.New("extensions are not safe to cut over")
+	}
+	return nil
 }
