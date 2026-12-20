@@ -382,13 +382,16 @@ function classifyContextAttrs(attrs: string): ContextAttrKind {
   return kindValue === 'message-source' ? 'message-source' : 'other-context';
 }
 
+function isContextTagBoundary(raw: string, after: number): boolean {
+  return after === raw.length || /\s/.test(raw[after]) || !isTagNameChar(raw[after]);
+}
+
 function matchContextTagNameAt(raw: string, pos: number): string {
   for (let i = 0; i < CONTEXT_TAG_NAMES.length; i++) {
     const tag = CONTEXT_TAG_NAMES[i];
     const open = '<' + tag;
-    if (raw.startsWith(open, pos)) {
-      const after = pos + open.length;
-      if (after === raw.length || !isTagNameChar(raw[after])) return tag;
+    if (raw.startsWith(open, pos) && isContextTagBoundary(raw, pos + open.length)) {
+      return tag;
     }
   }
   return '';
@@ -397,9 +400,8 @@ function matchContextTagNameAt(raw: string, pos: number): string {
 function startsWithClosingContextTagAt(raw: string, pos: number): boolean {
   for (let i = 0; i < CONTEXT_TAG_NAMES.length; i++) {
     const close = '</' + CONTEXT_TAG_NAMES[i];
-    if (raw.startsWith(close, pos)) {
-      const after = pos + close.length;
-      if (after === raw.length || !isTagNameChar(raw[after])) return true;
+    if (raw.startsWith(close, pos) && isContextTagBoundary(raw, pos + close.length)) {
+      return true;
     }
   }
   return false;
@@ -454,11 +456,36 @@ function matchAnyClosingContextTag(raw: string, pos: number): ClosingContextTagM
 }
 
 function isTagNameStart(ch: string): boolean {
-  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === ':' || ch.charCodeAt(0) >= 0x80;
+  if (ch.length === 0) return false;
+  const code = ch.charCodeAt(0);
+  if ((code >= 0x61 && code <= 0x7a) || (code >= 0x41 && code <= 0x5a) || code === 0x5f || code === 0x3a) {
+    return true;
+  }
+  return (
+    (code >= 0x00c0 && code <= 0x00d6) ||
+    (code >= 0x00d8 && code <= 0x00f6) ||
+    (code >= 0x00f8 && code <= 0x02ff) ||
+    (code >= 0x0370 && code <= 0x037d) ||
+    (code >= 0x037f && code <= 0x1fff) ||
+    (code >= 0x2070 && code <= 0x218f) ||
+    (code >= 0x2c00 && code <= 0x2fef) ||
+    (code >= 0x3041 && code <= 0xd7ff) ||
+    (code >= 0xf900 && code <= 0xfdcf) ||
+    (code >= 0xfdf0 && code <= 0xfffd)
+  );
 }
 
 function isTagNameChar(ch: string): boolean {
-  return isTagNameStart(ch) || (ch >= '0' && ch <= '9') || ch === '-' || ch === '.';
+  if (ch.length === 0) return false;
+  if (isTagNameStart(ch)) return true;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x2d ||
+    code === 0x2e ||
+    code === 0x00b7 ||
+    (code >= 0x0300 && code <= 0x036f)
+  );
 }
 
 function parseOtherOpeningTag(raw: string, pos: number): OtherOpeningTagParse {
