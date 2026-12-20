@@ -15,6 +15,7 @@
 # bundles need documented builtin_standard approval.
 internal/acceptloop legacy
 internal/actionbatch legacy
+internal/agentdesc refactor-split extracted the plane-neutral built-in DriverDescriptor table and lookup rules from internal/agentexec/builtin (W10-1a0, #33387) so assistant/models and the device plane share one leaf without linking the execution-named shell
 internal/agentexec legacy
 internal/agentjson legacy
 internal/agentprompt legacy
@@ -630,6 +631,7 @@ internal/voicelint legacy
 internal/webasset legacy
 internal/webpush legacy
 internal/wireids legacy
+internal/workflowbudget core-capability durable workflow/lineage budget ledger, atomic pre-dispatch reservation, narrowing-only inheritance, hourly digest, and shadow/enforce pause controller (PR-W6-1a)
 internal/workspaceboard legacy
 internal/workspacenaming legacy
 internal/writeboundary legacy
