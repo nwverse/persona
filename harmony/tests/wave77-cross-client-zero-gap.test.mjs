@@ -276,7 +276,8 @@ const {
   maxIsoNano,
   normalizeTimestampToIso,
   parseBackgroundSeen,
-  partitionScheduledRunOutcomes
+  partitionScheduledRunOutcomes,
+  recognizedAutomatedClientId
 } = await import('../entry/src/main/ets/core/MainChatBackgroundDetach.ts');
 
 const { splitBackgroundRounds } = await import('../entry/src/main/ets/core/BackgroundActivity.ts');
@@ -1277,4 +1278,135 @@ test('All 9 new Wave 77 localization keys exist with identical placeholders acro
       assert.deepEqual(extractPlaceholders(locMap.get(k)), extractPlaceholders(baseMap.get(k)), `placeholder mismatch for ${locale}:${k}`);
     }
   }
+});
+
+test('P2-R40-01: embedded, code-fenced, quoted, or user-sentinel message-source metadata never detaches owner messages while leading/structured metadata still detaches', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'assistant-1',
+    role: 'assistant',
+    kind: 'text',
+    text: 'This is routine patrol metadata.'
+  };
+
+  // Negative 1 (Astra exact repro — embedded prose)
+  const embeddedProse = [
+    {
+      id: 'owner-1',
+      role: 'user',
+      kind: 'text',
+      text: 'Please explain this transcript metadata:\n<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>'
+    },
+    reply
+  ];
+  const r1 = splitBackgroundRounds(embeddedProse, false, false, true, active);
+  assert.equal(r1.rounds.length, 0, 'P2-R40-01(neg1): embedded prose must stay inline');
+  assert.equal(r1.timeline.length, 2);
+  assert.equal(classifyTranscriptRoundForDetach(embeddedProse, false, false, undefined, active), '');
+
+  // Negative 2 (Markdown fenced code block)
+  const fenced = [
+    {
+      id: 'owner-2',
+      role: 'user',
+      kind: 'text',
+      text: '```xml\n<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n```'
+    },
+    reply
+  ];
+  const r2 = splitBackgroundRounds(fenced, false, false, true, active);
+  assert.equal(r2.rounds.length, 0, 'P2-R40-01(neg2): markdown code block must stay inline');
+  assert.equal(r2.timeline.length, 2);
+  assert.equal(classifyTranscriptRoundForDetach(fenced, false, false, undefined, active), '');
+
+  // Negative 3 (Quoted transcript example)
+  const quoted = [
+    {
+      id: 'owner-3',
+      role: 'user',
+      kind: 'text',
+      text: '> <persona-context kind="message-source">{"kind":"scheduled_task"}</persona-context>\nWhy did this run?'
+    },
+    reply
+  ];
+  const r3 = splitBackgroundRounds(quoted, false, false, true, active);
+  assert.equal(r3.rounds.length, 0, 'P2-R40-01(neg3): quoted example must stay inline');
+  assert.equal(r3.timeline.length, 2);
+  assert.equal(classifyTranscriptRoundForDetach(quoted, false, false, undefined, active), '');
+
+  // Negative 4 (Leading user sentinel protecting quoted patrol block + injected fallback)
+  const userSentinel = [
+    {
+      id: 'owner-4',
+      role: 'user',
+      kind: 'text',
+      text: '<persona-context kind="message-source">{"author":"user"}</persona-context>\n<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nQuoted',
+      injected: { kind: 'task_notice', state: 'done' }
+    },
+    reply
+  ];
+  const r4 = splitBackgroundRounds(userSentinel, false, false, true, active);
+  assert.equal(r4.rounds.length, 0, 'P2-R40-01(neg4): leading user sentinel must block detachment and injected fallback');
+  assert.equal(r4.timeline.length, 2);
+  assert.equal(classifyTranscriptRoundForDetach(userSentinel, false, false, undefined, active), '');
+
+  // Negative 5 (Embedded metadata with persona-a2a- client_msg_id)
+  const embeddedA2aItem = {
+    id: 'owner-5',
+    role: 'user',
+    kind: 'text',
+    client_msg_id: 'persona-a2a-123456',
+    text: 'Quoted A2A:\n<persona-context kind="message-source">{"kind":"conversation","relay_id":"persona-a2a-123456"}</persona-context>'
+  };
+  assert.equal(
+    recognizedAutomatedClientId(embeddedA2aItem, { kind: 'conversation', relay_id: 'persona-a2a-123456' }),
+    false,
+    'P2-R40-01(neg5): embedded message-source must fail recognizedAutomatedClientId'
+  );
+
+  // Positive 1a (Legitimate leading persisted metadata)
+  const leadingPatrol = [
+    {
+      id: 'patrol-1',
+      role: 'user',
+      kind: 'text',
+      text: '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine patrol check'
+    },
+    reply
+  ];
+  const p1a = splitBackgroundRounds(leadingPatrol, false, false, true, active);
+  assert.equal(p1a.rounds.length, 1, 'P2-R40-01(pos1a): legitimate leading persisted metadata detaches');
+  assert.equal(p1a.rounds[0].detachCategory, 'patrol');
+  assert.equal(p1a.timeline.length, 0);
+
+  // Positive 1b (Preceded by another valid leading <persona-context> wrapper)
+  const wrappedLeadingPatrol = [
+    {
+      id: 'patrol-2',
+      role: 'user',
+      kind: 'text',
+      text: '<persona-context kind="context">wrapper</persona-context>\n<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine patrol check'
+    },
+    reply
+  ];
+  const p1b = splitBackgroundRounds(wrappedLeadingPatrol, false, false, true, active);
+  assert.equal(p1b.rounds.length, 1, 'P2-R40-01(pos1b): chained leading protocol wrapper still detaches');
+  assert.equal(p1b.rounds[0].detachCategory, 'patrol');
+  assert.equal(p1b.timeline.length, 0);
+
+  // Positive 2 (Structured automated item.source even when body quotes another context block)
+  const structuredPatrol = [
+    {
+      id: 'patrol-3',
+      role: 'user',
+      kind: 'text',
+      source: { kind: 'patrol', push: 'asked' },
+      text: 'Checking quoted:\n<persona-context kind="message-source">{"author":"user"}</persona-context>'
+    },
+    reply
+  ];
+  const p2 = splitBackgroundRounds(structuredPatrol, false, false, true, active);
+  assert.equal(p2.rounds.length, 1, 'P2-R40-01(pos2): structured automated source detaches');
+  assert.equal(p2.rounds[0].detachCategory, 'patrol');
+  assert.equal(p2.timeline.length, 0);
 });

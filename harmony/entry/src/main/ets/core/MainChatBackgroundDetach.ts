@@ -336,7 +336,8 @@ const CARD_ANSWER_RETRY: ReadonlySet<string> = new Set<string>([
   '前のターンでこのカードが処理されませんでした。このターンで対応してください。ユーザーが選んだ操作が実行済みか確認してから対応し、結果をユーザーに伝えてください。'
 ]);
 const CARD_ANSWER_RELAY_ID_RE: RegExp = /^segment-once:relay-[a-f0-9]{24}(?:-retry)?$/;
-const LEADING_CONTEXT_BLOCKS_RE: RegExp = /^(?:\s*<persona-context\b[^>]*>[\s\S]*?<\/persona-context>\s*)+/;
+const LEADING_CONTEXT_BLOCK_RE: RegExp = /^\s*<(persona-context|jarvis-context)\b([^>]*)>([\s\S]*?)<\/\1>\s*/;
+const LEADING_CONTEXT_BLOCKS_RE: RegExp = /^(?:\s*<(persona-context|jarvis-context)\b[^>]*>[\s\S]*?<\/\1>\s*)+/;
 
 function stripLeadingContextBlocks(raw: string): string {
   return raw.replace(LEADING_CONTEXT_BLOCKS_RE, '');
@@ -357,18 +358,43 @@ interface SourceMetadataInfo {
   readonly relayId?: string;
 }
 
-function sourceMetadataKind(raw: string): SourceMetadataInfo {
-  const m = /<persona-context\b[^>]*kind="message-source"[^>]*>([\s\S]*?)<\/persona-context>/.exec(raw);
-  if (!m) return { found: false };
-  try {
-    const parsed: unknown = JSON.parse(m[1]);
-    if (!isPlainRecord(parsed)) return { found: true };
-    const kind = typeof parsed['kind'] === 'string' ? (parsed['kind'] as string) : undefined;
-    const relayId = typeof parsed['relay_id'] === 'string' ? (parsed['relay_id'] as string) : undefined;
-    return { found: true, kind: kind, relayId: relayId };
-  } catch (_) {
-    return { found: true };
+interface LeadingMessageSourceResult {
+  readonly found: boolean;
+  readonly source?: Record<string, unknown>;
+  readonly raw?: Record<string, unknown>;
+  readonly kind?: string;
+  readonly relayId?: string;
+}
+
+function extractLeadingMessageSource(raw: string | undefined): LeadingMessageSourceResult {
+  if (!raw) return { found: false };
+  let rest = raw;
+  for (;;) {
+    const m = LEADING_CONTEXT_BLOCK_RE.exec(rest);
+    if (!m) return { found: false };
+    if (/\bkind="message-source"/.test(m[2])) {
+      try {
+        const parsed: unknown = JSON.parse(m[3].trim());
+        if (!isPlainRecord(parsed)) return { found: true };
+        const author = parsed['author'];
+        const kindRaw = parsed['kind'];
+        const kind = typeof kindRaw === 'string' && kindRaw.trim().length > 0 ? kindRaw.trim() : undefined;
+        const relayId = typeof parsed['relay_id'] === 'string' ? (parsed['relay_id'] as string) : undefined;
+        if (author === 'user' || (author !== undefined && typeof author !== 'string') || !kind) {
+          return { found: true, raw: parsed };
+        }
+        return { found: true, source: parsed, raw: parsed, kind: kind, relayId: relayId };
+      } catch (_) {
+        return { found: true };
+      }
+    }
+    rest = rest.slice(m[0].length);
   }
+}
+
+function sourceMetadataKind(raw: string): SourceMetadataInfo {
+  const meta = extractLeadingMessageSource(raw);
+  return { found: meta.found, kind: meta.kind, relayId: meta.relayId };
 }
 
 function isIncompleteTranscriptItem(it: TranscriptItem): boolean {
@@ -427,19 +453,16 @@ export function recognizedAutomatedClientId(
 }
 
 function parsePersistedMessageSource(text: string | undefined): Record<string, unknown> | undefined {
-  if (!text) return undefined;
-  const m = /<persona-context\b[^>]*kind="message-source"[^>]*>([\s\S]*?)<\/persona-context>/.exec(text);
-  if (!m) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(m[1]);
-    return isPlainRecord(parsed) ? parsed : undefined;
-  } catch (_) {
-    return undefined;
-  }
+  return extractLeadingMessageSource(text).source;
 }
 
 function readOpeningSource(input: TranscriptItem): Record<string, unknown> | undefined {
-  if (isPlainRecord(input.source)) return input.source as Record<string, unknown>;
+  if (isPlainRecord(input.source)) {
+    const src = input.source as Record<string, unknown>;
+    const author = src['author'];
+    if (author === 'user' || (author !== undefined && typeof author !== 'string')) return undefined;
+    return src;
+  }
   return parsePersistedMessageSource(input.text);
 }
 
@@ -515,7 +538,7 @@ function evaluateOptInDetachSafety(
       hasAbsorbedOwnerMessage(rec) ||
       hasAbsorbedOwnerMessage(it.fold) ||
       hasAbsorbedOwnerMessage(it.source) ||
-      hasAbsorbedOwnerMessage(parsePersistedMessageSource(it.text))
+      hasAbsorbedOwnerMessage(extractLeadingMessageSource(it.text).raw)
     ) {
       return fail;
     }
@@ -685,14 +708,17 @@ function evaluateOptInDetachSafety(
     if (rec['from']) return fail;
     textCount++;
     const explicitSource = isPlainRecord(it.source) ? (it.source as Record<string, unknown>) : undefined;
-    const persistedSource = parsePersistedMessageSource(it.text);
-    const source = explicitSource || persistedSource;
+    const persistedMeta = extractLeadingMessageSource(it.text);
+    if (!explicitSource && persistedMeta.found && !persistedMeta.source) return fail;
+    const persistedSource = persistedMeta.source;
+    const source = explicitSource ? readOpeningSource(it) : persistedSource;
+    if (explicitSource && !source) return fail;
     const inj = isPlainRecord(it.injected) ? (it.injected as Record<string, unknown>) : undefined;
     if (!recognizedAutomatedClientId(it, source)) return fail;
     if (source?.['kind'] === 'notice' && source?.['title'] === 'Persona' && hasHistoricalCardAnswer(it)) return fail;
     if (
       hasAbsorbedOwnerMessage(explicitSource) ||
-      hasAbsorbedOwnerMessage(persistedSource) ||
+      hasAbsorbedOwnerMessage(persistedMeta.raw) ||
       hasOwnerRequestMarker(it.text || '') ||
       explicitSource?.['owner_subscribed'] === true ||
       persistedSource?.['owner_subscribed'] === true ||
@@ -755,7 +781,7 @@ export function classifyTranscriptRoundForDetach(
       owner_request_context: hasOwnerRequestMarker(it.text || ''),
       owner_subscribed: source?.['owner_subscribed'] === true,
       owner_quoted: source?.['owner_quoted'] === true,
-      absorbed_owner_message: hasAbsorbedOwnerMessage(it) || hasAbsorbedOwnerMessage(it.fold) || hasAbsorbedOwnerMessage(it.source) || hasAbsorbedOwnerMessage(parsePersistedMessageSource(it.text)),
+      absorbed_owner_message: hasAbsorbedOwnerMessage(it) || hasAbsorbedOwnerMessage(it.fold) || hasAbsorbedOwnerMessage(it.source) || hasAbsorbedOwnerMessage(extractLeadingMessageSource(it.text).raw),
       quiet_scheduled_run: safety.sawQuietRun
     };
     const cat = classifyMainChatDetachEvidence(ev);
