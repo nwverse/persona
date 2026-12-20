@@ -535,6 +535,11 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 	}
 	// Unified due-commit point: every owner/API/tool/import/appointment/personal-module due edit lands here on success;
 	// the hub's own estimate-derived edit carries AutoDue and stays resettable. Mark the current plan record committed.
+	if e.SetDue && out.Supervision != nil && !out.overdue(time.Now(), s.location(ctx)) {
+		s.updateStuckLedger(ctx, func(doc *stuckLedger) bool {
+			return doc.Incidents.ForgetDeadline(id)
+		})
+	}
 	if src, due, ok := stallpolicy.OwnerDueCommit(e.SetDue, e.AutoDue, todoDueString(out)); ok {
 		if p, i, perr := s.currentPlanAssignmentIn(ctx, out, nil); perr == nil && p != nil && i >= 0 {
 			_ = s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.DueSource, pt.Due = src, due })

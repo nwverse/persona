@@ -537,6 +537,11 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	s.remedyGoesTo(to, list) // a failed start is ended by this conversation's turn, no other's (start_remedy.go)
 	for _, g := range list {
 		if e, ok, deferRetry := s.digestEntryChecked(ctx, g, web); ok {
+			if g.deadlineWake() && to == here.Main && here.mainBackgroundHoldsTurn() {
+				g.hold, g.NotBefore = g.hold.DeferDeadline(now, g.NotBefore, "")
+				retry = append(retry, g)
+				continue
+			}
 			entries = append(entries, e)
 			if g.Kind == sigAsk {
 				g.Cards = e.Asks // receipt names exactly the cards this rendered delivery contains
@@ -871,10 +876,14 @@ func (s *Service) digestDirectBlocked(ctx context.Context, machine, to string, k
 	return s.directRelayBlocked(ctx, machine, c, listed, to, msg)
 }
 
+func (g superviseSignal) deadlineWake() bool {
+	return (g.Kind == sigStuck || g.Kind == sigStuckEscalated) && supervisequeue.OverdueSignal(g.Key)
+}
+
 // supervisionSignalNeedsRevalidation reports whether an untried signal must stay in pending for delivery-time
 // revalidation rather than being persisted into a rendered queued relay.
 func supervisionSignalNeedsRevalidation(g superviseSignal) bool {
-	return g.matterWake() || g.Kind == sigAdmissionWait || g.Kind == sigParkContactDue || g.Kind == sigParkPRReviewDue || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPREvent || g.Kind == sigDecisionReply || g.Kind == sigTopicFollowup ||
+	return g.deadlineWake() || g.matterWake() || g.Kind == sigAdmissionWait || g.Kind == sigParkContactDue || g.Kind == sigParkPRReviewDue || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPREvent || g.Kind == sigDecisionReply || g.Kind == sigTopicFollowup ||
 		g.Kind == sigAgentSendReplies ||
 		g.Kind == sigNeedsUserExternalInfo && g.PREventID != "" ||
 		g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled"
