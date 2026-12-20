@@ -926,6 +926,12 @@ private fun CockpitContent(
                                     },
                                     starredActions = starredActions,
                                     swarmBoardActions = swarmBoardActions,
+                                    transcriptPagingActions = remember(controller, assistantHubGen) {
+                                        TranscriptPagingActions(
+                                            onLoadOlder = { key -> controller.loadOlderSessionItems(key, expectedHubGen = assistantHubGen) },
+                                            onExpandFullItem = { key, itemId -> controller.expandFullItem(key, itemId, expectedHubGen = assistantHubGen) },
+                                        )
+                                    },
                                     onClearHighlightedMessage = controller::clearHighlightedMessage,
                                 )
                             }
@@ -1172,6 +1178,12 @@ private fun CockpitDetail(
             controller.resolveInteraction(interaction, action, draft, expectedHubGen = detailHubGen)
         },
         onRetryItems = { key -> controller.retrySessionItems(key, expectedHubGen = detailHubGen) },
+        transcriptPagingActions = remember(controller, detailHubGen) {
+            TranscriptPagingActions(
+                onLoadOlder = { key -> controller.loadOlderSessionItems(key, expectedHubGen = detailHubGen) },
+                onExpandFullItem = { key, itemId -> controller.expandFullItem(key, itemId, expectedHubGen = detailHubGen) },
+            )
+        },
         onLoadChatImage = { key, itemId -> controller.loadChatImage(key, itemId, expectedHubGen = detailHubGen) },
         onToggleSessionReviewPicker = { key -> controller.toggleSessionReviewPicker(key, expectedHubGen = detailHubGen) },
         onRefreshSessionReview = { key -> controller.refreshSessionReview(key, expectedHubGen = detailHubGen) },
@@ -1201,6 +1213,50 @@ private fun CockpitDetail(
                 onCloseFilePreview = { key ->
                     controller.closeSessionFilePreview(key, expectedHubGen = detailHubGen)
                 },
+                onInsertQuoteToDraft = { key, quote ->
+                    controller.insertQuoteIntoDraft(key, quote, expectedHubGen = detailHubGen)
+                },
+                onLoadOlderTranscript = { key ->
+                    controller.loadOlderSessionItems(key, expectedHubGen = detailHubGen)
+                },
+                onLoadExportVisualizationMeta = { key, items ->
+                    controller.loadExportVisualizationMeta(key, items, expectedHubGen = detailHubGen)
+                },
+                transcriptMutations = TranscriptMutationActions(
+                    onRemoveQueued = { key, index ->
+                        controller.removeQueuedMessage(key, index, expectedHubGen = detailHubGen)
+                    },
+                    onSendQueuedNow = { key ->
+                        controller.sendQueuedNow(key, expectedHubGen = detailHubGen)
+                    },
+                    onRetryUndelivered = { key, id ->
+                        controller.retryUndeliveredMessage(key, id, expectedHubGen = detailHubGen)
+                    },
+                    onDeleteUndelivered = { key, id ->
+                        controller.deleteUndeliveredMessage(key, id, expectedHubGen = detailHubGen)
+                    },
+                    onStopBackgroundAndSendUndelivered = { key, id ->
+                        controller.stopBackgroundAndSendUndelivered(key, id, expectedHubGen = detailHubGen)
+                    },
+                    onForkAtItem = { key, itemId ->
+                        controller.forkSessionAtItem(key, itemId, expectedHubGen = detailHubGen)
+                    },
+                    onRewindToMessage = { key, row, restore ->
+                        controller.rewindSessionToMessage(key, row, restore, expectedHubGen = detailHubGen)
+                    },
+                    onEditMessageInPlace = { key, row, newText ->
+                        controller.editSessionMessageInPlace(key, row, newText, expectedHubGen = detailHubGen)
+                    },
+                    onRetryPendingEditedSend = { key ->
+                        controller.retryPendingEditedMessageSend(key, expectedHubGen = detailHubGen)
+                    },
+                    onDismissFeedback = { key ->
+                        controller.dismissTranscriptMutationFeedback(key, expectedHubGen = detailHubGen)
+                    },
+                    onDismissPendingEditedSend = { key ->
+                        controller.dismissPendingEditedMessageSend(key, expectedHubGen = detailHubGen)
+                    },
+                ),
                 gitWrite = SessionGitWriteActions(
                     onDismissFeedback = { key ->
                         controller.dismissSessionGitWriteFeedback(key, expectedHubGen = detailHubGen)

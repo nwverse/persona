@@ -27,6 +27,7 @@ import persona.core.contracts.Machine
 import persona.core.contracts.Resolution
 import persona.core.contracts.ServerEvent
 import persona.core.contracts.Session
+import persona.core.domain.sort.canSend
 import persona.core.contracts.SessionKey
 import persona.core.contracts.SessionReviewRequest
 import persona.core.contracts.TerminalControlEvent
@@ -217,6 +218,31 @@ class SpatialAppController(
         },
         onInvalidateFilesRefreshLocked = { key ->
             knowledgeAndFilesCoordinator.invalidateSessionFilesRefreshLocked(key)
+        },
+    )
+
+    private val transcriptMutationsCoordinator = SpatialTranscriptMutationsCoordinator(
+        hubStorageLock = runtime.hubStorageLock,
+        state = _state,
+        defaultScope = scope,
+        currentGenLocked = { runtime.lifecycleGen },
+        activeScopeLocked = { runtime.hubCoroutineScope },
+        activeLiveConnectionLocked = { runtime.activeLiveConnection },
+        activeDemoHubLocked = { runtime.activeDemoHub },
+        onRefreshSessionsAndItems = { key, expectedGen ->
+            connectionCoordinator.requestLiveSnapshotRefresh(expectedGen) {}
+            retrySessionItems(key, expectedHubGen = expectedGen)
+        },
+        onOpenForkedSession = { forkedKey, expectedGen ->
+            openAgentInSubwindow(forkedKey, SubwindowTab.Chat, expectedHubGen = expectedGen)
+        },
+        demoSessionOverrides = runtime.demoSessionOverrides,
+        demoSyntheticItems = runtime.demoSyntheticItems,
+        demoBranchTitleFormatter = { title ->
+            runtime.appContext?.let { appCtx ->
+                SpatialLocale.wrapContext(appCtx, _state.value.selectedLanguageTag)
+                    .getString(persona.spacepro.R.string.spacepro_transcript_branch_title_fmt, title)
+            } ?: "$title (branch)"
         },
     )
 
@@ -791,6 +817,7 @@ class SpatialAppController(
         todosCoordinator = todosCoordinator,
         inboxCoordinator = inboxCoordinator,
         sessionGitWriteCoordinator = sessionGitWriteCoordinator,
+        transcriptMutationsCoordinator = transcriptMutationsCoordinator,
         savedPromptsCoordinator = savedPromptsCoordinator,
         starredMessagesCoordinator = starredMessagesCoordinator,
         agentLifecycleCoordinator = agentLifecycleCoordinator,
@@ -1177,8 +1204,8 @@ class SpatialAppController(
         markDone: Boolean = false,
         expectedHubGen: Long? = null,
     ) = inboxCoordinator.createTaskFromItem(itemId, title, notes, markDone, expectedHubGen)
-    fun loadPersonalTodoSections(manager: String? = null, expectedHubGen: Long? = null) =
-        inboxCoordinator.loadPersonalTodoSections(manager, expectedHubGen)
+    fun loadPersonalTodoSections(manager: String? = null, force: Boolean = false, expectedHubGen: Long? = null) =
+        inboxCoordinator.loadPersonalTodoSections(manager = manager, force = force, expectedHubGen = expectedHubGen)
     fun createPersonalTodoFromInboxItem(
         itemId: String,
         title: String,
@@ -1372,7 +1399,107 @@ class SpatialAppController(
 
     internal var chatActionsOverrideForTest: persona.core.contracts.api.ChatActions?
         get() = agentModesCoordinator.chatActionsOverride
-        set(value) { agentModesCoordinator.chatActionsOverride = value }
+        set(value) {
+            agentModesCoordinator.chatActionsOverride = value
+            transcriptMutationsCoordinator.chatActionsOverride = value
+        }
+
+    // ---- Wave 39: Native Transcript Mutations, Queue & Undelivered Recovery ----
+
+    fun removeQueuedMessage(sessionKey: SessionKey, removeIndex: Int, expectedHubGen: Long? = null) =
+        transcriptMutationsCoordinator.removeQueuedMessage(sessionKey, removeIndex, expectedHubGen)
+
+    fun sendQueuedNow(sessionKey: SessionKey, expectedHubGen: Long? = null) =
+        transcriptMutationsCoordinator.sendQueuedNow(sessionKey, expectedHubGen)
+
+    fun retryUndeliveredMessage(sessionKey: SessionKey, messageId: String, expectedHubGen: Long? = null) =
+        transcriptMutationsCoordinator.retryUndelivered(sessionKey, messageId, expectedHubGen)
+
+    fun deleteUndeliveredMessage(sessionKey: SessionKey, messageId: String, expectedHubGen: Long? = null) =
+        transcriptMutationsCoordinator.deleteUndelivered(sessionKey, messageId, expectedHubGen)
+
+    fun stopBackgroundAndSendUndelivered(sessionKey: SessionKey, messageId: String, expectedHubGen: Long? = null) =
+        transcriptMutationsCoordinator.stopBackgroundAndSendUndelivered(sessionKey, messageId, expectedHubGen)
+
+    fun forkSessionAtItem(sessionKey: SessionKey, itemId: String, expectedHubGen: Long? = null) =
+        transcriptMutationsCoordinator.forkAtItem(sessionKey, itemId, expectedHubGen)
+
+    fun rewindSessionToMessage(
+        sessionKey: SessionKey,
+        row: TranscriptRow.MessageRow,
+        restore: persona.core.contracts.api.RewindRestore,
+        expectedHubGen: Long? = null,
+    ) = transcriptMutationsCoordinator.rewindToMessage(sessionKey, row, restore, expectedHubGen)
+
+    fun editSessionMessageInPlace(
+        sessionKey: SessionKey,
+        row: TranscriptRow.MessageRow,
+        newText: String,
+        expectedHubGen: Long? = null,
+    ) = transcriptMutationsCoordinator.editMessageInPlace(sessionKey, row, newText, expectedHubGen)
+
+    fun retryPendingEditedMessageSend(sessionKey: SessionKey, expectedHubGen: Long? = null) =
+        transcriptMutationsCoordinator.retryPendingEditedSend(sessionKey, expectedHubGen)
+
+    fun dismissTranscriptMutationFeedback(sessionKey: SessionKey, expectedHubGen: Long? = null) =
+        transcriptMutationsCoordinator.dismissFeedback(sessionKey, expectedHubGen)
+
+    /** Optional test seam for raw `/api/v1/sessions/{m}/{s}/items` JSON inspection during Markdown export. */
+    @Volatile
+    internal var rawItemsJsonFetcherOverrideForTest: (suspend (SessionKey, Int, Int) -> String?)? = null
+
+    /**
+     * Resolves Codex `visualization` `{title, path}` metadata for transcript export when any loaded item has
+     * `kind == "unknown"` or `"visualization"` (compensating for `ItemSerializer` dropping unknown fields without
+     * modifying `android/core`). Makes zero network requests on ordinary conversations without unknown items.
+     */
+    suspend fun loadExportVisualizationMeta(
+        sessionKey: SessionKey,
+        items: List<Item>,
+        expectedHubGen: Long? = null,
+    ): Map<String, SpatialExportVisualizationMeta> {
+        val candidates = items.filter { it.kind == "unknown" || it.kind == "visualization" }
+        if (candidates.isEmpty()) return emptyMap()
+        val minSeq = candidates.minOf { it.seq }
+        val maxSeq = candidates.maxOf { it.seq }
+        val overrideFetcher = rawItemsJsonFetcherOverrideForTest
+        val liveConn = synchronized(runtime.hubStorageLock) {
+            if (expectedHubGen != null && runtime.lifecycleGen != expectedHubGen) return emptyMap()
+            runtime.activeLiveConnection
+        }
+        val rawJson = try {
+            if (overrideFetcher != null) {
+                overrideFetcher(sessionKey, minSeq, maxSeq)
+            } else if (liveConn != null) {
+                val url = okhttp3.HttpUrl.Builder()
+                    .scheme("https")
+                    .host("example.com")
+                    .addPathSegments("api/v1/sessions")
+                    .addPathSegment(sessionKey.machineId)
+                    .addPathSegment(sessionKey.sessionId)
+                    .addPathSegment("items")
+                    .addQueryParameter("from_seq", minSeq.toString())
+                    .addQueryParameter("through_seq", maxSeq.toString())
+                    .addQueryParameter("lazy_images", "1")
+                    .addQueryParameter("fold_work", "1")
+                    .build()
+                val reqPath = url.encodedPath + "?" + url.encodedQuery
+                liveConn.request(reqPath, "GET", null).use { resp ->
+                    if (resp.isSuccessful) resp.body?.string() else null
+                }
+            } else {
+                null
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        } ?: return emptyMap()
+        return SpatialTranscriptActionsModel.extractVisualizationMetaFromItemsJson(rawJson)
+    }
+
+    fun dismissPendingEditedMessageSend(sessionKey: SessionKey, expectedHubGen: Long? = null) =
+        transcriptMutationsCoordinator.dismissPendingEditedSend(sessionKey, expectedHubGen)
 
     internal var creationServiceOverrideForTest: persona.core.contracts.api.AgentCreationService?
         get() = agentModesCoordinator.creationServiceOverride
@@ -1883,6 +2010,36 @@ class SpatialAppController(
             if (draft.isBlank()) {
                 messageSendCoordinator.flushDeferredRestoresLocked(sessionKey)
             }
+        }
+    }
+
+    /**
+     * Prepends a redacted Markdown blockquote for [quote] into [sessionKey]'s composer draft (Wave 38).
+     * Returns `true` when the quote is staged in the draft, and `false` when fenced by a stale hub
+     * generation, active inline dictation, read-only session, or blank quote.
+     */
+    fun insertQuoteIntoDraft(
+        sessionKey: SessionKey,
+        quote: SpatialQuotedReply,
+        expectedHubGen: Long? = null,
+    ): Boolean {
+        if (quote.excerpt.isBlank()) return false
+        synchronized(runtime.hubStorageLock) {
+            if (expectedHubGen != null && runtime.lifecycleGen != expectedHubGen) return false
+            if (_state.value.activeDictationSessionKey == sessionKey) return false
+            val session = _state.value.sessions.firstOrNull { it.key == sessionKey } ?: return false
+            if (!session.canSend) return false
+            val existing = _state.value.drafts[sessionKey].orEmpty()
+            val composed = SpatialTranscriptActionsModel.composeQuotedDraftText(quote, existing)
+            if (composed == existing) return composed.isNotBlank()
+            messageSendCoordinator.onComposerEditedLocked(sessionKey, composed, bumpComposerGen = false)
+            _state.update { current ->
+                current.copy(
+                    drafts = current.drafts + (sessionKey to composed),
+                    composerGenerations = current.composerGenerations + (sessionKey to ((current.composerGenerations[sessionKey] ?: 0L) + 1L)),
+                )
+            }
+            return true
         }
     }
 
@@ -2600,6 +2757,10 @@ class SpatialAppController(
     fun loadSessionItems(sessionKey: SessionKey) = sessionStreamCoordinator.loadSessionItems(sessionKey)
     fun retrySessionItems(sessionKey: SessionKey, expectedHubGen: Long? = null) =
         sessionStreamCoordinator.retrySessionItems(sessionKey, expectedHubGen)
+    fun loadOlderSessionItems(sessionKey: SessionKey, expectedHubGen: Long? = null) =
+        sessionStreamCoordinator.loadOlderSessionItems(sessionKey, expectedHubGen)
+    fun expandFullItem(sessionKey: SessionKey, itemId: String, expectedHubGen: Long? = null) =
+        sessionStreamCoordinator.expandFullItem(sessionKey, itemId, expectedHubGen)
     internal fun buildSessionSubscribePayload(sessionKey: SessionKey): JsonObject =
         sessionStreamCoordinator.buildSessionSubscribePayload(sessionKey)
 
