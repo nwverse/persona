@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -431,47 +430,10 @@ func externalAdapterContextError(err error) error {
 	return externalAdapterFailure("adapter_unavailable")
 }
 
-func externalAdapterKnownCode(code string) bool {
-	return localext.ExternalAdapterKnownCode(code)
-}
-
 // Decode the public DTO itself, not an extensible map: paths, URLs, env and args have no
 // place in inventory. Also reject duplicate members, extra JSON values and invalid UTF-8.
 func externalAdapterDecode(data []byte, dst any) error {
 	return localext.DecodeExternalAdapterJSON(data, dst)
-}
-
-func externalAdapterJSONValue(d *json.Decoder, depth int) error {
-	if depth > 16 {
-		return errors.New("invalid adapter JSON")
-	}
-	t, err := d.Token()
-	if err != nil {
-		return err
-	}
-	kind, container := t.(json.Delim)
-	if !container {
-		return nil
-	}
-	keys := map[string]bool{}
-	for d.More() {
-		if kind == '{' {
-			key, err := d.Token()
-			if err != nil {
-				return err
-			}
-			s, ok := key.(string)
-			if !ok || s != strings.ToLower(s) || keys[s] {
-				return errors.New("invalid adapter JSON")
-			}
-			keys[s] = true
-		}
-		if err := externalAdapterJSONValue(d, depth+1); err != nil {
-			return err
-		}
-	}
-	_, err = d.Token()
-	return err
 }
 
 // Paths are canonicalized once and rechecked before each process is prepared. A later
@@ -511,30 +473,12 @@ func externalAdapterValidateInventory(inv *proto.ExternalInventory) error {
 	return localext.ValidateExternalInventory(inv)
 }
 
-func externalAdapterCapabilities(values []string) bool {
-	return localext.ExternalAdapterCapabilities(values)
-}
-
-func externalAdapterIntersection(values []string, supported string) []string {
-	return localext.ExternalAdapterIntersection(values, supported)
-}
-
-func externalAdapterValidateModel(m proto.AgentModel) bool {
-	return localext.ValidateExternalModel(m)
-}
-
 func externalAdapterModelID(value string) bool {
 	return localext.ExternalAdapterModelID(value)
 }
 
 func externalAdapterToken(value string, limit int, extra string) bool {
 	return localext.ExternalAdapterToken(value, limit, extra)
-}
-
-func externalAdapterAlnum(c byte) bool { return localext.ExternalAdapterAlnum(c) }
-
-func externalAdapterText(value string, limit int, optional bool) bool {
-	return localext.ExternalAdapterText(value, limit, optional)
 }
 
 func externalAdapterCloneTarget(t proto.ExternalTarget) proto.ExternalTarget {

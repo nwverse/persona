@@ -25,10 +25,6 @@ func externalAdapterTrustedPath(name string, executable, finalLink bool) (string
 	return localext.TrustedPath(name, externalAdapterTrustRoot, executable, finalLink)
 }
 
-func externalAdapterTrustedOwner(info os.FileInfo) bool {
-	return localext.TrustedOwner(info)
-}
-
 func externalAdapterTrustedInfo(info os.FileInfo, directory, executable bool) bool {
 	return localext.TrustedInfo(info, directory, executable)
 }

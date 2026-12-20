@@ -967,13 +967,10 @@ func (r *replyCopy) takeBytes() []byte {
 	return nil
 }
 
-// gunzipCapped/readCapped keep the root entry points; the rules live in secgate.
+// gunzipCapped keeps the root entry point for the reply-copy decompression;
+// the rule lives in secgate.
 func gunzipCapped(b []byte, most int) ([]byte, bool) {
 	return secgate.GunzipCapped(b, most)
-}
-
-func readCapped(r io.Reader, most int) ([]byte, bool) {
-	return secgate.ReadCapped(r, most)
 }
 
 // reportSent tells the manager of a write the API took. It runs once the API's answer has gone to the command and does
