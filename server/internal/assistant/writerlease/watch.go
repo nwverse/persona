@@ -1,7 +1,7 @@
 // Package writerlease keeps what the manager's service holds about losing its writer lease while it runs: the handler
 // that stops the manager, the guard that calls it at most once, the flag that keeps reclaim checks from piling up
 // when several state writes report the same fence rejection (assistant/writer_lease.go uses it), and the fence its
-// outward sends check (Held).
+// outward sends run within (Held, Bind).
 //
 //persona:layer library
 package writerlease
@@ -71,4 +71,21 @@ func (w *Watch) Held() context.Context {
 		return (*f).Context()
 	}
 	return context.Background()
+}
+
+// Bind is ctx that also ends, with the fence's cause, when the context Held gives now ends: a send that runs in it stops
+// when the manager can no longer be sure of its lease, also one already under way, and one bound after that never
+// starts. done ends the bound context and lets go of the fence; call it when the send is over.
+func (w *Watch) Bind(ctx context.Context) (bound context.Context, done func()) {
+	held := w.Held()
+	bound, cancel := context.WithCancelCause(ctx)
+	if err := context.Cause(held); err != nil {
+		cancel(err)
+		return bound, func() {}
+	}
+	stop := context.AfterFunc(held, func() { cancel(context.Cause(held)) })
+	return bound, func() {
+		stop()
+		cancel(context.Canceled)
+	}
 }

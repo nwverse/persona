@@ -141,7 +141,13 @@ func TestWriterLeaseFenceEndsWhenTheHoldRunsOut(t *testing.T) {
 func TestWriterLeaseLostDuringTheRunLeavesNoHold(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const ttl, hold = 300 * time.Millisecond, time.Second
-		lost := func(context.Context, *db.ManagerWriterLease, time.Duration) error { return db.ErrWriterLeaseLost }
+		var renewals atomic.Int32
+		lost := func(context.Context, *db.ManagerWriterLease, time.Duration) error {
+			if renewals.Add(1) == 1 {
+				return nil // the round before RenewWriterLease returns: lost later, while the manager runs
+			}
+			return db.ErrWriterLeaseLost
+		}
 		log := &renewalLog{t: t}
 		run, end := context.WithCancel(t.Context())
 		var fenceRef atomic.Pointer[WriterLeaseFence]
@@ -162,6 +168,71 @@ func TestWriterLeaseLostDuringTheRunLeavesNoHold(t *testing.T) {
 		}
 		if log.count("writer lease lost") != 1 {
 			t.Errorf("the lost lease was not logged once: %q", log.lines)
+		}
+	})
+}
+
+// The fence is sure only after a renewal it timed itself: not before the round RenewWriterLease runs before it returns
+// succeeded (not from the acquisition, whose answer may have come late), and not from a renewal whose answer came
+// later than the stretch it gives.
+func TestWriterLeaseFenceSureOnlyAfterARenewalItTimed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ttl = 300 * time.Millisecond
+		var failing, slow atomic.Bool
+		failing.Store(true)
+		renew := func(context.Context, *db.ManagerWriterLease, time.Duration) error {
+			if slow.Load() {
+				elapse(ttl) // answered after the stretch it would give (two thirds of the TTL) ran out
+			}
+			if failing.Load() {
+				return errors.New("database unreachable")
+			}
+			return nil
+		}
+		log := &renewalLog{t: t}
+		stop, fence := renewWriterLease(t.Context(), renew, renew, &db.ManagerWriterLease{Epoch: 1}, ttl, time.Minute, nil, log.logf)
+		defer log.stop(stop)
+		if err := context.Cause(fence.Context()); !errors.Is(err, db.ErrWriterLeaseLost) {
+			t.Fatalf("the fence before any renewal succeeded: %v, want it ended with a cause that wraps %v", err, db.ErrWriterLeaseLost)
+		}
+		failing.Store(false)
+		elapse(ttl / 2) // the next round succeeds
+		if err := fence.Context().Err(); err != nil {
+			t.Fatalf("a renewal that succeeded did not make the fence sure: %v", context.Cause(fence.Context()))
+		}
+		slow.Store(true)
+		elapse(ttl + ttl/3) // one slow renewal answered, the next one under way
+		synctest.Wait()
+		if fence.Context().Err() == nil {
+			t.Error("a renewal answered after its stretch ran out made the fence sure")
+		}
+	})
+}
+
+// Context checks the stretch by the wall clock too, at once: a clock stepped forward (or a machine resumed from
+// suspend, whose monotonic clock stood still) ends it without waiting for a timer, and the next renewal reopens it.
+func TestWriterLeaseFenceChecksTheWallClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ttl = 300 * time.Millisecond
+		renew := func(context.Context, *db.ManagerWriterLease, time.Duration) error { return nil }
+		log := &renewalLog{t: t}
+		stop, fence := renewWriterLease(t.Context(), renew, renew, &db.ManagerWriterLease{Epoch: 1}, ttl, time.Minute, nil, log.logf)
+		defer log.stop(stop)
+		if err := fence.Context().Err(); err != nil {
+			t.Fatalf("the fence after its first renewal: %v", context.Cause(fence.Context()))
+		}
+		fence.mu.Lock()
+		fence.wall = func() time.Time { return time.Now().Add(ttl) }
+		fence.mu.Unlock()
+		if err := context.Cause(fence.Context()); !errors.Is(err, db.ErrWriterLeaseLost) {
+			t.Fatalf("the fence after the wall clock stepped past its stretch: %v, want it ended", err)
+		}
+		fence.mu.Lock()
+		fence.wall = nil
+		fence.mu.Unlock()
+		elapse(ttl / 2)
+		if err := fence.Context().Err(); err != nil {
+			t.Fatalf("the next renewal did not reopen the fence: %v", context.Cause(fence.Context()))
 		}
 	})
 }
@@ -452,4 +523,57 @@ func TestWriterLeaseRenewalFailingDuringTheStop(t *testing.T) {
 			t.Errorf("the lost lease was not logged once: %q", log.lines)
 		}
 	})
+}
+
+// The reviewer's late acquisition: the answer that granted the lease reaches the manager more than a third of the TTL
+// after the database set its expiry, and the renewals then fail. A fence anchored on the moment the renewal started
+// would still let the old manager send when the next manager acquires the expired lease; the fence, sure only after a
+// renewal it timed, lets only the next manager deliver.
+func TestWriterLeaseAcquiredLateIsNotSure(t *testing.T) {
+	oldPool, nextPool := twoManagerStores(t)
+	ctx := t.Context()
+	oldLease, err := takeLease(ctx, oldPool, "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := newSendPort(t, oldPool, nil, false)
+	var oldJournal approvaldurable.JournalFlow
+	oldJournal.Mu.Lock()
+	if !oldJournal.LoadLocked(old, ctx) {
+		oldJournal.Mu.Unlock()
+		t.Fatal("the old manager could not load its journal")
+	}
+	oldJournal.Journal.SetList([]approvaldurable.JournalEntry{{ID: "ix_late_acquire", MachineID: "mac", SessionID: "s1", Status: "approved",
+		Result: "Approval ix_late_acquire is applied.", Finalized: true, UpdatedAt: time.Now().UTC()}})
+	err = oldJournal.SaveLocked(old, ctx)
+	oldJournal.Mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	late, cancel := context.WithTimeout(ctx, leaseTTL/3+leaseTTL/6)
+	<-late.Done() // the acquisition's answer arrives late
+	cancel()
+	failing := func(context.Context, *db.ManagerWriterLease, time.Duration) error {
+		return errors.New("database unreachable")
+	}
+	run, sigterm := context.WithCancel(ctx)
+	defer sigterm()
+	stopRenewal, fence := renewWriterLease(run, failing, failing, oldLease, leaseTTL, time.Minute, sigterm, t.Logf)
+	defer stopRenewal()
+	old.fence = fence
+
+	wait, cancelWait := context.WithTimeout(ctx, 10*leaseTTL)
+	defer cancelWait()
+	nextLease, err := takeLease(wait, nextPool, "next")
+	if err != nil || nextLease.Epoch != oldLease.Epoch+1 {
+		t.Fatalf("the next manager gets epoch %d once the old lease expired: lease %+v, err %v", oldLease.Epoch+1, nextLease, err)
+	}
+	if fence.Context().Err() == nil {
+		t.Error("the next manager acquired the lease while the old manager's fence still let it send")
+	}
+	oldJournal.DeliverResults(old)
+	next := nextDelivers(t, nextPool)
+	if got := old.deliveries() + next; got != 1 || next != 1 {
+		t.Fatalf("approval result delivered %d times (old manager %d, next manager %d), want once by the next manager", got, old.deliveries(), next)
+	}
 }

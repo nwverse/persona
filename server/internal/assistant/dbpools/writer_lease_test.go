@@ -4,14 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
 )
 
 func TestWriterLeaseDiag(t *testing.T) {
@@ -104,22 +103,12 @@ func TestWriterLeaseAcquireLogsRetryAndSlowSuccess(t *testing.T) {
 // leaseTTL is a writer lease TTL short enough for a test to watch it lapse.
 const leaseTTL = 300 * time.Millisecond
 
-// twoManagerStores opens two pools on one new database, as two manager processes on the same store have them.
+// twoManagerStores opens two pools on one migrated database, as two manager processes on the same store have them.
 func twoManagerStores(t *testing.T) (*db.DB, *db.DB) {
 	t.Helper()
-	base := os.Getenv(dbtest.Env)
-	if base == "" {
-		t.Skip(dbtest.Env + " not set")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-	own, done, err := dbtest.Own(ctx, base)
-	if err != nil {
-		t.Fatalf("dbtest.Own: %v", err)
-	}
-	t.Cleanup(done)
+	url := pooltest.Migrated(t, db.ManagerSet, false)
 	open := func() *db.DB {
-		store, err := db.Open(ctx, own, db.ManagerSet)
+		store, err := db.Open(t.Context(), url, db.ManagerSet)
 		if err != nil {
 			t.Fatalf("db.Open: %v", err)
 		}

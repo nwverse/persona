@@ -3,7 +3,7 @@ package approvaldurable
 import (
 	"context"
 	"errors"
-	"os"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -12,10 +12,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
+	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -106,26 +106,9 @@ func (p *handoverPort) RetainDurableWaiting(context.Context, JournalEntry) (bool
 // it, so the next manager can neither take the lease nor deliver the same result again from the journal: the
 // conversation is told the result once.
 func TestJournalResultDeliveredOnceAcrossAStoppingManager(t *testing.T) {
-	base := os.Getenv(dbtest.Env)
-	if base == "" {
-		t.Skip(dbtest.Env + " not set")
-	}
+	oldPool, nextPool := twoManagerPools(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	own, done, err := dbtest.Own(ctx, base)
-	if err != nil {
-		t.Fatalf("dbtest.Own: %v", err)
-	}
-	t.Cleanup(done)
-	open := func() *db.DB {
-		pool, err := db.Open(ctx, own, db.ManagerSet)
-		if err != nil {
-			t.Fatalf("db.Open: %v", err)
-		}
-		t.Cleanup(pool.Close)
-		return pool
-	}
-	oldPool, nextPool := open(), open()
 	const ttl = 300 * time.Millisecond
 	takeLease := func(ctx context.Context, pool *db.DB, holder string) (*db.ManagerWriterLease, error) {
 		lease, err := dbpools.AcquireWriterLease(ctx, pool.AcquireManagerWriterLease, holder, ttl, 10*time.Millisecond, nil)
@@ -202,22 +185,12 @@ func TestJournalResultDeliveredOnceAcrossAStoppingManager(t *testing.T) {
 	}
 }
 
-// twoManagerPools opens two pools on one new database, as two manager processes on the same store have them.
+// twoManagerPools opens two pools on one migrated database, as two manager processes on the same store have them.
 func twoManagerPools(t *testing.T) (*db.DB, *db.DB) {
 	t.Helper()
-	base := os.Getenv(dbtest.Env)
-	if base == "" {
-		t.Skip(dbtest.Env + " not set")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-	own, done, err := dbtest.Own(ctx, base)
-	if err != nil {
-		t.Fatalf("dbtest.Own: %v", err)
-	}
-	t.Cleanup(done)
+	url := pooltest.Migrated(t, db.ManagerSet, false)
 	open := func() *db.DB {
-		pool, err := db.Open(ctx, own, db.ManagerSet)
+		pool, err := db.Open(t.Context(), url, db.ManagerSet)
 		if err != nil {
 			t.Fatalf("db.Open: %v", err)
 		}
@@ -357,5 +330,136 @@ func TestJournalDeliverResultsChecksTheLeaseFence(t *testing.T) {
 	}
 	if _, found, _ := flow.Find(p, ctx, func(a JournalEntry) bool { return a.ID == "ix_fenced" }); found {
 		t.Fatal("a delivered result stayed in the journal")
+	}
+}
+
+// flakySettings is managerSettings whose next settings write fails with the error failNext gave, once.
+type flakySettings struct {
+	managerSettings
+	mu   sync.Mutex
+	fail error
+}
+
+func (s *flakySettings) failNext(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fail = err
+}
+
+func (s *flakySettings) PutSetting(ctx context.Context, key string, v any) error {
+	s.mu.Lock()
+	err := s.fail
+	s.fail = nil
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return s.managerSettings.PutSetting(ctx, key, v)
+}
+
+// A result whose save fails for another reason than a lost lease (a busy pool, a dropped connection) stays in the book:
+// the manager, which still holds its lease, delivers it once, and retiring it leaves nothing behind that the next
+// manager would recover and report as an uncertain outcome.
+func TestJournalFinishedThatFailsToSaveStillDelivers(t *testing.T) {
+	pool, nextPool := twoManagerPools(t)
+	ctx := t.Context()
+	const ttl = 300 * time.Millisecond
+	lease, err := dbpools.AcquireWriterLease(ctx, pool.AcquireManagerWriterLease, "running", ttl, 10*time.Millisecond, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.SetWriterLease(lease)
+	run, stop := context.WithCancel(ctx)
+	stopRenewal, fence := dbpools.RenewWriterLease(run, pool.RenewManagerWriterLease, pool.ReclaimManagerWriterLease, lease, ttl, stop, t.Logf)
+	defer stopRenewal()
+	st := &flakySettings{managerSettings: managerSettings{pool: pool}}
+	p := newHandoverPort(t, nil, false)
+	p.SetStore(st)
+	p.lease = fence.Context
+
+	ix := proto.Interaction{ID: "ix_flaky_save", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, Summary: "Deploy change",
+		CreatedAt: time.Now().UTC().Truncate(time.Millisecond)}
+	var flow JournalFlow
+	if err := flow.Start(p, ctx, ix, time.Time{}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := flow.Applying(p, ctx, ix); err != nil {
+		t.Fatalf("Applying: %v", err)
+	}
+	st.failNext(errors.Join(db.ErrPoolSaturated, errors.New("connection reset")))
+	flow.Finished(p, ctx, ix, "approved", "Applied cleanly!", true)
+	flow.Sends.Wait()
+	flow.DeliverResults(p) // a later pass delivers nothing more
+
+	if got := p.deliveries(); len(got) != 1 || got[0].Status != "approved" || !strings.Contains(got[0].Result, "Applied cleanly!") {
+		t.Fatalf("the running manager delivered %+v after a save that failed once, want the approved result once", got)
+	}
+
+	stop()
+	stopRenewal()
+	if err := pool.ReleaseManagerWriterLease(ctx, lease); err != nil {
+		t.Fatal(err)
+	}
+	pool.SetWriterLease(nil)
+	nextLease, err := dbpools.AcquireWriterLease(ctx, nextPool.AcquireManagerWriterLease, "next", ttl, 10*time.Millisecond, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextPool.SetWriterLease(nextLease)
+	next := newHandoverPort(t, nextPool, false)
+	var nextJournal JournalFlow
+	nextJournal.Recover(next, ctx)
+	nextJournal.Sends.Wait()
+	if got := next.deliveries(); len(got) != 0 {
+		t.Errorf("the next manager delivered %+v for an approval already reported", got)
+	}
+}
+
+// The delivery passes may be waited for while a result finishes and starts one (a stopping manager's drain does so):
+// the race detector checks that this is safe.
+func TestJournalSendsAwaitedWhileAResultFinishes(t *testing.T) {
+	ctx := t.Context()
+	for i := range 200 {
+		p := newHandoverPort(t, nil, false)
+		ix := proto.Interaction{ID: fmt.Sprintf("ix_wait_%d", i), MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission,
+			Summary: "Deploy change", CreatedAt: time.Now().UTC().Truncate(time.Millisecond)}
+		var flow JournalFlow
+		if err := flow.Start(p, ctx, ix, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		var both sync.WaitGroup
+		both.Go(func() { flow.Finished(p, ctx, ix, "approved", "Applied!", true) })
+		both.Go(flow.Sends.Wait)
+		both.Wait()
+		flow.Sends.Wait()
+		if got := p.deliveries(); len(got) != 1 {
+			t.Fatalf("round %d: %d deliveries, want 1", i, len(got))
+		}
+	}
+}
+
+// Once the stop began, no delivery pass starts: a result that finishes then stays in the journal, durable, for the next
+// manager to deliver.
+func TestJournalSendsStartNoneOnceStopped(t *testing.T) {
+	p := newHandoverPort(t, nil, false)
+	ctx := t.Context()
+	ix := proto.Interaction{ID: "ix_after_stop", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, Summary: "Deploy change",
+		CreatedAt: time.Now().UTC().Truncate(time.Millisecond)}
+	var flow JournalFlow
+	if err := flow.Start(p, ctx, ix, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	flow.Sends.Stop()
+	flow.Finished(p, ctx, ix, "approved", "Applied!", true)
+	flow.Sends.Wait()
+	if got := p.deliveries(); len(got) != 0 {
+		t.Fatalf("delivered after the stop began: %+v", got)
+	}
+	var stored []JournalEntry
+	if _, err := p.MemStore().Setting(ctx, JournalSetting, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 1 || stored[0].Status != "approved" || !strings.Contains(stored[0].Result, "Applied!") {
+		t.Fatalf("the journal holds %+v, want the approved result for the next manager", stored)
 	}
 }

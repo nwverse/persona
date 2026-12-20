@@ -475,10 +475,9 @@ func TestWriterLeaseRenewalAfterExpiry(t *testing.T) {
 				tick := func() {
 					<-time.After(ttl / 3)
 					synctest.Wait()
-				}
-				tick()
+				} // the first round ran before startWriterLeaseRenewal returned
 				if got := attempts.Load(); got != 1 {
-					t.Fatalf("reclaim attempts = %d after first tick, want 1", got)
+					t.Fatalf("reclaim attempts = %d after the first renewal, want 1", got)
 				}
 				if tc.acquired {
 					if got := lost.Load(); got != 1 {

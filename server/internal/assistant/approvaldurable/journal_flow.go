@@ -80,7 +80,7 @@ type journalFlow struct {
 	Detached DetachedGrantBook // the continuation grant book
 	Journal  JournalBook       // the journal entry list and rules
 	Mu       sync.Mutex        // serializes the journal with the flags below
-	Sends    sync.WaitGroup    // the delivery passes started in the background; a stopping manager waits for them
+	Sends    sendGroup         // the delivery passes started in the background; a stopping manager stops and waits for them
 
 	Delivering bool
 	Again      bool
@@ -91,6 +91,62 @@ type journalFlow struct {
 	RecoveryDone  bool
 	RecoveryRetry bool
 	RecoverySeq   uint64
+}
+
+// sendGroup counts the delivery passes started in the background. Unlike a sync.WaitGroup, it may be waited for while
+// a pass starts (Wait waits for the passes started before it ended waiting), and once Stop began it starts no more: what
+// they would deliver stays in the durable journal for the next manager. The zero sendGroup is ready to use.
+type sendGroup struct {
+	mu      sync.Mutex
+	running int
+	idle    chan struct{} // closed when running drops to 0; nil while nobody waits
+	stopped bool
+}
+
+// Go runs pass in the background unless Stop began.
+func (g *sendGroup) Go(pass func()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stopped {
+		return
+	}
+	g.running++
+	go func() {
+		defer g.finished()
+		pass()
+	}()
+}
+
+func (g *sendGroup) finished() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.running--; g.running == 0 && g.idle != nil {
+		close(g.idle)
+		g.idle = nil
+	}
+}
+
+// Wait returns once no pass runs.
+func (g *sendGroup) Wait() {
+	g.mu.Lock()
+	if g.running == 0 {
+		g.mu.Unlock()
+		return
+	}
+	if g.idle == nil {
+		g.idle = make(chan struct{})
+	}
+	idle := g.idle
+	g.mu.Unlock()
+	<-idle
+}
+
+// Stop starts no more passes and waits for the ones running.
+func (g *sendGroup) Stop() {
+	g.mu.Lock()
+	g.stopped = true
+	g.mu.Unlock()
+	g.Wait()
 }
 
 // JournalFlow is the root package's name for the journal flow state. It is an
@@ -182,9 +238,10 @@ func (f *JournalFlow) Aborted(p JournalPort, ctx context.Context, ix proto.Inter
 }
 
 // Finished records a terminal result and, when recovery is not active, wakes the
-// delivery drain. A result the store refused (a manager that lost its writer
-// lease) is not delivered: the journal keeps what is durable, which the next
-// manager recovers.
+// delivery drain. A result the store refused because the manager lost its
+// writer lease is not delivered: the journal keeps what is durable, which the
+// next manager recovers. Any other failed save leaves the result in the book and
+// delivers it as before; the next save of the journal persists it.
 func (f *JournalFlow) Finished(p JournalPort, ctx context.Context, ix proto.Interaction, status, text string, finalized bool) JournalEntry {
 	createdAt, fingerprint, err := JournalOccurrence(ix)
 	if err != nil {
@@ -200,7 +257,7 @@ func (f *JournalFlow) Finished(p JournalPort, ctx context.Context, ix proto.Inte
 	if saveErr != nil {
 		p.Logf("save approval result %s: %v", ix.ID, saveErr)
 	}
-	deliver := !f.Recovering && saveErr == nil
+	deliver := !f.Recovering && !errors.Is(saveErr, db.ErrWriterLeaseLost)
 	f.Mu.Unlock()
 	if deliver {
 		f.Sends.Go(func() { f.DeliverResults(p) })

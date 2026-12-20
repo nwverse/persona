@@ -99,15 +99,26 @@ These were checked against the current code.
   and the hub edge's slot switch does not kill an old hub's manager that outlives that hub. So the lease can still
   lapse, or be lost, while the old process drains and holds machine connections; the send fence below is what keeps it
   from sending what its successor sends too (#35996).
-- **Send fence.** `dbpools.WriterLeaseFence` is the context the manager's outward sends run in. A renewal that succeeds
-  makes it sure of the lease for two thirds of the TTL from when that renewal began; it lapses when no renewal succeeds
-  in that time, and ends for good when the renewal ends (stop, the hold ran out, the lease was lost). Its last third is
-  the margin: a send under way sees its context end before a successor can acquire the expired lease.
-  - Approval result deliveries (`approvaldurable.JournalFlow.DeliverResults`) check it before every send and run
-    within it, and `sendRelay` refuses a relay once it ended: what is left stays in the journal and the relay queue for
-    the next manager.
-  - A result the store refuses to save (`JournalBook.Finished`, a lease already lost) is rolled back from memory and
-    never delivered, so the old process cannot report an outcome that contradicts the one its successor recovers.
+- **Send fence.** `dbpools.WriterLeaseFence` says whether the manager is still sure it alone holds the lease. Only a
+  renewal it timed itself makes it sure: `RenewWriterLease` renews once before it returns, so the acquisition's answer,
+  which may come late, counts for nothing. A renewal that succeeds makes it sure for two thirds of the TTL from when that
+  renewal began, by the monotonic and the wall clock both, checked on every `Context` call; it lapses when no renewal
+  succeeds in that time, and ends for good when the renewal ends (stop, the hold ran out, the lease was lost). Its last
+  third is the margin: a send under way sees its context end before a successor can acquire the expired lease. It
+  assumes the database's clock keeps pace with the manager's.
+  - `writerlease.Watch.Bind` ties a send's context to the fence, so a send under way ends with it. `sendRelay` runs the
+    node call within it and refuses once it ended; the relay drain runs within it and, when the fence ended before a
+    message went out, leaves the queue as it was. `deliverApprovalResult` runs within it, and a direct send the fence
+    refused is not queued instead. `approvaldurable.JournalFlow.DeliverResults` checks it before every result. What is
+    left stays in the journal and the relay queue for the next pass or the next manager.
+  - A result whose save the store refused because the lease was lost (`JournalBook.Finished`) is rolled back from memory
+    and never delivered, so the old process cannot report an outcome that contradicts the one its successor recovers.
+    After any other failed save (a busy pool, a dropped connection) the result stays in memory and is delivered within
+    the fence like any other, and the next save of the journal persists it.
+  - `drainInflight` stops the journal's background deliveries (`JournalFlow.Sends.Stop`): a result that finishes later
+    stays in the journal for the next manager.
+  - A forced takeover (`TakeoverManagerWriterLease`, tests only) is seen at the next renewal, up to a third of the TTL
+    later; the fence covers successors that acquire an expired or released lease.
 - **Lost lease.** A renewal or a fenced write that finds the lease lost stops the manager (`onLost`); the renewal ends
   the send fence first. A manager already stopping has nothing left for `onLost` to stop: there the fence is what holds.
 - **What the DB fence covers.** `checkWriterLeaseTx` locks the lease row `FOR KEY SHARE` inside the write transaction
@@ -120,7 +131,7 @@ These were checked against the current code.
 
   **It does not cover** the manager's other tables (`manager_outbox`, `held_operations`, urgent calls, which use their
   own CAS), or any external side effect: hub bus calls, node calls, extension RPC, model HTTP, SMTP. Of those, only
-  approval results and relays check the send fence.
+  approval results and relays run within the send fence.
 
 So the single writer holds today **by process order**, and only approval results and relays are fenced.
 

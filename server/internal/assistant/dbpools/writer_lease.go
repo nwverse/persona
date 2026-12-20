@@ -113,24 +113,33 @@ var (
 )
 
 // WriterLeaseFence says, as the context of a manager's outward sends (Context), whether the manager is still sure that it
-// alone holds its writer lease. A renewal that succeeds makes it sure for two thirds of the TTL from when that renewal
-// began; in the last third no other manager can acquire the lease yet, so a send under way sees its context end before
-// another manager can send the same thing. A lapse (no renewal succeeded in time) ends the current context, and a later
-// renewal that succeeds opens a new one; the end of the renewal (stop, the stop hold ran out, the lease was lost) ends it
-// for good. A nil fence is a manager without a writer lease: its context never ends.
+// alone holds its writer lease. Only a renewal it timed itself makes it sure: one that succeeds, for two thirds of the TTL
+// from when that renewal began, by this machine's monotonic clock and by its wall clock both. In the last third no other
+// manager can acquire the lease yet, so a send under way sees its context end before another manager can send the same
+// thing. Context checks both clocks each time, so a stretch that ran out while the machine was suspended, its clock was
+// stepped or the timer was late ends at once. A lapse ends the current context, and a later renewal that succeeds opens a
+// new one; the end of the renewal (stop, the stop hold ran out, the lease was lost) ends it for good. A nil fence is a
+// manager without a writer lease: its context never ends.
+//
+// The lease's expiry is set by the database's clock. The fence assumes that clock keeps pace with this machine's: a
+// database on another machine whose clock is stepped forward by more than a third of the TTL ends the lease early, before
+// the fence can see it.
 type WriterLeaseFence struct {
-	mu     sync.Mutex
-	ctx    context.Context
-	cancel context.CancelCauseFunc
-	until  time.Time   // the end of the stretch it is sure for
-	lapse  *time.Timer // ends ctx at until
-	ended  bool
+	mu        sync.Mutex
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	until     time.Time        // the end of the stretch it is sure for, by the monotonic clock
+	wallUntil time.Time        // the same end by the wall clock
+	lapse     *time.Timer      // ends ctx at the end of the stretch; nil before the first renewal
+	ended     bool             // the renewal ended: no stretch follows
+	wall      func() time.Time // the wall clock; nil: time.Now (tests step it)
 }
 
-func newWriterLeaseFence(from time.Time, sure time.Duration) *WriterLeaseFence {
-	f := &WriterLeaseFence{until: from.Add(sure)}
+// newWriterLeaseFence is a fence not yet sure: the renewal's first round makes it sure.
+func newWriterLeaseFence() *WriterLeaseFence {
+	f := &WriterLeaseFence{}
 	f.ctx, f.cancel = context.WithCancelCause(context.Background())
-	f.lapse = time.AfterFunc(time.Until(f.until), f.lapsed)
+	f.cancel(errWriterLeaseLapsed)
 	return f
 }
 
@@ -142,69 +151,99 @@ func (f *WriterLeaseFence) Context() context.Context {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if !f.sureLocked() {
+		f.cancel(errWriterLeaseLapsed) // nothing when it has ended already
+	}
 	return f.ctx
+}
+
+// sureLocked: the stretch has run out by neither clock. The caller holds f.mu.
+func (f *WriterLeaseFence) sureLocked() bool {
+	now := time.Now()
+	wall := now
+	if f.wall != nil {
+		wall = f.wall()
+	}
+	return now.Before(f.until) && wall.Round(0).Before(f.wallUntil)
 }
 
 func (f *WriterLeaseFence) lapsed() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if time.Now().Before(f.until) { // renewed meanwhile: the timer is armed again
-		return
+	if !f.sureLocked() { // otherwise renewed meanwhile: the timer is armed again
+		f.cancel(errWriterLeaseLapsed)
 	}
-	f.cancel(errWriterLeaseLapsed)
 }
 
-// extend makes the fence sure until from+sure, from being when the renewal that succeeded began.
+// extend makes the fence sure for sure from from, when the renewal that succeeded began.
 func (f *WriterLeaseFence) extend(from time.Time, sure time.Duration) {
-	until := from.Add(sure)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.ended || !until.After(f.until) || !until.After(time.Now()) {
+	if f.ended {
 		return
 	}
-	f.until = until
+	if until := from.Add(sure); until.After(f.until) {
+		f.until, f.wallUntil = until, from.Round(0).Add(sure)
+	}
+	if !f.sureLocked() { // a renewal slower than the stretch it gives
+		return
+	}
 	if f.ctx.Err() != nil {
 		f.ctx, f.cancel = context.WithCancelCause(context.Background())
 	}
-	f.lapse.Reset(time.Until(until))
+	left := min(time.Until(f.until), time.Until(f.wallUntil))
+	if f.lapse == nil {
+		f.lapse = time.AfterFunc(left, f.lapsed)
+	} else {
+		f.lapse.Reset(left)
+	}
 }
 
 func (f *WriterLeaseFence) end(cause error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !f.ended {
-		f.ended = true
-		f.lapse.Stop()
-		f.cancel(cause)
+	if f.ended {
+		return
 	}
+	f.ended = true
+	if f.lapse != nil {
+		f.lapse.Stop()
+	}
+	if f.ctx.Err() != nil { // lapsed before: its context says why it ended now
+		f.ctx, f.cancel = context.WithCancelCause(context.Background())
+	}
+	f.cancel(cause)
 }
 
 // RenewWriterLease keeps lease extended with renew every ttl/3 until the returned stop is called, and returns the
-// fence of the manager's outward sends. The end of ctx (the manager's run; one already ended starts it at once) does
-// not end the renewal: it goes on for at most WriterLeaseStopHold more, while the manager stops. A lease that expired
-// during a process pause is taken back with reclaim; a superseded or released one ends the fence and calls onLost so
-// the stale manager stops. The fence ends before stop returns or onLost is called, and once stop returned, the renewal
-// logs nothing more.
+// fence of the manager's outward sends. It renews once before it returns: the fence is sure from that renewal on, not
+// from the acquisition, whose answer may have come late. The end of ctx (the manager's run; one already ended starts it at
+// once) does not end the renewal: it goes on for at most WriterLeaseStopHold more, while the manager stops. A lease that
+// expired meanwhile or during a process pause is taken back with reclaim; a superseded or released one ends the fence and
+// calls onLost so the stale manager stops. The fence ends before stop returns or onLost is called, and once stop
+// returned, the renewal logs nothing more.
 func RenewWriterLease(ctx context.Context, renew, reclaim LeaseExtend, lease *db.ManagerWriterLease, ttl time.Duration, onLost func(), logf func(string, ...any)) (stop func(), fence *WriterLeaseFence) {
 	return renewWriterLease(ctx, renew, reclaim, lease, ttl, WriterLeaseStopHold, onLost, logf)
 }
 
 func renewWriterLease(ctx context.Context, renew, reclaim LeaseExtend, lease *db.ManagerWriterLease, ttl, hold time.Duration, onLost func(), logf func(string, ...any)) (func(), *WriterLeaseFence) {
-	interval := max(ttl/3, 50*time.Millisecond)
+	interval := max(ttl/3, time.Millisecond) // the fence's stretch (two thirds of the TTL) spans two renewals
 	timeout := min(interval, 5*time.Second)
 	slow := WriterLeaseSlowThreshold(ttl)
 	sure := ttl - ttl/3
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	fence := newWriterLeaseFence(time.Now(), sure) // renewal starts right after the lease was acquired
+	fence := newWriterLeaseFence()
 	renewCtx, cancel := context.WithCancel(context.WithoutCancel(db.Control(ctx)))
-	done := make(chan struct{})
+	done, first := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
 		defer cancel()
 		cause := errWriterLeaseStopped
 		defer func() { fence.end(cause) }()
+		firstDone := sync.OnceFunc(func() { close(first) })
+		defer firstDone()
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		var held *time.Timer
@@ -214,19 +253,21 @@ func renewWriterLease(ctx context.Context, renew, reclaim LeaseExtend, lease *db
 			}
 		}()
 		running, holding := ctx.Done(), (<-chan time.Time)(nil)
-		for {
-			select {
-			case <-renewCtx.Done():
-				return
-			case <-running: // the run ended: the hold starts, and stop ends it sooner
-				running, held = nil, time.NewTimer(hold)
-				holding = held.C
-				continue
-			case <-holding:
-				logf("writer lease (epoch %d): still stopping after %s; renewal ends, sends stop and the lease lapses", lease.Epoch, hold)
-				cause = fmt.Errorf("%w: still stopping after %s", db.ErrWriterLeaseLost, hold)
-				return
-			case <-t.C:
+		for again := false; ; again = true { // the first round right away
+			if again {
+				select {
+				case <-renewCtx.Done():
+					return
+				case <-running: // the run ended: the hold starts, and stop ends it sooner
+					running, held = nil, time.NewTimer(hold)
+					holding = held.C
+					continue
+				case <-holding:
+					logf("writer lease (epoch %d): still stopping after %s; renewal ends, sends stop and the lease lapses", lease.Epoch, hold)
+					cause = fmt.Errorf("%w: still stopping after %s", db.ErrWriterLeaseLost, hold)
+					return
+				case <-t.C:
+				}
 			}
 			var timing db.WriterLeaseTiming
 			timedCtx := db.WithWriterLeaseTiming(renewCtx, &timing)
@@ -246,6 +287,7 @@ func renewWriterLease(ctx context.Context, renew, reclaim LeaseExtend, lease *db
 			}
 			if err == nil {
 				fence.extend(start, sure)
+				firstDone()
 				continue
 			}
 			if renewCtx.Err() != nil {
@@ -261,8 +303,10 @@ func renewWriterLease(ctx context.Context, renew, reclaim LeaseExtend, lease *db
 				return
 			}
 			logf("writer lease renew failed (epoch %d, %s): %v", lease.Epoch, WriterLeaseDiag(&timing, err, total), err)
+			firstDone()
 		}
 	}()
+	<-first
 	return func() {
 		cancel()
 		<-done

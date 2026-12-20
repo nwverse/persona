@@ -2,6 +2,7 @@ package writerlease
 
 import (
 	"context"
+	"errors"
 	"testing"
 )
 
@@ -51,5 +52,48 @@ func TestWatchHeld(t *testing.T) {
 	w.SetFence(nil)
 	if w.Held().Done() != nil {
 		t.Fatal("SetFence(nil) kept the fence")
+	}
+}
+
+// A bound context ends with the fence's cause when the fence ends, also while a send runs in it; one bound after the
+// fence ended is ended already; done ends it and lets go of the fence; without a fence it ends only with its parent.
+func TestWatchBind(t *testing.T) {
+	var w Watch
+	free, done := w.Bind(t.Context())
+	if free.Err() != nil {
+		t.Fatal("a context bound without a fence ended")
+	}
+	done()
+	if free.Err() == nil {
+		t.Fatal("done did not end the bound context")
+	}
+
+	held, end := context.WithCancelCause(t.Context())
+	w.SetFence(fence{held})
+	sending, done := w.Bind(t.Context())
+	defer done()
+	if sending.Err() != nil {
+		t.Fatal("a context bound to a live fence ended")
+	}
+	lost := errors.New("writer lease lost")
+	end(lost)
+	<-sending.Done()
+	if !errors.Is(context.Cause(sending), lost) {
+		t.Fatalf("the bound context's cause %v, want the fence's %v", context.Cause(sending), lost)
+	}
+	late, lateDone := w.Bind(t.Context())
+	defer lateDone()
+	if !errors.Is(context.Cause(late), lost) {
+		t.Fatalf("a context bound after the fence ended: %v, want it ended with the fence's cause", context.Cause(late))
+	}
+
+	again, endAgain := context.WithCancel(t.Context())
+	defer endAgain()
+	w.SetFence(fence{again})
+	kept, keptDone := w.Bind(t.Context())
+	keptDone()
+	endAgain()
+	if !errors.Is(context.Cause(kept), context.Canceled) {
+		t.Fatalf("a context that let go of its fence ended with %v, want only its own end", context.Cause(kept))
 	}
 }
