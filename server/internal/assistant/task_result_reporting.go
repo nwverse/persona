@@ -340,10 +340,16 @@ func (s *Service) taskResultRoutes() {
 			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-tasks.result_id_required"))
 			return
 		}
-		if !s.todosReadable(r.Context(), w) {
+		ctx, leave, ok := s.tasks.turns.judging.Track(r.Context(), r.PathValue("id")) // the drain waits for it, as done-check
+		if !ok {
+			apierr.Write(w, http.StatusServiceUnavailable, errors.New("todos service unavailable")) // stopped for good (stopTasks)
 			return
 		}
-		out, err := s.requestTaskResult(r.Context(), r.PathValue("id"), in.ResultID)
+		defer leave()
+		if !s.todosReadable(ctx, w) {
+			return
+		}
+		out, err := s.requestTaskResult(ctx, r.PathValue("id"), in.ResultID)
 		switch {
 		case errors.Is(err, db.ErrTodoNotFound):
 			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-todos.not_found"))

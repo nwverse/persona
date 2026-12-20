@@ -319,7 +319,7 @@ func (s *Service) sendsSettle(ctx context.Context, key [2]string, id string, don
 	s.tasks.mu.Unlock()
 	s.saveSendsOut(ctx)
 	if followed && (ended || look) {
-		go s.taskTurnSettled(context.WithoutCancel(ctx), mid, sid)
+		s.tasks.turns.judging.Go(context.WithoutCancel(ctx), "", func(ctx context.Context) { s.taskTurnSettled(ctx, mid, sid) })
 	}
 }
 

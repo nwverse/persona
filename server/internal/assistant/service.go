@@ -473,8 +473,8 @@ type Service struct {
 	// noBackground: there is no background supervisor whatever the setting says, so the main conversation gets its
 	// own tasks' signals. Only the tests of what the main conversation's own supervision does set it; the hub never does.
 	noBackground bool
-	// briefsOptional: task_plan takes a task without done_when / expect_minutes (briefRequired). Only the tests of
-	// what a plan does once it exists set it; the hub never does.
+	// briefsOptional: task_plan takes a task without done_when / expect_minutes (briefRequiredForPolicy). Only the
+	// tests of what a plan does once it exists set it; the hub never does.
 	briefsOptional bool
 	// asideComp is the side chats (internal/assistant/aside), made on first use by asides() (aside_policy.go).
 	asideComp asideRef
@@ -1785,8 +1785,9 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 		s.availability().AvailTurnEnded(ctx, r.MachineID, r.SessionID, time.Now()) // an assistant conversation's round (availability/availability.go)
 		s.viewsComp().PageTurnEnded(r.MachineID, r.SessionID, time.Now())          // the taps on pages it took up are answered (views/pages_actions.go)
 		s.scheduleTaskTurnSettle(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
-		// A review's reviewer answered (supervise_autoreview.go, agents_session_review.go).
-		go s.autoReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
+		// A review's reviewer answered (supervise_autoreview.go, agents_session_review.go): task supervision's, ended by
+		// the stop as the rest of it (stopTasks).
+		s.tasks.turns.judging.Go(context.WithoutCancel(ctx), "", func(ctx context.Context) { s.autoReviewTurnEnded(ctx, r.MachineID, r.SessionID) })
 		go s.sessionReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		go s.workTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)    // its triage (agents_work_turns.go)
 		go s.channelTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID) // a channel's answer, the sync mirror

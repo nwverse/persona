@@ -850,7 +850,7 @@ func (s *Service) advanceFromLastReplies(ctx context.Context, t Todo) {
 			t = cur
 		}
 		if s.advanceTaskReplyAt(ctx, t, m.ID, a.SessionID, text, replyAt) {
-			s.tasks.turns.judging.Go(ctx, t.ID, func(context.Context) { s.askAcceptance(t, m.ID, a.SessionID, text) }) // deployed: verified, by the supervising assistant or the owner
+			s.tasks.turns.judging.Go(ctx, t.ID, func(ctx context.Context) { s.askAcceptance(ctx, t, m.ID, a.SessionID, text) }) // deployed: verified, by the supervising assistant or the owner
 		}
 	}
 }

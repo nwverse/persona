@@ -552,9 +552,36 @@ type supervisionStore interface {
 
 var _ supervisionStore = (*db.DB)(nil)
 
+// supervisionDB is the ledgers' store through the gate of task supervision's writes (roundbind.Judging.Write): a
+// service stopped for good writes no ledger, whatever context its caller has (stopTasks).
 func (s *Service) supervisionDB() supervisionStore {
-	st, _ := s.store().(supervisionStore)
-	return st
+	if st, ok := s.store().(supervisionStore); ok {
+		return gatedSupervision{st, &s.tasks.turns.judging}
+	}
+	return nil
+}
+
+type gatedSupervision struct {
+	supervisionStore
+	gate *roundbind.Judging
+}
+
+func (g gatedSupervision) PutTodoSupervision(ctx context.Context, r db.TodoSupervisionRow) error {
+	return g.gate.Write(ctx, func(ctx context.Context) error { return g.supervisionStore.PutTodoSupervision(ctx, r) })
+}
+
+func (g gatedSupervision) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, notice *db.FeedRow, expected db.TodoReviewGuard, guard func() error) (row *db.TodoRow, ok bool, err error) {
+	err = g.gate.Write(ctx, func(ctx context.Context) (err error) {
+		row, ok, err = g.supervisionStore.ReviewTodo(ctx, id, reason, accepted, at, ledger, notice, expected, guard)
+		return err
+	})
+	return row, ok, err
+}
+
+func (g gatedSupervision) LinkTodoReviewer(ctx context.Context, todoID, machineID, sessionID, title, cwd, agent, via string, at time.Time) error {
+	return g.gate.Write(ctx, func(ctx context.Context) error {
+		return g.supervisionStore.LinkTodoReviewer(ctx, todoID, machineID, sessionID, title, cwd, agent, via, at)
+	})
 }
 func supervisionFromRow(r db.TodoSupervisionRow) *Supervision {
 	if v := decodeSupervision(r); v != nil {

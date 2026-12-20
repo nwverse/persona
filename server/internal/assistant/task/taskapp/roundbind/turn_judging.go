@@ -148,6 +148,18 @@ func (j *Judging) Enter(todo string) bool {
 	return true
 }
 
+// Write is the gate of every store write of task supervision: once Stop was called it writes nothing and says
+// ErrStopped, whatever ctx the caller has. Until then write runs counted, so that Wait waits for it: a write begun
+// before the stop lands before the drain ends (half of a change is never left for the next service), none after it.
+// ctx is the caller's: a path that must not outlast the stop has one from Track, Go, Ctx or Detach.
+func (j *Judging) Write(ctx context.Context, write func(context.Context) error) error {
+	if !j.Enter("") {
+		return ErrStopped
+	}
+	defer j.Add("", -1)
+	return write(ctx)
+}
+
 // Go runs f on a goroutine of its own, counted as a turn end of task todo being handled, with ctx as Track gives it,
 // unless Stop was called: then it runs nothing and says false.
 func (j *Judging) Go(ctx context.Context, todo string, f func(context.Context)) bool {

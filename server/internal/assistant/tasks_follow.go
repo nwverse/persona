@@ -826,8 +826,15 @@ func taskReportedDoneProgress(t Todo) bool {
 }
 
 // settleTurnReporting additionally reports an unreachable agent read, the one settleLater reason that has no other
-// wake guaranteed. Existing callers keep the turnSettle-only wrapper above.
+// wake guaranteed. Existing callers keep the turnSettle-only wrapper above. Whoever calls it (a settle timer, a
+// goroutine of a turn's end), it is task supervision's from its first read on: refused once stopped for good, and
+// counted with a context the stop ends before it asks a node or writes anything (stopTasks).
 func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard string, unreachable *bool) turnSettle {
+	ctx, left, ok := s.tasks.turns.judging.Track(ctx, "")
+	if !ok {
+		return settleLater
+	}
+	defer left()
 	if s.meetingTurnNow(machine, sid) {
 		return settleRefused // a meeting's batch: never the task's progress, report or completion (meeting_turns.go)
 	}
@@ -1299,7 +1306,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	s.observeTaskSoftFail(cctx, t, last, items, false, skipZero)
 	s.taskNoticeOf(cctx, t, name, "done", "", clipMarkdown(text, 1500), 0, files)
 	if s.advanceTaskReplyAt(cctx, t, last.MachineID, last.SessionID, text, replyAt) {
-		s.tasks.turns.judging.Go(ctx, t.ID, func(context.Context) { s.askAcceptance(t, last.MachineID, last.SessionID, text) }) // verified, by the supervising assistant or the user (acceptance.go)
+		s.tasks.turns.judging.Go(ctx, t.ID, func(ctx context.Context) { s.askAcceptance(ctx, t, last.MachineID, last.SessionID, text) }) // verified, by the supervising assistant or the user (acceptance.go)
 	}
 	s.taskReport(t, reportDone, name, [2]string{last.MachineID, last.SessionID}, text, nil)
 	s.autoFinishTask(t, since, worked) // the work may be finished: then the todo is done (done.go)

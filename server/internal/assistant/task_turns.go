@@ -470,25 +470,28 @@ func (s *Service) turnsLoadLocked(ctx context.Context, persistFresh bool) bool {
 	b.doc, b.loaded = doc, true
 	s.restoreQuietTurns(doc.Turns)
 	if fresh && persistFresh && st != nil { // since when it is kept must outlive this manager
-		if err := st.PutSetting(ctx, taskTurnsKey, b.doc); err != nil {
-			s.logf("task turns: %v", err)
-		}
+		_ = s.saveTurnsLocked(ctx)
 	}
 	return true
 }
 
-// saveTurnsLocked writes the ledger, unless it was not read again since a write of it failed (storeTurnsLocked); b.mu is held.
+// saveTurnsLocked writes the ledger, unless it was not read again since a write of it failed (storeTurnsLocked); b.mu
+// is held. The ledger is written whole, so a service stopped for good must write none of it: its copy may be older
+// than the next service's, whose turns it would wipe out. It writes through the gate of task supervision's writes
+// (roundbind.Judging.Write), which refuses it then.
 func (s *Service) saveTurnsLocked(ctx context.Context) error {
 	if !s.tasks.turns.loaded {
 		return errors.New("task turns: not read again since a write failed")
 	}
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, taskTurnsKey, s.tasks.turns.doc); err != nil {
-			s.logf("task turns: %v", err)
-			return err
-		}
+	st := s.store()
+	if st == nil {
+		return nil
 	}
-	return nil
+	err := s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { return st.PutSetting(ctx, taskTurnsKey, s.tasks.turns.doc) })
+	if err != nil {
+		s.logf("task turns: %v", err)
+	}
+	return err
 }
 
 // pruneTurns takes the turns of todos closed or gone off the ledger (the sweep, each tick; a write only when there is

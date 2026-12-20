@@ -241,6 +241,7 @@ func (s *Service) drainInflight(timeout time.Duration) bool {
 		wg.Go(s.waitInboxTaskTerminal)
 		wg.Go(s.tasks.turns.judging.Wait) // the turn ends being judged: none writes after the next service has read the store
 		wg.Go(s.tasks.turns.recover.Wait)
+		wg.Go(func() { waitTaskTimers(s) }) // the receipt rechecks and settle timers under way, once stopTasks disarmed them
 		wg.Wait()
 		close(done)
 	}()
