@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"path"
 	"strings"
 	"testing"
@@ -136,7 +137,8 @@ func TestStallRecoveryRelayAndRadar(t *testing.T) {
 				}
 				return json.RawMessage(`{"ok":true}`), nil
 			}}
-			svc := assistant.New(assistant.Options{Hub: hub, Devices: dev, Store: func() assistant.Store { return store }, Logf: t.Logf})
+			// Publishing a decision schedules a direction sync that can outlive the subtest.
+			svc := assistant.New(assistant.Options{Hub: hub, Devices: dev, Store: func() assistant.Store { return store }, Logf: log.Printf})
 			defer svc.Close()
 			svc.SetAutopullNow(func() time.Time { return dev.now })
 			if guard {
