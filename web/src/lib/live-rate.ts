@@ -4,7 +4,16 @@
 // advertises the `machines_live_rate` feature flag; older hubs and unsupported nodes
 // degrade cleanly without console errors.
 import { useEffect, useState } from "react";
-import { api, ApiError, isAbort } from "./api";
+import { api, ApiError, isAbort, isAppTooOld, onClientCompatRefusal } from "./api";
+import {
+  currentHeaders,
+  defaultManager,
+  MANAGER_HEADER,
+  ownerHeaders,
+  useChosenManager,
+  useKnownDefault,
+  useShownManager,
+} from "./manager-choice";
 import { useStore } from "./store";
 import { formatTokens, UNKNOWN_LAUNCHER } from "./tokens";
 import { documentPage, visiblePoll } from "./visible-poll";
@@ -76,6 +85,8 @@ export interface LiveRateOptions extends LiveRateFilterOptions {
   enabled?: boolean;
   /** Poll interval in milliseconds while visible (defaults to 5 s, matching node 5 s buckets). */
   pollMs?: number;
+  /** Owning manager for a machine-scoped read (undefined: default manager when `machine` is set, or the shown assistant for fleet reads). */
+  manager?: string;
 }
 
 export interface LiveRateResult {
@@ -150,12 +161,23 @@ export function formatRateAxis(v: number): string {
 
 /** Polls GET /api/v1/machines/live-rate while visible, gated on the hub's `machines_live_rate` feature flag. */
 export function useLiveRate(options: LiveRateOptions = {}): LiveRateResult {
-  const { window = "3m", machine = null, model = null, launcher = null, enabled = true, pollMs = 5_000 } = options;
+  const { window = "3m", machine = null, manager, model = null, launcher = null, enabled = true, pollMs = 5_000 } = options;
   const featureEnabled = useStore((st) => st.features.includes(LIVE_RATE_FEATURE));
+  const storeMachineManager = useStore((st) => (machine ? st.machines?.find((m) => m.id === machine)?.manager : undefined));
+  const shown = useShownManager();
+  // Subscribe to chosen and roster-default changes so request headers stay current even if targetManager stays fixed.
+  useChosenManager();
+  const knownDefault = useKnownDefault();
+  const defaultMgr = knownDefault || defaultManager();
+  const explicitOwner = Boolean(machine || manager !== undefined);
+  const resolvedOwner = manager ?? storeMachineManager;
+  const targetManager = explicitOwner ? (resolvedOwner || defaultMgr) : shown;
+  const headers = explicitOwner ? ownerHeaders(resolvedOwner) : currentHeaders();
+  const managerHeader = headers?.[MANAGER_HEADER] ?? "";
   const active = featureEnabled && enabled;
-  // Reset accepted data when machine/model/launcher scope changes, while keeping the previous window's
-  // frame visible during a 3m/10m/30m switch so the chart updates smoothly without flashing blank.
-  const scope = JSON.stringify([machine, model, launcher]);
+  // Reset accepted data when target manager or machine/model/launcher scope changes, while keeping the previous
+  // window's frame visible during a 3m/10m/30m switch so the chart updates smoothly without flashing blank.
+  const scope = JSON.stringify([targetManager, machine, model, launcher]);
   const [accepted, setAccepted] = useState<{ scope: string; report: LiveRateReport } | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -164,37 +186,57 @@ export function useLiveRate(options: LiveRateOptions = {}): LiveRateResult {
     let dead = false;
     let gone = false;
     let ctrl: AbortController | null = null;
+    let stopPoll: (() => void) | undefined;
+    const stopNow = () => {
+      gone = true;
+      ctrl?.abort();
+      stopPoll?.();
+      stopPoll = undefined;
+    };
     const path = liveRatePath({ window, machine, model, launcher });
+    const reqHeaders = managerHeader ? { [MANAGER_HEADER]: managerHeader } : undefined;
 
     const load = async () => {
-      if (dead || gone) return;
+      if (dead || gone || isAppTooOld()) {
+        if (isAppTooOld()) stopNow();
+        return;
+      }
       ctrl?.abort();
       const request = new AbortController();
       ctrl = request;
       const isCurrent = () => !dead && ctrl === request && !request.signal.aborted;
       setLoading(true);
       try {
-        const res = await api<LiveRateReport>(path, { signal: request.signal });
+        const res = await api<LiveRateReport>(
+          path,
+          reqHeaders ? { signal: request.signal, headers: reqHeaders } : { signal: request.signal },
+        );
         if (!isCurrent() || !res || typeof res !== "object") return;
         setAccepted({ scope, report: normalizeLiveRateReport(res) });
       } catch (e) {
         if (!isCurrent() || isAbort(e)) return;
         if (e instanceof ApiError && e.status === 404) {
-          gone = true;
+          stopNow();
           setAccepted((old) => (old?.scope === scope ? null : old));
+        } else if (isAppTooOld() || (e instanceof ApiError && e.code === "app_too_old")) {
+          stopNow();
         }
       } finally {
         if (isCurrent()) setLoading(false);
       }
     };
 
-    const stop = visiblePoll(() => void load(), pollMs, documentPage);
+    const offCompat = onClientCompatRefusal((refusal) => {
+      if (refusal.code === "app_too_old") stopNow();
+    });
+    if (!isAppTooOld()) stopPoll = visiblePoll(() => void load(), pollMs, documentPage);
     return () => {
       dead = true;
       ctrl?.abort();
-      stop();
+      offCompat();
+      stopPoll?.();
     };
-  }, [active, window, machine, model, launcher, scope, pollMs]);
+  }, [active, window, machine, model, launcher, scope, pollMs, managerHeader]);
 
   const report = active && accepted?.scope === scope ? accepted.report : null;
   return {
