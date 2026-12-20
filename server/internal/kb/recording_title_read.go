@@ -38,8 +38,8 @@ func PromptMeta(kind string, raw []byte) []byte {
 	if kind != KindRecording {
 		return raw
 	}
-	var r Recording
-	if json.Unmarshal(raw, &r) != nil || r.DateOnly() == "" {
+	r := dateOnlyRecording(raw)
+	if r == nil {
 		return raw
 	}
 	var fields map[string]json.RawMessage
@@ -49,7 +49,7 @@ func PromptMeta(kind string, raw []byte) []byte {
 	delete(fields, "started_at")
 	delete(fields, "ended_at")
 	fields["date_only"], _ = json.Marshal(r.DateOnly())
-	out, err := json.Marshal(fields)
+	out, err := json.MarshalIndent(fields, "", "  ")
 	if err != nil {
 		return raw
 	}

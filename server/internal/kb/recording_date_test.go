@@ -75,13 +75,24 @@ func TestImportedMinutesPrecision(t *testing.T) {
 			if !strings.Contains(d.Recent, day) || strings.Contains(d.Recent, "old clock") {
 				t.Fatalf("legacy header: %s", d.Recent)
 			}
+			for _, query := range []string{"old clock", "started_at"} {
+				if hits := e.SearchKind(query, KindRecording, false, 10); len(hits) != 0 {
+					t.Fatalf("search exposed a placeholder for %q: %+v", query, hits)
+				}
+				if matches := e.Matches(KindRecording, id, query, 10); len(matches) != 0 {
+					t.Fatalf("matching lines exposed a placeholder for %q: %+v", query, matches)
+				}
+			}
+			if matches := e.Matches(KindRecording, id, "date_only", 10); len(matches) == 0 {
+				t.Fatal("missing searchable calendar date")
+			}
 			var fields map[string]json.RawMessage
 			if err := json.Unmarshal(d.Minutes, &fields); err != nil || fields["start"] != nil || fields["end"] != nil ||
 				string(fields["future"]) != "true" || string(fields["when"]) != `"2026-12-10"` {
 				t.Fatalf("legacy detail: %s, %v", d.Minutes, err)
 			}
 			prompt := string(PromptMeta(KindRecording, d.Meta))
-			if strings.Contains(prompt, "started_at") || !strings.Contains(prompt, `"date_only":"2026-12-10"`) || !strings.Contains(string(d.Meta), "started_at") {
+			if strings.Contains(prompt, "started_at") || !strings.Contains(prompt, `"date_only": "2026-12-10"`) || !strings.Contains(string(d.Meta), "started_at") {
 				t.Fatalf("prompt: %s, detail: %s", prompt, d.Meta)
 			}
 			if raw, err := os.ReadFile(path); err != nil || string(raw) != string(legacy) {
