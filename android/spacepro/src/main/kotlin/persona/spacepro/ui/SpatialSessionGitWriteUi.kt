@@ -32,6 +32,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
@@ -79,8 +80,18 @@ internal fun SpatialGitPillButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     tone: SpatialGitButtonTone = SpatialGitButtonTone.Neutral,
+    selected: Boolean? = null,
 ) {
     val palette = LocalSpatialPalette.current
+    val selectedStateLabel = stringResource(R.string.spacepro_state_selected)
+    val selectionSemantics = if (selected != null) {
+        Modifier.semantics {
+            this.selected = selected
+            if (selected) stateDescription = selectedStateLabel
+        }
+    } else {
+        Modifier
+    }
     if (enabled) {
         val containerColor = when (tone) {
             SpatialGitButtonTone.Neutral -> palette.controlFill
@@ -97,7 +108,7 @@ internal fun SpatialGitPillButton(
         Button(
             onClick = onClick,
             size = ButtonDefaults.Regular,
-            modifier = modifier.spatialCompactHitTarget(),
+            modifier = modifier.spatialCompactHitTarget().then(selectionSemantics),
             colors = ButtonDefaults.buttonColors(
                 containerColor = containerColor,
                 contentColor = contentColor,
@@ -115,6 +126,10 @@ internal fun SpatialGitPillButton(
                 .semantics(mergeDescendants = true) {
                     role = Role.Button
                     disabled()
+                    if (selected != null) {
+                        this.selected = selected
+                        if (selected) stateDescription = selectedStateLabel
+                    }
                 }
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             contentAlignment = Alignment.Center,

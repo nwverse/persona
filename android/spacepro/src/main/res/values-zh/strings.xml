@@ -1043,4 +1043,7 @@
     <string name="spacepro_worktree_err_rename_uncertain">无法确认重命名是否生效，请刷新工作树列表确认。</string>
     <string name="spacepro_worktree_err_delete_uncertain">无法确认删除是否完成，请点击“检查状态”安全核验。</string>
     <string name="spacepro_worktree_err_unavailable">当前无法对此电脑执行工作树操作。</string>
+    <string name="spacepro_worktree_unconfirmed_delete">未确认的删除</string>
+    <string name="spacepro_state_on">已开启</string>
+    <string name="spacepro_state_off">已关闭</string>
 </resources>

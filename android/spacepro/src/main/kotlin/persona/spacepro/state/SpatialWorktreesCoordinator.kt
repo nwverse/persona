@@ -177,22 +177,42 @@ object SpatialWorktreeModel {
         }
     }
 
-    /** Slugifies a branch name into a clean checkout folder leaf. */
+    /**
+     * Slugifies a branch name into a clean checkout folder leaf matching node `WorktreeSlug`
+     * (`server/internal/herdr/worktrees.go`) and web (`web/src/lib/worktree.ts`): every run of
+     * non-ASCII-alphanumeric characters collapses to one `-`, trimmed at both ends, capped at
+     * 64 ASCII chars, and re-trimmed so no trailing `-` or split surrogate pair can ever occur.
+     */
     fun slugifyBranch(branch: String): String {
-        val trimmed = branch.trim()
-        if (trimmed.isEmpty()) return ""
-        val out = StringBuilder(trimmed.length)
-        var lastDash = false
-        for (ch in trimmed) {
-            if (ch.isLetterOrDigit() || ch == '_' || ch == '.') {
-                out.append(ch.lowercaseChar())
-                lastDash = false
-            } else if (!lastDash && out.isNotEmpty()) {
-                out.append('-')
-                lastDash = true
+        val raw = branch.trim()
+            .lowercase(java.util.Locale.ROOT)
+            .replace(NON_ASCII_ALNUM_REGEX, "-")
+            .trim('-')
+        if (raw.isEmpty()) return ""
+        return raw.take(64).trimEnd('-')
+    }
+
+    private val NON_ASCII_ALNUM_REGEX = Regex("[^a-z0-9]+")
+
+    /**
+     * Returns dispatched deletion sessions for [machineId] whose worktree row has already vanished
+     * from [workspaces] before confirmation completed, keeping the reconcile/dismiss surface reachable.
+     */
+    fun orphanedDispatchedDeletes(
+        machineId: String,
+        workspaces: List<AgentWorkspace>,
+        mutations: Map<String, SpatialWorktreeMutationSession>,
+    ): List<SpatialWorktreeMutationSession> {
+        if (mutations.isEmpty()) return emptyList()
+        val liveKeys = workspaces.mapTo(HashSet(workspaces.size)) { targetOf(it).key }
+        return mutations.values
+            .filter {
+                it.target.machineId == machineId &&
+                    it.dispatched &&
+                    it.phase != SpatialWorktreeMutationPhase.Removed &&
+                    it.target.key !in liveKeys
             }
-        }
-        return out.toString().trim('-', '.').take(64)
+            .sortedBy { it.target.label.lowercase(java.util.Locale.ROOT) }
     }
 
     fun suggestedPath(base: String, branch: String): String {
@@ -588,6 +608,23 @@ internal class SpatialWorktreesCoordinator(
                 error = null,
             )
         }
+        if (catalog.complete) {
+            val liveKeys = catalog.workspaces.mapTo(HashSet(catalog.workspaces.size)) {
+                SpatialWorktreeModel.targetOf(it).key
+            }
+            state.update { ui ->
+                val pruned = ui.worktrees.mutationByTargetKey.filterValues { session ->
+                    !(session.target.machineId == machineId &&
+                        session.phase == SpatialWorktreeMutationPhase.Removed &&
+                        session.target.key !in liveKeys)
+                }
+                if (pruned.size == ui.worktrees.mutationByTargetKey.size) {
+                    ui
+                } else {
+                    ui.copy(worktrees = ui.worktrees.copy(mutationByTargetKey = pruned))
+                }
+            }
+        }
     }
 
     private fun ensureAccess(
@@ -600,26 +637,34 @@ internal class SpatialWorktreesCoordinator(
         val worktreesApi = service.worktrees
         synchronized(hubStorageLock) {
             if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== connection) return
-            val existingAccess = state.value.worktrees.machine(machineId).access
+            val machineState = state.value.worktrees.machine(machineId)
             if (worktreesApi == null) {
-                updateMachine(machineId) { it.copy(access = SpatialWorktreeAccess.ReadOnly) }
+                updateMachine(machineId) {
+                    it.copy(access = SpatialWorktreeAccess.ReadOnly, accessProbeFailed = false)
+                }
                 return
             }
-            if (existingAccess != SpatialWorktreeAccess.Checking || accessJobs[machineId]?.isActive == true) return
+            val shouldProbe = machineState.access == SpatialWorktreeAccess.Checking || machineState.accessProbeFailed
+            if (!shouldProbe || accessJobs[machineId]?.isActive == true) return
         }
         val job = scope.launch(Dispatchers.IO) {
+            var probeFailed = false
             val full = try {
                 worktreesApi?.fullAccess(machineId) == true
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
+                probeFailed = true
                 false
             }
             synchronized(hubStorageLock) {
                 if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== connection) return@launch
                 accessJobs.remove(machineId)
                 updateMachine(machineId) {
-                    it.copy(access = if (full) SpatialWorktreeAccess.Full else SpatialWorktreeAccess.ReadOnly)
+                    it.copy(
+                        access = if (full) SpatialWorktreeAccess.Full else SpatialWorktreeAccess.ReadOnly,
+                        accessProbeFailed = probeFailed,
+                    )
                 }
             }
         }
@@ -1054,15 +1099,36 @@ internal class SpatialWorktreesCoordinator(
                 access = machineState.access,
                 demoMode = activeDemoHubLocked() != null && activeLiveConnectionLocked() == null,
             )
-            if (!gate.canCreate) return
             val isRetry = session.operationId != null &&
                 session.lockedRequest != null &&
                 session.phase in setOf(SpatialWorktreeCreatePhase.Pending, SpatialWorktreeCreatePhase.Unknown)
+            if (!gate.canCreate) {
+                updateCreateSession(sourceKey) { cur ->
+                    if (isRetry) {
+                        // Never unlock a locked create intent on gate refusal without a failed/unreached receipt.
+                        cur.copy(
+                            phase = SpatialWorktreeCreatePhase.Unknown,
+                            errorKind = SpatialWorktreeErrorKind.Unavailable,
+                            error = null,
+                        )
+                    } else {
+                        cur.copy(
+                            phase = SpatialWorktreeCreatePhase.Refused,
+                            errorKind = SpatialWorktreeErrorKind.Unavailable,
+                            error = null,
+                        )
+                    }
+                }
+                return
+            }
             if (isRetry) {
                 opId = session.operationId
                 request = session.lockedRequest
                 retry = true
             } else {
+                if (session.phase !in setOf(SpatialWorktreeCreatePhase.Ready, SpatialWorktreeCreatePhase.Refused)) {
+                    return
+                }
                 val prepare = session.prepare ?: return
                 when (val built = SpatialWorktreeModel.buildCreateRequest(target, session.draft, prepare)) {
                     is SpatialWorktreeBuildResult.Ready -> {
@@ -1164,8 +1230,23 @@ internal class SpatialWorktreesCoordinator(
         if (api == null) {
             synchronized(hubStorageLock) {
                 if (currentGenLocked() != hubGen) return
-                updateCreateSession(sourceKey) {
-                    it.copy(phase = SpatialWorktreeCreatePhase.Refused, operationId = null, lockedRequest = null)
+                updateCreateSession(sourceKey) { cur ->
+                    if (retry) {
+                        // Preserve locked operationId & request across transient API unavailability.
+                        cur.copy(
+                            phase = SpatialWorktreeCreatePhase.Unknown,
+                            errorKind = SpatialWorktreeErrorKind.Unavailable,
+                            error = null,
+                        )
+                    } else {
+                        cur.copy(
+                            phase = SpatialWorktreeCreatePhase.Refused,
+                            operationId = null,
+                            lockedRequest = null,
+                            errorKind = SpatialWorktreeErrorKind.Unavailable,
+                            error = null,
+                        )
+                    }
                 }
             }
             return
@@ -1328,13 +1409,22 @@ internal class SpatialWorktreesCoordinator(
                 access = machineState.access,
                 demoMode = activeDemoHubLocked() != null && activeLiveConnectionLocked() == null,
             )
-            if (!gate.canRename) return
+            if (!gate.canRename) {
+                updateMutationSession(target) {
+                    it.copy(
+                        phase = SpatialWorktreeMutationPhase.Idle,
+                        errorKind = SpatialWorktreeErrorKind.Unavailable,
+                        error = null,
+                    )
+                }
+                return
+            }
             connection = activeLiveConnectionLocked()
             demo = activeDemoHubLocked()
             scope = activeScopeLocked() ?: defaultScope
             api = if (demo != null && connection == null) null else activeCreationServiceLocked(hubGen)?.worktrees
             updateMutationSession(target) {
-                it.copy(phase = SpatialWorktreeMutationPhase.Renaming, error = null)
+                it.copy(phase = SpatialWorktreeMutationPhase.Renaming, errorKind = null, error = null)
             }
         }
 
@@ -1367,7 +1457,13 @@ internal class SpatialWorktreesCoordinator(
         if (api == null) {
             synchronized(hubStorageLock) {
                 if (currentGenLocked() != hubGen) return
-                updateMutationSession(target) { it.copy(phase = SpatialWorktreeMutationPhase.Idle) }
+                updateMutationSession(target) {
+                    it.copy(
+                        phase = SpatialWorktreeMutationPhase.Idle,
+                        errorKind = SpatialWorktreeErrorKind.Unavailable,
+                        error = null,
+                    )
+                }
             }
             return
         }
@@ -1463,7 +1559,25 @@ internal class SpatialWorktreesCoordinator(
                 access = machineState.access,
                 demoMode = activeDemoHubLocked() != null && activeLiveConnectionLocked() == null,
             )
-            if (!gate.canDelete) return
+            if (!gate.canDelete) {
+                state.update { ui ->
+                    ui.copy(
+                        worktrees = ui.worktrees.copy(
+                            mutationByTargetKey = ui.worktrees.mutationByTargetKey + (
+                                target.key to SpatialWorktreeMutationSession(
+                                    target = target,
+                                    phase = SpatialWorktreeMutationPhase.Idle,
+                                    errorKind = SpatialWorktreeErrorKind.Unavailable,
+                                )
+                            ),
+                            activeDeleteTargetKey = target.key,
+                            activeCreateSourceKey = null,
+                            activeRenameTargetKey = null,
+                        ),
+                    )
+                }
+                return
+            }
             existingWorkspace = gate.workspace
             connection = activeLiveConnectionLocked()
             demo = activeDemoHubLocked()
@@ -1500,7 +1614,13 @@ internal class SpatialWorktreesCoordinator(
         if (api == null) {
             synchronized(hubStorageLock) {
                 if (currentGenLocked() != hubGen) return
-                updateMutationSession(target) { it.copy(phase = SpatialWorktreeMutationPhase.Idle) }
+                updateMutationSession(target) {
+                    it.copy(
+                        phase = SpatialWorktreeMutationPhase.Idle,
+                        errorKind = SpatialWorktreeErrorKind.Unavailable,
+                        error = null,
+                    )
+                }
             }
             return
         }
@@ -1559,7 +1679,10 @@ internal class SpatialWorktreesCoordinator(
             if (expectedHubGen != null && currentGenLocked() != expectedHubGen) return
             val activeKey = state.value.worktrees.activeDeleteTargetKey
             val kept = activeKey?.let { state.value.worktrees.mutationByTargetKey[it] }
-            val nextMap = if (activeKey != null && kept != null && !kept.dispatched && !kept.busy) {
+            val canPrune = kept != null &&
+                !kept.busy &&
+                (!kept.dispatched || kept.phase == SpatialWorktreeMutationPhase.Removed)
+            val nextMap = if (activeKey != null && canPrune) {
                 state.value.worktrees.mutationByTargetKey - activeKey
             } else {
                 state.value.worktrees.mutationByTargetKey
@@ -1602,7 +1725,15 @@ internal class SpatialWorktreesCoordinator(
                 access = machineState.access,
                 demoMode = activeDemoHubLocked() != null && activeLiveConnectionLocked() == null,
             )
-            if (!gate.canDelete) return
+            if (!gate.canDelete) {
+                updateMutationSession(target) {
+                    it.copy(
+                        errorKind = SpatialWorktreeErrorKind.Unavailable,
+                        error = null,
+                    )
+                }
+                return
+            }
             val isFolder = preview.folder == true
             val dirtyCount = preview.dirty ?: 0
             if (!isFolder && dirtyCount > 0 && !discardChanges) return
@@ -1692,7 +1823,16 @@ internal class SpatialWorktreesCoordinator(
                 access = machineState.access,
                 demoMode = activeDemoHubLocked() != null && activeLiveConnectionLocked() == null,
             )
-            if (!gate.canReconcile) return
+            if (!gate.canReconcile) {
+                updateMutationSession(target) {
+                    it.copy(
+                        phase = SpatialWorktreeMutationPhase.Uncertain,
+                        errorKind = SpatialWorktreeErrorKind.Unavailable,
+                        error = null,
+                    )
+                }
+                return
+            }
             deletion = WorktreeDeletion(
                 workspaceId = target.workspaceId,
                 kind = target.kind,

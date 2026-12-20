@@ -755,6 +755,7 @@ data class SpatialWorktreeMachineState(
     val failedSources: Set<String> = emptySet(),
     val workspaces: List<AgentWorkspace> = emptyList(),
     val access: SpatialWorktreeAccess = SpatialWorktreeAccess.Checking,
+    val accessProbeFailed: Boolean = false,
     val error: String? = null,
     val feedback: SpatialWorktreeFeedback? = null,
 )

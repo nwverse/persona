@@ -1067,4 +1067,7 @@
     <string name="spacepro_worktree_err_rename_uncertain">Could not confirm rename result. Refresh worktrees to check.</string>
     <string name="spacepro_worktree_err_delete_uncertain">Could not confirm whether deletion finished. Tap Check status to reconcile safely.</string>
     <string name="spacepro_worktree_err_unavailable">Worktree actions are currently unavailable for this computer.</string>
+    <string name="spacepro_worktree_unconfirmed_delete">Unconfirmed deletion</string>
+    <string name="spacepro_state_on">On</string>
+    <string name="spacepro_state_off">Off</string>
 </resources>

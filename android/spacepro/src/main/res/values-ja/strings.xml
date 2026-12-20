@@ -1043,4 +1043,7 @@
     <string name="spacepro_worktree_err_rename_uncertain">名前変更の結果を確認できませんでした。一覧を更新して確認してください。</string>
     <string name="spacepro_worktree_err_delete_uncertain">削除が完了したか確認できませんでした。「状態を確認」で安全に照合してください。</string>
     <string name="spacepro_worktree_err_unavailable">現在このコンピュータではワークツリー操作を利用できません。</string>
+    <string name="spacepro_worktree_unconfirmed_delete">未確認の削除</string>
+    <string name="spacepro_state_on">オン</string>
+    <string name="spacepro_state_off">オフ</string>
 </resources>

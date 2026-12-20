@@ -162,11 +162,12 @@ class SpaceProWave31WorktreeManagerTest {
                 closeOnly = false,
             )
         },
+        var onFullAccess: suspend (String) -> Boolean = { isFullAccess },
         var onDelete: suspend (WorktreeDeletion) -> WorktreeDeletionResult = { del ->
             WorktreeDeletionResult(workspaceId = del.workspaceId, removed = true, state = "removed", branchDeleted = del.deleteBranch)
         },
     ) : WorktreeManagement {
-        override suspend fun fullAccess(machineId: String): Boolean = isFullAccess
+        override suspend fun fullAccess(machineId: String): Boolean = onFullAccess(machineId)
         override suspend fun prepareWorktree(machineId: String, workspaceId: String, kind: String, composer: Boolean): WorktreePrepare =
             onPrepare(workspaceId, kind, composer)
         override suspend fun createWorktree(machineId: String, request: WorktreeCreateRequest, operationId: String): WorktreeCreateOutcome =
@@ -591,6 +592,9 @@ class SpaceProWave31WorktreeManagerTest {
             "spacepro_worktree_err_outdated",
             "spacepro_worktree_err_preview_mismatch",
             "spacepro_worktree_err_delete_uncertain",
+            "spacepro_worktree_unconfirmed_delete",
+            "spacepro_state_on",
+            "spacepro_state_off",
         )
         for (name in required) {
             val token = "name=\"$name\""
@@ -630,5 +634,198 @@ class SpaceProWave31WorktreeManagerTest {
         assertTrue(en.contains("Update this Persona server or computer node to manage worktrees."))
         assertTrue(zh.contains("请更新此 Persona 服务器或电脑节点以管理工作树。"))
         assertTrue(ja.contains("ワークツリーを管理するにはこの Persona サーバーまたはコンピュータノードを更新してください。"))
+    }
+
+    @Test
+    fun auditHardeningCoversOrphanedReconcileApiNullRetryGateFlipsAccessRecoverySlugParityAndSeqFencing() {
+        // P2-5: slugifyBranch matches node WorktreeSlug / web slug rule exactly.
+        assertEquals("feat-a-b-c", SpatialWorktreeModel.slugifyBranch("feat/a_b.c"))
+        assertEquals("feat-n-code", SpatialWorktreeModel.slugifyBranch("Feat/Ünïcode"))
+        assertEquals("a".repeat(63), SpatialWorktreeModel.slugifyBranch("a".repeat(63) + "/rest"))
+        assertEquals("hello-world", SpatialWorktreeModel.slugifyBranch("  Hello 🚀 World  "))
+
+        val lock = Any()
+        val hubGen = AtomicLong(1L)
+        val state = MutableStateFlow(SpatialUiState(machines = listOf(testMachine())))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val main = mainWs()
+        val linked = linkedWs()
+
+        val probeCalls = AtomicInteger(0)
+        var catalogRows = listOf(main, linked)
+        val slowCatalogRelease = CompletableDeferred<Unit>()
+        val slowCatalogStarted = CountDownLatch(1)
+        val catalogCalls = AtomicInteger(0)
+        val slowSearchRelease = CompletableDeferred<Unit>()
+        val slowSearchStarted = CountDownLatch(1)
+
+        val fakeWorktrees = FakeWorktreeManagement().apply {
+            onFullAccess = {
+                val n = probeCalls.incrementAndGet()
+                if (n == 1) throw RuntimeException("transient 503")
+                true
+            }
+            onCreate = { _, _ -> WorktreeCreateOutcome.Unknown }
+            onSources = { query ->
+                if (query == "slow") {
+                    slowSearchStarted.countDown()
+                    slowSearchRelease.await()
+                    WorktreeSources(
+                        items = listOf(WorktreeSource(type = "issue", number = 1, title = "Stale", url = "https://github.com/nwverse/persona/issues/1")),
+                    )
+                } else {
+                    WorktreeSources(
+                        items = listOf(WorktreeSource(type = "issue", number = 2, title = "Fresh $query", url = "https://github.com/nwverse/persona/issues/2")),
+                    )
+                }
+            }
+            onDelete = { del ->
+                if (!del.reconcile) {
+                    throw RuntimeException("connection dropped after dispatch")
+                } else {
+                    WorktreeDeletionResult(del.workspaceId, removed = true, state = "removed")
+                }
+            }
+        }
+        val fakeService = FakeAgentCreationService(
+            onCatalog = {
+                val call = catalogCalls.incrementAndGet()
+                if (call == 2) {
+                    slowCatalogStarted.countDown()
+                    slowCatalogRelease.await()
+                    AgentWorkspaceCatalog(complete = true, workspaces = listOf(main))
+                } else {
+                    AgentWorkspaceCatalog(complete = true, workspaces = catalogRows)
+                }
+            },
+            worktrees = fakeWorktrees,
+        )
+        val nullWorktreesService = FakeAgentCreationService(
+            onCatalog = { AgentWorkspaceCatalog(complete = true, workspaces = catalogRows) },
+            worktrees = null,
+        )
+        var activeService: AgentCreationService? = fakeService
+
+        val coordinator = SpatialWorktreesCoordinator(
+            hubStorageLock = lock,
+            state = state,
+            defaultScope = scope,
+            currentGenLocked = { hubGen.get() },
+            activeScopeLocked = { scope },
+            activeLiveConnectionLocked = { null },
+            activeDemoHubLocked = { null },
+            activeHubScopeLocked = { "hub-1" },
+            activeTokenLocked = { "tok" },
+            activeHubUrlLocked = { "https://hub.example.test" },
+            creationServiceProvider = { activeService },
+        )
+
+        try {
+            // P2-4: Transient probe failure marks ReadOnly + accessProbeFailed=true; next refresh recovers to Full!
+            coordinator.refreshMachineWorktrees(machineId, expectedHubGen = 1L)
+            awaitCondition {
+                val m = state.value.worktrees.machine(machineId)
+                m.loaded && m.access == SpatialWorktreeAccess.ReadOnly && m.accessProbeFailed
+            }
+            // Start slow catalog #2 and supersede immediately with catalog #3 -> catalogSeq drops stale #2!
+            coordinator.refreshMachineWorktrees(machineId, expectedHubGen = 1L)
+            assertTrue(slowCatalogStarted.await(2, TimeUnit.SECONDS))
+            coordinator.refreshMachineWorktrees(machineId, expectedHubGen = 1L)
+            awaitCondition {
+                val m = state.value.worktrees.machine(machineId)
+                m.access == SpatialWorktreeAccess.Full && !m.accessProbeFailed && m.workspaces.size == 2
+            }
+            slowCatalogRelease.complete(Unit)
+            Thread.sleep(60L)
+            assertEquals("Stale catalog #2 must be dropped by catalogSeq", 2, state.value.worktrees.machine(machineId).workspaces.size)
+
+            // searchSeq fencing: slow search superseded by newer search must not overwrite results.
+            val mainTarget = SpatialWorktreeModel.targetOf(main)
+            coordinator.openCreateWorktree(mainTarget, expectedHubGen = 1L)
+            awaitCondition { state.value.worktrees.createBySourceKey[mainTarget.key]?.phase == SpatialWorktreeCreatePhase.Ready }
+            coordinator.searchWorktreeSources(mainTarget.key, "slow", expectedHubGen = 1L)
+            assertTrue(slowSearchStarted.await(2, TimeUnit.SECONDS))
+            coordinator.searchWorktreeSources(mainTarget.key, "fast", expectedHubGen = 1L)
+            awaitCondition { state.value.worktrees.createBySourceKey[mainTarget.key]?.sources?.firstOrNull()?.number == 2 }
+            slowSearchRelease.complete(Unit)
+            Thread.sleep(60L)
+            assertEquals(2, state.value.worktrees.createBySourceKey[mainTarget.key]?.sources?.single()?.number)
+
+            // P2-2: api == null on retry of locked create intent MUST preserve operationId & lockedRequest in Unknown!
+            coordinator.updateCreateDraft(mainTarget.key) { d, _ -> d.copy(branch = "feat/retry-safe") }
+            coordinator.submitCreateWorktree(mainTarget.key, expectedHubGen = 1L)
+            awaitCondition { state.value.worktrees.createBySourceKey[mainTarget.key]?.phase == SpatialWorktreeCreatePhase.Unknown }
+            val lockedOpId = state.value.worktrees.createBySourceKey[mainTarget.key]?.operationId
+            val lockedReq = state.value.worktrees.createBySourceKey[mainTarget.key]?.lockedRequest
+            assertNotNull(lockedOpId)
+            assertNotNull(lockedReq)
+
+            activeService = nullWorktreesService
+            coordinator.submitCreateWorktree(mainTarget.key, expectedHubGen = 1L)
+            val afterNullApiRetry = state.value.worktrees.createBySourceKey[mainTarget.key]!!
+            assertEquals(SpatialWorktreeCreatePhase.Unknown, afterNullApiRetry.phase)
+            assertEquals(lockedOpId, afterNullApiRetry.operationId)
+            assertEquals(lockedReq, afterNullApiRetry.lockedRequest)
+            assertEquals(SpatialWorktreeErrorKind.Unavailable, afterNullApiRetry.errorKind)
+
+            // P2-3: gate flip while open surfaces Unavailable instead of silent no-op (and keeps create lock!).
+            activeService = fakeService
+            state.value = state.value.copy(machines = listOf(testMachine(online = false)))
+            coordinator.submitCreateWorktree(mainTarget.key, expectedHubGen = 1L)
+            val afterOfflineRetry = state.value.worktrees.createBySourceKey[mainTarget.key]!!
+            assertEquals(SpatialWorktreeCreatePhase.Unknown, afterOfflineRetry.phase)
+            assertEquals(lockedOpId, afterOfflineRetry.operationId)
+            assertEquals(SpatialWorktreeErrorKind.Unavailable, afterOfflineRetry.errorKind)
+
+            val linkedTarget = SpatialWorktreeModel.targetOf(linked)
+            coordinator.renameWorktree(linkedTarget, "New Name", expectedHubGen = 1L)
+            assertEquals(SpatialWorktreeErrorKind.Unavailable, state.value.worktrees.mutationByTargetKey[linkedTarget.key]?.errorKind)
+            coordinator.openAndPreviewDeleteWorktree(linkedTarget, expectedHubGen = 1L)
+            assertEquals(SpatialWorktreeErrorKind.Unavailable, state.value.worktrees.mutationByTargetKey[linkedTarget.key]?.errorKind)
+
+            // P2-1: dispatched delete whose row vanishes stays reachable via orphanedDispatchedDeletes,
+            // then reconciles to Removed and is pruned on the next complete catalog refresh!
+            state.value = state.value.copy(machines = listOf(testMachine(online = true)))
+            coordinator.closeDeleteWorktree(expectedHubGen = 1L)
+            coordinator.openAndPreviewDeleteWorktree(linkedTarget, expectedHubGen = 1L)
+            awaitCondition { state.value.worktrees.mutationByTargetKey[linkedTarget.key]?.phase == SpatialWorktreeMutationPhase.Ready }
+            // Gate flip while delete preview is Ready surfaces Unavailable instead of silent no-op!
+            state.value = state.value.copy(machines = listOf(testMachine(online = false)))
+            coordinator.confirmDeleteWorktree(linkedTarget, discardChanges = true, deleteBranch = false, expectedHubGen = 1L)
+            assertEquals(SpatialWorktreeErrorKind.Unavailable, state.value.worktrees.mutationByTargetKey[linkedTarget.key]?.errorKind)
+            assertFalse(state.value.worktrees.mutationByTargetKey[linkedTarget.key]!!.dispatched)
+
+            // Back online -> dispatch delete -> connection drops -> Uncertain.
+            state.value = state.value.copy(machines = listOf(testMachine(online = true)))
+            coordinator.confirmDeleteWorktree(linkedTarget, discardChanges = true, deleteBranch = false, expectedHubGen = 1L)
+            awaitCondition { state.value.worktrees.mutationByTargetKey[linkedTarget.key]?.phase == SpatialWorktreeMutationPhase.Uncertain }
+
+            // Complete refresh removes the vanished row from workspaces!
+            catalogRows = listOf(main)
+            coordinator.refreshMachineWorktrees(machineId, expectedHubGen = 1L)
+            awaitCondition { state.value.worktrees.machine(machineId).workspaces.size == 1 }
+            val orphans = SpatialWorktreeModel.orphanedDispatchedDeletes(
+                machineId = machineId,
+                workspaces = state.value.worktrees.machine(machineId).workspaces,
+                mutations = state.value.worktrees.mutationByTargetKey,
+            )
+            assertEquals(1, orphans.size)
+            assertEquals(linkedTarget.key, orphans.single().target.key)
+
+            // Reconcile the vanished row -> Removed -> triggers complete refresh -> prunes mutationByTargetKey cleanly!
+            coordinator.reconcileDeleteWorktree(linkedTarget, expectedHubGen = 1L)
+            awaitCondition { linkedTarget.key !in state.value.worktrees.mutationByTargetKey }
+            assertEquals(SpatialWorktreeNoticeKind.Removed, state.value.worktrees.machine(machineId).feedback?.noticeKind)
+
+            // Old hub with worktrees == null stays hard ReadOnly (accessProbeFailed = false).
+            activeService = nullWorktreesService
+            coordinator.refreshMachineWorktrees("old-hub-machine", expectedHubGen = 1L)
+            awaitCondition { state.value.worktrees.machine("old-hub-machine").loaded }
+            val oldHubMachine = state.value.worktrees.machine("old-hub-machine")
+            assertEquals(SpatialWorktreeAccess.ReadOnly, oldHubMachine.access)
+            assertFalse(oldHubMachine.accessProbeFailed)
+        } finally {
+            scope.cancel()
+        }
     }
 }
