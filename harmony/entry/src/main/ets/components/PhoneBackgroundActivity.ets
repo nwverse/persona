@@ -297,7 +297,8 @@ export struct PhoneBackgroundActivity {
     this.latestTranscriptItems = items;
     this.latestTranscriptMore = more;
     const actual = this.model.mainActivityRow();
-    const running = actual?.state === 'working' || actual?.state === 'running' || Wire.bool(actual?.data() || {}, 'working');
+    const baseRunning = actual?.state === 'working' || actual?.state === 'running' || Wire.bool(actual?.data() || {}, 'working');
+    const running = this.mainDetachEnabled() ? (baseRunning || !!this.transcript?.liveActive) : baseRunning;
     const activeSignals = this.mainDetachEnabled()
       ? this.model.activePendingSignalsFor(this.row)
       : undefined;

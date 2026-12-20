@@ -5170,6 +5170,7 @@ export class ClientModel {
         if (ak.startsWith(prefix)) candidatePlanIds.add(ak.slice(prefix.length));
       }
     }
+    const resolvedPlanIds = new Set<string>();
     candidatePlanIds.forEach((pid: string) => {
       let winning: PlanAuthorityEntry | undefined;
       for (let i = 0; i < planScopeKeys.length; i++) {
@@ -5177,17 +5178,25 @@ export class ClientModel {
         if (entry && (!winning || this.isPlanAuthorityNewer(entry, winning))) winning = entry;
       }
       if (winning) {
+        resolvedPlanIds.add(pid);
         if (winning.open) activePlanIds.add(pid);
         else activePlanIds.delete(pid);
       }
     });
+    const matchedPlanConvs = new Set<string>();
+    if (convId) matchedPlanConvs.add(convId);
+    if (sid) matchedPlanConvs.add(sid);
+    if (canonicalConv) matchedPlanConvs.add(canonicalConv);
+    for (let i = 0; i < aliases.length; i++) matchedPlanConvs.add(aliases[i]);
     for (let i = 0; i < this.todos.length; i++) {
       const todo = this.todos[i];
       const tData = todo.data();
+      const tMgr = todo.manager || Wire.text(tData, 'manager');
+      if (tMgr && rowMgr && tMgr !== rowMgr) continue;
       const tSid = Wire.text(tData, 'conversation', Wire.text(tData, 'session_id'));
-      if (tSid && tSid !== convId && tSid !== sid) continue;
+      if (tSid && !matchedPlanConvs.has(tSid)) continue;
       const pid = Wire.text(tData, 'plan_id');
-      if (pid && Wire.text(tData, 'plan_state') === 'open') activePlanIds.add(pid);
+      if (pid && !resolvedPlanIds.has(pid) && Wire.text(tData, 'plan_state') === 'open') activePlanIds.add(pid);
     }
     const rowData = row.data();
     const pendingStateUnknown = !this.demo && (
@@ -6906,7 +6915,7 @@ export class ClientModel {
       const liveSid = this.selected.session || this.selected.id;
       const historyLegs = this.selected.kind === 'session' ? Wire.rows(this.sessionRow().data(), 'engine_history') : [];
       const activeItems = historyLegs.length ? this.sliceLiveEngineStretch(rawVisible, historyLegs, liveSid) : rawVisible;
-      const projection = isMain ? splitBackgroundRounds(activeItems, running, collaborationRoles, detachMainBg, activeSignals) : undefined;
+      const projection = isMain ? splitBackgroundRounds(activeItems, detachMainBg ? working : running, collaborationRoles, detachMainBg, activeSignals) : undefined;
       this.activityOwner = isMain ? this.target() : '';
       this.activityRounds = projection?.rounds || [];
       this.renderedMessages = this.projectMessages(projection?.timeline || activeItems, running);

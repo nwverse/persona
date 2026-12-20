@@ -981,3 +981,83 @@ test('P2-R6-01: PhoneBackgroundActivity.readFeed refreshes plan authority sequen
     stopClientTimers(s3.model);
   }
 });
+
+test('P1-R7-01 & P2-R7-01: liveActive tail stays inline and stale todo plan_state yields to WS/feed authority', async () => {
+  const model = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const convRow = ResourceRow.from({ id: 'conversation-42', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Main', role: 'main' }, 'conversation');
+    convRow.manager = 'mgr-a';
+    convRow.machine = 'mac-1';
+    const sessRow = ResourceRow.from({ id: 'session-93', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Session' }, 'session');
+    sessRow.manager = 'mgr-a';
+    sessRow.machine = 'mac-1';
+    model.mainId = 'conversation-42';
+    model.mainMachineId = 'mac-1';
+    model.selected = convRow;
+    model.conversations = [convRow];
+    model.sessions = [sessRow];
+    model.rawPendingInteractionsLoaded = true;
+    model.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+
+    // P1-R7-01: running=false, liveActive=true keeps eligible patrol tail inline until completion with unchanged items
+    const liveItems = [
+      { id: 'lv1', role: 'user', kind: 'text', text: 'patrol check', ts: '2026-12-20T07:00:00Z', source: { kind: 'patrol', title: 'Health', push: 'asked' } },
+      { id: 'lv2', role: 'assistant', kind: 'text', text: 'streaming...', ts: '2026-12-20T07:00:01Z' }
+    ];
+    model.transcript = { liveActive: true };
+    model.publishTranscript(liveItems, false, true, true);
+    assert.equal(model.activityRounds.length, 0, 'P1-R7-01: liveActive tail must stay inline while running=false');
+
+    // Sheet consistency while liveActive=true
+    model.mainActivityRow = () => convRow;
+    const page = createActivityPage(model, convRow);
+    page.owner = model;
+    page.generation = model.generation;
+    page.scope = model.scope();
+    page.target = model.target(convRow);
+    page.manager = 'mgr-a';
+    page.transcript = { liveActive: true };
+    page.reprojectTranscript(liveItems, false);
+    assert.equal(page.rounds.length, 0, 'P1-R7-01: activity sheet must keep liveActive tail inline');
+
+    // Completion with unchanged items array immediately detaches
+    model.transcript.liveActive = false;
+    model.publishTranscript(liveItems, false, true, true);
+    assert.equal(model.activityRounds.length, 1, 'P1-R7-01: completing liveActive stream with unchanged items must detach');
+    page.transcript.liveActive = false;
+    page.reprojectTranscript(liveItems, false);
+    assert.equal(page.rounds.length, 1, 'P1-R7-01: activity sheet detaches once liveActive clears');
+
+    // P2-R7-01: Stale todo plan_state='open' is strictly fallback when no authoritative WS/feed entry exists
+    const todoP1 = ResourceRow.from({ id: 't1', conversation: 'session-93', manager: 'mgr-a', plan_id: 'p1', plan_state: 'open' }, 'todo');
+    todoP1.manager = 'mgr-a';
+    const todoP2 = ResourceRow.from({ id: 't2', conversation: 'conversation-42', manager: 'mgr-a', plan_id: 'p2', plan_state: 'open' }, 'todo');
+    todoP2.manager = 'mgr-a';
+    const todoFallback = ResourceRow.from({ id: 't3', conversation: 'session-93', manager: 'mgr-a', plan_id: 'p-fallback', plan_state: 'open' }, 'todo');
+    todoFallback.manager = 'mgr-a';
+    const todoOtherMgr = ResourceRow.from({ id: 't4', conversation: 'conversation-42', manager: 'mgr-b', plan_id: 'p-other-mgr', plan_state: 'open' }, 'todo');
+    todoOtherMgr.manager = 'mgr-b';
+    model.todos = [todoP1, todoP2, todoFallback, todoOtherMgr];
+
+    const initialPlans = model.activePendingSignalsFor(convRow).activePlanIds;
+    assert.equal(initialPlans.has('p1'), true);
+    assert.equal(initialPlans.has('p2'), true);
+    assert.equal(initialPlans.has('p-fallback'), true);
+    assert.equal(initialPlans.has('p-other-mgr'), false, 'P2-R7-01: cross-manager todo must not leak');
+
+    // WS closes p1 under session-93 alias -> overrides stale open todo
+    model.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p1', conversation: 'session-93', manager: 'mgr-a', state: 'done' } }));
+    const afterWsClose = model.activePendingSignalsFor(convRow).activePlanIds;
+    assert.equal(afterWsClose.has('p1'), false, 'P2-R7-01: WS close must override stale open todo');
+    assert.equal(afterWsClose.has('p2'), true);
+    assert.equal(afterWsClose.has('p-fallback'), true);
+
+    // Fresh feed closes p2 under canonical conversation-42 -> overrides stale open todo
+    model.recordFeedPlans('conversation-42', { p2: { id: 'p2', conversation: 'conversation-42', state: 'done' } }, 'mgr-a', model.currentPlanAuthoritySeq());
+    const afterFeedClose = model.activePendingSignalsFor(convRow).activePlanIds;
+    assert.equal(afterFeedClose.has('p2'), false, 'P2-R7-01: feed close must override stale open todo');
+    assert.equal(afterFeedClose.has('p-fallback'), true, 'P2-R7-01: fallback todo with no WS/feed entry stays active');
+  } finally {
+    stopClientTimers(model);
+  }
+});
