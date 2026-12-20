@@ -254,6 +254,15 @@ moved the idle count by −12 to +34 B a step and +49 B in all; in the +34 B ste
 more than 3 B. Before chasing such a change, check that the idle chunks hold the same modules (source maps) and compare
 their raw sizes.
 
+When the half a module's first-screen importers read cannot move, move the other half (#36006). `changed_ratchets.py
+--ui-only` keys a helper it reads as UI (an `out.push(…)` under an `if`, a `.filter` on items, an undo entry) by its
+file, so moving one into a new file reports a new item and a lost filter, however unchanged (#32943): moving
+`lib/inbox.ts`'s list out failed that way, moving its lazy-only half into `lib/inbox-more.ts` passed. The old module then
+exports the state and helpers the new one changes the list through, and re-exports nothing from it; functions the check
+reads, names an idle page imports (else the new module joins that idle chunk and the early catalog check fails) and
+state the module's test reset clears stay where they are. After the move, read the build's surplus line: a catalog key
+only the early chunks still read moves from the startup list to the early list.
+
 ## Split a click-only overlay without moving its owner state
 
 A lazy overlay saves useful first-screen code only when its items and rendering move too. Keep the button or chip,
@@ -1506,6 +1515,22 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
   A message that cannot pass 14 lines even in a bubble far narrower than any real one now skips the first read, and a block that is not folded skips the second. Skipping only the first moved the whole cost to the second read (in the profile `moreBelow` took what the bubble's effect had taken): after removing a forced layout, profile again, because the next read in the same commit pays for it.
   Two more reads remained in that frame (#2905): each table placed its copy button from `offsetTop` / `offsetWidth` in a mount effect, and the lazy highlighter read each code block's position. Place the button from the table's ResizeObserver, whose first report comes after layout and is not made for a table in a skipped exchange until that exchange is drawn (the synchronous placement stays only where there is no ResizeObserver). A block's own `getBoundingClientRect` inside a skipped exchange lays that exchange out; the exchange's own box does not, so read it first and leave the chat's blocks in a far exchange to the IntersectionObserver. A block in a box of its own (an open quote, a fold) is still read: it is near by its place in that box, and was colored before that box came into view.
 - Context that every row reads but only an open menu uses (why "Rewind to here" is off) belongs in a small store, read with `useSyncExternalStore` only while the menu is open. A set that every reader checks for its own id (fresh words) becomes a per-id subscription. With these, a send and a pushed item render the rows they touch instead of every exchange.
+
+## A node added anywhere can restyle the whole page through `:has()` (#35531, #35633)
+
+- In Chrome a `:has()` rule can turn each node added to or removed from the page into a style recalculation of every
+  element under its anchor. In a long chat that was about 2,000 elements for each streamed word, each row the virtual
+  list mounted while scrolling, and (#35531) each key in the composer, where React rewrote the controlled textarea's
+  `defaultValue`, its text child. Streaming and scrolling at 4× CPU went from 22–29 FPS to 39–53 FPS once it was gone.
+- Two shapes did it. Tailwind v4's `group-has-*` utilities come out as `.u:is(:where(.group\/n):has(…) *)`; the same
+  rule as `:where(.group\/n):has(…) .u` (the same elements, the same specificity) does not, so the build rewrites that
+  shape (`src/lib/has-selectors.ts`). A hand-written `[data-chat-call]:has(> [data-chat-stage-cover]:not(:empty))`
+  anchored on an ancestor of the chat did it in every selector shape tried; it now keys on an attribute set while the
+  cover holds anything (`ui/chat-stage-cover.ts`).
+- To find one: a trace with `disabled-by-default-devtools.timeline.invalidationTracking` shows "Affected by :has()" and
+  `UpdateLayoutTree` events with thousands of elements; delete every `:has()` rule from the page's style sheets
+  (CSSOM) to confirm, then put them back by halves while one DOM change repeats. Probe single mutations too: setting a
+  textarea's `.value` was free, its `defaultValue` was not.
 
 ## Opening and refreshing chats stays at latest (2026-11-04, #1340)
 

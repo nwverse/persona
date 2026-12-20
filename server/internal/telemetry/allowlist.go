@@ -193,9 +193,22 @@ var (
 var (
 	spanNode = listedSpan("message.node")
 
-	nodePhaseKeys = listedPhases("persona.node.t.", "typing_locked", "model_checked", "agent_resolved",
-		"profile_selected", "files_selected", "auth_checked", "preflight_done", "lifecycle_locked", "preparation_joined",
-		"start_attempt_failed", phaseInputWritten)
+	nodePhaseKeys = listedPhases("persona.node.t.", "checkpoint_waited", "typing_locked", "model_checked",
+		"agent_resolved", "profile_selected", "files_selected", "auth_checked", "preflight_done", "lifecycle_locked",
+		"catalog_checked", "policy_checked", "context_received", "preparation_joined", "start_attempt_failed", phaseInputWritten)
+	// the way the send went in (Via): the assistant's own session (assistantSend), a Codex app-server's turn or queue,
+	// the desktop app, an outside Claude's inbox, a runtime, typed into a terminal
+	keyNodeRoute = listed(key{name: "persona.node.route", kind: kindEnum,
+		values: []string{"assistant", "codex_app", "desktop_app", "outside", "runtime", "terminal"}})
+)
+
+// A manager's pulls of its nodes' spans (devices' node_spans.go), by what each got: spans (ok), none (empty), the node
+// saying no (refused) or no answer (error). A manager that pulls and gets nothing can be told from one whose pulls fail.
+var (
+	keyRelayOutcome = listed(key{name: "persona.relay.outcome", kind: kindEnum, values: []string{"empty", "error", "ok", "refused"}})
+
+	metricRelayPulls = listedMetric(metricDef{name: "persona.relay.pulls", unit: "{pull}", kind: "counter",
+		desc: "A manager's pulls of its nodes' spans, by what each pull got", keys: []key{keyRelayOutcome}})
 )
 
 // A node's spans its manager pulls (nodespans.go) carry which of the user's computers they came from as a keyed hash
@@ -246,6 +259,12 @@ var (
 	keyBusDirection = listed(key{name: "persona.bus.direction", kind: kindEnum, values: []string{"in", "out"}})
 	keyBusKind      = listed(key{name: "persona.bus.kind", kind: kindEnum, values: []string{"event", "method", "reply"}})
 	keyBusName      = listed(key{name: "persona.bus.name", kind: kindToken})
+
+	// A session items read's request span only (ItemsRead): which read it is and how the hub's cache answered it.
+	keyItemsRead = listed(key{name: "persona.items.read", kind: kindEnum, values: []string{"after", "before",
+		"before_clear", "fold_range", "latest", "navigation", "strict", "user_inputs"}})
+	keyItemsCache = listed(key{name: "persona.items.cache", kind: kindEnum, values: []string{"absent", "assistant",
+		"hit", "images", "not_cacheable", "range", "rev", "stale"}})
 
 	trafficKeys = []key{keyRoute, keyStatus, keyPlatform, keyEvent, keyAction}
 	busKeys     = []key{keyBusDirection, keyBusKind, keyBusName}

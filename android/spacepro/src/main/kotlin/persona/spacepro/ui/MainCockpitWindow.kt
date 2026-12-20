@@ -407,16 +407,16 @@ private fun CockpitContent(
                     }
                 }
 
-                val liveCompat = (state.workspaceMode as? WorkspaceMode.Live)
+                val liveRecovery = (state.workspaceMode as? WorkspaceMode.Live)
                     ?.connectionState
                     ?.spatialPresentation()
-                    ?.takeIf { it.isCompatibilityBlocked }
-                if (liveCompat != null &&
+                    ?.takeIf { it.showsRecoveryBanner }
+                if (liveRecovery != null &&
                     activeSlot != MainContentSlot.Settings &&
                     activeSlot != MainContentSlot.Agents
                 ) {
                     SpatialConnectionWarningBanner(
-                        presentation = liveCompat,
+                        presentation = liveRecovery,
                         modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp),
                     )
                 }
@@ -484,6 +484,20 @@ private fun CockpitContent(
                                         },
                                         onClearSavedLayout = { hubGen ->
                                             controller.clearSavedDeskLayout(context, expectedHubGen = hubGen)
+                                        },
+                                        onSaveCustomPreset = { name, allowOverwrite, hubGen ->
+                                            controller.saveCustomDeskPreset(
+                                                context = context,
+                                                name = name,
+                                                allowOverwrite = allowOverwrite,
+                                                expectedHubGen = hubGen,
+                                            )
+                                        },
+                                        onApplyCustomPreset = { presetId, hubGen ->
+                                            controller.applyCustomDeskPreset(context, presetId, expectedHubGen = hubGen)
+                                        },
+                                        onDeleteCustomPreset = { presetId, hubGen ->
+                                            controller.deleteCustomDeskPreset(context, presetId, expectedHubGen = hubGen)
                                         },
                                     )
                                 }
@@ -557,6 +571,7 @@ private fun CockpitContent(
                                 onExitDemo = controller::exitDemo,
                                 onSelectLanguage = { tag -> controller.setLanguageSelection(context, tag) },
                                 onSelectAppearance = { appearance -> controller.setSpatialAppearance(context, appearance) },
+                                onSelectTypographyScale = { scale -> controller.setSpatialTypographyScale(context, scale) },
                                 onLaunchSystemQr = {
                                     if (!PicoOsHooks.launchPicoSystemQrCenter(context)) {
                                         QrPairingScanActivity.launch(context)
@@ -747,7 +762,7 @@ private fun CockpitContent(
         val agentsTabLabel = stringResource(R.string.spacepro_nav_agents)
         val assistantSelected = !state.settingsOpen && state.primaryDestination == PrimaryDestination.Assistant
         val agentsSelected = !state.settingsOpen && state.primaryDestination == PrimaryDestination.Agents
-        val unselectedTabInk = if (isSystemInDarkTheme()) Color(0xFFF2F2F2) else Color(0xFF1A1C20)
+        val unselectedTabInk = SpatialPalettes.systemChromeInk(systemDark = isSystemInDarkTheme())
         if (state.workspaceMode != WorkspaceMode.Unpaired) TabBar(followViewpoints = followPoints) {
             item(
                 selected = assistantSelected,
@@ -957,8 +972,32 @@ private fun CockpitDetail(
         onRefreshSessionReview = { key -> controller.refreshSessionReview(key, expectedHubGen = detailHubGen) },
         onStartSessionReview = { key, req -> controller.startSessionReview(key, req, expectedHubGen = detailHubGen) },
         onCloseSessionReviewPicker = { key -> controller.closeSessionReviewPicker(key, expectedHubGen = detailHubGen) },
-        onRefreshSessionFiles = controller::refreshSessionFiles,
-        onToggleSessionFileDiff = controller::toggleSessionFileDiff,
+        sessionFilesActions = remember(controller, detailHubGen) {
+            SessionFilesActions(
+                onRefreshChanges = { key -> controller.refreshSessionFiles(key, expectedHubGen = detailHubGen) },
+                onToggleDiff = { key, path, staged ->
+                    controller.toggleSessionFileDiff(key, path, staged, expectedHubGen = detailHubGen)
+                },
+                onSelectTab = { key, tab ->
+                    controller.selectSessionFilesTab(key, tab, expectedHubGen = detailHubGen)
+                },
+                onBrowseDirectory = { key, path, force ->
+                    controller.browseSessionDirectory(key, path, forceRefresh = force, expectedHubGen = detailHubGen)
+                },
+                onNavigateUp = { key ->
+                    controller.navigateSessionDirectoryUp(key, expectedHubGen = detailHubGen)
+                },
+                onUpdateFileSearch = { key, query ->
+                    controller.updateSessionFileSearch(key, query, expectedHubGen = detailHubGen)
+                },
+                onOpenFilePreview = { key, path ->
+                    controller.openSessionFilePreview(key, path, expectedHubGen = detailHubGen)
+                },
+                onCloseFilePreview = { key ->
+                    controller.closeSessionFilePreview(key, expectedHubGen = detailHubGen)
+                },
+            )
+        },
         agentLifecycleActions = remember(controller, detailHubGen) {
             AgentLifecycleActions(
                 onTogglePin = { key -> controller.toggleAgentPin(key, expectedHubGen = detailHubGen) },
@@ -1061,7 +1100,7 @@ private fun CockpitContextPane(
                             label = session.displayTitle,
                             detail = listOfNotNull(
                                 session.agentLabel.takeIf(String::isNotBlank),
-                                state.machines.firstOrNull { it.id == session.machineId }?.displayName,
+                                state.machineById[session.machineId]?.displayName,
                             ).joinToString(" · "),
                             selected = false,
                             leading = { SessionMark(R.drawable.ic_lucide_terminal) },
@@ -1199,7 +1238,7 @@ private fun CockpitContextPane(
                         },
                     )
                 }
-                items(state.machines, key = { "machine-${it.id}" }) { machine ->
+                items(state.deduplicatedMachines, key = { "machine-${it.id}" }) { machine ->
                     val machinePending = actionableByMachine[machine.id] ?: 0
                     ContextPaneRow(
                         label = machine.displayName,
@@ -1339,7 +1378,7 @@ internal fun workspaceBadgeMeta(state: SpatialUiState, destination: HubWebDestin
     HubWebDestination.Inbox -> state.hubParity.openInboxCount.takeIf { it > 0 }?.toString()
     HubWebDestination.Todos -> state.hubParity.openTodosCount.takeIf { it > 0 }?.toString()
     HubWebDestination.TokenUsage -> state.hubParity.tokenUsage.todayTokens.takeIf { it > 0L }?.let(::formatCompactTokens)
-    HubWebDestination.Machines -> state.machines.count { it.online }.takeIf { it > 0 }?.toString()
+    HubWebDestination.Machines -> state.onlineMachineCount.takeIf { it > 0 }?.toString()
     HubWebDestination.Extensions -> state.hubParity.enabledExtensionsCount.takeIf { it > 0 }?.toString()
     HubWebDestination.Knowledge, HubWebDestination.Settings -> null
 }

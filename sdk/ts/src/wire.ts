@@ -1633,6 +1633,12 @@ export interface MCPToolItem {
    * one under extension dev. Without it only the assistant's conversations get it.
    */
   agents?: boolean;
+  /**
+   * What the tool returns is third-party content (messages, transcripts, feeds, web pages). Read and mixed tools
+   * only. After a call returns, the hub marks the calling turn as an external-data turn: until the owner speaks again
+   * or the turn ends, no write in it is approved without the owner, even under autonomous policy.
+   */
+  external_data?: boolean;
 }
 
 /**
@@ -2646,8 +2652,8 @@ export interface NotifyActionInput {
 /**
  * Which part of Persona an error report comes from.
  */
-export type ErrorSource = "hub" | "manager" | "web" | "android" | "ios" | "mac" | "watch" | "vision" | (string & {});
-export const ERROR_SOURCES = ["hub", "manager", "web", "android", "ios", "mac", "watch", "vision"] as const;
+export type ErrorSource = "hub" | "manager" | "web" | "android" | "ios" | "mac" | "watch" | "vision" | "node" | (string & {});
+export const ERROR_SOURCES = ["hub", "manager", "web", "android", "ios", "mac", "watch", "vision", "node"] as const;
 
 /**
  * What an error report is: a caught exception, a crash (the app died), an ANR (it hung), a Go panic, an error line of
@@ -7947,6 +7953,8 @@ export interface ConnectorMessageReaction {
   key: string;
   label?: string;
   count?: number;
+  /** Whether the owner placed this reaction, even when operator details are omitted or truncated. */
+  mine?: boolean;
   operators?: ConnectorReactionOperator[];
 }
 
@@ -8173,6 +8181,8 @@ export interface ConnectorKBItem {
   importance?: string;
   relevance?: number;
   tags?: string[];
+  /** Add-only sensitive-information categories attached by policy inspection, kept apart from tags. */
+  sensitive_categories?: string[];
   locked?: boolean;
   tagged_at?: string;
   pinned?: string;
@@ -8929,19 +8939,29 @@ export interface KBHandle {
 }
 
 /**
- * kb.list: one kind's entities, ranked; pages are not a snapshot (deduplicate, read again when needed).
+ * kb.list: one kind's entities, ranked; pages are not a snapshot (deduplicate, read again when needed). With
+ * bodyless_only, kind may be empty for docs and meetings or name docs, meetings or events; untitled link-only stubs
+ * are included, sensitive entries hidden from the caller are omitted before paging, limit defaults to 500 and may be
+ * at most 2000, and observed_since filters on max(at, seen). bodyless_only cannot be combined with body_state, tag or
+ * since; exclude_source is valid only with bodyless_only.
  */
 export interface KBListParams {
-  kind: KBKind;
+  kind?: KBKind;
   /** Match any listed body state before pagination. An empty list allows all states. */
   body_state?: string[];
   include_untitled?: boolean;
   tag?: string;
-  /** 0 is 30. */
+  /** 0 is 30, or 500 with bodyless_only. Ordinary lists reject more than 200; bodyless_only allows up to 2000. */
   limit?: number;
   offset?: number;
   /** An RFC 3339 time: only entities updated at or after it (a chat: its last message). */
   since?: string;
+  /** Return only URL-bearing items with no stored body content or body hash. */
+  bodyless_only?: boolean;
+  /** An optional RFC 3339 lower bound on max(at, seen), inclusive; empty or omitted disables it. */
+  observed_since?: string;
+  /** With bodyless_only, an optional connector/source id to skip. */
+  exclude_source?: string;
 }
 
 export interface KBListResult {
@@ -8951,6 +8971,8 @@ export interface KBListResult {
   total: number;
   /** Where the next page starts; none at the end. */
   next_offset?: number;
+  /** True when this answer is a bodyless_only request; absent from older hubs and ordinary lists. */
+  bodyless_only?: boolean;
 }
 
 export interface KBEntry {
@@ -8964,6 +8986,8 @@ export interface KBEntry {
   relevance: number;
   tags?: string[];
   updated: string;
+  /** When the source last observed the item; absent when unknown. */
+  seen?: string;
   body_state?: string;
   body_bytes?: number;
   body_fetched_at?: string;

@@ -125,6 +125,7 @@ import { i18n } from '@kit.LocalizationKit';
 import { DemoRepository } from './DemoRepository';
 import { NavigationContext } from './NavigationContext';
 import { utf8Bytes } from '../core/TranscriptCache';
+import { feedMemoryCacheFor, purgeFeedMemoryCacheForHub } from '../core/FeedCacheSync';
 import { decodeSessionSnapshot, sanitizeSnapshotSidebarConfig } from '../core/SessionSnapshot';
 import type { OutboxTargetIdPair } from './ChatDraftStore';
 import { ChatDraftStore, ChatDraft, ChatOutboxEntry, DraftForwardImage, draftForwardRows } from './ChatDraftStore';
@@ -1536,6 +1537,7 @@ export class ClientModel {
   private repository: HubRepository | undefined;
   private demoRepository: DemoRepository | undefined;
   private detached: boolean = false;
+  isDetached(): boolean { return this.detached; }
   private retired: boolean = false;
   private views: Map<string, ClientModel> = new Map();
   private viewTasks: Map<string, Promise<ClientModel>> = new Map();
@@ -1765,6 +1767,30 @@ export class ClientModel {
   private local: LocalStore = new LocalStore();
   private readonly offlineOutbox: OfflineOutboxQueue = new OfflineOutboxQueue(this.local);
   private context: common.UIAbilityContext | undefined;
+  widgetMeetings: Object[] = [];
+  widgetMeetingsScope: string = '';
+  private widgetMeetingsEpoch: number = 0;
+  currentWidgetOwnerScope(): string {
+    return `${this.profile?.id || ''}\0${this.profile?.manager || ''}\0${this.demo ? '1' : '0'}`;
+  }
+  currentWidgetMeetingEpoch(): number {
+    return this.widgetMeetingsEpoch;
+  }
+  private resetWidgetMeetings(): void {
+    this.widgetMeetings = [];
+    this.widgetMeetingsScope = '';
+    this.widgetMeetingsEpoch++;
+  }
+  updateWidgetMeetings(meetings: readonly Object[], sourceScope: string, sourceEpoch: number): void {
+    if (this.detached || !this.profile?.id) return;
+    const currentScope = this.currentWidgetOwnerScope();
+    if (sourceScope !== currentScope || sourceEpoch !== this.widgetMeetingsEpoch) return;
+    this.widgetMeetings = meetings.slice();
+    this.widgetMeetingsScope = currentScope;
+    if (this.context) {
+      scheduleWidgetSnapshotSync(this.context, this);
+    }
+  }
   private generation: number = 0;
   private selectionGeneration: number = 0;
   private newConversationSelection: number = -1;
@@ -2624,7 +2650,7 @@ export class ClientModel {
     this.resetCollaborationRoles();
     this.clearPendingDecisions();
     this.unresolvedWrites = []; this.operationState = '';
-    if (!keep) { this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.navEditSequence++; this.todayTokens = 0; this.questionReadsBook.reset(); this.questionReadsRevision++; this.rosterDefaultId = ''; this.mainId = ''; this.mainMachineId = ''; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.resetUnreadQuietState(); this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined; this.publishedImageLimits = {}; this.managers = []; this.pushGradingEnabled = undefined; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; this.hubCompatDetail = ''; if (!this.detached) replyTranslationStore.resetAll(); }
+    if (!keep) { this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.navEditSequence++; this.todayTokens = 0; this.resetWidgetMeetings(); this.questionReadsBook.reset(); this.questionReadsRevision++; this.rosterDefaultId = ''; this.mainId = ''; this.mainMachineId = ''; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.resetUnreadQuietState(); this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined; this.publishedImageLimits = {}; this.managers = []; this.pushGradingEnabled = undefined; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; this.hubCompatDetail = ''; if (!this.detached) replyTranslationStore.resetAll(); }
     void this.loadBotmuxDisplayMode();
     if (!keep && previousHub !== this.activeHubKey()) { this.countsViews = {}; this.countsRevision++; }
     this.demo = false; this.demoRepository = undefined;
@@ -3136,7 +3162,7 @@ export class ClientModel {
       this.sessionsReady = false; this.sessions = []; this.conversations = []; this.machines = []; this.managers = []; this.todos = []; this.knowledge = []; this.inbox = [];
       this.clearPendingDecisions();
       this.clearDelegatedState();
-      this.messages = []; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.offlineQueueItems = []; this.offlineQueueOptIn = false; this.offlineQueueBusy = false; this.detail = ''; this.reply = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.questionReadsBook.reset(); this.questionReadsRevision++;
+      this.messages = []; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.offlineQueueItems = []; this.offlineQueueOptIn = false; this.offlineQueueBusy = false; this.detail = ''; this.reply = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.resetWidgetMeetings(); this.questionReadsBook.reset(); this.questionReadsRevision++;
       this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.resetUnreadQuietState(); this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
       this.todosV2Prefs = defaultClientTodosV2Prefs(); this.labsSeen = null; this.todosV2Saving = false; this.todosV2Error = ''; this.timelineHighlights = false; this.timelineHighlightsSupported = false; this.timelineHighlightsSaving = false; this.timelineHighlightsConflict = false; this.timelineHighlightsError = ''; this.timelineHighlightsEventConversation = ''; this.timelineHighlightsRevision++; this.dictationTranscriptionMode = ''; this.dictationTranscriptionExtension = ''; this.dictationTranscriptionReady = false; this.interjectBackground = false; this.interjectBackgroundSupported = false; this.interjectBackgroundSaving = false; this.interjectBackgroundError = ''; this.interjectBackgroundRevision++; this.assistantSettingsRevision++; this.assistantLabsRevision++; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; this.hubCompatDetail = ''; if (!this.detached) replyTranslationStore.resetAll();
       this.namingAgentKeys = [];
@@ -3151,6 +3177,10 @@ export class ClientModel {
     const forgettingRecordings = this.context ? KnowledgeRecording.forgetProfile(id, this.context) : Promise.resolve();
     const forgettingLook = deviceLook.forgetHub(id, profile.hubId || id);
     // Retire writes before awaiting credential removal so late callbacks cannot recreate cached content.
+    purgeFeedMemoryCacheForHub(this.local as Object, id);
+    if (profile.hubId && profile.hubId !== id && !sharedHubElsewhere) {
+      purgeFeedMemoryCacheForHub(this.local as Object, profile.hubId);
+    }
     const purging = this.local.purgeHub(id);
     const purgingArchive = this.archiveStore.purgeHub(id);
     const purgingDistinctHubArchive = profile.hubId && profile.hubId !== id && !sharedHubElsewhere
@@ -3195,6 +3225,7 @@ export class ClientModel {
         try { await hook(id, this.context); } catch (_) {}
       }
       if (!this.detached && (!this.profile.id || this.profile.id === id)) {
+        this.resetWidgetMeetings();
         try { await clearWidgetSnapshot(this.context); } catch (_) {}
       }
     }
@@ -3475,8 +3506,12 @@ export class ClientModel {
           }
         }
         if (type === 'inbox') this.inboxRead.change++;
-        if (type === 'todo') this.todoRead.change++;
-        this.queueRefresh(['session','sessions','sessions_delta','session_delta','machines','managers','todo','inbox'].includes(type));
+        if (type === 'todo' || type === 'todos' || type === 'task' || type === 'tasks') {
+          this.todoRead.change++;
+          this.repository?.invalidateInFlightGets?.('/api/v1/todos');
+          this.repository?.invalidateInFlightGets?.('/api/v1/tasks');
+        }
+        this.queueRefresh(['session','sessions','sessions_delta','session_delta','machines','managers','todo','todos','task','tasks','inbox'].includes(type));
       }
     } catch (_) { this.error = 'failed'; }
   }
@@ -6310,7 +6345,8 @@ export class ClientModel {
   private async restoreCachedTranscript(row: ResourceRow): Promise<void> {
     const generation = this.generation, scope = this.scope(), target = this.target(row), selection = this.selectionGeneration;
     try {
-      const saved = await this.local.get('transcript:' + target);
+      const memCached = feedMemoryCacheFor(this.local as Object).get(target);
+      const saved = memCached ? memCached : await this.local.get('transcript:' + target);
       if (!saved || !this.owns(generation, scope) || selection !== this.selectionGeneration || target !== this.target() || this.transcript) return;
       const reducer = new TranscriptReducer(); reducer.restore(JSON.parse(saved) as TranscriptSnapshot);
       this.publishTranscript(reducer.items, false, reducer.hasMore === false); this.hasMoreMessages = false;
@@ -8600,7 +8636,7 @@ export class ClientModel {
     this.namingAgentKeys = [];
     this.demo = true; this.pairingRequired = false; this.connected = true; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; this.hubCompatDetail = ''; if (!this.detached) replyTranslationStore.resetAll(); this.profile = new HubProfile('demo', tr('local_demo')); this.profile.hubId = 'demo'; this.profile.manager = 'demo';
     this.resetCollaborationRoles();
-    this.features = []; this.rememberedHubModules = null; this.sidebarConfig = ''; this.navigationSyncStatus = 'localOnly'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.questionReadsBook.reset(); this.questionReadsRevision++;
+    this.features = []; this.rememberedHubModules = null; this.sidebarConfig = ''; this.navigationSyncStatus = 'localOnly'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.resetWidgetMeetings(); this.questionReadsBook.reset(); this.questionReadsRevision++;
     this.countsViews = {}; this.countsRevision++; this.pushGradingEnabled = undefined;
     this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = true; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.resetUnreadQuietState(); this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined;
     void this.loadBotmuxDisplayMode();
@@ -8839,6 +8875,7 @@ export class ClientModel {
     await this.localAiBridge.purgeHub('demo').catch(() => {});
     await this.confidentialVault?.remove('demo').catch(() => {});
     this.offlineOutbox.forgetHub('demo');
+    purgeFeedMemoryCacheForHub(this.local as Object, 'demo');
     await this.local.purgeHub('demo').catch(() => {});
     if (this.demo || this.profile.id === 'demo') {
       this.offlineQueueItems = [];

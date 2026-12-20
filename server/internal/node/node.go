@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/errreport"
+	"github.com/nwverse/persona/server/internal/errreport/nodeerrors"
 	"github.com/nwverse/persona/server/internal/execpolicy"
 	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/hooks/hookreceipt"
@@ -34,6 +35,8 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/machineops"
+	filelocal "github.com/nwverse/persona/server/internal/machineops/local"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
@@ -63,6 +66,7 @@ import (
 	"github.com/nwverse/persona/server/internal/streams"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/transcript/diskindex"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -158,8 +162,9 @@ type Node struct {
 	// fileReadDeps replaces file.read's filesystem operations in tests.
 	fileReadDeps   *fileReadDependencies
 	workspaceState localws.State
-	// usageMap is the disk usage map's scans, cache and trash record (machine_storage_usage.go), made on first use.
-	usageMap usageMapState
+	// usageSvc is the disk usage map's scans, cache and trash ledger (machine_storage_usage.go), built once.
+	usageSvcOnce sync.Once
+	usageSvc     *machineops.UsageService
 
 	home                string
 	allowTempCodexHomes bool   // tests with short-lived fixture homes only; production leaves this false
@@ -402,10 +407,12 @@ type Node struct {
 
 	// Streaming uploads and test hooks for machine file browser (machine_files_write.go).
 	mfUps                        machineFileUploads
-	machineFileUploadMaxBytes    int64  // test override (0 = proto.MachineFileUploadMaxBytes)
-	machineFileWriteBeforeVerify func() // test hook invoked before pre-rename re-verification
-	machineFilePreviewAfterRead  func() // test hook invoked after preview read before post-read stat verification
-	copyBeforeTreeHook           func() // test hook invoked in copyOne before copyTree
+	machineFileUploadMaxBytes    int64                 // test override (0 = proto.MachineFileUploadMaxBytes)
+	machineFileWriteBeforeVerify func()                // test hook invoked before pre-rename re-verification
+	machineFilePreviewAfterRead  func()                // test hook invoked after preview read before post-read stat verification
+	copyBeforeTreeHook           func()                // test hook invoked in copyOne before copyTree
+	copyEng                      *filelocal.CopyEngine // pinned-root copy engine (filecopy_shell.go), made on first use
+	zipEng                       *filelocal.ZipEngine  // zip archive engine (zip_shell.go), made on first use
 
 	// droppedResume: herdr servers (ServerID) found too old to keep a resume command, each warned about once
 	// (herdrresume.go warnDroppedResume).
@@ -850,7 +857,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.gateLoggedDrop = false
 	n.mu.Unlock()
 	n.peer = rpc.New("n", w)
-	n.peer.ReadLimit = nodeproto.RPCReadLimit
+	runtimeextras.ApplyNodeLimits(n.peer, n.logger.Printf)
 	n.peer.AcceptTrace = true // the hub's trace, passed on by the manager: a send's span starts under it (assistantSend)
 	// Every outbound line hides values handed to Agent starts (secretenv.go).
 	// Terminal frames have already been scrubbed for both output paths.
@@ -883,7 +890,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 		if closer, ok := r.(io.Closer); ok {
 			_ = closer.Close()
 		}
-	}, n.termOutput.revokeAll)
+	}, n.termOutput.RevokeAll)
 	defer n.reload.peer(n.peer, nil)
 	// A tool call whose caller went away (the assistant's turn stopped, a hook killed) ends on the hub too: an
 	// approval it was waiting on is withdrawn, not left to run the call when allowed later (#2597).
@@ -964,6 +971,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	go n.resplitUsage(ctx, n.stateReady)  // the last week split by directory, once (usage_resplit.go)
 	go n.runUsageWindows(ctx)
 	go n.sampleMetrics(ctx)
+	go nodeerrors.Run(ctx, n.peer) // its own error reports, to the manager (nodeerrors.Report)
 	go n.watchPorts(ctx)
 	go n.modelRecoveryLoop(ctx)
 	go n.closeFinishedLoop(ctx) // finished Agents' terminals after their grace period (finished_close.go)
@@ -974,7 +982,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer n.switches().leave(n) // the records of a switch still running go to the next connection's Node
 	// First once the connection ended: the hook events it never sent are in the spool before the next one replays it.
 	defer n.hookOut.Wait(5 * time.Second)
-	defer n.termOutput.revokeAll()
+	defer n.termOutput.RevokeAll()
 	err := n.peer.Serve(ctx, r)
 	cancel() // accepted local calls stay with this session as it ends
 	return err
@@ -1016,22 +1024,18 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 // stateLoadTimeout bounds one try of state.load.
 const stateLoadTimeout = 20 * time.Second
 
-// loadState pulls this machine's session state from the hub (Postgres) and uploads a legacy sessions.json once. It
-// says whether the state came. Loaded or not, it ends the loading (stateFile.loading): what is not there by then is not
-// Persona's, until a later try on this connection brings it (reloadState).
+// loadState pulls session state from the hub and uploads legacy sessions.json once.
 func (n *Node) loadState(ctx context.Context) bool {
 	defer n.ultracodeStateLoaded()
+	n.resident.StateDirty().NextConnEpoch()
 	n.state.mu.Lock()
-	n.state.persist = n.persistState
+	n.state.persist, n.state.onDelete = n.persistState, func(id string) { n.resident.StateDirty().ClearClean(id, 0) }
 	n.state.mu.Unlock()
 	n.importLegacyState()
 	return n.fetchState(ctx)
 }
 
-// reloadState tries state.load again after a first try failed, after each wait of hooks.ReplayRetryAfter (the last one
-// repeating), until the state comes or the connection ends: a manager whose database failed once must not leave the
-// whole connection on an empty state (report-only events of Persona's own sessions taken for others) and the spool
-// held until the next one. It says whether the state came.
+// reloadState retries state.load on backoff until it succeeds or ctx ends.
 func (n *Node) reloadState(ctx context.Context) bool {
 	for i := 0; ; i++ {
 		if !sleepCtx(ctx, hooks.RetryWait(i)) {
@@ -1044,21 +1048,25 @@ func (n *Node) reloadState(ctx context.Context) bool {
 	}
 }
 
-func (n *Node) notifyState(id string, v sessionState) error {
+func (n *Node) notifyState(id string, v sessionState) error { return n.notifyStateVer(id, v, 0, 0) }
+func (n *Node) notifyStateVer(id string, v sessionState, ver, epoch uint64) error {
 	return n.peer.Notify("state.put", struct {
 		SessionID string       `json:"session_id"`
 		State     sessionState `json:"state"`
-	}{id, v})
+		Version   uint64       `json:"version,omitempty"`
+		ConnEpoch uint64       `json:"conn_epoch,omitempty"`
+	}{id, v, ver, epoch})
 }
 
-// persistState writes session id's record v through the hub (state.put). One a launcher switch writes after this
-// connection ended (it runs on to its end) goes to the next connection's Node, which writes it (switch_share.go).
+// persistState records dirty state and pushes state.put through the hub.
 func (n *Node) persistState(id string, v sessionState) {
+	sd := n.resident.StateDirty()
+	ver := resident.RecordState(sd, id, v)
 	if n.peer == nil {
 		devicewire.ShareCreationLog(n.logf, id, "node_notify", "peer_unavailable")
 		return
 	}
-	if err := n.notifyState(id, v); err != nil {
+	if err := n.notifyStateVer(id, v, ver, sd.ConnEpoch()); err != nil {
 		devicewire.ShareCreationLog(n.logf, id, "node_notify", "send_error")
 		n.switches().keep(n, id, v)
 	} else if v.CreationID != "" || v.Incarnation != "" {
@@ -1066,7 +1074,6 @@ func (n *Node) persistState(id string, v sessionState) {
 	}
 }
 
-// fetchState is one try of state.load: what it brings is merged under what this connection already has.
 func (n *Node) fetchState(ctx context.Context) bool {
 	if n.peer == nil {
 		return false
@@ -1084,16 +1091,22 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	}
 	n.agyQuota.Restore(res.AgyIdleQuotas, n.peer, n.logger)
 	n.restoreBackendOrcaStarts(res.Sessions)
-	n.state.merge(res.Sessions)
+	n.state.persistMu.Lock()
+	resident.ReconcileMerged(n.resident.StateDirty(), res.Sessions, n.state.merge, func(id string) (sessionState, bool, bool) {
+		n.state.mu.Lock()
+		cur, ok := n.state.Sessions[id]
+		_, rev := n.state.revokedGuests[id]
+		n.state.mu.Unlock()
+		return cur, ok, rev
+	}, func(v sessionState) bool { return v.Guest != nil && len(v.Guest) == 0 },
+		func(id string, v sessionState, ver, epoch uint64) { _ = n.notifyStateVer(id, v, ver, epoch) })
+	n.state.persistMu.Unlock()
 	n.state.rememberOlderStarts(res.OlderStarts)
 	forgetOfflineScan()
 	n.flushSegmentInputs()
-	// What a launcher switch that outlived the last connection wrote since, over what the hub had (switch_share.go).
 	n.switches().receive(n)
 	n.clearKeptStopTaskInventories()
-	go n.recoverAssistantTasksAfterConfig(ctx, func(id, text string) error {
-		return n.recoverAssistantSend(ctx, id, text)
-	})
+	go n.recoverAssistantTasksAfterConfig(ctx, func(id, text string) error { return n.recoverAssistantSend(ctx, id, text) })
 	panes := n.state.panes()
 	n.mu.Lock()
 	for pane, id := range panes {
@@ -2140,14 +2153,14 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.CursorDefaultPermissionMode != nil {
 			n.setCursorDefaultPermissionMode(*c.CursorDefaultPermissionMode)
 		}
+		if c.ClaudeDirsBlocked != nil {
+			n.setBlockedClaudeDirs(*c.ClaudeDirsBlocked)
+		}
 		if c.ClaudeDirs != nil || ((c.HubFeatures == nil || c.MachineID != "") &&
 			c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil &&
 			c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil &&
 			c.CursorHistory == nil && c.CursorACP == nil && c.CursorDefaultPermissionMode == nil) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
-		}
-		if c.ClaudeDirsBlocked != nil {
-			n.setBlockedClaudeDirs(*c.ClaudeDirsBlocked)
 		}
 		if c.CodexDirsBlocked != nil {
 			n.setBlockedCodexDirs(*c.CodexDirsBlocked)
@@ -2159,7 +2172,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.MachineID != "" {
 			n.mu.Lock()
 			if n.machineID != c.MachineID {
-				n.termOutput.revokeAll()
+				n.termOutput.RevokeAll()
 				n.machineID = c.MachineID
 			}
 			n.mu.Unlock()
@@ -2276,14 +2289,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		cacheOnly := p.CacheOnly && !forced && p.Host == "" && p.Source == ""
 		var ls []proto.Launcher
 		var err error
-		if cacheOnly {
-			launcherCache.Lock()
+		launcherCache.Lock()
+		// An edited startup file clears at like an invalidation: that list is wrong, not just old.
+		if !forced && (cacheOnly || launcherListFreshLocked(time.Now()) || !launcherCache.at.IsZero()) {
 			ls = launcherCache.list
-			launcherCache.Unlock()
-			ls = n.withAgyProfileLaunchers(ls)
-		} else {
-			ls, err = n.launchers(ctx, forced)
 		}
+		launcherCache.Unlock()
+		if ls == nil && !cacheOnly { // only a refresh, or no usable list yet, waits for the login shell
+			ls, err = n.shellLaunchers(ctx, forced)
+		} else if !cacheOnly { // an expired list is answered at once and read again in the background
+			ls, _ = n.cachedLaunchersWithSettings()
+		}
+		ls = n.withAgyProfileLaunchers(ls)
 		if !forced && slices.ContainsFunc(ls, func(l proto.Launcher) bool { return l.Source == agyProfileSource }) {
 			err = nil
 		}
@@ -2919,7 +2936,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, err
 			}
 			if existing != nil {
-				return n.assistantSendResult(existing.SessionID, sessionexec.QueueReceipt{}), nil
+				return n.assistantSendResult(existing.SessionID, nil), nil // the start asked again: whether it waited unknown
 			}
 			defer func() {
 				var sess *proto.Session
@@ -2945,7 +2962,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if err == nil && id != "" {
 				n.expectFirstLine(id, opts.ClientMsgID, p.Text, len(p.Images), at)
 			}
-			return n.assistantSendResult(id, *queued), err
+			return n.assistantSendResult(id, queued), err
 		}
 		if dedupKey := runtimeextras.ResolveAssistantDedupKey(opts.OnceID, opts.ClientMsgID); p.NewSessionID == "" && p.SessionID != "" && dedupKey != "" {
 			var id string
@@ -2962,18 +2979,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			})
 			if err == nil {
 				if id == "" {
-					id = p.SessionID
+					id = p.SessionID // the same message asked again: its first send's receipt answers
 				}
 				n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
 				if id != p.SessionID {
 					n.recordSegmentInput(id, opts.ClientMsgID)
 				}
 			}
-			return round.answer(n.assistantSendResult(id, cachedQueued)), err
+			return round.answer(n.assistantSendResult(id, &cachedQueued)), err
 		}
 		if p.NewSessionID == "" || opts.ClientMsgID == "" {
 			id, err := send()
-			return round.answer(n.assistantSendResult(id, *queued)), err
+			return round.answer(n.assistantSendResult(id, queued)), err
 		}
 		// A start under a given id with its first message's client_msg_id (a meeting's room, its follow-up, Just me's
 		// new main chat): sent once, and its transcript item carries the id, as a session.send's (echo.go).
@@ -2985,9 +3002,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			})
 		})
 		if err == nil && id == "" {
-			id = p.NewSessionID // the same start asked again while it went: that conversation
+			id, queued = p.NewSessionID, nil // the same start asked again while it went: that conversation
 		}
-		return n.assistantSendResult(id, *queued), err
+		return n.assistantSendResult(id, queued), err
 	case "assistant.guest_prepare": // a guest conversation's directory (assistant_guest.go)
 		return n.assistantGuestPrepare(params)
 	case "assistant.guest_delete": // a meeting's room, at its transcript's cut (assistant_guest.go)
@@ -3078,6 +3095,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		ctx = context.WithValue(ctx, sendTraceKey{}, opts.ClientMsgID)
+		ctx = telemetry.WithNodeSend(ctx, telemetry.BeginNodeSend(n.logf, proto.SendTraceID(opts.ClientMsgID), rpc.CallerTrace(ctx))) // message.node, whichever way it goes
 		ctx = withSupervisionDelivery(ctx, p.MessageSource)
 		// claudepeer.go: who wrote it, for the relay head of an outside Claude's inbox and the card of a message it holds
 		ctx = withRelayFrom(ctx, dialogwire.HeldSend{From: opts.RelayFrom, FromRuntime: opts.RelayFromRuntime, FromSession: opts.RelayFromSession}, opts.RelayFromMachine)
@@ -3095,7 +3113,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		syntheticSegment := isSyntheticSegmentMsgID(opts.ClientMsgID)
 		err := n.execution().Deliveries().OnceReplacing(opts.ClientMsgID, previous, func() error {
 			if retry != nil {
-				return n.sendUnseen(ctx, p.SessionID, p.Text, p.Images, opts, *retry)
+				return telemetry.NodeSendOf(ctx).Handed(n.sendUnseen(ctx, p.SessionID, p.Text, p.Images, opts, *retry))
 			}
 			sendFn := func() error {
 				if err := n.awaitStateLoaded(ctx); err != nil {
@@ -3126,9 +3144,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					callOpts.ClientMsgID = ""
 				}
 				if callOpts.CompactIfFull { // compact_before_send.go (#11137)
-					return n.sendCompacting(ctx, p.SessionID, p.Text, p.Images, callOpts)
+					return telemetry.NodeSendOf(ctx).Handed(n.sendCompacting(ctx, p.SessionID, p.Text, p.Images, callOpts))
 				}
-				return n.send(ctx, p.SessionID, p.Text, p.Images, callOpts)
+				return telemetry.NodeSendOf(ctx).Handed(n.send(ctx, p.SessionID, p.Text, p.Images, callOpts))
 			}
 			if syntheticSegment {
 				err := sendFn()
@@ -3143,6 +3161,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			return n.sendWithEcho(p.SessionID, opts.ClientMsgID, p.Text, len(p.Images), after, p.MessageSource, nil, sendFn) // echo.go
 		})
+		telemetry.NodeSendOf(ctx).End(err) // message.node unless input_written ended it: a refusal, a send already had
 		if err != nil {
 			return ok(withOwnerRoute(err, owner)) // ccplugin.go: an unconfirmed relay still says why it was relayed
 		}
@@ -3398,7 +3417,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		if s := n.termStreamOf(string(a.SessionID)); s != nil {
-			s.setPace(a.Pace)
+			s.SetPace(a.Pace.Gap())
 		}
 		return map[string]bool{"ok": true}, nil
 	case "panes.list": // the terminal browser: every workspace, tab and pane, agent or shell (panes.go)
@@ -3684,10 +3703,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			page = n.applyBotmuxTurns(ctx, p.SessionID, f, page, false)
 			n.toolViews.attach(p.SessionID, page, p.BeforeSeq == 0, f)
 			n.ttft.annotate(p.SessionID, page, p.BeforeSeq == 0)
-			if p.FoldWork {
-				return f.FoldPage(page, p.BeforeSeq == 0)
+			activeIDs := func() []string {
+				return resident.BackgroundPendingToolUseIDs(n.ccPlugins.permLedger(), n.activeAskTable(), p.SessionID)
 			}
-			return page
+			return transcript.FoldNodePage(f, page, params, p.FoldWork, p.BeforeSeq, activeIDs)
 		}
 		if p.AfterSeq != nil {
 			// more_after: the 500 cap cut it short; the caller asks again after the last seq (or takes the latest page).
@@ -3698,7 +3717,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return withSpan(map[string]any{"items": items(page), "has_more": false, "more_after": more}, span, true), nil
 		}
 		if p.Turns > 0 { // the phone pages by exchanges (user prompt + answer), not by rows
-			page, more, span := f.PageTurns(p.BeforeSeq, min(p.Turns, 10), 2000)
+			page, more, span := f.PageTurns(p.BeforeSeq, min(p.Turns, 10), transcript.TurnPageRawLimit(params))
 			return withSpan(map[string]any{"items": items(fold(page)), "has_more": more}, span, false), nil
 		}
 		page, more, span := f.Page(p.BeforeSeq, limit)

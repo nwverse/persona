@@ -93,7 +93,7 @@ func displaySetting(key string) bool {
 	case UIPlacementsKey, "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits",
 		"labs.todo_detail_layout", "labs.verify_drawer", "labs.review_report", "labs.sidebar_keep_place",
 		"labs.code_projects", "labs.focused_directions", "labs.task_detail_tabs", "labs.rpg_role_icons",
-		"labs.main_context_menu", "labs.hide_leader_view_bar", "labs.timeline_highlights",
+		"labs.main_context_menu", "labs.hide_leader_view_bar", "labs.sidebar_derived_click_popover", "labs.timeline_highlights",
 		"labs.agents_highlights", "labs.visual_answers_density", "labs.intelligent_ui_v1":
 		return true
 	default:
@@ -139,6 +139,7 @@ func fleetSetting(key string) bool {
 		"assistant.approval_plain_explain",
 		"assistant.supervised_tasks_quiet_unread",
 		"assistant.fold_routine_relay_replies",
+		"assistant.main_background_to_notifications",
 		"assistant.prompt_runtime_slim",
 		PromptWorkerSlimKey,
 		"assistant.prompt_context_dedup",

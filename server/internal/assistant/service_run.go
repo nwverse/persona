@@ -40,6 +40,8 @@ func (s *Service) Run(ctx context.Context) {
 	s.recoverIdleArchiveAudit(recoverCtx)
 	s.recoverHeldTodoWork(recoverCtx)
 	cancel()
+	unsubSendFacts := s.approvalDurable().SubscribeSendFacts(s.handleSettledSendFact)
+	defer unsubSendFacts()
 	s.fleet.mcpOps.Start(ctx, mcpdedup.StoreOf(s.store()), s.logf)
 	s.main.startOps.Start(ctx, startops.StoreOf(s.store()), s.logf)
 	if !s.schedule().RestoreDelayedWaits(ctx) {
@@ -113,6 +115,7 @@ func (s *Service) runSuperviseLoop(ctx context.Context) {
 		s.backgroundStranded(ctx)
 		s.superviseWatch(ctx, now)
 		s.drainHeldRelays(ctx, now)
+		s.RunConversationPatrol(ctx, now)
 	}
 	s.superviseLoop(ctx)
 }

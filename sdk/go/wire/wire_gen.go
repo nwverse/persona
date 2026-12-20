@@ -1589,6 +1589,10 @@ type MCPToolItem struct {
 	// The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
 	// one under extension dev. Without it only the assistant's conversations get it.
 	Agents bool `json:"agents,omitempty"`
+	// What the tool returns is third-party content (messages, transcripts, feeds, web pages). Read and mixed tools only.
+	// After a call returns, the hub marks the calling turn as an external-data turn: until the owner speaks again or the
+	// turn ends, no write in it is approved without the owner, even under autonomous policy.
+	ExternalData bool `json:"external_data,omitempty"`
 }
 
 // PromptSectionContributionID: identifies one prompt section within its extension.
@@ -2617,10 +2621,11 @@ const (
 	ErrorSourceMac     = "mac"
 	ErrorSourceWatch   = "watch"
 	ErrorSourceVision  = "vision"
+	ErrorSourceNode    = "node"
 )
 
 // ErrorSources are the values of ErrorSource, in order.
-var ErrorSources = []string{"hub", "manager", "web", "android", "ios", "mac", "watch", "vision"}
+var ErrorSources = []string{"hub", "manager", "web", "android", "ios", "mac", "watch", "vision", "node"}
 
 // ErrorKind: what an error report is: a caught exception, a crash (the app died), an ANR (it hung), a Go panic, an
 // error line of a log.
@@ -7737,9 +7742,11 @@ type ConnectorReactionOperator struct {
 
 // ConnectorMessageReaction: one emoji reaction type and its operators on an archived message.
 type ConnectorMessageReaction struct {
-	Key       string                      `json:"key"`
-	Label     string                      `json:"label,omitempty"`
-	Count     int                         `json:"count,omitempty"`
+	Key   string `json:"key"`
+	Label string `json:"label,omitempty"`
+	Count int    `json:"count,omitempty"`
+	// Whether the owner placed this reaction, even when operator details are omitted or truncated.
+	Mine      bool                        `json:"mine,omitempty"`
 	Operators []ConnectorReactionOperator `json:"operators,omitempty"`
 }
 
@@ -7931,14 +7938,16 @@ type ConnectorKBItem struct {
 	// The store's: who owns a controlled document (kb.put_doc). A connector's is ignored.
 	Writer *ConnectorKBDocWriter `json:"writer,omitempty"`
 	// Every place the content was read from.
-	Sources      []ConnectorKBSourceRef `json:"sources,omitempty"`
-	Importance   string                 `json:"importance,omitempty"`
-	Relevance    int                    `json:"relevance,omitempty"`
-	Tags         []string               `json:"tags,omitempty"`
-	Locked       bool                   `json:"locked,omitempty"`
-	TaggedAt     time.Time              `json:"tagged_at,omitzero"`
-	Pinned       string                 `json:"pinned,omitempty"`
-	LockedFields []string               `json:"locked_fields,omitempty"`
+	Sources    []ConnectorKBSourceRef `json:"sources,omitempty"`
+	Importance string                 `json:"importance,omitempty"`
+	Relevance  int                    `json:"relevance,omitempty"`
+	Tags       []string               `json:"tags,omitempty"`
+	// Add-only sensitive-information categories attached by policy inspection, kept apart from tags.
+	SensitiveCategories []string  `json:"sensitive_categories,omitempty"`
+	Locked              bool      `json:"locked,omitempty"`
+	TaggedAt            time.Time `json:"tagged_at,omitzero"`
+	Pinned              string    `json:"pinned,omitempty"`
+	LockedFields        []string  `json:"locked_fields,omitempty"`
 	// The store's: which extension holds a locked field. A connector's is ignored.
 	Provenance map[string]ConnectorKBProvenance `json:"provenance,omitempty"`
 	// The store's: the links the user removed, by list. A connector's is ignored.
@@ -8607,17 +8616,27 @@ type KBHandle struct {
 }
 
 // KBListParams: kb.list: one kind's entities, ranked; pages are not a snapshot (deduplicate, read again when needed).
+// With bodyless_only, kind may be empty for docs and meetings or name docs, meetings or events; untitled link-only
+// stubs are included, sensitive entries hidden from the caller are omitted before paging, limit defaults to 500 and
+// may be at most 2000, and observed_since filters on max(at, seen). bodyless_only cannot be combined with body_state,
+// tag or since; exclude_source is valid only with bodyless_only.
 type KBListParams struct {
-	Kind string `json:"kind"`
+	Kind string `json:"kind,omitempty"`
 	// Match any listed body state before pagination. An empty list allows all states.
 	BodyState       []string `json:"body_state,omitempty"`
 	IncludeUntitled bool     `json:"include_untitled,omitempty"`
 	Tag             string   `json:"tag,omitempty"`
-	// 0 is 30.
+	// 0 is 30, or 500 with bodyless_only. Ordinary lists reject more than 200; bodyless_only allows up to 2000.
 	Limit  int `json:"limit,omitempty"`
 	Offset int `json:"offset,omitempty"`
 	// An RFC 3339 time: only entities updated at or after it (a chat: its last message).
 	Since string `json:"since,omitempty"`
+	// Return only URL-bearing items with no stored body content or body hash.
+	BodylessOnly bool `json:"bodyless_only,omitempty"`
+	// An optional RFC 3339 lower bound on max(at, seen), inclusive; empty or omitted disables it.
+	ObservedSince string `json:"observed_since,omitempty"`
+	// With bodyless_only, an optional connector/source id to skip.
+	ExcludeSource string `json:"exclude_source,omitempty"`
 }
 
 type KBListResult struct {
@@ -8627,6 +8646,8 @@ type KBListResult struct {
 	Total int      `json:"total"`
 	// Where the next page starts; none at the end.
 	NextOffset *int `json:"next_offset,omitempty"`
+	// True when this answer is a bodyless_only request; absent from older hubs and ordinary lists.
+	BodylessOnly bool `json:"bodyless_only,omitempty"`
 }
 
 type KBEntry struct {
@@ -8637,9 +8658,11 @@ type KBEntry struct {
 	// P0 (critical) … P3 (ignorable).
 	Importance string `json:"importance,omitempty"`
 	// 0–100: how much it concerns the owner.
-	Relevance           int       `json:"relevance"`
-	Tags                []string  `json:"tags,omitempty"`
-	Updated             time.Time `json:"updated"`
+	Relevance int       `json:"relevance"`
+	Tags      []string  `json:"tags,omitempty"`
+	Updated   time.Time `json:"updated"`
+	// When the source last observed the item; absent when unknown.
+	Seen                time.Time `json:"seen,omitzero"`
 	BodyState           string    `json:"body_state,omitempty"`
 	BodyBytes           int       `json:"body_bytes,omitempty"`
 	BodyFetchedAt       time.Time `json:"body_fetched_at,omitzero"`
