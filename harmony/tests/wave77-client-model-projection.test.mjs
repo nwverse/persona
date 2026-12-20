@@ -1431,3 +1431,78 @@ test('P2-R10-01: listResources(todo) shares todoRead.change fence with refreshTo
     stopClientTimers(m2);
   }
 });
+
+test('P2-R11-01: deleteResource(todo) bumps todoRead.change so post-delete refresh does not reuse pre-delete GET', async () => {
+  const model = createModel('hub-1', 'mgr-a', async () => ({ items: [] }));
+  try {
+    const convRow = ResourceRow.from({ id: 'conversation-42', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Main', role: 'main' }, 'conversation');
+    convRow.manager = 'mgr-a';
+    convRow.machine = 'mac-1';
+    const todoP1 = ResourceRow.from({ id: 't-p1', conversation: 'conversation-42', manager: 'mgr-a', plan_id: 'p1', plan_state: 'open' }, 'todo');
+    todoP1.manager = 'mgr-a';
+    model.mainId = 'conversation-42';
+    model.mainMachineId = 'mac-1';
+    model.selected = convRow;
+    model.conversations = [convRow];
+    model.todos = [todoP1];
+    model.rawPendingInteractionsLoaded = true;
+    model.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+
+    const planRound = [
+      { id: 'r1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'r2', role: 'assistant', kind: 'tool_use', tool_use_id: 'tu-p1', tool_name: 'task_plan', tool_input: {} },
+      { id: 'r3', role: 'user', kind: 'tool_result', tool_use_id: 'tu-p1', text: '{"plan_id":"p1","state":"done"}' }
+    ];
+    model.publishTranscript(planRound, false, true, true);
+    assert.equal(model.activityRounds.length, 0);
+
+    model.mainActivityRow = () => convRow;
+    const page = createActivityPage(model, convRow);
+    page.owner = model;
+    page.generation = model.generation;
+    page.scope = model.scope();
+    page.target = model.target(convRow);
+    page.manager = 'mgr-a';
+    page.transcript = { liveActive: false };
+    page.reprojectTranscript(planRound, false);
+    assert.equal(page.rounds.length, 0);
+
+    let resolvePreDelete;
+    let todosCalls = 0;
+    let removed = false;
+    model.repo = () => ({
+      remove: async (row) => {
+        assert.equal(row.id, 't-p1');
+        removed = true;
+      },
+      todos: () => {
+        todosCalls++;
+        if (todosCalls === 1) return new Promise((r) => { resolvePreDelete = r; });
+        return Promise.resolve([]);
+      }
+    });
+
+    // Overlapping pre-delete GET starts (no WS event at any step)
+    const preDeleteTask = model.refreshTodosSnapshot(true);
+    const deleted = await model.deleteResource(todoP1);
+    assert.equal(deleted, true);
+    assert.equal(removed, true);
+    assert.equal(todosCalls, 2, 'P2-R11-01: deleteResource must issue a fresh post-delete GET instead of reusing pre-delete GET');
+    assert.equal(model.todos.length, 0);
+    assert.equal(model.resourceRows.length, 0);
+    assert.equal(model.activityRounds.length, 1, 'P2-R11-01: Main Chat detaches immediately after post-delete empty snapshot');
+    page.rolesChanged();
+    assert.equal(page.rounds.length, 1, 'P2-R11-01: activity sheet updates consistently');
+
+    // Delayed pre-delete GET resolves with deleted open todo -> must NOT resurrect!
+    resolvePreDelete([todoP1]);
+    await preDeleteTask;
+    assert.equal(model.todos.length, 0, 'P2-R11-01: delayed pre-delete GET must not resurrect deleted todo');
+    assert.equal(model.resourceRows.length, 0);
+    assert.equal(model.activityRounds.length, 1, 'P2-R11-01: Main Chat stays detached');
+    page.rolesChanged();
+    assert.equal(page.rounds.length, 1, 'P2-R11-01: activity sheet stays detached');
+  } finally {
+    stopClientTimers(model);
+  }
+});

@@ -8261,6 +8261,7 @@ export class ClientModel {
     try {
       const repo = this.repo(); await repo.remove(row);
       if (!this.owns(generation, scope)) return false;
+      if (row.kind === 'todo') this.todoRead.change++;
       await this.listResources(row.kind); return this.owns(generation, scope) && this.target() === target;
     } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); return false; }
   }
