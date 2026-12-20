@@ -45,10 +45,10 @@ func (p Project) Roots() []ProjectRoot { return p.roots }
 
 // projectWire is the typed project/list item envelope.
 type projectWire struct {
-	ID       string             `json:"id"`
-	Name     string             `json:"name"`
-	Roots    []projectRootWire  `json:"roots"`
-	Position int64              `json:"position"`
+	ID       string            `json:"id"`
+	Name     string            `json:"name"`
+	Roots    []projectRootWire `json:"roots"`
+	Position int64             `json:"position"`
 }
 
 type projectRootWire struct {

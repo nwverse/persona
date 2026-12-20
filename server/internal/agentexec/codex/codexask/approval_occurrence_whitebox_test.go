@@ -37,4 +37,5 @@ func TestCodexApprovalOccurrenceTimestampSurvivesScans(t *testing.T) {
 	third.CreatedAt = book.Ensure(session, third.ID, later)
 	if third.ID != first.ID || !third.CreatedAt.Equal(later) || !third.CreatedAt.After(first.CreatedAt) {
 		t.Fatalf("later dialog must be a new occurrence: first=%+v third=%+v", first, third)
-	}}
+	}
+}

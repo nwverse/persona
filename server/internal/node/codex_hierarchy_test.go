@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-
 func TestCodexHistoricalHierarchyWithoutDesktop(t *testing.T) {
 	n := remoteTestNode(t)
 	home := canonicalCodexHome(t.TempDir(), n.home)

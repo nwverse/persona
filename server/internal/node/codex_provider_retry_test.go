@@ -54,4 +54,3 @@ func TestProviderRetryIsScopedToTheOpenTurnAndSupersededByProgress(t *testing.T)
 	pos.turn = turn
 	check(t0.Add(30*time.Second+codexRetryTTL), 0, true)
 }
-

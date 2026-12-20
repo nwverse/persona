@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-
-
 func TestCodexResolveRolloutPathStripsWinExtended(t *testing.T) {
 	const (
 		plain    = `C:\Users\dev\.codex\sessions\2026\12\14\rollout-2026-12-14T10-00-00-01961234-5678-7000-8000-000000000002.jsonl`
