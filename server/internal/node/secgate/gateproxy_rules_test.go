@@ -30,9 +30,9 @@ func TestValidateProxyPathRules(t *testing.T) {
 		}
 	}
 	good := map[string]string{
-		"":                            "/",
-		"/agent/v1/me":                "/agent/v1/me",
-		"/agent/v1/conversations/a%20b/messages":   "/agent/v1/conversations/a b/messages",
+		"":                                       "/",
+		"/agent/v1/me":                           "/agent/v1/me",
+		"/agent/v1/conversations/a%20b/messages": "/agent/v1/conversations/a b/messages",
 		"/agent/v1/conversations/caf%C3%A9/messages": "/agent/v1/conversations/café/messages",
 		"/agent/v1/conversations/feed-1/messages/":   "/agent/v1/conversations/feed-1/messages/",
 	}
