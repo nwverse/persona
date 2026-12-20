@@ -75,6 +75,11 @@ const SENSITIVE_PATTERNS: readonly RegExp[] = [
 
 const CONTROL_AND_INVISIBLE_RE: RegExp = /[\u0000-\u001f\u007f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const NON_WS_CONTROL_AND_INVISIBLE_RE: RegExp = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+const EMBEDDED_WS_SENSITIVE_PATTERNS: readonly RegExp[] = [
+  /\bB[\t\r\n]*e[\t\r\n]*a[\t\r\n]*r[\t\r\n]*e[\t\r\n]*r\s+\S{8,}/i,
+  /\bA[\t\r\n]*u[\t\r\n]*t[\t\r\n]*h[\t\r\n]*o[\t\r\n]*r[\t\r\n]*i[\t\r\n]*z[\t\r\n]*a[\t\r\n]*t[\t\r\n]*i[\t\r\n]*o[\t\r\n]*n[\t\r\n ]*[:=][\t\r\n ]*(?:B[\t\r\n]*e[\t\r\n]*a[\t\r\n]*r[\t\r\n]*e[\t\r\n]*r|B[\t\r\n]*a[\t\r\n]*s[\t\r\n]*i[\t\r\n]*c|D[\t\r\n]*i[\t\r\n]*g[\t\r\n]*e[\t\r\n]*s[\t\r\n]*t|T[\t\r\n]*o[\t\r\n]*k[\t\r\n]*e[\t\r\n]*n)\s+\S+/i,
+  /-----B[\t\r\n]*E[\t\r\n]*G[\t\r\n]*I[\t\r\n]*N[A-Z0-9 \t\r\n]*P[\t\r\n]*R[\t\r\n]*I[\t\r\n]*V[\t\r\n]*A[\t\r\n]*T[\t\r\n]*E[\s]+K[\t\r\n]*E[\t\r\n]*Y-----/i
+];
 const PERCENT_BYTES_RE: RegExp = /(?:%[0-9A-Fa-f]{2})+/g;
 const SHARE_AUTHORITY_AT_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/?#\s]*@/i;
 const SHARE_FORBIDDEN_SYS_PATH_RE = /(?:^|\/)(?:etc|proc|sys|dev|root|system|vendor)(?:\/|$)|\/data\/(?:local|system)(?:\/|$)/i;
@@ -156,14 +161,20 @@ function matchesAnyShareSensitivePattern(candidate: string): boolean {
 export function containsSensitiveShareData(raw: string): boolean {
   if (!raw) return false;
   const decoded = decodePercentSafe(raw);
+  const strippedRaw = stripNonWhitespaceControlAndInvisible(raw);
+  const strippedDecoded = stripNonWhitespaceControlAndInvisible(decoded);
+  for (let i = 0; i < EMBEDDED_WS_SENSITIVE_PATTERNS.length; i++) {
+    const re = EMBEDDED_WS_SENSITIVE_PATTERNS[i];
+    if (re.test(strippedRaw) || re.test(strippedDecoded)) return true;
+  }
   const forms: readonly string[] = [
     raw,
     stripControlAndInvisible(raw),
-    stripNonWhitespaceControlAndInvisible(raw),
+    strippedRaw,
     collapseSpaceAndInvisible(raw),
     decoded,
     stripControlAndInvisible(decoded),
-    stripNonWhitespaceControlAndInvisible(decoded),
+    strippedDecoded,
     collapseSpaceAndInvisible(decoded)
   ];
   for (let i = 0; i < forms.length; i++) {

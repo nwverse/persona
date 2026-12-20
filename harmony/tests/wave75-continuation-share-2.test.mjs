@@ -126,6 +126,12 @@ test('1. ContinuationState v2 enforces strict identities, integer versions, v1 c
     'Bearer super_secret_token_999',
     'B\u0000earer super_secret_token_999',
     'B\u0000earer\tabcdefgh12345678',
+    'Bea\trer\tabcdefgh12345678',
+    'Bea\r\nrer secret_token_12345',
+    'B\u0000ea\trer\nsecret_token_12345',
+    'Bea%09rer%20secret_token_12345',
+    'Auth\torization: Ba\tsic dXNlcjpwYXNz',
+    '-----BE\tGIN RSA PRI\nVATE KEY-----',
     'Bea\r\nrer super_secret_token_999',
     'Bea\trer super_secret_token_999',
     'Be\u200barer super_secret_token_999',
@@ -481,6 +487,22 @@ test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycl
   assert.equal(sharePayload.containsSensitiveShareData('Bea\r\nrer secret_value_123'), true);
   assert.equal(sharePayload.containsSensitiveShareData('B\u0000earer\tabcdefgh12345678'), true);
   assert.equal(sharePayload.sanitizeShareText('B\u0000earer\tabcdefgh12345678'), '');
+  for (const mixed of [
+    'Bea\trer\tabcdefgh12345678',
+    'Bea\r\nrer secret_token_12345',
+    'B\u0000ea\trer\nsecret_token_12345',
+    'Bea%09rer%20secret_token_12345',
+    'Auth\torization: Ba\tsic dXNlcjpwYXNz',
+    '-----BE\tGIN RSA PRI\nVATE KEY-----'
+  ]) {
+    assert.equal(sharePayload.containsSensitiveShareData(mixed), true, `should detect mixed ws: ${mixed}`);
+    assert.equal(sharePayload.sanitizeShareText(mixed), '');
+    assert.equal(sharePayload.sanitizeShareTitle(mixed, 'Fallback'), 'Fallback');
+  }
+  assert.equal(sharePayload.containsSensitiveShareData('Be a reroute helper\tfor\nlong text 85% complete'), false);
+  assert.equal(sharePayload.containsSensitiveShareData('Bearer of good news today'), false);
+  assert.equal(continuation.containsSensitiveContinuationText('Be a reroute helper\tfor\nlong text 85% complete'), false);
+  assert.equal(continuation.containsSensitiveContinuationText('Bearer of good news today'), false);
   assert.equal(sharePayload.containsSensitiveShareData('password%3Dsecret123'), true);
   assert.equal(sharePayload.containsSensitiveShareData('a'.repeat(4200) + ' password=hunter2'), true);
   assert.equal(sharePayload.sanitizeShareText('Progress 85% complete'), 'Progress 85% complete');
@@ -500,6 +522,18 @@ test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycl
   assert.equal(sharePayload.sanitizeShareUrl('https://evil-.example/path'), '');
   assert.equal(sharePayload.sanitizeShareUrl('https://a.-b.example/path'), '');
   assert.equal(sharePayload.sanitizeShareUrl('https://sub-1.example.com:8443/ok'), 'https://sub-1.example.com:8443/ok');
+  assert.equal(sharePayload.sanitizeShareUrl('https://example.com:1/ok'), 'https://example.com:1/ok');
+  assert.equal(sharePayload.sanitizeShareUrl('https://example.com:65535/ok'), 'https://example.com:65535/ok');
+  const lbl63 = 'a'.repeat(63);
+  const lbl64 = 'a'.repeat(64);
+  assert.equal(sharePayload.sanitizeShareUrl(`https://${lbl63}.example.com/ok`), `https://${lbl63}.example.com/ok`);
+  assert.equal(sharePayload.sanitizeShareUrl(`https://${lbl64}.example.com/ok`), '');
+  const host253 = `${'a'.repeat(63)}.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(58)}.co`;
+  assert.equal(host253.length, 253);
+  assert.equal(sharePayload.sanitizeShareUrl(`https://${host253}/ok`), `https://${host253}/ok`);
+  const host254 = `${'a'.repeat(63)}.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(59)}.co`;
+  assert.equal(host254.length, 254);
+  assert.equal(sharePayload.sanitizeShareUrl(`https://${host254}/ok`), '');
 
   // Own-bundle-only file URI check (rejects foreign bundle & arbitrary content://)
   assert.equal(sharePayload.isSafeHarmonyShareFileUri('file://com.evil.other/data/storage/el2/base/a.png', 'com.example.persona'), false);
