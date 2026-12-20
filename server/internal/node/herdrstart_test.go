@@ -21,14 +21,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The package's tests never start a real herdr: a node whose (fake) herdr is down would otherwise run `herdr server`
-// on the machine running the tests. Tests of starting replace it (withLaunchHerdr).
-func init() {
-	launchHerdr = func(context.Context, string, string) (<-chan error, error) {
-		return nil, errors.New("tests do not start a real herdr")
-	}
-	herdr.ReportSeq = func() int64 { return 7 } // traces compare reports whole
-}
+// The process-wide no-real-herdr default for launchHerdr and herdr.ReportSeq lives in the untagged
+// testkit_node_shard_test.go init so every shard binary gets it; tests of starting replace launchHerdr (withLaunchHerdr).
 
 // Down, installed and allowed: the server is started once, from the login shell's herdr, and the call returns once
 // its socket answers — eight requests at once (a burst from the phone) still start one server.

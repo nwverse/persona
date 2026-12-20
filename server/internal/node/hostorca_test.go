@@ -1,4 +1,8 @@
-//go:build !node_shard || node_host
+// This file is intentionally shard-untagged: it owns the package's single TestMain and the process-wide test harness
+// (HOME isolation, child-mode dispatch and the partitioned re-execution). Every shard binary - including the empty
+// shard and the agy/claude/larkgate/cursoracp/t3codebridge shards - must link that entrypoint, or those shards run
+// without the isolation and child-mode handling the rest of the suite relies on. The host Orca tests in this file
+// therefore compile in every shard too; the permanent node-shard guard forbids moving TestMain/init into a tagged file.
 
 package node
 

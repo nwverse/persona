@@ -52,6 +52,25 @@ import (
 // carries no //go:build shard tag and must stay free of Test/Benchmark/Fuzz/Example functions. Helpers referenced by
 // more than one shard, or by an untagged test, live here so each `-tags node_shard[,node_<cluster>]` build resolves.
 
+// Process-wide safe defaults for every shard binary. These package-level init hooks used to live in cluster-tagged
+// files (herdrstart_test.go -> node_host, claude_start_signin_test.go -> node_claude); a tagged init is absent from
+// every other shard, so those binaries could start a real herdr or probe the machine's real Claude. testkit is
+// untagged and compiled by every shard, and init is not a Test/Benchmark/Fuzz/Example function, so it keeps the
+// helper-only size exemption. Tests that need another answer override the global and restore it via t.Cleanup.
+func init() {
+	// The package's tests never start a real herdr: a node whose (fake) herdr is down would otherwise run
+	// `herdr server` on the machine running the tests. Tests of starting replace it (withLaunchHerdr).
+	launchHerdr = func(context.Context, string, string) (<-chan error, error) {
+		return nil, errors.New("tests do not start a real herdr")
+	}
+	herdr.ReportSeq = func() int64 { return 7 } // traces compare reports whole
+	// Tests start Claude with its sign-in not known, which the start gate lets through unless a test answers the gate
+	// itself. Without this default the probe would ask whatever Claude Code the machine's login shell finds.
+	claudeStartAuthOf = func(*Node, context.Context, string, claudeAuthOpts) (proto.ClaudeAuthStatus, error) {
+		return proto.ClaudeAuthStatus{State: proto.ClaudeAuthUnknown}, nil
+	}
+}
+
 func cursorACPTestPeerPair(t *testing.T, onReq func(context.Context, string, json.RawMessage) (any, error), onEvt func(string, json.RawMessage)) *rpc.Peer {
 	t.Helper()
 	serverConn, clientConn := net.Pipe()

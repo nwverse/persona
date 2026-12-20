@@ -711,6 +711,20 @@ into testkit would both leave the empty shard unable to resolve them and make th
 committed baseline; keeping the files universal preserves the counts and needs no baseline edit. The ratchet only
 goes down, so a future conversion to `fakeexe.Write` may lower those entries.
 
+Process-wide hooks are a third class of universal file. The root package has exactly one `TestMain`, in
+`hostorca_test.go`; it installs the throw-away `HOME` isolation and dispatches the test binary's child modes
+(runner, preflight, plugin, fake CLI, partitioned re-execution). Tagging that file `node_host` would leave
+`TestMain` out of the empty shard and every other cluster shard, so those binaries would run without HOME
+isolation and child-mode handling; `hostorca_test.go` therefore carries no shard clause and compiles in every
+shard. The same rule applies to package-level `init()` defaults that must hold in every binary: the no-real-herdr
+`launchHerdr` stub and `herdr.ReportSeq` default (formerly `herdrstart_test.go`) and the no-probe
+`claudeStartAuthOf` unknown-answer stub (formerly `claude_start_signin_test.go`) live in the untagged
+`testkit_node_shard_test.go`, which every shard compiles. `init` is not a `Test`/`Benchmark`/`Fuzz`/`Example`
+function, so adding these hooks keeps testkit helper-only and inside the root-size exemption; `TestMain` does
+match the test-function rule, which is why it stays in the universal harness file rather than testkit.
+`TestNodeShardTags` rejects any `func TestMain(` or top-level `func init()` in a shard-tagged file, with planted
+self-tests for both the tagged rejection and the untagged allowance.
+
 ```go
 //go:build !node_shard || node_cursoracp
 ```
@@ -742,7 +756,8 @@ helpers) live in the single untagged `testkit_node_shard_test.go`, which every s
 no Test, Benchmark, Fuzz or Example function. The declarations are moved, not copied, so no symbol is duplicated;
 `TestNodeShardRefs` is the authoritative work list for that move. `TestNodeShardTags` and `TestNodeShardRefs`
 (`server/internal/archguard/node_shard_test.go`, `node_shard_refs_test.go`), with planted self-tests, enforce the
-clause form/cluster list, the helper-only testkit and the source-level cross-shard reference rule. The root-package
+clause form/cluster list, the helper-only testkit, the source-level cross-shard reference rule and the ban on
+`TestMain`/`init` in shard-tagged files. The root-package
 size ratchet does not count the gofmt-mandated shard header/blank separator or a helper-only `testkit_*` file. The
 tags are temporary, like the assistant ones.
 

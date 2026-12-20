@@ -24,12 +24,9 @@ const claudeStartNotLoggedInCode = "claude_not_logged_in"
 // (fakeClaudeStartAuth). The probe would otherwise ask whatever Claude Code the machine's login shell finds (a login
 // profile can put it ahead of a test's fake CLI), and under herdrNode's empty CLAUDE_CONFIG_DIR that one reads a
 // profile of its own that is never signed in: every start was refused on a machine with Claude Code installed and let
-// through on one without (#23212). What the probe answers for each CLI state is claudeauth_test.go's.
-func init() {
-	claudeStartAuthOf = func(*Node, context.Context, string, claudeAuthOpts) (proto.ClaudeAuthStatus, error) {
-		return proto.ClaudeAuthStatus{State: proto.ClaudeAuthUnknown}, nil
-	}
-}
+// through on one without (#23212). What the probe answers for each CLI state is claudeauth_test.go's. The universal
+// unknown-answer default for claudeStartAuthOf is installed by the untagged testkit_node_shard_test.go init so every
+// shard binary gets it; fakeClaudeStartAuth overrides it per test.
 
 // claudeStartAuthAsk is one question the start gate asked: the launcher, and the profile the start pinned.
 type claudeStartAuthAsk struct {
