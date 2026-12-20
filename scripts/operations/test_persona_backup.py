@@ -20,7 +20,11 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+if os.name == "nt":
+    raise unittest.SkipTest("persona_backup.py is a Linux operator tool (systemd user units, fcntl locks)")
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(ROOT / "scripts" / "test"))
+import fake_exe  # noqa: E402
 import persona_backup as pb  # noqa: E402
 
 
@@ -102,9 +106,7 @@ class FakeRestic:
 
     def __init__(self, root: Path):
         self.log = root / "restic.log"
-        self.path = root / "restic"
-        self.path.write_text(textwrap.dedent(f"""\
-            #!{sys.executable}
+        self.path = fake_exe.write(root / "restic", fake_exe.PYTHON + textwrap.dedent(f"""\
             import json, os, sys
             if sys.argv[1:] == ["version"]:
                 print("restic 0.20.0 compiled with go on linux/amd64"); sys.exit(0)
@@ -126,7 +128,6 @@ class FakeRestic:
                 print(json.dumps({{"total_size": 1000, "snapshots_count": 4}}))
             sys.exit(int(os.environ.get("FAKE_RESTIC_EXIT", "0")))
             """))
-        self.path.chmod(0o755)
 
     def calls(self) -> list[dict]:
         if not self.log.exists():
@@ -383,7 +384,7 @@ class CommandTests(TempTest):
 
     def test_old_restic_is_refused(self):
         inst = Install(self.root)
-        inst.restic.path.write_text(f"#!{sys.executable}\nprint('restic 0.16.4 compiled with go')\n")
+        fake_exe.write(self.root / "restic", fake_exe.PYTHON + "print('restic 0.16.4 compiled with go')\n")
         self.assertEqual(inst.main("run"), 1)
         self.assertIn("too old", inst.status()["run"]["last_error"])
 
