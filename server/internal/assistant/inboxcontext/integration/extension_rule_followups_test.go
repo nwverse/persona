@@ -6,6 +6,7 @@ package integration_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -62,60 +63,117 @@ var followupExt = map[string]string{assistant.RoleHeader: "extension", assistant
 // TestRestartedExternalGateJudgesExtensionMuteOnVisibleRowPostgres: after a restart (a fresh Inbox book on the same
 // database, no rule written since) an extension's mute on a visible chat still makes the external Inbox gate judge
 // the chat's open row noise. Before, the extension rule snapshot was empty until the first rule write or collection
-// round, so the gate skipped the extension's mute and routed the event.
+// round, so the gate skipped the extension's mute and routed the event. The second case loads the restarted Inbox
+// while the configuration cannot be read, so the snapshot taken then fails closed: the gate judges by the
+// configuration its sweep reads itself, not by that snapshot.
 func TestRestartedExternalGateJudgesExtensionMuteOnVisibleRowPostgres(t *testing.T) {
-	cfg := w.InboxConfig{Visibility: &w.InboxVisibilityConfig{Sources: []string{"lark"}, Chats: []string{"chat-hidden"}}}
+	for _, tc := range []struct {
+		name         string
+		loadInOutage bool
+	}{{"restart", false}, {"restart during a configuration outage", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := w.InboxConfig{Visibility: &w.InboxVisibilityConfig{Sources: []string{"lark"}, Chats: []string{"chat-hidden"}}}
+			svc, st, hub, seedPG := newPGWorkContextHarness(t, cfg)
+			now := time.Now().UTC().Truncate(time.Second)
+			path := []w.ExternalRef{{Provider: "lark", Container: w.ExternalRefNode{Kind: "chat", ID: "chat-n1"}}}
+			vis := &assistant.InboxItem{
+				ID: "lark:n1:vis", Source: "lark", Kind: assistant.KindGroup, Account: "feishu",
+				Title: "N1 visible", Where: "N1 chat", Preview: "N1 visible preview", Tier: assistant.TierAction,
+				StartedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour), Last: "om_n1",
+				Lark:         &assistant.InboxLark{FeedID: "chat-n1", IsGroup: true, SenderID: "ou_n1"},
+				ExternalPath: path,
+			}
+			seedPG(vis)
+			code, out, raw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/mutes", `{"item_id":"`+vis.ID+`","tag":"chat"}`, followupExt)
+			if code != http.StatusOK || out["settled"] != float64(1) {
+				t.Fatalf("ext mute chat-n1 = %d %s, want settled=1", code, raw)
+			}
+			if code, _, raw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/"+vis.ID+"/done", `{"done":false}`, nil); code != http.StatusOK {
+				t.Fatalf("owner reopen = %d %s", code, raw)
+			}
+			if code, out, raw := callWorkContext(t, svc, http.MethodGet, "/api/v1/inbox/"+vis.ID, "", nil); code != http.StatusOK || out["done_at"] != nil {
+				t.Fatalf("owner reopen left %s done: %d %s", vis.ID, code, raw)
+			}
+			ev := w.ExternalInboxEvent{Key: "n1-restart", Ref: path[0], EventID: "om_n1", Path: path,
+				InboxID: w.ExternalInboxItemID(vis.ID), Cursor: "om_n1", Title: "N1 visible"}
+			if err := st.SaveExternalInboxItems(t.Context(), nil, []w.ExternalInboxEvent{ev}, now.Add(-time.Minute)); err != nil {
+				t.Fatalf("SaveExternalInboxItems: %v", err)
+			}
+
+			// The restart: a new service on the same database and hub, whose external worker sweeps at once. It keeps
+			// no knowledge base: Run's loops would still be writing one in the test's temporary directory as it goes.
+			probe := &gateProbeStore{Store: st, first: make(chan string, 1)}
+			restarted := assistant.New(assistant.Options{
+				Hub: hub, Store: func() assistant.Store { return probe }, Modules: []modapi.Module{}, Logf: func(string, ...any) {},
+			})
+			if tc.loadInOutage {
+				hub.mu.Lock()
+				hub.cfgErr = errors.New("configuration unavailable")
+				hub.mu.Unlock()
+				if _, err := restarted.InboxSourceMutes(t.Context(), ""); err != nil { // loads the Inbox
+					t.Fatalf("load the restarted Inbox: %v", err)
+				}
+				hub.mu.Lock()
+				hub.cfgErr = nil
+				hub.mu.Unlock()
+			}
+			runCtx, cancel := context.WithCancel(context.Background())
+			stopped := make(chan struct{})
+			go func() { defer close(stopped); restarted.Run(runCtx) }()
+			defer func() { cancel(); <-stopped }()
+			wait, stop := testDeadline(t)
+			defer stop()
+			select {
+			case got := <-probe.first:
+				if got != "noise" {
+					t.Fatalf("restarted external gate decided %q for a row the extension muted, want noise", got)
+				}
+			case <-wait.Done():
+				t.Fatal("the restarted external worker never decided the event")
+			}
+		})
+	}
+}
+
+// TestRestartedInboxHonoursExtensionTwinPolicyOnVisibleRowPostgres: the snapshot extension-created rules are judged by
+// is taken when the Inbox loads, not left empty until the first rule write or collection round. After a restart, an
+// extension's twin "never" policy on a visible chat still keeps the owner's retry of a failed row from handing it to
+// the AI twin (the retry route judges the policy without refreshing the snapshot itself).
+func TestRestartedInboxHonoursExtensionTwinPolicyOnVisibleRowPostgres(t *testing.T) {
+	cfg := w.InboxConfig{Agent: w.InboxAgentConfig{Enabled: true},
+		Visibility: &w.InboxVisibilityConfig{Sources: []string{"lark"}, Chats: []string{"chat-hidden"}}}
 	svc, st, hub, seedPG := newPGWorkContextHarness(t, cfg)
 	now := time.Now().UTC().Truncate(time.Second)
-	path := []w.ExternalRef{{Provider: "lark", Container: w.ExternalRefNode{Kind: "chat", ID: "chat-n1"}}}
-	vis := &assistant.InboxItem{
-		ID: "lark:n1:vis", Source: "lark", Kind: assistant.KindGroup, Account: "feishu",
-		Title: "N1 visible", Where: "N1 chat", Preview: "N1 visible preview", Tier: assistant.TierAction,
-		StartedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour), Last: "om_n1",
-		Lark:         &assistant.InboxLark{FeedID: "chat-n1", IsGroup: true, SenderID: "ou_n1"},
-		ExternalPath: path,
+	failed := &assistant.InboxItem{
+		ID: "lark:n1:failed", Source: "lark", Kind: assistant.KindGroup, Account: "feishu",
+		Title: "N1 failed", Where: "N1 twin chat", Preview: "N1 failed preview", Tier: assistant.TierAction,
+		StartedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour), Last: "om_n1_failed",
+		Lark:     &assistant.InboxLark{FeedID: "chat-n1-twin", IsGroup: true, SenderID: "ou_n1"},
+		Handling: &assistant.InboxHandling{State: assistant.HandlingFailed, Error: "timed out"},
 	}
-	seedPG(vis)
-	code, out, raw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/mutes", `{"item_id":"`+vis.ID+`","tag":"chat"}`, followupExt)
-	if code != http.StatusOK || out["settled"] != float64(1) {
-		t.Fatalf("ext mute chat-n1 = %d %s, want settled=1", code, raw)
+	seedPG(failed)
+	if code, _, raw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/policies",
+		`{"item_id":"`+failed.ID+`","tag":"chat","twin":"never"}`, followupExt); code != http.StatusOK {
+		t.Fatalf("ext twin-never policy = %d %s", code, raw)
 	}
-	if code, _, raw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/"+vis.ID+"/done", `{"done":false}`, nil); code != http.StatusOK {
-		t.Fatalf("owner reopen = %d %s", code, raw)
+	retry := func(svc *assistant.Service, when string) {
+		t.Helper()
+		code, out, raw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/"+failed.ID+"/retry", `{}`, nil)
+		if code != http.StatusConflict || out["code"] != "inbox_retry_disabled" {
+			t.Fatalf("owner retry %s = %d %s, want 409 inbox_retry_disabled (the extension's twin policy)", when, code, raw)
+		}
 	}
-	if code, out, raw := callWorkContext(t, svc, http.MethodGet, "/api/v1/inbox/"+vis.ID, "", nil); code != http.StatusOK || out["done_at"] != nil {
-		t.Fatalf("owner reopen left %s done: %d %s", vis.ID, code, raw)
-	}
-	ev := w.ExternalInboxEvent{Key: "n1-restart", Ref: path[0], EventID: "om_n1", Path: path,
-		InboxID: w.ExternalInboxItemID(vis.ID), Cursor: "om_n1", Title: "N1 visible"}
-	if err := st.SaveExternalInboxItems(t.Context(), nil, []w.ExternalInboxEvent{ev}, now.Add(-time.Minute)); err != nil {
-		t.Fatalf("SaveExternalInboxItems: %v", err)
-	}
-
-	// The restart: a new service on the same database and hub, whose external worker sweeps at once.
-	probe := &gateProbeStore{Store: st, first: make(chan string, 1)}
+	retry(svc, "before the restart")
 	kbDir := t.TempDir()
 	if _, err := kb.NewStore(kbDir); err != nil {
 		t.Fatal(err)
 	}
 	restarted := assistant.New(assistant.Options{
-		Hub: hub, Store: func() assistant.Store { return probe }, KB: &knowledge.Options{Dir: kbDir},
+		Hub: hub, Store: func() assistant.Store { return st }, KB: &knowledge.Options{Dir: kbDir},
 		Modules: []modapi.Module{}, Logf: func(string, ...any) {},
 	})
-	runCtx, cancel := context.WithCancel(context.Background())
-	stopped := make(chan struct{})
-	go func() { defer close(stopped); restarted.Run(runCtx) }()
-	defer func() { cancel(); <-stopped }()
-	wait, stop := testDeadline(t)
-	defer stop()
-	select {
-	case got := <-probe.first:
-		if got != "noise" {
-			t.Fatalf("restarted external gate decided %q for a row the extension muted, want noise", got)
-		}
-	case <-wait.Done():
-		t.Fatal("the restarted external worker never decided the event")
-	}
+	stopAssistant(t, restarted)
+	retry(restarted, "after the restart")
 }
 
 // ruleCreators maps each rule's value to its created_by_extension ("" when absent) in a GET /mutes or /policies.
