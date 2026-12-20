@@ -183,10 +183,10 @@ func (n *Node) localAssistantRoots() map[int]string {
 		}
 	}
 	n.mu.Lock()
-	for id, p := range n.procs {
+	for id, p := range n.processes.Active() {
 		add(id, p)
 	}
-	for _, p := range n.akeys {
+	for _, p := range n.processes.Keys() {
 		add(p.id, p)
 	}
 	if n.spare != nil {
@@ -643,10 +643,11 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 					"assistant": false, "guest": isGuest}
 				n.putMCPCallerCwd(c, params, auth.sessionID)
 				n.putSourcePermission(c, params, auth.sessionID, req.Name, req.Args)
+				tvOwner := n.captureToolViewOwner(auth.sessionID)
 				if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
 					return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
 				}
-				n.toolViews.stripResult(auth.sessionID, req.Name, &res)
+				n.stripToolViewsForOwner(tvOwner, req.Name, &res)
 				return res
 			}
 		}
@@ -705,8 +706,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			if isGuest {
 				mcpSID = n.guestMCPSessionID(session)
 			}
-			params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
-				"assistant": assistant, "guest": isGuest}
+			params := assistantwire.LocalToolCallParams(req.Name, req.Args, mcpSID, assistant, isGuest)
 			if assistantwire.IsResourceLaneTool(req.Name) {
 				params["verified_lane_caller"] = true
 			}
@@ -718,10 +718,11 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			if origin := n.assistantOrigin(session); origin != "" {
 				params["origin"] = origin
 			}
+			tvOwner := n.captureToolViewOwner(session)
 			if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
 				return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
 			}
-			n.toolViews.stripResult(session, req.Name, &res)
+			n.stripToolViewsForOwner(tvOwner, req.Name, &res)
 			return res
 		}
 		if req.Name == "task_spawn" {
@@ -743,7 +744,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 	}
 	n.mu.Lock()
 	cwd := ""
-	p := n.procs[session]
+	p := n.processes.Session(session)
 	if p != nil {
 		cwd = p.cwd
 	}
@@ -773,10 +774,11 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 	if origin := n.assistantOrigin(session); origin != "" {
 		params["origin"] = origin
 	}
+	tvOwner := n.captureToolViewOwner(session)
 	if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
 		return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
 	}
-	n.toolViews.stripResult(session, req.Name, &res)
+	n.stripToolViewsForOwner(tvOwner, req.Name, &res)
 	return res
 }
 
@@ -785,7 +787,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 func (n *Node) a2aCaller(ctx context.Context, c net.Conn, req sockRequest, claimed string) (string, bool) {
 	if id, ok := n.assistantCaller(c); ok {
 		n.mu.Lock()
-		p := n.procs[id]
+		p := n.processes.Session(id)
 		round := p != nil && p.toolSet == roundToolSet
 		n.mu.Unlock()
 		if round && req.Name != assistantwire.ExpandEventTool {
@@ -1164,7 +1166,7 @@ func (n *Node) runtimeAgentCaller(line []int, req sockRequest, claimed string) (
 	}
 	owned := false
 	if id != "" {
-		if h.isAgyDesktopRuntime() {
+		if h.isAgyDesktopRuntime() || req.Name == "secret_store" { // a closed or historical session never gets a secret_store caller
 			owned = n.runtimes.ownsLive(h, id)
 		} else {
 			owned = n.runtimes.owns(h, id)

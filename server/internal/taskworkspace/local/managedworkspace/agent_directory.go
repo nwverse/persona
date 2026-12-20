@@ -61,6 +61,9 @@ func resolveAgentDirectory(path string) (string, error) {
 // protectedSpaceDirectory checks the default layout on the destination,
 // including custom state roots. The RPC carries no trusted workdir_root,
 // so the node enforces the default work directory even for custom profiles.
+// The health space is the exception below its own directory: its runs live in
+// subdirectories of it (charts, reports, wherever a shell went since), so only
+// the health directory itself is refused (#33582).
 func protectedSpaceDirectory(path string, states ...string) bool {
 	if path == "" {
 		return false
@@ -72,20 +75,53 @@ func protectedSpaceDirectory(path string, states ...string) bool {
 			return false
 		}
 		base := strings.ToLower(filepath.Base(dir))
-		space := identity.SpaceOf(dir) != ""
+		if identity.IsMainAssistantDir(dir) {
+			return true
+		}
+		slug := identity.SpaceOf(dir)
+		space, health := slug != "", slug == identity.SpaceHealth
 		for _, state := range states {
 			if state == "" {
 				continue
 			}
-			if identity.IsManagerDirName(base, identity.SpaceHealth) && SamePath(parent, state) ||
-				identity.ValidTrackSlug(base) && identity.IsManagerDirName(filepath.Base(parent), "tracks") && SamePath(filepath.Dir(parent), state) {
+			if (base == "assistant" || strings.HasPrefix(base, "assistant-m-")) && (strings.EqualFold(parent, state) || SamePath(parent, state)) {
+				return true
+			}
+			if identity.IsManagerDirName(base, identity.SpaceHealth) && SamePath(parent, state) {
+				space, health = true, true
+			}
+			if identity.ValidTrackSlug(base) && identity.IsManagerDirName(filepath.Base(parent), "tracks") && SamePath(filepath.Dir(parent), state) {
 				space = true
 			}
 		}
-		if space && !strings.EqualFold(child, "work") {
+		blocked := space && !strings.EqualFold(child, "work")
+		if health {
+			blocked = space && child == ""
+		}
+		if blocked {
 			return true
 		}
 		child = filepath.Base(dir)
 		dir = parent
+	}
+}
+
+// ProtectedAlias also covers an assistant directory that is itself a
+// symbolic link and a worker entering through the physical target.
+func ProtectedAlias(cwd, expected, name string) bool {
+	if name != "assistant" && !strings.HasPrefix(name, "assistant-m-") {
+		return false
+	}
+	root, err := filepath.EvalSymlinks(expected)
+	if err != nil {
+		return false
+	}
+	for dir := filepath.Clean(cwd); ; dir = filepath.Dir(dir) {
+		if strings.EqualFold(dir, root) || SamePath(dir, root) {
+			return true
+		}
+		if filepath.Dir(dir) == dir {
+			return false
+		}
 	}
 }

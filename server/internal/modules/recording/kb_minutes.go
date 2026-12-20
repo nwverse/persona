@@ -103,9 +103,11 @@ func recordingLink(web, id string) string {
 }
 
 // minutesReader is the part of recordingwire.Reader needed to confirm action items.
+// Minutes are read through the domain-neutral KBDocStore (PR-B2-5a), sharing the
+// writers' single snapshot decoder.
 type minutesReader interface {
 	Recording(id recordingwire.ID) (*recordingwire.Recording, bool)
-	ReadMinutes(id recordingwire.ID) (*recordingwire.Minutes, error)
+	KBDoc() recordingwire.KBDocStore
 	Zone() *time.Location
 }
 
@@ -217,7 +219,7 @@ func (s *Recordings) minutesTodos(ctx context.Context, e *recordingRequest, id s
 	s.minutesMu.Lock()
 	defer s.minutesMu.Unlock()
 	rid, _ := recordingwire.ParseID(id)
-	m, err := e.read.ReadMinutes(rid)
+	m, err := writers.ReadMinutesDoc(e.read.KBDoc(), rid)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -241,6 +243,7 @@ func (s *Recordings) minutesTodos(ctx context.Context, e *recordingRequest, id s
 	}
 	// Minutes written again meanwhile get the to-dos by task, so confirming the same task there makes none twice.
 	m, err = e.writers.SetMinutesTodos(string(rid), version, made, byTask)
+	m.UseRecordingDate(rec)
 	return out, m, err
 }
 
@@ -249,14 +252,23 @@ func (s *Recordings) minutesTodos(ctx context.Context, e *recordingRequest, id s
 func (s *Recordings) minutesTodoNotes(ctx context.Context, rec *recordingwire.Recording, m *recordingwire.Minutes) func(recordingwire.MinutesAction) string {
 	loc, l, link := s.location(ctx), s.lang(ctx), recordingLink(s.webBase(ctx), string(rec.ID))
 	return func(a recordingwire.MinutesAction) string {
-		clock := rec.StartedAt.Add(time.Duration(a.At * float64(time.Second))).In(loc).Format("15:04:05")
-		notes := i18n.T(l, "assistant-minutes.todo_notes", i18n.Args{"meeting": m.Title, "when": m.When, "clock": clock})
-		if a.By != "" {
-			notes += "\n" + i18n.T(l, "assistant-minutes.todo_by", i18n.Args{"by": a.By})
+		var notes string
+		if date := rec.DateOnly(); date != "" {
+			notes = m.Title + " · " + date
+		} else {
+			clock := rec.StartedAt.Add(time.Duration(a.At * float64(time.Second))).In(loc).Format("15:04:05")
+			notes = i18n.T(l, "assistant-minutes.todo_notes", i18n.Args{"meeting": m.Title, "when": m.When, "clock": clock})
 		}
-		if link != "" {
-			notes += "\n" + link
-		}
-		return notes
+		return actionNotes(l, notes, a.By, link)
 	}
+}
+
+func actionNotes(l i18n.Lang, notes, by, link string) string {
+	if by != "" {
+		notes += "\n" + i18n.T(l, "assistant-minutes.todo_by", i18n.Args{"by": by})
+	}
+	if link != "" {
+		notes += "\n" + link
+	}
+	return notes
 }

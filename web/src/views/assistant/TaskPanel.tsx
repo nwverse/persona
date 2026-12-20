@@ -2,7 +2,7 @@
 // agent's own chat — everything the Agents page does works here — and, with several agents, a switch between them. Opened
 // while Agents open in the side panel (lib/agent-open.ts, #5424); loaded with the first one (SidePanel).
 
-import { lazy, Suspense, useEffect, useId, useMemo, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useId, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { isCancelled, isClosedForHistory, isRemovable, isSupersededFailedStart, mostUrgentAgent, openAsk, TODO_STATUS_INFO, todoStatus, todoStatusLabel, type Todo } from "../../lib/todos";
 import { openTask, taskChatAgents } from "../../lib/handoff";
 import { supersededSummary } from "../../lib/todo-details";
@@ -11,7 +11,8 @@ import { reviewReportLab, subscribeReviewReportLab, useSidebarDerivedNav } from 
 import { decisionLaterKey } from "../../lib/assistant-entries";
 import { statusWord } from "../../lib/todo-wait-reason";
 import { TodoAskLine } from "../TodoAsk";
-import { decisionDismissed, progressLine, reportText, reviewState } from "../../lib/supervision";
+import { decisionDismissed, reviewState } from "../../lib/supervision";
+import { progressLine, reportText } from "../../lib/supervision-more";
 import { VerificationReport } from "./VerificationReport";
 import { getPanel, openPanel, useSidePanelHeader, type TaskPanelAgent } from "../../lib/panel";
 import { leaveChat } from "../../lib/handoff";
@@ -23,7 +24,8 @@ import { announceRolePipelineChange, startRolePipeline, type RolePipelineStage }
 import { Button, cx, Dialog, IconButton, Loading, Menu, useMenu, toast, type MenuItem } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
-import { ChatView } from "../chat/ChatView";
+import { useChatSurface } from "../chat/chat-surface";
+import { SwarmBoardSlot } from "../chat/SwarmBoardSlot";
 import { PanelHeader } from "../../ui/PanelHeader";
 import { place, TaskMark, useTaskLookup, useTaskNow, useTodo } from "./Tasks";
 import { NeedsYouBody, removeTaskNow, retryTaskNow, taskMeterLabel, useRetrying, useTaskState } from "./TaskRows";
@@ -62,6 +64,7 @@ function openInWindow(to: Route): MenuItem {
 }
 
 export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string; manager?: string; agent?: TaskPanelAgent; onClose: () => void }) {
+  const { ChatView } = useChatSurface();
   const listed = useTodo(todoId, manager);
   const detail = useTodoDetail(todoId, manager ?? listed?.manager);
   const todo = todoWithDetail(listed, detail);
@@ -271,15 +274,24 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
     </>
   ) : undefined;
   if (target && compact) {
+    const shownSession = shown ?? getSession(target.mid, target.sid);
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         <PanelHeader icon="todo" title={todo.title} onClose={onClose} actions={<>
           {detailsButton}
+          <SwarmBoardSlot
+            mid={target.mid}
+            sid={target.sid}
+            session={shownSession}
+            agentHint={chosen?.agent}
+            working={shownSession ? stateOf(shownSession) === "working" : st.status === "working"}
+            variant="header"
+          />
           {page && <OpenAgentPage page={page} onClose={onClose} />}
           <PanelMore items={taskItems} />
         </>} />
         {banner}
-        <ChatView key={`${target.mid}/${target.sid}`} mid={target.mid} sid={target.sid} embedded embeddedPanel="task" />
+        <ChatBox><ChatView key={`${target.mid}/${target.sid}`} mid={target.mid} sid={target.sid} embedded embeddedPanel="task" swarmInHeader /></ChatBox>
         {pipelineDialogElement}
       </div>
     );
@@ -508,6 +520,13 @@ function AgentSwitch({ agents }: { agents: MenuItem[] }) {
   );
 }
 
+/** An Agent's chat under the panel's own bar, a banner or the role rail: a box of its own that takes the height they
+ *  leave. The chat fills its box's whole height, so beside them it would be as tall as the panel and push its composer
+ *  past the panel's bottom once it is long enough to scroll (#32531). */
+function ChatBox({ children }: { children: ReactNode }) {
+  return <div className="flex min-h-0 flex-1 flex-col">{children}</div>;
+}
+
 /** The panel header's ⋯ while no agent's chat (and so no chat header) is there yet. */
 function PanelMore({ items }: { items: MenuItem[] }) {
   const more = useMenu();
@@ -525,6 +544,7 @@ function PanelMore({ items }: { items: MenuItem[] }) {
 /** An agent the main conversation's dock shows that no task stands for (#1113; iOS opens it in the task's sheet): its
  * own chat, whose header is the panel's (its state, title and machine; ⋯ opens it in a new window). */
 export function AgentPanel({ mid, sid, onClose }: { mid: string; sid: string; onClose: () => void }) {
+  const { ChatView } = useChatSurface();
   const page: Route = { name: "session", mid, sid };
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const todo = useStore((s) => s.todos.find((t) => t.agents?.some((a) => a.machine_id === mid && a.session_id === sid)));
@@ -538,15 +558,25 @@ export function AgentPanel({ mid, sid, onClose }: { mid: string; sid: string; on
   if (compact) return (
     <div className="flex min-h-0 flex-1 flex-col">
       <PanelHeader icon="robot" title={session ? sessionTitle(session) : t("sidepanel.agent")} onClose={onClose}
-        actions={<><OpenAgentPage page={page} onClose={onClose} /><PanelMore items={[openInWindow(page)]} /></>} />
+        actions={<>
+          <SwarmBoardSlot
+            mid={mid}
+            sid={sid}
+            session={session}
+            working={session ? stateOf(session) === "working" : false}
+            variant="header"
+          />
+          <OpenAgentPage page={page} onClose={onClose} />
+          <PanelMore items={[openInWindow(page)]} />
+        </>} />
       {pipelineRail}
-      <ChatView key={`${mid}/${sid}`} mid={mid} sid={sid} embedded embeddedPanel="agent" />
+      <ChatBox><ChatView key={`${mid}/${sid}`} mid={mid} sid={sid} embedded embeddedPanel="agent" swarmInHeader /></ChatBox>
     </div>
   );
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {pipelineRail}
-      <ChatView key={`${mid}/${sid}`} mid={mid} sid={sid} panel={{ kind: "agent", onClose, openPage: <OpenAgentPage page={page} onClose={onClose} />, items: [openInWindow(page)] }} />
+      <ChatBox><ChatView key={`${mid}/${sid}`} mid={mid} sid={sid} panel={{ kind: "agent", onClose, openPage: <OpenAgentPage page={page} onClose={onClose} />, items: [openInWindow(page)] }} /></ChatBox>
     </div>
   );
 }

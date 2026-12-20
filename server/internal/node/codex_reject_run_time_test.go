@@ -66,8 +66,7 @@ func TestCodexRejectRunDatesRefusalBeforeLock(t *testing.T) {
 		}
 		runtime.Gosched()
 	}
-	boundary := time.Now().Add(50 * time.Millisecond)
-	time.Sleep(100 * time.Millisecond)
+	boundary := time.Now()
 	r.mu.Unlock()
 	locked = false
 	select {
@@ -76,7 +75,7 @@ func TestCodexRejectRunDatesRefusalBeforeLock(t *testing.T) {
 		t.Fatal("run did not finish")
 	}
 	r.mu.Lock()
-	at := r.rejects[endpoint].lastAt
+	at, _ := r.rejectLog.LastAt(endpoint)
 	r.mu.Unlock()
 	if !at.Before(boundary) {
 		t.Fatalf("dial returned before boundary but last_at was recorded after registry wait: last_at=%s boundary=%s", at.Format(time.RFC3339Nano), boundary.Format(time.RFC3339Nano))

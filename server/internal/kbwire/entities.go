@@ -106,6 +106,19 @@ type MomentRef struct {
 	Note     string    `json:"note,omitempty"` // how it bears on the project
 }
 
+// ReactionMessageID is the source's stable identifier for an archived message marked by an owner reaction.
+type ReactionMessageID string
+
+// ReactionRef records one archived message in a chat that the owner marked with an emoji reaction.
+// Stored alongside chat metadata rather than creating a separate KB entity kind.
+type ReactionRef struct {
+	MessageID ReactionMessageID `json:"message_id"`
+	At        time.Time         `json:"at"`
+	Sender    string            `json:"sender,omitempty"`
+	Snippet   string            `json:"snippet,omitempty"`
+	Reactions []string          `json:"reactions,omitempty"`
+}
+
 // Update is a change by hand (the app) or by the assistant. Set fields only; tagging set here is locked.
 type Update struct {
 	Pinned         *string  `json:"pinned,omitempty"`
@@ -212,29 +225,36 @@ type Hit struct {
 
 // Entry is a row of a ranked list.
 type Entry struct {
-	Kind           string            `json:"kind"`
-	ID             string            `json:"id"`
-	Name           string            `json:"name"`
-	OneLine        string            `json:"one_line,omitempty"`
-	Importance     string            `json:"importance,omitempty"`
-	Relevance      int               `json:"relevance"`
-	Tags           []string          `json:"tags,omitempty"`
-	Updated        time.Time         `json:"updated"`
-	ModifiedAt     time.Time         `json:"modified_at,omitzero"`
-	Revision       int64             `json:"revision,omitempty"`
-	MinutesVersion int               `json:"minutes_version,omitempty"`
-	Category       string            `json:"category,omitempty"`
-	Sensitive      bool              `json:"sensitive,omitempty"`
-	Extra          string            `json:"extra,omitempty"` // projects: short / long · status; chats: dm / group…
-	ProjectMode    string            `json:"project_mode,omitempty"`
-	Freshness      *ProjectFreshness `json:"freshness,omitempty"`
-	Sources        []ProjectSource   `json:"sources,omitempty"`
+	Kind                string            `json:"kind"`
+	ID                  string            `json:"id"`
+	Name                string            `json:"name"`
+	OneLine             string            `json:"one_line,omitempty"`
+	Importance          string            `json:"importance,omitempty"`
+	Relevance           int               `json:"relevance"`
+	Tags                []string          `json:"tags,omitempty"`
+	Updated             time.Time         `json:"updated"`
+	Seen                time.Time         `json:"seen,omitzero"` // first discovery of the stored item
+	BodyState           string            `json:"body_state,omitempty"`
+	BodyBytes           int               `json:"body_bytes,omitempty"`
+	BodyFetchedAt       time.Time         `json:"body_fetched_at,omitzero"`
+	BodySourceUpdatedAt time.Time         `json:"body_source_updated_at,omitzero"`
+	ModifiedAt          time.Time         `json:"modified_at,omitzero"`
+	Revision            int64             `json:"revision,omitempty"`
+	MinutesVersion      int               `json:"minutes_version,omitempty"`
+	Category            string            `json:"category,omitempty"`
+	Sensitive           bool              `json:"sensitive,omitempty"`
+	Extra               string            `json:"extra,omitempty"` // projects: short / long · status; chats: dm / group…
+	ProjectMode         string            `json:"project_mode,omitempty"`
+	Freshness           *ProjectFreshness `json:"freshness,omitempty"`
+	Sources             []ProjectSource   `json:"sources,omitempty"`
 	// Source is where it came from: a chat's source (lark, mail, wechat, github…); a document's, meeting's or event's
 	// connector, so an app can show which app a meeting was imported from (#8872).
 	Source string `json:"source,omitempty"`
 	// RecordingKind is a recording's kind: meeting, note or day (#8731), so a list can mark notes and all-day
 	// recordings among meetings. Absent on other kinds, and from a hub before it.
 	RecordingKind string `json:"recording_kind,omitempty"`
+	// RecordingDate is a civil date for internal range selection. Updated retains its wire representation.
+	RecordingDate string `json:"-"`
 	// MeetingID is a recording's imported meeting (#8872): the id of the meetings item it overlaps, as the meetings list
 	// has it, so a Meetings list shows the two as one row. Absent on other kinds, before a match, and from a hub before it.
 	MeetingID string `json:"meeting_id,omitempty"`

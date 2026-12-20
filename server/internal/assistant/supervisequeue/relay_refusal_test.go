@@ -65,18 +65,16 @@ func TestRelayFailureClassification(t *testing.T) {
 		{"conversation_deleted", coded("conversation_deleted"), FailureRefused},
 		{"an unknown code", coded("unheard_of"), FailureRefused},
 	}
-	// The codes the review of #11393 found missing are named here, not only reached through the lists.
+	// The busy codes are written as explicit literals, not generated from RelayBusyCodes: removing a code from the
+	// list must not silently remove its classification assertion (#33479 steer_timeout is pinned here too).
 	for _, code := range []string{"busy", "adapter_busy", "compacting", "runtime_away", "assistant_control_failed", "adapter_timeout",
-		"adapter_unavailable", "adapter_revision_mismatch", "handover", "node_restarting", "deadline"} {
+		"adapter_unavailable", "adapter_revision_mismatch", "handover", "node_restarting", "deadline", "steer_timeout"} {
 		cases = append(cases, row{code, coded(code), FailureBusy})
 	}
 	for _, code := range []string{proto.CodeClaudeMissing, proto.CodeLauncherMissing, proto.CodeNodeOutdated, "no_device",
 		"adapter_credentials_missing", "adapter_disabled", "adapter_config_conflict", "launcher_out_of_scope", "launcher_own_service",
 		"launcher_other_kind", "assistant_launcher_profile_switch", "assistant_model_unresolved"} {
 		cases = append(cases, row{code, coded(code), FailureSetup})
-	}
-	for _, code := range RelayBusyCodes {
-		cases = append(cases, row{code, coded(code), FailureBusy})
 	}
 	for _, code := range RelaySetupCodes {
 		cases = append(cases, row{code, coded(code), FailureSetup})
@@ -159,17 +157,17 @@ func TestToolSetupRefusalRetriesWithoutReplay(t *testing.T) {
 	}
 }
 
-// Every refusal an external launcher's adapter can answer (node/external_assistant.go externalStderrCode, the codes the
-// node passes back on assistant.send) waits: not now, or until the owner fixes the connection. None ends a message.
+// Every refusal an external launcher's adapter can answer (node/localext AdapterStderrCode, the codes the node
+// passes back on assistant.send) waits: not now, or until the owner fixes the connection. None ends a message.
 func TestEveryExternalAdapterRefusalWaits(t *testing.T) {
-	src, err := os.ReadFile("../../node/external_assistant.go")
+	src, err := os.ReadFile("../../node/localext/external_stderr.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	body := string(src)
-	start := strings.Index(body, "func externalStderrCode(")
+	start := strings.Index(body, "func AdapterStderrCode(")
 	if start < 0 {
-		t.Fatal("externalStderrCode is gone from node/external_assistant.go: read the adapter's codes where they are now")
+		t.Fatal("AdapterStderrCode is gone from node/localext/external_stderr.go: read the adapter's codes where they are now")
 	}
 	end := strings.Index(body[start:], "\n}\n")
 	codes := regexp.MustCompile(`"(adapter_[a-z_]+)"`).FindAllStringSubmatch(body[start:start+end], -1)

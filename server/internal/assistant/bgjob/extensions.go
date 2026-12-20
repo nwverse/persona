@@ -9,13 +9,14 @@ import (
 
 	w "github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type ExtensionProbes interface {
 	ProbeJob(context.Context, string, w.ProbeSpec) (w.JobSnapshot, error)
 	ProbeJobs(context.Context, string) (w.JobsStatusResult, error)
 	JobHints() <-chan w.JobHint
-	JobHintConsumed(w.ExtensionID)
+	JobHintConsumed(wireids.ExtensionID)
 }
 
 // Binding publishes the current provider independently of Service startup.
@@ -29,7 +30,7 @@ func (b *Binding) Bind(provider any) {
 	b.current.Store(&e)
 }
 func WithExtensions(h Host, history History, b *Binding) Module {
-	return Module{host: h, history: history, extensions: b}
+	return Module{host: h, history: history, extensions: b, rates: &rateTracker{}}
 }
 func (m Module) probes() ExtensionProbes {
 	if m.extensions != nil {
@@ -82,6 +83,9 @@ func validPart(v string) bool {
 }
 func (m Module) validateProbe(ctx context.Context, c w.Caller, a registration) error {
 	p := a.Spec
+	if p.HealthyRate != 0 {
+		return errInvalid
+	}
 	switch a.Kind {
 	case "builtin":
 		if a.Target != "kb_history" || !validPart(p.Source) || p.Tool != "" || p.JobKey != "" || p.Args != nil {
@@ -93,7 +97,7 @@ func (m Module) validateProbe(ctx context.Context, c w.Caller, a registration) e
 			return errInvalid
 		}
 	case "extension_read_tool":
-		if !c.Main && !(c.Leader && c.MainSpace) {
+		if !c.Main && !(c.MainSpace && (c.Leader || c.Background)) {
 			return errDenied
 		}
 		if !validPart(p.Tool) || !strings.HasSuffix(p.Tool, "_status") || len(p.Args) > 2048 {
