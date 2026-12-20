@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+import itertools
 import json
 import os
 from pathlib import Path
@@ -177,14 +178,148 @@ def _exact_run_pattern(only):
                     for name in names)
 
 
-def _run_alternatives(pattern):
-    grouped = re.fullmatch(r"\^\((.+)\)\$", pattern)
-    if grouped:
-        return grouped.group(1).split("|"), True
-    single = re.fullmatch(r"\^(.+)\$", pattern)
-    if single:
-        return [single.group(1)], True
-    return pattern.split("|"), False
+def _is_escaped_at(text, index):
+    backslashes = 0
+    i = index - 1
+    while i >= 0 and text[i] == "\\":
+        backslashes += 1
+        i -= 1
+    return (backslashes % 2) == 1
+
+
+def _split_top_level(pattern, sep):
+    """Split pattern on unescaped `sep` outside (...) and [...]."""
+    parts = []
+    buf = []
+    depth = 0
+    in_class = False
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 >= len(pattern):
+                raise ValueError(f"dangling escape in -run pattern {pattern!r}")
+            buf.append(pattern[i:i + 2])
+            i += 2
+            continue
+        if in_class:
+            buf.append(ch)
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError(f"unbalanced parentheses in -run pattern {pattern!r}")
+            buf.append(ch)
+        elif ch == sep and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if in_class or depth != 0:
+        raise ValueError(f"unbalanced group or class in -run pattern {pattern!r}")
+    parts.append("".join(buf))
+    return parts
+
+
+def _is_single_wrapped_group(text):
+    if not (text.startswith("(") and text.endswith(")")) or text.startswith("(?"):
+        return False
+    depth = 0
+    in_class = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0 and i != len(text) - 1:
+                return False
+        i += 1
+    return depth == 0
+
+
+def _has_unescaped_outside_class(text, chars):
+    in_class = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch in chars:
+            return True
+        i += 1
+    return False
+
+
+def _validate_run_leaf(expr, raw_pattern):
+    if not expr:
+        raise ValueError(f"empty alternative in -run pattern {raw_pattern!r}")
+    if _has_unescaped_outside_class(expr, "|^$"):
+        raise ValueError(f"unsupported -run alternative {expr!r} in {raw_pattern!r}")
+    try:
+        re.compile(expr)
+    except re.error as err:
+        raise ValueError(f"invalid -run alternative {expr!r} in {raw_pattern!r}: {err}") from err
+
+
+def _parse_run_segment(segment, raw_pattern):
+    if not segment:
+        raise ValueError(f"empty segment in -run pattern {raw_pattern!r}")
+    alternatives = []
+    for branch in _split_top_level(segment, "|"):
+        if not branch:
+            raise ValueError(f"empty alternative in -run pattern {raw_pattern!r}")
+        has_start = branch.startswith("^")
+        has_end = branch.endswith("$") and not _is_escaped_at(branch, len(branch) - 1)
+        if has_start != has_end:
+            raise ValueError(f"unsupported half-anchored -run alternative {branch!r} in {raw_pattern!r}")
+        anchored = has_start and has_end
+        inner = branch[1:-1] if anchored else branch
+        if not inner:
+            raise ValueError(f"empty alternative in -run pattern {raw_pattern!r}")
+        if _is_single_wrapped_group(inner):
+            for sub in _split_top_level(inner[1:-1], "|"):
+                _validate_run_leaf(sub, raw_pattern)
+                alternatives.append((sub, anchored))
+        else:
+            _validate_run_leaf(inner, raw_pattern)
+            alternatives.append((inner, anchored))
+    return alternatives
+
+
+def _parse_run_pattern(pattern):
+    """Parse a Go -run filter into slash-separated segments of (regex, anchored) alternatives."""
+    segments = _split_top_level(pattern, "/")
+    return [_parse_run_segment(seg, pattern) for seg in segments]
 
 
 def _go_test_cmd(target, packages, *, parallel=0, run_pattern=""):
@@ -206,9 +341,14 @@ def _new_parse_state():
         "output": defaultdict(list),
         "errors": defaultdict(Counter),
         "failed_tests": set(),
+        "packages_started": set(),
+        "packages_finished": set(),
+        "incomplete_packages": set(),
         "packages_failed": set(),
         "build_failed_pkgs": set(),
         "ran_top_tests": defaultdict(set),
+        "ran_tests": defaultdict(set),
+        "unfinished_tests": set(),
         "panicked_tests": set(),
         "panicked_packages": set(),
     }
@@ -218,6 +358,8 @@ def _parse_json_events(stdout, target, root_prefix, state):
     accepted_types = ("error", "error-continue") if target.include_continuations else ("error",)
     run_started = defaultdict(set)
     run_finished = defaultdict(set)
+    run_pkg_started = set()
+    run_pkg_finished = set()
     run_pkg_failed = set()
     run_pkg_panic = set()
     run_test_panic = set()
@@ -231,18 +373,28 @@ def _parse_json_events(stdout, target, root_prefix, state):
         pkg, test = event.get("Package"), event.get("Test")
         if action == "build-fail" or event.get("FailedBuild"):
             state["build_failed_pkgs"].add(pkg or event.get("ImportPath") or "<build>")
+        if action in ("start", "run") and pkg:
+            run_pkg_started.add(pkg)
+            state["packages_started"].add(pkg)
+        if not test and pkg and action in ("pass", "fail", "skip"):
+            run_pkg_finished.add(pkg)
+            state["packages_finished"].add(pkg)
         if "Output" in event:
             text = event["Output"]
             state["output"][pkg, test].append(text)
-            for raw_line in text.splitlines():
-                if raw_line.lstrip().startswith("panic:"):
-                    if pkg:
-                        run_pkg_panic.add(pkg)
-                    if pkg and test:
-                        run_test_panic.add((pkg, test))
-                    match = GOROUTINE_PANIC_RE.search(raw_line)
-                    if match and pkg:
-                        run_late_panic[pkg].add(match.group(1))
+            # Go runtime panics (direct panic, timeout, late-goroutine panic) have no OutputType and
+            # begin with "panic:" at column 0. Structured test logs/errors carry an OutputType and indent
+            # continuation lines, so literals like t.Log("...\npanic: ...") are not misclassified.
+            if not event.get("OutputType"):
+                for raw_line in text.splitlines():
+                    if raw_line.startswith("panic:"):
+                        if pkg:
+                            run_pkg_panic.add(pkg)
+                        if pkg and test:
+                            run_test_panic.add((pkg, test))
+                        match = GOROUTINE_PANIC_RE.match(raw_line)
+                        if match and pkg:
+                            run_late_panic[pkg].add(match.group(1))
         # Go 1.27 identifies the first line of each error separately from logs,
         # continuations (fix and rerun advice) and timing information.
         # Non-archguard guards such as TestHardcodedChineseBaseline and TestDefaultIdentityPromptsUnchanged
@@ -253,10 +405,12 @@ def _parse_json_events(stdout, target, root_prefix, state):
             state["errors"][pkg, test][message] += 1
         if action == "run" and test:
             run_started[pkg].add(test)
+            state["ran_tests"][pkg].add(test)
             if "/" not in test:
                 state["ran_top_tests"][pkg].add(test)
         elif action in ("pass", "fail", "skip") and test:
             run_finished[pkg].add(test)
+            state["ran_tests"][pkg].add(test)
             if "/" not in test:
                 state["ran_top_tests"][pkg].add(test)
         if action == "fail":
@@ -265,6 +419,15 @@ def _parse_json_events(stdout, target, root_prefix, state):
             elif pkg:
                 run_pkg_failed.add(pkg)
                 state["packages_failed"].add(pkg)
+
+    for pkg in run_pkg_started - run_pkg_finished - state["build_failed_pkgs"]:
+        state["incomplete_packages"].add(pkg)
+
+    for pkg in set(run_started) - state["build_failed_pkgs"]:
+        unfinished = run_started[pkg] - run_finished[pkg]
+        if pkg not in run_pkg_failed:
+            for name in unfinished:
+                state["unfinished_tests"].add((pkg, name))
 
     for pkg in run_pkg_failed - state["build_failed_pkgs"]:
         unfinished = run_started[pkg] - run_finished[pkg]
@@ -283,7 +446,13 @@ def _parse_json_events(stdout, target, root_prefix, state):
 
 
 def _list_package_tests(root, target, pkg_arg, base):
-    cmd = ["go", "test", "-list", target.run or "."]
+    list_pattern = "."
+    if target.run:
+        try:
+            list_pattern = _split_top_level(target.run, "/")[0] or "."
+        except ValueError:
+            list_pattern = target.run
+    cmd = ["go", "test", "-list", list_pattern]
     if target.tags:
         cmd += ["-tags", ",".join(target.tags)]
     cmd.append(pkg_arg)
@@ -294,15 +463,62 @@ def _list_package_tests(root, target, pkg_arg, base):
     return [line.strip() for line in result.stdout.splitlines() if re.fullmatch(r"Test\S*", line.strip())]
 
 
-def _verify_ran_tests(target, packages, module_path, ran_top_tests):
-    all_ran = {name for names in ran_top_tests.values() for name in names}
+def _check_complete_run(target, packages, module_path, state, *, check_concrete_packages):
+    incomplete_pkgs = set(state["incomplete_packages"]) | (state["packages_started"] - state["packages_finished"])
+    if check_concrete_packages:
+        for rel in packages:
+            if rel.endswith("/...") or rel == "...":
+                continue
+            expected = module_path if rel == "." else (f"{module_path}/{rel[2:]}" if rel.startswith("./") else rel)
+            if expected not in state["packages_finished"]:
+                incomplete_pkgs.add(expected)
+    incomplete_pkgs -= state["build_failed_pkgs"]
+    unfinished_tests = sorted(state["unfinished_tests"])
+    if incomplete_pkgs or unfinished_tests:
+        for lines in state["output"].values():
+            print("".join(lines), end="", file=sys.stderr)
+        details = []
+        if incomplete_pkgs:
+            details.append("unfinished package(s): " + ", ".join(sorted(incomplete_pkgs)))
+        if unfinished_tests:
+            details.append("unfinished test(s): " + ", ".join(f"{pkg} {name}" for pkg, name in unfinished_tests))
+        raise RuntimeError(f"{target.name}: interrupted or incomplete go test run ({'; '.join(details)})")
+
+
+def _verify_ran_tests(target, packages, module_path, ran_top_tests, ran_tests):
+    all_ran_top = {name for names in ran_top_tests.values() for name in names}
+    all_ran_full = {name for names in ran_tests.values() for name in names}
     if target.run:
-        alternatives, anchored = _run_alternatives(target.run)
-        matcher = re.fullmatch if anchored else re.search
-        missing = [alt for alt in alternatives if not any(matcher(alt, name) for name in all_ran)]
+        try:
+            segments = _parse_run_pattern(target.run)
+        except ValueError as err:
+            raise RuntimeError(f"{target.name}: {err}") from err
+        if len(segments) == 1:
+            missing = [
+                alt for alt, anchored in segments[0]
+                if not any((re.fullmatch if anchored else re.search)(alt, name) for name in all_ran_top)
+            ]
+            if missing:
+                raise RuntimeError(
+                    f"{target.name}: -run filter matched no top-level test(s) on HEAD: {', '.join(missing)}"
+                )
+            return
+        missing = []
+        for combo in itertools.product(*segments):
+            matched = False
+            for name in all_ran_full:
+                parts = name.split("/")
+                if len(parts) < len(segments):
+                    continue
+                if all((re.fullmatch if anchored else re.search)(alt, parts[i])
+                       for i, (alt, anchored) in enumerate(combo)):
+                    matched = True
+                    break
+            if not matched:
+                missing.append("/".join(alt for alt, _ in combo))
         if missing:
             raise RuntimeError(
-                f"{target.name}: -run filter matched no top-level test(s) on HEAD: {', '.join(missing)}"
+                f"{target.name}: -run subtest filter matched no test(s) on HEAD: {', '.join(missing)}"
             )
         return
 
@@ -317,7 +533,7 @@ def _verify_ran_tests(target, packages, module_path, ran_top_tests):
         raise RuntimeError(
             f"{target.name}: package(s) ran no top-level tests on HEAD: {', '.join(missing_pkgs)}"
         )
-    if not all_ran:
+    if not all_ran_top:
         raise RuntimeError(f"{target.name}: ran no top-level tests on HEAD")
 
 
@@ -333,6 +549,10 @@ def failures(root, base, only=(), *, target=None, parallel=0):
     cmd = _go_test_cmd(target, packages, parallel=parallel, run_pattern=run_pattern)
     result = subprocess.run(cmd, cwd=Path(root) / "server", env=dict(os.environ, CI_BASE_SHA=base),
                             stdout=subprocess.PIPE, text=True)
+    if result.returncode < 0:
+        if result.stdout:
+            print(result.stdout, end="", file=sys.stderr)
+        raise RuntimeError(f"{target.name}: go test terminated by signal {-result.returncode}")
     if only and not result.returncode:
         return {}
 
@@ -346,6 +566,7 @@ def failures(root, base, only=(), *, target=None, parallel=0):
             for lines in state["output"].values():
                 print("".join(lines), end="", file=sys.stderr)
             raise RuntimeError(f"{target.name} did not report a complete set of named test failures")
+        _check_complete_run(target, packages, mod_path, state, check_concrete_packages=True)
 
         # After a panic on HEAD, run any remaining top-level tests in the panicked package in fresh processes
         # so a pre-existing or new panic cannot hide failures in tests that were never reached.
@@ -368,12 +589,19 @@ def failures(root, base, only=(), *, target=None, parallel=0):
                 follow = subprocess.run(follow_cmd, cwd=Path(root) / "server",
                                         env=dict(os.environ, CI_BASE_SHA=base),
                                         stdout=subprocess.PIPE, text=True)
+                if follow.returncode < 0:
+                    if follow.stdout:
+                        print(follow.stdout, end="", file=sys.stderr)
+                    raise RuntimeError(
+                        f"{target.name}: panic follow-up for {pkg} terminated by signal {-follow.returncode}"
+                    )
                 any_nonzero = any_nonzero or bool(follow.returncode)
                 _parse_json_events(follow.stdout, target, root_prefix, state)
                 if state["build_failed_pkgs"]:
                     for lines in state["output"].values():
                         print("".join(lines), end="", file=sys.stderr)
                     raise RuntimeError(f"{target.name}: build failure during panic follow-up for {pkg}")
+                _check_complete_run(target, (pkg_arg,), mod_path, state, check_concrete_packages=True)
                 remaining = [name for name in listed if name not in state["ran_top_tests"][pkg]]
                 if state["ran_top_tests"][pkg] == before_ran:
                     break
@@ -386,8 +614,10 @@ def failures(root, base, only=(), *, target=None, parallel=0):
                 )
 
         if not any_nonzero:
-            _verify_ran_tests(target, packages, mod_path, state["ran_top_tests"])
+            _verify_ran_tests(target, packages, mod_path, state["ran_top_tests"], state["ran_tests"])
             return {}
+    else:
+        _check_complete_run(target, packages, mod_path, state, check_concrete_packages=False)
 
     for key in state["panicked_tests"]:
         state["errors"][key][PANIC_SENTINEL] += 1
@@ -403,7 +633,7 @@ def failures(root, base, only=(), *, target=None, parallel=0):
         raise RuntimeError(f"{target.name} did not report a complete set of named test failures")
 
     if not only:
-        _verify_ran_tests(target, packages, mod_path, state["ran_top_tests"])
+        _verify_ran_tests(target, packages, mod_path, state["ran_top_tests"], state["ran_tests"])
 
     parents = {(pkg, name.rsplit("/", 1)[0]) for pkg, name in state["failed_tests"] if "/" in name}
     return {

@@ -3,6 +3,7 @@ import contextlib
 import io
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -200,6 +201,95 @@ class DeltaTests(unittest.TestCase):
         self.file.write_text('package archguard\n')
         with self.assertRaisesRegex(RuntimeError, r"ran no top-level tests"):
             delta.check(self.root, self.base, suite="cross-cutting", targets=(whole,))
+
+    def test_per_alternative_anchored_and_subtest_run_filters(self):
+        # Per-alternative anchored ^A$|^B$ must check each alternative separately.
+        per_alt = delta.Target(
+            name="per-alt",
+            packages=("./internal/archguard",),
+            run="^TestKeep$|^TestMissing$",
+            include_continuations=True,
+        )
+        self.file.write_text('package archguard\nimport "testing"\nfunc TestKeep(t *testing.T) {}\n')
+        with self.assertRaisesRegex(RuntimeError, r"TestMissing"):
+            delta.check(self.root, self.base, suite="cross-cutting", targets=(per_alt,))
+
+        # Legitimate Go -run subtest filter ^Parent$/^Sub$ passes when Parent/Sub runs, fails when missing.
+        sub_ok = delta.Target(
+            name="sub-ok",
+            packages=("./internal/archguard",),
+            run="^TestParent$/^RealSub$",
+            include_continuations=True,
+        )
+        self.file.write_text(
+            'package archguard\nimport "testing"\n'
+            'func TestParent(t *testing.T) { t.Run("RealSub", func(t *testing.T) {}) }\n'
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(0, delta.check(self.root, self.base, suite="cross-cutting", targets=(sub_ok,)))
+
+        sub_missing = delta.Target(
+            name="sub-missing",
+            packages=("./internal/archguard",),
+            run="^TestParent$/^MissingSub$",
+            include_continuations=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, r"MissingSub"):
+            delta.check(self.root, self.base, suite="cross-cutting", targets=(sub_missing,))
+
+        # Unrecognised / half-anchored -run shapes fail closed.
+        for bad_run in ("^TestA|TestB$", "^Test(A|B)$"):
+            bad_target = delta.Target(name="bad-shape", packages=("./internal/archguard",), run=bad_run)
+            with self.assertRaises(RuntimeError):
+                delta.check(self.root, self.base, suite="cross-cutting", targets=(bad_target,))
+
+    def test_multiline_log_with_panic_literal_stays_inherited(self):
+        target = delta.Target(name="log-panic", packages=("./internal/archguard",), include_continuations=True)
+        self.file.write_text(
+            'package archguard\nimport "testing"\n'
+            'func TestA(t *testing.T) {\n'
+            '  t.Log("context line\\npanic: sample literal in log")\n'
+            '  t.Error("Violated: pre-existing")\n'
+            '}\n'
+        )
+        self.git("add", ".")
+        self.git("-c", "user.name=test", "-c", "user.email=me@example.com", "commit", "-qm", "base-log-panic")
+        base_log = self.git("rev-parse", "HEAD").strip()
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(0, delta.check(self.root, base_log, suite="cross-cutting", targets=(target,)))
+        self.assertIn("::warning::", out.getvalue())
+
+    def test_signal_terminated_or_unfinished_multi_package_run_fails_closed(self):
+        import json
+        target = delta.Target(
+            name="multi-incomplete",
+            packages=("./internal/p1", "./internal/p2"),
+            include_continuations=True,
+        )
+        events = [
+            dict(Action="start", Package="example.com/server/internal/p1"),
+            dict(Action="run", Package="example.com/server/internal/p1", Test="TestP1"),
+            dict(Action="output", Package="example.com/server/internal/p1", Test="TestP1",
+                 OutputType="error", Output="    p1_test.go:1: Violated: base red\n"),
+            dict(Action="fail", Package="example.com/server/internal/p1", Test="TestP1"),
+            dict(Action="fail", Package="example.com/server/internal/p1"),
+            dict(Action="start", Package="example.com/server/internal/p2"),
+            dict(Action="run", Package="example.com/server/internal/p2", Test="TestP2"),
+        ]
+        stdout = "\n".join(json.dumps(e) for e in events) + "\n"
+
+        # Killed by signal (returncode < 0) must fail closed.
+        with mock.patch.object(delta.subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()):
+            run.return_value = subprocess.CompletedProcess(["go", "test"], -signal.SIGTERM, stdout, "")
+            with self.assertRaisesRegex(RuntimeError, r"terminated by signal"):
+                delta.failures(self.root, self.base, target=target)
+
+        # Even if a wrapper turned signal termination into exit 1, unfinished package/test must fail closed.
+        with mock.patch.object(delta.subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()):
+            run.return_value = subprocess.CompletedProcess(["go", "test"], 1, stdout, "")
+            with self.assertRaisesRegex(RuntimeError, r"internal/p2.*TestP2"):
+                delta.failures(self.root, self.base, target=target)
 
     def test_cross_cutting_suite_targets_and_explicit_tests_exist_in_server(self):
         import re

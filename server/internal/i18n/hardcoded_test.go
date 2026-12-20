@@ -325,6 +325,9 @@ func checkHardcodedBaseline(t *testing.T, name string, counts map[string]int, hi
 		return // Update mode must not bless an increase either.
 	}
 	if os.Getenv("UPDATE_I18N_BASELINE") != "" {
+		if t.Failed() {
+			return
+		}
 		if err := updateHardcodedBaseline(name, counts, baseline); err != nil {
 			t.Fatal(err)
 		}

@@ -626,6 +626,10 @@ class ManualWorkflowTests(unittest.TestCase):
         self.assertEqual(go_setup['with'], {'go-version-file': 'server/go.mod'})
         self.assertEqual(jobs['archguard-checks']['needs'], 'static')
         self.assertIn("needs.static.outputs.archguard == 'true'", jobs['archguard-checks']['if'])
+        self.assertIn(
+            'AGY turnfsm JSONL trace cross-check',
+            [step.get('name', '') for step in jobs['archguard-checks']['steps']],
+        )
         self.assertEqual(jobs['cross-cutting-guards']['needs'], 'static')
         self.assertIn("needs.static.outputs.cross_cutting == 'true'", jobs['cross-cutting-guards']['if'])
         cross_checkout = next(
