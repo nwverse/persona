@@ -1,14 +1,14 @@
 import { useRpgRoleIcons } from "../../../ui/RpgRoleIcon";
 // The sidebar's rows: Persona's main conversation, the pinned heading, a page's row, an agent's row and the personal
 // agents. Imports only SidebarParts among the sidebar's files.
-import { lazy, Suspense, createContext, memo, useCallback, useContext, useMemo, useState, useSyncExternalStore, type ComponentPropsWithRef, type ReactNode } from "react";
+import { lazy, Suspense, createContext, memo, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type ComponentPropsWithRef, type ReactNode } from "react";
 import { formatList, t } from "../../../i18n";
 import { awaitsReply, justFinished, sessionSource, sourceName } from "../../../lib/agent-groups";
 import { arrangeSessions, isDefaultView, refreshAgentSessions, removeSection, togglePin, totalUnread, updateAgentPrefs, useAgentList, useAgentPrefs, type AgentSession } from "../../../lib/agents";
 import { stateCount, stateName } from "../../../lib/state-labels";
 import { useAgentRowStyle } from "../../../lib/agents-display";
 import { useAgentNaming } from "../../../lib/agent-naming";
-import { activityOf, backgroundWaiting, baseName, externalLink, sessionDisplayTab, sessionTitle, sessionTitleDetail, stateOf, tabLabel } from "../../../lib/format";
+import { activityOf, backgroundWaiting, baseName, externalLink, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionTitle, sessionTitleDetail, stateOf, tabLabel } from "../../../lib/format";
 import { useHerdrTabName } from "../../../lib/agents-display";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
 import { firstAndCurrent } from "../../../lib/persona-nav";
@@ -18,7 +18,10 @@ import { stripBase } from "../../../lib/base";
 import { href, mainChatHref, parse, routePath, type Route } from "../../../lib/router";
 import { recordSmartSessionFocus } from "../../../lib/smart-agent-sort";
 import { endSplitDrag, startSplitDrag } from "../../../lib/split-drag";
-import { rememberSessionRow, useStore } from "../../../lib/store";
+import { getState, rememberSessionRow, useStore } from "../../../lib/store";
+import { isBackgroundSupervisor } from "../../../lib/background-supervisor";
+import { conversationTitle } from "../../../lib/conversations";
+import { hasFinePointer } from "../../../lib/viewport";
 import { prefetchSessionItems } from "../../../lib/early-reads";
 import { draftLine, rowLine } from "../../../lib/row-line";
 import { usageLimitLabel } from "../../../lib/usage-limit";
@@ -41,6 +44,7 @@ import { autoOrigin, type TaskChatFallback } from "../../../lib/conversation-ori
 import { InfoTip } from "../../../ui/InfoTip";
 import { Icon, type IconName } from "../../../ui/icons";
 import { UltraMark } from "../../chat/Ultracode";
+import { TitleEditor } from "../../chat/SessionDialogs";
 import { contextMenuProps } from "../../../ui/context-menu";
 import type { MenuAt } from "../../../ui/menu-model";
 import { rowDetail, useAgentDetails } from "../../../lib/context-usage";
@@ -567,6 +571,17 @@ export function isSplitStagePath(pathname: string, base?: string): boolean {
   return parse(stripBase(pathname, base)).name === "split";
 }
 
+/** Whether a double-click on a row's title renames it in place (#36309), as the chat's top bar does: not the main chat,
+ *  the background supervisor, a read-only browser, or a session its computer will not rename, and only where the row
+ *  shows the title the rename writes (not a direction's own name, a task's label, a herdr tab's name or "Renaming…",
+ *  which the menu's Rename… keeps). */
+function renamesInPlace(s: Session, shown: string, preferTab: boolean): boolean {
+  const { assistant, readOnlySession } = getState();
+  if (readOnlySession || s.session_id === assistant?.main || isBackgroundSupervisor(assistant, s.session_id) || !sessionCanRename(s)) return false;
+  if (s.assistant) return shown === conversationTitle(s);
+  return shown === sessionTitle(s, preferTab) && !sessionDisplayTab(s, preferTab) && sessionHasRenameTitle(s);
+}
+
 export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, hover, active, to, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, keepTrailing = false, hideTitleDetail, leading, directionId, subline, onRowClick, hasPopover = false, popoverOpen = false, hintAction, pinned = false, isDirection = false, noNativeDrag = false, background, taskChats, alignDirectionEnd = false }: SessionRowProps) {
   // a parent of child sessions in its folded state (#5120): one of them waiting makes it need you, one working makes it
   // work; the rows of the paged list come as the hub sends them, the other lists' folded already (lib/folded-rows.ts)
@@ -748,6 +763,13 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   // title no longer squeezes the name away (the owner, 2026-12-02): the name keeps its width up to 40% of the line,
   // truncated past that, and the title gives way
   const after = prefix ? <span className={cx(prefixClass, "shrink-0")} style={{ maxWidth: "40%" }}>{prefix}</span> : null;
+  // the title, or while it is renamed in place (#36309) the field in its place: as wide as the title's room, and drawn
+  // over its line's padding rather than taller than the line, so the row keeps its height and the text its place
+  const [editing, setEditing] = useState(false);
+  const titleRef = useRef<HTMLSpanElement>(null);
+  const named = (className: string) => editing
+    ? <TitleEditor session={row} title={displayTitle} onDone={() => setEditing(false)} className="-my-0.75 -ml-1.5 h-6 min-w-0 flex-1 rounded-control bg-inset px-1.5 text-meta text-ink shadow-hairline outline-none" />
+    : <span ref={titleRef} className={className}>{displayTitle}</span>;
   // one ref per key, so letting go takes out only this row's entry (keyedRefs)
   const regRow = useMemo(() => reg(k), [reg, k]);
   // words left unsent in its box, once you are not in it (#5568): in place of what it asks or did
@@ -776,7 +798,10 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   // ultracode on (#3428): the workflow mark in the AI colour right after the title; a row without it is drawn as before.
   // Not on an offline row: the node keeps the last value it saw after the process is gone, and a resume starts it off.
   const ultra = showState && ultracodeMarkShown(s);
-  const RowTag = to ? "a" : "div";
+  // its title renamed in place (#36309): a double-click on it with a mouse or trackpad, where renamesInPlace lets it.
+  // The first click opened the row as any click does, so a single click waits for nothing; the second opens nothing
+  const renames = (e: React.MouseEvent) => e.detail > 1 && Boolean(onMenu) && hasFinePointer() && Boolean(titleRef.current?.contains(e.target as Node)) && renamesInPlace(row, displayTitle, preferTab);
+  const RowTag = to && !editing ? "a" : "div";
   const inFill = useContext(InGroupFill);
   const destination = to ? {
     href: href(to),
@@ -786,6 +811,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
       }
     },
     onClick: (event: React.MouseEvent) => {
+      if (renames(event)) return event.preventDefault();
       const anchor = event.currentTarget as HTMLElement;
       // When row clicks no longer open the derived popover, the trailing hint is the registered opener. Its activation
       // is delegated here so the registered row link owns the action and the popover opens without navigating.
@@ -818,6 +844,9 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
       go(to)(event);
       if (plainClick) onRowClick(row, anchor);
     },
+    onDoubleClick: (event: React.MouseEvent) => {
+      if (renames(event)) setEditing(true);
+    },
   } : {};
   const splitDragProps = !noNativeDrag && !row.assistant && to ? {
     draggable: true,
@@ -834,17 +863,21 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const link = (
     <RowTag
       ref={unified ? undefined : regRow}
-      {...destination}
-      {...splitDragProps}
-      data-arrange-row={arrangeId}
+      // while its title is a field the row is not a link: pressing, dragging, holding, a right click or the pointer in
+      // it does not open, move, menu or describe the row, and the keys stay in the field (a direction's row folds on ←, →)
+      {...(editing ? { onKeyDown: (e: React.KeyboardEvent) => e.stopPropagation() } : {
+        ...destination,
+        ...splitDragProps,
+        "data-arrange-row": arrangeId,
+        // right click (at the pointer), the menu key and Shift+F10 (beside the row): the row's menu, the same as its ⋯
+        ...(onMenu ? contextMenuProps((at, el) => onMenu(s, el, at, readSource)) : {}),
+        ...sidebarRowHover(() => ({
+          title: displayTitle, session: s, titleDetail: hideTitleDetail ? undefined : displayTitle !== title ? title : sessionTitleDetail(s, preferTab),
+          draft, working: leadActive, tab: associatedTab || structuralTabHint, directionId,
+        })),
+      })}
       // the row's outermost element carries its key (ui/motion.ts useReorderGlide): this link when nothing wraps it
       data-row-key={unified || onMenu ? undefined : k}
-      // right click (at the pointer), the menu key and Shift+F10 (beside the row): the row's menu, the same as its ⋯
-      {...(onMenu ? contextMenuProps((at, el) => onMenu(s, el, at, readSource)) : {})}
-      {...sidebarRowHover(() => ({
-        title: displayTitle, session: s, titleDetail: hideTitleDetail ? undefined : displayTitle !== title ? title : sessionTitleDetail(s, preferTab),
-        draft, working: leadActive, tab: associatedTab || structuralTabHint, directionId,
-      }))}
       onMouseEnter={unified ? undefined : () => hover(k)}
       onFocus={unified ? undefined : () => hover(k)}
       onBlur={unified ? undefined : () => hover(null)}
@@ -910,17 +943,13 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
         <span className={cx("flex flex-col", hasInlineOrigin ? "min-w-0" : "flex-1", titleMin, titleFirst)}>
           {ultra ? (
             <span className="flex min-w-0 items-center gap-1">
-              <span className={cx("min-w-0 truncate text-[13px]", active ? "font-medium text-ink" : "text-ink-2", st === "unread" && !active && !usageLimitLabel(s) && "font-medium text-ink")}>
-                {displayTitle}
-              </span>
+              {named(cx("min-w-0 truncate text-[13px]", active ? "font-medium text-ink" : "text-ink-2", st === "unread" && !active && !usageLimitLabel(s) && "font-medium text-ink"))}
               <UltraMark size={10} />
               {after}
             </span>
           ) : (
             <span className="flex min-w-0 items-baseline gap-1.5">
-              <span className={cx("min-w-0 truncate text-[13px]", active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", (st === "unread" && !usageLimitLabel(s) || st === "needs_you") && !active && "font-medium text-ink")}>
-                {displayTitle}
-              </span>
+              {named(cx("min-w-0 truncate text-[13px]", active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", (st === "unread" && !usageLimitLabel(s) || st === "needs_you") && !active && "font-medium text-ink"))}
               {after}
             </span>
           )}
@@ -997,20 +1026,14 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
       ) : keepTrailing ? (
         // a lead's name reads as a row, even with nothing second to say. Drawn here, in place of the plain title,
         // so the name shows once (it was drawn twice, "Per… Per…"). An unread reply takes the Agent rows' unread weight (#13425)
-        <span className={cx(hasInlineOrigin ? "min-w-0" : "flex-1", "truncate text-meta", titleMin, titleFirst, active || unread ? "font-medium text-ink" : "text-ink-2")}>
-          {displayTitle}
-        </span>
+        named(cx(hasInlineOrigin ? "min-w-0" : "flex-1", "truncate text-meta", titleMin, titleFirst, active || unread ? "font-medium text-ink" : "text-ink-2"))
       ) : after ? (
         <span className={cx("flex items-baseline gap-1.5", hasInlineOrigin ? "min-w-0" : "flex-1", titleMin, titleFirst)}>
-          <span className={cx("min-w-0 truncate text-meta", active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink")}>
-            {displayTitle}
-          </span>
+          {named(cx("min-w-0 truncate text-meta", active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))}
           {after}
         </span>
       ) : (
-        <span className={cx(hasInlineOrigin ? "min-w-0" : "flex-1", "truncate text-meta", titleMin, titleFirst, active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink")}>
-          {displayTitle}
-        </span>
+        named(cx(hasInlineOrigin ? "min-w-0" : "flex-1", "truncate text-meta", titleMin, titleFirst, active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))
       )}
       {(!isConvRow || rowDisplay.originMark) && origin && (
         <OriginMark

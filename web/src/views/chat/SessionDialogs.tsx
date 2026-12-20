@@ -1,7 +1,7 @@
 // The chat's ⋯ menu dialogs: session info, rename (the agent / its space), delete, close, and the header's permission mode.
 // Session info and Rename / Rename space / Delete load as chunks of their own, with their worktree cleanup beside them;
 // what stays here is what the first screen uses.
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, errorText, HubTimeoutError, pastHub, sessionPath } from "../../lib/api";
 import { BYPASS_MODE, renameUnifiedBody } from "../../lib/session-actions";
 import { bypassRestarts } from "../../lib/header-mode";
@@ -29,14 +29,16 @@ export function preloadSessionDialogs(): void {
   for (const d of [RenameDialog, RenameSpaceDialog, DeleteSessionDialog, SideChatDialog]) void d.preload().catch(() => {});
 }
 
-/** Saves a new name from the header's in-place rename (#5421, cindy's double-click on the title, which updates at once and
- *  puts the old title back if the save fails). Like the Rename dialog (UX review G15), the one name syncs the engine tab
- *  too where the session has one; False when nothing changed or it failed (the error toasted). */
+/** Saves a new name from an in-place rename (#5421, cindy's double-click on the title, which updates at once and puts
+ *  the old title back if the save fails): the header's, and a sidebar row's (#36309). Like the Rename dialog (UX review
+ *  G15), the one name syncs the engine tab too where the session has one; False when nothing changed or it failed (the
+ *  error toasted). */
 export async function renameTitle(session: Session, title: string): Promise<boolean> {
   const body = renameUnifiedBody(session, title);
   if (!body?.title) return false;
-  // the header and the list show the new name at once; the hub's push confirms it
-  upsertSession({ ...session, title: body.title, ...(body.tab_name ? { slot_name: body.tab_name } : {}) });
+  // the header and the list show the new name at once; the hub's push confirms it. Drawn on the session as the store
+  // has it, as the Rename dialog does: a sidebar row can hold a list's copy of it
+  upsertSession({ ...(getSession(session.machine_id, session.session_id) ?? session), title: body.title, ...(body.tab_name ? { slot_name: body.tab_name } : {}) });
   try {
     await api(`${sessionPath(session.machine_id, session.session_id)}/rename`, { method: "POST", json: body });
     if (session.assistant) void refreshAssistant().catch(() => {});
@@ -48,6 +50,48 @@ export async function renameTitle(session: Session, title: string): Promise<bool
     toast(t("chat-sessiondialogs.change_failed", { error: errorText(e) }), "error");
     return false;
   }
+}
+
+/** The title being renamed in place (#5421, cindy's SessionRenameInput), in the chat's top bar and on a sidebar row
+ *  (#36309): Enter or leaving the field saves, Esc cancels (and keeps Esc from stopping the Agent). An unchanged or
+ *  empty title saves nothing. `className` sizes it for where it stands. */
+export function TitleEditor({ session, title, onDone, className }: { session: Session; title: string; onDone: () => void; className: string }) {
+  const [value, setValue] = useState(title);
+  const done = useRef(false);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    input.current?.focus();
+    input.current?.select();
+  }, []);
+  const commit = () => {
+    if (done.current) return;
+    done.current = true;
+    onDone();
+    if (value.trim() && value.trim() !== title) void renameTitle(session, value);
+  };
+  return (
+    <input
+      ref={input}
+      value={value}
+      aria-label={t("chat-chatview.rename_title")}
+      data-chat-title-input
+      onChange={(e) => setValue(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commit();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          done.current = true;
+          onDone();
+        }
+      }}
+      className={className}
+    />
+  );
 }
 
 /** The hub gives a mode call 90 seconds. Five more lets its own refusal arrive first; a lost response still ends Apply. */
