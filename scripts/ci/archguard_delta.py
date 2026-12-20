@@ -331,16 +331,6 @@ def _parse_run_branches(pattern):
     return branches
 
 
-def _parse_run_pattern(pattern):
-    """Parse a Go -run filter, returning slash-separated segments for single-shape patterns or branches otherwise."""
-    branches = _parse_run_branches(pattern)
-    if all(len(branch) == 1 for branch in branches):
-        return [[alt for branch in branches for alt in branch[0]]]
-    if len(branches) == 1:
-        return branches[0]
-    return branches
-
-
 def _follow_up_run_pattern(target, remaining):
     """Build a follow-up -run pattern for remaining top-level tests, preserving subtest `/` suffixes from target.run."""
     default = "^(" + "|".join(re.escape(name) for name in remaining) + ")$"
@@ -486,7 +476,7 @@ def _parse_json_events(stdout, target, root_prefix, state):
             for name in unfinished:
                 state["unfinished_tests"].add((pkg, name))
 
-    for pkg in (run_pkg_failed | run_pkg_panic) - state["build_failed_pkgs"]:
+    for pkg in run_pkg_failed - state["build_failed_pkgs"]:
         unfinished = run_started[pkg] - run_finished[pkg]
         pkg_test_panics = {p_test for p_pkg, p_test in run_test_panic if p_pkg == pkg}
         if pkg in run_pkg_panic or unfinished or run_late_panic[pkg]:

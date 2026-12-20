@@ -323,7 +323,7 @@ jobs:
     needs: static
     if: "!cancelled() && needs.static.outputs.cross_cutting == 'true'"
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:

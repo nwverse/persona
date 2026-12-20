@@ -49,12 +49,14 @@ Both Go jobs use delta semantics (`scripts/ci/archguard_delta.py`): a passing ru
 `-run` alternative and whole-package target must execute at least one top-level test on HEAD or fail closed. On failure,
 only non-panicking failing packages and tests rerun in a temporary checkout of the first parent. A test ending in a
 panic on HEAD is never inherited (remaining unrun tests in the panicked package are listed with `go test -list` and
-executed in fresh follow-up processes, or the gate fails closed). A non-panic failure with identical or non-increasing
-diagnostics already present on the base prints a warning, while any new failing test, extra error or continuation line
-(such as multi-line diagnostics in `TestHardcodedChineseBaseline`, `TestHardcodedTerminalBaseline`, and
-`TestDefaultIdentityPromptsUnchanged`), raised count, panic, missing `-run` match, or build/incomplete failure fails the
-job and fails `Go archguard Delta Gate` (even when `Python Static Delta Guards` also failed). Run these from a checkout
-of the merge to reproduce the delta checks:
+executed in fresh follow-up processes, or the gate fails closed). Package-level runtime crashes outside any test (such
+as a `TestMain` teardown `panic:` or runtime `fatal error:`) are likewise never inherited from the base, so while
+`main` has a package-level crash every triggered lane run fails closed until `main` is fixed. A non-panic failure with
+identical or non-increasing diagnostics already present on the base prints a warning, while any new failing test, extra
+error or continuation line (such as multi-line diagnostics in `TestHardcodedChineseBaseline`,
+`TestHardcodedTerminalBaseline`, and `TestDefaultIdentityPromptsUnchanged`), raised count, panic, missing `-run` match,
+or build/incomplete failure fails the job and fails `Go archguard Delta Gate` (even when `Python Static Delta Guards`
+also failed). Run these from a checkout of the merge to reproduce the delta checks:
 
 ```sh
 python3 scripts/ci/changed_ratchets.py --pr-static --base origin/main --head HEAD

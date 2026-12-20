@@ -334,6 +334,37 @@ class DeltaTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, r"outside any test"):
                 delta.failures(self.root, base_tm, target=target)
 
+    def test_passing_package_printing_panic_or_fatal_text_at_col0_stays_green(self):
+        # A passing package printing column-0 "panic:" or "fatal error:" text must not be misclassified as a crash.
+        target_one = delta.Target(name="pass-print", packages=("./internal/archguard",), include_continuations=True)
+        self.file.write_text(
+            'package archguard\nimport (\n"fmt"\n"os"\n"testing"\n)\n'
+            'func TestA(t *testing.T) {}\n'
+            'func TestMain(m *testing.M) { c := m.Run(); fmt.Println("panic: summary text, not a crash"); os.Exit(c) }\n'
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(0, delta.check(self.root, self.base, suite="cross-cutting", targets=(target_one,)))
+
+        # In a multi-package target with a base-red package, a passing sibling printing "fatal error:"/"panic:" stays green.
+        p2_dir = self.root / "server/internal/p2"
+        p2_dir.mkdir(parents=True, exist_ok=True)
+        self.file.write_text('package archguard\nimport "testing"\nfunc TestA(t *testing.T) { t.Error("Violated: old") }\n')
+        (p2_dir / "p2_test.go").write_text(
+            'package p2\nimport (\n"fmt"\n"testing"\n)\n'
+            'func TestB(t *testing.T) { fmt.Println("fatal error: harmless"); fmt.Println("panic: recovered") }\n'
+        )
+        self.git("add", ".")
+        self.git("-c", "user.name=test", "-c", "user.email=me@example.com", "commit", "-qm", "base-two-pkg")
+        base_two = self.git("rev-parse", "HEAD").strip()
+        target_two = delta.Target(
+            name="two-pkg-print",
+            packages=("./internal/archguard", "./internal/p2"),
+            include_continuations=True,
+        )
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(0, delta.check(self.root, base_two, suite="cross-cutting", targets=(target_two,)))
+        self.assertIn("::warning::", out.getvalue())
+
     def test_top_level_union_mixing_subtests_and_followup_preserves_subtest_suffix(self):
         self.file.write_text(
             'package archguard\nimport "testing"\n'
