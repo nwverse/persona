@@ -28,6 +28,7 @@ import {
   XiaoYiMachine,
   XiaoYiMeetingOccurrence,
   XiaoYiMeetingSummary,
+  XiaoYiMeetingTargetQuery,
   XiaoYiMuteRules,
   XiaoYiPushItem,
   XiaoYiSession,
@@ -39,6 +40,7 @@ import {
   XiaoYiWatchesSummary,
   buildApprovalPayload,
   buildPushItem,
+  buildXiaoYiScopedDeepLink,
   enqueueOutboxItem,
   extractLatestAssistantAnswer,
   extractPublishedModules,
@@ -49,6 +51,7 @@ import {
   parseStoredHubModules,
   planXiaoYiVoiceCapture,
   pruneOutboxItems,
+  sanitizeXiaoYiId,
   selectLiveSession,
   selectMachine,
   selectPendingApprovals,
@@ -228,6 +231,7 @@ export interface HeadlessVoiceCaptureResult {
   target: 'todo' | 'draft';
   id: string;
   text: string;
+  redacted: boolean;
   autoSend: boolean;
   deepLinkUri: string;
 }
@@ -1503,23 +1507,39 @@ export class HeadlessHubService {
     }
   }
 
+  /** Best-effort profile/manager-scoped fallback URI for Intent error paths. */
+  async scopedErrorDeepLink(dest: 'recording' | 'agents' | 'todos' | 'share'): Promise<string> {
+    try {
+      const profile = await this.loadActiveProfile();
+      return buildXiaoYiScopedDeepLink(dest, profile.id, profile.manager);
+    } catch (_) {
+      return buildXiaoYiRouteUri(createXiaoYiRoute(dest));
+    }
+  }
+
   private mapMeetingOccurrences(events: readonly MeetingOccurrenceView[]): XiaoYiMeetingOccurrence[] {
     const out: XiaoYiMeetingOccurrence[] = [];
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
+      const cleanId = sanitizeXiaoYiId(ev.eventId);
+      const cleanBookingId = sanitizeXiaoYiId(ev.bookingId);
+      const cleanProvider = (ev.provider || '').trim();
       const startMs = parseStrictRfc3339Ms(ev.start);
-      const endMs = ev.end ? parseStrictRfc3339Ms(ev.end) : 0;
+      const parsedEnd = ev.end ? parseStrictRfc3339Ms(ev.end) : 0;
+      const endMs = !ev.end
+        ? 0
+        : (Number.isFinite(parsedEnd) && parsedEnd > 0 ? parsedEnd : Number.NaN);
       out.push({
-        id: ev.eventId,
-        bookingId: ev.bookingId,
+        id: cleanId || (ev.eventId || '').trim(),
+        bookingId: cleanBookingId,
         title: ev.title,
-        provider: ev.provider,
-        startMs: Number.isFinite(startMs) ? startMs : 0,
-        endMs: Number.isFinite(endMs) ? endMs : 0,
+        provider: cleanProvider,
+        startMs: Number.isFinite(startMs) && startMs >= 1 ? startMs : 0,
+        endMs: endMs,
         status: ev.inProgress ? 'live' : 'upcoming',
-        autoJoinEnabled: ev.bookingId.length > 0,
-        canJoin: ev.joinState !== 'cancelled' && ev.provider.length > 0 && ev.eventId.length > 0,
-        canSkip: ev.bookingId.length > 0,
+        autoJoinEnabled: cleanBookingId.length > 0,
+        canJoin: ev.joinState !== 'cancelled' && ev.joinState !== 'joined' && cleanProvider.length > 0 && cleanId.length > 0,
+        canSkip: ev.joinState !== 'cancelled' && cleanBookingId.length > 0 && cleanId.length > 0,
         isPrivate: ev.isPrivate !== false
       });
     }
@@ -1532,17 +1552,19 @@ export class HeadlessHubService {
     requestedProfileId: string = '',
     managerOverride?: string
   ): Promise<HeadlessNextMeetingResult> {
-    const locked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
+    const initialLocked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
     const recordingAllowed = await this.isRecordingModuleAllowed(requestedProfileId);
     const conn = await this.openConnection(requestedProfileId, managerOverride);
     try {
       const raw = await this.requestJson(conn, meetingsUpcomingPath(2));
       const parsed = parseMeetingsUpcoming(raw);
       const occurrences = this.mapMeetingOccurrences(parsed.events);
+      const afterLocked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
+      const effectiveLocked = initialLocked || afterLocked;
       const summary = summarizeXiaoYiNextMeetings(
         occurrences,
         Date.now(),
-        locked,
+        effectiveLocked,
         recordingAllowed,
         this.effectiveLocale(),
         conn.profile.id,
@@ -1559,17 +1581,21 @@ export class HeadlessHubService {
     }
   }
 
-  /** Join or skip a single scheduled meeting occurrence; fails closed when locked or recording module is off. */
+  /** Join or skip a single scheduled meeting occurrence; fails closed when locked, cancelled, or recording module is off. */
   async manageMeetingJoin(
     action: string,
-    target: string = '',
+    target: string | XiaoYiMeetingTargetQuery = '',
     overrideLocked?: boolean,
     requestedProfileId: string = '',
-    managerOverride?: string
+    managerOverride?: string,
+    isCancelled?: () => boolean
   ): Promise<HeadlessManageMeetingResult> {
-    const locked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
-    if (locked) {
+    const initialLocked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
+    if (initialLocked) {
       throw new HeadlessHubFailure('xiaoyi_unlock_required');
+    }
+    if (isCancelled && isCancelled()) {
+      throw new HeadlessHubFailure('xiaoyi_cancelled');
     }
     await this.assertRecordingModuleAllowed(requestedProfileId);
     const conn = await this.openConnection(requestedProfileId, managerOverride);
@@ -1577,37 +1603,44 @@ export class HeadlessHubService {
       const raw = await this.requestJson(conn, meetingsUpcomingPath(2));
       const parsed = parseMeetingsUpcoming(raw);
       const occurrences = this.mapMeetingOccurrences(parsed.events);
-      const picked = selectXiaoYiMeetingTarget(occurrences, action, target, Date.now());
+      const picked = selectXiaoYiMeetingTarget(occurrences, action, target, Date.now(), false);
       if (!picked.ok || !picked.meeting || !picked.action) {
-        throw new HeadlessHubFailure(picked.errorCode || 'xiaoyi_meeting_not_found', conn.host, picked.target);
+        throw new HeadlessHubFailure(picked.errorCode || 'xy2_meeting_not_found', conn.host, picked.target);
+      }
+      if (isCancelled && isCancelled()) {
+        throw new HeadlessHubFailure('xiaoyi_cancelled');
+      }
+      const prePostLocked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
+      if (prePostLocked) {
+        throw new HeadlessHubFailure('xiaoyi_unlock_required');
       }
       const meeting = picked.meeting;
       const opId = util.generateRandomUUID().toLowerCase();
       if (picked.action === 'skip') {
         const skipPath = meetingsBookingSkipPath(meeting.bookingId);
-        if (!skipPath) {
-          throw new HeadlessHubFailure('xiaoyi_meeting_not_skippable', conn.host, picked.target);
+        const skipBody = buildMeetingBookingSkipRequest(meeting.id);
+        const skipEventId = Wire.text(skipBody, 'event_id');
+        if (!skipPath || !skipEventId) {
+          throw new HeadlessHubFailure('xy2_meeting_not_skippable', conn.host, picked.target);
         }
-        await this.requestJson(conn, skipPath, 'POST', buildMeetingBookingSkipRequest(meeting.id), opId);
+        await this.requestJson(conn, skipPath, 'POST', skipBody, opId);
       } else {
         const joinBody = buildMeetingJoinEventRequest(meeting.provider, meeting.id);
         if (!joinBody) {
-          throw new HeadlessHubFailure('xiaoyi_meeting_not_joinable', conn.host, picked.target);
+          throw new HeadlessHubFailure('xy2_meeting_not_joinable', conn.host, picked.target);
         }
         await this.requestJson(conn, MEETINGS_JOIN_PATH, 'POST', joinBody, opId);
       }
-      const redacted = meeting.isPrivate !== false || hasSensitiveXiaoYiText(meeting.title);
-      const route = createXiaoYiRoute('recording');
-      route.profile = conn.profile.id;
-      route.manager = conn.profile.manager;
+      const postPostLocked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
+      const finalRedacted = picked.redacted || postPostLocked;
       return {
-        meetingId: meeting.id,
+        meetingId: finalRedacted ? '' : meeting.id,
         action: picked.action,
-        title: redacted ? '' : meeting.title,
-        redacted: redacted,
+        title: finalRedacted ? '' : meeting.title,
+        redacted: finalRedacted,
         profileId: conn.profile.id,
         managerId: conn.profile.manager,
-        deepLinkUri: buildXiaoYiRouteUri(route)
+        deepLinkUri: buildXiaoYiScopedDeepLink('recording', conn.profile.id, conn.profile.manager)
       };
     } finally {
       conn.transport.close();
@@ -1620,7 +1653,7 @@ export class HeadlessHubService {
     requestedProfileId: string = '',
     managerOverride?: string
   ): Promise<HeadlessSwarmStatusResult> {
-    const locked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
+    const initialLocked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
     const conn = await this.openConnection(requestedProfileId, managerOverride);
     try {
       const res = await this.requestJson(conn, '/api/v1/sessions');
@@ -1680,9 +1713,11 @@ export class HeadlessHubService {
           }
         }
       }
+      const afterLocked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
+      const effectiveLocked = initialLocked || afterLocked;
       const summary = summarizeXiaoYiSwarmStatus(
         swarms,
-        locked,
+        effectiveLocked,
         this.effectiveLocale(),
         conn.profile.id,
         conn.profile.manager
@@ -1698,35 +1733,53 @@ export class HeadlessHubService {
     }
   }
 
-  /** Save a voice memo as either a personal to-do or a review-first draft (never auto-sends). */
+  /** Save a voice memo as either a personal to-do or a review-first draft (never auto-sends; requires unlock). */
   async quickVoiceCapture(
     content: string,
     target: string = 'todo',
     notes: string = '',
-    overrideLocked?: boolean
+    overrideLocked?: boolean,
+    isCancelled?: () => boolean
   ): Promise<HeadlessVoiceCaptureResult> {
-    const locked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
+    const initialLocked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
+    if (initialLocked) {
+      throw new HeadlessHubFailure('xiaoyi_unlock_required');
+    }
+    if (isCancelled && isCancelled()) {
+      throw new HeadlessHubFailure('xiaoyi_cancelled');
+    }
     const profile = await this.loadActiveProfile();
-    const plan = planXiaoYiVoiceCapture(content, target, notes, locked, profile.id, profile.manager);
+    const plan = planXiaoYiVoiceCapture(content, target, notes, false, profile.id, profile.manager);
     if (!plan.ok) {
-      throw new HeadlessHubFailure(plan.errorCode || 'xiaoyi_empty_capture');
+      throw new HeadlessHubFailure(plan.errorCode || 'xy2_capture_empty');
+    }
+    if (isCancelled && isCancelled()) {
+      throw new HeadlessHubFailure('xiaoyi_cancelled');
+    }
+    const preCommitLocked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
+    if (preCommitLocked) {
+      throw new HeadlessHubFailure('xiaoyi_unlock_required');
     }
     if (plan.target === 'draft') {
       return {
         target: 'draft',
         id: '',
-        text: plan.draftText,
+        text: plan.redacted ? '' : plan.draftText,
+        redacted: plan.redacted,
         autoSend: false,
         deepLinkUri: plan.deepLinkUri
       };
     }
     const saved = await this.addTodo(plan.title, plan.notes);
+    const postLocked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
+    const finalRedacted = plan.redacted || postLocked;
     return {
       target: 'todo',
-      id: saved.id,
-      text: saved.title,
+      id: finalRedacted ? '' : saved.id,
+      text: finalRedacted ? '' : saved.title,
+      redacted: finalRedacted,
       autoSend: false,
-      deepLinkUri: saved.deepLinkUri
+      deepLinkUri: plan.deepLinkUri
     };
   }
 }

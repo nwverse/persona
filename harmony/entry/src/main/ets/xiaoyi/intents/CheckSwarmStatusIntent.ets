@@ -38,7 +38,8 @@ export default class CheckSwarmStatusIntent extends InsightIntentEntryExecutor<P
         result.deepLinkUri
       );
     } catch (error) {
-      return errorIntentResult('swarm:error', error as Error, 'persona://open?dest=agents');
+      const errUri = await hub.scopedErrorDeepLink('agents');
+      return errorIntentResult('swarm:error', error as Error, errUri);
     } finally {
       await hub.close();
     }

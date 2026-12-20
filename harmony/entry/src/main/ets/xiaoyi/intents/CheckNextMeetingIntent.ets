@@ -31,14 +31,18 @@ export default class CheckNextMeetingIntent extends InsightIntentEntryExecutor<P
     const hub = XiaoYiRuntimeContext.openHub();
     try {
       const result = await hub.checkNextMeeting();
+      const entityId = result.summary.redacted
+        ? 'meeting:redacted'
+        : (result.summary.nextMeeting?.id ? 'meeting:' + result.summary.nextMeeting.id : 'meeting:none');
       return okIntentResult(
-        result.summary.nextMeeting?.id ? 'meeting:' + result.summary.nextMeeting.id : 'meeting:none',
+        entityId,
         result.summary.spokenText,
         result.summary.redacted ? 'redacted' : 'ok',
         result.deepLinkUri
       );
     } catch (error) {
-      return errorIntentResult('meeting:error', error as Error, 'persona://open?dest=recording');
+      const errUri = await hub.scopedErrorDeepLink('recording');
+      return errorIntentResult('meeting:error', error as Error, errUri);
     } finally {
       await hub.close();
     }

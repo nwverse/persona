@@ -136,7 +136,7 @@ export const XIAOYI_INTENT_CATALOG: readonly XiaoYiIntentDescriptor[] = [
     intentVersion: '1.0.0',
     srcEntry: './ets/xiaoyi/intents/QuickVoiceCaptureIntent.ets',
     executeModes: ['background', 'foreground'],
-    requiresUnlock: false
+    requiresUnlock: true
   }
 ];
 

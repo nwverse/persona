@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { registerHooks } from 'node:module';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { resolve } from 'node:path';
 
 registerHooks({
@@ -14,6 +14,7 @@ registerHooks({
 });
 
 const {
+  buildXiaoYiScopedDeepLink,
   formatXiaoYiError,
   hasSensitiveXiaoYiText,
   planXiaoYiVoiceCapture,
@@ -21,6 +22,7 @@ const {
   summarizeXiaoYiNextMeetings,
   summarizeXiaoYiSwarmStatus
 } = await import('../entry/src/main/ets/core/XiaoYiActions.ts');
+const { parseXiaoYiUri } = await import('../entry/src/main/ets/core/XiaoYiRoutes.ts');
 const {
   XIAOYI_INTENT_CATALOG,
   buildSafeSuggestionSeeds
@@ -30,6 +32,7 @@ const {
   XiaoYiA2AEngine,
   classifyA2AIntent
 } = await import('../entry/src/main/ets/core/XiaoYiA2AEngine.ts');
+const MeetingsBooking = await import('../entry/src/main/ets/core/MeetingsBooking.ts');
 
 const MAIN_DIR = resolve(new URL('../entry/src/main', import.meta.url).pathname);
 
@@ -61,6 +64,19 @@ function makeBaseBridge(overrides = {}) {
       calls.push({ op: 'addTodo', title, notes });
       return { id: 'todo-9', title, deepLinkUri: 'persona://open?dest=todos' };
     },
+    async quickVoiceCapture(content, target) {
+      calls.push({ op: 'quickVoiceCapture', content, target });
+      const plan = planXiaoYiVoiceCapture(content, target, '', false, 'hub-1', 'mgr-1');
+      if (!plan.ok) throw new Error(plan.errorCode);
+      return {
+        target: plan.target,
+        id: plan.target === 'todo' ? 'todo-1' : '',
+        text: plan.redacted ? '' : (plan.target === 'draft' ? plan.draftText : plan.title),
+        redacted: plan.redacted,
+        autoSend: false,
+        deepLinkUri: plan.deepLinkUri
+      };
+    },
     async logWater() { throw new Error('unexpected logWater'); },
     async searchKnowledge() { return []; },
     async sendAgentTask() { throw new Error('unexpected sendAgentTask'); },
@@ -72,7 +88,59 @@ function makeBaseBridge(overrides = {}) {
   };
 }
 
-test('Wave 74: summarizeXiaoYiNextMeetings enforces lock-screen redaction, duplicate-ID privacy & recording refusal', () => {
+function loadHeadlessMeetingHarness() {
+  const src = readFileSync(resolve(MAIN_DIR, 'ets/xiaoyi/HeadlessHubService.ets'), 'utf8');
+  const mStart = src.indexOf('  /** Best-effort profile/manager-scoped fallback URI');
+  const mEnd = src.lastIndexOf('\n}');
+  assert.ok(mStart > 0 && mEnd > mStart);
+  const body = stripTypeScriptTypes(
+    `class Harness {\n${src.slice(mStart, mEnd)}\n}`,
+    { mode: 'strip' }
+  ) + '\nreturn Harness;';
+  class HeadlessHubFailure extends Error {
+    constructor(code, host = '', target = '') { super(code); this.code = code; this.host = host; this.target = target; }
+  }
+  const Wire = {
+    text: (obj, key, fb = '') => (obj && typeof obj[key] === 'string' ? obj[key] : fb),
+    bool: (obj, key, fb = false) => (obj && typeof obj[key] === 'boolean' ? obj[key] : fb),
+    number: (obj, key, fb = 0) => (obj && typeof obj[key] === 'number' && Number.isFinite(obj[key]) ? obj[key] : fb),
+    object: (obj, key) => (obj && obj[key] && typeof obj[key] === 'object' && !Array.isArray(obj[key]) ? obj[key] : {}),
+    rows: (obj, key) => (obj && Array.isArray(obj[key]) ? obj[key] : [])
+  };
+  return new Function(
+    'HeadlessHubFailure', 'Wire', 'util',
+    'MEETINGS_JOIN_PATH', 'buildMeetingBookingSkipRequest', 'buildMeetingJoinEventRequest',
+    'meetingsBookingSkipPath', 'meetingsUpcomingPath', 'parseMeetingsUpcoming', 'parseStrictRfc3339Ms',
+    'buildXiaoYiScopedDeepLink', 'buildXiaoYiRouteUri', 'createXiaoYiRoute',
+    'hasSensitiveXiaoYiText', 'planXiaoYiVoiceCapture', 'sanitizeXiaoYiId',
+    'selectXiaoYiMeetingTarget', 'summarizeXiaoYiNextMeetings', 'summarizeXiaoYiSwarmStatus',
+    body
+  )(
+    HeadlessHubFailure, Wire, { generateRandomUUID: () => 'UUID-1' },
+    MeetingsBooking.MEETINGS_JOIN_PATH,
+    MeetingsBooking.buildMeetingBookingSkipRequest,
+    MeetingsBooking.buildMeetingJoinEventRequest,
+    MeetingsBooking.meetingsBookingSkipPath,
+    MeetingsBooking.meetingsUpcomingPath,
+    MeetingsBooking.parseMeetingsUpcoming,
+    MeetingsBooking.parseStrictRfc3339Ms,
+    buildXiaoYiScopedDeepLink,
+    (r) => `persona://open?dest=${r.dest}`,
+    (dest) => ({ dest }),
+    hasSensitiveXiaoYiText,
+    planXiaoYiVoiceCapture,
+    (raw) => {
+      const t = (raw || '').trim();
+      if (!t || t.length > 256 || /[\u0000-\u001f\u007f]/.test(t) || hasSensitiveXiaoYiText(t)) return '';
+      return t;
+    },
+    selectXiaoYiMeetingTarget,
+    summarizeXiaoYiNextMeetings,
+    summarizeXiaoYiSwarmStatus
+  );
+}
+
+test('Wave 74: summarizeXiaoYiNextMeetings enforces lock-screen redaction, opaque redacted ID & duplicate-ID privacy', () => {
   const now = 1_700_000_000_000;
   const meetings = [
     { id: 'past', bookingId: '', title: 'Old', provider: 'Zoom', startMs: now - 7_200_000, endMs: now - 3_600_000, status: 'ended', autoJoinEnabled: false, canJoin: false, canSkip: false, isPrivate: false },
@@ -80,214 +148,345 @@ test('Wave 74: summarizeXiaoYiNextMeetings enforces lock-screen redaction, dupli
     { id: 'm-1', bookingId: 'bk-1', title: 'Design Review', provider: 'https://zoom.us/j/123', startMs: now + 600_000, endMs: now + 3_600_000, status: 'upcoming', autoJoinEnabled: true, canJoin: true, canSkip: true, isPrivate: false }
   ];
 
-  // Unlocked + public + allowed
   const unlocked = summarizeXiaoYiNextMeetings(meetings, now, false, true, 'en', 'hub-1', 'mgr-1');
   assert.equal(unlocked.totalCount, 1);
-  assert.equal(unlocked.upcomingCount, 1);
   assert.equal(unlocked.redacted, false);
+  assert.equal(unlocked.nextMeeting?.id, 'm-1');
   assert.equal(unlocked.nextMeeting?.title, 'Design Review');
   assert.equal(unlocked.nextMeeting?.provider, 'Zoom');
-  assert.match(unlocked.spokenText, /Design Review/);
-  assert.doesNotMatch(unlocked.spokenText, /\/j\/123/);
-  assert.equal(unlocked.deepLinkUri, 'persona://open?dest=recording&profile=hub-1&manager=mgr-1');
+  const parsedUri = parseXiaoYiUri(unlocked.deepLinkUri);
+  assert.equal(parsedUri?.dest, 'recording');
+  assert.equal(parsedUri?.profile, 'hub-1');
+  assert.equal(parsedUri?.manager, 'mgr-1');
 
-  // Provider URL containing a query credential fails closed completely
+  // Locked device hides id, bookingId, title & provider completely
+  const locked = summarizeXiaoYiNextMeetings(meetings, now, true, true, 'zh-Hans', 'hub-1', 'mgr-1');
+  assert.equal(locked.redacted, true);
+  assert.equal(locked.nextMeeting?.id, '');
+  assert.equal(locked.nextMeeting?.bookingId, '');
+  assert.equal(locked.nextMeeting?.title, '');
+  assert.equal(locked.nextMeeting?.provider, '');
+  assert.doesNotMatch(JSON.stringify(locked), /Design Review|Zoom|m-1|bk-1/);
+
+  // Provider URL containing a query credential fails closed
   const pwdProvider = summarizeXiaoYiNextMeetings([
     { id: 'm-pwd', bookingId: 'bk-p', title: 'Design Review', provider: 'https://zoom.us/j/123?pwd=hide', startMs: now + 600_000, endMs: now + 3_600_000, status: 'upcoming', autoJoinEnabled: true, canJoin: true, canSkip: true, isPrivate: false }
   ], now, false, true, 'en');
   assert.equal(pwdProvider.redacted, true);
-  assert.doesNotMatch(pwdProvider.spokenText, /Design Review|Zoom|pwd=hide/);
+  assert.doesNotMatch(JSON.stringify(pwdProvider), /Design Review|Zoom|pwd=hide|m-pwd/);
 
-  // Locked device hides title & provider completely
-  const locked = summarizeXiaoYiNextMeetings(meetings, now, true, true, 'zh-Hans', 'hub-1', 'mgr-1');
-  assert.equal(locked.redacted, true);
-  assert.equal(locked.nextMeeting?.title, '');
-  assert.equal(locked.nextMeeting?.provider, '');
-  assert.equal(locked.nextMeeting?.bookingId, '');
-  assert.doesNotMatch(locked.spokenText, /Design Review|Zoom/);
-
-  // Recording module disabled surfaces refusal notice
+  // Recording module off surfaces refusal notice
   const recOff = summarizeXiaoYiNextMeetings(meetings, now, false, false, 'en');
   assert.equal(recOff.recordingAllowed, false);
   assert.match(recOff.spokenText, /Meeting recording is off/);
 
-  // Credential in title or conflicting duplicate ID fails closed in both orders
-  const secretM = [{ id: 'm-sec', bookingId: 'b', title: 'password=" secretValue99"', provider: 'Teams', startMs: now + 300_000, endMs: now + 1_800_000, status: 'upcoming', autoJoinEnabled: false, canJoin: true, canSkip: true, isPrivate: false }];
-  const secSum = summarizeXiaoYiNextMeetings(secretM, now, false, true, 'en');
-  assert.equal(secSum.redacted, true);
-  assert.doesNotMatch(secSum.spokenText, /secretValue99|Teams/);
-  assert.equal(hasSensitiveXiaoYiText('token=",abc123"'), true);
-
+  // Conflicting duplicate IDs (incl. expired private duplicate) fail closed in both orders
   const pubDup = { id: 'dup', bookingId: 'b1', title: 'BoardSecret', provider: 'Feishu', startMs: now + 300_000, endMs: now + 1_800_000, status: 'upcoming', autoJoinEnabled: false, canJoin: true, canSkip: true, isPrivate: false };
-  const privDup = { id: ' dup ', bookingId: 'b2', title: 'BoardSecret', provider: 'Feishu', startMs: now + 600_000, endMs: 0, status: 'upcoming', autoJoinEnabled: false, canJoin: true, canSkip: true, isPrivate: true };
-  for (const order of [[pubDup, privDup], [privDup, pubDup]]) {
+  const privExpired = { id: ' dup ', bookingId: 'b2', title: 'BoardSecret', provider: 'Feishu', startMs: now - 7_200_000, endMs: now - 3_600_000, status: 'ended', autoJoinEnabled: false, canJoin: false, canSkip: false, isPrivate: true };
+  for (const order of [[pubDup, privExpired], [privExpired, pubDup]]) {
     const dupSum = summarizeXiaoYiNextMeetings(order, now, false, true, 'en');
     assert.equal(dupSum.redacted, true);
+    assert.equal(dupSum.nextMeeting?.id, '');
     assert.equal(dupSum.nextMeeting?.title, '');
-    assert.doesNotMatch(dupSum.spokenText, /BoardSecret|Feishu/);
+    assert.doesNotMatch(JSON.stringify(dupSum), /BoardSecret|Feishu|dup/);
   }
 });
 
-test('Wave 74: selectXiaoYiMeetingTarget rejects ambiguous, invalid, and unskippable targets', () => {
+test('Wave 74: selectXiaoYiMeetingTarget preserves ID semantics, shared privacy scan & ambiguity fencing', () => {
   const now = 1_700_000_000_000;
   const list = [
     { id: 'ev-1', bookingId: 'bk-1', title: 'Product Sync', provider: 'Zoom', startMs: now + 300_000, endMs: now + 1_800_000, status: 'upcoming', autoJoinEnabled: true, canJoin: true, canSkip: true, isPrivate: false },
     { id: 'ev-2', bookingId: '', title: 'Product Demo', provider: 'Feishu', startMs: now + 600_000, endMs: now + 2_400_000, status: 'upcoming', autoJoinEnabled: false, canJoin: true, canSkip: false, isPrivate: false }
   ];
 
-  assert.equal(selectXiaoYiMeetingTarget(list, 'cancel', '', now).errorCode, 'xiaoyi_invalid_meeting_action');
-  assert.equal(selectXiaoYiMeetingTarget(list, 'join', 'Product', now).errorCode, 'xiaoyi_meeting_ambiguous');
-  assert.equal(selectXiaoYiMeetingTarget(list, 'skip', 'ev-2', now).errorCode, 'xiaoyi_meeting_not_skippable');
-  assert.equal(selectXiaoYiMeetingTarget(list, 'join', 'missing', now).errorCode, 'xiaoyi_meeting_not_found');
-  assert.equal(selectXiaoYiMeetingTarget(list, 'skip', 'bk-1', now).ok, true);
-  assert.equal(selectXiaoYiMeetingTarget(list, 'join', '', now).meeting?.id, 'ev-1');
-  assert.equal(formatXiaoYiError('xiaoyi_meeting_ambiguous').key, 'xiaoyi_meeting_ambiguous');
-});
+  // Action validation & error code alignment
+  assert.equal(selectXiaoYiMeetingTarget(list, 'cancel', '', now).errorCode, 'xy2_meeting_invalid_action');
+  assert.equal(formatXiaoYiError('xy2_meeting_invalid_action').key, 'xy2_meeting_invalid_action');
+  assert.equal(formatXiaoYiError('xy2_meeting_ambiguous').key, 'xy2_meeting_ambiguous');
+  assert.equal(formatXiaoYiError('xy2_capture_empty').key, 'xy2_capture_empty');
 
-test('Wave 74: summarizeXiaoYiSwarmStatus fences single-swarm links & redacts while locked', () => {
-  const one = [{ machine: 'mac-1', session: 's-1', swarmId: 'sw-1', title: 'Core Build', active: true, workingCount: 2, waitingCount: 1, totalCount: 3, doneThreads: 1, totalThreads: 4 }];
-  const unlockedOne = summarizeXiaoYiSwarmStatus(one, false, 'en', 'hub-1', 'mgr-1');
-  assert.equal(unlockedOne.activeCount, 1);
-  assert.equal(unlockedOne.progressPercent, 25);
-  assert.equal(unlockedOne.deepLinkUri, 'persona://open?dest=session&profile=hub-1&manager=mgr-1&machine=mac-1&session=s-1');
+  // Explicit missing meetingId matching another title must NOT fall back to title
+  assert.equal(selectXiaoYiMeetingTarget(list, 'skip', { meetingId: 'sync' }, now).errorCode, 'xy2_meeting_not_found');
+  // Conflicting meetingId and bookingId must NOT match
+  assert.equal(selectXiaoYiMeetingTarget(list, 'skip', { meetingId: 'ev-2', bookingId: 'bk-1' }, now).errorCode, 'xy2_meeting_not_found');
+  // Event/booking ID collision: explicit bookingId matches ONLY bookingId
+  assert.equal(selectXiaoYiMeetingTarget(list, 'join', { bookingId: 'ev-1' }, now).errorCode, 'xy2_meeting_not_found');
+  // Whitespace-only meetingId does NOT mask valid bookingId
+  assert.equal(selectXiaoYiMeetingTarget(list, 'skip', { meetingId: '   ', bookingId: 'bk-1' }, now).ok, true);
+  // Missing/false capability fails closed
+  assert.equal(selectXiaoYiMeetingTarget([{ ...list[0], canJoin: undefined }], 'join', { meetingId: 'ev-1' }, now).errorCode, 'xy2_meeting_not_joinable');
+  assert.equal(selectXiaoYiMeetingTarget(list, 'skip', { meetingId: 'ev-2' }, now).errorCode, 'xy2_meeting_not_skippable');
 
-  const lockedOne = summarizeXiaoYiSwarmStatus(one, true, 'en', 'hub-1', 'mgr-1');
-  assert.equal(lockedOne.redacted, true);
-  assert.equal(lockedOne.primaryTitle, '');
-  assert.equal(lockedOne.deepLinkUri, 'persona://open?dest=agents&profile=hub-1&manager=mgr-1');
-
-  const multi = [
-    ...one,
-    { machine: 'mac-2', session: 's-2', swarmId: 'sw-2', title: 'QA Fleet', active: true, workingCount: 1, waitingCount: 0, totalCount: 2, doneThreads: 0, totalThreads: 0 }
+  // Duplicate expired private copy redacts target & blocks title matching
+  const withExpiredPriv = [
+    ...list,
+    { id: ' ev-1 ', bookingId: 'bk-priv', title: 'Product Sync', provider: 'Zoom', startMs: now - 7_200_000, endMs: now - 3_600_000, status: 'ended', autoJoinEnabled: false, canJoin: false, canSkip: false, isPrivate: true }
   ];
-  const multiSum = summarizeXiaoYiSwarmStatus(multi, false, 'zh-Hans', 'hub-1', 'mgr-1');
-  assert.equal(multiSum.activeCount, 2);
-  assert.equal(multiSum.workingCount, 3);
-  assert.equal(multiSum.totalWorkers, 5);
-  assert.equal(multiSum.deepLinkUri, 'persona://open?dest=agents&profile=hub-1&manager=mgr-1');
+  assert.equal(selectXiaoYiMeetingTarget(withExpiredPriv, 'join', { titleQuery: 'Product Sync' }, now).errorCode, 'xy2_meeting_not_found');
+  const byIdRedacted = selectXiaoYiMeetingTarget(withExpiredPriv, 'join', { meetingId: 'ev-1' }, now);
+  assert.equal(byIdRedacted.ok, true);
+  assert.equal(byIdRedacted.redacted, true);
+  assert.equal(byIdRedacted.target, '');
 
-  const zeroSum = summarizeXiaoYiSwarmStatus([{ machine: 'm', session: 's', swarmId: 'z', title: 'Z', active: true, workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 0 }], false, 'en');
-  assert.equal(zeroSum.progressPercent, 0);
+  // Multiple live or tied upcoming meetings return xy2_meeting_ambiguous regardless of order
+  const twoLive = [
+    { ...list[0], startMs: now - 600_000 },
+    { ...list[1], startMs: now - 120_000 }
+  ];
+  assert.equal(selectXiaoYiMeetingTarget(twoLive, 'join', '', now).errorCode, 'xy2_meeting_ambiguous');
+  assert.equal(selectXiaoYiMeetingTarget(twoLive.slice().reverse(), 'join', '', now).errorCode, 'xy2_meeting_ambiguous');
+  const tiedUpcoming = [
+    { ...list[0], startMs: now + 300_000 },
+    { ...list[1], startMs: now + 300_000 }
+  ];
+  assert.equal(selectXiaoYiMeetingTarget(tiedUpcoming, 'join', '', now).errorCode, 'xy2_meeting_ambiguous');
+  assert.equal(selectXiaoYiMeetingTarget(list, 'join', '', now).meeting?.id, 'ev-1');
 });
 
-test('Wave 74: planXiaoYiVoiceCapture never auto-sends drafts & gates locked secrets', () => {
-  assert.equal(planXiaoYiVoiceCapture('   ', 'todo').errorCode, 'xiaoyi_empty_capture');
-  const todo = planXiaoYiVoiceCapture('Review PR 36041', 'todo', 'check CI', false, 'hub-1', 'mgr-1');
-  assert.equal(todo.ok, true);
-  assert.equal(todo.target, 'todo');
-  assert.equal(todo.autoSend, false);
-  assert.equal(todo.deepLinkUri, 'persona://open?dest=todos&profile=hub-1&manager=mgr-1');
+test('Wave 74: Swarm per-team progress clamp & scoped deep-link round-trips', () => {
+  const mixed = [
+    { machine: 'mac-1', session: 's-1', swarmId: 'a', title: 'Over', active: true, workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 100, totalThreads: 1 },
+    { machine: 'mac-2', session: 's-2', swarmId: 'b', title: 'Pending', active: true, workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 99 },
+    { machine: 'mac-3', session: 's-3', swarmId: 'c', title: 'NoTotal', active: true, workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 50, totalThreads: 0 }
+  ];
+  const sum = summarizeXiaoYiSwarmStatus(mixed, false, 'en', 'hub-1', 'mgr-1');
+  assert.equal(sum.activeCount, 3);
+  assert.equal(sum.doneThreads, 1);
+  assert.equal(sum.totalThreads, 100);
+  assert.equal(sum.progressPercent, 1);
+  assert.equal(parseXiaoYiUri(sum.deepLinkUri)?.dest, 'agents');
 
-  const draft = planXiaoYiVoiceCapture('Follow up on release notes', 'draft', '', false, 'hub-1', 'mgr-1');
-  assert.equal(draft.ok, true);
-  assert.equal(draft.target, 'draft');
-  assert.equal(draft.autoSend, false);
-  assert.match(draft.deepLinkUri, /^persona:\/\/open\?dest=share&/);
-  assert.match(draft.deepLinkUri, /release%20notes/);
+  // Single swarm unlocked vs locked & invalid profile scope downgrades session -> agents
+  const one = [{ machine: 'mac-1', session: 's-1', swarmId: 'sw-1', title: 'Core Build', active: true, workingCount: 2, waitingCount: 1, totalCount: 3, doneThreads: 1, totalThreads: 4 }];
+  const sUri = parseXiaoYiUri(summarizeXiaoYiSwarmStatus(one, false, 'en', 'hub-1', 'mgr-1').deepLinkUri);
+  assert.equal(sUri?.dest, 'session');
+  assert.equal(sUri?.machine, 'mac-1');
+  assert.equal(sUri?.session, 's-1');
+  assert.equal(parseXiaoYiUri(summarizeXiaoYiSwarmStatus(one, true, 'en', 'hub-1', 'mgr-1').deepLinkUri)?.dest, 'agents');
+  const badScope = parseXiaoYiUri(buildXiaoYiScopedDeepLink('session', 'token=bad123', 'mgr-1', 'mac-1', 's-1'));
+  assert.equal(badScope?.dest, 'agents');
+  assert.equal(badScope?.profile, '');
+  assert.equal(badScope?.machine, '');
 
-  const lockedSecret = planXiaoYiVoiceCapture('api_key=supersecret123', 'draft', '', true);
-  assert.equal(lockedSecret.ok, false);
-  assert.equal(lockedSecret.errorCode, 'xiaoyi_unlock_required');
-  assert.equal(lockedSecret.draftText, '');
+  // More than 99 active swarms stay uncapped in summary count
+  const many = Array.from({ length: 105 }, (_, i) => ({
+    machine: 'm', session: `s-${i}`, swarmId: `sw-${i}`, title: `T${i}`, active: true, workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 0
+  }));
+  assert.equal(summarizeXiaoYiSwarmStatus(many, false, 'en').activeCount, 105);
 });
 
-test('Wave 74: A2A classification & execution across EN/ZH/JA including ambiguity & refusals', async () => {
+test('Wave 74: planXiaoYiVoiceCapture enforces unlock, pre-truncation secret check & zero URI leakage', () => {
+  assert.equal(planXiaoYiVoiceCapture('Review PR', 'todo', '', true).errorCode, 'xiaoyi_unlock_required');
+  assert.equal(planXiaoYiVoiceCapture('Review PR', 'draft', '', true).errorCode, 'xiaoyi_unlock_required');
+  assert.equal(planXiaoYiVoiceCapture('   ', 'todo', '', false).errorCode, 'xy2_capture_empty');
+
+  // Pre-truncation secret detection (secret placed beyond 240 chars)
+  const padded = 'a'.repeat(260) + ' api_key=supersecret999';
+  const paddedTodo = planXiaoYiVoiceCapture(padded, 'todo', '', false, 'hub-1', 'mgr-1');
+  assert.equal(paddedTodo.ok, true);
+  assert.equal(paddedTodo.redacted, true);
+
+  // Sensitive unlocked draft is blocked from URI embedding
+  const secretDraft = planXiaoYiVoiceCapture('token=supersecret999', 'draft', '', false, 'hub-1', 'mgr-1');
+  assert.equal(secretDraft.ok, false);
+  assert.equal(secretDraft.errorCode, 'xiaoyi_needs_screen');
+  assert.equal(secretDraft.redacted, true);
+  assert.doesNotMatch(secretDraft.deepLinkUri, /supersecret999|text=/);
+
+  // Safe non-ASCII draft round-trips through parseXiaoYiUri with autoSend=false
+  const okDraft = planXiaoYiVoiceCapture('明天发版前检查测试报告', 'draft', '', false, 'hub-1', 'mgr-1');
+  assert.equal(okDraft.ok, true);
+  assert.equal(okDraft.autoSend, false);
+  assert.equal(parseXiaoYiUri(okDraft.deepLinkUri)?.text, '明天发版前检查测试报告');
+});
+
+test('Wave 74: A2A grammar, fail-closed recording/capture capabilities, redaction & cancellation', async () => {
   assert.equal(classifyA2AIntent('Next meeting').kind, 'next_meeting');
-  assert.equal(classifyA2AIntent('下一场会议').kind, 'next_meeting');
-  assert.equal(classifyA2AIntent('次の会議').kind, 'next_meeting');
-  assert.equal(classifyA2AIntent('skip meeting Design Sync').meetingAction, 'skip');
-  assert.equal(classifyA2AIntent('加入会议 Product Sync').meetingAction, 'join');
-  assert.equal(classifyA2AIntent('swarm status').kind, 'swarm_status');
-  assert.equal(classifyA2AIntent('查看 Swarm 状态').kind, 'swarm_status');
-  assert.equal(classifyA2AIntent('voice note as draft: ship tomorrow').captureTarget, 'draft');
-  assert.equal(classifyA2AIntent('速记草稿：明天发版').captureTarget, 'draft');
-  assert.equal(classifyA2AIntent('语音速记：买牛奶').captureTarget, 'todo');
-  // Existing classifications stay untouched
+  assert.equal(classifyA2AIntent('quick capture as draft: review tomorrow').captureTarget, 'draft');
+  assert.equal(classifyA2AIntent('quick capture to draft: review tomorrow').captureTarget, 'draft');
+  assert.equal(classifyA2AIntent('voice note as draft').kind, 'voice_capture');
+  assert.equal(classifyA2AIntent('voice note as draft').captureTarget, 'draft');
+  assert.equal(classifyA2AIntent('语音速记草稿').captureTarget, 'draft');
+  assert.equal(classifyA2AIntent('速记草稿：').captureTarget, 'draft');
+  assert.equal(classifyA2AIntent('入会申请审批').kind, 'ask_persona');
+  assert.equal(classifyA2AIntent('入会').kind, 'manage_meeting');
   assert.equal(classifyA2AIntent('add to-do: buy coffee').kind, 'add_todo');
-  assert.equal(classifyA2AIntent('start meeting recording').kind, 'start_recording');
-  assert.equal(classifyA2AIntent('check status').kind, 'status');
+
+  // Empty explicit draft directive returns INPUT_REQUIRED and never calls addTodo
+  const emptyDraftBridge = makeBaseBridge();
+  const sEmpty = makeSink();
+  await new XiaoYiA2AEngine(emptyDraftBridge).handleMethod('Execute', { taskId: 'te', contextId: 'c', userInput: '速记草稿：', parts: [], locale: 'zh-Hans' }, sEmpty);
+  assert.equal(sEmpty.statuses.at(-1).state, A2ATaskState.INPUT_REQUIRED);
+  assert.equal(emptyDraftBridge.calls.filter((c) => c.op === 'addTodo').length, 0);
+
+  // Missing isRecordingAllowed fails closed with zero mutation
+  let mutated = false;
+  const noRecEngine = new XiaoYiA2AEngine(makeBaseBridge({
+    isRecordingAllowed: undefined,
+    async manageMeetingJoin() { mutated = true; return { action: 'join', title: 'X', redacted: false, deepLinkUri: 'persona://open?dest=recording' }; }
+  }));
+  const sNoRec = makeSink();
+  await noRecEngine.handleMethod('Execute', { taskId: 'tr', contextId: 'c', userInput: 'join meeting Sync', parts: [], locale: 'en' }, sNoRec);
+  assert.equal(sNoRec.statuses.at(-1).state, A2ATaskState.REJECTED);
+  assert.equal(mutated, false);
+
+  // Missing quickVoiceCapture fails closed with zero addTodo persistence
+  const noCapBridge = makeBaseBridge({ quickVoiceCapture: undefined });
+  const sNoCap = makeSink();
+  await new XiaoYiA2AEngine(noCapBridge).handleMethod('Execute', { taskId: 'tc', contextId: 'c', userInput: 'voice note: api_key=secret123', parts: [], locale: 'en' }, sNoCap);
+  assert.equal(sNoCap.statuses.at(-1).state, A2ATaskState.REJECTED);
+  assert.equal(noCapBridge.calls.filter((c) => c.op === 'addTodo').length, 0);
+
+  // Production-style quickVoiceCapture throwing unlock error -> terminal REJECTED
+  const lockCapEngine = new XiaoYiA2AEngine(makeBaseBridge({
+    async quickVoiceCapture() { throw new Error('xiaoyi_unlock_required'); }
+  }));
+  const sLockCap = makeSink();
+  await lockCapEngine.handleMethod('Execute', { taskId: 'tl', contextId: 'c', userInput: 'voice note: call mom', parts: [], locale: 'en' }, sLockCap);
+  assert.equal(sLockCap.statuses.at(-1).state, A2ATaskState.REJECTED);
+
+  // Sensitive unlocked todo receipt omits secret text everywhere
+  const secTodoEngine = new XiaoYiA2AEngine(makeBaseBridge());
+  const sSec = makeSink();
+  await secTodoEngine.handleMethod('Execute', { taskId: 'ts', contextId: 'c', userInput: 'voice note: token=secretXYZ999', parts: [], locale: 'en' }, sSec);
+  assert.equal(sSec.statuses.at(-1).state, A2ATaskState.COMPLETED);
+  assert.doesNotMatch(JSON.stringify(sSec), /secretXYZ999/);
 
   // Ambiguous meeting returns INPUT_REQUIRED
   const ambigEngine = new XiaoYiA2AEngine(makeBaseBridge({
-    async manageMeetingJoin() { throw new Error('xiaoyi_meeting_ambiguous'); }
+    async manageMeetingJoin() { throw new Error('xy2_meeting_ambiguous'); }
   }));
-  const s1 = makeSink();
-  await ambigEngine.handleMethod('Execute', { taskId: 't-1', contextId: 'c-1', userInput: 'join meeting Sync', parts: [], locale: 'en' }, s1);
-  assert.equal(s1.statuses.at(-1).state, A2ATaskState.INPUT_REQUIRED);
-
-  // Recording module off rejects meeting join
-  const offEngine = new XiaoYiA2AEngine(makeBaseBridge({
-    async isRecordingAllowed() { return false; },
-    async manageMeetingJoin() { throw new Error('should not be called'); }
-  }));
-  const s2 = makeSink();
-  await offEngine.handleMethod('Execute', { taskId: 't-2', contextId: 'c-2', userInput: 'join meeting Sync', parts: [], locale: 'en' }, s2);
-  assert.equal(s2.statuses.at(-1).state, A2ATaskState.REJECTED);
-  assert.match(s2.statuses.at(-1).messageText, /Meeting recording is off/);
-
-  // Locked error rejects meeting skip cleanly
-  const lockEngine = new XiaoYiA2AEngine(makeBaseBridge({
-    async manageMeetingJoin() { throw new Error('xiaoyi_unlock_required'); }
-  }));
-  const s3 = makeSink();
-  await lockEngine.handleMethod('Execute', { taskId: 't-3', contextId: 'c-3', userInput: 'skip meeting Sync', parts: [], locale: 'en' }, s3);
-  assert.equal(s3.statuses.at(-1).state, A2ATaskState.REJECTED);
-
-  // Voice capture draft NEVER auto-sends
-  const draftEngine = new XiaoYiA2AEngine(makeBaseBridge());
-  const s4 = makeSink();
-  await draftEngine.handleMethod('Execute', { taskId: 't-4', contextId: 'c-4', userInput: 'save draft: check release', parts: [], locale: 'en' }, s4);
-  assert.equal(s4.statuses.at(-1).state, A2ATaskState.COMPLETED);
-  assert.equal(s4.artifacts[0].metadata.autoSend, false);
-  assert.match(s4.artifacts[0].metadata.deepLinkUri, /dest=share/);
-
-  // Swarm status emits cardType swarm
-  const swarmEngine = new XiaoYiA2AEngine(makeBaseBridge({
-    async checkSwarmStatus() {
-      return summarizeXiaoYiSwarmStatus([{ machine: 'm', session: 's', swarmId: 'sw', title: 'Build', active: true, workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 1, totalThreads: 2 }], false, 'en');
-    }
-  }));
-  const s5 = makeSink();
-  await swarmEngine.handleMethod('Execute', { taskId: 't-5', contextId: 'c-5', userInput: 'swarm status', parts: [], locale: 'en' }, s5);
-  assert.equal(s5.statuses.at(-1).state, A2ATaskState.COMPLETED);
-  assert.equal(s5.artifacts[0].metadata.cardType, 'swarm');
+  const sAmb = makeSink();
+  await ambigEngine.handleMethod('Execute', { taskId: 'ta', contextId: 'c', userInput: 'join meeting Sync', parts: [], locale: 'en' }, sAmb);
+  assert.equal(sAmb.statuses.at(-1).state, A2ATaskState.INPUT_REQUIRED);
 });
 
-test('Wave 74: 16-intent catalog, backward-compat suggestions, HeadlessHubService guards & 4-locale i18n parity', () => {
+test('Wave 74: runtime HeadlessHubService boundary (POST payloads, lock transitions, cancellation & malformed end)', async () => {
+  const Harness = loadHeadlessMeetingHarness();
+  const futureStart = new Date(Date.now() + 600_000).toISOString();
+  const futureEnd = new Date(Date.now() + 3_600_000).toISOString();
+  const makeHub = (opts) => {
+    const requests = [];
+    let closed = 0;
+    const h = new Harness();
+    h.isDeviceLocked = opts.isDeviceLocked;
+    h.assertRecordingModuleAllowed = async () => { if (opts.recOff) throw new Error('xiaoyi_recording_module_off'); };
+    h.isRecordingModuleAllowed = async () => !opts.recOff;
+    h.loadActiveProfile = async () => ({ id: 'hub-1', manager: 'mgr-1' });
+    h.effectiveLocale = () => 'en';
+    h.openConnection = async () => ({ profile: { id: 'hub-1', manager: 'mgr-1' }, host: 'hub.test', transport: { close: () => { closed++; } } });
+    h.requestJson = async (_conn, path, method = 'GET', body) => {
+      requests.push({ path, method, body });
+      if (opts.onRequest) await opts.onRequest(path, method);
+      if (method === 'GET') {
+        return { providers: [], events: opts.events || [], until: futureEnd };
+      }
+      return { ok: true };
+    };
+    return { h, requests, getClosed: () => closed };
+  };
+
+  // 1. Valid skip POST sends exact path, method, and event_id body
+  const okSkip = makeHub({
+    isDeviceLocked: async () => false,
+    events: [{ provider: 'zoom', event_id: 'ev-1', title: 'Sync', start: futureStart, end: futureEnd, booking_id: 'bk-1', private: false }]
+  });
+  const skipRes = await okSkip.h.manageMeetingJoin('skip', { meetingId: 'ev-1', bookingId: 'bk-1' });
+  assert.equal(skipRes.action, 'skip');
+  assert.equal(skipRes.meetingId, 'ev-1');
+  assert.equal(okSkip.requests[1].path, '/api/v1/meetings/bookings/bk-1/skip');
+  assert.equal(okSkip.requests[1].method, 'POST');
+  assert.deepEqual(okSkip.requests[1].body, { event_id: 'ev-1' });
+  assert.equal(okSkip.getClosed(), 1);
+
+  // 2. Valid join POST sends exact path and body
+  const okJoin = makeHub({
+    isDeviceLocked: async () => false,
+    events: [{ provider: 'zoom', event_id: 'ev-2', title: 'Demo', start: futureStart, end: futureEnd, private: false }]
+  });
+  await okJoin.h.manageMeetingJoin('join', { meetingId: 'ev-2' });
+  assert.equal(okJoin.requests[1].path, '/api/v1/meetings/join');
+  assert.equal(okJoin.requests[1].method, 'POST');
+  assert.deepEqual(okJoin.requests[1].body, { provider: 'zoom', event_id: 'ev-2' });
+
+  // 3. Malformed explicit end timestamp is rejected (never promoted to 1h unknown duration)
+  const badEnd = makeHub({
+    isDeviceLocked: async () => false,
+    events: [{ provider: 'zoom', event_id: 'ev-bad', title: 'BadEnd', start: futureStart, end: 'not-a-timestamp', private: false }]
+  });
+  await assert.rejects(() => badEnd.h.manageMeetingJoin('join', { meetingId: 'ev-bad' }), /xy2_meeting_not_found/);
+  assert.equal(badEnd.requests.length, 1);
+
+  // 4. Device locking mid-flight before POST aborts mutation
+  let lockState = false;
+  const lockMid = makeHub({
+    isDeviceLocked: async () => lockState,
+    onRequest: async (_p, m) => { if (m === 'GET') lockState = true; },
+    events: [{ provider: 'zoom', event_id: 'ev-1', title: 'Sync', start: futureStart, end: futureEnd, private: false }]
+  });
+  await assert.rejects(() => lockMid.h.manageMeetingJoin('join', { meetingId: 'ev-1' }), /xiaoyi_unlock_required/);
+  assert.equal(lockMid.requests.filter((r) => r.method === 'POST').length, 0);
+  assert.equal(lockMid.getClosed(), 1);
+
+  // 5. Device locking during POST redacts receipt instead of throwing false failure
+  let lockOnPost = false;
+  const lockAfter = makeHub({
+    isDeviceLocked: async () => lockOnPost,
+    onRequest: async (_p, m) => { if (m === 'POST') lockOnPost = true; },
+    events: [{ provider: 'zoom', event_id: 'ev-1', title: 'PrivateSync', start: futureStart, end: futureEnd, private: false }]
+  });
+  const afterRes = await lockAfter.h.manageMeetingJoin('join', { meetingId: 'ev-1' });
+  assert.equal(afterRes.redacted, true);
+  assert.equal(afterRes.title, '');
+  assert.equal(afterRes.meetingId, '');
+
+  // 6. Cancellation observed after GET prevents POST
+  let cancelled = false;
+  const cancelHub = makeHub({
+    isDeviceLocked: async () => false,
+    onRequest: async (_p, m) => { if (m === 'GET') cancelled = true; },
+    events: [{ provider: 'zoom', event_id: 'ev-1', title: 'Sync', start: futureStart, end: futureEnd, private: false }]
+  });
+  await assert.rejects(
+    () => cancelHub.h.manageMeetingJoin('join', { meetingId: 'ev-1' }, undefined, '', undefined, () => cancelled),
+    /xiaoyi_cancelled/
+  );
+  assert.equal(cancelHub.requests.filter((r) => r.method === 'POST').length, 0);
+
+  // 7. Scoped error deep link keeps active profile/manager
+  assert.equal(await okJoin.h.scopedErrorDeepLink('recording'), 'persona://open?dest=recording&profile=hub-1&manager=mgr-1');
+});
+
+test('Wave 74: 16-intent catalog (QuickVoiceCapture requiresUnlock=true) & 4-locale i18n parity', () => {
   assert.equal(XIAOYI_INTENT_CATALOG.length, 16);
   const byName = new Map(XIAOYI_INTENT_CATALOG.map((d) => [d.intentName, d]));
   assert.equal(byName.get('CheckNextMeeting')?.requiresUnlock, false);
   assert.equal(byName.get('ManageMeetingJoin')?.requiresUnlock, true);
   assert.equal(byName.get('CheckSwarmStatus')?.requiresUnlock, false);
-  assert.equal(byName.get('QuickVoiceCapture')?.requiresUnlock, false);
+  assert.equal(byName.get('QuickVoiceCapture')?.requiresUnlock, true);
 
-  // Backward-compatible 2-arg call vs 4-arg call
   assert.deepEqual(buildSafeSuggestionSeeds(0, 0).map((s) => s.intentName), ['AskPersona', 'AddPersonaTodo']);
   assert.deepEqual(
     buildSafeSuggestionSeeds(0, 0, 1, 2).map((s) => s.intentName),
     ['CheckNextMeeting', 'CheckSwarmStatus', 'AskPersona', 'AddPersonaTodo']
   );
 
-  // Fail-closed ordering in HeadlessHubService.manageMeetingJoin
-  const hubSrc = readFileSync(resolve(MAIN_DIR, 'ets/xiaoyi/HeadlessHubService.ets'), 'utf8');
-  const mStart = hubSrc.indexOf('async manageMeetingJoin(');
-  const mBody = hubSrc.slice(mStart, mStart + 900);
-  const lockIdx = mBody.indexOf("throw new HeadlessHubFailure('xiaoyi_unlock_required')");
-  const recIdx = mBody.indexOf('this.assertRecordingModuleAllowed(');
-  const connIdx = mBody.indexOf('this.openConnection(');
-  assert.ok(lockIdx > 0 && recIdx > lockIdx && connIdx > recIdx, 'manageMeetingJoin must check lock -> recording module -> openConnection');
-
-  // 4-locale i18n parity for new xy2_meeting_*, xy2_swarm_*, xy2_capture_* keys
   const required = [
     'xy2_meeting_joined_receipt',
     'xy2_meeting_skipped_receipt',
+    'xy2_meeting_joined_generic',
+    'xy2_meeting_skipped_generic',
     'xy2_meeting_not_found',
     'xy2_meeting_ambiguous',
     'xy2_meeting_not_skippable',
     'xy2_meeting_not_joinable',
+    'xy2_meeting_invalid_action',
     'xy2_swarm_label',
+    'xy2_capture_empty',
     'xy2_capture_todo_receipt',
-    'xy2_capture_draft_receipt'
+    'xy2_capture_draft_receipt',
+    'xy2_capture_todo_redacted',
+    'xy2_capture_draft_redacted'
   ];
   for (const loc of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
     const p = resolve(MAIN_DIR, `resources/${loc}/element/xiaoyi2_lockscreen.json`);
@@ -297,5 +496,9 @@ test('Wave 74: 16-intent catalog, backward-compat suggestions, HeadlessHubServic
     for (const k of required) {
       assert.ok(map.get(k)?.trim(), `${loc} missing ${k}`);
     }
+  }
+  const ctxSrc = readFileSync(resolve(MAIN_DIR, 'ets/xiaoyi/XiaoYiRuntimeContext.ets'), 'utf8');
+  for (const key of ['xy2_meeting_not_found', 'xy2_meeting_ambiguous', 'xy2_meeting_not_skippable', 'xy2_meeting_not_joinable', 'xy2_meeting_invalid_action', 'xy2_capture_empty']) {
+    assert.ok(ctxSrc.includes(`case '${key}':`), `XiaoYiRuntimeContext missing fallback for ${key}`);
   }
 });

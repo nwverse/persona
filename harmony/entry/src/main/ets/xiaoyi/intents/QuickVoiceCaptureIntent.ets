@@ -44,20 +44,26 @@ export default class QuickVoiceCaptureIntent extends InsightIntentEntryExecutor<
     const hub = XiaoYiRuntimeContext.openHub();
     try {
       const result = await hub.quickVoiceCapture(this.content, this.target || 'todo', this.notes || '');
-      const key = result.target === 'draft' ? 'xy2_capture_draft_receipt' : 'xy2_capture_todo_receipt';
-      const localized = tr(key).replace('{text}', result.text);
+      const isRedacted = result.redacted === true || !result.text;
+      const key = result.target === 'draft'
+        ? (isRedacted ? 'xy2_capture_draft_redacted' : 'xy2_capture_draft_receipt')
+        : (isRedacted ? 'xy2_capture_todo_redacted' : 'xy2_capture_todo_receipt');
+      const localized = isRedacted ? tr(key) : tr(key).replace('{text}', result.text);
       const summary = localized === key
-        ? (result.target === 'draft' ? 'Draft prepared for review.' : 'Saved to-do: ' + result.text)
+        ? (result.target === 'draft'
+            ? 'Draft prepared for review inside Persona.'
+            : (isRedacted ? 'To-do saved. Unlock Persona to view details.' : 'Saved to-do: ' + result.text))
         : localized;
       return okIntentResult(
-        result.id ? 'capture:' + result.id : 'capture:' + result.target,
+        isRedacted ? 'capture:redacted' : (result.id ? 'capture:' + result.id : 'capture:' + result.target),
         summary,
-        'ok',
+        isRedacted ? 'redacted' : 'ok',
         result.deepLinkUri
       );
     } catch (error) {
-      const dest = (this.target || '').toLowerCase() === 'draft' ? 'share' : 'todos';
-      return errorIntentResult('capture:error', error as Error, 'persona://open?dest=' + dest);
+      const dest: 'share' | 'todos' = (this.target || '').toLowerCase() === 'draft' ? 'share' : 'todos';
+      const errUri = await hub.scopedErrorDeepLink(dest);
+      return errorIntentResult('capture:error', error as Error, errUri);
     } finally {
       await hub.close();
     }

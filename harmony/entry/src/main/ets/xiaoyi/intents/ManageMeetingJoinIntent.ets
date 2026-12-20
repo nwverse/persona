@@ -41,22 +41,28 @@ export default class ManageMeetingJoinIntent extends InsightIntentEntryExecutor<
   async onExecute(): Promise<insightIntent.IntentResult<PersonaActionResultEntity>> {
     const hub = XiaoYiRuntimeContext.openHub();
     try {
-      const target = (this.meetingId || this.bookingId || this.titleQuery || '').trim();
-      const result = await hub.manageMeetingJoin(this.action || 'join', target);
-      const key = result.action === 'skip' ? 'xy2_meeting_skipped_receipt' : 'xy2_meeting_joined_receipt';
-      const label = result.redacted || !result.title ? '' : result.title;
-      const localized = tr(key).replace('{name}', label);
+      const result = await hub.manageMeetingJoin(this.action || 'join', {
+        meetingId: (this.meetingId || '').trim(),
+        bookingId: (this.bookingId || '').trim(),
+        titleQuery: (this.titleQuery || '').trim()
+      });
+      const isGeneric = result.redacted || !result.title;
+      const key = result.action === 'skip'
+        ? (isGeneric ? 'xy2_meeting_skipped_generic' : 'xy2_meeting_skipped_receipt')
+        : (isGeneric ? 'xy2_meeting_joined_generic' : 'xy2_meeting_joined_receipt');
+      const localized = isGeneric ? tr(key) : tr(key).replace('{name}', result.title);
       const summary = localized === key
-        ? (result.action === 'skip' ? 'Skipped meeting' + (label ? ': ' + label : '') : 'Joining meeting' + (label ? ': ' + label : ''))
+        ? (result.action === 'skip' ? (isGeneric ? 'Skipped meeting.' : 'Skipped meeting: ' + result.title) : (isGeneric ? 'Joining meeting.' : 'Joining meeting: ' + result.title))
         : localized;
       return okIntentResult(
-        'meeting:' + result.meetingId,
+        result.redacted || !result.meetingId ? 'meeting:redacted' : 'meeting:' + result.meetingId,
         summary,
-        'ok',
+        result.redacted ? 'redacted' : 'ok',
         result.deepLinkUri
       );
     } catch (error) {
-      return errorIntentResult('meeting:error', error as Error, 'persona://open?dest=recording');
+      const errUri = await hub.scopedErrorDeepLink('recording');
+      return errorIntentResult('meeting:error', error as Error, errUri);
     } finally {
       await hub.close();
     }

@@ -128,8 +128,12 @@ class HeadlessA2ABridge implements A2AHubBridge {
     return res.summary;
   }
 
-  async manageMeetingJoin(action: 'join' | 'skip', target: string): Promise<A2AManageMeetingResult> {
-    const res = await this.hub.manageMeetingJoin(action, target);
+  async manageMeetingJoin(
+    action: 'join' | 'skip',
+    target: string,
+    isCancelled?: () => boolean
+  ): Promise<A2AManageMeetingResult> {
+    const res = await this.hub.manageMeetingJoin(action, target, undefined, '', undefined, isCancelled);
     return {
       action: res.action,
       title: res.title,
@@ -143,12 +147,17 @@ class HeadlessA2ABridge implements A2AHubBridge {
     return res.summary;
   }
 
-  async quickVoiceCapture(content: string, target: 'todo' | 'draft'): Promise<A2AVoiceCaptureResult> {
-    const res = await this.hub.quickVoiceCapture(content, target);
+  async quickVoiceCapture(
+    content: string,
+    target: 'todo' | 'draft',
+    isCancelled?: () => boolean
+  ): Promise<A2AVoiceCaptureResult> {
+    const res = await this.hub.quickVoiceCapture(content, target, '', undefined, isCancelled);
     return {
       target: res.target,
       id: res.id,
       text: res.text,
+      redacted: res.redacted,
       autoSend: false,
       deepLinkUri: res.deepLinkUri
     };

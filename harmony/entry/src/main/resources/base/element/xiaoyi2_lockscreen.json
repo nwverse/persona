@@ -207,6 +207,30 @@
     {
       "name": "xy2_capture_draft_receipt",
       "value": "Draft prepared for review (not sent): {text}"
+    },
+    {
+      "name": "xy2_meeting_invalid_action",
+      "value": "Meeting action must be join or skip."
+    },
+    {
+      "name": "xy2_capture_empty",
+      "value": "Say what you want to capture first."
+    },
+    {
+      "name": "xy2_meeting_joined_generic",
+      "value": "Joining meeting."
+    },
+    {
+      "name": "xy2_meeting_skipped_generic",
+      "value": "Skipped meeting."
+    },
+    {
+      "name": "xy2_capture_todo_redacted",
+      "value": "To-do saved. Unlock Persona to view details."
+    },
+    {
+      "name": "xy2_capture_draft_redacted",
+      "value": "Draft needs review inside Persona."
     }
   ]
 }

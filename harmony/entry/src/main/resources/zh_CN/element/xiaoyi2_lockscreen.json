@@ -207,6 +207,30 @@
     {
       "name": "xy2_capture_draft_receipt",
       "value": "已准备草稿（不会自动发送）：{text}"
+    },
+    {
+      "name": "xy2_meeting_invalid_action",
+      "value": "会议操作仅支持入会或跳过。"
+    },
+    {
+      "name": "xy2_capture_empty",
+      "value": "请先说出要速记的内容。"
+    },
+    {
+      "name": "xy2_meeting_joined_generic",
+      "value": "已发起入会。"
+    },
+    {
+      "name": "xy2_meeting_skipped_generic",
+      "value": "已跳过会议。"
+    },
+    {
+      "name": "xy2_capture_todo_redacted",
+      "value": "待办已保存，请在 Persona 中查看详情。"
+    },
+    {
+      "name": "xy2_capture_draft_redacted",
+      "value": "草稿包含敏感信息，请在 Persona 中查看。"
     }
   ]
 }
