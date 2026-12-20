@@ -1528,3 +1528,205 @@ test('P2-R41-01 & P2-R41-02: leading user-sentinel/malformed metadata overrides 
     assert.equal(res.timeline.length, 0);
   }
 });
+
+test('P2-R42-01 & P2-R42-02: quote-aware opening tags and 3-state leading context attributes fail visible on quoted > and malformed chained blocks', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r42',
+    role: 'assistant',
+    kind: 'text',
+    text: 'Explanation.'
+  };
+
+  // P2-R42-01: literal '>' inside double- or single-quoted attributes on both tag names
+  const quotedGtCases = [
+    ['persona-double', '<persona-context kind="message-source" title="A > B">{"author":"user"}</persona-context>\nPlease explain this.'],
+    ['persona-single', '<persona-context kind="message-source" title=\'A > B\'>{"author":"user"}</persona-context>\nPlease explain this.'],
+    ['jarvis-double', '<jarvis-context kind="message-source" title="A > B">{"author":"user"}</jarvis-context>\nPlease explain this.'],
+    ['jarvis-single', '<jarvis-context kind=\'message-source\' title=\'A > B\'>{"author":"user"}</jarvis-context>\nPlease explain this.']
+  ];
+  for (const [label, text] of quotedGtCases) {
+    const round = [
+      {
+        id: `owner-r42-gt-${label}`,
+        role: 'user',
+        kind: 'text',
+        source: { kind: 'patrol', push: 'asked' },
+        text
+      },
+      reply
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0, `P2-R42-01(${label}): quoted > must not defeat leading user sentinel`);
+    assert.equal(res.timeline.length, 2);
+    assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '', `P2-R42-01(${label}): classifier must return ''`);
+  }
+
+  // P2-R42-01: legacy-eligible silent supervision round with double- and single-quoted '>' user sentinels
+  const quotedGtSupervision = [
+    ['double', '<persona-context kind="message-source" title="A > B">{"author":"user"}</persona-context>\nCheck this.'],
+    ['single', '<persona-context kind=\'message-source\' title=\'A > B\'>{"author":"user"}</persona-context>\nCheck this.']
+  ];
+  for (const [label, text] of quotedGtSupervision) {
+    const round = [
+      {
+        id: `owner-r42-sup-${label}`,
+        role: 'user',
+        kind: 'text',
+        source: { kind: 'supervision', title: 'Task A' },
+        text
+      },
+      {
+        id: `sup-tu-r42-${label}`,
+        role: 'assistant',
+        kind: 'tool_use',
+        tool_use_id: `sf-r42-${label}`,
+        tool_name: 'supervision_finish',
+        tool_input: { visibility: 'silent' }
+      },
+      {
+        id: `sup-tr-r42-${label}`,
+        role: 'user',
+        kind: 'tool_result',
+        tool_use_id: `sf-r42-${label}`,
+        text: '{"visibility":"silent"}'
+      }
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0, `P2-R42-01(supervision-${label}): must block both strict and legacy detachment`);
+    assert.equal(res.timeline.length, 3);
+    assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '');
+  }
+
+  // P2-R42-01: historical Persona card-answer notice preceded by quote-aware '>' metadata stays inline
+  const cardAnswerText = [
+    '🔔 你 12-20 10:00 用 ask_user 问过用户（wait: false，当时没有等回答）：\n- 部署到哪？',
+    '用户在卡片上回答了：\n- 部署到哪？ → 生产环境',
+    '照用户的回答接着做，做了什么、还要用户做什么，简短告诉用户。',
+    '（这是 Persona 的通知，不是用户在这里发的消息。）'
+  ].join('\n\n');
+  const quotedGtCardAnswer = [
+    {
+      id: 'owner-r42-ca',
+      role: 'user',
+      kind: 'text',
+      source: { kind: 'notice', title: 'Persona' },
+      text: `<persona-context kind="message-source" title="A > B">{"kind":"notice","title":"Persona"}</persona-context>\n${cardAnswerText}`
+    },
+    reply
+  ];
+  const caRes = splitBackgroundRounds(quotedGtCardAnswer, false, false, true, active);
+  assert.equal(caRes.rounds.length, 0, 'P2-R42-01(card-answer): stripLeadingContextBlocks must be quote-aware');
+  assert.equal(caRes.timeline.length, 2);
+  assert.equal(classifyTranscriptRoundForDetach(quotedGtCardAnswer, false, false, undefined, active), '');
+
+  // P2-R42-01 positive control: valid chained blocks with quoted '>' still detach as 'patrol'
+  const validQuotedGt = [
+    {
+      id: 'patrol-r42-gt',
+      role: 'user',
+      kind: 'text',
+      text: '<persona-context kind="context" title="A > B">wrapper</persona-context>\n<persona-context kind="message-source" title="X > Y">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check'
+    },
+    reply
+  ];
+  const validGtRes = splitBackgroundRounds(validQuotedGt, false, false, true, active);
+  assert.equal(validGtRes.rounds.length, 1, 'P2-R42-01(pos): valid quoted > wrappers still detach');
+  assert.equal(validGtRes.rounds[0].detachCategory, 'patrol');
+  assert.equal(validGtRes.timeline.length, 0);
+
+  // P2-R42-02: malformed leading blocks stop scanning and fail visible (with and without explicit source)
+  const malformedChainedCases = [
+    [
+      'dup-kind',
+      '<persona-context kind="message-source" kind="message-source">{"author":"user"}</persona-context>\n' +
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nPlease explain.'
+    ],
+    [
+      'dup-mixed-kind',
+      '<persona-context kind="context" kind="message-source">wrapper</persona-context>\n' +
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nPlease explain.'
+    ],
+    [
+      'trailing-junk',
+      '<persona-context kind="message-source" junk>{"author":"user"}</persona-context>\n' +
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nPlease explain.'
+    ],
+    [
+      'adjacent-unspaced',
+      '<persona-context kind="message-source"title="">{"author":"user"}</persona-context>\n' +
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nPlease explain.'
+    ]
+  ];
+  for (const [label, text] of malformedChainedCases) {
+    for (const withExplicit of [false, true]) {
+      const round = [
+        {
+          id: `owner-r42-chain-${label}-${withExplicit ? 'exp' : 'noexp'}`,
+          role: 'user',
+          kind: 'text',
+          ...(withExplicit ? { source: { kind: 'patrol', push: 'asked' } } : {}),
+          text
+        },
+        reply
+      ];
+      const res = splitBackgroundRounds(round, false, false, true, active);
+      assert.equal(res.rounds.length, 0, `P2-R42-02(${label}, explicit=${withExplicit}): must fail visible`);
+      assert.equal(res.timeline.length, 2);
+      assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '');
+    }
+  }
+
+  // P2-R42-02: unclosed opening-tag quote & missing closing tag with explicit patrol source stay inline
+  const unclosedCases = [
+    ['unclosed-quote', '<persona-context kind="message-source" title="unclosed>{"author":"user"}</persona-context>'],
+    ['missing-close', '<persona-context kind="message-source">{"author":"user"}']
+  ];
+  for (const [label, text] of unclosedCases) {
+    const round = [
+      {
+        id: `owner-r42-${label}`,
+        role: 'user',
+        kind: 'text',
+        source: { kind: 'patrol', push: 'asked' },
+        text
+      },
+      reply
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0, `P2-R42-02(${label}): must stay inline`);
+    assert.equal(res.timeline.length, 2);
+    assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '');
+  }
+
+  // P2-R42-02: nested <persona-context kind="quote"> wrapper does not mask following user sentinel
+  const nestedWrapper = [
+    {
+      id: 'owner-r42-nested',
+      role: 'user',
+      kind: 'text',
+      source: { kind: 'patrol', push: 'asked' },
+      text: '<persona-context kind="quote"><persona-context>nested</persona-context></persona-context>\n<persona-context kind="message-source">{"author":"user"}</persona-context>'
+    },
+    reply
+  ];
+  const nestedRes = splitBackgroundRounds(nestedWrapper, false, false, true, active);
+  assert.equal(nestedRes.rounds.length, 0, 'P2-R42-02(nested): nested wrapper must not hide following user sentinel');
+  assert.equal(nestedRes.timeline.length, 2);
+  assert.equal(classifyTranscriptRoundForDetach(nestedWrapper, false, false, undefined, active), '');
+
+  // P2-R42-02 positive control preserved: valid kind="context" wrapper precedes legitimate automated metadata
+  const validChained = [
+    {
+      id: 'patrol-r42-valid-chain',
+      role: 'user',
+      kind: 'text',
+      text: '<persona-context kind="context">wrapper</persona-context>\n<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\nRoutine check'
+    },
+    reply
+  ];
+  const validChainRes = splitBackgroundRounds(validChained, false, false, true, active);
+  assert.equal(validChainRes.rounds.length, 1, 'P2-R42-02(pos): valid chained context wrapper still detaches');
+  assert.equal(validChainRes.rounds[0].detachCategory, 'patrol');
+  assert.equal(validChainRes.timeline.length, 0);
+});

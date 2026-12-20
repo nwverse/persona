@@ -336,35 +336,132 @@ const CARD_ANSWER_RETRY: ReadonlySet<string> = new Set<string>([
   '前のターンでこのカードが処理されませんでした。このターンで対応してください。ユーザーが選んだ操作が実行済みか確認してから対応し、結果をユーザーに伝えてください。'
 ]);
 const CARD_ANSWER_RELAY_ID_RE: RegExp = /^segment-once:relay-[a-f0-9]{24}(?:-retry)?$/;
-const LEADING_CONTEXT_BLOCK_RE: RegExp = /^\s*<(persona-context|jarvis-context)(?=[\s>])([^>]*)>([\s\S]*?)<\/\1>\s*/;
-const LEADING_CONTEXT_BLOCKS_RE: RegExp = /^(?:\s*<(persona-context|jarvis-context)(?=[\s>])[^>]*>[\s\S]*?<\/\1>\s*)+/;
+const CONTEXT_TAG_NAMES: readonly string[] = ['persona-context', 'jarvis-context'];
 const CONTEXT_ATTR_TOKEN_RE: RegExp = /([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 
-function hasExactMessageSourceKindAttr(attrs: string): boolean {
+type ContextAttrKind = 'message-source' | 'other-context' | 'invalid';
+
+interface LeadingContextBlockParse {
+  readonly status: 'none' | 'invalid' | 'block';
+  readonly attrKind?: ContextAttrKind;
+  readonly body?: string;
+  readonly nextOffset?: number;
+}
+
+function classifyContextAttrs(attrs: string): ContextAttrKind {
   const re = new RegExp(CONTEXT_ATTR_TOKEN_RE.source, 'g');
+  const seenAttrNames = new Set<string>();
   let cursor = 0;
-  let kindMatches = 0;
+  let kindValue = '';
   for (;;) {
     while (cursor < attrs.length && /\s/.test(attrs[cursor])) cursor++;
     if (cursor >= attrs.length) break;
     re.lastIndex = cursor;
     const match = re.exec(attrs);
-    if (!match || match.index !== cursor) return false;
-    if (re.lastIndex < attrs.length && !/\s/.test(attrs[re.lastIndex])) return false;
+    if (!match || match.index !== cursor) return 'invalid';
+    if (re.lastIndex < attrs.length && !/\s/.test(attrs[re.lastIndex])) return 'invalid';
     const name = match[1];
+    if (seenAttrNames.has(name)) return 'invalid';
+    seenAttrNames.add(name);
     const value = match[2] !== undefined ? match[2] : match[3];
-    if (name === 'kind') {
-      if (value !== 'message-source') return false;
-      kindMatches++;
-      if (kindMatches > 1) return false;
-    }
+    if (name === 'kind') kindValue = value;
     cursor = re.lastIndex;
   }
-  return kindMatches === 1;
+  return kindValue === 'message-source' ? 'message-source' : 'other-context';
+}
+
+function matchContextTagNameAt(raw: string, pos: number): string {
+  for (let i = 0; i < CONTEXT_TAG_NAMES.length; i++) {
+    const tag = CONTEXT_TAG_NAMES[i];
+    const open = '<' + tag;
+    if (raw.startsWith(open, pos)) {
+      const after = pos + open.length;
+      if (after < raw.length && (raw[after] === '>' || /\s/.test(raw[after]))) return tag;
+    }
+  }
+  return '';
+}
+
+function findClosingAngleQuoteAware(raw: string, start: number): number {
+  let quote = '';
+  for (let i = start; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote.length > 0) {
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '<') {
+      return -1;
+    } else if (ch === '>') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function matchClosingContextTagEnd(raw: string, pos: number, tag: string): number {
+  const close = '</' + tag;
+  if (!raw.startsWith(close, pos)) return -1;
+  let i = pos + close.length;
+  while (i < raw.length && /\s/.test(raw[i])) i++;
+  return i < raw.length && raw[i] === '>' ? i + 1 : -1;
+}
+
+function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBlockParse {
+  let pos = offset;
+  while (pos < raw.length && /\s/.test(raw[pos])) pos++;
+  if (pos >= raw.length) return { status: 'none' };
+  const tag = matchContextTagNameAt(raw, pos);
+  if (!tag) return { status: 'none' };
+  const attrStart = pos + 1 + tag.length;
+  const openEnd = findClosingAngleQuoteAware(raw, attrStart);
+  if (openEnd < 0) return { status: 'invalid' };
+  const attrKind = classifyContextAttrs(raw.slice(attrStart, openEnd));
+  if (attrKind === 'invalid') return { status: 'invalid' };
+  const bodyStart = openEnd + 1;
+  let scan = bodyStart;
+  let depth = 1;
+  while (scan < raw.length) {
+    const nextLt = raw.indexOf('<', scan);
+    if (nextLt < 0) return { status: 'invalid' };
+    const closeEnd = matchClosingContextTagEnd(raw, nextLt, tag);
+    if (closeEnd >= 0) {
+      depth--;
+      if (depth === 0) {
+        let nextOffset = closeEnd;
+        while (nextOffset < raw.length && /\s/.test(raw[nextOffset])) nextOffset++;
+        return {
+          status: 'block',
+          attrKind: attrKind,
+          body: raw.slice(bodyStart, nextLt),
+          nextOffset: nextOffset
+        };
+      }
+      scan = closeEnd;
+      continue;
+    }
+    if (attrKind === 'other-context' && matchContextTagNameAt(raw, nextLt) === tag) {
+      const nestedOpenEnd = findClosingAngleQuoteAware(raw, nextLt + 1 + tag.length);
+      if (nestedOpenEnd >= 0) {
+        depth++;
+        scan = nestedOpenEnd + 1;
+        continue;
+      }
+    }
+    scan = nextLt + 1;
+  }
+  return { status: 'invalid' };
 }
 
 function stripLeadingContextBlocks(raw: string): string {
-  return raw.replace(LEADING_CONTEXT_BLOCKS_RE, '');
+  let offset = 0;
+  for (;;) {
+    const block = parseLeadingContextBlock(raw, offset);
+    if (block.status !== 'block') return raw.slice(offset);
+    offset = block.nextOffset !== undefined ? block.nextOffset : raw.length;
+  }
 }
 
 function cardAnswerBullets(text: string): string[] {
@@ -392,13 +489,14 @@ interface LeadingMessageSourceResult {
 
 function extractLeadingMessageSource(raw: string | undefined): LeadingMessageSourceResult {
   if (!raw) return { found: false };
-  let rest = raw;
+  let offset = 0;
   for (;;) {
-    const m = LEADING_CONTEXT_BLOCK_RE.exec(rest);
-    if (!m) return { found: false };
-    if (hasExactMessageSourceKindAttr(m[2])) {
+    const block = parseLeadingContextBlock(raw, offset);
+    if (block.status === 'none') return { found: false };
+    if (block.status === 'invalid') return { found: true };
+    if (block.attrKind === 'message-source') {
       try {
-        const parsed: unknown = JSON.parse(m[3].trim());
+        const parsed: unknown = JSON.parse((block.body || '').trim());
         if (!isPlainRecord(parsed)) return { found: true };
         const author = parsed['author'];
         const kindRaw = parsed['kind'];
@@ -412,7 +510,7 @@ function extractLeadingMessageSource(raw: string | undefined): LeadingMessageSou
         return { found: true };
       }
     }
-    rest = rest.slice(m[0].length);
+    offset = block.nextOffset !== undefined ? block.nextOffset : raw.length;
   }
 }
 
@@ -474,10 +572,6 @@ export function recognizedAutomatedClientId(
     return a2a ? (itSrc?.['kind'] === 'conversation') : Boolean(itSrc);
   }
   return meta.kind === srcKind && (a2a ? meta.relayId === id : (!meta.relayId || id === 'segment-once:' + meta.relayId));
-}
-
-function parsePersistedMessageSource(text: string | undefined): Record<string, unknown> | undefined {
-  return extractLeadingMessageSource(text).source;
 }
 
 function readOpeningSource(input: TranscriptItem): Record<string, unknown> | undefined {
