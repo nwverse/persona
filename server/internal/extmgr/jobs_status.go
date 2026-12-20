@@ -39,7 +39,7 @@ type hintBucket struct {
 }
 
 func (p *jobProbes) channel() chan w.JobHint {
-	p.once.Do(func() { p.hints = make(chan w.JobHint, 128); p.buckets = make(map[string]*hintBucket) })
+	p.once.Do(func() { p.hints = make(chan w.JobHint, 128) })
 	return p.hints
 }
 func (h *Manager) JobHints() <-chan w.JobHint { return h.jobProbes.channel() }
@@ -91,6 +91,9 @@ func (p *jobProbes) changed(id string, data json.RawMessage) {
 	ch := p.channel()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.buckets == nil {
+		p.buckets = make(map[string]*hintBucket)
+	}
 	now := time.Now()
 	b := p.buckets[id]
 	if b == nil {

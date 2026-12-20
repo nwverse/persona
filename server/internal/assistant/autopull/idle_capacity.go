@@ -89,7 +89,9 @@ func (b *Book) ObserveIdleUsage(now time.Time, accounts []proto.UsageAccount, le
 	}
 	b.appendIdleQuotaLocked(now, values)
 
-	cutoff := now.Add(-IdleUsageWindow)
+	// The regular sweep can delay a fixed-phase tick by one tick timeout.
+	// Allow that much extra history without shortening the minimum span.
+	cutoff := now.Add(-IdleUsageWindow - TickTimeout)
 	oldest := -1
 	for i, sample := range b.idleQuota {
 		if sample.at.Before(cutoff) {
@@ -152,7 +154,7 @@ func (b *Book) appendIdleQuotaLocked(now time.Time, values map[idleQuotaKey]floa
 func (b *Book) IdleDue(now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.idleLastCheck.IsZero() && now.Sub(b.idleLastCheck) < IdleCheckInterval {
+	if !b.idleLastCheck.IsZero() && now.Sub(b.idleLastCheck) < IdleCheckInterval-TickTimeout {
 		return false
 	}
 	b.idleLastCheck = now

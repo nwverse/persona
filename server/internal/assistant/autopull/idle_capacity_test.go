@@ -145,3 +145,25 @@ func TestIdleDueThrottlesAndOnceIDIsStable(t *testing.T) {
 		t.Fatalf("unexpected wake text: %s", text)
 	}
 }
+
+func TestIdleFixedPhaseJitterKeepsWindowAndDebounce(t *testing.T) {
+	var b Book
+	base := time.Date(2030, 2, 3, 8, 0, 0, 0, time.UTC)
+	// At tick six the oldest sample is just over an hour old and the
+	// next is just under fifty minutes old. Neither delay is a missed tick.
+	delays := []time.Duration{0, 40 * time.Millisecond, 0, 0, 0, 0, 10 * time.Millisecond, 0}
+	for i, delay := range delays {
+		now := base.Add(time.Duration(i)*IdleCheckInterval + delay)
+		if !b.IdleDue(now) || b.IdleDue(now.Add(time.Second)) {
+			t.Fatalf("tick %d lost or duplicated", i)
+		}
+		near, reason := b.ObserveIdleUsage(now, idleTestAccount(now, 1), true, 0, 0)
+		if near != (i >= 5) {
+			t.Fatalf("tick %d: %s", i, reason)
+		}
+		fire, why := b.IdleGate(now, 1, true, near)
+		if fire != (i == 7) {
+			t.Fatalf("tick %d: %s", i, why)
+		}
+	}
+}

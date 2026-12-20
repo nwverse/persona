@@ -196,8 +196,8 @@ func (t *rateTracker) inactive(id w.JobID, state w.JobState) {
 	}
 	// Do not measure across a legal rest, pause, outage or failed attempt.
 	line.haveLast = false
+	line.alerting, line.healthyRate = false, 0
 	line.resetBaseline()
-	line.lowStreak, line.healthyStreak = 0, 0
 }
 
 func (l *rateLine) resetBaseline() {
@@ -259,6 +259,11 @@ func (l *rateLine) recover(now time.Time) {
 // manager restarts then have identical recovery semantics.
 func (t *rateTracker) observeJob(j *w.Job, s w.JobSnapshot, now time.Time) rateVerdict {
 	latched := throughputEpisodeLatched(*j)
+	// A closed persisted episode supersedes an older in-memory verdict.
+	if line := t.lines[j.ID]; !latched && line != nil && (line.alerting || line.healthyRate != 0) {
+		line.alerting, line.healthyRate = false, 0
+		line.resetBaseline()
+	}
 	v := t.observeWithReference(j.ID, s, now, latched, j.ProbeSpec.HealthyRate)
 	j.ProbeSpec.HealthyRate = t.lines[j.ID].healthyRate
 	return v

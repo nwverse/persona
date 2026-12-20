@@ -231,3 +231,82 @@ func TestRateCapacityEvictsOldestOnly(t *testing.T) {
 		t.Fatal("capacity eviction discarded live history")
 	}
 }
+
+func TestRateNonRunningTransitionAndResume(t *testing.T) {
+	for _, state := range []w.JobState{w.StateResting, w.StatePaused, w.StateFailed, w.StateProbeError, w.StateUnavailable} {
+		t.Run(string(state), func(t *testing.T) {
+			m, f := registered(t)
+			f.j.Shadow = true
+			f.j.RequireCursorMove = false
+			now := time.Now().UTC()
+			poll := func(s w.JobSnapshot) {
+				t.Helper()
+				now = now.Add(time.Minute)
+				s.JobKey = f.j.ProbeSpec.Source
+				f.snapshots = []w.JobSnapshot{s}
+				if s.State == w.StateProbeError {
+					// Exercise the synthesized error after repeated failed reads.
+					f.snapshots = nil
+					f.j.ConsecutiveProbeErr = 2
+				}
+				if err := m.poll(t.Context(), f, f.j, f.snapshots, now, false, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var count int64
+			run := func(delta int64) { count += delta; poll(rateSnapshot(count)) }
+			for range 15 {
+				run(200)
+			}
+			for range rateLowStreakNeeded {
+				run(1)
+			}
+			if !throughputEpisodeLatched(f.j) || f.j.ProbeSpec.HealthyRate != 200 {
+				t.Fatalf("missing initial episode: %+v", f.j)
+			}
+			stop := w.JobSnapshot{State: state, Expected: state == w.StatePaused}
+			if state == w.StateResting {
+				resume := now.Add(2 * time.Minute)
+				stop.ResumeAt = &resume
+			}
+			poll(stop)
+			line := m.rates.lines[f.j.ID]
+			if line.haveLast || line.alerting || line.healthyRate != 0 {
+				t.Fatalf("stale tracker: %+v", line)
+			}
+			keep := state == w.StateUnavailable
+			if throughputEpisodeLatched(f.j) != keep || (f.j.ProbeSpec.HealthyRate != 0) != keep {
+				t.Fatalf("wrong persisted reference: %+v", f.j)
+			}
+			seq := f.j.IncidentSeq
+			if keep {
+				run(1)
+				run(1)
+				if !throughputEpisodeLatched(f.j) || line.healthyRate != 200 {
+					t.Fatal("outage lost the open incident")
+				}
+			}
+			for range 3 {
+				run(200)
+				if f.j.IncidentSeq != seq {
+					t.Fatalf("healthy resume opened another incident: %+v", f.j)
+				}
+			}
+			if f.j.AlertState != "healthy" || f.j.ProbeSpec.HealthyRate != 0 {
+				t.Fatalf("did not recover: %+v", f.j)
+			}
+		})
+	}
+}
+
+func TestRateClosedJobOverridesCachedAlert(t *testing.T) {
+	var tr rateTracker
+	j := w.Job{ID: "line", AlertState: "healthy"}
+	now := time.Now()
+	tr.observeJob(&j, rateSnapshot(0), now)
+	line := tr.lines[j.ID]
+	line.alerting, line.healthyRate = true, 200
+	if v := tr.observeJob(&j, rateSnapshot(200), now.Add(time.Minute)); v.degraded || v.hold || line.alerting || j.ProbeSpec.HealthyRate != 0 {
+		t.Fatalf("stale alert: %+v", v)
+	}
+}

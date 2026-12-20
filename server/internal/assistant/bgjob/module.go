@@ -236,13 +236,16 @@ func (m *Module) poll(ctx context.Context, st Store, j w.Job, samples []w.JobSna
 			}
 			j = modeladapt.ObserveWithRate(j, s, rateDegraded, rateHold, workAdvanced)
 		} else {
-			if ok && m.rates != nil {
+			if m.rates != nil {
 				m.rates.inactive(j.ID, s.State)
 			}
 			if grace {
 				j = modeladapt.ObserveStartup(j, s)
 			} else {
 				j = modeladapt.Observe(j, s)
+			}
+			if !throughputEpisodeLatched(j) {
+				j.ProbeSpec.HealthyRate = 0
 			}
 		}
 		if backoff != nil {

@@ -377,3 +377,22 @@ func checkNoJobApproval(t *testing.T, file string) {
 		return true
 	})
 }
+
+func TestJobProvidersConcurrentFirstHint(t *testing.T) {
+	for range 32 {
+		var m Manager
+		start := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			<-start
+			m.jobProbes.changed("alpha", json.RawMessage(`{"job_key":"work"}`))
+		}()
+		close(start)
+		m.JobProviders()
+		<-done
+		if got := m.JobProviders(); len(got) != 1 || got[0] != "alpha" {
+			t.Fatalf("lost first hint: %v", got)
+		}
+	}
+}
