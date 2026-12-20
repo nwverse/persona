@@ -838,7 +838,10 @@ func notReusable(id, why string) error {
 }
 
 func (s *Service) taskTodoForConversation(ctx context.Context, conversation, id string) (Todo, error) {
-	t, ok := s.todoNow(id)
+	t, ok, err := s.todo(ctx, id)
+	if err != nil {
+		return Todo{}, err
+	}
 	if !ok {
 		return Todo{}, notReusable(id, "there is no such todo")
 	}
@@ -2728,6 +2731,7 @@ func (s *Service) continueTask(ctx context.Context, cur Todo) (json.RawMessage, 
 		release()
 		return nil, err
 	}
+	s.tasks.softFail.Load().Reset(s.canonical(cut.MachineID), cut.SessionID)
 	s.logf("task %s: told %s/%s to go on after: %s", cur.ID, cut.MachineID, cut.SessionID, clip(oneLine(cut.TurnError), 120))
 	go func() {
 		defer release()

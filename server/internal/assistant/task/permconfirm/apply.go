@@ -31,6 +31,7 @@ func ApplyPlanEditFields(
 	callerPermission **string,
 	forceMachine *bool,
 	forceReason *string,
+	repo *string,
 	eForceMachine bool,
 	eForceReason string,
 	clearOnReroute func(),
@@ -52,6 +53,9 @@ func ApplyPlanEditFields(
 	}
 	if res.ClearedToAuto() {
 		*forceMachine, *forceReason = false, ""
+		if repo != nil {
+			*repo = ""
+		}
 		if res.ClearInferredWorkspace() {
 			clearInferredWorkspace()
 		}
