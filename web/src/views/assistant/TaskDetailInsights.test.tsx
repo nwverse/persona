@@ -140,7 +140,7 @@ describe("TaskDetailBody advice and reason summaries", () => {
     expect(reqRow?.textContent).toContain("1.1K");
   });
 
-  it("renders the direct link to /todos/<id> with the translated label", async () => {
+  it("shows the read-only /todos/<id> path (a clickable anchor would be a new governed control)", async () => {
     await renderDetail({
       todo_id: "todo-abc",
       task: { todo_id: "todo-abc", title: "T" },
@@ -148,9 +148,11 @@ describe("TaskDetailBody advice and reason summaries", () => {
       requests: [],
       events: [],
     });
-    const link = host.querySelector<HTMLAnchorElement>("[data-open-task-link=todo-abc]");
-    expect(link).not.toBeNull();
-    expect(link?.getAttribute("href")).toContain("/todos/todo-abc");
-    expect(link?.textContent).toContain("查看原任务");
+    const path = host.querySelector("[data-open-task-path=todo-abc]");
+    expect(path).not.toBeNull();
+    expect(path?.textContent).toContain("/todos/todo-abc");
+    expect(path?.textContent).toContain("原任务路径");
+    // No unregistered anchor is rendered: Core UI Governance (#36134) must stay green.
+    expect(host.querySelector("a[data-open-task-link]")).toBeNull();
   });
 });

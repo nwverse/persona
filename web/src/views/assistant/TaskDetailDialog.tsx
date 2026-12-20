@@ -6,7 +6,6 @@ import { t } from "../../i18n";
 import { isAbort } from "../../lib/api";
 import { BASE } from "../../lib/base";
 import { formatTokens, USAGE_COLOR, type UsageKind } from "../../lib/tokens";
-import { onLinkClick, type Route } from "../../lib/router";
 import {
   fetchTaskOutcomeDetail,
   type DispatchAdvice,
@@ -267,21 +266,20 @@ function AdviceSection({ advice }: { advice: DispatchAdvice[] }) {
   );
 }
 
-/** Internal deep link to the original task. The app router owns /todos/:id (with /tasks/:id as the newer kernel
- *  route); a plain anchor plus the router's click handler keeps middle-click/new-tab semantics working. */
-function OpenTaskLink({ todoId }: { todoId: string }) {
-  const route: Route = { name: "todos", id: todoId };
-  const hrefValue = `${BASE}/todos/${encodeURIComponent(todoId)}`;
+/**
+ * Read-only path to the original task (`/todos/:id`, the router's legacy-stable address; /tasks/:id is the newer
+ * kernel route). A clickable anchor here is a new governed control under Core UI Governance (#36134) and would need
+ * its own hidden placement registration + Core catalog change; until that channel exists this stays selectable plain
+ * text so the route is visible and copyable without adding an unregistered control.
+ */
+function OpenTaskPath({ todoId }: { todoId: string }) {
+  const pathValue = `${BASE}/todos/${encodeURIComponent(todoId)}`;
   return (
-    <a
-      href={hrefValue}
-      onClick={(e) => onLinkClick(e, route)}
-      className="inline-flex shrink-0 items-center gap-1 text-label font-medium text-accent-ink hover:underline"
-      data-open-task-link={todoId}
-    >
-      <Icon name="external" size={12} />
-      {t("dispatch.detail.open_task")}
-    </a>
+    <span className="flex min-w-0 items-center gap-1.5 text-submeta text-ink-3" data-open-task-path={todoId}>
+      <Icon name="external" size={12} className="shrink-0" />
+      <span className="shrink-0">{t("dispatch.detail.task_path")}</span>
+      <code className="min-w-0 truncate font-mono text-label text-ink-2" title={pathValue}>{pathValue}</code>
+    </span>
   );
 }
 
@@ -313,7 +311,7 @@ export function TaskDetailBody({ todoId, days, cutoffAt }: { todoId: string; day
   return (
     <div className="px-4 pb-5" data-task-detail={todoId}>
       <div className="mb-2 flex justify-end">
-        <OpenTaskLink todoId={linkTodoId} />
+        <OpenTaskPath todoId={linkTodoId} />
       </div>
       {task && (
         <div className="tu-dhead">

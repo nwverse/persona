@@ -67,7 +67,7 @@
   "detail.no_receipt": "Unknown (no server receipt)",
   "detail.upgrade": "Upgrade",
   "detail.no_tokens": "No tokens",
-  "detail.open_task": "Open task",
+  "detail.task_path": "Task path",
   "detail.net_label": "Net new",
   "detail.net_hint": "total incl. cache reads {total} · hit {hit}",
   "detail.event_round": "round {round}",

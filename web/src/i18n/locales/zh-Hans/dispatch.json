@@ -80,7 +80,7 @@
   "detail.no_receipt": "未知（缺服务端回执）",
   "detail.upgrade": "升级",
   "detail.no_tokens": "无 token",
-  "detail.open_task": "查看原任务",
+  "detail.task_path": "原任务路径",
   "detail.net_label": "净新增",
   "detail.net_hint": "含缓存读总量 {total} · 命中 {hit}",
   "detail.event_round": "轮次 {round}",

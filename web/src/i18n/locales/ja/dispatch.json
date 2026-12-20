@@ -67,7 +67,7 @@
   "detail.no_receipt": "不明（サーバーレシートなし）",
   "detail.upgrade": "昇格",
   "detail.no_tokens": "トークンなし",
-  "detail.open_task": "元のタスクを開く",
+  "detail.task_path": "元タスクのパス",
   "detail.net_label": "純増",
   "detail.net_hint": "キャッシュ読取込み合計 {total} · 命中率 {hit}",
   "detail.event_round": "ラウンド {round}",
