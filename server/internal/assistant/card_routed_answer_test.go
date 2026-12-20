@@ -558,7 +558,10 @@ func TestRoutedApprovalOfUnlistedSourceAnswersFromCard(t *testing.T) {
 	for _, allow := range []bool{true, false} { // allowed by the computer's id and full session, denied by name and prefix
 		ix, done := routed(map[bool]string{true: "ix_unlisted_allow", false: "ix_unlisted_deny"}[allow])
 		machine, session := map[bool]string{true: "mac", false: "Mac"}[allow], map[bool]string{true: child, false: child[:8]}[allow]
-		mustDo(t, answer("conv1", machine, session, ix, allow))
+		if err := answer("conv1", machine, session, ix, allow); err != nil {
+			t.Errorf("the reviewer it was routed to could not answer it (allow %v): %v", allow, err)
+			continue
+		}
 		if got := answerOf(t, done); got.Allow == nil || *got.Allow != allow || got.AnsweredBy != proto.AnsweredByAssistant || got.UserAllowed() {
 			t.Fatalf("the reviewer's answer (allow %v) reached the child as %+v", allow, got)
 		}
