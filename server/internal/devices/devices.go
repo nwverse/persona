@@ -74,6 +74,11 @@ type Options struct {
 	// UsageOwners snapshots direction membership once per background write batch.
 	// Managers without the assistant never ask a node for session identities.
 	UsageOwners func(context.Context) (UsageOwnerLookup, error)
+	// OnSessionUsage observes per-session coding-agent usage from live node usage notifications.
+	// byModel maps model name to token counts: when incremental is false, counts are cumulative
+	// across the node's rolling window for (machine, sessionID); when incremental is true, counts
+	// are a single additive delta.
+	OnSessionUsage func(ctx context.Context, machine wireids.MachineID, sessionID wireids.SessionID, agent string, byModel map[string]proto.UsageCounts, incremental bool)
 	// PackageHub supplies the bound address, TLS transport and manager credential for confirmed development packages.
 	PackageHub func() *bus.Client
 	Hub        Host
@@ -434,7 +439,7 @@ func (d *Devices) Configure(cfg devicewire.Config) {
 // linkSays is what the links are told of the hub in cfg (linkEndpoints): with its heartbeat, which they follow, and
 // what it calls each computer.
 func linkSays(cfg devicewire.Config) string {
-	b, _ := json.Marshal([]any{cfg.HubName, cfg.MeshHubs, cfg.Endpoints, cfg.LinkPingMS, cfg.LinkPingTimeoutMS, cfg.Pending,
+	b, _ := json.Marshal([]any{cfg.HubName, cfg.HubFP, cfg.HubFPNext, cfg.MeshHubs, cfg.Endpoints, cfg.LinkPingMS, cfg.LinkPingTimeoutMS, cfg.Pending,
 		entryNames(cfg), cfg.LinkVia})
 	return string(b)
 }

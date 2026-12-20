@@ -38,10 +38,13 @@ type fileState struct {
 	Off     int64
 	Parser  tokenuse.Parser
 	// Skip marks the latest non-More request as not counted; At/AtSession name
-	// its bucket so its More records add to the same request.
+	// its bucket so its More records add to the same request. AtNanos is the
+	// counted request's Unix nanos, used when a later More chunk omits its own
+	// timestamp (tokenuse.Record.TimeNanos is 0 then).
 	Skip      bool
 	At        Key
 	AtSession string
+	AtNanos   int64
 	Zst       LiveStamp
 }
 
@@ -137,6 +140,38 @@ func (m *Meter) LiveFrame(now time.Time) *proto.LiveRateFrame {
 	return m.Live.Drain(now)
 }
 
+// ObserveRuntime feeds one deduplicated non-file-metered runtime usage report
+// (buffered by the node's runtimeextras.UsageReports) into the same five-second
+// ring file-metered records use. Each accepted report is one counted request;
+// request-id deduplication already happened before the observation was buffered.
+// A nil meter or ring (historical/backfill meters) drops the event.
+func (m *Meter) ObserveRuntime(whenNanos int64, model, launcher, session string, out int64) {
+	if m == nil || m.Live == nil {
+		return
+	}
+	m.Live.Observe(whenNanos, model, launcher, session, out, true)
+}
+
+// RuntimeLiveSource is the node's buffer of accepted, deduplicated runtime
+// usage reports. The node binds it to runtimeextras.UsageReports; usageledger
+// never imports internal/node. DrainLive hands over every buffered observation
+// once and clears the buffer.
+type RuntimeLiveSource interface {
+	DrainLive(emit func(atNanos int64, model, launcher, session string, output int64))
+}
+
+// LiveFrameFromRuntime drains the node's buffered runtime observations into the
+// five-second ring and then drains the frame for now. Runtime agents therefore
+// enter the exact same sliding window and cadence as file-metered agents in one
+// tick, before the frame is emitted. A nil source is ignored; a meter without a
+// ring still drains the source so its buffer cannot grow.
+func (m *Meter) LiveFrameFromRuntime(now time.Time, source RuntimeLiveSource) *proto.LiveRateFrame {
+	if source != nil {
+		source.DrainLive(m.ObserveRuntime)
+	}
+	return m.LiveFrame(now)
+}
+
 func (m *Meter) opener() OpenFunc {
 	if m.Open != nil {
 		return m.Open
@@ -221,7 +256,11 @@ func (m *Meter) ScanZst(f Path, cutoff time.Time) {
 func (m *Meter) Add(uf *File, r tokenuse.Record, cutoff time.Time) {
 	if r.More {
 		if !uf.Skip {
-			m.AddTo(uf.At, uf.AtSession, r.Tokens, false, r.TimeNanos)
+			whenNanos := r.TimeNanos
+			if whenNanos <= 0 {
+				whenNanos = uf.AtNanos // a timestamp-less More chunk belongs to its request's bucket
+			}
+			m.AddTo(uf.At, uf.AtSession, r.Tokens, false, whenNanos)
 		}
 		return
 	}
@@ -261,6 +300,7 @@ func (m *Meter) Add(uf *File, r tokenuse.Record, cutoff time.Time) {
 	}
 	uf.Skip, uf.At = false, Key{Minute: minute, Model: model, Launcher: launcher, Agent: r.Agent, Dir: uf.Dir}
 	uf.AtSession = session
+	uf.AtNanos = r.TimeNanos
 	m.AddTo(uf.At, session, r.Tokens, true, r.TimeNanos)
 }
 
