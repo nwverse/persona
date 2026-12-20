@@ -182,6 +182,16 @@ export interface MeetingLiveScheduleEntry {
   readonly isPrivate: boolean;
 }
 
+export interface OverviewLiveMeetingSource {
+  readonly id: string;
+  readonly title: string;
+  readonly location: string;
+  readonly startMs: number | null;
+  readonly endMs: number | null;
+  readonly allDay: boolean;
+  readonly isPrivate?: boolean;
+}
+
 export interface SwarmSessionLiveInput {
   readonly machine: string;
   readonly session: string;
@@ -1080,6 +1090,42 @@ export function buildSwarmLiveViewSpec(
   };
 }
 
+const DEFAULT_UNKNOWN_MEETING_DURATION_MS: number = 60 * 60 * 1000;
+
+function extractSafeMeetingProvider(location: string): string {
+  const lower = (location || '').toLowerCase();
+  if (!lower) return '';
+  if (lower.includes('zoom.us') || /\bzoom\b/.test(lower)) return 'Zoom';
+  if (lower.includes('teams.microsoft.com') || /\bteams\b/.test(lower)) return 'Teams';
+  if (lower.includes('meet.google.com')) return 'Google Meet';
+  if (lower.includes('feishu.cn') || lower.includes('larksuite.com') || /\bfeishu\b/.test(lower)) return 'Feishu';
+  if (lower.includes('webex.com') || /\bwebex\b/.test(lower)) return 'Webex';
+  if (lower.includes('meeting.tencent.com')) return 'Tencent Meeting';
+  if (lower.includes('dingtalk.com')) return 'DingTalk';
+  return '';
+}
+
+export function projectOverviewMeetingsForLiveView(
+  rawMeetings: readonly OverviewLiveMeetingSource[]
+): MeetingLiveScheduleEntry[] {
+  const projected: MeetingLiveScheduleEntry[] = [];
+  for (let i = 0; i < rawMeetings.length; i++) {
+    const m = rawMeetings[i];
+    projected.push({
+      id: m.id,
+      title: m.title,
+      provider: extractSafeMeetingProvider(m.location || ''),
+      startMs: m.startMs,
+      endMs: m.endMs,
+      allDay: m.allDay,
+      autoJoinEnabled: false,
+      // Fail closed: withhold details unless the source explicitly marks the meeting non-private.
+      isPrivate: m.isPrivate === false ? false : true
+    });
+  }
+  return projected;
+}
+
 export function deriveMeetingLiveStateFromSchedule(
   entries: readonly MeetingLiveScheduleEntry[],
   lockDetails: boolean,
@@ -1095,8 +1141,11 @@ export function deriveMeetingLiveStateFromSchedule(
     const entry = entries[i];
     if (entry.allDay || entry.startMs === null || !Number.isFinite(entry.startMs)) continue;
     const startMs = entry.startMs;
-    const endMs = entry.endMs !== null && Number.isFinite(entry.endMs) ? entry.endMs : null;
-    if (startMs <= nowMs && (endMs === null || endMs > nowMs)) {
+    if (entry.endMs !== null && (!Number.isFinite(entry.endMs) || entry.endMs <= startMs)) {
+      continue;
+    }
+    const effectiveEndMs = entry.endMs !== null ? entry.endMs : (startMs + DEFAULT_UNKNOWN_MEETING_DURATION_MS);
+    if (startMs <= nowMs && effectiveEndMs > nowMs) {
       if (!livePick || startMs > (livePick.startMs as number)) {
         livePick = entry;
       }

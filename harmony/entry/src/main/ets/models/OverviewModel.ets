@@ -4,7 +4,7 @@ import { Wire } from './Wire';
 import { HttpFailure } from '../platform/HubTransport';
 import { NativeCalendarEvents } from '../platform/NativeCalendarEvents';
 import { nativeLiveView } from '../platform/NativeLiveView';
-import type { MeetingLiveScheduleEntry } from '../core/FleetLiveState';
+import { projectOverviewMeetingsForLiveView } from '../core/FleetLiveState';
 import { parseActiveRecordingsNow } from '../core/SupervisionFleet';
 import { parseUsageHoursResponse } from '../core/TokenUsage';
 import type { UsageHoursResponse } from '../core/TokenUsage';
@@ -272,6 +272,7 @@ export class OverviewModel {
     let liveRoutines: OverviewRawRoutine[] = [];
     let routinesOk = false;
     let liveMeetings: OverviewRawMeeting[] = [];
+    let meetingsLoaded = false;
     let nextKnowledge: OverviewKnowledgeSummary | null = this.knowledge;
     let nextKnowledgeLoaded = this.knowledgeLoaded;
     let nextKnowledgeError = false;
@@ -439,6 +440,7 @@ export class OverviewModel {
 
     const calendarAndRecordingsTask = (async (): Promise<void> => {
       const meetings: OverviewRawMeeting[] = await this.readSystemMeetings(hostContext);
+      let loaded = true;
       try {
         const rawRec = await client.repo().call('/api/v1/recordings?now=1', 'GET');
         if (stillCurrent()) {
@@ -454,9 +456,12 @@ export class OverviewModel {
             });
           }
         }
-      } catch (_) {}
+      } catch (_) {
+        if (meetings.length === 0) loaded = false;
+      }
       if (stillCurrent()) {
         liveMeetings = meetings;
+        meetingsLoaded = loaded;
       }
     })();
 
@@ -547,18 +552,13 @@ export class OverviewModel {
     }
     if (todosOk || routinesOk || liveMeetings.length > 0 || this.lastLoadedMs === 0) {
       this.calendar = buildOverviewScheduleAndCalendar(liveMeetings, liveTodos, liveRoutines, Date.now());
-      if (!client.isDetached() && client.profile.id) {
-        const liveEntries: MeetingLiveScheduleEntry[] = liveMeetings.map((m: OverviewRawMeeting): MeetingLiveScheduleEntry => ({
-          id: m.id,
-          title: m.title,
-          provider: m.location || '',
-          startMs: m.startMs,
-          endMs: m.endMs,
-          allDay: m.allDay,
-          autoJoinEnabled: false,
-          isPrivate: false
-        }));
-        nativeLiveView.syncMeetingsFromSchedule(liveEntries, Date.now(), client.profile.id, client.profile.manager).catch(() => {});
+      if (meetingsLoaded && !client.isDetached() && client.profile.id) {
+        nativeLiveView.syncMeetingsFromSchedule(
+          projectOverviewMeetingsForLiveView(liveMeetings),
+          Date.now(),
+          client.profile.id,
+          client.profile.manager
+        ).catch(() => {});
       }
     }
     this.recentNotificationsCount = nextNotifCount;
