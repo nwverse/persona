@@ -2698,10 +2698,11 @@ test('P2-R21-01: acknowledged delete prunes committed resourceRows across reject
   try {
     const in1 = makeRow('in-1', 'inbox', 'In 1');
     const in2 = makeRow('in-2', 'inbox', 'In 2');
+    let removed = false;
     let resolveRemove;
     mInboxRev.repo = () => ({
-      remove: () => new Promise((r) => { resolveRemove = r; }),
-      inbox: async () => [in1, in2],
+      remove: () => new Promise((r) => { resolveRemove = () => { removed = true; r(undefined); }; }),
+      inbox: async () => (removed ? [in1] : [in1, in2]),
       knowledge: async () => { throw new Error('know_search_down'); }
     });
     await mInboxRev.listResources('inbox');
@@ -2736,5 +2737,240 @@ test('P2-R21-01: acknowledged delete prunes committed resourceRows across reject
     assert.deepEqual(mTodoRev.resourceRows.map((r) => r.id), ['t-1'], 'P2-R21-01(3b): committed todo resourceRows pruned despite rejected knowledge search');
   } finally {
     stopClientTimers(mTodoRev);
+  }
+});
+
+test('P2-R22-01: acknowledged saves reconcile committed foreground resourceRows across rejected or pending cross-kind navigation without touching loaded cross-kind views', async () => {
+  const makeRow = (id, kind, title = id) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, kind);
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // Case 1: Knowledge save + rejected cross-kind inbox navigation
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aOld = makeRow('k-a', 'knowledge', 'A-old');
+    const aNew = makeRow('k-a', 'knowledge', 'A-new');
+    const bRow = makeRow('k-b', 'knowledge', 'B');
+    let saved = false;
+    let resolveSave;
+    const archiveCalls = [];
+    m1.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = () => { saved = true; r(undefined); }; }),
+      inbox: async () => { throw new Error('inbox_get_down'); },
+      knowledge: async () => (saved ? [aNew, bRow] : [aOld, bRow])
+    });
+    await m1.listResources('knowledge');
+    m1.selected = aOld;
+    const origIndex = m1.indexKnowledgeArchive.bind(m1);
+    m1.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+
+    const saveTask = m1.saveResource(aOld, 'A-new', '', false);
+    await m1.listResources('inbox');
+    resolveSave(undefined);
+    assert.equal(await saveTask, true, 'P2-R22-01(1): saveResource returns true');
+    assert.deepEqual(m1.knowledge.map((r) => r.title), ['A-new', 'B'], 'P2-R22-01(1): knowledge cache updated');
+    assert.equal(m1.selected.title, 'A-new', 'P2-R22-01(1): selected updated');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['A-new', 'B'], 'P2-R22-01(1): archive updated');
+    assert.deepEqual(m1.resourceRows.map((r) => r.title), ['A-new', 'B'], 'P2-R22-01(1): committed resourceRows updated despite rejected inbox GET');
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Case 2a: Knowledge save + pending cross-kind inbox navigation that later SUCCEEDS
+  const m2a = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aOld = makeRow('k-a', 'knowledge', 'A-old');
+    const aNew = makeRow('k-a', 'knowledge', 'A-new');
+    const bRow = makeRow('k-b', 'knowledge', 'B');
+    const in1 = makeRow('in-1', 'inbox', 'Inbox 1');
+    let saved = false;
+    let resolveInbox;
+    m2a.repo = () => ({
+      save: async () => { saved = true; },
+      inbox: () => new Promise((r) => { resolveInbox = r; }),
+      knowledge: async () => (saved ? [aNew, bRow] : [aOld, bRow])
+    });
+    await m2a.listResources('knowledge');
+    m2a.selected = aOld;
+    const inboxTask = m2a.listResources('inbox');
+    assert.equal(await m2a.saveResource(aOld, 'A-new', '', false), true);
+    assert.deepEqual(m2a.knowledge.map((r) => r.title), ['A-new', 'B']);
+    assert.equal(m2a.selected.title, 'A-new');
+    assert.deepEqual(m2a.resourceRows.map((r) => r.title), ['A-new', 'B'], 'P2-R22-01(2a): resourceRows updated while inbox GET pending');
+    resolveInbox([in1]);
+    await inboxTask;
+    assert.deepEqual(m2a.resourceRows.map((r) => r.id), ['in-1'], 'P2-R22-01(2a): pending inbox navigation remains eligible to commit');
+  } finally {
+    stopClientTimers(m2a);
+  }
+
+  // Case 2b: Knowledge save + pending cross-kind inbox navigation that later REJECTS
+  const m2b = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aOld = makeRow('k-a', 'knowledge', 'A-old');
+    const aNew = makeRow('k-a', 'knowledge', 'A-new');
+    const bRow = makeRow('k-b', 'knowledge', 'B');
+    let saved = false;
+    let rejectInbox;
+    m2b.repo = () => ({
+      save: async () => { saved = true; },
+      inbox: () => new Promise((_r, rej) => { rejectInbox = rej; }),
+      knowledge: async () => (saved ? [aNew, bRow] : [aOld, bRow])
+    });
+    await m2b.listResources('knowledge');
+    m2b.selected = aOld;
+    const inboxTask = m2b.listResources('inbox');
+    assert.equal(await m2b.saveResource(aOld, 'A-new', '', false), true);
+    assert.deepEqual(m2b.resourceRows.map((r) => r.title), ['A-new', 'B']);
+    rejectInbox(new Error('inbox_timeout'));
+    await inboxTask;
+    assert.deepEqual(m2b.resourceRows.map((r) => r.title), ['A-new', 'B'], 'P2-R22-01(2b): resourceRows stays A-new after pending inbox GET rejects');
+  } finally {
+    stopClientTimers(m2b);
+  }
+
+  // Case 3a: Todo save + rejected cross-kind knowledge navigation
+  const m3a = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const t1Old = makeRow('t-1', 'todo', 'T1-old');
+    const t1New = makeRow('t-1', 'todo', 'T1-new');
+    const t2 = makeRow('t-2', 'todo', 'T2');
+    let saved = false;
+    let resolveSave;
+    m3a.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = () => { saved = true; r(undefined); }; }),
+      todos: async () => (saved ? [t1New, t2] : [t1Old, t2]),
+      knowledge: async () => { throw new Error('know_get_down'); }
+    });
+    await m3a.listResources('todo');
+    m3a.selected = t1Old;
+    const saveTask = m3a.saveResource(t1Old, 'T1-new', '', false);
+    await m3a.listResources('knowledge');
+    resolveSave(undefined);
+    assert.equal(await saveTask, true);
+    assert.deepEqual(m3a.todos.map((r) => r.title), ['T1-new', 'T2']);
+    assert.equal(m3a.selected.title, 'T1-new');
+    assert.deepEqual(m3a.resourceRows.map((r) => r.title), ['T1-new', 'T2'], 'P2-R22-01(3a): committed todo resourceRows updated despite rejected knowledge GET');
+  } finally {
+    stopClientTimers(m3a);
+  }
+
+  // Case 3b: Todo save + pending cross-kind knowledge navigation -> commits [k1] -> subsequent bg todo refresh preserves strict identity
+  const m3b = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const t1Old = makeRow('t-1', 'todo', 'T1-old');
+    const t1New = makeRow('t-1', 'todo', 'T1-new');
+    const t2 = makeRow('t-2', 'todo', 'T2');
+    const k1 = makeRow('k-1', 'knowledge', 'K1');
+    let saved = false;
+    let resolveKnow;
+    m3b.repo = () => ({
+      save: async () => { saved = true; },
+      todos: async () => (saved ? [t1New, t2] : [t1Old, t2]),
+      knowledge: () => new Promise((r) => { resolveKnow = r; })
+    });
+    await m3b.listResources('todo');
+    m3b.selected = t1Old;
+    const knowTask = m3b.listResources('knowledge');
+    assert.equal(await m3b.saveResource(t1Old, 'T1-new', '', false), true);
+    assert.deepEqual(m3b.resourceRows.map((r) => r.title), ['T1-new', 'T2'], 'P2-R22-01(3b): todo resourceRows updated while knowledge GET pending');
+    resolveKnow([k1]);
+    await knowTask;
+    const kSnap = m3b.resourceRows;
+    assert.deepEqual(kSnap.map((r) => r.id), ['k-1']);
+    await m3b.refreshTodosSnapshot(true);
+    assert.equal(m3b.resourceRows, kSnap, 'P2-R22-01(3b): subsequent bg todo refresh preserves loaded knowledge reference identity');
+  } finally {
+    stopClientTimers(m3b);
+  }
+
+  // Case 4a: Inbox save + rejected cross-kind knowledge navigation
+  const m4a = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1New = makeRow('in-1', 'inbox', 'In1-new');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    let saved = false;
+    let resolveSave;
+    m4a.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = () => { saved = true; r(undefined); }; }),
+      inbox: async () => (saved ? [in1New, in2] : [in1Old, in2]),
+      knowledge: async () => { throw new Error('know_get_down'); }
+    });
+    await m4a.listResources('inbox');
+    m4a.selected = in1Old;
+    const saveTask = m4a.saveResource(in1Old, 'In1-new', '', false);
+    await m4a.listResources('knowledge');
+    resolveSave(undefined);
+    assert.equal(await saveTask, true);
+    assert.deepEqual(m4a.inbox.map((r) => r.title), ['In1-new', 'In2']);
+    assert.equal(m4a.selected.title, 'In1-new');
+    assert.deepEqual(m4a.resourceRows.map((r) => r.title), ['In1-new', 'In2'], 'P2-R22-01(4a): committed inbox resourceRows updated despite rejected knowledge GET');
+  } finally {
+    stopClientTimers(m4a);
+  }
+
+  // Case 4b: Inbox save with genuinely loaded cross-kind knowledge view -> strict array reference identity preserved
+  const m4b = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1Old = makeRow('in-1', 'inbox', 'In1-old');
+    const in1New = makeRow('in-1', 'inbox', 'In1-new');
+    const in2 = makeRow('in-2', 'inbox', 'In2');
+    const k1 = makeRow('in-1', 'knowledge', 'Knowledge Same ID');
+    let saved = false;
+    let resolveSave;
+    m4b.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = () => { saved = true; r(undefined); }; }),
+      inbox: async () => (saved ? [in1New, in2] : [in1Old, in2]),
+      knowledge: async () => [k1]
+    });
+    await m4b.listResources('inbox');
+    m4b.selected = in1Old;
+    const saveTask = m4b.saveResource(in1Old, 'In1-new', '', false);
+    await m4b.listResources('knowledge');
+    const kSnap = m4b.resourceRows;
+    resolveSave(undefined);
+    assert.equal(await saveTask, true);
+    assert.deepEqual(m4b.inbox.map((r) => r.title), ['In1-new', 'In2']);
+    assert.equal(m4b.selected.title, 'In1-new');
+    assert.equal(m4b.resourceRows, kSnap, 'P2-R22-01(4b): loaded cross-kind knowledge reference identity preserved');
+  } finally {
+    stopClientTimers(m4b);
+  }
+
+  // Case 5: Filtered knowledge search + failed cross-kind navigation + knowledge save (no non-matching leak)
+  const m5 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aOld = makeRow('k-a', 'knowledge', 'A-old');
+    const aNew = makeRow('k-a', 'knowledge', 'A-new');
+    const bRow = makeRow('k-b', 'knowledge', 'B');
+    let saved = false;
+    let resolveSave;
+    m5.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = () => { saved = true; r(undefined); }; }),
+      inbox: async () => { throw new Error('inbox_get_down'); },
+      knowledge: async (_kind, query) => {
+        if (query && query.trim()) return saved ? [aNew] : [aOld];
+        return saved ? [aNew, bRow] : [aOld, bRow];
+      }
+    });
+    await m5.listResources('knowledge');
+    await m5.searchKnowledge('A');
+    assert.deepEqual(m5.resourceRows.map((r) => r.title), ['A-old']);
+    m5.selected = aOld;
+    const saveTask = m5.saveResource(aOld, 'A-new', '', false);
+    await m5.listResources('inbox');
+    resolveSave(undefined);
+    assert.equal(await saveTask, true);
+    assert.deepEqual(m5.knowledge.map((r) => r.title), ['A-new', 'B']);
+    assert.equal(m5.selected.title, 'A-new');
+    assert.deepEqual(m5.resourceRows.map((r) => r.title), ['A-new'], 'P2-R22-01(5): filtered projection updated without leaking B');
+  } finally {
+    stopClientTimers(m5);
   }
 });
