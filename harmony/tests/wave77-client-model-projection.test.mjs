@@ -1613,3 +1613,171 @@ test('P2-R12-01: concurrent WS todo invalidation keeps resourceRows atomically s
     stopClientTimers(m2);
   }
 });
+
+test('P2-R13-01 & P2-R13-02: searchKnowledge busy handoff and originListSeq mutation guard', async () => {
+  const makeConvRow = () => {
+    const convRow = ResourceRow.from({ id: 'conversation-42', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Main', role: 'main' }, 'conversation');
+    convRow.manager = 'mgr-a';
+    convRow.machine = 'mac-1';
+    return convRow;
+  };
+  const makeRow = (id, kind, extra = {}) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', ...extra }, kind);
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // P2-R13-01(A): search finishes BEFORE superseded list GET resolves -> busy clears and stays false
+  const ma = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    let resolveList;
+    const kRow = makeRow('k-search', 'knowledge', { title: 'Found' });
+    ma.repo = () => ({
+      todos: () => new Promise((r) => { resolveList = r; }),
+      knowledge: async () => [kRow]
+    });
+    const listTask = ma.listResources('todo');
+    assert.equal(ma.busy, true);
+    await ma.searchKnowledge('q');
+    assert.equal(ma.busy, false, 'P2-R13-01(A): searchKnowledge clears inherited resource-list busy');
+    assert.equal(ma.resourceRows[0]?.id, 'k-search');
+    resolveList([makeRow('t-old', 'todo')]);
+    await listTask;
+    assert.equal(ma.busy, false);
+    assert.equal(ma.resourceRows[0]?.id, 'k-search');
+  } finally {
+    stopClientTimers(ma);
+  }
+
+  // P2-R13-01(B): list GET finishes BEFORE search resolves -> busy remains true until search resolves
+  const mb = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    let resolveList;
+    let resolveSearch;
+    const kRow = makeRow('k-late', 'knowledge', { title: 'Late' });
+    mb.repo = () => ({
+      todos: () => new Promise((r) => { resolveList = r; }),
+      knowledge: () => new Promise((r) => { resolveSearch = r; })
+    });
+    const listTask = mb.listResources('todo');
+    const searchTask = mb.searchKnowledge('q');
+    assert.equal(mb.busy, true);
+    resolveList([makeRow('t-old', 'todo')]);
+    await listTask;
+    assert.equal(mb.busy, true, 'P2-R13-01(B): busy remains true while superseding search is still pending');
+    resolveSearch([kRow]);
+    await searchTask;
+    assert.equal(mb.busy, false, 'P2-R13-01(B): busy clears when superseding search resolves');
+  } finally {
+    stopClientTimers(mb);
+  }
+
+  // P2-R13-01(C): search rejection still clears inherited busy state
+  const mc = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    let resolveList;
+    mc.repo = () => ({
+      todos: () => new Promise((r) => { resolveList = r; }),
+      knowledge: async () => { throw new Error('search_boom'); }
+    });
+    const listTask = mc.listResources('todo');
+    assert.equal(mc.busy, true);
+    await mc.searchKnowledge('q');
+    assert.equal(mc.busy, false, 'P2-R13-01(C): rejected search still clears inherited busy');
+    resolveList([]);
+    await listTask;
+    assert.equal(mc.busy, false);
+  } finally {
+    stopClientTimers(mc);
+  }
+
+  // P2-R13-01(D): unrelated busy (not owned by listResources) is NOT cleared by searchKnowledge
+  const md = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    md.busy = true;
+    md.repo = () => ({ knowledge: async () => [] });
+    await md.searchKnowledge('q');
+    assert.equal(md.busy, true, 'P2-R13-01(D): unrelated busy must stay true');
+  } finally {
+    stopClientTimers(md);
+  }
+
+  // P2-R13-02(1): delayed DELETE vs newer knowledge view
+  const mDel = createModel('hub-1', 'mgr-a', async () => ({ items: [] }));
+  try {
+    const convRow = makeConvRow();
+    const todoP1 = makeRow('t-p1', 'todo', { conversation: 'conversation-42', plan_id: 'p1', plan_state: 'open' });
+    const k1 = makeRow('k-1', 'knowledge', { title: 'Doc 1' });
+    mDel.mainId = 'conversation-42';
+    mDel.mainMachineId = 'mac-1';
+    mDel.selected = convRow;
+    mDel.conversations = [convRow];
+    mDel.todos = [todoP1];
+    mDel.resourceRows = [todoP1];
+    mDel.rawPendingInteractionsLoaded = true;
+    mDel.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+    const planRound = [
+      { id: 'r1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'r2', role: 'assistant', kind: 'tool_use', tool_use_id: 'tu-p1', tool_name: 'task_plan', tool_input: {} },
+      { id: 'r3', role: 'user', kind: 'tool_result', tool_use_id: 'tu-p1', text: '{"plan_id":"p1","state":"done"}' }
+    ];
+    mDel.publishTranscript(planRound, false, true, true);
+    mDel.mainActivityRow = () => convRow;
+    const page = createActivityPage(mDel, convRow);
+    page.owner = mDel;
+    page.generation = mDel.generation;
+    page.scope = mDel.scope();
+    page.target = mDel.target(convRow);
+    page.manager = 'mgr-a';
+    page.transcript = { liveActive: false };
+    page.reprojectTranscript(planRound, false);
+
+    let resolveRemove;
+    mDel.repo = () => ({
+      remove: () => new Promise((r) => { resolveRemove = r; }),
+      knowledge: async () => [k1],
+      todos: async () => []
+    });
+    const delTask = mDel.deleteResource(todoP1);
+    await mDel.listResources('knowledge');
+    assert.equal(mDel.resourceRows[0]?.id, 'k-1');
+    resolveRemove(undefined);
+    assert.equal(await delTask, true);
+    assert.equal(mDel.todos.length, 0, 'P2-R13-02(1): todos reflects post-delete empty snapshot');
+    assert.equal(mDel.activityRounds.length, 1, 'P2-R13-02(1): Main Chat detaches after delete');
+    page.rolesChanged();
+    assert.equal(page.rounds.length, 1, 'P2-R13-02(1): sheet reflects delete');
+    assert.equal(mDel.resourceRows[0]?.id, 'k-1', 'P2-R13-02(1): delayed delete must not reclaim knowledge resourceRows');
+    await mDel.refreshTodosSnapshot(true);
+    assert.equal(mDel.resourceRows[0]?.id, 'k-1', 'P2-R13-02(1): subsequent background todo refresh preserves knowledge view');
+  } finally {
+    stopClientTimers(mDel);
+  }
+
+  // P2-R13-02(2): delayed PUT vs newer inbox view
+  const mPut = createModel('hub-1', 'mgr-a', async () => ({ items: [] }));
+  try {
+    const todoP1 = makeRow('t-p1', 'todo', { title: 'Old' });
+    const todoUpdated = makeRow('t-p1', 'todo', { title: 'Updated' });
+    const in1 = makeRow('in-1', 'inbox', { title: 'Inbox 1' });
+    mPut.todos = [todoP1];
+    mPut.resourceRows = [todoP1];
+    let resolveSave;
+    mPut.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = r; }),
+      inbox: async () => [in1],
+      todos: async () => [todoUpdated]
+    });
+    const saveTask = mPut.saveResource(todoP1, 'Updated', '', false);
+    await mPut.listResources('inbox');
+    assert.equal(mPut.resourceRows[0]?.id, 'in-1');
+    resolveSave(undefined);
+    assert.equal(await saveTask, true);
+    assert.equal(mPut.todos[0]?.title, 'Updated', 'P2-R13-02(2): todos reflects updated snapshot');
+    assert.equal(mPut.resourceRows[0]?.id, 'in-1', 'P2-R13-02(2): delayed PUT must not reclaim inbox resourceRows');
+    await mPut.refreshTodosSnapshot(true);
+    assert.equal(mPut.resourceRows[0]?.id, 'in-1', 'P2-R13-02(2): subsequent background todo refresh preserves inbox view');
+  } finally {
+    stopClientTimers(mPut);
+  }
+});

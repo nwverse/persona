@@ -1462,6 +1462,7 @@ export class ClientModel {
   @Trace resourceRows: ResourceRow[] = [];
   private activeResourceListKind: string = '';
   private resourceListSeq: number = 0;
+  private resourceListBusy: boolean = false;
   @Trace detail: string = '';
   @Trace hasMoreMessages: boolean = false;
   private deviceEvent: ((payload: string) => void) | undefined;
@@ -2177,6 +2178,7 @@ export class ClientModel {
     this.publishedPendingSignalsKey = '';
     this.activeResourceListKind = '';
     this.resourceListSeq++;
+    this.resourceListBusy = false;
     this.pendingSignalsRev++;
   }
   private async readInteractionSnapshot(): Promise<Record<string, Object>[]> {
@@ -8223,7 +8225,7 @@ export class ClientModel {
     try { await this.loadChat(row); } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); }
   }
   async listResources(kind: string): Promise<void> {
-    this.error = ''; this.busy = true;
+    this.error = ''; this.resourceListBusy = true; this.busy = true;
     const generation = this.generation, scope = this.scope();
     const listSeq = ++this.resourceListSeq;
     this.activeResourceListKind = kind;
@@ -8258,30 +8260,51 @@ export class ClientModel {
         if (kind === 'knowledge') { this.knowledge = rows; this.indexKnowledgeArchive(rows, this.knowledgeKind); } else this.inbox = rows;
       }
     } catch (error) { if (this.owns(generation, scope) && this.resourceListSeq === listSeq) this.failure(error as Error); }
-    finally { if (this.owns(generation, scope) && this.resourceListSeq === listSeq) this.busy = false; }
+    finally {
+      if (this.owns(generation, scope) && this.resourceListSeq === listSeq && this.resourceListBusy) {
+        this.resourceListBusy = false;
+        this.busy = false;
+      }
+    }
   }
   async saveResource(row: ResourceRow, title: string, content: string, done?: boolean): Promise<boolean> {
     const generation = this.generation, scope = this.scope(), target = this.target();
+    const originListSeq = this.resourceListSeq;
     if (row.manager !== this.profile.manager) return false;
     try {
       const repo = this.repo(); await repo.save(row, title, content, done);
       if (!this.owns(generation, scope)) return false;
       if (row.kind === 'todo') this.todoRead.change++;
-      await this.listResources(row.kind);
+      const sameView = this.resourceListSeq === originListSeq &&
+        (this.activeResourceListKind === '' || this.activeResourceListKind === row.kind);
+      if (sameView) {
+        await this.listResources(row.kind);
+      } else if (row.kind === 'todo') {
+        await this.refreshTodosSnapshot(true);
+      }
       if (!this.owns(generation, scope) || this.target() !== target) return false;
-      const refreshed = this.resourceRows.find((item: ResourceRow) => item.key() === row.key());
+      const sourceRows = row.kind === 'todo' ? this.todos : this.resourceRows;
+      const refreshed = sourceRows.find((item: ResourceRow) => item.key() === row.key());
       if (refreshed && this.selected.key() === row.key()) this.selected = refreshed;
       return true;
     } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); return false; }
   }
   async deleteResource(row: ResourceRow): Promise<boolean> {
     const generation = this.generation, scope = this.scope(), target = this.target();
+    const originListSeq = this.resourceListSeq;
     if (row.manager !== this.profile.manager) return false;
     try {
       const repo = this.repo(); await repo.remove(row);
       if (!this.owns(generation, scope)) return false;
       if (row.kind === 'todo') this.todoRead.change++;
-      await this.listResources(row.kind); return this.owns(generation, scope) && this.target() === target;
+      const sameView = this.resourceListSeq === originListSeq &&
+        (this.activeResourceListKind === '' || this.activeResourceListKind === row.kind);
+      if (sameView) {
+        await this.listResources(row.kind);
+      } else if (row.kind === 'todo') {
+        await this.refreshTodosSnapshot(true);
+      }
+      return this.owns(generation, scope) && this.target() === target;
     } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); return false; }
   }
   private draftContexts(context: string): Record<string, Object>[] {
@@ -9247,19 +9270,35 @@ export class ClientModel {
   }
   async saveKnowledge(row: ResourceRow, tags: string, importance: string): Promise<boolean> {
     const generation = this.generation, scope = this.scope(), target = this.target();
+    const originListSeq = this.resourceListSeq;
     if (row.manager !== this.profile.manager) return false;
     try {
       const repo = this.repo(); await repo.saveKnowledge(row, tags.split(',').map((value: string) => value.trim()).filter((value: string) => !!value), importance);
       if (!this.owns(generation, scope)) return false;
-      await this.listResources('knowledge'); return this.owns(generation, scope) && this.target() === target;
+      if (this.resourceListSeq === originListSeq && (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge')) {
+        await this.listResources('knowledge');
+      }
+      return this.owns(generation, scope) && this.target() === target;
     } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); return false; }
   }
   async searchKnowledge(query: string): Promise<void> {
     const generation = this.generation, scope = this.scope(), kind = this.knowledgeKind;
     const listSeq = ++this.resourceListSeq;
     this.activeResourceListKind = 'knowledge';
-    try { const repo = this.repo(), rows = await repo.knowledge(kind, query); if (this.owns(generation, scope) && this.knowledgeKind === kind && this.resourceListSeq === listSeq) { this.resourceRows = rows; this.indexKnowledgeArchive(rows, kind); } }
-    catch (error) { if (this.owns(generation, scope) && this.knowledgeKind === kind && this.resourceListSeq === listSeq) this.failure(error as Error); }
+    try {
+      const repo = this.repo(), rows = await repo.knowledge(kind, query);
+      if (this.owns(generation, scope) && this.knowledgeKind === kind && this.resourceListSeq === listSeq) {
+        this.resourceRows = rows;
+        this.indexKnowledgeArchive(rows, kind);
+      }
+    } catch (error) {
+      if (this.owns(generation, scope) && this.knowledgeKind === kind && this.resourceListSeq === listSeq) this.failure(error as Error);
+    } finally {
+      if (this.owns(generation, scope) && this.resourceListSeq === listSeq && this.resourceListBusy) {
+        this.resourceListBusy = false;
+        this.busy = false;
+      }
+    }
   }
   async replyTo(row: ResourceRow, text: string): Promise<boolean> {
     const generation = this.generation, scope = this.scope(), target = this.target();
