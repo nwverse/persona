@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -23,12 +22,6 @@ type SwitchAdmission struct {
 	active                int
 	proof                 string
 	validUntil, heldUntil time.Time
-}
-
-// StartsWork runs before aliases are rewritten. Only known reads and the
-// idle handshake may bypass admission, so new work methods default to guarded.
-func StartsWork(method string) bool {
-	return method != nodeproto.MethodUpdateCheckIdle && !resident.IsReadOnlyManagerEpochMethod(method)
 }
 
 func (a *SwitchAdmission) Enter() (func(), error) {

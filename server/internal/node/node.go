@@ -1178,7 +1178,7 @@ func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelE
 }
 
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
-	if nodekit.StartsWork(method) {
+	if resident.NeedsSwitchAdmission(method) {
 		done, err := n.switching.Enter()
 		if err != nil {
 			return nil, err
