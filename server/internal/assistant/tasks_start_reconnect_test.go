@@ -122,8 +122,7 @@ func TestPlannedStartReconnectKeepsKeyAcrossManagerRestart(t *testing.T) {
 	}
 	// Preserve the stored opt-in on restart. newTaskServiceOn replaces the profile.
 	freshHub := newFakeHub()
-	freshHub.settings = nil
-	freshHub.sessions["box"] = nil
+	freshHub.settings, freshHub.sessions["box"] = nil, nil
 	restarted := newServiceOn(t, freshHub, database)
 	reconnectDevice(restarted, freshHub, true)
 	var replays int

@@ -32,8 +32,7 @@ func TestDispatchPlanTypeRoundTrip(t *testing.T) {
 		task := p.Tasks[0]
 		task.planID = p.ID
 		kindOf := func(p *TaskPlan, t *PlanTask) string {
-			r := p.Tasks[t.planIndex]
-			return dispatchcontrol.PlanKindOf(p.State, p.ID, t.planID, t.planIndex, t.TodoID, t.TaskType, r.TodoID, r.TaskType)
+			return dispatchcontrol.PlanKindOf(p.State, p.ID, t.planID, t.planIndex, t.TodoID, t.TaskType, p.Tasks[t.planIndex].TodoID, p.Tasks[t.planIndex].TaskType)
 		}
 		got := kindOf(p, &task)
 		task.TaskType = "visual"
