@@ -131,7 +131,7 @@ func TestCalendarRequiresRecordingTime(t *testing.T) {
 		t.Fatal("date-only minutes acquired a calendar time")
 	}
 	m := &Minutes{Start: at, End: at.Add(time.Minute)}
-	minutesSpanOf(m, r, time.UTC)
+	m.ApplyRecordingSpan(r, time.UTC)
 	if !m.Start.IsZero() || !m.End.IsZero() || m.When != "2026-12-10" {
 		t.Fatalf("earlier material retained a clock: %+v", m)
 	}

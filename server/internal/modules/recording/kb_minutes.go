@@ -243,9 +243,7 @@ func (s *Recordings) minutesTodos(ctx context.Context, e *recordingRequest, id s
 	}
 	// Minutes written again meanwhile get the to-dos by task, so confirming the same task there makes none twice.
 	m, err = e.writers.SetMinutesTodos(string(rid), version, made, byTask)
-	if m != nil {
-		m.UseRecordingDate(rec)
-	}
+	m.UseRecordingDate(rec)
 	return out, m, err
 }
 
@@ -261,12 +259,16 @@ func (s *Recordings) minutesTodoNotes(ctx context.Context, rec *recordingwire.Re
 			clock := rec.StartedAt.Add(time.Duration(a.At * float64(time.Second))).In(loc).Format("15:04:05")
 			notes = i18n.T(l, "assistant-minutes.todo_notes", i18n.Args{"meeting": m.Title, "when": m.When, "clock": clock})
 		}
-		if a.By != "" {
-			notes += "\n" + i18n.T(l, "assistant-minutes.todo_by", i18n.Args{"by": a.By})
-		}
-		if link != "" {
-			notes += "\n" + link
-		}
-		return notes
+		return actionNotes(l, notes, a.By, link)
 	}
+}
+
+func actionNotes(l i18n.Lang, notes, by, link string) string {
+	if by != "" {
+		notes += "\n" + i18n.T(l, "assistant-minutes.todo_by", i18n.Args{"by": by})
+	}
+	if link != "" {
+		notes += "\n" + link
+	}
+	return notes
 }

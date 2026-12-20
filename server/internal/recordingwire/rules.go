@@ -95,7 +95,7 @@ func RecordingEnd(r *Recording) time.Time {
 // (matchCalendar), and the knowledge base folds an imported meeting's other join entries in it (kb meetingFold). False
 // for a missing recording, a missing start or an import carrying only a calendar date.
 func MatchWindow(r *Recording) (from, to time.Time, ok bool) {
-	if r == nil || r.StartedAt.IsZero() || r.DateOnly() != "" {
+	if !r.HasClock() {
 		return time.Time{}, time.Time{}, false
 	}
 	return r.StartedAt.Add(-CalendarAhead), RecordingEnd(r), true

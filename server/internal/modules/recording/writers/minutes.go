@@ -296,7 +296,7 @@ func (e *engine) dropAudioAfterMinutes(id string, drop bool) {
 func (e *engine) matchRecordings(now time.Time) {
 	var due, late []string
 	for _, r := range e.Store.Recordings() {
-		if !r.Complete || r.Trimmed() || r.Kind == RecordingDay {
+		if !r.CanMatchCalendar() {
 			continue
 		}
 		if r.MatchedRev < r.Revision {
@@ -313,7 +313,7 @@ func (e *engine) matchRecordings(now time.Time) {
 	for _, id := range due {
 		st.recMu.Lock()
 		r, ok := st.Recording(id)
-		if ok && r.Complete && r.MatchedRev < r.Revision && !r.Trimmed() && r.Kind != RecordingDay {
+		if ok && r.CanMatchCalendar() && r.MatchedRev < r.Revision {
 			for _, old := range []*MeetingRef{r.Meeting, r.ImportedMeeting} {
 				if old != nil {
 					r.Items = removeStrings(r.Items, []string{string(old.Kind) + "/" + string(old.ID)})
@@ -344,7 +344,7 @@ func (e *engine) matchRecordings(now time.Time) {
 	for _, id := range late {
 		st.recMu.Lock()
 		r, ok := st.Recording(id)
-		if ok && r.Complete && r.MatchedRev >= r.Revision && r.ImportedMeeting == nil && !r.Trimmed() && r.Kind != RecordingDay {
+		if ok && r.CanMatchCalendar() && r.MatchedRev >= r.Revision && r.ImportedMeeting == nil {
 			if it := matchCalendar(r, meetings); it != nil {
 				linkImported(r, it)
 				if err := st.putEntity(KindRecording, string(r.ID), r, &r.Tagging, false); err != nil {

@@ -40,9 +40,28 @@ func (r *Recording) ListTime(zone *time.Location) string {
 // UseRecordingDate clears synthetic spans in legacy minutes without rewriting the archive.
 func (m *Minutes) UseRecordingDate(r *Recording) bool {
 	date := r.DateOnly()
-	if date == "" {
+	if m == nil || date == "" {
 		return false
 	}
 	m.When, m.Start, m.End = date, time.Time{}, time.Time{}
 	return true
+}
+
+// ApplyRecordingSpan fills missing spans on timed minutes and corrects
+// previously inferred spans on date-only minutes.
+func (m *Minutes) ApplyRecordingSpan(r *Recording, zone *time.Location) {
+	if m != nil && r != nil && !r.StartedAt.IsZero() && !m.UseRecordingDate(r) && m.Start.IsZero() {
+		m.Start, m.End = MinutesSpan(r, zone)
+	}
+}
+
+// HasClock reports whether the start can participate in a time window.
+func (r *Recording) HasClock() bool {
+	return r != nil && !r.StartedAt.IsZero() && r.DateOnly() == ""
+}
+
+// CanMatchCalendar applies both when collecting work and after taking the
+// recording lock, since a newer import may have replaced the candidate.
+func (r *Recording) CanMatchCalendar() bool {
+	return r.HasClock() && r.Complete && !r.Trimmed() && r.Kind != RecordingDay
 }
