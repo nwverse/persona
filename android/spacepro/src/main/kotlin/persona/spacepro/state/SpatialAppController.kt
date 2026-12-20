@@ -1044,7 +1044,7 @@ class SpatialAppController(
     fun openExtensionUninstallPrompt(
         extensionId: String,
         extensionName: String,
-        isPack: Boolean = false,
+        isPack: Boolean? = null,
         expectedHubGen: Long? = null,
     ) = extensionMarketsCoordinator.openUninstallPrompt(extensionId, extensionName, isPack, expectedHubGen)
     fun updateExtensionUninstallOptions(

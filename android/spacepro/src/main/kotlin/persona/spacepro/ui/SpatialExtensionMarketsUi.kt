@@ -70,7 +70,7 @@ data class ExtensionMarketsCallbacks(
     val onDismissPreview: () -> Unit = {},
     val onRetryOperation: () -> Unit = {},
     val onCancelOperation: () -> Unit = {},
-    val onOpenUninstallPrompt: (extensionId: String, extensionName: String, isPack: Boolean) -> Unit = { _, _, _ -> },
+    val onOpenUninstallPrompt: (extensionId: String, extensionName: String, isPack: Boolean?) -> Unit = { _, _, _ -> },
     val onUpdateUninstallOptions: (keepData: Boolean, includeMembers: Boolean) -> Unit = { _, _ -> },
     val onDismissUninstallPrompt: () -> Unit = {},
     val onConfirmUninstall: (cascade: Boolean) -> Unit = {},
@@ -505,7 +505,7 @@ internal fun SpatialUninstallCard(
                     },
                 ),
                 onClick = { onConfirm(prompt.awaitingCascade) },
-                enabled = !uninstalling,
+                enabled = !uninstalling && !prompt.resolvingPack,
                 tone = SpatialGitButtonTone.DangerSolid,
             )
         }
@@ -796,8 +796,20 @@ internal fun SpatialExtensionMarketPane(
                             marketsState.previewTargetMarket == ext.market &&
                             marketsState.previewTargetId == ext.id,
                         onInstall = { callbacks.onStartPreview(ext.market, ext.id, null) },
-                        onUpgrade = { callbacks.onStartPreview(ext.market, ext.id, ext.renameFrom ?: ext.id) },
-                        onUninstall = { callbacks.onOpenUninstallPrompt(ext.id, ext.label, false) },
+                        onUpgrade = {
+                            callbacks.onStartPreview(
+                                ext.market,
+                                ext.id,
+                                SpatialExtensionMarketsModel.installedExtensionId(ext),
+                            )
+                        },
+                        onUninstall = {
+                            callbacks.onOpenUninstallPrompt(
+                                SpatialExtensionMarketsModel.installedExtensionId(ext),
+                                ext.label,
+                                null,
+                            )
+                        },
                     )
                 }
             }

@@ -839,31 +839,46 @@ internal class SpatialExtensionsCoordinator(
         }
 
         val job = scope.launch(Dispatchers.IO) {
-            val result = runCatching { api.extension(cleanId) }
-            val err = result.exceptionOrNull()
-            if (err is CancellationException) throw err
-            synchronized(hubStorageLock) {
-                if (
-                    currentGenLocked() != hubGen ||
-                    activeLiveConnectionLocked() !== connection ||
-                    detailSeq != seq ||
-                    state.value.extensions.selectedExtensionId != cleanId ||
-                    hasActiveExtensionMutationLocked()
-                ) {
-                    return@launch
+            try {
+                val result = runCatching { api.extension(cleanId) }
+                val err = result.exceptionOrNull()
+                if (err is CancellationException) throw err
+                synchronized(hubStorageLock) {
+                    if (
+                        currentGenLocked() != hubGen ||
+                        activeLiveConnectionLocked() !== connection ||
+                        detailSeq != seq ||
+                        state.value.extensions.selectedExtensionId != cleanId ||
+                        hasActiveExtensionMutationLocked()
+                    ) {
+                        return@launch
+                    }
+                    detailJob = null
+                    result.onSuccess { detail ->
+                        applyLoadedDetailLocked(cleanId, detail)
+                    }.onFailure { failure ->
+                        state.update { current ->
+                            if (current.extensions.selectedExtensionId != cleanId) return@update current
+                            current.copy(
+                                extensions = current.extensions.copy(
+                                    detailLoading = false,
+                                    detailError = SpatialExtensionsModel.redactError(failure, current.selectedLanguageTag),
+                                ),
+                            )
+                        }
+                    }
                 }
-                detailJob = null
-                result.onSuccess { detail ->
-                    applyLoadedDetailLocked(cleanId, detail)
-                }.onFailure { failure ->
-                    state.update { current ->
-                        if (current.extensions.selectedExtensionId != cleanId) return@update current
-                        current.copy(
-                            extensions = current.extensions.copy(
-                                detailLoading = false,
-                                detailError = SpatialExtensionsModel.redactError(failure, current.selectedLanguageTag),
-                            ),
-                        )
+            } finally {
+                synchronized(hubStorageLock) {
+                    if (
+                        currentGenLocked() == hubGen &&
+                        activeLiveConnectionLocked() === connection &&
+                        detailSeq == seq
+                    ) {
+                        detailJob = null
+                        if (state.value.extensions.detailLoading && state.value.extensions.selectedExtensionId == cleanId) {
+                            state.update { it.copy(extensions = it.extensions.copy(detailLoading = false)) }
+                        }
                     }
                 }
             }
@@ -974,6 +989,7 @@ internal class SpatialExtensionsCoordinator(
             state.update {
                 it.copy(
                     extensions = it.extensions.copy(
+                        detailLoading = false,
                         mutatingExtension = true,
                         pendingCascade = if (cascade || packConfirmed) null else it.extensions.pendingCascade,
                         feedback = null,
@@ -1155,7 +1171,7 @@ internal class SpatialExtensionsCoordinator(
             detailJob?.cancel(); detailJob = null; detailSeq++
             writeJob?.cancel()
             seq = ++writeSeq
-            state.update { it.copy(extensions = it.extensions.copy(mutatingExtension = true, feedback = null)) }
+            state.update { it.copy(extensions = it.extensions.copy(detailLoading = false, mutatingExtension = true, feedback = null)) }
         }
 
         if (isDemo) {
@@ -1266,6 +1282,7 @@ internal class SpatialExtensionsCoordinator(
             state.update {
                 it.copy(
                     extensions = it.extensions.copy(
+                        detailLoading = false,
                         mutatingContributionKeys = it.extensions.mutatingContributionKeys + key,
                         feedback = null,
                     ),
@@ -1472,6 +1489,7 @@ internal class SpatialExtensionsCoordinator(
             state.update {
                 it.copy(
                     extensions = it.extensions.copy(
+                        detailLoading = false,
                         savingConfig = true,
                         fieldErrors = emptyMap(),
                         feedback = null,
@@ -1761,6 +1779,7 @@ internal class SpatialExtensionsCoordinator(
             state.update { current ->
                 current.copy(
                     extensions = current.extensions.copy(
+                        detailLoading = false,
                         draftConfig = SpatialExtensionsModel.setAt(current.extensions.draftConfig, path, value),
                         fieldErrors = current.extensions.fieldErrors - dotted,
                         savingConfig = true,
@@ -2056,6 +2075,7 @@ internal class SpatialExtensionsCoordinator(
             state.update {
                 it.copy(
                     extensions = it.extensions.copy(
+                        detailLoading = false,
                         mutatingSecretNames = it.extensions.mutatingSecretNames + cleanName,
                         feedback = null,
                     ),
@@ -2205,6 +2225,7 @@ internal class SpatialExtensionsCoordinator(
             state.update {
                 it.copy(
                     extensions = it.extensions.copy(
+                        detailLoading = false,
                         mutatingSecretNames = it.extensions.mutatingSecretNames + cleanName,
                         feedback = null,
                     ),
@@ -2339,6 +2360,7 @@ internal class SpatialExtensionsCoordinator(
             state.update {
                 it.copy(
                     extensions = it.extensions.copy(
+                        detailLoading = false,
                         removingHandoffIds = it.extensions.removingHandoffIds + cleanRule,
                         feedback = null,
                     ),

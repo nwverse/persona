@@ -57,6 +57,10 @@ object SpatialExtensionMarketsModel {
         }
     }
 
+    /** Authoritative installed extension ID for upgrade/uninstall actions (accounts for declared renames via `rename_from`). */
+    fun installedExtensionId(ext: CatalogExtension): String =
+        ext.renameFrom?.trim()?.takeIf(String::isNotEmpty) ?: ext.id
+
     fun asksForMorePermissions(preview: ExtensionPreview): Boolean =
         preview.upgrade && (preview.morePermissions || !preview.addedPermissions.isNullOrEmpty())
 
@@ -269,6 +273,7 @@ internal class SpatialExtensionMarketsCoordinator(
     private val nowProvider: () -> Instant = Instant::now,
     private val pollIntervalMs: Long = 500L,
     private val searchDebounceMs: Long = 220L,
+    private val maxOpPolls: Int = MAX_OP_POLLS,
 ) {
     private var catalogJob: Job? = null
     private var catalogSeq: Long = 0L
@@ -278,6 +283,8 @@ internal class SpatialExtensionMarketsCoordinator(
     private var previewOpSeq: Long = 0L
     private var uninstallJob: Job? = null
     private var uninstallSeq: Long = 0L
+    private var uninstallPackProbeJob: Job? = null
+    private var uninstallPackProbeSeq: Long = 0L
 
     // Stateful in-memory Demo overlays.
     private val demoMarkets = mutableListOf<ExtensionMarket>()
@@ -289,6 +296,7 @@ internal class SpatialExtensionMarketsCoordinator(
         marketActionJob?.cancel(); marketActionJob = null; marketActionSeq++
         previewOpJob?.cancel(); previewOpJob = null; previewOpSeq++
         uninstallJob?.cancel(); uninstallJob = null; uninstallSeq++
+        uninstallPackProbeJob?.cancel(); uninstallPackProbeJob = null; uninstallPackProbeSeq++
         demoMarkets.clear()
         demoMarketSeq = 1
     }
@@ -861,6 +869,7 @@ internal class SpatialExtensionMarketsCoordinator(
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val m = state.value.extensionMarkets
             if (m.committingPreview || m.previewing || m.uninstalling) return
+            if (m.activeOperation != null && m.activeOperation.state != ExtensionOperation.NeedsConsent) return
             val active = m.activePreview ?: return
             if (!SpatialExtensionMarketsModel.canConfirmPreview(active, nowProvider())) {
                 val expired = SpatialExtensionMarketsModel.isPreviewExpired(active, nowProvider())
@@ -1177,13 +1186,37 @@ internal class SpatialExtensionMarketsCoordinator(
     ) {
         var currentOp = initial
         var polls = 0
-        while (polls < MAX_OP_POLLS) {
+        while (polls < maxOpPolls) {
             polls++
             if (currentOp.state == ExtensionOperation.NeedsConsent) {
                 val withPreview = if (currentOp.preview != null) {
                     currentOp
                 } else {
-                    runCatching { api.operation(currentOp.id) }.getOrElse { currentOp }
+                    val opRes = runCatching { api.operation(currentOp.id) }
+                    val opErr = opRes.exceptionOrNull()
+                    if (opErr is CancellationException) throw opErr
+                    opRes.getOrElse { failure ->
+                        synchronized(hubStorageLock) {
+                            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === connection && previewOpSeq == seq) {
+                                previewOpJob = null
+                                state.update { current ->
+                                    current.copy(
+                                        extensionMarkets = current.extensionMarkets.copy(
+                                            previewing = false,
+                                            committingPreview = false,
+                                            activeOperation = currentOp,
+                                            activePreview = null,
+                                            feedback = SpatialMarketFeedback(
+                                                detail = SpatialExtensionMarketsModel.redactError(failure, current.selectedLanguageTag),
+                                                isError = true,
+                                            ),
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                        return
+                    }
                 }
                 synchronized(hubStorageLock) {
                     if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== connection || previewOpSeq != seq) return
@@ -1260,10 +1293,17 @@ internal class SpatialExtensionMarketsCoordinator(
                 return
             }
 
-            // Still running: publish step progress and poll again.
+            // Still running: publish step progress (replacing any prior preview card) and poll again.
             synchronized(hubStorageLock) {
                 if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== connection || previewOpSeq != seq) return
-                state.update { it.copy(extensionMarkets = it.extensionMarkets.copy(activeOperation = currentOp)) }
+                state.update {
+                    it.copy(
+                        extensionMarkets = it.extensionMarkets.copy(
+                            activeOperation = currentOp,
+                            activePreview = null,
+                        ),
+                    )
+                }
             }
             if (pollIntervalMs > 0L) delay(pollIntervalMs)
             val nextRes = runCatching { api.operation(currentOp.id) }
@@ -1298,6 +1338,7 @@ internal class SpatialExtensionMarketsCoordinator(
                         extensionMarkets = it.extensionMarkets.copy(
                             previewing = false,
                             committingPreview = false,
+                            activePreview = null,
                         ),
                     )
                 }
@@ -1310,21 +1351,43 @@ internal class SpatialExtensionMarketsCoordinator(
     fun openUninstallPrompt(
         extensionId: String,
         extensionName: String,
-        isPack: Boolean = false,
+        isPack: Boolean? = null,
         expectedHubGen: Long? = null,
     ) {
         val cleanId = extensionId.trim()
         if (cleanId.isEmpty()) return
+        val hubGen: Long
+        val probeSeq: Long
+        val connection: OkHttpHubConnection?
+        val scope: CoroutineScope
+        val api: ExtensionManagement?
+        val needsRemotePackProbe: Boolean
         synchronized(hubStorageLock) {
-            if (expectedHubGen != null && currentGenLocked() != expectedHubGen) return
+            hubGen = currentGenLocked()
+            if (expectedHubGen != null && hubGen != expectedHubGen) return
             if (isBusyWithInstallOrUninstallLocked()) return
+            uninstallPackProbeJob?.cancel(); uninstallPackProbeJob = null
+            probeSeq = ++uninstallPackProbeSeq
+            val isDemo = isDemoLocked()
+            connection = activeLiveConnectionLocked()
+            scope = activeScopeLocked() ?: defaultScope
+            api = if (isDemo) null else activeApiLocked(hubGen)
+            val knownPack = isPack ?: when {
+                state.value.extensions.selectedExtensionId == cleanId && state.value.extensions.selectedDetail != null ->
+                    state.value.extensions.selectedDetail!!.extensionPack.isNotEmpty()
+                isDemo -> SpatialExtensionsModel.demoDetail(cleanId).extensionPack.isNotEmpty()
+                api == null -> false
+                else -> null
+            }
+            needsRemotePackProbe = knownPack == null && api != null
             state.update {
                 it.copy(
                     extensionMarkets = it.extensionMarkets.copy(
                         uninstallPrompt = SpatialUninstallPrompt(
                             extensionId = cleanId,
                             extensionName = extensionName.ifBlank { cleanId },
-                            isPack = isPack,
+                            isPack = knownPack == true,
+                            resolvingPack = needsRemotePackProbe,
                             keepData = true,
                             includeMembers = false,
                         ),
@@ -1332,6 +1395,59 @@ internal class SpatialExtensionMarketsCoordinator(
                         feedback = null,
                     ),
                 )
+            }
+        }
+        if (!needsRemotePackProbe || api == null) return
+        val job = scope.launch(Dispatchers.IO) {
+            try {
+                val res = runCatching { api.extension(cleanId) }
+                val err = res.exceptionOrNull()
+                if (err is CancellationException) throw err
+                val resolvedPack = res.getOrNull()?.extensionPack?.isNotEmpty() == true
+                synchronized(hubStorageLock) {
+                    if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== connection || uninstallPackProbeSeq != probeSeq) {
+                        return@launch
+                    }
+                    uninstallPackProbeJob = null
+                    state.update { current ->
+                        val prompt = current.extensionMarkets.uninstallPrompt ?: return@update current
+                        if (prompt.extensionId != cleanId) return@update current
+                        current.copy(
+                            extensionMarkets = current.extensionMarkets.copy(
+                                uninstallPrompt = prompt.copy(
+                                    isPack = resolvedPack,
+                                    resolvingPack = false,
+                                    includeMembers = if (resolvedPack) prompt.includeMembers else false,
+                                ),
+                            ),
+                        )
+                    }
+                }
+            } finally {
+                synchronized(hubStorageLock) {
+                    if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === connection && uninstallPackProbeSeq == probeSeq) {
+                        uninstallPackProbeJob = null
+                        val prompt = state.value.extensionMarkets.uninstallPrompt
+                        if (prompt != null && prompt.extensionId == cleanId && prompt.resolvingPack) {
+                            state.update { current ->
+                                val curPrompt = current.extensionMarkets.uninstallPrompt ?: return@update current
+                                if (curPrompt.extensionId != cleanId) return@update current
+                                current.copy(
+                                    extensionMarkets = current.extensionMarkets.copy(
+                                        uninstallPrompt = curPrompt.copy(resolvingPack = false),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        synchronized(hubStorageLock) {
+            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === connection && uninstallPackProbeSeq == probeSeq) {
+                if (job.isActive) uninstallPackProbeJob = job
+            } else {
+                job.cancel()
             }
         }
     }
@@ -1362,6 +1478,7 @@ internal class SpatialExtensionMarketsCoordinator(
         synchronized(hubStorageLock) {
             if (expectedHubGen != null && currentGenLocked() != expectedHubGen) return
             if (state.value.extensionMarkets.uninstalling) return
+            uninstallPackProbeJob?.cancel(); uninstallPackProbeJob = null; uninstallPackProbeSeq++
             state.update { it.copy(extensionMarkets = it.extensionMarkets.copy(uninstallPrompt = null)) }
         }
     }
@@ -1379,6 +1496,7 @@ internal class SpatialExtensionMarketsCoordinator(
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             if (isBusyWithInstallOrUninstallLocked()) return
             prompt = state.value.extensionMarkets.uninstallPrompt ?: return
+            if (prompt.resolvingPack) return
             connection = activeLiveConnectionLocked()
             isDemo = isDemoLocked()
             scope = activeScopeLocked() ?: defaultScope

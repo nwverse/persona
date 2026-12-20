@@ -28,6 +28,7 @@ import persona.core.contracts.api.ExtensionManagement
 import persona.core.contracts.api.ExtensionMarket
 import persona.core.contracts.api.ExtensionOpStep
 import persona.core.contracts.api.ExtensionOperation
+import persona.core.contracts.api.ExtensionPackMember
 import persona.core.contracts.api.ExtensionPartialUninstall
 import persona.core.contracts.api.ExtensionPermission
 import persona.core.contracts.api.ExtensionPreview
@@ -63,6 +64,7 @@ class SpaceProWave34ExtensionMarketsTest {
     }
 
     private class FakeMarketApi(
+        var onExtension: suspend (String) -> ExtensionDetail = { id -> SpatialExtensionsModel.demoDetail(id) },
         var onCatalog: suspend (String, String?, Boolean) -> ExtensionCatalog = { _, _, _ -> ExtensionCatalog() },
         var onAddMarket: suspend (String, String?) -> ExtensionMarket = { spec, tok ->
             ExtensionMarket(id = "added", spec = spec, name = spec, hasToken = !tok.isNullOrBlank())
@@ -129,7 +131,7 @@ class SpaceProWave34ExtensionMarketsTest {
     ) : ExtensionManagement {
         override val available: Flow<Boolean> = flowOf(true)
         override suspend fun extensions(): List<HubExtension> = emptyList()
-        override suspend fun extension(id: String): ExtensionDetail = SpatialExtensionsModel.demoDetail(id)
+        override suspend fun extension(id: String): ExtensionDetail = onExtension(id)
         override suspend fun setEnabled(id: String, enabled: Boolean, cascade: Boolean): ExtensionDetail =
             SpatialExtensionsModel.demoDetail(id)
         override suspend fun setAutoUpgrade(id: String, auto: Boolean): ExtensionDetail =
@@ -221,6 +223,19 @@ class SpaceProWave34ExtensionMarketsTest {
             listOf(SpatialExtensionMarketsModel.CatalogAction.Install),
             SpatialExtensionMarketsModel.actions(available, canInstall = true),
         )
+
+        val renamed = CatalogExtension(
+            market = "official",
+            id = "feishu-v2",
+            name = "Feishu",
+            version = "2.2.0",
+            installed = "2.1.0",
+            fromThisMarket = true,
+            upgradable = true,
+            renameFrom = "feishu-connector",
+        )
+        assertEquals("feishu-connector", SpatialExtensionMarketsModel.installedExtensionId(renamed))
+        assertEquals("linear", SpatialExtensionMarketsModel.installedExtensionId(available))
 
         val fixedNow = Instant.parse("2026-12-20T10:00:00Z")
         val validPreview = ExtensionPreview(
@@ -712,5 +727,121 @@ class SpaceProWave34ExtensionMarketsTest {
         assertTrue(en.contains("Extension installed on the Persona server."))
         assertTrue(zh.contains("扩展已安装到 Persona 服务器。"))
         assertTrue(ja.contains("Persona サーバーに拡張機能をインストールしました。"))
+    }
+
+    @Test
+    fun wave34AuditHardeningCoversPackProbeConsentReadErrorAndPollBudgetExhaustion() {
+        val lock = Any()
+        val state = MutableStateFlow(
+            SpatialUiState(
+                hubFeatures = setOf("extension_operations"),
+                hubParity = HubParitySnapshot(extensionsCanInstall = true, extensionsMarketsEnabled = true),
+            ),
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val fixedNow = Instant.parse("2026-12-20T10:00:00Z")
+        val uninstallCalls = mutableListOf<List<Any>>()
+        val syncInstallCalls = AtomicInteger(0)
+        var failDetailProbe = false
+        var failConsentRead = true
+
+        val consentPreview = ExtensionPreview(
+            previewId = "prev-budget",
+            manifest = PreviewManifest(id = "linear-sync", name = "Linear", version = "1.1.0"),
+            permissionsDigest = "sha256:budget",
+            expiresAt = fixedNow.plusSeconds(300L).toString(),
+            market = "official",
+        )
+
+        val fakeApi = FakeMarketApi(
+            onExtension = { id ->
+                if (failDetailProbe) throw IllegalStateException("detail fetch failed")
+                SpatialExtensionsModel.demoDetail(id).copy(
+                    extensionPack = listOf(ExtensionPackMember(id = "member-a", version = "1.0.0")),
+                )
+            },
+            onUninstall = { id, keepData, cascade, members ->
+                synchronized(uninstallCalls) { uninstallCalls += listOf(id, keepData, cascade, members) }
+                ExtensionRemoval()
+            },
+            onInstall = { _ ->
+                syncInstallCalls.incrementAndGet()
+                SpatialExtensionsModel.demoDetail("linear-sync")
+            },
+            onStartFromMarket = { _, id ->
+                if (failConsentRead) {
+                    ExtensionOperation(id = "op-noprev", kind = "install", extension = id, state = ExtensionOperation.NeedsConsent, preview = null)
+                } else {
+                    ExtensionOperation(id = "op-budget", kind = "install", extension = id, state = ExtensionOperation.NeedsConsent, preview = consentPreview)
+                }
+            },
+            onOperation = { id ->
+                if (id == "op-noprev") {
+                    throw IllegalStateException("Bearer secret-op-token failed reading preview")
+                }
+                ExtensionOperation(id = id, kind = "install", extension = "linear-sync", state = ExtensionOperation.Running)
+            },
+            onAgree = { _, _ ->
+                ExtensionOperation(id = "op-budget", kind = "install", extension = "linear-sync", state = ExtensionOperation.Running)
+            },
+        )
+
+        val coordinator = SpatialExtensionMarketsCoordinator(
+            hubStorageLock = lock,
+            state = state,
+            defaultScope = scope,
+            currentGenLocked = { 1L },
+            activeScopeLocked = { scope },
+            activeLiveConnectionLocked = { null },
+            activeDemoHubLocked = { null },
+            activeExtensionManagementLocked = { null },
+            apiProvider = { fakeApi },
+            nowProvider = { fixedNow },
+            pollIntervalMs = 2L,
+            searchDebounceMs = 0L,
+            maxOpPolls = 2,
+        )
+
+        try {
+            // 1. P2-1: Market-tab uninstall (isPack = null) probes api.extension(id), detects pack members, and passes members=true!
+            coordinator.openUninstallPrompt("feishu-connector", "Feishu Pack", isPack = null, expectedHubGen = 1L)
+            awaitCondition { state.value.extensionMarkets.uninstallPrompt?.resolvingPack == false }
+            assertTrue(state.value.extensionMarkets.uninstallPrompt!!.isPack)
+            coordinator.updateUninstallOptions(keepData = true, includeMembers = true, expectedHubGen = 1L)
+            coordinator.confirmUninstall(cascade = false, expectedHubGen = 1L)
+            awaitCondition { !state.value.extensionMarkets.uninstalling && state.value.extensionMarkets.uninstallPrompt == null }
+            assertEquals(listOf("feishu-connector", true, false, true), uninstallCalls.last())
+
+            // Probe error gracefully clears resolvingPack without blocking uninstall.
+            failDetailProbe = true
+            coordinator.openUninstallPrompt("feishu-connector", "Feishu", isPack = null, expectedHubGen = 1L)
+            awaitCondition { state.value.extensionMarkets.uninstallPrompt?.resolvingPack == false }
+            assertFalse(state.value.extensionMarkets.uninstallPrompt!!.isPack)
+            coordinator.dismissUninstallPrompt(expectedHubGen = 1L)
+
+            // 2. P2-2: Fetch failure when re-reading previewless needs_consent op surfaces redacted error feedback.
+            failConsentRead = true
+            coordinator.startPreview("official", "linear-sync", expectedHubGen = 1L)
+            awaitCondition { !state.value.extensionMarkets.previewing && state.value.extensionMarkets.feedback?.isError == true }
+            assertNull(state.value.extensionMarkets.activePreview)
+            assertFalse(state.value.extensionMarkets.feedback!!.detail.orEmpty().contains("secret-op-token"))
+            coordinator.cancelActiveOperation(expectedHubGen = 1L)
+
+            // 3. P2-3: Poll-budget exhaustion clears activePreview so confirmPreview can NEVER issue a duplicate sync install!
+            failConsentRead = false
+            coordinator.startPreview("official", "linear-sync", expectedHubGen = 1L)
+            awaitCondition { !state.value.extensionMarkets.previewing && state.value.extensionMarkets.activePreview != null }
+            coordinator.confirmPreview(expectedHubGen = 1L)
+            awaitCondition {
+                !state.value.extensionMarkets.committingPreview &&
+                    state.value.extensionMarkets.activeOperation?.state == ExtensionOperation.Running
+            }
+            assertNull("Poll-budget exhaustion must clear stale activePreview", state.value.extensionMarkets.activePreview)
+            coordinator.confirmPreview(expectedHubGen = 1L)
+            assertEquals("confirmPreview must never fall back to sync install while stepped op is active", 0, syncInstallCalls.get())
+        } finally {
+            synchronized(lock) { coordinator.clearLocked() }
+            scope.cancel()
+        }
     }
 }

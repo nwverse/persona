@@ -754,9 +754,18 @@ class SpaceProWave33ExtensionsManagerTest {
         val contrib2Started = CountDownLatch(1)
         val contrib2Release = CompletableDeferred<Unit>()
         val contribInvocation = AtomicInteger(0)
+        var gateReload = false
+        val reloadStarted = CountDownLatch(1)
+        val reloadRelease = CompletableDeferred<Unit>()
 
         val fakeApi = FakeExtensionManagement(
-            onExtension = { serverDetail },
+            onExtension = {
+                if (gateReload) {
+                    reloadStarted.countDown()
+                    reloadRelease.await()
+                }
+                serverDetail
+            },
             onSetAutoUpgrade = { _, auto ->
                 serverDetail = serverDetail.copy(
                     extension = serverDetail.extension.copy(autoUpgrade = auto),
@@ -916,7 +925,24 @@ class SpaceProWave33ExtensionsManagerTest {
             }
             contrib2Release.complete(Unit)
             awaitCondition { state.value.extensions.mutatingContributionKeys.isEmpty() }
+
+            // 4. P2-4: Immediate field save cancelling an in-flight detail reload MUST clear detailLoading=false!
+            gateReload = true
+            coordinator.reloadSelectedExtension(expectedHubGen = 1L)
+            assertTrue(reloadStarted.await(2, TimeUnit.SECONDS))
+            assertTrue(state.value.extensions.detailLoading)
+            coordinator.saveConfigFieldImmediately(
+                "feishu-connector",
+                listOf("target_machines"),
+                JsonArray(emptyList()),
+                expectedHubGen = 1L,
+            )
+            assertFalse("Immediate save cancelling reload must clear detailLoading immediately", state.value.extensions.detailLoading)
+            awaitCondition { !state.value.extensions.savingConfig }
+            assertFalse(state.value.extensions.detailLoading)
+            gateReload = false
         } finally {
+            reloadRelease.complete(Unit)
             contrib1Release.complete(Unit)
             contrib2Release.complete(Unit)
             synchronized(lock) { coordinator.clearLocked() }

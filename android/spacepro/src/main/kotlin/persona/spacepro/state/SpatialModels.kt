@@ -704,6 +704,7 @@ data class SpatialUninstallPrompt(
     val extensionId: String,
     val extensionName: String,
     val isPack: Boolean = false,
+    val resolvingPack: Boolean = false,
     val keepData: Boolean = true,
     val includeMembers: Boolean = false,
     val cascadeDependents: List<ExtensionDependent> = emptyList(),
