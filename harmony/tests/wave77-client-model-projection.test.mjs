@@ -5503,3 +5503,211 @@ test('P2-R33-01: same-query cross-knowledge-kind navigation does not suppress co
     stopClientTimers(m4);
   }
 });
+
+test('P2-R34-01 & P2-R34-02: cross-kind unfiltered committed view revalidates on save and deletion archives under committed cache kind', async () => {
+  const makeK = (id, title, path = 'projects') => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title, path }, 'knowledge');
+    r.manager = 'mgr-a';
+    r.path = path;
+    return r;
+  };
+
+  // P2-R34-01 Case 1 (Astra exact repro)
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectOld = makeK('k-p1', 'Old', 'projects');
+    const projectNew = makeK('k-p1', 'New', 'projects');
+    const noteB = makeK('k-n1', 'Note B', 'notes');
+    let saved = false;
+    let resolveSave;
+    let projectsUnfilteredCalls = 0;
+    m1.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = () => { saved = true; r(); }; }),
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) return Promise.reject(new Error('notes_search_down'));
+        if (kKind === 'projects') {
+          projectsUnfilteredCalls++;
+          return Promise.resolve(saved ? [projectNew] : [projectOld]);
+        }
+        return Promise.resolve([noteB]);
+      }
+    });
+    m1.knowledgeKind = 'projects';
+    await m1.listResources('knowledge');
+    m1.selected = projectOld;
+
+    const saveTask = m1.saveResource(projectOld, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m1.knowledgeKind = 'notes';
+    await m1.searchKnowledge('Old'); // rejects, leaving committed view as unfiltered 'projects'
+
+    resolveSave();
+    assert.equal(await saveTask, true, 'P2-R34-01(1): save returns true');
+    assert.equal(projectsUnfilteredCalls, 2, 'P2-R34-01(1): committed unfiltered projects view revalidated');
+    assert.equal(m1.knowledgeKind, 'notes', 'P2-R34-01(1): active navigation kind stays notes');
+    assert.deepEqual(m1.knowledge.map((r) => r.title), ['Note B'], 'P2-R34-01(1): active notes cache not replaced');
+    assert.deepEqual(m1.resourceRows.map((r) => r.title), ['New'], 'P2-R34-01(1): committed projects resourceRows refreshed');
+    assert.equal(m1.selected.title, 'New', 'P2-R34-01(1): selected synced to New');
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // P2-R34-01 Case 2 (Control — newer notes navigation succeeds while projects revalidation is held)
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectOld = makeK('k-p1', 'Old', 'projects');
+    const projectNew = makeK('k-p1', 'New', 'projects');
+    const noteOld = makeK('k-n1', 'Note Old', 'notes');
+    let resolveSave;
+    let resolveProjectsReval;
+    let projectsUnfilteredCalls = 0;
+    let notesFilteredCalls = 0;
+    m2.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = r; }),
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) {
+          notesFilteredCalls++;
+          if (notesFilteredCalls <= 2) return Promise.reject(new Error('notes_search_down'));
+          return Promise.resolve([noteOld]);
+        }
+        if (kKind === 'projects') {
+          projectsUnfilteredCalls++;
+          if (projectsUnfilteredCalls === 1) return Promise.resolve([projectOld]);
+          return new Promise((r) => { resolveProjectsReval = r; });
+        }
+        return Promise.resolve([noteOld]);
+      }
+    });
+    m2.knowledgeKind = 'projects';
+    await m2.listResources('knowledge');
+    m2.selected = projectOld;
+
+    const saveTask = m2.saveResource(projectOld, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m2.knowledgeKind = 'notes';
+    await m2.searchKnowledge('Old'); // rejects (#1)
+
+    resolveSave(); // post-ack notes search rejects (#2), holds projects revalidation
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(projectsUnfilteredCalls, 2, 'P2-R34-01(2): projects revalidation held in flight');
+
+    await m2.searchKnowledge('Old'); // succeeds (#3), commits notes view
+    const notesSnap = m2.resourceRows;
+    assert.deepEqual(notesSnap.map((r) => r.title), ['Note Old']);
+
+    resolveProjectsReval([projectNew]);
+    assert.equal(await saveTask, true);
+    assert.equal(m2.resourceRows, notesSnap, 'P2-R34-01(2): notesSnap reference identity preserved');
+    assert.deepEqual(m2.knowledge.map((r) => r.title), ['Note Old']);
+  } finally {
+    stopClientTimers(m2);
+  }
+
+  // P2-R34-01 Case 3 (Control — saving a notes row does not spuriously refetch committed unfiltered projects view)
+  const m3 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectOld = makeK('k-p1', 'Project Old', 'projects');
+    const noteOld = makeK('k-n1', 'Note Old', 'notes');
+    let projectsUnfilteredCalls = 0;
+    m3.repo = () => ({
+      save: async () => {},
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) return Promise.reject(new Error('notes_search_down'));
+        if (kKind === 'projects') {
+          projectsUnfilteredCalls++;
+          return Promise.resolve([projectOld]);
+        }
+        return Promise.resolve([noteOld]);
+      }
+    });
+    m3.knowledgeKind = 'projects';
+    await m3.listResources('knowledge');
+    m3.knowledgeKind = 'notes';
+    await m3.searchKnowledge('Old'); // rejects, committed view remains unfiltered projects
+
+    assert.equal(await m3.saveResource(noteOld, 'Note New', '', false), true);
+    assert.equal(projectsUnfilteredCalls, 1, 'P2-R34-01(3): saving notes row must not refetch unfiltered projects');
+  } finally {
+    stopClientTimers(m3);
+  }
+
+  // P2-R34-02 Case 4 (Astra exact repro + init fallback without committed watermark)
+  const m4 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectA = makeK('k-a', 'Project A', 'projects');
+    const projectB = makeK('k-b', 'Project B', 'projects');
+    const noteB = makeK('k-n1', 'Note B', 'notes');
+    let resolveRemove;
+    const archiveSubmissions = [];
+    m4.repo = () => ({
+      remove: () => new Promise((r) => { resolveRemove = r; }),
+      knowledge: (kKind, query) => {
+        if (query && query.trim()) return Promise.resolve([noteB]);
+        return Promise.resolve(kKind === 'projects' ? [projectA, projectB] : [noteB]);
+      }
+    });
+    const origIndex = m4.indexKnowledgeArchive.bind(m4);
+    m4.indexKnowledgeArchive = (rows, kind) => {
+      archiveSubmissions.push({ kind, titles: rows.map((r) => r.title) });
+      origIndex(rows, kind);
+    };
+
+    m4.knowledgeKind = 'projects';
+    await m4.listResources('knowledge');
+
+    const deleteTask = m4.deleteResource(projectB);
+    await new Promise((r) => setTimeout(r, 5));
+
+    m4.knowledgeKind = 'notes';
+    await m4.searchKnowledge('Note'); // filtered notes search succeeds without replacing unfiltered cache
+    const notesSnap = m4.resourceRows;
+    assert.deepEqual(notesSnap.map((r) => r.title), ['Note B']);
+
+    resolveRemove();
+    assert.equal(await deleteTask, true, 'P2-R34-02(4): delete succeeds');
+    assert.equal(
+      archiveSubmissions.every((s) => !(s.kind === 'notes' && s.titles.includes('Project A'))),
+      true,
+      'P2-R34-02(4): projects rows must never be archived under notes'
+    );
+    assert.deepEqual(
+      archiveSubmissions[archiveSubmissions.length - 1],
+      { kind: 'projects', titles: ['Project A'] },
+      'P2-R34-02(4): delete archives under committed projects kind'
+    );
+    assert.deepEqual(m4.knowledge.map((r) => r.title), ['Project A']);
+    assert.deepEqual(m4.resourceRows.map((r) => r.title), ['Note B'], 'P2-R34-02(4): notes foreground projection intact');
+  } finally {
+    stopClientTimers(m4);
+  }
+
+  // P2-R34-02 init fallback without committed watermark
+  const mInit = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const projectA = makeK('k-a', 'Project A', 'projects');
+    const projectB = makeK('k-b', 'Project B', 'projects');
+    const archiveSubmissions = [];
+    mInit.repo = () => ({
+      remove: async () => {},
+      knowledge: async () => []
+    });
+    const origIndex = mInit.indexKnowledgeArchive.bind(mInit);
+    mInit.indexKnowledgeArchive = (rows, kind) => {
+      archiveSubmissions.push({ kind, titles: rows.map((r) => r.title) });
+      origIndex(rows, kind);
+    };
+    mInit.knowledge = [projectA, projectB];
+    mInit.knowledgeKind = 'notes';
+    assert.equal(await mInit.deleteResource(projectB), true);
+    assert.equal(
+      archiveSubmissions.every((s) => !(s.kind === 'notes' && s.titles.includes('Project A'))),
+      true,
+      'P2-R34-02(init): fallback archives under row.path (projects), never notes'
+    );
+    assert.deepEqual(archiveSubmissions[0], { kind: 'projects', titles: ['Project A'] });
+  } finally {
+    stopClientTimers(mInit);
+  }
+});

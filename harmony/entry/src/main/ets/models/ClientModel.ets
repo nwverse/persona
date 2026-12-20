@@ -1476,11 +1476,12 @@ export class ClientModel {
   private committedFilteredRecoveryAfterSeq: number = -1;
   private committedFilteredRecoveryAfterRefreshSeq: number = -1;
   private committedFilteredRecoveryEpoch: number = -1;
+  private committedFilteredRecoveryFiltered: boolean = false;
   private committedFilteredRecoveryGen: number = 0;
   private committedFilteredRecoveryScope: string = '';
   private committedFilteredRecoveryTarget: string = '';
   private committedFilteredRecoveryKind: string = '';
-  private committedFilteredRecoveryQuery: string = '';
+  private committedFilteredRecoveryQuery: string | undefined = undefined;
   private resourceListSeq: number = 0;
   private resourceListBusy: boolean = false;
   private activeKnowledgeSearchQuery: string | undefined = undefined;
@@ -8588,10 +8589,12 @@ export class ClientModel {
   private hasCurrentPendingFilteredRead(
     afterListSeq: number,
     afterRefreshSeq: number,
+    isFiltered: boolean,
     kind: string,
-    query: string
+    query: string | undefined
   ): boolean {
-    const foregroundPending = this.filteredSearchPendingSeq > afterListSeq &&
+    const foregroundPending = isFiltered && query !== undefined &&
+      this.filteredSearchPendingSeq > afterListSeq &&
       this.filteredSearchPendingSeq === this.resourceListSeq &&
       this.filteredSearchPendingKind === kind &&
       this.filteredSearchPendingQuery === query;
@@ -8605,27 +8608,32 @@ export class ClientModel {
     target: string,
     ownAfterRefreshSeq: number = -1
   ): Promise<void> {
-    if (this.committedResourceListKind !== 'knowledge' || !this.committedResourceFiltered ||
-      this.committedKnowledgeSearchQuery === undefined) {
-      return;
-    }
-    const query = this.committedKnowledgeSearchQuery;
+    if (this.committedResourceListKind !== 'knowledge') return;
+    const isFiltered = this.committedResourceFiltered;
+    const query = isFiltered ? this.committedKnowledgeSearchQuery : undefined;
+    if (isFiltered && query === undefined) return;
     const kKind = this.committedKnowledgeKind || this.knowledgeKind;
+    if (!isFiltered && !kKind) return;
     const epoch = this.committedResourceEpoch;
     const seq = ++this.committedFilteredRefreshSeq;
     this.committedFilteredRefreshInFlight++;
     this.committedFilteredRefreshPendingSeq = seq;
     let committed = false;
     try {
-      const rows = await this.repo().knowledge(kKind, query);
+      const rows = isFiltered && query !== undefined
+        ? await this.repo().knowledge(kKind, query)
+        : await this.repo().knowledge(kKind);
       if (!this.owns(generation, scope)) return;
       if (this.committedResourceEpoch !== epoch || this.committedFilteredRefreshSeq !== seq) return;
-      if (this.committedResourceListKind !== 'knowledge' || !this.committedResourceFiltered ||
-        this.committedKnowledgeKind !== kKind || this.committedKnowledgeSearchQuery !== query) {
+      if (this.committedResourceListKind !== 'knowledge' ||
+        this.committedResourceFiltered !== isFiltered ||
+        this.committedKnowledgeKind !== kKind ||
+        (isFiltered ? this.committedKnowledgeSearchQuery !== query : this.committedKnowledgeSearchQuery !== undefined)) {
         return;
       }
       this.committedFilteredRefreshCommittedSeq = seq;
       this.resourceRows = rows;
+      if (!isFiltered) this.syncSelectedFromResourceRows('knowledge', rows);
       committed = true;
       if (this.committedFilteredRecoveryEpoch === epoch &&
         this.committedFilteredRecoveryAfterRefreshSeq >= 0 &&
@@ -8650,11 +8658,12 @@ export class ClientModel {
     afterSeq: number,
     afterRefreshSeq: number,
     epoch: number,
+    isFiltered: boolean,
     generation: number,
     scope: string,
     target: string,
     kind: string,
-    query: string
+    query: string | undefined
   ): void {
     if (this.committedFilteredRecoveryAfterRefreshSeq < 0 ||
       this.committedFilteredRecoveryEpoch !== epoch ||
@@ -8664,6 +8673,7 @@ export class ClientModel {
       this.committedFilteredRecoveryAfterSeq = afterSeq;
       this.committedFilteredRecoveryAfterRefreshSeq = afterRefreshSeq;
       this.committedFilteredRecoveryEpoch = epoch;
+      this.committedFilteredRecoveryFiltered = isFiltered;
       this.committedFilteredRecoveryGen = generation;
       this.committedFilteredRecoveryScope = scope;
       this.committedFilteredRecoveryTarget = target;
@@ -8675,14 +8685,16 @@ export class ClientModel {
     this.committedFilteredRecoveryAfterSeq = -1;
     this.committedFilteredRecoveryAfterRefreshSeq = -1;
     this.committedFilteredRecoveryEpoch = -1;
+    this.committedFilteredRecoveryFiltered = false;
     this.committedFilteredRecoveryGen = 0;
     this.committedFilteredRecoveryScope = '';
     this.committedFilteredRecoveryTarget = '';
     this.committedFilteredRecoveryKind = '';
-    this.committedFilteredRecoveryQuery = '';
+    this.committedFilteredRecoveryQuery = undefined;
   }
   private async tryRecoverDelegatedFilteredSearch(afterSeq: number, afterRefreshSeq: number): Promise<void> {
     const epoch = this.committedFilteredRecoveryEpoch;
+    const isFiltered = this.committedFilteredRecoveryFiltered;
     const gen = this.committedFilteredRecoveryGen;
     const scope = this.committedFilteredRecoveryScope;
     const target = this.committedFilteredRecoveryTarget;
@@ -8691,9 +8703,9 @@ export class ClientModel {
     if (!this.owns(gen, scope) ||
       this.committedResourceEpoch !== epoch ||
       this.committedResourceListKind !== 'knowledge' ||
-      !this.committedResourceFiltered ||
+      this.committedResourceFiltered !== isFiltered ||
       this.committedKnowledgeKind !== kind ||
-      this.committedKnowledgeSearchQuery !== query) {
+      (isFiltered ? this.committedKnowledgeSearchQuery !== query : this.committedKnowledgeSearchQuery !== undefined)) {
       this.clearFilteredSearchRecovery();
       return;
     }
@@ -8701,7 +8713,7 @@ export class ClientModel {
       this.clearFilteredSearchRecovery();
       return;
     }
-    if (this.hasCurrentPendingFilteredRead(afterSeq, afterRefreshSeq, kind, query)) return;
+    if (this.hasCurrentPendingFilteredRead(afterSeq, afterRefreshSeq, isFiltered, kind, query)) return;
     this.clearFilteredSearchRecovery();
     await this.revalidateCommittedKnowledgeSearch(gen, scope, target);
   }
@@ -8722,29 +8734,34 @@ export class ClientModel {
     afterRefreshSeq: number,
     startEpoch: number,
     startedSameFiltered: boolean,
+    mutatedKnowledgeKind: string,
     generation: number,
     scope: string,
     target: string
   ): Promise<void> {
     if (!this.owns(generation, scope) ||
       this.committedResourceEpoch !== startEpoch ||
-      this.committedResourceListKind !== 'knowledge' ||
-      !this.committedResourceFiltered ||
-      this.committedKnowledgeSearchQuery === undefined) {
+      this.committedResourceListKind !== 'knowledge') {
       return;
     }
-    if (this.committedFilteredRefreshCommittedSeq > afterRefreshSeq) return;
-    const query = this.committedKnowledgeSearchQuery;
+    const isFiltered = this.committedResourceFiltered;
+    const query = isFiltered ? this.committedKnowledgeSearchQuery : undefined;
+    if (isFiltered && query === undefined) return;
     const kind = this.committedKnowledgeKind || this.knowledgeKind;
-    const hasCurrentPending = this.hasCurrentPendingFilteredRead(afterListSeq, afterRefreshSeq, kind, query);
-    const directFilteredFailed = startedSameFiltered &&
+    if (!isFiltered) {
+      if (!kind || kind === this.knowledgeKind) return;
+      if (mutatedKnowledgeKind && mutatedKnowledgeKind !== kind) return;
+    }
+    if (this.committedFilteredRefreshCommittedSeq > afterRefreshSeq) return;
+    const hasCurrentPending = this.hasCurrentPendingFilteredRead(afterListSeq, afterRefreshSeq, isFiltered, kind, query);
+    const directFilteredFailed = isFiltered && startedSameFiltered &&
       this.resourceListSeq === afterListSeq + 1 && !hasCurrentPending;
     if (directFilteredFailed) return;
     if (hasCurrentPending) {
-      this.armFilteredSearchRecovery(afterListSeq, afterRefreshSeq, startEpoch, generation, scope, target, kind, query);
+      this.armFilteredSearchRecovery(afterListSeq, afterRefreshSeq, startEpoch, isFiltered, generation, scope, target, kind, query);
       return;
     }
-    this.armFilteredSearchRecovery(afterListSeq, afterRefreshSeq, startEpoch, generation, scope, target, kind, query);
+    this.armFilteredSearchRecovery(afterListSeq, afterRefreshSeq, startEpoch, isFiltered, generation, scope, target, kind, query);
     const revalSeq = this.committedFilteredRefreshSeq + 1;
     await this.revalidateCommittedKnowledgeSearch(generation, scope, target, afterRefreshSeq);
     if (!this.owns(generation, scope) || this.committedResourceEpoch !== startEpoch ||
@@ -8754,6 +8771,7 @@ export class ClientModel {
     if (this.committedFilteredRecoveryAfterRefreshSeq !== afterRefreshSeq ||
       this.committedFilteredRecoveryAfterSeq !== afterListSeq ||
       this.committedFilteredRecoveryEpoch !== startEpoch ||
+      this.committedFilteredRecoveryFiltered !== isFiltered ||
       this.committedFilteredRecoveryGen !== generation ||
       this.committedFilteredRecoveryScope !== scope ||
       this.committedFilteredRecoveryKind !== kind ||
@@ -8761,7 +8779,7 @@ export class ClientModel {
       return;
     }
     if (this.committedFilteredRefreshSeq > revalSeq) {
-      if (!this.hasCurrentPendingFilteredRead(afterListSeq, afterRefreshSeq, kind, query)) {
+      if (!this.hasCurrentPendingFilteredRead(afterListSeq, afterRefreshSeq, isFiltered, kind, query)) {
         this.clearFilteredSearchRecovery();
         await this.revalidateCommittedKnowledgeSearch(generation, scope, target);
       }
@@ -8806,8 +8824,9 @@ export class ClientModel {
         target,
         this.knowledgeKind
       );
+      const mutatedKnowledgeKind = row.kind === 'knowledge' ? (row.path || '').trim() : '';
       await this.ensurePostMutationFilteredKnowledgeSearch(
-        postAckListSeq, postAckFilteredRefreshSeq, postAckCommittedEpoch, startedSameFilteredKnowledge, generation, scope, target
+        postAckListSeq, postAckFilteredRefreshSeq, postAckCommittedEpoch, startedSameFilteredKnowledge, mutatedKnowledgeKind, generation, scope, target
       );
       return;
     }
@@ -8875,6 +8894,8 @@ export class ClientModel {
         (this.activeResourceListKind === '' || this.activeResourceListKind === 'knowledge') &&
         this.knowledgeKind === this.committedKnowledgeKind &&
         this.activeKnowledgeSearchQuery === this.committedKnowledgeSearchQuery;
+      const deletedKey = row.key();
+      const deletedKnowledgeKind = row.kind === 'knowledge' ? (row.path || '').trim() : '';
       if (row.kind === 'knowledge') {
         needsKnowledgeCacheReplacement = this.knowledgeCacheInFlight > 0 || this.knowledgeCacheRecoveryAfterSeq >= 0;
         needsFilteredSearchReplacement = this.committedFilteredRefreshInFlight > 0 || this.committedFilteredRecoveryAfterSeq >= 0;
@@ -8884,8 +8905,19 @@ export class ClientModel {
         this.committedFilteredRefreshSeq++;
         postDeleteFilteredRefreshSeq = this.committedFilteredRefreshSeq;
         if (needsFilteredSearchReplacement) this.clearFilteredSearchRecovery();
-        this.knowledge = this.knowledge.filter((item: ResourceRow) => item.key() !== row.key());
-        this.indexKnowledgeArchive(this.knowledge, this.knowledgeKind);
+        const cacheMatchesRowKind = !deletedKnowledgeKind || !this.knowledgeCacheCommittedKind ||
+          this.knowledgeCacheCommittedKind === deletedKnowledgeKind;
+        if (cacheMatchesRowKind) {
+          const matchedCachedRow = this.knowledge.find((item: ResourceRow) =>
+            item.key() === deletedKey && (!deletedKnowledgeKind || !item.path || item.path === deletedKnowledgeKind));
+          if (matchedCachedRow) {
+            const cachedKind = this.knowledgeCacheCommittedKind || deletedKnowledgeKind ||
+              (matchedCachedRow.path || '').trim() || this.knowledgeKind;
+            this.knowledge = this.knowledge.filter((item: ResourceRow) =>
+              item.key() !== deletedKey || (!!deletedKnowledgeKind && !!item.path && item.path !== deletedKnowledgeKind));
+            this.indexKnowledgeArchive(this.knowledge, cachedKind);
+          }
+        }
       } else if (row.kind === 'inbox') {
         this.inbox = this.inbox.filter((item: ResourceRow) => item.key() !== row.key());
       } else if (row.kind === 'todo') {
@@ -8893,9 +8925,12 @@ export class ClientModel {
         this.pendingSignalsRev++;
         this.refreshMainBackgroundProjection();
       }
-      const deletedKey = row.key();
-      if (this.resourceRows.some((item: ResourceRow) => item.kind === row.kind && item.key() === deletedKey)) {
-        this.resourceRows = this.resourceRows.filter((item: ResourceRow) => item.kind !== row.kind || item.key() !== deletedKey);
+      if (this.resourceRows.some((item: ResourceRow) =>
+        item.kind === row.kind && item.key() === deletedKey &&
+        (!deletedKnowledgeKind || !item.path || item.path === deletedKnowledgeKind))) {
+        this.resourceRows = this.resourceRows.filter((item: ResourceRow) =>
+          item.kind !== row.kind || item.key() !== deletedKey ||
+          (!!deletedKnowledgeKind && !!item.path && item.path !== deletedKnowledgeKind));
       }
       await this.reconcileActiveResourceAfterMutation(row.kind, generation, scope, target);
       if (needsKnowledgeCacheReplacement && this.owns(generation, scope)) {
@@ -8910,7 +8945,7 @@ export class ClientModel {
       }
       if (needsFilteredSearchReplacement && this.owns(generation, scope)) {
         await this.ensurePostMutationFilteredKnowledgeSearch(
-          postDeleteListSeq, postDeleteFilteredRefreshSeq, postDeleteCommittedEpoch, startedSameFilteredKnowledge, generation, scope, target
+          postDeleteListSeq, postDeleteFilteredRefreshSeq, postDeleteCommittedEpoch, startedSameFilteredKnowledge, deletedKnowledgeKind, generation, scope, target
         );
       }
       return this.owns(generation, scope) && this.target() === target;
@@ -9991,6 +10026,7 @@ export class ClientModel {
       ));
     }
     this.todos = roster.todos; this.knowledge = roster.knowledge; this.inbox = roster.inbox;
+    this.knowledgeCacheCommittedKind = this.knowledgeKind;
     this.indexDirectoryArchive();
     this.indexKnowledgeArchive(this.knowledge, this.knowledgeKind);
     this.timelineHighlightsSupported = true;
@@ -10289,7 +10325,7 @@ export class ClientModel {
 
   private indexDemoArchive(): void {
     this.indexDirectoryArchive();
-    this.indexKnowledgeArchive(this.knowledge, this.knowledgeKind);
+    this.indexKnowledgeArchive(this.knowledge, this.knowledgeCacheCommittedKind || this.knowledgeKind);
   }
 
   private rowUpdatedTimestamp(row: ResourceRow): number {
