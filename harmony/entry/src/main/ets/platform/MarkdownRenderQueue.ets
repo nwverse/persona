@@ -103,20 +103,41 @@ function encodeBase64Bytes(buffer: ArrayBuffer): string {
   }
 }
 
-function computeRenderByteCost(
+function encodedBase64CharsForBytes(byteLength: number): number {
+  if (!Number.isFinite(byteLength) || byteLength <= 0) return 0;
+  return 4 * Math.ceil(byteLength / 3);
+}
+
+function computeRenderByteCostForLengths(
   widthVp: number,
   heightVp: number,
-  pngBase64?: string,
-  svgMarkup?: string
+  pngBase64Chars: number,
+  svgMarkupChars: number
 ): number {
   if (!Number.isFinite(widthVp) || !Number.isFinite(heightVp) || widthVp <= 0 || heightVp <= 0) {
     return Number.NaN;
   }
   const decoded = widthVp * heightVp * 16;
   if (!Number.isFinite(decoded)) return Number.NaN;
-  const encoded = ((pngBase64?.length ?? 0) + (svgMarkup?.length ?? 0)) * 2;
-  const total = Math.max(1024, Math.ceil(decoded)) + encoded;
+  const encodedChars =
+    (Number.isFinite(pngBase64Chars) && pngBase64Chars > 0 ? pngBase64Chars : 0) +
+    (Number.isFinite(svgMarkupChars) && svgMarkupChars > 0 ? svgMarkupChars : 0);
+  const total = Math.max(1024, Math.ceil(decoded)) + encodedChars * 2;
   return Number.isFinite(total) ? total : Number.NaN;
+}
+
+function computeRenderByteCost(
+  widthVp: number,
+  heightVp: number,
+  pngBase64?: string,
+  svgMarkup?: string
+): number {
+  return computeRenderByteCostForLengths(
+    widthVp,
+    heightVp,
+    pngBase64 ? pngBase64.length : 0,
+    svgMarkup ? svgMarkup.length : 0
+  );
 }
 
 /**
@@ -283,20 +304,30 @@ export class MarkdownRenderQueue {
       if (!(widthVp > 0 && heightVp > 0)) return undefined;
       const stat = fileIo.statSync(pngPath);
       if (!(stat.size > 0 && stat.size <= 16 * 1024 * 1024)) return undefined;
+      const projectedCost = computeRenderByteCostForLengths(
+        widthVp,
+        heightVp,
+        encodedBase64CharsForBytes(stat.size),
+        0
+      );
+      if (!Number.isFinite(projectedCost) || projectedCost > DEFAULT_RENDER_CACHE_MAX_BYTES) {
+        return undefined;
+      }
       const file = fileIo.openSync(pngPath, fileIo.OpenMode.READ_ONLY);
       try {
         const buffer = new ArrayBuffer(stat.size);
         const read = fileIo.readSync(file.fd, buffer);
         if (read !== stat.size) return undefined;
         const base64 = encodeBase64Bytes(buffer);
+        if (!base64) return undefined;
         const entry: MarkdownRenderEntry = {
           key,
           kind,
           widthVp,
           heightVp,
-          pngBase64: base64 || undefined,
+          pngBase64: base64,
           diskPath: pngPath,
-          byteCost: computeRenderByteCost(widthVp, heightVp, base64 || undefined)
+          byteCost: computeRenderByteCost(widthVp, heightVp, base64)
         };
         const stored = this.cache.storeSuccessChecked(entry);
         this.evictRawBytesForKeys(stored.evictedKeys);
@@ -425,8 +456,12 @@ export class MarkdownRenderQueue {
       if (!out || out.key !== next.key || out.kind !== next.kind) {
         throw new Error('render_result_mismatch');
       }
-      const base64 = out.pngBytes ? encodeBase64Bytes(out.pngBytes) : undefined;
-      const byteCost = computeRenderByteCost(out.widthVp, out.heightVp, base64 || undefined, out.svgMarkup);
+      const hasPng = !!out.pngBytes && out.pngBytes.byteLength > 0;
+      const base64 = hasPng ? encodeBase64Bytes(out.pngBytes!) : undefined;
+      if (hasPng && !base64) {
+        throw new Error('render_encode_failed');
+      }
+      const byteCost = computeRenderByteCost(out.widthVp, out.heightVp, base64, out.svgMarkup);
       const cacheable = Number.isFinite(byteCost) && byteCost <= DEFAULT_RENDER_CACHE_MAX_BYTES;
       const entry: MarkdownRenderEntry = {
         key: out.key,
@@ -456,6 +491,7 @@ export class MarkdownRenderQueue {
       const transient = reason === 'web_process_exited' || reason === 'host_disposed' ||
         reason === 'render_timeout' || reason === 'renderer_not_ready' ||
         reason === 'superseded' || reason === 'render_result_mismatch' ||
+        reason === 'render_encode_failed' ||
         reason.startsWith('js_eval_failed') || reason.startsWith('snapshot_failed');
       if (transient) this.cache.abandonActive(next.key);
       else this.cache.failActive(next.key, reason);

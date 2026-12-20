@@ -472,7 +472,9 @@ test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions 
   const trimListeners = [];
   const mockEnv = { activePaneCount: 1 };
   const diskFiles = new Map();
+  const ioStats = { openSync: 0, readSync: 0, encodeToStringSync: 0, throwOnEncode: false };
   globalThis.__wave78DiskFiles = diskFiles;
+  globalThis.__wave78IoStats = ioStats;
   const stubs = {
     '@kit.AbilityKit': 'export const common = {}; export const AbilityConstant = { MemoryLevel: { MEMORY_LEVEL_MODERATE: 0, MEMORY_LEVEL_LOW: 1, MEMORY_LEVEL_CRITICAL: 2 } };',
     '@kit.CoreFileKit': `
@@ -481,10 +483,12 @@ test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions 
         accessSync(p) { return globalThis.__wave78DiskFiles.has(p); },
         mkdirSync() {},
         openSync(p) {
+          globalThis.__wave78IoStats.openSync++;
           if (!globalThis.__wave78DiskFiles.has(p)) throw new Error('no-disk');
           return { fd: p };
         },
         readSync(fd, buf) {
+          globalThis.__wave78IoStats.readSync++;
           const data = globalThis.__wave78DiskFiles.get(fd);
           if (!(data instanceof Uint8Array)) return 0;
           new Uint8Array(buf).set(data);
@@ -494,8 +498,9 @@ test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions 
         writeSync() {},
         statSync(p) {
           const data = globalThis.__wave78DiskFiles.get(p);
-          if (!(data instanceof Uint8Array)) throw new Error('no-disk');
-          return { size: data.byteLength };
+          if (data instanceof Uint8Array) return { size: data.byteLength };
+          if (data && typeof data === 'object' && typeof data.size === 'number') return { size: data.size };
+          throw new Error('no-disk');
         },
         readTextSync(p) {
           const data = globalThis.__wave78DiskFiles.get(p);
@@ -503,11 +508,15 @@ test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions 
         }
       };
     `,
-    // Real functional Base64 stub so F05 stale-entry decode path is exercised
+    // Real functional Base64 stub so F05 stale-entry decode path and R3-F01 encode failures are exercised
     '@kit.ArkTS': `
       export const util = {
         Base64Helper: class {
-          encodeToStringSync(arr) { return Buffer.from(arr).toString('base64'); }
+          encodeToStringSync(arr) {
+            globalThis.__wave78IoStats.encodeToStringSync++;
+            if (globalThis.__wave78IoStats.throwOnEncode) throw new Error('oom_encode');
+            return Buffer.from(arr).toString('base64');
+          }
           decodeSync(str) { return new Uint8Array(Buffer.from(str, 'base64')); }
         }
       };
@@ -625,10 +634,66 @@ test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions 
     const bigKey = renderCacheKey('mermaid', 'disk-huge', false, 14);
     diskFiles.set(`/mock-cache/markdown-render/${bigKey}.png`, new Uint8Array(512).fill(9));
     diskFiles.set(`/mock-cache/markdown-render/${bigKey}.json`, JSON.stringify({ widthVp: 2048, heightVp: 2048 }));
+    // R3-F02: decoded-oversized disk entry must reject BEFORE openSync/readSync/encodeToStringSync
+    ioStats.openSync = 0; ioStats.readSync = 0; ioStats.encodeToStringSync = 0;
     const diskHuge = qDisk.readDiskCache(bigKey, 'mermaid');
-    assert.equal(diskHuge, undefined, 'readDiskCache must return undefined when rejected by storeSuccessChecked');
+    assert.equal(diskHuge, undefined, 'readDiskCache must return undefined when rejected by preflight');
+    assert.equal(ioStats.openSync, 0);
+    assert.equal(ioStats.readSync, 0);
+    assert.equal(ioStats.encodeToStringSync, 0);
     assert.equal(qDisk.cacheByteSize(), cacheBeforeReject);
     assert.equal(qDisk.rawByteSize(), 1024);
+
+    // R3-F02: decoded fits (1024x1024 = 16 MiB), projected Base64 pushes combined > 48 MiB (14 MiB PNG -> ~37.33 MiB UTF-16 Base64 -> ~53.33 MiB)
+    const encOverKey = renderCacheKey('mermaid', 'disk-enc-over', false, 14);
+    diskFiles.set(`/mock-cache/markdown-render/${encOverKey}.png`, { size: 14 * 1024 * 1024 });
+    diskFiles.set(`/mock-cache/markdown-render/${encOverKey}.json`, JSON.stringify({ widthVp: 1024, heightVp: 1024 }));
+    ioStats.openSync = 0; ioStats.readSync = 0; ioStats.encodeToStringSync = 0;
+    assert.equal(qDisk.readDiskCache(encOverKey, 'mermaid'), undefined);
+    assert.equal(ioStats.openSync, 0);
+    assert.equal(ioStats.readSync, 0);
+    assert.equal(ioStats.encodeToStringSync, 0);
+    assert.equal(qDisk.cacheByteSize(), cacheBeforeReject);
+    assert.equal(qDisk.rawByteSize(), 1024);
+
+    // R3-F01: Base64 encoding failure must fail closed on both disk and executor completion paths (transient/retryable)
+    ioStats.throwOnEncode = true;
+    const encFailDiskKey = renderCacheKey('inlineMath', 'disk-enc-fail', false, 14);
+    diskFiles.set(`/mock-cache/markdown-render/${encFailDiskKey}.png`, new Uint8Array(256).fill(3));
+    diskFiles.set(`/mock-cache/markdown-render/${encFailDiskKey}.json`, JSON.stringify({ widthVp: 10, heightVp: 10 }));
+    assert.equal(qDisk.readDiskCache(encFailDiskKey, 'inlineMath'), undefined);
+    assert.equal(qDisk.cacheByteSize(), cacheBeforeReject);
+    assert.equal(qDisk.rawByteSize(), 1024);
+
+    const qEncFail = new MarkdownRenderQueue();
+    const encResolvers = [];
+    qEncFail.registerExecutor(() => new Promise((resolve) => { encResolvers.push(resolve); }));
+    ioStats.throwOnEncode = false;
+    const pExisting = qEncFail.render('inlineMath', 'existing-ok', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    encResolvers.shift()({ key: renderCacheKey('inlineMath', 'existing-ok', false, 14), kind: 'inlineMath', widthVp: 10, heightVp: 10, pngBytes: new Uint8Array([1, 2, 3]).buffer });
+    await pExisting;
+    const existingCacheBytes = qEncFail.cacheByteSize();
+    const existingRawBytes = qEncFail.rawByteSize();
+
+    ioStats.throwOnEncode = true;
+    const pEncA = qEncFail.render('inlineMath', 'enc-a', false, 14);
+    const pEncB = qEncFail.render('inlineMath', 'enc-b', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    encResolvers.shift()({ key: renderCacheKey('inlineMath', 'enc-a', false, 14), kind: 'inlineMath', widthVp: 10, heightVp: 10, pngBytes: new Uint8Array([4, 5, 6]).buffer });
+    await assert.rejects(pEncA, /render_encode_failed/);
+    assert.equal(qEncFail.cached('inlineMath', 'enc-a', false, 14), undefined);
+    assert.equal(qEncFail.cacheByteSize(), existingCacheBytes);
+    assert.equal(qEncFail.rawByteSize(), existingRawBytes);
+    ioStats.throwOnEncode = false;
+    await new Promise((r) => setTimeout(r, 0));
+    encResolvers.shift()({ key: renderCacheKey('inlineMath', 'enc-b', false, 14), kind: 'inlineMath', widthVp: 10, heightVp: 10, pngBytes: new Uint8Array([7, 8]).buffer });
+    assert.equal((await pEncB).widthVp, 10);
+    // Retry enc-a after transient failure succeeds cleanly
+    const pEncARetry = qEncFail.render('inlineMath', 'enc-a', false, 14);
+    await new Promise((r) => setTimeout(r, 0));
+    encResolvers.shift()({ key: renderCacheKey('inlineMath', 'enc-a', false, 14), kind: 'inlineMath', widthVp: 12, heightVp: 12, pngBytes: new Uint8Array([4, 5, 6]).buffer });
+    assert.equal((await pEncARetry).widthVp, 12);
 
     // R2-F03: mismatched executor key or kind must reject A cleanly, NOT poison B, and advance queue to B
     const qMis = new MarkdownRenderQueue();
@@ -740,6 +805,7 @@ test('MarkdownRenderQueue guards stale entries (F05), oversized/NaN completions 
     delete globalThis.__wave78TrimListeners;
     delete globalThis.__wave78MockEnv;
     delete globalThis.__wave78DiskFiles;
+    delete globalThis.__wave78IoStats;
   }
 });
 
