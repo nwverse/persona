@@ -210,6 +210,13 @@ func (c *streamPreflightCache) get(ctx context.Context, helper string) streamPre
 	return c.value
 }
 
+// reset drops the cached answer: a new helper binary was installed.
+func (c *streamPreflightCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.helper, c.at, c.value = "", time.Time{}, streamPreflightAnswer{}
+}
+
 // streamPreflights caches the installed helper's preflight.
 var streamPreflights = &streamPreflightCache{ttl: time.Minute}
 
