@@ -2806,9 +2806,24 @@ final class AppModel {
         Task { await refreshAssistant() }
     }
 
-    /// Whether the main conversation folds its background rounds (docs/apple/ios.md "Background rounds"): on until the
-    /// hub says off, an older hub and settings not read yet included.
-    var mainBackgroundFolded: Bool { assistantConfig?.backgroundFolded ?? true }
+    /// Resolves whether background activity folds from the governed placement leaf first and the legacy profile
+    /// setting as the fallback. An absent leaf (older hub or placements not loaded) and an absent legacy field both
+    /// default to folded.
+    nonisolated static func backgroundFolded(placement: Bool?, assistant: Bool?) -> Bool {
+        placement ?? assistant ?? true
+    }
+
+    /// Whether the main conversation folds its background rounds (docs/apple/ios.md "Background rounds"): consumes
+    /// the governed `core/message.background-activity` leaf for the session's hub when it is present, otherwise the
+    /// legacy `assistant.main_background_folded` value (on unless the hub says off, including an older hub).
+    func backgroundFolded(for group: String?) -> Bool {
+        let target = group.flatMap { link($0) } ?? hub
+        return Self.backgroundFolded(placement: target?.backgroundActivityFolded,
+                                     assistant: assistantConfig?.backgroundFolded)
+    }
+
+    /// Whether the main conversation folds its background rounds for the displayed hub group.
+    var mainBackgroundFolded: Bool { backgroundFolded(for: hubGroup) }
 
     /// Whether `key`'s list reads ask a newer hub for server-side background folds (`fold_background=1`): the main
     /// conversation or a direction leader in the default folded mode. Incremental `after_seq`, range reads and
@@ -2820,7 +2835,7 @@ final class AppModel {
         let isFoldConversation = (mainID.map { !$0.isEmpty && key.sessionID == $0 } ?? false) || leaders.contains(key.sessionID)
         let assistant = session(key)?.assistant ?? configured ?? isFoldConversation
         return ChatLines.foldsBackground(assistant: assistant, conversation: key.sessionID,
-                                         main: mainID, on: mainBackgroundFolded, leaders: leaders)
+                                         main: mainID, on: backgroundFolded(for: key.group), leaders: leaders)
     }
 
     /// Settings › Assistant › Fold Background Rounds. Shown at once, put back if the hub says no.
@@ -2829,12 +2844,15 @@ final class AppModel {
         let was = shown.mainBackgroundFolded
         shown.mainBackgroundFolded = on
         assistantConfig = shown
+        hub?.refreshBackgroundActivityPlacement()
         do {
             let st = try await api.setAssistant(mainBackgroundFolded: on)
             guard showsPage(of: api) else { return }
             assistantConfig?.mainBackgroundFolded = st.mainBackgroundFolded
+            hub?.refreshBackgroundActivityPlacement()
         } catch {
             if showsPage(of: api) { assistantConfig?.mainBackgroundFolded = was }
+            hub?.refreshBackgroundActivityPlacement()
             show(error)
         }
     }
@@ -5362,6 +5380,7 @@ final class AppModel {
                 api: api(group)
             )
         case .assistantSettings(let manager):
+            link(group)?.refreshBackgroundActivityPlacement()
             if isHub { assistantSettingsChanged(manager: manager) }
         case .modelProfile(let manager):
             if isHub, Self.assistantSettingsConcerns(eventManager: manager, shownManager: assistantManagerID,
