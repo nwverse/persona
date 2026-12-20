@@ -65,6 +65,8 @@ type Machine struct {
 	// desktop, desktopAt: the same for a Linux or Windows computer's VNC (desktop.status, the screen-share module; desktop.go).
 	desktop   *proto.Desktop
 	desktopAt time.Time
+	// screenHelper: the Persona Screen install state for a Windows computer (desktop_helper.go).
+	screenHelper *screenHelperInstall
 	// streams are the manager's streams to its node (portStreams).
 	streams *streams.Mux
 	// noLockMu and cursorMu send computer.nolock and computer.cursor to the node one at a time (tellNoLock,
@@ -108,6 +110,16 @@ func (m *Machine) isOnline() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.online
+}
+
+// screenHelperReconnected clears the screen helper's retry state (desktop_helper.go) when the computer comes back
+// online: a new connection gets a new try, as the manual install does.
+func (m *Machine) screenHelperReconnected() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if st := m.screenHelper; st != nil && (st.State == "failed" || st.State == "unavailable") {
+		st.Attempts, st.NextTry, st.State, st.Err = 0, time.Time{}, "", ""
+	}
 }
 
 // mcpWaitCapable is the target node's authenticated handshake promise to preserve call_id through a nested elicitation.
@@ -199,13 +211,18 @@ func (h *Manager) machinesNow() []*Machine {
 			m.listed.Store(&cfg)
 		}
 		m.mu.Lock()
+		wasOnline, hadPeer := m.online, m.peer != nil
 		m.info, m.online = h.switchedInfo(d.Info), d.Online
 		if d.Reachable {
 			m.peer = devicesPeer{d: h.opts.Devices, id: d.ID}
 		} else {
 			m.peer = nil
 		}
+		back := (!wasOnline && m.online) || (!hadPeer && m.peer != nil)
 		m.mu.Unlock()
+		if back {
+			m.screenHelperReconnected()
+		}
 		if !d.Online {
 			h.cancelIPhoneFollowup(d.ID)
 		}
