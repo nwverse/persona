@@ -12,7 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/node/agyresume"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -639,9 +638,6 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 func (n *Node) agyResumeObserve(h *runtimeConn, l []proto.Session) {
 	if h.agent() != agyAgent || h.isDaemon() {
 		return
-	}
-	if n.agyResume == nil {
-		n.agyResume = agyresume.NewTracker(agyresume.DefaultOptions())
 	}
 	n.agyResume.Observe(h.serial, l, n.stopCause, func(id string) error {
 		p, _ := json.Marshal(map[string]any{"session_id": id})

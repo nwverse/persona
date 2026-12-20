@@ -91,13 +91,19 @@ type state struct {
 	attempts int
 }
 
+// maxTrackedSerials bounds retained connection generations when the node
+// root cannot hook connection close; serials are process-unique and small.
+const maxTrackedSerials = 64
+
 // Tracker keeps per-connection/per-conversation attempt state. A fresh runtime
 // connection uses a fresh serial, so a reconnect may try again; closing a
-// connection drops its entries via ForgetSerial.
+// connection drops its entries via ForgetSerial. The zero value is usable with
+// the default production options.
 type Tracker struct {
-	opts Options
-	mu   sync.Mutex
-	m    map[string]*state
+	opts    Options
+	mu      sync.Mutex
+	m       map[string]*state
+	serials []int
 	// start launches the bounded retry loop. Tests inject a synchronous or
 	// controlled runner; production wires the node's runtimeHandle call.
 	start func(key, id string, st *state, send SendNow, opts Options)
@@ -105,15 +111,27 @@ type Tracker struct {
 
 // NewTracker builds a tracker with the default production loop.
 func NewTracker(opts Options) *Tracker {
-	if opts.MaxAttempts <= 0 {
-		opts = DefaultOptions()
-	}
-	if len(opts.Backoff) == 0 {
-		opts.Backoff = DefaultOptions().Backoff
-	}
-	t := &Tracker{opts: opts, m: map[string]*state{}}
+	t := &Tracker{opts: normalizeOptions(opts), m: map[string]*state{}}
 	t.start = t.run
 	return t
+}
+
+func normalizeOptions(opts Options) Options {
+	d := DefaultOptions()
+	if opts.MaxAttempts <= 0 {
+		opts.MaxAttempts = d.MaxAttempts
+	}
+	if len(opts.Backoff) == 0 {
+		opts.Backoff = d.Backoff
+	}
+	return opts
+}
+
+func (t *Tracker) options() Options {
+	if t.opts.MaxAttempts > 0 && len(t.opts.Backoff) > 0 {
+		return t.opts
+	}
+	return normalizeOptions(t.opts)
 }
 
 // Key namespaces one conversation under one runtime connection serial.
@@ -139,6 +157,10 @@ func (t *Tracker) Observe(serial int, rows []proto.Session, stopCauseOf func(str
 		}
 		key := Key(serial, s.SessionID)
 		t.mu.Lock()
+		if t.m == nil {
+			t.m = map[string]*state{}
+		}
+		t.trackSerialLocked(serial)
 		st := t.m[key]
 		if st == nil {
 			st = &state{}
@@ -150,9 +172,12 @@ func (t *Tracker) Observe(serial int, rows []proto.Session, stopCauseOf func(str
 		}
 		st.inFlight = true
 		st.attempts++
+		opts := t.options()
 		t.mu.Unlock()
 		if t.start != nil {
-			t.start(key, s.SessionID, st, send, t.opts)
+			t.start(key, s.SessionID, st, send, opts)
+		} else {
+			t.run(key, s.SessionID, st, send, opts)
 		}
 	}
 }
@@ -164,12 +189,37 @@ func (t *Tracker) ForgetSerial(serial int) {
 	}
 	prefix := itoa(serial) + ":"
 	t.mu.Lock()
+	t.forgetSerialLocked(serial, prefix)
+	t.mu.Unlock()
+}
+
+func (t *Tracker) trackSerialLocked(serial int) {
+	for _, seen := range t.serials {
+		if seen == serial {
+			return
+		}
+	}
+	t.serials = append(t.serials, serial)
+	if len(t.serials) <= maxTrackedSerials {
+		return
+	}
+	oldest := t.serials[0]
+	t.serials = t.serials[1:]
+	t.forgetSerialLocked(oldest, itoa(oldest)+":")
+}
+
+func (t *Tracker) forgetSerialLocked(serial int, prefix string) {
 	for key := range t.m {
 		if hasPrefix(key, prefix) {
 			delete(t.m, key)
 		}
 	}
-	t.mu.Unlock()
+	for i, seen := range t.serials {
+		if seen == serial {
+			t.serials = append(t.serials[:i], t.serials[i+1:]...)
+			break
+		}
+	}
 }
 
 // Reset clears all state (tests).
