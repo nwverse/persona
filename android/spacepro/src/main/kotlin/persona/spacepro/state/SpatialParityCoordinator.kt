@@ -662,7 +662,10 @@ internal class SpatialParityCoordinator(
         var existedInMain = false
         var existedInHistory = false
         synchronized(hubStorageLock) {
-            if (itemId in state.value.mutatingInboxIds) return
+            if (itemId in state.value.mutatingInboxIds ||
+                itemId in state.value.inboxWorkbench.actingItemIds ||
+                state.value.inboxWorkbench.bulkRunning
+            ) return
             hubGen = currentGenLocked()
             inbox = activeInboxTransportLocked()
             isDemo = activeDemoHubLocked() != null && state.value.workspaceMode == WorkspaceMode.Demo

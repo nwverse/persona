@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -46,7 +47,9 @@ import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import persona.spacepro.R
 import persona.spacepro.state.InboxItemSummary
+import persona.spacepro.state.SpatialInboxModel
 import persona.spacepro.state.SpatialInboxThreadState
+import persona.spacepro.state.SpatialInboxWorkbenchState
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -56,6 +59,8 @@ internal fun SpatialInboxWorkbench(
     doneHistoryLoading: Boolean,
     threadsByItemId: Map<String, SpatialInboxThreadState>,
     mutatingIds: Set<String>,
+    inboxState: SpatialInboxWorkbenchState = SpatialInboxWorkbenchState(),
+    deepCallbacks: InboxDeepCallbacks = InboxDeepCallbacks(),
     badge: String?,
     loading: Boolean,
     canOpenWeb: Boolean,
@@ -80,12 +85,30 @@ internal fun SpatialInboxWorkbench(
             items + doneHistory.filter { it.id !in seen }
         }
     }
-    val visible = remember(mergedItems, filter) { SpatialWorkbenchModel.filterInbox(mergedItems, filter) }
+    val folders = remember(inboxState.folders, mergedItems) {
+        SpatialInboxModel.mergedFolders(inboxState.folders, mergedItems)
+    }
+    val statusFiltered = remember(mergedItems, filter) { SpatialWorkbenchModel.filterInbox(mergedItems, filter) }
+    val visible = remember(statusFiltered, inboxState.folderFilter) {
+        SpatialInboxModel.filterByFolder(statusFiltered, inboxState.folderFilter)
+    }
+    val openVisibleIds = remember(visible) {
+        visible.asSequence().filterNot { it.done }.map { it.id }.toList()
+    }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(Unit) {
+        deepCallbacks.onLoadFolders(false)
+    }
 
     LaunchedEffect(filter) {
         if (filter == InboxWorkbenchFilter.Done) {
             onLoadDoneHistory()
         }
+    }
+
+    LaunchedEffect(filter, inboxState.folderFilter) {
+        listState.scrollToItem(0)
     }
 
     Column(
@@ -106,19 +129,44 @@ internal fun SpatialInboxWorkbench(
                     stringResource(R.string.spacepro_inbox_filter_all) to (filter == InboxWorkbenchFilter.All),
                 ),
                 onSelectIndex = { idx ->
-                    filter = when (idx) {
+                    val next = when (idx) {
                         0 -> InboxWorkbenchFilter.Open
                         1 -> InboxWorkbenchFilter.Done
                         else -> InboxWorkbenchFilter.All
                     }
+                    if (next != filter) {
+                        filter = next
+                        val fb = inboxState.feedback
+                        if (fb != null && !fb.isError && fb.undoToken == null) {
+                            deepCallbacks.onDismissFeedback()
+                        }
+                    }
                 },
+            )
+        }
+
+        SpatialInboxHeaderControls(
+            inboxState = inboxState,
+            folders = folders,
+            openVisibleIds = openVisibleIds,
+            filter = filter,
+            callbacks = deepCallbacks,
+        )
+
+        inboxState.feedback?.let { fb ->
+            SpatialInboxFeedbackBanner(
+                feedback = fb,
+                bulkRunning = inboxState.bulkRunning,
+                onUndo = deepCallbacks.onUndoBulk,
+                onDismiss = deepCallbacks.onDismissFeedback,
             )
         }
 
         if (visible.isEmpty()) {
             WorkbenchEmptyCard(
                 message = stringResource(
-                    if (filter == InboxWorkbenchFilter.Done) R.string.spacepro_inbox_empty_done
+                    if (inboxState.folderFilter.isNotEmpty()) R.string.spacepro_inbox_empty_folder
+                    else if (filter == InboxWorkbenchFilter.Done) R.string.spacepro_inbox_empty_done
                     else R.string.spacepro_inbox_empty_open,
                 ),
             )
@@ -129,14 +177,16 @@ internal fun SpatialInboxWorkbench(
         val collapsedLabel = stringResource(R.string.spacepro_state_collapsed)
 
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(bottom = 84.dp),
+            contentPadding = PaddingValues(bottom = 140.dp),
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
         ) {
             items(visible, key = { it.id }) { item ->
-                val busy = item.id in mutatingIds
+                val busy = item.id in mutatingIds || item.id in inboxState.actingItemIds || inboxState.bulkRunning
                 val expanded = expandedId == item.id
                 val thread = threadsByItemId[item.id]
+                val draftState = inboxState.draftsByItemId[item.id]
                 val toggleExpanded: () -> Unit = {
                     val willExpand = expandedId != item.id
                     expandedId = if (willExpand) item.id else null
@@ -200,6 +250,7 @@ internal fun SpatialInboxWorkbench(
                                     if (item.done) R.string.spacepro_inbox_reopen else R.string.spacepro_inbox_mark_done,
                                 ),
                                 style = spatialMetaStyle(),
+                                color = palette.primaryInk,
                                 maxLines = 1,
                             )
                         }
@@ -247,6 +298,12 @@ internal fun SpatialInboxWorkbench(
                         if (item.unread && !item.done) {
                             WorkbenchTag(stringResource(R.string.spacepro_inbox_unread), palette.positiveText)
                         }
+                        item.folder?.takeIf(String::isNotBlank)?.let { folderPath ->
+                            WorkbenchTag(folderPath, palette.accent)
+                        }
+                        if (item.suggestion != null && !item.done) {
+                            WorkbenchTag(stringResource(R.string.spacepro_inbox_sug_badge), palette.workingText)
+                        }
                         when (item.threadState) {
                             "merged" -> WorkbenchTag(stringResource(R.string.spacepro_inbox_thread_merged), palette.positiveText)
                             "closed" -> WorkbenchTag(stringResource(R.string.spacepro_inbox_thread_closed), PicoTheme.colorScheme.labelSecondary)
@@ -259,6 +316,15 @@ internal fun SpatialInboxWorkbench(
                     }
 
                     if (expanded) {
+                        var appliedDraftEpoch by remember(item.id) { mutableStateOf(draftState?.draftEpoch ?: 0L) }
+                        LaunchedEffect(item.id, draftState?.draftEpoch) {
+                            val epoch = draftState?.draftEpoch ?: 0L
+                            val generated = draftState?.generatedDraft
+                            if (epoch > appliedDraftEpoch && !generated.isNullOrBlank()) {
+                                appliedDraftEpoch = epoch
+                                replyDraft = generated
+                            }
+                        }
                         LaunchedEffect(item.id, thread?.failedReplyText) {
                             val failedDraft = thread?.failedReplyText
                             if (!failedDraft.isNullOrBlank() && replyDraft.isBlank()) {
@@ -274,6 +340,24 @@ internal fun SpatialInboxWorkbench(
                                 .padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
+                            val activeSuggestion = item.suggestion?.takeIf { !item.done }
+                            if (activeSuggestion != null) {
+                                SpatialInboxSuggestionCard(
+                                    item = item,
+                                    suggestion = activeSuggestion,
+                                    busy = busy,
+                                    callbacks = deepCallbacks,
+                                )
+                            }
+                            SpatialInboxItemDeepControls(
+                                item = item,
+                                busy = busy,
+                                draftState = draftState,
+                                folders = folders,
+                                personalTodoSections = inboxState.personalTodoSections,
+                                actionEpoch = inboxState.actionEpoch,
+                                callbacks = deepCallbacks,
+                            )
                             if (thread?.loading == true && thread.messages.isEmpty()) {
                                 Text(
                                     text = stringResource(R.string.spacepro_inbox_thread_loading),
@@ -393,6 +477,7 @@ internal fun SpatialInboxWorkbench(
                                     Text(
                                         text = stringResource(R.string.spacepro_send),
                                         style = spatialMetaStyle(),
+                                        color = if (canSendReply) Color.White else palette.primaryInk,
                                         maxLines = 1,
                                     )
                                 }
