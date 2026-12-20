@@ -24,9 +24,9 @@ export default class PersonaRemoteNotificationAbility extends RemoteNotification
     remoteNotificationInfo: pushCommon.RemoteNotificationInfo
   ): Promise<pushCommon.RemoteNotificationContent> {
     const parsed = parsePushPayload('DEFAULT', remoteNotificationInfo);
-    // Silent invalidations must never render a visible lock-screen notification.
+    // Oversized payloads and silent invalidations must never render a visible lock-screen notification.
     // PushKit delivers true background syncs through the BACKGROUND channel lifecycle.
-    if (parsed.actionKind === 'silent_invalidate' || parsed.silent === true) {
+    if (parsed.oversized === true || parsed.actionKind === 'silent_invalidate' || parsed.silent === true) {
       return {} as pushCommon.RemoteNotificationContent;
     }
     const fallbackTitle = this.readLocalizedString('push_remote_notification_title', 'Persona');

@@ -131,12 +131,24 @@ class NativeHealthSyncController {
   private memoryStore: Map<string, string> = new Map();
   private lastSnapshotRefreshByScope: Map<string, number> = new Map();
   private scopeWriteQueues: Map<string, Promise<void>> = new Map();
+  private scopeDeletionGen: Map<string, number> = new Map();
+
+  private currentDeletionGen(normScope: string): number {
+    return this.scopeDeletionGen.get(normScope) || 0;
+  }
 
   private runSerializedForScope<T>(scope: string, task: () => Promise<T>): Promise<T> {
     const normScope = normalizeScope(scope);
     const prev = this.scopeWriteQueues.get(normScope) || Promise.resolve();
     const next = prev.then(task, task);
-    this.scopeWriteQueues.set(normScope, next.then((): void => {}, (): void => {}));
+    const tail = next.then((): void => {}, (): void => {});
+    this.scopeWriteQueues.set(normScope, tail);
+    // Prune settled queue tail only if it is still the active tail (Astra P3-R2-01).
+    tail.then((): void => {
+      if (this.scopeWriteQueues.get(normScope) === tail) {
+        this.scopeWriteQueues.delete(normScope);
+      }
+    });
     return next;
   }
 
@@ -232,23 +244,33 @@ class NativeHealthSyncController {
   resetMemoryCache(): void {
     this.memoryStore.clear();
     this.lastSnapshotRefreshByScope.clear();
-    this.scopeWriteQueues.clear();
+    // Do NOT clear scopeWriteQueues so in-flight writes never detach from serialization (Astra P1-R2-04).
   }
 
   async saveSummarySnapshot(
     backing: HealthSnapshotBacking | undefined,
     snapshot: HealthSummarySnapshot,
     scope: string = 'default',
-    repairClockSkew: boolean = false
+    repairClockSkew: boolean = false,
+    authoritativeRefresh: boolean = false,
+    expectedDeletionGen?: number
   ): Promise<void> {
     if (isDemoHealthScope(scope)) return;
     const normScope = normalizeScope(scope);
+    const capturedGen = expectedDeletionGen !== undefined ? expectedDeletionGen : this.currentDeletionGen(normScope);
     await this.runSerializedForScope<void>(normScope, async (): Promise<void> => {
+      if (this.currentDeletionGen(normScope) !== capturedGen) return;
       const existing = await this.loadSummarySnapshot(backing, normScope);
-      const merged = mergeSummarySnapshots(existing, snapshot, repairClockSkew);
+      if (this.currentDeletionGen(normScope) !== capturedGen) return;
+      // Repair persisted future timestamps on authoritative refreshes even after a cold restart (Astra P2-R2-06).
+      const persistedSkew = authoritativeRefresh && existing !== undefined && existing.asOfMs > snapshot.asOfMs;
+      const shouldRepair = repairClockSkew || persistedSkew;
+      const merged = mergeSummarySnapshots(existing, snapshot, shouldRepair);
       const key = summaryKeyFor(normScope);
       await this.writeBacking(backing, key, JSON.stringify(merged));
-      this.lastSnapshotRefreshByScope.set(normScope, repairClockSkew ? snapshot.asOfMs : merged.asOfMs);
+      if (this.currentDeletionGen(normScope) === capturedGen) {
+        this.lastSnapshotRefreshByScope.set(normScope, shouldRepair ? snapshot.asOfMs : merged.asOfMs);
+      }
     });
   }
 
@@ -276,7 +298,12 @@ class NativeHealthSyncController {
     scope: string = 'default'
   ): Promise<void> {
     if (isDemoHealthScope(scope)) return;
-    await this.writeBacking(backing, watchedTypesKeyFor(scope), JSON.stringify(types));
+    const normScope = normalizeScope(scope);
+    const capturedGen = this.currentDeletionGen(normScope);
+    await this.runSerializedForScope<void>(normScope, async (): Promise<void> => {
+      if (this.currentDeletionGen(normScope) !== capturedGen) return;
+      await this.writeBacking(backing, watchedTypesKeyFor(normScope), JSON.stringify(types));
+    });
   }
 
   async loadWatchedTypes(
@@ -303,7 +330,9 @@ class NativeHealthSyncController {
   ): Promise<void> {
     if (isDemoHealthScope(scope)) return;
     const normScope = normalizeScope(scope);
+    const capturedGen = this.currentDeletionGen(normScope);
     await this.runSerializedForScope<void>(normScope, async (): Promise<void> => {
+      if (this.currentDeletionGen(normScope) !== capturedGen) return;
       const deduped = dedupeAndSortWatchedSamples(snapshot.samples);
       // Discard individually oversized records FIRST so valid older samples survive (Astra P3-05).
       const envelopeBudget = Math.max(0, HEALTH_SNAPSHOT_MAX_BYTES - 128);
@@ -352,7 +381,10 @@ class NativeHealthSyncController {
     typeName: string,
     scope: string = 'default'
   ): Promise<void> {
-    await this.removeBacking(backing, watchedSampleKeyFor(scope, typeName));
+    const normScope = normalizeScope(scope);
+    await this.runSerializedForScope<void>(normScope, async (): Promise<void> => {
+      await this.removeBacking(backing, watchedSampleKeyFor(normScope, typeName));
+    });
   }
 
   async clearScopeData(
@@ -360,13 +392,17 @@ class NativeHealthSyncController {
     scope: string
   ): Promise<void> {
     const normScope = normalizeScope(scope);
-    const watched = await this.loadWatchedTypes(backing, normScope);
-    for (let i = 0; i < watched.length; i++) {
-      await this.removeBacking(backing, watchedSampleKeyFor(normScope, watched[i]));
-    }
-    await this.removeBacking(backing, watchedTypesKeyFor(normScope));
-    await this.removeBacking(backing, summaryKeyFor(normScope));
-    this.lastSnapshotRefreshByScope.delete(normScope);
+    // Synchronously fence any in-flight save/refresh captured prior to deletion (Astra P1-R2-04).
+    this.scopeDeletionGen.set(normScope, this.currentDeletionGen(normScope) + 1);
+    await this.runSerializedForScope<void>(normScope, async (): Promise<void> => {
+      const watched = await this.loadWatchedTypes(backing, normScope);
+      for (let i = 0; i < watched.length; i++) {
+        await this.removeBacking(backing, watchedSampleKeyFor(normScope, watched[i]));
+      }
+      await this.removeBacking(backing, watchedTypesKeyFor(normScope));
+      await this.removeBacking(backing, summaryKeyFor(normScope));
+      this.lastSnapshotRefreshByScope.delete(normScope);
+    });
   }
 
   async refreshLockedSnapshotIfStale(
@@ -377,6 +413,7 @@ class NativeHealthSyncController {
   ): Promise<boolean> {
     if (!context || !this.isCapable() || isDemoHealthScope(scope)) return false;
     const normScope = normalizeScope(scope);
+    const capturedGen = this.currentDeletionGen(normScope);
     const lastMs = this.lastSnapshotRefreshByScope.get(normScope) || 0;
     if (!isHealthSnapshotRefreshDue(lastMs, nowMs, HEALTH_SNAPSHOT_REFRESH_MS)) {
       return false;
@@ -415,15 +452,18 @@ class NativeHealthSyncController {
         row['distance'] = Math.round(Math.min(MAX_DAILY_DISTANCE_METERS, prevDist + delta.distanceMeters) * 10) / 10;
         row['active_energy'] = Math.round(Math.min(MAX_DAILY_CALORIES_KCAL, prevEnergy + delta.caloriesKcal) * 10) / 10;
       }
+      if (this.currentDeletionGen(normScope) !== capturedGen) return false;
       const clockSkewDetected = lastMs > 0 && nowMs < lastMs;
       await this.saveSummarySnapshot(backing, {
         asOfMs: nowMs,
         windowDays: 90,
         metrics: ['steps', 'distance', 'active_energy'],
         rows: rows
-      }, normScope, clockSkewDetected);
-      this.lastSnapshotRefreshByScope.set(normScope, nowMs);
-      return true;
+      }, normScope, clockSkewDetected, true, capturedGen);
+      if (this.currentDeletionGen(normScope) === capturedGen) {
+        this.lastSnapshotRefreshByScope.set(normScope, nowMs);
+      }
+      return this.currentDeletionGen(normScope) === capturedGen;
     } catch (_) {
       return false;
     }

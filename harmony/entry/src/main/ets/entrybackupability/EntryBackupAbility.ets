@@ -1,4 +1,5 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { bundleManager } from '@kit.AbilityKit';
 import { BackupExtensionAbility, BundleVersion, fileIo } from '@kit.CoreFileKit';
 import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
@@ -36,6 +37,17 @@ interface StoreReadResult {
  * databases, recordings, attachments, or demo/health/widget caches, and never logs pref values.
  */
 export default class EntryBackupAbility extends BackupExtensionAbility {
+  private resolveInstalledVersionCode(): number {
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      const ver = info?.versionCode;
+      if (typeof ver === 'number' && Number.isInteger(ver) && ver > 0) {
+        return ver;
+      }
+    } catch (_) {}
+    return 0;
+  }
+
   private async readAllowlistedStores(): Promise<StoreReadResult> {
     const out: Record<string, Record<string, Object>> = {};
     let readOk = 0;
@@ -150,7 +162,7 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
         // Never overwrite a known-good manifest with a partial export (Astra P1-07).
         return buildBackupExtensionResultJson(-1, 'backup_read_incomplete');
       }
-      const exported = sanitizeBackupManifestForExport(readResult.stores, Date.now(), 0);
+      const exported = sanitizeBackupManifestForExport(readResult.stores, Date.now(), this.resolveInstalledVersionCode());
       this.writeFileAtomically(targetPath, tmpPath, exported.json);
       hilog.info(
         DOMAIN,
@@ -193,9 +205,10 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
               : 'manifest_read_error'
         );
       }
+      const installedVer = this.resolveInstalledVersionCode() || (bundleVersion?.code || 0);
       const validation = parseAndValidateBackupManifestForRestore(
         readResult.content,
-        bundleVersion?.code || 0,
+        installedVer,
         Date.now()
       );
       if (!validation.ok) {

@@ -46,6 +46,7 @@ export interface ParsedPushMessage {
   badgeNumber?: number;
   dedupeKey?: string;
   redacted?: boolean;
+  oversized?: boolean;
 }
 
 export interface PushKitCallbacks {
@@ -164,7 +165,8 @@ export function parsePushPayload(channel: PushChannelType, payload: pushCommon.P
     actionKind: intent.action,
     badgeNumber: badgeNumber,
     dedupeKey: dedupeKey || undefined,
-    redacted: (titleRedacted || bodyRedacted) ? true : undefined
+    redacted: (titleRedacted || bodyRedacted) ? true : undefined,
+    oversized: oversized ? true : undefined
   };
 }
 
@@ -346,6 +348,9 @@ export class NativePushKit {
     nowMs: number = Date.now()
   ): ParsedPushMessage {
     const parsed = parsePushPayload(channel, payload);
+    if (parsed.oversized === true) {
+      return parsed;
+    }
     if (parsed.dedupeKey) {
       const ttl = parsed.actionKind === 'silent_invalidate' && !parsed.messageId
         ? PUSH_SILENT_INV_TTL_MS

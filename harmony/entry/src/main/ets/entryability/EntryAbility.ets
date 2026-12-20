@@ -49,7 +49,7 @@ import type { ContinuousTaskKind } from '../platform/NativeBackgroundContinuity'
 import { nativePushKit } from '../platform/NativePushKit';
 import type { ParsedPushMessage } from '../platform/NativePushKit';
 import { PushInvalidationCoordinator } from '../core/PushNotificationPolicy';
-import type { PushInvalidationHost, PushInvalidationScope } from '../core/PushNotificationPolicy';
+import type { PushInvalidationHost, PushInvalidationOwner, PushInvalidationScope } from '../core/PushNotificationPolicy';
 import { deviceLook } from '../models/DeviceLook';
 import { NativeDictation } from '../platform/NativeDictation';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
@@ -176,6 +176,7 @@ export default class EntryAbility extends UIAbility {
       await cancelWorkSchedulerOnForget(hubId, context, shouldCancelWork);
       await nativeDesktopStatusBar.forgetProfile(hubId, activeId);
       await nativeFloatWindow.forgetProfile(hubId);
+      this.pushInvalidationCoordinator.clearOwner(hubId);
       if (typeof purgeShareHandoffsForHub === 'function') {
         await purgeShareHandoffsForHub(context, hubId, shouldCancelWork);
       }
@@ -673,7 +674,17 @@ export default class EntryAbility extends UIAbility {
     return {
       isActive: (): boolean => !this.destroyed && this.visible && !client.demo,
       isReady: (): boolean => client.ready && client.connected && typeof client.refresh === 'function',
-      runRefresh: async (_scope: PushInvalidationScope): Promise<boolean> => {
+      currentOwner: (): PushInvalidationOwner => {
+        const owner: PushInvalidationOwner = {
+          profile: client.profile?.id || '',
+          manager: client.profile?.manager || ''
+        };
+        return owner;
+      },
+      runRefresh: async (_scope: PushInvalidationScope, owner: PushInvalidationOwner): Promise<boolean> => {
+        if ((client.profile?.id || '') !== owner.profile || (client.profile?.manager || '') !== owner.manager) {
+          return false;
+        }
         try {
           await client.refresh(true);
           return true;
@@ -704,8 +715,11 @@ export default class EntryAbility extends UIAbility {
           nativeWorkScheduler.flagReconcileNeededOnResume(this.context, 1, `push_invalidate:${scope}`).catch(() => {});
         }
       }
-      // Record pending refresh durably in the coalescing coordinator (survives offline, throttled, or failed refreshes).
-      this.pushInvalidationCoordinator.enqueue(scope, this.pushInvalidationHost());
+      // Record pending refresh durably per owner (survives offline, profile switch, throttling, or failures).
+      this.pushInvalidationCoordinator.enqueue(scope, this.pushInvalidationHost(), {
+        profile: message.profile,
+        manager: message.manager || client.profile?.manager || ''
+      });
       return;
     }
     if (message.machine && message.session && this.visible && client.ready) {

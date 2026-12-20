@@ -156,8 +156,16 @@ export function utf8ByteLength(text: string): number {
     if (code < 0x80) bytes += 1;
     else if (code < 0x800) bytes += 2;
     else if (code >= 0xd800 && code <= 0xdbff) {
-      bytes += 4;
-      i++;
+      if (i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i++;
+          continue;
+        }
+      }
+      // Unpaired high surrogate encodes as U+FFFD (3 bytes) in TextEncoder.
+      bytes += 3;
     } else {
       bytes += 3;
     }
@@ -176,11 +184,36 @@ export function sanitizePushRouteField(raw: string | undefined | null, maxLen: n
   return raw;
 }
 
+function validatePushQueryString(queryPart: string): boolean {
+  if (!queryPart) return true;
+  if (queryPart === '?') return true;
+  if (!queryPart.startsWith('?')) return false;
+  const seenKeys = new Set<string>();
+  const pairs = queryPart.slice(1).split('&');
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
+    if (!pair) continue;
+    const eq = pair.indexOf('=');
+    if (eq < 0) return false;
+    const k = decodePercentBounded(pair.slice(0, eq), 2).toLowerCase();
+    const v = decodePercentBounded(pair.slice(eq + 1), 2);
+    if (seenKeys.has(k)) return false;
+    seenKeys.add(k);
+    if (k === 'tab' || k === 'dest') {
+      if (!ALLOWED_OPEN_TABS.has(v.toLowerCase())) return false;
+    } else if (k === 'id' || k === 'session' || k === 'machine' || k === 'profile' || k === 'manager' || k === 'recording_id') {
+      if (!sanitizePushRouteField(v, 128)) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Validates push deep links strictly against an explicit allowlist of app routes
  * (`/meetings`, `/inbox`, `/todos`, `/sessions`, `/swarms`, `/agents`, `/overview`, `/health`)
- * or `persona://open` with an allowlisted `tab`/`dest`, rejecting `javascript:`, `data:`, `file:`,
- * `http:`, `https:`, protocol-relative `//`, traversal `..`, backslashes, and secrets.
+ * or `persona://open` with shared strict query validation and no fragments.
  */
 export function sanitizePushLink(raw: string | undefined | null): string {
   if (typeof raw !== 'string') return '';
@@ -192,6 +225,10 @@ export function sanitizePushLink(raw: string | undefined | null): string {
   if (ROUTE_FORBIDDEN_RE.test(decoded) || decoded.includes('..') || decoded.includes('\\')) {
     return '';
   }
+  // Consistent fragment policy: disallow fragments on push links (Reviewer B P2 / Astra P2-R2-03).
+  if (trimmed.includes('#') || decoded.includes('#')) {
+    return '';
+  }
   if (containsSensitivePushSecret(trimmed) || containsSensitivePushSecret(decoded)) {
     return '';
   }
@@ -199,13 +236,13 @@ export function sanitizePushLink(raw: string | undefined | null): string {
     if (trimmed.startsWith('//')) return '';
     if (SENSITIVE_QUERY_RE.test(trimmed) || SENSITIVE_QUERY_RE.test(decoded)) return '';
     const qIdx = trimmed.indexOf('?');
-    const hIdx = trimmed.indexOf('#');
-    let pathEnd = trimmed.length;
-    if (qIdx >= 0 && qIdx < pathEnd) pathEnd = qIdx;
-    if (hIdx >= 0 && hIdx < pathEnd) pathEnd = hIdx;
-    const rawPath = trimmed.slice(0, pathEnd);
+    const rawPath = qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed;
+    const queryPart = qIdx >= 0 ? trimmed.slice(qIdx) : '';
     const decodedPath = decodePercentBounded(rawPath, 4);
     if (!ALLOWED_PUSH_PATH_SET.has(rawPath) || !ALLOWED_PUSH_PATH_SET.has(decodedPath)) {
+      return '';
+    }
+    if (!validatePushQueryString(queryPart)) {
       return '';
     }
     return trimmed;
@@ -221,23 +258,8 @@ export function sanitizePushLink(raw: string | undefined | null): string {
       }
     }
     const queryPart = openMatch[2] || '';
-    if (queryPart.length > 1) {
-      const pairs = queryPart.slice(1).split('&');
-      for (let i = 0; i < pairs.length; i++) {
-        const pair = pairs[i];
-        if (!pair) continue;
-        const eq = pair.indexOf('=');
-        if (eq < 0) return '';
-        const k = decodePercentBounded(pair.slice(0, eq), 2).toLowerCase();
-        const v = decodePercentBounded(pair.slice(eq + 1), 2);
-        if (k === 'tab' || k === 'dest') {
-          if (!ALLOWED_OPEN_TABS.has(v.toLowerCase())) return '';
-        } else if (k === 'id' || k === 'session' || k === 'machine' || k === 'profile' || k === 'manager' || k === 'recording_id') {
-          if (!sanitizePushRouteField(v, 128)) return '';
-        } else {
-          return '';
-        }
-      }
+    if (!validatePushQueryString(queryPart)) {
+      return '';
     }
     return trimmed;
   }
@@ -361,28 +383,54 @@ export class PushDedupeCache {
 }
 
 export const PUSH_INVALIDATION_THROTTLE_MS: number = 3_000;
+export const PUSH_INVALIDATION_MAX_OWNERS: number = 16;
+export const PUSH_INVALIDATION_MAX_RETRIES: number = 3;
+
+export interface PushInvalidationOwner {
+  profile: string;
+  manager: string;
+}
 
 export interface PushInvalidationHost {
   isActive(): boolean;
   isReady(): boolean;
-  runRefresh(scope: PushInvalidationScope): Promise<boolean>;
+  currentOwner(): PushInvalidationOwner;
+  runRefresh(scope: PushInvalidationScope, owner: PushInvalidationOwner): Promise<boolean>;
   nowMs?: () => number;
   scheduleTimer?: (cb: () => void, delayMs: number) => number;
   cancelTimer?: (handle: number) => void;
 }
 
+interface PendingInvalidationEntry {
+  profile: string;
+  manager: string;
+  scope: PushInvalidationScope;
+  failureCount: number;
+  dirtyDuringFlight: boolean;
+}
+
+function ownerKeyOf(owner: PushInvalidationOwner): string {
+  const p = (owner.profile || '').trim();
+  const m = (owner.manager || '').trim();
+  return p ? `${p}\u0000${m}` : '';
+}
+
+function mergeInvalidationScope(prev: PushInvalidationScope, next: PushInvalidationScope): PushInvalidationScope {
+  if (!prev || next === 'all' || !next) return next || 'all';
+  if (prev !== next) return 'all';
+  return prev;
+}
+
 /**
- * Coalescing silent-invalidation coordinator (Astra P1-06):
- * - Records pending invalidation BEFORE attempting execution.
- * - Survives disconnected/initializing state, foreground throttling, and failed refreshes.
- * - Schedules a trailing timer inside the throttle window.
- * - Clears `pending` ONLY after `runRefresh()` resolves `true`.
+ * Owner-scoped coalescing silent-invalidation coordinator (Astra P1-R2-01, Reviewer B P2):
+ * - Keys pending invalidations by `(profile, manager)` so switching Hubs never consumes or leaks another Hub's work.
+ * - Revalidates owner identity before calling `runRefresh()` AND before clearing pending state.
+ * - Schedules bounded exponential retries (`3s`, `6s`, `12s`) on transient failures/rejections.
  */
 export class PushInvalidationCoordinator {
-  private pending: boolean = false;
-  private pendingScope: PushInvalidationScope = '';
+  private readonly pendingByOwner: Map<string, PendingInvalidationEntry> = new Map<string, PendingInvalidationEntry>();
   private inFlight: boolean = false;
-  private dirtyDuringFlight: boolean = false;
+  private inFlightOwnerKey: string = '';
   private lastStartedAtMs: number = 0;
   private timerHandle: number = -1;
   private readonly throttleMs: number;
@@ -392,19 +440,18 @@ export class PushInvalidationCoordinator {
   }
 
   get hasPending(): boolean {
-    return this.pending;
+    return this.pendingByOwner.size > 0;
   }
 
-  get currentScope(): PushInvalidationScope {
-    return this.pendingScope;
+  hasPendingFor(owner: PushInvalidationOwner): boolean {
+    const key = ownerKeyOf(owner);
+    return key ? this.pendingByOwner.has(key) : false;
   }
 
-  private mergeScope(next: PushInvalidationScope): void {
-    if (!this.pendingScope || next === 'all' || !next) {
-      this.pendingScope = next || 'all';
-    } else if (this.pendingScope !== next) {
-      this.pendingScope = 'all';
-    }
+  currentScopeFor(owner: PushInvalidationOwner): PushInvalidationScope {
+    const key = ownerKeyOf(owner);
+    if (!key) return '';
+    return this.pendingByOwner.get(key)?.scope || '';
   }
 
   private now(host: PushInvalidationHost): number {
@@ -422,63 +469,140 @@ export class PushInvalidationCoordinator {
     }
   }
 
-  enqueue(scope: PushInvalidationScope, host: PushInvalidationHost): void {
-    this.pending = true;
-    this.mergeScope(scope);
-    if (this.inFlight) {
-      this.dirtyDuringFlight = true;
-      return;
+  private scheduleTrailing(host: PushInvalidationHost, delayMs: number): void {
+    if (this.timerHandle !== -1) return;
+    const delay = Math.max(1, Math.floor(delayMs));
+    const cb = (): void => {
+      this.timerHandle = -1;
+      this.flush(host);
+    };
+    this.timerHandle = host.scheduleTimer
+      ? host.scheduleTimer(cb, delay)
+      : (setTimeout(cb, delay) as Object as number);
+  }
+
+  enqueue(scope: PushInvalidationScope, host: PushInvalidationHost, owner?: PushInvalidationOwner): void {
+    const resolvedOwner = owner || host.currentOwner();
+    const key = ownerKeyOf(resolvedOwner);
+    if (!key) return;
+    const existing = this.pendingByOwner.get(key);
+    if (existing) {
+      existing.scope = mergeInvalidationScope(existing.scope, scope);
+      if (this.inFlight && this.inFlightOwnerKey === key) {
+        existing.dirtyDuringFlight = true;
+      }
+    } else {
+      while (this.pendingByOwner.size >= PUSH_INVALIDATION_MAX_OWNERS) {
+        const oldest = this.pendingByOwner.keys().next();
+        if (oldest.done) break;
+        this.pendingByOwner.delete(oldest.value);
+      }
+      this.pendingByOwner.set(key, {
+        profile: resolvedOwner.profile,
+        manager: resolvedOwner.manager,
+        scope: scope || 'all',
+        failureCount: 0,
+        dirtyDuringFlight: this.inFlight && this.inFlightOwnerKey === key
+      });
     }
     this.flush(host);
   }
 
   flush(host: PushInvalidationHost): void {
-    if (!this.pending || this.inFlight) return;
+    if (this.inFlight) return;
     if (!host.isActive() || !host.isReady()) return;
+    const curOwner = host.currentOwner();
+    const key = ownerKeyOf(curOwner);
+    if (!key) return;
+    const entry = this.pendingByOwner.get(key);
+    if (!entry) return;
     const nowMs = this.now(host);
     if (this.lastStartedAtMs > 0 && nowMs >= this.lastStartedAtMs) {
       const elapsed = nowMs - this.lastStartedAtMs;
       if (elapsed < this.throttleMs) {
-        if (this.timerHandle === -1) {
-          const delay = Math.max(1, this.throttleMs - elapsed);
-          const cb = (): void => {
-            this.timerHandle = -1;
-            this.flush(host);
-          };
-          this.timerHandle = host.scheduleTimer
-            ? host.scheduleTimer(cb, delay)
-            : (setTimeout(cb, delay) as Object as number);
-        }
+        this.scheduleTrailing(host, this.throttleMs - elapsed);
         return;
       }
     }
     this.clearTrailing(host);
     this.inFlight = true;
-    this.dirtyDuringFlight = false;
+    this.inFlightOwnerKey = key;
     this.lastStartedAtMs = nowMs;
-    const runScope = this.pendingScope || 'all';
+    entry.dirtyDuringFlight = false;
+    const runScope = entry.scope || 'all';
+    const runOwner: PushInvalidationOwner = { profile: entry.profile, manager: entry.manager };
+    const handleFailure = (): void => {
+      this.inFlight = false;
+      this.inFlightOwnerKey = '';
+      const latest = this.pendingByOwner.get(key);
+      if (!latest) {
+        this.flush(host);
+        return;
+      }
+      const stillSameOwner = ownerKeyOf(host.currentOwner()) === key;
+      if (!stillSameOwner) {
+        this.flush(host);
+        return;
+      }
+      latest.failureCount++;
+      if (latest.failureCount <= PUSH_INVALIDATION_MAX_RETRIES && host.isActive()) {
+        const backoff = this.throttleMs * Math.pow(2, latest.failureCount - 1);
+        this.scheduleTrailing(host, Math.max(1, backoff));
+      }
+    };
     Promise.resolve()
-      .then((): Promise<boolean> => host.runRefresh(runScope))
+      .then((): Promise<boolean> => {
+        if (ownerKeyOf(host.currentOwner()) !== key) {
+          return Promise.resolve(false);
+        }
+        return host.runRefresh(runScope, runOwner);
+      })
       .then(
         (ok: boolean): void => {
           this.inFlight = false;
-          if (ok && !this.dirtyDuringFlight) {
-            this.pending = false;
-            this.pendingScope = '';
-          } else if (this.dirtyDuringFlight) {
+          this.inFlightOwnerKey = '';
+          const latest = this.pendingByOwner.get(key);
+          if (!latest) {
+            this.flush(host);
+            return;
+          }
+          const stillSameOwner = ownerKeyOf(host.currentOwner()) === key;
+          if (ok && stillSameOwner && !latest.dirtyDuringFlight) {
+            this.pendingByOwner.delete(key);
+          } else if (ok && stillSameOwner && latest.dirtyDuringFlight) {
+            latest.failureCount = 0;
+            this.flush(host);
+          } else if (!ok && stillSameOwner) {
+            latest.failureCount++;
+            if (latest.failureCount <= PUSH_INVALIDATION_MAX_RETRIES && host.isActive()) {
+              const backoff = this.throttleMs * Math.pow(2, latest.failureCount - 1);
+              this.scheduleTrailing(host, Math.max(1, backoff));
+            }
+          } else if (!stillSameOwner) {
             this.flush(host);
           }
         },
         (): void => {
-          this.inFlight = false;
+          handleFailure();
         }
       );
   }
 
+  clearOwner(profile: string): void {
+    const target = (profile || '').trim();
+    if (!target) return;
+    for (const key of Array.from(this.pendingByOwner.keys())) {
+      const entry = this.pendingByOwner.get(key);
+      if (entry && entry.profile === target) {
+        this.pendingByOwner.delete(key);
+      }
+    }
+  }
+
   dispose(host: PushInvalidationHost): void {
     this.clearTrailing(host);
-    this.pending = false;
-    this.pendingScope = '';
-    this.dirtyDuringFlight = false;
+    this.pendingByOwner.clear();
+    this.inFlight = false;
+    this.inFlightOwnerKey = '';
   }
 }

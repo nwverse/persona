@@ -170,12 +170,16 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
     }
   }
 
-  private async recordFailureBestEffort(nowMs: number, reason: string): Promise<void> {
+  private async recordFailureBestEffort(generation: number, nowMs: number, reason: string): Promise<void> {
+    if (this.isStaleRun(generation)) return;
     try {
       await widgetSharedStore.update<void>(
         this.context,
         [WIDGET_STORE_BG_HEALTH_KEY],
         (current: Record<string, string>): WidgetStoreMutation<void> => {
+          if (this.isStaleRun(generation)) {
+            return { writes: {}, result: undefined };
+          }
           const latest = parseWorkSchedulerHealth(current[WIDGET_STORE_BG_HEALTH_KEY] || '');
           const next = recordWorkSchedulerOutcome(latest, {
             nowMs: nowMs,
@@ -219,26 +223,49 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
         this.context,
         readKeys,
         (current: Record<string, string>): WidgetStoreMutation<BackgroundMaintenanceSnapshot> => {
+          // Transaction-level generation check prevents queued stale runs from writing (Astra P2-R2-01).
+          if (this.isStaleRun(generation)) {
+            return {
+              writes: {},
+              result: {
+                skipped: true,
+                health: parseWorkSchedulerHealth(current[WIDGET_STORE_BG_HEALTH_KEY] || ''),
+                legacyRaw: '',
+                updatedCards: parseWidgetCardsSnapshot(current[WIDGET_STORE_CARDS_KEY] || ''),
+                formIds: [],
+                dims: {},
+                names: {},
+                needsDelivery: false
+              }
+            };
+          }
           const cardsSnapshot = parseWidgetCardsSnapshot(current[WIDGET_STORE_CARDS_KEY] || '');
           const pendingToggles = parsePendingTodoToggles(current[WIDGET_STORE_PENDING_TOGGLES_KEY] || '');
           const prevHealth = parseWorkSchedulerHealth(current[WIDGET_STORE_BG_HEALTH_KEY] || '');
           const rolledCards = reconcileWidgetMeetingAtTime(cardsSnapshot, nowMs);
+          // Occurrence-aware rollover detection (Astra P2-R2-04).
           const meetingNeedsRollover = rolledCards !== cardsSnapshot && (
             rolledCards.nextMeetingPhase !== cardsSnapshot.nextMeetingPhase ||
-            rolledCards.nextMeetingId !== cardsSnapshot.nextMeetingId
+            rolledCards.nextMeetingId !== cardsSnapshot.nextMeetingId ||
+            rolledCards.nextMeetingStartsAtMs !== cardsSnapshot.nextMeetingStartsAtMs ||
+            rolledCards.nextMeetingEndsAtMs !== cardsSnapshot.nextMeetingEndsAtMs ||
+            rolledCards.nextMeetingRedacted !== cardsSnapshot.nextMeetingRedacted
           );
-          const reconcileTotal = unknownMutationsCount + pendingToggles.length;
+          // Conservative reconciliation on truncated scans (Astra P1-R2-03).
+          const reconcileTotal = scanResult.truncated
+            ? Math.max(1, unknownMutationsCount + pendingToggles.length)
+            : (unknownMutationsCount + pendingToggles.length);
           const needsDelivery = meetingNeedsRollover || reconcileTotal > 0 || prevHealth.pendingDelivery === true;
           const skip = shouldSkipBackgroundRefresh({
             lastSuccessAt: prevHealth.lastSuccessAt,
             nowMs: nowMs,
             hasPendingToggles: pendingToggles.length > 0,
-            hasPendingReconcile: reconcileTotal > 0,
+            hasPendingReconcile: reconcileTotal > 0 || scanResult.truncated,
             meetingNeedsRollover: meetingNeedsRollover,
             pendingDelivery: prevHealth.pendingDelivery === true
           });
 
-          if (skip && scanResult.ok) {
+          if (skip && scanResult.ok && !scanResult.truncated) {
             const skippedHealth = recordWorkSchedulerOutcome(prevHealth, {
               nowMs: nowMs,
               ok: true,
@@ -277,7 +304,11 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
             writes[WIDGET_STORE_RECONCILE_FLAG_KEY] = JSON.stringify({
               pendingCount: reconcileTotal,
               flaggedAt: nowMs,
-              reason: unknownMutationsCount > 0 ? 'unknown_mutations' : 'pending_widget_toggles'
+              reason: unknownMutationsCount > 0
+                ? 'unknown_mutations'
+                : scanResult.truncated
+                  ? 'scan_truncated'
+                  : 'pending_widget_toggles'
             });
           }
           if (needsDelivery) {
@@ -354,6 +385,9 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
           this.context,
           finalReadKeys,
           (current: Record<string, string>): WidgetStoreMutation<void> => {
+            if (this.isStaleRun(generation)) {
+              return { writes: {}, result: undefined };
+            }
             // Re-read latest health inside the transaction so concurrent updates/resets are never clobbered (Astra P2-08).
             const latestHealth = parseWorkSchedulerHealth(current[WIDGET_STORE_BG_HEALTH_KEY] || '');
             const nextHealth = recordWorkSchedulerOutcome(latestHealth, {
@@ -394,7 +428,7 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
       }
     } catch (_) {
       if (!this.isStaleRun(generation)) {
-        await this.recordFailureBestEffort(nowMs, 'prepare_failed');
+        await this.recordFailureBestEffort(generation, nowMs, 'prepare_failed');
       }
     }
     return refreshedForms;

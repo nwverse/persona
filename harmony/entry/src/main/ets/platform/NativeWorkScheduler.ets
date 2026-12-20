@@ -117,6 +117,7 @@ export function buildWidgetRefreshWorkInfo(
  */
 export class NativeWorkSchedulerController {
   private scheduled: boolean = false;
+  private scheduleGeneration: number = 0;
 
   get isScheduled(): boolean {
     return this.scheduled;
@@ -127,6 +128,7 @@ export class NativeWorkSchedulerController {
     cycleMs: number = DEFAULT_WORK_SCHEDULER_CYCLE_MS,
     options?: ScheduleRefreshOptions
   ): boolean {
+    this.scheduleGeneration++;
     if (!isWorkSchedulerSupported()) return false;
     const workInfo = buildWidgetRefreshWorkInfo(context, cycleMs, options);
     try {
@@ -141,26 +143,32 @@ export class NativeWorkSchedulerController {
   /**
    * Reads persisted scheduler health & pending work state before scheduling so production
    * background/cold-start calls automatically apply failure backoff and pending acceleration.
+   * Fenced by `scheduleGeneration` so concurrent `cancelPeriodicRefresh()` cannot be resurrected.
    */
   async scheduleAdaptiveRefresh(
     context: common.Context,
     options?: ScheduleRefreshOptions
   ): Promise<boolean> {
+    const gen = ++this.scheduleGeneration;
     const health = await this.readBackgroundHealth(context);
+    if (gen !== this.scheduleGeneration) return false;
     let hasPendingWork = options?.hasPendingWork === true || health.pendingDelivery === true;
     if (!hasPendingWork) {
       try {
         const flagRaw = await widgetSharedStore.get(context, WIDGET_STORE_RECONCILE_FLAG_KEY, WIDGET_STORE_NAME);
+        if (gen !== this.scheduleGeneration) return false;
         const flag = parseReconcileFlag(flagRaw);
         if (flag && flag.pendingCount > 0) hasPendingWork = true;
         if (!hasPendingWork) {
           const togglesRaw = await widgetSharedStore.get(context, WIDGET_STORE_PENDING_TOGGLES_KEY, WIDGET_STORE_NAME);
+          if (gen !== this.scheduleGeneration) return false;
           if (togglesRaw && togglesRaw.trim().length > 2 && togglesRaw.trim() !== '[]') {
             hasPendingWork = true;
           }
         }
       } catch (_) {}
     }
+    if (gen !== this.scheduleGeneration) return false;
     return this.schedulePeriodicRefresh(context, DEFAULT_WORK_SCHEDULER_CYCLE_MS, {
       consecutiveFailures: options?.consecutiveFailures !== undefined
         ? options.consecutiveFailures
@@ -173,6 +181,7 @@ export class NativeWorkSchedulerController {
   }
 
   cancelPeriodicRefresh(context: common.Context): boolean {
+    this.scheduleGeneration++;
     this.scheduled = false;
     if (!isWorkSchedulerSupported()) return false;
     const workInfo = buildWidgetRefreshWorkInfo(context);

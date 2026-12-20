@@ -171,8 +171,15 @@ function utf8ByteLength(text: string): number {
     if (code < 0x80) bytes += 1;
     else if (code < 0x800) bytes += 2;
     else if (code >= 0xd800 && code <= 0xdbff) {
-      bytes += 4;
-      i++;
+      if (i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i++;
+          continue;
+        }
+      }
+      bytes += 3;
     } else {
       bytes += 3;
     }
@@ -294,23 +301,25 @@ export function parseAndValidateBackupManifestForRestore(
   if (typeof version !== 'number' || !Number.isInteger(version) || version !== BACKUP_MANIFEST_VERSION) {
     return { ok: false, reason: 'unsupported_version', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
   }
-  if (Object.prototype.hasOwnProperty.call(root, 'createdAtMs')) {
-    const createdAt = root['createdAtMs'];
-    if (typeof createdAt !== 'number' || !Number.isFinite(createdAt) || createdAt < 0 || !Number.isInteger(createdAt)) {
-      return { ok: false, reason: 'invalid_created_at', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
-    }
-    if (Number.isFinite(nowMs) && nowMs > 0 && createdAt > nowMs + BACKUP_MAX_FUTURE_SKEW_MS) {
-      return { ok: false, reason: 'future_manifest_timestamp', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
-    }
+  if (!Object.prototype.hasOwnProperty.call(root, 'createdAtMs')) {
+    return { ok: false, reason: 'missing_created_at', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
   }
-  if (Object.prototype.hasOwnProperty.call(root, 'appVersionCode')) {
-    const appVer = root['appVersionCode'];
-    if (typeof appVer !== 'number' || !Number.isFinite(appVer) || appVer < 0 || !Number.isInteger(appVer)) {
-      return { ok: false, reason: 'invalid_app_version', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
-    }
-    if (typeof bundleVersionCode === 'number' && Number.isInteger(bundleVersionCode) && bundleVersionCode > 0 && appVer > bundleVersionCode) {
-      return { ok: false, reason: 'newer_app_version', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
-    }
+  const createdAt = root['createdAtMs'];
+  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt) || createdAt < 0 || !Number.isInteger(createdAt)) {
+    return { ok: false, reason: 'invalid_created_at', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
+  }
+  if (Number.isFinite(nowMs) && nowMs > 0 && createdAt > nowMs + BACKUP_MAX_FUTURE_SKEW_MS) {
+    return { ok: false, reason: 'future_manifest_timestamp', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
+  }
+  if (!Object.prototype.hasOwnProperty.call(root, 'appVersionCode')) {
+    return { ok: false, reason: 'missing_app_version', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
+  }
+  const appVer = root['appVersionCode'];
+  if (typeof appVer !== 'number' || !Number.isFinite(appVer) || appVer < 0 || !Number.isInteger(appVer)) {
+    return { ok: false, reason: 'invalid_app_version', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
+  }
+  if (typeof bundleVersionCode === 'number' && Number.isInteger(bundleVersionCode) && bundleVersionCode > 0 && appVer > bundleVersionCode) {
+    return { ok: false, reason: 'newer_app_version', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
   }
   const rawStores = root['stores'];
   if (!rawStores || typeof rawStores !== 'object' || Array.isArray(rawStores)) {
