@@ -219,6 +219,11 @@ func (ts *tasksState) firstClosedTurnLog(t *Todo, machine, session string, forma
 // already, agentSendNote.sent); any other turn leaves it closed, and its end makes nothing of it either (settleTurn
 // follows open tasks only). A turn that starts while such a send is still out waits for its answer (closedTurnHeld).
 func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow) {
+	ctx, leave, in := s.tasks.turns.judging.Track(ctx, "")
+	if !in {
+		return // stopped for good: the next service follows the turn (no reopening, no sends of more written)
+	}
+	defer leave()
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
 	t, ok := s.taskOf(ctx, mid, sid)

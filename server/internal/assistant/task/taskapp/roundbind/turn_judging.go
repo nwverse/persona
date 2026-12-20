@@ -20,6 +20,7 @@ type Judging struct {
 	done    chan struct{}                      // closed by Stop (Done)
 	ends    map[uint64]context.CancelCauseFunc // the contexts given out and not released yet: Stop ends them
 	last    uint64
+	observe func(error) // told each error of a write through Write (Observe)
 }
 
 // ErrStopped is the cause of the end of a context Stop ended (context.Cause).
@@ -148,16 +149,94 @@ func (j *Judging) Enter(todo string) bool {
 	return true
 }
 
-// Write is the gate of every store write of task supervision: once Stop was called it writes nothing and says
-// ErrStopped, whatever ctx the caller has. Until then write runs counted, so that Wait waits for it: a write begun
-// before the stop lands before the drain ends (half of a change is never left for the next service), none after it.
-// ctx is the caller's: a path that must not outlast the stop has one from Track, Go, Ctx or Detach.
+// Write is the gate of the store writes of task supervision sent through it, and of no others. The assistant sends
+// these: the turn ledger (assistant.task_turns, by WriteWhole), the round starts (assistant.task_rounds, by Gated), the
+// sends of more for accepted tasks (assistant.sends_out), the supervision rows (PutTodoSupervision, ReviewTodo and
+// LinkTodoReviewer, by GatedSupervision), the acceptance asks and their outside directions (assistant.acceptance), the
+// report stages (assistant.todo_stages) and the PR status claim kept with one, and the end of a receipt recheck
+// (CompleteDelayedWait). Other writes, some of task supervision's among them (its deduplication, holds and stalls
+// handled, review dismissals, close stops, outcome records, and a receipt recheck's persist, claim, reschedule and
+// release), do not go through it. Once Stop was called it writes nothing and says ErrStopped, whatever ctx the
+// caller has. Until then write runs counted, so that Wait waits for it: a write begun before the stop lands before
+// the drain ends (half of a change is never left for the next service), none after it. ctx is the caller's: a path
+// that must not outlast the stop has one from Track, Go, Ctx or Detach. A write's error is told to Observe's f too.
 func (j *Judging) Write(ctx context.Context, write func(context.Context) error) error {
 	if !j.Enter("") {
 		return ErrStopped
 	}
 	defer j.Add("", -1)
-	return write(ctx)
+	err := write(ctx)
+	if err != nil {
+		j.mu.Lock()
+		observe := j.observe
+		j.mu.Unlock()
+		if observe != nil {
+			observe(err)
+		}
+	}
+	return err
+}
+
+// Observe has f told each error of a write through Write (the manager's: a lost writer lease stops it).
+func (j *Judging) Observe(f func(error)) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.observe = f
+}
+
+// ErrStale is the error of a whole write over a revision other than the one read or written last (ReadWhole,
+// WriteWhole): another service wrote the setting since.
+var ErrStale = errors.New("written by another service since read here")
+
+// RevisionStore is a RoundStore that keeps a revision of each setting (the manager database).
+type RevisionStore interface {
+	SettingWithRevision(ctx context.Context, key string, out any) (int64, bool, error)
+	CompareSettingRevision(ctx context.Context, key string, expectedRev int64, value any) (int64, bool, error)
+}
+
+// ReadWhole reads setting key of st into out, with its revision when st keeps them (RevisionStore; else 0).
+func ReadWhole(ctx context.Context, st RoundStore, key string, out any) (rev int64, found bool, err error) {
+	if rs, ok := st.(RevisionStore); ok {
+		return rs.SettingWithRevision(ctx, key, out)
+	}
+	found, err = st.Setting(ctx, key, out)
+	return 0, found, err
+}
+
+// WriteWhole writes value whole as setting key of st, through Write: when st keeps revisions, only over *rev, the one
+// read or written last (else ErrStale, and nothing is written), and *rev is the new one once it is written.
+func (j *Judging) WriteWhole(ctx context.Context, st RoundStore, key string, rev *int64, value any) error {
+	return j.Write(ctx, func(ctx context.Context) error {
+		rs, ok := st.(RevisionStore)
+		if !ok {
+			return st.PutSetting(ctx, key, value)
+		}
+		next, saved, err := rs.CompareSettingRevision(ctx, key, *rev, value)
+		if err == nil && !saved {
+			return ErrStale
+		}
+		if saved {
+			*rev = next
+		}
+		return err
+	})
+}
+
+// Gated is st with its writes through Write (nil: nil); its reads are st's.
+func (j *Judging) Gated(st RoundStore) RoundStore {
+	if st == nil {
+		return nil
+	}
+	return gatedStore{st, j}
+}
+
+type gatedStore struct {
+	RoundStore
+	j *Judging
+}
+
+func (g gatedStore) PutSetting(ctx context.Context, key string, value any) error {
+	return g.j.Write(ctx, func(ctx context.Context) error { return g.RoundStore.PutSetting(ctx, key, value) })
 }
 
 // Go runs f on a goroutine of its own, counted as a turn end of task todo being handled, with ctx as Track gives it,

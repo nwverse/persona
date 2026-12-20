@@ -184,6 +184,7 @@ func (s *Service) drainInflight(timeout time.Duration) bool {
 		wg.Go(s.tasks.turns.recover.Wait)
 		wg.Go(func() { waitTaskTimers(s) }) // the receipt rechecks and settle timers under way, once stopTasks disarmed them
 		wg.Go(s.approvals.Sends.Stop)       // approval results under way, and no new ones: the next manager delivers those
+		wg.Go(s.tasks.outcomeRuns.Wait)     // the outcomes, lessons and worker memories being recorded (tasks.outcomeRuns)
 		wg.Wait()
 		close(done)
 	}()

@@ -302,6 +302,7 @@ type turnsState struct {
 	mu     sync.Mutex
 	loaded bool
 	doc    taskTurnsDoc
+	rev    int64 // the ledger's revision as read or written here last (settingRevisionCAS): none is written over another
 	// again: the judgment on the ledger is being put back (turnAgain): the signal it raises is the one told already.
 	again map[string]bool
 	// looked and retry are per task/recipient: one unreadable transcript must not hold up a peer.
@@ -445,11 +446,11 @@ func (s *Service) turnsLoadLocked(ctx context.Context, persistFresh bool) bool {
 	if b.loaded {
 		return true
 	}
-	doc, fresh := taskTurnsDoc{}, true
+	doc, fresh, rev := taskTurnsDoc{}, true, int64(0)
 	st := s.store()
 	if st != nil {
-		found, err := st.Setting(ctx, taskTurnsKey, &doc)
-		if err != nil {
+		found, err := false, error(nil)
+		if rev, found, err = roundbind.ReadWhole(ctx, st, taskTurnsKey, &doc); err != nil {
 			s.logf("task turns: %v", err)
 			return false
 		}
@@ -467,31 +468,35 @@ func (s *Service) turnsLoadLocked(ctx context.Context, persistFresh bool) bool {
 			doc.Turns[id] = e
 		}
 	}
-	b.doc, b.loaded = doc, true
+	b.doc, b.loaded, b.rev = doc, true, rev
 	s.restoreQuietTurns(doc.Turns)
 	if fresh && persistFresh && st != nil { // since when it is kept must outlive this manager
 		_ = s.saveTurnsLocked(ctx)
 	}
-	return true
+	return b.loaded
 }
 
-// saveTurnsLocked writes the ledger, unless it was not read again since a write of it failed (storeTurnsLocked); b.mu
-// is held. The ledger is written whole, so a service stopped for good must write none of it: its copy may be older
-// than the next service's, whose turns it would wipe out. It writes through the gate of task supervision's writes
-// (roundbind.Judging.Write), which refuses it then.
+// saveTurnsLocked writes the ledger, unless it was not read again since a write of it failed; b.mu is held. A write
+// that fails leaves it unread (the store may have another ledger now, or this one: storeTurnsLocked).
 func (s *Service) saveTurnsLocked(ctx context.Context) error {
 	if !s.tasks.turns.loaded {
 		return errors.New("task turns: not read again since a write failed")
 	}
-	st := s.store()
-	if st == nil {
-		return nil
-	}
-	err := s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { return st.PutSetting(ctx, taskTurnsKey, s.tasks.turns.doc) })
+	err := writeTurnsLocked(ctx, s)
 	if err != nil {
+		s.tasks.turns.loaded = false
 		s.logf("task turns: %v", err)
 	}
 	return err
+}
+
+// writeTurnsLocked writes the ledger whole, so never over another service's (roundbind.Judging.WriteWhole), and none
+// once stopped for good (the next service may have read the store); b.mu is held.
+func writeTurnsLocked(ctx context.Context, s *Service) error {
+	if st := s.store(); st != nil {
+		return s.tasks.turns.judging.WriteWhole(ctx, st, taskTurnsKey, &s.tasks.turns.rev, s.tasks.turns.doc)
+	}
+	return nil
 }
 
 // pruneTurns takes the turns of todos closed or gone off the ledger (the sweep, each tick; a write only when there is
@@ -503,7 +508,7 @@ func (s *Service) pruneTurns(ctx context.Context) {
 		go s.publishSessions(m)
 	}
 	if s.todosLoaded() { // the starts of the rounds of tasks no longer open (markRound)
-		s.tasks.turns.rounds.Keep(ctx, s.store(), func(id string) bool { t, ok := s.todoNow(id); return ok && t.DoneAt == nil })
+		s.tasks.turns.rounds.Keep(ctx, s.tasks.turns.judging.Gated(s.store()), func(id string) bool { t, ok := s.todoNow(id); return ok && t.DoneAt == nil })
 	}
 	b := &s.tasks.turns
 	b.mu.Lock()
@@ -682,19 +687,19 @@ func (s *Service) turnReceipted(ctx context.Context, todo string) {
 }
 
 // turnSeen keeps on the ledger that the turn closed at end in task todo's agent last is one the sweep makes nothing
-// of (turnBefore).
-func (s *Service) turnSeen(ctx context.Context, todo string, last proto.Session, end turnClose) {
+// of (turnBefore). looked false: the ledger does not have it, and the turn is looked at again.
+func (s *Service) turnSeen(ctx context.Context, todo string, last proto.Session, end turnClose) (looked bool) {
 	b := &s.tasks.turns
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.loaded {
-		return
+	if !s.turnsLocked(ctx) {
+		return false
 	}
 	if cur, ok := b.doc.Turns[todo]; ok && !cur.settled() {
-		return // the turn the ledger has is still owed its judgment or its telling: it stays (the row is not read again as it is)
+		return true // the turn the ledger has is still owed its judgment or its telling: it stays (the row is not read again as it is)
 	}
 	b.doc.Turns[todo] = taskTurn{Machine: last.MachineID, Session: last.SessionID, Key: end.Key, Rev: last.Rev, State: turnBefore, At: time.Now().UTC()}
-	s.saveTurnsLocked(ctx)
+	return s.saveTurnsLocked(ctx) == nil // else looked at again, once the ledger is read again
 }
 
 // turnStartHeard: a start of task id's work was heard that no receipt closed yet (heard), and whether a look is
@@ -751,12 +756,14 @@ func (s *Service) turnJudged(ctx context.Context, todo string, c taskDoneCheck, 
 // still failing may be stored all the same (an error after its commit), so the ledger is read again from the store,
 // and nothing is written over it until it is (saveTurnsLocked); b.mu is held.
 func storeTurnsLocked(ctx context.Context, s *Service, kept func(taskTurnsDoc) bool) bool {
-	for range 3 {
-		if s.saveTurnsLocked(ctx) == nil {
+	for range 2 {
+		if s.tasks.turns.loaded && writeTurnsLocked(ctx, s) == nil {
 			return true
 		}
 	}
-	s.tasks.turns.loaded = false
+	if s.saveTurnsLocked(ctx) == nil {
+		return true
+	}
 	return s.turnsReadLocked(ctx) && kept(s.tasks.turns.doc)
 }
 
@@ -1174,9 +1181,15 @@ func (s *Service) roundLink(ctx context.Context, t Todo) roundbind.RoundLink {
 
 // markRound is the one way where task id's round starts is recorded (roundbind.RoundBases.Mark): after a link of it is
 // written (RoundBases.Linked), its round opens (a review, a wait, a reopening) or is closed by a judgment the ledger
-// stored at closed (zero: none), and for a held child.
+// stored at closed (zero: none), and for a held child. Once stopped for good it reads and writes nothing: the starts
+// are written whole, through the gate of task supervision's writes, on a context the stop ends (no node read after it).
 func (s *Service) markRound(ctx context.Context, id string, closed time.Time) {
-	s.tasks.turns.rounds.Mark(ctx, s.store(), id, closed, func() (time.Time, map[[2]string]time.Time, bool) {
+	ctx, leave, ok := s.tasks.turns.judging.Track(ctx, "")
+	if !ok {
+		return
+	}
+	defer leave()
+	s.tasks.turns.rounds.Mark(ctx, s.tasks.turns.judging.Gated(s.store()), id, closed, func() (time.Time, map[[2]string]time.Time, bool) {
 		t, ok := s.todoNow(id) // read by Mark once no other Mark of it is going: the task as it is then
 		judged, read := roundClosed(ctx, s, id, time.Time{})
 		if !ok || !read || t.DoneAt != nil {
@@ -1863,24 +1876,23 @@ func (s *Service) recoverTurn(ctx context.Context, t Todo, last proto.Session) (
 	if settling {
 		return false // its end is being handled right now (settleTurn): looked at again
 	}
-	// Turns that ended before the ledger/link/reopen or already closed a judged round are recorded as seen and skipped.
+	// Turns that ended before the ledger, the link or the round (roundOpens: a reopening, a review such as a park, an
+	// owner wait), or that closed a judged round already, are recorded as seen and skipped.
 	var linkedAt time.Time
 	for _, a := range current.Agents {
 		if a.MachineID == last.MachineID && a.SessionID == last.SessionID && a.LinkedAt.After(linkedAt) {
 			linkedAt = a.LinkedAt
 		}
 	}
-	if roundbind.TurnPredatesRound(end.At, &since, &current.CreatedAt, current.ReopenedAt, &linkedAt) || turnClosedEarlier(ctx, s, current, last, end) {
-		s.turnSeen(ctx, t.ID, last, end)
-		return true
+	if roundbind.TurnPredatesRound(end.At, append(roundOpens(current), &since, &linkedAt)...) || turnClosedEarlier(ctx, s, current, last, end) {
+		return s.turnSeen(ctx, t.ID, last, end)
 	}
 	settled := s.settleTurn(ctx, last.MachineID, last.SessionID, t.ID)
 	switch settled {
 	case settleRefused:
 		// Its end is refused as the task stands (cancelled, its agent let go, a meeting's turn), and nothing was
 		// changed for it. Kept as seen: not read again, and not taken up when the task changes later.
-		s.turnSeen(ctx, t.ID, last, end)
-		return true
+		return s.turnSeen(ctx, t.ID, last, end)
 	case settleHeld:
 		return true // nothing until its transcript is written to again: its row moves then
 	}

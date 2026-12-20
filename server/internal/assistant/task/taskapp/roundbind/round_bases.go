@@ -182,14 +182,15 @@ func TaskHasNoOpenRound(found, done, hasSupervision, hasResumed bool, state stri
 type RecoverGate struct {
 	mu      sync.Mutex
 	stopped bool
+	waiting int // Waits under way: none is admitted meanwhile
 	wg      sync.WaitGroup
 }
 
-// Enter admits one recovery goroutine unless Stop has been called.
+// Enter admits one recovery goroutine unless Stop has been called or a Wait is under way.
 func (g *RecoverGate) Enter() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.stopped {
+	if g.stopped || g.waiting > 0 {
 		return false
 	}
 	g.wg.Add(1)
@@ -206,14 +207,16 @@ func (g *RecoverGate) Stop() {
 	g.mu.Unlock()
 }
 
-// Wait blocks until all admitted goroutines finish when Stop has been called.
+// Wait admits none until the goroutines admitted before it finish, and returns then: the end of a run waits for its
+// recoveries, stopped for good (Stop) or not.
 func (g *RecoverGate) Wait() {
 	g.mu.Lock()
-	stopped := g.stopped
+	g.waiting++
 	g.mu.Unlock()
-	if stopped {
-		g.wg.Wait()
-	}
+	g.wg.Wait()
+	g.mu.Lock()
+	g.waiting--
+	g.mu.Unlock()
 }
 
 // Load reads the starts from st once, and reports whether they are in memory.
@@ -448,8 +451,8 @@ func (b *RoundBases) loadLocked(ctx context.Context, st RoundStore) bool {
 	return true
 }
 
-// saveLocked writes what is in memory, past the caller's cancellation; b.saving is held, so the last write is of the
-// latest starts. A write that fails leaves b dirty.
+// saveLocked writes what is in memory, on the caller's ctx; b.saving is held, so the last write is of the latest
+// starts. A write that fails, or that ctx ends, leaves b dirty.
 func (b *RoundBases) saveLocked(ctx context.Context, st RoundStore) {
 	b.mu.Lock()
 	doc := make(map[string]roundTask, len(b.tasks))
@@ -459,7 +462,7 @@ func (b *RoundBases) saveLocked(ctx context.Context, st RoundStore) {
 	b.mu.Unlock()
 	var err error
 	if st != nil {
-		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		err = st.PutSetting(wctx, RoundBasesKey, doc)
 		cancel()
 	}
