@@ -97,7 +97,9 @@ the way out.
     ([server.md](../server/server.md), "Trace context").
   - The node's part (`message.node`) runs from the node receiving the message to the Agent having it, whichever way it
     goes in (`persona.node.route`), with each phase as its milliseconds
-    ([protocol.md](../protocol/protocol.md), "Spans a node relays").
+    ([protocol.md](../protocol/protocol.md), "Spans a node relays"). A message typed into a terminal's Claude runs on
+    to the node's look at the transcript (`transcript_confirmed` or `transcript_unconfirmed`): the node answers the hub
+    only then, so `message.deliver` minus `message.node` is the way there and back.
   - How many are kept is up to `OTEL_TRACES_SAMPLER`.
 - **Logs**: every line each program logs, `ERROR` for an error line and `INFO` otherwise, its text scrubbed as below.
   While metrics are sent, the hub's per-minute totals lines go out as the metrics above, not also as log records.
