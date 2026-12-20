@@ -454,7 +454,11 @@ export function trimAllLeadingTrailingSeparators(raw: string): string {
   return raw.slice(start, end);
 }
 
-function classifyContextAttrs(attrs: string): ContextAttrKind {
+function classifyContextAttrs(
+  attrs: string,
+  allowEntityDecode: boolean = false,
+  strictKind: boolean = false
+): ContextAttrKind {
   const re = new RegExp(CONTEXT_ATTR_TOKEN_RE.source, 'g');
   const seenAttrNames = new Set<string>();
   let cursor = 0;
@@ -473,7 +477,12 @@ function classifyContextAttrs(attrs: string): ContextAttrKind {
     if (name === 'kind') kindValue = value;
     cursor = re.lastIndex;
   }
-  return kindValue === 'message-source' ? 'message-source' : 'other-context';
+  if (kindValue === 'message-source') return 'message-source';
+  if (strictKind && kindValue.trim() === 'message-source') return 'invalid';
+  if (allowEntityDecode && decodeXmlEntitiesOnce(kindValue).trim() === 'message-source') {
+    return 'invalid';
+  }
+  return 'other-context';
 }
 
 function isContextTagBoundary(raw: string, after: number): boolean {
@@ -664,20 +673,8 @@ function hasAnyClosingContextTagAfter(raw: string, pos: number): boolean {
   return false;
 }
 
-function isBenignContainerAttrTail(slice: string): boolean {
-  if (classifyContextAttrs(slice) !== 'other-context') return false;
-  const re = new RegExp(CONTEXT_ATTR_TOKEN_RE.source, 'g');
-  let match: RegExpExecArray | null = re.exec(slice);
-  while (match !== null) {
-    if (match[1] === 'kind') {
-      const value = match[2] !== undefined ? match[2] : match[3];
-      if (value.trim() === 'message-source' || decodeXmlEntitiesOnce(value).trim() === 'message-source') {
-        return false;
-      }
-    }
-    match = re.exec(slice);
-  }
-  return true;
+function isBenignContainerAttrTail(slice: string, allowEntityDecode: boolean = true): boolean {
+  return classifyContextAttrs(slice, allowEntityDecode, true) === 'other-context';
 }
 
 interface ContextTagCandidateScan {
@@ -693,7 +690,8 @@ function scanMalformedContextTagTail(
   tag: string,
   entityAware: boolean = false,
   allowTrailingContainerAttrs: boolean = false,
-  allowEntityDecode: boolean = true
+  allowEntityDecode: boolean = true,
+  allowStolenQuote: boolean = true
 ): ContextTagCandidateScan {
   let p = cursor;
   while (p < raw.length && isAsciiWhitespace(raw[p])) p++;
@@ -749,6 +747,7 @@ function scanMalformedContextTagTail(
               return { forbidden: true };
             }
             if (
+              allowStolenQuote &&
               closeStep === 1 &&
               hasForbiddenStolenQuoteAt(
                 raw,
@@ -901,7 +900,7 @@ function scanMalformedContextTagTail(
           const attrSlice = raw.slice(scan, attrTailEnd);
           if (
             (attrTailEnd >= raw.length || raw[attrTailEnd] !== '>') &&
-            isBenignContainerAttrTail(attrSlice)
+            isBenignContainerAttrTail(attrSlice, allowEntityDecode)
           ) {
             if (containsMessageSourceOrInvalidContextTagInAttrs(attrSlice, allowEntityDecode)) {
               return { forbidden: true };
@@ -974,7 +973,8 @@ function scanInvisibleContextTagCandidateAt(
   atLeadingPos: boolean = false,
   entityAware: boolean = false,
   allowTrailingContainerAttrs: boolean = false,
-  allowEntityDecode: boolean = true
+  allowEntityDecode: boolean = true,
+  allowStolenQuote: boolean = true
 ): ContextTagCandidateScan {
   if (pos >= raw.length || raw[pos] !== '<') return { forbidden: false };
   let i = pos + 1;
@@ -1043,7 +1043,8 @@ function scanInvisibleContextTagCandidateAt(
           tag,
           entityAware,
           allowTrailingContainerAttrs,
-          allowEntityDecode
+          allowEntityDecode,
+          allowStolenQuote
         );
         if (tailScan.forbidden) return { forbidden: true };
         if (
@@ -1305,7 +1306,8 @@ function scanMarkupAtLt(
   lt: number,
   allowEntityDecode: boolean,
   entityAwareRaw: boolean,
-  allowTrailingContainerAttrs: boolean = false
+  allowTrailingContainerAttrs: boolean = false,
+  allowStolenQuote: boolean = true
 ): MarkupAtLtScan {
   const cand = scanInvisibleContextTagCandidateAt(
     text,
@@ -1313,7 +1315,8 @@ function scanMarkupAtLt(
     false,
     entityAwareRaw,
     allowTrailingContainerAttrs,
-    allowEntityDecode
+    allowEntityDecode,
+    allowStolenQuote
   );
   if (cand.forbidden) return { forbidden: true, consumeEnd: 0 };
   if (cand.consumeEnd !== undefined && cand.consumeEnd > lt) {
@@ -1327,7 +1330,9 @@ function scanMarkupAtLt(
     const openEnd = findClosingAngleQuoteAware(text, attrStart);
     if (openEnd < 0) return { forbidden: true, consumeEnd: 0 };
     const innerAttrs = text.slice(attrStart, openEnd);
-    if (classifyContextAttrs(innerAttrs) !== 'other-context') return { forbidden: true, consumeEnd: 0 };
+    if (classifyContextAttrs(innerAttrs, allowEntityDecode, true) !== 'other-context') {
+      return { forbidden: true, consumeEnd: 0 };
+    }
     if (containsMessageSourceOrInvalidContextTagInAttrs(innerAttrs, allowEntityDecode)) {
       return { forbidden: true, consumeEnd: 0 };
     }
@@ -1549,7 +1554,8 @@ function hasForbiddenStolenAttrSpan(
         p,
         allowEntityDecode,
         entityAwareRaw,
-        allowTrailingContainerAttrs
+        allowTrailingContainerAttrs,
+        false
       );
       if (scanRes.forbidden) return true;
       if (scanRes.protectedStart !== undefined && scanRes.protectedStart <= targetIdx) {
@@ -1843,7 +1849,7 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
   if (openEnd < 0) return { status: 'invalid' };
   const attrs = raw.slice(attrStart, openEnd);
   if (attrs.trimEnd().endsWith('/')) return { status: 'invalid' };
-  const attrKind = classifyContextAttrs(attrs);
+  const attrKind = classifyContextAttrs(attrs, true, true);
   if (attrKind === 'invalid') return { status: 'invalid' };
   if (containsMessageSourceOrInvalidContextTagInAttrs(attrs)) {
     return { status: 'invalid' };
@@ -1900,7 +1906,7 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
       const nestedOpenEnd = findClosingAngleQuoteAware(raw, nestedAttrStart);
       if (nestedOpenEnd < 0) return { status: 'invalid' };
       const nestedAttrs = raw.slice(nestedAttrStart, nestedOpenEnd);
-      const nestedKind = classifyContextAttrs(nestedAttrs);
+      const nestedKind = classifyContextAttrs(nestedAttrs, true, true);
       if (
         nestedKind === 'invalid' ||
         nestedKind === 'message-source' ||
