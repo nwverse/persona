@@ -232,6 +232,7 @@ go server/internal/assistant/autocompact core
 go server/internal/assistant/autofresh core
 go server/internal/assistant/autonomy core
 go server/internal/assistant/autonomy/integration core
+go server/internal/assistant/autonomy/taint core
 go server/internal/assistant/autopull core
 go server/internal/assistant/availability core
 go server/internal/assistant/behaviorevents core
