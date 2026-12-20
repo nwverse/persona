@@ -479,13 +479,50 @@ function isPlainLessThanProse(raw: string, pos: number): boolean {
   const nextPos = pos + 1;
   if (nextPos >= raw.length) return true;
   const ch = raw[nextPos];
-  if (/\s/.test(ch) || ch === '=' || ch === '<' || ch === '>') return true;
-  if (ch >= '0' && ch <= '9') {
+  let plausible = false;
+  if (/\s/.test(ch) || ch === '=' || ch === '<' || ch === '>') {
+    plausible = true;
+  } else if (ch >= '0' && ch <= '9') {
     let i = nextPos + 1;
     while (i < raw.length && ((raw[i] >= '0' && raw[i] <= '9') || raw[i] === '.')) i++;
-    if (i >= raw.length) return true;
-    const after = raw[i];
-    return /\s/.test(after) || '),;]}&|=!+-*/'.includes(after);
+    if (i >= raw.length) {
+      plausible = true;
+    } else {
+      const after = raw[i];
+      plausible = /\s/.test(after) || '),;]}&|=!+-*/'.includes(after);
+    }
+  }
+  if (!plausible) return false;
+  const nextLt = raw.indexOf('<', nextPos);
+  const segment = raw.slice(nextPos, nextLt >= 0 ? nextLt : raw.length);
+  if (segment.includes('"') || segment.includes("'") || segment.includes('/>')) return false;
+  if (/(?:^|\s)[a-zA-Z_:][a-zA-Z0-9_.:-]*\s*=(?!=)/.test(segment)) return false;
+  return true;
+}
+
+function hasUnmatchedClosingContextTag(raw: string, offset: number): boolean {
+  const stack: string[] = [];
+  let scan = offset;
+  while (scan < raw.length) {
+    const lt = raw.indexOf('<', scan);
+    if (lt < 0) return false;
+    const closing = matchAnyClosingContextTag(raw, lt);
+    if (closing) {
+      if (stack.length === 0 || stack[stack.length - 1] !== closing.tag) return true;
+      stack.pop();
+      scan = closing.end;
+      continue;
+    }
+    const openTag = matchContextTagNameAt(raw, lt);
+    if (openTag) {
+      const openEnd = findClosingAngleQuoteAware(raw, lt + 1 + openTag.length);
+      if (openEnd >= 0) {
+        stack.push(openTag);
+        scan = openEnd + 1;
+        continue;
+      }
+    }
+    scan = lt + 1;
   }
   return false;
 }
@@ -635,9 +672,13 @@ interface LeadingMessageSourceResult {
 function extractLeadingMessageSource(raw: string | undefined): LeadingMessageSourceResult {
   if (!raw) return { found: false };
   let offset = 0;
+  let sawOtherContext = false;
   for (;;) {
     const block = parseLeadingContextBlock(raw, offset);
-    if (block.status === 'none') return { found: false };
+    if (block.status === 'none') {
+      if (sawOtherContext && hasUnmatchedClosingContextTag(raw, offset)) return { found: true };
+      return { found: false };
+    }
     if (block.status === 'invalid') return { found: true };
     if (block.attrKind === 'message-source') {
       try {
@@ -657,6 +698,7 @@ function extractLeadingMessageSource(raw: string | undefined): LeadingMessageSou
         return { found: true };
       }
     }
+    sawOtherContext = true;
     offset = block.nextOffset !== undefined ? block.nextOffset : raw.length;
   }
 }
