@@ -43,7 +43,7 @@ func servedTerminalNode(t *testing.T, n *Node) (call func(method string, params 
 // it ends: a resident node's next connection is a new Node, which could not take it before the lease ran out.
 func TestTerminalControlEndsWithTheConnection(t *testing.T) {
 	bin, log, _ := fakeControlHerdr(t)
-	controlSupport.set(bin, true)
+	controlSupport.Set(bin, true)
 	n := &Node{agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, state: newState(),
 		hosts: herdrHosts(&herdr.Client{Bin: bin})}
 	call, end := servedTerminalNode(t, n)
@@ -130,7 +130,7 @@ esac
 
 // slotNode is a node on the computer whose herdr is bin: session s1 runs in pane w1:p1, s2 in w1:p2.
 func slotNode(bin string) *Node {
-	controlSupport.set(bin, true)
+	controlSupport.Set(bin, true)
 	return &Node{agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}, "s2": {PaneID: "w1:p2"}},
 		state: newState(), hosts: herdrHosts(&herdr.Client{Bin: bin})}
 }
@@ -223,7 +223,9 @@ func goroutinesOf(conn string, only ...string) (int, string) {
 	return total, stacks
 }
 
-var streamLoops = []string{"(*Node).terminalLoop+", "(*Node).controlLoop+"}
+// The loop bodies moved to termhost.Manager (W9-C1); the pprof frame names follow them. The trailing "+" matches
+// the "+0xoffset" suffix the goroutine profile prints after each symbol.
+var streamLoops = []string{"termhost.(*Manager).loop+", "termhost.(*Manager).controlLoop+"}
 
 // herdrProcs are the pids of the observes and controls a fake herdr started, by kind.
 func herdrProcs(t *testing.T, log string) map[string][]int {

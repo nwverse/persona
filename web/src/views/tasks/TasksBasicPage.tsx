@@ -3,7 +3,7 @@
 // an independent `(manager, id)` cold-read `TaskDetailView`.
 
 import { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
-import { TasksPageSlot, useHasTasksSlot, useTasksSlot } from "../../core/TasksSlots";
+import { useTasksSlotSurface } from "../../core/tasks-slot-surface";
 import { formatDate, t } from "../../i18n";
 import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { ago } from "../../lib/format";
@@ -50,7 +50,7 @@ import { TaskDetailView } from "./TaskDetailView";
 import { TasksRailToggle } from "./TasksRailToggle";
 import { useTasksRailCollapsed, useTasksSplitWidth } from "./tasks-split-layout";
 import { clearShownTaskAgents, useTaskPaneLayout } from "./tasks-session-layout";
-import { taskRowHover, TaskRowHoverHost } from "./TaskRowHover";
+import { prefetchTaskDetail, taskRowHover, TaskRowHoverHost } from "./TaskRowHover";
 import { TasksViewSwitcher, type TasksViewMode } from "./TasksViewSwitcher";
 import { projectTasksBoardToolbar, TASKS_BOARD_FIND } from "./tasks-board-toolbar-placements";
 import "./tasks-core.css";
@@ -91,6 +91,7 @@ function waitSummary(task: TaskSummary): string {
 }
 
 export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSidebar }: TasksBasicPageProps) {
+  const { TasksPageSlot, useHasTasksSlot, useTasksSlot } = useTasksSlotSurface();
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const roster = useRoster();
@@ -843,6 +844,11 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                               data-needs-you={isNeedsYou ? "true" : "false"}
                               data-terminal={isTerminal ? "true" : "false"}
                               data-task-row={task.id}
+                              onPointerDown={(e) => {
+                                if (e.button === 0 && !isSelected) {
+                                  prefetchTaskDetail({ id: task.id, manager: task.manager });
+                                }
+                              }}
                               onClick={() => selectTask(task)}
                               {...taskRowHover({ id: task.id, manager: task.manager, title: task.title })}
                             >

@@ -154,7 +154,7 @@ func TestConcurrentMeshRecordBuildKeepsCurrentNeighbors(t *testing.T) {
 			<-done
 
 			final := h.recordOf(hubA)
-			if _, ok := final.lists(hubB); !ok {
+			if _, ok := recordLists(final, hubB); !ok {
 				t.Fatal("older snapshot removed the current neighbor")
 			}
 			if advanced := final.Rev > current.Rev; advanced != tc.force {
@@ -1269,8 +1269,7 @@ func TestCenterBlockedClientPairsOnlyThroughMemberVia(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			exReq.Header.Set("Authorization", "Bearer "+pairTok)
-			exReq.Header.Set("Content-Type", "application/json")
+			exReq.Header = http.Header{"Authorization": {"Bearer " + pairTok}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Content-Type": {"application/json"}}
 			exResp, err := blockedClient.Do(exReq)
 			if err != nil {
 				t.Fatalf("via token exchange: %v", err)
@@ -1307,7 +1306,7 @@ func TestCenterBlockedClientPairsOnlyThroughMemberVia(t *testing.T) {
 			conn, _, err := websocket.Dial(wsCtx, "wss"+strings.TrimPrefix(viaBase, "https")+"/api/v1/ws",
 				&websocket.DialOptions{
 					HTTPClient: blockedClient,
-					HTTPHeader: http.Header{"Authorization": {"Bearer " + issued.Token}},
+					HTTPHeader: http.Header{"Authorization": {"Bearer " + issued.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}},
 				})
 			if err != nil {
 				t.Fatalf("via ws dial: %v", err)
@@ -1333,7 +1332,7 @@ func TestCenterBlockedClientPairsOnlyThroughMemberVia(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			mReq.Header.Set("Authorization", "Bearer "+issued.Token)
+			mReq.Header = http.Header{"Authorization": {"Bearer " + issued.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 			mResp, err := blockedClient.Do(mReq)
 			if err != nil {
 				t.Fatalf("via machines: %v", err)
@@ -1368,7 +1367,7 @@ func TestCenterBlockedClientPairsOnlyThroughMemberVia(t *testing.T) {
 
 func TestMeshLastUnpairDuringElectionOutage(t *testing.T) {
 	for _, wasMember := range []bool{false, true} {
-		s := &historyGroupStore{meshStore: newMeshStore(), groups: map[string]meshGroup{"self": {"other", 2}}, failSave: true}
+		s := &historyGroupStore{meshStore: newMeshStore(), groups: map[string]meshGroup{"self": {Center: "other", Term: 2}}, failSave: true}
 		h := historyHub("self", s)
 		if wasMember {
 			h.loadGroup(t.Context())
@@ -1378,7 +1377,7 @@ func TestMeshLastUnpairDuringElectionOutage(t *testing.T) {
 		l := historyLink(h, "other", "self", "current")
 		requireNoError(t, h.registerLink(l))
 		requireNoError(t, s.SavePeer(t.Context(), h.mesh.peers["other"]))
-		h.adoptPeerGroup(l, meshGroup{"other", 5}, "direct peer")
+		h.adoptPeerGroup(l, meshGroup{Center: "other", Term: 5}, "direct peer")
 		removed, err := h.unpairPeer(t.Context(), "other", false)
 		requireNoError(t, err)
 		requireThat(t, removed && h.isCenter(), "last unpair left the app on %v", h.group())
@@ -1391,7 +1390,7 @@ func TestMeshLastUnpairDuringElectionOutage(t *testing.T) {
 			requireThat(t, restart.isCenter(), "restart restored departed primary %v", restart.group())
 		}
 		h.retryGroup()
-		h.adoptPeerGroup(l, meshGroup{"other", 9}, "late record")
+		h.adoptPeerGroup(l, meshGroup{Center: "other", Term: 9}, "late record")
 		center, _, _, err := s.MeshGroup(t.Context(), "self")
 		requireNoError(t, err)
 		meshEqual(t, "durable primary", center, "self")

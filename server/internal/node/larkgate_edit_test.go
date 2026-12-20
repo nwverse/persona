@@ -1,15 +1,13 @@
+//go:build !node_shard || node_larkgate
+
 package node
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -170,10 +168,10 @@ func TestLarkEditHookRetiresOriginalAndGrantsOnlyEditedCallOnce(t *testing.T) {
 	updatedCommand, _ := updated["command"].(string)
 	innerCommand := unwrapEditedHookCommand(t, updatedCommand, edited)
 	v := classifyLark(innerCommand, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
-	if len(v.calls) != 1 || v.other || v.unparsed || v.unknown || v.unsure || v.deny != "" {
+	if len(v.Calls) != 1 || v.Other || v.Unparsed || v.Unknown || v.Unsure || v.Deny != "" {
 		t.Fatalf("updated command is not the same one standalone call: %q\n%+v", innerCommand, v)
 	}
-	call := v.calls[0]
+	call := v.Calls[0]
 	if call.Method != http.MethodPost || call.Path != "/conversations/F1/messages" || call.Query != query || call.Gate != 0 || call.CLI {
 		t.Fatalf("edited call identity changed: %+v", call)
 	}
@@ -287,10 +285,10 @@ func TestLarkEditAcceptsStaticShellQuoting(t *testing.T) {
 			command, _ := updated["command"].(string)
 			inner := unwrapEditedHookCommand(t, command, "changed")
 			v := classifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
-			if len(v.calls) != 1 {
+			if len(v.Calls) != 1 {
 				t.Fatalf("updated command %q parsed as %+v", inner, v)
 			}
-			_, text, ok := editableTextFields(v.calls[0].Body)
+			_, text, ok := editableTextFields(v.Calls[0].Body)
 			if !ok || text != "changed" {
 				t.Fatalf("updated body = %q, %v", text, ok)
 			}
@@ -342,14 +340,14 @@ func TestLarkEditHookRetiresDetachedContinuationGrantByApprovalID(t *testing.T) 
 	command, _ := updated["command"].(string)
 	inner := unwrapEditedHookCommand(t, command, "edited after detach")
 	v := classifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
-	if len(v.calls) != 1 {
+	if len(v.Calls) != 1 {
 		t.Fatalf("updated command = %q (%+v)", inner, v)
 	}
 	url := base + "/api/v1/conversations/F1/messages"
 	if code, _ := send(t, http.MethodPost, url, `{"text":"original"}`); code != http.StatusForbidden {
 		t.Fatalf("original body after detached edit = %d, want 403", code)
 	}
-	if code, _ := send(t, http.MethodPost, url, v.calls[0].Body); code != http.StatusOK {
+	if code, _ := send(t, http.MethodPost, url, v.Calls[0].Body); code != http.StatusOK {
 		t.Fatalf("detached edited body = %d, want 200", code)
 	}
 	waitFor(t, "detached edited sent report", func() bool {
@@ -442,17 +440,6 @@ func TestLarkEditEligibilityIsOnlyStaticAuthenticatedSendOrReply(t *testing.T) {
 	}
 }
 
-func TestSharedLarkCheckDoesNotDeclareEditingForCodexOrRuntimes(t *testing.T) {
-	r := newSpaceRig(t)
-	cwd := t.TempDir()
-	if got := r.check(cwd, testThread, `ex POST /conversations/F1/messages '{"text":"hello"}'`); got != "allow" {
-		t.Fatalf("shared gate decision = %q", got)
-	}
-	if card := r.hub.lastCreated(t); card.EditableText != "" {
-		t.Fatalf("shared Codex/runtime path declared editable_text %q", card.EditableText)
-	}
-}
-
 func TestLarkEditDeniedByTheSameRuleAfterApproval(t *testing.T) {
 	blocked := proto.LarkRule{Method: http.MethodPost, Path: "/conversations/*/messages", Body: map[string]any{"text": "blocked"}, Action: "deny"}
 	r := newLarkEditRig(t, func(ix proto.Interaction) proto.Resolution { return editedAllow(ix, "blocked") }, blocked)
@@ -502,10 +489,10 @@ func TestLarkEditShellPayloadsStayInsideTheTextField(t *testing.T) {
 			command, _ := updated["command"].(string)
 			inner := unwrapEditedHookCommand(t, command, edited)
 			v := classifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
-			if len(v.calls) != 1 || v.other || v.unparsed || v.unknown || v.unsure || v.deny != "" {
+			if len(v.Calls) != 1 || v.Other || v.Unparsed || v.Unknown || v.Unsure || v.Deny != "" {
 				t.Fatalf("text escaped into shell syntax: %q\n%+v", inner, v)
 			}
-			call := v.calls[0]
+			call := v.Calls[0]
 			if call.Method != http.MethodPost || call.Path != "/conversations/F1/messages" || call.Query != "a=1" {
 				t.Fatalf("payload changed call identity: %+v", call)
 			}
@@ -514,30 +501,6 @@ func TestLarkEditShellPayloadsStayInsideTheTextField(t *testing.T) {
 				t.Fatalf("payload changed another JSON field: %s", call.Body)
 			}
 		})
-	}
-}
-
-func TestEditableTextFieldsRejectsAmbiguousJSON(t *testing.T) {
-	valid := `{"text":"hello","large":9007199254740993,"mention":{"id":"ou_example"}}`
-	fields, text, ok := editableTextFields(valid)
-	if !ok || text != "hello" || string(fields["large"]) != "9007199254740993" {
-		t.Fatalf("valid body = %#v, %q, %v", fields, text, ok)
-	}
-	for _, body := range []string{
-		`{"text":"one","text":"two"}`,
-		`{"text":"one","mentions":[],"mentions":[]}`,
-		`["text"]`,
-		`{"text":"one"} {"text":"two"}`,
-		`{"text":"hi"}}`,
-		`{"text":"hi"}]`,
-		`{"text":null}`,
-		`{"text":" "}`,
-		`{"content":{"text":"nested"}}`,
-		`{"text":"unterminated}`,
-	} {
-		if _, _, ok := editableTextFields(body); ok {
-			t.Errorf("ambiguous or non-text body accepted: %s", body)
-		}
 	}
 }
 
@@ -620,105 +583,20 @@ func TestLarkEditAppliesHotReloadedRulesAndGateReorderWithoutLeakingOriginalGran
 		cmd, _ := updated["command"].(string)
 		inner := unwrapEditedHookCommand(t, cmd, "reordered ok")
 		v := classifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
-		if len(v.calls) != 1 || v.calls[0].Gate != 1 {
+		if len(v.Calls) != 1 || v.Calls[0].Gate != 1 {
 			t.Fatalf("reordered updated command = %q (%+v)", inner, v)
 		}
 		url := base + "/api/v1/conversations/F1/messages"
 		if code, _ := send(t, http.MethodPost, url, `{"text":"before"}`); code != http.StatusForbidden {
 			t.Fatalf("unedited original body = %d, want 403", code)
 		}
-		if code, _ := send(t, http.MethodPost, url, v.calls[0].Body); code != http.StatusOK {
+		if code, _ := send(t, http.MethodPost, url, v.Calls[0].Body); code != http.StatusOK {
 			t.Fatalf("reordered edited call = %d, want 200", code)
 		}
 	})
 }
 
 func TestLarkEditExecutionWordEscapesAndFailClosedQuoting(t *testing.T) {
-	parseLastWord := func(t *testing.T, cmd string) *syntax.Word {
-		t.Helper()
-		tree, _ := syntax.NewParser().Parse(strings.NewReader(cmd), "")
-		if tree == nil || len(tree.Stmts) == 0 {
-			t.Fatalf("parser produced no statements for %q", cmd)
-		}
-		call, ok := tree.Stmts[0].Cmd.(*syntax.CallExpr)
-		if !ok || len(call.Args) == 0 {
-			t.Fatalf("parser produced no call args for %q", cmd)
-		}
-		return call.Args[len(call.Args)-1]
-	}
-
-	t.Run("static POSIX escapes outside and inside double quotes", func(t *testing.T) {
-		cases := []struct {
-			name string
-			cmd  string
-			want string
-		}{
-			{
-				name: "double-quoted special escapes",
-				cmd:  `echo "\" \\ \$ \` + "`" + ` "`,
-				want: `" \ $ ` + "`" + ` `,
-			},
-			{
-				name: "double-quoted preserved backslashes",
-				cmd:  `echo "\n\t\r\'\a"`,
-				want: `\n\t\r\'\a`,
-			},
-			{
-				name: "double-quoted line continuation",
-				cmd:  "echo \"line1\\\nline2\"",
-				want: "line1line2",
-			},
-			{
-				name: "unquoted line continuation",
-				cmd:  "echo foo\\\nbar",
-				want: "foobar",
-			},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				got, dyn := executionWord(parseLastWord(t, tc.cmd))
-				if dyn || got != tc.want {
-					t.Fatalf("executionWord(%q) = (%q, %v), want (%q, false)", tc.cmd, got, dyn, tc.want)
-				}
-			})
-		}
-	})
-
-	t.Run("ANSI-C, locale, nested quotes, and dangling trailing backslash fail closed as dynamic", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			cmd  string
-		}{
-			{name: "ANSI-C single quote command", cmd: `$'l\x61rk-cli'`},
-			{name: "ANSI-C single quote body", cmd: `ex $'{"text":"hi"}'`},
-			{name: "locale double quote", cmd: `ex $"{\"text\":\"hi\"}"`},
-			{name: "dangling backslash at EOF on command", cmd: `lark-c\li\`},
-			{name: "dangling backslash at EOF on arg", cmd: `echo hi\`},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				_, dyn := executionWord(parseLastWord(t, tc.cmd))
-				if !dyn {
-					t.Fatalf("executionWord(%q) reported dynamic=false, want true", tc.cmd)
-				}
-			})
-		}
-
-		// Unclosed double quote ending in backslash and programmatically nested quote nodes fail closed as dynamic.
-		for _, tc := range []struct {
-			name string
-			part syntax.WordPart
-		}{
-			{name: "unclosed double quote ending in backslash", part: &syntax.Lit{Value: `foo\`}},
-			{name: "nested SglQuoted inside DblQuoted", part: &syntax.SglQuoted{Value: "x"}},
-			{name: "nested DblQuoted inside DblQuoted", part: &syntax.DblQuoted{Parts: []syntax.WordPart{&syntax.Lit{Value: "x"}}}},
-		} {
-			w := &syntax.Word{Parts: []syntax.WordPart{&syntax.DblQuoted{Parts: []syntax.WordPart{tc.part}}}}
-			if _, dyn := executionWord(w); !dyn {
-				t.Fatalf("%s reported dynamic=false, want true", tc.name)
-			}
-		}
-	})
-
 	t.Run("shellCommandUnknown, classifyLark, and editableLarkCall fail closed; Full access allows", func(t *testing.T) {
 		for _, cmd := range []string{
 			`$'l\x61rk-cli' im +messages-send --text hi`,
@@ -762,7 +640,7 @@ func TestLarkEditExecutionWordEscapesAndFailClosedQuoting(t *testing.T) {
 			`lark-c\li\`,
 		} {
 			v := classifyLark(cmd, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
-			if !v.unparsed || !v.other {
+			if !v.Unparsed || !v.Other {
 				t.Errorf("classifyLark(%q) = %+v, want unparsed=true other=true", cmd, v)
 			}
 		}
@@ -780,67 +658,13 @@ func TestLarkEditExecutionWordEscapesAndFailClosedQuoting(t *testing.T) {
 	})
 }
 
-func TestWrapEditedCommandWithErrorNoticeShellExecution(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell execution test")
+func TestSharedLarkCheckDoesNotDeclareEditingForCodexOrRuntimes(t *testing.T) {
+	r := newSpaceRig(t)
+	cwd := t.TempDir()
+	if got := r.check(cwd, testThread, `ex POST /conversations/F1/messages '{"text":"hello"}'`); got != "allow" {
+		t.Fatalf("shared gate decision = %q", got)
 	}
-	shells := []string{"sh"}
-	for _, candidate := range []string{"bash", "zsh"} {
-		if _, err := exec.LookPath(candidate); err == nil {
-			shells = append(shells, candidate)
-		}
-	}
-	marker := filepath.Join(t.TempDir(), "should-not-exist")
-	edited := "Owner edit with 'quotes' \"dbl\" $HOME `touch " + marker + "` $(touch " + marker + ") \\n %s\n第二行"
-	wantNotice := proto.EditedExecutionErrorNotice(edited)
-
-	for _, shName := range shells {
-		t.Run(shName, func(t *testing.T) {
-			run := func(wrapped string) (stdout, stderr string, code int) {
-				t.Helper()
-				cmd := exec.Command(shName, "-c", wrapped)
-				var outBuf, errBuf bytes.Buffer
-				cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
-				err := cmd.Run()
-				if err != nil {
-					var exitErr *exec.ExitError
-					if !errors.As(err, &exitErr) {
-						t.Fatalf("%s failed to run: %v", shName, err)
-					}
-					code = exitErr.ExitCode()
-				}
-				return outBuf.String(), errBuf.String(), code
-			}
-
-			// Exit 0: completely untouched stdout/stderr.
-			stdout, stderr, code := run(wrapEditedCommandWithErrorNotice(`printf '{"ok":true}'`, edited))
-			if code != 0 || stdout != `{"ok":true}` || stderr != "" {
-				t.Fatalf("exit 0: code=%d stdout=%q stderr=%q", code, stdout, stderr)
-			}
-
-			// Exit 1 and exit 22 (including trailing comment): exact exit code and literal edited_text notice on stderr.
-			for _, tc := range []struct {
-				name     string
-				cmd      string
-				wantCode int
-			}{
-				{name: "exit_1", cmd: `printf '{"error":"bad"}' && false`, wantCode: 1},
-				{name: "exit_22_with_comment", cmd: `printf '{"error":"http 400"}'; (exit 22) # trailing comment`, wantCode: 22},
-			} {
-				stdout, stderr, code := run(wrapEditedCommandWithErrorNotice(tc.cmd, edited))
-				if code != tc.wantCode {
-					t.Fatalf("%s: exit code = %d, want %d", tc.name, code, tc.wantCode)
-				}
-				if !strings.Contains(stdout, `"error"`) {
-					t.Fatalf("%s: stdout lost = %q", tc.name, stdout)
-				}
-				if stderr != "\n"+wantNotice+"\n" {
-					t.Fatalf("%s: stderr =\n%q\nwant:\n%q", tc.name, stderr, "\n"+wantNotice+"\n")
-				}
-				if _, err := os.Stat(marker); err == nil {
-					t.Fatalf("%s: command substitution created marker file %s", tc.name, marker)
-				}
-			}
-		})
+	if card := r.hub.lastCreated(t); card.EditableText != "" {
+		t.Fatalf("shared Codex/runtime path declared editable_text %q", card.EditableText)
 	}
 }

@@ -236,13 +236,14 @@ func TestSessionsDeltaOverTheSocket(t *testing.T) {
 	h.machines, h.byID["box"] = append(h.machines, m), m
 	m.sessions = []proto.Session{{SessionID: "s1", Status: proto.StatusWorking, LastText: "a"},
 		{SessionID: "h1", Agent: "codex", SourceKind: "codex_history", Status: proto.StatusOffline}}
+	m.sessions[0].SetBackgroundEnded([]proto.BackgroundTask{{ID: "t1", Kind: "shell", Status: proto.BackgroundTaskStatusCompleted}})
 	srv := httptest.NewServer(h.routes())
 	defer srv.Close()
 	dial := func(query string) *websocket.Conn {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		u := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ws" + query
-		c, _, err := websocket.Dial(ctx, u, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + h.cfg.Token}}})
+		c, _, err := websocket.Dial(ctx, u, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -254,12 +255,11 @@ func TestSessionsDeltaOverTheSocket(t *testing.T) {
 		defer cancel()
 		for {
 			_, b, err := c.Read(ctx)
-			if err != nil {
-				t.Fatalf("waiting for %s: %v", typ, err)
-			}
+			requireThat(t, err == nil, "waiting for %s: %v", typ, err)
 			var p pushed
-			_ = json.Unmarshal(b, &p)
+			requireNoError(t, json.Unmarshal(b, &p))
 			if p.Type == typ {
+				requireThat(t, !strings.Contains(string(b), `"background_ended"`), "unexpected outcome in %s", b)
 				return p
 			}
 		}
@@ -270,12 +270,12 @@ func TestSessionsDeltaOverTheSocket(t *testing.T) {
 	if p := next(newer, "sessions"); len(p.Sessions) != 1 || p.Sessions[0].SessionID != "s1" {
 		t.Fatalf("delta snapshot %+v", p)
 	}
-	if p := next(older, "sessions"); len(p.Sessions) != 2 {
-		t.Fatalf("whole snapshot %+v", p)
-	}
-	time.Sleep(50 * time.Millisecond) // both registered
-	m.sessions = []proto.Session{{SessionID: "s1", Status: proto.StatusWorking, LastText: "b"}, m.sessions[1]}
-	h.broadcastSessions(m, h.decorated(m))
+	p := next(older, "sessions")
+	requireThat(t, p.Machine == "box" && len(p.Sessions) == 2 && p.Sessions[0].SessionID == "s1" && p.Sessions[1].SessionID == "h1", "whole snapshot %+v", p)
+	changed := h.decorated(m)
+	requireThat(t, p.Sessions[0].Manager == changed[0].Manager && len(changed[0].BackgroundEnded()) == 1, "bad manager or lost outcome")
+	changed[0].LastText = "b"
+	h.broadcastSessions(m, changed)
 	if p := next(newer, "sessions_delta"); len(p.Upsert) != 1 || p.Upsert[0].LastText != "b" {
 		t.Fatalf("delta %+v", p)
 	}
@@ -300,7 +300,7 @@ func TestSessionsMessage(t *testing.T) {
 	}{{"box", list}, {"<m&\"x\">", list}, {"box", nil}} {
 		raws := make([]json.RawMessage, len(tc.list))
 		for i, s := range tc.list {
-			raws[i] = s.raw
+			raws[i] = s.Raw
 		}
 		want, _ := json.Marshal(map[string]any{"type": "sessions", "machine_id": tc.machine, "sessions": raws})
 		if got := sessionsMessage(tc.machine, tc.list); string(got) != string(want) {
@@ -463,14 +463,14 @@ func TestEncodeSessionsMatchesMarshal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(s.raw) != string(want) {
-			t.Fatalf("session %d:\n got %s\nwant %s", i, s.raw, want)
+		if string(s.Raw) != string(want) {
+			t.Fatalf("session %d:\n got %s\nwant %s", i, s.Raw, want)
 		}
-		if s.id != list[i].SessionID || s.history != (list[i].SourceKind == "codex_history") {
-			t.Fatalf("session %d: id %q history %v", i, s.id, s.history)
+		if s.ID != list[i].SessionID || s.History != (list[i].SourceKind == "codex_history") {
+			t.Fatalf("session %d: id %q history %v", i, s.ID, s.History)
 		}
-		if cap(s.raw) != len(s.raw) {
-			t.Fatalf("session %d: raw has room to grow into the next one (len %d cap %d)", i, len(s.raw), cap(s.raw))
+		if cap(s.Raw) != len(s.Raw) {
+			t.Fatalf("session %d: raw has room to grow into the next one (len %d cap %d)", i, len(s.Raw), cap(s.Raw))
 		}
 	}
 	if len(encodeSessions(nil)) != 0 {
@@ -478,7 +478,7 @@ func TestEncodeSessionsMatchesMarshal(t *testing.T) {
 	}
 	// A session json cannot encode (a year past 9999) is left out, its neighbours whole.
 	bad := []proto.Session{list[0], {SessionID: "far", UpdatedAt: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}, list[1]}
-	if got := encodeSessions(bad); len(got) != 2 || got[0].id != "s1" || got[1].id != "s2" || !sameSessions(got, encodeSessions(list[:2])) {
+	if got := encodeSessions(bad); len(got) != 2 || got[0].ID != "s1" || got[1].ID != "s2" || !sameSessions(got, encodeSessions(list[:2])) {
 		t.Fatalf("with a session that does not encode: %+v", got)
 	}
 
@@ -504,7 +504,7 @@ func TestEncodeKeptSizedFromLastRows(t *testing.T) {
 	want := encodeStamped(many, "assistant")
 	for range 2 { // sized from its first row, then from the rows before
 		got := m.encodeKept(many, "assistant", nil)
-		if !sameSessions(got, want) || slices.ContainsFunc(got, func(s sentSession) bool { return cap(s.raw) != len(s.raw) }) {
+		if !sameSessions(got, want) || slices.ContainsFunc(got, func(s sentSession) bool { return cap(s.Raw) != len(s.Raw) }) {
 			t.Fatal("encoded whole again, the rows differ from encodeStamped's")
 		}
 	}
@@ -540,10 +540,10 @@ func TestListedRowsLeaveBackgroundEndedOut(t *testing.T) {
 		"encodeKept":           m.encodeKept(list, "mgr", raws),
 		"encodeKept, kept row": m.encodeKept(list, "mgr", raws), // the second time from Machine.rows
 	} {
-		if !strings.Contains(string(enc[0].raw), "ENDED_TASK_DESCRIPTION") {
-			t.Fatalf("%s: the full row lost background_ended: %s", name, enc[0].raw)
+		if !strings.Contains(string(enc[0].Raw), "ENDED_TASK_DESCRIPTION") {
+			t.Fatalf("%s: the full row lost background_ended: %s", name, enc[0].Raw)
 		}
-		if enc[1].list != nil {
+		if enc[1].List != nil {
 			t.Fatalf("%s: a row without ended work was encoded twice", name)
 		}
 		whole := sessionsMessage("box", enc)

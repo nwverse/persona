@@ -9,9 +9,13 @@ import (
 	"strings"
 	"time"
 
+	termherdr "github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/engineport"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -115,11 +119,12 @@ func (n *Node) promptChanged(id, pane, rev string, d *screen.Dialog) error {
 
 // sendOpts are the optional fields of session.send.
 type sendOpts struct {
-	Steer          bool   `json:"steer,omitempty"`
-	ClientMsgID    string `json:"client_msg_id"`
-	TaskID         string `json:"task_id"`
-	WorkspaceID    string `json:"workspace_id"`
-	WorkspaceLabel string `json:"workspace_label"`
+	OnceID         assistantwire.RelayOnceID `json:"once_id,omitempty"`
+	Steer          bool                      `json:"steer,omitempty"`
+	ClientMsgID    string                    `json:"client_msg_id"`
+	TaskID         string                    `json:"task_id"`
+	WorkspaceID    string                    `json:"workspace_id"`
+	WorkspaceLabel string                    `json:"workspace_label"`
 	// ClearDraft is the draft the user saw in a refusal and chose to clear: cleared only if the box still shows it.
 	ClearDraft string `json:"clear_draft"`
 	// WaitForEffort says the sender can keep the message if the thinking effort is still pending.
@@ -202,6 +207,18 @@ func refusal(code, message string, data map[string]any) error {
 	return &rpc.Error{Code: code, Message: message, Data: b}
 }
 
+// rawMap crosses a typed-port JSON document back to the untyped map the node's
+// legacy projection and runtime helpers mutate. The modelpool package carries
+// only json.RawMessage payloads; this conversion lives at the adapter.
+func rawMap(raw json.RawMessage) map[string]any {
+	var data map[string]any
+	_ = json.Unmarshal(raw, &data)
+	if data == nil {
+		return map[string]any{}
+	}
+	return data
+}
+
 // failure is a coded failure of something other than a message (a tab, a pane, a start's new tab): code and data for
 // the hub to word in the reader's language (apierr), message the default language's words. Unlike refusal it says
 // nothing about delivery.
@@ -239,7 +256,7 @@ func (n *Node) checkPaneFor(ctx context.Context, pane, kind string, opts sendOpt
 	}
 	n.refreshFinishedHerdrPane(pane)
 	if opts.readBox {
-		return unreadBoxRefusal()
+		return n.unreadScreen(pane, err)
 	}
 	return deliveryRefusal(host.Mark(err, host.ErrNotDelivered))
 }
@@ -265,11 +282,16 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 			return err
 		}
 		if err != nil && opts.readBox {
-			return unreadBoxRefusal()
+			return n.unreadScreen(pane, err)
 		}
 		if err == nil && opts.DismissNotice {
 			if text, err = n.closeNotices(ctx, pane, text, false); err != nil {
 				return err
+			}
+			if kind == "claude" && effortPickerShown(text) {
+				if text, err = n.closeStrayEffortPicker(ctx, pane, false); err != nil {
+					return err
+				}
 			}
 		}
 		if err == nil && screen.Choosing(text) {
@@ -280,7 +302,7 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 		}
 		return nil
 	}
-	unread := false  // the last read failed: it says nothing of the box
+	var unread error // why the last read failed (nil: it did not): it says nothing of the box
 	cut := false     // … because herdr cut its every answer (herdr.ErrTruncated): it is there, the screen is not
 	colored := false // the last read had colors: only they tell Claude's grey suggestion from a draft
 	partial := false // the last read is the screen's bottom rows only (bottomRead): a dialog's head may be above them
@@ -302,20 +324,29 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 				return "", readErr
 			}
 		}
-		unread, cut = err != nil, errors.Is(err, herdr.ErrTruncated)
+		unread, cut = err, errors.Is(err, herdr.ErrTruncated)
 		return s, nil
 	}
 	shown, err := read()
 	if err != nil {
 		return err
 	}
-	if unread && (opts.readBox || cut) {
-		return unreadBoxRefusal()
+	if unread != nil && (opts.readBox || cut) {
+		return n.unreadScreen(pane, unread)
 	}
 	// Only a whole screen tells a notice from a dialog whose head is above the bottom rows: Enter there would answer it.
 	if opts.DismissNotice && !partial {
 		if shown, err = n.closeNotices(ctx, pane, shown, true); err != nil {
 			return err
+		}
+		// A /effort picker left open is a settings picker, not a question: Esc closes it with nothing changed.
+		if effortPickerShown(screen.Plain(shown)) {
+			if _, err = n.closeStrayEffortPicker(ctx, pane, true); err != nil {
+				return err
+			}
+			if shown, err = read(); err != nil {
+				return err
+			}
 		}
 	}
 	code, in := screen.CheckClaude(shown)
@@ -347,8 +378,8 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 		}
 		code, in = screen.CheckClaude(shown)
 	}
-	if unread && (opts.readBox || cut) {
-		return unreadBoxRefusal()
+	if unread != nil && (opts.readBox || cut) {
+		return n.unreadScreen(pane, unread)
 	}
 	switch code {
 	case screen.DialogOpen:
@@ -390,14 +421,14 @@ func (n *Node) plainBoxRefusal(ctx context.Context, pane, shown, clearDraft stri
 	// own message and call it a draft (as herdr's check does).
 	for wait := time.Now().Add(2 * time.Second); n.ourInput(pane, text) && time.Now().Before(wait); {
 		if !sleepCtx(ctx, 100*time.Millisecond) {
-			return unreadBoxRefusal()
+			return n.unreadScreen(pane, ctx.Err())
 		}
 		s, err := n.readPane(ctx, pane, "visible", 60)
 		if errors.Is(err, errTerminalFinished) {
 			return err
 		}
 		if err != nil {
-			return unreadBoxRefusal()
+			return n.unreadScreen(pane, err)
 		}
 		if text, _ = tuiPromptText(s); promptTextEmpty(text) {
 			return nil
@@ -431,7 +462,8 @@ func (n *Node) plainBoxRefusal(ctx context.Context, pane, shown, clearDraft stri
 }
 
 // errTerminalFinished marks a terminal that has ended or disappeared. ErrNotDelivered separately marks that no input was typed.
-var errTerminalFinished = errors.New("terminal finished")
+// It is the same sentinel the moved herdr-core host marks, so errors.Is survives the package boundary.
+var errTerminalFinished = termherdr.ErrTerminalFinished
 
 // Refusals of a host that takes input on its own terms (herdr-core): it refused the text with nothing typed, or it
 // cannot type text without submitting it.
@@ -446,6 +478,14 @@ const (
 // box: nothing typed. The hub words it by its reason (apierr's notDeliveredKeys, #17057).
 func unreadBoxRefusal() error {
 	return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered_screen_unreadable"), map[string]any{"reason": "screen_unreadable"})
+}
+
+// unreadScreen is unreadBoxRefusal for a read of pane that failed with err: the error to the node's log with the pane
+// and its host, its class (never its words, which may carry paths) to the refusal's read_error (#36072).
+func (n *Node) unreadScreen(pane string, err error) error {
+	class := nodekit.ReadErrorClass(err, herdr.ErrTruncated, errTerminalFinished)
+	n.logf("send to %s refused: screen unreadable (%s host, %s): %v", pane, host.ParsePane(pane).Kind, class, err)
+	return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered_screen_unreadable"), map[string]any{"reason": "screen_unreadable", "read_error": class})
 }
 
 // shellOnlyRefusal refuses a send into a pane whose agent exited, its terminal back at the shell: nothing typed. The
@@ -480,18 +520,16 @@ func deliveryRefusal(err error) error {
 	if errors.Is(err, errTerminalFinished) {
 		return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered_finished"), map[string]any{"reason": "terminal_finished"})
 	}
-	var down *botmuxDownError
-	if errors.As(err, &down) {
-		return refusal(notDelivered, fmt.Sprintf(botmuxDownMessage, down.App, down.Why), nil)
+	if app, why, ok := botmuxDaemonDown(err); ok {
+		return refusal(notDelivered, fmt.Sprintf(botmuxDownMessage, app, why), nil)
 	}
-	var owner *botmuxOwnerRefusedError
-	if errors.As(err, &owner) {
+	if code, ok := botmuxOwnerRefusalKind(err); ok {
 		// botmux's 403 for the owner: say which, so the hub words it (apierr notDeliveredKeys), not "try again shortly".
 		reason := botmuxOwnerRefusedReason
-		switch owner.Code {
-		case botmuxOwnerUnresolved:
+		switch code {
+		case engineport.BotmuxCodeOwnerUnresolved:
 			reason = botmuxOwnerUnresolvedReason
-		case botmuxOwnerMismatch:
+		case engineport.BotmuxCodeOwnerMismatch:
 			reason = botmuxOwnerMismatchReason
 		}
 		return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered_"+reason), map[string]any{"reason": reason})
@@ -527,16 +565,23 @@ func dialogRefusal(plain string) error { return dialogRefusalOf(plain, true) }
 // notice, since the dialog's head and other options may be above them.
 func dialogRefusalOf(plain string, whole bool) error {
 	head, notice := screen.DialogHead(plain), whole && screen.NoticeOnly(plain)
+	picker := whole && !notice && effortPickerShown(plain) // Esc closes it, nothing changed: dismiss_notice may (effort_picker.go)
 	msg := dialogMessage
 	if head != "" {
 		msg = "电脑上的终端正开着一个对话框（「" + clipDialog(head, 120) + "」），这条消息没有发出去："
-		if notice {
+		switch {
+		case notice:
 			msg += "它只是一条通知，按回车就关掉，可以让发送先关掉它再发。"
-		} else {
+		case picker:
+			msg += effortPickerNotice
+		default:
 			msg += "先回答或关掉它再发。"
 		}
 	}
-	data := map[string]any{"notice": notice}
+	data := map[string]any{"notice": notice || picker}
+	if picker {
+		data["picker"] = "effort"
+	}
 	if head != "" {
 		data["dialog"] = head
 	}

@@ -103,13 +103,13 @@ func (s *Service) hasInvestigationFindingScopeBlocker(ctx context.Context, t Tod
 			continue
 		}
 		d := f.Disposition
-		if d.Done != "" && s.findingDoneCovered(t, v, f.Next) {
+		if d.Done != "" && (s.findingDoneCovered(t, v, f.Next) || d.DoneScoped) {
 			continue
 		}
 		if len(d.followUpIDs()) > 0 && s.investigationActionCovered(ctx, t, f) {
 			continue
 		}
-		if d.NeedsUser != "" && s.investigationDecisionCovers(ctx, t, f) {
+		if d.NeedsUser != "" && s.investigationDecisionMatches(ctx, t, f, true) {
 			continue
 		}
 		if d.Drop != "" && s.investigationDropRecorded(ctx, t.ID, f) {
@@ -134,7 +134,6 @@ func criteriaSetDiffers(before, after []string) bool {
 	}
 	return false
 }
-
 func jsonHasKey(raw json.RawMessage, key string) bool {
 	return settings.HasPatchKey(raw, key)
 }
