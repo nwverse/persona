@@ -810,3 +810,90 @@ test('P2-R4-01 & P2-R4-02: backing session row precedence and sequence-aware pla
     stopClientTimers(modelB);
   }
 });
+
+test('P2-R5-02: total-order feed and WS plan authority across delayed alias hydration (no prior prevAuth)', async () => {
+  const makeRoster = () => {
+    const convRow = ResourceRow.from({ id: 'conversation-42', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Main', role: 'main' }, 'conversation');
+    convRow.manager = 'mgr-a';
+    convRow.machine = 'mac-1';
+    const sessRow = ResourceRow.from({ id: 'session-93', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Session' }, 'session');
+    sessRow.manager = 'mgr-a';
+    sessRow.machine = 'mac-1';
+    return { convRow, sessRow };
+  };
+
+  // Case 1: Pre-hydration WS open (session-93, seq 1) -> fresh canonical feed close (conversation-42, observedSeq=1) -> hydration
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    m1.conversations = [];
+    m1.sessions = [];
+    m1.selected = new ResourceRow();
+    m1.rawPendingInteractionsLoaded = true;
+    m1.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p1', conversation: 'session-93', manager: 'mgr-a', state: 'open' } }));
+    const seq1 = m1.currentPlanAuthoritySeq();
+    assert.equal(seq1, 1);
+    // Fresh feed under conversation-42 (no prior prevAuth on conversation-42) closes p1 at observedSeq = 1
+    m1.recordFeedPlans('conversation-42', { p1: { id: 'p1', conversation: 'conversation-42', state: 'done' } }, 'mgr-a', seq1);
+
+    const { convRow, sessRow } = makeRoster();
+    m1.conversations = [convRow];
+    m1.sessions = [sessRow];
+    m1.selected = convRow;
+    assert.equal(m1.activePendingSignalsFor(convRow).activePlanIds.has('p1'), false, 'P2-R5-02(1): fresh canonical feed close must beat same-seq WS open immediately after hydration');
+    // Unrelated feed reconciliation preserves closed tombstone
+    m1.recordFeedPlans('conversation-42', { p9: { id: 'p9', conversation: 'conversation-42', state: 'open' } }, 'mgr-a', seq1);
+    assert.equal(m1.activePendingSignalsFor(convRow).activePlanIds.has('p1'), false, 'P2-R5-02(1): unrelated reconciliation must keep p1 closed');
+    assert.equal(m1.activePendingSignalsFor(convRow).activePlanIds.has('p9'), true);
+    // Delayed pre-WS feed (observedSeq = 0) must not resurrect p1
+    m1.recordFeedPlans('conversation-42', { p1: { id: 'p1', conversation: 'conversation-42', state: 'open' } }, 'mgr-a', 0);
+    assert.equal(m1.activePendingSignalsFor(convRow).activePlanIds.has('p1'), false, 'P2-R5-02(1): delayed feed seq 0 must stay fenced');
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Case 2: Pre-hydration WS close (session-93, seq 1) -> fresh canonical feed reopen (conversation-42, observedSeq=1) -> hydration
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    m2.conversations = [];
+    m2.sessions = [];
+    m2.selected = new ResourceRow();
+    m2.rawPendingInteractionsLoaded = true;
+    m2.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p1', conversation: 'session-93', manager: 'mgr-a', state: 'done' } }));
+    const seq1 = m2.currentPlanAuthoritySeq();
+    assert.equal(seq1, 1);
+    m2.recordFeedPlans('conversation-42', { p1: { id: 'p1', conversation: 'conversation-42', state: 'open' } }, 'mgr-a', seq1);
+
+    const { convRow, sessRow } = makeRoster();
+    m2.conversations = [convRow];
+    m2.sessions = [sessRow];
+    m2.selected = convRow;
+    assert.equal(m2.activePendingSignalsFor(convRow).activePlanIds.has('p1'), true, 'P2-R5-02(2): fresh canonical feed reopen must beat same-seq WS close immediately after hydration');
+    m2.recordFeedPlans('conversation-42', { p9: { id: 'p9', conversation: 'conversation-42', state: 'done' } }, 'mgr-a', seq1);
+    assert.equal(m2.activePendingSignalsFor(convRow).activePlanIds.has('p1'), true, 'P2-R5-02(2): unrelated reconciliation must keep p1 active');
+  } finally {
+    stopClientTimers(m2);
+  }
+
+  // Case 3: Pre-hydration delayed feed (conversation-42, observedSeq=0, p1 open) racing newer WS close (session-93, seq 1) -> hydration
+  const m3 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    m3.conversations = [];
+    m3.sessions = [];
+    m3.selected = new ResourceRow();
+    m3.rawPendingInteractionsLoaded = true;
+    // seq 0 observed before WS close
+    m3.recordFeedPlans('conversation-42', { p1: { id: 'p1', conversation: 'conversation-42', state: 'open' } }, 'mgr-a', 0);
+    // seq 1 WS close under backing session
+    m3.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p1', conversation: 'session-93', manager: 'mgr-a', state: 'done' } }));
+
+    const { convRow, sessRow } = makeRoster();
+    m3.conversations = [convRow];
+    m3.sessions = [sessRow];
+    m3.selected = convRow;
+    assert.equal(m3.activePendingSignalsFor(convRow).activePlanIds.has('p1'), false, 'P2-R5-02(3): seq 1 WS close must beat observedSeq=0 delayed feed after hydration');
+    m3.recordFeedPlans('conversation-42', { p9: { id: 'p9', conversation: 'conversation-42', state: 'done' } }, 'mgr-a', 1);
+    assert.equal(m3.activePendingSignalsFor(convRow).activePlanIds.has('p1'), false, 'P2-R5-02(3): unrelated reconciliation must keep p1 closed');
+  } finally {
+    stopClientTimers(m3);
+  }
+});

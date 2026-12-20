@@ -308,13 +308,15 @@ function strictQuietReceiptOk(result: TranscriptItem | undefined): boolean {
   if (!result || result.is_error === true) return false;
   const obj = parseStrictReceiptObject(result.text);
   if (!obj || obj['quiet'] !== true) return false;
-  if (Object.prototype.hasOwnProperty.call(obj, 'error')) {
-    if (typeof obj['error'] !== 'string' || (obj['error'] as string).trim().length > 0) return false;
-  }
+  if (hasReceiptContradiction(obj)) return false;
   if (Object.prototype.hasOwnProperty.call(obj, 'ok') && obj['ok'] !== true) return false;
   if (Object.prototype.hasOwnProperty.call(obj, 'status')) {
     const st = obj['status'];
     if (typeof st !== 'string' || !/^(?:ok|quiet)$/i.test(st.trim())) return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, 'state')) {
+    const st = obj['state'];
+    if (typeof st !== 'string' || !/^(?:ok|quiet|done|settled)$/i.test(st.trim())) return false;
   }
   return true;
 }
@@ -611,10 +613,12 @@ function evaluateOptInDetachSafety(
       if (bare === 'task_review') {
         const inp = isPlainRecord(it.tool_input) ? it.tool_input : undefined;
         if (!inp || isClippedRecord(inp) || isEscalatedReviewReceiptText(res.text)) return fail;
+        const rawReview = stripTimestampHeaders(res.text || '').trim();
         const revObj = parseStrictReceiptObject(res.text);
+        if ((rawReview.startsWith('{') || rawReview.startsWith('[')) && !revObj) return fail;
         if (revObj && hasReceiptContradiction(revObj)) return fail;
         const verdict = inp['verdict'];
-        if (verdict === 'needs_user') return fail;
+        if (verdict !== 'accepted' && verdict !== 'parked' && verdict !== 'rework') return fail;
         if (verdict === 'accepted' && (inp['user_check'] === true || !isStrictInternalReviewReceipt(res.text, res.is_error === true))) {
           return fail;
         }

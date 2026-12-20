@@ -752,6 +752,77 @@ test('splitBackgroundRounds honors default-off, detaches opt-in routine rounds, 
     { id: 'crv3', role: 'user', kind: 'tool_result', tool_use_id: 'crv-tu', text: '{"background":true}' }
   ];
   assert.equal(classifyTranscriptRoundForDetach(cleanRevRound, false, false), 'patrol');
+
+  // P1-R5-01: Contradictory schedule_run_quiet receipts MUST fail open across strict and legacy-eligible paths
+  for (const badQuiet of [
+    '{"quiet":true,"owner_action":true}',
+    '{"quiet":true,"needs_user":true}',
+    '{"quiet":true,"state":"failed"}',
+    '{"quiet":true,"state":"pending"}',
+    '{"quiet":true,"state":"escalated"}'
+  ]) {
+    const strictQuietRound = [
+      { id: 'sq1', role: 'user', kind: 'text', text: 'Routine patrol', source: { kind: 'patrol' } },
+      { id: 'sq2', role: 'assistant', kind: 'tool_use', tool_use_id: 'sq-tu', tool_name: 'schedule_run_quiet', tool_input: {} },
+      { id: 'sq3', role: 'user', kind: 'tool_result', tool_use_id: 'sq-tu', text: badQuiet }
+    ];
+    assert.equal(classifyTranscriptRoundForDetach(strictQuietRound, false, false), '', `strict quiet must reject ${badQuiet}`);
+
+    const legacyQuietRound = [
+      { id: 'lsq1', role: 'user', kind: 'text', text: 'Supervise', source: { kind: 'supervision', title: 'T' }, injected: { state: 'supervise' } },
+      { id: 'lsq2', role: 'assistant', kind: 'tool_use', tool_use_id: 'lsq-tu', tool_name: 'schedule_run_quiet', tool_input: {} },
+      { id: 'lsq3', role: 'user', kind: 'tool_result', tool_use_id: 'lsq-tu', text: badQuiet }
+    ];
+    assert.equal(splitBackgroundRounds(legacyQuietRound, false, true, true).rounds.length, 0, `legacy quiet must reject ${badQuiet}`);
+  }
+  for (const goodQuiet of ['{"quiet":true}', '{"quiet":true,"status":"ok"}', '{"quiet":true,"state":"quiet"}']) {
+    const okQuietRound = [
+      { id: 'oq1', role: 'user', kind: 'text', text: 'Routine patrol', source: { kind: 'patrol' } },
+      { id: 'oq2', role: 'assistant', kind: 'tool_use', tool_use_id: 'oq-tu', tool_name: 'schedule_run_quiet', tool_input: {} },
+      { id: 'oq3', role: 'user', kind: 'tool_result', tool_use_id: 'oq-tu', text: goodQuiet }
+    ];
+    assert.equal(classifyTranscriptRoundForDetach(okQuietRound, false, false), 'patrol', `clean quiet must pass ${goodQuiet}`);
+  }
+
+  // P2-R5-01: Duplicate-key, malformed JSON, and array structured task_review receipts MUST fail open for parked & rework
+  for (const verdict of ['parked', 'rework']) {
+    for (const badStructured of [
+      '{"background":true,"owner_action":false,"owner_action":true}',
+      '{"background":true,"ok":true,"ok":false}',
+      '{"background":true',
+      '[{"background":true}]'
+    ]) {
+      const strictBad = [
+        { id: 'srx1', role: 'user', kind: 'text', text: 'Review task', source: { kind: 'patrol', push: 'asked' } },
+        { id: 'srx2', role: 'assistant', kind: 'tool_use', tool_use_id: 'srx-tu', tool_name: 'task_review', tool_input: { verdict } },
+        { id: 'srx3', role: 'user', kind: 'tool_result', tool_use_id: 'srx-tu', text: badStructured }
+      ];
+      assert.equal(classifyTranscriptRoundForDetach(strictBad, false, false), '', `strict ${verdict} must reject ${badStructured}`);
+
+      const legacyBad = [
+        { id: 'lrx1', role: 'user', kind: 'text', text: 'Supervise', source: { kind: 'supervision', title: 'T' }, injected: { state: 'supervise' } },
+        { id: 'lrx2', role: 'assistant', kind: 'tool_use', tool_use_id: 'lrx-tu', tool_name: 'task_review', tool_input: { verdict } },
+        { id: 'lrx3', role: 'user', kind: 'tool_result', tool_use_id: 'lrx-tu', text: badStructured }
+      ];
+      assert.equal(splitBackgroundRounds(legacyBad, false, true, true).rounds.length, 0, `legacy ${verdict} must reject ${badStructured}`);
+    }
+    // Positive control: legitimate legacy textual parked/rework receipt still detaches
+    const legacyTextOk = [
+      { id: 'lto1', role: 'user', kind: 'text', text: 'Review task', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'lto2', role: 'assistant', kind: 'tool_use', tool_use_id: 'lto-tu', tool_name: 'task_review', tool_input: { verdict } },
+      { id: 'lto3', role: 'user', kind: 'tool_result', tool_use_id: 'lto-tu', text: `Task t-1 ${verdict} internally.` }
+    ];
+    assert.equal(classifyTranscriptRoundForDetach(legacyTextOk, false, false), 'patrol', `legacy textual ${verdict} must still detach`);
+  }
+  // Unrecognized or missing task_review verdict fails open
+  for (const badInput of [{}, { verdict: 'unknown' }]) {
+    const unknownVerdict = [
+      { id: 'uv1', role: 'user', kind: 'text', text: 'Review task', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'uv2', role: 'assistant', kind: 'tool_use', tool_use_id: 'uv-tu', tool_name: 'task_review', tool_input: badInput },
+      { id: 'uv3', role: 'user', kind: 'tool_result', tool_use_id: 'uv-tu', text: '{"background":true}' }
+    ];
+    assert.equal(classifyTranscriptRoundForDetach(unknownVerdict, false, false), '');
+  }
 });
 
 test('BackgroundSeenStore preserves nanoseconds, per-session isolation, prototype safety & scheduled-run fail-open', () => {

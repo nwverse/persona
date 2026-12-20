@@ -432,6 +432,8 @@ export class SideLandingTarget {
 interface PlanAuthorityEntry {
   open: boolean;
   seq: number;
+  isFeed: boolean;
+  order: number;
 }
 
 interface PlanAliasReconciliation {
@@ -617,6 +619,7 @@ export class ClientModel {
   private rawPendingInteractionsLoaded: boolean = false;
   private openPlanIdsByConversation: Map<string, Set<string>> = new Map();
   private planAuthoritySeq: number = 0;
+  private planWriteOrder: number = 0;
   private wsPlanAuthorityByKey: Map<string, PlanAuthorityEntry> = new Map();
   private publishedPendingSignalsKey: string = '';
   private mainBackgroundOwnerManager: string = '';
@@ -2168,6 +2171,7 @@ export class ClientModel {
     this.openPlanIdsByConversation.clear();
     this.wsPlanAuthorityByKey.clear();
     this.planAuthoritySeq = 0;
+    this.planWriteOrder = 0;
     this.publishedPendingSignalsKey = '';
     this.pendingSignalsRev++;
   }
@@ -3614,7 +3618,12 @@ export class ClientModel {
                 nextSet.delete(planId);
               }
               if (nextOpen !== undefined) {
-                this.wsPlanAuthorityByKey.set(planKey, { open: nextOpen, seq: ++this.planAuthoritySeq });
+                this.wsPlanAuthorityByKey.set(planKey, {
+                  open: nextOpen,
+                  seq: ++this.planAuthoritySeq,
+                  isFeed: false,
+                  order: ++this.planWriteOrder
+                });
               }
               if (prevMerged.changed || !this.setsEqual(prevMerged.origCanonicalSet, nextSet)) {
                 if (nextSet.size > 0) this.openPlanIdsByConversation.set(scopeKey, nextSet);
@@ -4984,6 +4993,12 @@ export class ClientModel {
     return equal;
   }
 
+  private isPlanAuthorityNewer(a: PlanAuthorityEntry, b: PlanAuthorityEntry): boolean {
+    if (a.seq !== b.seq) return a.seq > b.seq;
+    if (a.isFeed !== b.isFeed) return a.isFeed;
+    return a.order > b.order;
+  }
+
   private reconcilePlanAliasKeys(canonicalConv: string, managerId: string = ''): PlanAliasReconciliation {
     const canonicalScopeKey = this.planScopeKey(canonicalConv, managerId);
     const origCanonicalSet = this.openPlanIdsByConversation.get(canonicalScopeKey);
@@ -5021,7 +5036,7 @@ export class ClientModel {
         if (aliasEntry) {
           const canonPlanKey = canonPrefix + pid;
           const prevEntry = this.wsPlanAuthorityByKey.get(canonPlanKey);
-          if (!prevEntry || aliasEntry.seq > prevEntry.seq) {
+          if (!prevEntry || this.isPlanAuthorityNewer(aliasEntry, prevEntry)) {
             this.wsPlanAuthorityByKey.set(canonPlanKey, aliasEntry);
           }
         }
@@ -5065,14 +5080,18 @@ export class ClientModel {
       if (!pid || !state) continue;
       const planKey = scopeKey + '\u0000' + pid;
       const prevAuth = this.wsPlanAuthorityByKey.get(planKey);
-      if (observedSeq >= 0 && (prevAuth ? prevAuth.seq : 0) > observedSeq) continue;
+      if (observedSeq >= 0 && prevAuth && prevAuth.seq > observedSeq) continue;
       const isOpen = state === 'open';
       if (isOpen) nextSet.add(pid);
       else nextSet.delete(pid);
-      if (prevAuth) {
-        const nextSeq = observedSeq >= 0 ? Math.max(prevAuth.seq, observedSeq) : prevAuth.seq;
-        this.wsPlanAuthorityByKey.set(planKey, { open: isOpen, seq: nextSeq });
-      }
+      const effSeq = observedSeq >= 0 ? observedSeq : this.planAuthoritySeq;
+      const nextSeq = prevAuth ? Math.max(prevAuth.seq, effSeq) : effSeq;
+      this.wsPlanAuthorityByKey.set(planKey, {
+        open: isOpen,
+        seq: nextSeq,
+        isFeed: true,
+        order: ++this.planWriteOrder
+      });
     }
     if (merged.changed || !this.setsEqual(merged.origCanonicalSet, nextSet)) {
       if (nextSet.size > 0) this.openPlanIdsByConversation.set(scopeKey, nextSet);
@@ -5155,7 +5174,7 @@ export class ClientModel {
       let winning: PlanAuthorityEntry | undefined;
       for (let i = 0; i < planScopeKeys.length; i++) {
         const entry = this.wsPlanAuthorityByKey.get(planScopeKeys[i] + '\u0000' + pid);
-        if (entry && (!winning || entry.seq > winning.seq)) winning = entry;
+        if (entry && (!winning || this.isPlanAuthorityNewer(entry, winning))) winning = entry;
       }
       if (winning) {
         if (winning.open) activePlanIds.add(pid);
