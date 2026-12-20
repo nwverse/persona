@@ -4642,3 +4642,282 @@ test('P2-R30-01: failed superseding same-query filtered search triggers bounded 
     stopClientTimers(m4);
   }
 });
+
+test('P2-R31-01: delegated filtered GET discarded after failed or pending cross-kind navigation triggers bounded recovery', async () => {
+  const makeK = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'knowledge');
+    r.manager = 'mgr-a';
+    return r;
+  };
+  const makeIn = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'inbox');
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // Case 1: Delegated GET B succeeds [] after rejected listResources('inbox')
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    let saved = false;
+    let saveCalls = 0;
+    let filteredCalls = 0;
+    let resolveA;
+    let resolveB;
+    const archiveCalls = [];
+    m1.repo = () => ({
+      save: async () => { saveCalls++; saved = true; },
+      inbox: () => Promise.reject(new Error('inbox_down')),
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveA = r; });
+          if (filteredCalls === 3) return new Promise((r) => { resolveB = r; });
+          return Promise.resolve([]);
+        }
+        return Promise.resolve(saved ? [newK] : [oldK]);
+      }
+    });
+    await m1.listResources('knowledge');
+    m1.selected = oldK;
+    const origIndex = m1.indexKnowledgeArchive.bind(m1);
+    m1.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m1.searchKnowledge('Old');
+
+    const saveTask = m1.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const searchBTask = m1.searchKnowledge('Old');
+    resolveA([]);
+    assert.equal(await saveTask, true);
+    assert.equal(filteredCalls, 3, 'P2-R31-01(1): no duplicate GET C while GET B pending');
+
+    await m1.listResources('inbox'); // rejects, bumping resourceListSeq without committedResourceEpoch
+    resolveB([]); // succeeds, but discarded by resourceListSeq fence
+    await searchBTask;
+
+    assert.equal(filteredCalls, 4, 'P2-R31-01(1): discarded successful GET B triggers bounded recovery GET C');
+    assert.equal(saveCalls, 1);
+    assert.equal(m1.knowledge[0]?.title, 'New');
+    assert.equal(m1.selected.title, 'New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New']);
+    assert.deepEqual(m1.resourceRows, [], 'P2-R31-01(1): stale [Old] replaced by recovery GET C');
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Case 2: Delegated GET B succeeds [] while inboxTask is pending, followed by inbox rejection
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    let saved = false;
+    let filteredCalls = 0;
+    let resolveA;
+    let resolveB;
+    let rejectInbox;
+    const archiveCalls = [];
+    m2.repo = () => ({
+      save: async () => { saved = true; },
+      inbox: () => new Promise((_r, rej) => { rejectInbox = rej; }),
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveA = r; });
+          if (filteredCalls === 3) return new Promise((r) => { resolveB = r; });
+          return Promise.resolve([]);
+        }
+        return Promise.resolve(saved ? [newK] : [oldK]);
+      }
+    });
+    await m2.listResources('knowledge');
+    m2.selected = oldK;
+    const origIndex = m2.indexKnowledgeArchive.bind(m2);
+    m2.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m2.searchKnowledge('Old');
+
+    const saveTask = m2.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const searchBTask = m2.searchKnowledge('Old');
+    resolveA([]);
+    assert.equal(await saveTask, true);
+
+    const inboxTask = m2.listResources('inbox');
+    resolveB([]);
+    await searchBTask;
+    assert.equal(filteredCalls, 4, 'P2-R31-01(2): recovery GET C ran while inboxTask pending');
+    assert.deepEqual(m2.resourceRows, [], 'P2-R31-01(2): recovery GET C updated resourceRows to []');
+
+    rejectInbox(new Error('inbox_down'));
+    await inboxTask;
+    assert.deepEqual(m2.resourceRows, [], 'P2-R31-01(2): resourceRows stays [] after inbox rejection');
+    assert.equal(m2.knowledge[0]?.title, 'New');
+    assert.equal(m2.selected.title, 'New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New']);
+  } finally {
+    stopClientTimers(m2);
+  }
+
+  // Case 3a: Pending inboxTask resolves [in1] AFTER recovery GET C settled
+  const m3a = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    const in1 = makeIn('in-1', 'Inbox 1');
+    let saved = false;
+    let filteredCalls = 0;
+    let resolveA;
+    let resolveB;
+    let resolveInbox;
+    m3a.repo = () => ({
+      save: async () => { saved = true; },
+      inbox: () => new Promise((r) => { resolveInbox = r; }),
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveA = r; });
+          if (filteredCalls === 3) return new Promise((r) => { resolveB = r; });
+          return Promise.resolve([]);
+        }
+        return Promise.resolve(saved ? [newK] : [oldK]);
+      }
+    });
+    await m3a.listResources('knowledge');
+    m3a.selected = oldK;
+    await m3a.searchKnowledge('Old');
+
+    const saveTask = m3a.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const searchBTask = m3a.searchKnowledge('Old');
+    resolveA([]);
+    assert.equal(await saveTask, true);
+
+    const inboxTask = m3a.listResources('inbox');
+    resolveB([]);
+    await searchBTask;
+    assert.equal(filteredCalls, 4);
+    assert.deepEqual(m3a.resourceRows, []);
+
+    resolveInbox([in1]);
+    await inboxTask;
+    assert.deepEqual(m3a.resourceRows.map((r) => r.id), ['in-1'], 'P2-R31-01(3a): inboxTask commits [in1] after recovery GET C settled');
+    assert.equal(m3a.knowledge[0]?.title, 'New');
+    assert.equal(m3a.selected.title, 'New');
+  } finally {
+    stopClientTimers(m3a);
+  }
+
+  // Case 3b: Pending inboxTask resolves [in1] WHILE recovery GET C is held -> epoch fence preserves inboxSnap identity
+  const m3b = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    const in1 = makeIn('in-1', 'Inbox 1');
+    let saved = false;
+    let filteredCalls = 0;
+    let resolveA;
+    let resolveB;
+    let resolveC;
+    let resolveInbox;
+    m3b.repo = () => ({
+      save: async () => { saved = true; },
+      inbox: () => new Promise((r) => { resolveInbox = r; }),
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveA = r; });
+          if (filteredCalls === 3) return new Promise((r) => { resolveB = r; });
+          return new Promise((r) => { resolveC = r; });
+        }
+        return Promise.resolve(saved ? [newK] : [oldK]);
+      }
+    });
+    await m3b.listResources('knowledge');
+    m3b.selected = oldK;
+    await m3b.searchKnowledge('Old');
+
+    const saveTask = m3b.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const searchBTask = m3b.searchKnowledge('Old');
+    resolveA([]);
+    assert.equal(await saveTask, true);
+
+    const inboxTask = m3b.listResources('inbox');
+    resolveB([]);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(filteredCalls, 4, 'P2-R31-01(3b): recovery GET C is held in flight');
+
+    resolveInbox([in1]);
+    await inboxTask;
+    const inboxSnap = m3b.resourceRows;
+    assert.deepEqual(inboxSnap.map((r) => r.id), ['in-1']);
+
+    resolveC([]);
+    await searchBTask;
+    assert.equal(m3b.resourceRows, inboxSnap, 'P2-R31-01(3b): epoch fence preserves inboxSnap reference identity');
+    assert.equal(m3b.knowledge[0]?.title, 'New');
+    assert.equal(m3b.selected.title, 'New');
+  } finally {
+    stopClientTimers(m3b);
+  }
+
+  // Case 4: Recovery GET C rejects -> strictly 1 bounded retry
+  const m4 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    let saved = false;
+    let filteredCalls = 0;
+    let resolveA;
+    let resolveB;
+    const archiveCalls = [];
+    m4.repo = () => ({
+      save: async () => { saved = true; },
+      inbox: () => Promise.reject(new Error('inbox_down')),
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveA = r; });
+          if (filteredCalls === 3) return new Promise((r) => { resolveB = r; });
+          return Promise.reject(new Error('recovery_c_down'));
+        }
+        return Promise.resolve(saved ? [newK] : [oldK]);
+      }
+    });
+    await m4.listResources('knowledge');
+    m4.selected = oldK;
+    const origIndex = m4.indexKnowledgeArchive.bind(m4);
+    m4.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m4.searchKnowledge('Old');
+
+    const saveTask = m4.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const searchBTask = m4.searchKnowledge('Old');
+    resolveA([]);
+    assert.equal(await saveTask, true);
+
+    await m4.listResources('inbox');
+    resolveB([]);
+    await searchBTask;
+    assert.equal(filteredCalls, 4, 'P2-R31-01(4): strictly 1 bounded recovery attempt');
+    assert.equal(m4.knowledge[0]?.title, 'New');
+    assert.equal(m4.selected.title, 'New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New']);
+  } finally {
+    stopClientTimers(m4);
+  }
+});

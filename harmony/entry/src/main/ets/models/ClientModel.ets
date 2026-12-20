@@ -8336,7 +8336,7 @@ export class ClientModel {
     const listSeq = ++this.resourceListSeq;
     this.activeResourceListKind = kind;
     this.activeKnowledgeSearchQuery = undefined;
-    let failedKnowledgeSeq = 0;
+    let uncommittedKnowledgeSeq = 0;
     try {
       if (kind === 'todo' || kind === 'inbox') {
         if (this.demo) {
@@ -8372,13 +8372,15 @@ export class ClientModel {
         try {
           rows = await this.repo().knowledge(kKind);
         } catch (error) {
-          failedKnowledgeSeq = kSeq;
+          uncommittedKnowledgeSeq = kSeq;
           throw (error instanceof Error ? error : new Error(String(error)));
         } finally {
           this.knowledgeCacheInFlight = Math.max(0, this.knowledgeCacheInFlight - 1);
           if (this.knowledgeCachePendingSeq === kSeq) this.knowledgeCachePendingSeq = 0;
         }
-        this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kKind, kSeq);
+        if (!this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kKind, kSeq)) {
+          uncommittedKnowledgeSeq = kSeq;
+        }
         if (!this.owns(generation, scope) || this.resourceListSeq !== listSeq) return;
         if (this.knowledgeKind !== kKind) return;
         this.commitResourceRows(rows, 'knowledge', false, kKind);
@@ -8389,8 +8391,8 @@ export class ClientModel {
         this.resourceListBusy = false;
         this.busy = false;
       }
-      if (failedKnowledgeSeq > 0) {
-        await this.recoverDelegatedKnowledgeCacheIfNeeded(failedKnowledgeSeq);
+      if (uncommittedKnowledgeSeq > 0) {
+        await this.recoverDelegatedKnowledgeCacheIfNeeded(uncommittedKnowledgeSeq);
       }
     }
   }
@@ -9797,17 +9799,17 @@ export class ClientModel {
       this.filteredSearchPendingKind = kind;
       this.filteredSearchPendingQuery = query;
     }
-    let readFailed = false;
+    let committed = false;
     try {
       const repo = this.repo(), rows = await repo.knowledge(kind, query);
       if (isUnfiltered) {
-        this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kind, kSeq);
+        committed = this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kind, kSeq);
       }
       if (this.owns(generation, scope) && this.knowledgeKind === kind && this.resourceListSeq === listSeq) {
         this.commitResourceRows(rows, 'knowledge', !isUnfiltered, kind, isUnfiltered ? undefined : query);
+        if (!isUnfiltered) committed = true;
       }
     } catch (error) {
-      readFailed = true;
       if (this.owns(generation, scope) && this.knowledgeKind === kind && this.resourceListSeq === listSeq) this.failure(error as Error);
     } finally {
       if (isUnfiltered) {
@@ -9822,7 +9824,7 @@ export class ClientModel {
         this.resourceListBusy = false;
         this.busy = false;
       }
-      if (readFailed) {
+      if (!committed) {
         if (isUnfiltered) {
           await this.recoverDelegatedKnowledgeCacheIfNeeded(kSeq);
         } else {
