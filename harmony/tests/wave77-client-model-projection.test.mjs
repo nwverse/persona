@@ -2021,20 +2021,110 @@ test('P2-R15-01: unified post-mutation reconciliation covers same-kind races, se
     stopClientTimers(mCross);
   }
 
-  // 5. Post-write reconciliation failure on same-kind knowledge DELETE & inbox PUT still returns true
-  const mErr = createModel('hub-1', 'mgr-a', async () => ({}));
+  // 5. Post-write reconciliation failure on same-kind knowledge DELETE & inbox PUT still returns true (isolated models)
+  const mErrKnow = createModel('hub-1', 'mgr-a', async () => ({}));
   try {
     const k1 = makeRow('k-1', 'knowledge', { title: 'Doc 1' });
-    const in1 = makeRow('in-1', 'inbox', { title: 'Inbox 1' });
-    mErr.repo = () => ({
+    let knowCalls = 0;
+    mErrKnow.repo = () => ({
       remove: async () => {},
-      knowledge: async () => { throw new Error('know_get_down'); },
-      save: async () => {},
-      inbox: async () => { throw new Error('inbox_get_down'); }
+      knowledge: async () => { knowCalls++; throw new Error('know_get_down'); }
     });
-    assert.equal(await mErr.deleteResource(k1), true, 'P2-R15-01(5): knowledge DELETE stays true when post-write GET fails');
-    assert.equal(await mErr.saveResource(in1, 'New', '', false), true, 'P2-R15-01(5): inbox PUT stays true when post-write GET fails');
+    assert.equal(await mErrKnow.deleteResource(k1), true, 'P2-R15-01(5): knowledge DELETE stays true when post-write GET fails');
+    assert.equal(knowCalls, 1, 'P2-R15-01(5): same-kind knowledge GET must have been invoked');
   } finally {
-    stopClientTimers(mErr);
+    stopClientTimers(mErrKnow);
+  }
+  const mErrInbox = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const in1 = makeRow('in-1', 'inbox', { title: 'Inbox 1' });
+    let inboxCalls = 0;
+    mErrInbox.repo = () => ({
+      save: async () => {},
+      inbox: async () => { inboxCalls++; throw new Error('inbox_get_down'); }
+    });
+    assert.equal(await mErrInbox.saveResource(in1, 'New', '', false), true, 'P2-R15-01(5): inbox PUT stays true when post-write GET fails');
+    assert.equal(inboxCalls, 1, 'P2-R15-01(5): same-kind inbox GET must have been invoked');
+  } finally {
+    stopClientTimers(mErrInbox);
+  }
+});
+
+test('P2-R16-01: filtered knowledge edit refreshes selected via fenced unfiltered read without clobbering search filter', async () => {
+  const makeK = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'knowledge');
+    r.manager = 'mgr-a';
+    return r;
+  };
+  const oldK = makeK('k-1', 'Old');
+  const newK = makeK('k-1', 'New');
+
+  // Case 1: Unfiltered cache + active 'Old' search -> edit title to 'New' -> search returns [], selected & cache update to 'New'
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    let saved = false;
+    const seenSearchQueries = [];
+    m1.repo = () => ({
+      save: async () => { saved = true; },
+      remove: async () => {},
+      knowledge: async (_kind, query) => {
+        if (query) {
+          seenSearchQueries.push(query);
+          return saved ? [] : [oldK];
+        }
+        return saved ? [newK] : [oldK];
+      }
+    });
+    await m1.listResources('knowledge');
+    m1.selected = oldK;
+    await m1.searchKnowledge('Old');
+    assert.equal(m1.resourceRows.length, 1);
+
+    assert.equal(await m1.saveResource(oldK, 'New', '', false), true, 'P2-R16-01(1): saveResource returns true');
+    assert.deepEqual(seenSearchQueries, ['Old', 'Old'], 'P2-R16-01(1): original Old search filter stays active');
+    assert.equal(m1.resourceRows.length, 0, 'P2-R16-01(1): filtered resourceRows stays empty');
+    assert.equal(m1.selected.title, 'New', 'P2-R16-01(1): selected updated to New rather than stale Old cache');
+    assert.equal(m1.knowledge[0]?.title, 'New', 'P2-R16-01(1): unfiltered knowledge cache updated to New');
+
+    // Original search filter remains active for subsequent mutations
+    await m1.deleteResource(newK);
+    assert.deepEqual(seenSearchQueries, ['Old', 'Old', 'Old'], 'P2-R16-01(1): search filter persists after edit');
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Case 2: Delayed pre-write unfiltered GET resolves after filtered edit -> cannot restore Old in cache, resourceRows, or selected
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    let saved = false;
+    let resolveStaleUnfiltered;
+    let unfilteredCalls = 0;
+    m2.repo = () => ({
+      save: async () => { saved = true; },
+      knowledge: (_kind, query) => {
+        if (query) return Promise.resolve(saved ? [] : [oldK]);
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return new Promise((r) => { resolveStaleUnfiltered = r; });
+        return Promise.resolve([newK]);
+      }
+    });
+    // Pre-write unfiltered GET starts and stalls
+    const staleListTask = m2.listResources('knowledge');
+    m2.knowledge = [oldK];
+    m2.selected = oldK;
+    await m2.searchKnowledge('Old');
+    assert.equal(await m2.saveResource(oldK, 'New', '', false), true);
+    assert.equal(m2.resourceRows.length, 0);
+    assert.equal(m2.selected.title, 'New');
+    assert.equal(m2.knowledge[0]?.title, 'New');
+
+    // Delayed pre-write GET finally resolves with stale [oldK] -> fenced!
+    resolveStaleUnfiltered([oldK]);
+    await staleListTask;
+    assert.equal(m2.resourceRows.length, 0, 'P2-R16-01(2): delayed GET must not restore filtered resourceRows');
+    assert.equal(m2.knowledge[0]?.title, 'New', 'P2-R16-01(2): delayed GET must not restore stale knowledge cache');
+    assert.equal(m2.selected.title, 'New', 'P2-R16-01(2): delayed GET must not restore stale selected');
+  } finally {
+    stopClientTimers(m2);
   }
 });
