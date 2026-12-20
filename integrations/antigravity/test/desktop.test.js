@@ -8688,3 +8688,149 @@ test('desktop close R18 hardening: pendingUnarchive cleanup & drain fence, faile
     assert.equal(countEv('SendUserCascadeMessage'), baseSends, `R18-05 (${kind}): 0 SendUserCascadeMessage dispatches`)
   }
 })
+
+test('desktop live-LS compatibility: prompt-less 404 not_found and cold-trajectory rehydration during idle_retire and archive_guarded', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-r19-live-ls-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const promptlessId = '11111111-2222-4333-8444-555555555555'
+  const coldId = '66666666-7777-4888-8999-aaaaaaaaaaaa'
+  const sidPromptless = 'desktop-agy-' + promptlessId
+  const sidCold = 'desktop-agy-' + coldId
+
+  // Seed local transcript for the cold session so calcRev(listed, undefined) matches the 3 cold .pb steps.
+  const t0 = new Date(Date.now() - 120_000).toISOString()
+  const coldLogs = join(dir, 'brain', coldId, '.system_generated', 'logs')
+  mkdirSync(coldLogs, { recursive: true })
+  writeFileSync(join(coldLogs, 'transcript.jsonl'), [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: t0, content: 'Cold prompt' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: t0, content: 'Cold reply 1' }),
+    JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: t0, content: 'Cold reply 2' }),
+  ].join('\n') + '\n')
+
+  const doneSteps = n => Array.from({ length: n }, (_, i) => ({ stepIndex: i, type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_DONE' }))
+  const notFoundErr = () => Object.assign(new Error('Antigravity GetCascadeTrajectorySteps returned HTTP 404: trajectory not found'), { httpStatus: 404, connectCode: 'not_found' })
+
+  const promptless = { id: promptlessId, archived: false, runState: 'RUN_STATE_IDLE', updatedAt: t0, traj: null }
+  const cold = { id: coldId, archived: false, runState: 'RUN_STATE_IDLE', updatedAt: t0, rehydrated: false, trajId: 'cold-tid-1', trajStatus: 'CASCADE_RUN_STATUS_IDLE', trajUpdatedAt: t0, stepCount: 3, steps: doneSteps(3) }
+  let onCall = null
+
+  const node = await startFakeNode(t)
+  const runtime = createDesktopRuntime({
+    dir, socketPath: node.path, refreshMs: 0, workingPollMs: 0, pollMs: 50,
+    discover: async () => ({ pid: process.pid, httpPort: 19919, csrfToken: 'tok', dir }),
+    conversationCall: async (_h, method, body) => {
+      if (method === 'ListConversations') {
+        return {
+          conversations: [promptless, cold].filter(s => !s.archived).map(s => ({
+            id: s.id, metadata: { createTime: s.updatedAt }, annotations: { archived: s.archived }, state: { runState: s.runState, updateTime: s.updatedAt },
+          })),
+        }
+      }
+      const target = body?.conversationId === promptlessId ? promptless : body?.conversationId === coldId ? cold : null
+      if (!target) throw Object.assign(new Error('not found'), { httpStatus: 404, connectCode: 'not_found' })
+      if (method === 'GetConversation') {
+        return { conversation: { id: target.id, metadata: { createTime: target.updatedAt }, annotations: { archived: target.archived }, state: { runState: target.runState, updateTime: target.updatedAt } } }
+      }
+      if (method === 'UpdateConversation') {
+        if (typeof body?.annotations?.archived === 'boolean') target.archived = body.annotations.archived
+        return {}
+      }
+      return {}
+    },
+    call: async (h, method, body) => {
+      if (onCall) {
+        const res = await onCall(h, method, body)
+        if (res !== undefined) return res
+      }
+      if (method === 'GetAllCascadeTrajectories') {
+        const trajectorySummaries = {}
+        if (promptless.traj) trajectorySummaries[promptlessId] = promptless.traj
+        if (cold.rehydrated) {
+          trajectorySummaries[coldId] = { trajectoryId: cold.trajId, stepCount: cold.stepCount, status: cold.trajStatus, lastModifiedTime: cold.trajUpdatedAt, waitingSteps: [] }
+        }
+        return { trajectorySummaries }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        if (body?.cascadeId === promptlessId) {
+          if (!promptless.traj) throw notFoundErr()
+          return { steps: (body.stepOffset || 0) === 0 ? doneSteps(promptless.traj.stepCount) : [] }
+        }
+        if (body?.cascadeId === coldId) {
+          // Real LS side effect: reading steps from a cold .pb/.db rehydrates it into GetAllCascadeTrajectories.
+          cold.rehydrated = true
+          return { steps: (body.stepOffset || 0) < cold.steps.length ? cold.steps.slice(body.stepOffset || 0) : [] }
+        }
+        throw notFoundErr()
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+
+  const listedRow = sid => (node.last('runtime.sessions')?.sessions ?? []).find(r => r.session_id === sid)
+  await waitUntil('promptless and cold sessions listed', () => listedRow(sidPromptless) && listedRow(sidCold))
+
+  // P1-A.1: Prompt-less session returning HTTP 404 not_found on GetCascadeTrajectorySteps succeeds on idle_retire + archive_guarded (and force-close returns coded RpcError, not raw Error).
+  const pRow1 = listedRow(sidPromptless)
+  await assert.rejects(
+    node.peer.call('session.close', { session_id: sidPromptless, force: true, interaction_id: 'ix-none', expected_rev: pRow1.rev }),
+    err => err?.code === 'agent_busy',
+    'prompt-less force close must reject with coded agent_busy RpcError',
+  )
+  const pClose1 = await node.peer.call('session.close', { session_id: sidPromptless, idle_retire: true, expected_rev: pRow1.rev, expected_updated_at: pRow1.updated_at })
+  assert.ok(pClose1.retirement_token, 'prompt-less idle_retire must succeed and issue retirement_token')
+  assert.deepEqual(await node.peer.call('session.archive_guarded', { session_id: sidPromptless, retirement_token: pClose1.retirement_token }), { ok: true })
+  assert.equal(promptless.archived, true, 'prompt-less archive_guarded must archive without 503 spin')
+
+  // P1-A.2: Prompt-less retirement with closed.tid === null MUST reject archive_guarded (stale_retirement) if a trajectory appears before archive!
+  promptless.archived = false
+  await runtime.listNow()
+  await waitUntil('promptless relisted after unarchive', () => listedRow(sidPromptless))
+  const pRow2 = listedRow(sidPromptless)
+  const pClose2 = await node.peer.call('session.close', { session_id: sidPromptless, idle_retire: true, expected_rev: pRow2.rev, expected_updated_at: pRow2.updated_at })
+  promptless.traj = { trajectoryId: 'new-tid-after-close', stepCount: 1, status: 'CASCADE_RUN_STATUS_IDLE', lastModifiedTime: t0, waitingSteps: [] }
+  await assert.rejects(
+    node.peer.call('session.archive_guarded', { session_id: sidPromptless, retirement_token: pClose2.retirement_token }),
+    err => err?.code === 'stale_retirement',
+    'trajMatchesClosed must reject newly appearing trajectory when closed.tid === null',
+  )
+  assert.equal(promptless.archived, false)
+
+  // P1-A.3: Contradictory HTTP 404 not_found when a trajectory IS expected returns deterministic stale_retirement (not retryable 503 unavailable) in archive_guarded!
+  await runtime.listNow()
+  await waitUntil('promptless with traj listed', () => listedRow(sidPromptless)?.rev === 1)
+  const pRow3 = listedRow(sidPromptless)
+  const pClose3 = await node.peer.call('session.close', { session_id: sidPromptless, idle_retire: true, expected_rev: pRow3.rev, expected_updated_at: pRow3.updated_at })
+  onCall = async (_h, m, b) => { if (m === 'GetCascadeTrajectorySteps' && b?.cascadeId === promptlessId) throw notFoundErr() }
+  await assert.rejects(
+    node.peer.call('session.archive_guarded', { session_id: sidPromptless, retirement_token: pClose3.retirement_token }),
+    err => err?.code === 'stale_retirement',
+    'contradictory 404 not_found with live traj must fail closed with stale_retirement, not unavailable',
+  )
+  onCall = null
+
+  // P1-B.1: Cold session omitted from GetAllCascadeTrajectories initially, rehydrated by GetCascadeTrajectorySteps, succeeds through BOTH idle_retire AND archive_guarded!
+  const cRow1 = listedRow(sidCold)
+  assert.equal(cold.rehydrated, false, 'cold session starts unloaded before idle_retire')
+  const cClose1 = await node.peer.call('session.close', { session_id: sidCold, idle_retire: true, expected_rev: cRow1.rev, expected_updated_at: cRow1.updated_at })
+  assert.equal(cold.rehydrated, true, 'probeWaiting rehydrated the cold trajectory')
+  assert.ok(cClose1.retirement_token, 'cold rehydrated idle_retire must succeed and issue retirement_token')
+  assert.deepEqual(await node.peer.call('session.archive_guarded', { session_id: sidCold, retirement_token: cClose1.retirement_token }), { ok: true })
+  assert.equal(cold.archived, true, 'cold rehydrated session must archive cleanly with rehydrated tid/sc/tm')
+
+  // P1-B.2: Cold rehydration MUST still reject if the rehydrated trajectory has a newer timestamp or extra stepCount!
+  for (const mutation of ['newer_ts', 'extra_step']) {
+    cold.archived = false; cold.rehydrated = false; cold.stepCount = 3; cold.steps = doneSteps(3); cold.trajUpdatedAt = t0
+    await runtime.listNow()
+    await waitUntil(`cold relisted (${mutation})`, () => listedRow(sidCold))
+    const cRowM = listedRow(sidCold)
+    if (mutation === 'newer_ts') cold.trajUpdatedAt = new Date(Date.parse(t0) + 5_000).toISOString()
+    if (mutation === 'extra_step') cold.stepCount = 4
+    await assert.rejects(
+      node.peer.call('session.close', { session_id: sidCold, idle_retire: true, expected_rev: cRowM.rev, expected_updated_at: cRowM.updated_at }),
+      err => err?.code === 'not_retirable',
+      `cold rehydration with ${mutation} must fail closed with not_retirable`,
+    )
+  }
+})
