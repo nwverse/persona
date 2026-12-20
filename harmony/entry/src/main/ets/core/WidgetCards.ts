@@ -826,14 +826,21 @@ export function buildWidgetCardsSnapshot(input: WidgetCardsBuildInput): WidgetCa
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
   // Select the primary active/soon/upcoming meeting across ALL eligible entries before capping stored previews.
+  // Reserve the nearest future meeting so older overlapping meetings never crowd out the next transition (Astra P2-04).
   const fullPick = pickWidgetMeetingFromPreviews(upcomingCandidates, nowMs);
   const upcomingMeetings: WidgetMeetingPreview[] = [];
   if (fullPick.pick) {
     upcomingMeetings.push(fullPick.pick);
   }
+  const nearestFuture = upcomingCandidates.find((cand: WidgetMeetingPreview): boolean =>
+    cand !== fullPick.pick && cand.startsAtMs > nowMs
+  );
+  if (nearestFuture && upcomingMeetings.length < WIDGET_MAX_UPCOMING_MEETINGS) {
+    upcomingMeetings.push(nearestFuture);
+  }
   for (let i = 0; i < upcomingCandidates.length && upcomingMeetings.length < WIDGET_MAX_UPCOMING_MEETINGS; i++) {
     const cand = upcomingCandidates[i];
-    if (fullPick.pick && cand === fullPick.pick) continue;
+    if (cand === fullPick.pick || cand === nearestFuture) continue;
     upcomingMeetings.push(cand);
   }
   upcomingMeetings.sort((a: WidgetMeetingPreview, b: WidgetMeetingPreview): number => {

@@ -110,6 +110,22 @@ export function sanitizeHealthScopeKey(scope: string | undefined | null): string
 /**
  * Clock-skew safe refresh staleness check: recovers cleanly if `nowMs < lastRefreshMs`.
  */
+export function utf8HealthByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
 export function isHealthSnapshotRefreshDue(
   lastRefreshMs: number,
   nowMs: number,

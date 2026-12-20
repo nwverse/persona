@@ -125,20 +125,62 @@ export function sanitizePushDisplayText(
   return clipPushText(cleaned, maxChars);
 }
 
+export const ALLOWED_PUSH_PATHS: readonly string[] = [
+  '/meetings',
+  '/inbox',
+  '/todos',
+  '/sessions',
+  '/swarms',
+  '/agents',
+  '/overview',
+  '/health'
+];
+
+const ALLOWED_PUSH_PATH_SET: Set<string> = new Set<string>(ALLOWED_PUSH_PATHS);
+const ALLOWED_OPEN_TABS: Set<string> = new Set<string>([
+  'meetings',
+  'inbox',
+  'todos',
+  'sessions',
+  'swarms',
+  'agents',
+  'overview',
+  'health'
+]);
+const PUSH_ROUTE_ID_RE: RegExp = /^[A-Za-z0-9._:-]+$/;
+
+export function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
 export function sanitizePushRouteField(raw: string | undefined | null, maxLen: number = 128): string {
   if (typeof raw !== 'string') return '';
   if (!raw || raw.length > maxLen) return '';
   if (raw !== raw.trim()) return '';
   if (ROUTE_FORBIDDEN_RE.test(raw)) return '';
   if (raw.includes('..') || raw.includes('\\')) return '';
+  if (!PUSH_ROUTE_ID_RE.test(raw)) return '';
   if (containsSensitivePushSecret(raw)) return '';
   return raw;
 }
 
 /**
- * Validates push deep links strictly: allows ONLY single-leading-slash relative app paths
- * (e.g. `/meetings`, `/inbox`) or `persona://open?...`, rejecting `javascript:`, `data:`,
- * `file:`, `http:`, `https:`, protocol-relative `//`, traversal `..`, backslashes, and secrets.
+ * Validates push deep links strictly against an explicit allowlist of app routes
+ * (`/meetings`, `/inbox`, `/todos`, `/sessions`, `/swarms`, `/agents`, `/overview`, `/health`)
+ * or `persona://open` with an allowlisted `tab`/`dest`, rejecting `javascript:`, `data:`, `file:`,
+ * `http:`, `https:`, protocol-relative `//`, traversal `..`, backslashes, and secrets.
  */
 export function sanitizePushLink(raw: string | undefined | null): string {
   if (typeof raw !== 'string') return '';
@@ -146,20 +188,57 @@ export function sanitizePushLink(raw: string | undefined | null): string {
   if (!trimmed || trimmed.length > 512) return '';
   if (ROUTE_FORBIDDEN_RE.test(trimmed)) return '';
   if (trimmed.includes('\\') || trimmed.includes('..')) return '';
-  const decodedOnce = decodePercentBounded(trimmed, 4);
-  if (ROUTE_FORBIDDEN_RE.test(decodedOnce) || decodedOnce.includes('..') || decodedOnce.includes('\\')) {
+  const decoded = decodePercentBounded(trimmed, 4);
+  if (ROUTE_FORBIDDEN_RE.test(decoded) || decoded.includes('..') || decoded.includes('\\')) {
     return '';
   }
-  if (containsSensitivePushSecret(trimmed) || containsSensitivePushSecret(decodedOnce)) {
+  if (containsSensitivePushSecret(trimmed) || containsSensitivePushSecret(decoded)) {
     return '';
   }
   if (trimmed.startsWith('/')) {
     if (trimmed.startsWith('//')) return '';
-    if (SENSITIVE_QUERY_RE.test(trimmed) || SENSITIVE_QUERY_RE.test(decodedOnce)) return '';
+    if (SENSITIVE_QUERY_RE.test(trimmed) || SENSITIVE_QUERY_RE.test(decoded)) return '';
+    const qIdx = trimmed.indexOf('?');
+    const hIdx = trimmed.indexOf('#');
+    let pathEnd = trimmed.length;
+    if (qIdx >= 0 && qIdx < pathEnd) pathEnd = qIdx;
+    if (hIdx >= 0 && hIdx < pathEnd) pathEnd = hIdx;
+    const rawPath = trimmed.slice(0, pathEnd);
+    const decodedPath = decodePercentBounded(rawPath, 4);
+    if (!ALLOWED_PUSH_PATH_SET.has(rawPath) || !ALLOWED_PUSH_PATH_SET.has(decodedPath)) {
+      return '';
+    }
     return trimmed;
   }
-  if (/^persona:\/\/open(?:[/?#]|$)/i.test(trimmed)) {
-    if (SENSITIVE_QUERY_RE.test(trimmed) || SENSITIVE_QUERY_RE.test(decodedOnce)) return '';
+  const openMatch = /^persona:\/\/open(?:(\/[^?#]*)?(\?[^#]*)?)?$/i.exec(trimmed);
+  if (openMatch) {
+    if (SENSITIVE_QUERY_RE.test(trimmed) || SENSITIVE_QUERY_RE.test(decoded)) return '';
+    const pathPart = openMatch[1] || '';
+    if (pathPart && pathPart !== '/') {
+      const decPath = decodePercentBounded(pathPart, 4);
+      if (!ALLOWED_PUSH_PATH_SET.has(pathPart) || !ALLOWED_PUSH_PATH_SET.has(decPath)) {
+        return '';
+      }
+    }
+    const queryPart = openMatch[2] || '';
+    if (queryPart.length > 1) {
+      const pairs = queryPart.slice(1).split('&');
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
+        if (!pair) continue;
+        const eq = pair.indexOf('=');
+        if (eq < 0) return '';
+        const k = decodePercentBounded(pair.slice(0, eq), 2).toLowerCase();
+        const v = decodePercentBounded(pair.slice(eq + 1), 2);
+        if (k === 'tab' || k === 'dest') {
+          if (!ALLOWED_OPEN_TABS.has(v.toLowerCase())) return '';
+        } else if (k === 'id' || k === 'session' || k === 'machine' || k === 'profile' || k === 'manager' || k === 'recording_id') {
+          if (!sanitizePushRouteField(v, 128)) return '';
+        } else {
+          return '';
+        }
+      }
+    }
     return trimmed;
   }
   return '';
@@ -278,5 +357,128 @@ export class PushDedupeCache {
 
   clear(): void {
     this.entries.clear();
+  }
+}
+
+export const PUSH_INVALIDATION_THROTTLE_MS: number = 3_000;
+
+export interface PushInvalidationHost {
+  isActive(): boolean;
+  isReady(): boolean;
+  runRefresh(scope: PushInvalidationScope): Promise<boolean>;
+  nowMs?: () => number;
+  scheduleTimer?: (cb: () => void, delayMs: number) => number;
+  cancelTimer?: (handle: number) => void;
+}
+
+/**
+ * Coalescing silent-invalidation coordinator (Astra P1-06):
+ * - Records pending invalidation BEFORE attempting execution.
+ * - Survives disconnected/initializing state, foreground throttling, and failed refreshes.
+ * - Schedules a trailing timer inside the throttle window.
+ * - Clears `pending` ONLY after `runRefresh()` resolves `true`.
+ */
+export class PushInvalidationCoordinator {
+  private pending: boolean = false;
+  private pendingScope: PushInvalidationScope = '';
+  private inFlight: boolean = false;
+  private dirtyDuringFlight: boolean = false;
+  private lastStartedAtMs: number = 0;
+  private timerHandle: number = -1;
+  private readonly throttleMs: number;
+
+  constructor(throttleMs: number = PUSH_INVALIDATION_THROTTLE_MS) {
+    this.throttleMs = Math.max(0, Math.floor(throttleMs));
+  }
+
+  get hasPending(): boolean {
+    return this.pending;
+  }
+
+  get currentScope(): PushInvalidationScope {
+    return this.pendingScope;
+  }
+
+  private mergeScope(next: PushInvalidationScope): void {
+    if (!this.pendingScope || next === 'all' || !next) {
+      this.pendingScope = next || 'all';
+    } else if (this.pendingScope !== next) {
+      this.pendingScope = 'all';
+    }
+  }
+
+  private now(host: PushInvalidationHost): number {
+    return host.nowMs ? host.nowMs() : Date.now();
+  }
+
+  private clearTrailing(host: PushInvalidationHost): void {
+    if (this.timerHandle !== -1) {
+      if (host.cancelTimer) {
+        host.cancelTimer(this.timerHandle);
+      } else {
+        clearTimeout(this.timerHandle);
+      }
+      this.timerHandle = -1;
+    }
+  }
+
+  enqueue(scope: PushInvalidationScope, host: PushInvalidationHost): void {
+    this.pending = true;
+    this.mergeScope(scope);
+    if (this.inFlight) {
+      this.dirtyDuringFlight = true;
+      return;
+    }
+    this.flush(host);
+  }
+
+  flush(host: PushInvalidationHost): void {
+    if (!this.pending || this.inFlight) return;
+    if (!host.isActive() || !host.isReady()) return;
+    const nowMs = this.now(host);
+    if (this.lastStartedAtMs > 0 && nowMs >= this.lastStartedAtMs) {
+      const elapsed = nowMs - this.lastStartedAtMs;
+      if (elapsed < this.throttleMs) {
+        if (this.timerHandle === -1) {
+          const delay = Math.max(1, this.throttleMs - elapsed);
+          const cb = (): void => {
+            this.timerHandle = -1;
+            this.flush(host);
+          };
+          this.timerHandle = host.scheduleTimer
+            ? host.scheduleTimer(cb, delay)
+            : (setTimeout(cb, delay) as Object as number);
+        }
+        return;
+      }
+    }
+    this.clearTrailing(host);
+    this.inFlight = true;
+    this.dirtyDuringFlight = false;
+    this.lastStartedAtMs = nowMs;
+    const runScope = this.pendingScope || 'all';
+    Promise.resolve()
+      .then((): Promise<boolean> => host.runRefresh(runScope))
+      .then(
+        (ok: boolean): void => {
+          this.inFlight = false;
+          if (ok && !this.dirtyDuringFlight) {
+            this.pending = false;
+            this.pendingScope = '';
+          } else if (this.dirtyDuringFlight) {
+            this.flush(host);
+          }
+        },
+        (): void => {
+          this.inFlight = false;
+        }
+      );
+  }
+
+  dispose(host: PushInvalidationHost): void {
+    this.clearTrailing(host);
+    this.pending = false;
+    this.pendingScope = '';
+    this.dirtyDuringFlight = false;
   }
 }

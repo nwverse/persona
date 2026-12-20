@@ -48,6 +48,8 @@ import { nativeBackgroundContinuity } from '../platform/NativeBackgroundContinui
 import type { ContinuousTaskKind } from '../platform/NativeBackgroundContinuity';
 import { nativePushKit } from '../platform/NativePushKit';
 import type { ParsedPushMessage } from '../platform/NativePushKit';
+import { PushInvalidationCoordinator } from '../core/PushNotificationPolicy';
+import type { PushInvalidationHost, PushInvalidationScope } from '../core/PushNotificationPolicy';
 import { deviceLook } from '../models/DeviceLook';
 import { NativeDictation } from '../platform/NativeDictation';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
@@ -114,7 +116,7 @@ export default class EntryAbility extends UIAbility {
   private pendingShareHandoffRecheck: boolean = false;
   private drainingWidgetToggles: boolean = false;
   private reconcilingBackgroundFlag: boolean = false;
-  private lastSilentPushRefreshMs: number = 0;
+  private pushInvalidationCoordinator: PushInvalidationCoordinator = new PushInvalidationCoordinator();
   private lastColdStartMs: number = 0;
   private unsubscribeNet: (() => void) | undefined;
   private unsubscribeTaskCancel: (() => void) | undefined;
@@ -188,6 +190,7 @@ export default class EntryAbility extends UIAbility {
       }
       if (model.ready && (model.connected || model.demo)) {
         this.reconcileBackgroundWorkOnResume();
+        this.pushInvalidationCoordinator.flush(this.pushInvalidationHost());
         this.dispatchMeetingGuardEnd();
       }
     });
@@ -238,7 +241,11 @@ export default class EntryAbility extends UIAbility {
       if (client.demo) {
         nativeWorkScheduler.cancelPeriodicRefresh(this.context);
       } else if (client.profile.id) {
-        nativeWorkScheduler.schedulePeriodicRefresh(this.context);
+        if (typeof nativeWorkScheduler.scheduleAdaptiveRefresh === 'function') {
+          nativeWorkScheduler.scheduleAdaptiveRefresh(this.context).catch(() => {});
+        } else {
+          nativeWorkScheduler.schedulePeriodicRefresh(this.context);
+        }
       }
       this.reconcileBackgroundWorkOnResume();
       syncHomeShortcutsFromModel(client, this.context);
@@ -662,9 +669,28 @@ export default class EntryAbility extends UIAbility {
       }
     };
   }
+  private pushInvalidationHost(): PushInvalidationHost {
+    return {
+      isActive: (): boolean => !this.destroyed && this.visible && !client.demo,
+      isReady: (): boolean => client.ready && client.connected && typeof client.refresh === 'function',
+      runRefresh: async (_scope: PushInvalidationScope): Promise<boolean> => {
+        try {
+          await client.refresh(true);
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+    };
+  }
+
   private handlePushMessage(message: ParsedPushMessage): void {
     if (this.destroyed || client.demo) return;
-    if (message.profile && client.profile?.id && message.profile !== client.profile.id) {
+    // Fail-closed Hub scope fencing: require non-empty matching profile for all Hub-scoped actions.
+    if (!message.profile || !client.profile?.id || message.profile !== client.profile.id) {
+      return;
+    }
+    if (message.manager && client.profile?.manager && message.manager !== client.profile.manager) {
       return;
     }
     if (message.fleet) {
@@ -677,22 +703,15 @@ export default class EntryAbility extends UIAbility {
         if (typeof nativeWorkScheduler.flagReconcileNeededOnResume === 'function') {
           nativeWorkScheduler.flagReconcileNeededOnResume(this.context, 1, `push_invalidate:${scope}`).catch(() => {});
         }
-        return;
       }
-      if (client.ready && client.connected && typeof client.refresh === 'function') {
-        const nowMs = Date.now();
-        if (this.lastSilentPushRefreshMs > 0 && nowMs >= this.lastSilentPushRefreshMs && (nowMs - this.lastSilentPushRefreshMs) < 3000) {
-          return;
-        }
-        this.lastSilentPushRefreshMs = nowMs;
-        client.refresh(true).catch(() => {});
-      }
+      // Record pending refresh durably in the coalescing coordinator (survives offline, throttled, or failed refreshes).
+      this.pushInvalidationCoordinator.enqueue(scope, this.pushInvalidationHost());
       return;
     }
     if (message.machine && message.session && this.visible && client.ready) {
       this.pendingNotification = Wire.payload(
         ['profile', 'manager', 'machine', 'session'],
-        [message.profile || client.profile.id, message.manager || client.profile.manager, message.machine, message.session]
+        [message.profile, message.manager || client.profile.manager, message.machine, message.session]
       );
       this.dispatchNotification();
     }
@@ -723,7 +742,11 @@ export default class EntryAbility extends UIAbility {
     nativeHarmonyShare.suspend();
     NativeDictation.cancelActive();
     if (client.ready && !client.demo && client.profile.id) {
-      nativeWorkScheduler.schedulePeriodicRefresh(this.context);
+      if (typeof nativeWorkScheduler.scheduleAdaptiveRefresh === 'function') {
+        nativeWorkScheduler.scheduleAdaptiveRefresh(this.context).catch(() => {});
+      } else {
+        nativeWorkScheduler.schedulePeriodicRefresh(this.context);
+      }
     }
     this.visible = false;
     this.lifecycle++;
@@ -758,6 +781,7 @@ export default class EntryAbility extends UIAbility {
         this.dispatchXiaoYiRoute();
         this.consumeShareHandoffOnResume();
         this.reconcileBackgroundWorkOnResume();
+        this.pushInvalidationCoordinator.flush(this.pushInvalidationHost());
         clipboardOfferWatcher.onForeground(this.context, client).catch(() => {});
         nativeDesktopStatusBar.syncFromModel(client, this.context).catch(() => {});
         this.syncFloatWindowPulse(client);
@@ -771,6 +795,7 @@ export default class EntryAbility extends UIAbility {
     if (this.unsubscribeNet) { this.unsubscribeNet(); this.unsubscribeNet = undefined; }
     if (this.unsubscribeTaskCancel) { this.unsubscribeTaskCancel(); this.unsubscribeTaskCancel = undefined; }
     nativeNetResilience.stop();
+    this.pushInvalidationCoordinator.dispose(this.pushInvalidationHost());
     nativePushKit.shutdown();
     NativeRecording.onCaptureLifecycle = undefined;
     NativeRecording.onPlaybackLifecycle = undefined;

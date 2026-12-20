@@ -1301,6 +1301,10 @@ export function reconcileMeetingStateAtTime(
 
 export const MAX_MEETING_TIMER_DELAY_MS: number = 2_000_000_000;
 
+export function sameMeetingOccurrence(a: MeetingLiveState, b: MeetingLiveState): boolean {
+  return a.meetingId === b.meetingId && a.startsAtMs === b.startsAtMs;
+}
+
 export function normalizeMeetingRolloverSchedule(
   entries: readonly MeetingLiveScheduleEntry[],
   nowMs: number = Date.now()
@@ -1339,7 +1343,10 @@ export function normalizeMeetingRolloverSchedule(
       isPrivate: (entry.isPrivate === false && !restrictedIds.has(entry.id)) ? false : true
     });
   }
-  eligible.sort((a: MeetingLiveScheduleEntry, b: MeetingLiveScheduleEntry): number => {
+  // Relevance-aware retention (Astra P2-01): always preserve the current winner first,
+  // then future meetings (starting > safeNow) for preemption/next rollover, then other active fallbacks.
+  const currentWinner = deriveMeetingLiveStateFromSchedule(eligible, true, safeNow);
+  const sortEntries = (a: MeetingLiveScheduleEntry, b: MeetingLiveScheduleEntry): number => {
     const aStart = a.startMs as number;
     const bStart = b.startMs as number;
     if (aStart !== bStart) return aStart - bStart;
@@ -1347,8 +1354,42 @@ export function normalizeMeetingRolloverSchedule(
     const bEnd = b.endMs as number;
     if (aEnd !== bEnd) return aEnd - bEnd;
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  };
+  const retained: MeetingLiveScheduleEntry[] = [];
+  const used = new Set<number>();
+  if (currentWinner.phase !== 'none' && currentWinner.phase !== 'ended') {
+    for (let i = 0; i < eligible.length; i++) {
+      const e = eligible[i];
+      if (e.id === currentWinner.meetingId && (e.startMs as number) === currentWinner.startsAtMs) {
+        retained.push(e);
+        used.add(i);
+        break;
+      }
+    }
+  }
+  const futureIdx: number[] = [];
+  const activeFallbackIdx: number[] = [];
+  for (let i = 0; i < eligible.length; i++) {
+    if (used.has(i)) continue;
+    if ((eligible[i].startMs as number) > safeNow) futureIdx.push(i);
+    else activeFallbackIdx.push(i);
+  }
+  futureIdx.sort((i: number, j: number): number => sortEntries(eligible[i], eligible[j]));
+  // Keep latest-ending/latest-starting overlapping active fallbacks first for resume after preemption.
+  activeFallbackIdx.sort((i: number, j: number): number => {
+    const aEnd = eligible[i].endMs as number;
+    const bEnd = eligible[j].endMs as number;
+    if (aEnd !== bEnd) return bEnd - aEnd;
+    return (eligible[j].startMs as number) - (eligible[i].startMs as number);
   });
-  return eligible.slice(0, MAX_MEETING_ROLLOVER_ENTRIES);
+  for (let k = 0; k < futureIdx.length && retained.length < MAX_MEETING_ROLLOVER_ENTRIES; k++) {
+    retained.push(eligible[futureIdx[k]]);
+  }
+  for (let k = 0; k < activeFallbackIdx.length && retained.length < MAX_MEETING_ROLLOVER_ENTRIES; k++) {
+    retained.push(eligible[activeFallbackIdx[k]]);
+  }
+  retained.sort(sortEntries);
+  return retained;
 }
 
 /**

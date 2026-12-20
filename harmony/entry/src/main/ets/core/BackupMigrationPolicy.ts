@@ -22,6 +22,19 @@ export const BACKUP_SAFE_PREF_STORES: readonly string[] = [
   'persona_orchestration_notice'
 ];
 
+export const BACKUP_ALLOWED_KEYS_BY_STORE: Record<string, readonly string[]> = {
+  persona_phone_text_size: ['choice'],
+  persona_live_screen: ['screen.scroll.speed'],
+  persona_dictation: ['choice', 'lastLocale'],
+  persona_meeting_audio: ['echo_with_speaker'],
+  persona_hand_preference: ['hand_mode'],
+  persona_inbox: ['grouping'],
+  persona_phone_alarms: ['asked'],
+  persona_orchestration_notice: ['model_led_retired.seen']
+};
+
+export const BACKUP_MAX_FUTURE_SKEW_MS: number = 7 * 24 * 60 * 60 * 1000;
+
 export type BackupPrimitiveValue = string | number | boolean;
 
 export interface BackupManifest {
@@ -97,13 +110,32 @@ export function isSafeBackupRelativePath(relPath: string | undefined | null): bo
   return true;
 }
 
+export function isAllowlistedBackupKey(storeName: string, key: string | undefined | null): boolean {
+  if (!isAllowlistedBackupStore(storeName) || typeof key !== 'string') return false;
+  const allowed = BACKUP_ALLOWED_KEYS_BY_STORE[storeName];
+  if (!allowed) return false;
+  return allowed.includes(key);
+}
+
 export function resolveSafeBackupFilePath(baseDir: string, fileName: string): string {
   if (typeof baseDir !== 'string' || !baseDir.trim()) return '';
   if (!isSafeBackupRelativePath(fileName) || fileName.includes('/')) return '';
-  if (CONTROL_OR_BIDI_RE.test(baseDir)) return '';
-  const normalizedBase = baseDir.replace(/\/+$/, '');
-  if (!normalizedBase || !normalizedBase.startsWith('/')) return '';
-  return `${normalizedBase}/${fileName}`;
+  if (CONTROL_OR_BIDI_RE.test(baseDir) || baseDir.includes('\\')) return '';
+  const decodedBase = decodePercentBounded(baseDir, 3);
+  if (CONTROL_OR_BIDI_RE.test(decodedBase) || decodedBase.includes('\\')) return '';
+  if (!baseDir.startsWith('/') || !decodedBase.startsWith('/')) return '';
+  const trimmedBase = baseDir.replace(/\/+$/, '');
+  const trimmedDecoded = decodedBase.replace(/\/+$/, '');
+  if (!trimmedBase || !trimmedDecoded) return '';
+  const rawSegs = trimmedBase.slice(1).split('/');
+  for (let i = 0; i < rawSegs.length; i++) {
+    if (!rawSegs[i] || rawSegs[i] === '.' || rawSegs[i] === '..') return '';
+  }
+  const decSegs = trimmedDecoded.slice(1).split('/');
+  for (let i = 0; i < decSegs.length; i++) {
+    if (!decSegs[i] || decSegs[i] === '.' || decSegs[i] === '..') return '';
+  }
+  return `${trimmedBase}/${fileName}`;
 }
 
 export function isSensitiveBackupKey(key: string | undefined | null): boolean {
@@ -175,7 +207,7 @@ export function sanitizeBackupManifestForExport(
     let storeCount = 0;
     for (let k = 0; k < keys.length; k++) {
       const key = keys[k];
-      if (storeCount >= BACKUP_MAX_KEYS_PER_STORE || isSensitiveBackupKey(key)) {
+      if (storeCount >= BACKUP_MAX_KEYS_PER_STORE || isSensitiveBackupKey(key) || !isAllowlistedBackupKey(storeName, key)) {
         skippedKeys++;
         continue;
       }
@@ -233,7 +265,8 @@ export function sanitizeBackupManifestForExport(
 
 export function parseAndValidateBackupManifestForRestore(
   rawJson: string | undefined | null,
-  _bundleVersionCode: number = 0
+  bundleVersionCode: number = 0,
+  nowMs: number = Date.now()
 ): BackupRestoreValidationResult {
   const emptyEntries: Record<string, Record<string, BackupPrimitiveValue>> = {};
   if (typeof rawJson !== 'string' || !rawJson.trim()) {
@@ -260,6 +293,24 @@ export function parseAndValidateBackupManifestForRestore(
   const version = root['version'];
   if (typeof version !== 'number' || !Number.isInteger(version) || version !== BACKUP_MANIFEST_VERSION) {
     return { ok: false, reason: 'unsupported_version', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
+  }
+  if (Object.prototype.hasOwnProperty.call(root, 'createdAtMs')) {
+    const createdAt = root['createdAtMs'];
+    if (typeof createdAt !== 'number' || !Number.isFinite(createdAt) || createdAt < 0 || !Number.isInteger(createdAt)) {
+      return { ok: false, reason: 'invalid_created_at', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
+    }
+    if (Number.isFinite(nowMs) && nowMs > 0 && createdAt > nowMs + BACKUP_MAX_FUTURE_SKEW_MS) {
+      return { ok: false, reason: 'future_manifest_timestamp', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(root, 'appVersionCode')) {
+    const appVer = root['appVersionCode'];
+    if (typeof appVer !== 'number' || !Number.isFinite(appVer) || appVer < 0 || !Number.isInteger(appVer)) {
+      return { ok: false, reason: 'invalid_app_version', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
+    }
+    if (typeof bundleVersionCode === 'number' && Number.isInteger(bundleVersionCode) && bundleVersionCode > 0 && appVer > bundleVersionCode) {
+      return { ok: false, reason: 'newer_app_version', entries: emptyEntries, acceptedStores: 0, acceptedKeys: 0, rejectedKeys: 0 };
+    }
   }
   const rawStores = root['stores'];
   if (!rawStores || typeof rawStores !== 'object' || Array.isArray(rawStores)) {
@@ -295,7 +346,7 @@ export function parseAndValidateBackupManifestForRestore(
     let storeCount = 0;
     for (let k = 0; k < keys.length; k++) {
       const key = keys[k];
-      if (storeCount >= BACKUP_MAX_KEYS_PER_STORE || isSensitiveBackupKey(key)) {
+      if (storeCount >= BACKUP_MAX_KEYS_PER_STORE || isSensitiveBackupKey(key) || !isAllowlistedBackupKey(storeName, key)) {
         rejectedKeys++;
         continue;
       }

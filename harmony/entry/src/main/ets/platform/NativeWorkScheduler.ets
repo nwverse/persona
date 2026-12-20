@@ -3,6 +3,7 @@ import { workScheduler } from '@kit.BackgroundTasksKit';
 import {
   WIDGET_STORE_LAST_BG_REFRESH_KEY,
   WIDGET_STORE_NAME,
+  WIDGET_STORE_PENDING_TOGGLES_KEY,
   WIDGET_STORE_RECONCILE_FLAG_KEY
 } from '../core/WidgetCards';
 import {
@@ -81,16 +82,12 @@ export function buildWidgetRefreshWorkInfo(
   cycleMs: number = DEFAULT_WORK_SCHEDULER_CYCLE_MS,
   options?: ScheduleRefreshOptions
 ): workScheduler.WorkInfo {
-  const safeCycle = options
-    ? computeAdaptiveWorkCycleMs({
-        baseCycleMs: cycleMs,
-        consecutiveFailures: options.consecutiveFailures,
-        lowBattery: options.lowBattery,
-        hasPendingWork: options.hasPendingWork
-      })
-    : (Number.isFinite(cycleMs)
-        ? Math.max(MIN_WORK_SCHEDULER_CYCLE_MS, Math.floor(cycleMs))
-        : DEFAULT_WORK_SCHEDULER_CYCLE_MS);
+  const safeCycle = computeAdaptiveWorkCycleMs({
+    baseCycleMs: cycleMs,
+    consecutiveFailures: options?.consecutiveFailures,
+    lowBattery: options?.lowBattery,
+    hasPendingWork: options?.hasPendingWork
+  });
   const info: workScheduler.WorkInfo = {
     workId: WIDGET_REFRESH_WORK_ID,
     bundleName: resolveBundleName(context),
@@ -139,6 +136,40 @@ export class NativeWorkSchedulerController {
     } catch (_) {
       return false;
     }
+  }
+
+  /**
+   * Reads persisted scheduler health & pending work state before scheduling so production
+   * background/cold-start calls automatically apply failure backoff and pending acceleration.
+   */
+  async scheduleAdaptiveRefresh(
+    context: common.Context,
+    options?: ScheduleRefreshOptions
+  ): Promise<boolean> {
+    const health = await this.readBackgroundHealth(context);
+    let hasPendingWork = options?.hasPendingWork === true || health.pendingDelivery === true;
+    if (!hasPendingWork) {
+      try {
+        const flagRaw = await widgetSharedStore.get(context, WIDGET_STORE_RECONCILE_FLAG_KEY, WIDGET_STORE_NAME);
+        const flag = parseReconcileFlag(flagRaw);
+        if (flag && flag.pendingCount > 0) hasPendingWork = true;
+        if (!hasPendingWork) {
+          const togglesRaw = await widgetSharedStore.get(context, WIDGET_STORE_PENDING_TOGGLES_KEY, WIDGET_STORE_NAME);
+          if (togglesRaw && togglesRaw.trim().length > 2 && togglesRaw.trim() !== '[]') {
+            hasPendingWork = true;
+          }
+        }
+      } catch (_) {}
+    }
+    return this.schedulePeriodicRefresh(context, DEFAULT_WORK_SCHEDULER_CYCLE_MS, {
+      consecutiveFailures: options?.consecutiveFailures !== undefined
+        ? options.consecutiveFailures
+        : health.consecutiveFailures,
+      lowBattery: options?.lowBattery,
+      hasPendingWork: hasPendingWork,
+      batteryOkayOnly: options?.batteryOkayOnly,
+      storageOkayOnly: options?.storageOkayOnly
+    });
   }
 
   cancelPeriodicRefresh(context: common.Context): boolean {

@@ -24,6 +24,11 @@ export default class PersonaRemoteNotificationAbility extends RemoteNotification
     remoteNotificationInfo: pushCommon.RemoteNotificationInfo
   ): Promise<pushCommon.RemoteNotificationContent> {
     const parsed = parsePushPayload('DEFAULT', remoteNotificationInfo);
+    // Silent invalidations must never render a visible lock-screen notification.
+    // PushKit delivers true background syncs through the BACKGROUND channel lifecycle.
+    if (parsed.actionKind === 'silent_invalidate' || parsed.silent === true) {
+      return {} as pushCommon.RemoteNotificationContent;
+    }
     const fallbackTitle = this.readLocalizedString('push_remote_notification_title', 'Persona');
     const fallbackBody = this.readLocalizedString('push_remote_notification_body', 'Open Persona for the latest update.');
     const title = sanitizePushDisplayText(parsed.title, fallbackTitle, 120);
@@ -50,8 +55,12 @@ export default class PersonaRemoteNotificationAbility extends RemoteNotification
         parameters: params
       }
     };
-    if (typeof parsed.badgeNumber === 'number' && parsed.badgeNumber > 0) {
-      content.badgeNumber = parsed.badgeNumber;
+    if (typeof parsed.badgeNumber === 'number') {
+      if (parsed.badgeNumber === 0) {
+        content.setBadgeNumber = 0;
+      } else if (parsed.badgeNumber > 0) {
+        content.badgeNumber = parsed.badgeNumber;
+      }
     }
     return content;
   }

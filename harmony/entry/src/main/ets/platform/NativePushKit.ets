@@ -17,7 +17,8 @@ import {
   normalizePushBadgeNumber,
   sanitizePushDisplayText,
   sanitizePushLink,
-  sanitizePushRouteField
+  sanitizePushRouteField,
+  utf8ByteLength
 } from '../core/PushNotificationPolicy';
 import type { PushActionKind, PushInvalidationScope } from '../core/PushNotificationPolicy';
 
@@ -67,7 +68,10 @@ function readObjectField(obj: Record<string, Object>, key: string): Record<strin
 }
 
 export function parsePushPayload(channel: PushChannelType, payload: pushCommon.PushPayload | undefined): ParsedPushMessage {
-  const raw = typeof payload?.data === 'string' ? payload.data.slice(0, MAX_PUSH_DATA_BYTES) : '';
+  const rawCandidate = typeof payload?.data === 'string' ? payload.data : '';
+  const oversized = rawCandidate.length > 0 && utf8ByteLength(rawCandidate) > MAX_PUSH_DATA_BYTES;
+  // Fail closed on oversized JSON payloads instead of slicing mid-object (Astra P3-02).
+  const raw = oversized ? '' : rawCandidate;
   let parsed: Record<string, Object> = {};
   if (raw.trim().startsWith('{')) {
     try {

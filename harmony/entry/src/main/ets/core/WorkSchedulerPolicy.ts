@@ -19,6 +19,8 @@ export interface WorkSchedulerHealthState {
   consecutiveFailures: number;
   lastRefreshedForms: number;
   lastReason: string;
+  pendingDelivery?: boolean;
+  scanTruncated?: boolean;
 }
 
 export interface AdaptiveCycleInput {
@@ -36,6 +38,7 @@ export interface BackgroundSkipInput {
   hasPendingToggles?: boolean;
   hasPendingReconcile?: boolean;
   meetingNeedsRollover?: boolean;
+  pendingDelivery?: boolean;
 }
 
 export interface BackgroundOutcomeInput {
@@ -44,6 +47,8 @@ export interface BackgroundOutcomeInput {
   skipped?: boolean;
   refreshedForms?: number;
   reason?: string;
+  pendingDelivery?: boolean;
+  scanTruncated?: boolean;
 }
 
 function safeNonNegativeInt(value: Object | number | undefined, fallback: number = 0): number {
@@ -70,7 +75,9 @@ export function defaultWorkSchedulerHealth(): WorkSchedulerHealthState {
     lastSkippedAt: 0,
     consecutiveFailures: 0,
     lastRefreshedForms: 0,
-    lastReason: ''
+    lastReason: '',
+    pendingDelivery: false,
+    scanTruncated: false
   };
 }
 
@@ -113,6 +120,7 @@ export function shouldSkipBackgroundRefresh(input: BackgroundSkipInput): boolean
   if (input.hasPendingToggles === true) return false;
   if (input.hasPendingReconcile === true) return false;
   if (input.meetingNeedsRollover === true) return false;
+  if (input.pendingDelivery === true) return false;
   const lastSuccessAt = safeNonNegativeInt(input.lastSuccessAt, 0);
   const nowMs = safeNonNegativeInt(input.nowMs, 0);
   if (lastSuccessAt <= 0 || nowMs <= 0) return false;
@@ -140,7 +148,9 @@ export function parseWorkSchedulerHealth(raw: string | undefined | null): WorkSc
         safeNonNegativeInt(rec['consecutiveFailures'], 0)
       ),
       lastRefreshedForms: safeNonNegativeInt(rec['lastRefreshedForms'], 0),
-      lastReason: sanitizeReason(rec['lastReason'], '')
+      lastReason: sanitizeReason(rec['lastReason'], ''),
+      pendingDelivery: rec['pendingDelivery'] === true,
+      scanTruncated: rec['scanTruncated'] === true
     };
   } catch (_) {
     return defaultWorkSchedulerHealth();
@@ -157,7 +167,9 @@ export function serializeWorkSchedulerHealth(state: WorkSchedulerHealthState): s
       safeNonNegativeInt(state.consecutiveFailures, 0)
     ),
     lastRefreshedForms: safeNonNegativeInt(state.lastRefreshedForms, 0),
-    lastReason: sanitizeReason(state.lastReason, '')
+    lastReason: sanitizeReason(state.lastReason, ''),
+    pendingDelivery: state.pendingDelivery === true,
+    scanTruncated: state.scanTruncated === true
   });
 }
 
@@ -167,6 +179,8 @@ export function recordWorkSchedulerOutcome(
 ): WorkSchedulerHealthState {
   const nowMs = safeNonNegativeInt(outcome.nowMs, Date.now());
   const reason = sanitizeReason(outcome.reason, outcome.skipped ? 'cooldown_skip' : outcome.ok ? 'ok' : 'error');
+  const pendingDelivery = outcome.pendingDelivery !== undefined ? outcome.pendingDelivery === true : prev.pendingDelivery === true;
+  const scanTruncated = outcome.scanTruncated !== undefined ? outcome.scanTruncated === true : prev.scanTruncated === true;
   if (outcome.skipped === true) {
     return {
       lastRunAt: prev.lastRunAt,
@@ -174,7 +188,9 @@ export function recordWorkSchedulerOutcome(
       lastSkippedAt: nowMs,
       consecutiveFailures: prev.consecutiveFailures,
       lastRefreshedForms: prev.lastRefreshedForms,
-      lastReason: reason
+      lastReason: reason,
+      pendingDelivery: pendingDelivery,
+      scanTruncated: scanTruncated
     };
   }
   if (outcome.ok) {
@@ -184,7 +200,9 @@ export function recordWorkSchedulerOutcome(
       lastSkippedAt: prev.lastSkippedAt,
       consecutiveFailures: 0,
       lastRefreshedForms: safeNonNegativeInt(outcome.refreshedForms, 0),
-      lastReason: reason
+      lastReason: reason,
+      pendingDelivery: outcome.pendingDelivery === true,
+      scanTruncated: scanTruncated
     };
   }
   return {
@@ -193,6 +211,8 @@ export function recordWorkSchedulerOutcome(
     lastSkippedAt: prev.lastSkippedAt,
     consecutiveFailures: Math.min(WORK_SCHEDULER_MAX_FAILURE_STREAK, prev.consecutiveFailures + 1),
     lastRefreshedForms: safeNonNegativeInt(outcome.refreshedForms, 0),
-    lastReason: reason
+    lastReason: reason,
+    pendingDelivery: pendingDelivery,
+    scanTruncated: scanTruncated
   };
 }

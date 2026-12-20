@@ -73,6 +73,12 @@ function parseStringRecord(raw: string): Record<string, string> {
   return out;
 }
 
+interface MutationScanResult {
+  ok: boolean;
+  count: number;
+  truncated: boolean;
+}
+
 interface BackgroundMaintenanceSnapshot {
   skipped: boolean;
   health: WorkSchedulerHealthState;
@@ -81,6 +87,7 @@ interface BackgroundMaintenanceSnapshot {
   formIds: string[];
   dims: Record<string, string>;
   names: Record<string, string>;
+  needsDelivery: boolean;
 }
 
 /**
@@ -90,45 +97,72 @@ interface BackgroundMaintenanceSnapshot {
  * plus queued widget todo toggles so `EntryAbility` / `ClientModel` reconciles on next resume.
  */
 export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionAbility {
-  private stopped: boolean = false;
+  private runGeneration: number = 0;
+
+  private isStaleRun(generation: number): boolean {
+    return generation !== this.runGeneration;
+  }
 
   onWorkStart(_work: workScheduler.WorkInfo): void {
-    this.stopped = false;
-    void this.runBackgroundMaintenance();
+    const generation = ++this.runGeneration;
+    void this.runBackgroundMaintenance(generation);
   }
 
   onWorkStop(_work: workScheduler.WorkInfo): void {
-    this.stopped = true;
+    ++this.runGeneration;
   }
 
-  private async countStaleUnknownMutations(): Promise<number> {
+  private async countStaleUnknownMutations(generation: number): Promise<MutationScanResult> {
     const local = new LocalStore();
     try {
       await local.open(this.context);
-      if (this.stopped) return 0;
+      if (this.isStaleRun(generation)) {
+        return { ok: false, count: 0, truncated: false };
+      }
       const unknownKeys = await local.keys('mutations:', '"state":"unknown"');
-      if (this.stopped) return 0;
+      if (this.isStaleRun(generation)) {
+        return { ok: false, count: 0, truncated: false };
+      }
       const pendingKeys = await local.keys('mutations:', '"state":"pending"');
       const unsettled = new Set<string>();
-      for (let i = 0; i < unknownKeys.length && i < WORK_SCHEDULER_MAX_MUTATION_SCAN; i++) {
-        if (this.stopped) return unsettled.size;
+      // Single SHARED budget across unknown + pending keys (never 256 + 256 = 512).
+      let remaining = WORK_SCHEDULER_MAX_MUTATION_SCAN;
+      let truncated = false;
+      for (let i = 0; i < unknownKeys.length; i++) {
+        if (this.isStaleRun(generation)) {
+          return { ok: false, count: unsettled.size, truncated: truncated };
+        }
+        if (remaining <= 0) {
+          truncated = true;
+          break;
+        }
+        remaining--;
         unsettled.add(unknownKeys[i]);
       }
       // Crashed in-flight pending writes (`confirmedPending: false`) transition to 'unknown' on restore.
-      for (let i = 0; i < pendingKeys.length && i < WORK_SCHEDULER_MAX_MUTATION_SCAN; i++) {
-        if (this.stopped) return unsettled.size;
+      for (let i = 0; i < pendingKeys.length; i++) {
+        if (this.isStaleRun(generation)) {
+          return { ok: false, count: unsettled.size, truncated: truncated };
+        }
         const key = pendingKeys[i];
         if (unsettled.has(key)) continue;
+        if (remaining <= 0) {
+          truncated = true;
+          break;
+        }
+        remaining--;
         try {
           const raw = await local.get(key);
           if (raw && raw.includes('"confirmedPending":false')) {
             unsettled.add(key);
           }
-        } catch (_) {}
+        } catch (_) {
+          return { ok: false, count: unsettled.size, truncated: true };
+        }
       }
-      return unsettled.size;
+      return { ok: true, count: unsettled.size, truncated: truncated };
     } catch (_) {
-      return 0;
+      return { ok: false, count: 0, truncated: false };
     } finally {
       try {
         await local.close();
@@ -136,14 +170,41 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
     }
   }
 
-  async runBackgroundMaintenance(): Promise<number> {
-    if (this.stopped) return 0;
-    let refreshedForms = 0;
+  private async recordFailureBestEffort(nowMs: number, reason: string): Promise<void> {
     try {
-      const unknownMutationsCount = await this.countStaleUnknownMutations();
-      if (this.stopped) return 0;
+      await widgetSharedStore.update<void>(
+        this.context,
+        [WIDGET_STORE_BG_HEALTH_KEY],
+        (current: Record<string, string>): WidgetStoreMutation<void> => {
+          const latest = parseWorkSchedulerHealth(current[WIDGET_STORE_BG_HEALTH_KEY] || '');
+          const next = recordWorkSchedulerOutcome(latest, {
+            nowMs: nowMs,
+            ok: false,
+            refreshedForms: 0,
+            reason: reason,
+            pendingDelivery: true
+          });
+          const writes: Record<string, string> = {};
+          writes[WIDGET_STORE_BG_HEALTH_KEY] = serializeWorkSchedulerHealth(next);
+          return { writes: writes, result: undefined };
+        },
+        WIDGET_STORE_NAME
+      );
+    } catch (_) {}
+  }
 
-      const nowMs = Date.now();
+  async runBackgroundMaintenance(expectedGeneration?: number): Promise<number> {
+    const generation = expectedGeneration !== undefined ? expectedGeneration : ++this.runGeneration;
+    if (this.isStaleRun(generation)) return 0;
+    const nowMs = Date.now();
+    let refreshedForms = 0;
+    let transientFailures = 0;
+    let permanentFailures = 0;
+    try {
+      const scanResult = await this.countStaleUnknownMutations(generation);
+      if (this.isStaleRun(generation)) return 0;
+      const unknownMutationsCount = scanResult.count;
+
       const readKeys: string[] = [
         WIDGET_STORE_SNAPSHOT_KEY,
         WIDGET_STORE_CARDS_KEY,
@@ -167,20 +228,23 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
             rolledCards.nextMeetingId !== cardsSnapshot.nextMeetingId
           );
           const reconcileTotal = unknownMutationsCount + pendingToggles.length;
+          const needsDelivery = meetingNeedsRollover || reconcileTotal > 0 || prevHealth.pendingDelivery === true;
           const skip = shouldSkipBackgroundRefresh({
             lastSuccessAt: prevHealth.lastSuccessAt,
             nowMs: nowMs,
             hasPendingToggles: pendingToggles.length > 0,
             hasPendingReconcile: reconcileTotal > 0,
-            meetingNeedsRollover: meetingNeedsRollover
+            meetingNeedsRollover: meetingNeedsRollover,
+            pendingDelivery: prevHealth.pendingDelivery === true
           });
 
-          if (skip) {
+          if (skip && scanResult.ok) {
             const skippedHealth = recordWorkSchedulerOutcome(prevHealth, {
               nowMs: nowMs,
               ok: true,
               skipped: true,
-              reason: 'cooldown_skip'
+              reason: 'cooldown_skip',
+              scanTruncated: scanResult.truncated
             });
             const skipWrites: Record<string, string> = {};
             skipWrites[WIDGET_STORE_BG_HEALTH_KEY] = serializeWorkSchedulerHealth(skippedHealth);
@@ -193,7 +257,8 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
                 updatedCards: rolledCards,
                 formIds: [],
                 dims: {},
-                names: {}
+                names: {},
+                needsDelivery: false
               }
             };
           }
@@ -215,6 +280,19 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
               reason: unknownMutationsCount > 0 ? 'unknown_mutations' : 'pending_widget_toggles'
             });
           }
+          if (needsDelivery) {
+            const markPending: WorkSchedulerHealthState = {
+              lastRunAt: prevHealth.lastRunAt,
+              lastSuccessAt: prevHealth.lastSuccessAt,
+              lastSkippedAt: prevHealth.lastSkippedAt,
+              consecutiveFailures: prevHealth.consecutiveFailures,
+              lastRefreshedForms: prevHealth.lastRefreshedForms,
+              lastReason: prevHealth.lastReason,
+              pendingDelivery: true,
+              scanTruncated: scanResult.truncated
+            };
+            writes[WIDGET_STORE_BG_HEALTH_KEY] = serializeWorkSchedulerHealth(markPending);
+          }
 
           return {
             writes: writes,
@@ -225,20 +303,21 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
               updatedCards: updatedCards,
               formIds: parseStringArray(current[WIDGET_STORE_FORM_IDS_KEY] || ''),
               dims: parseStringRecord(current[WIDGET_STORE_FORM_DIMS_KEY] || ''),
-              names: parseStringRecord(current[WIDGET_STORE_FORM_NAMES_KEY] || '')
+              names: parseStringRecord(current[WIDGET_STORE_FORM_NAMES_KEY] || ''),
+              needsDelivery: needsDelivery
             }
           };
         },
         WIDGET_STORE_NAME
       );
 
-      if (this.stopped || prepared.skipped) return 0;
+      if (this.isStaleRun(generation) || prepared.skipped) return 0;
 
       const legacySnapshot = parseWidgetSnapshot(prepared.legacyRaw);
       const staleIds: string[] = [];
 
       for (let i = 0; i < prepared.formIds.length; i++) {
-        if (this.stopped) break;
+        if (this.isStaleRun(generation)) break;
         const formId = prepared.formIds[i];
         const dim = prepared.dims[formId] || '2*4';
         const formName: WidgetFormName = normalizeWidgetFormName(prepared.names[formId]);
@@ -252,26 +331,39 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
         } catch (err) {
           // Prune ONLY permanent FormKit error codes (16501001 non-existent, 16501003 not owned).
           if (isPermanentFormUpdateError(err as Object)) {
+            permanentFailures++;
             staleIds.push(formId);
+          } else {
+            transientFailures++;
           }
         }
       }
 
-      if (!this.stopped) {
-        const allTransientFailed = prepared.formIds.length > 0 && refreshedForms === 0 && staleIds.length === 0;
-        const nextHealth = recordWorkSchedulerOutcome(prepared.health, {
-          nowMs: nowMs,
-          ok: !allTransientFailed,
-          refreshedForms: refreshedForms,
-          reason: allTransientFailed ? 'forms_update_failed' : 'ok'
-        });
+      if (!this.isStaleRun(generation)) {
+        const eligibleCount = prepared.formIds.length - permanentFailures;
+        const runOk = scanResult.ok && transientFailures === 0 && (eligibleCount <= 0 || refreshedForms > 0);
+        const reason = !scanResult.ok
+          ? 'scan_failed'
+          : transientFailures > 0
+            ? (refreshedForms > 0 ? 'partial_forms_failed' : 'forms_update_failed')
+            : 'ok';
         const finalReadKeys: string[] = staleIds.length > 0
-          ? [WIDGET_STORE_FORM_IDS_KEY, WIDGET_STORE_FORM_DIMS_KEY, WIDGET_STORE_FORM_NAMES_KEY]
-          : [];
+          ? [WIDGET_STORE_BG_HEALTH_KEY, WIDGET_STORE_FORM_IDS_KEY, WIDGET_STORE_FORM_DIMS_KEY, WIDGET_STORE_FORM_NAMES_KEY]
+          : [WIDGET_STORE_BG_HEALTH_KEY];
         await widgetSharedStore.update<void>(
           this.context,
           finalReadKeys,
           (current: Record<string, string>): WidgetStoreMutation<void> => {
+            // Re-read latest health inside the transaction so concurrent updates/resets are never clobbered (Astra P2-08).
+            const latestHealth = parseWorkSchedulerHealth(current[WIDGET_STORE_BG_HEALTH_KEY] || '');
+            const nextHealth = recordWorkSchedulerOutcome(latestHealth, {
+              nowMs: nowMs,
+              ok: runOk,
+              refreshedForms: refreshedForms,
+              reason: reason,
+              pendingDelivery: transientFailures > 0 || !scanResult.ok,
+              scanTruncated: scanResult.truncated
+            });
             const writes: Record<string, string> = {};
             writes[WIDGET_STORE_BG_HEALTH_KEY] = serializeWorkSchedulerHealth(nextHealth);
             if (staleIds.length > 0) {
@@ -300,7 +392,11 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
           WIDGET_STORE_NAME
         );
       }
-    } catch (_) {}
+    } catch (_) {
+      if (!this.isStaleRun(generation)) {
+        await this.recordFailureBestEffort(nowMs, 'prepare_failed');
+      }
+    }
     return refreshedForms;
   }
 }
