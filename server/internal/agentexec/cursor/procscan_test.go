@@ -206,7 +206,10 @@ func TestCursorAccountWriterInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Chmod(fdDir, 0700)
-	if _, err := os.ReadDir(fdDir); os.IsPermission(err) && os.Geteuid() > 0 && os.Getuid() == os.Geteuid() {
+	t.Run("denied table as a user service", func(t *testing.T) {
+		if _, err := os.ReadDir(fdDir); !os.IsPermission(err) || os.Geteuid() <= 0 || os.Getuid() != os.Geteuid() {
+			t.Skip("requires an unprivileged account with denied directory access")
+		}
 		if !quiet() {
 			t.Error("unrelated account's denied descriptor table stalled a complete user scan")
 		}
@@ -220,7 +223,7 @@ func TestCursorAccountWriterInventory(t *testing.T) {
 		if quiet() {
 			t.Error("unidentified task was ignored")
 		}
-	}
+	})
 	if err := os.Chmod(fdDir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -236,8 +239,13 @@ func TestCursorAccountWriterInventory(t *testing.T) {
 func TestCursorOnlyExcludeDeniedForeignProcess(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "status")
+	proc, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proc.Close()
 	denied := &os.PathError{Op: "open", Path: filepath.Join(dir, "fd"), Err: os.ErrPermission}
-	if unrelatedProcTable(dir, denied, 1001) {
+	if unrelatedProcTable(proc, denied, 1001) {
 		t.Fatal("missing identity was accepted")
 	}
 	for _, tc := range []struct {
@@ -261,11 +269,40 @@ func TestCursorOnlyExcludeDeniedForeignProcess(t *testing.T) {
 		if err := os.WriteFile(path, []byte(tc.status), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if unrelatedProcTable(dir, denied, 1001) != tc.want {
+		if unrelatedProcTable(proc, denied, 1001) != tc.want {
 			t.Errorf("wrong scope for %q", tc.status)
 		}
-		if unrelatedProcTable(dir, os.ErrNotExist, 1001) || unrelatedProcTable(dir, nil, 1001) || unrelatedProcTable(dir, denied, 0) || unrelatedProcTable(dir, denied, -1) {
+		if unrelatedProcTable(proc, os.ErrNotExist, 1001) || unrelatedProcTable(proc, nil, 1001) || unrelatedProcTable(proc, denied, 0) || unrelatedProcTable(proc, denied, -1) {
 			t.Fatalf("unexpected permission or caller for %q", tc.status)
 		}
+	}
+}
+
+// A denial and the identity used to classify it must refer to the same
+// process, even when its numeric directory is recycled between reads.
+func TestCursorDeniedTableKeepsProcessIdentity(t *testing.T) {
+	root := t.TempDir()
+	pid := filepath.Join(root, "123")
+	makeTask := func(ids string) {
+		t.Helper()
+		if err := os.Mkdir(pid, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pid, "status"), []byte("Uid: "+ids), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeTask("1001 1001 1001 1001")
+	proc, err := os.OpenRoot(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proc.Close()
+	if err := os.Rename(pid, filepath.Join(root, "old")); err != nil {
+		t.Skipf("directory rename unavailable: %v", err)
+	}
+	makeTask("0 0 0 0")
+	if unrelatedProcTable(proc, os.ErrPermission, 1001) {
+		t.Fatal("a new process at the old path hid a same-account denial")
 	}
 }

@@ -2,6 +2,7 @@ package cursor
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -87,11 +88,11 @@ func procStoresQuiet(ctx context.Context, root string, stores []string) bool {
 // A Linux user service normally cannot list another account's descriptor
 // table (including PID 1's). Only classify a denied directory. A readable
 // table is always inspected, and errors on individual descriptors still veto.
-func unrelatedProcTable(pidDir string, readErr error, uid int) bool {
+func unrelatedProcTable(proc *os.Root, readErr error, uid int) bool {
 	if uid <= 0 || !os.IsPermission(readErr) {
 		return false
 	}
-	status, err := os.ReadFile(filepath.Join(pidDir, "status"))
+	status, err := proc.ReadFile("status")
 	if err != nil {
 		return false
 	}
@@ -168,17 +169,22 @@ func inspectOpenPaths(ctx context.Context, root string, targets []string, exclud
 		if err != nil || pid <= 0 || (excludePID > 0 && pid == excludePID) {
 			continue
 		}
-		pidDir := filepath.Join(root, entry.Name())
-		fdDir := filepath.Join(pidDir, "fd")
-		fds, err := os.ReadDir(fdDir)
-		if err != nil && (len(fds) != 0 || !unrelatedProcTable(pidDir, err, uid)) {
+		// Keep the table and any identity lookup on the same process.
+		// Resolving the PID twice could mix a denial with a replacement's UID.
+		proc, err := os.OpenRoot(filepath.Join(root, entry.Name()))
+		if err != nil {
+			complete = false
+			continue
+		}
+		fds, err := fs.ReadDir(proc.FS(), "fd")
+		if err != nil && (len(fds) != 0 || !unrelatedProcTable(proc, err, uid)) {
 			complete = false
 		}
 		for _, fd := range fds {
-			if ctx.Err() != nil {
-				return found, false
+			if ctx.Err() != nil || len(found) == remaining {
+				break
 			}
-			target, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+			target, err := proc.Readlink(filepath.Join("fd", fd.Name()))
 			if err != nil {
 				complete = false
 				continue
@@ -187,11 +193,12 @@ func inspectOpenPaths(ctx context.Context, root string, targets []string, exclud
 			if canonical, ok := wanted[cleanTarget]; ok {
 				if _, already := found[canonical]; !already {
 					found[canonical] = pid
-					if len(found) == remaining {
-						return found, false
-					}
 				}
 			}
+		}
+		proc.Close()
+		if len(found) == remaining {
+			return found, false
 		}
 	}
 	return found, complete && listedSelf && ctx.Err() == nil
