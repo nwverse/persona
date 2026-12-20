@@ -98,6 +98,9 @@ func TestStallRecoveryRelayAndRadar(t *testing.T) {
 					return json.Marshal(map[string]any{"ok": ok, "session": s})
 				case assistant.DeviceSessionSend, assistant.DeviceSessionSendOnce, assistant.DeviceAssistantSend:
 					sent = append(sent, sid)
+					if tc == "guard" && !strings.Contains(string(p.Params), "read-only to writable continuation refused") {
+						t.Error("missing write boundary cause")
+					}
 					if !strings.Contains(string(p.Params), row.ID) {
 						t.Errorf("missing task context")
 					}
@@ -111,7 +114,7 @@ func TestStallRecoveryRelayAndRadar(t *testing.T) {
 			if tc == "guard" {
 				args, _ := json.Marshal(map[string]any{"tasks": []any{map[string]any{"role": "worker", "title": "Implement example", "prompt": "Update the example", "continues": row.ID, "continues_why": "Apply the review", "cwd": root, "machine": "m1"}}})
 				result := svc.Tool(ctx, assistant.ToolCall{Name: "task_plan", MachineID: "m1", SessionID: "lead", Arguments: args})
-				if !result.IsError || !strings.Contains(resultText(result), "read-only") {
+				if !result.IsError || !strings.Contains(resultText(result), row.ID) {
 					t.Fatalf("missing guard denial: %s", resultText(result))
 				}
 			}
