@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -223,15 +222,22 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		}
 		// A routed approval is answered from its own pending occurrence where the Agent list cannot vouch for its source: a
 		// native child, routed by its parent's dispatch and named only by its exact ID (no lookup by prefix), or a source
-		// the list does not show (a desktop runtime's headless child), unless it is private, unattended or hidden.
+		// the list does not show (a desktop runtime's headless child) named by computer and session, unless it is private,
+		// unattended or hidden; with hiding rules on, a card without a folder counts as hidden unless supervised. A
+		// conversation this manager started is an assistant conversation whatever its folder (#20844): the user's.
 		if routed && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) &&
-			!s.supervisorConversation(ctx, ix.SessionID) && !s.ixInAssistant(ctx, ix) && !s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
-			machineID := func(m string) string { d, _ := s.machineByName(ctx, m); return s.canonical(cmp.Or(d.ID, m)) }
+			!s.supervisorConversation(ctx, ix.SessionID) && !s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
+			byName := func(m string) (string, bool) { d, ok := s.machineByName(ctx, m); return d.ID, ok }
 			nativeChild := func() bool { dispatch := s.cardDispatch(ctx, ix); return dispatch != "" && dispatch != ix.SessionID }
 			row, listed := s.nodeSession(ix.MachineID, ix.SessionID)
-			unlisted := !listed && !ix.Private && cardpolicy.NamesCardSource(ix, a.Machine, a.SessionID, machineID) &&
-				!s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID) && !s.hiddenByDirectory(ix.MachineID, proto.Session{SessionID: ix.SessionID, Cwd: ix.Cwd})
-			if unlisted || a.SessionID == ix.SessionID && s.canonical(a.Machine) == s.canonical(ix.MachineID) && nativeChild() {
+			assistant := s.ixInAssistant(ctx, ix) || s.startedAssistantOn(ctx, ix.MachineID, ix.SessionID)
+			unlisted := !listed && !ix.Private && !s.justMeNow(ix.MachineID, ix.SessionID) && !s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID) &&
+				cardpolicy.NamesCardSource(ix, a.Machine, a.SessionID, s.canonical, byName) && !s.hiddenByDirectory(ix.MachineID, proto.Session{SessionID: ix.SessionID, Cwd: ix.Cwd}) &&
+				!(ix.Cwd == "" && s.workspaceDirHidden(ctx, ix.MachineID) != nil && !s.directorySessionSupervised(ix.MachineID, ix.SessionID))
+			if unlisted && assistant {
+				return "", errors.New("that interaction belongs to an assistant conversation; only the user answers it")
+			}
+			if !assistant && (unlisted || a.SessionID == ix.SessionID && s.canonical(a.Machine) == s.canonical(ix.MachineID) && nativeChild()) {
 				if !time.Now().Before(ix.ExpiresAt) {
 					return "", fmt.Errorf("interaction %s expired", ix.ID)
 				}
@@ -433,45 +439,14 @@ func (s *Service) reviewerClosedCard(id string) error {
 		return nil
 	}
 	if status == "resolved" && res.AnsweredBy == "" && !res.Dismiss && !res.Cancel {
-		return fmt.Errorf("interaction %s was already handled by the user: %s", id, userHandledResult(res))
+		return fmt.Errorf("interaction %s was already handled by the user: %s", id, cardpolicy.UserHandledResult(res))
 	}
 	return interactionEnded(id, status)
 }
 
-// userHandledResult is the owner's decision on a resolved permission or plan card.
-func userHandledResult(res proto.Resolution) string {
-	switch {
-	case res.Allow != nil && *res.Allow:
-		return "allowed"
-	case res.Allow != nil:
-		return "denied"
-	case res.Approve != nil && *res.Approve:
-		return "approved"
-	case res.Approve != nil:
-		return "rejected"
-	default:
-		return "answered"
-	}
-}
-
-// interactionEnded says how an interaction that is no longer pending ended (status, from the hub's history), or that
-// there is none.
-func interactionEnded(id, status string) error {
-	switch status {
-	case "resolved":
-		return fmt.Errorf("interaction %s was already answered", id)
-	case "dismissed":
-		return fmt.Errorf("interaction %s was dismissed", id)
-	case "expired":
-		return fmt.Errorf("interaction %s expired", id)
-	case "cancelled":
-		return fmt.Errorf("interaction %s was cancelled", id)
-	}
-	return fmt.Errorf("no pending interaction %s (use agents_list)", id)
-}
-
 var (
 	interactionAnswers = cardpolicy.Answers
+	interactionEnded   = cardpolicy.InteractionEnded
 	checkOptions       = cardpolicy.CheckOptions
 	optionLabels       = cardpolicy.OptionLabels
 	screenPick         = cardpolicy.ScreenPick
