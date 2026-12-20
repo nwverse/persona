@@ -78,8 +78,9 @@ data class ExtensionsWorkbenchCallbacks(
     val onCloseExtension: () -> Unit = {},
     val onDismissFeedback: () -> Unit = {},
     val onDismissCascade: () -> Unit = {},
+    val onRefreshGlobalAutoUpgrades: () -> Unit = {},
     val onSetGlobalAutoUpgrades: (Boolean) -> Unit = {},
-    val onSetEnabled: (id: String, enabled: Boolean, cascade: Boolean) -> Unit = { _, _, _ -> },
+    val onSetEnabled: (id: String, enabled: Boolean, cascade: Boolean, packConfirmed: Boolean) -> Unit = { _, _, _, _ -> },
     val onSetAutoUpgrade: (id: String, auto: Boolean) -> Unit = { _, _ -> },
     val onSetContribution: (id: String, point: String, contributionId: String, enabled: Boolean) -> Unit = { _, _, _, _ -> },
     val onUpdateDraftField: (path: List<String>, value: JsonElement?) -> Unit = { _, _ -> },
@@ -245,9 +246,11 @@ internal fun SpatialExtensionDetailPane(
         extensionsState.pendingCascade?.takeIf { it.extensionId == extensionId }?.let { cascade ->
             SpatialExtensionCascadeCard(
                 prompt = cascade,
-                busy = extensionsState.mutatingExtension,
+                busy = anyMutationBusy,
                 onCancel = callbacks.onDismissCascade,
-                onConfirm = { callbacks.onSetEnabled(extensionId, false, true) },
+                // Pack prompt sends cascade=false with packConfirmed=true so the hub can still raise
+                // 409 has_dependents if unrelated extensions depend on the pack or its members.
+                onConfirm = { callbacks.onSetEnabled(extensionId, false, !cascade.isPack, true) },
             )
         }
 
@@ -286,8 +289,8 @@ internal fun SpatialExtensionDetailPane(
             item(key = "ext_overview") {
                 SpatialExtensionOverviewCard(
                     detail = detail,
-                    mutating = extensionsState.mutatingExtension || extensionsState.savingConfig,
-                    onSetEnabled = { next -> callbacks.onSetEnabled(extensionId, next, false) },
+                    mutating = anyMutationBusy,
+                    onSetEnabled = { next -> callbacks.onSetEnabled(extensionId, next, false, false) },
                     onSetAutoUpgrade = { next -> callbacks.onSetAutoUpgrade(extensionId, next) },
                 )
             }
@@ -298,6 +301,7 @@ internal fun SpatialExtensionDetailPane(
                         extensionId = extensionId,
                         detail = detail,
                         extensionsState = extensionsState,
+                        anyMutationBusy = anyMutationBusy,
                         machines = machines,
                         onUpdateField = callbacks.onUpdateDraftField,
                         onUpdateNumber = callbacks.onUpdateDraftNumber,
@@ -313,8 +317,8 @@ internal fun SpatialExtensionDetailPane(
                     SpatialExtensionSecretsCard(
                         extensionId = extensionId,
                         readOnly = detail.readOnly,
+                        anyMutationBusy = anyMutationBusy,
                         secrets = detail.secrets,
-                        mutatingNames = extensionsState.mutatingSecretNames,
                         secretSaveEpoch = extensionsState.secretSaveEpoch,
                         secretReferencesSupported = secretRefsSupported,
                         onSaveSecret = { name, value, isRef ->
@@ -331,8 +335,8 @@ internal fun SpatialExtensionDetailPane(
                 item(key = "ext_contributions") {
                     SpatialExtensionContributionsCard(
                         readOnly = detail.readOnly,
+                        anyMutationBusy = anyMutationBusy,
                         contributions = detail.contributions.orEmpty(),
-                        mutatingKeys = extensionsState.mutatingContributionKeys,
                         onToggle = { point, contribId, enabled ->
                             callbacks.onSetContribution(extensionId, point, contribId, enabled)
                         },
@@ -364,7 +368,7 @@ internal fun SpatialExtensionDetailPane(
                 item(key = "ext_handoff_rules") {
                     SpatialExtensionHandoffRulesCard(
                         rules = detail.handoffRules,
-                        removingIds = extensionsState.removingHandoffIds,
+                        anyMutationBusy = anyMutationBusy,
                         onRemoveRule = { ruleId -> callbacks.onRemoveHandoffRule(extensionId, ruleId) },
                     )
                 }
@@ -635,6 +639,7 @@ private fun SpatialExtensionConfigCard(
     extensionId: String,
     detail: ExtensionDetail,
     extensionsState: SpatialExtensionsState,
+    anyMutationBusy: Boolean,
     machines: List<Machine>,
     onUpdateField: (List<String>, JsonElement?) -> Unit,
     onUpdateNumber: (List<String>, String, Boolean) -> Unit,
@@ -651,8 +656,7 @@ private fun SpatialExtensionConfigCard(
     val canSave = !detail.readOnly &&
         (dirty || conflict != null) &&
         extensionsState.numberErrors.isEmpty() &&
-        !extensionsState.savingConfig &&
-        !extensionsState.mutatingExtension
+        !anyMutationBusy
 
     Column(
         modifier = Modifier
@@ -696,7 +700,7 @@ private fun SpatialExtensionConfigCard(
                     SpatialGitPillButton(
                         label = stringResource(R.string.spacepro_ext_conflict_discard_cta),
                         onClick = onDiscardConflict,
-                        enabled = !extensionsState.savingConfig && !extensionsState.mutatingExtension,
+                        enabled = !anyMutationBusy,
                         tone = SpatialGitButtonTone.DangerSubtle,
                     )
                 }
@@ -708,7 +712,7 @@ private fun SpatialExtensionConfigCard(
                 extensionId = extensionId,
                 field = field,
                 path = listOf(field.name),
-                readOnly = detail.readOnly || extensionsState.savingConfig || extensionsState.mutatingExtension,
+                readOnly = detail.readOnly || anyMutationBusy,
                 extensionsState = extensionsState,
                 machines = machines,
                 onUpdateField = onUpdateField,
@@ -722,7 +726,7 @@ private fun SpatialExtensionConfigCard(
                     SpatialGitPillButton(
                         label = stringResource(R.string.spacepro_ext_config_reset_cta),
                         onClick = onReset,
-                        enabled = !extensionsState.savingConfig && !extensionsState.mutatingExtension,
+                        enabled = !anyMutationBusy,
                     )
                 }
                 SpatialGitPillButton(
@@ -812,6 +816,14 @@ private fun SpatialExtensionFieldView(
                         )
                     }
                 }
+            }
+
+            field.type == "object" -> {
+                val count = (effectiveValue as? kotlinx.serialization.json.JsonObject)?.size ?: 0
+                WorkbenchTag(
+                    label = stringResource(R.string.spacepro_ext_complex_list_preserved, count),
+                    accent = palette.secondaryInk,
+                )
             }
 
             field.type == "boolean" -> {
@@ -1147,15 +1159,15 @@ private fun SpatialExtensionFieldView(
 private fun SpatialExtensionSecretsCard(
     extensionId: String,
     readOnly: Boolean,
+    anyMutationBusy: Boolean,
     secrets: List<ExtensionSecret>,
-    mutatingNames: Set<String>,
     secretSaveEpoch: Long,
     secretReferencesSupported: Boolean,
     onSaveSecret: (name: String, value: String, isReference: Boolean) -> Unit,
     onClearSecret: (name: String) -> Unit,
 ) {
     val palette = LocalSpatialPalette.current
-    val anySecretMutating = mutatingNames.isNotEmpty()
+    val anySecretMutating = anyMutationBusy
     // Secret drafts live strictly in transient remember (NEVER rememberSaveable or SpatialUiState!).
     var editingSecretName by remember(extensionId) { mutableStateOf<String?>(null) }
     var secretInput by remember(extensionId) { mutableStateOf("") }
@@ -1405,8 +1417,8 @@ private fun SpatialSecretTextInput(
 @Composable
 private fun SpatialExtensionContributionsCard(
     readOnly: Boolean,
+    anyMutationBusy: Boolean,
     contributions: List<ExtensionContribution>,
-    mutatingKeys: Set<String>,
     onToggle: (point: String, contributionId: String, enabled: Boolean) -> Unit,
 ) {
     val palette = LocalSpatialPalette.current
@@ -1424,8 +1436,6 @@ private fun SpatialExtensionContributionsCard(
             color = palette.primaryInk,
         )
         contributions.forEach { item ->
-            val key = "${item.point}/${item.id}"
-            val busy = key in mutatingKeys
             val label = item.title?.takeIf(String::isNotBlank) ?: item.id
             Row(
                 modifier = Modifier
@@ -1441,7 +1451,7 @@ private fun SpatialExtensionContributionsCard(
                     label = label,
                     checked = item.enabled,
                     onCheckedChange = { next -> onToggle(item.point, item.id, next) },
-                    enabled = !readOnly && item.canDisable && !busy,
+                    enabled = !readOnly && item.canDisable && !anyMutationBusy,
                 )
                 FlowRow(
                     modifier = Modifier.weight(1f),
@@ -1666,7 +1676,7 @@ private fun SpatialExtensionPermissionsAndDepsCard(
 @Composable
 private fun SpatialExtensionHandoffRulesCard(
     rules: List<HandoffRule>,
-    removingIds: Set<String>,
+    anyMutationBusy: Boolean,
     onRemoveRule: (ruleId: String) -> Unit,
 ) {
     val palette = LocalSpatialPalette.current
@@ -1686,7 +1696,6 @@ private fun SpatialExtensionHandoffRulesCard(
             color = palette.primaryInk,
         )
         rules.forEach { rule ->
-            val busy = rule.id in removingIds
             val confirming = confirmingRuleId == rule.id
             Column(
                 modifier = Modifier
@@ -1721,7 +1730,7 @@ private fun SpatialExtensionHandoffRulesCard(
                         SpatialGitPillButton(
                             label = stringResource(R.string.spacepro_cancel),
                             onClick = { confirmingRuleId = null },
-                            enabled = !busy,
+                            enabled = !anyMutationBusy,
                         )
                         SpatialGitPillButton(
                             label = stringResource(R.string.spacepro_ext_handoff_remove_confirm),
@@ -1729,7 +1738,7 @@ private fun SpatialExtensionHandoffRulesCard(
                                 confirmingRuleId = null
                                 onRemoveRule(rule.id)
                             },
-                            enabled = !busy,
+                            enabled = !anyMutationBusy,
                             tone = SpatialGitButtonTone.DangerSolid,
                         )
                     }
@@ -1737,7 +1746,7 @@ private fun SpatialExtensionHandoffRulesCard(
                     SpatialGitPillButton(
                         label = stringResource(R.string.spacepro_ext_handoff_remove_cta),
                         onClick = { confirmingRuleId = rule.id },
-                        enabled = !busy,
+                        enabled = !anyMutationBusy,
                         tone = SpatialGitButtonTone.DangerSubtle,
                     )
                 }

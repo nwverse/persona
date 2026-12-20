@@ -256,9 +256,10 @@ private fun CockpitContent(
             onCloseExtension = { controller.closeExtensionDetail(expectedHubGen = hubGen) },
             onDismissFeedback = { controller.dismissExtensionFeedback(expectedHubGen = hubGen) },
             onDismissCascade = { controller.dismissExtensionCascadePrompt(expectedHubGen = hubGen) },
+            onRefreshGlobalAutoUpgrades = { controller.refreshGlobalExtensionAutoUpgrades(expectedHubGen = hubGen) },
             onSetGlobalAutoUpgrades = { auto -> controller.setGlobalExtensionAutoUpgrades(auto, expectedHubGen = hubGen) },
-            onSetEnabled = { id, enabled, cascade ->
-                controller.setExtensionEnabled(id, enabled, cascade, expectedHubGen = hubGen)
+            onSetEnabled = { id, enabled, cascade, packConfirmed ->
+                controller.setExtensionEnabled(id, enabled, cascade, packConfirmed, expectedHubGen = hubGen)
             },
             onSetAutoUpgrade = { id, auto -> controller.setExtensionAutoUpgrade(id, auto, expectedHubGen = hubGen) },
             onSetContribution = { id, point, contribId, enabled ->

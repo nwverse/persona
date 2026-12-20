@@ -442,6 +442,160 @@ class SpaceProWave33ExtensionsManagerTest {
     }
 
     @Test
+    fun packConfirmSendsCascadeFalseKeyedLanesSerializeAndPreserveCascadeAndSnapshotless409FetchesFresh() {
+        val lock = Any()
+        val hubGen = AtomicLong(1L)
+        val state = MutableStateFlow(SpatialUiState())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val setEnabledCalls = mutableListOf<Pair<Boolean, Boolean>>() // (enabled, cascade)
+        val plainSetConfigCalls = mutableListOf<Pair<JsonObject, String?>>()
+        val contribStarted = CountDownLatch(1)
+        val contribRelease = CompletableDeferred<Unit>()
+        var gateContrib = false
+        var pack409Once = true
+        var snapshotless409Once = true
+
+        var packDetail = SpatialExtensionsModel.demoDetail("feishu-connector").copy(
+            packMembersFollow = true,
+            packOn = listOf(ExtensionDependent("member-a", "Member A")),
+            revision = "pack-rev-1",
+            config = buildJsonObject {
+                put("sync_interval_minutes", 5)
+                put("digest_mode", "compact")
+            },
+        )
+
+        val fakeApi = FakeExtensionManagement(
+            onExtension = { packDetail },
+            onSetEnabled = { _, enabled, cascade ->
+                synchronized(setEnabledCalls) { setEnabledCalls += (enabled to cascade) }
+                if (!enabled && !cascade && pack409Once) {
+                    pack409Once = false
+                    throw ExtensionHasDependents(
+                        dependents = listOf(ExtensionDependent("ext-dep", "External Dependent")),
+                        message = "external dependent active",
+                    )
+                }
+                packDetail = packDetail.copy(
+                    extension = packDetail.extension.copy(enabled = enabled, status = if (enabled) "running" else "disabled"),
+                    packOn = if (enabled) packDetail.packOn else emptyList(),
+                )
+                packDetail
+            },
+            onSetContribution = { _, pt, cid, en ->
+                if (gateContrib) {
+                    gateContrib = false
+                    contribStarted.countDown()
+                    contribRelease.await()
+                }
+                packDetail = packDetail.copy(
+                    contributions = packDetail.contributions?.map { c ->
+                        if (c.point == pt && c.id == cid) c.copy(enabled = en) else c
+                    },
+                )
+                packDetail
+            },
+            onSetConfig = { _, cfg, rev ->
+                synchronized(plainSetConfigCalls) { plainSetConfigCalls += (cfg to rev) }
+                if (snapshotless409Once) {
+                    snapshotless409Once = false
+                    // Simulate remote change on another field WITHOUT returning currentConfig/currentRevision in 409.
+                    packDetail = packDetail.copy(
+                        config = buildJsonObject {
+                            put("sync_interval_minutes", 45)
+                            put("digest_mode", "compact")
+                        },
+                        revision = "pack-rev-2",
+                    )
+                    throw ExtensionSettingsMoved("moved without snapshot", currentRevision = null, currentConfig = null)
+                }
+                packDetail = packDetail.copy(config = cfg, revision = "pack-rev-3")
+                packDetail
+            },
+        )
+
+        val coordinator = SpatialExtensionsCoordinator(
+            hubStorageLock = lock,
+            state = state,
+            defaultScope = scope,
+            currentGenLocked = { hubGen.get() },
+            activeScopeLocked = { scope },
+            activeLiveConnectionLocked = { null },
+            activeDemoHubLocked = { null },
+            activeExtensionManagementLocked = { null },
+            apiProvider = { fakeApi },
+        )
+
+        try {
+            coordinator.openExtension("feishu-connector", expectedHubGen = 1L)
+            awaitCondition { state.value.extensions.selectedDetail?.revision == "pack-rev-1" }
+
+            // 1. P2-2: While a contribution write is in flight, other lanes are fenced out!
+            gateContrib = true
+            coordinator.setContribution("feishu-connector", "connectors", "inbox", enabled = false, expectedHubGen = 1L)
+            assertTrue(contribStarted.await(2, TimeUnit.SECONDS))
+            coordinator.requestSetEnabled("feishu-connector", enabled = false, cascade = false, expectedHubGen = 1L)
+            assertNull("Pack prompt must not open while another mutation is active", state.value.extensions.pendingCascade)
+            assertTrue(setEnabledCalls.isEmpty())
+            contribRelease.complete(Unit)
+            awaitCondition { state.value.extensions.mutatingContributionKeys.isEmpty() }
+
+            // 2. P2-1: Disabling a pack opens pre-wire pack prompt (isPack=true, 0 wire calls).
+            coordinator.requestSetEnabled("feishu-connector", enabled = false, cascade = false, packConfirmed = false, expectedHubGen = 1L)
+            assertNotNull(state.value.extensions.pendingCascade)
+            assertTrue(state.value.extensions.pendingCascade!!.isPack)
+            assertEquals("member-a", state.value.extensions.pendingCascade!!.dependents.single().id)
+            assertTrue(setEnabledCalls.isEmpty())
+
+            // P2-2b: Running an unrelated contribution toggle while pendingCascade is shown must NOT erase the prompt!
+            coordinator.setContribution("feishu-connector", "connectors", "calendar", enabled = false, expectedHubGen = 1L)
+            awaitCondition {
+                state.value.extensions.mutatingContributionKeys.isEmpty() &&
+                    state.value.extensions.selectedDetail?.contributions?.first { it.id == "calendar" }?.enabled == false
+            }
+            assertNotNull("Unrelated contribution response must never erase pendingCascade", state.value.extensions.pendingCascade)
+            assertTrue(state.value.extensions.pendingCascade!!.isPack)
+
+            // Confirming the pack prompt sends packConfirmed=true, cascade=false -> hub returns 409 has_dependents!
+            coordinator.requestSetEnabled("feishu-connector", enabled = false, cascade = false, packConfirmed = true, expectedHubGen = 1L)
+            awaitCondition { !state.value.extensions.mutatingExtension && state.value.extensions.pendingCascade?.isPack == false }
+            assertEquals(listOf(false to false), setEnabledCalls)
+            assertEquals("ext-dep", state.value.extensions.pendingCascade!!.dependents.single().id)
+
+            // Confirming the second (dependents) prompt sends cascade=true and disables cleanly.
+            coordinator.requestSetEnabled("feishu-connector", enabled = false, cascade = true, packConfirmed = true, expectedHubGen = 1L)
+            awaitCondition { !state.value.extensions.mutatingExtension && state.value.extensions.selectedDetail?.extension?.enabled == false }
+            assertEquals(listOf(false to false, false to true), setEnabledCalls)
+            assertNull(state.value.extensions.pendingCascade)
+
+            // 3. Invalid number error blocks saveConfig; valid edit uses plain setConfig (no complex lists)
+            // and recovers from a snapshotless 409 (!latestLoaded) by fetching fresh detail & rebasing!
+            coordinator.updateDraftNumber(listOf("sync_interval_minutes"), "not-an-int", integer = true, expectedHubGen = 1L)
+            coordinator.saveConfig("feishu-connector", expectedHubGen = 1L)
+            assertTrue(plainSetConfigCalls.isEmpty())
+            coordinator.resetDraftToSaved(expectedHubGen = 1L)
+
+            coordinator.updateDraftField(listOf("digest_mode"), JsonPrimitive("detailed"), expectedHubGen = 1L)
+            coordinator.saveConfig("feishu-connector", expectedHubGen = 1L)
+            awaitCondition { !state.value.extensions.savingConfig && state.value.extensions.configConflict != null }
+            assertFalse(state.value.extensions.configConflict!!.latestLoaded)
+
+            // Retrying saveConfig fetches pack-rev-2, rebases digest_mode="detailed" onto sync_interval_minutes=45, and saves!
+            coordinator.saveConfig("feishu-connector", expectedHubGen = 1L)
+            awaitCondition { !state.value.extensions.savingConfig && state.value.extensions.configConflict == null }
+            val (savedCfg, savedRev) = plainSetConfigCalls.last()
+            assertEquals("pack-rev-2", savedRev)
+            assertEquals(JsonPrimitive(45), savedCfg["sync_interval_minutes"])
+            assertEquals(JsonPrimitive("detailed"), savedCfg["digest_mode"])
+            assertEquals("pack-rev-3", state.value.extensions.selectedDetail?.revision)
+        } finally {
+            synchronized(lock) { coordinator.clearLocked() }
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun demoModeSupportsStatefulCascadeConfigSecretsContributionsHandoffAndGlobalAuto() {
         val lock = Any()
         val state = MutableStateFlow(

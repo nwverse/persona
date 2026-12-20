@@ -734,7 +734,10 @@ internal fun SpatialExtensionsWorkbench(
             badge = badge,
             loading = loading || extensionsState.detailLoading,
             canOpenWeb = canOpenWeb,
-            onRefresh = onRefresh,
+            onRefresh = {
+                onRefresh()
+                callbacks.onRefreshGlobalAutoUpgrades()
+            },
             onOpenWebView = onOpenWebView,
         ) {
             WorkbenchFilterRow(

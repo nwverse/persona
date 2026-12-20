@@ -922,6 +922,7 @@ internal class SpatialExtensionsCoordinator(
         id: String,
         enabled: Boolean,
         cascade: Boolean = false,
+        packConfirmed: Boolean = false,
         expectedHubGen: Long? = null,
     ) {
         val cleanId = id.trim()
@@ -938,9 +939,11 @@ internal class SpatialExtensionsCoordinator(
             val extState = state.value.extensions
             if (extState.selectedExtensionId != cleanId) return
             val detail = extState.selectedDetail ?: return
-            if (detail.readOnly || extState.mutatingExtension || extState.savingConfig || writeJob?.isActive == true) return
+            if (detail.readOnly || hasActiveExtensionMutationLocked()) return
             // Pack confirmation before hitting wire when turning off a pack whose members follow it.
-            if (!enabled && !cascade && detail.packMembersFollow && detail.packOn.isNotEmpty()) {
+            // Confirming the pack prompt sends packConfirmed=true with cascade=false so the hub can still
+            // raise 409 has_dependents if unrelated extensions depend on the pack or its members.
+            if (!enabled && !cascade && !packConfirmed && detail.packMembersFollow && detail.packOn.isNotEmpty()) {
                 state.update {
                     it.copy(
                         extensions = it.extensions.copy(
@@ -967,7 +970,7 @@ internal class SpatialExtensionsCoordinator(
                 it.copy(
                     extensions = it.extensions.copy(
                         mutatingExtension = true,
-                        pendingCascade = if (cascade) null else it.extensions.pendingCascade,
+                        pendingCascade = if (cascade || packConfirmed) null else it.extensions.pendingCascade,
                         feedback = null,
                     ),
                 )
@@ -1034,7 +1037,7 @@ internal class SpatialExtensionsCoordinator(
                     cascade -> SpatialExtensionNoticeKind.CascadeDisabled
                     else -> SpatialExtensionNoticeKind.Disabled
                 }
-                applyMutatedDetailLocked(cleanId, updated, notice = notice, clearSaving = false)
+                applyMutatedDetailLocked(cleanId, updated, notice = notice, clearSaving = false, clearCascade = true)
             }
             return
         }
@@ -1065,7 +1068,7 @@ internal class SpatialExtensionsCoordinator(
                             cascade -> SpatialExtensionNoticeKind.CascadeDisabled
                             else -> SpatialExtensionNoticeKind.Disabled
                         }
-                        applyMutatedDetailLocked(cleanId, updated, notice = notice, clearSaving = false)
+                        applyMutatedDetailLocked(cleanId, updated, notice = notice, clearSaving = false, clearCascade = true)
                         shouldRefreshList = cascade || updated.packMembersFollow
                     }.onFailure { failure ->
                         if (failure is ExtensionHasDependents) {
@@ -1139,7 +1142,7 @@ internal class SpatialExtensionsCoordinator(
             val extState = state.value.extensions
             if (extState.selectedExtensionId != cleanId) return
             val detail = extState.selectedDetail ?: return
-            if (detail.readOnly || !detail.fromMarket || extState.mutatingExtension || extState.savingConfig || writeJob?.isActive == true) return
+            if (detail.readOnly || !detail.fromMarket || hasActiveExtensionMutationLocked()) return
             connection = activeLiveConnectionLocked()
             isDemo = isDemoLocked()
             scope = activeScopeLocked() ?: defaultScope
@@ -1246,7 +1249,7 @@ internal class SpatialExtensionsCoordinator(
             val extState = state.value.extensions
             if (extState.selectedExtensionId != cleanId) return
             val detail = extState.selectedDetail ?: return
-            if (detail.readOnly || key in extState.mutatingContributionKeys || contributionJobs[key]?.isActive == true) return
+            if (detail.readOnly || hasActiveExtensionMutationLocked()) return
             connection = activeLiveConnectionLocked()
             isDemo = isDemoLocked()
             scope = activeScopeLocked() ?: defaultScope
@@ -1441,7 +1444,7 @@ internal class SpatialExtensionsCoordinator(
             val extState = state.value.extensions
             if (extState.selectedExtensionId != cleanId) return
             val detail = extState.selectedDetail ?: return
-            if (detail.readOnly || extState.savingConfig || extState.mutatingExtension || writeJob?.isActive == true) return
+            if (detail.readOnly || hasActiveExtensionMutationLocked()) return
             if (extState.numberErrors.isNotEmpty()) return
             if (!SpatialExtensionsModel.isDirty(detail, extState.draftConfig, extState.numberErrors) && extState.configConflict == null) return
             detailSnapshot = detail
@@ -1730,7 +1733,7 @@ internal class SpatialExtensionsCoordinator(
             val extState = state.value.extensions
             if (extState.selectedExtensionId != cleanId) return
             val detail = extState.selectedDetail ?: return
-            if (detail.readOnly || cleanName in extState.mutatingSecretNames || secretJobs[cleanName]?.isActive == true) return
+            if (detail.readOnly || hasActiveExtensionMutationLocked()) return
             connection = activeLiveConnectionLocked()
             isDemo = isDemoLocked()
             scope = activeScopeLocked() ?: defaultScope
@@ -1872,7 +1875,7 @@ internal class SpatialExtensionsCoordinator(
             val extState = state.value.extensions
             if (extState.selectedExtensionId != cleanId) return
             val detail = extState.selectedDetail ?: return
-            if (detail.readOnly || cleanName in extState.mutatingSecretNames || secretJobs[cleanName]?.isActive == true) return
+            if (detail.readOnly || hasActiveExtensionMutationLocked()) return
             connection = activeLiveConnectionLocked()
             isDemo = isDemoLocked()
             scope = activeScopeLocked() ?: defaultScope
@@ -1999,7 +2002,7 @@ internal class SpatialExtensionsCoordinator(
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val extState = state.value.extensions
             if (extState.selectedExtensionId != cleanId) return
-            if (cleanRule in extState.removingHandoffIds || handoffJobs[cleanRule]?.isActive == true) return
+            if (hasActiveExtensionMutationLocked()) return
             connection = activeLiveConnectionLocked()
             isDemo = isDemoLocked()
             scope = activeScopeLocked() ?: defaultScope
@@ -2149,6 +2152,7 @@ internal class SpatialExtensionsCoordinator(
         clearSaving: Boolean,
         clearMutating: Boolean = true,
         savedConfig: Boolean = false,
+        clearCascade: Boolean = false,
         clearContributionKey: String? = null,
         clearSecretName: String? = null,
         bumpSecretEpoch: Boolean = false,
@@ -2204,7 +2208,7 @@ internal class SpatialExtensionsCoordinator(
                     numberErrors = if (followServer) emptyMap() else prev.numberErrors,
                     fieldErrors = if (savedConfig) emptyMap() else prev.fieldErrors,
                     configConflict = nextConflict,
-                    pendingCascade = null,
+                    pendingCascade = if (clearCascade) null else prev.pendingCascade,
                     mutatingExtension = if (clearMutating) false else prev.mutatingExtension,
                     savingConfig = if (clearSaving) false else prev.savingConfig,
                     mutatingContributionKeys = nextContribs,

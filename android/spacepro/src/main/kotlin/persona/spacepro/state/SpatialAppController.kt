@@ -925,8 +925,13 @@ class SpatialAppController(
         extensionsCoordinator.dismissFeedback(expectedHubGen)
     fun dismissExtensionCascadePrompt(expectedHubGen: Long? = null) =
         extensionsCoordinator.dismissCascadePrompt(expectedHubGen)
-    fun setExtensionEnabled(id: String, enabled: Boolean, cascade: Boolean = false, expectedHubGen: Long? = null) =
-        extensionsCoordinator.requestSetEnabled(id, enabled, cascade, expectedHubGen)
+    fun setExtensionEnabled(
+        id: String,
+        enabled: Boolean,
+        cascade: Boolean = false,
+        packConfirmed: Boolean = false,
+        expectedHubGen: Long? = null,
+    ) = extensionsCoordinator.requestSetEnabled(id, enabled, cascade, packConfirmed, expectedHubGen)
     fun setExtensionAutoUpgrade(id: String, auto: Boolean, expectedHubGen: Long? = null) =
         extensionsCoordinator.setAutoUpgrade(id, auto, expectedHubGen)
     fun setExtensionContribution(
