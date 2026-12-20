@@ -2991,4 +2991,27 @@ test('Wave 72 R13: discovered native view cleanup preserved and retried across h
     await lv.stopNow();
     assert.equal(liveState.nativeViews.has(id), false, 'stopNow() after failing empty refresh must remove discovered view');
   }
+
+  // 6. Swarm empty syncFromModel() refresh after failed cleanup retries cleanup and remains retryable across failures (P1-R13-01)
+  const emptyModel = {
+    profile: { id: 'hub-a', manager: 'mgr-a' },
+    directoryReady: true,
+    directorySessions: [],
+    sessions: [],
+    machineName: (id) => id,
+    assistantReplyWorking: () => false
+  };
+  {
+    const { lv, id } = await seedFailedDiscovery('swarm');
+    await lv.syncFromModel(emptyModel, now);
+    assert.equal(liveState.nativeViews.has(id), false, 'empty syncFromModel() must remove discovered swarm view');
+  }
+  {
+    const { lv, id } = await seedFailedDiscovery('swarm');
+    liveState.stopErrorCode = 1003500099;
+    await lv.syncFromModel(emptyModel, now);
+    assert.equal(liveState.nativeViews.has(id), true, 'discovered swarm view remains when empty syncFromModel() stop fails');
+    await lv.stopNow();
+    assert.equal(liveState.nativeViews.has(id), false, 'stopNow() after failing empty syncFromModel() must remove discovered swarm view');
+  }
 });

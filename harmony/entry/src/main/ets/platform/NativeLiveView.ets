@@ -1773,7 +1773,7 @@ export class NativeLiveView {
     const swarmDerived = deriveSwarmLiveStateFromSessions(swarmInputs, true);
     const swarmTask: Promise<void> = swarmDerived.phase !== 'none'
       ? this.startOrUpdateSwarm(swarmDerived, nowMs, profileId, profileManager).then((): void => {})
-      : (this.swarmActive || this.swarmIntentKind === 'publish')
+      : (this.swarmActive || this.discoveredSwarmView || this.swarmCleanupPending || this.swarmIntentKind === 'publish')
         ? this.stopSwarm(profileId)
         : Promise.resolve();
     await Promise.all([this.applyState(state, nowMs), swarmTask]);
