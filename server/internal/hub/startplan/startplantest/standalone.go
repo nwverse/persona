@@ -1,6 +1,4 @@
-//go:build !windows
-
-package hub
+package startplantest
 
 import (
 	"context"
@@ -8,9 +6,9 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,7 +21,10 @@ import (
 
 // The HTTP handler, manager, node, filesystem and runtime socket are real.
 // Only the last runtime is a fixture. Never run a developer's installed CLI.
-func TestSessionStartFolderOnStandaloneNode(t *testing.T) {
+func FolderOnStandaloneNode(t *testing.T, attach func(*testing.T, *rpc.Peer, []assistantwire.ConfiguredLauncher, string) func() Post) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a Unix runtime socket")
+	}
 	home, err := os.MkdirTemp("", "start-")
 	if err != nil {
 		t.Fatal(err)
@@ -42,30 +43,18 @@ func TestSessionStartFolderOnStandaloneNode(t *testing.T) {
 	if err := os.MkdirAll(config.DataDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	h := newTestHub(t)
 	names := []string{"claude", "codex", "agy"}
-	cfg := MachineConfig{ID: "box"}
+	var launchers []assistantwire.ConfiguredLauncher
 	var offers []map[string]string
 	for _, name := range names {
 		alias := "test-start-" + name
-		cfg.Launchers = append(cfg.Launchers, assistantwire.ConfiguredLauncher{Launcher: proto.Launcher{Name: alias, Agent: name, Source: "zshrc"}, AgentType: name})
+		launchers = append(launchers, assistantwire.ConfiguredLauncher{Launcher: proto.Launcher{Name: alias, Agent: name, Source: "zshrc"}, AgentType: name})
 		offers = append(offers, map[string]string{"name": alias, "agent": name})
 	}
-	m := newMachine(h, cfg)
-	registerMachine(h, m)
 	readNode, writeNode := io.Pipe()
 	readHub, writeHub := io.Pipe()
 	peer := rpc.New("test-hub", writeNode)
-	peer.OnRequest = func(ctx context.Context, method string, p json.RawMessage) (any, error) {
-		if method == "state.load" {
-			return map[string]any{"sessions": map[string]any{}}, nil
-		}
-		if method == "state.put" {
-			return map[string]any{}, nil
-		}
-		return m.onRequest(ctx, method, p)
-	}
-	peer.OnEvent = m.onEvent
+	connect := attach(t, peer, launchers, home)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	t.Cleanup(func() {
@@ -82,9 +71,6 @@ func TestSessionStartFolderOnStandaloneNode(t *testing.T) {
 	})
 	go func() { _ = peer.Serve(ctx, readHub) }()
 	go func() { done <- node.ServeStandalone(ctx, n, config, readNode, writeHub) }()
-	m.mu.Lock()
-	m.peer, m.online, m.info.Home = peer, true, home
-	m.mu.Unlock()
 	ready, stop := context.WithTimeout(ctx, 10*time.Second)
 	defer stop()
 	var info proto.NodeInfo
@@ -132,13 +118,13 @@ func TestSessionStartFolderOnStandaloneNode(t *testing.T) {
 	if err := companion.Call(ready, "runtime.hello", map[string]any{"runtime": "test-runtime", "name": "Local test", "launchers": offers, "caps": map[string]bool{"start": true, "send": true}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	connectAssistant(t, h)
+	post := connect()
 	for i, name := range names {
 		launcher := "test-start-" + name
 		req := func(cwd string) (int, map[string]any) {
 			t.Helper()
 			body, _ := json.Marshal(map[string]any{"machine_id": "box", "cwd": cwd, "launcher": launcher, "prompt": "Check the project"})
-			w := modelsRequest(h, http.MethodPost, "/api/v1/sessions", string(body))
+			w := post(string(body))
 			var reply map[string]any
 			if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
 				t.Fatal(err)
