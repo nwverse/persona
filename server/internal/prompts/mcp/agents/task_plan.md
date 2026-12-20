@@ -37,7 +37,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "task_type": {
             "type": "string",
             "enum": ["architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose", "unknown"],
-            "description": "Deliverable type, independent of tier; research vs complex plan; reassess per stage; omit if unsure."
+            "description": "Kind; omit if unsure."
           },
           "read_scopes": {{template "shared/read_scopes_schema" .}},
           "title": {
@@ -49,10 +49,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "type": "string"
           },
           "agent_notes": {{template "shared/agent_notes_schema" .}},
-          "skip_project_memory": {
-            "type": "boolean",
-            "description": "default false; no project/direction memory in prompt"
-          },
+          "skip_project_memory": {"type": "boolean", "description": "Default false."},
 {{if .ExecutionPools}}          "pool": {
             "type": "string",
             "description": "id/alias"
@@ -137,11 +134,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "readonly": {
             "type": "boolean"
           },
-          "work_mode": {
-            "type": "string",
-            "enum": ["execute", "research", "coordinate"],
-            "description": "research to check another PR (no delivery_pr)"
-          },
+          "work_mode": {"type": "string", "enum": ["execute", "research", "coordinate"], "description": "Research checks another PR."},
           "completion_mode": {
             "type": "string",
             "enum": ["inherit", "draft", "ready", "landed", "verified"]
@@ -176,10 +169,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "description": "{{if eq .Lang "en"}}Forbidden (English){{else if eq .Lang "ja"}}禁止事項・対象外（日本語）。{{else}}Forbidden (Chinese){{end}}"
           },
           "due": {"type": "string", "description": "RFC3339/2h/3d"},
-          "continues": {
-            "type": "string",
-            "description": "prior todo+continues_why"
-          },
+          "continues": {"type": "string", "description": "Prior todo id."},
           "scope_revision": {
             "type": "string"
           },
@@ -226,21 +216,11 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "type": "string",
             "description": "existing kb"
           },
-          "audience": {
-            "type": "string",
-            "description": "autonomous=caller; human=owner",
-            "enum": [
-              "human",
-              "autonomous"
-            ]
-          },
+          "audience": {"type": "string", "enum": ["human", "autonomous"], "description": "Caller or owner."},
           "direction_id": {
             "type": "string"
           },
-          "part_of": {
-            "type": "string",
-            "description": "matter root; own acceptance"
-          },
+          "part_of": {"type": "string", "description": "Matter root."},
           "after": {
             "type": "array",
             "items": {
@@ -248,10 +228,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             },
             "description": "start prereqs only"
           },
-          "todo_id": {
-            "type": "string",
-            "description": "own todo, no live Agent"
-          },
+          "todo_id": {"type": "string", "description": "Own todo."},
           "inbox_item": {
             "type": "string",
             "description": "id/none"
@@ -260,11 +237,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "type": "string",
             "description": "{{if .CollaborationRoles}}Worker collaboration role handle. Omit to use the default role.{{else}}preset; launcher/model/effort/speed win{{end}}"
           },
-          "speed": {
-            "type": "string",
-            "enum": ["standard", "fast", "ultrafast"],
-            "description": "standard/fast/ultrafast speed"
-          },
+          "speed": {"type": "string", "enum": ["standard", "fast", "ultrafast"]},
           "effort": {
             "type": "string"
           }

@@ -1571,7 +1571,7 @@
                   "diagnose",
                   "unknown"
                 ],
-                "description": "Deliverable type, independent of tier; research vs complex plan; reassess per stage; omit if unsure."
+                "description": "Kind; omit if unsure."
               },
               "read_scopes": {
                 "type": "object",
@@ -1621,7 +1621,7 @@
               },
               "skip_project_memory": {
                 "type": "boolean",
-                "description": "default false; no project/direction memory in prompt"
+                "description": "Default false."
               },
               "machine": {
                 "type": "string",
@@ -1896,7 +1896,7 @@
                   "research",
                   "coordinate"
                 ],
-                "description": "research to check another PR (no delivery_pr)"
+                "description": "Research checks another PR."
               },
               "completion_mode": {
                 "type": "string",
@@ -1950,7 +1950,7 @@
               },
               "continues": {
                 "type": "string",
-                "description": "prior todo+continues_why"
+                "description": "Prior todo id."
               },
               "scope_revision": {
                 "type": "string"
@@ -2000,18 +2000,18 @@
               },
               "audience": {
                 "type": "string",
-                "description": "autonomous=caller; human=owner",
                 "enum": [
                   "human",
                   "autonomous"
-                ]
+                ],
+                "description": "Caller or owner."
               },
               "direction_id": {
                 "type": "string"
               },
               "part_of": {
                 "type": "string",
-                "description": "matter root; own acceptance"
+                "description": "Matter root."
               },
               "after": {
                 "type": "array",
@@ -2022,7 +2022,7 @@
               },
               "todo_id": {
                 "type": "string",
-                "description": "own todo, no live Agent"
+                "description": "Own todo."
               },
               "inbox_item": {
                 "type": "string",
@@ -2038,8 +2038,7 @@
                   "standard",
                   "fast",
                   "ultrafast"
-                ],
-                "description": "standard/fast/ultrafast speed"
+                ]
               },
               "effort": {
                 "type": "string"
@@ -2098,7 +2097,7 @@
                   "diagnose",
                   "unknown"
                 ],
-                "description": "Deliverable type, independent of tier; research vs complex plan; reassess per stage; omit if unsure."
+                "description": "Kind; omit if unsure."
               },
               "read_scopes": {
                 "type": "object",
@@ -2148,7 +2147,7 @@
               },
               "skip_project_memory": {
                 "type": "boolean",
-                "description": "default false; no project/direction memory in prompt"
+                "description": "Default false."
               },
               "machine": {
                 "type": "string",
@@ -2423,7 +2422,7 @@
                   "research",
                   "coordinate"
                 ],
-                "description": "research to check another PR (no delivery_pr)"
+                "description": "Research checks another PR."
               },
               "completion_mode": {
                 "type": "string",
@@ -2477,7 +2476,7 @@
               },
               "continues": {
                 "type": "string",
-                "description": "prior todo+continues_why"
+                "description": "Prior todo id."
               },
               "scope_revision": {
                 "type": "string"
@@ -2527,18 +2526,18 @@
               },
               "audience": {
                 "type": "string",
-                "description": "autonomous=caller; human=owner",
                 "enum": [
                   "human",
                   "autonomous"
-                ]
+                ],
+                "description": "Caller or owner."
               },
               "direction_id": {
                 "type": "string"
               },
               "part_of": {
                 "type": "string",
-                "description": "matter root; own acceptance"
+                "description": "Matter root."
               },
               "after": {
                 "type": "array",
@@ -2549,7 +2548,7 @@
               },
               "todo_id": {
                 "type": "string",
-                "description": "own todo, no live Agent"
+                "description": "Own todo."
               },
               "inbox_item": {
                 "type": "string",
@@ -2565,8 +2564,7 @@
                   "standard",
                   "fast",
                   "ultrafast"
-                ],
-                "description": "standard/fast/ultrafast speed"
+                ]
               },
               "effort": {
                 "type": "string"
@@ -2625,7 +2623,7 @@
                   "diagnose",
                   "unknown"
                 ],
-                "description": "Deliverable type, independent of tier; research vs complex plan; reassess per stage; omit if unsure."
+                "description": "Kind; omit if unsure."
               },
               "read_scopes": {
                 "type": "object",
@@ -2675,7 +2673,7 @@
               },
               "skip_project_memory": {
                 "type": "boolean",
-                "description": "default false; no project/direction memory in prompt"
+                "description": "Default false."
               },
               "machine": {
                 "type": "string",
@@ -2950,7 +2948,7 @@
                   "research",
                   "coordinate"
                 ],
-                "description": "research to check another PR (no delivery_pr)"
+                "description": "Research checks another PR."
               },
               "completion_mode": {
                 "type": "string",
@@ -3004,7 +3002,7 @@
               },
               "continues": {
                 "type": "string",
-                "description": "prior todo+continues_why"
+                "description": "Prior todo id."
               },
               "scope_revision": {
                 "type": "string"
@@ -3054,18 +3052,18 @@
               },
               "audience": {
                 "type": "string",
-                "description": "autonomous=caller; human=owner",
                 "enum": [
                   "human",
                   "autonomous"
-                ]
+                ],
+                "description": "Caller or owner."
               },
               "direction_id": {
                 "type": "string"
               },
               "part_of": {
                 "type": "string",
-                "description": "matter root; own acceptance"
+                "description": "Matter root."
               },
               "after": {
                 "type": "array",
@@ -3076,7 +3074,7 @@
               },
               "todo_id": {
                 "type": "string",
-                "description": "own todo, no live Agent"
+                "description": "Own todo."
               },
               "inbox_item": {
                 "type": "string",
@@ -3092,8 +3090,7 @@
                   "standard",
                   "fast",
                   "ultrafast"
-                ],
-                "description": "standard/fast/ultrafast speed"
+                ]
               },
               "effort": {
                 "type": "string"
