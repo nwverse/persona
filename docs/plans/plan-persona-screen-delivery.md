@@ -124,14 +124,14 @@ In `server/internal/extmgr/desktop.go`, after `refreshDesktop` stores what the n
   stop and leave the error visible until the user retries or the node reconnects.
 - Expose the install state on the machine's desktop status (`installing`, `installed`, `failed` with the
   reason) and a manual action that forces a reinstall.
-- An older node answers "unknown method": the hub records nothing and retries on the next refresh, so mixed
-  versions behave as they do today.
+- An older node answers "unknown method": the hub records `unavailable` and re-checks at the 10-minute cadence,
+  never giving up on it, so a node that gains the method later gets the helper.
 
 ### 6. Failure modes
 
 | Failure | Node | Hub |
 | --- | --- | --- |
-| No helper build for the platform in the release | not called | status `unavailable`, no retries |
+| No helper build for the platform in the release | not called | status `unavailable`, re-checked every 10 minutes, never given up on |
 | Download or verification fails | temp files deleted, error returned | `failed` with the reason, backoff |
 | Target file in use by a live stream | `busy`, nothing changed | retry after the backoff |
 | `PERSONA_SCREEN_HELPER` set | `externally_managed` | skips the machine |

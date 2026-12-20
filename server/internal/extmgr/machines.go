@@ -217,16 +217,17 @@ func (h *Manager) machinesNow() []*Machine {
 			m.listed.Store(&cfg)
 		}
 		m.mu.Lock()
-		wasOnline, hadPeer := m.online, m.peer != nil
+		wasOnline := m.online
 		m.info, m.online = h.switchedInfo(d.Info), d.Online
 		if d.Reachable {
 			m.peer = devicesPeer{d: h.opts.Devices, id: d.ID}
 		} else {
 			m.peer = nil
 		}
-		back := (!wasOnline && m.online) || (!hadPeer && m.peer != nil)
 		m.mu.Unlock()
-		if back {
+		// Only a computer that comes back online gets a new try: the hub losing and regaining its peer while the
+		// computer stays online is not a reconnect.
+		if !wasOnline && m.online {
 			m.screenHelperReconnected()
 		}
 		if !d.Online {

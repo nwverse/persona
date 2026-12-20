@@ -72,17 +72,24 @@ func (f *fakeHelperViews) Views() []devices.View {
 }
 
 func (f *fakeHelperViews) set(id string, online bool) {
+	f.setReach(id, online, online)
+}
+
+// setReach lists one computer that is online and reachable as told: the hub can lose a computer's peer and get it
+// back while the computer itself never went offline.
+func (f *fakeHelperViews) setReach(id string, online, reachable bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.views = []devices.View{{
-		Summary: devices.Summary{ID: id, Name: id, Online: online, Reachable: online},
+		Summary: devices.Summary{ID: id, Name: id, Online: online, Reachable: reachable},
 		Info:    proto.NodeInfo{OS: "windows", Arch: "amd64"},
 	}}
 }
 
 // helperRig is a computer whose node answers desktop.status with an answer the test can change (nil: the unknown
-// method of a node from before desktop.status) and screen.helper_install with installErr (nil: a version), counting
-// the installs. Installs can be held at the node, so a test can act while one is in flight.
+// method of a node from before desktop.status) and screen.helper_install with installErr (nil: the version and the
+// sha256 of the build it installed), counting the installs. Installs can be held at the node, so a test can act
+// while one is in flight.
 type helperRig struct {
 	machine *Machine
 	stop    chan struct{}
@@ -91,13 +98,14 @@ type helperRig struct {
 	answer     *proto.Desktop
 	installErr error
 	installs   int
+	installSHA string
 	hold       chan struct{} // when set, an install waits for a token from it before it answers
 	arrived    chan struct{} // when set, one token per install that reached the node
 }
 
 func newHelperRig(t *testing.T, h *Manager, id, goos string, answer *proto.Desktop, installErr error) *helperRig {
 	t.Helper()
-	r := &helperRig{stop: make(chan struct{}), answer: answer, installErr: installErr}
+	r := &helperRig{stop: make(chan struct{}), answer: answer, installErr: installErr, installSHA: "abc"}
 	ctx, cancel := context.WithCancel(context.Background())
 	h2nR, h2nW := io.Pipe()
 	n2hR, n2hW := io.Pipe()
@@ -114,7 +122,7 @@ func newHelperRig(t *testing.T, h *Manager, id, goos string, answer *proto.Deskt
 			return *d, nil
 		case "screen.helper_install":
 			r.installs++
-			err, hold, arrived := r.installErr, r.hold, r.arrived
+			err, hold, arrived, sha := r.installErr, r.hold, r.arrived, r.installSHA
 			r.mu.Unlock()
 			if arrived != nil {
 				arrived <- struct{}{}
@@ -128,7 +136,7 @@ func newHelperRig(t *testing.T, h *Manager, id, goos string, answer *proto.Deskt
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"version": "0.1.0", "sha256": "abc"}, nil
+			return map[string]any{"version": "0.1.0", "sha256": sha}, nil
 		}
 		r.mu.Unlock()
 		return nil, &rpc.Error{Message: "unknown method " + method}
@@ -158,10 +166,17 @@ func (r *helperRig) report(d *proto.Desktop) {
 	r.mu.Unlock()
 }
 
-// installFailure is the screen.helper_install answer from now on (nil: a version).
+// installFailure is the screen.helper_install answer from now on (nil: the version and the build's sha256).
 func (r *helperRig) installFailure(err error) {
 	r.mu.Lock()
 	r.installErr = err
+	r.mu.Unlock()
+}
+
+// installHash is the sha256 the node reports for the build it installed, from now on ("" reports none).
+func (r *helperRig) installHash(sha string) {
+	r.mu.Lock()
+	r.installSHA = sha
 	r.mu.Unlock()
 }
 
@@ -414,6 +429,39 @@ func TestMachinesNowClearsTheHelperBackoffOnReconnect(t *testing.T) {
 	m.mu.Unlock()
 	if key != "" {
 		t.Fatalf("checked key after the reconnect = %q, want it cleared", key)
+	}
+}
+
+// The hub losing and regaining a computer's peer is not a reconnect: a computer that stays online keeps its failed
+// state, its attempts and its next try when only its Reachable flag flips.
+func TestMachinesNowKeepsTheHelperBackoffWhenOnlyThePeerFlips(t *testing.T) {
+	h := newTestManager(t)
+	src := &fakeHelperViews{fakeHelperSource: &fakeHelperSource{file: currentHelperFile()}}
+	src.set("w", true)
+	h.opts.Devices = src
+	machines := h.machinesNow()
+	if len(machines) != 1 {
+		t.Fatalf("machines = %d, want 1", len(machines))
+	}
+	m := machines[0]
+	seedHelperState(t, h, m, screenHelperInstall{State: "failed", Err: "boom"})
+	m.mu.Lock()
+	attempts, nextTry := m.screenHelper.Attempts, m.screenHelper.NextTry
+	m.mu.Unlock()
+
+	src.setReach("w", true, false) // online, and the hub cannot reach it
+	h.machinesNow()
+	src.setReach("w", true, true) // reachable again: the connection never dropped
+	h.machinesNow()
+
+	if v := m.screenHelperView(); v.State != "failed" || v.Error != "boom" {
+		t.Fatalf("view = %+v, want the failure kept", v)
+	}
+	m.mu.Lock()
+	gotAttempts, gotNextTry := m.screenHelper.Attempts, m.screenHelper.NextTry
+	m.mu.Unlock()
+	if gotAttempts != attempts || !gotNextTry.Equal(nextTry) {
+		t.Fatalf("attempts = %d, next try = %v, want %d and %v", gotAttempts, gotNextTry, attempts, nextTry)
 	}
 }
 
@@ -854,5 +902,45 @@ func TestHubHidesTheVersionUnlessInstalled(t *testing.T) {
 	}
 	if v := m.screenHelperView(); v != (screenHelperView{}) {
 		t.Fatalf("after the reconnect: view = %+v, want it cleared", v)
+	}
+}
+
+// The node reports the build it installed. One that is not the release's is a failure, not an install: the backoff
+// applies, and the next desktop.status re-check (the identity it reports differs, so the key differs) can install
+// again.
+func TestHubFailsAnInstallThatReportsAnotherBuild(t *testing.T) {
+	for _, sha := range []string{"a-different-build", ""} {
+		h := newTestManager(t)
+		h.opts.Devices = &fakeHelperSource{file: currentHelperFile()}
+		rig := newHelperRig(t, h, "w19", "windows", helperDesktop(nil), nil)
+		rig.installHash(sha)
+
+		h.refreshDesktop(context.Background(), rig.machine)
+		v := waitHelperState(t, rig.machine, "failed")
+		if !strings.Contains(v.Error, "different build") {
+			t.Fatalf("sha256 %q: view = %+v, want the error to name the different build", sha, v)
+		}
+		if got := rig.installCount(); got != 1 {
+			t.Fatalf("sha256 %q: installs = %d, want 1", sha, got)
+		}
+	}
+}
+
+// The node reports the release's own build, in lower case as it normalises it and in upper case: that is an install.
+func TestHubRecordsTheInstallThatReportsTheReleaseBuild(t *testing.T) {
+	file := currentHelperFile()
+	for _, sha := range []string{file.BinarySHA256, strings.ToUpper(file.BinarySHA256)} {
+		h := newTestManager(t)
+		h.opts.Devices = &fakeHelperSource{file: file}
+		rig := newHelperRig(t, h, "w20", "windows", helperDesktop(nil), nil)
+		rig.installHash(sha)
+
+		h.refreshDesktop(context.Background(), rig.machine)
+		if v := waitHelperState(t, rig.machine, "installed"); v.Version != "0.1.0" {
+			t.Fatalf("sha256 %q: view = %+v, want version 0.1.0", sha, v)
+		}
+		if got := rig.installCount(); got != 1 {
+			t.Fatalf("sha256 %q: installs = %d, want 1", sha, got)
+		}
 	}
 }

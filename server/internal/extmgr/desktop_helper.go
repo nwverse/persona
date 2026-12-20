@@ -242,7 +242,8 @@ func (h *Manager) installScreenHelper(m *Machine, token uint64, reported *proto.
 		case errors.As(err, &re) && re.Code == "externally_managed":
 			h.finishScreenHelper(m, token, screenHelperInstall{State: "external", Err: err.Error(), CheckedKey: key})
 		case errors.As(err, &re) && re.Code == "video_unavailable":
-			// The node's screen-share module is off, or it has no helper support: nothing to retry.
+			// The node's screen-share module is off, or it has no helper support: nothing is given up on. It is
+			// re-checked at the 10-minute cadence and does not count as an attempt.
 			h.finishScreenHelper(m, token, screenHelperInstall{State: "unavailable", Err: err.Error()})
 		case screenHelperUnknownMethod(err):
 			h.finishScreenHelper(m, token, screenHelperInstall{
@@ -252,6 +253,16 @@ func (h *Manager) installScreenHelper(m *Machine, token uint64, reported *proto.
 		default:
 			h.finishScreenHelper(m, token, screenHelperInstall{State: "failed", Err: err.Error()})
 		}
+		return
+	}
+	if !strings.EqualFold(out.SHA256, f.BinarySHA256) {
+		// The node installed another build: a failure, so the backoff applies and the next desktop.status re-check
+		// (the identity it reports differs, so the key differs) can install again.
+		h.finishScreenHelper(m, token, screenHelperInstall{
+			State: "failed",
+			Err: "the node installed a different build of " + screenHelperProgram + ": sha256 " + out.SHA256 +
+				", the release has " + f.BinarySHA256,
+		})
 		return
 	}
 	h.finishScreenHelper(m, token, screenHelperInstall{State: "installed", Version: out.Version, CheckedKey: key})
