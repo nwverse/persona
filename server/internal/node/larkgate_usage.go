@@ -11,14 +11,14 @@ import (
 // host-bound wrapper-presence check against the assistant's launch directory.
 
 var (
-	gateUsageArgs          = larkgate.GateUsageArgs
-	gateUsageRequested     = larkgate.GateUsageRequested
-	gateUsage              = larkgate.GateUsageText
-	gateCommandWrapper     = larkgate.GateCommandWrapper
-	gateUsagePipeline      = larkgate.GateUsagePipeline
-	gateUsageLineFilter    = larkgate.GateUsageLineFilter
-	gateWrapperMark        = larkgate.GateWrapperMark
-	legacyWrapperMark      = larkgate.LegacyWrapperMark
+	gateUsageArgs       = larkgate.GateUsageArgs
+	gateUsageRequested  = larkgate.GateUsageRequested
+	gateUsage           = larkgate.GateUsageText
+	gateCommandWrapper  = larkgate.GateCommandWrapper
+	gateUsagePipeline   = larkgate.GateUsagePipeline
+	gateUsageLineFilter = larkgate.GateUsageLineFilter
+	gateWrapperMark     = larkgate.GateWrapperMark
+	legacyWrapperMark   = larkgate.LegacyWrapperMark
 )
 
 // hasGateUsageWrapper checks the assistant's launch directory for a wrapper

@@ -38,9 +38,9 @@ var shellQuote = osproc.ShellQuote
 // that changes any relocated classification goes red here.
 
 type w10d2TruthRow struct {
-	Name    string `json:"name"`
-	Cards   int    `json:"cards"`
-	Authored int   `json:"authored"`
+	Name     string `json:"name"`
+	Cards    int    `json:"cards"`
+	Authored int    `json:"authored"`
 }
 
 var (

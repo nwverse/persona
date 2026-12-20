@@ -19,17 +19,17 @@ const (
 )
 
 var (
-	larkPreviewVerdictEligible = larkgate.LarkPreviewVerdictEligible
-	larkPreviewEnabled         = larkgate.LarkPreviewEnabled
-	larkPreviewMaxRunes        = larkgate.LarkPreviewMaxRunes
-	larkMessagePreviewForCalls = larkgate.LarkMessagePreviewForCalls
-	larkPreviewCallStatic      = larkgate.LarkPreviewCallStatic
-	larkMessagePreview         = larkgate.LarkMessagePreview
+	larkPreviewVerdictEligible  = larkgate.LarkPreviewVerdictEligible
+	larkPreviewEnabled          = larkgate.LarkPreviewEnabled
+	larkPreviewMaxRunes         = larkgate.LarkPreviewMaxRunes
+	larkMessagePreviewForCalls  = larkgate.LarkMessagePreviewForCalls
+	larkPreviewCallStatic       = larkgate.LarkPreviewCallStatic
+	larkMessagePreview          = larkgate.LarkMessagePreview
 	larkMessagePreviewWithLimit = larkgate.LarkMessagePreviewWithLimit
-	larkPreviewBody            = larkgate.LarkPreviewBody
-	larkPreviewMentions        = larkgate.LarkPreviewMentions
-	larkPreviewContentText     = larkgate.LarkPreviewContentText
-	larkCLIMessageParts        = larkgate.LarkCLIMessageParts
+	larkPreviewBody             = larkgate.LarkPreviewBody
+	larkPreviewMentions         = larkgate.LarkPreviewMentions
+	larkPreviewContentText      = larkgate.LarkPreviewContentText
+	larkCLIMessageParts         = larkgate.LarkCLIMessageParts
 )
 
 // larkMessagePreviewForVerdict previews a whole-command card (a command_gate rule or an unclassified wrapper) only
