@@ -112,13 +112,19 @@ func (m *Machine) isOnline() bool {
 	return m.online
 }
 
-// screenHelperReconnected clears the screen helper's retry state (desktop_helper.go) when the computer comes back
-// online: a new connection gets a new try, as the manual install does.
+// screenHelperReconnected ends the screen helper's check window and clears its retry state (desktop_helper.go) when
+// the computer comes back online: the node may report another helper now, and a new connection gets a new try, as the
+// manual install does.
 func (m *Machine) screenHelperReconnected() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if st := m.screenHelper; st != nil && (st.State == "failed" || st.State == "unavailable") {
-		st.Attempts, st.NextTry, st.State, st.Err = 0, time.Time{}, "", ""
+	st := m.screenHelper
+	if st == nil {
+		return
+	}
+	st.CheckedKey, st.CheckedAt = "", time.Time{}
+	if st.State == "failed" || st.State == "unavailable" {
+		st.Attempts, st.NextTry, st.State, st.Err, st.Version = 0, time.Time{}, "", "", ""
 	}
 }
 
