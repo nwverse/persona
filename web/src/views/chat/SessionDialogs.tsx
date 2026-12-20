@@ -52,10 +52,10 @@ export async function renameTitle(session: Session, title: string): Promise<bool
   }
 }
 
-/** The title being renamed in place (#5421, cindy's SessionRenameInput), in the chat's top bar and on a sidebar row
- *  (#36309): Enter or leaving the field saves, Esc cancels (and keeps Esc from stopping the Agent). An unchanged or
- *  empty title saves nothing. `className` sizes it for where it stands. */
-export function TitleEditor({ session, title, onDone, className }: { session: Session; title: string; onDone: () => void; className: string }) {
+/** What the title's in-place field does (#5421, cindy's SessionRenameInput), in the chat's top bar and on a sidebar row
+ *  (#36309), each drawing its own field with these props: Enter or leaving the field saves, Esc cancels (and keeps Esc
+ *  from stopping the Agent). An unchanged or empty title saves nothing. */
+export function useTitleEditor(session: Session, title: string, onDone: () => void) {
   const [value, setValue] = useState(title);
   const done = useRef(false);
   const input = useRef<HTMLInputElement>(null);
@@ -69,29 +69,25 @@ export function TitleEditor({ session, title, onDone, className }: { session: Se
     onDone();
     if (value.trim() && value.trim() !== title) void renameTitle(session, value);
   };
-  return (
-    <input
-      ref={input}
-      value={value}
-      aria-label={t("chat-chatview.rename_title")}
-      data-chat-title-input
-      onChange={(e) => setValue(e.target.value)}
-      onBlur={commit}
-      onKeyDown={(e) => {
-        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-        if (e.key === "Enter") {
-          e.preventDefault();
-          commit();
-        } else if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          done.current = true;
-          onDone();
-        }
-      }}
-      className={className}
-    />
-  );
+  return {
+    ref: input,
+    value,
+    "aria-label": t("chat-chatview.rename_title"),
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => setValue(e.target.value),
+    onBlur: commit,
+    onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+      if (e.key === "Enter") {
+        e.preventDefault();
+        commit();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        done.current = true;
+        onDone();
+      }
+    },
+  };
 }
 
 /** The hub gives a mode call 90 seconds. Five more lets its own refusal arrive first; a lost response still ends Apply. */

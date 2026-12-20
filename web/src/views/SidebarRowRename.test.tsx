@@ -90,6 +90,7 @@ afterEach(() => {
 describe("a Persona chat's row", () => {
   it("turns its title into a field with the title selected, opened once, and is no link while it is one", async () => {
     act(() => root.render(<ChatRow />));
+    expect(host.querySelector("time")).not.toBeNull();
     await doubleClick(title("Trip planning")!);
     const input = field()!;
     expect(input.value).toBe("Trip planning");
@@ -99,10 +100,11 @@ describe("a Persona chat's row", () => {
     // the first click opened it; the second did not open it again
     expect(go).toHaveBeenCalledTimes(1);
     expect(host.querySelector("a")).toBeNull();
-    // the field has the row's room: the ⋯ and what follows the title step aside until it is done
-    expect(host.querySelector('button[aria-haspopup="menu"]')).toBeNull();
-    await key("Escape");
+    // the field has the row's room up to its ⋯: what follows the title (its time here) steps aside until it is done
     expect(host.querySelector('button[aria-haspopup="menu"]')).not.toBeNull();
+    expect(host.querySelector("time")).toBeNull();
+    await key("Escape");
+    expect(host.querySelector("time")).not.toBeNull();
   });
 
   it("saves on Enter through the session's rename call, the new title drawn at once", async () => {

@@ -44,7 +44,7 @@ import { autoOrigin, type TaskChatFallback } from "../../../lib/conversation-ori
 import { InfoTip } from "../../../ui/InfoTip";
 import { Icon, type IconName } from "../../../ui/icons";
 import { UltraMark } from "../../chat/Ultracode";
-import { TitleEditor } from "../../chat/SessionDialogs";
+import { useTitleEditor } from "../../chat/SessionDialogs";
 import { contextMenuProps } from "../../../ui/context-menu";
 import type { MenuAt } from "../../../ui/menu-model";
 import { rowDetail, useAgentDetails } from "../../../lib/context-usage";
@@ -582,6 +582,14 @@ function renamesInPlace(s: Session, shown: string, preferTab: boolean): boolean 
   return shown === sessionTitle(s, preferTab) && !sessionDisplayTab(s, preferTab) && sessionHasRenameTitle(s);
 }
 
+/** A row's title being renamed in place (#36309): the top bar's field (useTitleEditor), drawn at the row's size. As wide
+ *  as the title's room and drawn over its line's padding rather than taller than the line, so the row keeps its height
+ *  and the text its place. */
+function RowTitleEditor({ session, title, onDone }: { session: Session; title: string; onDone: () => void }) {
+  const field = useTitleEditor(session, title, onDone);
+  return <input {...field} className="-my-0.75 -ml-1.5 h-6 min-w-0 flex-1 rounded-control bg-inset px-1.5 text-meta text-ink shadow-hairline outline-none" />;
+}
+
 export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, hover, active, to, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, keepTrailing = false, hideTitleDetail, leading, directionId, subline, onRowClick, hasPopover = false, popoverOpen = false, hintAction, pinned = false, isDirection = false, noNativeDrag = false, background, taskChats, alignDirectionEnd = false }: SessionRowProps) {
   // a parent of child sessions in its folded state (#5120): one of them waiting makes it need you, one working makes it
   // work; the rows of the paged list come as the hub sends them, the other lists' folded already (lib/folded-rows.ts)
@@ -728,8 +736,12 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const hasUrgentTail = Boolean(showTail && (keepTrailing || isConvRow));
   const hasUrgentTrailing = Boolean(hasUrgentTail || pendingCount > 0);
   const hasTimestampSlot = Boolean(endsInTime || (rowDisplay.timestamp && chatRow && !tail && s.updated_at));
-  // Only pure title-only rows (no timestamp and no urgent count) pad on hover so long titles stay clear of ⋯.
-  const needsHoverClearance = Boolean(onMenu && !hasUrgentTrailing && !hasTimestampSlot && !endRoom);
+  // its title renamed in place (#36309; RowTitleEditor, renames below)
+  const [editing, setEditing] = useState(false);
+  const titleRef = useRef<HTMLSpanElement>(null);
+  // Only pure title-only rows (no timestamp and no urgent count) pad on hover so long titles stay clear of ⋯; so does a
+  // row whose title is a field, which has the row's room up to its ⋯
+  const needsHoverClearance = Boolean(onMenu && (editing || !hasUrgentTrailing && !hasTimestampSlot) && !endRoom);
   // Hover ⋯ fades in over R0 in place without shifting title/timestamps; only urgent counts (#6214) glide left on hover.
   const aside = onMenu && !hasUrgentTrailing
     ? "transition-opacity duration-150 group-hover/row:opacity-0 group-focus-within/row:opacity-0 [@media(hover:none)]:opacity-100"
@@ -763,12 +775,9 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   // title no longer squeezes the name away (the owner, 2026-12-02): the name keeps its width up to 40% of the line,
   // truncated past that, and the title gives way
   const after = prefix ? <span className={cx(prefixClass, "shrink-0")} style={{ maxWidth: "40%" }}>{prefix}</span> : null;
-  // the title, or while it is renamed in place (#36309) the field in its place: as wide as the title's room, and drawn
-  // over its line's padding rather than taller than the line, so the row keeps its height and the text its place
-  const [editing, setEditing] = useState(false);
-  const titleRef = useRef<HTMLSpanElement>(null);
+  // the title, or while it is renamed in place (#36309) the field in its place
   const named = (className: string) => editing
-    ? <TitleEditor session={row} title={displayTitle} onDone={() => setEditing(false)} className="-my-0.75 -ml-1.5 h-6 min-w-0 flex-1 rounded-control bg-inset px-1.5 text-meta text-ink shadow-hairline outline-none" />
+    ? <RowTitleEditor session={row} title={displayTitle} onDone={() => setEditing(false)} />
     : <span ref={titleRef} className={className}>{displayTitle}</span>;
   // one ref per key, so letting go takes out only this row's entry (keyedRefs)
   const regRow = useMemo(() => reg(k), [reg, k]);
@@ -1035,7 +1044,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
       ) : (
         named(cx(hasInlineOrigin ? "min-w-0" : "flex-1", "truncate text-meta", titleMin, titleFirst, active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))
       )}
-      {/* while the title is a field (#36309) it has the row's room: what follows the title steps aside until it is done */}
+      {/* while the title is a field (#36309) it has the row's room up to the ⋯: what follows the title steps aside until it is done */}
       {!editing && (
         <>
           {(!isConvRow || rowDisplay.originMark) && origin && (
@@ -1122,7 +1131,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   );
   // Desktop hover/focus fades ⋯ in over R0 transparently (no double-alpha scrim over the row highlight);
   // timestamps fade to opacity-0 while holding >=24px clearance, and touch devices keep ⋯ visible with safe padding.
-  const menuOverlay = onMenu && !editing ? (
+  const menuOverlay = onMenu ? (
     <span
       data-row-more-overlay
       className="pointer-events-none absolute inset-y-0 right-0 z-20 flex items-center rounded-r-row pr-2 opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-hover/row:pointer-events-auto group-hover/row:opacity-100 group-focus-within/row:pointer-events-auto group-focus-within/row:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:pr-0 [@media(hover:none)]:opacity-100"

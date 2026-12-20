@@ -200,7 +200,7 @@ import { useEarlierStretches } from "../../chat/useEarlierStretches";
 import { dayRowKey, withDayDividers } from "../../chat/day-dividers";
 import type { AutoFreshSection } from "../../chat/AutoFreshSegmentNotice";
 import type { ChatRowWithModes, ModeChanges } from "../../chat/mode-changes";
-import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, SessionInfoDialog, SideChatDialog, TitleEditor } from "../../chat/SessionDialogs";
+import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, SessionInfoDialog, SideChatDialog, useTitleEditor } from "../../chat/SessionDialogs";
 import { PermissionPicker, usePlanMode } from "../../chat/PermissionPicker";
 import { stoppedClaudeModes } from "../../../lib/model-switch";
 import { permissionsCommand } from "../../../lib/permissions-command";
@@ -6846,7 +6846,7 @@ export const Header = memo(function Header({
           assistant && !headBesidePage && <span data-chat-face className="mr-1.5 flex shrink-0"><AssistantFace session={session} last={last} /></span>
         )}
         {editing && session ? (
-          <TitleEditor session={session} title={primaryTab ? session.title || baseTitle : title} onDone={() => setEditing(false)} className="h-7 w-72 max-w-[40vw] min-w-0 rounded-control bg-surface px-2 text-[14px] font-medium text-ink shadow-btn outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]" />
+          <TitleEditor session={session} title={primaryTab ? session.title || baseTitle : title} onDone={() => setEditing(false)} />
         ) : (
           <h1
             onDoubleClick={canEditHeaderName && !chrome?.title && !direction ? () => renamePrimaryTab ? setDialog("rename") : setEditing(true) : undefined}
@@ -7053,6 +7053,20 @@ function useOverviewSlot(on: boolean, mid: string, sid: string): HTMLElement | n
     return () => window.removeEventListener("persona:overview-slot", find);
   }, [on, mid, sid]);
   return slot;
+}
+
+/** The title being renamed in place (#5421, cindy's SessionRenameInput): Enter or leaving the field saves, Esc cancels
+ *  (and keeps Esc from stopping the Agent). An unchanged or empty title saves nothing (useTitleEditor, which a sidebar
+ *  row's field shares, #36309). */
+function TitleEditor({ session, title, onDone }: { session: Session; title: string; onDone: () => void }) {
+  const field = useTitleEditor(session, title, onDone);
+  return (
+    <input
+      {...field}
+      data-chat-title-input
+      className="h-7 w-72 max-w-[40vw] min-w-0 rounded-control bg-surface px-2 text-[14px] font-medium text-ink shadow-btn outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+    />
+  );
 }
 
 /** The ⋯ row for the space's other agents (#5421: the header has no "Same space" button at any width): it opens their menu
