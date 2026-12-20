@@ -168,14 +168,14 @@ func waiverChoiceTokens(s string) map[string]struct{} {
 // close/delivery confirmation; matched after compacting.
 var deliveryWaiverNegativePhrases = []string{
 	"先不", "暂不", "暂时不", "先别", "不要合", "不合", "不合并", "别合", "别并",
-	"不通过", "未通过", "不同意", "拒绝", "暂缓", "推迟", "延后", "延期", "等等再",
+	"不通过", "未通过", "不同意", "不可以", "不能", "不准", "不可", "拒绝", "暂缓", "推迟", "延后", "延期", "等等再",
 	"再看", "再观察", "再复盘", "复盘", "保持现状", "保持resolved", "保持resolv",
 	"保持", "别关", "不要关", "不关闭", "先不关", "等回归", "等完整", "等完整回归", "未完成",
 }
 
 // deliveryWaiverNegativeWords are whole ASCII tokens that refuse or defer.
 var deliveryWaiverNegativeWords = []string{
-	"no", "not", "never", "wait", "waiting", "waits", "later", "hold", "defer", "deferred",
+	"no", "not", "never", "cannot", "cant", "wont", "dont", "wait", "waiting", "waits", "later", "hold", "defer", "deferred",
 	"reject", "rejected", "cancel", "cancelled", "canceled", "keep",
 }
 

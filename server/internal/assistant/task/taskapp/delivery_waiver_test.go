@@ -94,6 +94,8 @@ func TestDeliveryWaiverPurposeOKRealSamples(t *testing.T) {
 		{name: "c51 do not merge until review", choice: "先不合，12-19 跟其它 Draft 一起复盘", want: false},
 		{name: "c51 keep resolved pending regression", choice: "保持 RESOLVED，等完整回归后再关", want: false},
 		{name: "mixed approval but defer merge wins", choice: "通过验收，但先不合，等回归后再关", want: false},
+		{name: "chinese cannot close", choice: "不可以关，还要再观察", want: false},
+		{name: "english cannot close", choice: "cannot close yet", want: false},
 		// Generic boundary cases.
 		{name: "empty", choice: "   ", want: false},
 		{name: "unrelated execution choice", choice: "加入 ad_effect_workspace", want: false},
