@@ -194,6 +194,9 @@ func TestResumedUnchanged(t *testing.T) {
 	if permconfirm.ResumedUnchanged([]string{"started", "resumed elsewhere"}, reviewed, excluded, encode) {
 		t.Fatal("a resumed task that changed since the review was claimed")
 	}
+	if permconfirm.ResumedUnchanged([]string{"started"}, reviewed, excluded, encode) {
+		t.Fatal("a plan that lost a task since the review was claimed")
+	}
 }
 
 func TestApplyPlanEditFieldsClearsRepoOnAuto(t *testing.T) {
