@@ -22,31 +22,27 @@ type SnapshotRole struct {
 	DelegationMode string
 }
 
-// snapshotRoleContract derives the role's effective stage kind and read-only contract, matching rolepipeline.FromTier.
-func snapshotRoleContract(handle string, tier assistantwire.ModelTier) (assistantwire.RolePipelineStageKind, bool) {
-	kind, readonly := tier.PipelineKind, tier.Readonly
-	if !kind.Valid() {
-		switch handle {
-		case "codeinsight":
-			kind = assistantwire.RolePipelineStageKindInvestigate
-		case "review":
-			kind = assistantwire.RolePipelineStageKindReview
-		case "qa", "verify":
-			kind = assistantwire.RolePipelineStageKindVerify
-		case "architect", "design":
-			kind = assistantwire.RolePipelineStageKindDesign
-		default:
-			kind = assistantwire.RolePipelineStageKindImplement
-			if readonly {
-				kind = assistantwire.RolePipelineStageKindInvestigate
-			}
+// snapshotRoleKind derives the role's default pipeline stage kind without altering the stored direct-dispatch
+// read-only contract (tier.Readonly).
+func snapshotRoleKind(handle string, tier assistantwire.ModelTier) assistantwire.RolePipelineStageKind {
+	if tier.PipelineKind.Valid() {
+		return tier.PipelineKind
+	}
+	switch handle {
+	case "codeinsight":
+		return assistantwire.RolePipelineStageKindInvestigate
+	case "review":
+		return assistantwire.RolePipelineStageKindReview
+	case "qa", "verify":
+		return assistantwire.RolePipelineStageKindVerify
+	case "architect", "design":
+		return assistantwire.RolePipelineStageKindDesign
+	default:
+		if tier.Readonly {
+			return assistantwire.RolePipelineStageKindInvestigate
 		}
-		readonly = readonly || slices.Contains([]string{"codeinsight", "review", "qa", "verify", "architect", "design"}, handle)
+		return assistantwire.RolePipelineStageKindImplement
 	}
-	if kind == assistantwire.RolePipelineStageKindReview || kind == assistantwire.RolePipelineStageKindVerify {
-		readonly = true
-	}
-	return kind, readonly
 }
 
 func snapshotFallbackModels(cands []assistantwire.TierCandidate, includeExecution bool) []string {
@@ -99,12 +95,12 @@ func (out *Snapshot) SetRoleCatalog(profile assistantwire.ModelProfile, defaultR
 		if strings.EqualFold(display, handle) {
 			display = ""
 		}
-		kind, readonly := snapshotRoleContract(handle, tier)
+		kind := snapshotRoleKind(handle, tier)
 		out.Roles = append(out.Roles, SnapshotRole{
 			Handle: handle, Name: display, Description: textfmt.Clip(textfmt.OneLine(tier.Description), 100),
 			Launcher: textfmt.Clip(textfmt.OneLine(binding.Launcher), 32), Model: textfmt.Clip(textfmt.OneLine(binding.Model), 44),
 			Effort: binding.Effort, Speed: binding.Speed, FallbackModels: snapshotFallbackModels(tier.List(), true),
-			PipelineKind: string(kind), Readonly: readonly, DelegationMode: textfmt.OneLine(tier.Delegation()),
+			PipelineKind: string(kind), Readonly: tier.Readonly, DelegationMode: textfmt.OneLine(tier.Delegation()),
 		})
 	}
 }

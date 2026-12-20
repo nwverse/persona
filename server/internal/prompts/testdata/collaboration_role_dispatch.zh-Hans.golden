@@ -4,4 +4,4 @@
 
 - 协作角色（单角色选 `tier`，多阶段交接/独立复核用 `role_pipeline`，`tier` 留空默认用 @dev）
   - @dev (Engineering) (默认) · implement · claude — Implement and verify changes.
-  - @review (Deep review) · review · codex · 只读 — Review evidence and trade-offs.
+  - @review (Deep review) · review · codex — Review evidence and trade-offs.

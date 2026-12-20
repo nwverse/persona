@@ -4,4 +4,4 @@
 
 - Collaboration roles (choose `tier` for one worker, or `role_pipeline` for multi-stage handoffs; omit `tier` for @dev)
   - @dev (Engineering) (default) · implement · claude — Implement and verify changes.
-  - @review (Deep review) · review · codex · read-only — Review evidence and trade-offs.
+  - @review (Deep review) · review · codex — Review evidence and trade-offs.

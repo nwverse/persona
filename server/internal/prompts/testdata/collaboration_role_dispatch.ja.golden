@@ -4,4 +4,4 @@
 
 - 協力ロール（単独実行は `tier`、複数段階の引き継ぎ・独立レビューは `role_pipeline`。`tier` 省略時は @dev）
   - @dev (Engineering) (既定) · implement · claude — Implement and verify changes.
-  - @review (Deep review) · review · codex · 読み取り専用 — Review evidence and trade-offs.
+  - @review (Deep review) · review · codex — Review evidence and trade-offs.

@@ -101,6 +101,7 @@ func TestSetRoleCatalogIncludesFallbackModels(t *testing.T) {
 			},
 			"codeinsight": {
 				Launcher:    "claude",
+				Readonly:    true,
 				Description: "Read-only investigation",
 			},
 			"custom_check": {
@@ -123,9 +124,9 @@ func TestSetRoleCatalogIncludesFallbackModels(t *testing.T) {
 	for _, want := range []string{
 		"@dev (default) · implement · fast · claude-opus-4-6",
 		"fallback: backup · codex · gpt-5.4 · medium / codex",
-		"@review · review · codex · read-only — Independent review",
+		"@review · review · codex — Independent review",
 		"@codeinsight · investigate · claude · read-only — Read-only investigation",
-		"@custom_check · verify · codex · read-only — Explicit verify role",
+		"@custom_check · verify · codex — Explicit verify role",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("role snapshot missing %q:\n%s", want, rendered)
