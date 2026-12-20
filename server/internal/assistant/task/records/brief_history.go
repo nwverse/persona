@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -96,12 +97,27 @@ func (h *BriefHistory[T]) ReadLocked(ctx context.Context, mu *sync.Mutex, hot ma
 	if v := hot[id]; v != nil {
 		return v, nil
 	}
+	if err == nil && got[id] == nil {
+		return nil, fmt.Errorf("cannot load task brief %q", id)
+	}
 	return got[id], err
+}
+
+// ConversationTodos limits the brief lookup to owned tasks whose request could
+// match. Other references (such as a log entry) still need an exact message check.
+func ConversationTodos(todos []string, current, conversation string, links map[string]string, conversations map[string][]string) map[string]bool {
+	selected := map[string]bool{}
+	for _, todo := range todos {
+		if todo != current && slices.Contains(conversations[links[todo]], conversation) {
+			selected[todo] = true
+		}
+	}
+	return selected
 }
 
 // Batch fetches only selected cold briefs, in one query for a full list. The
 // result belongs to this read and does not grow the resident cache past its cap.
-func (h *BriefHistory[T]) Batch(ctx context.Context, links map[string]string, selected map[string]bool) (map[string]*T, error) {
+func (h *BriefHistory[T]) Batch(ctx context.Context, mu *sync.Mutex, hot map[string]*T, links map[string]string, selected map[string]bool) (map[string]*T, error) {
 	if h == nil || len(h.headers) == 0 {
 		return nil, nil
 	}
@@ -118,6 +134,11 @@ func (h *BriefHistory[T]) Batch(ctx context.Context, links map[string]string, se
 			seen[id] = true
 		}
 	}
+	// A write can promote a startup header even after its FIFO entry expires.
+	// Hold the book lock only for the live lookup, never for the database read.
+	mu.Lock()
+	ids = slices.DeleteFunc(ids, func(id string) bool { return hot[id] != nil })
+	mu.Unlock()
 	return h.read(ctx, ids)
 }
 
@@ -147,6 +168,10 @@ func (h *BriefHistory[T]) read(ctx context.Context, ids []string) (map[string]*T
 			out[r.ID] = v
 		}
 	}
+	// A scan larger than the entire FIFO would evict every entry on each pass.
+	if len(ids) > historyLimit {
+		return out, nil
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, id := range missing {
@@ -155,7 +180,7 @@ func (h *BriefHistory[T]) read(ctx context.Context, ids []string) (map[string]*T
 			continue
 		}
 		if out[id] == nil {
-			return nil, fmt.Errorf("cannot load task brief %q", id)
+			continue // A missing or malformed row must not hide the rest of the list.
 		}
 		if len(h.fifo) < historyLimit {
 			h.fifo = append(h.fifo, id)

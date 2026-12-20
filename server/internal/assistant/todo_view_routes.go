@@ -118,7 +118,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	if briefs {
 		links = s.briefLinksNow() // every lineage below is read from these, not from all the links each time
 		var err error
-		links.batch, err = links.history.Batch(ctx, links.Of, ids)
+		links.batch, err = links.history.Batch(ctx, &s.tbriefs.mu, links.hot, links.Of, ids)
 		if err != nil {
 			return nil, err
 		}

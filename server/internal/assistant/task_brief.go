@@ -660,8 +660,8 @@ func (s *Service) briefFrom(id string, batch map[string]*taskBrief) (TaskBrief, 
 
 func (s *Service) readBriefLocked(id string, batch map[string]*taskBrief) *taskBrief {
 	b := &s.tbriefs
-	if tb := cmp.Or(b.briefs[id], batch[id]); tb != nil {
-		return tb
+	if batch != nil {
+		return cmp.Or(b.briefs[id], batch[id])
 	}
 	tb, err := b.history.ReadLocked(context.Background(), &b.mu, b.briefs, id)
 	if err != nil {
@@ -732,11 +732,11 @@ func (s *Service) taskLineage(id string) []LineageStep {
 // each brief with their links, and the conversations each brief names. Reading them for every to-do would read every
 // link n times (#5995).
 type briefLinks struct {
-	history *records.BriefHistory[taskBrief]
-	batch   map[string]*taskBrief
-	Of      map[string]string                   // brief id by to-do id
-	On      map[string]map[string]taskBriefLink // the links on a brief, by brief id and to-do id
-	Convs   map[string][]string                 // conversations referenced by each brief (record, request, log)
+	history    *records.BriefHistory[taskBrief]
+	hot, batch map[string]*taskBrief
+	Of         map[string]string                   // brief id by to-do id
+	On         map[string]map[string]taskBriefLink // the links on a brief, by brief id and to-do id
+	Convs      map[string][]string                 // conversations referenced by each brief (record, request, log)
 }
 
 func briefConversationsOf(rec briefRecord, log []BriefEvent) []string {
@@ -768,7 +768,7 @@ func (s *Service) briefLinksNow() briefLinks {
 	b := &s.tbriefs
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := briefLinks{history: b.history,
+	out := briefLinks{history: b.history, hot: b.briefs,
 		Of:    make(map[string]string, len(b.links)),
 		On:    map[string]map[string]taskBriefLink{},
 		Convs: map[string][]string{},
@@ -778,10 +778,8 @@ func (s *Service) briefLinksNow() briefLinks {
 		if l.Brief == "" {
 			continue
 		}
-		on := out.On[l.Brief]
-		if on == nil {
-			on = map[string]taskBriefLink{}
-			out.On[l.Brief] = on
+		if out.On[l.Brief] == nil {
+			out.On[l.Brief] = map[string]taskBriefLink{}
 			head, _ := b.history.Header(l.Brief)
 			cs := head.Conversations
 			if tb := b.briefs[l.Brief]; tb != nil {
@@ -791,7 +789,7 @@ func (s *Service) briefLinksNow() briefLinks {
 				out.Convs[l.Brief] = cs
 			}
 		}
-		on[todo] = l
+		out.On[l.Brief][todo] = l
 	}
 	return out
 }
