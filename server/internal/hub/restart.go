@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,6 +21,7 @@ const restartBackIn = 3 * time.Second
 
 // beginStop runs once, when the stop is asked for, before the hub's context ends.
 func (h *Hub) beginStop() {
+	h.slot.Drain(hubedge.DrainWait) // a release: clients' next requests go to the next slot, these ones finish first
 	if h.stopping.Swap(true) {
 		return
 	}

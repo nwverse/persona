@@ -56,6 +56,7 @@ type Slot struct {
 	idleFn   func() bool
 	switchMu sync.Mutex
 	pending  *switchReceipt // owned until its reply, even if its caller leaves
+	drain    drain          // the HTTP servers a release closes first (drain.go)
 }
 
 // FromEnv is the slot this process is, or nil when the edge did not start it.

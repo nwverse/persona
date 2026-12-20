@@ -1,6 +1,7 @@
 // Package builtinmanager is the hub's hold on the built-in manager it starts as its own child process (assistant
 // mode child; internal/hub assistant_process.go superviseAssistant): the supervisor's gate that a Web development
-// snapshot pauses (docs/operations/hub-update.md "Web development updates").
+// snapshot pauses (docs/operations/hub-update.md "Web development updates"), and the wait for the manager's first bus
+// connection after the hub started (Arrival).
 //
 //persona:layer library
 package builtinmanager
