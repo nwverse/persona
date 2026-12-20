@@ -55,10 +55,13 @@ import persona.core.contracts.SecondOpinionRequest
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
+import persona.core.contracts.api.TodoHistoryCursor
 import persona.spacepro.R
 import persona.spacepro.state.GlanceDue
 import persona.spacepro.state.OverviewGlance
 import persona.spacepro.state.SpatialSecondOpinionState
+import persona.spacepro.state.SpatialTodosModel
+import persona.spacepro.state.SpatialTodosWorkbenchState
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -68,6 +71,9 @@ internal fun SpatialTodosWorkbench(
     secondOpinions: Map<String, SpatialSecondOpinionState>,
     mutatingIds: Set<String>,
     creating: Boolean,
+    todosState: SpatialTodosWorkbenchState = SpatialTodosWorkbenchState(),
+    closedCursors: List<TodoHistoryCursor> = emptyList(),
+    deepCallbacks: TodosDeepCallbacks = TodosDeepCallbacks(),
     badge: String?,
     loading: Boolean,
     canOpenWeb: Boolean,
@@ -91,9 +97,17 @@ internal fun SpatialTodosWorkbench(
     var draftTitle by rememberSaveable { mutableStateOf("") }
     var expandedTodoId by rememberSaveable { mutableStateOf<String?>(null) }
     val sessionsByKey = remember(sessions) { sessions.associateBy(Session::key) }
-    val visible = remember(todos, filter, sessionsByKey) {
+    val baseVisible = remember(todos, filter, sessionsByKey) {
         SpatialWorkbenchModel.filterAndSortTodos(todos, filter, sessionsByKey)
     }
+    val visible = remember(baseVisible, filter, todosState.historyTodos) {
+        if (filter == TodosWorkbenchFilter.Done) {
+            SpatialTodosModel.mergeDoneHistory(baseVisible, todosState.historyTodos)
+        } else {
+            baseVisible
+        }
+    }
+    val batchableDecisions = remember(todos) { SpatialTodosModel.batchableDecisions(todos) }
 
     Column(
         modifier = modifier,
@@ -183,7 +197,14 @@ internal fun SpatialTodosWorkbench(
             }
         }
 
-        if (visible.isEmpty()) {
+        todosState.feedback?.let { fb ->
+            SpatialTodoFeedbackBanner(
+                feedback = fb,
+                onDismiss = deepCallbacks.onDismissFeedback,
+            )
+        }
+
+        if (visible.isEmpty() && !(filter == TodosWorkbenchFilter.Done && closedCursors.isNotEmpty())) {
             val emptyRes = when (filter) {
                 TodosWorkbenchFilter.Open -> R.string.spacepro_todos_empty_open
                 TodosWorkbenchFilter.Waiting -> R.string.spacepro_todos_empty_waiting
@@ -197,11 +218,20 @@ internal fun SpatialTodosWorkbench(
         val today = remember(visible) { Instant.now().atZone(zone).toLocalDate() }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(bottom = 84.dp),
+            contentPadding = PaddingValues(bottom = 140.dp),
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
         ) {
+            if (filter == TodosWorkbenchFilter.Waiting && batchableDecisions.isNotEmpty()) {
+                item(key = "todos_batch_decisions") {
+                    SpatialTodoBatchDecisionsPanel(
+                        items = batchableDecisions,
+                        todosState = todosState,
+                        callbacks = deepCallbacks,
+                    )
+                }
+            }
             items(visible, key = { it.id }) { todo ->
-                val busy = todo.id in mutatingIds
+                val busy = todo.id in mutatingIds || todo.id in todosState.mutatingTodoIds
                 val waiting = SpatialWorkbenchModel.isTodoWaiting(todo) { key -> sessionsByKey[key] }
                 val dueDay = OverviewGlance.dueDay(todo, zone)
                 val dueTone = dueDay?.let { OverviewGlance.dueOf(it, today) }
@@ -248,10 +278,6 @@ internal fun SpatialTodosWorkbench(
 
                     val expanded = expandedTodoId == todo.id
                     val openPlanId = todo.planId?.takeIf { it.isNotBlank() && !todo.isDone && todo.stage == "plan" }
-                    val hasInlineDetail = todo.notes.isNotBlank() ||
-                        todo.ask != null ||
-                        openPlanId != null ||
-                        todo.delivery != null
                     val toggleExpanded: () -> Unit = {
                         expandedTodoId = if (expandedTodoId == todo.id) null else todo.id
                     }
@@ -262,15 +288,8 @@ internal fun SpatialTodosWorkbench(
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .then(
-                                if (hasInlineDetail) {
-                                    Modifier
-                                        .semantics { stateDescription = expandedStateDesc }
-                                        .clickable(role = Role.Button, onClick = toggleExpanded)
-                                } else {
-                                    Modifier
-                                },
-                            ),
+                            .semantics { stateDescription = expandedStateDesc }
+                            .clickable(role = Role.Button, onClick = toggleExpanded),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
@@ -320,6 +339,14 @@ internal fun SpatialTodosWorkbench(
                             }
                             if (todo.priority == "high" && !todo.isDone) {
                                 WorkbenchTag(stringResource(R.string.spacepro_todos_priority_high), palette.workingText)
+                            } else if (todo.priority == "low" && !todo.isDone) {
+                                WorkbenchTag(stringResource(R.string.spacepro_todo_priority_low_tag), palette.tertiaryInk)
+                            }
+                            if (SpatialTodosModel.isJustFinished(todo)) {
+                                WorkbenchTag(stringResource(R.string.spacepro_todo_just_finished_tag), palette.positiveText)
+                            }
+                            if (SpatialTodosModel.activeWatch(todo) != null) {
+                                WorkbenchTag(stringResource(R.string.spacepro_todo_watching_tag), palette.accent)
                             }
                             todo.stage?.takeIf(String::isNotBlank)?.let { stage ->
                                 WorkbenchTag(stage, PicoTheme.colorScheme.labelSecondary)
@@ -353,7 +380,7 @@ internal fun SpatialTodosWorkbench(
                             }
                         }
 
-                        if (expanded && hasInlineDetail) {
+                        if (expanded) {
                             val ask = todo.ask
                             val opinion = secondOpinions[todo.id]
                             var armedOption by remember(todo.id, ask?.askedAt) { mutableStateOf<String?>(null) }
@@ -366,6 +393,14 @@ internal fun SpatialTodosWorkbench(
                                     .padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
+                                SpatialTodoManagePanel(
+                                    todo = todo,
+                                    busy = busy,
+                                    todosState = todosState,
+                                    zone = zone,
+                                    today = today,
+                                    callbacks = deepCallbacks,
+                                )
                                 ask?.whyOwner?.takeIf(String::isNotBlank)?.let { reason ->
                                     Text(
                                         text = todoWhyOwnerLabel(reason),
@@ -620,6 +655,16 @@ internal fun SpatialTodosWorkbench(
                             }
                         }
                     }
+                }
+            }
+            if (filter == TodosWorkbenchFilter.Done && (closedCursors.isNotEmpty() || !todosState.historyError.isNullOrBlank())) {
+                item(key = "todos_history_footer") {
+                    SpatialTodoHistoryFooter(
+                        hasMore = closedCursors.isNotEmpty(),
+                        loading = todosState.historyLoading,
+                        error = todosState.historyError,
+                        onLoadMore = deepCallbacks.onLoadMoreHistory,
+                    )
                 }
             }
         }

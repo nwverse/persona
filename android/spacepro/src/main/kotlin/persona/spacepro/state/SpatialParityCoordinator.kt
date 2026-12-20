@@ -23,6 +23,7 @@ import persona.core.contracts.api.InboxFolded
 import persona.core.contracts.api.MailReplyTarget
 import persona.core.contracts.api.RequestManager
 import persona.core.contracts.api.TasksApi
+import persona.core.contracts.api.TodoHistoryCursor
 import persona.core.demo.DemoHub
 import persona.core.hub.HttpAssistantManagement
 import persona.core.hub.HttpExtensionManagement
@@ -210,9 +211,9 @@ internal class SpatialParityCoordinator(
                     if (inbox == null) null
                     else runCatching { SpatialParityCodecs.parseInboxItems(inbox.inbox("0", InboxFolded.Include)) }.getOrNull()
                 }
-                val todosDeferred = async {
+                val todoListDeferred = async {
                     if (tasks == null) null
-                    else runCatching { tasks.todos() }.getOrNull()
+                    else runCatching { tasks.todoList() }.getOrNull()
                 }
                 val usageDeferred = async {
                     if (token == null || baseUrl == null) null
@@ -272,7 +273,7 @@ internal class SpatialParityCoordinator(
                 }
 
                 val inboxItems = inboxDeferred.await()
-                val todos = todosDeferred.await()
+                val todoSnapshot = todoListDeferred.await()
                 val usage = usageDeferred.await()
                 val extensionsListing = extensionsListingDeferred.await()
                 val subscriptions = subscriptionsDeferred.await()
@@ -291,7 +292,8 @@ internal class SpatialParityCoordinator(
                         hubGen = hubGen,
                         dashboardOrderSeq = dashboardOrderSeq,
                         inboxItems = inboxItems,
-                        todos = todos,
+                        todos = todoSnapshot?.todos,
+                        todoClosedCursors = todoSnapshot?.closedCursors,
                         usage = usage,
                         extensions = extensionsListing?.extensions,
                         extensionsCanInstall = extensionsListing?.canInstall,
@@ -340,6 +342,7 @@ internal class SpatialParityCoordinator(
         dashboardOrderSeq: Long,
         inboxItems: List<InboxItemSummary>? = null,
         todos: List<Todo>? = null,
+        todoClosedCursors: List<TodoHistoryCursor>? = null,
         usage: TokenUsageSummary? = null,
         extensions: List<persona.core.contracts.api.HubExtension>? = null,
         extensionsCanInstall: Boolean? = null,
@@ -616,6 +619,7 @@ internal class SpatialParityCoordinator(
                 hubParity = HubParitySnapshot(
                     inboxItems = inboxItems ?: prev.inboxItems,
                     todos = todos ?: prev.todos,
+                    todoClosedCursors = todoClosedCursors ?: prev.todoClosedCursors,
                     directions = prev.directions,
                     tokenUsage = usage ?: prev.tokenUsage,
                     extensions = extensions ?: prev.extensions,
