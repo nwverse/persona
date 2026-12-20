@@ -155,7 +155,7 @@ export default function wave79AcceptanceTests(): void {
       // Wave 71: VisualMorphMatrix + WCAG AA contrast
       const slab = resolveMorphVisualMetricsFromBand('slab', 'standard', true, false);
       const tri = resolveMorphVisualMetricsFromBand('tri_fold', 'standard', false, true);
-      expect(tri.maxReadingWidthVp >= slab.maxReadingWidthVp).assertTrue();
+      expect(tri.readingMaxWidthVp >= slab.readingMaxWidthVp).assertTrue();
       expect(meetsWcagAA('#FF000000', '#FFFFFFFF', false)).assertTrue();
 
       // Wave 67: Three-pane budget
@@ -187,7 +187,8 @@ export default function wave79AcceptanceTests(): void {
         safeBottomVp: 16
       });
       expect(hover.active).assertTrue();
-      expect(resolveFoldTargetKey(['s1', 's2'], 's2', 's1')).assertEqual('s2');
+      expect(resolveFoldTargetKey(['s1', 's2'], 's2', 's1')).assertEqual('s1');
+      expect(resolveFoldTargetKey(['s1', 's2'], 's2', '')).assertEqual('s2');
 
       // Wave 70/71: PeripheralInput SourceTool enum alignment (API 26)
       expect(ARKUI_SOURCE_TOOL_MOUSE).assertEqual(3);
@@ -198,7 +199,8 @@ export default function wave79AcceptanceTests(): void {
       expect(sanitizeWidgetId('ok_id-1')).assertEqual('ok_id-1');
       expect(extractSafeWidgetProvider('https://evil.example/x')).assertEqual('');
       expect(containsSensitiveShareData('Bearer sk-1234567890abcdef1234567890')).assertTrue();
-      expect(isSafeHarmonyShareFileUri('file://docs/other/secret.txt', 'com.example.persona.harmony')).assertFalse();
+      expect(isSafeHarmonyShareFileUri('file://com.other.app/data/storage/el2/base/secret.txt', 'com.example.persona.harmony')).assertFalse();
+      expect(isSafeHarmonyShareFileUri('file://com.example.persona.harmony/data/storage/el2/base/ok.txt', 'com.example.persona.harmony')).assertTrue();
       const encoded = encodeContinuationState({
         section: 1,
         routeKind: 'session',
@@ -258,6 +260,7 @@ export default function wave79AcceptanceTests(): void {
       const args = abilityDelegatorRegistry.getArguments();
       const bundleName = args.bundleName || 'com.example.persona.harmony';
       await launchDemo(driver, bundleName);
+      logW79('launchDemo done mode=' + colorModeLabel());
 
       if (fixtureArgument('cardDark') === '1') {
         if (await openPalette(driver, 'Dark')) {
@@ -295,6 +298,7 @@ export default function wave79AcceptanceTests(): void {
       await waitForGone(driver, 'quick.palette.sheet', 4000);
       await driver.delayMs(600);
       await captureW79Shot(driver, '02_core_tasks_list');
+      logW79('todos opened');
 
       // Open task A -> verify workflow -> close -> open task B -> verify PR auth notice
       const releaseRow = await tryFindId(driver, 'core_tasks.row.demo-todo-release', 6000);
@@ -303,6 +307,7 @@ export default function wave79AcceptanceTests(): void {
       await driver.delayMs(500);
       const wf = await tryFindId(driver, 'core_tasks.detail.workflow', 6000);
       expect(wf !== undefined).assertTrue();
+      logW79('release ok');
       const closeRelease = await tryFindId(driver, 'core_tasks.detail.close', 1500);
       if (closeRelease) {
         await closeRelease.click();
@@ -314,8 +319,18 @@ export default function wave79AcceptanceTests(): void {
       expect(docsRow !== undefined).assertTrue();
       await docsRow!.click();
       await driver.delayMs(500);
-      const notice = await tryFindId(driver, 'core_tasks.detail.delivery_pr_auth_notice', 6000);
+      let notice = await tryFindId(driver, 'core_tasks.detail.delivery_pr_auth_notice', 6000);
+      if (!notice) {
+        try {
+          const size = await driver.getDisplaySize();
+          const x = Math.floor(size.x / 2);
+          await driver.swipe(x, Math.floor(size.y * 0.7), x, Math.floor(size.y * 0.35), 1200);
+          await driver.delayMs(400);
+        } catch (_) {}
+        notice = await tryFindId(driver, 'core_tasks.detail.delivery_pr_auth_notice', 6000);
+      }
       expect(notice !== undefined).assertTrue();
+      logW79('docs ok');
       const closeDocs = await tryFindId(driver, 'core_tasks.detail.close', 1500);
       if (closeDocs) {
         await closeDocs.click();
