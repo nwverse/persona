@@ -101,7 +101,7 @@ func TestDeliveryWaiverPurposeOKRealSamples(t *testing.T) {
 		{name: "english approve", choice: "Approve and close", want: true},
 		{name: "english live", choice: "It is live, close it", want: true},
 		{name: "english not yet", choice: "Not merged yet, wait", want: false},
-		{name: "substring trap alive", choice: "alive check passed", want: false},
+		{name: "substring trap alive", choice: "alive status unknown", want: false},
 		{name: "substring trap yesterday", choice: "answered yesterday", want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

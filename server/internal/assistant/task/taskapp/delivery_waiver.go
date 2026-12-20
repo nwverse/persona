@@ -175,7 +175,7 @@ var deliveryWaiverNegativePhrases = []string{
 
 // deliveryWaiverNegativeWords are whole ASCII tokens that refuse or defer.
 var deliveryWaiverNegativeWords = []string{
-	"no", "not", "never", "wait", "later", "hold", "defer", "deferred",
+	"no", "not", "never", "wait", "waiting", "waits", "later", "hold", "defer", "deferred",
 	"reject", "rejected", "cancel", "cancelled", "canceled", "keep",
 }
 
@@ -190,7 +190,7 @@ var deliveryWaiverAffirmativePhrases = []string{
 
 // deliveryWaiverAffirmativeWords are whole ASCII tokens affirming close/live.
 var deliveryWaiverAffirmativeWords = []string{
-	"lgtm", "pass", "approved", "approve", "accept", "accepted",
+	"lgtm", "pass", "passed", "approved", "approve", "accept", "accepted",
 	"close", "closed", "confirm", "confirmed", "yes", "done",
 	"live", "deployed", "deploy", "ship", "shipped",
 }
