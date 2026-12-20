@@ -23,6 +23,7 @@ import { FloatingToastOverlay } from './FloatingToastOverlay';
 import { ComputerScreenPipOverlay } from './ComputerScreenPipOverlay';
 import { PhoneMessageLiftHost, PhoneMessageLiftHostLayer } from './PhoneMessageLift';
 import { CallReturnPill } from './CallReturnPill';
+import { computeCallReturnPillTopPadding, isCallReturnPillVisible } from '../core/ShellBannerLayout';
 import { ShortcutCheatSheetHud } from './ShortcutCheatSheetHud';
 import { UrgentCallScreen } from './UrgentCallScreen';
 
@@ -267,11 +268,15 @@ export struct ShellOverlayHost {
         .zIndex(40)
       }
 
-      if (this.model.profile.id && !this.urgentCalls.overlayVisible &&
-        ((this.deviceState.voiceActive && !this.viewingActiveVoiceChat) ||
-          this.urgentCalls.hasMinimizedCall() ||
-          this.urgentCalls.remoteLiveCalls().length > 0 ||
-          (['opening', 'still_opening', 'binding'].includes(this.deviceState.starterCallPhase) && !this.deviceState.voiceActive))) {
+      if (isCallReturnPillVisible({
+        hasProfile: !!this.model.profile.id,
+        overlayVisible: this.urgentCalls.overlayVisible,
+        voiceActive: this.deviceState.voiceActive,
+        viewingActiveVoiceChat: this.viewingActiveVoiceChat,
+        hasMinimizedCall: this.urgentCalls.hasMinimizedCall(),
+        remoteLiveCallCount: this.urgentCalls.remoteLiveCalls().length,
+        starterCallPhase: this.deviceState.starterCallPhase
+      })) {
         Column() {
           CallReturnPill({
             showVoicePill: this.deviceState.voiceActive && !this.viewingActiveVoiceChat,
@@ -289,7 +294,7 @@ export struct ShellOverlayHost {
           })
         }
         .width('100%')
-        .padding({ left: Tokens.page, right: Tokens.page, top: this.isWide ? (this.model.demo ? 46 : 12) : Math.max(52, this.compactNavInset + 50) })
+        .padding({ left: Tokens.page, right: Tokens.page, top: computeCallReturnPillTopPadding(this.isWide, this.model.demo, this.compactNavInset) })
         .alignItems(HorizontalAlign.Center)
         .position({ x: 0, y: 0 })
         .hitTestBehavior(HitTestMode.Transparent)

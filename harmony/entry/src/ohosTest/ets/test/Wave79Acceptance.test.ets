@@ -1,4 +1,4 @@
-import { abilityDelegatorRegistry, Component, Driver, ON } from '@kit.TestKit';
+import { abilityDelegatorRegistry, Component, Driver, ON, On } from '@kit.TestKit';
 import { describe, expect, it } from '@ohos/hypium';
 import { nativeTestContext } from './NativeContext';
 import { fixtureArgument } from './NativeTransport.test';
@@ -56,6 +56,65 @@ async function waitForGone(driver: Driver, id: string, timeoutMs: number): Promi
     if (!found) return;
     await driver.delayMs(150);
   }
+}
+
+async function scrollSearchContainers(
+  driver: Driver,
+  containerType: string,
+  target: On,
+  step: string,
+  down: boolean = true
+): Promise<Component | undefined> {
+  try {
+    const scrollers = await driver.findComponents(ON.type(containerType));
+    if (!Array.isArray(scrollers)) return undefined;
+    for (let i = scrollers.length - 1; i >= 0; i--) {
+      const scroller = scrollers[i];
+      try {
+        const bounds = await scroller.getBounds();
+        const width = bounds.right - bounds.left;
+        const height = bounds.bottom - bounds.top;
+        if (height < 200 || width < 100) continue;
+        const offset = Math.min(320, Math.max(80, Math.floor(height * 0.25)));
+        const hit = await scroller.scrollSearch(target, down, offset);
+        if (hit) return hit;
+      } catch (err) {
+        logW79(step + ' ' + containerType + '[' + i + '] scrollSearch(' + String(down) + ') err=' + String(err));
+      }
+    }
+  } catch (_) {}
+  return undefined;
+}
+
+async function waitOrScrollForId(
+  driver: Driver,
+  id: string,
+  timeoutMs: number = 6000,
+  step: string = 'waitOrScrollForId'
+): Promise<Component | undefined> {
+  const matcher = ON.id(id);
+  const direct = await tryFindId(driver, id, Math.min(timeoutMs, 2000));
+  if (direct) return direct;
+
+  const listDown = await scrollSearchContainers(driver, 'List', matcher, step, true);
+  if (listDown) return listDown;
+
+  const scrollDown = await scrollSearchContainers(driver, 'Scroll', matcher, step, true);
+  if (scrollDown) return scrollDown;
+
+  try {
+    const displaySize = await driver.getDisplaySize();
+    const x = Math.floor(displaySize.x / 2);
+    const yHigh = Math.floor(displaySize.y * 0.35);
+    const yLow = Math.floor(displaySize.y * 0.72);
+    for (let swipeIdx = 0; swipeIdx < 3; swipeIdx++) {
+      await driver.swipe(x, yLow, x, yHigh, 1400);
+      await driver.delayMs(250);
+      const hit = await driver.findComponent(matcher);
+      if (hit) return hit;
+    }
+  } catch (_) {}
+  return await tryFindId(driver, id, 1500);
 }
 
 async function dismissPermissionDialogs(driver: Driver): Promise<void> {
@@ -273,6 +332,28 @@ export default function wave79AcceptanceTests(): void {
         }
       }
 
+      // Ensure Main Chat / Assistant is shown before 01_main_chat
+      if (await openPalette(driver, 'Assistant')) {
+        const personaItem = await tryFindId(driver, 'quick.palette.item.workspace:persona', 4000);
+        if (personaItem) {
+          await personaItem.click();
+          await waitForGone(driver, 'quick.palette.sheet', 4000);
+          await driver.delayMs(600);
+        }
+      }
+
+      // Verify zero vertical overlap between CallReturnPill and IndexActiveRecordingBanner
+      const recBanner = await tryFindId(driver, 'shell.active_recording.banner', 4000);
+      const callEndBtn = await tryFindId(driver, 'call.live.remote.end', 4000);
+      expect(recBanner !== undefined).assertTrue();
+      expect(callEndBtn !== undefined).assertTrue();
+      if (recBanner && callEndBtn) {
+        const recBounds = await recBanner.getBounds();
+        const callBounds = await callEndBtn.getBounds();
+        logW79('banner bounds rec.top=' + String(recBounds.top) + ' call.bottom=' + String(callBounds.bottom));
+        expect(recBounds.top >= callBounds.bottom - 2).assertTrue();
+      }
+
       // 01: Main chat
       await captureW79Shot(driver, '01_main_chat');
 
@@ -304,65 +385,87 @@ export default function wave79AcceptanceTests(): void {
       const releaseRow = await tryFindId(driver, 'core_tasks.row.demo-todo-release', 6000);
       expect(releaseRow !== undefined).assertTrue();
       await releaseRow!.click();
-      await driver.delayMs(500);
-      const wf = await tryFindId(driver, 'core_tasks.detail.workflow', 6000);
+      await driver.delayMs(600);
+      const wf = await waitOrScrollForId(driver, 'core_tasks.detail.workflow', 8000, 'release_workflow');
       expect(wf !== undefined).assertTrue();
+      await captureW79Shot(driver, '02b_core_tasks_release_detail');
       logW79('release ok');
       const closeRelease = await tryFindId(driver, 'core_tasks.detail.close', 1500);
       if (closeRelease) {
         await closeRelease.click();
         await waitForGone(driver, 'core_tasks.detail.close', 4000);
-        await driver.delayMs(400);
+        await driver.delayMs(800);
       }
 
       const docsRow = await tryFindId(driver, 'core_tasks.row.demo-todo-docs', 6000);
       expect(docsRow !== undefined).assertTrue();
       await docsRow!.click();
-      await driver.delayMs(500);
-      let notice = await tryFindId(driver, 'core_tasks.detail.delivery_pr_auth_notice', 6000);
-      if (!notice) {
-        try {
-          const size = await driver.getDisplaySize();
-          const x = Math.floor(size.x / 2);
-          await driver.swipe(x, Math.floor(size.y * 0.7), x, Math.floor(size.y * 0.35), 1200);
-          await driver.delayMs(400);
-        } catch (_) {}
-        notice = await tryFindId(driver, 'core_tasks.detail.delivery_pr_auth_notice', 6000);
-      }
+      await driver.delayMs(600);
+      const notice = await waitOrScrollForId(driver, 'core_tasks.detail.delivery_pr_auth_notice', 8000, 'docs_pr_auth_notice');
       expect(notice !== undefined).assertTrue();
+      await captureW79Shot(driver, '02c_core_tasks_docs_detail');
       logW79('docs ok');
       const closeDocs = await tryFindId(driver, 'core_tasks.detail.close', 1500);
       if (closeDocs) {
         await closeDocs.click();
         await waitForGone(driver, 'core_tasks.detail.close', 4000);
-        await driver.delayMs(400);
+        await driver.delayMs(800);
       }
 
-      // Live search invalidation check
+      // Live search invalidation check ('notes' matches demo-todo-docs only)
       const searchBox = await tryFindId(driver, 'core_tasks.search', 3000);
       if (searchBox) {
         try {
-          await searchBox.inputText('docs', { paste: true, addition: false });
+          await searchBox.inputText('notes', { paste: true, addition: false });
         } catch (_) {
-          await searchBox.inputText('docs');
+          await searchBox.inputText('notes');
         }
         await driver.delayMs(500);
+        // Dismiss soft keyboard so filtered task cards are clearly visible in the screenshot.
+        try {
+          await driver.pressBack();
+          await driver.delayMs(500);
+        } catch (_) {}
+        const stillInTasks = await tryFindId(driver, 'core_tasks.search', 2000);
+        expect(stillInTasks !== undefined).assertTrue();
+        const filteredDocs = await tryFindId(driver, 'core_tasks.row.demo-todo-docs', 4000);
+        const filteredRelease = await driver.findComponent(ON.id('core_tasks.row.demo-todo-release'));
+        expect(filteredDocs !== undefined).assertTrue();
+        expect(!filteredRelease).assertTrue();
+        logW79('search notes ok docs=' + String(filteredDocs !== undefined) + ' releaseGone=' + String(!filteredRelease));
         await captureW79Shot(driver, '03_core_tasks_search');
         try {
-          await searchBox.clearText();
-          await driver.delayMs(400);
+          const box = await tryFindId(driver, 'core_tasks.search', 2000);
+          if (box) {
+            await box.clearText();
+            await driver.delayMs(400);
+          }
         } catch (_) {}
       }
 
-      // 04: Agents list
+      // 04: Agents list — assert zero errors/empty states and populated repos + agent rows
       if (await openPalette(driver, 'Agents')) {
         const agentsItem = await tryFindId(driver, 'quick.palette.item.workspace:agents', 4000);
-        if (agentsItem) {
-          await agentsItem.click();
-          await waitForGone(driver, 'quick.palette.sheet', 4000);
-          await driver.delayMs(550);
-          await captureW79Shot(driver, '04_agents_list');
-        }
+        expect(agentsItem !== undefined).assertTrue();
+        await agentsItem!.click();
+        await waitForGone(driver, 'quick.palette.sheet', 4000);
+        await driver.delayMs(900);
+        const projectErr = await driver.findComponent(ON.text('The project list could not be loaded.'));
+        const opErr = await driver.findComponent(ON.text('Could not complete the operation'));
+        const emptyProjects = await driver.findComponent(ON.text('No projects on the connected computers yet.'));
+        expect(!projectErr).assertTrue();
+        expect(!opErr).assertTrue();
+        expect(!emptyProjects).assertTrue();
+        const releaseRepo = await driver.waitForComponent(ON.text('ReleaseDesk'), 6000);
+        const reviewAgent = (await tryFindId(driver, 'agents.repo.session', 2500)) ??
+          (await driver.findComponent(ON.text('Review release checks'))) ??
+          (await driver.findComponent(ON.text('Prepare the changelog')));
+        logW79('agents ok errGone=' + String(!projectErr && !opErr && !emptyProjects) +
+          ' releaseRepo=' + String(releaseRepo !== undefined) +
+          ' reviewAgent=' + String(reviewAgent !== undefined && reviewAgent !== null));
+        expect(releaseRepo !== undefined).assertTrue();
+        expect(reviewAgent !== undefined && reviewAgent !== null).assertTrue();
+        await captureW79Shot(driver, '04_agents_list');
       }
 
       // 05: Background Activity sheet (if reachable in demo)

@@ -233,7 +233,7 @@ import { TerminalsSheet } from '../components/TerminalsSheet';
 import { DemoModeStrip, LookSheetScope, Wave40SheetHost, buildWave40ChatActions } from '../components/RemovalActions';
 import { isPhoneConnectorSettingsLink } from '../core/ExtensionLinks';
 import { supportsHomeTerminal, supportsTerminalsDirectory } from '../core/HomeTerminal';
-import { isDeletedConversation } from '../core/RemovalRules';
+import { isDeletedConversation } from '../core/RemovalRules'; import { isCallReturnPillVisible } from '../core/ShellBannerLayout';
 import { agentWorktreeBranch, agentWorktreeNameHint, worktreeErrorKey } from '../core/AgentWorktree';
 import { sessionDisplayTitle } from '../core/SessionNaming';
 import { formatSharedDraftText, parseXiaoYiUri } from '../core/XiaoYiRoutes';
@@ -6416,12 +6416,9 @@ struct Index {
 
   @Builder activeRecordingWorkspaceBanner() {
     if (this.model.profile.id && this.otherActiveRecordings().length > 0 && this.phoneTop !== 'recordings') {
-      IndexActiveRecordingBanner({
-        recordings: this.otherActiveRecordings(),
-        activeRecordings: this.activeRecordings,
-        onOpenRecordings: () => this.openSpace('recordings'),
-        onConfirmStop: (rec: ActiveHubRecording) => this.confirmStopWorkspaceRecording(rec)
-      })
+      IndexActiveRecordingBanner({ recordings: this.otherActiveRecordings(), activeRecordings: this.activeRecordings,
+        callPillActive: isCallReturnPillVisible({ hasProfile: !!this.model.profile.id, overlayVisible: this.urgentCalls.overlayVisible, voiceActive: this.deviceState.voiceActive, viewingActiveVoiceChat: this.isViewingActiveVoiceChat(), hasMinimizedCall: this.urgentCalls.hasMinimizedCall(), remoteLiveCallCount: this.urgentCalls.remoteLiveCalls().length, starterCallPhase: this.deviceState.starterCallPhase }),
+        isWide: this.wide(), isDemo: this.model.demo, onOpenRecordings: () => this.openSpace('recordings'), onConfirmStop: (rec: ActiveHubRecording) => this.confirmStopWorkspaceRecording(rec) })
     }
   }
 

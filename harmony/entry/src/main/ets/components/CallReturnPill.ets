@@ -233,8 +233,9 @@ export struct CallReturnPill {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
             Button(tr('voice_end'), { type: ButtonType.Capsule })
+              .controlSize(ControlSize.SMALL)
               .constraintSize({ minHeight: 32 })
-              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 0, bottom: 0 })
               .responseRegion(ButtonStyles.barTouchRegion(32))
               .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
@@ -250,12 +251,12 @@ export struct CallReturnPill {
           .width('100%')
           .padding({ left: Tokens.spaceM, right: Tokens.spaceS, top: 4, bottom: 4 })
           .backgroundColor(Colors.surface)
-          .borderRadius(Tokens.radiusCapsule)
+          .borderRadius(20)
           .clip(true)
           .border({
             width: PhoneStyle.surfaceEdgeWidth(0.5),
             color: PhoneStyle.floatingBorder(this.env.dark),
-            radius: Tokens.radiusCapsule
+            radius: 20
           })
           .shadow(PhoneStyle.cardElevation(this.env.dark))
         }, (live: LiveCallRecord) => live.id + ':' + (live.ending ? '1' : '0'))
