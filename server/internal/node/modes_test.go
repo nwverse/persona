@@ -19,9 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-
-
-
 func TestCurrentModesPrefersNewer(t *testing.T) {
 	n := &Node{modes: map[string]sessionModes{}}
 	old := time.Now().Add(-time.Minute)
@@ -40,8 +37,6 @@ func TestCurrentModesPrefersNewer(t *testing.T) {
 }
 
 // Claude Code 2.1.206's /effort is a slider (←/→, Enter), not the list with "for this session only".
-
-
 
 // effortSlider330 is Claude Code 2.1.330's /effort slider with `footer` as its key hints.
 func effortSlider330(footer string) string {
@@ -72,7 +67,6 @@ func TestTuiSetEffortConfirmsForThisSession(t *testing.T) {
 		}
 	}
 }
-
 
 func TestTuiPickDefaultEffort(t *testing.T) {
 	picker := func(marker int) string {

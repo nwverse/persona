@@ -23,7 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-
 func cacheAgyUsageLaunchers(t *testing.T, launchers []proto.Launcher, scripts map[string]string, at time.Time) {
 	t.Helper()
 	launcherCache.Lock()
@@ -209,7 +208,6 @@ func TestAgyUsageSnapshotKeepsFreshestAccountSample(t *testing.T) {
 	}
 }
 
-
 func TestBackfillAgyWrapperLaunchersResolvesHashedSources(t *testing.T) {
 	launcherCache.Lock()
 	prevList := launcherCache.list
@@ -237,7 +235,6 @@ func TestBackfillAgyWrapperLaunchersResolvesHashedSources(t *testing.T) {
 		t.Fatalf("snapshot launchers = %+v, want [agy-acct-b]", snap.Accounts)
 	}
 }
-
 
 func TestAgyUsageProbeACPAndNativeHTTP(t *testing.T) {
 	if runtime.GOOS == "windows" {
