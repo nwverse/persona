@@ -6,16 +6,26 @@
 # Writes <out dir>/persona-screen-windows-amd64.exe. It needs cargo, the Rust target x86_64-pc-windows-gnu and the
 # mingw-w64 linker (x86_64-w64-mingw32-gcc). A platform this computer cannot build is skipped with a "note:" line and
 # the script exits 0: a release never waits for a missing helper toolchain. The last line is
-# "SCREEN-RELEASE: <n> built, <m> skipped". Exits 1 only when a build that could run failed.
+# "SCREEN-RELEASE: <n> built, <m> skipped". The script exits 1 when a build that could run failed, and also when
+# <out dir> cannot be created or entered, when the target directory is refused, or when the built binary cannot be
+# copied into <out dir>.
 #
-# The build goes to CARGO_TARGET_DIR, or to ${TMPDIR:-/tmp}/persona-screen-target when that is unset. That default
-# is a fixed name, not namespaced per checkout or per user (an accepted trade-off): two builds of this crate on one
-# computer at the same time must each set CARGO_TARGET_DIR. A relative CARGO_TARGET_DIR is read against the crate
-# directory, as cargo does. A target directory that resolves inside the repository checkout or inside $HOME is
-# refused and counted as a failed build (exit 1): rustc writes that path into the import-library symbol names, which
-# --remap-path-prefix cannot rewrite, so the binary would carry this computer's paths
-# (scripts/release/check_bundle_privacy.py rejects it). The toolchain is checked before the target directory: a
-# computer that cannot build is skipped even when its target directory would be refused.
+# A run that ends before the builds start (bad arguments, an unusable <out dir>) prints no SCREEN-RELEASE line at
+# all. The caller (scripts/release/publish.sh) must treat a missing summary line as a failure, never as "nothing to
+# build".
+#
+# The build goes to CARGO_TARGET_DIR, or to ${TMPDIR:-/tmp}/persona-screen-target-<uid> when that is unset. The uid
+# keeps that default name ours in a temp directory that other users can write to. A target directory that already
+# exists, the default or one given in CARGO_TARGET_DIR, must be a real directory owned by the current user: a symlink,
+# a file or another user's directory there is refused (exit 1), so a planted name cannot redirect the build or the
+# binary copied out of it. Two builds of this crate on one computer at the same time must each set CARGO_TARGET_DIR.
+# A relative CARGO_TARGET_DIR is read against the crate directory, as cargo does. A target directory that resolves
+# inside the repository checkout or inside $HOME is refused and counted as a failed build (exit 1): rustc writes that
+# path into the import-library symbol names, which --remap-path-prefix cannot rewrite, so the binary would carry this
+# computer's paths (scripts/release/check_bundle_privacy.py rejects it). A target directory that resolves equal to or
+# inside <out dir> is refused too, and the build log is kept out of <out dir>: everything in <out dir> is scanned and
+# published as the release. The toolchain is checked before the target directory: a computer that cannot build is
+# skipped even when its target directory would be refused.
 #
 # Paths of this computer (the home directory, the checkout) are cut from the binary's panic locations
 # (--remap-path-prefix), so it carries nothing private (scripts/release/check_bundle_privacy.py).
@@ -96,8 +106,8 @@ normalize() {
 
 # build_one <crate dir> <out dir> <os>/<arch>: 0 built, 2 skipped (this computer cannot), 1 failed.
 build_one() {
-  local dir="$1" out="$2" os="${3%/*}" arch="${3#*/}" target log repo sysroot target_dir resolved home private remap
-  local artifact
+  local dir="$1" out="$2" os="${3%/*}" arch="${3#*/}" target log log_dir repo out_dir sysroot
+  local target_dir requested resolved home private problem remap candidate artifact
   if [ "$os" != windows ] || [ "$arch" != amd64 ]; then
     echo "note: persona-screen $os/$arch: no build (Windows amd64 only)"
     return 2
@@ -127,15 +137,21 @@ build_one() {
     echo "persona-screen $os/$arch: FAILED (cannot resolve the repository checkout from $dir)"
     return 1
   fi
+  if ! out_dir="$(cd "$out" && pwd -P)"; then
+    echo "persona-screen $os/$arch: FAILED (cannot resolve output directory $out)"
+    return 1
+  fi
   # One absolute, symlink-free build directory, used for both cargo and the copy below. Without CARGO_TARGET_DIR the
   # build goes to a neutral directory, never into the checkout: rustc writes the target directory's path into the
-  # import-library symbol names and --remap-path-prefix does not rewrite those.
-  target_dir="${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/persona-screen-target}"
+  # import-library symbol names and --remap-path-prefix does not rewrite those. The uid keeps the default name ours in
+  # a temp directory that other users can write to.
+  target_dir="${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/persona-screen-target-$(id -u)}"
   # cargo reads a relative CARGO_TARGET_DIR against the crate directory; make it absolute so the copy agrees.
   case "$target_dir" in
     /*) ;;
     *) target_dir="$dir/$target_dir" ;;
   esac
+  requested="$target_dir"
   if ! resolved="$(physical "$target_dir")"; then
     echo "persona-screen $os/$arch: FAILED (cannot resolve target directory $target_dir)"
     return 1
@@ -156,11 +172,55 @@ build_one() {
     echo "persona-screen $os/$arch: FAILED: target directory $target_dir is inside $private; the binary would carry this computer's paths, so set CARGO_TARGET_DIR outside the checkout and outside your home directory"
     return 1
   fi
-  # rustc keeps the last matching remap, so the checkout is remapped after (and wins over) the home directory.
+  # The build tree must stay out of <out dir>: everything there is scanned and published as the release.
+  case "$target_dir" in
+    "$out_dir" | "$out_dir"/*)
+      echo "persona-screen $os/$arch: FAILED: target directory $target_dir is the output directory or inside it ($out_dir); the build tree would land in the release output, so set CARGO_TARGET_DIR outside <out dir>"
+      return 1
+      ;;
+  esac
+  # A target directory that already exists must be ours and a real directory. The default name sits in a temp
+  # directory that other users can write to: a planted symlink would redirect the build and the binary copied out of
+  # it, and another user's directory would swallow both. The same rule applies to a caller-provided CARGO_TARGET_DIR.
+  # Both the path as asked for and its resolved form are checked.
+  problem=""
+  for candidate in "$requested" "$target_dir"; do
+    if [ -L "$candidate" ]; then
+      problem="$candidate is a symlink"
+    elif [ -e "$candidate" ]; then
+      if [ ! -d "$candidate" ]; then
+        problem="$candidate is not a directory"
+      elif [ ! -O "$candidate" ]; then
+        problem="$candidate is not owned by the current user"
+      fi
+    fi
+    [ -z "$problem" ] || break
+  done
+  if [ -n "$problem" ]; then
+    echo "persona-screen $os/$arch: FAILED: unsafe target directory: $problem; the build must go to a real directory owned by the current user, so point CARGO_TARGET_DIR at one or clear that path"
+    return 1
+  fi
+  # rustc keeps the last matching remap, so the checkout is remapped after (and wins over) the home directory. The
+  # home path is remapped in both forms, as written and as resolved above, because tools record either one.
   remap="--remap-path-prefix=$repo=."
-  [ -z "${HOME:-}" ] || remap="--remap-path-prefix=$HOME=~ $remap"
-  # The build's output stays out of <out dir>: the release scans everything there for private values.
-  log="${TMPDIR:-/tmp}/persona-screen-$os-$arch-$$.log"
+  if [ -n "$home" ]; then
+    remap="--remap-path-prefix=$home=~ $remap"
+    [ "${HOME%/}" = "$home" ] || remap="--remap-path-prefix=$HOME=~ $remap"
+  fi
+  # The build log stays out of <out dir> too. It goes to TMPDIR, or, when TMPDIR resolves inside <out dir>, into the
+  # build directory, which was just checked to be outside it.
+  log_dir="$(physical "${TMPDIR:-/tmp}" 2>/dev/null)" || log_dir=""
+  case "$log_dir" in
+    "$out_dir" | "$out_dir"/*) log_dir="" ;;
+  esac
+  if [ -z "$log_dir" ]; then
+    log_dir="$target_dir"
+    mkdir -p "$log_dir" || {
+      echo "persona-screen $os/$arch: FAILED (cannot create target directory $log_dir)"
+      return 1
+    }
+  fi
+  log="$log_dir/persona-screen-$os-$arch-$$.log"
   if ! (cd "$dir" && RUSTFLAGS="${RUSTFLAGS:-} $remap -C target-feature=+crt-static" \
       CARGO_TARGET_DIR="$target_dir" CARGO_TERM_QUIET=true \
       cargo build --locked --release --target "$target" >"$log" 2>&1); then
@@ -171,6 +231,7 @@ build_one() {
   artifact="$out/persona-screen-windows-amd64.exe"
   if ! cp "$target_dir/$target/release/persona-screen.exe" "$artifact"; then
     echo "persona-screen $os/$arch: FAILED (cannot copy the built binary to $artifact)"
+    rm -f "$artifact"
     return 1
   fi
   if ! chmod 755 "$artifact"; then
