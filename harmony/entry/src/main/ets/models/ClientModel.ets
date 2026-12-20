@@ -5857,6 +5857,11 @@ export class ClientModel {
     });
     return state.pending;
   }
+  async refreshTodosSnapshot(force: boolean = true): Promise<ResourceRow[]> {
+    if (!this.connected || this.demo) return this.todos;
+    await this.refreshPhoneList('todo', this.repo(), this.generation, this.scope(), force);
+    return this.todos;
+  }
   phoneTodoBadge(): number {
     if (!this.connected) return 0;
     const auth = this.countsAuthority();

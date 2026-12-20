@@ -1165,3 +1165,147 @@ test('P2-R8-01: first authoritative WS or feed closure immediately reprojects to
     stopClientTimers(m2);
   }
 });
+
+test('P2-R9-01: PhoneBackgroundActivity.readTasks uses fenced ClientModel.refreshTodosSnapshot for transcript-first, todo-first, and stale-fetch races', async () => {
+  const makeConvRow = () => {
+    const convRow = ResourceRow.from({ id: 'conversation-42', session_id: 'session-93', machine: 'mac-1', manager: 'mgr-a', title: 'Main', role: 'main' }, 'conversation');
+    convRow.manager = 'mgr-a';
+    convRow.machine = 'mac-1';
+    return convRow;
+  };
+  const makeOpenTodo = (id, planId, conv = 'session-93') => {
+    const t = ResourceRow.from({ id, conversation: conv, manager: 'mgr-a', plan_id: planId, plan_state: 'open' }, 'todo');
+    t.manager = 'mgr-a';
+    return t;
+  };
+
+  // Case 1: Transcript-first, then readTasks() resolves with fresh open todo p1 -> both stay inline until WS closure
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({ items: [] }));
+  try {
+    const convRow = makeConvRow();
+    m1.mainId = 'conversation-42';
+    m1.mainMachineId = 'mac-1';
+    m1.selected = convRow;
+    m1.conversations = [convRow];
+    m1.todos = [];
+    m1.rawPendingInteractionsLoaded = true;
+    m1.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+
+    const planRoundP1 = [
+      { id: 'r1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'r2', role: 'assistant', kind: 'tool_use', tool_use_id: 'tu-p1', tool_name: 'task_plan', tool_input: {} },
+      { id: 'r3', role: 'user', kind: 'tool_result', tool_use_id: 'tu-p1', text: '{"plan_id":"p1","state":"done"}' }
+    ];
+    let resolveTodos;
+    const todosP = new Promise((r) => { resolveTodos = r; });
+    const repo = {
+      todos: () => todosP,
+      call: async () => ({ items: [], older_cursor: '' })
+    };
+    m1.repo = () => repo;
+    m1.mainActivityRow = () => convRow;
+    m1.readActivityTranscript = (_row, publish) => ({
+      open: async () => {
+        m1.publishTranscript(planRoundP1, false, true, true);
+        publish(planRoundP1, false);
+      },
+      close() {},
+      older: async () => {}
+    });
+
+    const revBefore = m1.pendingSignalsRev;
+    const page = createActivityPage(m1, convRow);
+    const loadTask = page.load();
+    await new Promise((r) => setTimeout(r, 5));
+    // Transcript landed before todos resolved: initially detached
+    assert.equal(m1.activityRounds.length, 1);
+    assert.equal(page.rounds.length, 1);
+
+    resolveTodos([makeOpenTodo('t-p1', 'p1', 'session-93')]);
+    await loadTask;
+    assert.equal(m1.todos.length, 1, 'P2-R9-01(1): model.todos updated through shared refreshTodosSnapshot');
+    assert.equal(page.taskRows.length, 1);
+    assert.ok(m1.pendingSignalsRev > revBefore, 'P2-R9-01(1): pendingSignalsRev incremented');
+    assert.equal(m1.activityRounds.length, 0, 'P2-R9-01(1): fresh open todo pulls Main Chat round back inline');
+    assert.equal(page.rounds.length, 0, 'P2-R9-01(1): fresh open todo pulls activity sheet round back inline');
+
+    // Authoritative WS closure still supersedes fresh todo fallback
+    m1.event(JSON.stringify({ type: 'task_plan', plan: { id: 'p1', conversation: 'session-93', manager: 'mgr-a', state: 'done' } }));
+    assert.equal(m1.activityRounds.length, 1);
+    page.rolesChanged();
+    assert.equal(page.rounds.length, 1);
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Case 2: Todo-first, then transcript completes -> stays inline until authoritative feed closure
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({ items: [] }));
+  try {
+    const convRow = makeConvRow();
+    m2.mainId = 'conversation-42';
+    m2.mainMachineId = 'mac-1';
+    m2.selected = convRow;
+    m2.conversations = [convRow];
+    m2.todos = [];
+    m2.rawPendingInteractionsLoaded = true;
+    m2.acceptAssistantSettings({ manager: 'mgr-a', main_background_to_notifications: true }, false, true);
+
+    const planRoundP2 = [
+      { id: 'r1', role: 'user', kind: 'text', text: 'patrol', source: { kind: 'patrol', push: 'asked' } },
+      { id: 'r2', role: 'assistant', kind: 'tool_use', tool_use_id: 'tu-p2', tool_name: 'task_plan', tool_input: {} },
+      { id: 'r3', role: 'user', kind: 'tool_result', tool_use_id: 'tu-p2', text: '{"plan_id":"p2","state":"done"}' }
+    ];
+    let emitTranscript;
+    m2.repo = () => ({
+      todos: async () => [makeOpenTodo('t-p2', 'p2', 'conversation-42')],
+      call: async () => ({ items: [], older_cursor: '' })
+    });
+    m2.mainActivityRow = () => convRow;
+    m2.readActivityTranscript = (_row, publish) => ({
+      open: async () => { emitTranscript = publish; },
+      close() {},
+      older: async () => {}
+    });
+
+    const page = createActivityPage(m2, convRow);
+    await page.load();
+    assert.equal(m2.todos.length, 1);
+    m2.publishTranscript(planRoundP2, false, true, true);
+    emitTranscript(planRoundP2, false);
+    assert.equal(m2.activityRounds.length, 0, 'P2-R9-01(2): todo-first keeps Main Chat inline');
+    assert.equal(page.rounds.length, 0, 'P2-R9-01(2): todo-first keeps sheet inline');
+
+    m2.recordFeedPlans('conversation-42', { p2: { id: 'p2', conversation: 'conversation-42', state: 'done' } }, 'mgr-a', m2.currentPlanAuthoritySeq());
+    assert.equal(m2.activityRounds.length, 1);
+    page.rolesChanged();
+    assert.equal(page.rounds.length, 1);
+  } finally {
+    stopClientTimers(m2);
+  }
+
+  // Case 3: Stale todo fetch cannot overwrite a newer snapshot after todoRead.change bumps
+  const m3 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    let resolveStale;
+    let callIdx = 0;
+    m3.repo = () => ({
+      todos: () => {
+        callIdx++;
+        if (callIdx === 1) return new Promise((r) => { resolveStale = r; });
+        return Promise.resolve([makeOpenTodo('t-new', 'p-new', 'conversation-42')]);
+      }
+    });
+    const staleTask = m3.refreshTodosSnapshot(true);
+    // Simulate WS todo invalidation + newer snapshot landing
+    m3.event(JSON.stringify({ type: 'todo', id: 't-new' }));
+    const freshRows = await m3.refreshTodosSnapshot(true);
+    assert.equal(freshRows[0]?.id, 't-new');
+    // Stale first fetch resolves with old open todo -> must be ignored!
+    resolveStale([makeOpenTodo('t-stale', 'p-stale', 'conversation-42')]);
+    await staleTask;
+    assert.equal(m3.todos.length, 1);
+    assert.equal(m3.todos[0].id, 't-new', 'P2-R9-01(3): stale todo fetch must not overwrite newer snapshot');
+  } finally {
+    stopClientTimers(m3);
+  }
+});

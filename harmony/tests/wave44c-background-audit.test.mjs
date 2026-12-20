@@ -84,6 +84,7 @@ function client(read, managers = [roster({ id: manager, feed_tail: true })], tra
     activePendingSignalsFor: () => ({}),
     pendingSignalsRev: 0,
     currentPlanAuthoritySeq: () => 0,
+    refreshTodosSnapshot: async () => repo.todos(),
     recordFeedPlans: () => {},
     unseenMainBackgroundCount: () => 0,
     backgroundSeenRev: 0,

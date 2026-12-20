@@ -354,8 +354,12 @@ export struct PhoneBackgroundActivity {
 
   private async readTasks(ticket: number): Promise<void> {
     if (!this.model.connected || this.model.demo) return;
-    const rows = await this.model.repo().todos();
-    if (this.current(ticket)) this.taskRows = rows;
+    const rows = await this.model.refreshTodosSnapshot(true);
+    if (!this.current(ticket)) return;
+    this.taskRows = rows;
+    if (this.latestTranscriptItems.length > 0 && this.mainDetachEnabled()) {
+      this.reprojectTranscript(this.latestTranscriptItems, this.latestTranscriptMore);
+    }
   }
 
   private async openFeed(ticket: number): Promise<void> {
