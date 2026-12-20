@@ -17,8 +17,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -415,11 +413,6 @@ func traexAppliedStatus(a host.Agent, source string) string {
 	return traex.AppliedStatus(a, source, traexForegroundSource, resumeSource)
 }
 
-// alive says whether the process behind a pid file this user's claude or a compatible CLI wrote still runs. A pid now held by
-// another user's process is a reused one, not the program that wrote the file (#2141). The cost: a claude run as
-// another user that still writes into this user's home (`sudo claude`, sudo keeping HOME on macOS) counts as gone.
-func alive(pid int) bool { return osproc.AliveMine(pid) }
-
 // paneEnvRe finds a host's pane variable (host.PaneEnv) in a process's environment, NUL- (Linux) or space-separated
 // (ps -E).
 func paneEnvRe(name string) *regexp.Regexp {
@@ -769,8 +762,6 @@ func (n *Node) traexSnapshotAgents(ctx context.Context, panes []host.Agent, agen
 func traexPaneThread(owners map[int][]string, preferred string, parent func(int) (int, error)) string {
 	return traex.PaneThread(owners, preferred, parent)
 }
-
-var traexWorkedForRE = lazyre.New(`^\s*(?:─{2,}\s*)?Worked for \d`)
 
 // traexScreenStatus reuses the screen reader used to guard sends, so a Markdown list above the live composer cannot
 // mark a resting pane blocked. The run hint below the last completed turn still detects work without a title spinner.
