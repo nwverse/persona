@@ -1781,3 +1781,94 @@ test('P2-R13-01 & P2-R13-02: searchKnowledge busy handoff and originListSeq muta
     stopClientTimers(mPut);
   }
 });
+
+test('P2-R14-01 & P2-R14-02: reset releases resourceListBusy and superseded mutations survive post-write todo read failures', async () => {
+  const makeRow = (id, kind, extra = {}) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', ...extra }, kind);
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // P2-R14-01(1): Pending listResources('todo') -> useDemo() -> busy clears immediately and stays cleared after stale GET resolves
+  const mReset = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    let resolveList;
+    mReset.repo = () => ({ todos: () => new Promise((r) => { resolveList = r; }) });
+    const listTask = mReset.listResources('todo');
+    assert.equal(mReset.busy, true);
+    mReset.useDemo();
+    assert.equal(mReset.busy, false, 'P2-R14-01(1): useDemo reset must immediately release resource-list busy');
+    resolveList([makeRow('t-old', 'todo')]);
+    await listTask;
+    assert.equal(mReset.busy, false, 'P2-R14-01(1): stale completion must keep busy false');
+  } finally {
+    stopClientTimers(mReset);
+  }
+
+  // P2-R14-01(2): resetPendingSignalState without resourceListBusy preserves unrelated busy state
+  const mUnrel = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    mUnrel.busy = true;
+    mUnrel.resetPendingSignalState(false);
+    assert.equal(mUnrel.busy, true, 'P2-R14-01(2): reset must preserve unrelated busy owner');
+  } finally {
+    stopClientTimers(mUnrel);
+  }
+
+  // P2-R14-02(1): Delayed DELETE -> newer knowledge view -> DELETE succeeds -> rejected todos GET -> returns true & keeps knowledge view
+  const mDelErr = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const todoP1 = makeRow('t-p1', 'todo', { title: 'P1' });
+    const k1 = makeRow('k-1', 'knowledge', { title: 'Doc 1' });
+    mDelErr.todos = [todoP1];
+    mDelErr.resourceRows = [todoP1];
+    let resolveRemove;
+    let todosCalls = 0;
+    mDelErr.repo = () => ({
+      remove: () => new Promise((r) => { resolveRemove = r; }),
+      knowledge: async () => [k1],
+      todos: async () => {
+        todosCalls++;
+        if (todosCalls === 1) throw new Error('transient_todos_err');
+        return [];
+      }
+    });
+    const delTask = mDelErr.deleteResource(todoP1);
+    await mDelErr.listResources('knowledge');
+    assert.equal(mDelErr.resourceRows[0]?.id, 'k-1');
+    const changeBefore = mDelErr.todoRead.change;
+    resolveRemove(undefined);
+    assert.equal(await delTask, true, 'P2-R14-02(1): acknowledged DELETE must still return true when post-write todos GET rejects');
+    assert.ok(mDelErr.todoRead.change > changeBefore, 'P2-R14-02(1): todoRead.change invalidation remains intact');
+    assert.equal(mDelErr.resourceRows[0]?.id, 'k-1', 'P2-R14-02(1): newer knowledge view preserved');
+    // Recovery refresh succeeds and updates todos while preserving knowledge view
+    await mDelErr.refreshTodosSnapshot(true);
+    assert.equal(mDelErr.todos.length, 0);
+    assert.equal(mDelErr.resourceRows[0]?.id, 'k-1');
+  } finally {
+    stopClientTimers(mDelErr);
+  }
+
+  // P2-R14-02(2): Delayed PUT -> newer inbox view -> PUT succeeds -> rejected todos GET -> returns true & keeps inbox view
+  const mPutErr = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const todoP1 = makeRow('t-p1', 'todo', { title: 'Old' });
+    const in1 = makeRow('in-1', 'inbox', { title: 'Inbox 1' });
+    mPutErr.todos = [todoP1];
+    mPutErr.resourceRows = [todoP1];
+    let resolveSave;
+    mPutErr.repo = () => ({
+      save: () => new Promise((r) => { resolveSave = r; }),
+      inbox: async () => [in1],
+      todos: async () => { throw new Error('transient_todos_err'); }
+    });
+    const saveTask = mPutErr.saveResource(todoP1, 'Updated', '', false);
+    await mPutErr.listResources('inbox');
+    assert.equal(mPutErr.resourceRows[0]?.id, 'in-1');
+    resolveSave(undefined);
+    assert.equal(await saveTask, true, 'P2-R14-02(2): acknowledged PUT must still return true when post-write todos GET rejects');
+    assert.equal(mPutErr.resourceRows[0]?.id, 'in-1', 'P2-R14-02(2): newer inbox view preserved');
+  } finally {
+    stopClientTimers(mPutErr);
+  }
+});

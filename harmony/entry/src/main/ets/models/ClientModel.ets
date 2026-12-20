@@ -2178,7 +2178,10 @@ export class ClientModel {
     this.publishedPendingSignalsKey = '';
     this.activeResourceListKind = '';
     this.resourceListSeq++;
-    this.resourceListBusy = false;
+    if (this.resourceListBusy) {
+      this.resourceListBusy = false;
+      this.busy = false;
+    }
     this.pendingSignalsRev++;
   }
   private async readInteractionSnapshot(): Promise<Record<string, Object>[]> {
@@ -8267,6 +8270,15 @@ export class ClientModel {
       }
     }
   }
+  private async refreshTodosAfterSupersededMutation(generation: number, scope: string, target: string): Promise<void> {
+    try {
+      await this.refreshTodosSnapshot(true);
+    } catch (error) {
+      if (this.owns(generation, scope) && this.target() === target) {
+        this.failure(error as Error);
+      }
+    }
+  }
   async saveResource(row: ResourceRow, title: string, content: string, done?: boolean): Promise<boolean> {
     const generation = this.generation, scope = this.scope(), target = this.target();
     const originListSeq = this.resourceListSeq;
@@ -8280,7 +8292,7 @@ export class ClientModel {
       if (sameView) {
         await this.listResources(row.kind);
       } else if (row.kind === 'todo') {
-        await this.refreshTodosSnapshot(true);
+        await this.refreshTodosAfterSupersededMutation(generation, scope, target);
       }
       if (!this.owns(generation, scope) || this.target() !== target) return false;
       const sourceRows = row.kind === 'todo' ? this.todos : this.resourceRows;
@@ -8302,7 +8314,7 @@ export class ClientModel {
       if (sameView) {
         await this.listResources(row.kind);
       } else if (row.kind === 'todo') {
-        await this.refreshTodosSnapshot(true);
+        await this.refreshTodosAfterSupersededMutation(generation, scope, target);
       }
       return this.owns(generation, scope) && this.target() === target;
     } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); return false; }
