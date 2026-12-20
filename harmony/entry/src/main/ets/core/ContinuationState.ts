@@ -79,9 +79,9 @@ const CONTINUATION_SENSITIVE_PATTERNS: readonly RegExp[] = [
 const CONTROL_AND_INVISIBLE_RE: RegExp = /[\u0000-\u001f\u007f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const NON_WS_CONTROL_AND_INVISIBLE_RE: RegExp = /[\u0000-\u0008\u000e-\u001f\u007f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const EMBEDDED_WS_SENSITIVE_PATTERNS: readonly RegExp[] = [
-  /\bB[\t\r\n\v\f]*e[\t\r\n\v\f]*a[\t\r\n\v\f]*r[\t\r\n\v\f]*e[\t\r\n\v\f]*r\s+\S{8,}/i,
-  /\bA[\t\r\n\v\f]*u[\t\r\n\v\f]*t[\t\r\n\v\f]*h[\t\r\n\v\f]*o[\t\r\n\v\f]*r[\t\r\n\v\f]*i[\t\r\n\v\f]*z[\t\r\n\v\f]*a[\t\r\n\v\f]*t[\t\r\n\v\f]*i[\t\r\n\v\f]*o[\t\r\n\v\f]*n[\t\r\n\v\f ]*[:=][\t\r\n\v\f ]*(?:B[\t\r\n\v\f]*e[\t\r\n\v\f]*a[\t\r\n\v\f]*r[\t\r\n\v\f]*e[\t\r\n\v\f]*r|B[\t\r\n\v\f]*a[\t\r\n\v\f]*s[\t\r\n\v\f]*i[\t\r\n\v\f]*c|D[\t\r\n\v\f]*i[\t\r\n\v\f]*g[\t\r\n\v\f]*e[\t\r\n\v\f]*s[\t\r\n\v\f]*t|T[\t\r\n\v\f]*o[\t\r\n\v\f]*k[\t\r\n\v\f]*e[\t\r\n\v\f]*n)\s+\S+/i,
-  /-----B[\t\r\n\v\f]*E[\t\r\n\v\f]*G[\t\r\n\v\f]*I[\t\r\n\v\f]*N[\s]+(?:[A-Z0-9]+[\s]+)*P[\t\r\n\v\f]*R[\t\r\n\v\f]*I[\t\r\n\v\f]*V[\t\r\n\v\f]*A[\t\r\n\v\f]*T[\t\r\n\v\f]*E[\s]+K[\t\r\n\v\f]*E[\t\r\n\v\f]*Y-----/i
+  /\bB[\t\r\n\v\f\ufeff]*e[\t\r\n\v\f\ufeff]*a[\t\r\n\v\f\ufeff]*r[\t\r\n\v\f\ufeff]*e[\t\r\n\v\f\ufeff]*r\s+\S{8,}/i,
+  /\bA[\t\r\n\v\f\ufeff]*u[\t\r\n\v\f\ufeff]*t[\t\r\n\v\f\ufeff]*h[\t\r\n\v\f\ufeff]*o[\t\r\n\v\f\ufeff]*r[\t\r\n\v\f\ufeff]*i[\t\r\n\v\f\ufeff]*z[\t\r\n\v\f\ufeff]*a[\t\r\n\v\f\ufeff]*t[\t\r\n\v\f\ufeff]*i[\t\r\n\v\f\ufeff]*o[\t\r\n\v\f\ufeff]*n[\t\r\n\v\f\ufeff ]*[:=][\t\r\n\v\f\ufeff ]*(?:B[\t\r\n\v\f\ufeff]*e[\t\r\n\v\f\ufeff]*a[\t\r\n\v\f\ufeff]*r[\t\r\n\v\f\ufeff]*e[\t\r\n\v\f\ufeff]*r|B[\t\r\n\v\f\ufeff]*a[\t\r\n\v\f\ufeff]*s[\t\r\n\v\f\ufeff]*i[\t\r\n\v\f\ufeff]*c|D[\t\r\n\v\f\ufeff]*i[\t\r\n\v\f\ufeff]*g[\t\r\n\v\f\ufeff]*e[\t\r\n\v\f\ufeff]*s[\t\r\n\v\f\ufeff]*t|T[\t\r\n\v\f\ufeff]*o[\t\r\n\v\f\ufeff]*k[\t\r\n\v\f\ufeff]*e[\t\r\n\v\f\ufeff]*n)\s+\S+/i,
+  /-----B[\t\r\n\v\f\ufeff]*E[\t\r\n\v\f\ufeff]*G[\t\r\n\v\f\ufeff]*I[\t\r\n\v\f\ufeff]*N[\s]+(?:[A-Z0-9]+[\s]+)*P[\t\r\n\v\f\ufeff]*R[\t\r\n\v\f\ufeff]*I[\t\r\n\v\f\ufeff]*V[\t\r\n\v\f\ufeff]*A[\t\r\n\v\f\ufeff]*T[\t\r\n\v\f\ufeff]*E[\s]+K[\t\r\n\v\f\ufeff]*E[\t\r\n\v\f\ufeff]*Y-----/i
 ];
 const PERCENT_BYTES_RE: RegExp = /(?:%[0-9A-Fa-f]{2})+/g;
 const STRICT_SCOPE_FORBIDDEN_RE: RegExp = /[\u0000-\u0020\u007f]|:\/\/|[@?=#\s]/;

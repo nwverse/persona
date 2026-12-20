@@ -136,6 +136,9 @@ test('1. ContinuationState v2 enforces strict identities, integer versions, v1 c
     'Bea\frer\fabcdefgh12345678',
     'Bearer\ufeffabcdefgh12345678',
     'Be\ufeffarer\tabcdefgh12345678',
+    'Be\ufeffarer\ufeffabcdefgh12345678',
+    'Auth\ufefforization:\ufeffBa\ufeffsic\ufeffdXNlcjpwYXNz',
+    'Be%EF%BB%BFarer%EF%BB%BFabcdefgh12345678',
     '-----BE\vGIN RSA\fPRI\nVATE\tKEY-----',
     'Bea\r\nrer super_secret_token_999',
     'Bea\trer super_secret_token_999',
@@ -503,6 +506,9 @@ test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycl
     'Bea\frer\fabcdefgh12345678',
     'Bearer\ufeffabcdefgh12345678',
     'Be\ufeffarer\tabcdefgh12345678',
+    'Be\ufeffarer\ufeffabcdefgh12345678',
+    'Auth\ufefforization:\ufeffBa\ufeffsic\ufeffdXNlcjpwYXNz',
+    'Be%EF%BB%BFarer%EF%BB%BFabcdefgh12345678',
     '-----BE\vGIN RSA\fPRI\nVATE\tKEY-----'
   ]) {
     assert.equal(sharePayload.containsSensitiveShareData(mixed), true, `should detect mixed ws: ${mixed}`);
