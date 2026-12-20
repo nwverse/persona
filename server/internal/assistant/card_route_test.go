@@ -132,7 +132,7 @@ func TestChainCardsReachABusyRungInItsTurn(t *testing.T) {
 		msg := routedCardRelay(ix, cardAgentPermission, held, prompts.RoutedCard{})
 		msg.CardRouted = true
 		cards, queue = append(cards, p), append(queue, msg)
-		s.a2aInTurn.Hold("research", "card:"+id, time.Now(), inTurnNote{card: id, at: msg.At, text: "card " + id, relayed: true})
+		s.a2aInTurn.Hold("research", "card:"+id, time.Now(), inTurnNote{Card: id, At: msg.At, Text: "card " + id, Relayed: true})
 	}
 	s.relays.mu.Lock()
 	s.relayLocked(context.Background())
@@ -413,7 +413,7 @@ func TestCapabilityDecidesBeforeACard(t *testing.T) {
 		{"plan", card("by-main", proto.IxPlan, "ExitPlanMode", `{}`), false},
 		{"started by hand", card("by-hand", proto.IxPermission, "WebFetch", `{"url":"https://example.com"}`), false},
 	} {
-		r, decided, err := s.capabilityDecide(ctx, tc.ix)
+		r, decided, err := s.capabilityDecide(ctx, tc.ix, new(bool))
 		if err != nil || decided != tc.decided {
 			t.Errorf("%s: decided=%v err=%v, want decided=%v", tc.name, decided, err, tc.decided)
 			continue
