@@ -97,11 +97,7 @@ type InboxChainEntry struct {
 }
 
 // InboxChainMessage is one message of a received batch.
-type InboxChainMessage struct {
-	Sender string     `json:"sender,omitempty"`
-	Text   string     `json:"text"`
-	At     *time.Time `json:"at,omitempty"`
-}
+type InboxChainMessage = inboxview.ChainMessage
 
 // InboxChainLink is where tapping an entry goes.
 type InboxChainLink struct {
