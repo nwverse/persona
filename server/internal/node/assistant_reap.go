@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 )
 
 // assistantIdleTimeout: how long an idle process is kept, unless the main conversation's release policy says otherwise
@@ -25,10 +26,10 @@ type assistantRelease struct {
 	compactAt int
 }
 
-// releaseOf reads a policy's release fields via the shared gate package; one out of range stays zero.
+// releaseOf reads a policy's release fields via the node-free assistant core; one out of range stays zero.
 func releaseOf(c assistantwire.IdleCompaction) assistantRelease {
-	after, compactAt := compactbeforeinput.ReleaseWindow(c)
-	return assistantRelease{after: after, compactAt: compactAt}
+	r := assistant.ReleaseFromPolicy(c)
+	return assistantRelease{after: r.After, compactAt: r.CompactAt}
 }
 
 // assistantReleases returns the release policy of each managed conversation (the main conversation
