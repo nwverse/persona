@@ -3115,3 +3115,164 @@ test('P2-R50-01: adjacent or wrapper-separated second leading message-source fai
     assert.equal(res.timeline.length, 0);
   }
 });
+
+test('P2-R51-01: self-closing or malformed adjacent context tags fail visible across both tag names and whitespace spellings', () => {
+  const active = { pendingStateUnknown: false };
+  const reply = {
+    id: 'reply-r51',
+    role: 'assistant',
+    kind: 'text',
+    text: 'Explanation.'
+  };
+
+  // 1: Self-closing context tags (both names & both whitespace spellings) and malformed adjacent tags (with & without explicit patrol source)
+  const selfClosingCases = [
+    [
+      'persona-tight',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      '<persona-context/>\n' +
+      '<jarvis-context kind="message-source">{"author":"user"}</jarvis-context>\nPlease explain this.'
+    ],
+    [
+      'persona-spaced',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      '<persona-context />\n' +
+      '<jarvis-context kind="message-source">{"author":"user"}</jarvis-context>\nPlease explain this.'
+    ],
+    [
+      'jarvis-tight',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      '<jarvis-context/>\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'jarvis-spaced',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      '<jarvis-context />\n' +
+      '<persona-context kind="message-source">{"author":"user"}</persona-context>\nPlease explain this.'
+    ],
+    [
+      'malformed-close-bad',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      '</persona-context bad>\n' +
+      '<jarvis-context kind="message-source">{"author":"user"}</jarvis-context>\nPlease explain this.'
+    ],
+    [
+      'unspaced-junk-open',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      '<persona-context"junk">\n' +
+      '<jarvis-context kind="message-source">{"author":"user"}</jarvis-context>\nPlease explain this.'
+    ]
+  ];
+  for (const [label, text] of selfClosingCases) {
+    for (const withExplicit of [false, true]) {
+      const round = [
+        {
+          id: `owner-r51-${label}-${withExplicit ? 'exp' : 'noexp'}`,
+          role: 'user',
+          kind: 'text',
+          ...(withExplicit ? { source: { kind: 'patrol', push: 'asked' } } : {}),
+          text
+        },
+        reply
+      ];
+      const res = splitBackgroundRounds(round, false, false, true, active);
+      assert.equal(res.rounds.length, 0, `P2-R51-01(${label}, explicit=${withExplicit}): must stay inline`);
+      assert.equal(res.timeline.length, 2);
+      assert.equal(classifyTranscriptRoundForDetach(round, false, true, undefined, active), '');
+    }
+  }
+
+  // 2: Legacy-eligible silent supervision_finish variants for all 4 self-closing spellings
+  for (const [label, text] of selfClosingCases.slice(0, 4)) {
+    const round = [
+      {
+        id: `owner-r51-sup-${label}`,
+        role: 'user',
+        kind: 'text',
+        source: { kind: 'supervision', title: 'Task A' },
+        text
+      },
+      {
+        id: `sup-tu-r51-${label}`,
+        role: 'assistant',
+        kind: 'tool_use',
+        tool_use_id: `sf-r51-${label}`,
+        tool_name: 'supervision_finish',
+        tool_input: { visibility: 'silent' }
+      },
+      {
+        id: `sup-tr-r51-${label}`,
+        role: 'user',
+        kind: 'tool_result',
+        tool_use_id: `sf-r51-${label}`,
+        text: '{"visibility":"silent"}'
+      }
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 0, `P2-R51-01(supervision-${label}): must stay inline`);
+    assert.equal(res.timeline.length, 3);
+    assert.equal(classifyTranscriptRoundForDetach(round, false, false, undefined, active), '');
+  }
+
+  // 3: Unrelated extended tag names preserved
+  const extendedExample = [
+    {
+      id: 'owner-r51-ext',
+      role: 'user',
+      kind: 'text',
+      text: '<persona-context-example kind="message-source">{"kind":"patrol","push":"asked"}</persona-context-example>\nWhat does this mean?'
+    },
+    reply
+  ];
+  const extRes = splitBackgroundRounds(extendedExample, false, false, true, active);
+  assert.equal(extRes.rounds.length, 0, 'P2-R51-01(ext-neg): extended tag name must not trigger detachment');
+  assert.equal(extRes.timeline.length, 2);
+  assert.equal(classifyTranscriptRoundForDetach(extendedExample, false, false, undefined, active), '');
+
+  const patrolThenExtended = [
+    {
+      id: 'patrol-r51-ext-pos',
+      role: 'user',
+      kind: 'text',
+      text:
+        '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+        '<persona-context-example>unrelated</persona-context-example>\nRoutine check'
+    },
+    reply
+  ];
+  const patrolExtRes = splitBackgroundRounds(patrolThenExtended, false, false, true, active);
+  assert.equal(patrolExtRes.rounds.length, 1, 'P2-R51-01(ext-pos): exact boundary must not over-match extended tag name');
+  assert.equal(patrolExtRes.rounds[0].detachCategory, 'patrol');
+  assert.equal(patrolExtRes.timeline.length, 0);
+
+  const posControls = [
+    [
+      'r40-pos2',
+      'Checking quoted:\n<persona-context kind="message-source">{"author":"user"}</persona-context>',
+      { kind: 'patrol', push: 'asked' }
+    ],
+    [
+      'r47-prose-separated',
+      '<persona-context kind="message-source">{"kind":"patrol","push":"asked"}</persona-context>\n' +
+      'Ordinary prose separating quoted metadata:\n<persona-context kind="message-source">{"author":"user"}</persona-context>',
+      undefined
+    ]
+  ];
+  for (const [label, text, source] of posControls) {
+    const round = [
+      {
+        id: `patrol-r51-pos-${label}`,
+        role: 'user',
+        kind: 'text',
+        ...(source ? { source } : {}),
+        text
+      },
+      reply
+    ];
+    const res = splitBackgroundRounds(round, false, false, true, active);
+    assert.equal(res.rounds.length, 1, `P2-R51-01(pos-${label}): valid metadata must detach`);
+    assert.equal(res.rounds[0].detachCategory, 'patrol');
+    assert.equal(res.timeline.length, 0);
+  }
+});

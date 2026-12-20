@@ -388,10 +388,21 @@ function matchContextTagNameAt(raw: string, pos: number): string {
     const open = '<' + tag;
     if (raw.startsWith(open, pos)) {
       const after = pos + open.length;
-      if (after < raw.length && (raw[after] === '>' || /\s/.test(raw[after]))) return tag;
+      if (after === raw.length || !isTagNameChar(raw[after])) return tag;
     }
   }
   return '';
+}
+
+function startsWithClosingContextTagAt(raw: string, pos: number): boolean {
+  for (let i = 0; i < CONTEXT_TAG_NAMES.length; i++) {
+    const close = '</' + CONTEXT_TAG_NAMES[i];
+    if (raw.startsWith(close, pos)) {
+      const after = pos + close.length;
+      if (after === raw.length || !isTagNameChar(raw[after])) return true;
+    }
+  }
+  return false;
 }
 
 function findClosingAngleQuoteAware(raw: string, start: number): number {
@@ -505,7 +516,7 @@ function hasAnyContextTagToken(raw: string, offset: number): boolean {
   while (scan < raw.length) {
     const lt = raw.indexOf('<', scan);
     if (lt < 0) return false;
-    if (matchContextTagNameAt(raw, lt) || matchAnyClosingContextTag(raw, lt)) return true;
+    if (matchContextTagNameAt(raw, lt) || startsWithClosingContextTagAt(raw, lt)) return true;
     scan = lt + 1;
   }
   return false;
@@ -551,13 +562,15 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
   let pos = offset;
   while (pos < raw.length && /\s/.test(raw[pos])) pos++;
   if (pos >= raw.length) return { status: 'none' };
-  if (matchAnyClosingContextTag(raw, pos)) return { status: 'invalid' };
+  if (startsWithClosingContextTagAt(raw, pos)) return { status: 'invalid' };
   const tag = matchContextTagNameAt(raw, pos);
   if (!tag) return { status: 'none' };
   const attrStart = pos + 1 + tag.length;
+  if (attrStart >= raw.length) return { status: 'invalid' };
   const openEnd = findClosingAngleQuoteAware(raw, attrStart);
   if (openEnd < 0) return { status: 'invalid' };
   const attrs = raw.slice(attrStart, openEnd);
+  if (attrs.trimEnd().endsWith('/')) return { status: 'invalid' };
   const attrKind = classifyContextAttrs(attrs);
   if (attrKind === 'invalid') return { status: 'invalid' };
   if (containsMessageSourceOrInvalidContextTag(attrs)) {
