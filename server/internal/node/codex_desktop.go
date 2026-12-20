@@ -26,8 +26,6 @@ import (
 // Frames are a 4-byte little-endian length and a JSON object. Every request carries the version the App expects for
 // its method; without it no client claims the request and the bus answers "no-client-found".
 
-const codexDesktopTimeout = 60 * time.Second
-
 const (
 	codexDesktopUnavailableKey  = "codex-desktop.control_unavailable"
 	codexDesktopQueuePausedKey  = "codex-desktop.queue_paused_after_interrupt"
@@ -184,63 +182,14 @@ func (n *Node) sendCodexDesktop(ctx context.Context, src codexSource, text strin
 
 // startCodexDesktopTurn asks the window owning src's thread to run a turn with input, as the App's own composer does.
 func (n *Node) startCodexDesktopTurn(ctx context.Context, src codexSource, input []map[string]any) error {
-	ctx, cancel := context.WithTimeout(ctx, codexDesktopTimeout)
-	defer cancel()
-	c, err := dialCodexDesktop(ctx, src.home)
-	if err != nil {
-		// The App may have restarted between the routing decision and delivery of a held message.
-		if missingCodexDesktopBus(err) {
-			if cli := codexDesktopQueueCLI(src.home); cli != "" {
-				return n.enqueueCodexDesktop(ctx, cli, src, input)
-			}
-		}
-		return codexDesktopUnavailable(ctx)
-	}
-	defer c.close()
-	owner, err := c.loadedOwner(ctx, src.thread)
-	if err != nil {
-		return err
-	}
-	clientID, _ := ctx.Value(sendTraceKey{}).(string)
-	if clientID == "" {
-		clientID = newUUID()
-	}
-	turn := map[string]any{
-		"conversationId": src.thread,
-		"turnStart": map[string]any{
-			"request": map[string]any{"threadId": src.thread, "clientUserMessageId": clientID, "input": input},
-			"context": map[string]any{},
-		},
-	}
-	if _, err := c.request("thread-follower-start-turn", turn, owner.HandledByClient); err != nil {
-		// The owner took the request: whether the turn started is not known.
-		return uncertain(err)
-	}
-	n.notifyCodex()
-	return nil
+	return n.cdxDriver().StartCodexDesktopTurn(ctx, toCdxSource(src), cdxTurnInputsFromMaps(input))
 }
 
 // interruptCodexDesktop stops the turn running in a thread the Codex App owns, as the App's own stop button does
 // (thread-follower-interrupt-turn, mode "user-stop": the turn and the subagents it started). A thread no App window has
 // loaded runs no turn there, and it is not opened to be stopped.
 func (n *Node) interruptCodexDesktop(ctx context.Context, src codexSource) error {
-	ctx, cancel := context.WithTimeout(ctx, codexDesktopTimeout)
-	defer cancel()
-	c, err := dialCodexDesktop(ctx, src.home)
-	if err != nil {
-		return codexDesktopUnavailable(ctx)
-	}
-	defer c.close()
-	owner, err := c.owner(src.thread)
-	if err != nil {
-		return refusal("codex_read_only", "没有可停止的已观察轮次", nil)
-	}
-	stop := map[string]any{"conversationId": src.thread, "mode": "user-stop"}
-	if _, err := c.request("thread-follower-interrupt-turn", stop, owner.HandledByClient); err != nil {
-		return err
-	}
-	n.notifyCodex()
-	return nil
+	return n.cdxDriver().InterruptCodexDesktop(ctx, toCdxSource(src))
 }
 
 // The Codex App's threads are listed like its sidebar: grouped by its projects, newest first, and those of the last
@@ -716,24 +665,6 @@ func codexDesktopChatIn(src codexSource, pass *codexListPass) bool {
 		dbOK, dbOK && db.origin().sub, dbOK && db.origin().exec, db.Source, db.Originator,
 	)
 	return facts.Eligible()
-}
-
-// loadedOwner is the App window that owns the thread, the App asked to open it when none does: it loads a thread it is
-// asked to open (codex://threads/<id>, in front — opened in the background it does not), then its window owns it. An
-// opener that cannot ask (no codex:// handler) skips the wait. Refused (codex_desktop_not_loaded) when no window does.
-func (c *codexDesktop) loadedOwner(ctx context.Context, thread string) (codexDesktopFrame, error) {
-	owner, err := c.owner(thread)
-	if err != nil && openCodexThread(thread) == nil {
-		deadline := time.Now().Add(codexDesktopLoadWait)
-		for err != nil && time.Now().Before(deadline) && ctx.Err() == nil {
-			time.Sleep(time.Second)
-			owner, err = c.owner(thread)
-		}
-	}
-	if err != nil {
-		return owner, refusal("codex_desktop_not_loaded", errCodexDesktopNotLoaded.Error(), nil)
-	}
-	return owner, nil
 }
 
 // owner: the App window that owns the thread.

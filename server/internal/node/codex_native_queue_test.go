@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	cdx "github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -140,9 +141,9 @@ func TestCodexNativeQueueSurvivesUnavailableHomeAndRefresh(t *testing.T) {
 
 func TestCodexQueueExternalDeleteMarksWithdrawnAndFreesEcho(t *testing.T) {
 	sqlite := sqlite3WithJSON(t)
-	origLooks := codexQueueWithdrawLooks
-	codexQueueWithdrawLooks = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
-	t.Cleanup(func() { codexQueueWithdrawLooks = origLooks })
+	origLooks := cdx.CodexQueueWithdrawLooks
+	cdx.CodexQueueWithdrawLooks = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+	t.Cleanup(func() { cdx.CodexQueueWithdrawLooks = origLooks })
 
 	n := remoteTestNode(t)
 	home := realPath(t.TempDir())
