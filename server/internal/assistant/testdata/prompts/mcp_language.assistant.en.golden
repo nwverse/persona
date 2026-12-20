@@ -3584,7 +3584,8 @@
                 "type": "string"
               },
               "prompt": {
-                "type": "string"
+                "type": "string",
+                "description": "Worker brief: goal, audience, settled decisions, red lines, acceptance and relevant Skills. Match the role's brief style: outcome names only these and leaves layout, file splits and step order to the model; guided may spell out steps."
               },
               "agent_notes": {
                 "type": "array",
