@@ -36,10 +36,12 @@ class PersonaScreenReleaseScript(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + body + "\n")
         path.chmod(0o755)
 
-    def make_sysroot(self, installed):
+    def make_sysroot(self, installed, complete=True):
+        """<tmp>/sysroot. installed=False has no target directory at all; complete=False leaves the target
+        directory without its lib/, as an interrupted `rustup target add` does."""
         sysroot = self.tmp / "sysroot"
         if installed:
-            (sysroot / "lib" / "rustlib" / TARGET).mkdir(parents=True)
+            (sysroot / "lib" / "rustlib" / TARGET / ("lib" if complete else "")).mkdir(parents=True)
         else:
             sysroot.mkdir()
         return sysroot
@@ -60,18 +62,32 @@ class PersonaScreenReleaseScript(unittest.TestCase):
             self.write_stub(bindir / LINKER, "exit 0")
         return bindir
 
-    def run_script(self, *platforms, path=None, home=None, env=None, unset=(), script=SCRIPT):
+    def replace_tool(self, bindir, name, body):
+        """Swap one of the symlinked core tools for a stub (unlink first: writing through the symlink would
+        overwrite the real tool)."""
+        (bindir / name).unlink()
+        self.write_stub(bindir / name, body)
+
+    def script_env(self, *, path=None, home=None, env=None, unset=()):
+        """The environment the script runs with. `unset` names are removed last, after the HOME/TMPDIR defaults
+        and `env`, so they really are absent."""
         run_env = dict(os.environ)
-        for name in ("CARGO_TARGET_DIR", "RUSTFLAGS", *unset):
+        for name in ("CARGO_TARGET_DIR", "RUSTFLAGS"):
             run_env.pop(name, None)
         run_env["TMPDIR"] = str(self.tmp)
         run_env["HOME"] = str(self.home if home is None else home)
         if path is not None:
             run_env["PATH"] = str(path)
         run_env.update(env or {})
+        for name in unset:
+            run_env.pop(name, None)
+        return run_env
+
+    def run_script(self, *platforms, path=None, home=None, env=None, unset=(), script=SCRIPT, out=None):
         return subprocess.run(
-            [BASH, str(script), str(self.out), *platforms],
-            capture_output=True, text=True, env=run_env,
+            [BASH, str(script), str(self.out if out is None else out), *platforms],
+            capture_output=True, text=True,
+            env=self.script_env(path=path, home=home, env=env, unset=unset),
         )
 
     def assert_summary(self, r, expected):
@@ -130,9 +146,20 @@ class PersonaScreenReleaseScript(unittest.TestCase):
         self.assert_summary(r, "0 built, 2 skipped")
 
     def test_unset_home_is_not_fatal(self):
-        r = self.run_script("windows/amd64", path=self.make_bin(), unset=("HOME",))
+        bindir = self.make_bin()
+        # HOME must really be absent from the script's environment, or this test proves nothing.
+        self.assertNotIn("HOME", self.script_env(path=bindir, unset=("HOME",)))
+        r = self.run_script("windows/amd64", path=bindir, unset=("HOME",))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("note:", r.stdout + r.stderr)
+        self.assert_summary(r, "0 built, 1 skipped")
+
+    def test_cargo_without_rustc_is_a_note_and_a_skip(self):
+        bindir = self.make_bin(cargo="exit 0")
+        self.assertFalse((bindir / "rustc").exists())
+        r = self.run_script("windows/amd64", path=bindir)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("note: persona-screen windows/amd64: no Rust compiler here", r.stdout)
         self.assert_summary(r, "0 built, 1 skipped")
 
     def test_missing_linker_is_a_note_and_a_skip(self):
@@ -150,12 +177,77 @@ class PersonaScreenReleaseScript(unittest.TestCase):
         self.assertIn("rustup target add", r.stdout)
         self.assert_summary(r, "0 built, 1 skipped")
 
+    def test_target_directory_without_lib_is_a_note_and_a_skip(self):
+        """The target counts as installed only with its lib/: an interrupted `rustup target add` must skip, not
+        fail in the build."""
+        bindir = self.make_bin(cargo="exit 0", sysroot=self.make_sysroot(True, complete=False), linker=True)
+        r = self.run_script("windows/amd64", path=bindir)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"note: persona-screen windows/amd64: the Rust target {TARGET} isn't installed", r.stdout)
+        self.assert_summary(r, "0 built, 1 skipped")
+
+    def test_missing_toolchain_skips_even_when_the_target_dir_would_be_refused(self):
+        """The toolchain checks come before the privacy refusal: no toolchain plus a CARGO_TARGET_DIR inside
+        the checkout is a skip, never a failure."""
+        crate, script = self.copy_script_to_tmp_crate()
+        r = self.run_script(
+            "windows/amd64", path=self.make_bin(), script=script,
+            env={"CARGO_TARGET_DIR": str(crate / "target")},
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("note:", r.stdout)
+        self.assertNotIn("FAILED", r.stdout + r.stderr)
+        self.assert_summary(r, "0 built, 1 skipped")
+
+    def test_missing_toolchain_skips_even_when_tmpdir_is_inside_the_checkout(self):
+        """Same for the default target directory, which follows TMPDIR."""
+        crate, script = self.copy_script_to_tmp_crate()
+        r = self.run_script(
+            "windows/amd64", path=self.make_bin(), script=script, env={"TMPDIR": str(crate)},
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("note:", r.stdout)
+        self.assertNotIn("FAILED", r.stdout + r.stderr)
+        self.assert_summary(r, "0 built, 1 skipped")
+
     def test_failed_build_exits_1_and_is_counted(self):
         bindir = self.make_bin(cargo="exit 1", sysroot=self.make_sysroot(True), linker=True)
         r = self.run_script("windows/amd64", path=bindir)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("FAILED", r.stdout)
         self.assert_summary(r, "0 built, 0 skipped, 1 failed")
+
+    def test_copy_failure_is_reported_and_not_counted_as_built(self):
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        self.replace_tool(bindir, "cp", "exit 1")
+        r = self.run_script("windows/amd64", path=bindir)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAILED", r.stdout)
+        self.assertNotIn("persona-screen windows/amd64: built", r.stdout)
+        self.assert_summary(r, "0 built, 0 skipped, 1 failed")
+        self.assertFalse((self.out / "persona-screen-windows-amd64.exe").exists())
+
+    def test_chmod_failure_is_not_reported_as_built(self):
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        self.replace_tool(bindir, "chmod", "exit 1")
+        r = self.run_script("windows/amd64", path=bindir)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAILED", r.stdout)
+        self.assertNotIn("persona-screen windows/amd64: built", r.stdout)
+        self.assert_summary(r, "0 built, 0 skipped, 1 failed")
+        self.assertFalse((self.out / "persona-screen-windows-amd64.exe").exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root can enter a directory without search permission")
+    def test_unresolvable_output_directory_is_reported_and_exits_1(self):
+        """The cd into the output directory is checked: a directory this user cannot enter is reported, not
+        swallowed."""
+        blocked = self.tmp / "blocked-out"
+        blocked.mkdir()
+        blocked.chmod(0o000)
+        self.addCleanup(blocked.chmod, 0o700)
+        r = self.run_script("windows/amd64", path=self.make_bin(), out=blocked)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAILED (cannot resolve output directory", r.stdout)
 
     def test_relative_target_dir_is_used_for_both_the_build_and_the_copy(self):
         """A relative CARGO_TARGET_DIR is read against the crate directory, as cargo does, not the caller's cwd."""
@@ -228,6 +320,39 @@ class PersonaScreenReleaseScript(unittest.TestCase):
         link.symlink_to(hidden)
         r = self.run_script("windows/amd64", path=bindir, script=script, env={"CARGO_TARGET_DIR": str(link)})
         self.assert_refused(r, hidden.resolve())
+
+    def test_missing_target_dir_tail_with_dotdot_cannot_hide_inside_the_checkout(self):
+        """physical() normalizes a missing tail: <crate>/missing/../target resolves to <crate>/target, inside the
+        checkout, and is refused. Without the normalization the ".." tail reads as a different string."""
+        crate, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        inside = crate / "target"
+        self.assertFalse((crate / "missing").exists())
+        r = self.run_script(
+            "windows/amd64", path=bindir, script=script,
+            env={"CARGO_TARGET_DIR": str(crate / "missing" / ".." / "target")},
+        )
+        self.assert_refused(r, inside.resolve())
+
+    def test_missing_target_dir_tail_with_dotdot_resolves_outside_the_checkout(self):
+        """The other direction: <crate>/missing/../../../../outside-target is <tmp>/outside-target, outside the
+        checkout and $HOME, so it builds, and cargo is given the normalized path."""
+        crate, script = self.copy_script_to_tmp_crate()
+        bindir = self.make_bin(cargo=BUILD_OK, sysroot=self.make_sysroot(True), linker=True)
+        record = self.tmp / "target-dir-dotdot"
+        self.assertFalse((crate / "missing").exists())
+        r = self.run_script(
+            "windows/amd64", path=bindir, script=script,
+            env={
+                "CARGO_TARGET_DIR": str(crate / "missing" / ".." / ".." / ".." / ".." / "outside-target"),
+                "PS_TEST_TARGET_RECORD": str(record),
+            },
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assert_summary(r, "1 built, 0 skipped")
+        expected = (self.tmp / "outside-target").resolve()
+        self.assertEqual(record.read_text().strip(), str(expected))
+        self.assertTrue((self.out / "persona-screen-windows-amd64.exe").is_file())
 
     def test_home_remap_is_first_and_absent_when_home_is_empty(self):
         _, script = self.copy_script_to_tmp_crate()

@@ -8,11 +8,14 @@
 # the script exits 0: a release never waits for a missing helper toolchain. The last line is
 # "SCREEN-RELEASE: <n> built, <m> skipped". Exits 1 only when a build that could run failed.
 #
-# The build goes to CARGO_TARGET_DIR, or to ${TMPDIR:-/tmp}/persona-screen-target when that is unset. A relative
-# CARGO_TARGET_DIR is read against the crate directory, as cargo does. A target directory that resolves inside the
-# repository checkout or inside $HOME is refused and counted as a failed build (exit 1): rustc writes that path into
-# the import-library symbol names, which --remap-path-prefix cannot rewrite, so the binary would carry this
-# computer's paths (scripts/release/check_bundle_privacy.py rejects it).
+# The build goes to CARGO_TARGET_DIR, or to ${TMPDIR:-/tmp}/persona-screen-target when that is unset. That default
+# is a fixed name, not namespaced per checkout or per user (an accepted trade-off): two builds of this crate on one
+# computer at the same time must each set CARGO_TARGET_DIR. A relative CARGO_TARGET_DIR is read against the crate
+# directory, as cargo does. A target directory that resolves inside the repository checkout or inside $HOME is
+# refused and counted as a failed build (exit 1): rustc writes that path into the import-library symbol names, which
+# --remap-path-prefix cannot rewrite, so the binary would carry this computer's paths
+# (scripts/release/check_bundle_privacy.py rejects it). The toolchain is checked before the target directory: a
+# computer that cannot build is skipped even when its target directory would be refused.
 #
 # Paths of this computer (the home directory, the checkout) are cut from the binary's panic locations
 # (--remap-path-prefix), so it carries nothing private (scripts/release/check_bundle_privacy.py).
@@ -21,10 +24,19 @@ set -uo pipefail
 main() {
   local out="${1:?usage: release.sh <out dir> [<os>/<arch> ...]}"
   shift
-  local dir
-  dir="$(cd "$(dirname "$0")" && pwd)"
-  mkdir -p "$out" || return 1
-  out="$(cd "$out" && pwd)"
+  local dir raw_out="$out"
+  dir="$(cd "$(dirname "$0")" && pwd)" || {
+    echo "persona-screen: FAILED (cannot resolve the script directory)"
+    return 1
+  }
+  mkdir -p "$out" || {
+    echo "persona-screen: FAILED (cannot create output directory $raw_out)"
+    return 1
+  }
+  if ! out="$(cd "$out" && pwd)"; then
+    echo "persona-screen: FAILED (cannot resolve output directory $raw_out)"
+    return 1
+  fi
   PATH="${HOME:+$HOME/.cargo/bin:}$PATH"
   local platforms=("$@")
   [ ${#platforms[@]} -gt 0 ] || platforms=(windows/amd64)
@@ -44,7 +56,9 @@ main() {
 }
 
 # physical <absolute path>: the path with symlinks resolved, as `cd <path> && pwd -P`, for a path that need not
-# exist yet: the deepest existing ancestor is resolved and the missing tail is appended.
+# exist yet: the deepest existing ancestor is resolved and the missing tail is appended, normalized. Without that
+# normalization a tail such as missing/../target would reach the caller with a ".." inside it and read as outside
+# every directory it is compared with.
 physical() {
   local path="$1" rest="" base
   case "$path" in
@@ -58,17 +72,61 @@ physical() {
   done
   base="$(cd "$path" 2>/dev/null && pwd -P)" || return 1
   [ -n "$rest" ] || { echo "$base"; return 0; }
-  echo "${base%/}/$rest"
+  normalize "${base%/}/$rest"
+}
+
+# normalize <absolute path>: resolve "." and ".." lexically. Every component it sees is either already resolved
+# (the existing head) or does not exist (the missing tail), so no component is a symlink.
+normalize() {
+  local path="$1" out="" part
+  while [ -n "$path" ]; do
+    part="${path%%/*}"
+    case "$part" in
+      "" | .) ;;
+      ..) out="${out%/*}" ;;
+      *) out="$out/$part" ;;
+    esac
+    case "$path" in
+      */*) path="${path#*/}" ;;
+      *) path="" ;;
+    esac
+  done
+  echo "${out:-/}"
 }
 
 # build_one <crate dir> <out dir> <os>/<arch>: 0 built, 2 skipped (this computer cannot), 1 failed.
 build_one() {
   local dir="$1" out="$2" os="${3%/*}" arch="${3#*/}" target log repo sysroot target_dir resolved home private remap
+  local artifact
   if [ "$os" != windows ] || [ "$arch" != amd64 ]; then
     echo "note: persona-screen $os/$arch: no build (Windows amd64 only)"
     return 2
   fi
-  repo="$(cd "$dir/../.." && pwd -P)" || return 1
+  # The toolchain comes first: a computer that cannot build skips, whatever its target directory is.
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "note: persona-screen $os/$arch: no Rust toolchain here (install rustup)"
+    return 2
+  fi
+  if ! command -v rustc >/dev/null 2>&1; then
+    echo "note: persona-screen $os/$arch: no Rust compiler here (install rustup)"
+    return 2
+  fi
+  target=x86_64-pc-windows-gnu
+  # The target is installed when its standard library is in the sysroot; that holds with or without rustup. The
+  # target directory alone is not enough: an interrupted `rustup target add` leaves it without lib/.
+  sysroot="$(rustc --print sysroot 2>/dev/null)"
+  if [ -z "$sysroot" ] || [ ! -d "$sysroot/lib/rustlib/$target/lib" ]; then
+    echo "note: persona-screen $os/$arch: the Rust target $target isn't installed (rustup target add $target)"
+    return 2
+  fi
+  if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+    echo "note: persona-screen $os/$arch: needs the mingw-w64 linker x86_64-w64-mingw32-gcc"
+    return 2
+  fi
+  if ! repo="$(cd "$dir/../.." && pwd -P)"; then
+    echo "persona-screen $os/$arch: FAILED (cannot resolve the repository checkout from $dir)"
+    return 1
+  fi
   # One absolute, symlink-free build directory, used for both cargo and the copy below. Without CARGO_TARGET_DIR the
   # build goes to a neutral directory, never into the checkout: rustc writes the target directory's path into the
   # import-library symbol names and --remap-path-prefix does not rewrite those.
@@ -98,25 +156,6 @@ build_one() {
     echo "persona-screen $os/$arch: FAILED: target directory $target_dir is inside $private; the binary would carry this computer's paths, so set CARGO_TARGET_DIR outside the checkout and outside your home directory"
     return 1
   fi
-  if ! command -v cargo >/dev/null 2>&1; then
-    echo "note: persona-screen $os/$arch: no Rust toolchain here (install rustup)"
-    return 2
-  fi
-  if ! command -v rustc >/dev/null 2>&1; then
-    echo "note: persona-screen $os/$arch: no Rust compiler here (install rustup)"
-    return 2
-  fi
-  target=x86_64-pc-windows-gnu
-  # The target is installed when its standard library is in the sysroot; that holds with or without rustup.
-  sysroot="$(rustc --print sysroot 2>/dev/null)"
-  if [ -z "$sysroot" ] || [ ! -d "$sysroot/lib/rustlib/$target" ]; then
-    echo "note: persona-screen $os/$arch: the Rust target $target isn't installed (rustup target add $target)"
-    return 2
-  fi
-  if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-    echo "note: persona-screen $os/$arch: needs the mingw-w64 linker x86_64-w64-mingw32-gcc"
-    return 2
-  fi
   # rustc keeps the last matching remap, so the checkout is remapped after (and wins over) the home directory.
   remap="--remap-path-prefix=$repo=."
   [ -z "${HOME:-}" ] || remap="--remap-path-prefix=$HOME=~ $remap"
@@ -129,8 +168,16 @@ build_one() {
     return 1
   fi
   rm -f "$log"
-  cp "$target_dir/$target/release/persona-screen.exe" "$out/persona-screen-windows-amd64.exe" || return 1
-  chmod 755 "$out/persona-screen-windows-amd64.exe"
+  artifact="$out/persona-screen-windows-amd64.exe"
+  if ! cp "$target_dir/$target/release/persona-screen.exe" "$artifact"; then
+    echo "persona-screen $os/$arch: FAILED (cannot copy the built binary to $artifact)"
+    return 1
+  fi
+  if ! chmod 755 "$artifact"; then
+    echo "persona-screen $os/$arch: FAILED (cannot chmod $artifact)"
+    rm -f "$artifact"
+    return 1
+  fi
   echo "persona-screen $os/$arch: built"
   return 0
 }
