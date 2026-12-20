@@ -1,6 +1,10 @@
 package roundbind
 
-import "testing"
+import (
+	"context"
+	"testing"
+	"time"
+)
 
 // TestJudgingWaitsForTheLastTurnEnd: Wait returns at once with no turn end handled, and otherwise once the last of
 // them, of any task, is done; Stopped says whether Stop was called, and Done is closed by it.
@@ -55,4 +59,27 @@ func TestJudgingWaitsForTheLastTurnEnd(t *testing.T) {
 	}
 	j.Add("c", -1)
 	<-waited
+}
+
+// TestJudgingAfterEndsWithTheStop: After says it waited its time out, and says not at once when its context ended or
+// the Judging was stopped, before or during the wait.
+func TestJudgingAfterEndsWithTheStop(t *testing.T) {
+	var j Judging
+	if !j.After(t.Context(), time.Millisecond) {
+		t.Fatal("After did not wait its time out")
+	}
+	ended, end := context.WithCancel(t.Context())
+	end()
+	if j.After(ended, time.Hour) {
+		t.Fatal("After waited past its context's end")
+	}
+	waited := make(chan bool)
+	go func() { waited <- j.After(t.Context(), time.Hour) }()
+	j.Stop()
+	if <-waited {
+		t.Fatal("a wait under way outlasted Stop")
+	}
+	if j.After(t.Context(), time.Hour) {
+		t.Fatal("After waited on a stopped Judging")
+	}
 }
