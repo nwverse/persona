@@ -47,7 +47,7 @@ func ScriptedReadOnlyQuery(line, command string) bool {
 	return result.found && result.scripted && !result.unsafe
 }
 
-type querySpan struct{ start, end int }
+type querySpan struct{ start, end uint }
 
 type queryPipe struct {
 	span     querySpan
