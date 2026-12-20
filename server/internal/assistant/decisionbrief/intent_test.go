@@ -2,6 +2,7 @@ package decisionbrief
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -11,7 +12,7 @@ import (
 )
 
 func TestSubstantiveBrief(t *testing.T) {
-	for _, bad := range []string{"", "   ", "---", "?!", "N/A", "None", "TBD", "placeholder"} {
+	for _, bad := range []string{"", "   ", "---", "?!", "N/A", "TBD", "placeholder"} {
 		if err := Check("none", bad, "Ship"); err == nil || !strings.Contains(err.Error(), "new_context") {
 			t.Errorf("context %q: %v", bad, err)
 		}
@@ -109,11 +110,101 @@ func TestReviewHistory(t *testing.T) {
 		{i.Key(), now, true, false},
 		{ReviewIntent("task", "Ship?", "Tests failed", nil).Key(), now, false, false},
 	} {
-		err := i.History(1, true, now, func(int) (string, time.Time, time.Time, bool) {
-			return tc.key, now.Add(-time.Hour), tc.closed, tc.withdrawn
+		err := i.History(1, true, now, func(int) Round {
+			return ReviewRound(tc.key, now.Add(-time.Hour), tc.closed, time.Time{}, time.Time{}, "", !tc.withdrawn, tc.withdrawn)
 		})
 		if (err != nil) != tc.block {
 			t.Errorf("%+v: %v", tc, err)
 		}
+	}
+}
+
+func TestOwnerCardVocabulary(t *testing.T) {
+	check := func(prior, changed, label, title string, want string) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{"prior_decision": prior, "new_context": changed, "questions": []map[string]any{
+			{"question": title, "recommend": label, "options": []map[string]string{{"label": label}, {"label": "Other"}}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := []assistantwire.TodoDecisionOption{{Label: label, LeadsTo: label}}
+		for _, err := range []error{CheckAskUser(raw, "owner", ""), refuse(Policy{}.Review(prior, changed, label, title, "", opts))} {
+			if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+				t.Errorf("%s: want %q, got %v", raw, want, err)
+			}
+		}
+	}
+	for _, label := range []string{"No change", "No changes", "None", "Nothing", "Same as before", "Unknown"} {
+		check("none", "Tests passed", label, "Which option?", "")
+		check("none", label, "Proceed", "Which option?", "new_context")
+	}
+	for _, prior := range []string{"无", "未讨论过", "无此前决定", "用户原话要求"} { // i18n-ignore: prior decision fixtures
+		check(prior, "新增实测读数变化", "选方案一", "如何选择？", "") // i18n-ignore: short decision fixture
+	}
+	for _, word := range []string{"无", "无变化", "没有变化", "同前", "同上", "未知"} { // i18n-ignore: unchanged context fixtures
+		check("none", word, "Proceed", "Which option?", "new_context")
+	}
+	for _, word := range []string{"暂无", "待定", "不适用", "待补充", "略"} { // i18n-ignore: placeholder fixtures
+		check("none", word, "Proceed", "Which option?", "new_context")
+		check("none", "Tests passed", word, "Which option?", "recommend")
+		check(word, "Tests passed", "Proceed", "Which option?", "prior_decision")
+	}
+}
+
+func TestOwnerCardFindings(t *testing.T) {
+	for _, title := range []string{"", "   ", "---", "TBD", "待定"} { // i18n-ignore: placeholder fixture
+		raw := strings.Replace(ask, "Ship now?", title, 1)
+		if err := CheckAskUser([]byte(raw), "owner", ""); err == nil || !strings.Contains(err.Error(), "questions[0].question") {
+			t.Errorf("%q: %v", title, err)
+		}
+	}
+	malformed := strings.Replace(ask, `"none"`, "42", 1)
+	if err := CheckAskUser([]byte(malformed), "owner", ""); err == nil || strings.Contains(err.Error(), "askUserWire") || !strings.Contains(err.Error(), "prior_decision") {
+		t.Fatal(err)
+	}
+	repeated := strings.NewReplacer("none", "Ship now", "Tests passed", "Ship now").Replace(ask)
+	if err := CheckAskUser([]byte(repeated), "owner", ""); err == nil || strings.Count(err.Error(), "new_context") != 1 {
+		t.Fatal(err)
+	}
+}
+
+func TestOwnerCardHistoryTransitions(t *testing.T) {
+	now := time.Unix(100000, 0)
+	i := ReviewIntent("task", "Release?", "Tests passed", nil)
+	check := func(want string, rounds ...Round) {
+		t.Helper()
+		err := i.History(len(rounds), true, now, func(j int) Round { return rounds[j] })
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%+v: want %q, got %v", rounds, want, err)
+		}
+	}
+	var zero time.Time
+	check("", ReviewRound(i.Key(), now, zero, now, zero, "", true, false))
+	check("", ReviewRound(i.Key(), now, zero, zero, now, "", true, false))
+	check("pending", ReviewRound(i.Key(), now, now, zero, now, "explain_first", true, false))
+	first := ReviewRound(i.Key(), now, now, zero, zero, "", true, false)
+	other := ReviewRound(ReviewIntent("task", "Wait?", "Tests passed", nil).Key(), now, zero, zero, zero, "", true, false)
+	withdrawal := ReviewRound("", now, zero, zero, zero, "", false, true)
+	check("", first, withdrawal)
+	check("recently closed", first, other, withdrawal)
+}
+
+func TestOwnerCardClosedLimit(t *testing.T) {
+	now := time.Unix(100000, 0)
+	var b Book
+	i := ReviewIntent("task", "Release?", "Tests passed", nil)
+	b.Restore("pending", i)
+	for n := 0; n <= closedLimit; n++ {
+		id := fmt.Sprintf("closed-%04d", n)
+		b.Restore(id, i)
+		b.End(id, false, now)
+	}
+	if len(b.cards) != closedLimit+1 || b.cards["pending"].intent != i || b.cards["closed-0000"].intent == i {
+		t.Fatal("wrong eviction order")
+	}
+	b.End("pending", false, now.Add(cooldown))
+	if len(b.cards) != 1 || b.cards["pending"].closed.IsZero() {
+		t.Fatal("expired entries retained")
 	}
 }

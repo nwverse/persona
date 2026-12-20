@@ -2061,9 +2061,10 @@ func (s *Service) reserveDecision(ctx context.Context, id, todo string, i decisi
 		return release, nil
 	}
 	v := t.Supervision
-	err = i.History(len(v.Reviews), v.State == reviewNeedsUser, time.Now(), func(j int) (string, time.Time, time.Time, bool) {
+	err = i.History(len(v.Reviews), v.State == reviewNeedsUser, time.Now(), func(j int) decisionbrief.Round {
 		r := v.Reviews[j]
-		return r.DecisionKey, r.At, cmp.Or(r.OwnerResponseAt, r.RecheckAt, r.RestateAt), r.WithdrewNeedsUser
+		return decisionbrief.ReviewRound(r.DecisionKey, r.At, r.OwnerResponseAt, r.RecheckAt, r.RestateAt,
+			r.OwnerResponse, r.Verdict == reviewNeedsUser, r.WithdrewNeedsUser)
 	})
 	if err != nil {
 		release()

@@ -689,8 +689,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if parkRequested && coverReg.targetID != "" {
 		park.Evidence = nil
 	}
+	reworkOverPre, _, _ := t.Supervision.reworkBlockedWithLimit(a.ReworkKind, modelLed, reworkCap)
+	mayRaiseDecision := verdict == reviewNeedsUser || verdict == reviewRework && decided && reworkOverPre
 	var intent decisionbrief.Intent
-	if verdict == reviewNeedsUser && !parkDelayConsent {
+	if mayRaiseDecision && !parkDelayConsent {
 		intent = decisionbrief.ReviewIntent(t.ID, decision.Headline, a.NewContext, decision.Options)
 		release, err := s.reserveDecision(ctx, "review_"+randomHex(8), t.ID, intent)
 		if err != nil {
@@ -699,8 +701,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		defer release()
 	}
 	var priorReply *decisionAgentReply
-	reworkOverPre, _, _ := t.Supervision.reworkBlockedWithLimit(a.ReworkKind, modelLed, reworkCap)
-	mayRaiseDecision := verdict == reviewNeedsUser || verdict == reviewRework && decided && reworkOverPre
 	_, findingDrop := findingDropID(decision.Reason)
 	if mayRaiseDecision && !findingDrop && checkSource == "" {
 		priorReply = s.priorDecisionReply(ctx, t, cmp.Or(
@@ -949,7 +949,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			if verdict == reviewRework {
 				if blocked, safetyCap, count := v.reworkBlockedWithLimit(a.ReworkKind, modelLed, reworkCap); blocked {
-					if !decided {
+					if !decided || intent.Key() == "" {
 						refused, refusedSafetyCap, refusedCount = true, safetyCap, count // another rework took the last round meanwhile: nothing is written
 						return false
 					}

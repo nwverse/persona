@@ -1,10 +1,13 @@
 package integration_test
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 )
@@ -94,5 +97,49 @@ func TestOwnerCardPersonalResend(t *testing.T) {
 		if err := e.cardError("ask_user", login); err != "" {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestOwnerCardSynchronousCooldown(t *testing.T) {
+	e := newAskerEnv(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		raw := strings.Replace(ownerCard, `"wait":false`, `"wait":true`, 1)
+		res := e.s.Tool(ctx, assistant.ToolCall{Name: "ask_user", MachineID: "server", SessionID: "c1x1x1", Arguments: json.RawMessage(raw)})
+		if res.IsError {
+			done <- fmt.Errorf("waiting ask failed: %v", res.Content)
+			return
+		}
+		done <- nil
+	}()
+	ix := e.hub.nextCard(t)
+	if _, err := e.s.Action(ctx, assistant.Action{Op: "answer", InteractionID: ix.ID, Answer: json.RawMessage(`{"answers":{"Ship now?":"Ship"}}`)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := e.cardError("ask_user", ownerCard); !strings.Contains(err, "recently closed") {
+		t.Fatalf("cooldown: %q", err)
+	}
+}
+
+func TestOwnerCardQuestionOrder(t *testing.T) {
+	e := newAskerEnv(t)
+	const prefix = `{"why_owner":"priority","prior_decision":"none","new_context":"Two regions ready","wait":false,"questions":[`
+	const first = `{"question":"Which region?","recommend":"West","options":[{"label":"West"},{"label":"East"}]}`
+	const second = `{"question":"Change plan?","recommend":"No change","options":[{"label":"Change"},{"label":"No change"}]}`
+	if err := e.cardError("ask_user", prefix+first+","+second+"]}"); err != "" {
+		t.Fatal(err)
+	}
+	if err := e.cardError("ask_user", prefix+second+","+first+"]}"); !strings.Contains(err, "pending") {
+		t.Fatal(err)
 	}
 }

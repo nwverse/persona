@@ -61,7 +61,7 @@ func (p Policy) CheckAskUserFindings(raw []byte, decisionScope, ownerAction stri
 	if err := json.Unmarshal(raw, &a); err != nil {
 		// parseAskUserArgs reports malformed arguments before this point
 		// except for brief-only fields that its wire shape does not decode.
-		return []error{p.Required(fmt.Errorf("invalid decision brief: use text for prior_decision, new_context, reason and recommend: %w", err))}
+		return []error{p.Required(fmt.Errorf("invalid decision brief: use text for prior_decision, new_context, reason and recommend"))}
 	}
 	recommends := make([]string, len(a.Questions))
 	for i := range a.Questions {
@@ -69,15 +69,20 @@ func (p Policy) CheckAskUserFindings(raw []byte, decisionScope, ownerAction stri
 	}
 	var errs []error
 	missing := p.missing(a.PriorDecision, a.NewContext, recommends, true, true)
-	if a.Reason != "" && empty(a.Reason) {
+	if a.Reason != "" && isPlaceholder(a.Reason) {
 		missing = append(missing, "reason (explain the decision)")
 	}
+	contextReported := invalidContext(a.PriorDecision, a.NewContext)
 	for i, q := range a.Questions {
-		if repeats(a.NewContext, q.Question) {
+		if isPlaceholder(q.Question) {
+			missing = append(missing, fmt.Sprintf("questions[%d].question (state the decision clearly)", i))
+		}
+		if !contextReported && repeats(a.NewContext, q.Question) {
+			contextReported = true
 			missing = append(missing, fmt.Sprintf("new_context (add facts beyond questions[%d].question)", i))
 		}
 		for _, o := range q.Options {
-			if empty(o.Label) {
+			if isPlaceholder(o.Label) {
 				missing = append(missing, fmt.Sprintf("questions[%d].options (give each choice a meaningful label)", i))
 				break
 			}
@@ -141,10 +146,14 @@ func refuse(missing []string) error {
 	return fmt.Errorf("owner decision is missing required context: %s. Supply every listed field and retry", strings.Join(missing, "; "))
 }
 
+func invalidContext(prior, changed string) bool {
+	return isNoSubstanceContext(changed) || repeats(changed, prior)
+}
+
 func (p Policy) missing(priorDecision, newContext string, recommends []string, questions, label bool) []string {
 	out := []string{}
-	badPrior := empty(priorDecision) && normalized(priorDecision) != "none"
-	badChange := empty(newContext) || repeats(newContext, priorDecision)
+	badPrior := isNoSubstanceContext(priorDecision) && !noHistory(priorDecision)
+	badChange := invalidContext(priorDecision, newContext)
 	if badPrior {
 		out = append(out, `prior_decision (the owner's earlier decision or position and its date; say "none" or "not previously discussed" when there is none)`)
 	}
@@ -158,7 +167,7 @@ func (p Policy) missing(priorDecision, newContext string, recommends []string, q
 		out = out[:0]
 	}
 	for i, recommend := range recommends {
-		if !empty(recommend) {
+		if !isPlaceholder(recommend) {
 			continue
 		}
 		field := "recommend"

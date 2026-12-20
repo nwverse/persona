@@ -22,9 +22,29 @@ func normalized(s string) string {
 	}, s)
 }
 
-func empty(s string) bool {
+// Decision labels can legitimately choose no change. Only meta-placeholders
+// are invalid in choices, titles, outcomes and recommendations.
+func isPlaceholder(s string) bool {
 	switch normalized(s) {
-	case "", "none", "na", "null", "nil", "nothing", "tbd", "todo", "placeholder", "notapplicable", "nochange", "nochanges", "sameasbefore", "unknown":
+	case "", "na", "null", "nil", "tbd", "todo", "placeholder", "notapplicable",
+		"暂无", "待定", "不适用", "待补充", "略": // i18n-ignore: input placeholder vocabulary
+		return true
+	}
+	return false
+}
+
+func isNoSubstanceContext(s string) bool {
+	switch normalized(s) {
+	case "none", "nothing", "nochange", "nochanges", "sameasbefore", "unknown",
+		"无", "无变化", "没有变化", "同前", "同上", "未知": // i18n-ignore: unchanged context vocabulary
+		return true
+	}
+	return isPlaceholder(s)
+}
+
+func noHistory(s string) bool {
+	switch normalized(s) {
+	case "none", "无", "未讨论过", "无此前决定": // i18n-ignore: explicit absence of prior decisions
 		return true
 	}
 	return false
@@ -43,14 +63,14 @@ func repeats(s string, titles ...string) bool {
 // Review preserves the headline-only form while checking any supplied reason.
 func (p Policy) Review(prior, changed, rec, headline, reason string, options []assistantwire.TodoDecisionOption) []string {
 	out := p.Missing(prior, changed, rec)
-	if repeats(changed, headline, reason) {
+	if !invalidContext(prior, changed) && repeats(changed, headline, reason) {
 		out = append(out, "new_context (describe a change beyond the question)")
 	}
-	if reason != "" && empty(reason) || headline != "" && empty(headline) {
+	if reason != "" && isPlaceholder(reason) || headline != "" && isPlaceholder(headline) {
 		out = append(out, "headline or reason (state the decision in words)")
 	}
 	for _, o := range options {
-		if empty(o.Label) || o.LeadsTo != "" && empty(o.LeadsTo) {
+		if isPlaceholder(o.Label) || o.LeadsTo != "" && isPlaceholder(o.LeadsTo) {
 			out = append(out, "options (give meaningful labels and outcomes)")
 			break
 		}
@@ -172,31 +192,88 @@ func (b *Book) End(id string, withdraw bool, now time.Time) {
 	}
 	if withdraw {
 		delete(b.cards, id)
-		return
+	} else {
+		e.closed = now
+		b.cards[id] = e
 	}
-	e.closed = now
-	b.cards[id] = e
+	b.prune(now)
+}
+
+// Closed asks are process-local. Pending asynchronous asks are restored from
+// their durable records and never compete for the closed-card allowance.
+const closedLimit = 256
+
+func (b *Book) prune(now time.Time) {
+	var oldest string
+	var at time.Time
+	count := 0
+	for id, e := range b.cards {
+		if e.closed.IsZero() {
+			continue
+		}
+		if now.Sub(e.closed) >= cooldown {
+			delete(b.cards, id)
+			continue
+		}
+		count++
+		if at.IsZero() || e.closed.Before(at) || e.closed.Equal(at) && id < oldest {
+			oldest, at = id, e.closed
+		}
+	}
+	// Each End can add at most one closed card.
+	if count > closedLimit {
+		delete(b.cards, oldest)
+	}
+}
+
+// Round distinguishes a decision returned for clarification from an answer.
+type Round struct {
+	key                                       string
+	at, closed                                time.Time
+	decision, withdrawn, returned, explaining bool
+}
+
+func ReviewRound(key string, at, answered, recheck, restate time.Time, response string, decision, withdrawn bool) Round {
+	return Round{
+		key: key, at: at, closed: answered, decision: decision, withdrawn: withdrawn,
+		returned:   response == "" && (!recheck.IsZero() || !restate.IsZero()),
+		explaining: response == "explain_first",
+	}
 }
 
 // History walks the bounded review ledger newest first. The next review's
 // timestamp closes a superseded round when no explicit answer was recorded.
-func (i Intent) History(n int, pending bool, now time.Time, read func(int) (string, time.Time, time.Time, bool)) error {
+func (i Intent) History(n int, pending bool, now time.Time, read func(int) Round) error {
 	var next time.Time
+	skip := false
 	for j := n - 1; j >= 0; j-- {
-		key, at, closed, withdrawn := read(j)
-		if withdrawn {
-			return nil
+		r := read(j)
+		if r.withdrawn {
+			skip = true
 		}
-		if closed.IsZero() {
-			closed = next
+		if r.decision {
+			if skip || r.returned {
+				skip = false
+				if strings.HasPrefix(r.key, i.matter) {
+					return nil
+				}
+			} else {
+				closed := r.closed
+				if r.explaining && pending && j == n-1 {
+					closed = time.Time{}
+				}
+				if closed.IsZero() {
+					closed = next
+				}
+				if closed.IsZero() && !pending {
+					closed = r.at
+				}
+				if found, err := i.Previous(r.key, closed, now); found {
+					return err
+				}
+			}
 		}
-		if closed.IsZero() && !pending {
-			closed = at
-		}
-		if found, err := i.Previous(key, closed, now); found {
-			return err
-		}
-		next = at
+		next = r.at
 	}
 	return nil
 }
