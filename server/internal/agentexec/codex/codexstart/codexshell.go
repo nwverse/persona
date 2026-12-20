@@ -2,10 +2,6 @@ package codexstart
 
 import "runtime"
 
-// CodexShell runs the launcher with `codex` turned into `codex <its flags>
-// <sub> <ours>`: the launcher's function sets what it sets (env, -c
-// model_provider, -m ...) exactly as when it starts the TUI. Use alias-safe
-// definitions and calls: zsh expands aliases while parsing the script.
 // AssistantPathPrelude restores the managed command bin after shell startup
 // files, which may replace PATH. It is a no-op for ordinary Agent sessions.
 const AssistantPathPrelude = `if [[ -n "${PERSONA_ASSISTANT_BIN:-}" ]]; then
@@ -13,6 +9,10 @@ const AssistantPathPrelude = `if [[ -n "${PERSONA_ASSISTANT_BIN:-}" ]]; then
 fi
 `
 
+// CodexShell runs the launcher with `codex` turned into `codex <its flags>
+// <sub> <ours>`: the launcher's function sets what it sets (env, -c
+// model_provider, -m ...) exactly as when it starts the TUI. Use alias-safe
+// definitions and calls: zsh expands aliases while parsing the script.
 func CodexShell(launcher, sub string) string {
 	if runtime.GOOS == "windows" {
 		if sub != "" {
@@ -40,13 +40,17 @@ function command { if [[ "$1" == codex ]]; then shift; __persona_codex "$@"; els
 ` + launcher
 }
 
-// PowerShellCodexPrelude routes a Codex launcher through the model-source
-// binary on Windows, matching the POSIX wrapper above.
-const PowerShellCodexPrelude = `
+// PowerShellAssistantPathPrelude also applies to custom launchers that
+// manage their own Codex command and model routing.
+const PowerShellAssistantPathPrelude = `
 if ($env:PERSONA_ASSISTANT_BIN) {
   $env:PATH = "$env:PERSONA_ASSISTANT_BIN;$env:PATH"
 }
-if ($env:PERSONA_MODEL_SOURCE_BIN -and $env:PERSONA_MODEL_SOURCE_HOSTS) {
+`
+
+// PowerShellCodexPrelude routes a Codex launcher through the model-source
+// binary on Windows, matching the POSIX wrapper above.
+const PowerShellCodexPrelude = PowerShellAssistantPathPrelude + `if ($env:PERSONA_MODEL_SOURCE_BIN -and $env:PERSONA_MODEL_SOURCE_HOSTS) {
   $personaCodexCommand = Get-Command codex -ErrorAction SilentlyContinue
   if ($personaCodexCommand -and $personaCodexCommand.CommandType -eq 'Application') {
     function codex { & $env:PERSONA_MODEL_SOURCE_BIN model-source codex @args }

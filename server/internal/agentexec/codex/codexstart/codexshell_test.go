@@ -16,3 +16,11 @@ func TestCodexShellRestoresAssistantBinAfterStartupFiles(t *testing.T) {
 		t.Fatalf("Codex shell does not restore the assistant bin:\n%s", script)
 	}
 }
+
+func TestPowerShellAssistantRestoresPathBeforeModelRouting(t *testing.T) {
+	if !strings.Contains(PowerShellAssistantPathPrelude, `$env:PATH = "$env:PERSONA_ASSISTANT_BIN;$env:PATH"`) ||
+		!strings.HasPrefix(PowerShellCodexPrelude, PowerShellAssistantPathPrelude) ||
+		strings.Contains(PowerShellAssistantPathPrelude, "function codex") {
+		t.Fatal("custom and managed launchers must restore PATH independently of model routing")
+	}
+}

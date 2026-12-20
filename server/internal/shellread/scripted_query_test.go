@@ -23,6 +23,36 @@ func TestScriptedReadOnlyQuery(t *testing.T) {
 		{"split string wrapper", `env -S 'ol GET "/messages/$id"'`, true},
 		{"command substitution context", `printf '%s' "$(ol GET /me)"`, true},
 
+		{"literal bash", `bash -c 'ol GET /me'`, true},
+		{"literal sh", `sh -c 'ol GET /me'`, true},
+		{"literal eval", `eval 'ol GET /me'`, true},
+		{"literal split", `env -S 'ol GET /me'`, true},
+		{"split trailing body", `env -S 'ol GET /me' -s payload`, false},
+		{"env shell", `env bash -c 'ol GET "/items/$id"'`, true},
+		{"stacked wrappers", `command timeout 5 env sh -c 'ol HEAD /me'`, true},
+		{"unrelated shell", `bash -c 'echo hi'; ol GET /me`, false},
+		{"wrapped write", `ol GET "/items/$id"; env bash -c 'rm -rf /'`, false},
+		{"wrapped sink", `ol GET /me | env bash`, false},
+		{"timeout write", `ol GET "/items/$id"; timeout 5 sh -c 'touch marker'`, false},
+		{"while read", `while read -r id; do ol GET "/items/$id"; done`, true},
+		{"while condition", `while [ "$i" -lt 3 ]; do ol HEAD /me; ((i++)); done`, true},
+		{"while mutation", `while read -r id; do ol GET "/items/$id"; touch marker; done`, false},
+		{"valued options", `ol GET -m 3 -H "accept: text/plain" "/items/$id" --url-query page=1 --request GET`, true},
+		{"long options", `ol HEAD "/items/$id" --max-time=1 --header "accept: text/plain" -XHEAD`, true},
+		{"unknown method first", `METHOD=POST; $OL "$METHOD" /messages && ol GET "/items/$id"`, false},
+		{"unknown method last", `ol GET "/items/$id" && ol "$METHOD" /messages`, false},
+		{"missing method", `ol && ol GET "/items/$id"`, false},
+		{"missing path", `ol HEAD && ol GET "/items/$id"`, false},
+		{"body after flag", `ol GET "/items/$id" -s '{"x":1}'`, false},
+		{"variable body", `ol GET "/items/$id" "$BODY"`, false},
+		{"plain body", `ol GET "/items/$id" --max-time 1 payload`, false},
+		{"sort output", `ol GET "/items/$id" | sort -o result`, false},
+		{"sort combined output", `ol GET "/items/$id" | sort -roresult`, false},
+		{"sort long output", `ol GET "/items/$id" | sort --output=result`, false},
+		{"sort program", `ol GET "/items/$id" | sort --compress-program=gzip`, false},
+		{"sort read", `ol GET "/items/$id" | sort -r`, true},
+		{"sed write", `ol GET "/items/$id" | sed -n 'w result'`, false},
+		{"awk write", `ol GET "/items/$id" | awk '{print > "result"}'`, false},
 		{"literal get", `ol GET /me`, false},
 		{"literal head", `/usr/local/bin/ol HEAD /me`, false},
 		{"literal get with filters", `ol GET /me | jq -r '.items[] | .id' | head -20 | grep id`, false},
@@ -56,5 +86,16 @@ func TestScriptedReadOnlyQuery(t *testing.T) {
 				t.Fatalf("ScriptedReadOnlyQuery(%q) = %v, want %v", tc.command, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestScriptedQueryCommandVariableMatchesConfiguredName(t *testing.T) {
+	for _, line := range []string{`$EX GET /me`, `${EX_BIN} HEAD /me`, `$MY_EX GET /me`} {
+		if !ScriptedReadOnlyQuery(line, "ex") || ScriptedReadOnlyQuery(line, "ol") {
+			t.Errorf("wrong command match for %q", line)
+		}
+	}
+	if ScriptedReadOnlyQuery(`$OL GET /me`, "ex") {
+		t.Error("unrelated command variable matched")
 	}
 }

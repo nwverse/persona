@@ -15,34 +15,67 @@ func GateScript(cwd, mainCwd, userDir, script string) string {
 	if script == "" || filepath.IsAbs(filepath.FromSlash(script)) {
 		return ""
 	}
-	var roots []string
-	if cwd != "" {
-		roots = append(roots, filepath.Join(cwd, ".agents", "skills"), filepath.Join(cwd, ".claude", "skills"))
+	var roots, trustedRealRoots []string
+	addViews := func(dir string) {
+		if dir == "" {
+			return
+		}
+		base, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return
+		}
+		for _, view := range []string{".agents", ".claude"} {
+			root := filepath.Join(base, view, "skills")
+			real, err := filepath.EvalSymlinks(root)
+			if err != nil {
+				continue
+			}
+			roots = append(roots, root)
+			// A linked view may point into another trusted skill tree, but
+			// replacing the view itself must not create a new trusted root.
+			if real == root {
+				trustedRealRoots = append(trustedRealRoots, real)
+			}
+		}
 	}
-	roots = append(roots, userDir)
-	if mainCwd != "" {
-		roots = append(roots, filepath.Join(mainCwd, ".agents", "skills"), filepath.Join(mainCwd, ".claude", "skills"))
+	addViews(cwd)
+	if userDir != "" {
+		if real, err := filepath.EvalSymlinks(userDir); err == nil {
+			roots = append(roots, real)
+			trustedRealRoots = append(trustedRealRoots, real)
+		}
 	}
+	addViews(mainCwd)
 	for _, root := range roots {
-		if path := skillScriptIn(root, script); path != "" {
+		if path := skillScriptIn(root, script, trustedRealRoots); path != "" {
 			return path
 		}
 	}
 	return ""
 }
 
-func skillScriptIn(root, script string) string {
-	if root == "" {
-		return ""
-	}
-	root = filepath.Clean(root)
-	path := filepath.Clean(filepath.Join(root, filepath.FromSlash(script)))
-	if path != root && !strings.HasPrefix(path, root+string(os.PathSeparator)) {
+func belowSkillRoot(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func skillScriptIn(root, script string, trustedRealRoots []string) string {
+	path := filepath.Join(root, filepath.FromSlash(script))
+	if !belowSkillRoot(root, path) {
 		return ""
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
+	if err != nil || !info.Mode().IsRegular() {
 		return ""
 	}
-	return path
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return ""
+	}
+	for _, trusted := range trustedRealRoots {
+		if belowSkillRoot(trusted, real) {
+			return real
+		}
+	}
+	return ""
 }

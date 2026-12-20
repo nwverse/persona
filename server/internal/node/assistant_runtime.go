@@ -1314,7 +1314,7 @@ func (n *Node) gateTools() []proto.Tool {
 		if g.Tool == nil || g.Tool.Name == "" {
 			continue
 		}
-		if !fileExists(filepath.Join(assistantskills.UserDir(), filepath.FromSlash(g.Script))) && n.gateScript(identity.AssistantDir(n.home), &g) == "" {
+		if n.gateScript(identity.AssistantDir(n.home), &g) == "" {
 			continue
 		}
 		out = append(out, proto.Tool{Name: g.Tool.Name, Description: g.Tool.Description, InputSchema: gateToolSchema(g),

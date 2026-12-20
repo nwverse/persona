@@ -78,6 +78,7 @@ func TestMentionsGateWord(t *testing.T) {
 		{bash("o'p' vault list"), true},
 		{bash(`\o\p vault list`), true},
 		{bash("echo $(o'p' vault list)"), true},
+		{bash("echo OP"), false},
 		{bash("$OP vault list"), true},
 		{bash("${OP} vault list"), true},
 		{bash("$OL GET /me"), true},

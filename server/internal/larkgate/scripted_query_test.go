@@ -38,3 +38,31 @@ func TestScriptedQueryDenialScope(t *testing.T) {
 		})
 	}
 }
+
+func TestLiteralQueryPipelinesKeepReadDecision(t *testing.T) {
+	if IsLarkFilter([]string{"nl", "input.txt"}) {
+		t.Fatal("nl with a file operand is not a stdin filter")
+	}
+	cfg := olCfg()
+	cfg.Gates[0].Command = "ol"
+	for _, method := range []string{"GET", "HEAD"} {
+		for _, filter := range []string{`sed -n '1,20p'`, `awk '{print $1}'`, "cat", `yq '.items'`, "nl"} {
+			command := "ol " + method + " /me | " + filter
+			v := ClassifyLarkRelaxed(command, cfg.Gates, "", nil, nil, false)
+			if v.Other || v.Unknown || v.Unsure || v.Unparsed || v.Deny != "" || len(v.Unread) != 0 ||
+				len(v.Calls) != 1 || LarkDecision(cfg, v.Calls[0]) != "allow" ||
+				ScriptedQueryDenial(command, v, cfg, false, false, i18n.En) != "" {
+				t.Errorf("%s lost its static read decision: %+v", command, v)
+			}
+		}
+	}
+}
+
+func TestScriptedQueryRespectsCompleteVerdict(t *testing.T) {
+	cfg := olCfg()
+	cfg.Gates[0].Command = "ol"
+	v := ClassifyLarkRelaxed("ol GET /me", cfg.Gates, "", nil, nil, false)
+	if reason := ScriptedQueryDenial(`bash -c 'ol GET /me'`, v, cfg, false, false, i18n.En); reason != "" {
+		t.Fatalf("overrode a complete classification: %s", reason)
+	}
+}

@@ -11,7 +11,7 @@ import (
 func TestReadOnlyGateCommands(t *testing.T) {
 	root := t.TempDir()
 	gate := func(cmd string, args []string, _ string) (bool, bool) {
-		return cmd == "ol", slices.Equal(args, []string{"--help"}) || slices.Equal(args, []string{"GET", "/me"})
+		return cmd == "ol", slices.Equal(args, []string{"--help"}) || slices.Equal(args, []string{"GET", "/me"}) || slices.Equal(args, []string{"HEAD", "/me"})
 	}
 	for want, commands := range map[bool][]string{
 		true: {
@@ -20,6 +20,17 @@ func TestReadOnlyGateCommands(t *testing.T) {
 			`ol --help; tail -n 10 README.md`,
 			`ol --help; ls -R .`,
 			`ol --help; grep -r . .`,
+			`ol GET /me | sed -n '1,20p'`,
+			`ol GET /me | awk '{print $1}'`,
+			`ol GET /me | cat`,
+			`ol GET /me | yq '.items'`,
+			`ol GET /me | nl`,
+			`ol HEAD /me | sed -n '1,20p'`,
+			`ol HEAD /me | awk '{print $1}'`,
+			`ol HEAD /me | cat`,
+			`ol HEAD /me | yq '.items'`,
+			`ol HEAD /me | nl`,
+			`ol GET /me | rev`,
 			`ol GET /me | jq .error`,
 			`ol GET /me | jq .data.error`,
 			`ol GET /me | jq .data.env`,

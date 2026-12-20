@@ -16,13 +16,12 @@ var queryPipeFilters = map[string]bool{
 }
 
 var querySeparateCommands = map[string]bool{
-	"bash": true, "break": true, "builtin": true, "cd": true, "command": true,
-	"continue": true, "dash": true, "date": true, "dirname": true, "echo": true,
-	"else": true, "eval": true, "exit": true, "export": true, "false": true,
-	"fi": true, "for": true, "if": true, "ksh": true, "local": true, "nl": true,
-	"printf": true, "pwd": true, "readlink": true, "realpath": true, "return": true,
-	"seq": true, "set": true, "shift": true, "sh": true, "sleep": true, "test": true,
-	"then": true, "true": true, "type": true, "unset": true, "which": true, "zsh": true,
+	"break": true, "builtin": true, "cd": true, "command": true, "continue": true,
+	"date": true, "dirname": true, "echo": true, "else": true, "exit": true,
+	"export": true, "false": true, "fi": true, "for": true, "if": true, "local": true,
+	"nl": true, "printf": true, "pwd": true, "readlink": true, "realpath": true,
+	"return": true, "seq": true, "set": true, "shift": true, "sleep": true,
+	"test": true, "then": true, "true": true, "type": true, "unset": true, "which": true,
 }
 
 var queryMutatingCommands = map[string]bool{
@@ -180,12 +179,15 @@ func (s *queryScan) scanCall(call *syntax.CallExpr) {
 	inSubst := s.inside(s.subst, call.Pos())
 	pipe := s.pipeIndex(call.Pos())
 	inLoop := s.inside(s.loops, call.Pos())
-	if shell := canonicalBinary(values[0]); queryShellNames[shell] || shell == "eval" {
-		s.scanNestedShell(call, values, shell)
-		return
-	}
 	start, split, ok := commandStart(values)
 	if split != "" {
+		// env appends trailing arguments to the split command. They can
+		// supply a body or change the method outside the nested script.
+		last := values[len(values)-1]
+		if last != split && last != "--split-string="+split {
+			s.unsafe = true
+			return
+		}
 		s.mergeNested(split)
 		return
 	}
@@ -193,11 +195,22 @@ func (s *queryScan) scanCall(call *syntax.CallExpr) {
 		return
 	}
 	executable := values[start]
+	name := canonicalBinary(executable)
+	if shellCommands[name] || name == "eval" {
+		s.scanNestedShell(call.Args[start:], values[start:], name)
+		return
+	}
 	if s.isQueryCommand(executable, 0) {
 		s.scanQueryCall(call, values, start, inSubst || inLoop)
 		return
 	}
-	name := canonicalBinary(executable)
+	switch name {
+	case "sort", "uniq", "sed", "awk", "yq":
+		if !programReads(name, values[start+1:]) {
+			s.unsafe = true
+			return
+		}
+	}
 	if queryMutatingCommands[name] {
 		s.unsafe = true
 		return
@@ -206,12 +219,14 @@ func (s *queryScan) scanCall(call *syntax.CallExpr) {
 		return
 	}
 	if pipe >= 0 {
-		if !queryPipeFilters[name] || callHasExpansion(call) {
+		words := values[start:]
+		filter := queryPipeFilters[name] || StreamFilter(words) || YqQuery(words) || name == "nl" && len(words) == 1
+		if !filter || wordsHaveExpansion(call.Args) {
 			s.pipes[pipe].scripted = true
 		}
-		if name == "sed" && querySedWrites(values[start+1:]) {
-			s.unsafe = true
-		}
+		return
+	}
+	if inLoop && (name == "read" || name == "[") {
 		return
 	}
 	if !querySeparateCommands[name] && !queryPipeFilters[name] {
@@ -219,16 +234,12 @@ func (s *queryScan) scanCall(call *syntax.CallExpr) {
 	}
 }
 
-var queryShellNames = map[string]bool{
-	"bash": true, "dash": true, "ksh": true, "sh": true, "zsh": true,
-}
-
-func (s *queryScan) scanNestedShell(call *syntax.CallExpr, values []string, shell string) {
+func (s *queryScan) scanNestedShell(args []*syntax.Word, values []string, shell string) {
 	if shell == "eval" {
 		if len(values) < 2 {
 			return
 		}
-		if callHasExpansionFrom(call, 1) {
+		if wordsHaveExpansion(args[1:]) {
 			s.unsafe = true
 			return
 		}
@@ -245,7 +256,7 @@ func (s *queryScan) scanNestedShell(call *syntax.CallExpr, values []string, shel
 			s.unsafe = true
 			return
 		}
-		if i+1 < len(call.Args) && wordHasExpansion(call.Args[i+1]) {
+		if wordHasExpansion(args[i+1]) {
 			s.unsafe = true
 			return
 		}
@@ -259,35 +270,24 @@ func (s *queryScan) scanNestedShell(call *syntax.CallExpr, values []string, shel
 func (s *queryScan) mergeNested(script string) {
 	child := scanScriptedQuery(script, s.command, s.depth+1)
 	s.found = s.found || child.found
-	s.scripted = s.scripted || child.scripted
+	s.scripted = s.scripted || child.found
 	s.unsafe = s.unsafe || child.unsafe
 }
 
 func (s *queryScan) scanQueryCall(call *syntax.CallExpr, values []string, start int, scriptedContext bool) {
 	args := values[start+1:]
-	if len(args) == 0 {
-		return
-	}
-	method := strings.ToUpper(args[0])
-	if queryWriteMethods[method] {
+	if len(args) < 2 {
 		s.unsafe = true
 		return
 	}
-	if method != "GET" && method != "HEAD" || len(args) < 2 {
-		return
-	}
-	if queryWriteFlag(args[1:]) {
+	method := strings.ToUpper(args[0])
+	if (method != "GET" && method != "HEAD") || queryWriteFlag(args[1:]) {
 		s.unsafe = true
 		return
 	}
 	s.found = true
 	s.queryPipes = append(s.queryPipes, s.pipeIndices(call.Pos())...)
-	dynamic := scriptedContext || start > 0 && canonicalBinary(values[0]) == "xargs"
-	for i := range call.Args {
-		if wordHasExpansion(call.Args[i]) {
-			dynamic = true
-		}
-	}
+	dynamic := scriptedContext || start > 0 && canonicalBinary(values[0]) == "xargs" || wordsHaveExpansion(call.Args)
 	for _, assign := range call.Assigns {
 		if assign.Value != nil && wordHasExpansion(assign.Value) {
 			dynamic = true
@@ -298,21 +298,17 @@ func (s *queryScan) scanQueryCall(call *syntax.CallExpr, values []string, start 
 	}
 }
 
-var queryWriteMethods = map[string]bool{
-	"POST": true, "PUT": true, "PATCH": true, "DELETE": true,
-}
-
-var querySafeFlags = map[string]bool{
-	"-G": true, "--get": true,
-	"-i": true, "--include": true,
-	"-m": true, "--max-time": true,
-	"-s": true, "-S": true, "-f": true, "--fail": true, "--compressed": true,
-	"-H": true, "--header": true, "--url-query": true,
-}
-
+// A query has exactly one positional argument, the path. The next operand
+// is a request body even when options separate it from the path.
 func queryWriteFlag(args []string) bool {
-	for i, arg := range args {
+	havePath := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			if havePath {
+				return true
+			}
+			havePath = true
 			continue
 		}
 		name, value, inline := strings.Cut(arg, "=")
@@ -320,36 +316,29 @@ func queryWriteFlag(args []string) bool {
 			name, value, inline = "-X", arg[2:], true
 		}
 		switch name {
-		case "-X", "--request":
-			if !inline && i+1 < len(args) {
-				value = args[i+1]
-			}
-			method := strings.ToUpper(value)
-			if method != "GET" && method != "HEAD" {
+		case "-G", "--get", "-i", "--include", "-s", "-S", "-f", "--fail", "--compressed":
+			if inline {
 				return true
+			}
+		case "-m", "--max-time", "-H", "--header", "--url-query", "-X", "--request":
+			if !inline {
+				i++
+				if i >= len(args) {
+					return true
+				}
+				value = args[i]
+			}
+			if name == "-X" || name == "--request" {
+				method := strings.ToUpper(value)
+				if method != "GET" && method != "HEAD" {
+					return true
+				}
 			}
 		default:
-			if !querySafeFlags[name] {
-				return true
-			}
-		}
-	}
-	if len(args) > 1 {
-		body := args[1]
-		if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") || strings.HasPrefix(body, "@") {
 			return true
 		}
 	}
-	return false
-}
-
-func querySedWrites(args []string) bool {
-	for _, arg := range args {
-		if arg == "-i" || arg == "--in-place" || strings.HasPrefix(arg, "-i") && len(arg) > 2 {
-			return true
-		}
-	}
-	return false
+	return !havePath
 }
 
 func (s *queryScan) isQueryCommand(text string, depth int) bool {
@@ -365,7 +354,8 @@ func (s *queryScan) isQueryCommand(text string, depth int) bool {
 			return true
 		}
 		upper := strings.ToUpper(name)
-		return upper == "OL" || strings.HasPrefix(upper, "OL_") || strings.HasSuffix(upper, "_OL")
+		cmdUpper := strings.ToUpper(s.command)
+		return upper == cmdUpper || strings.HasPrefix(upper, cmdUpper+"_") || strings.HasSuffix(upper, "_"+cmdUpper)
 	}
 	return queryLookupCommand(text, s.command)
 }
@@ -413,13 +403,9 @@ func queryLookupCommand(text, command string) bool {
 	return canonicalBinary(fields[len(fields)-1]) == command
 }
 
-func callHasExpansion(call *syntax.CallExpr) bool {
-	return callHasExpansionFrom(call, 0)
-}
-
-func callHasExpansionFrom(call *syntax.CallExpr, start int) bool {
-	for i := start; i < len(call.Args); i++ {
-		if wordHasExpansion(call.Args[i]) {
+func wordsHaveExpansion(words []*syntax.Word) bool {
+	for _, word := range words {
+		if wordHasExpansion(word) {
 			return true
 		}
 	}

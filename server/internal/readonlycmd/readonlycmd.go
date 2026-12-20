@@ -53,22 +53,25 @@ func (policy scope) evaluatePaths(raw json.RawMessage, cwd string, external Exte
 	if shellread.PersonadJSONRPCBypass(line) {
 		return Verdict{Code: "deny_command_unproven", Subject: "personad"}
 	}
-	if shellread.ScriptedReadOnlyQuery(line, "ol") {
+	segments, ok := shellread.CheckedPipeline(line, stdinStage, check)
+	verdict := syntax
+	if ok {
+		// Node-local dispatch can propagate a validated literal `cd` through the
+		// ordered segments. Card/remote scopes (no local filesystem) keep the
+		// historical per-segment evaluation against the supplied cwd.
+		if policy.local() && containsCDSegment(segments) {
+			if result, handled := policy.evaluateCDChain(segments, line, cwd, external); handled {
+				return result
+			}
+		}
+		verdict = policy.evaluateSegments(segments, cwd, external)
+	}
+	// Refine generic failures only. An explicit policy denial keeps its reason.
+	if !verdict.Allowed && (verdict.Code == "deny_shell_syntax" || verdict.Code == "deny_command_unproven") &&
+		shellread.ScriptedReadOnlyQuery(line, "ol") {
 		return Verdict{Code: "deny_shell_syntax", Subject: "ol"}
 	}
-	segments, ok := shellread.CheckedPipeline(line, stdinStage, check)
-	if !ok {
-		return syntax
-	}
-	// Node-local dispatch can propagate a validated literal `cd` through the
-	// ordered segments. Card/remote scopes (no local filesystem) keep the
-	// historical per-segment evaluation against the supplied cwd.
-	if policy.local() && containsCDSegment(segments) {
-		if verdict, handled := policy.evaluateCDChain(segments, line, cwd, external); handled {
-			return verdict
-		}
-	}
-	return policy.evaluateSegments(segments, cwd, external)
+	return verdict
 }
 
 // evaluateSegments evaluates every flattened segment against one cwd.

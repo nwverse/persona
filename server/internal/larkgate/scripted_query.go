@@ -20,6 +20,11 @@ func ScriptedQueryDenial(command string, v LarkVerdict, cfg proto.AssistantLark,
 	if preserve || write || v.CliWrite || v.SuspectOutbound || v.ExecutableEnv || v.Deny != "" {
 		return ""
 	}
+	// A complete classification already has a policy decision, including
+	// literal queries piped through approved output filters.
+	if !v.Other && !v.Unsure && !v.Unknown && !v.Unparsed && len(v.Unread) == 0 {
+		return ""
+	}
 	if !shellread.ScriptedReadOnlyQuery(command, scriptedQueryCommand) {
 		return ""
 	}
