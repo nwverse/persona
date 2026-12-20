@@ -8264,17 +8264,16 @@ export class ClientModel {
           }
         }
       } else {
+        const kKind = this.knowledgeKind;
         const kSeq = kind === 'knowledge' ? ++this.knowledgeCacheSeq : 0;
-        const rows = kind === 'knowledge' ? await this.repo().knowledge(this.knowledgeKind) : await this.repo().inbox();
-        if (!this.owns(generation, scope) || this.resourceListSeq !== listSeq) return;
-        this.resourceRows = rows;
+        const rows = kind === 'knowledge' ? await this.repo().knowledge(kKind) : await this.repo().inbox();
         if (kind === 'knowledge') {
-          if (this.knowledgeCacheSeq === kSeq) {
-            this.knowledge = rows;
-            this.indexKnowledgeArchive(rows, this.knowledgeKind);
-            this.syncSelectedFromKnowledgeRows(rows);
-          }
-        } else this.inbox = rows;
+          this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kKind, kSeq);
+        }
+        if (!this.owns(generation, scope) || this.resourceListSeq !== listSeq) return;
+        if (kind === 'knowledge' && this.knowledgeKind !== kKind) return;
+        this.resourceRows = rows;
+        if (kind !== 'knowledge') this.inbox = rows;
       }
     } catch (error) { if (this.owns(generation, scope) && this.resourceListSeq === listSeq) this.failure(error as Error); }
     finally {
@@ -8312,15 +8311,24 @@ export class ClientModel {
     const matched = rows.find((item: ResourceRow) => item.key() === this.selected.key());
     if (matched) this.selected = matched;
   }
+  private commitUnfilteredKnowledgeSnapshot(
+    rows: ResourceRow[],
+    generation: number,
+    scope: string,
+    kind: string,
+    kSeq: number
+  ): boolean {
+    if (!this.owns(generation, scope) || this.knowledgeKind !== kind || this.knowledgeCacheSeq !== kSeq) return false;
+    this.knowledge = rows;
+    this.indexKnowledgeArchive(rows, kind);
+    this.syncSelectedFromKnowledgeRows(rows);
+    return true;
+  }
   private async refreshUnfilteredKnowledgeCache(generation: number, scope: string, target: string, kind: string): Promise<ResourceRow[]> {
     const kSeq = ++this.knowledgeCacheSeq;
     try {
       const rows = await this.repo().knowledge(kind);
-      if (!this.owns(generation, scope) || this.knowledgeKind !== kind || this.knowledgeCacheSeq !== kSeq) return [];
-      this.knowledge = rows;
-      this.indexKnowledgeArchive(rows, kind);
-      this.syncSelectedFromKnowledgeRows(rows);
-      return rows;
+      return this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kind, kSeq) ? rows : [];
     } catch (error) {
       if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error);
       return [];
@@ -9350,13 +9358,18 @@ export class ClientModel {
   async searchKnowledge(query: string): Promise<void> {
     const generation = this.generation, scope = this.scope(), kind = this.knowledgeKind;
     const listSeq = ++this.resourceListSeq;
+    const isUnfiltered = !query.trim();
+    const kSeq = isUnfiltered ? ++this.knowledgeCacheSeq : 0;
     this.activeResourceListKind = 'knowledge';
-    this.activeKnowledgeSearchQuery = query.trim() ? query : undefined;
+    this.activeKnowledgeSearchQuery = isUnfiltered ? undefined : query;
     try {
       const repo = this.repo(), rows = await repo.knowledge(kind, query);
+      if (isUnfiltered) {
+        this.commitUnfilteredKnowledgeSnapshot(rows, generation, scope, kind, kSeq);
+      }
       if (this.owns(generation, scope) && this.knowledgeKind === kind && this.resourceListSeq === listSeq) {
         this.resourceRows = rows;
-        this.indexKnowledgeArchive(rows, kind);
+        if (!isUnfiltered) this.indexKnowledgeArchive(rows, kind);
       }
     } catch (error) {
       if (this.owns(generation, scope) && this.knowledgeKind === kind && this.resourceListSeq === listSeq) this.failure(error as Error);

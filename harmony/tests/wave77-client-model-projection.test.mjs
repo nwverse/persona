@@ -2264,3 +2264,101 @@ test('P2-R17-01, P2-R17-02, P2-R17-03: saveKnowledge cross-view refresh, superse
     stopClientTimers(mDelCache);
   }
 });
+
+test('P2-R18-01 & P2-R18-02: clearing search updates unfiltered cache/selected and view switch never discards authoritative cache GET', async () => {
+  const makeK = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'knowledge');
+    r.manager = 'mgr-a';
+    return r;
+  };
+  const makeIn = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'inbox');
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // P2-R18-01: Hold post-save filtered GET, complete searchKnowledge('') with [New], release held filtered GET
+  const mClear = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    let saved = false;
+    let resolveFiltered;
+    let filteredCalls = 0;
+    mClear.repo = () => ({
+      save: async () => { saved = true; },
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          return new Promise((r) => { resolveFiltered = r; });
+        }
+        return Promise.resolve(saved ? [newK] : [oldK]);
+      }
+    });
+    await mClear.listResources('knowledge');
+    mClear.selected = oldK;
+    await mClear.searchKnowledge('Old');
+    const saveTask = mClear.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    // Clear search while post-save filtered GET is still held
+    await mClear.searchKnowledge('');
+    assert.equal(mClear.resourceRows[0]?.title, 'New', 'P2-R18-01: resourceRows updated by empty search');
+    assert.equal(mClear.knowledge[0]?.title, 'New', 'P2-R18-01: unfiltered knowledge cache updated by empty search');
+    assert.equal(mClear.selected.title, 'New', 'P2-R18-01: selected updated by empty search');
+
+    resolveFiltered([]);
+    assert.equal(await saveTask, true);
+    assert.equal(mClear.resourceRows[0]?.title, 'New', 'P2-R18-01: resourceRows stays New after superseded filtered GET resolves');
+    assert.equal(mClear.knowledge[0]?.title, 'New', 'P2-R18-01: knowledge stays New');
+    assert.equal(mClear.selected.title, 'New', 'P2-R18-01: selected stays New');
+  } finally {
+    stopClientTimers(mClear);
+  }
+
+  // P2-R18-02: A (bg cache kSeq=1) -> B (listResources knowledge kSeq=2) -> inbox completes -> B resolves [New] -> A resolves [Old]
+  const mThree = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    const in1 = makeIn('in-1', 'Inbox 1');
+    let saved = false;
+    let resolveA;
+    let resolveB;
+    let unfilteredCalls = 0;
+    mThree.repo = () => ({
+      save: async () => { saved = true; },
+      inbox: async () => [in1],
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) return Promise.resolve(saved ? [] : [oldK]);
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return new Promise((r) => { resolveA = r; }); // GET A (kSeq=1)
+        return new Promise((r) => { resolveB = r; }); // GET B (kSeq=2)
+      }
+    });
+    mThree.knowledge = [oldK];
+    mThree.selected = oldK;
+    await mThree.searchKnowledge('Old');
+    const saveTask = mThree.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const listBTask = mThree.listResources('knowledge');
+    await mThree.listResources('inbox');
+    assert.equal(mThree.resourceRows[0]?.id, 'in-1');
+
+    // Release GET B with [New] after inbox took foreground ownership
+    resolveB([newK]);
+    await listBTask;
+    assert.equal(mThree.resourceRows[0]?.id, 'in-1', 'P2-R18-02: inbox retains foreground resourceRows ownership');
+    assert.equal(mThree.knowledge[0]?.title, 'New', 'P2-R18-02: authoritative GET B still updates knowledge cache despite view switch');
+    assert.equal(mThree.selected.title, 'New', 'P2-R18-02: authoritative GET B still updates selected despite view switch');
+
+    // Release older GET A with stale [Old] -> fenced by knowledgeCacheSeq!
+    resolveA([oldK]);
+    assert.equal(await saveTask, true);
+    assert.equal(mThree.resourceRows[0]?.id, 'in-1', 'P2-R18-02: inbox remains foreground');
+    assert.equal(mThree.knowledge[0]?.title, 'New', 'P2-R18-02: stale GET A fenced by knowledgeCacheSeq');
+    assert.equal(mThree.selected.title, 'New', 'P2-R18-02: stale GET A cannot overwrite selected');
+  } finally {
+    stopClientTimers(mThree);
+  }
+});
