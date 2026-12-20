@@ -651,7 +651,49 @@ function startsWithClosingContextTagFor(raw: string, pos: number, tag: string): 
   return raw.startsWith(close, pos) && isContextTagBoundary(raw, pos + close.length);
 }
 
-function hasMatchingClosingContextTagAfter(raw: string, pos: number, tag: string): boolean {
+class ClosingContextTagIndex {
+  computed: boolean = false;
+  lastPersonaClose: number = -1;
+  lastJarvisClose: number = -1;
+  lastAnyClose: number = -1;
+}
+
+function ensureClosingContextTagIndex(raw: string, index: ClosingContextTagIndex): ClosingContextTagIndex {
+  if (index.computed) return index;
+  let scan = 0;
+  let lastPersona = -1;
+  let lastJarvis = -1;
+  let lastAny = -1;
+  while (scan < raw.length) {
+    const lt = raw.indexOf('<', scan);
+    if (lt < 0) break;
+    if (startsWithClosingContextTagFor(raw, lt, 'persona-context')) {
+      lastPersona = lt;
+      lastAny = lt;
+    } else if (startsWithClosingContextTagFor(raw, lt, 'jarvis-context')) {
+      lastJarvis = lt;
+      lastAny = lt;
+    }
+    scan = lt + 1;
+  }
+  index.computed = true;
+  index.lastPersonaClose = lastPersona;
+  index.lastJarvisClose = lastJarvis;
+  index.lastAnyClose = lastAny;
+  return index;
+}
+
+function hasMatchingClosingContextTagAfter(
+  raw: string,
+  pos: number,
+  tag: string,
+  closingIndex?: ClosingContextTagIndex
+): boolean {
+  if (closingIndex !== undefined) {
+    const idx = ensureClosingContextTagIndex(raw, closingIndex);
+    if (tag === 'persona-context') return idx.lastPersonaClose >= pos;
+    if (tag === 'jarvis-context') return idx.lastJarvisClose >= pos;
+  }
   let scan = pos;
   while (scan < raw.length) {
     const lt = raw.indexOf('<', scan);
@@ -662,7 +704,15 @@ function hasMatchingClosingContextTagAfter(raw: string, pos: number, tag: string
   return false;
 }
 
-function hasAnyClosingContextTagAfter(raw: string, pos: number): boolean {
+function hasAnyClosingContextTagAfter(
+  raw: string,
+  pos: number,
+  closingIndex?: ClosingContextTagIndex
+): boolean {
+  if (closingIndex !== undefined) {
+    const idx = ensureClosingContextTagIndex(raw, closingIndex);
+    return idx.lastAnyClose >= pos;
+  }
   let scan = pos;
   while (scan < raw.length) {
     const lt = raw.indexOf('<', scan);
@@ -691,7 +741,8 @@ function scanMalformedContextTagTail(
   entityAware: boolean = false,
   allowTrailingContainerAttrs: boolean = false,
   allowEntityDecode: boolean = true,
-  allowStolenQuote: boolean = true
+  allowStolenQuote: boolean = true,
+  closingIndex?: ClosingContextTagIndex
 ): ContextTagCandidateScan {
   let p = cursor;
   while (p < raw.length && isAsciiWhitespace(raw[p])) p++;
@@ -756,7 +807,8 @@ function scanMalformedContextTagTail(
                 quote,
                 allowEntityDecode,
                 entityAware,
-                true
+                true,
+                closingIndex
               )
             ) {
               return { forbidden: true };
@@ -951,9 +1003,9 @@ function scanMalformedContextTagTail(
       startsWithJsonBraceAfter(raw, closeAnglePos + 1) ||
       (sawMessageSourceComparison && sawBareAttrAfterExemptQuote) ||
       (sawExemptedComparisonQuote &&
-        (hasMatchingClosingContextTagAfter(raw, closeAnglePos + 1, tag) ||
+        (hasMatchingClosingContextTagAfter(raw, closeAnglePos + 1, tag, closingIndex) ||
           ((sawMessageSourceComparison || sawBareAttrAfterExemptQuote) &&
-            hasAnyClosingContextTagAfter(raw, closeAnglePos + 1)))))
+            hasAnyClosingContextTagAfter(raw, closeAnglePos + 1, closingIndex)))))
   ) {
     return { forbidden: true };
   }
@@ -974,7 +1026,8 @@ function scanInvisibleContextTagCandidateAt(
   entityAware: boolean = false,
   allowTrailingContainerAttrs: boolean = false,
   allowEntityDecode: boolean = true,
-  allowStolenQuote: boolean = true
+  allowStolenQuote: boolean = true,
+  closingIndex?: ClosingContextTagIndex
 ): ContextTagCandidateScan {
   if (pos >= raw.length || raw[pos] !== '<') return { forbidden: false };
   let i = pos + 1;
@@ -1044,7 +1097,8 @@ function scanInvisibleContextTagCandidateAt(
           entityAware,
           allowTrailingContainerAttrs,
           allowEntityDecode,
-          allowStolenQuote
+          allowStolenQuote,
+          closingIndex
         );
         if (tailScan.forbidden) return { forbidden: true };
         if (
@@ -1067,14 +1121,18 @@ function hasInvisibleContextTagCandidateAt(
   pos: number,
   atLeadingPos: boolean = false,
   entityAware: boolean = false,
-  allowTrailingContainerAttrs: boolean = false
+  allowTrailingContainerAttrs: boolean = false,
+  closingIndex?: ClosingContextTagIndex
 ): boolean {
   return scanInvisibleContextTagCandidateAt(
     raw,
     pos,
     atLeadingPos,
     entityAware,
-    allowTrailingContainerAttrs
+    allowTrailingContainerAttrs,
+    true,
+    true,
+    closingIndex
   ).forbidden;
 }
 
@@ -1279,6 +1337,7 @@ function isPlainLessThanProse(raw: string, pos: number): boolean {
 }
 
 function hasAnyContextTagToken(raw: string, offset: number): boolean {
+  const closingIndex = new ClosingContextTagIndex();
   let scan = offset;
   while (scan < raw.length) {
     const lt = raw.indexOf('<', scan);
@@ -1286,7 +1345,7 @@ function hasAnyContextTagToken(raw: string, offset: number): boolean {
     if (
       matchContextTagNameAt(raw, lt) ||
       startsWithClosingContextTagAt(raw, lt) ||
-      hasInvisibleContextTagCandidateAt(raw, lt)
+      hasInvisibleContextTagCandidateAt(raw, lt, false, false, false, closingIndex)
     ) {
       return true;
     }
@@ -1307,7 +1366,8 @@ function scanMarkupAtLt(
   allowEntityDecode: boolean,
   entityAwareRaw: boolean,
   allowTrailingContainerAttrs: boolean = false,
-  allowStolenQuote: boolean = true
+  allowStolenQuote: boolean = true,
+  closingIndex?: ClosingContextTagIndex
 ): MarkupAtLtScan {
   const cand = scanInvisibleContextTagCandidateAt(
     text,
@@ -1316,7 +1376,8 @@ function scanMarkupAtLt(
     entityAwareRaw,
     allowTrailingContainerAttrs,
     allowEntityDecode,
-    allowStolenQuote
+    allowStolenQuote,
+    closingIndex
   );
   if (cand.forbidden) return { forbidden: true, consumeEnd: 0 };
   if (cand.consumeEnd !== undefined && cand.consumeEnd > lt) {
@@ -1375,11 +1436,12 @@ function containsMessageSourceOrInvalidContextTag(
   allowEntityDecode: boolean = true,
   entityAwareRaw: boolean = false
 ): boolean {
+  const closingIndex = new ClosingContextTagIndex();
   let scan = 0;
   while (scan < text.length) {
     const lt = text.indexOf('<', scan);
     if (lt < 0) return false;
-    const scanRes = scanMarkupAtLt(text, lt, allowEntityDecode, entityAwareRaw);
+    const scanRes = scanMarkupAtLt(text, lt, allowEntityDecode, entityAwareRaw, false, true, closingIndex);
     if (scanRes.forbidden) return true;
     scan = scanRes.consumeEnd > lt ? scanRes.consumeEnd : lt + 1;
   }
@@ -1542,7 +1604,8 @@ function hasForbiddenStolenAttrSpan(
   targetQuote: string,
   allowEntityDecode: boolean,
   entityAwareRaw: boolean,
-  allowTrailingContainerAttrs: boolean
+  allowTrailingContainerAttrs: boolean,
+  closingIndex?: ClosingContextTagIndex
 ): boolean {
   const otherQuote = targetQuote === '"' ? "'" : '"';
   let p = fromPos;
@@ -1555,7 +1618,8 @@ function hasForbiddenStolenAttrSpan(
         allowEntityDecode,
         entityAwareRaw,
         allowTrailingContainerAttrs,
-        false
+        false,
+        closingIndex
       );
       if (scanRes.forbidden) return true;
       if (scanRes.protectedStart !== undefined && scanRes.protectedStart <= targetIdx) {
@@ -1659,7 +1723,8 @@ function hasForbiddenStolenQuoteAt(
   quote: string,
   allowEntityDecode: boolean,
   entityAwareRaw: boolean,
-  allowTrailingContainerAttrs: boolean
+  allowTrailingContainerAttrs: boolean,
+  closingIndex?: ClosingContextTagIndex
 ): boolean {
   const stolenStart = findTrailingAttrStartBeforeQuote(segment, operandStart, closeQ);
   if (stolenStart < 0) return false;
@@ -1672,7 +1737,8 @@ function hasForbiddenStolenQuoteAt(
     quote,
     allowEntityDecode,
     entityAwareRaw,
-    allowTrailingContainerAttrs
+    allowTrailingContainerAttrs,
+    closingIndex
   );
 }
 
@@ -1682,6 +1748,7 @@ function hasForbiddenContentInAttrBearingSegment(
   entityAwareRaw: boolean,
   allowTrailingContainerAttrs: boolean = false
 ): boolean {
+  const closingIndex = new ClosingContextTagIndex();
   let pos = 0;
   while (pos < segment.length) {
     if (segment[pos] === '<') {
@@ -1690,7 +1757,9 @@ function hasForbiddenContentInAttrBearingSegment(
         pos,
         allowEntityDecode,
         entityAwareRaw,
-        allowTrailingContainerAttrs
+        allowTrailingContainerAttrs,
+        true,
+        closingIndex
       );
       if (scanRes.forbidden) return true;
       pos = scanRes.consumeEnd > pos ? scanRes.consumeEnd : pos + 1;
@@ -1723,7 +1792,8 @@ function hasForbiddenContentInAttrBearingSegment(
               q,
               allowEntityDecode,
               entityAwareRaw,
-              allowTrailingContainerAttrs
+              allowTrailingContainerAttrs,
+              closingIndex
             )
           ) {
             return true;
@@ -1878,6 +1948,7 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
     return { status: 'invalid' };
   }
   const tagStack: string[] = [tag];
+  const bodyClosingIndex = new ClosingContextTagIndex();
   while (scan < raw.length) {
     const nextLt = raw.indexOf('<', scan);
     if (nextLt < 0) return { status: 'invalid' };
@@ -1918,7 +1989,9 @@ function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBl
       scan = nestedOpenEnd + 1;
       continue;
     }
-    if (hasInvisibleContextTagCandidateAt(raw, nextLt)) return { status: 'invalid' };
+    if (hasInvisibleContextTagCandidateAt(raw, nextLt, false, false, false, bodyClosingIndex)) {
+      return { status: 'invalid' };
+    }
     if (raw.startsWith('<!--', nextLt)) {
       const commentEnd = raw.indexOf('-->', nextLt + 4);
       if (commentEnd < 0) return { status: 'invalid' };
