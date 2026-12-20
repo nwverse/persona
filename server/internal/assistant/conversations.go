@@ -362,6 +362,8 @@ type relayState struct {
 	KeptNotes []keptwatch.Note `json:"kept_notes,omitempty"`
 	// SetupNotified records setup failure codes already reported once to the owner per conversation.
 	SetupNotified map[string][]string `json:"setup_notified,omitempty"`
+	// ConsumedConclusions durably remembers consumed routine_done OnceIDs when schedule marker persistence fails.
+	ConsumedConclusions map[string]time.Time `json:"consumed_conclusions,omitempty"`
 }
 type relayBook struct {
 	timingOverride  atomic.Pointer[relayTimings]
@@ -484,6 +486,7 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 				// Keep the ID an older manager may already have sent. New
 				q[i].OnceID = legacyRelayMsgID(to, q[i])
 			}
+			s.autonomyEngine().RestoreRelayMark(to, relayMsgID(to, q[i]), q[i].Text, q[i].source(), q[i].DeliveryQueued, q[i].TriedAt, q[i].DoubtedAt) // a restart's taint (autonomy/taint)
 		}
 		rs.Queue[to] = q
 	}
