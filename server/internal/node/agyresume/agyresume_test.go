@@ -1,0 +1,177 @@
+package agyresume
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+)
+
+func boolPtr(v bool) *bool { return &v }
+
+func row(status string, queued []string, caps *proto.SessionCapabilities) proto.Session {
+	if caps == nil {
+		caps = &proto.SessionCapabilities{QueueSendNow: boolPtr(true)}
+	}
+	return proto.Session{SessionID: "agy-11111111-2222-4333-8444-555555555555", Status: status, Queued: queued, Capabilities: caps}
+}
+
+func TestEvaluateGate(t *testing.T) {
+	q := []string{"queued"}
+	cases := []struct {
+		name  string
+		s     proto.Session
+		cause proto.StopCause
+		want  bool
+	}{
+		{"idle queued send-now", row(proto.StatusIdle, q, nil), "", true},
+		{"done queued send-now", row(proto.StatusDone, q, nil), "", true},
+		{"no queue", row(proto.StatusIdle, nil, nil), "", false},
+		{"working", row(proto.StatusWorking, q, nil), "", false},
+		{"blocked", row(proto.StatusBlocked, q, nil), "", false},
+		{"missing cap", row(proto.StatusIdle, q, &proto.SessionCapabilities{}), "", false},
+		{"cap false", row(proto.StatusIdle, q, &proto.SessionCapabilities{QueueSendNow: boolPtr(false)}), "", false},
+		{"cap user stop", row(proto.StatusOffline, q, &proto.SessionCapabilities{QueueSendNow: boolPtr(true), StopCause: proto.StopUser}), "", false},
+		{"state user stop", row(proto.StatusIdle, q, nil), proto.StopUser, false},
+		{"state exit stop", row(proto.StatusIdle, q, nil), proto.StopExit, false},
+		{"pending interaction", func() proto.Session {
+			s := row(proto.StatusIdle, q, nil)
+			s.PendingInteractions = 1
+			return s
+		}(), "", false},
+		{"needs you", func() proto.Session {
+			s := row(proto.StatusIdle, q, nil)
+			s.State = proto.StateNeedsYou
+			return s
+		}(), "", false},
+		{"inbox origin", func() proto.Session {
+			s := row(proto.StatusIdle, q, nil)
+			s.Origin = "inbox"
+			return s
+		}(), "", false},
+		{"archived", func() proto.Session {
+			s := row(proto.StatusIdle, q, nil)
+			s.Archived = true
+			return s
+		}(), "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Evaluate(tc.s, tc.cause); got != tc.want {
+				t.Fatalf("Evaluate = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestErrorCodeClassification(t *testing.T) {
+	if !Retryable("busy") || !Retryable("agy_prompt_busy") || !Retryable("runtime_away") {
+		t.Fatal("transient codes must be retryable")
+	}
+	if Retryable("queue_changed") || Retryable("echo_unconfirmed") || Retryable("") {
+		t.Fatal("review/drift codes must not be retryable")
+	}
+	if !Settled("") || !Settled("nothing_queued") || !Settled("no_sendable_head") {
+		t.Fatal("gone-queue codes must settle")
+	}
+	if Settled("queue_changed") {
+		t.Fatal("review barrier is not settled")
+	}
+	if got := ErrorCode(&rpc.Error{Code: "queue_changed"}); got != "queue_changed" {
+		t.Fatalf("ErrorCode = %q", got)
+	}
+	if got := ErrorCode(errors.New("plain")); got != "" {
+		t.Fatalf("plain error code = %q", got)
+	}
+}
+
+type fakeSender struct {
+	codes []string
+	calls int
+}
+
+func (f *fakeSender) send(_ string) error {
+	i := f.calls
+	f.calls++
+	if i >= len(f.codes) {
+		return nil
+	}
+	if f.codes[i] == "" {
+		return nil
+	}
+	return &rpc.Error{Code: f.codes[i]}
+}
+
+func newFastTracker(t *testing.T) (*Tracker, *fakeSender) {
+	t.Helper()
+	tr := NewTracker(Options{MaxAttempts: 3, Backoff: []time.Duration{time.Millisecond, time.Millisecond}})
+	return tr, &fakeSender{}
+}
+
+func waitCalls(t *testing.T, f *fakeSender, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for f.calls < want && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if f.calls < want {
+		t.Fatalf("send calls = %d, want %d", f.calls, want)
+	}
+}
+
+func TestObserveSendsOnceAndDedupes(t *testing.T) {
+	tr, sender := newFastTracker(t)
+	sender.codes = []string{""}
+	s := row(proto.StatusDone, []string{"queued"}, nil)
+	tr.Observe(7, []proto.Session{s}, nil, sender.send)
+	waitCalls(t, sender, 1)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for !tr.BlockingDone(7, s.SessionID) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	tr.Observe(7, []proto.Session{s}, nil, sender.send)
+	time.Sleep(50 * time.Millisecond)
+	if sender.calls != 1 {
+		t.Fatalf("send calls = %d, want exactly 1", sender.calls)
+	}
+}
+
+func (t *Tracker) BlockingDone(serial int, id string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st := t.m[Key(serial, id)]
+	return st != nil && st.done
+}
+
+func TestObserveRetriesTransientBusyAndParksReview(t *testing.T) {
+	tr, sender := newFastTracker(t)
+	sender.codes = []string{"busy", "", ""}
+	s := row(proto.StatusDone, []string{"queued"}, nil)
+	tr.Observe(1, []proto.Session{s}, nil, sender.send)
+	waitCalls(t, sender, 2)
+
+	tr2, review := newFastTracker(t)
+	review.codes = []string{"queue_changed"}
+	tr2.Observe(2, []proto.Session{s}, nil, review.send)
+	waitCalls(t, review, 1)
+	time.Sleep(50 * time.Millisecond)
+	if review.calls != 1 {
+		t.Fatalf("review gate retried %d times", review.calls)
+	}
+	if !tr2.Blocked(2, s.SessionID) {
+		t.Fatal("review gate must be marked blocked")
+	}
+}
+
+func TestForgetSerial(t *testing.T) {
+	tr, sender := newFastTracker(t)
+	s := row(proto.StatusDone, []string{"queued"}, nil)
+	tr.Observe(9, []proto.Session{s}, nil, sender.send)
+	waitCalls(t, sender, 1)
+	tr.ForgetSerial(9)
+	if tr.Attempts(9, s.SessionID) != 0 {
+		t.Fatal("ForgetSerial must drop the connection's state")
+	}
+}

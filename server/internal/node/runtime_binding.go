@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/agyresume"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -287,6 +288,7 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 		}
 	}
 	n.observeAgySessions(h, list)
+	n.agyResumeObserve(h, list)
 	for _, id := range moved {
 		n.transcriptMoved(h, id)
 	}
@@ -632,3 +634,17 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 }
 
 // pkgHash is the start of a package hash for the log; "none" for a runtime that has no package hash.
+
+func (n *Node) agyResumeObserve(h *runtimeConn, l []proto.Session) {
+	if h.agent() != agyAgent || h.isDaemon() {
+		return
+	}
+	if n.agyResume == nil {
+		n.agyResume = agyresume.NewTracker(agyresume.DefaultOptions())
+	}
+	n.agyResume.Observe(h.serial, l, n.stopCause, func(id string) error {
+		p, _ := json.Marshal(map[string]any{"session_id": id})
+		_, e, _ := n.runtimeHandle(context.Background(), h, "session.queue.send_now", p)
+		return e
+	})
+}
