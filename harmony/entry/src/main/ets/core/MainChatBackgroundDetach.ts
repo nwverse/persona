@@ -1140,6 +1140,46 @@ function hasAnyContextTagToken(raw: string, offset: number): boolean {
   return false;
 }
 
+function tryScanMarkupAtLt(
+  text: string,
+  lt: number,
+  allowEntityDecode: boolean,
+  entityAwareRaw: boolean
+): number {
+  if (hasInvisibleContextTagCandidateAt(text, lt, false, entityAwareRaw)) return -1;
+  const openTag = matchContextTagNameAt(text, lt);
+  if (openTag) {
+    const attrStart = lt + 1 + openTag.length;
+    const openEnd = findClosingAngleQuoteAware(text, attrStart);
+    if (openEnd < 0) return -1;
+    const innerAttrs = text.slice(attrStart, openEnd);
+    if (classifyContextAttrs(innerAttrs) !== 'other-context') return -1;
+    if (containsMessageSourceOrInvalidContextTagInAttrs(innerAttrs, allowEntityDecode)) return -1;
+    return openEnd + 1;
+  }
+  if (text.startsWith('<?', lt)) {
+    const piEnd = text.indexOf('?>', lt + 2);
+    const segmentEnd = piEnd >= 0 ? piEnd : findTagTailEndQuoteAware(text, lt + 2);
+    const piBody = text.slice(lt + 2, segmentEnd);
+    if (hasForbiddenContentInAttrBearingSegment(piBody, allowEntityDecode, entityAwareRaw)) return -1;
+    return piEnd >= 0
+      ? piEnd + 2
+      : (segmentEnd < text.length && text[segmentEnd] === '>' ? segmentEnd + 1 : segmentEnd);
+  }
+  if (text.startsWith('</', lt)) {
+    const closeTailEnd = findTagTailEndQuoteAware(text, lt + 2);
+    const closeBody = text.slice(lt + 2, closeTailEnd);
+    if (hasForbiddenContentInAttrBearingSegment(closeBody, allowEntityDecode, entityAwareRaw)) return -1;
+    return closeTailEnd < text.length && text[closeTailEnd] === '>' ? closeTailEnd + 1 : closeTailEnd;
+  }
+  const otherTag = parseOtherOpeningTag(text, lt, allowEntityDecode, entityAwareRaw);
+  if (otherTag.status === 'forbidden-attr') return -1;
+  if ((otherTag.status === 'tag' || otherTag.status === 'invalid') && otherTag.end !== undefined) {
+    return otherTag.end;
+  }
+  return 0;
+}
+
 function containsMessageSourceOrInvalidContextTag(
   text: string,
   allowEntityDecode: boolean = true,
@@ -1149,40 +1189,9 @@ function containsMessageSourceOrInvalidContextTag(
   while (scan < text.length) {
     const lt = text.indexOf('<', scan);
     if (lt < 0) return false;
-    if (hasInvisibleContextTagCandidateAt(text, lt, false, entityAwareRaw)) return true;
-    const openTag = matchContextTagNameAt(text, lt);
-    if (openTag) {
-      const attrStart = lt + 1 + openTag.length;
-      const openEnd = findClosingAngleQuoteAware(text, attrStart);
-      if (openEnd < 0) return true;
-      const innerAttrs = text.slice(attrStart, openEnd);
-      if (classifyContextAttrs(innerAttrs) !== 'other-context') return true;
-      if (containsMessageSourceOrInvalidContextTagInAttrs(innerAttrs, allowEntityDecode)) return true;
-      scan = openEnd + 1;
-      continue;
-    }
-    if (text.startsWith('<?', lt)) {
-      const piEnd = text.indexOf('?>', lt + 2);
-      const segmentEnd = piEnd >= 0 ? piEnd : findTagTailEndQuoteAware(text, lt + 2);
-      const piBody = text.slice(lt + 2, segmentEnd);
-      if (hasForbiddenContentInAttrBearingSegment(piBody, allowEntityDecode, entityAwareRaw)) return true;
-      scan = piEnd >= 0 ? piEnd + 2 : (segmentEnd < text.length && text[segmentEnd] === '>' ? segmentEnd + 1 : segmentEnd);
-      continue;
-    }
-    if (text.startsWith('</', lt)) {
-      const closeTailEnd = findTagTailEndQuoteAware(text, lt + 2);
-      const closeBody = text.slice(lt + 2, closeTailEnd);
-      if (hasForbiddenContentInAttrBearingSegment(closeBody, allowEntityDecode, entityAwareRaw)) return true;
-      scan = closeTailEnd < text.length && text[closeTailEnd] === '>' ? closeTailEnd + 1 : closeTailEnd;
-      continue;
-    }
-    const otherTag = parseOtherOpeningTag(text, lt, allowEntityDecode, entityAwareRaw);
-    if (otherTag.status === 'forbidden-attr') return true;
-    if ((otherTag.status === 'tag' || otherTag.status === 'invalid') && otherTag.end !== undefined) {
-      scan = otherTag.end;
-      continue;
-    }
-    scan = lt + 1;
+    const next = tryScanMarkupAtLt(text, lt, allowEntityDecode, entityAwareRaw);
+    if (next < 0) return true;
+    scan = next > lt ? next : lt + 1;
   }
   return false;
 }
@@ -1223,26 +1232,24 @@ function hasForbiddenContentInAttrBearingSegment(
   allowEntityDecode: boolean,
   entityAwareRaw: boolean
 ): boolean {
-  const re = new RegExp(CONTEXT_ATTR_TOKEN_RE.source, 'g');
-  let prevEnd = 0;
-  let match: RegExpExecArray | null = re.exec(segment);
-  while (match !== null) {
-    if (match.index > prevEnd) {
-      const between = segment.slice(prevEnd, match.index);
-      if (containsMessageSourceOrInvalidContextTag(between, allowEntityDecode, entityAwareRaw)) {
-        return true;
-      }
+  const attrRe = new RegExp(CONTEXT_ATTR_TOKEN_RE.source, 'y');
+  let pos = 0;
+  while (pos < segment.length) {
+    if (segment[pos] === '<') {
+      const next = tryScanMarkupAtLt(segment, pos, allowEntityDecode, entityAwareRaw);
+      if (next < 0) return true;
+      pos = next > pos ? next : pos + 1;
+      continue;
     }
-    const value = match[2] !== undefined ? match[2] : match[3];
-    if (inspectAttributeValueForForbiddenTag(value, allowEntityDecode)) return true;
-    prevEnd = re.lastIndex;
-    match = re.exec(segment);
-  }
-  if (prevEnd < segment.length) {
-    const tail = segment.slice(prevEnd);
-    if (containsMessageSourceOrInvalidContextTag(tail, allowEntityDecode, entityAwareRaw)) {
-      return true;
+    attrRe.lastIndex = pos;
+    const match = attrRe.exec(segment);
+    if (match) {
+      const value = match[2] !== undefined ? match[2] : match[3];
+      if (inspectAttributeValueForForbiddenTag(value, allowEntityDecode)) return true;
+      pos = attrRe.lastIndex;
+      continue;
     }
+    pos++;
   }
   return false;
 }
