@@ -44,6 +44,25 @@ func TestImportedMinutesPrecision(t *testing.T) {
 			if recordingwire.InMatchWindow(r, at) || len(e.RecordingsAt(KindMeeting, "other")) != 0 || len(e.RecordingsAt(KindMeeting, "linked")) != 1 {
 				t.Fatal("expected only the explicit link")
 			}
+			checkRank := func(want time.Time) {
+				t.Helper()
+				report := e.searchTieredScoped("weekly", KindRecording, false, 10, nil)
+				if len(report.Hits) == 0 {
+					t.Fatal("missing recording search hits")
+				}
+				for _, hit := range report.Hits {
+					if !hit.Recency.Equal(want) {
+						t.Errorf("search rank for %s = %v, want %v", hit.Path, hit.Recency, want)
+					}
+				}
+			}
+			checkRank(start)
+			tierWrite(t, e.Store.Dir, "chats/example/messages/"+day+".md", "- 10:00 Weekly sync")
+			tierWrite(t, e.Store.Dir, "chats/example/messages/2026-12-09.md", "- 16:00 Weekly sync")
+			chats := e.searchTieredScoped("weekly", KindChat, true, 1, nil)
+			if len(chats.Hits) != 1 || !chats.Hits[0].Recency.Equal(start) {
+				t.Fatalf("chat and recording ranked on different days: %+v", chats.Hits)
+			}
 			en := recordingEntry(r)
 			if !e.EntryInRange(en, false, start, end) || e.EntryInRange(en, false, start.AddDate(0, 0, -1), start) ||
 				e.EntryInRange(en, false, at, at.Add(27*time.Minute)) || e.EntryInRange(en, false, start, start.Add(time.Hour)) ||
@@ -113,6 +132,7 @@ func TestImportedMinutesPrecision(t *testing.T) {
 					!e.EntryInRange(recordingEntry(r), false, w.StartedAt, w.StartedAt.Add(time.Minute)) {
 					t.Fatalf("lost precise start: %+v", r)
 				}
+				checkRank(w.StartedAt)
 				m, err := e.Store.ReadMinutes(id)
 				if err != nil || !m.Start.Equal(w.StartedAt) || !strings.HasPrefix(m.When, w.StartedAt.In(zone).Format("2006-01-02 15:04")) {
 					t.Fatalf("timed minutes: %+v, %v", m, err)
