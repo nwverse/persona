@@ -87,20 +87,8 @@ UI_GUARDS = {
     "scripts/operations/pr_watch_verify.py", "scripts/operations/pr_watch_review.py",
     ".github/workflows/ui-governance.yml", ".claude/skills/pr-review-merge-loop/SKILL.md",
     "spec/ui-governance/slots.json", "spec/ui-governance/page-exemptions.json",
-    # Step 3a (#36134) disconnects the approved-defaults runtime but keeps the path guarded and the file present so
-    # the frozen merge-base checker stays green; Step 3b deletes the file and retires this literal together with the
-    # RETIRED_GUARD_PATHS mechanism once the 3a checker is the trusted base.
-    "spec/ui-governance/approved-defaults.json",
     "spec/ui-governance/parent-gates.json", "spec/ui-governance/region-budgets.json",
 }
-# Forward-only retirement mechanism for #36134 Step 3b. The two transitional paths are still present and disconnected
-# in Step 3a, but naming them here lets the checker that lands in 3a recognize their exact one-time deletion in the
-# follow-up instead of reporting a guard/config removal. It exempts only these two exact paths and narrows nothing else;
-# the missing-check and integrity loops both consult it.
-RETIRED_GUARD_PATHS = frozenset({
-    "spec/ui-governance/approved-defaults.json",
-    "scripts/ci/ui_governance/approvals.py",
-})
 
 
 class CheckError(Exception):
@@ -834,9 +822,8 @@ def ui_placement_failures(change, *, migrating=False):
         raise CheckError(f"{baseline}: missing base UI placement configuration; restore it and retry")
     config = ui_merged(change, {baseline} | guards)
     missing = [path for path, data in config.items()
-               if path not in RETIRED_GUARD_PATHS
-               and (data is None or not data.strip()
-                    or (change.head, path) in change.repo.symlinks)]
+               if data is None or not data.strip()
+               or (change.head, path) in change.repo.symlinks]
     if missing:
         return [f"{path}: the merge removes UI placement configuration or a guard" for path in missing], []
     try:
@@ -849,10 +836,7 @@ def ui_placement_failures(change, *, migrating=False):
             candidate_budget_rows = budgets.parse(config[budgets.PATH])
             for line in budgets.changes(base_budget_rows, candidate_budget_rows):
                 print("Core UI Governance: " + line)
-        # Retired guard files are deleted in this change and have no head content to validate; the missing-check
-        # above already exempts them as the sanctioned one-time removal.
-        active_guards = guards - RETIRED_GUARD_PATHS
-        failures = [error for path in sorted(active_guards)
+        failures = [error for path in sorted(guards)
                     for error in integrity.failures(path, config[path], UI_GUARDS)]
         before = placement.parse_baseline(original[baseline])
         allowed = placement.parse_baseline(config[baseline])

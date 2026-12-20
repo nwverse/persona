@@ -2267,28 +2267,6 @@ class CoreUIGovernanceTests(CommandCase):
         self.assertIn("web:compact core/conversation.header: core/conversation.chat-width is newly supported", error)
         self.assertNotIn("web:regular", error)
 
-    def test_the_retired_approved_defaults_paths_can_be_removed(self):
-        # #36134 retires the frozen whitelist: deleting either exact retired guard path is the sanctioned one-time
-        # removal, not a "merge removes UI placement configuration or a guard" failure, and the integrity scan must
-        # not decode a blob the merge deleted.
-        retired_table = '{"status": "retired", "approved": []}'
-        retired_module = '"""Retired by #36134; parent gates and region budgets own these decisions."""\n'
-
-        def seed():
-            self.seed_parity()
-            self.seed_header()
-            self.seed_budget_manifest()
-            self.write("spec/ui-governance/approved-defaults.json", retired_table)
-            self.write("scripts/ci/ui_governance/approvals.py", retired_module)
-
-        self.on_main(seed)
-        self.git("merge", "-q", "main")
-        self.git("rm", "-q", "spec/ui-governance/approved-defaults.json",
-                 "scripts/ci/ui_governance/approvals.py")
-        self.commit("Retire the approved-defaults whitelist")
-        found, _ = self.placement_failures_direct()
-        self.assertEqual(found, "", found)
-
     GATE_FEATURES_BETA = (
         "features:\n"
         "  - id: gate_lab\n"
