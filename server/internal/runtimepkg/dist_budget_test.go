@@ -785,12 +785,15 @@ func TestDistBudget(t *testing.T) {
 	// Reporting Kiro session effort on rows and refusing mid-chat effort changes in `session.modes`
 	// (#35801 follow-up to #35841, `integrations/kiro/lib/runtime.js`) adds 71 B packed
 	// (537,702 B -> 537,773 B, exact measured size by CI on the PR merge ref).
+	// #35511 PR 2 adds the typed Antigravity send-now escape and the preserved
+	// FIFO queue-handoff decision to the packed runtime; the releasecheck
+	// generation path measures 538,009 B on Linux (537,773 B -> 538,009 B,
+	// +236 B). Raise the measured ceiling rather than weakening the gate.
 	// Mapping an older agy settings.json model label to the catalog ID it spells, and sending a settings model to ACP only
 	// once the catalog resolves it, on every entry including effort-only mode changes and their rollback, with the
 	// catalog's retry backoff lifted after a sign-in failure (#35881, `integrations/antigravity/{src,lib}/models.{ts,js}`
-	// and `lib/runtime.js`), adds 532 B packed (main measured 537,770 B at 9e44deb0fe, under its 537,773 B ceiling;
-	// 538,302 B with this change, exact measured size).
-	const budget = 538_302
+	// and `lib/runtime.js`), adds 532 B packed (main measured 538,009 B at d3def70937; 538,541 B with this change, exact measured size).
+	const budget = 538_541
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
