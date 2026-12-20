@@ -289,7 +289,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
           }
         }
       },
-      "description": "owner=card ID/needs_user. ready=PR. reply=lark-cli IDs. watch: read-only check, match_regex=Go RE2, match={{template "shared/watch_match" .}}. max_wait_s/stall_after_s: 0=4h/90m,-1=off"
+      "description": "owner=card ID/needs_user. ready=PR. wake_on. reply=lark-cli IDs. watch: read-only check, match_regex=Go RE2, match={{template "shared/watch_match" .}}. max_wait_s/stall_after_s: 0=4h/90m,-1=off"
     }
   }
 }
