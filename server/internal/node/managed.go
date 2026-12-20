@@ -23,8 +23,8 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelhttp"
-	"github.com/nwverse/persona/server/internal/node/agentlookup"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -364,9 +364,8 @@ func managedSettingsEnv(l proto.ManagedLauncher) map[string]string {
 	return unpinnedOutput(pinnedEnv(providerEnv(l, "", "", false)))
 }
 
-// agentExecutables is where the login shell found each CLI, and where it did not while the launcher list stands (#35407).
-// shellAgentPathFunc is shellAgentPath (a variable: tests count the login shells).
-var agentExecutables, shellAgentPathFunc = agentlookup.New(launcherListTTL, 15*time.Second), shellAgentPath
+// agentExecutables: where the login shell found each CLI, and did not (#35407); shellAgentPathFunc: a test hook.
+var agentExecutables, shellAgentPathFunc = launchhook.NewExecutableBook(launcherListTTL, launcherRetry, 15*time.Second), shellAgentPath
 
 // agentSystemDirs are the system-wide install directories agentExecutable and commonNodePaths look in (Homebrew,
 // /usr/local). A test that must not find the machine's own install points them elsewhere, as it does PATH and HOME.
@@ -428,8 +427,8 @@ func agentExecutable(bin string) (string, error) {
 	if p := agentExecutableOnDisk(bin); p != "" {
 		return p, nil
 	}
-	launcherCache.Lock() // a list read again (a refresh) or an extra PATH change looks in the login shell again
-	listed := agentlookup.ListedAs(launcherCache.generation, launcherCache.invalidated)
+	launcherCache.Lock() // a changed or refreshed list, or an extra PATH change, looks in the login shell again
+	listed := launchhook.ListedAs(launcherCache.lookups, launcherCache.invalidated)
 	launcherCache.Unlock()
 	if path := agentExecutables.Find(bin, listed, time.Now(), shellAgentPathFunc); path != "" {
 		return path, nil
@@ -444,26 +443,17 @@ func agentExecutable(bin string) (string, error) {
 	return "", fmt.Errorf("%s not found in PATH or the usual install locations (node service environment; add its bin directory to PATH and restart the node, or symlink into ~/.local/bin)", bin)
 }
 
-func shellAgentPath(ctx context.Context, bin string) string {
-	const begin, end = "\x01persona-agent-path-begin\x01", "\x01persona-agent-path-end\x01"
-	script := `if __persona_agent_path=$(builtin command -v ` + shellQuote(bin) + `); then
-  builtin printf '\001persona-agent-path-begin\001%s\001persona-agent-path-end\001' "$__persona_agent_path"
-fi`
+// shellAgentPath is where the login shell finds bin, settled when it ran the lookup to the end ("" then: no bin).
+func shellAgentPath(ctx context.Context, bin string) (string, bool) {
+	quoted := shellQuote(bin)
 	if runtime.GOOS == "windows" {
-		script = "$personaAgentPath = " + localCommandPath(bin) + "; [Console]::Out.Write(" +
-			powerShellQuote(begin) + " + $personaAgentPath + " + powerShellQuote(end) + ")"
+		quoted = powerShellQuote(bin)
 	}
-	out, err := launcherShellOutput(ctx, script)
+	out, err := launcherShellOutput(ctx, launchhook.AgentPathScript(runtime.GOOS == "windows", quoted))
 	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
-		return ""
+		return "", false // exited early or timed out: nothing is known
 	}
-	// An rc child can hold stdout open even when the lookup never ran. Require its completed result.
-	_, body, began := strings.Cut(string(out), begin)
-	path, _, ended := strings.Cut(body, end)
-	if !began || !ended || strings.ContainsAny(path, "\r\n") || !filepath.IsAbs(path) {
-		return ""
-	}
-	return path
+	return launchhook.ParseAgentPath(string(out))
 }
 
 func claudeExecutable() (string, error) { return agentExecutable("claude") }
@@ -601,7 +591,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		}
 		env = append(withoutEnv(os.Environ(), resp.Clear), resp.Env...)
 		// A proxy the shell still names that no longer answers would hold every request (deadproxy.go, #5953).
-		env = withoutDeadProxies(env, resp.Env, envValue(resp.Env, "ANTHROPIC_BASE_URL"),
+		env = netdiag.WithoutDeadProxies(env, resp.Env, envValue(resp.Env, "ANTHROPIC_BASE_URL"),
 			func(msg string) { fmt.Fprintf(os.Stderr, "personad launch %s: %s\n", name, msg) })
 		if os.Getenv("PERSONA_ASSISTANT") == "1" {
 			argv, env, err = applyCacheProxyNoProxy(argv, env, resp.Clear, resp.NoProxyMerge, nodeDir, os.Getenv)

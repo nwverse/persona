@@ -45,6 +45,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -142,7 +143,7 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	} else if aside {
 		ctx = asideSourceContext(ctx, call.SessionID, parent, call.Name, call.Arguments)
 		call.SessionID = parent
-		return s.Tool(ctx, call)
+		return s.logicalHistory().Tool(ctx, call)
 	}
 	call.Name = compat.MCPToolIdentity(call.Name)
 	scene, err := s.toolVisibilityRefusal(ctx, call.MachineID, call.SessionID, call.Name, true)
@@ -1446,7 +1447,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if dispatch.scratchWorkspace() && am.ID == machine && callerSpace == "" && identity.SpaceAt(a.Cwd) == "" {
 				target = machine
 			}
-			if ok, outcome, err := s.confirmOutboundTo(ctx, machine, self, target, "", false, name, a.Prompt, where+"\n\n"+a.Prompt, withoutSecretEnv(args)); err != nil {
+			if ok, outcome, err := s.confirmOutboundTo(ctx, machine, self, target, "", false, name, a.Prompt, where+"\n\n"+a.Prompt, sharedelegation.WithoutSecretEnv(args)); err != nil {
 				return "", err
 			} else if !ok {
 				return outboundNotDone(outcome, "The user declined on the phone: no agent was started.", "no agent was started"), nil
@@ -2422,8 +2423,8 @@ func (s *Service) callerSpaceKnown(ctx context.Context, machine, self string, no
 	}
 	if self != "" && machine != "" {
 		if c, ok := s.callerSpaceSession(ctx, machine, self); ok {
-			if notice && runSpace(c) == "" && s.isLogicalOfflineRow(c) {
-				return s.logicalRowSpace(ctx, c) // unknown without one
+			if notice && runSpace(c) == "" && s.logicalHistory().IsLogicalOfflineRow(c) {
+				return s.logicalHistory().LogicalRowSpace(ctx, c) // unknown without one
 			}
 			return runSpace(c), true // a space's subdirectories count for the tools' access boundary
 		}

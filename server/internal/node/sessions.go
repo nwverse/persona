@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -153,6 +154,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	cursorLinked := map[string]string{} // cursor-cli-<uuid> -> the pane row running it (cursor_pane.go)
 	livePanes := map[string]bool{}      // panes whose screens are read for a dialog
 	liveBusyAgy := map[string]bool{}
+	liveAgyPanes := map[string]bool{}
 	now := time.Now()
 	paneDeadline := now.Add(n.codexHomeListBudget())
 	// In id order, not the map's: the list is sorted by UpdatedAt with a stable sort, and rows that tie on it (live panes
@@ -498,6 +500,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 			if a.Agent == agyAgent {
 				conversation := agyConversations[id]
+				if s.Capabilities != nil && s.Capabilities.Send && n.runtimes.agyPaneRenameConn(conversation, n.agyRootKnownFor(conversation), n.agyDataRoot()) != nil {
+					s.Capabilities.Rename = proto.Bool(true)
+				}
 				u, readable := n.agyTranscriptMetaForList(conversation, pass)
 				if readable {
 					// A turn that ended with nothing after its input: the error agy showed only on its screen
@@ -536,6 +541,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				}
 				n.agyPaneControls(&s, id)
 				s.AutoDegraded = s.PermissionMode == proto.ModeBypass && n.autoDegradedOf(s.SessionID)
+				liveAgyPanes[a.PaneID] = true
 				n.agyPaneTitleIn(&s, conversation, pass) // its conversation's title, not the terminal's (agytitle.go)
 				if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
 					liveBusyAgy[a.PaneID] = true
@@ -567,6 +573,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 		}
 		n.decorateIn(&s, pass)
+		if a.Agent == agyAgent && (agyConversations[id] != "" || s.TitleManual) {
+			n.syncAgyHerdrTitle(id, a.PaneID, agyConversations[id], s)
+		}
 		// A node restart loses in-memory picks. Only a native model change in this
 		// terminal's rollout can supersede its launch choice, never a reply's model.
 		if s.Agent == "codex" && s.CodexRoute == codexRouteTerminal && s.RequestedModel != nil &&
@@ -729,6 +738,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	n.forgetDialogs(livePanes) // after every row that reads a pane's dialog, the tmux claudes' too
 	n.forgetAgyQueues(liveBusyAgy)
+	n.agyHerdrTitles.Prune(liveAgyPanes)
 	for _, s := range n.codexSessionsIn(seen, pass) {
 		out = append(out, s)
 	}
@@ -811,12 +821,12 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			_, live := agents[s.SessionID]
 			n.enrichListedWorkspace(s, live, func() {
 				s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
-				fillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
+				gitops.FillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
 				// Only a live pane agent can carry a stale start cwd: its row Cwd is the shell's directory, while a Bash
 				// `cd` moves the transcript's latest cwd. Offline/transcript/runtime rows already carry their latest cwd
 				// (#2368), so they need no current_* pass and must not pay a transcript lookup per row.
 				if a, live := agents[s.SessionID]; live {
-					fillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
+					gitops.FillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
 				}
 			})
 			s.CanFork = n.forkableIn(*s, pass) // "Branch to New Chat" (fork.go)
