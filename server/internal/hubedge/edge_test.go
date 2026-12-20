@@ -86,6 +86,7 @@ func fakeSlot(name string) int {
 	}
 	var busy atomic.Bool
 	s.SetIdle(func() bool { return !busy.Load() })
+	s.SetReleaseCheck(func() bool { return true })
 	var websockets sync.WaitGroup
 	srv := &http.Server{ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 		return context.WithValue(ctx, localKey{}, c.LocalAddr().String())

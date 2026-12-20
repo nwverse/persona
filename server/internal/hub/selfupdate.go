@@ -225,6 +225,7 @@ func newUpdater(h *Hub) *updater {
 	if h.slot != nil {
 		u.exec = u.slotExec
 		h.slot.SetIdle(u.canHandoverIdle)
+		h.slot.SetReleaseCheck(h.verifyIdleRelease)
 		u.handover = func(ctx context.Context, target string, build int64) error {
 			u.mu.Lock()
 			now := u.now

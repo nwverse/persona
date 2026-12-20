@@ -144,3 +144,26 @@ func TestCheckIdleIgnoresStaleSeqAndHandlesConfirmed(t *testing.T) {
 		t.Fatal("racing MsgConfirmed was dropped during checkIdle")
 	}
 }
+
+func TestSlotNeedsBothLocalAndNativeReleaseChecks(t *testing.T) {
+	s := &Slot{}
+	if s.idleForRelease() {
+		t.Fatal("no idle authority")
+	}
+	s.SetIdle(func() bool { return true })
+	if s.idleForRelease() {
+		t.Fatal("missing native check allowed release")
+	}
+	s.SetReleaseCheck(func() bool { return false })
+	if s.idleForRelease() {
+		t.Fatal("cached idle overruled a busy native task")
+	}
+	s.SetReleaseCheck(func() bool { return true })
+	if !s.idleForRelease() {
+		t.Fatal("positive proof not honored")
+	}
+	s.SetIdle(func() bool { return false })
+	if s.idleForRelease() {
+		t.Fatal("native idle overruled a busy local task")
+	}
+}

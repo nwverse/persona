@@ -16,6 +16,9 @@ import (
 func (n *Node) SetUpdater(updater *nodeupdate.Manager) { n.updater = updater }
 
 func (n *Node) handleUpdate(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	if method == nodeproto.MethodUpdateCheckIdle {
+		return n.checkSwitchIdle(ctx, params)
+	}
 	if method == nodeproto.MethodUpdateTriggerBundle {
 		return n.handleTriggerBundleUpdate(ctx, params)
 	}

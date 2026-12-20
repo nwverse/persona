@@ -18,6 +18,9 @@ const (
 // MethodConfigure hands startup settings or a partial update to the node.
 const MethodConfigure = "node.configure"
 
+// MethodUpdateCheckIdle verifies a planned handover, then redeems the node's short-lived proof.
+const MethodUpdateCheckIdle = "node.update.check_idle"
+
 // MethodUpdateTriggerBundle asks a bundle-managed macOS node to trigger its enclosing Persona Link.app updater.
 const MethodUpdateTriggerBundle = "node.update.trigger_bundle"
 
