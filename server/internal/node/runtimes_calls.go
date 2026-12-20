@@ -338,7 +338,7 @@ func (n *Node) resolveUnlistedDesktop(ctx context.Context, id string, multiOnly 
 			return nil, 0, 0, true, runtimeextras.ErrRuntimeQuarantined(peers[0].c.label())
 		}
 		if !multiOnly || (selected == nil && !peers[0].c.supportsProbeOwner()) {
-			memRev, err := n.runtimes.validateDesktopProbeSet(id, peers, peers[0].c, peers[0].gen, false)
+			memRev, err := n.runtimes.validateDesktopProbeSet(id, peers, peers[0].c, peers[0].gen, false, false)
 			if err != nil {
 				return nil, 0, 0, true, err
 			}
@@ -396,7 +396,7 @@ func (n *Node) resolveUnlistedDesktop(ctx context.Context, id string, multiOnly 
 	if len(verified) == 1 && unverified == 0 {
 		winner, winnerGen = verified[0].c, verified[0].gen
 	}
-	memRev, err := n.runtimes.validateDesktopProbeSet(id, peers, winner, winnerGen, len(verified) == 0 && unverified == 0)
+	memRev, err := n.runtimes.validateDesktopProbeSet(id, peers, winner, winnerGen, len(verified) == 0 && unverified == 0, winner != nil)
 	if err != nil {
 		return nil, 0, 0, true, err
 	}
@@ -782,13 +782,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			if r, ok := n.echoes.recordOwned(scopeKey, h.serial, expectGen, opts.ClientMsgID); ok && r.Line != "" && time.Since(r.SentAt) <= echoKeep {
 				return map[string]any{"ok": true}, nil, true
 			}
-			check := n.checkEcho(ctx, p.SessionID, opts.ClientMsgID)
+			check := n.checkEchoOwned(ctx, p.SessionID, opts.ClientMsgID, scopeKey, h.serial, expectGen)
 			switch check.state {
 			case proto.EchoSeen:
-				if !isDesktop && expectGen == 0 {
-					return map[string]any{"ok": true}, nil, true
-				}
-				return nil, echoUnconfirmed(), true
+				return map[string]any{"ok": true}, nil, true
 			case proto.EchoKnownUnseen:
 				retry, previous = &check.record, check.previous
 			default:
@@ -908,7 +905,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			}
 			if retry != nil {
 				// The turn may have changed while waiting for prior input.
-				check := n.readEcho(ctx, p.SessionID, opts.ClientMsgID)
+				check := n.readEchoOwned(ctx, p.SessionID, opts.ClientMsgID, scopeKey, h.serial, expectGen)
 				if check.state == proto.EchoSeen {
 					return nil
 				}

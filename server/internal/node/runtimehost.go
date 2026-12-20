@@ -764,7 +764,11 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	released := rh.reg.remove(h)
 	if binding := rh.hub.Snapshot(); binding.Current() {
 		if n := binding.Value(); n != nil {
-			if inv, ok := n.(interface{ purgeRuntimeTrackers(*runtimeConn, uint64) }); ok {
+			if inv, ok := n.(interface {
+				invalidateRuntimeConnFlights(*runtimeConn)
+				purgeRuntimeTrackers(*runtimeConn, uint64)
+			}); ok {
+				inv.invalidateRuntimeConnFlights(h)
 				inv.purgeRuntimeTrackers(h, math.MaxUint64)
 			}
 		}

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -3071,5 +3072,163 @@ func TestDesktopLifecycleR17Hardening(t *testing.T) {
 		"session_id": unlistedSID, "text": "probe win msg", "client_msg_id": "cmid-probe-win",
 	}, nil); err != nil {
 		t.Fatalf("P2-17-01: send_unseen on remembered Desktop probe winner failed: %v", err)
+	}
+}
+
+func TestAgyDesktopR18SameInstanceReconnectAndEchoIsolation(t *testing.T) {
+	dir, _, call := newDesktopParityNode(t, &herdrMock{}, true)
+	rtSock := filepath.Join(dir, "runtime.sock")
+	dirA := filepath.Join(dir, "r18-a")
+	sid := "desktop-agy-18181818-5555-4555-8555-555555555555"
+
+	// 1. Carbon Part 2 P1-1 + Astra R18-07: Same-instance Desktop socket reconnect (c1 -> c2, identical instance & data_dir)
+	// must NOT brick unlisted/closed/archived Desktop sessions with runtime_away!
+	rt1 := dialFakeRuntime(t, rtSock, "r18-same-inst-1", desktopHello("antigravity-desktop", "r18-inst-same", dirA, true, true), []any{}, func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.verify" {
+			return map[string]any{"active": false, "exists": true, "verified": true, "session_id": sid}, nil
+		}
+		if method == "session.items" {
+			return map[string]any{"items": []any{map[string]any{"id": "c1#0", "seq": 1, "role": "user", "kind": "text", "text": "before reconnect"}}}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	// Verified Desktop write probes session.verify and remembers c1 as owner in b.known.
+	if err := call(nil, "session.send", map[string]any{"session_id": sid, "text": "seed owner on c1"}, nil); err != nil {
+		t.Fatalf("initial unlisted session.send via c1 failed: %v", err)
+	}
+	var items1 struct {
+		Items []proto.Item `json:"items"`
+	}
+	if err := call(nil, "session.items", map[string]any{"session_id": sid}, &items1); err != nil {
+		t.Fatalf("initial unlisted session.items via c1 failed: %v", err)
+	}
+	if len(items1.Items) != 1 || items1.Items[0].Text != "before reconnect" {
+		t.Fatalf("initial items via c1 = %+v", items1.Items)
+	}
+	// Disconnect c1 and confirm sid reports runtime_away while no Desktop companion is connected.
+	_ = rt1.conn.Close()
+	rt1.peer.Close(nil)
+	pollUntil(t, 5*time.Second, "c1 disconnected so sid reports runtime_away while offline", func() bool {
+		err := call(nil, "session.items", map[string]any{"session_id": sid}, nil)
+		var re *rpc.Error
+		return errors.As(err, &re) && re.Code == "runtime_away"
+	})
+
+	var unarchCalls, sendCalls, itemCalls atomic.Int32
+	rt2 := dialFakeRuntime(t, rtSock, "r18-same-inst-2", desktopHello("antigravity-desktop", "r18-inst-same", dirA, true, true), []any{}, func(method string, _ json.RawMessage) (any, error) {
+		switch method {
+		case "session.verify":
+			return map[string]any{"active": false, "exists": true, "verified": true, "session_id": sid}, nil
+		case "session.unarchive":
+			unarchCalls.Add(1)
+			return map[string]any{"ok": true}, nil
+		case "session.send":
+			sendCalls.Add(1)
+			return map[string]any{"ok": true}, nil
+		case "session.items":
+			itemCalls.Add(1)
+			return map[string]any{"items": []any{map[string]any{"id": "c2#0", "seq": 1, "role": "user", "kind": "text", "text": "after reconnect"}}}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	defer rt2.conn.Close()
+
+	if err := call(nil, "session.unarchive", map[string]any{"session_id": sid}, nil); err != nil {
+		t.Fatalf("R18-07: session.unarchive after same-instance reconnect failed: %v", err)
+	}
+	if err := call(nil, "session.send", map[string]any{"session_id": sid, "text": "hello after reconnect"}, nil); err != nil {
+		t.Fatalf("R18-07: session.send after same-instance reconnect failed: %v", err)
+	}
+	var items2 struct {
+		Items []proto.Item `json:"items"`
+	}
+	if err := call(nil, "session.items", map[string]any{"session_id": sid}, &items2); err != nil {
+		t.Fatalf("R18-07: session.items after same-instance reconnect failed: %v", err)
+	}
+	if unarchCalls.Load() != 1 || sendCalls.Load() != 1 || itemCalls.Load() != 1 || len(items2.Items) != 1 || items2.Items[0].Text != "after reconnect" {
+		t.Fatalf("R18-07 counts=(unarch=%d send=%d items=%d) items=%+v", unarchCalls.Load(), sendCalls.Load(), itemCalls.Load(), items2.Items)
+	}
+	_ = rt2.conn.Close()
+	rt2.peer.Close(nil)
+
+	// 2. Carbon Part 2 P2-1: Single-peer unverified fast-path (probe_owner=false) does NOT remember unproven owner on not_found.
+	unprovenSID := "desktop-agy-18181818-6666-4666-8666-666666666666"
+	listedDummy := "desktop-agy-18181818-7777-4777-8777-777777777777"
+	rtNoProbe := dialFakeRuntime(t, rtSock, "r18-no-probe", desktopHello("antigravity-desktop", "r18-no-probe", dirA, false, true), []any{
+		map[string]any{"session_id": listedDummy, "title": "NoProbe Dummy", "status": proto.StatusIdle, "state": proto.StatusIdle},
+	}, func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.items" {
+			return nil, &rpc.Error{Code: "not_found", Message: "unknown session"}
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	pollUntil(t, 5*time.Second, "rtNoProbe listed and rt2 gone", func() bool {
+		_, ok := listedSessions(t, call)[listedDummy]
+		return ok
+	})
+	err := call(nil, "session.items", map[string]any{"session_id": unprovenSID}, nil)
+	var reNP *rpc.Error
+	if !errors.As(err, &reNP) || reNP.Code != "not_found" {
+		t.Fatalf("unverified fast-path expected not_found, got: %v", err)
+	}
+	_ = rtNoProbe.conn.Close()
+	rtNoProbe.peer.Close(nil)
+	pollUntil(t, 5*time.Second, "rtNoProbe removed without leaving stale b.known entry", func() bool {
+		err := call(nil, "session.items", map[string]any{"session_id": unprovenSID}, nil)
+		var re *rpc.Error
+		return err != nil && (!errors.As(err, &re) || re.Code != "runtime_away")
+	})
+
+	// 3. Astra R18-08: Gen-0 send_unseen must not adopt another runtime's echo receipt via checkEchoOwned!
+	echoSID := "r18-echo-iso-1"
+	var bSends atomic.Int32
+	rtA := dialFakeRuntime(t, rtSock, "r18-echo-a", map[string]any{
+		"runtime": "r18-echo-a", "name": "Echo A", "agent": "claude",
+		"caps": map[string]any{"send": true},
+	}, []any{
+		map[string]any{"session_id": echoSID, "title": "Echo A", "status": proto.StatusIdle, "state": proto.StatusIdle},
+	}, func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.items" {
+			return map[string]any{"items": []any{map[string]any{"id": "a#0", "seq": 1, "role": "user", "kind": "text", "text": "isolated prompt"}}}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	defer rtA.conn.Close()
+	pollUntil(t, 5*time.Second, "rtA owns echoSID", func() bool {
+		return listedSessions(t, call)[echoSID].Title == "Echo A"
+	})
+	if err := call(nil, "session.send", map[string]any{"session_id": echoSID, "text": "isolated prompt", "client_msg_id": "cmid-r18-iso"}, nil); err != nil {
+		t.Fatalf("send to rtA failed: %v", err)
+	}
+	if err := call(nil, "session.items", map[string]any{"session_id": echoSID}, nil); err != nil {
+		t.Fatalf("items on rtA failed: %v", err)
+	}
+	// Connect rtB owning the same session ID at gen 0 (with rtA disconnected or superseded).
+	_ = rtA.conn.Close()
+	rtA.peer.Close(nil)
+	rtB := dialFakeRuntime(t, rtSock, "r18-echo-b", map[string]any{
+		"runtime": "r18-echo-b", "name": "Echo B", "agent": "claude",
+		"caps": map[string]any{"send": true},
+	}, []any{
+		map[string]any{"session_id": echoSID, "title": "Echo B", "status": proto.StatusIdle, "state": proto.StatusIdle},
+	}, func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.send" || method == proto.MethodSessionSendUnseen {
+			bSends.Add(1)
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	defer rtB.conn.Close()
+	pollUntil(t, 5*time.Second, "rtB owns echoSID", func() bool {
+		return listedSessions(t, call)[echoSID].Title == "Echo B"
+	})
+	err = call(nil, proto.MethodSessionSendUnseen, map[string]any{
+		"session_id": echoSID, "text": "isolated prompt", "client_msg_id": "cmid-r18-iso",
+	}, nil)
+	var reEcho *rpc.Error
+	if !errors.As(err, &reEcho) || reEcho.Code != "echo_unconfirmed" {
+		t.Fatalf("R18-08: rtB send_unseen must reject echo_unconfirmed rather than adopting rtA's receipt, got err=%v (bSends=%d)", err, bSends.Load())
+	}
+	if bSends.Load() != 0 {
+		t.Fatalf("R18-08: rtB unexpectedly dispatched %d sends", bSends.Load())
 	}
 }

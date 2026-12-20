@@ -237,7 +237,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 			return nil, nil, refusal("backend_workspace_start_refused", err.Error(), nil)
 		}
 		if p.SessionID != "" && p.Prompt != "" && !maybeDelivered(err) {
-			n.ttft.disarm(n.runtimeTrackKey(h, startGen, p.SessionID), sentAt)
+			n.ttft.disarmOwned(n.runtimeTrackKey(h, startGen, p.SessionID), h.serial, startGen, sentAt)
 		}
 		n.logf("runtime %s session.start failed (reason=%s)", h.id(), creationFailureReason(err))
 		return nil, nil, runtimeextras.NormalizeAgyAuthError(h.agent() == agyAgent, err, cmp.Or(p.Launcher, agyAgent))

@@ -793,8 +793,8 @@ func TestDistBudget(t *testing.T) {
 	// recovery, reversible guarded/force close, strict step/settlement/conversation validation, evidence-ledger &
 	// retirement-token fencing, and SDK AbortSignal/data_dir handling (`integrations/antigravity/lib/desktop.js`,
 	// `integrations/runtime-sdk/lib/runtime.js`, #35263): exact measured packed runtime size on the rebased tree is
-	// 553,467 B (+15,458 B over 538,009 B, zero spare headroom).
-	const budget = 553_467
+	// 553,999 B (+15,990 B over 538,009 B, zero spare headroom).
+	const budget = 553_999
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

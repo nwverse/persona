@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -997,6 +998,149 @@ func TestNativeArchiveR17Hardening(t *testing.T) {
 		synctest.Wait()
 		if calls, _, _ := hSave.got(); len(calls) != 1 || calls[0].Method != SessionArchiveGuarded {
 			t.Fatalf("retry after save recovery got %+v, want 1 SessionArchiveGuarded", calls)
+		}
+	})
+}
+
+type blockingPutStore struct {
+	platform.Store
+	mu         sync.Mutex
+	blockFirst bool
+	firstInPut chan struct{}
+	releasePut chan struct{}
+	putCount   int
+}
+
+func (s *blockingPutStore) PutSetting(ctx context.Context, key string, v any) error {
+	s.mu.Lock()
+	s.putCount++
+	block := s.blockFirst && s.putCount == 1
+	s.mu.Unlock()
+	if block {
+		close(s.firstInPut)
+		<-s.releasePut
+	}
+	return s.Store.PutSetting(ctx, key, v)
+}
+
+func TestNativeArchiveR18ColdListedSerializedSaveAndNoRefusalSpin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 1. Cold Listed() automatically loads persisted pending Desktop records without a prior load()/Wanted().
+		cCold, hCold := newTest()
+		sidTokenless := "desktop-agy-18181818-1111-4111-8111-111111111111"
+		sidGuarded := "desktop-agy-18181818-2222-4222-8222-222222222222"
+		kTokenless := archiveread.RuntimeListID("mac", sidTokenless)
+		kGuarded := archiveread.RuntimeListID("mac", sidGuarded)
+		if err := hCold.store.PutSetting(t.Context(), agentNativeArchivesKey, map[string]agentNativeArchive{
+			kTokenless: {MachineID: "mac", SessionID: sidTokenless, Archived: true, State: Pending, At: time.Now().UTC(), Tries: 2},
+			kGuarded:   {MachineID: "mac", SessionID: sidGuarded, Archived: true, State: Pending, RetirementToken: "tok-cold-r18", TokenRequired: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		hCold.persona = personaRecords{
+			kTokenless: {session: proto.Session{MachineID: "mac", SessionID: sidTokenless, Agent: "antigravity-desktop"}, archived: true, personaOnly: true},
+			kGuarded:   {session: proto.Session{MachineID: "mac", SessionID: sidGuarded, Agent: "antigravity-desktop"}, archived: true, personaOnly: true},
+		}
+		// Never call cCold.load() or Wanted() — first Listed("mac") after cold restart must load and reconcile both!
+		cCold.Listed("mac")
+		synctest.Wait()
+		calls, _, _ := hCold.got()
+		if len(calls) != 1 || calls[0].Method != SessionArchiveGuarded || calls[0].Params["session_id"] != sidGuarded || calls[0].Params["retirement_token"] != "tok-cold-r18" {
+			t.Fatalf("cold Listed() calls = %+v, want single SessionArchiveGuarded for %s", calls, sidGuarded)
+		}
+		if rec, ok := record(cCold, kTokenless); !ok || !rec.TokenRequired || rec.State != Unsupported {
+			t.Fatalf("cold Listed() tokenless record = %+v (ok=%v), want TokenRequired=true Unsupported", rec, ok)
+		}
+		if rec, ok := record(cCold, kGuarded); !ok || rec.State != Done {
+			t.Fatalf("cold Listed() guarded record = %+v (ok=%v), want State=Done", rec, ok)
+		}
+
+		// 3. Deferred guard check on a record with an already-cleared Refusal exits cleanly without spinning.
+		cSpin, hSpin := newTest()
+		sidSpin := "desktop-agy-18181818-4444-4444-8444-444444444444"
+		kSpin := archiveread.RuntimeListID("mac", sidSpin)
+		hSpin.list("mac", sidSpin, proto.Session{
+			MachineID: "mac", SessionID: sidSpin, SourceKind: "runtime",
+			UpdatedAt: time.Now().UTC().Add(time.Minute),
+		})
+		loaded(cSpin, map[string]agentNativeArchive{
+			kSpin: {
+				MachineID: "mac", SessionID: sidSpin, Archived: true, State: Unsupported, wish: 1,
+				Refusal: &nativeArchiveRefusal{Listed: true, SourceKind: "runtime", UpdatedAt: time.Now().UTC()},
+			},
+		})
+		personaCalls := 0
+		spinHost := &hookPersonaHost{fakeHost: hSpin, onPersona: func() PersonaArchives {
+			personaCalls++
+			return nil
+		}}
+		cSpin = New(spinHost, cSpin.book)
+		cSpin.nativeArchiveKick(kSpin)
+		synctest.Wait()
+		if personaCalls != 1 {
+			t.Fatalf("deferred refusal spun: personaCalls = %d, want 1", personaCalls)
+		}
+		cSpin.book.mu.Lock()
+		running := len(cSpin.book.running)
+		cSpin.book.mu.Unlock()
+		if running != 0 {
+			t.Fatalf("worker still running after deferred refusal: %d", running)
+		}
+	})
+
+	// 2. saveNativeArchives serializes snapshot + PutSetting via saveMu so an older write cannot overwrite a newer guarded save.
+	// Run outside synctest because sync.Mutex.Lock is not a durably-blocking synctest operation.
+	t.Run("serialized_save", func(t *testing.T) {
+		cSer, hSer := newTest()
+		bStore := &blockingPutStore{
+			Store:      hSer.store,
+			blockFirst: true,
+			firstInPut: make(chan struct{}),
+			releasePut: make(chan struct{}),
+		}
+		cSer = New(&hookPersonaHost{fakeHost: hSer, overrideStore: bStore}, cSer.book)
+		kA := archiveread.RuntimeListID("mac", "s-ser-a")
+		kB := archiveread.RuntimeListID("mac", "desktop-agy-18181818-3333-4333-8333-333333333333")
+		loaded(cSer, map[string]agentNativeArchive{
+			kA: {MachineID: "mac", SessionID: "s-ser-a", Archived: true, State: Done, wish: 1},
+		})
+		saveADone := make(chan error, 1)
+		go func() { saveADone <- cSer.saveNativeArchives(t.Context()) }()
+		<-bStore.firstInPut
+		// While A's PutSetting is blocked, update memory with guarded record B and start save B.
+		cSer.book.mu.Lock()
+		recs := maps.Clone(cSer.book.records)
+		recs[kB] = agentNativeArchive{MachineID: "mac", SessionID: "desktop-agy-18181818-3333-4333-8333-333333333333", Archived: true, State: Pending, RetirementToken: "tok-b", TokenRequired: true, wish: 2}
+		cSer.book.records = recs
+		cSer.book.mu.Unlock()
+		saveBStarted := make(chan struct{})
+		saveBDone := make(chan error, 1)
+		go func() {
+			close(saveBStarted)
+			saveBDone <- cSer.saveNativeArchives(t.Context())
+		}()
+		<-saveBStarted
+		select {
+		case err := <-saveBDone:
+			t.Fatalf("save B completed while save A held saveMu (err=%v)", err)
+		default:
+		}
+		bStore.mu.Lock()
+		putsBeforeRelease := bStore.putCount
+		bStore.mu.Unlock()
+		if putsBeforeRelease != 1 {
+			t.Fatalf("concurrent PutSetting entered before saveMu released: putCount=%d", putsBeforeRelease)
+		}
+		close(bStore.releasePut)
+		if err := <-saveADone; err != nil {
+			t.Fatalf("save A: %v", err)
+		}
+		if err := <-saveBDone; err != nil {
+			t.Fatalf("save B: %v", err)
+		}
+		gotStored := stored(t, hSer)
+		if gotStored[kB].RetirementToken != "tok-b" || !gotStored[kB].TokenRequired || gotStored[kA].State != Done {
+			t.Fatalf("serialized store missing guarded record B or A: %+v", gotStored)
 		}
 	})
 }

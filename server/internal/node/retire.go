@@ -149,12 +149,6 @@ func (n *Node) retireWithToken(ctx context.Context, id string, closeTerminal, af
 	return true, "", nil
 }
 
-func runtimeCanClose(row proto.Session) bool { return runtimeextras.RuntimeCanClose(row) }
-
-func (n *Node) uniqueDesktopRuntimeForRetire(ctx context.Context, id string, want *runtimeConn, expectGen uint64, checkGen, leased bool) (uint64, uint64, error) {
-	return n.validateDesktopTarget(ctx, id, want, expectGen, checkGen, leased, true, true)
-}
-
 // runtimeCloseTarget returns the runtime that owns id when its listed row is closeable and still, without treating a
 // runtime's row as a terminal session.
 func (n *Node) runtimeCloseTarget(ctx context.Context, id string, reversibleOnly bool, leased *runtimeConn, leasedGen uint64, hasLease bool) (*runtimeConn, uint64, uint64, proto.Session, bool, error) {
@@ -168,7 +162,7 @@ func (n *Node) runtimeCloseTarget(ctx context.Context, id string, reversibleOnly
 	if h == nil {
 		return nil, 0, 0, proto.Session{}, false, nil
 	}
-	gen, memRev, err := n.uniqueDesktopRuntimeForRetire(ctx, id, h, expectGen, true, hasLease)
+	gen, memRev, err := n.validateDesktopTarget(ctx, id, h, expectGen, true, hasLease, true, true)
 	if err != nil {
 		return h, 0, 0, proto.Session{}, false, err
 	}
@@ -230,7 +224,7 @@ func (n *Node) retireRuntimeGuarded(ctx context.Context, h *runtimeConn, expectG
 			}
 		}
 	}
-	if _, _, err := n.uniqueDesktopRuntimeForRetire(rctx, id, h, expectGen, true, guard.HasLease); err != nil {
+	if _, _, err := n.validateDesktopTarget(rctx, id, h, expectGen, true, guard.HasLease, true, true); err != nil {
 		return retireErr(err)
 	}
 	h2, gen2, memRev2, row, ok, rerr := n.runtimeCloseTarget(rctx, id, true, guard.LeasedRuntime, guard.LeasedGen, guard.HasLease)
@@ -240,11 +234,8 @@ func (n *Node) retireRuntimeGuarded(ctx context.Context, h *runtimeConn, expectG
 	if !ok || h2 != h || gen2 != expectGen {
 		return false, "", refusal(notRetirable, "this runtime session is not retirable", nil)
 	}
-	if guard.HasExpectedRev && row.Rev != guard.ExpectedRev {
-		return false, "", refusal(notRetirable, "session activity version changed", nil)
-	}
-	if !guard.ExpectedUpdatedAt.IsZero() && !row.UpdatedAt.IsZero() && row.UpdatedAt.After(guard.ExpectedUpdatedAt) {
-		return false, "", refusal(notRetirable, "session activity timestamp changed", nil)
+	if msg := runtimeextras.RetireRowVersionMismatch(row, guard.HasExpectedRev, guard.ExpectedRev, guard.ExpectedUpdatedAt); msg != "" {
+		return false, "", refusal(notRetirable, msg, nil)
 	}
 	extra := runtimeextras.BuildRetireExtra(guard.HasExpectedRev, guard.ExpectedRev, guard.ExpectedUpdatedAt)
 	dctx := runtimeextras.RetireDispatchCtx(rctx, isAgyDesktopSessionID(id), expectGen, guard.HasLease, memRev2)
@@ -263,7 +254,7 @@ func (n *Node) runtimeClose(ctx context.Context, h *runtimeConn, id string, extr
 		return false, "", err
 	}
 	dctx := runtimeDispatchFrom(ctx)
-	gen, memRev, err := n.uniqueDesktopRuntimeForRetire(ctx, id, h, dctx.Gen(), dctx.HasGen(), dctx.Leased())
+	gen, memRev, err := n.validateDesktopTarget(ctx, id, h, dctx.Gen(), dctx.HasGen(), dctx.Leased(), true, true)
 	if err != nil {
 		return false, "", err
 	}
@@ -281,16 +272,7 @@ func (n *Node) runtimeClose(ctx context.Context, h *runtimeConn, id string, extr
 	if err != nil {
 		return false, "", err
 	}
-	token := ""
-	if m, ok := res.(map[string]any); ok {
-		token, _ = m["retirement_token"].(string)
-	}
-	return true, token, nil
-}
-
-func (n *Node) closeRuntimeWithCause(ctx context.Context, h *runtimeConn, id string, cause proto.StopCause, extra ...map[string]any) (bool, error) {
-	closed, _, err := n.closeRuntimeWithCauseToken(ctx, h, id, cause, extra...)
-	return closed, err
+	return true, runtimeextras.RetireResultToken(res), nil
 }
 
 func (n *Node) closeRuntimeWithCauseToken(ctx context.Context, h *runtimeConn, id string, cause proto.StopCause, extra ...map[string]any) (closed bool, token string, err error) {

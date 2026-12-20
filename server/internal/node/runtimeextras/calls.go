@@ -709,3 +709,23 @@ func RetireDispatchCtx(ctx context.Context, isDesktop bool, gen uint64, leased b
 	}
 	return WithRuntimeDispatchCtx(ctx, gen, leased)
 }
+
+// RetireRowVersionMismatch reports why row fails a guarded retirement version/timestamp check, or "" when it matches.
+func RetireRowVersionMismatch(row proto.Session, hasExpectedRev bool, expectedRev int64, expectedUpdatedAt time.Time) string {
+	if hasExpectedRev && row.Rev != expectedRev {
+		return "session activity version changed"
+	}
+	if !expectedUpdatedAt.IsZero() && !row.UpdatedAt.IsZero() && row.UpdatedAt.After(expectedUpdatedAt) {
+		return "session activity timestamp changed"
+	}
+	return ""
+}
+
+// RetireResultToken extracts retirement_token from a session.close response map.
+func RetireResultToken(res any) string {
+	if m, ok := res.(map[string]any); ok {
+		token, _ := m["retirement_token"].(string)
+		return token
+	}
+	return ""
+}

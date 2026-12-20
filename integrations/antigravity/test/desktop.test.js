@@ -6650,7 +6650,7 @@ test('desktop close R13 hardening: relist evidence upgrade, non-IDLE terminal su
     onCall = async m => { if (m === 'GetAllCascadeTrajectories') trajHits++ }
     resolveCard({ allow: true })
     await waitUntil('fromLocal P2-2 confirm ran', () => trajHits >= 1)
-    await delay(25)
+    await waitUntil('fromLocal P2-2 card cleared', () => (node.last('runtime.sessions')?.sessions || []).some(s => s.session_id === sessionId && s.status !== 'blocked'))
     assert.equal(calls.filter(c => c.method === 'HandleCascadeUserInteraction').length, hBefore, 'fromLocal card must re-verify transcript when summary is unindexed')
     onCall = null
   }
@@ -7738,13 +7738,14 @@ test('desktop close R16 hardening: close-only evidence, reverse confirmAskLive r
       stA.trajStatus = 'CASCADE_RUN_STATUS_WAITING_FOR_USER'
       stA.convState = 'RUN_STATE_IDLE'; stA.archived = false; stA.deleted = false
       stA.stepCount = 3
-      const wStep = waitCmd(2, `echo r16-p2-${origin}-${convChange}`)
+      const cmd = `echo r16-p2-${origin}-${convChange}`
+      const wStep = waitCmd(2, cmd)
       stA.summaryWaits = origin === 'summary' ? [wStep] : undefined
       stA.steps = [...doneSteps(2), wStep]
       const n0 = cardHistory.length
       await runtime.listNow()
-      await waitUntil(`p1-16-02 card ${origin}/${convChange}`, () => cardHistory.length > n0)
-      const cardId = cardHistory.at(-1).id
+      await waitUntil(`p1-16-02 card ${origin}/${convChange}`, () => cardHistory.slice(n0).some(c => JSON.stringify(c).includes(cmd)))
+      const cardId = cardHistory.slice(n0).find(c => JSON.stringify(c).includes(cmd)).id
       let entered, release
       const ready = new Promise(r => { entered = r })
       const gate = new Promise(r => { release = r })
@@ -7766,12 +7767,14 @@ test('desktop close R16 hardening: close-only evidence, reverse confirmAskLive r
   }
 
   // 3. Astra P1-16-03: Final GetConversation pause during force-close (6 permutations) and guarded idle_retire (2 permutations).
+  let p3Ts = Date.now() - 20000
   for (const origin of ['summary', 'native']) {
     for (const mutation of ['remove', 'replace', 'running']) {
       stA.trajId = `r16-p3-${origin}-${mutation}`
       stA.trajStatus = 'CASCADE_RUN_STATUS_WAITING_FOR_USER'
       stA.convState = 'RUN_STATE_IDLE'; stA.archived = false; stA.deleted = false
       stA.stepCount = 3
+      stA.updated = new Date(p3Ts += 1000).toISOString()
       const cmd = `echo r16-p3-${origin}-${mutation}`
       const wStep = waitCmd(2, cmd)
       stA.summaryWaits = origin === 'summary' ? [wStep] : []
@@ -7780,7 +7783,8 @@ test('desktop close R16 hardening: close-only evidence, reverse confirmAskLive r
       await runtime.listNow()
       await waitUntil(`p1-16-03 force card ${origin}/${mutation}`, () =>
         cardHistory.slice(n0).some(c => JSON.stringify(c).includes(cmd)) &&
-        (node.last('runtime.sessions')?.sessions || []).some(s => s.session_id === sid1 && s.status === 'blocked'))
+        (node.last('runtime.sessions')?.sessions || []).some(s => s.session_id === sid1 && s.status === 'blocked' && s.updated_at === stA.updated))
+      await runtime.listNow()
       const cardId = cardHistory.slice(n0).find(c => JSON.stringify(c).includes(cmd)).id
       let getConvN = 0, entered, release
       const ready = new Promise(r => { entered = r })
@@ -7793,7 +7797,7 @@ test('desktop close R16 hardening: close-only evidence, reverse confirmAskLive r
       }
       const baseCancels = countEv('CancelCascadeInvocation')
       const closeP = node.peer.call('session.close', { session_id: sid1, force: true, expected_rev: 3, interaction_id: cardId }).then(() => null, e => e)
-      await ready
+      await Promise.race([ready, closeP.then(e => { throw new Error(`P1-16-03 force (${origin}/${mutation}) exited before rc2 (getConvN=${getConvN}): ${e?.code} ${e?.message}`) })])
       if (mutation === 'remove') {
         stA.summaryWaits = []
         stA.steps = doneSteps(3)
@@ -8379,5 +8383,308 @@ test('desktop close R17 hardening: second-fetch confirmAskLive, rc3 force-close,
     stA.archived = true
     await assert.rejects(node.peer.call('session.send', { session_id: sid1, text: 'hidden send after external archive' }), err => err?.code === 'cancelled')
     assert.equal(countEv('SendUserCascadeMessage', dirA), baseSends, 'P1-17-06 external archive: 0 sends')
+  }
+})
+
+test('desktop close R18 hardening: pendingUnarchive cleanup & drain fence, failed-comp lifecycleGen, 503 unavailable, missing-traj forceFull probe, and post-config archived send', async t => {
+  const dirA = mkdtempSync(join(tmpdir(), 'desktop-agy-r18-a-'))
+  t.after(() => rmSync(dirA, { recursive: true, force: true }))
+  const id1 = '18181818-1111-4111-8111-111111111111', sid1 = 'desktop-agy-' + id1
+  const doneSteps = n => Array.from({ length: n }, (_, i) => ({ stepIndex: i, step: { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_DONE' } }))
+  const waitCmd = (ix, cmd) => ({ stepIndex: ix, step: { type: 'CORTEX_STEP_TYPE_RUN_COMMAND', status: 'CORTEX_STEP_STATUS_WAITING', requestedInteraction: { runCommand: {} }, runCommand: { commandLine: cmd, cwd: '/w/r18' } } })
+  const runCmd = (ix, cmd) => ({ stepIndex: ix, step: { type: 'CORTEX_STEP_TYPE_RUN_COMMAND', status: 'CORTEX_STEP_STATUS_RUNNING', runCommand: { commandLine: cmd, cwd: '/w/r18' } } })
+  const st = {
+    trajId: 'r18-0', trajPresent: true, trajStatus: 'CASCADE_RUN_STATUS_DONE', convState: 'RUN_STATE_IDLE',
+    archived: false, deleted: false, stepCount: 3, summaryWaits: [], steps: doneSteps(3),
+    updated: new Date().toISOString(), userConfig: { plannerConfig: { requestedModel: { model: 'pro' } } },
+  }
+  const events = []
+  let onCall = null, onConv = null
+  const node = await startFakeNode(t, { holdInteractions: true })
+  const countEv = (method, filter) => events.filter(e => e.method === method && (!filter || filter(e))).length
+  let tsSeq = Date.now() + 60000
+  const bumpTs = () => { st.updated = new Date(tsSeq += 2000).toISOString() }
+
+  const runtime = createDesktopRuntime({
+    socketPath: node.path, refreshMs: 0, workingPollMs: 0, pollMs: 25,
+    interruptPollMs: 15, interruptTimeoutMs: 150, hubCacheMs: 0,
+    discover: async () => ({ dir: dirA, httpPort: 19981, csrfToken: 'tok-r18' }),
+    call: async (h, method, body) => {
+      if (onCall) { const r = await onCall(h, method, body); if (r !== undefined) return r }
+      events.push({ method, body })
+      if (method === 'GetAllCascadeTrajectories') {
+        if (!st.trajPresent) return { trajectorySummaries: {} }
+        return {
+          trajectorySummaries: {
+            [id1]: {
+              trajectoryId: st.trajId, status: st.trajStatus, stepCount: st.stepCount,
+              lastModifiedTime: st.updated, lastUserInputStepIndex: 0,
+              ...(st.summaryWaits !== undefined ? { waitingSteps: st.summaryWaits } : {}),
+              workspaces: [{ workspaceFolderAbsoluteUri: 'file:///w/r18' }],
+            },
+          },
+        }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        const off = Number(body?.stepOffset || 0)
+        const base = st.steps.slice(off)
+        const steps = off === 0 && st.userConfig && base.length
+          ? [{ ...base[0], userInput: { userConfig: st.userConfig } }, ...base.slice(1)]
+          : base
+        return { steps }
+      }
+      if (method === 'SendUserCascadeMessage' || method === 'CancelCascadeInvocation') return {}
+      return {}
+    },
+    conversationCall: async (h, method, body) => {
+      if (onConv) { const r = await onConv(h, method, body); if (r !== undefined) return r }
+      events.push({ method, body })
+      if (method === 'ListConversations') {
+        const conv = {
+          id: id1, deleted: st.deleted, metadata: { createTime: st.updated },
+          annotations: { title: 'R18 Session', archived: st.archived },
+          state: { runState: st.convState, updateTime: st.updated },
+        }
+        return { conversations: (body?.includeArchived || (!st.archived && !st.deleted)) ? [conv] : [] }
+      }
+      if (method === 'GetConversation') {
+        return {
+          conversation: {
+            id: id1, deleted: st.deleted, metadata: { createTime: st.updated },
+            annotations: { title: 'R18 Session', archived: st.archived },
+            state: { runState: st.convState, updateTime: st.updated },
+          },
+        }
+      }
+      if (method === 'UpdateConversation') {
+        if (typeof body?.annotations?.archived === 'boolean') st.archived = body.annotations.archived
+        return {}
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+
+  const waitListedIdle = async label => {
+    await runtime.listNow()
+    let row
+    await waitUntil(label, () => {
+      row = (node.last('runtime.sessions')?.sessions || []).find(s => s.session_id === sid1)
+      return !!(row && row.updated_at === st.updated && (row.status === 'idle' || row.status === 'done'))
+    })
+    return row
+  }
+
+  // 1. Carbon Part 1 P1-1 + Astra R18-04: pendingUnarchive cleared on subsequent archive / archive_guarded commit, and drainPendingUnarchive fenced against concurrent archive.
+  for (const follow of ['explicit_archive', 'guarded_archive', 'concurrent_drain']) {
+    st.trajId = `r18-p1-${follow}`; st.trajPresent = true; st.trajStatus = 'CASCADE_RUN_STATUS_DONE'; st.convState = 'RUN_STATE_IDLE'
+    st.archived = false; st.deleted = false; st.stepCount = 3; st.summaryWaits = []; st.steps = doneSteps(3); bumpTs()
+    const row = await waitListedIdle(`r18-p1 baseline (${follow})`)
+    const c = await node.peer.call('session.close', { session_id: sid1, idle_retire: true, expected_rev: row.rev, expected_updated_at: row.updated_at })
+    await runtime.listNow()
+    let entW, relW, pausedW = false
+    const wReady = new Promise(r => { entW = r }), wGate = new Promise(r => { relW = r })
+    onConv = async (_h, m, b) => {
+      if (m === 'UpdateConversation' && b?.annotations?.archived === true && !pausedW) {
+        pausedW = true; entW(); await wGate
+        events.push({ method: m, body: b }); st.archived = true; return {}
+      }
+      if (m === 'UpdateConversation' && b?.annotations?.archived === false) throw new Error('comp failed')
+    }
+    const archP = node.peer.call('session.archive_guarded', { session_id: sid1, retirement_token: c.retirement_token })
+    await wReady
+    st.trajStatus = 'CASCADE_RUN_STATUS_RUNNING'; st.convState = 'RUN_STATE_RUNNING'
+    relW()
+    await assert.rejects(archP, err => err?.code === 'unavailable')
+    onConv = null
+    assert.equal(st.archived, true)
+
+    if (follow === 'explicit_archive') {
+      await node.peer.call('session.archive', { session_id: sid1 })
+      const baseUnarch = countEv('UpdateConversation', e => e.body?.annotations?.archived === false)
+      await runtime.listNow()
+      assert.equal(st.archived, true, 'R18-04 explicit archive must clear pendingUnarchive and stay archived')
+      assert.equal(countEv('UpdateConversation', e => e.body?.annotations?.archived === false), baseUnarch)
+    } else if (follow === 'guarded_archive') {
+      // Unarchive externally without listing so pendingUnarchive is still queued, re-retire, and commit guarded archive.
+      st.archived = false; st.trajStatus = 'CASCADE_RUN_STATUS_DONE'; st.convState = 'RUN_STATE_IDLE'
+      const c2 = await node.peer.call('session.close', { session_id: sid1, idle_retire: true, expected_rev: row.rev, expected_updated_at: row.updated_at })
+      assert.deepEqual(await node.peer.call('session.archive_guarded', { session_id: sid1, retirement_token: c2.retirement_token }), { ok: true })
+      const baseUnarch = countEv('UpdateConversation', e => e.body?.annotations?.archived === false)
+      await runtime.listNow()
+      assert.equal(st.archived, true, 'R18-04 guarded archive commit must clear pendingUnarchive and stay archived')
+      assert.equal(countEv('UpdateConversation', e => e.body?.annotations?.archived === false), baseUnarch)
+    } else {
+      // Pause drainPendingUnarchive on r1 GetConversation, run explicit archive concurrently, release r1 -> drain must NOT unarchive!
+      let entD, relD, pausedD = false
+      const dReady = new Promise(r => { entD = r }), dGate = new Promise(r => { relD = r })
+      onConv = async (_h, m, b) => {
+        if (m === 'GetConversation' && !pausedD) {
+          pausedD = true; entD(); await dGate
+          return {
+            conversation: {
+              id: id1, deleted: false, metadata: { createTime: st.updated },
+              annotations: { title: 'R18 Session', archived: st.archived },
+              state: { runState: st.convState, updateTime: st.updated },
+            },
+          }
+        }
+        if (m === 'UpdateConversation' && b?.annotations?.archived === true) {
+          events.push({ method: m, body: b }); st.archived = true; return {}
+        }
+      }
+      const listP = runtime.listNow()
+      await dReady
+      await node.peer.call('session.archive', { session_id: sid1 })
+      const baseUnarch = countEv('UpdateConversation', e => e.body?.annotations?.archived === false)
+      onConv = null
+      relD()
+      await listP
+      assert.equal(st.archived, true, 'R18-04 drainPendingUnarchive must abort when concurrent archive ran during r1')
+      assert.equal(countEv('UpdateConversation', e => e.body?.annotations?.archived === false), baseUnarch)
+    }
+  }
+
+  // 2. Astra R18-03: Failed compensation MUST advance lifecycleGen before releasing queued close/archive/unarchive/send!
+  for (const op of ['close', 'archive', 'unarchive', 'send']) {
+    st.trajId = `r18-p2-${op}`; st.trajPresent = true; st.trajStatus = 'CASCADE_RUN_STATUS_DONE'; st.convState = 'RUN_STATE_IDLE'
+    st.archived = false; st.deleted = false; st.stepCount = 3; st.summaryWaits = []; st.steps = doneSteps(3); bumpTs()
+    const row = await waitListedIdle(`r18-p2 baseline (${op})`)
+    const c = await node.peer.call('session.close', { session_id: sid1, idle_retire: true, expected_rev: row.rev, expected_updated_at: row.updated_at })
+    let entW, relW, pausedW = false
+    const wReady = new Promise(r => { entW = r }), wGate = new Promise(r => { relW = r })
+    onConv = async (_h, m, b) => {
+      if (m === 'UpdateConversation' && b?.annotations?.archived === true && !pausedW) {
+        pausedW = true; entW(); await wGate
+        events.push({ method: m, body: b }); st.archived = true; return {}
+      }
+      if (m === 'UpdateConversation' && b?.annotations?.archived === false) throw new Error('comp failed')
+    }
+    const archP = node.peer.call('session.archive_guarded', { session_id: sid1, retirement_token: c.retirement_token })
+    await wReady
+    const queuedP = op === 'close' ? node.peer.call('session.close', { session_id: sid1 })
+      : op === 'archive' ? node.peer.call('session.archive', { session_id: sid1 })
+      : op === 'unarchive' ? node.peer.call('session.unarchive', { session_id: sid1 })
+      : node.peer.call('session.send', { session_id: sid1, text: 'queued after failed comp' })
+    await new Promise(r => setTimeout(r, 20))
+    st.trajStatus = 'CASCADE_RUN_STATUS_RUNNING'; st.convState = 'RUN_STATE_RUNNING'
+    const baseCancels = countEv('CancelCascadeInvocation'), baseSends = countEv('SendUserCascadeMessage')
+    const baseUpd = countEv('UpdateConversation')
+    relW()
+    await assert.rejects(archP, err => err?.code === 'unavailable')
+    await assert.rejects(queuedP, err => err?.code === 'cancelled', `R18-03 queued ${op} must reject cancelled after failed compensation`)
+    assert.equal(countEv('CancelCascadeInvocation'), baseCancels, `R18-03 (${op}): 0 cancels`)
+    assert.equal(countEv('SendUserCascadeMessage'), baseSends, `R18-03 (${op}): 0 sends`)
+    assert.equal(countEv('UpdateConversation'), baseUpd + 1, `R18-03 (${op}): only the 1 guarded archive write, 0 queued updates`)
+    onConv = null
+    // Drain recovery cleanly before next iteration.
+    await runtime.listNow()
+    await waitUntil(`r18-p2 drained (${op})`, () => st.archived === false)
+  }
+
+  // 3. Astra R18-09: Transient HTTP 503 during initial conv, trajectory, native-step, or 2nd conv preflight returns retryable 'unavailable' (and retrying identical token succeeds!).
+  for (const stage of ['rc1', 'trajs', 'steps', 'rc1b']) {
+    st.trajId = `r18-p3-${stage}`; st.trajPresent = true; st.trajStatus = 'CASCADE_RUN_STATUS_DONE'; st.convState = 'RUN_STATE_IDLE'
+    st.archived = false; st.deleted = false; st.stepCount = 3; st.summaryWaits = []; st.steps = doneSteps(3); bumpTs()
+    const row = await waitListedIdle(`r18-p3 baseline (${stage})`)
+    const c = await node.peer.call('session.close', { session_id: sid1, idle_retire: true, expected_rev: row.rev, expected_updated_at: row.updated_at })
+    let convN = 0
+    const err503 = Object.assign(new Error('HTTP 503 Service Unavailable'), { status: 503 })
+    if (stage === 'rc1' || stage === 'rc1b') {
+      onConv = async (_h, m) => {
+        if (m === 'GetConversation') {
+          convN++
+          if ((stage === 'rc1' && convN === 1) || (stage === 'rc1b' && convN === 2)) throw err503
+        }
+      }
+    } else {
+      onCall = async (_h, m) => {
+        if (stage === 'trajs' && m === 'GetAllCascadeTrajectories') throw err503
+        if (stage === 'steps' && m === 'GetCascadeTrajectorySteps') throw err503
+      }
+    }
+    await assert.rejects(
+      node.peer.call('session.archive_guarded', { session_id: sid1, retirement_token: c.retirement_token }),
+      err => err?.code === 'unavailable',
+      `R18-09 (${stage}): HTTP 503 must return retryable unavailable, not stale_retirement`,
+    )
+    onConv = null; onCall = null
+    // Identical token MUST still succeed once the transient 503 clears!
+    assert.deepEqual(await node.peer.call('session.archive_guarded', { session_id: sid1, retirement_token: c.retirement_token }), { ok: true })
+    assert.equal(st.archived, true)
+  }
+
+  // 4. Astra R18-02: probeWaiting under forceFull && !traj detects running/waiting native steps and rejects idle_retire, and missing trajectory post-write in archive_guarded triggers compensation!
+  for (const nativeKind of ['running', 'waiting']) {
+    st.trajId = `r18-p4-${nativeKind}`; st.trajPresent = true; st.trajStatus = 'CASCADE_RUN_STATUS_DONE'; st.convState = 'RUN_STATE_IDLE'
+    st.archived = false; st.deleted = false; st.stepCount = 3; st.summaryWaits = []; st.steps = doneSteps(3); bumpTs()
+    const row = await waitListedIdle(`r18-p4 baseline (${nativeKind})`)
+    st.trajPresent = false
+    st.steps = [...doneSteps(2), nativeKind === 'running' ? runCmd(2, 'echo missing-traj-run') : waitCmd(2, 'echo missing-traj-wait')]
+    const stepReadsBefore = countEv('GetCascadeTrajectorySteps')
+    await assert.rejects(
+      node.peer.call('session.close', { session_id: sid1, idle_retire: true, expected_rev: row.rev, expected_updated_at: row.updated_at }),
+      err => err?.code === 'not_retirable',
+      `R18-02 (${nativeKind}): missing traj with active native step must refuse idle_retire`,
+    )
+    assert.ok(countEv('GetCascadeTrajectorySteps') > stepReadsBefore, `R18-02 (${nativeKind}): forceFull must probe native steps even when traj is missing`)
+  }
+  {
+    st.trajId = 'r18-p4-post-missing'; st.trajPresent = true; st.trajStatus = 'CASCADE_RUN_STATUS_DONE'; st.convState = 'RUN_STATE_IDLE'
+    st.archived = false; st.deleted = false; st.stepCount = 3; st.summaryWaits = []; st.steps = doneSteps(3); bumpTs()
+    const row = await waitListedIdle('r18-p4 post-missing baseline')
+    const c = await node.peer.call('session.close', { session_id: sid1, idle_retire: true, expected_rev: row.rev, expected_updated_at: row.updated_at })
+    let entW, relW, pausedW = false
+    const wReady = new Promise(r => { entW = r }), wGate = new Promise(r => { relW = r })
+    onConv = async (_h, m, b) => {
+      if (m === 'UpdateConversation' && b?.annotations?.archived === true && !pausedW) {
+        pausedW = true; entW(); await wGate
+        events.push({ method: m, body: b }); st.archived = true; return {}
+      }
+    }
+    const archP = node.peer.call('session.archive_guarded', { session_id: sid1, retirement_token: c.retirement_token })
+    await wReady
+    st.trajPresent = false
+    st.steps = [...doneSteps(2), runCmd(2, 'echo post-write-missing-traj')]
+    onConv = null; relW()
+    await assert.rejects(archP, err => err?.code === 'stale_retirement')
+    assert.equal(st.archived, false, 'R18-02: missing trajectory after UpdateConversation must trigger compensating unarchive')
+  }
+
+  // 5. Astra R18-05: send() revalidates GetConversation after plannerConfig lookup (rejecting mid-flight archive/delete) and rejects malformed GetConversation responses!
+  for (const kind of ['archive', 'delete', 'malformed_conv', 'mismatch_id']) {
+    st.trajId = `r18-p5-${kind}`; st.trajPresent = true; st.trajStatus = 'CASCADE_RUN_STATUS_DONE'; st.convState = 'RUN_STATE_IDLE'
+    st.archived = false; st.deleted = false; st.stepCount = 3; st.summaryWaits = []; st.steps = doneSteps(3); bumpTs()
+    await waitListedIdle(`r18-p5 baseline (${kind})`)
+    const baseSends = countEv('SendUserCascadeMessage')
+    if (kind === 'archive' || kind === 'delete') {
+      let entS, relS, pausedS = false
+      const sReady = new Promise(r => { entS = r }), sGate = new Promise(r => { relS = r })
+      onCall = async (_h, m) => {
+        if (m === 'GetCascadeTrajectorySteps' && !pausedS) {
+          pausedS = true; entS(); await sGate
+          return { steps: [{ ...st.steps[0], userInput: { userConfig: st.userConfig } }] }
+        }
+      }
+      const sendP = node.peer.call('session.send', { session_id: sid1, text: `mid-flight ${kind}` })
+      await sReady
+      if (kind === 'archive') st.archived = true
+      else st.deleted = true
+      onCall = null; relS()
+      await assert.rejects(sendP, err => err?.code === 'cancelled', `R18-05 (${kind}): mid-config archive/delete must reject cancelled`)
+    } else {
+      onConv = async (_h, m) => {
+        if (m === 'GetConversation') return kind === 'malformed_conv' ? { conversation: {} } : { conversation: { id: 'ffffffff-1111-4111-8111-111111111111' } }
+      }
+      await assert.rejects(
+        node.peer.call('session.send', { session_id: sid1, text: `malformed ${kind}` }),
+        err => err?.code === 'cancelled',
+        `R18-05 (${kind}): malformed GetConversation must reject cancelled`,
+      )
+      onConv = null
+    }
+    assert.equal(countEv('SendUserCascadeMessage'), baseSends, `R18-05 (${kind}): 0 SendUserCascadeMessage dispatches`)
   }
 })

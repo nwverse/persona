@@ -110,6 +110,7 @@ func (r *nativeArchiveRefusal) clearedBy(row proto.Session, listed bool) bool {
 // ready.
 type Book struct {
 	mu      sync.Mutex
+	saveMu  sync.Mutex
 	loaded  bool
 	records map[string]agentNativeArchive
 	// intents are archives / restores asked for before the records are read (they win over what was read).
@@ -240,12 +241,14 @@ func (c *Component) nativeArchiveRun(key string, done chan struct{}) {
 	b := c.book
 	for {
 		var ranWish uint64
+		var ranRefusal *nativeArchiveRefusal
 		for range 4 {
 			b.mu.Lock()
 			if rec, ok := b.intents[key]; ok {
-				ranWish = rec.wish
+				ranWish, ranRefusal = rec.wish, rec.Refusal
 			} else {
-				ranWish = b.records[key].wish
+				rec = b.records[key]
+				ranWish, ranRefusal = rec.wish, rec.Refusal
 			}
 			b.mu.Unlock()
 			ctx, cancel := context.WithTimeout(context.Background(), nativeArchiveCallTimeout)
@@ -255,11 +258,11 @@ func (c *Component) nativeArchiveRun(key string, done chan struct{}) {
 				break
 			}
 		}
-		// Check for a fresh wish or newly listed source under the lock that ends the worker. A list update
-		// can arrive during the RPC and find this worker already running.
+		// Check for a fresh wish or newly recorded refusal cleared by a concurrent list update.
 		b.mu.Lock()
 		rec := b.records[key]
-		if (rec.State == Pending && rec.At.IsZero() && rec.wish != ranWish) || c.nativeArchiveRefusalCleared(rec) {
+		if (rec.State == Pending && rec.At.IsZero() && rec.wish != ranWish) ||
+			(rec.Refusal != ranRefusal && c.nativeArchiveRefusalCleared(rec)) {
 			b.mu.Unlock()
 			continue
 		}
@@ -555,15 +558,18 @@ func (c *Component) load(ctx context.Context) error {
 	return nil
 }
 
-// saveNativeArchives writes the records as they are now (a later write carries any change made meanwhile).
+// saveNativeArchives writes the records as they are now, serialized across workers so an older
+// snapshot cannot overwrite a newer guarded save.
 func (c *Component) saveNativeArchives(ctx context.Context) error {
 	store := c.host.Store()
 	if store == nil {
 		return errors.New("no database")
 	}
 	b := c.book
+	b.saveMu.Lock()
+	defer b.saveMu.Unlock()
 	b.mu.Lock()
-	records := b.records
+	records := maps.Clone(b.records)
 	b.mu.Unlock()
 	return store.PutSetting(ctx, agentNativeArchivesKey, records)
 }
@@ -575,33 +581,61 @@ func (c *Component) Listed(machine string) {
 	b.mu.Lock()
 	loaded, records := b.loaded, b.records
 	var unread []string // wishes whose records could not be read yet (the database was away)
+	var unreadSet map[string]bool
 	for key, rec := range b.intents {
 		if rec.MachineID == machine {
 			unread = append(unread, key)
+			if unreadSet == nil {
+				unreadSet = map[string]bool{}
+			}
+			unreadSet[key] = true
 		}
 	}
 	b.mu.Unlock()
 	if !loaded {
+		if c.host.Store() != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), nativeArchiveCallTimeout)
+			err := c.load(ctx)
+			cancel()
+			if err == nil {
+				b.mu.Lock()
+				loaded, records = b.loaded, b.records
+				b.mu.Unlock()
+			} else {
+				c.host.Logf("native archive: %v", err)
+			}
+		}
 		for _, key := range unread {
 			c.nativeArchiveKick(key)
 		}
-		return // otherwise read with the first archive: nothing was asked of a tool since this manager started
+		if !loaded {
+			return
+		}
 	}
-	persona := c.host.PersonaArchives() // read once for the whole list
+	var persona PersonaArchives
+	personaRead := false
+	getPersona := func() PersonaArchives {
+		if !personaRead {
+			persona = c.host.PersonaArchives() // read once for the whole list
+			personaRead = true
+		}
+		return persona
+	}
 	now := time.Now()
 	for key, rec := range records {
-		if rec.MachineID != machine {
+		if rec.MachineID != machine || unreadSet[key] {
 			continue
 		}
+		pArchives := getPersona()
 		// Persona restored it after new activity. An automatic archive is Persona's alone: the tool keeps what it was
 		// last asked (#25036). CAS on rec.wish so reconciliation never overwrites a concurrent guarded retirement wish.
-		if persona != nil {
-			if p, archived, personaOnly, ok := persona.Lookup(key); ok && archived != rec.Archived && !personaOnly {
+		if pArchives != nil {
+			if p, archived, personaOnly, ok := pArchives.Lookup(key); ok && archived != rec.Archived && !personaOnly {
 				c.reconcileFromPersona(key, p, archived, rec.wish)
 				continue
 			}
 		}
-		if rec.Archived && rec.RetirementToken == "" && (!rec.TokenRequired || rec.State != Unsupported) && c.personaRequiresToken(persona, key, rec) {
+		if rec.Archived && rec.RetirementToken == "" && (!rec.TokenRequired || rec.State != Unsupported) && c.personaRequiresToken(pArchives, key, rec) {
 			b.mu.Lock()
 			if cur, exists := b.records[key]; exists && cur.wish == rec.wish && cur.Archived && !cur.TokenRequired {
 				cur.TokenRequired = true

@@ -1003,7 +1003,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			}
 		}
 		if !command && !maybeDelivered(err) {
-			n.ttft.disarm(ttftKey, sentAt)
+			n.ttft.disarmOwned(ttftKey, h.serial, ttftGen, sentAt)
 		}
 		if isRPCError(err) {
 			return "", n.localizeSupervisionRefusal(ctx, n.runtimeBackgroundRefusal(ctx, id, err))
@@ -1037,7 +1037,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	queued := runtimeAnswerFlag(said, "queued")
 	if queued {
 		if !command {
-			n.ttft.disarm(ttftKey, sentAt)
+			n.ttft.disarmOwned(ttftKey, h.serial, ttftGen, sentAt)
 		}
 		sessionexec.MarkQueued(ctx, runtimeAnswerFlag(said, "queued_durable"))
 	}

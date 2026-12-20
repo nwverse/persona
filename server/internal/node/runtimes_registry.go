@@ -374,7 +374,9 @@ func (b *runtimeRegistry) registerHello(h *runtimeConn, hello runtimeHello, rese
 			o.mu.Unlock()
 		}
 		for sid, k := range b.known {
-			if isAgyDesktopSessionID(sid) && b.owner[sid] == nil && !liveRT[k.runtime] {
+			if k.runtime == hello.Runtime && (b.owner[sid] == nil || slices.Contains(stale, b.owner[sid]) || k.connSerial != h.serial) {
+				delete(b.known, sid)
+			} else if isAgyDesktopSessionID(sid) && b.owner[sid] == nil && !liveRT[k.runtime] {
 				drop[sid] = struct{}{}
 				delete(b.known, sid)
 			}
@@ -587,6 +589,14 @@ func (b *runtimeRegistry) belongsGen(id string) (h *runtimeConn, gen uint64, lab
 			}
 		}
 		if isAgyDesktopSessionID(id) {
+			if b.hasPreHelloConnLocked(time.Now()) {
+				return nil, 0, "", false
+			}
+			for _, o := range b.conns {
+				if !o.superseded && o.isAgyDesktopRuntime() {
+					return nil, 0, "", false
+				}
+			}
 			return nil, 0, label, known
 		}
 		h = b.byRuntime(k.runtime)
@@ -3426,7 +3436,7 @@ func (b *runtimeRegistry) desktopProbeSnapshot(id string) (peers []runtimePeerGe
 	return b.listedDesktopPeersByPrefixLocked(id), b.desktopMembershipRev, "", true
 }
 
-func (b *runtimeRegistry) validateDesktopProbeSet(id string, peers []runtimePeerGen, winner *runtimeConn, winnerGen uint64, requireNoOwners bool) (uint64, error) {
+func (b *runtimeRegistry) validateDesktopProbeSet(id string, peers []runtimePeerGen, winner *runtimeConn, winnerGen uint64, requireNoOwners, rememberWinner bool) (uint64, error) {
 	if b == nil {
 		return 0, nil
 	}
@@ -3457,7 +3467,7 @@ func (b *runtimeRegistry) validateDesktopProbeSet(id string, peers []runtimePeer
 		if _, err := b.checkDispatchCtxLocked(winner, id, true, runtimeextras.RuntimeDispatchFrom(runtimeextras.WithRuntimeDispatchCtx(context.Background(), winnerGen, false))); err != nil {
 			return 0, err
 		}
-		if b.owner[id] == nil {
+		if rememberWinner && b.owner[id] == nil {
 			winner.mu.Lock()
 			b.remember(winner, id, time.Now())
 			winner.mu.Unlock()
@@ -3512,7 +3522,7 @@ func (b *runtimeRegistry) invalidateDataDir(h *runtimeConn, cleanDir string) boo
 	b.recomputeOwners()
 	if isDesktop || prevDir != "" {
 		for sid, k := range b.known {
-			if k.runtime == rt && b.owner[sid] == nil {
+			if k.runtime == rt && (b.owner[sid] == nil || k.connSerial == h.serial) {
 				delete(b.known, sid)
 			}
 		}

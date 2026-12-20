@@ -706,7 +706,11 @@ type echoCheck struct {
 
 // checkEcho reads the evidence for a send and checks that its RPC attempt is no longer in flight.
 func (n *Node) checkEcho(ctx context.Context, id, clientMsgID string) echoCheck {
-	check := n.readEcho(ctx, id, clientMsgID)
+	k, s, g, _ := n.runtimeEchoOrigin(id)
+	return n.checkEchoOwned(ctx, id, clientMsgID, k, s, g)
+}
+func (n *Node) checkEchoOwned(ctx context.Context, id, clientMsgID, lookupKey string, serial int, gen uint64) echoCheck {
+	check := n.readEchoOwned(ctx, id, clientMsgID, lookupKey, serial, gen)
 	if check.state == proto.EchoKnownUnseen {
 		previous, canRetry := n.execution().Deliveries().Completed(clientMsgID)
 		if !canRetry {
@@ -720,8 +724,11 @@ func (n *Node) checkEcho(ctx context.Context, id, clientMsgID string) echoCheck 
 // readEcho requires a live, idle agent and a complete transcript through a turn that ended after the send before
 // reporting absence. A queued prompt can be written only when the turn ends.
 func (n *Node) readEcho(ctx context.Context, id, clientMsgID string) echoCheck {
+	k, s, g, _ := n.runtimeEchoOrigin(id)
+	return n.readEchoOwned(ctx, id, clientMsgID, k, s, g)
+}
+func (n *Node) readEchoOwned(ctx context.Context, id, clientMsgID, lookupKey string, serial int, gen uint64) echoCheck {
 	unknown := echoCheck{state: proto.EchoUnknown}
-	lookupKey, serial, gen, _ := n.runtimeEchoOrigin(id)
 	r, ok := n.echoes.recordOwned(lookupKey, serial, gen, clientMsgID)
 	if !ok || time.Since(r.SentAt) > echoKeep {
 		return unknown
@@ -738,7 +745,7 @@ func (n *Node) readEcho(ctx context.Context, id, clientMsgID string) echoCheck {
 	}
 	end := f.End()
 	n.echoed(id, f, nil)
-	current, ok := n.echoes.record(id, clientMsgID)
+	current, ok := n.echoes.recordOwned(lookupKey, serial, gen, clientMsgID)
 	if !ok || !current.SentAt.Equal(r.SentAt) {
 		return unknown
 	}
