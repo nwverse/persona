@@ -500,31 +500,34 @@ function isPlainLessThanProse(raw: string, pos: number): boolean {
   return true;
 }
 
-function hasUnmatchedClosingContextTag(raw: string, offset: number): boolean {
-  const stack: string[] = [];
+function hasAnyContextTagToken(raw: string, offset: number): boolean {
   let scan = offset;
   while (scan < raw.length) {
     const lt = raw.indexOf('<', scan);
     if (lt < 0) return false;
-    const closing = matchAnyClosingContextTag(raw, lt);
-    if (closing) {
-      if (stack.length === 0 || stack[stack.length - 1] !== closing.tag) return true;
-      stack.pop();
-      scan = closing.end;
-      continue;
-    }
-    const openTag = matchContextTagNameAt(raw, lt);
-    if (openTag) {
-      const openEnd = findClosingAngleQuoteAware(raw, lt + 1 + openTag.length);
-      if (openEnd >= 0) {
-        stack.push(openTag);
-        scan = openEnd + 1;
-        continue;
-      }
-    }
+    if (matchContextTagNameAt(raw, lt) || matchAnyClosingContextTag(raw, lt)) return true;
     scan = lt + 1;
   }
   return false;
+}
+
+function parseMessageSourceBody(rawBody: string): LeadingMessageSourceResult {
+  try {
+    const body = rawBody.trim();
+    if (!body.startsWith('{') || hasDuplicateTopLevelKey(body)) return { found: true };
+    const parsed: unknown = JSON.parse(body);
+    if (!isPlainRecord(parsed)) return { found: true };
+    const author = parsed['author'];
+    const kindRaw = parsed['kind'];
+    const kind = typeof kindRaw === 'string' && kindRaw.trim().length > 0 ? kindRaw.trim() : undefined;
+    const relayId = typeof parsed['relay_id'] === 'string' ? (parsed['relay_id'] as string) : undefined;
+    if (author === 'user' || (author !== undefined && typeof author !== 'string') || !kind) {
+      return { found: true, raw: parsed };
+    }
+    return { found: true, source: parsed, raw: parsed, kind: kind, relayId: relayId };
+  } catch (_) {
+    return { found: true };
+  }
 }
 
 function parseLeadingContextBlock(raw: string, offset: number): LeadingContextBlockParse {
@@ -673,30 +676,26 @@ function extractLeadingMessageSource(raw: string | undefined): LeadingMessageSou
   if (!raw) return { found: false };
   let offset = 0;
   let sawOtherContext = false;
+  let firstMessageSource: LeadingMessageSourceResult | undefined = undefined;
   for (;;) {
     const block = parseLeadingContextBlock(raw, offset);
     if (block.status === 'none') {
-      if (sawOtherContext && hasUnmatchedClosingContextTag(raw, offset)) return { found: true };
-      return { found: false };
+      if (sawOtherContext && hasAnyContextTagToken(raw, offset)) return { found: true };
+      return firstMessageSource !== undefined ? firstMessageSource : { found: false };
     }
     if (block.status === 'invalid') return { found: true };
     if (block.attrKind === 'message-source') {
-      try {
-        const body = (block.body || '').trim();
-        if (!body.startsWith('{') || hasDuplicateTopLevelKey(body)) return { found: true };
-        const parsed: unknown = JSON.parse(body);
-        if (!isPlainRecord(parsed)) return { found: true };
-        const author = parsed['author'];
-        const kindRaw = parsed['kind'];
-        const kind = typeof kindRaw === 'string' && kindRaw.trim().length > 0 ? kindRaw.trim() : undefined;
-        const relayId = typeof parsed['relay_id'] === 'string' ? (parsed['relay_id'] as string) : undefined;
-        if (author === 'user' || (author !== undefined && typeof author !== 'string') || !kind) {
-          return { found: true, raw: parsed };
-        }
-        return { found: true, source: parsed, raw: parsed, kind: kind, relayId: relayId };
-      } catch (_) {
-        return { found: true };
+      if (firstMessageSource !== undefined) {
+        if (sawOtherContext) return { found: true };
+        offset = block.nextOffset !== undefined ? block.nextOffset : raw.length;
+        continue;
       }
+      const parsedResult = parseMessageSourceBody(block.body || '');
+      if (!parsedResult.source) return parsedResult;
+      firstMessageSource = parsedResult;
+      if (!sawOtherContext) return firstMessageSource;
+      offset = block.nextOffset !== undefined ? block.nextOffset : raw.length;
+      continue;
     }
     sawOtherContext = true;
     offset = block.nextOffset !== undefined ? block.nextOffset : raw.length;
