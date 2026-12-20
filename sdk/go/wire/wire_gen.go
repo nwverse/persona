@@ -17179,8 +17179,6 @@ var Calls = map[string]Call{
 	"repo.describe":                    {Name: "repo.describe", From: "hub", Params: "RepoDescribeParams", Result: "RepoDescribeResult"},
 	"repo.pr_status":                   {Name: "repo.pr_status", From: "hub", Params: "RepoPRStatusParams", Result: "RepoPRStatusResult"},
 	"memory.entries":                   {Name: "memory.entries", From: "hub", Params: "MemoryEntriesParams", Result: "MemoryEntriesResult"},
-	"memory.tension_brief":             {Name: "memory.tension_brief", From: "hub", Params: "MemoryTensionBriefParams", Result: "MemoryTensionBriefResult"},
-	"memory.ledger_feedback":           {Name: "memory.ledger_feedback", From: "hub", Params: "MemoryLedgerFeedbackParams", Result: "MemoryLedgerFeedbackResult"},
 	"offload.inventory":                {Name: "offload.inventory", From: "hub", Params: "OffloadInventoryParams", Result: "OffloadInventory"},
 	"offload.run":                      {Name: "offload.run", From: "hub", Params: "OffloadRunParams", Result: "OffloadRunResult"},
 	"offload.job":                      {Name: "offload.job", From: "hub", Params: "OffloadJobParams", Result: "OffloadJob"},

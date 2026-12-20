@@ -16233,8 +16233,6 @@ export const CALLS: Record<string, Call> = {
   "repo.describe": { from: "hub", params: "RepoDescribeParams", result: "RepoDescribeResult" },
   "repo.pr_status": { from: "hub", params: "RepoPRStatusParams", result: "RepoPRStatusResult" },
   "memory.entries": { from: "hub", params: "MemoryEntriesParams", result: "MemoryEntriesResult" },
-  "memory.tension_brief": { from: "hub", params: "MemoryTensionBriefParams", result: "MemoryTensionBriefResult" },
-  "memory.ledger_feedback": { from: "hub", params: "MemoryLedgerFeedbackParams", result: "MemoryLedgerFeedbackResult" },
   "offload.inventory": { from: "hub", params: "OffloadInventoryParams", result: "OffloadInventory" },
   "offload.run": { from: "hub", params: "OffloadRunParams", result: "OffloadRunResult" },
   "offload.job": { from: "hub", params: "OffloadJobParams", result: "OffloadJob" },
