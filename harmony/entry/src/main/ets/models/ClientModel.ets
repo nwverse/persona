@@ -1475,6 +1475,11 @@ export class ClientModel {
   private knowledgeCacheInFlight: number = 0;
   private knowledgeCacheCommittedSeq: number = 0;
   private knowledgeCachePendingSeq: number = 0;
+  private knowledgeCacheRecoveryAfterSeq: number = 0;
+  private knowledgeCacheRecoveryGen: number = 0;
+  private knowledgeCacheRecoveryScope: string = '';
+  private knowledgeCacheRecoveryTarget: string = '';
+  private knowledgeCacheRecoveryKind: string = '';
   private selectedRefreshSeq: number = 0;
   @Trace detail: string = '';
   @Trace hasMoreMessages: boolean = false;
@@ -2201,6 +2206,7 @@ export class ClientModel {
     this.knowledgeCacheSeq++;
     this.knowledgeCacheCommittedSeq = 0;
     this.knowledgeCachePendingSeq = 0;
+    this.clearKnowledgeCacheRecovery();
     this.selectedRefreshSeq++;
     if (this.resourceListBusy) {
       this.resourceListBusy = false;
@@ -8315,6 +8321,7 @@ export class ClientModel {
     const listSeq = ++this.resourceListSeq;
     this.activeResourceListKind = kind;
     this.activeKnowledgeSearchQuery = undefined;
+    let failedKnowledgeSeq = 0;
     try {
       if (kind === 'todo' || kind === 'inbox') {
         if (this.demo) {
@@ -8349,6 +8356,9 @@ export class ClientModel {
         this.knowledgeCachePendingSeq = kSeq;
         try {
           rows = await this.repo().knowledge(kKind);
+        } catch (error) {
+          failedKnowledgeSeq = kSeq;
+          throw (error instanceof Error ? error : new Error(String(error)));
         } finally {
           this.knowledgeCacheInFlight = Math.max(0, this.knowledgeCacheInFlight - 1);
           if (this.knowledgeCachePendingSeq === kSeq) this.knowledgeCachePendingSeq = 0;
@@ -8363,6 +8373,9 @@ export class ClientModel {
       if (this.owns(generation, scope) && this.resourceListSeq === listSeq && this.resourceListBusy) {
         this.resourceListBusy = false;
         this.busy = false;
+      }
+      if (failedKnowledgeSeq > 0) {
+        await this.recoverDelegatedKnowledgeCacheIfNeeded(failedKnowledgeSeq);
       }
     }
   }
@@ -8409,6 +8422,45 @@ export class ClientModel {
     const matched = rows.find((item: ResourceRow) => item.key() === this.selected.key());
     if (matched) this.selected = matched;
   }
+  private armKnowledgeCacheRecovery(afterSeq: number, generation: number, scope: string, target: string, kind: string): void {
+    if (afterSeq >= this.knowledgeCacheRecoveryAfterSeq ||
+      this.knowledgeCacheRecoveryGen !== generation ||
+      this.knowledgeCacheRecoveryScope !== scope) {
+      this.knowledgeCacheRecoveryAfterSeq = afterSeq;
+      this.knowledgeCacheRecoveryGen = generation;
+      this.knowledgeCacheRecoveryScope = scope;
+      this.knowledgeCacheRecoveryTarget = target;
+      this.knowledgeCacheRecoveryKind = kind;
+    }
+  }
+  private clearKnowledgeCacheRecovery(): void {
+    this.knowledgeCacheRecoveryAfterSeq = 0;
+    this.knowledgeCacheRecoveryGen = 0;
+    this.knowledgeCacheRecoveryScope = '';
+    this.knowledgeCacheRecoveryTarget = '';
+    this.knowledgeCacheRecoveryKind = '';
+  }
+  private async recoverDelegatedKnowledgeCacheIfNeeded(failedSeq: number): Promise<void> {
+    const afterSeq = this.knowledgeCacheRecoveryAfterSeq;
+    if (afterSeq <= 0 || failedSeq <= afterSeq) return;
+    const gen = this.knowledgeCacheRecoveryGen;
+    const scope = this.knowledgeCacheRecoveryScope;
+    const target = this.knowledgeCacheRecoveryTarget;
+    const kind = this.knowledgeCacheRecoveryKind;
+    if (!this.owns(gen, scope) || this.knowledgeKind !== kind) {
+      this.clearKnowledgeCacheRecovery();
+      return;
+    }
+    if (this.knowledgeCacheCommittedSeq > afterSeq) {
+      this.clearKnowledgeCacheRecovery();
+      return;
+    }
+    const hasNewerPending = this.knowledgeCachePendingSeq > afterSeq &&
+      this.knowledgeCachePendingSeq === this.knowledgeCacheSeq;
+    if (hasNewerPending) return;
+    this.clearKnowledgeCacheRecovery();
+    await this.refreshUnfilteredKnowledgeCache(gen, scope, target, kind);
+  }
   private commitUnfilteredKnowledgeSnapshot(
     rows: ResourceRow[],
     generation: number,
@@ -8418,6 +8470,9 @@ export class ClientModel {
   ): boolean {
     if (!this.owns(generation, scope) || this.knowledgeKind !== kind || this.knowledgeCacheSeq !== kSeq) return false;
     this.knowledgeCacheCommittedSeq = kSeq;
+    if (this.knowledgeCacheRecoveryAfterSeq > 0 && kSeq > this.knowledgeCacheRecoveryAfterSeq) {
+      this.clearKnowledgeCacheRecovery();
+    }
     this.knowledge = rows;
     this.indexKnowledgeArchive(rows, kind);
     this.syncSelectedFromResourceRows('knowledge', rows);
@@ -8484,6 +8539,8 @@ export class ClientModel {
         this.knowledgeCacheSeq === postAckKnowledgeSeq + 1 && !hasCurrentPostAckPending;
       if (!hasPostAckCommit && !hasCurrentPostAckPending && !directUnfilteredFailed) {
         await this.refreshUnfilteredKnowledgeCache(generation, scope, target, this.knowledgeKind);
+      } else if (!hasPostAckCommit && hasCurrentPostAckPending) {
+        this.armKnowledgeCacheRecovery(postAckKnowledgeSeq, generation, scope, target, this.knowledgeKind);
       }
       if (this.owns(generation, scope) && this.committedResourceListKind === 'knowledge' &&
         this.committedResourceFiltered && this.committedKnowledgeSearchQuery !== undefined) {
@@ -8577,6 +8634,8 @@ export class ClientModel {
           this.knowledgeCacheSeq === postDeleteKnowledgeSeq + 1 && !hasCurrentPostDeletePending;
         if (!hasPostDeleteCommit && !hasCurrentPostDeletePending && !directUnfilteredFailed) {
           await this.refreshUnfilteredKnowledgeCache(generation, scope, target, this.knowledgeKind);
+        } else if (!hasPostDeleteCommit && hasCurrentPostDeletePending) {
+          this.armKnowledgeCacheRecovery(postDeleteKnowledgeSeq, generation, scope, target, this.knowledgeKind);
         }
       }
       if (needsFilteredSearchReplacement && this.owns(generation, scope) &&
@@ -9574,6 +9633,7 @@ export class ClientModel {
       this.knowledgeCacheInFlight++;
       this.knowledgeCachePendingSeq = kSeq;
     }
+    let readFailed = false;
     try {
       const repo = this.repo(), rows = await repo.knowledge(kind, query);
       if (isUnfiltered) {
@@ -9583,6 +9643,7 @@ export class ClientModel {
         this.commitResourceRows(rows, 'knowledge', !isUnfiltered, kind, isUnfiltered ? undefined : query);
       }
     } catch (error) {
+      readFailed = true;
       if (this.owns(generation, scope) && this.knowledgeKind === kind && this.resourceListSeq === listSeq) this.failure(error as Error);
     } finally {
       if (isUnfiltered) {
@@ -9592,6 +9653,9 @@ export class ClientModel {
       if (this.owns(generation, scope) && this.resourceListSeq === listSeq && this.resourceListBusy) {
         this.resourceListBusy = false;
         this.busy = false;
+      }
+      if (isUnfiltered && readFailed) {
+        await this.recoverDelegatedKnowledgeCacheIfNeeded(kSeq);
       }
     }
   }

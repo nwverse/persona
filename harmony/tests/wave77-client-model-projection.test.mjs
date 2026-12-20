@@ -3855,3 +3855,269 @@ test('P2-R26-01: failed search clearing triggers fenced replacement unfiltered k
     stopClientTimers(m3);
   }
 });
+
+test('P2-R27-01: late rejection of delegated unfiltered knowledge read triggers one bounded fenced recovery without reclaiming foreground', async () => {
+  const makeK = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'knowledge');
+    r.manager = 'mgr-a';
+    return r;
+  };
+  const makeIn = (id, title) => {
+    const r = ResourceRow.from({ id, manager: 'mgr-a', title }, 'inbox');
+    r.manager = 'mgr-a';
+    return r;
+  };
+
+  // Case 1: Late-rejection variant of R27 Case 2 (Astra's exact reproduction)
+  const m1 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    let saved = false;
+    let saveCalls = 0;
+    let filteredCalls = 0;
+    let unfilteredCalls = 0;
+    let resolveFilteredA;
+    let rejectClearB;
+    const archiveCalls = [];
+    m1.repo = () => ({
+      save: async () => { saveCalls++; saved = true; },
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveFilteredA = r; });
+          return Promise.resolve([]);
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        if (unfilteredCalls === 2) return new Promise((_r, rej) => { rejectClearB = rej; });
+        return Promise.resolve(saved ? [newK] : [oldK]);
+      }
+    });
+    await m1.listResources('knowledge');
+    m1.selected = oldK;
+    const origIndex = m1.indexKnowledgeArchive.bind(m1);
+    m1.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m1.searchKnowledge('Old');
+
+    const saveTask = m1.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const clearTask = m1.searchKnowledge('');
+    resolveFilteredA([]);
+    assert.equal(await saveTask, true);
+    assert.equal(unfilteredCalls, 2, 'P2-R27-01(1): no duplicate GET C while B is pending');
+
+    rejectClearB(new Error('clear_get_down'));
+    await clearTask;
+    assert.equal(unfilteredCalls, 3, 'P2-R27-01(1): recovery GET C issued after delegated B rejects');
+    assert.equal(saveCalls, 1, 'P2-R27-01(1): zero duplicate mutation dispatches');
+    assert.equal(m1.knowledge[0]?.title, 'New');
+    assert.equal(m1.selected.title, 'New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New']);
+    assert.deepEqual(m1.resourceRows, []);
+  } finally {
+    stopClientTimers(m1);
+  }
+
+  // Case 2: Loaded cross-kind inboxSnap equivalent — recovery updates cache/selected/archive without reclaiming inbox
+  const m2 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    const newK = makeK('k-1', 'New');
+    const in1 = makeIn('in-1', 'Inbox 1');
+    let filteredCalls = 0;
+    let unfilteredCalls = 0;
+    let resolveFilteredA;
+    let rejectClearB;
+    const archiveCalls = [];
+    m2.repo = () => ({
+      save: async () => {},
+      inbox: async () => [in1],
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveFilteredA = r; });
+          return Promise.resolve([]);
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        if (unfilteredCalls === 2) return new Promise((_r, rej) => { rejectClearB = rej; });
+        return Promise.resolve([newK]);
+      }
+    });
+    await m2.listResources('knowledge');
+    m2.selected = oldK;
+    const origIndex = m2.indexKnowledgeArchive.bind(m2);
+    m2.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+    await m2.searchKnowledge('Old');
+
+    const saveTask = m2.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const clearTask = m2.searchKnowledge('');
+    resolveFilteredA([]);
+    assert.equal(await saveTask, true);
+
+    await m2.listResources('inbox');
+    const inboxSnap = m2.resourceRows;
+    rejectClearB(new Error('clear_get_down'));
+    await clearTask;
+    assert.equal(unfilteredCalls, 3);
+    assert.equal(m2.knowledge[0]?.title, 'New');
+    assert.equal(m2.selected.title, 'New');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['New']);
+    assert.equal(m2.resourceRows, inboxSnap, 'P2-R27-01(2): inboxSnap reference identity preserved');
+  } finally {
+    stopClientTimers(m2);
+  }
+
+  // Case 3a: Bounded retry — recovery GET C ALSO rejects -> strictly 1 recovery attempt
+  const m3a = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    let filteredCalls = 0;
+    let unfilteredCalls = 0;
+    let resolveFilteredA;
+    let rejectClearB;
+    m3a.repo = () => ({
+      save: async () => {},
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveFilteredA = r; });
+          return Promise.resolve([]);
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        if (unfilteredCalls === 2) return new Promise((_r, rej) => { rejectClearB = rej; });
+        return Promise.reject(new Error('recovery_also_down'));
+      }
+    });
+    await m3a.listResources('knowledge');
+    await m3a.searchKnowledge('Old');
+    const saveTask = m3a.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const clearTask = m3a.searchKnowledge('');
+    resolveFilteredA([]);
+    assert.equal(await saveTask, true);
+    rejectClearB(new Error('clear_get_down'));
+    await clearTask;
+    assert.equal(unfilteredCalls, 3, 'P2-R27-01(3a): strictly 1 bounded recovery attempt');
+  } finally {
+    stopClientTimers(m3a);
+  }
+
+  // Case 3b: Retired ownership — resetPendingSignalState() before GET B rejects -> NO recovery across retired scope
+  const m3b = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const oldK = makeK('k-1', 'Old');
+    let filteredCalls = 0;
+    let unfilteredCalls = 0;
+    let resolveFilteredA;
+    let rejectClearB;
+    m3b.repo = () => ({
+      save: async () => {},
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([oldK]);
+          if (filteredCalls === 2) return new Promise((r) => { resolveFilteredA = r; });
+          return Promise.resolve([]);
+        }
+        unfilteredCalls++;
+        if (unfilteredCalls === 1) return Promise.resolve([oldK]);
+        if (unfilteredCalls === 2) return new Promise((_r, rej) => { rejectClearB = rej; });
+        return Promise.resolve([]);
+      }
+    });
+    await m3b.listResources('knowledge');
+    await m3b.searchKnowledge('Old');
+    const saveTask = m3b.saveResource(oldK, 'New', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    const clearTask = m3b.searchKnowledge('');
+    resolveFilteredA([]);
+    assert.equal(await saveTask, true);
+    m3b.resetPendingSignalState(false);
+    rejectClearB(new Error('clear_get_down'));
+    await clearTask;
+    assert.equal(unfilteredCalls, 2, 'P2-R27-01(3b): no recovery after retired generation/scope reset');
+  } finally {
+    stopClientTimers(m3b);
+  }
+
+  // Case 4: Symmetric deleteResource delegated-pending late-rejection recovery
+  const m4 = createModel('hub-1', 'mgr-a', async () => ({}));
+  try {
+    const aOld = makeK('k-a', 'A-old');
+    const aNew = makeK('k-a', 'A-new');
+    const bRow = makeK('k-b', 'B');
+    let setupDone = false;
+    let filteredCalls = 0;
+    let postSetupUnfiltered = 0;
+    let resolveHeldSaveBg;
+    let resolveDelFiltered;
+    let rejectClearB;
+    const archiveCalls = [];
+    m4.repo = () => ({
+      save: async () => {},
+      remove: async () => {},
+      knowledge: (_kind, query) => {
+        if (query && query.trim()) {
+          filteredCalls++;
+          if (filteredCalls === 1) return Promise.resolve([aOld]);
+          if (filteredCalls === 2) return Promise.resolve([aNew]);
+          if (filteredCalls === 3) return new Promise((r) => { resolveDelFiltered = r; });
+          return Promise.resolve([aNew]);
+        }
+        if (!setupDone) return Promise.resolve([aOld, bRow]);
+        postSetupUnfiltered++;
+        if (postSetupUnfiltered === 1) return new Promise((r) => { resolveHeldSaveBg = r; });
+        if (postSetupUnfiltered === 2) return new Promise((_r, rej) => { rejectClearB = rej; });
+        return Promise.resolve([aNew]);
+      }
+    });
+    await m4.listResources('knowledge');
+    setupDone = true;
+    m4.selected = aOld;
+    await m4.searchKnowledge('A');
+    const origIndex = m4.indexKnowledgeArchive.bind(m4);
+    m4.indexKnowledgeArchive = (rows, kind) => {
+      archiveCalls.push(rows.map((r) => r.title));
+      origIndex(rows, kind);
+    };
+
+    const saveATask = m4.saveResource(aOld, 'A-new', '', false);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(postSetupUnfiltered, 1);
+
+    const delTask = m4.deleteResource(bRow);
+    await new Promise((r) => setTimeout(r, 5));
+    const clearTask = m4.searchKnowledge('');
+    resolveDelFiltered([aNew]);
+    assert.equal(await delTask, true);
+    assert.equal(postSetupUnfiltered, 2, 'P2-R27-01(4): delete delegates to pending GET B without duplicate GET C');
+
+    rejectClearB(new Error('clear_get_down'));
+    await clearTask;
+    assert.equal(postSetupUnfiltered, 3, 'P2-R27-01(4): recovery GET C issued after delegated B rejects');
+    assert.deepEqual(m4.knowledge.map((r) => r.title), ['A-new']);
+    assert.equal(m4.selected.title, 'A-new');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['A-new']);
+
+    // Stale pre-delete saveA bg GET #1 [A-new, B] cannot resurrect B
+    resolveHeldSaveBg([aNew, bRow]);
+    assert.equal(await saveATask, true);
+    assert.deepEqual(m4.knowledge.map((r) => r.title), ['A-new'], 'P2-R27-01(4): stale GET #1 cannot resurrect B');
+    assert.deepEqual(archiveCalls[archiveCalls.length - 1], ['A-new']);
+  } finally {
+    stopClientTimers(m4);
+  }
+});
