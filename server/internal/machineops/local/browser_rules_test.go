@@ -8,13 +8,17 @@ package local
 // exercise this engine through the BrowserHost adapter.
 
 import (
+	"os"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/machineops/local/fileinfo"
 
 	"github.com/nwverse/persona/server/internal/machineops/local/machinefile"
 )
 
-// TestIsSameOrSubdir is the exact table migrated from node fileedit_test.go.
+// TestIsSameOrSubdir is the exact table migrated verbatim from node
+// fileedit_test.go (same test name and cases).
 func TestIsSameOrSubdir(t *testing.T) {
 	cases := []struct {
 		dir, parent string
@@ -101,5 +105,17 @@ func TestEditCASMatchesTable(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%s: editCASMatches = %v want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestUnixModeKeepsSpecialBits is migrated verbatim from node
+// files_info_test.go; it pins setuid/setgid/sticky encoding through the shared
+// fileinfo core the node unixMode shim forwards to.
+func TestUnixModeKeepsSpecialBits(t *testing.T) {
+	if m := fileinfo.UnixMode(os.ModeSetuid | os.ModeSticky | 0o755); m != 0o5755 {
+		t.Fatalf("mode %o, want 5755", m)
+	}
+	if m := fileinfo.UnixMode(os.ModeSetgid | 0o640); m != 0o2640 {
+		t.Fatalf("mode %o, want 2640", m)
 	}
 }
