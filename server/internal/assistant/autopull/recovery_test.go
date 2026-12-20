@@ -272,3 +272,55 @@ func TestRecoveryDecisionAndHoldBoundaries(t *testing.T) {
 		t.Fatal("private or internal card leaked")
 	}
 }
+
+func TestRecoveryInterleavedCards(t *testing.T) {
+	now := time.Now().UTC()
+	var b Book
+	b.SetNow(func() time.Time { return now })
+	first := proto.Interaction{ID: "question", Kind: proto.IxQuestion, TodoID: "task", CreatedAt: now.Add(-2 * time.Minute)}
+	second := proto.Interaction{ID: "permission", Kind: proto.IxPermission, TodoID: "task", CreatedAt: now.Add(-time.Minute)}
+	allow := true
+	b.ObserveCard(second, "resolved", proto.Resolution{Allow: &allow})
+	if b.incidents["task"].Card != second.ID {
+		t.Fatal("first completion missing")
+	}
+	now = now.Add(time.Minute)
+	answer := proto.Resolution{Answers: map[string]string{"Choice": "A"}}
+	b.ObserveCard(first, "resolved", answer)
+	got := b.incidents["task"]
+	if got.Card != first.ID || !got.At.Equal(now) || got.Cause != proto.OutcomeAnswered {
+		t.Fatalf("later answer lost: %+v", got)
+	}
+	now = now.Add(time.Minute)
+	b.ObserveCard(first, "resolved", answer)
+	if b.incidents["task"] != got {
+		t.Fatal("duplicate answer restarted the quiet period")
+	}
+}
+
+func TestRecoveryNoSeparateEscalation(t *testing.T) {
+	for _, main := range []string{"", "lead"} {
+		st := newMemSettingStore()
+		now := time.Now().UTC()
+		var b Book
+		b.SetNow(func() time.Time { return now })
+		b.ObserveGuard("task", "lead", false)
+		checks := 0
+		inspect := func(Recovery) (string, string) {
+			checks++
+			return "lead", "round"
+		}
+		send := func(Recovery, string, string, string) (bool, bool, bool) { return true, false, false }
+		if b.SweepRecovery(t.Context(), st, now.Add(recoveryQuiet), main, inspect, send) != 1 {
+			t.Fatal("missing initial wake")
+		}
+		for _, target := range []string{main, "other"} {
+			var restarted Book
+			restarted.SweepRecovery(t.Context(), st, now.Add(2*time.Hour), target, inspect, send)
+			s := restarted.recovery
+			if checks != 1 || s.Reason != "no_stall" || s.LastWakeAt.IsZero() || !s.LastEscalationAt.IsZero() {
+				t.Fatalf("completed wake revisited: %+v", s)
+			}
+		}
+	}
+}

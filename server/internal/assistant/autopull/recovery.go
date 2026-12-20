@@ -23,6 +23,7 @@ const (
 )
 
 type incident struct {
+	WakeOnly  bool      `json:"wake_only,omitempty"`
 	Decision  bool      `json:"decision,omitempty"`
 	Attempt   time.Time `json:"attempt,omitzero"`
 	Cause     string    `json:"cause"`
@@ -51,6 +52,11 @@ func (b *Book) ObserveGuard(id, owner string, permission bool) {
 }
 
 func (b *Book) ObserveCard(ix proto.Interaction, status string, r proto.Resolution) {
+	b.ObserveCardAfter(ix, status, r, time.Time{})
+}
+
+// ObserveCardAfter includes the card's own ordered decision writes in its baseline.
+func (b *Book) ObserveCardAfter(ix proto.Interaction, status string, r proto.Resolution, last time.Time) {
 	if ix.TodoID == "" || ix.ID == "" || ix.CreatedAt.IsZero() || ix.Private || ix.MirrorOf != "" || ix.ToolName == "ask_user" && cardpolicy.QuestionOwnerSource(ix) == "" {
 		return
 	}
@@ -78,7 +84,11 @@ func (b *Book) ObserveCard(ix proto.Interaction, status string, r proto.Resoluti
 	default:
 		return
 	}
-	b.observe(string(ix.TodoID), incident{Cause: outcome, Card: ix.ID, Created: ix.CreatedAt.UTC(), At: b.Now().UTC()})
+	at := b.Now().UTC()
+	if last.After(at) {
+		at = last.UTC()
+	}
+	b.observe(string(ix.TodoID), incident{Cause: outcome, Card: ix.ID, Created: ix.CreatedAt.UTC(), At: at})
 }
 
 // An irreversible decision past its reminder deadline can still be open.
@@ -106,7 +116,7 @@ func (b *Book) observe(id string, e incident) {
 		b.incidents = make(map[string]incident)
 	}
 	old, ok := b.incidents[id]
-	if ok && (!e.At.After(old.At) || e.Card != "" && old.Card != "" && !e.Created.After(old.Created)) {
+	if ok && (!e.At.After(old.At) || e.Card != "" && e.Card == old.Card && !e.Created.After(old.Created)) {
 		return
 	}
 	b.incidents[id] = e
@@ -216,7 +226,7 @@ func (r Recovery) message(to, generation string, now time.Time) (string, string)
 	return text, "recovery:" + IdleOnceID(to, []string{key}, cmp.Or(r.Attempt, now))
 }
 
-func (b *Book) recoveryDue(saved map[string]incident, now time.Time, s *assistantwire.SelfCheckStallRecovery) []Recovery {
+func (b *Book) recoveryDue(saved map[string]incident, now time.Time, main string, s *assistantwire.SelfCheckStallRecovery) []Recovery {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.incidents == nil {
@@ -243,6 +253,9 @@ func (b *Book) recoveryDue(saved map[string]incident, now time.Time, s *assistan
 		}
 		if e.Escalated.After(s.LastEscalationAt) {
 			s.LastEscalationAt = e.Escalated
+		}
+		if !e.Woke.IsZero() && (e.WakeOnly || main == "" || e.Owner == main) {
+			continue
 		}
 		if now.Sub(e.At) >= recoveryQuiet && e.Escalated.IsZero() {
 			due = append(due, Recovery{id, e})
@@ -282,7 +295,7 @@ func (b *Book) SweepRecovery(ctx context.Context, st SettingStore, now time.Time
 		s.Reason = "store_unavailable"
 		return 0
 	}
-	due := b.recoveryDue(saved, now, &s)
+	due := b.recoveryDue(saved, now, main, &s)
 	delivered := 0
 	for _, r := range due {
 		if ctx.Err() != nil {
@@ -305,7 +318,7 @@ func (b *Book) SweepRecovery(ctx context.Context, st SettingStore, now time.Time
 		}
 		to := owner
 		if !r.Woke.IsZero() {
-			if main == "" || owner == main || now.Sub(r.Woke) < recoveryGrace {
+			if now.Sub(r.Woke) < recoveryGrace {
 				s.Reason = "grace"
 				continue
 			}
@@ -338,6 +351,7 @@ func (b *Book) SweepRecovery(ctx context.Context, st SettingStore, now time.Time
 			if r.Woke.IsZero() {
 				s.Reason = "wake"
 				next.Woke, s.LastWakeAt = now, now
+				next.WakeOnly = main == "" || owner == main
 			} else {
 				s.Reason = "escalated"
 				next.Escalated, s.LastEscalationAt = now, now

@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -17,7 +19,7 @@ import (
 )
 
 func TestStallRecoveryRelayAndRadar(t *testing.T) {
-	for _, tc := range []string{"guard", "decision", "approval", "parked", "cancelled", "completed", "external", "pending", "busy", "active_tool", "progress", "reopened", "blocker", "switched", "off", "new_worker", "pending_plan"} {
+	for _, tc := range []string{"guard", "role", "foreign", "ask_user", "AskUserQuestion", "main_held", "decision", "approval", "parked", "cancelled", "completed", "external", "pending", "busy", "active_tool", "progress", "reopened", "blocker", "switched", "off", "new_worker", "pending_plan"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := t.Context()
 			now := time.Now().UTC().Truncate(time.Second)
@@ -30,9 +32,14 @@ func TestStallRecoveryRelayAndRadar(t *testing.T) {
 			row := db.TodoRow{ID: "sample-task", Origin: "lead", Title: "Review example", DirectionID: "lead", CreatedAt: before, UpdatedAt: before}
 			v := db.TodoSupervisionRow{TodoID: row.ID, Supervisor: "lead", SupervisorSource: "plan", UpdatedAt: before}
 			st := &idleStore{blockedTodoStore: &blockedTodoStore{integrationStore: &integrationStore{MemStore: &platformtest.MemStore{}}}}
+			question := tc == "ask_user" || tc == "AskUserQuestion"
+			guard := tc == "guard" || tc == "role" || tc == "foreign"
+			escalates := question || tc == "guard" || tc == "role" || tc == "decision" || tc == "approval"
 			at := now
 			mode := "all"
 			switch tc {
+			case "foreign":
+				row.Origin = "main"
 			case "parked":
 				v.State = "parked"
 			case "cancelled":
@@ -64,7 +71,28 @@ func TestStallRecoveryRelayAndRadar(t *testing.T) {
 			}
 			st.todoRows = []db.TodoRow{row}
 			st.supRows = []db.TodoSupervisionRow{v}
-			if tc == "guard" {
+			var store assistant.Store = st
+			var database *db.DB
+			if question {
+				database = openEvidenceDB(t)
+				if err := database.CreateTodo(ctx, row); err != nil {
+					t.Fatal(err)
+				}
+				if err := database.PutTodoSupervision(ctx, v); err != nil {
+					t.Fatal(err)
+				}
+				store = repositorystore.New(database)
+			} else if tc == "role" {
+				profile := models.ModelProfile{ID: "review", Name: "Review", Tiers: map[string]models.ModelTier{
+					"guarded": {Launcher: "claude", Model: "example", Readonly: true},
+				}}
+				if err := st.PutSetting(ctx, models.ModelProfilesKey, models.ModelProfiles{Revision: 1, Profiles: []models.ModelProfile{profile}}); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: profile.ID}); err != nil {
+					t.Fatal(err)
+				}
+			} else if guard {
 				if err := st.PutSetting(ctx, db.TodoStagesKey, map[string]any{row.ID: map[string]any{"readonly": true, "readonly_at": before}}); err != nil {
 					t.Fatal(err)
 				}
@@ -79,7 +107,7 @@ func TestStallRecoveryRelayAndRadar(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := st.PutSetting(ctx, "assistant", map[string]any{"machine_id": "m1", "main": "main", "launcher": "claude", "timezone": "UTC", "leaders": []string{"lead"}, "auto_supervision_mode": mode}); err != nil {
+			if err := store.PutSetting(ctx, "assistant", map[string]any{"main_background_holds_turn": tc == "main_held", "machine_id": "m1", "main": "main", "launcher": "claude", "timezone": "UTC", "leaders": []string{"lead"}, "auto_supervision_mode": mode}); err != nil {
 				t.Fatal(err)
 			}
 			dev := &idleDevices{root: root, now: now, receiptTestDevices: &receiptTestDevices{machineID: "m1", sessions: []proto.Session{leader, main, worker}, connectedAt: before}}
@@ -98,7 +126,7 @@ func TestStallRecoveryRelayAndRadar(t *testing.T) {
 					return json.Marshal(map[string]any{"ok": ok, "session": s})
 				case assistant.DeviceSessionSend, assistant.DeviceSessionSendOnce, assistant.DeviceAssistantSend:
 					sent = append(sent, sid)
-					if tc == "guard" && !strings.Contains(string(p.Params), "read-only to writable continuation refused") {
+					if guard && !strings.Contains(string(p.Params), "read-only to writable continuation refused") {
 						t.Error("missing write boundary cause")
 					}
 					if !strings.Contains(string(p.Params), row.ID) {
@@ -108,15 +136,47 @@ func TestStallRecoveryRelayAndRadar(t *testing.T) {
 				}
 				return json.RawMessage(`{"ok":true}`), nil
 			}}
-			svc := assistant.New(assistant.Options{Hub: hub, Devices: dev, Store: func() assistant.Store { return st }, Logf: t.Logf})
+			svc := assistant.New(assistant.Options{Hub: hub, Devices: dev, Store: func() assistant.Store { return store }, Logf: t.Logf})
 			defer svc.Close()
 			svc.SetAutopullNow(func() time.Time { return dev.now })
-			if tc == "guard" {
-				args, _ := json.Marshal(map[string]any{"tasks": []any{map[string]any{"role": "worker", "title": "Implement example", "prompt": "Update the example", "continues": row.ID, "continues_why": "Apply the review", "cwd": root, "machine": "m1"}}})
-				result := svc.Tool(ctx, assistant.ToolCall{Name: "task_plan", MachineID: "m1", SessionID: "lead", Arguments: args})
-				if !result.IsError || !strings.Contains(resultText(result), row.ID) {
-					t.Fatalf("missing guard denial: %s", resultText(result))
+			if guard {
+				task := map[string]any{"role": "worker", "title": "Implement example", "prompt": "Update the example", "continues": row.ID, "continues_why": "Apply the review", "cwd": root, "machine": "m1"}
+				if tc == "role" {
+					task["tier"], task["permission"], task["continues"] = "guarded", "bypassPermissions", "  "+row.ID+"  "
 				}
+				args, _ := json.Marshal(map[string]any{"tasks": []any{task}})
+				refuse := func(caller, evidence string) {
+					t.Helper()
+					result := svc.Tool(ctx, assistant.ToolCall{Name: "task_plan", MachineID: "m1", SessionID: caller, Arguments: args})
+					if !result.IsError || !strings.Contains(resultText(result), evidence) {
+						t.Fatalf("missing guard denial: %s", resultText(result))
+					}
+				}
+				if tc == "role" {
+					refuse("lead", "guarded")
+				} else {
+					refuse("lead", row.ID)
+				}
+				if tc == "foreign" {
+					dev.now = now.Add(time.Minute)
+					refuse("main", row.ID)
+					escalates = true // The original supervisor's refusal must survive.
+				}
+			}
+			if question {
+				ix := proto.Interaction{Kind: proto.IxQuestion, ID: "bound", TodoID: "sample-task", CreatedAt: before,
+					ToolName: tc, ToolInput: json.RawMessage(`{"why_owner":"priority"}`), MachineID: "m1", SessionID: "worker"}
+				answer := proto.Resolution{Answers: map[string]string{"First": "A", "Second": "B"}}
+				svc.InteractionResolved(ctx, assistant.InteractionResolved{Interaction: ix, Resolution: answer, Status: "resolved"})
+				rows, err := database.ListTodoDecisions(ctx, row.ID, false)
+				if err != nil || len(rows) != 2 || !rows[1].CreatedAt.After(rows[0].CreatedAt) {
+					t.Fatalf("ordered decisions: %+v, %v", rows, err)
+				}
+				saved, err := database.GetTodo(ctx, row.ID)
+				if err != nil || saved == nil || !saved.UpdatedAt.Equal(rows[1].CreatedAt) {
+					t.Fatalf("last decision did not advance the task: %v", err)
+				}
+				now = saved.UpdatedAt
 			}
 			if tc == "pending" {
 				svc.InteractionResolved(ctx, assistant.InteractionResolved{Interaction: proto.Interaction{ID: "older", Kind: proto.IxQuestion, TodoID: "sample-task", CreatedAt: before}, Status: "expired"})
@@ -125,11 +185,17 @@ func TestStallRecoveryRelayAndRadar(t *testing.T) {
 				allow := true
 				svc.InteractionResolved(ctx, assistant.InteractionResolved{Interaction: proto.Interaction{ID: "card", Kind: proto.IxPermission, MachineID: "m1", SessionID: "worker", CreatedAt: before}, Resolution: proto.Resolution{Allow: &allow}, Status: "resolved"})
 			}
-			for _, minutes := range []int{0, 20, 30, 60, 90, 180} {
+			for _, minutes := range []int{0, 20, 29, 30, 60, 89, 90, 95, 180} {
 				dev.now = now.Add(time.Duration(minutes) * time.Minute)
 				got := svc.IdleCapacityTick(ctx)
 				want := 0
-				if (tc == "guard" || tc == "decision" || tc == "approval") && (minutes == 30 || minutes == 90) {
+				if tc == "main_held" && (minutes == 90 || minutes == 95) {
+					reason := fetchSelfCheck(t, svc).AutopullStatus.StallRecovery.Reason
+					if minutes == 90 && reason != "relay_suppressed" || minutes == 95 && reason != "backoff" {
+						t.Fatalf("minute %d: %s", minutes, reason)
+					}
+				}
+				if escalates && (minutes == 30 || minutes == 90) || tc == "main_held" && minutes == 30 {
 					want = 1
 				}
 				if got != want {
@@ -137,13 +203,17 @@ func TestStallRecoveryRelayAndRadar(t *testing.T) {
 					t.Fatalf("minute %d got %d, want %d, sent=%v radar=%+v", minutes, got, want, sent, rep.AutopullStatus.StallRecovery)
 				}
 			}
-			if tc == "guard" || tc == "decision" || tc == "approval" {
+			if escalates {
 				if strings.Join(sent, ",") != "lead,main" {
 					t.Fatalf("delivery order %v", sent)
 				}
 				rep := fetchSelfCheck(t, svc)
 				if rep.AutopullStatus == nil || rep.AutopullStatus.StallRecovery == nil || rep.AutopullStatus.StallRecovery.LastEscalationAt.IsZero() {
 					t.Fatal("missing recovery telemetry")
+				}
+			} else if tc == "main_held" {
+				if strings.Join(sent, ",") != "lead" {
+					t.Fatalf("held main received escalation: %v", sent)
 				}
 			} else if len(sent) != 0 {
 				t.Fatalf("unexpected sends %v", sent)

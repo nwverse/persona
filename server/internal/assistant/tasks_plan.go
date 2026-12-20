@@ -220,8 +220,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		callerPermission := asked
 		t.CallerPermission = &callerPermission
 		if err := s.enforceReadonlyRole(ctx, t, rolePolicies); err != nil {
-			if prior, ok := s.todoNow(cmp.Or(t.Continues, t.ReuseTodo)); ok && supervisorOf(prior) == sessionID {
-				s.autopull.ObserveGuard(prior.ID, sessionID, false)
+			if prior, ok := s.todoNow(cmp.Or(strings.TrimSpace(t.Continues), strings.TrimSpace(t.ReuseTodo))); ok {
+				s.observeReadonlyGuard(prior, sessionID)
 			}
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}

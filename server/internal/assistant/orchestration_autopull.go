@@ -156,30 +156,6 @@ func (s *Service) recordAutopullReplenishTodoDeleted(ctx context.Context, t Todo
 
 func appendAutopullReplenishMarker(notes string) string { return autopull.AppendReplenishMarker(notes) }
 
-func (s *Service) onAutopullTurnWorking(machine, sessionID string, wokeByTask bool) {
-	s.autopull.OnTurnWorking(s.autopullCanonMachine(machine), sessionID, wokeByTask)
-}
-
-func (s *Service) onAutopullTurnEndSeen(machine, sessionID string, background bool) {
-	s.autopull.OnTurnEndSeen(s.autopullCanonMachine(machine), sessionID, background)
-}
-
-func (s *Service) holdAutopullQuietTurn(machine, sessionID string) {
-	s.autopull.HoldQuietTurn(s.autopullCanonMachine(machine), sessionID)
-}
-
-func (s *Service) clearAutopullStaleTurns(machine, sessionID string) {
-	s.autopull.ClearStaleTurns(s.autopullCanonMachine(machine), sessionID)
-}
-
-func (s *Service) pruneAutopullGoneTurns(machine string, list []proto.Session) {
-	s.autopull.PruneGoneTurns(s.autopullCanonMachine(machine), list)
-}
-
-func (s *Service) markAutopullReplenishTurn(machine, sessionID string, now time.Time) {
-	s.autopull.MarkReplenishTurn(s.autopullCanonMachine(machine), sessionID, now)
-}
-
 func (s *Service) clearAutopullReplenishTurn(machine, sessionID string) {
 	s.autopull.ClearReplenishTurn(s.autopullCanonMachine(machine), sessionID)
 }
@@ -188,20 +164,12 @@ func (s *Service) autopullReplenishTurnActive(machine, sessionID string) bool {
 	return s.autopull.ReplenishTurnActive(s.autopullCanonMachine(machine), sessionID)
 }
 
-func (s *Service) markAutopullQuietTurn(machine, sessionID string, now time.Time) {
-	s.autopull.MarkQuietTurn(s.autopullCanonMachine(machine), sessionID, now)
-}
-
 func (s *Service) clearAutopullQuietTurn(machine, sessionID string) {
 	s.autopull.ClearQuietTurn(s.autopullCanonMachine(machine), sessionID)
 }
 
 func (s *Service) autopullQuietTurnActive(machine, sessionID string) bool {
 	return s.autopull.QuietTurnActive(s.autopullCanonMachine(machine), sessionID)
-}
-
-func (s *Service) consumeAutopullQuietTurn(machine, sessionID string) bool {
-	return s.autopull.ConsumeQuietTurn(s.autopullCanonMachine(machine), sessionID)
 }
 
 // autopullIdleDirectionsLoop runs the bounded periodic sweep until ctx ends.
@@ -254,7 +222,8 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 	s.accept.mu.Lock()
 	if s.loadAcceptLocked(ctx) {
 		for id, a := range s.accept.asks {
-			if a != nil && decideAsk(a) && !a.Superseded && !a.BySupervisor && !a.ByAssistant && !a.AcceptedAt.IsZero() && now.Sub(a.AcceptedAt) <= autopull.RecoveryHorizon {
+			if a != nil && decideAsk(a) && !a.Superseded && !a.BySupervisor && !a.ByAssistant &&
+				!a.AcceptedAt.IsZero() && now.Sub(a.AcceptedAt) <= autopull.RecoveryHorizon {
 				s.autopull.ObserveDecision(id, acceptCardKey(id, a.AskedAt), a.AskedAt, a.AcceptedAt, a.WithdrawnAt, a.ByDefault)
 			}
 		}
@@ -267,7 +236,9 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 		machine := s.conversationMachineWithSettings(ctx, cfg, id)
 		c, ok := s.session(ctx, machine, id)
 		_, present := s.ownersPresent(now)[id]
-		return machine, c, machine != "" && !present && autopull.LeaderSessionStatus(c, ok) == "" && !autopull.RecoveryBusy(c, now) && !s.autopullLeaderPolicyBlocked(ctx, machine, id) && s.autopullRelayStatus(ctx, machine, id) == ""
+		idle := machine != "" && !present && autopull.LeaderSessionStatus(c, ok) == "" && !autopull.RecoveryBusy(c, now)
+		return machine, c, idle && !s.autopullLeaderPolicyBlocked(ctx, machine, id) &&
+			s.autopullRelayStatus(ctx, machine, id) == ""
 	}
 	inspect := func(r autopull.Recovery) (string, string) {
 		if s.ensureTodosLoaded(ctx) != nil {
@@ -281,7 +252,9 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 			v.parking() != nil || !r.ReviewAllows(v.State, v.UpdatedAt) || v.QuietUntil != nil && v.QuietUntil.After(now) {
 			return "", ""
 		}
-		if r.Moved(t.UpdatedAt, t.CreatedAt, t.runtimeAt, stuckHandledAt(v)) || v.Progress != nil && r.Moved(v.Progress.At) || v.ResumedAt != nil && r.Moved(*v.ResumedAt) || t.ReopenedAt != nil && t.ReopenedAt.After(r.Created) {
+		progressed := r.Moved(t.UpdatedAt, t.CreatedAt, t.runtimeAt, stuckHandledAt(v)) ||
+			v.Progress != nil && r.Moved(v.Progress.At) || v.ResumedAt != nil && r.Moved(*v.ResumedAt)
+		if progressed || t.ReopenedAt != nil && t.ReopenedAt.After(r.Created) {
 			return "", ""
 		}
 		if v.Waits != nil && !r.MatchesCard(v.Waits.InteractionID) || r.HoldsWait(t.Phase, t.WaitState) || s.isWorkspaceDispatching(t.ID) {
@@ -295,13 +268,16 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 			return "", ""
 		}
 		for _, a := range t.Agents {
-			if w := v.ownerSessionWork(a.MachineID, a.SessionID); r.Moved(a.LinkedAt) || a.active() && r.Moved(s.lastProgressAt(a.MachineID, a.SessionID)) || w != nil && r.Moved(w.AssignedAt) {
+			w := v.ownerSessionWork(a.MachineID, a.SessionID)
+			if r.Moved(a.LinkedAt) || w != nil && r.Moved(w.AssignedAt) {
 				return "", ""
 			}
-			if a.active() {
-				if c, ok := s.session(ctx, a.MachineID, a.SessionID); !ok || autopull.RecoveryBusy(c, now) {
-					return "", ""
-				}
+			if !a.active() {
+				continue
+			}
+			c, ok := s.session(ctx, a.MachineID, a.SessionID)
+			if !ok || autopull.RecoveryBusy(c, now) || r.Moved(s.lastProgressAt(a.MachineID, a.SessionID)) {
+				return "", ""
 			}
 		}
 		task, err := s.readinessPlan(ctx, t)
@@ -319,7 +295,9 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 		}
 		machine, _, available := recipient(owner)
 		pending := s.autopullPendingCards(r)
-		if !available || pending.HasSession(owner) || autopullPendingHasTodoCard(pending, t) || s.autopullAncestorsBlocked(ctx, machine, t, pending, now) || s.autopullTodoPolicyOrSpacesBlocked(ctx, machine, t) {
+		held := pending.HasSession(owner) || autopullPendingHasTodoCard(pending, t)
+		if !available || held || s.autopullAncestorsBlocked(ctx, machine, t, pending, now) ||
+			s.autopullTodoPolicyOrSpacesBlocked(ctx, machine, t) {
 			return "", ""
 		}
 		return owner, todoReadyKey(t)
@@ -507,7 +485,7 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 				continue
 			}
 			if inQuietHours {
-				s.markAutopullQuietTurn(dir.machine, dir.id, now)
+				s.autopull.MarkQuietTurn(s.autopullCanonMachine(dir.machine), dir.id, now)
 			}
 			err := s.tryDirectRelay(ctx, dir.machine, dir.id, &msg)
 			if relaySuppressed(err) {
@@ -591,9 +569,9 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 			continue
 		}
 		if inQuietHours {
-			s.markAutopullQuietTurn(dir.machine, dir.id, now)
+			s.autopull.MarkQuietTurn(s.autopullCanonMachine(dir.machine), dir.id, now)
 		}
-		s.markAutopullReplenishTurn(dir.machine, dir.id, now)
+		s.autopull.MarkReplenishTurn(s.autopullCanonMachine(dir.machine), dir.id, now)
 		err := s.tryDirectRelay(ctx, dir.machine, dir.id, &msg)
 		if relaySuppressed(err) {
 			if inQuietHours {
@@ -793,10 +771,15 @@ func (s *Service) autopullDirectionActive(ctx context.Context, dirID string, ses
 				t, ok := s.todoNow(pt.TodoID)
 				belongs = ok && todoMatchesSupervisorDirection(t, dirID, dirID, leaders)
 			}
-			if !belongs || pt.TodoID != "" && countedTodos[pt.TodoID] {
+			if !belongs {
 				continue
 			}
-			countedTodos[pt.TodoID] = true
+			if pt.TodoID != "" {
+				if countedTodos[pt.TodoID] {
+					continue
+				}
+				countedTodos[pt.TodoID] = true
+			}
 			live++
 		}
 	}
@@ -824,7 +807,8 @@ func (s *Service) autopullPendingCards(recovery ...autopull.Recovery) autopull.P
 	}
 	s.ownerWaits.mu.Lock()
 	for _, w := range s.ownerWaits.cards {
-		if len(recovery) == 0 || !recovery[0].ExpiredOccurrence(w.CardID, w.CreatedAt) {
+		if len(recovery) == 0 || w.TodoID != "" && recovery[0].Task() != w.TodoID ||
+			!recovery[0].ExpiredOccurrence(w.CardID, w.CreatedAt) {
 			snap.AddOwnerWait(w.SessionID, w.Supervisor, w.TodoID)
 		}
 	}
