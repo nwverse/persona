@@ -1220,12 +1220,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		// the Codex app-server. Keep them out of both startup and reuse decisions.
 		execution.Interactive, execution.CacheKeepalive = false, nil
 	}
-	if agent == traexAgent {
-		if !traexAssistantOrigin(origin, originKnown) || (!resume && origin != originInbox && !requested.OriginKnown) {
-			return "", errTraexAssistantOrigin
-		}
-		mode = traexPermissionMode(origin, mode)
-	}
 	if startTier != "" && agent != "codex" {
 		return "", serviceTierRefusal(ctx, "assistant_service_tier_unsupported")
 	}
@@ -2078,10 +2072,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				werr = p.writeInput(in) // a new id each attempt: a process that died may have written the last one down
 			}
 			if werr == nil {
-				if !wasBusy {
+				if n.commitModelChoice(id, execution); !wasBusy {
 					n.ttft.arm(id, sentAt, "")
+				} else {
+					markSendQueued(ctx) // written into a running turn: it joins that turn or waits for its end (assistant_queue.go)
 				}
-				n.commitModelChoice(id, execution)
 			}
 			timing.Mark("input_written", werr == nil)
 		}
