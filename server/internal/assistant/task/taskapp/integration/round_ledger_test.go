@@ -150,6 +150,9 @@ func ledgerTask(t *testing.T, judgeReply string, st func(*db.DB) assistant.Store
 	if err := database.PutSetting(t.Context(), "assistant", map[string]any{"machine_id": "server", "main": "main0001", "done_delay_ms": 1}); err != nil {
 		t.Fatal(err)
 	}
+	// A hub that kept its ledger since before the task: written before the service reads it, as one written behind its
+	// back is another service's (the service's next write of its own is refused, and it reads the ledger again).
+	rr5BackdateLedger(t, database)
 	hub := newRRHub(t, judgeReply)
 	hub.setSessions("server", proto.Session{SessionID: "main0001", MachineID: "server", Assistant: true,
 		Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/home/u/.persona/assistant"})
@@ -179,7 +182,6 @@ func ledgerTask(t *testing.T, judgeReply string, st func(*db.DB) assistant.Store
 	if code != http.StatusOK || json.Unmarshal(body, &list) != nil || len(list.Todos) != 1 {
 		t.Fatalf("GET /api/v1/todos = %d: %s", code, body)
 	}
-	rr5BackdateLedger(t, database)
 	for _, pid := range peers {
 		if c, b := resumeHTTPJSON(t, s, http.MethodPut, "/api/v1/todos/"+list.Todos[0].ID+"/agents/box/"+pid, nil); c != http.StatusOK {
 			t.Fatalf("PUT peer %s = %d: %s", pid, c, b)
@@ -838,13 +840,14 @@ func isClosed(c <-chan struct{}) bool {
 
 // TestRecheckOvertakenByAParkAppliesNothing: a Re-check reads the task, and its supervisor parks the task while the
 // Re-check is still judging (held at its read of the task's run). A park writes a review without a new rework round, so
-// the Re-check's judgment is of a round that is over: it applies nothing, says so, and the task stays parked.
+// the Re-check's judgment is of a round that is over: it applies nothing, says so, and the task stays parked. The
+// sweep that looks at the round's ends next keeps them as ended before the park, and judges nothing.
 func TestRecheckOvertakenByAParkAppliesNothing(t *testing.T) {
 	restore := assistant.SetSuperviseTimings(10*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond)
 	t.Cleanup(restore)
 	parentID, peerID := "01a27901-parked-parent", "01a27901-parked-peer"
 	var st *ledgerStore
-	s, hub, _, todoID := ledgerTask(t, `{"verdict":"done","reason":"round 1 verified"}`,
+	s, hub, database, todoID := ledgerTask(t, `{"verdict":"done","reason":"round 1 verified"}`,
 		func(d *db.DB) assistant.Store { st = &ledgerStore{DB: d}; return st }, parentID, peerID)
 	t1 := time.Now().UTC()
 	hub.setConnectedAt("box", t1)
@@ -891,8 +894,25 @@ func TestRecheckOvertakenByAParkAppliesNothing(t *testing.T) {
 	if state := readStaleTodo(t, s, todoID).Supervision.State; state != "parked" {
 		t.Fatalf("a Re-check overtaken by a park wrote over it: state=%q", state)
 	}
+	// Run until the sweep took up one of the round's ends (as ended before the park, or as a turn to judge), and then
+	// stop it: the end of Run waits for the recoveries and judgments it began, so whatever it does with that end is done.
 	calls := hub.judgeCalls.Load()
-	runSupervisionSweeps(t, s, hub.settleIntegrationHub, 4)
+	runCtx, stopRun := context.WithCancel(t.Context())
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		s.Run(runCtx)
+	}()
+	tookUp := pollUntil(10*time.Second, func() bool {
+		doc, _ := readTaskTurnsDoc(t, database)
+		key := doc.Turns[todoID].Key
+		return key == "parked-p1" || key == "parked-a1"
+	})
+	stopRun()
+	<-ran
+	if !tookUp {
+		t.Fatal("the sweep never took up the parked round's ends")
+	}
 	if state := readStaleTodo(t, s, todoID).Supervision.State; state != "parked" || hub.judgeCalls.Load() != calls {
 		t.Fatalf("the sweep judged the parked round again: state=%q judged=%d", state, hub.judgeCalls.Load()-calls)
 	}

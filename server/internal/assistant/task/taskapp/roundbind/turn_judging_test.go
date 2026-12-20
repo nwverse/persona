@@ -285,3 +285,67 @@ func TestJudgingWriteIsTheGateOfTheStop(t *testing.T) {
 		t.Fatalf("Write after Stop: err %v, ran %v; want ErrStopped and nothing run", err, ran)
 	}
 }
+
+// TestJudgingGatedStoreWritesThroughTheGate: a store from Gated writes through Write, so its errors are told to
+// Observe's f and nothing is written once Stop was called; its reads are the store's, after the stop too.
+func TestJudgingGatedStoreWritesThroughTheGate(t *testing.T) {
+	var j Judging
+	if j.Gated(nil) != nil {
+		t.Fatal("Gated(nil) is not nil")
+	}
+	var told []error
+	j.Observe(func(err error) { told = append(told, err) })
+	st := &memoryRoundStore{}
+	st.fail.Store(1)
+	gated := j.Gated(st)
+	if err := gated.PutSetting(t.Context(), RoundBasesKey, map[string]int{"a": 1}); err == nil || len(told) != 1 || told[0] != err {
+		t.Fatalf("a failed write: err %v, told %v; want the error, told once", err, told)
+	}
+	if err := gated.PutSetting(t.Context(), RoundBasesKey, map[string]int{"a": 2}); err != nil {
+		t.Fatalf("a write: %v", err)
+	}
+	j.Stop()
+	if err := gated.PutSetting(t.Context(), RoundBasesKey, map[string]int{"a": 3}); !errors.Is(err, ErrStopped) || st.puts.Load() != 2 {
+		t.Fatalf("a write after Stop: err %v, writes %d; want ErrStopped and none written", err, st.puts.Load())
+	}
+	var got map[string]int
+	if ok, err := gated.Setting(t.Context(), RoundBasesKey, &got); !ok || err != nil || got["a"] != 2 {
+		t.Fatalf("a read after Stop: %v %v %v; want the last write", got, ok, err)
+	}
+	if len(told) != 1 {
+		t.Fatalf("told %v; want only the failed write's error (ErrStopped is no write's)", told)
+	}
+}
+
+// TestRecoverGateWaitAdmitsNoneUntilItEnds: a Wait without a Stop (the end of a run) admits no recovery until those
+// admitted before it are done, and admits them again after it; after Stop, none is admitted again.
+func TestRecoverGateWaitAdmitsNoneUntilItEnds(t *testing.T) {
+	var g RecoverGate
+	if !g.Enter() {
+		t.Fatal("Enter refused before any Wait or Stop")
+	}
+	waited := make(chan struct{})
+	go func() { g.Wait(); close(waited) }()
+	for {
+		g.mu.Lock()
+		waiting := g.waiting
+		g.mu.Unlock()
+		if waiting > 0 {
+			break
+		}
+	}
+	if g.Enter() {
+		t.Fatal("Enter admitted a recovery while a Wait waits")
+	}
+	g.Done()
+	<-waited
+	if !g.Enter() {
+		t.Fatal("Enter refused after the Wait ended, with no Stop")
+	}
+	g.Done()
+	g.Stop()
+	g.Wait()
+	if g.Enter() {
+		t.Fatal("Enter admitted a recovery after Stop")
+	}
+}
