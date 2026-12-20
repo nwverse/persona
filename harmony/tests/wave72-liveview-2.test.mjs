@@ -2904,3 +2904,91 @@ test('Wave 72 R12: discovered 1003500006 native view fail-closed cleanup & quote
     Date.now = origDateNow;
   }
 });
+
+test('Wave 72 R13: discovered native view cleanup preserved and retried across hub-scoped stops (P1-R12-01)', async () => {
+  const now = 1_700_000_000_000;
+
+  async function seedFailedDiscovery(kind) {
+    resetMock();
+    const id = kind === 'meeting' ? MEETING_LIVE_VIEW_ID : SWARM_LIVE_VIEW_ID;
+    liveState.nativeViews.set(id, { id, rawSecret: 'PreExistingRawSecret' });
+    const lv = new NativeLiveView(); // fresh controller: meetingActive/swarmActive === false
+    lv.enabled = true;
+    lv.lockDetails = false;
+    liveState.startErrorCode = 1003500006;
+    liveState.updateErrorCode = 1003500099;
+    liveState.stopErrorCode = 1003500099;
+    const ok = await (kind === 'meeting'
+      ? lv.syncMeetingsFromSchedule([
+          { id: 'm-r13', title: 'Discovered Secret', provider: 'Zoom', startMs: now - 60_000, endMs: now + 3_600_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+        ], now, 'hub-a', 'mgr-a')
+      : lv.startOrUpdateSwarm({
+          phase: 'active', swarmId: 's-r13', title: 'Discovered Secret', machine: 'mac', session: 's1',
+          workingCount: 1, waitingCount: 0, totalCount: 1, doneThreads: 0, totalThreads: 1, lockDetails: true
+        }, now, 'hub-a', 'mgr-a'));
+    assert.equal(ok, false, `${kind} discovery + failed recovery must return false`);
+    assert.equal(kind === 'meeting' ? lv.meetingActive : lv.swarmActive, false, `${kind} must remain inactive`);
+    assert.equal(liveState.nativeViews.has(id), true, `${kind} pre-existing view remains after initial stop failure`);
+    return { lv, id };
+  }
+
+  for (const kind of ['meeting', 'swarm']) {
+    // 1. Same-hub scoped stop retries cleanup and removes native view on success
+    {
+      const { lv, id } = await seedFailedDiscovery(kind);
+      await lv.stopNow('hub-a');
+      assert.equal(liveState.nativeViews.has(id), false, `${kind} stopNow('hub-a') must remove discovered view`);
+    }
+
+    // 2. Unrelated-hub scoped stop retries cleanup and never silently drops discovery tracking when stop fails again
+    {
+      const { lv, id } = await seedFailedDiscovery(kind);
+      liveState.stopErrorCode = 1003500099;
+      await lv.stopNow('hub-b');
+      assert.equal(liveState.nativeViews.has(id), true, `${kind} view still present when unrelated scoped stop fails`);
+      // Discovery must still be tracked so a retry removes it
+      await lv.stopNow('hub-b');
+      assert.equal(liveState.nativeViews.has(id), false, `${kind} unrelated scoped stop retry must remove discovered view`);
+    }
+
+    // 3. Scoped stop fails again, then unconditional stopNow() removes native view cleanly
+    {
+      const { lv, id } = await seedFailedDiscovery(kind);
+      liveState.stopErrorCode = 1003500099;
+      await lv.stopNow('hub-a');
+      assert.equal(liveState.nativeViews.has(id), true);
+      await lv.stopNow();
+      assert.equal(liveState.nativeViews.has(id), false, `${kind} subsequent stopNow() must remove discovered view`);
+    }
+
+    // 4. Scoped stop fails again, then setLockDetails(true) with stop still failing sends zero disclosure updates and stays retryable
+    {
+      const { lv, id } = await seedFailedDiscovery(kind);
+      liveState.stopErrorCode = 1003500099;
+      await lv.stopNow('hub-b');
+      assert.equal(liveState.nativeViews.has(id), true);
+      liveState.stopErrorCode = 1003500099;
+      const updBefore = liveState.updated.length;
+      await lv.setLockDetails(true);
+      assert.equal(liveState.updated.length, updBefore, `${kind} setLockDetails(true) must not send disclosing update`);
+      assert.equal(liveState.nativeViews.has(id), true);
+      await lv.stopNow();
+      assert.equal(liveState.nativeViews.has(id), false, `${kind} final stopNow() must still remove discovered view`);
+    }
+  }
+
+  // 5. Meeting empty schedule refresh after failed cleanup retries cleanup and remains retryable across failures
+  {
+    const { lv, id } = await seedFailedDiscovery('meeting');
+    await lv.syncMeetingsFromSchedule([], now, 'hub-a', 'mgr-a');
+    assert.equal(liveState.nativeViews.has(id), false, 'empty meeting schedule refresh must remove discovered view');
+  }
+  {
+    const { lv, id } = await seedFailedDiscovery('meeting');
+    liveState.stopErrorCode = 1003500099;
+    await lv.syncMeetingsFromSchedule([], now, 'hub-a', 'mgr-a');
+    assert.equal(liveState.nativeViews.has(id), true);
+    await lv.stopNow();
+    assert.equal(liveState.nativeViews.has(id), false, 'stopNow() after failing empty refresh must remove discovered view');
+  }
+});

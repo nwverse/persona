@@ -1441,6 +1441,14 @@ export class NativeLiveView {
       }
       return;
     }
+    // A discovered native view has unknown ownership and must not be forgotten when a hub-scoped stop runs.
+    if (this.discoveredMeetingView) {
+      if (seq >= 0 && this.meetingIntentSeq === seq) {
+        this.meetingIntentKind = 'none';
+      }
+      await this.stopPublishedMeetingFailClosed();
+      return;
+    }
     const ownsPublished = this.meetingActive && (!this.publishedMeetingOwner || this.publishedMeetingOwner === hubId);
     if (ownsPublished) {
       try {
@@ -1466,7 +1474,7 @@ export class NativeLiveView {
     if (seq >= 0 && this.meetingIntentSeq === seq) this.meetingIntentKind = 'none';
     if (!this.meetingActive) {
       this.clearMeetingPublished();
-    } else if (this.isMeetingSurfaceExposed() && (!this.lockDetails || !this.publishedMeetingRawLockDetails)) {
+    } else if (this.isMeetingSurfaceExposed() && this.isMeetingDisclosureUnauthorized()) {
       await this.reconcilePublishedMeetingRedaction();
     }
   }
@@ -1695,6 +1703,14 @@ export class NativeLiveView {
       }
       return;
     }
+    // A discovered native view has unknown ownership and must not be forgotten when a hub-scoped stop runs.
+    if (this.discoveredSwarmView) {
+      if (seq >= 0 && this.swarmIntentSeq === seq) {
+        this.swarmIntentKind = 'none';
+      }
+      await this.stopPublishedSwarmFailClosed();
+      return;
+    }
     const ownsPublished = this.swarmActive && (!this.publishedSwarmOwner || this.publishedSwarmOwner === hubId);
     if (ownsPublished) {
       try {
@@ -1720,7 +1736,7 @@ export class NativeLiveView {
     if (seq >= 0 && this.swarmIntentSeq === seq) this.swarmIntentKind = 'none';
     if (!this.swarmActive) {
       this.clearSwarmPublished();
-    } else if (this.isSwarmSurfaceExposed() && (!this.lockDetails || !this.publishedSwarmRawLockDetails)) {
+    } else if (this.isSwarmSurfaceExposed() && this.isSwarmDisclosureUnauthorized()) {
       await this.reconcilePublishedSwarmRedaction();
     }
   }
