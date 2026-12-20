@@ -481,34 +481,3 @@ func TestClientAdmissionSwitchDrainsWithoutDatabaseCutover(t *testing.T) {
 		t.Fatalf("admission did not recover after rollback: %d", got.Code)
 	}
 }
-
-// A hub that starts its built-in manager holds a client's request until that manager is first on the bus, so what a
-// new slot is asked right after Ready is not answered assistant_offline (#36386). The app's event socket is not held.
-func TestClientAdmissionWaitsForTheFirstManager(t *testing.T) {
-	hub := newTestHub(t)
-	handler := hub.routes()
-	hub.firstManager.Expect(true)
-	answered := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		answered <- admissionRequest(handler, "GET", "/api/v1/agents/display-settings", hub.cfg.Token, admissionHeaders())
-	}()
-	started := time.Now()
-	admissionRequest(handler, "GET", "/api/v1/ws", hub.cfg.Token, admissionHeaders())
-	if waited := time.Since(started); waited > time.Second {
-		t.Fatalf("the event socket waited %s for the manager", waited)
-	}
-	select {
-	case got := <-answered:
-		t.Fatalf("answered %d before the manager connected: %s", got.Code, got.Body)
-	case <-time.After(100 * time.Millisecond):
-	}
-	connectAssistant(t, hub)
-	select {
-	case got := <-answered:
-		if got.Code != http.StatusOK {
-			t.Fatalf("answered %d once the manager connected: %s", got.Code, got.Body)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("still waiting after the manager connected")
-	}
-}

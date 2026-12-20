@@ -39,7 +39,7 @@ func (h *Hub) admitClient(w http.ResponseWriter, r *http.Request, who principal)
 		return nil
 	}
 	if r.URL.Path != "/api/v1/ws" { // the app's events show what the hub has at once; its requests need the manager
-		h.firstManager.Wait(r.Context()) // a hub that just started: its built-in manager is not on the bus yet
+		h.slot.AwaitManager(r.Context()) // a slot that just started: its built-in manager is not on the bus yet
 	}
 	code, err := client.incompatibility(proto.MinAppBuild, proto.MinClientProtocol)
 	if err == nil || h.recoveryRequest(r) || h.scopedDeviceRoute(r) == assistantwire.ScopeA2A {
