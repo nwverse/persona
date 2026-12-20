@@ -687,10 +687,14 @@ export struct CoreTasksView {
     return this.loading && this.loadedHubQuery !== '';
   }
 
-  private visibleTasks(): TasksKernelItemSummary[] {
-    const words = this.activeSearchWords();
+  @Computed get displayedTasks(): TasksKernelItemSummary[] {
+    const words = this.query.trim();
     const localQuery = this.loadedHubQuery && this.loadedHubQuery === words && !this.searchRefused ? '' : words;
     return filterCoreTaskSummaries(this.tasks, this.filter, localQuery);
+  }
+
+  private visibleTasks(): TasksKernelItemSummary[] {
+    return this.displayedTasks;
   }
 
   private canLoadMore(): boolean {
@@ -1686,7 +1690,7 @@ export struct CoreTasksView {
               .width('100%')
             }
           } else {
-            Repeat<TasksKernelItemSummary>(this.visibleTasks())
+            Repeat<TasksKernelItemSummary>(this.displayedTasks)
               .each((row: RepeatItem<TasksKernelItemSummary>) => {
                 ListItem() {
                   this.taskRow(row.item)
@@ -1697,7 +1701,7 @@ export struct CoreTasksView {
                   (task.wait.blocked_by ? task.wait.blocked_by.map((p: TasksKernelWaitPrerequisite) => p.id + ':' + p.title).join(',') : '') : '') + '|' +
                 (task.idle ? task.idle.reason + '|' + (task.idle.since || '') : ''))
               .virtualScroll({
-                totalCount: this.visibleTasks().length,
+                totalCount: this.displayedTasks.length,
                 reusable: true
               })
 

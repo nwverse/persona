@@ -442,16 +442,27 @@ test('ClientModel, EntryAbility, and ArkUI views satisfy Wave 78 bounded-cache, 
   assert.ok(clientSrc.includes('private messageCardReplies: BoundedLruMap<string, CardReplyParsed>'));
   assert.ok(clientSrc.includes('private expandedAttachments: BoundedLruMap<string, ExpandedAttachmentList>'));
   assert.ok(clientSrc.includes('private computerStatusCache: BoundedLruMap<string, CachedComputerStatus>'));
-  assert.ok(clientSrc.includes("activateForeground(): void { this.foreground = true; this.memoryPressureTier = 'normal';"));
+  assert.ok(clientSrc.includes("activateForeground(): void { this.foreground = true; this.memoryPressureTier = 'normal'; this.lastMemoryTrimLevel = -1;"));
+  assert.ok(clientSrc.includes('private lastMemoryTrimLevel: number = -1;'));
+  assert.ok(clientSrc.includes('const plan = planMemoryTrim(this.lastMemoryTrimLevel, activePaneCount, chatVisible);'));
+  // Foreground recovery (-1) maps to normal markdown budget rather than moderate (0)
+  const recoveredPlan = planMemoryTrim(-1, 1, true);
+  assert.equal(recoveredPlan.tier, 'normal');
+  assert.equal(recoveredPlan.markdownDocMaxEntries, DEFAULT_MARKDOWN_DOC_MAX_ENTRIES);
+  assert.equal(recoveredPlan.markdownDocMaxChars, DEFAULT_MARKDOWN_DOC_MAX_CHARS);
   assert.ok(entrySrc.includes('ClientModel.registerActivePaneCountProvider('));
 
   // Virtualization & adaptive cachedCount
-  assert.ok(coreTasksSrc.includes('Repeat<TasksKernelItemSummary>(this.visibleTasks())'));
+  assert.ok(coreTasksSrc.includes('@Computed get displayedTasks(): TasksKernelItemSummary[]'));
+  assert.ok(coreTasksSrc.includes('Repeat<TasksKernelItemSummary>(this.displayedTasks)'));
+  assert.ok(coreTasksSrc.includes('totalCount: this.displayedTasks.length'));
   assert.ok(coreTasksSrc.includes('.virtualScroll({'));
   assert.ok(coreTasksSrc.includes("this.model.listCachedCount('core_tasks', this.env.activePaneCount)"));
   assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(coreTasksSrc), false);
   assert.equal(/JSON\.stringify/.test(coreTasksSrc), false);
 
+  assert.ok(bgActSrc.includes('if (this.unifiedSummary && this.unifiedSummary.total > 0) {\n            ListItem() {\n              this.unifiedSummaryRow()\n            }\n          }'));
+  assert.ok(bgActSrc.includes('if (this.standaloneServerFolds.length > 0) {\n            ListItem() {\n              this.standaloneServerFoldRows()\n            }\n          }'));
   assert.ok(bgActSrc.includes('Repeat<BackgroundRecord>(this.records)'));
   assert.ok(bgActSrc.includes('.virtualScroll({'));
   assert.ok(bgActSrc.includes("this.model.listCachedCount('background_activity', this.env.activePaneCount)"));

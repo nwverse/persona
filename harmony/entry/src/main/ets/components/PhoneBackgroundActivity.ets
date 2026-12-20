@@ -1143,11 +1143,15 @@ export struct PhoneBackgroundActivity {
         Blank()
       } else {
         List({ space: 16 }) {
-          ListItem() {
-            this.unifiedSummaryRow()
+          if (this.unifiedSummary && this.unifiedSummary.total > 0) {
+            ListItem() {
+              this.unifiedSummaryRow()
+            }
           }
-          ListItem() {
-            this.standaloneServerFoldRows()
+          if (this.standaloneServerFolds.length > 0) {
+            ListItem() {
+              this.standaloneServerFoldRows()
+            }
           }
           Repeat<BackgroundRecord>(this.records)
             .each((row: RepeatItem<BackgroundRecord>) => {
