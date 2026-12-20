@@ -469,7 +469,7 @@ func TestWriterLeaseRenewalAfterExpiry(t *testing.T) {
 					}
 				}
 				var lost atomic.Int32
-				stop := startWriterLeaseRenewal(db.Background(t.Context()), client, lease, ttl, func() { lost.Add(1) }, testLogf(t))
+				stop, _ := startWriterLeaseRenewal(db.Background(t.Context()), client, lease, ttl, func() { lost.Add(1) }, testLogf(t))
 				defer stop()
 				synctest.Wait()
 				tick := func() {
@@ -649,7 +649,7 @@ func TestWriterLeaseTakeoverFencesStaleManagerAndCancelsRun(t *testing.T) {
 	t.Cleanup(cancelRenew)
 	renewLostCh := make(chan struct{})
 	var renewLostOnce sync.Once
-	stopRenew := startWriterLeaseRenewal(renewCtx, c1, l1, 150*time.Millisecond, func() {
+	stopRenew, _ := startWriterLeaseRenewal(renewCtx, c1, l1, 150*time.Millisecond, func() {
 		renewLostOnce.Do(func() { close(renewLostCh) })
 	}, nil)
 	t.Cleanup(stopRenew)

@@ -147,7 +147,7 @@ func TestRenewWriterLeaseHoldsTheLeaseWhileTheManagerStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	run, end := context.WithCancel(t.Context())
-	stop := RenewWriterLease(run, stopping.RenewManagerWriterLease, stopping.ReclaimManagerWriterLease, lease, leaseTTL, end, t.Logf)
+	stop, _ := RenewWriterLease(run, stopping.RenewManagerWriterLease, stopping.ReclaimManagerWriterLease, lease, leaseTTL, end, t.Logf)
 	end() // SIGTERM: the run is over, the stop has begun
 
 	wait, cancel := context.WithTimeout(t.Context(), 6*leaseTTL)
@@ -184,7 +184,7 @@ func TestRenewWriterLeaseHoldEndsForAStopThatHangs(t *testing.T) {
 		t.Fatal(err)
 	}
 	run, end := context.WithCancel(t.Context())
-	stop := renewWriterLease(run, stopping.RenewManagerWriterLease, stopping.ReclaimManagerWriterLease, lease, leaseTTL, 2*leaseTTL, end, t.Logf)
+	stop, _ := renewWriterLease(run, stopping.RenewManagerWriterLease, stopping.ReclaimManagerWriterLease, lease, leaseTTL, 2*leaseTTL, end, t.Logf)
 	defer stop()
 	end()
 

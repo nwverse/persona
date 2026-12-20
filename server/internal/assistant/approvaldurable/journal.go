@@ -264,8 +264,12 @@ func (b *JournalBook) Aborted(ctx context.Context, st settingStore, ix proto.Int
 
 // Finished records the one live claim's honest terminal result. An honest result
 // supersedes an unfinished journal's restart-generated cancellation. It returns
-// the persisted entry copy and the save error (the root logs and keeps going).
+// the entry copy and the save error (the root logs and keeps going). A failed
+// save rolls the book back to what is durable: a manager whose writer lease was
+// lost must not deliver a result from memory that contradicts the one the next
+// manager recovers from the store.
 func (b *JournalBook) Finished(ctx context.Context, st settingStore, ix proto.Interaction, createdAt time.Time, fingerprint string, status, text string, finalized bool) (JournalEntry, error) {
+	before, wasHandled := slices.Clone(b.list), b.handled[ix.ID]
 	a, prevSummary := b.UpsertOccurrenceLocked(ix, createdAt, fingerprint)
 	if !a.Finalized {
 		// The one live claim's honest execution result supersedes an unfinished
@@ -282,9 +286,15 @@ func (b *JournalBook) Finished(ctx context.Context, st settingStore, ix proto.In
 	}
 	a.Finalized = a.Finalized || finalized
 	b.MarkHandled(ix.ID)
-	saveErr := b.Save(ctx, st)
 	entry := *a
-	return entry, saveErr
+	if err := b.Save(ctx, st); err != nil {
+		b.list = before
+		if !wasHandled {
+			delete(b.handled, ix.ID)
+		}
+		return entry, err
+	}
+	return entry, nil
 }
 
 // RetireResult removes exactly the delivered occurrence and persists when the

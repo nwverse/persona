@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // managerSettings is one manager process's store as the journal uses it: the settings of a real Postgres pool,
@@ -31,40 +35,57 @@ func (s managerSettings) PutSetting(ctx context.Context, key string, v any) erro
 }
 
 // handoverPort is one manager generation's journal port. DeliverResult records each result handed to its
-// conversation; with hold set it first waits there, as a slow node call does.
+// conversation; with hold set it first waits there, as a slow node call does, and gives up when its context (the
+// lease fence's) ends. A port on no pool keeps its journal in memory.
 type handoverPort struct {
 	*platformtest.FakeBase
+	lease         func() context.Context // LeaseContext; nil: a manager without a writer lease
 	hold, entered chan struct{}
 	mu            sync.Mutex
-	delivered     []string
+	delivered     []JournalEntry
+	sentWithin    []context.Context
 }
 
 var _ JournalPort = (*handoverPort)(nil)
 
 func newHandoverPort(t *testing.T, pool *db.DB, held bool) *handoverPort {
 	p := &handoverPort{FakeBase: platformtest.NewBase(t)}
-	p.SetStore(managerSettings{pool: pool})
+	if pool != nil {
+		p.SetStore(managerSettings{pool: pool})
+	}
 	if held {
 		p.hold, p.entered = make(chan struct{}), make(chan struct{})
 	}
 	return p
 }
 
-func (p *handoverPort) DeliverResult(entry JournalEntry) error {
+func (p *handoverPort) LeaseContext() context.Context {
+	if p.lease == nil {
+		return context.Background()
+	}
+	return p.lease()
+}
+
+func (p *handoverPort) DeliverResult(ctx context.Context, entry JournalEntry) error {
 	if p.hold != nil {
 		close(p.entered)
-		<-p.hold
+		select {
+		case <-p.hold:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.delivered = append(p.delivered, entry.ID)
+	p.delivered = append(p.delivered, entry)
+	p.sentWithin = append(p.sentWithin, ctx)
 	return nil
 }
 
-func (p *handoverPort) deliveries() []string {
+func (p *handoverPort) deliveries() []JournalEntry {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return append([]string(nil), p.delivered...)
+	return append([]JournalEntry(nil), p.delivered...)
 }
 
 func (p *handoverPort) FinishRecovered(JournalEntry) error                      { return nil }
@@ -120,9 +141,10 @@ func TestJournalResultDeliveredOnceAcrossAStoppingManager(t *testing.T) {
 		t.Fatal(err)
 	}
 	run, sigterm := context.WithCancel(ctx)
-	stopRenewal := dbpools.RenewWriterLease(run, oldPool.RenewManagerWriterLease, oldPool.ReclaimManagerWriterLease, oldLease, ttl, sigterm, t.Logf)
+	stopRenewal, fence := dbpools.RenewWriterLease(run, oldPool.RenewManagerWriterLease, oldPool.ReclaimManagerWriterLease, oldLease, ttl, sigterm, t.Logf)
 	defer stopRenewal()
 	old := newHandoverPort(t, oldPool, true)
+	old.lease = fence.Context
 	var oldJournal JournalFlow
 	oldJournal.Mu.Lock()
 	if !oldJournal.LoadLocked(old, ctx) {
@@ -176,6 +198,164 @@ func TestJournalResultDeliveredOnceAcrossAStoppingManager(t *testing.T) {
 		t.Errorf("the next manager took the writer lease (epoch %d) while the old manager (epoch %d) was still stopping", early.Epoch, oldLease.Epoch)
 	}
 	if got := len(old.deliveries()) + len(next.deliveries()); got != 1 {
-		t.Fatalf("approval result delivered %d times (old manager %q, next manager %q), want once", got, old.deliveries(), next.deliveries())
+		t.Fatalf("approval result delivered %d times (old manager %d, next manager %d), want once", got, len(old.deliveries()), len(next.deliveries()))
+	}
+}
+
+// twoManagerPools opens two pools on one new database, as two manager processes on the same store have them.
+func twoManagerPools(t *testing.T) (*db.DB, *db.DB) {
+	t.Helper()
+	base := os.Getenv(dbtest.Env)
+	if base == "" {
+		t.Skip(dbtest.Env + " not set")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	own, done, err := dbtest.Own(ctx, base)
+	if err != nil {
+		t.Fatalf("dbtest.Own: %v", err)
+	}
+	t.Cleanup(done)
+	open := func() *db.DB {
+		pool, err := db.Open(ctx, own, db.ManagerSet)
+		if err != nil {
+			t.Fatalf("db.Open: %v", err)
+		}
+		t.Cleanup(pool.Close)
+		return pool
+	}
+	return open(), open()
+}
+
+// An approval is applying when the old manager loses its writer lease. The next manager recovers the journal entry
+// and tells the conversation the outcome is uncertain; when the old manager's operation then finishes, its result
+// cannot be saved, so it must not be delivered either: two contradicting results (failed, then approved, under
+// different once_ids no node can match up) would reach the same conversation. The old book keeps what is durable.
+func TestJournalFinishedAfterTheLeaseWasLostDeliversNothing(t *testing.T) {
+	oldPool, nextPool := twoManagerPools(t)
+	ctx := t.Context()
+	const ttl = 300 * time.Millisecond
+	oldLease, err := dbpools.AcquireWriterLease(ctx, oldPool.AcquireManagerWriterLease, "old", ttl, 10*time.Millisecond, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPool.SetWriterLease(oldLease)
+	run, sigterm := context.WithCancel(ctx)
+	stopRenewal, fence := dbpools.RenewWriterLease(run, oldPool.RenewManagerWriterLease, oldPool.ReclaimManagerWriterLease, oldLease, ttl, sigterm, t.Logf)
+	defer stopRenewal()
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	ix := proto.Interaction{ID: "ix_lost_apply", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, Summary: "Deploy change", CreatedAt: now}
+	old := newHandoverPort(t, oldPool, false)
+	old.lease = fence.Context
+	var oldJournal JournalFlow
+	if err := oldJournal.Start(old, ctx, ix, time.Time{}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := oldJournal.Applying(old, ctx, ix); err != nil {
+		t.Fatalf("Applying: %v", err)
+	}
+	sigterm() // the old manager stops while the approved operation runs
+
+	nextLease, err := nextPool.TakeoverManagerWriterLease(ctx, "next", ttl)
+	if err != nil || nextLease.Epoch != oldLease.Epoch+1 {
+		t.Fatalf("takeover: lease %+v, err %v", nextLease, err)
+	}
+	nextPool.SetWriterLease(nextLease)
+	next := newHandoverPort(t, nextPool, false)
+	var nextJournal JournalFlow
+	nextJournal.Recover(next, ctx)
+	nextJournal.Sends.Wait()
+
+	oldJournal.Finished(old, ctx, ix, "approved", "Applied cleanly!", true)
+	oldJournal.Sends.Wait()
+	oldJournal.DeliverResults(old) // a later pass (the retry timer) delivers nothing either
+
+	if got := old.deliveries(); len(got) != 0 {
+		t.Errorf("the old manager delivered %d result(s) it could not save: %+v", len(got), got)
+	}
+	if got := next.deliveries(); len(got) != 1 || got[0].Status != "failed" || !strings.Contains(got[0].Result, "outcome is uncertain") {
+		t.Errorf("the next manager delivered %+v, want the one uncertain-outcome result", got)
+	}
+	oldJournal.Mu.Lock()
+	kept, found := oldJournal.Journal.Record(ix)
+	handled := oldJournal.Journal.Handled(ix.ID)
+	oldJournal.Mu.Unlock()
+	if !found || kept.Status != "applying" || kept.Result != "" || handled {
+		t.Errorf("the old book after the refused save: entry %+v (found %v), handled %v; want the durable applying entry", kept, found, handled)
+	}
+}
+
+// A result the store refuses is rolled back from the book and not delivered, by Finished or any later pass.
+func TestJournalFinishedThatCannotSaveRollsBack(t *testing.T) {
+	p := newHandoverPort(t, nil, false)
+	ctx := t.Context()
+	ix := proto.Interaction{ID: "ix_refused", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, Summary: "Deploy change",
+		CreatedAt: time.Now().UTC().Truncate(time.Millisecond)}
+	var flow JournalFlow
+	if err := flow.Start(p, ctx, ix, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := flow.Applying(p, ctx, ix); err != nil {
+		t.Fatal(err)
+	}
+	flow.Mu.Lock()
+	before := slices.Clone(flow.Journal.List())
+	flow.Mu.Unlock()
+
+	p.MemStore().FailPuts(db.ErrWriterLeaseLost)
+	flow.Finished(p, ctx, ix, "approved", "Applied!", true)
+	flow.Sends.Wait()
+	p.MemStore().FailPuts(nil)
+	flow.DeliverResults(p)
+
+	flow.Mu.Lock()
+	after, handled := slices.Clone(flow.Journal.List()), flow.Journal.Handled(ix.ID)
+	flow.Mu.Unlock()
+	if !reflect.DeepEqual(after, before) || handled {
+		t.Errorf("the book after a refused save: %+v (handled %v), want it as before: %+v", after, handled, before)
+	}
+	if got := p.deliveries(); len(got) != 0 {
+		t.Errorf("a result the store refused was delivered: %+v", got)
+	}
+}
+
+// Every send first checks the lease fence and runs within it: once the fence ended, the result stays in the journal for
+// the next manager.
+func TestJournalDeliverResultsChecksTheLeaseFence(t *testing.T) {
+	p := newHandoverPort(t, nil, false)
+	ctx := t.Context()
+	var flow JournalFlow
+	flow.Mu.Lock()
+	if !flow.LoadLocked(p, ctx) {
+		t.Fatal("load")
+	}
+	flow.Journal.SetList([]JournalEntry{{ID: "ix_fenced", MachineID: "mac", SessionID: "s1", Status: "approved",
+		Result: "Approval ix_fenced is applied.", Finalized: true, UpdatedAt: time.Now().UTC()}})
+	if err := flow.SaveLocked(p, ctx); err != nil {
+		t.Fatal(err)
+	}
+	flow.Mu.Unlock()
+
+	gone, end := context.WithCancelCause(ctx)
+	end(db.ErrWriterLeaseLost)
+	p.lease = func() context.Context { return gone }
+	flow.DeliverResults(p)
+	if got := p.deliveries(); len(got) != 0 {
+		t.Fatalf("delivered past an ended fence: %+v", got)
+	}
+	if _, found, err := flow.Find(p, ctx, func(a JournalEntry) bool { return a.ID == "ix_fenced" }); err != nil || !found {
+		t.Fatalf("the fenced result left the journal: found %v, err %v", found, err)
+	}
+
+	held, release := context.WithCancel(ctx)
+	defer release()
+	p.lease = func() context.Context { return held }
+	flow.DeliverResults(p)
+	if got := p.deliveries(); len(got) != 1 || p.sentWithin[0] != held {
+		t.Fatalf("with the lease held: %d deliveries, want one within the fence's context", len(got))
+	}
+	if _, found, _ := flow.Find(p, ctx, func(a JournalEntry) bool { return a.ID == "ix_fenced" }); found {
+		t.Fatal("a delivered result stayed in the journal")
 	}
 }

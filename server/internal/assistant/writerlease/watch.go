@@ -1,17 +1,20 @@
 // Package writerlease keeps what the manager's service holds about losing its writer lease while it runs: the handler
-// that stops the manager, the guard that calls it at most once, and the flag that keeps reclaim checks from piling up
-// when several state writes report the same fence rejection (assistant/writer_lease.go uses it).
+// that stops the manager, the guard that calls it at most once, the flag that keeps reclaim checks from piling up
+// when several state writes report the same fence rejection (assistant/writer_lease.go uses it), and the fence its
+// outward sends check (Held).
 //
 //persona:layer library
 package writerlease
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 )
 
 // Watch is one service's watch over its writer lease. The zero Watch has no handler and is ready to use.
 type Watch struct {
+	fence      atomic.Pointer[Fence]
 	onLost     atomic.Pointer[func()]
 	lostOnce   sync.Once
 	reclaiming atomic.Bool
@@ -43,3 +46,29 @@ func (w *Watch) EndReclaim() { w.reclaiming.Store(false) }
 
 // LostOnce runs fn the first time it is called for this Watch, never again.
 func (w *Watch) LostOnce(fn func()) { w.lostOnce.Do(fn) }
+
+// Fence is the renewal's word on whether the manager is still sure that it alone holds its writer lease
+// (dbpools.WriterLeaseFence).
+type Fence interface {
+	// Context ends when the manager can no longer be sure of it.
+	Context() context.Context
+}
+
+// SetFence sets the fence Held reads; nil removes it.
+func (w *Watch) SetFence(f Fence) {
+	if f == nil {
+		w.fence.Store(nil)
+		return
+	}
+	w.fence.Store(&f)
+}
+
+// Held is the context an outward send runs in: it ends when the manager can no longer be sure that it alone holds its
+// writer lease, so a manager that is stopping or lost its lease sends nothing another one sends too. Without a fence
+// (a manager without a writer lease) it never ends.
+func (w *Watch) Held() context.Context {
+	if f := w.fence.Load(); f != nil {
+		return (*f).Context()
+	}
+	return context.Background()
+}

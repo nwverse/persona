@@ -150,10 +150,11 @@ func (s *Service) recordRestartInvalidation(ctx context.Context, ix proto.Intera
 }
 
 // deliverApprovalResult hands one finalized entry to the exact conversation or
-// its durable relay queue. This is the JournalPort.DeliverResult callback; the
+// its durable relay queue, within ctx (the writer lease fence's: sendRelay checks
+// it again). This is the JournalPort.DeliverResult callback; the
 // conversation/relay mechanics stay in the root.
-func (s *Service) deliverApprovalResult(a approvaldurable.JournalEntry) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+func (s *Service) deliverApprovalResult(ctx context.Context, a approvaldurable.JournalEntry) error {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	if a.Continuation {
 		// Serialize with grant consumption through the actual conversation/queue

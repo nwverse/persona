@@ -5,9 +5,12 @@
 The manager renewed its writer lease on its run context and released the lease at the end of its stop. A stop began
 by cancelling that context, so renewal ended first and the lease expired one TTL later, while the process still
 drained work and held machine connections; a waiting manager took the lease and delivered an approval result the old
-process was still sending. A lease that is released last must be renewed until that release: run the renewal on a
-context that outlives the run (bounded, so a stop that hangs still lets a successor start), and test the handover by
-cancelling the run and waiting past the TTL before the release.
+process was still sending. Renewing longer only narrows that window: no bound on the renewal covers every stop (the
+stop waits for background jobs without a deadline; a standalone manager's systemd unit allows 90 s; the hub edge never
+kills an old manager that outlives its hub), and a renewal can fail during the stop, when `onLost` has nothing left to
+stop. Fence the side effects instead: end a context the sends run in the moment renewal ends or stops succeeding, a
+third of the TTL before a successor can acquire the lease, and never deliver from memory a result the store refused
+to save. Test it by holding a send open while the lease lapses, is taken over, or its renewal fails.
 
 ## A live node.configure sent on the raw connection loses the node's Claude directories (#35540)
 

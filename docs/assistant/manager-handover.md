@@ -91,11 +91,25 @@ These were checked against the current code.
     or until the lease expired (after a crash, up to 15 s).
   - Nothing preempts.
 - **Stop order.** `drainInflight` runs first: it marks the service stopping, disarms the relay and supervise timers, and
-  waits up to 5 s for tracked work. Then devices stop (they hand machines over through `hub.warm_machines`), then
-  extensions (the manager's child processes). The renewal stops and the lease is released last: renewal goes on after
-  the run's context ends, for at most `WriterLeaseStopHold` (30 s, `server/internal/assistant/dbpools/writer_lease.go`),
-  so the lease cannot lapse while the old process still drains or holds machine connections (#35996).
-- **Lost lease.** A renewal or a fenced write that finds the lease lost stops the manager (`onLost`).
+  waits up to 5 s for tracked work, approval result deliveries among it. Then devices stop (they hand machines over
+  through `hub.warm_machines`), then extensions (the manager's child processes). The renewal stops and the lease is
+  released last. Renewal goes on after the run's context ends, for at most `WriterLeaseStopHold` (30 s,
+  `server/internal/assistant/dbpools/writer_lease.go`), but nothing bounds the stop as a whole: it waits for its
+  background jobs without a deadline, a standalone manager's systemd unit leaves `TimeoutStopSec` at its 90 s default,
+  and the hub edge's slot switch does not kill an old hub's manager that outlives that hub. So the lease can still
+  lapse, or be lost, while the old process drains and holds machine connections; the send fence below is what keeps it
+  from sending what its successor sends too (#35996).
+- **Send fence.** `dbpools.WriterLeaseFence` is the context the manager's outward sends run in. A renewal that succeeds
+  makes it sure of the lease for two thirds of the TTL from when that renewal began; it lapses when no renewal succeeds
+  in that time, and ends for good when the renewal ends (stop, the hold ran out, the lease was lost). Its last third is
+  the margin: a send under way sees its context end before a successor can acquire the expired lease.
+  - Approval result deliveries (`approvaldurable.JournalFlow.DeliverResults`) check it before every send and run
+    within it, and `sendRelay` refuses a relay once it ended: what is left stays in the journal and the relay queue for
+    the next manager.
+  - A result the store refuses to save (`JournalBook.Finished`, a lease already lost) is rolled back from memory and
+    never delivered, so the old process cannot report an outcome that contradicts the one its successor recovers.
+- **Lost lease.** A renewal or a fenced write that finds the lease lost stops the manager (`onLost`); the renewal ends
+  the send fence first. A manager already stopping has nothing left for `onLost` to stop: there the fence is what holds.
 - **What the DB fence covers.** `checkWriterLeaseTx` locks the lease row `FOR KEY SHARE` inside the write transaction
   (compatible with same-holder `FOR NO KEY UPDATE` expiry renewals while still serializing with `FOR UPDATE` epoch/release
   transitions). It is called from:
@@ -105,9 +119,10 @@ These were checked against the current code.
   - `server/internal/db/todo_answer.go`.
 
   **It does not cover** the manager's other tables (`manager_outbox`, `held_operations`, urgent calls, which use their
-  own CAS), or any external side effect: hub bus calls, node calls, extension RPC, model HTTP, SMTP.
+  own CAS), or any external side effect: hub bus calls, node calls, extension RPC, model HTTP, SMTP. Of those, only
+  approval results and relays check the send fence.
 
-So the single writer holds today **by process order**, not by fencing.
+So the single writer holds today **by process order**, and only approval results and relays are fenced.
 
 ### 2.2 Invariants hot handover keeps
 

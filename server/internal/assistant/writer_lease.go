@@ -60,8 +60,8 @@ func acquireManagerWriterLease(ctx context.Context, store managerWriterLeaseStor
 }
 
 // startWriterLeaseRenewal keeps lease extended until stop is called, for at most dbpools.WriterLeaseStopHold after ctx
-// ends (dbpools.RenewWriterLease): the lease stays held while the manager stops and is released last.
-func startWriterLeaseRenewal(ctx context.Context, store managerWriterLeaseStore, lease *db.ManagerWriterLease, ttl time.Duration, onLost func(), logf func(string, ...any)) func() {
+// ends, and returns the fence of the manager's outward sends (dbpools.RenewWriterLease).
+func startWriterLeaseRenewal(ctx context.Context, store managerWriterLeaseStore, lease *db.ManagerWriterLease, ttl time.Duration, onLost func(), logf func(string, ...any)) (func(), *dbpools.WriterLeaseFence) {
 	if ttl <= 0 {
 		ttl = defaultWriterLeaseTTL
 	}
@@ -182,6 +182,7 @@ func (s *Service) drainInflight(timeout time.Duration) bool {
 		wg.Go(s.waitInboxTaskTerminal)
 		wg.Go(s.tasks.turns.judging.Wait) // the turn ends being judged: none writes after the next service has read the store
 		wg.Go(s.tasks.turns.recover.Wait)
+		wg.Go(s.approvals.Sends.Wait) // approval results under way: past the drain, the lease fence stops them
 		wg.Wait()
 		close(done)
 	}()
