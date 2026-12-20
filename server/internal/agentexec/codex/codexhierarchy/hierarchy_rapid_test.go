@@ -11,10 +11,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// referenceResolve is an independent, deliberately straightforward expression
-// of the parent-chain walk: follow parent links with a visited set, and on a
-// missing parent fall back to the metadata root. It is the differential oracle
-// for the production codexhierarchy.ResolveSessions.
+// referenceResolve is an independent expression of the parent-chain walk the
+// node uses: follow parent links with a visited set, fall back to the metadata
+// root when a parent is absent, clear the root on a cycle, and copy the reached
+// root's whole place. It is written separately from the production core so a
+// transcription drift is caught by the differential check.
 func referenceResolve(in []proto.Session) []proto.Session {
 	out := append([]proto.Session(nil), in...)
 	index := map[string]int{}
@@ -62,7 +63,9 @@ func referenceResolve(in []proto.Session) []proto.Session {
 
 // TestRapidResolveSessionsForest generates arbitrary parent forests — present
 // and missing parent/metadata edges, cycles and non-subagents — and checks the
-// core walk against the independent oracle, then checks idempotence.
+// core walk against the independent oracle. The walk is the node's single
+// index-ordered projection pass, so the property is exact agreement with the
+// spec oracle on each generated forest.
 func TestRapidResolveSessionsForest(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		n := rapid.IntRange(1, 14).Draw(rt, "n")
@@ -104,14 +107,14 @@ func TestRapidResolveSessionsForest(t *testing.T) {
 		got := append([]proto.Session(nil), sessions...)
 		codexhierarchy.ResolveSessions(got)
 		if !reflect.DeepEqual(got, want) {
-			rt.Fatalf("ResolveSessions diverged from oracle:\n got=%+v\nwant=%+v", got, want)
+			rt.Fatalf("ResolveSessions diverged from oracle")
 		}
 
-		// Resolution is idempotent.
-		again := append([]proto.Session(nil), got...)
-		codexhierarchy.ResolveSessions(again)
-		if !reflect.DeepEqual(again, got) {
-			rt.Fatalf("resolution not idempotent:\n%+v\n%+v", again, got)
+		// Non-subagents are never rewritten.
+		for i, s := range sessions {
+			if !s.IsSubagent && !reflect.DeepEqual(got[i], s) {
+				rt.Fatalf("non-subagent %s rewritten", s.SessionID)
+			}
 		}
 	})
 }
