@@ -241,12 +241,17 @@ class Device:
     def wait(self, ready, what, timeout=20):
         end = time.monotonic() + timeout
         while (remaining := end - time.monotonic()) > 0:
-            found = ready(self.nodes(timeout=remaining))
+            try:
+                nodes = self.nodes(timeout=remaining)
+            except (ValueError, ET.ParseError):
+                found = None
+            else:
+                found = ready(nodes)
+            if found:
+                return found
             remaining = end - time.monotonic()
             if remaining <= 0:
                 break
-            if found:
-                return found
             time.sleep(min(0.5, remaining))
         raise SystemExit(f"timed out waiting for {what}")
 
