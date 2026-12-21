@@ -473,11 +473,11 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 		mark = fixed[0]
 	}
 	generation := s.sessionGeneration(machine)
-	list, known, complete := nodeSessionsSnapshot(s, machine, nil, true)
+	list, known, complete, sourceComplete := publicationSnapshot(s, machine, nil, true)
 	if !known || s.sessionGeneration(machine) != generation {
 		return nil, false
 	}
-	delivery, ready := f.sent.Delivery(machine, generation, complete)
+	delivery, ready := f.sent.Delivery(machine, generation, sourceComplete)
 	if !ready {
 		return nil, false
 	}

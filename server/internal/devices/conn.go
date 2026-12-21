@@ -544,6 +544,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 			m.fetchNetExposed(sctx, c.peer)
 		}
 		snap := m.beginSessionSnapshot(c.peer)
+		snap.initial = true
 		// A new connection starts with no filter accounting; the initial sessions.list repopulates it.
 		m.clearPersonaFilterCounts()
 		lctx, lcancel := context.WithTimeout(ctx, initialListWait)
@@ -708,6 +709,7 @@ func (m *Machine) retryInitialSessionGate(ctx context.Context, peer *rpc.Peer, i
 				listedOK = true
 			} else {
 				snapshot := m.beginSessionSnapshot(peer)
+				snapshot.initial = true
 				lctx, lcancel := context.WithTimeout(ctx, initialListWait)
 				list, err := buswire.Call(lctx, peer, devicewire.SessionsListMethod, buswire.None{})
 				lcancel()

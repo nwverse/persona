@@ -404,18 +404,22 @@ func TestProjectSessionsCompletenessCrossMachineAndAlias(t *testing.T) {
 		}},
 	}}
 	// Cross-machine active segment on an incomplete physical machine marks logical projection incomplete.
-	if _, known, complete := ld.projectSessions(nil, "mac-canon", rows, nil); !known || complete {
+	if _, known, complete, source := ld.projectSessions(nil, "mac-canon", rows, nil); !known || complete || !source {
 		t.Fatalf("cross-machine incomplete segment: known=%v complete=%v, want true, false", known, complete)
+	}
+	devs.rows["mac-canon"][0].Status = proto.StatusWorking
+	if list, known, complete, source := ld.projectSessions(nil, "mac-canon", rows, nil); !known || complete || !source || len(list) == 0 || list[0].Status != proto.StatusWorking {
+		t.Fatal("a remote segment suppressed a local change or allowed pruning")
 	}
 	// Alias machine inherits completeness from its canonical machine.
 	devs.complete["box-remote"] = true
 	devs.complete["mac-canon"] = false
-	if _, known, complete := ld.projectSessions(nil, "mac-alias", nil, nil); !known || complete {
+	if _, known, complete, source := ld.projectSessions(nil, "mac-alias", nil, nil); !known || complete || source {
 		t.Fatalf("alias of incomplete canonical machine: known=%v complete=%v, want true, false", known, complete)
 	}
 	// When all contributing machines are complete, projection reports complete=true.
 	devs.complete["mac-canon"] = true
-	if _, known, complete := ld.projectSessions(nil, "mac-canon", rows, nil); !known || !complete {
+	if _, known, complete, source := ld.projectSessions(nil, "mac-canon", rows, nil); !known || !complete || !source {
 		t.Fatalf("all complete machines: known=%v complete=%v, want true, true", known, complete)
 	}
 }
