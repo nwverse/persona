@@ -734,7 +734,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 	}
 	if scope == nil && !automatic {
-		if err := s.refuseUnstartableCard(ctx, p); err != nil {
+		if err := s.refuseUnstartableCard(ctx, p, permconfirm.OutcomeNotSaved); err != nil {
 			return "", err
 		}
 	}
@@ -844,8 +844,10 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	started, err := s.startPlanWithReleaseOptions(ctx, p.ID, nil, false, &automaticPlanRelease{replacement: replacement, checkStanding: true}, startOpts)
 	if errors.Is(err, errStandingRequiresCard) {
-		if err := s.refuseUnstartableCard(ctx, p); err != nil { // the card it falls back to must start too
-			s.recordAutomaticStartFailure(ctx, p, nil, err)
+		if err := s.refuseUnstartableCard(ctx, p, permconfirm.FallbackOutcome(replacement != nil)); err != nil { // its card must start too
+			if replacement == nil { // a reused card stays as it was (startPlanWithReleaseOptions); a new one keeps the refusal
+				s.recordAutomaticStartFailure(ctx, p, nil, err)
+			}
 			return "", err
 		}
 		if existing, lerr := s.loadPlan(ctx, p.ID); lerr == nil && existing.State == planOpen {
@@ -1292,9 +1294,9 @@ func (s *Service) previewTaskPermission(ctx context.Context, t PlanTask, request
 }
 
 // refuseUnstartableCard refuses p when its Start card would show a task nobody can start (permconfirm.RefuseUnstartablePlan).
-func (s *Service) refuseUnstartableCard(ctx context.Context, p *TaskPlan) error {
+func (s *Service) refuseUnstartableCard(ctx context.Context, p *TaskPlan, outcome string) error {
 	rev, err := s.reviewPlanPermissions(ctx, p, nil, planStartOptions{support: true})
-	return permconfirm.RefuseUnstartablePlan(rev.Review(), err, func(i int) (string, bool) { return p.Tasks[i].Capability, p.Tasks[i].Machine == "" })
+	return permconfirm.RefuseUnstartablePlan(rev.Review(), err, outcome, func(i int) (string, bool) { return p.Tasks[i].Capability, p.Tasks[i].Machine == "" })
 }
 func (s *Service) previewPlanPermissions(w http.ResponseWriter, r *http.Request) {
 	permconfirm.HandlePreview[PlanTask](w, r, fullRole, ownerStart, func(ctx context.Context, id string, edits []PlanTask, skip, allow []int) (assistantwire.PlanPermissionReview, error) {
@@ -1356,18 +1358,20 @@ func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits 
 				s.prepareRolePlanStart(ctx, &cand, st, "")
 			}
 			if cand.Machine == "" && cand.Pool == "" && !cand.backendWorkspace() && !cand.containerWorkspace() && s.normalizePlacementConstraints(ctx, &cand) == nil {
-				starts := newPlacement("auto", "enforce") // where its launcher starts its mode, else where placement would (its row then says why)
-				starts.startable = func(id string) bool {
-					return s.previewTaskPermission(ctx, cand.on(id), requested, true, true).Reason != "unsupported"
+				// Where its launcher starts its mode (with its start defaults' tier), else where placement would: its row says why.
+				starts, plain := newPlacement("auto", "enforce"), newPlacement("auto", "enforce")
+				reason := func(id string) string {
+					return s.previewTaskPermission(ctx, cand.on(id), requested, true, false).Reason
 				}
-				for _, pl := range []*placement{starts, newPlacement("auto", "enforce")} {
+				starts.startable = func(id string) bool { return reason(id) != "unsupported" }
+				for _, pl := range []*placement{starts, plain} {
 					if m, ok, _ := s.recommendPlanMachine(ctx, cand, pl); ok {
 						cand.Machine = m.ID
 						break
 					}
 				}
 				if cand.Machine == "" {
-					cand.Machine = permconfirm.NoComputerStarts(s.devices(ctx), func(id string) string { return s.previewTaskPermission(ctx, cand.on(id), requested, true, true).Reason })
+					cand.Machine = permconfirm.NoComputerStarts(plain.considered, reason)
 				}
 			}
 			if cand.Machine != "" && cand.Pool == "" && !cand.backendWorkspace() && !opts.support && s.placeTask(ctx, &cand) {

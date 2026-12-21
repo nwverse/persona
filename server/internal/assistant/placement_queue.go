@@ -579,8 +579,8 @@ func (s *Service) recommendPlanMachine(ctx context.Context, pt PlanTask, pl *pla
 	suitable := func(checkPresence bool) func(Device) bool {
 		return func(d Device) bool {
 			eligible, structural := s.devicePassesPlacementHardConstraints(pctx, pt, d, false, checkPresence, pl)
-			if structural && !s.isHubDevice(pctx, d) {
-				nonHubEligible = true
+			if structural {
+				pl.considered, nonHubEligible = append(pl.considered, d.ID), nonHubEligible || !s.isHubDevice(pctx, d)
 			}
 			return eligible && (pl.startable == nil || pl.startable(d.ID))
 		}

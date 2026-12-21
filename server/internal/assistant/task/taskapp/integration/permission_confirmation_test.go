@@ -252,6 +252,9 @@ func savedEarlier(t *testing.T, database *db.DB, id string, i int, mode string) 
 		t.Fatal(err)
 	}
 	tasks[i]["permission"], tasks[i]["caller_permission"] = mode, mode
+	if resolved, ok := tasks[i]["resolved"].(map[string]any); ok {
+		resolved["legacy_mode"] = mode
+	}
 	copied := *row
 	copied.ID = id + "e"
 	if copied.Tasks, err = json.Marshal(tasks); err != nil {

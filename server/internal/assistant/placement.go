@@ -57,6 +57,7 @@ type placement struct {
 	SchedulerForceReason string                                  `json:"scheduler_force_reason,omitempty"`
 	SchedulerAt          time.Time                               `json:"scheduler_at,omitzero"`
 	startable            func(machine string) bool               // the computers the owner's Start card may place on (reviewPlanPermissions); nil: any
+	considered           []string                                // the reachable computers recommendPlanMachine's rules allowed, whatever their state
 }
 
 type placementCandidate struct {

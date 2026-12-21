@@ -268,28 +268,58 @@ func TestTaskPlanHubDefaultOnCodexStartsFromItsCard(t *testing.T) {
 	waitWorkspaceCond(t, "Codex start from the card", func() bool { return len(hub.startedList()) == 1 })
 }
 
-// A machine-free task where no computer it may go to can start it is refused when it is submitted, whatever computers
-// are offline: the card would place it on one that cannot, and it used to be saved as an unverified row.
-func TestTaskPlanRefusesAMachineFreeTaskNoComputerStarts(t *testing.T) {
+// A machine-free task whose only allowed computer (candidate_machines) is offline is kept: its card waits for that
+// computer, as before this check, rather than being refused for an online one the task may not go to.
+func TestTaskPlanKeepsAMachineFreeTaskWhoseOnlyCandidateIsOffline(t *testing.T) {
 	base := newPermTestHub()
 	base.devices = []assistant.Device{
 		{ID: "server", Name: "Server", Home: "/home/server", Online: true, Reachable: true},
-		{ID: "box1", Name: "Box1", Home: "/home/me", Online: true, Reachable: true, ScratchWorkspace: true, ClaudeVersion: "2.1.0"},
-		{ID: "offline-box", Name: "Offline", Home: "/home/me", Online: false, Reachable: false},
+		{ID: "box1", Name: "Box1", Home: "/home/me", Online: false, Reachable: false},
 	}
-	hub := &multiDevicePermHub{
-		permTestHub: base,
-		perDevice: map[string][]proto.Launcher{
-			"server": {{Name: "codex", Agent: "codex", Source: "zshrc", PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault)}},
-			"box1":   {{Name: "codex", Agent: "codex", Source: "zshrc", PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault)}},
-		},
-	}
+	hub := &multiDevicePermHub{permTestHub: base, perDevice: map[string][]proto.Launcher{
+		"server": {{Name: "codex", Agent: "codex", Source: "zshrc", PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault)}},
+	}}
 	svc := setupMultiDevicePermService(t, hub, map[string]any{"enabled": true})
 	out, err := runToolOn(t, svc, "server", "conv1", "task_plan", map[string]any{"tasks": []map[string]any{{
-		"title": "Flexible full offline peer", "prompt": "Run full", "cwd": "/code/app",
-		"launcher": "codex", "capability": "full", "permission": proto.ModeBypass, "role": "worker", "done_when": []string{"Done"},
+		"title": "Run on offline box1", "prompt": "Do work", "cwd": "/code/app", "launcher": "codex", "capability": "full",
+		"role": "worker", "done_when": []string{"Done"}, "placement_constraints": map[string]any{"candidate_machines": []string{"box1"}},
 	}}})
-	refusedPlan(t, svc, base, err, out, "task 1: no computer this task may go to can start it", "bypassPermissions (capability=full)")
+	if err != nil {
+		t.Fatalf("task_plan refused a task for a computer it may not go to: %v", err)
+	}
+	if ids := savedPlanIDs(t, svc); len(ids) != 1 {
+		t.Fatalf("plans = %v (%s)", ids, out)
+	}
+}
+
+// Terminal Antigravity in a named default is refused: its pane passes no flag for default, so its local settings
+// would decide. The refusal names accept-edits and Allow all, the modes its pane does pass.
+func TestTaskPlanRefusesTerminalAgyInADefaultItsPaneCannotPass(t *testing.T) {
+	hub := newPermTestHub(proto.Launcher{Name: "agy", Source: "zshrc", Agent: "agy"})
+	hub.devices[1].Engine = proto.EngineHerdr
+	svc, _ := setupPermService(t, hub)
+	out, err := runToolOn(t, svc, "server", "conv1", "task_plan", map[string]any{"tasks": []map[string]any{{
+		"title": "Terminal agy default", "prompt": "Run agy default", "machine": "box", "cwd": "/code/app", "launcher": "agy",
+		"permission": proto.ModeDefault, "role": "worker", "done_when": []string{"Done"},
+	}}})
+	refusedPlan(t, svc, hub, err, out, "task 1: agy on box", "Persona cannot start in default",
+		"capability=workspace (acceptEdits), capability=full (bypassPermissions)")
+}
+
+// An unproven wrapper of Claude Code is offered nothing in a refusal: whatever it asked, its rows are only ever
+// unverified, so read-only is not suggested, and the refusal names no empty agent.
+func TestTaskPlanRefusalOffersAnUnprovenWrapperNothing(t *testing.T) {
+	hub := newPermTestHub(proto.Launcher{Name: "cc-wrap", Source: "zshrc"})
+	hub.devices[1].Engine = proto.EngineHerdr
+	svc, _ := setupPermService(t, hub)
+	out, err := runToolOn(t, svc, "server", "conv1", "task_plan", map[string]any{"tasks": []map[string]any{{
+		"title": "Wrapper over ceiling", "prompt": "Fix prices", "machine": "box", "cwd": "/code/app", "launcher": "cc-wrap",
+		"permission": proto.ModeBypass, "capability": "workspace", "role": "worker", "done_when": []string{"Done"},
+	}}})
+	refusedPlan(t, svc, hub, err, out, "task 1: cc-wrap on box", "Persona can confirm no start there")
+	if strings.Contains(err.Error(), "capability=readonly") || strings.Contains(err.Error(), "runs ,") {
+		t.Fatalf("refusal = %q offers read-only or names an empty agent", err)
+	}
 }
 
 // An explicit capability=readonly is judged too: a read-only task that waits for the owner's Start (here an outward

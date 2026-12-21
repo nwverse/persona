@@ -71,8 +71,8 @@ func PreservePermissionMode(p map[string]any, fn func() error) error {
 // rateLimited: a turn error that says the requests came too fast or used up a limit (the root's fleet.go).
 var rateLimited = lazyre.New(`(?i)\b429\b|rate[ _-]?limit|too many requests|usage limit`)
 
-// modelPaused: the model's connection is held; quota: its quota is used up (rather than busy). The root's inbox_hub.go.
-func modelPaused(err error) (paused, quota bool) {
+// ModelPaused: the model's connection is held; quota: its quota is used up (rather than busy). The root's inbox_hub.go.
+func ModelPaused(err error) (paused, quota bool) {
 	var p *ai.PausedError
 	if !errors.As(err, &p) {
 		return false, false
