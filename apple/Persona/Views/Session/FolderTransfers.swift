@@ -602,18 +602,19 @@ nonisolated struct PickedLibraryFile: Transferable {
     }
 }
 
-/// A stopped download's row goes on when tapped (#37542); its ✕ still gives it up (the row's own button takes its tap).
+/// A stopped download's row tries again when tapped, going on from the bytes it kept (#37542); its ✕ still gives it up
+/// (the row's own button takes its tap).
 private struct ResumesOnTap: ViewModifier {
     let stopped: Bool
-    let resume: () -> Void
+    let retry: () -> Void
 
     func body(content: Content) -> some View {
         if stopped {
             content
                 .contentShape(.rect)
-                .onTapGesture(perform: resume)
+                .onTapGesture { retry() }
                 .accessibilityHint(String(localized: "Resume download"))
-                .accessibilityAction(named: Text("Resume download"), resume)
+                .accessibilityAction(named: Text("Resume download")) { retry() }
         } else {
             content
         }
