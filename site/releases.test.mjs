@@ -205,6 +205,12 @@ test("a stale copy outlives GitHub, marked; with no copy the route answers 503",
   assert.equal(none.status, 503);
   assert.equal(none.headers.get("cache-control"), "no-store");
   assert.equal((await none.json()).releases_page, "https://github.com/nwverse/persona/releases");
+
+  const noneHead = await get("/releases/data.json", "HEAD");
+  assert.equal(noneHead.status, 503);
+  assert.equal(noneHead.headers.get("cache-control"), "no-store");
+  assert.match(noneHead.headers.get("content-type") || "", /^application\/json\b/i);
+  assert.equal(await noneHead.text(), "");
 });
 
 test("/releases/data.json ignores malformed cached entries and cancels non-OK upstream bodies", async (t) => {
