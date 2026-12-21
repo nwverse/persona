@@ -232,12 +232,14 @@ func (fx *agyFallbackFixture) dialCompanion(t *testing.T, overrides map[string]a
 	if relayed {
 		var err error
 		deadline := time.Now().Add(3 * time.Second)
+		ticker := time.NewTicker(15 * time.Millisecond)
+		defer ticker.Stop()
 		for {
 			c, err = net.Dial("unix", fx.sock)
 			if err == nil || !time.Now().Before(deadline) {
 				break
 			}
-			time.Sleep(15 * time.Millisecond)
+			<-ticker.C
 		}
 		if err != nil {
 			t.Fatalf("dial %s: %v", fx.sock, err)
@@ -479,8 +481,9 @@ func TestAgyLauncherModelsNativeCompanionFallback(t *testing.T) {
 				reached.Add(1)
 				c := <-compReady
 				// Mutate companion's data_dir while RPC is in flight -> bumps profileGen.
+				// Follow with a synchronous peer call as a FIFO barrier so RuntimeHost processes runtime.data_dir first.
 				_ = c.peer.Notify("runtime.data_dir", map[string]any{"data_dir": otherDir})
-				time.Sleep(50 * time.Millisecond)
+				_ = c.peer.Call(t.Context(), "runtime.sync", map[string]any{}, nil)
 				return proto.LauncherModels{Agent: "agy", Models: []proto.AgentModel{{ID: "stale-gen-model"}}}, nil
 			}
 			return map[string]any{"ok": true}, nil
@@ -750,7 +753,8 @@ func TestAgyLauncherModelsNativeCompanionFallback(t *testing.T) {
 			wg.Wait()
 			t.Fatalf("timed out waiting for companion fallback RPC (errs=%v)", errs)
 		}
-		time.Sleep(50 * time.Millisecond)
+		joinWindow := time.NewTimer(50 * time.Millisecond)
+		<-joinWindow.C
 		close(release)
 		wg.Wait()
 		for i := range 2 {
