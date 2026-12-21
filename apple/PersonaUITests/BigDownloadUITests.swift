@@ -96,6 +96,11 @@ final class BigDownloadUITests: XCTestCase {
         let start = Date.now
         var seen: [(TimeInterval, String)] = []
         while Date.now.timeIntervalSince(start) < limit {
+            // The system player over the chat once a video is whole: the card is out of reach, the download is over.
+            guard card.exists else {
+                seen.append((Date.now.timeIntervalSince(start), "(covered)"))
+                break
+            }
             let text = status(card)
             if seen.last?.1 != text { seen.append((Date.now.timeIntervalSince(start), text)) }
             if until(text) { break }
@@ -110,7 +115,7 @@ final class BigDownloadUITests: XCTestCase {
     /// system player for a video, the toast for made-up bytes that do not play.
     @MainActor private func finish(_ app: XCUIApplication, _ card: XCUIElement, limit: TimeInterval) -> [(TimeInterval, String)] {
         let seen = watch(card, limit: limit) { !downloading($0) }
-        XCTAssertFalse(downloading(status(card)), "still downloading after \(Int(limit)) s: \(seen.suffix(3))")
+        print("BIGDL-DONE \(name) at=\(Date.now.timeIntervalSince1970)") // what comes after is the player, not the download
         let close = app.buttons.matching(NSPredicate(format: "label IN %@", ["关闭", "Close", "完成", "Done"])).firstMatch
         if close.waitForExistence(timeout: 5) {
             let at = close.frame
@@ -119,6 +124,8 @@ final class BigDownloadUITests: XCTestCase {
                 Thread.sleep(forTimeInterval: 1)
             }
         }
+        XCTAssertTrue(card.waitForExistence(timeout: 10), "the card did not come back after the player")
+        XCTAssertFalse(downloading(status(card)), "still downloading after \(Int(limit)) s: \(seen.suffix(3))")
         return seen
     }
 
@@ -315,6 +322,22 @@ final class BigDownloadUITests: XCTestCase {
         assertJoined(reads, size: size)
         report("slow", ms: Int(Date.now.timeIntervalSince(start) * 1000), reads, size: size,
                String(format: "changes=%d max_gap=%.1fs", seen.count, gaps.max() ?? 0))
+    }
+
+    /// The card while it downloads and after a second tap stops it (PERSONA_SHOTS: bigdl-card-downloading,
+    /// bigdl-card-stopped), for the screen's review in light and dark.
+    @MainActor func testCardShots() throws {
+        let size = try mock("reset=1").size
+        _ = try mock("rate=\(max(size / 40, 1 << 20))")
+        let app = try launch()
+        let card = card(app, 1)
+        card.tap()
+        _ = watch(card, limit: 30) { (Self.percent($0) ?? 0) >= 20 }
+        shot(app, "bigdl-card-downloading")
+        card.tap()
+        let stopped = watch(card, limit: 10) { !self.downloading($0) }
+        shot(app, "bigdl-card-stopped")
+        XCTAssertTrue(status(card).contains("已下载") || status(card).contains("downloaded"), "no stopped state: \(stopped)")
     }
 
     /// The file changes on the computer midway: the app downloads the new one whole, never joining the two.

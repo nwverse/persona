@@ -3528,7 +3528,7 @@ Every download of a computer's file to the phone (the chat's video cards, Save t
 - **Done** only with as many bytes as the total; the hub has no content hash to check.
 - **Background**: the video card and Save to Files hold a background task (`BackgroundTaskLease`), the half minute or so iOS gives an app leaving the screen. A suspended download goes on from the kept bytes once the app is back (a background session: #37543).
 - **The chat's video card** says "Downloading 45% · 216 MB / 480 MB". Stopped (a second tap, scrolled away, cut off, the app killed), it says "45% downloaded · Tap to resume", and the next tap goes on from there.
-- **Tests**: `ResumableDownloadTests` (a URLProtocol hub with Range, If-Range, cuts and changed files), `BigDownloadUITests` against `MOCK_BIG_DOWNLOAD` (docs/operations/testing.md), and the hub's `TestDownloadResumesWithIfRangeOnlyAtTheSameRevision`.
+- **Tests**: `ResumableDownloadTests` (a URLProtocol hub with Range, If-Range, cuts and changed files) and `BigDownloadUITests` against `MOCK_BIG_DOWNLOAD` (docs/operations/testing.md). The hub's side is `http.ServeContent` over the node's chunk reads (`TestDownloadStreamsWholeFileAndRanges`).
 
 ## Editing a file (#5829)
 
