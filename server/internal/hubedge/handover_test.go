@@ -7,21 +7,24 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-// drainServer is one slot's HTTP server for the drain tests: it counts the connections it saw close.
+// drainServer is one slot's HTTP server for the drain tests: closed is closed once it saw a connection close.
 type drainServer struct {
 	*httptest.Server
-	closed atomic.Int32
+	closeOnce sync.Once
+	closed    chan struct{}
 }
 
 // newDrainServer starts a server that answers name after handler; s records it (nil: a next slot, not drained).
 func newDrainServer(t *testing.T, s *Slot, name string, tls bool, handler http.HandlerFunc) *drainServer {
 	t.Helper()
-	d := &drainServer{}
+	d := &drainServer{closed: make(chan struct{})}
 	d.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if handler != nil {
 			handler(w, r)
@@ -30,7 +33,7 @@ func newDrainServer(t *testing.T, s *Slot, name string, tls bool, handler http.H
 	}))
 	d.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		if state == http.StateClosed {
-			d.closed.Add(1)
+			d.closeOnce.Do(func() { close(d.closed) })
 		}
 	}
 	s.Serve(d.Config)
@@ -66,10 +69,10 @@ func drainGet(client *http.Client, url string) (string, int, error) {
 
 func waitClosed(t *testing.T, d *drainServer, why string) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); d.closed.Load() == 0; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal(why)
-		}
+	select {
+	case <-d.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal(why)
 	}
 }
 
@@ -314,23 +317,25 @@ func TestAwaitManagerEndsWithItsRequest(t *testing.T) {
 // A manager that does not come holds requests only once, for the bound counted from the first wait; then they are
 // answered as without the wait.
 func TestAwaitManagerGivesUpOnce(t *testing.T) {
-	var s Slot
-	s.arrival.within = 100 * time.Millisecond
-	s.ExpectManager(true)
-	started := time.Now()
-	waited := awaitReturns(context.Background(), &s)
-	time.Sleep(60 * time.Millisecond)
-	later := awaitReturns(context.Background(), &s)
-	requireReturned(t, waited, "the first request waited past the bound")
-	requireReturned(t, later, "a later request waited past the first one's bound")
-	if took := time.Since(started); took < 100*time.Millisecond {
-		t.Fatalf("gave up after %s, before the 100ms bound", took)
-	}
-	start := time.Now()
-	s.AwaitManager(context.Background())
-	if took := time.Since(start); took > 50*time.Millisecond {
-		t.Fatalf("a request after the bound still waited %s", took)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var s Slot
+		s.arrival.within = 100 * time.Millisecond
+		s.ExpectManager(true)
+		started := time.Now()
+		waited := awaitReturns(context.Background(), &s)
+		<-time.After(60 * time.Millisecond) // the bubble's clock: the later request comes 60ms after the first
+		later := awaitReturns(context.Background(), &s)
+		requireReturned(t, waited, "the first request waited past the bound")
+		requireReturned(t, later, "a later request waited past the first one's bound")
+		if took := time.Since(started); took < 100*time.Millisecond {
+			t.Fatalf("gave up after %s, before the 100ms bound", took)
+		}
+		start := time.Now()
+		s.AwaitManager(context.Background())
+		if took := time.Since(start); took > 50*time.Millisecond {
+			t.Fatalf("a request after the bound still waited %s", took)
+		}
+	})
 }
 
 // Logger prefixes a slot's lines with its name (two slots share the journal while they hand over); without a slot it
