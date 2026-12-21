@@ -36,6 +36,10 @@ import { hubHas, useStore } from "../../lib/store";
 import { useFsLive } from "../../lib/use-fs-live";
 import { useBackStack } from "../../lib/back-stack";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { useSharedTranscript } from "../chat/transcript-share";
+import { exchangeSteps, segments } from "../../lib/turns";
+import { activityTint, fileActivity, type FileActivity } from "../../lib/file-activity";
+import { treePathKey } from "../../lib/files-tree";
 import { NARROW, useMedia } from "../../lib/viewport";
 import { Button, copyText, cx, EASE, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
 import type { MenuAt, MenuItem } from "../../ui/menu-model";
@@ -51,6 +55,7 @@ import {
   FILE_BROWSER_HIDDEN_FILES,
   FILE_BROWSER_NEW_FOLDER,
   FILE_BROWSER_NEW_TEXT,
+  FILE_BROWSER_TOUCHED_ONLY,
   FILE_BROWSER_TREE,
   FILE_BROWSER_UPLOAD,
   projectFileBrowserToolbar,
@@ -61,6 +66,7 @@ import { FileInfoDialog } from "./files/FileInfo";
 import { FILE_CHMOD_FEATURE, PermissionsDialog } from "./files/Permissions";
 import { NewItemDialog, type NewKind } from "./files/NewItem";
 import { FileView } from "./files/FileView";
+import { ActivityDot } from "./activity-dot";
 import { DropHint, dragHasFiles, RowCheck, rowClick, RowEnd, rowFrameProps, SelectionBar, useFileOps, type OpTarget, type RowOps } from "./files/FileOps";
 import { FilesTree } from "./files/FilesTree";
 import { Empty, FileGlyph, GitDot, GitBadge, useStoredFlag } from "./files/parts";
@@ -147,6 +153,17 @@ export function FilesPanel({
   }, [highlight]);
 
   const [showHidden, setShowHidden] = useStoredFlag("persona.files.showHidden", false);
+  // Filetree-style "only files this session touched". The placement entry defaults hidden upstream; the stored flag
+  // keeps the on/off choice once the entry is exposed (owner placement or a future graduation).
+  const [touchedOnly, setTouchedOnly] = useStoredFlag("persona.files.touchedOnly", false);
+  // Live read/write/commit projection over the shared transcript: the same engine-agnostic Item stream the Changes
+  // panel consumes, so the folder tree gets its tints without a second data source.
+  const sharedTr = useSharedTranscript(mid, sid);
+  const sessionActivity = useMemo(() => {
+    if (!sharedTr) return new Map<string, FileActivity>();
+    const steps = segments(sharedTr.items).flatMap((segment) => exchangeSteps(segment));
+    return new Map(fileActivity(steps, cwd).files.map((file) => [treePathKey(file.path), file]));
+  }, [sharedTr, cwd]);
   // The tree is the wide screens' view, the drill-in the narrow ones'; the menu's choice wins over both.
   const narrow = useMedia(NARROW);
   const [viewPref, setViewPref] = useState<"tree" | "drill" | null>(() => {
@@ -470,6 +487,7 @@ export function FilesPanel({
   const uploadVis = browserPlacement.visibility[FILE_BROWSER_UPLOAD];
   const treeVis = browserPlacement.visibility[FILE_BROWSER_TREE];
   const hiddenVis = browserPlacement.visibility[FILE_BROWSER_HIDDEN_FILES];
+  const touchedOnlyVis = browserPlacement.visibility[FILE_BROWSER_TOUCHED_ONLY];
   const copyPathVis = browserPlacement.visibility[FILE_BROWSER_COPY_PATH];
   const gitVis = workspacePlacement.visibility[WORKSPACE_GIT];
   const newFolderItem: MenuItem | undefined = here_dir && hubHas(features, FILE_MKDIR_FEATURE) && newFolderVis !== "hidden"
@@ -556,6 +574,21 @@ export function FilesPanel({
         { key: "hidden", label: t("session-filespanel.show_hidden"), checked: showHidden, onSelect: () => setShowHidden(!showHidden) },
       ],
     },
+    ...(touchedOnlyVis !== "hidden" ? {
+      [FILE_BROWSER_TOUCHED_ONLY]: {
+        key: "touched-only",
+        node: (
+          <span data-ui-placement={FILE_BROWSER_TOUCHED_ONLY} className="inline-flex shrink-0 items-center">
+            {/* projected core/files.touched-only filter */}
+            <IconButton icon="filter" label={t("session-filespanel.touched_only")} active={touchedOnly} pressed={touchedOnly} onClick={() => setTouchedOnly(!touchedOnly)} />
+          </span>
+        ),
+        menu: [
+          // overflow row for projected core/files.touched-only filter
+          { key: "touched-only", label: t("session-filespanel.touched_only"), checked: touchedOnly, onSelect: () => setTouchedOnly(!touchedOnly) },
+        ],
+      },
+    } : {}),
     ...(newFolderItem ? {
       [FILE_BROWSER_NEW_FOLDER]: {
         key: "new-folder",
@@ -612,6 +645,10 @@ export function FilesPanel({
       // projected core/files.hidden-files overflow row
       { key: "hidden", label: t("session-filespanel.show_hidden"), checked: showHidden, onSelect: () => setShowHidden(!showHidden) },
     ] : []),
+    ...(touchedOnlyVis === "more" ? [
+      // projected core/files.touched-only overflow row
+      { key: "touched-only", label: t("session-filespanel.touched_only"), checked: touchedOnly, onSelect: () => setTouchedOnly(!touchedOnly) },
+    ] : []),
     ...(canTerminal ? [
       // host-owned open terminal in folder shortcut
       { key: "terminal", label: t("files-nav.open_terminal"), icon: "terminal" as const, onSelect: () => void openTerminal(shown) },
@@ -665,6 +702,8 @@ export function FilesPanel({
     reveal,
     activePath: viewing?.path,
     showHidden,
+    touchedOnly,
+    activityByPath: sessionActivity,
     git,
     reloads,
     readOnly,
@@ -928,6 +967,8 @@ function FilesBrowserContent({
   reveal,
   activePath,
   showHidden,
+  touchedOnly,
+  activityByPath,
   git,
   reloads,
   readOnly,
@@ -968,6 +1009,8 @@ function FilesBrowserContent({
   reveal: string[];
   activePath?: string;
   showHidden: boolean;
+  touchedOnly: boolean;
+  activityByPath: ReadonlyMap<string, FileActivity>;
   git: GitStatus | null;
   reloads: number;
   readOnly?: boolean;
@@ -990,6 +1033,18 @@ function FilesBrowserContent({
   onDropDirChange: (dir: string | null) => void;
   onUpload: (files: File[], dir: string) => void;
 }) {
+  // Drill-in list filter: keep touched files and folders that contain a touched file anywhere below them.
+  const visibleEntries = useMemo(() => {
+    if (!touchedOnly) return entries;
+    return entries.filter((e) => {
+      const fullKey = treePathKey(joinPath(shown, e.name));
+      if (!e.dir) return activityByPath.has(fullKey);
+      const prefix = `${fullKey}/`;
+      for (const key of activityByPath.keys()) if (key.startsWith(prefix)) return true;
+      return false;
+    });
+  }, [entries, touchedOnly, activityByPath, shown]);
+
   return (
     <>
       <PathBar
@@ -1036,6 +1091,8 @@ function FilesBrowserContent({
                 reveal={reveal}
                 activePath={activePath}
                 showHidden={showHidden}
+                touchedOnly={touchedOnly}
+                activityByPath={activityByPath}
                 git={git}
                 reloads={reloads}
                 onOpenFile={onSelectFile}
@@ -1048,18 +1105,20 @@ function FilesBrowserContent({
             )
           ) : here?.listing ? (
             <div className="py-1" style={{ animation: "fade-in 160ms ease-out both" }}>
-              {entries.length === 0 && (
+              {visibleEntries.length === 0 && (
                 <Empty
                   icon="folder"
-                  title={here.listing.entries.length ? t("session-filespanel.only_hidden") : t("session-filespanel.empty_folder")}
-                  action={here.listing.entries.length ? (
+                  title={touchedOnly && entries.length > 0
+                    ? t("session-filespanel.touched_none")
+                    : here.listing.entries.length ? t("session-filespanel.only_hidden") : t("session-filespanel.empty_folder")}
+                  action={!touchedOnly && here.listing.entries.length ? (
                     // empty-state recovery to reveal hidden files
                     <Button onClick={onShowHidden}>{t("session-filespanel.show_hidden")}</Button>
                   ) : undefined}
                 />
               )}
-              {entries.map((e) => (
-                <EntryRow key={e.name} mid={mid} e={e} full={joinPath(shown, e.name)} mark={gitMark(git, joinPath(shown, e.name), e.dir)} marked={highlight === e.name} onOpen={() => onEnterEntry(e)} ops={rowOps} />
+              {visibleEntries.map((e) => (
+                <EntryRow key={e.name} mid={mid} e={e} full={joinPath(shown, e.name)} activity={!e.dir ? activityByPath.get(treePathKey(joinPath(shown, e.name))) : undefined} mark={gitMark(git, joinPath(shown, e.name), e.dir)} marked={highlight === e.name} onOpen={() => onEnterEntry(e)} ops={rowOps} />
               ))}
               {here.listing.truncated && <p className="px-4 py-2 text-submeta text-ink-3">{t("session-filespanel.truncated")}</p>}
             </div>
@@ -1262,7 +1321,7 @@ function FindResults({ mid, dir, query, reloads, onOpen }: { mid: string; dir: s
   );
 }
 
-function EntryRow({ mid, e, full, mark, marked, onOpen, ops }: { mid: string; e: FsEntry; full: string; mark: string | null; marked?: boolean; onOpen: () => void; ops?: RowOps }) {
+function EntryRow({ mid, e, full, activity, mark, marked, onOpen, ops }: { mid: string; e: FsEntry; full: string; activity?: FileActivity; mark: string | null; marked?: boolean; onOpen: () => void; ops?: RowOps }) {
   const hidden = e.name.startsWith(".");
   const x: OpTarget = { path: full, name: e.name, dir: e.dir };
   const picked = ops?.selecting && ops.isSelected(full);
@@ -1284,8 +1343,9 @@ function EntryRow({ mid, e, full, mark, marked, onOpen, ops }: { mid: string; e:
     >
       <RowCheck ops={ops} x={x} />
       {/* primary file or folder row activation */}
-      <button type="button" onClick={rowClick(ops, x, onOpen)} className={cx("flex min-w-0 flex-1 items-center gap-3 py-2 pr-2 text-left", ops?.selecting ? "pl-3" : "pl-4")} title={full}>
+      <button type="button" onClick={rowClick(ops, x, onOpen)} data-activity={activity ? activityTint(activity) : undefined} className={cx("flex min-w-0 flex-1 items-center gap-3 py-2 pr-2 text-left", ops?.selecting ? "pl-3" : "pl-4")} title={activity ? `${full} · ${t(`session-changes.activity_${activityTint(activity)}`)}` : full}>
         <FileGlyph name={e.name} dir={e.dir} />
+        {!e.dir && activity && <ActivityDot activity={activity} />}
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1">
             <span className={cx("truncate text-xs", e.ignored ? "text-ink-3" : hidden ? "text-ink-2" : "text-ink")}>{e.name}</span>

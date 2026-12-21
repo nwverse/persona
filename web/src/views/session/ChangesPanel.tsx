@@ -8,7 +8,8 @@ import { openPanel, type Panel } from "../../lib/panel";
 import { REVIEW_FEATURE } from "../../lib/session-review";
 import { hubHas, useStore } from "../../lib/store";
 import { changePath, EDIT_TOOLS, turnChanges, type ChangedFile } from "../../lib/turn-changes";
-import { activityTint, fileActivity, type ActivityKind, type FileActivity } from "../../lib/file-activity";
+import { activityTint, fileActivity, type FileActivity } from "../../lib/file-activity";
+import { ActivityDot } from "./activity-dot";
 import { exchangeSteps, segments, type Segment } from "../../lib/turns";
 import { cx, Spinner } from "../../ui/atoms";
 import { HeaderActions, type HeaderAction } from "../../ui/HeaderActions";
@@ -67,25 +68,6 @@ function treeOf(files: TreeRow[]): TreeNode {
     node.files.push(file);
   }
   return root;
-}
-
-// Read/write/commit semantic colors reuse the global hue tokens so they stay readable in light and dark.
-function activityColor(kind: ActivityKind): string {
-  return kind === "read" ? "var(--hue-purple)" : kind === "write" ? "var(--hue-orange)" : "var(--hue-green)";
-}
-
-function ActivityDot({ activity }: { activity?: FileActivity }) {
-  if (!activity) return <span className="w-2 shrink-0" />;
-  const kind = activityTint(activity);
-  return (
-    <span
-      data-activity={kind}
-      title={t(`session-changes.activity_${kind}`)}
-      aria-label={t(`session-changes.activity_${kind}`)}
-      className="h-2 w-2 shrink-0 rounded-full"
-      style={{ background: activityColor(kind) }}
-    />
-  );
 }
 
 function FileTree({ root, collapsed, toggle, select, selected }: {

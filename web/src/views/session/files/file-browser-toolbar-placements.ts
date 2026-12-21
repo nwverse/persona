@@ -10,6 +10,9 @@ export const FILE_BROWSER_TOOLBAR_REGION = "core/files.browser-toolbar" satisfie
 
 export const FILE_BROWSER_TREE = "core/files.tree" satisfies WebUIPlacementEntryID;
 export const FILE_BROWSER_HIDDEN_FILES = "core/files.hidden-files" satisfies WebUIPlacementEntryID;
+// Filetree-style "only files this session touched" filter. A new optional entry starts hidden in every scope per the
+// Core UI Governance policy; the host preference (persona.files.touchedOnly) stores the on/off state once exposed.
+export const FILE_BROWSER_TOUCHED_ONLY = "core/files.touched-only" satisfies WebUIPlacementEntryID;
 export const FILE_BROWSER_NEW_FOLDER = "core/files.new-folder" satisfies WebUIPlacementEntryID;
 export const FILE_BROWSER_NEW_TEXT = "core/files.new-text" satisfies WebUIPlacementEntryID;
 export const FILE_BROWSER_UPLOAD = "core/files.upload" satisfies WebUIPlacementEntryID;
@@ -24,6 +27,7 @@ export const FILE_BROWSER_DELETE = "core/files.delete" satisfies WebUIPlacementE
 export const FILE_BROWSER_ENTRY_IDS = [
   FILE_BROWSER_TREE,
   FILE_BROWSER_HIDDEN_FILES,
+  FILE_BROWSER_TOUCHED_ONLY,
   FILE_BROWSER_NEW_FOLDER,
   FILE_BROWSER_NEW_TEXT,
   FILE_BROWSER_UPLOAD,
@@ -41,6 +45,7 @@ export type FileBrowserToolbarEntryID = (typeof FILE_BROWSER_ENTRY_IDS)[number];
 export const FILE_BROWSER_DEFAULTS: Readonly<Record<FileBrowserToolbarEntryID, UIPlacementVisibility>> = {
   [FILE_BROWSER_TREE]: "more",
   [FILE_BROWSER_HIDDEN_FILES]: "more",
+  [FILE_BROWSER_TOUCHED_ONLY]: "hidden",
   [FILE_BROWSER_NEW_FOLDER]: "more",
   [FILE_BROWSER_NEW_TEXT]: "more",
   [FILE_BROWSER_UPLOAD]: "pinned",

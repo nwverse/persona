@@ -68,6 +68,7 @@ import {
   FILE_BROWSER_OPEN,
   FILE_BROWSER_RENAME,
   FILE_BROWSER_TOOLBAR_REGION,
+  FILE_BROWSER_TOUCHED_ONLY,
   FILE_BROWSER_TREE,
   FILE_BROWSER_UPLOAD,
   projectFileBrowserToolbar,
@@ -127,7 +128,8 @@ describe("projectFileBrowserToolbar", () => {
   it("matches bundled defaults on missing or unadopted baselines", () => {
     const bundled = projectFileBrowserToolbar(undefined, "regular");
     expect(bundled.pinned).toEqual([FILE_BROWSER_UPLOAD, FILE_BROWSER_COPY_PATH]);
-    expect(bundled.hidden.size).toBe(0);
+    // The touched-only filter is a new optional entry and ships hidden until exposed.
+    expect(bundled.hidden).toEqual(new Set([FILE_BROWSER_TOUCHED_ONLY]));
     expect(bundled.more).toContain(FILE_BROWSER_TREE);
     expect(bundled.more).toContain(FILE_BROWSER_DELETE);
 
