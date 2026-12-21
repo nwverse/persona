@@ -1040,13 +1040,42 @@ def preview(out, avatar, sheets, colors):
 
 # MARK: check
 
+def _package_file(d, f, what, errs, label):
+    """Validate that a manifest-referenced file stays strictly inside package directory `d` with no symlinks."""
+    if not isinstance(f, str) or not f or f.startswith("/") or "\\" in f:
+        errs.append(label + "%s: %r is not a plain path in the package" % (what, f))
+        return None
+    parts = f.split("/")
+    if any(not part or part == ".." or part.startswith(".") for part in parts):
+        errs.append(label + "%s: %r is not a plain path in the package" % (what, f))
+        return None
+    root = os.path.realpath(d)
+    current = d
+    for part in parts:
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            errs.append(label + "%s: %r is not a plain path in the package" % (what, f))
+            return None
+    resolved = os.path.realpath(current)
+    if resolved == root or not resolved.startswith(root + os.sep):
+        errs.append(label + "%s: %r is not a plain path in the package" % (what, f))
+        return None
+    if not os.path.isfile(current):
+        errs.append(label + "%s: no %s" % (what, f))
+        return None
+    if os.path.getsize(current) > MAX_FILE:
+        errs.append(label + "%s: %s is over %d bytes" % (what, f, MAX_FILE))
+    return current
+
+
 def check_package(d):
     """The rules the hub and the app hold a package to (docs/apple/persona.md); exits with what breaks them. A tiered one:
     its own persona.json (the default tier's, for hubs that do not know tiers) and every tier's."""
     ensure_deps()
     errs = []
     try:
-        m = json.load(open(os.path.join(d, "persona.json")))
+        with open(os.path.join(d, "persona.json"), encoding="utf-8") as mf:
+            m = json.load(mf)
     except (OSError, ValueError) as e:
         sys.exit("persona.json: %s" % e)
     pid = m.get("id", "")
@@ -1064,8 +1093,12 @@ def check_package(d):
             errs.append("tiers: a source the hub does not read: %r" % src)
         for t in levels:
             label = "tier %s: " % t.get("key")
+            tp = _package_file(d, t.get("manifest"), "manifest", errs, label)
+            if not tp:
+                continue
             try:
-                tm = json.load(open(os.path.join(d, t.get("manifest", ""))))
+                with open(tp, encoding="utf-8") as tf:
+                    tm = json.load(tf)
             except (OSError, ValueError) as e:
                 errs.append(label + "manifest: %s" % e)
                 continue
@@ -1090,27 +1123,20 @@ def check_manifest(d, m, pid, errs, label):
     if not str(m.get("name", "")).strip():
         errs.append(label + "no name")
 
-    def file_ok(f, what):
-        p = os.path.normpath(os.path.join(d, f))
-        if f.startswith("/") or ".." in f.split("/") or any(x.startswith(".") for x in f.split("/")):
-            errs.append(label + "%s: %r is not a plain path in the package" % (what, f))
-            return None
-        if not os.path.isfile(p):
-            errs.append(label + "%s: no %s" % (what, f))
-            return None
-        if os.path.getsize(p) > MAX_FILE:
-            errs.append(label + "%s: %s is over %d bytes" % (what, f, MAX_FILE))
-        return p
-
     sizes = (m.get("avatar") or {}).get("sizes") or {}
     if not sizes:
         errs.append(label + "no avatar sizes")
     for sz, f in sizes.items():
-        p = file_ok(f, "avatar %s" % sz)
+        try:
+            want = int(sz)
+        except (TypeError, ValueError):
+            errs.append(label + "avatar size %r is not an integer" % (sz,))
+            continue
+        p = _package_file(d, f, "avatar %s" % sz, errs, label)
         if p:
-            im = Image.open(p)
-            if im.size != (int(sz), int(sz)):
-                errs.append(label + "avatar %s is %dx%d" % (sz, *im.size))
+            with Image.open(p) as im:
+                if im.size != (want, want):
+                    errs.append(label + "avatar %s is %dx%d" % (sz, *im.size))
     states = (m.get("dot") or {}).get("states") or {}
     if "idle" not in states:
         errs.append(label + "no idle dot")
@@ -1118,13 +1144,13 @@ def check_manifest(d, m, pid, errs, label):
         if st not in STATES:
             errs.append(label + "unknown state %r" % st)
             continue
-        p = file_ok(spec.get("file", ""), "dot %s" % st)
+        p = _package_file(d, spec.get("file") if isinstance(spec, dict) else None, "dot %s" % st, errs, label)
         if p:
-            im = Image.open(p)
-            if im.size[0] != im.size[1]:
-                errs.append(label + "dot %s is not square" % st)
-            if getattr(im, "n_frames", 1) > 120:
-                errs.append(label + "dot %s has %d frames (120 at most)" % (st, im.n_frames))
+            with Image.open(p) as im:
+                if im.size[0] != im.size[1]:
+                    errs.append(label + "dot %s is not square" % st)
+                if getattr(im, "n_frames", 1) > 120:
+                    errs.append(label + "dot %s has %d frames (120 at most)" % (st, im.n_frames))
     about = m.get("about")
     if about is not None and (not isinstance(about, str) or len(about.replace(" ", "")) > ABOUT_MAX):
         errs.append(label + "about %r: a few words, %d at most" % (about, ABOUT_MAX))
