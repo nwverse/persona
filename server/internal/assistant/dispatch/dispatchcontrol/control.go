@@ -56,7 +56,7 @@ func Validate(s Snapshot, b []byte) (Proposal, error) {
 	if s.Signal == "stalled" || s.Locked || s.Kind == "unknown" || s.Kind == "" {
 		return Proposal{}, ErrRejected
 	}
-	if s.Phase == "initial" && s.Signal == "none" && p.Action == "route" && len(s.Routes) > 0 && p.Route == s.Routes[0] && p.Route != "" {
+	if s.Phase == "initial" && s.Signal == "none" && p.Action == "route" && p.Route != "" && slices.Contains(s.Routes, p.Route) {
 		return p, nil
 	}
 	if s.Phase != "execution" || s.Trigger == "" {

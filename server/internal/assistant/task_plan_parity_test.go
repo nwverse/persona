@@ -46,8 +46,8 @@ func TestDispatchOutcomesSwitchIndependent(t *testing.T) {
 		rec := putAssistantSettingsReq(s, body, targeted)
 		return rec.Code, rec.Body.Bytes()
 	})
-	if _, err := s.setDispatchMode(t.Context(), json.RawMessage(`{"mode":"live","projects":["p"],"provider":"dispatch-policy"}`)); err == nil {
-		t.Fatal("production accepted live")
+	if _, err := s.setDispatchMode(t.Context(), json.RawMessage(`{"mode":"live","projects":["p"],"provider":"dispatch-policy"}`)); err != nil {
+		t.Fatalf("production now prepares whitelisted live mode: %v", err)
 	}
 }
 

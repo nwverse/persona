@@ -70,7 +70,7 @@ func ReadMode(ctx context.Context, st SettingStore) (string, error) {
 }
 func PrepareMode(ctx context.Context, st SettingStore, raw json.RawMessage) (string, string, func(context.Context) (string, error), error) {
 	cfg, err := Parse(raw)
-	if err != nil || cfg.Mode == "live" {
+	if err != nil {
 		return "", "", nil, ErrRejected
 	}
 	before, err := ReadMode(ctx, st)

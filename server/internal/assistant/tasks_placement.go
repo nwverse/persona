@@ -413,20 +413,20 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.Host != "" {
 		params["host"] = t.Host // before the fit: an engine host's runtime runs its own launchers (#8140)
 	}
+	// Start defaults apply before and after launcher resolution.
+	defaults, facts, withDefaults := s.taskStartDefaults(ctx, t)
+	presetNote := ""
+	if withDefaults {
+		presetNote = s.applyStartPreset(ctx, t, caller, defaults, params)
+	}
 	if dc.StartObserveGuard(firstTry, retry, t.reconnectReplay, t.HandoffID, t.ReuseTodo, t.TodoID) {
-		if observe := s.initialDispatch(ctx, t, params); observe != nil {
+		if observe := s.initialDispatch(ctx, t, params, caller); observe != nil {
 			defer func() {
 				if err == nil {
 					observe(mid, sid, t.Model, t.Effort)
 				}
 			}()
 		}
-	}
-	// Start defaults apply before and after launcher resolution.
-	defaults, facts, withDefaults := s.taskStartDefaults(ctx, t)
-	presetNote := ""
-	if withDefaults {
-		presetNote = s.applyStartPreset(ctx, t, caller, defaults, params)
 	}
 	if tier, _ := params["tier"].(string); strings.TrimSpace(tier) != "" {
 		t.Tier = strings.TrimSpace(tier)

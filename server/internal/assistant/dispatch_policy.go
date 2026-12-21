@@ -6,6 +6,7 @@ import (
 	"time"
 
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -239,23 +240,23 @@ func (s *Service) ownerWordsRelay(ctx context.Context, machine, self, text strin
 	return dc.OwnerWordsRelay(ctx, machine, self, text, s.call, s.logf, func(it proto.Item) string { return dc.OwnerMessageText(it, stripContext) }, briefOriginTurns)
 }
 
-func (s *Service) initialDispatch(ctx context.Context, t *PlanTask, _ map[string]any) func(string, string, string, string) {
-	task := dc.NewInitialTask(t.planID, t.planIndex, t.TodoID, t.TaskType, t.Tier,
-		t.Model, t.Launcher, t.Effort, t.Channel, t.Runtime, t.Pool, t.RolePipeline != nil, t.StartOpID, t.run)
-	deps := dc.NewInitialDeps(s.ext, s.store(),
-		func(c context.Context, id string) (dc.InitialPlan, error) {
-			p, err := s.loadPlan(c, id)
-			if err != nil {
-				return dc.InitialPlan{}, err
-			}
-			tasks := make([]dc.SavedPlanTask, len(p.Tasks))
-			for i, r := range p.Tasks {
-				tasks[i] = dc.NewSavedPlanTask(r.TodoID, r.TaskType)
-			}
-			return dc.NewInitialPlan(p.State, p.ID, tasks), nil
-		},
-		s.readTodoRun, s.getDispatchMode, s.ReworkProfile, s.workEvent,
-		func(k string) { t.dispatchActionKey = k },
-	)
+func (s *Service) initialDispatch(ctx context.Context, t *PlanTask, params map[string]any, caller models.StartPick) func(string, string, string, string) {
+	task := dc.NewInitialTask(t.planID, t.planIndex, t.TodoID, t.TaskType, caller.Tier,
+		caller.Model, caller.Launcher, caller.Effort, t.Channel, t.Runtime, t.Pool, t.RolePipeline != nil, t.StartOpID, t.run)
+	route := dc.InitialRouteCommit(s.ReworkProfile, func(c dc.InitialRouteChoice) {
+		t.Tier, t.Launcher, t.Model, t.Effort = c.Role, c.Launcher, c.Model, c.Effort
+		params["tier"], params["launcher"], params["model"], params["effort"] = c.Role, c.Launcher, c.Model, c.Effort
+	})
+	deps := dc.NewInitialDeps(s.ext, s.store(), func(c context.Context, id string) (dc.InitialPlan, error) {
+		p, err := s.loadPlan(c, id)
+		if err != nil {
+			return dc.InitialPlan{}, err
+		}
+		tasks := make([]dc.SavedPlanTask, len(p.Tasks))
+		for i, r := range p.Tasks {
+			tasks[i] = dc.NewSavedPlanTask(r.TodoID, r.TaskType)
+		}
+		return dc.NewInitialPlan(p.State, p.ID, tasks), nil
+	}, s.readTodoRun, s.getDispatchMode, s.ReworkProfile, s.workEvent, func(k string) { t.dispatchActionKey = k }, dc.InitialPermit, route)
 	return dc.StartInitial(ctx, task, deps)
 }

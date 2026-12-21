@@ -6,11 +6,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
+type policyAdviceClient interface {
+	DispatchPolicyAdvice(context.Context, json.RawMessage) (proto.ToolResult, bool)
+}
+
 func Advice(ctx context.Context, ext any, c Config, q Snapshot) ([]byte, error) {
-	manager, ok := ext.(*extmgr.Manager)
+	manager, ok := ext.(policyAdviceClient)
 	if !ok || c.Provider != "dispatch-policy" {
 		return nil, ErrRejected
 	}
@@ -146,17 +150,25 @@ func Initial(q Snapshot, c Config, profile *assistantwire.ModelProfile, err erro
 	}
 	role := Role(q.Kind, "", profile.Tiers)
 	aliases := map[string][]string{
-		"architecture": {"neon_xhigh", "astra"}, "core": {"seed", "sol_max"},
-		"dev": {"seed", "sol_max"}, "review": {"neon_medium", "sol_max"},
+		"architecture": {"neon_xhigh", "astra"}, "core": {"seed", "astra"},
+		"dev": {"seed", "astra"}, "review": {"neon_medium", "astra"},
 		"design": {"neon_high", "opus_5_5"}, "diagnose": {"seed", "neon_high"},
 	}[role]
 	list := profile.Tiers[role].List()
+	if len(aliases) > 1 && len(list) > 1 {
+		if alias := secondRouteAlias(list[1]); alias != "" {
+			aliases[1] = alias
+		}
+	}
 	configured, restricted := c.Routes[q.Kind]
 	for i, a := range aliases {
-		if i >= len(list) || list[i].Launcher == "" || list[i].Model == "" || restricted && (i >= len(configured) || configured[i] != a) || c.Roles[a] != "" && c.Roles[a] != role {
+		if a == "" || i >= len(list) || list[i].Launcher == "" || list[i].Model == "" || restricted && (i >= len(configured) || configured[i] != a) || c.Roles[a] != "" && c.Roles[a] != role {
 			break
 		}
-		if role == "architecture" && (i == 0 && (list[i].Launcher != "agy" || list[i].Model != "gemini-4-neon-xhigh") || i == 1 && (list[i].Launcher != "codex" || list[i].Model != "codex/gpt-6.3-astra")) {
+		if role == "architecture" && i == 0 && (list[i].Launcher != "agy" || list[i].Model != "gemini-4-neon-xhigh") {
+			break
+		}
+		if (a == "astra" || a == "sol_max") && !secondRouteCandidate(a, list[i]) {
 			break
 		}
 		if role == "review" && !reviewCandidate(a, list[i]) {
@@ -176,8 +188,40 @@ func reviewCandidate(alias string, c assistantwire.TierCandidate) bool {
 	switch alias {
 	case "neon_medium":
 		return c.Launcher == "agy" && c.Model == "gemini-4-neon-medium" && (c.Effort == "" || c.Effort == "medium")
+	case "astra":
+		return astraCandidate(c)
 	case "sol_max":
 		return c.Launcher == "codex" && c.Model == "ade/gpt-6.2-sol" && c.Effort == "max"
 	}
 	return false
+}
+
+func astraCandidate(c assistantwire.TierCandidate) bool {
+	return c.Launcher == "codex" && c.Model == "codex/gpt-6.3-astra"
+}
+
+func solMaxCandidate(c assistantwire.TierCandidate) bool {
+	return c.Launcher == "codex" && c.Model == "ade/gpt-6.2-sol" && c.Effort == "max"
+}
+
+func secondRouteAlias(c assistantwire.TierCandidate) string {
+	switch {
+	case astraCandidate(c):
+		return "astra"
+	case solMaxCandidate(c):
+		return "sol_max"
+	default:
+		return ""
+	}
+}
+
+func secondRouteCandidate(alias string, c assistantwire.TierCandidate) bool {
+	switch alias {
+	case "astra":
+		return astraCandidate(c)
+	case "sol_max":
+		return solMaxCandidate(c)
+	default:
+		return false
+	}
 }
