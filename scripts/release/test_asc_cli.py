@@ -115,6 +115,35 @@ class AscCliTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.received()["args"], args)
 
+    def test_null_app_id_is_treated_as_unset_not_literal_none(self):
+        self.write_config(key_id="KEY1234", issuer_id="issuer", key_path=str(self.key), app_id=None)
+        checked = self.run_cli("check")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn("not set", checked.stdout)
+        self.assertNotIn("None", checked.stdout)
+
+        result = self.run_cli("apps", "list", ASC_BIN=str(self.fake))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("ASC_APP_ID", self.received()["env"])
+
+        self.write_config(key_id="KEY1234", issuer_id="issuer", key_path=str(self.key), app_id=123456)
+        numeric = self.run_cli("apps", "list", ASC_BIN=str(self.fake))
+        self.assertEqual(numeric.returncode, 0, numeric.stderr)
+        self.assertEqual(self.received()["env"]["ASC_APP_ID"], "123456")
+
+    def test_null_key_path_or_null_app_store_reports_missing_credentials_cleanly(self):
+        self.write_config(key_id="KEY1234", issuer_id="issuer", key_path=None)
+        missing_key = self.run_cli("check")
+        self.assertEqual(missing_key.returncode, 1)
+        self.assertIn("ASC_PRIVATE_KEY_PATH", missing_key.stderr)
+        self.assertNotIn("Traceback", missing_key.stderr)
+
+        self.config.write_text(json.dumps({"app_store": None}))
+        null_section = self.run_cli("check")
+        self.assertEqual(null_section.returncode, 1)
+        self.assertIn("ASC_KEY_ID", null_section.stderr)
+        self.assertNotIn("Traceback", null_section.stderr)
+
 
 class InstallTests(unittest.TestCase):
     def setUp(self):
