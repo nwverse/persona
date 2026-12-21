@@ -1,6 +1,7 @@
 package runtimesdk
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -1385,5 +1386,438 @@ func TestClientNotifyDedupConcurrentRetriesAfterFirstFailure(t *testing.T) {
 
 	if sent, err := client.NotifyDedup("ev-retry", EventSessionDelta, SessionDeltaEvent{SessionID: "s1", Text: "dup"}); err != nil || sent {
 		t.Fatalf("post-success duplicate NotifyDedup: sent=%v err=%v, want false/nil", sent, err)
+	}
+}
+
+type blockingHelloReadConn struct {
+	net.Conn
+	blockOnce   sync.Once
+	readBlocked chan struct{}
+	allowRead   <-chan struct{}
+}
+
+func (c *blockingHelloReadConn) Read(p []byte) (int, error) {
+	c.blockOnce.Do(func() {
+		close(c.readBlocked)
+		<-c.allowRead
+	})
+	return c.Conn.Read(p)
+}
+
+func TestClientPublishDescriptorDuringInFlightHelloSyncsAfterHandshake(t *testing.T) {
+	ctx := testCtx(t)
+	node := startFakeNode(t, fakeNodeOptions{
+		Features: []string{FeaturePreferRunning, FeatureDriverSPI},
+	})
+
+	readBlocked := make(chan struct{})
+	allowRead := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseRead := func() { releaseOnce.Do(func() { close(allowRead) }) }
+	t.Cleanup(releaseRead)
+
+	v1 := sampleDescriptor()
+	v1.DisplayName = "v1-initial"
+
+	client, err := NewClient(Config{
+		Runtime:    "desc-hello-race",
+		SocketPath: node.socketPath,
+		Descriptor: &v1,
+		Dial: func(dialCtx context.Context, addr string) (net.Conn, error) {
+			raw, err := (&net.Dialer{}).DialContext(dialCtx, "unix", addr)
+			if err != nil {
+				return nil, err
+			}
+			return &blockingHelloReadConn{
+				Conn:        raw,
+				readBlocked: readBlocked,
+				allowRead:   allowRead,
+			}, nil
+		},
+		BaseRetry: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	if err := client.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	helloReq, err := node.WaitHello(ctx)
+	if err != nil {
+		t.Fatalf("WaitHello: %v", err)
+	}
+	if helloReq.Driver == nil || helloReq.Driver.DisplayName != "v1-initial" {
+		t.Fatalf("hello descriptor = %+v, want v1-initial", helloReq.Driver)
+	}
+	select {
+	case <-readBlocked:
+	case <-ctx.Done():
+		t.Fatal("hello read did not block")
+	}
+
+	// Update descriptor while runtime.hello is still in flight on the client side.
+	v2 := sampleDescriptor()
+	v2.DisplayName = "v2-during-hello"
+	if err := client.PublishDescriptor(v2); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("PublishDescriptor during hello = %v, want ErrNotConnected", err)
+	}
+
+	releaseRead()
+
+	if _, err := client.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	ev, err := node.WaitEvent(waitCtx, EventDriverDescriptorChanged)
+	if err != nil {
+		t.Fatalf("expected driver.descriptor.changed sync after hello, got %v", err)
+	}
+	var payload DriverDescriptorChangedEvent
+	if err := json.Unmarshal(ev.Params, &payload); err != nil {
+		t.Fatalf("unmarshal descriptor event: %v", err)
+	}
+	if payload.Descriptor.DisplayName != "v2-during-hello" {
+		t.Fatalf("synced descriptor = %q, want v2-during-hello", payload.Descriptor.DisplayName)
+	}
+}
+
+func TestClientPublishDescriptorConcurrentMatchesFinalWireOrder(t *testing.T) {
+	ctx := testCtx(t)
+	node := startFakeNode(t, fakeNodeOptions{
+		Features: []string{FeaturePreferRunning, FeatureDriverSPI},
+	})
+
+	initial := sampleDescriptor()
+	client, err := NewClient(Config{
+		Runtime:    "desc-order-race",
+		SocketPath: node.socketPath,
+		Descriptor: &initial,
+		BaseRetry:  20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	if err := client.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := client.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	manyAliases := make([]string, 400)
+	for i := range manyAliases {
+		manyAliases[i] = fmt.Sprintf("alias-%03d-%s", i, strings.Repeat("x", 32))
+	}
+
+	for round := range 25 {
+		big := sampleDescriptor()
+		big.DisplayName = fmt.Sprintf("big-%d", round)
+		big.Aliases = manyAliases
+
+		small := sampleDescriptor()
+		small.DisplayName = fmt.Sprintf("small-%d", round)
+		small.Aliases = []string{"s"}
+
+		start := make(chan struct{})
+		errCh := make(chan error, 2)
+		go func() {
+			<-start
+			errCh <- client.PublishDescriptor(big)
+		}()
+		go func() {
+			<-start
+			errCh <- client.PublishDescriptor(small)
+		}()
+		close(start)
+
+		for range 2 {
+			if err := <-errCh; err != nil {
+				t.Fatalf("round %d PublishDescriptor: %v", round, err)
+			}
+		}
+
+		var lastEvent DriverDescriptorChangedEvent
+		for range 2 {
+			ev, err := node.WaitEvent(ctx, EventDriverDescriptorChanged)
+			if err != nil {
+				t.Fatalf("round %d WaitEvent: %v", round, err)
+			}
+			if err := json.Unmarshal(ev.Params, &lastEvent); err != nil {
+				t.Fatalf("round %d unmarshal: %v", round, err)
+			}
+		}
+
+		var got DriverDescriptorResult
+		if err := node.CallClient(ctx, MethodDriverDescriptor, nil, &got); err != nil {
+			t.Fatalf("round %d driver.descriptor: %v", round, err)
+		}
+		if lastEvent.Descriptor.DisplayName != got.Descriptor.DisplayName {
+			t.Fatalf("round %d wire/state mismatch: last driver.descriptor.changed=%q, driver.descriptor=%q",
+				round, lastEvent.Descriptor.DisplayName, got.Descriptor.DisplayName)
+		}
+	}
+}
+
+func TestClientPostHelloHubDuringOnHelloPreservesOrder(t *testing.T) {
+	ctx := testCtx(t)
+	hubDown := false
+	node := startFakeNode(t, fakeNodeOptions{
+		HubConnected: &hubDown,
+	})
+
+	helloEntered := make(chan struct{})
+	releaseHello := make(chan struct{})
+	hubEventSeen := make(chan struct{}, 1)
+
+	var (
+		mu          sync.Mutex
+		helloExited bool
+		hubDuring   bool
+		hubHistory  []bool
+	)
+	hubDone := make(chan struct{}, 4)
+
+	client, err := NewClient(Config{
+		Runtime:    "post-hello-order",
+		SocketPath: node.socketPath,
+		OnHello: func(_ HelloResponse) {
+			close(helloEntered)
+			<-releaseHello
+			mu.Lock()
+			helloExited = true
+			mu.Unlock()
+		},
+		OnHub: func(connected bool) {
+			mu.Lock()
+			if !helloExited {
+				hubDuring = true
+			}
+			hubHistory = append(hubHistory, connected)
+			mu.Unlock()
+			select {
+			case hubDone <- struct{}{}:
+			default:
+			}
+		},
+		OnEvent: func(event string, _ json.RawMessage) {
+			if event == EventRuntimeHub {
+				select {
+				case hubEventSeen <- struct{}{}:
+				default:
+				}
+			}
+		},
+		BaseRetry: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	if err := client.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	select {
+	case <-helloEntered:
+	case <-ctx.Done():
+		t.Fatal("OnHello was not invoked")
+	}
+
+	// Send runtime.hub(true) while OnHello is still running.
+	hubUp := true
+	if err := node.NotifyClient(EventRuntimeHub, RuntimeHubEvent{Connected: &hubUp}); err != nil {
+		close(releaseHello)
+		t.Fatalf("NotifyClient(runtime.hub): %v", err)
+	}
+	select {
+	case <-hubEventSeen:
+	case <-ctx.Done():
+		close(releaseHello)
+		t.Fatal("runtime.hub event was not processed during OnHello")
+	}
+	close(releaseHello)
+
+	// Wait until both initial false and post-hello true callbacks have been delivered.
+	for range 2 {
+		select {
+		case <-hubDone:
+		case <-ctx.Done():
+			mu.Lock()
+			got := append([]bool(nil), hubHistory...)
+			mu.Unlock()
+			t.Fatalf("timed out waiting for OnHub callbacks; got=%v", got)
+		}
+	}
+
+	mu.Lock()
+	gotHistory := append([]bool(nil), hubHistory...)
+	gotDuring := hubDuring
+	mu.Unlock()
+
+	if gotDuring {
+		t.Fatalf("OnHub fired before OnHello completed; history=%v", gotHistory)
+	}
+	if !reflect.DeepEqual(gotHistory, []bool{false, true}) {
+		t.Fatalf("OnHub history = %v, want [false true]", gotHistory)
+	}
+	if !client.HubConnected() {
+		t.Fatal("HubConnected() = false, want true")
+	}
+}
+
+func TestClientPostHelloBurstDoesNotClobberHubOrKeepSessions(t *testing.T) {
+	for round := range 8 {
+		ctx := testCtx(t)
+
+		serverDone := make(chan struct{})
+		dialed := false
+		var dialMu sync.Mutex
+
+		var (
+			mu         sync.Mutex
+			helloDone  bool
+			hubBefore  bool
+			hubHistory []bool
+		)
+		hubReceived := make(chan bool, 4)
+		keepSeen := make(chan struct{}, 1)
+
+		client, err := NewClient(Config{
+			Runtime: "post-hello-burst",
+			Dial: func(dialCtx context.Context, _ string) (net.Conn, error) {
+				dialMu.Lock()
+				already := dialed
+				dialed = true
+				dialMu.Unlock()
+				if already {
+					<-dialCtx.Done()
+					return nil, dialCtx.Err()
+				}
+				cConn, sConn := net.Pipe()
+				go func() {
+					defer close(serverDone)
+					defer sConn.Close()
+					r := bufio.NewReader(sConn)
+					line, err := r.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var req wireFrame
+					if err := json.Unmarshal(line, &req); err != nil {
+						return
+					}
+					// Write hello reply plus queued runtime.hub and runtime.keep
+					// notifications in a single buffer, mirroring rpc.AfterReply.
+					burst := fmt.Sprintf(
+						`{"id":%q,"result":{"protocol":1,"hub":false,"features":["prefer_running","keep_sessions"],"keep_sessions":["s-old"]}}`+"\n"+
+							`{"event":"runtime.hub","params":{"connected":true}}`+"\n"+
+							`{"event":"runtime.keep","params":{"sessions":["s-new-1","s-new-2"]}}`+"\n",
+						req.ID,
+					)
+					if _, err := sConn.Write([]byte(burst)); err != nil {
+						return
+					}
+					// Keep the pipe open until client closes.
+					_, _ = r.ReadByte()
+				}()
+				return cConn, nil
+			},
+			OnHello: func(_ HelloResponse) {
+				mu.Lock()
+				helloDone = true
+				mu.Unlock()
+			},
+			OnHub: func(connected bool) {
+				mu.Lock()
+				if !helloDone {
+					hubBefore = true
+				}
+				hubHistory = append(hubHistory, connected)
+				mu.Unlock()
+				select {
+				case hubReceived <- connected:
+				default:
+				}
+			},
+			OnEvent: func(event string, _ json.RawMessage) {
+				if event == EventRuntimeKeep {
+					select {
+					case keepSeen <- struct{}{}:
+					default:
+					}
+				}
+			},
+			BaseRetry: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("round %d NewClient: %v", round, err)
+		}
+
+		if err := client.Start(ctx); err != nil {
+			_ = client.Close()
+			t.Fatalf("round %d Start: %v", round, err)
+		}
+		if _, err := client.WaitReady(ctx); err != nil {
+			_ = client.Close()
+			t.Fatalf("round %d WaitReady: %v", round, err)
+		}
+		select {
+		case <-keepSeen:
+		case <-ctx.Done():
+			_ = client.Close()
+			t.Fatalf("round %d timed out waiting for runtime.keep event", round)
+		}
+
+		// Wait until OnHub reports true (after either [true] or [false, true]).
+		gotTrue := false
+		for !gotTrue {
+			select {
+			case v := <-hubReceived:
+				if v {
+					gotTrue = true
+				}
+			case <-ctx.Done():
+				_ = client.Close()
+				mu.Lock()
+				hist := append([]bool(nil), hubHistory...)
+				mu.Unlock()
+				t.Fatalf("round %d timed out waiting for OnHub(true); history=%v hubConnected=%v kept=%v",
+					round, hist, client.HubConnected(), client.KeptSessions())
+			}
+		}
+
+		hubConnected := client.HubConnected()
+		keptSessions := client.KeptSessions()
+
+		if err := client.Close(); err != nil {
+			t.Fatalf("round %d Close: %v", round, err)
+		}
+		<-serverDone
+
+		mu.Lock()
+		hist := append([]bool(nil), hubHistory...)
+		before := hubBefore
+		mu.Unlock()
+
+		if before {
+			t.Fatalf("round %d OnHub fired before OnHello completed: history=%v", round, hist)
+		}
+		if len(hist) == 0 || !hist[len(hist)-1] {
+			t.Fatalf("round %d final OnHub state = %v, want true", round, hist)
+		}
+		if !hubConnected {
+			t.Fatalf("round %d HubConnected() = false, want true (history=%v)", round, hist)
+		}
+		if !reflect.DeepEqual(keptSessions, []string{"s-new-1", "s-new-2"}) {
+			t.Fatalf("round %d KeptSessions() = %v, want [s-new-1 s-new-2]", round, keptSessions)
+		}
 	}
 }

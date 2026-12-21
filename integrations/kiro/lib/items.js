@@ -96,6 +96,7 @@ export function restoreFailures(state, failures) {
     copied = end
   }
   state.items.slice(copied).forEach(copy)
+  restored.fallbackTs = undefined
   return restored
 }
 
@@ -147,6 +148,9 @@ export function insertCreditNotices(state, turns) {
 }
 
 export function reconcileReplay(previous, next) {
+  // Replay ends once reconciled into live session content; clear fallbackTs so
+  // subsequent live prompts and replies stamp the current observation time.
+  if (next) next.fallbackTs = undefined
   if (!previous) return next
   const oldInputs = previous.items.filter(isUserText)
   const newInputs = next.items.filter(isUserText)
@@ -200,9 +204,13 @@ function toolText(update) {
     .join('\n')
 }
 
+function hasRawInput(update) {
+  return Boolean(update?.rawInput && typeof update.rawInput === 'object' && !Array.isArray(update.rawInput) &&
+    Object.keys(update.rawInput).length)
+}
+
 export function toolInput(update) {
-  if (update.rawInput && typeof update.rawInput === 'object' && !Array.isArray(update.rawInput) &&
-      Object.keys(update.rawInput).length) {
+  if (hasRawInput(update)) {
     return clipInput(update.rawInput)
   }
   const text = toolText(update)
@@ -247,7 +255,8 @@ export function applyUpdate(state, update, replay, envelope) {
       const item = addItem(state, { role: 'assistant', kind: 'tool_use', tool_use_id: update.toolCallId,
         tool_name: toolName(update), tool_input: toolInput(update), ...(ts ? { ts } : {}) })
       state.activeTools.set(update.toolCallId, {
-        item, kind: update.kind, title: update.title, content: undefined, rawOutput: undefined,
+        item, kind: update.kind, title: update.title, hasRawInput: hasRawInput(update),
+        content: undefined, rawOutput: undefined,
       })
       break
     }
@@ -255,15 +264,22 @@ export function applyUpdate(state, update, replay, envelope) {
       const tracked = state.activeTools.get(update.toolCallId)
       if (!tracked) break
       const eventTsValue = updateTs(update, envelope)
-      if (update.kind !== undefined) tracked.kind = update.kind
-      if (update.title !== undefined) {
-        tracked.title = update.title
-        if (tracked.item.tool_name === 'Tool') {
-          tracked.item.tool_name = toolName({ kind: tracked.kind, title: tracked.title })
-        }
+      const kindUpdated = typeof update.kind === 'string' && update.kind.length > 0
+      if (kindUpdated) tracked.kind = update.kind
+      if (update.title !== undefined) tracked.title = update.title
+      if (kindUpdated || (update.title !== undefined && tracked.item.tool_name === 'Tool')) {
+        tracked.item.tool_name = toolName({ kind: tracked.kind, title: tracked.title })
       }
-      const nextInput = toolInput({ ...update, kind: tracked.kind })
-      if (Object.keys(nextInput).length) tracked.item.tool_input = nextInput
+      if (hasRawInput(update)) {
+        tracked.item.tool_input = clipInput(update.rawInput)
+        tracked.hasRawInput = true
+      } else if (!tracked.hasRawInput && !Object.keys(tracked.item.tool_input).length) {
+        const terminal = ['completed', 'failed'].includes(update.status)
+        const nextInput = terminal
+          ? (update.locations?.[0]?.path ? { file_path: update.locations[0].path } : {})
+          : toolInput({ ...update, kind: tracked.kind })
+        if (Object.keys(nextInput).length) tracked.item.tool_input = nextInput
+      }
       if (toolText(update)) tracked.content = update.content
       if (update.rawOutput !== undefined && update.rawOutput !== null && update.rawOutput !== '') {
         tracked.rawOutput = update.rawOutput
