@@ -755,6 +755,17 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
     followed by the group every node has (copy session ID / pane ID, new pane, Git, close pane; see "Node menu" below);
     a space heading's ⋯: **Open space page**, **Mark all as seen**, rename space, pin space, mute this space, followed by fold, new Agent, Git, copy path. On hover, hints and badges at the row end move aside so ⋯ does not cover half of them.
     **Hand back to Persona** (iOS `AgentHandoff`) sends this Agent's situation into the main chat as a context card, through the cross-page pending message (see "Persona" below); you jump there and see the bubble.
+  - **Rename in place** (#36309, `SessionRow` in `src/views/shell/navigation/SidebarRows.tsx`): a double-click on the title of a
+    Persona chat's or an Agent's row turns the title into the top bar's field (`TitleEditor`, `src/views/chat/SessionDialogs.tsx`)
+    with the whole title selected, 24 px high over the line's padding so the row keeps its height. Enter or leaving the field saves
+    through `POST …/rename` with the body the Rename dialog sends (the title, and the herdr tab's name too where the session has one);
+    the new title shows at once and the old one comes back, with the error as a toast, if the save fails. Esc cancels, and an empty
+    or unchanged title saves nothing. The first click opens the row as a single click does, so single clicks wait for nothing; the
+    second opens nothing more. Only with a mouse or trackpad (`hasFinePointer`), and only where the row's menu offers Rename and the
+    row shows the title the rename writes: not the main chat, the background supervisor, a read-only browser, a session its computer
+    will not rename (`capabilities.rename`), a direction's own name, a task's Agent label, a herdr tab's name or **Renaming…**, which
+    keep the menu's **Rename…**. While its title is a field the row is not a link: pressing, dragging, holding, a right click or the
+    pointer inside it does not open, move, menu or describe the row, and its keys stay in the field.
 - **Tasks** (`/tasks`): the Core Tasks list and details, and on wide windows the selected task's conversation beside them (see "Tasks page panes" below). Personal To-dos has its own page when the optional module is loaded. Saved `/todos*` links resolve by target Manager, with a read-only page for confirmed legacy Managers. [Tasks GA](../../spec/fixtures/tasks-ga/README.md)
 - **Former Web To-dos shell.** The layout and evidence below describe the old writable page, retired in Tasks GA. Its list was on the left and its details were on the right. The list is sorted by unfinished state (needs you > unread > working > to follow up > not started) and creation time, with completed ones at the bottom; each row shows the state, number of linked Agents, the last line of the most urgent Agent and the last update time (`updated_at`, as on iOS / Android, #2975). A filter button beside the search field filters by due date and orders rows inside each section, with a chip that clears the filter (#3740, `../assistant/todos.md` "List filter and sort"). Until the first load finishes it shows loading, and the header no counts rather than zeros (audit item 83); with no todos it shows an icon + **No to-dos** + an explanation + **New to-do**, and a different text when a search finds nothing. If the list is empty and the latest read failed, it instead shows **Couldn't load to-dos**, the shared request-error explanation and **Retry** (#5173), and hides the header counts until a read succeeds or a list is available. Retry reads only `/todos` and stays disabled until that read finishes; success clears the error, while a failed refresh keeps any existing list visible. The unsupported-hub (404) behavior is unchanged. The header's counts are the status sections' in every grouping, so switching the grouping changes no number ([todo-status-sop.md](../assistant/todo-status-sop.md) "Header count", audit item 12): by folder the folders hold what the sections place outside Done (a to-do ticked in the last day stays in its folder, muted, with **Got it**, until it is seen; a folder with a to-do in Needs you says Needs you), and the folded **Done** at the bottom holds the Done section. A closed row's title is muted at normal weight; only a cancelled one is struck through, so an accepted, deployed or owner-ticked to-do no longer reads as dropped (#11677). By pinned direction the directions hold the open to-dos the hub's tree lists, a line counts the open ones it does not, the rest outside Done (closed in the last day, accepted, deployed, inactive) keep their status sections below the directions, as on Android, and the folded **Done** holds the Done section. On narrow screens (< 768px) the list and details take turns: clicking a row goes to details (URL gets `?id=`), and **Todos** at the top left goes back to the list. Taking turns, nothing is open until a row is: no row is marked current and no hidden page loads a to-do's repositories or decisions, also while a search changes the first row (#11442); side by side the first row still stands in. A row opened from the list puts the focus on that **Todos** button; Esc goes back as it does (not from a field being edited, nor under a dialog or a menu), and back on the list, by the button, Esc or the browser's Back, the list is scrolled where it was with the focus on that to-do's row, a to-do opened by a link too (audit item 74). Coming back to the page from another one (the browser's Back) brings the list's scroll back too (`lib/scroll-memory.ts`, audit item 88). On a wide window the details keep a page's reading width (760 px, `docs/design/DESIGN_SYSTEM.md` "Sizes"), centered (audit item 75). These and the date fields below were checked in Chrome by the keyboard layout regression (`todos-keyboard-layout.mjs`, removed in #27863). Details let you edit the title and description in place, set the due date (and time), reminder, priority and project (a date or a time is saved once it is entered: on leaving the field, on Enter, or at once when picked from the browser's picker; never on each typed digit, once however soon the field is left after Enter, and no field is disabled while it saves, audit item 2), list currently linked Agents (click to open the chat; each row's × unlinks it, and for ones that failed to start it is **Remove**) and past participants; you can **Hand to agent** (open a new one through New Agent itself, which picks the computer, folder and launcher, #26246, or hand to an existing one, with a to-do context card and `todo_id`; on a phone the dialog keeps Cancel and Hand over in the sheet's footer, above the keyboard, and its agents are a radio group, #11511), complete / reopen, or delete. A task whose agent never started, still waiting on the owner (closed by the hub with its start error, in Needs you), reads open on its page as on its row (audit item 13): why it did not start in red, **Retry** when the hub can start it again from its plan (`POST /todos/{id}/retry`, the main chat's task card's Retry, `retryTask` in `lib/feed.ts`: one on its way at a time from either), **Hand to agent**, which reopens it only once it is handed over (or the owner goes on to New Agent for it), and **Complete**, which closes it for good as its checkbox does. In **New to-do**, a decision's dialog and **Hand to agent**, ⌘↩ / Ctrl+↩ submits from the multi-line field, as in New Agent and Compose (audit item 70). A row's menu (#4429, `views/todo-row-menu.ts`; right click at the pointer, the menu key or Shift+F10 on a focused row) does the common ones without opening the to-do: **Complete to-do** / **Reopen to-do** (as its checkbox), **Priority** ▸ High / Normal / Low, **Due date** ▸ Today / Tomorrow / Next week (the first day of the calendar's week) / **Pick a date…** (a dialog) / No due date, a to-do due at a time keeping its time, **Remind me** ▸ In 1 hour / Tomorrow morning (9:00) / No reminder, **Hand to agent…** (open to-dos only, the same dialog) and **Delete to-do…**, which asks in the same confirmation dialog as the page's ⋯. Each acts on that row's to-do through `PATCH` / `DELETE /todos/{id}`, and the to-do open beside the list stays open; a save that fails says so in a toast. A right click on a row's PR link keeps the browser's menu. A Just finished row has **Got it** under its words (#5707, hub feature `todo_seen`): it goes to Done at once, with an Undo toast; opening one and leaving it does the same, silently (`lib/todo-seen.ts`, [todo-status-sop.md](../assistant/todo-status-sop.md) "Seen"). A **Topic** section shows the chat thread the to-do is bound to (#5279) with **Unbind** (the list row gets a chat mark); "Chat thread" in `../assistant/todos.md`. The chat page's ⋯ menu and session info show "To-do: X"; when the hub does not support the todo API (404), the entries are hidden.
   **List controls.** The v2 header shows the Needs you shortcut only when work needs the owner. The list keeps search,
@@ -1055,7 +1066,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
     Deviations from cindy: a click picks rather than a mousedown (a tap's click would land on whatever lay under the closed palette), rows grow to 44 px on touch screens, and the panel enters with Persona's `pop-in`;
     `/loop` (#1586, `lib/loop-command.ts`, not in the app yet): picking it fills in `/loop `; when the draft is `/loop …`, a line below the input says what it will do ("Repeat every 10 minutes: …", "Repeat at a pace Claude decides: …") or what is still missing,
     and it is sent to Claude Code as is; only Claude Agents have it, not Codex / compatible Codex forks sessions;
-    paste / drop / pick images as attachments, held to the hub's limits (#12973, `lib/image-limits.ts`; `docs/protocol/protocol.md` "Pictures in a message": 20 a message, the body's 32 MiB; ones still being read count too, so pasting twice in a row cannot exceed it). Each is scaled as on the iPhone (`lib/image-scale.ts`, a lazy chunk loaded with the first picture: long side 1600, JPEG 0.75, again at 0.6 and at 1280 px when still over the picture's bytes); one already within them goes as it is, so a PNG screenshot stays sharp and a GIF keeps moving. A long picture (its long side more than twice its short side, and still past 1600 once its short side is at most 1600: a scrolling screenshot) is cut instead of scaled whole (#35106, `lib/image-slices.ts`, the same numbers as Android): slices as wide as its short side (at most 1600) and 1600 long, overlapping by 48 px, top to bottom (left to right for a wide one), the last one against the far edge; to fit the message's room they drop to JPEG 0.6, then to a narrower short side (0.8 of it, then 720), and failing that only the first slices that fit go, with a toast saying so. The box shows it as one tile with **Split into 6**, which does not open the markup stage (#35218, `canMarkUp`; the stage moves among the pictures it shows, #35244 `stageAfterRemove`, `stageOnAdd`); removing the tile removes every slice, and a saved draft keeps them. A comment's pictures are numbered after every slice (`sentPictureCount`). The slices go as separate pictures in order, and the message gets a line after the words: **(Long image split into 6 parts, in order)**. Pictures past the count or the body go to the session's computer as file tiles with a word on which limit it was (**A message holds up to 20 pictures. The other 2 will go as files.**, **These pictures are too large together…**), as do ones the browser cannot read (a HEIC in most browsers); with no computer they are turned away (**Up to 20 images at a time**). New Agent's first message does the same at its start (`lib/new-agent.ts`); other files are uploaded to the session's computer as tiles above the input, never words in it (#8361, `lib/composer-files.ts`, `views/chat/FileTilesBody.tsx`, loaded off the first screen by its slot `views/chat/FileTiles.tsx` the first time a message has a file; `docs/protocol/protocol.md` "Sending files"): up to 10 a message, three uploading at once (`dest=attachment` where the hub has `upload_attachment`, kept on the computer), each tile with its name and how far it got or its size, a thin bar while it uploads, the tray's ✕, and a failed one red to click and try again; Send waits until they are there; the message carries the words as typed, then a `<persona-file kind="file">` tag per file. The tiles are kept per conversation, so an upload goes on when the box shows another one; a send that does not go, a queued message taken back and an edit of the last message put them back as tiles;
+    paste / drop / pick images as attachments, held to the hub's limits (#12973, `lib/image-limits.ts`; `docs/protocol/protocol.md` "Pictures in a message": 20 a message, the body's 32 MiB; ones still being read count too, so pasting twice in a row cannot exceed it). Each is scaled as on the iPhone (`lib/image-scale.ts`, a lazy chunk loaded with the first picture: long side 1600, JPEG 0.75, again at 0.6 and at 1280 px when still over the picture's bytes); one already within them goes as it is, so a PNG screenshot stays sharp and a GIF keeps moving. A long picture (past the orientation-aware ratio — more than 2.5:1 tall or 3:1 wide — whose whole `max_side` scaling would leave the short side under 600 px and whose slices gain at least 1.5× `max_side` of long side, #36170: a scrolling screenshot, but not a moderate diagram or a barely-over-`max_side` strip) is cut instead of scaled whole (#35106, #36170, `lib/image-slices.ts`, the same three exact-integer gates and numbers as Android): slices as wide as its short side (at most 1600) and 1600 long, overlapping by 48 px, top to bottom (left to right for a wide one), the last one against the far edge; to fit the message's room they drop to JPEG 0.6, then to a narrower short side (0.8 of it, then 720), and failing that only the first slices that fit go, with a toast saying so. The box shows it as one tile with **Split into 6**, which does not open the markup stage (#35218, `canMarkUp`; the stage moves among the pictures it shows, #35244 `stageAfterRemove`, `stageOnAdd`); removing the tile removes every slice, and a saved draft keeps them. A comment's pictures are numbered after every slice (`sentPictureCount`). The slices go as separate pictures in order, and the message gets a line after the words: **(Long image split into 6 parts, in order)**. Pictures past the count or the body go to the session's computer as file tiles with a word on which limit it was (**A message holds up to 20 pictures. The other 2 will go as files.**, **These pictures are too large together…**), as do ones the browser cannot read (a HEIC in most browsers); with no computer they are turned away (**Up to 20 images at a time**). New Agent's first message does the same at its start (`lib/new-agent.ts`); other files are uploaded to the session's computer as tiles above the input, never words in it (#8361, `lib/composer-files.ts`, `views/chat/FileTilesBody.tsx`, loaded off the first screen by its slot `views/chat/FileTiles.tsx` the first time a message has a file; `docs/protocol/protocol.md` "Sending files"): up to 10 a message, three uploading at once (`dest=attachment` where the hub has `upload_attachment`, kept on the computer), each tile with its name and how far it got or its size, a thin bar while it uploads, the tray's ✕, and a failed one red to click and try again; Send waits until they are there; the message carries the words as typed, then a `<persona-file kind="file">` tag per file. The tiles are kept per conversation, so an upload goes on when the box shows another one; a send that does not go, a queued message taken back and an edit of the last message put them back as tiles;
     Unsent images and their edit history stay with the conversation when the composer closes or switches chats (#17179).
     A send that returns them restores the pictures ahead of ones attached while it was in flight. The browser keeps the
     most recently changed image drafts in IndexedDB, up to 50 drafts and approximately 50 MiB per hub. It stores the
@@ -2191,7 +2202,7 @@ Two-column pages (Inbox, Knowledge) switch to one column according to their own 
     Terminal settings › Mouse › Local selection restores the original drag-selection / context-menu behavior, with Shift passing to the program. ⌘ and touch remain local. No hover events sent. Feature `terminal_mouse`.
   - **Mac line-editing keys** (while in control, in xterm's custom key handler, `lineEdit`): ⌘⌫ → ^U, ⌘← → ^A, ⌘→ → ^E, alongside existing Shift+Enter (ESC CR); combinations with extra modifiers are unchanged.
   - **New terminal settings**: cursor style (Block / Bar / Underline) and cursor blink, stored as `persona.terminal.cursorStyle` / `cursorBlink`; defaults (block, no blink) write no keys and leave default appearance pixel-identical. Cursor style only affects xterm's cursor; the page-drawn cursor in Wrap mode is unchanged.
-    Both terminal views use WebGL by default. Terminal settings shows which renderer is active and links to the Standard fallback in Settings › Labs ([Terminal renderer](#labs), #9877).
+    Both terminal views draw with WebGL and fall back to the standard renderer when WebGL is unavailable. Terminal settings shows which renderer is active ([Terminal renderer](#labs), #9877, #36568).
   - **Focus policy**: while in control, clicking anywhere in the panel or regaining window focus returns the keyboard to the terminal, unless text is selected, a dialog / menu / overlay is open, focus is in another input (including search), focus is on a control outside the panel, or this terminal is covered by another (`shouldRefocus` in `lib/terminal-details.ts`; page facts in `terminal/focus.ts`). View only never steals focus.
   - **Search** (`terminal/FindBar.tsx`, `@xterm/addon-search`): with terminal focus, ⌘F (Mac) / Ctrl+Shift+F (other OS; Ctrl+F also works when not in control, while ^F belongs to the program in control) opens a find bar at the top of the panel: search as you type, Enter next, Shift+Enter previous, Aa case-sensitive, Esc or × closes (Esc not sent to the program).
     A selected line becomes the initial query. The find bar only acts within the panel and registers no global shortcut. Search scope is in `docs/integrations/terminal.md` section 20.
@@ -2565,6 +2576,7 @@ CLAUDE.md requires links to open inside the App; on the web the browser itself i
   Same-origin only: when the address the assistant wrote and the address the browser opened the web app with differ (for example one is an intranet address and the other a public domain), the link is not intercepted.
 - **This hub's other pages** (#9930, the route table in `docs/protocol/deep-links.md`): any other same-origin address the router knows (the Inbox and its items, to-dos, knowledge, computers, Settings tabs, extension pages, and the web app's own pages such as Overview) navigates in place instead of opening a new tab, and so does an Agent's or a conversation's link to one message (`?at=<item id>`: the page lands on it; `/s/…?at=` used to lose it). An address that is no page of the app (`/admin`, `/share/…`) and a link with a user name or password still open as web pages. The router reads `/todos?id=` from the link itself, not from the page's address.
 - **App links**: `persona://session/<machine>/<session>` navigates to that session within the page. The table's other forms (`persona://open<path>`, the desktop app's `persona://open?route=`, `persona://session/…?at=`, `persona://task|kb|settings/extensions|extension/…`) are read when clicked by `lib/deep-links.ts`, kept off the first screen, and open the page they name like a link to this hub; one that names no page opens nothing. `lib/deep-links.test.ts` checks both kinds of link against `spec/fixtures/deep-links/cases.json`.
+- **What a link to this hub says** (#28774, #36373; `src/ui/Markdown.tsx`, `src/ui/session-links.ts`): a link to a to-do, a Persona chat or an Agent whose text is only its id, its path or its address (the bare URLs the assistant writes, at any of the hub's addresses above; `persona://session/<machine>/<session>` too) shows its icon and the title the page already holds, with no request, and follows the cache as it updates. A link to one message of a chat or an Agent (`?at=`, older `/t/…` addresses too) adds "· go to message" and still opens in place at that message. When the page holds no title (no access, deleted, not loaded) it says what the link opens instead of an id: "To-do", "Persona chat", "Session on <computer>". A label someone wrote, a code label, other sites, and outward and shared views keep the text as written. Inbox items and knowledge entries have no title on hand and stay as written.
 - **An assistant Inbox row's Timeline**: its received entry goes to the conversation and has no separate ⌄ (its text is the body above, #9930). ⌘ / Ctrl / middle-click on any link leaves it to the browser to open a new tab.
 - **Selecting text**: after selecting in the reader, "Add as context" and "AI edit" float up. The first adds a context capsule above the active input box (sent as `<persona-context>` with the next message);
   the second sends immediately once you fill in the request (`<persona-context kind="edit">` + the request, body format same as iOS). The active input box is the one most recently mounted or focused that can send; when the page has none, it goes to the Persona main chat.
@@ -2789,7 +2801,7 @@ reader gets there and stays after they leave). The selected assistant's `labs_se
 assistant's settings omit the field. The renderer choice itself is still per browser. The Labs category reads the
 lightweight `web/src/lib/labs-catalog.ts` and assistant state. The configuration forms load only when needed.
 
-The selected assistant shares **Keep the sidebar in place**, **New To verify drawer**, **New to-do details**,
+The selected assistant shares **Keep the sidebar in place**, **New To verify drawer**,
 **Clearer task reviews**, **Code projects**, **Focus on active directions**, **Tabs in task details**,
 **RPG pixel role icons** and the main chat context menu preference across Web and desktop. Older hubs omit the fields and Web keeps
 the browser's existing choices. An upgraded hub sends null until a choice is saved. Web honors an existing browser
@@ -2820,7 +2832,8 @@ Before / After miniature beside the switch. Off, the graph is drawn as every gra
 default for every graph: the arrowheads, the narrow node below a 600 px canvas, and top to bottom `web/src/lib/graph-route.ts`'s
 lines and labels (an edge into the next row ends at its own point along its target's top, an edge that skips rows or goes back up
 runs in a lane outside the nodes, a label sits on one line beside its own edge, the row gap 20 px taller when the graph has
-labels). Graduation or removal of the rest is tracked in #30400.
+labels). Graduation or removal of the rest is tracked in #30400. The plan (#36568): check #30400's exit conditions on
+2026-12-26 and, if they hold, make the rest the default on 2027-01-16, the first date the 30-day beta rule allows.
 
 **Menu for selected words** (#31799, `web/src/lib/labs-selection-menu.ts`) is a browser-local experiment outside the
 seen-tracking catalog, stored under `persona.labs.selection_menu`, off by default. On, a right click on words selected in a
@@ -2841,9 +2854,8 @@ panels"), at once. Turning it off goes back to one panel at a time; nothing open
 Turning it on immediately gives the main chat's To verify drawer more room, puts the selected task's summary and
 deliverables first, and keeps the review actions in reach. Turning it off restores the original drawer.
 
-**New to-do details** (#24096, `web/src/lib/labs-todo-detail-layout.ts`) is off by default.
-It changes the layout of open and newly opened to-dos immediately. Turning it off restores the previous layout while
-preserving the same saved to-do data. The trial can use the existing task view or the classic to-do list.
+**New to-do details** (#24096) was withdrawn in #36568: nothing read the switch after the legacy to-do shell went
+(#27863). The manager still decodes and ignores a stored `todo_detail_layout`.
 
 **Health chat and dashboard** (#30935, `web/src/lib/labs-health-workspace.ts`) is a browser-local trial and starts off.
 It applies to the Web Health module as soon as it changes, including an open Health page. Turning it on keeps the dashboard
@@ -2863,7 +2875,7 @@ See [PRINCIPLES.md](../design/PRINCIPLES.md#reversible-rollout-for-existing-ui-i
 
 1. **dev — Being built**: on only for an assistant on the `dev` channel, which only a device with Developing Persona on can choose.
 2. **beta — Opt-in trial**: the trial validates stability or usability for a real feature, or lets the user try a new implementation of the same capability alongside the stable one. On the `stable` channel the familiar path remains the default and opt-in is explicit: one trial in Labs, or every beta trial by choosing the `beta` channel. Switching back is lossless with no irreversible migration. A linked tracking issue defines how the trial will graduate or be removed and stays open until exit.
-3. **stable — Shipped**: after at least 30 days in beta and a stable release, on for every channel and announced in release notes. An assistant that existed before and never chose a trial that changes something familiar (`kind: replaces`) keeps the previous behavior, and Labs offers the new one. Labs keeps a lossless opt-out for at least one stable published release (the WebGL renderer is an example). Explicit user opt-out remains distinct from unset (surviving partial updates), and both paths preserve mixed-version and saved-data compatibility.
+3. **stable — Shipped**: after at least 30 days in beta and a stable release, on for every channel and announced in release notes. An assistant that existed before and never chose a trial that changes something familiar (`kind: replaces`) keeps the previous behavior, and Labs offers the new one. Labs keeps a lossless opt-out for at least one stable published release (the WebGL terminal renderer kept its Standard opt-out from v0.14.0 until it graduated in #36568). Explicit user opt-out remains distinct from unset (surviving partial updates), and both paths preserve mixed-version and saved-data compatibility.
 4. **removed — Graduation cleanup**: retiring the Labs switch and legacy path happens once that window completes, tracked by the linked issue. The switch's id is never reused.
 
 Put permanent switches for shipped optional modules such as Health, Voice chat and Meeting recordings in Settings ›
@@ -2964,19 +2976,11 @@ picker and transcript layout, model profile tiers, inherited child launches, and
 workflow. It keeps saved roles, profiles, tasks and conversation history. #26447 tracks graduation or removal after
 verification of role selection, legible transcript grouping and a lossless return to the previous behavior.
 
-**Terminal renderer** (#9877, #14468, `web/src/lib/labs-terminal.ts` over `web/src/lib/labs.ts`). WebGL now draws both
-Single pane and Full view terminals by default. The addon loads when a visible terminal needs it. During Stage 2, choose
-**Standard** in Settings › Labs to use xterm's DOM renderer. Keep this opt-out in Labs for at least one stable release
-that ships the new default. The choice stays in this browser because GPU support varies by browser and computer.
-- The browser keeps the override under `persona.terminal.webgl`. A saved `1` still selects WebGL, an explicit `0` selects
-  Standard, and Reset removes the key so the default applies. Older web builds draw in Standard for `0` and leave the
-  value in place on read. A storage value this version cannot read or recognize shows the default with a notice. A write
-  that throws or fails to read back reports an unconfirmed save. The revision follows the stored value and the form
-  follows changes in other browser tabs.
-- A new terminal reads the choice at creation. Reload the page to apply a change to an open terminal. The Renderer row
-  in Terminal settings opens the same Labs form over the page, so the chat beside the terminal keeps its unsent draft.
-- If WebGL is unavailable or recovery fails, the affected terminal draws the same buffer with Standard and continues to
-  accept input. The saved renderer choice remains available to newly opened terminals.
+**Terminal renderer** (#9877, #14468) graduated in #36568. WebGL draws both Single pane and Full view terminals; the
+addon loads when a visible terminal needs it. The Standard opt-out stayed in Labs from v0.14.0 through v0.23.0 and is
+gone: a saved `persona.terminal.webgl` is no longer read, so a browser that chose Standard draws with WebGL too. If WebGL
+is unavailable or recovery fails, the affected terminal draws the same buffer with the standard renderer and continues to
+accept input. Terminal settings' Renderer row says which one draws that terminal.
 
 **Agents Highlights tab** (#18803, #18806, #18807, `web/src/lib/labs-agents-highlights.ts`,
 `web/src/lib/agent-highlights.ts`, `web/src/views/agents/HighlightsList.tsx`). This assistant-scoped switch applies across
@@ -3338,6 +3342,57 @@ spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at mos
   `composer.input`, ending a second after the last key (or after 30 seconds or 500 keys, when the next key starts
   another): `keys`, and `key_p50` and `key_max`, the median and longest time from a key to the next frame painted. No
   key, key name or text is read into it. A Space typed in a text field is typing, not a press of a control.
+- **Layout probe** (`lib/rum/layout-probe.ts`): once a minute, at the browser's next idle moment, on a sampled page
+  view that is shown and while no operation runs, a `probe` span named `layout` under the page view. It carries how
+  long one forced layout and one style pass of a hidden box take (`layout_us`, `style_us`, in microseconds) and the
+  composer's own measure when a chat's box is on the page (`composer_us`). It also carries the page's counts
+  (`elements`, `sheets`, `rules`, `has_rules` for rules with `:has()`, `fonts`, `fonts_loading`, `animations`) and how
+  long counting took (`counts_us`; rules are counted again only when the number of sheets changes). Last come whether
+  the page has shown the inbox (`inbox`, 0 or 1) and the seconds since the last route change and since the page
+  loaded (`since_route_s`, `age_s`). Numbers only: no selector, font name or text. It exists because every forced
+  layout on a page once cost two to three times more after one visit to the inbox, and nothing outside the user's page
+  showed why.
+- **Style sheet bisect** (`lib/rum/sheet-bisect.ts`, #36547): a temporary diagnostic. Delete it, its call in
+  `lib/rum/rum.ts` and this entry once the cause is known. On one user's page every style pass and layout cost time in
+  proportion to the page's elements, already at rest, and about four times more per element after a visit to Tasks;
+  the mock hub showed neither.
+  - When: once a probe finds the number of style sheets changed, the next idle moment (or within 10 s) makes one run.
+    There are at most `BISECT_RUNS` (8) runs a page session, and only while the Sentry SDK runs, which sends it.
+  - How: one synchronous block, so no frame comes between and nothing on screen changes. It times a hidden box's style
+    pass and layout with every sheet on, then with each candidate sheet off in turn, putting each back. It stops before
+    a sheet that would likely end past `BISECT_BUDGET_MS` (150 ms) and says how many it left. Turning a sheet off and
+    back on restyles and lays out the page twice, so a run can end one sheet past the budget. On the mock, with the CPU
+    slowed four times, 10 sheets took 175 ms; without the slowdown 11 took 42 ms.
+  - Order: sheets not ours first, then our own, newest first. Sheets measured earlier in the page session are skipped.
+    The page's base styles (the entry sheet, the font faces, index.html's inline `<style>`) are never turned off.
+  - What leaves: the span `layout.sheets` (op `ui.probe`), with attributes under `persona.probe.`:
+    - the browser's brand (`chrome`, `edge`, `opera`, `brave`, `chromium` or `other`) and major version, from the
+      low-entropy client hints, when the browser has them;
+    - the run's number, the page's elements and sheets, the times with every sheet on, how many sheets it measured and
+      left, and how long the run took;
+    - for each sheet, under `sheet.<n>.`: its source (an own chunk's file name without the hash, or `other` for another
+      origin, an extension, an inline `<style>` or an adopted sheet), its kind (`link`, `style`, `adopted`), its rule
+      and `:has()` rule counts, and the times with it off. An inline `<style>` the app writes itself (`OWN_STYLE`) is
+      `own-style`.
+
+    No address, selector or text.
+  - The entry sheet's `:has()` rules (#36675): on a minute no sheet run is due, one run (at most `HAS_RUNS`, 6, a page
+    session; same idle moment, budget and single synchronous block). It turns each rule off by setting its selector to
+    one that matches nothing, then puts the rule's own selector back.
+    - The first run times the page with every `:has()` rule of the entry sheet off at once. When that saves neither
+      time a third (and at least 0.5 ms), the rules are not taken one by one.
+    - Otherwise the runs go through them one at a time, each run going on where the last stopped.
+    - Each run is a `layout.has_rules` span: the times with every rule on, the times with all of them off (first run),
+      and for each rule measured, under `rule.<k>.`, its number in the order the entry sheet has them and its times.
+      The number is read against the deployed build's entry sheet; no selector leaves the page.
+    - On the mock, with the CPU slowed four times, 14 rules took 152 ms in one run. Every selector came back as it was,
+      and no frame came between.
+  - What else is on the page (#36675): with each probe, a `layout.page` span, sent again only when what something else
+    added changes (at most 20 a page session). It carries counts only:
+    - elements outside the app's root, and of them the ones in no subtree React made;
+    - open shadow roots (the app makes none);
+    - style sheets, `<style>` elements and stylesheet `<link>` elements that are not the app's;
+    - the page's elements.
 - **Build**: every span carries `build`, the hash in the file name of the page's entry script (`assets/main-<hash>.js`),
   which changes with any of the app's code; a tab still on an older page says so. A development build has none.
 - **Trace context**: a same-origin request under `/api/v1/` made during a sampled operation carries `traceparent`
@@ -3348,6 +3403,19 @@ spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at mos
   before the answer.
 - **Error reports** get a `ui.op` breadcrumb per operation (`<name> <status>`) and, while one runs, the tags `op` and,
   when sampled, `trace` (the trace id's first 16 characters).
+- **The link** (`lib/rum/link.ts`, #36371): every operation and page view carries the connection as it was when it
+  started: `net.state` (`online` / `offline`, `navigator.onLine`), and where the browser has `navigator.connection`
+  (Chrome and Edge; `type` only on Android) `net.type`, `net.effective_type`, `net.rtt` (ms), `net.downlink_kbps` and
+  `net.save_data` (`on` / `off`); Safari and Firefox say only `net.state`. An operation also counts `retries`, its
+  requests that were sent again, and waits for such a try (a failed GET `lib/api.ts` sends again within 2 s, a write
+  `lib/ops.ts` sends again with the same `X-Persona-Op-Id` within 10 s) instead of ending failed before it. Spans of
+  their own, kind `net`, each in a trace of its own and sampled at the same ratio: `net.change` (the connection's type,
+  effective type or Save-Data changed, once it has settled for 2 s), `net.offline` (from the browser's `offline` to its
+  `online`), `ws.drop` (from the app's socket going down to its next hello: `attempts`, `cause` `restart` / `offline` /
+  `hidden` / `other`, and `hidden_ms` / `offline_ms` of it) and `http.retry` (a request sent again, from its first try to
+  its last answer: `route`, `method`, `attempts`, the last `status_code`, `status` `ok` / `failed` / `cancelled`). A
+  link span covers at most its last 8 minutes, so its start stays in the manager's window; `down_ms` is its whole
+  length. A drop or an offline stretch the page closes during is not sent; each also leaves a breadcrumb.
 - **Never collected**: input or draft text, element text, labels, titles and class names, URL queries, fragments and
   ids, names of conversations, Agents, machines and workspaces, extension ids, the variable part of a `data-testid`,
   request and response bodies. No session replay or DOM capture.
@@ -3357,17 +3425,19 @@ spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at mos
 ### Spans: what the manager takes and sends
 
 While the Persona server also sends traces and its sampler keeps any, the manager adds `telemetry_rum` to the hello's
-`features`, and the web app posts its own spans (page views, operations, requests, long frames) as `spans` in the same
-`POST /api/v1/telemetry/web` (`extwire.WebSpan`). The manager's side is `server/internal/telemetry/web.go`:
+`features`, and the web app posts its own spans (page views, operations, requests, long frames, link events, layout
+probes) as `spans` in the same `POST /api/v1/telemetry/web` (`extwire.WebSpan`). The manager's side is
+`server/internal/telemetry/web.go`:
 
 - **Ratio**: every answer carries `trace_ratio`, the share of the traces it starts itself the server's sampler keeps
   (`OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`: 1 for `always_on`, 0 for `always_off`, otherwise the argument,
   0.1 by default). The page samples its operations at it, so its traces are kept as the server's own are.
   `{"spans": []}` only asks for it.
-- **Taken**: only from the user's own full devices, at most 30 spans a request within the same 16 KB, and at most 600
-  a minute per device (the rest are dropped and the answer says `throttled`). A span that breaks a rule is dropped:
-  ids in lowercase hex that are not all zeros, a parent for a request and a long frame, a kind (`page`, `op`, `http`,
-  `long_frame`) and a name of that kind's shape, a status from its set, a start from 10 minutes before to a minute
+- **Taken**: only from the user's own full devices, at most 30 spans a request within the same 16 KB, and at most 600 a
+  minute per device (the rest are dropped and the answer says `throttled`). A span that breaks a rule is dropped: ids in
+  lowercase hex that are not all zeros, a parent for a request, a long frame and a probe, a kind (`page`, `op`, `http`,
+  `long_frame`, `net`, `probe`) and a name of that kind's shape (a `net` span one of `net.change`, `net.offline`,
+  `ws.drop`, `http.retry`; a `probe` span `layout`), a status from its set, a start from 10 minutes before to a minute
   after, at most 10 minutes long. An attribute stays only on the kinds of span that carry it and only when its value
   fits (`server/internal/telemetry/testdata/allowlist.txt` lists each with its kind of value).
 - **Sent**: with the page's own trace, span and parent ids and its times, under `service.name` `persona-web` and the
@@ -3409,14 +3479,37 @@ when a hello no longer says it. The first screen and the early catalogs carry no
   page's type (`lib/rum/names.ts` `pageType`); each request to the app's own API (`http.client`, named
   `<METHOD> /api/v1/<pattern>`) with `traceparent`, so the server continues the same trace
   ([server.md](../server/server.md) "Operations"); Web Vitals; interactions (INP), named by their kind only; long tasks
-  and long animation frames, with the script's path and function name but never its `invoker`; script and style
-  resources. Release health sessions too.
+  and long animation frames, with the script's path and function name but never its `invoker`; every resource the
+  page loads (scripts, styles, images, media and others, each by its URL's template); user timing marks and measures,
+  the app's own only (named `persona.`, such as the Inbox's), since a page's others come from its browser extensions
+  and would say which the person has installed (#36508); element timing; back/forward cache restores (`bfcacheMetricsIntegration`, a `trace_metric`; it sees only a restore,
+  since the SDK starts after the first screen); a streamed response until its body is in. Release health sessions too.
+- **The link on spans** (`lib/sentry/net.ts`, #36371, #36508): each request span and each trace's root span (the page
+  load's too, which begins before the hook that adds it) carries the connection when it started (`network.online`,
+  and where the browser has them `network.connection.type`, `effective_type`, `rtt`, `downlink` and `save_data`); each
+  request span its sizes from the browser's resource timing
+  (`http.response.size` on the wire, `http.response.body.size` as sent, gzipped when it was,
+  `http.response.body.decoded_size`, `http.response_delivery_type`), since the SDK itself reads only `Content-Length`,
+  which a gzipped answer lacks; and two response headers, `http.response.header.content_encoding` and
+  `http.response.header.x_request_id` (the server's own id for the request, the one its log lines carry). A request
+  is matched to its entry by its URL without the query, which the SDK drops from `url.full` while the entry keeps it;
+  the SDK's own match is exact, so for a request with a query it finds no entry, and `net.ts` adds that request's
+  timings too (`http.request.*` and `network.protocol.*`, under the SDK's names). An entry's times are placed in Unix
+  time with the origin as it is when the entry comes (`Date.now() - performance.now()`), as the SDK corrects its own
+  after the computer sleeps; with `performance.timeOrigin` no request matched after the first sleep (#36708).
+- **Failed requests and the browser's reports**: an API request the server answered with a 5xx becomes an event
+  (`httpClientIntegration`) with its route template, method, status, response size and listed headers; the browser's
+  own reports (deprecations, interventions, crashes; `reportingObserverIntegration`) become events too. Every event's
+  transaction is the page's type, as a page load's span is named: the SDK names it by the page's path, which holds a
+  machine's name and a session's id (#36508).
 - **Errors**: the page's own listeners (`lib/error-hook.ts`) catch them as before, and `lib/error-reports.ts` hands
   them, the boundaries' errors and the operations' breadcrumbs to the SDK while it runs, so each is reported once, in
   the backend's project the DSN names, and none goes to `/api/v1/error-reports`. A frozen page (`anr`) is still an
   error report: the SDK has none. An error before the SDK has loaded is an error report, as before.
 - **What leaves** (`lib/sentry/scrub.ts`, in `beforeSend`, `beforeSendSpan` and `beforeBreadcrumb`): no user, IP, user
-  agent, cookies, headers, bodies or queries (`dataCollection` all off); every URL as its route template (an API path as
+  agent, cookies, bodies or queries; of a request's and a response's headers only those `scrub.ts` lists
+  (`REQUEST_HEADERS`: `accept`, `content-type`, `content-length`, `content-encoding`; `RESPONSE_HEADERS`: those and
+  `cache-control`, `retry-after`, `vary`, `x-request-id`), in `dataCollection` and again in the scrubbing; every URL as its route template (an API path as
   its pattern, a page by its type, another origin `other`), never a host; a click or a key press only by its control's
   listed `data-testid` operation or its region, never a selector, label or text; no console breadcrumbs; messages,
   exception values and component stacks scrubbed like the error reports; stack frames only by the app's own file path.
@@ -3433,9 +3526,14 @@ when a hello no longer says it. The first screen and the early catalogs carry no
 - **Session replay** (`lib/sentry/sentry-replay.ts`, its own lazy chunk of about 41 kB gzip, added once the SDK runs):
   the recorder records the whole session and sends what changed about every 5 seconds. A replay ends after an hour
   (the SDK's ceiling) or 15 minutes without activity, and the next activity starts another; after 5 idle minutes it
-  pauses until the next activity. Every text and input is masked, every image, video, audio and SVG blocked, and the
+  pauses until the next activity. The SDK ends a replay for good when a segment cannot be sent (any status but 2xx:
+  it sends again only when there is no answer) or the recording passes its limits, so the transport takes the
+  Persona server's 502 (it could not reach its backend) as no answer, which the SDK sends again after 5, 10 and 30
+  seconds; and `keepRecording` starts a new replay at the next activity after any such end, 30 seconds on, the wait
+  doubling to at most 10 minutes while each new one ends within 2 minutes (#36531). Every text and input is masked, every image, video, audio and SVG blocked, and the
   attributes that can carry a name, a label, a link or an id (`title`, `aria-label`, `alt`, `href`, `src`, `id`,
-  `data-testid`, …) are masked too; no request or response detail is kept. Only the app's own page is recorded. The recorder resolves links, sources and styles to absolute URLs before any mask
+  `data-testid`, …) are masked too. Of the app's own API requests it keeps each one's sizes, status and listed headers
+  (`networkDetailAllowUrls`), never a body; of any other request only its timing. Only the app's own page is recorded. The recorder resolves links, sources and styles to absolute URLs before any mask
   and hands its snapshots to the SDK without a hook, so it records uncompressed and the transport scrubs each recording
   before it leaves (`scrub.ts` `scrubEnvelope`: every URL in an attribute, a style or a text as its template, no
   host, the page's address as its type, no console breadcrumbs, no clicked element's text); a recording it cannot read

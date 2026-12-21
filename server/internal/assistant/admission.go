@@ -440,6 +440,7 @@ func (s *Service) rankedAdmissionCandidates(ctx context.Context, except string, 
 			continue
 		}
 		score = score.WithFreeSlots(s.dynamicSlots(d.ID, facts, lim, claims).Total())
+		score = placementrank.ApplyContextManifestBonus(ctx, s.devs, d.ID, score)
 		if p != nil {
 			c := p.candidate(d.ID)
 			loadRate, avail, ratio, act := score.LoadPerCore(), facts.Available(), score.SlotRatio(), working
@@ -531,6 +532,7 @@ func (s *Service) admissionRefused(ctx context.Context, task *PlanTask, directio
 	if reason == nil || !admissionline.SharedLimit(reason) && (task == nil || !task.noRecommendation) {
 		var suitable func(Device) bool
 		if task != nil {
+			ctx = placementrank.WithManifestConstraints(ctx, task.PlacementConstraints)
 			from, _ := s.machineByName(ctx, machineID)
 			suitable = func(alt Device) bool {
 				if verdict, ok := s.currentPlacementMachineVerdict(alt.ID, s.placementNow()); ok && verdict.Level == placementMachineVerdictBlocked && task.placementForceReason() == "" {
@@ -558,18 +560,6 @@ func (s *Service) admissionRefused(ctx context.Context, task *PlanTask, directio
 			"machine": machine, "reason": reason.Text(s.lang(ctx)), "recommend": recommend}),
 		reason: reason, recommended: recommended,
 	}
-}
-
-// checkAgentStart is the agent_start tool's machine-level and launcher-group check without a claim: run it before the
-// phone confirmation card so the user is never asked to approve a start that will be refused. launcher is the one the
-// start runs (startLauncher already applied).
-func (s *Service) checkAgentStart(ctx context.Context, machineID, launcher string) error {
-	return s.checkAgentStartInPool(ctx, machineID, launcher, "")
-}
-
-func (s *Service) checkAgentStartInPool(ctx context.Context, machineID, launcher, pool string) error {
-	_, err := s.placeStart(ctx, &PlanTask{Machine: machineID, Launcher: launcher, Pool: pool}, placementPreflight)
-	return err
 }
 
 // admitAgentStart re-checks the (possibly rerouted) target and atomically reserves its machine slot. The release runs

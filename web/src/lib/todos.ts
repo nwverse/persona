@@ -1183,7 +1183,9 @@ export interface TodoMergeTrainResponse {
 
 /** Fetch read-only same-repo merge-train queue positions; only call when todos_v2 === true (#16433). */
 export async function fetchTodoMergeTrain(signal?: AbortSignal): Promise<TodoMergeTrainResponse> {
-  const res = await api<TodoMergeTrainResponse>("/todos/mergetrain", {
+  // W2-S5c: the task-workspace module twin is byte-equal to the legacy projection (locked by
+  // modules_task_workspace_orchestration_test.go); strict pre-handler-only fallback for N-1 hubs.
+  const res = await apiTaskTwin<TodoMergeTrainResponse>("/modules/task-workspace/mergetrain", "/todos/mergetrain", {
     headers: currentHeaders(),
     signal,
   });
@@ -1229,7 +1231,10 @@ export async function confirmTodoCreate(result: TodoCreateResponse, images: Todo
     const matches = stored.length === images.length && images.every((wanted) => stored.some((image) => image.id === wanted.id && image.mime === wanted.mime));
     if (!matches) {
       try {
-        await api(`/todos/${enc(todo.id)}`, { ...request, method: "DELETE" });
+        // W2-S5c: the image-less row is rolled back through the canonical /tasks delete twin first. The request's
+        // manager/auth-context options are reused unchanged; only a pre-handler route absence replays at /todos.
+        const encoded = enc(todo.id);
+        await apiTaskTwin(`/tasks/${encoded}`, `/todos/${encoded}`, { ...request, method: "DELETE" });
       } catch {
         throw new Error(t("lib-todos.images_cleanup_failed"));
       }
@@ -1325,7 +1330,9 @@ function taskWriteTwin<T>(
 export async function updateTodoReply(id: string, patch: TodoPatch, manager?: string): Promise<{ todo: Todo; stillRunning?: TodoStillRunning | null }> {
   const owner = credentialOwner();
   const raw = await taskWriteTwin<unknown>(id, manager, "", "PATCH", { json: patch });
-  const r = normalizeTaskWriteReply(raw, currentTodoForAck(id, manager));
+  // The requested done transition drives invalidation of done_by/done_reason/start_error/cancellation in the narrow
+  // scalar receipt (W2-S5b review P2). Other patches carry no lifecycle transition.
+  const r = normalizeTaskWriteReply(raw, currentTodoForAck(id, manager), patch.done === undefined ? undefined : { done: patch.done });
   // A successful PATCH always commits a row: the scalar receipt folds one and the legacy reply carries `todo`.
   const todo = confirmedTodoWrite(r, owner, manager);
   return { todo: todo as Todo, stillRunning: r?.still_running };

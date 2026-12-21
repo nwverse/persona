@@ -26,7 +26,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
-	"github.com/nwverse/persona/server/internal/assistant/captures"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
@@ -92,6 +91,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/webfonts"
 	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/captureshost"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/execpoolhost"
@@ -461,20 +461,19 @@ type Service struct {
 	spaceRecs            spaceRecordingBook     // space_recordings.go
 	infoTags             infotagcap.Cache       // info_tag.go
 	infoTagWaiting       infotagwait.Book       // info_use.go
-	captures             captureWork            // capture_sort.go: wakes the loop that sorts quick captures
+	capturesMod          captureshost.Layer     // the optional captures write module, nil without it (capture_sort.go)
 	healthTells          healthTellRef
-	spaceFill            spaceBackfill  // conversation_space_backfill.go
-	outcomeLines         outcomeLines   // todo_outcome.go
-	workerOutcomes       workerOutcomes // worker_memory.go
-	conversationWrites   sync.RWMutex
+	spaceFill            spaceBackfill          // conversation_space_backfill.go
+	outcomeLines         outcomeLines           // todo_outcome.go
+	workerOutcomes       workerOutcomes         // worker_memory.go
+	conversationGuard    conversationWriteGuard // conversation_inflight.go: global write barrier + in-flight registry
 	interactiveTurnWake  chan struct{}
-	conversationsOut     conversationInflight // conversation_inflight.go
 
 	// noBackground: there is no background supervisor whatever the setting says, so the main conversation gets its
 	// own tasks' signals. Only the tests of what the main conversation's own supervision does set it; the hub never does.
 	noBackground bool
-	// briefsOptional: task_plan takes a task without done_when / expect_minutes (briefRequired). Only the tests of
-	// what a plan does once it exists set it; the hub never does.
+	// briefsOptional: task_plan takes a task without done_when / expect_minutes (briefRequiredForPolicy). Only the
+	// tests of what a plan does once it exists set it; the hub never does.
 	briefsOptional bool
 	// asideComp is the side chats (internal/assistant/aside), made on first use by asides() (aside_policy.go).
 	asideComp asideRef
@@ -649,7 +648,7 @@ func New(o Options) *Service {
 		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig,
 		decisionScratchRoot: o.DecisionScratchRoot, startAutoRetry: o.StartAutoRetry,
 		machineHandoffWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
-		devicesList: devicelist.New[devicesListReply](time.Now)}
+		devicesList: devicelist.New[devicesListReply](time.Now), superviseTimes: *cmp.Or(newSuperviseTimes.Load(), new(superviseTimings))}
 	// The A2A engine owns its wake channel and shares the canonical wake/in-turn
 	// books below by pointer, so the Service and the engine are one writer per book.
 	s.a2aHop = a2ahop.New(newA2AHopDeps(s), &s.a2aWakes, &s.a2aInTurn)
@@ -678,6 +677,7 @@ func New(o Options) *Service {
 	bootEpoch := "boot_" + randomHex(8)
 	s.recoveryBootEpoch.Store(&bootEpoch)
 	s.setStore(o.Store)
+	s.tasks.turns.judging.Observe(s.observeStoreWriteErr) // a supervision write the writer lease refused stops the manager
 	s.inbox.lang = func() i18n.Lang { return s.lang(context.Background()) }
 	s.remoteImages = remoteimage.New(remoteimage.Options{CacheDir: o.RemoteImageCache, Logf: o.Logf, DoH: func() string { return remoteimagehttp.DoH(s.repositoryConfig) }})
 	if _, ok := s.store().(logicalhistory.LogicalConversationStore); ok && s.devs != nil {
@@ -777,10 +777,10 @@ func New(o Options) *Service {
 	reg.Register(s.externalSources().WatchRoutes())
 	reg.Register(integrationsV1Compat{s: s})
 	s.capabilityCatalogRoutes()
-	reg.Register(source.NewModule(ownerWordsHost{s, s}))                                   // owner_messages (ownerwords/source; its host: owner_agent_words.go)
-	reg.Register(hometerm.NewModule(ownerWordsHost{s, s}))                                 // home_terminal_read (#24424; listed: homeTerminalTools)
-	reg.Register(savedplaces.NewModule(s.savedPlaces()))                                   // list_places (savedplaces/module.go)
-	reg.Register(captures.NewModule(s.quickCaptures()))                                    // capture-sort loop (captures/module.go)
+	reg.Register(source.NewModule(ownerWordsHost{s, s}))   // owner_messages (ownerwords/source; its host: owner_agent_words.go)
+	reg.Register(hometerm.NewModule(ownerWordsHost{s, s})) // home_terminal_read (#24424; listed: homeTerminalTools)
+	reg.Register(savedplaces.NewModule(s.savedPlaces()))   // list_places (savedplaces/module.go)
+	// The capture-sort loop lives in the optional captures module and starts via s.captureLoop in Service.Run.
 	reg.Register(rulebooks.NewModule(s.rulebooks()))                                       // rulebook_read tool and rulebook-views loop (rulebooks/module.go)
 	reg.Register(turnchanges.NewModule(s))                                                 // the Changed files card's switch (#23287)
 	reg.Register(promisecheck.NewModule(s, promiseCheckHost{s, s}, promisecheckadapt.IDs)) // untracked follow-up promises
@@ -805,7 +805,7 @@ func New(o Options) *Service {
 	s.sessionReviewComp().Routes()
 	s.workspaceBoardRoutes()
 	s.navigationRoutes()
-	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline)
+	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)))
 	webfonts.Routes(s.handle, func() webfonts.Store { return s.store() })
 	s.channelRoutes()
 	// The recording module's layer, before its routes (kbRoutes) and its hello capabilities (recording.go).
@@ -967,8 +967,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		}
 	}
 	sessionSend := method == DeviceSessionSend || method == DeviceSessionSendOnce || a2aDeliveryMethod(method)
-	// A write is checked and counted under conversationWrites; the lock is not held across the node call (#18578,
-	// conversation_inflight.go).
+	// A write is checked/counted under the guard's read side, never held across the node call (#18578).
 	if conversationWrite(method) {
 		leave, err := s.admitConversationWrite(ctx, params, func() error { return s.conversationParamsAvailable(ctx, device, params) })
 		if err != nil {
@@ -1059,7 +1058,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		}
 	}
 	roundKind := "" // the round the message starts, when it is one the owner did not start (owner_preempt.go)
-	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || method == DeviceSessionSend || method == DeviceSessionSendOnce) {
+	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || sessionSend) {
 		if text, ok := p["text"].(string); ok {
 			source, _ := p["message_source"].(*proto.MessageSource)
 			if id, _ := p["session_id"].(string); source != nil && method == DeviceAssistantSend {
@@ -1471,7 +1470,7 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 
 // callerRecordsNotification reports card sources whose pushResult caller writes its own richer notification record.
 func callerRecordsNotification(src string) bool {
-	return slices.Contains([]string{cardKBHistory, cardScheduleFailed, cardScheduleRecovered, cardScheduleSkipped, cardScheduleStreak, cardScheduleLimitRetry}, src)
+	return slices.Contains([]string{cardKBHistory, cardKBOutage, cardStaleTodoOwner, cardScheduleFailed, cardScheduleRecovered, cardScheduleSkipped, cardScheduleStreak, cardScheduleLimitRetry, cardOwnerAccepted}, src)
 }
 
 // event tells the apps what changed (ws.broadcast: the hub sends ev to them as it is).
@@ -1785,8 +1784,9 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 		s.availability().AvailTurnEnded(ctx, r.MachineID, r.SessionID, time.Now()) // an assistant conversation's round (availability/availability.go)
 		s.viewsComp().PageTurnEnded(r.MachineID, r.SessionID, time.Now())          // the taps on pages it took up are answered (views/pages_actions.go)
 		s.scheduleTaskTurnSettle(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
-		// A review's reviewer answered (supervise_autoreview.go, agents_session_review.go).
-		go s.autoReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
+		// A review's reviewer answered (supervise_autoreview.go, agents_session_review.go): task supervision's, ended by
+		// the stop as the rest of it (stopTasks).
+		s.tasks.turns.judging.Go(context.WithoutCancel(ctx), "", func(ctx context.Context) { s.autoReviewTurnEnded(ctx, r.MachineID, r.SessionID) })
 		go s.sessionReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		go s.workTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)    // its triage (agents_work_turns.go)
 		go s.channelTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID) // a channel's answer, the sync mirror
@@ -1927,8 +1927,7 @@ func registerAiSearch(reg *seam.Registry, s *Service) {
 			}
 		}),
 		aisearch.WithWriteFence(func(ctx context.Context, run func(isDeleted func(machine, id string) (bool, error))) {
-			s.conversationWrites.RLock()
-			defer s.conversationWrites.RUnlock()
+			defer s.conversationGuard.HoldRead()()
 			run(func(m, id string) (bool, error) { _, del, err := s.deletedConversation(ctx, m, id); return del, err })
 		}),
 		aisearch.WithRemoteChat(func(ctx context.Context, cfg ai.Config, req ai.Request) (ai.Reply, error) {

@@ -130,6 +130,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		c.LeaderName = s.leaderNames(ctx, []string{p.SessionID})[p.SessionID]
 		c.LeaderStatus = s.directionStatus(ctx, p.SessionID)
 	}
+	if (c.Main || c.Leader) && !background && !cleanRound {
+		c.Snapshot = appendSnapshotSection(c.Snapshot, s.rulebooks().Correction(ctx, p.MachineID, p.SessionID, time.Now()))
+	}
 	s.notePromptProfile(p.SessionID, c)
 	text := prompts.RenderAssistantContext(c)
 	if modelLed && (cleanRound || s.runsScheduledTask(ctx, p.SessionID)) {
@@ -249,12 +252,7 @@ func (s *Service) contextSnapshot(ctx context.Context, scope string, background 
 	return text
 }
 
-func (s *Service) contextSnapshotWithSourceSync(ctx context.Context, scope string, background, main bool, lookup func() string) string {
-	text, _ := s.contextSnapshotRev(ctx, scope, background, main, false, true, "", "", lookup)
-	return text
-}
-
-// contextSnapshotRev is contextSnapshotWithSourceSync and the revision the snapshot's live part was read at
+// contextSnapshotRev is contextSnapshot (main: of the main conversation) and the revision the snapshot's live part was read at
 // (contextRevisions). leaderDirect: a direction leader under the direct prompt profile (leaderDirectOn), which gets
 // the direct snapshot of its scope. mainKnown: only a conversation known to be in the main space may see its
 // schedule and notifications. machine/self ("" for none known) mark the questions this conversation itself asked.
@@ -333,7 +331,7 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 		}
 		out.DefaultCodingAgent = s.models().DefaultCodingAgentSummary(ctx)
 	}
-	out.Quota = livesnapshot.Quota(usage, usageKnown, out.Now, out.Now.Location()) // the model allowance line (#34143)
+	out.Quota = livesnapshot.Quota(usage, usageKnown, out.Now, out.Now.Location(), s.logicalHistory().PhysicalDevices()) // the model allowance line and coarse guardrails (#34143)
 	if background {
 		out = livesnapshot.Background(out)
 	} else if !main && scope == "" && self != "" && (cfg.Main != "" || s.runsScheduledTask(ctx, self)) {

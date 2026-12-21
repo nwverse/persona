@@ -15,8 +15,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
+	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
+	"github.com/nwverse/persona/server/internal/assistant/feed"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -27,12 +29,15 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/softfail"
+	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
 
 // Tasks dispatched from an assistant conversation (docs/assistant/unified-entry.md, #930). The assistant hands the user a plan
@@ -348,7 +353,8 @@ type PlanTask struct {
 	preservePermission bool
 	// spawnedSubagent marks a worker-spawned child session (task_spawn): never serialized, and suppresses
 	// parent-feed startup notices that belong only to primary task starts.
-	spawnedSubagent bool
+	spawnedSubagent    bool
+	budgetChildCharged bool
 	// freshRerun is set only by the owner handoff route after resolving the task's original request.
 	freshRerun bool
 	// handoffLauncherSwitch marks a continuation whose launcher or agent kind changed (not only machine);
@@ -474,14 +480,9 @@ func (s *Service) settleDelay(ctx context.Context) time.Duration {
 	return time.Duration(s.hello(ctx).DoneDelayMS) * time.Millisecond
 }
 
-type taskSettleTimer struct {
-	timer   *time.Timer
-	endedAt time.Time
-	fireAt  time.Time
-	seq     uint64
-}
-
 type tasksState struct {
+	budget         atomic.Pointer[workflowbudget.Controller]
+	stopLoss       atomic.Pointer[stoploss.Controller]
 	agentSendWaits agentSendWaitTracker
 	mu             sync.Mutex
 	closedTurnLogs []closedTurnLog // least recently seen first, protected by mu
@@ -510,15 +511,8 @@ type tasksState struct {
 	recheckCtx     context.Context
 	recheckCancel  context.CancelFunc
 	recheckWG      sync.WaitGroup
-	// settleTimers tracks each session's pending task-turn settlement timer (scheduleTaskTurnSettle)
-	// so an explicit report_to_supervisor(done) within DoneDelayMS can shorten it without duplicate runs,
-	// a resumed turn can cancel it, and test teardown can stop, cancel, and drain it cleanly.
-	settleStopped bool
-	settleSeq     uint64
-	settleTimers  map[SessionRef]*taskSettleTimer
-	settleCtx     context.Context
-	settleCancel  context.CancelFunc
-	settleWG      sync.WaitGroup
+	// settle tracks each session's pending task-turn settlement timer (scheduleTaskTurnSettle).
+	settle        taskapp.SettleTimers[SessionRef]
 	reachAttempts int
 	reachBackoff  time.Duration
 	reachMax      time.Duration
@@ -1670,7 +1664,7 @@ func (s *Service) taskRoutes() {
 				return
 			}
 			if ext {
-				feedwindow.FilterViewSnapshot(views, actions, extensionViewHidden)
+				feedwindow.FilterViewSnapshot(views, actions, feed.ExtensionViewHidden) // an extension's token is never shown
 			}
 			out["views"] = views
 			out["view_actions"] = actions
@@ -1740,4 +1734,234 @@ func (t *PlanTask) launchPick() models.StartPick {
 
 func (t PlanTask) storedLaunch() models.StartPick {
 	return planproposal.StoredLaunch(t.launchPick(), t.callerPick, t.startFilled.Preset, t.startFilled.Effort, t.startFilled.Ultracode, t.startFilled.AgyMode, t.startNamed, t.CallerPermission)
+}
+
+type workflowBudgetHost struct{ s *Service }
+
+func (h workflowBudgetHost) Canonical(m string) string          { return h.s.canonical(m) }
+func (h workflowBudgetHost) Lang(ctx context.Context) i18n.Lang { return h.s.lang(ctx) }
+func (h workflowBudgetHost) MainConversation(ctx context.Context) string {
+	return h.s.settings(ctx).Main
+}
+func (h workflowBudgetHost) ModelPrice(m string) *proto.ModelPrice { return h.s.models().ModelPrice(m) }
+func (h workflowBudgetHost) TodoLookup(id string) (string, string, bool, bool) {
+	t, ok := h.s.todoNow(id)
+	return t.PartOf, t.Origin, len(t.Agents) > 0, ok
+}
+func (h workflowBudgetHost) TaskOf(ctx context.Context, m, sid string) (string, string, bool) {
+	t, ok := h.s.taskOf(ctx, h.s.canonical(m), sid)
+	return t.ID, t.Origin, ok
+}
+func (h workflowBudgetHost) A2ALaunchParent(ctx context.Context, m, sid string) (string, string, string, bool) {
+	st, err := h.s.a2aStore()
+	if err != nil {
+		return "", "", "", false
+	}
+	rows, err := st.A2ALaunchesForTargets(ctx, m, []string{sid})
+	if err != nil || len(rows) == 0 {
+		return "", "", "", false
+	}
+	return rows[0].ID, rows[0].SourceMachine, rows[0].SourceSession, true
+}
+func (h workflowBudgetHost) IsExempt(ctx context.Context, m, sid string) bool {
+	if sid == "" {
+		return false
+	}
+	if h.s.isMain(ctx, sid) || h.s.supervisionRoleOf(ctx, sid).IsMain() || h.s.supervisionRoleOf(ctx, sid).IsLeader() {
+		return true
+	}
+	_, sup := h.s.activeSupervisor(ctx, sid)
+	return sup || (m != "" && h.s.isAssistantConversation(ctx, m, sid))
+}
+func (h workflowBudgetHost) AppendFeedNoticeOnce(ctx context.Context, id, conv, ref, text string) {
+	_, _ = h.s.appendFeedOnce(ctx, id, conv, feedNotice, ref, noticeBody{Text: text})
+}
+func (h workflowBudgetHost) StartAsyncWrite(fn func(context.Context)) {
+	h.s.startEventWrite(func() {
+		wctx, cancel := context.WithTimeout(db.Background(h.s.runCtx()), db.BackgroundWriteTimeout)
+		defer cancel()
+		fn(wctx)
+	})
+}
+
+func budgetCtrl(s *Service) *workflowbudget.Controller {
+	if s == nil {
+		return nil
+	}
+	if c := s.tasks.budget.Load(); c != nil {
+		return c
+	}
+	st, _ := s.store().(workflowbudget.Store)
+	dst, _ := s.store().(workflowbudget.DigestStore)
+	c := workflowbudget.NewController(st, workflowbudget.WithDigest(dst, time.Hour))
+	if s.tasks.budget.CompareAndSwap(nil, c) {
+		dbpools.SetWorkflowBudgetProbe(c.BreakerSnapshots)
+		return c
+	}
+	return s.tasks.budget.Load()
+}
+
+func budgetRuntime(s *Service) *workflowbudget.Runtime {
+	if s == nil {
+		return nil
+	}
+	return workflowbudget.NewRuntime(budgetCtrl(s), workflowBudgetHost{s})
+}
+
+func parkBudgetPausedTask(s *Service, ctx context.Context, planID, conv string, i int, t PlanTask, pe *workflowbudget.PausedError, retry bool) {
+	now := time.Now().UTC()
+	q := TaskQueue{Key: budgetPauseQueueKey, Reason: workflowbudget.PausedQueueReason(s.lang(ctx), pe.Dimension()), Attempt: 1, QueuedAt: now, NextAt: now.Add(24 * time.Hour), Retry: retry}
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+	defer cancel()
+	_ = s.patchPlanTask(pctx, planID, i, func(pt *PlanTask) { pt.run, pt.Queue, pt.Error, pt.ErrorCode, pt.ErrorArgs = t.run, &q, "", "", nil })
+	budgetRuntime(s).EmitPausedNotice(pctx, conv, t.TodoID, pe)
+}
+
+func wakeBudgetPausedTask(s *Service, ctx context.Context, p *TaskPlan, i int, pt PlanTask, force bool) {
+	todo, ok := s.todoNow(pt.TodoID)
+	if !ok || todo.DoneAt != nil || todo.Cancelled() || (pt.RequestGate != "" && todo.ReopenedAt != nil && todo.ReopenedAt.After(pt.Queue.QueuedAt)) {
+		_ = s.patchPlanTask(ctx, p.ID, i, func(t *PlanTask) { t.Queue = nil })
+		return
+	}
+	if !force && !budgetRuntime(s).IsPauseCleared(ctx, p.Conversation, pt.TodoID) {
+		return
+	}
+	if pt.RequestGate != "" {
+		s.startPlanTaskAsync(p.ID, p.Conversation, i, pt, pt.Queue.Retry, nil)
+		return
+	}
+	s.retryQueuedStart(ctx, p, i, pt)
+}
+
+func wakeBudgetPausedTasks(s *Service, ctx context.Context, wf assistantwire.WorkflowID) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+	defer cancel()
+	if err := s.ensureTodosLoaded(wctx); err != nil {
+		return
+	}
+	rt := budgetRuntime(s)
+	for _, p := range s.queueCandidatePlans(wctx) {
+		for i, pt := range p.Tasks {
+			if p.State == planStarted && pt.Queue != nil && pt.Queue.Key == budgetPauseQueueKey && !pt.Queue.Claimed && rt.TodoWorkflowID(wctx, p.Conversation, pt.TodoID) == wf {
+				wakeBudgetPausedTask(s, wctx, p, i, pt, true)
+			}
+		}
+	}
+}
+
+const deviceSessionInterrupt = "session.interrupt"
+
+func stopLossCtrl(s *Service) *stoploss.Controller {
+	if s == nil {
+		return nil
+	}
+	return taskapp.EnsureStopLossController(&s.tasks.stopLoss, s.store())
+}
+
+func stopLossTarget(s *Service, ctx context.Context, todoID, directionID, machine, launcher, model, session string) stoploss.Target {
+	rootID, dir := taskapp.ResolveStopLossRootTodo(todoID, func(id string) (string, string, bool) {
+		t, ok := s.todoNow(id)
+		if !ok {
+			return "", "", false
+		}
+		d := t.DirectionID
+		if d == "" {
+			if foundID, _, found := s.directionForTodo(ctx, t); found {
+				d = foundID
+			}
+		}
+		return t.PartOf, d, true
+	})
+	if dir == "" {
+		dir = directionID
+	}
+	if machine != "" {
+		machine = s.canonical(machine)
+	}
+	return taskapp.StopLossTarget(todoID, rootID, dir, machine, launcher, model, session)
+}
+
+func evalStopLossTarget(s *Service, ctx context.Context, target stoploss.Target) stoploss.Decision {
+	tid := strings.TrimPrefix(target.Workflow(), "todo:")
+	if tid == target.Workflow() {
+		tid = ""
+	}
+	if tid == "" && target.Machine() != "" && target.Session() != "" {
+		if t, ok := s.taskOf(ctx, target.Machine(), target.Session()); ok {
+			tid = t.ID
+		}
+	}
+	return stopLossCtrl(s).Evaluate(stopLossTarget(s, ctx, tid, target.Direction(), target.Machine(), target.Launcher(), target.Model(), target.Session()))
+}
+
+func checkStopLossStart(s *Service, ctx context.Context, todoID, machine, launcher, model string) error {
+	return stopLossCtrl(s).CheckNewStart(stopLossTarget(s, ctx, todoID, "", machine, launcher, model, ""))
+}
+
+func checkStopLossPostStart(s *Service, ctx context.Context, todoID, machine, launcher, model, sid string) error {
+	dec, ok := stopLossCtrl(s).ShouldCancelActive(stopLossTarget(s, ctx, todoID, "", machine, launcher, model, sid))
+	if !ok {
+		return nil
+	}
+	if machine != "" && sid != "" {
+		ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = s.call(ictx, machine, deviceSessionInterrupt, map[string]any{"session_id": sid}, nil)
+		cancel()
+	}
+	return stoploss.NewBlockedError(dec)
+}
+
+func sweepExpiredStopLoss(s *Service, ctx context.Context) {
+	if s == nil {
+		return
+	}
+	_ = taskapp.SweepExpiredStopLoss(ctx, stopLossCtrl(s), s.devs, s.observeStoreWriteErr)
+}
+
+func applyStopLossChange(s *Service, ctx context.Context, d proto.StopLossDirective, snap proto.StopLossSnapshot) (int, int) {
+	return taskapp.ApplyStopLossEffects(ctx, stopLossCtrl(s), d, snap, s.devs,
+		func(qctx context.Context, ctrl *stoploss.Controller) int {
+			n := 0
+			for _, p := range s.queueCandidatePlans(qctx) {
+				for i, pt := range p.Tasks {
+					if p.State != planStarted || pt.Queue == nil {
+						continue
+					}
+					if dec, ok := ctrl.ShouldCancelActive(stopLossTarget(s, qctx, pt.TodoID, "", pt.Machine, pt.Launcher, pt.Model, "")); ok {
+						cleared := false
+						if s.patchPlanTask(qctx, p.ID, i, func(t *PlanTask) {
+							if t.Queue != nil {
+								cleared = true
+								t.Queue, t.Error, t.ErrorCode, t.ErrorArgs = nil, dec.Reason(), proto.CodeStopLossBlocked, taskapp.StopLossErrorArgs(dec)
+							}
+						}) == nil && cleared {
+							n++
+							if pt.TodoID != "" {
+								_ = s.failTodo(qctx, pt.TodoID, dec.Reason())
+							}
+						}
+					}
+				}
+			}
+			return n
+		},
+		s.pendingInteractions, s.canonical,
+		func(sctx context.Context) []proto.Session {
+			devs := s.devices(sctx)
+			ids := make([]string, len(devs))
+			for i, dev := range devs {
+				ids[i] = dev.ID
+			}
+			return taskapp.AllActiveSessions(sctx, ids, s.sessions)
+		},
+		func(sctx context.Context, sess proto.Session) stoploss.Target {
+			tid := ""
+			if t, ok := s.taskOf(sctx, sess.MachineID, sess.SessionID); ok {
+				tid = t.ID
+			}
+			return stopLossTarget(s, sctx, tid, "", sess.MachineID, firstNonEmpty(sess.Launcher, sess.Agent), sess.Model, sess.SessionID)
+		},
+		func(ictx context.Context, machine, sid string) error {
+			return s.call(ictx, machine, deviceSessionInterrupt, map[string]any{"session_id": sid}, nil)
+		})
 }

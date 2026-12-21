@@ -107,23 +107,24 @@ type codexRemote struct {
 	socket     *websocket.Conn
 	// cdxWrap is the stable engine Remote adapter for this connection; the
 	// engine compares owners by interface identity across two reads.
-	cdxWrapOnce sync.Once
-	cdxWrap     *cdxRemote
-	ctx         context.Context
-	cancel      context.CancelFunc
-	done        chan struct{}
-	once        sync.Once
-	delivery    sync.Mutex
-	mu          sync.Mutex
-	threads     map[string]remoteThread
-	asks        map[string]*remoteAsk
-	joins       sessionexec.Queue
-	finished    map[string]bool
-	ready       bool
+	cdxWrapOnce           sync.Once
+	cdxWrap               *cdxRemote
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	done                  chan struct{}
+	once                  sync.Once
+	delivery              sync.Mutex
+	mu                    sync.Mutex
+	threads               map[string]remoteThread
+	asks                  map[string]*remoteAsk
+	joins                 sessionexec.Queue
+	finished              map[string]bool
+	ready                 bool
+	userAgent, platformOs json.RawMessage
 	// models: the efforts each model takes, from model/list (codex_effort.go); nil until read.
 	models map[string]codexModelEfforts
 	// slow: loaded threads whose last thread/read timed out; read again only after codexRetryWait (codex_backoff.go).
-	slow map[string]codexRetry
+	slow map[string]codexSlowRetry
 	// seen: what the refreshes learned about each loaded thread, listed or not; an id is forgotten once it is no
 	// longer loaded, so this follows the loaded list.
 	seen map[string]codexSeen
@@ -280,7 +281,9 @@ func (c *codexRemote) run() {
 	}()
 	ctx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
 	var init struct {
-		CodexHome string `json:"codexHome"`
+		CodexHome  string          `json:"codexHome"`
+		UserAgent  json.RawMessage `json:"userAgent"`
+		PlatformOs json.RawMessage `json:"platformOs"`
 	}
 	err = wire.call(ctx, "initialize", map[string]any{"clientInfo": map[string]any{"name": "persona", "title": "Persona", "version": c.n.Version}, "capabilities": map[string]any{"experimentalApi": true}}, &init)
 	cancel()
@@ -301,6 +304,7 @@ func (c *codexRemote) run() {
 		return
 	}
 	c.mu.Lock()
+	c.userAgent, c.platformOs = init.UserAgent, init.PlatformOs
 	c.ready = true
 	c.mu.Unlock()
 	c.n.codices.setRemoteDiag(c.spec.Endpoint, codexDiagNone)
@@ -740,7 +744,7 @@ dispatch:
 			delete(c.discardedStarts, raw)
 		}
 	}
-	slow := map[string]codexRetry{}
+	slow := map[string]codexSlowRetry{}
 	seen := make(map[string]codexSeen, len(known))
 	for raw := range known { // threads no longer loaded are forgotten
 		if b, ok := c.slow[raw]; timedOut[raw] {

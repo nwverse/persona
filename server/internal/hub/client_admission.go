@@ -35,8 +35,11 @@ func (h *Hub) admitClient(w http.ResponseWriter, r *http.Request, who principal)
 		if h.recoveryRequest(r) {
 			return r
 		}
-		writeErr(w, http.StatusServiceUnavailable, i18n.Err("hub-selfupdate.err_quiesced"))
+		writeErr(w, http.StatusServiceUnavailable, i18n.Err("hub-selfupdate.err_restarting"))
 		return nil
+	}
+	if r.URL.Path != "/api/v1/ws" { // the app's events show what the hub has at once; its requests need the manager
+		h.slot.AwaitManager(r.Context()) // a slot that just started: its built-in manager is not on the bus yet
 	}
 	code, err := client.incompatibility(proto.MinAppBuild, proto.MinClientProtocol)
 	if err == nil || h.recoveryRequest(r) || h.scopedDeviceRoute(r) == assistantwire.ScopeA2A {
@@ -99,6 +102,8 @@ func (h *Hub) rejectClientWS(w http.ResponseWriter, r *http.Request, code string
 // rejectClientHello closes a live socket whose client_hello declared a protocol below the floor
 // after the handshake had already passed. The error frame matches the handshake rejection shape.
 func (h *Hub) rejectClientHello(c *client, code string, reason error) {
+	c.frameMu.Lock() // writeWS waits, then finds the socket closed: no queued frame comes between the error and the close
+	defer c.frameMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = wsjson.Write(ctx, c.conn, compat.ProtocolRejectionError(code, i18n.Localize(reason, c.lang())))

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
@@ -19,22 +21,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/agy/quota"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func cacheAgyUsageLaunchers(t *testing.T, launchers []proto.Launcher, scripts map[string]string, at time.Time) {
-	t.Helper()
-	launcherCache.Lock()
-	oldList, oldAt, oldScripts := launcherCache.list, launcherCache.at, launcherCache.scripts
-	launcherCache.list, launcherCache.at, launcherCache.scripts = launchers, at, scripts
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.list, launcherCache.at, launcherCache.scripts = oldList, oldAt, oldScripts
-		launcherCache.Unlock()
-	})
-}
 
 func stubAgyUsagePolling(t *testing.T) {
 	t.Helper()
@@ -260,7 +250,7 @@ func TestAgyUsageProbeACPAndNativeHTTP(t *testing.T) {
 				}
 				w.Header().Set("Content-Type", "application/json")
 				switch r.URL.Path {
-				case agyNativeService + "RetrieveUserQuotaSummary":
+				case quota.NativeService + "RetrieveUserQuotaSummary":
 					if string(body) != `{"request":{"forceRefresh":false}}` {
 						t.Errorf("quota request body = %s", body)
 					}
@@ -270,7 +260,7 @@ func TestAgyUsageProbeACPAndNativeHTTP(t *testing.T) {
 						return
 					}
 					_, _ = io.WriteString(w, `{"response":{"groups":[{"displayName":"Example Models","buckets":[{"window":"5h","remainingFraction":0.75},{"window":"weekly","remainingFraction":0.5}]}]}}`)
-				case agyNativeService + "GetUserStatus":
+				case quota.NativeService + "GetUserStatus":
 					if string(body) != `{"metadata":{}}` || len(quotaRequested) != 1 {
 						t.Errorf("unexpected status request body or order: %s", body)
 					}

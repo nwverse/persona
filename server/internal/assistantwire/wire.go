@@ -178,7 +178,10 @@ type Placement struct {
 	// WorkMachines is retired; kept only for wire compatibility with older hubs and ignored.
 	WorkMachines []string `json:"work_machines,omitempty"`
 	// Standby: this hub is a member of a mesh group, whose center runs the scheduled tasks (docs/server/mesh.md).
-	Standby              bool                        `json:"standby,omitempty"`
+	Standby bool `json:"standby,omitempty"`
+	// DRQuarantine: this hub is in disaster-recovery quarantine or self-fenced safe mode; managers halt autonomous
+	// outbound side effects and outbox delivery until cleared.
+	DRQuarantine         bool                        `json:"dr_quarantine,omitempty"`
 	MemoryDreaming       bool                        `json:"memory_dreaming,omitempty"`
 	OutboundVoiceGate    proto.OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
 	OutboundComposeMode  string                      `json:"outbound_compose_mode,omitempty"`
@@ -427,6 +430,8 @@ type NotifyResult struct {
 	Devices      *int   `json:"devices,omitempty"`
 	Kept         int    `json:"kept,omitempty"`
 	Queued       bool   `json:"-"`
+	// Unknown distinguishes a duplicate whose original outcome is unavailable from an allowed delivery.
+	Unknown bool `json:"unknown,omitempty"`
 }
 
 // Notification is one notification intent: a push (kind assistant) to every device whose settings take it, like an

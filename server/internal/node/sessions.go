@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/agy/agyplan"
+	"github.com/nwverse/persona/server/internal/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
@@ -67,7 +68,7 @@ func (n *Node) sessionList(ctx context.Context, refreshAgents bool) []proto.Sess
 func (n *Node) sessionListWithCompleteness(ctx context.Context, refreshAgents bool) ([]proto.Session, bool) {
 	pass := newCodexListPass()
 	list := n.sessionListIn(ctx, refreshAgents, pass)
-	return list, n.sessionListIncomplete(pass, true)
+	return list, n.sessionListIncomplete(pass, true) || ctx.Err() != nil
 }
 
 func (n *Node) sessionListIncomplete(pass *codexListPass, recordLog bool) bool {
@@ -723,7 +724,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 		}
 	}
-	for _, s := range n.claudeSessionsIn(n.liveClaudesIn(pass), seen, livePanes, pass) { // claudes outside Persona's panes (claudebg.go)
+	port := bgw9bPort{n: n, pass: pass}
+	flow, procs := claude.NewBgFlow(port), port.LiveClaudes()
+	for _, s := range flow.SessionsIn(procs, out, seen, livePanes, outsidePaneGrace, paneClaudeForget) { // claudes outside Persona's panes (claudebg.go)
 		out = append(out, s)
 		seen[s.SessionID] = true
 	}
@@ -1238,7 +1241,6 @@ func (n *Node) publishChecked(list []proto.Session, incomplete, checkGen bool, g
 		return nil
 	}
 	list = n.visibleSessions(list)
-	n.rememberSessionProbeList(list)
 	n.mu.Lock()
 	size := len(n.lastList)
 	n.mu.Unlock()
@@ -1248,6 +1250,7 @@ func (n *Node) publishChecked(list []proto.Session, incomplete, checkGen bool, g
 		n.mu.Unlock()
 		return nil
 	}
+	n.rememberSessionProbeListLocked(list, incomplete)
 	changed := key != n.lastList
 	n.lastList = key
 	revs := n.revsChanged(list)
@@ -1266,11 +1269,20 @@ func (n *Node) publishChecked(list []proto.Session, incomplete, checkGen bool, g
 // rememberSessionProbeList retains the node-built visible inventory for the
 // non-blocking sessions.exists probe. Rows and their referenced data are treated
 // as immutable after listing, as they are for the manager's own list copies.
-func (n *Node) rememberSessionProbeList(list []proto.Session) {
+// An incomplete result invalidates the previous answer immediately. Keeping its
+// timestamp would still allow a false negative for a newly started session.
+func (n *Node) rememberSessionProbeListLocked(list []proto.Session, incomplete bool) {
+	if incomplete {
+		n.sessionProbeList, n.sessionProbeAt = nil, time.Time{}
+		return
+	}
+	n.sessionProbeList, n.sessionProbeAt = list, time.Now()
+}
+
+func (n *Node) rememberSessionProbeList(list []proto.Session, incomplete bool) {
 	n.mu.Lock()
-	n.sessionProbeList = list
-	n.sessionProbeAt = time.Now()
-	n.mu.Unlock()
+	defer n.mu.Unlock()
+	n.rememberSessionProbeListLocked(list, incomplete)
 }
 
 var (

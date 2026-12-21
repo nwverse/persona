@@ -917,7 +917,7 @@ so the extension does not need to read the hub's or the manager's data directory
 
 | Method | Parameters | Returns | Scope |
 | --- | --- | --- | --- |
-| `kb.list` | `{kind?,tag?,limit?,offset?,since?,bodyless_only?,observed_since?,exclude_source?}` | `{items,tags,total,next_offset?,bodyless_only?}`: one kind's ranked entities; with `bodyless_only: true`, `kind` may be empty for docs and meetings or name docs/meetings/events, untitled link-only stubs are included, hidden sensitive entries are omitted before paging, `limit` defaults to 500 and may be up to 2000, `observed_since` filters on `max(at, seen)` inclusively, and `exclude_source` optionally skips a source; `bodyless_only` cannot be combined with `body_state`, `tag` or `since`, and `exclude_source` is valid only with `bodyless_only` | `kb.read` |
+| `kb.list` | `{kind?,tag?,limit?,offset?,since?,bodyless_only?,observed_since?,exclude_source?}` | `{items,tags,total,next_offset?,bodyless_only?}`: one kind's ranked entities; with `bodyless_only: true`, `kind` may be empty for docs and meetings or name docs/meetings/events, untitled link-only stubs are included, hidden sensitive entries are omitted before paging, `limit` defaults to 500 and may be up to 2000, and `exclude_source` optionally skips a source. In both modes `observed_since` includes entries with `updated` (event or update time) or `seen` (first discovery in the KB) at or after the cutoff. Repeat sightings can leave both unchanged. Periodically page without time filters and deduplicate by kind and ID to reconcile current state; `bodyless_only` cannot be combined with `body_state`, `tag` or `since`, and `exclude_source` is valid only with `bodyless_only` | `kb.read` |
 | `kb.recent` | `{since,until?,kinds?,limit?,offset?,by_modified?}` | `{items,total,next_offset?}`: what came in from every source, newest first (`by_modified: true` filters and sorts by `modified_at`, falling back to `updated`) | `kb.read` |
 | `kb.get` | `{kind,id,recent_chars?}` or `{kind:"docs",ids,include_body?}` | `{detail,documents?}` | `kb.read` |
 | `kb.day` | `{id,day}`, day is `YYYY-MM-DD` | `{day,messages,prev,next,sent_origin}`; `messages[].n` is the 1-based line number in the source file | `kb.read`; `sent.read` adds origin marks |
@@ -993,10 +993,19 @@ instead of writing the hub's data directory. The manager forwards it as the call
 - An optional `idempotency_key` (up to 256 characters, trimmed) binds the last material write to its normalized payload.
   Only its digest is stored. Reusing that key with different content returns `invalid_params`. Equal content with any key or no key
   keeps both versions and the stored key unchanged and emits no changes. Restoring a trimmed transcript within retention is a material change.
+- **Date-only minutes** use the source date at exactly UTC midnight with no end or timed transcript. The hub keeps the date in `when` and detail metadata `date_only`,
+  omits the minutes span and excludes the recording from clock matches. A recent query must cover the whole archive day to select it by occurrence.
+  Send `YYYY-MM-DDT00:00:00Z` (or offset `+00:00`). Local midnight with a nonzero offset converts to a different UTC time.
+  Never invent an end time or a positive segment length for an unknown time. Either makes the import appear timed.
+  The hub stores `minutes.markdown` verbatim, so write the date there without a projected clock time.
+  For a real midnight meeting, supply its later `ended_at`. To correct a date later, reuse the recording ID with the actual times and a fresh idempotency key.
+  Supply `meeting` when the corresponding calendar item is known. The link alone does not establish a start time.
 - **The minutes** (`minutes: {markdown, title?, where?, attendees?, points?, decisions?, actions?, open?, language?}`) become `minutes.json` (`recordingwire.Minutes`; the hub sets `version`, `revision`,
   `generated_at`, `when`, `start` and `end`) and `minutes.md` (the Markdown as given: what searches and `kb.get` read). Each action needs an `id` (at most 64 characters) that stays the same across writes:
   a to-do the user made of an action keeps its `todo_id` when the minutes are written again. `meta.minutes_rev` is the revision written, so `minutes_state` is `ready` and the recording module makes no
   minutes of its own. Minutes or a transcript is required.
+  Points and decisions accept an optional string `who` when the source names the speaker or decision maker. Open questions omit it.
+  The hub preserves the supplied Markdown, so include attribution there too if it should appear in search and `kb.get`.
 - **Retention**: the recording is a meeting (`kind: meeting`, complete). Its text follows `recording_text_days` like the phone's (forever by default, #16412). Past a finite one a
   recording with minutes is trimmed to them and kept until `minutes_days` (forever by default, `docs/assistant/meeting-minutes.md` "Privacy"); one with only a transcript goes. A recording
   older than a finite `recording_text_days` is accepted (an extension may write old meetings), but without minutes the next retention round deletes it.
@@ -2390,7 +2399,7 @@ The hub has an **egress proxy** (`server/internal/extension/egress`), started th
 - **Who it recognizes**: on the local TCP port, extensions are identified by proxy credentials (`HTTP(S)_PROXY=http://ext:<credential>@127.0.0.1:<port>`, renewed at every start, invalid once disabled or uninstalled); the Linux sandbox also has one unix socket per extension
   (`~/.persona/extensions/run/<id>/proxy.sock`), and the socket itself says who it is. A settings check's own credential (`settings.check`'s `proxy`, "Settings the user fills in") is recognized on both, for that extension only.
 - **Hosts the owner allowed** (#5697): in the admin UI (an installed extension's details › Network and isolation), and only there (the admin session; device credentials have no route), the owner can allow a sandboxed extension more hosts than its `permissions.network` lists: a self-hosted RSSHub, Sentry or GitHub Enterprise, a proxy. Each is one specific host, as typed or taken from an http(s) URL: `rss.example.org` (any port, like `permissions.network`) or `rss.example.org:8443` (that port only); no wildcard, path or account. The proxy reaches them the way it reaches a `config:` settings address: no subdomain, https or plain http, the name resolved by the proxy and **every** answer checked on each connection, only checked addresses dialled. Private LAN addresses (10/8, 172.16/12, 192.168/16, fc00::/7) pass, which is the usual case for a service at home; loopback, link-local, unspecified, multicast and metadata addresses refuse the name, so a name that later resolves to loopback (DNS rebinding) is refused. This machine's own services are not allowed here (`127.0.0.1`, `localhost` and the like are refused with the hint to use `host.persona.internal`, which the manifest asks for). Allowing is immediate with no question (the toast offers Undo); revoking closes the extension's open proxy connections. Each change is audited (`egress_allow` / `egress_revoke`, actor `admin UI`). They are stored in the hub setting `extension_egress_allow` by extension, at most 32 each, and dropped when the extension is uninstalled. Endpoints: `POST /api/v1/admin/extensions/{id}/egress/allow` `{"host": "…"}` and `DELETE /api/v1/admin/extensions/{id}/egress/allow?host=…`, both answering with the extension (400 `invalid_host` with the reason). The proxy also keeps, in memory, the last 5 different hosts it refused each extension (`sandbox.egress.recent_denied`: `target`, `count`, `at`), which the admin UI lists with **Allow**.
-- **The hub's own upstream proxy**: when the hub's environment has `HTTPS_PROXY` / `HTTP_PROXY` (`NO_PROXY` honored), the proxy goes out through it (CONNECT); extensions don't need to know.
+- **The hub's own upstream proxy**: when the hub's environment has `HTTPS_PROXY` / `HTTP_PROXY` (`NO_PROXY` honored), the proxy goes out through it (CONNECT); extensions don't need to know. If local DNS is polluted behind that proxy, set `extension_egress.doh` in `manager.json` to a DNS-over-HTTPS JSON endpoint (queried through the upstream proxy); every returned IP is still checked by the same rules and pinned numerically into `CONNECT` (#36332).
 - **Several addresses** (#1181): when a name resolves to several addresses, the proxy checks every one first (the rules above), then races only those
   (`dialRace` in `extension/egress/race.go`, after RFC 8305 Happy Eyeballs v2): IPv4 and IPv6 alternate starting with the resolver's first family, the next address starts 250 ms after
   the previous one or at once when one fails, at most four attempts are open at once (with four open and addresses waiting, the oldest is canceled after 10 s and its address goes once
@@ -3279,6 +3288,10 @@ For extensions installed from an extension marketplace (source `market:<marketpl
   An unreadable catalog, a bad signature or a missing catalog entry does not mean the marketplace was removed.
   Every marketplace extension's view keeps `market` (the marketplace it upgrades from) after that marketplace is removed, so a client can count, before a deletion, the manager's own extensions that stop upgrading (leaving out other managers' copies: a marketplace id is the same wherever its address is registered).
   Clients disable the saved auto-upgrade switch and explain same-address recovery; web and Apple also disable **Check for updates**. Their deletion confirmations count the manager's own affected installed extensions. A failed installed-list read, ambiguous ownership, or an old hub that reports `auto_upgrade` without `market` keeps the uncounted warning instead of inventing a zero.
+- **Moved to the official marketplace** (#36381): the source marketplace is still registered, verified and read, but lists neither the extension's ID nor a successor (`replaces`). The official marketplace, verified with its pinned key, lists the same ID from the same publisher at a newer version. The hub then offers that version as `upgrade`, with `market` set to the official marketplace and `moved_from` to the source.
+  It always waits for the owner's confirmation and is never installed automatically, because the move changes which marketplace the hub trusts for the extension. Its state is `needs_permission`, or `off` while auto-upgrade is off for it, both with the hub's `detail`. The owner is told once, as for more permissions.
+  Confirming runs the official marketplace's preview and upgrade. The origin becomes `market:<official id>/<id>`, and later versions upgrade automatically from there.
+  A removed source marketplace stays paused (above). An unreadable one, another marketplace or another publisher is not a move. On web and Apple, **Check for updates** says the extension moved instead of saying its marketplace no longer lists it.
 - **More permissions**: no upgrade; the user is told once ("Example UI 1.2.0 needs one more permission: broader network access (api.example.com), go confirm"), and the upgrade happens only after the user confirms in the app
   (through the marketplace preview and upgrade, with the permission summary).
   While the master switch or the extension's own switch is off, such a version (more permissions, a changed permission summary, or new dependencies or pack members to confirm) is only shown on the extension's page (#1828):
@@ -3327,7 +3340,7 @@ own `cache` entry restores that entry. Extensions must handle a missing, empty, 
 
 `ExtensionView` has these extra fields for marketplace extensions: `auto_upgrade` (this extension's saved switch), `auto_upgrade_paused` (why that switch does not apply now: `market_removed` when its source marketplace is no longer registered, otherwise `disabled` when the extension is turned off; omitted otherwise),
 `market` (the id of the marketplace it upgrades from, also after that marketplace is removed; older hubs omit it),
-`upgrade` (when there is a new version: `{id, name, market, from, to, state, added_permissions?, detail?, rename_from?, rename_to?}`; `id` is the installed extension, and for a version that changes the ID `rename_to` is the ID its market lists it under, which the apps open and `personad extension upgrades` prints in its `install market:<market>/<id>` hint (#2511),
+`upgrade` (when there is a new version: `{id, name, market, from, to, state, added_permissions?, detail?, rename_from?, rename_to?, moved_from?}`; `id` is the installed extension, and for a version that changes the ID `rename_to` is the ID its market lists it under, which the apps open and `personad extension upgrades` prints in its `install market:<market>/<id>` hint (#2511); for one offered from the official marketplace after the source dropped it, `moved_from` is the source marketplace and `market` the official one (#36381),
 where `state` is `available` installs at the next check / `waiting_idle` waiting for idle / `needs_permission` waiting for you to confirm / `off` switch is off, or the extension is disabled / `skipped` was rolled back / `failed` did not install / `incompatible` cannot be installed),
 and `upgrade_note` (`{kind: upgraded | rolled_back | needs_permission | failed, from, to, detail?, at}`).
 
@@ -4220,6 +4233,14 @@ A usage answer (direct or launcher-backed) may carry `quota`, a JSON object of a
           "plan": "team",
           "schedulable": true,
           "cooldown_until": null,
+          "guardrail": {
+            "schedulable": true,
+            "excluded": false,
+            "level": "normal",
+            "observed_percent": 12,
+            "warning": false,
+            "reason": "below_threshold"
+          },
           "windows": [
             { "window_minutes": 300, "used_percent": 12, "resets_at": "2026-01-05T11:00:00Z" },
             { "window_minutes": 10080, "used_percent": 41, "resets_at": "2026-01-09T00:00:00Z", "protect_percent": 90 }
@@ -4233,9 +4254,47 @@ A usage answer (direct or launcher-backed) may carry `quota`, a JSON object of a
             }
           ]
         }
-      ]
+      ],
+      "guardrail": {
+        "mode": "soft_tiered",
+        "level": "pause_background",
+        "warning": false,
+        "paused_workloads": ["background_routine"],
+        "window_minutes": 10080,
+        "observed_percent": 72,
+        "max_observed_percent": 72,
+        "threshold_percent": 70,
+        "active_accounts": 1,
+        "schedulable_accounts": 1,
+        "parked_accounts": 0,
+        "excluded_accounts": 0,
+        "unobserved_accounts": 0,
+        "incomplete": false,
+        "reason": "weekly_70"
+      }
     },
     { "id": "flat-rate", "provider": "example", "pool_kind": "unlimited", "launchers": ["bulk"], "healthy": true }
+  ],
+  "guardrails": [
+    {
+      "id": "example-weekly",
+      "provider": "example",
+      "mode": "soft_tiered",
+      "level": "pause_subagent_warn",
+      "warning": true,
+      "paused_workloads": ["background_routine", "subagent_batch"],
+      "window_minutes": 10080,
+      "observed_percent": 85,
+      "max_observed_percent": 85,
+      "threshold_percent": 85,
+      "active_accounts": 3,
+      "schedulable_accounts": 1,
+      "parked_accounts": 1,
+      "excluded_accounts": 1,
+      "unobserved_accounts": 0,
+      "incomplete": false,
+      "reason": "weekly_85"
+    }
   ]
 }
 ```
@@ -4250,11 +4309,17 @@ A usage answer (direct or launcher-backed) may carry `quota`, a JSON object of a
 | `launchers`, `models` | The launcher names whose work the pool carries (at most 32; a pool that lists none carries none) and the models it serves, as case-insensitive globs with `*` and `?` (at most 32). No `models`, or the glob `*`, means every model, including a launcher's default model (a candidate that names none); a pool that names specific models is applied only to a candidate whose model is stated and matches. |
 | `healthy`, `max_concurrency` | `healthy: false` takes the whole pool out of routing; `true` when absent. `max_concurrency` is informational. |
 | `account_buckets[]` | At most 500 per pool, unique `id` of the same shape as a pool's. `schedulable: false` or a `cooldown_until` in the future takes the bucket out. `account_id` and `plan` are optional labels; `account_id` is never shown or forwarded by the hub. |
+| `account_buckets[].guardrail` | Optional account state: `schedulable` (default `true`), `excluded`, `level`, `observed_percent`, `warning` and `reason`. `excluded: true` or `schedulable: false` takes the bucket out with the unschedulable reason. This object never contains an account identifier; an `account_id` sent inside it is not retained or exposed. |
 | `windows[]` | At most 8 per bucket: `window_minutes` (a whole number of minutes), `used_percent` (0 to 100), optional `resets_at` and `protect_percent` (the used percentage at which the source stops sending work; default 85 for windows shorter than a day, 90 otherwise). |
 | `model_buckets[]` | At most 16 per account bucket: `id`, `models` (at most 16 globs, at least one), `windows`, and `exclusive`. With `exclusive: false` (the default) the model's windows apply **together with** the account's; with `exclusive: true` they **replace** the account's windows of the same length for the matching models. |
 | `routing_score` | Optional on a pool, an account bucket or a model bucket: a number from 0 to 100 that can only **lower** the score the hub computes, never raise it. |
+| `guardrails[]` | At most 64 top-level guardrails, unique by `id`. Each has `id`, `provider`, `mode`, `level`, `warning`, `paused_workloads`, the account counts and the optional observation fields below. A pool without its own guardrail uses the first top-level entry with the same `provider`. |
+| `pools[].guardrail` | Optional pool-level guardrail with the same fields. `id` may be empty and `provider` defaults to the pool's provider. It takes precedence over the top-level provider entry. |
+| `guardrail` observation fields | `window_minutes` (a positive whole number), `observed_percent`, `max_observed_percent`, `threshold_percent` (0 to 100 when present), `active_accounts`, `schedulable_accounts`, `parked_accounts`, `excluded_accounts`, `unobserved_accounts` (non-negative whole numbers), `incomplete` and `reason`. These describe the source's own reading; the hub does not infer a pool level from the account levels. For several accounts, `observed_percent` is the reading for the best schedulable account (the minimum used percentage) and `max_observed_percent` the highest reading among active accounts. |
 
-**Validation.** The hub never repairs a document and never rejects the whole answer because of it. An element that is malformed, lacks a required field, has a value out of range or repeats an `id` is dropped together with what it contains; elements beyond a limit are dropped; the rest stands. The usage rows (`accounts`) are unaffected by anything in `quota`.
+**Validation.** The hub never repairs a document and never rejects the whole answer because of it. An element that is malformed, lacks a required field, has a value out of range or repeats an `id` is dropped together with what it contains; elements beyond a limit are dropped; the rest stands. The usage rows (`accounts`) are unaffected by anything in `quota`. An invalid guardrail is dropped on its own: its pool and account buckets remain, and a malformed pool- or account-level guardrail does not remove the pool or bucket. An unknown `level` becomes `unknown`; unknown workload names in `paused_workloads` are omitted and duplicates removed.
+
+**Guardrail decisions.** `paused_workloads` may name `background_routine`, `subagent_batch` and `interactive_main`. In `soft_tiered` mode a listed background or subagent workload is paused for that pool, but `interactive_main` is never blocked by the soft guardrail, even if a document wrongly lists it or reports `interactive_only`. In `hard_pool` mode the same list applies without that exemption, and `level: "blocked"` stops every workload, including interactive main. `warning: true` adds a warning reason without changing the score when the workload is not paused. A stale snapshot, an `unknown` level or a missing/invalid mode fails open and produces neither a pause nor a warning. `incomplete: true` only says that some readings were missing or truncated: when the level is known and the snapshot is fresh, the level and paused-workload list still apply. A guardrail block is not treated as a protection-line-only hold, so a judgment tier cannot fall back through it.
 
 **Freshness.** A document is stale once `now − sampled_at > max(2 × ttl_seconds, 15 minutes)`. Stale pools are scored as unknown, and a stale `unlimited` pool loses its flat-rate score and is no longer added to tiers automatically.
 
