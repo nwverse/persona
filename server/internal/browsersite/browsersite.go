@@ -108,6 +108,35 @@ func OriginAllowed(raw string, sites []string) bool {
 	return false
 }
 
+func canonicalMatchHost(raw string) string {
+	host := strings.ToLower(strings.TrimSuffix(raw, "."))
+	if host == "" {
+		return ""
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return strings.ToLower(ip.String())
+	}
+	return host
+}
+
+func normalizeMatchPort(u *url.URL, defaultPort int) (string, bool) {
+	if strings.HasSuffix(u.Host, ":") {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		return "", true
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", false
+	}
+	if n == defaultPort {
+		return "", true
+	}
+	return strconv.Itoa(n), true
+}
+
 // Matches reports whether origin, an https page's or frame's, is on one of websites (a secret item's, as its
 // provider describes them), as 1Password matches an item: the website's host or a subdomain of it ("www." left off
 // the website), the same port when the website names one. A website whose host is a public suffix (com, co.uk) or an
@@ -115,21 +144,41 @@ func OriginAllowed(raw string, sites []string) bool {
 // into (docs/extensions/secret-providers.md "Filling a page in the browser").
 func Matches(origin string, websites []string) bool {
 	page, err := url.Parse(origin)
-	if err != nil || page.Scheme != "https" || page.Hostname() == "" {
+	if err != nil || !strings.EqualFold(page.Scheme, "https") || page.User != nil {
 		return false
 	}
-	host, port := strings.ToLower(page.Hostname()), page.Port()
+	host := canonicalMatchHost(page.Hostname())
+	if host == "" {
+		return false
+	}
+	port, ok := normalizeMatchPort(page, 443)
+	if !ok {
+		return false
+	}
 	for _, w := range websites {
 		w = strings.TrimSpace(w)
 		if !strings.Contains(w, "://") {
 			w = "https://" + w
 		}
 		site, err := url.Parse(w)
-		if err != nil || (site.Scheme != "https" && site.Scheme != "http") || site.Hostname() == "" {
+		if err != nil || site.User != nil {
 			continue
 		}
-		wHost, wPort := strings.ToLower(strings.TrimSuffix(site.Hostname(), ".")), site.Port()
-		if wPort != port && (wPort != "" || port != "") {
+		var defaultPort int
+		switch strings.ToLower(site.Scheme) {
+		case "https":
+			defaultPort = 443
+		case "http":
+			defaultPort = 80
+		default:
+			continue
+		}
+		wHost := canonicalMatchHost(site.Hostname())
+		if wHost == "" {
+			continue
+		}
+		wPort, ok := normalizeMatchPort(site, defaultPort)
+		if !ok || wPort != port {
 			continue
 		}
 		if host == wHost {
@@ -138,14 +187,15 @@ func Matches(origin string, websites []string) bool {
 		if net.ParseIP(wHost) != nil {
 			continue
 		}
-		wHost = strings.TrimPrefix(wHost, "www.")
-		if host == wHost {
-			return true
+		if stripped, hadWWW := strings.CutPrefix(wHost, "www."); hadWWW && net.ParseIP(stripped) == nil {
+			if suffix, err := publicsuffix.EffectiveTLDPlusOne(stripped); err == nil && suffix != "" {
+				wHost = stripped
+			}
 		}
 		if suffix, err := publicsuffix.EffectiveTLDPlusOne(wHost); err != nil || suffix == "" {
 			continue // a public suffix itself
 		}
-		if strings.HasSuffix(host, "."+wHost) {
+		if host == wHost || strings.HasSuffix(host, "."+wHost) {
 			return true
 		}
 	}
