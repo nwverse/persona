@@ -366,4 +366,25 @@ func TestLateTurnRegistrationAfterAppCrashSettlesImmediately(t *testing.T) {
 	if !d.turns.wait(waitCtx, "turn-late-after-crash") {
 		t.Fatal("late turn registration for exited app-server did not settle immediately")
 	}
+
+	// Installing a replacement app-server starts a new generation; a delayed
+	// crash settlement from app1's generation must not disturb app2's turns.
+	app2, gen2, err := d.ensureAppGen(context.Background())
+	if err != nil {
+		t.Fatalf("ensureAppGen 2: %v", err)
+	}
+	if app2 == app1 || gen2 <= 1 {
+		t.Fatalf("expected fresh replacement app and generation > 1, got same=%v gen2=%d", app2 == app1, gen2)
+	}
+	d.turns.registerGen(gen2, "turn-on-app2")
+	d.turns.closeGeneration(1)
+	if d.turns.quiet() {
+		t.Fatal("delayed closeGeneration(1) prematurely settled turn on replacement app2")
+	}
+	// Late registration captured from dead gen 1 after app2 is installed still settles.
+	d.turns.registerGen(1, "turn-late-after-replace")
+	d.turns.complete("turn-on-app2")
+	if !d.turns.quiet() {
+		t.Fatal("turnTracker remained non-quiet after app2 turn completed")
+	}
 }
