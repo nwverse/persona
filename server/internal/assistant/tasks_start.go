@@ -2248,10 +2248,10 @@ func (s *Service) currentPlanAssignmentIn(ctx context.Context, todo Todo, histor
 			found, foundAt = candidate, i
 		}
 	}
+	if shared && (len(plans) >= planHistoryLimit || todolist.Cold(todo.CreatedAt)) {
+		return s.currentPlanAssignmentIn(ctx, todo, nil) // the bounded history can omit a binding or its duplicate
+	}
 	if found == nil {
-		if shared && todo.DoneAt == nil && todo.PlanID != "" && todolist.Cold(todo.CreatedAt) {
-			return s.currentPlanAssignmentIn(ctx, todo, nil) // a plan older than the shared hot window: ask for its exact binding
-		}
 		return nil, 0, errTaskNotInPlan
 	}
 	return found, foundAt, nil

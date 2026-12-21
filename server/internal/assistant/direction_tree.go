@@ -678,6 +678,8 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 	projectNames, namesOK := s.projectNames(ctx, projects...)
 	leads, names := s.currentLeadersNamed(ctx, cfg, projectNames, namesOK)
 	all := s.treeTodos()
+	// Resolve attribution before a hot window drops history needed for umbrella inference.
+	effectiveDirs := s.directionOwners(all).resolveEffectiveDirections(all, s.todoDirectionLabels(ctx, cfg))
 	if cutoff := todolist.FromContext(ctx); !cutoff.IsZero() {
 		all, _, _ = todolist.Select(all, cutoff, func(row listedTodo) todolist.Meta { return hotTodoMeta(&row.Todo) })
 	}
@@ -721,7 +723,7 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 	tb := newTreeBuild(s, cfg.Main, leads, all, lists, cards, heldOnly, reached, now, loc, cfg, states)
 	tb.result = directionTreeResult{projects: projects, names: projectNames, namesOK: namesOK,
 		partial: !settingsOK || leadersErr != nil || reviewErr != nil || stateErr != nil}
-	tb.effectiveDirs = tb.resolveEffectiveDirections(all, s.todoDirectionLabels(ctx, cfg))
+	tb.effectiveDirs = effectiveDirs
 	return tb, cfg, names
 }
 

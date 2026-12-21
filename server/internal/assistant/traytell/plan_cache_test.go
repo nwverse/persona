@@ -99,6 +99,31 @@ func TestMapConcurrentReadsAndInvalidation(t *testing.T) {
 	}
 }
 
+func TestMapDoesNotMixGenerationsDuringLoad(t *testing.T) {
+	owner := new(int)
+	current := "old"
+	calls := 0
+	loader := func(_ context.Context, ids []string) (map[string]*cacheTestPlan, error) {
+		calls++
+		if calls == 2 {
+			current = "new"
+			Invalidate()
+		}
+		out := map[string]*cacheTestPlan{}
+		for _, id := range ids {
+			out[id] = &cacheTestPlan{ID: id, Value: current}
+		}
+		return out, nil
+	}
+	if _, err := Map(t.Context(), owner, []string{"a"}, loader); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Map(t.Context(), owner, []string{"a", "b"}, loader)
+	if err != nil || got["a"].Value != "new" || got["b"].Value != "new" || calls != 3 {
+		t.Fatalf("mixed-generation read = %#v, calls %d, err %v", got, calls, err)
+	}
+}
+
 func TestHistoryAdvancesWindowWithoutReloading(t *testing.T) {
 	owner := new(int)
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)

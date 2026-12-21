@@ -76,38 +76,45 @@ func ownerLocked(owner any, rev uint64) *ownerEntry {
 // Map answers every requested id, including nil for an absent plan. The loader reads only ids not
 // already cached. Returned values are read-only; the result map itself is owned by the caller.
 func Map[T any](ctx context.Context, owner any, ids []string, loader func(context.Context, []string) (map[string]*T, error)) (map[string]*T, error) {
-	out := make(map[string]*T, len(ids))
 	if len(ids) == 0 {
-		return out, nil
+		return map[string]*T{}, nil
 	}
-	rev := generation.Load()
-	cache.Lock()
-	entry := ownerLocked(owner, rev)
-	missing := make([]string, 0)
+	unique := make([]string, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		if seen[id] {
-			continue
+		if !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
 		}
-		seen[id] = true
-		if cached, ok := entry.plans[id]; ok {
-			if value, ok := cached.(*T); ok {
-				out[id] = value
-				continue
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		out := make(map[string]*T, len(unique))
+		rev := generation.Load()
+		cache.Lock()
+		entry := ownerLocked(owner, rev)
+		missing := make([]string, 0)
+		for _, id := range unique {
+			if cached, ok := entry.plans[id]; ok {
+				if value, ok := cached.(*T); ok {
+					out[id] = value
+					continue
+				}
 			}
+			missing = append(missing, id)
 		}
-		missing = append(missing, id)
-	}
-	cache.Unlock()
-	if len(missing) == 0 {
-		return out, nil
-	}
-	loaded, err := loader(ctx, missing)
-	if err != nil {
-		return nil, err
-	}
-	cache.Lock()
-	if generation.Load() == rev {
+		cache.Unlock()
+		if len(missing) == 0 {
+			return out, nil
+		}
+		loaded, err := loader(ctx, missing)
+		if err != nil {
+			return nil, err
+		}
+		cache.Lock()
+		if generation.Load() != rev {
+			cache.Unlock()
+			continue // never mix cached hits from one generation with a load from another
+		}
 		entry = ownerLocked(owner, rev)
 		if len(entry.plans)+len(missing) > maxPlans {
 			entry.plans = nil
@@ -119,14 +126,10 @@ func Map[T any](ctx context.Context, owner any, ids []string, loader func(contex
 			value := loaded[id]
 			entry.plans[id], out[id] = value, value
 		}
+		cache.Unlock()
+		return out, nil
 	}
-	cache.Unlock()
-	if generation.Load() != rev {
-		for _, id := range missing {
-			out[id] = loaded[id]
-		}
-	}
-	return out, nil
+	return loader(ctx, unique) // repeated writes: a complete uncached read is still never a mixed answer
 }
 
 // History returns plans created at or after since, oldest first, capped to the newest limit rows.
