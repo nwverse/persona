@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -166,7 +167,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
 	}
-	a.Machine, a.Cwd, a.Prompt = strings.TrimSpace(a.Machine), strings.TrimSpace(a.Cwd), strings.TrimSpace(a.Prompt)
+	a.Normalize()
 	if a.Machine == "" || a.Cwd == "" || a.Prompt == "" {
 		return "", errors.New("machine, cwd and prompt are required; nothing was started")
 	}
@@ -176,7 +177,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 			return "", errors.New("the calling computer is unknown; nothing was started")
 		}
 		task := PlanTask{Cwd: a.Cwd, Machine: from.ID, Launcher: a.Launcher, Tier: a.Tier}
-		task.Model, task.Effort, task.Runtime, task.Capability = a.Model, a.Effort, a.Runtime, a.Capability
+		task.Model, task.Effort, task.Runtime, task.Channel, task.Speed, task.Capability = a.Model, a.Effort, a.Runtime, a.Channel, a.Speed, a.Capability
 		task.PlacementConstraints = a.PlacementConstraints
 		if err := s.normalizePlacementConstraints(ctx, &task); err != nil {
 			return "", fmt.Errorf("placement_constraints: %v; nothing was started", err)
@@ -189,7 +190,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		suitable := func(alt Device) bool {
 			return (requireHub || !s.isHubDevice(ctx, alt)) && s.admissionRerouteCompatible(ctx, task, from, alt, s.models().StartLauncher(ctx, a.Launcher))
 		}
-		alt, ok := s.recommendMachine(ctx, machine, suitable, workload...)
+		alt, ok := s.recommendMachine(placementrank.WithManifestConstraints(ctx, task.PlacementConstraints), machine, suitable, workload...)
 		if !ok {
 			return "", errors.New("no available computer can take this task with its directory and launcher; nothing was started")
 		}
@@ -209,10 +210,10 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	a.Cwd = proto.ExpandHome(a.Cwd, am.Home)
 	source := a2aRef{machine, session}
 	launch := a2aLaunch{
-		CWD: a.Cwd, Launcher: strings.TrimSpace(a.Launcher), Runtime: strings.TrimSpace(a.Runtime),
-		Channel: strings.TrimSpace(a.Channel), Model: strings.TrimSpace(a.Model), Effort: strings.TrimSpace(a.Effort),
-		Speed: strings.TrimSpace(a.Speed), Capability: strings.TrimSpace(a.Capability),
-		Tier: strings.TrimSpace(a.Tier), Branch: strings.TrimSpace(a.Worktree.Branch), Title: clip(oneLine(a.Prompt), 100),
+		CWD: a.Cwd, Launcher: a.Launcher, Runtime: a.Runtime,
+		Channel: a.Channel, Model: a.Model, Effort: a.Effort,
+		Speed: a.Speed, Capability: a.Capability,
+		Tier: a.Tier, Branch: a.Worktree.Branch, Title: clip(oneLine(a.Prompt), 100),
 	}
 	callerCeiling, callerCeilingSource := s.callerCapabilityCeiling(ctx, machine, session)
 	launch.CallerCeiling, launch.CallerCeilingSource = callerCeiling, callerCeilingSource
@@ -284,6 +285,11 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		params["client_msg_id"] = a2aDeliveryID(task.ID, 1)
 		params["message_source"] = a2aMessageSource(source)
 	}
+	ct := s.autonomyEngine().PropagateTaint(ctx, s.canonical(machine), session, nil, a.Prompt, nil, "", true, now)
+	if tracker != nil && tracker.task.ContentTaint.Active() {
+		ct = tracker.task.ContentTaint
+	}
+	s.autonomyEngine().PutContentTaint(params, ct)
 	note := ""
 	if branch := launch.Branch; branch != "" {
 		wt, err := s.newWorktree(sctx, am.ID, a.Cwd, branch)
@@ -327,6 +333,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		return "", fmt.Errorf("the start on %s failed: %w", am.Name, startErr)
 	}
 	started.Cwd = cmp.Or(started.Cwd, a.Cwd)
+	s.autonomyEngine().SetSessionContentTaint(s.canonical(am.ID), started.SessionID, ct, now)
 	s.finishDispatchA2A(sctx, tracker, started, true, nil)
 	finished = true
 	title = s.nameStartedAgent(sctx, am.ID, started, title)

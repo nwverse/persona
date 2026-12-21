@@ -84,11 +84,11 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		// github, imessage, inbox, iphone
 		"github_checks", "github_diff", "github_read", "github_search",
 		"imessage_chats", "imessage_inbox_things", "imessage_read", "imessage_search",
-		"inbox_folders",
+		"inbox_folders", "inbox_get", "inbox_list",
 		"iphone_look", "iphone_status",
 		// kb, larkcli, mail, meeting, messaging, orca
 		"kb_agent_read", "kb_agent_search", "kb_folder_read", "kb_folder_search",
-		"kb_get", "kb_history_status", "kb_list", "kb_search",
+		"kb_get", "kb_graph", "kb_history_status", "kb_list", "kb_search",
 		"larkcli_chats", "larkcli_messages", "larkcli_search",
 		"mail_accounts", "mail_read", "mail_search",
 		"meeting_artifacts", "meeting_earlier", "meeting_lines", "meeting_read_doc",
@@ -172,7 +172,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"decision_record",
 		"health_intake", "health_strength",
 		"inbox_move", "inbox_post",
-		"kb_update",
+		"kb_update", "kb_relations",
 		"mail_move",
 		"meeting_highlights_set", "meeting_photo_note", "meeting_topics_set",
 		"personal_todo_complete", "personal_todo_create", "personal_todo_delegate", "personal_todo_update",

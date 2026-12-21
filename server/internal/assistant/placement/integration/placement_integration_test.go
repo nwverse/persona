@@ -150,10 +150,11 @@ func (*intTestHub) Snapshot(context.Context, assistant.Snapshot) (assistant.Snap
 }
 
 type intTestDevices struct {
-	hub      *intTestHub
-	mu       sync.Mutex
-	machines map[string]*proto.Machine
-	samples  map[string]*proto.MetricSample
+	hub       *intTestHub
+	mu        sync.Mutex
+	machines  map[string]*proto.Machine
+	samples   map[string]*proto.MetricSample
+	manifests map[string]*proto.MachineCapabilityManifest
 }
 
 var _ assistant.Devices = (*intTestDevices)(nil)
@@ -236,6 +237,38 @@ func (d *intTestDevices) MachineResources(id string) (*proto.Machine, *proto.Met
 	cpS := *s
 	cpS.Disks = slices.Clone(s.Disks)
 	return &cpM, &cpS, nil
+}
+func (d *intTestDevices) CapabilityManifest(id string) (*proto.MachineCapabilityManifest, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	m, ok := d.manifests[id]
+	if !ok || m == nil {
+		return nil, false
+	}
+	cp := *m
+	cp.CLIs = slices.Clone(m.CLIs)
+	cp.Repos = slices.Clone(m.Repos)
+	return &cp, true
+}
+func (d *intTestDevices) CapabilityManifestSnapshot() (map[string]string, map[string]proto.MachineCapabilityManifest, map[string]bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	online := make(map[string]string, len(d.machines))
+	manifests := make(map[string]proto.MachineCapabilityManifest, len(d.manifests))
+	supported := make(map[string]bool, len(d.machines))
+	for id, m := range d.machines {
+		if m != nil && m.Online {
+			online[id] = m.Name
+		}
+		if cm := d.manifests[id]; cm != nil {
+			cp := *cm
+			cp.CLIs = slices.Clone(cm.CLIs)
+			cp.Repos = slices.Clone(cm.Repos)
+			manifests[id] = cp
+			supported[id] = true
+		}
+	}
+	return online, manifests, supported
 }
 func (d *intTestDevices) Shown(id string) (devices.Shown, bool) {
 	d.mu.Lock()
@@ -407,13 +440,18 @@ func (st *intMemStore) PutPlacement(_ context.Context, row db.PlacementRow) erro
 	return nil
 }
 
-func newIntegrationService(t *testing.T, adm map[string]any) (*assistant.Service, *intTestHub, *intTestDevices, *intMemStore) {
+func newIntegrationService(t *testing.T, adm map[string]any, health ...models.LauncherHealth) (*assistant.Service, *intTestHub, *intTestDevices, *intMemStore) {
 	t.Helper()
 	ctx := context.Background()
 	st := &intMemStore{
 		MemStore:       &platformtest.MemStore{},
 		planUpdated:    make(chan db.TaskPlanRow, 16),
 		placementAdded: make(chan struct{}, 1),
+	}
+	if len(health) > 0 {
+		if err := st.PutSetting(ctx, models.LaunchersHealthKey, models.HealthStore{Records: health}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := st.PutSetting(ctx, "assistant", map[string]any{
 		"machine_id":           "hub-box",

@@ -387,13 +387,8 @@ func TestRoundToolSet(t *testing.T) {
 		if set != "" {
 			params["tool_set"] = set
 		}
-		raw, _ := json.Marshal(params)
-		out, handled, err := s.NodeRequest(context.Background(), "server", "mcp.tools", raw)
-		if err != nil || !handled {
-			t.Fatalf("mcp.tools: %v %v", handled, err)
-		}
 		var got []string
-		for _, tool := range out.(map[string]any)["tools"].([]proto.Tool) {
+		for _, tool := range privacyRequest(t, s, "server", "mcp.tools", params).(map[string]any)["tools"].([]proto.Tool) {
 			got = append(got, tool.Name)
 		}
 		return got
@@ -460,7 +455,7 @@ func TestBackgroundKeepsContextSetting(t *testing.T) {
 		}
 		card := i18n.T(i18n.Default, "assistant-settings_tool.change_background_supervisor_keeps_context",
 			i18n.Args{"before": i18n.T(i18n.Default, "assistant-settings_tool.off"), "after": i18n.T(i18n.Default, "assistant-settings_tool.on")})
-		go func() {
+		testGo(t, func() {
 			q, ok := awaitCard(s)
 			if !ok || cardChange(q.Summary) != card {
 				t.Errorf("card %q (%v), want %q", q.Summary, ok, card)
@@ -471,7 +466,7 @@ func TestBackgroundKeepsContextSetting(t *testing.T) {
 			if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: q.ID, Answer: raw}); err != nil {
 				t.Error(err)
 			}
-		}()
+		})
 		if out, _ := tool(`{"action":"set","key":"` + key + `","value":true}`); !strings.HasPrefix(out, key+" is true") || get() != "true" {
 			t.Fatalf("approved: %s", out)
 		}

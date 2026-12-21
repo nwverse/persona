@@ -235,7 +235,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	node, _ := s.device(ctx, machine)
 	var mounts assistantwire.AssistantMCPMounts
 	var skillPins assistantwire.PinnedSkillSelection
-	nodes, ok := s.physicalDevices().(nodeAnnouncer)
+	nodes, ok := s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
 	if ok && nodes.NodeAnnounced(machine, nodeproto.AssistantCapabilitySetup) {
 		mounts = s.fleet.telemetry.MCPMounts(ctx, s.models().OpenKey)
 		skillPins = s.fleet.telemetry.PinnedSkills(ctx, tmpl == trackTemplateSpace, s.lang(ctx).Name())
@@ -631,6 +631,10 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	if err != nil {
 		return proto.Session{}, false, err
 	}
+	startModel, _ := params["model"].(string)
+	if err := checkStopLossStart(s, ctx, "", machine, used, cmp.Or(startModel, p.Model)); err != nil {
+		return proto.Session{}, false, err
+	}
 	var res struct {
 		SessionID      string `json:"session_id"`
 		PermissionMode string `json:"permission_mode"`
@@ -686,6 +690,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	if p.Human && (p.Origin == "" || p.Origin == OriginUser) && strings.TrimSpace(p.Text) != "" {
 		s.humanSent.noteForReply(sess.SessionID, firstReplySendID, p.Text)
 	}
+	s.autonomyEngine().RecordSessionTaintFromParams(s.canonical(machine), sess.SessionID, params, time.Now())
 	models.SetStartModel(&sess, params)
 	started = true
 	if externalSpacePick != nil {
@@ -794,7 +799,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	finishStart := s.beginAssistantStartSpace(machine, p.Space, p.NewSessionID)
 	defer finishStart()
 	pendingPageStart := s.beginPageRoutineStart(ctx, machine, p, main)
-	defer func() { s.finishPageRoutineStart(ctx, pendingPageStart, err) }()
+	defer func() { s.pageRoutine().Finish(ctx, pendingPageStart, err) }()
 	if p.Origin == OriginAside { // a runtime side picks its id before originSet can hold it (aside_policy.go)
 		defer s.startingAssistants.BeginAside(s.canonical(machine), p.OriginRef)()
 	}
@@ -857,7 +862,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 		guestAdopted = true
 	}
 	sess.Origin, sess.OriginRef, sess.OpenedBy = firstNonEmpty(p.Origin, OriginUser), p.OriginRef, p.OpenedBy
-	if err = s.bindPageRoutineStart(ctx, pendingPageStart, sess.MachineID, sess.SessionID); err != nil {
+	if err = s.pageRoutine().Bind(ctx, pendingPageStart, sess.MachineID, sess.SessionID); err != nil {
 		return sess, err
 	}
 	s.noteOrigin(ctx, sess.SessionID, convOrigin{MachineID: sess.MachineID, Origin: sess.Origin, Ref: sess.OriginRef, Ext: sess.OpenedBy, Visitor: p.Visitor})
@@ -1163,7 +1168,7 @@ func (s *Service) replaceMain(ctx context.Context, carry bool, expect string, ro
 		}
 		row, idle := s.idleRotationSession(ctx, ref, rotation.checkAt, rotation.policy.minutes)
 		if !idle || idleAutoRotateOf(cfg) != rotation.policy || row.Rev != rotation.row.Rev ||
-			!row.UpdatedAt.Equal(rotation.row.UpdatedAt) || !s.conversationsOut.reserveRotation(rotation.watch) {
+			!row.UpdatedAt.Equal(rotation.row.UpdatedAt) || !s.conversationGuard.reserveRotation(rotation.watch) {
 			return "", false, &rpc.Error{Code: "busy", Message: i18n.T(s.lang(ctx), "assistant-start.main_busy")}
 		}
 		rotation.handoff.Until = time.Now().UTC()
@@ -1451,6 +1456,7 @@ func (s *Service) launchAppConversation(ctx context.Context, app appConversation
 	if err != nil {
 		return appConversationStarted{}, err
 	}
+	s.autonomyEngine().NoteFirstTurn(s.canonical(firstNonEmpty(sess.MachineID, p.MachineID)), sess.SessionID, p.ClientMsgID, p.Text, app.Via != "", time.Now())
 	if owner {
 		// The node runs the first message with the start, and no owner message is seen for it (AvailOwnerSpoke): without
 		// this its round would be RoundOther, and a usage limit or gateway failure on it would wait instead of falling back.
@@ -1716,6 +1722,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	delete(p.Params, assistantwire.PermissionModeExplicitParam)
 	delete(p.Params, "source") // app input cannot claim an automated author
 	delete(p.Params, "message_source")
+	s.autonomyEngine().StripContentTaintParams(p.Params)
 	approvalTarget, _ := p.Params["approval_reply_to"].(string)
 	delete(p.Params, "approval_reply_to") // approval metadata is never model input, including on a failed send
 	approvalCreatedAt, _ := p.Params["approval_reply_created_at"].(string)
@@ -1740,6 +1747,9 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		marked = false // a mark of any other kind still marks it
 	}
 	delete(p.Params, "via")
+	if id != "" && ((!p.Human && !p.ReplyInput) || marked) { // in line before its turn can start; noted once more below
+		s.autonomyEngine().NoteSendTurn(s.canonical(p.MachineID), p.SessionID, id, sent, marked, time.Now())
+	}
 	params, own, err := s.sendParamsOwn(ctx, p)
 	if err == nil {
 		err = s.validateSkillSelections(ctx, p.MachineID, p.SessionID, params)
@@ -1749,10 +1759,12 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		// old main conversation's) or sent by Siri or the share sheet, never counts, nor does a person's id once
 		// another sent it (secret_handoff.go)
 		s.humanSent.voidSend(p.SessionID, id)
-		s.noteAutonomySendTurn(p.MachineID, p.SessionID, sent, marked)
+		s.autonomyEngine().NoteSendTurn(s.canonical(p.MachineID), p.SessionID, id, sent, marked, time.Now())
+		s.autonomyEngine().PutContentTaint(params, s.autonomyEngine().ContentTaintFor(s.canonical(p.MachineID), p.SessionID, time.Now()))
 	case err == nil && p.Human: // a paired device can also vouch for handoffUserTurn
 		s.clearExternalWatchWake(p.SessionID)
-		s.clearAutonomyExternalTurn(p.MachineID, p.SessionID)
+		s.autonomyEngine().ClearExternalDataTurnForHumanSend(s.canonical(p.MachineID), p.SessionID, id, text, time.Now())
+		s.autonomyEngine().AttachOwnerClearParam(params, text)
 		s.humanSent.note(p.SessionID, id, sent)
 		if !p.ReplyInput && p.ShareTurnToken != "" && p.Caller != nil && p.Caller.OwnerSubject != "" {
 			s.humanSent.noteShareTurn(p.SessionID, id, sharedelegation.NewTurnToken(p.ShareTurnToken, p.Caller.Issuer, p.Caller.OwnerSubject))
@@ -1778,7 +1790,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		}
 	}
 	if err == nil && said {
-		if owner && (p.Human || p.ReplyInput) && !marked && id != "" {
+		if owner && (p.Human || p.ReplyInput || p.ChannelOwner) && !marked && id != "" {
 			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), p.MachineID, p.SessionID, id, text)
 			finalText, _ := params["text"].(string)
 			s.turnResumeComponent().RecordOwner(ctx, p.MachineID, p.SessionID, id, finalText, params)
@@ -2070,6 +2082,11 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 		// taking over and the message go to its own agent after all.
 		followsSetting, handedOff = false, true
 	}
+	// The background supervisor runs under its own purpose (which follows Main chat until it is set apart), whoever
+	// writes to it: the hub's relays already do (RelayBackgroundModel), so a message typed to it must too. Its default
+	// is resolved once: what the profile check below reads is what def.Apply puts on the message.
+	purpose := s.conversationModelPurpose(ctx, machine, sid)
+	def := s.models().DefaultOf(purpose)
 	if l == "" {
 		c, known := s.session(ctx, machine, sid)
 		if known && c.SourceKind == proto.SourceRuntime {
@@ -2094,7 +2111,7 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 			}
 		}
 		// Following a default that would leave the managed profile the session runs in keeps its connection instead.
-		followsSetting = followsSetting && !(known && s.models().DefaultLeavesProfile(ctx, machine, s.conversationModelPurpose(ctx, machine, sid), c.Launcher))
+		followsSetting = followsSetting && !(known && s.models().DefaultLeavesProfile(ctx, machine, def, c.Launcher))
 		if known && !followsSetting {
 			l = c.Launcher // no launcher picked: the one this conversation runs
 			if l != "" {
@@ -2130,17 +2147,12 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 		return err
 	}
 	pickedLauncher := l != ""
-	// The background supervisor runs under its own purpose (which follows Main chat until it is set apart), whoever
-	// writes to it: the hub's relays already do (RelayBackgroundModel), so a message typed to it must too.
-	purpose := s.conversationModelPurpose(ctx, machine, sid)
 	if pickedLauncher {
 		if err := s.models().ApplyPickedModel(ctx, p); err != nil {
 			return err
 		}
-	} else {
-		if err := preservePermissionMode(p, func() error { return s.models().ApplyModel(ctx, purpose, p) }); err != nil {
-			return err
-		}
+	} else if err := preservePermissionMode(p, func() error { return def.Apply(ctx, p) }); err != nil {
+		return err
 	}
 	if purpose == models.PurposeMain {
 		if err := s.models().MainDefaultExecution(ctx, machine, sid, p); err != nil {

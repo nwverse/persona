@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -18,8 +19,6 @@ import (
 // ask_user without holding the turn (#4928, docs/assistant/assistant.md "Asking without holding the turn"). With
 const askLaterKey = askround.AskLaterKey
 const askLaterMax = askround.AskLaterMax
-
-var askLaterKeep = askround.AskLaterKeep
 
 type askLater = askround.AskLater
 
@@ -73,6 +72,7 @@ func (s *Service) loadAskLater(ctx context.Context) {
 			s.questions.m = map[string]*question{}
 		}
 		if s.questions.m[a.Interaction.ID] == nil {
+			s.questions.cards.Restore(a.Interaction.ID, decisionbrief.AskIntent(a.Interaction))
 			s.questions.m[a.Interaction.ID] = &question{ix: a.Interaction, later: true}
 		}
 	}
@@ -133,6 +133,7 @@ func (s *Service) askLaterEnded(ctx context.Context, q *question, r proto.Resolu
 			status := endStatus(r)
 			if s.askLaterExpired(ix, r) {
 				status = "expired"
+				s.autopull.ObserveCard(ix, status, r)
 			}
 			s.questions.recordTerminalLocked(ix, status, "")
 			delete(s.questions.m, ix.ID)

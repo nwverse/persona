@@ -3,6 +3,7 @@
 
     python3 scripts/privacy_check.py            # tracked files (content and paths)
     python3 scripts/privacy_check.py --staged   # what `git commit` is about to record, plus its message file if given
+    python3 scripts/privacy_check.py --unstaged # tracked worktree edits not staged yet, line by line
     python3 scripts/privacy_check.py --staged --commit-msg .git/COMMIT_EDITMSG   # the commit-msg hook (commit_msg_lines)
     python3 scripts/privacy_check.py --range origin/main..HEAD   # what those commits change, and their messages;
                                                      # all of HEAD when the two share no history (an orphan branch)
@@ -22,8 +23,8 @@ histories, binary or gitlink sides and file-mode changes have no comparable old 
 What counts as private comes from this machine, never from the repo: the values of ~/.config/persona/config.json
 (hosts, hub address, machine names, Apple ids, emails), ~/.config/persona/private-words.txt (one word per line:
 internal project names, people, anything else) and CLAUDE.local.md's `code spans`. On top of that, any private IPv4
-address, any email outside example.* domains, and the names in BANNED_NAMES (vendors and internal repositories that
-only extensions may name). A hit says what kind of value matched and where it comes from (a config key path such as
+address, any email outside example.* domains, any DSN-shaped value (a 32-hex key in a URL's user part, whatever the
+host), and the names in BANNED_NAMES (vendors and internal repositories that only extensions may name). A hit says what kind of value matched and where it comes from (a config key path such as
 `machines.id`, private-words.txt, CLAUDE.local.md, the home directory), never the value. Install as a hook:
 scripts/hooks/pre-commit (docs/operations/testing.md).
 
@@ -318,6 +319,22 @@ RESERVED_DOMAINS = ("example.com", "example.net", "example.org")
 RESERVED_TLDS = {"example", "test", "invalid", "localhost"}
 # Published by the installer and operational docs, so it is not an operator-private value (#18376).
 SERVICE_ACCOUNT_HOMES = frozenset({"persona"})
+# "runner" is the fixed account on every GitHub-hosted runner. Third-party prebuilt frameworks
+# embed its public CI build paths (Sentry 9.37.1's /Users/runner/work/sentry-cocoa/...), which
+# made the iOS bundle gate report a 13-char "private value" (/Users/runner) on a public
+# dependency (#36079). It is only treated as a shared CI account while a CI harness is active, so
+# a developer machine whose account happens to be named "runner" keeps the home-path check.
+CI_RUNNER_HOMES = frozenset({"runner"})
+
+
+def public_home_user(user):
+    """A home account name that cannot identify one operator: shipped service accounts and the
+    shared CI runner account (only inside a CI harness)."""
+    if user in SERVICE_ACCOUNT_HOMES:
+        return True
+    if user in CI_RUNNER_HOMES and os.environ.get("GITHUB_ACTIONS") == "true":
+        return True
+    return False
 
 
 def reserved(value):
@@ -364,7 +381,7 @@ def term_sources():
                and all(path and APP_ID_KEY.fullmatch(path[-1]) for path in paths)}
     found = {(AppIdentifier(v) if v in app_ids else v): where for v, where in found.items()}
     user = os.path.basename(HOME)
-    if len(user) >= 3 and user not in SERVICE_ACCOUNT_HOMES:
+    if len(user) >= 3 and not public_home_user(user):
         for v in ("/Users/" + user, "/home/" + user):
             found.setdefault(v, set()).add("the home directory")
     return {v: sorted(found[v]) for v in sorted(found, key=len, reverse=True)}, public, waivable
@@ -464,6 +481,11 @@ OK_EMAIL_DOMAINS = re.compile(r"(^|\.)(example(\.(com|org|net))?|test|invalid|lo
                               r"qq\.com|163\.com|126\.com|foxmail\.com|yeah\.net|188\.com|"
                               r"substack\.com|beehiiv\.com|"  # newsletter platforms (kb tests that their senders are not people)
                               r"b\.com)$")  # a@b.com: the placeholder in the Lark extension's skill (assistantskills/)
+# A Sentry-style DSN: a URL whose user part is a 32-hex public key (and an optional 32-hex secret). A DSN lets anyone
+# send to that project, so one never goes in the repository, whatever its host; the operator configures it on their own
+# hub. Placeholders spell the key with non-hex letters (https://<key>@<host>/<project>).
+DSN = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://[0-9A-Fa-f]{32}(?::[0-9A-Fa-f]{32})?@[^\s/\"'<>]+")
+DSN_KIND = "DSN-shaped value (a 32-hex key in a URL's user part); use a placeholder such as https://<key>@<host>/<project>"
 REAL_TLDS = {"com", "net", "org", "io", "cn", "dev", "app", "ai", "co", "me", "cc", "info", "so", "xyz", "top", "edu",
              "gov", "uk", "jp", "us", "de", "fr", "hk", "tw", "sg", "in", "ru", "kr", "tech", "cloud", "site", "work", "biz"}
 # The public site (site/) shows a contact address on purpose: the OAuth consent screen requires one.
@@ -525,7 +547,11 @@ def problems(text, words, emails=True):
             continue
         if ip.is_private and not ip.is_loopback and not ip.is_unspecified and not any(ip in n for n in DOC_NETS):
             found.append(m.group(1))
+    dsns = [m.span() for m in DSN.finditer(text)] if "://" in text and "@" in text else []
+    found += [text[a:b] for a, b in dsns]
     for m in EMAIL.finditer(text) if emails and "@" in text and EMAIL_HINT.search(text) else ():
+        if any(a <= m.start() < b for a, b in dsns):
+            continue  # the DSN's key@host: reported once, as a DSN
         domain = m.group(1).lower()
         if not OK_EMAIL_DOMAINS.search(domain) and domain.rsplit(".", 1)[-1] in REAL_TLDS:
             found.append(m.group(0))
@@ -537,6 +563,8 @@ def private_kind(value, sources=None):
     from term_sources): the operator tells a false positive from a leak by it (#1065)."""
     if BANNED_NAMES.fullmatch(value):
         return "banned name (a vendor or internal repository; use the extension's own wording, #4967)"
+    if DSN.fullmatch(value):
+        return DSN_KIND
     kind = "private IP" if IPV4.fullmatch(value) else "email" if "@" in value else "private value (%d chars)" % len(value)
     where = (sources or {}).get(value)
     return kind + " from " + ", ".join(where) if where else kind
@@ -936,6 +964,22 @@ BINARY_DIFF = re.compile(rb"^Binary files ", re.M)
 GITLINK = b"160000"
 
 
+def parse_changes(fields):
+    """The raw diff records as {path: (status, old mode, new mode, old blob, new blob)}."""
+    changes, i = {}, 0
+    while i < len(fields) - 1:
+        header = fields[i].split(b" ")
+        if len(header) != 5 or not header[0].startswith(b":"):
+            raise ValueError("invalid git diff output")
+        status = header[4][:1].decode()
+        names = 2 if status in "RC" else 1
+        path = fields[i + names].decode()
+        if status in "ACMRT":
+            changes[path] = (status, header[0][1:], header[1], header[2], header[3])
+        i += names + 1
+    return changes
+
+
 def changes_from(parent, target=None):
     """{path: (status, old mode, new mode, old blob, new blob)} of every path changed from parent to the index
     (target None) or to commit target, as added, modified, renamed (git's default similarity) or type-changed: a
@@ -945,19 +989,18 @@ def changes_from(parent, target=None):
         command = ["diff-index", "--cached", "-z", "-M", "--no-abbrev", parent]
     else:
         command = ["diff", "--raw", "-z", "-M", "--no-abbrev", parent, target]
-    fields = git(*command).split(b"\0")
-    changes, i = {}, 0
-    while i < len(fields) - 1:
-        header = fields[i].split(b" ")
-        if len(header) != 5 or not header[0].startswith(b":"):
-            raise ValueError("invalid git diff-index output")
-        status = header[4][:1].decode()
-        names = 2 if status in "RC" else 1
-        path = fields[i + names].decode()
-        if status in "ACMRT":
-            changes[path] = (status, header[0][1:], header[1], header[2], header[3])
-        i += names + 1
-    return changes
+    return parse_changes(git(*command).split(b"\0"))
+
+
+def unstaged_changes():
+    """The index-to-worktree raw diff. Its new blob is the all-zero id because Git has not written the worktree file."""
+    return parse_changes(git("diff", "--raw", "-z", "-M", "--no-abbrev").split(b"\0"))
+
+
+def hunk_added_lines(patch):
+    """The new-side line numbers named by a -U0 patch's hunk headers."""
+    return {n for start, count in HUNK.findall(patch)
+            for n in range(int(start), int(start) + (1 if count == b"" else int(count)))}
 
 
 def added_lines(old, new, *, whole_if_binary=False):
@@ -968,8 +1011,7 @@ def added_lines(old, new, *, whole_if_binary=False):
     patch = git("diff", "-U0", *force_text, "--no-color", "--no-ext-diff", "--no-textconv", old.decode(), new.decode())
     if whole_if_binary and BINARY_DIFF.search(patch):
         return None
-    return {n for start, count in HUNK.findall(patch)
-            for n in range(int(start), int(start) + (1 if count == b"" else int(count)))}
+    return hunk_added_lines(patch)
 
 
 def staged_head():
@@ -1065,6 +1107,26 @@ def merge_new_lines(parents, target=None, *, whole_mode_changes=False, whole_bin
     return found
 
 
+def unstaged_new_lines():
+    """{path: (lines, new path)} of tracked worktree edits relative to the index. Staged content is a separate scan:
+    later unstaged edits can restore the worktree while the private line is still recorded in the index."""
+    found = {}
+    for path, (status, old_mode, new_mode, old, _new) in unstaged_changes().items():
+        if status not in "ACMRT":
+            continue
+        if (status == "A" or GITLINK in (old_mode, new_mode) or not old.strip(b"0") or
+                old_mode != new_mode):
+            lines = None
+        else:
+            patch = git("diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--",
+                        ":(literal)" + path)
+            lines = None if BINARY_DIFF.search(patch) else hunk_added_lines(patch)
+        new_path = status in "ACR"
+        if lines is None or lines or new_path:
+            found[path] = (lines, new_path)
+    return found
+
+
 def git_config(key):
     """The value Git uses for key ("" when unset)."""
     result = subprocess.run(["git", "-C", ROOT, "config", "--get", key], capture_output=True, encoding="utf-8")
@@ -1121,9 +1183,12 @@ def option(name):
 
 def main():
     staged = "--staged" in sys.argv
+    unstaged = "--unstaged" in sys.argv
     message = option("--message")
     commit_msg = option("--commit-msg")
     span = commit_range(option("--range")) if "--range" in sys.argv else None
+    if unstaged and (staged or span):
+        sys.exit("privacy_check: --unstaged cannot be combined with --staged or --range")
     sources, public_words, waivable = term_sources()
     words = list(sources)
     governance = public_admin_lines() if any(set(where) <= PUBLIC_ADMIN_SOURCES for where in sources.values()) else {}
@@ -1159,6 +1224,12 @@ def main():
             changed = merge_new_lines(parents, span[1], whole_mode_changes=True, whole_binary=True)
         except (UnicodeDecodeError, ValueError, subprocess.CalledProcessError):
             sys.exit("privacy_check: cannot read the range changes; scan did not complete")
+        files = list(changed)
+    elif unstaged:
+        try:
+            changed = unstaged_new_lines()
+        except (UnicodeDecodeError, ValueError, subprocess.CalledProcessError):
+            sys.exit("privacy_check: cannot read the unstaged changes; scan did not complete")
         files = list(changed)
     else:
         files = git("ls-files", "-z").decode().split("\0")
