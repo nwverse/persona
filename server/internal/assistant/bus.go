@@ -523,6 +523,7 @@ func (b *BusHub) onHello(conn uint64, res json.RawMessage) error {
 			// that peer, so forget the previous connection's lists here, under the publishers' lock.
 			svc.fleet.sentMu.Lock()
 			svc.fleet.sent.Reset()
+			svc.fleet.sentConn = nil
 			svc.fleet.sentMu.Unlock()
 		}
 	}

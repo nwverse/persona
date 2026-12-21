@@ -696,6 +696,7 @@ func (s *Service) fleetUpReset(ctx context.Context, resetSent bool) {
 	if resetSent {
 		s.fleet.sidebar.Reset()
 		s.fleet.sent.Reset()
+		s.fleet.sentConn = nil
 	}
 	s.fleet.archived = nil
 	s.fleet.sentMu.Unlock()

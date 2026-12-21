@@ -119,9 +119,12 @@ type fleetBook struct {
 	// sent: what is kept of each machine's last session list told the hub (fleet.sessions or fleet.sessions_patch):
 	// digests and, for patches, its session ids in order. sentMu covers decoration through delivery (publishList), so
 	// the lists reach the hub in order.
-	sentMu  sync.Mutex
-	sent    sessionspatch.History
-	sidebar sidebar.Publisher
+	sentMu sync.Mutex
+	sent   sessionspatch.History
+	// sentConn tracks the source of each list, even a first partial report.
+	// Protected by sentMu, like the digests it qualifies.
+	sentConn map[string]sentConnection
+	sidebar  sidebar.Publisher
 	// archived is what was told of each machine's archived rows (fleet.archived, tellArchived), under sentMu.
 	archived map[string]archivedSent
 	// views and archViews: the arrays the views of each list and of its archived rows told apart are decided in

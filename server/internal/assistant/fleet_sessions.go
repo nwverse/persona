@@ -455,6 +455,11 @@ func (s *Service) publishList(machine string) []proto.Session {
 	return list
 }
 
+type sentConnection struct {
+	at       time.Time
+	complete bool
+}
+
 // publishListAtArchiveMark publishes with a fixed archive read marker when an operation supplies one. Otherwise it takes the current marker under sentMu, as publishList always has. A fixed marker keeps a close completion's publish from treating a newer archive write as activity visible to that close.
 func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]proto.Session, bool) {
 	f := &s.fleet
@@ -467,23 +472,31 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	if len(fixed) > 0 {
 		mark = fixed[0]
 	}
-	var list []proto.Session
-	var archived archiveread.Part
-	var known bool
-	if apart {
-		list, archived, known = s.decoratedApart(machine, mark, markPublishedStates)
-	} else {
-		list, known = s.decoratedUnarchived(machine, true, markPublishedStates)
-		if known {
-			var err error
-			list, _, err = s.archiveInventory(context.Background(), machine, list, mark)
-			if err != nil {
-				s.logf("load agent archives: %v", err)
-			}
-		}
+	var connected time.Time
+	if s.devs != nil {
+		connected = s.devs.ConnectedAt(machine)
 	}
-	if !known {
-		return nil, false // keep what the hub was told, without retaining another copy here
+	list, known, complete := nodeSessionsSnapshot(s, machine, nil, true)
+	if !known || s.devs != nil && !s.devs.ConnectedAt(machine).Equal(connected) {
+		return nil, false
+	}
+	// A partial list on a replacement connection cannot be applied as
+	// a patch to the old connection. Wait for the first complete snapshot.
+	prior, published := f.sentConn[machine]
+	changed := published && !prior.at.Equal(connected)
+	if changed && !complete {
+		return nil, false
+	}
+	list = s.decorateSessionSnapshot(machine, list, complete, markPublishedStates)
+	var archived archiveread.Part
+	if apart {
+		list, archived = s.splitArchivedList(machine, list, mark)
+	} else {
+		var err error
+		list, _, err = s.archiveInventory(context.Background(), machine, list, mark)
+		if err != nil {
+			s.logf("load agent archives: %v", err)
+		}
 	}
 	// A deleted conversation's row is the assistant's, never an archived one: it goes with the rows the apps see.
 	list = s.deletionRows(context.Background(), machine, list, true)
@@ -504,6 +517,21 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 		}
 	}
 	list = fleetinventory.FilterVisibleSessions(machine, list, hide, reviewWorktrees)
+	// The Hub marks both snapshots unknown on disconnect. Until a complete
+	// snapshot arrives on the replacement connection, keep the resync due.
+	// Check the connection on both sides of the read: it may have changed
+	// during decoration, before the node's first list reached the manager.
+	if s.devs != nil && !s.devs.ConnectedAt(machine).Equal(connected) {
+		return nil, false
+	}
+	if changed || published && complete && !prior.complete {
+		f.sent.Forget(machine)
+		delete(f.archived, machine)
+	}
+	if f.sentConn == nil {
+		f.sentConn = make(map[string]sentConnection)
+	}
+	f.sentConn[machine] = sentConnection{at: connected, complete: complete || prior.complete}
 	if apart {
 		s.tellArchived(machine, archived, hide)
 	}
@@ -523,7 +551,7 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 		s.directionTreeSoon()
 	}
 	s.todoRunsChanged(machine, true) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
-	if err := s.hub.Tell(event, payload); err != nil && hello.SessionsPatch {
+	if err := s.hub.Tell(event, payload); err != nil {
 		f.sent.Forget(machine) // the next change may only be sent against a list known to have been written
 	}
 	s.liveChanged(false)
@@ -547,6 +575,11 @@ func (s *Service) decoratedApart(machine string, mark uint64, opts ...inventoryO
 	if !known {
 		return nil, archiveread.Part{}, false
 	}
+	shown, archived := s.splitArchivedList(machine, list, mark)
+	return shown, archived, true
+}
+
+func (s *Service) splitArchivedList(machine string, list []proto.Session, mark uint64) ([]proto.Session, archiveread.Part) {
 	a, _, err := s.applyArchives(context.Background(), machine, list, mark, true)
 	if err != nil {
 		s.logf("load agent archives: %v", err)
@@ -557,7 +590,7 @@ func (s *Service) decoratedApart(machine string, mark uint64, opts ...inventoryO
 	s.foldSubset(machine, archived.Rows)
 	s.decorateConversationWork(machine, shown)
 	s.decorateConversationWork(machine, archived.Rows)
-	return shown, archived, true
+	return shown, archived
 }
 
 // archivedSent is what was told of a machine's archived rows last (fleet.archived): the record set and listed keys the archive's own rows came from (archiveTail), the reviewers left out, and the node's archived rows by the length and SHA-256 of their JSON. While it is the same, the archive's rows are not made again, let alone told.
@@ -601,12 +634,15 @@ func (s *Service) tellArchived(machine string, part archiveread.Part, hide map[[
 	if f.archived == nil {
 		f.archived = map[string]archivedSent{}
 	}
-	f.archived[machine] = sent
 	s.attachArchivedViews(machine, rows) // Session.view on the archived rows too (fleet_views.go)
-	s.hub.Tell(assistantwire.EventFleetArchived, assistantwire.FleetArchived{
+	if err := s.hub.Tell(assistantwire.EventFleetArchived, assistantwire.FleetArchived{
 		MachineID: wireids.MachineID(machine),
 		Sessions:  rows,
-	})
+	}); err != nil {
+		delete(f.archived, machine)
+		return
+	}
+	f.archived[machine] = sent
 }
 
 // decoratedUnarchived returns a machine's sessions with the unified states, the pending interaction counts, what the assistant says of its conversations, the work and todos.
@@ -620,10 +656,13 @@ func (s *Service) decoratedUnarchivedSnapshot(machine string, useLastGood bool, 
 	if !known {
 		return nil, false, false
 	}
+	return s.decorateSessionSnapshot(machine, list, listComplete, opts...), true, listComplete
+}
+func (s *Service) decorateSessionSnapshot(machine string, list []proto.Session, listComplete bool, opts ...inventoryOption) []proto.Session {
 	if listComplete {
 		opts = append(slices.Clip(opts), completeSessionSnapshot)
 	}
-	return s.decorateInventory(machine, list, true, opts...), true, listComplete
+	return s.decorateInventory(machine, list, true, opts...)
 }
 
 // addHeldRows keeps held messages reachable when their Agent is absent from a complete node list. It only changes the displayed inventory: a real listed row always wins, and the placeholder goes when no message is held for it.
