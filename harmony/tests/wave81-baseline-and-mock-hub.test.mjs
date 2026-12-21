@@ -131,10 +131,11 @@ test('the macOS harness owns its emulator, mock process, reverse port and crash 
   const script = readFileSync(path, 'utf8');
   assert.ok(statSync(path).mode & 0o111);
   execFileSync('/bin/bash', ['-n', path]);
-  assert.match(script, /trap cleanup EXIT[\s\S]*mock_hub\.py[\s\S]*\[Empty\][\s\S]*-bootMode coldboot -noWindow/);
-  assert.match(script, /fport rm [^\n]+[\s\S]*kill "\$mock_pid"[\s\S]*-stop "\$DEVICE_NAME"[\s\S]*\[Empty\]/);
-  assert.match(script, /bootevent\.boot\.completed[\s\S]*faults >"\$run\/before"[\s\S]*rport "tcp:\$MOCK_HUB_PORT" "tcp:\$MOCK_HUB_PORT"/);
+  assert.match(script, /trap cleanup EXIT[\s\S]*mock_hub\.py[\s\S]*\[Empty\][\s\S]*-hdcPort "\$HDC_PORT" -bootMode coldboot -noWindow/);
+  assert.match(script, /fport rm [^\n]+[\s\S]*kill "\$mock_pid"[\s\S]*if \$emulator_owned;[\s\S]*-stop "\$DEVICE_NAME"[\s\S]*kill "\$emulator_pid"[\s\S]*\[Empty\]/);
+  assert.match(script, /EXPECTED_TARGET[\s\S]*bootevent\.boot\.completed[\s\S]*faults >"\$run\/before"[\s\S]*rport "tcp:\$MOCK_HUB_PORT" "tcp:\$MOCK_HUB_PORT"/);
   assert.match(script, /file send [^\n]+[\s\S]*bm install -p "\$remote" -r/);
+  assert.match(script, /'-s', 'timeout', '90000', \*shlex\.split\(args\), '-s', 'mockHubUrl', url/);
   assert.match(script, /'force-stop'[\s\S]*timeout=120[\s\S]*OHOS_REPORT_RESULT:[\s\S]*faults >"\$run\/after"/);
   assert.match(script, /comm -13 "\$run\/before" "\$run\/after"[\s\S]*persona[\s\S]*FAULTLOGGER_CLEAN=true/);
   assert.doesNotMatch(script, /set -\w*x|\?token=|print\(result\.stdout|\beval\b|\/Users\//);

@@ -8,8 +8,8 @@ export LC_ALL=C
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 for arg in "$@"; do
   case "$arg" in
-    MOCK_HUB_PORT=*|DEVICE_NAME=*|MOCK_ENV=*|AA_TEST_ARGS=*|HAP_ROOT=*) export "$arg" ;;
-    *) fail 'Expected a MOCK_HUB_PORT, DEVICE_NAME, MOCK_ENV, AA_TEST_ARGS or HAP_ROOT assignment' ;;
+    MOCK_HUB_PORT=*|HDC_PORT=*|DEVICE_NAME=*|MOCK_ENV=*|AA_TEST_ARGS=*|HAP_ROOT=*) export "$arg" ;;
+    *) fail 'Expected a MOCK_HUB_PORT, HDC_PORT, DEVICE_NAME, MOCK_ENV, AA_TEST_ARGS or HAP_ROOT assignment' ;;
   esac
 done
 
@@ -52,11 +52,34 @@ done
 
 targets() { hdc list targets | tr -d '\r'; }
 [[ $(targets) == '[Empty]' ]] || fail 'Refusing to run: expected hdc list targets to be [Empty]'
+if pgrep -f -- "$INSTANCE_PATH/$DEVICE_NAME" >/dev/null 2>&1; then
+  fail "Refusing to run: emulator instance '$DEVICE_NAME' is already running or starting"
+fi
+if [[ -z ${HDC_PORT:-} ]]; then
+  HDC_PORT=$(python3 -I - <<'PY'
+import socket, sys
+for port in range(15555, 16556):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(('127.0.0.1', port))
+    except OSError:
+        continue
+    finally:
+        s.close()
+    print(port)
+    sys.exit(0)
+sys.exit('No free loopback HDC port found in 15555..16555')
+PY
+  )
+fi
+[[ $HDC_PORT =~ ^[1-9][0-9]{4}$ && $HDC_PORT -ge 10000 && $HDC_PORT -le 16555 ]] || fail 'HDC_PORT must be in 10000..16555'
+EXPECTED_TARGET="127.0.0.1:$HDC_PORT"
 cache="$HOME/.cache/codex-verify/harmony-mock-hub"
 mkdir -p "$cache"
 run=$(mktemp -d "$cache/run.XXXXXX")
 mock_pid=''
 emulator_pid=''
+emulator_owned=false
 TARGET=''
 rport_set=false
 remote="/data/local/tmp/persona-$$.hap"
@@ -77,10 +100,26 @@ cleanup() {
     kill "$mock_pid" 2>/dev/null
     wait "$mock_pid" 2>/dev/null
   fi
-  if [[ -n $emulator_pid ]]; then
-    "$EMULATOR" -stop "$DEVICE_NAME" >/dev/null 2>&1 || status=1
+  if $emulator_owned; then
+    "$EMULATOR" -stop "$DEVICE_NAME" >/dev/null 2>&1 || true
     local end=$((SECONDS + 30))
-    while [[ $(targets) != '[Empty]' && $SECONDS -lt $end ]]; do sleep 1; done
+    while (( SECONDS < end )); do
+      local still_listed=false
+      if [[ $(targets) != '[Empty]' ]]; then still_listed=true; fi
+      local still_alive=false
+      if [[ -n $emulator_pid ]] && kill -0 "$emulator_pid" 2>/dev/null; then still_alive=true; fi
+      if ! $still_listed && ! $still_alive; then break; fi
+      sleep 1
+    done
+    if [[ -n $emulator_pid ]] && kill -0 "$emulator_pid" 2>/dev/null; then
+      kill "$emulator_pid" 2>/dev/null || true
+      wait "$emulator_pid" 2>/dev/null || true
+      sleep 1
+    fi
+    if [[ -n $emulator_pid ]] && kill -0 "$emulator_pid" 2>/dev/null; then
+      printf 'Emulator process %s did not exit during cleanup\n' "$emulator_pid" >&2
+      status=1
+    fi
     if [[ $(targets) == '[Empty]' ]]; then
       printf 'hdc list targets: [Empty]\n'
     else
@@ -122,15 +161,23 @@ PY
 
 [[ $(targets) == '[Empty]' ]] || fail 'Another device connected before boot'
 "$EMULATOR" -start "$DEVICE_NAME" -instancePath "$INSTANCE_PATH" -imageRoot "$IMAGE_ROOT" \
-  -bootMode coldboot -noWindow >/dev/null 2>&1 &
+  -hdcPort "$HDC_PORT" -bootMode coldboot -noWindow >/dev/null 2>&1 &
 emulator_pid=$!
+emulator_owned=true
 end=$((SECONDS + 180))
 while :; do
   (( SECONDS < end )) || fail 'Emulator boot timed out'
+  if ! kill -0 "$emulator_pid" 2>/dev/null; then
+    wait "$emulator_pid" 2>/dev/null || true
+    # Check whether launch exited early without bringing up our target; avoid stopping an unowned instance.
+    if [[ $(targets) != *"$EXPECTED_TARGET"* ]]; then
+      emulator_owned=false
+      fail "Emulator exited before exposing owned target $EXPECTED_TARGET"
+    fi
+  fi
   candidate=$(targets)
-  if [[ $candidate != '[Empty]' ]]; then
-    [[ $candidate =~ ^127\.0\.0\.1:[0-9]+$ ]] || fail 'Expected one loopback emulator target'
-    TARGET=$candidate
+  if printf '%s\n' "$candidate" | grep -Fx -- "$EXPECTED_TARGET" >/dev/null; then
+    TARGET=$EXPECTED_TARGET
     boot=$(hdc -t "$TARGET" shell param get bootevent.boot.completed | tr -d '[:space:]' || true)
     if [[ $boot == true || $boot == 1 ]]; then break; fi
   fi
@@ -166,7 +213,7 @@ import re, shlex, subprocess, sys
 target, bundle, args, url = sys.argv[1:]
 shell = ['hdc', '-t', target, 'shell']
 command = ['aa', 'test', '-b', bundle, '-m', 'entry_test', '-s', 'unittest', 'OpenHarmonyTestRunner',
-           *shlex.split(args), '-s', 'mockHubUrl', url, '-s', 'timeout', '90000']
+           '-s', 'timeout', '90000', *shlex.split(args), '-s', 'mockHubUrl', url]
 for attempt in range(2):
     if attempt:
         subprocess.run(shell + ['aa', 'force-stop', bundle], check=True, timeout=15, stdout=subprocess.DEVNULL)

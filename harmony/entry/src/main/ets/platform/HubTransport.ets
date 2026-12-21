@@ -437,6 +437,8 @@ export class HubTransport {
   private sendQueue: Promise<void> = Promise.resolve();
   private closeCode: number = 0;
   private closeReason: string = '';
+  private awaitingAdmissionRejection: boolean = false;
+  private admissionErrorDelivered: boolean = false;
 
   private readonly access: HubAccess | undefined;
   private readonly credentialOrigin: string;
@@ -1121,7 +1123,18 @@ export class HubTransport {
           try {
             const text = utf8String(message, true);
             const event = JSON.parse(text) as Record<string, Object>;
-            if (this.streamPath === '/api/v1/ws' && event['type'] === 'hello' && this.hubId && event['hub_id'] !== this.hubId) {
+            if (this.awaitingAdmissionRejection) {
+              const code = event && typeof event === 'object' && typeof event['code'] === 'string' ? (event['code'] as string) : '';
+              if (!this.admissionErrorDelivered && event && typeof event === 'object' &&
+                event['type'] === 'error' && hubCompatFromErrorCode(code) !== undefined) {
+                this.admissionErrorDelivered = true;
+                this.messageCallback?.(text);
+                continue;
+              }
+              this.failSocket(new Error('hub_identity_mismatch')); return;
+            }
+            if (this.streamPath === '/api/v1/ws' && event && typeof event === 'object' &&
+              event['type'] === 'hello' && this.hubId && event['hub_id'] !== this.hubId) {
               const missingHubId = !event['hub_id'];
               const minAppBuild = typeof event['min_app_build'] === 'number' ? (event['min_app_build'] as number) : 0;
               // A zero build fails normal admission. On an unidentified hello, wait for the Hub's
@@ -1137,12 +1150,16 @@ export class HubTransport {
               if (!diagnosticHello) {
                 this.failSocket(new Error('hub_identity_mismatch')); return;
               }
+              this.awaitingAdmissionRejection = true;
               if (diagnosticCompat === 'ok') continue;
             }
             this.messageCallback?.(text);
           }
           catch (_) { this.failSocket(new Error('invalid_utf8')); return; }
         } else if (messageOpcode === 2) {
+          if (this.awaitingAdmissionRejection) {
+            this.failSocket(new Error('hub_identity_mismatch')); return;
+          }
           this.binaryCallback?.(toArrayBuffer(message));
         }
       }
