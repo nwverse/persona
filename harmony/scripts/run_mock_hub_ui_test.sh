@@ -9,8 +9,8 @@ export LC_ALL=C
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 for arg in "$@"; do
   case "$arg" in
-    MOCK_HUB_PORT=*|HDC_PORT=*|DEVICE_NAME=*|MOCK_ENV=*|AA_TEST_ARGS=*|HAP_ROOT=*|PULL_SHOTS_DIR=*) export "$arg" ;;
-    *) fail 'Expected a MOCK_HUB_PORT, HDC_PORT, DEVICE_NAME, MOCK_ENV, AA_TEST_ARGS, HAP_ROOT or PULL_SHOTS_DIR assignment' ;;
+    MOCK_HUB_PORT=*|HDC_PORT=*|DEVICE_NAME=*|MOCK_ENV=*|AA_TEST_ARGS=*|HAP_ROOT=*|PULL_SHOTS_DIR=*|BOOT_TIMEOUT_SECONDS=*) export "$arg" ;;
+    *) fail 'Expected a MOCK_HUB_PORT, HDC_PORT, DEVICE_NAME, MOCK_ENV, AA_TEST_ARGS, HAP_ROOT, PULL_SHOTS_DIR or BOOT_TIMEOUT_SECONDS assignment' ;;
   esac
 done
 
@@ -20,6 +20,7 @@ DEVICE_NAME=${DEVICE_NAME:-Mate 90 Pro}
 MOCK_ENV=${MOCK_ENV:-MOCK_TASKS=1}
 AA_TEST_ARGS=${AA_TEST_ARGS:--s mockHubSmoke 1}
 HAP_ROOT=${HAP_ROOT:-$ROOT/harmony/entry/build/default/outputs}
+BOOT_TIMEOUT_SECONDS=${BOOT_TIMEOUT_SECONDS:-180}
 APP_HAP="$HAP_ROOT/default/entry-default-unsigned.hap"
 TEST_HAP="$HAP_ROOT/ohosTest/entry-ohosTest-unsigned.hap"
 DEVECO=${DEVECO_HOME:-/Applications/DevEco-Studio.app/Contents}
@@ -30,6 +31,7 @@ BUNDLE=com.example.persona.harmony
 BASE_URL="http://127.0.0.1:$MOCK_HUB_PORT"
 
 [[ $MOCK_HUB_PORT =~ ^[1-9][0-9]{0,4}$ && $MOCK_HUB_PORT -le 65535 ]] || fail 'Invalid mock Hub port'
+[[ $BOOT_TIMEOUT_SECONDS =~ ^[1-9][0-9]{1,2}$ && $BOOT_TIMEOUT_SECONDS -ge 60 && $BOOT_TIMEOUT_SECONDS -le 600 ]] || fail 'BOOT_TIMEOUT_SECONDS must be in 60..600'
 [[ -f $APP_HAP && -f $TEST_HAP ]] || fail 'Build both default and ohosTest debug HAPs first'
 [[ -x $EMULATOR ]] || fail 'Set EMULATOR to the DevEco Emulator executable'
 # Use the device's configured system image, which can be outside the SDK installation.
@@ -193,7 +195,7 @@ PY
 "$EMULATOR" -start "$DEVICE_NAME" -instancePath "$INSTANCE_PATH" -imageRoot "$IMAGE_ROOT" \
   -hdcPort "$HDC_PORT" -bootMode coldboot -noWindow >/dev/null 2>&1 &
 emulator_pid=$!
-end=$((SECONDS + 180))
+end=$((SECONDS + BOOT_TIMEOUT_SECONDS))
 while :; do
   (( SECONDS < end )) || fail 'Emulator boot timed out'
   if [[ -n $emulator_pid ]] && ! kill -0 "$emulator_pid" 2>/dev/null; then
