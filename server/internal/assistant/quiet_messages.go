@@ -179,26 +179,25 @@ func (s *Service) daemonAlertNode(ctx context.Context, machine string, in assist
 func (s *Service) resolveDaemonAlertTarget(ctx context.Context, id, preferred string, cfg Settings) daemonalert.Target {
 	machine, c, ok := s.findQuietTargetSession(ctx, id, cmp.Or(preferred, cfg.mainRouteMachine()))
 	t := daemonalert.Target{
-		ID: id, Machine: machine, MainID: cfg.Main, Allowed: daemonalert.NormalizeTargets(cfg.DaemonAlertTargets),
+		ID: id, Machine: machine, MainID: cfg.Main, Allowed: daemonalert.NormalizeTargets(cfg.DaemonAlertTargets), SpaceKnown: true,
 	}
 	if !ok || machine == "" {
 		return t
 	}
-	t.Found = true
-	t.Assistant, t.Pane = c.Assistant, c.PaneID != ""
+	t.Found, t.Assistant, t.Pane = true, c.Assistant, c.PaneID != ""
 	t.Deleted, t.Archived = c.IsDeleted(), c.Archived || s.isArchived(id)
 	if _, guest, err := s.guestOf(ctx, machine, id); err != nil || guest {
 		t.Guest = true
 	}
-	t.Background, t.Room, t.Aside = s.isBackgroundSession(ctx, id), s.isRoom(id), s.isAside(ctx, id)
-	t.PlaceholderInactive = c.LogicalPlaceholder && !s.logicalHistory().IsZeroTurnPlaceholderConversation(ctx, machine, id)
+	t.Background, t.Room, t.Aside, t.PlaceholderInactive = s.isBackgroundSession(ctx, id), s.isRoom(id), s.isAside(ctx, id), c.LogicalPlaceholder && !s.logicalHistory().IsZeroTurnPlaceholderConversation(ctx, machine, id)
 	if d, known, loaded := s.directionSnapshot(ctx, id); loaded && known && d.Outside != nil {
 		t.Outside = true
 	}
-	// JobRoute applies the active direction, non-Space and private-seat rules from the same supervision state the
-	// other orchestration paths use. An unknown or background seat yields directionAllowed=false (fail closed).
-	_, _, private, directionAllowed := s.JobRoute(ctx, id)
-	t.SpaceKnown, t.Space, t.DirectionSupervisor = true, private, directionAllowed
+	seat, active := s.activeSupervisor(ctx, id)
+	if active {
+		t.DirectionSupervisor = seat.IsDirection() && seat.Space == ""
+		t.Space = seat.IsSpace() || seat.Space != ""
+	}
 	return t
 }
 

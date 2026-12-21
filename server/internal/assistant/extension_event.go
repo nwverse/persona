@@ -248,7 +248,7 @@ func (s *Service) queueObservedEvent(machine, to string, msg relayMsg, directFai
 			targetLabel = "conversation " + to
 		}
 		limit := opts.queueMost
-		who := msg.From + " already has " + strconv.Itoa(limit) + " events"
+		who := msg.From + " already has " + strconv.Itoa(limit) + " events waiting"
 		if opts.countFrom == "" {
 			who = "at most " + strconv.Itoa(limit) + " daemon alerts may wait"
 		}
