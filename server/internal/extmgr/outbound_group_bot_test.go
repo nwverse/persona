@@ -63,6 +63,7 @@ func TestOutboundGroupBotPreparedDelivery(t *testing.T) {
 	for _, mode := range []string{"group", "topic"} {
 		t.Run(mode, func(t *testing.T) {
 			h, platform, p := groupBotManager(t)
+			h.connectors = nil // even a manager with no connector registry can have a paired bot
 			platform.chatMode(p.Target, mode)
 			h.cfg.Inbox.Visibility = &assistantwire.InboxVisibilityConfig{DirectChats: true}
 			if mode == "topic" {
@@ -224,6 +225,13 @@ func TestOutboundGroupBotIsolation(t *testing.T) {
 	if got, err := h.outboundPrepare(t.Context(), p); err != nil || len(got.Options) > 0 || platform.total() != before {
 		t.Fatalf("enabled CLI refusal bypassed: %+v %v", got, err)
 	}
+	if got, err := h.outboundSend(t.Context(), send); err != nil || got.Outcome != connectorwire.OutboundOutcomeUnavailable || platform.total() != before {
+		t.Fatalf("old choice survived enabling the CLI: %+v %v", got, err)
+	}
+	if err := h.connectors.SetEnabled("larkcli", false); err != nil {
+		t.Fatal(err)
+	}
+	send = prepareGroupSend(t, h, p)
 	for _, change := range []func(*assistantwire.InboxOutboundSendParams){
 		func(s *assistantwire.InboxOutboundSendParams) { s.OptionKey += "x" },
 		func(s *assistantwire.InboxOutboundSendParams) { s.Target = "oc_other" },
@@ -238,10 +246,6 @@ func TestOutboundGroupBotIsolation(t *testing.T) {
 			t.Fatalf("accepted changed route: %+v", other)
 		}
 	}
-	if err := h.connectors.SetEnabled("larkcli", false); err != nil {
-		t.Fatal(err)
-	}
-	prepareGroupSend(t, h, p)
 	if platform.posts() != 0 || user.sendCalls.Load() != 0 || cli.sendCalls.Load() != 0 {
 		t.Fatal("unexpected write or sender switch")
 	}

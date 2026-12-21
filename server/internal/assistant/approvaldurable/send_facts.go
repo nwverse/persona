@@ -1162,7 +1162,7 @@ func (c *Component) ExecuteAuditedSend(
 		// A group bot can lose membership between prepare and dispatch.
 		// Only a settled, pre-transport refusal may return to owner review.
 		if settled.releaseSendClaim && (req.kind == "user_direct" ||
-			req.kind == "standing_authorization" && settled.auditOutcome == string(connectorwire.SendFactOutcomeUnavailable) &&
+			transitioned && req.kind == "standing_authorization" && settled.auditOutcome == string(connectorwire.SendFactOutcomeUnavailable) &&
 				outboundvoice.IsGroupBotKey(proto.SenderKey(req.selectedSender))) {
 			state = ""
 		} else {

@@ -44,7 +44,10 @@ func StandingBotOption(opts []assistantwire.InboxOutboundOption, target, grantTa
 		}
 		return nil
 	}
-	o, _ := CompositeBotOption(opts, target)
+	o, scopeOK := CompositeBotOption(opts, target)
+	if !scopeOK {
+		return nil
+	}
 	return o
 }
 

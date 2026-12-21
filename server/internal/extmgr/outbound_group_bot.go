@@ -19,6 +19,11 @@ import (
 // A connection, a pairing and the owner's opt-in are all necessary. Do not
 // hold the settings lock over the network reads or the actual write.
 func (h *Manager) groupBotSnapshot(chat string) (botport.Client, string) {
+	// A late approval cannot retain a fallback that a fresh prepare would
+	// no longer offer. Do not redirect its payload to the newly enabled CLI.
+	if h.connectors.Get("larkcli") != nil && h.connectors.Enabled("larkcli") {
+		return nil, ""
+	}
 	if h.cfg == nil || !botport.Available(h.modules()) || h.drQuarantined() ||
 		outboundvoice.TargetExcludedByVisibility(h.cfg.Inbox.Visibility, "larkcli", "lark", chat, chat, chat, connectorwire.OutboundChatScopeGroup) {
 		return nil, ""
