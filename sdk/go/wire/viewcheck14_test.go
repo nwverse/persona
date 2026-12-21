@@ -559,18 +559,18 @@ func TestV14ExprStringOutputBoundsAndPercentOverflow(t *testing.T) {
 
 func TestV14ExprNumericTruthinessNormalizationAndArrayIndex(t *testing.T) {
 	model := map[string]any{
-		"int_nonzero":    5,
-		"int_zero":       0,
-		"int64_nonzero":  int64(7),
-		"int64_zero":     int64(0),
-		"num_nonzero":    json.Number("3"),
-		"num_zero":       json.Number("0"),
-		"num_overflow":   json.Number("1e999"),
-		"nums":           []any{json.Number("5"), json.Number("0"), json.Number("1e999")},
-		"arr":            []any{"a", "b", "c"},
-		"idx_int":        1,
-		"idx_int64":      int64(2),
-		"idx_num":        json.Number("1"),
+		"int_nonzero":     5,
+		"int_zero":        0,
+		"int64_nonzero":   int64(7),
+		"int64_zero":      int64(0),
+		"num_nonzero":     json.Number("3"),
+		"num_zero":        json.Number("0"),
+		"num_overflow":    json.Number("1e999"),
+		"nums":            []any{json.Number("5"), json.Number("0"), json.Number("1e999")},
+		"arr":             []any{"a", "b", "c"},
+		"idx_int":         1,
+		"idx_int64":       int64(2),
+		"idx_num":         json.Number("1"),
 		"lookup_overflow": map[string]any{"big": json.Number("1e999")},
 	}
 	tests := []struct {
