@@ -140,8 +140,8 @@ func TestSubmissionPendingClientIDAndPaginationBounds(t *testing.T) {
 			return json.Unmarshal([]byte(`{"data":[],"nextCursor":"stuck"}`), result)
 		}
 		found, err := SubmissionPending(t.Context(), call, "thread", "wanted")
-		if found || err == nil || errors.Is(err, errLoop) || pages != 2 {
-			t.Fatalf("repeated cursor = (%v, %v) after %d pages, want (false, bounded error) after 2 pages", found, err, pages)
+		if found || !errors.Is(err, ErrQueuePaginationIncomplete) || errors.Is(err, errLoop) || pages != 2 {
+			t.Fatalf("repeated cursor = (%v, %v) after %d pages, want (false, ErrQueuePaginationIncomplete) after 2 pages", found, err, pages)
 		}
 	})
 
@@ -160,8 +160,8 @@ func TestSubmissionPendingClientIDAndPaginationBounds(t *testing.T) {
 			return json.Unmarshal([]byte(reply), result)
 		}
 		found, err := SubmissionPending(t.Context(), call, "thread", "wanted")
-		if found || err == nil || errors.Is(err, errLoop) || pages != codexQueueMaxPages {
-			t.Fatalf("page limit = (%v, %v) after %d pages, want (false, limit error) after %d pages",
+		if found || !errors.Is(err, ErrQueuePaginationIncomplete) || errors.Is(err, errLoop) || pages != codexQueueMaxPages {
+			t.Fatalf("page limit = (%v, %v) after %d pages, want (false, ErrQueuePaginationIncomplete) after %d pages",
 				found, err, pages, codexQueueMaxPages)
 		}
 	})
