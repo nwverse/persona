@@ -147,3 +147,30 @@ test('stale inspectToken does not roll back a newer registered token', async () 
   assert.deepEqual(changes, [{ registered: true, token: 'tok-new' }]);
   pk.shutdown();
 });
+
+test('read-only inspectToken during in-flight registerWithHub does not abort registration', async () => {
+  globalThis.__pkTestHooks.reset();
+  const pk = new NativePushKit();
+  const changes = [];
+  let resolveReg;
+  const regGate = new Promise((r) => { resolveReg = r; });
+
+  await pk.initialize({}, {
+    onRegistrationChange: (registered, token) => changes.push({ registered, token })
+  });
+  changes.length = 0;
+
+  const regPromise = pk.registerWithHub(async () => await regGate);
+
+  // Opening Diagnostics while registerWithHub is awaiting the Hub response must not cancel it.
+  await pk.inspectToken();
+
+  resolveReg(true);
+  const ok = await regPromise;
+
+  assert.equal(ok, true, 'read-only inspectToken must not abort in-flight registerWithHub');
+  assert.equal(pk.registered, true);
+  assert.equal(pk.status, 'registered');
+  assert.deepEqual(changes, [{ registered: true, token: 'tok-1' }]);
+  pk.shutdown();
+});

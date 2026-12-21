@@ -225,7 +225,7 @@ export class NativePushKit {
    * never forwards the raw token to Hub and never logs it.
    */
   async inspectToken(): Promise<PushKitDiagnosticsSnapshot> {
-    const seq = ++this.tokenSeq;
+    const seq = this.tokenSeq;
     this.lastCheckedAtMs = Date.now();
     try {
       const raw = await pushService.getToken();
@@ -240,6 +240,7 @@ export class NativePushKit {
           this.status = this.registered ? 'registered' : 'token_ready';
         }
       } else if (next !== this.token) {
+        this.tokenSeq++;
         const wasRegistered = this.registered;
         this.token = next;
         this.registered = false;
