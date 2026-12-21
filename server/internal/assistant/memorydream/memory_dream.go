@@ -207,7 +207,7 @@ func (c *Component) memoryDreamLeaders(ctx context.Context, b Binding, machine, 
 		// Validate the live session row before reading its transcript: a space conversation (Health included) must
 		// never flow into the shared regular dreaming note, and an unknown row fails closed.
 		row, ok := c.host.Session(ctx, leader.machine, leader.session)
-		if !leaderLiveSessionAllowed(row, ok) {
+		if !c.leaderSpaceEligible(ctx, row, ok) {
 			continue
 		}
 		eligible = append(eligible, leader)
@@ -222,16 +222,31 @@ func (c *Component) memoryDreamLeaders(ctx context.Context, b Binding, machine, 
 		if ctx.Err() != nil {
 			return
 		}
-		p := preferencesWithEvidenceGate(st, dh).WithProgressKey(LeaderProgressKey(leader.session))
+		p := preferencesWithEvidenceGate(st, dh).
+			WithProgressKey(LeaderProgressKey(leader.session)).
+			WithScope(progressScopeLeader)
 		p.Run(ctx, machine, leader.session, cwd, c.host.ManagerID())
 	}
 }
 
-// leaderLiveSessionAllowed is the fail-closed space gate for a leader seat: only a known session whose working space
-// is empty (the regular assistant space) is eligible. Health and every other space, including a session started in a
-// space subdirectory, are excluded. runSpace is the subdirectory-aware predicate the health and owner-word paths use.
-func leaderLiveSessionAllowed(row proto.Session, ok bool) bool {
-	return ok && runSpace(row) == ""
+// leaderSpaceEligible is the fail-closed space gate for a leader seat. It requires a live row whose subdirectory-aware
+// working space is empty (Health and every other space, including a space subdirectory, excluded), and then asks the
+// authoritative ConversationRowSpace resolution to positively confirm the regular space as known and empty. The second
+// check closes the unresolved logical-placeholder case: fleetSessionRow can return ok=true with empty Space/Cwd when
+// LogicalRowSpace cannot establish the segment's space, where runSpace alone would admit an unresolved possibly-private
+// leader into the shared regular note. This mirrors the known-and-empty predicate filterMemoryDreamSources applies.
+func (c *Component) leaderSpaceEligible(ctx context.Context, row proto.Session, ok bool) bool {
+	if !ok || runSpace(row) != "" {
+		return false
+	}
+	space, known := c.host.ConversationRowSpace(ctx, row)
+	return leaderSpaceAllowed(row, true, space, known)
+}
+
+// leaderSpaceAllowed is the pure predicate behind leaderSpaceEligible. The row-level runSpace check and the
+// authoritative resolution must both name the regular space; an unknown authoritative space fails closed.
+func leaderSpaceAllowed(row proto.Session, rowOK bool, authoritativeSpace string, spaceKnown bool) bool {
+	return rowOK && runSpace(row) == "" && spaceKnown && authoritativeSpace == ""
 }
 
 // pickLeaderPasses walks targets in stable order and returns at most limit targets for which probe is true. Probe
@@ -282,14 +297,40 @@ func (c *Component) leaderHasNewInput(ctx context.Context, dh dreamHost, st Stor
 }
 
 // checkpointKeyForRun returns the watermark setting a finished run checkpoints to. The main chat keeps the legacy
-// ProgressKey; a run whose progress names another session (a direction leader) uses that session's own key, so recovery
-// of an interrupted leader run never overwrites the main chat's checkpoint.
+// ProgressKey; a direction-leader run uses that session's own key, so recovery of an interrupted leader run never
+// overwrites the main chat's checkpoint. The persisted Scope decides first; only pre-Scope legacy intents fall back to
+// the session-vs-current-main heuristic.
 func checkpointKeyForRun(run Run, main string) string {
-	if run.Change != nil && run.Change.Progress != nil && run.Change.Progress.Session != "" &&
-		run.Change.Progress.Session != main {
+	if run.Change != nil && run.Change.Progress != nil && recoveryLeaderScope(run.Change.Progress, main) &&
+		run.Change.Progress.Session != "" {
 		return LeaderProgressKey(run.Change.Progress.Session)
 	}
 	return ProgressKey
+}
+
+// recoveryLeaderScope reports whether a recovered progress record belongs to a direction leader for checkpoint-key
+// routing. New intents carry an explicit Scope; legacy intents (Scope empty) keep the session-vs-main heuristic.
+func recoveryLeaderScope(progress *Progress, currentMain string) bool {
+	if progress == nil {
+		return false
+	}
+	switch progress.Scope {
+	case progressScopeLeader:
+		return true
+	case progressScopeMain:
+		return false
+	default:
+		return progress.Session != "" && progress.Session != currentMain
+	}
+}
+
+// explicitLeaderScope is the strict scope signal used to exempt a recovery from the main-chat drift safeguard. Only a
+// record that explicitly says leader qualifies: an explicit main scope and every pre-Scope legacy intent stay under
+// the drift protection. A legacy record whose session differs from the rotated current main is indistinguishable from a
+// rotated-away main run, so failing toward the main safeguard is the privacy-safe choice (at most one upgrade-window
+// leader recovery is canceled and retried on its next daily pass; a stale full write to the shared note is not).
+func explicitLeaderScope(progress *Progress) bool {
+	return progress != nil && progress.Scope == progressScopeLeader
 }
 
 // dreamLeaderBasicEligible applies the cheap seat-level filters: non-empty, not the main chat, hosted on the
@@ -444,13 +485,20 @@ func (c *Component) memoryDreamOutcome(ctx context.Context, run Run) (memoryDrea
 	}
 	b := c.host.Binding(ctx)
 	progress := change.Progress
-	// Same scope heuristic as checkpointKeyForRun: a progress session other than the current main is a leader run.
-	isLeaderScope := progress != nil && progress.Session != "" && progress.Session != b.main
+	progressMachine, progressSession := "", ""
+	if progress != nil {
+		progressMachine, progressSession = progress.Machine, progress.Session
+	}
+	// Only an explicitly persisted leader scope is exempt from the main-drift safeguard. New intents carry Scope;
+	// pre-Scope intents stay under the drift guard because a rotated-away main is indistinguishable from a legacy
+	// leader by session alone.
+	isLeaderScope := explicitLeaderScope(progress)
+	mainDrift := progress != nil && b.main != progressSession
 	resumeOnly := recoveryResumeOnly(
 		time.Since(run.StartedAt) >= 5*time.Minute,
-		progress != nil && b.main != progress.Session,
-		!c.memoryDreamCanCommit(ctx, b, progress.Machine),
-		c.host.SessionBusy(ctx, progress.Machine, progress.Session),
+		mainDrift,
+		!c.memoryDreamCanCommit(ctx, b, progressMachine),
+		c.host.SessionBusy(ctx, progressMachine, progressSession),
 		isLeaderScope,
 	)
 	pStore, hasProv := provenance.StoreOf(c.host.Store())

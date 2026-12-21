@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,7 +35,9 @@ func TestPreferencesUsesPerScopeProgressKey(t *testing.T) {
 	h := &preferencesTestHost{page: Page{Items: []proto.Item{
 		{Seq: 3, Role: "user", Kind: proto.KindText, Text: "Leader correction"},
 	}}}
-	p := PreferencesOn(store, h).WithProgressKey(LeaderProgressKey("leader-1"))
+	p := PreferencesOn(store, h).
+		WithProgressKey(LeaderProgressKey("leader-1")).
+		WithScope(progressScopeLeader)
 	p.Run(t.Context(), "server", "leader-1", "/home/example", "default")
 
 	var mainGot Progress
@@ -47,8 +51,8 @@ func TestPreferencesUsesPerScopeProgressKey(t *testing.T) {
 	if ok, err := store.Setting(t.Context(), LeaderProgressKey("leader-1"), &leaderGot); err != nil || !ok {
 		t.Fatalf("read leader progress: ok=%v err=%v", ok, err)
 	}
-	if leaderGot.Seq != 3 || leaderGot.Session != "leader-1" {
-		t.Fatalf("leader checkpoint = %+v, want seq 3 session leader-1", leaderGot)
+	if leaderGot.Seq != 3 || leaderGot.Session != "leader-1" || leaderGot.Scope != progressScopeLeader {
+		t.Fatalf("leader checkpoint = %+v, want seq 3 session leader-1 scope %q", leaderGot, progressScopeLeader)
 	}
 	if h.generated != 1 {
 		t.Fatalf("leader pass should call the model once, got %d", h.generated)
@@ -78,23 +82,52 @@ func TestSelectDreamLeadersFiltersAndCaps(t *testing.T) {
 	}
 }
 
-func TestLeaderLiveSessionSpaceGateFailClosed(t *testing.T) {
-	if !leaderLiveSessionAllowed(proto.Session{SessionID: "dir-1", Space: ""}, true) {
+func TestLeaderSpaceGateFailClosed(t *testing.T) {
+	// A regular row that the authoritative space resolution positively confirms as known and empty is admitted.
+	if !leaderSpaceAllowed(proto.Session{SessionID: "dir-1", Space: ""}, true, "", true) {
 		t.Fatal("regular-space known row must be allowed")
 	}
 	cases := map[string]struct {
-		row proto.Session
-		ok  bool
+		row           proto.Session
+		rowOK         bool
+		authoritative string
+		spaceKnown    bool
 	}{
-		"unknown row":    {proto.Session{}, false},
-		"health space":   {proto.Session{SessionID: "h", Space: "health"}, true},
-		"other space":    {proto.Session{SessionID: "sp", Space: "project-x"}, true},
-		"health via cwd": {proto.Session{SessionID: "h2", Cwd: "/home/u/.persona/health"}, true},
+		"unknown live row":               {proto.Session{}, false, "", false},
+		"unresolved logical placeholder": {proto.Session{SessionID: "logical-1"}, true, "", false},
+		"authoritative space unknown":    {proto.Session{SessionID: "logical-2"}, true, "", false},
+		"authoritative names a space":    {proto.Session{SessionID: "logical-3"}, true, "project-x", true},
+		"health space":                   {proto.Session{SessionID: "h", Space: "health"}, true, "health", true},
+		"other space":                    {proto.Session{SessionID: "sp", Space: "project-x"}, true, "project-x", true},
+		"health via cwd":                 {proto.Session{SessionID: "h2", Cwd: "/home/u/.persona/health"}, true, "health", true},
 	}
 	for name, tc := range cases {
-		if leaderLiveSessionAllowed(tc.row, tc.ok) {
+		if leaderSpaceAllowed(tc.row, tc.rowOK, tc.authoritative, tc.spaceKnown) {
 			t.Fatalf("%s must be excluded fail closed", name)
 		}
+	}
+}
+
+// TestLeaderSpaceEligibleRequiresAuthoritativeKnownSpace pins the P1 root cause: a logical placeholder whose physical
+// segment is unavailable can come back ok=true with empty Space/Cwd from the node row, so runSpace alone is empty; the
+// component must still ask ConversationRowSpace and reject known=false.
+func TestLeaderSpaceEligibleRequiresAuthoritativeKnownSpace(t *testing.T) {
+	base := platformtest.NewBase(t)
+	h := &fakeHost{FakeBase: base, rowSpace: "", rowSpaceKnown: false}
+	comp := New(h)
+	row := proto.Session{SessionID: "logical-unresolved"}
+	if comp.leaderSpaceEligible(t.Context(), row, true) {
+		t.Fatal("unresolved authoritative space must be rejected even though the row has empty Space/Cwd")
+	}
+
+	h.rowSpace, h.rowSpaceKnown = "", true
+	if !comp.leaderSpaceEligible(t.Context(), proto.Session{SessionID: "regular"}, true) {
+		t.Fatal("authoritatively known empty space must be admitted")
+	}
+
+	h.rowSpace, h.rowSpaceKnown = "health", true
+	if comp.leaderSpaceEligible(t.Context(), proto.Session{SessionID: "health-row", Space: "health"}, true) {
+		t.Fatal("health space must be rejected")
 	}
 }
 
@@ -138,6 +171,127 @@ func TestRecoveryResumeOnlyKeepsLeaderWritesFull(t *testing.T) {
 	}
 	if recoveryResumeOnly(false, false, false, false, true) {
 		t.Fatal("fresh committable leader run should apply in full")
+	}
+}
+
+func TestRecoveryLeaderScopeUsesPersistedScope(t *testing.T) {
+	// checkpoint-key routing: an explicit leader scope stays a leader even if the binding's current main has rotated.
+	if !recoveryLeaderScope(&Progress{Scope: progressScopeLeader, Session: "old-main"}, "new-main") {
+		t.Fatal("persisted leader scope must be recognized independently of the current main")
+	}
+	// An explicit main scope is never promoted to leader just because the owner rotated main.
+	if recoveryLeaderScope(&Progress{Scope: progressScopeMain, Session: "old-main"}, "new-main") {
+		t.Fatal("persisted main scope must remain main after a main rotation")
+	}
+	// Legacy records without Scope keep the session-vs-main heuristic for checkpoint routing.
+	if !recoveryLeaderScope(&Progress{Session: "leader-1"}, "main") {
+		t.Fatal("legacy session differing from main must be treated as leader for key routing")
+	}
+	if recoveryLeaderScope(&Progress{Session: "main"}, "main") {
+		t.Fatal("legacy session equal to main must stay main")
+	}
+	if recoveryLeaderScope(nil, "main") {
+		t.Fatal("nil progress must fail toward main protection")
+	}
+
+	// The drift exemption is strict: only an explicit leader scope qualifies. Legacy and explicit-main records stay
+	// under the main-drift safeguard even when their session differs from the current main.
+	if !explicitLeaderScope(&Progress{Scope: progressScopeLeader}) {
+		t.Fatal("explicit leader scope must exempt drift")
+	}
+	for name, p := range map[string]*Progress{
+		"explicit main":   {Scope: progressScopeMain, Session: "old-main"},
+		"legacy no scope": {Session: "old-main"},
+		"nil":             nil,
+	} {
+		if explicitLeaderScope(p) {
+			t.Fatalf("%s must not qualify for the leader drift exemption", name)
+		}
+	}
+
+	// checkpointKeyForRun honors the persisted main scope even under a rotated binding main.
+	rotatedMain := Run{Change: &Change{Progress: &Progress{Scope: progressScopeMain, Session: "old-main"}}}
+	if got := checkpointKeyForRun(rotatedMain, "new-main"); got != ProgressKey {
+		t.Fatalf("rotated main run must checkpoint to the main key, got %q", got)
+	}
+	leader := Run{Change: &Change{Progress: &Progress{Scope: progressScopeLeader, Session: "leader-9"}}}
+	if got := checkpointKeyForRun(leader, "new-main"); got != LeaderProgressKey("leader-9") {
+		t.Fatalf("leader run must checkpoint to its own key, got %q", got)
+	}
+}
+
+// TestMemoryDreamOutcomeMainRotationKeepsDriftSafeguard is the P2 end-to-end regression: an interrupted main preference
+// run whose progress session is the old main while the binding now names a rotated main must still be recovered
+// resume-only (no fresh full write), whereas an explicitly scoped leader run is recovered in full.
+func TestMemoryDreamOutcomeMainRotationKeepsDriftSafeguard(t *testing.T) {
+	base := platformtest.NewBase(t)
+	fh := &fakeHost{FakeBase: base, idle: true, binding: NewBinding("server", "new-main", true, func(context.Context) string {
+		return "server"
+	})}
+	var resumeOnlySeen []bool
+	fh.HandleCalls(func(_ context.Context, _, _ string, params any) (any, error) {
+		m := params.(map[string]any)
+		resumeOnlySeen = append(resumeOnlySeen, m["resume_only"] == true)
+		return WriteResult{State: Applied}, nil
+	})
+	comp := New(fh)
+
+	mainRun := Run{
+		ID:        "main-rotated",
+		Kind:      assistantwire.MemoryDreamKindPreferences,
+		StartedAt: time.Now(),
+		Change: &Change{
+			Before:   "before",
+			After:    "after",
+			Cwd:      "/home/me",
+			Progress: &Progress{Scope: progressScopeMain, Machine: "server", Session: "old-main"},
+		},
+	}
+	if _, _, err := comp.memoryDreamOutcome(t.Context(), mainRun); err != nil {
+		t.Fatal(err)
+	}
+	if len(resumeOnlySeen) != 1 || !resumeOnlySeen[0] {
+		t.Fatalf("rotated main run must apply resume_only=true, got %v", resumeOnlySeen)
+	}
+
+	resumeOnlySeen = nil
+	leaderRun := Run{
+		ID:        "leader-scoped",
+		Kind:      assistantwire.MemoryDreamKindPreferences,
+		StartedAt: time.Now(),
+		Change: &Change{
+			Before:   "before",
+			After:    "after",
+			Cwd:      "/home/me",
+			Progress: &Progress{Scope: progressScopeLeader, Machine: "server", Session: "leader-1"},
+		},
+	}
+	if _, _, err := comp.memoryDreamOutcome(t.Context(), leaderRun); err != nil {
+		t.Fatal(err)
+	}
+	if len(resumeOnlySeen) != 1 || resumeOnlySeen[0] {
+		t.Fatalf("explicit leader run must apply resume_only=false (full write), got %v", resumeOnlySeen)
+	}
+
+	// A pre-Scope intent whose session differs from the rotated current main is ambiguous between a rotated-away main
+	// run and a legacy leader; it must stay resume-only (fail toward the main drift safeguard).
+	resumeOnlySeen = nil
+	legacyRun := Run{
+		ID:        "legacy-ambiguous",
+		Kind:      assistantwire.MemoryDreamKindPreferences,
+		StartedAt: time.Now(),
+		Change: &Change{
+			Before:   "before",
+			After:    "after",
+			Cwd:      "/home/me",
+			Progress: &Progress{Machine: "server", Session: "old-main"},
+		},
+	}
+	if _, _, err := comp.memoryDreamOutcome(t.Context(), legacyRun); err != nil {
+		t.Fatal(err)
+	}
+	if len(resumeOnlySeen) != 1 || !resumeOnlySeen[0] {
+		t.Fatalf("legacy ambiguous run must stay resume_only=true under drift, got %v", resumeOnlySeen)
 	}
 }
 
