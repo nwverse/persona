@@ -86,13 +86,17 @@ def credentials() -> dict:
     """ASC_* for asc, from the environment first, then the config. Exits naming whatever is missing."""
     store = {}
     if os.path.exists(persona_config.path()):
-        store = persona_config.load().get("app_store", {})
+        raw_store = persona_config.load().get("app_store")
+        if isinstance(raw_store, dict):
+            store = raw_store
+    key_path = os.environ.get("ASC_PRIVATE_KEY_PATH") or os.environ.get("ASC_KEY_PATH") or store.get("key_path") or ""
+    raw_app_id = store.get("app_id")
+    app_id = os.environ.get("ASC_APP_ID") or ("" if raw_app_id is None else str(raw_app_id))
     out = {
-        "ASC_KEY_ID": os.environ.get("ASC_KEY_ID") or store.get("key_id", ""),
-        "ASC_ISSUER_ID": os.environ.get("ASC_ISSUER_ID") or store.get("issuer_id", ""),
-        "ASC_PRIVATE_KEY_PATH": os.path.expanduser(
-            os.environ.get("ASC_PRIVATE_KEY_PATH") or os.environ.get("ASC_KEY_PATH") or store.get("key_path", "")),
-        "ASC_APP_ID": os.environ.get("ASC_APP_ID") or str(store.get("app_id", "")),
+        "ASC_KEY_ID": os.environ.get("ASC_KEY_ID") or store.get("key_id") or "",
+        "ASC_ISSUER_ID": os.environ.get("ASC_ISSUER_ID") or store.get("issuer_id") or "",
+        "ASC_PRIVATE_KEY_PATH": os.path.expanduser(key_path),
+        "ASC_APP_ID": app_id,
     }
     names = {"ASC_KEY_ID": "key_id", "ASC_ISSUER_ID": "issuer_id", "ASC_PRIVATE_KEY_PATH": "key_path"}
     missing = [f"{env} (app_store.{key})" for env, key in names.items() if not out[env]]
