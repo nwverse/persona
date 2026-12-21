@@ -159,6 +159,29 @@ test('normal initialization finishing under a mock replays sync and pending rout
  ability.onDestroy();
 });
 
+test('background mock exit preserves both the deferred startup notification and the exit notification in order', async () => {
+ reset(); state.ready = false;
+ let release; state.init = new Promise(resolve => release = resolve);
+ const ability = new EntryAbility();
+ const startup = { session: 'startup-bg' };
+ const exitTarget = { session: 'exit-bg' };
+ ability.onCreate({ action: 'persona.notification.OPEN', parameters: startup }, {});
+ ability.onNewWant(mockWant, {});
+ ability.onBackground();
+ state.ready = true; release(); await turn();
+ assert.deepEqual(state.notifications, []);
+ ability.onNewWant({ action: 'persona.notification.OPEN', parameters: exitTarget }, {});
+ await turn();
+ assert.deepEqual(state.notifications, []);
+ ability.onForeground();
+ await turn();
+ assert.deepEqual(state.notifications, [startup, exitTarget]);
+ ability.onForeground();
+ await turn();
+ assert.deepEqual(state.notifications, [startup, exitTarget]);
+ ability.onDestroy();
+});
+
 test('mock configuration changes announce only the active locale and cannot continue a paired session', async () => {
  reset(); state.profile = { id: 'hub', manager: 'personal' };
  const ability = new EntryAbility();

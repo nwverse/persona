@@ -154,10 +154,10 @@ test('aa suite selection enters only the requested Hypium suite through TestAbil
   assert.doesNotMatch(read('../entry/src/ohosTest/ets/test/List.test.ets'), /mockHubSuite|mockHubSmoke|PlanOwnerConfirmE2E/);
 });
 
-test('an explicit mockPlanMode must match the permission preview and cannot fall back to auto-detection', () => {
+test('an explicit mockPlanMode is required, must match the permission preview, and cannot fall back to auto-detection', () => {
   for (const confirmable of [true, false]) {
     args['-s mockPlanMode'] = '';
-    assertMockPlanMode(confirmable);
+    assert.throws(() => assertMockPlanMode(confirmable), /Expected -s mockPlanMode/);
     args['-s mockPlanMode'] = confirmable ? 'confirmable' : 'plain';
     assertMockPlanMode(confirmable);
     assert.throws(() => assertMockPlanMode(!confirmable), /contradicts mockPlanMode/);

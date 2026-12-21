@@ -14,7 +14,7 @@ const PERMISSION_STARTS = '/mock/plan-unverified/starts';
 
 export function assertMockPlanMode(confirmable: boolean): void {
   const mode = fixtureArgument('mockPlanMode');
-  if (!mode) return;
+  if (!mode) throw new Error('Expected -s mockPlanMode confirmable|plain');
   if (mode !== 'confirmable' && mode !== 'plain') throw new Error('Unsupported mockPlanMode');
   if ((mode === 'confirmable') !== confirmable) throw new Error('Permission preview contradicts mockPlanMode: ' + mode);
 }

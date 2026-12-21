@@ -219,6 +219,12 @@ while :; do
   sleep 1
 done
 sleep 6
+# Keep the coldbooted emulator awake and dismiss the lock screen before launching UI abilities.
+hdc -t "$TARGET" shell power-shell wakeup >/dev/null 2>&1 || true
+hdc -t "$TARGET" shell power-shell setmode 602 >/dev/null 2>&1 || true
+sleep 1
+hdc -t "$TARGET" shell uinput -T -m 640 2400 640 600 300 >/dev/null 2>&1 || true
+sleep 1
 
 faults() {
   local listing

@@ -108,6 +108,7 @@ export default class EntryAbility extends UIAbility {
   private destroyed: boolean = false;
   private visible: boolean = true;
   private pendingNotification: Record<string, Object> | undefined;
+  private deferredStartupNotification: Record<string, Object> | undefined;
   private pendingMeetingGuardEnd: PendingMeetingGuardEnd | undefined;
   private meetingGuardDispatching: boolean = false;
   private meetingGuardSwitchedProfile: boolean = false;
@@ -464,7 +465,13 @@ export default class EntryAbility extends UIAbility {
         }
       }
       // Drain pending startup routes before the exiting Want can replace them.
-      if (replay) this.activateNormalWindow();
+      if (replay) {
+        if (!this.visible && this.pendingNotification) {
+          this.deferredStartupNotification = this.pendingNotification;
+          this.pendingNotification = undefined;
+        }
+        this.activateNormalWindow();
+      }
     }
     nativeEnvironment.update(this.context.config);
     this.receiveWant(want);
@@ -526,7 +533,13 @@ export default class EntryAbility extends UIAbility {
     nativeDesktopStatusBar.refreshForLocaleOrLock().catch(() => {});
   }
   private dispatchNotification(): void {
-    if (!this.visible || !client.ready || !this.pendingNotification) return;
+    if (!this.visible || !client.ready) return;
+    if (this.deferredStartupNotification) {
+      const startup = this.deferredStartupNotification;
+      this.deferredStartupNotification = undefined;
+      client.openNotification(startup).catch(() => {});
+    }
+    if (!this.pendingNotification) return;
     const target = this.pendingNotification; this.pendingNotification = undefined;
     client.openNotification(target).catch(() => {});
   }
