@@ -34,20 +34,12 @@ const (
 // GuardrailsMost bounds each top-level guardrail list independently.
 const GuardrailsMost = 64
 
-type guardrailScope string
-
-const (
-	poolScope     guardrailScope = "pool"
-	modelScope    guardrailScope = "model"
-	providerScope guardrailScope = "doc"
-)
-
 // Guardrail is one pool-level reading of the source's protection policy. Its fields are unexported so a document can
 // only be read through the defensive getters below.
 type Guardrail struct {
 	id          string
 	provider    string
-	scope       guardrailScope
+	attached    bool
 	models      []string
 	mode        string
 	level       string
@@ -107,10 +99,13 @@ func (g Guardrail) Provider() string { return g.provider }
 
 // ScopeKey distinguishes transitions within one pool even when both document lists use the same ID.
 func (g Guardrail) ScopeKey() string {
-	if g.scope == poolScope {
-		return string(poolScope)
+	if g.attached {
+		return "pool"
 	}
-	return string(g.scope) + ":" + g.id
+	if len(g.models) > 0 {
+		return "model:" + g.id
+	}
+	return "doc:" + g.id
 }
 
 // Models returns the globs of a model guardrail. Pool and provider rules have none.

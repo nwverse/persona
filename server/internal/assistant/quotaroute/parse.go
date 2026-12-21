@@ -147,20 +147,20 @@ func Parse(raw []byte, readAt time.Time) (Snapshot, bool) {
 			snap.pools = append(snap.pools, p)
 		}
 	}
-	snap.guardrails = parseGuardrails(doc.Guardrails, providerScope)
-	snap.modelGuardrails = parseGuardrails(doc.ModelGuardrails, modelScope)
+	snap.guardrails = parseGuardrails(doc.Guardrails, false)
+	snap.modelGuardrails = parseGuardrails(doc.ModelGuardrails, true)
 	return snap, true
 }
 
 // Each document list has its own ID namespace and limit.
-func parseGuardrails(items []json.RawMessage, scope guardrailScope) []Guardrail {
+func parseGuardrails(items []json.RawMessage, requireModels bool) []Guardrail {
 	var out []Guardrail
 	seen := map[string]bool{}
 	for _, item := range items {
 		if len(out) >= GuardrailsMost {
 			break
 		}
-		if g, ok := parseGuardrail(item, "", scope); ok && !seen[g.id] {
+		if g, ok := parseGuardrail(item, "", requireModels); ok && !seen[g.id] {
 			seen[g.id] = true
 			out = append(out, g)
 		}
@@ -214,7 +214,7 @@ func parsePool(item json.RawMessage) (Pool, bool) {
 			p.accountBuckets = append(p.accountBuckets, b)
 		}
 	}
-	if g, ok := parseGuardrail(in.Guardrail, in.Provider, poolScope); ok {
+	if g, ok := parseGuardrail(in.Guardrail, in.Provider, false); ok {
 		p.guardrail, p.hasGuardrail = g, true
 	}
 	return p, true
@@ -255,7 +255,7 @@ func parseAccountBucket(item json.RawMessage) (AccountBucket, bool) {
 }
 
 // Only an attached guardrail can omit its ID and inherit its pool's provider.
-func parseGuardrail(item json.RawMessage, inheritedProvider string, scope guardrailScope) (Guardrail, bool) {
+func parseGuardrail(item json.RawMessage, inheritedProvider string, requireModels bool) (Guardrail, bool) {
 	item = bytes.TrimSpace(item)
 	if len(item) == 0 || item[0] != '{' {
 		return Guardrail{}, false
@@ -264,7 +264,8 @@ func parseGuardrail(item json.RawMessage, inheritedProvider string, scope guardr
 	if json.Unmarshal(item, &in) != nil {
 		return Guardrail{}, false
 	}
-	if (scope != poolScope || in.ID != "") && !idPattern.MatchString(in.ID) {
+	attached := inheritedProvider != ""
+	if (!attached || in.ID != "") && !idPattern.MatchString(in.ID) {
 		return Guardrail{}, false
 	}
 	provider := in.Provider
@@ -278,7 +279,7 @@ func parseGuardrail(item json.RawMessage, inheritedProvider string, scope guardr
 		return Guardrail{}, false
 	}
 	var models []string
-	if scope == modelScope {
+	if requireModels {
 		var items []json.RawMessage
 		if json.Unmarshal(in.Models, &items) != nil {
 			return Guardrail{}, false
@@ -329,7 +330,7 @@ func parseGuardrail(item json.RawMessage, inheritedProvider string, scope guardr
 		return Guardrail{}, false
 	}
 	return Guardrail{
-		id: in.ID, provider: provider, scope: scope, models: models, mode: in.Mode, level: normalizeGuardrailLevel(in.Level),
+		id: in.ID, provider: provider, attached: attached, models: models, mode: in.Mode, level: normalizeGuardrailLevel(in.Level),
 		paused: parsePausedWorkloads(in.PausedWorkloads), warning: in.Warning, window: window,
 		observed: observed, maxObserved: maxObserved, threshold: threshold,
 		active: active, schedulable: schedulable, parked: parked, excluded: excluded, unobserved: unobserved,
