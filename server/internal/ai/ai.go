@@ -287,6 +287,9 @@ type Request struct {
 	DisableThinking bool
 	lowEffortRetry  bool
 	filteredEffort  bool
+	// thoughtThrough: an earlier attempt of this call spent its whole budget on thinking with no answer, so a catalog
+	// that says the model takes no thinking level (ModelNoEffort) is wrong about it and thinking-off is sent anyway.
+	thoughtThrough bool
 	// Temperature optionally overrides sampling temperature when non-nil and finite. Nil omits the field
 	// for full backwards compatibility; Anthropic Messages and OpenAI Responses also omit it whenever
 	// extended thinking or non-off reasoning is active.
@@ -705,6 +708,11 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 	effort := messagesEffortForRequest(c.cfg, r)
 	var effective string
 	droppedEffort := OmitMessagesEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort)
+	// This gateway already refused thinking-off for the model: its weakest declared level is the closest it takes.
+	if fallback := messagesOffFallback(c.cfg); droppedEffort && effort == "off" && fallback != "" &&
+		!OmitMessagesEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, fallback) {
+		effort, droppedEffort = fallback, false
+	}
 	if !droppedEffort {
 		effective = encodeReasoningEffort(bodyMap, "messages", c.cfg.Model, effort)
 	}
@@ -747,11 +755,19 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 			if badRequest && !droppedEffort && (hasThinking || hasOutputConfig) {
 				if rejected, fieldOnly := MessagesRejectsEffort(raw); rejected {
 					RememberMessagesEffortRejection(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort, fieldOnly)
-					droppedEffort = true
-					effective = ""
 					delete(bodyMap, "thinking")
 					delete(bodyMap, "output_config")
 					delete(bodyMap, "temperature")
+					// Only the off value was refused: ask once for the model's weakest declared level, which keeps
+					// its thinking short, rather than for nothing, which leaves the model's default.
+					if fallback := messagesOffFallback(c.cfg); effort == "off" && !fieldOnly && fallback != "" && fallback != effective {
+						effort = fallback
+						effective = encodeReasoningEffort(bodyMap, "messages", c.cfg.Model, effort)
+						logf("ai: messages: gateway rejected thinking-off; retrying once at effort %s", effort)
+						continue
+					}
+					droppedEffort = true
+					effective = ""
 					logf("ai: messages: gateway rejected thinking/output_config; retrying once without it")
 					continue
 				}
@@ -1226,7 +1242,7 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 		req["max_output_tokens"] = r.MaxTokens
 	}
 	var effort string
-	if !c.cfg.ModelNoEffort {
+	if !c.cfg.ModelNoEffort || r.thoughtThrough {
 		effort = ConnectionReasoningEffort(c.cfg.BaseURL, "responses", c.cfg.Model, effortForRequest(c.cfg, r))
 		effort = encodeReasoningEffort(req, "responses", c.cfg.Model, effort)
 	}
@@ -1434,7 +1450,8 @@ func (c *Client) JSON(ctx context.Context, system, user string, out any) error {
 }
 
 // JSONMax is JSON with room for a longer answer (summaries). A reply cut off at maxTokens before its object closed is
-// asked for once more with twice the room; cut off again, the error says so (ErrTruncated) instead of blaming the JSON.
+// asked for once more with twice the room (and thinking off when the thinking took all of it, JSONRequest); cut off
+// again, the error says so (ErrTruncated) instead of blaming the JSON.
 func (c *Client) JSONMax(ctx context.Context, system, user string, maxTokens int, out any) error {
 	return c.JSONRequest(ctx, Request{
 		System:    system,
@@ -1456,7 +1473,9 @@ func (c *Client) JSONMaxNoThinking(ctx context.Context, system, user string, max
 
 // JSONRequest asks for a JSON object using req and decodes the first one in the reply into out.
 // Request options such as DisableThinking and BoundOutput are preserved across the single doubled-budget retry when a
-// reply stops at MaxTokens before closing its object; cut off again, the error wraps ErrTruncated.
+// reply stops at MaxTokens before closing its object; cut off again, the error wraps ErrTruncated. A reply that spent
+// the whole budget on thinking and has no answer text at all is asked for again with thinking off too: a model that
+// thinks before answering would otherwise spend the doubled room the same way (one retry either way, never more).
 func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 	// A typed answer can carry its own schema through model decorators that
 	// only forward the output destination. An explicit request takes precedence.
@@ -1498,6 +1517,10 @@ func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 		}
 		if attempt > 0 {
 			return fmt.Errorf("%w (max_tokens %d)", ErrTruncated, req.MaxTokens)
+		}
+		if r.TruncatedWithoutText() && !req.filteredEffort {
+			logf("ai: reply spent max_tokens %d on thinking with no answer; retrying once with thinking off", req.MaxTokens)
+			req.DisableThinking, req.thoughtThrough = true, true
 		}
 		req.MaxTokens *= 2
 	}

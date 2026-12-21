@@ -39,7 +39,7 @@ func (c *Client) chatCompletionsWithBreakdown(ctx context.Context, hc *http.Clie
 		body["max_tokens"] = r.MaxTokens
 	}
 	effort := ConnectionReasoningEffort(c.cfg.BaseURL, "chat", c.cfg.Model, effortForRequest(c.cfg, r))
-	if c.cfg.ModelNoEffort {
+	if c.cfg.ModelNoEffort && !r.thoughtThrough {
 		effort = ""
 	}
 	droppedEffort := OmitChatEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort)
