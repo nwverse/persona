@@ -92,6 +92,10 @@ def _blank(chars, start, end):
             chars[at] = " "
 
 
+REGEX_FLAGS = frozenset("dgimsuvy")
+JSX_CLOSING_TAG_AFTER_SLASH = re.compile(r"(?:[A-Za-z][A-Za-z0-9._-]*)?\s*>")
+
+
 def _regex_starts(text, code, at):
     """Enough JavaScript context to keep quotes inside a regexp from looking like strings."""
     if at + 1 >= len(text) or text[at + 1] in "=>":
@@ -103,7 +107,9 @@ def _regex_starts(text, code, at):
         return True
     if code[previous] == "<" and text[at + 1:at + 2].isalpha():
         return False  # a JSX closing tag
-    if code[previous] in "([{=,:;!?&|+-*%^~<>":
+    if code[previous] == ">":
+        return previous > 0 and code[previous - 1] == "="  # arrow body `=> /re/`, not JSX `>text`
+    if code[previous] in "([{=,:;!?&|+-*%^~<":
         return True
     start = previous
     while start >= 0 and code[start].isalpha():
@@ -181,23 +187,28 @@ def _lex(text):
             i += 1
             continue
         if text[i] == "/" and _regex_starts(text, code, i):
-            start, i, klass = i, i + 1, False
-            while i < size and text[i] != "\n":
-                if text[i] == "\\":
-                    i += 2
-                elif text[i] == "[":
-                    klass, i = True, i + 1
-                elif text[i] == "]":
-                    klass, i = False, i + 1
-                elif text[i] == "/" and not klass:
-                    i += 1
-                    while i < size and text[i].isalpha():
-                        i += 1
+            start, j, klass, closed = i, i + 1, False, False
+            while j < size and text[j] != "\n":
+                if text[j] == "\\":
+                    j += 2
+                elif text[j] == "[":
+                    klass, j = True, j + 1
+                elif text[j] == "]":
+                    klass, j = False, j + 1
+                elif text[j] == "/" and not klass:
+                    if text[j - 1:j] == "<" and JSX_CLOSING_TAG_AFTER_SLASH.match(text, j + 1):
+                        break  # a JSX closing tag `</tag>` or `</>`, not a regex terminator
+                    end = j + 1
+                    while end < size and text[end].isalpha():
+                        end += 1
+                    if all(ch in REGEX_FLAGS for ch in text[j + 1:end]):
+                        closed, i = True, end
                     break
                 else:
-                    i += 1
-            _blank(code, start, min(i, size))
-            continue
+                    j += 1
+            if closed:
+                _blank(code, start, min(i, size))
+                continue
         if templates and templates[-1]["expr"]:
             current = templates[-1]
             if text[i] == "{":
