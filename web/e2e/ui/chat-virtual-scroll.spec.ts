@@ -194,11 +194,11 @@ test.describe("chat work summary sticky fill", () => {
   test("desktop: folding a stuck completed summary keeps its opaque header while the steps fold away", async ({ openVirtualChat }) => {
     const items = conversation(7);
     const startSeq = 15;
-    const tools = Array.from({ length: 40 }, (_, i) => ({
+    const tools: TranscriptItem[] = Array.from({ length: 40 }, (_, i) => ({
       id: `work-tool-${i}#0`, seq: startSeq + 1 + i, role: "assistant", kind: "tool_use",
       tool_use_id: `work-call-${i}`, tool_name: "Bash", tool_input: { command: `echo ${i}` }, ts: AT,
     }));
-    const results = tools.map((tool, i) => ({
+    const results: TranscriptItem[] = tools.map((tool, i) => ({
       id: `work-result-${i}#0`, seq: startSeq + 1 + tools.length + i, role: "user", kind: "tool_result",
       tool_use_id: tool.tool_use_id, text: "ok", ts: AT,
     }));
