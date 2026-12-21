@@ -87,6 +87,13 @@ func effortGateway(t *testing.T, s *Component, api string, models ...proto.Provi
 		}
 		calls <- body.Model + ":" + body.Thinking.Type + body.Output.Effort + body.Chat + body.Reasoning.Effort
 		switch body.Model {
+		case "busy", "busy-on-retry":
+			if body.Model == "busy" || body.Output.Effort == "low" {
+				w.Header().Set("Retry-After", "60")
+				http.Error(w, `{"error":{"type":"rate_limit_error","message":"busy"}}`, http.StatusTooManyRequests)
+				return
+			}
+			fallthrough
 		case "exhausted":
 			_, _ = w.Write([]byte(`{"stop_reason":"max_tokens","content":[{"type":"thinking","thinking":"partial"}],"usage":{"output_tokens":100}}`))
 			return
@@ -149,6 +156,32 @@ func TestModelCandidateEffortRequestScope(t *testing.T) {
 		req := cand.request(&effective)
 		if req.DisableThinking != tc.disable || (req.OnEffort != nil) != tc.observe {
 			t.Errorf("requested %q resolved %q: disable %v, observe %v", tc.requested, tc.resolved, req.DisableThinking, req.OnEffort != nil)
+		}
+	}
+}
+
+func TestFallbackSchemaRetryUsesExecutingTarget(t *testing.T) {
+	for _, tc := range []struct {
+		first, from, to string
+		want            []string
+	}{
+		{"busy", "high", "off", []string{"busy:high", "exhausted:disabled"}},
+		{"busy-on-retry", "high", "off", []string{"busy-on-retry:high", "busy-on-retry:low", "exhausted:disabled"}},
+		{"busy", "low", "high", []string{"busy:low", "exhausted:high", "exhausted:low"}},
+	} {
+		s, _, _ := extensionModelService(t, "unused")
+		calls := effortGateway(t, s, "messages", proto.ProviderModel{ID: tc.first}, proto.ProviderModel{ID: "exhausted"})
+		chain := StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "chain", Kind: proto.KindFallback, Fallbacks: []proto.FallbackTarget{
+			{Provider: "launcher.fixture", Model: tc.first, Effort: tc.from},
+			{Provider: "launcher.fixture", Model: "exhausted", Effort: tc.to},
+		}}}
+		putLaunchers(t, s, append(s.StoredLaunchers(t.Context()), chain)...)
+		if err := s.SaveModelRecord(t.Context(), "kb", 0, assistantwire.ModelBinding{Provider: "launcher.chain"}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := completeAs(s, "kb-curator", effortPrompt+`"json_schema":{"type":"object"}}`)
+		if got := calls(); rpcCode(err) != assistantwire.CodeInvalidOutput || !slices.Equal(got, tc.want) {
+			t.Fatalf("calls %v, want %v, error %v", got, tc.want, err)
 		}
 	}
 }

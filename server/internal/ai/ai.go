@@ -290,6 +290,8 @@ type Request struct {
 	// for full backwards compatibility; Anthropic Messages and OpenAI Responses also omit it whenever
 	// extended thinking or non-off reasoning is active.
 	Temperature *float64
+	// OnConfig observes each concrete executor after resolution and delegation.
+	OnConfig func(Config)
 	// OnEffort observes the logical level sent on each HTTP attempt, including
 	// compatibility retries. An empty level means no effort was encoded.
 	OnEffort func(string)
@@ -345,7 +347,12 @@ func effectiveTurnParts(m Message, parts []ContentPart) []ContentPart {
 // TryLowEffort limits a structured retry to low without changing the connection
 // or requesting thinking.disabled. Unknown catalogs use the usual API negotiation.
 func (r *Request) TryLowEffort(cfg Config) bool {
-	if r.DisableThinking || cfg.RunLauncher != "" || cfg.ModelNoEffort ||
+	r.lowEffortRetry = !r.DisableThinking && canLowerEffort(cfg)
+	return r.lowEffortRetry
+}
+
+func canLowerEffort(cfg Config) bool {
+	if strings.TrimSpace(cfg.Model) == "" || cfg.RunLauncher != "" || cfg.ModelNoEffort ||
 		(len(cfg.ModelEfforts) > 0 && !containsEffortFold(cfg.ModelEfforts, "low")) {
 		return false
 	}
@@ -358,8 +365,7 @@ func (r *Request) TryLowEffort(cfg Config) bool {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(cfg.ReasoningEffort)) {
-	case "", "medium", "high", "xhigh", "max":
-		r.lowEffortRetry = true
+	case "", "medium", "high", "xhigh", "max", "ultra":
 		return true
 	}
 	return false
@@ -368,14 +374,15 @@ func (r *Request) TryLowEffort(cfg Config) bool {
 // effortForRequest is the reasoning effort to encode for one call. Request.DisableThinking forces the generic
 // "off" level, which ApplyReasoningEffort maps to each protocol's own encoding; otherwise the connection's
 // configured effort is used ("" leaves the model/provider default).
-func effortForRequest(configured string, r Request) string {
+func effortForRequest(cfg Config, r Request) string {
 	if r.DisableThinking {
 		return "off"
 	}
-	if r.lowEffortRetry {
+	// A retry can reach a different leaf after failover.
+	if r.lowEffortRetry && canLowerEffort(cfg) {
 		return "low"
 	}
-	return configured
+	return cfg.ReasoningEffort
 }
 
 func validTemperatureInRange(t *float64, minVal, maxVal float64) (float64, bool) {
@@ -460,6 +467,9 @@ func (c *Client) chat(ctx context.Context, r Request) (Reply, error) {
 	}
 	if c.delegate != nil {
 		return c.delegate(ctx, r)
+	}
+	if r.OnConfig != nil {
+		r.OnConfig(c.cfg)
 	}
 	if c.run != nil {
 		finishCap, capErr := spendcap.BeginModelCall(ctx, c.cfg.Model, "model_cli")
@@ -1205,7 +1215,7 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 	}
 	var effort string
 	if !c.cfg.ModelNoEffort {
-		effort = ConnectionReasoningEffort(c.cfg.BaseURL, "responses", c.cfg.Model, effortForRequest(c.cfg.ReasoningEffort, r))
+		effort = ConnectionReasoningEffort(c.cfg.BaseURL, "responses", c.cfg.Model, effortForRequest(c.cfg, r))
 		effort = encodeReasoningEffort(req, "responses", c.cfg.Model, effort)
 	}
 	if temp, ok := validTemperatureInRange(r.Temperature, 0.0, 2.0); ok && (effort == "" || ChatNoThinking(effort)) {

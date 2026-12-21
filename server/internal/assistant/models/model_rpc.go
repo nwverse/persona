@@ -353,6 +353,8 @@ func (s *Component) attemptModel(ctx context.Context, client *ai.Client, c *Chec
 	var value any
 	var err error
 	for attempt := 0; ; attempt++ {
+		actualCfg := client.Config()
+		req.OnConfig = func(cfg ai.Config) { actualCfg = cfg }
 		reply, err = client.Chat(cctx, req)
 		if err != nil {
 			var refusal *ai.RefusalError
@@ -368,7 +370,7 @@ func (s *Component) attemptModel(ctx context.Context, client *ai.Client, c *Chec
 			}
 			if ai.IsImageInputUnsupported(err) {
 				return assistantwire.ModelCompleteResult{}, "image input unsupported",
-					imageInputUnsupportedError(cmp.Or(client.Config().Model, ""), "upstream_rejected_image_input")
+					imageInputUnsupportedError(actualCfg.Model, "upstream_rejected_image_input")
 			}
 			return assistantwire.ModelCompleteResult{}, "failed", ModelCallError(cctx, s.RequestCtxLang(cctx), err)
 		}
@@ -390,7 +392,7 @@ func (s *Component) attemptModel(ctx context.Context, client *ai.Client, c *Chec
 		}
 		if reply.TruncatedWithoutText() {
 			c.emptyTruncation = true
-			if attempt == 0 && req.TryLowEffort(client.Config()) {
+			if attempt == 0 && req.TryLowEffort(actualCfg) {
 				continue
 			}
 		}

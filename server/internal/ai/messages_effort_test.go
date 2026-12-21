@@ -821,10 +821,56 @@ func TestLowEffortRetryMessagesPayload(t *testing.T) {
 			t.Errorf("wanted only effort %s, got %v", tc.want, body)
 		}
 	}
-	for _, fixed := range []Config{{ReasoningEffort: "off"}, {ReasoningEffort: "low"}, {ReasoningEffort: "minimal"}, {ModelNoEffort: true}, {ModelEfforts: []string{"high"}}, {RunLauncher: "cli"}, {API: "gemini"}} {
-		var req Request
-		if req.TryLowEffort(fixed) {
-			t.Errorf("unexpected low effort override for %+v", fixed)
+}
+
+func TestLowEffortRetryRechecksLeaf(t *testing.T) {
+	var retry Request
+	if !retry.TryLowEffort(Config{Model: "first", ReasoningEffort: "ultra"}) {
+		t.Fatal("ultra should allow a low effort retry")
+	}
+	for _, api := range []string{"messages", "chat", "responses"} {
+		for _, cfg := range []Config{
+			{}, {Model: "  ", ReasoningEffort: "high"},
+			{Model: "leaf", ReasoningEffort: "off"}, {Model: "leaf", ReasoningEffort: "none"},
+			{Model: "leaf", ReasoningEffort: "disabled"}, {Model: "leaf", ReasoningEffort: "minimal"},
+			{Model: "leaf", ReasoningEffort: "low"}, {Model: "leaf", ModelNoEffort: true},
+			{Model: "leaf", ReasoningEffort: "high", ModelEfforts: []string{"high"}},
+			{Model: "leaf", RunLauncher: "cli"},
+		} {
+			cfg.API = api
+			var req Request
+			if req.TryLowEffort(cfg) || effortForRequest(cfg, retry) != cfg.ReasoningEffort {
+				t.Errorf("unexpected low effort override for %+v", cfg)
+			}
 		}
+		cfg := Config{API: api, Model: "leaf", ReasoningEffort: "ultra", ModelEfforts: []string{"low", "ultra"}}
+		if effortForRequest(cfg, retry) != "low" {
+			t.Errorf("%s: eligible leaf did not lower ultra", api)
+		}
+	}
+	for _, cfg := range []Config{
+		{Model: "leaf", API: "gemini"},
+		{Model: "chat-latest", API: "chat", BaseURL: "https://api.openai.com", ReasoningEffort: "medium"},
+		{Model: "chat-latest", API: "responses", BaseURL: "https://api.openai.com", ReasoningEffort: "medium"},
+	} {
+		var req Request
+		if req.TryLowEffort(cfg) || effortForRequest(cfg, retry) != cfg.ReasoningEffort {
+			t.Errorf("unsupported connection override for %+v", cfg)
+		}
+	}
+}
+
+func TestResolvedDelegateObservesOnlyLeafConfig(t *testing.T) {
+	leaf := NewRun(Config{Model: "leaf", ReasoningEffort: "ultra"}, func(context.Context, Request) (Reply, error) {
+		return Reply{Truncated: true}, nil
+	})
+	client := NewResolved(func(context.Context) (*Client, error) {
+		return NewDelegate(Config{Model: "wrapper", ReasoningEffort: "off"}, leaf.Chat), nil
+	})
+	var calls []string
+	var req Request
+	req.OnConfig = func(cfg Config) { calls = append(calls, cfg.Model+":"+cfg.ReasoningEffort) }
+	if _, err := client.Chat(t.Context(), req); err != nil || !reflect.DeepEqual(calls, []string{"leaf:ultra"}) {
+		t.Fatalf("observed %v, err %v", calls, err)
 	}
 }
