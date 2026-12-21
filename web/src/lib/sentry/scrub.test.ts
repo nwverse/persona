@@ -65,6 +65,7 @@ describe("scrubEvent", () => {
       message: "failed for me@example.com",
       user: { id: "u1", ip_address: "{{auto}}" },
       server_name: "laptop",
+      transaction: "/sessions/laptop/w1%3At1/aba8a6bb-5315-4fe1-88d3-2876c7300000",
       extra: { draft: "hello" },
       request: { url: "https://hub.example.com/sessions/m/s?draft=hi", headers: { "User-Agent": "UA" } },
       exception: {
@@ -82,6 +83,7 @@ describe("scrubEvent", () => {
     const out = scrubEvent(event, s);
     expect(out.user).toBeUndefined();
     expect(out.server_name).toBeUndefined();
+    expect(out.transaction).toBe("session.chat");
     expect(out.extra).toBeUndefined();
     expect(out.request).toEqual({ url: "/sessions/:id/:id" });
     expect(out.message).toBe("failed for <email>");

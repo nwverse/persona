@@ -3464,7 +3464,9 @@ when a hello no longer says it. The first screen and the early catalogs carry no
   timings too (`http.request.*` and `network.protocol.*`, under the SDK's names).
 - **Failed requests and the browser's reports**: an API request the server answered with a 5xx becomes an event
   (`httpClientIntegration`) with its route template, method, status, response size and listed headers; the browser's
-  own reports (deprecations, interventions, crashes; `reportingObserverIntegration`) become events too.
+  own reports (deprecations, interventions, crashes; `reportingObserverIntegration`) become events too. Every event's
+  transaction is the page's type, as a page load's span is named: the SDK names it by the page's path, which holds a
+  machine's name and a session's id (#36508).
 - **Errors**: the page's own listeners (`lib/error-hook.ts`) catch them as before, and `lib/error-reports.ts` hands
   them, the boundaries' errors and the operations' breadcrumbs to the SDK while it runs, so each is reported once, in
   the backend's project the DSN names, and none goes to `/api/v1/error-reports`. A frozen page (`anr`) is still an

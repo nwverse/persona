@@ -123,7 +123,8 @@ export function scrubBreadcrumb(crumb: Breadcrumb, hint: BreadcrumbHint | undefi
 }
 
 /** An error event as it may leave (beforeSend): no user, server name, extra data or request but its URL's template;
- *  messages scrubbed; frames by the app's own file paths; the page's breadcrumbs as beforeBreadcrumb kept them. */
+ *  its transaction the page's type; messages scrubbed; frames by the app's own file paths; the page's breadcrumbs as
+ *  beforeBreadcrumb kept them. */
 export function scrubEvent(event: ErrorEvent, s: Scrubbers): ErrorEvent {
   delete event.user;
   delete event.server_name;
@@ -137,7 +138,8 @@ export function scrubEvent(event: ErrorEvent, s: Scrubbers): ErrorEvent {
     if (headers) event.request.headers = headers;
   } else event.request = undefined;
   if (event.message) event.message = s.scrubText(event.message);
-  if (event.transaction) event.transaction = s.scrubText(event.transaction);
+  // the SDK names an event's transaction by the page's path (a machine's name, a session's id): its type instead
+  if (event.transaction) event.transaction = PAGE.test(event.transaction) ? event.transaction : s.page(event.transaction);
   for (const ex of event.exception?.values ?? []) {
     if (ex.value) ex.value = s.scrubText(ex.value);
     for (const f of ex.stacktrace?.frames ?? []) {
