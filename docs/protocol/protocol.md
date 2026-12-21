@@ -3715,7 +3715,10 @@ boolean only when it is absent. An unreadable policy leaves both fields absent, 
 For a compact Main or Leader loading projection, `budget_projection` identifies the byte unit (`weighted_bytes`), the client
 profiles, and whether they use a recent session's negotiation (`session`) or reference limits (`reference`). The server
 adds 256 bytes per portable tool declaration, including the search and compatibility tools, and uses the MCP selector
-for each scene's own core. Startup uses at most 20,000 weighted bytes. The full client limit applies to discovery. Both limits and the default
+for each scene's own core. Startup uses at most 20,000 weighted bytes. The full client limit applies to discovery, except
+for Antigravity: its prompt cache keys on the exact tool list, so a search there returns its matches (called through
+`persona_tool_call`) without promoting them, and its `tools/list` stays the startup list with no
+`notifications/tools/list_changed` for the whole session (#36669). Both limits and the default
 for clients that declare none (40,000 for Claude Code; 20,000 for other undeclared clients; the Antigravity proxy
 declares 26,000) can be adjusted with `assistant.tool_startup_budget_bytes` (1024–128000, default 20000) and
 `assistant.tool_discovery_budget_bytes` (1024–128000, default 40000); a saved startup budget caps startup, and a
@@ -9395,6 +9398,9 @@ the current Manager cannot serve the contract.
   controls, pinned accounts bar, reset timeline and unconnected providers. `core/shell.side-workspace` has the
   right-hand workspace's New tab, `core/shell.side-workspace-new-tab`: its +, its page of what the conversation can
   open and the New tab left when the last tab closes (Settings › Labs › Right-hand workspace, `docs/web/web.md`).
+  `core/media.health-starter` has Health's starter on the trial layout (#36574, Settings › Labs › Health conversations
+  and dashboard): `module/health/starter-prompts`, its prompts and the report upload, and `module/health/starter-retry`,
+  Retry when the earlier health chats could not be read. Both are `pinned` under the default-off `health_workspace`.
   These entries bind only Web. The remaining entries default to `pinned` at both widths.
   `core/message.process-blocks` recommends the background-activity fold switch, thinking, work steps, the answer body, turn sources and changed files in
   that order. The background-activity leaf (`core/message.background-activity`, #36137) defaults to `hidden` at both widths on every host
