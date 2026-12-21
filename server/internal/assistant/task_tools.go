@@ -126,12 +126,12 @@ func (s *Service) toolTaskGet(ctx context.Context, self string, args json.RawMes
 		Task     taskDetailRow                  `json:"task"`
 		Criteria []BriefCriterion               `json:"criteria"`
 		Links    []assistantwire.TaskLinkRecord `json:"links,omitempty"`
-		Review   *taskview.ReviewState          `json:"review,omitempty"`
+		Review   json.RawMessage                `json:"review,omitempty"`
 	}{detail, taskCriteria(t.Todo), links, s.taskReviewState(ctx, self, t.Todo, outward)})
 }
 
 // taskReviewState is task_get's review hint for open supervised task t, asked from conversation self (#36515).
-func (s *Service) taskReviewState(ctx context.Context, self string, t Todo, outward bool) *taskview.ReviewState {
+func (s *Service) taskReviewState(ctx context.Context, self string, t Todo, outward bool) json.RawMessage {
 	if v := t.Supervision; v != nil && t.DoneAt == nil && !outward {
 		return taskview.ReviewStateOf(v.Supervisor, s.canReviewLedger(ctx, self, t, v), s.staleAcceptRefusalAtWork(t.ID, reviewAccepted, true, true, v.ResumedAt) != nil)
 	}
