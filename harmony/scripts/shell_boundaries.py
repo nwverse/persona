@@ -32,7 +32,12 @@ INDEX = 'pages/Index.ets'
 NAV = 'components/ShellNavigationHost'
 BANNER = 'components/ShellBannerOverlayHost'
 SHEETS = 'components/ShellTransientSheets'
+PHONE = 'models/ShellPhoneNavigation'
+WORKSTATION = 'models/ShellWorkstation'
+MODELS = {PHONE: 'ShellPhoneNavigation', WORKSTATION: 'ShellWorkstation',
+          'models/ShellNavigationCommands': 'executeShellQuickCommand'}
 FRAGMENTS = {
+    **{model: {} for model in MODELS},
     NAV: {'ShellNavigationHost': 'primaryContent', 'ShellPhonePlaces': 'themedPhonePlaces',
           'ShellPeerTitle': 'peerTitle', 'ShellPeerSegment': 'compactPlaces',
           'ShellDrawerLabel': 'spaceRowLabel', 'ShellAssistantLabel': 'assistantHeading',
@@ -44,8 +49,21 @@ HELPERS = {BANNER: {'activeVoiceTarget', 'isViewingActiveVoiceChat', 'toastBotto
            SHEETS: {'ShellSheetState'}}
 # Typed inputs introduced by the split (not a license to import other symbols
 # from these modules). Every other dependency must come from the Git owner.
-INPUTS = {NAV: {('models/ShellPhoneNavigation', 'ShellPhoneNavigation')},
-          BANNER: {('models/ShellWorkstation', 'ShellWorkstation'), ('package:@kit.ArkUI', 'UIContext')}}
+INPUTS = {NAV: {(PHONE, MODELS[PHONE])}, BANNER: {(WORKSTATION, MODELS[WORKSTATION])}}
+ARKUI = 'package:@kit.ArkUI'
+TYPE_INPUTS = {owner: {(ARKUI, 'UIContext')} for owner in (BANNER, PHONE, WORKSTATION)}
+
+# These calls render Index-owned controls without importing them. Keep the two
+# branches of compactPlaces and the two distinct agentsList owners explicit.
+SLOT_CALLS = {
+    NAV: {'railShell': ('personaButton', 'agentsButton', 'expandButton', 'palette', 'agentsList'),
+          'build': ('projectRoot', 'agentsList'), 'personaRail': ('railEntries',),
+          'personaList': ('connectionState', 'mainEntry', 'sidebarChats', 'widePlaces'),
+          'ShellPeerTitle.build': ('shellMenu',), 'ShellPhonePlaces.build': ('compactPlaces', 'compactPlaces'),
+          'ShellPeerSegment.build': ('persona', 'agents')},
+    BANNER: {'build': ('demo', 'activeRecording')},
+    SHEETS: {'autoChatsSheetContent': ('autoChats',), 'TransientSheetTheme.build': ('content',)},
+}
 
 CONVERSATION = 'components/Conversation.ets'
 FRAGMENT_NAME = 'ConversationTranscriptList'
@@ -133,10 +151,14 @@ def violations(path, source, new_component):
             yield f'{path}: cannot verify ownership of a computed module import'
         elif '\\' in target:
             yield f'{path}: cannot verify ownership of an escaped module specifier'
+        elif owner in MODELS and (target in HOSTS or target.startswith(('components/', 'pages/'))):
+            yield f'{path}: non-UI fragment cannot import {target}'
         elif target in FRAGMENTS:
-            allowed = FRAGMENTS[target].keys() | HELPERS.get(target, set())
-            if path != INDEX or not named_import(declaration, bindings) or not names <= allowed:
-                yield f'{path}: {target} is a private Index fragment; only its named interface is available to Index'
+            allowed = ({MODELS[target]} if target in MODELS else FRAGMENTS[target].keys() | HELPERS.get(target, set()))
+            if path != INDEX:
+                allowed = {name for provider, name in INPUTS.get(owner, set()) if provider == target}
+            if not named_import(declaration, bindings) or not names <= allowed:
+                yield f'{path}: {target} is a private Index fragment; use only its named inputs'
         elif target in HOSTS and (owner in FRAGMENTS or new_component) and owner != FRAGMENT:
             yield f'{path}: components cannot acquire a shell host dependency on {target}'
         elif target == FRAGMENT and (path != CONVERSATION or declaration[:-1] != [
@@ -271,9 +293,14 @@ def transcript_controls(source):
 
 def fragment_dependencies(path, source):
     for target, bindings, declaration in dependencies(path, source):
-        form = 'import' if named_import(declaration, bindings) else (
-            'type' if declaration[:3] == ['import', 'type', '{'] else 'unsupported')
-        yield target, {local: binding.name for local, binding in bindings.items()}, form
+        if declaration[:2] == ['import', '{'] and bindings:
+            for type_only in (False, True):
+                names = {local: b.name for local, b in bindings.items() if b.type_only == type_only}
+                if names:
+                    yield target, names, 'type' if type_only else 'import'
+        else:
+            form = 'type' if declaration[:3] == ['import', 'type', '{'] else 'unsupported'
+            yield target, {local: binding.name for local, binding in bindings.items()}, form
 
 
 def direct_calls(source, local):
@@ -311,9 +338,95 @@ def fragment_wiring(source, files):
                 yield f'{INDEX}: mount {target}.{name} exactly once in Index.{builder}'
 
 
+def fragment_slots(path, source):
+    """Require exact declarations and direct calls, including private nested sheet content."""
+    contract = SLOT_CALLS[path.removesuffix('.ets')]
+    expected = Counter((scope, slot) for scope, slots in contract.items() for slot in slots)
+    fields = {(scope.rpartition('.')[0] or Path(path).stem, slot) for scope, slot in expected}
+    regions = list(builder_regions(path, source))
+    declarations, calls = Counter(), Counter()
+    w = source.words
+    for i, word in enumerate(w[:-2]):
+        if word == 'struct' and w[i + 2] == '{':
+            for j in source.direct(i + 2):
+                if w[j:j + 2] == ['@', 'BuilderParam']:
+                    declarations[w[i + 1], w[j + 2]] += 1
+    for owner, slot in fields | declarations.keys():
+        if declarations[owner, slot] != int((owner, slot) in fields):
+            yield f'{path}: unexpected or missing @BuilderParam {owner}.{slot}'
+    slots = {slot for _, slot in fields}
+    for i, word in enumerate(w):
+        if word in slots and w[i - 2:i] == ['this', '.']:
+            if w[i + 1:i + 3] != ['(', ')']:
+                yield f'{path}: invoke builder slot {word} directly'
+            scope = next((s for a, b, s in regions if a <= i < b), '<outside builder>')
+            calls[scope, word] += 1
+    for key in expected.keys() | calls.keys():
+        if calls[key] != expected[key]:
+            scope, slot = key
+            yield f'{path}: builder slot {slot} in {scope}: expected {expected[key]} calls, got {calls[key]}'
+
+
 def imported_names(path, source, *, runtime_only=False):
     return Counter((target, name) for target, names, form in fragment_dependencies(path, source)
                    if not runtime_only or form == 'import' for name in names.values())
+
+
+def mount_bindings(path, source):
+    return {local: (target, name) for target, names, form in fragment_dependencies(path, source)
+            if form == 'import' and (target.startswith(('components/', 'pages/')) or target == ARKUI)
+            for local, name in names.items()}
+
+
+def arkui_type_reference(source, i):
+    w = source.words
+    if not native.in_type_position(w, i):
+        return False
+    if w[i - 1] != ':':
+        return True
+    # A colon also introduces an object value or a ternary branch. Accept
+    # annotations on variables, return types, parameters and declared fields only.
+    if w[i - 2] == ')' or w[i - 3] in ('let', 'const', 'var'):
+        return True
+    parent = max((a for a, b in source.ends.items() if a < i < b), default=None)
+    if parent is None:
+        return False
+    if w[parent] == '(':
+        return w[i - 3] in ('(', ',')
+    return w[parent] == '{' and w[parent - 2] in ('struct', 'class', 'interface')
+
+
+def indirect_mounts(path, source):
+    providers = mount_bindings(path, source)
+    w = source.words
+    declarations = {i for _, _, start, end in imports(source) for i in range(start, end)}
+    for i, word in enumerate(w):
+        if word not in providers or i in declarations:
+            continue
+        if w[i + 1:i + 2] == ['('] and w[i - 1] not in ('.', 'new'):
+            continue
+        target, name = providers[word]
+        if target == ARKUI:
+            if arkui_type_reference(source, i):
+                continue
+            # Metrics and segment items are data inputs, not callable controls.
+            if name in ('ColorMetrics', 'LengthMetrics') and w[i + 1:i + 2] == ['.']:
+                continue
+            if name == 'SegmentButtonV2Items' and w[i - 1] == 'new':
+                continue
+        yield f'{path}: use imported {target}.{name} directly; indirect mounts cannot be verified'
+
+
+def model_ui(path, source):
+    # Even a shallow checkout must reject native controls and local components
+    # with no import or click handler. Constructors and scalar conversions are not mounts.
+    w = source.words
+    for i, word in enumerate(w[:-1]):
+        if word == 'struct' or (word == '@' and w[i + 1] in ('Builder', 'LocalBuilder', 'BuilderParam', 'Component', 'ComponentV2')):
+            yield f'{path}: non-UI fragment cannot declare ArkUI content'
+        if (word[0].isupper() and w[i + 1] == '(' and w[i - 1] not in ('.', 'new')
+                and word not in ('Number', 'String', 'Boolean') and not native.in_type_position(w, i)):
+            yield f'{path}: non-UI fragment cannot mount {word}'
 
 
 def extracted_edges(path, source, *, landed=False):
@@ -325,9 +438,7 @@ def extracted_edges(path, source, *, landed=False):
             owner, _, method = scope.rpartition('.')
             scope = FRAGMENTS[fragment].get(owner or Path(path).stem, method) if method == 'build' else method
         scopes.append((a, b, scope))
-    providers = {local: (target, name) for target, names, _ in fragment_dependencies(path, source)
-                 if target.startswith(('components/', 'pages/')) or target == 'package:@kit.ArkUI'
-                 for local, name in names.items()}
+    providers = mount_bindings(path, source)
     # Include free helpers and local structs: moving a new menu outside build()
     # must not take it outside the action guard.
     end = 0
@@ -351,27 +462,33 @@ def check_fragments(files, before):
     # fragments cannot spend the same import/mount twice. Once landed, each
     # fragment ratchets against its own blob, not a replenishable Index budget.
     inherited = imported_names(INDEX, old_index)
+    inherited_runtime = imported_names(INDEX, old_index, runtime_only=True)
     ui_imports = inherited - imported_names(INDEX, index)
     transferred = Counter(extracted_edges(INDEX, old_index)) - Counter(extracted_edges(INDEX, index))
     for path in paths:
         fragment = path.removesuffix('.ets')
         source = native.Source(files[path], 'ets')
         previous = native.Source(before[path], 'ets') if path in before else None
-        allowed = imported_names(path, previous) if previous else inherited + Counter(INPUTS.get(fragment, set()))
+        if previous is not None:
+            allowed = imported_names(path, previous)
+            runtime = imported_names(path, previous, runtime_only=True)
+        else:
+            inputs = Counter(INPUTS.get(fragment, set()))
+            allowed = inherited + inputs + Counter(TYPE_INPUTS.get(fragment, set()))
+            runtime = inherited_runtime + inputs
+        if fragment in MODELS:
+            yield from model_ui(path, source)
+        else:
+            yield from fragment_slots(path, source)
+        yield from indirect_mounts(path, source)
         exported = {source.words[i + 2] for i, w in enumerate(source.words[:-2])
                     if w == 'export' and source.words[i + 1] == 'struct'}
         if exported != FRAGMENTS[fragment].keys():
             yield f'{path}: unexpected or missing exported fragments: {sorted(exported ^ FRAGMENTS[fragment].keys())}'
         for target, names, form in fragment_dependencies(path, source):
-            if target.startswith(('components/', 'pages/')):
-                for local, name in names.items():
-                    if source.words.count(local) != len(direct_calls(source, local)) + 1:
-                        yield f'{path}: use imported {target}.{name} directly; indirect mounts cannot be verified'
             if form not in ('import', 'type') or not names or 'default' in names.values():
                 yield f'{path}: only explicit named imports are allowed from {target}'
         current = imported_names(path, source)
-        runtime = (imported_names(path, previous, runtime_only=True) if previous else
-                   imported_names(INDEX, old_index, runtime_only=True) + Counter(INPUTS.get(fragment, set())))
         excess = (current - allowed) | (imported_names(path, source, runtime_only=True) - runtime)
         for target, name in excess:
             yield f'{path}: new import {target}.{name} outside the original owner'
@@ -381,7 +498,10 @@ def check_fragments(files, before):
                     ui_imports[key] -= count
                     if ui_imports[key] < 0:
                         yield f'{path}: UI import {key[0]}.{key[1]} was not transferred from Index'
-        budget = Counter(extracted_edges(path, previous, landed=True)) if previous else transferred
+        if fragment in MODELS:
+            budget = Counter()  # Neither the split nor an existing blob can fund UI here.
+        else:
+            budget = Counter(extracted_edges(path, previous, landed=True)) if previous else transferred
         for edge, count in Counter(extracted_edges(path, source, landed=previous is not None)).items():
             budget[edge] -= count
             if budget[edge] < 0:

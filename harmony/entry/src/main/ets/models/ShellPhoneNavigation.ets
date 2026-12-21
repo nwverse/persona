@@ -1,4 +1,4 @@
-import { UIContext } from '@kit.ArkUI';
+import type { UIContext } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
 import { i18n, intl } from '@kit.LocalizationKit';
 import { shouldYieldPhonePanToChild } from '../core/AssistantStripSwipe';

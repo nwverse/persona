@@ -261,7 +261,7 @@ export struct ShellDrawerLabel {
     return this.wide ? points : PhoneStyle.sidebarMetric(points,this.fontScale);
   }
 
-  @Builder private label(kind: string) {
+  build() {
     Row({ space: 16 }) {
       SymbolGlyph(this.symbol).fontSize(String(this.drawerMetric(this.wide ? 20 : 22))+'vp').fontColor([Colors.ink]).width(this.drawerMetric(24))
       Text(this.title)
@@ -269,7 +269,7 @@ export struct ShellDrawerLabel {
         .minFontScale(Tokens.typeMinScale('bodyUi'))
         .maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-      if ((kind === 'inbox' || kind === 'todo') && this.count > 0) {
+      if ((this.kind === 'inbox' || this.kind === 'todo') && this.count > 0) {
         Text(this.count>99 ? '99+' : String(this.count))
           .fontSize(Tokens.typeSize('caption',this.compact))
           .minFontScale(Tokens.typeMinScale('caption'))
@@ -281,13 +281,9 @@ export struct ShellDrawerLabel {
           .constraintSize({ minWidth: 22 })
           .padding({left:6,right:6,top:2,bottom:2}).backgroundColor(Colors.control).borderRadius(16)
           .maxLines(1)
-          .accessibilityText(String(this.count)).id('spaces.count.' + kind)
+          .accessibilityText(String(this.count)).id('spaces.count.' + this.kind)
       }
     }.padding({left:12,right:12,top:4,bottom:4}).constraintSize({minHeight:this.drawerMetric(44)}).width('100%')
-  }
-
-  build() {
-    this.label(this.kind)
   }
 }
 

@@ -1529,11 +1529,11 @@ struct Index {
     );
   }
   private restoreDeviceOwner(owner: ClientModel): void { if (deviceFeatures.boundTo(owner)) this.bindDeviceOwner(this.model); }
-  @Builder docScannerSheet() {
+  @Builder docScannerSheet(generation: number) {
     IndexDocScannerModal({
       docScanType: this.sheets.docScanType,
       docScanMaxPages: this.sheets.docScanMaxPages,
-      scanGeneration: this.sheets.docScanGeneration,
+      scanGeneration: generation,
       onFinish: (uris: string[], expectedGen: number): void => this.sheets.finishDocScan(uris, expectedGen)
     })
   }
@@ -5427,14 +5427,17 @@ struct Index {
       onWillDismiss: (dismiss: DismissSheetAction) => { this.closeInChatScreen(); dismiss.dismiss(); },
       onDisappear: () => { this.inChatScreenOpen = false; this.releaseInChatScreen(); }
     })
-    Column().width(0).height(0).bindSheet($$this.sheets.docScanSheetOpen, this.docScannerSheet(), {
-      height: SheetSize.LARGE,
-      preferType: SheetType.BOTTOM,
-      dragBar: false,
-      showClose: true,
-      backgroundColor: Colors.canvas,
-      onDisappear: (): void => { this.sheets.finishDocScan([], this.sheets.docScanGeneration); }
-    })
+    // A retiring sheet must not write back visibility or dismiss its replacement.
+    ForEach([this.sheets.docScanGeneration], (generation: number) => {
+      Column().width(0).height(0).bindSheet(this.sheets.docScanSheetOpen, this.docScannerSheet(generation), {
+        height: SheetSize.LARGE,
+        preferType: SheetType.BOTTOM,
+        dragBar: false,
+        showClose: true,
+        backgroundColor: Colors.canvas,
+        onDisappear: (): void => this.sheets.finishDocScan([], generation)
+      })
+    }, (generation: number) => String(generation))
     ExtensionConversationHostOverlay({ state: this.extensionConversation, model: this.detailModel, look: this.look })
     MarkdownRenderHost()
     Wave40SheetHost({

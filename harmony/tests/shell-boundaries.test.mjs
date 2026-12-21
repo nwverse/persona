@@ -19,6 +19,11 @@ const index = 'pages/Index.ets';
 const nav = 'components/ShellNavigationHost.ets';
 const banner = 'components/ShellBannerOverlayHost.ets';
 const sheets = 'components/ShellTransientSheets.ets';
+const models = {
+  'models/ShellNavigationCommands.ets': 'executeShellQuickCommand',
+  'models/ShellPhoneNavigation.ets': 'ShellPhoneNavigation',
+  'models/ShellWorkstation.ets': 'ShellWorkstation'
+};
 const components = {
   [nav]: {
     ShellNavigationHost: 'primaryContent', ShellPhonePlaces: 'themedPhonePlaces', ShellPeerTitle: 'peerTitle',
@@ -27,11 +32,30 @@ const components = {
   },
   [banner]: { ShellBannerOverlayHost: 'build' }, [sheets]: { ShellTransientSheets: 'build' }
 };
+const slots = {
+  ShellNavigationHost: {
+    railShell: ['personaButton', 'agentsButton', 'expandButton', 'palette', 'agentsList'],
+    personaRail: ['railEntries'], personaList: ['connectionState', 'mainEntry', 'sidebarChats', 'widePlaces'],
+    build: ['projectRoot', 'agentsList']
+  },
+  ShellPeerTitle: { build: ['shellMenu'] }, ShellPhonePlaces: { build: ['compactPlaces', 'compactPlaces'] },
+  ShellPeerSegment: { build: ['persona', 'agents'] }, ShellBannerOverlayHost: { build: ['demo', 'activeRecording'] },
+  ShellTransientSheets: { autoChatsSheetContent: ['autoChats'], build: [] }, TransientSheetTheme: { build: ['content'] }
+};
+function leaf(name) {
+  const methods = slots[name] ?? { build: [] };
+  const fields = [...new Set(Object.values(methods).flat())].map(slot => `@BuilderParam ${slot}: () => void;`);
+  const builders = Object.entries(methods).map(([method, calls]) =>
+    `${method === 'build' ? '' : '@Builder '}${method}() {${calls.map(slot => `this.${slot}()`).join('; ')}}`);
+  return `struct ${name} { ${[...fields, ...builders].join(' ')} }`;
+}
 const leaves = Object.fromEntries(Object.entries(components).map(([path, entries]) =>
-  [path, Object.keys(entries).map(name => `export struct ${name} { build() {} }`).join('\n')]));
+  [path, Object.keys(entries).map(name => `export ${leaf(name)}`).join('\n')]));
+leaves[sheets] += leaf('TransientSheetTheme');
+for (const path of Object.keys(models)) leaves[path] = '';
 
 function wireIndex(source) {
-  const imports = [];
+  const imports = Object.entries(models).map(([path, name]) => `import { ${name} } from '../${path.slice(0, -4)}';`);
   const calls = new Map();
   for (const [path, entries] of Object.entries(components)) {
     imports.push(`import { ${Object.keys(entries).join(', ')} } from '../${path.slice(0, -4)}';`);
@@ -323,12 +347,64 @@ test('imported ArkUI controls retain their original mount budget; types do not g
   const kit = "import { CapsuleSegmentButtonV2 } from '@kit.ArkUI';";
   const type = "import type { State } from '../models/State';";
   const base = { [index]: kit + type + 'struct Index { @Builder peerTitle() { CapsuleSegmentButtonV2({}) } }' };
-  const moved = kit + type + leaves[nav].replace('struct ShellPeerTitle { build() {}',
-    'struct ShellPeerTitle { build() { CapsuleSegmentButtonV2({}) }');
+  const moved = kit + type + leaves[nav].replace('this.shellMenu()', 'CapsuleSegmentButtonV2({}); this.shellMenu()');
   const tree = { ...leaves, [index]: extractedIndex[index], [nav]: moved };
   assert.deepEqual(checkTrees(tree, base), []);
   assert.match(checkTrees({ ...tree, [nav]: moved.replace('({})', '({}); CapsuleSegmentButtonV2({})') }, base).join(), /new mount/);
   assert.match(checkTrees({ ...tree, [nav]: moved.replace('import type', 'import') }, base).join(), /new import.*State/);
+  for (const alias of ['const Alt = CapsuleSegmentButtonV2; Alt({})',
+    'const controls = { Alt: CapsuleSegmentButtonV2 }; controls.Alt({})']) {
+    const indirect = moved.replace('CapsuleSegmentButtonV2({})', alias);
+    for (const before of [base, tree]) {
+      assert.match(checkTrees({ ...tree, [nav]: indirect }, before).join(), /CapsuleSegmentButtonV2 directly; indirect mounts/);
+    }
+  }
+  const typed = moved + 'function accept(control: CapsuleSegmentButtonV2): void {}';
+  assert.deepEqual(checkTrees({ ...tree, [nav]: typed }, base), []);
+  const context = "import type { UIContext } from '@kit.ArkUI'; function show(ui: UIContext): void {}";
+  assert.deepEqual(checkTrees({ ...tree, [banner]: context + leaves[banner] }, base), []);
+});
+
+test('builder slots keep exact per-builder counts, even when the fragment is already in HEAD', () => {
+  for (const [path, from, to, error] of [
+    [nav, 'this.expandButton()', 'this.expandButton(); this.expandButton()', /expandButton in railShell: expected 1 calls, got 2/],
+    [banner, 'this.activeRecording()', '/* this.activeRecording() */', /activeRecording in build: expected 1 calls, got 0/],
+    [nav, 'this.compactPlaces()', '', /compactPlaces in ShellPhonePlaces.build: expected 2/],
+    [sheets, 'autoChatsSheetContent()', 'wrongBuilder()', /autoChats in autoChatsSheetContent/],
+    [sheets, 'this.content()', 'const again = this.content; again()', /invoke builder slot content directly/]
+  ]) {
+    const changed = { ...extractedIndex, [path]: extractedIndex[path].replace(from, to) };
+    for (const before of [{ [index]: legacy }, changed]) assert.match(checkTrees(changed, before).join(), error);
+  }
+  const moved = leaves[nav].replace('this.agentsList()', '').replace('this.projectRoot()', 'this.projectRoot(); this.agentsList()');
+  assert.match(checkTrees({ ...extractedIndex, [nav]: moved }, extractedIndex).join(), /agentsList in railShell/);
+});
+
+test('non-UI model fragments cannot take UI dependencies or mount native or local components', () => {
+  for (const path of Object.keys(models)) {
+    for (const [code, error] of [
+      ["import { ExistingSheet } from '../components/ExistingSheet';", /non-UI fragment cannot import components\/ExistingSheet/],
+      ["import { sidebarGroupColor } from '../components/SidebarConversationGroups';", /cannot import components\/SidebarConversationGroups/],
+      ["import type { Page } from '../pages/Page';", /non-UI fragment cannot import pages\/Page/],
+      ["function render() { Text('extra') }", /non-UI fragment cannot mount Text/],
+      ['function render() { ExistingSheet({}) }', /non-UI fragment cannot mount ExistingSheet/]
+    ]) {
+      const changed = { ...extractedIndex, [path]: code };
+      for (const before of [{ [index]: legacy }, changed]) assert.match(checkTrees(changed, before).join(), error);
+    }
+  }
+});
+
+test('model imports come from Index only at extraction, then ratchet against each model alone', () => {
+  const [commands, phone] = Object.keys(models);
+  const dep = "import { ResourceRow } from './Wire';";
+  const base = { [index]: dep.replace('./Wire', '../models/Wire') + legacy };
+  const tree = { ...extractedIndex, [commands]: dep };
+  assert.deepEqual(checkTrees(tree, base), []);
+  assert.deepEqual(checkTrees(tree, tree), []);
+  assert.match(checkTrees(tree, { [index]: legacy }).join(), /ShellNavigationCommands.*new import models\/Wire.ResourceRow/);
+  assert.match(checkTrees({ ...tree, [commands]: '', [phone]: dep }, tree).join(), /ShellPhoneNavigation.*new import models\/Wire.ResourceRow/);
+  assert.match(checkTrees(tree, { ...tree, [commands]: dep.replace('import', 'import type') }).join(), /new import models\/Wire.ResourceRow/);
 });
 
 test('not even a shared helper permits a new component or a fragment to import a host', () => {

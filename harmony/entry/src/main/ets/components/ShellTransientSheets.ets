@@ -150,8 +150,8 @@ export class ShellSheetState {
     this.docScanHandler = undefined;
   }
 
-  finishDocScan(uris: string[], expectedGeneration?: number): void {
-    if (expectedGeneration !== undefined && expectedGeneration !== this.docScanGeneration) {
+  finishDocScan(uris: string[], expectedGeneration: number): void {
+    if (expectedGeneration !== this.docScanGeneration) {
       return;
     }
     const done = this.docScanResolve;

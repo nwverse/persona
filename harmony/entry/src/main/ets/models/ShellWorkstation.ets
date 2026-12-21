@@ -1,7 +1,7 @@
 import { formatCrossPaneComposerSnippet, formatCrossPaneDropChipLabel, mergeDroppedTextIntoDraft } from '../core/DragDropPayload';
 import type { CrossPaneDropPayload } from '../core/DragDropPayload';
 import { sessionDisplayTitle } from '../core/SessionNaming';
-import { UIContext } from '@kit.ArkUI';
+import type { UIContext } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';

@@ -1,4 +1,4 @@
-import { UIContext } from '@kit.ArkUI';
+import type { UIContext } from '@kit.ArkUI';
 import { computeToastBottomOffsetVp } from '../core/ShellRouteState';
 import { Colors } from '../design/Colors';
 import { ActiveRecordingsStore } from '../models/ActiveRecordingsStore';

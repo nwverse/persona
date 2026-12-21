@@ -80,7 +80,9 @@ test('phone, rail, drawer and focus identifiers have exactly one rendering owner
     }
   }
   assert.ok(index.includes(".id('shell.rail.space.' + kind)"));
-  assert.ok(nav.includes(".id('spaces.count.' + kind)"));
+  const label = method(struct(nav, 'ShellDrawerLabel'), 'build');
+  assert.ok(label.includes("this.kind === 'inbox' || this.kind === 'todo'"));
+  assert.ok(label.includes(".id('spaces.count.' + this.kind)"));
   assert.equal(method(index, 'placeButton').split('.id(identity)').length - 1, 2);
   for (const [i, name] of ['persona', 'agents'].entries()) {
     assert.ok(method(index, 'compactPlaces').includes(`, ${i}, 'shell.${name}', (): void => this.browsePeer(${i})`));
@@ -169,6 +171,46 @@ test('focus, demo and recording strips react independently without changing orde
   assert.deepEqual(render(), ['recording']);
   host.model.profile.id = '';
   assert.deepEqual(render(), []);
+});
+
+test('late sheet and modal dismissals from scan A leave scan B open and pending', async () => {
+  let scan;
+  const state = sheets.match(/export (class ShellSheetState \{[^]*?^})/m)[1].replaceAll('@Trace ', '');
+  const SheetState = new Function('documentScanBridge', 'ResourceRow', `return ${stripTypeScriptTypes(state)}`)(
+    { registerInteractiveScanner: handler => { scan = handler; } }, class {});
+  const binding = index.match(/ForEach\(\[this\.sheets\.docScanGeneration\][^]*?^    }, .*$/m)[0];
+  let modal, dismiss;
+  const column = { width: () => column, height: () => column, bindSheet(open, _, options) {
+    assert.equal(open, true);
+    dismiss = options.onDisappear;
+  } };
+  const host = view([method(index, 'docScannerSheet'), `build() { ${binding} }`], {
+    ForEach: ([generation], render) => render(generation), Column: () => column, SheetSize: {}, SheetType: {},
+    IndexDocScannerModal: props => { modal = props; }
+  });
+  host.sheets = new SheetState();
+  host.sheets.registerDocumentScanner();
+  const first = scan({ docType: 'doc', maxPages: 1 });
+  host.build();
+  const dismissA = dismiss, modalA = modal;
+  modalA.onFinish(['a'], modalA.scanGeneration);
+  assert.deepEqual(await first, ['a']);
+
+  const second = scan({ docType: 'sheet', maxPages: 2 });
+  host.build();
+  assert.notEqual(modal.scanGeneration, modalA.scanGeneration);
+  dismissA();
+  modalA.onFinish([], modalA.scanGeneration);
+  assert.equal(host.sheets.docScanSheetOpen, true);
+  assert.equal(await Promise.race([second, Promise.resolve('pending')]), 'pending');
+  modal.onFinish(['b'], modal.scanGeneration);
+  assert.deepEqual(await second, ['b']);
+
+  const third = scan({ docType: 'doc', maxPages: 1 });
+  host.build();
+  dismiss();
+  assert.deepEqual(await third, []);
+  assert.equal(host.sheets.docScanSheetOpen, false);
 });
 
 test('clipboard completion reads the current detail owner; recording callbacks reject stale connections', async () => {
