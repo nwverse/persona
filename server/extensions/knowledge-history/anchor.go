@@ -1317,7 +1317,7 @@ func hasUnreadWindow(have [][2]int64, windows []historyWindow) bool {
 // personalStateReadyDuringSearch reports whether a personal chat checkpoint has at least one unread numeric
 // anchor window available right now while anchor search is still in progress.
 func (d *historyDriver) personalStateReadyDuringSearch(e Assets, w historyWork, st history.HistoryState, anchors *historyAnchorsCache) (bool, error) {
-	if anchors == nil || st.Finished() || st.State == history.HistoryDeferred || d.unreadableDuringSearch[w.chat.ID] {
+	if anchors == nil || st.Finished() || st.State == history.HistoryDeferred || d.isDeferredByConfig(w.chat.ID) || d.unreadableDuringSearch[w.chat.ID] {
 		return false, nil
 	}
 	if st.Positions == nil && st.Filter != nil {
@@ -1635,6 +1635,7 @@ func (d *historyDriver) stepPositionalMode(ctx context.Context, e Assets, w hist
 		ps.WindowsDone = true
 		done := ps.Year == 0 && len(ps.Fallback) == 0
 		if done {
+			clearRetry(st)
 			st.State = history.HistoryDone
 		}
 		return done, d.saveState(ctx, e, w, st)
