@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
@@ -67,29 +68,20 @@ func (s *Service) postQuietMessage(ctx context.Context, rawTargetID string, in a
 	}
 
 	machine, c, ok := s.findQuietTargetSession(ctx, targetID, cfg.mainRouteMachine())
-	if !ok || machine == "" || !c.Assistant || c.PaneID != "" || c.IsDeleted() || c.Archived || s.isArchived(targetID) {
-		return assistantwire.QuietMessageReceipt{}, keptwatch.NewQuietMessageError(http.StatusNotFound, "conversation_not_found", "conversation not found", 0)
-	}
-	if _, guest, gerr := s.guestOf(ctx, machine, targetID); gerr != nil || guest {
-		return assistantwire.QuietMessageReceipt{}, keptwatch.NewQuietMessageError(http.StatusNotFound, "conversation_not_found", "conversation not found", 0)
-	}
+	_, guest, gerr := s.guestOf(ctx, machine, targetID)
+	space, spaceKnown := "", true
 	if caller.Scoped() {
-		space, spaceKnown := s.logicalHistory().ConversationRowSpace(ctx, c)
-		if !spaceKnown || space != "" {
-			return assistantwire.QuietMessageReceipt{}, keptwatch.NewQuietMessageError(http.StatusNotFound, "conversation_not_found", "conversation not found", 0)
-		}
+		space, spaceKnown = s.logicalHistory().ConversationRowSpace(ctx, c)
 	}
-	if caller.IsExtension() && s.extensionHidesConversation(ctx, c) {
-		return assistantwire.QuietMessageReceipt{}, keptwatch.NewQuietMessageError(http.StatusNotFound, "conversation_not_found", "conversation not found", 0)
-	}
-	if s.isAside(ctx, targetID) {
-		return assistantwire.QuietMessageReceipt{}, keptwatch.NewQuietMessageError(http.StatusConflict, "side_chat_readonly", "read-only side chats only take messages from the owner", 0)
-	}
-	if s.isRoom(targetID) || s.isBackgroundSession(ctx, targetID) {
-		return assistantwire.QuietMessageReceipt{}, keptwatch.NewQuietMessageError(http.StatusConflict, "conversation_unavailable", "conversation cannot receive quiet messages", 0)
-	}
-	if c.LogicalPlaceholder && !s.logicalHistory().IsZeroTurnPlaceholderConversation(ctx, machine, targetID) {
-		return assistantwire.QuietMessageReceipt{}, keptwatch.NewQuietMessageError(http.StatusConflict, "conversation_unavailable", "conversation has no active segment to receive quiet messages", 0)
+	qerr = keptwatch.CheckQuietTarget(keptwatch.QuietTarget{
+		Found: ok, Machine: machine, Assistant: c.Assistant, Pane: c.PaneID != "", Deleted: c.IsDeleted(),
+		Archived: c.Archived || s.isArchived(targetID), Guest: gerr != nil || guest,
+		Aside: s.isAside(ctx, targetID), Room: s.isRoom(targetID), Background: s.isBackgroundSession(ctx, targetID),
+		PlaceholderInactive: c.LogicalPlaceholder && !s.logicalHistory().IsZeroTurnPlaceholderConversation(ctx, machine, targetID),
+		SpaceKnown:          spaceKnown, Space: space, Hidden: caller.IsExtension() && s.extensionHidesConversation(ctx, c),
+	}, caller.Scoped())
+	if qerr != nil {
+		return assistantwire.QuietMessageReceipt{}, qerr
 	}
 
 	fromID := caller.DefaultFrom()
@@ -97,29 +89,8 @@ func (s *Service) postQuietMessage(ctx context.Context, rawTargetID string, in a
 		fromID = fromMachine + "/" + fromSession
 	}
 	if fromTitle == "" {
-		if fromMachine != "" && fromSession != "" {
-			if row, found := s.session(ctx, fromMachine, fromSession); found && !row.IsDeleted() {
-				canReadTitle := true
-				if caller.Scoped() {
-					sp, known := s.logicalHistory().ConversationRowSpace(ctx, row)
-					canReadTitle = known && sp == ""
-				}
-				if canReadTitle && caller.IsExtension() {
-					canReadTitle = !s.extensionHidesConversation(ctx, row)
-				}
-				if canReadTitle {
-					if t := keptwatch.Title(row.Title); t != "" {
-						fromTitle = cutRunes(t, keptwatch.QuietMessageTitleMost)
-					}
-				}
-			}
-		}
-		if fromTitle == "" && caller.DefaultTitle() != "" {
-			fromTitle = cutRunes(keptwatch.Title(caller.DefaultTitle()), keptwatch.QuietMessageTitleMost)
-		}
-		if fromTitle == "" {
-			fromTitle = "External"
-		}
+		fromTitle = keptwatch.ResolveFromTitle(ctx, fromMachine, fromSession, caller.DefaultTitle(), caller.Scoped(), caller.IsExtension(),
+			s.session, s.logicalHistory().ConversationRowSpace, s.extensionHidesConversation)
 	}
 
 	now := s.quietMessages.Clock()
@@ -170,33 +141,12 @@ func (s *Service) postQuietMessage(ctx context.Context, rawTargetID string, in a
 }
 
 func (s *Service) findQuietTargetSession(ctx context.Context, targetID, preferred string) (string, proto.Session, bool) {
-	var machines []string
-	seen := map[string]bool{}
-	add := func(m string) {
-		if m == "" {
-			return
-		}
-		canon := s.canonical(m)
-		if seen[canon] {
-			return
-		}
-		seen[canon] = true
-		machines = append(machines, m)
+	devices := s.devices(ctx)
+	ids := make([]string, 0, len(devices))
+	for _, d := range devices {
+		ids = append(ids, d.ID)
 	}
-	add(preferred)
-	for _, d := range s.devices(ctx) {
-		add(d.ID)
-	}
-	for _, m := range machines {
-		if list, err := s.sessions(ctx, m); err == nil {
-			for _, c := range list {
-				if c.SessionID == targetID {
-					return cmp.Or(c.MachineID, m), c, true
-				}
-			}
-		}
-	}
-	return s.findSession(ctx, targetID, preferred)
+	return keptwatch.FindTargetSession(ctx, targetID, preferred, ids, s.canonical, s.sessions, s.findSession)
 }
 
 // quietMessageNode handles the local node.sock RPC conversation.quiet_send.
@@ -208,6 +158,68 @@ func (s *Service) quietMessageNode(ctx context.Context, machine string, in assis
 
 func quietSendNodeInvalidReply(message string) assistantwire.QuietSendReply {
 	return keptwatch.QuietSendNodeReply(assistantwire.QuietMessageReceipt{}, keptwatch.NewQuietMessageError(http.StatusBadRequest, "invalid_params", message, 0))
+}
+
+// daemonAlertNode handles conversation.daemon_alert after the node's localOwner check. All policy is in daemonalert;
+// this method only supplies one profile/target snapshot and the existing relay adapter.
+func (s *Service) daemonAlertNode(ctx context.Context, machine string, in assistantwire.DaemonAlertRequest) assistantwire.DaemonAlertReply {
+	cfg := s.settings(ctx)
+	host := daemonalert.Host{
+		Resolve: func(ctx context.Context, id string) (daemonalert.Target, *daemonalert.Rejection) {
+			return s.resolveDaemonAlertTarget(ctx, id, machine, cfg), nil
+		},
+		Deliver: func(ctx context.Context, target daemonalert.Target, msg daemonalert.Message) (daemonalert.Delivery, *daemonalert.Rejection) {
+			return s.deliverDaemonAlert(ctx, target, msg)
+		},
+	}
+	return daemonalert.Post(ctx, in, &s.relays.daemonAlerts, host)
+}
+
+// resolveDaemonAlertTarget reads only existing state. It never creates, starts, restarts or unarchives a conversation.
+func (s *Service) resolveDaemonAlertTarget(ctx context.Context, id, preferred string, cfg Settings) daemonalert.Target {
+	machine, c, ok := s.findQuietTargetSession(ctx, id, cmp.Or(preferred, cfg.mainRouteMachine()))
+	t := daemonalert.Target{
+		ID: id, Machine: machine, MainID: cfg.Main, Allowed: daemonalert.NormalizeTargets(cfg.DaemonAlertTargets),
+	}
+	if !ok || machine == "" {
+		return t
+	}
+	t.Found = true
+	t.Assistant, t.Pane = c.Assistant, c.PaneID != ""
+	t.Deleted, t.Archived = c.IsDeleted(), c.Archived || s.isArchived(id)
+	if _, guest, err := s.guestOf(ctx, machine, id); err != nil || guest {
+		t.Guest = true
+	}
+	t.Background, t.Room, t.Aside = s.isBackgroundSession(ctx, id), s.isRoom(id), s.isAside(ctx, id)
+	t.PlaceholderInactive = c.LogicalPlaceholder && !s.logicalHistory().IsZeroTurnPlaceholderConversation(ctx, machine, id)
+	if d, known, loaded := s.directionSnapshot(ctx, id); loaded && known && d.Outside != nil {
+		t.Outside = true
+	}
+	// JobRoute applies the active direction, non-Space and private-seat rules from the same supervision state the
+	// other orchestration paths use. An unknown or background seat yields directionAllowed=false (fail closed).
+	_, _, private, directionAllowed := s.JobRoute(ctx, id)
+	t.SpaceKnown, t.Space, t.DirectionSupervisor = true, private, directionAllowed
+	return t
+}
+
+func (s *Service) deliverDaemonAlert(ctx context.Context, target daemonalert.Target, in daemonalert.Message) (daemonalert.Delivery, *daemonalert.Rejection) {
+	c, ok := s.session(ctx, target.Machine, target.ID)
+	if !ok || c.IsDeleted() || c.Archived || s.isArchived(target.ID) {
+		return daemonalert.Delivery{}, &daemonalert.Rejection{Status: assistantwire.DaemonAlertFailed, Code: "target_not_found", Reason: "active conversation not found"}
+	}
+	msg := relayMsg{
+		From: in.Source, FromTitle: in.SourceTitle, Tool: assistantwire.DaemonAlertTool,
+		Key: in.Key, Title: in.Title, State: in.Severity, Text: in.Text, At: s.relays.clock().UTC(),
+	}
+	delivery, err := s.deliverObservedEvent(ctx, target.Machine, target.ID, c, msg, observedEventOptions{
+		method: assistantwire.MethodConversationDaemonAlert, logFrom: "daemon alert " + in.Source,
+		goneCode: assistantwire.CodeConversationNotFound, targeted: true, replace: true,
+		queueMost: daemonalert.QueueMost,
+	})
+	if err != nil {
+		return daemonalert.Delivery{}, daemonalert.DeliveryRejection(err)
+	}
+	return daemonalert.Delivery{Status: assistantwire.DaemonAlertStatus(delivery), QueuedCount: s.queuedFor(target.ID)}, nil
 }
 
 // deliverKeptRelays moves a snapshot as one owner-requested notice, preserving the kept provenance block.
