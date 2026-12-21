@@ -183,6 +183,8 @@ type Options struct {
 	// WriterEpoch returns the manager's current writer lease epoch (0 when unleased).
 	// Propagated on node.info handshakes and outbound RPC frames (W5-1 Hook #8).
 	WriterEpoch func() int64
+	// IsProbation reports whether the manager's current writer lease is in Stage-A handover probation.
+	IsProbation func() bool
 	// SideEffectGate fences outbound side-effecting node calls/notifications when the
 	// manager's writer lease is fenced, frozen, or in probation. Nil disables gating.
 	SideEffectGate *rpc.SideEffectGate
@@ -1273,8 +1275,11 @@ type Summary struct {
 // given on this connection is not known, as report has it). Until: until when the machine is shown as before while
 // its node is away (the reconnect grace, a warm start after a restart, a resident's reload); zero when it is not.
 type Shown struct {
-	Listed bool
-	Until  time.Time
+	// Generation is an opaque, process-local identity. It changes when a
+	// new connection takes over even if the wall clock has not advanced.
+	Generation *byte `json:"-"`
+	Listed     bool
+	Until      time.Time
 }
 
 // Shown is machine id's Shown; false when there is no such machine.
@@ -1286,7 +1291,7 @@ func (d *Devices) Shown(id string) (Shown, bool) {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := Shown{Listed: m.sessions != nil || m.sessionsListed}
+	s := Shown{Listed: m.sessions != nil || m.sessionsListed, Generation: m.sessionGeneration}
 	if m.warmLocked(now) {
 		s.Until = m.warmUntil
 	}
