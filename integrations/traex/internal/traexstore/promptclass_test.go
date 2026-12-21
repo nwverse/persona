@@ -69,3 +69,35 @@ func TestRound2IsPagePromptAutomaticTemplates(t *testing.T) {
 		t.Fatal("tool_result kind must not be a page prompt")
 	}
 }
+
+func TestLeadingContextBlockHandlesTagPrefixesAndNestedSelfClosingTags(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+	}{
+		{
+			name: "longer tag prefix before nested same-name context block",
+			text: "<persona-context kind=\"env\"><persona-context-note>x</persona-context-note><persona-context>inner</persona-context> tail</persona-context>\n<persona-wake>wake</persona-wake>",
+		},
+		{
+			name: "nested self-closing context tag with attributes",
+			text: "<persona-context kind=\"patrol\"><persona-context kind=\"meta\" /></persona-context>\ncheck status",
+		},
+		{
+			name: "nested compact self-closing context tag",
+			text: "<persona-context kind=\"supervise\"><persona-context/></persona-context>\ncheck status",
+		},
+		{
+			name: "outer compact self-closing context tag before automatic marker",
+			text: "<persona-context/>\n<persona-wake>wake</persona-wake>",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			it := runtimesdk.SessionItem{Role: "user", Kind: "text", Text: tc.text}
+			if isPagePrompt(it) {
+				t.Fatalf("automatic record was misclassified as a real user prompt: %q", tc.text)
+			}
+		})
+	}
+}
