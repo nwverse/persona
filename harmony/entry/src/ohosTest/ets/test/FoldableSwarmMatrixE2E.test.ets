@@ -4,7 +4,7 @@ import { abilityDelegatorRegistry, Component, Driver, MatchPattern, ON, On } fro
 import type { Rect } from '@kit.TestKit';
 import { describe, it } from '@ohos/hypium';
 import { parseAuthoritativeSwarmBoard, swarmBoardPath } from '../../../main/ets/core/SwarmBoard';
-import type { SwarmBoardView } from '../../../main/ets/core/SwarmBoard';
+import type { SwarmBoardView, SwarmMemberView } from '../../../main/ets/core/SwarmBoard';
 import { extractDriverDescriptor, resolveDriverDisplayTitle } from '../../../main/ets/core/DriverDescriptor';
 import { Wire } from '../../../main/ets/models/Wire';
 import { fixtureArgument } from './NativeTransport.test';
@@ -49,6 +49,11 @@ function stale(error: BusinessError): boolean {
   return error.code === 17000004 || /NoCandidates|17000004/.test(error.message);
 }
 
+// UiTest can return null rather than an empty array when nothing matches.
+function components(list: Component[] | null): Component[] {
+  return Array.isArray(list) ? list : [];
+}
+
 async function find(driver: Driver, name: string, scope: string = '', text: boolean = false): Promise<Component | undefined> {
   try {
     const target: On = text ? ON.text(name) : ON.id(name);
@@ -58,7 +63,7 @@ async function find(driver: Driver, name: string, scope: string = '', text: bool
     if (name === 'chat.tasks.needs' || name === 'chat.tasks.progress') {
       let pinned: Component | undefined = undefined;
       let bottom = -1;
-      for (const node of await driver.findComponents(target)) {
+      for (const node of components(await driver.findComponents(target))) {
         const box = await node.getBounds();
         if (box.bottom > bottom) {
           bottom = box.bottom;
@@ -91,7 +96,7 @@ async function tap(driver: Driver, id: string, scope: string = ''): Promise<void
 async function waitGone(driver: Driver, id: string): Promise<void> {
   await waitForMockHubCondition(driver, 'dismissal of ' + id, async (): Promise<boolean> => {
     try {
-      return (await driver.findComponents(ON.id(id))).length === 0;
+      return (await driver.findComponent(ON.id(id))) == null;
     } catch (error) {
       if (stale(error as BusinessError)) return false;
       throw error as Error;
@@ -99,32 +104,40 @@ async function waitGone(driver: Driver, id: string): Promise<void> {
   });
 }
 
-// Wait out rail/sheet transitions. Reacquire the whole group if a poll replaced a component mid-read.
+// Bounds arrive over separate IPC calls. Only assert geometry after two complete, identical polls.
+async function stableRegions(driver: Driver, viewport: Rect, description: string,
+  read: () => Promise<Region[]>): Promise<Region[]> {
+  let previous: string = '';
+  let rows: Region[] = [];
+  await waitForMockHubCondition(driver, 'stable ' + description, async (): Promise<boolean> => {
+    rows = await read();
+    const current: string = JSON.stringify(rows);
+    if (rows.length > 0 && current === previous) return true;
+    previous = current;
+    return false;
+  }, 15000);
+  assertRegions(viewport, rows);
+  return rows;
+}
+
 async function measure(driver: Driver, parent: Rect, ids: string[], scope: string = '', texts: string[] = [],
   scrollContent: boolean = false): Promise<Region[]> {
-  let previous: string = '';
-  let peers: Region[] = [];
-  const names = ids.concat(texts);
-  await waitForMockHubCondition(driver, 'stable ' + names.join(', '), async (): Promise<boolean> => {
+  const names: string[] = ids.concat(texts);
+  return stableRegions(driver, parent, names.join(', '), async (): Promise<Region[]> => {
     try {
-      peers = [];
+      const peers: Region[] = [];
       for (let i = 0; i < names.length; i++) {
         const node = await find(driver, names[i], scope, i >= ids.length);
-        if (!node) return false;
-        const bounds = await node.getBounds();
+        if (!node) return [];
+        const bounds: Rect = await node.getBounds();
         peers.push({ name: names[i], bounds: scrollContent ? visibleSlice(parent, bounds) : bounds });
       }
-      const current = JSON.stringify(peers);
-      if (current === previous) return true;
-      previous = current;
-      return false;
+      return peers;
     } catch (error) {
-      if (stale(error as BusinessError)) return false;
+      if (stale(error as BusinessError)) return [];
       throw error as Error;
     }
-  }, 15000);
-  assertRegions(parent, peers);
-  return peers;
+  });
 }
 
 // Vertical scroll content may straddle the viewport. Never clip horizontal overflow or fixed controls.
@@ -134,27 +147,26 @@ export function visibleSlice(viewport: Rect, bounds: Rect): Rect {
 }
 
 // Compare the visible list items, not the recycled rows above or below the scroll window.
-async function visibleRows(driver: Driver, viewport: Rect, scope: string, prefix: string): Promise<void> {
-  await waitForMockHubCondition(driver, 'visible rows in ' + scope, async (): Promise<boolean> => {
+export async function visibleRows(driver: Driver, viewport: Rect, scope: string, prefix: string): Promise<void> {
+  await stableRegions(driver, viewport, 'visible rows in ' + scope, async (): Promise<Region[]> => {
     try {
-      const nodes = await driver.findComponents(ON.id(prefix, MatchPattern.STARTS_WITH).within(ON.id(scope)));
+      const target: On = ON.id(prefix, MatchPattern.STARTS_WITH).within(ON.id(scope));
       const rows: Region[] = [];
-      for (const node of nodes) {
-        const bounds = await node.getBounds();
+      for (const node of components(await driver.findComponents(target))) {
+        const bounds: Rect = await node.getBounds();
         if (bounds.bottom <= viewport.top || bounds.top >= viewport.bottom) continue;
         rows.push({ name: await node.getId(), bounds: visibleSlice(viewport, bounds) });
       }
-      assertRegions(viewport, rows);
-      return rows.length > 0;
+      return rows;
     } catch (error) {
-      if (stale(error as BusinessError)) return false;
+      if (stale(error as BusinessError)) return [];
       throw error as Error;
     }
   });
 }
 
 // Scroll only the active surface. A retained Scroll can reopen below the goal, so search both directions.
-async function reveal(driver: Driver, container: string, scope: string, name: string, text: boolean,
+export async function reveal(driver: Driver, container: string, scope: string, name: string, text: boolean,
   last: string = '', startAbove: boolean = false): Promise<Rect> {
   let viewport: Rect = { left: 0, top: 0, right: 0, bottom: 0 };
   let steps = 0;
@@ -169,13 +181,12 @@ async function reveal(driver: Driver, container: string, scope: string, name: st
       const lastBox = end ? await end.getBounds() : undefined;
       const height = viewport.bottom - viewport.top;
       if (height <= 0) return false;
-      if (firstBox && lastBox && inside(viewport, firstBox) && inside(viewport, lastBox) &&
-        firstBox.top >= viewport.top + 4 && lastBox.bottom <= viewport.bottom - 4) return true;
+      if (firstBox && lastBox && inside(viewport, firstBox) && inside(viewport, lastBox)) return true;
       const x = Math.floor((viewport.left + viewport.right) / 2);
       const y = Math.floor((viewport.top + viewport.bottom) / 2);
       const offset = Math.floor(height / 6);
       let back = startAbove;
-      if (firstBox) back = firstBox.top < viewport.top + 4;
+      if (firstBox) back = firstBox.top < viewport.top;
       else if (lastBox) back = true;
       else if (Math.floor(steps++ / 8) % 2 === 1) back = !back;
       await driver.swipe(x, back ? y - offset : y + offset, x, back ? y + offset : y - offset, 800);
@@ -232,6 +243,35 @@ async function conversation(driver: Driver, screen: Rect, chrome: string[]): Pro
   return peers;
 }
 
+// Authors can have the same names as roster members. Only count rows between the two headings.
+export async function checkRoster(driver: Driver, roster: string, updates: string, names: string[]): Promise<void> {
+  const viewport: Rect = await reveal(driver, INSPECTOR, BOARD, roster, true, updates);
+  const headings: Region[] = await measure(driver, viewport, [], BOARD, [roster, updates]);
+  const area: Rect = { left: headings[0].bounds.left, right: headings[0].bounds.right,
+    top: headings[0].bounds.bottom, bottom: headings[1].bounds.top };
+  await stableRegions(driver, area, 'roster: ' + names.join(', '), async (): Promise<Region[]> => {
+    try {
+      const rows: Region[] = [];
+      for (const name of names) {
+        // ArkUI may expose the name alone or group it with the role and state.
+        const target: On = ON.text(name, MatchPattern.STARTS_WITH).within(ON.id(BOARD));
+        for (const node of components(await driver.findComponents(target))) {
+          const bounds: Rect = await node.getBounds();
+          if (!inside(area, bounds)) continue;
+          const label: string = await node.getText();
+          if (label !== name && !label.startsWith(name + ',')) continue;
+          rows.push({ name: name, bounds: bounds });
+          break;
+        }
+      }
+      return rows.length === names.length ? rows : [];
+    } catch (error) {
+      if (stale(error as BusinessError)) return [];
+      throw error as Error;
+    }
+  });
+}
+
 async function wideInspector(driver: Driver, screen: Rect, board: SwarmBoardView, dark: boolean): Promise<void> {
   // The X7 starts with two panes. Opening Pulse trades the expanded master for a rail, not an overlay.
   if (await find(driver, INSPECTOR)) {
@@ -265,6 +305,7 @@ async function wideInspector(driver: Driver, screen: Rect, board: SwarmBoardView
   await reveal(driver, INSPECTOR, BOARD, board.threads[0].title, true, roster);
   await measure(driver, viewport, [], BOARD, [board.threads[0].title, board.threads[0].workerNames.join(' · '), roster]);
   const updates = dark ? '看板动态' : 'Board updates'; // i18n-ignore: localized board heading
+  await checkRoster(driver, roster, updates, board.members.map((member: SwarmMemberView): string => member.name));
   const update = board.messages[board.messages.length - 1].text;
   await reveal(driver, INSPECTOR, BOARD, updates, true, update);
   await measure(driver, viewport, [], BOARD, [updates, board.messages[0].text, update]);
@@ -289,8 +330,8 @@ async function compactSheet(driver: Driver, screen: Rect, workerLabel: string, d
   // Merged navigation has neither tab; separate navigation must expose both.
   if (await find(driver, 'shell.persona') || await find(driver, 'shell.agents')) chrome.push('shell.persona', 'shell.agents');
   await conversation(driver, screen, chrome);
-  if (await find(driver, INSPECTOR) || await find(driver, RAIL) || await find(driver, BOARD)) {
-    throw new Error('Unexpected side pane on compact display');
+  for (const id of ['shell.peer', 'persona.main', 'shell.fold.inspector', RAIL, INSPECTOR, BOARD]) {
+    await waitGone(driver, id);
   }
   await tap(driver, 'chat.tasks.needs');
   const tray = await measure(driver, screen, ['chat.tasks.tray', COMPOSER]);
@@ -317,7 +358,13 @@ async function compactSheet(driver: Driver, screen: Rect, workerLabel: string, d
   });
 }
 
-async function exercise(driver: Driver, fixture: LiveFixture, dark: boolean): Promise<void> {
+export function requestedWide(): boolean {
+  const form: string = fixtureArgument('mockHubForm') || 'compact';
+  if (form !== 'wide' && form !== 'compact') throw new Error('Expected -s mockHubForm wide or compact');
+  return form === 'wide';
+}
+
+async function exercise(driver: Driver, fixture: LiveFixture, wide: boolean, dark: boolean): Promise<void> {
   try {
     await launchMockHubAbility({ appearance: dark ? 'dark' : 'light', language: dark ? 'zh-CN' : 'en-US' });
     const mode = dark ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT;
@@ -332,11 +379,7 @@ async function exercise(driver: Driver, fixture: LiveFixture, dark: boolean): Pr
     });
     const size = await driver.getDisplaySize();
     const screen: Rect = { left: 0, top: 0, right: size.x, bottom: size.y };
-    // UITest reports physical pixels. The unfolded X7 is nearly square, unlike the portrait phone/cover.
-    const wide = size.x / size.y >= 0.7;
-    const requested = fixtureArgument('mockHubForm');
-    if (requested && requested !== (wide ? 'wide' : 'compact')) throw new Error('Unexpected display ' + JSON.stringify(size));
-    await measure(driver, screen, [TRANSCRIPT, COMPOSER, wide ? 'shell.peer' : 'shell.spaces']);
+    await measure(driver, screen, [TRANSCRIPT, COMPOSER]);
     if (wide) await wideInspector(driver, screen, fixture.board, dark);
     else await compactSheet(driver, screen, fixture.workerLabel, dark);
     await captureMockHubShot(driver, dark ? 'w89_foldable_inspector_dark' : 'w89_foldable_swarm_light');
@@ -351,12 +394,13 @@ async function exercise(driver: Driver, fixture: LiveFixture, dark: boolean): Pr
 export default function foldableSwarmMatrixE2ETests(): void {
   describe('FoldableSwarmMatrixE2E', (): void => {
     it('checks_live_swarm_and_worker_geometry_in_both_themes', 0, async (): Promise<void> => {
+      const wide: boolean = requestedWide();
       try {
         await mockHubReset();
-        const driver = Driver.create();
-        const fixture = await liveBoard();
-        await exercise(driver, fixture, false);
-        await exercise(driver, fixture, true);
+        const driver: Driver = Driver.create();
+        const fixture: LiveFixture = await liveBoard();
+        await exercise(driver, fixture, wide, false);
+        await exercise(driver, fixture, wide, true);
       } catch (error) {
         throw error as Error;
       } finally {

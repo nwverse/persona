@@ -42,8 +42,10 @@ const hooks = registerHooks({
       export const Hypium = { hypiumTest: (delegator, options, register) => register() };
       export function describe(name, register) { suites.push(name); register(); }
       export function it(name, flags, run) { cases.push({ name, run }); }
-      export const ConfigurationConstant = {}, TestRunner = {}, Driver = {}, Component = {}, MatchPattern = {};
-      export const ON = {}, On = {}, expect = {}, http = {}, display = {}, nativeIPv6TransportTests = () => {};
+      export const ConfigurationConstant = {}, TestRunner = {}, Driver = {}, Component = {}, MatchPattern = { STARTS_WITH: 1 };
+      const selector = value => ({ value, within: scope => ({ value, scope: scope.value }) });
+      export const ON = { id: selector, type: selector, text: selector }, On = {}, expect = {}, http = {}, display = {};
+      export const nativeIPv6TransportTests = () => {};
       export const nativeXiaoYiHubE2ETests = {}, nativeXiaoYiPreviewHold = {}, wave79CoreTests = {}, wave79VisualTests = {};
       export default function unrelated() { suites.push('native'); }
     ` };
@@ -54,7 +56,8 @@ const hooks = registerHooks({
 });
 const { args, suites, cases } = await import('wave89:platform');
 const { default: TestAbility } = await import('../entry/src/ohosTest/ets/testability/TestAbility.ets');
-const { assertRegions, visibleSlice, liveBoard } = await import('../entry/src/ohosTest/ets/test/FoldableSwarmMatrixE2E.test.ets');
+const { assertRegions, visibleSlice, visibleRows, reveal, checkRoster, requestedWide, liveBoard } =
+  await import('../entry/src/ohosTest/ets/test/FoldableSwarmMatrixE2E.test.ets');
 const { SwarmBoardModel } = await import('../entry/src/main/ets/models/SwarmBoardModel.ets');
 const inspector = await import('../entry/src/main/ets/core/SwarmFoldInspector.ts');
 const { planPostureTransition } = await import('../entry/src/main/ets/core/TriFoldCockpit.ts');
@@ -113,6 +116,78 @@ test('vertical scrolling keeps visible card edges without hiding sideways overfl
   assert.throws(() => assertRegions(viewport, [first, slice(region('last', 64, 439, 530, 299))]), /Overlap/);
   assert.throws(() => assertRegions(viewport, [slice(region('wide', 64, 440, 530))]), /Out of bounds/);
   assert.throws(() => assertRegions(viewport, [slice(region('hidden', 64, 439, 100))]), /Out of bounds/);
+});
+
+test('mockHubForm selects the expected shell independently of display dimensions', t => {
+  const key = '-s mockHubForm';
+  t.after(() => { delete args[key]; });
+  assert.equal(requestedWide(), false);
+  args[key] = 'wide';
+  assert.equal(requestedWide(), true);
+  args[key] = 'compact';
+  assert.equal(requestedWide(), false);
+  args[key] = 'auto';
+  assert.throws(requestedWide, /mockHubForm/);
+});
+
+function component(id, top, bottom) {
+  return { getId: async () => id, getText: async () => id, getBounds: async () => region(id, 0, 100, bottom, top).bounds };
+}
+
+test('row checks retry null, skewed and stale reads but reject stable overlap', async () => {
+  const viewport = region('list', 0, 100, 100).bounds;
+  const first = component('row.1', 0, 50);
+  const overlap = [first, component('row.2', 49, 100)];
+  const aligned = [first, component('row.2', 50, 100)];
+  const stale = { getBounds: async () => { throw Object.assign(new Error(), { code: 17000004 }); } };
+  const polls = [null, overlap, aligned, null, aligned, [stale], aligned, aligned];
+  const driver = {
+    findComponents: async () => { assert.ok(polls.length); return polls.shift(); },
+    delayMs: async () => {}
+  };
+  await visibleRows(driver, viewport, 'list', 'row.');
+  assert.equal(polls.length, 0);
+  polls.push(overlap, overlap);
+  await assert.rejects(visibleRows(driver, viewport, 'list', 'row.'), /Overlap/);
+  assert.equal(polls.length, 0);
+});
+
+test('reveal retries a missing dock and accepts exact scroll limits without swiping again', async () => {
+  const scroll = component('Scroll', 10, 110);
+  const polls = [null, [component('dock', 10, 110)]];
+  const driver = {
+    findComponent: async () => scroll,
+    findComponents: async () => polls.shift(),
+    swipe: async () => { assert.equal(polls.length, 1); },
+    delayMs: async () => {}
+  };
+  assert.deepEqual(await reveal(driver, 'panel', '', 'chat.tasks.needs', false), await scroll.getBounds());
+  assert.equal(polls.length, 0);
+});
+
+test('only inspector roster rows count, not thread text or duplicate update authors', async () => {
+  const names = ['Lead', 'Layout', 'Checks'];
+  const headings = { Members: component('Members', 10, 20), 'Board updates': component('Board updates', 70, 80) };
+  const rows = [component('Lead, Coordinator, Working', 20, 30), component('Layout', 30, 40), component('Checks', 40, 50)];
+  const extras = [component('Layout · Checks', 0, 10), component('Lead', 80, 90), component('Layout', 90, 100)];
+  let retries = 0;
+  const driver = {
+    findComponent: async ({ value, scope }) => {
+      if (value === 'Scroll' && scope === 'fold.inspector.panel') return component('Scroll', 0, 100);
+      return scope === 'swarm.board.panel' ? headings[value] : null;
+    },
+    findComponents: async ({ value, scope }) => {
+      assert.equal(scope, 'swarm.board.panel');
+      const matches = [];
+      for (const node of extras.concat(rows)) if ((await node.getText()).startsWith(value)) matches.push(node);
+      return matches.length ? matches : null;
+    },
+    delayMs: async () => { if (++retries > 4) throw new Error('poll limit'); }
+  };
+  await checkRoster(driver, 'Members', 'Board updates', names);
+  rows.splice(1, 1);
+  retries = 0;
+  await assert.rejects(checkRoster(driver, 'Members', 'Board updates', names), /waiting for stable roster/);
 });
 
 // Use the same posture preferences, shell gate and three-pane solver as Index.cockpitBudget.
@@ -191,28 +266,45 @@ for (const [device, width, height, widthClass, foldStatus, foldDisplayMode, post
     assert.equal(wide, tier !== 'single');
     checkPanes(layout, width, height, wide, undefined, initial);
     checkPanes(layout, width, height, wide, !layout.autoShowInspector, toggled ?? initial);
-
-    const tabletop = { hoverMode: layout.hoverMode, windowHeightVp: height, creaseTopVp: 377,
-      creaseHeightVp: 18, keyboardHeightVp: 0, safeTopVp: 28, safeBottomVp: 0 };
-    const split = resolveHoverFlexLayout(tabletop);
-    assert.equal(split.active, posture === 'hover_tabletop');
-    if (split.active) {
-      const deckTop = height - split.bottomPaneHeightVp;
-      assert.ok(split.topPaneHeightVp > tabletop.safeTopVp && split.topPaneHeightVp <= tabletop.creaseTopVp);
-      assert.ok(deckTop >= tabletop.creaseTopVp + tabletop.creaseHeightVp && deckTop < height);
-      assert.equal(split.topPaneHeightVp + split.creaseBandVp, deckTop);
-      assertRegions(region('display', 0, width, height).bounds, [
-        region('transcript', 0, width, split.topPaneHeightVp, tabletop.safeTopVp),
-        region('crease', 0, width, tabletop.creaseTopVp + tabletop.creaseHeightVp, tabletop.creaseTopVp),
-        region('controls', 0, width, height, deckTop)
-      ]);
-      const typing = resolveHoverFlexLayout({ ...tabletop, keyboardHeightVp: 284 });
-      assert.equal(typing.suspendedForKeyboard, true);
-      assert.equal(typing.active, false);
-      assert.equal(resolveHoverFlexLayout({ ...tabletop, creaseHeightVp: 0 }).active, false);
-    }
+    assert.equal(layout.hoverMode, posture === 'hover_tabletop');
   });
 }
+
+test('Wave 89: Mate X7 hover splits transcript and controls around the physical crease', () => {
+  const layout = fold.resolveFoldLayout({ windowWidthVp: 707, windowHeightVp: 773, widthClass: 'md',
+    isFoldable: true, foldStatus: fold.FOLD_STATUS_HALF_FOLDED, foldDisplayMode: fold.FOLD_DISPLAY_MODE_FULL,
+    nativeHoverAvailable: true });
+  const tabletop = { hoverMode: layout.hoverMode, windowHeightVp: 773, creaseTopVp: 377,
+    creaseHeightVp: 18, keyboardHeightVp: 0, safeTopVp: 28, safeBottomVp: 0 };
+  const split = resolveHoverFlexLayout(tabletop);
+  assert.equal(split.active, true);
+  assert.deepEqual([split.topPaneHeightVp, split.creaseBandVp, split.bottomPaneHeightVp], [377, 18, 378]);
+  assertRegions(region('display', 0, 707, 773).bounds, [
+    region('transcript', 0, 707, split.topPaneHeightVp, tabletop.safeTopVp),
+    region('crease', 0, 707, tabletop.creaseTopVp + tabletop.creaseHeightVp, tabletop.creaseTopVp),
+    region('controls', 0, 707, 773, 773 - split.bottomPaneHeightVp)
+  ]);
+  const typing = resolveHoverFlexLayout({ ...tabletop, keyboardHeightVp: 284 });
+  assert.equal(typing.suspendedForKeyboard, true);
+  assert.equal(typing.active, false);
+  assert.equal(resolveHoverFlexLayout({ ...tabletop, hoverMode: false }).active, false);
+  assert.equal(resolveHoverFlexLayout({ ...tabletop, creaseHeightVp: 0 }).active, false);
+});
+
+test('Wave 89: Mate XT triple posture follows either native signal below the width fallback', () => {
+  const window = { windowWidthVp: 880, windowHeightVp: 744, widthClass: 'md', isFoldable: true,
+    nativeHoverAvailable: false, foldStatus: fold.FOLD_STATUS_UNKNOWN, foldDisplayMode: fold.FOLD_DISPLAY_MODE_UNKNOWN };
+  assert.equal(fold.resolveTriFoldMatrixEntry(window).screenTier, 'dual');
+  for (const input of [{ ...window, foldStatus: fold.FOLD_STATUS_EXPANDED_WITH_SECOND_EXPANDED },
+    { ...window, foldDisplayMode: fold.FOLD_DISPLAY_MODE_GLOBAL_FULL }]) {
+    const matrix = fold.resolveTriFoldMatrixEntry(input);
+    assert.equal(matrix.posture, 'trifold_unfolded');
+    assert.equal(matrix.screenTier, 'triple');
+    assert.equal(matrix.hingeCount, 2);
+    assert.equal(matrix.preservesInspector, true);
+    assert.equal(fold.resolveFoldLayout(input).autoShowInspector, true);
+  }
+});
 
 async function startHub(t, enabled) {
   const script = fileURLToPath(new URL('../../scripts/mock/mock_hub.py', import.meta.url));
@@ -286,6 +378,7 @@ test('live Assistant and worker boards share the inspector roster and advance th
   assert.equal(board.goalTitle, 'Check every screen');
   assert.equal(board.threads[0].title, 'Widget layout');
   assert.deepEqual(board.threads[0].workerNames, ['Layout', 'Checks']);
+  assert.deepEqual(board.members.map(member => member.name), ['Lead', 'Layout', 'Checks']);
   const fixture = await liveBoard(call);
   assert.equal(fixture.board.swarmId, board.swarmId);
   assert.match(fixture.workerLabel, /Claude/);
