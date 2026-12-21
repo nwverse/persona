@@ -144,7 +144,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		in.UILabs != (assistantwire.UILabs{}) || len(resets) != 0 || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.ReadableWorkRows != nil || in.WorkspaceCheckpointRewind != nil || in.CollaborationRoles != nil || in.MemoryExtensionStandingBytes != nil ||
 		settings.VisualAnswersTouched(in.VisualAnswersDensityRaw, in.IntelligentUIV1, in.VisualAnswersLane2B) ||
 		in.WorktreeBuildCache != nil || in.HealthStrengthAtlas != nil || in.SidebarDerivedNav != nil ||
-		in.MemoryDreaming != nil || in.MemoryDreamingLeaders != nil || in.OutboundVoiceGate != nil || in.OutboundComposeMode != nil || in.OutboundDocBriefMode != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.MemoryHandoffStanding != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil || in.WaitUntil != nil || in.FeatureChannel != nil || in.FeatureOverrides != nil) && !s.explicitSettingsTarget(w, r) {
+		in.MemoryDreaming != nil || in.OutboundVoiceGate != nil || in.OutboundComposeMode != nil || in.OutboundDocBriefMode != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.MemoryHandoffStanding != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil || in.WaitUntil != nil || in.FeatureChannel != nil || in.FeatureOverrides != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
 	if in.HealthStrengthAtlas != nil && !s.healthOn() {
@@ -899,9 +899,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		v.HandoffRequiresStructure = cmp.Or(in.HandoffRequiresStructure, v.HandoffRequiresStructure)
 		if in.MemoryDreaming != nil {
 			v.MemoryDreaming = in.MemoryDreaming
-		}
-		if in.MemoryDreamingLeaders != nil {
-			v.MemoryDreamingLeaders = in.MemoryDreamingLeaders
 		}
 		if in.OutboundVoiceGate != nil {
 			v.OutboundVoiceGate = in.OutboundVoiceGate

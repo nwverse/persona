@@ -514,8 +514,6 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		{Setting: settings.ManagerEntry("assistant.memory_dreaming", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.memoryDreaming(ctx)), nil },
 			set: s.setMemoryDreaming},
-		s.offByDefaultBoolSetting("assistant.memory_dreaming_leaders", "assistant-settings_tool.change_memory_dreaming_leaders", getSet,
-			func(v *Settings) **bool { return &v.MemoryDreamingLeaders }),
 		{Setting: settings.ManagerEntry("assistant.close_ended_terminals", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.closeEndedTerminals(ctx)), nil },
 			set: s.setCloseEndedTerminals},

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
 	"github.com/nwverse/persona/server/internal/assistant/memoryquality"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -40,12 +41,15 @@ const (
 // a pass asks for it (mainMachine), since working it out may ask the computers for their sessions. The zero
 // Binding has no main conversation and dreaming off.
 type Binding struct {
-	machine         string
-	main            string
-	dreaming        bool
-	dreamingLeaders bool
-	leaders         []DreamLeaderTarget
-	confirm         func(context.Context) string
+	machine  string
+	main     string
+	dreaming bool
+	confirm  func(context.Context) string
+	// supervision is the root's shared supervised directory, constructed with the same restricted-origin
+	// closure used by every other supervisor path. The component reads active seats through it so the safety
+	// filtering is reused, not re-implemented.
+	supervision    supervisionstore.Directory
+	hasSupervision bool
 }
 
 // NewBinding is the binding of settings that name machine and main, with memory dreaming on or off; confirm
@@ -54,13 +58,11 @@ func NewBinding(machine, main string, dreaming bool, confirm func(context.Contex
 	return Binding{machine: machine, main: main, dreaming: dreaming, confirm: confirm}
 }
 
-// WithLeaderDreaming enables the opt-in pass that also distills explicit corrections from direction-leader
-// conversations. The flag is off by default and only adds source conversations; the consolidated note still
-// lands in the assistant's own dreaming.md. leaders is the active direction-seat list the root resolved through
-// its supervised directory (so the component needs no new Host method and the Host width baseline stays unchanged).
-func (b Binding) WithLeaderDreaming(on bool, leaders []DreamLeaderTarget) Binding {
-	b.dreamingLeaders = on
-	b.leaders = leaders
+// WithLeaderSources attaches the shared supervised directory used by the opt-in leader pass. The pass itself reads
+// the switch from the component store; attaching sources never enables anything.
+func (b Binding) WithLeaderSources(dir supervisionstore.Directory) Binding {
+	b.supervision = dir
+	b.hasSupervision = true
 	return b
 }
 
@@ -145,8 +147,10 @@ func (c *Component) memoryDream(ctx context.Context) {
 		return
 	}
 	preferencesWithEvidenceGate(st, dreamHost{c, b}).Run(ctx, machine, b.main, cwd, c.host.ManagerID())
-	if b.dreamingLeaders {
-		c.memoryDreamLeaders(ctx, b, machine, cwd)
+	// The leader source is opt-in via the component store key and only runs when the root attached the shared
+	// supervised directory. The switch is read here so no root Settings field is needed.
+	if leadersEnabled(ctx, st) && b.hasSupervision {
+		c.memoryDreamLeaders(ctx, b, machine, cwd, st)
 	}
 }
 
@@ -158,12 +162,16 @@ const maxLeaderDreamPasses = 2
 // the assistant's confirmed machine are processed here: the consolidated note stays the assistant's own dreaming.md
 // (same machine and cwd as the main pass), while each leader transcript is read through its own session and watermark.
 // Runs are serial because the run journal holds a single active operation.
-func (c *Component) memoryDreamLeaders(ctx context.Context, b Binding, machine, cwd string) {
-	st := c.host.Store()
-	if st == nil {
-		return
+func (c *Component) memoryDreamLeaders(ctx context.Context, b Binding, machine, cwd string, st Store) {
+	targets := leaderTargets(ctx, b.supervision, b)
+	// Resolve reachability through the Host's device lookup; cwd for the sink is the assistant cwd already used
+	// by the main pass, so leader candidates only need the machine/online facts here.
+	for i := range targets {
+		if dev, ok := c.host.Device(ctx, targets[i].Machine); ok {
+			targets[i].Online = dev.Online || dev.Reachable
+		}
 	}
-	leaders := selectDreamLeaders(b.leaders, b.main, machine,
+	leaders := selectDreamLeaders(targets, b.main, machine,
 		c.host.SameMachine, func(session string) bool { return c.host.SessionBusy(ctx, machine, session) })
 	for _, leader := range leaders {
 		if ctx.Err() != nil {

@@ -76,34 +76,9 @@ var _ memorydream.Host = memoryDreamHost{}
 func (h memoryDreamHost) Binding(ctx context.Context) memorydream.Binding {
 	s := h.s
 	cfg := s.settings(ctx)
-	b := memorydream.NewBinding(cfg.MachineID, cfg.Main, s.memoryDreamingOn(ctx, cfg), func(ctx context.Context) string {
+	return memorydream.NewBinding(cfg.MachineID, cfg.Main, s.memoryDreamingOn(ctx, cfg), func(ctx context.Context) string {
 		return s.confirmedMainMachine(ctx, cfg)
-	})
-	if !s.memoryDreamingLeadersOn(ctx, cfg) {
-		return b
-	}
-	return b.WithLeaderDreaming(true, s.memoryDreamLeaderTargets(ctx, cfg))
-}
-
-// memoryDreamingLeadersOn reports the opt-in assistant.memory_dreaming_leaders switch. Unset defaults off.
-func (s *Service) memoryDreamingLeadersOn(_ context.Context, v Settings) bool {
-	return v.MemoryDreamingLeaders != nil && *v.MemoryDreamingLeaders
-}
-
-// memoryDreamLeaderTargets resolves live direction-leader seats through the supervised directory (not the frozen
-// cfg.Leaders reference) and maps them in the component, keeping root wiring thin.
-func (s *Service) memoryDreamLeaderTargets(ctx context.Context, cfg Settings) []memorydream.DreamLeaderTarget {
-	seats, err := s.supervisors(ctx).ActiveSupervisors(ctx)
-	if err != nil {
-		return nil
-	}
-	return memorydream.LeaderTargetsFromSeats(seats, cfg.Main, cfg.MachineID, func(machine string) (bool, string) {
-		dev, ok := s.device(ctx, machine)
-		if !ok {
-			return false, ""
-		}
-		return dev.Online || dev.Reachable, s.spaceCwd(ctx, dev, "")
-	})
+	}).WithLeaderSources(s.supervisors(ctx))
 }
 
 func (h memoryDreamHost) ConversationAvailable(ctx context.Context, machine, id string) error {
