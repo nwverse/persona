@@ -1159,7 +1159,11 @@ func (c *Component) ExecuteAuditedSend(
 	}
 	state = db.SendStateDelivered
 	if err != nil {
-		if req.kind == "user_direct" && settled.releaseSendClaim {
+		// A group bot can lose membership between prepare and dispatch.
+		// Only a settled, pre-transport refusal may return to owner review.
+		if settled.releaseSendClaim && (req.kind == "user_direct" ||
+			req.kind == "standing_authorization" && settled.auditOutcome == string(connectorwire.SendFactOutcomeUnavailable) &&
+				outboundvoice.IsGroupBotKey(proto.SenderKey(req.selectedSender))) {
 			state = ""
 		} else {
 			state = db.SendStateUnknown // even a known failure needs a deliberate, manual retry
