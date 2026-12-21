@@ -187,6 +187,7 @@ export struct CoreTasksView {
   private openTaskLink(address: string, manager: string): void {
     if (!address.trim()) return;
     this.detailSheetOpen = false;
+    this.pendingDetailReopen = false;
     if (this.onScopedLink) {
       this.onScopedLink(address, manager);
       return;
@@ -230,11 +231,14 @@ export struct CoreTasksView {
   @Local private selectedTaskId: string = '';
   @Local private selectedTaskManager: string = '';
   @Local private detail: TasksKernelDetailResponse | undefined = undefined;
+  @Local private detailVersion: number = 0;
   @Local private rolePipeline: RolePipelineDocument | undefined = undefined;
   @Local private detailLoading: boolean = false;
   @Local private detailError: string = '';
   @Local private detailNotFound: boolean = false;
   @Local private detailSheetOpen: boolean = false;
+  private detailSheetVisible: boolean = false;
+  private pendingDetailReopen: boolean = false;
   @Local private actionBusy: boolean = false;
 
   @Local private composerOpen: boolean = false;
@@ -550,6 +554,7 @@ export struct CoreTasksView {
     this.detailError = '';
     this.detailNotFound = false;
     this.detailSheetOpen = false;
+    this.pendingDetailReopen = false;
     this.composerOpen = false;
     this.creating = false;
     this.handOffSheetOpen = false;
@@ -851,7 +856,12 @@ export struct CoreTasksView {
     this.selectedTaskId = cleanId;
     this.selectedTaskManager = (manager || '').trim() || this.activeManagerId();
     if (!this.directDetailOnly && !this.showSplitDetail) {
-      this.detailSheetOpen = true;
+      if (this.detailSheetVisible && !this.detailSheetOpen) {
+        this.pendingDetailReopen = true;
+      } else {
+        this.pendingDetailReopen = false;
+        this.detailSheetOpen = true;
+      }
     }
     await this.loadTaskDetail(cleanId, this.selectedTaskManager);
   }
@@ -1044,6 +1054,7 @@ export struct CoreTasksView {
       const parsed = parseCoreTaskDetailResponse(raw);
       if (parsed) {
         this.detail = parsed;
+        this.detailVersion += 1;
         if (parsed.task.title) {
           this.onTitle(parsed.task.title);
         }
@@ -1251,6 +1262,7 @@ export struct CoreTasksView {
       this.selectedTaskId = '';
       this.selectedTaskManager = '';
       this.detailSheetOpen = false;
+    this.pendingDetailReopen = false;
       if (!this.directDetailOnly) {
         await this.loadList(true);
       }
@@ -2403,7 +2415,9 @@ export struct CoreTasksView {
           }
         })
       } else if (this.detail) {
-        this.detailBody(this.detail)
+        ForEach([this.detail], (current: TasksKernelDetailResponse) => {
+          this.detailBody(current)
+        }, (current: TasksKernelDetailResponse) => current.task.id + '|' + String(this.detailVersion))
       } else {
         PersonaEmptyState({
           symbol: $r('sys.symbol.list_checkmark'),
@@ -3287,7 +3301,20 @@ export struct CoreTasksView {
           dragBar: true,
           showClose: false,
           backgroundColor: Colors.sheetBackground,
-          onDisappear: () => { this.detailSheetOpen = false; }
+          onAppear: () => {
+            this.detailSheetVisible = true;
+            this.pendingDetailReopen = false;
+          },
+          onDisappear: () => {
+            this.detailSheetVisible = false;
+            if (this.pendingDetailReopen) {
+              this.pendingDetailReopen = false;
+              this.detailSheetOpen = true;
+            } else {
+              this.detailSheetOpen = false;
+    this.pendingDetailReopen = false;
+            }
+          }
         })
 
       Column().width(0).height(0)

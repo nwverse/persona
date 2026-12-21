@@ -41,29 +41,80 @@ async function visible(driver: Driver, id: string, container: string = ''): Prom
   }
 }
 
+function scrollOwner(container: string): string {
+  if (container === 'core_tasks.detail.blocked_by' || container === 'core_tasks.detail.blocks' ||
+    container === 'core_tasks.detail.link.group') {
+    return DETAIL;
+  }
+  return container;
+}
+
 // Only scroll the owning list. A sheet can leave another copy of a title on the board behind it.
 async function find(driver: Driver, value: string, container: string = '', text: boolean = false,
   scroll: boolean = false, requireEnabled: boolean = false): Promise<Component> {
   let found: Component | undefined = undefined;
+  let swipes = 0;
+  let misses = 0;
+  let diag = 'init';
+  try {
   await waitForMockHubCondition(driver, value + ' in ' + container, async (): Promise<boolean> => {
     try {
       const target = selector(value, container, text);
-      found = await driver.findComponent(target);
-      if (!found && scroll && container) {
-        const list = await driver.findComponent(ON.id(container));
-        if (list) {
-          const bounds = await list.getBounds();
-          const offset = Math.floor((bounds.bottom - bounds.top) / 4);
-          if (offset > 0) found = await list.scrollSearch(target, true, Math.min(320, offset));
+      const hit = await driver.findComponent(target);
+      const scrollerId = scroll ? scrollOwner(container) : '';
+      if (scrollerId) {
+        const scroller = await driver.findComponent(ON.id(scrollerId));
+        if (!scroller) { diag = 'no-scroller'; return false; }
+        const view = await scroller.getBounds();
+        const midX = Math.floor((view.left + view.right) / 2);
+        const midY = Math.floor((view.top + view.bottom) / 2);
+        const fraction = scrollerId === DETAIL ? 3 : 2;
+        const step = Math.max(120, Math.floor((view.bottom - view.top) / fraction));
+        const half = Math.floor(step / 2);
+        if (!hit) {
+          diag = 'miss=' + String(misses + 1) + ' swipes=' + String(swipes) + ' view=' + JSON.stringify(view);
+          misses += 1;
+          if (misses < 2) return false;
+          if (swipes > 0 && swipes % 12 === 0) {
+            try { await scroller.scrollToTop(2000); } catch (_) {}
+          } else {
+            await driver.swipe(midX, midY + half, midX, midY - half, scrollerId === DETAIL ? 1200 : 2400);
+          }
+          swipes += 1;
+          return false;
+        }
+        misses = 0;
+        const rect = await hit.getBounds();
+        diag = 'hit rect=' + JSON.stringify(rect) + ' view=' + JSON.stringify(view) + ' swipes=' + String(swipes);
+        if (rect.right <= rect.left || rect.bottom <= rect.top) {
+          await driver.swipe(midX, midY + half, midX, midY - half, 1200);
+          swipes += 1;
+          return false;
+        }
+        const y = (rect.top + rect.bottom) / 2;
+        if (y >= view.bottom - 20) {
+          await driver.swipe(midX, midY + half, midX, midY - half, 1000);
+          swipes += 1;
+          return false;
+        }
+        if (y <= view.top + 20) {
+          await driver.swipe(midX, midY - half, midX, midY + half, 1000);
+          swipes += 1;
+          return false;
         }
       }
-      return !!found && (!requireEnabled || await found.isEnabled());
+      if (!hit || (requireEnabled && !(await hit.isEnabled()))) return false;
+      found = hit;
+      return true;
     } catch (error) {
       // A virtual list may be replaced between the lookup and the scroll.
       if (staleComponent(error as BusinessError)) return false;
       throw new Error('Cannot find ' + value + ': ' + (error as Error).message);
     }
-  });
+  }, 15000);
+  } catch (error) {
+    throw new Error((error as Error).message + ' [' + diag + ']');
+  }
   if (!found) throw new Error('Missing ' + value);
   return found;
 }
@@ -80,7 +131,7 @@ async function tap(driver: Driver, value: string, container: string = '', text: 
         throw new Error('Cannot tap ' + value + ': ' + (error as Error).message);
       }
       // A refresh invalidated the handle. Reacquire the enabled foreground widget.
-      await driver.delayMs(200);
+      try { await driver.delayMs(200); } catch (_) {}
     }
   }
 }
@@ -166,15 +217,15 @@ async function checkDependency(driver: Driver): Promise<void> {
   const prerequisite = 'core_tasks.detail.blocker.task.blk_demo_prep';
   await find(driver, prerequisite, DETAIL, false, true);
   await find(driver, 'Organize the test data', prerequisite, true);
-  await tap(driver, prerequisite, 'core_tasks.detail.blocked_by');
+  await tap(driver, prerequisite, 'core_tasks.detail.blocked_by', false, true);
   await find(driver, 'core_tasks.detail.blocks.task.todo_demo_report', DETAIL, false, true);
-  await tap(driver, 'core_tasks.detail.blocks.task.todo_demo_report', 'core_tasks.detail.blocks');
+  await tap(driver, 'core_tasks.detail.blocks.task.todo_demo_report', 'core_tasks.detail.blocks', false, true);
   await find(driver, 'core_tasks.detail.blocker.remove.blk_demo_prep', DETAIL, false, true);
   const reads = Wire.rows(await probe(), 'requests');
   const prepIndex = reads.findIndex(row => matches(row, 'GET', '/api/v1/tasks/todo_demo_prep'));
   expect(prepIndex > 0 && reads.slice(0, prepIndex).some(row => matches(row, 'GET', TASK)) &&
     reads.slice(prepIndex + 1).some(row => matches(row, 'GET', TASK))).assertTrue();
-  await tap(driver, 'core_tasks.detail.blocker.remove.blk_demo_prep', DETAIL);
+  await tap(driver, 'core_tasks.detail.blocker.remove.blk_demo_prep', DETAIL, false, true);
   await waitForMockHubCondition(driver, 'gate removal and detail and board reloads', async (): Promise<boolean> => {
     const rows = Wire.rows(await probe(), 'requests');
     const writes = rows.filter(row => matches(row, 'DELETE', GATE));
@@ -190,34 +241,43 @@ async function checkDependency(driver: Driver): Promise<void> {
   const sheet = await visible(driver, 'core_tasks.detail.close');
   if (sheet) {
     await tap(driver, 'core_tasks.detail.close');
-    await waitForMockHubCondition(driver, 'detail closed', async (): Promise<boolean> => !await visible(driver, DETAIL));
+    await waitForMockHubCondition(driver, 'detail closed', async (): Promise<boolean> =>
+      !await visible(driver, DETAIL) && !await visible(driver, 'core_tasks.detail.close'));
   }
   await find(driver, '空闲', REPORT, true); // i18n-ignore: refreshed zh-CN board row
-  if (sheet) await tap(driver, REPORT, BOARD);
+  if (sheet) {
+    await tap(driver, REPORT, BOARD);
+    await find(driver, 'Generate the report', DETAIL, true);
+  }
   await find(driver, REVIEW_SESSION, DETAIL, true, true);
   await find(driver, '执行轮次：2', DETAIL, true, true); // i18n-ignore: zh-CN rounds summary
   await find(driver, 'core_tasks.detail.link.1', DETAIL, false, true);
   await find(driver, 'Review forecast changes', 'core_tasks.detail.link.0', true);
   await find(driver, 'Forecast report', 'core_tasks.detail.link.1', true);
-  await tap(driver, 'core_tasks.detail.link.0', 'core_tasks.detail.link.group');
+  await tap(driver, 'core_tasks.detail.link.0', 'core_tasks.detail.link.group', false, true);
   await waitForMockHubCondition(driver, 'detail dismissed on deliverable open', async (): Promise<boolean> =>
     !(await visible(driver, 'core_tasks.detail.close')));
   await waitForSessionHeader(driver, REVIEW_SESSION);
 }
 
 async function checkPatchRow(driver: Driver, sign: '-' | '+', body: string): Promise<void> {
-  const line = await find(driver, body, PATCH, true);
-  const text = await line.getText();
-  if (text === sign + body) return;
-  // Compact WorkspacePatch strips the prefix and renders a separate gutter on the same row.
-  expect(text).assertEqual(body);
-  const bounds = await line.getBounds();
-  const marker = sign === '-' ? '−' : '+';
-  const gutters = await driver.findComponents(ON.text(marker, MatchPattern.CONTAINS).within(ON.id(PATCH)));
-  for (const gutter of gutters) {
-    const center = await gutter.getBoundsCenter();
-    if (center.x < bounds.left && center.y >= bounds.top && center.y < bounds.bottom &&
-      (await gutter.getText()).trim().endsWith(marker)) return;
+  try {
+    const line = await find(driver, body, PATCH, true);
+    const text = await line.getText();
+    if (text === sign + body) return;
+    // Compact WorkspacePatch strips the prefix and renders a separate gutter on the same row.
+    expect(text).assertEqual(body);
+    const bounds = await line.getBounds();
+    const marker = sign === '-' ? '−' : '+';
+    const raw = await driver.findComponents(ON.text(marker, MatchPattern.CONTAINS).within(ON.id(PATCH)));
+    const gutters: Component[] = Array.isArray(raw) ? raw : [];
+    for (const gutter of gutters) {
+      const center = await gutter.getBoundsCenter();
+      if (center.x < bounds.left && center.y >= bounds.top && center.y < bounds.bottom &&
+        (await gutter.getText()).trim().endsWith(marker)) return;
+    }
+  } catch (error) {
+    throw new Error('Checking ' + sign + ' patch row failed: ' + (error as Error).message);
   }
   throw new Error('Missing ' + sign + ' marker on patch row: ' + body);
 }
