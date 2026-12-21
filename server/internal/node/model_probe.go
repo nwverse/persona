@@ -96,25 +96,7 @@ func (n *Node) launcherOrchestratorCheck(ctx context.Context, name, model, sessi
 	if err != nil {
 		return false, nil
 	}
-	params := map[string]any{"model": model, "orchestrator": roles}
-	if sessionID != "" {
-		params["session_id"] = sessionID
-	}
-	if channel != nil {
-		params["channel"] = channel
-	}
-	var result struct {
-		Checked bool `json:"orchestrator_checked"`
-	}
-	if err := h.peer.Call(runtimeextras.PropagateRuntimeTrace(ctx), "launchers.orchestrator.check", params, &result); err != nil {
-		switch rpcCode(err) {
-		case proto.CodeOrchestratorOverrideUnsupported, "invalid_orchestrator_model":
-			return false, err
-		default:
-			return false, nil
-		}
-	}
-	return result.Checked, nil
+	return runtimeextras.CheckAgyOrchestrator(ctx, h.peer, channel, model, sessionID, roles)
 }
 
 func forwardedModel(probe Probe, model string) error {
