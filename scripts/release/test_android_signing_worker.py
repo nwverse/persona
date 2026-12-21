@@ -238,6 +238,25 @@ class SigningWorkerTests(unittest.TestCase):
         self.assertEqual(len(commit_cmds), 1)
         self.assertNotIn("read_bytes", commit_cmds[0])
 
+    def test_sdk_tool_selects_newest_stable_build_tools_numerically(self):
+        sdk = self.root / "sdk"
+        for version in ("9.0.0", "35.0.2", "35.0.10", "36.0.0-rc2", "36.0.0-rc10", "36.0.0", "VanillaIceCream"):
+            tool_path = sdk / "build-tools" / version / "apksigner"
+            tool_path.parent.mkdir(parents=True, exist_ok=True)
+            tool_path.write_text("#!/bin/sh\n")
+            tool_path.chmod(0o755)
+        config = dict(self.config, sdk_dir=str(sdk))
+        self.assertEqual(Path(worker.sdk_tool(config, "apksigner")).parent.name, "36.0.0")
+
+        rc_sdk = self.root / "rc-sdk"
+        for version in ("36.0.0-rc2", "36.0.0-rc10"):
+            tool_path = rc_sdk / "build-tools" / version / "apksigner"
+            tool_path.parent.mkdir(parents=True, exist_ok=True)
+            tool_path.write_text("#!/bin/sh\n")
+            tool_path.chmod(0o755)
+        rc_config = dict(self.config, sdk_dir=str(rc_sdk))
+        self.assertEqual(Path(worker.sdk_tool(rc_config, "apksigner")).parent.name, "36.0.0-rc10")
+
 
 if __name__ == "__main__":
     unittest.main()
