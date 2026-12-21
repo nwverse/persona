@@ -185,6 +185,8 @@ export struct CoreTasksView {
   }
 
   private openTaskLink(address: string, manager: string): void {
+    if (!address.trim()) return;
+    this.detailSheetOpen = false;
     if (this.onScopedLink) {
       this.onScopedLink(address, manager);
       return;

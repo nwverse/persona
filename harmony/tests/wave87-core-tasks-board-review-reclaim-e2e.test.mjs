@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { createInterface } from 'node:readline';
@@ -28,11 +28,12 @@ test('TestAbility registers only the selected live suite and never adds it to th
   const hooks = registerHooks({
     resolve(name, context, next) {
       if (name.startsWith('@') || name.endsWith('/NativeContext') ||
-        (name.endsWith('.test') && !/\/(CoreTasksBoardReview|PlanOwnerConfirm)E2E\.test$/.test(name))) {
+        (name.endsWith('.test') && !/\/(CoreTasksBoardReview|PlanOwnerConfirm|ChatQueueSteer)E2E\.test$/.test(name))) {
         return { url: 'wave87:platform', shortCircuit: true };
       }
-      if (context.parentURL?.endsWith('.ets') && name.startsWith('.')) {
-        return { url: new URL(name + '.ets', context.parentURL).href, shortCircuit: true };
+      if (context.parentURL?.endsWith('.ets') && name.startsWith('.') && !name.endsWith('.ts')) {
+        const ext = name.includes('/core/') ? '.ts' : '.ets';
+        return { url: new URL(name + ext, context.parentURL).href, shortCircuit: true };
       }
       return next(name, context);
     },
@@ -60,14 +61,21 @@ test('TestAbility registers only the selected live suite and never adds it to th
   t.after(() => hooks.deregister());
   const { args, suites, cases } = await import('wave87:platform');
   const { default: TestAbility } = await import('../entry/src/ohosTest/ets/testability/TestAbility.ets');
-  function run(selector) {
-    args['-s mockHubSuite'] = selector;
+  function run(selector, classArg) {
+    if (selector) args['-s mockHubSuite'] = selector;
+    else delete args['-s mockHubSuite'];
+    if (classArg) args['-s class'] = classArg;
+    else delete args['-s class'];
+    cases.length = 0;
     new TestAbility().onCreate();
     return suites.splice(0);
   }
-  assert.deepEqual(run('coreTasksBoardReview'), ['CoreTasksBoardReviewE2E']);
-  assert.equal(cases.length, 1);
-  assert.equal(typeof cases[0], 'function');
+  for (const classArg of [undefined, 'CoreTasksBoardReviewE2E', 'CoreTasksBoardReviewE2E#case']) {
+    assert.deepEqual(run(classArg ? undefined : 'coreTasksBoardReview', classArg), ['CoreTasksBoardReviewE2E']);
+    assert.equal(cases.length, 1);
+    assert.equal(typeof cases[0], 'function');
+  }
+  assert.deepEqual(run('chatQueueSteer'), ['ChatQueueSteerE2E']);
   assert.deepEqual(run('planOwnerConfirm'), ['PlanOwnerConfirmE2E']);
   assert.deepEqual(run('smoke'), ['MockHubHarnessSmoke']);
   assert.throws(() => run('unknown'), /Unsupported mockHubSuite/);
@@ -77,21 +85,35 @@ test('TestAbility registers only the selected live suite and never adds it to th
   assert.doesNotMatch(read('../entry/src/ohosTest/ets/test/List.test.ets'), /CoreTasksBoardReview/);
 });
 
+const script = fileURLToPath(new URL('../../scripts/mock/mock_hub.py', import.meta.url));
+
 async function startHub(t, review = true) {
-  const script = fileURLToPath(new URL('../../scripts/mock/mock_hub.py', import.meta.url));
   const env = { PATH: process.env.PATH, PORT: '0', MOCK_DEVICE_TOKEN: 'mock', ...flags };
   if (review) env.MOCK_CORE_TASKS_REVIEW = '1';
   const child = spawn('python3', ['-IB', script], { env, stdio: ['ignore', 'pipe', 'inherit'] });
   const lines = createInterface({ input: child.stdout });
   const closed = new Promise(resolve => child.once('close', resolve));
+  let childError;
   t.after(async () => {
     lines.close();
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    await closed;
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGTERM');
+      const force = setTimeout(() => child.kill('SIGKILL'), 2000);
+      try {
+        await closed;
+      } finally {
+        clearTimeout(force);
+      }
+    }
+    if (childError) throw childError;
   });
   const base = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('mock Hub startup timeout')), 20000);
-    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.on('error', error => {
+      childError = error;
+      clearTimeout(timer);
+      reject(error);
+    });
     closed.then(code => { clearTimeout(timer); reject(new Error('mock Hub closed before startup: ' + code)); });
     lines.on('line', line => {
       const match = /^mock hub on (127\.0\.0\.1:\d+)$/.exec(line);
@@ -102,7 +124,7 @@ async function startHub(t, review = true) {
     const { path, method = 'GET', headers, body } = typeof request === 'string' ? { path: request } : request;
     const response = await fetch(base + path, { method, signal: AbortSignal.timeout(5000),
       headers: { Authorization: 'Bearer mock', 'Content-Type': 'application/json', ...headers },
-      body: method === 'GET' ? undefined : JSON.stringify(body ?? {}) });
+      body: method === 'GET' ? undefined : body instanceof Uint8Array ? body : JSON.stringify(body ?? {}) });
     const result = await response.json();
     assert.equal(response.status, status, `${method} ${path}: ${JSON.stringify(result)}`);
     return result;
@@ -159,12 +181,18 @@ test('Core Tasks: board, two-way dependency, execution, deliverables and authori
   await call('/mock/reset');
   assert.deepEqual((await call(probe)).requests, []);
   assert.equal((await detail(report)).task.phase, 'waiting');
+  // The observer must not reject an optional body that the gate handler ignores.
+  assert.deepEqual(await call({ ...remove, body: Buffer.from('not JSON') }), { ok: true });
+  assert.equal((await detail(report)).task.phase, 'idle');
 });
 
 test('the linked checkout serves file patches and scoped reviews, not a review with a missing scope', async t => {
   const call = await startHub(t);
   const { agents: [agent] } = tasks.parseCoreTaskDetailResponse(await call(tasks.buildCoreTaskDetailRequest(report, manager)));
   const { sessions } = await call('/api/v1/sessions?manager=' + manager);
+  const start = sessions.find(s => s.title === '检查 PR #42 的改动'); // i18n-ignore: mock Hub session title
+  assert.equal(start?.cwd, agent.cwd);
+  assert.notEqual(start.session_id, agent.session_id);
   const linked = sessions.find(s => s.machine_id === agent.machine_id && s.session_id === agent.session_id);
   assert.equal(linked?.title, 'Twelve hours of rain');
   assert.equal(linked.cwd, agent.cwd);
@@ -177,8 +205,11 @@ test('the linked checkout serves file patches and scoped reviews, not a review w
   assert.equal(diff.path, file);
   const lines = patchLines(diff.diff, true);
   assert.equal(lines[0].kind, 'hunk');
-  assert.ok(lines.some(l => l.kind === 'removed' && l.text === '-print("Weather: sunny")'));
-  assert.ok(lines.some(l => l.kind === 'added' && l.text.includes('CommandLine.arguments.dropFirst()')));
+  assert.deepEqual(lines.filter(l => l.kind === 'removed' || l.kind === 'added').map(l => [l.kind, l.text]), [
+    ['removed', '-print("Weather: sunny")'],
+    ['added', '+let city = CommandLine.arguments.dropFirst().first ?? "Paris"'],
+    ['added', '+print("Weather for \\(city): sunny, 21°C")']
+  ]);
   const review = git + 'review' + cwd;
   assert.equal((await call(review, 409)).code, 'bad_scope');
   const scoped = review + '&scope=uncommitted&path=Sources%2FApp%2FForecast.swift&path=docs%2Fhourly.md';
@@ -225,13 +256,20 @@ test('reclaim binds confirmation to a preview of the selected checkout and refre
   await post(confirm(first), 409);
 });
 
-test('ordinary blocker fixtures acquire neither the probe nor the workspace', async t => {
+test('help advertises review without opting ordinary blocker fixtures into its routes', async t => {
+  const help = execFileSync('python3', ['-IB', script, '--help'], {
+    env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: 20000, killSignal: 'SIGKILL'
+  });
+  assert.match(help, /^\s*MOCK_CORE_TASKS_REVIEW=1\s+.+$/m);
   const call = await startHub(t, false);
   const detail = await call(tasks.buildCoreTaskDetailRequest(report, manager));
   assert.equal(detail.links, undefined);
   assert.deepEqual(detail.task.agents, []);
   await call(probe, 404);
   await call(machine + '/storage/git', 404);
+  // Unhandled POSTs get the Hub's generic acknowledgement, never a workspace preview.
+  const fallback = await call({ method: 'POST', path: machine + '/storage/reclaim', body: { dry_run: true } });
+  assert.deepEqual(fallback, { ok: true });
 });
 
 test('Harmony shell line budgets', () => {

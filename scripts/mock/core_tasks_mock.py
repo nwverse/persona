@@ -22,8 +22,10 @@ item type. The gate routes (GET / POST /api/v1/tasks/{id}/gates, POST …/gates/
 them until /mock/reset. =before answers as a hub before #26743: no titles on the wait or the gates, no `blocks`, an extra
 container task the assistant had to make for the link, and "Release check" left out of the list (Personal To-dos, off,
 was its home)."""
+import copy
 import os
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 
@@ -121,6 +123,7 @@ def _blocks(tid):
 
 def _review_fixture(d, session):
     """Observe real task and Git routes; reclaim only the in-memory report checkout."""
+    lock = threading.Lock()
     requests = []
     # The active report is still open. Only a previous, closed run is past retention.
     workspace = {"resource_id": "87" * 32, "resource_kind": "managed_worktree",
@@ -130,11 +133,12 @@ def _review_fixture(d, session):
 
     def reset():
         nonlocal removed
-        requests.clear()
-        previews.clear()
-        removed = False  # Keep serial monotonic so a pre-reset preview cannot be reused.
+        with lock:
+            requests.clear()
+            previews.clear()
+            removed = False  # Keep serial monotonic so a pre-reset preview cannot be reused.
 
-    def record(h, req):
+    def record_locked(h, req):
         body = req.json()
         row = {"method": req.method, "path": req.path, "query": req.query,
                "manager": h.headers.get("X-Persona-Manager", ""), "body": body}
@@ -144,48 +148,61 @@ def _review_fixture(d, session):
         return body
 
     def observe(h, req):
-        record(h, req)
+        with lock:
+            try:
+                record_locked(h, req)
+            except ValueError:
+                pass  # A non-JSON body is not ours to reject.
         return False  # Let the ordinary task and Git handlers answer.
 
-    def inventory(h, token=""):
-        row = dict(workspace, preview_token=token) if token else workspace
-        h.send_json({"machine_id": session["machine_id"], "managed_worktrees": [] if removed else [row]})
+    def review_log(h, req):
+        with lock:
+            snapshot = copy.deepcopy({"requests": requests, "preview": next(reversed(previews), "")})
+        h.send_json(snapshot)
 
-    def storage(h, req):
+    def inventory_locked(token=""):
+        row = dict(workspace, preview_token=token) if token else workspace
+        return {"machine_id": session["machine_id"], "managed_worktrees": [] if removed else [row]}
+
+    def storage_locked(h, req):
         nonlocal removed, serial
         invalid = {"error": "invalid reclaim request", "code": "invalid_storage_selection"}
         try:
-            body = record(h, req)
+            body = record_locked(h, req)
         except ValueError:
-            return h.send_json(invalid, 400)
+            return invalid, 400
         if req.method == "GET":
-            return inventory(h)
+            return inventory_locked(), 200
         if not isinstance(body, dict):
-            return h.send_json(invalid, 400)
+            return invalid, 400
         if body.get("dry_run") is True and len(body) == 1:
             if removed:
-                return inventory(h)
+                return inventory_locked(), 200
             serial += 1
             token = "report-preview-%d" % serial
             previews[token] = monotonic() + 600
-            return inventory(h, token)
+            return inventory_locked(token), 200
         selections = body.get("selections")
         if (body.get("confirm") is not True or len(body) != 2 or not isinstance(selections, list) or len(selections) != 1
                 or not isinstance(selections[0], dict) or len(selections[0]) != 2):
-            return h.send_json(invalid, 400)
+            return invalid, 400
         rid, token = selections[0].get("resource_id"), selections[0].get("preview_token")
         if not isinstance(rid, str) or not re.fullmatch("[0-9a-fA-F]{64}", rid) or not isinstance(token, str) or not token:
-            return h.send_json(invalid, 400)
+            return invalid, 400
         if rid != workspace["resource_id"] or previews.get(token, 0) <= monotonic():
-            return h.send_json({"error": "workspace preview changed", "code": "storage_preview_changed"}, 409)
+            return {"error": "workspace preview changed", "code": "storage_preview_changed"}, 409
         removed = True
         previews.clear()
         receipt = {"resource_id": workspace["resource_id"], "resource_kind": workspace["resource_kind"], "removed": True}
-        h.send_json({"machine_id": session["machine_id"], "items": [receipt]})
+        return {"machine_id": session["machine_id"], "items": [receipt]}, 200
+
+    def storage(h, req):
+        with lock:
+            snapshot, status = copy.deepcopy(storage_locked(h, req))
+        h.send_json(snapshot, status)
 
     d.on_reset(reset)
-    d.route("GET", "/mock/core-tasks-review", lambda h, req: h.send_json({
-        "requests": list(requests), "preview": next(reversed(previews), "")}))
+    d.route("GET", "/mock/core-tasks-review", review_log)
     d.route("GET", r"/api/v1/tasks(?:/todo_demo_[a-z]+)?", observe)
     d.route("DELETE", r"/api/v1/tasks/[^/]+/gates/[^/]+", observe)
     d.route("GET", r"/api/v1/machines/macbook/git/(?:status|diff|review)", observe)
@@ -198,6 +215,8 @@ def register(d):
            "the waiting task's ask and decisions in the to-do ledger (#24893); MOCK_CORE_TASKS_ANSWER=pending|refused: how answering it ends; "
            "MOCK_CORE_TASKS_SEARCH=off: no tasks_search_v1, the list ignores q; =refuse: listed, but q answers 409 (#24893); "
            "MOCK_TASK_BLOCKERS=1: a task blocked by another, with titles, and a waiting one; =before: as a hub before #26743")
+    d.help("MOCK_CORE_TASKS_REVIEW=1 with MOCK_TASK_BLOCKERS=1 and MOCK_TURN_CHANGES=1: report links, "
+           "in-memory workspace reclaim and /mock/core-tasks-review request log")
     # The route exists in both modes: with Core Tasks off it emulates a hub
     # whose manager lacks the contracts (server answer: 409
     # tasks_contracts_unavailable from hub/task_reads.go taskConnections);
@@ -219,8 +238,6 @@ def register(d):
 
     review = None
     if BLOCKERS == "1" and os.environ.get("MOCK_CORE_TASKS_REVIEW") == "1":
-        d.help("MOCK_CORE_TASKS_REVIEW=1 with MOCK_TASK_BLOCKERS=1 and MOCK_TURN_CHANGES=1: report links, "
-               "in-memory workspace reclaim and /mock/core-tasks-review request log")
         review = next((s for s in d.hub.SESSIONS if s["session_id"] == d.hub.TURN_CHANGES), None)
         if review:
             _review_fixture(d, review)

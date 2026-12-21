@@ -16,6 +16,13 @@ const MACHINE = '/api/v1/machines/macbook';
 const TASK = '/api/v1/tasks/todo_demo_report';
 const GATE = TASK + '/gates/blk_demo_prep';
 const FILE = 'Sources/App/main.swift';
+const PATCH = 'session.git.patch';
+const START_SESSION = '检查 PR #42 的改动'; // i18n-ignore: mock Hub session title
+const REVIEW_SESSION = 'Twelve hours of rain';
+
+function staleComponent(error: BusinessError): boolean {
+  return error.code === 17000004 || /17000004|NoCandidates|component.*destroyed|destroyed.*component/i.test(error.message);
+}
 
 function selector(value: string, container: string, text: boolean): On {
   try {
@@ -53,7 +60,7 @@ async function find(driver: Driver, value: string, container: string = '', text:
       return !!found && (!requireEnabled || await found.isEnabled());
     } catch (error) {
       // A virtual list may be replaced between the lookup and the scroll.
-      if ((error as BusinessError).code === 17000004) return false;
+      if (staleComponent(error as BusinessError)) return false;
       throw new Error('Cannot find ' + value + ': ' + (error as Error).message);
     }
   });
@@ -63,25 +70,36 @@ async function find(driver: Driver, value: string, container: string = '', text:
 
 async function tap(driver: Driver, value: string, container: string = '', text: boolean = false,
   scroll: boolean = false): Promise<void> {
-  try {
+  for (let attempt = 1; attempt <= 3; attempt++) {
     const hit = await find(driver, value, container, text, scroll, true);
-    await hit.click();
-  } catch (error) {
-    throw new Error('Cannot tap ' + value + ': ' + (error as Error).message);
+    try {
+      await hit.click();
+      return;
+    } catch (error) {
+      if (attempt === 3 || !staleComponent(error as BusinessError)) {
+        throw new Error('Cannot tap ' + value + ': ' + (error as Error).message);
+      }
+      // A refresh invalidated the handle. Reacquire the enabled foreground widget.
+      await driver.delayMs(200);
+    }
   }
 }
 
-async function openSpace(driver: Driver, space: string): Promise<void> {
+async function selectQuickCommand(driver: Driver, query: string, value: string, text: boolean = false): Promise<void> {
   await tap(driver, 'shell.quick.palette');
   const sheet = 'quick.palette.sheet';
   const search = await find(driver, 'quick.palette.search', sheet);
   try {
-    await search.inputText(space, { paste: true, addition: false });
+    await search.inputText(query, { paste: true, addition: false });
   } catch (error) {
     throw new Error('Palette input failed: ' + (error as Error).message);
   }
-  await tap(driver, 'quick.palette.item.workspace:' + space, sheet);
+  await tap(driver, value, sheet, text);
   await waitForMockHubCondition(driver, 'palette dismissed', async (): Promise<boolean> => !await visible(driver, sheet));
+}
+
+async function openSpace(driver: Driver, space: string): Promise<void> {
+  await selectQuickCommand(driver, space, 'quick.palette.item.workspace:' + space);
 }
 
 async function probe(): Promise<Record<string, Object>> {
@@ -111,15 +129,37 @@ async function checkBoard(driver: Driver): Promise<void> {
   await find(driver, 'Release check', release, true);
   await find(driver, 'Waiting for the deploy', release, true);
   await captureMockHubShot(driver, 'w87_core_tasks_board_light');
+  const activeRows = [prep, REPORT, release];
   await tap(driver, 'core_tasks.filter.needs_you', BOARD);
   await find(driver, 'Nothing needs you right now', BOARD, true);
+  for (const id of activeRows) expect(await visible(driver, id, BOARD)).assertFalse();
   await tap(driver, 'core_tasks.filter.closed', BOARD);
   await find(driver, 'No closed Core Tasks', BOARD, true);
+  for (const id of activeRows) expect(await visible(driver, id, BOARD)).assertFalse();
   await tap(driver, 'core_tasks.filter.active', BOARD);
-  await find(driver, REPORT, BOARD);
+  for (const id of activeRows) await find(driver, id, BOARD);
+}
+
+async function waitForSessionHeader(driver: Driver, title: string): Promise<void> {
+  await waitForMockHubCondition(driver, 'active chat: ' + title, async (): Promise<boolean> => {
+    try {
+      if (!await visible(driver, 'chat.title.more')) return false;
+      // PhoneSessionHeading can expose its title as a child or as grouped accessibility text.
+      if (await driver.findComponent(ON.text(title).within(ON.id('chat.title')))) return true;
+      if (await driver.findComponent(ON.id('chat.title').text(title, MatchPattern.CONTAINS))) return true;
+      // Split navigation puts the session title and its menu in the native destination bar.
+      return !!(await driver.findComponent(ON.text(title).within(ON.type('TitleBar'))));
+    } catch (error) {
+      if (staleComponent(error as BusinessError)) return false;
+      throw new Error('Cannot inspect chat header: ' + (error as Error).message);
+    }
+  });
 }
 
 async function checkDependency(driver: Driver): Promise<void> {
+  // The starting session shares the checkout, so a working Git view alone cannot prove navigation.
+  await selectQuickCommand(driver, 'PR #42', START_SESSION, true);
+  await waitForSessionHeader(driver, START_SESSION);
   await openSpace(driver, 'todos');
   await tap(driver, REPORT, BOARD);
   await find(driver, 'Generate the report', DETAIL, true);
@@ -154,28 +194,45 @@ async function checkDependency(driver: Driver): Promise<void> {
   }
   await find(driver, '空闲', REPORT, true); // i18n-ignore: refreshed zh-CN board row
   if (sheet) await tap(driver, REPORT, BOARD);
-  await find(driver, 'Twelve hours of rain', DETAIL, true, true);
+  await find(driver, REVIEW_SESSION, DETAIL, true, true);
   await find(driver, '执行轮次：2', DETAIL, true, true); // i18n-ignore: zh-CN rounds summary
   await find(driver, 'core_tasks.detail.link.1', DETAIL, false, true);
   await find(driver, 'Review forecast changes', 'core_tasks.detail.link.0', true);
   await find(driver, 'Forecast report', 'core_tasks.detail.link.1', true);
   await tap(driver, 'core_tasks.detail.link.0', 'core_tasks.detail.link.group');
+  await waitForMockHubCondition(driver, 'detail dismissed on deliverable open', async (): Promise<boolean> =>
+    !(await visible(driver, 'core_tasks.detail.close')));
+  await waitForSessionHeader(driver, REVIEW_SESSION);
+}
+
+async function checkPatchRow(driver: Driver, sign: '-' | '+', body: string): Promise<void> {
+  const line = await find(driver, body, PATCH, true);
+  const text = await line.getText();
+  if (text === sign + body) return;
+  // Compact WorkspacePatch strips the prefix and renders a separate gutter on the same row.
+  expect(text).assertEqual(body);
+  const bounds = await line.getBounds();
+  const marker = sign === '-' ? '−' : '+';
+  const gutters = await driver.findComponents(ON.text(marker, MatchPattern.CONTAINS).within(ON.id(PATCH)));
+  for (const gutter of gutters) {
+    const center = await gutter.getBoundsCenter();
+    if (center.x < bounds.left && center.y >= bounds.top && center.y < bounds.bottom &&
+      (await gutter.getText()).trim().endsWith(marker)) return;
+  }
+  throw new Error('Missing ' + sign + ' marker on patch row: ' + body);
 }
 
 async function checkDiff(driver: Driver): Promise<void> {
-  if (await visible(driver, 'core_tasks.detail.close')) await tap(driver, 'core_tasks.detail.close');
-  await find(driver, 'chat.title.more');
-  await find(driver, 'Twelve hours of rain', '', true);
   await tap(driver, 'chat.title.more');
   await tap(driver, 'workspace.mode.git');
   const files = 'session.git.files';
   await find(driver, 'main.swift', files, true, true);
   await find(driver, 'README.md', files, true, true);
   await tap(driver, 'session.git.' + FILE, files, false, true);
-  const patch = 'session.git.patch';
-  await find(driver, '@@ -1,3 +1,4 @@', patch, true);
-  await find(driver, 'print("Weather: sunny")', patch, true);
-  await find(driver, 'let city = CommandLine.arguments.dropFirst()', patch, true);
+  await find(driver, '@@ -1,3 +1,4 @@', PATCH, true);
+  await checkPatchRow(driver, '-', 'print("Weather: sunny")');
+  await checkPatchRow(driver, '+', 'let city = CommandLine.arguments.dropFirst().first ?? "Paris"');
+  await checkPatchRow(driver, '+', 'print("Weather for \\(city): sunny, 21°C")');
   const rows = Wire.rows(await probe(), 'requests');
   expect(rows.some(row => {
     const query = Wire.object(row, 'query');
@@ -236,10 +293,12 @@ export default function coreTasksBoardReviewE2ETests(): void {
         await checkDiff(driver);
         // Re-enter the Assistant without resetting the Hub or relying on the depth of the Git sheet stack.
         await launchMockHubAbility({ appearance: 'light', language: 'en-US' });
-        await waitForMockHubCondition(driver, 'dark diff retired', async (): Promise<boolean> => !await visible(driver, 'session.git.patch'));
+        await waitForMockHubCondition(driver, 'dark diff retired', async (): Promise<boolean> => !await visible(driver, PATCH));
         await checkReclaim(driver);
       } catch (error) {
         throw new Error('Core Tasks live flow failed: ' + (error as Error).message);
+      } finally {
+        await mockHubReset();
       }
     });
   });
