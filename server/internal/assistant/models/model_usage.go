@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
@@ -36,7 +37,9 @@ func (s *Component) CountedClient(purpose, operation, provider string, c ai.Conf
 		PurposeHealthKey{Purpose: purpose, Provider: provider, Model: c.Model}, false, 0, false, false, 0)
 }
 
-func (s *Component) countedClientWithHealth(purpose, operation, provider string, c ai.Config, healthKey PurposeHealthKey, isProbe bool, probeToken uint64, degradedPassthrough bool, terminalProbe bool, terminalToken uint64) *ai.Client {
+// countedClientWithHealth is CountedClient on circuit healthKey; shared are circuits the call counts in as well
+// (recordShared: Sorting's, for one of its operations), as their probe when it holds it.
+func (s *Component) countedClientWithHealth(purpose, operation, provider string, c ai.Config, healthKey PurposeHealthKey, isProbe bool, probeToken uint64, degradedPassthrough bool, terminalProbe bool, terminalToken uint64, shared ...sharedCircuit) *ai.Client {
 	route := "api"
 	if c.RunLauncher != "" {
 		route = "cli"
@@ -48,7 +51,7 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 	if purpose != "" {
 		client = client.WithSpendSource("purpose:" + purpose)
 	}
-	if isProbe || terminalProbe {
+	if isProbe || terminalProbe || slices.ContainsFunc(shared, func(sh sharedCircuit) bool { return sh.probe }) {
 		client = client.WithPanicCleanup(func() {
 			if isProbe {
 				s.purposeHealth.ReleaseProbe(healthKey, probeToken)
@@ -56,6 +59,7 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 			if terminalProbe {
 				s.terminalCooldown.ReleaseProbe(terminalKey, terminalToken)
 			}
+			s.purposeHealth.releaseShared(shared)
 		})
 	}
 	return client.WithCallResult(func(reply ai.Reply, err error, shortBudget bool) {
@@ -71,6 +75,7 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 			if terminalProbe {
 				s.terminalCooldown.ReleaseProbe(terminalKey, terminalToken)
 			}
+			s.purposeHealth.releaseShared(shared)
 			return
 		}
 		// Best-effort calls with a short timeout budget (< ai.MinNormalTimeoutBudget) have a
@@ -84,19 +89,23 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 			if terminalProbe {
 				s.terminalCooldown.ReleaseProbe(terminalKey, terminalToken)
 			}
+			s.purposeHealth.releaseShared(shared)
 		} else {
 			s.purposeHealth.Record(healthKey, err, isProbe, probeToken, degradedPassthrough, s.host.Logf)
+			for _, sh := range shared { // Sorting's window, for one of its operations' calls (triage_circuit.go)
+				s.purposeHealth.recordShared(sh, err, s.host.Logf)
+			}
 			s.recordTerminalOutcome(terminalKey, terminalProbe, terminalToken, err)
 		}
-		result := "ok"
+		result, level := "ok", "INFO" // the line states its level: an error report takes only ERROR (errreport.lineLevel)
 		if bestEffortTimeout {
-			result = "timeout_fallback"
+			result, level = "timeout_fallback", "WARN" // the planned give-up above, not a failure
 		} else if err != nil {
-			result = "error"
+			result, level = "error", "ERROR"
 		}
 		model := cmp.Or(reply.Model, c.Model)
-		s.host.Logf("model_usage purpose=%q operation=%q route=%s provider=%q model=%q result=%s usage_reported=%t input_tokens=%d output_tokens=%d cache_read_input_tokens=%d cache_creation_input_tokens=%d%s",
-			purpose, operation, route, provider, model, result, u != (ai.Usage{}),
+		s.host.Logf("%s model_usage purpose=%s operation=%s route=%s provider=%s model=%s result=%s usage_reported=%t input_tokens=%d output_tokens=%d cache_read_input_tokens=%d cache_creation_input_tokens=%d%s",
+			level, textfmt.LogIdent(purpose), textfmt.LogIdent(operation), route, textfmt.LogIdent(provider), textfmt.LogIdent(model), result, u != (ai.Usage{}),
 			u.InputTokens, u.OutputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens, modelUsageError(err))
 		if bestEffortTimeout && u == (ai.Usage{}) {
 			return
@@ -112,7 +121,7 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 		s.host.StartEventWrite(func() {
 			ctx, cancel := context.WithTimeout(s.host.RunCtx(), db.BackgroundWriteTimeout)
 			defer cancel()
-			if err := st.AddModelCall(ctx, at, call); err != nil {
+			if err := db.AddModelCallBatched(ctx, st, at, call); err != nil {
 				s.host.Logf("model_usage: count: %v", err)
 			}
 		})

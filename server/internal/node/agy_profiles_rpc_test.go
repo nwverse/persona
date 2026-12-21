@@ -1,3 +1,5 @@
+//go:build !node_shard || node_agy
+
 package node
 
 import (
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -187,9 +190,9 @@ func TestAgyProfilesRPC(t *testing.T) {
 	// Unified token pair (agy 1.5.31+) is detected on status and removed on delete.
 	call(assistantwire.AgyProfilesAddRPC, `{"id":"gamma"}`)
 	gammaData := agyProfileData(agyProfileHome(home, "gamma"))
-	writeAgyProfileFixture(t, filepath.Join(gammaData, agyUnifiedTokenFile),
+	writeAgyProfileFixture(t, filepath.Join(gammaData, agy.UnifiedTokenFile),
 		`{"id_token_email":"gamma@example.test","unified":true,"token":{"refresh_token":"secret-marker-gamma"}}`)
-	writeAgyProfileFixture(t, filepath.Join(gammaData, agyUnifiedSessionFile), "")
+	writeAgyProfileFixture(t, filepath.Join(gammaData, agy.UnifiedSessionFile), "")
 	view = call(assistantwire.AgyProfilesListRPC, `{}`)
 	var gamma *assistantwire.AgyProfileView
 	for i := range view.Profiles {
@@ -202,7 +205,7 @@ func TestAgyProfilesRPC(t *testing.T) {
 		t.Fatalf("unified-token profile not reported signed in: %+v", view.Profiles)
 	}
 	call(assistantwire.AgyProfilesDeleteRPC, `{"id":"gamma"}`)
-	for _, name := range []string{agyUnifiedTokenFile, agyUnifiedSessionFile} {
+	for _, name := range []string{agy.UnifiedTokenFile, agy.UnifiedSessionFile} {
 		if _, err := os.Stat(filepath.Join(gammaData, name)); !os.IsNotExist(err) {
 			t.Fatalf("%s was not cleared on profile delete: %v", name, err)
 		}

@@ -12,11 +12,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compaction"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -35,18 +34,19 @@ const assistantCompactTimeout = 10 * time.Minute
 // process was replaced/exited or gained work during the scan; the caller then skips the kill and keeps the ordinary
 // in-place compaction path, so a message already delivered to the process is never lost to a strong kill (#24951
 // review).
-func (n *Node) takeWarmOverflowHeal(id string, p *assistantProc) (*assistantProc, bool) {
+func (n *Node) takeWarmOverflowHeal(id string, p *assistantProc) (taken *assistantProc, claimed bool) {
 	if p != nil && p.agent == "claude" && n.hasRunningSubagent(id) {
 		return nil, false
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	defer func() { n.retireAuthority(claimed, taken, false) }() // after p's unlock defer: n->k (#33387)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if n.procs[id] != p || !p.alive() || p.workingLocked() {
+	if n.processes.Session(id) != p || !p.alive() || p.workingLocked() {
 		return nil, false
 	}
-	return n.takeAssistantLocked(id), true
+	return n.takeAssistantLocked(id), true // named taken/claimed reach the retire defer after p unlock
 }
 
 // assistantCompact starts compacting conversation id, resuming its process when it is not running; with onlyRunning
@@ -54,7 +54,7 @@ func (n *Node) takeWarmOverflowHeal(id string, p *assistantProc) (*assistantProc
 // running is never started only to be compacted.
 func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool, origin ...string) (compactErr error) {
 	if n.runtimeAssistant(id) {
-		return n.assistantCompactRuntime(ctx, id, onlyRunning)
+		return n.assistantCompactRuntime(ctx, id, onlyRunning, origin...)
 	}
 	if !validID(id) {
 		return errors.New("invalid session id")
@@ -64,7 +64,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		ctx, finish = n.beginExternalStartup(ctx, id)
 		defer finish()
 	}
-	defer n.assistantLife.lock(id)() // not while a send or a restore has this conversation's process (model_restore.go)
+	defer n.assistantExec().Life().Take(id)() // not while a send or a restore has this conversation's process (model_restore.go)
 	// As in assistantSend, a start after pruning the only, refused turn counts as starting only while it can still come up.
 	drop := func() {}
 	defer func() {
@@ -73,7 +73,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		}
 	}()
 	n.mu.Lock()
-	p := n.procs[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if err := n.checkLiveAssistantDir(p); err != nil {
 		return err
@@ -568,7 +568,7 @@ func (n *Node) sweepCompactions() {
 		}
 		recordStart := st.Compaction.StartedAt
 		n.mu.Lock()
-		p := n.procs[id]
+		p := n.processes.Session(id)
 		n.mu.Unlock()
 		switch {
 		case p == nil || !p.alive():
@@ -606,49 +606,28 @@ func (p *assistantProc) compactionGenerationMatches(startedAt time.Time) bool {
 }
 
 // claudeCompactionCanceled is the local command source emitted in stream-json by Claude Code 2.1.326 and 2.1.329.
-const claudeCompactionCanceled = "<local-command-stdout>Compaction canceled.</local-command-stdout>"
+const claudeCompactionCanceled = assistant.CompactCanceledMarker
 
 // compactFailure describes a /compact that ended without a boundary.
 func compactFailure(lang i18n.Lang, canceled, isError bool, result string, details ...string) string {
-	result = strings.TrimSpace(result)
-	if result == "" {
-		if isError {
-			if detail := strings.TrimSpace(strings.Join(details, " ")); detail != "" {
-				return snippet(detail)
-			}
-			return "压缩出错了"
-		}
-		if canceled {
-			return i18n.T(lang, "node-assistant-compact.canceled")
-		}
-		return "没有压缩：对话太短，或者 Claude Code 没有执行 /compact"
-	}
-	return snippet(result)
+	return assistant.CompactFailure(lang, canceled, isError, result, details...)
 }
 
 // ---- what a new main conversation is told about the old one ----
 
-const (
-	handoffTurnMax   = 800  // characters of each recent message
-	handoffRecentMax = 6000 // characters of the recent messages together
-	handoffTurns     = 12
-	handoffPageLimit = 400
-)
+const handoffPageLimit = 400
 
-// HandoffTurn is one recent message of a conversation handed off: role user or assistant.
-type HandoffTurn struct {
-	Role string `json:"role"`
-	Text string `json:"text"`
+// HandoffTurn is the wire representation of a recent message. The node-free
+// shape and projection live in sessionexec/assistant.
+type HandoffTurn = assistant.HandoffTurn
+
+func recentTurns(items []proto.Item, after int, skipBackground bool) []HandoffTurn {
+	return assistant.RecentTurns(items, after, skipBackground)
 }
 
 // Handoff is what assistant.handoff reads from a conversation: its latest compaction summary ("" when it was never
 // compacted) and the messages after it, the newest last.
-type Handoff struct {
-	NativeSessionID string        `json:"native_session_id,omitempty"`
-	TranscriptPath  string        `json:"transcript_path,omitempty"`
-	Summary         string        `json:"summary"`
-	Recent          []HandoffTurn `json:"recent"`
-}
+type Handoff = assistant.Handoff
 
 // handoffReference resolves a local file without reading its contents, even when the manager already has a summary.
 func (n *Node) handoffReference(id string) (string, string) {
@@ -718,49 +697,6 @@ func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground b
 	n.refresh(id, f)
 	page, _, _ := f.Page(0, handoffPageLimit)
 	return Handoff{Summary: textfmt.ClipHandoffSummaryBytes(summary, textfmt.HandoffSummaryMaxBytes), Recent: recentTurns(page, at, skipBackground)}, nil
-}
-
-// recentTurns are the text of the user's and the assistant's messages after line `after`, the newest last, within
-// handoffTurns messages and handoffRecentMax characters. With skipBackground, the messages of background rounds
-// (prompts.BackgroundRounds: supervision, follow-ups, patrols, other conversations' messages, task notices, and the
-// replies to them) are left out, so only the owner's own exchanges are carried.
-func recentTurns(items []proto.Item, after int, skipBackground bool) []HandoffTurn {
-	out := []HandoffTurn{}
-	var rounds prompts.BackgroundRounds
-	for _, it := range items {
-		if background := rounds.In(it); skipBackground && background {
-			continue
-		}
-		if it.Seq <= after || it.Kind != proto.KindText || (it.Role != "user" && it.Role != "assistant") {
-			continue
-		}
-		text := strings.TrimSpace(compat.StripContextBlocks(it.Text, "", true))
-		if text == "" {
-			continue
-		}
-		out = append(out, HandoffTurn{Role: it.Role, Text: clipHandoff(text, handoffTurnMax)})
-	}
-	if len(out) > handoffTurns {
-		out = out[len(out)-handoffTurns:]
-	}
-	total := 0
-	for i := len(out) - 1; i >= 0; i-- { // the newest are kept
-		total += len([]rune(out[i].Text))
-		if total > handoffRecentMax {
-			return out[i+1:]
-		}
-	}
-	return out
-}
-
-// clipHandoff clips one recent message turn in runes. Compaction summaries use the shared byte ceiling in
-// textfmt.ClipHandoffSummaryBytes instead.
-func clipHandoff(s string, max int) string {
-	r := []rune(s)
-	if len(r) <= max {
-		return s
-	}
-	return string(r[:max]) + "…"
 }
 
 // assistantCompactCommand supplies configured instructions for explicit and idle Claude compactions. Automatic

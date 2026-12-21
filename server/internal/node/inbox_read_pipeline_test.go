@@ -1,3 +1,5 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
@@ -132,7 +134,7 @@ f.register(h)'`, want: ""},
 			gate := inboxReadPipelineTestGate()
 			n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{gate}}, time.Now().Add(time.Hour))
 			cwd := t.TempDir()
-			n.procs[testThread] = &assistantProc{id: testThread, agent: "claude", origin: tc.origin, cwd: cwd, exited: make(chan struct{})}
+			n.processes.Register(testThread, "", &assistantProc{id: testThread, agent: "claude", origin: tc.origin, cwd: cwd, exited: make(chan struct{})})
 			mode := tc.mode
 			if mode == "" {
 				mode = proto.ModeDefault

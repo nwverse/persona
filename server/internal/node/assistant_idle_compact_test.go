@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -366,7 +368,7 @@ func TestIdleCompactionLatchSurvivesRestartAndRearmsAfterDrop(t *testing.T) {
 
 func TestIdleCompactionUserReceiptResetsBeforeSendLock(t *testing.T) {
 	n, p, _ := idleCompactFixture(t)
-	unlock := n.typing.lock(p.id)
+	unlock := n.execution().Writes().Take(p.id)
 	defer func() {
 		if unlock != nil {
 			unlock()

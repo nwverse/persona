@@ -29,17 +29,20 @@ and controlled GOFLAGS):
   4. `go test -count=1` for directly changed light packages plus bounded direct reverse importers. Heavy partitioned
      packages (scripts/test/go_partitions.py) are compiled and test-compiled only under the merge lock; their full
      partitioned suites run in pr_watch's base-attributed verification stage.
-  5. Base-failure attribution for light packages: build/setup/vet failures and unattributed failed packages (`FAIL`
-     without named tests) always refuse immediately with a clear diagnostic; named Go test failures (including full
-     subtest names) are checked against a lazy detached base worktree (2/2 consecutive failures required to confirm
-     and cache with normalized failure signatures, the union of base-failing subtests, and per-line failure output
-     counts; cache hits still confirm once on base). Merged-only failures, new failing subtests inside a base-red
-     top-level test, and failure lines a base-red test prints more often than on base are rechecked once in the same
-     context as the first run: the full package with no `-skip`, as `go test -json`. A test counts as a one-off flake
-     only on positive evidence (its own `pass` event); failing again, being skipped or not running, any other test
-     failing, a test that never finishes, or a nameless package failure refuses, with the recheck log cited. Every
-     failed package then requires a recheck exiting 0 or (always when base-owned tests exist) a clean full-package
-     `-skip '^(base_owned)$'` run exiting 0. Every `go test` run gets a fresh, empty TMPDIR, GOTMPDIR and HOME.
+  5. Base-failure attribution for light packages: the light packages' `go test` run and the base runs it is compared
+     with are `go test -json`, so failures are attributed by package and test from go's own events, never from text a
+     test prints. Build/setup/vet failures, unattributed failed packages (no failed test) and crashes (a test that
+     never finished, a panic outside any test) always refuse immediately with a clear diagnostic; named Go test
+     failures (including full subtest names, and a panic inside a test as that test's output) are checked against a
+     lazy detached base worktree (2/2 consecutive failures required to confirm and cache with normalized failure
+     signatures, the union of base-failing subtests, and per-line failure output counts; cache hits still confirm once
+     on base). Merged-only failures, new failing subtests inside a base-red top-level test, and failure lines a
+     base-red test prints more often than on base are rechecked once in the same context as the first run: the full
+     package with no `-skip`, as `go test -json`. A test counts as a one-off flake only on positive evidence (its own
+     `pass` event); failing again, being skipped or not running, any other test failing, a test that never finishes,
+     or a nameless package failure refuses, with the recheck log cited. Every failed package then requires a recheck
+     exiting 0 or (always when base-owned tests exist) a clean full-package `-skip '^(base_owned)$'` run exiting 0.
+     Every `go test` run gets a fresh, empty TMPDIR, GOTMPDIR and HOME.
 - Touched web files (`web/`, non-Markdown): verifies local `file:` tarball integrity against `package-lock.json`,
   restores `web/node_modules` from a read-only, manifest-verified cache keyed by `package-lock.json`,
   dependency-relevant `package.json` fields and install-lifecycle scripts, `web/.npmrc`, and `file:` tarball content
@@ -98,6 +101,11 @@ WEB_CACHE_ENV = "PERSONA_MERGE_VERIFY_WEB_CACHE"
 EPHEMERAL_CACHE_ENV = "PERSONA_MERGE_VERIFY_EPHEMERAL_CACHE"
 GOFLAGS_ENV = "PERSONA_MERGE_VERIFY_GOFLAGS"
 GOTOOLCHAIN_ENV = "PERSONA_MERGE_VERIFY_GOTOOLCHAIN"
+CI_HOST_ENV = "PERSONA_CI_HOST"
+CI_HOST_MARKER_ENV = "PERSONA_CI_HOST_MARKER"
+CI_SLOT_ENV = "PERSONA_CI_SLOT"
+ALLOW_CI_HOST_ENV = "PERSONA_MERGE_VERIFY_ALLOW_CI_HOST"
+DEFAULT_CI_HOST_MARKER = "/etc/persona-ci-host"
 DATABASE_FILE_ENV = "PERSONA_MERGE_VERIFY_DATABASE_FILE"
 TMPDIR_ENV = "PERSONA_MERGE_VERIFY_TMPDIR"
 
@@ -111,6 +119,7 @@ DEFAULT_BASE_COMPARE_TIMEOUT = 90
 CLEANUP_RESERVE_SECONDS = 30
 DEFAULT_MAX_REVERSE_IMPORTERS = 15
 DEFAULT_MAX_TOTAL_IMPORTERS = 25
+MAX_GO_PARALLEL = 2
 MAX_BASE_COMPARE_TESTS = 20
 MAX_BASE_COMPARE_PACKAGES = 3
 MAX_WEB_CACHE_ENTRIES = 2
@@ -782,13 +791,13 @@ def resolve_web_cache_root(root, base_env):
 
 
 def resolve_host_go_paths(base_env, timeout=30):
-    """Resolve GOMODCACHE and GOPATH from the host environment or `go env` BEFORE isolating HOME."""
+    """Resolve Go paths and the host GOFLAGS before isolating HOME."""
     values = {}
-    for key in ("GOMODCACHE", "GOPATH", "GOROOT"):
+    for key in ("GOMODCACHE", "GOPATH", "GOROOT", "GOFLAGS"):
         val = (base_env.get(key) or "").strip()
         if val:
             values[key] = val
-    if "GOMODCACHE" in values and "GOPATH" in values:
+    if all(key in values for key in ("GOMODCACHE", "GOPATH", "GOFLAGS")):
         return values
     if shutil.which("go", path=base_env.get("PATH")) is None:
         return values
@@ -796,7 +805,7 @@ def resolve_host_go_paths(base_env, timeout=30):
     lookup_env["GOWORK"] = "off"
     try:
         code, stdout, _ = run_bounded(
-            ["go", "env", "-json", "GOMODCACHE", "GOPATH", "GOROOT"],
+            ["go", "env", "-json", "GOMODCACHE", "GOPATH", "GOROOT", "GOFLAGS"],
             cwd=Path.cwd(),
             timeout=timeout,
             env=lookup_env,
@@ -811,7 +820,7 @@ def resolve_host_go_paths(base_env, timeout=30):
         except ValueError:
             parsed = {}
         if isinstance(parsed, dict):
-            for key in ("GOMODCACHE", "GOPATH", "GOROOT"):
+            for key in ("GOMODCACHE", "GOPATH", "GOROOT", "GOFLAGS"):
                 if key not in values and isinstance(parsed.get(key), str) and parsed[key].strip():
                     values[key] = parsed[key].strip()
     return values
@@ -835,10 +844,69 @@ def resolve_host_npm_cache(root, base_env):
     return None
 
 
-def _controlled_goflags(base_env):
-    """Use controlled GOFLAGS with -trimpath (via server_test_env.with_trimpath when available)."""
+def _goflags_tokens(goflags):
+    """Split GOFLAGS like Go's quoted.Split; malformed quotes fall back to whitespace."""
+    try:
+        return shlex.split(goflags or "", posix=True)
+    except ValueError:
+        return (goflags or "").split()
+
+
+def _go_parallel_value(token, next_token=None):
+    match = re.fullmatch(r"-{1,2}p(?:=(.*))?", token)
+    if not match:
+        return None, False
+    raw = match.group(1)
+    separate = raw is None
+    if separate:
+        raw = next_token
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None, separate
+    return (value if value > 0 else None), separate
+
+
+def _go_parallel_values(*flag_sets):
+    values = []
+    for flags in flag_sets:
+        tokens = _goflags_tokens(flags)
+        for i, token in enumerate(tokens):
+            value, _ = _go_parallel_value(token, tokens[i + 1] if i + 1 < len(tokens) else None)
+            if value is not None:
+                values.append(value)
+    return values
+
+
+def _with_go_parallel(goflags, limit):
+    """Replace every -p form, including a separate value, with one bounded token."""
+    tokens = _goflags_tokens(goflags)
+    kept = []
+    skip_next = False
+    for i, token in enumerate(tokens):
+        if skip_next:
+            skip_next = False
+            continue
+        if re.fullmatch(r"-{1,2}p(?:=.*)?", token):
+            if "=" not in token and i + 1 < len(tokens):
+                skip_next = True
+            continue
+        kept.append(token)
+    kept.append(f"-p={limit}")
+    return shlex.join(kept)
+
+
+def _controlled_goflags(base_env, host_goflags=""):
+    """Use controlled GOFLAGS with -trimpath and a bounded package parallelism.
+
+    The explicit merge-verify value, the process GOFLAGS and `go env GOFLAGS` may all carry -p. The smallest
+    positive value wins and no source can raise it above MAX_GO_PARALLEL, so a host's low-memory limit is never
+    silently discarded.
+    """
     explicit = (base_env.get(GOFLAGS_ENV) or "").strip()
     raw = explicit if explicit else "-gcflags=all=-dwarf=false -ldflags=-w"
+    limit = min([MAX_GO_PARALLEL] + _go_parallel_values(explicit, base_env.get("GOFLAGS"), host_goflags))
+    raw = _with_go_parallel(raw, limit)
     ste = _load_server_test_env()
     if ste is not None and hasattr(ste, "with_trimpath"):
         return ste.with_trimpath(raw)
@@ -849,10 +917,56 @@ def _controlled_goflags(base_env):
 
 
 def _goflags_for_vet(goflags):
-    """Strip -ldflags entries for `go vet` (which does not accept -ldflags in GOFLAGS)."""
-    kept = [tok for tok in goflags.split()
-            if tok.lstrip("-").split("=", 1)[0] != "ldflags"]
-    return " ".join(kept)
+    """Strip -ldflags entries for `go vet` while preserving quoted values and -p."""
+    tokens = _goflags_tokens(goflags)
+    kept = []
+    skip_next = False
+    for token in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        key = token.lstrip("-").split("=", 1)[0]
+        if key == "ldflags":
+            if "=" not in token:
+                skip_next = True
+            continue
+        kept.append(token)
+    return shlex.join(kept)
+
+
+def _truthy_env(value):
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def controlled_ci_host_reason(base_env):
+    """Return why this process is on a controlled CI host, or None outside one.
+
+    A scheduled gate ticket already supplies its own resource admission and is allowed through. The marker is
+    configurable and defaults to a generic system file; no machine-specific path belongs in this repository.
+    """
+    if (base_env.get(CI_SLOT_ENV) or "").strip() or (base_env.get("PERSONA_CI_TICKET") or "").strip():
+        return None
+    host = (base_env.get(CI_HOST_ENV) or "").strip()
+    if host and host.lower() not in {"0", "false", "no", "off"}:
+        return CI_HOST_ENV
+    marker = (base_env.get(CI_HOST_MARKER_ENV) or DEFAULT_CI_HOST_MARKER).strip()
+    if marker and os.path.isfile(marker):
+        return CI_HOST_MARKER_ENV
+    return None
+
+
+def enforce_controlled_ci_host(base_env):
+    """Refuse an unadmitted build/vet on a host that requires scheduled gate tickets."""
+    if _truthy_env(base_env.get(ALLOW_CI_HOST_ENV)):
+        return
+    reason = controlled_ci_host_reason(base_env)
+    if reason:
+        raise VerifyError(
+            "merge verify: refusing an uncontrolled Go/web build or typecheck on a controlled CI host "
+            f"({reason}); submit the work through the scheduled gate queue so memory admission and package "
+            "parallelism are enforced. For an attended recovery with the queue idle, set "
+            f"{ALLOW_CI_HOST_ENV}=1 for this invocation only."
+        )
 
 
 def _load_test_database_url(base_env):
@@ -917,7 +1031,7 @@ def build_sandbox_env(base_env, temp_dir, gocache_dir, go_paths, *, allow_proxy=
         "GOCACHE": str(gocache_dir),
         "GOTMPDIR": str(gotmp),
         "GOWORK": "off",
-        "GOFLAGS": _controlled_goflags(base_env),
+        "GOFLAGS": _controlled_goflags(base_env, go_paths.get("GOFLAGS", "")),
         "GOTOOLCHAIN": (base_env.get(GOTOOLCHAIN_ENV) or "local").strip() or "local",
     }
     if WINDOWS:
@@ -952,7 +1066,37 @@ def build_sandbox_env(base_env, temp_dir, gocache_dir, go_paths, *, allow_proxy=
         env["npm_config_cache"] = npm_cache
     if test_db_url:
         env["PERSONA_TEST_DATABASE_URL"] = test_db_url
+    _turn_go_telemetry_off(sandbox_home, env)
     return env
+
+
+def go_user_config_dir(home, env, platform=None):
+    """os.UserConfigDir() as go sees it with this sandbox env (XDG_* is never set there): $HOME/.config, macOS
+    $HOME/Library/Application Support, Windows %AppData%; None when it cannot be determined."""
+    platform = platform or sys.platform
+    if platform.startswith("win"):
+        appdata = env.get("APPDATA")
+        return Path(appdata) if appdata else None
+    if platform == "darwin":
+        return Path(home) / "Library" / "Application Support"
+    return Path(home) / ".config"
+
+
+def _turn_go_telemetry_off(home, env):
+    """Write Go's telemetry mode "off" into a sandbox HOME before any go command uses it.
+
+    In its default local mode every go command writes counters under os.UserConfigDir()/go/telemetry and starts a
+    detached telemetry child that nothing waits for (its output goes to /dev/null, so it does not hold the gate's
+    pipe). A child that runs late creates those directories again with os.MkdirAll after the gate removed its
+    temporary directory, which leaves a merge-verify-* directory behind. With mode "off" go starts no child and
+    writes no counters, so nothing outlives the go command.
+    """
+    config_dir = go_user_config_dir(home, env)
+    if config_dir is None:
+        return
+    mode_file = config_dir / "go" / "telemetry" / "mode"
+    mode_file.parent.mkdir(parents=True, exist_ok=True)
+    mode_file.write_text("off\n", encoding="utf-8")
 
 
 def fresh_test_env(env, temp_dir):
@@ -981,6 +1125,7 @@ def fresh_test_env(env, temp_dir):
         fresh["USERPROFILE"] = str(home)
         fresh["APPDATA"] = str(home / "AppData/Roaming")
         fresh["LOCALAPPDATA"] = str(home / "AppData/Local")
+    _turn_go_telemetry_off(home, fresh)
     return fresh
 
 
@@ -1726,7 +1871,7 @@ def format_flaky_summary(mod_dir, base_sha, flaky_passed, base_state=None):
 
 def format_go_test_failure(mod_dir, output, phase="go test", log_path=None,
                            new_failures=None, base_owned=None, base_sha=None,
-                           unattributed_pkgs=None, details=None):
+                           unattributed_pkgs=None, details=None, crashed=None):
     lines = [ln for ln in output.splitlines() if ln.strip()]
     pkgs = []
     tests = []
@@ -1745,10 +1890,16 @@ def format_go_test_failure(mod_dir, output, phase="go test", log_path=None,
     parts = []
     if pkgs:
         parts.append("packages: " + ", ".join(pkgs[:6]))
-    if tests and not new_failures and not unattributed_pkgs:
+    if tests and not new_failures and not unattributed_pkgs and not crashed:
         parts.append("tests: " + ", ".join(tests[:8]))
     detail = f" ({'; '.join(parts)})" if parts else ""
     sections = [f"merge verify: {phase} failed in {mod_dir}{detail}:"]
+    if crashed:
+        crash_summary = "; ".join(f"{pkg}: {', '.join(ts)}" for pkg, ts in sorted(crashed.items()))
+        sections.append(
+            f"  tests that did not finish (the test binary exited mid-run: os.Exit, a panic in another goroutine, "
+            f"or a crash; never exempted): {crash_summary}"
+        )
     if unattributed_pkgs:
         sections.append(
             f"  package failure(s) without a failing test name (TestMain, os.Exit, or panic): "
@@ -1814,14 +1965,24 @@ def _uses_postgres_tests(selected, pkg_imports):
 class BaseComparison:
     """Outcome of _compare_light_failures_on_base; maps are {rel_pkg: [test names]}."""
 
-    def __init__(self, all_ok=False, unattributed_pkgs=None):
+    def __init__(self, all_ok=False, unattributed_pkgs=None, crashed=None):
         self.all_ok = all_ok
+        # {rel_pkg: tests that never finished (+ CRASH_OUTSIDE_TESTS)} in the first merged run (R2-F1).
+        self.crashed = dict(crashed or {})
         self.base_owned = {}
         self.new_failures = {}
         self.flaky_passed = {}
         self.flaky_base_state = {}
         self.unattributed_pkgs = list(unattributed_pkgs or [])
         self.details = []
+
+
+CRASH_OUTSIDE_TESTS = "(panic outside any test)"
+
+
+def _json_hard_failure(run):
+    """Build, setup or vet failure in a `go test -json` run: the structured build-fail signal or the text patterns."""
+    return run.build_failed() or gfc.is_hard_compile_or_setup_failure(run.failure_text())
 
 
 def _exact_test_pattern(names):
@@ -1839,7 +2000,7 @@ def _names_under(full_names, top):
 
 
 def _base_cache_entry(sig, seen_full, line_counts):
-    """v3 base-failure cache entry, or None when the failure output is too large to cache."""
+    """v4 base-failure cache entry, or None when the failure output is too large to cache."""
     lines = {key: count for key, count in (line_counts or {}).items() if count > 0}
     if len(lines) > gfc.MAX_CACHED_FAILURE_LINES:
         return None
@@ -1864,7 +2025,7 @@ def _compare_light_failures_on_base(
     head_sha,
     tree,
     mod_dir,
-    merged_output,
+    merged_run,
     import_to_rel,
     go_env,
     temp_dir,
@@ -1876,7 +2037,12 @@ def _compare_light_failures_on_base(
     """Attribute named light-package Go test failures to the PR or to clean base_sha (same sandbox env).
 
     Returns a BaseComparison. Refuses only NEW failures:
-    - Build/setup/vet failures and unattributed `FAIL\\t<pkg>` packages are never exempted (MF-1 / nit 3).
+    - The first merged run (merged_run) and every base run are `go test -json`: failed packages, failed tests, failure
+      lines and signatures come from go's events, attributed by package and test (#33612). Lines a test prints that
+      look like summaries or framing cannot move failures between packages or hide them, and a panic inside a test
+      is part of that test's failure lines (F4 / E9b).
+    - Build/setup/vet failures, failed packages without a failed test (unattributed), and packages whose first run
+      has a test that never finished or a panic outside any test (crashed, R2-F1) are never exempted (MF-1 / nit 3).
     - A failing top-level test is base-owned only when it fails 2/2 consecutive focused runs on base; those results are
       cached with a normalized signature, the union of failing subtests from every base run, and the most times each
       normalized failure line was printed in one base run. A cache hit still confirms once on base (dropping the entry
@@ -1894,14 +2060,30 @@ def _compare_light_failures_on_base(
       exist) a full-package `go test -count=1 -skip '^(base_owned)$'` run that must exit 0, which catches log.Fatal,
       os.Exit, TestMain exits, and goroutine panics hidden behind base-red tests.
     """
-    if gfc.is_hard_compile_or_setup_failure(merged_output):
+    if _json_hard_failure(merged_run):
         return BaseComparison()
-    failed_pkgs = gfc.failed_go_packages(merged_output, mod_dir=mod_dir, import_to_rel=import_to_rel)
-    grouped = gfc.failed_go_tests(tree, merged_output, mod_dir=mod_dir, import_to_rel=import_to_rel)
+    # #33612: failures come from the `go test -json` events of each package (Package field), never from text.
+    # Unmapped import paths stay as they are, so they can only be refused as unattributed.
+    pkg_runs = {}
+    for imp in merged_run.failed_packages():
+        pkg_runs[(import_to_rel or {}).get(imp, imp)] = merged_run.for_package(imp)
+    failed_pkgs = sorted(pkg_runs)
+    grouped = {rel_pkg: run.failed_tops() for rel_pkg, run in pkg_runs.items() if run.failed_tops()}
     if not failed_pkgs:
         return BaseComparison()
+    # R2-F1: a test that started and never finished means the test binary died mid-run (os.Exit, a panic in another
+    # goroutine, a leaked goroutine killing a later test), and a panic outside any test (TestMain) is a crash too.
+    # They refuse at once and are never exempted, like other crashes: what would have run after them was not
+    # tested, and the -skip run would skip a base-red test that started the crash.
+    crashed = {}
+    for rel_pkg, run in sorted(pkg_runs.items()):
+        names = run.unfinished() + ([CRASH_OUTSIDE_TESTS] if run.panicked_outside_tests() else [])
+        if names:
+            crashed[rel_pkg] = names
     # MF-1 / nit 3: any `FAIL\t<pkg>` without named failing tests (e.g. goroutine panic, TestMain os.Exit) must refuse.
-    unattributed_pkgs = sorted(set(failed_pkgs) - set(grouped))
+    unattributed_pkgs = sorted(set(failed_pkgs) - set(grouped) - set(crashed))
+    if crashed:
+        return BaseComparison(unattributed_pkgs=unattributed_pkgs, crashed=crashed)
     if unattributed_pkgs or not grouped:
         return BaseComparison(unattributed_pkgs=unattributed_pkgs or sorted(failed_pkgs))
     total_tests = sum(len(tests) for tests in grouped.values())
@@ -1909,9 +2091,6 @@ def _compare_light_failures_on_base(
         return BaseComparison()
 
     compare_deadline = min(deadline, time.monotonic() + DEFAULT_BASE_COMPARE_TIMEOUT)
-    merged_full = gfc.failed_go_full_tests(tree, merged_output, mod_dir=mod_dir, import_to_rel=import_to_rel)
-    merged_sigs = gfc.extract_test_failure_signatures(merged_output)
-    merged_lines, merged_samples = gfc.failure_line_counts(merged_output)
     mod_root = Path(tree) if mod_dir == "." else Path(tree) / mod_dir
 
     cache_dir = state_root_dir(root) / "base-failures"
@@ -1965,7 +2144,7 @@ def _compare_light_failures_on_base(
             ) from None
         parsed = gfc.GoTestJSONRun(raw_out) if json_output else None
         text = parsed.text if parsed is not None else raw_out
-        if code != 0 and gfc.is_timeout_panic(text):
+        if code != 0 and gfc.is_timeout_panic(parsed.failure_text() if parsed is not None else raw_out):
             raise VerifyError(
                 f"merge verify: {label} hit internal -timeout panic; merge refused "
                 f"(adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
@@ -1973,7 +2152,7 @@ def _compare_light_failures_on_base(
         return code, text, parsed
 
     def _recheck(rel_pkg, unconfirmed, new_subtests, reproduced, base_seen, base_lines, line_candidates,
-                 base_mod_root):
+                 base_mod_root, merged_samples):
         """Full-package `go test -json` recheck on merged with no -skip; returns (new {name: reason}, flaky, nameless,
         exit code, detail lines)."""
         code_r, text_r, run_r = _go_test(
@@ -1984,7 +2163,7 @@ def _compare_light_failures_on_base(
         details = []
         nameless = False
         stable = {}
-        if code_r != 0 and gfc.is_hard_compile_or_setup_failure(text_r):
+        if code_r != 0 and _json_hard_failure(run_r):
             for name in list(unconfirmed) + _deepest_test_names(new_subtests):
                 new[name] = RECHECK_NO_BUILD
             line_candidates = {}
@@ -2025,12 +2204,12 @@ def _compare_light_failures_on_base(
             if keep:
                 stable[top] = keep
         if stable:
-            code_b, base_full_out, _ = _go_test(
-                base_mod_root, rel_pkg, f"base full-package go test in {mod_dir} ({rel_pkg})",
+            code_b, _, base_full_run = _go_test(
+                base_mod_root, rel_pkg, f"base full-package go test in {mod_dir} ({rel_pkg})", json_output=True,
             )
             base_full_lines = {}
-            if not (code_b != 0 and gfc.is_hard_compile_or_setup_failure(base_full_out)):
-                base_full_lines, _ = gfc.failure_line_counts(base_full_out)
+            if not (code_b != 0 and _json_hard_failure(base_full_run)):
+                base_full_lines, _ = base_full_run.failure_lines()
             for top, keep in stable.items():
                 extra = [key for key, count in keep.items() if count > base_full_lines.get(top, {}).get(key, 0)]
                 if not extra:
@@ -2065,6 +2244,10 @@ def _compare_light_failures_on_base(
     full_rerun_satisfied = set()
 
     for rel_pkg, tests in sorted(grouped.items()):
+        # Signatures and failure lines come from this package's own events: another selected package can have a
+        # failing test with the same name. A panic inside a test is part of that test's lines (F4 / E9b).
+        merged_sigs = pkg_runs[rel_pkg].signatures()
+        merged_lines, merged_samples = pkg_runs[rel_pkg].failure_lines()
         cache_key = f"{mod_dir}:{rel_pkg}"
         cached_pkg = dict(cached.get(cache_key) or {})
         reproduced = set()
@@ -2088,18 +2271,18 @@ def _compare_light_failures_on_base(
             if cache_hits:
                 # P3-1 (N4b): a cache hit with a matching signature still confirms once on base; if base passes, the
                 # entry is dropped and the test is treated as unconfirmed (new).
-                code_c, confirm_out, _ = _go_test(
+                code_c, _, confirm_run = _go_test(
                     base_mod_root, rel_pkg, f"base comparison cache-confirm go test (1/1) in {mod_dir} ({rel_pkg})",
-                    run=_exact_test_pattern(cache_hits),
+                    run=_exact_test_pattern(cache_hits), json_output=True,
                 )
                 confirmed = set()
                 if code_c != 0:
-                    if gfc.is_hard_compile_or_setup_failure(confirm_out):
+                    if _json_hard_failure(confirm_run):
                         base_state = "build-failed"
                     else:
-                        confirmed = set(gfc.failed_test_names(confirm_out)) & set(cache_hits)
-                confirm_full = set(gfc.failed_full_test_names(confirm_out)) if confirmed else set()
-                confirm_lines = gfc.failure_line_counts(confirm_out)[0] if confirmed else {}
+                        confirmed = set(confirm_run.failed_tops()) & set(cache_hits)
+                confirm_full = confirm_run.failed() if confirmed else set()
+                confirm_lines = confirm_run.failure_lines()[0] if confirmed else {}
                 for t in cache_hits:
                     entry = cached_pkg.pop(t)
                     cache_dirty = True
@@ -2112,30 +2295,30 @@ def _compare_light_failures_on_base(
                     cached_pkg[t] = _base_cache_entry(entry["sig"], base_seen[t], base_lines[t])
 
             if to_check:
-                code1, base_out_1, _ = _go_test(
+                code1, _, base_run_1 = _go_test(
                     base_mod_root, rel_pkg, f"base comparison go test (1/2) in {mod_dir} ({rel_pkg})",
-                    run=_exact_test_pattern(to_check),
+                    run=_exact_test_pattern(to_check), json_output=True,
                 )
                 base_failed_1 = []
                 if code1 != 0:
-                    if gfc.is_hard_compile_or_setup_failure(base_out_1):
+                    if _json_hard_failure(base_run_1):
                         base_state = "build-failed"
                     else:
-                        base_failed_1 = sorted(set(gfc.failed_test_names(base_out_1)) & set(to_check))
+                        base_failed_1 = sorted(set(base_run_1.failed_tops()) & set(to_check))
                 if base_failed_1:
                     # S-1: require 2/2 consecutive failures on base before treating a test as base-owned and caching it.
-                    code2, base_out_2, _ = _go_test(
+                    code2, _, base_run_2 = _go_test(
                         base_mod_root, rel_pkg, f"base comparison go test (2/2) in {mod_dir} ({rel_pkg})",
-                        run=_exact_test_pattern(base_failed_1),
+                        run=_exact_test_pattern(base_failed_1), json_output=True,
                     )
-                    if code2 != 0 and not gfc.is_hard_compile_or_setup_failure(base_out_2):
-                        base_failed_2 = set(gfc.failed_test_names(base_out_2)) & set(base_failed_1)
-                        sigs_1 = gfc.extract_test_failure_signatures(base_out_1)
-                        sigs_2 = gfc.extract_test_failure_signatures(base_out_2)
+                    if code2 != 0 and not _json_hard_failure(base_run_2):
+                        base_failed_2 = set(base_run_2.failed_tops()) & set(base_failed_1)
+                        sigs_1 = base_run_1.signatures()
+                        sigs_2 = base_run_2.signatures()
                         # P3-a (F2): subtests failing in EITHER base run are base-observed (union, not intersection).
-                        full_any = set(gfc.failed_full_test_names(base_out_1)) | set(gfc.failed_full_test_names(base_out_2))
-                        lines_1 = gfc.failure_line_counts(base_out_1)[0]
-                        lines_2 = gfc.failure_line_counts(base_out_2)[0]
+                        full_any = base_run_1.failed() | base_run_2.failed()
+                        lines_1 = base_run_1.failure_lines()[0]
+                        lines_2 = base_run_2.failure_lines()[0]
                         for t in sorted(base_failed_2):
                             reproduced.add(t)
                             base_seen[t] = _names_under(full_any, t)
@@ -2151,7 +2334,7 @@ def _compare_light_failures_on_base(
             cached.pop(cache_key, None)
 
         unconfirmed = sorted(set(tests) - reproduced)
-        merged_by_top = merged_full.get(rel_pkg, {})
+        merged_by_top = pkg_runs[rel_pkg].failed_full()
         new_subtests = set()
         line_candidates = {}
         for t in sorted(reproduced):
@@ -2167,6 +2350,7 @@ def _compare_light_failures_on_base(
         if unconfirmed or new_subtests or line_candidates:
             pkg_new, pkg_flaky, nameless, code_r, details, recheck_text = _recheck(
                 rel_pkg, unconfirmed, new_subtests, reproduced, base_seen, base_lines, line_candidates, base_mod_root,
+                merged_samples,
             )
             if nameless:
                 result.unattributed_pkgs.append(rel_pkg)
@@ -2506,10 +2690,12 @@ def verify_go(
         remaining = deadline - time.monotonic()
         budget = min(test_timeout, remaining)
         go_timeout_s = max(1, int(budget) - 5) if budget > 10 else max(1, int(budget))
-        cmd = ["go", "test", "-count=1", f"-timeout={go_timeout_s}s", *selected]
+        # -json (#33612): packages and tests are attributed from go's own events, so lines a test prints cannot move
+        # failures between packages or hide them; output keeps the non-verbose look for checks and messages.
+        cmd = ["go", "test", "-count=1", "-json", f"-timeout={go_timeout_s}s", *selected]
         started = time.monotonic()
         try:
-            code, output, _ = run_bounded(
+            code, raw_output, _ = run_bounded(
                 cmd, cwd=mod_root, timeout=budget, env=fresh_test_env(go_env, temp_dir),
                 label=f"go test in {mod_dir} ({', '.join(selected[:4])})",
             )
@@ -2522,7 +2708,9 @@ def verify_go(
             ) from None
 
         if code != 0:
-            log_path = save_failure_log(root, head_sha, f"go-test-{mod_dir}", output)
+            merged_run = gfc.GoTestJSONRun(raw_output)
+            output = merged_run.failure_text()
+            log_path = save_failure_log(root, head_sha, f"go-test-{mod_dir}", merged_run.text)
             if gfc.is_timeout_panic(output):
                 tail = f"\nfull log: {log_path}" if log_path else ""
                 raise VerifyError(
@@ -2534,7 +2722,7 @@ def verify_go(
                 raise VerifyError(f"merge verify: Go toolchain mismatch in {mod_dir}:\n{output.strip()[-1500:]}{tail}")
 
             comparison = _compare_light_failures_on_base(
-                root, base_sha, head_sha, tree, mod_dir, output, import_to_rel,
+                root, base_sha, head_sha, tree, mod_dir, merged_run, import_to_rel,
                 go_env, temp_dir, worktrees_to_clean, base_tree_box, deadline, out,
             )
             if comparison.all_ok:
@@ -2550,6 +2738,7 @@ def verify_go(
                     mod_dir, output, log_path=log_path,
                     new_failures=comparison.new_failures, base_owned=comparison.base_owned, base_sha=base_sha,
                     unattributed_pkgs=comparison.unattributed_pkgs, details=comparison.details,
+                    crashed=comparison.crashed,
                 ))
         else:
             out(f"merge verify: go test ({len(selected)} pkg(s)) in {mod_dir} "
@@ -3211,6 +3400,9 @@ def check(root, base, head, out=print):
     if not go_paths and not web_paths:
         out("merge verify: the PR changes no Go or web files; skipped")
         return
+    # Documentation-only changes never build. Gate this only after deciding verification is needed, so a controlled
+    # host does not refuse a PR that has nothing to compile or typecheck.
+    enforce_controlled_ci_host(base_env)
 
     temp_dir = None
     worktrees_to_clean = []

@@ -1,5 +1,5 @@
-// Package agysubagent extracts Antigravity subagent lifecycles and parent-child
-// authorization sets from parsed Antigravity transcripts.
+// Package agysubagent extracts Antigravity subagent lifecycles, background command/step
+// normalization helpers, and parent-child authorization sets from parsed Antigravity transcripts.
 //
 //persona:layer library
 package agysubagent
@@ -17,7 +17,9 @@ import (
 )
 
 const (
-	staleRunningAfter = 20 * time.Minute
+	// StaleRunningAfter: a subagent listed as running with no sign of life for this long has ended. Swarm workers are
+	// held to it too (agyswarm.Working).
+	StaleRunningAfter = 20 * time.Minute
 	endedRetainFor    = 24 * time.Hour
 	lastTextMaxRunes  = 160
 )
@@ -212,6 +214,9 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 			plannerNum = 0
 			plannerHasIndex = false
 			sawOther = false
+			if strings.TrimSpace(step.errText) != "" || isFailedStepStatus(step.status) {
+				continue
+			}
 			if len(step.toolCalls) > 0 {
 				slots = make([]pendingCall, len(step.toolCalls))
 				plannerNum, plannerHasIndex = stepNum(step)
@@ -551,7 +556,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 		if refTime.IsZero() {
 			refTime = sub.StartedAt
 		}
-		if sub.Running && !now.IsZero() && !refTime.IsZero() && now.Sub(refTime) > staleRunningAfter {
+		if sub.Running && !now.IsZero() && !refTime.IsZero() && now.Sub(refTime) > StaleRunningAfter {
 			sub.Running = false
 		}
 		if !sub.Running && !now.IsZero() && !refTime.IsZero() && now.Sub(refTime) > endedRetainFor {
@@ -576,7 +581,7 @@ func Apply(parentSessionID string, parentStopped bool, src []proto.Subagent, now
 		if refTime.IsZero() {
 			refTime = s.StartedAt
 		}
-		if parentStopped || (s.Running && !now.IsZero() && !refTime.IsZero() && now.Sub(refTime) > staleRunningAfter) {
+		if parentStopped || (s.Running && !now.IsZero() && !refTime.IsZero() && now.Sub(refTime) > StaleRunningAfter) {
 			s.Running = false
 		}
 		if !s.Running && !now.IsZero() && !refTime.IsZero() && now.Sub(refTime) > endedRetainFor {
@@ -628,9 +633,7 @@ func pairSlot(slots []pendingCall, seq, plannerSeq int, plannerHasIndex, stepHas
 	return -1
 }
 
-func stripDefaultAPI(name string) string {
-	return strings.TrimPrefix(strings.TrimSpace(name), "default_api:")
-}
+func stripDefaultAPI(name string) string { return AgyToolName(name) }
 
 func decodeArgs(raw json.RawMessage) map[string]json.RawMessage {
 	var args map[string]json.RawMessage
@@ -722,8 +725,10 @@ func resolveGenericOutput(step Step, curNum int, readExternal func(int) string) 
 	return out, !truncated
 }
 
+func normalizeStepStatus(status string) string { return AgyStepStatus(status) }
+
 func isLiveStepStatus(status string) bool {
-	switch strings.ToUpper(strings.TrimSpace(status)) {
+	switch normalizeStepStatus(status) {
 	case "RUNNING", "PENDING", "IN_PROGRESS", "QUEUED":
 		return true
 	}
@@ -731,7 +736,7 @@ func isLiveStepStatus(status string) bool {
 }
 
 func isFailedStepStatus(status string) bool {
-	switch strings.ToUpper(strings.TrimSpace(status)) {
+	switch normalizeStepStatus(status) {
 	case "ERROR", "FAILED", "CANCELED", "CANCELLED", "KILLED", "STOPPED":
 		return true
 	}

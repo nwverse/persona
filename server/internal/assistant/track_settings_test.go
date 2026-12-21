@@ -187,8 +187,7 @@ func TestTrackUsageRulesTighten(t *testing.T) {
 		}
 	}
 	// A rule never loosens: allow over a sensitive floor keeps the floor.
-	loose := infoUse{Categories: []string{categoryEmotion}, Known: true, SourceTrack: "qa-k",
-		Rules: []assistantwire.TrackUsageRule{{Scene: "kb_write", Category: "*", Rule: "allow"}}}
+	loose := infoUse{SourceTrack: "qa-k", Rules: []assistantwire.TrackUsageRule{{Scene: "kb_write", Category: "*", Rule: "allow"}}}
 	if got := usage(loose, sceneKBWrite, extensionGrant{}); got != usageDeny {
 		t.Errorf("a looser rule = %v, want deny", got)
 	}
@@ -291,9 +290,7 @@ func TestKindConfigValidation(t *testing.T) {
 	if got, err := parseKindConfig(raw); err != nil || !reflect.DeepEqual(got, validKind()) {
 		t.Errorf("a stored config reads back: %v", err)
 	}
-	if w := kindWarnings(builtinKindConfigs()[trackKindOrchestration]); !slices.Equal(w, []string{trackWarnSupervisionLeaders}) {
-		t.Errorf("leaders' supervision warns: %v", w)
-	}
+
 }
 
 // Usage: a kind or a track only tightens how information is used, never loosens it; "*" covers the
@@ -334,18 +331,18 @@ func TestTrackOverride(t *testing.T) {
 	kind := validKind()
 	kind.Usage = []assistantwire.TrackUsageRule{{Scene: "kb_write", Category: "*", Rule: "deny"}}
 	got, err := effectiveTrackConfig(kind, trackTemplateSpace, []string{"finance"},
-		[]byte(`{"attention": {"push_cap": "P2"}, "usage": [{"scene": "lock_screen", "category": "*", "rule": "redact"}], "sidebar": {"icon": "wallet"}, "capture_target": false}`))
+		[]byte(`{"domain":"work","projects":["demo","demo"],"context":"engineering","supervision":"leaders","attention": {"push_cap": "P2"}, "usage": [{"scene": "lock_screen", "category": "*", "rule": "redact"}], "sidebar": {"icon": "wallet"}, "capture_target": false}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Attention.PushCap != "P2" || got.Attention.DeepDefault != "quick" || len(got.Usage) != 2 || got.Sidebar.Icon != "wallet" ||
+	if got.Domain != "work" || !slices.Equal(got.Projects, []string{"demo"}) || got.Context != "engineering" || got.Supervision != "leaders" || got.Attention.PushCap != "P2" || got.Attention.DeepDefault != "quick" || len(got.Usage) != 2 || got.Sidebar.Icon != "wallet" ||
 		got.Sidebar.Group != "spaces" || got.CaptureTarget || !slices.Equal(got.DefaultCategories, []string{"finance"}) {
 		t.Errorf("effective = %+v", got)
 	}
 	for _, o := range []string{
 		`{"template": "health"}`,
 		`{"default_categories": ["health"]}`,
-		`{"supervision": "leaders"}`,
+		`{"supervision": "invalid"}`,
 		`{"sidebar": {"group": "elsewhere"}}`,
 		`{"usage": [{"scene": "elsewhere", "category": "*", "rule": "allow"}]}`,
 		`{"attention": {"push_cap": "P7"}}`,

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -44,7 +46,7 @@ func TestAssistantViewStopRepairsOnlyOnceAndBeforeReportingCompletion(t *testing
 			const sid = "11111111-1111-4111-8111-111111111111"
 			if tc.owned {
 				n.mu.Lock()
-				n.procs[sid] = &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})}
+				n.processes.Register(sid, "", &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})})
 				n.mu.Unlock()
 			}
 			var checks, stops atomic.Int64

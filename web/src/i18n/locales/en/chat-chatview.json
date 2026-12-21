@@ -61,6 +61,8 @@
   "interrupt": "Interrupt",
   "session_overview": "Session overview",
   "session_info": "Session info",
+  "expand_full_log": "Expand full log",
+  "restore_default_fold": "Restore default folding",
   "rename": "Rename…",
   "auto_rename": "Auto Rename",
   "auto_renaming": "Renaming…",
@@ -138,5 +140,6 @@
   "items_retrying": "Retrying…",
   "screen": "Screen",
   "share_button": "Share",
-  "locate_in_sidebar": "Locate current conversation in sidebar"
+  "locate_in_sidebar": "Locate current conversation in sidebar",
+  "updating": "Updating…"
 }
