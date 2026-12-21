@@ -387,6 +387,7 @@ type backlogHub struct {
 	sessions   []proto.Session
 	sends      []recordedSend
 	transcript map[string][]proto.Item
+	sent       chan<- recordedSend
 }
 
 func (h *backlogHub) Hello(context.Context) (assistant.Hello, error) {
@@ -441,12 +442,13 @@ func (h *backlogHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (j
 		if h.transcript == nil {
 			h.transcript = map[string][]proto.Item{}
 		}
-		h.sends = append(h.sends, recordedSend{
+		sent := recordedSend{
 			SessionID: in.SessionID,
 			OnceID:    in.OnceID,
 			Text:      in.Text,
 			Source:    srcKind,
-		})
+		}
+		h.sends = append(h.sends, sent)
 		h.transcript[in.SessionID] = append(h.transcript[in.SessionID], proto.Item{
 			Role: "user",
 			Kind: proto.KindText,
@@ -454,6 +456,10 @@ func (h *backlogHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (j
 			TS:   time.Now().UTC(),
 		})
 		h.mu.Unlock()
+		select {
+		case h.sent <- sent:
+		default:
+		}
 		return json.Marshal(map[string]any{"ok": true})
 	}
 	return json.RawMessage(`{}`), nil

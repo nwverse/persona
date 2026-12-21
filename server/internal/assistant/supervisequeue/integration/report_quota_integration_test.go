@@ -122,7 +122,7 @@ func (s *reportQuotaStore) FeedItem(_ context.Context, id string) (*db.FeedRow, 
 func (s *reportQuotaStore) reportCount() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.reports) }
 
 func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResult) {
-	st, _, _, report := reportClientWithConfig(t, "")
+	st, _, _, report := reportClientWithConfig(t, "", nil)
 	return st, report
 }
 
@@ -174,7 +174,7 @@ func (d recallReportDevices) CallNode(ctx context.Context, id, method string, pa
 	return d.hub.DeviceCall(ctx, assistant.DeviceCall{Device: id, Method: method, Params: params})
 }
 
-func reportClientWithConfig(t *testing.T, config string) (*reportQuotaStore, *assistant.Service, *backlogHub, func(string) proto.ToolResult) {
+func reportClientWithConfig(t *testing.T, config string, sent chan<- recordedSend) (*reportQuotaStore, *assistant.Service, *backlogHub, func(string) proto.ToolResult) {
 	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
@@ -209,7 +209,7 @@ func reportClientWithConfig(t *testing.T, config string) (*reportQuotaStore, *as
 	}
 	lead := proto.Session{SessionID: "main-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	worker := proto.Session{SessionID: "agy-worker-1", MachineID: "box", Cwd: "/code/app", Agent: "agy", Status: proto.StatusWorking}
-	hub := &backlogHub{sessions: []proto.Session{lead, worker}, transcript: map[string][]proto.Item{}}
+	hub := &backlogHub{sessions: []proto.Session{lead, worker}, transcript: map[string][]proto.Item{}, sent: sent}
 	var devices assistant.Devices = reportQuotaDevices{}
 	var transport assistant.Hub = hub
 	if config != "" {
@@ -256,7 +256,8 @@ func TestSupervisionRecallReportDeliveryAndReplay(t *testing.T) {
 				}
 			}
 			synctest.Test(t, func(t *testing.T) {
-				st, svc, hub, report := reportClientWithConfig(t, config)
+				delivered := make(chan recordedSend, 1)
+				st, svc, hub, report := reportClientWithConfig(t, config, delivered)
 				var calls atomic.Int32
 				const message = "Blocked on certificate expiry"
 				const lesson = "Earlier certificate expiry recovered after reload."
@@ -299,9 +300,15 @@ func TestSupervisionRecallReportDeliveryAndReplay(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				time.Sleep(3 * time.Minute)
-				synctest.Wait()
 				svc.SessionsChanged(t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: hub.sessions[:1]})
+				select {
+				case sent := <-delivered:
+					if sent.SessionID != "main-conv" || !strings.Contains(sent.Text, message) {
+						t.Fatalf("unexpected delivery: %+v", sent)
+					}
+				case <-time.After(3 * time.Minute):
+					t.Fatal("supervisor did not receive the report")
+				}
 				synctest.Wait()
 				var sent []string
 				for _, send := range hub.snapshotSends() {
