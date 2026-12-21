@@ -91,6 +91,9 @@ def register(d):
                 hub.MODEL_BINDINGS.pop("assistant", None)
             else:
                 hub.MODEL_BINDINGS["assistant"] = copy.deepcopy(initial_assistant)
+        if hub.MODEL_PICK_MODE:
+            hub.model_pick_reset()
+            hub.MODEL_PICK_LOG.clear()
         state.clear()
         state.update({
             "revision": "rev-1",

@@ -15,28 +15,62 @@ const SWITCH = 'settings.model_switch_all.';
 const CONTROL = '/mock/switch_all';
 const PURPOSE = '/api/v1/model-config/purposes/assistant';
 
-// Scope searches to the foreground list: the transcript stays mounted behind Settings.
+// Scope searches to the foreground list/scroll: the transcript stays mounted behind Settings.
 async function find(driver: Driver, key: string, container: string = '', text: boolean = false): Promise<Component> {
   try {
     const selector: On = text ? ON.text(key) : ON.id(key);
     const target: On = container ? selector.within(ON.id(container)) : selector;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const visible = await driver.waitForComponent(target, container ? 800 : 10000);
-        if (visible) return visible;
-      } catch (error) {
-        if (!container) throw error as Error;
-      }
-      if (!container) break;
-      try {
-        const list = await driver.waitForComponent(ON.id(container), 5000);
-        const hit = await list.scrollSearch(target, true, 220);
-        if (hit) return hit;
-      } catch (error) {
-        // Reloads replace list instances. Reacquire the foreground list once.
-        if (attempt === 1) throw error as Error;
-      }
+    if (!container) {
+      const visible = await driver.waitForComponent(target, 10000);
+      if (visible) return visible;
+      throw new Error('Not visible');
     }
+    let found: Component | undefined = undefined;
+    let swipes = 0;
+    let misses = 0;
+    await waitForMockHubCondition(driver, key + ' in ' + container, async (): Promise<boolean> => {
+      try {
+        const scroller = await driver.findComponent(ON.id(container));
+        if (!scroller) return false;
+        const view = await scroller.getBounds();
+        const midX = Math.floor((view.left + view.right) / 2);
+        const margin = Math.min(140, Math.floor((view.bottom - view.top) / 5));
+        const hit = await driver.findComponent(target);
+        if (!hit) {
+          // Give async-loaded rows (e.g. provider models) a couple of polls before swiping past the top.
+          misses += 1;
+          if (misses < 3) return false;
+          if (swipes > 0 && swipes % 6 === 0) {
+            try { await scroller.scrollToTop(4000); } catch (_) {}
+          } else {
+            await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 2200);
+          }
+          swipes += 1;
+          return false;
+        }
+        misses = 0;
+        const rect = await hit.getBounds();
+        if (rect.right <= rect.left || rect.bottom <= rect.top) {
+          await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 2200);
+          swipes += 1;
+          return false;
+        }
+        const y = (rect.top + rect.bottom) / 2;
+        if (y >= view.bottom - 24) {
+          await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 1800);
+          return false;
+        }
+        if (y <= view.top + 24) {
+          await driver.swipe(midX, view.top + margin, midX, view.bottom - margin, 1800);
+          return false;
+        }
+        found = hit;
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }, 15000);
+    if (found) return found;
     throw new Error('Not visible');
   } catch (error) {
     throw new Error('Missing ' + key + ' in ' + container + ': ' + (error as Error).message);
@@ -44,13 +78,30 @@ async function find(driver: Driver, key: string, container: string = '', text: b
 }
 
 async function tap(driver: Driver, key: string, container: string = '', text: boolean = false): Promise<void> {
-  try {
-    const control = await find(driver, key, container, text);
-    expect(await control.isEnabled()).assertTrue();
-    await control.click();
-  } catch (error) {
-    throw new Error('Cannot tap ' + key + ': ' + (error as Error).message);
+  let lastError: Error | undefined = undefined;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const control = await find(driver, key, container, text);
+      expect(await control.isEnabled()).assertTrue();
+      await control.click();
+      return;
+    } catch (error) {
+      lastError = error as Error;
+      if (attempt < 2 && lastError.message.indexOf('NoCandidates') >= 0) {
+        await waitForMockHubCondition(driver, 'reacquire ' + key, async (): Promise<boolean> => {
+          try {
+            const selector: On = text ? ON.text(key) : ON.id(key);
+            const target: On = container ? selector.within(ON.id(container)) : selector;
+            const item = await driver.findComponent(target);
+            return !!item && await item.isEnabled();
+          } catch (_) { return false; }
+        }, 4000);
+        continue;
+      }
+      break;
+    }
   }
+  throw new Error('Cannot tap ' + key + ': ' + (lastError ? lastError.message : 'Unknown error'));
 }
 
 async function waitEnabled(driver: Driver, id: string, enabled: boolean, container: string): Promise<void> {
@@ -62,11 +113,48 @@ async function waitEnabled(driver: Driver, id: string, enabled: boolean, contain
   });
 }
 
-async function openModels(driver: Driver): Promise<void> {
+async function selectMenuOption(driver: Driver, triggerId: string, label: string, container: string): Promise<void> {
+  try {
+    let baseline = 0;
+    try {
+      const existing = await driver.findComponents(ON.text(label));
+      baseline = existing ? existing.length : 0;
+    } catch (_) { baseline = 0; }
+    await tap(driver, triggerId, container);
+    let choice: Component | undefined = undefined;
+    await waitForMockHubCondition(driver, 'Select option ' + label, async (): Promise<boolean> => {
+      try {
+        const matches = await driver.findComponents(ON.text(label));
+        if (!matches || matches.length === 0) return false;
+        // Native Select popups append menu items after underlying page labels (e.g. "Automatic").
+        if (baseline > 0 && matches.length <= baseline) return false;
+        choice = matches[matches.length - 1];
+        return true;
+      } catch (_) { return false; }
+    }, 8000);
+    if (!choice) throw new Error('Menu option not found');
+    await (choice as Component).click();
+  } catch (error) {
+    throw new Error('Cannot select ' + label + ' from ' + triggerId + ': ' + (error as Error).message);
+  }
+}
+
+async function openSettingsHome(driver: Driver): Promise<void> {
   await find(driver, 'chat.transcript');
   await tap(driver, 'shell.spaces');
-  await tap(driver, 'spaces.settings');
-  await find(driver, HOME);
+  // The phone drawer ignores taps during its slide-in animation (drawerAcceptsTap()).
+  await waitForMockHubCondition(driver, 'open settings home', async (): Promise<boolean> => {
+    try {
+      if ((await driver.findComponent(ON.id(HOME))) != null) return true;
+      const gear = await driver.findComponent(ON.id('spaces.settings'));
+      if (gear && await gear.isEnabled()) await gear.click();
+      return (await driver.findComponent(ON.id(HOME))) != null;
+    } catch (_) { return false; }
+  }, 15000);
+}
+
+async function openModels(driver: Driver): Promise<void> {
+  await openSettingsHome(driver);
   await tap(driver, 'settings_v2.cat.models', HOME);
   await tap(driver, 'settings_v2.entry.models');
   await find(driver, 'model-purpose-assistant');
@@ -80,7 +168,7 @@ async function requests(): Promise<Record<string, Object>[]> {
 
 async function checkWrite(driver: Driver, count: number, route: string, body: Record<string, Object>):
   Promise<Record<string, Object>> {
-  await waitForMockHubCondition(driver, route, async (): Promise<boolean> => (await requests()).length >= count);
+  await waitForMockHubCondition(driver, route + ' #' + String(count), async (): Promise<boolean> => (await requests()).length >= count);
   const log = await requests();
   expect(log.length).assertEqual(count);
   const entry = log[count - 1];
@@ -116,14 +204,24 @@ async function checkPurpose(driver: Driver, revision: number, expected: string, 
   await waitEnabled(driver, SAVE, false, EDITOR);
 }
 
+async function tapSaveInEditor(driver: Driver): Promise<void> {
+  try {
+    const list = await driver.waitForComponent(ON.id(EDITOR), 4000);
+    if (list) {
+      try { await list.scrollToBottom(4000); } catch (_) {}
+    }
+  } catch (_) {}
+  await waitEnabled(driver, SAVE, true, EDITOR);
+  await tap(driver, SAVE, EDITOR);
+}
+
 async function editPurpose(driver: Driver): Promise<void> {
   await tap(driver, 'model-purpose-assistant', CATALOG);
   await find(driver, 'model-purpose-model', EDITOR);
-  await tap(driver, PROVIDER, EDITOR);
-  await tap(driver, 'cc_main', '', true);
-  await tap(driver, 'model-purpose-model', EDITOR);
-  await tap(driver, 'Haiku 5.5', '', true);
-  await tap(driver, SAVE, EDITOR);
+  await selectMenuOption(driver, PROVIDER, 'cc_main', EDITOR);
+  await waitEnabled(driver, 'model-purpose-model', true, EDITOR);
+  await selectMenuOption(driver, 'model-purpose-model', 'Haiku 5.5', EDITOR);
+  await tapSaveInEditor(driver);
   await checkPurpose(driver, 1,
     '{"revision":0,"provider":"launcher.cc_main","model":"haiku","effort":null,"permission_mode":null}', 'haiku', 'cc_main');
 
@@ -134,9 +232,8 @@ async function editPurpose(driver: Driver): Promise<void> {
   await find(driver, 'model-purpose-model', EDITOR);
   await find(driver, 'Haiku 5.5', EDITOR, true);
   // Returning the provider to Automatic clears its model too. A literal "default" is a different override.
-  await tap(driver, PROVIDER, EDITOR);
-  await tap(driver, 'Automatic', '', true);
-  await tap(driver, SAVE, EDITOR);
+  await selectMenuOption(driver, PROVIDER, 'Automatic', EDITOR);
+  await tapSaveInEditor(driver);
   await checkPurpose(driver, 2,
     '{"revision":1,"provider":null,"model":null,"effort":null,"permission_mode":null}', 'model-chat', 'Automatic');
 }
@@ -150,6 +247,8 @@ async function waitPickerClosed(driver: Driver): Promise<void> {
 
 async function verifyHandoff(driver: Driver): Promise<void> {
   await find(driver, 'chat.transcript');
+  // The composer model chip renders once the composer expands on input focus.
+  await tap(driver, 'chat.input');
   await tap(driver, 'chat.composer.mode');
   await find(driver, PICKER);
   const pick: Record<string, Object> = { 'machine_id': 'server', 'launcher': 'claude', 'model': 'haiku' };
@@ -195,12 +294,7 @@ async function verifyHandoff(driver: Driver): Promise<void> {
 }
 
 async function openSwitchAll(driver: Driver): Promise<void> {
-  await openModels(driver);
-  // Models advertises the capability. The interactive card lives in Automation > Follow-up.
-  await find(driver, SWITCH + 'status_card', CATALOG);
-  await tap(driver, 'shell.back');
-  await find(driver, 'settings_v2.category.models');
-  await tap(driver, 'settings.back');
+  await openSettingsHome(driver);
   await tap(driver, 'settings_v2.cat.automation', HOME);
   await tap(driver, 'settings_v2.entry.phone_agent_followup', 'settings_v2.category.automation');
   await find(driver, FOLLOWUP);
@@ -277,6 +371,7 @@ export default function modelCatalogSwitchAllE2ETests(): void {
         await find(driver, 'model-purpose-agent.new', CATALOG);
         await find(driver, 'model-purpose-kb', CATALOG);
         await find(driver, 'model-purpose-inbox.triage', CATALOG);
+        await find(driver, SWITCH + 'status_card', CATALOG);
         const scope = await find(driver, 'model-config-scope', CATALOG);
         expect(await scope.getText()).assertEqual('Applies To');
         const uses = '与当前 persona 的直接对话、定时任务'; // i18n-ignore: live mock purpose uses
