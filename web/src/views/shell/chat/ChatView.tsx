@@ -200,7 +200,7 @@ import { useEarlierStretches } from "../../chat/useEarlierStretches";
 import { dayRowKey, withDayDividers } from "../../chat/day-dividers";
 import type { AutoFreshSection } from "../../chat/AutoFreshSegmentNotice";
 import type { ChatRowWithModes, ModeChanges } from "../../chat/mode-changes";
-import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, renameTitle, SessionInfoDialog, SideChatDialog } from "../../chat/SessionDialogs";
+import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, SessionInfoDialog, SideChatDialog, useTitleEditor } from "../../chat/SessionDialogs";
 import { PermissionPicker, usePlanMode } from "../../chat/PermissionPicker";
 import { stoppedClaudeModes } from "../../../lib/model-switch";
 import { permissionsCommand } from "../../../lib/permissions-command";
@@ -227,6 +227,7 @@ import { forgetReveals, undoReveals, useRevealTarget } from "../../chat/search-r
 import type { VirtualRowSizeChange } from "../../chat/virtual/VirtualTranscriptRows";
 import type { VirtualTranscriptController, VirtualTranscriptRow } from "../../chat/virtual/types";
 import { useWidthBucket } from "../../chat/virtual/useWidthBucket";
+import { useFlowRowHeights } from "../../chat/virtual/use-flow-row-heights";
 import { chatLineRow, captureSemanticAnchor, restoreSemanticAnchor, type SemanticAnchor } from "../../chat/virtual/anchors";
 import { openForward, peekJump, takeJump, type ForwardChat, type ForwardPick } from "../../../lib/forward";
 import { pickParts } from "../../chat/picking-parts";
@@ -349,6 +350,8 @@ const VirtualTranscriptRows = lazy(() => import("../../chat/virtual/VirtualTrans
 // Below this many transcript rows every row is drawn in flow; from here on the virtualizer mounts and unmounts rows
 // by viewport (desktop and touch alike). The chunk is fetched the first time a transcript crosses this.
 export const VIRTUAL_TRANSCRIPT_MIN_ROWS = 24;
+/** How long after the reader's own wheel, touch or key a scroll still counts as the reader's (#36511). */
+const READER_SCROLL_MS = 1_000;
 
 /** Transcript rows in normal flex flow: short conversations, and the fallback shown for the frame the virtualizer chunk
  *  is loading. */
@@ -2194,6 +2197,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [holdLanding, restoreReadingAnchor, setScrollTop, sessionKey]);
   const [topOverlayEl, setTopOverlayEl] = useState<HTMLDivElement | null>(null);
   const autoEarlierCountRef = useRef(0);
+  // When the reader last scrolled by hand (a wheel, a finger, a key): only that re-arms the automatic earlier pages
+  // below. The scroll that keeps the reader's place after a page lands is not the reader's (#36511).
+  const readerScrolledAt = useRef(0);
   const [autoEarlierExhausted, setAutoEarlierExhausted] = useState(false);
   useEffect(() => {
     autoEarlierCountRef.current = 0;
@@ -2275,6 +2281,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (!sc) return;
     const size = () => ({ scrollHeight: sc.scrollHeight, clientHeight: sc.clientHeight });
     const userScrolls = (leaving: boolean, movement: number | KeyboardEvent) => {
+      readerScrolledAt.current = Date.now();
       const wasJump = scrollMode.current === "jumping_to_end";
       cancelNavigation();
       if (leaving || wasJump) follow(false);
@@ -2482,8 +2489,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     // from the rows each virtualizer commit mounts (`captureVirtualAnchor`), since this event can precede them.
     if (!virtualRef.current && (delta || scrollMode.current !== "reading" || !readingAnchor.current?.block)) captureReadingAnchor(el);
     syncCollapseEarlierPill();
-    if (el.scrollTop >= 300 && autoEarlierCountRef.current > 0) autoEarlierCountRef.current = 0;
-    loadEarlierNearTop(delta < 0);
+    // Away from the top by the reader's own hand, the automatic pages may fill again; the scroll that keeps the
+    // reader's place after an earlier page lands goes past 300 too, and re-armed them forever (#36511).
+    const byReader = dragging.current || touchScrolling.current || Date.now() - readerScrolledAt.current < READER_SCROLL_MS;
+    if (byReader && el.scrollTop >= 300 && autoEarlierCountRef.current > 0) autoEarlierCountRef.current = 0;
+    loadEarlierNearTop(byReader && delta < 0);
   };
 
   const toEnd = useCallback(() => {
@@ -2994,11 +3004,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // Ctrl/⌘+Enter in the box: the queue panel's Send now (QueuePanel.tsx), after the message is queued
   const sendQueueNow = useCallback(async () => {
     try {
-      await api(`${sessionPath(mid, sid)}/queue/send-now`, { method: "POST", json: {} });
+      const { sendQueuedNow } = await import("../../chat/queue-send-now");
+      await sendQueuedNow(mid, sid, session?.manager);
     } catch (e) {
       toast(t("chat-chatview.send_now_failed", { error: errorText(e) }), "error");
     }
-  }, [mid, sid]);
+  }, [mid, sid, session?.manager]);
   // Once the hub says the turn is over, four kinds of background work draw the last exchange finished (its work folded,
   // any run's card inside it) instead of keeping the turn's "Working…" clock going: first a workflow (#3434), then
   // background subagents (#5030), commands that only wait (#6045), and finally a real background command or Monitor
@@ -4511,14 +4522,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const flowWatched = useRef(new Map<HTMLElement, () => void>());
   // Hand only the last bounded preview to the window. Its module owns the persistent fold-aware cache.
   const preview = useMemo(() => ({ sessionKey, widthBucket, heights: new Map<string, number>() }), [sessionKey, widthBucket]);
-  useLayoutEffect(() => {
-    if (!scrollEl || virtualRef.current) return;
-    preview.heights.clear();
-    for (const wrapper of scrollEl.querySelectorAll<HTMLElement>("[data-flow-row]")) {
-      const height = wrapper.firstElementChild?.getBoundingClientRect().height;
-      if (height && height > 0) preview.heights.set(wrapper.dataset.flowRow!, height);
-    }
-  });
+  useFlowRowHeights(scrollEl, preview.heights, virtualRef);
   useLayoutEffect(() => {
     const sc = scrollEl;
     if (!sc || virtualRef.current) return;
@@ -7059,41 +7063,20 @@ function useOverviewSlot(on: boolean, mid: string, sid: string): HTMLElement | n
 }
 
 /** The title being renamed in place (#5421, cindy's SessionRenameInput): Enter or leaving the field saves, Esc cancels
- *  (and keeps Esc from stopping the Agent). An unchanged or empty title saves nothing. */
+ *  (and keeps Esc from stopping the Agent). An unchanged or empty title saves nothing (useTitleEditor, which a sidebar
+ *  row's field shares, #36309). */
 function TitleEditor({ session, title, onDone }: { session: Session; title: string; onDone: () => void }) {
   const [value, setValue] = useState(title);
-  const done = useRef(false);
-  const input = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    input.current?.focus();
-    input.current?.select();
-  }, []);
-  const commit = () => {
-    if (done.current) return;
-    done.current = true;
-    onDone();
-    if (value.trim() && value.trim() !== title) void renameTitle(session, value);
-  };
+  const field = useTitleEditor(session, title, value, onDone);
   return (
     <input
-      ref={input}
+      ref={field.input}
       value={value}
       aria-label={t("chat-chatview.rename_title")}
       data-chat-title-input
       onChange={(e) => setValue(e.target.value)}
-      onBlur={commit}
-      onKeyDown={(e) => {
-        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-        if (e.key === "Enter") {
-          e.preventDefault();
-          commit();
-        } else if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          done.current = true;
-          onDone();
-        }
-      }}
+      onBlur={field.commit}
+      onKeyDown={field.keys}
       className="h-7 w-72 max-w-[40vw] min-w-0 rounded-control bg-surface px-2 text-[14px] font-medium text-ink shadow-btn outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]"
     />
   );

@@ -441,10 +441,11 @@ func (e *edge) switchTo(r switchReq) error {
 	if e.ctx.Err() != nil {
 		return errors.Join(e.ctx.Err(), e.kill(green))
 	}
-	if m.Idle {
+	// Older deploy clients set Idle. The operation kind owns the policy.
+	if m.Idle && m.Kind != KindDeploy {
 		if err := e.checkIdle(old); err != nil {
 			if errors.Is(err, ErrBusy) {
-				e.o.Logf("hub edge: slot %s is busy; dropping standby slot %s", old.name, green.name)
+				e.o.Logf("hub edge: slot %s is busy; dropping standby slot %s: %v", old.name, green.name, err)
 			}
 			return errors.Join(err, e.kill(green))
 		}
@@ -715,6 +716,13 @@ func (e *edge) handleExtEvent(ev extEvent) error {
 }
 
 func (e *edge) handleHold(h holdReq) error {
+	// An external deploy stops its old container after Hold and before
+	// SwitchSlot. Check the serving slot while it can still answer.
+	if old := e.current(); h.hold && e.o.ExternalSlots && old != nil {
+		if err := e.checkIdle(old); err != nil {
+			return err
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if h.hold {
@@ -780,6 +788,11 @@ func (e *edge) switchExternal(r switchReq) error {
 			reason = "slot exited before becoming ready"
 		}
 		return errors.Join(fmt.Errorf("standby slot %s failed self-check: %s", target, reason), e.kill(green))
+	}
+	if old := e.current(); old != nil && r.m.Idle && r.m.Kind != KindDeploy {
+		if err := e.checkIdle(old); err != nil {
+			return err
+		}
 	}
 	e.removeStandby(target, green)
 	r.progress("handing over")
@@ -1205,6 +1218,9 @@ const idleCheckWait = 5 * time.Second
 
 // checkIdle asks the requesting active slot one last time whether it is still idle before releasing it.
 func (e *edge) checkIdle(p *proc) error {
+	if p == nil {
+		return ErrBusy
+	}
 	if p.msgs == nil {
 		return fmt.Errorf("slot %s control pipe is closed", p.name)
 	}
@@ -1232,7 +1248,13 @@ func (e *edge) checkIdle(p *proc) error {
 					continue
 				}
 				if !m.OK {
+					if m.Reason != "" {
+						return fmt.Errorf("%w: %s", ErrBusy, m.Reason)
+					}
 					return ErrBusy
+				}
+				if !m.NativeIdle {
+					return fmt.Errorf("%w: slot %s does not support native idle checks", ErrBusy, p.name)
 				}
 				return nil
 			case MsgConfirmed:
@@ -1241,7 +1263,7 @@ func (e *edge) checkIdle(p *proc) error {
 		case <-p.exited:
 			return fmt.Errorf("slot %s exited during idle check", p.name)
 		case <-timer.C:
-			return fmt.Errorf("slot %s did not answer idle check within %s", p.name, wait)
+			return fmt.Errorf("%w: slot %s did not answer idle check within %s", ErrBusy, p.name, wait)
 		case <-e.ctx.Done():
 			return e.ctx.Err()
 		}

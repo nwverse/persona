@@ -631,6 +631,10 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	if err != nil {
 		return proto.Session{}, false, err
 	}
+	startModel, _ := params["model"].(string)
+	if err := checkStopLossStart(s, ctx, "", machine, used, cmp.Or(startModel, p.Model)); err != nil {
+		return proto.Session{}, false, err
+	}
 	var res struct {
 		SessionID      string `json:"session_id"`
 		PermissionMode string `json:"permission_mode"`
@@ -686,6 +690,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	if p.Human && (p.Origin == "" || p.Origin == OriginUser) && strings.TrimSpace(p.Text) != "" {
 		s.humanSent.noteForReply(sess.SessionID, firstReplySendID, p.Text)
 	}
+	s.autonomyEngine().RecordSessionTaintFromParams(s.canonical(machine), sess.SessionID, params, time.Now())
 	models.SetStartModel(&sess, params)
 	started = true
 	if externalSpacePick != nil {
@@ -1355,12 +1360,8 @@ func (s *Service) findSession(ctx context.Context, id, preferred string) (string
 	return "", proto.Session{}, false
 }
 
-// handoffFor is the text of a message to conversation sid: with what the old main conversation left before it when
-// sid is the new main one that was started empty and this is the first message to it.
-func (s *Service) handoffFor(ctx context.Context, sid, text string) string {
-	return s.handoffForAgent(ctx, sid, "", text)
-}
-
+// handoffForAgent is the text of a message to conversation sid: with what the old main conversation left before it
+// when sid is the new main one that was started empty and this is the first message to it.
 func (s *Service) handoffForAgent(ctx context.Context, sid, agent, text string) string {
 	if sid == "" {
 		return text
@@ -1717,6 +1718,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	delete(p.Params, assistantwire.PermissionModeExplicitParam)
 	delete(p.Params, "source") // app input cannot claim an automated author
 	delete(p.Params, "message_source")
+	s.autonomyEngine().StripContentTaintParams(p.Params)
 	approvalTarget, _ := p.Params["approval_reply_to"].(string)
 	delete(p.Params, "approval_reply_to") // approval metadata is never model input, including on a failed send
 	approvalCreatedAt, _ := p.Params["approval_reply_created_at"].(string)
@@ -1754,9 +1756,11 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		// another sent it (secret_handoff.go)
 		s.humanSent.voidSend(p.SessionID, id)
 		s.autonomyEngine().NoteSendTurn(s.canonical(p.MachineID), p.SessionID, id, sent, marked, time.Now())
+		s.autonomyEngine().PutContentTaint(params, s.autonomyEngine().ContentTaintFor(s.canonical(p.MachineID), p.SessionID, time.Now()))
 	case err == nil && p.Human: // a paired device can also vouch for handoffUserTurn
 		s.clearExternalWatchWake(p.SessionID)
 		s.autonomyEngine().ClearExternalDataTurnForHumanSend(s.canonical(p.MachineID), p.SessionID, id, text, time.Now())
+		s.autonomyEngine().AttachOwnerClearParam(params, text)
 		s.humanSent.note(p.SessionID, id, sent)
 		if !p.ReplyInput && p.ShareTurnToken != "" && p.Caller != nil && p.Caller.OwnerSubject != "" {
 			s.humanSent.noteShareTurn(p.SessionID, id, sharedelegation.NewTurnToken(p.ShareTurnToken, p.Caller.Issuer, p.Caller.OwnerSubject))
@@ -1821,7 +1825,7 @@ func (s *Service) sendParams(ctx context.Context, p SendParams) (map[string]any,
 
 // sendParamsOwn is sendParams, and whether the message's text holds only the sender's own words as it goes (own,
 // workspace_mention.go fillWorkspaces): no context block an app put in it, workspace mentions aside where they were
-// filled in, and not what the old main conversation left (handoffFor). A text that is not filled in (a guest's, a
+// filled in, and not what the old main conversation left (handoffForAgent). A text that is not filled in (a guest's, a
 // conversation the manager does not list) is the sender's only with no context block at all.
 func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]any, bool, error) {
 	params := p.Params

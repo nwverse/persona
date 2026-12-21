@@ -109,6 +109,7 @@ func MessageFrom(a *MailAccount, mailbox string, m *imapclient.FetchMessageBuffe
 		raw = m.BodySection[0].Bytes
 	}
 	ParseMessage(raw, msg)
+	msg.OpenURL = MessageOpenURL(a, msg.MessageID)
 	msg.HasAttach = len(msg.Attachments) > 0
 	msg.Snippet = TruncateRunes(strings.Join(strings.Fields(msg.Text), " "), SnippetRunes)
 	if msg.Snippet == "" {
@@ -185,7 +186,7 @@ func messageBody(raw []byte) (mailBody, bool) {
 	if e == nil || (err != nil && !gomessage.IsUnknownCharset(err)) {
 		return mailBody{}, true // what gomail.CreateReader gives up on, as the attachment walk does
 	}
-	w := bodyWalk{left: maxBodyBytes, scanLeft: min(len(raw), maxBodyBytes), degraded: err != nil}
+	w := bodyWalk{left: maxBodyBytes, scanLeft: maxBodyBytes, degraded: err != nil}
 	body := w.entity(e, 0)
 	if body.text == "" {
 		body.text = w.namedText

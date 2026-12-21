@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -206,7 +208,8 @@ func TestCodexRegisterAppThreadsHealsWinExtendedRegistryEntry(t *testing.T) {
 	)
 
 	n := remoteTestNode(t)
-	home := n.codexHome()
+	// Match the registry's home key on machines where /tmp is a symlink.
+	home := canonicalCodexHome(n.codexHome(), n.home)
 	id := codexSourceID(home, thread, n.codexInventory().LegacyHome)
 
 	// Seed an un-normalized registry entry and a cached SQLite row still holding \\?\...
