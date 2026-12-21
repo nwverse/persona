@@ -113,7 +113,11 @@ func (s *Service) observeSettledToolItems(parent context.Context, machine, sessi
 		},
 		func(ctx context.Context, m, sid string) (dc.SettledPage, error) {
 			page := SessionItems{SessionID: sid}
-			return page, s.nodeCall(ctx, m, DeviceSessionItems, map[string]any{"session_id": sid, "turns": 1, "lazy_images": true}, &page)
+			if err := s.nodeCall(ctx, m, DeviceSessionItems, map[string]any{"session_id": sid, "turns": 1, "lazy_images": true}, &page); err != nil {
+				return page, err
+			}
+			s.observeInboxTiming(m, sid, page.Items)
+			return page, nil
 		},
 		func(m string, page dc.SettledPage) { s.observeToolItems(m, nil, page) },
 		s.logf)
@@ -146,6 +150,7 @@ func (s *Service) followedItems(machine string, params json.RawMessage) {
 	if json.Unmarshal(params, &p) != nil || p.SessionID == "" || len(p.Items) == 0 {
 		return
 	}
+	s.observeInboxTiming(machine, p.SessionID, p.Items)
 	items := p.Items
 	if !s.followed(machine, p.SessionID) {
 		m, ok := s.fleetMachine(machine)
