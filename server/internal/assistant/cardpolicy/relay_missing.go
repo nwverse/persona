@@ -3,8 +3,19 @@ package cardpolicy
 import (
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// RelayCardSessionMissing reports err deterministically proves the reviewer session is gone (session_not_found/gone):
+// CardSessionMissing for a failed relay send, which first excludes a send in doubt.
+func RelayCardSessionMissing(err error) bool {
+	if err == nil || supervisequeue.RelayInDoubt(err) {
+		return false
+	}
+	code, coded := supervisequeue.ErrorCode(err)
+	return CardSessionMissing(code, coded, err.Error())
+}
 
 // CardSessionMissing reports whether a relay error deterministically proves the card's
 // reviewer session no longer exists (session_not_found / conversation gone). The caller
