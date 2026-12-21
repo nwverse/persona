@@ -14,6 +14,10 @@ const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const handoff = 'ix_secret_handoff';
 const task = 'todo_task_tests';
 const log = '/mock/approvals-log';
+const hold = '/mock/approvals/mode?mode=hold';
+const release = '/mock/approvals/release';
+const ok = '/mock/approvals/mode?mode=ok';
+const features = { 'X-Persona-Features': 'secret_handoff' };
 
 // Load the real native registration, decision queue, Assistant feed and wire repository without a device store.
 const hooks = registerHooks({
@@ -84,7 +88,7 @@ test('the native wire assertion rejects extra fields and cross-turn values witho
 async function startHub(t) {
   const script = fileURLToPath(new URL('../../scripts/mock/mock_hub.py', import.meta.url));
   const child = spawn('python3', ['-IB', script], {
-    env: { PATH: process.env.PATH, PORT: '0', MOCK_DEVICE_TOKEN: 'mock', FAKE_NOW: process.env.FAKE_NOW,
+    env: { PATH: process.env.PATH, TZ: process.env.TZ, PORT: '0', MOCK_DEVICE_TOKEN: 'mock', FAKE_NOW: process.env.FAKE_NOW,
       MOCK_TASKS: '1', MOCK_TASK_DECISION: '1', MOCK_DECISIONS: '1', MOCK_TASKS_NO_ASKS: '1',
       MOCK_SECRET_HANDOFF: '1', MOCK_APPROVALS: '1' }, stdio: ['ignore', 'pipe', 'inherit']
   });
@@ -137,6 +141,74 @@ async function live(t) {
   return { request, get, repo, row, owner, todo };
 }
 
+async function waitForArrival(get, id) {
+  for (let i = 0; i < 50 && !(await get(log)).attempts[id]; i++) await delay(40);
+  assert.equal((await get(log)).attempts[id], 1);
+}
+
+test('invalid resolutions count as rejected arrivals without reaching the resolver', async t => {
+  const { request, get, row } = await live(t);
+  const { id: ask } = await get('/mock/assistant_ask?session=' + encodeURIComponent(row.id) + '&question=Ready');
+  const counts = {};
+  async function reject(id, body, headers = features, status = 400) {
+    const response = await request(`/api/v1/interactions/${id}/resolve`, 'POST', body, headers, status);
+    counts[id] = (counts[id] || 0) + 1;
+    const snapshot = await get(log);
+    assert.equal(snapshot.attempts[id], counts[id]);
+    assert.equal(snapshot.rejected[id], counts[id]);
+    assert.ok(!response.includes('private-marker') && !JSON.stringify(snapshot).includes('private-marker'));
+    assert.equal((await get('/mock/resolved')).resolved.length, 0);
+  }
+  await reject(handoff, '{"allow":true,"variables":{"secret":"x"}}');
+  await reject(handoff, '{"allow":true}', {}, 403);
+  await reject(handoff, '{');
+  await reject(handoff, '{"allow":1}');
+  await reject(handoff, '{"allow":false}');
+  await reject(handoff, '{"allow":true,"always":true}');
+  await reject(handoff, '{"allow":true,"variables":{"secret":"private-marker"}}');
+  await reject(ask, '{"answers":{"Ready":"yes"},"allow":true}');
+  await reject(ask, '{"answers":{"Ready":1}}');
+  await reject(ask, '{"answers":[]}');
+  await reject(ask, '{"answers":{}}');
+  await reject('ix_ask_long', '{"answers":{},"variables":"private-marker"}');
+  const firstTurn = await get('/mock/assistant_ask?session=' + encodeURIComponent(row.id) + '&question=' + encodeURIComponent('Move the meeting?'));
+  const secondTurn = await get('/mock/assistant_ask?session=' + encodeURIComponent(row.id) + '&question=' + encodeURIComponent('Notify attendees?'));
+  await reject(secondTurn.id, JSON.stringify({ answers: { 'Move the meeting?': '好' } })); // i18n-ignore: mock option
+  await reject(secondTurn.id, JSON.stringify({ answers: { 'Notify attendees?': 'Invalid option' } }));
+  assert.equal((await get('/mock/resolved')).resolved.filter(item => item.id === secondTurn.id).length, 0);
+  const pending = (await get('/api/v1/interactions')).interactions.map(item => item.id);
+  assert.ok(pending.includes(handoff) && pending.includes(ask) && pending.includes(firstTurn.id) && pending.includes(secondTurn.id));
+  // Resolve Turn 1 once, then verify replaying its exact answer is rejected without a second resolution.
+  const turn1Body = JSON.stringify({ answers: { 'Move the meeting?': '好' } }); // i18n-ignore: mock option
+  await request(`/api/v1/interactions/${firstTurn.id}/resolve`, 'POST', turn1Body, {}, 200);
+  await request(`/api/v1/interactions/${firstTurn.id}/resolve`, 'POST', turn1Body, {}, 400);
+  const afterReplay = await get(log);
+  assert.equal(afterReplay.attempts[firstTurn.id], 2);
+  assert.equal(afterReplay.rejected[firstTurn.id], 1);
+  assert.equal((await get('/mock/resolved')).resolved.filter(item => item.id === firstTurn.id).length, 1);
+});
+
+for (const control of [ok, '/mock/reset']) {
+  test(`${control} releases a held approval without an explicit release`, async t => {
+    const { request, get } = await live(t);
+    await get(hold);
+    async function releaseHeldRequest() {
+      await waitForArrival(get, handoff);
+      assert.equal((await get('/mock/resolved')).resolved.length, 0);
+      await get(control);
+    }
+    try {
+      await Promise.all([
+        request(`/api/v1/interactions/${handoff}/resolve`, 'POST', '{"allow":true}', features),
+        releaseHeldRequest()
+      ]);
+      assert.equal((await get('/mock/resolved')).resolved.length, 1);
+    } finally {
+      await get(release);
+    }
+  });
+}
+
 test('live handoff locks before acknowledgement; two subsequent Ask-User replies are isolated', async t => {
   const { get, repo, row, owner } = await live(t);
   const queue = new AgentDecisionQueue();
@@ -151,9 +223,11 @@ test('live handoff locks before acknowledgement; two subsequent Ask-User replies
     assert.equal(queue.enabled(owner, row, card), false);
     await send('duplicate');
     if (!question) {
-      for (let i = 0; i < 50 && !(await get(log)).attempts[id]; i++) await delay(40);
-      assert.equal((await get(log)).attempts[id], 1);
+      await waitForArrival(get, id);
+      assert.equal(queue.enabled(owner, row, card), false);
       assert.equal((await get('/mock/resolved')).resolved.length, 0);
+      assert.equal((await get(log)).attempts[id], 1);
+      await get(release);
     }
     await first;
     assert.equal(queue.error, '');
@@ -165,11 +239,14 @@ test('live handoff locks before acknowledgement; two subsequent Ask-User replies
     assert.deepEqual(completed[0].resolution, question ? { answers: { [question]: choice } } : { allow: true });
     assert.ok(!(await repo.decisions()).some(item => item.id === id));
   }
-  await get('/mock/resolve-mode?mode=slow');
-  await submit(handoff);
-  await get('/mock/resolve-mode?mode=ok');
+  await get(hold);
+  try {
+    await submit(handoff);
+  } finally {
+    try { await get(release); } finally { await get(ok); }
+  }
   await get('/mock/reset');
-  assert.deepEqual(await get(log), { attempts: {}, declines: [] });
+  assert.deepEqual(await get(log), { attempts: { [handoff]: 1 }, rejected: {}, declines: [] });
   const ids = [];
   for (const [question, choice] of [['Move the meeting?', '好'], ['Notify attendees?', '先不']]) { // i18n-ignore: mock options
     const { id } = await get('/mock/assistant_ask?session=' + encodeURIComponent(row.id) + '&question=' + encodeURIComponent(question));
@@ -177,7 +254,7 @@ test('live handoff locks before acknowledgement; two subsequent Ask-User replies
     ids.push(id);
     await submit(id, question, choice);
   }
-  assert.deepEqual((await get(log)).attempts, { [ids[0]]: 1, [ids[1]]: 1 });
+  assert.deepEqual((await get(log)).attempts, { [handoff]: 1, [ids[0]]: 1, [ids[1]]: 1 });
   assert.equal((await get('/mock/resolved')).resolved.filter(item => item.id === handoff).length, 1);
 });
 

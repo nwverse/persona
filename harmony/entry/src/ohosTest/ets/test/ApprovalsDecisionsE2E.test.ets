@@ -93,10 +93,10 @@ async function approveOnce(driver: Driver): Promise<string> {
     expect(await allow.getText()).assertEqual('Allow');
     expect(await allow.isEnabled()).assertTrue();
     await captureMockHubShot(driver, 'w84_approvals_decision_light');
-    await mockHubGetJson('/mock/resolve-mode?mode=slow');
+    await mockHubGetJson('/mock/approvals/mode?mode=hold');
     await allow.doubleClick();
-    await waitForMockHubCondition(driver, 'in-flight handoff', async (): Promise<boolean> => {
-      return (await attempts(HANDOFF)) > 0;
+    await waitForMockHubCondition(driver, 'one in-flight handoff', async (): Promise<boolean> => {
+      return (await attempts(HANDOFF)) === 1;
     });
     await waitForMockHubCondition(driver, 'disabled handoff button', async (): Promise<boolean> => {
       try {
@@ -106,11 +106,16 @@ async function approveOnce(driver: Driver): Promise<string> {
     }, 4000);
     expect((await resolutions(HANDOFF)).length).assertEqual(0);
     expect(await attempts(HANDOFF)).assertEqual(1);
+    await mockHubGetJson('/mock/approvals/release');
     await verifyResolution(driver, HANDOFF);
   } catch (error) {
     throw error as Error;
   } finally {
-    await mockHubGetJson('/mock/resolve-mode?mode=ok');
+    try {
+      await mockHubGetJson('/mock/approvals/release');
+    } finally {
+      await mockHubGetJson('/mock/approvals/mode?mode=ok');
+    }
   }
   return request['session_id'] as string;
 }
@@ -179,7 +184,14 @@ export default function approvalsDecisionsE2ETests(): void {
       try {
         const driver = Driver.create();
         const session = await approveOnce(driver);
+        const phase1Attempts = await attempts(HANDOFF);
+        const phase1Resolutions = (await resolutions(HANDOFF)).length;
+        expect(phase1Attempts).assertEqual(1);
+        expect(phase1Resolutions).assertEqual(1);
         await mockHubReset();
+        // Reset clears the Ask-User turns, not the one-shot handoff counters.
+        expect(await attempts(HANDOFF)).assertEqual(phase1Attempts);
+        expect((await resolutions(HANDOFF)).length).assertEqual(phase1Resolutions);
         const first = '要把明早的会挪到下午吗？'; // i18n-ignore: mock question
         const second = '要通知参会人吗？'; // i18n-ignore: mock question
         const firstId = await ask(session, first);
@@ -192,7 +204,10 @@ export default function approvalsDecisionsE2ETests(): void {
         await dismissInline(driver);
         expect(await attempts(firstId)).assertEqual(1);
         expect(await attempts(secondId)).assertEqual(1);
-        expect((await resolutions(HANDOFF)).length).assertEqual(1);
+        const totalHandoffResolutions = (await resolutions(HANDOFF)).length;
+        expect((await attempts(HANDOFF)) - phase1Attempts).assertEqual(0);
+        expect(totalHandoffResolutions - phase1Resolutions).assertEqual(0);
+        expect(totalHandoffResolutions).assertEqual(1);
       } catch (error) {
         throw error as Error;
       }
