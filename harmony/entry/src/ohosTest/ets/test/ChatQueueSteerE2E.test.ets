@@ -31,20 +31,67 @@ async function waitForGone(driver: Driver, id: string): Promise<void> {
   });
 }
 
+interface SentMessage {
+  text: string;
+  clientMsgId: string;
+}
+
 async function input(driver: Driver, text: string): Promise<void> {
   try {
     const field = ON.id('chat.input').enabled(true);
-    await (await requireComponent(driver, field, 'composer')).click();
-    const editor = await requireComponent(driver, ON.id('chat.input').focused(true), 'focused composer');
-    await editor.inputText(text, { paste: true, addition: false });
+    const alreadyFocused = await driver.findComponent(ON.id('chat.input').focused(true));
+    if (!alreadyFocused) {
+      await (await requireComponent(driver, field, 'composer')).click();
+      await requireComponent(driver, ON.id('chat.input').focused(true), 'focused composer');
+    }
+    // Wait for chat.input bounds to settle after soft-keyboard animation before injecting text.
+    let previousTop = -1;
+    let settledSamples = 0;
+    await waitForMockHubCondition(driver, 'settled focused composer', async (): Promise<boolean> => {
+      try {
+        const current = await driver.findComponent(ON.id('chat.input').focused(true));
+        if (!current) return false;
+        const rect = await current.getBounds();
+        if (rect.top === previousTop) {
+          settledSamples++;
+          return settledSamples >= 2;
+        }
+        previousTop = rect.top;
+        settledSamples = 0;
+        return false;
+      } catch (error) {
+        throw new Error('Could not read composer bounds: ' + (error as Error).message);
+      }
+    });
+    const editor = await requireComponent(driver, ON.id('chat.input').focused(true), 'settled composer');
+    try {
+      await editor.inputText(text, { paste: true, addition: false });
+    } catch (_) {
+      await editor.clearText();
+      await editor.inputText(text);
+    }
     // The empty busy composer has a Stop button with the very same ID as Send.
-    await requireComponent(driver, ON.id('chat.input').text(text), 'entered draft');
+    await waitForMockHubCondition(driver, 'entered draft', async (): Promise<boolean> => {
+      try {
+        const current = await driver.findComponent(ON.id('chat.input'));
+        return !!current && (await current.getText()) === text;
+      } catch (error) {
+        throw new Error('Could not read draft: ' + (error as Error).message);
+      }
+    });
   } catch (error) {
     throw new Error('Composer input failed: ' + (error as Error).message);
   }
 }
 
-async function send(driver: Driver, target: string, count: number): Promise<string> {
+async function jumpToLatestIfShown(driver: Driver): Promise<void> {
+  try {
+    const latest = await driver.findComponent(ON.id('chat.latest'));
+    if (latest) await latest.click();
+  } catch (_) {}
+}
+
+async function send(driver: Driver, target: string, count: number): Promise<SentMessage> {
   try {
     await (await requireComponent(driver, ON.id('chat.send').enabled(true), 'Send')).click();
     await waitForMockHubCondition(driver, 'message receipt', async (): Promise<boolean> => {
@@ -61,10 +108,11 @@ async function send(driver: Driver, target: string, count: number): Promise<stri
   expect(posts.length).assertEqual(count);
   const route = routes[count - 1], post = posts[count - 1];
   expect(Wire.text(route, 'machine_id') + '/' + Wire.text(route, 'session_id')).assertEqual(target);
-  expect(Wire.text(post, 'client_msg_id').length > 0).assertTrue();
-  expect(route['client_msg_id']).assertEqual(post['client_msg_id']);
+  const clientMsgId = Wire.text(post, 'client_msg_id');
+  expect(clientMsgId.length > 0).assertTrue();
+  expect(route['client_msg_id']).assertEqual(clientMsgId);
   expect(route['text']).assertEqual(post['text']);
-  return Wire.text(post, 'text');
+  return { text: Wire.text(post, 'text'), clientMsgId: clientMsgId };
 }
 
 async function queueFor(target: string): Promise<string[]> {
@@ -83,7 +131,7 @@ async function queueAndSteer(driver: Driver, target: string): Promise<void> {
     await requireComponent(driver, ON.id(TRANSCRIPT), TRANSCRIPT);
     await requireComponent(driver, ON.id('composer.queue.strip'), 'busy queue');
     await input(driver, FOLLOW_UP);
-    expect(await send(driver, target, 1)).assertEqual(FOLLOW_UP);
+    expect((await send(driver, target, 1)).text).assertEqual(FOLLOW_UP);
     // Busy Assistant sends join the owner's queue ahead of the read-only relay.
     expect(JSON.stringify(await queueFor(target))).assertEqual(JSON.stringify([seed[0], seed[1], FOLLOW_UP, seed[2]]));
     await requireComponent(driver, ON.text('4 条排队中'), 'updated queue count'); // i18n-ignore
@@ -105,18 +153,31 @@ async function queueAndSteer(driver: Driver, target: string): Promise<void> {
   }
 }
 
-async function verifyReply(driver: Driver, target: string, statePath: string): Promise<void> {
+async function verifyReply(driver: Driver, target: string, statePath: string, sent: SentMessage): Promise<void> {
   const itemsPath = '/api/v1/sessions/' + target + '/items';
-  const history = Wire.rows(await mockHubGetJson(itemsPath), 'items');
-  const last = history[history.length - 1];
-  expect(last['role']).assertEqual('user');
-  expect(forwardPrefix(Wire.text(last, 'text')).rest).assertEqual(QUESTION);
-  const after = itemsPath + '?after_seq=' + String(Wire.number(last, 'seq'));
+  const matched: Record<string, Object>[] = [];
+  await waitForMockHubCondition(driver, 'echoed direction question in history', async (): Promise<boolean> => {
+    const history = Wire.rows(await mockHubGetJson(itemsPath), 'items');
+    const found = history.find((item: Record<string, Object>) => Wire.text(item, 'client_msg_id') === sent.clientMsgId);
+    if (found) {
+      matched.length = 0;
+      matched.push(found);
+      return true;
+    }
+    return false;
+  });
+  const echoed = matched[0];
+  expect(Wire.text(echoed, 'role')).assertEqual('user');
+  expect(Wire.text(echoed, 'text')).assertEqual(sent.text);
+  expect(forwardPrefix(Wire.text(echoed, 'text')).rest).assertEqual(QUESTION);
+  const after = itemsPath + '?after_seq=' + String(Wire.number(echoed, 'seq'));
   // Hold the first complete Markdown block until it is visible. A final-only client must fail here.
   const stream = '/mock/say?stream=1&steps=2&ms=150&text=' + encodeURIComponent(MARKDOWN);
   await mockHubGetJson(statePath + 'working');
   await mockHubGetJson(stream + '&upto=' + String(HEADING.length + 3));
   try {
+    // With an empty draft, chat.send is mounted only as the busy Stop control while working.
+    await requireComponent(driver, ON.id('chat.send'), 'busy Stop');
     await requireComponent(driver, ON.text(HEADING).within(ON.id(TRANSCRIPT)), 'streamed heading');
     expect((await driver.findComponent(ON.text(RESULT))) == null).assertTrue();
     expect(Wire.rows(await mockHubGetJson(after), 'items').length).assertEqual(0);
@@ -127,17 +188,24 @@ async function verifyReply(driver: Driver, target: string, statePath: string): P
     });
     await requireComponent(driver, ON.text(RESULT).within(ON.id(TRANSCRIPT)), 'bold reply');
     await mockHubGetJson(statePath + 'idle');
-    await waitForGone(driver, 'chat.stream.caret');
+    await waitForGone(driver, 'chat.send');
+    await jumpToLatestIfShown(driver);
     const transcript = await requireComponent(driver, ON.id(TRANSCRIPT), TRANSCRIPT);
     const bounds = await transcript.getBounds();
     let bottom = bounds.top;
+    let headingHeight = 0;
+    let resultHeight = 0;
     for (const text of [QUESTION, HEADING, RESULT]) {
       const line = await requireComponent(driver, ON.text(text).within(ON.id(TRANSCRIPT)), text);
       const rect = await line.getBounds();
       expect(rect.left >= bounds.left && rect.right <= bounds.right && rect.right > rect.left).assertTrue();
       expect(rect.top >= bottom && rect.bottom > rect.top && rect.bottom <= bounds.bottom).assertTrue();
+      if (text === HEADING) headingHeight = rect.bottom - rect.top;
+      if (text === RESULT) resultHeight = rect.bottom - rect.top;
       bottom = rect.bottom;
     }
+    // Single-line h2 heading must render taller than the single-line body bold paragraph below it.
+    expect(headingHeight > resultHeight).assertTrue();
     for (const raw of ['## ' + HEADING, '**' + RESULT + '**']) {
       expect((await driver.findComponent(ON.text(raw, MatchPattern.CONTAINS).within(ON.id(TRANSCRIPT)))) == null).assertTrue();
     }
@@ -153,25 +221,30 @@ async function mentionAndSend(driver: Driver, target: string, statePath: string)
   if (!leader) throw new Error('Expected MOCK_LEADERS=1');
   await mockHubGetJson(statePath + 'idle');
   await launchMockHubAbility({ appearance: 'light', language: 'en-US' });
+  let sent: SentMessage;
   try {
     await requireComponent(driver, ON.id(TRANSCRIPT), TRANSCRIPT);
     await requireComponent(driver, ON.text('1 queued'), 'English queue after relaunch');
-    await input(driver, '@' + DIRECTION);
+    await input(driver, '@');
     await requireComponent(driver, ON.id('mention.menu.group.directions'), 'Directions');
     // Wait for the friendly name, not the provisional conversation title. TestKit may group the row's label.
-    const rowId = 'mention.menu.row.0';
+    let targetRow: Component | undefined = undefined;
     await waitForMockHubCondition(driver, 'named direction', async (): Promise<boolean> => {
       try {
-        const title = await driver.findComponent(ON.text(DIRECTION).within(ON.id(rowId)));
-        if (title) return true;
-        return !!(await driver.findComponent(ON.id(rowId).text('Directions, ' + DIRECTION, MatchPattern.STARTS_WITH)));
+        const direct = await driver.findComponent(ON.text(DIRECTION).within(ON.id('mention.menu')));
+        if (direct) { targetRow = direct; return true; }
+        const grouped = await driver.findComponent(ON.text('Directions, ' + DIRECTION, MatchPattern.STARTS_WITH).within(ON.id('mention.menu')));
+        if (grouped) { targetRow = grouped; return true; }
+        return false;
       } catch (error) { throw new Error('Direction lookup failed: ' + (error as Error).message); }
     });
-    await (await requireComponent(driver, ON.id(rowId), 'direction row')).click();
+    if (!targetRow) throw new Error('Missing direction row');
+    await (targetRow as Component).click();
     await requireComponent(driver, ON.id('chat.context.mention.0'), 'direction chip');
     await input(driver, QUESTION);
     // A Direction is a context source on the current chat, not a reroute to the leader.
-    const parsed = forwardPrefix(await send(driver, target, 2));
+    sent = await send(driver, target, 2);
+    const parsed = forwardPrefix(sent.text);
     expect(parsed.rest).assertEqual(QUESTION);
     expect(parsed.entries.length).assertEqual(1);
     const source = parsed.entries[0];
@@ -182,12 +255,19 @@ async function mentionAndSend(driver: Driver, target: string, statePath: string)
     expect(source['session_id']).assertEqual(leader['id']);
     expect(source['machine_id']).assertEqual(target.split('/')[0]);
     // History sources come from the echoed transcript item, not the optimistic draft.
-    await requireComponent(driver, ON.id('chat.source.direction.0'), 'echoed direction source');
+    await waitForMockHubCondition(driver, 'echoed direction source', async (): Promise<boolean> => {
+      try {
+        await jumpToLatestIfShown(driver);
+        return (await driver.findComponent(ON.id('chat.source.direction.0'))) != null;
+      } catch (error) {
+        throw new Error('Echoed direction lookup failed: ' + (error as Error).message);
+      }
+    });
     await requireComponent(driver, ON.text(QUESTION).within(ON.id(TRANSCRIPT)), 'sent question');
   } catch (error) {
     throw new Error('Direction send failed: ' + (error as Error).message);
   }
-  await verifyReply(driver, target, statePath);
+  await verifyReply(driver, target, statePath, sent);
 }
 
 export default function chatQueueSteerE2ETests(): void {

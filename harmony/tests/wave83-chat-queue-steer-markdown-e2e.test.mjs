@@ -70,22 +70,30 @@ async function startHub(t) {
       MOCK_PERSONA_QUEUE: '1', MOCK_ECHO_SENT: '1', MOCK_ECHO_SECONDS: '0.2', MOCK_SYNC_REVS: '1' },
     stdio: ['ignore', 'pipe', 'inherit']
   });
+  let spawnError = null;
+  let closed = false;
+  const closePromise = new Promise(resolve => child.once('close', () => { closed = true; resolve(); }));
+  const errorPromise = new Promise((_, reject) => child.once('error', err => { spawnError = err; reject(err); }));
+  errorPromise.catch(() => {});
   const lines = createInterface({ input: child.stdout });
   t.after(async () => {
     lines.close();
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = once(child, 'exit');
+    if (!closed && !spawnError && child.exitCode === null && child.signalCode === null) {
       child.kill();
-      await exited;
+      await closePromise;
     }
   });
   const timeout = setTimeout(() => lines.close(), 20000);
-  try {
+  const readUrl = (async () => {
     for await (const line of lines) {
       const match = /^mock hub on (127\.0\.0\.1:\d+)$/.exec(line);
       if (match) return 'http://' + match[1];
     }
+    if (spawnError) throw spawnError;
     assert.fail('Mock Hub did not announce a loopback port');
+  })();
+  try {
+    return await Promise.race([readUrl, errorPromise]);
   } finally { clearTimeout(timeout); }
 }
 
@@ -108,11 +116,16 @@ test('live Hub queues a follow-up, steers only owner messages and streams a Dire
     ['persona', 'persona-auth.' + Buffer.from('mock').toString('base64url')]);
   const messages = on(socket, 'message', { signal, close: ['close'] });
   t.after(() => { socket.close(); return messages.return(); });
+  let followUpCommitted = false;
+  const followUpId = 'queue-follow-up';
   async function frame(type, matches = () => true) {
     for (;;) {
       const event = await messages.next();
       assert.ok(!event.done, 'WebSocket closed waiting for ' + type);
       const data = JSON.parse(event.value[0].data);
+      if (data.type === 'items' && here(data) && data.items?.some(item => item.client_msg_id === followUpId)) {
+        followUpCommitted = true;
+      }
       if (data.type === type && matches(data)) return data;
     }
   }
@@ -152,6 +165,10 @@ test('live Hub queues a follow-up, steers only owner messages and streams a Dire
   assert.deepEqual((await call('/mock/send_nows')).send_nows, [target]);
 
   await changeState('idle');
+  // Drain followUp's MOCK_ECHO_SENT items frame before posting the Direction question so timers cannot race.
+  if (!followUpCommitted) {
+    await frame('items', data => here(data) && data.items.some(item => item.client_msg_id === followUp.client_msg_id));
+  }
   const { leaders } = await call('/api/v1/assistant/leaders');
   const directions = leaders.map(leader => {
     assert.ok(assistant.leaders.includes(leader.id));
@@ -203,6 +220,15 @@ test('live Hub queues a follow-up, steers only owner messages and streams a Dire
   assert.equal(blocks[0].kind, 'heading');
   assert.equal(blocks[1].inlines[0].kind, 'bold');
   assert.deepEqual(blocks.map(block => markdownInlineText(block.inlines)), ['Launch update', 'Ready for review']);
+  const renderer = read('../entry/src/main/ets/components/MarkdownText.ets');
+  assert.match(
+    renderer,
+    /block\.kind\s*===\s*'heading'\)\s*\{\s*Column\(\{[^}]*\}\)\s*\{\s*this\.systemInlineText\(block\.inlines,[^;]*?this\.headingSize\(block\.level\),[^;]*?block\.level\s*<=\s*2\s*\?\s*FontWeight\.Bold\s*:\s*600\)\s*:\s*FontWeight\.Bold/
+  );
+  assert.match(
+    renderer,
+    /node\.kind\s*===\s*'bold'\s*\?\s*\(this\.chatReply\s*\|\|\s*this\.compactHeadings\s*\?\s*600\s*:\s*FontWeight\.Bold\)\s*:\s*weight/
+  );
 });
 
 test('Index and Conversation remain below the shell line limits', () => {
