@@ -1,11 +1,16 @@
 """make_persona.py tiers build: a tiered package from each tier's poses (docs/apple/persona.md "Tiered avatars"), offline."""
+import contextlib
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "assets" / "make_persona.py"
@@ -31,6 +36,95 @@ class PoseCommandTests(unittest.TestCase):
         self.assertEqual(cmd, ["custom-codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check",
                                "-C", "poses", "-s", "workspace-write", "-c", "notify=[]", "-c",
                                "model_reasoning_effort=low", "-m", "sample", "-i", "ref.png"])
+
+
+class CheckPackagePathValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(prefix="persona-check-paths-")
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name)
+        self.pkg = self.root / "demo-pkg"
+        (self.pkg / "avatar").mkdir(parents=True)
+        (self.pkg / "dot").mkdir(parents=True)
+        (self.pkg / "avatar" / "64.png").write_bytes(b"png")
+        (self.pkg / "dot" / "idle.png").write_bytes(b"png")
+
+    @staticmethod
+    def _fake_pil():
+        class FakeImage:
+            size = (64, 64)
+            n_frames = 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        image_mod = types.ModuleType("PIL.Image")
+        image_mod.open = lambda path: FakeImage()
+        pil_mod = types.ModuleType("PIL")
+        pil_mod.Image = image_mod
+        return {"PIL": pil_mod, "PIL.Image": image_mod}
+
+    @staticmethod
+    def _base_manifest():
+        return {
+            "format": 1,
+            "id": "demo-pkg",
+            "name": "Demo",
+            "avatar": {"sizes": {"64": "avatar/64.png"}},
+            "dot": {"states": {"idle": {"file": "dot/idle.png"}}},
+        }
+
+    def test_check_package_rejects_tier_manifest_path_traversal_and_symlink_escape(self):
+        mp = load_script()
+        outside = self.root / "outside.json"
+        outside.write_text(json.dumps(self._base_manifest()))
+        (self.pkg / "tiers").mkdir()
+        symlink_manifest = self.pkg / "tiers" / "escape.json"
+        os.symlink(outside, symlink_manifest)
+
+        for bad_manifest in ("../outside.json", str(outside), "tiers/escape.json"):
+            with self.subTest(manifest=bad_manifest):
+                root_manifest = dict(
+                    self._base_manifest(),
+                    tiers={
+                        "default": "t1",
+                        "source": {"kind": "nwverse-board", "url": "https://board.example/board.json"},
+                        "levels": [{"key": "t1", "manifest": bad_manifest}],
+                    },
+                )
+                (self.pkg / "persona.json").write_text(json.dumps(root_manifest))
+                with mock.patch.object(mp, "ensure_deps"), \
+                        mock.patch.dict(sys.modules, self._fake_pil()), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as raised:
+                        mp.check_package(str(self.pkg))
+                self.assertIn("not a plain path in the package", str(raised.exception))
+
+    def test_check_manifest_rejects_symlink_escape_backslash_non_string_and_non_numeric_size(self):
+        mp = load_script()
+        outside_img = self.root / "secret.png"
+        outside_img.write_bytes(b"png")
+        os.symlink(outside_img, self.pkg / "avatar" / "escape.png")
+        os.symlink(self.root, self.pkg / "linkdir", target_is_directory=True)
+
+        bad_cases = (
+            {"64": "avatar/escape.png"},
+            {"64": "linkdir/secret.png"},
+            {"64": "avatar\\64.png"},
+            {"64": None},
+            {"bad": "avatar/64.png"},
+        )
+        for sizes in bad_cases:
+            with self.subTest(sizes=sizes):
+                manifest = self._base_manifest()
+                manifest["avatar"] = {"sizes": sizes}
+                errs = []
+                with mock.patch.dict(sys.modules, self._fake_pil()):
+                    mp.check_manifest(str(self.pkg), manifest, "demo-pkg", errs, "")
+                self.assertTrue(errs, f"expected validation error for {sizes!r}")
 
 
 @unittest.skipUnless(HAVE_PIL, "Pillow and numpy draw the frames")
