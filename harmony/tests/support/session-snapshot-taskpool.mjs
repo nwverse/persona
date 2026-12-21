@@ -21,7 +21,11 @@ export const taskpool = {
 export function registerSnapshotTaskpool() {
   registerHooks({
     resolve(specifier, context, next) {
-      if (context.parentURL?.endsWith('/ClientModel.ets') && specifier === './ConversationMembership' ||
+      // Load the real delegates under the same platform mocks as their owning model.
+      if (/\/Client(ConnectionController|SessionStore)\.ets$/.test(context.parentURL))
+        context = { ...context, parentURL: new URL('./ClientModel.ets', context.parentURL).href };
+      if (context.parentURL?.endsWith('/ClientModel.ets') &&
+          ['./ClientConnectionController', './ClientSessionStore', './ConversationMembership'].includes(specifier) ||
           context.parentURL?.endsWith('/ConversationMembership.ets') && specifier === './Wire')
         return resolveArkTSImport(specifier, context.parentURL);
       if (context.parentURL?.endsWith('/ClientModel.ets') &&
