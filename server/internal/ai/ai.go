@@ -285,6 +285,7 @@ type Request struct {
 	// as text can leak cut-off monologue fragments into the answer. It wins over Config.ReasoningEffort for this
 	// request only; protocols and models that cannot express "off" keep ApplyReasoningEffort's compatibility rules.
 	DisableThinking bool
+	lowEffortRetry  bool
 	// Temperature optionally overrides sampling temperature when non-nil and finite. Nil omits the field
 	// for full backwards compatibility; Anthropic Messages and OpenAI Responses also omit it whenever
 	// extended thinking or non-off reasoning is active.
@@ -341,12 +342,38 @@ func effectiveTurnParts(m Message, parts []ContentPart) []ContentPart {
 	return parts
 }
 
+// TryLowEffort limits a structured retry to low without changing the connection
+// or requesting thinking.disabled. Unknown catalogs use the usual API negotiation.
+func (r *Request) TryLowEffort(cfg Config) bool {
+	if r.DisableThinking || cfg.RunLauncher != "" || cfg.ModelNoEffort ||
+		(len(cfg.ModelEfforts) > 0 && !containsEffortFold(cfg.ModelEfforts, "low")) {
+		return false
+	}
+	switch cfg.API {
+	case "", "messages", "chat", "responses":
+		if ConnectionReasoningEffort(cfg.BaseURL, cfg.API, cfg.Model, "low") == "" {
+			return false
+		}
+	default:
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.ReasoningEffort)) {
+	case "", "medium", "high", "xhigh", "max":
+		r.lowEffortRetry = true
+		return true
+	}
+	return false
+}
+
 // effortForRequest is the reasoning effort to encode for one call. Request.DisableThinking forces the generic
 // "off" level, which ApplyReasoningEffort maps to each protocol's own encoding; otherwise the connection's
 // configured effort is used ("" leaves the model/provider default).
 func effortForRequest(configured string, r Request) string {
 	if r.DisableThinking {
 		return "off"
+	}
+	if r.lowEffortRetry {
+		return "low"
 	}
 	return configured
 }
@@ -387,6 +414,12 @@ type Reply struct {
 	Model        string
 	Usage        Usage
 	Unstructured bool
+}
+
+// TruncatedWithoutText flags a spent output budget with no visible answer.
+// Reasoning may consume the budget even when the provider omits its token count.
+func (r Reply) TruncatedWithoutText() bool {
+	return r.Truncated && strings.TrimSpace(r.Text) == ""
 }
 
 // Chat sends a conversation and returns the reply. A context with a deadline bounds the request by it instead of the

@@ -87,6 +87,9 @@ func effortGateway(t *testing.T, s *Component, api string, models ...proto.Provi
 		}
 		calls <- body.Model + ":" + body.Thinking.Type + body.Output.Effort + body.Chat + body.Reasoning.Effort
 		switch body.Model {
+		case "exhausted":
+			_, _ = w.Write([]byte(`{"stop_reason":"max_tokens","content":[{"type":"thinking","thinking":"partial"}],"usage":{"output_tokens":100}}`))
+			return
 		case "fail":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":{"message":"synthetic failure"}}`))
@@ -146,6 +149,23 @@ func TestModelCandidateEffortRequestScope(t *testing.T) {
 		req := cand.request(&effective)
 		if req.DisableThinking != tc.disable || (req.OnEffort != nil) != tc.observe {
 			t.Errorf("requested %q resolved %q: disable %v, observe %v", tc.requested, tc.resolved, req.DisableThinking, req.OnEffort != nil)
+		}
+	}
+}
+
+func TestEmptyTruncationStopsCandidateChain(t *testing.T) {
+	s, _, _ := extensionModelService(t, "unused")
+	calls := effortGateway(t, s, "messages", proto.ProviderModel{ID: "exhausted"}, proto.ProviderModel{ID: "json"})
+	for level, want := range map[string][]string{"high": {"exhausted:high", "exhausted:low"}, "low": {"exhausted:low"}} {
+		_, err := completeAs(s, "kb-curator", effortPrompt+`"json_schema":{"type":"object"},"candidates":[{"model":"exhausted","effort":"`+level+`"},{"model":"json"}]}`)
+		var failure *rpc.Error
+		var data assistantwire.ModelInvalidOutput
+		if !errors.As(err, &failure) || failure.Code != assistantwire.CodeInvalidOutput || json.Unmarshal(failure.Data, &data) != nil ||
+			!strings.Contains(data.Problem, "max_tokens") || data.Usage.Requests != len(want) || data.Usage.OutputTokens != 100*len(want) {
+			t.Fatalf("%s: %v, %+v", level, err, data)
+		}
+		if got := calls(); !slices.Equal(got, want) {
+			t.Fatalf("calls %v, want %v", got, want)
 		}
 	}
 }

@@ -786,3 +786,45 @@ func TestMessagesGatewayErrorSummaryExcludesPlainBodyAndRedactsSecrets(t *testin
 		t.Fatalf("LogReason changed: %q", lr)
 	}
 }
+
+func TestTruncatedWithoutTextUsesVisibleAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		text, stop string
+		want       bool
+	}{
+		{"", "max_tokens", true},
+		{" \t\n", "max_tokens", true},
+		{"{", "max_tokens", false},
+		{"", "end_turn", false},
+	} {
+		raw := fmt.Sprintf(`{"stop_reason":%q,"content":[{"type":"thinking","thinking":"partial"},{"type":"text","text":%q}],"usage":{"output_tokens":100,"thinking_tokens":99}}`, tc.stop, tc.text)
+		reply, _, err := readMessage(strings.NewReader(raw))
+		if err != nil || reply.TruncatedWithoutText() != tc.want {
+			t.Errorf("stop %q text %q: %+v, %v", tc.stop, tc.text, reply, err)
+		}
+	}
+}
+
+func TestLowEffortRetryMessagesPayload(t *testing.T) {
+	cfg := Config{API: "messages", Model: "test", ReasoningEffort: "high"}
+	var retry Request
+	if !retry.TryLowEffort(cfg) {
+		t.Fatal("expected low effort retry")
+	}
+	for _, tc := range []struct {
+		req  Request
+		want string
+	}{{Request{}, "high"}, {retry, "low"}, {Request{}, "high"}} {
+		body := map[string]any{}
+		ApplyReasoningEffort(body, cfg.API, cfg.Model, messagesEffortForRequest(cfg, tc.req))
+		if !reflect.DeepEqual(body, map[string]any{"output_config": map[string]any{"effort": tc.want}}) {
+			t.Errorf("wanted only effort %s, got %v", tc.want, body)
+		}
+	}
+	for _, fixed := range []Config{{ReasoningEffort: "off"}, {ReasoningEffort: "low"}, {ReasoningEffort: "minimal"}, {ModelNoEffort: true}, {ModelEfforts: []string{"high"}}, {RunLauncher: "cli"}, {API: "gemini"}} {
+		var req Request
+		if req.TryLowEffort(fixed) {
+			t.Errorf("unexpected low effort override for %+v", fixed)
+		}
+	}
+}
