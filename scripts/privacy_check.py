@@ -469,6 +469,11 @@ IPV4 = re.compile(r"(?<!\d)(?<!\d\.)(\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)")
 # assignments block (RFC 6890): Python counts it private, but it is nobody's intranet (bundled SDKs list 192.0.0.192
 # as a cloud metadata address).
 DOC_NETS = [ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "192.0.0.0/24")]
+# The cloud instance metadata endpoint (AWS, GCE, Azure and the other major clouds all use 169.254.169.254):
+# a well-known service endpoint that SSRF/DoH refusal tests spell literally, not a host on anybody's intranet.
+# Python counts the whole 169.254.0.0/16 link-local block private, so exempt only this exact /32; every other
+# link-local address (e.g. 169.254.1.1) keeps flagging.
+METADATA_IPS = [ipaddress.ip_address("169.254.169.254")]
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})")
 # What every IPV4 and EMAIL match holds. Both patterns try every start position (EMAIL backtracks at each word start);
 # problems() runs them only on a line that has the hint, which a quick scan finds.
@@ -545,7 +550,8 @@ def problems(text, words, emails=True):
             ip = ipaddress.ip_address(m.group(1))
         except ValueError:
             continue
-        if ip.is_private and not ip.is_loopback and not ip.is_unspecified and not any(ip in n for n in DOC_NETS):
+        if (ip.is_private and not ip.is_loopback and not ip.is_unspecified
+                and not any(ip in n for n in DOC_NETS) and ip not in METADATA_IPS):
             found.append(m.group(1))
     dsns = [m.span() for m in DSN.finditer(text)] if "://" in text and "@" in text else []
     found += [text[a:b] for a, b in dsns]

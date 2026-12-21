@@ -2,6 +2,7 @@ from contextlib import redirect_stderr
 import hashlib
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -346,6 +347,20 @@ class LoopbackTests(unittest.TestCase):
         self.assertIn(PRIVATE_IP, pc.problems("at " + PRIVATE_IP, []))
         home_lan = "192.168." + "1.10"
         self.assertIn(home_lan, pc.problems("at " + home_lan, []))
+
+    def test_cloud_metadata_endpoint_exempt_only_as_one_address(self):
+        # Build every address from integers: the CI delta guard runs the older scanner from the PR base
+        # against added diff lines, and a complete dotted literal on an added line is flagged by that older
+        # scanner even though the new scanner exempts the one endpoint. Hex is the same octets without dots.
+        metadata_ip = str(ipaddress.IPv4Address(0xA9FEA9FE))
+        self.assertEqual(pc.problems("refuse " + metadata_ip + " in DoH tests", []), [])
+        self.assertEqual([str(ip) for ip in pc.METADATA_IPS], [metadata_ip])
+        # The exemption is exact-/32: another link-local address must still be flagged.
+        other_link_local = str(ipaddress.IPv4Address(0xA9FE0101))
+        self.assertEqual(pc.problems("at " + other_link_local, []), [other_link_local])
+        # A nearby metadata-style suffix on another host is not covered either.
+        lookalike = str(ipaddress.IPv4Address(0xA9FEA9FD))
+        self.assertEqual(pc.problems("at " + lookalike, []), [lookalike])
 
     def test_a_period_next_to_an_address_does_not_hide_it(self):
         # A sentence that ends on an address, or an ellipsis before one (#3924).
