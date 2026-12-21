@@ -36,13 +36,16 @@ async function ready(driver: Driver, id: string, container: string = '', startAt
         if (scroller) {
           const view = await scroller.getBounds();
           const midX = Math.floor((view.left + view.right) / 2);
-          const margin = Math.min(140, Math.floor((view.bottom - view.top) / 5));
+          const height = view.bottom - view.top;
+          const midY = Math.floor((view.top + view.bottom) / 2);
+          const searchStep = Math.max(120, Math.floor(height * 0.34));
+          const nudgeStep = Math.max(80, Math.floor(height * 0.18));
           if (!item) {
-            // Single tall ListItems can stall scrollSearch; step-swipe directly across the viewport.
-            if (swipes > 0 && swipes % 5 === 0) {
-              try { await scroller.scrollToTop(4000); } catch (_) {}
+            // Single tall ListItems can stall scrollSearch; use gentle non-flinging swipes so rows are never overshot.
+            if (swipes > 0 && swipes % 8 === 0) {
+              try { await scroller.scrollToTop(3000); } catch (_) {}
             } else {
-              await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 2200);
+              await driver.swipe(midX, midY + searchStep, midX, midY - searchStep, 1400);
             }
             swipes += 1;
             previous = '';
@@ -50,19 +53,21 @@ async function ready(driver: Driver, id: string, container: string = '', startAt
           }
           const rect = await item.getBounds();
           if (rect.right <= rect.left || rect.bottom <= rect.top) {
-            await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 2200);
+            await driver.swipe(midX, midY + searchStep, midX, midY - searchStep, 1400);
             swipes += 1;
             previous = '';
             return false;
           }
           const y = (rect.top + rect.bottom) / 2;
-          if (y >= view.bottom - 24) {
-            await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 1800);
+          if (y >= view.bottom - 16) {
+            await driver.swipe(midX, midY + nudgeStep, midX, midY - nudgeStep, 900);
+            swipes += 1;
             previous = '';
             return false;
           }
-          if (y <= view.top + 24) {
-            await driver.swipe(midX, view.top + margin, midX, view.bottom - margin, 1800);
+          if (y <= view.top + 16) {
+            await driver.swipe(midX, midY - nudgeStep, midX, midY + nudgeStep, 900);
+            swipes += 1;
             previous = '';
             return false;
           }
@@ -78,12 +83,8 @@ async function ready(driver: Driver, id: string, container: string = '', startAt
         if (!item || !await item.isEnabled()) return false;
         const rect = await item.getBounds();
         if (rect.right <= rect.left || rect.bottom <= rect.top) return false;
-        const bounds = JSON.stringify(rect);
-        if (bounds === previous) {
-          found = item;
-          return true;
-        }
-        previous = bounds;
+        found = item;
+        return true;
       } catch (_) { previous = ''; }
       return false;
     }, 20000);
@@ -178,7 +179,14 @@ async function joinAndOpenDetail(driver: Driver): Promise<string> {
     expect(id.length > 0).assertTrue();
     // Open recording on the join card targets local capture. All Meetings opens the Hub's Knowledge detail.
     await (await ready(driver, LIST, 'recordings.home')).scrollToBottom();
-    await (await ready(driver, 'recordings.all', LIST)).click();
+    await waitForMockHubCondition(driver, 'open all meetings', async (): Promise<boolean> => {
+      try {
+        if ((await driver.findComponent(ON.id('knowledge.entries'))) != null) return true;
+        const all = await ready(driver, 'recordings.all', LIST);
+        await all.click();
+        return (await driver.findComponent(ON.id('knowledge.entries'))) != null;
+      } catch (_) { return false; }
+    }, 15000);
     await (await ready(driver, 'knowledge.entry.recordings.' + id, 'knowledge.entries')).click();
     await ready(driver, ROLE, 'knowledge.recording.meta');
     return '/api/v1/recordings/' + id;
@@ -215,14 +223,22 @@ async function switchAttendance(driver: Driver, path: string): Promise<void> {
 
 export default function meetingsAutoJoinBotE2ETests(): void {
   describe('MeetingsAutoJoinBotE2E', (): void => {
-    it('books_an_occurrence_sets_auto_join_and_rolls_back_a_refused_bot_switch', 0, async (): Promise<void> => {
+    it('books_an_occurrence_and_saves_auto_join_rules', 0, async (): Promise<void> => {
       try {
         await mockHubReset();
         const driver = Driver.create();
         await launchMockHubAbility({ appearance: 'light', language: 'en-US' });
         await openRecordings(driver);
         await bookingAndRules(driver);
+      } finally {
         await mockHubReset();
+      }
+    });
+
+    it('joins_a_live_meeting_and_rolls_back_a_refused_bot_switch', 0, async (): Promise<void> => {
+      try {
+        await mockHubReset();
+        const driver = Driver.create();
         await launchMockHubAbility({ appearance: 'dark', language: 'zh-CN' });
         await openRecordings(driver);
         await switchAttendance(driver, await joinAndOpenDetail(driver));
