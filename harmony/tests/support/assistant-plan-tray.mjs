@@ -36,7 +36,7 @@ export function planTray(Wire, tr = key => key) {
   ], { Wire, tr, ForEach, parsePlanPermissionReview, computePlanStartReadiness, previewToWireObject,
     assistantPlanId: new Function('Wire', 'return ' + stripTypeScriptTypes(planFile.match(/function assistantPlanId\([^]*?^}/m)[0]))(Wire) });
 
-  let buttons, mountedKey = '';
+  let buttons, mountedKey = '', mountedItem, mountedIndex = 0;
   function Button(label) {
     return {
       label,
@@ -52,9 +52,11 @@ export function planTray(Wire, tr = key => key) {
       const nextKey = keyGenerator(item, index);
       if (nextKey !== mountedKey) {
         mountedKey = nextKey;
-        buttons = {};
-        itemBuilder(item, index);
+        mountedItem = item;
+        mountedIndex = index;
       }
+      buttons = {};
+      itemBuilder(mountedItem, mountedIndex);
     }
   }
   const builder = member(cards, 'trayPlanButtons');
