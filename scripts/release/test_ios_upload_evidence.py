@@ -66,6 +66,32 @@ class UploadTableTests(unittest.TestCase):
         log = "│ 05f97d38-5786-4eb5-a770-189c8114e62f │ Persona.ipa │ 123 │\n"
         self.assertEqual(ev.parse_upload_table(log), {})
 
+    def test_uppercase_uuids_are_parsed(self):
+        log = f"│ {UPLOAD_ID.upper()} │ {FILE_ID.upper()} │ Persona.ipa │ 221651789 │ true │\n"
+        parsed = ev.parse_upload_table(log)
+        self.assertEqual(parsed["asc_upload_id"], UPLOAD_ID.upper())
+        self.assertEqual(parsed["asc_file_id"], FILE_ID.upper())
+        self.assertEqual(parsed["ipa_bytes"], 221651789)
+
+    def test_numeric_uuid_segments_are_not_mistaken_for_ipa_bytes(self):
+        numeric_upload = "12345678-351a-4b2d-a51b-5d38fafa916d"
+        numeric_file = "05f97d38-5786-4eb5-a770-123456789012"
+        placeholder_log = (
+            "Uploading Persona.ipa (221651789 bytes) to App Store Connect...\n"
+            f"│ {numeric_upload} │ {numeric_file} │ Persona.ipa │ - │ true │\n"
+        )
+        parsed = ev.parse_upload_table(placeholder_log)
+        self.assertEqual(parsed["asc_upload_id"], numeric_upload)
+        self.assertEqual(parsed["asc_file_id"], numeric_file)
+        self.assertIsNone(parsed["ipa_bytes"])
+        self.assertEqual(ev.extract_evidence(placeholder_log)["ipa_bytes"], 221651789)
+
+        path_log = f"│ {numeric_upload} │ {numeric_file} │ build/Persona.ipa │ 221651789 │ true │\n"
+        self.assertEqual(ev.parse_upload_table(path_log)["ipa_bytes"], 221651789)
+
+        bytes_suffix_log = f"│ {numeric_upload} │ {numeric_file} │ Persona.ipa │ 221,651,789 bytes │ true │\n"
+        self.assertEqual(ev.parse_upload_table(bytes_suffix_log)["ipa_bytes"], 221651789)
+
 
 class CheckoutTests(unittest.TestCase):
     def test_ten_char_prefix(self):
