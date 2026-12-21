@@ -1,17 +1,42 @@
 import type { ReactNode } from "react";
 import { t } from "../../i18n";
 import { shortPath } from "../../lib/format";
-import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 
-/** A chip after the prompts that runs something instead of filling the box (Health's report upload). */
-export interface StarterAction {
-  key: string;
+/** The prompts' row and one prompt, for a page that draws its own prompts in this shape (Health, #36574). */
+export const STARTER_CHIPS = "flex flex-wrap justify-center gap-2 mt-5 max-w-[520px]";
+export const STARTER_CHIP = "rounded-full border border-line bg-surface px-3 py-1.5 text-xs text-ink-2 shadow-hairline transition-colors hover:bg-hover hover:text-ink cursor-pointer";
+
+/** The new-conversation screen's head, with no action of its own: its icon, title and one line. */
+export function ChatEmptyHead({ icon, iconColor, title, subtitle, path }: {
   icon: IconName;
-  label: string;
-  onClick: () => void;
-  disabled?: boolean;
-  testId?: string;
+  iconColor?: string;
+  title: string;
+  subtitle: string;
+  /** The line is a shortened folder; this is the whole one. */
+  path?: string;
+}) {
+  return (
+    <>
+      <div className="size-10 rounded-[12px] bg-inset border border-line flex items-center justify-center text-ink-2 mb-3" style={iconColor ? { color: iconColor } : undefined}>
+        <Icon name={icon} size={18} />
+      </div>
+      <h2 className="text-[length:var(--chat-body)] font-semibold text-ink">{title}</h2>
+      <p className={`text-xs text-ink-3 mt-1 max-w-[440px] ${path ? "font-mono truncate" : ""}`} title={path}>
+        {subtitle}
+      </p>
+    </>
+  );
+}
+
+/** A quiet line under the prompts (Health's: where its data comes from). */
+export function ChatEmptyNote({ icon, children }: { icon: IconName; children: ReactNode }) {
+  return (
+    <p className="mt-4 flex items-center justify-center gap-1.5 text-xs text-ink-3">
+      <Icon name={icon} size={13} className="shrink-0" />
+      {children}
+    </p>
+  );
 }
 
 export interface ChatEmptyStateProps {
@@ -20,19 +45,6 @@ export interface ChatEmptyStateProps {
   cwd?: string;
   canCompose?: boolean;
   onPick: (prompt: string) => void;
-  /** A page's own starter in the chat's shape (Health, #36574): its icon and the icon's color, its title, line and
-   *  prompts in place of the chat's. Left out, the chat's own are drawn. */
-  icon?: IconName;
-  iconColor?: string;
-  title?: string;
-  subtitle?: string;
-  starters?: readonly string[];
-  actions?: readonly StarterAction[];
-  /** Drawn under the chips: a page's source line, or a read that failed with its Retry. */
-  children?: ReactNode;
-  /** In a page's own flow (Health's home): no vertical centring or padding of its own. */
-  inline?: boolean;
-  testId?: string;
 }
 
 export function ChatEmptyState({
@@ -41,22 +53,13 @@ export function ChatEmptyState({
   cwd,
   canCompose,
   onPick,
-  icon,
-  iconColor,
-  title: ownTitle,
-  subtitle: ownSubtitle,
-  starters: ownStarters,
-  actions = [],
-  children,
-  inline,
-  testId,
 }: ChatEmptyStateProps) {
-  const title = ownTitle ?? (assistant
+  const title = assistant
     ? t("chat-emptystate.ask_persona", { name: personaName?.trim() || "Persona" })
-    : t("chat-emptystate.new_chat"));
-  const shortenedCwd = ownSubtitle === undefined && !assistant && cwd ? shortPath(cwd) : "";
-  const subtitle = ownSubtitle ?? (shortenedCwd || t("chat-emptystate.subtitle"));
-  const starters = ownStarters ?? (assistant
+    : t("chat-emptystate.new_chat");
+  const shortenedCwd = !assistant && cwd ? shortPath(cwd) : "";
+  const subtitle = shortenedCwd || t("chat-emptystate.subtitle");
+  const starters = assistant
     ? [
         t("chat-emptystate.assistant_starter_todos"),
         t("chat-emptystate.assistant_starter_messages"),
@@ -66,37 +69,25 @@ export function ChatEmptyState({
         t("chat-emptystate.agent_starter_repo"),
         t("chat-emptystate.agent_starter_git"),
         t("chat-emptystate.agent_starter_tests"),
-      ]);
-  const chip = "max-w-full rounded-full border border-line bg-surface px-3 py-1.5 text-xs text-ink-2 shadow-hairline transition-colors hover:bg-hover hover:text-ink text-balance cursor-pointer disabled:cursor-default disabled:opacity-60";
+      ];
 
   return (
-    <div className={inline ? "flex flex-col items-center text-center" : "my-auto flex flex-col items-center justify-center py-14 text-center"} data-testid={testId}>
-      <div className="size-10 rounded-[12px] bg-inset border border-line flex items-center justify-center text-ink-2 mb-3" style={iconColor ? { color: iconColor } : undefined}>
-        <Icon name={icon ?? (assistant ? "sparkles" : "chat")} size={18} />
-      </div>
-      <h2 className="text-[length:var(--chat-body)] font-semibold text-ink">{title}</h2>
-      <p
-        className={`text-xs text-ink-3 mt-1 max-w-[440px] ${shortenedCwd ? "font-mono truncate" : ""}`}
-        title={shortenedCwd ? cwd : undefined}
-      >
-        {subtitle}
-      </p>
+    <div className="my-auto flex flex-col items-center justify-center py-14 text-center">
+      <ChatEmptyHead icon={assistant ? "sparkles" : "chat"} title={title} subtitle={subtitle} path={shortenedCwd ? cwd : undefined} />
       {canCompose && (
-        <div className="flex flex-wrap justify-center gap-2 mt-5 max-w-[520px]">
+        <div className={STARTER_CHIPS}>
           {starters.map((prompt) => (
-            <button key={prompt} type="button" onClick={() => onPick(prompt)} className={chip}>
+            <button
+              key={prompt}
+              type="button"
+              onClick={() => onPick(prompt)}
+              className={`${STARTER_CHIP} whitespace-nowrap`}
+            >
               {prompt}
-            </button>
-          ))}
-          {actions.map((a) => (
-            <button key={a.key} type="button" onClick={a.onClick} disabled={a.disabled} data-testid={a.testId} className={cx(chip, "inline-flex items-center gap-1.5")}>
-              <Icon name={a.icon} size={13} className="shrink-0" style={iconColor ? { color: iconColor } : undefined} />
-              {a.label}
             </button>
           ))}
         </div>
       )}
-      {children}
     </div>
   );
 }

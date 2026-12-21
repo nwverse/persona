@@ -8,7 +8,6 @@ import { useEscapeClose } from "../../ui/overlay";
 import { lazyOverlay } from "../../views/LazyOverlay";
 import { HealthItemsAsk, HealthItemsEditor } from "./HealthItems";
 import { HealthMemory } from "./HealthMemory";
-import { HealthPrivacyDetails } from "./HealthPrivacy";
 import { HealthReports } from "./HealthReports";
 import type { StrengthDetail } from "./HealthStrengthDashboard";
 import { HealthTodayCards } from "./HealthToday";
@@ -140,7 +139,19 @@ export function HealthDashboard({ panel, overlay, onClose, trial, enhanced, onSu
             <HealthMemory />
           </Disclosure>
           <Disclosure title={t("health.sources_privacy")}>
-            <HealthPrivacyDetails />
+            <div className="health-privacy">
+              <dl>
+                <dt>{t("health.source_phone")}</dt><dd>{t("health.source_phone_body")}</dd>
+                <dt>{t("health.source_write")}</dt><dd>{t("health.source_write_body")}</dd>
+                <dt>{t("health.source_upload")}</dt><dd>{t("health.source_upload_body")}</dd>
+              </dl>
+              <ul>
+                <li>{t("health.privacy_separate")}</li>
+                <li>{t("health.privacy_memory")}</li>
+                <li>{t("health.privacy_where")}</li>
+                <li>{t("health.privacy_doctor")}</li>
+              </ul>
+            </div>
           </Disclosure>
         </section>
         {!enhanced && <div className="health-management">{manage}</div>}

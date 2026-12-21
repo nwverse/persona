@@ -32,9 +32,9 @@ import { HealthToday } from "./HealthToday";
 import { HealthItemsAsk, HealthItemsEditor } from "./HealthItems";
 import { useHealthItems } from "./useHealthItems";
 import { REPORT_FILES, startHealthConversation, uploadReports } from "./reports";
-import { HealthPrivacyDetails } from "./HealthPrivacy";
-import { HEALTH_PINK, HealthStarter } from "./HealthStarter";
+import { HEALTH_CHIP, HEALTH_PINK, healthPrompts } from "./health-starter";
 import { Empty, SectionTitle } from "../../views/assistant/parts";
+import { ChatEmptyHead, ChatEmptyNote, STARTER_CHIPS } from "../../views/chat/ChatEmptyState";
 import { t } from "../../i18n";
 
 export const HEALTH_SPACE = "health";
@@ -43,6 +43,8 @@ export { healthRoute } from "./health-route";
 
 const HealthWorkspace = lazy(() => import("./HealthWorkspace").then((m) => ({ default: m.HealthWorkspace })));
 const HealthDispatchDialog = lazyOverlay(() => import("./HealthDispatchDialog").then((m) => m.HealthDispatchDialog));
+
+const SUGGESTIONS = healthPrompts();
 
 /** The space's conversations, newest first, and the machine they run on (GET /api/v1/assistant?space=health). The
  *  space is the default manager's whichever manager the Persona page shows (`?space=` names none, docs/assistant/managers.md):
@@ -274,8 +276,19 @@ function HealthHome({ fresh, onToggleSidebar, draftKey }: { fresh: boolean; onTo
         <div className="mx-auto max-w-[760px] px-4 py-6 sm:px-8" style={{ animation: `fade-up 320ms ${EASE} backwards` }}>
           {items.enabled && items.ask && <HealthItemsAsk items={items} />}
           <HealthToday items={items.enabled ? { kinds: items.shown, error: items.error, reload: items.reload } : undefined} />
-          <div className="mb-5">
-            <HealthStarter inline onPick={fill} onUpload={() => picker.current?.click()} uploading={uploading} uploadDisabled={!mid} />
+          {/* the starter (health-starter.ts): the main chat's head, Health's prompts and its upload, where the data comes from */}
+          <div className="mb-5 flex flex-col items-center text-center" data-testid="health-starter">
+            <ChatEmptyHead icon="heart" iconColor={HEALTH_PINK} title={t("health.starter_title")} subtitle={t("health.starter_body")} />
+            <div className={STARTER_CHIPS}>
+              {SUGGESTIONS.map((s) => (
+                <button key={s} type="button" onClick={() => fill(s)} className={HEALTH_CHIP}>{s}</button>
+              ))}
+              <button type="button" disabled={uploading || !mid} onClick={() => picker.current?.click()} data-testid="health-starter-upload" className={`${HEALTH_CHIP} inline-flex items-center gap-1.5`}>
+                <Icon name="upload" size={13} className="shrink-0" style={{ color: HEALTH_PINK }} />
+                {uploading ? t("health.report_uploading") : t("health.report_upload")}
+              </button>
+            </div>
+            <ChatEmptyNote icon="smartphone">{t("health.starter_phone")}</ChatEmptyNote>
           </div>
 
           <Composer
@@ -319,7 +332,17 @@ function HealthHome({ fresh, onToggleSidebar, draftKey }: { fresh: boolean; onTo
           <section className="mt-7 mb-4 overflow-hidden rounded-card bg-surface shadow-card">
             <DisclosureSection lazy chevron="end" bodyId="health-sources-privacy" headerClassName="flex min-h-11 w-full min-w-0 items-center gap-2 px-4 text-left transition-colors hover:bg-hover" bodyClassName="px-4 pb-4"
               header={<span className="min-w-0 flex-1 text-meta font-medium text-ink">{t("health.sources_privacy")}</span>}>
-              <HealthPrivacyDetails />
+              <dl className="text-[12px] leading-relaxed text-ink-3">
+                <dt className="mt-2 text-[13px] font-medium text-ink">{t("health.source_phone")}</dt><dd>{t("health.source_phone_body")}</dd>
+                <dt className="mt-2 text-[13px] font-medium text-ink">{t("health.source_write")}</dt><dd>{t("health.source_write_body")}</dd>
+                <dt className="mt-2 text-[13px] font-medium text-ink">{t("health.source_upload")}</dt><dd>{t("health.source_upload_body")}</dd>
+              </dl>
+              <ul className="mt-3 list-disc space-y-1 pl-5 text-[12.5px] leading-relaxed text-ink-2">
+                <li>{t("health.privacy_separate")}</li>
+                <li>{t("health.privacy_memory")}</li>
+                <li>{t("health.privacy_where")}</li>
+                <li>{t("health.privacy_doctor")}</li>
+              </ul>
             </DisclosureSection>
           </section>
         </div>
