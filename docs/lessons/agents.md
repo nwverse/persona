@@ -1,5 +1,12 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Keep Antigravity startup observation passive (#36694)
+
+An ACP `session/list` request can open thousands of SQLite trajectories concurrently and exhaust the CLI's
+thread limit. A missing port in a fresh worker's log can simply mean that the language server starts on demand.
+Wait for the port during background observation. Test with a nonempty startup log and verify that an explicit
+check on another worker never starts the idle worker's service.
+
 ## An Antigravity input box can follow an eligibility refusal (#36447)
 
 Check a fresh terminal start separately from a working ACP session. A resident terminal server has its own

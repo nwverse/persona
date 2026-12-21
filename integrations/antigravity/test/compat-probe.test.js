@@ -166,6 +166,54 @@ describe('native conversation service', () => {
   const line = (port) => `I1126 server.go:1351] Language server listening on random port at ${port} for HTTP\n`
   const notFound = (req, res) => res.writeHead(404).end('{"code":"not_found","message":"not_found: trajectory not found"}')
 
+  it('observes a cold worker without listing history, even with a nonempty startup log', async (t) => {
+    const { acp } = client(t, 'Language server version: 9.0.0\n')
+    const asked = []
+    acp._rawCall = async (method) => { asked.push(method) }
+    const probe = createCompatProbe({ agyDir: scratch(t), portWaitMs: 0 })
+    const observed = await probe.observe(acp)
+    assert.deepEqual(asked, [])
+    assert.equal(observed.results[0].state, 'unverified')
+    assert.equal(probe.currentVerdict(), undefined)
+    assert.equal((await probe.verdict(acp)).results[0].state, 'incompatible')
+    assert.deepEqual(asked, ['session/list'])
+  })
+
+  for (const explicit of [false, true]) {
+    it(explicit ? 'an explicit check wakes a pending observation once' : 'observes a late port without listing history', async (t) => {
+      const { port, calls } = await service(t, notFound)
+      const { acp, file } = client(t, '')
+      const asked = []
+      const announce = () => writeFileSync(file, line(port))
+      acp._rawCall = async (method) => { asked.push(method); announce() }
+      const probe = createCompatProbe({ agyDir: scratch(t), portWaitMs: 2000, pollMs: 5 })
+      const observation = probe.observe(acp)
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.deepEqual(asked, [])
+      const check = explicit ? probe.verdict(acp) : announce()
+      const verdict = await observation
+      assert.equal(verdict.results[0].state, 'ok')
+      if (explicit) assert.equal(await check, verdict)
+      assert.deepEqual(asked, explicit ? ['session/list'] : [])
+      assert.deepEqual(calls.map((call) => call.method), NATIVE_METHODS)
+    })
+  }
+
+  it('never wakes an unrelated idle worker for a check on another worker', async (t) => {
+    const { port } = await service(t, notFound)
+    const { acp: idle } = client(t, '')
+    const { acp: checked, file } = client(t, '')
+    const asked = []
+    idle._rawCall = async (method) => { asked.push(method) }
+    checked._rawCall = async () => writeFileSync(file, line(port))
+    const probe = createCompatProbe({ agyDir: scratch(t), portWaitMs: 2000, pollMs: 5 })
+    const observation = probe.observe(idle)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal((await probe.verdict(checked)).results[0].state, 'ok')
+    await observation
+    assert.deepEqual(asked, [])
+  })
+
   it('reads the port agy announces and nothing else', () => {
     assert.equal(nativePortOf(line(34471)), 34471)
     assert.equal(nativePortOf('Language server listening on random port at 32479 for HTTPS (gRPC)\n'), 0)

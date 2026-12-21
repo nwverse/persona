@@ -1695,9 +1695,10 @@ themselves, so `integrations/antigravity/lib/probe.js` checks these surfaces onc
 
 - **What runs**: the probe runs once per agy version, after an ACP process initializes. It does one
   `pragma_table_info` query, reads the first and last 256 KiB of the newest transcript export, and makes two
-  trajectory reads for a nonexistent conversation, which a served method answers with `not_found`. If the port line is
-  missing, it makes the one `session/list` call that starts agy's lazily started language server, as native requests
-  already do, and shares it with them. Later processes of the same version reuse a conclusive verdict, one where every
+  trajectory reads for a nonexistent conversation, which a served method answers with `not_found`. Background
+  observation waits for the language server to announce its port. If it stays dormant, the native result remains
+  unverified. An explicit launcher check can start the service with the same `session/list` call that native
+  requests share. Later processes of the same version reuse a conclusive verdict, one where every
   surface is ok or incompatible. If any surface is absent, unverified or unreachable, the probe runs again for the
   next process and logs only a changed line. Session reads never wait for it.
 - **What it reports**: one log line, either `agy <version> compatibility: native ok, summaries ok, transcripts ok` or
