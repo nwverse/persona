@@ -15,8 +15,8 @@
 /** What one run may take, checked before each sheet: a sheet turned off and back on restyles and lays out the whole
  *  page twice, so a run can end one sheet past it (on the mock at a quarter of the CPU, one took up to 350 ms). */
 export const BISECT_BUDGET_MS = 150;
-/** The most runs a page session makes. */
-export const BISECT_RUNS = 4;
+/** The most runs a page session makes (at four, they could be used up before the visit to Tasks it is waiting for). */
+export const BISECT_RUNS = 8;
 
 export interface SheetCost {
   src: string;

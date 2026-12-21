@@ -3365,7 +3365,7 @@ spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at mos
   proportion to the page's elements, already at rest, and about four times more per element after a visit to Tasks;
   the mock hub showed neither.
   - When: once a probe finds the number of style sheets changed, the next idle moment (or within 10 s) makes one run.
-    There are at most `BISECT_RUNS` (4) runs a page session, and only while the Sentry SDK runs, which sends it.
+    There are at most `BISECT_RUNS` (8) runs a page session, and only while the Sentry SDK runs, which sends it.
   - How: one synchronous block, so no frame comes between and nothing on screen changes. It times a hidden box's style
     pass and layout with every sheet on, then with each candidate sheet off in turn, putting each back. It stops before
     a sheet that would likely end past `BISECT_BUDGET_MS` (150 ms) and says how many it left. Turning a sheet off and
