@@ -19,9 +19,12 @@ test('Conversation delegates one virtual list, retaining the governed controls a
   assert.match(list, /@ComponentV2\s+export struct ConversationTranscriptList/);
   assert.match(list, /List\(\{ scroller: this\.reading\.scroller \}\)/);
   assert.doesNotMatch(list, /\b(?:Button|MenuItem)\s*\(|\.onClick\(|\.bindMenu\(/);
-  for (const slot of ['notice', 'welcome', 'history', 'latest']) {
-    const owner = slot === 'latest' ? 'readingContent' : 'transcriptList';
-    assert.ok(host.includes(`${slot}: (): void => this.${owner}('${slot}')`));
+  assert.doesNotMatch(host, /(?:transcriptList|readingContent)\(part:/);
+  assert.match(host, /@LocalBuilder readingContent\(\)[\s\S]*this\.readingContent\(\)\s+this\.readingPane\(\)/);
+  for (const [slot, builder] of Object.entries({ notice: 'transcriptNoticeSlot', welcome: 'transcriptWelcomeSlot',
+    history: 'transcriptList', latest: 'readingLatestSlot' })) {
+    assert.ok(host.includes(`@LocalBuilder ${builder}()`));
+    assert.ok(host.includes(`${slot}: this.${builder},`));
     assert.ok(list.includes(`@BuilderParam ${slot}: () => void;`));
     assert.ok(list.includes(`this.${slot}()`));
   }
@@ -47,12 +50,23 @@ test('Conversation delegates one virtual list, retaining the governed controls a
   assert.match(list, /\.onAreaChange\(.*this\.reading\.transcriptViewportChanged\(Number\(area.height\)\)/);
 });
 
+test('both process header paths pass the live Repeat item through to the owning builder', () => {
+  assert.match(list, /@BuilderParam processHeader: \(entry: RepeatItem<ConversationLine>\) => void;/);
+  assert.equal(list.match(/this\.processHeader\(entry\)/g)?.length, 2);
+  assert.match(host, /processHeader: this\.processHeader\b/);
+  const header = host.match(/@LocalBuilder processHeader\(entry: RepeatItem<ConversationLine>\) \{[\s\S]*?\n  \}/)[0];
+  assert.match(header, /this\.processLabel\(entry\.item\.processReply!\)/);
+  assert.match(header, /this\.toggleProcess\(entry\.item\.processReply!\)/);
+  assert.match(header, /'chat\.turn\.process\.' \+ entry\.item\.processReply!\.itemId/);
+});
+
 // Run the full reader, including its field initializers and post-frame guards, with a fake native List.
-const ScrollSource = { DRAG: 'drag', SCROLLER: 'scroller' };
-const Reader = new Function('FrameCallback', 'Scroller', 'ScrollSource', 'Edge', 'Tokens', 'AutoEarlierFillBudget',
+const ScrollSource = { DRAG: 'drag', SCROLLER: 'scroller', FLING: 'fling', SCROLL_BAR_FLING: 'bar-fling' };
+const Reader = new Function('FrameCallback', 'Scroller', 'ScrollSource', 'Edge', 'ScrollAlign', 'Tokens', 'AutoEarlierFillBudget',
   'DirectionReadingCoordinator', 'DirectionReadingMemory', stripTypeScriptTypes(reader.replace(/^import .*$/gm, '')
     .replace(/^export /gm, '').replace(/@ObservedV2|@Trace /g, '')) + '\nreturn ConversationTranscriptReading;')(
-  class {}, class {}, ScrollSource, { Bottom: 'bottom' }, Tokens, AutoEarlierFillBudget, DirectionReadingCoordinator, DirectionReadingMemory);
+  class {}, class {}, ScrollSource, { Bottom: 'bottom' }, { CENTER: 'center' }, Tokens,
+  AutoEarlierFillBudget, DirectionReadingCoordinator, DirectionReadingMemory);
 const queueSend = read('components/ConversationControllers.ets').match(/async function runConversationQueueSendNow\([\s\S]*?^\}/m)[0];
 const sendMethods = ['sendCurrent', 'sendAnchor', 'sendDraft', 'sendQueuedNow'].map(name =>
   host.match(new RegExp(`^  private (?:async )?${name}\\(.*?(?=\\n  private )`, 'ms'))[0]);
@@ -133,6 +147,69 @@ for (const action of ['sendDraft', 'sendQueuedNow']) test(`${action} pins before
   assert.deepEqual(f.scrolls, ['bottom']);
   assert.equal(f.reading.atEnd, false);
   assert.equal(f.visible(), true);
+});
+
+test('decision source search keeps the reading anchor on a failed page and can retry the same hit', async () => {
+  for (const failure of ['false', 'throw']) {
+    const { reading, model, scrolls, flush } = fixture();
+    const anchor = { id: 'earlier', offset: -18, atEnd: false };
+    Object.assign(reading, { atEnd: false, lastManualAnchor: anchor, readingAnchorReady: true, readingRestoring: true });
+    reading.host.decisionTool = () => 'tool';
+    reading.host.syncTimeline = () => { reading.lines[0] = { id: 'target', message: { id: 'source' } }; };
+    reading.scroller.scrollToIndex = (index, animated, align) => scrolls.push([index, align]);
+    let attempts = 0;
+    Object.assign(model, {
+      transcriptHistoryReady: true, hasMoreMessages: true, decisionSourceMessage: () => 'source',
+      loadOlder: async () => {
+        if (++attempts > 1) return true;
+        if (failure === 'throw') throw new Error('page unavailable');
+        return false;
+      }
+    });
+    await reading.restoreReading();
+    await reading.restoreReading(); // A queued layout pass must not restart a failed search.
+    flush();
+    assert.equal(attempts, 1);
+    assert.deepEqual(scrolls, []);
+    assert.equal(reading.lastManualAnchor, anchor);
+    assert.equal(reading.atEnd, false);
+    assert.equal(reading.readingFailed, true);
+    assert.equal(reading.seekingHit, '');
+    assert.equal(reading.searchedHit, '');
+    reading.retryReading();
+    flush();
+    await Promise.resolve();
+    flush();
+    reading.clearSearchHighlight();
+    assert.equal(attempts, 2);
+    assert.equal(reading.readingFailed, false);
+    assert.equal(reading.searchedHit, reading.hitScope());
+    assert.deepEqual(scrolls, [[reading.readingPrefix(), 'center']]);
+  }
+});
+
+test('pending sends yield before the first drag delta but ignore residual downward momentum', async () => {
+  assert.match(list, /\.onScrollStart\(.*this\.reading\.startScroll\(\)/);
+  for (const [gesture, follows] of [
+    [reading => reading.startScroll(), false],
+    [reading => reading.userScroll(-1, ScrollSource.DRAG), false],
+    [reading => reading.userScroll(-1, ScrollSource.FLING), false],
+    [reading => reading.userScroll(1, ScrollSource.FLING), true],
+    [reading => reading.userScroll(1, ScrollSource.SCROLL_BAR_FLING), true],
+    [reading => reading.userScroll(-1, ScrollSource.SCROLLER), true]
+  ]) {
+    const { reading, composer, model, scrolls } = fixture();
+    const gate = Promise.withResolvers();
+    reading.atEnd = false;
+    composer.canOfflineStageTextDraft = () => true;
+    Object.assign(model, { connected: false, offlineQueueOptIn: true, queueOfflineMessage: () => gate.promise });
+    const sending = composer.sendDraft();
+    gesture(reading);
+    gate.resolve(true);
+    await sending;
+    assert.deepEqual(scrolls, follows ? ['bottom'] : []);
+    assert.equal(reading.atEnd, follows);
+  }
 });
 
 test('local staging never overrides motion or navigation during attachment preparation', async () => {

@@ -107,7 +107,7 @@ export struct ConversationTranscriptList {
   @BuilderParam message: (entry: RepeatItem<ConversationLine>) => void;
   @BuilderParam questionCard: (entry: RepeatItem<ConversationLine>) => void;
   @BuilderParam workBody: (entry: RepeatItem<ConversationLine>) => void;
-  @BuilderParam processHeader: (reply: ChatMessage) => void;
+  @BuilderParam processHeader: (entry: RepeatItem<ConversationLine>) => void;
   private presentedQuestion: QuestionSheet | undefined;
 
   private modelChangeReasonLabel(point: ModelChangePoint): string {
@@ -181,7 +181,7 @@ export struct ConversationTranscriptList {
                   reason: this.modelChangeReasonLabel(entry.item.modelChange!),
                   standaloneRefusal: entry.item.modelChange!.standaloneRefusalOnly === true
                 })
-              } else if (entry.item.processReply) this.processHeader(entry.item.processReply!)
+              } else if (entry.item.processReply) this.processHeader(entry)
               else if (entry.item.message?.nextStep) {
                 NextStepCard({ proposal: entry.item.message!.nextStep!, selected: this.selectedNextStep(entry.item.message!), choicesEnabled: this.canSendNextStep(),
                   choose: (label: string): void => { void this.useNextStep(entry.item.message!, label); },
@@ -261,7 +261,7 @@ export struct ConversationTranscriptList {
         .template('process_reply', (entry: RepeatItem<ConversationLine>): void => {
           ListItem() {
             Column() {
-              if (entry.item.processReply) this.processHeader(entry.item.processReply!)
+              if (entry.item.processReply) this.processHeader(entry)
             }.width('100%')
           }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: 0 }).id('chat.line.' + entry.item.id)
             .onSizeChange((): void => this.reading.followReading())
@@ -406,6 +406,7 @@ export struct ConversationTranscriptList {
         }
       })
       .maintainVisibleContentPosition(!this.reading.atEnd || this.photoOpen)
+      .onScrollStart((): void => this.reading.startScroll())
       .onWillScroll((offset: number, _state: ScrollState, source: ScrollSource): void => { this.reading.userScroll(offset, source); this.reading.pullHistory(offset); })
       .onReachStart((): void => this.reading.reachedEarliest())
       .onScrollIndex((start: number, end: number): void => this.reading.visibleRangeChanged(start, end))

@@ -8,11 +8,12 @@ from collections import Counter
 from pathlib import Path
 import posixpath
 import sys
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 ETS = 'harmony/entry/src/main/ets/'
 sys.path.insert(0, str(ROOT / 'scripts/ci'))
-from changed_ratchets import Repository
+from changed_ratchets import CheckError, Repository
 from ui_governance import native_host_guard as native, slots
 
 CATALOG = slots.local()
@@ -29,8 +30,10 @@ CONVERSATION = 'components/Conversation.ets'
 FRAGMENT_NAME = 'ConversationTranscriptList'
 FRAGMENT = 'components/' + FRAGMENT_NAME
 TRANSCRIPT = FRAGMENT + '.ets'
-WIRING = Counter({(scope, FRAGMENT, FRAGMENT_NAME): 1 for scope in ('import', 'readingPane')})
-HOSTS.add(FRAGMENT)
+# The fragment inherits shell restrictions and budgets, never host import privileges.
+TRACKED = HOSTS | {FRAGMENT}
+WIRING = Counter({('import declaration', FRAGMENT, 'named'): 1, ('import', FRAGMENT, FRAGMENT_NAME): 1,
+                  ('readingPane', FRAGMENT, FRAGMENT_NAME): 1})
 
 # Mixed files also export ordinary controls and helpers. A named import of these
 # never grants access to the menu builders or the sidebar itself.
@@ -42,8 +45,13 @@ SHARED = {
 }
 
 
+class Binding(NamedTuple):
+    name: str
+    type_only: bool = False
+
+
 def imports(source):
-    """Yield relative dependencies and original/local names, including re-exports."""
+    """Yield declaration spans and original/local names, including re-exports."""
     w = source.words
     for i, token in enumerate(w[:-1]):
         if token not in ('import', 'export', 'require') or (i and w[i - 1] == '.'):
@@ -55,12 +63,13 @@ def imports(source):
         elif w[j][0] not in "'\"`":
             j += w[j] == 'type'
             if token == 'import' and w[j] not in ('{', '*'):
-                names[w[j]] = 'default'
+                names[w[j]] = Binding('default')
                 j += 1
                 j += w[j] == ','
             if w[j] == '{':
                 for a, b in source.arguments(j):
-                    names[w[b - 1]] = w[a + 1] if w[a] == 'type' and a + 1 < b else w[a]
+                    inline_type = w[a] == 'type' and a + 1 < b and w[a + 1] != 'as'
+                    names[w[b - 1]] = Binding(w[a + 1] if inline_type else w[a], inline_type)
                 j = source.ends[j] + 1
             elif w[j] == '*':
                 j += 3 if w[j + 1] == 'as' else 1
@@ -68,31 +77,34 @@ def imports(source):
                 continue
             j += 1
         target = native.literal(w[j:j + 1])
-        if target and target.startswith('.'):
-            yield target, names, w[i:j + 1]
+        if target:
+            yield target, names, i, j + 1
 
 
 def dependencies(path, source):
-    for specifier, names, declaration in imports(source):
+    for specifier, names, start, end in imports(source):
+        if not specifier.startswith('.'):
+            continue
         target = posixpath.normpath(posixpath.join(posixpath.dirname(path), specifier))
-        yield target.removesuffix('.ets').removesuffix('.ts'), names, declaration
+        yield target.removesuffix('.ets').removesuffix('.ts'), names, source.words[start:end]
 
 
 def violations(path, source):
     owner = path.rsplit('.', 1)[0]
-    for target, names, declaration in dependencies(path, source):
+    for target, bindings, declaration in dependencies(path, source):
+        names = {binding.name for binding in bindings.values()}
         if target == FRAGMENT and (path != CONVERSATION or declaration[:-1] != [
                 'import', '{', FRAGMENT_NAME, '}', 'from'] or native.literal(declaration[-1:]) != './' + FRAGMENT_NAME):
             yield f'{path}: only Conversation may directly import the named ConversationTranscriptList fragment'
         elif owner.startswith('core/') and target.startswith(('components/', 'pages/', 'modules/', 'features/')):
             yield f'{path}: Core cannot import UI from {target}'
         elif owner not in HOSTS and target in HOSTS:
-            if not names or not set(names.values()) <= SHARED.get(target, set()):
+            if owner == FRAGMENT or not names or not names <= SHARED.get(target, set()):
                 yield f'{path}: {target} is a shell implementation. Use a Core contract or a callback.'
-        elif owner in HOSTS and target not in HOSTS and target.startswith(('pages/', 'features/', 'modules/')):
+        elif owner in TRACKED and target not in HOSTS and target.startswith(('pages/', 'features/', 'modules/')):
             yield f'{path}: route {target} through Core instead of importing a feature into the shell'
-        elif owner in HOSTS and target in ('core/ConversationPlacements', 'core/SecondaryPlacements', 'core/UIPlacementProjection'):
-            if not names or set(names.values()) & {'conversationHeaderLayout', 'conversationActionLayout',
+        elif owner in TRACKED and target in ('core/ConversationPlacements', 'core/SecondaryPlacements', 'core/UIPlacementProjection'):
+            if not names or names & {'conversationHeaderLayout', 'conversationActionLayout',
                                                   'secondaryPlacementLayout', 'projectUIPlacements', 'nativePlacementActions'}:
                 yield f'{path}: use ShellHosts for the owner and window placement projection'
 
@@ -105,9 +117,12 @@ def builder_regions(path, source):
         if word != 'struct' or w[i + 2] != '{':
             continue
         for j in source.direct(i + 2):
-            if w[j + 1:j + 2] != ['('] or (w[j] != 'build' and w[j - 2:j] != ['@', 'Builder']):
+            if w[j + 1:j + 2] != ['(']:
                 continue
-            if w[j] == 'readingPane' and w[j + 1:j + 3] != ['(', ')']:
+            decorator = j - 1
+            if w[decorator] in ('private', 'public', 'protected'):
+                decorator -= 1
+            if w[j] != 'build' and not (w[decorator - 1] == '@' and w[decorator] in ('Builder', 'LocalBuilder')):
                 continue
             body = source.body(j)
             if body is not None:
@@ -115,20 +130,24 @@ def builder_regions(path, source):
                 yield body + 1, source.ends[body], scope
 
 
-def mounts(path, source):
-    """Count calls by provider and slot, even when the file already imports that component elsewhere."""
+def component_imports(path, source):
+    for target, names, declaration in dependencies(path, source):
+        if target.startswith(('components/', 'pages/')):
+            kind = declaration[0] + (' type' if declaration[1] == 'type' else '')
+            yield kind, target, names
+
+
+def import_budget(kind, target, names):
+    yield kind + ' declaration', target, 'named' if names else '*'
+    for binding in names.values():
+        yield kind + (' type' if binding.type_only else ''), target, binding.name
+
+
+def component_calls(path, source, declarations):
+    """Only value imports introduce local component bindings, never re-exports or type imports."""
+    providers = {local: (target, binding.name) for kind, target, names in declarations if kind == 'import'
+                 for local, binding in names.items() if not binding.type_only}
     split_host = path in (CONVERSATION, TRANSCRIPT)
-    providers = {}
-    for target, names, _ in dependencies(path, source):
-        if not target.startswith(('components/', 'pages/')):
-            continue
-        if split_host:
-            for original in names.values() or ['*']:
-                yield 'import', target, original
-        else:
-            yield 'import', target, 'named' if names else '*'
-        for local, original in names.items():
-            providers[local] = target, original
     scopes = CATALOG.builders.get(ETS + path, set())
     regions = list(builder_regions(path, source) if split_host else native.regions(ETS + path, source, scopes))
     words = source.words
@@ -136,33 +155,52 @@ def mounts(path, source):
         if name in providers and words[i + 1] == '(' and words[i - 1] not in ('.', 'new'):
             target, original = providers[name]
             scope = next((s for a, b, s in regions if a <= i < b), 'shell')
-            # The ordinary catalog counts nested hosts once per file. For an extracted
-            # shell even those mounts must retain their original builder identity.
-            yield ('shell' if target in HOSTS and not split_host else scope), target, original
+            yield i, ('shell' if target in HOSTS and not split_host else scope), target, original
 
 
-def split_baselines(old):
+def mounts(path, source):
+    """Count calls by provider and slot, separately from declaration and symbol budgets."""
+    declarations = list(component_imports(path, source))
+    for kind, target, names in declarations:
+        if path in (CONVERSATION, TRANSCRIPT):
+            yield from import_budget(kind, target, names)
+        else:
+            yield 'import', target, 'named' if names else '*'
+    for _, scope, target, name in component_calls(path, source, declarations):
+        yield scope, target, name
+
+
+def split_baselines(source):
     """Partition the original host's inventory without taking any credit from the new files."""
-    host = old.copy()
-    fragment = Counter()
+    host, fragment = Counter(), Counter()
+    declarations = list(component_imports(CONVERSATION, source))
+    excluded = {i for _, _, start, end in imports(source) for i in range(start, end)}
+    moved = set()
     overlay = ('readingContent', 'components/ChatEdgeScrubOverlay', 'ChatEdgeScrubOverlay')
-    for key, count in old.items():
-        scope, target, _ = key
-        # Transcript rows move, but nested shell hosts (AssistantWelcome) remain
-        # in their host builder. Only the scrub overlay leaves readingContent.
+    for i, scope, target, name in component_calls(CONVERSATION, source, declarations):
+        key = scope, target, name
         if key == overlay or (scope == 'transcriptList' and target not in HOSTS):
-            fragment[key] = count
-            del host[key]
-    # A shared provider may need an import in *both* files, but only if each still
-    # mounts that exact export. No credit for sibling names from the same module.
-    remaining = {(target, name) for (scope, target, name), n in host.items() if scope != 'import' and n}
-    moved_symbols = {(target, name) for _, target, name in fragment}
-    for target, name in moved_symbols:
-        key = 'import', target, name
-        if old[key]:
-            fragment[key] = 1
-            if (target, name) not in remaining:
-                host[key] -= 1
+            fragment[key] += 1
+            excluded.add(i)
+            moved.add(source.words[i])
+        elif key == ('transcriptList', 'components/AssistantWelcome', 'AssistantWelcome'):
+            host['transcriptWelcomeSlot', target, name] += 1
+        else:
+            host[key] += 1
+
+    # Declarations and moved calls are not uses in the host. A remaining call or
+    # value reference keeps its binding, including aliases passed as callbacks.
+    remaining = {word for i, word in enumerate(source.words) if i not in excluded}
+    for kind, target, names in declarations:
+        child = {local: binding for local, binding in names.items()
+                 if kind == 'import' and not binding.type_only and local in moved}
+        if child:
+            # One original declaration may supply both files, but never two declarations in either.
+            fragment.update(import_budget(kind, target, child))
+            names = {local: binding for local, binding in names.items() if local not in child or local in remaining}
+            if not names:
+                continue
+        host.update(import_budget(kind, target, names))
     return {CONVERSATION: host + WIRING, TRANSCRIPT: fragment}
 
 
@@ -189,7 +227,7 @@ def check(files, before):
         if CONVERSATION not in before:
             yield f'{TRANSCRIPT}: missing original Conversation for split comparison'
         old = native.Source(before.get(CONVERSATION, ''), 'ets')
-        baselines = split_baselines(Counter(mounts(CONVERSATION, old)))
+        baselines = split_baselines(old)
     if TRANSCRIPT in files and CONVERSATION not in files:
         yield f'{TRANSCRIPT}: missing Conversation host'
     if TRANSCRIPT in before and TRANSCRIPT not in files:
@@ -199,7 +237,7 @@ def check(files, before):
         yield from violations(path, source)
         if path == TRANSCRIPT:
             yield from transcript_controls(source)
-        if path.removesuffix('.ets') not in HOSTS:
+        if path.removesuffix('.ets') not in TRACKED:
             continue
         current = Counter(mounts(path, source))
         if path == CONVERSATION:
@@ -226,20 +264,24 @@ def check(files, before):
                                   moved=(full,) if split and path == CONVERSATION else ())
 
 
+def comparison_base(repo, base):
+    # A depth-one checkout can have origin/main but no reachable common ancestor.
+    try:
+        return repo.merge_base(base or 'origin/main', 'HEAD')
+    except CheckError:
+        if base or repo.run(['rev-parse', '--is-shallow-repository']).strip() != b'true':
+            raise
+        print('Shallow checkout: checking imports and local mounts against HEAD', file=sys.stderr)
+        return 'HEAD'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base', help='Compare mounts from the merge base with this ref (default origin/main)')
     args = parser.parse_args()
     repo = Repository(ROOT)
-    # Prefer the branch point even in a shallow clone if the base ref is available.
-    # Single-commit native HAP checkouts without that ref still check the worktree.
-    if (not args.base and repo.run(['rev-parse', '--is-shallow-repository']).strip() == b'true'
-            and not repo.run(['branch', '--remotes', '--list', 'origin/main']).strip()):
-        print('Shallow checkout: checking imports and local mounts against HEAD')
-        base = 'HEAD'
-    else:
-        base = repo.merge_base(args.base or 'origin/main', 'HEAD')
-    parent = repo.blobs(base, [ETS + name + '.ets' for name in HOSTS])
+    base = comparison_base(repo, args.base)
+    parent = repo.blobs(base, [ETS + name + '.ets' for name in TRACKED])
     before = {path.removeprefix(ETS): data.decode() for path, data in parent.items()}
     root = ROOT / ETS
     files = {path.relative_to(root).as_posix(): path.read_text(encoding='utf-8')

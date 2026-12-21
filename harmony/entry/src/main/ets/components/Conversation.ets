@@ -541,7 +541,8 @@ export struct Conversation {
   private workBatches: WeakMap<ToolTurnProjection, WorkInspectionStep[][]> = new WeakMap();
   private hiddenProcessAnchors: Map<string, string> = new Map();
   @Monitor('searchHitId','decisionTool') requestedHitChanged(): void {
-    this.reading.searchedHit = ''; this.reading.seekingHit = ''; this.reading.clearSearchHighlight(); this.reading.scheduleReading();
+    this.reading.searchedHit = ''; this.reading.seekingHit = ''; this.reading.failedHit = '';
+    this.reading.clearSearchHighlight(); this.reading.scheduleReading();
   }
   private showWelcome(): boolean {
     return this.model.selected.kind === 'conversation' && this.active && this.model.connected && this.model.transcriptHistoryReady &&
@@ -1564,9 +1565,9 @@ export struct Conversation {
   private sendCurrent(): boolean { return this.mounted && this.active && this.admission(); }
   private sendAnchor(): () => void {
     // Preparing attachments or staging the outbox can outlive the current viewport.
-    const owner = this.model, epoch = this.reading.readingEpoch, motion = this.reading.readingMotion;
+    const owner = this.model, epoch = this.reading.readingEpoch, motion = this.reading.sendAnchorMotion;
     return (): void => {
-      if (this.sendCurrent() && this.model === owner && epoch === this.reading.readingEpoch && motion === this.reading.readingMotion) {
+      if (this.sendCurrent() && this.model === owner && epoch === this.reading.readingEpoch && motion === this.reading.sendAnchorMotion) {
         this.reading.jumpToLatest();
       }
     };
@@ -2452,16 +2453,16 @@ export struct Conversation {
     const key = min >= 60 ? 'turn_elapsed_hours' : min ? 'turn_elapsed_minutes' : ms > 0 && ms < 1000 ? 'turn_elapsed_short' : 'turn_elapsed_seconds';
     return tr(key).replace('{h}', String(Math.floor(min / 60))).replace('{m}', String(min % 60)).replace('{s}', String(sec % 60));
   }
-  @Builder processHeader(reply: ChatMessage) {
+  @LocalBuilder processHeader(entry: RepeatItem<ConversationLine>) {
     Button({type:ButtonType.Normal, buttonStyle:ButtonStyleMode.TEXTUAL}) {
       Row({space:5}) {
-        DisclosureChevron({ open: this.openProcesses.includes(reply.itemId), tint: Colors.activity, chevronSize: '12vp' })
-        Text(this.processLabel(reply)).fontSize(Tokens.progressBody).minFontScale(Tokens.typeMinScaleFor(Tokens.progressBody)).maxFontScale(Tokens.interfaceScaleFor(Tokens.progressBody)).fontColor(Colors.activity).fontWeight(FontWeight.Normal)
+        DisclosureChevron({ open: this.openProcesses.includes(entry.item.processReply!.itemId), tint: Colors.activity, chevronSize: '12vp' })
+        Text(this.processLabel(entry.item.processReply!)).fontSize(Tokens.progressBody).minFontScale(Tokens.typeMinScaleFor(Tokens.progressBody)).maxFontScale(Tokens.interfaceScaleFor(Tokens.progressBody)).fontColor(Colors.activity).fontWeight(FontWeight.Normal)
       }.constraintSize({minHeight:Tokens.touch}).width('100%').justifyContent(FlexAlign.Start)
     }.width('100%').height('auto').padding(0).backgroundColor(Color.Transparent)
       .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
-      .accessibilityText(this.processLabel(reply)).accessibilityStateDescription(tr(this.openProcesses.includes(reply.itemId) ? 'work_expanded' : 'work_collapsed'))
-      .onClick(() => this.toggleProcess(reply)).id('chat.turn.process.' + reply.itemId)
+      .accessibilityText(this.processLabel(entry.item.processReply!)).accessibilityStateDescription(tr(this.openProcesses.includes(entry.item.processReply!.itemId) ? 'work_expanded' : 'work_collapsed'))
+      .onClick(() => this.toggleProcess(entry.item.processReply!)).id('chat.turn.process.' + entry.item.processReply!.itemId)
   }
   @Monitor('model.memoryTrimGeneration') onMemoryTrim(): void { this.model.trimDocumentCache(this.documents, this.environment.activePaneCount, this.active); }
   aboutToAppear(): void {
@@ -3319,58 +3320,62 @@ export struct Conversation {
     );
   }
 
-  @Builder transcriptList(part: 'notice' | 'welcome' | 'history') {
-    if (part === 'notice') {
-      if (this.feed.error && this.feed.error !== this.model.error) Row({ space: Tokens.gap }) { Text(tr(this.feed.error)).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).layoutWeight(1); Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick((): Promise<void> => this.feed.refresh()) }.padding(Tokens.inset)
-      else if (this.readingFailed) Button({ type: ButtonType.Circle }) {
-        SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)])
-      }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick((): void => this.retryReading())
-    } else if (part === 'welcome') {
-      AssistantWelcome({ model: this.model, canAsk: this.welcomeCanAsk(), onPlace: (name: string): void => this.onPlace(name),
-        onOpenResource: (row: ResourceRow): void => this.onOpenResource(row),
-        onFocusComposer: (): void => this.requestFocusSafely('chat.input'),
-        onAsk: (prompt: string): void => {
-          if (this.sendCurrent() && this.welcomeCanAsk()) { this.model.updateDraft(prompt); this.sendDraft(); }
-        } })
-    } else {
-      if (this.model.hasMoreMessages || this.feed.nextCursor) Row() {
-        if (!this.viewingHistory) Button({ type:ButtonType.Normal, buttonStyle:ButtonStyleMode.TEXTUAL }) {
-          Row({space:4}) {
-            if (this.readingLoading && this.model.connected) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.activity)
-            else SymbolGlyph(this.earlierFailed ? IconActions.symbol('retry') : Symbols.up).fontSize('12vp').fontColor([Colors.activity])
-            Text(tr(this.historyLabel())).fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.activity)
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-        }.width('100%').constraintSize({ minHeight: 44 }).padding({left:8,right:8}).backgroundColor(Color.Transparent).enabled(this.model.connected)
-          .accessibilityText(tr(this.historyLabel())).onClick((): void => this.loadEarlier()).id('chat.history.more')
-      }.width('100%').justifyContent(FlexAlign.Center)
-      else if (!this.viewingHistory && this.model.selected.kind === 'session' &&
-        (this.engineStretches.hasMore || this.engineStretches.loading || !!this.engineStretches.errorAgent)) Row({ space: Tokens.gap }) {
-        Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-          Row({ space: Tokens.spaceXs }) {
-            if (this.engineStretches.loading) {
-              LoadingProgress().width(16).height(16).color(Colors.activity)
-              Text(tr('engine_earlier_loading').replace('{engine}', this.engineStretches.nextLegAgentLabel || this.engineStretches.errorAgent || tr('agents')))
-                .fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.activity)
-            } else if (this.engineStretches.errorAgent) {
-              SymbolGlyph(IconActions.symbol('retry')).fontSize('13vp').fontColor([Colors.danger])
-              Text(tr('engine_earlier_failed').replace('{engine}', this.engineStretches.errorAgent))
-                .fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.danger)
-            } else {
-              SymbolGlyph(Symbols.up).fontSize('12vp').fontColor([Colors.activity])
-              Text(tr('engine_load_more_earlier').replace('{engine}', this.engineStretches.nextLegAgentLabel || tr('agents')))
-                .fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.activity)
-            }
+  @LocalBuilder transcriptNoticeSlot() {
+    if ((this.feed.error && this.feed.error !== this.model.error) || this.readingFailed) {
+      TranscriptNotice({
+        error: this.feed.error !== this.model.error ? this.feed.error : '',
+        refresh: (): Promise<void> => this.feed.refresh(),
+        retryReading: (): void => this.retryReading()
+      })
+    }
+  }
+  @LocalBuilder transcriptWelcomeSlot() {
+    AssistantWelcome({ model: this.model, canAsk: this.welcomeCanAsk(), onPlace: (name: string): void => this.onPlace(name),
+      onOpenResource: (row: ResourceRow): void => this.onOpenResource(row),
+      onFocusComposer: (): void => this.requestFocusSafely('chat.input'),
+      onAsk: (prompt: string): void => {
+        if (this.sendCurrent() && this.welcomeCanAsk()) { this.model.updateDraft(prompt); this.sendDraft(); }
+      } })
+  }
+  // The history and header slots retain their registered conversation-tools container names.
+  @LocalBuilder transcriptList() {
+    if (this.model.hasMoreMessages || this.feed.nextCursor) Row() {
+      if (!this.viewingHistory) Button({ type:ButtonType.Normal, buttonStyle:ButtonStyleMode.TEXTUAL }) {
+        Row({space:4}) {
+          if (this.readingLoading && this.model.connected) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.activity)
+          else SymbolGlyph(this.earlierFailed ? IconActions.symbol('retry') : Symbols.up).fontSize('12vp').fontColor([Colors.activity])
+          Text(tr(this.historyLabel())).fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.activity)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }.width('100%').constraintSize({ minHeight: 44 }).padding({left:8,right:8}).backgroundColor(Color.Transparent).enabled(this.model.connected)
+        .accessibilityText(tr(this.historyLabel())).onClick((): void => this.loadEarlier()).id('chat.history.more')
+    }.width('100%').justifyContent(FlexAlign.Center)
+    else if (!this.viewingHistory && this.model.selected.kind === 'session' &&
+      (this.engineStretches.hasMore || this.engineStretches.loading || !!this.engineStretches.errorAgent)) Row({ space: Tokens.gap }) {
+      Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+        Row({ space: Tokens.spaceXs }) {
+          if (this.engineStretches.loading) {
+            LoadingProgress().width(16).height(16).color(Colors.activity)
+            Text(tr('engine_earlier_loading').replace('{engine}', this.engineStretches.nextLegAgentLabel || this.engineStretches.errorAgent || tr('agents')))
+              .fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.activity)
+          } else if (this.engineStretches.errorAgent) {
+            SymbolGlyph(IconActions.symbol('retry')).fontSize('13vp').fontColor([Colors.danger])
+            Text(tr('engine_earlier_failed').replace('{engine}', this.engineStretches.errorAgent))
+              .fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.danger)
+          } else {
+            SymbolGlyph(Symbols.up).fontSize('12vp').fontColor([Colors.activity])
+            Text(tr('engine_load_more_earlier').replace('{engine}', this.engineStretches.nextLegAgentLabel || tr('agents')))
+              .fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.activity)
           }
         }
-        .constraintSize({ minHeight: Tokens.touch })
-        .padding({ left: Tokens.gap, right: Tokens.gap })
-        .backgroundColor(Color.Transparent)
-        .enabled(!this.engineStretches.loading && this.model.connected)
-        .onClick((): void => { void this.engineStretches.loadOlder(this.model, this.model.selected); })
-        .id('chat.engine.earlier_more')
-      }.width('100%').justifyContent(FlexAlign.Center)
-    }
+      }
+      .constraintSize({ minHeight: Tokens.touch })
+      .padding({ left: Tokens.gap, right: Tokens.gap })
+      .backgroundColor(Color.Transparent)
+      .enabled(!this.engineStretches.loading && this.model.connected)
+      .onClick((): void => { void this.engineStretches.loadOlder(this.model, this.model.selected); })
+      .id('chat.engine.earlier_more')
+    }.width('100%').justifyContent(FlexAlign.Center)
   }
   @Builder readingPane() {
     ConversationTranscriptList({
@@ -3414,16 +3419,16 @@ export struct Conversation {
       onPickBranch: (): void => { this.branchPickerGroup = undefined; this.branchPickerOpen = true; },
       onReanswer: (answer: DelegatedAnswer): void => { this.reanswerTarget = new ReanswerSession(this.model, answer); this.reanswerOpen = true; },
       onQuestionLayout: (ready: boolean): void => { this.questionLayoutReady = ready; if (ready) this.measureQuestion(); },
-      notice: (): void => this.transcriptList('notice'),
-      welcome: (): void => this.transcriptList('welcome'),
-      history: (): void => this.transcriptList('history'),
-      latest: (): void => this.readingContent('latest'),
+      notice: this.transcriptNoticeSlot,
+      welcome: this.transcriptWelcomeSlot,
+      history: this.transcriptList,
+      latest: this.readingLatestSlot,
       questionContent: (): void => this.questionContent(),
       unreadSeparatorRow: (): void => this.unreadSeparatorRow(),
       message: (entry: RepeatItem<ConversationLine>): void => this.message(entry),
       questionCard: (entry: RepeatItem<ConversationLine>): void => this.questionCard(entry),
       workBody: (entry: RepeatItem<ConversationLine>): void => this.workBody(entry),
-      processHeader: (reply: ChatMessage): void => this.processHeader(reply)
+      processHeader: this.processHeader
     }).layoutWeight(1).width('100%')
   }
 
@@ -3956,152 +3961,142 @@ export struct Conversation {
 
   @Builder itemsLoadErrorBanner() { ConversationItemsLoadErrorBanner({ model: this.model }) }
 
-  @Builder readingContent(part: 'header' | 'latest') {
-    if (part === 'header') {
-      this.branchHistoryBanner()
-      if (this.model.isReadOnlySideSession()) {
-        ConversationAsideProvenanceBanner({
-          parentRow: this.model.sideParentRow(),
-          compactSlab: this.environment.isCompactSlab,
-          onOpenParent: (parent: ResourceRow): void => this.onOpenResource(parent)
-        })
-      }
-      ConversationSpaceCategoriesStrip({
-        model: this.model,
-        active: this.mounted,
-        compactSlab: this.environment.isCompactSlab
+  @LocalBuilder readingContent() {
+    this.branchHistoryBanner()
+    if (this.model.isReadOnlySideSession()) {
+      ConversationAsideProvenanceBanner({
+        parentRow: this.model.sideParentRow(),
+        compactSlab: this.environment.isCompactSlab,
+        onOpenParent: (parent: ResourceRow): void => this.onOpenResource(parent)
       })
-      ConversationArchivedBanner({
-        data: this.model.selected.data(),
-        compactSlab: this.environment.isCompactSlab
-      })
-      if (this.sessionDiagnostics !== null || this.userTurnCount >= 2 || (this.handoffComputer && !this.viewingHistory)) {
-        Row({ space: Tokens.spaceS }) {
-          if (this.sessionDiagnostics !== null) {
-            Text(this.sessionDiagnosticText())
-              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
-              .fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Medium)
-              .fontColor(this.sessionDiagnostics?.tier === 'danger' ? Colors.danger : this.sessionDiagnostics?.tier === 'warn' ? Colors.working : Colors.secondary)
-              .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-              .backgroundColor(Colors.control).borderRadius(Tokens.radiusCapsule).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-              .id('chat.diagnostics.context')
-          }
-          Blank().layoutWeight(1)
-          if (this.handoffComputer && !this.viewingHistory) {
-            Button({ type: ButtonType.Capsule }) {
-              Row({ space: 4 }) {
-                SymbolGlyph($r('sys.symbol.display')).fontSize('13vp').fontColor([Colors.link]).accessibilityLevel('no')
-                Text(tr('in_chat_screen_open')).fontSize(Tokens.typeSize('label', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
-                  .fontWeight(FontWeight.Medium).fontColor(Colors.link).maxLines(1)
-              }.padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-            }.constraintSize({ minHeight: 30 }).responseRegion(ButtonStyles.barTouchRegion(30)).backgroundColor(Colors.control).accessibilityText(tr('in_chat_screen_open'))
-              .onClick(() => { const computer = this.handoffComputer; if (this.admission() && computer) { Haptics.tap(); this.onOpenInChatScreen(computer); } }).id('chat.diagnostics.screen')
-          }
-          if (this.userTurnCount >= 2) {
-            Row({ space: Tokens.spaceXs }) {
-              Button({ type: ButtonType.Circle }) {
-                SymbolGlyph(Symbols.up).fontSize('13vp').fontColor([Colors.ink])
-              }.width(32).height(32).padding(0).responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
-                .backgroundColor(Colors.control).accessibilityText(tr('chat_turn_prev')).bindTips(tr('chat_turn_prev'))
-                .onClick(() => this.jumpToUserTurn(-1)).id('chat.turn.prev')
-              Button({ type: ButtonType.Circle }) {
-                SymbolGlyph(Symbols.down).fontSize('13vp').fontColor([Colors.ink])
-              }.width(32).height(32).padding(0).responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
-                .backgroundColor(Colors.control).accessibilityText(tr('chat_turn_next')).bindTips(tr('chat_turn_next'))
-                .onClick(() => this.jumpToUserTurn(1)).id('chat.turn.next')
-            }.alignItems(VerticalAlign.Center)
-          }
-        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs }).alignItems(VerticalAlign.Center)
-      }
-      if (!this.viewingHistory && this.isBotmuxSession && this.botmuxExternalTrigger) {
-        Column() {
-          BotmuxExternalTriggerBanner({ trigger: this.botmuxExternalTrigger! })
-        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-      }
-      if (!this.viewingHistory && this.model.selected.kind === 'session' && this.visibleHeaderWorkflows.length > 0) {
-        Column() {
-          WorkflowSection({
-            runs: this.visibleHeaderWorkflows,
-            onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
-          })
-        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-      }
-      if (!this.viewingHistory && this.showsCloseoutCard && this.currentSessionData) {
-        Column() {
-          CloseoutCard({
-            sessionData: this.currentSessionData!,
-            startsOpen: this.visibleHeaderWorkflows.length === 0,
-            maxHeight: 280,
-            onOpenLink: (url: string): void => this.onLink(url),
-            onNeedDetail: (): void => { void this.model.refreshSessionDetail(this.model.selected); }
-          })
-        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-      }
-      if (this.revisions.forkState === 'branching' || (this.revisions.rewindState === 'rewinding' && this.revisions.editState === 'idle')) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
-      if (this.revisionResult || this.revisions.forkError || (this.revisions.rewindError && this.revisions.editState === 'idle')) Text(trError(this.revisions.forkError || (this.revisions.editState === 'idle' ? this.revisions.rewindError : '') || this.revisionResult))
-        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .padding(Tokens.inset).width('100%')
-      if (this.revisionCacheError) Text(tr(this.revisionCacheError))
-        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
-      if (this.model.itemsPageError) {
-        this.itemsLoadErrorBanner()
-      }
-      if (this.model.error && this.model.error !== this.model.itemsPageError) {
-        Row() {
-          Text(tr(this.model.error))
-            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .layoutWeight(1)
-          Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.model.refresh())
-        }.padding(Tokens.inset)
-      }
-      if (this.model.unresolvedWrites.length) {
-        Row({ space: Tokens.gap }) {
-          Text(tr('result_unknown'))
-            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .layoutWeight(1)
-          Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).onClick(() => this.model.reconcileWrites())
-          if (this.model.unresolvedWrites.some((record) => record.state === 'unknown' && !record.requiresReceipt))
-            Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('checked')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('checked', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('checked')).bindTips(tr('checked')).onClick(() => { const record = this.model.unresolvedWrites.find((item) => item.state === 'unknown' && !item.requiresReceipt); if (record) this.confirmChecked(record.id); })
-        }.padding(Tokens.inset)
-      }
-    } else {
-        if (this.jumpAvailable || this.unseenLatest || (!this.atEnd && this.lines.length > 0)) {
-          Button({ type: ButtonType.Normal }) {
-            Stack() {
-              SymbolGlyph(IconActions.symbol('latest')).fontSize(String(this.latestArrowSize)+'vp')
-                .fontWeight(FontWeight.Medium).fontColor([Colors.link])
-                .width(this.latestArrowSize).height(this.latestArrowSize)
-            }.width(this.latestDiameter).height(this.latestDiameter).borderRadius(this.latestDiameter/2).clip(true)
-              .backgroundColor(Colors.styleID==='glass' ? Colors.elevatedGlass : Colors.surface)
-              .backgroundBlurStyle(Colors.styleID==='glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
-              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.floatingBorder(this.environment.dark), radius: this.latestDiameter / 2 })
-              .shadow(PhoneStyle.floatingElevation(this.environment.dark))
-          }.width(this.latestDiameter+10).height(this.latestDiameter).padding(0).backgroundColor(Color.Transparent)
-            .margin(this.handPref.effectiveSide === 'left' ? { left: Tokens.page, bottom: this.reading.latestBottom } : { right: Tokens.page, bottom: this.reading.latestBottom })
-            .scale({ x: this.latestPressed ? MotionTokens.pressScale : 1, y: this.latestPressed ? MotionTokens.pressScale : 1 })
-            .animation(Motion.release(this.environment.reduceMotion))
-            .transition(Motion.fadeScale(this.environment.reduceMotion, 0.85))
-            .onTouch((event: TouchEvent) => {
-              if (event.type === TouchType.Down) this.latestPressed = true;
-              else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.latestPressed = false;
-            })
-            .accessibilityText(tr('latest')).bindTips(tr('latest')).id('chat.latest')
-            .onClick(() => this.smoothJumpToLatest())
+    }
+    ConversationSpaceCategoriesStrip({
+      model: this.model,
+      active: this.mounted,
+      compactSlab: this.environment.isCompactSlab
+    })
+    ConversationArchivedBanner({
+      data: this.model.selected.data(),
+      compactSlab: this.environment.isCompactSlab
+    })
+    if (this.sessionDiagnostics !== null || this.userTurnCount >= 2 || (this.handoffComputer && !this.viewingHistory)) {
+      Row({ space: Tokens.spaceS }) {
+        if (this.sessionDiagnostics !== null) {
+          Text(this.sessionDiagnosticText())
+            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+            .fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Medium)
+            .fontColor(this.sessionDiagnostics?.tier === 'danger' ? Colors.danger : this.sessionDiagnostics?.tier === 'warn' ? Colors.working : Colors.secondary)
+            .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+            .backgroundColor(Colors.control).borderRadius(Tokens.radiusCapsule).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+            .id('chat.diagnostics.context')
         }
+        Blank().layoutWeight(1)
+        if (this.handoffComputer && !this.viewingHistory) {
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.display')).fontSize('13vp').fontColor([Colors.link]).accessibilityLevel('no')
+              Text(tr('in_chat_screen_open')).fontSize(Tokens.typeSize('label', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+                .fontWeight(FontWeight.Medium).fontColor(Colors.link).maxLines(1)
+            }.padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+          }.constraintSize({ minHeight: 30 }).responseRegion(ButtonStyles.barTouchRegion(30)).backgroundColor(Colors.control).accessibilityText(tr('in_chat_screen_open'))
+            .onClick(() => { const computer = this.handoffComputer; if (this.admission() && computer) { Haptics.tap(); this.onOpenInChatScreen(computer); } }).id('chat.diagnostics.screen')
+        }
+        if (this.userTurnCount >= 2) {
+          Row({ space: Tokens.spaceXs }) {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph(Symbols.up).fontSize('13vp').fontColor([Colors.ink])
+            }.width(32).height(32).padding(0).responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
+              .backgroundColor(Colors.control).accessibilityText(tr('chat_turn_prev')).bindTips(tr('chat_turn_prev'))
+              .onClick(() => this.jumpToUserTurn(-1)).id('chat.turn.prev')
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph(Symbols.down).fontSize('13vp').fontColor([Colors.ink])
+            }.width(32).height(32).padding(0).responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
+              .backgroundColor(Colors.control).accessibilityText(tr('chat_turn_next')).bindTips(tr('chat_turn_next'))
+              .onClick(() => this.jumpToUserTurn(1)).id('chat.turn.next')
+          }.alignItems(VerticalAlign.Center)
+        }
+      }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs }).alignItems(VerticalAlign.Center)
+    }
+    if (!this.viewingHistory && this.isBotmuxSession && this.botmuxExternalTrigger) {
+      Column() {
+        BotmuxExternalTriggerBanner({ trigger: this.botmuxExternalTrigger! })
+      }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+    }
+    if (!this.viewingHistory && this.model.selected.kind === 'session' && this.visibleHeaderWorkflows.length > 0) {
+      Column() {
+        WorkflowSection({
+          runs: this.visibleHeaderWorkflows,
+          onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
+        })
+      }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+    }
+    if (!this.viewingHistory && this.showsCloseoutCard && this.currentSessionData) {
+      Column() {
+        CloseoutCard({
+          sessionData: this.currentSessionData!,
+          startsOpen: this.visibleHeaderWorkflows.length === 0,
+          maxHeight: 280,
+          onOpenLink: (url: string): void => this.onLink(url),
+          onNeedDetail: (): void => { void this.model.refreshSessionDetail(this.model.selected); }
+        })
+      }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+    }
+    if (this.revisions.forkState === 'branching' || (this.revisions.rewindState === 'rewinding' && this.revisions.editState === 'idle')) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
+    if (this.revisionResult || this.revisions.forkError || (this.revisions.rewindError && this.revisions.editState === 'idle')) Text(trError(this.revisions.forkError || (this.revisions.editState === 'idle' ? this.revisions.rewindError : '') || this.revisionResult))
+      .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('secondary'))
+      .maxFontScale(Tokens.typeMaxScale('secondary'))
+      .padding(Tokens.inset).width('100%')
+    if (this.revisionCacheError) Text(tr(this.revisionCacheError))
+      .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('secondary'))
+      .maxFontScale(Tokens.typeMaxScale('secondary'))
+      .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
+    if (this.model.itemsPageError) {
+      this.itemsLoadErrorBanner()
+    }
+    if (this.model.error && this.model.error !== this.model.itemsPageError) {
+      Row() {
+        Text(tr(this.model.error))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .layoutWeight(1)
+        Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.model.refresh())
+      }.padding(Tokens.inset)
+    }
+    if (this.model.unresolvedWrites.length) {
+      Row({ space: Tokens.gap }) {
+        Text(tr('result_unknown'))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .layoutWeight(1)
+        Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).onClick(() => this.model.reconcileWrites())
+        if (this.model.unresolvedWrites.some((record) => record.state === 'unknown' && !record.requiresReceipt))
+          Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('checked')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('checked', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('checked')).bindTips(tr('checked')).onClick(() => { const record = this.model.unresolvedWrites.find((item) => item.state === 'unknown' && !item.requiresReceipt); if (record) this.confirmChecked(record.id); })
+      }.padding(Tokens.inset)
+    }
+  }
+  @LocalBuilder readingLatestSlot() {
+    if (this.jumpAvailable || this.unseenLatest || (!this.atEnd && this.lines.length > 0)) {
+      TranscriptLatest({
+        latestDiameter: this.latestDiameter, latestArrowSize: this.latestArrowSize, dark: this.environment.dark,
+        smoothJumpToLatest: (): void => this.smoothJumpToLatest()
+      })
+        .margin(this.handPref.effectiveSide === 'left' ? { left: Tokens.page, bottom: this.reading.latestBottom } : { right: Tokens.page, bottom: this.reading.latestBottom })
+        .scale({ x: this.latestPressed ? MotionTokens.pressScale : 1, y: this.latestPressed ? MotionTokens.pressScale : 1 })
+        .animation(Motion.release(this.environment.reduceMotion))
+        .transition(Motion.fadeScale(this.environment.reduceMotion, 0.85))
+        .onTouch((event: TouchEvent) => {
+          if (event.type === TouchType.Down) this.latestPressed = true;
+          else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.latestPressed = false;
+        })
     }
   }
   @Builder readingSection() {
     Column() {
-      this.readingContent('header')
+      this.readingContent()
       this.readingPane()
     }.width('100%').constraintSize({ maxWidth: Tokens.readingMax }).height('100%')
       .parallelGesture(TapGesture().onAction((): void => this.dismissEditor()))
@@ -5370,4 +5365,46 @@ export struct Conversation {
       if (Number.isFinite(height) && height > 0 && Math.abs(height - this.availableHeight) > 1) this.availableHeight = height;
     })
   }
+}
+
+// Keep the actions in their catalogued containers. The local slots own visibility and pass
+// live values to these controls; neither needs a reference to the Conversation host.
+@ComponentV2
+struct TranscriptNotice {
+  @Require @Param error: string;
+  @Event refresh: () => Promise<void> = (): Promise<void> => Promise.resolve();
+  @Event retryReading: () => void = (): void => {};
+
+  @Builder transcriptList() {
+    if (this.error) Row({ space: Tokens.gap }) { Text(tr(this.error)).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).layoutWeight(1); Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick((): Promise<void> => this.refresh()) }.padding(Tokens.inset)
+    else Button({ type: ButtonType.Circle }) {
+      SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)])
+    }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick((): void => this.retryReading())
+  }
+  build() { this.transcriptList() }
+}
+
+@ComponentV2
+struct TranscriptLatest {
+  @Require @Param latestDiameter: number;
+  @Require @Param latestArrowSize: number;
+  @Require @Param dark: boolean;
+  @Event smoothJumpToLatest: () => void = (): void => {};
+
+  @Builder readingContent() {
+    Button({ type: ButtonType.Normal }) {
+      Stack() {
+        SymbolGlyph(IconActions.symbol('latest')).fontSize(String(this.latestArrowSize)+'vp')
+          .fontWeight(FontWeight.Medium).fontColor([Colors.link])
+          .width(this.latestArrowSize).height(this.latestArrowSize)
+      }.width(this.latestDiameter).height(this.latestDiameter).borderRadius(this.latestDiameter/2).clip(true)
+        .backgroundColor(Colors.styleID==='glass' ? Colors.elevatedGlass : Colors.surface)
+        .backgroundBlurStyle(Colors.styleID==='glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.floatingBorder(this.dark), radius: this.latestDiameter / 2 })
+        .shadow(PhoneStyle.floatingElevation(this.dark))
+    }.width(this.latestDiameter+10).height(this.latestDiameter).padding(0).backgroundColor(Color.Transparent)
+      .accessibilityText(tr('latest')).bindTips(tr('latest')).id('chat.latest')
+      .onClick(() => this.smoothJumpToLatest())
+  }
+  build() { this.readingContent() }
 }

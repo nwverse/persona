@@ -587,12 +587,12 @@ test('the leading rows keep their count when a notice or Load more comes and goe
   v.model.hasMoreMessages=more;v.feed.error=error;v.feed.nextCursor=cursor;assert.equal(v.readingPrefix(),2);
  }
  v.model.selected={kind:'conversation'};assert.equal(v.readingPrefix(),3);
- assert.match(source,/notice: \(\): void => this\.transcriptList\('notice'\)/);
- assert.match(source,/history: \(\): void => this\.transcriptList\('history'\)/);
+ assert.match(source,/notice: this\.transcriptNoticeSlot,/);
+ assert.match(source,/history: this\.transcriptList,/);
  assert.match(listSource,/^      ListItem\(\) \{ this\.notice\(\) \}$/m);
  assert.match(listSource,/^      ListItem\(\) \{ this\.history\(\) \}\s+Repeat\(this\.lines\)/m);
- const rows=sourceTextBetween("if (part === 'notice')", ".id('chat.history.more')");
- assert.match(rows,/if \(this\.feed\.error/);
+ const rows=sourceTextBetween('@LocalBuilder transcriptNoticeSlot()', ".id('chat.history.more')");
+ assert.match(rows,/if \(\(this\.feed\.error/);
  assert.match(rows,/if \(this\.model\.hasMoreMessages \|\| this\.feed\.nextCursor\) Row/);
 });
 

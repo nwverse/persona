@@ -132,6 +132,8 @@ export class ConversationTranscriptReading {
   private readingFetching: boolean = false;
   @Trace readingLoading: boolean = false;
   readingMotion: number = 0;
+  // A pending send yields to a new gesture, not to momentum left over from an earlier one.
+  sendAnchorMotion: number = 0;
   private typeChange: number = 0;
   private tailPosition: ReadingTailPosition | undefined;
   private measuredRows: Map<number, MeasuredReadingRow> = new Map();
@@ -154,6 +156,7 @@ export class ConversationTranscriptReading {
   @Trace firstVisibleIndex: number = 0;
   lastVisibleIndex: number = -1;
   searchedHit: string = '';
+  failedHit: string = '';
   seekingHit: string = '';
   searchHighlightTimer: number = -1;
   @Trace highlightedLine: string = '';
@@ -224,20 +227,24 @@ export class ConversationTranscriptReading {
     this.searchHighlightTimer = -1; this.highlightedLine = '';
   }
   private async seekSearchHit(key:string): Promise<void> {
-    if (this.seekingHit === key) return;
-    this.lastManualAnchor = undefined;
+    if (this.seekingHit === key || this.failedHit === key) return;
     const owner = this.model, source = this.decisionTool, epoch = this.readingEpoch, motion = this.readingMotion;
     let hit = this.searchHitId;
     const current = (): boolean => this.active && this.model === owner && this.seekingHit === key &&
       epoch === this.readingEpoch && this.hitScope() === key && this.readingMotion === motion;
-    this.seekingHit = key;
+    // A failed page is not the end of history. Layout callbacks must wait for Retry.
+    const fail = (): void => {
+      if (current()) { this.failedHit = key; this.readingFailed = true; }
+    };
+    this.failedHit = ''; this.seekingHit = key;
     try {
       for (let page = 0; page <= 6 && current(); page++) {
         if (source !== undefined) hit = owner.decisionSourceMessage(source);
         const index = hit ? this.findSearchLine(hit) : -1;
         if (index >= 0) {
           const line = this.lines[index];
-          this.readingRestoring = false;
+          this.lastManualAnchor = undefined;
+          this.readingRestoring = false; this.readingFailed = false; this.searchedHit = key;
           this.getUIContext().postFrameCallback(new ConversationFrame((): void => {
             if (!this.active || this.model !== owner || epoch !== this.readingEpoch || this.hitScope() !== key || this.readingMotion !== motion) return;
             const visible = this.findSearchLine(hit);
@@ -249,17 +256,23 @@ export class ConversationTranscriptReading {
           }));
           return;
         }
-        if (source === '' || page === 6 || !owner.hasMoreMessages || !owner.connected || !await owner.loadOlder()) break;
+        if (source === '' || page === 6 || !owner.hasMoreMessages) break;
+        if (!owner.connected || !await owner.loadOlder()) {
+          fail();
+          return;
+        }
         if (current()) this.syncTimeline();
       }
-    } catch (_) { /* Leave this conversation readable when more history is unavailable. */ } finally {
-      if (current() && source !== undefined && (!hit || this.findSearchLine(hit) < 0)) {
+      if (!current()) return;
+      this.searchedHit = key;
+      if (source !== undefined) {
+        this.lastManualAnchor = undefined; this.readingFailed = false;
         this.scroller.scrollEdge(Edge.Bottom); this.atEnd = true; this.readingRestoring = false;
-      }
-      if (this.seekingHit === key) {
-        this.seekingHit = ''; this.searchedHit = key;
-        if (this.readingRestoring && this.findSearchLine(hit) < 0) this.scheduleReading();
-      }
+      } else if (this.readingRestoring) this.scheduleReading();
+    } catch (_) {
+      fail();
+    } finally {
+      if (this.seekingHit === key) this.seekingHit = '';
     }
   }
   // The feed notice and Load more rows are always in the list, empty when unused. A notice or the control coming and
@@ -275,7 +288,7 @@ export class ConversationTranscriptReading {
     this.manuallyReading = false; this.selectedReadingLine = ''; this.lastManualAnchor = undefined;
     if (this.resumeHistory) this.releaseHistoryRendering();
     const epoch = ++this.readingEpoch;
-    this.readingKey = key;
+    this.readingKey = key; this.failedHit = '';
     this.inspectionRevision++; this.inspectingWork = false; this.readingPlan = ''; this.beforePlan = '';
     this.followEpoch = -1; this.userScrolling = false; this.scrollingByHand = false; this.unseenLatest = false; this.tailMarker = '';
     const position = this.takeReturnAnchor();
@@ -305,6 +318,7 @@ export class ConversationTranscriptReading {
     else this.followReading();
   }
   retryReading(): void {
+    this.failedHit = '';
     if (!this.readingAnchorReady) { this.readingKey = ''; this.syncReading(); }
     else { this.readingCursors.clear(); this.readingFailed = false; this.scheduleReading(); }
   }
@@ -461,8 +475,10 @@ export class ConversationTranscriptReading {
       if (this.scrollingByHand) this.lastManualAnchor = this.atEnd ? undefined : { id: line.readingId, offset: rectangle.y, atEnd: false };
     } catch (_) {}
   }
+  startScroll(): void { this.sendAnchorMotion++; }
   private trackScrollMotion(offset: number, source: ScrollSource): void {
     if (!offset || source === ScrollSource.SCROLLER || source === ScrollSource.SCROLLER_ANIMATION || source === ScrollSource.EDGE_EFFECT) return;
+    if (offset < 0 || (source !== ScrollSource.FLING && source !== ScrollSource.SCROLL_BAR_FLING)) this.sendAnchorMotion++;
     if (source === ScrollSource.DRAG && (this.fieldFocused || (this.environment?.keyboardHeightPx || 0) > 0) && !this.draftEditorOpen) {
       this.stopEditing();
     }
@@ -478,7 +494,7 @@ export class ConversationTranscriptReading {
   private cancelReadingRestore(): void {
     this.readingRestoring = false;
     this.readingAnchorReady = true;
-    this.readingFailed = false;
+    this.readingFailed = false; this.failedHit = '';
     if (this.searchHitId || this.decisionTool !== undefined) this.searchedHit = this.hitScope();
   }
   sampleDragAnchor(): void {
@@ -852,6 +868,7 @@ export class ConversationTranscriptReading {
     this.cancelReadingRestore();
     this.relationAnchor = undefined;
     if (this.readingHeader && this.headerOwner) this.readingHeader.overlay(this.headerOwner,'jump',false);
+    this.sendAnchorMotion++;
     this.readingMotion++; this.inspectionRevision++; this.inspectingWork = false; this.userScrolling = false;
     this.tailPosition = undefined; this.scrollingByHand = false; this.lastManualAnchor = undefined; this.jumpAvailable = false;
     if (this.anchor) this.anchor.atEnd = true;
