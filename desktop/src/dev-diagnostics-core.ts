@@ -34,22 +34,31 @@ export interface ProcessMetric {
   memory: { workingSetSize: number };
 }
 
+function finiteNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
 /** A minute's line: each process type's count, CPU percent, idle wakeups a second and memory (MB), summed. */
 export function metricsFields(metrics: readonly ProcessMetric[], onBattery: boolean): Record<string, unknown> {
-  const by: Record<string, { n: number; cpu: number; wakeups: number; memory_mb: number }> = {};
+  const by = new Map<string, { n: number; cpu: number; wakeups: number; memory_mb: number }>();
   for (const m of metrics) {
-    const t = (by[word(m.type)] ??= { n: 0, cpu: 0, wakeups: 0, memory_mb: 0 });
+    const key = word(m.type);
+    let t = by.get(key);
+    if (!t) {
+      t = { n: 0, cpu: 0, wakeups: 0, memory_mb: 0 };
+      by.set(key, t);
+    }
     t.n += 1;
-    t.cpu += m.cpu.percentCPUUsage || 0;
-    t.wakeups += m.cpu.idleWakeupsPerSecond || 0;
-    t.memory_mb += (m.memory.workingSetSize || 0) / 1024;
+    t.cpu += finiteNumber(m.cpu?.percentCPUUsage);
+    t.wakeups += finiteNumber(m.cpu?.idleWakeupsPerSecond);
+    t.memory_mb += finiteNumber(m.memory?.workingSetSize) / 1024;
   }
-  for (const t of Object.values(by)) {
+  for (const t of by.values()) {
     t.cpu = Math.round(t.cpu * 10) / 10;
     t.wakeups = Math.round(t.wakeups);
     t.memory_mb = Math.round(t.memory_mb);
   }
-  return { processes: by, on_battery: onBattery };
+  return { processes: Object.fromEntries(by), on_battery: onBattery };
 }
 
 /** Only the hub's page may turn it on or read it: its window's main frame, on an http(s) address (the local setup and
@@ -76,7 +85,12 @@ export class ShellDiagnostics {
 
   /** One line of `kind`. Never throws: a failed write is dropped. */
   note(kind: string, fields: Record<string, unknown> = {}): Promise<void> {
-    const text = line(this.now(), kind, fields) + "\n";
+    let text: string;
+    try {
+      text = line(this.now(), kind, fields) + "\n";
+    } catch {
+      return this.writing;
+    }
     const bytes = Buffer.byteLength(text, "utf8");
     this.writing = this.writing.then(async () => {
       const size = await this.files.size(CURRENT);
@@ -89,8 +103,9 @@ export class ShellDiagnostics {
   /** Every kept line, oldest first. */
   read(): Promise<string[]> {
     const reading = this.writing.then(async () => {
-      const text = (await this.files.read(PREVIOUS).catch(() => "")) + (await this.files.read(CURRENT).catch(() => ""));
-      return text.split("\n").filter(Boolean);
+      const previous = await this.files.read(PREVIOUS).catch(() => "");
+      const current = await this.files.read(CURRENT).catch(() => "");
+      return [...previous.split("\n"), ...current.split("\n")].filter(Boolean);
     });
     this.writing = reading.then(() => {}, () => {});
     return reading;
