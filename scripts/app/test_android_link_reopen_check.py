@@ -51,6 +51,45 @@ class DeviceTimeoutTest(unittest.TestCase):
                 check.Device("fixture").tap({"bounds": (0, 0, 10, 10)})
         self.assertEqual(adb.call_args.kwargs["timeout"], 20)
 
+    def test_wait_accepts_ready_result_at_deadline_and_retries_transient_ui_dumps(self):
+        with self.subTest("ready_at_deadline"):
+            clock = 10.0
+
+            def adb_reaching_deadline(command, **kwargs):
+                nonlocal clock
+                clock = 11.0
+                return subprocess.CompletedProcess(command, 0, DUMP)
+
+            with patch.object(check.subprocess, "run", side_effect=adb_reaching_deadline), \
+                    patch.object(check.time, "monotonic", side_effect=lambda: clock):
+                result = check.Device("fixture").wait(check.page_state, "page A", timeout=1.0)
+            self.assertEqual(result, ("a", 7, 1))
+
+        with self.subTest("transient_ui_dumps"):
+            clock = 10.0
+
+            def advance(seconds):
+                nonlocal clock
+                clock += seconds
+
+            replies = [
+                subprocess.CompletedProcess([], 0, "ERROR: could not get idle state.\n"),
+                subprocess.CompletedProcess([], 0, "<?xml version='1.0'?><hierarchy><node"),
+                subprocess.CompletedProcess([], 0, DUMP),
+            ]
+            seen = []
+
+            def ready(nodes):
+                seen.append(len(nodes))
+                return check.page_state(nodes)
+
+            with patch.object(check.subprocess, "run", side_effect=replies), \
+                    patch.object(check.time, "monotonic", side_effect=lambda: clock), \
+                    patch.object(check.time, "sleep", side_effect=advance):
+                result = check.Device("fixture").wait(ready, "page A", timeout=2.0)
+            self.assertEqual(result, ("a", 7, 1))
+            self.assertEqual(seen, [3])
+
 
 class ServerTest(unittest.TestCase):
     def setUp(self):
