@@ -51,6 +51,8 @@ type codexRegistry struct {
 	foundHomes         []string        // non-default homes observed in live codex processes, including blocked ones
 	liveHomeProcs      map[string]int  // canonical home → running codex process count from latest scan
 	claudeIDs          map[string]bool
+	writerScan         uint64
+	writers            codexWriterSnapshot
 	liveRollouts       map[string]string          // rollout id → what holds it open (codexHolder)
 	liveEndpoints      map[string]string          // rollout id → resolved shared endpoint when held by a --listen app-server
 	liveCanQuit        map[string]bool            // rollout id → standalone CLI in a safe-quit terminal
@@ -410,6 +412,8 @@ func (n *Node) discoverCodex() {
 		r.mu.Unlock()
 		return
 	}
+	r.writerScan++
+	writerScan := r.writerScan
 	scan, checked := r.scan, r.checked
 	r.mu.Unlock()
 	// The TUI's environment identifies the pane's home before any rollout or
@@ -473,22 +477,15 @@ func (n *Node) discoverCodex() {
 			}
 		}
 	}
-	r.mu.Lock()
-	r.byPane = byPane
-	r.byPanePID = byPanePID
-	r.byPanePIDStart = byPanePIDStart
-	r.liveHomeProcs = liveHomeProcs
-	for _, h := range scannedHomes {
-		if !slices.Contains(r.foundHomes, h) {
-			r.foundHomes = append(r.foundHomes, h)
-		}
-	}
-	r.mu.Unlock()
 	claudeIDs := map[string]bool{}
 	for _, path := range n.globProjects("*", "*.jsonl") {
 		claudeIDs[strings.TrimSuffix(filepath.Base(path), ".jsonl")] = true
 	}
 	r.mu.Lock()
+	if writerScan != r.writerScan {
+		r.mu.Unlock()
+		return
+	}
 	r.claudeIDs = claudeIDs
 	r.mu.Unlock()
 	changed := false
@@ -496,16 +493,24 @@ func (n *Node) discoverCodex() {
 	liveEndpoints := map[string]string{}
 	liveCanQuit := map[string]bool{}
 	stdioHomes := map[string]bool{}
+	desktopHomes := map[string]bool{}
 	for _, p := range found {
 		if n.herdrSessionBlocked(p.herdrSession) {
 			continue
 		}
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
-		if home != "" && !n.codexDirBlocked(home) && !n.codexTemporaryHome(home) && p.endpoint == "stdio://" {
-			stdioHomes[home] = true
+		if home != "" && !n.codexDirBlocked(home) && !n.codexTemporaryHome(home) {
+			if p.endpoint == "stdio://" {
+				stdioHomes[home] = true
+			}
+			if p.desktop {
+				desktopHomes[home] = true
+			}
 		}
 	}
-	for pid, paths := range openCodexRollouts(found) {
+	rollouts, filesComplete := scanOpenRollouts(found)
+	complete = complete && filesComplete
+	for pid, paths := range rollouts {
 		for _, p := range found {
 			if p.pid != pid {
 				continue
@@ -547,12 +552,30 @@ func (n *Node) discoverCodex() {
 		}
 	}
 	r.mu.Lock()
-	r.liveRollouts = liveRollouts
-	r.liveEndpoints = liveEndpoints
-	r.liveCanQuit = liveCanQuit
+	if !r.publishWritersLocked(writerScan, complete, liveRollouts, liveEndpoints, liveCanQuit) {
+		r.mu.Unlock()
+		return
+	}
+	if !complete {
+		// Retain conflict evidence only. Do not restore a stale pane binding.
+		maps.Copy(stdioHomes, r.stdioHomes)
+		maps.Copy(desktopHomes, r.desktopHomes)
+		for h, count := range r.liveHomeProcs {
+			liveHomeProcs[h] = max(liveHomeProcs[h], count)
+		}
+	}
+	r.byPane = byPane
+	r.byPanePID = byPanePID
+	r.byPanePIDStart = byPanePIDStart
+	r.liveHomeProcs = liveHomeProcs
+	for _, h := range scannedHomes {
+		if !slices.Contains(r.foundHomes, h) {
+			r.foundHomes = append(r.foundHomes, h)
+		}
+	}
 	r.stdioHomes = stdioHomes
+	r.desktopHomes = desktopHomes
 	r.mu.Unlock()
-	desktopHomes := map[string]bool{}
 	for _, p := range found {
 		if n.herdrSessionBlocked(p.herdrSession) {
 			continue
@@ -560,9 +583,6 @@ func (n *Node) discoverCodex() {
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
 		if home == "" || n.codexDirBlocked(home) || n.codexTemporaryHome(home) {
 			continue
-		}
-		if p.desktop {
-			desktopHomes[home] = true
 		}
 		r.mu.Lock()
 		if !n.codexDirBlockedLocked(home) {
@@ -582,9 +602,6 @@ func (n *Node) discoverCodex() {
 		}
 		r.mu.Unlock()
 	}
-	r.mu.Lock()
-	r.desktopHomes = desktopHomes
-	r.mu.Unlock()
 	if n.pruneStaleCodexHomes(time.Now(), complete) {
 		changed = true
 	}
@@ -848,6 +865,7 @@ func (n *Node) codexSharedReadOnlyReason(home, endpoint string) string {
 // row's decoration (ultracodeRow) also resolved the data directory and rebuilt that name. The lookup results live for
 // one pass, with node caches for existence checks and directory names when polling. A nil pass looks everything up each time.
 type codexListPass struct {
+	writers          *codexWriterSnapshot
 	unavailable      map[string]bool             // previously observed rows whose filesystem is unavailable on this pass
 	unavailableHomes map[string]bool             // Codex homes whose index or filesystem reads were unavailable on this pass
 	refreshingHomes  map[string]bool             // homes where a rollout lookup may have used a completed snapshot
@@ -1367,6 +1385,8 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 	for k, v := range n.codices.threads {
 		sources[k] = v
 	}
+	writers := n.codices.writers
+	pass.writers = &writers
 	liveRollouts := make(map[string]string, len(n.codices.liveRollouts))
 	for k, v := range n.codices.liveRollouts {
 		liveRollouts[k] = v
