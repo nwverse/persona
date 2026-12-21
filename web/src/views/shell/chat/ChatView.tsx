@@ -350,6 +350,8 @@ const VirtualTranscriptRows = lazy(() => import("../../chat/virtual/VirtualTrans
 // Below this many transcript rows every row is drawn in flow; from here on the virtualizer mounts and unmounts rows
 // by viewport (desktop and touch alike). The chunk is fetched the first time a transcript crosses this.
 export const VIRTUAL_TRANSCRIPT_MIN_ROWS = 24;
+/** How long after the reader's own wheel, touch or key a scroll still counts as the reader's (#36511). */
+const READER_SCROLL_MS = 1_000;
 
 /** Transcript rows in normal flex flow: short conversations, and the fallback shown for the frame the virtualizer chunk
  *  is loading. */
@@ -2195,6 +2197,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [holdLanding, restoreReadingAnchor, setScrollTop, sessionKey]);
   const [topOverlayEl, setTopOverlayEl] = useState<HTMLDivElement | null>(null);
   const autoEarlierCountRef = useRef(0);
+  // When the reader last scrolled by hand (a wheel, a finger, a key): only that re-arms the automatic earlier pages
+  // below. The scroll that keeps the reader's place after a page lands is not the reader's (#36511).
+  const readerScrolledAt = useRef(0);
   const [autoEarlierExhausted, setAutoEarlierExhausted] = useState(false);
   useEffect(() => {
     autoEarlierCountRef.current = 0;
@@ -2276,6 +2281,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (!sc) return;
     const size = () => ({ scrollHeight: sc.scrollHeight, clientHeight: sc.clientHeight });
     const userScrolls = (leaving: boolean, movement: number | KeyboardEvent) => {
+      readerScrolledAt.current = Date.now();
       const wasJump = scrollMode.current === "jumping_to_end";
       cancelNavigation();
       if (leaving || wasJump) follow(false);
@@ -2483,8 +2489,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     // from the rows each virtualizer commit mounts (`captureVirtualAnchor`), since this event can precede them.
     if (!virtualRef.current && (delta || scrollMode.current !== "reading" || !readingAnchor.current?.block)) captureReadingAnchor(el);
     syncCollapseEarlierPill();
-    if (el.scrollTop >= 300 && autoEarlierCountRef.current > 0) autoEarlierCountRef.current = 0;
-    loadEarlierNearTop(delta < 0);
+    // Away from the top by the reader's own hand, the automatic pages may fill again; the scroll that keeps the
+    // reader's place after an earlier page lands goes past 300 too, and re-armed them forever (#36511).
+    const byReader = dragging.current || touchScrolling.current || Date.now() - readerScrolledAt.current < READER_SCROLL_MS;
+    if (byReader && el.scrollTop >= 300 && autoEarlierCountRef.current > 0) autoEarlierCountRef.current = 0;
+    loadEarlierNearTop(byReader && delta < 0);
   };
 
   const toEnd = useCallback(() => {
@@ -2995,11 +3004,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // Ctrl/⌘+Enter in the box: the queue panel's Send now (QueuePanel.tsx), after the message is queued
   const sendQueueNow = useCallback(async () => {
     try {
-      await api(`${sessionPath(mid, sid)}/queue/send-now`, { method: "POST", json: {} });
+      const { sendQueuedNow } = await import("../../chat/queue-send-now");
+      await sendQueuedNow(mid, sid, session?.manager);
     } catch (e) {
       toast(t("chat-chatview.send_now_failed", { error: errorText(e) }), "error");
     }
-  }, [mid, sid]);
+  }, [mid, sid, session?.manager]);
   // Once the hub says the turn is over, four kinds of background work draw the last exchange finished (its work folded,
   // any run's card inside it) instead of keeping the turn's "Working…" clock going: first a workflow (#3434), then
   // background subagents (#5030), commands that only wait (#6045), and finally a real background command or Monitor

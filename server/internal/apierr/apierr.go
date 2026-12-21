@@ -817,6 +817,8 @@ var rpcFailureKeys = map[string]string{
 	proto.CodeAgyStartTimeout:   "rpc-errors.agy_start_timeout",
 	proto.CodeAgyIncompatible:   "rpc-errors.agy_incompatible",
 	proto.CodeAgyMCPUnavailable: "rpc-errors.agy_mcp_unavailable",
+	// Per-session Antigravity role overrides are checked before the prompt.
+	proto.CodeOrchestratorOverrideUnsupported: "rpc-errors.orchestrator_override_unsupported",
 	// Exclusive task workspace concurrency refusals (#21106)
 	proto.CodeWorkspaceStartInFlight: "rpc-errors.workspace_start_in_flight",
 	proto.CodeWorkspaceSessionActive: "rpc-errors.workspace_session_active",
@@ -1150,6 +1152,7 @@ func otherEngineNames(available any, refused string) []string {
 // screen the node could not read before typing (screen_unreadable, #17057); specific refusals that carry their own
 // recovery instructions (a cut dialog, a botmux probe failure) omit reason and keep their own words.
 var notDeliveredKeys = map[string]string{
+	"agy_eligibility":   "rpc-errors.agy_eligibility",
 	"terminal_refused":  "rpc-errors.not_delivered",
 	"terminal_finished": "rpc-errors.not_delivered_finished",
 	"screen_unreadable": "rpc-errors.not_delivered_screen_unreadable",
@@ -1364,6 +1367,8 @@ var wordedWithoutAction = map[string]bool{
 	proto.CodeCodexInvalidConfigModel: true,
 	proto.CodeClaudeNotLoggedIn:       true,
 	proto.CodeAgyNotLoggedIn:          true,
+	// Resolve the role mismatch in the chat or in Antigravity settings.
+	proto.CodeOrchestratorOverrideUnsupported: true,
 	// Post-dispatch agy registration timeout (#24107): the hub words the accurate sentence (with last_error when the
 	// bridge has a reason); the recovery is the task's retry / launcher switch, not a structured HTTP action.
 	proto.CodeAgyStartTimeout: true,
@@ -1464,6 +1469,7 @@ func Sentence(l i18n.Lang, code string, data map[string]any) string {
 	switch code {
 	case "readonly_unsupported", proto.CodeDirectoryUntypable, proto.CodeDirectoryMissing, proto.CodeDirectoryUnavailable, "omp_options", proto.CodeAgyCompanionOffline,
 		proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout, proto.CodeAgyIncompatible,
+		proto.CodeOrchestratorOverrideUnsupported,
 		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive: // refusal needs no request parameters
 		return i18n.T(l, rpcFailureKeys[code])
 	}

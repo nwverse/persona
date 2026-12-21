@@ -779,6 +779,16 @@ size. Every build prints each language's count (#7418; before, a build under its
 see them was a scratch build with the constant at 1 B). While the PR waits, `main` may raise the budget for its own
 changes: merge it, keep its note, and append yours with a new pair.
 
+## An automatic pager needs a stop that its own scrolling cannot reset (#36511)
+
+- The chat pages older history by itself while the top is in reach, at most `MAX_AUTO_EARLIER_FILLS` in a row. The scroll that keeps the reader's place after a page lands is a scroll too: counted as the reader's (any `scrollTop >= 300`, any upward delta), it re-armed the pager forever, and a page that came back with nothing new while it said more was left was asked for again at the same cursor. In production that was the same 703-byte page every few hundred milliseconds, and the chat redrawing each time. Re-arm only on the reader's own wheel, touch, key or scrollbar drag, and don't ask again for a cursor that brought nothing.
+
+## A merge that changes nothing returns what it was given (#36534)
+
+- `mergeItems` built a new array on every call, so a batch that only repeated what the chat had still gave React new items. Every line was then recomputed, every effect keyed on the items ran again, and the scroll effect read `scrollHeight` (a forced page layout). In production, after a switch into some chats, the page did this eight to ten times a second for over a minute: React's scheduler ran each round, with no input, request or socket message behind it.
+- A merge keeps an unchanged item's object and returns `have` when nothing changed (`stabilizeById` in `lib/stable-lines.ts`), so the same batch merged again is dropped before any render. Any loop that repeats such a batch then ends by itself.
+- An effect that runs on every items change must stay cheap. `restoreOutbox` read every localStorage key on each update; it now reads them only when the kept copies, the store's list or the sends in flight changed. Another tab's writes reach the page as `storage` events.
+
 ## A new top-level function moves the first screen by more than its own bytes (#36378)
 
 - The minifier names a chunk's top-level bindings in order. One more top-level function (a helper, a new hook module) renames everything after it in `app-first`, and the first screen's brotli count moves with the renames. #36378's few dozen lines measured +179, +295, +307 and +369 B for ja depending on how they were arranged, and inlining its hook into ChatView came out larger than keeping it in a module of its own. A helper used by only one function costs less nested inside it.
@@ -1764,6 +1774,7 @@ Nothing may float under a page's header assuming its height: the connection-stat
 - A `useLayoutEffect` with no dependencies that reads a box (`offsetWidth`, `getBoundingClientRect`) makes the browser lay out the whole page every time its component renders, at whatever one layout of the page costs: 24–48 ms in production profiles of a heavy page. Three of them sat in components that render on every push and click (`SegmentedTrack` in the sidebar, the sidebar's `useReorderGlide` while the pointer is in it, ChatView's flow-row preview). Together with the composer they made about 11 forced layouts per chat switch, about 0.34 s.
 - Read a box when what it depends on changes. Compare something that reads no layout first (which element is chosen, which rows are mounted). Leave size changes to a `ResizeObserver`, whose callbacks come after layout. Or note the box after the next paint (`requestAnimationFrame`, then `setTimeout(…, 0)`), when layout is already clean.
 - Count forced layouts with a CDP trace (`devtools.timeline`): the forced ones are the `Layout` events inside a script event (`FunctionCall`, `RunMicrotasks`, `EventDispatch`, `TimerFire`, `FireAnimationFrame`).
+- The first forced layout of a commit only does the frame's own layout early; the ones read after a write cost extra. Taking away a read that comes first hands its cost to the next read in the commit (#36404 measured that in the sidebar), so a commit saves only once none of its reads follows a write. The mock hub's later layouts cost about 1 ms where production's cost 24–48 ms, so it shows the count, not the time (#36422 opened the comment bar with one layout instead of two).
 
 ## A 14 px mark slid ⓘ under Interrupt only in English (2026-11-06, #3428)
 

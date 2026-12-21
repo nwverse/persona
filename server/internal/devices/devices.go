@@ -40,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/spendcap"
+	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -62,6 +63,14 @@ type Store interface {
 type nodeStateStore interface {
 	PutNodeSession(ctx context.Context, machine, id string, s db.NodeSession) error
 	NodeSessions(ctx context.Context, machine string) (map[string]db.NodeSession, error)
+}
+
+func (d *Devices) spoolDedupeStore() spoolDedupeStore {
+	if d != nil {
+		st, _ := d.opts.Store.(spoolDedupeStore)
+		return st
+	}
+	return nil
 }
 
 // Options are what Devices needs from the manager it runs in.
@@ -179,6 +188,10 @@ type Options struct {
 	SideEffectGate *rpc.SideEffectGate
 	// OnStaleManagerEpoch is called when a node rejects an RPC with CodeStaleManagerEpoch.
 	OnStaleManagerEpoch func()
+	// StopLossSnapshot supplies the authoritative stop-loss snapshot included in state.load replies.
+	StopLossSnapshot func(ctx context.Context) (proto.StopLossSnapshot, error)
+	// StopLossCheck evaluates active stop-loss directives before replaying held messages or held starts.
+	StopLossCheck func(ctx context.Context, target stoploss.Target) stoploss.Decision
 }
 
 // Devices is every computer the manager carries.
@@ -227,6 +240,8 @@ type Devices struct {
 	// orcaChats: the machines the user turned "Start new Agents as Orca chats" on for (orca_chat_starts.go).
 	orcaChats       orcaChatSwitches
 	links           linkSet
+	revoked         revokedBook      // compromised-node revocation blacklist (revoke.go)
+	centerStreams   centerStreamBook // active center-relayed node streams (relay.go, revoke.go)
 	shareSecretOnce sync.Once
 	shareSecret     *secretkey.Box
 	stopping        atomic.Bool
@@ -394,6 +409,7 @@ func (d *Devices) Configure(cfg devicewire.Config) {
 	wasMember := d.cfg.Mesh != nil && d.cfg.Mesh.Member
 	old := d.cfg
 	d.cfg, d.got = cfg, true
+	revChanged, revAny := d.swapRevokedSetsLocked(cfg.RevokedMachines, cfg.RevokedNodeUIDs)
 	ctx := d.ctx
 	if d.cfgChanged != nil {
 		close(d.cfgChanged)
@@ -402,6 +418,7 @@ func (d *Devices) Configure(cfg devicewire.Config) {
 	d.mu.Unlock()
 	d.keepOwnListLocked() // in manager.json, for a start without the hub (ownlist.go)
 	d.ownMu.Unlock()
+	d.finishRevokedConfig(revChanged, revAny)
 	if first {
 		close(d.gotCh) // Run starts them, if it is not running yet
 	}
@@ -745,6 +762,7 @@ func (d *Devices) BusUp() {
 		list := slices.Clone(m.sessions)
 		has := m.online || m.warmLocked(time.Now()) || len(list) > 0
 		unknown := list == nil && !m.sessionsListed
+		complete := m.currentConnectionListCompleteLocked(time.Now())
 		m.mu.Unlock()
 		if unknown {
 			// No snapshot has arrived on the current connection: nil is unknown, not an empty snapshot.
@@ -755,7 +773,7 @@ func (d *Devices) BusUp() {
 			if list == nil {
 				list = []proto.Session{}
 			}
-			d.forward(m.cfg.ID, "sessions.changed", map[string]any{"sessions": list})
+			d.forward(m.cfg.ID, "sessions.changed", sessionEventPayload(list, complete))
 		}
 	}
 }
@@ -1130,7 +1148,13 @@ func (d *Devices) summaryOf(m *Machine) Summary {
 		GoalSync:       m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.GoalSync)}
 	m.mu.Unlock()
 	s.Reachable = m.reachable()
+	s.HubOwn = d.hubOwn(m)
 	return s
+}
+
+// hubOwn: one of m's paths is a local entry (Summary.HubOwn).
+func (d *Devices) hubOwn(m *Machine) bool {
+	return slices.ContainsFunc(d.pathsOf(m), func(p *nodePath) bool { return p.via == "local" })
 }
 
 // Summary is List's entry for the machine id names (an entry another one absorbed: that one's), false when List has
@@ -1237,6 +1261,11 @@ type Summary struct {
 	RepoAdapters      bool // the online node advertised a local repository adapter
 	TodoCreationID    bool
 	GoalSync          bool
+	// HubOwn: one of the computer's paths is a local entry, so it is the hub's own computer, whatever kind the entry
+	// it is listed under has. A link entry whose node reports the local node's machine_uid is merged into the same
+	// computer ("Multiple paths to one computer", docs/server/mesh.md), and is listed under its kind when hub.json
+	// names it first (#36529).
+	HubOwn bool
 }
 
 // Shown is how a machine's sessions are shown now, for a reader that takes them as the computer's word (the assistant's
@@ -1244,8 +1273,11 @@ type Summary struct {
 // given on this connection is not known, as report has it). Until: until when the machine is shown as before while
 // its node is away (the reconnect grace, a warm start after a restart, a resident's reload); zero when it is not.
 type Shown struct {
-	Listed bool
-	Until  time.Time
+	// Generation is an opaque, process-local identity. It changes when a
+	// new connection takes over even if the wall clock has not advanced.
+	Generation *byte `json:"-"`
+	Listed     bool
+	Until      time.Time
 }
 
 // Shown is machine id's Shown; false when there is no such machine.
@@ -1257,7 +1289,7 @@ func (d *Devices) Shown(id string) (Shown, bool) {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := Shown{Listed: m.sessions != nil || m.sessionsListed}
+	s := Shown{Listed: m.sessions != nil || m.sessionsListed, Generation: m.sessionGeneration}
 	if m.warmLocked(now) {
 		s.Until = m.warmUntil
 	}

@@ -1240,6 +1240,26 @@ func TestEnforcedReadonlyAgyResolutionAndRefusal(t *testing.T) {
 		}
 	})
 
+	t.Run("companion agy without EnforceReadonly refuses FailClosedReadonly", func(t *testing.T) {
+		c, h := newRoleLaunchComponent(t,
+			proto.Launcher{Name: "agy", Agent: "agy", Source: "agy", EnforceReadonly: false},
+		)
+		h.settings.collaborationRoles = false
+		putRoleLaunchProfile(t, h, map[string]ModelTier{"light": {Launcher: "agy"}})
+
+		_, _, err := c.ResolveLaunch(t.Context(), LaunchResolveReq{
+			Draft:              assistantwire.LaunchDraftInput{Machine: "box", Preset: "light", Capability: "readonly"},
+			DraftFn:            launchadapt.DraftFromAgentStart,
+			EntryPoint:         "agent_start",
+			DescribePreset:     true,
+			FailClosedReadonly: true,
+			Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		})
+		if !IsReadonlyRefusal(err) {
+			t.Fatalf("agy companion with EnforceReadonly=false must fail closed with readonly_unsupported, got %v", err)
+		}
+	})
+
 	t.Run("compatibleReadonlyTiers includes agy tier only when EnforceReadonly=true", func(t *testing.T) {
 		c, h := newRoleLaunchComponent(t,
 			proto.Launcher{Name: "agy", Agent: "agy", Source: "agy", EnforceReadonly: true},
@@ -1287,7 +1307,7 @@ func TestTaskSuccessorResolvesCurrentRole(t *testing.T) {
 				prev.Capability = "readonly"
 
 			}
-			got, _, err := c.ResolveTaskSuccessor(ctx, assistantwire.Device{ID: "box", Online: true, Reachable: true}, last, "todo", "", &prev)
+			got, _, err := c.ResolveTaskSuccessor(ctx, assistantwire.Device{ID: "box", Online: true, Reachable: true}, last, "todo", "", &prev, "", nil)
 			if tc.want == "" {
 				if err == nil {
 					t.Fatal("missing role accepted")
@@ -1325,7 +1345,7 @@ func TestTaskSuccessorPermissionIntent(t *testing.T) {
 			putRoleLaunchProfile(t, h, map[string]ModelTier{"builder": {Launcher: "claude", DisplayName: "Builder", PermissionMode: tc.preset}})
 			last := proto.Session{MachineID: "box", SessionID: "old", Agent: "claude", Launcher: "claude", Cwd: "/code/app", PermissionMode: tc.mode}
 			prev := assistantwire.ResolvedLaunchWire{Machine: "box", Todo: "todo", Preset: "builder", Runtime: "claude", Capability: tc.ceiling}
-			r, _, err := c.ResolveTaskSuccessor(t.Context(), assistantwire.Device{ID: "box", Online: true, Reachable: true}, last, "todo", "", &prev)
+			r, _, err := c.ResolveTaskSuccessor(t.Context(), assistantwire.Device{ID: "box", Online: true, Reachable: true}, last, "todo", "", &prev, "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1346,11 +1366,11 @@ func TestTaskSuccessorPreservesPlanAcrossCandidates(t *testing.T) {
 	last := proto.Session{MachineID: "box", SessionID: "old", Cwd: "/code/app", PermissionMode: "plan", Agent: "claude", Launcher: "claude"}
 	prev := assistantwire.ResolvedLaunchWire{Machine: "box", Todo: "todo", Preset: "builder", Runtime: "claude", Capability: "workspace"}
 	target := assistantwire.Device{ID: "box", Online: true, Reachable: true}
-	got, pick, err := c.ResolveTaskSuccessor(t.Context(), target, last, "todo", "", &prev)
+	got, pick, err := c.ResolveTaskSuccessor(t.Context(), target, last, "todo", "", &prev, "", nil)
 	if err != nil || got.Runtime != "claude" || got.Capability != "workspace" || got.LegacyMode != "plan" || pick == nil || pick.Candidate != 1 {
 		t.Fatalf("fallback: %+v, %+v, %v", got, pick, err)
 	}
-	if _, _, err := c.ResolveTaskSuccessor(t.Context(), target, last, "todo", "agy", &prev); err == nil {
+	if _, _, err := c.ResolveTaskSuccessor(t.Context(), target, last, "todo", "agy", &prev, "", nil); err == nil {
 		t.Fatal("substituted a different runtime or dropped the plan requirement")
 	}
 }

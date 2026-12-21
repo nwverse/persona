@@ -50,6 +50,7 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/spendcap"
+	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -395,6 +396,12 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		OnSessionUsage: func(ctx context.Context, machine wireids.MachineID, session wireids.SessionID, _ string, byModel map[string]proto.UsageCounts, incremental bool) {
 			budgetRuntime(svc).RecordSessionUsage(ctx, machine, session, byModel, incremental)
 		},
+		StopLossSnapshot: func(ctx context.Context) (proto.StopLossSnapshot, error) {
+			return stopLossCtrl(svc).Hydrate(ctx)
+		},
+		StopLossCheck: func(ctx context.Context, target stoploss.Target) stoploss.Decision {
+			return evalStopLossTarget(svc, ctx, target)
+		},
 		Logf:         log.New(stderr, "devices: ", log.LstdFlags).Printf,
 		ProjectState: func(st devicewire.States) devicewire.States { return svc.logicalHistory().LogicalProjectStates(st) },
 		Answer: func(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
@@ -472,6 +479,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		HealthCatalogDir: filepath.Join(home, "health-assets", "catalog")})
 	// Bind document delivery before exposing the service to requests or reconnects.
 	svc.initSpaceDocs(ctx)
+	_ = stopLossCtrl(svc)
 	// The assistant's pages (Dashboards, #15017) are the built-in manager's: the hub relays the extensions' routes to
 	// the default manager, and no other has pages (views/pages_ui.go).
 	var pages extmgr.Pages
@@ -534,6 +542,16 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	svc.running.Store(&ctx)
 	svc.setWriterLeaseLostHandler(leaseSession.TriggerLost)
 	svc.writerLease.SetFence(leaseSession.Fence()) // its sends stop when the lease is no longer certainly its own
+	if gen, rerr := RestoreHandoverSnapshot(ctx, svc); rerr != nil {
+		logf("handover snapshot restore skipped: %v", rerr)
+	} else if gen > 0 {
+		logf("handover snapshot restored (generation %d)", gen)
+		if l := database.WriterLease(); l == nil || !l.Probation {
+			if cerr := ConfirmHandoverSnapshot(ctx, svc, gen); cerr != nil {
+				logf("handover snapshot confirm (generation %d): %v", gen, cerr)
+			}
+		}
+	}
 	// When the north star's recording began (northstar/north_star.go).
 	go svc.northStar().RecordingStarted(ctx)
 	if o.Ready != nil {
@@ -566,6 +584,11 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		}()
 	}
 	err = peers.Run(ctx, stop, func(ctx context.Context) error { return bh.Run(ctx, svc) })
+	snapCtx, snapCancel := context.WithTimeout(db.Control(context.Background()), defaultWriterLeaseReleaseTimeout)
+	if _, serr := CaptureHandoverSnapshot(snapCtx, svc); serr != nil {
+		logf("handover snapshot capture on stop: %v", serr)
+	}
+	snapCancel()
 	if developmentDone != nil {
 		if image := <-developmentDone; image != nil {
 			return image
