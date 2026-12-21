@@ -51,31 +51,14 @@ for flag in "${mock_flags[@]}"; do
 done
 
 targets() { hdc list targets | tr -d '\r'; }
-[[ $(targets) == '[Empty]' ]] || fail 'Refusing to run: expected hdc list targets to be [Empty]'
-if pgrep -f -- "$INSTANCE_PATH/$DEVICE_NAME" >/dev/null 2>&1; then
-  fail "Refusing to run: emulator instance '$DEVICE_NAME' is already running or starting"
-fi
-if [[ -z ${HDC_PORT:-} ]]; then
-  HDC_PORT=$(python3 -I - <<'PY'
-import socket, sys
-for port in range(15555, 16556):
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(('127.0.0.1', port))
-    except OSError:
-        continue
-    finally:
-        s.close()
-    print(port)
-    sys.exit(0)
-sys.exit('No free loopback HDC port found in 15555..16555')
-PY
-  )
-fi
-[[ $HDC_PORT =~ ^[1-9][0-9]{4}$ && $HDC_PORT -ge 10000 && $HDC_PORT -le 16555 ]] || fail 'HDC_PORT must be in 10000..16555'
-EXPECTED_TARGET="127.0.0.1:$HDC_PORT"
 cache="$HOME/.cache/codex-verify/harmony-mock-hub"
 mkdir -p "$cache"
+lock_dir="$cache/harness.lock"
+lock_owned=false
+if ! mkdir "$lock_dir" 2>/dev/null; then
+  fail 'Refusing to run: another mock hub harness holds the emulator lock'
+fi
+lock_owned=true
 run=$(mktemp -d "$cache/run.XXXXXX")
 mock_pid=''
 emulator_pid=''
@@ -112,13 +95,19 @@ cleanup() {
       sleep 1
     done
     if [[ -n $emulator_pid ]] && kill -0 "$emulator_pid" 2>/dev/null; then
-      kill "$emulator_pid" 2>/dev/null || true
-      wait "$emulator_pid" 2>/dev/null || true
-      sleep 1
+      kill -TERM "$emulator_pid" 2>/dev/null || true
+      local term_end=$((SECONDS + 5))
+      while (( SECONDS < term_end )) && kill -0 "$emulator_pid" 2>/dev/null; do sleep 1; done
+      if kill -0 "$emulator_pid" 2>/dev/null; then
+        kill -KILL "$emulator_pid" 2>/dev/null || true
+        sleep 1
+      fi
     fi
     if [[ -n $emulator_pid ]] && kill -0 "$emulator_pid" 2>/dev/null; then
       printf 'Emulator process %s did not exit during cleanup\n' "$emulator_pid" >&2
       status=1
+    elif [[ -n $emulator_pid ]]; then
+      wait "$emulator_pid" 2>/dev/null || true
     fi
     if [[ $(targets) == '[Empty]' ]]; then
       printf 'hdc list targets: [Empty]\n'
@@ -129,11 +118,38 @@ cleanup() {
   fi
   rm -f "$run/hub.log" "$run/before" "$run/after"
   rmdir "$run"
+  if $lock_owned; then
+    rmdir "$lock_dir" 2>/dev/null || true
+  fi
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
+
+[[ $(targets) == '[Empty]' ]] || fail 'Refusing to run: expected hdc list targets to be [Empty]'
+if pgrep -f -- "$INSTANCE_PATH/$DEVICE_NAME" >/dev/null 2>&1; then
+  fail "Refusing to run: emulator instance '$DEVICE_NAME' is already running or starting"
+fi
+if [[ -z ${HDC_PORT:-} ]]; then
+  HDC_PORT=$(python3 -I - <<'PY'
+import socket, sys
+for port in range(15555, 16556):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(('127.0.0.1', port))
+    except OSError:
+        continue
+    finally:
+        s.close()
+    print(port)
+    sys.exit(0)
+sys.exit('No free loopback HDC port found in 15555..16555')
+PY
+  )
+fi
+[[ $HDC_PORT =~ ^[1-9][0-9]{4}$ && $HDC_PORT -ge 10000 && $HDC_PORT -le 16555 ]] || fail 'HDC_PORT must be in 10000..16555'
+EXPECTED_TARGET="127.0.0.1:$HDC_PORT"
 
 # The mock's public example credential enables its otherwise optional /api/ gate.
 env -i PATH="$PATH" HOME="$HOME" PORT="$MOCK_HUB_PORT" MOCK_TASKS=1 MOCK_DEVICE_TOKEN=mock "${mock_flags[@]}" \
@@ -167,9 +183,14 @@ emulator_owned=true
 end=$((SECONDS + 180))
 while :; do
   (( SECONDS < end )) || fail 'Emulator boot timed out'
-  if ! kill -0 "$emulator_pid" 2>/dev/null; then
-    wait "$emulator_pid" 2>/dev/null || true
-    # Check whether launch exited early without bringing up our target; avoid stopping an unowned instance.
+  if [[ -n $emulator_pid ]] && ! kill -0 "$emulator_pid" 2>/dev/null; then
+    launch_rc=0
+    wait "$emulator_pid" 2>/dev/null || launch_rc=$?
+    emulator_pid=''
+    if (( launch_rc != 0 )); then
+      emulator_owned=false
+      fail "Emulator launcher exited with status $launch_rc"
+    fi
     if [[ $(targets) != *"$EXPECTED_TARGET"* ]]; then
       emulator_owned=false
       fail "Emulator exited before exposing owned target $EXPECTED_TARGET"
