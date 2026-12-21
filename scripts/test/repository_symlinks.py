@@ -71,11 +71,16 @@ def checkout_stand_ins(root):
 
 def _top_and_name(path):
     path = Path(os.path.abspath(path))
+    parent = Path(os.path.realpath(path.parent))
     try:
-        top = Path(os.fsdecode(_git(path.parent, "rev-parse", "--show-toplevel").strip()))
+        top = Path(os.path.realpath(os.fsdecode(_git(parent, "rev-parse", "--show-toplevel").strip())))
     except (subprocess.CalledProcessError, FileNotFoundError, NotADirectoryError):
         return None, None
-    return top, Path(os.path.relpath(path, top)).as_posix()
+    try:
+        rel = (parent / path.name).relative_to(top)
+    except ValueError:
+        return None, None
+    return top, rel.as_posix()
 
 
 def is_stand_in(path):
