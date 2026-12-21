@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
@@ -982,30 +983,8 @@ func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent) (ro
 	if err != nil {
 		return proto.Session{}, false, false, err
 	}
-	live := false
-	liveHasTerminal := false
-	for _, c := range list {
-		if !sessionNamesID(c, a.SessionID) {
-			continue
-		}
-		cLive := !(c.Archived || switchStopped(c))
-		cTerm := c.PaneID != "" || (c.Capabilities != nil && c.Capabilities.Terminal)
-		if !listed {
-			row = c
-			listed = true
-		}
-		if cLive {
-			if !live || (cTerm && !liveHasTerminal) {
-				row = c
-				liveHasTerminal = cTerm
-			}
-			live = true
-		}
-	}
-	if !listed {
-		return proto.Session{}, false, false, nil
-	}
-	return row, !live, true, nil
+	row, stopped, listed = taskapp.StopPresenceRow(list, a.SessionID, switchStopped)
+	return row, stopped, listed, nil
 }
 
 // sessionNamesID reports whether row is id or names id as another of its machine-known ids (proto.Session.Aliases).
@@ -1022,16 +1001,7 @@ func (s *Service) otherTodoOwnsNamedSession(ctx context.Context, a TodoAgent, to
 	if err != nil {
 		return false
 	}
-	ids := map[string]struct{}{a.SessionID: {}}
-	for _, c := range list {
-		if !sessionNamesID(c, a.SessionID) {
-			continue
-		}
-		ids[c.SessionID] = struct{}{}
-		for _, al := range c.Aliases() {
-			ids[al] = struct{}{}
-		}
-	}
+	ids := taskapp.SessionNames(list, a.SessionID)
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
 	for id := range ids {
@@ -1049,23 +1019,7 @@ func (s *Service) todoAgentConfirmedMissing(ctx context.Context, a TodoAgent) bo
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	err := s.call(cctx, a.MachineID, "session.info", map[string]any{"session_id": a.SessionID}, nil)
-	return sessionConfirmedMissing(err)
-}
-
-// sessionConfirmedMissing reports whether err is a node's authoritative confirmation that a session does not exist.
-func sessionConfirmedMissing(err error) bool {
-	var re *rpc.Error
-	if !errors.As(err, &re) || re.Code != codeSessionNotFound || len(re.Data) == 0 {
-		return false
-	}
-	var data struct {
-		Reason           string `json:"reason"`
-		ConfirmedMissing bool   `json:"confirmed_missing"`
-	}
-	if json.Unmarshal(re.Data, &data) != nil {
-		return false
-	}
-	return data.ConfirmedMissing || data.Reason == proto.NotFoundUnknownSession
+	return taskapp.SessionConfirmedMissing(err)
 }
 
 // agyCompanionIDRe is the Antigravity companion row id agy-<conversation-uuid> shape the node's
@@ -1076,30 +1030,9 @@ func sessionConfirmedMissing(err error) bool {
 // so the same text is an id-specific "no such live pane" answer for them.
 var agyCompanionIDRe = lazyre.New(`^agy-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
-// stopErrSaysSessionGone reports whether a session.stop error is the reached computer's authoritative answer that
-// the target session does not exist there: the typed not_found code current nodes and runtimes return
-// (sessionNotFound) for every id form, or the legacy plain "invalid session id %q" text older Persona nodes send
-// for a non-standard row id they no longer know. The legacy branch is tightly bounded (review P2): a plain handler
-// error crosses RPC with an EMPTY code (re.Code == "" is required), the text must name this exact session id, and
-// the id must be an Antigravity pane/worker row (agy- prefix, but not the companion agy-<uuid> form the node cannot
-// certify from that text alone). Other non-hex otherSession ids such as omp-w1-p2 stay fail-closed: their legacy
-// text is not an id-specific gone answer this hub may forgive. Transport, timeout, offline and refusal errors are
-// none of these, so a computer that cannot be reached is never read as a stopped agent.
+// Only session.stop can give a legacy, pane-specific absence answer.
 func stopErrSaysSessionGone(err error, sessionID string) bool {
-	if err == nil {
-		return false
-	}
-	if sessionNotFound(err) {
-		return true
-	}
-	var re *rpc.Error
-	if !errors.As(err, &re) {
-		return false
-	}
-	if re.Code != "" || re.Message != fmt.Sprintf("invalid session id %q", sessionID) {
-		return false
-	}
-	return legacyAgyPaneID(sessionID)
+	return taskapp.StopConfirmsGone(err, sessionID, legacyAgyPaneID)
 }
 
 // legacyAgyPaneID reports whether id is an Antigravity pane/worker-derived row id: agy-prefixed but not
@@ -1330,7 +1263,7 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			err := s.call(cctx, a.MachineID, "session.info", map[string]any{"session_id": a.SessionID}, &info)
 			cancel()
-			confirmedMissing = sessionConfirmedMissing(err)
+			confirmedMissing = taskapp.SessionConfirmedMissing(err)
 			// timed_out is written only after the original stop succeeds. Pair it with
 			// the node's still-current timeout provenance: a resumed process clears that
 			// mark. Snapshot absence alone is not evidence of a stopped Agent.
@@ -1428,7 +1361,7 @@ func (s *Service) releaseStoppedAgents(ctx context.Context, id string, stopped [
 		}
 		t.UpdatedAt = now
 	}
-	s.todos.mu.Unlock()
+	s.todos.unlockMutated()
 	s.todos.writing.Unlock()
 	s.logf("task %s: let go of %d stopped agent(s) for the agent taking it over", id, len(stopped))
 	s.linksChanged(ctx)
@@ -1735,7 +1668,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	var lost startLinkLost
 	var quota *gatewayQuotaWaitError
 	var wsWait *workspaceBusyQueueError
-	if err != nil && !errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) && !workflowbudget.IsPaused(err) {
+	if err != nil && !errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) && !workflowbudget.IsPaused(err) && !taskapp.StopLossDrained(err) {
 		s.humanSent.planGrants.Drop(t.planID, t.planIndex, t.TodoID)
 	}
 	if !t.reconnectReplay && !t.startWithoutReplay() && errors.As(err, &lost) && lost.back {
@@ -1748,7 +1681,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		ctx = rctx
 		mid, sid, err = s.startTaskAgent(ctx, &t, retry)
 	} else if !t.reconnectReplay && t.startAttempt == nil && !t.startWithoutReplay() && err != nil && ctx.Err() == nil && !models.StartStalled(err) &&
-		!errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) && !workflowbudget.IsPaused(err) {
+		!errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) && !workflowbudget.IsPaused(err) && !stoploss.IsBlocked(err) {
 		// The machine's link dropped (a node restarting, a tunnel blinking): try once more after a moment. Any other
 		// launcher failure may move a flexible task, after verifying its directory on the destination.
 		// An unknown result (the wait ran out or the link dropped while the answer was out) already went through
@@ -2010,7 +1943,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
 	code, args := models.CodedStartRefusal(err)
-	if code == "" {
+	if slCode, slArgs, ok := taskapp.StopLossErrorCodeArgs(err); ok {
+		code, args = slCode, slArgs
+	} else if code == "" {
 		code, args = startfailure.FromWords(err.Error()) // a missing directory, Claude Code's sign-in screen (#24265)
 	}
 	reason := startfailure.FormatReason(s.startFailureText(ctx, t.Machine, s.models().StartLauncher(ctx, t.Launcher), err), code != "", err)
@@ -2025,14 +1960,16 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 		args["launcher"] = s.models().StartLauncher(ctx, t.Launcher)
 	}
-	if !t.usesPreparedWorkspace() && t.RequestGate == "" && s.beginRemedy(ctx, planID, i, t, err, code, args, reason) {
+	if !t.usesPreparedWorkspace() && t.RequestGate == "" && !stoploss.IsBlocked(err) && s.beginRemedy(ctx, planID, i, t, err, code, args, reason) {
 		return
 	}
-	if superseded, ferr := s.failStartAttempt(ctx, planID, i, t, reason); superseded {
-		return
-	} else if ferr != nil {
-		s.logf("task %s: fail: %v", t.TodoID, ferr)
-		return
+	if !taskapp.StopLossDrained(err) {
+		if superseded, ferr := s.failStartAttempt(ctx, planID, i, t, reason); superseded {
+			return
+		} else if ferr != nil {
+			s.logf("task %s: fail: %v", t.TodoID, ferr)
+			return
+		}
 	}
 	if t.reconnectReplay {
 		s.clearSettlementQueue(ctx, planID, i, t)
@@ -2200,6 +2137,16 @@ func (s *Service) currentPlanAssignment(ctx context.Context, todo Todo) (*TaskPl
 // currentPlanAssignmentIn can use a sweep's shared history for the global check. With no shared history it queries
 // the to-do's exact binding.
 func (s *Service) currentPlanAssignmentIn(ctx context.Context, todo Todo, history func(context.Context) ([]*TaskPlan, error)) (*TaskPlan, int, error) {
+	p, i, err := s.findPlanAssignment(ctx, todo, history)
+	if p == nil && err == nil {
+		return nil, 0, errTaskNotInPlan
+	}
+	return p, i, err
+}
+
+// A standalone task can have no assignment. Ambiguous bindings are always
+// errors, even when the caller can start a standalone worker.
+func (s *Service) findPlanAssignment(ctx context.Context, todo Todo, history func(context.Context) ([]*TaskPlan, error)) (*TaskPlan, int, error) {
 	if todo.PlanID != "" {
 		p, loadErr := s.loadPlan(ctx, todo.PlanID)
 		if loadErr != nil && !errors.Is(loadErr, errPlanNotFound) {
@@ -2237,9 +2184,6 @@ func (s *Service) currentPlanAssignmentIn(ctx context.Context, todo Todo, histor
 			}
 			found, foundAt = candidate, i
 		}
-	}
-	if found == nil {
-		return nil, 0, errTaskNotInPlan
 	}
 	return found, foundAt, nil
 }
@@ -2914,7 +2858,7 @@ func failedStart(err error) bool {
 	var quota *gatewayQuotaWaitError
 	var wsWait *workspaceBusyQueueError
 	return err != nil && !errors.As(err, &quota) && !errors.As(err, &wsWait) && !isAdmissionDenied(err) &&
-		!errors.Is(err, errGatewayTaskHandled) && !workflowbudget.IsPaused(err)
+		!errors.Is(err, errGatewayTaskHandled) && !workflowbudget.IsPaused(err) && !stoploss.IsBlocked(err)
 }
 
 // A plan may reach its first terminal after one or more personal Agent turns.

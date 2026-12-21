@@ -129,6 +129,7 @@ func TestPlainStartRefusalLocalization(t *testing.T) {
 	for _, code := range []string{
 		"readonly_unsupported", "directory_untypable", "directory_missing", "directory_unavailable", "omp_options", proto.CodeAgyCompanionOffline,
 		proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout, proto.CodeAgyIncompatible,
+		proto.CodeOrchestratorOverrideUnsupported,
 		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive,
 	} {
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
@@ -140,6 +141,19 @@ func TestPlainStartRefusalLocalization(t *testing.T) {
 			if body["error"] != want {
 				t.Fatalf("%s %s HTTP refusal = %v, want %q", lang, code, body, want)
 			}
+		}
+	}
+}
+
+func TestCallExplainsOrchestratorOverrideRefusal(t *testing.T) {
+	const code = proto.CodeOrchestratorOverrideUnsupported
+	for _, lang := range []i18n.Lang{"", i18n.En, i18n.ZhHans, i18n.Ja} {
+		refusal := &rpc.Error{Code: code, Message: "ACP diagnostic", Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
+		rec := httptest.NewRecorder()
+		body := call(t, WithMachine(langWriter{rec, lang}, "Studio"), rec, OnMachine(refusal, "Studio"))
+		if rec.Code != http.StatusConflict || body["code"] != code || body["error"] != i18n.T(lang, "rpc-errors."+code) ||
+			body["delivered"] != "none" || body["retryable"] != false || body["detail"] != refusal.Message {
+			t.Errorf("%s: %d %v", lang, rec.Code, body)
 		}
 	}
 }
@@ -1143,4 +1157,15 @@ func TestNodeSendErrorMapping(t *testing.T) {
 			t.Fatalf("bare deadline: %d %v", status, body)
 		}
 	})
+}
+
+func TestAgyEligibilityRefusalLocalization(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.Ja, i18n.Default} {
+		rec := httptest.NewRecorder()
+		err := &rpc.Error{Code: "not_delivered", Message: "refused before typing", Data: json.RawMessage(`{"reason":"agy_eligibility","delivered":"none","retryable":false}`)}
+		body := call(t, langWriter{rec, lang}, rec, err)
+		if body["error"] != i18n.T(lang, "rpc-errors.agy_eligibility") || body["delivered"] != "none" || body["retryable"] != false {
+			t.Errorf("%s: %d %v", lang, rec.Code, body)
+		}
+	}
 }
