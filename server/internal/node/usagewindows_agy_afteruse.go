@@ -39,11 +39,13 @@ func (p agyUsageProbe) afterUseDue(now time.Time) bool {
 	return orchestrator.AfterUseDue(p.next, p.failed, now)
 }
 
-// afterUseQueue lazily builds the orchestrator queue owned by the root state.
+// afterUseQueue lazily builds the orchestrator queue owned by the root state. The runner goroutine starts before the
+// first profile-use note or hub disable can arrive, so one-time publication keeps the pointer initialization
+// race-free; the queue's own mutex protects its contents afterwards.
 func (st *usageWindowsState) afterUseQueue() *orchestrator.AfterUseQueue {
-	if st.afterUse == nil {
+	st.afterUseOnce.Do(func() {
 		st.afterUse = orchestrator.NewAfterUseQueue()
-	}
+	})
 	return st.afterUse
 }
 

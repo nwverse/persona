@@ -60,8 +60,9 @@ type usageWindowsState struct {
 	builtinAgyInferred bool                              // current built-in runtime:agy entry came from local-status backfill (legacy companion)
 	claudeProbes       map[string]claudeUsageProbe       // by realPath(configDir): last probe time and next reset
 	agyProbes          map[string]agyUsageProbe          // by launcher name
-	afterUse           *orchestrator.AfterUseQueue       // profile after-use queue + due wake state (usagewindows_agy_afteruse.go)
-	agyWorking         map[string]agyWorkingSession      // profile sessions seen working, by session id
+	afterUseOnce       sync.Once
+	afterUse           *orchestrator.AfterUseQueue  // profile after-use queue + due wake state (usagewindows_agy_afteruse.go)
+	agyWorking         map[string]agyWorkingSession // profile sessions seen working, by session id
 }
 
 // setUsageWindows is the hub's word (node.configure usage_windows): whether the node reads the windows at all. Off
