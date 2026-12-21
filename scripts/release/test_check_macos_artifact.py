@@ -276,6 +276,66 @@ class CheckApp(AppFixture):
                 failures = cma.check_app(str(self.app), FakeTools({"Persona": UNIVERSAL_15}))
                 self.assertTrue(failures, f"expected failure for {bad_main!r}")
 
+    def test_asar_rejects_data_offset_overlapping_header(self):
+        # Craft a header whose JSON is also valid package.json (with "main") and set header_size=8 so
+        # data_offset (16) overlaps the JSON header bytes instead of starting at or after 16 + header_len.
+        header_obj = {
+            "main": "dist/main.js",
+            "files": {
+                "package.json": {"size": 10, "offset": "0"},
+                "dist": {"files": {"main.js": {"size": 10, "offset": "0"}}},
+            },
+        }
+        raw_header = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+        # Update package.json size to match the full header JSON length so it parses as valid JSON from offset 0.
+        header_obj["files"]["package.json"]["size"] = len(raw_header)
+        raw_header = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+        header_obj["files"]["package.json"]["size"] = len(raw_header)
+        raw_header = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+        overlapping_asar = struct.pack("<IIII", 4, 8, 4, len(raw_header)) + raw_header
+        self.bundle(self.app, "Persona", asar_bytes=overlapping_asar, asar_integrity=True)
+        failures = cma.check_app(str(self.app), FakeTools({"Persona": UNIVERSAL_15}))
+        self.assertTrue(failures, "expected failure when data_offset overlaps ASAR header")
+
+    def test_asar_rejects_symlinked_unpacked_root_or_intermediate_directory(self):
+        pkg_bytes = b'{"name":"persona-desktop","main":"dist/main.js"}'
+        main_bytes = b"console.log('outside');\n"
+
+        def raw_asar(tree, payload):
+            header_bytes = json.dumps({"files": tree}, separators=(",", ":")).encode("utf-8")
+            padded = header_bytes + b"\x00" * ((4 - len(header_bytes) % 4) % 4)
+            header = struct.pack("<IIII", 4, 8 + len(padded), 4 + len(padded), len(header_bytes)) + padded
+            return header + payload
+
+        outside = self.root / "outside-unpacked"
+        (outside / "dist").mkdir(parents=True)
+        (outside / "package.json").write_bytes(pkg_bytes)
+        (outside / "dist" / "main.js").write_bytes(main_bytes)
+
+        # Case 1: symlinked intermediate directory app.asar.unpacked/dist -> outside/dist.
+        asar_main_unpacked = raw_asar({
+            "package.json": {"size": len(pkg_bytes), "offset": "0"},
+            "dist": {"files": {"main.js": {"size": len(main_bytes), "unpacked": True}}},
+        }, pkg_bytes)
+        self.bundle(self.app, "Persona", asar_bytes=asar_main_unpacked, asar_integrity=True)
+        unpacked_root = self.app / "Contents/Resources/app.asar.unpacked"
+        unpacked_root.mkdir(parents=True, exist_ok=True)
+        os.symlink(outside / "dist", unpacked_root / "dist", target_is_directory=True)
+        failures = cma.check_app(str(self.app), FakeTools({"Persona": UNIVERSAL_15}))
+        self.assertTrue(failures, "expected failure when unpacked intermediate directory is a symlink")
+
+        # Case 2: app.asar.unpacked itself is a symlink -> outside.
+        (unpacked_root / "dist").unlink()
+        unpacked_root.rmdir()
+        os.symlink(outside, unpacked_root, target_is_directory=True)
+        asar_pkg_unpacked = raw_asar({
+            "package.json": {"size": len(pkg_bytes), "unpacked": True},
+            "dist": {"files": {"main.js": {"size": len(main_bytes), "unpacked": True}}},
+        }, b"")
+        self.bundle(self.app, "Persona", asar_bytes=asar_pkg_unpacked, asar_integrity=True)
+        failures = cma.check_app(str(self.app), FakeTools({"Persona": UNIVERSAL_15}))
+        self.assertTrue(failures, "expected failure when app.asar.unpacked itself is a symlink")
+
     def test_bundle_rejects_non_dict_info_plist_and_traversing_executable(self):
         self.bundle(self.app, "Persona")
         (self.app / "Contents/Info.plist").write_bytes(plistlib.dumps(["not", "a", "dict"]))
