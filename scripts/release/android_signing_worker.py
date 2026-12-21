@@ -57,9 +57,11 @@ def validate_config(config):
 def validate_request(request, config):
     if not isinstance(request, dict):
         raise ValueError("signing request must be a JSON object")
-    if not re.fullmatch(r"[0-9a-f]{40}", request.get("source_sha", "")):
+    source_sha = request.get("source_sha")
+    if not isinstance(source_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", source_sha):
         raise ValueError("request source_sha must be a full lowercase Git SHA")
-    if not re.fullmatch(HEX_SHA256, request.get("unsigned_sha256", "")):
+    unsigned_sha256 = request.get("unsigned_sha256")
+    if not isinstance(unsigned_sha256, str) or not re.fullmatch(HEX_SHA256, unsigned_sha256):
         raise ValueError("invalid unsigned_sha256")
     if request.get("package") != config["expected_package"]:
         raise ValueError("request package differs from configured package")
@@ -199,8 +201,12 @@ def poll(config):
                     "if digest.hexdigest()!=data['signed_sha256']: raise ValueError('upload hash mismatch')\n"
                     "os.replace(apk,q/'signed.apk')\nos.replace(receipt,q/'receipt.json')\n")
             ssh(config, "python3 -c " + shlex.quote(code))
-        finally:
-            ssh(config, "rm -f -- " + shlex.quote(pending_apk) + " " + shlex.quote(pending_receipt))
+        except BaseException:
+            try:
+                ssh(config, "rm -f -- " + shlex.quote(pending_apk) + " " + shlex.quote(pending_receipt))
+            except ValueError:
+                pass
+            raise
     return "signed " + request["source_sha"]
 
 
