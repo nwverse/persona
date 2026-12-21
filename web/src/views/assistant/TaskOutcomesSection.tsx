@@ -153,13 +153,33 @@ function RateMetric({ label, rate, extra, smallSample }: {
 // for the header and every row so numbers stay column-aligned.
 const MODEL_COMPARE_GRID = "grid grid-cols-[minmax(0,1.5fr)_40px_minmax(118px,1.25fr)_minmax(96px,1.05fr)_70px_52px_48px] items-center gap-x-3";
 
-function reworkCell(s: PrimaryModelSummary): { compact: string; full: string } {
-  // Zero rework is a plain zero; positive cells use the compact wording that fits the reserved width.
-  const compact = s.reworkCount === 0
-    ? "0"
-    : t("dispatch.compare.rework_cell_compact", { tasks: s.reworkTasks, count: s.reworkCount });
-  const full = t("dispatch.compare.rework_cell", { tasks: s.reworkTasks, count: s.reworkCount });
-  return { compact, full };
+interface ReworkCell {
+  /** Compact one-line wording for the aligned desktop cell and the phone value. */
+  compact: string;
+  /** Full wording used in tooltips. */
+  full: string;
+  /** Task-count unit alone (e.g. "1 task" / "1 单"), pluralized independently. */
+  taskUnit: string;
+  /** Rework-count unit alone (e.g. "1 rework" / "3 次"), pluralized independently. */
+  countUnit: string;
+  isZero: boolean;
+}
+
+function reworkCell(s: PrimaryModelSummary): ReworkCell {
+  // Split the two quantities so each unit pluralizes on its own count ("1 task · 1 rework"), and the phone card can
+  // lay the units out without a nowrap overflow. Zero rework renders as a plain zero in the cell but keeps the full
+  // "0 tasks / 0 reworks" wording for the tooltip.
+  const taskUnit = t("dispatch.compare.rework_task_unit", { count: s.reworkTasks });
+  const countUnit = t("dispatch.compare.rework_count_unit", { count: s.reworkCount });
+  const taskFull = t("dispatch.compare.rework_task_full", { count: s.reworkTasks });
+  const isZero = s.reworkCount === 0;
+  return {
+    compact: isZero ? "0" : `${taskUnit} · ${countUnit}`,
+    full: `${taskFull} / ${countUnit}`,
+    taskUnit,
+    countUnit,
+    isZero,
+  };
 }
 
 function ModelCompareRow({ s }: { s: PrimaryModelSummary }) {
@@ -214,33 +234,53 @@ function ModelCompareBlock({ summaries, phone }: { summaries: PrimaryModelSummar
         <div className="flex flex-col gap-1.5" data-model-compare-cards>
           {summaries.map((s) => {
             const rate = s.firstPass;
+            const rework = reworkCell(s);
             return (
               <article key={s.model} className="min-w-0 rounded-card bg-inset p-2" data-model-compare-card={s.model}>
                 <div className="flex items-baseline justify-between gap-2">
                   <span className="min-w-0 truncate text-meta font-medium text-ink" title={s.technicalIds.join("\n") || s.model}>{s.model}</span>
                   <span className="shrink-0 text-label font-medium text-ink-2 tabular-nums">{formatTokens(s.netTokens)}</span>
                 </div>
-                <dl className="mt-1 grid grid-cols-2 gap-x-2 gap-y-0.5 text-submeta">
+                <dl className="mt-1 grid grid-cols-2 gap-x-2 gap-y-1 text-submeta">
                   <div className="flex min-w-0 items-baseline justify-between gap-1">
                     <dt className="shrink-0 text-ink-3">{t("dispatch.compare.col_tasks")}</dt>
                     <dd className="truncate tabular-nums text-ink-2">{s.tasks}</dd>
                   </div>
-                  <div className="flex min-w-0 items-baseline justify-between gap-1" title={[rateSample(rate), s.smallSample ? t("dispatch.sample.small") : null].filter(Boolean).join(" · ")}>
-                    <dt className="shrink-0 text-ink-3">{t("dispatch.compare.col_first_pass")}</dt>
-                    <dd className="truncate tabular-nums text-ink-2">
-                      {rateText(rate)} <span className="text-ink-3">{rateSample(rate)}</span>
-                      {s.smallSample && <span className="text-ink-3"> · {t("dispatch.sample.small")}</span>}
-                    </dd>
-                  </div>
-                  <div className="flex min-w-0 items-baseline justify-between gap-1">
-                    <dt className="shrink-0 text-ink-3" title={t("dispatch.compare.rework_scope_tip")}>{t("dispatch.compare.col_rework")}</dt>
-                    <dd className="whitespace-nowrap tabular-nums text-ink-2" title={`${t("dispatch.compare.rework_cell", { tasks: s.reworkTasks, count: s.reworkCount })} · ${t("dispatch.compare.rework_scope_tip")}`}>
-                      {reworkCell(s).compact}
-                    </dd>
-                  </div>
                   <div className="flex min-w-0 items-baseline justify-between gap-1">
                     <dt className="shrink-0 text-ink-3">{t("dispatch.compare.col_cache")}</dt>
                     <dd className="truncate tabular-nums text-ink-2">{s.cacheHit === undefined ? t("dispatch.tasks.unknown") : `${Math.round(s.cacheHit * 100)}%`}</dd>
+                  </div>
+                  {/* Long composite metrics own a full row: the value wraps as units instead of being clipped or
+                      overflowing into the neighbouring column at 390px (the mobile overlap defect). */}
+                  <div
+                    className="col-span-2 flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5"
+                    title={[rateSample(rate), s.smallSample ? t("dispatch.sample.small") : null].filter(Boolean).join(" · ")}
+                    data-phone-first-pass
+                  >
+                    <dt className="shrink-0 text-ink-3">{t("dispatch.compare.col_first_pass")}</dt>
+                    <dd className="flex min-w-0 flex-1 flex-wrap items-baseline justify-end gap-x-1 tabular-nums text-ink-2">
+                      <span className="font-medium">{rateText(rate)}</span>
+                      <span className="text-ink-3">{rateSample(rate)}</span>
+                      {s.smallSample && <span className="whitespace-nowrap text-ink-3">· {t("dispatch.sample.small")}</span>}
+                    </dd>
+                  </div>
+                  <div
+                    className="col-span-2 flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5"
+                    data-phone-rework
+                  >
+                    <dt className="shrink-0 text-ink-3" title={t("dispatch.compare.rework_scope_tip")}>{t("dispatch.compare.col_rework")}</dt>
+                    <dd
+                      className="flex min-w-0 flex-1 flex-wrap items-baseline justify-end gap-x-1 tabular-nums text-ink-2"
+                      title={`${rework.full} · ${t("dispatch.compare.rework_scope_tip")}`}
+                    >
+                      {rework.isZero ? "0" : (
+                        <>
+                          <span className="whitespace-nowrap">{rework.taskUnit}</span>
+                          <span className="text-ink-3">·</span>
+                          <span className="whitespace-nowrap">{rework.countUnit}</span>
+                        </>
+                      )}
+                    </dd>
                   </div>
                   <div className="col-span-2 flex min-w-0 items-baseline justify-between gap-1">
                     <dt className="shrink-0 text-ink-3">{t("dispatch.compare.col_p50")}</dt>

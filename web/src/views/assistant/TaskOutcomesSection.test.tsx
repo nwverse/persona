@@ -853,4 +853,90 @@ describe("TaskOutcomesSection primary-model comparison", () => {
       else delete (globalThis as Partial<typeof globalThis>).matchMedia;
     }
   });
+
+  it("keeps phone first-pass and rework on full wrapping rows so 390px never overlaps or clips", async () => {
+    const original = globalThis.matchMedia;
+    globalThis.matchMedia = ((query: string) => ({
+      matches: query.includes("639px"),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof matchMedia;
+    try {
+      hub.fixture = modelFixture(); // model-alpha: 1 rework task / 3 reworks, 1/2 first pass, tiny sample
+      await show(<TaskOutcomesSection range={2} />);
+      await vi.waitFor(() => expect(host.querySelector("[data-model-compare-cards]")).not.toBeNull());
+
+      const alphaCard = host.querySelector('[data-model-compare-card="model-alpha"]');
+      expect(alphaCard).not.toBeNull();
+      const firstPass = alphaCard?.querySelector("[data-phone-first-pass]");
+      expect(firstPass?.className).toContain("col-span-2");
+      expect(firstPass?.textContent).toContain("50%");
+      expect(firstPass?.textContent).toContain("1 / 2");
+      expect(firstPass?.textContent).toContain("样本过少");
+
+      const rework = alphaCard?.querySelector("[data-phone-rework]");
+      expect(rework?.className).toContain("col-span-2");
+      const value = rework?.querySelector("dd");
+      // The composite value must wrap as units; a blanket nowrap here is what overflowed onto Cache hit.
+      expect(value?.className).toContain("flex-wrap");
+      expect(value?.className).not.toContain("whitespace-nowrap");
+      expect(value?.textContent).toContain("1 单");
+      expect(value?.textContent).toContain("3 次");
+      // Each unit stays intact internally (no mid-word break) while the row as a whole can wrap.
+      const units = value?.querySelectorAll("span.whitespace-nowrap");
+      expect(units?.length).toBeGreaterThanOrEqual(2);
+      // The tooltip still carries the full wording and the quality-only scope.
+      expect(value?.getAttribute("title")).toContain("1 个任务 / 3 次");
+      expect(value?.getAttribute("title")).toContain("质量返工");
+    } finally {
+      if (original) globalThis.matchMedia = original;
+      else delete (globalThis as Partial<typeof globalThis>).matchMedia;
+    }
+  });
+
+  it("pluralizes English phone rework units independently for 1 task and 1 rework", async () => {
+    const { initI18n } = await import("../../i18n");
+    await initI18n("en");
+    const original = globalThis.matchMedia;
+    globalThis.matchMedia = ((query: string) => ({
+      matches: query.includes("639px"),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof matchMedia;
+    try {
+      hub.fixture = {
+        ...OUTCOMES_FIXTURE,
+        tasks: [
+          {
+            todo_id: "t_one", title: "One rework task", task_type: "development", nature: "real", status: "delivered",
+            duration_seconds: 120,
+            tokens: { input: 100, cache_read: 0, cache_write: 0, output: 0 },
+            models: [{ requested_model: "model-solo", evidence: "header", requests: 1, tokens: { input: 100 } }],
+            outcome: { first_pass: false, quality_reworks: 1 },
+          },
+        ],
+        open_tasks: [],
+      };
+      await show(<TaskOutcomesSection range={2} />);
+      await vi.waitFor(() => expect(host.querySelector("[data-model-compare-cards]")).not.toBeNull());
+      const value = host.querySelector("[data-phone-rework] dd");
+      expect(value?.textContent).toContain("1 task");
+      expect(value?.textContent).toContain("1 rework");
+      expect(value?.textContent).not.toContain("1 tasks");
+      expect(value?.textContent).not.toContain("1 reworks");
+      expect(value?.getAttribute("title")).toContain("1 task / 1 rework");
+    } finally {
+      if (original) globalThis.matchMedia = original;
+      else delete (globalThis as Partial<typeof globalThis>).matchMedia;
+      await initI18n("zh-Hans");
+    }
+  });
 });
