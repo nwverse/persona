@@ -60,8 +60,7 @@ type usageWindowsState struct {
 	builtinAgyInferred bool                              // current built-in runtime:agy entry came from local-status backfill (legacy companion)
 	claudeProbes       map[string]claudeUsageProbe       // by realPath(configDir): last probe time and next reset
 	agyProbes          map[string]agyUsageProbe          // by launcher name
-	agyAfterUse        map[string]time.Time              // profile launchers queued for an after-use read, by when it falls due (usagewindows_agy_afteruse.go)
-	agyAfterUseWake    chan struct{}                     // tells runAgyAfterUse that agyAfterUse changed
+	afterUse           *orchestrator.AfterUseQueue       // profile after-use queue + due wake state (usagewindows_agy_afteruse.go)
 	agyWorking         map[string]agyWorkingSession      // profile sessions seen working, by session id
 }
 
@@ -76,12 +75,16 @@ func (n *Node) setUsageWindows(on bool) {
 	defer st.disk.Unlock()
 	st.mu.Lock()
 	st.off = !on
+	q := st.afterUseQueue()
+	q.SetOff(!on)
 	if !on {
 		if st.cancel != nil {
 			st.cancel()
 		}
 		st.at, st.accounts, st.claudeProbes = time.Time{}, nil, nil
-		st.agyProbes, st.agyAfterUse, st.agyWorking = nil, nil, nil
+		st.agyProbes = nil
+		q.Reset()
+		st.agyWorking = nil
 		st.dirty, st.scanRestored, st.builtinAgyInferred = false, false, false
 	}
 	st.mu.Unlock()
