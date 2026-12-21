@@ -152,19 +152,7 @@ func eventToItems(ev *rollout.Event, seq int64) []runtimesdk.SessionItem {
 			if name == "" {
 				name = it.Tool
 			}
-			input := it.Input
-			if input == "" && len(it.Arguments) > 0 {
-				input = string(it.Arguments)
-			}
-			toolInput := json.RawMessage(nil)
-			if input != "" {
-				if json.Valid([]byte(input)) {
-					toolInput = json.RawMessage(input)
-				} else {
-					b, _ := json.Marshal(map[string]string{"command": input})
-					toolInput = b
-				}
-			}
+			toolInput := normalizeToolInput(it.Input, it.Arguments)
 			return []runtimesdk.SessionItem{{
 				ID: it.ID, Seq: seq, Kind: "tool_call", Role: "assistant",
 				ToolName: name, ToolUseID: it.CallID, ToolInput: toolInput, Timestamp: ts,
@@ -183,7 +171,7 @@ func eventToItems(ev *rollout.Event, seq int64) []runtimesdk.SessionItem {
 			}}
 		case "command_execution", "CommandExecution", "commandExecution":
 			text := commandOutputText(it)
-			isErr := it.IsError || (it.ExitCode != nil && *it.ExitCode != 0)
+			isErr := it.IsError || strings.EqualFold(it.Status, "failed") || (it.ExitCode != nil && *it.ExitCode != 0)
 			toolUseID := it.CallID
 			if toolUseID == "" {
 				toolUseID = it.ID
@@ -374,6 +362,8 @@ func mcpItemError(ev *rollout.Event) string {
 	return s
 }
 
+const apiErrorLocalizedPrefix = "API \u9519\u8bef\uff1a"
+
 func taskCompleteError(raw json.RawMessage) string {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
@@ -382,17 +372,77 @@ func taskCompleteError(raw json.RawMessage) string {
 	var plain string
 	if json.Unmarshal(raw, &plain) == nil {
 		if s := strings.TrimSpace(plain); s != "" {
-			return s
+			return formatTurnError(s)
 		}
-		return "Turn failed"
+		return formatTurnError("Turn failed")
 	}
 	var obj struct {
 		Message string `json:"message"`
 	}
 	if json.Unmarshal(raw, &obj) == nil {
 		if s := strings.TrimSpace(obj.Message); s != "" {
-			return s
+			return formatTurnError(s)
 		}
 	}
-	return "Turn failed"
+	return formatTurnError("Turn failed")
+}
+
+// formatTurnError mirrors server/internal/transcript.formatCodexTurnError so
+// client APIErrorCard renderers recognize task_complete failures without
+// duplicating existing API error prefixes or sealed compaction messages.
+func formatTurnError(msg string) string {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == "" {
+		return ""
+	}
+	if hasAPIErrorCardPrefix(trimmed) {
+		return trimmed
+	}
+	return "API Error: " + trimmed
+}
+
+func hasAPIErrorCardPrefix(trimmed string) bool {
+	if strings.HasPrefix(trimmed, "API Error:") || strings.HasPrefix(trimmed, apiErrorLocalizedPrefix) {
+		return true
+	}
+	const sealedPrefix = "this conversation was compacted natively by "
+	if len(trimmed) < len(sealedPrefix) || !strings.EqualFold(trimmed[:len(sealedPrefix)], sealedPrefix) {
+		return false
+	}
+	return containsFoldASCII(trimmed, "compacted natively") &&
+		containsFoldASCII(trimmed, "compaction is sealed") &&
+		containsFoldASCII(trimmed, "to that account")
+}
+
+func containsFoldASCII(text, marker string) bool {
+	for i := 0; i+len(marker) <= len(text); i++ {
+		if (text[i] == marker[0] || text[i] == marker[0]-('a'-'A')) &&
+			strings.EqualFold(text[i:i+len(marker)], marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// Rollouts carry arguments either directly or as a string containing JSON.
+func normalizeToolInput(input string, args json.RawMessage) json.RawMessage {
+	if input == "" {
+		if len(args) == 0 || string(args) == "null" {
+			return nil
+		}
+		if args[0] != '"' {
+			return args
+		}
+		if err := json.Unmarshal(args, &input); err != nil {
+			return nil
+		}
+	}
+	if input == "" {
+		return nil
+	}
+	if raw := strings.TrimSpace(input); (strings.HasPrefix(raw, "{") || strings.HasPrefix(raw, "[")) && json.Valid([]byte(raw)) {
+		return json.RawMessage(raw)
+	}
+	command, _ := json.Marshal(map[string]string{"command": input})
+	return command
 }
