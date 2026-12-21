@@ -35,7 +35,16 @@ class PrivateOutboxTest {
             server.enqueue(MockResponse().setBody(snapshot.replace("\"s\"", "\"other\"")))
             assertTrue(runCatching { actions.privateOutbox(session, OutboxCommand("status")) }.isFailure)
             assertEquals("""{"action":"status"}""", server.takeRequest().body.readUtf8())
-            assertEquals(3, server.requestCount)
+            for (code in listOf(401, 403, 404, 409)) {
+                server.enqueue(MockResponse().setResponseCode(code).setBody("{}"))
+                assertTrue(runCatching {
+                    actions.privateOutbox(session, OutboxCommand("release-once", "1", "m"))
+                }.isFailure)
+                val refused = server.takeRequest()
+                assertEquals("/api/v1/sessions/machine/s/focus", refused.path)
+                assertEquals("""{"action":"release-once","revision":"1","id":"m"}""", refused.body.readUtf8())
+            }
+            assertEquals(7, server.requestCount)
         }
     }
 }

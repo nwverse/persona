@@ -7,21 +7,21 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/hub/rewind"
+	"github.com/nwverse/persona/server/internal/hub/sessioncontrol"
 )
 
 // POST /api/v1/sessions/{mid}/{sid}/rewind (#2436): go back in a Claude session to before one of its messages — the node
 // types Claude Code's /rewind into the session's terminal and walks its screens (node/rewind.go). That restores files
 // and removes the conversation after the message, so only a full device may ask; an answer-only device (the watch) and
 // the tokens an extension holds are refused here and by the lists of what they may call. The handler and its body
-// validation live in internal/hub/rewind; this binding supplies the hub's request context and node call.
+// validation live in internal/hub/sessioncontrol; this binding supplies the hub's request context and node call.
 
 // rewindMaxPrompt bounds the prompt text in tests that build an oversized body.
-const rewindMaxPrompt = rewind.MaxPrompt
+const rewindMaxPrompt = sessioncontrol.MaxPrompt
 
 // rewindSession is the route's hub binding.
 func (h *Hub) rewindSession(w http.ResponseWriter, r *http.Request, m *Machine) {
-	rewind.Handler(sessionPort{h: h, m: m})(w, r)
+	sessioncontrol.Rewind(sessionPort{h: h, m: m})(w, r)
 }
 
 // sessionPort is one request's access to the hub.

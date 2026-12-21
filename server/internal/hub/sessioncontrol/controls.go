@@ -4,20 +4,11 @@
 package sessioncontrol
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
 )
-
-type Port interface {
-	FullDevice(context.Context) bool
-	PaneAddress(string) bool
-	CallNode(http.ResponseWriter, *http.Request, string, any, time.Duration, string, func(error) bool) (json.RawMessage, bool)
-	WriteErr(http.ResponseWriter, int, error)
-	WriteRawJSON(http.ResponseWriter, json.RawMessage)
-}
 
 type ObjectReader func(http.ResponseWriter, *http.Request, int64) (map[string]any, bool)
 

@@ -91,7 +91,10 @@ func (f focusNative) Probe(t Target, m Message) (string, error) {
 		return "", ErrConflict
 	}
 	count := 0
-	params := map[string]any{"threadId": t.Thread}
+	params := struct {
+		Thread string `json:"threadId"`
+		Cursor string `json:"cursor,omitempty"`
+	}{Thread: t.Thread}
 	for pages := 0; ; pages++ {
 		if pages >= 32 {
 			return "", errors.New("queue snapshot incomplete")
@@ -121,7 +124,7 @@ func (f focusNative) Probe(t Target, m Message) (string, error) {
 		if page.NextCursor == "" {
 			break
 		}
-		params["cursor"] = page.NextCursor
+		params.Cursor = page.NextCursor
 	}
 	if count+rows[0].N > 1 {
 		return "", ErrConflict
@@ -138,7 +141,7 @@ func (f focusNative) Add(t Target, m Message) error {
 	if t.Home != f.home || t.Thread != f.thread {
 		return ErrConflict
 	}
-	input := []map[string]any{{"type": "text", "text": m.Text, "text_elements": []any{}}}
+	input := codexdesktop.SteerInput(m.Text)
 	return codexdesktop.AddSubmission(f.ctx, func(ctx context.Context, method string, params, into any) error {
 		return f.call(ctx, method, params, into)
 	}, t.Thread, string(m.ID), input)
@@ -160,7 +163,10 @@ func (client Client) Control(params []byte) (any, error) {
 	}
 	if s.dir == "" {
 		if c.Action == "status" {
-			return map[string]any{"session": id, "revision": "unbound", "enabled": false, "bound": false, "rows": []any{}}, nil
+			return struct {
+				View
+				Bound bool `json:"bound"`
+			}{View: View{Session: id, Revision: "unbound", Rows: []Entry{}}}, nil
 		}
 		return nil, fail
 	}

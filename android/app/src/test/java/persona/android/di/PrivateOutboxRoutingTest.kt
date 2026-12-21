@@ -26,6 +26,8 @@ class PrivateOutboxRoutingTest {
         val grouped = delegate.inGroup(GroupNames(group))
         val routed = routedChatActions(lookup = { if (it == machine) grouped else null })
         assertEquals("3", routed.privateOutbox(session.copy(machineId = machine), cmd).revision)
+        val missing = session.copy(machineId = GroupKeys.machine("other", group))
+        org.junit.Assert.assertTrue(runCatching { routed.privateOutbox(missing, cmd) }.isFailure)
         assertEquals(listOf(session to cmd), calls)
     }
 }

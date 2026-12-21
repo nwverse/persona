@@ -5,7 +5,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.testTag
 import java.io.File
@@ -191,7 +194,11 @@ class PrivateOutboxUiTest {
             }
         }
         for (label in listOf("隐私待发箱 · 刷新", "继续一次", "取消待发", "存为待发")) {
-            rule.onNodeWithText(label).performScrollTo().assertIsDisplayed().assertTouchHeightIsAtLeast(48.dp)
+            val bounds = rule.onNodeWithText(label).performScrollTo().assertIsDisplayed()
+                .fetchSemanticsNode().touchBoundsInRoot
+            with(rule.density) {
+                org.junit.Assert.assertTrue(label, bounds.width.toDp() >= 48.dp && bounds.height.toDp() >= 48.dp)
+            }
         }
     }
 
@@ -206,15 +213,24 @@ class PrivateOutboxUiTest {
     @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun darkOutbox() = render(true)
 
-    private fun render(dark: Boolean) {
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(sdk = [35], qualifiers = "en-w360dp-h780dp-xhdpi")
+    fun lightLargeText() = render(false, 2f)
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun darkLargeText() = render(true, 2f)
+
+    private fun render(dark: Boolean, scale: Float = 1f) {
         val sample = OutboxView("s", "1", true, listOf(OutboxRow("example", "consumed", "Four.", "What is two plus two?")))
         fake.messageId = "example2"
         rule.setContent {
             PersonaTheme(darkTheme = dark, reduceMotion = true, style = AppStyle.Brief) {
-                Surface(Modifier.fillMaxSize().testTag("outbox")) {
-                    Column {
-                        PrivateTranscript(sample, Modifier.weight(1f))
-                        PrivateOutbox(Session("pc", "s"), fake)
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, scale)) {
+                    Surface(Modifier.fillMaxSize().testTag("outbox")) {
+                        Column {
+                            PrivateTranscript(sample, Modifier.weight(1f))
+                            PrivateOutbox(Session("pc", "s"), fake)
+                        }
                     }
                 }
             }
@@ -222,7 +238,8 @@ class PrivateOutboxUiTest {
         rule.onNodeWithText("Four.").assertIsDisplayed()
         val image = rule.onNodeWithTag("outbox").captureToImage().asAndroidBitmap()
         val dir = File("build/private-outbox-shots").apply { mkdirs() }
-        File(dir, if (dark) "dark.png" else "light.png").outputStream().use {
+        val name = if (dark) "dark" else "light"
+        File(dir, "$name-${scale}x.png").outputStream().use {
             check(image.compress(Bitmap.CompressFormat.PNG, 100, it))
         }
     }

@@ -1,9 +1,9 @@
-// Package rewind answers POST /api/v1/sessions/{mid}/{sid}/rewind: it types Claude Code's /rewind into a session's
+// Rewind answers POST /api/v1/sessions/{mid}/{sid}/rewind: it types Claude Code's /rewind into a session's
 // terminal and walks its screens (node/rewind.go), or, behind the workspace_checkpoint_rewind Labs switch, rewinds the
 // conversation first and then restores the turn's working tree (node/checkpointrewind).
 //
 //persona:layer library
-package rewind
+package sessioncontrol
 
 import (
 	"context"
@@ -94,8 +94,8 @@ type Port interface {
 	WriteJSON(w http.ResponseWriter, v any)
 }
 
-// Handler is the route handler.
-func Handler(d Port) http.HandlerFunc {
+// Rewind handles an owner request to restore a checkpoint.
+func Rewind(d Port) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !d.FullDevice(r.Context()) {
 			d.WriteErr(w, http.StatusForbidden, errors.New("rewinding a session needs a full device"))
