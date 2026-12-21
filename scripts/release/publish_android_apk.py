@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 
 from android_apk_atomic import digest_file, validate_release
+from check_android_shrink import _build_tools_version_key
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -27,16 +28,27 @@ def command_argv(value):
     return command
 
 
+def find_sdk_tool(sdk, name):
+    candidates = sorted(
+        Path(sdk).glob(f"build-tools/*/{name}"),
+        key=lambda candidate: _build_tools_version_key(candidate.parent.name),
+        reverse=True,
+    )
+    for candidate in candidates:
+        if os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
 def tool(name):
     found = shutil.which(name)
     if found:
         return found
     sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
     if sdk:
-        candidates = sorted(Path(sdk).glob(f"build-tools/*/{name}"), reverse=True)
-        for candidate in candidates:
-            if os.access(candidate, os.X_OK):
-                return str(candidate)
+        found = find_sdk_tool(sdk, name)
+        if found:
+            return found
     raise ValueError(f"required Android SDK tool is missing: {name}")
 
 
