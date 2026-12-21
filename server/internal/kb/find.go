@@ -10,7 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/nwverse/persona/server/internal/memorypurge"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"golang.org/x/text/unicode/norm"
 )
 

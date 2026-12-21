@@ -78,10 +78,11 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 			delete(names, c.Name)
 		}
 	}
-	for _, p := range e.Store.People() {
+	people := e.Store.People()
+	for _, p := range people {
 		if owned(p.Connector, p.Source, p.ID) {
 			out.People = append(out.People, p.ID)
-		} else {
+		} else if !purge {
 			_, _, err := e.Store.updatePerson(p.ID, true, nil, func(p *Person) bool {
 				kept := slices.DeleteFunc(slices.Clone(p.Chats), func(id string) bool { return slices.Contains(out.Chats, id) })
 				removed := len(p.Excluded["chats"])
@@ -112,15 +113,21 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 		}
 	}
 	itemKeys := map[string]bool{}
+	liveRefs := map[string]bool{}
 	for _, kind := range []string{KindDoc, KindMeeting, KindEvent} {
 		for _, it := range e.Store.Items(kind) {
 			if it.Source == source || (it.Source == "" && slices.Contains(out.Chats, it.Where)) {
 				out.Items[kind] = append(out.Items[kind], it.ID)
 				itemKeys[kind+"/"+SafeID(it.ID)] = true
-			} else if slices.Contains(out.Chats, it.Where) {
-				it.Where = ""
-				if err := e.Store.PutItem(it); err != nil {
-					return out, err
+			} else {
+				if purge {
+					liveRefs[kind+"/"+SafeID(it.ID)] = true
+				}
+				if slices.Contains(out.Chats, it.Where) {
+					it.Where = ""
+					if err := e.Store.PutItem(it); err != nil {
+						return out, err
+					}
 				}
 			}
 		}
@@ -128,6 +135,34 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 	for _, post := range e.Store.MomentPosts() {
 		if post.Source == source {
 			out.Posts = append(out.Posts, post.ID)
+		}
+	}
+	if purge {
+		deletedRefs := maps.Clone(itemKeys)
+		linkedPeople := map[string]bool{}
+		for _, c := range chats {
+			if slices.Contains(out.Chats, c.ID) {
+				deletedRefs[KindChat+"/"+c.ID] = true
+				for _, id := range append(slices.Clone(c.People), c.Excluded["people"]...) {
+					linkedPeople[id] = true
+				}
+			} else {
+				liveRefs[KindChat+"/"+c.ID] = true
+			}
+		}
+		for _, id := range out.People {
+			deletedRefs[KindPerson+"/"+id] = true
+		}
+		for _, id := range out.Posts {
+			deletedRefs["moments/"+SafeID(id)] = true
+		}
+		for _, p := range people {
+			if slices.Contains(out.People, p.ID) {
+				continue
+			}
+			if err := e.purgePersonSources(p.ID, source, out.Chats, linkedPeople[p.ID], deletedRefs, liveRefs, unindex); err != nil {
+				return out, err
+			}
 		}
 	}
 	goneMoment := func(m ProjectMoment) bool { return slices.Contains(out.Posts, m.ID) }

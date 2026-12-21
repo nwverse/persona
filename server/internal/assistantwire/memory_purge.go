@@ -1,6 +1,20 @@
 package assistantwire
 
-import "time"
+import (
+	"errors"
+	"reflect"
+	"slices"
+	"time"
+)
+
+// PurgeLedgerSetting is the durable ledger row shared by the manager and
+// the offline backup restore operator.
+const PurgeLedgerSetting = "memory.purge_ledger.v1"
+
+var (
+	ErrPurgeConflict = errors.New("purge request conflicts with its durable intent")
+	ErrPurgeReadback = errors.New("memory purge readback incomplete")
+)
 
 // PurgeID identifies one owner-authorized deletion, including every retry.
 type PurgeID string
@@ -95,4 +109,88 @@ type PurgeLedger struct {
 	Epoch         PolicyEpoch             `json:"policy_epoch"`
 	Installations []PurgeTarget           `json:"installations"`
 	Intents       map[PurgeID]PurgeIntent `json:"intents"`
+}
+
+func (s PurgeSelector) Equal(other PurgeSelector) bool {
+	return s.Source == other.Source && s.IncludeInbox == other.IncludeInbox &&
+		slices.Equal(s.ArchiveSources, other.ArchiveSources) && reflect.DeepEqual(s.Artifact, other.Artifact)
+}
+
+func (t PurgeTombstone) PendingReceipt(target PurgeTarget) PurgeReceipt {
+	return PurgeReceipt{Target: target, ID: t.ID, Epoch: t.Epoch, Pending: 1}
+}
+
+func (i PurgeIntent) LocalSettled() bool {
+	if i.Tombstone.Selector.Artifact != nil {
+		return i.ArtifactDone
+	}
+	return i.ArchiveDone && i.InboxDone
+}
+
+func (i PurgeIntent) Pending() bool {
+	return !i.LocalSettled() || slices.ContainsFunc(i.Receipts, func(r PurgeReceipt) bool { return !r.Verified })
+}
+
+// Advance projects the persisted obligations onto their lifecycle phase.
+func (i *PurgeIntent) Advance() {
+	if !i.LocalSettled() {
+		i.Phase = PurgeFenced
+	} else if !i.Pending() {
+		i.Phase = PurgeComplete
+	} else if i.Phase == PurgeComplete || i.Phase == PurgeEnginePending {
+		// A newly discovered dataset must clear its tombstones too.
+		i.Phase = PurgeEnginePending
+	} else {
+		i.Phase = PurgeLocalDone
+	}
+}
+
+// RegisterTargets retains installation identity even when a dataset is
+// disabled or uninstalled. New targets must acknowledge earlier tombstones.
+func (l *PurgeLedger) RegisterTargets(targets []PurgeTarget) bool {
+	changed := false
+	for _, target := range targets {
+		if target.Installation == "" || target.Dataset == "" || slices.Contains(l.Installations, target) {
+			continue
+		}
+		l.Installations = append(l.Installations, target)
+		changed = true
+		for id, intent := range l.Intents {
+			intent.Receipts = append(intent.Receipts, intent.Tombstone.PendingReceipt(target))
+			if intent.LocalSettled() {
+				intent.Advance()
+			}
+			l.Intents[id] = intent
+		}
+	}
+	return changed
+}
+
+// MergePurgeRestore reconciles the ledger of a staged backup with the live
+// ledger. This operation is pure, so restore can apply it without loading a
+// manager or invoking providers. Rolled-back receipts must be earned again.
+func MergePurgeRestore(saved, current PurgeLedger) (PurgeLedger, error) {
+	if saved.Intents == nil {
+		saved.Intents = make(map[PurgeID]PurgeIntent)
+	}
+	saved.Epoch = max(saved.Epoch, current.Epoch)
+	saved.RegisterTargets(current.Installations)
+	for id, live := range current.Intents {
+		if old, ok := saved.Intents[id]; ok {
+			if !old.Tombstone.Selector.Equal(live.Tombstone.Selector) || old.Tombstone.Epoch != live.Tombstone.Epoch {
+				return PurgeLedger{}, ErrPurgeConflict
+			}
+			continue
+		}
+		t := live.Tombstone
+		i := PurgeIntent{Tombstone: t, Phase: PurgeFenced, InboxDone: !t.Selector.IncludeInbox}
+		for _, target := range saved.Installations {
+			i.Receipts = append(i.Receipts, t.PendingReceipt(target))
+		}
+		saved.Intents[id] = i
+	}
+	if len(saved.Intents) != 0 {
+		saved.Epoch++
+	}
+	return saved, nil
 }

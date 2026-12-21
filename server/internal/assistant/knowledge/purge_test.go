@@ -5,10 +5,10 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
-	"github.com/nwverse/persona/server/internal/memorypurge"
 )
 
 // Exercise the same bus deletion and pushed items path used by the manager.

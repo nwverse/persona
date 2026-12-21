@@ -2,12 +2,96 @@ package kb
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/memorypurge"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 )
+
+func TestPurgeMixedPersonProfileRecomputedAfterRetry(t *testing.T) {
+	e := testEngine(t, nil)
+	s := e.Store
+	for _, c := range []Chat{
+		{ID: "erase-a", Source: "erase", Kind: "dm", Name: "Erased chat", OneLine: "Erased preview"},
+		{ID: "keep-b", Source: "keep", Kind: "mail", Name: "Kept chat", OneLine: "Kept preview"},
+	} {
+		if err := s.PutChat(&c); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutSummary(KindChat, c.ID, c.Name+" details"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := &Person{ID: "mixed-person", Source: "keep", Name: "Example person", Chats: []string{"erase-a", "keep-b"},
+		Note: "Erased note", CommunicationStyle: "Erased style", Tagging: Tagging{
+			Pinned: "Owner confirmed fact", LockedFields: []string{"pinned", "note", "communication_style"},
+			Provenance: map[string]Provenance{
+				"note":                {By: "ext:profile", Evidence: []Evidence{{Chat: "erase-a", Note: "Erased evidence"}}},
+				"communication_style": {By: "ext:profile"},
+			},
+		}}
+	if err := s.PutPerson(p); err != nil {
+		t.Fatal(err)
+	}
+	for writer, profile := range map[string]PersonProfile{
+		"ext:profile": {
+			Facts: []ProfileItem{
+				{Text: "Erased mixed fact", Sources: []string{"chats/erase-a/messages/2026-11-01.md", "chats/keep-b"}},
+				{Text: "Kept fact", Sources: []string{"chats/keep-b"}},
+				{Text: "Erased uncertain fact", Sources: []string{"https://example.com/legacy"}},
+			},
+			Commitments: []ProfileCommitment{{Text: "Erased commitment", Owes: "user", Sources: []string{"chats/erase-a"}}},
+		},
+		UserWriter: {Facts: []ProfileItem{{Text: "Owner profile fact", Sources: []string{UserWriter}}}},
+	} {
+		if _, err := s.putProfile(p.ID, writer, &profile, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.writePersonSummary(p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if sum := s.Summary(KindPerson, p.ID); !strings.Contains(sum, "Erased mixed fact") || !strings.Contains(sum, "Erased chat details") {
+		t.Fatalf("missing mixed-source fixture: %s", sum)
+	}
+	indexFailure := errors.New("index unavailable")
+	if _, err := e.PurgeSourceWithIndex("erase", nil, func(kind string, ids []string) error {
+		if kind == KindPerson && slices.Contains(ids, p.ID) {
+			return indexFailure
+		}
+		return nil
+	}); !errors.Is(err, indexFailure) {
+		t.Fatalf("purge should remain retryable: %v", err)
+	}
+	if pending, _ := s.Person(p.ID); !slices.Contains(pending.Chats, "erase-a") {
+		t.Fatal("source association was lost before cleaning its derivatives")
+	}
+	if _, err := e.PurgeSourceWithIndex("erase", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.VerifyForgottenSource(t.Context(), "erase", nil); err != nil {
+		t.Fatal(err)
+	}
+	current, _ := s.Person(p.ID)
+	if !slices.Equal(current.Chats, []string{"keep-b"}) || current.Note != "" || current.CommunicationStyle != "" || current.Pinned != p.Pinned || len(current.Provenance) != 0 {
+		t.Fatalf("stale metadata or lost owner facts: %+v", current)
+	}
+	detail, err := e.Get(KindPerson, p.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := detail.Profiles["ext:profile"].Profile
+	if len(profile.Facts) != 1 || profile.Facts[0].Text != "Kept fact" || len(profile.Commitments) != 0 || strings.Contains(detail.Summary, "Erased") {
+		t.Fatalf("stale profile or summary: %+v\n%s", detail.Profiles, detail.Summary)
+	}
+	for _, want := range []string{"Kept chat details", "Kept fact", "Owner confirmed fact", "Owner profile fact"} {
+		if !strings.Contains(detail.Summary, want) {
+			t.Fatalf("missing retained material %q in %s", want, detail.Summary)
+		}
+	}
+}
 
 func TestPurgeMixedSourceArtifactRecomputed(t *testing.T) {
 	m := &topicModel{replies: []string{`{"summary":"Retained source only","one_line":"Retained source only"}`}}

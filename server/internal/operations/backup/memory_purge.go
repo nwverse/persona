@@ -4,16 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/memorypurge"
 )
 
 func readPurgeLedger(ctx context.Context, conn *pgx.Conn) (assistantwire.PurgeLedger, error) {
 	var out assistantwire.PurgeLedger
 	var raw []byte
-	err := conn.QueryRow(ctx, `SELECT value FROM settings WHERE key=$1`, memorypurge.SettingKey).Scan(&raw)
+	err := conn.QueryRow(ctx, `SELECT value FROM settings WHERE key=$1`, assistantwire.PurgeLedgerSetting).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return out, nil
 	}
@@ -52,7 +52,7 @@ func (b *postgresBackend) MergeMemoryPurge(ctx context.Context, target Target, s
 	if err != nil {
 		return targetError(target, "read backup memory tombstones", err)
 	}
-	merged, err := memorypurge.MergeRestore(saved, live)
+	merged, err := assistantwire.MergePurgeRestore(saved, live)
 	if err != nil {
 		return err
 	}
@@ -64,7 +64,7 @@ func (b *postgresBackend) MergeMemoryPurge(ctx context.Context, target Target, s
 		return err
 	}
 	_, err = stage.Exec(ctx, `INSERT INTO settings(key,value) VALUES($1,$2)
-		ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, memorypurge.SettingKey, raw)
+		ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, assistantwire.PurgeLedgerSetting, raw)
 	if err != nil {
 		return targetError(target, "merge memory tombstones", err)
 	}
@@ -73,8 +73,8 @@ func (b *postgresBackend) MergeMemoryPurge(ctx context.Context, target Target, s
 	if err != nil {
 		return targetError(target, "verify staged memory tombstones", err)
 	}
-	if !memorypurge.SameLedger(merged, readback) {
-		return memorypurge.ErrReadback
+	if !reflect.DeepEqual(merged, readback) {
+		return assistantwire.ErrPurgeReadback
 	}
 	return nil
 }

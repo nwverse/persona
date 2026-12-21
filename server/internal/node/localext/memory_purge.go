@@ -1,4 +1,4 @@
-package node
+package localext
 
 import (
 	"errors"
@@ -8,32 +8,28 @@ import (
 	"strings"
 )
 
-// purgeMemoryFile is the receipt-capable form of the existing delete
-// operation. The memory lock is held, so a profile merge cannot restore
-// a copy between deletion and readback.
-func (n *Node) purgeMemoryFile(a memoryOp) (any, error) {
+// PurgeMemoryFile erases the live and recoverable copies in the scope the
+// node reserved. The caller holds the memory lock through readback.
+func PurgeMemoryFile(a MemoryOp, dirs []string, mergeRoot, dreamReceiptsDir string) (any, error) {
 	if !memoryNameRe.MatchString(a.Name) || a.Name == memoryIndexName || a.PolicyEpoch == 0 {
 		return nil, errors.New("invalid memory purge")
 	}
-	key := memoryKey(a.Cwd)
-	dir := n.memoryDir(a.Cwd)
-	dirs := append([]string{dir}, n.memoryCopies(key, dir)...)
 	for _, path := range dirs {
 		if err := eraseMemoryFile(filepath.Join(path, a.Name)); err != nil {
 			return nil, err
 		}
-		if err := dropIndexLine(filepath.Join(path, memoryIndexName), a.Name); err != nil {
+		if err := DropIndexLine(filepath.Join(path, memoryIndexName), a.Name); err != nil {
 			return nil, err
 		}
 	}
 	// The profile merger archives prior versions and their index files.
 	// Remove the corresponding note and index reference in every run.
-	if err := walkMemoryPurge(n.memoryMergeRoot(key), func(path string, entry fs.DirEntry) error {
+	if err := walkMemoryPurge(mergeRoot, func(path string, entry fs.DirEntry) error {
 		switch entry.Name() {
 		case a.Name:
 			return eraseMemoryFile(path)
 		case memoryIndexName:
-			return dropIndexLine(path, a.Name)
+			return DropIndexLine(path, a.Name)
 		}
 		return nil
 	}); err != nil {
@@ -42,8 +38,8 @@ func (n *Node) purgeMemoryFile(a memoryOp) (any, error) {
 	// Dream receipts carry before/after copies of dreaming.md and the
 	// memory index. Receipts that could restore the forgotten file or
 	// its index entry must be invalidated.
-	if err := walkMemoryPurge(n.memoryDreamReceiptsDir(a.Cwd), func(path string, entry fs.DirEntry) error {
-		if a.Name == dreamNoteName {
+	if err := walkMemoryPurge(dreamReceiptsDir, func(path string, entry fs.DirEntry) error {
+		if a.Name == DreamNoteName {
 			return eraseMemoryFile(path)
 		}
 		content, err := os.ReadFile(path)

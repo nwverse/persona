@@ -80,7 +80,7 @@ func TestPurgeCoordinatorReceiptsAndRetry(t *testing.T) {
 	}
 	tombstone := i.Tombstone
 	i, err = ArchiveDone(ctx, st, tombstone, assistantwire.KBForgotten{Chats: 2})
-	if err != nil || i.ArchiveDone == false || LocalSettled(i) {
+	if err != nil || i.ArchiveDone == false || i.LocalSettled() {
 		t.Fatalf("partial local: %+v %v", i, err)
 	}
 	if err := Failed(ctx, st, tombstone); err != nil {
@@ -114,7 +114,7 @@ func TestPurgeCoordinatorReceiptsAndRetry(t *testing.T) {
 	}
 	dirtyEngine.wrongEpoch = false
 	i, err = ResumeEngines(ctx, st, i, resolve)
-	if err != nil || i.Phase != assistantwire.PurgeComplete || Pending(i) || failedEngine.calls != 2 || okEngine.calls != 1 {
+	if err != nil || i.Phase != assistantwire.PurgeComplete || i.Pending() || failedEngine.calls != 2 || okEngine.calls != 1 {
 		t.Fatalf("complete: %+v %v", i, err)
 	}
 	i, err = Accept(ctx, st, "purge-1", selector, targets)
@@ -199,7 +199,7 @@ func TestPurgeRestoreMergesNewerTombstones(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	merged, err := MergeRestore(snapshot, live)
+	merged, err := assistantwire.MergePurgeRestore(snapshot, live)
 	if err != nil || merged.Epoch <= live.Epoch || merged.Intents["old"].Phase != assistantwire.PurgeComplete ||
 		merged.Intents["new"].ArchiveDone || !TargetBlocked(merged, target) || !SourceBlocked(merged, "new-source", false) {
 		t.Fatalf("merge: %+v %v", merged, err)

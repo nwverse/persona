@@ -6,12 +6,11 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
-	"github.com/nwverse/persona/server/internal/imessagewire"
-	"github.com/nwverse/persona/server/internal/memorypurge"
 )
 
 func memoryPurgeTargets(p *extension.Extension) []assistantwire.PurgeTarget {
@@ -62,7 +61,7 @@ func (h *Manager) beginConnectorPurge(ctx context.Context, source string, inbox 
 	if err != nil {
 		return "", nil, err
 	}
-	if memorypurge.LocalSettled(i) {
+	if i.LocalSettled() {
 		result := sourceForgotten{KBForgotten: i.Archive, Inbox: i.Inbox, PurgeID: i.Tombstone.ID, PurgePhase: i.Phase}
 		return i.Tombstone.ID, &result, nil
 	}
@@ -146,7 +145,7 @@ func (h *Manager) resumeConnectorPurge(ctx context.Context, st memorypurge.Store
 		return out, errors.Join(err, loadErr)
 	}
 	intent = ledger.Intents[t.ID]
-	if memorypurge.LocalSettled(intent) {
+	if intent.LocalSettled() {
 		intent, loadErr = memorypurge.ResumeEngines(ctx, st, intent, h.resolvePurgeEngine)
 	}
 	out.PurgePhase = intent.Phase
@@ -205,32 +204,22 @@ func (h *Manager) retryMemoryPurges(ctx context.Context, st memorypurge.Store) {
 		return
 	}
 	for _, intent := range l.Intents {
-		if !memorypurge.Pending(intent) || ctx.Err() != nil {
+		if !intent.Pending() || ctx.Err() != nil {
 			continue
 		}
 		t := intent.Tombstone
-		if t.Selector.Artifact != nil && !memorypurge.LocalSettled(intent) {
+		if t.Selector.Artifact != nil && !intent.LocalSettled() {
 			// The provenance service owns node file cleanup.
 			continue
 		}
 		finish := func() {}
-		if !memorypurge.LocalSettled(intent) {
+		if !intent.LocalSettled() {
 			// The public deletion path already switched off this source,
 			// but a restored snapshot can contain an older switch.
-			if t.Selector.Source == imessagewire.ID {
-				if err := h.imessageSettingsMu.lock(ctx); err != nil {
+			if builtinNodeHandoff(t.Selector.Source) {
+				finish, err = h.startIMessagePurgeRetry(ctx)
+				if err != nil {
 					continue
-				}
-				finish = h.imessageSettingsMu.unlock
-				if err := h.store.PutSetting(ctx, imessageAIKey, false); err != nil {
-					finish()
-					continue
-				}
-				if reader := h.imessageSurfaceLocked(); reader != nil {
-					if err := h.applySavedIMessageAI(ctx, reader, false); err != nil {
-						finish()
-						continue
-					}
 				}
 			} else if h.connectors.Get(t.Selector.Source) != nil {
 				finish, err = h.startConnectorCleanup(ctx, t.Selector.Source, !t.Selector.IncludeInbox)
@@ -243,7 +232,7 @@ func (h *Manager) retryMemoryPurges(ctx context.Context, st memorypurge.Store) {
 		// The HTTP call may have settled steps since this round's snapshot.
 		current, err := memorypurge.Load(ctx, st)
 		if err == nil {
-			if i, ok := current.Intents[t.ID]; ok && memorypurge.Pending(i) {
+			if i, ok := current.Intents[t.ID]; ok && i.Pending() {
 				round, cancel := context.WithTimeout(ctx, kbForgetWait)
 				if i.Tombstone.Selector.Artifact != nil {
 					_, _ = memorypurge.ResumeEngines(round, st, i, h.resolvePurgeEngine)

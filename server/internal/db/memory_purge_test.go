@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/memorypurge"
 )
 
 func TestMemoryPurgeDurableIntentAndArtifactErasure(t *testing.T) {

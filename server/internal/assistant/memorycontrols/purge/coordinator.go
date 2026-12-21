@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -22,13 +21,13 @@ import (
 
 // SettingKey is the manager's durable purge and tombstone ledger. One atomic
 // row update assigns the epoch and records all required cleanup obligations.
-const SettingKey = "memory.purge_ledger.v1"
+const SettingKey = assistantwire.PurgeLedgerSetting
 
 var (
 	ErrRevoked     = errors.New("memory policy revision revoked")
-	ErrConflict    = errors.New("purge request conflicts with its durable intent")
+	ErrConflict    = assistantwire.ErrPurgeConflict
 	ErrUnavailable = errors.New("memory purge ledger unavailable")
-	ErrReadback    = errors.New("memory purge readback incomplete")
+	ErrReadback    = assistantwire.ErrPurgeReadback
 )
 
 type Store interface {
@@ -113,11 +112,6 @@ func normalize(selector assistantwire.PurgeSelector) assistantwire.PurgeSelector
 	return selector
 }
 
-func sameSelector(a, b assistantwire.PurgeSelector) bool {
-	return a.Source == b.Source && a.IncludeInbox == b.IncludeInbox && slices.Equal(a.ArchiveSources, b.ArchiveSources) &&
-		reflect.DeepEqual(a.Artifact, b.Artifact)
-}
-
 func newID() assistantwire.PurgeID {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
@@ -148,32 +142,9 @@ func Register(ctx context.Context, st Store, targets []assistantwire.PurgeTarget
 		return nil
 	}
 	_, err = update(ctx, st, func(l *assistantwire.PurgeLedger) (bool, error) {
-		return register(l, targets), nil
+		return l.RegisterTargets(targets), nil
 	})
 	return err
-}
-
-func register(l *assistantwire.PurgeLedger, targets []assistantwire.PurgeTarget) bool {
-	changed := false
-	for _, target := range targets {
-		if target.Installation == "" || target.Dataset == "" || slices.Contains(l.Installations, target) {
-			continue
-		}
-		l.Installations = append(l.Installations, target)
-		changed = true
-		for id, intent := range l.Intents {
-			intent.Receipts = append(intent.Receipts, pendingReceipt(intent.Tombstone, target))
-			if LocalSettled(intent) {
-				advance(&intent)
-			}
-			l.Intents[id] = intent
-		}
-	}
-	return changed
-}
-
-func pendingReceipt(t assistantwire.PurgeTombstone, target assistantwire.PurgeTarget) assistantwire.PurgeReceipt {
-	return assistantwire.PurgeReceipt{Target: target, ID: t.ID, Epoch: t.Epoch, Pending: 1}
 }
 
 // Accept atomically establishes the tombstone and the access fence. A legacy
@@ -190,25 +161,25 @@ func Accept(ctx context.Context, st Store, id assistantwire.PurgeID, selector as
 	ledger, err := update(ctx, st, func(l *assistantwire.PurgeLedger) (bool, error) {
 		if id != "" {
 			if old, ok := l.Intents[id]; ok {
-				if !sameSelector(old.Tombstone.Selector, selector) {
+				if !old.Tombstone.Selector.Equal(selector) {
 					return false, ErrConflict
 				}
-				return register(l, targets), nil
+				return l.RegisterTargets(targets), nil
 			}
 		} else {
 			for key, old := range l.Intents {
-				if !LocalSettled(old) && sameSelector(old.Tombstone.Selector, selector) {
+				if !old.LocalSettled() && old.Tombstone.Selector.Equal(selector) {
 					requestID = key
-					return register(l, targets), nil
+					return l.RegisterTargets(targets), nil
 				}
 			}
 		}
-		register(l, targets)
+		l.RegisterTargets(targets)
 		l.Epoch++
 		t := assistantwire.PurgeTombstone{ID: requestID, Selector: selector, Epoch: l.Epoch}
 		intent := assistantwire.PurgeIntent{Tombstone: t, Phase: assistantwire.PurgeAccepted, InboxDone: !selector.IncludeInbox}
 		for _, target := range l.Installations {
-			intent.Receipts = append(intent.Receipts, pendingReceipt(t, target))
+			intent.Receipts = append(intent.Receipts, t.PendingReceipt(target))
 		}
 		// Accepted and fenced are deliberately in the same durable update:
 		// there is no committed window in which a deletion can still recall.
@@ -217,34 +188,6 @@ func Accept(ctx context.Context, st Store, id assistantwire.PurgeID, selector as
 		return true, nil
 	})
 	return ledger.Intents[requestID], err
-}
-
-func LocalSettled(i assistantwire.PurgeIntent) bool {
-	if i.Tombstone.Selector.Artifact != nil {
-		return i.ArtifactDone
-	}
-	return i.ArchiveDone && i.InboxDone
-}
-
-func Pending(i assistantwire.PurgeIntent) bool {
-	if !LocalSettled(i) {
-		return true
-	}
-	return slices.ContainsFunc(i.Receipts, func(r assistantwire.PurgeReceipt) bool { return !r.Verified })
-}
-
-func advance(i *assistantwire.PurgeIntent) {
-	if !LocalSettled(*i) {
-		i.Phase = assistantwire.PurgeFenced
-		return
-	}
-	if Pending(*i) {
-		if i.Phase != assistantwire.PurgeEnginePending {
-			i.Phase = assistantwire.PurgeLocalDone
-		}
-	} else {
-		i.Phase = assistantwire.PurgeComplete
-	}
 }
 
 func editIntent(ctx context.Context, st Store, id assistantwire.PurgeID, epoch assistantwire.PolicyEpoch, edit func(*assistantwire.PurgeIntent) bool) (assistantwire.PurgeIntent, error) {
@@ -268,7 +211,7 @@ func ArchiveDone(ctx context.Context, st Store, t assistantwire.PurgeTombstone, 
 			return false
 		}
 		i.ArchiveDone, i.Archive = true, counts
-		advance(i)
+		i.Advance()
 		return true
 	})
 }
@@ -279,7 +222,7 @@ func ArtifactDone(ctx context.Context, st Store, t assistantwire.PurgeTombstone)
 			return false
 		}
 		i.ArtifactDone = true
-		advance(i)
+		i.Advance()
 		return true
 	})
 }
@@ -290,7 +233,7 @@ func InboxDone(ctx context.Context, st Store, t assistantwire.PurgeTombstone, co
 			return false
 		}
 		i.InboxDone, i.Inbox = true, count
-		advance(i)
+		i.Advance()
 		return true
 	})
 }
@@ -299,7 +242,7 @@ func InboxDone(ctx context.Context, st Store, t assistantwire.PurgeTombstone, co
 // steps or the fence. Provider outages remain pending.
 func Failed(ctx context.Context, st Store, t assistantwire.PurgeTombstone) error {
 	_, err := editIntent(ctx, st, t.ID, t.Epoch, func(i *assistantwire.PurgeIntent) bool {
-		if LocalSettled(*i) || i.Phase == assistantwire.PurgeFailed {
+		if i.LocalSettled() || i.Phase == assistantwire.PurgeFailed {
 			return false
 		}
 		i.Phase = assistantwire.PurgeFailed
@@ -444,7 +387,7 @@ func CommitWork(ctx context.Context, write func() error) error {
 // ResumeEngines retries only obligations without a verified receipt. A nil
 // resolver result represents an unavailable, disabled or legacy installation.
 func ResumeEngines(ctx context.Context, st Store, intent assistantwire.PurgeIntent, resolve func(assistantwire.PurgeTarget) Engine) (assistantwire.PurgeIntent, error) {
-	if !LocalSettled(intent) {
+	if !intent.LocalSettled() {
 		return intent, nil
 	}
 	t := intent.Tombstone
@@ -491,7 +434,7 @@ func ResumeEngines(ctx context.Context, st Store, intent assistantwire.PurgeInte
 			for n, current := range i.Receipts {
 				if current.Target == receipt.Target && !current.Verified && current != receipt {
 					i.Receipts[n] = receipt
-					advance(i)
+					i.Advance()
 					return true
 				}
 			}
@@ -510,37 +453,3 @@ func validReceipt(t assistantwire.PurgeTombstone, target assistantwire.PurgeTarg
 		r.Recomputed <= r.Matched-r.Removed && r.Pending == r.Matched-r.Removed-r.Recomputed &&
 		r.Operation != "" && len(r.Operation) <= 128
 }
-
-// MergeRestore keeps newer tombstones when installing an older snapshot.
-// Receipts belonging to state that was rolled back must be earned again.
-// A tombstone already settled in the backup is not replayed against later
-// data from that same backup.
-func MergeRestore(saved, current assistantwire.PurgeLedger) (assistantwire.PurgeLedger, error) {
-	if saved.Intents == nil {
-		saved.Intents = make(map[assistantwire.PurgeID]assistantwire.PurgeIntent)
-	}
-	saved.Epoch = max(saved.Epoch, current.Epoch)
-	register(&saved, current.Installations)
-	for id, live := range current.Intents {
-		if old, ok := saved.Intents[id]; ok {
-			if !sameSelector(old.Tombstone.Selector, live.Tombstone.Selector) || old.Tombstone.Epoch != live.Tombstone.Epoch {
-				return assistantwire.PurgeLedger{}, ErrConflict
-			}
-			continue
-		}
-		t := live.Tombstone
-		i := assistantwire.PurgeIntent{Tombstone: t, Phase: assistantwire.PurgeFenced, InboxDone: !t.Selector.IncludeInbox}
-		for _, target := range saved.Installations {
-			i.Receipts = append(i.Receipts, pendingReceipt(t, target))
-		}
-		saved.Intents[id] = i
-	}
-	if len(saved.Intents) != 0 {
-		saved.Epoch++ // pre-restore operation generations cannot commit.
-	}
-	return saved, nil
-}
-
-// SameLedger compares restored metadata after round-tripping through
-// Postgres. The setting contains no content payloads.
-func SameLedger(a, b assistantwire.PurgeLedger) bool { return reflect.DeepEqual(a, b) }
