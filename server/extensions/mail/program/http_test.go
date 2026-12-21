@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -273,5 +274,34 @@ func TestHTTPSendReferences(t *testing.T) {
 		if code, _ := doJSON(t, s, http.MethodPost, "/api/v1/mail/send", body); code != http.StatusBadRequest {
 			t.Errorf("references %s: status = %d, want 400", refs, code)
 		}
+	}
+}
+
+func TestHTTPOAuthStartAcceptsEmptyChunkedBody(t *testing.T) {
+	s, _ := newOAuthService(t)
+	if err := s.SetMicrosoftClientID(t.Context(), testMSClient); err != nil {
+		t.Fatalf("SetMicrosoftClientID: %v", err)
+	}
+	for _, path := range []string{
+		"/api/v1/mail/oauth/google/start",
+		"/api/v1/mail/oauth/microsoft/start",
+	} {
+		t.Run(path, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, path, io.NopCloser(strings.NewReader("")))
+			r.ContentLength = -1
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				t.Fatalf("POST %s with empty unknown-length body: status = %d, body = %s", path, w.Code, w.Body.String())
+			}
+
+			bad := httptest.NewRequest(http.MethodPost, path, io.NopCloser(strings.NewReader(`{"login_hint":`)))
+			bad.ContentLength = -1
+			badW := httptest.NewRecorder()
+			s.Handler().ServeHTTP(badW, bad)
+			if badW.Code != http.StatusBadRequest {
+				t.Fatalf("POST %s with malformed JSON: status = %d, want 400", path, badW.Code)
+			}
+		})
 	}
 }
