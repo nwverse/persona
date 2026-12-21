@@ -641,7 +641,7 @@ jobs:
     permissions:
       contents: read
       checks: write
-    name: Collect verified platform artifacts
+    name: All available release-PR checks passed
     needs: [plan, cli-web, android, apple, windows]
     # A failed or skipped dependency normally skips this whole job, including its failure-conclusion step. Always run
     # the aggregate for an actual release plan so the exact merge-result check cannot remain pending indefinitely.

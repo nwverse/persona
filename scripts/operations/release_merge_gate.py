@@ -121,11 +121,12 @@ def verified_run(repository, number, head, merge, title, branch, *, merged=False
             yield from values
 
     matches = [check for check in items(f"commits/{merge}/check-runs?per_page=100", "check_runs")
-               if check.get("name") == checks.CHECK_NAME and check.get("head_sha") == merge]
+               if check.get("name") == checks.CHECK_NAME and check.get("head_sha") == merge
+               and check.get("external_id") == checks.external_id(number, merge)]
     if len(matches) != 1:
         raise ReleaseMergeError("expected a unique verification check for this merge")
     check = matches[0]
-    if (check.get("external_id") != checks.external_id(number, merge) or check["app"]["slug"] != "github-actions"
+    if (check["app"]["slug"] != "github-actions"
             or check["status"] != "completed" or check["conclusion"] != "success"):
         raise ReleaseMergeError("the exact release verification check did not pass")
     proof = json.loads(check["output"]["summary"])

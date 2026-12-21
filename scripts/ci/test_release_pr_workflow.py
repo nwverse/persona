@@ -481,7 +481,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('ref: ${{ needs.plan.outputs.commit }}\n          fetch-depth: 0', pr)
         self.assertIn('ref: ${{ github.sha }}', publish)
         self.assertLess(publish.index('actions/checkout@v4'), publish.index('authorize --pr-json'))
-        self.assertLess(pr.index('actions/checkout@v4', pr.index('name: Collect verified platform artifacts')), pr.index('verify-artifacts --plan', pr.index('name: Collect verified platform artifacts')))
+        self.assertLess(pr.index('actions/checkout@v4', pr.index('name: All available release-PR checks passed')), pr.index('verify-artifacts --plan', pr.index('name: All available release-PR checks passed')))
         self.assertIn('GITHUB_WORKSPACE', pr)
         self.assertIn('ci_release_config.py public', pr)
         self.assertIn('releases/latest/download', (ROOT / 'scripts/operations/ci_release_config.py').read_text())

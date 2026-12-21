@@ -85,6 +85,37 @@ class ReleaseMergeGateTests(unittest.TestCase):
                 gate.main(["gate", "7", COMMIT, self.title, *args], env={"GITHUB_REPOSITORY": self.repo},
                           runner=self.successful)
 
+    def test_credential_check_is_selected_over_the_actions_job_check_with_the_same_name(self):
+        credential = self.check()
+        actions_job = {
+            "name": gate.checks.CHECK_NAME,
+            "head_sha": MERGE,
+            # The Actions verify job carries a plain runner UUID, not the sealed credential id.
+            "external_id": "8f3c1d2e-9b4a-4f6d-8c21-0a1b2c3d4e5f",
+            "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"},
+            "output": {"summary": "not the sealed receipt"},
+        }
+
+        def runner(checks):
+            def api(command, **kwargs):
+                if "check-runs" in command[2]:
+                    return json.dumps({"check_runs": checks})
+                return self.successful(command, **kwargs)
+            return api
+
+        # The renamed-back Actions job and the release_merge_check credential share a name;
+        # only the external_id-bound credential is the unique authoritative check.
+        self.assertEqual(
+            gate.require_verified(self.repo, 7, COMMIT, self.title, runner=runner([actions_job, credential])),
+            self.proof)
+        # A same-name Actions check with a plain UUID can never authorize the merge.
+        with self.assertRaises(gate.ReleaseMergeError):
+            gate.require_verified(self.repo, 7, COMMIT, self.title, runner=runner([actions_job]))
+        # Two credential check-runs owning the same exact merge result stay ambiguous and fail closed.
+        with self.assertRaises(gate.ReleaseMergeError):
+            gate.require_verified(self.repo, 7, COMMIT, self.title,
+                                 runner=runner([credential, dict(credential)]))
+
     def test_legacy_descriptor_keeps_the_target_and_defaults_only_the_missing_role(self):
         del self.descriptor["bridge"]
 
