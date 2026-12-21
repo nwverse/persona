@@ -55,14 +55,21 @@ export class DesktopRinger {
       action: index => answered(index === 0 ? "answer" : "decline"),
       click: () => answered("open"),
     });
-    const stopAttention = this.deps.attention();
-    this.deps.showInactive();
+    let stopAttention: (() => void) | undefined;
+    const teardown = () => {
+      try { shown.close(); } catch { /* notification already closed */ }
+      try { stopAttention?.(); } catch { /* attention already stopped */ }
+    };
+    try {
+      stopAttention = this.deps.attention();
+      this.deps.showInactive();
+    } catch (error) {
+      teardown();
+      throw error;
+    }
     entry = {
       ring: r,
-      stop: () => {
-        shown.close();
-        stopAttention();
-      },
+      stop: teardown,
       act: answered,
     };
     this.rings.set(r.id, entry);
