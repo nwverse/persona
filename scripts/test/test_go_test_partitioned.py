@@ -241,6 +241,20 @@ class PlanTests(unittest.TestCase):
                          "./internal/assistant partition (1 tests)")
         self.assertEqual(gtp.describe(["go", "test", "-count=1", "./internal/hub", "./internal/kb"]), "2 package(s)")
 
+    def test_describe_handles_trailing_args_empty_run_and_flag_values_named_run(self):
+        self.assertEqual(
+            gtp.describe(["go", "test", "-run", "^(TestA|TestB|TestC)$", NODE, "--", "-coverprofile"]),
+            "./internal/node partition (3 tests)",
+        )
+        self.assertEqual(
+            gtp.describe(["go", "test", "-run", "", "-run", "^(TestA|TestB|TestC)$", NODE]),
+            "./internal/node partition (3 tests)",
+        )
+        self.assertEqual(
+            gtp.describe(["go", "test", "-skip", "-run", "-run", "^(TestA|TestB)$", ASSISTANT]),
+            "./internal/assistant partition (2 tests)",
+        )
+
     def test_build_flags_forwards_only_build_affecting_flags_to_discovery(self):
         flags = [
             "-count=1", "-p", "1", "-timeout", "290s", "-v", "-skip", "-race",
@@ -378,6 +392,66 @@ class TimeoutFollowUpTests(unittest.TestCase):
             self.assertNotEqual(gtp.run([part], run_once=run_once), 0)
         self.assertEqual(len(calls), 1 + gtp.FOLLOW_UPS)
         self.assertEqual(gtp.partition_tests(calls[-1][0]), names[gtp.FOLLOW_UPS:])
+
+    def test_partition_tests_and_with_tests_ignore_earlier_empty_run_flag_values_and_trailing_args(self):
+        panic_out = (
+            "--- PASS: TestA (0.10s)\n"
+            "panic: test timed out: TestB ran for longer than the 5m0s one test may take\n"
+        )
+        cases = (
+            (
+                ["go", "test", "-run", "", "-run", "^(TestA|TestB|TestC)$", ASSISTANT],
+                ["go", "test", "-run", "", "-run", "^(TestC)$", ASSISTANT],
+            ),
+            (
+                ["go", "test", "-skip", "-run", "-run", "^(TestA|TestB|TestC)$", ASSISTANT, "--", "-run", "^(Wrong)$"],
+                ["go", "test", "-skip", "-run", "-run", "^(TestC)$", ASSISTANT, "--", "-run", "^(Wrong)$"],
+            ),
+        )
+        for command, expected_retry in cases:
+            with self.subTest(command=command):
+                self.assertEqual(gtp.partition_tests(command), ["TestA", "TestB", "TestC"])
+                self.assertEqual(gtp.unfinished(command, panic_out), ["TestC"])
+                self.assertEqual(gtp.with_tests(command, ["TestC"]), expected_retry)
+
+    def test_unpartitioned_package_panic_recovers_with_empty_run_skip_value_or_trailing_run_token(self):
+        panic_out = "\n".join([
+            '{"Action":"run","Package":"example/server/internal/kb","Test":"TestOne"}',
+            '{"Action":"pass","Package":"example/server/internal/kb","Test":"TestOne","Elapsed":0.1}',
+            '{"Action":"run","Package":"example/server/internal/kb","Test":"TestTwo"}',
+            '{"Action":"output","Package":"example/server/internal/kb","Test":"TestTwo","Output":"panic: boom\\n"}',
+            '{"Action":"fail","Package":"example/server/internal/kb","Elapsed":0.2}',
+        ])
+        cases = (
+            (
+                ["go", "test", "-json", "-count=1", "-run", "", "./internal/kb"],
+                ["go", "test", "-json", "-count=1", "-run", "", "-run", "^(TestThree)$", "example/server/internal/kb"],
+            ),
+            (
+                ["go", "test", "-json", "-count=1", "-skip", "-run", "./internal/kb"],
+                ["go", "test", "-json", "-count=1", "-skip", "-run", "-run", "^(TestThree)$", "example/server/internal/kb"],
+            ),
+            (
+                ["go", "test", "-json", "-count=1", "./internal/kb", "--", "-run"],
+                ["go", "test", "-json", "-count=1", "-run", "^(TestThree)$", "example/server/internal/kb", "--", "-run"],
+            ),
+        )
+        for batch, expected_retry in cases:
+            with self.subTest(batch=batch):
+                calls = []
+
+                def run_once(commands):
+                    calls.append(commands)
+                    if len(calls) == 1:
+                        return 1, [panic_out]
+                    return 0, ['{"Action":"pass","Package":"example/server/internal/kb","Test":"TestThree","Elapsed":0.1}\n']
+
+                listed = mock.Mock(return_value=["TestOne", "TestTwo", "TestThree"])
+                with mock.patch("sys.stdout", new_callable=io.StringIO):
+                    status = gtp.run([batch], run_once=run_once, list_pkg_tests=listed)
+                self.assertNotEqual(status, 0)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[1], [expected_retry])
 
 
 class SubtreePlanTests(unittest.TestCase):
