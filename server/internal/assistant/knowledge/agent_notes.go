@@ -47,16 +47,17 @@ func (c *Component) AgentKnowledgeCallScoped(ctx context.Context, name string, a
 // AgentKnowledgeCallForWorker resolves repository identity inside the same
 // read-only adapter used by dispatch, then applies the task project boundary.
 func (c *Component) AgentKnowledgeCallForWorker(ctx context.Context, m assistantwire.Device, cwd, project string, name string, args json.RawMessage, typed, backgroundOn bool) proto.ToolResult {
-	scope := &kb.AgentNotesRecallScope{Project: project, Cwd: cwd, Home: m.Home, HomeReal: m.HomeReal}
+	repoOrigin := ""
 	if cwd != "" {
 		probe, cancel := context.WithTimeout(ctx, time.Second)
 		var repo proto.RepositoryIdentity
 		if err := c.host.Call(probe, m.ID, proto.MethodGitStatus, proto.GitIdentityParams{Cwd: cwd, IdentityOnly: true}, &repo); err == nil && repo.IsRepo {
-			scope.Repo = repo.Origin
+			repoOrigin = repo.Origin
 		}
 		cancel()
 	}
-	return c.AgentKnowledgeCallScoped(ctx, name, args, typed, backgroundOn, scope)
+	scope := kb.NewAgentNotesRecallScope(project, repoOrigin, cwd, m.Home, m.HomeReal)
+	return c.AgentKnowledgeCallScoped(ctx, name, args, typed, backgroundOn, &scope)
 }
 
 func (c *Component) agentKnowledgeCall(ctx context.Context, name string, args json.RawMessage, typed, backgroundOn bool, scope *kb.AgentNotesRecallScope) proto.ToolResult {

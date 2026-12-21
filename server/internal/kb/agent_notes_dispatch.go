@@ -22,11 +22,15 @@ type agentNoteScope struct {
 // worker may query a published note when it belongs to the task project, is
 // explicitly always shared, or matches the task's repository/directory.
 type AgentNotesRecallScope struct {
-	Project  string
-	Repo     string
-	Cwd      string
-	Home     string
-	HomeReal string
+	project  string
+	repo     string
+	cwd      string
+	home     string
+	homeReal string
+}
+
+func NewAgentNotesRecallScope(project, repo, cwd, home, homeReal string) AgentNotesRecallScope {
+	return AgentNotesRecallScope{project: project, repo: repo, cwd: cwd, home: home, homeReal: homeReal}
 }
 
 func parseAgentNote(note string) (agentNoteScope, string) {
@@ -168,6 +172,6 @@ func AgentNoteVisibleForRecall(archive, path string, scope AgentNotesRecallScope
 		return false
 	}
 	meta, _ := parseAgentNote(note)
-	project := parts[0] == KindProject && strings.TrimSpace(scope.Project) != "" && parts[1] == scope.Project
-	return project || meta.Always || meta.matchesRepo(scope.Repo) || proto.DirPatternMatchedOn(scope.Cwd, scope.Home, scope.HomeReal, meta.Dirs) != ""
+	project := parts[0] == KindProject && strings.TrimSpace(scope.project) != "" && parts[1] == scope.project
+	return project || meta.Always || meta.matchesRepo(scope.repo) || proto.DirPatternMatchedOn(scope.cwd, scope.home, scope.homeReal, meta.Dirs) != ""
 }

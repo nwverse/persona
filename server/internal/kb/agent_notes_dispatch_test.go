@@ -130,7 +130,7 @@ func TestAgentNotesRecallScopeUsesProjectRepoAndAlwaysOnce(t *testing.T) {
 	write("topics/always", "---\nagent_notes: {always: true}\n---\n# Always\nKeep the receipt.")
 	write("topics/repo", "---\nagent_notes: {repos: [github.com/example/widget]}\n---\n# Repo\nRun the repository check.")
 	write("topics/unrelated", "# Unrelated\nDo not carry this.")
-	scope := AgentNotesRecallScope{Project: "alpha", Repo: "github.com/example/widget", Cwd: "/work/widget", Home: "/home/me"}
+	scope := NewAgentNotesRecallScope("alpha", "github.com/example/widget", "/work/widget", "/home/me", "")
 	paths, truncated, err := SearchAgentNotesForRecall(t.Context(), archive, "the", scope)
 	if err != nil || truncated {
 		t.Fatalf("recall search = %v, truncated=%t, err=%v", paths, truncated, err)
