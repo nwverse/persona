@@ -124,6 +124,7 @@ export default class EntryAbility extends UIAbility {
   private stage: window.WindowStage | undefined;
   private mockWindow: ClientModel | undefined;
   private normalStarted: boolean = false;
+  private normalActivationDeferred: boolean = false;
 
   private launchMockHub(want: Want): boolean {
     if (!want.parameters?.['mockHubUrl']) return false;
@@ -134,6 +135,11 @@ export default class EntryAbility extends UIAbility {
     } catch (_) { return false; }
     this.lifecycle++;
     this.shareGeneration++;
+    if (this.normalStarted && this.visible) {
+      this.suspendNormalInputs();
+      deviceFeatures.background(false).catch(() => {});
+      client.background(false).catch(() => {});
+    }
     this.visible = false;
     nativeEnvironment.update(this.context.config);
     // Override only this window's strings, not the user's saved app language.
@@ -150,11 +156,13 @@ export default class EntryAbility extends UIAbility {
   private loadIndex(stage: window.WindowStage): void {
     this.stage = stage;
     const model = this.mockWindow;
-    stage.loadContent('pages/Index', (error) => {
-      if (this.destroyed || model !== this.mockWindow) return;
-      if (error.code) { (model || client).error = 'failed'; return; }
-      if (model) this.applyAppearance(model);
-    });
+    try {
+      stage.loadContent('pages/Index', (error) => {
+        if (this.destroyed || model !== this.mockWindow) return;
+        if (error.code) { (model || client).error = 'failed'; return; }
+        if (model) this.applyAppearance(model);
+      });
+    } catch (_) { (model || client).error = 'failed'; }
   }
 
   coldStartElapsedMs(): number { return this.lastColdStartMs; }
@@ -227,6 +235,7 @@ export default class EntryAbility extends UIAbility {
       }
     });
     ClientModel.registerModelSyncHook((model: ClientModel, context: common.Context): void => {
+      if (this.destroyed || this.mockWindow) return;
       syncHomeShortcutsFromModel(model, context);
       nativeDesktopStatusBar.syncFromModel(model, context).catch(() => {});
       nativeFloatWindow.syncFromModel(model);
@@ -281,31 +290,42 @@ export default class EntryAbility extends UIAbility {
       }
     }
     client.initialize(this.context).then(() => {
-      if (this.destroyed || this.mockWindow) return;
-      if (client.bootstrapMetrics) {
-        this.lastColdStartMs = client.bootstrapMetrics.totalMs;
+      if (this.destroyed) return;
+      if (this.mockWindow) {
+        this.normalActivationDeferred = true;
+        return;
       }
-      if (client.demo) {
-        nativeWorkScheduler.cancelPeriodicRefresh(this.context);
-      } else if (client.profile.id) {
-        if (typeof nativeWorkScheduler.scheduleAdaptiveRefresh === 'function') {
-          nativeWorkScheduler.scheduleAdaptiveRefresh(this.context).catch(() => {});
-        } else {
-          nativeWorkScheduler.schedulePeriodicRefresh(this.context);
-        }
-      }
-      this.reconcileBackgroundWorkOnResume();
-      syncHomeShortcutsFromModel(client, this.context);
-      nativeDesktopStatusBar.syncFromModel(client, this.context).catch(() => {});
-      nativeFloatWindow.syncFromModel(client);
-      this.syncFloatWindowPulse(client);
-      if (!this.visible) return;
-      this.applyAppearance(client);
-      this.dispatchNotification();
-      this.dispatchMeetingGuardEnd();
-      this.dispatchXiaoYiRoute();
-      this.consumeShareHandoffOnResume();
+      this.activateNormalWindow();
     }).catch(() => { client.error = 'failed'; client.ready = true; });
+  }
+  private activateNormalWindow(): void {
+    // Closing a mock window has already restored the normal color mode.
+    if (this.visible && !this.normalActivationDeferred) this.applyAppearance(client);
+    this.normalActivationDeferred = false;
+    if (client.bootstrapMetrics) {
+      this.lastColdStartMs = client.bootstrapMetrics.totalMs;
+    }
+    if (client.demo) {
+      nativeWorkScheduler.cancelPeriodicRefresh(this.context);
+    } else if (client.profile.id) {
+      if (typeof nativeWorkScheduler.scheduleAdaptiveRefresh === 'function') {
+        nativeWorkScheduler.scheduleAdaptiveRefresh(this.context).catch(() => {});
+      } else {
+        nativeWorkScheduler.schedulePeriodicRefresh(this.context);
+      }
+    }
+    this.reconcileBackgroundWorkOnResume();
+    syncHomeShortcutsFromModel(client, this.context);
+    nativeDesktopStatusBar.syncFromModel(client, this.context).catch(() => {});
+    nativeFloatWindow.syncFromModel(client);
+    this.syncFloatWindowPulse(client);
+    if (this.visible) this.dispatchNormalWants();
+  }
+  private dispatchNormalWants(checkHandoff: boolean = true): void {
+    this.dispatchNotification();
+    this.dispatchMeetingGuardEnd();
+    this.dispatchXiaoYiRoute();
+    if (checkHandoff || this.pendingShareHandoffToken) this.consumeShareHandoffOnResume();
   }
   private reconcileBackgroundWorkOnResume(): void {
     if (!client.ready) return;
@@ -418,19 +438,33 @@ export default class EntryAbility extends UIAbility {
     this.applyAppearance(client);
   }
   private applyAppearance(model: ClientModel): void {
-    this.context.getApplicationContext().setColorMode(model.appearance === 1 ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
-      model.appearance === 2 ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+    try {
+      this.context.getApplicationContext().setColorMode(model.appearance === 1 ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
+        model.appearance === 2 ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+    } catch (_) { model.error = 'failed'; }
   }
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     if (this.launchMockHub(want)) return;
+    const replay = this.normalActivationDeferred;
     if (this.mockWindow) {
       if (want.parameters?.['mockHubUrl'] !== undefined) return;
       this.closeMockWindow();
-      this.visible = true;
+      this.visible = nativeEnvironment.foreground;
       const cold = !this.normalStarted;
       if (cold) this.startNormal(want, launchParam);
       if (this.stage) this.loadIndex(this.stage);
       if (cold) return;
+      if (this.visible) {
+        this.resumeNormalInputs();
+        client.activateForeground();
+        if (client.ready) {
+          client.foregrounded().catch(() => { client.error = 'failed'; });
+          deviceFeatures.foreground().catch(() => {});
+          clipboardOfferWatcher.onForeground(this.context, client).catch(() => {});
+        }
+      }
+      // Drain pending startup routes before the exiting Want can replace them.
+      if (replay) this.activateNormalWindow();
     }
     nativeEnvironment.update(this.context.config);
     this.receiveWant(want);
@@ -446,18 +480,15 @@ export default class EntryAbility extends UIAbility {
         } else if (decision.kind === 'notification') {
           this.pendingXiaoYiRoute = '';
           this.pendingNotification = wantParams;
-          this.dispatchNotification();
         }
       } else {
         this.pendingNotification = wantParams;
-        this.dispatchNotification();
       }
     }
-    this.dispatchMeetingGuardEnd();
-    this.dispatchXiaoYiRoute();
-    this.consumeShareHandoffOnResume();
+    this.dispatchNormalWants(!replay);
   }
   onContinue(wantParam: Record<string, Object>): AbilityConstant.OnContinueResult {
+    if (this.mockWindow) return AbilityConstant.OnContinueResult.REJECT;
     const profileId = client.profile ? (client.profile.id || '') : '';
     const managerId = client.demo ? '' : (client.profile ? (client.profile.manager || '') : '');
     if (!client.ready || (!client.demo && !profileId)) {
@@ -490,7 +521,8 @@ export default class EntryAbility extends UIAbility {
   onConfigurationUpdate(_configuration: Configuration): void {
     phoneTextSize.refresh(_configuration.fontSizeScale || 0);
     nativeEnvironment.update(_configuration);
-    if (client.language === 'default') { Strings.refresh(); client.announceLanguage(); }
+    const active = this.mockWindow || client;
+    if (active.language === 'default') { Strings.refresh(); active.announceLanguage(); }
     nativeDesktopStatusBar.refreshForLocaleOrLock().catch(() => {});
   }
   private dispatchNotification(): void {
@@ -815,14 +847,23 @@ export default class EntryAbility extends UIAbility {
     nativeFloatWindow.unbindWindowStage();
     nativeEnvironment.unbindWindow();
   }
-  onBackground(): void {
-    if (this.mockWindow) { nativeEnvironment.foreground = false; return; }
+  private suspendNormalInputs(): void {
     clipboardOfferWatcher.onBackground();
     documentScanBridge.cancelActive();
-    nativeEnvironment.foreground = false;
     nativeHandPreference.onBackground();
     nativeHarmonyShare.suspend();
     NativeDictation.cancelActive();
+    deviceLook.bind(undefined).catch(() => {});
+  }
+  private resumeNormalInputs(): void {
+    phoneTextSize.refresh(this.context.config.fontSizeScale || 0);
+    nativeHandPreference.onForeground();
+    nativeHarmonyShare.resume();
+  }
+  onBackground(): void {
+    nativeEnvironment.foreground = false;
+    if (this.mockWindow) return;
+    this.suspendNormalInputs();
     if (client.ready && !client.demo && client.profile.id) {
       if (typeof nativeWorkScheduler.scheduleAdaptiveRefresh === 'function') {
         nativeWorkScheduler.scheduleAdaptiveRefresh(this.context).catch(() => {});
@@ -832,7 +873,6 @@ export default class EntryAbility extends UIAbility {
     }
     this.visible = false;
     this.lifecycle++;
-    deviceLook.bind(undefined).catch(() => {});
     const keepRecordingAlive = KnowledgeRecording.hasActiveCapture() && nativeBackgroundContinuity.hasActiveMode('audio_recording');
     const keepVoiceAlive = (deviceFeatures.voiceActive || urgentCallCenter.hasActiveCall()) && nativeBackgroundContinuity.hasActiveMode('voip');
     nativeBackgroundContinuity.runWithSuspendDelay('persona_background_flush', async (): Promise<void> => {
@@ -846,11 +886,9 @@ export default class EntryAbility extends UIAbility {
     }).catch(() => {});
   }
   onForeground(): void {
-    if (this.mockWindow) { nativeEnvironment.foreground = true; return; }
-    phoneTextSize.refresh(this.context.config.fontSizeScale || 0);
-    nativeHandPreference.onForeground();
-    nativeHarmonyShare.resume();
     nativeEnvironment.foreground = true;
+    if (this.mockWindow) return;
+    this.resumeNormalInputs();
     nativeMeetingServices.initialize(this.context).catch(() => {});
     nativeEnvironment.update(this.context.config);
     const epoch = ++this.lifecycle; this.visible = true; client.activateForeground();
@@ -859,10 +897,7 @@ export default class EntryAbility extends UIAbility {
       if (!this.visible || epoch !== this.lifecycle) return;
       await client.foregrounded();
       if (this.visible && epoch === this.lifecycle) {
-        this.dispatchNotification();
-        this.dispatchMeetingGuardEnd();
-        this.dispatchXiaoYiRoute();
-        this.consumeShareHandoffOnResume();
+        this.dispatchNormalWants();
         this.reconcileBackgroundWorkOnResume();
         this.pushInvalidationCoordinator.flush(this.pushInvalidationHost(), true);
         clipboardOfferWatcher.onForeground(this.context, client).catch(() => {});

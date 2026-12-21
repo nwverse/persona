@@ -2562,7 +2562,9 @@ export class ClientModel {
     this.alerts = Wire.bool(preferences, 'alerts', true); this.language = Wire.text(preferences, 'language', 'default');
     if (!['default', 'en-US', 'zh-CN', 'ja-JP'].includes(this.language)) this.language = 'default';
     if (!this.debugWindow) {
-      i18n.System.setAppPreferredLanguage(this.language); initializeClientLanguage(this.language);
+      try { i18n.System.setAppPreferredLanguage(this.language); }
+      catch (_) { /* Keep the saved in-app language even if the system rejects the preference. */ }
+      initializeClientLanguage(this.language);
     }
     const saved = Wire.parse(phase.profilesRaw);
     this.profiles = Wire.rows(saved, 'profiles').map((item: Record<string, Object>) => {

@@ -35,13 +35,28 @@ def register(d):
             r["owner_confirmable"] = True
         return r
 
+    # The shared log records successful starts only. Count legacy attempts even if they return 409.
+    permission_starts = []
+    legacy_attempts = 0
+
+    def observe_legacy_start(h, req):
+        nonlocal legacy_attempts
+        legacy_attempts += 1
+        return False  # Let the existing task-plan handler answer unchanged.
+
+    def starts(h, req):
+        h.send_json({"requests": permission_starts, "legacy_attempts": legacy_attempts})
+
     # One task starts immediately on confirmation. Add a ready task to exercise Undo and explicit Start instead.
     def reset(multi=False):
+        nonlocal legacy_attempts
+        legacy_attempts = 0
         tasks = [task]
         if multi:
             tasks.append(hub._ptask("Check the release notes", False, "Review the release checklist."))
         hub.TASK_PLANS[PLAN].update(state="open", tasks=tasks)
         hub.PLAN_START_LOG.clear()
+        permission_starts.clear()
 
     def reset_route(h, req):
         multi = req.json().get("multi") is True
@@ -71,11 +86,14 @@ def register(d):
         if not confirmed or [r.get("revision") for r in sent] != [r["revision"] for r in current["permissions"]]:
             return h.send_json({"code": "permission_preview_changed", "error": "permissions changed", **current}, 409)
         hub.PLAN_START_LOG.append(body)
+        permission_starts.append(body)
         plan["state"] = "started"
         h.send_json({"plan": plan})
 
     d.on_reset(reset)
+    d.route("GET", r"/mock/plan-unverified/starts", starts)
     d.route("POST", r"/mock/plan-unverified/reset", reset_route)
     d.route("POST", r"/api/v1/task-plans/%s/permission-preview" % PLAN, preview)
+    d.route("POST", r"/api/v1/task-plans/%s/start" % PLAN, observe_legacy_start)
     d.route("POST", r"/api/v1/task-plans/%s/permission-start" % PLAN, start)
 

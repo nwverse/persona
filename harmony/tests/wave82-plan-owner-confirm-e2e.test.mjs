@@ -56,6 +56,7 @@ const hooks = registerHooks({
 });
 const { args, suites, launches, bundleManager, cryptoFramework, socket, util } = await import('wave82:platform');
 const { launchMockHubAbility } = await import('../entry/src/ohosTest/ets/test/MockHubHarness.ets');
+const { assertMockPlanMode } = await import('../entry/src/ohosTest/ets/test/PlanOwnerConfirmE2E.test.ets');
 const { isDebugAppBuild, isDebugLoopbackMockUrl, parseDebugMockHubLaunch } =
   await import('../entry/src/main/ets/platform/DebugMockHubLaunch.ets');
 const { EndpointConfig, HubTransport } = await import('../entry/src/main/ets/platform/HubTransport.ets');
@@ -153,6 +154,19 @@ test('aa suite selection enters only the requested Hypium suite through TestAbil
   assert.doesNotMatch(read('../entry/src/ohosTest/ets/test/List.test.ets'), /mockHubSuite|mockHubSmoke|PlanOwnerConfirmE2E/);
 });
 
+test('an explicit mockPlanMode must match the permission preview and cannot fall back to auto-detection', () => {
+  for (const confirmable of [true, false]) {
+    args['-s mockPlanMode'] = '';
+    assertMockPlanMode(confirmable);
+    args['-s mockPlanMode'] = confirmable ? 'confirmable' : 'plain';
+    assertMockPlanMode(confirmable);
+    assert.throws(() => assertMockPlanMode(!confirmable), /contradicts mockPlanMode/);
+    args['-s mockPlanMode'] = 'typo';
+    assert.throws(() => assertMockPlanMode(confirmable), /Unsupported mockPlanMode/);
+  }
+  args['-s mockPlanMode'] = '';
+});
+
 async function startHub(t, mode) {
   const script = fileURLToPath(new URL('../../scripts/mock/mock_hub.py', import.meta.url));
   const child = spawn('python3', ['-IB', script], {
@@ -241,7 +255,10 @@ for (const mode of ['1', 'plain']) {
     const feed = await call(feedPath);
     assert.ok(feed.items.some(item => item.id === 'feed_m9' && item.kind === 'plan' && item.ref === 'plan_mock_3'));
     assert.equal(feed.plans.plan_mock_3.tasks[0].title, '清理旧的发布脚本'); // i18n-ignore: mock task
-    const starts = async () => (await call('/mock/plan-starts')).requests;
+    async function assertStarts(all, reviewed = all, legacyAttempts = 0) {
+      assert.deepEqual(await call('/mock/plan-starts'), { requests: all });
+      assert.deepEqual(await call('/mock/plan-unverified/starts'), { requests: reviewed, legacy_attempts: legacyAttempts });
+    }
     const { permissions } = await call(plan + '/permission-preview', {});
     assert.equal(permissions.length, 1);
     assert.equal(permissions[0].reason, 'unverified');
@@ -249,39 +266,66 @@ for (const mode of ['1', 'plain']) {
     assert.ok(permissions[0].revision);
     const rejected = await call(plan + '/permission-start', { permissions }, 409);
     assert.equal(rejected.code, 'permission_preview_changed');
-    assert.deepEqual(await starts(), []);
+    await assertStarts([]);
     const confirmed = { permissions, confirm_unverified: [0] };
     if (mode === 'plain') {
       await call(plan + '/permission-start', confirmed, 409);
       await call('/mock/plan-unverified/reset', { multi: true }, 400);
-      assert.deepEqual(await starts(), []);
+      await assertStarts([]);
       return;
     }
     await call(plan + '/permission-start', confirmed);
-    assert.deepEqual(await starts(), [confirmed]);
+    await assertStarts([confirmed]);
+    await call(plan + '/start', confirmed, 409);
+    await assertStarts([confirmed], [confirmed], 1);
     await call('/mock/plan-unverified/reset', { multi: true });
-    assert.deepEqual(await starts(), []);
+    await assertStarts([]);
     assert.equal((await call(plan)).plan.tasks.length, 2);
     assert.equal((await call(feedPath)).plans.plan_mock_3.tasks.length, 2);
     const multi = await call(plan + '/permission-preview', {});
     assert.equal(multi.permissions.length, 2);
     assert.equal(multi.ready_count, 1);
     await call(plan + '/permission-start', confirmed, 409); // stale single-row snapshot
-    assert.deepEqual(await starts(), []);
+    await assertStarts([]);
     const tray = { permissions: multi.permissions, confirm_unverified: [0] };
     await call(plan + '/permission-start', tray);
-    assert.deepEqual(await starts(), [tray]);
+    await assertStarts([tray]);
+    assert.equal((await call('/mock/reset')).ok, true);
+    await assertStarts([]);
     await call('/mock/plan-unverified/reset', { multi: false });
     assert.equal((await call(plan)).plan.tasks.length, 1);
-    assert.deepEqual(await starts(), []);
-    // The legacy endpoint logs the raw request; only permission-start validates the reviewed revision.
-    await call(plan + '/start', { confirm_unverified: [0] });
-    assert.deepEqual(await starts(), [{ confirm_unverified: [0] }]);
+    await assertStarts([]);
+    // Even a byte-for-byte reviewed payload on /start must not count as a permission-start.
+    await call(plan + '/start', confirmed);
+    await assertStarts([confirmed], [], 1);
     assert.equal((await call('/mock/reset')).ok, true);
     assert.equal((await call(plan)).plan.state, 'open');
-    assert.deepEqual(await starts(), []);
+    await assertStarts([]);
   });
 }
+
+test('a cold mock window never supplies the health store when the normal client takes over', async t => {
+  const { makeClient } = await import('./support/device-runtime.mjs');
+  const { DeviceFeatures } = await import('../entry/src/main/ets/models/DeviceFeatures.ets');
+  const device = new DeviceFeatures();
+  t.after(() => device.background());
+  const debugWindow = makeClient().model, normalClient = makeClient().model;
+  debugWindow.isDetached = () => true;
+  debugWindow.profile.debugMock = true;
+  const ephemeral = { closed: false }, persistent = {};
+  debugWindow.healthSnapshotBacking = () => ephemeral;
+  normalClient.healthSnapshotBacking = () => persistent;
+  device.bind(debugWindow, {}, () => {});
+  assert.equal(device.healthStoreBacking, undefined);
+  ephemeral.closed = true;
+  device.bind(normalClient, {}, () => {});
+  assert.equal(device.healthStoreBacking, persistent);
+
+  const override = {};
+  device.setHealthSnapshotStore(override);
+  device.bind(normalClient, {}, () => {});
+  assert.equal(device.healthStoreBacking, override);
+});
 
 test('the Harmony shell and conversation stay under their line budgets', () => {
   assert.ok(read('../entry/src/main/ets/pages/Index.ets').split('\n').length < 6800);

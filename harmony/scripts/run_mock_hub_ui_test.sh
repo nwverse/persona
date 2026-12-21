@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run the prebuilt debug HAPs on one otherwise idle DevEco emulator.
-# MOCK_ENV='MOCK_TASKS=1 MOCK_PLAN_UNVERIFIED=1' AA_TEST_ARGS='-s mockHubSuite planOwnerConfirm' ./run_mock_hub_ui_test.sh
+# MOCK_ENV='MOCK_TASKS=1 MOCK_PLAN_UNVERIFIED=1' AA_TEST_ARGS='-s mockHubSuite planOwnerConfirm -s mockPlanMode confirmable' ./run_mock_hub_ui_test.sh
 # Add PULL_SHOTS_DIR=<new directory> to save the screenshots reported by the selected suite.
 set -euo pipefail
 umask 077

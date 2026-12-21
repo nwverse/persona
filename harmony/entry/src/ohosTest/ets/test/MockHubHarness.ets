@@ -82,12 +82,16 @@ export async function launchMockHubAbility(opts: MockHubLaunchOptions): Promise<
     'mockLanguage': opts.language,
     'mockSection': opts.section || 'assistant'
   };
-  await abilityDelegatorRegistry.getAbilityDelegator().startAbility({
-    bundleName: abilityDelegatorRegistry.getArguments().bundleName,
-    moduleName: 'entry',
-    abilityName: 'EntryAbility',
-    parameters: params
-  });
+  try {
+    await abilityDelegatorRegistry.getAbilityDelegator().startAbility({
+      bundleName: abilityDelegatorRegistry.getArguments().bundleName,
+      moduleName: 'entry',
+      abilityName: 'EntryAbility',
+      parameters: params
+    });
+  } catch (error) {
+    throw new Error('Mock Hub launch failed: ' + String((error as BusinessError).code));
+  }
 }
 
 export async function waitForMockHubCondition(driver: Driver, description: string,
@@ -95,18 +99,26 @@ export async function waitForMockHubCondition(driver: Driver, description: strin
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await condition()) return;
-    await driver.delayMs(200);
+    try {
+      await driver.delayMs(200);
+    } catch (error) {
+      throw new Error('Driver failed waiting for ' + description + ': ' + String((error as BusinessError).code));
+    }
   }
   throw new Error('Timed out waiting for ' + description);
 }
 
 export async function captureMockHubShot(driver: Driver, tag: string): Promise<void> {
   if (!/^[a-z0-9_]+$/.test(tag)) throw new Error('Invalid screenshot tag');
-  const delegator = abilityDelegatorRegistry.getAbilityDelegator();
-  const path = delegator.getAppContext().filesDir + '/' + tag + '.png';
-  await driver.delayMs(350);
-  if (!await driver.screenCap(path)) throw new Error('Screenshot failed: ' + tag);
-  await delegator.print('SHOT:files/' + tag + '.png\n');
+  try {
+    const delegator = abilityDelegatorRegistry.getAbilityDelegator();
+    const path = delegator.getAppContext().filesDir + '/' + tag + '.png';
+    await driver.delayMs(350);
+    if (!await driver.screenCap(path)) throw new Error('No screenshot produced');
+    await delegator.print('SHOT:files/' + tag + '.png\n');
+  } catch (error) {
+    throw new Error('Screenshot failed: ' + tag + ': ' + (error as Error).message);
+  }
 }
 
 export function mockHubSmokeTests(): void {
