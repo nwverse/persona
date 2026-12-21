@@ -100,6 +100,25 @@ func TestGuardrailIncompleteKnownLevelAndFailOpen(t *testing.T) {
 	}
 }
 
+func TestReadGuardrailUsesCandidateModel(t *testing.T) {
+	now := time.Unix(1000, 0)
+	snap, ok := quotaroute.Parse([]byte(`{"schema":"quota/1",
+		"pools":[{"id":"shared","provider":"example","pool_kind":"unlimited","launchers":["sample"]}],
+		"guardrails":[{"id":"limit","provider":"example","mode":"hard_pool","level":"blocked","models":["large-*"]}]
+	}`), now)
+	if !ok {
+		t.Fatal("quota document did not parse")
+	}
+	snaps := []quotaSnapshot{{launcher: "sample", snap: snap}}
+	var c Component
+	for _, model := range []string{"large-one", "other", ""} {
+		r := c.readGuardrail(t.Context(), snaps, "", "sample", model, quotaroute.WorkloadInteractiveMain, now, false)
+		if r.blocked() != (model == "large-one") {
+			t.Errorf("model %q: unexpected guardrail reading %+v", model, r)
+		}
+	}
+}
+
 func TestHardPoolBlocksInteractiveAndCannotBecomeJudgmentFallback(t *testing.T) {
 	readAt := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
 	raw := []byte(`{"schema":"quota/1","pools":[{"id":"example-pool","provider":"example","pool_kind":"metered","guardrail":{"mode":"hard_pool","level":"blocked","paused_workloads":["interactive_main"]}}]}`)

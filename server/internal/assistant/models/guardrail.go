@@ -129,7 +129,7 @@ func (c *Component) readGuardrail(ctx context.Context, snaps []quotaSnapshot, ma
 	if !ok {
 		return guardrailReading{}
 	}
-	g, ok := snap.snap.PoolGuardrail(pool)
+	g, ok := snap.snap.PoolGuardrailForModel(pool, model)
 	if !ok {
 		return guardrailReading{}
 	}

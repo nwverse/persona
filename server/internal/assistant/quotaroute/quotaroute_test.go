@@ -325,6 +325,35 @@ func TestSnapshotStale(t *testing.T) {
 	}
 }
 
+func TestParseGuardrailModels(t *testing.T) {
+	snap := parseGuardrailDoc(t, `{"schema":"quota/1","guardrails":[
+		{"id":"invalid","provider":"example","mode":"soft_tiered","models":[null,42,""," bad"]},
+		{"id":"scalar","provider":"example","mode":"soft_tiered","models":"family-*"},
+		{"id":"null","provider":"example","mode":"soft_tiered","models":null},
+		{"id":"scoped","provider":"example","mode":"hard_pool","models":[false,"family-*",{},"family-*","variant-?"]},
+		{"id":"wide","provider":"example","mode":"soft_tiered","models":[]}
+	]}`)
+	gs := snap.Guardrails()
+	if len(gs) != 2 || gs[0].ID() != "scoped" || gs[1].ID() != "wide" {
+		t.Fatalf("unexpected guardrails after filtering invalid scopes: %+v", gs)
+	}
+	globs := gs[0].Models()
+	if !slices.Equal(globs, []string{"family-*", "variant-?"}) {
+		t.Fatalf("model globs = %v", globs)
+	}
+	globs[0] = "*"
+	if gs[0].Models()[0] != "family-*" {
+		t.Fatal("Models exposed the guardrail's slice")
+	}
+	gs[0].models[0] = "*"
+	if snap.Guardrails()[0].Models()[0] != "family-*" {
+		t.Fatal("Guardrails exposed the snapshot's model globs")
+	}
+	if g, ok := snap.ProviderGuardrail("example"); !ok || g.ID() != "wide" {
+		t.Fatalf("provider fallback = %+v, want the empty scope", g)
+	}
+}
+
 func TestParse(t *testing.T) {
 	for name, raw := range map[string]string{
 		"empty": ``, "not JSON": `{`, "an array": `[]`, "no schema": `{"pools":[]}`, "another schema": `{"schema":"quota/2","pools":[]}`,

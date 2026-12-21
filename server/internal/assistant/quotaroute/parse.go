@@ -85,6 +85,7 @@ type rawWindow struct {
 type rawGuardrail struct {
 	ID                  string            `json:"id"`
 	Provider            string            `json:"provider"`
+	Models              json.RawMessage   `json:"models"`
 	Mode                string            `json:"mode"`
 	Level               string            `json:"level"`
 	PausedWorkloads     []json.RawMessage `json:"paused_workloads"`
@@ -277,6 +278,16 @@ func parseGuardrail(item json.RawMessage, inheritedProvider string, document boo
 	if in.Mode != GuardrailModeSoftTiered && in.Mode != GuardrailModeHardPool {
 		return Guardrail{}, false
 	}
+	var models []string
+	if len(in.Models) != 0 {
+		var items []json.RawMessage
+		err := json.Unmarshal(in.Models, &items)
+		models = names(items, PoolModelsMost)
+		// A malformed scope must never widen a document rule to the whole provider.
+		if document && (err != nil || items == nil || len(items) > 0 && len(models) == 0) {
+			return Guardrail{}, false
+		}
+	}
 	if !plainName(in.Reason, true) {
 		return Guardrail{}, false
 	}
@@ -317,7 +328,7 @@ func parseGuardrail(item json.RawMessage, inheritedProvider string, document boo
 		return Guardrail{}, false
 	}
 	return Guardrail{
-		id: in.ID, provider: provider, mode: in.Mode, level: normalizeGuardrailLevel(in.Level),
+		id: in.ID, provider: provider, models: models, mode: in.Mode, level: normalizeGuardrailLevel(in.Level),
 		paused: parsePausedWorkloads(in.PausedWorkloads), warning: in.Warning, window: window,
 		observed: observed, maxObserved: maxObserved, threshold: threshold,
 		active: active, schedulable: schedulable, parked: parked, excluded: excluded, unobserved: unobserved,

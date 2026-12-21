@@ -106,18 +106,19 @@ func (s Snapshot) Pools() []Pool { return s.pools }
 // Guardrails are the document's top-level guardrails, in its order. The returned slice and its readings are copies.
 func (s Snapshot) Guardrails() []Guardrail { return cloneGuardrails(s.guardrails) }
 
-// ProviderGuardrail is the first top-level guardrail for provider, in document order.
+// ProviderGuardrail returns the first provider-wide guardrail in document order.
 func (s Snapshot) ProviderGuardrail(provider string) (Guardrail, bool) {
-	return matchingProviderGuardrail(s.guardrails, provider)
+	return Query{docGuardrails: s.guardrails}.matchingProviderGuardrail(provider)
 }
 
-// PoolGuardrail is the pool's own guardrail when it has one, otherwise the first top-level guardrail for the pool's
-// provider.
+// PoolGuardrail looks up the pool's guardrail without a specific model.
 func (s Snapshot) PoolGuardrail(p Pool) (Guardrail, bool) {
-	if g, ok := p.Guardrail(); ok {
-		return g, true
-	}
-	return s.ProviderGuardrail(p.Provider())
+	return s.PoolGuardrailForModel(p, "")
+}
+
+// PoolGuardrailForModel prefers the pool's own guardrail, then the first applicable document entry.
+func (s Snapshot) PoolGuardrailForModel(p Pool, model string) (Guardrail, bool) {
+	return Query{docGuardrails: s.guardrails, model: model}.poolGuardrail(p)
 }
 
 // ID is the pool's id in its document (DerivedPoolID for a derived pool).

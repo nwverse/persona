@@ -4281,6 +4281,7 @@ A usage answer (direct or launcher-backed) may carry `quota`, a JSON object of a
     { "id": "flat-rate", "provider": "example", "pool_kind": "unlimited", "launchers": ["bulk"], "healthy": true }
   ],
   "guardrails": [
+    { "id": "large-limit", "provider": "example", "mode": "hard_pool", "models": ["large-*"], "level": "blocked" },
     {
       "id": "example-weekly",
       "provider": "example",
@@ -4318,9 +4319,12 @@ A usage answer (direct or launcher-backed) may carry `quota`, a JSON object of a
 | `windows[]` | At most 8 per bucket: `window_minutes` (a whole number of minutes), `used_percent` (0 to 100), optional `resets_at` and `protect_percent` (the used percentage at which the source stops sending work; default 85 for windows shorter than a day, 90 otherwise). |
 | `model_buckets[]` | At most 16 per account bucket: `id`, `models` (at most 16 globs, at least one), `windows`, and `exclusive`. With `exclusive: false` (the default) the model's windows apply **together with** the account's; with `exclusive: true` they **replace** the account's windows of the same length for the matching models. |
 | `routing_score` | Optional on a pool, an account bucket or a model bucket: a number from 0 to 100 that can only **lower** the score the hub computes, never raise it. |
-| `guardrails[]` | At most 64 top-level guardrails, unique by `id`. Each has `id`, `provider`, `mode`, `level`, `warning`, `paused_workloads`, the account counts and the optional observation fields below. A pool without its own guardrail uses the first top-level entry with the same `provider`. |
-| `pools[].guardrail` | Optional pool-level guardrail with the same fields. `id` may be empty and `provider` defaults to the pool's provider. It takes precedence over the top-level provider entry. |
+| `guardrails[]` | At most 64 top-level guardrails, unique by `id`. Each names a `provider`, `mode` and `level` and may include `models`, `warning`, `paused_workloads` and the observation fields below. A pool without its own guardrail uses the first applicable entry for its provider in document order. |
+| `guardrails[].models` | Up to 32 case-insensitive model globs (`*` and `?`). Both modes require a named model matching at least one glob when the list is nonempty. Even `["*"]` skips an unnamed model. The hub ignores invalid items. If a nonempty list contains no valid globs, the hub skips the rule. |
+| `pools[].guardrail` | Attach a dedicated pool's `hard_pool` limit here. An attached guardrail of either mode applies to the whole pool and takes precedence over all top-level entries. `id` may be empty and `provider` defaults to the pool's provider. |
 | `guardrail` observation fields | `window_minutes` (a positive whole number), `observed_percent`, `max_observed_percent`, `threshold_percent` (0 to 100 when present), `active_accounts`, `schedulable_accounts`, `parked_accounts`, `excluded_accounts`, `unobserved_accounts` (non-negative whole numbers), `incomplete` and `reason`. These describe the source's own reading; the hub does not infer a pool level from the account levels. For several accounts, `observed_percent` is the reading for the best schedulable account (the minimum used percentage) and `max_observed_percent` the highest reading among active accounts. |
+
+**Guardrail scope.** With `models` omitted or empty, a top-level `soft_tiered` rule covers the provider. Routing skips a top-level `hard_pool` rule without model globs so one pool's limit cannot block sibling pools. In the example, the flat-rate pool uses `large-limit` for `large-*` models and falls through to `example-weekly` for other or unnamed models.
 
 **Validation.** The hub never repairs a document and never rejects the whole answer because of it. An element that is malformed, lacks a required field, has a value out of range or repeats an `id` is dropped together with what it contains; elements beyond a limit are dropped; the rest stands. The usage rows (`accounts`) are unaffected by anything in `quota`. An invalid guardrail is dropped on its own: its pool and account buckets remain, and a malformed pool- or account-level guardrail does not remove the pool or bucket. An unknown `level` becomes `unknown`; unknown workload names in `paused_workloads` are omitted and duplicates removed.
 

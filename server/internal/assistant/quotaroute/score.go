@@ -118,7 +118,7 @@ func (q Query) Aged(stale bool) Query {
 	return q
 }
 
-// MatchedBy is the query with match deciding which model buckets measure its model, in place of MatchModel.
+// MatchedBy uses match for model buckets and top-level guardrail globs in place of MatchModel.
 func (q Query) MatchedBy(match func(globs []string, model string) bool) Query {
 	q.match = match
 	return q
@@ -402,10 +402,7 @@ func ScorePool(pool Pool, q Query) PoolScore {
 		out.unknown, out.r, out.reasons = true, unknownScore, []string{ReasonStale}
 		return out
 	}
-	g, hasGuardrail := pool.Guardrail()
-	if !hasGuardrail {
-		g, hasGuardrail = matchingProviderGuardrail(q.docGuardrails, pool.provider)
-	}
+	g, hasGuardrail := q.poolGuardrail(pool)
 	decision := GuardrailDecision{}
 	if hasGuardrail {
 		decision = EvaluateGuardrail(g, q.workload, false)

@@ -314,13 +314,14 @@ func TestMatchingProviderGuardrailNormalizesInput(t *testing.T) {
 		{}, // the zero value must not match an empty provider
 		{id: "example-weekly", provider: "example", mode: GuardrailModeSoftTiered, level: GuardrailLevelNormal},
 	}
+	q := query("").WithGuardrails(gs)
 	for _, provider := range []string{"", " ", "\t\n"} {
-		if g, ok := matchingProviderGuardrail(gs, provider); ok {
+		if g, ok := q.matchingProviderGuardrail(provider); ok {
 			t.Errorf("provider %q matched %+v, want no guardrail", provider, g)
 		}
 	}
 	for _, provider := range []string{"example", " Example ", "EXAMPLE", "\tExample\n"} {
-		g, ok := matchingProviderGuardrail(gs, provider)
+		g, ok := q.matchingProviderGuardrail(provider)
 		if !ok || g.ID() != "example-weekly" {
 			t.Errorf("provider %q = %+v %v, want example-weekly", provider, g, ok)
 		}
@@ -456,6 +457,68 @@ func TestScorePoolGuardrailDecisionAndReasons(t *testing.T) {
 				t.Errorf("guardrail decision = %+v %v", decision, ok)
 			}
 		})
+	}
+}
+
+func TestScorePoolGuardrailScope(t *testing.T) {
+	snap := parseGuardrailDoc(t, `{"schema":"quota/1","pools":[
+		{"id":"dedicated","provider":"example","pool_kind":"unlimited","guardrail":{"mode":"hard_pool","level":"blocked"}},
+		{"id":"shared","provider":"example","pool_kind":"unlimited"},
+		{"id":"override","provider":"example","pool_kind":"unlimited","guardrail":{"mode":"soft_tiered","level":"normal"}}
+	],"guardrails":[
+		{"id":"dedicated","provider":"example","mode":"hard_pool","level":"blocked"},
+		{"id":"empty","provider":"example","mode":"hard_pool","level":"blocked","models":[]},
+		{"id":"hard","provider":"example","mode":"hard_pool","level":"blocked","models":["large-*"]},
+		{"id":"soft","provider":"example","mode":"soft_tiered","level":"pause_background","models":["small-?"],
+		 "paused_workloads":["background_routine"]}
+	]}`)
+	dedicated, shared := snap.Pools()[0], snap.Pools()[1]
+	gs := snap.Guardrails()
+	if got := ScorePool(dedicated, query("other").WithGuardrails(gs)); got.State() != StateBlocked {
+		t.Fatal("the attached hard limit did not block its own pool")
+	}
+	if got := ScorePool(snap.Pools()[2], query("large-one").WithGuardrails(gs)); got.State() != StateOK {
+		t.Fatal("a matching document limit overrode an attached soft guardrail")
+	}
+	if g, ok := snap.PoolGuardrail(shared); ok {
+		t.Fatalf("model-free pool lookup inherited %+v", g)
+	}
+	for _, tc := range []struct {
+		model, state string
+		soft         bool
+	}{
+		{"LARGE-one", StateBlocked, false},
+		{"small-a", StateBlocked, true},
+		{"small-ab", StateOK, false},
+		{"other", StateOK, false},
+		{"", StateOK, false},
+	} {
+		q := query(tc.model).ForWorkload(WorkloadBackgroundRoutine).WithGuardrails(gs)
+		got := ScorePool(shared, q)
+		d, ok := got.Guardrail()
+		if got.State() != tc.state || ok != (tc.state == StateBlocked) || d.Soft() != tc.soft {
+			t.Errorf("model %q: state %s, decision %+v, present %v", tc.model, got.State(), d, ok)
+		}
+	}
+
+	wide := guardrailForTest(GuardrailModeSoftTiered, GuardrailLevelPauseBackground, WorkloadBackgroundRoutine)
+	gs = append(gs, wide)
+	for _, model := range []string{"other", ""} {
+		q := query(model).ForWorkload(WorkloadBackgroundRoutine).WithGuardrails(gs)
+		if d, ok := ScorePool(shared, q).Guardrail(); !ok || !d.Soft() {
+			t.Errorf("model %q missed the later provider-wide soft pause", model)
+		}
+	}
+}
+
+func TestGuardrailUsesQueryMatcherOnlyForNamedModels(t *testing.T) {
+	g := guardrailForTest(GuardrailModeHardPool, GuardrailLevelBlocked)
+	g.models = []string{"family-*"}
+	for _, model := range []string{"alias", "", "  "} {
+		q := query(model).WithGuardrails([]Guardrail{g}).MatchedBy(func([]string, string) bool { return true })
+		if _, ok := ScorePool(guardrailPool("shared"), q).Guardrail(); ok != (model == "alias") {
+			t.Errorf("model %q: guardrail present = %v", model, ok)
+		}
 	}
 }
 

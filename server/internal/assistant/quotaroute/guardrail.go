@@ -39,6 +39,7 @@ const GuardrailsMost = 64
 type Guardrail struct {
 	id          string
 	provider    string
+	models      []string
 	mode        string
 	level       string
 	paused      []string
@@ -94,6 +95,9 @@ func (g Guardrail) ID() string { return g.id }
 
 // Provider is the provider the guardrail belongs to.
 func (g Guardrail) Provider() string { return g.provider }
+
+// Models returns the model globs that limit a top-level guardrail's scope.
+func (g Guardrail) Models() []string { return slices.Clone(g.models) }
 
 // Mode is GuardrailModeSoftTiered or GuardrailModeHardPool.
 func (g Guardrail) Mode() string { return g.mode }
@@ -220,6 +224,7 @@ func clonePercent(p *float64) *float64 {
 }
 
 func (g Guardrail) clone() Guardrail {
+	g.models = slices.Clone(g.models)
 	g.paused = slices.Clone(g.paused)
 	g.observed = clonePercent(g.observed)
 	g.maxObserved = clonePercent(g.maxObserved)
@@ -243,15 +248,31 @@ func cloneGuardrails(gs []Guardrail) []Guardrail {
 	return out
 }
 
-func matchingProviderGuardrail(gs []Guardrail, provider string) (Guardrail, bool) {
+func (q Query) poolGuardrail(p Pool) (Guardrail, bool) {
+	if g, ok := p.Guardrail(); ok {
+		return g, true
+	}
+	return q.matchingProviderGuardrail(p.provider)
+}
+
+func (q Query) matchingProviderGuardrail(provider string) (Guardrail, bool) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "" {
 		return Guardrail{}, false
 	}
-	for _, g := range gs {
-		if strings.ToLower(strings.TrimSpace(g.provider)) == provider {
-			return g.clone(), true
+	for _, g := range q.docGuardrails {
+		if strings.ToLower(strings.TrimSpace(g.provider)) != provider {
+			continue
 		}
+		if len(g.models) > 0 {
+			if strings.TrimSpace(q.model) == "" || !q.matches(g.models) {
+				continue
+			}
+		} else if g.mode == GuardrailModeHardPool {
+			// A provider alone cannot identify the pool that reached its hard limit.
+			continue
+		}
+		return g.clone(), true
 	}
 	return Guardrail{}, false
 }
