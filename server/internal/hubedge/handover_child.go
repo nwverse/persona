@@ -176,13 +176,16 @@ func (t *ChildProbationTracker) Confirmed() bool {
 	return t.confirmed
 }
 
-// MarkConfirmed records that the inherited probation child completed Stage-A confirmation.
-func (t *ChildProbationTracker) MarkConfirmed() {
+// MarkConfirmed transitions the tracker to confirmed unless failure already won.
+// Returns true iff the tracker is confirmed (either newly transitioned or already confirmed).
+func (t *ChildProbationTracker) MarkConfirmed() bool {
 	t.mu.Lock()
-	if !t.failed {
-		t.confirmed = true
+	defer t.mu.Unlock()
+	if t.failed {
+		return false
 	}
-	t.mu.Unlock()
+	t.confirmed = true
+	return true
 }
 
 // MarkFailed records an early probation-child failure before confirmation and closes Wake.
@@ -207,9 +210,10 @@ func (t *ChildProbationTracker) MarkFailed(reason string) bool {
 
 // ShouldHaltRespawn inspects an exited child manager launch. When running in a rollback-capable slot
 // (canRollback == true) and the one-shot Stage-A probation child (spec="<G+1>", !takeback) exited before
-// confirming (confirmedTotal == 0 && !hasBusConn), it marks probation failed, aborts the active Hub hold
-// to avoid a 15s stall, logs clearly, and returns true so the supervisor halts instead of respawning a
-// plain non-handover child.
+// confirming (confirmedTotal == 0 && !hasBusConn), it atomically attempts the pending->failed transition:
+// if this call wins, it aborts the active Hub hold, logs clearly, and returns true so the supervisor halts
+// instead of respawning a plain non-handover child; if confirmation already won concurrently, it returns
+// false without aborting the hold; if failure already won earlier, it returns true without repeating side effects.
 func (t *ChildProbationTracker) ShouldHaltRespawn(
 	canRollback bool,
 	spec string,
@@ -233,7 +237,10 @@ func (t *ChildProbationTracker) ShouldHaltRespawn(
 	if exitErr != nil {
 		reason = exitErr.Error()
 	}
-	t.MarkFailed(reason)
+	if !t.MarkFailed(reason) {
+		failed, _ := t.Failed()
+		return failed
+	}
 	if abortHold != nil {
 		abortHold()
 	}
@@ -255,11 +262,22 @@ func (t *ChildProbationTracker) EvaluateConfirmStep(
 		return false, fmt.Sprintf("child manager handover generation %d failed before confirming: %s", gen, reason)
 	}
 	if dbOK && busConnected && !holding {
-		t.MarkConfirmed()
-		return true, ""
+		if t.MarkConfirmed() {
+			return true, ""
+		}
+		_, reason := t.Failed()
+		return false, fmt.Sprintf("child manager handover generation %d failed before confirming: %s", gen, reason)
 	}
 	if !deadline.IsZero() && !now.Before(deadline) {
-		return false, fmt.Sprintf("child manager handover generation %d did not confirm within %s", gen, DefaultChildHandoverConfirmWait)
+		timeoutReason := fmt.Sprintf("did not confirm within %s", DefaultChildHandoverConfirmWait)
+		if t.MarkFailed(timeoutReason) {
+			return false, fmt.Sprintf("child manager handover generation %d %s", gen, timeoutReason)
+		}
+		if t.Confirmed() {
+			return true, ""
+		}
+		_, reason := t.Failed()
+		return false, fmt.Sprintf("child manager handover generation %d failed before confirming: %s", gen, reason)
 	}
 	return false, ""
 }
