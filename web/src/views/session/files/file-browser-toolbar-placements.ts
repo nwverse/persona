@@ -92,17 +92,18 @@ export function projectTouchedOnlyPlacement(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): TouchedOnlyPlacement {
-  if (!placements) {
-    // The cold-start default is hidden; the field stays a direct visibility comparison so the governance
-    // projection-gate extractor can map `shown` to the entry constant.
-    return { shown: FILE_BROWSER_DEFAULTS[FILE_BROWSER_TOUCHED_ONLY] !== "hidden" };
-  }
+  // Seed from the bundled defaults so an older hub that does not advertise this entry still starts hidden. The
+  // returned field stays a direct `visibility.get(ENTRY) !== "hidden"` comparison, which the governance
+  // projection-gate extractor maps to the entry constant.
+  const visibility = new Map<string, UIPlacementVisibility>(
+    (Object.entries(FILE_BROWSER_DEFAULTS) as [string, UIPlacementVisibility][]),
+  );
+  if (!placements) return { shown: visibility.get(FILE_BROWSER_TOUCHED_ONLY) !== "hidden" };
   const bucket = projectUIPlacements(
     placements.layout,
     placements.recommendation,
     webUIPlacementScope(formFactor),
   ).find((item) => item.region_id === FILE_BROWSER_TOOLBAR_REGION);
-  const visibility = new Map<string, UIPlacementVisibility>();
   for (const recBucket of placements.recommendation.baseline) {
     if (recBucket.region_id !== FILE_BROWSER_TOOLBAR_REGION) continue;
     for (const recEntry of recBucket.entries ?? []) {
@@ -115,7 +116,6 @@ export function projectTouchedOnlyPlacement(
       visibility.set(entry.id, entry.binding?.hosts.includes("web") ? entry.visibility : "hidden");
     }
   }
-  // Fail closed: a missing entry reads as hidden (the typed default is hidden).
   return { shown: visibility.get(FILE_BROWSER_TOUCHED_ONLY) !== "hidden" };
 }
 
