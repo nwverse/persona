@@ -232,11 +232,11 @@ func (s *Service) stopReceiptRechecks() {
 // Close alike (drainInflight).
 func waitTaskTimers(s *Service) {
 	s.tasks.mu.Lock()
-	stopped := s.tasks.recheckStopped && s.tasks.settleStopped
+	stopped := s.tasks.recheckStopped
 	s.tasks.mu.Unlock()
 	if stopped {
 		s.tasks.recheckWG.Wait()
-		s.tasks.settleWG.Wait()
+		s.tasks.settle.Wait() // none before stopTaskSettleTimers disarmed them (taskapp.SettleTimers.Wait)
 	}
 }
 
