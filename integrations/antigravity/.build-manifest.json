@@ -64,6 +64,11 @@
       "out": "lib/live-tps.js",
       "outSha256": "b8ceb973d1271fe0243473fc2985284cec74212ee450a31efe5cef01ff852bf3"
     },
+    "src/map.js": {
+      "srcSha256": "cc39389a80a43c0de44ce1bf504622abb94a980703da97568a304e92072963d3",
+      "out": "lib/map.js",
+      "outSha256": "12c1b7068f5b0681ccedc6a259021f0ec725b87f185b958039e47268142be5dc"
+    },
     "src/media-guard.js": {
       "srcSha256": "7626077ba77083f1bebb910bc51a32697464a10218832ea1b96c0c6ef7d44946",
       "out": "lib/media-guard.js",
