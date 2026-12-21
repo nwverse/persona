@@ -115,6 +115,19 @@ cleanup() {
       printf 'Emulator cleanup did not return hdc to [Empty]\n' >&2
       status=1
     fi
+  elif [[ -n $emulator_pid ]]; then
+    if kill -0 "$emulator_pid" 2>/dev/null; then
+      kill -TERM "$emulator_pid" 2>/dev/null || true
+      local term_end=$((SECONDS + 5))
+      while (( SECONDS < term_end )) && kill -0 "$emulator_pid" 2>/dev/null; do sleep 1; done
+      if kill -0 "$emulator_pid" 2>/dev/null; then
+        kill -KILL "$emulator_pid" 2>/dev/null || true
+        sleep 1
+      fi
+    fi
+    if ! kill -0 "$emulator_pid" 2>/dev/null; then
+      wait "$emulator_pid" 2>/dev/null || true
+    fi
   fi
   rm -f "$run/hub.log" "$run/before" "$run/after"
   rmdir "$run"
@@ -179,7 +192,6 @@ PY
 "$EMULATOR" -start "$DEVICE_NAME" -instancePath "$INSTANCE_PATH" -imageRoot "$IMAGE_ROOT" \
   -hdcPort "$HDC_PORT" -bootMode coldboot -noWindow >/dev/null 2>&1 &
 emulator_pid=$!
-emulator_owned=true
 end=$((SECONDS + 180))
 while :; do
   (( SECONDS < end )) || fail 'Emulator boot timed out'
@@ -188,16 +200,15 @@ while :; do
     wait "$emulator_pid" 2>/dev/null || launch_rc=$?
     emulator_pid=''
     if (( launch_rc != 0 )); then
-      emulator_owned=false
       fail "Emulator launcher exited with status $launch_rc"
     fi
     if [[ $(targets) != *"$EXPECTED_TARGET"* ]]; then
-      emulator_owned=false
       fail "Emulator exited before exposing owned target $EXPECTED_TARGET"
     fi
   fi
   candidate=$(targets)
   if printf '%s\n' "$candidate" | grep -Fx -- "$EXPECTED_TARGET" >/dev/null; then
+    emulator_owned=true
     TARGET=$EXPECTED_TARGET
     boot=$(hdc -t "$TARGET" shell param get bootevent.boot.completed | tr -d '[:space:]' || true)
     if [[ $boot == true || $boot == 1 ]]; then break; fi

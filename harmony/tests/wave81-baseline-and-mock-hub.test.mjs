@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
@@ -132,13 +134,60 @@ test('the macOS harness owns its emulator, mock process, reverse port and crash 
   assert.ok(statSync(path).mode & 0o111);
   execFileSync('/bin/bash', ['-n', path]);
   assert.match(script, /mkdir "\$lock_dir"[\s\S]*trap cleanup EXIT[\s\S]*mock_hub\.py[\s\S]*\[Empty\][\s\S]*-hdcPort "\$HDC_PORT" -bootMode coldboot -noWindow/);
-  assert.match(script, /fport rm [^\n]+[\s\S]*kill "\$mock_pid"[\s\S]*if \$emulator_owned;[\s\S]*-stop "\$DEVICE_NAME"[\s\S]*kill -TERM "\$emulator_pid"[\s\S]*kill -KILL "\$emulator_pid"[\s\S]*\[Empty\][\s\S]*rmdir "\$lock_dir"/);
-  assert.match(script, /EXPECTED_TARGET[\s\S]*bootevent\.boot\.completed[\s\S]*faults >"\$run\/before"[\s\S]*rport "tcp:\$MOCK_HUB_PORT" "tcp:\$MOCK_HUB_PORT"/);
+  assert.match(script, /fport rm [^\n]+[\s\S]*kill "\$mock_pid"[\s\S]*if \$emulator_owned;[\s\S]*-stop "\$DEVICE_NAME"[\s\S]*elif \[\[ -n \$emulator_pid \]\];[\s\S]*kill -TERM "\$emulator_pid"[\s\S]*kill -KILL "\$emulator_pid"[\s\S]*rmdir "\$lock_dir"/);
+  assert.match(script, /grep -Fx -- "\$EXPECTED_TARGET"[\s\S]*emulator_owned=true[\s\S]*bootevent\.boot\.completed[\s\S]*faults >"\$run\/before"[\s\S]*rport "tcp:\$MOCK_HUB_PORT" "tcp:\$MOCK_HUB_PORT"/);
   assert.match(script, /file send [^\n]+[\s\S]*bm install -p "\$remote" -r/);
   assert.match(script, /'-s', 'timeout', '90000', \*shlex\.split\(args\), '-s', 'mockHubUrl', url/);
   assert.match(script, /'force-stop'[\s\S]*timeout=120[\s\S]*OHOS_REPORT_RESULT:[\s\S]*faults >"\$run\/after"/);
   assert.match(script, /comm -13 "\$run\/before" "\$run\/after"[\s\S]*persona[\s\S]*FAULTLOGGER_CLEAN=true/);
   assert.doesNotMatch(script, /set -\w*x|\?token=|print\(result\.stdout|\beval\b|\/Users\//);
+});
+
+test('the macOS harness never invokes named -stop when emulator launch fails before target ownership', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'wave81-harness-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const binDir = join(dir, 'bin');
+  const hapRoot = join(dir, 'haps');
+  const instanceDir = join(dir, 'instances', 'FakePhone');
+  const imageRoot = join(dir, 'images');
+  const logFile = join(dir, 'emulator.calls');
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(join(hapRoot, 'default'), { recursive: true });
+  mkdirSync(join(hapRoot, 'ohosTest'), { recursive: true });
+  mkdirSync(instanceDir, { recursive: true });
+  mkdirSync(imageRoot, { recursive: true });
+  writeFileSync(join(hapRoot, 'default', 'entry-default-unsigned.hap'), 'hap');
+  writeFileSync(join(hapRoot, 'ohosTest', 'entry-ohosTest-unsigned.hap'), 'hap');
+  writeFileSync(join(instanceDir, 'hardware-qemu.ini'), `disk.systemPartition.initPath=${imageRoot}/system-image/a\n`);
+
+  const fakeHdc = join(binDir, 'hdc');
+  writeFileSync(fakeHdc, '#!/bin/bash\nprintf "[Empty]\\n"\n');
+  chmodSync(fakeHdc, 0o755);
+
+  const fakeEmu = join(dir, 'fake-emulator');
+  writeFileSync(fakeEmu, `#!/bin/bash\nprintf "%s\\n" "$*" >> "${logFile}"\nexit 1\n`);
+  chmodSync(fakeEmu, 0o755);
+
+  const scriptPath = fileURLToPath(new URL('../scripts/run_mock_hub_ui_test.sh', import.meta.url));
+  const child = spawn('/bin/bash', [scriptPath], {
+    env: {
+      PATH: `${binDir}:${process.env.PATH}`,
+      HOME: dir,
+      EMULATOR: fakeEmu,
+      INSTANCE_PATH: join(dir, 'instances'),
+      IMAGE_ROOT: imageRoot,
+      DEVICE_NAME: 'FakePhone',
+      HAP_ROOT: hapRoot,
+      MOCK_HUB_PORT: '18099',
+      HDC_PORT: '15999'
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  const [code] = await once(child, 'exit');
+  assert.notEqual(code, 0);
+  const calls = readFileSync(logFile, 'utf8');
+  assert.match(calls, /-start FakePhone/);
+  assert.doesNotMatch(calls, /-stop/);
 });
 
 test('the Harmony shell and conversation stay under their line budgets', () => {
