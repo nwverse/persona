@@ -237,8 +237,12 @@ func cloneGuardrails(gs []Guardrail) []Guardrail {
 }
 
 func matchingProviderGuardrail(gs []Guardrail, provider string) (Guardrail, bool) {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == "" {
+		return Guardrail{}, false
+	}
 	for _, g := range gs {
-		if g.provider == provider {
+		if strings.ToLower(strings.TrimSpace(g.provider)) == provider {
 			return g.clone(), true
 		}
 	}

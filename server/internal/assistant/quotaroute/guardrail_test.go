@@ -21,15 +21,6 @@ func parseGuardrailDoc(t *testing.T, doc string) Snapshot {
 	return snap
 }
 
-func parseOneGuardrail(t *testing.T, object string) Guardrail {
-	t.Helper()
-	snap := parseGuardrailDoc(t, `{"schema":"quota/1","pools":[],"guardrails":[`+object+`]}`)
-	if len(snap.guardrails) != 1 {
-		t.Fatalf("got %d guardrails, want one", len(snap.guardrails))
-	}
-	return snap.guardrails[0]
-}
-
 func minimalGuardrail(id string) string {
 	return fmt.Sprintf(`{"id":%q,"provider":"example","mode":"soft_tiered","level":"normal","paused_workloads":[],"active_accounts":1,"schedulable_accounts":1}`, id)
 }
@@ -177,7 +168,7 @@ func TestParseGuardrailFieldsAndDefensiveReads(t *testing.T) {
 	    "incomplete":true,"reason":"pool_hold"}},
 	  {"id":"example-fallback","provider":"example","pool_kind":"metered"},
 	  {"id":"example-other","provider":"other","pool_kind":"metered"}
-	],"account_buckets":[],"guardrails":[
+	],"guardrails":[
 	  {"id":"example-weekly","provider":"example","mode":"soft_tiered","level":"pause_subagent_warn",
 	   "paused_workloads":["background_routine","background_routine","subagent_batch","unknown_job",7],
 	   "warning":true,"window_minutes":10080,"observed_percent":85.5,"max_observed_percent":91.2,
@@ -274,10 +265,12 @@ func TestParseGuardrailValidationIsPerElement(t *testing.T) {
 	  {"id":"example-pool","provider":"example","pool_kind":"metered","guardrail":{"mode":"invalid"},
 	   "account_buckets":[
 	     {"id":"example-bad-account","guardrail":{"observed_percent":120}},
-	     {"id":"example-good-account","guardrail":{"level":"normal","schedulable":true}}
+	     {"id":"example-null-account","guardrail":null},
+		     {"id":"example-good-account","guardrail":{"level":"normal","schedulable":true}}
 	   ]},
 	  {"id":"example-other","provider":"other","pool_kind":"unlimited","guardrail":{
-	    "mode":"hard_pool","level":"blocked","paused_workloads":[],"warning":true}}
+	    "mode":"hard_pool","level":"blocked","paused_workloads":[],"warning":true}},
+	  {"id":"example-null-pool","provider":"example","pool_kind":"metered","guardrail":null}
 	]}`)
 	if len(snap.guardrails) != 1 || snap.guardrails[0].ID() != "example-good" {
 		t.Fatalf("top-level guardrails = %+v, want only example-good", snap.guardrails)
@@ -285,28 +278,59 @@ func TestParseGuardrailValidationIsPerElement(t *testing.T) {
 	if got := snap.guardrails[0].Level(); got != GuardrailLevelUnknown {
 		t.Errorf("unknown level = %q, want unknown", got)
 	}
-	if len(snap.pools) != 2 {
-		t.Fatalf("pools = %d, want both", len(snap.pools))
+	if len(snap.pools) != 3 {
+		t.Fatalf("pools = %d, want all three", len(snap.pools))
 	}
 	p := snap.pools[0]
 	if _, ok := p.Guardrail(); ok {
 		t.Error("a malformed pool guardrail was attached")
 	}
-	if len(p.accountBuckets) != 2 {
-		t.Fatalf("account buckets = %d, want both after malformed account guardrail", len(p.accountBuckets))
+	if len(p.accountBuckets) != 3 {
+		t.Fatalf("account buckets = %d, want all three after malformed and null account guardrails", len(p.accountBuckets))
 	}
 	if _, ok := p.accountBuckets[0].Guardrail(); ok {
 		t.Error("a malformed account guardrail was attached")
 	}
-	if ag, ok := p.accountBuckets[1].Guardrail(); !ok || !ag.Schedulable() {
+	if _, ok := p.accountBuckets[1].Guardrail(); ok {
+		t.Error("a null account guardrail was attached as a zero value")
+	}
+	if ag, ok := p.accountBuckets[2].Guardrail(); !ok || !ag.Schedulable() {
 		t.Errorf("valid account guardrail = %+v %v", ag, ok)
 	}
 	if _, ok := snap.pools[1].Guardrail(); !ok {
 		t.Error("the other pool's valid guardrail was dropped")
 	}
+	if _, ok := snap.pools[2].Guardrail(); ok {
+		t.Error("a null pool guardrail was attached as a zero value")
+	}
 	// The malformed pool-level object did not prevent the top-level fallback.
 	if pg, ok := snap.PoolGuardrail(p); !ok || pg.ID() != "example-good" {
 		t.Errorf("pool fallback after malformed nested guardrail = %+v %v", pg, ok)
+	}
+}
+
+func TestMatchingProviderGuardrailNormalizesInput(t *testing.T) {
+	gs := []Guardrail{
+		{}, // the zero value must not match an empty provider
+		{id: "example-weekly", provider: "example", mode: GuardrailModeSoftTiered, level: GuardrailLevelNormal},
+	}
+	for _, provider := range []string{"", " ", "\t\n"} {
+		if g, ok := matchingProviderGuardrail(gs, provider); ok {
+			t.Errorf("provider %q matched %+v, want no guardrail", provider, g)
+		}
+	}
+	for _, provider := range []string{"example", " Example ", "EXAMPLE", "\tExample\n"} {
+		g, ok := matchingProviderGuardrail(gs, provider)
+		if !ok || g.ID() != "example-weekly" {
+			t.Errorf("provider %q = %+v %v, want example-weekly", provider, g, ok)
+		}
+	}
+	snap := Snapshot{guardrails: gs}
+	if _, ok := snap.ProviderGuardrail("   "); ok {
+		t.Error("Snapshot.ProviderGuardrail matched a blank provider")
+	}
+	if g, ok := snap.ProviderGuardrail(" EXAMPLE "); !ok || g.ID() != "example-weekly" {
+		t.Errorf("Snapshot.ProviderGuardrail normalized lookup = %+v %v", g, ok)
 	}
 }
 
@@ -514,6 +538,28 @@ func TestGuardrailBlockCoexistsWithUnhealthyAndProtectLine(t *testing.T) {
 		ranking := Rank([]Candidate{cand}, ClassJudgment, DefaultParams())
 		if ranking.Index() != -1 || ranking.Reason() != RankWait {
 			t.Fatalf("judgment ranking = index %d reason %q, want wait with no protection-line fallback", ranking.Index(), ranking.Reason())
+		}
+	})
+
+	t.Run("hard pool protection line cannot fall back in judgment", func(t *testing.T) {
+		b := bucket("example-account", win(week, 95, 0.5))
+		pool := guardrailPool("example-pool", b)
+		pool.guardrail = guardrailForTest(GuardrailModeHardPool, GuardrailLevelBlocked)
+		pool.hasGuardrail = true
+		got := ScorePool(pool, query("").ForWorkload(WorkloadInteractiveMain))
+		if got.State() != StateBlocked || got.protectOnly {
+			t.Fatalf("state=%q protectOnly=%v, want a hard guardrail block that is not protect-only", got.State(), got.protectOnly)
+		}
+		if decision, ok := got.Guardrail(); !ok || !decision.Blocked() || decision.Soft() {
+			t.Fatalf("hard decision = %+v %v, want blocked and not soft", decision, ok)
+		}
+		if !slices.Contains(got.Reasons(), ReasonProtectLine) || !slices.Contains(got.Reasons(), ReasonGuardrailPaused) {
+			t.Errorf("reasons = %v, want protect_line and guardrail_paused", got.Reasons())
+		}
+		cand := NewCandidate(0, true, 1, got)
+		ranking := Rank([]Candidate{cand}, ClassJudgment, DefaultParams())
+		if ranking.Index() != -1 || ranking.Reason() != RankWait {
+			t.Fatalf("judgment ranking = index %d reason %q, want wait with no hard-guardrail fallback", ranking.Index(), ranking.Reason())
 		}
 	})
 

@@ -1,6 +1,7 @@
 package quotaroute
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"strings"
@@ -255,7 +256,8 @@ func parsePoolGuardrail(item json.RawMessage, provider string) (Guardrail, bool)
 }
 
 func parseGuardrail(item json.RawMessage, inheritedProvider string, document bool) (Guardrail, bool) {
-	if len(item) == 0 {
+	item = bytes.TrimSpace(item)
+	if len(item) == 0 || item[0] != '{' {
 		return Guardrail{}, false
 	}
 	var in rawGuardrail
@@ -324,7 +326,8 @@ func parseGuardrail(item json.RawMessage, inheritedProvider string, document boo
 }
 
 func parseAccountGuardrail(item json.RawMessage) (AccountGuardrail, bool) {
-	if len(item) == 0 {
+	item = bytes.TrimSpace(item)
+	if len(item) == 0 || item[0] != '{' {
 		return AccountGuardrail{}, false
 	}
 	var in rawAccountGuardrail
