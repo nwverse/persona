@@ -414,7 +414,7 @@ func gitSubcommandReadOnly(sub string, args []string) bool {
 		}) {
 			return false
 		}
-		if sub == "grep" && strings.HasPrefix(flag, "-O") {
+		if sub == "grep" && gitGrepHasOpenPagerShortFlag(arg) {
 			return false
 		}
 	}
@@ -447,6 +447,25 @@ func gitSubcommandReadOnly(sub string, args []string) bool {
 		return len(args) > 0 && args[0] == "list"
 	case "stash":
 		return len(args) > 0 && (args[0] == "list" || args[0] == "show")
+	}
+	return false
+}
+
+// gitGrepHasOpenPagerShortFlag reports whether a short-option bundle enables
+// git grep -O (--open-files-in-pager), stopping before short options whose
+// remaining characters are their argument value (-e, -f, -A, -B, -C, -m).
+func gitGrepHasOpenPagerShortFlag(arg string) bool {
+	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) <= 1 {
+		return false
+	}
+	bundle := arg[1:]
+	for i := 0; i < len(bundle); i++ {
+		switch bundle[i] {
+		case 'O':
+			return true
+		case 'e', 'f', 'A', 'B', 'C', 'm':
+			return false
+		}
 	}
 	return false
 }
