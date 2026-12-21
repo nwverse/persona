@@ -247,6 +247,7 @@ test('HTMLFileResources blocks root-dir traversal, comment/pre-head CSP bypass, 
   const files = new Map([
     ['/site/sub/b.css', enc.encode('.x { background: url("../shared.png"); }')],
     ['/site/shared.png', new Uint8Array([1, 2, 3, 4])],
+    ['/site/report%.png', new Uint8Array([5, 6, 7, 8])],
     ['/site/evil.css', enc.encode('body{color:red}</style><script>alert(1)</script>')],
     ['/site/bom-bad.css', new Uint8Array([0xef, 0xbb, 0xbf, 0xc3, 0x2f, 0x2a, 0x2a, 0x2f, ...enc.encode('p{color:green}')])],
     ['/etc/passwd', enc.encode('root:x:0:0')],
@@ -256,9 +257,10 @@ test('HTMLFileResources blocks root-dir traversal, comment/pre-head CSP bypass, 
   const html = [
     '<style>@import "sub/b.css"; @import "evil.css";</style>',
     '<link rel="stylesheet" href="bom-bad.css">',
+    '<img src="report%25.png">',
     '<img src="../../../../etc/passwd">',
     '<img src="..\\..\\etc\\passwd">',
-    '<img src="%252e%252e/site-other/secret.txt">',
+    '<img src="%2e%2e/site-other/secret.txt">',
     '<link rel="stylesheet" href="../site-other/secret.txt">'
   ].join('\n');
 
@@ -267,12 +269,13 @@ test('HTMLFileResources blocks root-dir traversal, comment/pre-head CSP bypass, 
     return files.get(p);
   });
 
-  // 1. Paths escaping /site must NEVER be fetched or inlined, while /site/shared.png from /site/sub/b.css still works
+  // 1. Paths escaping /site must NEVER be fetched or inlined, while in-root siblings (incl. literal %25) still load
   assert.equal(fetchedPaths.includes('/etc/passwd'), false, 'must not fetch parent traversal /etc/passwd');
   assert.equal(fetchedPaths.includes('/site-other/secret.txt'), false, 'must not fetch sibling prefix /site-other/secret.txt');
   assert.equal(res.html.includes('root:x:0:0'), false);
   assert.equal(res.html.includes('SECRET'), false);
   assert.equal(fetchedPaths.includes('/site/shared.png'), true, 'in-root ../shared.png from sub/b.css must still load');
+  assert.equal(fetchedPaths.includes('/site/report%.png'), true, 'valid sibling file report%25.png must resolve to /site/report%.png');
 
   // 2. @import inside inline <style> must escape </style breakout
   assert.equal(/<\/style><script>/i.test(res.html), false, 'imported CSS must not break out of inline <style>');

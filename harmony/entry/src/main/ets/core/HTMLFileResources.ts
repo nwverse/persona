@@ -45,25 +45,6 @@ export function isRelativeResourceRef(ref: string): boolean {
   return true;
 }
 
-function decodeUriComponentRepeatedly(raw: string): string | undefined {
-  let current = raw;
-  for (let pass = 0; pass < 4; pass++) {
-    let next = current;
-    try {
-      next = decodeURIComponent(current);
-    } catch (_) {
-      return undefined;
-    }
-    if (next === current) return current;
-    current = next;
-  }
-  try {
-    return decodeURIComponent(current) === current ? current : undefined;
-  } catch (_) {
-    return undefined;
-  }
-}
-
 function normalizePosixDir(dir: string): string {
   const parts = dir.replace(/\\/g, '/').split('/').filter((seg: string) => seg.length > 0 && seg !== '.');
   const out: string[] = [];
@@ -89,8 +70,13 @@ export function resolveRelativeResourcePath(dir: string, ref: string): string {
   const hashAt = clean.indexOf('#');
   const cut = queryAt >= 0 && hashAt >= 0 ? Math.min(queryAt, hashAt) : Math.max(queryAt, hashAt);
   if (cut >= 0) clean = clean.slice(0, cut);
-  const decoded = decodeUriComponentRepeatedly(clean);
-  if (decoded === undefined || decoded.indexOf('\u0000') >= 0) return '';
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(clean);
+  } catch (_) {
+    return '';
+  }
+  if (decoded.indexOf('\u0000') >= 0) return '';
   clean = decoded.replace(/\\/g, '/');
 
   const parts = dir.replace(/\\/g, '/').split('/').filter((seg: string) => seg.length > 0);
