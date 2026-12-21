@@ -40,19 +40,21 @@ func listenRaw(t *testing.T, handle func(net.Conn)) int {
 }
 
 func TestProbeHonorsContextCancelAfterDial(t *testing.T) {
-	accepted := make(chan struct{}, 1)
+	requestRead := make(chan struct{}, 1)
 	port := listenRaw(t, func(c net.Conn) {
-		select {
-		case accepted <- struct{}{}:
-		default:
+		buf := make([]byte, 1024)
+		if n, _ := c.Read(buf); n > 0 {
+			select {
+			case requestRead <- struct{}{}:
+			default:
+			}
 		}
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
-		<-accepted
-		time.Sleep(30 * time.Millisecond)
+		<-requestRead
 		cancel()
 	}()
 
@@ -102,7 +104,6 @@ func TestProbeHonorsContextCancelDuringBodyRead(t *testing.T) {
 	defer cancel()
 	go func() {
 		<-headersSent
-		time.Sleep(30 * time.Millisecond)
 		cancel()
 	}()
 
