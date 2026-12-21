@@ -804,8 +804,9 @@ func TestDistBudget(t *testing.T) {
 	// adds 737 B packed (554,718 B -> 555,455 B, exact measured size).
 	// The Antigravity MCP receipt watcher fallback brings the measured packed size to 555,591 B on Linux (Go 1.27.1).
 	// Short-circuiting Antigravity silent supervision_finish turns and folding trailing empty-reply/generation-error
-	// noise in `integrations/antigravity/lib/{map,runtime}.js` adds 985 B packed (555,591 B -> 556,576 B, exact measured size).
-	const budget = 556_576
+	// noise in `integrations/antigravity/lib/{map,runtime}.js` brings the merged packed size to 557,105 B
+	// on origin/main 77f676540d (exact measured size).
+	const budget = 557_105
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
