@@ -86,3 +86,54 @@ test('releasing a session while its HTTP request body is pending prevents tool e
   assert.equal(status, 404)
   assert.equal(calls, 0)
 })
+
+test('invalid JSON returns -32700, invalid tools/call params return -32602 without calling handler, and malformed tool results are normalized', async (t) => {
+  let calls = 0
+  const proxy = createMcpProxy({
+    tools: async () => [null, { name: 'ok', description: 'Valid tool' }, { name: '' }],
+    call: async (_session, name) => {
+      calls++
+      if (name === 'null-res') return null
+      return { content: [null, { type: 'text', text: 'hi' }, { type: 'image', data: 'AA', mime_type: 'image/jpeg' }], is_error: false }
+    },
+  })
+  t.after(() => proxy.stop())
+
+  const [server] = await proxy.forSession({ id: 'grok-chat-jsonrpc' })
+  const headers = Object.fromEntries(server.headers.map((h) => [h.name, h.value]))
+  const post = async (body) => {
+    const res = await fetch(server.url, { method: 'POST', headers, body })
+    return { status: res.status, json: await res.json() }
+  }
+
+  // 1. Invalid JSON body returns JSON-RPC Parse error (-32700), not HTTP 500.
+  const badJson = await post('{broken')
+  assert.equal(badJson.status, 200)
+  assert.deepEqual(badJson.json, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
+
+  // 2. Malformed tools/call params return -32602 without invoking call().
+  for (const params of [null, {}, { name: '' }, { name: 42 }, { name: 'ok', arguments: ['bad'] }, { name: 'ok', arguments: 'bad' }]) {
+    const badParams = await post(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params }))
+    assert.equal(badParams.status, 200)
+    assert.deepEqual(badParams.json, { jsonrpc: '2.0', id: 7, error: { code: -32602, message: 'Invalid params' } })
+  }
+  assert.equal(calls, 0)
+
+  // 3. tools/list and tools/call tolerate null entries and nullish results.
+  const listed = await post(JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'tools/list' }))
+  assert.equal(listed.status, 200)
+  assert.deepEqual(listed.json.result, {
+    tools: [{ name: 'ok', description: 'Valid tool', inputSchema: { type: 'object', properties: {} } }],
+  })
+
+  const nullRes = await post(JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'null-res' } }))
+  assert.equal(nullRes.status, 200)
+  assert.deepEqual(nullRes.json.result, { content: [], isError: false })
+
+  const mixedRes = await post(JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'ok', arguments: {} } }))
+  assert.equal(mixedRes.status, 200)
+  assert.deepEqual(mixedRes.json.result, {
+    content: [{ type: 'text', text: 'hi' }, { type: 'image', data: 'AA', mimeType: 'image/jpeg' }],
+    isError: false,
+  })
+})
