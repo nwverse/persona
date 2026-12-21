@@ -477,7 +477,7 @@ func (s *Service) routeRoutes() {
 		_, err = s.updateProfile(ctx, func(value *Settings, write settings.ProfileEdit) error {
 			value.PinnedConversations = value.normalizedPins()
 			value.AgentConversations = convpins.NormalizePlacements(value.AgentConversations, value.Main, value.BackgroundSupervisor, validSessionID)
-			receipt, touched, err = convpins.ApplyPlacement(ctx, write, &value.AgentConversations, &value.PinnedConversations, value.Leaders, value.Main, value.BackgroundSupervisor, id, listed, false, s.sameMachine, func(id string) (string, string, string, error) {
+			receipt, touched, err = convpins.ApplyPlacement(ctx, write, &value.AgentConversations, &value.PinnedConversations, s.supervisors(ctx).ActiveIDs(ctx), value.Main, value.BackgroundSupervisor, id, listed, false, s.sameMachine, func(id string) (string, string, string, error) {
 				return resolveEditableConversation(ctx, s, *value, id, convpins.ErrPlacementRole)
 			})
 			return err
