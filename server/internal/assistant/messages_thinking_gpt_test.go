@@ -102,15 +102,16 @@ func TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics(t 
 		wantEffortSent    string // expected output_config.effort, or "" if omitted
 	}{
 		{
-			name:  "with catalog efforts uses lowest supported effort",
+			name:  "with catalog efforts tries thinking.disabled, then the lowest supported effort once rejected",
 			model: "gpt-6-astra",
 			models: []proto.ProviderModel{{
 				ID:      "gpt-6-astra",
 				Efforts: []string{"low", "medium", "high", "xhigh", "max"},
 			}},
-			rejectThinking: true,
-			wantRequests:   2,
-			wantEffortSent: "low",
+			rejectThinking:    true,
+			wantRequests:      3, // attempt 1 (thinking.disabled -> 400), retry (low -> 200), call 2 (cached -> low -> 200)
+			wantFirstThinking: true,
+			wantEffortSent:    "low",
 		},
 		{
 			name:              "without catalog efforts retries rejected thinking.disabled and caches for 1h",
@@ -227,7 +228,7 @@ func TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics(t 
 					t.Fatalf("request %d unexpectedly sent thinking: %v", i+1, b)
 				}
 				oc, _ := b["output_config"].(map[string]any)
-				if tc.wantEffortSent == "" {
+				if tc.wantEffortSent == "" || wantThinking {
 					if oc != nil {
 						t.Fatalf("request %d unexpectedly sent output_config: %v", i+1, b)
 					}
