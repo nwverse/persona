@@ -888,13 +888,14 @@ export default class EntryAbility extends UIAbility {
     this.lifecycle++;
     const keepRecordingAlive = KnowledgeRecording.hasActiveCapture() && nativeBackgroundContinuity.hasActiveMode('audio_recording');
     const keepVoiceAlive = (deviceFeatures.voiceActive || urgentCallCenter.hasActiveCall()) && nativeBackgroundContinuity.hasActiveMode('voip');
+    const preserveForVoicePermission = deviceFeatures.isRequestingVoicePermission();
     nativeBackgroundContinuity.runWithSuspendDelay('persona_background_flush', async (): Promise<void> => {
       await Promise.all([
         KnowledgeRecording.backgroundAll(keepRecordingAlive).then(() => {
           if (!keepRecordingAlive) nativeMeetingServices.setRecordingEvent('');
         }),
         deviceFeatures.background(keepVoiceAlive),
-        client.background(keepVoiceAlive)
+        client.background(keepVoiceAlive || preserveForVoicePermission)
       ]);
     }).catch(() => {});
   }
@@ -909,6 +910,7 @@ export default class EntryAbility extends UIAbility {
     nativeNotifications.refresh().then(async (): Promise<void> => {
       if (!this.visible || epoch !== this.lifecycle) return;
       await client.foregrounded();
+      deviceFeatures.notifyConnectionReady();
       if (this.visible && epoch === this.lifecycle) {
         this.dispatchNormalWants();
         this.reconcileBackgroundWorkOnResume();

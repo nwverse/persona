@@ -731,7 +731,8 @@ export function makeClient({manager = 'personal', rosterDefaultId = '', machine 
     async refreshDecisions() { native.decisionRefreshes++; },
     watchDecisions(_visible) {},
     answerDecision() { native.decisionMutations++; },
-    resolveDecision() { native.decisionMutations++; }
+    resolveDecision() { native.decisionMutations++; },
+    suspendBackgroundTransport() {}
   };
   state.setTarget = (nextMachine, nextSession) => {
     state.target = 'session:' + nextSession;

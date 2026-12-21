@@ -397,7 +397,8 @@ export class DeviceFeatures {
   private voiceResumePending: boolean = false;
   private voiceTools: Map<string, string> = new Map();
   private voiceStarting: boolean = false;
-  private voiceRequestingPermission: boolean = false;
+  private voicePermissionVisit: number = 0;
+  private voicePermissionDeferredBgCleanup: boolean = false;
   private voiceForegroundWaiters: Array<() => void> = [];
   private voiceStartVisit: number = 0;
   private voiceExplicitTargetLock: boolean = false;
@@ -483,6 +484,7 @@ export class DeviceFeatures {
       }
       this.targetKey = nextTarget;
     }
+    this.flushVoiceForegroundWaiters();
     this.sync().catch(() => this.status = 'offline');
     this.refreshVoice().catch(() => this.voiceStatus = 'voice_unavailable');
   }
@@ -525,6 +527,14 @@ export class DeviceFeatures {
     this.refreshPermissions(); await this.sync();
   }
 
+  isRequestingVoicePermission(): boolean {
+    return this.voiceStarting && this.voicePermissionVisit > 0 && this.voicePermissionVisit === this.voiceStartVisit;
+  }
+
+  notifyConnectionReady(): void {
+    this.flushVoiceForegroundWaiters();
+  }
+
   private flushVoiceForegroundWaiters(): void {
     const waiters = this.voiceForegroundWaiters.splice(0);
     for (const wake of waiters) wake();
@@ -532,13 +542,16 @@ export class DeviceFeatures {
 
   async foreground(): Promise<void> {
     this.foregrounded = true; this.backgroundVoiceKept = false;
+    this.voicePermissionDeferredBgCleanup = false;
     this.flushVoiceForegroundWaiters();
     this.refreshPermissions(); await this.sync(); await this.refreshVoice();
     nativeHealthSync.refreshLockedSnapshotIfStale(this.abilityContext, this.healthStoreBacking, Date.now(), this.scopeKey || 'default').catch(() => {});
   }
 
-  private waitForForegroundAfterPermission(timeoutMs: number = 1500): Promise<boolean> {
-    if (this.foregrounded) return Promise.resolve(true);
+  private waitForForegroundAfterPermission(model: ClientModel, startVisit: number, timeoutMs: number = 1500): Promise<boolean> {
+    const ready = (): boolean => this.foregrounded && model === this.model && model.connected && !model.demo;
+    const aborted = (): boolean => startVisit !== this.voiceStartVisit || model !== this.model || model.demo;
+    if (ready() || aborted()) return Promise.resolve(ready());
     return new Promise<boolean>((resolve) => {
       let settled = false;
       const done = (ok: boolean): void => {
@@ -549,20 +562,24 @@ export class DeviceFeatures {
         if (idx >= 0) this.voiceForegroundWaiters.splice(idx, 1);
         resolve(ok);
       };
-      const onWake = (): void => done(this.foregrounded);
-      const timer = setTimeout(() => done(this.foregrounded), timeoutMs);
+      const onWake = (): void => {
+        if (ready()) done(true);
+        else if (aborted()) done(false);
+      };
+      const timer = setTimeout(() => done(ready()), timeoutMs);
       this.voiceForegroundWaiters.push(onWake);
     });
   }
 
   async background(keepVoiceAlive: boolean = false): Promise<void> {
     this.foregrounded = false;
-    if (this.voiceRequestingPermission) {
+    this.starterDialer.onStarterVisibilityChanged(false, '', true);
+    if (this.isRequestingVoicePermission()) {
       // System permission modal briefly backgrounds EntryAbility; cancel unrelated tool prompts but keep this voice start alive.
+      this.voicePermissionDeferredBgCleanup = true;
       this.cancelAll('background', true);
       return;
     }
-    this.starterDialer.onStarterVisibilityChanged(false, '', true);
     const preserveVoice = keepVoiceAlive && this.voiceActive;
     this.cancelAll('background', preserveVoice);
     if (preserveVoice) {
@@ -1010,6 +1027,14 @@ export class DeviceFeatures {
       outbound?.onOutcome('fallback');
       return false;
     }
+    const validProtocol1Target = (): boolean => explicitTargetLock
+      ? (boundKind === 'conversation' && !!model.mainId && Wire.text(target, 'session_id') === model.mainId)
+      : !!this.voiceTarget(1);
+    if (protocol === 1 && !validProtocol1Target()) {
+      this.voiceStatus = 'voice_main_only';
+      outbound?.onOutcome('fallback');
+      return false;
+    }
     if (outbound && protocol < 2) {
       outbound.onOutcome('fallback');
       return false;
@@ -1024,23 +1049,26 @@ export class DeviceFeatures {
     }
     const identity = voiceIdentityKey(scope, targetKey, extensionId, extensionManager);
     const startVisit = ++this.voiceStartVisit; this.voiceStarting = true; this.voiceDiscoveryGeneration++;
+    const isCurrentStart = (): boolean => startVisit === this.voiceStartVisit && model === this.model && model.scope() === scope;
     let launched = false;
     try {
       const permission = this.permissionStatus(MICROPHONE);
       if (permission === 'not_determined') {
-        this.voiceRequestingPermission = true;
+        this.voicePermissionVisit = startVisit;
         try { await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(context, [MICROPHONE] as Permissions[]); }
-        catch (_) { this.voiceStatus = 'voice_microphone_denied'; return false; }
-        finally { this.voiceRequestingPermission = false; }
+        catch (_) { if (isCurrentStart()) this.voiceStatus = 'voice_microphone_denied'; return false; }
+        finally { if (this.voicePermissionVisit === startVisit) this.voicePermissionVisit = 0; }
+        if (!isCurrentStart()) return false;
         if (this.permissionStatus(MICROPHONE) !== 'granted') { this.voiceStatus = 'voice_microphone_denied'; return false; }
-        await this.waitForForegroundAfterPermission();
+        await this.waitForForegroundAfterPermission(model, startVisit);
       } else if (permission === 'denied') {
-        this.voiceRequestingPermission = true;
+        this.voicePermissionVisit = startVisit;
         try { await abilityAccessCtrl.createAtManager().requestPermissionOnSetting(context, [MICROPHONE] as Permissions[]); }
-        catch (_) { this.voiceStatus = 'voice_microphone_denied'; return false; }
-        finally { this.voiceRequestingPermission = false; }
+        catch (_) { if (isCurrentStart()) this.voiceStatus = 'voice_microphone_denied'; return false; }
+        finally { if (this.voicePermissionVisit === startVisit) this.voicePermissionVisit = 0; }
+        if (!isCurrentStart()) return false;
         if (this.permissionStatus(MICROPHONE) !== 'granted') { this.voiceStatus = 'voice_microphone_denied'; return false; }
-        await this.waitForForegroundAfterPermission();
+        await this.waitForForegroundAfterPermission(model, startVisit);
       } else if (permission !== 'granted') {
         this.voiceStatus = 'voice_microphone_unavailable'; return false;
       }
@@ -1049,6 +1077,7 @@ export class DeviceFeatures {
       }
       if (startVisit !== this.voiceStartVisit || protocol !== this.voiceProtocol ||
         !this.foregrounded || model !== this.model || !model.connected || model.demo || model.scope() !== scope ||
+        (protocol === 1 && !validProtocol1Target()) ||
         (!explicitTargetLock && (model.target() !== targetKey || targetKey !== this.targetKey)) ||
         scope !== this.scopeKey ||
         extensionId !== this.voiceExtensionId || extensionManager !== this.voiceExtensionManager) {
@@ -1116,7 +1145,16 @@ export class DeviceFeatures {
       await this.openVoiceConnection(generation, identity, target, false);
       return this.voiceActive || this.voiceEverReady;
     } finally {
+      if (this.voicePermissionVisit === startVisit) this.voicePermissionVisit = 0;
       if (startVisit === this.voiceStartVisit) this.voiceStarting = false;
+      if (!launched && !this.foregrounded && this.voicePermissionDeferredBgCleanup && !this.isRequestingVoicePermission() && !this.voiceActive) {
+        this.voicePermissionDeferredBgCleanup = false;
+        this.refreshPermissions();
+        this.sync().catch(() => {});
+        if (model === this.model) {
+          model.suspendBackgroundTransport();
+        }
+      }
       if (!launched && outbound && !this.outboundOutcomeSettled) {
         outbound.onOutcome('fallback');
       }
@@ -1469,7 +1507,7 @@ export class DeviceFeatures {
     const endedCb = this.outboundEndedCallback;
     this.settleOutboundOutcome('fallback');
     this.clearOutboundTracking();
-    this.voiceStartVisit++; this.voiceStarting = false; this.voiceCallProtocol = 0; this.voiceExplicitTargetLock = false;
+    this.voiceStartVisit++; this.voiceStarting = false; this.voicePermissionVisit = 0; this.voiceCallProtocol = 0; this.voiceExplicitTargetLock = false;
     this.flushVoiceForegroundWaiters();
     this.voiceCallGeneration++;
     this.voiceConnectionGeneration++;
