@@ -33,10 +33,10 @@ export function planTray(Wire, tr = key => key) {
       'trayPlanAllBlocked', 'canStartPlan', 'trayPlanStartLabel', 'planId', 'plan'].map(name => member(plan, name)),
     `pinnedPlanActions(entry, owner) { ${slot('trayButtons')} }`,
     `inlineActions(item) { ${slot('startButton')} }`
-  ], { Wire, tr, parsePlanPermissionReview, computePlanStartReadiness, previewToWireObject,
+  ], { Wire, tr, ForEach, parsePlanPermissionReview, computePlanStartReadiness, previewToWireObject,
     assistantPlanId: new Function('Wire', 'return ' + stripTypeScriptTypes(planFile.match(/function assistantPlanId\([^]*?^}/m)[0]))(Wire) });
 
-  let buttons;
+  let buttons, mountedKey = '';
   function Button(label) {
     return {
       label,
@@ -45,6 +45,17 @@ export function planTray(Wire, tr = key => key) {
       enabled(value) { this.isEnabled = value; return this; },
       onClick(handler) { this.tap = handler; return this; }
     };
+  }
+  function ForEach(items, itemBuilder, keyGenerator) {
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index];
+      const nextKey = keyGenerator(item, index);
+      if (nextKey !== mountedKey) {
+        mountedKey = nextKey;
+        buttons = {};
+        itemBuilder(item, index);
+      }
+    }
   }
   const builder = member(cards, 'trayPlanButtons');
   const chains = builder.match(/^ +Button\([^\n]*(?:\n +\.[^\n]*)*/gm);
@@ -55,7 +66,6 @@ export function planTray(Wire, tr = key => key) {
     builder.split('\n')[0] + '\n' + chains.join('\n') + '\n}'
   ], { Wire, tr, Button, ButtonStyles: {}, AssistantPlanCard: props => Object.assign(footer, props) });
   return { tray, footer, render() {
-    buttons = {};
     footer.build();
     return buttons;
   } };

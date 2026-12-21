@@ -216,7 +216,9 @@ export struct AssistantPlanCard {
 
   build() {
     if (this.footerEntry) {
-      this.pinnedPlanActions(this.footerEntry, this.trayOwner)
+      ForEach([this.footerEntry], (entry: TaskTrayRow) => {
+        this.pinnedPlanActions(entry, this.trayOwner)
+      }, (entry: TaskTrayRow) => this.trayOwner + '\u0000' + entry.id)
     } else if (this.summary) {
       if (this.detailButton) this.detailButton(this.item, (): PlanSummaryView => this.summaryView)
     } else {
