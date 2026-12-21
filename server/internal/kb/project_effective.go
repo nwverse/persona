@@ -32,7 +32,8 @@ func effectiveProjectInput(p *Project, in projectInput, summary string) string {
 	v.Kind = p.Kind
 	v.Tags = nil
 	return evidencePosition([]any{
-		"project-v1", in.systemPrompt, v, p.Slug, p.Status, p.Goal, p.Note, p.MyRole,
+		"project-v1", in.systemPrompt, prompts.RenderKBProjectInput(v), v,
+		p.Slug, p.Status, p.Goal, p.Note, p.MyRole,
 		p.OneLine, p.LockedFields, p.Items, p.SourceURLs, p.Parent, p.Milestones,
 	})
 }
@@ -42,10 +43,16 @@ func canReuseProject(p *Project, in projectInput) bool {
 	if !p.Dirty || p.RefreshAsked || p.SummaryOrigin != OriginAgent || p.OneLineNeedsReview || taggingFieldLocked(&p.Tagging, "summary") {
 		return false
 	}
+	if rec.Cutoff == nil || rec.Cutoff.TimelineTruncated != in.cutoff.TimelineTruncated {
+		return false
+	}
+	// A sliding window can repeat the same bytes after a sequence of state
+	// transitions. Only a complete timeline can prove an append was redundant.
+	if in.cutoff.TimelineTruncated && (!sameProjectCutoff(*rec.Cutoff, in.cutoff) || rec.TimelineHash != in.timelineHash) {
+		return false
+	}
 	return rec.Source == "kb.project" && rec.Writer == "persona" &&
-		rec.Cutoff != nil && slices.EqualFunc(rec.Cutoff.Sources, in.cutoff.Sources, sameProjectEvidenceRef) &&
-		rec.Cutoff.TimelineTruncated == in.cutoff.TimelineTruncated &&
-		(!in.cutoff.TimelineTruncated || rec.TimelineHash == in.timelineHash) &&
+		slices.EqualFunc(rec.Cutoff.Sources, in.cutoff.Sources, sameProjectEvidenceRef) &&
 		rec.EffectiveInputHash != "" && rec.ValueHash == evidenceHash([]byte(in.Summary)) &&
 		rec.EffectiveInputHash == effectiveProjectInput(p, in, in.Summary)
 }

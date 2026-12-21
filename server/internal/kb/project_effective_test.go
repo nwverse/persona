@@ -164,3 +164,36 @@ func TestEffectiveProjectDuplicateAndBudget(t *testing.T) {
 		t.Fatalf("got %d calls", calls)
 	}
 }
+
+func TestEffectiveProjectRepeatedWindow(t *testing.T) {
+	ctx := context.Background()
+	e := testEngine(t, &pacingModel{})
+	dirtyProject(t, e, "window")
+	appendStates := func(n int) {
+		t.Helper()
+		for i := range n {
+			state := []string{"started", "stopped"}[i%2]
+			if err := e.Store.AppendLog("window", projectEvidenceTime, "source", state); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p := mustProject(t, e, "window")
+		p.markDirty()
+		if err := e.Store.PutProject(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendStates(projectLogWindow + 2)
+	if e.RefreshProjects(ctx, 1) != 1 {
+		t.Fatal("first rewrite")
+	}
+	before := e.projectInput(mustProject(t, e, "window"))
+	appendStates(2)
+	after := e.projectInput(mustProject(t, e, "window"))
+	if before.timelineHash != after.timelineHash || before.cutoff.TimelineThrough == after.cutoff.TimelineThrough {
+		t.Fatal("fixture must move the window without changing its contents")
+	}
+	if e.RefreshProjects(ctx, 1) != 1 {
+		t.Fatal("missed the new start and stop events")
+	}
+}
