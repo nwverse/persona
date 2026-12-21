@@ -13,32 +13,71 @@ const ACTIONS = '/mock/meeting-actions';
 const BOOKINGS = '/api/v1/meetings/bookings';
 
 // List items can move when the calendar arrives, and rule cards are replaced after a save.
-async function ready(driver: Driver, id: string, container: string = ''): Promise<Component> {
+async function ready(driver: Driver, id: string, container: string = '', startAtTop: boolean = false): Promise<Component> {
   let previous = '';
   let found: Component | undefined;
+  let resetTop = startAtTop;
   try {
     const target = container ? ON.id(id).within(ON.id(container)) : ON.id(id);
     // The drawer and library wrap a List; the attendance columns share the detail Scroll.
     const viewport = container === 'shell.spaces.content' || container === 'knowledge.entries'
       ? ON.type('List').within(ON.id(container)) : container === LIST ? ON.id(LIST).within(ON.id('recordings.home'))
       : container === ROLE || container === 'knowledge.recording.meta' ? ON.id('knowledge.recording.detail') : undefined;
+    let swipes = 0;
     await waitForMockHubCondition(driver, id, async (): Promise<boolean> => {
       try {
         const scroller = viewport ? await driver.findComponent(viewport) : undefined;
         if (viewport && !scroller) return false;
-        let item = await driver.findComponent(target);
-        if (!item && scroller) item = await scroller.scrollSearch(target, true, 100);
+        if (resetTop && scroller) {
+          resetTop = false;
+          try { await scroller.scrollToTop(4000); } catch (_) {}
+        }
+        const item = await driver.findComponent(target);
+        if (scroller) {
+          const view = await scroller.getBounds();
+          const midX = Math.floor((view.left + view.right) / 2);
+          const margin = Math.min(140, Math.floor((view.bottom - view.top) / 5));
+          if (!item) {
+            // Single tall ListItems can stall scrollSearch; step-swipe directly across the viewport.
+            if (swipes > 0 && swipes % 5 === 0) {
+              try { await scroller.scrollToTop(4000); } catch (_) {}
+            } else {
+              await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 2200);
+            }
+            swipes += 1;
+            previous = '';
+            return false;
+          }
+          const rect = await item.getBounds();
+          if (rect.right <= rect.left || rect.bottom <= rect.top) {
+            await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 2200);
+            swipes += 1;
+            previous = '';
+            return false;
+          }
+          const y = (rect.top + rect.bottom) / 2;
+          if (y >= view.bottom - 24) {
+            await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 1800);
+            previous = '';
+            return false;
+          }
+          if (y <= view.top + 24) {
+            await driver.swipe(midX, view.top + margin, midX, view.bottom - margin, 1800);
+            previous = '';
+            return false;
+          }
+          if (!await item.isEnabled()) return false;
+          const bounds = JSON.stringify(rect);
+          if (bounds === previous) {
+            found = item;
+            return true;
+          }
+          previous = bounds;
+          return false;
+        }
         if (!item || !await item.isEnabled()) return false;
         const rect = await item.getBounds();
         if (rect.right <= rect.left || rect.bottom <= rect.top) return false;
-        if (scroller) {
-          const view = await scroller.getBounds();
-          const y = (rect.top + rect.bottom) / 2;
-          if (y <= view.top || y >= view.bottom) {
-            await scroller.scrollSearch(target, true, 100);
-            return false;
-          }
-        }
         const bounds = JSON.stringify(rect);
         if (bounds === previous) {
           found = item;
@@ -47,7 +86,7 @@ async function ready(driver: Driver, id: string, container: string = ''): Promis
         previous = bounds;
       } catch (_) { previous = ''; }
       return false;
-    }, 15000);
+    }, 20000);
     if (!found) throw new Error('Component disappeared');
     return found;
   } catch (error) {
@@ -59,8 +98,15 @@ async function openRecordings(driver: Driver): Promise<void> {
   try {
     await ready(driver, 'chat.transcript');
     await (await ready(driver, 'shell.spaces')).click();
-    await (await ready(driver, 'spaces.recordings', 'shell.spaces.content')).click();
-    await ready(driver, LIST, 'recordings.home');
+    // Phone drawer ignores taps during its slide-in animation (drawerAcceptsTap()).
+    await waitForMockHubCondition(driver, 'open recordings home', async (): Promise<boolean> => {
+      try {
+        if ((await driver.findComponent(ON.id(LIST).within(ON.id('recordings.home')))) != null) return true;
+        const entry = await driver.findComponent(ON.id('spaces.recordings').within(ON.id('shell.spaces.content')));
+        if (entry && await entry.isEnabled()) await entry.click();
+        return (await driver.findComponent(ON.id(LIST).within(ON.id('recordings.home')))) != null;
+      } catch (_) { return false; }
+    }, 15000);
     await ready(driver, 'meetings.upcoming.row.feishu:live_customer_call_0', LIST);
   } catch (error) {
     throw new Error('Opening Recordings failed: ' + (error as Error).message);
@@ -94,13 +140,13 @@ async function bookingAndRules(driver: Driver): Promise<void> {
     // The occurrence's Cancel action requires both the booking and calendar snapshots to be current.
     await ready(driver, 'meetings.upcoming.cancel.' + DEMO, LIST);
     const cancelId = 'meetings.booking.cancel.' + id;
-    await ready(driver, 'meetings.booking.row.' + id, LIST);
+    await ready(driver, 'meetings.booking.row.' + id, LIST, true);
     expect(await (await ready(driver, cancelId, LIST)).getText()).assertEqual('Cancel booking');
     await captureMockHubShot(driver, 'w86_meetings_booking_light');
     await (await ready(driver, cancelId, LIST)).click();
     await verifyWrite(driver, 2, 'DELETE', BOOKINGS + '/' + id + '?repeat=once', '{}');
     await ready(driver, 'meetings.upcoming.book_once.' + DEMO, LIST);
-    await ready(driver, 'meetings.booking.submit', LIST);
+    await ready(driver, 'meetings.booking.submit', LIST, true);
     expect((await driver.findComponent(ON.id('meetings.booking.row.' + id).within(ON.id(LIST)))) == null).assertTrue();
     expect(Wire.rows(await mockHubGetJson(BOOKINGS), 'bookings').length).assertEqual(0);
 
