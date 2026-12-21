@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"github.com/nwverse/persona/server/internal/agentexec/agentutil"
 	"github.com/nwverse/persona/server/internal/agentjson"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -15,6 +16,23 @@ import (
 type cindyPendingInteraction struct {
 	RequestID string          `json:"requestId"`
 	Request   json.RawMessage `json:"request"`
+}
+
+const cindyDecisionPrefix = "\x00decision\x00"
+
+func cindyCachedDecision(a *cindyAsk) (agentjson.Object, bool) {
+	if a == nil {
+		return nil, false
+	}
+	raw, ok := strings.CutPrefix(a.reqID, cindyDecisionPrefix)
+	if !ok {
+		return nil, false
+	}
+	var decision agentjson.Object
+	if json.Unmarshal([]byte(raw), &decision) != nil {
+		return nil, false
+	}
+	return decision, true
 }
 
 func (b *cindyBridge) hasAsk(cindyID string) bool {
@@ -43,6 +61,16 @@ func (b *cindyBridge) syncPrompts(ctx context.Context, cindyID, personaID string
 			b.asks = map[string]*cindyAsk{}
 		}
 		a := b.asks[key]
+		if decision, ok := cindyCachedDecision(a); ok {
+			if a.retryAt.IsZero() || time.Now().Before(a.retryAt) {
+				b.mu.Unlock()
+				continue
+			}
+			a.retryAt = time.Time{}
+			b.mu.Unlock()
+			go b.respondInteraction(ctx, key, cindyID, p.RequestID, decision, a)
+			continue
+		}
 		due := a == nil || (!a.retryAt.IsZero() && !time.Now().Before(a.retryAt))
 		var ask *cindyAsk
 		if due {
@@ -87,13 +115,6 @@ func (b *cindyBridge) askInteraction(ctx context.Context, key, cindyID, requestI
 	b.mu.Unlock()
 	go func() {
 		defer cancel()
-		scheduleRetry := func() {
-			b.mu.Lock()
-			if b.asks[key] == ask {
-				ask.retryAt = time.Now().Add(AskRetry)
-			}
-			b.mu.Unlock()
-		}
 		var res proto.Resolution
 		err := b.peer.Call(askCtx, "interaction.create", agentjson.Object{"interaction": ix}, &res)
 		if askCtx.Err() != nil {
@@ -103,21 +124,49 @@ func (b *cindyBridge) askInteraction(ctx context.Context, key, cindyID, requestI
 			return
 		}
 		if err != nil {
-			scheduleRetry()
+			b.scheduleAskRetry(key, ask)
 			return
 		}
 		if res.Dismiss {
 			return
 		}
 		decision := mapCindyDecision(ix.Kind, res)
-		if err := b.postJSON(ctx, "/api/interactions/respond", agentjson.Object{
-			"sessionId": cindyID,
-			"requestId": requestID,
-			"decision":  decision,
-		}, nil); err != nil && ctx.Err() == nil {
-			scheduleRetry()
+		if !b.cacheDecision(key, ask, decision) {
+			return
 		}
+		b.respondInteraction(ctx, key, cindyID, requestID, decision, ask)
 	}()
+}
+
+func (b *cindyBridge) cacheDecision(key string, ask *cindyAsk, decision agentjson.Object) bool {
+	raw, err := json.Marshal(decision)
+	if err != nil {
+		return false
+	}
+	b.mu.Lock()
+	if b.asks[key] == ask {
+		ask.reqID = cindyDecisionPrefix + string(raw)
+	}
+	b.mu.Unlock()
+	return true
+}
+
+func (b *cindyBridge) scheduleAskRetry(key string, ask *cindyAsk) {
+	b.mu.Lock()
+	if b.asks[key] == ask {
+		ask.retryAt = time.Now().Add(AskRetry)
+	}
+	b.mu.Unlock()
+}
+
+func (b *cindyBridge) respondInteraction(ctx context.Context, key, cindyID, requestID string, decision agentjson.Object, ask *cindyAsk) {
+	if err := b.postJSON(ctx, "/api/interactions/respond", agentjson.Object{
+		"sessionId": cindyID,
+		"requestId": requestID,
+		"decision":  decision,
+	}, nil); err != nil && ctx.Err() == nil {
+		b.scheduleAskRetry(key, ask)
+	}
 }
 
 func mapCindyInteraction(personaID string, p cindyPendingInteraction) *proto.Interaction {
