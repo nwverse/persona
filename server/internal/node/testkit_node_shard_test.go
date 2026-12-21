@@ -2,6 +2,7 @@ package node
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,10 +11,13 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -35,7 +39,12 @@ import (
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/localport"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/node/agygeminidir"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -45,6 +54,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -68,6 +78,65 @@ func init() {
 	// itself. Without this default the probe would ask whatever Claude Code the machine's login shell finds.
 	claudeStartAuthOf = func(*Node, context.Context, string, claudeAuthOpts) (proto.ClaudeAuthStatus, error) {
 		return proto.ClaudeAuthStatus{State: proto.ClaudeAuthUnknown}, nil
+	}
+}
+
+// W10-1e2: the Windows native-model test binary is copied/linked to codex.exe and re-executed as a fake CLI. This
+// child-mode dispatch used to live in the node_runtime-tagged modelrun_native_windows_test.go; a tagged init is absent
+// from every other shard binary, so the dispatch moves here (untagged, every shard compiles it). It is a no-op unless
+// the process is actually running as codex.exe with the fixture environment, so on every non-Windows or normal test
+// invocation it returns immediately. It must run during init, before TestMain clears agent environments.
+func init() {
+	if filepath.Base(os.Args[0]) == "codex.exe" && slices.Equal(os.Args[1:], []string{"debug", "models", "--bundled"}) {
+		fmt.Println(`{"models":[{"slug":"fixture"}]}`)
+		os.Exit(0)
+	}
+	mode := os.Getenv("PERSONA_TEST_MODEL_NATIVE")
+	if mode == "" || filepath.Base(os.Args[0]) != "codex.exe" {
+		return
+	}
+	if mode == "wait" {
+		// Run until the node's cancellation kills this process. Wait for a signal rather than a fixed while or
+		// select {}: a goroutine waiting for a signal never counts as a deadlock (docs/lessons/testing.md, #17740).
+		stop := make(chan os.Signal, 1)
+		signal.Notify(stop, os.Interrupt)
+		<-stop
+		os.Exit(0)
+	}
+	if mode == "quiet" {
+		os.Exit(17)
+	}
+	if mode == "error" {
+		fmt.Fprintln(os.Stderr, "error: native CLI refused the request")
+		os.Exit(2)
+	}
+	cwd, _ := os.Getwd()
+	in, _ := io.ReadAll(os.Stdin)
+	config, _ := os.ReadFile(filepath.Join(os.Getenv("CODEX_HOME"), "config.toml"))
+	record := struct {
+		Args                       []string
+		Cwd, Input, Source, Config string
+	}{os.Args[1:], cwd, string(in), os.Getenv(modelSourceEnv), string(config)}
+	raw, _ := json.Marshal(record)
+	if os.WriteFile(os.Getenv("PERSONA_TEST_MODEL_RECORD"), raw, 0600) != nil {
+		os.Exit(3)
+	}
+	fmt.Println(`{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}`)
+	fmt.Println(`{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":1}}`)
+	os.Exit(0)
+}
+
+// W10-1e2: the codex remote private-Unix-socket fixture needs the Windows protected-DACL directory maker. That
+// wiring used to be a tagged init in runtimepipe_windows_test.go (`makePrivateDir = EnsurePrivateDir`); move it here
+// so every shard binary has the default. EnsurePrivateDir is windows-only, so route through the cross-platform
+// prepareNodeSocketDir (on Windows it is EnsurePrivateDir(parent of the given path)); pass a child name so the
+// directory made is the one the caller asked for. On non-Windows leave makePrivateDir nil, preserving the Unix layout.
+func init() {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	makePrivateDir = func(dir string) error {
+		return prepareNodeSocketDir(filepath.Join(dir, "node.sock"))
 	}
 }
 
@@ -4098,4 +4167,2299 @@ func startFakePluginAs(t *testing.T, c *http.Client, session, transcript, mode, 
 		}
 	}()
 	return p
+}
+
+// W10-1e2 shared runtime/extgate test harness moved from cluster files so every shard compiles (Refs #33387).
+
+// catalog is the node's workspaces.list, by source id.
+func catalog(t *testing.T, n *Node) map[string]proto.Workspace {
+	t.Helper()
+	raw, err := nodeCall(t, n, "workspaces.list", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res proto.WorkspacesResponse
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]proto.Workspace{}
+	for _, w := range res.Workspaces {
+		out[w.SourceID] = w
+	}
+	return out
+}
+
+// paseoWorkspacesHello is Paseo keeping workspaces of its own (caps.workspaces, runtimeworkspaces.go).
+func paseoWorkspacesHello() map[string]any {
+	h := paseoHello()
+	caps := h["caps"].(map[string]any)
+	caps["workspaces"] = true
+	return h
+}
+
+func runtimeRepoNode(t *testing.T) *runtimeRepo {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_NAME", "Sample Dev")
+	t.Setenv("GIT_AUTHOR_EMAIL", "dev@example.com")
+	t.Setenv("GIT_COMMITTER_NAME", "Sample Dev")
+	t.Setenv("GIT_COMMITTER_EMAIL", "dev@example.com")
+	n, _ := runtimeNode(t)
+	if err := n.useEngine(context.Background(), proto.EnginePaseo); err != nil {
+		t.Fatal(err)
+	}
+	r := &runtimeRepo{n: n}
+	r.repo = resolved(t, mkdir(t, filepath.Join(t.TempDir(), "proj")))
+	r.trees = filepath.Join(resolved(t, t.TempDir()), "worktrees", "abcd1234")
+	runPullGit(t, r.repo, "init", "--initial-branch=main")
+	if err := os.WriteFile(filepath.Join(r.repo, "app.txt"), []byte("one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runPullGit(t, r.repo, "add", "app.txt")
+	runPullGit(t, r.repo, "commit", "-m", "first")
+	runPullGit(t, r.repo, "branch", "spare")
+	r.rt = dialRuntime(t, n, paseoWorkspacesHello())
+	r.rt.answer = func(method string, params json.RawMessage) (any, error) {
+		var p map[string]any
+		_ = json.Unmarshal(params, &p)
+		switch method {
+		case "workspace.prepare":
+			return map[string]any{"checkouts": r.trees}, nil
+		case "workspace.create":
+			r.creates.Add(1)
+			branch, name := str(p["branch"]), str(p["name"])
+			if branch == "" {
+				branch = fmt.Sprintf("generated-%d", r.creates.Load())
+			}
+			if name == "" {
+				name = branch
+			}
+			dest := filepath.Join(r.trees, name)
+			args := []string{"worktree", "add", "--", dest, branch}
+			if p["create_branch"] == true {
+				args = []string{"worktree", "add", "-b", branch, "--", dest, str(p["base"])}
+			}
+			if err := os.MkdirAll(r.trees, 0o755); err != nil {
+				return nil, err
+			}
+			if _, err := git(context.Background(), str(p["cwd"]), args...); err != nil {
+				return nil, err
+			}
+			return map[string]any{"workspace": map[string]any{"workspace_id": fmt.Sprintf("wks_new%d", r.creates.Load()), "title": branch,
+				"cwd": dest, "kind": "worktree", "branch": branch, "space_id": "prj_1", "space_name": "proj", "repo_root": r.repo, "owned": true}}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	r.mainWorkspace = map[string]any{"workspace_id": "wks_main", "title": "main", "cwd": r.repo, "kind": "checkout", "branch": "main",
+		"space_id": "prj_1", "space_name": "proj", "repo_root": r.repo}
+	_ = r.rt.peer.Notify("runtime.workspaces", map[string]any{"workspaces": []any{r.mainWorkspace}})
+	waitFor(t, "the runtime's workspaces", func() bool { return n.isRuntimeWorkspace("wks_main") })
+	return r
+}
+
+func dialRuntime(t *testing.T, n *Node, hello map[string]any) *fakeRuntime {
+	t.Helper()
+	return dialRuntimeAt(t, n.runtimeHost.path, hello)
+}
+
+// dialRuntimeAt connects a fake runtime to the runtime socket at path and says hello.
+func dialRuntimeAt(t *testing.T, path string, hello map[string]any) *fakeRuntime {
+	t.Helper()
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return runtimeOn(t, c, hello)
+}
+
+func dshHello() map[string]any {
+	return map[string]any{"runtime": "dsh", "name": "DSH", "version": "test", "launcher": "dsh", "launcher_model": "DeepSeek",
+		"caps": map[string]any{"start": true, "send": true, "interrupt": true, "rename": true}}
+}
+
+// fakeRuntime is a runtime: what it was asked, and how it answers.
+type fakeRuntime struct {
+	answerCtx rpc.Handler
+	peer      *rpc.Peer
+	conn      net.Conn
+	mu        sync.Mutex
+	calls     []string
+	params    map[string][]json.RawMessage
+	answer    func(method string, params json.RawMessage) (any, error)
+	events    []string       // event names the node pushed, in order
+	hubs      []bool         // runtime.hub pushes: whether a hub is connected
+	driven    []string       // runtime.driven pushes: the sessions the hub started through another runtime
+	helloR    map[string]any // what runtime.hello answered
+	closed    chan struct{}  // closed when the connection ends (helloAt)
+}
+
+func listed(t *testing.T, n *Node) map[string]proto.Session {
+	t.Helper()
+	raw, err := nodeCall(t, n, "sessions.list", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res struct {
+		Sessions []proto.Session `json:"sessions"`
+	}
+	_ = json.Unmarshal(raw, &res)
+	out := map[string]proto.Session{}
+	for _, s := range res.Sessions {
+		out[s.SessionID] = s
+	}
+	return out
+}
+
+// nodeCall is a current-manager call: an existing assistant conversation gets an explicit ordinary origin decision
+// unless the fixture sets origin_known itself. nodeCallWithoutAttestation exercises older-manager/store-error upgrades.
+func nodeCall(t *testing.T, n *Node, method string, params any) (json.RawMessage, error) {
+	t.Helper()
+	raw, _ := json.Marshal(params)
+	if method == "assistant.send" || method == "session.send" {
+		var p map[string]any
+		if json.Unmarshal(raw, &p) == nil && p["session_id"] != "" && p["session_id"] != nil {
+			if _, set := p["origin_known"]; !set {
+				p["origin_known"] = true
+				raw, _ = json.Marshal(p)
+			}
+		}
+	}
+	return nodeCallRaw(t, n, method, raw)
+}
+
+func nodeCallWithoutAttestation(t *testing.T, n *Node, method string, params any) (json.RawMessage, error) {
+	t.Helper()
+	raw, _ := json.Marshal(params)
+	return nodeCallRaw(t, n, method, raw)
+}
+
+func (f *fakeRuntime) got(method string) []json.RawMessage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]json.RawMessage(nil), f.params[method]...)
+}
+
+func launchersFor(t *testing.T, n *Node, host string) listedLaunchers {
+	t.Helper()
+	params := map[string]any{}
+	if host != "" {
+		params["host"] = host
+	}
+	raw, err := nodeCall(t, n, "launchers.list", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ls listedLaunchers
+	if err := json.Unmarshal(raw, &ls); err != nil {
+		t.Fatal(err)
+	}
+	return ls
+}
+
+type listedLaunchers struct {
+	Launchers []struct {
+		proto.Launcher
+		AgentType string `json:"agent_type"`
+	} `json:"launchers"`
+	Host        string `json:"host"`
+	HostRuntime bool   `json:"host_runtime"`
+}
+
+// sameKindPaseoHello is Paseo's bridge on a machine shaped like the report's: Claude Code's and Codex's built-in
+// providers off, a Claude Code provider, a Codex one, and one named like a launcher of the login shell's (krcc).
+func sameKindPaseoHello() map[string]any {
+	h := paseoHello()
+	h["caps"] = map[string]any{"start": true, "send": true, "interrupt": true, "rename": true, "close": true, "modes": true,
+		"resume": true, "readonly": true, "same_kind": true}
+	efforts := []string{"low", "medium", "high", "max"}
+	h["launchers"] = []map[string]any{
+		{"name": "claude-sub", "agent": "claude", "model": "Fable", "models": []map[string]any{{"id": "fable[1m]", "default": true, "efforts": efforts}}},
+		{"name": "codex-cpa", "agent": "codex", "model": "GPT", "prompt_optional": true, "models": []map[string]any{{"id": "gpt-x", "default": true, "efforts": efforts}}},
+		{"name": "krcc", "agent": "claude", "model": "Opus", "models": []map[string]any{{"id": "opus-paseo", "default": true, "efforts": efforts}}},
+	}
+	return h
+}
+
+// shellLaunchersOf puts launchers in the login shell's list (as withShellLaunchers does with names alone), fresh, and
+// restores the list and its settings after the test.
+func shellLaunchersOf(t *testing.T, list ...proto.Launcher) {
+	t.Helper()
+	launcherCache.Lock()
+	oldAt, oldList, oldSettings := launcherCache.at, launcherCache.list, launcherCache.settings
+	launcherCache.at, launcherCache.list = time.Now(), list
+	launcherCache.Unlock()
+	t.Cleanup(func() {
+		launcherCache.Lock()
+		launcherCache.at, launcherCache.list, launcherCache.settings = oldAt, oldList, oldSettings
+		launcherCache.Unlock()
+	})
+}
+
+func (ls listedLaunchers) names() []string {
+	var out []string
+	for _, l := range ls.Launchers {
+		out = append(out, l.Name+"/"+l.Source)
+	}
+	return out
+}
+
+func sourceCodexFixture(t *testing.T, config string) (string, string, []string) {
+	t.Helper()
+	home, cwd := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(home, ".codex", "config.toml"), config)
+	if err := os.Mkdir(filepath.Join(cwd, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := modelSourceEnvironment(modelhttp.Source{Role: "task_agent", Todo: "todo_123"}, "/example/personad")
+	return home, cwd, env
+}
+
+const sourceCodexProvider = `model_provider = "custom"
+[model_providers.custom]
+name = "Example"
+base_url = "https://gw.example.com/v1"
+wire_api = "responses"
+http_headers = { "Authorization" = "example-credential", "X-Team" = "blue", "x-persona-todo" = "todo_old" }
+env_http_headers = { "X-Extra" = "EXAMPLE_EXTRA", "x-persona-routine" = "OLD_ROUTINE" }
+`
+
+func stubProcesses(t *testing.T, fn func(context.Context, string) (bool, error)) {
+	t.Helper()
+	old := processCwdsIn
+	processCwdsIn = fn
+	t.Cleanup(func() { processCwdsIn = old })
+}
+
+func branchOf(t *testing.T, dir string) string { return runPullGit(t, dir, "branch", "--show-current") }
+
+// createdFromCwd: worktree.create went to herdr once, from the repository's own folder (--cwd) rather than a workspace,
+// and no plain workspace was opened: herdr's worktree workspace carries its repository (repo_key), so the sidebar files
+// it under that repository; a plain one carried only the repository's name as its label.
+func createdFromCwd(t *testing.T, w worktreeFixture, repo string) {
+	t.Helper()
+	calls := w.f.trace("worktree.create")
+	if len(calls) != 1 || len(w.f.trace("workspace.create")) != 0 {
+		t.Fatalf("must use herdr's worktree create and no plain workspace: worktree.create %v, workspace.create %d",
+			calls, len(w.f.trace("workspace.create")))
+	}
+	if !strings.Contains(calls[0], `"cwd":`) || !strings.Contains(calls[0], filepath.Base(repo)) || strings.Contains(calls[0], `"workspace_id"`) {
+		t.Fatalf("must name the requested repository's folder, not a workspace: %s", calls[0])
+	}
+}
+
+func resolved(t *testing.T, dir string) string {
+	t.Helper()
+	r, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// resolved is dir as git names it: its symlinks resolved (on macOS the temporary directories are under /var, a link
+// to /private/var, #2650).
+// sameOnDisk reports whether a and b name the same place, links resolved, as far as each exists: paths the node reports
+// as found on disk (/private/tmp on macOS) and those a test spelled (/tmp) compare equal, a missing tail lexically.
+func sameOnDisk(a, b string) bool {
+	canon := func(p string) string {
+		p = filepath.Clean(p)
+		rest := ""
+		for dir := p; ; dir = filepath.Dir(dir) {
+			if r, err := filepath.EvalSymlinks(dir); err == nil {
+				return filepath.Join(r, rest)
+			}
+			if parent := filepath.Dir(dir); parent == dir {
+				return p
+			}
+			rest = filepath.Join(filepath.Base(dir), rest)
+		}
+	}
+	return a != "" && b != "" && canon(a) == canon(b)
+}
+
+type worktreeFixture struct {
+	n    *Node
+	f    *fakeHerdr
+	home string
+	repo string // the repository of workspace w1
+}
+
+// worktreeNode is a node on a fake herdr whose workspace w1 is a real repository (branch main, one commit, a second
+// local branch "spare"). The fake's worktree.create does what herdr does: a real `git worktree add`.
+func worktreeNode(t *testing.T) worktreeFixture {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_NAME", "Sample Dev")
+	t.Setenv("GIT_AUTHOR_EMAIL", "dev@example.com")
+	t.Setenv("GIT_COMMITTER_NAME", "Sample Dev")
+	t.Setenv("GIT_COMMITTER_EMAIL", "dev@example.com")
+	setWorktreeSupport(t, true)
+	streamingHerdr()
+	n, f, home := herdrNode(t)
+	repo := mkdir(t, filepath.Join(home, "proj"))
+	runPullGit(t, repo, "init", "--initial-branch=main")
+	if err := os.WriteFile(filepath.Join(repo, "app.txt"), []byte("one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runPullGit(t, repo, "add", "app.txt")
+	runPullGit(t, repo, "commit", "-m", "first")
+	runPullGit(t, repo, "branch", "spare")
+	f.reply("session.snapshot", snapshot(
+		[]any{map[string]any{"workspace_id": "w1", "label": "proj", "number": 1, "branch": "main"}},
+		[]any{map[string]any{"tab_id": "w1:t1", "workspace_id": "w1", "label": "1", "number": 1}},
+		nil, []any{map[string]any{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "cwd": repo}},
+	))
+	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj", "number": 1}}})
+	f.reply("pane.list", map[string]any{"panes": []any{map[string]any{"workspace_id": "w1", "pane_id": "w1:p1", "cwd": repo}}})
+	f.handle("worktree.create", func(p map[string]any) any {
+		path, branch := str(p["path"]), str(p["branch"])
+		args := []string{"worktree", "add", "-b", branch, "--", path}
+		if _, err := git(t.Context(), repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
+			args = []string{"worktree", "add", "--", path, branch}
+		} else if base := str(p["base"]); base != "" {
+			args = append(args, base)
+		}
+		if out, err := gitRun(t.Context(), repo, gitOpTimeout, args...); err != nil {
+			return herdrFail{Code: "worktree_create_failed", Message: "Preparing worktree\n" + out}
+		}
+		return map[string]any{
+			"workspace": map[string]any{"workspace_id": "w2", "label": "proj", "number": 2},
+			"tab":       map[string]any{"tab_id": "w2:t1"}, "root_pane": map[string]any{"pane_id": "w2:p1"},
+			"worktree": map[string]any{"path": path, "branch": branch},
+		}
+	})
+	f.handle("workspace.create", func(p map[string]any) any {
+		return map[string]any{
+			"workspace": map[string]any{"workspace_id": "w3", "label": str(p["label"]), "number": 3},
+			"tab":       map[string]any{"tab_id": "w3:t1"}, "root_pane": map[string]any{"pane_id": "w3:p1"},
+		}
+	})
+	listSessions(t, n)
+	f.reset()
+	return worktreeFixture{n: n, f: f, home: home, repo: repo}
+}
+
+func setupFakeAgyWarm(t *testing.T, extraEnv map[string]string) *fakeAgyWarmFixture {
+	t.Helper()
+	sh := loginShellProgram()
+	if sh == "" {
+		t.Skip("no supported login shell")
+	}
+	if _, err := exec.LookPath(sh); err != nil {
+		t.Skipf("login shell %q unavailable: %v", sh, err)
+	}
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracePath := filepath.Join(t.TempDir(), "trace.ndjson")
+	var envLines strings.Builder
+	envLines.WriteString("export PERSONA_FAKE_ACP_HELPER=1\n")
+	envLines.WriteString("export FAKE_ACP_TRACE=" + shellQuote(tracePath) + "\n")
+	for k, v := range extraEnv {
+		envLines.WriteString("export " + k + "=" + shellQuote(v) + "\n")
+	}
+	// Unique name keeps the AST fake-writer routing scoped to this one binding; a
+	// generic name like "script" collides with dozens of unrelated locals in testkit.
+	agyWarmScript := "#!/bin/sh\n" + envLines.String() + `exec ` + shellQuote(testBin) + ` -test.run=^TestAgyWarmFakeACPHelper$ -- "$@"` + "\n"
+	home := t.TempDir()
+	binDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe := fakeexe.Write(t, filepath.Join(binDir, "agy"), agyWarmScript) // agy.exe on Windows (#32726)
+	rcLine := "export PATH=" + scriptPath(binDir) + ":$PATH\n"
+	for _, rc := range []string{".zshrc", ".bashrc", ".bash_profile"} {
+		if err := os.WriteFile(filepath.Join(home, rc), []byte(rcLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	clearPersonaHome(t)
+	t.Setenv("SHELL", sh)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	agygeminidir.ForgetAll() // fixtures reuse launcher names
+	t.Cleanup(agygeminidir.ForgetAll)
+	withShellLaunchers(t)
+	launcherCache.Lock()
+	launcherCache.list = []proto.Launcher{{Name: "agy", Source: "zshrc", Agent: "agy"}}
+	launcherCache.Unlock()
+	probeCache.Lock()
+	oldAt, oldGot := probeCache.at, probeCache.got
+	probeCache.at = map[string]time.Time{"agy": time.Now()}
+	probeCache.got = map[string]proto.LauncherDetail{"agy": {Agent: "agy"}}
+	probeCache.Unlock()
+	t.Cleanup(func() {
+		probeCache.Lock()
+		probeCache.at, probeCache.got = oldAt, oldGot
+		probeCache.Unlock()
+	})
+	realAgy := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(realAgy, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realAgy, "antigravity-oauth-token"), []byte("tok-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realAgy, "settings.json"), []byte(`{"modelProvider":"oauth"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
+	t.Cleanup(n.closeAgyModelRunPool)
+	return &fakeAgyWarmFixture{
+		home:      home,
+		realAgy:   realAgy,
+		tracePath: tracePath,
+		node:      n,
+		exePath:   exe,
+	}
+}
+
+// codexRollouts gives n a Codex home with a rollout per thread (its session_meta line only), registered as the node's
+// own scan would; meta is what each thread's session_meta says beyond its id. It returns the home.
+func codexRollouts(t *testing.T, n *Node, threads map[string]map[string]any) string {
+	t.Helper()
+	n.codices = newCodexRegistry()
+	n.codices.scan = func() []codexProcess { return nil }
+	n.dir = filepath.Join(n.home, ".persona")
+	n.configureCodex(proto.CodexConfig{})
+	home := canonicalCodexHome(t.TempDir(), n.home)
+	for id, meta := range threads {
+		payload := map[string]any{"id": id, "originator": "codex_cli_rs", "cwd": "/w/app"}
+		for k, v := range meta {
+			payload[k] = v
+		}
+		raw, err := json.Marshal(map[string]any{"type": "session_meta", "payload": payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(home, id+".jsonl")
+		if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		n.registerCodex(home, id, path)
+	}
+	return home
+}
+
+func detachTestHub(rh *RuntimeHost, n *Node) {
+	if b := rh.hub.Snapshot(); b.Value() == n {
+		rh.detach(b)
+	}
+}
+
+func listenNodeTestRuntime(ctx context.Context, n *Node, path string) (*RuntimeHost, error) {
+	rh := newNodeTestRuntime(n, path)
+	if err := listenTestRuntime(ctx, rh); err != nil {
+		return nil, err
+	}
+	rh.attach(n)
+	return rh, nil
+}
+
+// listenTestRuntime isolates the runtime protocol fixtures from the manager
+// and hook endpoints. Production starts runtime acceptance with its owner.
+func listenTestRuntime(ctx context.Context, rh *RuntimeHost) error {
+	owner := newSocketOwner(filepath.Join(filepath.Dir(rh.path), "test-node.run"), nil, rh.path)
+	if err := owner.check(ctx, rh.path, false, socketLockWait); err != nil {
+		return err
+	}
+	rh.start(ctx, nil)
+	rh.startAutoCompanions()
+	rh.bgWG.Go(func() {
+		defer owner.close(nil)
+		defer rh.stop()
+		owner.serve(ctx, rh.path, rh.logger.Printf, nil, func(c net.Conn, _ *socketBinding) {
+			rh.bgWG.Go(func() { rh.serve(ctx, c) })
+		})
+	})
+	return nil
+}
+
+func lookupTestRuntime(reg *runtimeRegistry, id string) *runtimeConn {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return reg.byRuntime(id)
+}
+
+// sharedHost is a resident node's runtime host on a short temp socket, listening until the test ends.
+func sharedHost(t *testing.T) *RuntimeHost {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "jrh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	rh := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
+	rh.logger = log.New(io.Discard, "", 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := listenTestRuntime(ctx, rh); err != nil {
+		t.Fatal(err)
+	}
+	return rh
+}
+
+// testRuntimeHost keeps the fixture's data beside its endpoint, as in the default
+// installation. Hosted runner tests with separate directories pass both explicitly.
+func testRuntimeHost(t testing.TB, version, path string) *RuntimeHost {
+	t.Helper()
+	switch path {
+	case "":
+		path = RuntimeSocketPath()
+	case "runtime.sock":
+		return NewRuntimeHost(version, shortTempDir(t), path)
+	}
+	return NewRuntimeHost(version, filepath.Dir(path), path)
+}
+
+func (f *fakeRuntime) hubStates() []bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.hubs)
+}
+
+func envOf(env []string, name string) (string, bool) {
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == name {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+type fakeAPI struct {
+	*httptest.Server
+	mu   sync.Mutex
+	seen []apiSeen
+}
+
+// gateNode is a node the hub gave the proxied example gate on api, with the example skill in cwd.
+
+// ledgerNode is gateNode with a hub behind it that takes the proxy's reports.
+func ledgerNode(t *testing.T, api string, user ...proto.LarkRule) (*Node, *ledgerHub, *lockedLog) {
+	t.Helper()
+	n, _ := gateNode(t, api, user...)
+	logs := &lockedLog{}
+	n.logger = log.New(logs, "", 0)
+	h := &ledgerHub{}
+	ctx, cancel := context.WithCancel(context.Background())
+	n2hR, n2hW := io.Pipe()
+	h2nR, h2nW := io.Pipe()
+	n.peer = rpc.New("n", n2hW)
+	hub := rpc.New("h", h2nW)
+	hub.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		if method != proto.MethodLarkSent {
+			return nil, nil
+		}
+		h.mu.Lock()
+		hold, fail := h.hold, h.fail
+		h.mu.Unlock()
+		if hold != nil {
+			<-hold
+		}
+		if fail {
+			return nil, errors.New("manager down")
+		}
+		var s proto.LarkSent
+		_ = json.Unmarshal(params, &s)
+		h.mu.Lock()
+		h.got = append(h.got, s)
+		h.mu.Unlock()
+		return struct{}{}, nil
+	}
+	peer := n.peer
+	go func() { _ = hub.Serve(ctx, n2hR) }()
+	go func() { _ = peer.Serve(ctx, h2nR) }()
+	t.Cleanup(func() { cancel(); _ = n2hW.Close(); _ = h2nW.Close() })
+	return n, h, logs
+}
+
+// lockedLog is a log the test reads while the node writes it.
+type lockedLog struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func newFakeAPI(t *testing.T) *fakeAPI {
+	t.Helper()
+	a := &fakeAPI{}
+	a.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" && slices.Contains(portProbeAgents, r.Header.Get("User-Agent")) {
+			// A Persona node on the machine running these tests (the tests run under its agents) finds this server
+			// among an agent's ports and probes it (ports.go): that GET / is not a request the gate passed on. Only
+			// the probe's whole shape is left out, never a request the gate forwards.
+			return
+		}
+		if r.Method == http.MethodGet && r.Header.Get("User-Agent") == larkCardContextAgent && isFakeAPICardContextPath(r.URL.Path) {
+			// The node's read-only approval-card context lookup is not a gated command forwarded by the proxy.
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		a.mu.Lock()
+		a.seen = append(a.seen, apiSeen{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Auth: r.Header.Get("Authorization"),
+			Origin: r.Header.Get("Origin"), Host: r.Host, Account: r.Header.Get("X-Example-Account"), Cookie: r.Header.Get("Cookie"),
+			Other: r.Header.Get("X-Other"), Body: string(b)})
+		a.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if i := strings.LastIndex(r.URL.Path, "/status/"); i >= 0 { // the API answers this one with the status it names
+			code, _ := strconv.Atoi(r.URL.Path[i+len("/status/"):])
+			w.WriteHeader(code)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/boom") { // the API fails this one
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"ok":false}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(a.Close)
+	return a
+}
+
+// portProbeAgents are the User-Agents of the port probe of any node a machine may run: today's, and that of a node
+// installed before the Persona-only rename (#6079), which keeps sending it until it is replaced.
+var portProbeAgents = []string{localport.Agent, compat.PortProbeAgent}
+
+// proxiedGate is the example gate as a hub hands it over since #1317: its credentials go on the requests at the
+// node's proxy (Authorization: Bearer ${EXAMPLE_TOKEN}), not into the assistant's environment.
+func proxiedGate(base string, user ...proto.LarkRule) proto.CommandGate {
+	g := exampleGate(base, user...)
+	g.Auth = &proto.GateAuth{Header: "Authorization", Value: "Bearer ${EXAMPLE_TOKEN}"}
+	return g
+}
+
+// send is a request to url, as the gated command's script, or anything else the assistant runs, would make it;
+// header is name, value, ….
+func send(t *testing.T, method, url, body string, header ...string) (int, string) {
+	t.Helper()
+	var r io.Reader
+	if body != "" {
+		r = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, url, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for i := 0; i+1 < len(header); i += 2 {
+		req.Header.Set(header[i], header[i+1])
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	if err != nil { // an answer cut short is not an empty or a shorter one
+		t.Errorf("%s %s: the answer broke off after %d bytes: %v", method, url, len(b), err)
+	}
+	return res.StatusCode, string(b)
+}
+
+func (a *fakeAPI) requests() []apiSeen {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]apiSeen(nil), a.seen...)
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// fakeModelRunCLIHome creates a temporary HOME with a fake executable named bin (and registers it in launcherCache with agent)
+// so model.run executes the script through the real login shell without touching host CLIs or user config.
+
+// freshOffline drops the cached scan of offline transcripts (20 s), so the next list sees the ones a test just wrote.
+func freshOffline() {
+	offlineCache.Lock()
+	offlineCache.at, offlineCache.list = time.Time{}, nil
+	offlineCache.Unlock()
+}
+
+// paseoHello is a runtime running Claude Code and other agents through their SDKs (Paseo, docs/integrations/paseo.md).
+func paseoHello() map[string]any {
+	return map[string]any{"runtime": "paseo", "name": "Paseo", "version": "test",
+		"caps": map[string]any{"start": true, "send": true, "interrupt": true, "rename": true, "close": true}}
+}
+
+const sdkSession = "dddddddd-0000-4000-8000-000000000001"
+
+// sdkTranscript writes the Claude transcript of session id in the test home: a prompt and an answer, padded past the
+// size under which a transcript is not listed offline. Returns its path.
+func sdkTranscript(t *testing.T, n *Node, id, answer string) string {
+	t.Helper()
+	t.Cleanup(freshOffline) // the scan is the package's: the next test must not list this test's transcript
+	return writeTranscript(t, n.home, "/w/app", id, time.Now().Add(-time.Minute),
+		`{"type":"user","uuid":"u1","timestamp":"2026-11-04T10:00:00Z","cwd":"/w/app","message":{"role":"user","content":"fix the build"}}`,
+		`{"type":"assistant","uuid":"a1","timestamp":"2026-11-04T10:00:05Z","message":{"role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"`+answer+`"}]}}`,
+		strings.Repeat(" ", 4096))
+}
+
+// helloAt connects a fake runtime and says hello, returning the node's answer instead of failing the test on it.
+func helloAt(t *testing.T, path string, hello map[string]any) (*fakeRuntime, error) {
+	t.Helper()
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeRuntime{conn: c, params: map[string][]json.RawMessage{}}
+	f.peer = rpc.New("d", c)
+	f.peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		f.mu.Lock()
+		f.calls = append(f.calls, method)
+		f.params[method] = append(f.params[method], params)
+		answer := f.answer
+		f.mu.Unlock()
+		if answer != nil {
+			return answer(method, params)
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = f.peer.Serve(ctx, c); close(done) }()
+	t.Cleanup(func() { cancel(); _ = c.Close() })
+	cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer ccancel()
+	var res map[string]any
+	err = f.peer.Call(cctx, "runtime.hello", hello, &res)
+	f.helloR = res
+	f.closed = done
+	return f, err
+}
+
+func withInstance(hello map[string]any, instance string) map[string]any {
+	out := map[string]any{}
+	for k, v := range hello {
+		out[k] = v
+	}
+	out["instance"] = instance
+	return out
+}
+
+// paseoEngineHello is the Paseo runtime with a launcher per provider, the phone's modes and session takeovers.
+func paseoEngineHello() map[string]any {
+	h := paseoHello()
+	h["caps"] = map[string]any{"start": true, "send": true, "interrupt": true, "rename": true, "close": true, "modes": true, "resume": true}
+	h["launchers"] = []map[string]any{
+		{"name": "paseo-claude", "agent": "claude", "model": "Opus 5.5", "models": []map[string]any{
+			{"id": "claude-opus-5-5", "name": "Opus 5.5", "default": true, "efforts": []string{"low", "high", "max", "turbo"}},
+			{"id": "", "name": "no id"}}},
+		{"name": "paseo-codex", "agent": "paseo", "model": "GPT"},
+		{"name": "bad name!", "agent": "claude"},
+		{"name": "paseo-claude", "agent": "claude"},
+	}
+	return h
+}
+
+// enablePaseo makes Paseo one of n's hosts: its runtime's providers are offered and started only then.
+func enablePaseo(n *Node) {
+	n.eng.mu.Lock()
+	n.eng.set = &proto.EngineChoice{Hosts: []string{proto.EngineHerdr, proto.EnginePaseo}, Default: proto.EngineHerdr}
+	n.eng.mu.Unlock()
+}
+
+func externalAdapterTestExecutable(t *testing.T, dir string) string {
+	t.Helper()
+	self, err := os.Executable()
+	externalAdapterMust(t, err)
+	// Keep the helper below the same owned root as its configuration. A hard link
+	// avoids copying the test binary; the copy fallback covers separate filesystems.
+	helper := filepath.Join(dir, "adapter-helper")
+	if err := os.Link(self, helper); err != nil {
+		staged, stageErr := externalAdapterStagedHelper()
+		if stageErr != nil || os.Link(staged, helper) != nil {
+			if err := copyExternalAdapterHelper(self, helper); err != nil {
+				t.Fatalf("copy helper: %v", err)
+			}
+		}
+	}
+	externalAdapterMust(t, os.Chmod(helper, 0o700))
+	return helper
+}
+
+// fakeCodexHome makes `codex` on the interactive shell's PATH (zsh or bash, as fakeClaudeHome does for claude) a
+// stand-in for `codex app-server`: this test binary, run as TestFakeCodexAppServer. It answers the handshake and thread/start with the
+// thread id given, and writes the address it was given at the example gate (EXAMPLE_BASE) to the file returned.
+
+func newSpaceRig(t *testing.T, user ...proto.LarkRule) *spaceRig {
+	t.Helper()
+	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
+	api := newFakeAPI(t)
+	hub := newScriptHub(t, func(context.Context, proto.Interaction) (any, error) {
+		return proto.Resolution{Allow: boolp(true)}, nil
+	}, notifyOK)
+	n := hub.n
+	n.mu.Lock()
+	n.dir = t.TempDir()
+	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL, user...)}}, time.Now())
+	n.mu.Unlock()
+	t.Cleanup(func() { n.gates().close() })
+	return &spaceRig{t: t, n: n, api: api, hub: hub, state: filepath.Join(t.TempDir(), ".persona")}
+}
+
+// sendAllowed is the kind of rule that stops confirming sends in a conversation (docs/assistant/assistant.md "Lark: skill supplied by the Lark extension", Gate).
+var sendAllowed = proto.LarkRule{Method: "POST", Path: "/conversations/*/messages", Action: "allow"}
+
+func serveFakeCodexAppServer(t *testing.T, openThread func() *codexError) {
+	codexapptest.Serve(t, openThread, func(path, thread, cwd string) {
+		writeOfflineAssistantHeaderAt(t, path, thread, cwd, nil)
+	}, func(home, id string) (string, string) {
+		path := rolloutPath(home, id)
+		return path, rolloutThreadID(home, path)
+	})
+}
+
+func (f *fakeRuntime) drivenSessions() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.driven)
+}
+
+// W10-1e2 closure batch 2 (Refs #33387).
+
+// W10-1e2 closure batch 2 (Refs #33387).
+
+func newNodeTestRuntime(n *Node, path string) *RuntimeHost {
+	rh := NewRuntimeHost(n.Version, n.dir, path)
+	rh.logger, rh.autoCompanions = n.logger, n.autoCompanions
+	if n.runtimes != nil {
+		rh.reg = n.runtimes
+	}
+	if rh.reg.logf == nil && n.logger != nil {
+		rh.reg.logf = n.logger.Printf
+	}
+	return rh
+}
+
+func nodeCallRaw(t *testing.T, n *Node, method string, raw json.RawMessage) (json.RawMessage, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := n.handle(ctx, method, raw)
+	if err != nil {
+		return nil, err
+	}
+	b, _ := json.Marshal(res)
+	return b, nil
+}
+
+// runtimeOn is a fake runtime on connection c to the node's runtime host, once it has said hello.
+func runtimeOn(t *testing.T, c net.Conn, hello map[string]any) *fakeRuntime {
+	t.Helper()
+	f := &fakeRuntime{conn: c, params: map[string][]json.RawMessage{}}
+	f.peer = rpc.New("d", c)
+	f.peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		f.mu.Lock()
+		f.calls = append(f.calls, method)
+		f.params[method] = append(f.params[method], params)
+		answer, answerCtx := f.answer, f.answerCtx
+		f.mu.Unlock()
+		if answerCtx != nil {
+			return answerCtx(ctx, method, params)
+		}
+		if answer != nil {
+			return answer(method, params)
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	f.peer.OnEvent = func(event string, params json.RawMessage) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.events = append(f.events, event)
+		if event == "runtime.hub" {
+			var p struct {
+				Connected bool `json:"connected"`
+			}
+			_ = json.Unmarshal(params, &p)
+			f.hubs = append(f.hubs, p.Connected)
+		}
+		if event == "runtime.driven" {
+			var p struct {
+				SessionID string `json:"session_id"`
+			}
+			_ = json.Unmarshal(params, &p)
+			f.driven = append(f.driven, p.SessionID)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { _ = f.peer.Serve(ctx, c) }()
+	t.Cleanup(func() { cancel(); _ = c.Close() })
+	var res map[string]any
+	cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer ccancel()
+	if err := f.peer.Call(cctx, "runtime.hello", hello, &res); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := res["protocol"].(float64); int(p) != RuntimeProtocol {
+		t.Fatalf("protocol %v", res["protocol"])
+	}
+	f.helloR = res
+	return f
+}
+
+// setWorktreeSupport decides whether the fake herdr "has" the worktree command, for this test only.
+func setWorktreeSupport(t *testing.T, ok bool) {
+	t.Helper()
+	worktreeSupport.Set("", ok)
+	t.Cleanup(func() { worktreeSupport.Clear("") })
+}
+
+// spaceRig is a node on a fake hub, with the proxied example gate (the given rules first) and a phone that says yes to
+// every card. processIn starts an assistant process the way the node does, so that the address it gets at the gate
+// proxy is the one a real process would.
+type spaceRig struct {
+	t     *testing.T
+	n     *Node
+	api   *fakeAPI
+	hub   *scriptHub
+	state string // the state directory (.persona) a conversation's directory is in
+}
+
+// skillIn puts the skill of every gate the node has in cwd, where assistantLarkEnv looks for its script.
+
+// addGate gives the node another command gate, as a second extension would.
+func (r *spaceRig) addGate(g proto.CommandGate) {
+	r.n.mu.Lock()
+	defer r.n.mu.Unlock()
+	r.n.editPolicy(func(c *proto.AssistantLark) { c.Gates = append(c.Gates, g) })
+}
+
+// processIn starts an assistant process for session in cwd, which has the gates' skills; base is its own address at
+// the example gate's proxy.
+func (r *spaceRig) processIn(cwd, session string) (base string) {
+	r.t.Helper()
+	r.skillIn(cwd)
+	env, release := r.n.assistantLarkEnv(cwd, session)
+	r.t.Cleanup(release)
+	base, ok := envOf(env, "EXAMPLE_BASE")
+	if !ok {
+		r.t.Fatalf("no address at the gate proxy in the process's environment: %v", env)
+	}
+	return base
+}
+
+// processNamed is processIn for a process whose conversation has no id yet (a new Codex conversation): name gives it
+// one later. env is what the process got, with the address of each gate.
+func (r *spaceRig) processNamed(cwd string) (env []string, name func(id string)) {
+	r.t.Helper()
+	r.skillIn(cwd)
+	env, release, name := r.n.assistantLarkEnvNamed(cwd, "")
+	r.t.Cleanup(release)
+	return env, name
+}
+
+// cards is how many cards the phone was asked.
+func (r *spaceRig) cards() int {
+	r.hub.mu.Lock()
+	defer r.hub.mu.Unlock()
+	return len(r.hub.created)
+}
+
+// check runs command through the gate as the node does for a Bash call of the process's conversation, and says what it
+// decided.
+func (r *spaceRig) check(cwd, session, command string) string {
+	r.t.Helper()
+	ix := proto.Interaction{SessionID: session, ExpiresAt: time.Now().Add(time.Minute)}
+	d, _, err := r.n.larkCheck(context.Background(), session, cwd, command, ix)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return d
+}
+
+// manageAnswers has the fake runtime rename and archive its workspaces as Paseo does: a title, a project's name, and an
+// archive that removes a worktree it made from the disk (forced, as Paseo's is), its branch kept. archiveErr, when
+// set, is its refusal instead.
+func (r *runtimeRepo) manageAnswers(t *testing.T, archiveErr error) {
+	t.Helper()
+	r.rt.mu.Lock()
+	defer r.rt.mu.Unlock()
+	prev := r.rt.answer
+	r.rt.answer = func(method string, params json.RawMessage) (any, error) {
+		var p map[string]any
+		_ = json.Unmarshal(params, &p)
+		switch method {
+		case "workspace.rename":
+			if id := str(p["workspace_id"]); id != "" {
+				return map[string]any{"workspace": map[string]any{"workspace_id": id, "title": p["title"], "cwd": r.repo, "kind": "checkout",
+					"branch": "main", "space_id": "prj_1", "space_name": "proj", "repo_root": r.repo}}, nil
+			}
+			return map[string]any{"space_name": "space " + str(p["title"])}, nil
+		case "workspace.archive":
+			if archiveErr != nil {
+				return nil, archiveErr
+			}
+			for _, w := range r.n.runtimeWorkspaces() {
+				if w.ID == str(p["workspace_id"]) && w.Owned {
+					if _, err := git(context.Background(), r.repo, "worktree", "remove", "--force", w.Cwd); err != nil {
+						return nil, err
+					}
+				}
+			}
+			return map[string]any{"archived_at": "2026-11-12T00:00:00.000Z"}, nil
+		}
+		return prev(method, params)
+	}
+}
+
+// tellSessions has the fake runtime say its sessions (runtime.sessions) and waits until the node has them as said.
+func (r *runtimeRepo) tellSessions(t *testing.T, sessions ...map[string]any) {
+	t.Helper()
+	list := make([]any, len(sessions))
+	for i, s := range sessions {
+		list[i] = s
+	}
+	_ = r.rt.peer.Notify("runtime.sessions", map[string]any{"sessions": list})
+	h, _, _ := r.n.runtimeEngine(proto.EnginePaseo)
+	waitFor(t, "the sessions", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if len(h.sessions) != len(sessions) {
+			return false
+		}
+		for i, s := range sessions {
+			if h.sessions[i].SessionID != s["session_id"] || h.sessions[i].Status != s["status"] || h.sessions[i].Starting != (s["starting"] == true) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// apiSeen is a request the example API got.
+type apiSeen struct {
+	Method, Path, Query, Auth, Origin, Host, Account, Cookie, Other, Body string
+}
+
+func isFakeAPICardContextPath(p string) bool {
+	parts := strings.Split(strings.Trim(p, "/"), "/")
+	if len(parts) >= 2 && (parts[0] == "api" || parts[0] == "agent") && parts[1] == "v1" {
+		parts = parts[2:]
+	}
+	return len(parts) == 2 && (parts[0] == "conversations" || parts[0] == "messages") && parts[1] != ""
+}
+
+type fakeAgyWarmFixture struct {
+	home      string
+	realAgy   string
+	tracePath string
+	node      *Node
+	exePath   string
+}
+
+func isolateModelRunCodexEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"} {
+		t.Setenv(key, "")
+	}
+}
+
+const modelRunCodexCatalogFixture = `if [ "$*" = "debug models --bundled" ]; then
+  test -z "${OPENAI_API_KEY-}${CODEX_API_KEY-}" && test ! -e "$CODEX_HOME/auth.json" || exit 3
+  printf '%s\n' '{"models":[{"slug":"gpt-6.1-terra","shell_type":"shell_command","apply_patch_tool_type":"freeform","experimental_supported_tools":["clock"]}]}'
+  exit 0
+fi
+`
+
+// runtimeRepo is a node whose only engine is Paseo, its runtime keeping workspaces, on a real repository: branch main
+// with one commit, a second local branch "spare". The fake runtime makes worktrees as Paseo does: git worktree add in
+// its own folder (trees), a new branch from base, an existing one as it is.
+type runtimeRepo struct {
+	n             *Node
+	rt            *fakeRuntime
+	repo, trees   string
+	creates       atomic.Int32
+	mainWorkspace map[string]any
+}
+
+func copyExternalAdapterHelper(source, target string) (err error) {
+	in, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, out.Close()) }()
+	_, err = io.Copy(out, in)
+	return err
+}
+
+func externalAdapterMust(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The staged copy lives under GOTMPDIR, where testing.T.TempDir creates fixture directories, so later fixtures can
+// hard-link it instead of copying the whole test binary again. TestMain removes the directory at exit.
+var externalAdapterStagedHelper = sync.OnceValues(func() (string, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	dir, err := os.MkdirTemp(os.Getenv("GOTMPDIR"), "external-adapter-helper-*")
+	if err != nil {
+		return "", err
+	}
+	externalAdapterStageDir = dir
+	helper := filepath.Join(dir, "adapter-helper")
+	return helper, copyExternalAdapterHelper(self, helper)
+})
+
+// W10-1e2 universal callers of test-only methods on shared/production types (Refs #33387).
+
+// runtimeWorkspaces is every workspace of the machine's engine runtimes (tests).
+func (n *Node) runtimeWorkspaces() []runtimeWorkspace {
+	runtimes, _ := n.catalogRuntimes()
+	var out []runtimeWorkspace
+	for _, h := range runtimes {
+		out = append(out, h.workspacesCopy()...)
+	}
+	return out
+}
+
+func (p *gateProxy) grant(command, session string, c larkCall, through proto.LarkLetThrough) {
+	snapshot := p.cur.Load().gateStore().Snapshot()
+	for _, gate := range snapshot.Config().Gates {
+		if gate.Command == command {
+			p.issue(snapshot, gate, session, c, through, time.Now())
+			return
+		}
+	}
+	panic("unknown gate in test")
+}
+
+// open is openIn for a process outside the health space, for the tests that are not about the space.
+func (p *gateProxy) open(command, session string) (base string, release func(), err error) {
+	return p.openIn(command, session, false, false)
+}
+
+// lastCard is the card the phone was asked last.
+func (h *scriptHub) lastCard() proto.Interaction {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.created[len(h.created)-1]
+}
+
+// W10-1e2 runtime helpers referenced by the earlier agy/t3codebridge/host shards (Refs #33387).
+
+func runModelWithNode(t *testing.T, n *Node, p proto.ModelRunParams) (any, error) {
+	t.Helper()
+	raw, _ := json.Marshal(p)
+	return n.modelRun(context.Background(), raw)
+}
+
+// runtimeGone: no connection of runtime rt is left.
+func runtimeGone(n *Node, rt string) bool {
+	n.runtimes.mu.Lock()
+	defer n.runtimes.mu.Unlock()
+	return n.runtimes.byRuntime(rt) == nil
+}
+
+func setModel(t *testing.T, n *Node, id, model string) error {
+	t.Helper()
+	_, err := request(t, n, "session.modes", map[string]any{"session_id": id, "model": model})
+	return err
+}
+
+// spawnedBy is the session_meta of a Codex subagent thread: the thread that spawned it and the chat it belongs to.
+func spawnedBy(parent, root string) map[string]any {
+	return map[string]any{"session_id": root, "forked_from_id": parent, "parent_thread_id": parent, "thread_source": "subagent",
+		"source": map[string]any{"subagent": map[string]any{"thread_spawn": map[string]any{"parent_thread_id": parent, "depth": 1}}}}
+}
+
+// workerPIDs is the PID of each process key's worker, by launcher key.
+func (p *agyModelRunPool) workerPIDs() map[string]int {
+	out := map[string]int{}
+	for launcherKey, w := range p.WorkersByLauncher() {
+		if aw := agyWarmWorkerFromMP(w); aw != nil {
+			out[launcherKey] = aw.PID()
+		}
+	}
+	return out
+}
+
+func mustAgyWarmRun(t *testing.T, n *Node, p proto.ModelRunParams) proto.ModelRunAnswer {
+	t.Helper()
+	got, err := runModelWithNode(t, n, p)
+	a, ok := got.(proto.ModelRunAnswer)
+	if err != nil || !ok {
+		t.Fatalf("model.run %s: %#v %v", p.Launcher, got, err)
+	}
+	if !strings.HasPrefix(a.Text, "warm(") {
+		t.Fatalf("model.run %s went cold: %q", p.Launcher, a.Text)
+	}
+	return a
+}
+
+// --- W10-1e3 assistant cluster shared helpers (Refs #33387) ---
+// Moved from assistant*/guest* shard-tagged test files so every shard compiles them.
+
+// stubStartMarks makes procStartMarkOf answer from marks ("" for a pid not in it: gone).
+func stubStartMarks(t *testing.T, marks map[int]string) {
+	t.Helper()
+	was := procStartMarkOf
+	t.Cleanup(func() { procStartMarkOf = was })
+	procStartMarkOf = func(pid int) string { return marks[pid] }
+}
+
+// bypassClassifiedOwnerMessageSend predicts the Full-access hard boundary: the same relaxed classification the gate
+// runs, reporting whether a parsed call is an owner-identity message send/reply/forward. The risk callback only
+// reproduces the seeded metadata used by these tables; send detection does not depend on the risk level.
+func bypassClassifiedOwnerMessageSend(t *testing.T, command string, gates []proto.CommandGate) bool {
+	t.Helper()
+	cfg := olCfg()
+	if len(gates) > 0 {
+		cfg.Gates = gates
+	}
+	risk := larkRisk(func(words []string) string {
+		switch strings.Join(words, " ") {
+		case "docs +fetch":
+			return "read"
+		case "docs +create":
+			return "write"
+		case "im messages get":
+			return larkCLIMissing
+		default:
+			return ""
+		}
+	})
+	extraPATH := func() []string { return []string{"/opt/login/bin"} }
+	v := classifyLarkRelaxedWithPolicy(command, cfg.Gates, t.TempDir(), risk, extraPATH, true, larkDownloadOpts{})
+	return larkCallsHaveUserMessageSend(v.Calls)
+}
+
+// assertAssistantBypassClassification checks a command in a local Full access Assistant conversation.
+// #25228 lets every classified command through without a card, except the product's hard red line: an
+// owner-identity message send/reply/forward still asks on the phone even in Full access. The passed
+// cards hint is therefore replaced by the classified owner-send outcome.
+func assertAssistantBypassClassification(t *testing.T, command string, cards int, gates ...proto.CommandGate) {
+	t.Helper()
+	cards = 0
+	if bypassClassifiedOwnerMessageSend(t, command, gates) {
+		cards = 1
+	}
+	needsLarkGateForCommand(t, command)
+
+	for _, adapter := range []string{"claude", "codex"} {
+		t.Run(adapter, func(t *testing.T) {
+			n := codexTestNode(t)
+			fh := withFakeHub(t, n)
+			cwd := t.TempDir()
+			p, c, f := newFakeCodex(t, n, cwd)
+			p.id, c.threadID = testThread, testThread
+			n.processes.Register(testThread, "", p)
+			n.setPolicy(olCfg(), time.Now().Add(time.Hour))
+			if len(gates) > 0 {
+				n.editPolicy(func(c *proto.AssistantLark) { c.Gates = gates })
+			}
+			n.editPolicy(func(c *proto.AssistantLark) { c.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"} })
+			// Seed metadata without starting the CLI or executing the classified commands.
+			n.larkRisks = map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write", "\x00im messages get": larkCLIMissing}
+			// The login shell's PATH: what the assistant's Bash resolves programs in, which this process's own PATH
+			// may lack (#12483). No shell is asked in tests.
+			n.larkPATH = []string{"/opt/login/bin"}
+			n.larkPATHAt = time.Now()
+			n.noteModes(testThread, proto.ModeBypass, "")
+			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
+			decision, want := "", "allow"
+			if cards > 0 {
+				want = "deny"
+			}
+			if adapter == "claude" {
+				raw, _ := json.Marshal(map[string]string{"command": command})
+				out, err := n.larkGate(context.Background(), hookInput{SessionID: testThread, Cwd: cwd, ToolInput: raw}, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if out == nil {
+					// The empty gate decision falls through to this conversation's bypass mode.
+					mode, _ := n.modesOf(testThread)
+					if mode != proto.ModeBypass {
+						t.Fatalf("fallback mode=%q", mode)
+					}
+					decision = "allow"
+				} else {
+					decision, _ = out.(map[string]any)["hookSpecificOutput"].(map[string]any)["permissionDecision"].(string)
+				}
+			} else {
+				want = "accept"
+				if cards > 0 {
+					want = "decline"
+				}
+				res := f.request(1, "item/commandExecution/requestApproval", map[string]any{"threadId": testThread, "itemId": "call_ordinary", "command": command, "cwd": cwd})
+				decision, _ = res["decision"].(string)
+			}
+			t.Logf("classification only: %s decision=%s cards=%d; want %s/%d", adapter, decision, len(fh.interactions()), want, cards)
+			if decision != want || len(fh.interactions()) != cards {
+				t.Fatalf("decision=%s cards=%d; want %s/%d", decision, len(fh.interactions()), want, cards)
+			}
+		})
+	}
+}
+
+func offlineCodexProcessTest(t *testing.T, raw string) (*Node, string) {
+	t.Helper()
+	n, trace, _ := offlineCodexWithHub(t, raw)
+	return n, trace
+}
+
+func offlineCodexWithHub(t *testing.T, raw string) (*Node, string, *fakeHub) {
+	t.Helper()
+	fakeCodexHome(t, raw)
+	trace := t.TempDir()
+	t.Setenv("PERSONA_FAKE_CODEX_TRACE", trace)
+	t.Setenv("PERSONA_FAKE_CODEX_COMPLETE", "1")
+	t.Setenv("PERSONA_FAKE_CODEX_LOOKUP_HOME", "1")
+	n := codexTestNode(t)
+	n.dir = filepath.Join(n.home, ".persona")
+	n.codices = newCodexRegistry()
+	n.codices.scan = func() []codexProcess { return nil }
+	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	fixtureCodexIndex(n.codices)
+	hub := withFakeHub(t, n)
+	if _, err := request(t, n, "node.configure", map[string]any{"machine_id": "box", "manager_id": "assistant"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.stopAllAssistants)
+	return n, trace, hub
+}
+
+func requireNoOfflineCodexFrames(t *testing.T, trace string) {
+	t.Helper()
+	entries, err := os.ReadDir(trace)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected native traffic: %v (%v)", entries, err)
+	}
+}
+
+func requireOfflineCodexFrame(t *testing.T, trace, method string, want map[string]string) {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(trace, method))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frame struct{ Params map[string]json.RawMessage }
+	if err := json.Unmarshal(body, &frame); err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range want {
+		var got string
+		if err := json.Unmarshal(frame.Params[key], &got); err != nil || got != value {
+			t.Fatalf("%s %s = %q (%v), want %q", method, key, got, err, value)
+		}
+	}
+}
+
+func lookupEnv(env []string, key string) (string, bool) {
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == key {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+type stdinBuf struct{ bytes.Buffer }
+
+func (*stdinBuf) Close() error { return nil }
+
+func controlTranscript(t *testing.T, f *cliFixture, id string) {
+	t.Helper()
+	// The fake claude emits events without writing a transcript. Give session listing the same
+	// transcript presence it has in production; saved settings must override even old transcript metadata.
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.n.mu.Lock()
+	f.n.paths[id] = path
+	f.n.mu.Unlock()
+}
+
+// driftLines is a Claude transcript that starts in start and goes on in later after a `cd`, as Claude Code writes
+// it, padded past the offline scan's smallest transcript.
+func driftLines(start, later string) string {
+	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
+	return strings.Join([]string{
+		`{"type":"user","uuid":"u1","timestamp":"2026-11-09T01:00:00Z","cwd":` + q(start) + `,"message":{"role":"user","content":"look at the skill"}}`,
+		`{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-11-09T01:00:02Z","cwd":` + q(start) + `,"message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cd ` + later + `"}}]}}`,
+		`{"type":"user","uuid":"u2","parentUuid":"a1","timestamp":"2026-11-09T01:00:03Z","cwd":` + q(later) + `,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":""}]}}`,
+		`{"type":"assistant","uuid":"a2","parentUuid":"u2","timestamp":"2026-11-09T01:00:05Z","cwd":` + q(later) + `,"message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}`,
+		strings.Repeat(" ", 4096),
+	}, "\n") + "\n"
+}
+
+// writeDrift writes driftLines(start, later) as session id under the projects directory Claude Code keeps for start.
+func writeDrift(t *testing.T, home, id, start, later string) string {
+	t.Helper()
+	dir := filepath.Join(home, ".claude", "projects", nonAlnum.ReplaceAllString(start, "-"))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, id+".jsonl")
+	if err := os.WriteFile(p, []byte(driftLines(start, later)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+type emptyStartInput struct {
+	Type    string `json:"type"`
+	Message struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"message"`
+}
+
+func emptyStartUserInputs(t *testing.T, stdin string) []emptyStartInput {
+	t.Helper()
+	var inputs []emptyStartInput
+	for line := range strings.SplitSeq(strings.TrimSpace(stdin), "\n") {
+		if line == "" {
+			continue
+		}
+		var input emptyStartInput
+		if err := json.Unmarshal([]byte(line), &input); err != nil {
+			t.Fatal(err)
+		}
+		if input.Type == "user" {
+			inputs = append(inputs, input)
+		}
+	}
+	return inputs
+}
+
+func newTestNode(t *testing.T) *Node {
+	t.Helper()
+	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
+	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
+	n, _ := testNode(t)
+	n.dir = filepath.Join(n.home, ".persona")
+	n.bin = "/opt/example/personad"
+	n.logger = log.New(io.Discard, "", 0)
+	if err := os.MkdirAll(n.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// Answer the profile's sign-in check before a fake records a conversation start.
+const fakeCLIAuthStatus = `case " $* " in
+  *" auth status "*)
+    printf '%s\n' "$*" >> "$CLI_FAKE_DIR/cli-auth-argv"
+    echo '{"loggedIn":true}'
+    exit 0 ;;
+esac
+`
+
+// fakeCLI is the machine's claude -p in cliTest: it appends its args to $CLI_FAKE_DIR/cli-argv and keeps its
+// CLAUDE_CONFIG_DIR in cli-profile, keeps every stdin line in stdin.jsonl, answers control requests (an error from
+// control-mode-error.json, control-model-error.json or control-effort-error.json, held while control-hold exists,
+// after the lines in control-extra.jsonl, exiting at control-exit), and plays a fixed turn for each user message (no
+// result while $CLI_FAKE_DIR/hold exists).
+const fakeCLI = fakeCLIAuthStatus + `printf '%s\n' "$*" >> "$CLI_FAKE_DIR/cli-argv"
+printf '%s\n' "$CLAUDE_CONFIG_DIR" > "$CLI_FAKE_DIR/cli-profile"
+echo '{"type":"system","subtype":"init"}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$CLI_FAKE_DIR/stdin.jsonl"
+  case "$line" in
+    *'"type":"control_request"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      if [ -f "$CLI_FAKE_DIR/control-extra.jsonl" ]; then cat "$CLI_FAKE_DIR/control-extra.jsonl"; fi
+      if [ -f "$CLI_FAKE_DIR/control-hold" ]; then
+        printf '%s\n' "$id" > "$CLI_FAKE_DIR/control-waiting"
+        while [ -f "$CLI_FAKE_DIR/control-hold" ]; do sleep 0.02; done
+      fi
+      if [ -f "$CLI_FAKE_DIR/control-exit" ]; then exit 0; fi
+      case "$line" in
+        *'"subtype":"set_permission_mode"'*|*'"subtype":"apply_flag_settings"'*|*'"subtype":"set_model"'*)
+          case "$line" in
+            *'"subtype":"set_permission_mode"'*) error_file="$CLI_FAKE_DIR/control-mode-error.json" ;;
+            *'"subtype":"set_model"'*) error_file="$CLI_FAKE_DIR/control-model-error.json" ;;
+            *) error_file="$CLI_FAKE_DIR/control-effort-error.json" ;;
+          esac
+          if [ -f "$error_file" ]; then
+            printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":%s}}\n' "$id" "$(cat "$error_file")"
+          else
+            echo "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$id\"}}"
+          fi ;;
+        *) echo "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"$id\",\"error\":\"unsupported\"}}" ;;
+      esac ;;
+    *'"type":"user"'*)
+      echo '{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hel"}},"parent_tool_use_id":null}'
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"lo"}},"parent_tool_use_id":null}'
+      echo '{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}'
+      if [ ! -e "$CLI_FAKE_DIR/hold" ]; then echo '{"type":"result","subtype":"success","result":"hello"}'; fi ;;
+  esac
+done
+`
+
+type cliFixture struct {
+	n   *Node
+	fh  *fakeHub
+	dir string // $CLI_FAKE_DIR
+	log *syncBuffer
+}
+
+// cliTest is a node whose assistant conversations run fakeCLI as the machine's claude, with a fake hub.
+func cliTest(t *testing.T) *cliFixture {
+	return cliTestHome(t, fakeClaudeHome)
+}
+
+// cliTestBash runs a regression through the production bash fallback instead of skipping on a host without zsh.
+func cliTestBash(t *testing.T) *cliFixture {
+	return cliTestHome(t, fakeClaudeHomeBash)
+}
+
+func cliTestHome(t *testing.T, home func(*testing.T, string)) *cliFixture {
+	t.Helper()
+	home(t, fakeCLI)
+	dir := t.TempDir()
+	t.Setenv("CLI_FAKE_DIR", dir)
+	n := codexTestNode(t)
+	// Every conversation runs in a runner under the node data dir; use a short private directory so the runner's
+	// unix socket paths fit (the default t.TempDir() name is long, #23124).
+	nodeDir, err := os.MkdirTemp("", "pr4-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(nodeDir) })
+	n.dir = nodeDir
+	writeNodeClaudeSettings(t, n.dir, n.bin)
+	buf := &syncBuffer{}
+	n.logger = log.New(buf, "", 0)
+	fh := withFakeHub(t, n)
+	// Every process it started, the warm spare and any retired attempt too, has exited when the test ends:
+	// liveAssistants is the test binary's, and a later test reading it (update_inventory.go) would find one still running.
+	t.Cleanup(n.stopAllAssistants)
+	return &cliFixture{n: n, fh: fh, dir: dir, log: buf}
+}
+
+// fakeLaunch makes the node's personad a `personad launch <name>` that runs the machine's claude (fakeCLI) with the
+// args after the launcher's name: a managed launcher's conversation then starts as a shell launcher's does.
+func (f *cliFixture) fakeLaunch(t *testing.T) {
+	t.Helper()
+	f.n.bin = fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "personad"), "#!/bin/sh\nshift 2\nexec claude \"$@\"\n", 0o700)
+}
+
+// cliExec is a start's model configuration as the hub resolves it (a fingerprint came).
+func cliExec() modelExecution {
+	return modelExecution{Fingerprint: "fp"}
+}
+
+// cliWait waits for what a conversation's process does, with room for a loaded machine.
+func cliWait(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	waitWithin(t, 10*time.Second, what, ok)
+}
+
+func (f *cliFixture) file(name string) string {
+	b, _ := os.ReadFile(filepath.Join(f.dir, name))
+	return string(b)
+}
+
+func (f *cliFixture) proc(id string) *assistantProc {
+	f.n.mu.Lock()
+	defer f.n.mu.Unlock()
+	return f.n.processes.Session(id)
+}
+
+// idle waits for the end of the turn as the node publishes it (assistantSessions): an idle process and no model
+// recovery still holding the turn. busy alone is not enough: a recovery that moves to the next model registers the
+// replacement process before it marks it busy and sends it the retry, and that gap is still the same turn (#3815).
+func (f *cliFixture) idle(t *testing.T, id string) {
+	t.Helper()
+	cliWait(t, "the turn's result", func() bool { return f.turnOver(id) })
+}
+
+// turnOver: conversation id has a registered process that is not busy, and no recovery holds its turn.
+func (f *cliFixture) turnOver(id string) bool {
+	f.n.mu.Lock()
+	p, recovering := f.n.processes.Session(id), f.n.recoveryReg().Lookup(id) != nil
+	f.n.mu.Unlock()
+	if p == nil || recovering {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.busy
+}
+
+func (f *cliFixture) session(t *testing.T, id string) proto.Session {
+	t.Helper()
+	for _, s := range f.n.assistantSessions() {
+		if s.SessionID == id {
+			return s
+		}
+	}
+	t.Fatalf("no session %s", id)
+	return proto.Session{}
+}
+
+func newInstructionNode(t *testing.T) *Node {
+	t.Helper()
+	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
+	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
+	n, _ := testNode(t)
+	n.dir, n.bin, n.logger = t.TempDir(), "/opt/example/personad", log.New(io.Discard, "", 0)
+	if err := os.MkdirAll(n.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func interjectLog(t *testing.T) string {
+	t.Helper()
+	b, _ := os.ReadFile(filepath.Join(os.Getenv("HOME"), "stdin.jsonl"))
+	return string(b)
+}
+
+func (f *cliFixture) starts() int {
+	n := 0
+	for _, line := range strings.Split(f.file("cli-argv"), "\n") {
+		if strings.Contains(line, "--model") {
+			n++
+		}
+	}
+	return n
+}
+
+func mcpFlag(t *testing.T, flags []string, key string) string {
+	t.Helper()
+	i := slices.Index(flags, key)
+	if i < 0 || i+1 >= len(flags) {
+		t.Fatalf("missing %s in %v", key, flags)
+	}
+	return flags[i+1]
+}
+
+func prepareAssistantForTest(t *testing.T, n *Node, dir string, connectors []string, clis map[string]string) string {
+	t.Helper()
+	params, err := json.Marshal(map[string]any{"dir": dir, "claude_md": "# Example", "connectors": connectors, "clis": clis})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := n.handle(context.Background(), "assistant.prepare", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out.(map[string]any)["cwd"].(string)
+}
+
+// settleFile dates path back past profileProbeSettle, as a ~/.zshrc nobody is editing.
+func settleFile(t *testing.T, path string) { settleFileBy(t, path, time.Hour) }
+
+// settleFileBy dates path back by ago: two edits settled by different amounts keep different times on a file system
+// that keeps only whole seconds.
+func settleFileBy(t *testing.T, path string, ago time.Duration) {
+	t.Helper()
+	old := time.Now().Add(-ago)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fakeClaudeIn is a headless claude's stdin: it keeps the user messages written to it and answers the queue's
+// control requests as Claude Code 2.1.322 does (assistant_queue.go).
+type fakeClaudeIn struct {
+	p *assistantProc
+
+	mu       sync.Mutex
+	users    []fakeUserLine
+	controls []map[string]any
+	taken    map[string]bool // ids claude took in already: cancel_async_message answers cancelled false
+	sendNow  string          // the interrupt's send_now answer
+	refuse   string          // an error for every control request (a Claude Code without them)
+	// queueAtOnce: claude says it queued a user message before the write returns, as its reader may get the line
+	// before the writer goes on (assistant_round_hold_test.go).
+	queueAtOnce bool
+	failUsers   error                        // the write of every user message fails with it
+	onControl   func(request map[string]any) // runs before a control request is answered, no lock held
+}
+
+type fakeUserLine struct {
+	id   string
+	text string // the last text block: the user's words
+}
+
+func (f *fakeClaudeIn) Write(b []byte) (int, error) {
+	var m struct {
+		Type      string         `json:"type"`
+		UUID      string         `json:"uuid"`
+		RequestID string         `json:"request_id"`
+		Request   map[string]any `json:"request"`
+		Message   struct {
+			Content []map[string]any `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return 0, err
+	}
+	var answer *assistantControlResponse
+	f.mu.Lock()
+	switch m.Type {
+	case "user":
+		if err := f.failUsers; err != nil {
+			f.mu.Unlock()
+			return 0, err
+		}
+		text, _ := m.Message.Content[len(m.Message.Content)-1]["text"].(string)
+		f.users = append(f.users, fakeUserLine{id: m.UUID, text: text})
+		if f.queueAtOnce {
+			defer f.p.commandLifecycle(m.UUID, "queued")
+		}
+	case "control_request":
+		f.controls = append(f.controls, m.Request)
+		a := assistantControlResponse{RequestID: m.RequestID, Subtype: "success"}
+		switch {
+		case f.refuse != "":
+			a.Subtype, a.Error = "error", f.refuse
+		case m.Request["subtype"] == "cancel_async_message":
+			id, _ := m.Request["message_uuid"].(string)
+			a.Response, _ = json.Marshal(map[string]bool{"cancelled": !f.taken[id]})
+		case m.Request["subtype"] == "interrupt":
+			a.Response, _ = json.Marshal(map[string]any{"send_now": f.sendNow})
+		}
+		answer = &a
+	}
+	onControl := f.onControl
+	f.mu.Unlock()
+	if answer != nil {
+		if onControl != nil {
+			onControl(m.Request)
+		}
+		f.p.controlResponse(*answer)
+	}
+	return len(b), nil
+}
+
+func (f *fakeClaudeIn) Close() error { return nil }
+
+func (f *fakeClaudeIn) userLines() []fakeUserLine {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.users)
+}
+
+func (f *fakeClaudeIn) requests() []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.controls)
+}
+
+const queueTestID = "11111111-2222-3333-4444-555555555555"
+
+// queueTestProc is a busy Persona conversation on the CLI with texts written to it while it worked, each one queued
+// by claude.
+func queueTestProc(t *testing.T, texts ...string) (*Node, *assistantProc, *fakeClaudeIn) {
+	t.Helper()
+	n := assistantNode(t)
+	f := &fakeClaudeIn{taken: map[string]bool{}}
+	p := &assistantProc{id: queueTestID, agent: "claude", stdin: f, exited: make(chan struct{}), busy: true}
+	f.p = p
+	n.processes.Register(queueTestID, "", p)
+	for _, text := range texts {
+		writeQueued(t, n, p, f, text)
+	}
+	return n, p, f
+}
+
+// writeQueued writes text as assistantSend does and has claude queue it, through its stdout.
+func writeQueued(t *testing.T, n *Node, p *assistantProc, f *fakeClaudeIn, text string) {
+	t.Helper()
+	in := assistantInput{text: text, content: []map[string]any{{"type": "text", "text": "<snapshot>"}, {"type": "text", "text": text}}}
+	if err := p.writeInput(in); err != nil {
+		t.Fatal(err)
+	}
+	lines := f.userLines()
+	lifecycle(n, p, lines[len(lines)-1].id, "queued")
+}
+
+func lifecycle(n *Node, p *assistantProc, id, state string) {
+	n.readAssistant(p, strings.NewReader(`{"type":"command_lifecycle","command_uuid":"`+id+`","state":"`+state+`"}`+"\n"))
+}
+
+type reapHookStdin struct {
+	mu      sync.Mutex
+	closes  int
+	writes  int
+	onWrite func()
+}
+
+func (s *reapHookStdin) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	s.writes++
+	fn := s.onWrite
+	s.onWrite = nil
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return len(p), nil
+}
+
+func (s *reapHookStdin) Close() error {
+	s.mu.Lock()
+	s.closes++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *reapHookStdin) counts() (closes, writes int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closes, s.writes
+}
+
+func reapTestProc(id string, idleFor time.Duration) (*assistantProc, *reapHookStdin) {
+	in := &reapHookStdin{}
+	return &assistantProc{
+		id:         id,
+		agent:      "claude",
+		stdin:      in,
+		cmd:        &exec.Cmd{},
+		exited:     make(chan struct{}),
+		lastActive: time.Now().Add(-idleFor),
+	}, in
+}
+
+// writeRefusalTranscript puts lines as conversation id's transcript on n.
+func writeRefusalTranscript(t *testing.T, n *Node, id string, lines ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), id+".jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n.paths[id] = path
+	return path
+}
+
+// probedLaunchers answers the launcher probe for these names (agent by name) for the test's length.
+func probedLaunchers(t *testing.T, agents map[string]string) {
+	t.Helper()
+	probeCache.Lock()
+	for name, agent := range agents {
+		probeCache.at[name], probeCache.got[name] = time.Now(), proto.LauncherDetail{Agent: agent}
+	}
+	probeCache.Unlock()
+	t.Cleanup(func() {
+		probeCache.Lock()
+		for name := range agents {
+			delete(probeCache.at, name)
+			delete(probeCache.got, name)
+		}
+		probeCache.Unlock()
+	})
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// argAfter is what follows name in args ("" when it is not there).
+func argAfter(args []string, name string) string {
+	for i, a := range args {
+		if a == name && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+const runtimeCompactTestID = "agy-11111111-2222-3333-4444-555555555555"
+
+func runtimeCompactFixture(t *testing.T) (*Node, *fakeRuntime, func(string, int64, string)) {
+	t.Helper()
+	n, hub := runtimeNode(t)
+	hub.mu.Lock()
+	hub.answer = func(method string, _ json.RawMessage) (any, error, bool) {
+		return map[string]string{"text": "- Example snapshot"}, nil, method == "assistant.context"
+	}
+	hub.mu.Unlock()
+	hello := assistantRuntimeHello()
+	hello["runtime"], hello["name"], hello["launcher"] = "agy", "Antigravity", "agy"
+	host := dialRuntime(t, n, hello)
+	cwd := filepath.Join(n.home, ".persona", "assistant")
+	push := func(status string, rev int64, turnError string) {
+		t.Helper()
+		pushAgyRow(t, n, host, proto.Session{SessionID: runtimeCompactTestID, Cwd: cwd, Status: status, Rev: rev, TurnError: turnError})
+	}
+	push(proto.StatusIdle, 1, "")
+	return n, host, push
+}
+
+// assistantRuntimeHello is a runtime whose launcher can run the assistant (caps.assistant).
+func assistantRuntimeHello() map[string]any {
+	return map[string]any{"runtime": "dsh", "name": "DSH", "launcher": "dsh",
+		"caps": map[string]any{"start": true, "send": true, "interrupt": true, "assistant": true}}
+}
+
+type hubCalls struct {
+	mu    sync.Mutex
+	tools []json.RawMessage
+	calls []json.RawMessage
+}
+
+// assistantHub answers what the hub answers an assistant on a runtime: the snapshot, its tools, their calls.
+func assistantHub(hub *runtimeHub) *hubCalls {
+	c := &hubCalls{}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	hub.answer = func(method string, params json.RawMessage) (any, error, bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		switch method {
+		case "assistant.context":
+			return map[string]any{"text": "- 现在：测试时间\n- 在线电脑：测试机"}, nil, true
+		case "assistant.lark":
+			return map[string]any{}, nil, true
+		case "mcp.tools":
+			c.tools = append(c.tools, params)
+			var p struct {
+				Assistant bool `json:"assistant"`
+			}
+			_ = json.Unmarshal(params, &p)
+			tools := []proto.Tool{{Name: "phone_contacts", InputSchema: json.RawMessage(`{"type":"object"}`)}}
+			if p.Assistant {
+				tools = append(tools, proto.Tool{Name: "ask_user", InputSchema: json.RawMessage(`{"type":"object"}`)})
+			}
+			return map[string]any{"tools": tools}, nil, true
+		case "mcp.call":
+			c.calls = append(c.calls, params)
+			return proto.TextResult("ok", false), nil, true
+		}
+		return nil, nil, false
+	}
+	return c
+}
+
+func startedAssistant(t *testing.T, n *Node, host *fakeRuntime) string {
+	t.Helper()
+	host.answer = func(method string, params json.RawMessage) (any, error) {
+		if method == "session.start" {
+			return map[string]any{"session": map[string]any{"session_id": "session-a1", "cwd": filepath.Join(n.home, ".persona", "assistant"), "status": "idle"}}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	raw, err := nodeCall(t, n, "assistant.send", map[string]any{"launcher": "dsh", "cwd": filepath.Join(n.home, ".persona", "assistant"), "text": "hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(raw, &res)
+	if res.SessionID != "session-a1" {
+		t.Fatalf("assistant.send %s", raw)
+	}
+	return res.SessionID
+}
+
+func toolList(ts []proto.Tool) string {
+	var out []string
+	for _, x := range ts {
+		out = append(out, x.Name)
+	}
+	return strings.Join(out, ",")
+}
+
+func writeFakeClaudeTranscript(t *testing.T, n *Node, id string) {
+	t.Helper()
+	dir := filepath.Join(n.home, ".claude", "projects", "-assistant")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, id+".jsonl"), []byte(`{"type":"user"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fakeClaudeHome puts a fake claude on PATH, run through the interactive zsh the assistant starts in.
+func fakeClaudeHome(t *testing.T, script string) {
+	t.Helper()
+	if _, err := exec.LookPath("zsh"); err != nil {
+		t.Skip("no zsh")
+	}
+	fakeClaudeHomeFiles(t, script)
+}
+
+// fakeClaudeSignedIn, put before a fake claude's script, answers the sign-in check (`claude auth status --json`,
+// claudeauth.go) as a signed-in Claude Code. A cold start in a new private profile and the launcher check ask it
+// first; a script that does not answer it keeps the check waiting out claudeAuthTimeout (20 s), after which the start
+// or the check goes on just as it does for a signed-in profile.
+const fakeClaudeSignedIn = `case " $* " in *" auth status "*) echo '{"loggedIn":true}'; exit 0 ;; esac
+`
+
+// fakeClaudeHomeBash uses the assistant's production bash fallback for a regression that must execute without zsh.
+func fakeClaudeHomeBash(t *testing.T, script string) {
+	t.Helper()
+	// bash is the login shell where zsh is missing; a Windows node runs PowerShell, and a bare bash there is WSL's.
+	if _, err := exec.LookPath("bash"); err != nil && runtime.GOOS != "windows" {
+		t.Fatalf("no bash: %v", err)
+	}
+	fakeClaudeHomeFiles(t, script)
+	// Only here: the launcher profile probe dates every shell file it reads (assistant_profile_probe.go), and the
+	// zsh fixtures settle only ~/.zshrc, so a fresh ~/.bashrc beside it would read as a profile still being edited.
+	bashrc := filepath.Join(os.Getenv("HOME"), ".bashrc")
+	_ = os.WriteFile(bashrc, nil, 0o600)
+	settleFile(t, bashrc)
+}
+
+func fakeClaudeHomeFiles(t *testing.T, script string) {
+	t.Helper()
+	// Short: tests put the node's data directory at $HOME/.persona, and the runner's socket mirror lives under
+	// $HOME/.cache when a data directory is too long for its sockets.
+	home := shortTempDir(t)
+	bin := filepath.Join(home, "bin")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeexe.WriteMode(t, filepath.Join(bin, "claude"), "#!/bin/sh\n"+script, 0o700) // claude.exe on Windows (#32726)
+	_ = os.WriteFile(filepath.Join(home, ".zshrc"), nil, 0o600)
+	// The launcher's zsh is a login shell on macOS (shellFlagFor), and /etc/zprofile's path_helper puts /etc/paths and
+	// /etc/paths.d ahead of the PATH below: Homebrew's /opt/homebrew/bin among them, so a claude installed there would
+	// answer instead of the fake. The shell keeps the PATH it started with, as on Linux, where it is no login shell:
+	// ~/.zshenv, read before /etc/zprofile, keeps it, and ~/.zprofile, read after, puts it back. Both are dated back
+	// (settleFile), as a profile nobody is editing.
+	for name, text := range map[string]string{
+		".zshenv":   "persona_test_path=$PATH\n",
+		".zprofile": "[[ -n $persona_test_path ]] && PATH=$persona_test_path\n",
+	} {
+		path := filepath.Join(home, name)
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		settleFile(t, path)
+	}
+	// The fake claude is meant to work, so mark its first-run setup finished: the launcher check's onboarding gate
+	// (claudeonboarding.go) otherwise stops before it ever runs.
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"hasCompletedOnboarding":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("ZDOTDIR", home)
+	path := bin + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin"
+	if runtime.GOOS == "windows" {
+		path = bin // PowerShell starts claude.exe from here; Windows has no /usr/bin
+	}
+	t.Setenv("PATH", path)
+	// The launcher assertions are about what the launcher declares, not what the developer's own shell exports (a
+	// gateway of its own included: tool search follows it, #10365, and resumeModelOf follows claudeModelVars).
+	for _, k := range append([]string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "ENABLE_TOOL_SEARCH", "ANTHROPIC_BASE_URL"}, claudeModelVars...) {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+	}
+	// Nor the machine's managed Claude Code policy (claudeEndpoint and resumeModelOf read it first).
+	managed := claudeManagedSettingsFiles
+	managedPaths, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
+	claudeManagedSettingsFiles = func() []string { return nil }
+	claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
+	t.Cleanup(func() {
+		claudeManagedSettingsFiles = managed
+		claudeManagedSettings, claudeManagedSettingsDirs = managedPaths, managedDirs
+	})
+}
+
+// testToneCard stands for the manager's rendered tone card block (style_instructions); the node treats it as opaque.
+const testToneCard = "<tone-card name=\"Short\">\nKey points first, no greetings.\n</tone-card>"
+
+func assistantNode(t *testing.T) *Node {
+	t.Helper()
+	return &Node{home: t.TempDir(), paths: map[string]string{}, files: map[string]*transcript.File{},
+		agents: map[string]host.Agent{}, state: &stateFile{Sessions: map[string]sessionState{}}, logger: log.New(io.Discard, "", 0),
+		metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}} // a model recovery reads the transcript's meta (#10277)
+}
+
+// tasksHub stands in for the hub's copy of the session state: what a node writes (state.put) is what the next
+// connection's node loads (state.load).
+func tasksHub(t *testing.T, n *Node, hub map[string]sessionState) {
+	t.Helper()
+	n.state.persist = func(id string, v sessionState) { hub[id] = v }
+}
+
+func installCodexTaskFixture(t *testing.T, n *Node) (*assistantProc, *codexConn, *fakeAppServer, map[string]sessionState) {
+	t.Helper()
+	cwd := identity.AssistantDir(n.home)
+	p, conn, server := newFakeCodex(t, n, cwd)
+	p.id, conn.threadID = testThread, testThread
+	p.tasks, p.tasksObserved = []string{"watch CI"}, true
+	n.processes.Register(p.id, "", p)
+	hub := map[string]sessionState{}
+	tasksHub(t, n, hub)
+	n.state.put(p.id, sessionState{Cwd: cwd, Launcher: p.launcher, Tasks: p.tasks})
+	return p, conn, server, hub
+}
+
+func codexTaskProcess(n *Node, id string) *assistantProc {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.processes.Session(id)
+}
+
+func captureCodexTaskRequests(conn *codexConn) <-chan codexMessage {
+	requests := make(chan codexMessage, 8)
+	conn.writeMessage = func(frame []byte) error {
+		var message codexMessage
+		if err := json.Unmarshal(frame, &message); err != nil {
+			return err
+		}
+		requests <- message
+		return nil
+	}
+	return requests
+}
+
+func nextCodexTaskRequest(t *testing.T, requests <-chan codexMessage, method string) codexMessage {
+	t.Helper()
+	select {
+	case m := <-requests:
+		if m.Method != method {
+			t.Fatalf("request method = %q, want %q", m.Method, method)
+		}
+		return m
+	case <-time.After(3 * time.Second):
+		t.Fatalf("no %s request", method)
+		return codexMessage{}
+	}
+}
+
+func awaitCodexTaskSync(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Codex task sync did not finish")
+	}
+}
+
+func assertCodexTaskInventory(t *testing.T, n *Node, p *assistantProc, hub map[string]sessionState, want []string, observed bool, revision uint64) {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	state, _ := n.state.get(p.id)
+	if p.tasksObserved != observed || p.tasksRevision != revision || !slices.Equal(p.tasks, want) ||
+		!slices.Equal(state.Tasks, want) || !slices.Equal(hub[p.id].Tasks, want) {
+		t.Fatalf("observed=%t (want %t) revision=%d (want %d), memory=%v state=%v hub=%v (want %v)",
+			p.tasksObserved, observed, p.tasksRevision, revision, p.tasks, state.Tasks, hub[p.id].Tasks, want)
+	}
+}
+
+type taskInventoryWaitContext struct {
+	context.Context
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (c *taskInventoryWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.entered) })
+	return c.Context.Done()
+}
+
+func resetTUICooldown(t *testing.T) {
+	t.Helper()
+	reset := func() {
+		tuiCooldown.Lock()
+		tuiCooldown.until, tuiCooldown.reason = time.Time{}, ""
+		tuiCooldown.Unlock()
+	}
+	reset()
+	t.Cleanup(reset)
+}
+
+// userSetupNode is a node whose home is home and whose own default Claude profile is ~/.claude.
+func userSetupNode(t *testing.T, home string) *Node {
+	t.Helper()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	os.Unsetenv("CLAUDE_CONFIG_DIR")
+	n := assistantNode(t)
+	n.home, n.dir = home, filepath.Join(home, ".persona")
+	return n
+}
+
+// writtenSettings is what assistantCompactionSettings writes for a conversation in cwd and profile on settings.
+func writtenSettings(t *testing.T, n *Node, cwd, settings, profile string) map[string]any {
+	t.Helper()
+	path, err := n.assistantCompactionSettings("test-id", cwd, settings, assistantCompaction{profile: profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := readLauncherSettings(path, cwd, n.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func excludesOf(s map[string]any) []string {
+	var out []string
+	list, _ := s["claudeMdExcludes"].([]any)
+	for _, v := range list {
+		f, _ := v.(string)
+		out = append(out, f)
+	}
+	return out
+}
+
+// homeSpellings is home as written and, when it differs, as its symlinks resolve (t.TempDir is below one on macOS).
+func homeSpellings(t *testing.T, home string) []string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if real != home {
+		return []string{home, real}
+	}
+	return []string{home}
+}
+
+// The hub's answer when the conversation's last reply drew a view that failed its check (assistant/views/view_errors.go).
+var viewErrorsAnswer = map[string]any{
+	"text":                "- 现在：测试时间",
+	"view_errors":         "<persona-view-errors>\nexample problem\n</persona-view-errors>",
+	"view_error_receipts": []map[string]any{{"item_id": "item-1", "digest": "d1"}},
+}
+
+func (h *fakeHub) ackCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.acks)
+}
+
+func newMainWriteBoundaryNode(t *testing.T, mode proto.AssistantWriteMode) (*Node, *fakeHub, string, string) {
+	t.Helper()
+	n, fh, _, repo := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{}, proto.ModeBypass, false)
+	cwd := n.assistantDirOf(".persona/assistant")
+	if err := os.MkdirAll(filepath.Join(cwd, "memory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := n.state.get(testThread)
+	st.IsMain, st.Cwd = true, cwd
+	n.state.put(testThread, st)
+	n.mu.Lock()
+	n.editPolicy(func(c *proto.AssistantLark) { c.WriteBoundary.Mode = mode })
+	n.mu.Unlock()
+	return n, fh, cwd, repo
 }
