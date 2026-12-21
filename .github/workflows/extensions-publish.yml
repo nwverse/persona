@@ -231,7 +231,8 @@ jobs:
           git checkout -b "$branch"
           cp "$RUNNER_TEMP/signed/persona-extensions.json" persona-extensions.json
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          bot_domain="users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@${bot_domain}"
           git add persona-extensions.json
           git commit -m "chore(catalog): sync signed index from nwverse/persona@${GITHUB_SHA:0:10}"
           git push origin "$branch"
