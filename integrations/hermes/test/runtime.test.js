@@ -871,3 +871,129 @@ test('HermesAcp stop() still terminates worker when stdin.end() throws synchrono
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
 })
 
+test('failed initial prompt during session.start rolls back persisted identity for requested session_id', async (t) => {
+  const origCall = HermesAcp.prototype.call
+  let failFirstNew = true
+  let failedNativeId
+  let storageDir
+  t.mock.method(HermesAcp.prototype, 'call', async function (method, params, timeout) {
+    const result = await origCall.call(this, method, params, timeout)
+    if (method === 'session/new' && failFirstNew) {
+      failFirstNew = false
+      failedNativeId = result.sessionId
+      // Persist an unprompted native session whose load fails, and end stdin so begin() fails after saved.save().
+      await writeFile(join(storageDir, `${result.sessionId}.json`), JSON.stringify({
+        info: { sessionId: result.sessionId, cwd: params.cwd, updatedAt: new Date().toISOString() },
+        updates: [],
+        failLoad: true,
+      }))
+      this.child.stdin.end()
+    }
+    return result
+  })
+
+  const { cwd, storage, restart, call } = await setup(t)
+  storageDir = storage
+  const requestedId = 'custom-retry-session'
+
+  await assert.rejects(
+    call('session.start', {
+      cwd, session_id: requestedId, prompt: 'initial prompt', client_msg_id: 'start-custom-retry',
+    }),
+    /Hermes ACP session\/load failed/,
+  )
+
+  // The orphaned identity file must be removed so neither scan nor restart binds requestedId to the failed native session.
+  await assert.rejects(access(join(storage, 'persona-acp', `${failedNativeId}.json`)), { code: 'ENOENT' })
+
+  await restart()
+  const history = await call('sessions.history', { since: new Date(0).toISOString() })
+  assert.equal(
+    history.rows.some((r) => r.session_id === requestedId),
+    false,
+    'failed createSession must not leave requested session_id bound to the unprompted native session',
+  )
+
+  // Retrying session.start with the same requested session_id must succeed and deliver the initial prompt.
+  const retried = await call('session.start', {
+    cwd, session_id: requestedId, prompt: 'initial prompt', client_msg_id: 'start-custom-retry',
+  })
+  assert.equal(retried.session.session_id, requestedId)
+  await until(
+    'retried initial prompt delivered for requested session_id',
+    async () => (await call('session.items', { session_id: requestedId })).items.at(-1)?.text === 'echo: initial prompt',
+  )
+})
+
+test('reloads cached transcript when a scan observes a newer external updatedAt', async (t) => {
+  const { cwd, storage, call } = await setup(t)
+  const nativeId = 'native-external-update'
+  const session = { session_id: `hermes-${nativeId}` }
+  const sessionFile = join(storage, `${nativeId}.json`)
+  const initialUpdates = [
+    sessionText('user_message_chunk', 'first question'),
+    sessionText('agent_message_chunk', 'first answer'),
+  ]
+  await writeFile(sessionFile, JSON.stringify({
+    info: { sessionId: nativeId, cwd, updatedAt: '2026-06-01T10:00:00.000Z' },
+    updates: initialUpdates,
+  }))
+
+  // Initial view loads s.content into memory and keeps an idle worker alive.
+  const before = await call('session.items', session)
+  assert.deepEqual(before.items.map((i) => i.text), ['first question', 'first answer'])
+  const beforeHistory = (await call('sessions.history', { since: new Date(0).toISOString() }))
+    .rows.find((r) => r.session_id === session.session_id)
+
+  // Simulate Hermes continuing the session externally (CLI/TUI/gateway), advancing updatedAt.
+  const externalUpdates = [
+    ...initialUpdates,
+    sessionText('user_message_chunk', 'external follow-up'),
+    sessionText('agent_message_chunk', 'external reply'),
+  ]
+  await writeFile(sessionFile, JSON.stringify({
+    info: { sessionId: nativeId, cwd, updatedAt: '2026-06-01T10:05:00.000Z' },
+    updates: externalUpdates,
+  }))
+
+  // A subsequent scan picks up the newer updatedAt and bumps rev.
+  const scanned = (await call('sessions.history', { since: new Date(0).toISOString() }))
+    .rows.find((r) => r.session_id === session.session_id)
+  assert.equal(scanned.updated_at, '2026-06-01T10:05:00.000Z')
+  assert.ok(scanned.rev > beforeHistory.rev, 'scan must bump rev when an already-loaded session advances externally')
+
+  // Reading items/cursor must reload the updated transcript instead of serving stale cached content.
+  const after = await call('session.items', session)
+  assert.notEqual(after.history, before.history)
+  assert.deepEqual(
+    after.items.map((i) => i.text),
+    ['first question', 'first answer', 'external follow-up', 'external reply'],
+  )
+  assert.equal(after.to_seq, 4)
+
+  // Another external update followed by a Persona send must also reload before appending the new prompt.
+  await writeFile(sessionFile, JSON.stringify({
+    info: { sessionId: nativeId, cwd, updatedAt: '2026-06-01T10:10:00.000Z' },
+    updates: [
+      ...externalUpdates,
+      sessionText('user_message_chunk', 'second external turn'),
+      sessionText('agent_message_chunk', 'second external reply'),
+    ],
+  }))
+  await call('sessions.history', { since: new Date(0).toISOString() })
+  await call('session.send', { ...session, text: 'from persona' })
+  await until(
+    'persona reply appended after reloaded external turn',
+    async () => (await call('session.items', session)).items.at(-1)?.text === 'echo: from persona',
+  )
+  assert.deepEqual(
+    (await call('session.items', session)).items.map((i) => i.text),
+    [
+      'first question', 'first answer',
+      'external follow-up', 'external reply',
+      'second external turn', 'second external reply',
+      'from persona', 'echo: from persona',
+    ],
+  )
+})
+
