@@ -137,3 +137,52 @@ test("stale and duplicate notification callbacks after stop, action, or replacem
   assert.equal(h3.ringer.size, 0);
   assert.deepEqual(h3.log.slice(afterReplace), ["close", "attention off", "focus", "send call_ring answer"]);
 });
+
+test("ring() cleans up notification and attention on startup errors, and stop/stopAll isolate throwing close()", () => {
+  // 1. If attention() throws, shown.close() must still run so the notification does not leak.
+  let closed1 = 0;
+  const r1 = new DesktopRinger({
+    notify: () => ({ close: () => { closed1++; } }),
+    attention: () => { throw new Error("attention failed"); },
+    showInactive: () => {},
+    focus: () => {},
+    send: () => {},
+  });
+  assert.throws(() => r1.ring(ring), /attention failed/);
+  assert.equal(closed1, 1);
+  assert.equal(r1.size, 0);
+
+  // 2. If showInactive() throws, both shown.close() and stopAttention() must run.
+  let closed2 = 0;
+  let stoppedAttention2 = 0;
+  const r2 = new DesktopRinger({
+    notify: () => ({ close: () => { closed2++; } }),
+    attention: () => () => { stoppedAttention2++; },
+    showInactive: () => { throw new Error("window destroyed"); },
+    focus: () => {},
+    send: () => {},
+  });
+  assert.throws(() => r2.ring(ring), /window destroyed/);
+  assert.equal(closed2, 1);
+  assert.equal(stoppedAttention2, 1);
+  assert.equal(r2.size, 0);
+
+  // 3. If shown.close() throws during stop() / stopAll(), attention must still stop, changed() must fire, and other rings must still stop.
+  let stoppedAttention3 = 0;
+  const changedSnapshots: string[][] = [];
+  const r3 = new DesktopRinger({
+    notify: () => ({ close: () => { throw new Error("notification already dismissed"); } }),
+    attention: () => () => { stoppedAttention3++; },
+    showInactive: () => {},
+    focus: () => {},
+    send: () => {},
+  }, rings => void changedSnapshots.push(rings.map(x => x.id)));
+
+  r3.ring(ring);
+  r3.ring({ ...ring, id: "call_two" });
+  changedSnapshots.length = 0;
+  assert.doesNotThrow(() => r3.stopAll());
+  assert.equal(r3.size, 0);
+  assert.equal(stoppedAttention3, 2, "stopAttention must run for every ring even when shown.close() throws");
+  assert.deepEqual(changedSnapshots.at(-1), [], "changed() must be notified with empty rings after teardown");
+});
