@@ -1,7 +1,9 @@
 package promisecheck
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
 	"slices"
@@ -9,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -55,9 +58,14 @@ func TestPromiseDetection(t *testing.T) {
 			"接下来你可以这样做：\n- 今天检查\n- 明天提交",
 			"后续安排建议你自行处理：\n- 今天检查\n- 明天提交",
 			"Next steps:\n- You should review today\n- You can submit tomorrow",
-			"建议你在18:30前提交。", "请您在18:30前上线。",
+			"请你帮我在18:30前提交。", "请您替我在18:30前上线。", "请您提醒我在18:30前交付。", "建议你在18:30前提交。", "请您在18:30前上线。",
 		}, 0, 0},
 		{"completed and reported", []string{
+			"我 18:00 检查了日志。", "我 10:15 确认过了。", "我在 18:00 前把结果确认了。",
+			"我 18:00 前检查了记录。", "18:00 前我们上线过一版，后来回滚了。", "我在18:00前确认过。",
+			"今天 10:15 我核查日志，未发现异常。", "今天 09:30 我提交修复。", "今天 14:00 我上线新版，目前健康。",
+			"随后我处理了两个问题：\n- 修复了配置\n- 重启了服务", "之后我做了两项排查：\n- 核对日志\n- 验证接口",
+			"下面我们按模块复盘一下故障原因：\n- 延迟\n- 超时", "后续我安排过两次：\n- 测试\n- 验收",
 			"我18:30前已上线。", "我在18:30前已接入。", "我在18:30前已完成提交。",
 			"我在18:30前提交了。", "我不会在18:30前提交。", "我在18:30前不提交。",
 			"用户说我会在18:30前提交。", "主管汇报：我在18:30前上线。", "> 我会在18:30前修完。",
@@ -72,6 +80,85 @@ func TestPromiseDetection(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDeliveryClauses(t *testing.T) {
+	for _, tc := range []struct {
+		reply string
+		want  []string
+	}{
+		{"我会在 18:00 前上线修复，本地验证已完成。", []string{"我会在 18:00 前上线修复"}},
+		{"我会在 18:00 前交付最终版，初稿已发出。", []string{"我会在 18:00 前交付最终版"}},
+		{"我会在 18:00 前接入，目前未接入。", []string{"我会在 18:00 前接入"}},
+		{"我会在18:30前提交，请您放心。", []string{"我会在18:30前提交"}},
+		{"今晚 20:00 前我来上线，你可以先休息。", []string{"今晚 20:00 前我来上线"}},
+		{"我 18:00 前提交了第一版，我会每天 09:00 核查。", []string{"我会每天 09:00 核查"}},
+		{"我 18:00 前上线了修复，晚点我会再看一下。", []string{"我会再看一下"}},
+		{"我会在18:00前交付；我会每天 09:00 核查。", []string{"我会在18:00前交付", "我会每天 09:00 核查"}},
+		{"请你帮我在18:30前提交，我会在19:00前复查。", []string{"我会在19:00前复查"}},
+	} {
+		if got := untrackedPromises(tc.reply); !slices.Equal(got, tc.want) {
+			t.Errorf("%q yielded %q, want %q", tc.reply, got, tc.want)
+		}
+	}
+}
+
+func TestTimedListPrecision(t *testing.T) {
+	for _, pair := range []string{
+		"预计 5-10 分钟\n- 2-3 小时", "第 1-2 步\n- 第 3-4 步", "HTTP 400-500\n- HTTP 200-300",
+		"2026-12-01 发布\n- 2026-12-02 结束", "13-02 检查\n- 01-32 提交", "第1点\n- 第2点",
+		"梳理这2点原因\n- 补充那3点说明", "24点处理\n- 25点交付",
+	} {
+		if got := listPromises("下一步安排：\n- " + pair); len(got) != 0 {
+			t.Errorf("facts counted as work: %q", got)
+		}
+	}
+	for _, excluded := range []string{"今天已上线第一阶段", "明天你可以自行验收", "今天已确认结果", "明天如果通过就提交", "主管计划明天交付"} {
+		reply := "修复排期：\n- " + excluded + "\n- 明天核查接口\n- 下一版上线修复"
+		if got := listPromises(reply); !slices.Equal(got, []string{"明天核查接口", "下一版上线修复"}) {
+			t.Fatalf("unexpected scheduled items: %q", got)
+		}
+		m, b, h := testModule(t, reply, promiseTestItems("task_plan", `{"tasks":[{},{}]}`, false), true)
+		m.Check(t.Context(), "box", "main")
+		if h.count() != 0 || len(b.Logs()) != 0 {
+			t.Fatal("excluded item inflated the coverage gap")
+		}
+	}
+	if len(listPromises("Next steps:\n- 12-01 Review\n- 12-02 Deliver")) != 2 {
+		t.Fatal("delivery dates lost")
+	}
+}
+
+func trackingCalls(todos int, schedules ...string) []proto.Item {
+	var items []proto.Item
+	add := func(tool, input string) {
+		pair := promiseTestItems(tool, input, false)
+		id := fmt.Sprint(len(items))
+		pair[0].ToolUseID, pair[1].ToolUseID = id, id
+		items = append(items, pair...)
+	}
+	for range todos {
+		add("todo_create", "{}")
+	}
+	for _, input := range schedules {
+		add("schedule_followup", input)
+	}
+	return items
+}
+
+func TestScheduleSpecificity(t *testing.T) {
+	for _, tc := range []struct{ reply, first, second string }{
+		{"I'll check the draft regularly. I'll review the summary daily.", `{"every":"24h"}`, `{"every":"2h"}`},
+		{"I'll check daily. I'll review daily at 18:00.", `{"cron":"0 18 * * *"}`, `{"cron":"0 9 * * *"}`},
+		{"I'll check regularly. I'll review daily.", `{"every":"24h"}`, `{"every":"2h","title":"I'll check regularly"}`},
+	} {
+		for _, items := range [][]proto.Item{trackingCalls(0, tc.first, tc.second), trackingCalls(0, tc.second, tc.first)} {
+			c := evaluateTurn(tc.reply, items)
+			if c.cadences != (coverage{2, 2}) || len(c.single) != 0 {
+				t.Errorf("failed to reserve both schedules for %q", tc.reply)
+			}
+		}
 	}
 }
 
@@ -134,6 +221,69 @@ func TestReminderRollback(t *testing.T) {
 	}
 }
 
+type cancellingHost struct {
+	*fakeHost
+	cancel context.CancelFunc
+}
+
+func (h cancellingHost) QueueReminder(ctx context.Context, _, _, _ string) error {
+	h.cancel()
+	return ctx.Err()
+}
+
+type cancellationStore struct {
+	*platformtest.MemStore
+}
+
+func (s cancellationStore) PutSetting(ctx context.Context, key string, value any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.MemStore.PutSetting(ctx, key, value)
+}
+
+func TestCancelledMixedReminder(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m, b, h := testModule(t, timedPlan+"\nI'll check daily.", nil, true)
+	store := cancellationStore{b.MemStore()}
+	b.SetStore(store)
+	m.host = cancellingHost{h, cancel}
+	m.Check(ctx, "box", "main")
+	raw, _ := store.Raw("assistant.promise_check_seen." + digest("box/main"))
+	if ctx.Err() == nil || string(raw) != "{}" || store.Puts() != 2 {
+		t.Fatal("cancelled admission failed to roll back both rules")
+	}
+	before := len(b.Logs())
+	retry := NewModule(b, h, m.ids)
+	for range 2 {
+		retry.Check(t.Context(), "box", "main")
+	}
+	logs := b.Logs()[before:]
+	if len(logs) != 2 || h.count() != 1 || h.queued[0] != prompts.RenderCadenceCheck(string(b.Lang(t.Context()))) {
+		t.Fatal("expected two diagnostics and one cadence notice")
+	}
+	for i, pattern := range []string{
+		`^promise_check session_role=main K=2 M=0 untracked_count=2 fingerprint_hash=[a-f0-9]{64} rule=list detections_total=1 untracked_total=2$`,
+		`^promise_check session_role=main K=1 M=0 untracked_count=1 fingerprint_hash=[a-f0-9]{64} rule=single_cadence detections_total=2 untracked_total=3$`,
+	} {
+		if !regexp.MustCompile(pattern).MatchString(logs[i]) {
+			t.Fatal("unexpected mixed diagnostic fields")
+		}
+	}
+}
+
+func TestCoveredListRemainsEligible(t *testing.T) {
+	m, b, h := testModule(t, timedPlan+"\nI'll check daily.", trackingCalls(2), true)
+	m.Check(t.Context(), "box", "main")
+	h.reply, h.items = timedPlan, nil
+	NewModule(b, h, m.ids).Check(t.Context(), "box", "main")
+	if h.count() != 2 || h.queued[0] != prompts.RenderCadenceCheck(string(b.Lang(t.Context()))) ||
+		h.queued[1] != prompts.RenderPromiseCheckReminder(string(b.Lang(t.Context()))) {
+		t.Fatal("cadence notice silenced a later uncovered list")
+	}
+}
+
 func TestReminderLoopGuard(t *testing.T) {
 	for _, lang := range []string{"en", "zh-Hans", "ja"} {
 		for _, text := range []string{prompts.RenderPromiseCheckReminder(lang), prompts.RenderCadenceCheck(lang)} {
@@ -159,6 +309,30 @@ func TestLaterCoverageAndSpacePrivacy(t *testing.T) {
 	}
 	defer d.Close()
 	store := repositorystore.New(d)
+	for _, tc := range []struct {
+		session, extra, label, rule string
+		todos                       int
+	}{
+		{"missing-item", "", "follow-up", "list", 1},
+		{"missing-schedule", " I'll review metrics daily.", "daily check", "single_cadence", 2},
+	} {
+		t.Run(tc.session, func(t *testing.T) {
+			reply := timedPlan + "\nI'll check logs daily." + tc.extra
+			initial, b, h := testModule(t, reply, trackingCalls(tc.todos, `{"every":"24h"}`), true)
+			b.SetStore(store)
+			b.SetSessions("box", proto.Session{MachineID: "box", SessionID: tc.session, Assistant: true, Status: proto.StatusDone})
+			for range 2 {
+				NewModule(b, h, initial.ids).Check(ctx, "box", tc.session)
+			}
+			n, _, labels, err := store.PromiseReceipts(ctx, digest("box/"+tc.session))
+			if err != nil || n != 1 || !slices.Equal(labels, []string{tc.label}) || h.count() != 1 {
+				t.Fatalf("expected one pending receipt and one notice, got %d %v %d %v", n, labels, h.count(), err)
+			}
+			if logs := b.Logs(); len(logs) != 1 || !strings.Contains(logs[0], "K=2 M=1 untracked_count=1 ") || !strings.Contains(logs[0], "rule="+tc.rule+" ") {
+				t.Fatal("one schedule covered multiple promises")
+			}
+		})
+	}
 	t.Run("later write", func(t *testing.T) {
 		for session, title := range map[string]string{"exact": "I'll review the summary", "category": "Summary"} {
 			initial, b, h := testModule(t, ordinaryPair, promiseTestItems("todo_create", "{}", false), true)

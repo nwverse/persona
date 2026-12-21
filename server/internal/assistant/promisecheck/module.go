@@ -109,6 +109,9 @@ func (m *Module) Check(ctx context.Context, machine, session string) {
 	list := unseen(check.list, seen)
 	single := unseen(check.single, seen)
 	gap := min(len(list), max(0, len(check.list)-check.recorded))
+	if gap == 0 {
+		list = nil
+	}
 	role := "main"
 	if gap+len(single) > 0 {
 		if seat, ok := m.seats.ActiveSupervisor(ctx, session); ok {
