@@ -166,7 +166,11 @@ func TestModelGroupSettingsBatch(t *testing.T) {
 				wantText = "commit failed"
 				st.beforeCommit = func() error { return errors.New("commit failed") }
 			}
-			answerCard(t, ctx, s, card.ID, true)
+			if scenario == "concurrent edit" {
+				answerCardExpectEnded(t, ctx, s, card.ID, true)
+			} else {
+				answerCard(t, ctx, s, card.ID, true)
+			}
 			if got := toolResultText(<-done); !strings.Contains(got, wantText) || st.commits != 1 {
 				t.Fatalf("commit calls=%d result=%s", st.commits, got)
 			}
