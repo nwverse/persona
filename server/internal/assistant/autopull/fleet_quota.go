@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -81,11 +82,29 @@ func (qSnap *QuotaSnapshot) LeaderTarget(ctx context.Context, mc *models.Compone
 }
 
 func (qSnap *QuotaSnapshot) CheckTask(ctx context.Context, mc *models.Component, machine, launcher, tier, model, runtime string, dirPick models.ModelPick, targetLauncher string) (bool, *assistantwire.SelfCheckAutopullQuotaLimitDetail) {
-	if qSnap.Empty() {
-		return false, nil
-	}
+	// Autopull starts background routines. A declared guardrail is checked even when the health snapshot is empty;
+	// this is the same source-bound decision the dispatcher uses, not a second quota policy.
+	ctx = models.WithGuardrailWorkload(ctx, quotaroute.WorkloadBackgroundRoutine)
 	if launcher == "" && strings.TrimSpace(tier) != "" {
 		if cands := mc.TierCandidatesFor(ctx, tier); len(cands) > 0 {
+			var earliest *assistantwire.SelfCheckAutopullQuotaLimitDetail
+			allBlocked := true
+			for _, c := range cands {
+				detail := autopullGuardrailBlock(ctx, mc, machine, c.Launcher, c.Model)
+				if detail == nil {
+					allBlocked = false
+					continue
+				}
+				if earliest == nil || detail.ResetAt.Before(earliest.ResetAt) {
+					earliest = detail
+				}
+			}
+			if allBlocked && earliest != nil {
+				return true, earliest
+			}
+			if qSnap.Empty() {
+				return false, nil
+			}
 			targets := make([]QuotaTarget, 0, len(cands))
 			for _, c := range cands {
 				targets = append(targets, qSnap.Target(ctx, mc, machine, c.Launcher, c.Model, c.Runtime, ""))
@@ -97,5 +116,23 @@ func (qSnap *QuotaSnapshot) CheckTask(ctx context.Context, mc *models.Component,
 	if model == "" && (launcher == "" || launcher == dirPick.Launcher) {
 		model = dirPick.Model
 	}
+	if target := cmp.Or(targetLauncher, launcher); target != "" {
+		if detail := autopullGuardrailBlock(ctx, mc, machine, target, model); detail != nil {
+			return true, detail
+		}
+	}
+	if qSnap.Empty() {
+		return false, nil
+	}
 	return qSnap.Check(qSnap.Target(ctx, mc, machine, targetLauncher, model, runtime, ""))
+}
+
+// autopullGuardrailBlock reuses TaskGuardrailBlock and maps it to the existing silent quota-limit self-check
+// detail. It never records a launcher health failure or pushes a notification card.
+func autopullGuardrailBlock(ctx context.Context, mc *models.Component, machine, launcher, model string) *assistantwire.SelfCheckAutopullQuotaLimitDetail {
+	pick := mc.TaskGuardrailBlock(ctx, machine, launcher, model)
+	if pick == nil {
+		return nil
+	}
+	return &assistantwire.SelfCheckAutopullQuotaLimitDetail{Launcher: launcher, Model: model, ResetAt: pick.GuardrailRetryAt()}
 }

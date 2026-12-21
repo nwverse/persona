@@ -498,8 +498,19 @@ func (a *launcherAvailability) taskQuotaCheck(ctx context.Context, launcher, mod
 // CheckResolvedTaskQuota checks execution overrides against the actual launcher and keeps role metadata for dispatch.
 func (s *Component) CheckResolvedTaskQuota(ctx context.Context, resolved assistantwire.ResolvedLaunchWire, pick *TierPick) *TierPick {
 	launcher := cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
-	if launcher == "" || (pick != nil && !pick.Bypass) {
+	if launcher == "" {
 		return pick
+	}
+	if pick != nil {
+		if pick.workload != "" {
+			ctx = WithGuardrailWorkload(ctx, pick.workload)
+		}
+		if !pick.Bypass {
+			// A tier pick was evaluated before its model was resolved and again for its selected candidate. This
+			// final check covers continuation and explicit execution paths without repeating ordinary quota work.
+			pick.absorbGuardrailBlock(s.TaskGuardrailBlock(ctx, string(resolved.Machine), launcher, resolved.EffectiveModel()))
+			return pick
+		}
 	}
 	block := s.TaskQuotaBlock(ctx, string(resolved.Machine), launcher, resolved.EffectiveModel())
 	if pick == nil {
@@ -514,6 +525,9 @@ func (s *Component) CheckResolvedTaskQuota(ctx context.Context, resolved assista
 // TaskQuotaBlock checks an explicit or relocated start after its effective model is resolved.
 func (s *Component) TaskQuotaBlock(ctx context.Context, machine, launcher, model string) *TierPick {
 	a := s.dispatchAvailability(ctx, machine, true)
+	if block := s.guardrailBlockAt(ctx, a.now, machine, launcher, model); block != nil {
+		return block
+	}
 	if len(a.accounts()) == 0 {
 		return nil
 	}

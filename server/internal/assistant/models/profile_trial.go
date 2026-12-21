@@ -229,7 +229,7 @@ func (s *Component) ModelProfileCandidates(ctx context.Context, id string, machi
 		// would add (routing.auto says which rows they are).
 		auto := map[int]string{}
 		if cfg.Mode() == quotaroute.ModeOn {
-			for _, a := range s.autoQuotaCandidates(ctx, cfg, t.QuotaClassFor(tierName), t.Policy(), machine, list, avail.now) {
+			for _, a := range s.autoQuotaCandidates(ctx, cfg, t.QuotaClassFor(tierName), t.Policy(), machine, quotaroute.WorkloadInteractiveMain, list, avail.now) {
 				auto[len(list)] = a.pool
 				list = append(list, TierCandidate{Launcher: a.launcher})
 			}

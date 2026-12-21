@@ -759,6 +759,12 @@ func HealthBlockedLauncher(err error) string {
 
 // ResolveLaunch is the single unified server-side pipeline: draftFrom<entry> -> launch.Resolve -> ResolvedLaunchWire.
 func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
+	if strings.TrimSpace(req.EntryPoint) == "" && req.DraftFn != nil {
+		if draft, fail := kitoutcome.Unpack(req.DraftFn(req.Draft)); fail == nil {
+			req.EntryPoint = entryPointOfDraft(draft)
+		}
+	}
+	ctx = withEntryPoint(ctx, req.EntryPoint)
 	noSelection := !hasLaunchSelection(req.Draft.Launcher, req.Draft.Runtime, req.Draft.Channel)
 	allowTierEffortFallback := req.TaskDispatch && noSelection &&
 		strings.TrimSpace(req.Draft.Model) == "" && strings.TrimSpace(req.Draft.Effort) == ""
