@@ -24,6 +24,7 @@ registerHooks({
  load(url,context,next){
   if(url.startsWith('ability-test:'))return {format:'module',shortCircuit:true,source:`const s=globalThis.__personaAbilityTest;
    export const phoneTextSize={attach(){},refresh(scale){s.fontScale=scale;},detach(){}};
+   export const parseDebugMockHubLaunch=params=>params.mockHubUrl ? {appearance:params.mode,language:params.locale} : undefined;
    export const phonePasswordLogin={receive(uri){if(!s.expectPasswordReturn || uri!==s.expectPasswordReturn)return false;s.receivedPasswordReturn=uri;return true;}};
    export const AbilityConstant={MemoryLevel:{MEMORY_LEVEL_MODERATE:0,MEMORY_LEVEL_LOW:1,MEMORY_LEVEL_CRITICAL:2}},ConfigurationConstant={ColorMode:{COLOR_MODE_LIGHT:1,COLOR_MODE_DARK:2,COLOR_MODE_NOT_SET:0}},Want={},common={};
    export const appMemoryOptimizer={async evictFilePages(files){s.evictedPages=(s.evictedPages||[]).concat(files);},async evictModuleFilePages(modules){s.evictedModules=(s.evictedModules||[]).concat(modules);}};
@@ -91,7 +92,8 @@ registerHooks({
    export const nativeFloatWindow={bindAbilityContext(){},bindWindowStage(){},unbindWindowStage(){},setRestoreActionHandler(){},updatePulseSummary(){},syncFromModel(){},async focusMainWindow(){},async closeAllSubWindows(){},async forgetProfile(){},async shutdown(){s.floatWindowShutdowns=(s.floatWindowShutdowns||0)+1;}};
    export const AgentViewCore={fallback:null};export function nativeAgentViews(input){return input;}export function clearAgentListSortCaches(){}
    export const ClientModel={registerForgetHook(fn){s.forgetHooks=s.forgetHooks||[];s.forgetHooks.push(fn);s.forgetHook=async(id,ctx)=>{for(const h of s.forgetHooks)await h(id,ctx);};},registerStatusHook(fn){s.statusHooks=s.statusHooks||[];s.statusHooks.push(fn);s.statusHook=(p,w,ctx)=>{for(const h of s.statusHooks)h(p,w,ctx);};},registerMemoryTrimHook(fn){s.memoryTrimHooks=s.memoryTrimHooks||[];s.memoryTrimHooks.push(fn);},registerModelSyncHook(fn){s.modelSyncHooks=s.modelSyncHooks||[];s.modelSyncHooks.push(fn);s.notifyModelSyncHooks=()=>{for(const h of s.modelSyncHooks)h(client,{});};}};
-   export const client={get ready(){return s.ready;},set ready(value){s.ready=value;},get connected(){return !!s.connected;},set connected(value){s.connected=value;},appearance:0,get language(){return s.language;},announceLanguage(){s.localeAnnouncements++;},error:'',demo:false,get profile(){return s.profile||{id:'',manager:''};},get profiles(){return s.profiles||[];},initialize:()=>s.init,activateForeground(){s.activated++;},async foregrounded(){s.foregrounded++;},async background(){s.background++;},suspendBackgroundTransport(){},async shutdown(){s.background++;},async openNotification(target){s.notifications.push(target);},openXiaoYiRoute(route){s.xiaoYiRoutes.push(route);},receiveShareHandoff(env){s.shareHandoffs=(s.shareHandoffs||[]);s.shareHandoffs.push(env);return true;},async reconcileWrites(){},queueContinuation(){},setPushRouteRegistered(){},handleNetworkResilienceEvent(){},trimMemory(level){s.trimmedMemory=(s.trimmedMemory||[]);s.trimmedMemory.push(level);}};
+   export const client={connectDebugMockHub:(_context,spec)=>spec,closeDebugMockHub(){s.mockClosed=true;},
+    get ready(){return s.ready;},set ready(value){s.ready=value;},get connected(){return !!s.connected;},set connected(value){s.connected=value;},appearance:0,get language(){return s.language;},announceLanguage(){s.localeAnnouncements++;},error:'',demo:false,get profile(){return s.profile||{id:'',manager:''};},get profiles(){return s.profiles||[];},initialize:()=>s.init,activateForeground(){s.activated++;},async foregrounded(){s.foregrounded++;},async background(){s.background++;},suspendBackgroundTransport(){},async shutdown(){s.background++;},async openNotification(target){s.notifications.push(target);},openXiaoYiRoute(route){s.xiaoYiRoutes.push(route);},receiveShareHandoff(env){s.shareHandoffs=(s.shareHandoffs||[]);s.shareHandoffs.push(env);return true;},async reconcileWrites(){},queueContinuation(){},setPushRouteRegistered(){},handleNetworkResilienceEvent(){},trimMemory(level){s.trimmedMemory=(s.trimmedMemory||[]);s.trimmedMemory.push(level);}};
   `};
   if(url.endsWith('.ets')||url.endsWith('.ts'))return {format:'module',shortCircuit:true,source:stripTypeScriptTypes(readFileSync(new URL(url),'utf8').replace(/@ObservedV2\s*/g,'').replace(/@Trace\s+/g,''))};
   return next(url,context);
@@ -100,6 +102,35 @@ registerHooks({
 const {default:EntryAbility}=await import('../entry/src/main/ets/entryability/EntryAbility.ets');
 const turn=()=>new Promise(resolve=>setTimeout(resolve,0));
 function reset(){Object.assign(state,{ready:true,connected:false,profile:{id:'',manager:''},profiles:[],stopCalls:[],toastErrors:[],stopFailure:null,foregrounded:0,background:0,activated:0,recordingStops:0,dictationStops:0,lookUnbinds:0,localeAnnouncements:0,language:'default',notifications:[],xiaoYiRoutes:[],scheduledSuggestions:[],suggestionsScheduleReset:0,harmonyShareSuspended:0,harmonyShareResumed:0,harmonyShareUnregistered:0,forgetHooks:[],statusHooks:[],modelSyncHooks:[],query:Promise.resolve(),init:Promise.resolve()});}
+test('fresh mock Wants replace the window without stale callbacks or paired startup taking it back', async () => {
+ for (const coldMock of [false, true]) {
+  reset(); state.mockClosed = false;
+  let release; state.init = new Promise(resolve => release = resolve);
+  const ability = new EntryAbility(), loads = [], colors = [], locales = [];
+  ability.context.getApplicationContext = () => ({ setColorMode: mode => colors.push(mode) });
+  ability.context.resourceManager = { getOverrideConfiguration: () => ({}),
+   getOverrideResourceManager(config) { locales.push(config.locale); return this; } };
+  const want = (mode, locale) => ({ parameters: { mockHubUrl: 'http://127.0.0.1:18088', mode, locale } });
+  const light = want(1, 'en-US');
+  ability.onCreate(coldMock ? light : {}, {});
+  ability.onWindowStageCreate({ getMainWindowSync() {}, loadContent(page, done) { loads.push(done); } });
+  if (!coldMock) ability.onNewWant(light, {});
+  ability.onNewWant(want(2, 'zh-CN'), {});
+  assert.deepEqual(locales, ['en-US', 'zh-CN']);
+  for (const done of loads.reverse()) done({ code: 0 });
+  release(); await turn();
+  assert.deepEqual(colors, [2]);
+  const count = loads.length;
+  ability.onNewWant({ action: 'persona.notification.OPEN', parameters: { session: 'normal' } }, {});
+  await turn();
+  assert.equal(state.mockClosed, true);
+  assert.equal(loads.length, count + 1);
+  assert.equal(colors.at(-1), 0);
+  assert.deepEqual(state.notifications, [{ session: 'normal' }]);
+  ability.onDestroy();
+ }
+});
+
 test('a foreground permission query cannot reopen a connection after background or destroy',async()=>{
  for(const stop of ['onBackground','onDestroy']){
   reset();let release;state.query=new Promise(resolve=>release=resolve);const ability=new EntryAbility();ability.onForeground();ability[stop]();release();await turn();

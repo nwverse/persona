@@ -35,6 +35,7 @@ import { activeRecordingsStore } from '../models/ActiveRecordingsStore';
 import { toastCenter } from '../models/ToastCenter';
 import { NativeRecording } from '../platform/NativeRecording';
 import { HttpFailure, HubTransport } from '../platform/HubTransport';
+import { parseDebugMockHubLaunch } from '../platform/DebugMockHubLaunch';
 import {
   meetingGuardEndFailureKey,
   meetingGuardOpenRouteJson,
@@ -120,6 +121,42 @@ export default class EntryAbility extends UIAbility {
   private lastColdStartMs: number = 0;
   private unsubscribeNet: (() => void) | undefined;
   private unsubscribeTaskCancel: (() => void) | undefined;
+  private stage: window.WindowStage | undefined;
+  private mockWindow: ClientModel | undefined;
+  private normalStarted: boolean = false;
+
+  private launchMockHub(want: Want): boolean {
+    if (!want.parameters?.['mockHubUrl']) return false;
+    const spec = parseDebugMockHubLaunch(want.parameters);
+    if (!spec) return false;
+    try {
+      this.mockWindow = client.connectDebugMockHub(this.context, spec);
+    } catch (_) { return false; }
+    this.lifecycle++;
+    this.shareGeneration++;
+    this.visible = false;
+    nativeEnvironment.update(this.context.config);
+    // Override only this window's strings, not the user's saved app language.
+    const resources = this.context.resourceManager;
+    const config = resources.getOverrideConfiguration();
+    if (spec.language) config.locale = spec.language;
+    Strings.bind(spec.language ? resources.getOverrideResourceManager(config) : resources);
+    Strings.refresh();
+    // Recreate navigation and feed owners too: two runs may serve different data at the same URL.
+    if (this.stage) this.loadIndex(this.stage);
+    return true;
+  }
+
+  private loadIndex(stage: window.WindowStage): void {
+    this.stage = stage;
+    const model = this.mockWindow;
+    stage.loadContent('pages/Index', (error) => {
+      if (this.destroyed || model !== this.mockWindow) return;
+      if (error.code) { (model || client).error = 'failed'; return; }
+      if (model) this.applyAppearance(model);
+    });
+  }
+
   coldStartElapsedMs(): number { return this.lastColdStartMs; }
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     // Sessions from an older manager get their five-phase view from the shared core (#15397).
@@ -135,6 +172,11 @@ export default class EntryAbility extends UIAbility {
     if (typeof ClientModel.registerActivePaneCountProvider === 'function') {
       ClientModel.registerActivePaneCountProvider((): number => nativeEnvironment.activePaneCount);
     }
+    if (this.launchMockHub(want)) return;
+    this.startNormal(want, launchParam);
+  }
+  private startNormal(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    this.normalStarted = true;
     nativeBackgroundContinuity.initialize(this.context);
     this.unsubscribeTaskCancel = nativeBackgroundContinuity.onTaskCancelled((_reason: number, activeKinds: ContinuousTaskKind[]): void => {
       if (activeKinds.includes('audio_recording')) {
@@ -239,6 +281,7 @@ export default class EntryAbility extends UIAbility {
       }
     }
     client.initialize(this.context).then(() => {
+      if (this.destroyed || this.mockWindow) return;
       if (client.bootstrapMetrics) {
         this.lastColdStartMs = client.bootstrapMetrics.totalMs;
       }
@@ -257,8 +300,7 @@ export default class EntryAbility extends UIAbility {
       nativeFloatWindow.syncFromModel(client);
       this.syncFloatWindowPulse(client);
       if (!this.visible) return;
-      this.context.getApplicationContext().setColorMode(client.appearance === 1 ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
-        client.appearance === 2 ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+      this.applyAppearance(client);
       this.dispatchNotification();
       this.dispatchMeetingGuardEnd();
       this.dispatchXiaoYiRoute();
@@ -368,7 +410,28 @@ export default class EntryAbility extends UIAbility {
       client.queueContinuation(params['personaContinuation']);
     }
   }
+  private closeMockWindow(): void {
+    client.closeDebugMockHub();
+    this.mockWindow = undefined;
+    Strings.bind(this.context.resourceManager);
+    Strings.refresh();
+    this.applyAppearance(client);
+  }
+  private applyAppearance(model: ClientModel): void {
+    this.context.getApplicationContext().setColorMode(model.appearance === 1 ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
+      model.appearance === 2 ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+  }
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    if (this.launchMockHub(want)) return;
+    if (this.mockWindow) {
+      if (want.parameters?.['mockHubUrl'] !== undefined) return;
+      this.closeMockWindow();
+      this.visible = true;
+      const cold = !this.normalStarted;
+      if (cold) this.startNormal(want, launchParam);
+      if (this.stage) this.loadIndex(this.stage);
+      if (cold) return;
+    }
     nativeEnvironment.update(this.context.config);
     this.receiveWant(want);
     this.receiveContinuation(want, launchParam);
@@ -422,7 +485,7 @@ export default class EntryAbility extends UIAbility {
   onWindowStageRestore(stage: window.WindowStage): void {
     nativeEnvironment.bindWindow(stage.getMainWindowSync());
     nativeFloatWindow.bindWindowStage(stage, this.context);
-    stage.loadContent('pages/Index', (error) => { if (error.code) client.error = 'failed'; });
+    this.loadIndex(stage);
   }
   onConfigurationUpdate(_configuration: Configuration): void {
     phoneTextSize.refresh(_configuration.fontSizeScale || 0);
@@ -535,7 +598,7 @@ export default class EntryAbility extends UIAbility {
   onWindowStageCreate(stage: window.WindowStage): void {
     nativeEnvironment.bindWindow(stage.getMainWindowSync());
     nativeFloatWindow.bindWindowStage(stage, this.context);
-    stage.loadContent('pages/Index', (error) => { if (error.code) client.error = 'failed'; });
+    this.loadIndex(stage);
   }
   private syncFloatWindowPulse(model: ClientModel): void {
     const dirRows = model.directoryReady && Array.isArray(model.directorySessions) ? model.directorySessions : [];
@@ -747,11 +810,13 @@ export default class EntryAbility extends UIAbility {
     );
   }
   onWindowStageDestroy(): void {
+    this.stage = undefined;
     nativeFloatWindow.closeAllSubWindows().catch(() => {});
     nativeFloatWindow.unbindWindowStage();
     nativeEnvironment.unbindWindow();
   }
   onBackground(): void {
+    if (this.mockWindow) { nativeEnvironment.foreground = false; return; }
     clipboardOfferWatcher.onBackground();
     documentScanBridge.cancelActive();
     nativeEnvironment.foreground = false;
@@ -781,6 +846,7 @@ export default class EntryAbility extends UIAbility {
     }).catch(() => {});
   }
   onForeground(): void {
+    if (this.mockWindow) { nativeEnvironment.foreground = true; return; }
     phoneTextSize.refresh(this.context.config.fontSizeScale || 0);
     nativeHandPreference.onForeground();
     nativeHarmonyShare.resume();
@@ -808,6 +874,7 @@ export default class EntryAbility extends UIAbility {
   }
   onDestroy(): void {
     this.destroyed = true;
+    if (this.mockWindow) this.closeMockWindow();
     this.shareGeneration++;
     if (this.unsubscribeNet) { this.unsubscribeNet(); this.unsubscribeNet = undefined; }
     if (this.unsubscribeTaskCancel) { this.unsubscribeTaskCancel(); this.unsubscribeTaskCancel = undefined; }

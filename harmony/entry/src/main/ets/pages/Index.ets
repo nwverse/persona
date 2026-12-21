@@ -276,11 +276,11 @@ const forwardRestingDetent = '56.875%';
 @Entry
 @ComponentV2
 struct Index {
-  @Local model: ClientModel = client;
+  @Local model: ClientModel = client.windowModel();
   @Local look: DeviceLook = deviceLook;
   @Local private sessionReviewMenu: SessionReviewMenuState = new SessionReviewMenuState();
   @Local private settingsV2Store: SettingsV2StateStore = settingsV2StateStore;
-  @Local detailModel: ClientModel = client;
+  @Local detailModel: ClientModel = client.windowModel();
   @Local chatReady: boolean = true;
   @Local detailRoute: string = '';
   @Local detailSelection: string = '';
@@ -432,7 +432,7 @@ struct Index {
   @Local newTask: string = '';
   @Local agentTabName: string = '';
   @Local creatingAgent: boolean = false;
-  @Local agentModel: ClientModel = client;
+  @Local agentModel: ClientModel = client.windowModel();
   @Local agentTodo: ResourceRow | undefined = undefined;
   private agentFormRevision: number = 0;
   @Local launcher: string = '';

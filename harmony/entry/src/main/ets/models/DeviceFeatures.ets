@@ -1731,7 +1731,7 @@ export class DeviceFeatures {
     const model = this.model;
     if (!model) return;
     const scope = model.scope();
-    if (!model.connected || model.demo || scope !== this.scopeKey) {
+    if (!model.connected || model.demo || model.profile?.debugMock || scope !== this.scopeKey) {
       this.status = 'offline'; this.toolCount = 0; return;
     }
     let transport: HubTransport;

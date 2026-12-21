@@ -17,7 +17,9 @@ export class LocalStore {
   private static epochs: Map<string, Map<string, number>> = new Map();
   private store: relationalStore.RdbStore | undefined;
   private readonly name: string;
-  constructor(name: string = 'persona.db') {
+  private readonly persist: boolean;
+  constructor(name: string = 'persona.db', persist: boolean = true) {
+    this.persist = persist;
     if (!/^[a-zA-Z0-9_-]+\.db$/.test(name) || name.length > 96) throw new Error('invalid_store_name');
     this.name = name;
   }
@@ -39,7 +41,9 @@ export class LocalStore {
   revision(key: string): number { return this.keyEpoch(key); }
   accepts(key: string, revision: number): boolean { return revision === this.keyEpoch(key) && !this.retiredKey(key); }
   async open(context: common.Context): Promise<void> {
-    this.store = await relationalStore.getRdbStore(context, { name: this.name, securityLevel: relationalStore.SecurityLevel.S3 });
+    this.store = await relationalStore.getRdbStore(context, {
+      name: this.name, securityLevel: relationalStore.SecurityLevel.S3, persist: this.persist
+    });
     await this.store.executeSql('CREATE TABLE IF NOT EXISTS client_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
   }
   async get(key: string): Promise<string> {
@@ -148,5 +152,15 @@ export class LocalStore {
       for (const key of keys) await store.executeSql('DELETE FROM client_state WHERE key = ?', [key]);
     });
   }
-  async close(): Promise<void> { await this.pendingWrites(); if (this.store) { await this.store.close(); this.store = undefined; } }
+  async close(): Promise<void> {
+    await this.pendingWrites();
+    const store = this.store;
+    this.store = undefined;
+    if (!this.persist) {
+      LocalStore.writes.delete(this.name);
+      LocalStore.epochs.delete(this.name);
+      LocalStore.retired.delete(this.name);
+    }
+    if (store) await store.close();
+  }
 }

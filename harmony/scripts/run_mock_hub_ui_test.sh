@@ -1,6 +1,7 @@
 #!/bin/bash
 # Run the prebuilt debug HAPs on one otherwise idle DevEco emulator.
-# MOCK_ENV='MOCK_TASKS=1 MOCK_PLAN_UNVERIFIED=1' AA_TEST_ARGS='-s mockHubSmoke 1' ./run_mock_hub_ui_test.sh
+# MOCK_ENV='MOCK_TASKS=1 MOCK_PLAN_UNVERIFIED=1' AA_TEST_ARGS='-s mockHubSuite planOwnerConfirm' ./run_mock_hub_ui_test.sh
+# Add PULL_SHOTS_DIR=<new directory> to save the screenshots reported by the selected suite.
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -8,8 +9,8 @@ export LC_ALL=C
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 for arg in "$@"; do
   case "$arg" in
-    MOCK_HUB_PORT=*|HDC_PORT=*|DEVICE_NAME=*|MOCK_ENV=*|AA_TEST_ARGS=*|HAP_ROOT=*) export "$arg" ;;
-    *) fail 'Expected a MOCK_HUB_PORT, HDC_PORT, DEVICE_NAME, MOCK_ENV, AA_TEST_ARGS or HAP_ROOT assignment' ;;
+    MOCK_HUB_PORT=*|HDC_PORT=*|DEVICE_NAME=*|MOCK_ENV=*|AA_TEST_ARGS=*|HAP_ROOT=*|PULL_SHOTS_DIR=*) export "$arg" ;;
+    *) fail 'Expected a MOCK_HUB_PORT, HDC_PORT, DEVICE_NAME, MOCK_ENV, AA_TEST_ARGS, HAP_ROOT or PULL_SHOTS_DIR assignment' ;;
   esac
 done
 
@@ -241,7 +242,8 @@ done
 # Only retry an interrupted run; never replace a completed failing report with a pass.
 test_status=0
 python3 -I - "$TARGET" "$BUNDLE" "$AA_TEST_ARGS" "$BASE_URL" <<'PY' || test_status=$?
-import re, shlex, subprocess, sys
+import os, re, shlex, subprocess, sys
+from pathlib import Path
 target, bundle, args, url = sys.argv[1:]
 shell = ['hdc', '-t', target, 'shell']
 command = ['aa', 'test', '-b', bundle, '-m', 'entry_test', '-s', 'unittest', 'OpenHarmonyTestRunner',
@@ -262,6 +264,22 @@ for attempt in range(2):
             or re.search(r'(?:Failure|Error):\s*[1-9]', report)):
         sys.exit('Hypium did not report a clean pass')
     print('OHOS_REPORT_RESULT:', ', '.join(re.findall(r'(?:Tests run|Failure|Error|Pass|Ignore):\s*\d+', report)))
+    # Only forward the harness's sandbox filenames, never raw aa output or launch arguments.
+    shots = sorted(set(re.findall(r'SHOT:files/([a-z0-9_]+\.png)\b', result.stdout)))
+    dest = os.environ.get('PULL_SHOTS_DIR')
+    if dest and not shots:
+        sys.exit('No screenshots reported by the selected suite')
+    for name in shots:
+        print('SHOT:files/' + name)
+        if dest:
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            path = Path(dest).resolve() / name
+            if path.exists() or path.is_symlink():
+                sys.exit('Refusing to overwrite ' + name)
+            subprocess.run(['hdc', '-t', target, 'file', 'recv', '-b', bundle, 'files/' + name, str(path)],
+                           check=True, timeout=20, stdout=subprocess.DEVNULL)
+            if not path.is_file() or path.stat().st_size == 0:
+                sys.exit('Failed to pull ' + name)
     break
 else:
     sys.exit('aa test timed out or returned no Hypium report after two attempts')
