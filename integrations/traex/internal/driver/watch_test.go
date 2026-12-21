@@ -161,3 +161,123 @@ func TestSyncDiskEmitsCompleteItemsBeforePartialTrailingLine(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncDiskResetsCursorAfterRolloutTruncationOrRewrite(t *testing.T) {
+	home := t.TempDir()
+	sockDir, err := os.MkdirTemp("/tmp", "traex-watch-trunc-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	node := fakenode.Start(t, fakenode.Options{Dir: sockDir})
+
+	id := "22222222-3333-4444-8555-666666666666"
+	day := filepath.Join(home, "sessions", "2026", "12", "21")
+	if err := os.MkdirAll(day, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rolloutPath := filepath.Join(day, "rollout-2026-12-21T10-00-00-"+id+".jsonl")
+	seedLine1 := `{"timestamp":"2026-12-21T10:00:01Z","type":"response_item","payload":{"type":"message","id":"seed-1","role":"user","content":[{"type":"input_text","text":"initial prompt"}]}}` + "\n"
+	seedLine2 := `{"timestamp":"2026-12-21T10:00:02Z","type":"response_item","payload":{"type":"message","id":"seed-2","role":"assistant","content":[{"type":"output_text","text":"a long historical reply that makes the original rollout substantially larger than the compacted rewrite that replaces it later"}]}}` + "\n"
+	initial := metaLine(id) + "\n" + seedLine1 + seedLine2
+	if err := os.WriteFile(rolloutPath, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := New(Config{
+		Home:         home,
+		SocketPath:   node.SocketPath,
+		PollInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = d.Close()
+	})
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	readyCtx, readyCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer readyCancel()
+	if _, err := d.WaitReady(readyCtx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	st := d.stateFor(id)
+	d.mu.Lock()
+	st.AppThread = id
+	d.mu.Unlock()
+
+	// Seed baseline cursor at end of initial rollout.
+	d.syncDisk(st, id, id)
+	d.mu.Lock()
+	initialCursor := st.cursor
+	d.mu.Unlock()
+	if initialCursor != int64(len(initial)) {
+		t.Fatalf("seeded cursor = %d, want %d", initialCursor, len(initial))
+	}
+
+	// Simulate compaction/rewrite: the rollout is rewritten shorter than the
+	// old cursor, retaining seed-1 and adding a new item rewritten-3.
+	rewrittenLine := `{"timestamp":"2026-12-21T10:05:00Z","type":"response_item","payload":{"type":"message","id":"rewritten-3","role":"assistant","content":[{"type":"output_text","text":"post-compaction reply"}]}}` + "\n"
+	compacted := metaLine(id) + "\n" + seedLine1 + rewrittenLine
+	if int64(len(compacted)) >= initialCursor {
+		t.Fatalf("test setup error: compacted len %d must be < initialCursor %d", len(compacted), initialCursor)
+	}
+	if err := os.WriteFile(rolloutPath, []byte(compacted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d.syncDisk(st, id, id)
+	d.mu.Lock()
+	cursorAfterRewrite := st.cursor
+	d.mu.Unlock()
+	if cursorAfterRewrite != int64(len(compacted)) {
+		t.Fatalf("cursor stuck at %d after rollout shrank to %d", cursorAfterRewrite, len(compacted))
+	}
+
+	// Append a follow-up item after rewrite and verify tailing resumes cleanly.
+	followupLine := `{"timestamp":"2026-12-21T10:06:00Z","type":"response_item","payload":{"type":"message","id":"followup-4","role":"user","content":[{"type":"input_text","text":"follow-up"}]}}` + "\n"
+	f, err := os.OpenFile(rolloutPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(followupLine); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d.syncDisk(st, id, id)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer waitCancel()
+	if err := node.Call(waitCtx, "session.list", map[string]any{}, nil); err != nil {
+		t.Fatalf("flush RPC: %v", err)
+	}
+
+	var pushedIDs []string
+	for _, ev := range node.EventsNamed("session.items") {
+		var batch runtimesdk.SessionItemsEvent
+		if json.Unmarshal(ev.Params, &batch) != nil || batch.SessionID != id {
+			continue
+		}
+		for _, it := range batch.Items {
+			pushedIDs = append(pushedIDs, it.ID)
+		}
+	}
+	wantIDs := []string{"rewritten-3", "followup-4"}
+	if len(pushedIDs) != len(wantIDs) {
+		t.Fatalf("pushed item IDs = %v, want %v", pushedIDs, wantIDs)
+	}
+	for i := range wantIDs {
+		if pushedIDs[i] != wantIDs[i] {
+			t.Fatalf("pushed[%d] = %q, want %q (all=%v)", i, pushedIDs[i], wantIDs[i], pushedIDs)
+		}
+	}
+}
