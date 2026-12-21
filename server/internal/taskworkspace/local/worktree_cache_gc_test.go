@@ -197,3 +197,52 @@ func TestWorktreeCacheGCToggleOffPreservesLockedRootUntilUnlocked(t *testing.T) 
 		t.Fatalf("expected registry empty after locked root was purged, got %v", rootsAfterUnlockSweep)
 	}
 }
+
+func TestWorktreeCacheGCSweepPreservesConcurrentRegistrationAndRemoval(t *testing.T) {
+	n := testService(&Service{dir: t.TempDir()})
+	n.state.buildCache.Store(true)
+
+	now := time.Now().UTC()
+	rootExisting := filepath.Join(t.TempDir(), TargetCacheDirName)
+	rootRemoved := filepath.Join(t.TempDir(), TargetCacheDirName)
+	rootConcurrent := filepath.Join(t.TempDir(), TargetCacheDirName)
+	for _, r := range []string{rootExisting, rootRemoved, rootConcurrent} {
+		if err := os.MkdirAll(r, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, r := range []string{rootExisting, rootRemoved} {
+		dir := filepath.Join(r, "cargo-warm")
+		if err := os.MkdirAll(filepath.Join(dir, "target", "debug"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		meta := filepath.Join(dir, targetCacheMetaFile)
+		if err := writeTargetCacheMeta(meta, targetCacheMeta{Mode: targetCacheModeExt4, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		n.RecordWorktreeCacheRoot(r)
+	}
+
+	origHook := beforeWorktreeCacheRegistryCommit
+	beforeWorktreeCacheRegistryCommit = func() {
+		// Simulate a new repository cache registered mid-sweep and an orphan root concurrently removed.
+		n.RecordWorktreeCacheRoot(rootConcurrent)
+		n.removeWorktreeCacheRoot(rootRemoved)
+	}
+	defer func() { beforeWorktreeCacheRegistryCommit = origHook }()
+
+	n.SweepWorktreeCachesWithBudget(t.Context(), now, targetCacheDefaultBudget)
+
+	worktreeCacheRegistryMu.Lock()
+	got := readWorktreeCacheRootsLocked(n.worktreeCacheRegistryPath())
+	worktreeCacheRegistryMu.Unlock()
+	if !containsCacheRoot(got, rootConcurrent) {
+		t.Fatalf("expected concurrently registered root %s to survive sweep, got %v", rootConcurrent, got)
+	}
+	if !containsCacheRoot(got, rootExisting) {
+		t.Fatalf("expected existing active root %s to survive sweep, got %v", rootExisting, got)
+	}
+	if containsCacheRoot(got, rootRemoved) {
+		t.Fatalf("expected concurrently removed root %s not to be resurrected, got %v", rootRemoved, got)
+	}
+}
