@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -73,7 +74,7 @@ func TestDurableReportDeadLettersPermanentRefusal(t *testing.T) {
 				t.Fatalf("dead-letter entries = %v, err = %v", entries, err)
 			}
 			info, err := entries[0].Info()
-			if err != nil || info.Mode().Perm() != 0600 {
+			if err != nil || !info.Mode().IsRegular() || osproc.PosixFileMode && info.Mode().Perm() != 0600 {
 				t.Fatalf("dead-letter file is not private: %v, %v", info, err)
 			}
 		})
@@ -96,8 +97,8 @@ func TestDurableReportRecoversAcrossRestart(t *testing.T) {
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("queue: %v %v", entries, err)
 	}
-	st, _ := os.Stat(ReportQueuePath() + "/" + entries[0].Name())
-	if st.Mode().Perm() != 0600 {
+	st, err := entries[0].Info()
+	if err != nil || !st.Mode().IsRegular() || osproc.PosixFileMode && st.Mode().Perm() != 0600 {
 		t.Fatal("report is not private")
 	}
 	// Transient failures leave the on-disk record intact, without an attempt limit.
@@ -351,7 +352,7 @@ func TestReadOnlyStorageHandoffPreservesOpIDAndRejectsNonReadOnlyErrors(t *testi
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			storeReportFunc = func(Request, string) (string, error) { return "", tc.storeErr }
+			storeReportFunc = func(Request) (string, error) { return "", tc.storeErr }
 			req := Request{
 				Kind:          tc.kind,
 				Name:          "report_to_supervisor",
@@ -548,7 +549,7 @@ func TestServeReadonlyToolConnReportSubmitRetryAndDedup(t *testing.T) {
 	// Simulate sandbox child that cannot write to ReportQueuePath() directly.
 	oldStore := storeReportFunc
 	t.Cleanup(func() { storeReportFunc = oldStore })
-	sandboxStoreDenied := func(Request, string) (string, error) {
+	sandboxStoreDenied := func(Request) (string, error) {
 		return "", &os.PathError{Op: "open", Path: `C:\Users\example\.persona\report-outbox\.pending-1`, Err: os.ErrPermission}
 	}
 

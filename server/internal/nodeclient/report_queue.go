@@ -234,7 +234,7 @@ func DurableReportCall(ctx context.Context, req any, send Dialer) ([]byte, error
 	// Replay resolves this binding again through the node's own session registry and the manager's task scope.
 	r.Kind, r.SessionID, r.LaunchKey = "cli.call", "", ""
 	r.Input, _ = json.Marshal(reportCallerSnapshot())
-	path, err := storeReportFunc(r, id)
+	path, err := storeReportFunc(r)
 	if err == nil {
 		return sendStoredReport(ctx, r, path, send)
 	}
@@ -267,7 +267,7 @@ func submitReport(ctx context.Context, r Request, send Dialer) ([]byte, error) {
 // DeliverBoundReport is used only after the node authenticates the worker.
 // File names never come from a request or a manager-supplied value.
 func DeliverBoundReport(ctx context.Context, r Request, send Dialer) proto.ToolResult {
-	path, err := storeReport(r, NewAttempt())
+	path, err := storeReport(r)
 	if err != nil {
 		return ReportStorageFailure()
 	}
@@ -279,7 +279,9 @@ func DeliverBoundReport(ctx context.Context, r Request, send Dialer) proto.ToolR
 	return result
 }
 
-func storeReport(r Request, id string) (string, error) {
+// A retry can reuse an operation ID. Give each pending file its own name so it cannot
+// overwrite a concurrent submission or a different worker's queued report.
+func storeReport(r Request) (string, error) {
 	dir := ReportQueuePath()
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", err
@@ -303,7 +305,7 @@ func storeReport(r Request, id string) (string, error) {
 	if closeErr != nil {
 		return "", closeErr
 	}
-	path := filepath.Join(dir, id+".json")
+	path := filepath.Join(dir, NewAttempt()+".json")
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return "", err
 	}
