@@ -95,7 +95,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   ],
   "agents.row-menu": [
     {
-      ...items("core/agents.row-menu", "core/agents.row-seen", "core/agents.row-attach", "core/agents.row-open-spatial",
+      ...items("core/agents.row-menu", "core/agents.row-seen", "core/agents.row-promote-unread", "core/agents.row-attach", "core/agents.row-open-spatial",
         "core/agents.row-open-split", "core/agents.row-pin", "core/agents.row-rename", "core/agents.row-mute",
         "core/agents.row-hand-off", "core/agents.row-link-todo", "core/agents.row-unlink-todo", "core/agents.row-move-direction",
         "core/agents.row-copy-folder", "core/agents.row-copy-resume", "core/agents.row-archive", "core/agents.row-close", "core/agents.row-delete"),
@@ -128,7 +128,6 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/conversation.goal-bar",
       "core/conversation.running-status-bar",
       "core/conversation.queue-strip",
-      "core/conversation.leader-timeline",
     ),
     {
       ...items(
@@ -137,6 +136,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.checkpoint-fork-discard",
       ),
       migratedHosts: ["web/src/views/chat/CheckpointForkBar.tsx"],
+    },
+    {
+      ...items(
+        "core/conversation.background-drawer",
+        "core/conversation.background-mark-seen",
+        "core/conversation.background-open-routines",
+      ),
+      migratedHosts: ["web/src/views/chat/BackgroundActivity.tsx"],
     },
     items(
       "core/conversation.task-tray",
@@ -275,6 +282,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   "conversation.message-overflow": [
     items(
       "core/message.process-blocks",
+      "core/message.background-activity",
       "core/message.thinking-block",
       "core/message.work-steps",
       "core/message.answer-body",
@@ -402,7 +410,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   "inbox.detail-toolbar-and-reply": [
     {
       ...items("core/inbox.detail-toolbar", "core/inbox.link-task", "core/inbox.create-todo", "core/inbox.open-source",
-        "core/inbox.hand-off", "core/inbox.detail-status", "core/inbox.reply-quote"),
+        "core/inbox.hand-off", "core/inbox.detail-status", "core/inbox.reply-quote", "core/inbox.handoff-images"),
       pendingEntries: ["core/inbox.knowledge", "core/inbox.reply-attachment", "core/inbox.reply-mention"],
       migratedHosts: [
         "web/src/views/inbox/InboxBar.tsx",
@@ -630,6 +638,20 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "web/src/views/subscriptions/SourcesGraph.tsx",
       ],
     },
+    {
+      ...items(
+        "core/schedules.attention",
+        "core/schedules.attention-open-chat",
+        "core/schedules.attention-discuss-main",
+        "core/schedules.attention-mark-handled",
+        "core/schedules.attention-mark-seen",
+        "core/schedules.attention-toggle-quiet",
+      ),
+      migratedHosts: [
+        "web/src/views/assistant/Routines.tsx",
+        "web/src/views/assistant/RoutinesAttentionSection.tsx",
+      ],
+    },
   ],
   "settings.directory-and-extension-placements": [
     protectedSurface("core/settings.directory"),
@@ -653,6 +675,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   ],
   "shell.overlays-panels-and-widget-surfaces": [
     surface("core/shell.side-panel"),
+    {
+      ...items("core/shell.side-workspace", "core/shell.side-workspace-new-tab"),
+      migratedHosts: ["web/src/views/WorkspaceRow.tsx"],
+    },
     surface("core/shell.split-stage"),
     surface("core/shell.assistant-tray"),
     surface("core/shell.usage-popover"),

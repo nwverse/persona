@@ -128,6 +128,9 @@ func TestAttributesLeaveOnlyAsListed(t *testing.T) {
 		{"user.email", mailAddr, false},
 		{"gen_ai.input.messages", chatEnglish, false},
 		{"url.full", "https://" + hostName + "/x", false},
+		{"persona.extension.method", "HTTP /models", true}, // what an extension relays (extmgr's httpRoute)
+		{"persona.extension.method", "HTTP /", true},
+		{"persona.extension.method", "HTTP /Users/" + userName, false},
 	}
 	for _, c := range strs {
 		if got := e.String(c.key, c.value); got != c.ok {
@@ -165,5 +168,34 @@ func TestSpanNamesLeaveOnlyAsListed(t *testing.T) {
 	var none *Egress
 	if got := none.SpanName("GET /api/v1/agents/{id}"); got != Unlisted {
 		t.Errorf("nil Egress let span name %q through", got)
+	}
+}
+
+// A computer the name list does not have is still hidden by its brackets, rather too much than a name; a request line's
+// id, a process tag, errreport's marker, a number, an error code and a placeholder stay. A one-time setup code never
+// leaves.
+func TestTextHidesBracketedNamesAndCodes(t *testing.T) {
+	e := NewEgress(hostName, userName)
+	for _, tc := range []struct{ in, gone, kept string }{
+		{"relay: [acme-design-mbp] connection lost", "acme-design-mbp", "relay: [<machine>] connection lost"},
+		{"relay: peers [studio-west tower-b] up", "studio-west", "relay: peers [<machine>] up"},
+		{"[DESKTOP-AB12CD] relay up", "DESKTOP-AB12CD", "[<machine>] relay up"},
+		{"node: [deadbeef] relay up", "deadbeef", "[<machine>] relay up"},
+		{"[bc110a64] GET /api/v1/x -> 503 (4ms)", "", "[bc110a64] GET "},
+		{"[slot a] ready", "", "[slot a] ready"},
+		{"[reported] handler panic", "", "[reported] handler panic"},
+		{"upstream [502] again", "", "[502]"},
+		{"reply [not_found], [HTTP_502], [ENOENT]", "", "[not_found], [HTTP_502], [ENOENT]"},
+		{"devices: [<machine>] rpc call", "", "[<machine>] rpc call"},
+		{"admin: setup code AB12-CD34 is valid for 10 minutes", "AB12-CD34", "setup code <redacted>"},
+		{"admin: a new setup code was printed", "", "setup code was printed"},
+	} {
+		got := e.Text(tc.in)
+		if tc.gone != "" && strings.Contains(got, tc.gone) {
+			t.Errorf("Text(%q) = %q, which still has %q", tc.in, got, tc.gone)
+		}
+		if !strings.Contains(got, tc.kept) {
+			t.Errorf("Text(%q) = %q, want it to keep %q", tc.in, got, tc.kept)
+		}
 	}
 }

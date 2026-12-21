@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -166,7 +168,7 @@ func TestCodexReportsToAdoptedNode(t *testing.T) {
 	oldHub, newHub := withFakeHub(t, a), withFakeHub(t, b)
 	p, c, _ := newFakeCodex(t, a, t.TempDir())
 	p.id = testThread
-	p.owner.Bind(b)
+	b.bindOwner(p)
 	c.notification("item/agentMessage/delta", json.RawMessage(`{"delta":"continued"}`))
 	waitFor(t, "delta on new connection", func() bool {
 		newHub.mu.Lock()

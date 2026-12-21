@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -69,6 +71,7 @@ func decodeRelayLaterRow(r db.RelayLaterRow) (relayMsg, error) {
 func relayMsgQueuedAt(m relayMsg) time.Time       { return m.QueuedAt }
 func relayMsgLaterID(m relayMsg) int64            { return m.laterID }
 func relayMsgOnceID(m relayMsg) string            { return m.OnceID }
+func relayMsgTool(m relayMsg) string              { return m.Tool }
 func relayLaterSendAt(c relayLaterSend) time.Time { return c.At }
 func isExternalQuietMsg(m relayMsg) bool          { return m.Tool == externalQuietTool }
 func relayMsgWakeSender(m relayMsg) string {
@@ -222,11 +225,25 @@ func (s *Service) keepRelayLaterWithStatus(to string, msg relayMsg, now time.Tim
 		s.deleteRelayLaterBestEffortLocked(ls, expiredIDs, nil, noted)
 		return len(q), now.Add(relayLaterKeep), true, nil
 	}
-	if msg.Tool == externalQuietTool && msg.OnceID != "" {
+	if (msg.Tool == externalQuietTool || msg.Tool == scheduledrun.CardRoutineDone || msg.Tool == cardScheduleFailed) && msg.OnceID != "" {
+		if scheduledrun.IsConclusionTool(msg.Tool) && scheduledrun.IsConsumedConclusion(b.st.ConsumedConclusions, msg.OnceID, now.Add(-relayLaterKeep)) {
+			s.deleteRelayLaterBestEffortLocked(ls, expiredIDs, nil, noted)
+			return len(q), now.Add(relayLaterKeep), true, nil
+		}
+		isSameTool := func(old relayMsg) bool { return old.Tool == msg.Tool }
 		if exp, dup := keptwatch.FindExternalDup(q, to, msg.OnceID, now, relayLaterKeep,
-			isExternalQuietMsg, relayMsgOnceID, relayMsgQueuedAt, &b.laterTrack); dup {
+			isSameTool, relayMsgOnceID, relayMsgQueuedAt, &b.laterTrack); dup {
 			s.deleteRelayLaterBestEffortLocked(ls, expiredIDs, nil, noted)
 			return len(q), exp, true, nil
+		}
+	}
+	var foldEvictIDs []int64
+	if msg.Tool == cardRelayRefusal && keptwatch.IsSupervisionUnconfirmedOnceID(msg.OnceID) {
+		q, foldEvictIDs, msg.FoldCount = keptwatch.FoldQueueByOnceID(q, msg.Tool, msg.OnceID, msg.From,
+			func(m relayMsg) string { return m.Tool }, relayMsgOnceID, func(m relayMsg) string { return m.From },
+			func(m relayMsg) int { return m.FoldCount }, relayMsgLaterID)
+		if msg.FoldCount > 1 {
+			msg.FromTitle, msg.Text = keptwatch.SupervisionUnconfirmedNoticeText(s.lang(context.Background()), msg.FoldCount)
 		}
 	}
 	msg.QueuedAt = now
@@ -250,7 +267,7 @@ func (s *Service) keepRelayLaterWithStatus(to string, msg relayMsg, now time.Tim
 			return 0, time.Time{}, false, errRelayLaterUnavailable
 		}
 		wctx, cancel := s.relayLaterWriteCtx()
-		id, err := ls.AppendRelayLater(wctx, row, append(expiredIDs, evictIDs...))
+		id, err := ls.AppendRelayLater(wctx, row, append(append(expiredIDs, foldEvictIDs...), evictIDs...))
 		cancel()
 		if err != nil {
 			s.observeStoreWriteErr(err)
@@ -440,7 +457,7 @@ func (s *Service) settleRelayLaterLocked(to, dropKey string, items []relayMsg) (
 		}
 		now := time.Now().UTC()
 		for _, m := range taken {
-			if m.Tool == externalQuietTool && m.OnceID != "" {
+			if (m.Tool == externalQuietTool || m.Tool == scheduledrun.CardRoutineDone || m.Tool == cardScheduleFailed) && m.OnceID != "" {
 				b.laterTrack.MarkConsumed(to, m.OnceID, now)
 			}
 		}
@@ -460,17 +477,45 @@ func (s *Service) settleRelayLaterLocked(to, dropKey string, items []relayMsg) (
 	return laterChanged, dropWakeSenders
 }
 
+func (s *Service) markConsumedConclusions(ctx context.Context, items []relayMsg) []string {
+	sched := s.backgroundComponents.schedule.Load()
+	var mark func(string) bool
+	if sched != nil {
+		bg := context.WithoutCancel(ctx)
+		mark = func(runID string) bool { return sched.MarkConclusionRelayed(bg, runID) }
+	}
+	return scheduledrun.MarkConsumedConclusionRuns(items, relayMsgTool, relayMsgOnceID, mark)
+}
+
+func (s *Service) settleWithConclusionEvidenceLocked(to, dropKey string, items []relayMsg, failedOnce []string) (bool, []string) {
+	if allOnce := scheduledrun.CollectConclusionOnceIDs(items, relayMsgTool, relayMsgOnceID); len(allOnce) > 0 {
+		now := time.Now().UTC()
+		prev := s.relays.st.ConsumedConclusions
+		s.relays.st.ConsumedConclusions = scheduledrun.RecordConsumedConclusions(prev, allOnce, now, now.Add(-relayLaterKeep))
+		if err := s.saveRelayLocked(); err != nil {
+			s.relays.st.ConsumedConclusions = prev
+			if keep, dropped := scheduledrun.ExcludeFailedConclusions(items, failedOnce, relayMsgTool, relayMsgOnceID); dropped {
+				dropKey, items = "", keep
+			}
+		}
+	}
+	return s.settleRelayLaterLocked(to, dropKey, items)
+}
+
 func (s *Service) settleRelayLater(ctx context.Context, to, dropKey string, items []relayMsg) bool {
 	if len(items) == 0 && dropKey == "" {
 		return false
 	}
+	// Persist durable ConclusionRelayed evidence before removing delivered conclusions from Later[main]
+	// so a crash between queue settlement and marker persistence cannot duplicate recovery delivery.
+	failedOnce := s.markConsumedConclusions(ctx, items)
 	b := &s.relays
 	b.mu.Lock()
 	if !s.relayLocked(ctx) {
 		b.mu.Unlock()
 		return false
 	}
-	laterChanged, dropWakeSenders := s.settleRelayLaterLocked(to, dropKey, items)
+	laterChanged, dropWakeSenders := s.settleWithConclusionEvidenceLocked(to, dropKey, items, failedOnce)
 	b.mu.Unlock()
 	if len(dropWakeSenders) > 0 {
 		s.cancelFanoutWakes(context.WithoutCancel(ctx), to, dropWakeSenders)
@@ -552,6 +597,9 @@ func (s *Service) withOwnerRelayLater(ctx context.Context, machine, sid, clientM
 	} else {
 		p["text"] = later
 	}
+	for _, it := range carry.Items {
+		s.autonomyEngine().AttachRelayCarryTaint(s.canonical(machine), sid, p, it.ContentTaint, time.Now())
+	}
 	s.humanSent.markReplyOnly(sid, clientMsgID)
 	return done, nil
 }
@@ -570,6 +618,18 @@ func (s *Service) relayLaterOwnerOutcome(ctx context.Context, sid, clientMsgID s
 	}
 	degraded := b.laterTrack.TakeOwnerDegraded(sid, clientMsgID, time.Now())
 	key := keptwatch.CarryKey(sid, keptwatch.OwnerOnce(clientMsgID))
+	var carryItems []relayMsg
+	if !degraded && s.relayLocked(context.WithoutCancel(ctx)) {
+		if carry, ok := b.st.LaterSends[key]; ok {
+			carryItems = slices.Clone(carry.Items)
+		}
+	}
+	b.mu.Unlock()
+	var failedOnce []string
+	if len(carryItems) > 0 {
+		failedOnce = s.markConsumedConclusions(ctx, carryItems)
+	}
+	b.mu.Lock()
 	laterChanged := false
 	var dropWakeSenders []string
 	if s.relayLocked(context.WithoutCancel(ctx)) {
@@ -577,7 +637,7 @@ func (s *Service) relayLaterOwnerOutcome(ctx context.Context, sid, clientMsgID s
 			if degraded {
 				_, _ = s.settleRelayLaterLocked(sid, key, nil)
 			} else {
-				laterChanged, dropWakeSenders = s.settleRelayLaterLocked(sid, key, carry.Items)
+				laterChanged, dropWakeSenders = s.settleWithConclusionEvidenceLocked(sid, key, carry.Items, failedOnce)
 			}
 		}
 	}
@@ -606,6 +666,9 @@ func (s *Service) withRelayLater(ctx context.Context, machine string, p map[stri
 		return done, err
 	}
 	p["text"] = later + "\n" + text
+	for _, it := range carry.Items {
+		s.autonomyEngine().AttachRelayCarryTaint(s.canonical(machine), id, p, it.ContentTaint, time.Now())
+	}
 	return done, nil
 }
 
@@ -617,6 +680,22 @@ func (s *Service) budgetQuietRelays(ctx context.Context, machine, session, once 
 	if len(text) <= eventFYIBytes {
 		return text, nil
 	}
+	// A relay the sender's wake cap held back was meant to start a turn, and riding this delivery drops its wake: it goes
+	// in whole, as it would have had it woken the receiver, and only the others are folded (#34760).
+	if held, others := splitWakeCapHeld(carry.Items); len(held) > 0 {
+		loc, language := s.location(ctx), answerLanguage(s.hello(ctx).Locale)
+		whole := prompts.RenderRelayLater(prompts.RelayLater{Language: language, Items: relayLaterItems(held, loc)})
+		if len(whole) <= eventRelayBytes {
+			if len(others) == 0 {
+				return whole, nil
+			}
+			folded, err := s.budgetQuietRelays(ctx, machine, session, once, buildRelayLaterSend(others, loc, language))
+			if err != nil {
+				return "", err
+			}
+			return whole + "\n" + folded, nil
+		}
+	}
 	const closing = "\n</persona-context>"
 	head, rest, _ := strings.Cut(text, "\n")
 	instruction, _, _ := strings.Cut(rest, "\n")
@@ -624,7 +703,7 @@ func (s *Service) budgetQuietRelays(ctx context.Context, machine, session, once 
 		status: "fyi", payload: text}
 	frame := len(head) + len(instruction) + len(closing) + 2 + len(eventSummaryJSON(strings.Repeat("0", eventIDLen), event, ""))
 	event.excerptBytes = max(eventFYIBytes-frame, eventExcerptBytes)
-	event.excerpt = quietRelayIndex(relayLaterItems(carry.Items, s.location(ctx)), answerLanguage(s.hello(ctx).Locale), event.excerptBytes)
+	event.excerpt = relayfold.Index(relayLaterItems(carry.Items, s.location(ctx)), answerLanguage(s.hello(ctx).Locale), event.excerptBytes)
 	body, err := s.budgetSystemEvent(ctx, machine, session, event)
 	if err != nil {
 		return "", err
@@ -632,63 +711,34 @@ func (s *Service) budgetQuietRelays(ctx context.Context, machine, session, once 
 	return head + "\n" + instruction + "\n" + body + closing, nil
 }
 
-// quietRelayStartBytes is the shortest start of a relay's text worth listing; below it the index lists fewer relays and
-// counts the rest instead.
-const quietRelayStartBytes = 48
-
-// quietRelayIndex renders each relay with its usual header and the start of its text, cut so the whole index fits
-// limit bytes once JSON-encoded. Relays that do not fit even with the shortest start are counted in a closing line.
-func quietRelayIndex(items []prompts.RelayLaterItem, language string, limit int) string {
-	if len(items) == 0 {
-		return ""
-	}
-	fits := func(index string) bool {
-		encoded, _ := json.Marshal(index)
-		return len(encoded)-2 <= limit
-	}
-	for n := min(len(items), limit/quietRelayStartBytes); n > 0; n-- {
-		for room := limit / n; room >= quietRelayStartBytes; room = room * 4 / 5 {
-			shown := slices.Clone(items[:n])
-			for i := range shown {
-				shown[i].Text = relayStart(shown[i].Text, room)
-			}
-			_, index, _ := strings.Cut(prompts.RenderRelayLater(prompts.RelayLater{Language: language, Items: shown}), "\n")
-			_, index, _ = strings.Cut(index, "\n")
-			index = strings.TrimSpace(strings.TrimSuffix(index, "</persona-context>"))
-			if more := len(items) - n; more > 0 {
-				index += "\n" + prompts.RenderRelayLaterMore(more)
-			}
-			if fits(index) {
-				return index
-			}
+// splitWakeCapHeld separates relays held back by the sender's wake cap (a deferred wake with no wake_by deadline) from
+// the rest, keeping their order.
+func splitWakeCapHeld(items []relayMsg) (held, others []relayMsg) {
+	for _, m := range items {
+		if m.DeferredWake && m.WakeAt.IsZero() {
+			held = append(held, m)
+		} else {
+			others = append(others, m)
 		}
 	}
-	return prompts.RenderRelayLaterMore(len(items))
-}
-
-// relayStart is text on one line, cut to at most limit bytes at a UTF-8 boundary and marked when cut.
-func relayStart(text string, limit int) string {
-	text = strings.Join(strings.Fields(text), " ")
-	if len(text) <= limit {
-		return text
-	}
-	const mark = "…"
-	return eventUTF8Prefix(text, limit-len(mark)) + mark
+	return held, others
 }
 
 func (s *Service) pruneRelayLaterConvLocked(to string, now time.Time) ([]int64, bool) {
-	return keptwatch.PruneConv(s.relays.st.Later, to, now, relayLaterKeep, relayMsgQueuedAt, relayMsgLaterID, func(m relayMsg) bool {
+	ids, noted := keptwatch.PruneConv(s.relays.st.Later, to, now, relayLaterKeep, relayMsgQueuedAt, relayMsgLaterID, func(m relayMsg) bool {
 		s.noteKeptLocked(keptwatch.Expired, to, m, "")
 		return m.watchedKeptSend() && m.From != to
 	})
+	return append(ids, scheduledrun.PruneConsumedConclusions(s.relays.st.Later, to, s.relays.st.ConsumedConclusions, now.Add(-relayLaterKeep), relayMsgTool, relayMsgOnceID, relayMsgLaterID)...), noted
 }
 
 func (s *Service) pruneRelayLaterAllLocked(now time.Time) ([]int64, []string, bool) {
-	return keptwatch.PruneAll(s.relays.st.Later, s.relays.st.LaterSends, now, relayLaterKeep, ownerLaterKeep, relayLaterKeep,
+	ids, keys, noted := keptwatch.PruneAll(s.relays.st.Later, s.relays.st.LaterSends, now, relayLaterKeep, ownerLaterKeep, relayLaterKeep,
 		relayMsgQueuedAt, relayMsgLaterID, relayLaterSendAt, func(conv string, m relayMsg) bool {
 			s.noteKeptLocked(keptwatch.Expired, conv, m, "")
 			return m.watchedKeptSend() && m.From != conv
 		})
+	return append(ids, scheduledrun.PruneConsumedConclusions(s.relays.st.Later, "", s.relays.st.ConsumedConclusions, now.Add(-relayLaterKeep), relayMsgTool, relayMsgOnceID, relayMsgLaterID)...), keys, noted
 }
 
 func (s *Service) pruneRelayLaterLocked(now time.Time) {

@@ -92,8 +92,31 @@ func assetRef(id kbdoc.AssetID, r kbdocAssetRecord) kbdoc.AssetRef {
 	}
 }
 
+// validateAssetPutShape is the single pure validation path for one asset put:
+// the shared SDK bounds (id token, kind, MIME, non-empty and max size, digest
+// format), the reserved legacy media namespace and the digest consistency with
+// the supplied bytes. It performs no store access and returns the content
+// digest. PutAsset and CommitDomain's pre-commit validation share it so the
+// two paths cannot drift.
+func validateAssetPutShape(a kbdoc.AssetPut) (string, error) {
+	if err := kbdoc.ValidateAssetPut(a); err != nil {
+		return "", err
+	}
+	if isReservedLegacyAssetID(a.ID) {
+		return "", kbdocInvalid("id", "is reserved for legacy meeting media")
+	}
+	digest, err := kbdocDigest(a.Data)
+	if err != nil {
+		return "", err
+	}
+	if a.SHA256 != "" && a.SHA256 != digest {
+		return "", kbdocConflict("sha256", "supplied digest does not match the data")
+	}
+	return digest, nil
+}
+
 // putAsset stores one bounded asset for domain rid. It is the lock-taking entry used by
-// PutAsset; the commit path calls putAssetLocked after the domain commit. The caller must
+// PutAsset; the commit path calls putAsset after the domain commit. The caller must
 // have verified the domain exists.
 func (k *KBDoc) putAsset(ctx context.Context, rid string, a kbdoc.AssetPut) (kbdoc.AssetRef, error) {
 	if err := ctx.Err(); err != nil {
@@ -103,15 +126,9 @@ func (k *KBDoc) putAsset(ctx context.Context, rid string, a kbdoc.AssetPut) (kbd
 	if st.ReadOnly() {
 		return kbdoc.AssetRef{}, kbdocUnavailable("knowledge base is read-only")
 	}
-	if isReservedLegacyAssetID(a.ID) {
-		return kbdoc.AssetRef{}, kbdocInvalid("id", "is reserved for legacy meeting media")
-	}
-	digest, err := kbdocDigest(a.Data)
+	digest, err := validateAssetPutShape(a)
 	if err != nil {
 		return kbdoc.AssetRef{}, err
-	}
-	if a.SHA256 != "" && a.SHA256 != digest {
-		return kbdoc.AssetRef{}, kbdocConflict("sha256", "supplied digest does not match the data")
 	}
 	key := string(a.ID)
 
@@ -213,21 +230,25 @@ func (k *KBDoc) getAsset(ctx context.Context, rid string, id kbdoc.AssetID, offs
 	return out, nil
 }
 
-// listAssetRefs returns every asset reference for a snapshot, in manifest order is not
-// guaranteed; callers only need the set. The caller does not hold a lock.
-func (k *KBDoc) listAssetRefs(rid string) []kbdoc.AssetRef {
+// listAssetRefsLocked returns every asset reference for a snapshot, in manifest
+// order is not guaranteed; callers only need the set. The caller holds
+// recFilesMu (read or write). A missing manifest is an empty set; any other read
+// or decode failure is returned so ReadSnapshot fails closed rather than
+// presenting an empty asset set.
+func (k *KBDoc) listAssetRefsLocked(rid string) ([]kbdoc.AssetRef, error) {
 	st := k.e.Store
-	st.recFilesMu.RLock()
-	defer st.recFilesMu.RUnlock()
 	manifest, err := readAssetManifestLocked(st, rid)
-	if err != nil || len(manifest.Assets) == 0 {
-		return nil
+	if err != nil {
+		return nil, kbdocStoreError(err)
+	}
+	if len(manifest.Assets) == 0 {
+		return nil, nil
 	}
 	out := make([]kbdoc.AssetRef, 0, len(manifest.Assets))
 	for id, rec := range manifest.Assets {
 		out = append(out, assetRef(kbdoc.AssetID(id), rec))
 	}
-	return out
+	return out, nil
 }
 
 func kbdocDigest(data []byte) (string, error) {

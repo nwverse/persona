@@ -10,9 +10,9 @@ import { collaborationAgentName, isMarked, markId, providerAgent, sessionAgent }
 import { roleMention } from "../../lib/collaboration-role-reads";
 import { useCollaborationRole } from "../../lib/use-collaboration-role";
 import { sameManager, useShownManager } from "../../lib/manager-choice";
-import { field, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
+import { field, hasDeferredPlanTasks, itemPlan, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { startFailureCardLine } from "../../lib/start-failure";
-import { interruption, isSupersededFailedStart, todoStatusLabel, TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
+import { interruption, isSupersededFailedStart, todoStatus, todoStatusLabel, TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
 import { stateOf, when } from "../../lib/format";
 import { stateName, waitName } from "../../lib/state-labels";
 import { ensureTodo, taskSessionLookup, useStore, type State } from "../../lib/store";
@@ -326,7 +326,7 @@ export const HandoffGroupStateContext = createContext<Map<string, boolean> | nul
 /** The to-do plan task i ran on: its todo_id, or, once a later plan continued that to-do and cleared it (#11854), the
  *  one it continued or reused, else the one only this task can have made (the to-do keeps the plan it came from). A
  *  task that failed to start keeps none: its card says why. */
-export function planTaskTodo(plan: TaskPlan, i: number, todos: Todo[]): string | undefined {
+export function planTaskTodo(plan: TaskPlan, i: number, todos: readonly Todo[]): string | undefined {
   const task = plan.tasks[i];
   if (!task) return undefined;
   if (task.todo_id) return task.todo_id;
@@ -340,17 +340,40 @@ export function planTaskTodo(plan: TaskPlan, i: number, todos: Todo[]): string |
 
 export type BackgroundFoldLine = Extract<ChatLine, { kind: "supervision" }> & { foldCategory: BackgroundFoldCategory };
 
+/** One server-folded background activity placeholder (`KindFold(scope="background")`). */
+export type ServerBackgroundFoldLine = Extract<ChatLine, { kind: "background_fold" }>;
+
 /** One completed routed internal card-review exchange, aggregated with its consecutive peers. */
 export type InternalReviewLine = Extract<ChatLine, { kind: "segment" }>;
 
-/** A member of an inline fold group: a classified background round or an aggregated completed card review. */
-export type FoldGroupLine = BackgroundFoldLine | InternalReviewLine;
+/** A member of an inline fold group: client background round, server background fold, or completed card review. */
+export type FoldGroupLine = BackgroundFoldLine | InternalReviewLine | ServerBackgroundFoldLine;
+
+/** An automatic context-rollover divider (`AutoFreshSegmentNotice`). */
+export type AutoSectionDisplayLine = Extract<DisplayLine, { kind: "auto_section" }>;
+
+/** One chronological member inside a unified heterogeneous background fold group. */
+export type BackgroundFoldEntry =
+  | { kind: "chat"; id: string; line: BackgroundFoldLine | InternalReviewLine }
+  | { kind: "server_fold"; id: string; line: ServerBackgroundFoldLine }
+  | { kind: "feed"; id: string; item: FeedItem }
+  | AutoSectionDisplayLine;
 
 /** Explicit aggregation eligibility supplied by the chat host (it knows the timeline mode and fold switches). */
 export interface GroupAssistantOptions {
   /** Allow consecutive completed internal card-review segments to join the background fold group. False in Leader
    *  Full log or when inline background folding is off; the single per-card review bar still renders either way. */
   internalReviews?: boolean;
+  /** Coalesce automated background feed notices (`isInboxAutoForward` and non-owner-answer `sentByPersona` routed
+   *  receipts), settled dispatched task/plan strips following background rounds, and automatic context-rollover
+   *  dividers (`sectionKind === "auto"`) into inline background fold groups. True only when inline background folding
+   *  is active; false in Leader legacy / Full log or when folding is off. */
+  coalesceBackground?: boolean;
+  /** Live plans map for checking whether a `plan` feed item is already settled (no open Start card / deferred task). */
+  plans?: Readonly<Record<string, TaskPlan>>;
+  /** Live to-do rows used to verify a dispatched task/plan's real-time terminal settlement. Without them a dispatched
+   *  strip cannot be proven settled and stays fail-visible (#36137). */
+  todos?: readonly Todo[];
   /** Ids anchoring a failed outbox bubble before them (`outbox.placeFailed` `before` keys). A fold run must not extend
    *  across such an anchor, or the bubble is rendered before an earlier member and time order breaks. Applied to every
    *  fold kind, not just reviews. */
@@ -360,17 +383,20 @@ export interface GroupAssistantOptions {
   blockedReviewIds?: ReadonlySet<string>;
 }
 
-/** A homogeneous fold-group member list: one kind per group so supervision rounds and card reviews never merge. */
-export type FoldGroupLines = readonly BackgroundFoldLine[] | readonly InternalReviewLine[];
+/** Unified heterogeneous fold-group member list across server folds, client background rounds, and internal reviews. */
+export type FoldGroupLines = readonly FoldGroupLine[];
 
 export type GroupedDisplayLine =
   | DisplayLine
   | { kind: "handoff_run"; id: string; items: FeedItem[] }
   | { kind: "inbox_forward_run"; id: string; items: FeedItem[] }
-  | { kind: "background_group"; id: string; lines: FoldGroupLines };
+  | { kind: "background_group"; id: string; lines: FoldGroupLines; entries?: readonly BackgroundFoldEntry[] };
 
 const isBackgroundFoldRound = (d: DisplayLine): d is Extract<DisplayLine, { kind: "chat" }> & { line: BackgroundFoldLine } =>
   d.kind === "chat" && d.line.kind === "supervision" && d.line.foldCategory !== undefined;
+
+const isServerBackgroundFold = (d: DisplayLine): d is Extract<DisplayLine, { kind: "chat" }> & { line: ServerBackgroundFoldLine } =>
+  d.kind === "chat" && d.line.kind === "background_fold";
 
 const isInternalReviewDisplay = (d: DisplayLine, opts: GroupAssistantOptions): d is Extract<DisplayLine, { kind: "chat" }> & { line: InternalReviewLine } =>
   opts.internalReviews === true
@@ -392,6 +418,72 @@ export function isInboxAutoForward(item: FeedItem): boolean {
   return text.startsWith("Inbox auto-forward (");
 }
 
+/** Whether a feed item is an automated background routing/auto-forward receipt eligible to coalesce into an inline
+ *  background fold group. Strictly excludes user-authored routed messages, owner answer relays (`relay === "answer"`),
+ *  and non-routed cards (plans, tasks, decisions, notices, errors). */
+export function isAutomatedBackgroundFeed(item: FeedItem): boolean {
+  return sentByPersona(item) && item.body?.relay !== "answer";
+}
+
+/** Whether a dispatched to-do is definitively terminal and safe to fold. Reuses the same `todoStatus` derivation the
+ *  hand-off card draws from; it reports `"done"` only for a closed row without a start error, so running, queued,
+ *  interrupted, needs-you, failed-start and unknown rows all fail closed (#36137). */
+export function isSettledDispatchedTodo(todo: Todo | undefined): boolean {
+  return todo ? todoStatus(todo) === "done" : false;
+}
+
+/** One plan task is settled only when its work is terminal. A server auto-cover persists both `skipped: true` and
+ *  `covered_by` (#plan_overlap), so the covering to-do is authoritative and must be checked first; a bare `skipped`
+ *  with no covering id is a pure manual skip and is terminal on its own. An unresolved id or an open covering to-do
+ *  fails closed (#36137). */
+function isSettledPlanTask(plan: TaskPlan, index: number, todos: readonly Todo[]): boolean {
+  const task = plan.tasks[index];
+  if (!task) return false;
+  if (task.covered_by?.todo_id) return isSettledDispatchedTodo(todos.find((todo) => todo.id === task.covered_by!.todo_id));
+  if (task.skipped === true) return true;
+  const todoId = planTaskTodo(plan, index, todos);
+  return isSettledDispatchedTodo(todoId ? todos.find((todo) => todo.id === todoId) : undefined);
+}
+
+/** Whether a feed item is a settled dispatched-task strip safe to coalesce into a background fold group. Strictly
+ *  fail-closed (#36137): a non-handover task folds only when its live to-do is terminally settled; a started plan
+ *  folds only when every associated task's work is terminally settled (skipped or closed), with no
+ *  permission-deferred wait. A dismissed plan is itself a terminal plan-level disposition. Anything still running,
+ *  failed, interrupted, queued, waiting on the owner, or unresolvable stays visible. */
+export function isSettledDispatchedFeed(
+  item: FeedItem,
+  plans?: Readonly<Record<string, TaskPlan>>,
+  todos?: readonly Todo[],
+): boolean {
+  if (item.kind === "task") {
+    if (isMainHandover(item) || !item.ref) return false;
+    return isSettledDispatchedTodo(todos?.find((todo) => todo.id === item.ref));
+  }
+  if (item.kind === "plan") {
+    const plan = (item.ref ? plans?.[item.ref] : undefined) ?? itemPlan(item);
+    if (!plan) return false;
+    if (plan.state === "dismissed") return true;
+    if (plan.state !== "started" || hasDeferredPlanTasks(plan)) return false;
+    // No live to-do snapshot means settlement cannot be proven: keep the plan visible rather than hiding active work.
+    if (!todos) return false;
+    return plan.tasks.every((_, index) => isSettledPlanTask(plan, index, todos));
+  }
+  return false;
+}
+
+const isAutomatedFeedDisplay = (d: DisplayLine): d is Extract<DisplayLine, { kind: "feed" }> =>
+  d.kind === "feed" && isAutomatedBackgroundFeed(d.item);
+
+const isSettledDispatchedDisplay = (
+  d: DisplayLine,
+  plans?: Readonly<Record<string, TaskPlan>>,
+  todos?: readonly Todo[],
+): d is Extract<DisplayLine, { kind: "feed" }> =>
+  d.kind === "feed" && isSettledDispatchedFeed(d.item, plans, todos);
+
+const isAutoRolloverDisplay = (d: DisplayLine): d is AutoSectionDisplayLine =>
+  d.kind === "auto_section" && d.sectionKind === "auto";
+
 /** A promoted source already describes that fallback. Keep receipts without a matching task and Inbox event. */
 function withoutDuplicateInboxForwards(lines: readonly DisplayLine[]): readonly DisplayLine[] {
   const represented = new Set<string>();
@@ -406,49 +498,95 @@ function withoutDuplicateInboxForwards(lines: readonly DisplayLine[]): readonly 
     || !represented.has(JSON.stringify([row.item.ref, field(row.item, "inbox_item")]))) : lines;
 }
 
-/** Coalesces consecutive background fold rounds (bridging empty day dividers), eligible internal card reviews,
- *  plan/task cards, and inbox auto-forward notices. */
+/** Coalesces consecutive background fold rounds, server KindFold(scope="background") placeholders, completed internal
+ *  card reviews, automated feed notices, and auto-section dividers (bridging empty day dividers) into one unified
+ *  heterogeneous fold row, plus plan/task cards and standalone inbox auto-forward notices. */
 export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAssistantOptions = {}): GroupedDisplayLine[] {
   const lines = withoutDuplicateInboxForwards(input);
   const out: GroupedDisplayLine[] = [];
   // Same call text as the original supervision-only guard: widened here with the explicit host eligibility so the
   // background fold's existing conditional item keeps its source condition (Core UI governance compares it).
-  const isBackgroundFoldDisplay = (d: DisplayLine): d is Extract<DisplayLine, { kind: "chat" }> & { line: FoldGroupLine } =>
-    isBackgroundFoldRound(d) || isInternalReviewDisplay(d, opts);
+  const isBackgroundFoldDisplay = (d: DisplayLine): boolean =>
+    isBackgroundFoldRound(d)
+    || isServerBackgroundFold(d)
+    || isInternalReviewDisplay(d, opts)
+    || (opts.coalesceBackground === true && (isAutomatedFeedDisplay(d) || isAutoRolloverDisplay(d)));
+  const skipDays = (from: number) => {
+    let k = from, lastDay: DisplayLine | undefined;
+    while (k < lines.length && lines[k]!.kind === "day") lastDay = lines[k++]!;
+    return { k, lastDay, next: lines[k] };
+  };
   let i = 0;
   while (i < lines.length) {
     const cur = lines[i]!;
     if (isBackgroundFoldDisplay(cur)) {
-      const curKind = cur.line.kind; // "supervision" | "segment": runs never mix kinds
-      const isReview = curKind === "segment";
-      const grouped: FoldGroupLine[] = [cur.line];
       let j = i + 1;
       let bridgedDay: DisplayLine | undefined;
+      const entries: BackgroundFoldEntry[] = [];
+      const groupLines: FoldGroupLine[] = [];
+      let bgCount = 0;
+      let serverFoldCount = 0;
+      let reviewCount = 0;
+      let feedCount = 0;
+      let sectionCount = 0;
+      let allInboxForward = true;
+      const addEntry = (d: DisplayLine) => {
+        if (isBackgroundFoldRound(d)) {
+          entries.push({ kind: "chat", id: d.id, line: d.line });
+          groupLines.push(d.line);
+          bgCount++;
+          allInboxForward = false;
+        } else if (isServerBackgroundFold(d)) {
+          entries.push({ kind: "server_fold", id: d.id, line: d.line });
+          groupLines.push(d.line);
+          serverFoldCount++;
+          allInboxForward = false;
+        } else if (isInternalReviewDisplay(d, opts)) {
+          entries.push({ kind: "chat", id: d.id, line: d.line });
+          groupLines.push(d.line);
+          reviewCount++;
+          allInboxForward = false;
+        } else if (isAutomatedFeedDisplay(d)) {
+          entries.push(d);
+          feedCount++;
+          if (!isInboxAutoForward(d.item)) allInboxForward = false;
+        } else if (opts.coalesceBackground === true && isSettledDispatchedDisplay(d, opts.plans, opts.todos)) {
+          entries.push(d);
+          feedCount++;
+          allInboxForward = false;
+        } else if (isAutoRolloverDisplay(d)) {
+          entries.push(d);
+          sectionCount++;
+          allInboxForward = false;
+        }
+      };
+      addEntry(cur);
       while (j < lines.length) {
-        let k = j, lastDay: DisplayLine | undefined;
-        while (k < lines.length && lines[k]!.kind === "day") lastDay = lines[k++]!;
-        const next = lines[k];
-        if (!next || !isBackgroundFoldDisplay(next)) break;
-        // Never merge across kinds (background round vs card review): doing so would combine counts and swallow the
-        // day divider between them. The kind check runs before consuming the member or the skipped day.
-        if (next.line.kind !== curKind) break;
-        // A failed outbox bubble anchored to a later member must stay before that member, so the run breaks here for
-        // every fold kind and the anchored member starts its own row/group. The first member may carry the anchor: its
-        // bubbles are emitted ahead of the whole group, which is still chronological.
-        if (opts.failedAnchorIds?.has(next.line.id)) break;
-        grouped.push(next.line);
+        const { k, lastDay, next } = skipDays(j);
+        const continues = Boolean(
+          next && (
+            isBackgroundFoldDisplay(next)
+            || (opts.coalesceBackground === true && isSettledDispatchedDisplay(next, opts.plans, opts.todos))
+          ),
+        );
+        if (!next || !continues) break;
+        if (next.kind === "chat" && opts.failedAnchorIds?.has(next.line.id)) break;
+        addEntry(next);
         if (lastDay) bridgedDay = lastDay;
         j = k + 1;
       }
-      // A lone card review must keep its exact standalone SegmentView row (with retry/error affordances); only a run
-      // of two or more reviews becomes a fold group. Background rounds always fold as before.
-      const singletonReview = isReview && grouped.length < 2;
+      const pureSameDayInboxForward = allInboxForward && !bridgedDay && bgCount === 0 && serverFoldCount === 0 && reviewCount === 0 && sectionCount === 0;
+      const singletonReview = !(bgCount > 0 || serverFoldCount > 0 || reviewCount >= 2
+        || (reviewCount > 0 && (feedCount > 0 || sectionCount > 0))
+        || (feedCount >= 2 && !pureSameDayInboxForward));
       if (!singletonReview) {
-        // The same-kind invariant above makes this a homogeneous member list for the renderer's union type.
-        const homogeneous = isReview
-          ? grouped as InternalReviewLine[]
-          : grouped as BackgroundFoldLine[];
-        out.push({ kind: "background_group", id: cur.line.id, lines: homogeneous });
+        const needsEntries = feedCount > 0 || sectionCount > 0 || serverFoldCount > 0 || (reviewCount > 0 && bgCount > 0);
+        out.push({
+          kind: "background_group",
+          id: groupLines[0]?.id ?? entries[0]!.id,
+          lines: groupLines,
+          ...(needsEntries ? { entries } : {}),
+        });
         if (bridgedDay && j < lines.length && lines[j]!.kind !== "day") out.push(bridgedDay);
         i = j;
         continue;
