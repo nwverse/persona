@@ -81,7 +81,7 @@ func (d *sendDedup) do(
 				d.mu.Unlock()
 				select {
 				case <-done:
-					if existing.retryWaiters || (unseen && existing.unknown) {
+					if existing.retryWaiters {
 						if err := ctx.Err(); err != nil {
 							return SendResult{}, err
 						}

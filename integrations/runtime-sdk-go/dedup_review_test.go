@@ -325,7 +325,7 @@ func TestSendDedupLiveWaiterRetriesWhenLeaderPanics(t *testing.T) {
 	}
 }
 
-func TestSendDedupSendUnseenWaiterSupersedesInFlightUnknown(t *testing.T) {
+func TestSendDedupSendUnseenDoesNotSupersedePendingUnknown(t *testing.T) {
 	d := newSendDedup(time.Minute, 10, time.Now)
 
 	unknownData, err := json.Marshal(SendErrorData{Delivered: "unknown"})
@@ -357,18 +357,32 @@ func TestSendDedupSendUnseenWaiterSupersedesInFlightUnknown(t *testing.T) {
 		onDone:  func() { close(waiterBlocked) },
 	}
 
-	res, err := d.do(obsCtx, "m-unknown", true, func(context.Context) (SendResult, error) {
+	// A send_unseen joining an in-flight attempt must inherit its outcome
+	// instead of launching a second unverified send when it settles unknown.
+	_, err = d.do(obsCtx, "m-unknown", true, func(context.Context) (SendResult, error) {
 		calls.Add(1)
 		return SendResult{OK: true, Queued: true}, nil
 	})
 	if lerr := <-leaderDone; !isDeliveredUnknown(lerr) {
 		t.Fatalf("leader err = %v, want delivered=unknown", lerr)
 	}
+	if !isDeliveredUnknown(err) {
+		t.Fatalf("send_unseen joining pending unknown err = %v, want delivered=unknown", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("handler calls while pending = %d, want 1", got)
+	}
+
+	// Once settled as unknown, a subsequent checked send_unseen supersedes it.
+	res, err := d.do(context.Background(), "m-unknown", true, func(context.Context) (SendResult, error) {
+		calls.Add(1)
+		return SendResult{OK: true, Queued: true}, nil
+	})
 	if err != nil || !res.OK || !res.Queued {
-		t.Fatalf("send_unseen waiter after in-flight unknown: res=%+v err=%v, want OK=true Queued=true", res, err)
+		t.Fatalf("send_unseen after settled unknown: res=%+v err=%v, want OK=true Queued=true", res, err)
 	}
 	if got := calls.Load(); got != 2 {
-		t.Fatalf("handler calls = %d, want 2", got)
+		t.Fatalf("handler calls after settled supersede = %d, want 2", got)
 	}
 }
 
