@@ -114,8 +114,8 @@ func TestClosedSessionArchivesItself(t *testing.T) {
 	}
 	setSettings(t, ft.s, func(v *Settings) { v.ArchiveClosedDays = &days })
 	for _, c := range ft.s.decorated("mac") {
-		if c.SessionID == "cut-off" && (c.State != proto.StateOffline || c.Status != proto.StatusInterrupted) {
-			t.Fatalf("lost confirmed restart in list: status %q, state %q", c.Status, c.State)
+		if c.SessionID == "cut-off" && (c.State != proto.StateUnknown || c.Status != proto.StatusInterrupted) {
+			t.Fatalf("lost legacy restart fields in list: status %q, state %q", c.Status, c.State)
 		}
 	}
 	if n := ft.s.archiveClosedSessions(ctx, time.Now()); n != 2 {
