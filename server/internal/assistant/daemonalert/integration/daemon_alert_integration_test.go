@@ -173,7 +173,7 @@ func newIntegrationService(t *testing.T, sessions []proto.Session, targets []str
 		Devices: devs,
 		Store:   func() assistant.Store { return store },
 		Modules: []modapi.Module{},
-		Logf:    t.Logf,
+		Logf:    func(string, ...any) {}, // background work may outlive the test; never log through a finished T
 	})
 	t.Cleanup(s.Close)
 	s.ProfileChanged(ctx)
