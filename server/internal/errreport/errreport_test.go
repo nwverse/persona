@@ -737,16 +737,16 @@ func TestTee(t *testing.T) {
 		Sink: func(r wire.ErrorReport) { mu.Lock(); got = append(got, r); mu.Unlock() }}
 	_, _ = tee.Write([]byte("2026/11/06 09:00:00 inbox: round failed: x\n"))
 	on = true
-	_, _ = tee.Write([]byte("2026/11/06 09:00:00 all good\n2026/11/06 09:00:01 [abc] GET /api/v1/x -> 502 (3ms)\n"))
+	_, _ = tee.Write([]byte("2026/11/06 09:00:00 all good\n2026/11/06 09:00:01 [17387d82] GET /api/v1/x -> 502 (3ms)\n"))
 	_, _ = tee.Write([]byte("2026/11/06 09:00:02 mail: sync error: "))
 	_, _ = tee.Write([]byte("refused\n"))
 	_, _ = tee.Write([]byte(Reported + " handler GET /x: panic\nstack error\n"))
 	if !strings.Contains(buf.String(), "all good") || !strings.Contains(buf.String(), "round failed") {
 		t.Fatal("every line goes on")
 	}
-	if len(got) != 2 || got[0].Message != "[abc] GET /api/v1/x -> 502 (3ms)" || got[1].Message != "mail: sync error: refused" ||
-		got[0].Kind != "log" || got[0].Release != "v1" {
-		t.Fatalf("only error lines while on, whole, without the time; a reported write skipped: %+v", got)
+	if len(got) != 2 || got[0].Message != "GET /api/v1/x -> 502" || got[1].Message != "mail: sync error: refused" ||
+		got[0].Tags["request_id"] != "17387d82" || got[0].Tags["duration"] != "3ms" || got[0].Kind != "log" || got[0].Release != "v1" {
+		t.Fatalf("only error lines while on, without the time, the request's id and duration in tags; a reported write skipped: %+v", got)
 	}
 }
 
