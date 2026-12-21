@@ -203,6 +203,30 @@ export function findPRAuthReadFailure(task: DeliveryVerificationTaskLike | null 
   };
 }
 
+const GITHUB_AUTH_REASON_KEYS = new Map<string, string>([
+  ["extension_connected", "settings-assistantsettings.delivery_gate_github_auth_reason_extension_connected"],
+  ["env_token", "settings-assistantsettings.delivery_gate_github_auth_reason_env_token"],
+  ["token_file", "settings-assistantsettings.delivery_gate_github_auth_reason_token_file"],
+  ["cli_authenticated", "settings-assistantsettings.delivery_gate_github_auth_reason_cli_authenticated"],
+  ["custom_base", "settings-assistantsettings.delivery_gate_github_auth_reason_custom_base"],
+  ["forge_override", "settings-assistantsettings.delivery_gate_github_auth_reason_forge_override"],
+  ["cli_not_found", "settings-assistantsettings.delivery_gate_github_auth_reason_cli_not_found"],
+  ["cli_shadowed", "settings-assistantsettings.delivery_gate_github_auth_reason_cli_shadowed"],
+  ["cli_not_authenticated", "settings-assistantsettings.delivery_gate_github_auth_reason_cli_not_authenticated"],
+  ["cli_override_missing", "settings-assistantsettings.delivery_gate_github_auth_reason_cli_override_missing"],
+  ["cli_override_not_github_cli", "settings-assistantsettings.delivery_gate_github_auth_reason_cli_override_not_github_cli"],
+  ["token_file_unreadable", "settings-assistantsettings.delivery_gate_github_auth_reason_token_file_unreadable"],
+  ["cli_probe_timeout", "settings-assistantsettings.delivery_gate_github_auth_reason_cli_probe_timeout"],
+  ["cli_probe_failed", "settings-assistantsettings.delivery_gate_github_auth_reason_cli_probe_failed"],
+]);
+
+/** Maps stable wire reasons to localized copy; future codes never reach the screen as raw machine text. */
+export function githubAuthReasonKey(reason: string | undefined): string | null {
+  const normalized = reason?.trim();
+  if (!normalized) return null;
+  return GITHUB_AUTH_REASON_KEYS.get(normalized) ?? "settings-assistantsettings.delivery_gate_github_auth_reason_unknown";
+}
+
 /** Normalizes optional Hub github_auth_status; returns null for absent or unknown values so older Hubs degrade cleanly. */
 export function parseGitHubAuthStatus(raw: unknown): NormalizedGitHubAuthStatus | null {
   const obj = record(raw);

@@ -118,7 +118,7 @@ it("shows warning for missing/error github_auth_status when delivery_gate is act
   expect(host.querySelector('[data-testid="delivery-gate-github-auth-status"]')).toBeNull();
 
   // Missing state with active delivery_gate ("merged") shows warning + GitHub authentication button.
-  stored.github_auth_status = { state: "missing", reason: "no token" };
+  stored.github_auth_status = { state: "missing", reason: "cli_shadowed" };
   act(() => root.unmount());
   root = createRoot(host);
   await render();
@@ -126,6 +126,8 @@ it("shows warning for missing/error github_auth_status when delivery_gate is act
   expect(missingWarn).not.toBeNull();
   expect(missingWarn?.getAttribute("data-github-auth-state")).toBe("missing");
   expect(missingWarn?.textContent).toContain(t("settings-assistantsettings.delivery_gate_github_auth_missing"));
+  expect(missingWarn?.textContent).toContain(t("settings-assistantsettings.delivery_gate_github_auth_reason_cli_shadowed"));
+  expect(missingWarn?.textContent).not.toContain("cli_shadowed");
   const repoBtn = host.querySelector<HTMLButtonElement>('[data-testid="delivery-gate-open-repositories"]');
   expect(repoBtn).not.toBeNull();
   expect(repoBtn?.textContent).toContain(t("settings-assistantsettings.delivery_gate_github_auth_open_connector"));
@@ -137,7 +139,7 @@ it("shows warning for missing/error github_auth_status when delivery_gate is act
   expect(host.querySelector('[data-testid="delivery-gate-github-auth-warning"]')).toBeNull();
 
   // Error state with active delivery_gate ("live") shows error warning.
-  stored.github_auth_status = { state: "error", reason: "token expired" };
+  stored.github_auth_status = { state: "error", reason: "token_file_unreadable" };
   stored.delivery_gate = "live";
   act(() => root.unmount());
   root = createRoot(host);
@@ -146,6 +148,8 @@ it("shows warning for missing/error github_auth_status when delivery_gate is act
   expect(errorWarn).not.toBeNull();
   expect(errorWarn?.getAttribute("data-github-auth-state")).toBe("error");
   expect(errorWarn?.textContent).toContain(t("settings-assistantsettings.delivery_gate_github_auth_error"));
+  expect(errorWarn?.textContent).toContain(t("settings-assistantsettings.delivery_gate_github_auth_reason_token_file_unreadable"));
+  expect(errorWarn?.textContent).not.toContain("token_file_unreadable");
 
   // Ready state shows subtle green ready indicator.
   stored.github_auth_status = { state: "ready" };

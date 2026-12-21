@@ -8,6 +8,7 @@ import {
   isPRAuthMissingCheck,
   parseDeliveryVerification,
   parseGitHubAuthStatus,
+  githubAuthReasonKey,
   githubAuthSettingsHref,
   githubAuthStatusFromConnector,
   taskDeliveryVerification,
@@ -17,6 +18,22 @@ import {
 const AT_OLD = "2026-12-16T09:00:00Z";
 const AT_NEW = "2026-12-16T10:00:00Z";
 const PR_URL = "https://github.com/org/app/pull/42";
+const GITHUB_AUTH_REASON_CODES = [
+  "extension_connected",
+  "env_token",
+  "token_file",
+  "cli_authenticated",
+  "custom_base",
+  "forge_override",
+  "cli_not_found",
+  "cli_shadowed",
+  "cli_not_authenticated",
+  "cli_override_missing",
+  "cli_override_not_github_cli",
+  "token_file_unreadable",
+  "cli_probe_timeout",
+  "cli_probe_failed",
+] as const;
 
 describe("delivery-verification helpers", () => {
   it("requires both a GitHub PR and an explicit authentication missing signal", () => {
@@ -161,6 +178,17 @@ describe("delivery-verification helpers", () => {
     });
   });
 
+  it("maps all 14 stable auth reasons, trims codes, and hides unknown or blank values", () => {
+    for (const code of GITHUB_AUTH_REASON_CODES) {
+      expect(githubAuthReasonKey(code)).toBe(`settings-assistantsettings.delivery_gate_github_auth_reason_${code}`);
+    }
+    expect(githubAuthReasonKey("  cli_shadowed\n")).toBe("settings-assistantsettings.delivery_gate_github_auth_reason_cli_shadowed");
+    for (const code of ["future_reason", "toString", "__proto__"]) {
+      expect(githubAuthReasonKey(code)).toBe("settings-assistantsettings.delivery_gate_github_auth_reason_unknown");
+    }
+    for (const reason of [undefined, "", " \t\n "]) expect(githubAuthReasonKey(reason)).toBeNull();
+  });
+
   it("derives only certain auth states from the existing connector response", () => {
     expect(githubAuthStatusFromConnector({ source: "device", machines: [], scopes_known: true, missing: [] })).toEqual({ state: "ready" });
     expect(githubAuthStatusFromConnector({ source: "device", machines: [], scopes_known: true, missing: [{ scope: "repo", affects: [] }] })).toEqual({ state: "missing" });
@@ -215,6 +243,8 @@ describe("delivery-verification helpers", () => {
       "settings-assistantsettings.delivery_gate_github_auth_workaround",
       "settings-assistantsettings.delivery_gate_github_auth_open_connector",
       "settings-assistantsettings.delivery_gate_github_auth_ready",
+      ...GITHUB_AUTH_REASON_CODES.map((code) => `settings-assistantsettings.delivery_gate_github_auth_reason_${code}`),
+      "settings-assistantsettings.delivery_gate_github_auth_reason_unknown",
     ];
     for (const key of newKeys) {
       const matched = preload.some((entry) => entry === key || entry === key.split(".")[0] || (entry.endsWith("_") && key.startsWith(entry)));

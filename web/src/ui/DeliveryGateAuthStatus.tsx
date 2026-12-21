@@ -1,7 +1,7 @@
 // Shared GitHub authentication status notice rendered below the delivery_gate setting row
 // in both Settings v2 AutomationPage and legacy AssistantSettings.
 import { t } from "../i18n";
-import { parseGitHubAuthStatus } from "../lib/delivery-verification";
+import { githubAuthReasonKey, parseGitHubAuthStatus } from "../lib/delivery-verification";
 import { navigate } from "../lib/router";
 import type { GitHubAuthStatus } from "../lib/types";
 import { Button } from "./atoms";
@@ -39,6 +39,7 @@ export function DeliveryGateAuthStatus({
 
   if (deliveryGate === "off") return null;
 
+  const reasonKey = githubAuthReasonKey(status.reason);
   const openSettings = () => navigate(githubAuthHref);
   const messageKey = status.state === "error"
     ? "settings-assistantsettings.delivery_gate_github_auth_error"
@@ -60,9 +61,9 @@ export function DeliveryGateAuthStatus({
           <p className="text-submeta leading-relaxed text-ink-2 [overflow-wrap:anywhere]">
             {t("settings-assistantsettings.delivery_gate_github_auth_workaround")}
           </p>
-          {status.reason && (
+          {reasonKey && (
             <p className="text-submeta leading-snug text-ink-3 [overflow-wrap:anywhere]">
-              {status.reason}
+              {t(reasonKey)}
             </p>
           )}
         </div>
