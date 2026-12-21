@@ -192,6 +192,62 @@ func TestDownloadStreamsWholeFileAndRanges(t *testing.T) {
 	}
 }
 
+// An app that kept part of a file asks for the rest with Range and If-Range (#37542): the ETag of the revision it kept
+// gets a 206 of the rest, read across the node's chunks; any other (the file changed since, a weak ETag) gets the whole
+// file, so the app never joins bytes of two versions.
+func TestDownloadResumesWithIfRangeOnlyAtTheSameRevision(t *testing.T) {
+	data := bytes.Repeat([]byte{1, 2, 3, 5}, proto.FileDownloadChunkBytes/2+7)
+	from := proto.FileDownloadChunkBytes + 5
+	size := strconv.Itoa(len(data))
+	for _, test := range []struct {
+		name, revision, ifRange string
+		code                    int
+		want                    []byte
+		contentRange            string
+	}{
+		{"same revision", "r1", `"r1"`, 206, data[from:], "bytes " + strconv.Itoa(from) + "-" + strconv.Itoa(len(data)-1) + "/" + size},
+		{"file changed since", "r2", `"r1"`, 200, data, ""},
+		{"weak validator", "r1", `W/"r1"`, 200, data, ""},
+	} {
+		f := &downloadNode{data: data, revision: test.revision}
+		req := httptest.NewRequest("GET", "/api/v1/machines/m1/file/download?path=preview.mp4&cwd=/work", nil)
+		req.Header.Set("Range", "bytes="+strconv.Itoa(from)+"-")
+		req.Header.Set("If-Range", test.ifRange)
+		rec := httptest.NewRecorder()
+		downloadHub(t, f).ServeHTTP(rec, req)
+		if rec.Code != test.code || !bytes.Equal(rec.Body.Bytes(), test.want) || rec.Header().Get("Content-Range") != test.contentRange {
+			t.Fatalf("%s: status=%d size=%d headers=%v", test.name, rec.Code, rec.Body.Len(), rec.Header())
+		}
+		if rec.Header().Get("ETag") != `"`+test.revision+`"` || rec.Header().Get("Content-Length") != strconv.Itoa(len(test.want)) {
+			t.Fatalf("%s: headers=%v", test.name, rec.Header())
+		}
+	}
+}
+
+// The iPhone downloads with Accept-Encoding: identity (#37542): a text file then keeps its length (progress) and its
+// strong ETag (If-Range after a cut). Asked for gzipped, as a browser asks, it has neither.
+func TestDownloadOfTextAskedAsIdentityKeepsItsLengthAndETag(t *testing.T) {
+	data := bytes.Repeat([]byte("a line of a large made-up log\n"), 4096)
+	f := &downloadNode{data: data, mime: "text/plain; charset=utf-8", name: "big.log"}
+	mux := downloadHub(t, f)
+	for accept, gzipped := range map[string]bool{"identity": false, "gzip, deflate, br": true} {
+		rec := serveGzip(mux, gzipRequest("/api/v1/machines/m1/file/download?path=big.log", accept))
+		h := rec.Header()
+		if rec.Code != 200 || (h.Get("Content-Encoding") == "gzip") != gzipped {
+			t.Fatalf("%s: status=%d headers=%v", accept, rec.Code, h)
+		}
+		if gzipped {
+			if h.Get("Content-Length") != "" || h.Get("ETag") != `W/"r1"` {
+				t.Fatalf("%s: headers=%v", accept, h)
+			}
+			continue
+		}
+		if h.Get("Content-Length") != strconv.Itoa(len(data)) || h.Get("ETag") != `"r1"` || !bytes.Equal(rec.Body.Bytes(), data) {
+			t.Fatalf("%s: size=%d headers=%v", accept, rec.Body.Len(), h)
+		}
+	}
+}
+
 func TestDownloadRefusesOldNodesAndBadChunks(t *testing.T) {
 	for _, test := range []struct {
 		f           *downloadNode

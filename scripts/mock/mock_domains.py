@@ -178,6 +178,7 @@ DOMAINS = [
     "math_inline_mock",  # an Agents chat with inline formulas in its reply (#36057), MOCK_MATH_INLINE
     "plan_unverified_mock",  # an unverified plan task and the owner's own confirmation (#35900 follow-up), MOCK_PLAN_UNVERIFIED
     "approvals_mock",  # card submission counts and a blocked task decision, MOCK_APPROVALS
+    "big_download_mock",  # downloads of hundreds of MB from disk, Range / If-Range and their faults (#37542), MOCK_BIG_DOWNLOAD
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
