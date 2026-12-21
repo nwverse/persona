@@ -3,8 +3,10 @@ package iphone
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -124,5 +126,87 @@ func TestFindPhoneAsksTheBridgeOncePerAdvertisement(t *testing.T) {
 	match = func(context.Context, string, Service) (bool, error) { return false, errors.New("bridge broke") }
 	if got, err := findPhone(context.Background(), browse, match, "/rec"); got != nil || err == nil {
 		t.Fatalf("findPhone = %+v, %v", got, err)
+	}
+}
+
+func TestBrowseResolvesThreeStagePTRSRVA(t *testing.T) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origV4, origV6 := mdnsV4, mdnsV6
+	mdnsV4 = pc.LocalAddr().(*net.UDPAddr)
+	mdnsV6 = nil
+	var wg sync.WaitGroup
+	wg.Add(1)
+	t.Cleanup(func() {
+		_ = pc.Close()
+		wg.Wait()
+		mdnsV4, mdnsV6 = origV4, origV6
+	})
+
+	// Responder answers each DNS-SD stage with only the requested record type (no unsolicited Additionals):
+	// PTR -> SRV + TXT -> A.
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 9000)
+		for {
+			n, src, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var q dnsmessage.Message
+			if q.Unpack(buf[:n]) != nil || q.Header.Response {
+				continue
+			}
+			var answers []dnsmessage.Resource
+			for _, qu := range q.Questions {
+				name := strings.ToLower(qu.Name.String())
+				switch {
+				case qu.Type == dnsmessage.TypePTR && name == ServiceType:
+					answers = append(answers, dnsmessage.Resource{
+						Header: rrHeader(ServiceType, dnsmessage.TypePTR),
+						Body:   &dnsmessage.PTRResource{PTR: dnsmessage.MustNewName(testInstance)},
+					})
+				case qu.Type == dnsmessage.TypeSRV && name == strings.ToLower(testInstance):
+					answers = append(answers, dnsmessage.Resource{
+						Header: rrHeader(testInstance, dnsmessage.TypeSRV),
+						Body:   &dnsmessage.SRVResource{Port: 49152, Target: dnsmessage.MustNewName("phone-one.local.")},
+					})
+				case qu.Type == dnsmessage.TypeTXT && name == strings.ToLower(testInstance):
+					answers = append(answers, dnsmessage.Resource{
+						Header: rrHeader(testInstance, dnsmessage.TypeTXT),
+						Body:   &dnsmessage.TXTResource{TXT: []string{"identifier=ABC-123", "authTag=tag-of-ABC-123"}},
+					})
+				case qu.Type == dnsmessage.TypeA && name == "phone-one.local.":
+					answers = append(answers, dnsmessage.Resource{
+						Header: rrHeader("phone-one.local.", dnsmessage.TypeA),
+						Body:   &dnsmessage.AResource{A: [4]byte{192, 0, 2, 10}},
+					})
+				}
+			}
+			if len(answers) == 0 {
+				continue
+			}
+			resp := dnsmessage.Message{Header: dnsmessage.Header{Response: true, Authoritative: true}, Answers: answers}
+			if b, err := resp.Pack(); err == nil {
+				_, _ = pc.WriteTo(b, src)
+			}
+		}
+	}()
+
+	got, err := Browse(context.Background(), 40*time.Millisecond, func(svcs []Service) bool {
+		return len(svcs) == 1 && svcs[0].usable()
+	})
+	if err != nil {
+		t.Fatalf("Browse error: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("services = %+v, want 1", got)
+	}
+	s := got[0]
+	wantAddr := netip.MustParseAddr("192.0.2.10")
+	if !s.usable() || s.Port != 49152 || s.Host != "phone-one.local." || len(s.Addrs) != 1 || s.Addrs[0] != wantAddr {
+		t.Fatalf("service = %+v, want usable service with addr %v", s, wantAddr)
 	}
 }
