@@ -155,6 +155,7 @@ func (h *Manager) shutdown() {
 		h.DrainExtensions(context.Background(), ExtensionDrainRequest{Reason: "manager_shutdown", TimeoutMS: int(shutdownDrainGrace.Milliseconds())})
 	}
 	h.stopExtensions()
+	h.closeSessionBridge()
 	h.stopCollab() // the group turns in flight (collab_host.go)
 	if h.schedules != nil {
 		h.schedules.waitRuns() // join the schedule loop and all dispatched runs through their fenced finishes
@@ -285,6 +286,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/machines/{mid}/browser/cookies", withMachine(h.browserCookies))
 	api.HandleFunc("POST /api/v1/machines/{mid}/browser/cookies", withMachine(h.browserCookies))
 	api.HandleFunc("DELETE /api/v1/machines/{mid}/browser/cookies", withMachine(h.browserCookies))
+	api.HandleFunc("POST /api/v1/machines/{mid}/browser/cookies/sync", withMachine(h.syncBrowserCookies))
 	api.HandleFunc("GET /api/v1/machines/{mid}/iphone", withMachine(h.getIPhone))
 	api.HandleFunc("PUT /api/v1/machines/{mid}/iphone", withMachine(h.putIPhone))
 	api.HandleFunc("POST /api/v1/machines/{mid}/iphone/{action}", withMachine(h.postIPhoneJob))
@@ -345,6 +347,9 @@ func (h *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w = &localeWriter{ResponseWriter: w, lang: h.requestLang(r)}
 	w.Header().Set("Cache-Control", "no-store")
 	if socket {
+		if h.serveMigratableExtensionSocket(w, r) {
+			return
+		}
 		h.assistantSocket(w, r)
 		return
 	}
@@ -930,7 +935,7 @@ func (h *Manager) report() extwire.Report {
 				continue
 			}
 			for _, a := range p.Manifest.APIs() {
-				r.APIs = append(r.APIs, extwire.APIPrefix{Prefix: a.Prefix, Receipts: a.Receipts, Events: a.Events})
+				r.APIs = append(r.APIs, extwire.APIPrefix{Prefix: a.Prefix, Routes: a.Routes, Receipts: a.Receipts, Events: a.Events})
 			}
 		}
 		slices.Sort(r.PushGradingExtensions)
@@ -945,7 +950,12 @@ func (h *Manager) report() extwire.Report {
 		}
 		if b := h.browserOf(m); b != nil {
 			x.Browser, _ = json.Marshal(b)
-			x.ScreenPort = x.ScreenPort || b.Enabled
+			m.mu.Lock()
+			isDarwin := m.info.OS == "darwin"
+			m.mu.Unlock()
+			if isDarwin && b.Backend != CDPBrowserBackend {
+				x.ScreenPort = x.ScreenPort || b.Enabled
+			}
 		}
 		if p := h.iphoneOf(m); p != nil {
 			x.IPhone, _ = json.Marshal(p)
