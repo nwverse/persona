@@ -98,8 +98,8 @@ def merge_base(base):
 
 def changed_files(base):
     """Every path the change adds, edits or deletes since the merge base, a rename's old and new paths both."""
-    out = git("diff", "--name-only", "--no-renames", merge_base(base), "HEAD")
-    return sorted({line for line in out.splitlines() if line})
+    out = git("diff", "--name-only", "--no-renames", "-z", merge_base(base), "HEAD")
+    return sorted({path for path in out.split("\0") if path})
 
 
 def full_reason(paths):
@@ -110,15 +110,25 @@ def full_reason(paths):
     return ""
 
 
-def go_graph(root=ROOT):
-    """{import path: (directory relative to the repository, imports, test imports)} for the server module's packages."""
+def _list_go_packages(root, module_dir):
     fmt = "{{.ImportPath}}\t{{.Dir}}\t{{join .Imports \",\"}}\t{{join .TestImports \",\"}},{{join .XTestImports \",\"}}"
-    out = _proc.check_output(["go", "list", "-e", "-f", fmt, "./..."], cwd=root / "server", timeout=300)
-    graph = {}
+    out = _proc.check_output(["go", "list", "-e", "-f", fmt, "./..."], cwd=module_dir, timeout=300)
+    root_real = os.path.realpath(root)
+    found = {}
     for line in out.splitlines():
         path, directory, imports, tests = line.split("\t")
-        rel = os.path.relpath(directory, root).replace(os.sep, "/")
-        graph[path] = (rel, {i for i in imports.split(",") if i}, {i for i in tests.split(",") if i})
+        rel = os.path.relpath(os.path.realpath(directory), root_real).replace(os.sep, "/")
+        found[path] = (rel, {i for i in imports.split(",") if i}, {i for i in tests.split(",") if i})
+    return found
+
+
+def go_graph(root=ROOT):
+    """{import path: (directory relative to the repository, imports, test imports)} for the server and sdk/go modules."""
+    graph = _list_go_packages(root, root / "server")
+    sdk_dir = root / "sdk/go"
+    if (sdk_dir / "go.mod").is_file():
+        for path, entry in _list_go_packages(root, sdk_dir).items():
+            graph.setdefault(path, entry)
     return graph
 
 
@@ -139,7 +149,7 @@ def owning_packages(paths, graph):
             matched = False
             while directory and directory != ".":
                 pkg = SDK_MODULE + directory[len("sdk/go"):] if directory != "sdk/go" else SDK_MODULE
-                if pkg in sdk_pkgs:
+                if pkg in sdk_pkgs or pkg in graph:
                     found.add(pkg)
                     matched = True
                     break
@@ -161,6 +171,10 @@ def owning_packages(paths, graph):
     return found
 
 
+def _is_server_package(rel):
+    return rel == "server" or rel.startswith("server/")
+
+
 def affected_packages(changed_pkgs, graph):
     """The server packages whose build or tests reach a changed package: the reverse import closure of changed_pkgs,
     then each package whose tests import one of those (a test import of a test-only package changes nothing else)."""
@@ -174,8 +188,8 @@ def affected_packages(changed_pkgs, graph):
             if importer not in reached:
                 reached.add(importer)
                 todo.append(importer)
-    tested = {path for path in graph if path in reached}
-    tested |= {path for path, (_, _, tests) in graph.items() if tests & reached}
+    tested = {path for path, (rel, _, _) in graph.items() if _is_server_package(rel) and path in reached}
+    tested |= {path for path, (rel, _, tests) in graph.items() if _is_server_package(rel) and (tests & reached)}
     return tested
 
 
