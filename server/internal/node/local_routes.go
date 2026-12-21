@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -42,7 +43,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		}()
 		pid, pidErr := peerPID(c)
 		if pidErr != nil || !peerSameUser(c) {
-			_ = json.NewEncoder(c).Encode(readonlyReportPeerRefusal(req))
+			_ = json.NewEncoder(c).Encode(readonlyreport.FailureResult(req.Kind, readonlyreport.PeerRefusalMessage))
 			return
 		}
 		_ = json.NewEncoder(c).Encode(n.readonlyReportSocketRPC(ctx, req, pid))

@@ -602,14 +602,17 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 	if guarded {
 		before = func() error { return n.checkAutomaticStop(ctx, id) }
 	}
-	n.revokeReadonlyReportsForSession(id)
 	stopped, err = n.quitAgentChecked(ctx, id, a.PaneID, before)
+	exited := false
 	if herdr.IsPaneNotFound(err) {
 		if err := n.confirmHerdrPaneGone(ctx, id, a.PaneID); err != nil {
 			return false, err
 		}
+		exited = true
 	} else if err != nil || !stopped {
 		return stopped, err
+	} else {
+		exited = true
 	}
 	if conversation, isCompanion := agyConversationID(origID); isCompanion && id != origID {
 		// A twin pane can have appeared during the quit verification; quitAgent only proves the
@@ -620,6 +623,9 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 	}
 	if stopped {
 		n.state.stopped(id, cause)
+	}
+	if exited {
+		n.readonlyReports.RevokeSession(id)
 	}
 	return stopped, nil
 }
@@ -1052,7 +1058,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		argv = append(argv, readonlyReportArgs(n.bin)...)
 		defer func() {
 			if !keepReports {
-				n.revokeReadonlyReports(reportToken)
+				n.readonlyReports.Revoke(reportToken)
 			}
 		}()
 	}

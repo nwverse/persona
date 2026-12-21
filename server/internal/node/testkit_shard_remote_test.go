@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/coder/websocket"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 	"io"
@@ -223,18 +222,6 @@ func (f *remoteFixture) serve(w http.ResponseWriter, r *http.Request) {
 			if models != nil {
 				result = models
 			}
-		case "mcpServerStatus/list":
-			name, _ := p["serverName"].(string)
-			if name == "" {
-				name = "persona_reports"
-			}
-			tools := map[string]any{}
-			for _, tool := range assistantwire.ReadonlyReportToolNames {
-				tools[tool] = map[string]any{"name": tool, "inputSchema": map[string]any{"type": "object"}}
-			}
-			result = map[string]any{"data": []any{map[string]any{
-				"name": name, "runtimeStatus": "connected", "tools": tools, "toolsError": "",
-			}}}
 		}
 		f.push(map[string]any{"id": m.ID, "result": result})
 		f.mu.Lock()

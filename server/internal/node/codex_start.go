@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -246,7 +247,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		}
 		defer func() {
 			if !reportKeep {
-				n.revokeReadonlyReports(reportToken)
+				n.readonlyReports.Revoke(reportToken)
 			}
 		}()
 	}
@@ -302,7 +303,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		}
 		argv = codexExecutionArgs(argv, runs)
 		if localReports {
-			argv = insertBeforeDashDash(argv, readonlyReportArgs(n.bin))
+			argv = insertBeforeDashDash(argv, readonlyreport.Args(n.bin))
 		}
 		if hookActive && codexOnRemote(argv) {
 			return nil, fmt.Errorf("codex --remote connects to an external app-server and cannot run while %s is active", launchhook.EnvVar)

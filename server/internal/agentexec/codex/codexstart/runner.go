@@ -36,25 +36,36 @@ const StartMarker = "PERSONA_CODEX_START=1"
 // for the local persona_reports MCP server; an external hook that receives or
 // rewrites the launch environment must never observe it.
 type ReadonlyReportStartError struct {
-	Reason string
-	Err    error
+	reason string
+	err    error
+}
+
+func NewReadonlyReportStartError(reason string, err error) *ReadonlyReportStartError {
+	return &ReadonlyReportStartError{reason: reason, err: err}
+}
+
+func (e *ReadonlyReportStartError) Reason() string {
+	if e == nil {
+		return ""
+	}
+	return e.reason
 }
 
 func (e *ReadonlyReportStartError) Error() string {
 	if e == nil {
 		return "codex-start read-only reporting error"
 	}
-	if e.Err == nil {
-		return "codex-start read-only reporting refused: " + e.Reason
+	if e.err == nil {
+		return "codex-start read-only reporting refused: " + e.reason
 	}
-	return "codex-start read-only reporting refused (" + e.Reason + "): " + e.Err.Error()
+	return "codex-start read-only reporting refused (" + e.reason + "): " + e.err.Error()
 }
 
 func (e *ReadonlyReportStartError) Unwrap() error {
 	if e == nil {
 		return nil
 	}
-	return e.Err
+	return e.err
 }
 
 func envHasKey(env []string, key string) bool {
@@ -76,10 +87,7 @@ func withoutEnvKey(env []string, key string) []string {
 func hookReadonlyReportTokenError(env, explicit []string, hookVar string) error {
 	key := nodeclient.ReadonlyReportTokenEnv
 	if envHasKey(env, key) || envHasKey(explicit, key) {
-		return &ReadonlyReportStartError{
-			Reason: "launch_hook_active",
-			Err:    fmt.Errorf("local read-only reporting token cannot cross the external launch hook (%s); start without the hook or without local reporting", hookVar),
-		}
+		return NewReadonlyReportStartError("launch_hook_active", fmt.Errorf("local read-only reporting token cannot cross the external launch hook (%s); start without the hook or without local reporting", hookVar))
 	}
 	return nil
 }

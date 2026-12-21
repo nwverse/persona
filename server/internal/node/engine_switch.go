@@ -562,7 +562,7 @@ func (n *Node) watchLateCodex(c *engineCarry, prompt string) {
 	n.mu.Lock()
 	if n.panes[pane] == c.id {
 		delete(n.panes, pane)
-		n.revokePaneReportsLocked(pane)
+		n.readonlyReports.RevokePane(pane)
 	}
 	if n.codexStarting == nil {
 		n.codexStarting = map[string]bool{}

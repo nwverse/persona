@@ -153,7 +153,7 @@ func (n *Node) evictHerdrPane(h *herdrHost, pane string) {
 		}
 	}
 	delete(n.panes, pane)
-	n.revokePaneReportsLocked(pane)
+	n.readonlyReports.RevokePane(pane)
 	for id, alias := range n.idAlias {
 		if alias.pane == pane {
 			delete(n.idAlias, id)
@@ -1110,7 +1110,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			delete(n.codexManual, pane)
 			if n.panes[pane] == thread {
 				delete(n.panes, pane)
-				n.revokePaneReportsLocked(pane)
+				n.readonlyReports.RevokePane(pane)
 			}
 		}
 	}

@@ -52,7 +52,7 @@ func TestExecWithHookRefusesReadonlyReportToken(t *testing.T) {
 			}
 			_, _, _, _, err := codexstart.ExecWithHook(context.Background(), "/usr/bin/codex", []string{"codex"}, tc.env, explicit, ports)
 			var startErr *codexstart.ReadonlyReportStartError
-			if !errors.As(err, &startErr) || startErr.Reason != "launch_hook_active" {
+			if !errors.As(err, &startErr) || startErr.Reason() != "launch_hook_active" {
 				t.Fatalf("ExecWithHook error = %v, want ReadonlyReportStartError(launch_hook_active)", err)
 			}
 			if hookCalled {
@@ -96,7 +96,7 @@ func TestRunStartFileRefusesReadonlyReportTokenBeforeLaunchHook(t *testing.T) {
 		ReadonlyReportToken: token,
 	}, true, ports)
 	var startErr *codexstart.ReadonlyReportStartError
-	if !errors.As(err, &startErr) || startErr.Reason != "launch_hook_active" {
+	if !errors.As(err, &startErr) || startErr.Reason() != "launch_hook_active" {
 		t.Fatalf("RunStartFile error = %v, want ReadonlyReportStartError(launch_hook_active)", err)
 	}
 	if hookCalled {

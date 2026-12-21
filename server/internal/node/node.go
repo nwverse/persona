@@ -52,6 +52,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/screenport"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
@@ -77,8 +78,7 @@ import (
 
 type Node struct {
 	logical                  *sessionexec.Binding[context.Context]
-	readonlyReports          map[string]readonlyReportGrant
-	readonlyEpoch            string                     // hex generation prefix of this Node instance's report tokens
+	readonlyReports          *readonlyreport.Registry
 	answerOnly               steerrest.AnswerOnlyGuards // answer-again turns must not execute/write tools (#33624 R2-Q5)
 	cacheWarm                *assistantCachePool
 	pollExists               pollExistsCache
@@ -868,10 +868,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	n.serveCtx = ctx
-	// The local reporting grants belong to this Node connection generation.
-	// A new connection/process must issue fresh grants; old tokens are rejected
-	// as stale instead of surviving a reconnect or restart.
-	defer n.revokeAllReadonlyReports()
+	defer n.releaseReadonlyReports() // standalone ends grants; resident shares them through carry
 	if n.keeper() != nil {
 		defer n.handOverAssistants() // last, once nothing of this connection runs (assistant_keep.go)
 	}
