@@ -78,9 +78,16 @@ func TestSDKEnvelope(t *testing.T) {
 		strings.Repeat("x", telemetry.EnvelopeSentMost)); code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("too big: %d", code)
 	}
-	// #38076: only a body over the limit is "too big"; one cut short may go again, and an app that left is told apart
-	cutShort := func(ctx context.Context) int {
-		body := io.MultiReader(strings.NewReader("{}\n{\"type\":\"event\"}\n"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	// #38076: only a body over the limit is "too big"; one cut short may go again, and an app that left while
+	// sending it (its request's context ends mid-body, as the server's does when the connection closes) is told apart
+	cutShort := func(leaves bool) int {
+		ctx, leave := context.WithCancel(context.Background())
+		defer leave()
+		broken := iotest.ErrReader(io.ErrUnexpectedEOF)
+		if leaves {
+			broken = readerFunc(func([]byte) (int, error) { leave(); return 0, io.ErrUnexpectedEOF })
+		}
+		body := io.MultiReader(strings.NewReader("{}\n{\"type\":\"event\"}\n"), broken)
 		req := httptest.NewRequest("POST", "/api/v1/telemetry/envelope", body).WithContext(ctx)
 		req.RemoteAddr = "127.0.0.1:12345"
 		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
@@ -88,12 +95,10 @@ func TestSDKEnvelope(t *testing.T) {
 		mux.ServeHTTP(rec, req)
 		return rec.Code
 	}
-	if code := cutShort(context.Background()); code != http.StatusRequestTimeout {
+	if code := cutShort(false); code != http.StatusRequestTimeout {
 		t.Fatalf("a body cut short: %d", code)
 	}
-	left, leave := context.WithCancel(context.Background())
-	leave()
-	if code := cutShort(left); code != apierr.StatusClientClosedRequest {
+	if code := cutShort(true); code != apierr.StatusClientClosedRequest {
 		t.Fatalf("an app that left: %d", code)
 	}
 	// sentry-cocoa sends gzip
@@ -168,3 +173,8 @@ func TestSDKEnvelopeBudget(t *testing.T) {
 		t.Fatalf("the next minute: waits %d", wait)
 	}
 }
+
+// readerFunc is a Read of its own, for a body that fails a particular way.
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
