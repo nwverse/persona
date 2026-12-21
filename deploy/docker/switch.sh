@@ -287,6 +287,7 @@ LOCK_HELD=0
 LOCK_INHERITED=0
 LOCK_META_WRITTEN=0
 RECLAIM_HELD=0
+RECLAIM_TAKEOVER_PATH=""
 LOCK_TOKEN=""
 RESUME_ARMED=0
 CHILD_PID=""
@@ -396,40 +397,84 @@ lock_child_is_alive() {
   [[ $cpid =~ ^[1-9][0-9]*$ ]] && pid_is_alive "$cpid"
 }
 
+release_reclaim_takeover() {
+  if [ -n "$RECLAIM_TAKEOVER_PATH" ]; then
+    rmdir "$RECLAIM_TAKEOVER_PATH" 2>/dev/null || true
+    RECLAIM_TAKEOVER_PATH=""
+  fi
+}
+
 release_reclaim_guard() {
   if [ "$RECLAIM_HELD" -eq 1 ]; then
     RECLAIM_HELD=0
     rmdir "$RECLAIM_LOCK_PATH" 2>/dev/null || true
   fi
+  release_reclaim_takeover
 }
 
 try_acquire_reclaim_guard() {
-  local now="$1" guard_mtime stale_tmp stale_mtime check_now
+  local now="$1" guard_mtime check_now bucket takeover_dir tk tk_mtime stale_tmp
   if mkdir "$RECLAIM_LOCK_PATH" 2>/dev/null; then
     RECLAIM_HELD=1
     return 0
   fi
-  if [ -d "$RECLAIM_LOCK_PATH" ]; then
+  if [ ! -d "$RECLAIM_LOCK_PATH" ] || [ -L "$RECLAIM_LOCK_PATH" ]; then
+    return 1
+  fi
+  guard_mtime="$(path_mtime "$RECLAIM_LOCK_PATH")"
+  if [ "$guard_mtime" -le 0 ] || [ $((now - guard_mtime)) -lt "$STALE_LOCK_GRACE" ]; then
+    return 1
+  fi
+
+  # Serialize stale .reclaim.d takeover via a time-bucketed latch so a slow waiter
+  # can never move away a fresh .reclaim.d created by a concurrent winner.
+  for tk in "${RECLAIM_LOCK_PATH}".takeover.*.d; do
+    if [ ! -d "$tk" ] || [ -L "$tk" ]; then continue; fi
+    tk_mtime="$(path_mtime "$tk")"
+    if [ "$tk_mtime" -gt 0 ] && [ $((now - tk_mtime)) -ge "$STALE_LOCK_GRACE" ]; then
+      rmdir "$tk" 2>/dev/null || true
+    else
+      return 1
+    fi
+  done
+
+  bucket=$((now / STALE_LOCK_GRACE))
+  takeover_dir="${RECLAIM_LOCK_PATH}.takeover.${bucket}.d"
+  mkdir "$takeover_dir" 2>/dev/null || return 1
+  RECLAIM_TAKEOVER_PATH="$takeover_dir"
+
+  check_now="$(date +%s)"
+  for tk in "${RECLAIM_LOCK_PATH}".takeover.*.d; do
+    if [ ! -d "$tk" ] || [ -L "$tk" ] || [ "$tk" = "$takeover_dir" ]; then continue; fi
+    tk_mtime="$(path_mtime "$tk")"
+    if [ "$tk_mtime" -le 0 ] || [ $((check_now - tk_mtime)) -lt "$STALE_LOCK_GRACE" ]; then
+      release_reclaim_takeover
+      return 1
+    fi
+  done
+
+  if [ -d "$RECLAIM_LOCK_PATH" ] && [ ! -L "$RECLAIM_LOCK_PATH" ]; then
     guard_mtime="$(path_mtime "$RECLAIM_LOCK_PATH")"
-    if [ "$guard_mtime" -gt 0 ] && [ $((now - guard_mtime)) -ge "$STALE_LOCK_GRACE" ]; then
+    if [ "$guard_mtime" -gt 0 ] && [ $((check_now - guard_mtime)) -ge "$STALE_LOCK_GRACE" ]; then
       stale_tmp="${RECLAIM_LOCK_PATH}.stale.$$.${RANDOM:-0}"
       if mv "$RECLAIM_LOCK_PATH" "$stale_tmp" 2>/dev/null; then
-        check_now="$(date +%s)"
-        stale_mtime="$(path_mtime "$stale_tmp")"
-        if [ "$stale_mtime" -gt 0 ] && [ $((check_now - stale_mtime)) -lt "$STALE_LOCK_GRACE" ]; then
-          if ! mv "$stale_tmp" "$RECLAIM_LOCK_PATH" 2>/dev/null; then
-            rm -rf "$stale_tmp" 2>/dev/null || true
-          fi
-          return 1
-        fi
         rm -rf "$stale_tmp" 2>/dev/null || true
         if mkdir "$RECLAIM_LOCK_PATH" 2>/dev/null; then
           RECLAIM_HELD=1
+          release_reclaim_takeover
           return 0
         fi
       fi
     fi
+  elif [ ! -e "$RECLAIM_LOCK_PATH" ] && [ ! -L "$RECLAIM_LOCK_PATH" ]; then
+    if mkdir "$RECLAIM_LOCK_PATH" 2>/dev/null; then
+      RECLAIM_HELD=1
+      release_reclaim_takeover
+      return 0
+    fi
   fi
+
+  release_reclaim_takeover
   return 1
 }
 

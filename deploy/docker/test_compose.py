@@ -1066,8 +1066,30 @@ esac
                 encoding="utf-8",
             )
             guard.mkdir()
+            guard_ino = guard.stat().st_ino
+            # 1. Fresh .reclaim.d must never be moved, stolen, or polluted with nested directories.
+            res = self._run(tmp, "--lock-file", str(lock), "--lock-wait", "0", "--reload-manager")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(guard.stat().st_ino, guard_ino)
+            self.assertEqual(list(guard.iterdir()), [])
+            self.assertTrue((lock / "meta").is_file())
+
+            # 2. Expired .reclaim.d with an active fresh takeover latch must yield without touching .reclaim.d.
             old_ts = time.time() - 60
             os.utime(guard, (old_ts, old_ts))
+            fresh_tk = root / "maint.lock.reclaim.d.takeover.999999.d"
+            fresh_tk.mkdir()
+            res = self._run(tmp, "--lock-file", str(lock), "--lock-wait", "0", "--reload-manager")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(guard.stat().st_ino, guard_ino)
+            self.assertEqual(list(guard.iterdir()), [])
+            self.assertTrue(fresh_tk.is_dir())
+            fresh_tk.rmdir()
+
+            # 3. Expired takeover latch + expired .reclaim.d with 4 concurrent waiters: single reclaim, zero residue.
+            stale_tk = root / "maint.lock.reclaim.d.takeover.0.d"
+            stale_tk.mkdir()
+            os.utime(stale_tk, (old_ts, old_ts))
 
             env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"])
             procs = [
