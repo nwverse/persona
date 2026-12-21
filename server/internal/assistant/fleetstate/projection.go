@@ -30,9 +30,9 @@ func AgentState(sess proto.Session, seenAt time.Time) string {
 	case proto.StatusIdle:
 		return proto.StateIdle
 	case proto.StatusInterrupted:
-		// A restart is resumable, unlike an offline terminal. With no
-		// host state, keep the status-only row so older clients also
-		// infer the restart reason. Never erase an explicit unknown.
+		// An interrupted host has stopped. Its status still conveys
+		// the restart and resume action. Never turn an explicit unknown
+		// or conflicting activity into a quiet state.
 		if sess.State == proto.StateNeedsYou {
 			return proto.StateNeedsYou
 		}
@@ -42,7 +42,7 @@ func AgentState(sess proto.Session, seenAt time.Time) string {
 		if sess.State != "" && sess.State != proto.StateOffline {
 			return proto.StateUnknown
 		}
-		return sess.State
+		return proto.StateOffline
 	case proto.StatusOffline:
 		return proto.StateOffline
 	}
