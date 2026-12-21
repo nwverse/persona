@@ -190,30 +190,80 @@ if [ -n "$MANAGER_IMAGE" ] && [ "$WITH_MANAGER" -eq 0 ] && [ "$MANAGER_IF_CHANGE
   exit 2
 fi
 
+canonicalize_path() {
+  local p="$1" dir base abs_dir
+  if [ "$p" != "/" ]; then
+    p="${p%/}"
+  fi
+  if command -v realpath >/dev/null 2>&1; then
+    if realpath "$p" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  if command -v readlink >/dev/null 2>&1; then
+    if readlink -f "$p" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  dir="$(dirname "$p")"
+  base="$(basename "$p")"
+  if [ -d "$dir" ]; then
+    abs_dir="$(CDPATH="" cd -P -- "$dir" >/dev/null 2>&1 && pwd -P)"
+    if [ -n "$abs_dir" ]; then
+      printf '%s/%s\n' "${abs_dir%/}" "$base"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$p"
+}
+
+canonicalize_lock_path() {
+  local p="$1" dir base abs_dir
+  if [ "$p" != "/" ]; then
+    p="${p%/}"
+  fi
+  dir="$(dirname "$p")"
+  base="$(basename "$p")"
+  abs_dir="$(canonicalize_path "$dir")"
+  printf '%s/%s\n' "${abs_dir%/}" "$base"
+}
+
+hash_string() {
+  local input="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$input" | sha256sum | awk '{print substr($1, 1, 24)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$input" | shasum -a 256 | awk '{print substr($1, 1, 24)}'
+  elif command -v cksum >/dev/null 2>&1; then
+    printf '%s' "$input" | cksum | awk '{print $1 "-" $2}'
+  elif command -v md5sum >/dev/null 2>&1; then
+    printf '%s' "$input" | md5sum | awk '{print substr($1, 1, 24)}'
+  elif command -v md5 >/dev/null 2>&1; then
+    printf '%s' "$input" | md5 -q 2>/dev/null | awk '{print substr($1, 1, 24)}'
+  else
+    printf '%s' "$input" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-80
+  fi
+}
+
 if [ -z "$COMPOSE_FILE" ]; then
   if [ -f "./compose.yaml" ]; then
     COMPOSE_FILE="./compose.yaml"
   else
-    COMPOSE_FILE="$(cd "$(dirname "$0")" && pwd)/compose.yaml"
+    COMPOSE_FILE="$(CDPATH="" cd -P -- "$(dirname "$0")" >/dev/null 2>&1 && pwd -P)/compose.yaml"
   fi
 fi
 
-compose_dir="$(dirname "$COMPOSE_FILE")"
-compose_base="$(basename "$COMPOSE_FILE")"
-if [ -d "$compose_dir" ]; then
-  COMPOSE_ABS="$(cd "$compose_dir" && pwd)/${compose_base}"
-else
-  COMPOSE_ABS="$COMPOSE_FILE"
-fi
+COMPOSE_ABS="$(canonicalize_path "$COMPOSE_FILE")"
 
 if [ -n "$LOCK_FILE_OPT" ]; then
-  LOCK_PATH="$LOCK_FILE_OPT"
+  LOCK_PATH="$(canonicalize_lock_path "$LOCK_FILE_OPT")"
 elif [ -n "${PERSONA_MAINTENANCE_LOCK_FILE:-}" ]; then
-  LOCK_PATH="$PERSONA_MAINTENANCE_LOCK_FILE"
+  LOCK_PATH="$(canonicalize_lock_path "$PERSONA_MAINTENANCE_LOCK_FILE")"
 else
-  compose_hash="$(printf '%s' "$COMPOSE_ABS" | cksum | awk '{print $1 "-" $2}')"
-  LOCK_PATH="${PERSONA_MAINTENANCE_LOCK_DIR:-/tmp}/persona-switch-${compose_hash}.lock.d"
+  compose_hash="$(hash_string "$COMPOSE_ABS")"
+  LOCK_PATH="$(canonicalize_lock_path "${PERSONA_MAINTENANCE_LOCK_DIR:-/tmp}/persona-switch-${compose_hash}.lock.d")"
 fi
+RECLAIM_LOCK_PATH="${LOCK_PATH}.reclaim.d"
 
 if [ "$RUN_LOCKED" -eq 1 ]; then
   LOCK_OP="run-locked"
@@ -236,6 +286,7 @@ fi
 LOCK_HELD=0
 LOCK_INHERITED=0
 LOCK_META_WRITTEN=0
+RECLAIM_HELD=0
 LOCK_TOKEN=""
 RESUME_ARMED=0
 CHILD_PID=""
@@ -244,24 +295,43 @@ current_hostname() {
   hostname 2>/dev/null || uname -n 2>/dev/null || printf 'unknown\n'
 }
 
-read_lock_field() {
-  local file="$1" want="$2" k v
+read_lock_meta_snapshot() {
+  local file="$1"
   [ -f "$file" ] || return 0
-  while IFS='=' read -r k v; do
+  cat "$file" 2>/dev/null || true
+}
+
+lock_field_from_snapshot() {
+  local snapshot="$1" want="$2" k v
+  [ -n "$snapshot" ] || return 0
+  while IFS='=' read -r k v || [ -n "$k" ]; do
     if [ "$k" = "$want" ]; then
       printf '%s\n' "$v"
       return 0
     fi
-  done < "$file"
+  done <<< "$snapshot"
 }
 
 pid_is_alive() {
-  local pid="$1"
+  local pid="$1" err="" stat_line="" state=""
   [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
-  if kill -0 "$pid" 2>/dev/null; then
+  if err="$(LC_ALL=C kill -0 "$pid" 2>&1)"; then
+    if [ -r "/proc/$pid/stat" ]; then
+      stat_line="$(cat "/proc/$pid/stat" 2>/dev/null || true)"
+      state="${stat_line##*) }"
+      state="${state%% *}"
+      if [ "$state" = "Z" ]; then
+        return 1
+      fi
+    fi
     return 0
   fi
-  # kill -0 fails with EPERM when another user owns a live process.
+  # kill -0 fails with EPERM when another user owns a live process (even under hidepid=2 / BusyBox).
+  case "$err" in
+    *"Operation not permitted"*|*"not permitted"*|*"Permission denied"*)
+      return 0
+      ;;
+  esac
   if [ -d "/proc/$pid" ]; then
     return 0
   fi
@@ -296,21 +366,114 @@ EOF
   mv "$tmp" "${LOCK_PATH}/meta"
 }
 
+release_reclaim_guard() {
+  if [ "$RECLAIM_HELD" -eq 1 ]; then
+    RECLAIM_HELD=0
+    rmdir "$RECLAIM_LOCK_PATH" 2>/dev/null || true
+  fi
+}
+
+try_acquire_reclaim_guard() {
+  local now="$1" guard_mtime
+  if mkdir "$RECLAIM_LOCK_PATH" 2>/dev/null; then
+    RECLAIM_HELD=1
+    return 0
+  fi
+  if [ -d "$RECLAIM_LOCK_PATH" ]; then
+    guard_mtime="$(path_mtime "$RECLAIM_LOCK_PATH")"
+    if [ "$guard_mtime" -gt 0 ] && [ $((now - guard_mtime)) -ge "$STALE_LOCK_GRACE" ]; then
+      rmdir "$RECLAIM_LOCK_PATH" 2>/dev/null || true
+      if mkdir "$RECLAIM_LOCK_PATH" 2>/dev/null; then
+        RECLAIM_HELD=1
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+try_reclaim_dead_pid_lock() {
+  local host="$1" now="$2"
+  local meta_file="${LOCK_PATH}/meta"
+  local snap1 snap2 pid1 host1 token1 token2 op1 label1 tombstone reclaimed=1
+
+  try_acquire_reclaim_guard "$now" || return 1
+
+  snap1="$(read_lock_meta_snapshot "$meta_file")"
+  pid1="$(lock_field_from_snapshot "$snap1" pid)"
+  host1="$(lock_field_from_snapshot "$snap1" host)"
+  token1="$(lock_field_from_snapshot "$snap1" token)"
+  op1="$(lock_field_from_snapshot "$snap1" op)"
+  label1="$(lock_field_from_snapshot "$snap1" label)"
+
+  if [ -n "$token1" ] && [ -n "$host1" ] && [ "$host1" = "$host" ] && \
+     [[ $pid1 =~ ^[1-9][0-9]*$ ]] && ! pid_is_alive "$pid1"; then
+    # Re-read token after confirming pid1 is dead: pid1 can no longer release the lock,
+    # and the reclaim guard serializes all reclaimers, preventing ABA deletion of a live lock.
+    snap2="$(read_lock_meta_snapshot "$meta_file")"
+    token2="$(lock_field_from_snapshot "$snap2" token)"
+    if [ -n "$token2" ] && [ "$token2" = "$token1" ]; then
+      tombstone="${LOCK_PATH}.stale.$$.${RANDOM:-0}"
+      if mv "$LOCK_PATH" "$tombstone" 2>/dev/null; then
+        echo "switch: reclaimed stale maintenance lock from dead pid=${pid1} op=${op1:-unknown} label=${label1:-unknown}" >&2
+        rm -rf "$tombstone" 2>/dev/null || true
+        reclaimed=0
+      fi
+    fi
+  fi
+
+  release_reclaim_guard
+  return "$reclaimed"
+}
+
+try_reclaim_incomplete_lock() {
+  local now="$1"
+  local meta_file="${LOCK_PATH}/meta"
+  local now_check dir_mtime tombstone reclaimed=1
+
+  try_acquire_reclaim_guard "$now" || return 1
+
+  if [ -d "$LOCK_PATH" ] && [ ! -f "$meta_file" ]; then
+    now_check="$(date +%s)"
+    dir_mtime="$(path_mtime "$LOCK_PATH")"
+    if [ "$dir_mtime" -gt 0 ] && [ $((now_check - dir_mtime)) -ge "$STALE_LOCK_GRACE" ] && [ ! -f "$meta_file" ]; then
+      tombstone="${LOCK_PATH}.stale.$$.${RANDOM:-0}"
+      if mv "$LOCK_PATH" "$tombstone" 2>/dev/null; then
+        echo "switch: reclaimed incomplete stale maintenance lock (${LOCK_PATH})" >&2
+        rm -rf "$tombstone" 2>/dev/null || true
+        reclaimed=0
+      fi
+    fi
+  fi
+
+  release_reclaim_guard
+  return "$reclaimed"
+}
+
 release_maintenance_lock() {
   if [ "$LOCK_HELD" -ne 1 ] || [ "$LOCK_INHERITED" -eq 1 ]; then
     return 0
   fi
   LOCK_HELD=0
-  if [ "$LOCK_META_WRITTEN" -eq 0 ] && [ -d "$LOCK_PATH" ] && [ ! -f "${LOCK_PATH}/meta" ]; then
-    rm -rf "$LOCK_PATH" 2>/dev/null || true
+  if [ "$LOCK_META_WRITTEN" -eq 0 ]; then
+    rm -f "${LOCK_PATH}/meta.tmp.$$" 2>/dev/null || true
+    rmdir "$LOCK_PATH" 2>/dev/null || true
     return 0
   fi
-  local current_token=""
-  if [ -f "${LOCK_PATH}/meta" ]; then
-    current_token="$(read_lock_field "${LOCK_PATH}/meta" token)"
-  fi
+  local meta_snapshot="" current_token="" rel_path=""
+  meta_snapshot="$(read_lock_meta_snapshot "${LOCK_PATH}/meta")"
+  current_token="$(lock_field_from_snapshot "$meta_snapshot" token)"
   if [ -n "$LOCK_TOKEN" ] && [ "$current_token" = "$LOCK_TOKEN" ]; then
-    rm -rf "$LOCK_PATH" 2>/dev/null || true
+    rel_path="${LOCK_PATH}.rel.$$.${RANDOM:-0}"
+    if mv "$LOCK_PATH" "$rel_path" 2>/dev/null; then
+      rm -rf "$rel_path" 2>/dev/null || true
+    else
+      meta_snapshot="$(read_lock_meta_snapshot "${LOCK_PATH}/meta")"
+      current_token="$(lock_field_from_snapshot "$meta_snapshot" token)"
+      if [ "$current_token" = "$LOCK_TOKEN" ]; then
+        rm -rf "$LOCK_PATH" 2>/dev/null || true
+      fi
+    fi
   fi
 }
 
@@ -348,19 +511,27 @@ resume_manager() {
 cleanup_on_exit() {
   local rc=$?
   trap - EXIT
+  trap '' INT TERM
   if [ "$RESUME_ARMED" -eq 1 ]; then
     RESUME_ARMED=0
     resume_manager || true
   fi
+  release_reclaim_guard || true
   release_maintenance_lock || true
   exit "$rc"
 }
 
 handle_signal() {
   local sig="$1" code="$2"
+  trap '' INT TERM
   if [ -n "$CHILD_PID" ]; then
     kill "-$sig" "$CHILD_PID" 2>/dev/null || true
-    wait "$CHILD_PID" 2>/dev/null || true
+    while true; do
+      if wait "$CHILD_PID" 2>/dev/null; then
+        break
+      fi
+      kill -0 "$CHILD_PID" 2>/dev/null || break
+    done
     CHILD_PID=""
   fi
   exit "$code"
@@ -368,28 +539,48 @@ handle_signal() {
 
 acquire_maintenance_lock() {
   local parent_dir host start_epoch deadline now last_log waited remaining
-  local meta_file holder_pid holder_host holder_op holder_label holder_started holder_user holder_token
-  local dir_mtime tombstone
+  local meta_file meta_snapshot held_path_canon
+  local holder_pid holder_host holder_op holder_label holder_started holder_user holder_token holder_compose
+  local dir_mtime
 
   host="$(current_hostname)"
+  meta_file="${LOCK_PATH}/meta"
 
-  # Support verified nested calls inside --run-locked without self-deadlocking.
-  if [ -n "${PERSONA_MAINTENANCE_LOCK_TOKEN:-}" ] && [ -f "${LOCK_PATH}/meta" ]; then
-    holder_token="$(read_lock_field "${LOCK_PATH}/meta" token)"
-    holder_pid="$(read_lock_field "${LOCK_PATH}/meta" pid)"
-    holder_host="$(read_lock_field "${LOCK_PATH}/meta" host)"
-    if [ "$holder_token" = "$PERSONA_MAINTENANCE_LOCK_TOKEN" ] && \
-       { [ -z "$holder_host" ] || [ "$holder_host" = "$host" ]; } && \
-       pid_is_alive "$holder_pid"; then
-      LOCK_HELD=1
-      LOCK_INHERITED=1
-      LOCK_TOKEN="$holder_token"
-      return 0
+  # Support verified nested calls inside --run-locked without self-deadlocking,
+  # strictly scoped to the same canonical lock path and Compose stack.
+  if [ -n "${PERSONA_MAINTENANCE_LOCK_TOKEN:-}" ] && [ -n "${PERSONA_MAINTENANCE_LOCK_HELD_PATH:-}" ]; then
+    held_path_canon="$(canonicalize_lock_path "$PERSONA_MAINTENANCE_LOCK_HELD_PATH")"
+    if [ "$LOCK_PATH" = "$held_path_canon" ]; then
+      meta_snapshot="$(read_lock_meta_snapshot "$meta_file")"
+      holder_token="$(lock_field_from_snapshot "$meta_snapshot" token)"
+      holder_pid="$(lock_field_from_snapshot "$meta_snapshot" pid)"
+      holder_host="$(lock_field_from_snapshot "$meta_snapshot" host)"
+      holder_compose="$(lock_field_from_snapshot "$meta_snapshot" compose)"
+      if [ -n "$holder_token" ] && [ "$holder_token" = "$PERSONA_MAINTENANCE_LOCK_TOKEN" ] && \
+         [ -n "$holder_host" ] && [ "$holder_host" = "$host" ] && \
+         { [ -n "$LOCK_FILE_OPT" ] || [ "$holder_compose" = "$COMPOSE_ABS" ]; } && \
+         pid_is_alive "$holder_pid"; then
+        LOCK_HELD=1
+        LOCK_INHERITED=1
+        LOCK_TOKEN="$holder_token"
+        return 0
+      fi
     fi
   fi
 
   parent_dir="$(dirname "$LOCK_PATH")"
-  mkdir -p "$parent_dir"
+  if ! mkdir -p "$parent_dir" 2>/dev/null; then
+    echo "switch: cannot create maintenance lock parent directory (${parent_dir})" >&2
+    exit 1
+  fi
+  if [ ! -w "$parent_dir" ]; then
+    echo "switch: maintenance lock parent directory is not writable (${parent_dir})" >&2
+    exit 1
+  fi
+  if [ -L "$LOCK_PATH" ] || { [ -e "$LOCK_PATH" ] && [ ! -d "$LOCK_PATH" ]; }; then
+    echo "switch: maintenance lock path exists and is not a directory (${LOCK_PATH})" >&2
+    exit 1
+  fi
 
   start_epoch="$(date +%s)"
   deadline=$((start_epoch + LOCK_WAIT))
@@ -398,10 +589,10 @@ acquire_maintenance_lock() {
 
   while true; do
     if mkdir "$LOCK_PATH" 2>/dev/null; then
-      LOCK_TOKEN="$$-$(date +%s)-${RANDOM:-0}"
       LOCK_HELD=1
       LOCK_INHERITED=0
       LOCK_META_WRITTEN=0
+      LOCK_TOKEN="$$-$(date +%s)-${RANDOM:-0}-${RANDOM:-0}"
       write_lock_meta
       LOCK_META_WRITTEN=1
       if [ "$waited" -eq 1 ]; then
@@ -411,43 +602,52 @@ acquire_maintenance_lock() {
       return 0
     fi
 
+    if [ -L "$LOCK_PATH" ] || { [ -e "$LOCK_PATH" ] && [ ! -d "$LOCK_PATH" ]; }; then
+      echo "switch: maintenance lock path exists and is not a directory (${LOCK_PATH})" >&2
+      exit 1
+    fi
+    if [ ! -d "$LOCK_PATH" ] && [ ! -w "$parent_dir" ]; then
+      echo "switch: maintenance lock parent directory is not writable (${parent_dir})" >&2
+      exit 1
+    fi
+    if [ ! -e "$LOCK_PATH" ] && [ ! -L "$LOCK_PATH" ]; then
+      continue
+    fi
+
     now="$(date +%s)"
-    meta_file="${LOCK_PATH}/meta"
     holder_pid=""
     holder_host=""
     holder_op=""
     holder_label=""
     holder_started=""
     holder_user=""
+    holder_token=""
 
-    if [ -f "$meta_file" ]; then
-      holder_pid="$(read_lock_field "$meta_file" pid)"
-      holder_host="$(read_lock_field "$meta_file" host)"
-      holder_op="$(read_lock_field "$meta_file" op)"
-      holder_label="$(read_lock_field "$meta_file" label)"
-      holder_started="$(read_lock_field "$meta_file" started_at)"
-      holder_user="$(read_lock_field "$meta_file" user)"
+    meta_snapshot="$(read_lock_meta_snapshot "$meta_file")"
+    if [ -n "$meta_snapshot" ]; then
+      holder_pid="$(lock_field_from_snapshot "$meta_snapshot" pid)"
+      holder_host="$(lock_field_from_snapshot "$meta_snapshot" host)"
+      holder_op="$(lock_field_from_snapshot "$meta_snapshot" op)"
+      holder_label="$(lock_field_from_snapshot "$meta_snapshot" label)"
+      holder_started="$(lock_field_from_snapshot "$meta_snapshot" started_at)"
+      holder_user="$(lock_field_from_snapshot "$meta_snapshot" user)"
+      holder_token="$(lock_field_from_snapshot "$meta_snapshot" token)"
 
-      if { [ -z "$holder_host" ] || [ "$holder_host" = "$host" ]; } && \
-         [[ $holder_pid =~ ^[1-9][0-9]*$ ]] && \
-         ! pid_is_alive "$holder_pid"; then
-        tombstone="${LOCK_PATH}.stale.$$.${RANDOM:-0}"
-        if mv "$LOCK_PATH" "$tombstone" 2>/dev/null; then
-          echo "switch: reclaimed stale maintenance lock from dead pid=${holder_pid} op=${holder_op:-unknown} label=${holder_label:-unknown}" >&2
-          rm -rf "$tombstone" 2>/dev/null || true
+      if [ -n "$holder_token" ] && [ -n "$holder_host" ] && [ "$holder_host" = "$host" ] && \
+         [[ $holder_pid =~ ^[1-9][0-9]*$ ]] && ! pid_is_alive "$holder_pid"; then
+        if try_reclaim_dead_pid_lock "$host" "$now"; then
           continue
         fi
       fi
     elif [ -d "$LOCK_PATH" ]; then
       dir_mtime="$(path_mtime "$LOCK_PATH")"
       if [ "$dir_mtime" -gt 0 ] && [ $((now - dir_mtime)) -ge "$STALE_LOCK_GRACE" ] && [ ! -f "$meta_file" ]; then
-        tombstone="${LOCK_PATH}.stale.$$.${RANDOM:-0}"
-        if mv "$LOCK_PATH" "$tombstone" 2>/dev/null; then
-          echo "switch: reclaimed incomplete stale maintenance lock (${LOCK_PATH})" >&2
-          rm -rf "$tombstone" 2>/dev/null || true
+        if try_reclaim_incomplete_lock "$now"; then
           continue
         fi
       fi
+    else
+      continue
     fi
 
     remaining=$((deadline - now))
@@ -465,24 +665,39 @@ acquire_maintenance_lock() {
   done
 }
 
-resolve_manager_target_image() {
-  if [ -n "$MANAGER_IMAGE" ]; then
-    printf '%s\n' "$MANAGER_IMAGE"
-    return 0
-  fi
-  local cfg_img=""
-  cfg_img="$(compose_manager config --no-path-resolution 2>/dev/null | awk '
+extract_manager_image_from_yaml() {
+  awk '
     /^services:/ { in_services=1; next }
     in_services && /^[^ ]/ { in_services=0 }
     in_services && /^  manager:/ { in_mgr=1; next }
     in_mgr && /^  [^ ]/ { in_mgr=0 }
     in_mgr && /^    image:/ {
       sub(/^    image:[[:space:]]*/, "")
+      sub(/[[:space:]]*(#.*)?$/, "")
       gsub(/^["'\'']|["'\'']$/, "")
-      print
-      exit
+      sub(/[[:space:]]+$/, "")
+      if (length($0) > 0) {
+        print
+        exit
+      }
     }
-  ' || true)"
+  '
+}
+
+resolve_manager_target_image() {
+  if [ -n "$MANAGER_IMAGE" ]; then
+    printf '%s\n' "$MANAGER_IMAGE"
+    return 0
+  fi
+  local cfg_out="" cfg_img=""
+  if cfg_out="$(compose_manager config --no-path-resolution 2>/dev/null)" && [ -n "$cfg_out" ]; then
+    cfg_img="$(printf '%s\n' "$cfg_out" | extract_manager_image_from_yaml || true)"
+  fi
+  if [ -z "$cfg_img" ]; then
+    if cfg_out="$(compose_manager config 2>/dev/null)" && [ -n "$cfg_out" ]; then
+      cfg_img="$(printf '%s\n' "$cfg_out" | extract_manager_image_from_yaml || true)"
+    fi
+  fi
   if [ -n "$cfg_img" ]; then
     printf '%s\n' "$cfg_img"
     return 0
@@ -493,12 +708,14 @@ resolve_manager_target_image() {
     printf '%s\n' "$NEW_IMAGE"
   elif [ -n "${PERSONA_IMAGE:-}" ]; then
     printf '%s\n' "$PERSONA_IMAGE"
+  elif [ -n "${JARVIS_IMAGE:-}" ]; then
+    printf '%s\n' "$JARVIS_IMAGE"
   fi
 }
 
 # Returns 0 when manager must be rolled, 1 when running manager already matches target image ID and Compose config.
 manager_needs_roll() {
-  local cid running_image_id running_image_ref running_hash target_hash target_image_ref target_image_id
+  local cid running_image_id running_hash target_hash target_image_ref target_image_id
 
   cid="$(compose ps -q --status running manager 2>/dev/null | head -n 1 || true)"
   if [ -z "$cid" ]; then
@@ -507,24 +724,22 @@ manager_needs_roll() {
   fi
 
   running_image_id="$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null | head -n 1 || true)"
-  running_image_ref="$(docker inspect --format '{{.Config.Image}}' "$cid" 2>/dev/null | head -n 1 || true)"
   running_hash="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$cid" 2>/dev/null | head -n 1 || true)"
   [ "$running_hash" != "<no value>" ] || running_hash=""
 
   target_hash="$(compose_manager config --hash manager 2>/dev/null | awk '$1 == "manager" { print $2; exit }' || true)"
-  if [ -n "$target_hash" ]; then
-    if [ -z "$running_hash" ] || [ "$running_hash" != "$target_hash" ]; then
-      echo "switch: manager compose configuration changed; manager roll required"
-      return 0
-    fi
+  if [ -z "$target_hash" ]; then
+    echo "switch: could not compute manager compose config hash; rolling manager safely"
+    return 0
+  fi
+  if [ -z "$running_hash" ] || [ "$running_hash" != "$target_hash" ]; then
+    echo "switch: manager compose configuration changed; manager roll required"
+    return 0
   fi
 
   target_image_ref="$(resolve_manager_target_image)"
-  if [ -z "$target_image_ref" ]; then
-    target_image_ref="$running_image_ref"
-  fi
   if [ -z "$running_image_id" ] || [ -z "$target_image_ref" ]; then
-    echo "switch: could not verify running manager image; rolling manager safely"
+    echo "switch: could not verify target or running manager image; rolling manager safely"
     return 0
   fi
 
@@ -586,7 +801,7 @@ trap 'handle_signal TERM 143' TERM
 acquire_maintenance_lock
 
 if [ "$RUN_LOCKED" -eq 1 ]; then
-  PERSONA_MAINTENANCE_LOCK_FILE="$LOCK_PATH" \
+  PERSONA_MAINTENANCE_LOCK_HELD_PATH="$LOCK_PATH" \
   PERSONA_MAINTENANCE_LOCK_TOKEN="$LOCK_TOKEN" \
     "${LOCKED_CMD[@]}" &
   CHILD_PID=$!

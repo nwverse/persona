@@ -719,9 +719,13 @@ case "$*" in
     ;;
   *"ps -q --status running manager"*) echo "cid-mgr" ;;
   *"ps -q --status running hub-"*) echo "cid-green" ;;
-  *"config --hash manager"*) echo "manager ${{TARGET_HASH:-hash-1}}" ;;
+  *"config --hash manager"*) [ -n "${{TARGET_HASH-hash-1}}" ] && echo "manager ${{TARGET_HASH-hash-1}}" || true ;;
+  *"config --no-path-resolution"*)
+    if [ -n "${{CONFIG_MGR_IMG:-}}" ]; then
+      printf 'services:\\n  manager:\\n    image: %s\\n' "$CONFIG_MGR_IMG"
+    fi
+    ;;
   'inspect --format {{{{.Image}}}} '*) echo "sha256:v1" ;;
-  'inspect --format {{{{.Config.Image}}}} '*) echo "example.invalid/persona:v1" ;;
   *"com.docker.compose.config-hash"*) echo "hash-1" ;;
   'image inspect --format {{{{.Id}}}} '*) echo "${{TARGET_IMG_ID:-sha256:v1}}" ;;
   *) ;;
@@ -730,11 +734,12 @@ esac
             write_stubs(bin_dir, {"docker": stub})
             base_env = {"PATH": str(bin_dir) + ":" + os.environ["PATH"], "HOME": directory}
 
-            # Unchanged image ID and compose hash -> skip manager drain/recreate.
+            # 1. Unchanged image ID (resolved from YAML config) and compose hash -> skip manager drain/recreate.
             res = subprocess.run(
                 [host_bash.bash(), str(self.SWITCH), "--compose-file", str(compose_file),
-                 "--lock-file", str(lock_file), "--manager-if-changed", "example.invalid/persona:v1"],
-                env=base_env, capture_output=True, text=True, timeout=15,
+                 "--lock-file", str(lock_file), "--manager-if-changed"],
+                env=dict(base_env, CONFIG_MGR_IMG='"example.invalid/persona:v1" # pinned'),
+                capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             calls = log_file.read_text()
@@ -744,7 +749,21 @@ esac
             self.assertIn("skipping manager restart", res.stdout)
             self.assertFalse(lock_file.exists())
 
-            # Image digest changed -> drain and recreate manager.
+            # 2. Empty config hash -> fail-closed (rolls manager safely).
+            log_file.unlink()
+            res = subprocess.run(
+                [host_bash.bash(), str(self.SWITCH), "--compose-file", str(compose_file),
+                 "--lock-file", str(lock_file), "--manager-if-changed", "example.invalid/persona:v1"],
+                env=dict(base_env, TARGET_HASH=""),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            calls = log_file.read_text()
+            self.assertIn("could not compute manager compose config hash", res.stdout)
+            self.assertIn("--force-recreate manager", calls)
+            self.assertFalse(lock_file.exists())
+
+            # 3. Image digest changed -> drain and recreate manager.
             log_file.unlink()
             res = subprocess.run(
                 [host_bash.bash(), str(self.SWITCH), "--compose-file", str(compose_file),
@@ -762,6 +781,12 @@ esac
         import socket
         import time
 
+        def wait_for(predicate, desc, timeout=5.0):
+            deadline = time.monotonic() + timeout
+            while not predicate():
+                self.assertLess(time.monotonic(), deadline, f"timed out waiting for {desc}")
+                time.sleep(0.02)
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             bin_dir = root / "bin"
@@ -771,6 +796,9 @@ esac
             compose_file = root / "compose.yaml"
             compose_file.write_text("# fixture\n")
             lock_file = root / "maint.lock"
+            holder_ready = root / "holder.ready"
+            holder_release = root / "holder.release"
+            queued_stderr = root / "queued.stderr"
 
             stub = f'''#!/usr/bin/env bash
 set -euo pipefail
@@ -784,18 +812,20 @@ esac
             write_stubs(bin_dir, {"docker": stub})
             env = {"PATH": str(bin_dir) + ":" + os.environ["PATH"], "HOME": directory}
 
-            # 1. Contention queues waiter until holder releases; timeout exits non-zero.
+            # 1. Deterministic file-gate contention: timeout exits non-zero, queued waiter blocks until released.
             holder = subprocess.Popen(
                 [host_bash.bash(), str(self.SWITCH), "--compose-file", str(compose_file),
                  "--lock-file", str(lock_file), "--lock-label", "ext-maint", "--run-locked", "--",
-                 "bash", "-c", f'echo holder:start >> "{trace_file}"; sleep 1; echo holder:end >> "{trace_file}"'],
+                 "bash", "-c",
+                 f'echo holder:start >> "{trace_file}"; : > "{holder_ready}"; '
+                 f'while [ ! -f "{holder_release}" ]; do sleep 0.02; done; '
+                 f'echo holder:end >> "{trace_file}"'],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
+            queued = None
+            queued_err_fh = None
             try:
-                deadline = time.monotonic() + 5
-                while not (lock_file / "meta").is_file():
-                    self.assertLess(time.monotonic(), deadline)
-                    time.sleep(0.05)
+                wait_for(lambda: (lock_file / "meta").is_file() and holder_ready.is_file(), "holder lock")
 
                 timed_out = subprocess.run(
                     [host_bash.bash(), str(self.SWITCH), "--compose-file", str(compose_file),
@@ -807,20 +837,36 @@ esac
                 self.assertIn("label=ext-maint", timed_out.stderr)
                 self.assertFalse(log_file.exists())
 
-                queued = subprocess.run(
+                queued_err_fh = queued_stderr.open("w", encoding="utf-8")
+                queued = subprocess.Popen(
                     [host_bash.bash(), str(self.SWITCH), "--compose-file", str(compose_file),
                      "--lock-file", str(lock_file), "--lock-wait", "10", "--reload-manager"],
-                    env=env, capture_output=True, text=True, timeout=15,
+                    env=env, stdout=subprocess.PIPE, stderr=queued_err_fh, text=True,
                 )
+                wait_for(
+                    lambda: queued_stderr.is_file() and "waiting for maintenance lock" in queued_stderr.read_text(encoding="utf-8", errors="replace"),
+                    "queued waiter log",
+                )
+                holder_release.write_text("go\n", encoding="utf-8")
+
+                queued_out, _ = queued.communicate(timeout=15)
                 holder.communicate(timeout=10)
             finally:
+                holder_release.write_text("go\n", encoding="utf-8")
+                if queued is not None:
+                    if queued.poll() is None:
+                        queued.kill()
+                    queued.communicate(timeout=5)
+                if queued_err_fh is not None:
+                    queued_err_fh.close()
                 if holder.poll() is None:
                     holder.kill()
-                    holder.wait()
+                holder.communicate(timeout=5)
 
+            queued_err = queued_stderr.read_text(encoding="utf-8")
             self.assertEqual(holder.returncode, 0)
-            self.assertEqual(queued.returncode, 0, queued.stderr + queued.stdout)
-            self.assertIn("waiting for maintenance lock", queued.stderr)
+            self.assertEqual(queued.returncode, 0, queued_err + queued_out)
+            self.assertIn("waiting for maintenance lock", queued_err)
             lines = trace_file.read_text().splitlines()
             self.assertLess(lines.index("holder:end"), next(i for i, l in enumerate(lines) if "extension drain" in l))
             self.assertFalse(lock_file.exists())
