@@ -472,7 +472,7 @@ func silentFinishTailNoiseItem(it proto.Item) bool {
 }
 
 func promotedSupervisionRound(items []proto.Item, uses map[string]proto.Item) bool {
-	if supervisionUserAction(items, uses) {
+	if supervisionUserAction(items, uses) || HasOwnerAlertAttempt(items) {
 		return true
 	}
 	for _, it := range items {
