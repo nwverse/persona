@@ -38,7 +38,7 @@ func ResultReviewMatches(d *assistantwire.DeferredTaskAction, supervisor string,
 
 // DescribeResult projects a stored receipt using the language of the current request.
 func DescribeResult(lang i18n.Lang, d *assistantwire.DeferredTaskAction) *assistantwire.TaskResultReport {
-	report := &assistantwire.TaskResultReport{ID: d.ResultID, State: d.Outcome, Conversation: d.Parent}
+	report := &assistantwire.TaskResultReport{ID: d.ResultID, State: assistantwire.TaskResultState(d.Outcome), Conversation: d.Parent}
 	if report.State == "" {
 		if d.Released {
 			report.State = ResultSending

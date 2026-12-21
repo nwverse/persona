@@ -23,9 +23,10 @@ func TestResultHandlerKeepsBothOwnerRoutes(t *testing.T) {
 	} {
 		t.Run(route.name, func(t *testing.T) {
 			for _, tc := range []struct {
-				name, role, body, state string
-				releaseErr, loadErr     error
-				status, calls           int
+				name, role, body    string
+				state               assistantwire.TaskResultState
+				releaseErr, loadErr error
+				status, calls       int
 			}{
 				{name: "answer only", role: "watch", status: http.StatusForbidden},
 				{name: "invalid result", body: `{"result_id":""}`, status: http.StatusBadRequest},

@@ -41,13 +41,16 @@ type DeferredTaskAction struct {
 	OrchestratorConflict bool      `json:"orchestrator_conflict,omitempty"`
 }
 
+// TaskResultState describes the delivery state shown to the task owner.
+type TaskResultState string
+
 // TaskResultReport describes the result of a supervised Agent turn for the task owner.
 type TaskResultReport struct {
-	ID           TaskResultID `json:"id"`
-	State        string       `json:"state"`
-	CanSend      bool         `json:"can_send,omitempty"`
-	Reason       string       `json:"reason,omitempty"`
-	Conversation string       `json:"conversation,omitempty"`
+	ID           TaskResultID    `json:"id"`
+	State        TaskResultState `json:"state"`
+	CanSend      bool            `json:"can_send,omitempty"`
+	Reason       string          `json:"reason,omitempty"`
+	Conversation string          `json:"conversation,omitempty"`
 }
 
 // todoRoutes are the to-dos' relayed routes listed since the central Routes literal (bus.go) closed; the hub relays
