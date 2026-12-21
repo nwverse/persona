@@ -180,7 +180,7 @@ func (s *Service) replayTurnSignal(todo string, expected taskTurn) {
 	// The digest releases its mutex before consulting or marking the turn ledger.
 	g := superviseSignal{Todo: todo, Kind: sig.Kind, Key: sig.Key, Machine: sig.Machine, Recipient: sig.Recipient, Detail: sig.Detail, Handoff: sig.Handoff,
 		JudgeDown: sig.JudgeDown}
-	if d := current.deferredAction(); d != nil && d.ResultID != "" && sig.Kind == sigReview && sig.Key == d.signalKey() {
+	if d := current.deferredAction(); d != nil && d.ResultID != "" && sig.Kind == sigReview && sig.Key == taskapp.ResultSignalKey(d) {
 		if d.Outcome != "" {
 			return
 		}

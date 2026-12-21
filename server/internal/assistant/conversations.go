@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -1274,7 +1275,7 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 		s.askRelayDelivered(to, msg)
 		if signals, ok := decodeDigestSignals(msg.Signals); ok {
 			s.noteStuckWakeReceived(ctx, to, msg, signals)
-			s.markTaskResultOutcome(ctx, signals, taskResultDelivered)
+			s.markTaskResultOutcome(ctx, signals, taskapp.ResultDelivered)
 			s.prMergeWakeTold(ctx, signals)
 			s.parkedDueDelivered(ctx, signals)
 			s.todoReadyTold(ctx, signals)

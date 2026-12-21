@@ -2,55 +2,17 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"strconv"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-const (
-	taskResultWaiting     = "waiting"
-	taskResultSending     = "sending"
-	taskResultDelivered   = "delivered"
-	taskResultRetryable   = "retryable"
-	taskResultUnconfirmed = "unconfirmed"
-)
-
-// deferredTaskAction belongs to the judgment for one stopped stretch of one run.
-// Legacy reporting tasks have only a pending auto-close. For supervised tasks the
-// result can be released without authorizing any close or retirement.
-type deferredTaskAction struct {
-	DeferUntil time.Time `json:"defer_until,omitzero"`
-	Parent     string    `json:"parent,omitempty"`
-	Close      bool      `json:"close,omitempty"`
-	ResultID   string    `json:"result_id,omitempty"`
-	Released   bool      `json:"released,omitempty"`
-	Round      int       `json:"round,omitempty"`
-	Attempt    uint64    `json:"attempt,omitempty"`
-	Outcome    string    `json:"outcome,omitempty"`
-	// A refused ordinary review reuses the existing result release protocol.
-	// Bind it to the pending round so an old retry can never reopen another one.
-	ReviewSince          time.Time `json:"review_since,omitzero"`
-	OrchestratorConflict bool      `json:"orchestrator_conflict,omitempty"`
-}
-
-type taskResultReport struct {
-	ID           string `json:"id"`
-	State        string `json:"state"`
-	CanSend      bool   `json:"can_send,omitempty"`
-	Reason       string `json:"reason,omitempty"`
-	Conversation string `json:"conversation,omitempty"`
-}
-
-func (d deferredTaskAction) signalKey() string {
-	return "result@" + d.ResultID + "/" + strconv.FormatUint(d.Attempt, 10)
-}
+type deferredTaskAction = assistantwire.DeferredTaskAction
+type taskResultReport = assistantwire.TaskResultReport
 
 func (e taskTurn) deferredAction() *deferredTaskAction {
 	if e.State != turnDone || e.Judged == nil {
@@ -63,19 +25,9 @@ func (e taskTurn) deferredAction() *deferredTaskAction {
 // and live views belong to the unread and retirement paths.
 func (s *Service) taskInputDeadline(ctx context.Context, t Todo) time.Time {
 	_ = s.loadTaskActivity(ctx)
-	var newest time.Time
-	for _, agent := range t.Agents {
-		if agent.ReleasedAt != nil || agent.DismissedAt != nil || agent.SessionID == "" {
-			continue
-		}
-		if at, _ := s.taskUserActivityAt(agent.MachineID, agent.SessionID); at.After(newest) {
-			newest = at
-		}
-	}
-	if newest.IsZero() {
-		return time.Time{}
-	}
-	return newest.Add(taskUserIdle)
+	return taskapp.ResultDeadline(t.Agents, taskUserIdle, func(a TodoAgent) (string, string, bool) {
+		return a.MachineID, a.SessionID, a.ReleasedAt == nil && a.DismissedAt == nil
+	}, s.taskUserActivityAt)
 }
 
 func (s *Service) saveDeferredTaskAction(ctx context.Context, todo string, work time.Time, c taskDoneCheck, action deferredTaskAction) bool {
@@ -127,12 +79,7 @@ func (s *Service) taskResultStillCurrent(t Todo, e taskTurn) bool {
 }
 
 func (e taskTurn) resultReviewCurrent(v *Supervision) bool {
-	d := e.deferredAction()
-	if d == nil || v == nil || v.Round != d.Round || v.Supervisor != d.Parent {
-		return false
-	}
-	if !d.ReviewSince.IsZero() && (v.State != reviewPending || v.PendingSince == nil ||
-		!v.PendingSince.Truncate(time.Microsecond).Equal(d.ReviewSince)) {
+	if v == nil || !taskapp.ResultReviewMatches(e.deferredAction(), v.Supervisor, v.Round, v.State == reviewPending, v.PendingSince) {
 		return false
 	}
 	review := triageLatestReview(v)
@@ -174,25 +121,7 @@ func (s *Service) taskResultReport(ctx context.Context, t Todo) *taskResultRepor
 		}
 		return nil
 	}
-	return s.resultReport(ctx, e)
-}
-
-func (s *Service) resultReport(ctx context.Context, e taskTurn) *taskResultReport {
-	d := e.deferredAction()
-	report := &taskResultReport{ID: d.ResultID, State: d.Outcome, Conversation: d.Parent}
-	if report.State == "" {
-		if d.Released {
-			report.State = taskResultSending
-		} else {
-			report.State = taskResultWaiting
-			report.Reason = i18n.T(s.lang(ctx), "assistant-tasks.result_waiting")
-		}
-	}
-	report.CanSend = report.State == taskResultWaiting || report.State == taskResultRetryable
-	if report.State == taskResultRetryable && d.OrchestratorConflict {
-		report.Reason = i18n.T(s.lang(ctx), "assistant-tasks.result_model_conflict")
-	}
-	return report
+	return taskapp.DescribeResult(s.lang(ctx), e.deferredAction())
 }
 
 // replaceDeferredTaskAction compares the judgment receipt under the ledger lock.
@@ -204,7 +133,7 @@ func (s *Service) replaceDeferredTaskAction(ctx context.Context, id string, expe
 	e, ok := b.doc.Turns[id]
 	if !ok || e.Judged != expected.Judged || !e.Work.Equal(expected.Work) ||
 		(e.deferredAction() == nil && e.Signal != expected.Signal) {
-		return taskTurn{}, errTaskResultChanged
+		return taskTurn{}, taskapp.ErrTaskResultChanged
 	}
 	next := e
 	j := *e.Judged
@@ -274,7 +203,7 @@ func (s *Service) resumeDeferredTaskAction(ctx context.Context, t Todo, expected
 		// handback, never the work, automatic review or acceptance.
 		s.signal(superviseSignal{Todo: t.ID, Kind: sigReview, Key: reviewKey(t.Supervision), Detail: c.Reason})
 		now, _ := s.turnOf(ctx, t.ID)
-		return now.Work.Equal(e.Work) && now.Signal.matches(superviseSignal{Kind: sigReview, Key: d.signalKey(), To: d.Parent})
+		return now.Work.Equal(e.Work) && now.Signal.matches(superviseSignal{Kind: sigReview, Key: taskapp.ResultSignalKey(&d), To: d.Parent})
 	}
 	if d.Close {
 		reason := c.Reason
@@ -302,8 +231,6 @@ func (s *Service) resumeDeferredTaskAction(ctx context.Context, t Todo, expected
 	return now.Signal != nil || a != nil && a.AutoReview != nil && a.AutoReview.Work == e.Work.UTC().Format(time.RFC3339Nano)
 }
 
-var errTaskResultChanged = errors.New("the task result has changed")
-
 func (s *Service) requestTaskResult(ctx context.Context, id, resultID string) (*taskResultReport, error) {
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
@@ -315,25 +242,18 @@ func (s *Service) requestTaskResult(ctx context.Context, id, resultID string) (*
 	d := e.deferredAction()
 	if !ok || d == nil || d.ResultID == "" || d.ResultID != resultID || !s.taskResultStillCurrent(t, e) ||
 		!s.supervisionAllowed(ctx, superviseSignal{Kind: sigReview}) || s.reporterStopped(ctx, t.Origin) {
-		return nil, errTaskResultChanged
+		return nil, taskapp.ErrTaskResultChanged
 	}
 	if current, err := s.taskResultRunCurrent(ctx, id, e); err != nil {
 		return nil, err
 	} else if !current {
-		return nil, errTaskResultChanged
+		return nil, taskapp.ErrTaskResultChanged
 	}
-	report := s.resultReport(ctx, e)
+	report := taskapp.DescribeResult(s.lang(ctx), e.deferredAction())
 	if !report.CanSend {
 		return report, nil // repeated clicks and the automatic expiry share this delivery
 	}
-	next := *d
-	next.Released = true
-	retry := next.Outcome == taskResultRetryable
-	if retry {
-		next.Outcome = ""
-		next.OrchestratorConflict = false
-		next.Attempt++
-	}
+	next, retry := taskapp.ReleaseResult(d)
 	e, err := s.replaceDeferredTaskAction(ctx, id, e, next, retry)
 	if err != nil {
 		return nil, err
@@ -346,44 +266,7 @@ func (s *Service) requestTaskResult(ctx context.Context, id, resultID string) (*
 			s.resumeDeferredTaskAction(send, t, e)
 		}
 	}()
-	return s.resultReport(ctx, e), nil
-}
-
-func (s *Service) taskResultRoutes() {
-	taskRoutesOf(s).HandleWave0S1("POST /api/v1/todos/{id}/send-result", func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
-			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-tasks.result_owner_only"))
-			return
-		}
-		var in struct {
-			ResultID string `json:"result_id"`
-		}
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&in) != nil || in.ResultID == "" {
-			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-tasks.result_id_required"))
-			return
-		}
-		if !s.todosReadable(r.Context(), w) {
-			return
-		}
-		out, err := s.requestTaskResult(r.Context(), r.PathValue("id"), in.ResultID)
-		switch {
-		case errors.Is(err, db.ErrTodoNotFound):
-			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-todos.not_found"))
-		case errors.Is(err, errTaskResultChanged):
-			apierr.WriteCode(w, http.StatusConflict, "task_result_changed", i18n.Err("assistant-tasks.result_changed"))
-		case err != nil:
-			s.logf("task result: release: %v", err)
-			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("assistant-tasks.result_retryable"))
-		default:
-			if out.State == taskResultSending {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusAccepted)
-				_ = json.NewEncoder(w).Encode(out)
-			} else {
-				apierr.WriteJSON(w, out)
-			}
-		}
-	})
+	return taskapp.DescribeResult(s.lang(ctx), e.deferredAction()), nil
 }
 
 func (s *Service) taskResultReviewSignal(ctx context.Context, g superviseSignal) (superviseSignal, bool) {
@@ -394,13 +277,10 @@ func (s *Service) taskResultReviewSignal(ctx context.Context, g superviseSignal)
 	if !ok || t.Supervision == nil {
 		return g, true
 	}
-	b := &s.tasks.turns
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.turnsReadLocked(ctx) {
+	e, loaded := s.readResultTurn(ctx, g.Todo)
+	if !loaded {
 		return g, false // a retry can read the durable result and preserve its identity
 	}
-	e := b.doc.Turns[g.Todo]
 	d := e.deferredAction()
 	if d == nil || d.ResultID == "" || !e.resultReviewCurrent(t.Supervision) {
 		return g, true
@@ -408,7 +288,7 @@ func (s *Service) taskResultReviewSignal(ctx context.Context, g superviseSignal)
 	if !d.Released || d.Outcome != "" {
 		return g, false
 	}
-	g.Key, g.TaskResultID, g.To = d.signalKey(), d.ResultID, d.Parent
+	g.Key, g.TaskResultID, g.To = taskapp.ResultSignalKey(d), d.ResultID, d.Parent
 	return g, true
 }
 
@@ -431,7 +311,7 @@ func (s *Service) taskResultSignalCurrent(ctx context.Context, g superviseSignal
 		// in the outbox. Only the explicit retry can now send this review.
 		return d == nil || d.ReviewSince.IsZero() || !e.resultReviewCurrent(t.Supervision), nil
 	}
-	if d == nil || d.ResultID != g.TaskResultID || d.signalKey() != g.Key ||
+	if d == nil || d.ResultID != g.TaskResultID || taskapp.ResultSignalKey(d) != g.Key ||
 		d.Outcome != "" || !s.taskResultStillCurrent(t, e) {
 		return false, nil
 	}
@@ -480,37 +360,23 @@ func (s *Service) recordTaskResultOutcome(ctx context.Context, signals []supervi
 		if g.TaskResultID == "" && (refusedTo == "" || !g.ordinaryTaskReview()) {
 			continue
 		}
-		for {
-			e, loaded := s.readResultTurn(ctx, g.Todo)
-			if !loaded {
-				return false
-			}
-			d := e.deferredAction()
-			var next deferredTaskAction
-			if g.TaskResultID == "" {
-				var ok bool
-				if next, ok = s.refusedReviewResult(g, e, refusedTo); !ok {
-					break
+		changed, err := taskapp.RecordResultOutcome(ctx, g.Todo, g.TaskResultID, g.Key, outcome, refusedTo != "", s.readResultTurn,
+			func(e taskTurn) *deferredTaskAction {
+				if g.TaskResultID != "" {
+					return e.deferredAction()
 				}
-			} else if d == nil || d.ResultID != g.TaskResultID || d.signalKey() != g.Key || d.Outcome == taskResultDelivered || d.Outcome == outcome ||
-				(d.Outcome == taskResultUnconfirmed && outcome != taskResultDelivered) {
-				break
-			} else {
-				next = *d
-			}
-			next.Outcome = outcome
-			next.OrchestratorConflict = refusedTo != "" && outcome == taskResultRetryable
-			_, err := s.replaceDeferredTaskAction(ctx, g.Todo, e, next, false)
-			if errors.Is(err, errTaskResultChanged) {
-				continue
-			}
-			if err == nil {
-				s.todosChanged(ctx)
-			} else {
-				s.logf("task %s: save result outcome: %v", g.Todo, err)
-				return false
-			}
-			break
+				d, ok := s.refusedReviewResult(g, e, refusedTo)
+				if !ok {
+					return nil
+				}
+				return &d
+			}, s.replaceDeferredTaskAction)
+		if err != nil {
+			s.logf("task %s: save result outcome: %v", g.Todo, err)
+			return false
+		}
+		if changed {
+			s.todosChanged(ctx)
 		}
 	}
 	return true

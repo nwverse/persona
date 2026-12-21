@@ -1,0 +1,68 @@
+package routes
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+)
+
+func TestRegisterResultKeepsBothOwnerRoutes(t *testing.T) {
+	for _, route := range []struct {
+		name    string
+		pattern string
+		path    string
+	}{
+		{"todo", "POST /api/v1/todos/{id}/send-result", "/api/v1/todos/task-1/send-result"},
+		{"task", assistantwire.RouteTaskSendResult, "/api/v1/tasks/task-1/send-result"},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, role, body, state string
+				releaseErr, loadErr     error
+				status, calls           int
+			}{
+				{name: "answer only", role: "watch", status: http.StatusForbidden},
+				{name: "invalid result", body: `{"result_id":""}`, status: http.StatusBadRequest},
+				{name: "unavailable store", loadErr: errUnavailable, status: http.StatusServiceUnavailable},
+				{name: "no task", releaseErr: db.ErrTodoNotFound, status: http.StatusNotFound, calls: 1},
+				{name: "stale result", releaseErr: taskapp.ErrTaskResultChanged, status: http.StatusConflict, calls: 1},
+				{name: "unavailable receipt", releaseErr: errUnavailable, status: http.StatusServiceUnavailable, calls: 1},
+				{name: "sending", state: taskapp.ResultSending, status: http.StatusAccepted, calls: 1},
+				{name: "already sent", state: taskapp.ResultDelivered, status: http.StatusOK, calls: 1},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					h := newHost(t)
+					h.loadErr = tc.loadErr
+					c := New(h, assistantwire.AssistantID)
+					calls := 0
+					c.RegisterResult(func(_ context.Context, id, result string) (*assistantwire.TaskResultReport, error) {
+						calls++
+						if id != "task-1" || result != "result-1" {
+							t.Errorf("release called with %q, %q", id, result)
+						}
+						return &assistantwire.TaskResultReport{ID: result, State: tc.state}, tc.releaseErr
+					})
+					body := tc.body
+					if body == "" {
+						body = `{"result_id":"result-1"}`
+					}
+					w := serve(t, h, route.pattern, route.path, tc.role, body)
+					if w.Code != tc.status || calls != tc.calls {
+						t.Fatalf("got HTTP %d and %d release calls (%s), want HTTP %d and %d calls", w.Code, calls, w.Body, tc.status, tc.calls)
+					}
+					if tc.state != "" {
+						var report assistantwire.TaskResultReport
+						if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil || report.ID != "result-1" || report.State != tc.state {
+							t.Fatalf("invalid result response %s (%v)", w.Body, err)
+						}
+					}
+				})
+			}
+		})
+	}
+}

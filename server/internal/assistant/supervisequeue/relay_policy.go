@@ -853,3 +853,10 @@ func MissingSupervisors(ctx context.Context, primary string, machines, ids []str
 	}
 	return list, missing
 }
+
+// ReviewRefusalRetryable requires evidence about all attempts, including a
+// logical queue acceptance that outlives the latest RPC. Older model refusal
+// codes without a delivery receipt cannot prove the supervisor saw nothing.
+func ReviewRefusalRetryable(code string, tried, doubted, queued, notTaken bool) bool {
+	return !tried && !doubted && !queued && (code != proto.CodeOrchestratorOverrideUnsupported || notTaken)
+}

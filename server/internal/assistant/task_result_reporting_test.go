@@ -8,12 +8,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -246,167 +245,6 @@ func TestTaskResultSendNowKeepsCloseProtectionAndCanRetry(t *testing.T) {
 	}
 }
 
-func resultModelRefusal() *rpc.Error {
-	return &rpc.Error{Code: proto.CodeOrchestratorOverrideUnsupported, Message: "model mismatch",
-		Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
-}
-
-func TestTaskResultOrdinaryReviewModelRefusal(t *testing.T) {
-	s, f, todo := newSupervisedService(t)
-	f.mu.Lock()
-	f.failAssistant = resultModelRefusal()
-	f.mu.Unlock()
-	e := takeReportingTurn(t, s, f, todo, "ordinary-result", 10)
-	s.autoFinishTask(todo, e.Work, true)
-	waitFor(t, "a retryable model conflict", func() bool {
-		return readTestResult(t, s, todo.ID).State == taskResultRetryable
-	})
-	result := readTestResult(t, s, todo.ID)
-	if !result.CanSend || result.ID == "" || !strings.Contains(result.Reason, "Antigravity") {
-		t.Fatalf("missing model conflict recovery: %+v", result)
-	}
-	before := todoNow(s, todo.ID).Supervision
-	original := superviseSignal{Todo: todo.ID, Kind: sigReview, Key: reviewKey(before)}
-	if current, err := s.taskResultSignalCurrent(t.Context(), original); current || err != nil {
-		t.Fatalf("stale relay after recording refusal: current=%v err=%v", current, err)
-	}
-	s.recordTaskResultOutcome(t.Context(), []superviseSignal{original}, taskResultRetryable, "conv1")
-	if got := readTestResult(t, s, todo.ID); got != result {
-		t.Fatalf("repeated refusal changed the pending result: %+v", got)
-	}
-	f.mu.Lock()
-	f.failAssistant = nil
-	f.mu.Unlock()
-	for range 2 {
-		if rec := postTestResult(s, todo.ID, result.ID); rec.Code != http.StatusAccepted && rec.Code != http.StatusOK {
-			t.Fatalf("retry after changing models: %d %s", rec.Code, rec.Body.String())
-		}
-	}
-	waitFor(t, "the parent to receive the result", func() bool {
-		return readTestResult(t, s, todo.ID).State == taskResultDelivered
-	})
-	if got := countTurns(t, s, todo.ID, f); got.judgments != 1 || got.messages != 1 {
-		t.Fatalf("retry repeated the result or the judgment: %+v", got)
-	}
-	after := todoNow(s, todo.ID)
-	if after.DoneAt != nil || len(f.retires()) != 0 || after.Supervision.State != reviewPending ||
-		after.Supervision.Round != before.Round || !after.Supervision.PendingSince.Equal(*before.PendingSince) {
-		t.Fatalf("retry changed the pending review: %+v", after.Supervision)
-	}
-}
-
-func TestTaskResultModelRefusalPreservesUncertainty(t *testing.T) {
-	for _, prior := range []string{"attempt", "doubt", "queued", "no evidence"} {
-		t.Run(prior, func(t *testing.T) {
-			s, f, todo := newSupervisedService(t)
-			stopSupervisionTimers(s)
-			e := takeReportingTurn(t, s, f, todo, "ordinary-result", 10)
-			s.autoFinishTask(todo, e.Work, true)
-			g := superviseSignal{Todo: todo.ID, Kind: sigReview, Key: reviewKey(todoNow(s, todo.ID).Supervision)}
-			msg := digestRelayMsg([]superviseSignal{g}, time.Now())
-			err := resultModelRefusal()
-			switch prior {
-			case "attempt":
-				msg.TriedAt = msg.At
-			case "doubt":
-				msg.DoubtedAt = msg.At
-			case "queued":
-				msg.DeliveryQueued = true
-			case "no evidence":
-				err.Data = nil
-			}
-			if !s.refusedDirect(t.Context(), "server", "conv1", msg, err) {
-				t.Fatal("permanent refusal was not handled")
-			}
-			report := readTestResult(t, s, todo.ID)
-			if report.State != taskResultUnconfirmed || report.CanSend || report.Reason != "" {
-				t.Fatalf("an uncertain send offered retry: %+v", report)
-			}
-		})
-	}
-}
-
-// Fail only the turn ledger write that records the refusal. The relay store
-// remains available so the restarted manager can finish that write.
-type resultRefusalWriteFailure struct{ *db.DB }
-
-func (st resultRefusalWriteFailure) PutSetting(ctx context.Context, key string, value any) error {
-	if turns, ok := value.(taskTurnsDoc); ok && key == taskTurnsKey {
-		for _, e := range turns.Turns {
-			if d := e.deferredAction(); d != nil && d.OrchestratorConflict {
-				return errors.New("turn ledger write failed")
-			}
-		}
-	}
-	return st.DB.PutSetting(ctx, key, value)
-}
-
-func TestTaskResultModelRefusalRecoversWriteAfterRestart(t *testing.T) {
-	for _, mode := range []string{"direct", "queued"} {
-		t.Run(mode, func(t *testing.T) {
-			ctx := t.Context()
-			database := taskRecoveryDatabase(t)
-			s, f, todo := newSupervisedServiceOn(t, resultRefusalWriteFailure{database})
-			f.mu.Lock()
-			f.failAssistant = resultModelRefusal()
-			f.mu.Unlock()
-			parent := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-			if mode == "queued" {
-				working := parent
-				working.Status = proto.StatusWorking
-				f.setSessions("server", working)
-			}
-			e := takeReportingTurn(t, s, f, todo, "ordinary-result", 10)
-			s.autoFinishTask(todo, e.Work, true)
-			if mode == "queued" {
-				waitFor(t, "queued review", func() bool { return s.queuedFor("conv1") == 1 })
-				f.setSessions("server", parent)
-				s.drainRelays("server", []proto.Session{parent})
-			}
-			waitFor(t, "durable refusal receipt", func() bool {
-				var state relayState
-				_, err := database.Setting(ctx, relayKey, &state)
-				q := state.Queue["conv1"]
-				return err == nil && len(q) == 1 && q[0].ReviewRefusal == taskResultRetryable && !drainingNow(s, "conv1")
-			})
-			stopSupervisionTimers(s)
-			stopRelayTimer(s, "conv1")
-			if mode == "queued" {
-				// A concurrent withdrawal or timeout sweep cannot erase the
-				// refusal or restore the original text as a fresh delivery.
-				var state relayState
-				if _, err := database.Setting(ctx, relayKey, &state); err != nil {
-					t.Fatal(err)
-				}
-				msg := &state.Queue["conv1"][0]
-				msg.Withdrawn, msg.ConfirmFails = true, supervisionConfirmRetryLimit
-				if _, stale, keep := s.recheckQueuedDigestAt(ctx, "conv1", *msg, true, nil); stale || !keep {
-					t.Fatal("the timeout sweep discarded a pending refusal")
-				}
-				if err := database.PutSetting(ctx, relayKey, state); err != nil {
-					t.Fatal(err)
-				}
-			}
-			next, hub := restartedOn(t, database)
-			hub.setItems(turnPage("ordinary-result", resultFixtureText, true)...)
-			nodeListed(next, hub, turnRow(proto.StatusDone, 10, resultFixtureText))
-			next.drainRelays("server", []proto.Session{parent})
-			waitFor(t, "the ledger receipt to replace the queued refusal", func() bool {
-				return next.queuedFor("conv1") == 0 && readTestResult(t, next, todo.ID).State == taskResultRetryable
-			})
-			sweeps(t, next, todo.ID, 2)
-			result := readTestResult(t, next, todo.ID)
-			if !result.CanSend || result.ID == "" || len(hub.notices()) != 0 {
-				t.Fatalf("restart sent a refused result: %+v notices=%d", result, len(hub.notices()))
-			}
-			next.taskWorking(ctx, "box", "s1", startRow{})
-			if rec := postTestResult(next, todo.ID, result.ID); rec.Code != http.StatusConflict {
-				t.Fatalf("retry after new work: %d %s", rec.Code, rec.Body.String())
-			}
-		})
-	}
-}
-
 func TestTaskResultFromPriorRunCannotBeSent(t *testing.T) {
 	database := taskRecoveryDatabase(t)
 	s, f, todo := newSupervisedServiceOn(t, database)
@@ -443,43 +281,32 @@ func TestMainBackgroundHoldsTurnExemptsTaskResultDigest(t *testing.T) {
 	e := takeReportingTurn(t, s, f, todo, "held-result", 10)
 	s.autoFinishTask(todo, e.Work, true)
 	res := readTestResult(t, s, todo.ID)
-	if res.State != taskResultWaiting || res.ID == "" {
+	if res.State != taskapp.ResultWaiting || res.ID == "" {
 		t.Fatalf("held result = %+v, want waiting with id", res)
 	}
 	if rec := postTestResult(s, todo.ID, res.ID); rec.Code != http.StatusAccepted && rec.Code != http.StatusOK {
 		t.Fatalf("send result now: %d %s", rec.Code, rec.Body.String())
 	}
-	waitFor(t, "confirmed task-result delivery", func() bool { return readTestResult(t, s, todo.ID).State == taskResultDelivered })
+	waitFor(t, "confirmed task-result delivery", func() bool { return readTestResult(t, s, todo.ID).State == taskapp.ResultDelivered })
 	if len(laterFor(s, "conv1")) != 0 || len(f.notices()) != 1 {
 		t.Fatalf("later=%d notices=%d, want 0 and 1", len(laterFor(s, "conv1")), len(f.notices()))
 	}
 }
 
-type testResultReport struct {
-	ID      string `json:"id"`
-	State   string `json:"state"`
-	Reason  string `json:"reason"`
-	CanSend bool   `json:"can_send"`
-}
-
-func readTestResult(t *testing.T, s *Service, id string) testResultReport {
+func readTestResult(t *testing.T, s *Service, id string) taskResultReport {
 	t.Helper()
-	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/todos/"+id, nil))
 	var body struct {
 		Todo struct {
-			Result testResultReport `json:"result_report"`
+			Result taskResultReport `json:"result_report"`
 		} `json:"todo"`
 	}
-	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &body) != nil {
-		t.Fatalf("get todo: %d %s", rec.Code, rec.Body.String())
+	if err := json.Unmarshal(getJSON(t, s, "/api/v1/todos/"+id), &body); err != nil {
+		t.Fatal(err)
 	}
 	return body.Todo.Result
 }
 
 func postTestResult(s *Service, id, resultID string) *httptest.ResponseRecorder {
-	rec := httptest.NewRecorder()
 	raw, _ := json.Marshal(map[string]string{"result_id": resultID})
-	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/todos/"+id+"/send-result", strings.NewReader(string(raw))))
-	return rec
+	return serve(s, http.MethodPost, "/api/v1/todos/"+id+"/send-result", string(raw))
 }

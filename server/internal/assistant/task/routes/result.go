@@ -1,0 +1,54 @@
+package routes
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
+)
+
+// RegisterResult installs the owner-only result release on both task routes.
+func (c *Component) RegisterResult(release func(context.Context, string, string) (*assistantwire.TaskResultReport, error)) {
+	c.HandleWave0S1("POST /api/v1/todos/{id}/send-result", func(w http.ResponseWriter, r *http.Request) {
+		if !requestrole.Full(r) {
+			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-tasks.result_owner_only"))
+			return
+		}
+		var in struct {
+			ResultID string `json:"result_id"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&in) != nil || in.ResultID == "" {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-tasks.result_id_required"))
+			return
+		}
+		if err := c.host.EnsureTodosLoaded(r.Context()); err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, c.host.TodosUnavailable())
+			return
+		}
+		out, err := release(r.Context(), r.PathValue("id"), in.ResultID)
+		switch {
+		case errors.Is(err, db.ErrTodoNotFound):
+			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-todos.not_found"))
+		case errors.Is(err, taskapp.ErrTaskResultChanged):
+			apierr.WriteCode(w, http.StatusConflict, "task_result_changed", i18n.Err("assistant-tasks.result_changed"))
+		case err != nil:
+			c.host.Logf("task result: release: %v", err)
+			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("assistant-tasks.result_retryable"))
+		default:
+			if out.State == taskapp.ResultSending {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(out)
+			} else {
+				apierr.WriteJSON(w, out)
+			}
+		}
+	})
+}

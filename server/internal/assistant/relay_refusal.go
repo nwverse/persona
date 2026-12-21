@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -86,16 +87,12 @@ func (s *Service) relayRefused(machine, to string, head *relayMsg, err error) (s
 		return false, nil
 	case msg.Tool == superviseTool:
 		what = "delivery stopped; the owner is told"
-		outcome := taskResultRetryable
-		if !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() || msg.DeliveryQueued {
-			outcome = taskResultUnconfirmed
+		outcome := taskapp.ResultRetryable
+		if !supervisequeue.ReviewRefusalRetryable(code, !msg.TriedAt.IsZero(), !msg.DoubtedAt.IsZero(), msg.DeliveryQueued, sendNotTaken(err)) {
+			outcome = taskapp.ResultUnconfirmed
 		}
 		if code == proto.CodeOrchestratorOverrideUnsupported {
-			// Commit before retiring the outbox item. A definite refusal of
-			// this attempt cannot settle an earlier uncertain delivery.
-			if !sendNotTaken(err) {
-				outcome = taskResultUnconfirmed
-			}
+			// Commit the receipt before retiring the outbox item.
 			if !s.saveReviewRefusal(ctx, to, msg, outcome) {
 				what = "the task receipt is pending"
 				head.ReviewRefusal = outcome
