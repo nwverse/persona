@@ -16,9 +16,17 @@ import (
 // replaced by the node-free Driver with no Host collaborators and no bus/CLI
 // seam; the refusal code, delivered=none data, localized message and empty hold
 // queue assertions are retained verbatim in intent.
+//
+// The bus is isolated on every platform by isolateCodexBus: on Windows it
+// redirects the process-wide Codex named pipe (CodexPipeName, declared in
+// codex_desktop_windows.go) to a name nobody serves and clears the cached pipe
+// probe, so a developer machine running the Codex App can never be reached; on
+// Unix the bus is a socket under the temp home, which cannot exist, so the
+// helper is a no-op there.
 func TestSendCodexDesktopUnavailableNeverHoldsSilently(t *testing.T) {
-	// No follower bus socket and no native queue CLI: the probe must fail and
-	// the driver must refuse instead of retaining the message as held.
+	// Never let the probe reach a real Codex App, on any platform.
+	isolateCodexBus(t)
+
 	oldCLI := CodexDesktopQueueCLI
 	CodexDesktopQueueCLI = func(string) string { return "" }
 	t.Cleanup(func() { CodexDesktopQueueCLI = oldCLI })

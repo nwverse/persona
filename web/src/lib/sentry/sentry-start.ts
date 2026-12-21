@@ -31,6 +31,7 @@ import {
   eventFiltersIntegration,
   fetchStreamPerformanceIntegration,
   functionToStringIntegration,
+  getActiveSpan,
   getClient,
   getRootSpan,
   httpClientIntegration,
@@ -38,6 +39,8 @@ import {
   init,
   linkedErrorsIntegration,
   reportingObserverIntegration,
+  spanStreamingIntegration,
+  startInactiveSpan,
   uiProfiler,
   userTimingIntegration,
   type BrowserOptions,
@@ -48,8 +51,8 @@ import { api, ApiError } from "../api";
 import { BASE, stripBase } from "../base";
 import { parse } from "../router";
 import { entryBuild, pageType, regionOf, testidOp } from "../rum/names";
-import { connectionAttributes, ResourceSizes, responseHeaderAttributes } from "./net";
-import { REQUEST_HEADERS, RESPONSE_HEADERS, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubSpan, type Scrubbers } from "./scrub";
+import { connectionAttributes, loadAttributes, ResourceSizes, responseHeaderAttributes } from "./net";
+import { FOREIGN_USER_TIMING, REQUEST_HEADERS, RESPONSE_HEADERS, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubSpan, type Scrubbers } from "./scrub";
 
 export const SDK_FEATURE = "telemetry_sdk";
 /** The forwarding route, under the API (api() adds /api/v1). */
@@ -90,6 +93,17 @@ async function prepared(body: string | Uint8Array, s: Scrubbers): Promise<{ body
   return { body: bytes as BodyInit, size: bytes.length, gzip: false };
 }
 
+/**
+ * The SDK streams spans (`traceLifecycle: "stream"`, its default) and, left as it is, sends a trace's spans 500 ms after
+ * each segment ends. A request the page makes outside a page load or a navigation is a segment of its own, so that is
+ * an envelope per request, and a busy minute ran into the server's 120 envelopes a minute (#38015). Without
+ * `flushOnSegmentEnd` a trace's spans go every 5 s, or at 1,000 spans or 5 MB; the SDK still sends what it holds when the
+ * page is hidden (its client flushes on `visibilitychange`, browserTracingIntegration on `pagehide`).
+ */
+export function spanStreaming() {
+  return spanStreamingIntegration({ flushOnSegmentEnd: false });
+}
+
 /** What the page hands the SDK: the error reporter's scrubbing (passed in so this chunk shares none of its code). */
 export interface SentryDeps {
   pathPattern(path: string): string;
@@ -100,6 +114,8 @@ export interface SentryDeps {
 export interface SentryHandle {
   capture(error: unknown, how: { mechanism?: string; level?: SeverityLevel; componentStack?: string | null }): void;
   crumb(category: string, message: string, level: SeverityLevel): void;
+  /** A span of the page's own (lib/rum/sheet-bisect.ts, a temporary diagnostic), from start to end in epoch ms. */
+  span(name: string, attrs: Record<string, string | number>, start: number, end: number): void;
   stop(): void;
 }
 
@@ -136,6 +152,9 @@ function apiTransport(off: () => void, s: Scrubbers): NonNullable<BrowserOptions
         return { statusCode: 200 };
       } catch (e) {
         if (!(e instanceof ApiError)) throw e; // no answer: the SDK counts it as a network error
+        // the Persona server could not reach its backend: no answer either, which a replay sends again (after 5, 10 and
+        // 30 s), where for a status it ends for good (extmgr/sdk_envelope.go: 502 is for an SDK to try again)
+        if (e.status === 502) throw e;
         return { statusCode: e.status, headers: { "retry-after": e.retryAfter === undefined ? null : String(e.retryAfter), "x-sentry-rate-limits": null } };
       }
     });
@@ -226,7 +245,10 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
         httpContextIntegration(),
         fetchStreamPerformanceIntegration(),
         bfcacheMetricsIntegration(),
-        userTimingIntegration(),
+        // a trace's spans every 5 s (#38015), not one envelope per request
+        spanStreaming(),
+        // the app's own marks and measures only (scrub.ts)
+        userTimingIntegration({ ignore: [FOREIGN_USER_TIMING] }),
         elementTimingIntegration(),
       ],
       // every error; traces at the server's own ratio
@@ -246,6 +268,8 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
       beforeSend: (event) => scrubEvent(event, scrubbers),
       beforeSendSpan: (span) => {
         sizes.fill(span.attributes as Record<string, unknown>, span.start_timestamp, location.origin);
+        // whether the page loaded visible, and when it was first shown (net.ts loadAttributes)
+        if ((span.attributes as Record<string, unknown>)["sentry.op"] === "pageload") Object.assign(span.attributes as object, loadAttributes());
         return scrubSpan(span, scrubbers);
       },
     });
@@ -253,6 +277,9 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
     getClient()?.on("spanStart", (span) => {
       if (getRootSpan(span) === span) span.setAttributes(connectionAttributes());
     });
+    // the page load's began with init, before that hook was there
+    const loading = getActiveSpan();
+    if (loading) getRootSpan(loading).setAttributes(connectionAttributes());
     uiProfiler.startProfiler();
     if (typeof (globalThis as { Profiler?: unknown }).Profiler === "function") {
       // stopping sends the chunk so far; starting at once begins the next under the same profiler id
@@ -281,6 +308,15 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
       },
       crumb(category, message, level) {
         if (!stopped) addBreadcrumb({ category, message, level });
+      },
+      span(name, attrs, start, end) {
+        if (stopped) return;
+        try {
+          const attributes = Object.fromEntries(Object.entries(attrs).map(([k, v]) => [`persona.probe.${k}`, v]));
+          startInactiveSpan({ name, op: "ui.probe", startTime: start / 1000, attributes, forceTransaction: true }).end(end / 1000);
+        } catch {
+          // a diagnostic is never worth an error
+        }
       },
       stop,
     };

@@ -285,6 +285,9 @@ func (s *Service) tryAutonomousHubCard(ctx context.Context, ix proto.Interaction
 }
 
 func (s *Service) tryAutonomousAgentCard(ctx context.Context, ix proto.Interaction, confirmsOutbound bool) (proto.Resolution, bool) {
+	if ix.Kind == proto.IxPlan {
+		ix.PlanThen = s.planApprovalMode(ix)
+	}
 	return autonomy.ExecuteAgentCard(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, ix.MachineID, ix.SessionID), ix, ownerAuthLinkQuestion(ix), func() bool { return confirmsOutbound || s.isPrivacySpaceOutbound(ctx, ix) })
 }
 
@@ -421,10 +424,12 @@ func (s *Service) setOrchestrationPolicy(ctx context.Context, raw json.RawMessag
 	if unchanged {
 		return &ownChange{summary: note}, nil
 	}
+	assign := func(v *Settings) error { v.OrchestrationPolicy = policy; return nil }
 	return &ownChange{
-		cardText: cardFn,
+		batchProfile: &reversibleSetting{assign: assign},
+		cardText:     cardFn,
 		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.OrchestrationPolicy = policy; return nil }); err != nil {
+			if _, err := s.updateSettings(ctx, assign); err != nil {
 				return "", err
 			}
 			s.settingsChanged(ctx)

@@ -267,6 +267,12 @@ the fix and 448 KB after; the Assistant page went from 906 to 573 KB and a conve
   own brought the sidebar to 252, the shell to 498 and the session to 496 KB. The
   deepest path moves as one is cut (here to the composer's notes, then to `ChatLines.flatLines`): probe after each round.
 
+## The async `URLSession.download(for:delegate:)` never reports progress (2026-12-21, #37542)
+
+- **What happened**: every download of a file to the iPhone read its progress from the task delegate it gave the async `download(for:delegate:)` (`urlSession(_:downloadTask:didWriteData:…)`). The bar of a 300 MB video stood at its start until the whole file was there. A standalone 40 MB download with a Content-Length got 0 calls on the iOS 27.0 simulator and on macOS; the same delegate on a session's own `downloadTask(with:)` got 179.
+- **Rule**: the delegate passed to the async `download(for:delegate:)` is documented for life-cycle and authentication callbacks, and the download callbacks never reach it (measured; the other async methods were not). For progress, make the task yourself (`session.dataTask(with:)`, `task.delegate = …`, `resume()`: a task delegate set that way gets every `didReceive data`, and challenges still reach the session's delegate), or watch `countOfBytesReceived` of the task `urlSession(_:didCreateTask:)` hands you.
+- **Testing it**: a URLProtocol stub that calls `didFailWithError` right after `didLoad` loses those bytes before the delegate sees them; let it pause first, as a network would.
+
 ## A closure as a lock's whole state grows on every read (2026-11-22, #12624)
 
 A TestFlight iPhone with Developing Persona on crashed in the stack guard of a URLSession delegate-queue thread: ICU and
@@ -3019,6 +3025,19 @@ HTTP failures live in `Shared/APIClient.swift`, not PersonaKit's model-response 
   identity whenever it empties. A group title drew as light with a plain `Button` in place of its `Menu` (0.231 both ways), so a title's
   contrast is no proxy for the edge there. The probe: a run-lock ticket attaches `xcrun lldb -p` to the app while the UI test waits on
   a file and dumps `[[[UIApplication sharedApplication] keyWindow] recursiveDescription]`.
+- Rows left do not save it either (2026-12-21, #36577). From an iPhone on a build with that rebuild: two group titles' Mark All Seen,
+  rows still listed, and the film covered the page from under the search field to a hairline above the toast; the two group
+  titles left (each with its `Menu`) were drawn sharp over it, FYI's own title (a plain button) under it. Read the edge's model,
+  not only its frame: the edge view's `_ivarDescription` names its `elementModel` (`PocketElementModel`), and
+  `expr -l objc -O -- (id)<model>` prints `elementCount`, `elementsByStyle` and `cachedRegion`, its `_ivarDescription` each
+  element's view and screen rect. With a group title stuck the iOS 27.0 simulator registered three floating elements: the
+  title's content and two from inside its `Menu`'s UIKit button (`HostingUIButton`: the words and the chevron). After each batch
+  it dropped them (the window's inset left, the edge back to 156 pt at alpha 0) while the cleared titles stayed in the
+  collection view as hidden header cells still holding those views; the iPhone kept the film, so the device keeps something
+  the simulator drops (inferred: the simulator never draws it). So a list title holds no `Menu` (its choices are the page's dialog: the stuck title then
+  registers its content and its button, both in the header cell), and every batch from the list rebuilds it, as History and
+  back did on the iPhone. Rebuilt, the probe reads a new edge view and model each time. Addresses get reused after a rebuild
+  (the new collection view can take the old one's), so compare the edge view and its model, not the collection view alone.
 
 ## Rolling recording
 

@@ -83,6 +83,9 @@ func TestMain(m *testing.M) {
 	case "c2cclosewatch":
 		serveC2CCloseWatchProviderForTest()
 		return
+	case "audioclient":
+		serveAudioClientForTest()
+		return
 	}
 	if run, ok := builtinext.LookupProgram("voice"); ok && len(os.Args) > 1 && os.Args[1] == "voice" { // the built-in voice extension run by the hub (voice_extension_test.go)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -172,6 +175,10 @@ func TestMain(m *testing.M) {
 		serveRepositoryProviderExtensionForTest()
 		return
 	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "deployverify" {
+		serveDeploymentVerifierExtensionForTest()
+		return
+	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "secretuser" {
 		serveSecretUserExtensionForTest()
 		return
@@ -222,6 +229,10 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "live" {
 		serveLiveExtensionForTest()
+		return
+	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "dispatchpolicy" {
+		serveDispatchForTest()
 		return
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "mcptools" { // assistant_tools_test.go: the mcp_tools read-tool fixture
