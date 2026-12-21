@@ -107,11 +107,8 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 	if task == "" {
 		task = s.taskOfConversation(ctx, machine, session)
 	}
-	hasThreadDelivery := schedule.IsFeishuThreadDelivery(delivery)
-	if !(f.Sync || f.Pushes || hasThreadDelivery) {
-		return
-	}
-	if !(main && f.Sync || task != "" && (f.Pushes || hasThreadDelivery)) || f.Pushes && !hasThreadDelivery && s.pushedLately(channel.Feishu, machine, session) {
+	group := schedule.IsFeishuDelivery(delivery)
+	if !(main && f.Sync || task != "" && (f.Pushes || group)) || f.Pushes && !group && s.pushedLately(channel.Feishu, machine, session) {
 		return
 	}
 	// Enforce the push: "asked" zero-noise contract here as well as in channelTurnEnded so direct
@@ -147,7 +144,7 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 	to := s.larkMirror(machine, session, label, main, answer, turn, delivery)
 	mt := assistantwire.LarkMirrorTurn{Asked: asked, Question: clip(oneLine(stripContext(asked)), 80), Answer: answer, Turn: turn}
 	// Feishu-PR1: routine task results coalesce; decisions/errors and the kill switch stay on Mirror.
-	if !main && !schedule.IsFeishuThreadDelivery(delivery) && s.taskDigestTier(ctx, sess, answer).Coalesce() {
+	if !main && !group && s.taskDigestTier(ctx, sess, answer).Coalesce() {
 		layer.TaskDigestMirror(ctx, to, mt)
 		return
 	}
@@ -160,22 +157,23 @@ func (s *Service) taskDigestTier(ctx context.Context, sess proto.Session, answer
 
 // larkMirror carries the latest-turn and push-ledger checks into a retry without exposing either ledger to the module.
 func (s *Service) larkMirror(machine, session, label string, main bool, answer, turn string, delivery *schedule.TaskDelivery) assistantwire.LarkMirror {
+	group := !main && schedule.IsFeishuDelivery(delivery)
 	m := assistantwire.LarkMirror{
 		SessionRef: assistantwire.SessionRef{MachineID: machine, SessionID: session},
 		Main:       main,
 		Label:      label,
 		StillDue: func(ctx context.Context, pushes bool) bool {
-			if s.quietTaskTurn(ctx, machine, session) {
+			if group && s.schedule().MayBeMain(ctx, session) || s.quietTaskTurn(ctx, machine, session) {
 				return false
 			}
-			if pushes && !schedule.IsFeishuThreadDelivery(delivery) && s.pushedLately(channel.Feishu, machine, session) {
+			if pushes && !group && s.pushedLately(channel.Feishu, machine, session) {
 				return false
 			}
 			_, current, last, ok := s.channelLastTurnOf(ctx, machine, session)
 			return ok && current == answer && last == turn
 		},
 	}
-	if schedule.IsFeishuThreadDelivery(delivery) {
+	if group {
 		m.ThreadChatID = delivery.ChatID
 		m.ThreadID = delivery.ThreadID
 	}

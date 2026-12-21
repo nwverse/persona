@@ -38,6 +38,18 @@ func TestIsolateScheduledConversationForFeishuThreadDelivery(t *testing.T) {
 		t.Fatalf("main-sourced delivery one-off SessionID = %q, want cleared", mainDelivery.SessionID)
 	}
 
+	group := &Task{Repeat: RepeatOnce, SessionID: "main-chat", Delivery: &TaskDelivery{Channel: channel.Feishu, ChatID: "oc_group"}}
+	isolateScheduledConversation(group, mayBeMain)
+	if group.SessionID != "" {
+		t.Fatal("a one-off group delivery must leave the main conversation")
+	}
+
+	group.SessionID = "ordinary-chat"
+	isolateScheduledConversation(group, mayBeMain)
+	if group.SessionID != "" {
+		t.Fatal("unrelated turns in the source chat must never go to the group")
+	}
+
 	// A plain main-sourced one-off without a delivery anchor keeps its source session (existing behavior).
 	plainMain := &Task{ID: "rt_plain", Repeat: RepeatOnce, SessionID: "main-chat"}
 	isolateScheduledConversation(plainMain, mayBeMain)
@@ -92,6 +104,24 @@ func TestTaskDeliveryForConversationSuppressesMainSessionAtSource(t *testing.T) 
 	label, delivery = c.TaskDeliveryForConversation(context.Background(), "server", "topic-1")
 	if label == "" || delivery == nil || delivery.ThreadID != assistantwire.FeishuThreadID("omt_topic") {
 		t.Fatalf("topic session lookup = (%q, %+v), want its delivery anchor", label, delivery)
+	}
+
+	mainTask.Delivery.ThreadID = ""
+	mainTask.RunMachineID, mainTask.RunSessionID = "server", "main-chat"
+	mainTask.LastSessionID = "last"
+	c.sched.Tasks = []Task{mainTask}
+	if label, d := c.TaskDeliveryForConversation(t.Context(), "server", "main-chat"); label != "" || d != nil {
+		t.Fatalf("group targeted the main chat: %q %+v", label, d)
+	}
+	if _, d := c.TaskDeliveryForConversation(t.Context(), "server", "last"); !IsFeishuDelivery(d) || d.ThreadID != "" {
+		t.Fatalf("lost the last run's group: %+v", d)
+	}
+
+	// A stored source is not evidence of a scheduled run for a top-level group post.
+	mainTask.SessionID = "ordinary-chat"
+	c.sched.Tasks = []Task{mainTask}
+	if label, d := c.TaskDeliveryForConversation(t.Context(), "server", "ordinary-chat"); label != "" || d != nil {
+		t.Fatalf("unrelated source session acquired a group destination: %q %+v", label, d)
 	}
 
 	// When the main conversation cannot be identified, the conservative mayBeMain predicate
