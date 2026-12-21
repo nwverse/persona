@@ -91,6 +91,7 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    DELETE /api/v1/assistant/followups/{id}
 -                    DELETE /api/v1/assistant/health/intake/{id}
 agents.control       DELETE /api/v1/assistant/live-calls/{id}
+-                    DELETE /api/v1/assistant/memory/records/{id}
 -                    DELETE /api/v1/assistant/memory/{name}
 -                    DELETE /api/v1/assistant/places/{id}
 -                    DELETE /api/v1/assistant/repositories/{id}
@@ -327,6 +328,8 @@ machines.read        GET /api/v1/assistant/machine-resources
 -                    GET /api/v1/assistant/memory/dreams
 -                    GET /api/v1/assistant/memory/dreams/proposals
 -                    GET /api/v1/assistant/memory/quality-report
+-                    GET /api/v1/assistant/memory/records
+-                    GET /api/v1/assistant/memory/records/{id}
 -                    GET /api/v1/assistant/memory/settings
 -                    GET /api/v1/assistant/modules
 -                    GET /api/v1/assistant/north-star
@@ -940,6 +943,7 @@ leaders.write        POST /api/v1/assistant/directions/{id}/progress
 -                    POST /api/v1/assistant/memory/dreams/proposals/{id}/approve
 -                    POST /api/v1/assistant/memory/dreams/proposals/{id}/reject
 -                    POST /api/v1/assistant/memory/dreams/{id}/undo
+-                    POST /api/v1/assistant/memory/records/{id}/correct
 -                    POST /api/v1/assistant/notifications/seen
 -                    POST /api/v1/assistant/notifications/{id}/ack
 -                    POST /api/v1/assistant/onboard-presets/apply
