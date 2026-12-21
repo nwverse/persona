@@ -193,8 +193,6 @@ struct AttachmentRow: View {
     var progress: Double?
     var removeLabel: String
     var boxed = true
-    /// A row that can go on (a stopped download, #37542): the name and status are a button.
-    var tap: (() -> Void)? = nil
     var remove: () -> Void
 
     var body: some View {
@@ -208,7 +206,7 @@ struct AttachmentRow: View {
         }
     }
 
-    private var content: some View {
+    private var row: some View {
         HStack(spacing: Theme.Space.m) {
             ThemedIcon(symbol).font(Theme.Font.body).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -218,18 +216,6 @@ struct AttachmentRow: View {
                     Text(status).font(Theme.Font.label.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if let progress { ProgressView(value: progress).tint(Theme.accent) }
-            }
-        }
-    }
-
-    private var row: some View {
-        HStack(spacing: Theme.Space.m) {
-            if let tap {
-                Button(action: tap) { content.contentShape(.rect) }
-                    .buttonStyle(.plain)
-                    .accessibilityHint(String(localized: "Resume download"))
-            } else {
-                content
             }
             Button(action: remove) {
                 ThemedIcon(Theme.Icon.clear).font(Theme.Font.title).symbolRenderingMode(.hierarchical)

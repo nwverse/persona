@@ -548,8 +548,8 @@ struct FolderTransfersBar: View {
             ForEach(transfers.visibleItems) { item in
                 AttachmentRow(symbol: symbol(item), name: item.name, status: item.status,
                               progress: item.asking || item.zipping || item.size <= 0 ? nil : Double(min(item.done, item.size)) / Double(item.size),
-                              removeLabel: removeLabel(item),
-                              tap: item.stopped ? { transfers.resume(item.id) } : nil) { transfers.cancel(item.id) }
+                              removeLabel: removeLabel(item)) { transfers.cancel(item.id) }
+                    .modifier(ResumesOnTap(stopped: item.stopped) { transfers.resume(item.id) })
             }
         }
     }
@@ -599,5 +599,23 @@ nonisolated struct PickedLibraryFile: Transferable {
             if let f = try? await item.loadTransferable(type: PickedLibraryFile.self) { urls.append(f.url) } else { failed += 1 }
         }
         return (urls, failed)
+    }
+}
+
+/// A stopped download's row goes on when tapped (#37542); its ✕ still gives it up (the row's own button takes its tap).
+private struct ResumesOnTap: ViewModifier {
+    let stopped: Bool
+    let resume: () -> Void
+
+    func body(content: Content) -> some View {
+        if stopped {
+            content
+                .contentShape(.rect)
+                .onTapGesture(perform: resume)
+                .accessibilityHint(String(localized: "Resume download"))
+                .accessibilityAction(named: Text("Resume download"), resume)
+        } else {
+            content
+        }
     }
 }
