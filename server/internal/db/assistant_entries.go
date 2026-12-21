@@ -98,17 +98,24 @@ func (d *DB) AssistantEntry(ctx context.Context, id string) (proto.AssistantEntr
 // ListAssistantEntries filters in SQL before limiting, including the caller's
 // personal-data boundary. Status is derived; the original bytes stay intact.
 func (d *DB) ListAssistantEntries(ctx context.Context, p proto.AssistantEntriesParams, personal bool) (proto.AssistantEntriesResult, error) {
-	return d.listAssistantEntries(ctx, p, personal, false)
+	return d.listAssistantEntries(ctx, p, personal, false, nil, "")
 }
 
 // NewestAssistantEntries is ListAssistantEntries newest first: each page is the
 // next older one, and After continues past its oldest entry. The memory
 // assembler reads it so that a large ledger never hides the newest entries.
 func (d *DB) NewestAssistantEntries(ctx context.Context, p proto.AssistantEntriesParams, personal bool) (proto.AssistantEntriesResult, error) {
-	return d.listAssistantEntries(ctx, p, personal, true)
+	return d.listAssistantEntries(ctx, p, personal, true, nil, "")
 }
 
-func (d *DB) listAssistantEntries(ctx context.Context, p proto.AssistantEntriesParams, personal, newest bool) (proto.AssistantEntriesResult, error) {
+// ListAssistantEntriesInSpace is the owner's record projection. Its space is
+// an exact origin partition, including the main space (empty), and its optional
+// ID selects a record with the same effective status as the ledger list.
+func (d *DB) ListAssistantEntriesInSpace(ctx context.Context, p proto.AssistantEntriesParams, space, id string) (proto.AssistantEntriesResult, error) {
+	return d.listAssistantEntries(ctx, p, true, true, &space, id)
+}
+
+func (d *DB) listAssistantEntries(ctx context.Context, p proto.AssistantEntriesParams, personal, newest bool, space *string, id string) (proto.AssistantEntriesResult, error) {
 	out := proto.AssistantEntriesResult{Entries: []proto.AssistantEntry{}, After: p.After}
 	if err := ValidateAssistantEntriesParams(&p); err != nil {
 		return out, err
@@ -154,7 +161,9 @@ func (d *DB) listAssistantEntries(ctx context.Context, p proto.AssistantEntriesP
  SELECT 1 FROM jsonb_array_elements_text($10::jsonb) v WHERE body->'scope'->'project' @> jsonb_build_array(v.value)))
  AND ($11::boolean IS NULL OR (body->'scope'->>'personal')::boolean=$11)
  AND ($12::timestamptz IS NULL OR (at,id)`+after+`($12,$13::text))
- ORDER BY `+order+` LIMIT $14`, now, personal, p.By, p.Trust, string(p.Status), p.Tag, string(p.Type), filter.Executor, machines, projects, filter.Personal, cursorTime(c), c.ID, p.Limit+1)
+ AND ($15::text IS NULL OR COALESCE(body->>'origin_space','')=$15)
+ AND ($16='' OR id=$16)
+ ORDER BY `+order+` LIMIT $14`, now, personal, p.By, p.Trust, string(p.Status), p.Tag, string(p.Type), filter.Executor, machines, projects, filter.Personal, cursorTime(c), c.ID, p.Limit+1, space, id)
 	if err != nil {
 		return out, err
 	}

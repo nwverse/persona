@@ -13,6 +13,7 @@ import { Relationships } from "./Relationships";
 import { RecordingReadOnlyDetail } from "./RecordingReadOnlyDetail";
 import { TopicPoints } from "./TopicPoints";
 import { ProjectLessons, projectLessonsDeps } from "./ProjectLessons";
+import { ProjectMemoryRecords } from "./MemoryRecords";
 import { ago, sessionPreview, sessionTitle, shortPath, stateOf, tabLabel } from "../../lib/format";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import {
@@ -346,6 +347,7 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, onToggleSidebar, onBack,
             {d && (
               <div className="mt-7 flex flex-col gap-6" style={{ animation: "fade-in 200ms ease-out both" }}>
                 {parts.lead}
+                {d.kind === "projects" && <ProjectMemoryRecords key={`memory/${id}`} project={id} auth={auth} current={current} reloadKey={reloadKey} />}
                 {facts && (
                   <section>
                     <Card>

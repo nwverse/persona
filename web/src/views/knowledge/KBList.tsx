@@ -9,7 +9,6 @@ import {
   groupResults,
   hitView,
   KIND_TITLE,
-  LIST_KINDS,
   projectInfo,
   recordingKindTag,
   rowTags,
@@ -42,6 +41,7 @@ import {
 } from "./recording-delete";
 import { Badges, Card, importedNotesLabel, KBIcon, KIND_ICON, Marked, onPlainClick, SectionTitle, Tile, TonePill } from "./KBParts";
 import { t } from "../../i18n";
+import { KnowledgeKinds } from "./KnowledgeKinds";
 
 /** Rows drawn at once in a section; more on "Show more" (people run to thousands). */
 const PAGE = 150;
@@ -309,25 +309,7 @@ export function ListPane({
                     nothing that changes their width they stay put, while a kind loads too. */}
                 {/* Each kind is a page of its own (its route): links, the current one marked aria-current, not a tab bar
                     (#24539). */}
-                <nav aria-label={t("knowledge-kblist.kinds")} className="flex min-w-0 flex-1 flex-wrap gap-1">
-                  {LIST_KINDS.map((k) => {
-                    const on = k === kind;
-                    return (
-                      <a
-                        key={k}
-                        aria-current={on ? "page" : undefined}
-                        href={href({ name: "kb", kind: k })}
-                        onClick={(e) => onPlainClick(e, () => navigate({ name: "kb", kind: k }))}
-                        className={cx(
-                          "inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-tree-row font-medium transition-[background-color,color,transform] duration-150 active:scale-[0.96]",
-                          on ? "bg-ink text-surface" : "bg-field text-ink-2 hover:bg-hover-2 hover:text-ink",
-                        )}
-                      >
-                        {KIND_TITLE[k]}
-                      </a>
-                    );
-                  })}
-                </nav>
+                <KnowledgeKinds kind={kind} />
                 <TagFilter tags={list?.tags ?? lists.get(listKey(kind))?.tags ?? []} value={tag} onChange={setTag} />
               </div>
               {tag && (

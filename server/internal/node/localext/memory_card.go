@@ -349,6 +349,54 @@ func readMemoryCardIndex(path string) (string, error) {
 	return string(b), err
 }
 
+// DeleteMemoryCard removes a card and its index reference only at the
+// revision the owner confirmed. The caller holds the node's memory lock.
+func DeleteMemoryCard(dir, name, revision string) (any, error) {
+	if name == memoryIndexName || !memoryNameRe.MatchString(name) || revision == "" {
+		return nil, memoryCardRefusal(assistantwire.MemoryEditInvalid)
+	}
+	path := filepath.Join(dir, name)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, memoryCardRefusal(proto.CodeNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, memoryCardRefusal(assistantwire.MemoryMetadataUnavailable)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	indexPath := filepath.Join(dir, memoryIndexName)
+	index, err := readMemoryCardIndex(indexPath)
+	if err != nil {
+		return nil, err
+	}
+	line, _ := memoryIndexLineOf(index, name)
+	if !utf8.Valid(data) || memoryCardRevision(string(data), line) != revision {
+		return nil, memoryCardRefusal(assistantwire.MemoryEditConflict)
+	}
+	lines := strings.Split(index, "\n")
+	nextIndex := strings.Join(slices.DeleteFunc(lines, func(line string) bool {
+		return memoryIndexLinks(line, name)
+	}), "\n")
+	// Reuse the edit transaction's file and index comparison and atomic index
+	// replacement. An external Agent's edit must invalidate the confirmation.
+	if err := writeMemoryCard(path, string(data), string(data), indexPath, index, nextIndex); err != nil {
+		return nil, err
+	}
+	if err := os.Remove(path); err != nil {
+		if current, readErr := readMemoryCardIndex(indexPath); nextIndex != index && readErr == nil && current == nextIndex {
+			err = errors.Join(err, WriteAtomic(indexPath, []byte(index)))
+		}
+		return nil, err
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
 func writeMemoryCard(path, before, after, indexPath, index, nextIndex string) error {
 	// The node's memory lock serializes app edits and dreaming. Agents can write the files directly,
 	// so re-read both before replacing either file.

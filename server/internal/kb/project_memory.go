@@ -921,18 +921,26 @@ type projectMemoryEntry struct {
 	Kind       string
 	Text       string
 	RecordedAt string
+	TodoID     string
 }
 
 // ProjectMemoryEffective reads memory.jsonl and returns the outcome/decision/pitfall records that currently reach
 // dispatches and snapshots: records no supersedes link hides, newest first. Tombstones and lessons are excluded;
 // M1 inline decisions are exposed with their synthesized id beside their outcome row.
 func (e *Engine) ProjectMemoryEffective(slug string) []projectMemoryEntry {
+	entries, _ := e.ProjectMemoryForView(slug)
+	return entries
+}
+
+// ProjectMemoryForView shares the effective memory selection with the KB
+// tool, but reports a read failure to the owner-facing view.
+func (e *Engine) ProjectMemoryForView(slug string) ([]projectMemoryEntry, error) {
 	s := e.Store
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	all, _, err := s.projectMemoryRecordsLocked(slug)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	superseded := map[string]bool{}
 	for _, r := range all {
@@ -949,13 +957,13 @@ func (e *Engine) ProjectMemoryEffective(slug string) []projectMemoryEntry {
 				continue
 			}
 			if text := collapseMemoryLine(r.Conclusion); text != "" {
-				out = append(out, projectMemoryEntry{ID: r.ID, Kind: ProjectMemoryOutcome, Text: text, RecordedAt: r.RecordedAt})
+				out = append(out, projectMemoryEntry{ID: r.ID, Kind: ProjectMemoryOutcome, Text: text, RecordedAt: r.RecordedAt, TodoID: r.TodoID})
 			}
 			if r.Decision != "" {
 				legacyID := r.ID + legacyDecisionIDSuffix
 				if !superseded[legacyID] {
 					out = append(out, projectMemoryEntry{ID: legacyID, Kind: ProjectMemoryDecision,
-						Text: projectMemoryDecisionText(r), RecordedAt: r.RecordedAt})
+						Text: projectMemoryDecisionText(r), RecordedAt: r.RecordedAt, TodoID: r.TodoID})
 				}
 			}
 		case ProjectMemoryDecision:
@@ -963,18 +971,18 @@ func (e *Engine) ProjectMemoryEffective(slug string) []projectMemoryEntry {
 				continue
 			}
 			if text := projectMemoryDecisionText(r); text != "" {
-				out = append(out, projectMemoryEntry{ID: r.ID, Kind: ProjectMemoryDecision, Text: text, RecordedAt: r.RecordedAt})
+				out = append(out, projectMemoryEntry{ID: r.ID, Kind: ProjectMemoryDecision, Text: text, RecordedAt: r.RecordedAt, TodoID: r.TodoID})
 			}
 		case ProjectMemoryPitfall:
 			if superseded[r.ID] {
 				continue
 			}
 			if text := collapseMemoryLine(r.Conclusion); text != "" {
-				out = append(out, projectMemoryEntry{ID: r.ID, Kind: ProjectMemoryPitfall, Text: text, RecordedAt: r.RecordedAt})
+				out = append(out, projectMemoryEntry{ID: r.ID, Kind: ProjectMemoryPitfall, Text: text, RecordedAt: r.RecordedAt, TodoID: r.TodoID})
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // projectMemoryRecordsLocked reads every valid JSONL record in chronological order along with the set of IDs.

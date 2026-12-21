@@ -78,7 +78,13 @@ func (n *Node) assistantMemory(a memoryOp) (any, error) {
 	case "merges":
 		return map[string]any{"runs": n.memoryMerges(a.Cwd, a.After), "dir": dir}, nil
 	case "list":
-		selected, err := localext.List(dir, a.Names)
+		var selected []localext.File
+		var err error
+		if a.RecordProjection && len(a.Names) == 0 {
+			selected, err = localext.ListRecordFiles(dir)
+		} else {
+			selected, err = localext.List(dir, a.Names)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -98,7 +104,11 @@ func (n *Node) assistantMemory(a memoryOp) (any, error) {
 		if a.Cards {
 			files = memoryCards(files)
 		}
-		return map[string]any{"files": files, "dir": dir}, nil
+		result := map[string]any{"files": files, "dir": dir}
+		if a.RecordProjection {
+			result["supports_revision_delete"] = true
+		}
+		return result, nil
 	case "dream-read", "dream-write", "dream-apply", "dream-undo":
 		if err := checkDreamMemoryDir(a.Cwd); err != nil {
 			return nil, err
@@ -117,6 +127,8 @@ func (n *Node) assistantMemory(a memoryOp) (any, error) {
 		return ok(os.WriteFile(filepath.Join(dir, a.Name), []byte(a.Content), 0o600))
 	case "edit":
 		return editMemoryCard(dir, a.Name, a.Edit)
+	case "delete-card":
+		return localext.DeleteMemoryCard(dir, a.Name, a.Revision)
 	case "delete":
 		if !memoryNameRe.MatchString(a.Name) || a.Name == "MEMORY.md" {
 			return nil, errors.New("bad memory file name")

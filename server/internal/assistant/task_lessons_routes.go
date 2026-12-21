@@ -100,22 +100,7 @@ func (s *Service) taskLessonRoutes(engine func(http.ResponseWriter, *http.Reques
 		if !ok {
 			return
 		}
-		id := r.PathValue("lesson")
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		_, err := e.UpdateProjectLessons(slug, func(cur kb.ProjectLessons) ([]kb.ProjectMemoryRecord, error) {
-			old, live := cur.Find(id)
-			switch {
-			case live:
-			case cur.IDs[id]:
-				return nil, errLessonChanged
-			default:
-				return nil, errLessonGone
-			}
-			if rec, write := plan(old, now); write {
-				return []kb.ProjectMemoryRecord{rec}, nil
-			}
-			return nil, nil
-		})
+		err := changeProjectLesson(e, slug, r.PathValue("lesson"), plan)
 		switch {
 		case errors.Is(err, errLessonGone):
 			apierr.Write(w, http.StatusNotFound, err)
@@ -151,21 +136,46 @@ func (s *Service) taskLessonRoutes(engine func(http.ResponseWriter, *http.Reques
 			apierr.Write(w, http.StatusBadRequest, errLessonEmpty)
 			return
 		}
-		change(w, r, func(old kb.ProjectMemoryRecord, now string) (kb.ProjectMemoryRecord, bool) {
-			if old.Conclusion == text {
-				return old, false // unchanged: nothing to write
-			}
-			rec := old
-			rec.ID, rec.SupersedesID, rec.Conclusion = "lesson-edit-"+randomHex(8), old.ID, text
-			rec.Verification, rec.Origin, rec.RecordedAt, rec.LastSeenAt = kb.ProjectMemoryOwner, kb.OriginHuman, now, now
-			return rec, true
-		})
+		change(w, r, editProjectLesson(text))
 	})
 	s.handle("DELETE /api/v1/kb/projects/{id}/lessons/{lesson}", func(w http.ResponseWriter, r *http.Request) {
-		change(w, r, func(old kb.ProjectMemoryRecord, now string) (kb.ProjectMemoryRecord, bool) {
-			return kb.ProjectMemoryRecord{ID: "lesson-retired-" + randomHex(8), Type: kb.ProjectMemoryLessonRetired,
-				SupersedesID: old.ID, Kind: old.Kind, Conclusion: old.Conclusion, TodoID: old.TodoID,
-				Verification: kb.ProjectMemoryOwner, Origin: kb.OriginHuman, RecordedAt: now}, true
-		})
+		change(w, r, retireProjectLesson)
 	})
+}
+
+func changeProjectLesson(e *kb.Engine, slug, id string, plan func(kb.ProjectMemoryRecord, string) (kb.ProjectMemoryRecord, bool)) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := e.UpdateProjectLessons(slug, func(cur kb.ProjectLessons) ([]kb.ProjectMemoryRecord, error) {
+		old, live := cur.Find(id)
+		switch {
+		case live:
+		case cur.IDs[id]:
+			return nil, errLessonChanged
+		default:
+			return nil, errLessonGone
+		}
+		if rec, write := plan(old, now); write {
+			return []kb.ProjectMemoryRecord{rec}, nil
+		}
+		return nil, nil
+	})
+	return err
+}
+
+func editProjectLesson(text string) func(kb.ProjectMemoryRecord, string) (kb.ProjectMemoryRecord, bool) {
+	return func(old kb.ProjectMemoryRecord, now string) (kb.ProjectMemoryRecord, bool) {
+		if old.Conclusion == text {
+			return old, false
+		}
+		rec := old
+		rec.ID, rec.SupersedesID, rec.Conclusion = "lesson-edit-"+randomHex(8), old.ID, text
+		rec.Verification, rec.Origin, rec.RecordedAt, rec.LastSeenAt = kb.ProjectMemoryOwner, kb.OriginHuman, now, now
+		return rec, true
+	}
+}
+
+func retireProjectLesson(old kb.ProjectMemoryRecord, now string) (kb.ProjectMemoryRecord, bool) {
+	return kb.ProjectMemoryRecord{ID: "lesson-retired-" + randomHex(8), Type: kb.ProjectMemoryLessonRetired,
+		SupersedesID: old.ID, Kind: old.Kind, Conclusion: old.Conclusion, TodoID: old.TodoID,
+		Verification: kb.ProjectMemoryOwner, Origin: kb.OriginHuman, RecordedAt: now}, true
 }

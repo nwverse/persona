@@ -162,6 +162,79 @@ func readAgentNoteIn(category *os.Root, id string) (string, error) {
 	return note, err
 }
 
+// publishedAgentNote is the owner view of an existing shared note and the
+// same applicability metadata the dispatch reader uses.
+type publishedAgentNote struct {
+	Kind      string
+	Slug      string
+	Title     string
+	Text      string
+	UpdatedAt time.Time
+	Always    bool
+	Repos     []string
+	Dirs      []string
+}
+
+// PublishedAgentNotes enumerates the shared publication namespaces using the
+// same regular-file, size and link checks as ReadAgentNote. A project filter
+// names one exact project note rather than gathering unrelated rules.
+func PublishedAgentNotes(ctx context.Context, archive, kind, slug string) ([]publishedAgentNote, error) {
+	root, err := os.OpenRoot(archive)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	var out []publishedAgentNote
+	for _, k := range []string{KindProject, KindTopic} {
+		if kind != "" && k != kind {
+			continue
+		}
+		category, err := openAgentNoteDir(root, k)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		var ids []string
+		if slug != "" {
+			ids = []string{slug}
+		} else {
+			entries, err := fs.ReadDir(category.FS(), ".")
+			if err != nil {
+				category.Close()
+				return nil, err
+			}
+			for _, entry := range entries {
+				if entry.IsDir() && agentNoteID(entry.Name()) {
+					ids = append(ids, entry.Name())
+				}
+			}
+		}
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				category.Close()
+				return nil, err
+			}
+			if !agentNoteID(id) {
+				continue
+			}
+			note, updated, err := readAgentPublication(category, id, agentNoteFile)
+			if err != nil {
+				continue
+			}
+			scope, body := parseAgentNote(note)
+			out = append(out, publishedAgentNote{Kind: k, Slug: id, Title: agentNoteTitle(id, body), Text: body,
+				UpdatedAt: updated, Always: scope.Always, Repos: scope.Repos, Dirs: scope.Dirs})
+		}
+		category.Close()
+	}
+	return out, nil
+}
+
 func readAgentPublication(category *os.Root, id, name string) (string, time.Time, error) {
 	var zero time.Time
 	dir, err := openAgentNoteDir(category, id)

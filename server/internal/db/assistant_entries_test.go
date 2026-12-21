@@ -15,6 +15,44 @@ func ledgerFixture(id string) proto.AssistantEntry {
 		Source: proto.AssistantEntrySource{Machine: "computer-a", Session: "session-example", Message: "message-example"}, Scope: proto.AssistantEntryScope{Executor: "system"},
 		By: "user", Trust: "user_verbatim", Status: "active"}
 }
+
+func TestAssistantEntriesInSpaceProjection(t *testing.T) {
+	d := open(t)
+	ctx := context.Background()
+	add := func(e proto.AssistantEntry) {
+		t.Helper()
+		if _, err := d.AppendAssistantEntry(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	main := ledgerFixture("main-entry")
+	add(main)
+	private := ledgerFixture("private-entry")
+	private.OriginSpace = "health"
+	add(private)
+	replaced := main
+	replaced.ID, replaced.Supersedes, replaced.Status = "replacement", string(main.ID), proto.AssistantEntryStatusWrong
+	add(replaced)
+	p := proto.AssistantEntriesParams{Limit: 1, Status: proto.AssistantEntryStatusAll}
+	first, err := d.ListAssistantEntriesInSpace(ctx, p, "", "")
+	if err != nil || len(first.Entries) != 1 || first.Entries[0].ID != replaced.ID || !first.HasMore {
+		t.Fatalf("first main page: %+v %v", first, err)
+	}
+	p.After = first.After
+	second, err := d.ListAssistantEntriesInSpace(ctx, p, "", "")
+	if err != nil || len(second.Entries) != 1 || second.Entries[0].ID != main.ID || second.Entries[0].Status != proto.AssistantEntryStatusWrong || second.HasMore {
+		t.Fatalf("second main page: %+v %v", second, err)
+	}
+	p.After = ""
+	hidden, err := d.ListAssistantEntriesInSpace(ctx, p, "", string(private.ID))
+	if err != nil || len(hidden.Entries) != 0 {
+		t.Fatalf("cross-space detail: %+v %v", hidden, err)
+	}
+	shown, err := d.ListAssistantEntriesInSpace(ctx, p, "health", string(private.ID))
+	if err != nil || len(shown.Entries) != 1 || shown.Entries[0].ID != private.ID {
+		t.Fatalf("private detail: %+v %v", shown, err)
+	}
+}
 func TestAssistantEntriesPaginationAndFilters(t *testing.T) {
 	d := open(t)
 	ctx := context.Background()

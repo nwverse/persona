@@ -100,6 +100,59 @@ func TestMemoryCardRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDeleteMemoryCardRequiresConfirmedRevision(t *testing.T) {
+	dir := t.TempDir()
+	name := "note.md"
+	notePath := filepath.Join(dir, name)
+	indexPath := filepath.Join(dir, memoryIndexName)
+	index := "- [Note](note.md) — text\n- [Other](other.md) — keep\n"
+	for path, text := range map[string]string{notePath: "Old note", indexPath: index} {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	line, _ := memoryIndexLineOf(index, name)
+	revision := memoryCardRevision("Old note", line)
+	if err := os.WriteFile(notePath, []byte("New note"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DeleteMemoryCard(dir, name, revision); !memoryCardCode(err, assistantwire.MemoryEditConflict) {
+		t.Fatalf("stale revision deletion: %v", err)
+	}
+	if data, err := os.ReadFile(indexPath); err != nil || string(data) != index {
+		t.Fatalf("stale deletion changed index: %q %v", data, err)
+	}
+	if _, err := DeleteMemoryCard(dir, name, memoryCardRevision("New note", line)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(notePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("file still exists: %v", err)
+	}
+	if data, err := os.ReadFile(indexPath); err != nil || string(data) != "- [Other](other.md) — keep\n" {
+		t.Fatalf("other reference damaged: %q %v", data, err)
+	}
+}
+
+func TestMemoryRecordListKeepsRegularLegacyFiles(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "private.md")
+	for path, body := range map[string]string{
+		filepath.Join(dir, "old note.md"): "Legacy file",
+		outside:                           "Other space",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "linked.md")); err != nil {
+		t.Skipf("links unavailable: %v", err)
+	}
+	files, err := ListRecordFiles(dir)
+	if err != nil || len(files) != 1 || files[0].Name() != "old note.md" || files[0].Content() != "Legacy file" {
+		t.Fatalf("record files: %+v %v", files, err)
+	}
+}
+
 func TestMemoryCardKeepsLegacyAndUneditableMetadata(t *testing.T) {
 	tests := []struct {
 		name     string

@@ -90,11 +90,16 @@ func LessonKey(text string) string {
 
 // ProjectLessons reads a project's lessons. A missing or unreadable file has none.
 func (e *Engine) ProjectLessons(slug string) ProjectLessons {
+	l, _ := e.ProjectLessonsForView(slug)
+	return l
+}
+
+// ProjectLessonsForView keeps read failures distinct from an empty project.
+func (e *Engine) ProjectLessonsForView(slug string) (ProjectLessons, error) {
 	s := e.Store
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	l, _ := s.projectLessonsLocked(slug)
-	return l
+	return s.projectLessonsLocked(slug)
 }
 
 // projectLessonsLocked reads the lesson records of memory.jsonl's tail, newest first. A record seen later in the read

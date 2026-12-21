@@ -4,10 +4,79 @@ import (
 	"context"
 	"errors"
 
+	entriesapi "github.com/nwverse/persona/server/internal/assistant/entries"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
 	"github.com/nwverse/persona/server/internal/assistant/memoryread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+// The owner projection shares the existing node memory, ledger, and knowledge
+// stores. The root only binds their narrow read and write interfaces.
+func registerMemoryRecords(s *Service, memoryProvenance *provenance.Service) {
+	memoryread.RegisterRecordRoutes(s.handle, recordViewHost{s, memoryProvenance, s.entries()})
+}
+
+type recordViewHost struct {
+	s *Service
+	*provenance.Service
+	*entriesapi.Component
+}
+
+func (h recordViewHost) Spaces(ctx context.Context) []assistantwire.MemoryRecordRef {
+	out := []assistantwire.MemoryRecordRef{{ID: ""}}
+	for _, track := range h.s.tracks(ctx) {
+		if track.Slug != "" && !track.Archived {
+			out = append(out, assistantwire.MemoryRecordRef{ID: assistantwire.MemoryRecordRefID(track.Slug), Name: track.Title})
+		}
+	}
+	return out
+}
+
+func (h recordViewHost) Memory(ctx context.Context, op map[string]any, out any) error {
+	return h.s.memory(ctx, op, out)
+}
+func (h recordViewHost) Knowledge(ctx context.Context) (*kb.Engine, error) {
+	return h.s.knowledge.Get(ctx)
+}
+func (h recordViewHost) KnowledgeDir() string { return h.s.knowledge.Dir() }
+func (h recordViewHost) KnowledgeWritable(ctx context.Context) bool {
+	return h.s.knowledge.Writable(ctx)
+}
+func (h recordViewHost) ConversationInSpace(ctx context.Context, space, machine, id string) bool {
+	row, ok := h.s.session(ctx, machine, id)
+	return ok && spaceOf(row) == space
+}
+func (h recordViewHost) VisibleTodos(ctx context.Context, ids []string) []wireids.TodoID {
+	if h.s.ensureTodosLoaded(ctx) != nil {
+		return nil
+	}
+	verdicts := h.s.todoVerdictsFor(ctx, ids, nil, nil, workerOutcomeBlocked)
+	var visible []wireids.TodoID
+	for _, id := range ids {
+		if verdict, ok := verdicts[id]; id != "" && ok && verdict == todoShown {
+			visible = append(visible, wireids.TodoID(id))
+		}
+	}
+	return visible
+}
+func (h recordViewHost) ChangeLesson(e *kb.Engine, project, id, text string, forget bool) error {
+	plan := editProjectLesson(clip(oneLine(text), lessonTextMax))
+	if forget {
+		plan = retireProjectLesson
+	}
+	err := changeProjectLesson(e, project, id, plan)
+	switch {
+	case errors.Is(err, errLessonChanged):
+		return kb.ErrLessonChanged
+	case errors.Is(err, errLessonGone):
+		return kb.ErrNotFound
+	default:
+		return err
+	}
+}
 
 // memoryRead is what an extension granted assistant.memory.read reads of the assistant's memory (#7891,
 // internal/assistant/memoryread). It holds no state, so the root makes one on each use. The spaces an extension may

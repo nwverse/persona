@@ -67,6 +67,18 @@ func (c *Component) List(ctx context.Context, p proto.AssistantEntriesParams, pe
 	return st.ListAssistantEntries(ctx, p, personal)
 }
 
+// ListMemoryRecords reads the owner-facing projection within one origin
+// space. The legacy ledger and extension queries keep their original filters.
+func (c *Component) ListMemoryRecords(ctx context.Context, p proto.AssistantEntriesParams, space, id string) (proto.AssistantEntriesResult, error) {
+	st, ok := c.host.Store().(interface {
+		ListAssistantEntriesInSpace(context.Context, proto.AssistantEntriesParams, string, string) (proto.AssistantEntriesResult, error)
+	})
+	if !ok {
+		return proto.AssistantEntriesResult{}, errors.New("entries require the manager database")
+	}
+	return st.ListAssistantEntriesInSpace(ctx, p, space, id)
+}
+
 // listEntriesForExtension filters ledger entries by the reading extension's trust and category grants (scene 6,
 // #13548), scanning pages until p.Limit visible entries are gathered or the ledger ends so hidden entries neither
 // produce short pages nor leak their IDs in the continuation cursor.
@@ -249,11 +261,36 @@ func (c *Component) markEntryWrong(ctx context.Context, id string) (proto.Assist
 	if err != nil {
 		return e, err
 	}
+	return c.appendWrongEntry(ctx, st, id, e)
+}
+
+// MarkMemoryRecordWrong applies the existing immutable correction to a
+// record in the requested space. Managed books must use their own writer so
+// that their materialized views and authoritative sources stay consistent.
+func (c *Component) MarkMemoryRecordWrong(ctx context.Context, space, id string) error {
+	page, err := c.ListMemoryRecords(ctx, proto.AssistantEntriesParams{Status: proto.AssistantEntryStatusAll, Limit: 1}, space, id)
+	if err != nil {
+		return err
+	}
+	if len(page.Entries) != 1 || page.Entries[0].OriginSpace != space {
+		return db.ErrEntryNotFound
+	}
+	e := page.Entries[0]
+	if e.Status != proto.AssistantEntryStatusActive || e.Rule != nil || e.Fact != nil || e.ExtID != "" {
+		return db.ErrEntrySuperseded
+	}
+	// Read the immutable original rather than copying a derived status from
+	// the list. AppendAssistantEntry rejects a concurrent superseding write.
+	_, err = c.markEntryWrong(ctx, id)
+	return err
+}
+
+func (c *Component) appendWrongEntry(ctx context.Context, st Ledger, id string, e proto.AssistantEntry) (proto.AssistantEntry, error) {
 	e.ID = proto.AssistantEntryID("entry_wrong_" + id)
 	e.Supersedes = id
 	e.Status = "wrong"
 	e.At = time.Time{}
-	e, err = st.AppendAssistantEntry(ctx, e)
+	e, err := st.AppendAssistantEntry(ctx, e)
 	if err != nil {
 		return e, err
 	}
