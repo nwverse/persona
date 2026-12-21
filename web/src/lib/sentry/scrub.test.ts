@@ -238,6 +238,6 @@ describe("session replay", () => {
 describe("FOREIGN_USER_TIMING", () => {
   it("leaves out every mark and measure but the app's own", () => {
     for (const name of ["Wappalyzer: getDom", "ext:content-script", "persona", "personal.x", ""]) expect(FOREIGN_USER_TIMING.test(name)).toBe(true);
-    expect(FOREIGN_USER_TIMING.test("persona.chat.open")).toBe(false);
+    for (const name of ["persona.inbox.rows", "persona.inbox.complete"]) expect(FOREIGN_USER_TIMING.test(name)).toBe(false);
   });
 });

@@ -3448,7 +3448,7 @@ when a hello no longer says it. The first screen and the early catalogs carry no
   ([server.md](../server/server.md) "Operations"); Web Vitals; interactions (INP), named by their kind only; long tasks
   and long animation frames, with the script's path and function name but never its `invoker`; every resource the
   page loads (scripts, styles, images, media and others, each by its URL's template); user timing marks and measures,
-  the app's own only (named `persona.`; there are none yet), since a page's others come from its browser extensions
+  the app's own only (named `persona.`, such as the Inbox's), since a page's others come from its browser extensions
   and would say which the person has installed (#36508); element timing; back/forward cache restores (`bfcacheMetricsIntegration`, a `trace_metric`; it sees only a restore,
   since the SDK starts after the first screen); a streamed response until its body is in. Release health sessions too.
 - **The link on spans** (`lib/sentry/net.ts`, #36371, #36508): each request span and each trace's root span (the page

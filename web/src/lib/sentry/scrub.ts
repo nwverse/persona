@@ -60,8 +60,8 @@ export function frameFile(raw: string | undefined, s: Scrubbers): string | undef
 export const REQUEST_HEADERS = ["accept", "content-type", "content-length", "content-encoding"];
 export const RESPONSE_HEADERS = ["content-type", "content-length", "content-encoding", "cache-control", "retry-after", "vary", "x-request-id"];
 /** User timing marks and measures the SDK leaves out (`userTimingIntegration`'s `ignore`): every one but the app's
- *  own, named `persona.` (it has none yet). A page's others are its browser extensions', and would say which the
- *  person has installed, with whatever detail they attach. */
+ *  own, named `persona.` (the Inbox's, lib/inbox.ts `markInbox`). A page's others are its browser extensions', and
+ *  would say which the person has installed, with whatever detail they attach. */
 export const FOREIGN_USER_TIMING = /^(?!persona\.)/;
 
 /** headers with only the listed names (any case), each value a short line of printable ASCII; undefined for none. */
