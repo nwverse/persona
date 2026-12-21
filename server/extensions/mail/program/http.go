@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -180,6 +181,19 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
+func decodeOptionalBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	if r.Body == nil {
+		return true
+	}
+	defer r.Body.Close()
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err := dec.Decode(v); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, errors.New("invalid JSON body: "+err.Error()))
+		return false
+	}
+	return true
+}
+
 func (s *Service) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	accounts, err := s.ListAccounts()
 	if err != nil {
@@ -206,7 +220,7 @@ func (s *Service) handleGoogleStart(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		LoginHint string `json:"login_hint"`
 	}
-	if r.ContentLength != 0 && !decodeBody(w, r, &req) {
+	if !decodeOptionalBody(w, r, &req) {
 		return
 	}
 	start, err := s.StartGoogleOAuth(req.LoginHint)
@@ -261,7 +275,7 @@ func (s *Service) handleMicrosoftStart(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		LoginHint string `json:"login_hint"`
 	}
-	if r.ContentLength != 0 && !decodeBody(w, r, &req) {
+	if !decodeOptionalBody(w, r, &req) {
 		return
 	}
 	start, err := s.StartMicrosoftOAuth(r.Context(), req.LoginHint)
