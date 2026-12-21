@@ -3919,7 +3919,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Checkable (English); only guided writes need"
+                "description": "Checkable (English); only guided orchestration needs it"
               },
               "goal": {
                 "type": "string",

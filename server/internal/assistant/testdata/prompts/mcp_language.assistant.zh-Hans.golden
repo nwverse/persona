@@ -3919,7 +3919,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Checkable (Chinese); only guided writes need"
+                "description": "Checkable (Chinese); only guided orchestration needs it"
               },
               "goal": {
                 "type": "string",

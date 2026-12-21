@@ -1915,7 +1915,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Checkable (English); only guided writes need"
+                "description": "Checkable (English); only guided orchestration needs it"
               },
               "goal": {
                 "type": "string",
@@ -2427,7 +2427,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "検証可能な完了条件（日本語）。 only guided writes need"
+                "description": "検証可能な完了条件（日本語）。 only guided orchestration needs it"
               },
               "goal": {
                 "type": "string",
@@ -2939,7 +2939,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Checkable (Chinese); only guided writes need"
+                "description": "Checkable (Chinese); only guided orchestration needs it"
               },
               "goal": {
                 "type": "string",

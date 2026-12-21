@@ -460,7 +460,7 @@ func decodeTierEdit(v json.RawMessage) (tierEdit, []string, error) {
 	case e.Remove && given:
 		return tierEdit{}, nil, errors.New("remove takes only tier and profiles")
 	case !e.Remove && !given:
-		return tierEdit{}, nil, errors.New("give what to set (launcher, model, effort, speed, permission_mode, candidate_policy, delegation_mode, readonly, host, display_name, description, prompt, candidates, aliases), or remove: true")
+		return tierEdit{}, nil, errors.New("give what to set (launcher, model, effort, speed, permission_mode, candidate_policy, delegation_mode, briefing_style, readonly, host, display_name, description, prompt, candidates, aliases), or remove: true")
 	}
 	var launchers []string
 	if e.Candidates != nil {
@@ -829,6 +829,9 @@ func ListModelTiers(ctx context.Context, h tierHost) (string, error) {
 			}
 			if t.Delegation() == assistantwire.DelegationModeAlways {
 				b.WriteString(" [always delegate]")
+			}
+			if style, ok := assistantwire.CanonicalBriefingStyle(t.BriefingStyle); ok && style != "" {
+				b.WriteString(" [brief: " + style + "]")
 			}
 			if t.Readonly {
 				b.WriteString(" [read-only]")
