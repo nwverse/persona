@@ -16,6 +16,7 @@
 package appserver
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 )
@@ -104,34 +105,41 @@ func StringID(s string) ID {
 func RawID(raw json.RawMessage) ID { return ID{raw: append([]byte(nil), raw...)} }
 
 // Valid reports whether the id is a usable JSON-RPC id.
-func (id ID) Valid() bool { return len(id.raw) > 0 }
+func (id ID) Valid() bool {
+	raw := bytes.TrimSpace(id.raw)
+	return len(raw) > 0 && string(raw) != "null"
+}
 
 // Raw returns the encoded id.
 func (id ID) Raw() json.RawMessage { return id.raw }
 
-// String returns a debug/key string: "n:1" for numbers, the quoted JSON
-// string for strings, and the raw JSON otherwise.
+// String returns a debug/key string: "n:1" for numbers, "s:<value>" for
+// strings, and "j:<raw>" otherwise.
 func (id ID) String() string {
-	if len(id.raw) == 0 {
+	raw := bytes.TrimSpace(id.raw)
+	if len(raw) == 0 || string(raw) == "null" {
 		return ""
 	}
+	if raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return "s:" + s
+		}
+	}
 	var n json.Number
-	if err := json.Unmarshal(id.raw, &n); err == nil {
+	if err := json.Unmarshal(raw, &n); err == nil {
 		return "n:" + n.String()
 	}
-	var s string
-	if err := json.Unmarshal(id.raw, &s); err == nil {
-		return "s:" + s
-	}
-	return "j:" + string(id.raw)
+	return "j:" + string(raw)
 }
 
 // MarshalJSON implements json.Marshaler.
 func (id ID) MarshalJSON() ([]byte, error) {
-	if len(id.raw) == 0 {
+	raw := bytes.TrimSpace(id.raw)
+	if len(raw) == 0 {
 		return []byte("null"), nil
 	}
-	return id.raw, nil
+	return raw, nil
 }
 
 // UnmarshalJSON implements json.Unmarshaler.
