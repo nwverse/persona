@@ -45,12 +45,29 @@ type Binding struct {
 	main     string
 	dreaming bool
 	confirm  func(context.Context) string
+	// ruleSlugs lists the owner-configured rulebooks a rule candidate may target; nil means the root did not attach
+	// the rule source and the induction pass stays off.
+	ruleSlugs func(context.Context) []string
+	// writeRuleCandidate applies an owner-approved rule candidate through the rulebooks component's managed ledger path;
+	// the operation id is the approval run and doubles as the ledger idempotency key.
+	writeRuleCandidate func(context.Context, assistantwire.MemoryDreamRuleCandidate, time.Time, string) error
 }
 
 // NewBinding is the binding of settings that name machine and main, with memory dreaming on or off; confirm
 // works out the computer confirmed to hold main by the same settings ("" for none).
 func NewBinding(machine, main string, dreaming bool, confirm func(context.Context) string) Binding {
 	return Binding{machine: machine, main: main, dreaming: dreaming, confirm: confirm}
+}
+
+// WithRuleSources attaches the owner-configured rulebook slugs and the managed write path used when an owner approves
+// a rule_candidate proposal. Attaching sources never enables induction; the component store switch still gates it.
+func (b Binding) WithRuleSources(
+	slugs func(context.Context) []string,
+	writeCandidate func(context.Context, assistantwire.MemoryDreamRuleCandidate, time.Time, string) error,
+) Binding {
+	b.ruleSlugs = slugs
+	b.writeRuleCandidate = writeCandidate
+	return b
 }
 
 // mainMachine is the computer confirmed to hold the main conversation; "" when none is.
@@ -134,6 +151,9 @@ func (c *Component) memoryDream(ctx context.Context) {
 		return
 	}
 	preferencesWithEvidenceGate(st, dreamHost{c, b}).Run(ctx, machine, b.main, cwd, c.host.ManagerID())
+	// The correction→rule-candidate induction is opt-in via its own store key and uses its own watermark; it never
+	// touches the preference note or its journal. It reads the same main conversation the preference pass just used.
+	c.memoryDreamRules(ctx, b, machine, b.main, st)
 }
 
 type dreamHost struct {

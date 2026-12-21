@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -151,7 +152,8 @@ func (s ProposalStore) UpsertPending(
 ) (assistantwire.MemoryDreamProposalRecord, bool, error) {
 	incoming.Status = assistantwire.MemoryDreamProposalStatusPending
 	incoming.ApplyingRunID = ""
-	if len(incoming.Pairs) == 0 {
+	// Rule candidates carry their structured rule instead of few-shot pairs; every other proposal still needs pairs.
+	if len(incoming.Pairs) == 0 && incoming.Scope != assistantwire.MemoryDreamProposalScopeRuleCandidate {
 		return assistantwire.MemoryDreamProposalRecord{}, false, nil
 	}
 	var validate func(string) bool
@@ -687,10 +689,21 @@ func proposalDedupMatch(a, b assistantwire.MemoryDreamProposalRecord) bool {
 	if a.Scope != b.Scope {
 		return false
 	}
-	if a.Scope == assistantwire.MemoryDreamProposalScopeGlobalBoundary {
+	switch a.Scope {
+	case assistantwire.MemoryDreamProposalScopeGlobalBoundary:
 		return a.BoundaryPattern != "" && a.BoundaryPattern == b.BoundaryPattern
+	case assistantwire.MemoryDreamProposalScopeRuleCandidate:
+		return ruleCandidateKey(a) != "" && ruleCandidateKey(a) == ruleCandidateKey(b)
 	}
 	return a.EntityKey == b.EntityKey && a.Lang == b.Lang
+}
+
+// ruleCandidateKey is the stable dedupe identity of a rule candidate: rulebook plus key.
+func ruleCandidateKey(rec assistantwire.MemoryDreamProposalRecord) string {
+	if rec.RuleCandidate == nil {
+		return ""
+	}
+	return strings.TrimSpace(rec.RuleCandidate.RulebookSlug) + ":" + strings.TrimSpace(rec.RuleCandidate.Key)
 }
 
 func findPendingProposalIndex(list []assistantwire.MemoryDreamProposalRecord, target assistantwire.MemoryDreamProposalRecord) int {
@@ -746,6 +759,30 @@ func mergePendingProposal(
 	merged.SentIds = mergeSortedInt64(merged.SentIds, incoming.SentIds)
 	merged.Sources = mergeProposalSources(merged.Sources, incoming.Sources)
 	merged.ExtraAliases = mergeUniqueStrings(merged.ExtraAliases, incoming.ExtraAliases)
+
+	if merged.Scope == assistantwire.MemoryDreamProposalScopeRuleCandidate {
+		// Same rulebook+key correction seen again: refresh the wording/quote to the newest evidence and accumulate the
+		// distinct-correction count across passes, but never invent a second candidate. The owner still confirms once.
+		if incoming.RuleCandidate != nil {
+			prevCount := merged.RuleCandidate.RepeatCount
+			if prevCount < 1 {
+				prevCount = 1
+			}
+			inCount := incoming.RuleCandidate.RepeatCount
+			if inCount < 1 {
+				inCount = 1
+			}
+			incoming.RuleCandidate.RepeatCount = prevCount + inCount
+			merged.RuleCandidate = incoming.RuleCandidate
+		}
+		if strings.TrimSpace(incoming.After) != "" {
+			merged.After = incoming.After
+		}
+		if strings.TrimSpace(incoming.Summary) != "" {
+			merged.Summary = incoming.Summary
+		}
+		return merged, true
+	}
 
 	if merged.Scope == assistantwire.MemoryDreamProposalScopeEntityStyle {
 		pairs, formatted := outboundvoice.MergeAndFormatFewShotPairs(
@@ -822,7 +859,8 @@ func proposalsEqual(a, b assistantwire.MemoryDreamProposalRecord) bool {
 		a.MaxRowID == b.MaxRowID &&
 		slices.Equal(a.Pairs, b.Pairs) &&
 		slices.Equal(a.Sources, b.Sources) &&
-		slices.Equal(a.SentIds, b.SentIds)
+		slices.Equal(a.SentIds, b.SentIds) &&
+		reflect.DeepEqual(a.RuleCandidate, b.RuleCandidate)
 }
 
 func mergeSortedInt64(a, b []int64) []int64 {

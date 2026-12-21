@@ -1190,6 +1190,10 @@ func (c *Component) approveMemoryDreamProposal(ctx context.Context, id assistant
 	beginRun := func(c context.Context, opID assistantwire.MemoryDreamOperationID) (Run, error) {
 		return At(st).BeginWithID(c, dreamStyle, opID, now)
 	}
+	if rec.Scope == assistantwire.MemoryDreamProposalScopeRuleCandidate {
+		b := c.host.Binding(ctx)
+		return ApproveRuleCandidate(ctx, st, rec, runID, now, b.writeRuleCandidate)
+	}
 	if rec.Scope == assistantwire.MemoryDreamProposalScopeGlobalBoundary {
 		if !c.host.KBWriteAllowed(ctx, rec.After, "") {
 			release()
@@ -1242,6 +1246,16 @@ func (c *Component) rejectMemoryDreamProposal(ctx context.Context, id assistantw
 	st := c.host.Store()
 	if st == nil || c.host.Hello(ctx).Assistant.Standby {
 		return assistantwire.MemoryDreamProposalDecisionResponse{}, ErrUnavailable
+	}
+	rec, ok, err := ProposalsAt(st).Get(ctx, id)
+	if err != nil {
+		return assistantwire.MemoryDreamProposalDecisionResponse{}, err
+	}
+	if !ok {
+		return assistantwire.MemoryDreamProposalDecisionResponse{}, ErrProposalMissing
+	}
+	if rec.Scope == assistantwire.MemoryDreamProposalScopeRuleCandidate {
+		return RejectRuleCandidate(ctx, st, id, time.Now().UTC())
 	}
 	return RejectProposal(ctx, st, memoryDreamStyleKey, id, time.Now().UTC())
 }

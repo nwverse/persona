@@ -1237,6 +1237,9 @@ func RenderCodexMemory(m CodexMemory) string { return render("assistant/codex_me
 // RenderMemoryDream asks the background pass to consolidate durable preferences.
 func RenderMemoryDream() string { return render("assistant/memory_dream", nil) }
 
+// RenderMemoryDreamRules asks the background pass to induce structured rulebook candidates from corrections.
+func RenderMemoryDreamRules() string { return render("assistant/memory_dream_rules", nil) }
+
 // RuntimeInstructions is what the assistant on an agent runtime (DSH…) gets with a new conversation's first message
 // (assistant/runtime_instructions): the shared memory, and the skills' gated commands it runs as tools.
 type RuntimeInstructions struct {

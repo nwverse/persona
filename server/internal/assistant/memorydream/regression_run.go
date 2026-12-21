@@ -301,6 +301,11 @@ func regressionApprovalAllowed(
 	store Store,
 	rec assistantwire.MemoryDreamProposalRecord,
 ) error {
+	// The replay gate scores communication-style edits only; rule candidates write the rulebook ledger and have no
+	// few-shot replay corpus.
+	if rec.Scope != assistantwire.MemoryDreamProposalScopeEntityStyle {
+		return nil
+	}
 	if !regressionGateEnabled() {
 		return nil
 	}

@@ -85,5 +85,7 @@
   "gate_metrics_summary": "Replay breakdown: {pass} passed · {fail} failed · {hardBlock} blocked · {unverified} unverified ({executable}/{required} checked)",
   "proposal_gate_denied": "Approval was blocked by the style replay check because some test replies failed or triggered a safety block.",
   "proposal_gate_conflict": "This suggestion needs a fresh passing replay check or changed before you confirmed. Persona refreshed the list.",
-  "proposal_read_only": "This device has read-only access and cannot approve or reject memory suggestions."
+  "proposal_read_only": "This device has read-only access and cannot approve or reject memory suggestions.",
+  "scope_rule_candidate": "Rulebook rule",
+  "rule_candidate_quote": "Source correction: {quote}"
 }

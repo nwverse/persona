@@ -85,5 +85,7 @@
   "gate_metrics_summary": "回放明细：通过 {pass} · 失败 {fail} · 拦截 {hardBlock} · 未核验 {unverified}（已核验 {executable}/{required}）",
   "proposal_gate_denied": "未能采纳：回放检查发现未通过或触发安全拦截的回复，已被门禁拦下。",
   "proposal_gate_conflict": "这条建议需要最新的通过回放结果，或确认前已发生变化，列表已刷新。",
-  "proposal_read_only": "当前设备为只读权限，无法采纳或忽略记忆建议。"
+  "proposal_read_only": "当前设备为只读权限，无法采纳或忽略记忆建议。",
+  "scope_rule_candidate": "规则本规则",
+  "rule_candidate_quote": "纠正原文：{quote}"
 }

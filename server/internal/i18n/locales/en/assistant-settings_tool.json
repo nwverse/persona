@@ -529,6 +529,8 @@
   "change_memory_extension_standing_bytes": "Memory extension's always-on memory size: {before} KB → {after} KB. Applies from the next message; a larger size adds up to that much text to every main-chat message.",
   "title_memory_dreaming": "Consolidate preferences into memory",
   "change_memory_dreaming": "“Consolidate preferences into memory”: {before} → {after}",
+  "title_memory_dreaming_rules": "Propose rules from corrections",
+  "change_memory_dreaming_rules": "“Propose rules from corrections”: {before} → {after}",
   "title_outbound_voice_gate": "Outbound voice check",
   "change_outbound_voice_gate": "“Outbound voice check”: {before} → {after}",
   "title_outbound_compose_mode": "Outbound message composer",

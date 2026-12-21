@@ -85,5 +85,7 @@
   "gate_metrics_summary": "内訳：通過 {pass}・失敗 {fail}・ブロック {hardBlock}・未確認 {unverified}（確認 {executable}/{required}）",
   "proposal_gate_denied": "リプレイ確認で失敗または安全ブロックが検出されたため、承認がブロックされました。",
   "proposal_gate_conflict": "この提案には最新のリプレイ通過が必要か、確認前に変更されました。一覧を更新しました。",
-  "proposal_read_only": "この端末は読み取り専用のため、メモリ提案を承認または却下できません。"
+  "proposal_read_only": "この端末は読み取り専用のため、メモリ提案を承認または却下できません。",
+  "scope_rule_candidate": "ルールブック規則",
+  "rule_candidate_quote": "元の訂正：{quote}"
 }

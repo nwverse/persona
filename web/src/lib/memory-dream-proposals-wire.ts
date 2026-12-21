@@ -43,10 +43,11 @@ export function parseMemoryDreamDiffClass(raw: string): MemoryDreamDiffClass | U
 }
 
 /**
- * Whether a proposal applies to a single chat or person's writing style or to a global outbound action boundary.
+ * Whether a proposal applies to a single chat or person's writing style, to a global outbound action boundary, or to
+ * a reusable owner rule proposed for a rulebook.
  */
-export type MemoryDreamProposalScope = "entity_style" | "global_boundary";
-export const MEMORY_DREAM_PROPOSAL_SCOPES: readonly MemoryDreamProposalScope[] = ["entity_style", "global_boundary"];
+export type MemoryDreamProposalScope = "entity_style" | "global_boundary" | "rule_candidate";
+export const MEMORY_DREAM_PROPOSAL_SCOPES: readonly MemoryDreamProposalScope[] = ["entity_style", "global_boundary", "rule_candidate"];
 
 /** A MemoryDreamProposalScope this app does not know, kept as it came. */
 export interface UnknownMemoryDreamProposalScope {
@@ -61,6 +62,38 @@ export function parseMemoryDreamProposalScope(raw: string): MemoryDreamProposalS
   }
   const unknown: UnknownMemoryDreamProposalScope = { unknown: raw };
   return unknown;
+}
+
+/**
+ * A structured, evidence-backed reusable rule induced from an owner correction. The owner confirms the enclosing
+ * proposal before any rulebook entry is written.
+ */
+export interface MemoryDreamRuleCandidate {
+  /** Slug of an owner-configured rulebook the candidate may be written to. */
+  rulebook_slug: string;
+  /** Stable snake-case key within the rulebook, used for one-active-entry dedupe and supersession. */
+  key: string;
+  /** Optional rulebook group the rule belongs to. */
+  group?: string;
+  /** One-line imperative rule wording shown in the proposal and stored as the rule's compact text. */
+  compact_text: string;
+  /** Optional fuller wording with the situation and the required behavior. */
+  full_text?: string;
+  /**
+   * Suggested priority (1-89 for induced candidates; rules at or above the hard-snapshot threshold stay an owner
+   * edit).
+   */
+  priority?: number;
+  /** Conversation id the correction came from. */
+  source_session?: string;
+  /** Id of the exact owner message the quote was taken from. */
+  source_message_id?: string;
+  /**
+   * Verbatim quote from the source message; the candidate is dropped when it cannot be matched back to that message.
+   */
+  source_quote: string;
+  /** How many distinct corrections were merged into this candidate. */
+  repeat_count?: number;
 }
 
 /**
@@ -273,6 +306,8 @@ export interface MemoryDreamProposal {
   entity_kind: MemoryDreamProposalEntityKind;
   lang: MemoryDreamProposalLang;
   boundary_pattern?: MemoryDreamBoundaryPattern;
+  /** Structured rulebook candidate when scope is rule_candidate. */
+  rule_candidate?: MemoryDreamRuleCandidate;
   before?: string;
   after: string;
   pairs: MemoryDreamFewShotPair[];

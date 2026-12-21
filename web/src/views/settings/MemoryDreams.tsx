@@ -536,6 +536,8 @@ function ProposalCard({ proposal, readOnly, deciding, onApprove, onReject }: {
   const gateReasonId = useId();
   const scope = parseMemoryDreamProposalScope(proposal.scope);
   const isGlobal = scope === "global_boundary";
+  const isRuleCandidate = scope === "rule_candidate";
+  const ruleCandidate = proposal.rule_candidate;
   const pattern = isGlobal && proposal.boundary_pattern ? parseMemoryDreamBoundaryPattern(proposal.boundary_pattern) : undefined;
   const knownPattern = typeof pattern === "string" ? pattern : undefined;
   const pairs = Array.isArray(proposal.pairs) ? proposal.pairs : [];
@@ -550,8 +552,10 @@ function ProposalCard({ proposal, readOnly, deciding, onApprove, onReject }: {
   const rejectingThis = deciding?.id === proposal.id && deciding.action === "reject";
   const title = isGlobal
     ? word(knownPattern ? `boundary_title_${knownPattern}` : "boundary_title_unknown")
-    : proposal.entity_label;
-  const entitySummary = !isGlobal
+    : isRuleCandidate && ruleCandidate?.compact_text
+      ? ruleCandidate.compact_text
+      : proposal.entity_label;
+  const entitySummary = !isGlobal && !isRuleCandidate
     ? (pairs.length > 0
       ? t("settings-memory-dreams.proposal_summary_entity", { count: pairs.length, entity: proposal.entity_label })
       : proposal.summary)
@@ -571,14 +575,19 @@ function ProposalCard({ proposal, readOnly, deciding, onApprove, onReject }: {
     <div data-testid={`memory-dream-proposal-${proposal.id}`} className="space-y-2.5 rounded-card bg-inset p-3 shadow-hairline">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-body font-medium text-ink">{title}</span>
-        <Pill tone={isGlobal ? "accent" : undefined}>
-          {word(isGlobal ? "scope_global_boundary" : "scope_entity_style")}
+        <Pill tone={isGlobal ? "accent" : isRuleCandidate ? "accent" : undefined}>
+          {word(isGlobal ? "scope_global_boundary" : isRuleCandidate ? "scope_rule_candidate" : "scope_entity_style")}
         </Pill>
-        {!isGlobal && <Pill tone="outline">{proposal.lang.toUpperCase()}</Pill>}
+        {!isGlobal && !isRuleCandidate && <Pill tone="outline">{proposal.lang.toUpperCase()}</Pill>}
       </div>
       {entitySummary && <p className="text-meta text-ink-2">{entitySummary}</p>}
       {globalGuidance && (
         <p className="rounded-control bg-field px-2.5 py-2 text-body text-ink">{globalGuidance}</p>
+      )}
+      {isRuleCandidate && ruleCandidate?.source_quote && (
+        <p className="rounded-control bg-field px-2.5 py-2 text-meta text-ink-2">
+          {t("settings-memory-dreams.rule_candidate_quote", { quote: ruleCandidate.source_quote })}
+        </p>
       )}
       {hasBeforeStyle && (
         <div data-testid="memory-dream-proposal-replace-diff" className="space-y-1 rounded-control bg-field px-2.5 py-2 text-meta">

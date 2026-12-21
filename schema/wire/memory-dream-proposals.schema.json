@@ -32,11 +32,66 @@
     "MemoryDreamProposalScope": {
       "type": "string",
       "x-enum": "closed",
-      "description": "Whether a proposal applies to a single chat or person's writing style or to a global outbound action boundary.",
+      "description": "Whether a proposal applies to a single chat or person's writing style, to a global outbound action boundary, or to a reusable owner rule proposed for a rulebook.",
       "enum": [
         "entity_style",
-        "global_boundary"
+        "global_boundary",
+        "rule_candidate"
       ]
+    },
+    "MemoryDreamRuleCandidate": {
+      "type": "object",
+      "description": "A structured, evidence-backed reusable rule induced from an owner correction. The owner confirms the enclosing proposal before any rulebook entry is written.",
+      "required": [
+        "rulebook_slug",
+        "key",
+        "compact_text",
+        "source_quote"
+      ],
+      "properties": {
+        "rulebook_slug": {
+          "type": "string",
+          "description": "Slug of an owner-configured rulebook the candidate may be written to."
+        },
+        "key": {
+          "type": "string",
+          "description": "Stable snake-case key within the rulebook, used for one-active-entry dedupe and supersession."
+        },
+        "group": {
+          "type": "string",
+          "description": "Optional rulebook group the rule belongs to."
+        },
+        "compact_text": {
+          "type": "string",
+          "description": "One-line imperative rule wording shown in the proposal and stored as the rule's compact text."
+        },
+        "full_text": {
+          "type": "string",
+          "description": "Optional fuller wording with the situation and the required behavior."
+        },
+        "priority": {
+          "type": "integer",
+          "x-go-type": "int",
+          "description": "Suggested priority (1-89 for induced candidates; rules at or above the hard-snapshot threshold stay an owner edit)."
+        },
+        "source_session": {
+          "type": "string",
+          "description": "Conversation id the correction came from."
+        },
+        "source_message_id": {
+          "type": "string",
+          "description": "Id of the exact owner message the quote was taken from."
+        },
+        "source_quote": {
+          "type": "string",
+          "description": "Verbatim quote from the source message; the candidate is dropped when it cannot be matched back to that message."
+        },
+        "repeat_count": {
+          "type": "integer",
+          "x-go-type": "int",
+          "description": "How many distinct corrections were merged into this candidate."
+        }
+      }
     },
     "MemoryDreamProposalStatus": {
       "type": "string",
@@ -241,6 +296,10 @@
         },
         "boundary_pattern": {
           "$ref": "#/$defs/MemoryDreamBoundaryPattern"
+        },
+        "rule_candidate": {
+          "$ref": "#/$defs/MemoryDreamRuleCandidate",
+          "description": "Structured rulebook candidate when scope is rule_candidate."
         },
         "before": {
           "type": "string"

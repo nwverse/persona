@@ -152,6 +152,24 @@
         "definition": "MemoryDreamDiffClass",
         "value": "fact_or_polarity_fix"
       }
+    },
+    {
+      "name": "rule candidate with verbatim source evidence",
+      "expected": {
+        "definition": "MemoryDreamRuleCandidate",
+        "value": {
+          "rulebook_slug": "owner-corrections",
+          "key": "recall-memory-first",
+          "group": "memory",
+          "compact_text": "Search memory before posting a blocker card.",
+          "full_text": "When a blocker is reported, search memory first and read the relevant rulebook.",
+          "priority": 70,
+          "source_session": "leader-1",
+          "source_message_id": "msg-1",
+          "source_quote": "以后卡点先搜记忆再发卡",
+          "repeat_count": 2
+        }
+      }
     }
   ]
 }

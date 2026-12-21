@@ -38,26 +38,53 @@ func (v MemoryDreamDiffClass) Valid() bool {
 	return false
 }
 
-// MemoryDreamProposalScope: whether a proposal applies to a single chat or person's writing style or to a global
-// outbound action boundary.
+// MemoryDreamProposalScope: whether a proposal applies to a single chat or person's writing style, to a global
+// outbound action boundary, or to a reusable owner rule proposed for a rulebook.
 // A value this side does not know keeps its raw string and is not Valid.
 type MemoryDreamProposalScope string
 
 const (
 	MemoryDreamProposalScopeEntityStyle    MemoryDreamProposalScope = "entity_style"
 	MemoryDreamProposalScopeGlobalBoundary MemoryDreamProposalScope = "global_boundary"
+	MemoryDreamProposalScopeRuleCandidate  MemoryDreamProposalScope = "rule_candidate"
 )
 
 // MemoryDreamProposalScopes are the values of MemoryDreamProposalScope, in order.
-var MemoryDreamProposalScopes = []MemoryDreamProposalScope{MemoryDreamProposalScopeEntityStyle, MemoryDreamProposalScopeGlobalBoundary}
+var MemoryDreamProposalScopes = []MemoryDreamProposalScope{MemoryDreamProposalScopeEntityStyle, MemoryDreamProposalScopeGlobalBoundary, MemoryDreamProposalScopeRuleCandidate}
 
 // Valid reports whether v is one of MemoryDreamProposalScopes.
 func (v MemoryDreamProposalScope) Valid() bool {
 	switch v {
-	case MemoryDreamProposalScopeEntityStyle, MemoryDreamProposalScopeGlobalBoundary:
+	case MemoryDreamProposalScopeEntityStyle, MemoryDreamProposalScopeGlobalBoundary, MemoryDreamProposalScopeRuleCandidate:
 		return true
 	}
 	return false
+}
+
+// MemoryDreamRuleCandidate: A structured, evidence-backed reusable rule induced from an owner correction. The owner
+// confirms the enclosing proposal before any rulebook entry is written.
+type MemoryDreamRuleCandidate struct {
+	// Slug of an owner-configured rulebook the candidate may be written to.
+	RulebookSlug string `json:"rulebook_slug"`
+	// Stable snake-case key within the rulebook, used for one-active-entry dedupe and supersession.
+	Key string `json:"key"`
+	// Optional rulebook group the rule belongs to.
+	Group string `json:"group,omitempty"`
+	// One-line imperative rule wording shown in the proposal and stored as the rule's compact text.
+	CompactText string `json:"compact_text"`
+	// Optional fuller wording with the situation and the required behavior.
+	FullText string `json:"full_text,omitempty"`
+	// Suggested priority (1-89 for induced candidates; rules at or above the hard-snapshot threshold stay an owner
+	// edit).
+	Priority int `json:"priority,omitempty"`
+	// Conversation id the correction came from.
+	SourceSession string `json:"source_session,omitempty"`
+	// Id of the exact owner message the quote was taken from.
+	SourceMessageID string `json:"source_message_id,omitempty"`
+	// Verbatim quote from the source message; the candidate is dropped when it cannot be matched back to that message.
+	SourceQuote string `json:"source_quote"`
+	// How many distinct corrections were merged into this candidate.
+	RepeatCount int `json:"repeat_count,omitempty"`
 }
 
 // MemoryDreamProposalStatus: decision lifecycle status of a memory organization proposal.
@@ -277,15 +304,17 @@ type MemoryDreamProposal struct {
 	EntityKind      MemoryDreamProposalEntityKind `json:"entity_kind"`
 	Lang            MemoryDreamProposalLang       `json:"lang"`
 	BoundaryPattern MemoryDreamBoundaryPattern    `json:"boundary_pattern,omitempty"`
-	Before          string                        `json:"before,omitempty"`
-	After           string                        `json:"after"`
-	Pairs           []MemoryDreamFewShotPair      `json:"pairs"`
-	Summary         string                        `json:"summary"`
-	Sources         []MemoryDreamSource           `json:"sources,omitempty"`
-	SentIds         []int64                       `json:"sent_ids,omitempty"`
-	CreatedAt       string                        `json:"created_at"`
-	DecidedAt       string                        `json:"decided_at,omitempty"`
-	AppliedRunID    MemoryDreamOperationID        `json:"applied_run_id,omitempty"`
+	// Structured rulebook candidate when scope is rule_candidate.
+	RuleCandidate *MemoryDreamRuleCandidate `json:"rule_candidate,omitempty"`
+	Before        string                    `json:"before,omitempty"`
+	After         string                    `json:"after"`
+	Pairs         []MemoryDreamFewShotPair  `json:"pairs"`
+	Summary       string                    `json:"summary"`
+	Sources       []MemoryDreamSource       `json:"sources,omitempty"`
+	SentIds       []int64                   `json:"sent_ids,omitempty"`
+	CreatedAt     string                    `json:"created_at"`
+	DecidedAt     string                    `json:"decided_at,omitempty"`
+	AppliedRunID  MemoryDreamOperationID    `json:"applied_run_id,omitempty"`
 	// Present only while the style regression gate is enabled and this is an entity style proposal.
 	Regression *MemoryDreamRegressionSummary `json:"regression,omitempty"`
 }
@@ -320,6 +349,7 @@ type MemoryDreamProposalDecisionResponse struct {
 
 // memoryDreamProposalsDefs makes a value of each definition, for tests that read examples by definition name.
 var memoryDreamProposalsDefs = map[string]func() any{
+	"MemoryDreamRuleCandidate":             func() any { return new(MemoryDreamRuleCandidate) },
 	"MemoryDreamFewShotPair":               func() any { return new(MemoryDreamFewShotPair) },
 	"MemoryDreamPreferenceEvidenceSummary": func() any { return new(MemoryDreamPreferenceEvidenceSummary) },
 	"MemoryDreamRegressionSummary":         func() any { return new(MemoryDreamRegressionSummary) },

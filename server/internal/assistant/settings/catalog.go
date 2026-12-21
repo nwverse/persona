@@ -804,6 +804,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies from the next idle check",
 			Value: "true or false",
 		},
+		"assistant.memory_dreaming_rules": {
+			Title: "Propose rules from corrections",
+			About: "off by default. When assistant.memory_dreaming is on and at least one rulebook is configured, turning this on lets the same background pass induce structured rulebook candidates from the owner's explicit corrections in the main chat. Every candidate keeps its verbatim source quote and is only added to the pending proposal queue; nothing is written to a rulebook until the owner approves it. Induced rules stay below the hard-injection priority threshold. Applies from the next idle check.",
+			Value: "true or false",
+		},
 		"assistant.done_close_minutes": {
 			Title: "Stop completed Agents after",
 			About: "How many quiet minutes a done or idle Agent with explicit completed work evidence may wait before " +
@@ -1351,6 +1356,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.accept_unlanded_followup_required":   "title_accept_unlanded_followup_required",
 	"assistant.handoff_requires_structure":          "title_handoff_requires_structure",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
+	"assistant.memory_dreaming_rules":               "title_memory_dreaming_rules",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
 	"assistant.outbound_compose_mode":               "title_outbound_compose_mode",
 	"assistant.outbound_doc_brief_mode":             "title_outbound_doc_brief_mode",
