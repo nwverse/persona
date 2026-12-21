@@ -3360,6 +3360,47 @@ spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at mos
   loaded (`since_route_s`, `age_s`). Numbers only: no selector, font name or text. It exists because every forced
   layout on a page once cost two to three times more after one visit to the inbox, and nothing outside the user's page
   showed why.
+- **Style sheet bisect** (`lib/rum/sheet-bisect.ts`, #36547): a temporary diagnostic. Delete it, its call in
+  `lib/rum/rum.ts` and this entry once the cause is known. On one user's page every style pass and layout cost time in
+  proportion to the page's elements, already at rest, and about four times more per element after a visit to Tasks;
+  the mock hub showed neither.
+  - When: once a probe finds the number of style sheets changed, the next idle moment (or within 10 s) makes one run.
+    There are at most `BISECT_RUNS` (8) runs a page session, and only while the Sentry SDK runs, which sends it.
+  - How: one synchronous block, so no frame comes between and nothing on screen changes. It times a hidden box's style
+    pass and layout with every sheet on, then with each candidate sheet off in turn, putting each back. It stops before
+    a sheet that would likely end past `BISECT_BUDGET_MS` (150 ms) and says how many it left. Turning a sheet off and
+    back on restyles and lays out the page twice, so a run can end one sheet past the budget. On the mock, with the CPU
+    slowed four times, 10 sheets took 175 ms; without the slowdown 11 took 42 ms.
+  - Order: sheets not ours first, then our own, newest first. Sheets measured earlier in the page session are skipped.
+    The page's base styles (the entry sheet, the font faces, index.html's inline `<style>`) are never turned off.
+  - What leaves: the span `layout.sheets` (op `ui.probe`), with attributes under `persona.probe.`:
+    - the browser's brand (`chrome`, `edge`, `opera`, `brave`, `chromium` or `other`) and major version, from the
+      low-entropy client hints, when the browser has them;
+    - the run's number, the page's elements and sheets, the times with every sheet on, how many sheets it measured and
+      left, and how long the run took;
+    - for each sheet, under `sheet.<n>.`: its source (an own chunk's file name without the hash, or `other` for another
+      origin, an extension, an inline `<style>` or an adopted sheet), its kind (`link`, `style`, `adopted`), its rule
+      and `:has()` rule counts, and the times with it off. An inline `<style>` the app writes itself (`OWN_STYLE`) is
+      `own-style`.
+
+    No address, selector or text.
+  - The entry sheet's `:has()` rules (#36675): on a minute no sheet run is due, one run (at most `HAS_RUNS`, 6, a page
+    session; same idle moment, budget and single synchronous block). It turns each rule off by setting its selector to
+    one that matches nothing, then puts the rule's own selector back.
+    - The first run times the page with every `:has()` rule of the entry sheet off at once. When that saves neither
+      time a third (and at least 0.5 ms), the rules are not taken one by one.
+    - Otherwise the runs go through them one at a time, each run going on where the last stopped.
+    - Each run is a `layout.has_rules` span: the times with every rule on, the times with all of them off (first run),
+      and for each rule measured, under `rule.<k>.`, its number in the order the entry sheet has them and its times.
+      The number is read against the deployed build's entry sheet; no selector leaves the page.
+    - On the mock, with the CPU slowed four times, 14 rules took 152 ms in one run. Every selector came back as it was,
+      and no frame came between.
+  - What else is on the page (#36675): with each probe, a `layout.page` span, sent again only when what something else
+    added changes (at most 20 a page session). It carries counts only:
+    - elements outside the app's root, and of them the ones in no subtree React made;
+    - open shadow roots (the app makes none);
+    - style sheets, `<style>` elements and stylesheet `<link>` elements that are not the app's;
+    - the page's elements.
 - **Build**: every span carries `build`, the hash in the file name of the page's entry script (`assets/main-<hash>.js`),
   which changes with any of the app's code; a tab still on an older page says so. A development build has none.
 - **Trace context**: a same-origin request under `/api/v1/` made during a sampled operation carries `traceparent`
@@ -3461,7 +3502,9 @@ when a hello no longer says it. The first screen and the early catalogs carry no
   `http.response.header.x_request_id` (the server's own id for the request, the one its log lines carry). A request
   is matched to its entry by its URL without the query, which the SDK drops from `url.full` while the entry keeps it;
   the SDK's own match is exact, so for a request with a query it finds no entry, and `net.ts` adds that request's
-  timings too (`http.request.*` and `network.protocol.*`, under the SDK's names).
+  timings too (`http.request.*` and `network.protocol.*`, under the SDK's names). An entry's times are placed in Unix
+  time with the origin as it is when the entry comes (`Date.now() - performance.now()`), as the SDK corrects its own
+  after the computer sleeps; with `performance.timeOrigin` no request matched after the first sleep (#36708).
 - **Failed requests and the browser's reports**: an API request the server answered with a 5xx becomes an event
   (`httpClientIntegration`) with its route template, method, status, response size and listed headers; the browser's
   own reports (deprecations, interventions, crashes; `reportingObserverIntegration`) become events too. Every event's
@@ -3491,7 +3534,11 @@ when a hello no longer says it. The first screen and the early catalogs carry no
 - **Session replay** (`lib/sentry/sentry-replay.ts`, its own lazy chunk of about 41 kB gzip, added once the SDK runs):
   the recorder records the whole session and sends what changed about every 5 seconds. A replay ends after an hour
   (the SDK's ceiling) or 15 minutes without activity, and the next activity starts another; after 5 idle minutes it
-  pauses until the next activity. Every text and input is masked, every image, video, audio and SVG blocked, and the
+  pauses until the next activity. The SDK ends a replay for good when a segment cannot be sent (any status but 2xx:
+  it sends again only when there is no answer) or the recording passes its limits, so the transport takes the
+  Persona server's 502 (it could not reach its backend) as no answer, which the SDK sends again after 5, 10 and 30
+  seconds; and `keepRecording` starts a new replay at the next activity after any such end, 30 seconds on, the wait
+  doubling to at most 10 minutes while each new one ends within 2 minutes (#36531). Every text and input is masked, every image, video, audio and SVG blocked, and the
   attributes that can carry a name, a label, a link or an id (`title`, `aria-label`, `alt`, `href`, `src`, `id`,
   `data-testid`, …) are masked too. Of the app's own API requests it keeps each one's sizes, status and listed headers
   (`networkDetailAllowUrls`), never a body; of any other request only its timing. Only the app's own page is recorded. The recorder resolves links, sources and styles to absolute URLs before any mask
