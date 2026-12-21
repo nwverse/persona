@@ -1431,7 +1431,7 @@ func (s *Service) releaseStoppedAgents(ctx context.Context, id string, stopped [
 		}
 		t.UpdatedAt = now
 	}
-	s.todos.mu.Unlock()
+	s.todos.unlockMutated()
 	s.todos.writing.Unlock()
 	s.logf("task %s: let go of %d stopped agent(s) for the agent taking it over", id, len(stopped))
 	s.linksChanged(ctx)
@@ -2209,6 +2209,16 @@ func (s *Service) currentPlanAssignment(ctx context.Context, todo Todo) (*TaskPl
 // currentPlanAssignmentIn can use a sweep's shared history for the global check. With no shared history it queries
 // the to-do's exact binding.
 func (s *Service) currentPlanAssignmentIn(ctx context.Context, todo Todo, history func(context.Context) ([]*TaskPlan, error)) (*TaskPlan, int, error) {
+	p, i, err := s.findPlanAssignment(ctx, todo, history)
+	if p == nil && err == nil {
+		return nil, 0, errTaskNotInPlan
+	}
+	return p, i, err
+}
+
+// A standalone task can have no assignment. Ambiguous bindings are always
+// errors, even when the caller can start a standalone worker.
+func (s *Service) findPlanAssignment(ctx context.Context, todo Todo, history func(context.Context) ([]*TaskPlan, error)) (*TaskPlan, int, error) {
 	if todo.PlanID != "" {
 		p, loadErr := s.loadPlan(ctx, todo.PlanID)
 		if loadErr != nil && !errors.Is(loadErr, errPlanNotFound) {
@@ -2249,10 +2259,7 @@ func (s *Service) currentPlanAssignmentIn(ctx context.Context, todo Todo, histor
 		}
 	}
 	if shared && (len(plans) >= planHistoryLimit || todolist.Cold(todo.CreatedAt)) {
-		return s.currentPlanAssignmentIn(ctx, todo, nil) // the bounded history can omit a binding or its duplicate
-	}
-	if found == nil {
-		return nil, 0, errTaskNotInPlan
+		return s.findPlanAssignment(ctx, todo, nil) // the bounded history can omit a binding or its duplicate
 	}
 	return found, foundAt, nil
 }

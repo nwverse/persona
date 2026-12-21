@@ -48,6 +48,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -448,64 +449,51 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			})
 			return "Quiet hours are active for this internal autopull turn: non-P0 notifications are suppressed and nothing was sent to the user or chat channels. Finish silently with supervision_finish(visibility=\"silent\", ...) or use a native approval card only if an owner decision is required.", nil
 		}
-		// Asked for explicitly: every device, the Feishu bot too, and no separate push when this turn ends. pushResult holds
-		// it to its track's push_cap (track_attention.go), and the track tells immersive mode where it is from.
+		// An explicit call replaces the turn-end push; its track still caps the urgency.
 		decision := s.classifyNotifyAlert(ctx, machine, self, a.PushLevel, a.OwnerQuote, cardNotifyUser, time.Now())
 		notifID := "ntf_" + randomHex(8)
 		suppressWake := s.inDeliveryFollowupTurn(self)
 		res, err := s.pushResult(withCard(ctx, decision.CardSource), Notification{ID: notifID, Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: a.Body,
 			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space, GateClass: decision.GateClass,
 			ScheduledBriefing: s.schedule().ScheduledBriefingTurn(ctx, machine, self)})
-		if err != nil {
-			return "", err
-		}
 		if res.Held && decision.HeldReason != "" &&
 			(res.Reason == assistantwire.PushHeldDecisionGate ||
 				decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUnverified ||
 				decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUsed) {
 			res.Reason = decision.HeldReason
 		}
+		// Account even when the request or the later promotion fails; on success let channel copies finish first.
+		entry := notificationEntry{id: notifID, pushLevel: a.PushLevel, kind: assistantwire.NotificationKindNotifyUser, source: decision.CardSource,
+			title: a.Title, body: a.Body, machineID: machine, sessionID: self, space: space, spaceKnown: spaceKnown,
+			held: res.Held, heldReason: res.Reason, deliverySuppressWake: suppressWake}
+		missed := pushgrade.Missed(res)
+		if err != nil {
+			entry.deliveryFailed, entry.deliveryReason, entry.deliverySuppressWake = true, err.Error(), true
+			missed = pushgrade.MissedRequestFailed
+		}
+		defer func() {
+			recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			s.northStar().RecordNotify(recordCtx, machine, self, missed)
+			s.recordNotification(recordCtx, entry)
+		}()
+		if err != nil {
+			return "", err
+		}
 		if !res.Held && decision.ConsumeQuoteKey != "" {
 			s.consumeOwnerNotifyQuote(ctx, decision.ConsumeQuoteKey, time.Now())
 		}
-		// The owner hears the news only if the hub actually let this notice through: a notice the hub held (push grading,
-		// the decision-rights gate, a mute or the keyless cooldown) never interrupted them, so the supervision turn it
-		// came from stays background activity instead of turning owner-visible (#7711). A real push, no_device, filtered,
-		// kept and queued outcomes promote as before.
-		if !pushgrade.SuppressesCopies(res) {
-			if err := s.promoteSupervision(self); err != nil {
-				return "", err
-			}
-		}
-		// The Feishu bot and the channels with pushes on (pushgrade/copies.go), unless the hub deliberately suppressed
-		// this exact notice through grading, the default decision-rights gate, a session mute or the keyless cooldown:
-		// a copy there would interrupt where the phone does not. A suppressed notice marks no channel pushed, so a
-		// turn-end mirror goes as it would without it (#8268). no_device and filtered outcomes keep their existing
-		// channel-copy behavior.
+		// Held or dropped notices neither promote the supervision turn nor send a channel copy.
 		var copies *pushgrade.CopyReport
 		if pushgrade.SuppressesCopies(res) {
 			s.logf("assistant: notify_user suppressed (%s): no copy to the chat channels", res.Reason)
 		} else {
+			if err := s.promoteSupervision(self); err != nil {
+				return "", err
+			}
 			copies = s.channelsCopiedFor(notifID, machine, self, a.Title, a.Body)
 		}
-		copied := copies.Answer()
-		s.northStar().RecordNotify(ctx, machine, self, pushgrade.Missed(res)) // an interruption when a device took it (northstar/north_star.go)
-		s.recordNotification(ctx, notificationEntry{
-			id:                   notifID,
-			pushLevel:            a.PushLevel,
-			kind:                 assistantwire.NotificationKindNotifyUser,
-			source:               decision.CardSource,
-			title:                a.Title,
-			body:                 a.Body,
-			machineID:            machine,
-			sessionID:            self,
-			space:                space,
-			spaceKnown:           spaceKnown,
-			held:                 res.Held,
-			heldReason:           res.Reason,
-			deliverySuppressWake: suppressWake,
-		})
-		return pushgrade.AnswerText(s.lang(ctx), res, copied), nil
+		return pushgrade.AnswerText(s.lang(ctx), res, copies.Answer()), nil
 	case "urgent_call":
 		return s.urgentcall().Tool(ctx, machine, self, args) // urgentcall/urgent_call_tool.go
 	case channelroute.ReplyTool:
@@ -1364,6 +1352,16 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Launcher: strings.TrimSpace(a.Launcher), Model: strings.TrimSpace(a.Model), Effort: strings.TrimSpace(a.Effort),
 			Speed: strings.TrimSpace(a.Speed), Capability: strings.TrimSpace(a.Capability), LegacyPermissionMode: a.PermissionMode,
 		}
+		var confirmed *PlanTask
+		if targetTodo.ID != "" && !dispatchcap.ReadonlyIntent(false, draftIn.LegacyPermissionMode, draftIn.Capability) {
+			confirmed, err = s.confirmedExecution(ctx, targetTodo)
+			if err != nil {
+				return "", err
+			}
+			if confirmed != nil && string(a.TodoID) == targetTodo.ID && draftIn.Capability == "" && draftIn.LegacyPermissionMode == "" {
+				draftIn.LegacyPermissionMode = confirmed.Permission
+			}
+		}
 		callerCeiling, callerCeilingSource := s.callerCapabilityCeiling(ctx, machine, self, true)
 		decision := newPlacement(am.ID, "enforce")
 		ctx = context.WithValue(ctx, placementKey{}, decision)
@@ -1414,6 +1412,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("%w; no agent was started", err)
 		}
 		branch := strings.TrimSpace(a.Worktree.Branch)
+		if confirmed != nil && branch != "" {
+			return "", permconfirm.ErrExecutionPermissionChanged
+		}
+		if err := s.checkReplacement(ctx, confirmed, am, resolved, fit, a.Cwd); err != nil {
+			return "", err
+		}
 		where := am.Name + " · " + a.Cwd
 		var runs string
 		swapped := models.FormatLaunchNotices(resolved, s.lang(ctx))
@@ -1491,7 +1495,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		picked := gated
 		launcher := s.models().StartLauncher(ctx, picked)
 		s.models().ApplyResolvedToParams(sctx, resolved, params)
-		companion := resolved.Host == "companion" && strings.TrimSpace(a.Host) == ""
+		companion := confirmed == nil && resolved.Host == "companion" && strings.TrimSpace(a.Host) == ""
 		prompt = agentprompt.ApplyAgyMode(fit.Agent, a.AgyMode, prompt)
 		if !a.SkipProjectMemory {
 			prompt = s.withProjectContextForAgent(sctx, am.ID, a.Cwd, self, fit.Agent, prompt)
@@ -1574,6 +1578,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// refusal never leaves a failed-start card behind (#21809).
 		final, _ := params["launcher"].(string)
 		finalCwd, _ := params["cwd"].(string)
+		if err := confirmed.checkReplacementParams(params); err != nil {
+			return "", err
+		}
 		release, err := s.placeStart(sctx, &PlanTask{Machine: am.ID, Cwd: cmp.Or(finalCwd, a.Cwd), Launcher: s.models().StartLauncher(ctx, final), Pool: a.Pool}, placementReserve)
 		if err != nil {
 			decision.markFailed(am.ID, err.Error())
@@ -1739,10 +1746,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		s.nameStartedAgent(sctx, am.ID, res.Session, title)
 		s.nameAgentTabLater(agentTabNameStart(am.ID, res.Session, title, a.Prompt))
 		s.models().RecordStartSuccess(ctx, am.ID, models.RanLauncher(launcher, res.Instead, res.Session))
+		resolved.Todo, resolved.Workdir = task.ID, finalCwd
 		resolved.Agent, resolved.ActualModel = cmp.Or(res.Session.Agent, resolved.Agent), res.Session.Model
 		s.recordCustodyResolvedLaunch(sctx, am.ID, res.Session.SessionID, resolved, launchCustodyMeta{
 			ParentKind: db.CustodyParentConversation, ParentSession: self, Origin: "assistant_start", TodoID: task.ID,
 		})
+		if err := s.checkStartedPermission(sctx, confirmed, am.ID, res.Session); err != nil {
+			return "", err
+		}
 		if tierChoice != nil {
 			row := models.ModelRoutingOf(*tierChoice, am.ID)
 			row.TodoID, row.SessionID = task.ID, res.Session.SessionID
