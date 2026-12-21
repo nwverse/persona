@@ -253,8 +253,9 @@ export async function serveReleases(request, env, ctx) {
   }
   const data = await load(ctx);
   if (!data) {
-    return Response.json({ error: "release list unavailable", releases_page: `https://github.com/${REPOSITORY}/releases` },
+    const r = Response.json({ error: "release list unavailable", releases_page: `https://github.com/${REPOSITORY}/releases` },
       { status: 503, headers: { "cache-control": "no-store" } });
+    return request.method === "HEAD" ? new Response(null, { status: r.status, headers: r.headers }) : r;
   }
   const headers = {
     "cache-control": data.stale ? "public, max-age=60" : "public, max-age=300",
