@@ -24,7 +24,7 @@ func (b taskFactsBundle) reviewSummariesFor(todoID string) []taskReviewLite {
 // never emit a placeholder or duplicate a ledger row.
 func eventSummaryFor(wireKind string, e db.WorkEvent, reviews []taskReviewLite) string {
 	switch wireKind {
-	case "acceptance", "quality_rework":
+	case "acceptance", "quality_rework", "decision":
 		rv := matchReviewEvent(e, reviews)
 		if rv == nil {
 			return ""

@@ -57,6 +57,14 @@ func (d *Devices) taskWireFromFacts(f usageattrib.TaskFacts, agg *taskUsageAgg, 
 			ParentLink: agg.missing.ParentLink, Cache: agg.missing.Cache, Cost: agg.missing.Cost,
 		},
 	}
+	// The durable todo row carries the knowledge-base project slug ("persona",
+	// "" for none). It is the project identity the owner assigned; the richer
+	// directory-derived usage project_key (git:/folder: forms) is a different
+	// vocabulary and is not synthesized here, so ProjectKey stays empty and
+	// ProjectName carries the real slug rather than "未知".
+	if row, ok := b.todos[string(f.TodoID)]; ok && row.Project != "" {
+		tw.ProjectName = row.Project
+	}
 	if f.FirstDeliveredAt > 0 {
 		s := time.Unix(f.FirstDeliveredAt, 0).UTC().Format(time.RFC3339)
 		tw.FirstDeliveredAt = &s
@@ -183,7 +191,7 @@ func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTas
 			break
 		}
 	}
-	out.Attempts = attemptsFromBindings(todoID, proj.bindings, proj.results)
+	out.Attempts = d.attemptsFromBindings(todoID, proj.bindings, proj.results)
 	out.Events = eventsForTask(todoID, factsBundle)
 	// Dispatch advice is a detail-only indexed read for this single todo;
 	// memory-only stores and read failures yield an omitted/empty slice.
@@ -230,13 +238,21 @@ func bucketToRequest(res usageattrib.Result) devicewire.UsageRequest {
 	return w
 }
 
-func attemptsFromBindings(todoID string, bindings []usageattrib.Binding, results []usageattrib.Result) []devicewire.UsageAttempt {
+// attemptModelTally accumulates one reported model's request/token weight
+// inside a single attempt so the dominant reported model can be chosen.
+type attemptModelTally struct {
+	requests int
+	tokens   int64
+}
+
+func (d *Devices) attemptsFromBindings(todoID string, bindings []usageattrib.Binding, results []usageattrib.Result) []devicewire.UsageAttempt {
 	type acc struct {
 		ordinal int
 		start   time.Time
 		end     time.Time
 		machine wireids.MachineID
 		tokens  usageattrib.Tokens
+		models  map[string]*attemptModelTally
 	}
 	byOrd := map[int]*acc{}
 	for _, b := range bindings {
@@ -254,17 +270,44 @@ func attemptsFromBindings(todoID string, bindings []usageattrib.Binding, results
 			continue
 		}
 		a := byOrd[res.Attempt]
-		if a != nil {
-			a.tokens.Add(res.Record.Tokens)
+		if a == nil {
+			continue
+		}
+		a.tokens.Add(res.Record.Tokens)
+		// The bucket/shard model is the Agent-reported name. Tally it for a
+		// dominant reported_model; this never feeds Served below.
+		if m := res.Record.Model; m != "" {
+			if a.models == nil {
+				a.models = map[string]*attemptModelTally{}
+			}
+			t := a.models[m]
+			if t == nil {
+				t = &attemptModelTally{}
+				a.models[m] = t
+			}
+			t.requests += res.Record.Tokens.Requests
+			t.tokens += res.Record.Tokens.Total()
 		}
 	}
-	out := make([]devicewire.UsageAttempt, 0, len(byOrd))
-	for _, a := range byOrd {
+	ordinals := make([]int, 0, len(byOrd))
+	for ord := range byOrd {
+		ordinals = append(ordinals, ord)
+	}
+	sort.Ints(ordinals)
+	out := make([]devicewire.UsageAttempt, 0, len(ordinals))
+	for _, ord := range ordinals {
+		a := byOrd[ord]
+		machine := devicewire.UsageMachineRef{ID: a.machine}
+		if m := d.machineByID(string(a.machine)); m != nil {
+			if name := m.name(); name != "" && name != string(a.machine) {
+				machine.Name = name
+			}
+		}
 		out = append(out, devicewire.UsageAttempt{
 			Ordinal: a.ordinal, Phase: "initial",
 			StartedAt: usageattrib.RFC3339(a.start), EndedAt: usageattrib.RFC3339(a.end),
-			Machine: devicewire.UsageMachineRef{ID: a.machine},
-			Tokens:  tokToWire(a.tokens),
+			Machine: machine, Requests: a.tokens.Requests, Tokens: tokToWire(a.tokens),
+			ReportedModel: dominantReportedModel(a.models),
 			// The current source carries no per-attempt requested/served
 			// receipt; emit explicit nulls and evidence=none rather than empty
 			// strings so clients can distinguish missing from an empty value.
@@ -273,6 +316,23 @@ func attemptsFromBindings(todoID string, bindings []usageattrib.Binding, results
 		})
 	}
 	return out
+}
+
+// dominantReportedModel picks the attempt's main Agent-reported model: most
+// counted requests first, then most tokens, then the lexicographically
+// smallest name for deterministic output. An empty tally yields "".
+func dominantReportedModel(models map[string]*attemptModelTally) string {
+	var best string
+	var bestReq int
+	var bestTokens int64
+	for name, t := range models {
+		if best == "" || t.requests > bestReq ||
+			(t.requests == bestReq && t.tokens > bestTokens) ||
+			(t.requests == bestReq && t.tokens == bestTokens && name < best) {
+			best, bestReq, bestTokens = name, t.requests, t.tokens
+		}
+	}
+	return best
 }
 
 // stringPtrOrNil turns an empty evidence string into JSON null.
@@ -352,10 +412,17 @@ func wireEventKind(kind string, detail map[string]any) (string, bool) {
 	case "handoff_taken", "handoff_dropped":
 		return "handoff", true
 	case "task_reviewed":
-		if v, _ := detail["verdict"].(string); v == "accepted" {
+		switch v, _ := detail["verdict"].(string); v {
+		case "accepted":
 			return "acceptance", true
+		case "rework":
+			return "quality_rework", true
+		default:
+			// Other review verdicts (parked / needs_user / cancelled / ...) are
+			// owner/supervisor decisions, not quality reworks. The contract's
+			// stable vocabulary has "decision" for exactly these.
+			return "decision", true
 		}
-		return "quality_rework", true
 	default:
 		return "", false
 	}

@@ -190,18 +190,23 @@ type UsageTaskOutcomesReply struct {
 // UsageAttempt is one attempt/run projection in the detail view. Internal ids
 // and action keys are intentionally absent (contract v1.1 §8.6).
 type UsageAttempt struct {
-	Ordinal     int              `json:"ordinal"`
-	Phase       string           `json:"phase"`
-	StartedAt   string           `json:"started_at"`
-	EndedAt     string           `json:"ended_at,omitempty"`
-	Machine     UsageMachineRef  `json:"machine"`
-	Requests    int              `json:"requests"`
-	Tokens      UsageTokens      `json:"tokens"`
-	Requested   UsageModelEffort `json:"requested"`
-	Served      UsageServed      `json:"served"`
-	Result      string           `json:"result,omitempty"`
-	UpgradeFrom string           `json:"upgrade_from,omitempty"`
-	UpgradeTo   string           `json:"upgrade_to,omitempty"`
+	Ordinal   int             `json:"ordinal"`
+	Phase     string          `json:"phase"`
+	StartedAt string          `json:"started_at"`
+	EndedAt   string          `json:"ended_at,omitempty"`
+	Machine   UsageMachineRef `json:"machine"`
+	Requests  int             `json:"requests"`
+	Tokens    UsageTokens     `json:"tokens"`
+	// ReportedModel is the dominant Agent-reported model among this attempt's
+	// attributed usage rows. It is evidence of the name the agent reported,
+	// never proof of the model the gateway served; Served stays null without a
+	// same-request receipt.
+	ReportedModel string           `json:"reported_model,omitempty"`
+	Requested     UsageModelEffort `json:"requested"`
+	Served        UsageServed      `json:"served"`
+	Result        string           `json:"result,omitempty"`
+	UpgradeFrom   string           `json:"upgrade_from,omitempty"`
+	UpgradeTo     string           `json:"upgrade_to,omitempty"`
 }
 
 // UsageMachineRef is the safe machine display reference.
