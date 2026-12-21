@@ -2,13 +2,9 @@
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 
 SERVER_MODULE = "github.com/nwverse/persona/server"
-_IMPORT_BLOCK = re.compile(r"^import\s*\((.*?)^\)", re.M | re.S)
-_IMPORT_LINE = re.compile(r'^import\s+(?:[\w.]+\s+)?"([^"]+)"', re.M)
-_QUOTED = re.compile(r'"([^"]+)"')
 
 
 def fixture_toolchain(bootstrap, server, isolated_environment):
@@ -44,15 +40,75 @@ def fixture_toolchain(bootstrap, server, isolated_environment):
     return str(go), directives
 
 
+def _go_tokens(text):
+    """Yield (kind, value) tokens from Go source, skipping whitespace, comments, and rune literals."""
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in " \t\r\n":
+            i += 1
+        elif text.startswith("//", i):
+            nl = text.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        elif c == "`":
+            end = text.find("`", i + 1)
+            if end < 0:
+                break
+            yield ("string", text[i + 1:end].replace("\r", ""))
+            i = end + 1
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            if j >= n:
+                break
+            yield ("string", text[i + 1:j])
+            i = j + 1
+        elif c == "'":
+            j = i + 1
+            while j < n and text[j] != "'":
+                j += 2 if text[j] == "\\" else 1
+            i = n if j >= n else j + 1
+        elif c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            yield ("ident", text[i:j])
+            i = j
+        else:
+            yield ("punct", c)
+            i += 1
+
+
 def _imports(text):
     """The import paths of a Go file's import declarations (block and single-line forms; comments and strings
     elsewhere are not read)."""
-    found = set(_IMPORT_LINE.findall(text))
-    for block in _IMPORT_BLOCK.findall(text):
-        for line in block.splitlines():
-            match = _QUOTED.search(line.split("//", 1)[0])
-            if match:
-                found.add(match.group(1))
+    tokens = list(_go_tokens(text))
+    found = set()
+    i, n = 0, len(tokens)
+    while i < n:
+        if tokens[i] != ("ident", "import"):
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            break
+        if tokens[i] == ("punct", "("):
+            i += 1
+            while i < n and tokens[i] != ("punct", ")"):
+                if tokens[i][0] == "string":
+                    found.add(tokens[i][1])
+                i += 1
+            i += 1
+        else:
+            if tokens[i][0] == "ident" or tokens[i] == ("punct", "."):
+                i += 1
+            if i < n and tokens[i][0] == "string":
+                found.add(tokens[i][1])
+                i += 1
     return found
 
 
