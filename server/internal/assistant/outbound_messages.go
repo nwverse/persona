@@ -757,7 +757,7 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 					dispatchTarget := cmp.Or(chosenBot.DispatchTarget, in.Target)
 					already, sendErr := s.sendPreparedOutbound(ctx, chosenBot, in.Channel, dispatchTarget, prepared.WireText, prepared.WireText, sendID, outboundtext.PreparedMentions(prepared.Bindings), in.ReplyTo, in.ReplyInThread, sendApproval)
 					s.standingMu.Unlock()
-					if outboundvoice.IsGroupBotKey(chosenBot.Key) && errors.Is(sendErr, errOutboundSendUnavailable) {
+					if errors.Is(sendErr, approvaldurable.ErrGroupBotReviewRequired) {
 						// Verification failed before any write. Keep the failed audit
 						// and give a subsequent human decision its own event.
 						a.EventID = outboundvoice.NewOutboundEventID()
