@@ -11,6 +11,10 @@ func TestCheckCommandGitGrepClusteredShortOpenPagerFlag(t *testing.T) {
 		"git grep -in pattern",
 		"git grep -eOpen",
 		"git grep -neOpen",
+		"git grep -e -Osh -- README.md",
+		"git grep -eA -- -Osh",
+		"git grep -A 3 -- -Osh",
+		"git grep -e -- -- -Osh",
 		"git grep -fOpen.txt",
 		"git grep -n -- -Osh",
 	} {
@@ -28,6 +32,12 @@ func TestCheckCommandGitGrepClusteredShortOpenPagerFlag(t *testing.T) {
 		"git grep -inO sh pattern",
 		"git grep -lOsh pattern",
 		"git grep -n -iOsh pattern",
+		"git grep -e -- -nOsh -e pattern -- README.md",
+		"git grep -ne -- -nOsh -e pattern -- README.md",
+		"git grep -f -- -nOsh pattern",
+		"git grep -e -- --open-files-in-pager=sh -e pattern",
+		"git grep --parent-basename -- -nOsh pattern",
+		"git grep --pa -- -nOsh pattern",
 	} {
 		t.Run("refuse/"+cmd, func(t *testing.T) {
 			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
