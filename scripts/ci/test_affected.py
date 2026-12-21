@@ -162,6 +162,52 @@ class GoPackageTests(unittest.TestCase):
             affected.affected_packages(affected.owning_packages(["sdk/go/ext/testdata/sample.json"], graph), graph),
         )
 
+    @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
+    def test_go_graph_follows_transitive_sdk_imports_into_server_without_listing_sdk_packages(self):
+        with tempfile.TemporaryDirectory(prefix="affected-sdk-graph-") as tmp:
+            root = Path(tmp)
+            (root / "sdk/go/wire").mkdir(parents=True)
+            (root / "sdk/go/ext").mkdir(parents=True)
+            (root / "server/internal/svc").mkdir(parents=True)
+            (root / "sdk/go/go.mod").write_text(f"module {affected.SDK_MODULE}\n\ngo 1.24\n", encoding="utf-8")
+            (root / "sdk/go/wire/wire.go").write_text("package wire\ntype Msg struct{}\n", encoding="utf-8")
+            (root / "sdk/go/ext/ext.go").write_text(
+                f'package ext\nimport "{affected.SDK_MODULE}/wire"\nvar Ext wire.Msg\n', encoding="utf-8")
+            (root / "server/go.mod").write_text(
+                f"module {affected.SERVER_MODULE}\n\ngo 1.24\n\n"
+                f"require {affected.SDK_MODULE} v0.0.0\n"
+                f"replace {affected.SDK_MODULE} => ../sdk/go\n",
+                encoding="utf-8",
+            )
+            (root / "server/internal/svc/svc.go").write_text(
+                f'package svc\nimport "{affected.SDK_MODULE}/ext"\nvar _ = ext.Ext\n', encoding="utf-8")
+            graph = affected.go_graph(root)
+            owned = affected.owning_packages(["sdk/go/wire/wire.go"], graph)
+            got = affected.affected_packages(owned, graph)
+        self.assertEqual(got, {M + "internal/svc"})
+
+    def test_changed_files_handles_non_ascii_paths_without_git_quoting(self):
+        with tempfile.TemporaryDirectory(prefix="affected-nonascii-") as tmp:
+            repo = Path(tmp)
+            def git(*args):
+                return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                       *args], check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q", "-b", "main")
+            (repo / "README.md").write_text("base\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            (repo / "server/internal/wire").mkdir(parents=True)
+            rel = "server/internal/wire/na\u00efve.go"
+            (repo / rel).write_text("package wire\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "non-ascii go file")
+            with mock.patch.object(affected, "ROOT", repo), \
+                    mock.patch.object(affected, "git", side_effect=lambda *a: subprocess.check_output(
+                        ["git", *a], cwd=repo, text=True, timeout=30)):
+                changed = affected.changed_files(base)
+        self.assertEqual(changed, [rel])
+
     def test_check_fast_groups_add_the_packages_under_them(self):
         self.assertEqual(affected.expand_groups(["internal/hub"], GRAPH), {M + "internal/hub", M + "internal/hub/route"})
         self.assertEqual(affected.expand_groups(["internal/hu"], GRAPH), set())
