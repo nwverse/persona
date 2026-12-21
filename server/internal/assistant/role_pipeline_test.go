@@ -1707,14 +1707,14 @@ func TestRoleExecutionReplacementPostgres(t *testing.T) {
 	s, f := roleExecutionService(t, "")
 	todo, err := s.createTodo(ctx, "Repair retry", "", "conv1", "plan_retry")
 	require(t, err == nil, "%v", err)
-	require(t, s.savePlan(ctx, &TaskPlan{ID: todo.PlanID, Conversation: todo.Origin, State: planStarted, Tasks: []PlanTask{{
+	require(t, s.savePlan(ctx, &TaskPlan{ID: todo.PlanID, Conversation: "prior-owner", State: planStarted, Tasks: []PlanTask{{
 		ReservedTodoID: todo.ID, Permission: "acceptEdits",
 	}}}) == nil, "save reserved task")
 	_, err = s.createRolePipelineDocument(ctx, todo, assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{{Role: "@dev", Prompt: "Fix retries."}}}, time.Now())
 	require(t, err == nil, "%v", err)
 	s.bindTestRoleStage(ctx, todo.ID, 0, "box", "obsolete", "claude", "", "/wt/obsolete", false, true, time.Now())
 
-	// Direct replacement uses the normal agent_start entry and the task link.
+	// A transferred reservation without a grant permits an independently authorized direct replacement.
 	_, err = s.runTool(ctx, "server", "conv1", "agent_start", mustJSON(map[string]any{
 		"todo_id": todo.ID, "machine": "box", "cwd": "/code/app", "tier": "dev",
 		"permission_mode": proto.ModeBypass, "prompt": "Repair the retry.",

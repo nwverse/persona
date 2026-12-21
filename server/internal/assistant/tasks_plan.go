@@ -1532,9 +1532,6 @@ func (s *Service) confirmedExecution(ctx context.Context, todo Todo) (*PlanTask,
 			return nil, err
 		}
 	}
-	if p.Conversation != todo.Origin || todo.Supervision != nil && todo.Supervision.Supervisor != "" && todo.Supervision.Supervisor != p.Conversation {
-		return nil, permconfirm.ErrExecutionPermissionChanged
-	}
 	if i < 0 {
 		// A failed dispatch can leave only a reservation. A direct retry
 		// may proceed on its own authority, never on a reserved grant.
@@ -1551,6 +1548,14 @@ func (s *Service) confirmedExecution(ctx context.Context, todo Todo) (*PlanTask,
 	}
 	if t.PermissionConfirmation == nil && t.ExecutionDecisionID == "" {
 		return nil, nil
+	}
+	// Only a saved grant is tied to the planning owner. Unconfirmed
+	// continuations run under the current caller after a handoff.
+	if err := permconfirm.ValidateReplacementOwner(p.Conversation, todo.Origin, t.Supervisor, supervisorOf(todo), func() string {
+		lead, _ := s.defaultPlanSupervisor(ctx, p.Conversation, t.Parent)
+		return lead
+	}); err != nil {
+		return nil, err
 	}
 	return &t, nil
 }
