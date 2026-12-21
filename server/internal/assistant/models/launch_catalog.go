@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
@@ -761,7 +762,12 @@ func HealthBlockedLauncher(err error) string {
 func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 	if strings.TrimSpace(req.EntryPoint) == "" && req.DraftFn != nil {
 		if draft, fail := kitoutcome.Unpack(req.DraftFn(req.Draft)); fail == nil {
-			req.EntryPoint = launchadapt.EntryPointOf(draft).Wire()
+			switch {
+			case launchadapt.IsBackgroundEntry(draft):
+				ctx = WithGuardrailWorkload(ctx, quotaroute.WorkloadBackgroundRoutine)
+			case launchadapt.IsSubagentEntry(draft):
+				ctx = WithGuardrailWorkload(ctx, quotaroute.WorkloadSubagentBatch)
+			}
 		}
 	}
 	ctx = withEntryPoint(ctx, req.EntryPoint)
