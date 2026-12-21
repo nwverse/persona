@@ -28,9 +28,13 @@ func CleanClaudeDirPatterns(in []string) []string {
 }
 
 // blocksEverything: p is empty, or names home, the root or a directory above home however it is spelled ("~/", "~//",
-// "//", "/./", "~/..").
+// "//", "/./", "~/..", "~/../me").
 func blocksEverything(p string) bool {
-	switch c := filepath.Clean(p); {
+	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+		c := filepath.ToSlash(filepath.Clean(strings.TrimLeft(rest, "/")))
+		return c == "." || c == ".." || strings.HasPrefix(c, "../")
+	}
+	switch c := filepath.ToSlash(filepath.Clean(p)); {
 	case p == "", c == ".", c == "~", c == "/":
 		return true
 	default:
