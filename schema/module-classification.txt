@@ -82,6 +82,7 @@ web web/src/modules/*/... *
 gradle :module:* *
 # --- Go (server/, sdk/go/) ----------------------------------------------------------------------------------------
 go sdk/go core
+go sdk/go/bundle core
 go sdk/go/ext core
 go sdk/go/exttest core
 go sdk/go/history core
@@ -428,6 +429,7 @@ go server/internal/assistant/meetingbook core
 go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorycontrols core
+go server/internal/assistant/memorycontrols/provenance core
 go server/internal/assistant/memorydream core
 go server/internal/assistant/memorylab core
 go server/internal/assistant/memorymerge core
@@ -831,6 +833,7 @@ go server/internal/hub/routeowner/routeownertest core
 go server/internal/hub/sessioncache core
 go server/internal/hub/setuproutestest core
 go server/internal/hub/startplan core
+go server/internal/hub/startplan/startplantest core
 go server/internal/hub/storeguard core
 go server/internal/hub/swarmhttp core
 go server/internal/hub/swarmhttptest core
@@ -1056,6 +1059,7 @@ go server/internal/spendcap core
 go server/internal/sqlitecli core
 go server/internal/startdir core
 go server/internal/startdir/settle core
+go server/internal/stoploss core
 go server/internal/streams core
 go server/internal/subscriptions core
 go server/internal/subscriptionsui core
@@ -1104,6 +1108,7 @@ go server/internal/webpush/webpushtest core
 go server/internal/wireids core
 go server/internal/workflowbudget core
 go server/internal/workspaceboard core
+go server/internal/workspaceboard/integration core
 go server/internal/workspacenaming core
 go server/internal/workspacenaming/workspacenamingtest core
 go server/internal/writeboundary core
