@@ -72,6 +72,34 @@ toast.error(`personad failed: ${reason}`);
         found = ratchet.source_findings("export const Demo = () => <p>for botmux</p>;")
         self.assertEqual(rules(found), ["engineering jargon"])
 
+    def test_jsx_text_with_leading_or_inline_slashes_is_not_blanked_as_regex(self):
+        cases = (
+            ("export const Demo = () => <span>/api/personad</span>;", "personad"),
+            ("export const Demo = () => <div>/ herdr</div>;", "herdr"),
+            ("export const Demo = () => <p>/botmux</p>;", "botmux"),
+            ("export const Demo = () => <p>\n/botmux\n</p>;", "botmux"),
+            ("export const Demo = () => <span>Run: /botmux</span>;", "botmux"),
+            ("export const Demo = () => <i>Run: /botmux</i>;", "botmux"),
+            ("export const Demo = () => <p>Run: /herdr\n</p>;", "herdr"),
+            ("export const Demo = () => <span>Run: /botmux/status</span>;", "botmux"),
+        )
+        for source, word in cases:
+            with self.subTest(source=source):
+                found = ratchet.source_findings(source)
+                self.assertEqual(rules(found), ["engineering jargon"])
+                self.assertEqual(found[0].text, word)
+
+    def test_arrow_and_angle_regex_literals_still_lex_as_regex(self):
+        self.assertEqual(ratchet.source_findings("const fn = (s: string) => /herdr/.test(s);"), [])
+        self.assertEqual(
+            rules(ratchet.source_findings('const fn = () => /botmux"/.test(s) && window.confirm("x");')),
+            ["window.confirm"],
+        )
+        self.assertEqual(
+            rules(ratchet.source_findings('const re = /"<</g; window.confirm("x");')),
+            ["window.confirm"],
+        )
+
     def test_jargon_boundaries_and_non_display_code_do_not_match(self):
         catalog = json.dumps({"copy": "Orcaful herdr2 botmuxer personadx are unrelated words"})
         self.assertEqual(ratchet.catalog_findings(catalog), [])
