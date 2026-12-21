@@ -148,8 +148,19 @@ function RateMetric({ label, rate, extra, smallSample }: {
 }
 
 // Desktop model-comparison columns: model / tasks / first pass / rework / net / cache hit / P50 duration.
-// Shares one template for the header and every row so numbers stay column-aligned.
-const MODEL_COMPARE_GRID = "grid grid-cols-[minmax(0,1.4fr)_44px_minmax(0,1.1fr)_64px_72px_56px_52px] items-center gap-x-2";
+// The rework column gets >=96px so the compact "{tasks} 单 · {count} 次" wording never truncates; the
+// first-pass column uses a wider min and keeps the sample on its own visual weight. Shares one template
+// for the header and every row so numbers stay column-aligned.
+const MODEL_COMPARE_GRID = "grid grid-cols-[minmax(0,1.5fr)_40px_minmax(118px,1.25fr)_minmax(96px,1.05fr)_70px_52px_48px] items-center gap-x-3";
+
+function reworkCell(s: PrimaryModelSummary): { compact: string; full: string } {
+  // Zero rework is a plain zero; positive cells use the compact wording that fits the reserved width.
+  const compact = s.reworkCount === 0
+    ? "0"
+    : t("dispatch.compare.rework_cell_compact", { tasks: s.reworkTasks, count: s.reworkCount });
+  const full = t("dispatch.compare.rework_cell", { tasks: s.reworkTasks, count: s.reworkCount });
+  return { compact, full };
+}
 
 function ModelCompareRow({ s }: { s: PrimaryModelSummary }) {
   const rate = s.firstPass;
@@ -158,7 +169,7 @@ function ModelCompareRow({ s }: { s: PrimaryModelSummary }) {
   const small = s.smallSample ? t("dispatch.sample.small") : null;
   const rateTitle = [sample, small].filter(Boolean).join(" · ");
   const techTitle = s.technicalIds.length ? s.technicalIds.join("\n") : undefined;
-  const reworkText = t("dispatch.compare.rework_cell", { tasks: s.reworkTasks, count: s.reworkCount });
+  const rework = reworkCell(s);
   return (
     <>
       <span className="min-w-0">
@@ -166,16 +177,22 @@ function ModelCompareRow({ s }: { s: PrimaryModelSummary }) {
       </span>
       <span className="text-right text-label text-ink-2 tabular-nums">{s.tasks}</span>
       <span className="min-w-0 text-right text-label text-ink-2 tabular-nums" title={rateTitle}>
-        {rateLabel}
-        <span className="ml-1 text-submeta text-ink-3">{sample}</span>
-        {small && <span className="ml-1 text-submeta text-ink-3">{small}</span>}
+        <span className="font-medium">{rateLabel}</span>
+        <span className="ml-1 whitespace-nowrap text-submeta text-ink-3">{sample}</span>
+        {small && <span className="ml-1 whitespace-nowrap text-submeta text-ink-3">{small}</span>}
       </span>
-      <span className="min-w-0 truncate text-right text-label text-ink-2 tabular-nums" title={reworkText}>{reworkText}</span>
-      <span className="text-right text-label font-medium text-ink-2 tabular-nums">{formatTokens(s.netTokens)}</span>
-      <span className="text-right text-label text-ink-3 tabular-nums">
+      <span
+        className="whitespace-nowrap text-right text-label text-ink-2 tabular-nums"
+        title={`${rework.full} · ${t("dispatch.compare.rework_scope_tip")}`}
+        data-rework-cell
+      >
+        {rework.compact}
+      </span>
+      <span className="whitespace-nowrap text-right text-label font-medium text-ink-2 tabular-nums">{formatTokens(s.netTokens)}</span>
+      <span className="whitespace-nowrap text-right text-label text-ink-3 tabular-nums">
         {s.cacheHit === undefined ? t("dispatch.tasks.unknown") : `${Math.round(s.cacheHit * 100)}%`}
       </span>
-      <span className="text-right text-label text-ink-3 tabular-nums">{durationText(s.p50Seconds)}</span>
+      <span className="whitespace-nowrap text-right text-label text-ink-3 tabular-nums">{durationText(s.p50Seconds)}</span>
     </>
   );
 }
@@ -216,8 +233,10 @@ function ModelCompareBlock({ summaries, phone }: { summaries: PrimaryModelSummar
                     </dd>
                   </div>
                   <div className="flex min-w-0 items-baseline justify-between gap-1">
-                    <dt className="shrink-0 text-ink-3">{t("dispatch.compare.col_rework")}</dt>
-                    <dd className="truncate tabular-nums text-ink-2">{t("dispatch.compare.rework_cell", { tasks: s.reworkTasks, count: s.reworkCount })}</dd>
+                    <dt className="shrink-0 text-ink-3" title={t("dispatch.compare.rework_scope_tip")}>{t("dispatch.compare.col_rework")}</dt>
+                    <dd className="whitespace-nowrap tabular-nums text-ink-2" title={`${t("dispatch.compare.rework_cell", { tasks: s.reworkTasks, count: s.reworkCount })} · ${t("dispatch.compare.rework_scope_tip")}`}>
+                      {reworkCell(s).compact}
+                    </dd>
                   </div>
                   <div className="flex min-w-0 items-baseline justify-between gap-1">
                     <dt className="shrink-0 text-ink-3">{t("dispatch.compare.col_cache")}</dt>
@@ -234,11 +253,12 @@ function ModelCompareBlock({ summaries, phone }: { summaries: PrimaryModelSummar
         </div>
       ) : (
         <div className="overflow-x-auto">
+          <div className="min-w-[640px]">
           <div className={cx(MODEL_COMPARE_GRID, "border-b border-line pb-1 text-submeta text-ink-3")} data-model-compare-head>
             <span className="truncate">{t("dispatch.compare.col_model")}</span>
             <span className="text-right">{t("dispatch.compare.col_tasks")}</span>
             <span className="text-right">{t("dispatch.compare.col_first_pass")}</span>
-            <span className="text-right">{t("dispatch.compare.col_rework")}</span>
+            <span className="text-right" title={t("dispatch.compare.rework_scope_tip")}>{t("dispatch.compare.col_rework")}</span>
             <span className="text-right">{t("dispatch.compare.col_net")}</span>
             <span className="text-right">{t("dispatch.compare.col_cache")}</span>
             <span className="text-right">{t("dispatch.compare.col_p50")}</span>
@@ -249,6 +269,7 @@ function ModelCompareBlock({ summaries, phone }: { summaries: PrimaryModelSummar
                 <ModelCompareRow s={s} />
               </div>
             ))}
+          </div>
           </div>
         </div>
       )}
@@ -497,13 +518,23 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   const [typeFilter, setTypeFilter] = useState<string>("all");
   const [listExpanded, setListExpanded] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [openTitle, setOpenTitle] = useState<string | null>(null);
+
+  const openTask = useCallback((task: OutcomeTask) => {
+    setOpenId(task.todoId);
+    setOpenTitle(task.title || null);
+  }, []);
+  const closeDetail = useCallback(() => {
+    setOpenId(null);
+    setOpenTitle(null);
+  }, []);
 
   // Switching window invalidates the open detail: its evidence belongs to the previous slice.
-  useEffect(() => { setOpenId(null); }, [days]);
+  useEffect(() => { setOpenId(null); setOpenTitle(null); }, [days]);
   // Any change to the query/filter set returns the list to its compact first page.
   useEffect(() => { setListExpanded(false); }, [days, nature, filter, typeFilter]);
   // Any reload clears the list data first; close a stale detail together with it.
-  useEffect(() => { if (!data) setOpenId(null); }, [data]);
+  useEffect(() => { if (!data) { setOpenId(null); setOpenTitle(null); } }, [data]);
 
   const allTasks = useMemo(() => {
     if (!data) return [];
@@ -712,7 +743,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
                 )}
                 <div className="divide-y divide-line">
                   {visibleDelivered.map((task) => (
-                    <OutcomeRow key={task.todoId} task={task} phone={phone} onOpen={(x) => setOpenId(x.todoId)} />
+                    <OutcomeRow key={task.todoId} task={task} phone={phone} onOpen={openTask} />
                   ))}
                 </div>
                 {visibleOpen.length > 0 && (
@@ -722,7 +753,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
                     </div>
                     <div className="divide-y divide-line">
                       {visibleOpen.map((task) => (
-                        <OutcomeRow key={task.todoId} task={task} phone={phone} onOpen={(x) => setOpenId(x.todoId)} />
+                        <OutcomeRow key={task.todoId} task={task} phone={phone} onOpen={openTask} />
                       ))}
                     </div>
                   </div>
@@ -755,9 +786,10 @@ export function TaskOutcomesSection({ range }: { range: number }) {
 
       <TaskDetailDialog
         taskId={openId}
+        title={openTitle ?? undefined}
         days={days}
         cutoffAt={data?.cutoffAt}
-        onClose={() => setOpenId(null)}
+        onClose={closeDetail}
       />
     </section>
   );

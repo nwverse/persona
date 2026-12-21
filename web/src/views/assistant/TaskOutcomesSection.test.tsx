@@ -19,6 +19,8 @@ const hub = vi.hoisted(() => ({
   forbidden: false,
   // Optional replacement payload for the outcomes list (nature interop tests).
   fixture: null as unknown,
+  // Optional replacement payload for the detail route (dialog regression tests).
+  detailFixture: null as unknown,
   // When armed, the next outcomes list call returns a promise the test resolves/rejects by hand.
   armed: false,
   gates: [] as Gate[],
@@ -32,7 +34,7 @@ vi.mock("../../lib/api", async (orig) => {
       hub.calls.push(path.split("?")[0]);
       if (path.startsWith("/usage/task-outcomes/detail")) {
         if (!hub.detail) return Promise.reject(new real.ApiError(404, "off", {}));
-        return Promise.resolve({ usage: DETAIL_FIXTURE });
+        return Promise.resolve({ usage: hub.detailFixture ?? DETAIL_FIXTURE });
       }
       if (path.startsWith("/usage/task-outcomes")) {
         if (hub.armed) {
@@ -198,6 +200,7 @@ beforeEach(() => {
   hub.armed = false;
   hub.gates = [];
   hub.fixture = null;
+  hub.detailFixture = null;
   placement.snapshot = enabledSnapshot();
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -352,6 +355,82 @@ describe("TaskOutcomesSection on", () => {
     expect(dlg).toContain("gemini-4-neon-xhigh");
     expect(dlg).toContain("r_safe_1");
     expect(dlg).toContain("质量返工");
+  });
+
+  it("fixes dialog title, 1-indexed ordinal, shard retention, duration label, legend and enums", async () => {
+    const manyShards = Array.from({ length: 269 }, (_, i) => ({
+      request_id: "",
+      source: "usage_session_shard",
+      started_at: `2026-12-20T07:${String(33 + Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`,
+      tokens: { input: 10 + i },
+    }));
+    hub.detailFixture = {
+      todo_id: "t_1",
+      task: {
+        ...OUTCOMES_FIXTURE.tasks[0],
+        active_duration_seconds: null,
+        estimated_cost: null,
+        task_type: "unknown",
+        project_name: null,
+        project_key: null,
+        models: [{ reported_model: "seed-serving-dev", requested_model: null, served_model: null, evidence: "missing" }],
+      },
+      attempts: [{
+        attempt_id: "a_2", ordinal: 2, phase: "initial", started_at: "2026-12-20T07:33:41Z",
+        requested: { model: null, effort: null },
+        served: { model: null, evidence: "missing" },
+        tokens: { cache_read: 90000, cache_write: 2000, output: 4000, input: 12000 },
+      }],
+      requests: manyShards,
+      events: [
+        { at: "2026-12-20T07:40:00Z", kind: "decision", detail: { verdict: "accepted" } },
+        { at: "2026-12-20T07:41:00Z", kind: "quality_rework", detail: {} },
+      ],
+      advice: [],
+    };
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-task-row=t_1]")!.click());
+    await vi.waitFor(() => expect(document.querySelector("[role=dialog] [data-task-detail]")).not.toBeNull());
+    const dlg = document.querySelector("[role=dialog]")!;
+    const text = dlg.textContent ?? "";
+    // Title comes from the clicked row task title (the Dialog h2), not the generic "Task detail".
+    expect(dlg.querySelector("h2")?.textContent).toBe("Complex architecture task");
+    // ordinal is used as-is: hub ordinal 2 must render "第 2 次执行", never "第 3 次执行".
+    expect(text).toContain("第 2 次执行");
+    expect(text).not.toContain("第 3 次执行");
+    // Raw UTC is localized to the test machine's wall clock (zone-independent expectation);
+    // the full ISO stays in the tooltip.
+    const when = new Date("2026-12-20T07:33:41Z");
+    const pp = (n: number) => String(n).padStart(2, "0");
+    const expectedStamp = `${pp(when.getMonth() + 1)}-${pp(when.getDate())} ${pp(when.getHours())}:${pp(when.getMinutes())}`;
+    expect(text).toContain(expectedStamp);
+    expect(dlg.querySelector('[title="2026-12-20T07:33:41Z"]')).not.toBeNull();
+    // 269 empty-id shards are retained but only 10 rows render, with a plain-text note.
+    expect(dlg.querySelectorAll("[data-shard='1']").length).toBe(10);
+    expect(text).toContain("共 269 条归因分片");
+    expect(text).toContain("仅展示前 10 条");
+    // Null active duration falls back to wall-clock with an honest label.
+    expect(text).toContain("总用时（含等待）");
+    expect(text).not.toContain("用时（扣除等待）");
+    // Null cost is not pushed into the header strip (neither label nor the unverifiable word).
+    expect(text).not.toContain("可核账费用");
+    expect(text).not.toContain("费用不可核账");
+    // Unknown type/project render quiet em dashes, not repeated "未知".
+    expect(text).toContain("—");
+    // Reported model is shown separately from the missing server receipt.
+    expect(text).toContain("上报模型");
+    expect(text).toContain("seed-serving-dev");
+    expect(text).toContain("缺回执");
+    // Token legend with the four Chinese color names.
+    expect(dlg.querySelector("[data-token-legend]")?.textContent).toContain("缓存读");
+    expect(dlg.querySelector("[data-token-legend]")?.textContent).toContain("新输入");
+    // Enum/event translation: decision event + accepted verdict + initial phase.
+    expect(text).toContain("决定");
+    expect(text).toContain("已验收");
+    expect(text).toContain("首次执行");
+    // No misleading external glyph on the read-only task path.
+    expect(dlg.querySelector("[data-open-task-path] svg")).toBeNull();
   });
 
   it("filters to drills and open tasks", async () => {
@@ -716,7 +795,11 @@ describe("TaskOutcomesSection primary-model comparison", () => {
     expect(alpha).toContain("50%"); // 1/2 first pass
     expect(alpha).toContain("1 / 2"); // numerator / denominator
     expect(alpha).toContain("样本过少"); // judged 2 < 5
-    expect(alpha).toContain("1 个任务 / 3 次"); // rework aggregation
+    expect(alpha).toContain("1 单 · 3 次"); // compact rework aggregation
+    // The full wording and quality-only scope live in the cell tooltip, never truncated in the cell.
+    const reworkCell = rows[1].querySelector("[data-rework-cell]");
+    expect(reworkCell?.getAttribute("title")).toContain("1 个任务 / 3 次");
+    expect(reworkCell?.getAttribute("title")).toContain("质量返工");
     expect(alpha).toContain("400"); // net 100 + 300 (formatted compact)
     const beta = rows[0].textContent ?? "";
     expect(beta).toContain("9K"); // net

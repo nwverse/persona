@@ -382,3 +382,38 @@ export function costText(task: OutcomeTask): string {
     return `${task.estimatedCost} ${currency}`;
   }
 }
+
+/**
+ * Compact local wall-clock stamp for a UTC ISO string, e.g. `12-20 15:33`. The full ISO stays in the
+ * element's title. Invalid/empty input yields null so callers render nothing rather than "Invalid Date".
+ */
+export function localStamp(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/**
+ * Human label for the small set of internal phase/status/event enums that leaked raw into the dialog.
+ * Known values map to trilingual keys; anything unknown is returned verbatim (never a guessed name).
+ */
+const ENUM_LABEL_KEYS: Record<string, string> = {
+  first: "dispatch.enum.first",
+  initial: "dispatch.enum.initial",
+  parked: "dispatch.enum.parked",
+  needs_user: "dispatch.enum.needs_user",
+  accepted: "dispatch.enum.accepted",
+  rework: "dispatch.enum.rework",
+  cancelled: "dispatch.enum.cancelled",
+  canceled: "dispatch.enum.cancelled",
+};
+
+export function dispatchEnumLabel(value: string | null | undefined): string {
+  if (!value) return "";
+  const key = ENUM_LABEL_KEYS[value];
+  if (!key) return value;
+  const label = t(key);
+  return label === key ? value : label;
+}

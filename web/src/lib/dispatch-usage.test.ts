@@ -194,6 +194,39 @@ describe("decodeDetail", () => {
     expect(decodeDetail({ todo_id: "t_old" }).advice).toEqual([]);
   });
 
+  it("keeps empty-request-id attribution shards with stable read-only keys instead of dropping them", () => {
+    const d = decodeDetail({
+      todo_id: "t_shard",
+      requests: [
+        { request_id: "", source: "usage_session_shard", started_at: "2026-12-20T07:33:41Z", tokens: { input: 10 } },
+        { source: "usage_session_shard", started_at: "2026-12-20T07:34:41Z", tokens: { input: 20 } },
+        { request_id: "r_real", source: "relay_log", tokens: { input: 30 } },
+      ],
+    });
+    expect(d.requests).toHaveLength(3);
+    expect(d.requests[0].requestId).toBe("shard:usage_session_shard:2026-12-20T07:33:41Z:0");
+    expect(d.requests[1].requestId).toBe("shard:usage_session_shard:2026-12-20T07:34:41Z:1");
+    expect(d.requests[2].requestId).toBe("r_real");
+  });
+
+  it("uses the hub 1-indexed ordinal as-is and only positional-falls-back a missing ordinal", () => {
+    const d = decodeDetail({
+      todo_id: "t_ord",
+      attempts: [
+        { attempt_id: "a_first", ordinal: 1 },
+        { ordinal: 2 },
+        { attempt_id: "a_none" },
+        {},
+      ],
+    });
+    expect(d.attempts[0].ordinal).toBe(1);
+    expect(d.attempts[1].attemptId).toBe("#2");
+    // An explicit attempt_id stays the stable key even without ordinal (the view renders it verbatim).
+    expect(d.attempts[2].attemptId).toBe("a_none");
+    // With neither id nor ordinal, the positional fallback is 1-based, never ordinal+1.
+    expect(d.attempts[3].attemptId).toBe("#4");
+  });
+
   it("decodes only the safe event detail keys while preserving the raw record", () => {
     const d = decodeDetail({
       todo_id: "t_ev",

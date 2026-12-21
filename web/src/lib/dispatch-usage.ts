@@ -506,12 +506,14 @@ export interface TaskOutcomeEvent {
   safeDetail: TaskEventDetail;
 }
 
-function decodeAttempt(v: unknown): TaskAttempt | null {
+function decodeAttempt(v: unknown, index: number): TaskAttempt | null {
   const o = obj(v);
   if (!o) return null;
   const ordinal = int(o.ordinal);
-  const attemptId = str(o.attempt_id) ?? (ordinal !== null ? `#${ordinal + 1}` : null);
-  if (!attemptId) return null;
+  // The hub ordinal is 1-indexed (1, 2, ...). Only a missing/zero ordinal falls back to the
+  // positional 1-based label; the wire value itself is never shifted again by the view.
+  const displayOrdinal = ordinal !== null && ordinal >= 1 ? ordinal : index + 1;
+  const attemptId = str(o.attempt_id) ?? `#${displayOrdinal}`;
   const req = obj(o.requested);
   const served = obj(o.served);
   const machine = obj(o.machine);
@@ -536,21 +538,27 @@ function decodeAttempt(v: unknown): TaskAttempt | null {
   };
 }
 
-function decodeRequest(v: unknown): TaskRequestEvidence | null {
+function decodeRequest(v: unknown, index: number): TaskRequestEvidence | null {
   const o = obj(v);
-  if (!o || !str(o.request_id)) return null;
+  if (!o) return null;
   const cache = obj(o.cache);
   const machine = obj(o.machine);
   const ordinal = int(o.attempt_ordinal);
+  const source = str(o.source);
+  const startedAt = str(o.started_at);
+  // Attribution shards (usage_session_shard) legitimately carry an empty request_id. Dropping
+  // them here discarded hundreds of real attributed slices. Give each such read-only row a stable
+  // non-empty key derived from its source/time/position; a real request_id always wins.
+  const requestId = str(o.request_id) ?? `shard:${source ?? "unknown"}:${startedAt ?? "unknown"}:${index}`;
   return {
-    requestId: str(o.request_id) as string,
-    source: str(o.source),
+    requestId,
+    source,
     machineId: str(o.machine_id) ?? (machine ? str(machine.id) : null),
     sessionId: str(o.session_id),
     attemptId: str(o.attempt_id),
     attemptOrdinal: ordinal,
     actionKey: str(o.action_key),
-    startedAt: str(o.started_at),
+    startedAt,
     endedAt: str(o.ended_at),
     tokens: decodeTokens(o.tokens),
     cache: cache ? {
@@ -612,8 +620,8 @@ export function decodeDetail(raw: unknown): TaskDetailResponse {
     todoId: str(o.todo_id) ?? "",
     cutoffAt: str(o.cutoff_at),
     task: decodeTask(o.task),
-    attempts: Array.isArray(o.attempts) ? o.attempts.map(decodeAttempt).filter((x): x is TaskAttempt => x !== null) : [],
-    requests: Array.isArray(o.requests) ? o.requests.map(decodeRequest).filter((x): x is TaskRequestEvidence => x !== null) : [],
+    attempts: Array.isArray(o.attempts) ? o.attempts.map((v, i) => decodeAttempt(v, i)).filter((x): x is TaskAttempt => x !== null) : [],
+    requests: Array.isArray(o.requests) ? o.requests.map((v, i) => decodeRequest(v, i)).filter((x): x is TaskRequestEvidence => x !== null) : [],
     events: Array.isArray(o.events) ? o.events.map(decodeEvent).filter((x): x is TaskOutcomeEvent => x !== null) : [],
     advice: Array.isArray(o.advice) ? o.advice.map(decodeAdvice).filter((x): x is DispatchAdvice => x !== null) : [],
     missingFields: decodeMissing(o.missing_fields),
