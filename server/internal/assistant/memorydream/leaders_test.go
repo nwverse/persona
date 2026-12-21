@@ -3,6 +3,7 @@ package memorydream
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -74,6 +75,69 @@ func TestSelectDreamLeadersFiltersAndCaps(t *testing.T) {
 	}
 	if got[0].session != "online-a" || got[1].session != "online-b" {
 		t.Fatalf("unexpected selection order: %+v", got)
+	}
+}
+
+func TestLeaderLiveSessionSpaceGateFailClosed(t *testing.T) {
+	if !leaderLiveSessionAllowed(proto.Session{SessionID: "dir-1", Space: ""}, true) {
+		t.Fatal("regular-space known row must be allowed")
+	}
+	cases := map[string]struct {
+		row proto.Session
+		ok  bool
+	}{
+		"unknown row":    {proto.Session{}, false},
+		"health space":   {proto.Session{SessionID: "h", Space: "health"}, true},
+		"other space":    {proto.Session{SessionID: "sp", Space: "project-x"}, true},
+		"health via cwd": {proto.Session{SessionID: "h2", Cwd: "/home/u/.persona/health"}, true},
+	}
+	for name, tc := range cases {
+		if leaderLiveSessionAllowed(tc.row, tc.ok) {
+			t.Fatalf("%s must be excluded fail closed", name)
+		}
+	}
+}
+
+func TestPickLeaderPassesDoesNotLetSkippedSeatsConsumeCap(t *testing.T) {
+	targets := []dreamLeaderTarget{
+		{session: "caught-up-1"}, // probe false: due? no / no new input
+		{session: "caught-up-2"}, // probe false
+		{session: "due-1"},
+		{session: "due-2"},
+		{session: "due-3"}, // beyond cap
+	}
+	probe := func(in dreamLeaderTarget) bool {
+		return strings.HasPrefix(in.session, "due-")
+	}
+	got := pickLeaderPasses(targets, maxLeaderDreamPasses, probe)
+	if len(got) != maxLeaderDreamPasses {
+		t.Fatalf("got %d passes, want cap %d: %+v", len(got), maxLeaderDreamPasses, got)
+	}
+	if got[0].session != "due-1" || got[1].session != "due-2" {
+		t.Fatalf("skipped heads must not consume cap; got %+v", got)
+	}
+}
+
+func TestRecoveryResumeOnlyKeepsLeaderWritesFull(t *testing.T) {
+	// A fresh leader run whose session differs from main must not be forced into resume-only by the main-drift
+	// condition; other safety triggers still apply.
+	if recoveryResumeOnly(false, true, false, false, true) {
+		t.Fatal("leader scope with binding-main drift must not be resume-only")
+	}
+	if !recoveryResumeOnly(false, true, false, false, false) {
+		t.Fatal("main-chat drift must still force resume-only")
+	}
+	for name, got := range map[string]bool{
+		"aged":         recoveryResumeOnly(true, false, false, false, true),
+		"cannotCommit": recoveryResumeOnly(false, false, true, false, true),
+		"busy":         recoveryResumeOnly(false, false, false, true, true),
+	} {
+		if !got {
+			t.Fatalf("%s must force resume-only", name)
+		}
+	}
+	if recoveryResumeOnly(false, false, false, false, true) {
+		t.Fatal("fresh committable leader run should apply in full")
 	}
 }
 
