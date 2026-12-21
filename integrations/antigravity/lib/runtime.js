@@ -114,10 +114,9 @@ function resolveChannel(raw, { markLatest = true, probe = false } = {}) {
     } else {
       assertProfileOwner(undefined, spec);
     }
-    if (!probe) {
-      profileDirs.set(spec.id, dir);
-      if (markLatest || !profileSpecs.has(spec.id)) profileSpecs.set(spec.id, spec);
-    }
+    if (probe) return spec;
+    profileDirs.set(spec.id, dir);
+    if (markLatest || !profileSpecs.has(spec.id)) profileSpecs.set(spec.id, spec);
   }
   if (!probe && spec.env?.GEMINI_API_KEY) log.addSecret?.(spec.env.GEMINI_API_KEY);
   return spec;
@@ -4719,100 +4718,83 @@ const token=isAsst||guest?void 0:a2aTokens.has(pid)?a2aTokens.get(pid):await rt.
     quotaRefreshed = !!usageWindowsSample && !usageWindowsError && Date.now() - Date.parse(usageWindowsSample.sampled_at) < 3e4;
   }
 }const verdict=compat&&await Promise.race([compat.verdict(acp),delay(Math.min(remaining(),options.compatCheckWaitMs??25e3))]);if(verdict&&!verdict.ok)throw incompatibleError(verdict);const session=await acp.call("session/new",{cwd:params.cwd,mcpServers:[]},remaining());if(rawId=session.sessionId,!rawId)throw new Error("Antigravity returned no check session");claimIndexedSession(rawId,spec);archived.add(rawId);if(CONVERSATION_ID.test(rawId))try{personaSessionStore.write(rawId,{created_at:Date.now(),cwd:params.cwd,assistant:!1,deferred:!1,awaiting_first_message:!1,closed:!0,...profileIdOf(spec.id)?{channel:{id:spec.id,auth_mode:spec.authMode,rev:spec.rev}}:{}})}catch{}const probe={text:""};checkTurns.set(rawId,probe),observeAvailableModes(void 0,session),session.models?.availableModels&&publishSessionModels(acp,session.models.availableModels);const explicitModel=typeof params.model=="string"&&!!params.model.trim();let model;if(explicitModel)model=configuredModel(params.model,spec);else model=resolveSettingsModel(acp,spec,rawId).model;checkedModel=(explicitModel||findModelEntry(sessionModelEntries(acp,spec),model)?model:void 0)||session.models?.currentModelId||acp.loadedSessions.get(rawId)?.acpModel;if(model){const apply=value=>setNativeModel(acp,rawId,value,remaining());if(explicitModel)await apply(model);else model=await applySettingsModel(acp,rawId,model,apply);checkedModel=model||session.models?.currentModelId||acp.loadedSessions.get(rawId)?.acpModel}const checkModes=session.modes?.availableModes;(!Array.isArray(checkModes)||checkModes.some(mode=>mode?.id==="default"))&&await acp.setMode(rawId,"default",remaining());const result=await acp.call("session/prompt",{sessionId:rawId,prompt:[{type:"text",text:params.prompt}]},remaining());if(result?.stopReason!=="end_turn")throw new Error(`Antigravity availability check ended with ${result?.stopReason||"no stop reason"}`);if(!probe.text.trim())throw new Error("Antigravity availability check returned no answer");return{ok:!0,agent:RUNTIME,model:model||session.models?.currentModelId||acp.loadedSessions.get(rawId)?.acpModel,answer:probe.text.trim().slice(0,400),millis:Date.now()-started}}finally{if(rawId){checkTurns.delete(rawId),sessionModels.delete(rawId),explicitModels.delete(rawId),sessionWindows.delete(rawId),sessionModes.delete(rawId);try{await acp.cancel(rawId,"availability_check")}catch{}try{await acp.closeSession(rawId,{noSpawn:!0})}catch{}}}})}).finally(()=>cleanupAbortedSharedAcp(acp).catch(()=>{}));return params.refresh_quota?work.then(result=>({...result,quota_refreshed:quotaRefreshed}),error=>({ok:!1,agent:RUNTIME,model:checkedModel,error:redactLog(value=>value)(error?.message||String(error)),quota_refreshed:quotaRefreshed})):work}function fallbackRefusedAuto(acp,rawId){if(acp?.inbox||isInboxSession(rawId)||acp?.guest||isGuestSession(rawId)){sessionModes.set(rawId,{...readStoredMode(rawId),nativeMode:"default",mode:"default",requestedMode:"default",autoRequested:!1,autoRefused:!0,applyingAuto:!1}),persistSessionMode(rawId),rt.sessionsChanged();return Promise.resolve()}const existing=autoFallbacks.get(rawId);if(existing)return existing;const work=(async()=>{try{const target=personaModeToAgy("bypassPermissions"),res=await acp.setMode(rawId,target);sessionConfiguration(acp,rawId,res);const ld=acp.loadedSessions.get(rawId);ld&&(ld.appliedMode=target),sessionModes.set(rawId,{...readStoredMode(rawId),nativeMode:target,mode:"bypassPermissions",requestedMode:"bypassPermissions",autoRequested:!1,autoRefused:!0,applyingAuto:!1}),persistSessionMode(rawId),rememberAutoRefusalNotice(rawId)}catch(error){throw sessionModes.set(rawId,{...readStoredMode(rawId),mode:"default",requestedMode:"default",autoRequested:!1,autoRefused:!0,applyingAuto:!1}),error}finally{autoFallbacks.delete(rawId),rt.sessionsChanged()}})();return autoFallbacks.set(rawId,work),work}function pendingForkApply(rawId,model,effort){const pending=forkOptions.get(rawId);if(!pending)return{model,effort,hadFork:!1,implicitModel:!1,implicitEffort:!1};const targetModel=model||pending.model,variantDefault=targetModel?catalog.find(entry=>entry.id===targetModel)?.default_effort:void 0,rawEffort=!effort&&!model&&pending.effort&&(!targetModel||variantDefault!==pending.effort)&&(catalog.length>0||pending.explicitEffort||!targetModel||!targetModel.endsWith(`-${pending.effort}`))?pending.effort:void 0;return{model:targetModel,effort:effort||rawEffort,hadFork:!0,implicitModel:!model&&!!pending.model&&!pending.explicitModel,implicitEffort:!effort&&!!rawEffort&&!pending.explicitEffort}}function dropStoredEffort(rawId){const cur=readStoredMode(rawId);if(cur?.effort){const{effort:_drop,...rest}=cur;Object.keys(rest).length?sessionModes.set(rawId,rest):sessionModes.delete(rawId)}}function recoverForkOption(rawId,err){const fi=err?._fork;if(!fi||err.resourceError)return"";const isModelReject=err.optionStage==="model"&&fi.implicitModel&&(err.unknownModel||typeof err.code=="number"),isEffortReject=err.optionStage==="effort"&&fi.implicitEffort&&typeof err.code=="number";if(!isModelReject&&!isEffortReject)return"";const pending=forkOptions.get(rawId);if(isModelReject)pending?.explicitEffort&&pending.effort?forkOptions.set(rawId,{effort:pending.effort,explicitEffort:!0}):(forkOptions.delete(rawId),dropStoredEffort(rawId)),sessionModels.get(rawId)===fi.model&&sessionModels.delete(rawId),explicitModels.get(rawId)===fi.model&&(explicitModels.delete(rawId),writePrivate(brainDirOf(rawId),SESSION_MODEL,""));else{forkOptions.delete(rawId);const activeDefault=catalog.find(entry=>entry.id===sessionModels.get(rawId))?.default_effort;activeDefault?sessionModes.set(rawId,{...readStoredMode(rawId),effort:activeDefault}):dropStoredEffort(rawId)}return log(`agy fork inherited ${err.optionStage} rejected for ${rawId}; falling back`),err.optionStage}
-function roleModelID(entries, value) {
-  const raw = typeof value === "string" ? value.trim() : "";
-  return findModelEntry(entries, raw)?.id || raw;
-}
+const roleText = value => typeof value === "string" ? value.trim() : "";
+const roleModelID = (entries, value) => findModelEntry(entries, value)?.id || roleText(value);
 function validateOrchestratorParam(orchestrator, entries = []) {
-  const planner = typeof orchestrator?.planner === "string" ? orchestrator.planner.trim() : "";
-  const executor = typeof orchestrator?.executor === "string" ? orchestrator.executor.trim() : "";
-  for (const [role, value] of Object.entries({ planner, executor })) {
-    if (value && (isOrchestratorModel(value) || isOrchestratorModel(roleModelID(entries, value)))) {
-      throw new RpcError(`Orchestrator ${role} cannot be an Orchestrator model (${value})`, "invalid_orchestrator_model", { delivered: "none", retryable: false });
+  const roles = { planner: roleText(orchestrator?.planner), executor: roleText(orchestrator?.executor) };
+  for (const [role, value] of Object.entries(roles)) {
+    if (isOrchestratorModel(value) || isOrchestratorModel(roleModelID(entries, value))) {
+      throw new RpcError(`${role} cannot be an Orchestrator model`, "invalid_orchestrator_model", { delivered: "none", retryable: false });
     }
   }
-  return { planner, executor };
+  return roles;
 }
 
-function unsupportedOrchestrator(message) {
-  return new RpcError(message, "orchestrator_override_unsupported", { delivered: "none", retryable: false });
+function unsupportedOrchestrator() {
+  throw new RpcError("ACP does not support per-session Orchestrator overrides for this selection.", "orchestrator_override_unsupported", { delivered: "none", retryable: false });
+}
+function checkRole(entries, value, actual) {
+  if (roleModelID(entries, value).toLowerCase() !== roleModelID(entries, actual).toLowerCase()) unsupportedOrchestrator();
 }
 
 // ACP select options can be flat or grouped. Only a complete list is decisive.
 // Interpret display names the same way as settings, but send the advertised value.
-function roleOptionValue(option, entries, requested) {
-  if (!Array.isArray(option.options) || !option.options.length) return requested;
-  const choices = option.options.flatMap(item => Array.isArray(item?.options) ? item.options : [item]);
-  const models = choices.map(item => typeof item === "string" ? { id: item } : { id: item?.value, name: item?.name });
-  if (!models.length || models.some(item => typeof item.id !== "string" || !item.id.trim())) return requested;
-  const id = roleModelID(entries, requested);
-  const selected = findModelEntry(models, id) || findModelEntry(models, requested);
-  if (selected) return selected.id;
-  throw unsupportedOrchestrator("Antigravity does not offer this Orchestrator role model. Use a model available to this account.");
+function roleOptionValue({ options }, entries, value) {
+  if (!Array.isArray(options)) return value;
+  const models = options.flatMap(o => Array.isArray(o?.options) ? o.options : [o])
+    .map(o => typeof o === "string" ? { id: o } : { id: o?.value, name: o?.name });
+  if (!models.length || models.some(o => !roleText(o.id))) return value;
+  return findModelEntry(models, roleModelID(entries, value))?.id || findModelEntry(models, value)?.id || unsupportedOrchestrator();
 }
 
 // A worker may expose just one role. Check all remaining roles against that worker's
 // settings before writing either option, and never substitute an unrequested role.
-function orchestratorPlan(acp, rawId, orchestrator) {
-  const entries = sessionModelEntries(acp, acp.channelSpec);
-  const roles = validateOrchestratorParam(orchestrator, entries);
-  const loaded = acp.loadedSessions.get(rawId);
-  const options = loaded?.configOptions ?? [];
-  const changes = [];
+function orchestratorPlan(acp, loaded, roles) {
+  const entries = sessionModelEntries(acp, acp.channelSpec), changes = [];
   let settings;
-  for (const [role, value] of Object.entries(roles)) {
+  for (const [role, value] of Object.entries(validateOrchestratorParam(roles, entries))) {
     if (!value) continue;
-    const option = options.find(o => [`orchestrator.${role}`, role, `orchestrator_${role}`].includes(o?.id));
+    const option = loaded?.configOptions?.find(o => [`orchestrator.${role}`, role, `orchestrator_${role}`].includes(o?.id));
     if (option && !option.readOnly && !option.disabled) {
       const selected = loaded.configOptionsSeq === loaded.opSeq ? roleOptionValue(option, entries, value) : value;
       changes.push({ id: option.id, value: selected, previous: option.currentValue });
       continue;
     }
-    const path = acp.inboxSettingsPath || join(acp.env?.ANTIGRAVITY_CLI_CONFIG_DIR || agyDir, "settings.json");
-    settings ??= readAgySettings(path);
-    const configured = roleModelID(entries, option?.currentValue ?? settings.orchestrator?.[role]);
-    if (!configured || roleModelID(entries, value).toLowerCase() !== configured.toLowerCase()) {
-      throw unsupportedOrchestrator("Antigravity ACP does not support per-session Orchestrator Planner/Executor overrides. Use the default roles or change this account's Antigravity settings.");
-    }
+    settings ??= readAgySettings(acp.inboxSettingsPath || join(acp.env?.ANTIGRAVITY_CLI_CONFIG_DIR || agyDir, "settings.json"));
+    checkRole(entries, value, option?.currentValue ?? settings.orchestrator?.[role]);
   }
   return changes;
 }
 
 // Probes and busy sends may consult this exact loaded session only. A different
 // worker, account or model can expose different options. Never spawn or prompt.
-function checkLoadedOrchestrator(params, forQueue = false) {
-  if (!params.session_id || !params.orchestrator) return false;
+function checkOrchestrator({ session_id, model, channel, orchestrator }, forQueue) {
+  const result = { ok: true, agent: RUNTIME, orchestrator_checked: false };
   let rawId;
-  try { rawId = ownedId(params.session_id); } catch { return false; }
-  const acp = acpOf(rawId), loaded = acp?.loadedSessions.get(rawId);
-  if (!loaded?.loadedAt || loaded.inspectOnly || !acp.proc || !acp.ready || acp.closed || acp.recycling ||
-      staleReason(acp) || acpPool.isAuthSuperseded(acp)) return false;
+  try { rawId = ownedId(session_id); } catch { return result; }
+  const acp = acpOf(rawId);
+  if (!acp?.isSessionLoaded(rawId) || !acp.proc || !acp.ready || acp.closed || acp.recycling ||
+      staleReason(acp) || acpPool.isAuthSuperseded(acp)) return result;
   // A resume may omit configOptions. Previously advertised controls remain
   // usable on this worker, but cannot prove a new selection is unsupported.
-  if (!Array.isArray(loaded.configOptions) || loaded.configOptionsSeq !== loaded.opSeq) return false;
-  const channel = params.channel ? resolveChannel(params.channel, { probe: true }) :
-    forQueue ? acp.channelSpec : defaultChannel;
-  if (channel?.key !== acp.channelSpec.key) return false;
-  const current = loaded.appliedModel || loaded.acpModel || sessionModels.get(rawId);
-  if (params.model && params.model !== current) return false;
-  orchestratorPlan(acp, rawId, params.orchestrator);
-  return true;
-}
-function checkOrchestrator(params) {
-  return { ok: true, agent: RUNTIME, orchestrator_checked: checkLoadedOrchestrator(params) };
+  const loaded = acp.loadedSessions.get(rawId);
+  if (!orchestrator || !loaded.configOptions || loaded.configOptionsSeq !== loaded.opSeq) return result;
+  if (model && model !== (loaded.appliedModel || loaded.acpModel || sessionModels.get(rawId))) return result;
+  const spec = channel ? resolveChannel(channel, { probe: true }) : forQueue ? acp.channelSpec : defaultChannel;
+  if (spec?.key !== acp.channelSpec.key) return result;
+  orchestratorPlan(acp, loaded, orchestrator);
+  result.orchestrator_checked = true;
+  return result;
 }
 
 async function applyOrVerifyOrchestrator(acp, rawId, orchestrator, opts) {
   // Always recheck roles delegated to settings.json, even on a warm worker.
-  const changes = orchestratorPlan(acp, rawId, orchestrator);
+  const loaded = acp.loadedSessions.get(rawId), changes = orchestratorPlan(acp, loaded, orchestrator);
   if (!changes.length) return false;
-  const loaded = acp.loadedSessions.get(rawId);
   const key = JSON.stringify(changes.map(({ id, value }) => [id, value]));
-  if (loaded?.appliedOrch === key) return false;
-  if (loaded) loaded.appliedOrch = undefined;
+  if (loaded.appliedOrch === key) return false;
+  loaded.appliedOrch = undefined;
   const applied = [], worker = acp.proc;
-  const canRestore = () => loaded && acp.proc === worker && acp.isSessionLoaded(rawId) &&
-    acp.loadedSessions.get(rawId)?.opSeq === loaded.opSeq;
   try {
     for (const change of changes) {
       const result = await acp.setConfigOption(rawId, change.id, change.value, opts);
@@ -4820,29 +4802,25 @@ async function applyOrVerifyOrchestrator(acp, rawId, orchestrator, opts) {
       sessionConfiguration(acp, rawId, result);
       // Some workers return success but keep (or reset) a role. Only a
       // contradictory reported value proves this, never an omitted field.
-      if (Array.isArray(result?.configOptions)) {
-        const entries = sessionModelEntries(acp, acp.channelSpec);
-        for (const { id, value } of applied) {
-          const current = result.configOptions.find(option => option?.id === id);
-          if (typeof current?.currentValue !== "string" || !current.currentValue.trim()) continue;
-          const actual = roleOptionValue(current, entries, current.currentValue);
-          if (roleModelID(entries, actual).toLowerCase() !== roleModelID(entries, value).toLowerCase()) {
-            throw unsupportedOrchestrator("Antigravity did not apply the selected Orchestrator role. Check the account's model settings.");
-          }
-        }
+      if (!Array.isArray(result?.configOptions)) continue;
+      const entries = sessionModelEntries(acp, acp.channelSpec);
+      for (const { id, value } of applied) {
+        const option = result.configOptions.find(o => o?.id === id);
+        if (roleText(option?.currentValue)) checkRole(entries, value, roleOptionValue(option, entries, option.currentValue));
       }
     }
   } catch (err) {
     // ACP updates one option per call. Restore acknowledged writes in reverse
     // order where the worker supplied the old value. Never cache a partial set.
     for (const { id, previous } of applied.reverse()) {
-      if (previous == null || !canRestore()) continue;
+      if (acp.proc !== worker || !acp.isSessionLoaded(rawId) || acp.loadedSessions.get(rawId)?.opSeq !== loaded.opSeq) break;
+      if (previous == null) continue;
       try { sessionConfiguration(acp, rawId, await acp.setConfigOption(rawId, id, previous)); }
-      catch { log("agy could not restore an Orchestrator option"); }
+      catch { log("agy role rollback failed"); }
     }
     throw err;
   }
-  if (loaded) loaded.appliedOrch = key;
+  loaded.appliedOrch = key;
   return true;
 }
 async function applyModel(acp,rawId,model,clearEffort=!1,persist=!0,opts){const prevModel=sessionModels.get(rawId),loaded=acp.loadedSessions.get(rawId);if(loaded?.appliedModel===model&&prevModel===model){persist&&explicitModels.get(rawId)!==model&&(explicitModels.set(rawId,model),persistSessionModel(rawId));return!1}try{
@@ -5001,7 +4979,7 @@ async function sendTurn(params, preserveLatest = false, policyFollowUpCount = 0)
     }
     // A queued receipt hands ownership to this companion. Refuse known mismatches
     // before a journal entry, steer, or interruption, but only after deduplication.
-    if (params.orchestrator) checkLoadedOrchestrator(params, true);
+    if (params.orchestrator) checkOrchestrator(params, true);
     if (runner?.turn) runner.turn.hasLaterInput = true;
     entry.envSeq && noteEnv(runner?.acp || assistantAcps.get(rawId), params.env, entry.envSeq);
     if (runner && !waiting && !release && (params.steer === true || runner.turn?.compactionContinued) &&
