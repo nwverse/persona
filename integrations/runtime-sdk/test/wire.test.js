@@ -376,3 +376,99 @@ test('positive fractional timeouts expire and cancel while zero keeps waiting', 
   assert.equal(await result, 'ok')
   assert.equal(peer.pending.size, 0)
 })
+
+test('duplicate inbound request ID aborts the superseded handler and suppresses its stale reply', async (t) => {
+  const sock = fakeSocket()
+  let releaseFirst
+  let releaseSecond
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve })
+  const secondGate = new Promise((resolve) => { releaseSecond = resolve })
+  let firstAborted = false
+  let firstReason
+  let secondAborted = false
+
+  const peer = new Peer(sock, {
+    onRequest: async (method, _params, signal) => {
+      if (method === 'first') {
+        signal.addEventListener('abort', () => {
+          firstAborted = true
+          firstReason = signal.reason
+        }, { once: true })
+        await firstGate
+        return 'from-first'
+      }
+      signal.addEventListener('abort', () => { secondAborted = true }, { once: true })
+      await secondGate
+      return 'from-second'
+    },
+  })
+  t.after(() => {
+    releaseFirst()
+    releaseSecond()
+    peer.close()
+  })
+
+  sock.emit('data', JSON.stringify({ id: 'dup-1', method: 'first', params: {} }) + '\n')
+  sock.emit('data', JSON.stringify({ id: 'dup-1', method: 'second', params: {} }) + '\n')
+
+  assert.equal(firstAborted, true, 'superseded request signal must be aborted immediately')
+  assert.ok(firstReason instanceof RpcError && firstReason.code === 'cancelled')
+  assert.equal(secondAborted, false)
+
+  // Let the superseded first handler settle before the replacement finishes.
+  releaseFirst()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(sock.written, [], 'superseded handler must not write a reply for the reused ID')
+  assert.equal(peer.running.size, 1)
+
+  releaseSecond()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(sock.written.length, 1)
+  assert.deepEqual(JSON.parse(sock.written[0]), { id: 'dup-1', result: 'from-second' })
+  assert.equal(peer.running.size, 0)
+})
+
+test('duplicate inbound request ID does not start replacement if superseded abort listener closes peer', async () => {
+  const sock = fakeSocket()
+  const started = []
+  let peer
+  peer = new Peer(sock, {
+    onRequest: async (method, _params, signal) => {
+      started.push(method)
+      if (method === 'first') {
+        signal.addEventListener('abort', () => peer.close(new Error('closed on supersede')), { once: true })
+        await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }))
+      }
+      return 'ok'
+    },
+  })
+
+  sock.emit('data', JSON.stringify({ id: 'dup-close', method: 'first', params: {} }) + '\n')
+  sock.emit('data', JSON.stringify({ id: 'dup-close', method: 'second', params: {} }) + '\n')
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.equal(peer.closed, true)
+  assert.deepEqual(started, ['first'])
+  assert.equal(peer.running.size, 0)
+})
+
+test('rpc.cancel aborts an in-flight inbound request with a numeric id', async (t) => {
+  const sock = fakeSocket()
+  let abortedReason
+  const peer = new Peer(sock, {
+    onRequest: (_method, _params, signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => {
+        abortedReason = signal.reason
+        reject(signal.reason)
+      }, { once: true })
+    }),
+  })
+  t.after(() => peer.close())
+
+  sock.emit('data', JSON.stringify({ id: 42, method: 'slow', params: {} }) + '\n')
+  sock.emit('data', JSON.stringify({ event: 'rpc.cancel', params: { id: 42 } }) + '\n')
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.ok(abortedReason instanceof RpcError && abortedReason.code === 'cancelled')
+  assert.equal(peer.running.size, 0)
+})
