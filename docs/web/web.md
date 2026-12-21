@@ -3450,13 +3450,16 @@ when a hello no longer says it. The first screen and the early catalogs carry no
   page loads (scripts, styles, images, media and others, each by its URL's template); user timing marks and measures;
   element timing; back/forward cache restores (`bfcacheMetricsIntegration`, a `trace_metric`; it sees only a restore,
   since the SDK starts after the first screen); a streamed response until its body is in. Release health sessions too.
-- **The link on spans** (`lib/sentry/net.ts`, #36371): each request span and each trace's root span carries the
+- **The link on spans** (`lib/sentry/net.ts`, #36371, #36508): each request span and each trace's root span carries the
   connection when it started (`network.online`, and where the browser has them `network.connection.type`,
   `effective_type`, `rtt`, `downlink` and `save_data`); each request span its sizes from the browser's resource timing
   (`http.response.size` on the wire, `http.response.body.size` as sent, gzipped when it was,
   `http.response.body.decoded_size`, `http.response_delivery_type`), since the SDK itself reads only `Content-Length`,
   which a gzipped answer lacks; and two response headers, `http.response.header.content_encoding` and
-  `http.response.header.x_request_id` (the server's own id for the request, the one its log lines carry).
+  `http.response.header.x_request_id` (the server's own id for the request, the one its log lines carry). A request
+  is matched to its entry by its URL without the query, which the SDK drops from `url.full` while the entry keeps it;
+  the SDK's own match is exact, so for a request with a query it finds no entry, and `net.ts` adds that request's
+  timings too (`http.request.*` and `network.protocol.*`, under the SDK's names).
 - **Failed requests and the browser's reports**: an API request the server answered with a 5xx becomes an event
   (`httpClientIntegration`) with its route template, method, status, response size and listed headers; the browser's
   own reports (deprecations, interventions, crashes; `reportingObserverIntegration`) become events too.
