@@ -17,30 +17,53 @@ type cindyPendingInteraction struct {
 	Request   json.RawMessage `json:"request"`
 }
 
+func (b *cindyBridge) hasAsk(cindyID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, a := range b.asks {
+		if a.cindyID == cindyID {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *cindyBridge) syncPrompts(ctx context.Context, cindyID, personaID string, pending []cindyPendingInteraction) {
 	for _, p := range pending {
 		if p.RequestID == "" {
 			continue
 		}
+		ix := mapCindyInteraction(personaID, p)
+		if ix == nil {
+			continue
+		}
 		key := cindyID + "/" + p.RequestID
 		b.mu.Lock()
+		if b.asks == nil {
+			b.asks = map[string]*cindyAsk{}
+		}
 		a := b.asks[key]
-		due := a == nil || (!a.retryAt.IsZero() && time.Now().After(a.retryAt))
+		due := a == nil || (!a.retryAt.IsZero() && !time.Now().Before(a.retryAt))
+		var ask *cindyAsk
 		if due {
-			b.asks[key] = &cindyAsk{cindyID: cindyID, reqID: p.RequestID}
+			if a != nil && a.cancel != nil {
+				a.cancel()
+			}
+			ask = &cindyAsk{cindyID: cindyID, reqID: p.RequestID}
+			b.asks[key] = ask
 		}
 		b.mu.Unlock()
 		if due {
-			b.askInteraction(ctx, key, cindyID, personaID, p)
+			b.askInteraction(ctx, key, cindyID, p.RequestID, ix, ask)
 		}
 	}
 }
 
-func (b *cindyBridge) prunePrompts(ctx context.Context, waiting map[string]string) {
+func (b *cindyBridge) prunePrompts(ctx context.Context, livePrompts, keepPrompts map[string]bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for key, a := range b.asks {
-		if _, ok := waiting[a.cindyID]; ok {
+		if livePrompts[key] || keepPrompts[a.cindyID] {
 			continue
 		}
 		if a.cancel != nil {
@@ -50,21 +73,27 @@ func (b *cindyBridge) prunePrompts(ctx context.Context, waiting map[string]strin
 	}
 }
 
-func (b *cindyBridge) askInteraction(ctx context.Context, key, cindyID, personaID string, p cindyPendingInteraction) {
-	ix := mapCindyInteraction(personaID, p)
-	if ix == nil {
-		return
-	}
+func (b *cindyBridge) askInteraction(ctx context.Context, key, cindyID, requestID string, ix *proto.Interaction, ask *cindyAsk) {
 	sum := sha256.Sum256([]byte(key))
 	ix.ID = "cindy_" + hex.EncodeToString(sum[:8])
 	askCtx, cancel := context.WithCancel(ctx)
 	b.mu.Lock()
-	if a := b.asks[key]; a != nil {
-		a.cancel, a.retryAt = cancel, time.Time{}
+	if b.asks[key] != ask {
+		b.mu.Unlock()
+		cancel()
+		return
 	}
+	ask.cancel, ask.retryAt = cancel, time.Time{}
 	b.mu.Unlock()
 	go func() {
 		defer cancel()
+		scheduleRetry := func() {
+			b.mu.Lock()
+			if b.asks[key] == ask {
+				ask.retryAt = time.Now().Add(AskRetry)
+			}
+			b.mu.Unlock()
+		}
 		var res proto.Resolution
 		err := b.peer.Call(askCtx, "interaction.create", agentjson.Object{"interaction": ix}, &res)
 		if askCtx.Err() != nil {
@@ -74,22 +103,20 @@ func (b *cindyBridge) askInteraction(ctx context.Context, key, cindyID, personaI
 			return
 		}
 		if err != nil {
-			b.mu.Lock()
-			if a := b.asks[key]; a != nil {
-				a.retryAt = time.Now().Add(AskRetry)
-			}
-			b.mu.Unlock()
+			scheduleRetry()
 			return
 		}
 		if res.Dismiss {
 			return
 		}
 		decision := mapCindyDecision(ix.Kind, res)
-		_ = b.postJSON(ctx, "/api/interactions/respond", agentjson.Object{
+		if err := b.postJSON(ctx, "/api/interactions/respond", agentjson.Object{
 			"sessionId": cindyID,
-			"requestId": p.RequestID,
+			"requestId": requestID,
 			"decision":  decision,
-		}, nil)
+		}, nil); err != nil && ctx.Err() == nil {
+			scheduleRetry()
+		}
 	}()
 }
 
