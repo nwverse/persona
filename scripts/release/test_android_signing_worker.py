@@ -279,6 +279,45 @@ class SigningWorkerTests(unittest.TestCase):
         output = subprocess.check_output([sys.executable, "-I", "-c", probe], text=True).strip()
         self.assertEqual(output, "36.0.0")
 
+    def test_successful_commit_skips_redundant_cleanup_ssh_and_cleanup_error_preserves_original_failure(self):
+        execute = self.fake_execute
+
+        def fail_cleanup_rm(command, **kwargs):
+            if command[0] == "ssh" and command[-1].startswith("rm -f "):
+                raise ValueError("cleanup ssh unreachable")
+            return execute(command, **kwargs)
+
+        with mock.patch.object(worker, "execute", side_effect=fail_cleanup_rm), \
+                mock.patch.object(worker, "sdk_tool", side_effect=lambda config, name: name):
+            self.assertEqual(worker.run(self.config), "signed " + self.request["source_sha"])
+        self.assertTrue((self.queue / "receipt.json").is_file())
+        self.assertEqual(list(self.queue.glob("*.pending-*")), [])
+
+        (self.queue / "receipt.json").unlink()
+        (self.queue / "signed.apk").unlink()
+
+        def fail_upload_and_cleanup(command, **kwargs):
+            if command[0] == "scp" and command[-1].endswith(".pending-" + command[-1].rsplit(".pending-", 1)[-1]) and "receipt.json.pending-" in command[-1]:
+                raise ValueError("scp upload failed")
+            if command[0] == "ssh" and command[-1].startswith("rm -f "):
+                raise ValueError("cleanup ssh unreachable")
+            return execute(command, **kwargs)
+
+        with mock.patch.object(worker, "execute", side_effect=fail_upload_and_cleanup), \
+                mock.patch.object(worker, "sdk_tool", side_effect=lambda config, name: name):
+            with self.assertRaisesRegex(ValueError, "scp upload failed"):
+                worker.run(self.config)
+
+    def test_validate_request_rejects_non_string_sha_fields_with_value_error(self):
+        for bad_req in (
+            dict(self.request, source_sha=None),
+            dict(self.request, source_sha=12345),
+            dict(self.request, unsigned_sha256=None),
+            dict(self.request, unsigned_sha256=["not-a-string"]),
+        ):
+            with self.subTest(request=bad_req), self.assertRaises(ValueError):
+                worker.validate_request(bad_req, self.config)
+
 
 if __name__ == "__main__":
     unittest.main()
