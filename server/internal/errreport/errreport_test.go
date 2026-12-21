@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime/debug"
 	"slices"
@@ -409,6 +410,38 @@ func TestFingerprintFoldsIDsDurationsAndRoutes(t *testing.T) {
 	} {
 		if fp(apart[0]) == fp(apart[1]) {
 			t.Errorf("two problems, one fingerprint:\n%q\n%q", apart[0], apart[1])
+		}
+	}
+}
+
+// A request log line's id and duration leave the message for the tags, so two times of one problem read the same to a
+// backend that groups by the message (Luxray); the rest of the line, and any other line, stays as it was.
+func TestLineTagsWhatVaries(t *testing.T) {
+	b := Build{Source: "hub", Release: "r1"}
+	one := b.Line(`[slot b] 2026/12/21 09:06:41 [e66e2838] POST /api/v1/telemetry/envelope -> 502 (10.004s) client="web/1" trace_id=0af7`)
+	two := b.Line(`[slot b] 2026/12/21 09:06:53 [574641c9] POST /api/v1/telemetry/envelope -> 502 (10.002s) client="web/1" trace_id=0af7`)
+	if one.Message != `POST /api/v1/telemetry/envelope -> 502 client="web/1" trace_id=0af7` || one.Message != two.Message {
+		t.Fatalf("messages:\n%q\n%q", one.Message, two.Message)
+	}
+	if one.Tags["request_id"] != "e66e2838" || one.Tags["duration"] != "10.004s" || two.Tags["request_id"] != "574641c9" || len(one.Tags) != 2 {
+		t.Fatalf("tags: %v %v", one.Tags, two.Tags)
+	}
+	if Fingerprint(&one) != Fingerprint(&two) {
+		t.Fatal("one problem, two fingerprints")
+	}
+	for _, tc := range []struct {
+		line, message string
+		tags          map[string]string
+	}{
+		// a duration in parentheses varies in any line; a component's prefix stays
+		{"assistant: 2026/12/21 04:01:08 todo list cache lookup took (3s)", "assistant: todo list cache lookup took", map[string]string{"duration": "3s"}},
+		{"2026/12/21 04:07:12 rpc call method=launchers.models result=deadline took=3s via=local", "rpc call method=launchers.models result=deadline took=3s via=local", nil},
+		// a bracket that is no request id stays
+		{"[slot a] 2026/12/21 04:07:12 [not-an-id] GET /x -> 500", "[not-an-id] GET /x -> 500", nil},
+	} {
+		r := b.Line(tc.line)
+		if r.Message != tc.message || !maps.Equal(r.Tags, tc.tags) {
+			t.Errorf("%q: %q %v, want %q %v", tc.line, r.Message, r.Tags, tc.message, tc.tags)
 		}
 	}
 }
