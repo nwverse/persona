@@ -8,6 +8,7 @@ import { useEscapeClose } from "../../ui/overlay";
 import { lazyOverlay } from "../../views/LazyOverlay";
 import { HealthItemsAsk, HealthItemsEditor } from "./HealthItems";
 import { HealthMemory } from "./HealthMemory";
+import { HealthPrivacyDetails } from "./HealthPrivacy";
 import { HealthReports } from "./HealthReports";
 import type { StrengthDetail } from "./HealthStrengthDashboard";
 import { HealthTodayCards } from "./HealthToday";
@@ -121,6 +122,13 @@ export function HealthDashboard({ panel, overlay, onClose, trial, enhanced, onSu
       </header>
       <div className="health-dashboard-body" ref={body} hidden={Boolean(activeDetail)}>
         {items.enabled && items.ask && <HealthItemsAsk items={items} />}
+        {items.enabled && !items.ask && items.shown?.length === 0 && (
+          // nothing added: say so where Today goes, with the editor one press away (#36574)
+          <section className="mb-7 flex flex-col items-center rounded-card bg-surface px-4 py-5 text-center shadow-card" data-testid="health-items-none">
+            <h3 className="text-meta font-medium text-ink">{t("health.items_none")}</h3>
+            <Button className="mt-3" icon="sliders" onClick={() => setEditing(true)}>{t("health.items_edit")}</Button>
+          </section>
+        )}
         <HealthTodayCards workspace compact={enhanced} intake={intake} items={items.enabled ? { kinds: items.shown, error: items.error, reload: items.reload } : undefined}
           dashboard={trial ? { onSummary, onOpen: openDetail, onReports: openReports, onCoach } : undefined} />
         <section className="health-resources">
@@ -132,19 +140,7 @@ export function HealthDashboard({ panel, overlay, onClose, trial, enhanced, onSu
             <HealthMemory />
           </Disclosure>
           <Disclosure title={t("health.sources_privacy")}>
-            <div className="health-privacy">
-              <dl>
-                <dt>{t("health.source_phone")}</dt><dd>{t("health.source_phone_body")}</dd>
-                <dt>{t("health.source_write")}</dt><dd>{t("health.source_write_body")}</dd>
-                <dt>{t("health.source_upload")}</dt><dd>{t("health.source_upload_body")}</dd>
-              </dl>
-              <ul>
-                <li>{t("health.privacy_separate")}</li>
-                <li>{t("health.privacy_memory")}</li>
-                <li>{t("health.privacy_where")}</li>
-                <li>{t("health.privacy_doctor")}</li>
-              </ul>
-            </div>
+            <HealthPrivacyDetails />
           </Disclosure>
         </section>
         {!enhanced && <div className="health-management">{manage}</div>}

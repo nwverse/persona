@@ -4,6 +4,7 @@ import { api, errorText } from "../../lib/api";
 import { dropPick, NEW_CONVERSATION, pickedEffort, pickedExecutionRoute, pickedLauncher, pickedModel, pickedServiceTier } from "../../lib/assistant-chat";
 import { ASSISTANT_START_SERVICE_TIER_FEATURE } from "../../lib/assistant-models";
 import { COMPOSER_INPUT } from "../../lib/dock-focus";
+import { sendDraft } from "../../lib/drafts";
 import { ago } from "../../lib/format";
 import { chosenManager, defaultManager, noteConversation, onDefaultManager } from "../../lib/manager-choice";
 import { noteSent } from "../../lib/outbox";
@@ -13,6 +14,7 @@ import { HEALTH_TRACK, listTracks, loadTracks, useTrack, type Track } from "../.
 import type { AssistantInfo, Session } from "../../lib/types";
 import { Button, Dialog, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { ChatEmptyState } from "../../views/chat/ChatEmptyState";
 import { useEscapeClose, useModalFocus } from "../../ui/overlay";
 import { conversationTitle, newestFirst } from "../../views/assistant/conversations";
 import { useChatSurface } from "../../views/chat/chat-surface";
@@ -22,6 +24,7 @@ import { AssistantModelPill } from "../../views/chat/ModelPill";
 import { useHealthDashboardLab } from "../../lib/labs-health-dashboard";
 import { healthRoute } from "./health-route";
 import { HealthDashboard } from "./HealthDashboard";
+import { HealthStarter } from "./HealthStarter";
 import { HealthSummary } from "./HealthToday";
 import { REPORT_FILES, startHealthConversation, uploadReports } from "./reports";
 import { useHealthIntake } from "./useHealthIntake";
@@ -303,6 +306,12 @@ export function HealthWorkspace({ sid, fresh, at, onToggleSidebar, starterDraftK
   );
   const actions = <HealthChatActions key={scope} sid={sid} list={valid ?? []} phone={phone} open={dashboardOpen} toggle={() => setDashboardOpen(!dashboardOpen)} />;
   const ready = fresh || autoReady;
+  const draftKey = starterDraftKey ?? (scope ? `health-new:${defaultManager()}` : "health-new");
+  // a prompt fills the box, as the main chat's do, and is not sent: its example (a weight) is the user's to change
+  const pick = (prompt: string) => {
+    sendDraft(draftKey, { type: "replace", text: prompt });
+    focusComposer();
+  };
   const unavailable = Boolean(sid && list && !valid?.some((s) => s.session_id === sid));
   const chatMid = valid?.find((row) => row.session_id === sid)?.machine_id || mid;
   const showChat = sid && chatMid && !unavailable;
@@ -329,15 +338,19 @@ export function HealthWorkspace({ sid, fresh, at, onToggleSidebar, starterDraftK
                 </header>
                 {ready ? (
                   <div className="health-starter">
-                    {!fresh && valid?.length === 0 && (
-                      <div className="health-empty">
-                        <h2>{t("health.workspace_empty_title")}</h2>
-                        <p>{t("health.workspace_empty_body")}</p>
-                        {uploadButton}
-                      </div>
-                    )}
+                    <div className="min-h-0 shrink overflow-y-auto pt-7">
+                      <HealthStarter onPick={pick} onUpload={() => picker.current?.click()} uploading={uploading} uploadDisabled={!mid || starting}>
+                        {error && !valid && (
+                          <div role="alert" className="mt-3 flex items-center justify-center gap-2 text-xs text-ink-2">
+                            <Icon name="info" size={13} className="shrink-0 text-red" />
+                            {t("health.history_load_failed")}
+                            <Button size="sm" tone="quiet" icon="retry" busy={retrying} onClick={retry}>{t("health.retry")}</Button>
+                          </div>
+                        )}
+                      </HealthStarter>
+                    </div>
                     <Composer
-                      draftKey={starterDraftKey ?? (scope ? `health-new:${defaultManager()}` : "health-new")}
+                      draftKey={draftKey}
                       placeholder={t("health.ask_placeholder")}
                       machineId={mid}
                       uploadDest={HEALTH_SPACE}
@@ -350,19 +363,20 @@ export function HealthWorkspace({ sid, fresh, at, onToggleSidebar, starterDraftK
                     />
                   </div>
                 ) : (
-                  <div className="health-empty" role={error || unavailable ? "alert" : "status"}>
+                  <div className="min-h-0 flex-1 overflow-y-auto pt-7" role={error || unavailable ? "alert" : "status"}>
                     {unavailable ? (
-                      <>
-                        <p>{t("health.conversation_unavailable")}</p>
-                        <Button onClick={() => navigate(healthRoute())}>{t("health.recent")}</Button>
-                      </>
+                      <ChatEmptyState icon="info" title={t("health.conversation_unavailable")} subtitle={t("health.unavailable_body")} onPick={() => {}}>
+                        <Button className="mt-4" onClick={() => navigate(healthRoute())}>{t("health.back_to_health")}</Button>
+                      </ChatEmptyState>
                     ) : error ? (
-                      <>
-                        <p>{t("health.conversation_load_failed", { error })}</p>
-                        <Button onClick={retry} busy={retrying} icon="retry">{t("health.retry")}</Button>
-                      </>
+                      <ChatEmptyState icon="info" iconColor="var(--red)" title={t("health.list_load_failed")} subtitle={error} onPick={() => {}}>
+                        <Button className="mt-4" onClick={retry} busy={retrying} icon="retry">{t("health.retry")}</Button>
+                      </ChatEmptyState>
                     ) : (
-                      <><Loading /><p>{t("health.restoring_chat")}</p></>
+                      <div className="flex flex-col items-center py-14 text-center">
+                        <Loading />
+                        <p className="mt-2.5 text-xs text-ink-3">{t("health.restoring_chat")}</p>
+                      </div>
                     )}
                   </div>
                 )}
