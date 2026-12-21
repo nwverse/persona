@@ -174,6 +174,52 @@ func TestModelConfigCandidatesInheritAndDegradeInOrder(t *testing.T) {
 	}
 }
 
+func TestModelProfileSwitchKeepsCandidateChain(t *testing.T) {
+	for _, action := range []string{"activation", "rollback"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := context.Background()
+			primary := newRecordCandidateGateway(t, "primary", "primary-m", "primary answer")
+			backup := newRecordCandidateGateway(t, "backup", "backup-m", "backup answer")
+			s, f, st := modelServiceL3(t)
+			f.ownModels = true
+			putRecordCandidateGateways(t, s, primary, backup)
+			candidates := &CandidateSetting{Mode: CandidatesCustom, Custom: []assistantwire.ModelBinding{{Provider: "launcher.backup", Model: "backup-m"}}}
+			initial := ModelRecord{Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher.primary", Model: "primary-m"}, Candidates: candidates}
+			if err := st.PutSetting(ctx, ModelRecordKey("kb"), initial); err != nil {
+				t.Fatal(err)
+			}
+			selected := assistantwire.ModelBinding{Provider: "launcher.backup", Model: "backup-m"}
+			storeProfiles(t, st, ModelProfile{ID: "selected", Name: "Selected", Purposes: map[string]assistantwire.ModelBinding{"kb": selected}})
+
+			if _, err := s.ApplyModelProfile(ctx, "selected", ProfileActor{Kind: "hub"}); err != nil {
+				t.Fatal(err)
+			}
+			want := selected
+			if action == "rollback" {
+				current, err := s.ModelRecord(ctx, "kb")
+				if err != nil {
+					t.Fatal(err)
+				}
+				current.Candidates = candidates
+				if err := st.PutSetting(ctx, ModelRecordKey("kb"), current); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.RollbackModelProfile(ctx, ProfileActor{Kind: "hub"}); err != nil {
+					t.Fatal(err)
+				}
+				want = initial.Binding
+			}
+			got, err := s.ModelRecord(ctx, "kb")
+			if err != nil || got.Binding != want {
+				t.Fatalf("binding after %s = %+v, %v; want %+v", action, got.Binding, err, want)
+			}
+			if got.Candidates == nil || got.Candidates.Mode != CandidatesCustom || len(got.Candidates.Custom) != 1 || got.Candidates.Custom[0] != candidates.Custom[0] {
+				t.Fatalf("candidates after %s = %+v; want %+v", action, got.Candidates, candidates)
+			}
+		})
+	}
+}
+
 func TestModelConfigCandidatesSkipOpenCircuitOnSharedPurpose(t *testing.T) {
 	ctx := context.Background()
 	primary := newRecordCandidateGateway(t, "primary", "primary-m", "primary answer")
@@ -208,4 +254,70 @@ func TestModelConfigCandidatesSkipOpenCircuitOnSharedPurpose(t *testing.T) {
 	if snap == nil || snap.ActiveFallback != "launcher.backup/backup-m" || snap.FallbackRoutes == 0 {
 		t.Fatalf("fallback health = %+v", snap)
 	}
+}
+
+func TestModelConfigCandidatesSkipUnlistedLauncherDefaults(t *testing.T) {
+	newService := func(t *testing.T) (*Component, *recordCandidateGateway, *recordCandidateGateway) {
+		ctx := context.Background()
+		primary := newRecordCandidateGateway(t, "primary", "primary-m", "primary answer")
+		backup := newRecordCandidateGateway(t, "backup", "backup-m", "backup answer")
+		f := newFakeHub().withMachine()
+		f.ownModels = true
+		s := newServiceOn(t, f, newMemStoreL3())
+		putRecordCandidateGateways(t, s, primary, backup)
+		stored := s.StoredLaunchers(ctx)
+		for i := range stored {
+			switch stored[i].Name {
+			case "primary":
+				stored[i].GatewayCatalog = gatewayCatalogForTest("other")
+			case "backup":
+				stored[i].GatewayCatalog = gatewayCatalogForTest("backup-m")
+			}
+		}
+		stored = append(stored, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{
+			Name: "auto-candidates", Kind: proto.KindFallback,
+			Fallbacks: []proto.FallbackTarget{
+				{Provider: "launcher.primary"},
+				{Provider: "launcher.backup", Model: "backup-m"},
+			},
+		}})
+		putLaunchers(t, s, stored...)
+		return s, primary, backup
+	}
+
+	t.Run("purpose candidates", func(t *testing.T) {
+		ctx := context.Background()
+		s, primary, backup := newService(t)
+		if err := s.SaveModelRecord(ctx, "kb", 0, assistantwire.ModelBinding{Provider: "launcher.primary"}); err != nil {
+			t.Fatal(err)
+		}
+		custom := &CandidateSetting{Mode: CandidatesCustom, Custom: []assistantwire.ModelBinding{
+			{Provider: "launcher.backup", Model: "backup-m"},
+		}}
+		if err := s.WriteModelRecord(ctx, PurposeTranslate, 0, assistantwire.ModelBinding{}, custom, true); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.PurposeModel(PurposeTranslate).Complete(ctx, "", "hello", 32)
+		if err != nil || got != "backup answer" {
+			t.Fatalf("candidate chain = %q, %v; want backup answer", got, err)
+		}
+		if primary.hits.Load() != 0 || backup.hits.Load() != 1 {
+			t.Fatalf("candidate hits = primary %d, backup %d; want 0, 1", primary.hits.Load(), backup.hits.Load())
+		}
+	})
+
+	t.Run("fallback provider", func(t *testing.T) {
+		ctx := context.Background()
+		s, primary, backup := newService(t)
+		if err := s.SaveModelRecord(ctx, "kb", 0, assistantwire.ModelBinding{Provider: "launcher.auto-candidates"}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.PurposeModel(PurposeTranslate).Complete(ctx, "", "hello", 32)
+		if err != nil || got != "backup answer" {
+			t.Fatalf("fallback chain = %q, %v; want backup answer", got, err)
+		}
+		if primary.hits.Load() != 0 || backup.hits.Load() != 1 {
+			t.Fatalf("fallback hits = primary %d, backup %d; want 0, 1", primary.hits.Load(), backup.hits.Load())
+		}
+	})
 }
