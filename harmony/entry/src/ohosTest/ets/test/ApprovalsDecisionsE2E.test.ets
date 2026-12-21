@@ -13,21 +13,21 @@ const LOG = '/mock/approvals-log';
 
 type MockRow = Record<string, Object>;
 
-async function control(driver: Driver, id: string, inTray: boolean = false): Promise<Component> {
+async function control(driver: Driver, id: string, scrollContainer: string = ''): Promise<Component> {
   try {
     const target: On = ON.id(id);
     let visible: Component | undefined = undefined;
     try {
-      visible = await driver.waitForComponent(target, inTray ? 1500 : 12000);
+      visible = await driver.waitForComponent(target, scrollContainer ? 1500 : 12000);
     } catch (error) {
-      if (!inTray) throw error as Error;
+      if (!scrollContainer) throw error as Error;
     }
     if (visible) return visible;
-    if (inTray) {
-      const rows = await control(driver, TRAY);
-      const bounds = await rows.getBounds();
+    if (scrollContainer) {
+      const box = await control(driver, scrollContainer);
+      const bounds = await box.getBounds();
       const offset = Math.max(1, Math.min(240, Math.floor((bounds.bottom - bounds.top) / 4)));
-      const found = await rows.scrollSearch(target, true, offset);
+      const found = await box.scrollSearch(target, true, offset);
       if (found) return found;
     }
     throw new Error('Missing component');
@@ -90,8 +90,12 @@ async function approveOnce(driver: Driver): Promise<string> {
   await control(driver, CARD + HANDOFF);
   try {
     const allow = await control(driver, ALLOW);
+    const always = await control(driver, 'interaction.secret_handoff.always');
+    const screen = await driver.getDisplaySize();
     expect(await allow.getText()).assertEqual('Allow');
     expect(await allow.isEnabled()).assertTrue();
+    expect((await allow.getBounds()).bottom <= screen.y).assertTrue();
+    expect((await always.getBounds()).bottom <= screen.y).assertTrue();
     await captureMockHubShot(driver, 'w84_approvals_decision_light');
     await mockHubGetJson('/mock/approvals/mode?mode=hold');
     await allow.doubleClick();
@@ -159,9 +163,9 @@ async function dismissInline(driver: Driver): Promise<void> {
   try {
     await (await control(driver, 'chat.tasks.needs')).click();
     await control(driver, TRAY);
-    await (await control(driver, 'chat.tasks.todo.' + TASK, true)).click();
-    await control(driver, 'tray.decision.blocked_banner.' + TASK, true);
-    const button = await control(driver, dismiss, true);
+    await (await control(driver, 'chat.tasks.todo.' + TASK, TRAY)).click();
+    await control(driver, 'tray.decision.blocked_banner.' + TASK, TRAY);
+    const button = await control(driver, dismiss, TRAY);
     expect(await button.isEnabled()).assertTrue();
     await captureMockHubShot(driver, 'w84_ask_dismiss_dark');
     await button.click();
