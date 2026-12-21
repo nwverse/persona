@@ -165,6 +165,9 @@ func LiveStageSession(p *assistantwire.RolePipeline, machine assistantwire.RoleP
 		for i := len(p.StageSessions) - 1; i >= 0; i-- {
 			ss := p.StageSessions[i]
 			if ss.MachineID == machine && ss.SessionID == session {
+				if cwd != "" && ss.Cwd != cwd {
+					ss.Cwd, ss.Worktree = cwd, false
+				}
 				return ss
 			}
 		}
@@ -172,41 +175,27 @@ func LiveStageSession(p *assistantwire.RolePipeline, machine assistantwire.RoleP
 	return assistantwire.RolePipelineStageSession{MachineID: machine, SessionID: session, Agent: agent, Cwd: cwd}
 }
 
-// ExistingPipelineWorktree is the worktree a pipeline already created, preferring one recorded for the target stage.
-func ExistingPipelineWorktree(p *assistantwire.RolePipeline, stageIndex int) string {
+// WriterFor returns only the latest writer of this checkout. An older assignment
+// cannot authorize work on a replacement machine or in a different directory.
+func WriterFor(p *assistantwire.RolePipeline, ref assistantwire.RolePipelineStageSession) (assistantwire.RolePipelineStageSession, bool) {
+	for i := len(p.StageSessions) - 1; i >= 0; i-- {
+		ss := p.StageSessions[i]
+		if !ss.ReadOnly && ss.SessionID != "" {
+			return ss, ss.MachineID == ref.MachineID && ss.Cwd != "" && ss.Cwd == ref.Cwd
+		}
+	}
+	return assistantwire.RolePipelineStageSession{}, false
+}
+
+// PriorStageSession follows delivery order. Returning to an earlier stage
+// must not rewind the workspace to a checkout superseded by a newer writer.
+func PriorStageSession(p *assistantwire.RolePipeline) (assistantwire.RolePipelineStageSession, bool) {
 	if p != nil {
 		for i := len(p.StageSessions) - 1; i >= 0; i-- {
 			ss := p.StageSessions[i]
-			if ss.StageIndex == stageIndex && ss.Worktree && ss.Cwd != "" {
-				return ss.Cwd
+			if ss.SessionID != "" {
+				return ss, true
 			}
-		}
-		for i := len(p.StageSessions) - 1; i >= 0; i-- {
-			ss := p.StageSessions[i]
-			if ss.Worktree && ss.Cwd != "" {
-				return ss.Cwd
-			}
-		}
-	}
-	return ""
-}
-
-// PriorStageSession finds the recorded session a stage starts from when no live session is linked: the target
-// stage's own last session (a rework re-enters its worktree), else the latest earlier stage's session.
-func PriorStageSession(p *assistantwire.RolePipeline, stageIndex int) (assistantwire.RolePipelineStageSession, bool) {
-	if p == nil {
-		return assistantwire.RolePipelineStageSession{}, false
-	}
-	for i := len(p.StageSessions) - 1; i >= 0; i-- {
-		ss := p.StageSessions[i]
-		if ss.StageIndex == stageIndex && ss.SessionID != "" {
-			return ss, true
-		}
-	}
-	for i := len(p.StageSessions) - 1; i >= 0; i-- {
-		ss := p.StageSessions[i]
-		if ss.StageIndex < stageIndex && ss.SessionID != "" {
-			return ss, true
 		}
 	}
 	return assistantwire.RolePipelineStageSession{}, false
@@ -493,15 +482,6 @@ func Reporter(p *assistantwire.RolePipeline, machine, session string) (assistant
 	return "", nil
 }
 
-// StagePermission limits normal writing stages to the workspace, even when
-// the originating assistant has full access.
-func StagePermission(stage assistantwire.RolePipelineStage) (string, string) {
-	if stage.ReadOnly {
-		return "readonly", "plan"
-	}
-	return "workspace", ""
-}
-
 // Independent seats may commit concurrently within one review round. A
 // single-worker verdict is valid only for the assignment just checked.
 func ReportRevision(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt) int64 {
@@ -511,10 +491,24 @@ func ReportRevision(p *assistantwire.RolePipeline, in assistantwire.RolePipeline
 	return p.Revision
 }
 
+// WriterMode excludes inferred launcher defaults and read-only sessions
+// whose native mode can still be bypassPermissions.
+func WriterMode(r assistantwire.ResolvedLaunchWire) string {
+	mode := r.EffectiveLegacyMode()
+	if _, ok := dispatchcap.PermissionModeRank(mode); !ok || mode == proto.ModePlan || !dispatchcap.Covers(r.Capability, dispatchcap.ModeRequiredCeiling(mode)) {
+		return ""
+	}
+	return mode
+}
+
 // WorkerDraft carries only explicit swap dimensions. Ordinary starts use the live role.
 func WorkerDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipelineStage, machine, cwd string) assistantwire.LaunchDraftInput {
 	d := assistantwire.LaunchDraftInput{Machine: machine, Workdir: cwd, Preset: string(stage.Role), Todo: string(p.TodoID), ReadonlyWork: stage.ReadOnly}
-	d.Capability, d.LegacyPermissionMode = StagePermission(stage)
+	// An unconfirmed writer without a prior task grant stays workspace-bound.
+	d.Capability = "workspace"
+	if stage.ReadOnly {
+		d.Capability, d.LegacyPermissionMode = "readonly", "plan"
+	}
 	for i := len(p.HotSwaps) - 1; i >= 0; i-- {
 		swap := p.HotSwaps[i]
 		if swap.StageIndex == p.Current && swap.ToRole == stage.Role {

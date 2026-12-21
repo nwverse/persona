@@ -208,8 +208,9 @@ func Outstanding(byTodo map[string]*assistantwire.RolePipeline) map[string]*assi
 
 // PrepareWorkspace runs after the claim so concurrent dispatch cannot create two worktrees.
 func PrepareWorkspace(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, prev assistantwire.RolePipelineStageSession, create func() (string, error)) (string, error) {
-	cwd := ExistingPipelineWorktree(p, p.Current)
-	if prev.Worktree && prev.Cwd != "" {
+	var cwd string
+	writer, sameCheckout := WriterFor(p, prev)
+	if prev.Worktree || sameCheckout && writer.Worktree {
 		cwd = prev.Cwd
 	}
 	if cwd == "" {
