@@ -151,10 +151,13 @@ func (n *Node) memoryForUse(cwd string) string {
 	return n.mergedMemoryDir(cwd)
 }
 
+func (n *Node) memoryManagedDir(dir string) bool { return localext.ManagedMemoryMode(dir) }
+func (n *Node) memoryManaged(cwd string) bool    { return n.memoryManagedDir(n.memoryDir(cwd)) }
+
 // mergedMemoryDir is memoryForUse with memoryMu held.
 func (n *Node) mergedMemoryDir(cwd string) string {
 	dir := n.memoryDir(cwd)
-	if !oneMemory(cwd) {
+	if !oneMemory(cwd) || n.memoryManagedDir(dir) {
 		return dir
 	}
 	key := memoryKey(cwd)
@@ -179,7 +182,7 @@ func (n *Node) mergedMemoryDir(cwd string) string {
 // and any directory but the assistant's own.
 func (n *Node) conversationMemoryDir(id, cwd string) string {
 	isGuest, _, _, _, _ := n.guestSessionInfo(id, cwd)
-	if !oneMemory(cwd) || isGuest || n.assistantOrigin(id) == originInbox {
+	if !oneMemory(cwd) || isGuest || n.assistantOrigin(id) == originInbox || n.memoryManaged(cwd) {
 		return ""
 	}
 	return n.memoryForUse(cwd)

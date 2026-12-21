@@ -73,7 +73,13 @@ func (n *Node) assistantMemory(a memoryOp) (any, error) {
 	}
 	n.memoryMu.Lock()
 	defer n.memoryMu.Unlock()
+	if strings.HasPrefix(a.Op, "managed-") {
+		return localext.ManagedMemoryOp(n.memoryDir(a.Cwd), a)
+	}
 	dir := n.mergedMemoryDir(a.Cwd) // the other profiles' copies are in before anything reads it
+	if n.memoryManagedDir(dir) && (a.Op == "write" || a.Op == "edit" || a.Op == "delete" || a.Op == "dream-write" || a.Op == "dream-apply" || a.Op == "dream-undo") {
+		return nil, errors.New(localext.ManagedMemoryWriteRefusal)
+	}
 	switch a.Op {
 	case "merges":
 		return map[string]any{"runs": n.memoryMerges(a.Cwd, a.After), "dir": dir}, nil

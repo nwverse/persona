@@ -29,7 +29,7 @@ func (n *Node) writeBoundaryMain(id string) (sessionState, bool) {
 
 func (n *Node) writeBoundaryRoots(cfg proto.AssistantWriteBoundary, cwd string) []string {
 	roots := append([]string{n.assistantDirOf(".persona/assistant")}, cfg.WritableRoots...)
-	if cwd != "" {
+	if cwd != "" && !n.memoryManaged(cwd) {
 		roots = append(roots, n.memoryDir(cwd), filepath.Join(cwd, "memory"))
 	}
 	return roots

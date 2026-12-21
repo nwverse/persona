@@ -173,6 +173,9 @@ func (n *Node) assistantMemoryTool(_ context.Context, tool, session string, raw 
 		}
 		return proto.TextResult(string(data), false)
 	}
+	if n.memoryManagedDir(dir) {
+		return proto.TextResult("managed memory is read-only to runtimes; submit a revisioned memory commit", true)
+	}
 
 	resolvedDir, target, _, err := resolveMemoryTarget(dir, args.Name, true)
 	if err != nil {
