@@ -558,34 +558,14 @@ func writeIfMissing(p string, content func() string) error {
 }
 
 func (s *Store) Chat(id string) (*Chat, bool) {
-	var c Chat
-	ok, err := s.readMeta(s.path(KindChat, id, "meta.json"), &c)
-	if !ok || err != nil {
-		return nil, false
-	}
-	c.Persisted = true
-	if c.CommunicationStyle != "" {
-		c.CommunicationStyle = SanitizeCommunicationStyle(c.CommunicationStyle)
-	}
-	return &c, true
+	c, ok, _ := s.readChat(id, false)
+	return c, ok
 }
 
 // ChatStrict reads chat id distinguishing missing files (nil, false, nil) from symlink,
 // non-regular file, I/O, or JSON decode errors so security/privacy callers can fail closed.
 func (s *Store) ChatStrict(id string) (*Chat, bool, error) {
-	if s == nil || SafeID(id) == "" {
-		return nil, false, fmt.Errorf("invalid chat id %q", id)
-	}
-	var c Chat
-	ok, err := s.readMetaStrict(s.path(KindChat, id, "meta.json"), &c)
-	if err != nil || !ok {
-		return nil, false, err
-	}
-	c.Persisted = true
-	if c.CommunicationStyle != "" {
-		c.CommunicationStyle = SanitizeCommunicationStyle(c.CommunicationStyle)
-	}
-	return &c, true, nil
+	return s.readChat(id, true)
 }
 
 func (s *Store) PutChat(c *Chat) error { return s.putEntity(KindChat, c.ID, c, &c.Tagging, false) }

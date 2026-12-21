@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/aiwire"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -71,23 +72,32 @@ func retryWait(failures int) time.Duration {
 
 var importanceRe = lazyre.New(`^P[0-3]$`)
 
+// ChatCompressor produces derived content from one bounded window. The KB
+// owns reading the archive, applying locks and committing the result.
+type ChatCompressor interface {
+	DigestChat(context.Context, prompts.KBOwner, prompts.KBCompressInput) (kbwire.ChatDigest, error)
+}
+
 type chatDigest struct {
-	Summary    string     `json:"summary"`
-	OneLine    string     `json:"one_line"`
-	Importance string     `json:"importance"`
-	Relevance  modelScore `json:"relevance"`
-	Tags       []string   `json:"tags"`
-	Projects   []struct {
-		Name    string   `json:"name"`
-		Kind    string   `json:"kind"`
-		Aliases []string `json:"aliases"`
-		Update  string   `json:"update"`
-		MyRole  string   `json:"my_role"`
-	} `json:"projects"`
-	People []struct {
-		Name string `json:"name"`
-		Note string `json:"note"`
-	} `json:"people"`
+	kbwire.ChatDigest
+	Relevance modelScore `json:"relevance"`
+}
+
+type modelChatCompressor struct{ resolve func(string) Model }
+
+func (m modelChatCompressor) DigestChat(ctx context.Context, owner prompts.KBOwner, in prompts.KBCompressInput) (kbwire.ChatDigest, error) {
+	var d chatDigest
+	err := jsonMaxNoThinking(ctx, m.resolve("kb.compress"), prompts.RenderKBCompress(owner), prompts.RenderKBCompressInput(in), 4000, &d)
+	d.ChatDigest.Relevance = int(d.Relevance)
+	return d.ChatDigest, err
+}
+
+// ModelChatCompressor uses the existing purpose model and prompts.
+func (e *Engine) ModelChatCompressor() ChatCompressor {
+	if e.Model == nil {
+		return nil
+	}
+	return modelChatCompressor{resolve: e.modelFor}
 }
 
 // DueForCompression lists chats with news to fold into their summary: enough new messages (the pacing's chat_min_lines,
@@ -120,6 +130,10 @@ func (e *Engine) DueForCompression(now time.Time) []*Chat {
 
 func samePendingWork(current, snapshot *Chat) bool {
 	return current.Pending == snapshot.Pending && !current.LastAt.After(snapshot.LastAt)
+}
+
+func sameChatArchive(current, snapshot *Chat) bool {
+	return current.Source == snapshot.Source && current.SourceID == snapshot.SourceID && current.Created.Equal(snapshot.Created)
 }
 
 // settleCompression advances only when no live pending work changed while the
@@ -165,14 +179,14 @@ func (e *Engine) compressFailed(ctx context.Context, c *Chat, w compressWindow, 
 		return perr
 	}
 	current, ok := e.Store.Chat(c.ID) // archiving may have added messages while the model was called
-	if !ok {
+	if !ok || !sameChatArchive(current, c) {
 		return err
 	}
 	if errors.Is(err, ai.ErrRefused) {
 		settled := settleCompression(current, c, w)
 		current.CompressFailures, current.CompressRetryAt, current.CompressFailReason = 0, time.Time{}, ""
 		current.CompressBackoffRev = compressBackoffRev
-		if perr := e.Store.PutChat(current); perr != nil {
+		if perr := e.Store.putChatCompression(current); perr != nil {
 			return perr
 		}
 		if !settled {
@@ -189,7 +203,7 @@ func (e *Engine) compressFailed(ctx context.Context, c *Chat, w compressWindow, 
 	} else {
 		current.CompressFailReason = ""
 	}
-	if perr := e.Store.PutChat(current); perr != nil {
+	if perr := e.Store.putChatCompression(current); perr != nil {
 		return perr
 	}
 	return fmt.Errorf("%w (failed %d time(s) in a row, next try in %s)", err, current.CompressFailures, wait)
@@ -227,7 +241,7 @@ func (e *Engine) ClearStaleCompressBackoff() int {
 		cur.CompressRetryAt = time.Time{}
 		cur.CompressFailReason = ""
 		cur.CompressBackoffRev = compressBackoffRev
-		if err := e.Store.PutChat(cur); err == nil {
+		if err := e.Store.putChatCompression(cur); err == nil {
 			cleared++
 		}
 		e.Store.chatMu.Unlock()
@@ -245,11 +259,11 @@ func (e *Engine) putCompressed(c *Chat, set func(cur *Chat)) (bool, error) {
 		return false, err
 	}
 	cur, ok := e.Store.Chat(c.ID)
-	if !ok {
+	if !ok || !sameChatArchive(cur, c) {
 		return false, nil
 	}
 	set(cur)
-	if err := e.Store.PutChat(cur); err != nil {
+	if err := e.Store.putChatCompression(cur); err != nil {
 		return false, err
 	}
 	*c = *cur
@@ -258,14 +272,20 @@ func (e *Engine) putCompressed(c *Chat, set func(cur *Chat)) (bool, error) {
 
 // Compress folds a chat's new messages into its summary and tags, then evolves the projects and people it mentions.
 func (e *Engine) Compress(ctx context.Context, c *Chat) error {
+	return e.CompressWith(ctx, c, e.ModelChatCompressor())
+}
+
+// CompressWith uses the selected compressor for this window and publishes its
+// derived result through the existing chat and summary format.
+func (e *Engine) CompressWith(ctx context.Context, c *Chat, compressor ChatCompressor) error {
+	if compressor == nil {
+		return nil
+	}
 	current, ok := e.Store.Chat(c.ID)
 	if !ok {
 		return nil
 	}
 	c = current
-	if e.Model == nil {
-		return nil
-	}
 	// The first compression reads the chat's recent history, the newest that fits one call; every later one reads its
 	// pending messages, oldest first and all of them, in as many calls as it takes (compress_window.go): a backlog's
 	// later calls read up to where it ended (CompressUntil).
@@ -304,17 +324,32 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 		return err
 	}
 	owner := e.knowledgeOwner()
-	in := prompts.RenderKBCompressInput(prompts.KBCompressInput{Language: owner.Language, Name: c.Name, Kind: c.Kind, Automated: c.Kind == "mail" && !HasPeople(c),
-		Pinned: c.Pinned, People: e.pinnedPeople(c.People), Projects: e.knownProjects(), Tags: e.TopTags(40), Summary: e.Store.Summary(KindChat, c.ID), News: news})
+	in := prompts.KBCompressInput{Language: owner.Language, Name: c.Name, Kind: c.Kind, Automated: c.Kind == "mail" && !HasPeople(c),
+		Pinned: c.Pinned, People: e.pinnedPeople(c.People), Projects: e.knownProjects(), Tags: e.TopTags(40), Summary: e.Store.Summary(KindChat, c.ID), News: news}
 
-	var d chatDigest
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	if err := jsonMaxNoThinking(cctx, e.modelFor("kb.compress"), prompts.RenderKBCompress(owner), in, 4000, &d); err != nil {
+	d, err := compressor.DigestChat(cctx, owner, in)
+	if err == nil {
+		err = cctx.Err()
+	}
+	cancel()
+	if err != nil {
 		return e.compressFailed(ctx, c, w, err)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return e.publishChatDigest(c, w, d)
+}
+
+func (e *Engine) publishChatDigest(c *Chat, w compressWindow, d kbwire.ChatDigest) error {
+	// Serialize publication with manual edits, project merges and source removal.
+	// Model calls and archive collection stay outside this lock.
+	e.Store.applyMu.Lock()
+	defer e.Store.applyMu.Unlock()
 	fresh, ok := e.Store.Chat(c.ID)
-	if !ok { // forgotten while the model wrote (ForgetSource): not written back
+	if !ok || !sameChatArchive(fresh, c) {
 		return nil
 	}
 	// Whether compression links the chat goes by the chat as it is now: a lock made while the model wrote counts.
@@ -322,25 +357,26 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 	started := *c // the chat as the model read it; c gets what compression decides, and only that is written back
 	now := e.now().UTC()
 	if strings.TrimSpace(d.Summary) != "" {
-		if err := e.Store.PutSummary(KindChat, c.ID, "# "+c.Name+"\n\n"+d.Summary); err != nil {
+		if err := e.Store.PutSummary(KindChat, c.ID, "# "+fresh.Name+"\n\n"+d.Summary); err != nil {
 			return err
 		}
 	}
-	c.OneLine = oneLine(d.OneLine)
-	imp, rel := calibrateChatScore(c, d.Importance, int(d.Relevance), now)
+	imp, rel := calibrateChatScore(c, d.Importance, d.Relevance, now)
 	applyTags(&c.Tagging, imp, rel, d.Tags, now)
+	var projects []string
 	if HasPeople(c) {
 		for _, p := range d.Projects {
-			slug := e.evolveProject(p.Name, p.Kind, p.Aliases, p.MyRole, c, link, p.Update, now)
-			c.Projects = addUnique(c.Projects, slug)
+			slug := e.evolveProjectLocked(p.Name, p.Kind, p.Aliases, p.MyRole, c, link, p.Update, now)
+			projects = addUnique(projects, slug)
 		}
 	}
 	for _, p := range d.People {
 		e.notePersonNote(c, p.Name, p.Note)
 	}
 	written, err := e.putCompressed(c, func(cur *Chat) {
-		cur.Tagging, cur.OneLine, cur.TagRev = c.Tagging, c.OneLine, tagRev
-		for _, slug := range c.Projects {
+		applyTags(&cur.Tagging, imp, rel, d.Tags, now)
+		cur.OneLine, cur.TagRev = oneLine(d.OneLine), tagRev
+		for _, slug := range projects {
 			// A project deleted while the model ran (project_trash.go) is not linked again.
 			if !slices.Contains(cur.Projects, slug) && !e.Store.projectLive(slug) {
 				continue

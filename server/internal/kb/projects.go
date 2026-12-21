@@ -397,12 +397,16 @@ func (e *Engine) knownProjects() []prompts.KnownProject {
 // evolveProject merges a mention into its project (creating it), links the chat and its people when link says so, and
 // logs the update.
 func (e *Engine) evolveProject(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, now time.Time) string {
+	e.Store.applyMu.Lock()
+	defer e.Store.applyMu.Unlock()
+	return e.evolveProjectLocked(name, kind, aliases, myRole, c, link, update, now)
+}
+
+func (e *Engine) evolveProjectLocked(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, now time.Time) string {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return ""
 	}
-	e.Store.applyMu.Lock()
-	defer e.Store.applyMu.Unlock()
 	p := e.FindProject(name)
 	if p == nil {
 		for _, a := range aliases {
