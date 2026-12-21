@@ -271,11 +271,58 @@ def plan(argv, list_packages, list_patterns, goflags=""):
                        for package in parts for pattern in list_patterns(package)]
 
 
+def _exact_run_partition(command):
+    """Locate the effective exact-list `-run` flag and single package in a `go test` command.
+
+    Returns (token_index, prefix, names, package), where replacing `command[token_index]` with
+    `prefix + "^(<names>)$"` updates the effective `-run` pattern. Returns None if `command` is not a valid
+    single-package exact-list partition.
+    """
+    if command[:2] != ["go", "test"]:
+        return None
+    packages = []
+    last_run = None
+    i = 2
+    while i < len(command):
+        token = command[i]
+        if token in ("--", "-args", "--args"):
+            break
+        flag = flag_token(token)
+        if flag is None:
+            packages.append(token)
+            i += 1
+            continue
+        name, value, has_value = flag
+        if name not in VALUE_FLAGS | BOOL_FLAGS:
+            return None
+        if name in VALUE_FLAGS and not has_value:
+            if i + 1 >= len(command):
+                return None
+            value = command[i + 1]
+            if name in RUN_FLAGS:
+                last_run = (i + 1, "", value)
+            i += 2
+            continue
+        if name in RUN_FLAGS:
+            last_run = (i, token.partition("=")[0] + "=", value)
+        i += 1
+    if last_run is None or len(packages) != 1:
+        return None
+    token_index, prefix, pattern = last_run
+    if not (pattern.startswith("^(") and pattern.endswith(")$") and len(pattern) > 4):
+        return None
+    return token_index, prefix, pattern[2:-2].split("|"), packages[0]
+
+
 def describe(command):
     """A short line for a command: a partition's -run list is thousands of names."""
-    if "-run" in command and command[-1] in go_partitions.PACKAGES:
-        pattern = command[command.index("-run") + 1]
-        return "%s partition (%d tests)" % (command[-1], pattern.count("|") + 1)
+    part = _exact_run_partition(command)
+    if part is not None and part[3] in go_partitions.PACKAGES:
+        return "%s partition (%d tests)" % (part[3], len(part[2]))
+    if command[:2] == ["go", "test"]:
+        parsed = parse_test_args(command[2:])
+        if parsed.valid:
+            return "%d package(s)" % sum(map(is_package, parsed.packages))
     return "%d package(s)" % sum(map(is_package, command))
 
 
@@ -291,15 +338,8 @@ _RESULT = re.compile(r"^--- (?:PASS|FAIL|SKIP): ((?:Test|Example|Fuzz)\w*) \(") 
 
 def partition_tests(command):
     """An exact-list -run command's test names, or None for any other command."""
-    if "-run" not in command:
-        return None
-    i = command.index("-run")
-    if i + 2 >= len(command) or not command[i + 2] or command[i + 2].startswith("-"):  # plan writes -run <pattern> <package>
-        return None
-    pattern = command[i + 1]
-    if not (pattern.startswith("^(") and pattern.endswith(")$")):
-        return None
-    return pattern[2:-2].split("|")
+    part = _exact_run_partition(command)
+    return None if part is None else part[2]
 
 
 def _extract_panic_state(output):
@@ -361,7 +401,10 @@ def unfinished(command, output):
 def _panicked_unpartitioned_packages(command, output):
     """For a multi-package go test -json command without -run, return {pkg: (done, culprits)} for each package whose
     binary panicked (excluding compile failures)."""
-    if command[:2] != ["go", "test"] or "-run" in command:
+    if command[:2] != ["go", "test"]:
+        return {}
+    parsed = parse_test_args(command[2:])
+    if not parsed.valid or parsed.passthrough or parsed.run:
         return {}
     per_pkg = {}
     for line in output.splitlines():
@@ -412,8 +455,11 @@ def _panicked_unpartitioned_packages(command, output):
 
 def with_tests(command, names):
     """The partition command with -run narrowed to names."""
-    i = command.index("-run")
-    return command[:i + 1] + ["^(%s)$" % "|".join(names)] + command[i + 2:]
+    part = _exact_run_partition(command)
+    if part is None:
+        raise ValueError("command has no exact-list -run partition: %r" % (command,))
+    index, prefix, _, _ = part
+    return command[:index] + [prefix + "^(%s)$" % "|".join(names)] + command[index + 1:]
 
 
 def _follow_up_commands_for_package(command, package, remaining):
