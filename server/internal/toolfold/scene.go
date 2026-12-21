@@ -86,7 +86,19 @@ const (
 	// the other scenes. The matching Agent and AgentLeader review-bound exceptions are pinned in core_budget_test.go.
 	AgentCoreBudget       = 13 * 1024
 	AgentLeaderCoreBudget = 28 * 1024
+	// SupervisingSupplementBudget is what the supervising supplement (SupervisingCoreTools) may add to the Ordinary
+	// and Space cores (#36518): the four tools' measured compact definitions (en render), nothing more.
+	SupervisingSupplementBudget = 1
 )
+
+// SupervisingCoreBudget is scene's core budget with the supervising supplement, or SceneBudget for a scene that does
+// not take it.
+func SupervisingCoreBudget(scene Scene) int {
+	if SupervisingSupplement(scene) {
+		return SceneBudget(scene) + SupervisingSupplementBudget
+	}
+	return SceneBudget(scene)
+}
 
 // SceneBudget returns the pinned core byte budget for a folding scene, or 0 for scenes that do not use a new core
 // (Background, Aside, Guest).
