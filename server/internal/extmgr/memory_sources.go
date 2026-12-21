@@ -31,8 +31,7 @@ import (
 // (projectContext, inboxContext), its connectors' read tools in the assistant's conversations (memoryWithheld), its
 // own MCP servers in the assistant (assistantMCPServers) and the skills in its data directory (extensionSkills).
 
-// MemoryReadBounds are the bounds of reading one memory_sources contribution for an assembly; the assistant gives
-// them (memory_extension_wire.go), so they are written once.
+// MemoryReadBounds bound a complete read of one memory_sources contribution.
 type MemoryReadBounds struct {
 	// PageLimit is the limit each call asks for. MaxPages (when > 0), ReadTimeout and TotalMost bound the complete read, never a prefix.
 	PageLimit   int
@@ -42,6 +41,14 @@ type MemoryReadBounds struct {
 	// CallTimeout bounds one call; AnswerMost is the most bytes one answer may hold.
 	CallTimeout time.Duration
 	AnswerMost  int
+}
+
+// DefaultMemoryReadBounds bounds the complete provider read before caching or assembly.
+func DefaultMemoryReadBounds() MemoryReadBounds {
+	return MemoryReadBounds{
+		PageLimit: 200, MaxPages: 250, ReadTimeout: 2 * time.Minute,
+		TotalMost: 128 << 20, CallTimeout: 10 * time.Second, AnswerMost: 1 << 20,
+	}
 }
 
 // MemorySourceRead is what one memory_sources contribution answered: its pages in the order read, or why none (Err;

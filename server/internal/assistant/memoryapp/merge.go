@@ -1,6 +1,10 @@
 package memoryapp
 
-import "github.com/nwverse/persona/sdk/go/wire"
+import (
+	"slices"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+)
 
 // SourceRead is a detached result from one shared memory provider.
 type SourceRead struct {
@@ -38,6 +42,11 @@ func (m Merged) Failed() bool                  { return m.failed }
 
 // MergeSources preserves the first occurrence of each validated id and keeps failed sources out of the pool.
 func MergeSources(reads []SourceRead) Merged {
+	if slices.ContainsFunc(reads, func(r SourceRead) bool { return r.namespace != "" }) {
+		// Assembly spends from the end. Configured providers arrive highest priority first.
+		reads = slices.Clone(reads)
+		slices.Reverse(reads)
+	}
 	out := Merged{tagged: true}
 	var semantic map[string]int
 	failed := false

@@ -87,8 +87,8 @@ func TestConfiguredMemoryEntryIdentityAndDeliveryIDs(t *testing.T) {
 	primary := ReadSource("primary", "memory", "sample", "Primary", page, nil, true, false)
 	overlay := ReadSource("overlay", "memory", "sample", "Overlay", page, nil, true, false)
 	merged := MergeSources([]SourceRead{primary, overlay}).Entries()
-	if len(merged) != 2 || merged[0].ID() != "primary/memory/sample/shared" || merged[1].ID() != "overlay/memory/sample/shared" {
-		t.Fatalf("source identities collided: %+v", merged)
+	if len(merged) != 2 || merged[0].ID() != "overlay/memory/sample/shared" || merged[1].ID() != "primary/memory/sample/shared" {
+		t.Fatalf("expected distinct IDs with the primary last for assembly: %+v", merged)
 	}
 	if both := Combine(merged[:1], merged[1:]); len(both) != 2 {
 		t.Fatalf("scene/pool merge lost a provider: %+v", both)
