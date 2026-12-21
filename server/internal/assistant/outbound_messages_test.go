@@ -935,26 +935,21 @@ func TestOutboundMessageSendLearnsBotStandingRuleAndBlocksUserIdentity(t *testin
 		ctx := context.Background()
 
 		for i := 1; i <= 4; i++ {
-			done := make(chan error, 1)
-			go func(idx int) {
-				_, err := h.Service.toolMessageSend(ctx, "server", "s1", standingJSON(t, map[string]string{
-					"channel": "larkcli", "target": target, "text": "Personal identity message.", "idempotency_key": fmt.Sprintf("user-send-%d", idx),
-				}))
-				done <- err
-			}(i)
-			card, ok := awaitCard(h.Service)
-			if !ok || card.ToolName != "message_send" {
+			raw := standingJSON(t, map[string]string{
+				"channel": "larkcli", "target": target, "text": "Personal identity message.", "idempotency_key": fmt.Sprintf("user-send-%d", i),
+			})
+			card, done := startMessageSendCard(t, h.Service, "server", "s1", string(raw))
+			if card.ToolName != "message_send" {
 				t.Fatalf("missing card on user send %d", i)
 			}
 			if card.Suggestion != nil {
 				t.Fatalf("user-identity send %d must NEVER carry a rule suggestion: %+v", i, card.Suggestion)
 			}
-			allow := true
-			if _, err := h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &allow})}); err != nil {
+			if _, err := h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: json.RawMessage(`{"allow":true}`)}); err != nil {
 				t.Fatal(err)
 			}
-			if err := <-done; err != nil {
-				t.Fatalf("user send %d failed: %v", i, err)
+			if r := <-done; r.err != nil {
+				t.Fatalf("user send %d failed: %v", i, r.err)
 			}
 		}
 		st.evMu.Lock()
@@ -1790,7 +1785,7 @@ func TestOutboundStandingBotGroupReplyVerificationAndFailClosed(t *testing.T) {
 func TestMessageSendPairedGroupBot(t *testing.T) {
 	const target, key = "oc_example_group", "bot:builtin:0123456789abcdef0123456789abcdef"
 	const sender = "larkcli:" + key
-	for _, tc := range []string{"exact grant", "approval", "user default", "private", "strict lint", "wildcard", "lost membership", "uncertain receipt"} {
+	for _, tc := range []string{"exact grant", "approval", "user default", "private", "strict lint", "wildcard", "lost membership", "failed probe", "uncertain receipt"} {
 		t.Run(tc, func(t *testing.T) {
 			f := newFakeHub().withMachine()
 			st := &outboundMemoryStore{inboxMemStore: newInboxMemStore()}
@@ -1803,6 +1798,12 @@ func TestMessageSendPairedGroupBot(t *testing.T) {
 					t.Errorf("unexpected probe: %+v", p)
 				}
 				opts := []assistantwire.InboxOutboundOption{{Key: sender, Connector: "larkcli", OptionKey: key, Label: "Bot", Identity: connectorwire.OutboundIdentityBot, ChatScope: connectorwire.OutboundChatScopeGroup, DispatchTarget: target, ResolvedTarget: target}}
+				if tc == "failed probe" {
+					if p.Connector != "" {
+						return assistantwire.InboxOutboundPrepareResult{HasCapOutboundSend: true}, nil
+					}
+					opts[0].Connector, opts[0].Key, opts[0].OptionKey = "other", "other:bot", "bot"
+				}
 				if p.Connector == "" {
 					opts = append(opts, assistantwire.InboxOutboundOption{Key: "lark:user", Connector: "lark", OptionKey: "user", Label: "Me", Identity: connectorwire.OutboundIdentityUser, ChatScope: connectorwire.OutboundChatScopeGroup})
 				}
@@ -1828,6 +1829,13 @@ func TestMessageSendPairedGroupBot(t *testing.T) {
 			}
 			payload := map[string]any{"channel": "larkcli", "target": target, "text": "Group update.", "idempotency_key": "paired-group"}
 			switch tc {
+			case "failed probe", "approval":
+				setSettings(t, s, func(v *Settings) {
+					v.Main, v.MachineID, v.OrchestrationPolicy = "s1", "server", orchestrationAutonomous
+				})
+				if !s.autonomousCaller(t.Context(), "server", "s1").Allowed() {
+					t.Fatal("expected a trusted caller")
+				}
 			case "wildcard":
 				g := messageTestGrant("assistant_message")
 				g.Messages.Target = ""
@@ -1872,6 +1880,9 @@ func TestMessageSendPairedGroupBot(t *testing.T) {
 				want = 1
 			}
 			expectedDefault := proto.SenderKey(sender)
+			if tc == "failed probe" {
+				expectedDefault = "other:bot"
+			}
 			if tc == "user default" {
 				expectedDefault = ""
 			}
@@ -1879,7 +1890,11 @@ func TestMessageSendPairedGroupBot(t *testing.T) {
 				tc == "private" && !card.Private || tc == "strict lint" && (card.LintReport == nil || len(card.LintReport.HardBlocks) == 0) {
 				t.Fatalf("calls=%d card=%+v", calls, card)
 			}
-			if _, err := s.Action(t.Context(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &allow})}); err != nil {
+			answer := proto.Resolution{Allow: &allow}
+			if tc == "approval" {
+				answer.SelectedSender = sender
+			}
+			if _, err := s.Action(t.Context(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, answer)}); err != nil {
 				t.Fatal(err)
 			}
 			if r := <-done; (r.err == nil) != allow {

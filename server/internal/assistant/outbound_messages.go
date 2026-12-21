@@ -886,7 +886,9 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 	if in.ReplyTo != "" && replyPreview == "" && !suppressReplyPreview {
 		replyPreview = s.lookupInboxReplyPreview(in.Channel, in.Target, in.ReplyTo, visCfg)
 	}
-	autoSendEligible := !outboundvoice.IsGroupBotKey(defaultSender) && autonomy.MessageSendSenderAllowsAutonomous(identity, protoOpts, defaultSender) && s.autonomousCaller(ctx, machine, session).Allowed()
+	// A failed standing probe must not become autonomous delivery through another option.
+	autoSendEligible := grant == nil && !outboundvoice.IsGroupBotKey(defaultSender) &&
+		autonomy.MessageSendSenderAllowsAutonomous(identity, protoOpts, defaultSender) && s.autonomousCaller(ctx, machine, session).Allowed()
 	if !needsPrivacyReview && autoSendEligible && privacyScreenedText != prepared.WireText {
 		needsPrivacyReview, privacyScreenedText = s.outboundPrivacyNeedsOwner(ctx, prepared.WireText), prepared.WireText
 	}
