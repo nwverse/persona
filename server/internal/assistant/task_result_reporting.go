@@ -174,6 +174,8 @@ func (s *Service) resumeDeferredTaskAction(ctx context.Context, t Todo, expected
 	}
 	if current, err := s.taskResultRunCurrent(ctx, t.ID, e); err != nil || !current {
 		return err == nil
+	} else if s.tasks.turns.judging.Stopped() {
+		return false // stopped for good while the run was read: the next service releases it (stopTasks)
 	}
 	d := *e.deferredAction()
 	if e.Signal != nil || d.Outcome != "" {
@@ -259,19 +261,21 @@ func (s *Service) requestTaskResult(ctx context.Context, id string, resultID ass
 		return nil, err
 	}
 	s.todosChanged(ctx)
-	go func() {
-		send, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskDoneTimeout)
+	// The drain waits for the release; a service stopped for good leaves it to the next one (resumeTurn), and its
+	// context ends with the stop (stopTasks): the owner's choice above is written, nothing is released after it.
+	s.tasks.turns.judging.Go(context.WithoutCancel(ctx), id, func(ctx context.Context) {
+		send, cancel := context.WithTimeout(ctx, taskDoneTimeout)
 		defer cancel()
-		if s.taskCompletionCurrent(send, t, e.Work) {
+		if s.taskCompletionCurrent(send, t, e.Work) && !s.tasks.turns.judging.Stopped() {
 			s.resumeDeferredTaskAction(send, t, e)
 		}
-	}()
+	})
 	return taskapp.DescribeResult(s.lang(ctx), e.deferredAction()), nil
 }
 
 func (s *Service) taskResultRoutes() {
 	c := taskRoutesOf(s)
-	c.HandleWave0S1("POST /api/v1/todos/{id}/send-result", c.ResultHandler(s.requestTaskResult))
+	c.HandleWave0S1("POST /api/v1/todos/{id}/send-result", c.ResultHandler(s.tasks.turns.judging.Track, s.requestTaskResult))
 }
 
 func (s *Service) taskResultReviewSignal(ctx context.Context, g superviseSignal) (superviseSignal, bool) {

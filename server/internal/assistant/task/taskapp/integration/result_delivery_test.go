@@ -38,17 +38,17 @@ func (h *resultHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (jso
 // Fail only the turn ledger write that records a refusal. Relay state remains writable.
 type refusalStore struct{ *db.DB }
 
-func (st refusalStore) PutSetting(ctx context.Context, key string, value any) error {
+func (st refusalStore) CompareSettingRevision(ctx context.Context, key string, expectedRev int64, value any) (int64, bool, error) {
 	if key == "assistant.task_turns" {
 		raw, err := json.Marshal(value)
 		if err != nil {
-			return err
+			return 0, false, err
 		}
 		if strings.Contains(string(raw), `"orchestrator_conflict":true`) {
-			return errors.New("turn ledger write failed")
+			return 0, false, errors.New("turn ledger write failed")
 		}
 	}
-	return st.DB.PutSetting(ctx, key, value)
+	return st.DB.CompareSettingRevision(ctx, key, expectedRev, value)
 }
 
 func resultService(t *testing.T, hub *resultHub, store assistant.Store) *assistant.Service {

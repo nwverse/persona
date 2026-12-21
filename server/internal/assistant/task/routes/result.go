@@ -15,7 +15,10 @@ import (
 )
 
 // ResultHandler serves the owner-only result release on both task routes.
-func (c *Component) ResultHandler(release func(context.Context, string, assistantwire.TaskResultID) (*assistantwire.TaskResultReport, error)) http.HandlerFunc {
+func (c *Component) ResultHandler(
+	track func(context.Context, string) (context.Context, func(), bool),
+	release func(context.Context, string, assistantwire.TaskResultID) (*assistantwire.TaskResultReport, error),
+) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-tasks.result_owner_only"))
@@ -28,11 +31,18 @@ func (c *Component) ResultHandler(release func(context.Context, string, assistan
 			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-tasks.result_id_required"))
 			return
 		}
-		if err := c.host.EnsureTodosLoaded(r.Context()); err != nil {
+		id := r.PathValue("id")
+		ctx, leave, ok := track(r.Context(), id)
+		if !ok {
 			apierr.Write(w, http.StatusServiceUnavailable, c.host.TodosUnavailable())
 			return
 		}
-		out, err := release(r.Context(), r.PathValue("id"), in.ResultID)
+		defer leave()
+		if err := c.host.EnsureTodosLoaded(ctx); err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, c.host.TodosUnavailable())
+			return
+		}
+		out, err := release(ctx, id, in.ResultID)
 		switch {
 		case errors.Is(err, db.ErrTodoNotFound):
 			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-todos.not_found"))

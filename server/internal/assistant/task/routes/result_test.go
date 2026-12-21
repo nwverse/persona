@@ -25,11 +25,13 @@ func TestResultHandlerKeepsBothOwnerRoutes(t *testing.T) {
 			for _, tc := range []struct {
 				name, role, body    string
 				state               assistantwire.TaskResultState
+				stopped             bool
 				releaseErr, loadErr error
 				status, calls       int
 			}{
 				{name: "answer only", role: "watch", status: http.StatusForbidden},
 				{name: "invalid result", body: `{"result_id":""}`, status: http.StatusBadRequest},
+				{name: "stopped service", stopped: true, status: http.StatusServiceUnavailable},
 				{name: "unavailable store", loadErr: errUnavailable, status: http.StatusServiceUnavailable},
 				{name: "no task", releaseErr: db.ErrTodoNotFound, status: http.StatusNotFound, calls: 1},
 				{name: "stale result", releaseErr: taskapp.ErrTaskResultChanged, status: http.StatusConflict, calls: 1},
@@ -42,7 +44,13 @@ func TestResultHandlerKeepsBothOwnerRoutes(t *testing.T) {
 					h.loadErr = tc.loadErr
 					c := New(h, assistantwire.AssistantID)
 					calls := 0
-					handler := c.ResultHandler(func(_ context.Context, id string, result assistantwire.TaskResultID) (*assistantwire.TaskResultReport, error) {
+					track := func(ctx context.Context, id string) (context.Context, func(), bool) {
+						if id != "task-1" {
+							t.Errorf("track called with %q", id)
+						}
+						return ctx, func() {}, !tc.stopped
+					}
+					handler := c.ResultHandler(track, func(_ context.Context, id string, result assistantwire.TaskResultID) (*assistantwire.TaskResultReport, error) {
 						calls++
 						if id != "task-1" || result != "result-1" {
 							t.Errorf("release called with %q, %q", id, result)
