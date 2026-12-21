@@ -379,7 +379,7 @@ func ValidProcedure(p assistantwire.MemoryReflectProcedure) bool {
 			return false
 		}
 		for _, text := range field {
-			if strings.TrimSpace(text) == "" || len(text) > 2000 {
+			if strings.TrimSpace(text) == "" || len(text) > 2000 || lessonHasSecret(text) {
 				return false
 			}
 		}

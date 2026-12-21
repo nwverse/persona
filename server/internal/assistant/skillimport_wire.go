@@ -73,7 +73,7 @@ func (h *skillImportHost) ReflectSkill(ctx context.Context, project, proposal st
 		return assistantwire.MemoryReflectProposal{}, err
 	}
 	for _, candidate := range memorydream.ProjectProposals(project, history, time.Now()) {
-		if string(candidate.ID) == proposal && candidate.Kind == assistantwire.MemoryReflectProposalKindSkill && candidate.Status == assistantwire.MemoryReflectProposalStatusPending && candidate.Sop != nil && safeReflectProcedure(candidate.Sop.Procedure) {
+		if string(candidate.ID) == proposal && candidate.Kind == assistantwire.MemoryReflectProposalKindSkill && candidate.Status == assistantwire.MemoryReflectProposalStatusPending && candidate.Sop != nil && memorydream.ValidProcedure(candidate.Sop.Procedure) {
 			return candidate, nil
 		}
 	}
