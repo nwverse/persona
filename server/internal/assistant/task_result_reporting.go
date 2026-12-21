@@ -231,7 +231,7 @@ func (s *Service) resumeDeferredTaskAction(ctx context.Context, t Todo, expected
 	return now.Signal != nil || a != nil && a.AutoReview != nil && a.AutoReview.Work == e.Work.UTC().Format(time.RFC3339Nano)
 }
 
-func (s *Service) requestTaskResult(ctx context.Context, id, resultID string) (*taskResultReport, error) {
+func (s *Service) requestTaskResult(ctx context.Context, id string, resultID assistantwire.TaskResultID) (*taskResultReport, error) {
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
 	t, ok := s.todoNow(id)
@@ -269,6 +269,11 @@ func (s *Service) requestTaskResult(ctx context.Context, id, resultID string) (*
 	return taskapp.DescribeResult(s.lang(ctx), e.deferredAction()), nil
 }
 
+func (s *Service) taskResultRoutes() {
+	c := taskRoutesOf(s)
+	c.HandleWave0S1("POST /api/v1/todos/{id}/send-result", c.ResultHandler(s.requestTaskResult))
+}
+
 func (s *Service) taskResultReviewSignal(ctx context.Context, g superviseSignal) (superviseSignal, bool) {
 	if g.Kind != sigReview || g.Recipient != "" || g.externalPRReview() {
 		return g, true
@@ -288,7 +293,7 @@ func (s *Service) taskResultReviewSignal(ctx context.Context, g superviseSignal)
 	if !d.Released || d.Outcome != "" {
 		return g, false
 	}
-	g.Key, g.TaskResultID, g.To = taskapp.ResultSignalKey(d), d.ResultID, d.Parent
+	g.Key, g.TaskResultID, g.To = taskapp.ResultSignalKey(d), string(d.ResultID), d.Parent
 	return g, true
 }
 
@@ -311,7 +316,7 @@ func (s *Service) taskResultSignalCurrent(ctx context.Context, g superviseSignal
 		// in the outbox. Only the explicit retry can now send this review.
 		return d == nil || d.ReviewSince.IsZero() || !e.resultReviewCurrent(t.Supervision), nil
 	}
-	if d == nil || d.ResultID != g.TaskResultID || taskapp.ResultSignalKey(d) != g.Key ||
+	if d == nil || string(d.ResultID) != g.TaskResultID || taskapp.ResultSignalKey(d) != g.Key ||
 		d.Outcome != "" || !s.taskResultStillCurrent(t, e) {
 		return false, nil
 	}
@@ -346,7 +351,7 @@ func (s *Service) refusedReviewResult(g superviseSignal, e taskTurn, to string) 
 		(g.Key != reviewKey(v) && g.Key != ordinaryReviewKey(*v.PendingSince)) || v.handoffResult() != nil {
 		return deferredTaskAction{}, false
 	}
-	d := deferredTaskAction{Parent: to, Round: v.Round, ResultID: randomHex(12), Released: true,
+	d := deferredTaskAction{Parent: to, Round: v.Round, ResultID: assistantwire.TaskResultID(randomHex(12)), Released: true,
 		ReviewSince: v.PendingSince.UTC().Truncate(time.Microsecond)}
 	j := *e.Judged
 	j.Deferred, e.Judged = &d, &j
@@ -360,7 +365,7 @@ func (s *Service) recordTaskResultOutcome(ctx context.Context, signals []supervi
 		if g.TaskResultID == "" && (refusedTo == "" || !g.ordinaryTaskReview()) {
 			continue
 		}
-		changed, err := taskapp.RecordResultOutcome(ctx, g.Todo, g.TaskResultID, g.Key, outcome, refusedTo != "", s.readResultTurn,
+		changed, err := taskapp.RecordResultOutcome(ctx, g.Todo, assistantwire.TaskResultID(g.TaskResultID), g.Key, outcome, refusedTo != "", s.readResultTurn,
 			func(e taskTurn) *deferredTaskAction {
 				if g.TaskResultID != "" {
 					return e.deferredAction()

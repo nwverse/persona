@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -306,7 +307,7 @@ func readTestResult(t *testing.T, s *Service, id string) taskResultReport {
 	return body.Todo.Result
 }
 
-func postTestResult(s *Service, id, resultID string) *httptest.ResponseRecorder {
-	raw, _ := json.Marshal(map[string]string{"result_id": resultID})
+func postTestResult(s *Service, id string, resultID assistantwire.TaskResultID) *httptest.ResponseRecorder {
+	raw, _ := json.Marshal(map[string]assistantwire.TaskResultID{"result_id": resultID})
 	return serve(s, http.MethodPost, "/api/v1/todos/"+id+"/send-result", string(raw))
 }

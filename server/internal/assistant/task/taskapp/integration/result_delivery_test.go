@@ -72,9 +72,9 @@ func readResult(t *testing.T, s *assistant.Service, id string) assistantwire.Tas
 	return detail.Todo.Result
 }
 
-func postResult(t *testing.T, s *assistant.Service, id, result string) int {
+func postResult(t *testing.T, s *assistant.Service, id string, result assistantwire.TaskResultID) int {
 	t.Helper()
-	status, _ := resumeHTTPJSON(t, s, http.MethodPost, "/api/v1/todos/"+id+"/send-result", map[string]string{"result_id": result})
+	status, _ := resumeHTTPJSON(t, s, http.MethodPost, "/api/v1/todos/"+id+"/send-result", map[string]assistantwire.TaskResultID{"result_id": result})
 	return status
 }
 

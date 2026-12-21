@@ -11,13 +11,14 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-func TestRegisterResultKeepsBothOwnerRoutes(t *testing.T) {
+func TestResultHandlerKeepsBothOwnerRoutes(t *testing.T) {
+	const legacy = "POST /api/v1/todos/{id}/send-result"
 	for _, route := range []struct {
 		name    string
 		pattern string
 		path    string
 	}{
-		{"todo", "POST /api/v1/todos/{id}/send-result", "/api/v1/todos/task-1/send-result"},
+		{"todo", legacy, "/api/v1/todos/task-1/send-result"},
 		{"task", assistantwire.RouteTaskSendResult, "/api/v1/tasks/task-1/send-result"},
 	} {
 		t.Run(route.name, func(t *testing.T) {
@@ -40,13 +41,14 @@ func TestRegisterResultKeepsBothOwnerRoutes(t *testing.T) {
 					h.loadErr = tc.loadErr
 					c := New(h, assistantwire.AssistantID)
 					calls := 0
-					c.RegisterResult(func(_ context.Context, id, result string) (*assistantwire.TaskResultReport, error) {
+					handler := c.ResultHandler(func(_ context.Context, id string, result assistantwire.TaskResultID) (*assistantwire.TaskResultReport, error) {
 						calls++
 						if id != "task-1" || result != "result-1" {
 							t.Errorf("release called with %q, %q", id, result)
 						}
 						return &assistantwire.TaskResultReport{ID: result, State: tc.state}, tc.releaseErr
 					})
+					c.HandleWave0S1(legacy, handler)
 					body := tc.body
 					if body == "" {
 						body = `{"result_id":"result-1"}`

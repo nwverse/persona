@@ -14,15 +14,15 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// RegisterResult installs the owner-only result release on both task routes.
-func (c *Component) RegisterResult(release func(context.Context, string, string) (*assistantwire.TaskResultReport, error)) {
-	c.HandleWave0S1("POST /api/v1/todos/{id}/send-result", func(w http.ResponseWriter, r *http.Request) {
+// ResultHandler serves the owner-only result release on both task routes.
+func (c *Component) ResultHandler(release func(context.Context, string, assistantwire.TaskResultID) (*assistantwire.TaskResultReport, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-tasks.result_owner_only"))
 			return
 		}
 		var in struct {
-			ResultID string `json:"result_id"`
+			ResultID assistantwire.TaskResultID `json:"result_id"`
 		}
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&in) != nil || in.ResultID == "" {
 			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-tasks.result_id_required"))
@@ -50,5 +50,5 @@ func (c *Component) RegisterResult(release func(context.Context, string, string)
 				apierr.WriteJSON(w, out)
 			}
 		}
-	})
+	}
 }

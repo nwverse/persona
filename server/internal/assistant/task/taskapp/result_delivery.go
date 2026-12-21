@@ -24,7 +24,7 @@ var ErrTaskResultChanged = errors.New("the task result has changed")
 // ResultSignalKey identifies one send within a result. Only an explicit retry
 // of a confirmed refusal may advance the attempt.
 func ResultSignalKey(d *assistantwire.DeferredTaskAction) string {
-	return "result@" + d.ResultID + "/" + strconv.FormatUint(d.Attempt, 10)
+	return "result@" + string(d.ResultID) + "/" + strconv.FormatUint(d.Attempt, 10)
 }
 
 // ResultReviewMatches binds a receipt to its assigned supervisor and round.
@@ -72,7 +72,7 @@ func ReleaseResult(d *assistantwire.DeferredTaskAction) (assistantwire.DeferredT
 // concurrent write wins, re-read and revalidate the same attempt. An empty
 // result ID denotes an ordinary review whose first receipt is supplied by
 // action only while that review still owns the current turn.
-func RecordResultOutcome[T any](ctx context.Context, todo, id, key, outcome string, modelRefusal bool,
+func RecordResultOutcome[T any](ctx context.Context, todo string, id assistantwire.TaskResultID, key, outcome string, modelRefusal bool,
 	read func(context.Context, string) (T, bool),
 	action func(T) *assistantwire.DeferredTaskAction,
 	replace func(context.Context, string, T, assistantwire.DeferredTaskAction, bool) (T, error)) (bool, error) {

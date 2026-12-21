@@ -184,7 +184,7 @@ func (s *Service) replayTurnSignal(todo string, expected taskTurn) {
 		if d.Outcome != "" {
 			return
 		}
-		g.TaskResultID, g.To = d.ResultID, d.Parent
+		g.TaskResultID, g.To = string(d.ResultID), d.Parent
 	}
 	if sig.Unlinked && current.Judged != nil {
 		g.Unlinked = current.Judged.Unlinked
