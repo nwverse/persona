@@ -301,6 +301,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const machines = useAssistantMachines(manager);
   const readOnlySession = useStore((s) => s.readOnlySession);
   const [info, setInfo] = useState<AssistantState | null>(null);
+  const loadGeneration = useRef(0);
   const githubAuthStatus = useDeliveryGateAuthStatus(manager, info, scopedApi);
   const workspaceSettingsInModule = info?.tasks_kernel === true && moduleOn("task-workspace", undefined, manager);
   const taskWorkspaceHref = integrationHref({ kind: "builtin_module", id: "task-workspace" }, manager);
@@ -970,25 +971,43 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     }
   };
 
-  const loadMemory = async () => {
+  const loadMemory = async (generation?: number) => {
+    const current = () => generation === undefined || loadGeneration.current === generation;
     try {
       const r = await scopedApi<{ files: MemoryFile[] }>("/assistant/memory?view=cards");
+      if (!current()) return;
       setFiles(r.files ?? []);
       setMemoryError("");
     } catch (e) {
+      if (!current()) return;
       setMemoryError(errorText(e));
       setFiles((f) => f ?? []);
     }
   };
 
   const load = () => {
+    const generation = ++loadGeneration.current;
+    const current = () => loadGeneration.current === generation;
     setError("");
-    scopedApi<AssistantState>("/assistant").then(r => { setInfo(r); if (r.manager === manager && manager === defaultId && owner === credentialOwner()) applyAssistantDictationConfig(r); }, (e) => setError(errorText(e)));
-    scopedApi<MainExecution>("/assistant?view=main-runtime").then(setExecution, () => setExecution(null));
-    scopedApi<{ tasks: Task[] }>("/assistant/tasks").then((r) => setTasks(r.tasks ?? []), () => setTasks([]));
-    void loadMemory();
+    scopedApi<AssistantState>("/assistant").then(r => {
+      if (!current()) return;
+      setInfo(r);
+      if (r.manager === manager && manager === defaultId && owner === credentialOwner()) applyAssistantDictationConfig(r);
+    }, (e) => { if (current()) setError(errorText(e)); });
+    scopedApi<MainExecution>("/assistant?view=main-runtime").then(
+      (r) => { if (current()) setExecution(r); },
+      () => { if (current()) setExecution(null); },
+    );
+    scopedApi<{ tasks: Task[] }>("/assistant/tasks").then(
+      (r) => { if (current()) setTasks(r.tasks ?? []); },
+      () => { if (current()) setTasks([]); },
+    );
+    void loadMemory(generation);
   };
-  useEffect(load, []);
+  useEffect(() => {
+    load();
+    return () => { loadGeneration.current++; };
+  }, []);
 
   const machineSave = useAssistantMachine({ manager, info, setInfo, scopedApi, setError, onSaved: load });
   const machine = machines.find((m) => m.id === info?.machine_id);
