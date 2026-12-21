@@ -302,6 +302,9 @@ type relayMsg struct {
 	ConfirmFails int       `json:"confirm_fails,omitempty"`
 	// DeliveryQueued records that the logical input queue or runtime accepted this exact send for later execution.
 	DeliveryQueued bool `json:"delivery_queued,omitempty"`
+	// ReviewRefusal retains a terminal refusal while its task receipt cannot
+	// be written. A drain retries only the ledger write, never the send.
+	ReviewRefusal string `json:"review_refusal,omitempty"`
 	// Quote: the owner's message the sender carried (conversation_send / conversation_new quote), as the hub verified
 	Quote *relayRequest `json:"quote,omitempty"`
 	// Chat: what a chat_reply tells (chat_reply.go, #10777), so a later batch of the same chat merges into it. A version

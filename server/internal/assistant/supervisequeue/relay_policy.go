@@ -179,6 +179,8 @@ func SendNotTaken(err error, failure int, code, machineOfflineCode string) bool 
 // RefusedBodyKey returns the i18n key for a permanent relay refusal notification body.
 func RefusedBodyKey(tool, superviseTool, code string, runtimeRefusal bool) string {
 	switch {
+	case code == proto.CodeOrchestratorOverrideUnsupported:
+		return "rpc-errors.orchestrator_override_unsupported"
 	case code == assistantwire.CodeSupervisionAccount:
 		return "rpc-errors.assistant_supervision_account"
 	case tool == superviseTool && runtimeRefusal:

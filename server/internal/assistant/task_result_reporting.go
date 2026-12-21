@@ -34,6 +34,10 @@ type deferredTaskAction struct {
 	Round      int       `json:"round,omitempty"`
 	Attempt    uint64    `json:"attempt,omitempty"`
 	Outcome    string    `json:"outcome,omitempty"`
+	// A refused ordinary review reuses the existing result release protocol.
+	// Bind it to the pending round so an old retry can never reopen another one.
+	ReviewSince          time.Time `json:"review_since,omitzero"`
+	OrchestratorConflict bool      `json:"orchestrator_conflict,omitempty"`
 }
 
 type taskResultReport struct {
@@ -127,6 +131,10 @@ func (e taskTurn) resultReviewCurrent(v *Supervision) bool {
 	if d == nil || v == nil || v.Round != d.Round || v.Supervisor != d.Parent {
 		return false
 	}
+	if !d.ReviewSince.IsZero() && (v.State != reviewPending || v.PendingSince == nil ||
+		!v.PendingSince.Truncate(time.Microsecond).Equal(d.ReviewSince)) {
+		return false
+	}
 	review := triageLatestReview(v)
 	return review == nil || !review.At.After(e.Judged.At)
 }
@@ -139,15 +147,20 @@ func (s *Service) taskResultRunCurrent(ctx context.Context, id string, e taskTur
 	return err == nil && run != nil && *run == *e.Judged.Run, err
 }
 
+// The bool distinguishes an unavailable ledger from a loaded ledger with no turn.
+func (s *Service) readResultTurn(ctx context.Context, id string) (taskTurn, bool) {
+	b := &s.tasks.turns
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	loaded := s.turnsReadLocked(ctx)
+	return b.doc.Turns[id], loaded
+}
+
 func (s *Service) taskResultReport(ctx context.Context, t Todo) *taskResultReport {
 	if t.DoneAt != nil || t.Supervision == nil || t.Origin == "" {
 		return nil
 	}
-	b := &s.tasks.turns
-	b.mu.Lock()
-	loaded := s.turnsReadLocked(ctx)
-	e := b.doc.Turns[t.ID]
-	b.mu.Unlock()
+	e, loaded := s.readResultTurn(ctx, t.ID)
 	if !loaded {
 		rejectTodoListCache(ctx)
 	}
@@ -176,6 +189,9 @@ func (s *Service) resultReport(ctx context.Context, e taskTurn) *taskResultRepor
 		}
 	}
 	report.CanSend = report.State == taskResultWaiting || report.State == taskResultRetryable
+	if report.State == taskResultRetryable && d.OrchestratorConflict {
+		report.Reason = i18n.T(s.lang(ctx), "assistant-tasks.result_model_conflict")
+	}
 	return report
 }
 
@@ -186,7 +202,8 @@ func (s *Service) replaceDeferredTaskAction(ctx context.Context, id string, expe
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	e, ok := b.doc.Turns[id]
-	if !ok || e.Judged != expected.Judged || !e.Work.Equal(expected.Work) {
+	if !ok || e.Judged != expected.Judged || !e.Work.Equal(expected.Work) ||
+		(e.deferredAction() == nil && e.Signal != expected.Signal) {
 		return taskTurn{}, errTaskResultChanged
 	}
 	next := e
@@ -218,7 +235,8 @@ func (s *Service) resumeDeferredTaskAction(ctx context.Context, t Todo, expected
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
 	e, ok := s.turnOf(ctx, t.ID)
-	if !ok || e.deferredAction() == nil || !e.Work.Equal(expected.Work) || e.deferredAction().ResultID != expected.deferredAction().ResultID {
+	if !ok || e.deferredAction() == nil || !e.Work.Equal(expected.Work) || e.deferredAction().ResultID != expected.deferredAction().ResultID ||
+		e.deferredAction().Attempt != expected.deferredAction().Attempt {
 		return true
 	}
 	t, ok = s.todoNow(t.ID)
@@ -251,6 +269,13 @@ func (s *Service) resumeDeferredTaskAction(ctx context.Context, t Todo, expected
 	j := e.Judged
 	c := j.Check
 	c.run, c.reasonKey, c.unlinked = j.Run, j.ReasonKey, j.Unlinked
+	if !d.ReviewSince.IsZero() {
+		// This round was already closed and judged. Retry only the review
+		// handback, never the work, automatic review or acceptance.
+		s.signal(superviseSignal{Todo: t.ID, Kind: sigReview, Key: reviewKey(t.Supervision), Detail: c.Reason})
+		now, _ := s.turnOf(ctx, t.ID)
+		return now.Work.Equal(e.Work) && now.Signal.matches(superviseSignal{Kind: sigReview, Key: d.signalKey(), To: d.Parent})
+	}
 	if d.Close {
 		reason := c.Reason
 		if reason == "" {
@@ -306,6 +331,7 @@ func (s *Service) requestTaskResult(ctx context.Context, id, resultID string) (*
 	retry := next.Outcome == taskResultRetryable
 	if retry {
 		next.Outcome = ""
+		next.OrchestratorConflict = false
 		next.Attempt++
 	}
 	e, err := s.replaceDeferredTaskAction(ctx, id, e, next, retry)
@@ -386,20 +412,25 @@ func (s *Service) taskResultReviewSignal(ctx context.Context, g superviseSignal)
 	return g, true
 }
 
+func (g superviseSignal) ordinaryTaskReview() bool {
+	return g.Kind == sigReview && g.Recipient == "" && !g.ParkWake && !g.Handoff && !g.externalPRReview()
+}
+
 func (s *Service) taskResultSignalCurrent(ctx context.Context, g superviseSignal) (bool, error) {
 	t, ok := s.todoNow(g.Todo)
 	if !ok {
 		return false, nil
 	}
-	b := &s.tasks.turns
-	b.mu.Lock()
-	loaded := s.turnsReadLocked(ctx)
-	e := b.doc.Turns[t.ID]
-	b.mu.Unlock()
+	e, loaded := s.readResultTurn(ctx, t.ID)
 	if !loaded {
 		return false, errors.New("the task turn ledger is unavailable")
 	}
 	d := e.deferredAction()
+	if g.TaskResultID == "" {
+		// A crash after recording a refusal can leave the original digest
+		// in the outbox. Only the explicit retry can now send this review.
+		return d == nil || d.ReviewSince.IsZero() || !e.resultReviewCurrent(t.Supervision), nil
+	}
 	if d == nil || d.ResultID != g.TaskResultID || d.signalKey() != g.Key ||
 		d.Outcome != "" || !s.taskResultStillCurrent(t, e) {
 		return false, nil
@@ -408,20 +439,67 @@ func (s *Service) taskResultSignalCurrent(ctx context.Context, g superviseSignal
 }
 
 func (s *Service) markTaskResultOutcome(ctx context.Context, signals []superviseSignal, outcome string) {
+	s.recordTaskResultOutcome(ctx, signals, outcome, "")
+}
+
+func (s *Service) saveReviewRefusal(ctx context.Context, to string, msg relayMsg, outcome string) bool {
+	signals, ok := decodeDigestSignals(msg.Signals)
+	if !ok {
+		return true // legacy unstructured supervision has no result identity
+	}
+	ctx, cancel := context.WithTimeout(ctx, relayWriteTimeout)
+	defer cancel()
+	return s.ensureTodosLoaded(ctx) == nil && s.recordTaskResultOutcome(ctx, signals, outcome, to)
+}
+
+// A normal review has no deferred result. Only promote its exact, still-current
+// turn on a model refusal. Other signals in the digest have their own owners.
+func (s *Service) refusedReviewResult(g superviseSignal, e taskTurn, to string) (deferredTaskAction, bool) {
+	if to == "" || !g.ordinaryTaskReview() ||
+		e.State != turnDone || e.Judged == nil || e.Judged.Check.Verdict != verdictDone ||
+		e.Signal == nil || !e.Signal.matches(g) || e.deferredAction() != nil {
+		return deferredTaskAction{}, false
+	}
+	t, ok := s.todoNow(g.Todo)
+	v := t.Supervision
+	if !ok || v == nil || v.Supervisor != to || v.PendingSince == nil || v.state(t) != reviewPending ||
+		(g.Key != reviewKey(v) && g.Key != ordinaryReviewKey(*v.PendingSince)) || v.handoffResult() != nil {
+		return deferredTaskAction{}, false
+	}
+	d := deferredTaskAction{Parent: to, Round: v.Round, ResultID: randomHex(12), Released: true,
+		ReviewSince: v.PendingSince.UTC().Truncate(time.Microsecond)}
+	j := *e.Judged
+	j.Deferred, e.Judged = &d, &j
+	return d, s.taskResultStillCurrent(t, e)
+}
+
+func (s *Service) recordTaskResultOutcome(ctx context.Context, signals []superviseSignal, outcome, refusedTo string) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), relayWriteTimeout)
 	defer cancel()
 	for _, g := range signals {
-		if g.TaskResultID == "" {
+		if g.TaskResultID == "" && (refusedTo == "" || !g.ordinaryTaskReview()) {
 			continue
 		}
 		for {
-			e, _ := s.turnOf(ctx, g.Todo)
-			d := e.deferredAction()
-			if d == nil || d.ResultID != g.TaskResultID || d.signalKey() != g.Key || d.Outcome == taskResultDelivered || d.Outcome == outcome {
-				break
+			e, loaded := s.readResultTurn(ctx, g.Todo)
+			if !loaded {
+				return false
 			}
-			next := *d
+			d := e.deferredAction()
+			var next deferredTaskAction
+			if g.TaskResultID == "" {
+				var ok bool
+				if next, ok = s.refusedReviewResult(g, e, refusedTo); !ok {
+					break
+				}
+			} else if d == nil || d.ResultID != g.TaskResultID || d.signalKey() != g.Key || d.Outcome == taskResultDelivered || d.Outcome == outcome ||
+				(d.Outcome == taskResultUnconfirmed && outcome != taskResultDelivered) {
+				break
+			} else {
+				next = *d
+			}
 			next.Outcome = outcome
+			next.OrchestratorConflict = refusedTo != "" && outcome == taskResultRetryable
 			_, err := s.replaceDeferredTaskAction(ctx, g.Todo, e, next, false)
 			if errors.Is(err, errTaskResultChanged) {
 				continue
@@ -430,10 +508,12 @@ func (s *Service) markTaskResultOutcome(ctx context.Context, signals []supervise
 				s.todosChanged(ctx)
 			} else {
 				s.logf("task %s: save result outcome: %v", g.Todo, err)
+				return false
 			}
 			break
 		}
 	}
+	return true
 }
 
 func (s *Service) markRelayTaskResultOutcome(ctx context.Context, msg relayMsg, outcome string) {

@@ -34,6 +34,152 @@ func agyOrchestratorFixtureCatalog() []proto.AgentModel {
 	}
 }
 
+func TestAgyOwnerSendPreservesOrchestratorChoice(t *testing.T) {
+	for _, assistant := range []bool{true, false} {
+		name := "agent"
+		if assistant {
+			name = "assistant"
+		}
+		t.Run(name, func(t *testing.T) {
+			n, hub := runtimeNode(t)
+			assistantHub(hub)
+			hello := agyCompanionHello()
+			hello["caps"].(map[string]any)["model"] = true
+			companion := dialRuntime(t, n, hello)
+			const sid = "agy-11111111-2222-4333-8444-555555555555"
+			n.state.put(sid, sessionState{Cwd: n.home, Launcher: agyAgent, RuntimeAssistant: assistant})
+			if err := companion.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{{
+				SessionID: sid, Cwd: n.home, Status: proto.StatusIdle, Model: "gemini-pro-orchestrator-neon",
+			}}}); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "Antigravity session listed", func() bool { _, ok := listed(t, n)[sid]; return ok })
+
+			roles := &proto.OrchestratorConfig{Planner: "gemini-4-neon-xhigh", Executor: "gemini-4-hydrogen-medium"}
+			if _, err := nodeCall(t, n, "session.send", map[string]any{
+				"session_id": sid, "text": "Continue", "model": "gemini-4-neon-high", "orchestrator": roles,
+			}); err == nil {
+				t.Fatal("accepted role settings with a non-Orchestrator model")
+			} else {
+				var refused *rpc.Error
+				if !errors.As(err, &refused) || refused.Code != "orchestrator_requires_orchestrator_model" {
+					t.Fatalf("incompatible model error = %v", err)
+				}
+			}
+			choices := []struct {
+				model string
+				roles *proto.OrchestratorConfig
+			}{
+				{model: "gemini-pro-orchestrator-neon"},
+				{model: "gemini-pro-orchestrator-neon", roles: roles},
+				{roles: roles}, // Use the session's existing base model.
+			}
+			for _, choice := range choices {
+				params := map[string]any{"session_id": sid, "text": "Continue"}
+				if choice.model != "" {
+					params["model"] = choice.model
+				}
+				if choice.roles != nil {
+					params["orchestrator"] = choice.roles
+				}
+				if _, err := nodeCall(t, n, "session.send", params); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sends := companion.got("session.send")
+			if len(sends) != len(choices) {
+				t.Fatalf("companion sends = %d, want %d", len(sends), len(choices))
+			}
+			for i, choice := range choices {
+				var sent struct {
+					Orchestrator *proto.OrchestratorConfig `json:"orchestrator"`
+				}
+				if err := json.Unmarshal(sends[i], &sent); err != nil {
+					t.Fatal(err)
+				}
+				if !sent.Orchestrator.Equal(choice.roles) {
+					t.Errorf("companion send %d roles = %+v, want %+v", i+1, sent.Orchestrator, choice.roles)
+				}
+			}
+		})
+	}
+}
+
+func TestAgyLauncherOrchestratorCheckUsesOwningRuntime(t *testing.T) {
+	n, _ := runtimeNode(t)
+	companion := dialRuntime(t, n, agyCompanionHello())
+	const sid = "agy-11111111-2222-4333-8444-555555555551"
+	if err := companion.peer.Notify("runtime.sessions", map[string]any{
+		"sessions": []proto.Session{{SessionID: sid, Status: proto.StatusIdle}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "Antigravity session listed", func() bool { _, ok := listed(t, n)[sid]; return ok })
+
+	const checkMethod = "launchers.orchestrator.check"
+	for _, tc := range []struct {
+		name             string
+		code             string
+		session          string
+		wantChecked      bool
+		wantRefused      bool
+		wantRuntimeCalls int
+	}{
+		{name: "supported", session: sid, wantChecked: true, wantRuntimeCalls: 1},
+		{name: "known conflict", session: sid, code: proto.CodeOrchestratorOverrideUnsupported, wantRefused: true, wantRuntimeCalls: 1},
+		{name: "old companion", session: sid, code: "method_not_found", wantRuntimeCalls: 1},
+		{name: "different owner", session: sid + "-other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			companion.mu.Lock()
+			companion.answer = func(method string, _ json.RawMessage) (any, error) {
+				if method == checkMethod && tc.code != "" {
+					return nil, refusal(tc.code, "Unsupported", nil)
+				}
+				return map[string]any{"orchestrator_checked": method == checkMethod}, nil
+			}
+			companion.mu.Unlock()
+			before := len(companion.got(checkMethod))
+			raw, err := nodeCall(t, n, "launchers.model.check", map[string]any{
+				"name": agyAgent, "purpose": "assistant", "session_id": tc.session,
+				"orchestrator": map[string]string{"executor": "gemini-helium-high"},
+			})
+			if tc.wantRefused {
+				if rpcCode(err) != tc.code {
+					t.Fatalf("got %v, want refusal %q", err, tc.code)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				var result struct {
+					Checked bool `json:"orchestrator_checked"`
+				}
+				if err := json.Unmarshal(raw, &result); err != nil || result.Checked != tc.wantChecked {
+					t.Fatalf("checked = %t, want %t (%s, %v)", result.Checked, tc.wantChecked, raw, err)
+				}
+			}
+			calls := companion.got(checkMethod)[before:]
+			if len(calls) != tc.wantRuntimeCalls {
+				t.Fatalf("%d runtime checks, want %d", len(calls), tc.wantRuntimeCalls)
+			}
+			for _, call := range calls {
+				var request struct {
+					SessionID    string                    `json:"session_id"`
+					Prompt       *string                   `json:"prompt"`
+					Orchestrator *proto.OrchestratorConfig `json:"orchestrator"`
+				}
+				if err := json.Unmarshal(call, &request); err != nil {
+					t.Fatal(err)
+				}
+				if request.SessionID != sid || request.Prompt != nil || !request.Orchestrator.Equal(&proto.OrchestratorConfig{Executor: "gemini-helium-high"}) {
+					t.Fatalf("unexpected role check parameters %s", call)
+				}
+			}
+		})
+	}
+}
+
 func TestAgyCatalogOrchestratorSpecAndLocalDefault(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
 	raw := strings.Join([]string{

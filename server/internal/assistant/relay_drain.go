@@ -632,7 +632,10 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			fenced, unfence := s.writerLease.Bind(context.Background()) // what it sends ends with the lease fence
 			ctx, cancel := context.WithTimeout(fenced, 90*time.Second)
 			// A needs notice may have been answered on the phone after it queued while the agent's node still
-			stale, keep := msg.Withdrawn || s.chatReplyStale(ctx, msg), false
+			// A pending refusal owns only a receipt. Withdrawal and transcript
+			// reconciliation cannot retire or resend it before that write.
+			receiptOnly := msg.ReviewRefusal != ""
+			stale, keep := !receiptOnly && (msg.Withdrawn || s.chatReplyStale(ctx, msg)), receiptOnly
 			if !stale && msg.Tool == noticeTool && msg.Signals != "" {
 				// A resolved association retires its notice even when a previous send is in doubt.
 				if signals, valid := decodeDigestSignals(msg.Signals); valid && len(signals) == 1 && signals[0].DeliveryAssociationPR != "" {
@@ -751,12 +754,23 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				return
 			}
 			// Withdrawing the text does not erase an earlier send's outcome. If its in-doubt line has since landed, the
-			landed = landed || msg.Withdrawn && s.relayLanded(machine, id, msg)
+			landed = landed || !receiptOnly && msg.Withdrawn && s.relayLanded(machine, id, msg)
 			// What the failure says (relayFailureOf): refused for good, it leaves the queue once unless its kind keeps it
 			var failure relayFailure
 			refused, stays := false, false
 			var then func(context.Context)
-			if confirmExhausted {
+			if receiptOnly {
+				if s.saveReviewRefusal(context.Background(), id, msg, msg.ReviewRefusal) {
+					stale, keep, refused = true, false, true
+					if !msg.Withdrawn {
+						then = func(ctx context.Context) {
+							s.reportRelayRefused(ctx, machine, id, superviseTool, proto.CodeOrchestratorOverrideUnsupported)
+						}
+					}
+				} else {
+					retry = relayWriteBackoff
+				}
+			} else if confirmExhausted {
 				s.logf("relay to %s: supervision send unconfirmed after %d confirmation cycle(s); retiring stuck queue head", short(id), msg.ConfirmFails)
 				then = func(ctx context.Context) {
 					s.markRelayTaskResultOutcome(ctx, msg, taskResultUnconfirmed)
@@ -769,7 +783,10 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				msg.InterruptAttempted = msg.InterruptAttempted || supervisequeue.IsSteerTimeout(err) // persist for dequeue retry (#33624 R2-Q6)
 				if failure == relayFailedRefused {
 					refused = true
-					stays, then = s.relayRefused(machine, id, msg, err)
+					stays, then = s.relayRefused(machine, id, &msg, err)
+					if stays && msg.ReviewRefusal != "" {
+						retry = relayWriteBackoff
+					}
 				} else if failure != relayFailedInDoubt && failure != relayFailedGone {
 					if permCode, perm := relayPermanentRPCError(err); perm {
 						msgID := relayMsgID(id, msg)
@@ -784,7 +801,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 							s.logf("relay to %s: permanent RPC error (%s) persisted after %d attempts (%v); stopping delivery", short(id), permCode, fails, err)
 							failure = relayFailedRefused
 							refused = true
-							stays, then = s.relayRefused(machine, id, msg, &rpc.Error{Code: permCode, Message: err.Error()})
+							stays, then = s.relayRefused(machine, id, &msg, &rpc.Error{Code: permCode, Message: err.Error()})
 						} else if relayRetryGap > 0 {
 							permBackoff = relayRetryGap << (fails - 1)
 							retry = max(retry, permBackoff)
