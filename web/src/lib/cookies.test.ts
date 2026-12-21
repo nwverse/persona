@@ -40,6 +40,34 @@ describe("parseCookies", () => {
     expect(() => parseCookies("[]")).toThrow("不包含任何 cookie");
     expect(() => parseCookies("hello\nworld")).toThrow("cookies.txt");
   });
+
+  it("skips null/non-object JSON entries, ignores prototype sameSite keys, and drops non-finite expires", () => {
+    const jsonRes = parseCookies(
+      JSON.stringify([
+        null,
+        "bad",
+        ["nested"],
+        { name: "sid", value: "v", domain: "example.com", sameSite: "constructor", expires: "Infinity" },
+      ]),
+    );
+    expect(jsonRes).toMatchObject({ format: "json", bad: 3 });
+    expect(jsonRes.cookies).toEqual([
+      {
+        name: "sid",
+        value: "v",
+        domain: "example.com",
+        path: "/",
+        expires: undefined,
+        secure: false,
+        http_only: false,
+        same_site: undefined,
+        host_only: false,
+      },
+    ]);
+
+    const txtRes = parseCookies(".example.com\tTRUE\t/\tTRUE\tInfinity\tsid\tabc");
+    expect(txtRes.cookies[0]!.expires).toBeUndefined();
+  });
 });
 
 describe("sites", () => {
