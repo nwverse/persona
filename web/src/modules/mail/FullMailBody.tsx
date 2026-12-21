@@ -116,7 +116,7 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
   }
 
   const threadBar = uids.length > 1 && (
-    <div className="mb-3 flex items-center justify-between gap-2 rounded-control bg-inset px-2.5 py-1.5 text-[12px] text-ink-2 shadow-hairline" data-testid="mail-thread-switcher">
+    <div className="mb-3 flex items-center justify-between gap-2 rounded-control bg-inset px-2.5 py-1.5 text-xs text-ink-2 shadow-hairline" data-testid="mail-thread-switcher">
       <span className="truncate font-medium">{t("inbox-inboxbodies.thread_position", { current: uidIndex + 1, total: uids.length })}</span>
       <div className="flex shrink-0 items-center gap-1">
         <Button
