@@ -128,6 +128,8 @@ class ManagerRollTests(unittest.TestCase):
         text = COMPOSE.read_text(encoding="utf-8")
         manager = text.split("\n  manager:\n")[1].split("\n  postgres:")[0]
         edge = text.split("\n  edge:\n")[1].split("\n  hub-blue:")[0]
+        self.assertIn("image: ${PERSONA_MANAGER_IMAGE:-${PERSONA_IMAGE-${JARVIS_IMAGE:-}}}", manager)
+        self.assertIn("PERSONA_IMAGE: ${PERSONA_MANAGER_IMAGE:-${PERSONA_IMAGE-${JARVIS_IMAGE:-}}}", manager)
         self.assertIn("stop_grace_period: ${PERSONA_MANAGER_STOP_GRACE:-30s}", manager)
         self.assertIn("PERSONA_MANAGER_STOP_WAIT_SECONDS:", manager)
         self.assertIn("http://edge:18660", manager)
@@ -244,6 +246,363 @@ esac
                      ("--manager-only", "--", "example:next", "extra")):
             log, _ = self.switch(*args, success=False)
             self.assertFalse(log)
+
+
+class MaintenanceLockAndManagerDecoupleTests(unittest.TestCase):
+    SWITCH = DOCKER / "switch.sh"
+
+    def _write_mock_docker(self, tmp_dir, *, running_cid="cid-mgr", running_image_id="sha256:v1",
+                           running_image_ref="example:v1", running_hash="hash-v1",
+                           target_hash="hash-v1", target_image_ids=None, config_manager_image="",
+                           fail="", trace_file=None):
+        target_image_ids = target_image_ids or {"example:v1": "sha256:v1", "example:v2": "sha256:v2"}
+        case_lines = []
+        for ref, img_id in target_image_ids.items():
+            case_lines.append(f'      "{ref}") echo "{img_id}" ;;')
+        image_cases = "\n".join(case_lines)
+        trace_cmd = f'echo "docker:$*" >> "{trace_file}"' if trace_file else ":"
+        docker = Path(tmp_dir) / "docker"
+        log = Path(tmp_dir) / "docker.log"
+        docker.write_text(f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "$* image=${{PERSONA_IMAGE:-}} mgr_image=${{PERSONA_MANAGER_IMAGE:-}}" >> "{log}"
+{trace_cmd}
+case "$*" in
+  *'switch --status')
+    echo 'slot blue serving external_slots=true standby=green=standby'
+    ;;
+  *'ps -q --status running manager')
+    [ -n "{running_cid}" ] && echo "{running_cid}" || true
+    ;;
+  *'ps -q --status running hub-'*)
+    echo "cid-hub"
+    ;;
+  *'config --hash manager')
+    [ -n "{target_hash}" ] && echo "manager {target_hash}" || true
+    ;;
+  *'config --no-path-resolution')
+    if [ -n "{config_manager_image}" ]; then
+      printf 'services:\\n  manager:\\n    image: %s\\n' "{config_manager_image}"
+    fi
+    ;;
+  'inspect --format {{{{.Image}}}} '*)
+    [ -n "{running_image_id}" ] && echo "{running_image_id}" || true
+    ;;
+  'inspect --format {{{{.Config.Image}}}} '*)
+    [ -n "{running_image_ref}" ] && echo "{running_image_ref}" || true
+    ;;
+  *'com.docker.compose.config-hash'*)
+    [ -n "{running_hash}" ] && echo "{running_hash}" || true
+    ;;
+  'image inspect --format {{{{.Id}}}} '*)
+    ref="${{@: -1}}"
+    case "$ref" in
+{image_cases}
+      *) exit 1 ;;
+    esac
+    ;;
+  *'extension drain'*'--resume')
+    exit 0
+    ;;
+  *'extension drain'*)
+    exit 0
+    ;;
+  *'stop -t '*' manager')
+    if [ "{fail}" = "stop" ]; then exit 1; fi
+    ;;
+  *'--force-recreate manager')
+    if [ "{fail}" = "up" ]; then exit 1; fi
+    ;;
+esac
+""", encoding="utf-8")
+        docker.chmod(0o755)
+        return log
+
+    def _run(self, tmp_dir, *args, extra_env=None, timeout=15):
+        env = dict(os.environ, PATH=str(tmp_dir) + os.pathsep + os.environ["PATH"])
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(self.SWITCH), *args],
+            cwd=tmp_dir, env=env, capture_output=True, text=True, timeout=timeout,
+        )
+
+    def test_manager_if_changed_skips_when_image_and_config_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "maint.lock"
+            log = self._write_mock_docker(tmp)
+            res = self._run(tmp, "--lock-file", str(lock), "--manager-if-changed", "example:v1")
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            calls = log.read_text()
+            self.assertIn("--to green --hub-only", calls)
+            self.assertNotIn("extension drain", calls)
+            self.assertNotIn("stop -t 30 manager", calls)
+            self.assertNotIn("--force-recreate manager", calls)
+            self.assertIn("skipping manager restart", res.stdout)
+            self.assertFalse(lock.exists())
+
+    def test_manager_if_changed_skips_with_decoupled_manager_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "maint.lock"
+            log = self._write_mock_docker(
+                tmp, running_image_id="sha256:v1", running_image_ref="example:v1",
+                running_hash="hash-v1", target_hash="hash-v1",
+                target_image_ids={"example:v1": "sha256:v1", "example:v2": "sha256:v2"},
+            )
+            res = self._run(
+                tmp, "--lock-file", str(lock),
+                "--manager-if-changed", "--manager-image", "example:v1", "example:v2",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            calls = log.read_text()
+            self.assertIn("up -d --no-deps --force-recreate hub-green", calls)
+            self.assertNotIn("extension drain", calls)
+            self.assertNotIn("--force-recreate manager", calls)
+            self.assertIn("skipping manager restart", res.stdout)
+
+    def test_manager_if_changed_rolls_on_image_digest_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "maint.lock"
+            log = self._write_mock_docker(
+                tmp, running_image_id="sha256:old", running_image_ref="example:latest",
+                running_hash="hash-same", target_hash="hash-same",
+                target_image_ids={"example:latest": "sha256:new"},
+            )
+            res = self._run(tmp, "--lock-file", str(lock), "--manager-if-changed", "example:latest")
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            calls = log.read_text()
+            self.assertIn("manager image changed", res.stdout)
+            self.assertIn("extension drain --timeout 30s --manager assistant", calls)
+            self.assertIn("stop -t 30 manager", calls)
+            self.assertIn("--force-recreate manager image=example:latest", calls)
+
+    def test_manager_if_changed_rolls_on_compose_config_hash_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "maint.lock"
+            log = self._write_mock_docker(
+                tmp, running_image_id="sha256:v1", running_hash="hash-v1", target_hash="hash-v2",
+            )
+            res = self._run(tmp, "--lock-file", str(lock), "--manager-if-changed", "example:v1")
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            calls = log.read_text()
+            self.assertIn("compose configuration changed", res.stdout)
+            self.assertIn("extension drain --timeout 30s --manager assistant", calls)
+            self.assertIn("--force-recreate manager", calls)
+
+    def test_manager_if_changed_rolls_when_manager_not_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "maint.lock"
+            log = self._write_mock_docker(tmp, running_cid="")
+            res = self._run(tmp, "--lock-file", str(lock), "--manager-if-changed", "example:v1")
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            calls = log.read_text()
+            self.assertIn("manager container is not running", res.stdout)
+            self.assertIn("--force-recreate manager", calls)
+
+    def test_explicit_with_manager_and_reload_manager_always_roll_when_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "maint.lock"
+            log = self._write_mock_docker(tmp)
+            res = self._run(tmp, "--lock-file", str(lock), "--with-manager", "example:v1")
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            calls = log.read_text()
+            self.assertIn("--to green --hub-only", calls)
+            self.assertIn("extension drain --timeout 30s --manager assistant", calls)
+            self.assertIn("--force-recreate manager image=example:v1", calls)
+
+            log.unlink()
+            res = self._run(tmp, "--lock-file", str(lock), "--reload-manager", "--manager-image", "example:v2")
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            calls = log.read_text()
+            self.assertNotIn("hub-green", calls)
+            self.assertIn("extension drain --timeout 30s --manager assistant", calls)
+            self.assertIn("--force-recreate manager image=example:v2 mgr_image=example:v2", calls)
+
+    def test_lock_contention_queues_and_serializes_concurrent_ops(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "maint.lock"
+            trace = Path(tmp) / "trace.log"
+            self._write_mock_docker(tmp, trace_file=trace)
+            env = dict(os.environ, PATH=str(tmp) + os.pathsep + os.environ["PATH"])
+
+            holder = subprocess.Popen(
+                [
+                    "bash", str(self.SWITCH), "--lock-file", str(lock),
+                    "--lock-label", "ext-hot-reload", "--run-locked", "--",
+                    "bash", "-c", f'echo holder:start >> "{trace}"; sleep 1; echo holder:end >> "{trace}"',
+                ],
+                cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not (lock / "meta").is_file():
+                    self.assertLess(time.monotonic(), deadline, "holder did not create lock metadata")
+                    time.sleep(0.05)
+
+                waiter = self._run(tmp, "--lock-file", str(lock), "--lock-wait", "10", "--reload-manager")
+                holder_out, holder_err = holder.communicate(timeout=10)
+            finally:
+                if holder.poll() is None:
+                    holder.kill()
+                    holder.wait()
+
+            self.assertEqual(holder.returncode, 0, holder_err + holder_out)
+            self.assertEqual(waiter.returncode, 0, waiter.stderr + waiter.stdout)
+            self.assertIn("waiting for maintenance lock", waiter.stderr)
+            self.assertIn("label=ext-hot-reload", waiter.stderr)
+            self.assertIn("acquired maintenance lock", waiter.stderr)
+
+            lines = trace.read_text().splitlines()
+            idx_start = lines.index("holder:start")
+            idx_end = lines.index("holder:end")
+            idx_drain = next(i for i, line in enumerate(lines) if "extension drain" in line)
+            self.assertLess(idx_start, idx_end)
+            self.assertLess(idx_end, idx_drain)
+            self.assertFalse(lock.exists())
+
+    def test_lock_timeout_exits_nonzero_without_calling_docker(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "maint.lock"
+            log = self._write_mock_docker(tmp)
+            env = dict(os.environ, PATH=str(tmp) + os.pathsep + os.environ["PATH"])
+
+            holder = subprocess.Popen(
+                [
+                    "bash", str(self.SWITCH), "--lock-file", str(lock),
+                    "--lock-label", "active-cutover", "--run-locked", "--",
+                    "sleep", "5",
+                ],
+                cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not (lock / "meta").is_file():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+
+                for wait_sec in ("0", "1"):
+                    with self.subTest(lock_wait=wait_sec):
+                        res = self._run(tmp, "--lock-file", str(lock), "--lock-wait", wait_sec, "--reload-manager")
+                        self.assertNotEqual(res.returncode, 0)
+                        self.assertIn("timed out", res.stderr)
+                        self.assertIn("label=active-cutover", res.stderr)
+                        self.assertIn("op=run-locked", res.stderr)
+                        self.assertFalse(log.exists())
+                        self.assertTrue((lock / "meta").is_file())
+            finally:
+                holder.terminate()
+                holder.communicate(timeout=5)
+
+            self.assertFalse(lock.exists())
+
+    def test_stale_lock_reclamation_and_safety_guards(self):
+        import socket
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "maint.lock"
+            self._write_mock_docker(tmp)
+
+            # Produce a guaranteed-dead PID on this host.
+            dead = subprocess.Popen(["true"])
+            dead.wait()
+            dead_pid = dead.pid
+            host = socket.gethostname()
+
+            # 1. Dead PID on same host -> reclaimed safely even with --lock-wait 0.
+            lock.mkdir()
+            (lock / "meta").write_text(
+                f"pid={dead_pid}\nhost={host}\nuser=ops\nop=hub-switch\nlabel=crashed-run\ntoken=old-tok\n",
+                encoding="utf-8",
+            )
+            res = self._run(tmp, "--lock-file", str(lock), "--lock-wait", "0", "--reload-manager")
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("reclaimed stale maintenance lock", res.stderr)
+            self.assertFalse(lock.exists())
+
+            # 2. Incomplete lock dir older than grace -> reclaimed safely.
+            lock.mkdir()
+            old_ts = time.time() - 30
+            os.utime(lock, (old_ts, old_ts))
+            res = self._run(tmp, "--lock-file", str(lock), "--lock-wait", "0", "--reload-manager")
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("reclaimed incomplete stale maintenance lock", res.stderr)
+            self.assertFalse(lock.exists())
+
+            # 3. Brand-new incomplete lock dir -> never stolen.
+            lock.mkdir()
+            res = self._run(tmp, "--lock-file", str(lock), "--lock-wait", "0", "--reload-manager")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertTrue(lock.is_dir())
+            lock.rmdir()
+
+            # 4. Dead PID recorded for a different host -> never stolen.
+            lock.mkdir()
+            (lock / "meta").write_text(
+                f"pid={dead_pid}\nhost=other-host.invalid\nuser=ops\nop=hub-switch\nlabel=remote\ntoken=tok\n",
+                encoding="utf-8",
+            )
+            res = self._run(tmp, "--lock-file", str(lock), "--lock-wait", "0", "--reload-manager")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertTrue((lock / "meta").is_file())
+
+    def test_run_locked_nested_inheritance_exit_code_and_abort_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "maint.lock"
+            log = self._write_mock_docker(tmp)
+
+            # Nested --reload-manager inherits the parent lock and leaves it intact for the parent.
+            nested = (
+                f'bash "{self.SWITCH}" --lock-file "$PERSONA_MAINTENANCE_LOCK_FILE" --reload-manager '
+                f'&& test -f "$PERSONA_MAINTENANCE_LOCK_FILE/meta"'
+            )
+            res = self._run(tmp, "--lock-file", str(lock), "--run-locked", "--", "bash", "-c", nested)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("--force-recreate manager", log.read_text())
+            self.assertFalse(lock.exists())
+
+            # Preserves exact exit status from wrapped command and releases lock.
+            res = self._run(tmp, "--lock-file", str(lock), "--run-locked", "--", "bash", "-c", "exit 42")
+            self.assertEqual(res.returncode, 42)
+            self.assertFalse(lock.exists())
+
+            # Failure after drain triggers --resume AND releases the maintenance lock.
+            log = self._write_mock_docker(tmp, fail="stop")
+            res = self._run(tmp, "--lock-file", str(lock), "--reload-manager")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("--manager assistant --resume", log.read_text().splitlines()[-1])
+            self.assertFalse(lock.exists())
+
+    def test_reject_invalid_lock_and_manager_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "maint.lock"
+            log = self._write_mock_docker(tmp)
+            invalid_cases = (
+                ("--with-manager", "--manager-if-changed"),
+                ("--manager-only", "--manager-if-changed"),
+                ("--reload-manager", "--with-manager"),
+                ("--run-locked",),
+                ("--run-locked", "--"),
+                ("--run-locked", "--with-manager", "--", "true"),
+                ("--run-locked", "--image", "example:next", "--", "true"),
+                ("--manager-image", "example:mgr"),
+                ("--lock-wait", "-1"),
+                ("--lock-wait", "3601"),
+                ("--lock-wait", "bad"),
+                ("--lock-file",),
+                ("--lock-label",),
+                ("--manager-image",),
+            )
+            for args in invalid_cases:
+                with self.subTest(args=args):
+                    res = self._run(tmp, "--lock-file", str(lock), *args)
+                    self.assertEqual(res.returncode, 2, res.stderr)
+                    self.assertFalse(log.exists())
+                    self.assertFalse(lock.exists())
 
 
 if __name__ == "__main__":
