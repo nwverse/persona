@@ -1071,7 +1071,7 @@ func (n *Node) scopedRuntimeAlwaysKeys(toolName string, toolInput json.RawMessag
 		// Unmapped raw file/shell tool names must never fall through to unscoped tool:<name>.
 		return nil
 	}
-	if !isKnownUnscopedAlwaysTool(toolName) && hasPathOrCommandInput(toolInput) {
+	if !isKnownUnscopedAlwaysTool(toolName) && runtimereg.HasPathOrCommandInput(toolInput) {
 		return nil
 	}
 	return []string{"tool:" + toolName}
@@ -1079,48 +1079,6 @@ func (n *Node) scopedRuntimeAlwaysKeys(toolName string, toolInput json.RawMessag
 
 func isKnownUnscopedAlwaysTool(toolName string) bool {
 	return runtimereg.IsKnownUnscopedAlwaysTool(toolName)
-}
-
-// hasPathOrCommandInput reports whether raw tool input is malformed or carries
-// any path-like or command-like field, checked case-insensitively across nested
-// JSON objects, causing unrecognized tools to fail closed.
-func hasPathOrCommandInput(raw json.RawMessage) bool {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return false
-	}
-	var v any
-	if json.Unmarshal(raw, &v) != nil {
-		return true
-	}
-	return valueHasPathOrCommandKey(v, 0)
-}
-
-func valueHasPathOrCommandKey(v any, depth int) bool {
-	if depth > 8 {
-		return true
-	}
-	switch x := v.(type) {
-	case map[string]any:
-		for k, val := range x {
-			switch strings.ReplaceAll(strings.ToLower(k), "_", "") {
-			case "filepath", "path", "targetfile", "absolutepath", "directorypath", "searchpath",
-				"notebookpath", "source", "destination", "target",
-				"command", "commandline", "cmd", "script":
-				return true
-			}
-			if valueHasPathOrCommandKey(val, depth+1) {
-				return true
-			}
-		}
-	case []any:
-		for _, item := range x {
-			if valueHasPathOrCommandKey(item, depth+1) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // runtimeFileRuleScope extracts the directory rule for a runtime file tool call.
