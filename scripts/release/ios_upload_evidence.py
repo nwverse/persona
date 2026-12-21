@@ -29,7 +29,7 @@ import sys
 from pathlib import Path
 
 UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-UUID_PATTERN = re.compile(UUID_RE)
+UUID_PATTERN = re.compile(UUID_RE, re.IGNORECASE)
 # Git prints the full SHA in some contexts and the 10+ character abbreviated
 # prefix in the "HEAD is now at …" checkout line.
 CHECKOUT_PATTERN = re.compile(r"HEAD is now at ([0-9a-f]{10,40})\b")
@@ -67,13 +67,15 @@ def parse_upload_table(text: str) -> dict:
         # Prefer the integer immediately following the file name cell.
         cells = [c.strip() for c in re.split(r"[│|]", line)]
         for idx, cell in enumerate(cells):
-            if cell == "Persona.ipa" and idx + 1 < len(cells):
-                m = re.fullmatch(r"([\d,]+)", cells[idx + 1])
+            if (cell == "Persona.ipa" or cell.endswith(("/Persona.ipa", "\\Persona.ipa"))) and idx + 1 < len(cells):
+                m = re.fullmatch(r"([\d,]+)(?:\s*bytes)?", cells[idx + 1], re.IGNORECASE)
                 if m:
                     size = int(m.group(1).replace(",", ""))
                     break
         if size is None:
-            numbers = [int(n) for n in BYTES_PATTERN.findall(line)]
+            # Strip UUIDs before scanning so all-decimal UUID segments are never mistaken for byte counts.
+            without_uuids = UUID_PATTERN.sub(" ", line)
+            numbers = [int(n) for n in BYTES_PATTERN.findall(without_uuids)]
             # The size cell is the only large plain integer on the row.
             size = next((n for n in numbers if n > 1_000_000), None)
         return {
