@@ -1,4 +1,5 @@
 import type { HubAccess } from '../core/HubAccess';
+import type { HubCompatState } from '../core/HubCompat';
 import {
   CLIENT_PROTOCOL,
   MIN_HUB_PROTOCOL,
@@ -1123,11 +1124,14 @@ export class HubTransport {
             if (this.streamPath === '/api/v1/ws' && event['type'] === 'hello' && this.hubId && event['hub_id'] !== this.hubId) {
               const missingHubId = !event['hub_id'];
               const minAppBuild = typeof event['min_app_build'] === 'number' ? (event['min_app_build'] as number) : 0;
-              const diagnosticCompat = missingHubId && typeof event['protocol'] === 'number' ? evaluateHubCompat({
+              // A zero build fails normal admission. On an unidentified hello, wait for the Hub's
+              // error and close unless a known build or protocol mismatch is already conclusive.
+              const appBuild: number = missingHubId ? this.appBuildNumber() : 0;
+              const diagnosticCompat: HubCompatState = missingHubId && typeof event['protocol'] === 'number' ? evaluateHubCompat({
                 protocol: event['protocol'] as number,
                 min_client_protocol: typeof event['min_client_protocol'] === 'number' ? (event['min_client_protocol'] as number) : undefined,
-                min_app_build: minAppBuild
-              }, this.appBuildNumber()) : 'ok';
+                min_app_build: appBuild > 0 ? minAppBuild : 0
+              }, appBuild) : 'ok';
               const diagnosticHello = missingHubId && event['features'] === undefined &&
                 (minAppBuild > 0 || diagnosticCompat !== 'ok');
               if (!diagnosticHello) {

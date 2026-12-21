@@ -79,6 +79,17 @@ test('an incompatible protocol still delivers the diagnostic hello', () => {
   assert.deepEqual(messages, [hello]);
 });
 
+test('a known old build or a definite protocol mismatch still delivers a build-floor diagnostic', () => {
+  for (const [build, hello] of [['9', rejectionHello], ['0', { ...rejectionHello, min_client_protocol: 3 }]]) {
+    const stream = endpoint('/api/v1/ws', 'expected');
+    stream.clientMetadata = () => ({ build });
+    const messages = [];
+    stream.messageCallback = text => messages.push(JSON.parse(text));
+    receive(stream, Buffer.concat([upgrade, frame(Buffer.from(JSON.stringify(hello)))]));
+    assert.deepEqual(messages, [hello]);
+  }
+});
+
 test('only a diagnostic rejection may omit the expected Hub identity', () => {
   for (const hello of [
     { ...rejectionHello, features: [], min_client_protocol: 3 },
