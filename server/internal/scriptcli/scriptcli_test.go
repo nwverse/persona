@@ -454,7 +454,7 @@ func TestSplitFlagValueDoubleDash(t *testing.T) {
 	})
 
 	t.Run("WriteProgress accepts double-dash value before trailing flag", func(t *testing.T) {
-		f := &fake{reply: `{"id":"dir-1","name":"D","project":"p"}`}
+		f := &fake{reply: `{"status":"ok","leader":{"id":"dir-1","name":"D","project":"p"}}`}
 		var out, errOut bytes.Buffer
 		code := f.runner(false).WriteProgress(context.Background(), []string{"dir-1", "--reached", "--", "--doing", "next"}, &out, &errOut)
 		if code != ExitOK {
