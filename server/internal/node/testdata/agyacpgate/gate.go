@@ -40,16 +40,26 @@ func (g *Gate) Env() map[string]string {
 // Wait accepts connections until the expected event arrives. The caller closes the returned connection.
 func (g *Gate) Wait(t testing.TB, event string) *net.TCPConn {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	if err := g.listener.SetDeadline(deadline); err != nil {
+	conn, err := g.WaitEvent(event)
+	if err != nil {
 		t.Fatal(err)
+	}
+	return conn
+}
+
+// WaitEvent is the non-fatal form of Wait for tests that must observe another
+// result while waiting for a child process to become ready.
+func (g *Gate) WaitEvent(event string) (*net.TCPConn, error) {
+	deadline := time.Now().Add(30 * time.Second)
+	if err := g.listener.SetDeadline(deadline); err != nil {
+		return nil, err
 	}
 	want := g.token + " " + event + "\n"
 	got := make([]byte, len(want))
 	for {
 		conn, err := g.listener.AcceptTCP()
 		if err != nil {
-			t.Fatalf("waiting for fake ACP gate %q: %v", event, err)
+			return nil, fmt.Errorf("waiting for fake ACP gate %q: %w", event, err)
 		}
 		readDeadline := time.Now().Add(time.Second)
 		if deadline.Before(readDeadline) {
@@ -57,10 +67,15 @@ func (g *Gate) Wait(t testing.TB, event string) *net.TCPConn {
 		}
 		_ = conn.SetReadDeadline(readDeadline)
 		if _, err := io.ReadFull(conn, got); err == nil && string(got) == want {
-			return conn
+			return conn, nil
 		}
 		_ = conn.Close()
 	}
+}
+
+// Close stops a concurrent WaitEvent call.
+func (g *Gate) Close() {
+	_ = g.listener.Close()
 }
 
 // Dial sends the fake worker's readiness event and returns the open connection.

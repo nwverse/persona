@@ -464,7 +464,7 @@ func runFakeAgyHelper(args []string) int {
 					"configOptions": newConfigOpts,
 				},
 			})
-			if mode == "block_stdin_after_session_new" {
+			if mode == "block_stdin_after_session_new" || (mode == "block_stdin_after_second_session_new" && sessionSeq >= 2) {
 				// Wait for termination with stdin unread. A bare select {} makes the Go runtime
 				// kill the fake as a deadlock on Linux (#17725).
 				stop := make(chan os.Signal, 1)
@@ -2009,8 +2009,14 @@ func TestModelRunAgyWarmWriteBlockedNoDeadlock(t *testing.T) {
 		const finishWithin = requestTimeout + 2*time.Second
 		gate := agyacpgate.New(t)
 		env := gate.Env()
-		env["FAKE_ACP_MODE"] = "block_stdin_after_session_new"
+		env["FAKE_ACP_MODE"] = "block_stdin_after_second_session_new"
 		fx := setupFakeAgyWarm(t, env)
+
+		// Warm the worker first so process startup and the first session/new do not consume the stalled-write budget.
+		warm, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "warm-init"})
+		if a, ok := warm.(proto.ModelRunAnswer); err != nil || !ok || a.Text != "warm(sys=):warm-init" {
+			t.Fatalf("warm-up request failed: %#v %v", warm, err)
+		}
 
 		start := time.Now()
 		result := fx.runAsync(t, t.Context(), proto.ModelRunParams{
@@ -2018,9 +2024,24 @@ func TestModelRunAgyWarmWriteBlockedNoDeadlock(t *testing.T) {
 			Prompt:    strings.Repeat("Z", 512*1024),
 			TimeoutMS: requestTimeout.Milliseconds(),
 		})
-		// The request budget includes startup. Require the fake to stop reading stdin before checking the timeout.
-		conn := gate.Wait(t, fakeAgyStdinBlocked)
-		_ = conn.Close()
+
+		gateCh := make(chan io.Closer, 1)
+		go func() {
+			conn, _ := gate.WaitEvent(fakeAgyStdinBlocked)
+			gateCh <- conn
+		}()
+
+		// Observe an early request result while waiting for the fake to report that it stopped reading stdin.
+		select {
+		case r := <-result:
+			gate.Close()
+			t.Fatalf("stalled stdin request returned before fake ACP reached stdin/blocked: answer=%#v err=%v", r.answer, r.err)
+		case conn := <-gateCh:
+			if conn == nil {
+				t.Fatal("fake ACP gate failed before stalled write")
+			}
+			_ = conn.Close()
+		}
 
 		select {
 		case r := <-result:
