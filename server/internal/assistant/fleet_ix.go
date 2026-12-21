@@ -698,7 +698,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	defer releaseAdmission()
 	ix = screencard.CleanTitle(ix)
 	// Only an operation registered by this process can advertise clarification.
-	ix.CanClarify = prepared != nil
+	ix.CanClarify = prepared != nil && !prepared.OneShot
 	if ix.Kind == proto.IxPermission && (prepared != nil || ix.OwnerProposal) {
 		ix.NoHandBack = true
 	}
@@ -802,7 +802,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 				// A card restored from Postgres after a manager restart has p.prepared == nil
 				// until its still-running hook reconnects with the prepared coordinator (#12918).
 				p.prepared = prepared
-				p.ix.CanClarify = true
+				p.ix.CanClarify = !prepared.OneShot
 				if p.prepared.DecisionDeadline.IsZero() {
 					p.prepared.DecisionDeadline = p.ix.ExpiresAt
 				}
@@ -883,7 +883,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 			ix.Reason = strings.TrimSpace(ix.Reason + " " + note)
 		}
 	}
-	if !again && prepared != nil && prepared.Op.Durable != nil {
+	if !again && prepared != nil && !prepared.OneShot && prepared.Op.Durable != nil {
 		if durable, ok := s.approvalDurable().PersistTracked(ctx, ix, prepared.Op, s.physicalAliases); ok {
 			prepared.Durable = durable
 			ix.Resumable = true
@@ -911,7 +911,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		// claimed on the old card wins instead.
 		replaced = nil
 		var attempt *approvaldurable.ClarifyAttempt
-		if prepared != nil {
+		if prepared != nil && !prepared.OneShot {
 			replaced, attempt = s.replaceClarifiedProposalLocked(ix, prepared.Op.Replacement)
 		}
 		if attempt != nil {
