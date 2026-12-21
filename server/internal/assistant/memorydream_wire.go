@@ -76,9 +76,49 @@ var _ memorydream.Host = memoryDreamHost{}
 func (h memoryDreamHost) Binding(ctx context.Context) memorydream.Binding {
 	s := h.s
 	cfg := s.settings(ctx)
-	return memorydream.NewBinding(cfg.MachineID, cfg.Main, s.memoryDreamingOn(ctx, cfg), func(ctx context.Context) string {
+	b := memorydream.NewBinding(cfg.MachineID, cfg.Main, s.memoryDreamingOn(ctx, cfg), func(ctx context.Context) string {
 		return s.confirmedMainMachine(ctx, cfg)
 	})
+	if !s.memoryDreamingLeadersOn(ctx, cfg) {
+		return b
+	}
+	return b.WithLeaderDreaming(true, s.memoryDreamLeaderTargets(ctx, cfg))
+}
+
+// memoryDreamingLeadersOn reports the opt-in assistant.memory_dreaming_leaders switch. Unset defaults off.
+func (s *Service) memoryDreamingLeadersOn(_ context.Context, v Settings) bool {
+	return v.MemoryDreamingLeaders != nil && *v.MemoryDreamingLeaders
+}
+
+// memoryDreamLeaderTargets resolves live direction-leader seats through the supervised directory rather than reading
+// the frozen cfg.Leaders reference directly (supervision reference guard). Only direction leaders feed the dream
+// pass; space supervisors, outside directions and the main chat are excluded.
+func (s *Service) memoryDreamLeaderTargets(ctx context.Context, cfg Settings) []memorydream.DreamLeaderTarget {
+	seats, err := s.supervisors(ctx).ActiveSupervisors(ctx)
+	if err != nil {
+		return nil
+	}
+	out := make([]memorydream.DreamLeaderTarget, 0, len(seats))
+	for _, seat := range seats {
+		if seat.ID == "" || seat.ID == cfg.Main || !seat.IsDirection() || len(seat.Outside) > 0 {
+			continue
+		}
+		machine := seat.MachineID
+		if machine == "" {
+			machine = s.directionMachine(ctx, cfg, seat.ID)
+		}
+		if machine == "" {
+			machine = cfg.MachineID
+		}
+		online := false
+		cwd := ""
+		if dev, ok := s.device(ctx, machine); ok {
+			online = dev.Online || dev.Reachable
+			cwd = s.spaceCwd(ctx, dev, "")
+		}
+		out = append(out, memorydream.DreamLeaderTarget{Machine: machine, Session: seat.ID, Cwd: cwd, Online: online})
+	}
+	return out
 }
 
 func (h memoryDreamHost) ConversationAvailable(ctx context.Context, machine, id string) error {

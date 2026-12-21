@@ -24,6 +24,14 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// DreamLeaderTarget is one active direction-leader conversation that may feed the leader dream pass.
+type DreamLeaderTarget struct {
+	Machine string
+	Session string
+	Cwd     string
+	Online  bool
+}
+
 // Host is what the memory dreaming takes from the rest of the assistant: the platform's base and its routes, and what
 // it asks of the other parts in its own words (docs/server/architecture.md "The assistant root package"). The root's
 // memorydream_wire.go implements it.

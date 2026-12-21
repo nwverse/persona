@@ -40,16 +40,28 @@ const (
 // a pass asks for it (mainMachine), since working it out may ask the computers for their sessions. The zero
 // Binding has no main conversation and dreaming off.
 type Binding struct {
-	machine  string
-	main     string
-	dreaming bool
-	confirm  func(context.Context) string
+	machine         string
+	main            string
+	dreaming        bool
+	dreamingLeaders bool
+	leaders         []DreamLeaderTarget
+	confirm         func(context.Context) string
 }
 
 // NewBinding is the binding of settings that name machine and main, with memory dreaming on or off; confirm
 // works out the computer confirmed to hold main by the same settings ("" for none).
 func NewBinding(machine, main string, dreaming bool, confirm func(context.Context) string) Binding {
 	return Binding{machine: machine, main: main, dreaming: dreaming, confirm: confirm}
+}
+
+// WithLeaderDreaming enables the opt-in pass that also distills explicit corrections from direction-leader
+// conversations. The flag is off by default and only adds source conversations; the consolidated note still
+// lands in the assistant's own dreaming.md. leaders is the active direction-seat list the root resolved through
+// its supervised directory (so the component needs no new Host method and the Host width baseline stays unchanged).
+func (b Binding) WithLeaderDreaming(on bool, leaders []DreamLeaderTarget) Binding {
+	b.dreamingLeaders = on
+	b.leaders = leaders
+	return b
 }
 
 // mainMachine is the computer confirmed to hold the main conversation; "" when none is.
@@ -133,6 +145,69 @@ func (c *Component) memoryDream(ctx context.Context) {
 		return
 	}
 	preferencesWithEvidenceGate(st, dreamHost{c, b}).Run(ctx, machine, b.main, cwd, c.host.ManagerID())
+	if b.dreamingLeaders {
+		c.memoryDreamLeaders(ctx, b, machine, cwd)
+	}
+}
+
+// maxLeaderDreamPasses bounds one tick's leader passes so a large fleet cannot exceed the tick budget or spend an
+// unbounded model budget. Leaders keep their own daily watermark and are revisited on later ticks.
+const maxLeaderDreamPasses = 2
+
+// memoryDreamLeaders distills explicit corrections from idle direction-leader conversations. Only leaders hosted on
+// the assistant's confirmed machine are processed here: the consolidated note stays the assistant's own dreaming.md
+// (same machine and cwd as the main pass), while each leader transcript is read through its own session and watermark.
+// Runs are serial because the run journal holds a single active operation.
+func (c *Component) memoryDreamLeaders(ctx context.Context, b Binding, machine, cwd string) {
+	st := c.host.Store()
+	if st == nil {
+		return
+	}
+	leaders := selectDreamLeaders(b.leaders, b.main, machine,
+		c.host.SameMachine, func(session string) bool { return c.host.SessionBusy(ctx, machine, session) })
+	for _, leader := range leaders {
+		if ctx.Err() != nil {
+			return
+		}
+		p := preferencesWithEvidenceGate(st, dreamHost{c, b}).
+			WithProgressKey(LeaderProgressKey(leader.Session))
+		p.Run(ctx, machine, leader.Session, cwd, c.host.ManagerID())
+	}
+}
+
+// checkpointKeyForRun returns the watermark setting a finished run checkpoints to. The main chat keeps the legacy
+// ProgressKey; a run whose progress names another session (a direction leader) uses that session's own key, so recovery
+// of an interrupted leader run never overwrites the main chat's checkpoint.
+func checkpointKeyForRun(run Run, main string) string {
+	if run.Change != nil && run.Change.Progress != nil && run.Change.Progress.Session != "" &&
+		run.Change.Progress.Session != main {
+		return LeaderProgressKey(run.Change.Progress.Session)
+	}
+	return ProgressKey
+}
+
+// selectDreamLeaders picks at most maxLeaderDreamPasses leaders that may be distilled in one tick: non-empty, not the
+// main chat, hosted on the assistant's confirmed machine, online and not busy. Same-machine leaders share the
+// assistant's single dreaming.md sink and local node memory RPC; remote leaders are deferred to a later multi-machine
+// scope. Order is the host's stable listing order.
+func selectDreamLeaders(leaders []DreamLeaderTarget, main, machine string, sameMachine func(string, string) bool, busy func(string) bool) []DreamLeaderTarget {
+	out := make([]DreamLeaderTarget, 0, maxLeaderDreamPasses)
+	for _, leader := range leaders {
+		if len(out) >= maxLeaderDreamPasses {
+			break
+		}
+		if leader.Session == "" || leader.Session == main {
+			continue
+		}
+		if leader.Machine == "" || !sameMachine(leader.Machine, machine) || !leader.Online {
+			continue
+		}
+		if busy(leader.Session) {
+			continue
+		}
+		out = append(out, leader)
+	}
+	return out
 }
 
 type dreamHost struct {
@@ -211,7 +286,8 @@ func (c *Component) finishMemoryDreamRun(ctx context.Context, run Run, state mem
 	} else {
 		var checkpoint Checkpoint
 		if state != dreamFailed {
-			checkpoint = PreferenceCheckpoint
+			// A leader run checkpoints to its own per-session watermark; the main chat keeps the legacy key.
+			checkpoint = preferenceCheckpoint(checkpointKeyForRun(run, c.host.Binding(ctx).main))
 		}
 		err = At(c.host.Store()).Finish(ctx, run, state, reason, now, checkpoint)
 	}
