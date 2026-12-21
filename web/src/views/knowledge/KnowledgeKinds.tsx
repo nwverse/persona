@@ -1,29 +1,36 @@
 import { t } from "../../i18n";
-import { KIND_TITLE, LIST_KINDS } from "../../lib/kb";
+import { KIND_TITLE, LIST_KINDS, type KBKind } from "../../lib/kb";
 import { href, navigate } from "../../lib/router";
 import { useStore } from "../../lib/store";
 import { cx } from "../../ui/atoms";
 import { onPlainClick } from "./KBParts";
 
 export const MEMORY_RECORDS_KIND = "memory";
+type KnowledgeKind = KBKind | typeof MEMORY_RECORDS_KIND;
 
 export function useMemoryRecordsAvailable() {
   return useStore((s) => s.features.includes("memory_records"));
 }
 
+export function useKnowledgeKinds(): readonly KnowledgeKind[] {
+  return useMemoryRecordsAvailable() ? [...LIST_KINDS, MEMORY_RECORDS_KIND] : LIST_KINDS;
+}
+
+export function knowledgeKindTitle(kind: KnowledgeKind) {
+  return kind === MEMORY_RECORDS_KIND ? t("knowledge-memory-records.title") : KIND_TITLE[kind];
+}
+
 /** Knowledge's existing kind links, shared by the memory view. */
 export function KnowledgeKinds({ kind }: { kind: string }) {
-  const memory = useMemoryRecordsAvailable();
-  const links = LIST_KINDS.map((k) => ({ kind: k as string, title: KIND_TITLE[k] }));
-  if (memory) links.push({ kind: MEMORY_RECORDS_KIND, title: t("knowledge-memory-records.title") });
+  const kinds = useKnowledgeKinds();
   return (
     <nav aria-label={t("knowledge-kblist.kinds")} className="flex min-w-0 flex-1 flex-wrap gap-1">
-      {links.map((item) => {
-        const on = item.kind === kind;
-        const route = { name: "kb" as const, kind: item.kind };
+      {kinds.map((k) => {
+        const on = k === kind;
+        const route = { name: "kb" as const, kind: k };
         return (
           <a
-            key={item.kind}
+            key={k}
             aria-current={on ? "page" : undefined}
             href={href(route)}
             onClick={(e) => onPlainClick(e, () => navigate(route))}
@@ -32,7 +39,7 @@ export function KnowledgeKinds({ kind }: { kind: string }) {
               on ? "bg-ink text-surface" : "bg-field text-ink-2 hover:bg-hover-2 hover:text-ink",
             )}
           >
-            {item.title}
+            {knowledgeKindTitle(k)}
           </a>
         );
       })}

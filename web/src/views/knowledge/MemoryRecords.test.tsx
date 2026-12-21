@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
+import { useRoute } from "../../lib/router";
 import type { MemoryRecord, MemoryRecordsResponse } from "./memory-records";
 
 const feature = vi.hoisted(() => ({ enabled: true }));
@@ -67,6 +68,43 @@ afterEach(async () => {
   host.remove();
   resetManagerChoice();
   vi.unstubAllGlobals();
+});
+
+it("preserves the original kind bar and opens memory from it when the hub supports records", async () => {
+  const previous = location.pathname + location.search + location.hash;
+  history.replaceState(null, "", "/kb/projects");
+  function RoutedKnowledge() {
+    const route = useRoute();
+    return <Knowledge kind={route.name === "kb" ? route.kind : undefined} onToggleSidebar={() => {}} />;
+  }
+  const render = () => act(async () => root.render(<RoutedKnowledge />));
+  const nav = () => host.querySelector(`nav[aria-label="${t("knowledge-kblist.kinds")}"]`);
+  const links = () => Array.from(nav()?.querySelectorAll("a") ?? [], (a) => a.getAttribute("href"));
+  const originalLinks = ["/kb/projects", "/kb/topics", "/kb/chats", "/kb/people", "/kb/docs", "/kb/meetings", "/kb/events"];
+  const search = (value: string) => act(async () => {
+    const input = host.querySelector<HTMLInputElement>(`input[aria-label="${t("knowledge-kblist.search_label")}"]`)!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  try {
+    feature.enabled = false;
+    await render();
+    expect(links()).toEqual(originalLinks);
+    feature.enabled = true;
+    await render();
+    expect(links()).toEqual([...originalLinks, "/kb/memory"]);
+    expect(nav()?.querySelector('a[aria-current="page"]')?.getAttribute("href")).toBe("/kb/projects");
+    await search("project");
+    expect(nav()).toBeNull();
+    await search("");
+    expect(links()).toEqual([...originalLinks, "/kb/memory"]);
+    await act(async () => nav()!.querySelector<HTMLAnchorElement>('a[href="/kb/memory"]')!.click());
+    expect(location.pathname).toBe("/kb/memory");
+    expect(nav()?.querySelector('a[aria-current="page"]')?.getAttribute("href")).toBe("/kb/memory");
+    expect(memoryRequests()).toHaveLength(1);
+  } finally {
+    history.replaceState(null, "", previous);
+  }
 });
 
 it("integrates the memory view with the existing knowledge navigation and isolates a space switch", async () => {
