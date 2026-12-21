@@ -772,6 +772,12 @@ export default class EntryAbility extends UIAbility {
         if (!this.visible && !urgentCallCenter.hasActiveCall()) client.suspendBackgroundTransport();
       }
     };
+    DeviceFeatures.onPermissionBackgroundCleanup = (): void => {
+      if (!this.visible && !deviceFeatures.isRequestingVoicePermission() &&
+        !((deviceFeatures.voiceActive || urgentCallCenter.hasActiveCall()) && nativeBackgroundContinuity.hasActiveMode('voip'))) {
+        client.suspendBackgroundTransport();
+      }
+    };
     UrgentCallCenter.onUrgentCallLifecycle = (active: boolean, title?: string): void => {
       if (active) {
         nativeBackgroundContinuity.acquireContinuousTask('urgent_call:active', 'voip', title || tr('background_task_voice_title')).catch(() => {});
@@ -937,6 +943,7 @@ export default class EntryAbility extends UIAbility {
     KnowledgeRecording.onUploadLifecycle = undefined;
     KnowledgeRecording.onEndedElsewhereNotice = undefined;
     DeviceFeatures.onVoiceLifecycle = undefined;
+    DeviceFeatures.onPermissionBackgroundCleanup = undefined;
     UrgentCallCenter.onUrgentCallLifecycle = undefined;
     try { this.callee.off('refreshWidget'); } catch (_) {}
     IntentSuggestionsService.resetSchedule();

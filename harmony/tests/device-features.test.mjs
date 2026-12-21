@@ -605,64 +605,74 @@ test('Wave 88: protocol-1 voice rejects non-main targets across cold start and e
 test('Wave 88: permission return waits for Hub reconnect and background denial flushes deferred cleanup without clobbering newer starts', async () => {
   native.reset();
   const { device, fixture } = await bindDevice();
-  let suspendedCount = 0;
-  fixture.model.suspendBackgroundTransport = () => { suspendedCount++; };
+  let cleanupHookCount = 0;
+  DeviceFeatures.onPermissionBackgroundCleanup = () => { cleanupHookCount++; };
+  try {
+    // Returning from Settings while Hub is still reconnecting wakes promptly on notifyConnectionReady() (< 500ms, not 1500ms timeout).
+    native.setPermission(permission.microphone, 'denied');
+    native.onPermissionRequest = async () => {
+      await device.background();
+      fixture.model.connected = false;
+      native.setPermission(permission.microphone, 'granted');
+      setTimeout(() => { device.foreground(); }, 10);
+      setTimeout(() => {
+        fixture.model.connected = true;
+        device.notifyConnectionReady();
+      }, 30);
+    };
+    const startedAt = Date.now();
+    await device.startVoice();
+    assert.ok(Date.now() - startedAt < 500, 'notifyConnectionReady() must wake waiter well before the 1500ms fallback timeout');
+    assert.equal(fixture.state.transport.streams.length, 1);
+    assert.equal(cleanupHookCount, 0);
+    await device.endVoice();
 
-  // Returning from Settings while Hub is still reconnecting waits for notifyConnectionReady().
-  native.setPermission(permission.microphone, 'denied');
-  native.onPermissionRequest = async () => {
+    // Denying permission while staying backgrounded runs deferred cleanup hook once.
+    native.setPermission(permission.microphone, 'denied');
+    native.onPermissionRequest = async () => {
+      await device.background();
+    };
+    await device.startVoice();
+    assert.equal(device.voiceStatus, 'voice_microphone_denied');
+    assert.equal(cleanupHookCount, 1);
+
+    // Stale permission callback settling while a newer start awaits foreground must not trigger cleanup or clear newer start's state.
+    await device.foreground();
+    let releaseOldPerm;
+    let releaseNewPerm;
+    let callIndex = 0;
+    native.setPermission(permission.microphone, 'not_determined');
+    native.onPermissionRequest = async () => {
+      callIndex++;
+      if (callIndex === 1) {
+        await new Promise((resolve) => { releaseOldPerm = resolve; });
+        throw new Error('stale_cancelled');
+      }
+      await device.background();
+      await new Promise((resolve) => { releaseNewPerm = resolve; });
+      native.setPermission(permission.microphone, 'granted');
+    };
+    const oldStart = device.startVoice();
+    await waitFor(() => !!releaseOldPerm);
     await device.background();
-    fixture.model.connected = false;
-    native.setPermission(permission.microphone, 'granted');
-    setTimeout(() => { device.foreground(); }, 10);
-    setTimeout(() => {
-      fixture.model.connected = true;
-      device.notifyConnectionReady();
-    }, 30);
-  };
-  await device.startVoice();
-  assert.equal(fixture.state.transport.streams.length, 1);
-  await device.endVoice();
-
-  // Denying permission while staying backgrounded runs deferred cleanup and tears down transport.
-  native.setPermission(permission.microphone, 'denied');
-  native.onPermissionRequest = async () => {
-    await device.background();
-  };
-  await device.startVoice();
-  assert.equal(device.voiceStatus, 'voice_microphone_denied');
-  assert.equal(suspendedCount, 1);
-
-  // Stale permission callback settling after a newer start begins must not clear the newer visit or overwrite its status.
-  await device.foreground();
-  let releaseOldPerm;
-  let releaseNewPerm;
-  let callIndex = 0;
-  native.setPermission(permission.microphone, 'not_determined');
-  native.onPermissionRequest = async () => {
-    callIndex++;
-    if (callIndex === 1) {
-      await new Promise((resolve) => { releaseOldPerm = resolve; });
-      throw new Error('stale_cancelled');
-    }
-    await new Promise((resolve) => { releaseNewPerm = resolve; });
-  };
-  const oldStart = device.startVoice();
-  await waitFor(() => !!releaseOldPerm);
-  await device.background();
-  // Simulate scope reset / cancel between starts while oldStart is still stuck on system prompt.
-  await device.endVoice();
-  await device.foreground();
-  const newStart = device.startVoice();
-  await waitFor(() => !!releaseNewPerm);
-  assert.equal(device.isRequestingVoicePermission(), true);
-  releaseOldPerm();
-  await oldStart;
-  assert.equal(device.isRequestingVoicePermission(), true);
-  assert.notEqual(device.voiceStatus, 'voice_microphone_denied');
-  native.setPermission(permission.microphone, 'granted');
-  releaseNewPerm();
-  await newStart;
-  assert.equal(fixture.state.transport.streams.length, 2);
-  await device.endVoice();
+    await device.endVoice();
+    await device.foreground();
+    const newStart = device.startVoice();
+    await waitFor(() => !!releaseNewPerm);
+    assert.equal(device.isRequestingVoicePermission(), true);
+    // Grant newStart first so it enters waitForForegroundAfterPermission() with isRequestingVoicePermission() === false,
+    // then settle stale oldStart while still backgrounded — stale finally must NOT fire cleanupHook!
+    releaseNewPerm();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseOldPerm();
+    await oldStart;
+    assert.equal(cleanupHookCount, 1);
+    assert.notEqual(device.voiceStatus, 'voice_microphone_denied');
+    await device.foreground();
+    await newStart;
+    assert.equal(fixture.state.transport.streams.length, 2);
+    await device.endVoice();
+  } finally {
+    DeviceFeatures.onPermissionBackgroundCleanup = undefined;
+  }
 });
