@@ -129,6 +129,11 @@ func runNocodeCase(t *testing.T, tc nocodeCase) {
 	}
 	h.resumeFakeHub.sessions["box"] = kept
 	h.resumeFakeHub.mu.Unlock()
+	if tc.readonly { // a read-only Agent reports its findings before review, as the real audit did
+		if res := callAgentTool(t, s, "box", sessionID, "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"Audit clean","findings":[]}`)); res.IsError {
+			t.Fatalf("report_to_supervisor: %+v", res)
+		}
+	}
 	h.mu.Lock()
 	h.failGit = tc.failGit
 	h.mu.Unlock()
