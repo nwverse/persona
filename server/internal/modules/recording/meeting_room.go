@@ -177,7 +177,10 @@ func (s *Recordings) roomStart(ctx context.Context, w *writers.Writers, id strin
 			rm.State, rm.StartingAt = recordingwire.RoomStarting, now
 		}
 		if !rm.Pending || rm.SessionID == "" {
-			rm.Pending, rm.MachineID, rm.SessionID = true, machine, sid
+			if rm.SessionID == "" || rm.MachineID == "" || !s.sameMachine(rm.MachineID, machine) {
+				rm.SessionID = sid
+			}
+			rm.Pending, rm.MachineID = true, machine
 		}
 	})
 	if !ok {
