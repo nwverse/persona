@@ -371,3 +371,31 @@ test("dev diagnostics cancels pending startup auto-start on disable and serializ
   assert.deepEqual((await h.invoke("desktop:dev-diagnostics-read") as { lines: string[] }).lines, []);
   await assert.rejects(access(join(h.userData, "dev-diagnostics")), "overlapping true then false must leave dev-diagnostics deleted");
 });
+
+test("metricsFields avoids Object.prototype collisions and non-finite metrics, note() never throws synchronously, and read() separates PREVIOUS/CURRENT without trailing newline", async () => {
+  // 1. Prototype-named process types and non-finite metrics.
+  const fields = metricsFields([
+    { type: "toString", cpu: { percentCPUUsage: 2.5, idleWakeupsPerSecond: 3 }, memory: { workingSetSize: 1024 } },
+    { type: "constructor", cpu: { percentCPUUsage: Number.POSITIVE_INFINITY, idleWakeupsPerSecond: Number.NaN }, memory: { workingSetSize: Number.POSITIVE_INFINITY } },
+  ], false) as { processes: Record<string, { n: number; cpu: number; wakeups: number; memory_mb: number }>; on_battery: boolean };
+  assert.deepEqual(fields.processes["toString"], { n: 1, cpu: 2.5, wakeups: 3, memory_mb: 1 });
+  assert.deepEqual(fields.processes["constructor"], { n: 1, cpu: 0, wakeups: 0, memory_mb: 0 });
+  assert.equal(fields.on_battery, false);
+
+  // 2. ShellDiagnostics.note() must never throw synchronously on invalid clock or unserializable fields.
+  const files = memoryFiles();
+  let now = Number.NaN;
+  const record = new ShellDiagnostics(files, () => now);
+  const circular: Record<string, unknown> = {};
+  circular.self = circular;
+  await assert.doesNotReject(() => record.note("bad-time", { ok: true }));
+  now = T0;
+  await assert.doesNotReject(() => record.note("bad-json", { bad: 1n, circular }));
+  await record.note("shell", { event: "recovered" });
+
+  // 3. read() must not merge PREVIOUS without a trailing newline into CURRENT's first line.
+  files.data.set(PREVIOUS, '{"kind":"prev","t":"2027-01-15T08:00:00.000Z"}');
+  files.data.set(CURRENT, '{"kind":"curr","t":"2027-01-15T08:00:01.000Z"}\n');
+  const lines = await record.read();
+  assert.deepEqual(lines.map(l => (JSON.parse(l) as { kind: string }).kind), ["prev", "curr"]);
+});
