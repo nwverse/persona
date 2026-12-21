@@ -879,13 +879,22 @@ export interface RepositoryProviderItem {
 }
 
 /**
+ * Identifies one deployment_verifiers contribution within its extension.
+ */
+export type DeploymentVerifierContributionID = string & { readonly __brand: "DeploymentVerifierContributionID" };
+/** A DeploymentVerifierContributionID from its raw string. */
+export function deploymentVerifierContributionID(raw: string): DeploymentVerifierContributionID {
+  return raw as DeploymentVerifierContributionID;
+}
+
+/**
  * A read-only external deployment verifier for the declared environments and hosts or repositories: the manager asks
  * the program (deploy.check; deployment.schema.json) and re-checks every answer. Needs the program to speak the
  * protocol. Reserved environment local_hub is refused, and any (environment, repository) or (environment, host) pair
  * already claimed by another installed extension or item fails validation.
  */
 export interface DeploymentVerifierItem {
-  id: string;
+  id: DeploymentVerifierContributionID;
   /** Display name for this deployment verifier (1 to 80 characters, not only spaces, no control characters). */
   name: string;
   /** The deployment environments this verifier checks (1 to 16 distinct identifiers; local_hub is reserved). */

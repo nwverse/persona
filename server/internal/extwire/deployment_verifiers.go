@@ -1,6 +1,10 @@
 package extwire
 
-import "time"
+import (
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+)
 
 // DeploymentVerifier is one installed deployment_verifiers contribution, on or off.
 type DeploymentVerifier struct {
@@ -44,7 +48,7 @@ type DeployCheckRequest struct {
 
 // DeployCheckOutcome is the validated result of a read-only deployment verification check.
 type DeployCheckOutcome struct {
-	State          string
+	State          wire.DeployState
 	RunningCommit  string
 	RunningVersion string
 	CheckedAt      time.Time

@@ -286,6 +286,12 @@ func TestDeploymentVerifiersRPCAndFailClosed(t *testing.T) {
 	if got = h.CheckDeployment(ctx, DeployCheckRequest{Environment: "tce_prod", Repository: "code.acme.test/team/in-commit", Commit: testDeployCommitA, PRURL: "https://user:pass@code.acme.test/mr/1"}); got.State != wire.DeployStateUnknown {
 		t.Fatalf("credential pr_url = %+v", got)
 	}
+	if got = h.CheckDeployment(ctx, DeployCheckRequest{Environment: "tce_prod", Repository: "code.acme.test/team/in-commit", Commit: testDeployCommitA, PRURL: "https://code.acme.test/mr/1?access_token=secret"}); got.State != wire.DeployStateUnknown {
+		t.Fatalf("query-token pr_url = %+v", got)
+	}
+	if got = h.CheckDeployment(ctx, DeployCheckRequest{Environment: "tce_prod", Repository: "code.acme.test/team/in-commit", Commit: testDeployCommitA, PRURL: "https://code.acme.test/mr/1#token=secret"}); got.State != wire.DeployStateUnknown {
+		t.Fatalf("fragment-token pr_url = %+v", got)
+	}
 	if repoCalls(callsFile) != beforeCalls {
 		t.Fatalf("plugin should not have been called for unclaimed/invalid requests")
 	}

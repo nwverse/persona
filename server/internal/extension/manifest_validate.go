@@ -221,11 +221,12 @@ func (m *Manifest) validate(installed bool) error {
 			// across extensions (claimClashes).
 			claimed := map[string]string{}
 			for _, it := range m.DeploymentVerifiers() {
+				cid := string(it.ID)
 				for _, scope := range deploymentVerifierScopeKeys(it) {
-					if other, ok := claimed[scope]; ok && other != it.ID {
-						bad("contributes.deployment_verifiers: scope %q is in both %s and %s", formatDeploymentScope(scope), other, it.ID)
+					if other, ok := claimed[scope]; ok && other != cid {
+						bad("contributes.deployment_verifiers: scope %q is in both %s and %s", formatDeploymentScope(scope), other, cid)
 					}
-					claimed[scope] = it.ID
+					claimed[scope] = cid
 				}
 			}
 		}

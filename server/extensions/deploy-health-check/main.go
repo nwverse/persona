@@ -38,9 +38,12 @@ type target struct {
 	TargetURL   string `json:"target_url,omitempty"`
 }
 
-// config configures the reference verifier's endpoint table keyed by "<environment>:<repository>".
+// config configures the reference verifier's single endpoint target (matching manifest.json configuration).
 type config struct {
-	Targets map[string]target `json:"targets"`
+	Environment string `json:"environment"`
+	Repository  string `json:"repository"`
+	EndpointURL string `json:"endpoint_url"`
+	TargetURL   string `json:"target_url"`
 }
 
 type healthPayload struct {
@@ -113,8 +116,8 @@ func (v *Verifier) Check(ctx context.Context, p wire.DeployCheckParams) (wire.De
 			TargetURL: target.TargetURL,
 		}, nil
 	}
-	state := wire.DeployStateOut
-	detail := "running commit does not match target commit"
+	state := wire.DeployStateUnknown
+	detail := "running commit does not match target commit; exclusion not proven"
 	if runningCommit != "" && runningCommit == strings.ToLower(p.Commit) {
 		state = wire.DeployStateIn
 		detail = "running commit matches target commit"
@@ -141,9 +144,12 @@ func Program(v *Verifier) ext.Program {
 		Init: func(_ context.Context, init *ext.Init, _ *ext.Hub) (map[string]any, error) {
 			if init != nil {
 				var cfg config
-				if err := init.Config(&cfg); err == nil && len(cfg.Targets) > 0 {
+				if err := init.Config(&cfg); err == nil && cfg.Environment != "" && cfg.Repository != "" && cfg.EndpointURL != "" {
 					v.mu.Lock()
-					v.targets = cfg.Targets
+					v.targets[cfg.Environment+":"+cfg.Repository] = target{
+						EndpointURL: cfg.EndpointURL,
+						TargetURL:   cfg.TargetURL,
+					}
 					v.mu.Unlock()
 				}
 			}

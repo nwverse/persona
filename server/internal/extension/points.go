@@ -1012,7 +1012,7 @@ var Points = map[string]Point{
 		if err := strict(raw, &p); err != nil {
 			return "", err
 		}
-		return p.ID, checkDeploymentVerifier(p)
+		return string(p.ID), checkDeploymentVerifier(p)
 	}},
 	// text_lookup: a dictionary the apps ask for the meaning of a word the user taps (text_lookup.state / lookup / save /
 	// remove, docs/extensions/extensions.md "Looking up a word"). Only English for now.

@@ -2269,12 +2269,37 @@ public nonisolated struct ExtensionRepositoryProviderItem: Codable, Hashable, Se
     }
 }
 
+/// Identifies one deployment_verifiers contribution within its extension.
+/// It encodes as the bare string.
+public nonisolated struct ExtensionDeploymentVerifierContributionID: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 /// A read-only external deployment verifier for the declared environments and hosts or repositories: the manager asks
 /// the program (deploy.check; deployment.schema.json) and re-checks every answer. Needs the program to speak the
 /// protocol. Reserved environment local_hub is refused, and any (environment, repository) or (environment, host) pair
 /// already claimed by another installed extension or item fails validation.
 public nonisolated struct ExtensionDeploymentVerifierItem: Codable, Hashable, Sendable {
-    public var id: String
+    public var id: ExtensionDeploymentVerifierContributionID
     /// Display name for this deployment verifier (1 to 80 characters, not only spaces, no control characters).
     public var name: String
     /// The deployment environments this verifier checks (1 to 16 distinct identifiers; local_hub is reserved).
@@ -2286,7 +2311,7 @@ public nonisolated struct ExtensionDeploymentVerifierItem: Codable, Hashable, Se
     /// repositories is required.
     public var repositories: [String]?
 
-    public init(id: String = "", name: String = "", environments: [String] = [], hosts: [String]? = nil, repositories: [String]? = nil) {
+    public init(id: ExtensionDeploymentVerifierContributionID = ExtensionDeploymentVerifierContributionID(""), name: String = "", environments: [String] = [], hosts: [String]? = nil, repositories: [String]? = nil) {
         self.id = id
         self.name = name
         self.environments = environments
@@ -2304,7 +2329,7 @@ public nonisolated struct ExtensionDeploymentVerifierItem: Codable, Hashable, Se
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        self.id = (try? c.decodeIfPresent(ExtensionDeploymentVerifierContributionID.self, forKey: .id)) ?? ExtensionDeploymentVerifierContributionID("")
         self.name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
         self.environments = (try? c.decodeIfPresent([String].self, forKey: .environments)) ?? []
         self.hosts = try? c.decodeIfPresent([String].self, forKey: .hosts)

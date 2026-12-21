@@ -24,6 +24,9 @@ import (
 // schema/extension/deployment.schema.json). Lists and routing never call a program; every RPC is bounded in time,
 // every answer is re-checked, and any error or invalid answer fails closed to unknown.
 
+// deployCheckMethod is the hub -> program method of deployment_verifiers (schema/extension/deployment.schema.json).
+const deployCheckMethod = "deploy.check"
+
 // deployCheckTimeout bounds one deploy.check RPC call.
 var deployCheckTimeout = 10 * time.Second
 
@@ -87,7 +90,7 @@ func (h *Manager) CheckDeployment(ctx context.Context, req DeployCheckRequest) D
 		return deployUnknown("", wire.DeployErrorCodeFailed, "commit must be a 40-character lowercase hex SHA")
 	}
 	prURL := strings.TrimSpace(req.PRURL)
-	if prURL != "" && !validDeployHTTPSURL(prURL) {
+	if prURL != "" && !validDeployPRURL(prURL) {
 		return deployUnknown("", wire.DeployErrorCodeFailed, "invalid pr_url")
 	}
 	if !h.startedNow() && !h.ready(ctx) || h.extensions == nil {
@@ -102,7 +105,7 @@ func (h *Manager) CheckDeployment(ctx context.Context, req DeployCheckRequest) D
 		return deployUnknown(string(info.ID), wire.DeployErrorCodeFailed, info.Name+" is disabled or unavailable")
 	}
 	params := wire.DeployCheckParams{
-		Contribution: v.Contribution,
+		Contribution: wire.DeploymentVerifierContributionID(v.Contribution),
 		Environment:  env,
 		Repository:   normRepo,
 		Commit:       commit,
@@ -111,7 +114,7 @@ func (h *Manager) CheckDeployment(ctx context.Context, req DeployCheckRequest) D
 	cctx, cancel := context.WithTimeout(ctx, deployCheckTimeout)
 	defer cancel()
 	var raw json.RawMessage
-	if err := hp.proc.Call(cctx, "deploy.check", params, &raw); err != nil {
+	if err := hp.proc.Call(cctx, deployCheckMethod, params, &raw); err != nil {
 		return deployCallFailure(ctx, cctx, info, err)
 	}
 	return h.extensions.validateDeployAnswer(info, hp, env, normRepo, raw)
@@ -237,6 +240,15 @@ func validDeployHTTPSURL(raw string) bool {
 	}
 	u, err := url.Parse(raw)
 	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil
+}
+
+// validDeployPRURL enforces a credential-free normalized PR/MR URL (https, no userinfo, query or fragment).
+func validDeployPRURL(raw string) bool {
+	if len(raw) == 0 || len(raw) > deployURLMost {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
 }
 
 func sanitizeDeployDetail(s string) string {

@@ -17,6 +17,32 @@
     "rpc": "stdio"
   },
   "activation_events": ["on_call"],
+  "permissions": {
+    "network": ["config:endpoint_url"]
+  },
+  "configuration": {
+    "type": "object",
+    "properties": {
+      "environment": {
+        "type": "string",
+        "title": "Target environment"
+      },
+      "repository": {
+        "type": "string",
+        "title": "Target repository"
+      },
+      "endpoint_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "Health endpoint URL"
+      },
+      "target_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "Deployment dashboard URL"
+      }
+    }
+  },
   "contributes": {
     "deployment_verifiers": [
       {

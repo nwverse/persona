@@ -879,13 +879,22 @@ export interface RepositoryProviderItem {
 }
 
 /**
+ * Identifies one deployment_verifiers contribution within its extension.
+ */
+export type DeploymentVerifierContributionID = string & { readonly __brand: "DeploymentVerifierContributionID" };
+/** A DeploymentVerifierContributionID from its raw string. */
+export function deploymentVerifierContributionID(raw: string): DeploymentVerifierContributionID {
+  return raw as DeploymentVerifierContributionID;
+}
+
+/**
  * A read-only external deployment verifier for the declared environments and hosts or repositories: the manager asks
  * the program (deploy.check; deployment.schema.json) and re-checks every answer. Needs the program to speak the
  * protocol. Reserved environment local_hub is refused, and any (environment, repository) or (environment, host) pair
  * already claimed by another installed extension or item fails validation.
  */
 export interface DeploymentVerifierItem {
-  id: string;
+  id: DeploymentVerifierContributionID;
   /** Display name for this deployment verifier (1 to 80 characters, not only spaces, no control characters). */
   name: string;
   /** The deployment environments this verifier checks (1 to 16 distinct identifiers; local_hub is reserved). */
@@ -13212,8 +13221,23 @@ export const DEPLOY_ERROR_CODES = ["not_found", "not_signed_in", "refused", "fai
  * environment), unknown (unreachable, timed out, auth expired, rolling deploy in progress, or unverifiable;
  * fail-closed).
  */
-export type DeployState = "in" | "out" | "unverified" | "unknown" | (string & {});
-export const DEPLOY_STATES = ["in", "out", "unverified", "unknown"] as const;
+export type DeployState = "in" | "out" | "unverified" | "unknown";
+export const DEPLOY_STATES: readonly DeployState[] = ["in", "out", "unverified", "unknown"];
+
+/** A DeployState this app does not know, kept as it came. */
+export interface UnknownDeployState {
+  unknown: string;
+}
+
+/** A raw DeployState: one this app knows, or UnknownDeployState with the raw value. */
+export function parseDeployState(raw: string): DeployState | UnknownDeployState {
+  const known = DEPLOY_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownDeployState = { unknown: raw };
+  return unknown;
+}
 
 /**
  * deploy.check: whether environment is currently running commit for repository. Read-only; commit is a full
@@ -13221,7 +13245,7 @@ export const DEPLOY_STATES = ["in", "out", "unverified", "unknown"] as const;
  */
 export interface DeployCheckParams {
   /** The deployment_verifiers item's id. */
-  contribution: string;
+  contribution: DeploymentVerifierContributionID;
   /** The deployment environment identifier (never local_hub). */
   environment: string;
   /** Canonical repository identifier (<host>/<path>). */

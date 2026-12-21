@@ -854,6 +854,12 @@
       },
       "required": ["id", "name", "hosts"]
     },
+    "DeploymentVerifierContributionID": {
+      "type": "string",
+      "x-id": "DeploymentVerifierContributionID",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Identifies one deployment_verifiers contribution within its extension."
+    },
     "DeployEnvironment": {
       "description": "A deployment environment identifier (lowercase letters, digits, _ and -, starting with a letter, at most 64 characters). Reserved built-in environment local_hub cannot be claimed by any extension.",
       "type": "string",
@@ -865,7 +871,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "id": {"$ref": "#/$defs/ID"},
+        "id": {"$ref": "#/$defs/DeploymentVerifierContributionID"},
         "name": {"type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\x00-\\x20\\x7f-\\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000][^\\x00-\\x1f\\x7f-\\x9f]*$",
           "description": "Display name for this deployment verifier (1 to 80 characters, not only spaces, no control characters)."},
         "environments": {"type": "array", "description": "The deployment environments this verifier checks (1 to 16 distinct identifiers; local_hub is reserved).", "minItems": 1, "maxItems": 16, "uniqueItems": true,

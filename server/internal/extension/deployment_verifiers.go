@@ -41,51 +41,52 @@ type DeploymentVerifier = extwire.DeploymentVerifier
 
 // checkDeploymentVerifier holds one deployment_verifiers item to the point's rules (Points' Item).
 func checkDeploymentVerifier(p DeploymentVerifierItem) error {
-	if !idPattern.MatchString(p.ID) {
-		return fmt.Errorf("deployment_verifiers id %q: a-z0-9_-", p.ID)
+	id := string(p.ID)
+	if !idPattern.MatchString(id) {
+		return fmt.Errorf("deployment_verifiers id %q: a-z0-9_-", id)
 	}
 	if !shortText(p.Name, deploymentNameMost) {
-		return fmt.Errorf("deployment_verifiers %s: a name of 1 to %d characters, no control characters", p.ID, deploymentNameMost)
+		return fmt.Errorf("deployment_verifiers %s: a name of 1 to %d characters, no control characters", id, deploymentNameMost)
 	}
 	if len(p.Environments) == 0 || len(p.Environments) > deploymentEnvironmentsMost {
-		return fmt.Errorf("deployment_verifiers %s: 1 to %d environments", p.ID, deploymentEnvironmentsMost)
+		return fmt.Errorf("deployment_verifiers %s: 1 to %d environments", id, deploymentEnvironmentsMost)
 	}
 	for i, env := range p.Environments {
 		if !deployEnvPattern.MatchString(env) {
-			return fmt.Errorf("deployment_verifiers %s: environment %q: a-z0-9_- starting with a letter, at most 64 characters", p.ID, env)
+			return fmt.Errorf("deployment_verifiers %s: environment %q: a-z0-9_- starting with a letter, at most 64 characters", id, env)
 		}
 		if slices.Contains(ReservedDeploymentEnvironments, env) {
-			return fmt.Errorf("deployment_verifiers %s: environment %q is reserved (not %s)", p.ID, env, strings.Join(ReservedDeploymentEnvironments, ", "))
+			return fmt.Errorf("deployment_verifiers %s: environment %q is reserved (not %s)", id, env, strings.Join(ReservedDeploymentEnvironments, ", "))
 		}
 		if slices.Contains(p.Environments[:i], env) {
-			return fmt.Errorf("deployment_verifiers %s: environment %q twice", p.ID, env)
+			return fmt.Errorf("deployment_verifiers %s: environment %q twice", id, env)
 		}
 	}
 	if len(p.Hosts) == 0 && len(p.Repositories) == 0 {
-		return fmt.Errorf("deployment_verifiers %s: at least one of hosts or repositories is required", p.ID)
+		return fmt.Errorf("deployment_verifiers %s: at least one of hosts or repositories is required", id)
 	}
 	if len(p.Hosts) > deploymentHostsMost {
-		return fmt.Errorf("deployment_verifiers %s: at most %d hosts", p.ID, deploymentHostsMost)
+		return fmt.Errorf("deployment_verifiers %s: at most %d hosts", id, deploymentHostsMost)
 	}
 	for i, h := range p.Hosts {
 		if !exactHost(h) {
 			return fmt.Errorf("deployment_verifiers %s: host %q: an exact lowercase host name of at most %d characters, not an IP address",
-				p.ID, h, exactHostMost)
+				id, h, exactHostMost)
 		}
 		if slices.Contains(p.Hosts[:i], h) {
-			return fmt.Errorf("deployment_verifiers %s: host %q twice", p.ID, h)
+			return fmt.Errorf("deployment_verifiers %s: host %q twice", id, h)
 		}
 	}
 	if len(p.Repositories) > deploymentRepositoriesMost {
-		return fmt.Errorf("deployment_verifiers %s: at most %d repositories", p.ID, deploymentRepositoriesMost)
+		return fmt.Errorf("deployment_verifiers %s: at most %d repositories", id, deploymentRepositoriesMost)
 	}
 	for i, repo := range p.Repositories {
 		if !exactDeploymentRepository(repo) {
 			return fmt.Errorf("deployment_verifiers %s: repository %q: canonical <host>/<path> of at most %d characters",
-				p.ID, repo, deploymentRepositoryLenMax)
+				id, repo, deploymentRepositoryLenMax)
 		}
 		if slices.Contains(p.Repositories[:i], repo) {
-			return fmt.Errorf("deployment_verifiers %s: repository %q twice", p.ID, repo)
+			return fmt.Errorf("deployment_verifiers %s: repository %q twice", id, repo)
 		}
 	}
 	return nil
@@ -167,14 +168,15 @@ func deploymentVerifiersOf(id string, p *Extension) []DeploymentVerifier {
 	}
 	var out []DeploymentVerifier
 	for _, it := range p.Full.DeploymentVerifiers() {
+		cid := string(it.ID)
 		out = append(out, DeploymentVerifier{
 			Extension:    id,
-			Contribution: it.ID,
+			Contribution: cid,
 			Name:         it.Name,
 			Environments: slices.Clone(it.Environments),
 			Hosts:        slices.Clone(it.Hosts),
 			Repositories: slices.Clone(it.Repositories),
-			On:           slices.Contains(on, it.ID),
+			On:           slices.Contains(on, cid),
 		})
 	}
 	return out

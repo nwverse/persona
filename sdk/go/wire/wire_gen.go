@@ -888,12 +888,18 @@ type RepositoryProviderItem struct {
 	Capabilities []string `json:"capabilities,omitempty"`
 }
 
+// DeploymentVerifierContributionID: identifies one deployment_verifiers contribution within its extension.
+type DeploymentVerifierContributionID string
+
+// String returns the ID as it is on the wire.
+func (v DeploymentVerifierContributionID) String() string { return string(v) }
+
 // DeploymentVerifierItem: A read-only external deployment verifier for the declared environments and hosts or
 // repositories: the manager asks the program (deploy.check; deployment.schema.json) and re-checks every answer. Needs
 // the program to speak the protocol. Reserved environment local_hub is refused, and any (environment, repository) or
 // (environment, host) pair already claimed by another installed extension or item fails validation.
 type DeploymentVerifierItem struct {
-	ID string `json:"id"`
+	ID DeploymentVerifierContributionID `json:"id"`
 	// Display name for this deployment verifier (1 to 80 characters, not only spaces, no control characters).
 	Name string `json:"name"`
 	// The deployment environments this verifier checks (1 to 16 distinct identifiers; local_hub is reserved).
@@ -12795,21 +12801,33 @@ var DeployErrorCodes = []string{"not_found", "not_signed_in", "refused", "failed
 // healthy and running a version that does not include commit), unverified (repository has no deployment mapping in
 // this environment), unknown (unreachable, timed out, auth expired, rolling deploy in progress, or unverifiable;
 // fail-closed).
+// A value this side does not know keeps its raw string and is not Valid.
+type DeployState string
+
 const (
-	DeployStateIn         = "in"
-	DeployStateOut        = "out"
-	DeployStateUnverified = "unverified"
-	DeployStateUnknown    = "unknown"
+	DeployStateIn         DeployState = "in"
+	DeployStateOut        DeployState = "out"
+	DeployStateUnverified DeployState = "unverified"
+	DeployStateUnknown    DeployState = "unknown"
 )
 
 // DeployStates are the values of DeployState, in order.
-var DeployStates = []string{"in", "out", "unverified", "unknown"}
+var DeployStates = []DeployState{DeployStateIn, DeployStateOut, DeployStateUnverified, DeployStateUnknown}
+
+// Valid reports whether v is one of DeployStates.
+func (v DeployState) Valid() bool {
+	switch v {
+	case DeployStateIn, DeployStateOut, DeployStateUnverified, DeployStateUnknown:
+		return true
+	}
+	return false
+}
 
 // DeployCheckParams: deploy.check: whether environment is currently running commit for repository. Read-only; commit
 // is a full 40-character lowercase hex SHA; pr_url is optional and normalized without credentials.
 type DeployCheckParams struct {
 	// The deployment_verifiers item's id.
-	Contribution string `json:"contribution"`
+	Contribution DeploymentVerifierContributionID `json:"contribution"`
 	// The deployment environment identifier (never local_hub).
 	Environment string `json:"environment"`
 	// Canonical repository identifier (<host>/<path>).
@@ -12823,7 +12841,7 @@ type DeployCheckParams struct {
 // DeployCheckResult: the deployment verification answer. When state is "in", at least one of running_commit or
 // running_version must be present and valid, otherwise the manager refuses the answer and fails closed to unknown.
 type DeployCheckResult struct {
-	State string `json:"state"`
+	State DeployState `json:"state"`
 	// Full 40-character lowercase hex SHA currently running in the environment.
 	RunningCommit string `json:"running_commit,omitempty"`
 	// Human-readable release or build version currently running in the environment.

@@ -16,14 +16,15 @@
     "DeployState": {
       "description": "Deployment verification state: in (environment is running and includes commit), out (environment is healthy and running a version that does not include commit), unverified (repository has no deployment mapping in this environment), unknown (unreachable, timed out, auth expired, rolling deploy in progress, or unverifiable; fail-closed).",
       "type": "string",
-      "enum": ["in", "out", "unverified", "unknown"]
+      "enum": ["in", "out", "unverified", "unknown"],
+      "x-enum": "closed"
     },
     "DeployCheckParams": {
       "description": "deploy.check: whether environment is currently running commit for repository. Read-only; commit is a full 40-character lowercase hex SHA; pr_url is optional and normalized without credentials.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "contribution": {"$ref": "manifest.schema.json#/$defs/ID", "description": "The deployment_verifiers item's id."},
+        "contribution": {"$ref": "manifest.schema.json#/$defs/DeploymentVerifierContributionID", "description": "The deployment_verifiers item's id."},
         "environment": {"$ref": "manifest.schema.json#/$defs/DeployEnvironment", "description": "The deployment environment identifier (never local_hub)."},
         "repository": {"type": "string", "minLength": 3, "maxLength": 512, "description": "Canonical repository identifier (<host>/<path>)."},
         "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$", "description": "Full 40-character lowercase hexadecimal commit SHA to verify."},

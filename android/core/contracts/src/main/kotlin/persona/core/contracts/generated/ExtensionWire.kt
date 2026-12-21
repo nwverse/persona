@@ -1330,6 +1330,15 @@ data class ExtensionRepositoryProviderItem(
 )
 
 /**
+ * Identifies one deployment_verifiers contribution within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionDeploymentVerifierContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
  * A read-only external deployment verifier for the declared environments and hosts or repositories: the manager asks
  * the program (deploy.check; deployment.schema.json) and re-checks every answer. Needs the program to speak the
  * protocol. Reserved environment local_hub is refused, and any (environment, repository) or (environment, host) pair
@@ -1337,7 +1346,7 @@ data class ExtensionRepositoryProviderItem(
  */
 @Serializable
 data class ExtensionDeploymentVerifierItem(
-    val id: String = "",
+    val id: ExtensionDeploymentVerifierContributionID = ExtensionDeploymentVerifierContributionID(""),
     /**
      * Display name for this deployment verifier (1 to 80 characters, not only spaces, no control characters).
      */

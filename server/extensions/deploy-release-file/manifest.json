@@ -17,6 +17,15 @@
     "rpc": "stdio"
   },
   "activation_events": ["on_call"],
+  "configuration": {
+    "type": "object",
+    "properties": {
+      "ledger_path": {
+        "type": "string",
+        "title": "Release ledger JSON file path"
+      }
+    }
+  },
   "contributes": {
     "deployment_verifiers": [
       {

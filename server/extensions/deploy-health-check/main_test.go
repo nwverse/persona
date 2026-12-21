@@ -33,6 +33,16 @@ func TestHealthVerifierCheck(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 
+	diff, err := v.Check(context.Background(), wire.DeployCheckParams{
+		Contribution: contributionID,
+		Environment:  "prod",
+		Repository:   "github.com/acme/api",
+		Commit:       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	})
+	if err != nil || diff.State != wire.DeployStateUnknown {
+		t.Fatalf("mismatch without exclusion proof must return unknown: %+v, %v", diff, err)
+	}
+
 	unv, err := v.Check(context.Background(), wire.DeployCheckParams{
 		Contribution: contributionID,
 		Environment:  "prod",
