@@ -278,8 +278,8 @@ func TestDayAppendTrimmedReturnsStatusExpiredBeforeNotDay(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AppendDay on trimmed day returned error %v, want nil with StatusExpired", err)
 		}
-		if out.Status != docwriter.RecordingStatus("expired") {
-			t.Fatalf("out.Status = %q, want %q", out.Status, docwriter.RecordingStatus("expired"))
+		if out.Status != docwriter.StatusExpired {
+			t.Fatalf("out.Status = %q, want %q", out.Status, docwriter.StatusExpired)
 		}
 		if out.Changed || out.Replayed || out.DayRecapDue {
 			t.Fatalf("out flags = %+v, want Changed=false Replayed=false DayRecapDue=false", out)
@@ -319,8 +319,8 @@ func TestDayAppendTrimmedReturnsStatusExpiredBeforeNotDay(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AppendDay on trimmed non-day returned error %v, want nil with StatusExpired before ErrNotDay", err)
 		}
-		if out.Status != docwriter.RecordingStatus("expired") {
-			t.Fatalf("out.Status = %q, want %q", out.Status, docwriter.RecordingStatus("expired"))
+		if out.Status != docwriter.StatusExpired {
+			t.Fatalf("out.Status = %q, want %q", out.Status, docwriter.StatusExpired)
 		}
 		if out.Changed || out.Revision != 2 || out.Next != 0 {
 			t.Fatalf("out = %+v, want Changed=false Revision=2 Next=0", out)
