@@ -279,12 +279,14 @@ func parseGuardrail(item json.RawMessage, inheritedProvider string, document boo
 		return Guardrail{}, false
 	}
 	var models []string
-	if len(in.Models) != 0 {
+	if document && len(in.Models) != 0 {
 		var items []json.RawMessage
-		err := json.Unmarshal(in.Models, &items)
+		if json.Unmarshal(in.Models, &items) != nil || items == nil {
+			return Guardrail{}, false
+		}
 		models = names(items, PoolModelsMost)
 		// A malformed scope must never widen a document rule to the whole provider.
-		if document && (err != nil || items == nil || len(items) > 0 && len(models) == 0) {
+		if len(items) > 0 && len(models) == 0 {
 			return Guardrail{}, false
 		}
 	}

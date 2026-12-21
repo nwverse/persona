@@ -354,6 +354,22 @@ func TestParseGuardrailModels(t *testing.T) {
 	}
 }
 
+func TestAttachedGuardrailIgnoresModelScope(t *testing.T) {
+	snap := parseGuardrailDoc(t, `{"schema":"quota/1","pools":[
+		{"id":"shared","provider":"example","pool_kind":"unlimited",
+		 "guardrail":{"mode":"hard_pool","level":"blocked","models":["large-*"]}}
+	]}`)
+	pool := snap.Pools()[0]
+	if g, ok := pool.Guardrail(); !ok || len(g.Models()) != 0 {
+		t.Fatalf("expected an attached guardrail without model globs, got %+v", g)
+	}
+	for _, model := range []string{"large-one", "other", ""} {
+		if got := ScorePool(pool, query(model)); got.State() != StateBlocked {
+			t.Errorf("model %q escaped the attached pool limit", model)
+		}
+	}
+}
+
 func TestParse(t *testing.T) {
 	for name, raw := range map[string]string{
 		"empty": ``, "not JSON": `{`, "an array": `[]`, "no schema": `{"pools":[]}`, "another schema": `{"schema":"quota/2","pools":[]}`,
