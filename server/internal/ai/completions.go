@@ -384,7 +384,7 @@ func namesNoneAndLevel(lower string) bool {
 		switch strings.Trim(tok, ".:") {
 		case "none":
 			none = true
-		case "minimal", "low", "medium", "high", "xhigh", "max":
+		case "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
 			level = true
 		}
 	}

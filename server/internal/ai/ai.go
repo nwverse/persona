@@ -721,7 +721,6 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 	if temp, ok := validTemperatureInRange(r.Temperature, 0.0, 1.0); ok && !(droppedEffort && effort != "") && messagesAllowsTemperature(bodyMap, effective, c.cfg.Model) {
 		bodyMap["temperature"] = temp
 	}
-	_, cacheMarked := bodyMap["system"].([]map[string]any)
 	for {
 		body, _ := json.Marshal(bodyMap)
 		req, err := http.NewRequestWithContext(ctx, "POST", apiEndpoint(c.cfg.BaseURL, "messages"), bytes.NewReader(body))
@@ -748,9 +747,11 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 			resp.Body.Close()
 			_, hasThinking := bodyMap["thinking"]
 			_, hasOutputConfig := bodyMap["output_config"]
-			// A request makes at most three attempts, in either rejection order: each refusal drops one option (the
-			// system prompt's cache mark, or the thinking controls). A refused thinking-off is narrowed to the lowest
-			// declared level first only when there is no cache mark to drop, which keeps the same bound.
+			// Each refusal drops the system prompt's cache mark, narrows a refused thinking-off to the lowest declared
+			// level, or drops the thinking controls, so no attempt repeats a refused one. Without a cache mark that is
+			// at most three attempts; with one a gateway that takes it answers on the second (off refused, then the
+			// level), and four happen only when the cache mark, off and that level are all refused on a cold cache,
+			// which the rejection cache then remembers for an hour.
 			badRequest := readErr == nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) &&
 				!HasRecognizedErrorCode(raw)
 			if _, marked := bodyMap["system"].([]map[string]any); badRequest && marked && messagesRejectsCacheSystem(raw) {
@@ -770,7 +771,7 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 					delete(bodyMap, "temperature")
 					// Only the off value was refused: ask once for the model's weakest declared level, which keeps
 					// its thinking short, rather than for nothing, which leaves the model's default.
-					if fallback := messagesOffFallback(c.cfg); effort == "off" && !fieldOnly && !cacheMarked && fallback != "" &&
+					if fallback := messagesOffFallback(c.cfg); effort == "off" && !fieldOnly && fallback != "" &&
 						fallback != effective && !OmitMessagesEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, fallback) {
 						effort = fallback
 						effective = encodeReasoningEffort(bodyMap, "messages", c.cfg.Model, effort)

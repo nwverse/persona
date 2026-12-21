@@ -506,43 +506,75 @@ func TestResponsesKeepsNoEffortCatalog(t *testing.T) {
 	}
 }
 
-// One Messages request makes at most three attempts in either rejection order, never repeating a refused one. With a
-// system cache mark to drop, a refused off goes without thinking controls; the next call starts at the cached low.
-func TestMessagesAttemptsAtMostThree(t *testing.T) {
-	for _, cacheFirst := range []bool{true, false} {
-		t.Run(fmt.Sprintf("cache mark refused first=%t", cacheFirst), func(t *testing.T) {
+// The attempt bound of one Messages request, with no attempt repeating a refused one: without a system cache mark at
+// most three; with one, two when the gateway takes the mark, and four only when the mark, off and the lowest level are
+// all refused on a cold cache, after which the cached refusals bring the next call down to one.
+func TestMessagesAttemptBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		cacheSystem, refuse  bool // a cache mark is sent; the gateway refuses it
+		cacheFirst, lowFails bool
+		want, wantNext       int
+	}{
+		{name: "no cache mark, off and low refused", lowFails: true, want: 3, wantNext: 1},
+		{name: "cache mark taken, off refused", cacheSystem: true, want: 2, wantNext: 1},
+		{name: "all refused, cache mark first", cacheSystem: true, refuse: true, cacheFirst: true, lowFails: true, want: 4, wantNext: 1},
+		{name: "all refused, off first", cacheSystem: true, refuse: true, lowFails: true, want: 4, wantNext: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			url, sent := scripted(t, func(b map[string]any) (int, string) {
 				oc, _ := b["output_config"].(map[string]any)
 				marked := b["system"] != nil && fmt.Sprint(b["system"]) != "sys"
 				switch {
-				case marked && (cacheFirst || b["thinking"] == nil):
+				case tc.refuse && marked && (tc.cacheFirst || b["thinking"] == nil):
 					return 400, `{"error":{"message":"Unknown field: cache_control"}}`
 				case b["thinking"] != nil:
 					return 400, refusedNone
-				case oc["effort"] == "low":
+				case tc.lowFails && oc["effort"] == "low":
 					return 400, refusedLow
 				}
 				return 200, answeredOK
 			})
-			c := New(Config{API: "messages", BaseURL: url, APIKey: "k", Model: "acme/three", ModelEfforts: []string{"low", "high"}})
-			req := Request{System: "sys", CacheSystem: true, Messages: []Message{{Role: RoleUser, Content: "x"}}, MaxTokens: 64, DisableThinking: true}
+			c := New(Config{API: "messages", BaseURL: url, APIKey: "k", Model: "acme/bounds", ModelEfforts: []string{"low", "high"}})
+			req := Request{System: "sys", CacheSystem: tc.cacheSystem, Messages: []Message{{Role: RoleUser, Content: "x"}}, MaxTokens: 64, DisableThinking: true}
 			reply, err := c.Chat(context.Background(), req)
 			got := sent()
-			if err != nil || reply.Text == "" || len(got) != 3 {
-				t.Fatalf("reply %+v, err %v after %d requests, want an answer after 3: %v", reply, err, len(got), got)
+			if err != nil || reply.Text == "" || len(got) != tc.want {
+				t.Fatalf("reply %+v, err %v after %d requests, want an answer after %d: %v", reply, err, len(got), tc.want, got)
 			}
 			for i := 1; i < len(got); i++ {
 				if fmt.Sprint(got[i]) == fmt.Sprint(got[i-1]) {
 					t.Fatalf("request %d repeated the refused one: %v", i+1, got[i])
 				}
 			}
-			if _, err := c.Chat(context.Background(), req); err != nil {
-				t.Fatal(err)
-			}
-			if later := sent()[3:]; len(later) != 2 || fmt.Sprint(later[0]["output_config"]) != "map[effort:low]" || later[0]["system"] != "sys" {
-				t.Fatalf("second call = %v, want low without the cache mark, then without thinking controls", later)
+			if _, err := c.Chat(context.Background(), req); err != nil || len(sent())-len(got) != tc.wantNext {
+				t.Fatalf("next call: err %v, %d requests, want %d", err, len(sent())-len(got), tc.wantNext)
 			}
 		})
+	}
+}
+
+// A system cache mark is no reason to skip the lowest level after a refused off: a model that thinks by default would
+// otherwise spend the whole budget on the very first call (the model.complete shape: cache_system and effort off).
+func TestCacheMarkedOffRefusalUsesLowestLevel(t *testing.T) {
+	url, sent := scripted(t, func(b map[string]any) (int, string) {
+		if b["thinking"] != nil {
+			return 400, refusedNone
+		}
+		if oc, _ := b["output_config"].(map[string]any); oc["effort"] == "low" {
+			return 200, answeredOK
+		}
+		return 200, thoughtThrough(b)
+	})
+	c := New(Config{API: "messages", BaseURL: url, APIKey: "k", Model: "acme/cache-mark", ModelEfforts: []string{"low", "medium", "high", "xhigh", "max"}})
+	reply, err := c.Chat(context.Background(), Request{System: "shared system prompt", CacheSystem: true,
+		Messages: []Message{{Role: RoleUser, Content: "extract"}}, MaxTokens: 300, DisableThinking: true})
+	got := sent()
+	if err != nil || reply.Text != `{"ok":true}` || len(got) != 2 || fmt.Sprint(got[1]["output_config"]) != "map[effort:low]" {
+		t.Fatalf("reply %+v, err %v, requests %v; want the answer at low on the second request", reply, err, got)
+	}
+	if _, marked := got[1]["system"].([]any); !marked {
+		t.Fatalf("second request dropped the cache mark the gateway took: %v", got[1])
 	}
 }
 
