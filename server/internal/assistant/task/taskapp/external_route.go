@@ -1,8 +1,10 @@
 package taskapp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -332,4 +334,86 @@ func BuildExternalInboxEvents(
 		events = append(events, event)
 	}
 	return events
+}
+
+// ExternalRouteReader loads capture and delivery policies once per collection.
+type ExternalRouteReader interface {
+	ExternalInboxCaptureRefs(context.Context, []w.ExternalRef) (scoped, watched []w.ExternalRef, err error)
+	ExternalRoutingConfiguration(context.Context, []w.ExternalRef) (w.ExternalRoutingConfiguration, error)
+}
+
+// ExternalRoutes holds the pre-publication routing snapshot. The worker rechecks
+// authorization against live configuration before dispatch.
+type ExternalRoutes struct {
+	scoped, watched map[w.ExternalRef]bool
+	config          w.ExternalRoutingConfiguration
+}
+
+func LoadExternalRoutes(ctx context.Context, store ExternalRouteReader, refs map[w.ExternalRef]bool) (ExternalRoutes, error) {
+	keys := slices.Collect(maps.Keys(refs))
+	scoped, watched, err := store.ExternalInboxCaptureRefs(ctx, keys)
+	if err != nil {
+		// Journal for revalidation after recovery. No session is authorized here.
+		return ExternalRoutes{scoped: refs}, err
+	}
+	r := ExternalRoutes{scoped: map[w.ExternalRef]bool{}, watched: map[w.ExternalRef]bool{}}
+	for _, ref := range scoped {
+		r.scoped[ref] = true
+	}
+	for _, ref := range watched {
+		r.watched[ref] = true
+	}
+	if len(scoped) > 0 {
+		cfg, err := store.ExternalRoutingConfiguration(ctx, keys)
+		if err != nil {
+			return r, err
+		}
+		r.config = cfg
+	}
+	return r, nil
+}
+
+func (r ExternalRoutes) Scoped(path []w.ExternalRef) bool {
+	return slices.ContainsFunc(path, func(ref w.ExternalRef) bool { return r.scoped[ref] })
+}
+func (r ExternalRoutes) Watched(path []w.ExternalRef) bool {
+	return slices.ContainsFunc(path, func(ref w.ExternalRef) bool { return r.watched[ref] })
+}
+
+// Captured keeps standalone watches independent of scoped routing.
+func (r ExternalRoutes) Captured(events []w.ExternalInboxEvent) []w.ExternalInboxEvent {
+	kept := events[:0]
+	for _, event := range events {
+		if !r.Scoped(event.Path) {
+			if !r.Watched(event.Path) {
+				continue
+			}
+			event.WatchOnly = true
+		}
+		kept = append(kept, event)
+	}
+	return kept
+}
+
+// SupervisorReview reserves the first eligible move before publication.
+// A provisional match grants no session access. Dispatch resolves live recipients.
+func (r ExternalRoutes) SupervisorReview(events []w.ExternalInboxEvent, cursor, asked string, now time.Time) (string, time.Time) {
+	for _, event := range events {
+		if event.WatchOnly || event.SharedCursor || event.Cursor != cursor || event.Key == asked {
+			continue
+		}
+		work := w.ExternalInboxWork{ExternalInboxEvent: event, ReceivedAt: now}
+		sel, err := SelectExternalCandidates(work, r.config, func(w.ExternalInboxTarget) (string, string, string, bool) {
+			return "", "", "", true
+		})
+		if err != nil {
+			continue
+		}
+		for _, candidate := range sel.Candidates() {
+			if candidate.Owner() && sel.DeliveryRoute(candidate.Recipient()) == w.ExternalDeliverySupervisorFirst {
+				return event.Key, candidate.at
+			}
+		}
+	}
+	return "", time.Time{}
 }

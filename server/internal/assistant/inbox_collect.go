@@ -487,14 +487,14 @@ func (h inboxRunHost) Logf(f string, a ...any) { h.s.logf(f, a...) }
 func (h inboxRunHost) ApplyRound(ctx context.Context, r assistantwire.InboxRound) error {
 	return h.s.InboxCollected(ctx, r)
 }
-func (h inboxRunHost) Exists(source, thread, last string) bool {
+func (h inboxRunHost) Exists(ctx context.Context, source, thread, last string) (bool, error) {
+	// The runner can win the startup race with the first Inbox load.
+	if err := h.s.inboxReady(ctx); err != nil {
+		return false, err
+	}
 	h.s.inbox.mu.Lock()
 	defer h.s.inbox.mu.Unlock()
-	return h.s.inbox.items[connectorInboxItemID(source, thread, last)] != nil
-}
-func (h inboxRunHost) Done(ctx context.Context, id string) error {
-	_, err := h.s.setInboxDone(ctx, id, true, false)
-	return err
+	return h.s.inbox.has(connectorInboxItemID(source, thread, last)), nil
 }
 
 func (s *Service) inboxRunSettings() []ownSetting {

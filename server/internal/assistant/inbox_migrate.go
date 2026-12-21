@@ -263,7 +263,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 				}
 				changed = append(changed, open)
 			}
-			if t.Tier != "" && (open.Tier != string(t.Tier) || open.Reason != t.Why) {
+			if t.Tier != "" && !open.keepExternalDecision() && (open.Tier != string(t.Tier) || open.Reason != t.Why) {
 				// The connector's rules decide this one (a new move, or the rules changed since it was tiered): it is
 				// tiered here, not by the model, as a generic connector item is (fillMigrated, applyConnector).
 				if !wrote {
@@ -283,7 +283,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 			if t.Read && !open.Read {
 				b.roundWrite(open)
 				open.Read, open.Count = true, t.Extra.Count
-				if open.Tier != "" && open.Tier != TierAction { // untriaged ones are settled by triage
+				if open.canFileOnRead() {
 					b.file(open, now, "read")
 				}
 				if !containsItem(changed, open) {

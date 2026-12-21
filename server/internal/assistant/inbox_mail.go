@@ -97,7 +97,7 @@ func (b *inboxBook) mailReadElsewhere(it *InboxItem, now time.Time) {
 	b.roundWrite(it)
 	it.Read = true
 	g := currentSuggestion(it)
-	if it.Tier != TierAction && it.Tier != "" && (g == nil || g.Kind != SuggestConclusion) {
+	if it.canFileOnRead() && (g == nil || g.Kind != SuggestConclusion) {
 		b.file(it, now, "read")
 	}
 }

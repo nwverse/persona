@@ -172,6 +172,12 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 	item := strings.TrimSpace(in.Item)
 	lookup := func() (*InboxItem, *SessionRef, bool, error) {
 		if item != "" {
+			if got := b.items[item]; got != nil && (got.ExternalReview != nil || strings.HasPrefix(in.ProcessingTurn, "external:")) {
+				if err := got.authorizeExternalReview(ctx, sessionID, in, time.Now()); err != nil {
+					return nil, nil, false, err
+				}
+				return got, &SessionRef{MachineID: got.ExternalReview.MachineID, SessionID: sessionID}, false, nil
+			}
 			got, ref, err := b.handedItem(item, sessionID)
 			// While the item's own agent is still starting (SessionID not yet recorded), both a lookup error and a
 			// hand-off match are provisional: once Agent.SessionID is populated, handedItem gives the item's own
@@ -233,7 +239,12 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		b.mu.Unlock()
 		return "", nil, nil, false, false, nil, err
 	}
-	if from != nil && in.Kind == SuggestTodo {
+	review := it.ExternalReview
+	if review != nil && item == "" {
+		b.mu.Unlock()
+		return "", nil, nil, false, false, nil, errSuggestion{"use the item and processing_turn from the Inbox review"}
+	}
+	if from != nil && review == nil && in.Kind == SuggestTodo {
 		b.mu.Unlock()
 		return "", nil, nil, false, false, nil, errTodoFromHandoff
 	}
@@ -606,6 +617,16 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		return it.ID, nil, nil, false, false, linkRes, errStaleInboxTurn
 	}
 	now := time.Now().UTC()
+	if it.ExternalReview != review || review != nil && (b.items[item] != it || b.filing[it.ID] != nil) {
+		b.mu.Unlock()
+		return "", nil, nil, false, false, nil, errStaleInboxTurn
+	}
+	if review != nil {
+		if err := it.authorizeExternalReview(ctx, sessionID, in, now); err != nil {
+			b.mu.Unlock()
+			return "", nil, nil, false, false, nil, err
+		}
+	}
 	w := beginWrite(it)
 	if r := in.Reported; r != nil {
 		if !inboxreconcile.IsDuplicateReported(it.Chain, func(e InboxChainEntry) (bool, string) { return e.Kind == ChainReported, e.Detail }, r.Text) {
@@ -759,7 +780,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		l := b.userLang()
 		if in.Kind == SuggestConclusion {
 			b.chainAdd(it, InboxChainEntry{Kind: ChainConcluded, At: now, Text: i18n.T(l, "assistant-inbox_chain.concluded"), Detail: in.Text})
-			if in.Outcome == "done" {
+			if in.Outcome == "done" && !(review != nil && in.Handback) {
 				it.Suggestion = nil
 				b.file(it, now, doneByManager)
 				if from != nil {
@@ -777,7 +798,9 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		if in.Kind == SuggestReply && from == nil {
 			card = messageCardOf(it)
 		}
-		handed = handoffCardOf(it, g, in.Outcome)
+		if review == nil {
+			handed = handoffCardOf(it, g, in.Outcome)
+		}
 	}
 suggestionKept:
 	if in.Follow != nil && it.open() {
@@ -799,6 +822,10 @@ suggestionKept:
 	}
 	if from == nil && it.Agent != nil {
 		it.Agent.RecoveryAttempts, it.Agent.TurnRetries = 0, 0
+	}
+	if review != nil {
+		b.finishExternalReview(it, in)
+		b.noteTriaged(it)
 	}
 	id := it.ID
 	version := it.SuggestSeq

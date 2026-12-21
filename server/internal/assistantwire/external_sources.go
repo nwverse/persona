@@ -370,3 +370,22 @@ type ExternalRoutingConfiguration struct {
 	Bindings []ExternalBinding
 	Watches  []ExternalWatch
 }
+
+// This is the complete candidate record sent to the triage model.
+type ExternalCandidateBrief struct {
+	ExternalInboxTarget
+	Title  string `json:"title"`
+	Scope  string `json:"scope"`
+	Status string `json:"status"`
+}
+
+type ExternalTriageInput struct {
+	Candidates []ExternalCandidateBrief `json:"candidates"`
+	Summaries  []string                 `json:"summaries"`
+}
+
+type ExternalVerdict struct {
+	Disposition string                `json:"disposition"`
+	Owner       *ExternalInboxTarget  `json:"action_owner,omitempty"`
+	FYI         []ExternalInboxTarget `json:"fyi,omitempty"`
+}

@@ -256,6 +256,7 @@ func (b *inboxBook) noteReceived(it *InboxItem, prev inboxSeen, messages []Inbox
 	}
 	// followMerged consumes this per-round fact before the next collection. Unlike a timestamp comparison with the
 	// survivor, it proves that this member itself advanced even when its source event is older than the survivor's.
+	it.invalidateExternalReview()
 	it.receivedInCollection = true
 	b.captureExternalInbox(it, sourceEvent)
 	fresh := prev.last == "" && len(it.Chain) == 0
