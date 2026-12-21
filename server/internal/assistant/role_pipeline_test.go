@@ -1368,6 +1368,8 @@ func TestParallelVerifyReworkHandsOffFromRecordedSingleAgent(t *testing.T) {
 	s := newServiceOn(t, f, newPipelineTestStore())
 	enablePipeline(t, s, nil)
 	todo, now := roleTestTodo(t, s, "Upgrade to pipeline", "server", "writer", "claude", "/code/app"), time.Now()
+	todo.Agents = append([]TodoAgent{{MachineID: "server", SessionID: "older", Agent: "claude", Cwd: "/obsolete", LinkedAt: now.Add(-time.Hour)}}, todo.Agents...)
+	putTodo(s, todo)
 	_, err := s.createRolePipeline(t.Context(), todo, assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{{Role: "@dev", Kind: assistantwire.RoleStageCustom, Prompt: "fix it", Contract: assistantwire.RolePipelineStageContract{Commit: true}}, {Role: "@review", Kind: assistantwire.RoleStageReview, ParallelRoles: []assistantwire.CollaborationRoleSlug{"@review", "@codeinsight"}, Prompt: "verify"}}}, now)
 	require(t, err == nil, "create pipeline: %v", err)
 	ss, ok := rolepipeline.StageSessionFor(mustRolePipeline(t, s, todo.ID), 0)
@@ -1376,7 +1378,10 @@ func TestParallelVerifyReworkHandsOffFromRecordedSingleAgent(t *testing.T) {
 	_, _, err = s.applyRolePipelineReceipt(t.Context(), todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: head}, 0, now)
 	require(t, err == nil, "stage 0 receipt: %v", err)
 	s.dispatchRoleStage(t.Context(), todoNow(s, todo.ID), mustRolePipeline(t, s, todo.ID))
-	waitFor(t, "both seats running", func() bool { return seatsRunning(t, s, todo.ID) })
+	waitFor(t, "both seats running and previous writers released", func() bool {
+		_, active := rolePipelineAgent(todoNow(s, todo.ID))
+		return !active && seatsRunning(t, s, todo.ID)
+	})
 	for _, seat := range mustRolePipeline(t, s, todo.ID).Stages[1].VerifySeats {
 		verdict, findings := assistantwire.RoleVerdictPass, []string(nil)
 		if seat.Role == "@review" {

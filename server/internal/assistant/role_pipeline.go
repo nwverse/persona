@@ -688,6 +688,26 @@ func (h personalHost) LinkSeat(ctx context.Context, ss assistantwire.RolePipelin
 	return h.s.linkTodoAgentMembership(ctx, h.t.ID, string(ss.MachineID), string(ss.SessionID), h.t.Title, ss.Cwd, ss.Agent, "", "role-seat", "", todoAgentLinkMode{})
 }
 
+// h.t is the snapshot taken before starting the seats. A session linked
+// again during fan-out belongs to its new assignment.
+func (h personalHost) ReleaseProducers(ctx context.Context) {
+	current, ok := h.s.todoNow(h.t.ID)
+	if !ok {
+		return
+	}
+	for _, a := range h.t.Agents {
+		if a.Source == "role-seat" || a.SessionID == "" || a.ReleasedAt != nil || a.DismissedAt != nil {
+			continue
+		}
+		for _, cur := range current.Agents {
+			if cur.MachineID == a.MachineID && cur.SessionID == a.SessionID && cur.LinkedAt.Equal(a.LinkedAt) && cur.ReleasedAt == nil && cur.DismissedAt == nil && cur.Source != "role-seat" {
+				h.s.releaseRoleStageAgent(ctx, h.t.ID, a.MachineID, a.SessionID)
+				break
+			}
+		}
+	}
+}
+
 func (h personalHost) NextStage(ctx context.Context, p *assistantwire.RolePipeline, decision assistantwire.RolePipelineDecision, now time.Time) {
 	t, ok := h.s.todoNow(h.t.ID)
 	if !ok {

@@ -17,6 +17,7 @@ type ParallelHost interface {
 	Producer(context.Context, *assistantwire.RolePipeline) (assistantwire.RolePipelineStageSession, bool)
 	StartSeat(context.Context, *assistantwire.RolePipeline, assistantwire.RolePipelineStage, assistantwire.RolePipelineStageSession, string) (proto.Session, error)
 	LinkSeat(context.Context, assistantwire.RolePipelineStageSession) error
+	ReleaseProducers(context.Context)
 	NextStage(context.Context, *assistantwire.RolePipeline, assistantwire.RolePipelineDecision, time.Time)
 }
 
@@ -150,10 +151,10 @@ func DispatchParallel(ctx context.Context, h ParallelHost, stageIndex int) {
 			reference = latest
 		}
 	}
-	// A new producer may have been linked while a seat was starting.
-	// Only release the producer captured before fan-out, never its successor.
+	// Clear superseded bindings too, without touching seats or replacements
+	// that joined while the round was starting.
 	if linked && reference != nil {
-		h.Release(ctx, ref.MachineID, ref.SessionID)
+		h.ReleaseProducers(ctx)
 	}
 	if finalP != nil {
 		finishParallelRound(ctx, h, finalP, stageIndex, finalDec, time.Now())
