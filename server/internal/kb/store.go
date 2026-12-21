@@ -54,10 +54,12 @@ type Chat struct {
 	Projects  []string `json:"projects,omitempty"`
 	Tagging
 	// Archive state: the newest position read, when the newest archived message was written, how many lines so far.
-	Cursor   string    `json:"cursor,omitempty"`
-	LastAt   time.Time `json:"last_at,omitempty"`
-	Messages int       `json:"messages"`
-	Mine     bool      `json:"mine,omitempty"` // the owner wrote in it (a mail exchange, not just mail received)
+	Cursor         string                `json:"cursor,omitempty"`
+	SourceRevision kbwire.SourceRevision `json:"source_revision,omitempty"`
+	SourceEpoch    kbwire.SourceEpoch    `json:"source_epoch,omitempty"`
+	LastAt         time.Time             `json:"last_at,omitempty"`
+	Messages       int                   `json:"messages"`
+	Mine           bool                  `json:"mine,omitempty"` // the owner wrote in it (a mail exchange, not just mail received)
 	// HistoryMode: how its older history was imported (WriteHistory): HistoryFull, every message; HistoryAnchor, only
 	// windows around the owner's messages, the gaps marked by an omission line. "": none imported.
 	HistoryMode string `json:"history_mode,omitempty"`
@@ -354,7 +356,9 @@ type Store struct {
 	personMu  sync.Mutex
 	observeMu sync.RWMutex
 	changed   func(Change)
-	zone      *time.Location // the user's zone, the archive's days and times are written in (zone.go); nil: time.Local
+	// sourceEvents protects the archive's committed event receipts.
+	sourceEvents sourceEventJournal
+	zone         *time.Location // the user's zone, the archive's days and times are written in (zone.go); nil: time.Local
 	// settled: the zone every file was last moved into without an error (Rezone skips the walk while it holds).
 	settled string
 	// ingestWrite is a per-store failure-injection seam; nil uses fsync and atomic replacement.

@@ -22,6 +22,8 @@ import (
 // same ID never adds another line. Live replays can still supply missing document
 // links. Missing IDs retain legacy append behavior. Old Markdown has no recoverable
 // IDs, so only messages ingested with receipts are replay-safe.
+// A committed day replacement or source metadata update also records its
+// source revision through the ingest intent, for independent event consumers.
 //
 // With a selection (Engine.Selection), every message goes through it first (Selection.Evaluate): only what it
 // stores is written, with its rule's days, and the mine rule's context is kept per chat between batches

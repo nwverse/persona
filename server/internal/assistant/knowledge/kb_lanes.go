@@ -119,6 +119,7 @@ func (c *Component) LaneSet(r *Rounds) *kbLanes {
 	organized := &kbOrganizeRuns{topics: topics} // the organize lane's (only that lane touches it)
 	return newKBLanes(
 		&Lane{name: "archive", run: func(ctx context.Context, e *kb.Engine) { c.kbArchiveLane(ctx, e, r) }},
+		c.sourceEventsLane(),
 		&Lane{name: "topics", run: func(ctx context.Context, e *kb.Engine) { c.kbTopicsLane(ctx, e, topics) }},
 		// The daily tidy of the topics' subtopics and tree, a Labs trial (kb_organize.go): beside topics, as both write topics/.
 		&Lane{name: "organize", run: func(ctx context.Context, e *kb.Engine) { c.kbOrganizeLane(ctx, e, organized) }},

@@ -314,6 +314,16 @@ func (s *Store) editChatAs(id string, manual bool, edit func(c *Chat), replay ..
 // protectedEntity merges fields held by a person or extension into a pipeline write.
 func protectedEntity(v any, t *Tagging, current map[string]json.RawMessage, manual bool) map[string]json.RawMessage {
 	incoming := entityMap(v)
+	if _, ok := v.(*Chat); ok {
+		// Only the archive intent may issue a source revision or epoch.
+		for _, key := range []string{"source_revision", "source_epoch"} {
+			if raw, ok := current[key]; ok {
+				incoming[key] = raw
+			} else {
+				delete(incoming, key)
+			}
+		}
+	}
 	if applied := current[replayMetadataKey]; applied != nil {
 		incoming[replayMetadataKey] = applied
 	}
