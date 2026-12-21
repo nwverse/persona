@@ -98,19 +98,9 @@ function verdict(place, target) {
 
 // Shell implementations may compose one another. Pages and modules consume core/ui-contracts.
 // Keep this boundary at the host level so ordinary view helpers and message body renderers remain reusable.
-// The navigation and overlay hosts now live under views/shell (SHELL_DIRS), so they are covered by the directory
-// rule and need no hardcoded entries. Only the app roots and the not-yet-relocated views/chat hosts remain listed.
-const HOSTS = new Set([
-  "main", "App", "views/chat/ForwardHost",
-  "views/chat/ChatView", "views/chat/ConversationFrame", "views/chat/ChatHeaderActions", "views/chat/LeaderTimelineBar", "views/chat/Messages",
-  "views/chat/MessageStream", "views/chat/message-action-model", "views/chat/message-display-mode", "views/chat/SelectionMenu", "views/chat/Picking",
-  "views/chat/share-image", "views/chat/ExportDialog", "views/chat/ExportImage",
-  "views/chat/MessageActions", "views/chat/ReplyBar", "views/chat/Composer", "views/chat/ComposerPanel",
-  "views/chat/composer-layout/host", "views/chat/ComposerPinnedTool", "views/chat/CollapsibleComposer",
-  "views/chat/AgentStatusLine", "views/chat/RefinedAgentStatusLine", "views/chat/RunningStatusBar",
-  "views/chat/StoppedAgentLine", "views/chat/ReadOnlyAgentLine", "views/chat/ContextRestartNotice",
-  "views/chat/QueueStrip", "views/chat/QueuePanel",
-]);
+// Every business shell host (including the former views/chat conversation/stream/export hosts) now lives under
+// views/shell (SHELL_DIRS), so the directory rule covers it. Only the two application root entries stay hardcoded.
+const HOSTS = new Set(["main", "App"]);
 const CONTRACTS = "core/ui-contracts";
 const SHELL_DIRS = ["core/shell", "views/shell", "shell"];
 
@@ -198,8 +188,10 @@ function shellVerdict(file, abs, partial, audit, page) {
   }
   if (!page) {
     if (from.startsWith("core/") || shellHost(stem(from))) return null;
-    // The existing conversation and sidebar implementations are split across sibling files.
-    if (from.startsWith("views/chat/") && target.startsWith("views/chat/")) return null;
+    // The conversation implementation is split across sibling files: the shell hosts now live under
+    // views/shell/chat while ordinary helpers stay in views/chat. Keep that same-domain split transparent to the rule.
+    if (from.startsWith("views/chat/") &&
+        (target.startsWith("views/chat/") || target.startsWith("views/shell/chat/"))) return null;
     if (/^views\/(Sidebar|sidebar-)/.test(from) &&
         (target.startsWith("views/Sidebar") || target.startsWith("views/shell/navigation/"))) return null;
   }

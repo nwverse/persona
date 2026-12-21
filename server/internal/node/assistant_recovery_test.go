@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -218,10 +220,7 @@ done
 	if p := f.proc(id); p == nil || p.model.Model != "fallback-model" {
 		t.Fatalf("the next model did not answer: %+v", p)
 	}
-	notes := map[string]bool{
-		prompts.RenderInterject(prompts.Interject{}):                 true,
-		prompts.RenderInterject(prompts.Interject{Background: true}): true,
-	}
+	notes := map[string]bool{prompts.RenderInterject(prompts.Interject{}): true, prompts.RenderInterject(prompts.Interject{Background: true}): true}
 	lines := strings.Split(strings.TrimSpace(f.file("user.jsonl")), "\n")
 	for i, raw := range lines {
 		var line struct {
@@ -381,12 +380,7 @@ func TestCLIFixtureIdleWaitsOutTheModelSwitch(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 	replacement := &assistantProc{id: id, agent: "claude", launcher: "claude", model: modelExecution{Model: "fallback-model"}, tasksObserved: true}
 	n.processes.Register(id, "", replacement)
-	n.recoveryReg().Replace(map[string]*assistantTurnRecovery{id: {
-		retried: map[string]bool{"primary-model": true},
-		used:    map[string]bool{"primary-model": true, "fallback-model": true},
-		proc:    replacement,
-		running: true,
-	}})
+	n.recoveryReg().Replace(map[string]*assistantTurnRecovery{id: {retried: map[string]bool{"primary-model": true}, used: map[string]bool{"primary-model": true, "fallback-model": true}, proc: replacement, running: true}})
 	if f.turnOver(id) {
 		t.Fatal("the registered replacement, not yet busy, ended a turn its recovery still holds")
 	}
@@ -639,7 +633,7 @@ func TestCodexBackgroundInventoryRequiresAnExplicitDataList(t *testing.T) {
 func TestAssistantHandoverKeepsTheDeliveredRecoveryTurnWorking(t *testing.T) {
 	k := newAssistantKeeper()
 	a, b := assistantNode(t), assistantNode(t)
-	a.keeper, b.keeper = k, k
+	a.keeperState, b.keeperState = k, k
 	const id = "11111111-2222-3333-4444-555555555555"
 	p := keptProc(t, a, id, "claude")
 	p.busy = true
@@ -663,7 +657,7 @@ func TestAssistantHandoverKeepsTheDeliveredRecoveryTurnWorking(t *testing.T) {
 func TestAssistantHandoverResumesPendingFailureWithTheSameBudget(t *testing.T) {
 	k := newAssistantKeeper()
 	a, b := assistantNode(t), assistantNode(t)
-	a.keeper, b.keeper = k, k
+	a.keeperState, b.keeperState = k, k
 	const id = "11111111-2222-3333-4444-555555555555"
 	p := keptProc(t, a, id, "claude")
 	p.launcher, p.model, p.busy = "claude", modelExecution{Model: "primary-model"}, true
@@ -709,7 +703,7 @@ func TestAssistantHandoverResumesPendingFailureWithTheSameBudget(t *testing.T) {
 func TestAssistantSuccessBeforeAdoptionDoesNotMigrateRecovery(t *testing.T) {
 	k := newAssistantKeeper()
 	a, b := assistantNode(t), assistantNode(t)
-	a.keeper, b.keeper = k, k
+	a.keeperState, b.keeperState = k, k
 	const id = "11111111-2222-3333-4444-555555555555"
 	p := keptProc(t, a, id, "claude")
 	p.busy = true
@@ -731,7 +725,7 @@ func TestAssistantSuccessBeforeAdoptionDoesNotMigrateRecovery(t *testing.T) {
 func TestAssistantSuccessOnTheOldNodeClearsTheAdoptedRecovery(t *testing.T) {
 	k := newAssistantKeeper()
 	a, b := assistantNode(t), assistantNode(t)
-	a.keeper, b.keeper = k, k
+	a.keeperState, b.keeperState = k, k
 	const id = "11111111-2222-3333-4444-555555555555"
 	p := keptProc(t, a, id, "claude")
 	p.busy = true
@@ -753,7 +747,7 @@ func TestAssistantSuccessOnTheOldNodeClearsTheAdoptedRecovery(t *testing.T) {
 func TestAssistantResultOnTheOldNodeForwardsAfterAdoption(t *testing.T) {
 	k := newAssistantKeeper()
 	a, b := assistantNode(t), assistantNode(t)
-	a.keeper, b.keeper = k, k
+	a.keeperState, b.keeperState = k, k
 	const id = "11111111-2222-3333-4444-555555555555"
 	p := keptProc(t, a, id, "claude")
 	p.launcher, p.model, p.busy = "claude", modelExecution{Model: "primary-model"}, true
@@ -790,7 +784,7 @@ func TestAssistantResultOnTheOldNodeForwardsAfterAdoption(t *testing.T) {
 func TestAssistantRecoveryCannotRestartOnTheOldNodeAfterHandover(t *testing.T) {
 	k := newAssistantKeeper()
 	a, b := assistantNode(t), assistantNode(t)
-	a.keeper, b.keeper = k, k
+	a.keeperState, b.keeperState = k, k
 	const id = "11111111-2222-3333-4444-555555555555"
 	p := keptProc(t, a, id, "claude")
 	p.launcher, p.model = "claude", modelExecution{Model: "primary-model"}
@@ -1201,7 +1195,7 @@ func TestAssistantInterruptCancelsBeforeWaiting(t *testing.T) {
 func TestAssistantFirstFailureInTheHandoverGapIsCarried(t *testing.T) {
 	k := newAssistantKeeper()
 	a, b := assistantNode(t), assistantNode(t)
-	a.keeper, b.keeper = k, k
+	a.keeperState, b.keeperState = k, k
 	const id = "11111111-2222-3333-4444-555555555555"
 	p := keptProc(t, a, id, "claude")
 	p.launcher, p.model, p.busy = "claude", modelExecution{Model: "primary-model"}, true

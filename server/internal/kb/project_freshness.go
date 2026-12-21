@@ -371,7 +371,7 @@ func (e *Engine) projectFreshnessContext(ctx context.Context, p *Project, summar
 	}
 	timeline := e.Store.projectTimeline(&known, true)
 	in, pending := e.projectEvidenceContext(ctx, p, timeline)
-	current := append(slices.Clone(in.cutoff.Sources), pending...)
+	current := append(in.cutoff.Sources, pending...) // the input is local to this projection
 	result := &kbwire.ProjectFreshness{
 		TimelineEnd: timeline.end, TimelineHash: timeline.prefixHash,
 		Evidence: current, Fields: map[string]kbwire.ProjectFieldFreshness{},
@@ -451,10 +451,13 @@ func (e *Engine) projectEntry(p *Project, catalog func() map[string]kbwire.Proje
 	} else if freshness != nil {
 		freshness = &kbwire.ProjectFreshness{NeedsReview: freshness.NeedsReview}
 	}
-	return Entry{Kind: KindProject, ID: p.Slug, Name: p.Name, OneLine: p.OneLine, Importance: p.Importance,
+	en := Entry{Kind: KindProject, ID: p.Slug, Name: p.Name, OneLine: p.OneLine, Importance: p.Importance,
 		Relevance: p.Relevance, Tags: p.Tags, Updated: p.Updated, Extra: p.Kind + " · " + p.Status,
 		ProjectMode: p.Mode, Sources: sources,
 		Freshness: freshness}
+	sens, cat := SensitivityOfTagging(p.Tagging)
+	applyEntrySensitivity(&en, sens, cat)
+	return en
 }
 
 // projectDetail takes the summary, metadata and timeline under the digest's commit lock.

@@ -133,8 +133,9 @@ type conversationSwitchBook struct {
 	scheduled bool
 	idle      bool
 	// due: when a usage-limit fallback next needs a look though nothing is under way (its restore); zero: none.
-	due       time.Time
-	autoFresh segmentrotate.Book
+	due                 time.Time
+	autoFresh           segmentrotate.Book
+	machineFallbackRate machineFallbackRateLimiter
 }
 
 // Cover the gap from observing no receipt to starting the operation. A
@@ -453,7 +454,7 @@ func (s *Component) readiness(item *ConversationSwitchItem, row proto.Session) (
 		switch {
 		case row.State == proto.StateNeedsYou || needsYou:
 			return Refused, ReasonNeedsYou
-		case row.PendingSwitch != nil:
+		case row.PendingSwitchValue() != nil:
 			return Refused, ReasonPendingSwitch
 		case row.State == proto.StateUnknown:
 			return Refused, ReasonUnknown

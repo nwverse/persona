@@ -611,7 +611,7 @@ func (s *Service) backgroundThere(ctx context.Context, cfg Settings, id string) 
 	return !listed
 }
 func (s *Service) isPlaceholderBackground(machine string, c proto.Session) bool {
-	if c.LogicalPlaceholder || (c.Status == proto.StatusOffline && s.isLogicalOfflineRow(c)) {
+	if c.LogicalPlaceholder || (c.Status == proto.StatusOffline && s.logicalHistory().IsLogicalOfflineRow(c)) {
 		return true
 	}
 	if ns, ok := s.nodeSession(machine, c.SessionID); ok && ns.LogicalPlaceholder {
@@ -633,6 +633,9 @@ func (s *Service) backgroundReviewerAvailable(ctx context.Context, cfg Settings,
 		ownershipReviewProbeHook()
 	}
 	if id == "" || id == cfg.Main || s.isArchived(id) {
+		return false
+	}
+	if !s.backgroundOn(cfg) || slices.Contains(s.background.backgroundRetiredIDs(), id) {
 		return false
 	}
 	home := s.canonical(cfg.MachineID)

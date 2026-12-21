@@ -513,7 +513,7 @@ on-demand model panel, not the everyday Assistant home (#6887).
 - Dictation bar (iOS, `apple/Persona/DesignSystem/DictationBar.swift`): the tapped mic turns the capsule into `[✕] wave` and ■ ↑ laid over the one-line composer. ■ (stop: the words go into the draft, nothing is sent) takes the place where the mic was tapped, so a second tap there stops (#9619): `[■] [↑]` where something followed the mic (voice or stop on the line, send in the card), `[↑] [■]` where the mic ended its row. This overrides the bar's first layout (#5843, #7586), which put ↑ in the mic's place: a second tap on the mic sent words the owner had not finished, and the owner asked for the mic to switch off where it switched on. ✕ and ■ are muted round buttons (`ComposerRoundButton(muted:)`, `Theme.Shell.roundMuted` or BeautifulUI `inset`), ↑ the ink one; a spinner replaces the symbol while the last words are transcribed (`busy`). Wave and motion tokens: `Theme.DictationBar`, `Theme.Motion.dictation…`. While listening only the wave changes: a `Canvas` redrawn per sample (`TimelineView(.periodic)`) and slid by Core Animation between samples; Reduce Motion stops the slide.
 - Accessibility: every control labelled. A mic says "Listening…" while it listens and its hint says what a tap does now (start, or "Tap to stop."), and that it can be held; its activation is the tap (`micAccessibility` in `apple/Persona/DesignSystem/MicPress.swift`). Reduce Motion read in the bar.
 - Source: `apple/Persona/DesignSystem/ShellComposerBar.swift:11`, `apple/Persona/DesignSystem/ComposerButtons.swift`.
-- Platforms: web composer (14 px radius, 28 px buttons, `web/src/views/chat/Composer.tsx:1151`); Android `ComposerFrame` (radius 32 in Glass) with its round button in `ComposerActionSlot`.
+- Platforms: web composer (14 px radius, 28 px buttons, `web/src/views/shell/chat/Composer.tsx:1151`); Android `ComposerFrame` (radius 32 in Glass) with its round button in `ComposerActionSlot`.
 - Web and Android text growth (owner-requested correction, #5645 / #5648): grow with the draft to six visible lines,
   then scroll inside the same field. Keep the caret visible when typing or moving it; unrelated updates never take
   over a manual draft scroll. Web reserves room for its toolbar in exceptionally short visible viewports (35% input
@@ -686,7 +686,7 @@ on-demand model panel, not the everyday Assistant home (#6887).
 `ComposerDropTargetFrame` is the composer's drop-target chrome: a style-shaped accent outline (`Tokens.Size.lineMedium`, existing motion standard / reduced-motion snap) with no padding or size change and no enabled compact / wide-phone target. Its semantics say **Drop files to attach them** while hovered and **Copying dropped files…** during import; all copy is localized. A target accepts only a visible, writable chat with an upload service. `importDroppedAttachment` in `ComposerDropImport.kt` copies a transient-grant URI into app-owned `cache/chat-drops` before calling the ordinary attachment selector and uploader. Media count, 200 MiB, JPEG conversion, video / file bytes, progress, failure, retry and send remain the ordinary Composer rules. `ComposerDropCleanup` follows the draft rather than composable presentation, removing only unused app-owned copies even after window-flag changes, never a directory or another draft's source.
 
 **Run status bar** (web, #5312; the owner asked on 2026-11-12 that it follow cindy's `RunningStatusBar` and
-`RunningTokenRatePopover`, and cindy wins over what this document said before; `web/src/views/chat/RunningStatusBar.tsx`,
+`RunningTokenRatePopover`, and cindy wins over what this document said before; `web/src/views/shell/chat/RunningStatusBar.tsx`,
 `docs/web/web.md` "Live status and streaming"). During a foreground Agent turn, the bar may show progress and
 elapsed time above the composer. It never duplicates the composer's **Stop** action. Background controls stay unchanged.
 The bar uses one row, 13 px medium text, 8 px horizontal and 6 px vertical padding, and 12 px between sides.
@@ -810,7 +810,7 @@ The bar uses one row, 13 px medium text, 8 px horizontal and 6 px vertical paddi
   `android/core/designsystem/src/main/kotlin/persona/core/designsystem/Chat.kt`, `SendGutterMark` in
   `web/src/views/chat/SegmentView.tsx`), optically centered on one-line bubbles or aligned with the last line on
   multi-line bubbles (`8 pt` / `8 dp` trailing gap while interactive touch targets fit inside the outer gutter), and
-  keep an invariant wrapper tree (`MessageActions` `disabled` in `web/src/views/chat/MessageActions.tsx`; single
+  keep an invariant wrapper tree (`MessageActions` `disabled` in `web/src/views/shell/chat/MessageActions.tsx`; single
   `Layout` tree on Android and iOS) so send-state transitions produce `0` reflow and zero remount flash.
   - While sending online, the quiet clock hides during the first `500 ms` grace window so fast sends never flicker,
     fades in smoothly (`reveal`, disabled under Reduce Motion) only past `500 ms`, and clears immediately when a hub
@@ -1172,7 +1172,7 @@ the chat name, latest preview and a count of open items. It starts folded, sits 
 in place onto the regular item rows. Selecting offers the same group checkmark as other Inbox groups. A chat with one
 item uses the regular row. The disclosure uses the Inbox's 44 px touch target and exposes its expanded state.
 
-The web Agent conversation header's **Session overview** list button toggles a panel from the right side of the toolbar (`web/src/views/chat/ChatView.tsx`, `web/src/views/chat/SessionOverview.tsx`). The panel uses the app's surface and keeps its own scroll. It sits beside the conversation when there is room and above the transcript in a narrow conversation. The reader can keep it open while working in the chat. The environment and context sections use the current session's metadata. The subagent row shows running and ended counts and opens the tree on demand. Background activity uses the Background tasks panel's list rows, workflow details, output viewer and loop controls. A detail opened from the overview hides the mounted overview instead of squeezing it; Back or Escape closes the detail and restores the overview's scroll and originating row's focus. While the overview stays open, Cmd+B can close and reopen its detail. Turning the overview off or leaving its conversation closes the dependent detail and removes it from Cmd+B memory, so a later toggle cannot expose a stale origin. List-origin details keep ordinary Cmd+B memory. The finished task disclosure counts distinct terminal notices in the loaded transcript. The overview and its disclosures start closed.
+The web Agent conversation header's **Session overview** list button toggles a panel from the right side of the toolbar (`web/src/views/shell/chat/ChatView.tsx`, `web/src/views/chat/SessionOverview.tsx`). The panel uses the app's surface and keeps its own scroll. It sits beside the conversation when there is room and above the transcript in a narrow conversation. The reader can keep it open while working in the chat. The environment and context sections use the current session's metadata. The subagent row shows running and ended counts and opens the tree on demand. Background activity uses the Background tasks panel's list rows, workflow details, output viewer and loop controls. A detail opened from the overview hides the mounted overview instead of squeezing it; Back or Escape closes the detail and restores the overview's scroll and originating row's focus. While the overview stays open, Cmd+B can close and reopen its detail. Turning the overview off or leaving its conversation closes the dependent detail and removes it from Cmd+B memory, so a later toggle cannot expose a stale origin. List-origin details keep ordinary Cmd+B memory. The finished task disclosure counts distinct terminal notices in the loaded transcript. The overview and its disclosures start closed.
 
 Antigravity sessions with a Swarm roster (#13749) show a **Swarm** disclosure in Session overview. Its count is the
 number of workers in the native roster. Expanding it shows read-only worker names and activity states in the
@@ -1222,6 +1222,15 @@ on upgrade; existing shared structured-question components and explicit decision
 - **A switch that mirrors another device** (#4741, the Recordings page's Today, `RecordingDayTodaySection`): the All-Day Recording switch is a `SettingsSwitchRow` whose value is the Apple Watch's reported state (on while it records or is paused, `RecordingDayWatchState.isOn`; off when it is off or stopped by itself, from low battery or storage, a failed write, an audio reset or the app ending, though a stopped day still continues with a tap on the watch and its line says "Stopped — tap Continue on your Apple Watch"), never the tap alone. Flipping it sends the watch a command. Until the watch's state answers it, for at most 2 minutes, the switch holds the asked value and its line says the command is on its way ("Tap Start on your Apple Watch to begin", "Stopping on your Apple Watch…"); after that the switch shows the watch's state again and the line says "Your Apple Watch hasn't answered. Open Persona on it." for 10 more minutes (`RecordingDayStatus.line`, `RecordingDaySwitch`). The line under the title always says where the action happens ("Paused — tap Continue on your Apple Watch"). Turning it on before the user agreed opens the consent sheet (3.6) instead, and the start goes once they agree. Why: the phone can't open the watch's microphone; a switch that flipped on the tap would claim a recording that hasn't started.
 - **Recap pages reuse the minutes' layout** (#4741, a recorded day's page, `RecordingDayView`): a compact header, then the recap drawn as a meeting's minutes are (`RecordingMinutesSections`, `docs/apple/recording.md` "Minutes"), then one last section: a **Transcript** link to the day's transcript on its own page (`RecordingDayTranscriptView`, by the hour), with the actions under it (**Erase Last 10 Minutes** on today's day while it is open, **Delete Recording**). A meeting's page instead shows its transcript inline, in a section of its own above its actions. The recap: summary with Copy and Share; the timeline as sections named for the time of day (Morning, Afternoon, Evening) with a meeting entry marked by `Theme.Icon.meetingMark` and its name; points and suggested to-dos as the minutes' items (a mark, the words, `RecordingMinutes.byline`, a time chip: `Chip` `.tint(Theme.accent)`, compact, with a 44 pt hit area, opening the transcript at that line and lighting it for 2 s). Before it exists the section says what it waits for, "Writing the recap…" with a spinner, or the failure with Retry, as minutes do. Suggested to-dos are read-only here, with a footer saying they are confirmed on the web.
 - Web rows: 32 px desktop, 44 px touch. Android rows: min 56 dp.
+- **Renaming a web sidebar row in place** (#36309): a double-click with a mouse or trackpad on the title of a Persona
+  chat's or an Agent's row turns the title into the web chat top bar's in-place field, with the whole title selected.
+  It takes the existing inline-name look (`rounded-control`, `bg-inset`, `shadow-hairline`, `text-meta`), is as wide
+  as the title's room, and is 24 px high, drawn over the row's padding so the 32 px row keeps its height. Enter or
+  leaving the field saves, as in the top bar (and Finder or Figma); Esc leaves without saving. An empty or unchanged
+  title saves nothing, and a failed save puts the old title back with the error. The first click of the double-click
+  opens the row as a single click does, so a single click never waits to see whether a second follows; the second
+  opens nothing. Only rows whose menu offers Rename and that show the title the rename writes; touch screens and the
+  keyboard keep the menu's **Rename…**.
 - **Directions and pinned chats** (#31269): people can keep a chat handy without asking it to supervise work.
   After Main, show **Directions**, then **Pinned** in the manager's pin order, before tag groups, Waiting for you
   and Recent where present. Omit empty Directions and Pinned sections. Show a chat once per navigation list;
@@ -1830,7 +1839,8 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   visit). Tabs the user opens and closes (the side panel's side questions, #25791) pass `onClose`: a 20 px × in
   `--ink-3` after each tab's words, outside the tab so the row stays one keyboard stop; Delete closes the focused tab
   and the tab the page chooses next takes the focus. The chosen tab's bar runs under its ×, and its words (a title)
-  are cut at 12 rem, the whole title on hover.
+  are cut at 12 rem, the whole title on hover. A control that adds a tab (the right-hand workspace's +, #35847) is
+  `after`: right after the last tab, outside the tab list and its own keyboard stop, kept in view while the tabs scroll.
   A tab bar is only for panels of one page. Choosing a value (a view such as List / Board, a filter, a mode) is
   `Segmented`, a radio group; going to another page is a link marked `aria-current`. No page writes its own
   `role="tablist"`: `web/src/ui/Tabs.guard.test.ts` refuses one, and its list of places still to move only shrinks (three
@@ -3083,32 +3093,40 @@ Every client presents Session overview sections in the same order: **Environment
 - **Status words and color**: running shows a working mark + tabular elapsed duration; waiting shows an attention dot + "Needs you"; failed shows red "Failed" (the only red state); ended shows a quiet tertiary timestamp.
 - **Full detail view**: opening any subagent from Session overview or an expanded TaskCard's **View full** opens its full transcript (`kind: "subagent"` side panel on wide Web viewports keeping the parent chat column untouched, full-screen overlay on narrow Web viewports, pushed full-screen view on phones). The header offers `‹ Session overview` back (when opened from overview), title, provenance chip, status, Stop when node-interruptible, and a `⋯` menu with **Show in chat** (shown only when the launching call exists in the parent transcript) and **Open as page** (explicit standalone route that bypasses deep-link redirection back to the parent). Interactivity is strictly gated by `sessionCan(child, "send")`; read-only subagents show a quiet read-only bar in place of a composer. Deep links to `<parent>@<agent>` or folded child sessions open the parent session with the subagent detail panel open.
 
-**The plan card and pill** (web, #5156; the owner asked on 2026-11-12 that the plan follow cindy's `InlinePlanCard` and
-`TodoListCard` exactly, which replaces the one-line card and the side panel's Plan). One card per exchange, where its
-latest TodoWrite of two or more items was written (`PlanCard`; one rule, `isPlanList` / `planCardStep` in
-`lib/work-groups.ts`, for the card and the pill); earlier updates and lists of one item are ordinary rows (cindy drops
-them; super rule 2 keeps every call inspectable), and a plan update keeps its group from being titled as reading only.
-A `rounded-xl` (12 px, as `TaskCard`), 1 px `line`-bordered `surface` card; its head (`px-3.5 py-2.5`, 8 px gaps) is a
-14 px chevron in `tool-ink` that turns a quarter when open, a 16 px `todo` icon, done / total in 13 px monospace medium
-(as a tool row's counts), a `tool-ink` dot and the step in progress (else the last) on one line in
-`--chat-secondary`. It starts open on the whole list, which opens and closes with `Collapse` like every fold in the
-chat (rows at least 30 px, 10 px gaps, `--chat-secondary` at 1.45 that wraps):
-done steps an 18 px check in a circle with their text in `tool-ink`, the step in progress an arc on the same circle in
-`ink` with medium text, pending steps an empty circle in `ink`. The arc turns only while the turn runs and, unlike the
-spinners, never with reduced motion (its shape already says "in progress", as in cindy). Closed, a 2 px bar under the
-head: `line` track, `ink` fill of done / total, moving over `MOVE_MS` with `EASE`. The card stays inside the folded
-summary (super rule 2; cindy draws it in the open, #5162).
-While that card is out of view a pill sits above the composer: rounded-full, 1 px `line` border, `surface`, 14 × 6 px
-padding, a still 16 px progress ring (stroke 2, `tool-ink` at 45% under an `ink` arc of step / total) and "Step 3 of 5"
-in 13 px. Hover shows a flyout and leaving hides it; a click pins it, and a second click, a press outside or Esc unpins
-it. Pinned, it is a non-modal dialog on the overlay Escape stack (`useEscapeClose`): Esc closes only the topmost
-overlay, and the chat's Esc, which stops a running turn, leaves it be. The flyout is a new pattern: a `rounded-xl`, bordered
-`surface` panel centered on the composer column, 8 px above the pill, 220–420 px wide (and the screen less 32), its
-list scrolling past 280 px (30 px rows in `--chat-secondary`, the step in progress semibold), coming in with `pop-in` (160 ms, `EASE`, as the other popovers) and
-fading out over `EXIT_MS.card`; it is drawn on the page's body so the scrolling box over the composer does not clip it,
-with a 12 px band over the pill's top so the pointer can cross the gap. Its 28 px round ✕ (**Close Plan**, `tool-hover`
-on hover) hides the pill until the plan changes. The pill also goes once every step is done or a later message of the
-user's starts another turn.
+**The plan chip and pill** (web; the chip replaced the plan card among the steps on 2026-12-18, option A of that
+review; the pill and the list follow cindy's `TodoListCard`, #5156). The plan is the chat's newest TodoWrite (or task
+call the hub sent a plan with) of two or more items, else the session's own plan (`latestPlan` / `withSessionPlan` in
+`views/chat/latest-plan.ts`, one value for the chip and the pill). Every plan update, the latest too, is an ordinary
+row among the steps (super rule 2 keeps every call inspectable), and a plan update keeps its group from being titled
+as reading only. The plan's progress is a chip right after the chevron of the chat's last exchange's outermost work
+summary header (`PlanChip`,
+drawn by `PlanHead` in `views/chat/PlanCard.tsx`, loaded with the plan, off the first screen): rounded-full, `field`
+fill, 10 × 2 px padding, 6 px gaps, a still 14 px progress ring (stroke 2, `tool-ink` at 45% under an `ink` arc of
+step / total), step / total in `text-meta` medium with tabular numbers (the step in progress, else the next pending
+one, as the pill counts), and that step in `text-meta`, cut to one line. In a narrow chat (`@container session` under
+40rem, `turn-capsule.css`) a running header's chip keeps the ring and the count, and the header's "N steps finished"
+with the dot after it gives the chip the room. The chip shows while the turn runs (on the run that is going: a turn
+with words between its runs is several exchanges, and the plan may be written in an earlier one), and after the turn
+only when it was cut short (an interruption or a model API error, `Segment.cut`) with steps left, in `ink-2`; a turn
+that ended as it should draws its header alone, and a later message of the user's takes the chip away. With the chip, the row holding the header and the chip is what sticks while the
+summary is open (`[data-work-head]`, `work-head.css`), so the progress stays in view over the steps, and Collapse is
+a button of its own at the row's end. A click on the chip pins the list open under it (over it when the window has
+less than 300 px below), the same flyout as the pill's without Close Plan; hovering it opens nothing, so moving over
+the header does not open a panel.
+In the list, done steps are an 18 px check in a circle with their text in `tool-ink`, the step in progress an arc on
+the same circle in `ink` with semibold text, pending steps an empty circle in `ink`. The arc turns only while the turn
+runs and, unlike the spinners, never with reduced motion (its shape already says "in progress", as in cindy).
+While the chip is out of view (scrolled away, or not drawn) a pill sits above the composer: rounded-full, 1 px `line`
+border, `surface`, 14 × 6 px padding, a still 16 px progress ring and "Step 3 of 5" in 13 px. Hover shows a flyout and
+leaving hides it; a click pins it, and a second click, a press outside or Esc unpins it. Pinned, either flyout is a
+non-modal dialog on the overlay Escape stack (`useEscapeClose`): Esc closes only the topmost overlay, and the chat's
+Esc, which stops a running turn, leaves it be. The flyout is a `rounded-xl`, bordered `surface` panel, the pill's
+centered on the composer column 8 px above the pill, the chip's from the chip's left edge 8 px under or over it,
+220–420 px wide (and the screen less 32), its list scrolling past 280 px (30 px rows in `--chat-secondary`), coming in
+with `pop-in` (160 ms, `EASE`, as the other popovers) and fading out over `EXIT_MS.card`; it is drawn on the page's body
+so the scrolling chat and the box over the composer do not clip it, with a 12 px band over the pill's top so the
+pointer can cross the gap. The pill's 28 px round ✕ (**Close Plan**, `tool-hover` on hover) hides the pill until the
+plan changes. The pill also goes once every step is done or a later message of the user's starts another turn.
 
 A tool row names its tool in words on iOS, the web and Android (#2986; Android `ToolNaming.kt`, #4339): Claude Code's tools have verbs of their own, another
 server's MCP tool reads "<Server> · <Tool>" ("GitHub · Create issue"), and any other name is humanized. What the call is
@@ -6016,9 +6034,9 @@ picker shows the same mark and the source's name after the host. The
 associations an agent keeps show without an editor. Editing is
 the existing `Dialog` with a compact text button (**Manage links**), never an
 always-open form. `TaskRepositoryBindingsEditor` is the controlled editor;
-`TodoRepositoryBindings` owns existing-todo reads and writes and
-`NewTodoRepositoryBindings` contributes a draft to the parent's single creation
-request. These reuse `Group`, `Row`, `Pill`, `Button`, `IconButton`, `Menu`,
+on Android the taskskernel detail's `coreTaskLinksSection` / `CoreTaskLinkRow` and
+`CoreTaskAddLinkSheet` own existing-link reads and writes through `CoreTasksController`
+(the new-task sheet has no repository-binding draft). These reuse `Group`, `Row`, `Pill`, `Button`, `IconButton`, `Menu`,
 `Dialog`, `Collapse`, `SearchField`, `Loading`, `RowFailed`, shared settings
 inputs, semantic tokens and toast Undo for draft removal. There is no new page
 or workspace control.
@@ -6267,6 +6285,16 @@ own model). The everyday answer is the first page; each later page is one step m
   is enabled. The header shows a status mark, a short task summary, and a vertical chevron. The chevron opens the structured
   input in place and keeps the answer and interactive cards in the timeline. A folded background round uses the same status
   mark and binding chip in its compact outcome row. Both disclosures open on request and work without motion.
+
+## Coding Agent permissions (web)
+
+Settings › Permissions groups the existing modes for new Agents and dispatch roles. Each setting names which starts it
+applies to. Models and role editors link to those settings. The three common choices use the same wording here and on Web
+task plans. A role's read-only constraint describes the work that role can do.
+
+The same page shows who receives an ordinary Agent's pending requests. The current routing scope explains which requests
+go to a supervisor first. Automation links to the routing control. When a read-only task's execution authorization
+specifies the prompting mode, its decision card names it in the same terms as the tool permissions setting.
 
 ## Integrations & Extensions in web Settings
 

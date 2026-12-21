@@ -4,7 +4,7 @@ import { api, errorText } from "../../../lib/api";
 // conversation, `/persona/<id>` one of them, `/persona/new` a new one-off conversation. With no main conversation yet, the first
 // message on `/` starts it.
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { MentionSource } from "../../chat/ComposerPanel";
+import type { MentionSource } from "../chat/ComposerPanel";
 import type { StartRetry } from "../../../lib/assistant-start";
 import { feedCacheScope, mainConversationMachine, readFeedCache } from "../../../lib/feed-cache";
 import { openFirstScreenGate, startFirstScreenItemsCap } from "../../../lib/first-screen-gate";
@@ -21,9 +21,9 @@ import { cx, EASE, IconButton, Loading } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { warmMarkdown } from "../../../ui/MarkdownOnDemand";
 import { whenIdle } from "../../../ui/stream/idle";
-import { ChatView, Header } from "../../chat/ChatView";
+import { ChatView, Header } from "../chat/ChatView";
 import { MainRotationSlot, MainRuntimeSlot } from "../../assistant/MainRuntimeSlot";
-import { Composer, type Outgoing } from "../../chat/Composer";
+import { Composer, type Outgoing } from "../chat/Composer";
 import { collaborationRolesEnabled } from "../../chat/chat-context";
 import { AssistantModelPill } from "../../chat/ModelPill";
 import { PersonaAvatar, usePersona } from "../../assistant/Persona";
@@ -34,7 +34,7 @@ import { useComposerAction } from "../../../core/ChatSlots";
 import { StartSessionButton } from "../../StartSessionButton";
 import { conversationTitle } from "../../assistant/conversations";
 import { t } from "../../../i18n";
-import { useAssistantTitle, useShownOffline } from "../../ManagerParts";
+import { useAssistantTitle, useShownOffline } from "../../manager-hooks";
 import { chosenManager, defaultManager, noteRoutedConversation, ownerHeaders, sameManager, shownManager, useShownManager } from "../../../lib/manager-choice";
 import { rosterMain, useRoster } from "../../../lib/managers";
 import type { AssistantInfo, Session } from "../../../lib/types";
@@ -432,7 +432,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
       {main ? <MainRuntimeSlot starting={Boolean(main && sending)} /> : <NewChatStatus />}
       {main && <MainRotationSlot manager={manager} />}
       <div className={docked ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 pb-[10vh]"}>
-        <div className={docked ? "contents" : "w-full max-w-[640px]"} style={docked ? undefined : { animation: `fade-up 450ms ${EASE} backwards` }}>
+        <div className={docked ? "contents" : "w-full max-w-[640px]"} style={docked ? undefined : { animation: `fade-up 160ms ${EASE} backwards` }}>
           {sending ? (
             // the conversation's middle with the message on its way: in the start's chunk, in long before a Send. Until it
             // is, "Preparing" holds its place (the box stays at the bottom), and if it never comes (offline, a redeploy)
@@ -486,7 +486,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
                 onClick={x.onClick}
                 title={x.hint}
                 className="flex items-center gap-2 rounded-[10px] px-3 py-2 text-left text-[12.5px] text-ink-2 shadow-hairline transition-colors hover:bg-hover hover:text-ink"
-                style={{ animation: `fade-up 380ms ${EASE} ${120 + i * 60}ms both` }}
+                style={{ animation: `fade-up 150ms ${EASE} ${Math.min(i, 4) * 20}ms both` }}
               >
                 <Icon name={hubSuggestions?.[i]?.local ? "info" : "chevronRight"} size={12} stroke={2.2} className="shrink-0 text-ink-3" />
                 <span className="min-w-0 flex-1 truncate">{x.title}</span>

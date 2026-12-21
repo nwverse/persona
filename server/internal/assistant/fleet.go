@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
+	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
@@ -104,12 +105,11 @@ type fleetBook struct {
 	completionStopped        bool // test teardown only: no new delayed completion after the drain starts
 	// hooked: Persona's hooks run in the session (a hook event came since the manager started).
 	hooked map[[2]string]bool
-	// stopSig: the signature of the reply each session's latest Stop ended its turn with; pushedSig: the one a
-	// "finished" push was already sent for, cleared when the next prompt comes (stopDuplicate).
-	stopSig, pushedSig map[[2]string]string
-	turns              *turnTracker // "machine/session" -> the turn in progress, for the finished push
-	clients            assistantwire.Clients
-	prev               map[string]map[string]turnPrev // each machine's list setSessions saw last, by session id
+	// stopSigs tracks Stop reply signatures and already-pushed completion signatures (donealert.StopSigs).
+	stopSigs donealert.StopSigs
+	turns    *donealert.Turns // "machine/session" -> the turn in progress, for the finished push
+	clients  assistantwire.Clients
+	prev     map[string]map[string]turnPrev // each machine's list setSessions saw last, by session id
 	// prevConn: the node connection (devices' ConnectedAt) each machine's prev list came on.
 	// heldRows: the last listed row of each Agent with a held message, by machine and session. These display-only
 	// copies recreate a missing row; the devices' inventory stays authoritative for delivery.
@@ -195,6 +195,7 @@ type fleetBook struct {
 type fleetReport struct {
 	mu           sync.RWMutex
 	got          bool
+	stalePartial bool
 	seedComplete bool
 	seq          uint64                 // highest sequenced Snapshot.Seq applied (0: none yet)
 	sessions     map[string]SessionView // by session id
@@ -422,6 +423,7 @@ func (s *Service) fleetStart(ctx context.Context) {
 	})
 	s.loadSeen(once)
 	s.loadEngagement(once)
+	s.agentPrefs().LoadBackgroundUnread(once)
 }
 
 // ---- the states (docs/protocol/agent-states.md) ----
@@ -502,14 +504,14 @@ var (
 
 // The usage-limit waits moved into limitwait whole (#31033); the root reads them under their old names.
 var (
-	decorateLimit            = limitwait.DecorateLimit
-	usageLimitReset          = limitwait.UsageLimitReset
-	usageLimitWaiting        = limitwait.UsageLimitWaiting
-	limitTakenUp             = limitwait.LimitTakenUp
-	limitLookAgain           = limitwait.LimitLookAgain
-	limitContinueAt          = limitwait.LimitContinueAt
-	providerRecoveryEligible = limitwait.ProviderRecoveryEligible
-	providerRecoveryAt       = limitwait.ProviderRecoveryAt
+	decorateLimit, decorateFetched = limitwait.DecorateLimit, limitwait.DecorateFetched
+	usageLimitReset                = limitwait.UsageLimitReset
+	usageLimitWaiting              = limitwait.UsageLimitWaiting
+	limitTakenUp                   = limitwait.LimitTakenUp
+	limitLookAgain                 = limitwait.LimitLookAgain
+	limitContinueAt                = limitwait.LimitContinueAt
+	providerRecoveryEligible       = limitwait.ProviderRecoveryEligible
+	providerRecoveryAt             = limitwait.ProviderRecoveryAt
 )
 
 const (

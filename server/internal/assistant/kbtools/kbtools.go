@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/kbgraph"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -31,6 +31,10 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		return "", err
 	}
 	switch name {
+	case "kb_graph":
+		outward := c.host.OutwardReader(ctx)
+		allowEntity := meetingtools.KBEntityAllow(ctx, e, kb.KindProject, outward, knowledge.DocSensitive)
+		return kbgraph.Run(ctx, e, args, outward, allowEntity)
 	case "kb_search":
 		a := struct {
 			Query    string `json:"query"`
@@ -44,8 +48,8 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		}
 		messages, limit := a.Messages == nil || *a.Messages, min(a.Limit, 200)
 		var skipPath func(rel string) bool
-		if c.host.OutwardReader(ctx) {
-			skipPath = knowledge.DocSkipPath(e, knowledge.DocSensitive)
+		if c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx) {
+			skipPath = kb.DocSkipPath(e, knowledge.DocSensitive)
 		}
 		if meetingtools.IsRoomScope(ctx) {
 			skipPath = meetingtools.SkipKBPath(e, skipPath)
@@ -88,7 +92,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			a.Limit = 30
 		}
 		items := e.ListForTool(a.Kind, a.Tag, a.IncludeUntitled, a.BodyState, a.IncludeProvenance)
-		if a.Kind == kb.KindDoc && c.host.OutwardReader(ctx) {
+		if c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx) {
 			filtered := items[:0]
 			for _, it := range items {
 				if !knowledge.DocSensitive(it.Sensitive, it.Category) {
@@ -163,13 +167,17 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		_ = json.Unmarshal(args, &a)
 		outward := c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx)
 		allowEntity := meetingtools.KBEntityAllow(ctx, e, a.Kind, outward, knowledge.DocSensitive)
+		keyPeople, selfPeople := relationGetPeople(ctx, e, a.Kind, a.ID, outward, allowEntity)
 		return knowledge.RenderKBGetTool(
 			e, a.Kind, a.ID, a.Section, a.From, a.To, a.RecentChars,
 			a.Limit, a.MaxBytes, a.Offset, outward, allowEntity, c.host.Location(ctx), c.host.Lang(ctx),
 			func(id string, m *kb.Minutes) string { return c.host.MinutesActionLines(ctx, id, m) },
 			func(id string, rc *kb.DayRecap) string { return c.host.RecapActionLines(ctx, id, rc) },
 			func(kind, id string) string { return c.recordingsAt(ctx, e, kind, id) },
+			keyPeople, selfPeople,
 		)
+	case "kb_relations":
+		return c.relationTool(ctx, e, args)
 	case "kb_update":
 		if e.Store.ReadOnly() {
 			return "", kb.ErrReadOnly
@@ -191,6 +199,15 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if err := c.host.CheckWrite(ctx, args); err != nil {
 			return "", err
 		}
+		if inspect := WriteInspectOf(ctx); inspect != nil {
+			if text := UpdateWriteText(args); text != "" {
+				cats, err := inspect(text)
+				if err != nil {
+					return "", err
+				}
+				a.SensitiveCategories = cats
+			}
+		}
 		// A conversation that writes to other people may be steered by what they wrote, and one the root marked is not
 		// the owner's at all (requestrole.NotOwner): neither can ask for a rewrite now, and their merges wait for the rewrite
 		// cooldown (kb.UserUpdate.NotOwner).
@@ -205,6 +222,12 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		}
 		a.RetireMemory = nil // the tombstones are written above; ApplyUser handles entity fields only
 		if retireRequested && !kbUpdateHasOtherFields(args) {
+			if len(a.SensitiveCategories) > 0 {
+				if _, err := e.ApplyUser(a.Kind, a.ID, kb.UserUpdate{SensitiveCategories: a.SensitiveCategories, NotOwner: a.NotOwner}); err != nil {
+					return retireReport, &mixedRetireFieldError{retireReport: retireReport, fieldErr: err}
+				}
+				retireReport += "\nMarked sensitive categories: " + strings.Join(a.SensitiveCategories, ", ") + "."
+			}
 			return retireReport, nil
 		}
 		ignored := kb.UserUnsupported(a.Kind, a.UserUpdate)
@@ -226,6 +249,9 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			return "Unmerged " + a.Kind + "/" + id + ".", nil
 		}
 		out := "Saved " + a.Kind + "/" + id + "."
+		if len(a.SensitiveCategories) > 0 {
+			out += "\nMarked sensitive categories: " + strings.Join(a.SensitiveCategories, ", ") + "."
+		}
 		if retireReport != "" {
 			out = retireReport + "\n" + out
 		}
@@ -413,7 +439,7 @@ func (c *Component) recordingLines(ctx context.Context, e *kb.Engine, items []kb
 		if !ok {
 			continue
 		}
-		extra := r.StartedAt.In(loc).Format("2006-01-02 15:04") + " " + strconv.Itoa(int(r.Duration/60)) + "min " + r.Device
+		extra := r.ListTime(loc) + " " + r.Device
 		switch r.MinutesState {
 		case kb.MinutesReady:
 			extra += " minutes"

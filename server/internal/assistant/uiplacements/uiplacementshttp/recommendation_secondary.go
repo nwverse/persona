@@ -31,6 +31,7 @@ func globalSecondaryPageBuckets() []assistantwire.UIPlacementBucket {
 				hostedPlacement("core/inbox.hand-off", more, "web", "android", "harmony", "ios"),
 				hostedPlacement("core/inbox.detail-status", pinned, "web", "android", "harmony", "ios"),
 				hostedPlacement("core/inbox.reply-quote", pinned, "web", "android", "harmony", "ios"),
+				web("core/inbox.handoff-images", hidden),
 			},
 		},
 		{
@@ -79,6 +80,18 @@ func globalSecondaryPageBuckets() []assistantwire.UIPlacementBucket {
 				web("core/schedules.remove-watch", pinned),
 				web("core/schedules.refresh-subscriptions", pinned),
 				web("core/schedules.filter-sources", pinned),
+			},
+		},
+		{
+			// Attention-first scheduled-task controls (#24004): shown only when
+			// assistant.main_background_to_notifications is on and registered hidden by default.
+			Scope: "global", RegionID: "core/schedules.attention",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/schedules.attention-open-chat", hidden),
+				web("core/schedules.attention-discuss-main", hidden),
+				web("core/schedules.attention-mark-handled", hidden),
+				web("core/schedules.attention-mark-seen", hidden),
+				web("core/schedules.attention-toggle-quiet", hidden),
 			},
 		},
 		{

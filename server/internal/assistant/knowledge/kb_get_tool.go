@@ -30,6 +30,7 @@ func RenderKBGetTool(
 	minutesActions func(id string, m *kb.Minutes) string,
 	recapActions func(id string, rc *kb.DayRecap) string,
 	recordingsAt func(kind, id string) string,
+	priority ...[]string,
 ) (string, error) {
 	section, recentChars, err := KBGetRecentChars(section, recentCharsArg)
 	if err != nil {
@@ -57,6 +58,9 @@ func RenderKBGetTool(
 		}
 		return "", fmt.Errorf("%s/%s: %w", kind, id, err)
 	}
+	if outward {
+		kb.FilterDetail(d, hideForGrant(e, nil))
+	}
 	var plan *recordingPlan
 	if kind == kb.KindRecording {
 		if outward {
@@ -83,6 +87,7 @@ func RenderKBGetTool(
 		minutesActions: minutesActions,
 		recapActions:   recapActions,
 		recordingsAt:   recordingsAt,
+		priority:       priority,
 	}
 	out, info := render.run(maxBytes)
 	if plan == nil || !plan.indexAllowed() || (!plan.recentClipped && !info.transcriptCut()) {
@@ -134,7 +139,7 @@ func prepareRecordingPlan(
 	explicitRecent bool,
 ) (*recordingPlan, error) {
 	var rec kb.Recording
-	if err := json.Unmarshal(d.Meta, &rec); err != nil || rec.StartedAt.IsZero() {
+	if err := json.Unmarshal(d.Meta, &rec); err != nil || !rec.HasClock() {
 		if windowActive {
 			return nil, fmt.Errorf("recording start time is unavailable, so from/to cannot be applied")
 		}
@@ -240,6 +245,7 @@ type kbGetRender struct {
 	minutesActions func(id string, m *kb.Minutes) string
 	recapActions   func(id string, rc *kb.DayRecap) string
 	recordingsAt   func(kind, id string) string
+	priority       [][]string
 }
 
 type kbGetRenderInfo struct {
@@ -265,7 +271,7 @@ func (r kbGetRender) run(maxBytes int) (string, kbGetRenderInfo) {
 		displayPath = ""
 	}
 	if r.kind == kb.KindRecording && (r.section == "" || r.section == "all") && r.limit == 0 && r.offset == 0 {
-		raw := renderKBGetFullRaw(r.e, r.kind, d, 0, 0, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt, r.hideLocalPath)
+		raw := renderKBGetFullRaw(r.e, r.kind, d, 0, 0, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt, r.hideLocalPath, r.priority...)
 		if r.hideLocalPath {
 			raw = stripKBGetPathHeader(raw, d.Path)
 		}
@@ -294,7 +300,7 @@ func (r kbGetRender) run(maxBytes int) (string, kbGetRenderInfo) {
 		}
 		return out, kbGetRenderInfo{raw: raw, transcriptStart: start, fit: fit}
 	}
-	out := renderKBGetBoundedWithPath(r.e, r.kind, d, r.section, r.limit, maxBytes, r.offset, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt, r.hideLocalPath)
+	out := renderKBGetBoundedWithPath(r.e, r.kind, d, r.section, r.limit, maxBytes, r.offset, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt, r.hideLocalPath, r.priority...)
 	return out, kbGetRenderInfo{}
 }
 

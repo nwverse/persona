@@ -34,7 +34,6 @@ import {
   type TaskPlan,
   type TodayBody,
 } from "../../lib/feed";
-import {} from "../../lib/plan-start-wire";
 import { mostUrgentAgent, taskNow, todoSupervisorLabel, type Todo, type TodoStatus, activeSubtaskStatus } from "../../lib/todos";
 import { hasActiveAgentWork } from "../../lib/todo-triage";
 import { openTask } from "../../lib/handoff";
@@ -79,7 +78,7 @@ import { reportBoundary } from "../../lib/error-hook";
 import { reloadCardChunk } from "../../lib/card-chunk-reload";
 import { isChunkError } from "../PageBoundary";
 import { interactionAskLine, useInbox, useInboxRoster } from "../../lib/inbox";
-import { conversationWrapUps } from "../../lib/handoff-card";
+import { conversationWrapUps } from "../../lib/wrap-ups";
 import { useScope } from "../../lib/current-assistant";
 import { answeredLookup, answeredSessions } from "./answered-lookup";
 import { lazyPage } from "../../lib/lazy-page";
@@ -87,7 +86,7 @@ import type { RootOverlay } from "../shell/root-overlays";
 const AssistantPlanCard = lazyPage(() => import("./AssistantPlanCard").then((m) => m.PlanCardView));
 const PlanHandoffs = lazyPage(() => import("./HandoffGroup").then((m) => m.PlanHandoffs));
 const LoadedTodayCard = lazyPage(() => import("./TodayCard").then((m) => m.TodayCardView));
-import type { TaskWorkspace } from "../../lib/feed";
+import { hasDeferredPlanTasks, type TaskWorkspace } from "../../lib/feed";
 import {} from "../chat/Ultracode";
 export const ParkedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.ParkedTaskRows));
 export const FinishedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.FinishedTaskRows));
@@ -293,7 +292,7 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
     if (item.kind === "plan") {
       const shown = plan ?? itemPlan(item);
       if (!shown) return null;
-      return shown.state === "started" ? <Suspense fallback={null}><PlanHandoffs plan={shown} since={item.at} groupKey={item.id} /></Suspense> : <PlanCard plan={shown} />;
+      return shown.state === "started" && !hasDeferredPlanTasks(shown) ? <Suspense fallback={null}><PlanHandoffs plan={shown} since={item.at} groupKey={item.id} /></Suspense> : <PlanCard plan={shown} />;
     }
     if (item.kind === "task") return <HandoffFeedRun items={[item]} />;
     if (item.kind === "message" && !cardSent(item) && !cardFiled(item)) return null;
@@ -836,7 +835,14 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   const capsules = (
     <>
       {showNextOwn && (
-        <button type="button" data-next-own-ask onClick={openNextOwn} className={cx(DOCK_CAPSULE, "gap-2 bg-field font-medium text-ink hover:bg-hover")}>
+        <button
+          type="button"
+          data-next-own-ask
+          onPointerEnter={() => void LazyDecisionDock.preload().catch(() => {})}
+          onFocus={() => void LazyDecisionDock.preload().catch(() => {})}
+          onClick={openNextOwn}
+          className={cx(DOCK_CAPSULE, "gap-2 bg-field font-medium text-ink hover:bg-hover")}
+        >
           <span className="whitespace-nowrap">{t("assistant-tasks.next_unanswered")}</span>
           <span className="tabular-nums text-ink-2">{stackedAsks.length}</span>
         </button>
@@ -858,6 +864,8 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
             aria-controls={open ? trayId : undefined}
             title={tips[key]}
             aria-description={tips[key]}
+            onPointerEnter={() => void LazyAssistantTray.preload().catch(() => {})}
+            onFocus={() => void LazyAssistantTray.preload().catch(() => {})}
             onClick={() => setTray(open ? null : key)}
             // the open entry is the selected segment of the site's segmented control (the raised surface and its
             // hairline, #24551); what waits on you stands out by its mark and its count, on the same field as the rest
@@ -905,10 +913,12 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
           open tray is the selected capsule. The scroller pads by a capsule's touch area beyond it (6 px, #24551) and
           takes it back, as the dock's did for the focus ring, so a large font scrolls sideways instead of clipping
           either. Those 6 px stand out of this bar: the box over the composer (ChatView's data-chat-dock-above) keeps
-          as much at its bottom, or it scrolls by the difference (#31584); change the two together. */}
+          as much at its bottom, or it scrolls by the difference (#31584); change the two together. Sideways it pads and
+          takes back 4 px (-mx-1 px-1) so the first and last capsule's focus ring and shadow are not clipped; that fits
+          inside the dock box's own -m-1 p-1, so the dock gains no horizontal overflow (#32047). */}
       {showCapsuleRow && (
         <div className="flex shrink-0 items-center gap-2">
-          <div ref={entriesRow} className="scrollbar-none -my-1.5 flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-1.5">
+          <div ref={entriesRow} className="scrollbar-none -mx-1 -my-1.5 flex min-w-0 flex-1 items-center gap-2 overflow-x-auto overflow-y-hidden px-1 py-1.5">
             <span ref={setEntrySlot} className="contents" />
             {capsules}
           </div>

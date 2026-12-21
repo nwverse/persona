@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/codexq/codexqtest"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
+	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -1014,6 +1015,7 @@ type fleetTest struct {
 }
 
 func (s *Service) snapshotWithCards(ctx context.Context) Snapshot {
+	s.loadWorkReport(ctx) // snapshot only reads the work: publishSnapshot loads it first
 	return s.addSnapshotCards(ctx, s.snapshot(ctx))
 }
 
@@ -3642,17 +3644,11 @@ func (e *supervisedEnv) holdDone() {
 // check that follows does not depend on the delay's timer firing in time.
 func (e *supervisedEnv) finishNow() {
 	e.t.Helper()
-	book := e.s.turnsBook()
 	gen := 0
 	waitFor(e.t, "the turn's end tracked", func() bool {
-		book.mu.Lock()
-		defer book.mu.Unlock()
-		tr := book.turns["mac/"+supAgent]
-		if tr == nil {
-			return false
-		}
-		gen = tr.gen
-		return true
+		var ok bool
+		gen, ok = donealert.TurnGen(e.s.turnsBook(), "mac/"+supAgent)
+		return ok
 	})
 	e.s.notifyFinishedNow("mac", supAgent, gen, e.s.notifyTimings(), supervisionEnd{})
 	// A push and a Feishu card the decision made go out on goroutines of their own (deliver, feishuAgentDone), and

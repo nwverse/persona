@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -21,14 +23,6 @@ func fakeAssistantProc(id string, pid int, start string, dead, reaped bool) *ass
 	}
 	p.reaped.Store(reaped)
 	return p
-}
-
-// stubStartMarks makes procStartMarkOf answer from marks ("" for a pid not in it: gone).
-func stubStartMarks(t *testing.T, marks map[int]string) {
-	t.Helper()
-	was := procStartMarkOf
-	t.Cleanup(func() { procStartMarkOf = was })
-	procStartMarkOf = func(pid int) string { return marks[pid] }
 }
 
 // A kept process whose Wait returns while adopt installs it is never left in the new Node's tables: its pid, given to another process, would name the conversation there for as long as the node runs.
@@ -69,13 +63,13 @@ func TestAdoptRacingAnExitNeverOrphansTheProcess(t *testing.T) {
 	a, b := assistantNode(t), assistantNode(t)
 	for i := range 200 {
 		k := newAssistantKeeper()
-		a.keeper, b.keeper = k, k
+		a.keeperState, b.keeperState = k, k
 		p := fakeAssistantProc(id, 4100+i, "", false, false)
 		p.cx = &codexConn{p: p, key: key}
-		p.owner.Bind(a)
+		a.bindOwner(p)
 		a.processes.Register(id, key, p)
 		a.handOverAssistants()
-		if k.procs[id] != p {
+		if cur, ok := k.sessions.Get(id); !ok || cur != p {
 			t.Fatal("the running process was not kept")
 		}
 		var wg sync.WaitGroup
@@ -87,7 +81,7 @@ func TestAdoptRacingAnExitNeverOrphansTheProcess(t *testing.T) {
 			close(p.exited)
 		}()
 		wg.Wait()
-		if b.processes.Session(id) == p || b.processes.Provisional(key) == p || a.processes.Session(id) == p || a.processes.Provisional(key) == p || k.procs[id] == p {
+		if b.processes.Session(id) == p || b.processes.Provisional(key) == p || a.processes.Session(id) == p || a.processes.Provisional(key) == p || k.sessions.Has(id, p) {
 			t.Fatalf("round %d: the exited process stayed in a table", i)
 		}
 	}
