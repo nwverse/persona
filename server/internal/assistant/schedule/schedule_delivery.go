@@ -7,9 +7,13 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
+	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // TaskDelivery sends a scheduled result to a group instead of the owner's DM.
@@ -79,6 +83,21 @@ func deliveryIn(raw map[string]json.RawMessage) (d *TaskDelivery, has bool, err 
 // IsFeishuDelivery reports whether the task has an explicit Feishu destination, with or without a thread.
 func IsFeishuDelivery(d *TaskDelivery) bool {
 	return d != nil && d.Channel == channel.Feishu && d.ChatID != ""
+}
+
+// DeliveryTurnFilter keeps app replies and merged owner input in the execution chat.
+// A scheduled run on an older node can have a plain opening prompt without source metadata.
+func DeliveryTurnFilter(d *TaskDelivery) func([]proto.Item) bool {
+	if !IsFeishuDelivery(d) || d.ThreadID != "" {
+		return nil
+	}
+	return func(items []proto.Item) bool {
+		if scheduledrun.HasNonRunUserInput(items, schedulewatch.IsToolResultMedia) || items[0].SupervisionUser {
+			return false
+		}
+		src := prompts.ItemSource(items[0])
+		return src == nil || !src.OwnerQuoted && (src.Kind == proto.SourcePatrol || src.Kind == proto.SourceFollowup)
+	}
 }
 
 // TaskDeliveryForConversation looks up the scheduled task that owns or just ran in machine/session,

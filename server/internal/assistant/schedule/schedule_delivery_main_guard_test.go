@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // deliveryGuardTestHost supplies only KnownMain; TaskDeliveryForConversation's main guard and
@@ -23,6 +24,28 @@ func testFeishuThreadAnchor() *TaskDelivery {
 		Channel:  channel.Feishu,
 		ChatID:   assistantwire.FeishuChatID("oc_topic"),
 		ThreadID: assistantwire.FeishuThreadID("omt_topic"),
+	}
+}
+
+func TestGroupDeliveryFiltersPrivateTurnsInReusedConversation(t *testing.T) {
+	group := &TaskDelivery{Channel: channel.Feishu, ChatID: "oc_group"}
+	accept := DeliveryTurnFilter(group)
+	run := proto.Item{Role: "user", Kind: proto.KindText, Text: "Check status", Source: &proto.MessageSource{Kind: proto.SourcePatrol}}
+	owner := proto.Item{Role: "user", Kind: proto.KindText, Text: "Private follow-up", ClientMsgID: "app-message"}
+	relay := proto.Item{Role: "user", Kind: proto.KindText, Text: "Relayed request", Source: &proto.MessageSource{Kind: proto.SourceConversation}}
+	for _, items := range [][]proto.Item{nil, {owner}, {run, owner}, {relay}} {
+		if accept(items) {
+			t.Fatalf("accepted a private or mixed turn: %+v", items)
+		}
+	}
+	for _, kind := range []string{proto.SourcePatrol, proto.SourceFollowup} {
+		run.Source.Kind = kind
+		if !accept([]proto.Item{run}) {
+			t.Fatalf("refused scheduled input %s", kind)
+		}
+	}
+	if DeliveryTurnFilter(nil) != nil || DeliveryTurnFilter(testFeishuThreadAnchor()) != nil {
+		t.Fatal("changed private or topic mirrors")
 	}
 }
 

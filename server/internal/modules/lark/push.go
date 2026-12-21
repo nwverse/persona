@@ -247,8 +247,11 @@ type mirrorSend struct {
 }
 
 // The hub lists the paired DM alongside the groups. An explicit group target never selects the DM.
-func mirrorGroupAllowed(st FeishuStatus, chat assistantwire.FeishuChatID) bool {
-	return st.Ready && chat != "" && chat != st.OwnerChatID && slices.Contains(st.Chats, string(chat))
+func mirrorGroupAllowed(st FeishuStatus, to assistantwire.LarkMirror) bool {
+	chat := string(to.ThreadChatID)
+	// With an older status, a new top-level post needs positive group evidence.
+	known := to.ThreadID != "" || st.OwnerChatID != "" || st.HomeChat == chat || st.TopicTodoModes[chat].Valid() || st.TopicSpaces[chat] != ""
+	return !to.Main && st.Ready && known && chat != "" && to.ThreadChatID != st.OwnerChatID && slices.Contains(st.Chats, chat)
 }
 
 // postMirror sends each card with a stable key. If the first fails temporarily, the same cards go again
@@ -265,7 +268,7 @@ func (s core) postMirror(ctx context.Context, m mirrorSend, attempt int) {
 	replyTo := ""
 	if group {
 		st, err := s.feishuStatusKept(ctx)
-		if m.to.Main || err != nil || !mirrorGroupAllowed(st, m.to.ThreadChatID) {
+		if err != nil || !mirrorGroupAllowed(st, m.to) {
 			s.logf("bots: mirror to group %s unavailable (%v)", chatID, err)
 			return
 		}
@@ -390,7 +393,7 @@ func (s core) retryMirror(m mirrorSend, attempt int) {
 		}
 		f := st.Features
 		group := m.to.ThreadChatID != ""
-		if group && (m.to.Main || !mirrorGroupAllowed(st, m.to.ThreadChatID)) {
+		if group && !mirrorGroupAllowed(st, m.to) {
 			return
 		}
 		if !st.Ready || m.to.Main && !f.Sync || !m.to.Main && !group && !f.Pushes {

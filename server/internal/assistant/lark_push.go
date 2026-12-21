@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/feishutier"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
@@ -120,7 +121,7 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 	if !ok || sess.WokeByTask && !main || s.trackPolicy(ctx, spaceOf(sess)).Redact || s.transientRetryTurn(ctx, sess) {
 		return
 	}
-	asked, answer, turn, ok := s.channelLastTurnOf(ctx, machine, session)
+	asked, answer, turn, ok := channelpace.LastTurnMatching(ctx, channelPorts{s}, machine, session, schedule.DeliveryTurnFilter(delivery))
 	if !ok || strings.Contains(asked, "title=\"飞书机器人\"") { // i18n-ignore: matches the stored prompt context tag
 		return
 	}

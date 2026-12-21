@@ -43,6 +43,7 @@ func TestGroupMirrorContinuations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeHub()
 			st := readyPushStatus()
+			st.OwnerChatID = "oc_private"
 			st.Chats = []string{"oc_group"}
 			f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) { return st, nil })
 			n := 0
@@ -115,6 +116,7 @@ func TestGroupMirrorRetry(t *testing.T) {
 			failed := false
 			f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
 				st := readyPushStatus()
+				st.OwnerChatID = "oc_private"
 				st.Features.Pushes = false
 				st.Ready = !(failed && tc.offline)
 				if !failed || !tc.revoked {
@@ -147,6 +149,26 @@ func TestGroupMirrorRetry(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGroupMirrorLegacyStatus(t *testing.T) {
+	st := readyPushStatus()
+	st.Chats = []string{"oc_private", "oc_group"}
+	to := groupMirror()
+	to.ThreadChatID = "oc_private"
+	if mirrorGroupAllowed(st, to) {
+		t.Fatal("an unidentified private chat must not receive a top-level group post")
+	}
+	to.ThreadChatID = "oc_group"
+	st.HomeChat = "oc_group"
+	if !mirrorGroupAllowed(st, to) {
+		t.Fatal("the opted-in home group is known even on older hubs")
+	}
+	st.HomeChat = ""
+	to.ThreadID = "om_known"
+	if !mirrorGroupAllowed(st, to) {
+		t.Fatal("legacy status must still support existing topic delivery")
 	}
 }
 
