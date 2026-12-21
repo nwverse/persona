@@ -25,6 +25,10 @@ func TestAgentState(t *testing.T) {
 		{proto.Session{Status: proto.StatusIdle, UpdatedAt: now}, time.Time{}, proto.StateIdle},
 		{proto.Session{Status: proto.StatusOffline}, time.Time{}, proto.StateOffline},
 		{proto.Session{Status: proto.StatusUnknown}, time.Time{}, proto.StateUnknown},
+		{proto.Session{Status: proto.StatusInterrupted}, time.Time{}, proto.StateOffline},
+		{proto.Session{Status: proto.StatusInterrupted, PendingInteractions: 1}, time.Time{}, proto.StateNeedsYou},
+		{proto.Session{Status: proto.StatusInterrupted, Subagents: []proto.Subagent{{Running: true}}}, time.Time{}, proto.StateWorking},
+		{proto.Session{Status: proto.StatusInterrupted, Starting: true}, time.Time{}, proto.StateWorking},
 	}
 	for i, c := range cases {
 		if got := fleetstate.AgentState(c.s, c.seen); got != c.want {

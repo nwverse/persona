@@ -7785,7 +7785,9 @@ test('desktop close R16 hardening: close-only evidence, reverse confirmAskLive r
         cardHistory.slice(n0).some(c => JSON.stringify(c).includes(cmd)) &&
         (node.last('runtime.sessions')?.sessions || []).some(s => s.session_id === sid1 && s.status === 'blocked' && s.updated_at === stA.updated))
       await runtime.listNow()
-      const cardId = cardHistory.slice(n0).find(c => JSON.stringify(c).includes(cmd)).id
+      // A list refresh can withdraw and reissue the same question. Force
+      // close must confirm the current card, not an earlier id for the command.
+      const cardId = cardHistory.slice(n0).findLast(c => JSON.stringify(c).includes(cmd)).id
       let getConvN = 0, entered, release
       const ready = new Promise(r => { entered = r })
       const gate = new Promise(r => { release = r })

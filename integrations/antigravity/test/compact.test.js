@@ -475,9 +475,21 @@ for (const params of [{ text: '/compact' }, { text: '/compact keep decisions', c
     assert.deepEqual(node.all('session.compaction.settled'), [{ session_id: SESSION }])
     assert.equal(row().turn_error, undefined)
     await until('next turn completion', () => readFileSync(marker, 'utf8').includes(':'))
-    assert.match(readFileSync(epoch, 'utf8').trim(), /^[a-f0-9]{8}$/)
+    // An equivalent handoff restores the original unprojected history.
+    // A divergent handoff rotates it. The durable epoch must agree with
+    // the published history in either ordering, even after a second read.
     const page = await node.peer.call('session.items', { session_id: SESSION, limit: 20 })
-    assert.equal(page.items.filter(item => item.role === 'user' && item.text === 'next').length, 1)
+    const persisted = readFileSync(epoch, 'utf8').trim()
+    const projected = page.history.split(':projected:')
+    if (projected.length === 2) assert.match(projected[1], /^[a-f0-9]{8}$/)
+    else assert.equal(projected.length, 1)
+    assert.equal(persisted, projected[1] ?? '')
+    const reread = await node.peer.call('session.items', { session_id: SESSION, limit: 20 })
+    assert.equal(reread.history, page.history)
+    for (const { items } of [page, reread]) {
+      assert.equal(items.filter(item => item.role === 'user' && item.text === 'next').length, 1)
+      assert.equal(items.filter(item => item.text === 'Noted.').length, 1)
+    }
     assert.equal(page.items.some(item => item.text === '已中断'), false) // i18n-ignore
   })
 }
