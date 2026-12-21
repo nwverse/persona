@@ -19,6 +19,9 @@ func EntryPointOf(d launch.LaunchDraft) launch.EntryPoint {
 // EntryPointNamed parses a known entry point name for routing classification. It returns the zero value when the
 // name is empty or invalid; the caller then fails safe to interactive main work.
 func EntryPointNamed(name string) launch.EntryPoint {
-	ep, _ := kitoutcome.Unpack(launch.ParseEntryPoint(name))
+	ep, fail := kitoutcome.Unpack(launch.ParseEntryPoint(name))
+	if fail != nil {
+		return ep // a failed parse carries the documented zero entry point
+	}
 	return ep
 }
