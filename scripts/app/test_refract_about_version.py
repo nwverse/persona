@@ -116,6 +116,22 @@ class ProductionExclusionTests(unittest.TestCase):
                 self.assertEqual(result, 0, stderr)
                 self.assertIn("PASSED", stdout)
 
+    def test_raw_strings_with_trailing_quotes_and_nested_interpolation_braces_cannot_hide_pilot_references(self):
+        for source in (
+            'val note = """hello "world"""" + AboutVersionModel.toString()\n',
+            'val note = """hello "world""""" + AboutVersionSnapshot.toString()\n',
+            'val label = "${run { 1 }; AboutVersionModel}"\n',
+            'val label = "${items.map { it }.joinToString() + generated.AboutVersionRow}"\n',
+        ):
+            with self.subTest(source=source):
+                result, stdout, stderr = self.check_source("main", source)
+                self.assertEqual(result, 1, stdout)
+                self.assertIn("src/main/kotlin/Host.kt", stderr)
+                self.assertNotIn("PASSED", stdout)
+        result, stdout, stderr = self.check_source("main", 'val note = """AboutVersionModel "quoted""""\n')
+        self.assertEqual(result, 0, stderr)
+        self.assertIn("PASSED", stdout)
+
 
 class ProcessDiagnosticTests(unittest.TestCase):
     def test_text_and_raw_bytes_use_the_same_failure_reporter(self):
