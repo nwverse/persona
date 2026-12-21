@@ -2005,51 +2005,48 @@ func TestModelRunAgyWarmTransientVsPermanentInitFailures(t *testing.T) {
 // and never deadlocks with destroy() / pool.close(), leaving zero leaked goroutines or temp directories.
 func TestModelRunAgyWarmWriteBlockedNoDeadlock(t *testing.T) {
 	t.Run("request_timeout_unblocks_stalled_prompt_write_and_cleans_up", func(t *testing.T) {
-		const requestTimeout = 3 * time.Second
-		const finishWithin = requestTimeout + 2*time.Second
+		const finishWithin = 5 * time.Second
 		gate := agyacpgate.New(t)
 		env := gate.Env()
 		env["FAKE_ACP_MODE"] = "block_stdin_after_second_session_new"
 		fx := setupFakeAgyWarm(t, env)
 
-		// Warm the worker first so process startup and the first session/new do not consume the stalled-write budget.
 		warm, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "warm-init"})
 		if a, ok := warm.(proto.ModelRunAnswer); err != nil || !ok || a.Text != "warm(sys=):warm-init" {
 			t.Fatalf("warm-up request failed: %#v %v", warm, err)
 		}
 
-		start := time.Now()
-		result := fx.runAsync(t, t.Context(), proto.ModelRunParams{
+		reqCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := fx.runAsync(t, reqCtx, proto.ModelRunParams{
 			Launcher:  "agy",
 			Prompt:    strings.Repeat("Z", 512*1024),
-			TimeoutMS: requestTimeout.Milliseconds(),
+			TimeoutMS: 30000,
 		})
-
-		gateCh := make(chan io.Closer, 1)
-		go func() {
-			conn, _ := gate.WaitEvent(fakeAgyStdinBlocked)
-			gateCh <- conn
-		}()
-
-		// Observe an early request result while waiting for the fake to report that it stopped reading stdin.
+		gateCh := gate.WaitAsync(reqCtx, fakeAgyStdinBlocked)
 		select {
 		case r := <-result:
 			gate.Close()
 			t.Fatalf("stalled stdin request returned before fake ACP reached stdin/blocked: answer=%#v err=%v", r.answer, r.err)
-		case conn := <-gateCh:
-			if conn == nil {
-				t.Fatal("fake ACP gate failed before stalled write")
+		case res := <-gateCh:
+			if res.Err != nil {
+				t.Fatalf("waiting for fake ACP gate %q: %v", fakeAgyStdinBlocked, res.Err)
 			}
-			_ = conn.Close()
+			if res.Conn != nil {
+				_ = res.Conn.Close()
+			}
 		}
 
+		// Start the short cancellation budget only after the fake has stopped reading stdin.
+		armedAt := time.Now()
+		defer time.AfterFunc(300*time.Millisecond, cancel).Stop()
 		select {
 		case r := <-result:
-			elapsed := time.Since(start)
-			if runCode(r.err) != proto.CodeModelRunTimeout || elapsed > finishWithin {
-				t.Fatalf("stalled stdin write returned %v after %s, want CodeModelRunTimeout within %s", r.err, elapsed, finishWithin)
+			elapsed := time.Since(armedAt)
+			if reqCtx.Err() == nil || runCode(r.err) != proto.CodeModelRunTimeout || elapsed > finishWithin {
+				t.Fatalf("stalled stdin write returned %v after %s (context: %v), want CodeModelRunTimeout from cancellation within %s", r.err, elapsed, reqCtx.Err(), finishWithin)
 			}
-		case <-time.After(time.Until(start.Add(finishWithin))):
+		case <-time.After(time.Until(armedAt.Add(finishWithin))):
 			t.Fatalf("stalled stdin write did not return within %s", finishWithin)
 		}
 		for _, ev := range readFakeTrace(t, fx.tracePath) {

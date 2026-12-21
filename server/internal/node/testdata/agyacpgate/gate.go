@@ -4,6 +4,7 @@
 package agyacpgate
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
 	"io"
@@ -40,16 +41,38 @@ func (g *Gate) Env() map[string]string {
 // Wait accepts connections until the expected event arrives. The caller closes the returned connection.
 func (g *Gate) Wait(t testing.TB, event string) *net.TCPConn {
 	t.Helper()
-	conn, err := g.WaitEvent(event)
+	conn, err := g.waitEvent(event)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("waiting for fake ACP gate %q: %v", event, err)
 	}
 	return conn
 }
 
-// WaitEvent is the non-fatal form of Wait for tests that must observe another
-// result while waiting for a child process to become ready.
-func (g *Gate) WaitEvent(event string) (*net.TCPConn, error) {
+// Result preserves both the concrete gate connection and the wait error.
+type Result struct {
+	Conn *net.TCPConn
+	Err  error
+}
+
+// WaitAsync lets the test observe another result while waiting for the gate.
+// The receiver owns Conn; if ctx is canceled before delivery, WaitAsync closes it.
+// Call Close when abandoning the wait to interrupt the listener.
+func (g *Gate) WaitAsync(ctx context.Context, event string) <-chan Result {
+	result := make(chan Result)
+	go func() {
+		conn, err := g.waitEvent(event)
+		select {
+		case result <- Result{Conn: conn, Err: err}:
+		case <-ctx.Done():
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
+	}()
+	return result
+}
+
+func (g *Gate) waitEvent(event string) (*net.TCPConn, error) {
 	deadline := time.Now().Add(30 * time.Second)
 	if err := g.listener.SetDeadline(deadline); err != nil {
 		return nil, err
@@ -59,7 +82,7 @@ func (g *Gate) WaitEvent(event string) (*net.TCPConn, error) {
 	for {
 		conn, err := g.listener.AcceptTCP()
 		if err != nil {
-			return nil, fmt.Errorf("waiting for fake ACP gate %q: %w", event, err)
+			return nil, err
 		}
 		readDeadline := time.Now().Add(time.Second)
 		if deadline.Before(readDeadline) {
@@ -73,7 +96,7 @@ func (g *Gate) WaitEvent(event string) (*net.TCPConn, error) {
 	}
 }
 
-// Close stops a concurrent WaitEvent call.
+// Close interrupts a wait on the listener.
 func (g *Gate) Close() {
 	_ = g.listener.Close()
 }
