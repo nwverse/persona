@@ -71,9 +71,9 @@ test('Wave 92: Done can scroll a full gap clear of the fade without moving Needs
   assert.equal(vp('fine'), 4);
   assert.equal(vp('spaceXl'), 24);
   assert.ok(vp('gap') >= 8);
-  assert.match(strip, /Scroll\(\) \{[^]*?Row\(\{space:8\}\)[^]*?ForEach\(\['needs','progress','verify','parked','review','done'\]/);
+  assert.match(strip, /Scroll\(\) \{[^]*?Row\(\{space:6\}\)[^]*?ForEach\(\['needs','progress','verify','parked','review','done'\]/);
   assert.match(strip, /if \(bucket==='needs' \|\| bucket==='progress' \|\|/);
-  assert.match(strip, /\.constraintSize\(\{minHeight:32\}\)\.flexShrink\(0\)\.padding\(\{left:11,right:9,top:5,bottom:5\}\)/);
+  assert.match(strip, /\.constraintSize\(\{minHeight:32\}\)\.flexShrink\(0\)\.padding\(\{left:9,right:7,top:5,bottom:5\}\)/);
   assert.doesNotMatch(strip.slice(strip.indexOf('Text(this.trayLabel(bucket))'), strip.indexOf('.constraintSize({minHeight:32})')), /\.(?:width|maxLines|textOverflow|clip)\(/);
   assert.match(strip, /\.responseRegion\(\{x:0,y:-6,width:'100%',height:44\}\)\.accessibilitySelected/);
   assert.match(strip, /this\.openTray\(bucket\); \}\)\.id\('chat\.tasks\.'\+bucket\)/);
@@ -268,7 +268,7 @@ test('Wave 92: a retained strip only dispatches its rendered summary snapshot', 
 test('Wave 92: a summary confirmation cannot act on a replaced view', () => {
   const calls = [], dialogs = [];
   const spec = { id: 'sort', confirm: 'Sort?' };
-  const { host, renderTray, strips } = harness({
+  const { host, renderTray, strips, keys } = harness({
     allActionSlots: () => [{ key: 'tools', action: spec, page: 'main' }],
     async performPageAction(...args) { calls.push(args); }
   });
@@ -277,14 +277,25 @@ test('Wave 92: a summary confirmation cannot act on a replaced view', () => {
   host.summaryProgressView = () => ({ ...current });
   host.getUIContext = () => ({ showAlertDialog: dialog => dialogs.push(dialog) });
   renderTray();
+  const initialKey = keys.at(-1);
+  const initialView = strips[0].view;
+  renderTray();
+  assert.equal(keys.at(-1), initialKey, 'an unchanged summary snapshot keeps the same ForEach key');
+  assert.equal(strips.at(-1).view, initialView, 'an unchanged summary snapshot retains its mounted item');
   strips[0].onTriggerAction(spec);
   current = { ...current, view: {} };
   renderTray();
+  const replacedKey = keys.at(-1);
+  assert.notEqual(replacedKey, initialKey, 'a replaced summary view remounts with a new ForEach key');
+  assert.equal(strips.at(-1).view.view, current.view, 'the remounted strip receives the new summary view');
   dialogs[0].secondaryButton.action();
   assert.deepEqual(calls, []);
   strips.at(-1).onTriggerAction(spec);
   dialogs[1].secondaryButton.action();
   assert.deepEqual(calls, [['tools', 'sort', 'main', true]]);
+  current = { ...current, version: 2 };
+  renderTray();
+  assert.notEqual(keys.at(-1), replacedKey, 'a bumped summary version remounts with a new ForEach key');
 });
 
 function imageCacheType(image) {

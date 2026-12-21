@@ -2293,12 +2293,12 @@ export struct AssistantCards {
       },(request:Decision) => this.trayScope() + ':' + request.id + ':' + request.revision + ':' + (request.status === 'resolved' ? 'resolved' : 'active') + ':' + fastTextHash(request.raw))
       Stack({ alignContent: Alignment.End }) {
         Scroll() {
-          // Keep the leading inset and reserve a full gap beyond the trailing fade.
-          Row({space:8}) {
+          // Keep the leading inset and reserve a full gap beyond the trailing fade; compact pill spacing so en-US buckets fit without clipping.
+          Row({space:6}) {
             if (this.decisionPager && this.decisionIds.length) this.decisionEntry()
             ForEach(['needs','progress','verify','parked','review','done'],(bucket:string) => {
               if (bucket==='needs' || bucket==='progress' || this.trayBucket===bucket && this.trayOpen || this.trayRows.some((r:TaskTrayRow) => r.bucket===bucket)) Button({type:ButtonType.Capsule}) {
-                Row({space:6}) {
+                Row({space:4}) {
                   Circle()
                     .width(7.5)
                     .height(7.5)
@@ -2318,14 +2318,14 @@ export struct AssistantCards {
                     .fontFeature(Tokens.tabularNumerals)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayCount(bucket) > 0 ? trayColor(bucket) : Colors.secondary)
-                    .padding({left:6,right:6,top:1,bottom:1}).borderRadius(Tokens.radiusCapsule)
+                    .padding({left:5,right:5,top:1,bottom:1}).borderRadius(Tokens.radiusCapsule)
                     .backgroundColor(this.trayOpen && this.trayBucket===bucket
                       ? Colors.onActionWash
                       : this.trayCount(bucket) > 0 && bucket === 'needs'
                         ? Colors.accentWell
                         : Colors.pressOverlay)
                 }
-              }.constraintSize({minHeight:32}).flexShrink(0).padding({left:11,right:9,top:5,bottom:5})
+              }.constraintSize({minHeight:32}).flexShrink(0).padding({left:9,right:7,top:5,bottom:5})
                 .backgroundColor(this.trayOpen && this.trayBucket===bucket ? Colors.action : (Colors.styleCard || Colors.sheetBackground))
                 .border({
                   width: PhoneStyle.surfaceEdgeWidth(0.5),

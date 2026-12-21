@@ -93,8 +93,11 @@ export function harness(presentation = null) {
   const taskBoard = component(board, ['taskBoard', 'boardBucketsOrder', 'boardSectionTitle'], ui);
   const tray = component(panel, ['trayList', 'trayEmptyText', 'taskRow', 'trayDetail', 'rowNote',
     'isTrayRowExpandableInPlace', 'trayTodoExpanded', 'todoIsDecisionInteractive', 'todoHasNeedsUserDecision',
-    'trayTodoDecisionBody', 'decisionReceipt', 'decisionRoundSuffix', 'summaryStrip'], ui);
-  Object.assign(tray, { decisionVisualEvidenceSection() {}, decisionInlineImagesSection() {} });
+    'trayTodoDecisionBody', 'decisionReceipt', 'decisionRoundSuffix', 'summarySnapshotKey', 'summaryStrip'], ui);
+  Object.assign(tray, {
+    summaryViewIds: new WeakMap(), nextSummaryViewId: 1,
+    decisionVisualEvidenceSection() {}, decisionInlineImagesSection() {}
+  });
   const host = component(cards, ['renderTrayPanel', 'renderTaskBoard', 'boardCloseButton', 'boardRowButton',
     'openBoardRow', 'trayRowButton', 'activateTray', 'visibleTrayRows', 'runningFoldedResult', 'needsTimeInfo',
     'blockedChoiceFor', 'blockedControlsFor', 'resendBlockedDecision', 'blockedButtons', 'todoFixedResponses', 'decisionButtons',
@@ -122,9 +125,12 @@ export function harness(presentation = null) {
     buttons.clear();
     host.renderTaskBoard(); taskBoard.environment = {}; taskBoard.taskBoard();
   }
+  let lastTrayWasSummary = false;
   function renderTray() {
     list = trayList;
-    if (host.trayBucket === 'summary') list.clear();
+    const isSummary = host.trayBucket === 'summary';
+    if (isSummary !== lastTrayWasSummary) list.clear();
+    lastTrayWasSummary = isSummary;
     buttons.clear();
     host.renderTrayPanel(); tray.environment = {}; tray.trayList();
   }

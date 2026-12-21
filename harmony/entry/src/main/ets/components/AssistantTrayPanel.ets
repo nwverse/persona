@@ -940,6 +940,8 @@ export struct AssistantTrayPanel {
   @Param bucketCount: number = 0;
   @Param bucketLabel: string = '';
   @Local environment: NativeEnvironment = nativeEnvironment;
+  private readonly summaryViewIds: WeakMap<Object, number> = new WeakMap<Object, number>();
+  private nextSummaryViewId: number = 1;
 
   @Event trayIsCurrent: (owner: string) => boolean = (): boolean => false;
   @Event onContentHeight: (height: number) => void = (): void => {};
@@ -1591,6 +1593,22 @@ export struct AssistantTrayPanel {
       .onAreaChange((_before:Area,area:Area) => this.alignOpenedTrayPlan(entry,area))
   }
 
+  private summarySnapshotKey(summaryView: PinnedProgressView, owner: string): string {
+    const viewRef = summaryView.view as Object | undefined;
+    let refId = 0;
+    if (viewRef && typeof viewRef === 'object') {
+      const existing = this.summaryViewIds.get(viewRef);
+      if (existing !== undefined) {
+        refId = existing;
+      } else {
+        refId = this.nextSummaryViewId++;
+        this.summaryViewIds.set(viewRef, refId);
+      }
+    }
+    return owner + '\u0000' + summaryView.id + '\u0000' + summaryView.conversation + '\u0000' +
+      String(summaryView.version) + '\u0000' + String(refId);
+  }
+
   @Builder summaryStrip(summaryView: PinnedProgressView, owner: string) {
     PinnedProgressActionStrip({
       view: summaryView,
@@ -1652,7 +1670,9 @@ export struct AssistantTrayPanel {
                     .padding({ left: 12, right: 12, top: 2 })
                     .id('action-tray.summary-status')
                 }
-                this.summaryStrip(this.summaryProgressView()!, this.trayOwner)
+                ForEach([this.summaryProgressView()!], (summaryView: PinnedProgressView) => {
+                  this.summaryStrip(summaryView, this.trayOwner)
+                }, (summaryView: PinnedProgressView): string => this.summarySnapshotKey(summaryView, this.trayOwner))
                 AssistantViewCard({
                   model: this.model,
                   feed: this.feed,
