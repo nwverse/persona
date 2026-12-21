@@ -2047,7 +2047,8 @@ func (s *Service) confirmOutboundOrErr(ctx context.Context, machine, self, targe
 }
 func (s *Service) confirmCrossSpaceMutation(ctx context.Context, self string, target proto.Session, tool, text, summary string, args json.RawMessage, nothing string) error {
 	callerSpace, known := s.selfSpace(ctx, self)
-	if spaceOf(target) == callerSpace && (known || tool != "conversation_send" || !s.isMain(ctx, target.SessionID)) {
+	mainRelay := callerSpace != "" && tool == "conversation_send" && s.isMain(ctx, target.SessionID)
+	if known && !mainRelay && spaceOf(target) == callerSpace {
 		return nil
 	}
 	return s.confirmOutboundOrErr(ctx, "", self, target.MachineID, target.SessionID, tool, text, summary, args, nothing)

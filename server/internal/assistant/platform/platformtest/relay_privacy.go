@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -16,6 +17,7 @@ const relayText = "Placeholder ID TEST-0001"
 
 func RelayTracks() []db.Track {
 	return []db.Track{
+		{Slug: "other-plain", Template: "space"},
 		{Slug: "confirm", Template: "space", ConfigOverride: []byte(`{"usage":[{"scene":"hand_off","category":"*","rule":"confirm"}]}`)},
 		{Slug: "redact", Template: "space", ConfigOverride: []byte(`{"usage":[{"scene":"lock_screen","category":"*","rule":"redact"}]}`)},
 		{Slug: "restricted", Template: "space", ConfigOverride: []byte(`{"usage":[{"scene":"elsewhere","category":"*","rule":"minimal"}]}`)},
@@ -27,18 +29,78 @@ func RelayConversations() []proto.Session {
 	add := func(id, space string) {
 		rows = append(rows, proto.Session{SessionID: id, MachineID: "qa-machine", Space: space, Assistant: true, Status: proto.StatusIdle})
 	}
-	for _, id := range []string{"qa-main", "other", "outward", "private", "guest", "noted"} {
+	for _, id := range []string{"qa-main", "other", "outward", "private", "guest", "noted", "noted-restricted", "noted-plain", "main-segment"} {
 		add(id, "")
 	}
-	for _, id := range []string{"qa-plain-1", "peer", "outward-source", "private-source", "guest-source"} {
+	for _, id := range []string{"qa-plain-1", "peer", "outward-source", "private-source", "guest-source", "noted-health-source", "noted-plain-source", "noted-restricted-source"} {
 		add(id, "qa-plain")
 	}
 	add("qa-health-1", "health")
+	add("other_plain", "other-plain")
+	for _, space := range []string{"", "qa-plain"} {
+		suffix := ""
+		if space != "" {
+			suffix = "-source"
+			add("agent-source", space)
+			rows[len(rows)-1].Assistant = false
+			add("foreign-source", space)
+			rows[len(rows)-1].Manager = "other-manager"
+		}
+		add("deleted"+suffix, space)
+		rows[len(rows)-1].SetDeleted(true)
+		add("hidden"+suffix, space)
+		rows[len(rows)-1].SetHiddenByDirectory(true)
+	}
 	for _, slug := range []string{"confirm", "redact", "restricted", "unregistered"} {
 		add(slug, slug)
 	}
 	return append(rows, proto.Session{MachineID: "qa-machine", SessionID: "agent"},
 		proto.Session{MachineID: "qa-machine", SessionID: "foreign", Assistant: true, Manager: "other-manager"})
+}
+
+func RelayAgents() []proto.Session {
+	return []proto.Session{
+		{SessionID: "child-plain", MachineID: "box", Cwd: "/work/research", Status: proto.StatusIdle, IsSubagent: true},
+		{SessionID: "child-health", MachineID: "box", Cwd: "/work/health-sub", Status: proto.StatusIdle, IsSubagent: true},
+		{SessionID: "stranger-agent", MachineID: "box", Cwd: "/code/app", Status: proto.StatusIdle},
+		{SessionID: "qa-main", MachineID: "box", Assistant: true, Status: proto.StatusIdle},
+	}
+}
+
+func RegisterRelayReaders(t *testing.T, ctx context.Context, guest func(context.Context, string, string, []string) error,
+	origin func(context.Context, string, string, string, string, string), outward string) {
+	t.Helper()
+	for _, id := range []string{"guest", "guest-source"} {
+		if err := guest(ctx, "qa-machine", id, []string{"kb_read"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"outward", "outward-source"} {
+		origin(ctx, "qa-machine", id, outward, "", "")
+	}
+}
+
+func RelayNotes() []db.ConversationSpace {
+	return []db.ConversationSpace{
+		{MachineID: "qa-machine", SessionID: "noted", Space: "health"},
+		{MachineID: "qa-machine", SessionID: "noted-restricted", Space: "restricted"},
+		{MachineID: "qa-machine", SessionID: "noted-plain", Space: "other-plain"},
+		{MachineID: "qa-machine", SessionID: "noted-health-source", Space: "health"},
+		{MachineID: "qa-machine", SessionID: "noted-restricted-source", Space: "restricted"},
+		{MachineID: "qa-machine", SessionID: "noted-plain-source", Space: "other-plain"},
+	}
+}
+
+func RelayLogicalIndex() map[[2]string]*db.LogicalConversation {
+	return map[[2]string]*db.LogicalConversation{
+		{"qa-machine", "qa-main"}: {
+			MachineID: "qa-machine", SessionID: "qa-main", Epoch: 2,
+			Segments: []logwire.Segment{
+				{ID: "first", Ordinal: 1, MachineID: "qa-machine", SessionID: "qa-main", State: "retired"},
+				{ID: "second", Ordinal: 2, MachineID: "qa-machine", SessionID: "main-segment", State: "active"},
+			},
+		},
+	}
 }
 
 // OutboundChecks exercises the real conversation tool and the gate behind its destination lookup.
@@ -93,6 +155,18 @@ func (c OutboundChecks) CheckDescendant(t *testing.T, ctx context.Context) {
 		if err != nil || !ok || outcome != "" {
 			t.Fatalf("%s to own custody descendant got ok=%v outcome=%q err=%v", tool, ok, outcome, err)
 		}
+	}
+}
+
+func (c OutboundChecks) CheckLocalTask(t *testing.T, ctx context.Context,
+	confirm func(context.Context, string, string, string, string, string, json.RawMessage) (bool, string, error),
+	add func(context.Context, string, string, []string, string, string) error) {
+	t.Helper()
+	if ok, _, err := confirm(ctx, "qa-machine", "qa-main", "task_create", "Local task", "summary", nil); err != nil || !ok {
+		t.Fatalf("local task: allowed=%v err=%v", ok, err)
+	}
+	if err := add(ctx, db.InfoCategoryConversation, "qa-main", []string{"legal_id"}, db.InfoCategoryByUser, ""); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -156,8 +230,31 @@ func (c OutboundChecks) CheckRelays(t *testing.T, ctx context.Context) {
 	for _, from := range []string{"qa-health-1", "confirm", "redact", "restricted", "unregistered", "missing-source", "guest-source", "outward-source"} {
 		c.checkMutation(t, ctx, "from_"+from, from, main, main, send)
 	}
-	for _, to := range []string{"missing", "agent", "foreign", "outward", "guest", "noted", "qa-health-1"} {
+	for _, kind := range []string{"foreign", "agent", "deleted", "hidden", "noted-health", "noted-restricted", "noted-plain"} {
+		c.checkMutation(t, ctx, "from_"+strings.ReplaceAll(kind, "-", "_"), kind+"-source", main, main, send)
+	}
+	for _, to := range []string{"missing", "agent", "foreign", "outward", "guest", "noted", "qa-health-1",
+		"deleted", "hidden", "restricted", "other_plain", "noted-restricted", "noted-plain"} {
 		c.checkMutation(t, ctx, "to_"+to, source, to, to, send)
+	}
+	c.checkTarget(t, ctx, "to_wrong_machine", source, proto.Session{MachineID: "box", SessionID: main, Assistant: true}, main, send)
+	c.checkTarget(t, ctx, "same_space_stale_main", source, proto.Session{MachineID: "qa-machine", SessionID: "peer", Space: "qa-plain", Assistant: true}, "peer", send)
+	c.checkMutation(t, ctx, "unknown_to_other", "missing-source", "other", main, send)
+	c.checkMutation(t, ctx, "unknown_rename", "missing-source", main, main, "conversation_rename")
+	for _, id := range []string{"noted-restricted", "other_plain"} {
+		t.Run("quiet_to_"+id, func(t *testing.T) {
+			c.Main(t, id)
+			raw, _ := json.Marshal(map[string]any{"id": id, "text": relayText, "wake": false})
+			done := make(chan error, 1)
+			go func() {
+				_, err := c.Send(ctx, source, raw)
+				done <- err
+			}()
+			c.answer(t, ctx, source, send, false)
+			if err := <-done; err == nil || !strings.Contains(err.Error(), "declined") || c.Kept(id, source, relayText) {
+				t.Fatalf("unexpected delivery result for %s: %v", id, err)
+			}
+		})
 	}
 	c.checkMutation(t, ctx, "unconfigured", source, main, "", send)
 	c.checkMutation(t, ctx, "from_main", main, source, main, send)
@@ -166,7 +263,14 @@ func (c OutboundChecks) CheckRelays(t *testing.T, ctx context.Context) {
 	}
 }
 
-func (c OutboundChecks) CheckPrivate(t *testing.T, ctx context.Context) {
+func (c OutboundChecks) CheckPrivate(t *testing.T, ctx context.Context, sent func(string, string), started func(string, string, bool, bool), active func(string, string) bool) {
+	for _, id := range []string{"private", "private-source"} {
+		sent("qa-machine", id)
+		started("qa-machine", id, true, false)
+		if !active("qa-machine", id) {
+			t.Fatal("private turn did not start")
+		}
+	}
 	c.checkMutation(t, ctx, "private_source", "private-source", "qa-main", "qa-main", "conversation_send")
 	c.checkMutation(t, ctx, "private_main", "qa-plain-1", "private", "private", "conversation_send")
 }
@@ -176,12 +280,16 @@ func (c OutboundChecks) CheckOutwardContext(t *testing.T, ctx context.Context) {
 }
 
 func (c OutboundChecks) checkMutation(t *testing.T, ctx context.Context, name, from, to, configured, tool string) {
+	target := proto.Session{MachineID: "qa-machine", SessionID: to, Assistant: true}
+	if to == "qa-plain-1" {
+		target.Space = "qa-plain"
+	}
+	c.checkTarget(t, ctx, name, from, target, configured, tool)
+}
+
+func (c OutboundChecks) checkTarget(t *testing.T, ctx context.Context, name, from string, target proto.Session, configured, tool string) {
 	t.Run(name, func(t *testing.T) {
 		c.Main(t, configured)
-		target := proto.Session{MachineID: "qa-machine", SessionID: to, Assistant: true}
-		if to == "qa-plain-1" {
-			target.Space = "qa-plain"
-		}
 		done := make(chan error, 1)
 		go func() { done <- c.Mutate(ctx, from, target, tool, relayText, "summary", nil, "nothing changed") }()
 		c.answer(t, ctx, from, tool, false)
@@ -189,4 +297,22 @@ func (c OutboundChecks) checkMutation(t *testing.T, ctx context.Context, name, f
 			t.Fatalf("expected the owner decline, got %v", err)
 		}
 	})
+}
+
+func (c OutboundChecks) CheckSegment(t *testing.T, ctx context.Context, root func(context.Context, string) string) {
+	if root(ctx, "main-segment") != "qa-main" {
+		t.Fatal("fixture must resolve the physical segment to main")
+	}
+	c.checkMutation(t, ctx, "to_main_physical_segment", "qa-plain-1", "main-segment", "qa-main", "conversation_send")
+}
+
+func (c OutboundChecks) CheckUnavailableTodos(t *testing.T, ctx context.Context, load func(context.Context) error) {
+	if load(ctx) == nil {
+		t.Fatal("expected the task inventory to be unavailable")
+	}
+	c.checkMutation(t, ctx, "todos_unavailable", "qa-plain-1", "qa-main", "qa-main", "conversation_send")
+}
+
+func (c OutboundChecks) CheckStaleSource(t *testing.T, ctx context.Context) {
+	c.checkMutation(t, ctx, "from_stale_space", "qa-health-1", "qa-main", "qa-main", "conversation_send")
 }

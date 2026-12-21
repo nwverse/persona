@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -27,11 +28,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	s.trackReg.mu.Unlock()
 	s.tracksChanged()
 	f.setSessions("qa-machine", platformtest.RelayConversations()...)
-	f.setSessions("box",
-		proto.Session{SessionID: "child-plain", MachineID: "box", Cwd: "/tmp/research", Status: proto.StatusIdle, IsSubagent: true},
-		proto.Session{SessionID: "child-health", MachineID: "box", Cwd: "/tmp/health-sub", Status: proto.StatusIdle, IsSubagent: true},
-		proto.Session{SessionID: "stranger-agent", MachineID: "box", Cwd: "/code/app", Status: proto.StatusIdle},
-	)
+	f.setSessions("box", platformtest.RelayAgents()...)
 	s.recordSubagentLink("box", "child-plain", "qa-machine", "qa-plain-1", proto.SubagentOriginA2A)
 	s.recordSubagentLink("box", "child-health", "qa-machine", "qa-health-1", proto.SubagentOriginA2A)
 
@@ -40,10 +37,15 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	f.infoTagFails = true
 	f.mu.Unlock()
 	checks := platformtest.OutboundChecks{
-		Confirm: s.confirmOutboundTo, Mutate: s.confirmCrossSpaceMutation, Send: s.toolConversationSend, Action: s.Action,
-		Pending: s.pendingQuestions, TagCalls: f.infoTagCalls, Await: func() (proto.Interaction, bool) { return awaitCard(s) },
-		Kept: func(to, from, text string) bool { return hasRelayFrom(s, to, from, text) },
-		Main: func(t *testing.T, id string) { setSettings(t, s, func(v *Settings) { v.Main = id }) },
+		Confirm:  s.confirmOutboundTo,
+		Mutate:   s.confirmCrossSpaceMutation,
+		Send:     s.toolConversationSend,
+		Action:   s.Action,
+		Pending:  s.pendingQuestions,
+		TagCalls: f.infoTagCalls,
+		Await:    func() (proto.Interaction, bool) { return awaitCard(s) },
+		Kept:     func(to, from, text string) bool { return hasRelayFrom(s, to, from, text) },
+		Main:     func(t *testing.T, id string) { setSettings(t, s, func(v *Settings) { v.Main = id }) },
 	}
 	checks.CheckTagTimeout(t, ctx)
 
@@ -53,41 +55,38 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	f.infoTag = `{"categories":["legal_id"]}`
 	f.mu.Unlock()
 	checks.CheckDescendant(t, ctx)
-	if ok, _, err := s.confirmOutbound(ctx, "qa-machine", "qa-main", "task_create", "Local task", "summary", nil); err != nil || !ok {
-		space, known := s.selfSpace(context.Background(), "qa-main")
-		t.Fatalf("local task: allowed=%v err=%v space=%q known=%v", ok, err, space, known)
-	}
-	if err := store.AddInfoCategories(ctx, db.InfoCategoryConversation, "qa-main", []string{"legal_id"}, db.InfoCategoryByUser, ""); err != nil {
-		t.Fatal(err)
-	}
+	checks.CheckLocalTask(t, ctx, s.confirmOutbound, store.AddInfoCategories)
 	for slug, want := range map[string]TrackPolicy{"confirm": {ConfirmOutbound: true}, "redact": {Redact: true}, "restricted": {DenyMainRead: true}} {
 		if got := s.trackPolicy(ctx, slug); got != want {
 			t.Fatalf("track %s has unexpected policy %+v", slug, got)
 		}
 	}
-	for _, id := range []string{"guest", "guest-source"} {
-		if err := s.guestSet(ctx, "qa-machine", id, []string{"kb_read"}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, id := range []string{"outward", "outward-source"} {
-		s.originSet(ctx, "qa-machine", id, OriginExtension, "", "")
-	}
-	s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "qa-machine", SessionID: "noted", Space: SpaceHealth}})
+	platformtest.RegisterRelayReaders(t, ctx, s.guestSet, s.originSet, OriginExtension)
+	s.noteConversationSpaces(ctx, platformtest.RelayNotes())
 	checks.CheckHandoffs(t, ctx)
 	checks.CheckRelays(t, ctx)
 	checks.CheckOutwardContext(t, withOutwardReader(ctx))
+	stale := callerSpaceSnapshot{machine: "qa-machine", session: "qa-health-1", known: true, row: proto.Session{Space: "qa-plain"}}
+	checks.CheckStaleSource(t, context.WithValue(ctx, callerSpaceSnapshotKey{}, stale))
 	t.Run("Just me", func(t *testing.T) {
 		needsRecordingModule(t)
-		for _, id := range []string{"private", "private-source"} {
-			s.justMeSent("qa-machine", id)
-			s.justMeStarted("qa-machine", id, true, false)
-			if !s.justMeNow("qa-machine", id) {
-				t.Fatal("private turn did not start")
-			}
-		}
-		checks.CheckPrivate(t, ctx)
+		checks.CheckPrivate(t, ctx, s.justMeSent, s.justMeStarted, s.justMeNow)
 	})
+	logical := struct {
+		*infoCategoryMemStore
+		ports.LogicalConversationStore
+	}{store, &memLogicalStore{Store: store, convs: platformtest.RelayLogicalIndex()}}
+	s.setStore(func() Store { return &logical })
+	checks.CheckSegment(t, ctx, s.logicalSessionRoot)
+	broken := struct {
+		*infoCategoryMemStore
+		todoStore
+	}{store, newFailTodoLoadStore()}
+	s.setStore(func() Store { return &broken })
+	s.todos.mu.Lock()
+	s.todos.loaded = false
+	s.todos.mu.Unlock()
+	checks.CheckUnavailableTodos(t, ctx, s.ensureTodosLoaded)
 }
 
 // G5: A space's task_plan does not revert to waiting for Start on tagging timeout, and supervisor auto-start checks
