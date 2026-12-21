@@ -2,9 +2,11 @@ package memorydream
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -91,18 +93,46 @@ func TestCheckpointKeyForRunScopesLeaderRecovery(t *testing.T) {
 	}
 }
 
-func TestBindingLeaderSwitchDefaultsOff(t *testing.T) {
-	var b Binding
-	if b.dreamingLeaders {
-		t.Fatal("zero binding must not dream leaders")
+func TestLeadersSwitchDefaultsOff(t *testing.T) {
+	ctx := context.Background()
+	if leadersEnabled(ctx, nil) {
+		t.Fatal("nil store must default the leader switch off")
 	}
-	leaders := []DreamLeaderTarget{{Machine: "m", Session: "lead", Online: true}}
-	on := NewBinding("m", "main", true, func(context.Context) string { return "m" }).WithLeaderDreaming(true, leaders)
-	if !on.dreamingLeaders || !on.dreaming || len(on.leaders) != 1 {
-		t.Fatalf("leader binding = %+v", on)
+	store := make(preferencesTestStore)
+	if leadersEnabled(ctx, store) {
+		t.Fatal("missing key must default off")
 	}
-	off := on.WithLeaderDreaming(false, nil)
-	if off.dreamingLeaders || len(off.leaders) != 0 {
-		t.Fatal("WithLeaderDreaming(false) must turn the flag off and clear leaders")
+	if err := store.PutSetting(ctx, LeadersSwitchKey, true); err != nil {
+		t.Fatal(err)
+	}
+	if !leadersEnabled(ctx, store) {
+		t.Fatal("explicit true must enable the switch")
+	}
+}
+
+// TestLeaderTargetsFromSeatsMatchesRootFiltering is the parity/negative-case check the task requires: the component
+// mapping must admit exactly the direction seats the root used to admit and reject every seat that the shared
+// supervised directory / scope rules exclude (main chat, space supervisor, outside direction, empty id). The safety
+// filtering itself stays inside supervisionstore (the root constructs one Directory with its restricted closure);
+// here we assert the scope mapping on the records that directory returns.
+func TestLeaderTargetsFromSeatsMatchesRootFiltering(t *testing.T) {
+	seats := []supervisionstore.Record{
+		{ID: "dir-a", Scope: "direction", MachineID: "mac"},
+		{ID: "dir-b", Scope: "direction", MachineID: "mac"},
+		{ID: "main", Scope: "direction", MachineID: "mac"},                                      // excluded: main chat
+		{ID: "space-1", Scope: "space", MachineID: "mac"},                                       // excluded: space supervisor
+		{ID: "outside-1", Scope: "direction", MachineID: "mac", Outside: json.RawMessage(`{}`)}, // excluded: outside
+		{ID: "", Scope: "direction", MachineID: "mac"},                                          // excluded: empty id
+		{ID: "dir-c", Scope: "direction"},                                                       // host falls back to assistant machine
+	}
+	got := LeaderTargetsFromSeats(seats, "main", "mac")
+	if len(got) != 3 {
+		t.Fatalf("targets = %+v, want dir-a/dir-b/dir-c only", got)
+	}
+	want := map[string]string{"dir-a": "mac", "dir-b": "mac", "dir-c": "mac"}
+	for _, target := range got {
+		if want[target.Session] != target.Machine {
+			t.Fatalf("target %+v has unexpected machine", target)
+		}
 	}
 }
