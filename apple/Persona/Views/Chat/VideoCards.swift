@@ -138,6 +138,7 @@ struct AttachedVideoCard: View {
                     Text(file.name).font(Theme.Font.secondaryMedium).foregroundStyle(Color.primary)
                         .lineLimit(1).truncationMode(.middle)
                     Text(status).font(Theme.Font.label.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                        .contentTransition(.numericText()) // the percent rolls as bytes come, not a cross-fade ten times a second
                 }
                 Spacer(minLength: 0)
             }
