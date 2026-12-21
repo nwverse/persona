@@ -815,10 +815,7 @@ func (s *Service) sendReports() {
 	b.sending.Lock()
 	defer b.sending.Unlock()
 	b.mu.Lock()
-	items := make([]*reportItem, 0, len(b.pending))
-	for _, it := range b.pending {
-		items = append(items, it)
-	}
+	items := slices.Collect(maps.Values(b.pending))
 	b.pending = nil
 	b.mu.Unlock()
 	if len(items) == 0 {
@@ -908,11 +905,10 @@ func (s *Service) sendReports() {
 	for i, c := range cards {
 		if _, err := s.chat().Post(ctx, larkhost.Target{}, "", c, fallbacks[i], ""); err != nil {
 			if !s.tasks.turns.judging.StoppedErr(err) {
-				notSent := errors.Is(err, roundbind.ErrSendNotStarted)
 				if !errors.Is(err, db.ErrWriterLeaseLost) {
 					s.logf("bots: report: %v", err)
 				}
-				s.requeueReports(append(keep, asks...), !notSent)
+				s.requeueReports(append(keep, asks...), !errors.Is(err, roundbind.ErrSendNotStarted))
 			} else {
 				s.logf("bots: report: stopped during send (%d dropped)", len(keep)+len(asks))
 			}
@@ -924,15 +920,21 @@ func (s *Service) sendReports() {
 
 // postReportAsks: a decision to make gets its own card with the choices, answerable there, unless one is already in the chat.
 // Each card gets its own 30s stop-only context (fenced inside appCall) so a slow report card or earlier timeout never
-// drops later decisions; only unattempted decisions on a fence lapse return askOnly, and stops log any dropped decisions.
+// drops later decisions; only unattempted or refused-before-send decisions return askOnly, and stops log any drops.
 func (s *Service) postReportAsks(items []*reportItem) (left []*reportItem) {
 	for i, it := range items {
 		if it.state != reportNeeds || it.ix == nil || s.botCardOut(it.ix.ID) {
 			continue
 		}
 		actx, cancel := s.tasks.turns.judging.Detach(context.Background(), 30*time.Second)
-		if stopped, lapsed := actx.Err() != nil, s.writerLease.Held().Err() != nil; stopped || lapsed {
-			cancel()
+		stopped, deferNow := actx.Err() != nil, s.writerLease.Held().Err() != nil
+		if !stopped && !deferNow {
+			err := s.larkModule().AskPost(actx, *it.ix)
+			deferNow = errors.Is(err, roundbind.ErrSendNotStarted)
+			stopped = deferNow && s.tasks.turns.judging.StoppedErr(err)
+		}
+		cancel()
+		if stopped || deferNow {
 			for _, r := range items[i:] {
 				if r.state == reportNeeds && r.ix != nil && !s.botCardOut(r.ix.ID) {
 					cp := *r
@@ -946,8 +948,6 @@ func (s *Service) postReportAsks(items []*reportItem) (left []*reportItem) {
 			}
 			return left
 		}
-		s.larkModule().AskPost(actx, *it.ix)
-		cancel()
 	}
 	return nil
 }
@@ -1047,11 +1047,11 @@ func (s *Service) requeueReports(items []*reportItem, countTry bool) {
 			}
 			continue // a newer change of this todo arrived meanwhile
 		}
-		if countTry && it.tries >= reportMaxRetries {
-			gaveUp = append(gaveUp, it.todo)
-			continue
-		}
 		if countTry {
+			if it.tries >= reportMaxRetries {
+				gaveUp = append(gaveUp, it.todo)
+				continue
+			}
 			it.tries++
 		}
 		b.pending[it.todo] = it

@@ -202,6 +202,13 @@ func stopTaskTimers(s *Service) {
 	s.tasks.rechecks.Stop()
 	s.stopTaskSettleTimers()
 	s.reports.timer.Stop()
+	s.reports.mu.Lock()
+	pending := len(s.reports.pending)
+	s.reports.pending = nil
+	s.reports.mu.Unlock()
+	if pending > 0 {
+		s.logf("bots: report: stopped with %d report(s) pending (dropped)", pending)
+	}
 }
 
 func (s *Service) runReceiptRecheck(ctx context.Context, w schedule.DelayedWait, persisted bool) {
@@ -223,10 +230,10 @@ func (s *Service) runReceiptRecheck(ctx context.Context, w schedule.DelayedWait,
 	}
 	token := randomHex(16)
 	claimed, ok, err := s.schedule().GatedReceipts(s.tasks.turns.judging.Write).Claim(ctx, w.ID, token, time.Now())
-	if err != nil && !s.tasks.turns.judging.StoppedErr(err) {
-		s.rearmReceiptRecheckAfterClaimError(ctx, w, err)
-	}
 	if err != nil {
+		if !s.tasks.turns.judging.StoppedErr(err) {
+			s.rearmReceiptRecheckAfterClaimError(ctx, w, err)
+		}
 		return
 	}
 	if !ok {
@@ -340,7 +347,5 @@ func (s *Service) retryClaimedReceiptRecheckAfter(ctx context.Context, w schedul
 // completeReceiptRecheck writes through the gate of task supervision's writes, on the recheck's context: stopped for
 // good, the claim is left to the next service's recovery.
 func (s *Service) completeReceiptRecheck(ctx context.Context, w schedule.DelayedWait, token string) {
-	if err := s.schedule().GatedReceipts(s.tasks.turns.judging.Write).Complete(ctx, w.ID, token); err != nil && !s.tasks.turns.judging.StoppedErr(err) {
-		s.logf("finish receipt recheck %s: %v", w.ID, err)
-	}
+	s.tasks.turns.judging.LogErr(s.schedule().GatedReceipts(s.tasks.turns.judging.Write).Complete(ctx, w.ID, token), s.logf, "finish receipt recheck %s: %v", w.ID)
 }

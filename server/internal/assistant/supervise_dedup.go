@@ -415,11 +415,9 @@ func (s *Service) ackSupervisionDedupLocked(ctx context.Context, signals []super
 	if !changed {
 		return
 	}
-	if err := s.tasks.turns.judging.Put(ctx, st, superviseDedupKey, next); err != nil && !s.tasks.turns.judging.StoppedErr(err) {
-		// The message already went out. Keep the in-memory ACK even when its durable copy fails; a later restart may
-		// retry the head, which is safer than rolling back an actual delivery and losing the obligation instead.
-		s.logf("supervise: could not persist delivery acknowledgment: %v", err)
-	}
+	// The message already went out. Keep the in-memory ACK even when its durable copy fails; a later restart may
+	// retry the head, which is safer than rolling back an actual delivery and losing the obligation instead.
+	s.tasks.turns.judging.LogErr(s.tasks.turns.judging.Put(ctx, st, superviseDedupKey, next), s.logf, "supervise: could not persist delivery acknowledgment: %v")
 	b.dedup = next
 }
 
@@ -480,8 +478,7 @@ func (s *Service) forgetSupervision(ctx context.Context, signals []superviseSign
 	if len(next) == len(history) {
 		return nil
 	}
-	if err := s.tasks.turns.judging.Put(ctx, st, superviseDedupKey, next); err != nil {
-		s.tasks.turns.judging.LogErr(err, s.logf, "supervise: could not release deduplication entries: %v")
+	if err := s.tasks.turns.judging.LogErr(s.tasks.turns.judging.Put(ctx, st, superviseDedupKey, next), s.logf, "supervise: could not release deduplication entries: %v"); err != nil {
 		return err
 	}
 	b.dedup = next
@@ -527,8 +524,7 @@ func (s *Service) pruneAllStoppedDedup(ctx context.Context) {
 	for _, key := range remove {
 		delete(next, key)
 	}
-	if err := s.tasks.turns.judging.Put(ctx, s.store(), superviseDedupKey, next); err != nil {
-		s.tasks.turns.judging.LogErr(err, s.logf, "supervise: cannot prune inactivity fingerprints: %v")
+	if s.tasks.turns.judging.LogErr(s.tasks.turns.judging.Put(ctx, s.store(), superviseDedupKey, next), s.logf, "supervise: cannot prune inactivity fingerprints: %v") != nil {
 		return
 	}
 	b.dedup = next
@@ -567,8 +563,7 @@ func (s *Service) clearTaskBoundSignalDedup(ctx context.Context, todoID, kind st
 	}
 	next := maps.Clone(history)
 	delete(next, key)
-	if err := s.tasks.turns.judging.Put(ctx, s.store(), superviseDedupKey, next); err != nil {
-		s.tasks.turns.judging.LogErr(err, s.logf, "supervise: cannot clear %s deduplication entry for %s: %v", kind, todoID)
+	if s.tasks.turns.judging.LogErr(s.tasks.turns.judging.Put(ctx, s.store(), superviseDedupKey, next), s.logf, "supervise: cannot clear %s deduplication entry for %s: %v", kind, todoID) != nil {
 		return
 	}
 	b.dedup = next

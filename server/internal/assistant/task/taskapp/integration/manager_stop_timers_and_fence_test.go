@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -228,6 +230,59 @@ func TestManagerStopDisarmsReportTimersAndCancelsPostReportAsks(t *testing.T) {
 
 		if !askCancelled.Load() {
 			t.Fatalf("postReportAsks FeishuPost context was NOT cancelled when BusHub.Run stopped (posts=%d)", postCount.Load())
+		}
+	})
+
+	t.Run("logs_pending_reports_dropped_on_stop", func(t *testing.T) {
+		database := openIsolatedManagerDB(t)
+		if err := database.PutSetting(t.Context(), "assistant", map[string]any{"machine_id": "server", "main": "main0001", "done_delay_ms": 1}); err != nil {
+			t.Fatal(err)
+		}
+		hub := newStopGateHub(t)
+		var logMu sync.Mutex
+		var logLines []string
+		base := &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub.settleIntegrationHub}
+		opts := assistant.Options{
+			Hub:     hub,
+			Devices: &stopGateDevices{rrDevices: &rrDevices{settleIntegrationDevices: base, rr: hub.rrHub}, sgHub: hub},
+			Store:   func() assistant.Store { return database },
+			Logf: func(format string, args ...any) {
+				line := fmt.Sprintf(format, args...)
+				logMu.Lock()
+				logLines = append(logLines, line)
+				logMu.Unlock()
+			},
+			TaskTimings: testTaskTimings{ReportDelay: time.Hour, ReportRetry: time.Hour},
+		}
+		s1 := assistant.New(opts)
+		t.Cleanup(s1.Close)
+		stopMgr, stopped, _ := startBusHubRun(t, s1, helloHub(t))
+		_ = createStopGateTodo(t, s1, hub, "01a27901-rpt-pend", "Pending report drop log task")
+		ix := proto.Interaction{
+			ID: "ix-rpt-pend-1", MachineID: "box", SessionID: "01a27901-rpt-pend",
+			Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "Pending?", Options: []proto.QuestionOption{{Label: "Yes"}}}},
+			CreatedAt: time.Now().UTC(),
+		}
+		cancelAsk := registerAskCard(t, s1, hub, ix)
+		defer cancelAsk()
+		waitRow := rr5Codex("01a27901-rpt-pend", "box", "Parent", proto.StatusBlocked, proto.StateNeedsYou, time.Now().UTC(), 15)
+		waitRow.PendingInteractions = 1
+		hub.setSessions("box", waitRow)
+		rr5NodeSessions(s1, "box", waitRow)
+		s1.InteractionRaised(t.Context(), assistant.InteractionRaised{Interaction: ix})
+		s1.InteractionAnnounced(t.Context(), assistant.InteractionAnnounced{Interaction: ix})
+		// Wait briefly for taskReport to queue the pending report before stopping.
+		pollUntil(200*time.Millisecond, func() bool { return false })
+
+		stopMgr()
+		waitChan(t, "Manager 1 BusHub.Run stop", 8*time.Second, stopped)
+		s1.Close()
+
+		logMu.Lock()
+		got := strings.Join(logLines, "\n")
+		logMu.Unlock()
+		if !strings.Contains(got, "stopped with ") || !strings.Contains(got, "report(s) pending (dropped)") {
+			t.Fatalf("stopTaskTimers did not log pending reports dropped on stop; logs:\n%s", got)
 		}
 	})
 }
@@ -593,9 +648,10 @@ func TestManagerStopCancelsParkDeployParkReplyAndPRFollowupSweeps(t *testing.T) 
 
 // controllableFence simulates dbpools.WriterLeaseFence lapsing on a late renewal and renewing on a later success.
 type controllableFence struct {
-	mu     sync.Mutex
-	ctx    context.Context
-	cancel context.CancelCauseFunc
+	mu             sync.Mutex
+	ctx            context.Context
+	cancel         context.CancelCauseFunc
+	lapseAfterNext func() bool
 }
 
 func newControllableFence() *controllableFence {
@@ -607,7 +663,20 @@ func newControllableFence() *controllableFence {
 func (f *controllableFence) Context() context.Context {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.lapseAfterNext != nil && f.ctx.Err() == nil && f.lapseAfterNext() {
+		old := f.ctx
+		f.ctx, f.cancel = context.WithCancelCause(context.Background())
+		f.cancel(fmt.Errorf("%w: fence lapsed after check", db.ErrWriterLeaseLost))
+		f.lapseAfterNext = nil
+		return old
+	}
 	return f.ctx
+}
+
+func (f *controllableFence) setLapseAfterNext(pred func() bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lapseAfterNext = pred
 }
 
 func (f *controllableFence) lapse() {
@@ -1834,6 +1903,158 @@ func TestAdv36768R3SlowChatDoesNotDropUntriedDecision(t *testing.T) {
 	}
 	if ask1Posts.Load() != 1 || ask2Posts.Load() != 1 || reportPosts.Load() != 1 {
 		t.Errorf("unexpected post counts after slow chat: ask1=%d ask2=%d report=%d (want 1, 1, 1)",
+			ask1Posts.Load(), ask2Posts.Load(), reportPosts.Load())
+	}
+
+	stopMgr()
+	waitChan(t, "Manager 1 BusHub.Run stop", 8*time.Second, stopped)
+	s1.Close()
+}
+
+// TestAdv36768R4LapseBetweenHeldCheckAndSendDefersDecision verifies on real Postgres 18 that when the writer-lease
+// fence lapses after postReportAsks checks Held() and before AskPost's own send binds the fence (so DoSend refuses
+// with ErrSendNotStarted before anything goes over the wire), the refused decision card and any remaining unattempted
+// decision cards in the batch are deferred as ask-only and posted exactly once after the lease renews, without
+// re-posting the report card.
+func TestAdv36768R4LapseBetweenHeldCheckAndSendDefersDecision(t *testing.T) {
+	restore := assistant.SetSuperviseTimings(10*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond)
+	t.Cleanup(restore)
+
+	database := openIsolatedManagerDB(t)
+	if err := database.PutSetting(t.Context(), "assistant", map[string]any{"machine_id": "server", "main": "main0001", "done_delay_ms": 1}); err != nil {
+		t.Fatal(err)
+	}
+	fence := newControllableFence()
+	hub := newStopGateHub(t)
+	agent1, agent2 := "01a27901-r4race-a", "01a27901-r4race-b"
+	ix1 := proto.Interaction{
+		ID: "ix-r4-between-1", MachineID: "box", SessionID: agent1,
+		Kind:      proto.IxQuestion,
+		Questions: []proto.Question{{Question: "R4 window decision A?", Options: []proto.QuestionOption{{Label: "Yes"}}}},
+		CreatedAt: time.Now().UTC(),
+	}
+	ix2 := proto.Interaction{
+		ID: "ix-r4-between-2", MachineID: "box", SessionID: agent2,
+		Kind:      proto.IxQuestion,
+		Questions: []proto.Question{{Question: "R4 window decision B?", Options: []proto.QuestionOption{{Label: "Yes"}}}},
+		CreatedAt: time.Now().UTC(),
+	}
+
+	var ask1Posts, ask2Posts, reportPosts atomic.Int64
+	var reportPosted, lapsedInWindow atomic.Bool
+	windowEntered := make(chan struct{})
+	var windowOnce sync.Once
+
+	fence.setLapseAfterNext(func() bool {
+		if !reportPosted.Load() {
+			return false
+		}
+		if !strings.Contains(string(debug.Stack()), "postReportAsks") {
+			return false
+		}
+		lapsedInWindow.Store(true)
+		windowOnce.Do(func() { close(windowEntered) })
+		return true
+	})
+
+	hub.hookMu.Lock()
+	hub.onAppCall = func(ctx context.Context, p assistant.AppCall) (bool, json.RawMessage, error) {
+		if p.AppID == assistantwire.AppInteractions && p.Method == assistantwire.InteractionsGet {
+			var req struct {
+				ID string `json:"interaction_id"`
+			}
+			_ = json.Unmarshal(p.Params, &req)
+			ix := ix1
+			if req.ID == ix2.ID {
+				ix = ix2
+			}
+			raw, _ := json.Marshal(map[string]any{"ok": true, "interaction": ix})
+			return true, raw, nil
+		}
+		if p.AppID != assistantwire.AppFeishu {
+			return false, nil, nil
+		}
+		switch p.Method {
+		case assistantwire.FeishuStatusGet:
+			// Cards: false so both decisions route through sendReports -> postReportAsks in one batch.
+			raw, _ := json.Marshal(assistantwire.FeishuStatus{
+				Ready: true, Enabled: true, Owner: "ou_owner", PairedAt: time.Unix(100, 0),
+				Features: assistantwire.FeishuFeatures{Main: true, Reports: true, ReportSteps: true},
+			})
+			return true, raw, nil
+		case assistantwire.FeishuPost:
+			var m struct {
+				Card string `json:"card"`
+			}
+			_ = json.Unmarshal(p.Params, &m)
+			switch {
+			case strings.Contains(m.Card, ix1.ID) && strings.Contains(m.Card, `"a":"ix"`):
+				ask1Posts.Add(1)
+				return true, json.RawMessage(`{"message_id":"om_r4_ask1"}`), nil
+			case strings.Contains(m.Card, ix2.ID) && strings.Contains(m.Card, `"a":"ix"`):
+				ask2Posts.Add(1)
+				return true, json.RawMessage(`{"message_id":"om_r4_ask2"}`), nil
+			default:
+				reportPosts.Add(1)
+				reportPosted.Store(true)
+				return true, json.RawMessage(`{"message_id":"om_r4_report"}`), nil
+			}
+		}
+		return false, nil, nil
+	}
+	hub.hookMu.Unlock()
+
+	s1 := newStopGateService(t, hub, database, &testTaskTimings{
+		ReportDelay: 60 * time.Millisecond,
+		ReportRetry: 40 * time.Millisecond,
+	}, fence)
+	stopMgr, stopped, _ := startBusHubRun(t, s1, helloHub(t))
+	t0 := time.Now().UTC().Add(-2 * time.Minute)
+	hub.setConnectedAt("box", t0)
+	hub.setSessions("box",
+		rr5Codex(agent1, "box", "Agent1", proto.StatusIdle, proto.StateIdle, t0, 10),
+		rr5Codex(agent2, "box", "Agent2", proto.StatusIdle, proto.StateIdle, t0, 10),
+	)
+	hub.setItems(agent1, closedCodexItems(t0, agent1+"-t0", "Ready.")...)
+	hub.setItems(agent2, closedCodexItems(t0, agent2+"-t0", "Ready.")...)
+	for _, pair := range [][2]string{{agent1, "R4 race task A"}, {agent2, "R4 race task B"}} {
+		if _, err := runToolOn(t, s1, "server", "main0001", "agent_send", map[string]any{
+			"machine": "box", "session_id": pair[0], "text": "Work",
+			"task": map[string]any{"title": pair[1], "done_when": []string{"done"}},
+		}); err != nil {
+			t.Fatalf("agent_send %s: %v", pair[0], err)
+		}
+	}
+
+	cancel1 := registerAskCard(t, s1, hub, ix1)
+	defer cancel1()
+	cancel2 := registerAskCard(t, s1, hub, ix2)
+	defer cancel2()
+	r1 := rr5Codex(agent1, "box", "Agent1", proto.StatusBlocked, proto.StateNeedsYou, time.Now().UTC(), 15)
+	r1.PendingInteractions = 1
+	r2 := rr5Codex(agent2, "box", "Agent2", proto.StatusBlocked, proto.StateNeedsYou, time.Now().UTC(), 15)
+	r2.PendingInteractions = 1
+	hub.setSessions("box", r1, r2)
+	rr5NodeSessions(s1, "box", r1, r2)
+	s1.InteractionRaised(t.Context(), assistant.InteractionRaised{Interaction: ix1})
+	s1.InteractionRaised(t.Context(), assistant.InteractionRaised{Interaction: ix2})
+	s1.InteractionAnnounced(t.Context(), assistant.InteractionAnnounced{Interaction: ix1})
+	s1.InteractionAnnounced(t.Context(), assistant.InteractionAnnounced{Interaction: ix2})
+
+	waitChan(t, "lapse between postReportAsks Held() check and DoSend", 8*time.Second, windowEntered)
+	// Wait briefly while lapsed so the refused AskPost unwinds and defers before renewal.
+	pollUntil(250*time.Millisecond, func() bool { return false })
+	if ask1Posts.Load() != 0 || ask2Posts.Load() != 0 {
+		t.Fatalf("decision card reached FeishuPost while fence was lapsed: ask1=%d ask2=%d", ask1Posts.Load(), ask2Posts.Load())
+	}
+
+	fence.renew()
+	if !pollUntil(3*time.Second, func() bool { return ask1Posts.Load() == 1 && ask2Posts.Load() == 1 }) {
+		t.Fatalf("decision card refused before send by lapse was dropped after renewal: ask1=%d ask2=%d report=%d (want 1, 1, 1)",
+			ask1Posts.Load(), ask2Posts.Load(), reportPosts.Load())
+	}
+	if pollUntil(500*time.Millisecond, func() bool { return ask1Posts.Load() > 1 || ask2Posts.Load() > 1 || reportPosts.Load() > 1 }) {
+		t.Errorf("deferred ask-only retry doubled cards: ask1=%d ask2=%d report=%d (want 1, 1, 1)",
 			ask1Posts.Load(), ask2Posts.Load(), reportPosts.Load())
 	}
 

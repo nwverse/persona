@@ -136,11 +136,12 @@ func (j *Judging) StoppedErr(err error) bool {
 	return errors.Is(err, ErrStopped) || (j.Stopped() && errors.Is(err, context.Canceled))
 }
 
-// LogErr logs err via logf unless err is nil or a shutdown error (StoppedErr).
-func (j *Judging) LogErr(err error, logf func(string, ...any), format string, args ...any) {
+// LogErr logs err via logf unless err is nil or a shutdown error (StoppedErr), and returns err.
+func (j *Judging) LogErr(err error, logf func(string, ...any), format string, args ...any) error {
 	if err != nil && !j.StoppedErr(err) {
 		logf(format, append(args, err)...)
 	}
+	return err
 }
 
 // FenceSend binds ctx via BindSend and returns context.Cause when fenced and already ended.
