@@ -130,28 +130,6 @@ func TestRouteScopes(t *testing.T) {
 			t.Fatalf("attention metrics must require full credentials: %s has scope %s", pattern, scope)
 		}
 	})
-	t.Run("memory_records_require_full_credentials", func(t *testing.T) {
-		for _, pattern := range []string{
-			assistantwire.RouteMemoryRecords, assistantwire.RouteMemoryRecord,
-			assistantwire.RouteCorrectMemoryRecord, assistantwire.RouteForgetMemoryRecord,
-		} {
-			if !slices.Contains(patterns, pattern) {
-				t.Fatalf("missing memory record route: %s", pattern)
-			}
-			if scope := extwire.RouteScopes[pattern]; scope != "" {
-				t.Fatalf("memory records must require full credentials: %s has scope %s", pattern, scope)
-			}
-			for guestRoute := range httpauth.ReadOnlyRoutes() {
-				if guestRoute == pattern {
-					t.Fatalf("memory record route must not open to read-only credentials: %s", pattern)
-				}
-			}
-			method, path, _ := strings.Cut(pattern, " ")
-			if allowed(principal{Role: roleAnswer}, method, strings.ReplaceAll(path, "{id}", "example")) {
-				t.Fatalf("memory record route must not open to answer-only credentials: %s", pattern)
-			}
-		}
-	})
 	for p := range extwire.RouteScopes {
 		if !slices.Contains(patterns, p) {
 			t.Errorf("RouteScopes names %q, which neither the hub nor the manager registers", p)

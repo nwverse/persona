@@ -3,12 +3,39 @@ package httpauth
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
+
+func TestMemoryRecordRoutesRequireFullCredentials(t *testing.T) {
+	for _, pattern := range []string{
+		assistantwire.RouteMemoryRecords, assistantwire.RouteMemoryRecord,
+		assistantwire.RouteCorrectMemoryRecord, assistantwire.RouteForgetMemoryRecord,
+	} {
+		if !slices.Contains(assistantwire.Routes, pattern) {
+			t.Fatalf("missing memory record route: %s", pattern)
+		}
+		if scope := extwire.RouteScopes[pattern]; scope != "" {
+			t.Fatalf("memory records must require full credentials: %s has extension scope %s", pattern, scope)
+		}
+		if scope := DeviceScope(pattern); scope != "" {
+			t.Fatalf("memory record route must not open to scoped device credentials: %s has scope %s", pattern, scope)
+		}
+		for guestRoute := range ReadOnlyRoutes() {
+			if guestRoute == pattern {
+				t.Fatalf("memory record route must not open to read-only credentials: %s", pattern)
+			}
+		}
+		method, path, _ := strings.Cut(pattern, " ")
+		if AnswerAllowed(method, strings.ReplaceAll(path, "{id}", "example")) {
+			t.Fatalf("memory record route must not open to answer-only credentials: %s", pattern)
+		}
+	}
+}
 
 func TestScopeUsesExactRegisteredPattern(t *testing.T) {
 	mux := http.NewServeMux()
