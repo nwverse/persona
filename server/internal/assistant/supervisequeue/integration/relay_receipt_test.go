@@ -199,6 +199,10 @@ func TestRelayAnswerOriginBackoffAndRecovery(t *testing.T) {
 				for i, seconds := range gaps {
 					checks := hub.itemCheckCount("chat")
 					<-time.After(seconds*time.Second - time.Second)
+					if i == len(gaps)-1 && len(gaps) > 1 && !tc.late {
+						// The configured main conversation now appears in the normal origin backfill.
+						hub.sessions[0].Assistant = true
+					}
 					refresh()
 					heads := savedQueueHeads(st, "chat")
 					if hub.attemptCount("chat") != i+1 || len(heads) != 1 || heads[0]["once_id"] != "answer-once" || heads[0]["text"] != answer || (heads[0]["doubted_at"] != nil) != tc.late {
@@ -216,23 +220,22 @@ func TestRelayAnswerOriginBackoffAndRecovery(t *testing.T) {
 					synctest.Wait()
 				}
 				out := logs.String()
-				if !strings.Contains(out, "reason=origin_attestation_unavailable retry_in=30s") || strings.Contains(out, "no match after") ||
-					strings.Contains(out, answer) || strings.Contains(out, "Synthetic node detail") || strings.Contains(out, "resume refused") ||
-					strings.Count(out, "reason=origin_attestation_unavailable") > 3 {
-					t.Fatalf("unexpected diagnostics: %s", out)
+				const reason = "reason=origin_attestation_unavailable retry_in="
+				wantCapped := 0
+				if len(gaps) > 1 {
+					wantCapped = 2
 				}
-				if len(gaps) > 1 && !tc.late {
-					// Origin recovery through the manager's normal list backfill for its configured main conversation.
-					hub.sessions[0].Assistant = true
-					refresh()
-					<-time.After(30 * time.Minute)
-					synctest.Wait()
+				if strings.Count(out, reason+"30s") != 1 || strings.Count(out, reason+"30m0s") != wantCapped ||
+					strings.Count(out, reason) != 1+wantCapped || strings.Contains(out, "no match after") ||
+					strings.Contains(out, answer) || strings.Contains(out, "Synthetic node detail") || strings.Contains(out, "resume refused") {
+					t.Fatalf("unexpected diagnostics: %s", out)
 				}
 				want := 1
 				if tc.late {
 					want = 0
 				}
-				if len(hub.deliveredTo("chat")) != want || len(savedQueueHeads(st, "chat")) != 0 || len(hub.pushSnapshot()) != 0 {
+				if hub.attemptCount("chat") != len(gaps)+want || len(hub.deliveredTo("chat")) != want ||
+					len(savedQueueHeads(st, "chat")) != 0 || len(hub.pushSnapshot()) != 0 {
 					t.Fatalf("delivery or retirement failed: attempts=%d logs=%s", hub.attemptCount("chat"), logs.String())
 				}
 			})
