@@ -47,12 +47,20 @@ func DecodeEvent(event string, params json.RawMessage) (proto.StopLossSnapshot, 
 	return p.Snapshot, true
 }
 
+type syncCapability uint8
+
+const (
+	syncCapUnknown syncCapability = iota
+	syncCapLegacy
+	syncCapSupported
+)
+
 // NodeState encapsulates one Node connection's stop-loss reconnect barrier and local evaluator.
 // All fields are unexported to stay domain-rule clean.
 type NodeState struct {
 	fence        atomic.Pointer[Fence]
-	managerSync  atomic.Bool
-	infoSeen     atomic.Bool
+	stateMu      sync.Mutex
+	managerCap   syncCapability
 	sweepMu      sync.Mutex
 	sweepRunning bool
 	sweepPending bool
@@ -65,14 +73,15 @@ func (s *NodeState) Reset() {
 	if s == nil {
 		return
 	}
-	s.managerSync.Store(false)
-	s.infoSeen.Store(false)
+	s.stateMu.Lock()
+	s.managerCap = syncCapUnknown
+	s.fence.Store(NewFence())
+	s.stateMu.Unlock()
 	s.sweepMu.Lock()
 	s.sweepPending = false
 	s.sweepCtx = nil
 	s.sweepFn = nil
 	s.sweepMu.Unlock()
-	s.fence.Store(NewFence())
 }
 
 // Fence returns the current connection's Fence (nil if Reset has never been called).
@@ -83,6 +92,15 @@ func (s *NodeState) Fence() *Fence {
 	return s.fence.Load()
 }
 
+func (s *NodeState) ensureFenceLocked() *Fence {
+	if f := s.fence.Load(); f != nil {
+		return f
+	}
+	fresh := NewFence()
+	s.fence.Store(fresh)
+	return fresh
+}
+
 // EnsureFence returns the existing Fence or lazily installs an armed one.
 func (s *NodeState) EnsureFence() *Fence {
 	if s == nil {
@@ -91,11 +109,9 @@ func (s *NodeState) EnsureFence() *Fence {
 	if f := s.fence.Load(); f != nil {
 		return f
 	}
-	fresh := NewFence()
-	if s.fence.CompareAndSwap(nil, fresh) {
-		return fresh
-	}
-	return s.fence.Load()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.ensureFenceLocked()
 }
 
 // ControlReady returns the reconnect barrier channel (nil when unfenced in bare unit tests).
@@ -109,15 +125,21 @@ func (s *NodeState) ControlReady() <-chan struct{} {
 // ObserveManagerSync records whether the connecting Manager advertises stoploss_sync_v1.
 // An N-1 Manager without stoploss_sync_v1 releases the barrier immediately via MarkLegacyReady().
 func (s *NodeState) ObserveManagerSync(supportsSync bool) {
-	if s == nil || !s.infoSeen.CompareAndSwap(false, true) {
+	if s == nil {
 		return
 	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.managerCap != syncCapUnknown {
+		return
+	}
+	f := s.ensureFenceLocked()
 	if supportsSync {
-		s.managerSync.Store(true)
-		_ = s.EnsureFence()
+		s.managerCap = syncCapSupported
 		return
 	}
-	s.EnsureFence().MarkLegacyReady()
+	s.managerCap = syncCapLegacy
+	f.MarkLegacyReady()
 }
 
 // ApplyStateLoad installs the stop-loss snapshot carried by state.load BEFORE stateReady closes.
@@ -131,7 +153,9 @@ func (s *NodeState) ApplyStateLoad(snap *proto.StopLossSnapshot) (bool, int64) {
 	if snap != nil {
 		return s.EnsureFence().ApplySnapshot(*snap)
 	}
-	if s.infoSeen.Load() && !s.managerSync.Load() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.managerCap == syncCapLegacy {
 		if f := s.fence.Load(); f != nil {
 			f.MarkLegacyReady()
 		}
