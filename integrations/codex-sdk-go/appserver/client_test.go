@@ -606,3 +606,63 @@ func TestApprovalHandlerUnmarshalableResultSendsRPCError(t *testing.T) {
 		t.Fatal("expected JSON-RPC error response for unmarshalable approval result")
 	}
 }
+
+func TestIDStringDistinguishesNumericStringsFromNumbers(t *testing.T) {
+	if got := StringID("1").String(); got != "s:1" {
+		t.Fatalf("StringID(\"1\").String() = %q, want s:1", got)
+	}
+	if got := StringID("-42").String(); got != "s:-42" {
+		t.Fatalf("StringID(\"-42\").String() = %q, want s:-42", got)
+	}
+	if got := StringID("1e5").String(); got != "s:1e5" {
+		t.Fatalf("StringID(\"1e5\").String() = %q, want s:1e5", got)
+	}
+	if StringID("1").String() == NumberID(1).String() {
+		t.Fatalf("StringID(\"1\") collided with NumberID(1): %q", StringID("1").String())
+	}
+	if got := RawID([]byte(" 7 ")).String(); got != "n:7" {
+		t.Fatalf("RawID(\" 7 \").String() = %q, want n:7", got)
+	}
+	if got := RawID([]byte(` "7" `)).String(); got != "s:7" {
+		t.Fatalf("RawID(` \"7\" `).String() = %q, want s:7", got)
+	}
+	if RawID([]byte("null")).Valid() || RawID([]byte("null")).String() != "" {
+		t.Fatalf("RawID(\"null\"): valid=%v string=%q, want false/empty", RawID([]byte("null")).Valid(), RawID([]byte("null")).String())
+	}
+	if RawID([]byte("   ")).Valid() || RawID([]byte("   ")).String() != "" {
+		t.Fatalf("RawID(\"   \"): valid=%v string=%q, want false/empty", RawID([]byte("   ")).Valid(), RawID([]byte("   ")).String())
+	}
+}
+
+func TestClientDoesNotMiscorrelateStringIDResponseWithNumericRequest(t *testing.T) {
+	tr := newScriptedTransport()
+	c := NewClient(tr)
+	go func() { _ = c.Run() }()
+	defer c.Close()
+
+	go func() {
+		reqLine := <-tr.in
+		var req Request
+		_ = json.Unmarshal(reqLine, &req)
+		// First send a response with the stringified ID ("1") which must NOT match numeric ID 1.
+		tr.WriteServer([]byte(`{"jsonrpc":"2.0","id":"1","error":{"code":-32000,"message":"wrong id type"}}`))
+		// Then send the real numeric response matching req.ID.
+		tr.WriteServer(serverLine(t, Response{
+			JSONRPC: JSONRPCVersion,
+			ID:      req.ID,
+			Result:  json.RawMessage(`{"ok":true}`),
+		}))
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	if err := c.Call(ctx, "ping", nil, &out); err != nil {
+		t.Fatalf("Call failed (likely matched string id \"1\"): %v", err)
+	}
+	if !out.OK {
+		t.Fatalf("out.OK = false, want true")
+	}
+}
