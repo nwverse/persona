@@ -1,18 +1,19 @@
 package nodeclient
 
 import (
+	"bufio"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -33,6 +34,94 @@ const (
 	BoundReport        = "report.bound"
 	ReadonlyStopReport = "report.readonly_stop"
 )
+
+// ValidReportSubmitRequest reports whether r is a well-formed local report.submit
+// handoff without caller-claimed session, assistant, guest, or narrower-scope fields.
+func ValidReportSubmitRequest(r Request) bool {
+	return r.Kind == ReportSubmit && r.Name == "report_to_supervisor" &&
+		!r.Assistant && !r.Guest && r.ToolSet == "" && r.MCPScope == "" &&
+		r.A2AToken == "" && r.ReadonlyReportToken == "" && r.SessionID == ""
+}
+
+// ReadonlyToolAllowed reports whether a Windows read-only Codex sandbox socket
+// may invoke this request kind and tool name.
+func ReadonlyToolAllowed(kind, name string) bool {
+	switch kind {
+	case "cli.call":
+		switch name {
+		case "report_to_supervisor", "task_spawn", "todo_decisions", "todo_decision_add":
+			return true
+		}
+	case ReportSubmit:
+		return name == "report_to_supervisor"
+	}
+	return false
+}
+
+// ReadonlyToolRetryableRequest reports whether a read-only sandbox dial may retry
+// briefly on WSAEACCES while the node refreshes its socket capability ACL.
+func ReadonlyToolRetryableRequest(req any) bool {
+	b, err := json.Marshal(req)
+	if err != nil {
+		return false
+	}
+	var call struct{ Kind, Name string }
+	return json.Unmarshal(b, &call) == nil && ReadonlyToolAllowed(call.Kind, call.Name)
+}
+
+// ServeReadonlyToolConn handles one restricted read-only sandbox socket connection:
+// reads a single bounded JSON request line, enforces the coordination-tool / report.submit
+// allowlist, verifies the kernel peer via bind, and dispatches either host-side
+// report admission or cliCall.
+func ServeReadonlyToolConn(
+	ctx context.Context,
+	c net.Conn,
+	ownPane func(string) string,
+	peerPID func(net.Conn) (int, error),
+	bind func(int, Request) (session, pane, thread string),
+	acceptReport func(context.Context, string, string, string, string, json.RawMessage) proto.ToolResult,
+	cliCall func(context.Context, net.Conn, Request) proto.ToolResult,
+) {
+	defer c.Close()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(ctx, func() { c.Close() })()
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	r := bufio.NewReader(io.LimitReader(c, (1<<20)+1))
+	line, err := r.ReadBytes('\n')
+	if err != nil || len(line) > 1<<20 {
+		return
+	}
+	_ = c.SetReadDeadline(time.Time{})
+	var req Request
+	var result proto.ToolResult
+	pid, peerErr := peerPID(c)
+	decodeErr := json.Unmarshal(line, &req)
+	if ownPane != nil {
+		req.Pane = ownPane(req.Pane)
+	}
+	switch {
+	case decodeErr != nil || !ReadonlyToolAllowed(req.Kind, req.Name):
+		result = proto.ErrorResult(proto.ToolErrorDeclined, "read-only socket accepts only Agent task coordination tools", 0)
+	case req.Kind == ReportSubmit && !ValidReportSubmitRequest(req):
+		result = ReportRefused()
+	case peerErr != nil:
+		result = proto.ErrorResult(proto.ToolErrorDeclined, "read-only tool requires the verified process of this Persona Agent session", 0)
+	default:
+		session, pane, thread := bind(pid, req)
+		if session == "" {
+			result = proto.ErrorResult(proto.ToolErrorDeclined, "read-only tool requires the verified process of this Persona Agent session", 0)
+		} else {
+			go func() { _, _ = r.ReadByte(); cancel() }()
+			if req.Kind == ReportSubmit {
+				result = acceptReport(ctx, session, pane, thread, req.OpID, req.Args)
+			} else {
+				result = cliCall(ctx, c, req)
+			}
+		}
+	}
+	_ = json.NewEncoder(c).Encode(result)
+}
 
 // BoundReportArgs replaces caller-supplied receipt fields with the node's own
 // binding and occurrence time.
@@ -115,6 +204,8 @@ func ReadonlyStopUnsupported(kind string, err error) bool {
 			reply.Message == "no handler for agent.readonly_stop")
 }
 
+var storeReportFunc = storeReport
+
 // DurableReportCall keeps a worker report until delivery is acknowledged or permanently refused.
 // Only stable pane/thread bindings can be replayed: raw claimed session IDs are not credentials.
 func DurableReportCall(ctx context.Context, req any, send Dialer) ([]byte, error) {
@@ -132,7 +223,10 @@ func DurableReportCall(ctx context.Context, req any, send Dialer) ([]byte, error
 		return send(ctx, req)
 	}
 	original := r
-	id := NewAttempt()
+	id := original.OpID
+	if len(id) != 36 || !ValidSessionID(id) {
+		id = NewAttempt()
+	}
 	args["report_id"], _ = json.Marshal(id)
 	at := time.Now().UTC()
 	args["reported_at"], _ = json.Marshal(at)
@@ -140,15 +234,13 @@ func DurableReportCall(ctx context.Context, req any, send Dialer) ([]byte, error
 	// Replay resolves this binding again through the node's own session registry and the manager's task scope.
 	r.Kind, r.SessionID, r.LaunchKey = "cli.call", "", ""
 	r.Input, _ = json.Marshal(reportCallerSnapshot())
-	path, err := storeReport(r, id)
+	path, err := storeReportFunc(r, id)
 	if err == nil {
 		return sendStoredReport(ctx, r, path, send)
 	}
 	// A read-only shell may contact the node, but cannot persist on its behalf.
 	// Never fall back to an unscoped send or turn a narrower MCP grant into a CLI request.
-	if (runtime.GOOS == "linux" || runtime.GOOS == "darwin") &&
-		(errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)) &&
-		(original.Kind == "cli.call" || original.Kind == "mcp.call") {
+	if reportStorageReadOnly(err) && (original.Kind == "cli.call" || original.Kind == "mcp.call") {
 		return submitReport(ctx, Request{Kind: ReportSubmit, Name: r.Name, Pane: r.Pane, CodexThreadID: r.CodexThreadID, Args: original.Args, OpID: id}, send)
 	}
 	return json.Marshal(ReportStorageFailure())
