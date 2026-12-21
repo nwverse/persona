@@ -117,7 +117,7 @@ internal class VoiceSession(
     )
 
     /** One connection to the extension: its callbacks count only while it is the current one. */
-    private inner class Link(val gen: Int) : VoiceSocketListener {
+    private inner class Connection(val gen: Int) : VoiceSocketListener {
         var socket: VoiceSocket? = null
         var opened = false
         var started = false
@@ -205,44 +205,44 @@ internal class VoiceSession(
     fun start() = connect()
 
     private fun connect() {
-        val link = synchronized(lock) {
+        val connection = synchronized(lock) {
             if (stopped) return
-            Link(++generation)
+            Connection(++generation)
         }
         val retrying = synchronized(lock) { everReady }
         val connected = try {
-            extensions.connect(extensionId, link, manager)
+            extensions.connect(extensionId, connection, manager)
         } catch (error: Exception) {
             // No route or a pairing that just changed: the same as a socket that would not open.
-            if (retrying) reconnect(link.gen, connectFailure(error, null, live = true, text = text))
+            if (retrying) reconnect(connection.gen, connectFailure(error, null, live = true, text = text))
             else end(connectFailure(error, null, live = false, text = text))
             return
         }
         val late = synchronized(lock) {
-            if (stopped || link.gen != generation) true else { socket = connected; link.socket = connected; false }
+            if (stopped || connection.gen != generation) true else { socket = connected; connection.socket = connected; false }
         }
         if (late) {
             connected.close(1000, "bye")
             return
         }
-        sendStart(link)
+        sendStart(connection)
         // A reconnect that opens but never says ready is given up like a dropped one.
         if (retrying) {
             val job = scope.launch {
                 delay(ReadyTimeoutMs)
-                val stuck = synchronized(lock) { !stopped && link.gen == generation && readyGeneration != link.gen }
-                if (stuck) reconnect(link.gen, text.restarted)
+                val stuck = synchronized(lock) { !stopped && connection.gen == generation && readyGeneration != connection.gen }
+                if (stuck) reconnect(connection.gen, text.restarted)
             }
             synchronized(lock) { readyJob?.cancel(); readyJob = job }
         }
     }
 
     /** The start frame goes first, once the socket is open; the socket can open before [start] has it in hand. */
-    private fun sendStart(link: Link) {
+    private fun sendStart(connection: Connection) {
         val (targetSocket, history) = synchronized(lock) {
-            val open = link.socket
-            if (stopped || link.gen != generation || !link.opened || link.started || open == null) return
-            link.started = true
+            val open = connection.socket
+            if (stopped || connection.gen != generation || !connection.opened || connection.started || open == null) return
+            connection.started = true
             open to if (everReady) state.value.lines else emptyList()
         }
         val echo = audio.echoCancellation
