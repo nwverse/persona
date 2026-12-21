@@ -5,6 +5,7 @@ unchanged. When enabled, /api/v1/model-config advertises switch_all + overrides_
 /switch-sources, /switch-all, /overrides/restore, /direction-pins, /conversation-picks, /assistant/segments,
 and /mock/switch_all?reset=1.
 """
+import copy
 import os
 from urllib.parse import unquote
 
@@ -82,14 +83,14 @@ def register(d):
 
     hub = d.hub
     state = {}
-    initial_assistant = hub.MODEL_BINDINGS.get("assistant")
+    initial_assistant = copy.deepcopy(hub.MODEL_BINDINGS.get("assistant"))
 
     def reset():
         with hub.MODEL_CONFIG_LOCK:
             if initial_assistant is None:
                 hub.MODEL_BINDINGS.pop("assistant", None)
             else:
-                hub.MODEL_BINDINGS["assistant"] = initial_assistant
+                hub.MODEL_BINDINGS["assistant"] = copy.deepcopy(initial_assistant)
         state.clear()
         state.update({
             "revision": "rev-1",

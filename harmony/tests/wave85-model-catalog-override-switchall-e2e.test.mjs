@@ -205,8 +205,14 @@ test('a 404 or ordinary 409 cannot authorize handoff; only an undelivered explic
   assert.equal((await call(path + '/switch', 'POST', handoff, 409)).delivered, 'none');
   assert.deepEqual((await call('/mock/model_pick')).switch_requests, [handoff]);
   await call(path + '/model', 'PUT', pick);
-  const pinned = await call(path + '/model', 'PUT', buildModelPickPinBody(true, main.machine_id));
+  const pin = buildModelPickPinBody(true, main.machine_id);
+  assert.deepEqual(pin, { pinned: true, machine_id: 'server' });
+  const pinned = await call(path + '/model', 'PUT', pin);
   assert.deepEqual(pinned.model_pick, { launcher: 'claude', model: 'haiku', pinned: true });
+  assert.deepEqual((await call('/mock/model_pick')).requests.at(-1), {
+    method: 'PUT', session_id: main.session_id, pinned: true
+  });
+  assert.deepEqual(mainConversationData(await call('/api/v1/assistant')).model_pick, pinned.model_pick);
   await call(path + '/model', 'DELETE');
   await call(path + '/model', 'PUT', buildModelPickPinBody(true, main.machine_id), 400);
 });
