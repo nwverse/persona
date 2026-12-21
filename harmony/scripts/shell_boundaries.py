@@ -153,6 +153,9 @@ def violations(path, source, new_component):
             yield f'{path}: cannot verify ownership of an escaped module specifier'
         elif owner in MODELS and (target in HOSTS or target.startswith(('components/', 'pages/'))):
             yield f'{path}: non-UI fragment cannot import {target}'
+        elif owner in MODELS and target == ARKUI and (
+                declaration[:2] != ['import', 'type'] and (not bindings or any(not b.type_only for b in bindings.values()))):
+            yield f'{path}: non-UI fragment cannot import runtime symbols from {target}'
         elif target in FRAGMENTS:
             allowed = ({MODELS[target]} if target in MODELS else FRAGMENTS[target].keys() | HELPERS.get(target, set()))
             if path != INDEX:
@@ -386,8 +389,34 @@ def arkui_type_reference(source, i):
         return True
     # A colon also introduces an object value or a ternary branch. Accept
     # annotations on variables, return types, parameters and declared fields only.
-    if w[i - 2] == ')' or w[i - 3] in ('let', 'const', 'var'):
+    if w[i - 3] in ('let', 'const', 'var'):
         return True
+    if w[i - 2] == ')':
+        # Only a return-type annotation follows a function/method parameter list,
+        # never a call inside a ternary branch (`flag ? fallback() : Control`).
+        open_paren = next((a for a, b in source.ends.items() if b == i - 2), None)
+        if open_paren is None:
+            return False
+        j = i + 1
+        while j < len(w) and (w[j] in ('|', '&', '.', '<', '>', '[', ']', ',') or (
+                j > i + 1 and w[j - 1] in ('|', '&', '.', '<', ',') and w[j][0].isalnum())):
+            j += 1
+        if w[j:j + 1] == ['=>']:
+            return open_paren == 0 or w[open_paren - 1] in ('=', '(', ',', ':', '?', 'return', '=>', 'async', '{', ';')
+        if w[j:j + 1] == ['{']:
+            if open_paren >= 1 and w[open_paren - 1] == 'function':
+                return True
+            if open_paren >= 2 and w[open_paren - 2] == 'function':
+                return True
+            enclosing = max((a for a, b in source.ends.items() if a < open_paren < b), default=None)
+            if enclosing is not None and w[enclosing] == '{' and (open_paren - 1) in source.direct(enclosing) and w[open_paren - 2] not in ('?', '=', ':'):
+                k = enclosing - 1
+                while k >= 0 and w[k] not in (';', '{', '}', '(', ')'):
+                    if w[k] in ('struct', 'class', 'interface'):
+                        return True
+                    k -= 1
+            return False
+        return False
     parent = max((a for a, b in source.ends.items() if a < i < b), default=None)
     if parent is None:
         return False

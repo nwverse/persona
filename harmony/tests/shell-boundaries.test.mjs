@@ -353,13 +353,14 @@ test('imported ArkUI controls retain their original mount budget; types do not g
   assert.match(checkTrees({ ...tree, [nav]: moved.replace('({})', '({}); CapsuleSegmentButtonV2({})') }, base).join(), /new mount/);
   assert.match(checkTrees({ ...tree, [nav]: moved.replace('import type', 'import') }, base).join(), /new import.*State/);
   for (const alias of ['const Alt = CapsuleSegmentButtonV2; Alt({})',
-    'const controls = { Alt: CapsuleSegmentButtonV2 }; controls.Alt({})']) {
+    'const controls = { Alt: CapsuleSegmentButtonV2 }; controls.Alt({})',
+    'const Alt = flag ? fallback() : CapsuleSegmentButtonV2; Alt({})']) {
     const indirect = moved.replace('CapsuleSegmentButtonV2({})', alias);
     for (const before of [base, tree]) {
       assert.match(checkTrees({ ...tree, [nav]: indirect }, before).join(), /CapsuleSegmentButtonV2 directly; indirect mounts/);
     }
   }
-  const typed = moved + 'function accept(control: CapsuleSegmentButtonV2): void {}';
+  const typed = moved + 'function accept(control: CapsuleSegmentButtonV2): void {} class Derived extends Base { make(): CapsuleSegmentButtonV2 { return x; } }';
   assert.deepEqual(checkTrees({ ...tree, [nav]: typed }, base), []);
   const context = "import type { UIContext } from '@kit.ArkUI'; function show(ui: UIContext): void {}";
   assert.deepEqual(checkTrees({ ...tree, [banner]: context + leaves[banner] }, base), []);
@@ -386,6 +387,7 @@ test('non-UI model fragments cannot take UI dependencies or mount native or loca
       ["import { ExistingSheet } from '../components/ExistingSheet';", /non-UI fragment cannot import components\/ExistingSheet/],
       ["import { sidebarGroupColor } from '../components/SidebarConversationGroups';", /cannot import components\/SidebarConversationGroups/],
       ["import type { Page } from '../pages/Page';", /non-UI fragment cannot import pages\/Page/],
+      ["import { CapsuleSegmentButtonV2 } from '@kit.ArkUI';", /non-UI fragment cannot import runtime symbols from package:@kit\.ArkUI/],
       ["function render() { Text('extra') }", /non-UI fragment cannot mount Text/],
       ['function render() { ExistingSheet({}) }', /non-UI fragment cannot mount ExistingSheet/]
     ]) {
