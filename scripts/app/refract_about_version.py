@@ -327,7 +327,10 @@ def kotlin_code_only(source: str) -> str:
                 index += 1
             elif char == "}" and depth:
                 code.append(char)
-                stack.pop()
+                if depth == 1:
+                    stack.pop()
+                else:
+                    stack[-1] = (kind, depth - 1)
                 index += 1
             elif char == "{" and depth:
                 stack[-1] = (kind, depth + 1)
@@ -367,12 +370,22 @@ def kotlin_code_only(source: str) -> str:
                     stack.pop()
         else:
             if char == "\\" and kind == "string":
-                code.append("  ")
-                index += 2
-            elif (kind == "raw" and source.startswith('"""', index)) or (kind == "string" and char == '"'):
-                terminator = 3 if kind == "raw" else 1
-                code.append(" " * terminator)
-                index += terminator
+                code.append(" ")
+                if index + 1 < len(source):
+                    code.append("\n" if following == "\n" else " ")
+                    index += 2
+                else:
+                    index += 1
+            elif kind == "raw" and source.startswith('"""', index):
+                end = index + 3
+                while end < len(source) and source[end] == '"':
+                    end += 1
+                code.append(" " * (end - index))
+                index = end
+                stack.pop()
+            elif kind == "string" and char == '"':
+                code.append(" ")
+                index += 1
                 stack.pop()
             elif char == "$" and following == "{":
                 code.append("${")
