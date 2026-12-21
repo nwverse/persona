@@ -47,19 +47,42 @@ IOS_ONLY_TOOLS = {
 
 
 def matching(text, start):
-    """Index just past the bracket that closes the one at text[start], skipping string literals."""
+    """Index just past the bracket that closes the one at text[start], skipping Swift comments and string literals."""
     pairs = {"(": ")", "[": "]"}
     stack = [pairs[text[start]]]
-    i = start + 1
-    while i < len(text):
+    i, n = start + 1, len(text)
+    while i < n:
         c = text[i]
+        if text.startswith("//", i):
+            nl = text.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if text.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            if depth:
+                raise ValueError("unclosed block comment near %r" % text[start:start + 80])
+            continue
         if text.startswith('"""', i):
-            i = text.index('"""', i + 3) + 3
+            i += 3
+            while i < n and not text.startswith('"""', i):
+                i += 2 if text[i] == "\\" else 1
+            if i >= n:
+                raise ValueError("unclosed multiline string near %r" % text[start:start + 80])
+            i += 3
             continue
         if c == '"':
             i += 1
-            while text[i] != '"':
+            while i < n and text[i] != '"':
                 i += 2 if text[i] == "\\" else 1
+            if i >= n:
+                raise ValueError("unclosed string literal near %r" % text[start:start + 80])
             i += 1
             continue
         if c in pairs:
