@@ -19,7 +19,23 @@ func (d *Driver) readSessionPage(sid string, p traexstore.PageParams) (traexstor
 	threadID := d.identity.ResolveThread(sid)
 	page, history, err := d.store.ReadPage(threadID, p)
 	if err == nil {
-		return page, history, nil
+		liveLog := d.liveLogSnapshot(sid, threadID)
+		if len(liveLog) == 0 {
+			return page, history, nil
+		}
+		maxLiveSeq := liveLog[len(liveLog)-1].Seq
+		if !page.MoreAfter && p.BeforeSeq == 0 && p.ThroughSeq == 0 && page.ToSeq >= maxLiveSeq {
+			return page, history, nil
+		}
+		diskItems, _, partial, tailErr := d.store.Tail(threadID, 0, 1)
+		if tailErr != nil && !partial {
+			return page, history, nil
+		}
+		merged := mergeDiskAndLive(diskItems, liveLog)
+		if len(merged) == len(diskItems) {
+			return page, history, nil
+		}
+		return traexstore.PageItems(merged, p), history, nil
 	}
 	if !errors.Is(err, traexstore.ErrSessionNotFound) {
 		return traexstore.Page{}, "", err
@@ -40,6 +56,57 @@ func (d *Driver) readSessionPage(sid string, p traexstore.PageParams) (traexstor
 	copy(log, st.log)
 	d.mu.Unlock()
 	return traexstore.PageItems(log, p), "", nil
+}
+
+func (d *Driver) liveLogSnapshot(sid, threadID string) []runtimesdk.SessionItem {
+	st := d.resolveState(sid)
+	if st == nil {
+		st = d.resolveState(threadID)
+	}
+	if st == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(st.log) == 0 {
+		return nil
+	}
+	log := make([]runtimesdk.SessionItem, len(st.log))
+	copy(log, st.log)
+	return log
+}
+
+func mergeDiskAndLive(disk, live []runtimesdk.SessionItem) []runtimesdk.SessionItem {
+	diskTip := int64(0)
+	seenIDs := make(map[string]struct{}, len(disk))
+	for _, it := range disk {
+		if it.Seq > diskTip {
+			diskTip = it.Seq
+		}
+		if it.ID != "" {
+			seenIDs[it.ID] = struct{}{}
+		}
+	}
+	var tail []runtimesdk.SessionItem
+	for _, it := range live {
+		if it.Seq <= diskTip {
+			continue
+		}
+		if it.ID != "" {
+			if _, ok := seenIDs[it.ID]; ok {
+				continue
+			}
+			seenIDs[it.ID] = struct{}{}
+		}
+		tail = append(tail, it)
+	}
+	if len(tail) == 0 {
+		return disk
+	}
+	merged := make([]runtimesdk.SessionItem, 0, len(disk)+len(tail))
+	merged = append(merged, disk...)
+	merged = append(merged, tail...)
+	return merged
 }
 
 // itemsResponse builds the canonical session.items result. The field set follows
