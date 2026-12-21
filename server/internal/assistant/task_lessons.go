@@ -3,14 +3,18 @@ package assistant
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/memorylab"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Lessons learned from accepted tasks (#12295, docs/assistant/todos.md "Lessons from accepted tasks"). With
@@ -106,18 +110,50 @@ func (s *Service) learnTaskLessons(ctx context.Context, t Todo, doneAt time.Time
 	cancel()
 	language := answerLanguage(s.hello(ctx).Locale)
 	in := lessonsInput(language, t, briefRef, reviews, since, answers, agents, known)
+	var verified *TaskReview
+	if len(projects) == 1 && s.reflectAutomaticOn(ctx) {
+		// The retrospective receives the task before its close released the Agents. The final accepted review is
+		// in the committed task, and must still refer to this completion.
+		if current, ok := s.todoNow(t.ID); ok && current.DoneAt != nil && current.DoneAt.Equal(doneAt) && current.Supervision != nil {
+			verified = verifiedLessonReview(current.Supervision.Reviews)
+		}
+		if verified != nil {
+			filtered := *verified
+			filtered.Checks = nil
+			for _, check := range verified.Checks {
+				if len(check.Evidence) <= 2000 && len(check.Criterion) <= 500 && !lessonHasSecret(check.Evidence) && !lessonHasSecret(check.Criterion) {
+					in.Verified = append(in.Verified, prompts.TodoLessonsGap{Criterion: check.Criterion, Evidence: check.Evidence})
+					filtered.Checks = append(filtered.Checks, check)
+				}
+			}
+			verified = &filtered
+		}
+	}
 	mctx, mcancel := context.WithTimeout(ctx, lessonsModelTimeout)
 	defer mcancel()
 	var out lessonsReply
-	err = s.models().PurposeModel("kb.project").JSONMaxNoThinking(mctx, prompts.RenderTodoLessons(prompts.TodoLessons{Language: language, Owner: s.owner(ctx)}),
-		prompts.RenderTodoLessonsInput(in), lessonsModelTokens, &out)
+	tokens := lessonsModelTokens
+	if len(in.Verified) > 0 {
+		tokens = 2400
+	}
+	err = s.models().PurposeModel("kb.project").JSONMaxNoThinking(mctx, prompts.RenderTodoLessons(prompts.TodoLessons{Language: language, Owner: s.owner(ctx), Reflect: len(in.Verified) > 0}),
+		prompts.RenderTodoLessonsInput(in), tokens, &out)
 	if err != nil {
 		if !ai.IsPaused(err) {
 			s.logf("task %s: lessons: %v (nothing learned)", t.ID, err)
 		}
 		return
 	}
-	found := tidyLessons(out)
+	if len(in.Verified) == 0 || !s.reflectAutomaticOn(ctx) || s.outcomeKBVerdict(ctx, t, nil) != todoShown {
+		verified = nil
+	}
+	if verified != nil {
+		current, ok := s.todoNow(t.ID)
+		if !ok || current.DoneAt == nil || !current.DoneAt.Equal(doneAt) || current.Supervision == nil || verifiedLessonReview(current.Supervision.Reviews) == nil {
+			verified = nil
+		}
+	}
+	found := tidyLessons(out, verified, t.ID)
 	if len(found) == 0 {
 		return
 	}
@@ -255,15 +291,18 @@ func lessonsPromptList(records []kb.ProjectMemoryRecord) []prompts.TodoLessonsKn
 // lessonsReply is what the model answers (todo/lessons).
 type lessonsReply struct {
 	Lessons []struct {
-		Kind   string `json:"kind"`
-		Text   string `json:"text"`
-		SameAs string `json:"same_as"`
+		Kind      string                                `json:"kind"`
+		Text      string                                `json:"text"`
+		SameAs    string                                `json:"same_as"`
+		Procedure *assistantwire.MemoryReflectProcedure `json:"procedure,omitempty"`
+		Criterion string                                `json:"criterion,omitempty"`
+		Evidence  string                                `json:"evidence,omitempty"`
 	} `json:"lessons"`
 }
 
 // tidyLessons keeps what the model answered that can be a lesson: a known kind, text that is not empty, at most
 // lessonsPerTask, each text once. One that looks like it holds a credential is dropped rather than shortened.
-func tidyLessons(r lessonsReply) []kb.FoundLesson {
+func tidyLessons(r lessonsReply, review *TaskReview, todoID string) []kb.FoundLesson {
 	var out []kb.FoundLesson
 	seen := map[string]bool{}
 	for _, l := range r.Lessons {
@@ -273,12 +312,49 @@ func tidyLessons(r lessonsReply) []kb.FoundLesson {
 			continue
 		}
 		seen[key] = true
-		out = append(out, kb.NewFoundLesson(kind, text, strings.TrimSpace(l.SameAs)))
+		found := kb.NewFoundLesson(kind, text, strings.TrimSpace(l.SameAs))
+		if kind == kb.LessonImprovement && review != nil && todoID != "" && l.Procedure != nil && safeReflectProcedure(*l.Procedure) {
+			for _, check := range review.Checks {
+				if check.Met && check.Criterion == l.Criterion && check.Evidence == l.Evidence && l.Evidence != "" && !lessonHasSecret(l.Criterion) && !lessonHasSecret(l.Evidence) {
+					found = found.WithSOP(assistantwire.MemoryReflectSOP{Procedure: *l.Procedure, Cases: []assistantwire.MemoryReflectCase{{
+						TodoID: wireids.TodoID(todoID), ReviewedAt: review.At.UTC().Format(time.RFC3339Nano), Criterion: l.Criterion, Evidence: l.Evidence,
+					}}})
+					break
+				}
+			}
+		}
+		out = append(out, found)
 		if len(out) == lessonsPerTask {
 			break
 		}
 	}
 	return out
+}
+
+// Only a completed, positively checked acceptance can contribute a verified SOP case.
+func verifiedLessonReview(reviews []TaskReview) *TaskReview {
+	if len(reviews) == 0 {
+		return nil
+	}
+	r := &reviews[len(reviews)-1]
+	if r.Verdict != reviewAccepted || r.Cannot || r.UserCheck || r.At.IsZero() || len(r.Checks) == 0 || slices.ContainsFunc(r.Checks, func(check ReviewCheck) bool {
+		return !check.Met || strings.TrimSpace(check.Criterion) == "" || strings.TrimSpace(check.Evidence) == ""
+	}) {
+		return nil
+	}
+	return r
+}
+
+func safeReflectProcedure(p assistantwire.MemoryReflectProcedure) bool {
+	if !memorydream.ValidProcedure(p) {
+		return false
+	}
+	for _, field := range [][]string{p.Preconditions, p.Steps, p.Exceptions, p.Permissions, {p.Success, p.Rollback, p.Regression}} {
+		if slices.ContainsFunc(field, lessonHasSecret) {
+			return false
+		}
+	}
+	return true
 }
 
 // lessonHasSecret: what the shared-transcript scrub would redact in text (private keys, bearer tokens, credential

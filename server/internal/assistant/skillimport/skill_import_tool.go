@@ -35,10 +35,10 @@ func skillImportArguments(raw json.RawMessage) (skillImportInput, error) {
 		return in, errors.New("skill_import_request")
 	}
 	if in.Op == "preview" {
-		if len(in.Archive) == 0 || in.Reference != "" || in.Environment != "" {
+		if len(in.Archive) == 0 && in.ReflectProposal == "" || in.Reference != "" || in.Environment != "" {
 			return in, errors.New("skill_import_request")
 		}
-	} else if in.Reference == "" || in.Environment == "" || (in.Op == "install") != (len(in.Archive) > 0) {
+	} else if in.Reference == "" || in.Environment == "" || (in.Op == "install") != (len(in.Archive) > 0 || in.ReflectProposal != "") {
 		return in, errors.New("skill_import_request")
 	}
 	return in, nil
@@ -48,6 +48,10 @@ func skillImportArguments(raw json.RawMessage) (skillImportInput, error) {
 // or an undo first asks the user on a card, which shows the node's receipt and nothing the model wrote.
 func (c *Component) Tool(ctx context.Context, machine, self string, raw json.RawMessage) (string, error) {
 	in, err := skillImportArguments(raw)
+	if err != nil {
+		return "", err
+	}
+	in, err = c.resolveReflectImport(ctx, in)
 	if err != nil {
 		return "", err
 	}

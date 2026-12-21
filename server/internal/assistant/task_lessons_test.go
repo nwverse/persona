@@ -12,9 +12,110 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func testReflectProcedure() assistantwire.MemoryReflectProcedure {
+	return assistantwire.MemoryReflectProcedure{Preconditions: []string{"The failure is reproducible"}, Steps: []string{"Run the focused check"}, Success: "The check passes", Exceptions: []string{"Stop on a failed check"}, Permissions: []string{}, Rollback: "Undo the local change", Regression: "Repeat the check"}
+}
+
+func TestReflectTaskAcceptanceEvidence(t *testing.T) {
+	s, f, todo := lessonsEnv(t, true)
+	setSettings(t, s, func(v *Settings) { v.MemoryDreaming = new(true) })
+	checks := completeReviewChecks(todo)
+	if len(checks) == 0 {
+		t.Fatal("fixture has no acceptance evidence")
+	}
+	answer, err := json.Marshal(map[string]any{"lessons": []any{map[string]any{
+		"kind": "improvement", "text": "Run the focused check.", "procedure": testReflectProcedure(), "criterion": checks[0].Criterion, "evidence": checks[0].Evidence,
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.lessons = string(answer)
+	f.mu.Unlock()
+	acceptAfterRework(t, s, todo)
+	learned := kbEng(t, s).ProjectLessons("天气-app").Live
+	if len(learned) != 1 || learned[0].SOP == nil || len(learned[0].SOP.Cases) != 1 || string(learned[0].SOP.Cases[0].TodoID) != todo.ID || learned[0].SOP.Cases[0].Evidence != checks[0].Evidence {
+		t.Fatalf("verified SOP case missing: %+v", learned)
+	}
+	if calls := lessonsAsked(f); len(calls) != 1 || !strings.Contains(calls[0].User, checks[0].Evidence) {
+		t.Fatalf("model did not receive the verified check: %+v", calls)
+	}
+	var reply lessonsReply
+	if err := json.Unmarshal(answer, &reply); err != nil {
+		t.Fatal(err)
+	}
+	review := TaskReview{Verdict: reviewAccepted, At: time.Now(), Checks: checks}
+	reply.Lessons[0].Evidence = "Fabricated evidence"
+	for _, r := range []*TaskReview{&review, nil} {
+		found := tidyLessons(reply, r, todo.ID)
+		planned := kb.PlanLessons(kb.ProjectLessons{}, todo.ID, "another-completion", time.Now(), found)
+		if len(planned) != 1 || planned[0].SOP != nil {
+			t.Fatalf("unverified model output gained a case: %+v", planned)
+		}
+	}
+	review.Checks[0].Met = false
+	if verifiedLessonReview([]TaskReview{review}) != nil {
+		t.Fatal("unmet review qualified")
+	}
+}
+
+func TestReflectMasterSwitchPreservesManualManagement(t *testing.T) {
+	s, _, _ := lessonsEnv(t, true)
+	e := kbEng(t, s)
+	const project = "天气-app"
+	path := "/api/v1/kb/projects/" + project + "/lessons"
+	appendTestLesson(t, e, project, "lesson-reflect", kb.LessonImprovement, "Run the focused check.", time.Now())
+	nomination, err := json.Marshal(map[string]any{"text": "Run the focused check.", "skill_procedure": testReflectProcedure()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setSettings(t, s, func(v *Settings) { v.MemoryDreaming = new(false) })
+	if w := serve(s, http.MethodPut, path+"/lesson-reflect", string(nomination)); w.Code != http.StatusOK {
+		t.Fatalf("manual nomination with dreaming off: %d %s", w.Code, w.Body)
+	}
+	view := func() []assistantwire.MemoryReflectProposal {
+		t.Helper()
+		w := serve(s, http.MethodGet, path, "")
+		var out struct {
+			Proposals []assistantwire.MemoryReflectProposal `json:"reflect_proposals"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+			t.Fatalf("proposal read: %d %s", w.Code, w.Body)
+		}
+		return out.Proposals
+	}
+	s.memoryDreams().DreamTickNow(t.Context())
+	if got := view(); len(got) != 0 {
+		t.Fatalf("off generated proposals: %+v", got)
+	}
+	setSettings(t, s, func(v *Settings) { v.MemoryDreaming = new(true) })
+	s.memoryDreams().DreamTickNow(t.Context())
+	proposals := view()
+	if len(proposals) != 1 || proposals[0].Status != assistantwire.MemoryReflectProposalStatusPending {
+		t.Fatalf("on did not generate proposal: %+v", proposals)
+	}
+	setSettings(t, s, func(v *Settings) { v.MemoryDreaming = new(false) })
+	s.memoryDreams().DreamTickNow(t.Context())
+	if got := view(); len(got) != 1 || got[0].ID != proposals[0].ID {
+		t.Fatalf("off lost retained history: %+v", got)
+	}
+	current := e.ProjectLessons(project).Live[0]
+	if w := serve(s, http.MethodPut, path+"/"+current.ID, `{"text":"Use the corrected check."}`); w.Code != http.StatusOK {
+		t.Fatalf("manual correction with dreaming off: %d %s", w.Code, w.Body)
+	}
+	current = e.ProjectLessons(project).Live[0]
+	if w := serve(s, http.MethodDelete, path+"/"+current.ID, ""); w.Code != http.StatusOK {
+		t.Fatalf("manual deletion with dreaming off: %d %s", w.Code, w.Body)
+	}
+	if got := view(); len(got) != 1 || got[0].Status != assistantwire.MemoryReflectProposalStatusObsolete || len(e.ProjectLessons(project).Live) != 0 {
+		t.Fatalf("delete lost history or left draft active: %+v", got)
+	}
+}
 
 const lessonsAnswer = `{"lessons":[
 	{"kind":"missing_context","text":"登录页要在 iPad 原版模拟器上复现，瘦身的复现不了。","same_as":""},
@@ -248,7 +349,7 @@ func TestTidyLessons(t *testing.T) {
 		{"kind":"missing_context","text":"A fourth lesson."}]}`), &r); err != nil {
 		t.Fatal(err)
 	}
-	got := tidyLessons(r)
+	got := tidyLessons(r, nil, "")
 	if len(got) != 3 || got[0] != kb.NewFoundLesson("improvement", "Run the focused test first.", "lesson-a") ||
 		got[1].Text() != "Skip the full rebuild." || got[2].Text() != "Check the landscape layout." {
 		t.Fatalf("tidy = %+v", got)

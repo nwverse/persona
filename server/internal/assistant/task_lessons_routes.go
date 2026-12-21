@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/memorydream"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -74,7 +76,11 @@ func (s *Service) lessonsView(r *http.Request, e *kb.Engine, slug string) map[st
 	if list == nil {
 		list = []lessonView{}
 	}
-	return map[string]any{"enabled": s.taskLessons(r.Context()), "lessons": list}
+	view := map[string]any{"enabled": s.taskLessons(r.Context()), "lessons": list}
+	if history, err := e.ProjectMemoryHistory(slug); err == nil {
+		view["reflect_proposals"] = memorydream.ProjectProposals(slug, history, now)
+	}
+	return view
 }
 
 func (s *Service) taskLessonRoutes(engine func(http.ResponseWriter, *http.Request) *kb.Engine) {
@@ -140,7 +146,8 @@ func (s *Service) taskLessonRoutes(engine func(http.ResponseWriter, *http.Reques
 	})
 	s.handle("PUT /api/v1/kb/projects/{id}/lessons/{lesson}", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Text string `json:"text"`
+			Text           string                                `json:"text"`
+			SkillProcedure *assistantwire.MemoryReflectProcedure `json:"skill_procedure,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -151,13 +158,23 @@ func (s *Service) taskLessonRoutes(engine func(http.ResponseWriter, *http.Reques
 			apierr.Write(w, http.StatusBadRequest, errLessonEmpty)
 			return
 		}
+		if in.SkillProcedure != nil && !safeReflectProcedure(*in.SkillProcedure) {
+			apierr.Write(w, http.StatusBadRequest, errors.New("the skill procedure is incomplete or unsafe"))
+			return
+		}
 		change(w, r, func(old kb.ProjectMemoryRecord, now string) (kb.ProjectMemoryRecord, bool) {
-			if old.Conclusion == text {
+			if old.Conclusion == text && in.SkillProcedure == nil {
 				return old, false // unchanged: nothing to write
 			}
 			rec := old
 			rec.ID, rec.SupersedesID, rec.Conclusion = "lesson-edit-"+randomHex(8), old.ID, text
 			rec.Verification, rec.Origin, rec.RecordedAt, rec.LastSeenAt = kb.ProjectMemoryOwner, kb.OriginHuman, now, now
+			if old.Conclusion != text {
+				rec.SOP = nil
+			}
+			if in.SkillProcedure != nil {
+				rec.SOP = &assistantwire.MemoryReflectSOP{Procedure: *in.SkillProcedure, Cases: []assistantwire.MemoryReflectCase{}, OwnerRequested: true}
+			}
 			return rec, true
 		})
 	})

@@ -55,6 +55,12 @@ func (s *Service) memoryDreaming(ctx context.Context) bool {
 	return s.memoryDreamingOn(ctx, s.settings(ctx))
 }
 
+// Automatic reflection requires a readable current owner choice. Manual reads and edits use their own gates.
+func (s *Service) reflectAutomaticOn(ctx context.Context) bool {
+	v, ok := s.savedSettings(ctx)
+	return ok && s.memoryDreamingOn(ctx, v) && !s.hello(ctx).Assistant.Standby
+}
+
 // memoryDreamUserText is the text the owner typed in item it, as a conversation's extension reads it; false for
 // anything else.
 func memoryDreamUserText(it proto.Item) (string, bool) {
@@ -75,8 +81,9 @@ var _ memorydream.Host = memoryDreamHost{}
 // Binding reads the settings once: the confirmed main computer is worked out from that same read, when a pass asks.
 func (h memoryDreamHost) Binding(ctx context.Context) memorydream.Binding {
 	s := h.s
-	cfg := s.settings(ctx)
-	return memorydream.NewBinding(cfg.MachineID, cfg.Main, s.memoryDreamingOn(ctx, cfg), func(ctx context.Context) string {
+	v, ok := s.savedSettings(ctx)
+	cfg := s.effective(ctx, v)
+	return memorydream.NewBinding(cfg.MachineID, cfg.Main, ok && s.memoryDreamingOn(ctx, cfg), func(ctx context.Context) string {
 		return s.confirmedMainMachine(ctx, cfg)
 	}).WithLeaderSources(s.supervisors(ctx), s.directionMachineNow)
 }

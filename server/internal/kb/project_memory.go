@@ -18,6 +18,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -29,6 +30,10 @@ const (
 	// A lesson learned from an accepted task, and the tombstone of one the owner deleted (project_lessons.go).
 	ProjectMemoryLesson        = "lesson"
 	ProjectMemoryLessonRetired = "lesson_retired"
+	// Reflect receipts keep earlier versions readable without treating automatic deduplication as owner deletion.
+	ProjectMemoryLessonMerged    = "lesson_merged"
+	ProjectMemoryReflectConflict = "reflect_conflict"
+	ProjectMemoryReflectSkill    = "reflect_skill"
 	// A generic tombstone for an outcome, decision or pitfall the owner or a bound direction lead retired
 	// (#33599). It hides the record its supersedes_id names through the same generic supersedes filter.
 	ProjectMemoryRetired = "memory_retired"
@@ -55,26 +60,30 @@ var ErrMemoryRetireLesson = errors.New("lessons are retired through the project 
 // its text in Conclusion and adds Kind, how many accepted tasks taught it (Seen), when it was first and last taught,
 // and the to-dos that taught it (Sources, the newest last).
 type ProjectMemoryRecord struct {
-	ID           string   `json:"id"`
-	TodoID       string   `json:"todo_id"`
-	Agent        string   `json:"agent"`
-	Turn         int      `json:"turn"`
-	ItemIndex    int      `json:"item_index"`
-	Type         string   `json:"type,omitempty"`
-	Conclusion   string   `json:"conclusion"`
-	Links        []string `json:"links"`
-	Question     string   `json:"question,omitempty"`
-	Decision     string   `json:"decision"`
-	Reason       string   `json:"reason"`
-	Verification string   `json:"verification,omitempty"`
-	Origin       string   `json:"origin,omitempty"`
-	RecordedAt   string   `json:"recorded_at,omitempty"`
-	SupersedesID string   `json:"supersedes_id,omitempty"`
-	Kind         string   `json:"kind,omitempty"`
-	Seen         int      `json:"seen,omitempty"`
-	FirstSeenAt  string   `json:"first_seen_at,omitempty"`
-	LastSeenAt   string   `json:"last_seen_at,omitempty"`
-	Sources      []string `json:"sources,omitempty"`
+	ID             string                           `json:"id"`
+	TodoID         string                           `json:"todo_id"`
+	Agent          string                           `json:"agent"`
+	Turn           int                              `json:"turn"`
+	ItemIndex      int                              `json:"item_index"`
+	Type           string                           `json:"type,omitempty"`
+	Conclusion     string                           `json:"conclusion"`
+	Links          []string                         `json:"links"`
+	Question       string                           `json:"question,omitempty"`
+	Decision       string                           `json:"decision"`
+	Reason         string                           `json:"reason"`
+	Verification   string                           `json:"verification,omitempty"`
+	Origin         string                           `json:"origin,omitempty"`
+	RecordedAt     string                           `json:"recorded_at,omitempty"`
+	SupersedesID   string                           `json:"supersedes_id,omitempty"`
+	Kind           string                           `json:"kind,omitempty"`
+	Seen           int                              `json:"seen,omitempty"`
+	FirstSeenAt    string                           `json:"first_seen_at,omitempty"`
+	LastSeenAt     string                           `json:"last_seen_at,omitempty"`
+	Sources        []string                         `json:"sources,omitempty"`
+	ExpiresAt      string                           `json:"expires_at,omitempty"`
+	ReflectState   assistantwire.MemoryReflectState `json:"reflect_state,omitempty"`
+	ReflectSources []string                         `json:"reflect_sources,omitempty"`
+	SOP            *assistantwire.MemoryReflectSOP  `json:"sop,omitempty"`
 }
 
 // ProjectMemoryDispatch is the bounded, newest-first project context for a dispatch. Decisions superseded by a newer
@@ -327,6 +336,7 @@ func (e *Engine) ProjectMemoryForDispatch(slug string, outcomesMost, decisionsMo
 		return out, false
 	}
 	superseded := map[string]bool{}
+	now := time.Now()
 	_ = linesBack(f, info.Size(), logChunk, func(line []byte) bool {
 		var record ProjectMemoryRecord
 		if len(bytes.TrimSpace(line)) == 0 || json.Unmarshal(line, &record) != nil {
@@ -334,6 +344,13 @@ func (e *Engine) ProjectMemoryForDispatch(slug string, outcomesMost, decisionsMo
 		}
 		if record.SupersedesID != "" {
 			superseded[record.SupersedesID] = true
+		}
+		if ProjectMemoryExpired(record, now) {
+			switch record.Type {
+			case "", ProjectMemoryOutcome, ProjectMemoryDecision, ProjectMemoryPitfall:
+				ok = true
+			}
+			return true
 		}
 		switch record.Type {
 		case "", ProjectMemoryOutcome:
@@ -818,7 +835,7 @@ func (e *Engine) RetireProjectMemoryDetailed(slug, id, reason, by string, now ti
 	if err != nil {
 		return ProjectMemoryRecord{}, "", err
 	}
-	if target.Type == ProjectMemoryLesson || target.Type == ProjectMemoryLessonRetired {
+	if target.Type == ProjectMemoryLesson || target.Type == ProjectMemoryLessonRetired || target.Type == ProjectMemoryLessonMerged {
 		return ProjectMemoryRecord{}, "", ErrMemoryRetireLesson
 	}
 	if target.Type == ProjectMemoryRetired {
@@ -941,8 +958,12 @@ func (e *Engine) ProjectMemoryEffective(slug string) []projectMemoryEntry {
 		}
 	}
 	var out []projectMemoryEntry
+	now := time.Now()
 	for i := len(all) - 1; i >= 0; i-- {
 		r := all[i]
+		if ProjectMemoryExpired(r, now) {
+			continue
+		}
 		switch r.Type {
 		case "", ProjectMemoryOutcome:
 			if superseded[r.ID] {
@@ -1162,6 +1183,7 @@ func (e *Engine) AcceptedProjectMemoryLinks(slug string, maxLinks int) []string 
 	superseded := map[string]bool{}
 	seen := map[string]bool{}
 	var out []string
+	now := time.Now()
 	_ = linesBack(io.NewSectionReader(f, start, remaining), remaining, logChunk, func(line []byte) bool {
 		if partialFirstLine && remaining == int64(len(line)) {
 			return false
@@ -1173,6 +1195,9 @@ func (e *Engine) AcceptedProjectMemoryLinks(slug string, maxLinks int) []string 
 		}
 		if r.SupersedesID != "" {
 			superseded[r.SupersedesID] = true
+		}
+		if ProjectMemoryExpired(r, now) {
+			return true
 		}
 		if r.Type == ProjectMemoryRetired || r.Type == ProjectMemoryLessonRetired {
 			return true

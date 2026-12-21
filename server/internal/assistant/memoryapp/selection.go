@@ -128,6 +128,9 @@ func EntryScene(info sceneuse.InfoUse, f Assembly) sceneuse.Scene {
 
 // entryCarried: entry e, of info, goes where f says, by usage's rule for its scene.
 func entryCarried(e proto.AssistantEntry, info sceneuse.InfoUse, f Assembly, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule) bool {
+	if entryRetired(e, f.memoryNow, f.memoryTodoClosed, f.role == RoleStanding) {
+		return false
+	}
 	if !f.scene.Applicable(e, f.role == RoleStanding, f.memoryCheck, f.memoryPlace, f.memoryMain, f.memoryRole, f.memoryNow, f.memoryTodoClosed) {
 		return false
 	}
@@ -147,6 +150,47 @@ func entryCarried(e proto.AssistantEntry, info sceneuse.InfoUse, f Assembly, rul
 	return false
 }
 
+// entryRetired enforces explicit lifecycle bounds separately from the optional applicability experiment. Closing a
+// task removes its standing context while keeping its recorded decision available to history and explicit recall.
+func entryRetired(e proto.AssistantEntry, now time.Time, todoClosed func(string) bool, standing bool) bool {
+	if e.Status == proto.AssistantEntryStatusExpired || e.Status == proto.AssistantEntryStatusWrong || e.Status == proto.AssistantEntryStatusSuperseded ||
+		!now.IsZero() && !e.ExpiresAt.IsZero() && !now.Before(e.ExpiresAt) {
+		return true
+	}
+	if todoClosed == nil {
+		return false
+	}
+	if e.When != nil && e.When.End != nil && e.When.End.Event == "todo_closed" && todoClosed(e.When.End.Ref) {
+		return true
+	}
+	if w := e.Where; w != nil && w.Mode == proto.AssistantEntryApplicabilityLimited && len(w.Places) > 0 {
+		allClosedTasks := func(places []proto.AssistantEntryPlace) bool {
+			for _, place := range places {
+				if place.Kind != proto.AssistantEntryPlaceTask || !todoClosed(string(place.ID)) {
+					return false
+				}
+			}
+			return true
+		}
+		if allClosedTasks(w.Places) && allClosedTasks(w.Reincluded) {
+			return true
+		}
+	}
+	if standing && e.Where == nil && e.MemoryExtension == "" {
+		hasTask := false
+		for _, tag := range e.Tag {
+			if ref, ok := strings.CutPrefix(tag, "todo:"); ok {
+				if !todoClosed(ref) {
+					return false
+				}
+				hasTask = true
+			}
+		}
+		return hasTask
+	}
+	return false
+}
+
 // SelectEntities keeps known non-sensitive extension memory within the same verified scene.
 func SelectEntities(entries []Entry, f Assembly, info func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule) []Entry {
 	if len(entries) == 0 {
@@ -158,6 +202,9 @@ func SelectEntities(entries []Entry, f Assembly, info func(proto.AssistantEntry)
 			continue
 		}
 		ae := e.Assistant(f.memoryLang)
+		if entryRetired(ae, f.memoryNow, f.memoryTodoClosed, f.role == RoleStanding) {
+			continue
+		}
 
 		ae.Scope.Executor = MemoryExecutor(ae, f.memoryCheck, f.memoryRole)
 		if !f.scene.Applicable(ae, false, f.memoryCheck, f.memoryPlace, f.memoryMain, f.memoryRole, f.memoryNow, f.memoryTodoClosed) {

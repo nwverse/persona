@@ -27,12 +27,13 @@ import (
 // and the cards it was asked to put up, answered with answer.
 type fakeHost struct {
 	*platformtest.FakeBase
-	machine string
-	id      string
-	change  sync.Mutex
-	mu      sync.Mutex
-	asked   []proto.Interaction
-	answer  proto.Resolution
+	machine         string
+	id              string
+	change          sync.Mutex
+	mu              sync.Mutex
+	asked           []proto.Interaction
+	answer          proto.Resolution
+	reflectProposal assistantwire.MemoryReflectProposal
 	// lockedAtAsk: the change lock was held while a card waited.
 	lockedAtAsk bool
 }
@@ -64,7 +65,18 @@ func (h *fakeHost) AssistantCwd(d assistantwire.Device) string {
 
 func (h *fakeHost) AssistantRel() string { return ".persona/assistant-" + h.id }
 
+func (h *fakeHost) AssistantPaths(d assistantwire.Device) (string, string) {
+	return h.AssistantCwd(d), h.AssistantRel()
+}
+
 func (h *fakeHost) AssistantID() string { return h.id }
+
+func (h *fakeHost) ReflectSkill(_ context.Context, project, id string) (assistantwire.MemoryReflectProposal, error) {
+	if h.reflectProposal.Project != project || string(h.reflectProposal.ID) != id {
+		return assistantwire.MemoryReflectProposal{}, errors.New("proposal not found")
+	}
+	return h.reflectProposal, nil
+}
 
 func (h *fakeHost) SettingsChange() sync.Locker { return &h.change }
 

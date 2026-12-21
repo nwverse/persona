@@ -98,6 +98,12 @@ func (c *Component) Loop(ctx context.Context) {
 
 func (c *Component) memoryDreamTick(ctx context.Context) {
 	c.recoverMemoryDreamRuns(ctx)
+	if !c.reflectEnabled(ctx) {
+		return
+	}
+	reflectRun, reflectCancel := context.WithTimeout(ctx, 30*time.Second)
+	c.reflectProjects(reflectRun)
+	reflectCancel()
 	run, cancel := context.WithTimeout(ctx, 90*time.Second)
 	c.memoryDream(run)
 	cancel()

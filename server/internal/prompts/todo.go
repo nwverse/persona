@@ -131,6 +131,7 @@ func RenderTodoOutcomeInput(in TodoOutcomeInput) string { return render("todo/ou
 type TodoLessons struct {
 	Language string
 	Owner    string
+	Reflect  bool
 }
 
 func RenderTodoLessons(d TodoLessons) string { return render("todo/lessons", d) }
@@ -149,6 +150,7 @@ type TodoLessonsInput struct {
 	ExpectMinutes, ActualMinutes int
 	Reply                        string
 	Known, Deleted               []TodoLessonsKnown
+	Verified                     []TodoLessonsGap
 }
 
 // TodoLessonsChange is one scope change of the task's brief: what changed and why.
