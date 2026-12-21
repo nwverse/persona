@@ -77,7 +77,7 @@ func (f adviceFunc) DispatchPolicyAdvice(_ context.Context, raw json.RawMessage)
 	return f(q), true
 }
 
-func liveDeps(t *testing.T, store *liveStore, ext any, profile *assistantwire.ModelProfile, sink func(InitialRouteChoice)) InitialDeps {
+func liveDeps(t *testing.T, store *liveStore, ext any, profile *assistantwire.ModelProfile, sink InitialRouteSink) InitialDeps {
 	t.Helper()
 	mode := func(context.Context) (string, error) {
 		return `{"mode":"live","provider":"dispatch-policy","route":true,"projects":["persona"]}`, nil
@@ -104,19 +104,21 @@ func TestStartInitialLiveRoutesWhitelistedProject(t *testing.T) {
 			{Launcher: "codex", Model: "codex/gpt-6.3-astra", Effort: "medium"},
 		}},
 	}}
-	var got InitialRouteChoice
+	var gotRole, gotRoute, gotLauncher, gotModel, gotEffort string
 	ext := adviceFunc(func(q Snapshot) proto.ToolResult {
 		p := Proposal{Schema: 1, Key: q.Key, Revision: q.Revision, Policy: q.Policy, Action: "route", Route: "astra", Reason: "test_route"}
 		b, _ := json.Marshal(p)
 		return proto.ToolResult{Content: []proto.Content{{Type: "text", Text: string(b)}}}
 	})
-	deps := liveDeps(t, store, ext, profile, func(c InitialRouteChoice) { got = c })
+	deps := liveDeps(t, store, ext, profile, func(role, route, launcher, model, effort string) {
+		gotRole, gotRoute, gotLauncher, gotModel, gotEffort = role, route, launcher, model, effort
+	})
 	cb := StartInitial(context.Background(), liveTask(), deps)
 	if cb == nil {
 		t.Fatal("expected live audit callback")
 	}
-	if got.Role != "dev" || got.Route != "astra" || got.Launcher != "codex" || got.Model != "codex/gpt-6.3-astra" || got.Effort != "medium" {
-		t.Fatalf("route choice = %+v", got)
+	if gotRole != "dev" || gotRoute != "astra" || gotLauncher != "codex" || gotModel != "codex/gpt-6.3-astra" || gotEffort != "medium" {
+		t.Fatalf("route choice = %q %q %q %q %q", gotRole, gotRoute, gotLauncher, gotModel, gotEffort)
 	}
 }
 
@@ -153,7 +155,7 @@ func TestStartInitialFailClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &liveStore{run: run, project: tc.project}
 			routed := false
-			deps := liveDeps(t, store, tc.ext, profile, func(InitialRouteChoice) { routed = true })
+			deps := liveDeps(t, store, tc.ext, profile, func(string, string, string, string, string) { routed = true })
 			_ = StartInitial(context.Background(), tc.task, deps)
 			if routed {
 				t.Fatal("fail-closed path applied a route")

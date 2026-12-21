@@ -243,9 +243,9 @@ func (s *Service) ownerWordsRelay(ctx context.Context, machine, self, text strin
 func (s *Service) initialDispatch(ctx context.Context, t *PlanTask, params map[string]any, caller models.StartPick) func(string, string, string, string) {
 	task := dc.NewInitialTask(t.planID, t.planIndex, t.TodoID, t.TaskType, caller.Tier,
 		caller.Model, caller.Launcher, caller.Effort, t.Channel, t.Runtime, t.Pool, t.RolePipeline != nil, t.StartOpID, t.run)
-	route := dc.InitialRouteCommit(s.ReworkProfile, func(c dc.InitialRouteChoice) {
-		t.Tier, t.Launcher, t.Model, t.Effort = c.Role, c.Launcher, c.Model, c.Effort
-		params["tier"], params["launcher"], params["model"], params["effort"] = c.Role, c.Launcher, c.Model, c.Effort
+	route := dc.InitialRouteCommit(s.ReworkProfile, func(role, _, launcher, model, effort string) {
+		t.Tier, t.Launcher, t.Model, t.Effort = role, launcher, model, effort
+		params["tier"], params["launcher"], params["model"], params["effort"] = role, launcher, model, effort
 	})
 	deps := dc.NewInitialDeps(s.ext, s.store(), func(c context.Context, id string) (dc.InitialPlan, error) {
 		p, err := s.loadPlan(c, id)

@@ -13,13 +13,8 @@ func InitialPermit(_ context.Context, q Snapshot) Gate {
 	return Gate{Authorized: !q.Locked && q.Kind != "unknown" && q.Kind != "", Budget: true, Lease: q.Attempt}
 }
 
-// InitialRouteChoice is the exact profile candidate an initial route proposal names.
-type InitialRouteChoice struct {
-	Role, Route, Launcher, Model, Effort string
-}
-
 type InitialProfileFunc func(context.Context) (*assistantwire.ModelProfile, error)
-type InitialRouteSink func(InitialRouteChoice)
+type InitialRouteSink func(role, route, launcher, model, effort string)
 
 // InitialRouteCommit resolves a validated proposal against the active profile and
 // hands the exact candidate to the root start path.
@@ -29,36 +24,36 @@ func InitialRouteCommit(profile InitialProfileFunc, sink InitialRouteSink) func(
 		if err != nil {
 			return err
 		}
-		choice, err := ResolveInitialRoute(q, p, prof)
+		role, route, launcher, model, effort, err := ResolveInitialRoute(q, p, prof)
 		if err != nil {
 			return err
 		}
-		sink(choice)
+		sink(role, route, launcher, model, effort)
 		return nil
 	}
 }
 
 // ResolveInitialRoute maps a validated alias back to the exact profile candidate
 // that Initial projected. It never synthesizes a missing candidate.
-func ResolveInitialRoute(q Snapshot, p Proposal, profile *assistantwire.ModelProfile) (InitialRouteChoice, error) {
+func ResolveInitialRoute(q Snapshot, p Proposal, profile *assistantwire.ModelProfile) (role, route, launcher, model, effort string, err error) {
 	if profile == nil || p.Action != "route" || p.Route == "" || q.Locked {
-		return InitialRouteChoice{}, ErrRejected
+		return "", "", "", "", "", ErrRejected
 	}
-	role := Role(q.Kind, "", profile.Tiers)
+	role = Role(q.Kind, "", profile.Tiers)
 	if role == "" {
-		return InitialRouteChoice{}, ErrRejected
+		return "", "", "", "", "", ErrRejected
 	}
 	index := slices.Index(q.Routes, p.Route)
 	if index < 0 {
-		return InitialRouteChoice{}, ErrRejected
+		return "", "", "", "", "", ErrRejected
 	}
 	list := profile.Tiers[role].List()
 	if index >= len(list) {
-		return InitialRouteChoice{}, ErrRejected
+		return "", "", "", "", "", ErrRejected
 	}
 	c := list[index]
 	if c.Launcher == "" || c.Model == "" {
-		return InitialRouteChoice{}, ErrRejected
+		return "", "", "", "", "", ErrRejected
 	}
-	return InitialRouteChoice{Role: role, Route: p.Route, Launcher: c.Launcher, Model: c.Model, Effort: c.Effort}, nil
+	return role, p.Route, c.Launcher, c.Model, c.Effort, nil
 }
