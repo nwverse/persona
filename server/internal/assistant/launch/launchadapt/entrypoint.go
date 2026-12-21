@@ -1,30 +1,27 @@
 package launchadapt
 
 import (
-	"slices"
-
 	"github.com/nwverse/persona/server/internal/assistant/launch"
+	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 )
 
 type entryPointVisitor struct{ entry launch.EntryPoint }
 
 func (v *entryPointVisitor) VisitEntryPoint(e launch.EntryPoint) { v.entry = e }
 
-func entryPointName(d launch.LaunchDraft) string {
+// EntryPointOf returns the optional entry point recorded on a draft. The zero value means the draft recorded none.
+func EntryPointOf(d launch.LaunchDraft) launch.EntryPoint {
 	var v entryPointVisitor
 	d.Accept(&v)
-	return v.entry.Wire()
+	return v.entry
 }
 
-// IsBackgroundEntry reports whether the draft was created by a routine background entry point.
-func IsBackgroundEntry(d launch.LaunchDraft) bool {
-	return slices.Contains([]string{"auto_review", "launcher_repair"}, entryPointName(d))
-}
-
-// IsSubagentEntry reports whether the draft was created by a subagent dispatch entry point.
-func IsSubagentEntry(d launch.LaunchDraft) bool {
-	return slices.Contains([]string{
-		"task_plan", "agent_start", "task_spawn", "dispatch_start", "a2a_send", "backend_workspace",
-		"session_review", "todo_handoff", "task_successor", "timeout_continue",
-	}, entryPointName(d))
+// EntryPointNamed parses a known entry point name for routing classification. It returns the zero value when the
+// name is empty or invalid; the caller then fails safe to interactive main work.
+func EntryPointNamed(name string) launch.EntryPoint {
+	ep, fail := kitoutcome.Unpack(launch.ParseEntryPoint(name))
+	if fail != nil {
+		return launch.EntryPoint{}
+	}
+	return ep
 }

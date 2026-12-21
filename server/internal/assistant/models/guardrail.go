@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launch"
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
 )
 
@@ -18,7 +20,15 @@ type guardrailWorkloadKey struct{}
 // withEntryPoint carries the launch entry into tier selection. ResolveLaunch calls it once; callers that do not
 // resolve a launch leave it empty and are treated as the protected interactive main session.
 func withEntryPoint(ctx context.Context, entryPoint string) context.Context {
-	return context.WithValue(ctx, guardrailEntryPointKey{}, strings.TrimSpace(entryPoint))
+	return withDraftEntryPoint(ctx, knownEntryPoint(entryPoint))
+}
+
+func withDraftEntryPoint(ctx context.Context, entryPoint launch.EntryPoint) context.Context {
+	return context.WithValue(ctx, guardrailEntryPointKey{}, entryPoint)
+}
+
+func knownEntryPoint(name string) launch.EntryPoint {
+	return launchadapt.EntryPointNamed(strings.TrimSpace(name))
 }
 
 // WithGuardrailWorkload names the work a background scheduler is about to start. It is an internal assistant
@@ -28,32 +38,26 @@ func WithGuardrailWorkload(ctx context.Context, workload string) context.Context
 	return context.WithValue(ctx, guardrailWorkloadKey{}, strings.TrimSpace(workload))
 }
 
-var interactiveEntryPoints = map[string]bool{
-	"http_sessions": true,
-	"lark_start":    true,
+var entryPointWorkloads = map[launch.EntryPoint]string{
+	knownEntryPoint("http_sessions"):     quotaroute.WorkloadInteractiveMain,
+	knownEntryPoint("lark_start"):        quotaroute.WorkloadInteractiveMain,
+	knownEntryPoint("auto_review"):       quotaroute.WorkloadBackgroundRoutine,
+	knownEntryPoint("launcher_repair"):   quotaroute.WorkloadBackgroundRoutine,
+	knownEntryPoint("task_plan"):         quotaroute.WorkloadSubagentBatch,
+	knownEntryPoint("agent_start"):       quotaroute.WorkloadSubagentBatch,
+	knownEntryPoint("task_spawn"):        quotaroute.WorkloadSubagentBatch,
+	knownEntryPoint("dispatch_start"):    quotaroute.WorkloadSubagentBatch,
+	knownEntryPoint("a2a_send"):          quotaroute.WorkloadSubagentBatch,
+	knownEntryPoint("backend_workspace"): quotaroute.WorkloadSubagentBatch,
+	knownEntryPoint("session_review"):    quotaroute.WorkloadSubagentBatch,
+	knownEntryPoint("todo_handoff"):      quotaroute.WorkloadSubagentBatch,
+	knownEntryPoint("task_successor"):    quotaroute.WorkloadSubagentBatch,
+	knownEntryPoint("timeout_continue"):  quotaroute.WorkloadSubagentBatch,
 }
 
-var backgroundEntryPoints = map[string]bool{
-	"auto_review":     true,
-	"launcher_repair": true,
-}
-
-var subagentEntryPoints = map[string]bool{
-	"task_plan":         true,
-	"agent_start":       true,
-	"task_spawn":        true,
-	"dispatch_start":    true,
-	"a2a_send":          true,
-	"backend_workspace": true,
-	"session_review":    true,
-	"todo_handoff":      true,
-	"task_successor":    true,
-	"timeout_continue":  true,
-}
-
-func entryPointFrom(ctx context.Context) string {
-	ep, _ := ctx.Value(guardrailEntryPointKey{}).(string)
-	return strings.TrimSpace(ep)
+func entryPointFrom(ctx context.Context) launch.EntryPoint {
+	ep, _ := ctx.Value(guardrailEntryPointKey{}).(launch.EntryPoint)
+	return ep
 }
 
 func explicitWorkloadFrom(ctx context.Context) string {
@@ -73,16 +77,16 @@ func guardrailWorkload(ctx context.Context, facts TierFacts) string {
 	if personStart(ctx) || facts.Manual {
 		return quotaroute.WorkloadInteractiveMain
 	}
-	if interactiveEntryPoints[entryPointFrom(ctx)] {
+	if entryPointWorkloads[entryPointFrom(ctx)] == quotaroute.WorkloadInteractiveMain {
 		return quotaroute.WorkloadInteractiveMain
 	}
 	if w := explicitWorkloadFrom(ctx); w != "" {
 		return w
 	}
-	if facts.ScheduledChat || backgroundEntryPoints[entryPointFrom(ctx)] {
+	if facts.ScheduledChat || entryPointWorkloads[entryPointFrom(ctx)] == quotaroute.WorkloadBackgroundRoutine {
 		return quotaroute.WorkloadBackgroundRoutine
 	}
-	if subagentEntryPoints[entryPointFrom(ctx)] && !personStart(ctx) {
+	if entryPointWorkloads[entryPointFrom(ctx)] == quotaroute.WorkloadSubagentBatch && !personStart(ctx) {
 		return quotaroute.WorkloadSubagentBatch
 	}
 	return quotaroute.WorkloadInteractiveMain
