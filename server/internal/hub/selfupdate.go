@@ -85,6 +85,9 @@ type updateRecord struct {
 
 // updateSettings are kept in Postgres (settings hub_update).
 type updateSettings struct {
+	// Private to this installation. A match can resume the Edge refresh loop,
+	// never authorize a slot release or select another update.
+	EdgeRefreshProof     string                        `json:"edge_refresh_proof,omitempty"`
 	ConfirmedDevelopment *devicewire.DevelopmentTarget `json:"confirmed_development,omitempty"`
 	Source               string                        `json:"source,omitempty"`           // empty/release or web-dev
 	DevelopmentAuto      bool                          `json:"development_auto,omitempty"` // opt-in; never inherited from release
@@ -238,7 +241,12 @@ func newUpdater(h *Hub) *updater {
 				}, h.logf)
 		}
 		u.edgeConfirmed = h.slot.Confirmed
-		u.edgeRefresh = h.slot.RefreshEdge
+		u.edgeRefresh = func(ctx context.Context, control string) error {
+			return h.slot.RefreshEdge(ctx, control, func(ctx context.Context) bool {
+				ok, err := UpgradeCheck(ctx, io.Discard, false)
+				return err == nil && ok
+			})
+		}
 	}
 	return u
 }
@@ -505,7 +513,7 @@ func (u *updater) recoverInterruptedInstall(p update.Pending) (bool, error) {
 // start loads the settings, records an update that went back, confirms one under way, removes the downloads nothing
 // reads any more, and checks for releases.
 func (u *updater) start(ctx context.Context) {
-	u.load(ctx)
+	loadErr := u.load(ctx)
 	u.recordRolledBack(ctx)
 	p, ok := loadAdoption(u.dir)
 	finish := u.finishConfirmation
@@ -525,6 +533,9 @@ func (u *updater) start(ctx context.Context) {
 		go finish(ctx, p)
 	} else {
 		u.pruneDownloads(0)
+		if !ok && u.edgeRefresh != nil && u.h.slot != nil && u.h.slot.Serving() && (loadErr != nil || u.hasRefreshProof()) {
+			go u.refreshEdgeWhenIdle(ctx, true)
+		}
 	}
 	go u.loop(ctx)
 }
@@ -574,8 +585,20 @@ func (u *updater) record(ctx context.Context, r updateRecord) error {
 	if r.Layers == nil {
 		r.Layers = u.layerSummary(time.Now())
 	}
+	var proof string
+	if r.Result == "updated" && r.Reason == "" && u.h.slot != nil && u.edgeRefresh != nil && u.self != nil {
+		if binary, err := u.self(); err == nil {
+			proof = updateprogram.EdgeRefreshProof(u.h.build, r.Started, binary)
+		}
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if r.Result == "updated" {
+		if err := u.loadLocked(ctx); err != nil {
+			return err
+		}
+		u.settings.EdgeRefreshProof = proof
+	}
 	return u.recordLocked(ctx, r)
 }
 
@@ -802,16 +825,54 @@ func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
 		u.removeDownloads(u.stagedDir(p.ToBuild))
 	} // retain failed package preparation for recovery
 	if u.edgeRefresh != nil {
-		go u.refreshEdgeWhenIdle(ctx)
+		go u.refreshEdgeWhenIdle(ctx, false)
 	}
 }
 
-func (u *updater) refreshEdgeWhenIdle(ctx context.Context) {
+func (u *updater) hasRefreshProof() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.loaded && u.settings.EdgeRefreshProof != ""
+}
+
+func (u *updater) canResumeEdge(ctx context.Context) bool {
+	u.mu.Lock()
+	proof, history := u.settings.EdgeRefreshProof, u.settings.History
+	// A held offer was never installed. Never look through a failure or rollback.
+	for len(history) > 0 && history[len(history)-1].Result == "held" {
+		history = history[:len(history)-1]
+	}
+	if !u.loaded || proof == "" || len(history) == 0 || u.updateActiveLocked() {
+		u.mu.Unlock()
+		return false
+	}
+	last := history[len(history)-1]
+	u.mu.Unlock()
+	if last.Result != "updated" || last.Reason != "" || last.ToVersion != u.h.build.Version || last.ToBuild != u.h.build.Number || u.edgeConfirmed == nil || u.self == nil {
+		return false
+	}
+	binary, err := u.self()
+	if err != nil {
+		return false
+	}
+	status, err := hubedge.RefreshStatus(ctx, ControlPath())
+	return err == nil && updateprogram.ResumeEdgeRefresh(u.dir, status, u.h.slot.Name, u.h.build, last.Started, proof, binary) && ctx.Err() == nil
+}
+
+func (u *updater) refreshEdgeWhenIdle(ctx context.Context, resume bool) {
+	told, loadFailures := !resume, 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(u.idleEvery):
+		}
+		if resume && u.load(ctx) != nil {
+			loadFailures++
+			if loadFailures >= 3 {
+				return
+			}
+			continue
 		}
 		u.mu.Lock()
 		if u.updateActiveLocked() || u.checking {
@@ -821,6 +882,23 @@ func (u *updater) refreshEdgeWhenIdle(ctx context.Context) {
 		u.checking = true
 		u.opGen++
 		u.mu.Unlock()
+		// Avoid hashing the installed program on every poll of a busy slot.
+		if resume && told && u.canHandoverIdle() != nil {
+			u.mu.Lock()
+			u.checking = false
+			u.mu.Unlock()
+			continue
+		}
+		if resume && !u.canResumeEdge(ctx) {
+			u.mu.Lock()
+			u.checking = false
+			u.mu.Unlock()
+			return
+		}
+		if !told {
+			u.edgeConfirmed()
+			told = true
+		}
 		err := u.edgeRefresh(ctx, ControlPath())
 		u.mu.Lock()
 		u.checking = false
