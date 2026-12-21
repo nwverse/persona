@@ -91,3 +91,32 @@ func TestScoreHubSpeakersMerged(t *testing.T) {
 		t.Fatalf("result %q", line)
 	}
 }
+
+func TestScoreHubSpeakersDuplicateSegmentKeysPreserveOrder(t *testing.T) {
+	script := []line{
+		{Voice: "A", Lang: "en", Text: "First topic is the release schedule plan", Start: 0, End: 10},
+		{Voice: "A", Lang: "en", Text: "We agree to ship this change today", Start: 10, End: 20},
+		{Voice: "B", Lang: "en", Text: "We agree to ship this change today", Start: 20, End: 30},
+		{Voice: "B", Lang: "en", Text: "Second topic is the migration review check", Start: 30, End: 40},
+	}
+	final := []hubSentence{
+		{Start: 0, End: 10, Text: script[0].Text},
+		{Start: 15, End: 25, Text: script[1].Text},
+		{Start: 15, End: 25, Text: script[2].Text},
+		{Start: 30, End: 40, Text: script[3].Text},
+	}
+	segs := []map[string]any{
+		{"start": 0.0, "end": 10.0, "text": script[0].Text, "source": "hub", "speaker": "s1"},
+		{"start": 15.0, "end": 25.0, "text": script[1].Text, "source": "hub", "speaker": "s1"},
+		{"start": 15.0, "end": 25.0, "text": script[2].Text, "source": "hub", "speaker": "s2"},
+		{"start": 30.0, "end": 40.0, "text": script[3].Text, "source": "hub", "speaker": "s2"},
+	}
+	detail := hubDetailJSON(t, segs, []map[string]any{{"id": "s1"}, {"id": "s2"}}, [][3]any{{0, 20, "s1"}, {20, 40, "s2"}})
+	r, err := scoreHubSpeakers(script, final, detail)
+	if err != nil || r == nil {
+		t.Fatalf("score: %+v %v", r, err)
+	}
+	if r.All.N != 4 || !near(r.All.Right, 1.0) || !near(r.All.Wrong, 0.0) {
+		t.Fatalf("duplicate segment keys lost earlier speaker label: got %+v, want N=4 Right=1 Wrong=0", r.All)
+	}
+}
