@@ -31,14 +31,23 @@ const (
 	GuardrailLevelUnknown           = "unknown"
 )
 
-// GuardrailsMost bounds the top-level guardrails a document may carry.
+// GuardrailsMost bounds each top-level guardrail list independently.
 const GuardrailsMost = 64
+
+type guardrailScope string
+
+const (
+	poolScope     guardrailScope = "pool"
+	modelScope    guardrailScope = "model"
+	providerScope guardrailScope = "doc"
+)
 
 // Guardrail is one pool-level reading of the source's protection policy. Its fields are unexported so a document can
 // only be read through the defensive getters below.
 type Guardrail struct {
 	id          string
 	provider    string
+	scope       guardrailScope
 	models      []string
 	mode        string
 	level       string
@@ -96,7 +105,15 @@ func (g Guardrail) ID() string { return g.id }
 // Provider is the provider the guardrail belongs to.
 func (g Guardrail) Provider() string { return g.provider }
 
-// Models returns the model globs that limit a top-level guardrail's scope.
+// ScopeKey distinguishes transitions within one pool even when both document lists use the same ID.
+func (g Guardrail) ScopeKey() string {
+	if g.scope == poolScope {
+		return string(poolScope)
+	}
+	return string(g.scope) + ":" + g.id
+}
+
+// Models returns the globs of a model guardrail. Pool and provider rules have none.
 func (g Guardrail) Models() []string { return slices.Clone(g.models) }
 
 // Mode is GuardrailModeSoftTiered or GuardrailModeHardPool.
@@ -252,27 +269,26 @@ func (q Query) poolGuardrail(p Pool) (Guardrail, bool) {
 	if g, ok := p.Guardrail(); ok {
 		return g, true
 	}
-	return q.matchingProviderGuardrail(p.provider)
+	provider := strings.TrimSpace(p.provider)
+	if provider != "" && strings.TrimSpace(q.model) != "" {
+		for _, g := range q.modelGuardrails {
+			if strings.EqualFold(strings.TrimSpace(g.provider), provider) && len(g.models) > 0 && q.matches(g.models) {
+				return g.clone(), true
+			}
+		}
+	}
+	return matchingProviderGuardrail(q.docGuardrails, provider)
 }
 
-func (q Query) matchingProviderGuardrail(provider string) (Guardrail, bool) {
+func matchingProviderGuardrail(gs []Guardrail, provider string) (Guardrail, bool) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "" {
 		return Guardrail{}, false
 	}
-	for _, g := range q.docGuardrails {
-		if strings.ToLower(strings.TrimSpace(g.provider)) != provider {
-			continue
+	for _, g := range gs {
+		if strings.ToLower(strings.TrimSpace(g.provider)) == provider {
+			return g.clone(), true
 		}
-		if len(g.models) > 0 {
-			if strings.TrimSpace(q.model) == "" || !q.matches(g.models) {
-				continue
-			}
-		} else if g.mode == GuardrailModeHardPool {
-			// A provider alone cannot identify the pool that reached its hard limit.
-			continue
-		}
-		return g.clone(), true
 	}
 	return Guardrail{}, false
 }

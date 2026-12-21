@@ -135,7 +135,7 @@ func (c *Component) readGuardrail(ctx context.Context, snaps []quotaSnapshot, ma
 	}
 	stale := snap.stale || snap.snap.Stale(now)
 	if observe && !stale {
-		c.noteGuardrailTransition(snap.source, pool.ID(), g.ID(), g.Level())
+		c.noteGuardrailTransition(snap.source, pool.ID(), g.ScopeKey(), g.Level())
 	}
 	// EvaluateGuardrail itself fails open for stale and unknown readings. Passing the snapshot age here keeps that
 	// rule in the engine rather than reimplementing it at a call site.
@@ -148,12 +148,12 @@ func (c *Component) readGuardrail(ctx context.Context, snaps []quotaSnapshot, ma
 func guardrailRetryAt(now time.Time) time.Time { return now.Add(guardrailRetryAfter) }
 
 // noteGuardrailTransition tracks each guardrail separately because models sharing a pool can use different rules.
-func (c *Component) noteGuardrailTransition(source, pool, guardrailID, level string) {
+func (c *Component) noteGuardrailTransition(source, pool, scope, level string) {
 	if level == "" || level == quotaroute.GuardrailLevelUnknown {
 		return
 	}
 	st := &c.quotaRouting
-	key := source + "\x00" + pool + "\x00" + guardrailID
+	key := source + "\x00" + pool + "\x00" + scope
 	st.mu.Lock()
 	prev := st.guardrailLevels[key]
 	if prev == level {
