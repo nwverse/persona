@@ -806,6 +806,8 @@ func TestUnreadableAnchorHitsPreserveOwnerReacted(t *testing.T) {
 				ht.plan(true, nil)
 				p, _, _ := ht.e.LoadPlan(testSource)
 				ht.approve(p)
+				ht.d.source, ht.d.info = testSource, src.info
+				ht.d.remotePacer = newHistoryPacer(PaceFor(ht.cfg.Sources[0]), ht.d.rng, time.UTC, ht.clock.Now(), time.Time{})
 
 				cache := &historyAnchorsCache{Done: true, Anchors: hits}
 				st := &history.HistoryState{
