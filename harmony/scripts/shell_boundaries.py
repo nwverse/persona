@@ -26,6 +26,27 @@ HOSTS.update({'pages/IndexRouteHelpers', 'components/ShellOverlayHost', 'compone
               'components/ShellNeedsYou', 'components/ConversationArchivedBanner', 'components/ConversationAsideProvenanceBanner',
               'components/ConversationDesktopWaitCard', 'components/ConversationSpaceCategoriesStrip'})
 
+# Fragments are private leaves of Index, not hosts. The value is the original
+# Index builder; an import alone, or a call in a different builder, is not a mount.
+INDEX = 'pages/Index.ets'
+NAV = 'components/ShellNavigationHost'
+BANNER = 'components/ShellBannerOverlayHost'
+SHEETS = 'components/ShellTransientSheets'
+FRAGMENTS = {
+    NAV: {'ShellNavigationHost': 'primaryContent', 'ShellPhonePlaces': 'themedPhonePlaces',
+          'ShellPeerTitle': 'peerTitle', 'ShellPeerSegment': 'compactPlaces',
+          'ShellDrawerLabel': 'spaceRowLabel', 'ShellAssistantLabel': 'assistantHeading',
+          'ShellTopScrim': 'phoneTopScrollScrim', 'ShellDrawerBackdrop': 'build'},
+    BANNER: {'ShellBannerOverlayHost': 'build'}, SHEETS: {'ShellTransientSheets': 'build'},
+}
+HELPERS = {BANNER: {'activeVoiceTarget', 'isViewingActiveVoiceChat', 'toastBottomOffset',
+                    'confirmStopWorkspaceRecording', 'sendClipboardOffer', 'insertClipboardOffer'},
+           SHEETS: {'ShellSheetState'}}
+# Typed inputs introduced by the split (not a license to import other symbols
+# from these modules). Every other dependency must come from the Git owner.
+INPUTS = {NAV: {('models/ShellPhoneNavigation', 'ShellPhoneNavigation')},
+          BANNER: {('models/ShellWorkstation', 'ShellWorkstation'), ('package:@kit.ArkUI', 'UIContext')}}
+
 CONVERSATION = 'components/Conversation.ets'
 FRAGMENT_NAME = 'ConversationTranscriptList'
 FRAGMENT = 'components/' + FRAGMENT_NAME
@@ -59,6 +80,9 @@ def imports(source):
         j = i + 1
         names = {}
         if w[j] == '(':
+            if w[j + 2:j + 3] != [')'] or not native.literal(w[j + 1:j + 2]) or '${' in w[j + 1]:
+                yield '<computed module>', {}, i, j + 1
+                continue
             j += 1
         elif w[j][0] not in "'\"`":
             j += w[j] == 'type'
@@ -88,17 +112,34 @@ def imports(source):
 
 def dependencies(path, source):
     for specifier, names, start, end in imports(source):
-        if not specifier.startswith('.'):
-            continue
-        target = posixpath.normpath(posixpath.join(posixpath.dirname(path), specifier))
-        yield target.removesuffix('.ets').removesuffix('.ts'), names, source.words[start:end]
+        if specifier.startswith('.'):
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(path), specifier))
+            target = target.removesuffix('.ets').removesuffix('.ts')
+        else:
+            target = 'package:' + specifier
+        yield target, names, source.words[start:end]
 
 
-def violations(path, source):
+def named_import(declaration, bindings):
+    return (declaration[:2] == ['import', '{'] and bindings and
+            all(not binding.type_only for binding in bindings.values()))
+
+
+def violations(path, source, new_component):
     owner = path.rsplit('.', 1)[0]
     for target, bindings, declaration in dependencies(path, source):
         names = {binding.name for binding in bindings.values()}
-        if target == FRAGMENT and (path != CONVERSATION or declaration[:-1] != [
+        if target == 'package:<computed module>':
+            yield f'{path}: cannot verify ownership of a computed module import'
+        elif '\\' in target:
+            yield f'{path}: cannot verify ownership of an escaped module specifier'
+        elif target in FRAGMENTS:
+            allowed = FRAGMENTS[target].keys() | HELPERS.get(target, set())
+            if path != INDEX or not named_import(declaration, bindings) or not names <= allowed:
+                yield f'{path}: {target} is a private Index fragment; only its named interface is available to Index'
+        elif target in HOSTS and (owner in FRAGMENTS or new_component) and owner != FRAGMENT:
+            yield f'{path}: components cannot acquire a shell host dependency on {target}'
+        elif target == FRAGMENT and (path != CONVERSATION or declaration[:-1] != [
                 'import', '{', FRAGMENT_NAME, '}', 'from'] or native.literal(declaration[-1:]) != './' + FRAGMENT_NAME):
             yield f'{path}: only Conversation may directly import the named ConversationTranscriptList fragment'
         elif owner.startswith('core/') and target.startswith(('components/', 'pages/', 'modules/', 'features/')):
@@ -106,9 +147,9 @@ def violations(path, source):
         elif owner not in HOSTS and target in HOSTS:
             if owner == FRAGMENT or not names or not names <= SHARED.get(target, set()):
                 yield f'{path}: {target} is a shell implementation. Use a Core contract or a callback.'
-        elif owner in TRACKED and target not in HOSTS and target.startswith(('pages/', 'features/', 'modules/')):
+        elif (owner in TRACKED or owner in FRAGMENTS) and target not in HOSTS and target.startswith(('pages/', 'features/', 'modules/')):
             yield f'{path}: route {target} through Core instead of importing a feature into the shell'
-        elif owner in TRACKED and target in ('core/ConversationPlacements', 'core/SecondaryPlacements', 'core/UIPlacementProjection'):
+        elif (owner in TRACKED or owner in FRAGMENTS) and target in ('core/ConversationPlacements', 'core/SecondaryPlacements', 'core/UIPlacementProjection'):
             if not names or names & {'conversationHeaderLayout', 'conversationActionLayout',
                                                   'secondaryPlacementLayout', 'projectUIPlacements', 'nativePlacementActions'}:
                 yield f'{path}: use ShellHosts for the owner and window placement projection'
@@ -167,12 +208,15 @@ def mounts(path, source):
     """Count calls by provider and slot, separately from declaration and symbol budgets."""
     declarations = list(component_imports(path, source))
     for kind, target, names in declarations:
+        if path == INDEX and target in FRAGMENTS:
+            continue  # Checked by fragment_wiring.
         if path in (CONVERSATION, TRANSCRIPT):
             yield from import_budget(kind, target, names)
         else:
             yield 'import', target, 'named' if names else '*'
     for _, scope, target, name in component_calls(path, source, declarations):
-        yield scope, target, name
+        if path != INDEX or name not in FRAGMENTS.get(target, {}):
+            yield scope, target, name
 
 
 def split_baselines(source):
@@ -225,7 +269,141 @@ def transcript_controls(source):
         yield f'{TRANSCRIPT}: keep shell action {kind} {name} in Conversation'
 
 
+def fragment_dependencies(path, source):
+    for target, bindings, declaration in dependencies(path, source):
+        form = 'import' if named_import(declaration, bindings) else (
+            'type' if declaration[:3] == ['import', 'type', '{'] else 'unsupported')
+        yield target, {local: binding.name for local, binding in bindings.items()}, form
+
+
+def direct_calls(source, local):
+    w = source.words
+    return [i for i, word in enumerate(w[:-1]) if word == local and w[i + 1] == '(' and w[i - 1] not in ('.', 'new')]
+
+
+def fragment_wiring(source, files):
+    deps = list(fragment_dependencies(INDEX, source))
+    regions = list(builder_regions(INDEX, source))
+    w = source.words
+    for target, components in FRAGMENTS.items():
+        if target + '.ets' not in files:
+            yield f'{INDEX}: missing fragment file {target}.ets'
+        imports = [names for provider, names, _ in deps if provider == target]
+        if len(imports) != 1:
+            yield f'{INDEX}: expected one named import from {target}'
+        for names in imports:
+            for local, original in names.items():
+                if original in HELPERS.get(target, set()) and original != 'ShellSheetState':
+                    # Only direct calls, not a second callable exported via an alias.
+                    sites = direct_calls(source, local)
+                    # A matching property key (toastBottomOffset: ...) is not a use.
+                    uses = sum(word == local and w[i + 1:i + 2] != [':'] for i, word in enumerate(w))
+                    if len(sites) > 1 or uses != 1 + len(sites):
+                        yield f'{INDEX}: {target}.{original} may only be called directly once'
+        for name, builder in components.items():
+            locals_ = [local for names in imports for local, original in names.items() if original == name]
+            sites = direct_calls(source, locals_[0]) if len(locals_) == 1 else []
+            # An imported component is used directly, once. Do not let a second
+            # mount escape the counter through an assignment or a builder alias.
+            if (len(locals_) != 1 or w.count(locals_[0]) != 2 or len(sites) != 1 or
+                    not any(a <= sites[0] < b and method == builder
+                            for a, b, method in regions)):
+                yield f'{INDEX}: mount {target}.{name} exactly once in Index.{builder}'
+
+
+def imported_names(path, source, *, runtime_only=False):
+    return Counter((target, name) for target, names, form in fragment_dependencies(path, source)
+                   if not runtime_only or form == 'import' for name in names.values())
+
+
+def extracted_edges(path, source, *, landed=False):
+    """Keep the original builder as the accounting unit even if its body became build()."""
+    fragment = path.removesuffix('.ets')
+    scopes = []
+    for a, b, scope in builder_regions(path, source):
+        if not landed and fragment in FRAGMENTS:
+            owner, _, method = scope.rpartition('.')
+            scope = FRAGMENTS[fragment].get(owner or Path(path).stem, method) if method == 'build' else method
+        scopes.append((a, b, scope))
+    providers = {local: (target, name) for target, names, _ in fragment_dependencies(path, source)
+                 if target.startswith(('components/', 'pages/')) or target == 'package:@kit.ArkUI'
+                 for local, name in names.items()}
+    # Include free helpers and local structs: moving a new menu outside build()
+    # must not take it outside the action guard.
+    end = 0
+    w = source.words
+    for a, b, scope in scopes + [(len(w), len(w), '')]:
+        for start, stop, label in ((end, a, '<outside builder>'), (a, b, scope)):
+            for i in range(start, stop):
+                if w[i] in providers and w[i + 1:i + 2] == ['('] and w[i - 1] not in ('.', 'new'):
+                    yield 'mount', label, *providers[w[i]]
+            for _, kind, name, binding in native.actions(native.INDEX, source, start, stop, label, strict=True):
+                yield 'action', label, kind, name, binding
+        end = b
+
+
+def check_fragments(files, before):
+    paths = [p + '.ets' for p in FRAGMENTS if p + '.ets' in files]
+    if not paths:
+        return
+    old_index, index = (native.Source(tree.get(INDEX, ''), 'ets') for tree in (before, files))
+    # A first extraction can spend only what Index actually gave up, and the
+    # fragments cannot spend the same import/mount twice. Once landed, each
+    # fragment ratchets against its own blob, not a replenishable Index budget.
+    inherited = imported_names(INDEX, old_index)
+    ui_imports = inherited - imported_names(INDEX, index)
+    transferred = Counter(extracted_edges(INDEX, old_index)) - Counter(extracted_edges(INDEX, index))
+    for path in paths:
+        fragment = path.removesuffix('.ets')
+        source = native.Source(files[path], 'ets')
+        previous = native.Source(before[path], 'ets') if path in before else None
+        allowed = imported_names(path, previous) if previous else inherited + Counter(INPUTS.get(fragment, set()))
+        exported = {source.words[i + 2] for i, w in enumerate(source.words[:-2])
+                    if w == 'export' and source.words[i + 1] == 'struct'}
+        if exported != FRAGMENTS[fragment].keys():
+            yield f'{path}: unexpected or missing exported fragments: {sorted(exported ^ FRAGMENTS[fragment].keys())}'
+        for target, names, form in fragment_dependencies(path, source):
+            if target.startswith(('components/', 'pages/')):
+                for local, name in names.items():
+                    if source.words.count(local) != len(direct_calls(source, local)) + 1:
+                        yield f'{path}: use imported {target}.{name} directly; indirect mounts cannot be verified'
+            if form not in ('import', 'type') or not names or 'default' in names.values():
+                yield f'{path}: only explicit named imports are allowed from {target}'
+        current = imported_names(path, source)
+        runtime = (imported_names(path, previous, runtime_only=True) if previous else
+                   imported_names(INDEX, old_index, runtime_only=True) + Counter(INPUTS.get(fragment, set())))
+        excess = (current - allowed) | (imported_names(path, source, runtime_only=True) - runtime)
+        for target, name in excess:
+            yield f'{path}: new import {target}.{name} outside the original owner'
+        if not previous:
+            for key, count in current.items():
+                if key[0].startswith(('components/', 'pages/')):
+                    ui_imports[key] -= count
+                    if ui_imports[key] < 0:
+                        yield f'{path}: UI import {key[0]}.{key[1]} was not transferred from Index'
+        budget = Counter(extracted_edges(path, previous, landed=True)) if previous else transferred
+        for edge, count in Counter(extracted_edges(path, source, landed=previous is not None)).items():
+            budget[edge] -= count
+            if budget[edge] < 0:
+                yield f'{path}: new {" ".join(edge)} outside the original owner'
+        # The page owns interactive controls. Inspect even unregistered helpers
+        # and controls nested inside another control's closure.
+        for _, kind, name, _ in native.page_actions(source, set(), strict=True):
+            yield f'{path}: fragment cannot publish {kind} {name}'
+        for kind, name in native.display_edges(source):
+            yield f'{path}: fragment cannot publish display edge {kind} {name}'
+        for i, word in enumerate(source.words[:-1]):
+            if word in FRAGMENTS[fragment] and source.words[i - 1] != 'struct':
+                yield f'{path}: only Index can mount {word}'
+            if (word.startswith('on') and source.words[i + 1] == '(' and source.words[i - 1] == '.'
+                    and source.words[i - 2] != 'this'):
+                yield f'{path}: fragment cannot install an event handler {word}'
+
+
 def check(files, before):
+    if INDEX in before and INDEX not in files:
+        yield f'{INDEX}: missing fragment owner'
+    yield from check_fragments(files, before)
     split = TRANSCRIPT in files and TRANSCRIPT not in before
     baselines = {}
     if split:
@@ -239,7 +417,9 @@ def check(files, before):
         yield f'{TRANSCRIPT}: missing governed fragment'
     for path, text in files.items():
         source = native.Source(text, path.rsplit('.', 1)[1])
-        yield from violations(path, source)
+        yield from violations(path, source, path.startswith('components/') and path not in before)
+        if path == INDEX:
+            yield from fragment_wiring(source, files)
         if path == TRANSCRIPT:
             yield from transcript_controls(source)
         if path.removesuffix('.ets') not in TRACKED:
@@ -262,6 +442,14 @@ def check(files, before):
                 yield f'{path}: split loses {target}.{name} in {scope}'
         else:
             expected = Counter(mounts(path, native.Source(before.get(path, ''), 'ets')))
+        if path == INDEX:
+            for target in HELPERS:
+                if target + '.ets' not in before:
+                    # Wiring enforces the exact builder independently. Helpers
+                    # can add at most one direct call each in the initial split.
+                    for name in HELPERS[target] - {'ShellSheetState'}:
+                        scope = 'activeRecordingWorkspaceBanner' if name == 'confirmStopWorkspaceRecording' else 'shell'
+                        expected[scope, target, name] = 1
         for scope, target, name in current - expected:
             yield f'{path}: new {target}.{name} in {scope}. Supply shell entries through Core.'
         full = ETS + path
@@ -286,8 +474,11 @@ def main():
     args = parser.parse_args()
     repo = Repository(ROOT)
     base = comparison_base(repo, args.base)
-    parent = repo.blobs(base, [ETS + name + '.ets' for name in TRACKED])
+    parent = repo.blobs(base, [ETS + name + '.ets' for name in TRACKED | FRAGMENTS.keys()])
     before = {path.removeprefix(ETS): data.decode() for path, data in parent.items()}
+    # Existing ordinary components may still import the named SHARED helpers.
+    for path in repo.tree_entries(base, ETS + 'components/'):
+        before.setdefault(path.removeprefix(ETS), '')
     root = ROOT / ETS
     files = {path.relative_to(root).as_posix(): path.read_text(encoding='utf-8')
              for path in root.rglob('*') if path.suffix in ('.ets', '.ts')}
