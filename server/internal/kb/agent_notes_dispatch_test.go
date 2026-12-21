@@ -160,3 +160,49 @@ func TestAgentNotesDispatchDeduplicatesPublishedRuleBodies(t *testing.T) {
 		t.Fatalf("deduplicated notes = full=%v index=%v omitted=%d", full, index, omitted)
 	}
 }
+
+func TestAgentNotesDispatchSameRepoDifferentProjectsAndDirectionKeepsOneRule(t *testing.T) {
+	archive := t.TempDir()
+	write := func(path, text string) {
+		t.Helper()
+		file := filepath.Join(archive, path, "agent-notes.md")
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const rule = "# Release\nRun the release verification before publishing."
+	write("projects/alpha", "---\nagent_notes: {repos: [github.com/example/widget]}\n---\n"+rule)
+	write("projects/beta", "---\nagent_notes: {repos: [github.com/example/widget]}\n---\n# Beta\nUse the same release verification.")
+	write("topics/release-direction", rule)
+	full, index, omitted := AgentNotesForDispatch(t.Context(), archive, "github.com/example/widget", "/work/widget", "", "", "alpha", nil, 8192)
+	if omitted != 0 || len(index) != 0 || len(full) != 2 {
+		t.Fatalf("same-repo selection = full=%v index=%v omitted=%d", full, index, omitted)
+	}
+	if full[0].Path != "projects/alpha/agent-notes.md" || full[1].Path != "projects/beta/agent-notes.md" {
+		t.Fatalf("same-repo order = %v", full)
+	}
+	for _, row := range full {
+		if strings.Count(row.Text, "release verification") != 1 {
+			t.Fatalf("duplicate authoritative rule in %s: %q", row.Path, row.Text)
+		}
+	}
+}
+
+func TestAgentNotesDispatchReassignmentKeepsCanonicalSelection(t *testing.T) {
+	archive := t.TempDir()
+	file := filepath.Join(archive, "projects", "alpha", "agent-notes.md")
+	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("---\nagent_notes: {repos: [github.com/example/widget]}\n---\n# Alpha\nKeep the release gate."), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first, firstIndex, firstOmitted := AgentNotesForDispatch(t.Context(), archive, "github.com/example/widget", "/old/worktree", "/old/home", "/old/home", "alpha", nil, 8192)
+	second, secondIndex, secondOmitted := AgentNotesForDispatch(t.Context(), archive, "github.com/example/widget", "/new/worktree", "/new/home", "/new/home", "alpha", nil, 8192)
+	if !slices.Equal(first, second) || !slices.Equal(firstIndex, secondIndex) || firstOmitted != secondOmitted {
+		t.Fatalf("reassignment changed selection: first=%v/%v/%d second=%v/%v/%d", first, firstIndex, firstOmitted, second, secondIndex, secondOmitted)
+	}
+}

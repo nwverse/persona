@@ -18,7 +18,7 @@ func (s *Service) recallPortOrDefault() entrysources.RecallPort {
 }
 func (s *Service) recallAssembly(ctx context.Context, f assembleFor, p proto.AssistantEntriesParams, personal bool, sources *entrysources.RecallSources) (assembled, error) {
 	result, err := entrysources.Assemble(ctx, s.recallPortOrDefault(), entrysources.SceneFor(f.Role, f.MemoryRole, f.MemoryPlace[memoryapp.PlaceTask] != ""), memoryAssembly(f), p, personal, sources)
-	return assembled{Entries: result.Entries(), Sensitive: result.SensitiveIDs()}, err
+	return assembled{Entries: result.Entries(), Sensitive: result.SensitiveIDs(), AgentNotes: result.AgentNotes()}, err
 }
 
 type assembleFor struct {
@@ -42,9 +42,10 @@ type assembleFor struct {
 }
 
 type assembled struct {
-	Entries   []proto.AssistantEntry
-	Sensitive []string
-	project   string
+	Entries    []proto.AssistantEntry
+	Sensitive  []string
+	AgentNotes entrysources.RecallAgentNotes
+	project    string
 }
 
 func memoryAssembly(f assembleFor) memoryapp.Assembly {

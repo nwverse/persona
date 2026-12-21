@@ -58,7 +58,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 		facts := f
 		ra, _ := s.recallAssembly(ctx, rf, proto.AssistantEntriesParams{}, personal, &sources)
 		fa, _ := s.recallAssembly(ctx, facts, proto.AssistantEntriesParams{}, personal, &sources)
-		return assembled{Entries: memoryapp.MergeHandoff(ra.Entries, fa.Entries), Sensitive: memoryapp.MergeIDs(ra.Sensitive, fa.Sensitive), project: t.Project}
+		return assembled{Entries: memoryapp.MergeHandoff(ra.Entries, fa.Entries), Sensitive: memoryapp.MergeIDs(ra.Sensitive, fa.Sensitive), AgentNotes: ra.AgentNotes, project: t.Project}
 	}
 	all, info := s.memorySources(ctx, entries, ext, f)
 	if len(all) == 0 {
@@ -91,18 +91,14 @@ func assembleHandoffChannels(all []proto.AssistantEntry, f assembleFor, info fun
 }
 func (s *Service) handOffMemoryContext(ctx context.Context, t PlanTask, machine string) (string, assembled) {
 	a := s.handOffMemory(ctx, t, machine)
-	notes := s.agentNotesForHandoff(ctx, t, machine)
-	if recallMode() == entrysources.RecallLegacy() {
-		notes = entrysources.RecallAgentNotes{}
-	}
-	if len(a.Entries) == 0 && notes.Empty() {
+	if len(a.Entries) == 0 && a.AgentNotes.Empty() {
 		return "", assembled{}
 	}
 	s.journalMemory(ctx, t.Supervisor, "worker", "handoff", a.Entries, a.project, t.TodoID)
-	return notes.Append(s.renderMemoryEntries(ctx, a), answerLanguage(s.hello(ctx).Locale)), a
+	return s.renderMemoryEntries(ctx, a), a
 }
 func (s *Service) renderMemoryEntries(ctx context.Context, a assembled) string {
-	return memoryapp.RenderEntries(a.Entries, answerLanguage(s.hello(ctx).Locale))
+	return a.AgentNotes.Append(memoryapp.RenderEntries(a.Entries, answerLanguage(s.hello(ctx).Locale)), answerLanguage(s.hello(ctx).Locale))
 }
 
 func (s *Service) noteHandOffMemory(ctx context.Context, todoID string, a assembled) {
