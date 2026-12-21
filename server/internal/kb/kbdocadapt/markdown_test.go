@@ -207,6 +207,48 @@ func TestMarkdownAdapterConcurrentCommitsHaveOneCASWinner(t *testing.T) {
 	}
 }
 
+func TestMarkdownAdapterWriterHandoffLeavesProjectionReadable(t *testing.T) {
+	root := t.TempDir()
+	writeMarkdownTestFile(t, filepath.Join(root, "MEMORY.md"), "handoff\n", 0o600)
+	store := NewMarkdownAdapter(root)
+	initial, err := store.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	managed, err := store.Import(context.Background(), kbdoc.MarkdownImport{BaseRevision: initial.Revision, Online: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readOnly, err := store.Handoff(context.Background(), kbdoc.MarkdownHandoff{
+		BaseRevision: managed.Revision,
+		From:         kbdoc.MarkdownWriterBuiltin,
+		To:           kbdoc.MarkdownWriterNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readOnly.Mode != kbdoc.MarkdownReadOnly || readOnly.Writer != kbdoc.MarkdownWriterNone {
+		t.Fatalf("read-only handoff = %+v", readOnly)
+	}
+	if got := readMarkdownTestFile(t, filepath.Join(root, "MEMORY.md")); got != "handoff\n" {
+		t.Fatalf("projection after handoff = %q", got)
+	}
+	if _, err := store.Commit(context.Background(), kbdoc.MarkdownCommit{
+		BaseRevision: readOnly.Revision,
+		Writer:       kbdoc.MarkdownWriterBuiltin,
+		Files:        []kbdoc.MarkdownFile{{Name: "MEMORY.md", Content: []byte("must fail\n")}},
+	}); kbdoc.ErrorCodeOf(err) != kbdoc.CodeConflict {
+		t.Fatalf("commit with no writer error = %v, want conflict", err)
+	}
+	if _, err := store.Handoff(context.Background(), kbdoc.MarkdownHandoff{
+		BaseRevision: managed.Revision,
+		From:         kbdoc.MarkdownWriterBuiltin,
+		To:           kbdoc.MarkdownWriterNone,
+	}); kbdoc.ErrorCodeOf(err) != kbdoc.CodeConflict {
+		t.Fatalf("stale handoff error = %v, want conflict", err)
+	}
+}
+
 func writeMarkdownTestFile(t *testing.T, path, content string, mode os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

@@ -257,8 +257,7 @@ func (a *MarkdownAdapter) Commit(ctx context.Context, c kbdoc.MarkdownCommit) (k
 	return receipt, nil
 }
 
-// Handoff changes the active writer under CAS. Moving to none keeps all
-// projections and puts the collection into read-only mode.
+// Handoff changes the active writer under CAS and keeps projections readable.
 func (a *MarkdownAdapter) Handoff(ctx context.Context, h kbdoc.MarkdownHandoff) (kbdoc.MarkdownReceipt, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

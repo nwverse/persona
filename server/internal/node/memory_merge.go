@@ -20,23 +20,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/localext"
 )
 
-// One memory for the assistant (#9440). Claude Code keeps auto memory under the config directory, so conversations in
-// different Claude profiles each had their own. memoryDir is now one fixed directory for the assistant's own
-// directory, every Claude start is told to use it (assistantCompactionSettings), and the copies the other profiles
-// hold are merged into it here: before the directory is handed to a conversation, the Memory page or dreaming, under
-// memoryMu. The check runs again each time, because a conversation that was already running keeps the settings it
-// started with and can write to its profile's copy until it restarts.
-//
-// Rules: a note only another copy has is copied in with its index line; the same name with the same bytes is left;
-// the same name with different content keeps the one modified later. Nothing is deleted: the other copies are never
-// written, and each run first saves the memory as it was (before/) below <data dir>/memory-merge/<project>/<run>/,
-// then for each note the copy's version (copies/<n>/) before it is merged and the version it replaced (replaced/<n>/).
-// The run's manifest records each note as soon as its merge, backups and index line are done. A note whose bytes a
-// run has recorded is skipped, so it is compared once: a note the user deleted or changed after the merge (even back
-// to an older version, with its older time) is left as the user has it.
-//
-// A note that fails is not recorded: it is tried again by a later check, by itself, and the notes after it and the
-// other copies are merged meanwhile. A run interrupted part way leaves the notes it had not recorded to the next.
+// One shared memory directory is used across profiles. Legacy copies merge
+// under memoryMu with per-note backups and resumable manifests.
 
 const (
 	memoryIndexName    = "MEMORY.md"
