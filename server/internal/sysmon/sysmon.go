@@ -488,7 +488,11 @@ func CgroupMemoryLimit() int64 {
 	if runtime.GOOS != "linux" {
 		return 0
 	}
-	limit, _, _ := cgroupMemory(cgroupRoot)
+	return cgroupMemoryLimit(cgroupRoot)
+}
+
+func cgroupMemoryLimit(root string) int64 {
+	limit, _, _ := cgroupMemory(root)
 	return limit
 }
 

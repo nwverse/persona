@@ -12,7 +12,8 @@ import (
 func TestSandboxMemoryEnvironment(t *testing.T) {
 	const container = "PERSONA_CONTAINER_MEMORY_LIMIT_BYTES"
 	const quota = "PERSONA_EXTENSION_MEMORY_LIMIT_BYTES"
-	_, alias := compat.EnvNames(container)
+	_, containerAlias := compat.EnvNames(container)
+	_, quotaAlias := compat.EnvNames(quota)
 	for _, tc := range []struct {
 		name      string
 		limit     int64
@@ -28,7 +29,7 @@ func TestSandboxMemoryEnvironment(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := Spec{
 				CleanEnv: true, Resources: tc.resources,
-				Env:      []string{"CUSTOM=ok", alias + "=1", quota + "=2"},
+				Env:      []string{"CUSTOM=ok", containerAlias + "=1", quotaAlias + "=2"},
 				StartEnv: func() []string { return []string{container + "=3", quota + "=4"} },
 				Wrap:     func(string, []string) (string, []string, []string, error) { return "", nil, nil, nil },
 			}
@@ -53,7 +54,8 @@ func TestSandboxMemoryEnvironment(t *testing.T) {
 }
 
 func TestUnwrappedMemoryEnvironment(t *testing.T) {
-	s := Spec{Env: []string{extensionMemoryEnv + "=1"}}
+	_, quotaAlias := compat.EnvNames(extensionMemoryEnv)
+	s := Spec{Env: []string{quotaAlias + "=1"}}
 	got := s.launchEnv([]string{containerMemoryEnv + "=2", "CUSTOM=ok"}, nil, func() int64 {
 		t.Fatal("unexpected cgroup read")
 		return 0
