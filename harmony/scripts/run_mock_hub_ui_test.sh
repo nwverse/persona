@@ -284,8 +284,14 @@ for attempt in range(2):
             path = Path(dest).resolve() / name
             if path.exists() or path.is_symlink():
                 sys.exit('Refusing to overwrite ' + name)
-            subprocess.run(['hdc', '-t', target, 'file', 'recv', '-b', bundle, 'files/' + name, str(path)],
-                           check=True, timeout=20, stdout=subprocess.DEVNULL)
+            for remote_shot in ('data/storage/el2/base/files/' + name,
+                                'data/storage/el2/base/haps/entry_test/files/' + name,
+                                'files/' + name):
+                subprocess.run(['hdc', '-t', target, 'file', 'recv', '-b', bundle, remote_shot, str(path)],
+                               check=False, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if path.is_file() and path.stat().st_size > 0:
+                    break
+                path.unlink(missing_ok=True)
             if not path.is_file() or path.stat().st_size == 0:
                 sys.exit('Failed to pull ' + name)
     break
