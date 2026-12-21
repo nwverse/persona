@@ -317,13 +317,19 @@ func (h *Manager) revokeTranscriptionBridge(id string) {
 	}
 }
 
+// bridgeRevoker is the per-run grant revocation both the transcription and
+// audio bridges implement.
+type bridgeRevoker interface {
+	revokeExtension(extID string)
+}
+
 // bridgeRunObserver revokes the run's grant when its process ends (crash, idle
 // stop or restart). Explicit stop/disable is covered by the manager's reconcile
 // path calling revokeTranscriptionBridge directly. It implements host.Observer
 // explicitly so a nil next observer can never be promoted to a nil-method call.
 type bridgeRunObserver struct {
 	next   host.Observer
-	bridge *transcriptionBridge
+	bridge bridgeRevoker
 	id     string
 }
 
