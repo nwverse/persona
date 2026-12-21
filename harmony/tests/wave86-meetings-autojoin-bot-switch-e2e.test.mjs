@@ -17,7 +17,7 @@ const provider = 'feishu';
 const hooks = registerHooks({
   resolve(specifier, context, next) {
     if (specifier.startsWith('@') || specifier === 'libpersona_screen_video.so' || specifier.endsWith('/NativeContext') ||
-      (specifier.endsWith('.test') && !/(PlanOwnerConfirm|MeetingsAutoJoinBot)E2E\.test$/.test(specifier))) {
+      (specifier.endsWith('.test') && !/(PlanOwnerConfirm|ChatQueueSteer|MeetingsAutoJoinBot)E2E\.test$/.test(specifier))) {
       return { url: 'wave86:platform', shortCircuit: true };
     }
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
@@ -37,7 +37,7 @@ const hooks = registerHooks({
       export class UIAbility {}
       export const Hypium = { hypiumTest: (delegator, options, register) => register() };
       export const describe = (name, register) => { suites.push(name); register(); }, it = () => {}, expect = {};
-      export const TestRunner = {}, Component = {}, ON = {}, On = {}, Driver = {}, ConfigurationConstant = {};
+      export const TestRunner = {}, Component = {}, ON = {}, On = {}, Driver = {}, MatchPattern = {}, ConfigurationConstant = {};
       export const nativeIPv6TransportTests = {}, nativeXiaoYiHubE2ETests = {}, nativeXiaoYiPreviewHold = {};
       export const wave79CoreTests = {}, wave79VisualTests = {}, bundleManager = {}, deviceInfo = {}, i18n = {}, hilog = {};
       export const cryptoFramework = {}, cert = {}, connection = {}, socket = {}, rcp = {}, url = {}, util = {}, http = {};
@@ -63,7 +63,7 @@ hooks.deregister();
 
 test('-s mockHubSuite meetingsAutoJoinBot registers only its own suite through TestAbility', () => {
   for (const [value, name] of [['meetingsAutoJoinBot', 'MeetingsAutoJoinBotE2E'], ['smoke', 'MockHubHarnessSmoke'],
-    ['planOwnerConfirm', 'PlanOwnerConfirmE2E']]) {
+    ['planOwnerConfirm', 'PlanOwnerConfirmE2E'], ['chatQueueSteer', 'ChatQueueSteerE2E']]) {
     args['-s mockHubSuite'] = value;
     new TestAbility().onCreate();
     assert.deepEqual(suites.splice(0), [name]);
@@ -87,16 +87,22 @@ async function startHub(t, enabled = true) {
   if (enabled) env.MOCK_MEETING_ACTIONS = '1';
   const child = spawn('python3', ['-IB', script], { env, stdio: ['ignore', 'pipe', 'inherit'] });
   const ready = Promise.withResolvers();
-  child.once('error', ready.reject);
-  const closed = new Promise(resolve => child.once('close', (code, signal) => {
+  const closed = Promise.withResolvers();
+  child.once('error', error => {
+    ready.reject(error);
+    closed.resolve();
+  });
+  child.once('close', (code, signal) => {
     ready.reject(new Error(`Mock Hub exited before listening: ${code ?? signal}`));
-    resolve();
-  }));
+    closed.resolve();
+  });
   const lines = createInterface({ input: child.stdout });
   t.after(async () => {
     lines.close();
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    await closed;
+    if (child.exitCode !== null || child.signalCode !== null) return closed.promise;
+    child.kill();
+    const killTimer = setTimeout(() => child.kill('SIGKILL'), 1000);
+    await closed.promise.finally(() => clearTimeout(killTimer));
   });
   lines.on('line', line => {
     const match = /^mock hub on (127\.0\.0\.1:\d+)$/.exec(line);
@@ -183,6 +189,26 @@ test('calendar, one-off and series bookings refresh after create, skip and cance
     { method: 'POST', path: `${bookings}/${series.id}/skip`, body: { event_id: review.eventId } }, cancel(series),
     book({ input, start: demo.start }), cancel(first), book({ input, start: demo.end }), cancel(moved)
   ]);
+});
+
+test('the action log preserves extra, repeated and blank query parameters but redacts sensitive values', async t => {
+  const { call, writes } = await startHub(t);
+  const query = '?extra=first&repeat=once&extra=second&blank=&Passcode=hidden&access_token=hidden';
+  await call(rulesPath + query, 'PUT', { provider, rules: [], password: 'hidden' });
+  assert.deepEqual(await writes(), [{
+    method: 'PUT', path: rulesPath + '?extra=first&repeat=once&extra=second&blank=&Passcode=%5Bredacted%5D&access_token=%5Bredacted%5D',
+    body: { provider, rules: [], password: '[redacted]' }
+  }]);
+});
+
+test('invalid auto-join flags leave the entire previous rule set intact', async t => {
+  const { call } = await startHub(t);
+  const prior = await call(rulesPath, 'PUT', { provider, rules: [{ kind: 'accepted', on: true }],
+    exclude_keywords: ['review'], include_private: true, include_unanswered: true });
+  for (const invalid of [{ include_private: 'false' }, { include_unanswered: 1 }, { include_private: null }, { include_unanswered: null }]) {
+    await assert.rejects(call(rulesPath, 'PUT', { provider, rules: [], ...invalid }), { status: 400 });
+    assert.deepEqual(await call(rulesPath), { sets: [prior] });
+  }
 });
 
 test('auto-join refuses unknown replacement kinds at preflight and rolls a rejected toggle back', async t => {
@@ -294,6 +320,14 @@ test('the invitation default can be off; a live Lark bot switches roles and roll
     { method: 'PUT', path: path + '/attendance', body: { attendance: 'participant' } },
     { method: 'PUT', path: path + '/attendance', body: { attendance: 'listener' } }
   ]);
+  const conversation = async () => (await call('/mock/meeting_conversation')).meetings;
+  const live = async () => (await call('/mock/meeting_attendance')).live;
+  assert.ok(Object.hasOwn(await conversation(), id));
+  assert.equal((await live())[id].attendance, 'participant');
+  await call('/mock/reset');
+  assert.equal(Object.hasOwn(await conversation(), id), false);
+  assert.equal(Object.hasOwn(await live(), id), false);
+  assert.equal((await call(actions)).mode.attendance, 'ok');
 });
 
 test('the mounted provider join creates a Lark recording reachable from All Meetings', async t => {

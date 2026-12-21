@@ -171,8 +171,8 @@ export default function meetingsAutoJoinBotE2ETests(): void {
   describe('MeetingsAutoJoinBotE2E', (): void => {
     it('books_an_occurrence_sets_auto_join_and_rolls_back_a_refused_bot_switch', 0, async (): Promise<void> => {
       try {
-        const driver = Driver.create();
         await mockHubReset();
+        const driver = Driver.create();
         await launchMockHubAbility({ appearance: 'light', language: 'en-US' });
         await openRecordings(driver);
         await bookingAndRules(driver);
@@ -180,8 +180,8 @@ export default function meetingsAutoJoinBotE2ETests(): void {
         await launchMockHubAbility({ appearance: 'dark', language: 'zh-CN' });
         await openRecordings(driver);
         await switchAttendance(driver, await joinAndOpenDetail(driver));
-      } catch (error) {
-        throw error as Error;
+      } finally {
+        await mockHubReset();
       }
     });
   });

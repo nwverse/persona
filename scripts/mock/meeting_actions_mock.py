@@ -5,27 +5,37 @@ GET /mock/meeting-actions lists writes including refusals. ?rules=unknown simula
 """
 import os
 import threading
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 
 def register(d):
+    d.help("MOCK_MEETING_ACTIONS=1  Auto-join rules and live bot roles for MOCK_MEETINGS / MOCK_LARK_MEETING_JOIN")
     if os.environ.get("MOCK_MEETING_ACTIONS") != "1":
         return
     import meetings_mock as meetings
 
-    d.help("MOCK_MEETING_ACTIONS=1  Auto-join rules and live bot roles for MOCK_MEETINGS / MOCK_LARK_MEETING_JOIN")
     hub = d.hub
     lock = threading.Lock()
     requests, mode, rules = [], {}, {}
+    touched = set()
     kinds = ("organizer", "title", "accepted")
 
     def reset():
         with lock:
+            recordings = touched.copy()
+            touched.clear()
             requests.clear()
             mode.update(rules="ok", attendance="ok")
             rules.clear()
             rules.update(provider="feishu", rules=[{"kind": k, "on": False} for k in kinds],
                          exclude_keywords=[], include_private=False, include_unanswered=False)
+        # The join domains remove the recordings; discard only the rooms we touched.
+        if recordings:
+            with hub.MEETING_LOCK, hub.MEETING_EVENT_LOCK:
+                for rid in recordings:
+                    hub.MEETING_CONV.pop(rid, None)
+                    hub.MEETING_LIVE.pop(rid, None)
+                    hub.MEETING_EVENTS.pop(rid, None)  # Pending flush timers will find no event.
 
     def control(h, req):
         with lock:
@@ -34,14 +44,20 @@ def register(d):
                     mode[key] = req.query[key][-1]
             h.send_json({"requests": requests, "mode": mode})
 
+    def redact(key, value):
+        if any(part in key.lower() for part in ("password", "passcode", "token", "secret", "authorization", "api_key")):
+            return "[redacted]"
+        return value
+
     def observe(h, req):
         body = meetings.body_of(req)
-        for key in ("password", "passcode"):
-            if body and key in body:
-                body[key] = "[redacted]"
+        if body:
+            body = {key: redact(key, value) for key, value in body.items()}
+        # req.query drops blank values and groups duplicates. Keep every pair in wire order.
+        query = parse_qsl(urlsplit(h.path).query, keep_blank_values=True)
         path = req.path
-        if "repeat" in req.query:
-            path += "?" + urlencode({"repeat": req.query["repeat"]}, doseq=True)
+        if query:
+            path += "?" + urlencode([(key, redact(key, value)) for key, value in query])
         with lock:
             requests.append({"method": req.method, "path": path, "body": body})
         return False  # The booking and join domains still own their writes.
@@ -62,6 +78,8 @@ def register(d):
                 return h.send_json({"sets": [dict(rules, rules=rules["rules"] + extra)]})
             body = meetings.body_of(req) or {}
             if (mode["rules"] != "ok" or body.get("provider") != "feishu" or not isinstance(body.get("rules"), list)
+                    or not isinstance(body.get("include_private", False), bool)
+                    or not isinstance(body.get("include_unanswered", False), bool)
                     or not valid_words(body.get("exclude_keywords", []))):
                 return meetings.refuse(h, "invalid_request")
             entries = {}
@@ -88,10 +106,11 @@ def register(d):
             ended = rec.get("complete") or rec.get("ended_at")
         if hub.is_read_only(h) or (req.method == "PUT" and hub.MEETING_MODE["kb_read_only"]):
             return meetings.refuse(h, "forbidden")
+        with lock:
+            touched.add(rid)
+            refused = mode["attendance"] == "refuse"
         if req.method == "PUT":
             observe(h, req)
-            with lock:
-                refused = mode["attendance"] == "refuse"
             if ended or refused:
                 return h.send_json({"error": "Meeting role locked"}, 409)
             role = (meetings.body_of(req) or {}).get("attendance")
