@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -367,38 +366,5 @@ func TestProjectLessonRoutes(t *testing.T) {
 	}
 	if w := serve(s, http.MethodGet, "/api/v1/kb/projects/no-such-project/lessons", ""); w.Code != http.StatusNotFound {
 		t.Fatalf("an unknown project got %d", w.Code)
-	}
-}
-
-func TestUnifiedMemoryRecordProjectLessonRoute(t *testing.T) {
-	s, _, _ := lessonsEnv(t, true)
-	e := kbEng(t, s)
-	appendTestLesson(t, e, "天气-app", "lesson-view", kb.LessonMissingContext, "Confirm the account.", time.Now())
-	path := "/api/v1/assistant/memory/records"
-	var page assistantwire.MemoryRecords
-	w := serve(s, http.MethodGet, path+"?source=project_lesson", "")
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &page) != nil {
-		t.Fatalf("projection route: %d %s", w.Code, w.Body)
-	}
-	var id assistantwire.MemoryRecordID
-	for _, row := range page.Records {
-		if row.Revision == "lesson-view" {
-			id = row.ID
-		}
-	}
-	if id == "" {
-		t.Fatalf("lesson missing: %s", w.Body)
-	}
-	w = serve(s, http.MethodPost, path+"/"+string(id)+"/correct", `{"revision":"lesson-view","text":"Confirm the account before starting."}`)
-	if w.Code != http.StatusOK {
-		t.Fatalf("correction: %d %s", w.Code, w.Body)
-	}
-	live := e.ProjectLessons("天气-app").Live
-	if len(live) != 1 || live[0].Conclusion != "Confirm the account before starting." || live[0].SupersedesID != "lesson-view" {
-		t.Fatalf("legacy lesson reader: %+v", live)
-	}
-	w = serve(s, http.MethodPost, path+"/"+string(id)+"/correct", `{"revision":"lesson-view","text":"Stale edit"}`)
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("stale record got %d", w.Code)
 	}
 }

@@ -27,8 +27,8 @@ const (
 	lessonsReadTimeout  = time.Minute      // reading the Agent's last reply
 	lessonsModelTimeout = 90 * time.Second // the model's answer
 	lessonsModelTokens  = 1024
-	lessonsPerTask      = 3    // lessons one acceptance may teach
-	lessonTextMax       = 200  // runes of one lesson
+	lessonsPerTask      = 3 // lessons one acceptance may teach
+	lessonTextMax       = kb.LessonTextMax
 	lessonsKnownMost    = 12   // each of the project's live and deleted lists shown to the model
 	lessonsReviewsMost  = 8    // the latest reviews of the stretch of work read
 	lessonsCriteriaMost = 10   // criteria, scope changes and answers read, each

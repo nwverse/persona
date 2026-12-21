@@ -397,6 +397,25 @@ func DeleteMemoryCard(dir, name, revision string) (any, error) {
 	return map[string]bool{"ok": true}, nil
 }
 
+// DropMemoryIndexLine removes the MEMORY.md pointer after a legacy deletion.
+func DropMemoryIndexLine(index, name string) error {
+	b, err := os.ReadFile(index)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var keep []string
+	for _, l := range strings.Split(string(b), "\n") {
+		if memoryIndexLinks(l, name) {
+			continue
+		}
+		keep = append(keep, l)
+	}
+	return os.WriteFile(index, []byte(strings.Join(keep, "\n")), 0o600)
+}
+
 func writeMemoryCard(path, before, after, indexPath, index, nextIndex string) error {
 	// The node's memory lock serializes app edits and dreaming. Agents can write the files directly,
 	// so re-read both before replacing either file.

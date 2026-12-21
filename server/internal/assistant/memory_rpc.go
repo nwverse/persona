@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	entriesapi "github.com/nwverse/persona/server/internal/assistant/entries"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
 	"github.com/nwverse/persona/server/internal/assistant/memoryread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -63,19 +64,7 @@ func (h recordViewHost) VisibleTodos(ctx context.Context, ids []string) []wireid
 	return visible
 }
 func (h recordViewHost) ChangeLesson(e *kb.Engine, project, id, text string, forget bool) error {
-	plan := editProjectLesson(clip(oneLine(text), lessonTextMax))
-	if forget {
-		plan = retireProjectLesson
-	}
-	err := changeProjectLesson(e, project, id, plan)
-	switch {
-	case errors.Is(err, errLessonChanged):
-		return kb.ErrLessonChanged
-	case errors.Is(err, errLessonGone):
-		return kb.ErrNotFound
-	default:
-		return err
-	}
+	return knowledge.ChangeProjectLesson(e, project, id, text, forget)
 }
 
 // memoryRead is what an extension granted assistant.memory.read reads of the assistant's memory (#7891,

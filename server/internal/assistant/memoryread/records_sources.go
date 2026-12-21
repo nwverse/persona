@@ -283,7 +283,7 @@ func (p recordView) readProjectLessons(ctx context.Context, e *kb.Engine, projec
 			row.Status = wire.MemoryRecordStale
 		}
 		if writable {
-			row.Actions = wire.MemoryRecordActions{Correct: wire.MemoryCorrectEdit, Forget: wire.MemoryForgetRetire, MaxCharacters: 200}
+			row.Actions = wire.MemoryRecordActions{Correct: wire.MemoryCorrectEdit, Forget: wire.MemoryForgetRetire, MaxCharacters: kb.LessonTextMax}
 		}
 		if q.key != nil {
 			row.Source.TodoIDs = p.VisibleTodos(ctx, l.Sources)

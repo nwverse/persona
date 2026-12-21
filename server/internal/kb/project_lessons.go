@@ -31,6 +31,9 @@ const (
 	LessonImprovement     = "improvement"      // a better way to run this kind of work
 )
 
+// LessonTextMax bounds the text learned or edited by an owner, in runes.
+const LessonTextMax = 200
+
 // LessonKinds are the kinds in the order the apps list them.
 var LessonKinds = []string{LessonRepeatedMistake, LessonMissingContext, LessonWastedStep, LessonImprovement}
 

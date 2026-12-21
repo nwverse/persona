@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	wire "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -104,6 +105,10 @@ func (h *recordHostFixture) MarkMemoryRecordWrong(_ context.Context, space, id s
 		}
 	}
 	return nil
+}
+
+func (h *recordHostFixture) ChangeLesson(e *kb.Engine, project, id, text string, forget bool) error {
+	return knowledge.ChangeProjectLesson(e, project, id, text, forget)
 }
 
 func newRecordFixture(t *testing.T) (*recordHostFixture, *http.ServeMux) {
@@ -326,5 +331,38 @@ func TestMemoryRecordsPaginationAndLegacySources(t *testing.T) {
 	}
 	if w := callRecord(mux, http.MethodGet, recordTestPath+"?space=private&after="+url.QueryEscape(first.Next), "", "full"); w.Code != 400 {
 		t.Fatalf("cross-space cursor: %d", w.Code)
+	}
+}
+
+func TestUnifiedMemoryRecordProjectLessonRoute(t *testing.T) {
+	h, mux := newRecordFixture(t)
+	at := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := h.engine.UpdateProjectLessons("alpha", func(kb.ProjectLessons) ([]kb.ProjectMemoryRecord, error) {
+		return []kb.ProjectMemoryRecord{{ID: "lesson-view", Type: kb.ProjectMemoryLesson, Kind: kb.LessonMissingContext,
+			Conclusion: "Confirm the account.", RecordedAt: at, LastSeenAt: at, Verification: kb.ProjectMemoryAccepted}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := readRecordPage(t, mux, "?project=alpha&source=project_lesson")
+	row := recordByTitle(t, page, "Confirm the account.")
+	path := recordTestPath + "/" + string(row.ID)
+	w := callRecord(mux, http.MethodPost, path+"/correct", `{"revision":"lesson-view","text":"Confirm the account before starting."}`, "full")
+	if w.Code != http.StatusOK {
+		t.Fatalf("correction: %d %s", w.Code, w.Body)
+	}
+	live := h.engine.ProjectLessons("alpha").Live
+	if len(live) != 1 || live[0].Conclusion != "Confirm the account before starting." || live[0].SupersedesID != "lesson-view" {
+		t.Fatalf("legacy lesson reader: %+v", live)
+	}
+	w = callRecord(mux, http.MethodPost, path+"/correct", `{"revision":"lesson-view","text":"Stale edit"}`, "full")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("stale record got %d", w.Code)
+	}
+	row = recordByTitle(t, readRecordPage(t, mux, "?project=alpha&source=project_lesson"), "Confirm the account before starting.")
+	body, _ := json.Marshal(wire.MemoryRecordChange{Revision: row.Revision})
+	w = callRecord(mux, http.MethodDelete, recordTestPath+"/"+string(row.ID), string(body), "full")
+	if w.Code != 200 || len(h.engine.ProjectLessons("alpha").Live) != 0 || len(h.engine.ProjectLessons("alpha").Retired) != 1 {
+		t.Fatalf("forget lesson: %d %s", w.Code, w.Body)
 	}
 }
