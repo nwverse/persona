@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/memorypurge"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -27,10 +28,19 @@ type noThinkingModel interface {
 
 // jsonMaxNoThinking calls m.JSONMaxNoThinking when available, falling back to m.JSONMax for test fakes.
 func jsonMaxNoThinking(ctx context.Context, m Model, system, user string, maxTokens int, out any) error {
-	if nt, ok := m.(noThinkingModel); ok {
-		return nt.JSONMaxNoThinking(ctx, system, user, maxTokens, out)
+	if err := memorypurge.CheckWork(ctx); err != nil {
+		return err
 	}
-	return m.JSONMax(ctx, system, user, maxTokens, out)
+	var err error
+	if nt, ok := m.(noThinkingModel); ok {
+		err = nt.JSONMaxNoThinking(ctx, system, user, maxTokens, out)
+	} else {
+		err = m.JSONMax(ctx, system, user, maxTokens, out)
+	}
+	if err != nil {
+		return err
+	}
+	return memorypurge.CheckWork(ctx)
 }
 
 // NewModel is a Model that calls the provider cfg names: the client the engine's models are, for a caller that has
@@ -156,6 +166,9 @@ func settleCompression(current, snapshot *Chat, w compressWindow) bool {
 // eligible for another judgment. Any other failure puts the chat off (compressRetry). A paused connection, no model set
 // up and an ended run change nothing: the chat stays due.
 func (e *Engine) compressFailed(ctx context.Context, c *Chat, w compressWindow, err error) error {
+	if errors.Is(err, memorypurge.ErrRevoked) {
+		return err
+	}
 	if deferred(ctx, err) {
 		return err
 	}
@@ -258,6 +271,7 @@ func (e *Engine) putCompressed(c *Chat, set func(cur *Chat)) (bool, error) {
 
 // Compress folds a chat's new messages into its summary and tags, then evolves the projects and people it mentions.
 func (e *Engine) Compress(ctx context.Context, c *Chat) error {
+	epoch := e.Store.purgeEpoch.Load()
 	current, ok := e.Store.Chat(c.ID)
 	if !ok {
 		return nil
@@ -312,6 +326,9 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 	defer cancel()
 	if err := jsonMaxNoThinking(cctx, e.modelFor("kb.compress"), prompts.RenderKBCompress(owner), in, 4000, &d); err != nil {
 		return e.compressFailed(ctx, c, w, err)
+	}
+	if epoch != e.Store.purgeEpoch.Load() {
+		return memorypurge.ErrRevoked
 	}
 	fresh, ok := e.Store.Chat(c.ID)
 	if !ok { // forgotten while the model wrote (ForgetSource): not written back

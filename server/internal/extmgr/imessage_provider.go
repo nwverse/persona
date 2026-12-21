@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/imessagewire"
+	"github.com/nwverse/persona/server/internal/memorypurge"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -55,6 +56,15 @@ func (h *Manager) configureIMessageReader(reader *providerReader) {
 // Visibility can suspend sharing without changing the saved choice.
 // Deletion requires the owner to have switched sharing off explicitly.
 func (h *Manager) imessageAI(ctx context.Context) (bool, error) {
+	if st := memorypurge.StoreOf(h.store); st != nil {
+		l, err := memorypurge.Load(ctx, st)
+		if err != nil {
+			return false, err
+		}
+		if memorypurge.SourceBlocked(l, imessagewire.ID, false) || memorypurge.SourceBlocked(l, imessagewire.ID, true) {
+			return false, nil
+		}
+	}
 	if h.inboxVisibilityBlocksSource(imessagewire.ID) {
 		return false, nil
 	}
@@ -104,6 +114,15 @@ func (h *Manager) imessageStatusReader(ctx context.Context) *providerReader {
 // close sharing before draining it. Clear a pending retry only on success.
 func (h *Manager) applySavedIMessageAI(ctx context.Context, reader *providerReader, on bool) error {
 	if on {
+		if st := memorypurge.StoreOf(h.store); st != nil {
+			l, err := memorypurge.Load(ctx, st)
+			if err != nil {
+				return err
+			}
+			if memorypurge.SourceBlocked(l, imessagewire.ID, false) || memorypurge.SourceBlocked(l, imessagewire.ID, true) {
+				return memorypurge.ErrRevoked
+			}
+		}
 		if err := h.imessageArchive.enable(ctx); err != nil {
 			return err
 		}

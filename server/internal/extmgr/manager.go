@@ -42,6 +42,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/memorypurge"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -66,6 +67,9 @@ type Devices interface {
 
 // Options are how the manager reaches what it needs.
 type Options struct {
+	// MemoryPurgeEngine supplies a manager-owned adapter with durable purge
+	// receipts and independent readback. Legacy providers have no adapter.
+	MemoryPurgeEngine    func(assistantwire.PurgeTarget) memorypurge.Engine
 	BuiltinBootstraps    map[string]extension.BuiltinBootstrap
 	BuiltinModuleAliases []string
 	ModuleAliasesChanged func()
@@ -337,6 +341,7 @@ type Manager struct {
 
 	// memorySourcesChangedCb notifies downstream memory caches of live memory.changed events (memory_sources.go).
 	memorySourcesChangedCb atomic.Pointer[func(context.Context)]
+	purgeMu                sync.Mutex
 
 	// kbPostsMu drains admitted connector posts before disabling ingestion and deleting saved content.
 	kbPostsMu sync.RWMutex

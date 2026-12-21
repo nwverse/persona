@@ -73,6 +73,9 @@ func (n *Node) assistantMemory(a memoryOp) (any, error) {
 	}
 	n.memoryMu.Lock()
 	defer n.memoryMu.Unlock()
+	if a.Op == "delete" && a.PurgeID != "" {
+		return n.purgeMemoryFile(a)
+	}
 	dir := n.mergedMemoryDir(a.Cwd) // the other profiles' copies are in before anything reads it
 	switch a.Op {
 	case "merges":

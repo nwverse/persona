@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/memorypurge"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -44,6 +45,16 @@ var errInboxUnavailable = &rpc.Error{Code: assistantwire.CodeInboxUnavailable, M
 // (the database did not answer) is errInboxUnavailable and is tried again the next time: until one goes through
 // nothing is taken or written, so the items and mutes stored are not overwritten with what memory has.
 func (s *Service) inboxReady(ctx context.Context) error {
+	if st := memorypurge.StoreOf(s.store()); st != nil {
+		l, err := memorypurge.Load(ctx, st)
+		if err != nil || memorypurge.InboxBlocked(l) {
+			return errInboxUnavailable
+		}
+	}
+	return s.inboxReadyForPurge(ctx)
+}
+
+func (s *Service) inboxReadyForPurge(ctx context.Context) error {
 	b := &s.inbox
 	b.init()
 	if b.loaded.Load() {

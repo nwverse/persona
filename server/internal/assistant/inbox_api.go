@@ -551,7 +551,7 @@ func (s *Service) InboxItemJSON(ctx context.Context, id string) (json.RawMessage
 // InboxForget is inbox.forget: the user deleted a source's data; its items go too, those kept only as history (done
 // past inboxForget) included. It says how many went.
 func (s *Service) InboxForget(ctx context.Context, source string) (int, error) {
-	if err := s.inboxReady(ctx); err != nil {
+	if err := s.inboxReadyForPurge(ctx); err != nil {
 		return 0, err
 	}
 	b := &s.inbox
