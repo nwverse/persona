@@ -80,7 +80,8 @@ const assistantBuiltinTools = "Bash,Read,Write,Edit,Monitor,Skill,Agent,ListAgen
 // cross-Agent resume or message. Inbox handling keeps the investigation tools but must finish through inbox_suggest.
 const assistantInboxBuiltinTools = "Bash,Read,Write,Edit,Monitor,Skill,Agent,ListAgents,TaskStop,WebFetch,WebSearch,ToolSearch"
 
-var errAssistantOriginUnknown = errors.New("manager origin attestation unavailable; resume refused")
+var errAssistantOriginUnknown = refusal(assistantwire.CodeAssistantStartFailed, assistantwire.OriginUnavailableMessage,
+	map[string]any{"reason": assistantwire.ReasonOriginUnavailable})
 var errAssistantOriginBusy = errors.New("conversation origin changed while the previous assistant process is busy")
 
 type assistantProc struct {
@@ -888,9 +889,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		return "", errAssistantOriginUnknown
 	}
 	if mode == "" && guest == nil {
-		running := false
-		onRuntime := false
-		runtimeAgent := ""
+		var running, onRuntime bool
+		var runtimeAgent string
 		if resume {
 			n.mu.Lock()
 			p := n.processes.Session(id)
