@@ -174,7 +174,9 @@ async function allowMicrophone(driver: Driver): Promise<void> {
 async function checkVoiceHandoff(driver: Driver, machine: string, session: string): Promise<void> {
   try {
     expect(machine.length > 0 && session.length > 0).assertTrue();
-    const phone = ON.id('chat.voice.start').enabled(true).within(ON.id(COMPOSER));
+    // Main conversation stays mounted behind the pushed side conversation with controlsActive=false;
+    // match the foreground enabled Call button directly rather than scoping to the first chat.composer node.
+    const phone = ON.id('chat.voice.start').enabled(true);
     const button = await requireComponent(driver, phone, 'Call');
     await captureMockHubShot(driver, 'w88_starter_call_dark');
     // The voice fixture retains starts across /mock/reset, including earlier aa test runs.
@@ -242,6 +244,8 @@ async function openIdleConversation(driver: Driver, baseline: number,
     expect(Wire.bool(body, 'main', true)).assertFalse();
     expect(Wire.text(body, 'prompt', 'missing')).assertEqual('');
     expect((await conversations()).some(fresh)).assertFalse();
+  } catch (error) {
+    throw error as Error;
   } finally {
     await mockHubPostJson(PROBE, { 'release_start': true });
   }

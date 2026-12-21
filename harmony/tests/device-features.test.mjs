@@ -513,3 +513,69 @@ test('Wave 28B: established voice call persists across chat navigation and suppo
   await device.endVoice();
   assert.equal(device.voiceActive, false);
 });
+
+test('Wave 88: refreshVoice survives mid-flight target selection and canStartVoice recovers after voice_target_unavailable', async () => {
+  native.reset();
+  const { device, fixture } = await bindDevice();
+  fixture.model.selected = undefined;
+  let releaseInfo;
+  let infoStarted = false;
+  const originalRepo = fixture.model.repo.bind(fixture.model);
+  fixture.model.repo = () => {
+    const repo = originalRepo();
+    const call = repo.call;
+    repo.call = async (path, ...rest) => {
+      if (path.endsWith('/info')) {
+        infoStarted = true;
+        return new Promise((resolve) => { releaseInfo = resolve; });
+      }
+      return call(path, ...rest);
+    };
+    return repo;
+  };
+  const discovery = device.refreshVoice();
+  await waitFor(() => infoStarted);
+  // Target becomes selected while /info is still in flight (cold-start assistant load race).
+  fixture.state.setTarget('machine-1', 'session-1');
+  releaseInfo({ protocol: 2, features: ['resume'] });
+  await discovery;
+  assert.equal(device.voiceExtensionId, 'voice.extension');
+  assert.equal(device.voiceStatus, 'voice_ready');
+  assert.equal(device.canStartVoice(), true);
+
+  // Even if discovery settled while no target was selected, choosing a target later enables voice start.
+  device.voiceStatus = 'voice_target_unavailable';
+  assert.equal(device.canStartVoice(), true);
+  device.voiceStatus = 'voice_main_only';
+  assert.equal(device.canStartVoice(), true);
+});
+
+test('Wave 88: first-time mic permission modal backgrounding preserves voice start, syncs targetKey, and aborts on target switch', async () => {
+  native.reset();
+  const { device, fixture } = await bindDevice();
+  // Simulate chat navigation to a fresh side conversation where deviceFeatures.targetKey was not refreshed yet.
+  fixture.state.setTarget('machine-2', 'session-side');
+  native.setPermission(permission.microphone, 'not_determined');
+  native.onPermissionRequest = async () => {
+    await device.background();
+    native.setPermission(permission.microphone, 'granted');
+    setTimeout(() => { device.foreground(); }, 10);
+  };
+  await device.startVoice();
+  assert.equal(fixture.state.transport.streams.length, 1);
+  const start = fixture.state.transport.streams[0].sent.find((frame) => frame.type === 'start');
+  assert.equal(start?.protocol, 2);
+  assert.deepEqual(start?.target, { machine_id: 'machine-2', session_id: 'session-side' });
+  await device.endVoice();
+
+  // If the user switches target while the permission modal is open, voice start must still abort.
+  native.setPermission(permission.microphone, 'not_determined');
+  native.onPermissionRequest = async () => {
+    await device.background();
+    fixture.state.setTarget('machine-3', 'session-other');
+    native.setPermission(permission.microphone, 'granted');
+    setTimeout(() => { device.foreground(); }, 10);
+  };
+  await device.startVoice();
+  assert.equal(fixture.state.transport.streams.length, 1);
+});
