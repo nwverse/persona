@@ -456,8 +456,16 @@ func (s *Service) publishList(machine string) []proto.Session {
 }
 
 type sentConnection struct {
-	at       time.Time
-	complete bool
+	generation *byte
+	complete   bool
+}
+
+func (s *Service) sessionGeneration(machine string) *byte {
+	if s.devs == nil {
+		return nil
+	}
+	shown, _ := s.devs.Shown(machine)
+	return shown.Generation
 }
 
 // publishListAtArchiveMark publishes with a fixed archive read marker when an operation supplies one. Otherwise it takes the current marker under sentMu, as publishList always has. A fixed marker keeps a close completion's publish from treating a newer archive write as activity visible to that close.
@@ -472,18 +480,15 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	if len(fixed) > 0 {
 		mark = fixed[0]
 	}
-	var connected time.Time
-	if s.devs != nil {
-		connected = s.devs.ConnectedAt(machine)
-	}
+	generation := s.sessionGeneration(machine)
 	list, known, complete := nodeSessionsSnapshot(s, machine, nil, true)
-	if !known || s.devs != nil && !s.devs.ConnectedAt(machine).Equal(connected) {
+	if !known || s.sessionGeneration(machine) != generation {
 		return nil, false
 	}
 	// A partial list on a replacement connection cannot be applied as
 	// a patch to the old connection. Wait for the first complete snapshot.
 	prior, published := f.sentConn[machine]
-	changed := published && !prior.at.Equal(connected)
+	changed := published && prior.generation != generation
 	if changed && !complete {
 		return nil, false
 	}
@@ -521,20 +526,14 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	// snapshot arrives on the replacement connection, keep the resync due.
 	// Check the connection on both sides of the read: it may have changed
 	// during decoration, before the node's first list reached the manager.
-	if s.devs != nil && !s.devs.ConnectedAt(machine).Equal(connected) {
+	if s.sessionGeneration(machine) != generation {
 		return nil, false
 	}
 	if changed || published && complete && !prior.complete {
 		f.sent.Forget(machine)
 		delete(f.archived, machine)
 	}
-	if f.sentConn == nil {
-		f.sentConn = make(map[string]sentConnection)
-	}
-	f.sentConn[machine] = sentConnection{at: connected, complete: complete || prior.complete}
-	if apart {
-		s.tellArchived(machine, archived, hide)
-	}
+	archivedOK := !apart || s.tellArchived(machine, archived, hide)
 	settleDue := s.attachViews(machine, list) // Session.view (fleet_views.go)
 	s.noteFinishedDue(machine, fleetinventory.EarliestDue(fleetstate.FinishedDue(list, justFinishedFor(s.triageCfg(context.Background()))), settleDue))
 	f.shownMu.Lock()
@@ -551,8 +550,15 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 		s.directionTreeSoon()
 	}
 	s.todoRunsChanged(machine, true) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
-	if err := s.hub.Tell(event, payload); err != nil {
-		f.sent.Forget(machine) // the next change may only be sent against a list known to have been written
+	if err := s.hub.Tell(event, payload); err != nil || !archivedOK {
+		// A failed delivery must not admit a partial retry on the new link.
+		f.sent.Forget(machine)
+		delete(f.archived, machine)
+	} else {
+		if f.sentConn == nil {
+			f.sentConn = make(map[string]sentConnection)
+		}
+		f.sentConn[machine] = sentConnection{generation: generation, complete: complete || prior.complete}
 	}
 	s.liveChanged(false)
 	s.publishSidebar(context.Background())
@@ -603,7 +609,7 @@ type archivedSent struct {
 }
 
 // tellArchived tells the hub machine's archived rows (fleet.archived) when they are not what it was told last, the reviewers in hide left out as from the list. sentMu is held.
-func (s *Service) tellArchived(machine string, part archiveread.Part, hide map[[2]string]bool) {
+func (s *Service) tellArchived(machine string, part archiveread.Part, hide map[[2]string]bool) bool {
 	f := &s.fleet
 	var hidden []string
 	for k := range hide {
@@ -621,7 +627,7 @@ func (s *Service) tellArchived(machine string, part archiveread.Part, hide map[[
 	b, _ := json.Marshal(rows)
 	sent := archivedSent{of: part.Of, listed: part.Listed, hidden: strings.Join(hidden, "\n"), n: len(b), sum: sha256.Sum256(b)}
 	if last, ok := f.archived[machine]; ok && last == sent {
-		return
+		return true
 	}
 	rows = slices.Grow(rows, len(part.Keys))
 	release := part.Read()
@@ -640,9 +646,10 @@ func (s *Service) tellArchived(machine string, part archiveread.Part, hide map[[
 		Sessions:  rows,
 	}); err != nil {
 		delete(f.archived, machine)
-		return
+		return false
 	}
 	f.archived[machine] = sent
+	return true
 }
 
 // decoratedUnarchived returns a machine's sessions with the unified states, the pending interaction counts, what the assistant says of its conversations, the work and todos.

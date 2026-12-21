@@ -10,7 +10,6 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -178,12 +177,12 @@ func TestFleetResendsCompleteListAfterNodeReconnect(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s, d, h, ids, lists := sentFleet(t, 2, 6)
 			h.Hub.(*fakeHub).setHello(func(p *Hello) { p.SessionsPatch = true; p.ArchivedApart = apart })
-			when := time.Unix(1000, 0)
-			connect := func(machine string, at time.Time, partial bool) {
+			when := new(byte)
+			connect := func(machine string, at *byte, partial bool) {
 				d.mu.Lock()
 				defer d.mu.Unlock()
 				n := d.machines[machine]
-				n.connected, n.incomplete = at, partial
+				n.generation, n.incomplete = at, partial
 			}
 			for _, machine := range ids {
 				connect(machine, when, false)
@@ -203,7 +202,7 @@ func TestFleetResendsCompleteListAfterNodeReconnect(t *testing.T) {
 			}
 			assertCounts("initial", 2)
 			machine := ids[0]
-			next := when.Add(time.Minute)
+			next := new(byte)
 			connect(machine, next, true)
 			s.publishSessions(machine)
 			assertCounts("partial reconnect", 2)
@@ -229,12 +228,12 @@ func TestFleetResendsCompleteListAfterNodeReconnect(t *testing.T) {
 func TestFleetRejectsCrossConnectionSnapshot(t *testing.T) {
 	_, d, h, ids, _ := sentFleet(t, 1, 4)
 	machine := ids[0]
-	next := time.Unix(100, 0)
+	next := new(byte)
 	v := overDevs(d)
 	v.sessions = func(id string) ([]proto.Session, bool) {
 		rows, ok := d.Sessions(id)
 		d.mu.Lock()
-		d.machines[id].connected = next
+		d.machines[id].generation = next
 		d.mu.Unlock()
 		return rows, ok
 	}
@@ -254,7 +253,7 @@ func TestFleetRetriesReconnectDelivery(t *testing.T) {
 	h.Hub.(*fakeHub).setHello(func(p *Hello) { p.ArchivedApart = true })
 	d.setSessions(machine, []proto.Session{})
 	d.mu.Lock()
-	d.machines[machine].connected = time.Unix(1, 0)
+	d.machines[machine].generation = new(byte)
 	d.mu.Unlock()
 	var fail atomic.Bool
 	s := New(Options{Hub: &hubOver{Hub: h.Hub, tell: func(event string, payload any) error {
@@ -265,11 +264,20 @@ func TestFleetRetriesReconnectDelivery(t *testing.T) {
 	}}, Logf: func(string, ...any) {}, Devices: d})
 	s.publishSessions(machine)
 	d.mu.Lock()
-	d.machines[machine].connected = time.Unix(2, 0)
+	d.machines[machine].generation = new(byte)
 	d.mu.Unlock()
 	fail.Store(true)
 	s.publishSessions(machine)
 	fail.Store(false)
+	d.mu.Lock()
+	d.machines[machine].incomplete = true
+	d.mu.Unlock()
+	if _, known := s.publishListAtArchiveMark(machine); known {
+		t.Fatal("failed notification allowed an incomplete retry")
+	}
+	d.mu.Lock()
+	d.machines[machine].incomplete = false
+	d.mu.Unlock()
 	s.publishSessions(machine)
 	s.publishSessions(machine)
 	if len(toldLists(h)) != 2 || h.toldOf(assistantwire.EventFleetArchived) != 2 {
@@ -281,25 +289,25 @@ func TestFleetConnectionWithOnlyPartialRows(t *testing.T) {
 	s, d, h, ids, lists := sentFleet(t, 1, 5)
 	h.Hub.(*fakeHub).setHello(func(p *Hello) { p.SessionsPatch = true })
 	machine := ids[0]
-	publish := func(at time.Time, partial bool, n int) {
+	publish := func(at *byte, partial bool, n int) {
 		t.Helper()
 		d.mu.Lock()
 		device := d.machines[machine]
-		device.connected, device.incomplete = at, partial
+		device.generation, device.incomplete = at, partial
 		d.mu.Unlock()
 		s.publishSessions(machine)
 		if got := len(toldLists(h)); got != n || h.toldOf(assistantwire.EventFleetSessionsPatch) != 0 {
 			t.Fatalf("full lists %d, want %d and no cross-connection patches", got, n)
 		}
 	}
-	first, next := time.Unix(1, 0), time.Unix(2, 0)
+	first, next := new(byte), new(byte)
 	publish(first, true, 1)
 	d.setSessions(machine, slices.Clone(lists[machine][1]))
 	publish(next, true, 1)
 	publish(next, false, 2)
 	publish(next, false, 2)
-	publish(time.Time{}, false, 3)
-	publish(time.Time{}, false, 3)
+	publish(nil, false, 3)
+	publish(nil, false, 3)
 	d.setSessions(machine, []proto.Session{})
 	publish(first, false, 4)
 	publish(next, false, 5)
