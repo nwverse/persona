@@ -25,11 +25,16 @@ while True:
 """
 
 DRIVER_CODE = """\
-import json, os, subprocess, sys, time
+import json, os, signal, subprocess, sys, time
+if os.environ.get("PROC_IGNORE_TERM"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # Inherited across exec by the grandchild.
 marker = os.environ["PROC_TEST_MARKER"]
 child = subprocess.Popen([sys.executable, "-c", os.environ["PROC_TEST_GRANDCHILD_CODE"]])
-with open(marker, "w", encoding="utf-8") as handle:
+with open(marker + ".tmp", "w", encoding="utf-8") as handle:
     json.dump({"child": os.getpid(), "grandchild": child.pid, "pgid": os.getpgid(os.getpid())}, handle)
+os.replace(marker + ".tmp", marker)
+if os.environ.get("PROC_EXIT"):
+    os._exit(0)
 while True:
     time.sleep(0.05)
 """
@@ -88,7 +93,7 @@ class ProcRunTests(unittest.TestCase):
         return data["child"], data["grandchild"], data["pgid"]
 
     def tearDown(self):
-        if self.marker.exists():
+        if _proc.POSIX_GROUP and self.marker.exists():
             try:
                 _, _, pgid = self.tree_pids()
                 try:
@@ -105,17 +110,98 @@ class ProcRunTests(unittest.TestCase):
         self.assertEqual("out\n", result.stdout)
         self.assertEqual("err\n", result.stderr)
         with self.assertRaises(subprocess.CalledProcessError):
-            _proc.run([sys.executable, "-c", "sys.exit(2)"], check=True, capture_output=True)
+            _proc.run([sys.executable, "-c", "import sys; sys.exit(2)"], check=True, capture_output=True)
 
-    def test_timeout_kills_the_child_and_its_grandchild(self):
-        with self.assertRaises(subprocess.TimeoutExpired):
-            _proc.run([sys.executable, "-c", DRIVER_CODE], env=self.env, timeout=1.0, grace=0.5,
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def test_isolated_import_uses_only_the_staged_helper(self):
+        scripts = Path(_proc.__file__).resolve().parent
+        (self.marker.parent / "_proc.py").write_text("raise AssertionError('loaded from cwd')", encoding="utf-8")
+        probe = """import runpy, sys
+from pathlib import Path
+before = sys.path[:]
+module = runpy.run_path(sys.argv[1])
+assert sys.path == before
+assert Path(module['_proc'].__file__) == Path(sys.argv[1]).with_name('_proc.py')
+"""
+        for script in ("archguard_delta.py", "affected.py"):
+            with self.subTest(script=script):
+                subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(scripts / script)],
+                               cwd=self.marker.parent, check=True, timeout=10)
+
+    @unittest.skipUnless(_proc.POSIX_GROUP, "POSIX process groups required")
+    def test_communication_error_reaps_tree(self):
+        def fail(**kwargs):
+            self.assertTrue(wait_for_file(self.marker))
+            raise OSError("read failure")
+
+        with mock.patch.object(subprocess.Popen, "communicate", side_effect=fail):
+            with self.assertRaisesRegex(OSError, "read failure"):
+                _proc.run([sys.executable, "-c", DRIVER_CODE], env=self.env, grace=0.5, capture_output=True)
+        self.assert_tree_gone()
+
+    def test_large_input_survives_slow_reader_and_reaches_eof(self):
+        payload = "abcdefgh" * 131072
+        code = "import sys, time; time.sleep(0.5); sys.stdout.write(sys.stdin.read())"
+        result = _proc.run([sys.executable, "-c", code], input=payload, text=True,
+                           capture_output=True, timeout=8, check=True)
+        self.assertEqual(payload, result.stdout)
+
+    def test_early_exit_with_unread_input(self):
+        result = _proc.run([sys.executable, "-c", "pass"], input=b"x" * 1048576, timeout=5)
+        self.assertEqual(0, result.returncode)
+
+    def test_check_output_allows_stderr_redirection(self):
+        code = "import sys; print('warning', file=sys.stderr, flush=True); print('ok')"
+        self.assertEqual("warning\nok\n", _proc.check_output([sys.executable, "-c", code],
+                                                            stderr=subprocess.STDOUT))
+
+    def test_signal_before_launch_prevents_spawn(self):
+        def interrupt(state):
+            state["signum"] = signal.SIGINT
+            return {signal.SIGINT: signal.default_int_handler}
+
+        with mock.patch.object(_proc, "_install_signal_handlers", interrupt), \
+                mock.patch.object(_proc, "_restore_signal_handlers"), mock.patch.object(subprocess, "Popen") as start:
+            with self.assertRaises(KeyboardInterrupt):
+                _proc.run(["unused"])
+            start.assert_not_called()
+
+    def test_drain_returns_partial_output_if_pipe_stays_open(self):
+        process = mock.Mock()
+        process.communicate.side_effect = subprocess.TimeoutExpired([], 1, output=b"out", stderr=b"err")
+        self.assertEqual((b"out", b"err"), _proc._drain(process))
+        process.communicate.assert_called_once_with(timeout=_proc.POLL_SECONDS)
+
+    def assert_tree_gone(self):
         self.assertTrue(wait_for_file(self.marker))
         child, grandchild, pgid = self.tree_pids()
-        self.assertTrue(wait_pid_gone(child), "timed-out direct child survived")
-        self.assertTrue(wait_pid_gone(grandchild), "timed-out grandchild survived as an orphan")
+        self.assertTrue(wait_pid_gone(child), "direct child survived")
+        self.assertTrue(wait_pid_gone(grandchild), "grandchild survived as an orphan")
         self.assertFalse(_proc._group_exists(pgid))
+
+    @unittest.skipUnless(_proc.POSIX_GROUP, "POSIX process groups required")
+    def test_normal_exit_cleans_grandchild_holding_stdout(self):
+        result = _proc.run([sys.executable, "-c", DRIVER_CODE], env=dict(self.env, PROC_EXIT="1"),
+                           timeout=5, grace=0.5, capture_output=True)
+        self.assertEqual(0, result.returncode)
+        self.assert_tree_gone()
+
+    @unittest.skipUnless(_proc.POSIX_GROUP, "POSIX process groups required")
+    def test_sigkill_cleans_tree_ignoring_sigterm(self):
+        with mock.patch.object(_proc, "_signal_group", wraps=_proc._signal_group) as send:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _proc.run([sys.executable, "-c", DRIVER_CODE], env=dict(self.env, PROC_IGNORE_TERM="1"),
+                          timeout=2.0, grace=0.5, capture_output=True)
+        self.assert_tree_gone()
+        pgid = self.tree_pids()[2]
+        self.assertEqual([mock.call(pgid, signal.SIGTERM), mock.call(pgid, signal.SIGKILL)], send.call_args_list)
+
+    @unittest.skipUnless(_proc.POSIX_GROUP, "POSIX process groups required")
+    def test_timeout_kills_the_child_and_its_grandchild(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _proc.run([sys.executable, "-c", DRIVER_CODE], env=self.env, timeout=2.0, grace=0.5,
+                      input=b"x" * 1048576,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assert_tree_gone()
 
     def _assert_signal_cleans_tree(self, signum):
         parent = subprocess.Popen(

@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+import importlib.util
 import itertools
 import json
 import os
@@ -13,18 +14,10 @@ import sys
 import tempfile
 import time
 
-# The fast-guards workflow copies this file alone and runs it with -I.  Prefer a staged sibling, then the checkout's
-# scripts/ci directory; direct invocation already has the script directory on sys.path.
-_PROC_DIR = Path(__file__).resolve().parent
-_proc_candidates = [_PROC_DIR, Path.cwd(), Path.cwd() / "scripts/ci"]
-_proc_candidates.extend(parent / "scripts/ci" for parent in Path.cwd().parents)
-for _candidate in _proc_candidates:
-    if (_candidate / "_proc.py").is_file():
-        _PROC_DIR = _candidate
-        break
-sys.path.insert(0, str(_PROC_DIR))
-import _proc  # noqa: E402
-
+# Isolated invocations must load only the helper staged beside this script.
+_spec = importlib.util.spec_from_file_location("_proc", Path(__file__).resolve().parent / "_proc.py")
+_proc = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_proc)
 
 run_command = _proc.run
 SERVER_MODULE_PREFIX = "github.com/nwverse/persona/server/"

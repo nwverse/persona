@@ -7,6 +7,7 @@ termination to the whole group, and restores the caller's signal handlers before
 """
 import os
 import select
+import selectors
 import signal
 import subprocess
 import threading
@@ -98,6 +99,8 @@ def reap(process, grace=TERM_GRACE_SECONDS):
                 kill_deadline = time.monotonic() + KILL_CONFIRM_SECONDS
                 while _group_exists(pgid) and time.monotonic() < kill_deadline:
                     _wait_direct(process, 0)
+                    if not _group_exists(pgid):
+                        break
                     _pause(min(POLL_SECONDS, kill_deadline - time.monotonic()))
                 break
             _pause(min(POLL_SECONDS, remaining))
@@ -157,6 +160,33 @@ def _propagate_signal(state, previous):
     raise SystemExit(128 + signum)
 
 
+def _feed_stdin(pipe, data, stop, errors):
+    """Keep writing across communicate timeouts, even when the child is slow to read."""
+    try:
+        with pipe, selectors.DefaultSelector() as ready:
+            os.set_blocking(pipe.fileno(), False)
+            ready.register(pipe, selectors.EVENT_WRITE)
+            pending = memoryview(data)
+            while pending and not stop.is_set():
+                if ready.select(POLL_SECONDS):
+                    try:
+                        pending = pending[os.write(pipe.fileno(), pending):]
+                    except BlockingIOError:
+                        continue
+    except BrokenPipeError:
+        pass  # The child finished without consuming all input.
+    except Exception as error:
+        errors.append(error)
+
+
+def _drain(process):
+    # A descendant outside the group may still hold a write end open.
+    try:
+        return process.communicate(timeout=POLL_SECONDS)
+    except subprocess.TimeoutExpired as partial:
+        return partial.output, partial.stderr
+
+
 def run(args, *, input=None, capture_output=False, timeout=None, check=False, grace=TERM_GRACE_SECONDS,
         **popen_kwargs):
     """A subprocess.run-compatible runner that reaps the child's whole process group on exit.
@@ -176,45 +206,53 @@ def run(args, *, input=None, capture_output=False, timeout=None, check=False, gr
 
     state = {"signum": None, "frame": None}
     previous = _install_signal_handlers(state)
-    process = None
-    communicate_input = input
     deadline = None if timeout is None else time.monotonic() + timeout
     try:
-        try:
-            process = subprocess.Popen(args, start_new_session=POSIX_GROUP, **popen_kwargs)
-            while True:
-                wait_seconds = POLL_SECONDS
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        reap(process, grace=grace)
-                        stdout, stderr = process.communicate()
-                        raise subprocess.TimeoutExpired(args, timeout, output=stdout, stderr=stderr)
-                    wait_seconds = min(wait_seconds, remaining)
-                try:
-                    stdout, stderr = process.communicate(input=communicate_input, timeout=wait_seconds)
-                    break
-                except subprocess.TimeoutExpired:
-                    # communicate() may be retried after a timeout; only the first attempt receives stdin.
-                    communicate_input = None
-                    if state["signum"] is not None:
-                        reap(process, grace=grace)
-                        stdout, stderr = process.communicate()
-                        break
-                    if deadline is not None and time.monotonic() >= deadline:
-                        reap(process, grace=grace)
-                        stdout, stderr = process.communicate()
-                        raise subprocess.TimeoutExpired(args, timeout, output=stdout, stderr=stderr)
-        finally:
-            if process is not None:
-                # Also removes descendants that outlived a normally exited direct child, and reaps on every exception.
-                reap(process, grace=grace)
+        if state["signum"] is not None:
+            raise InterruptedError
+        with subprocess.Popen(args, start_new_session=POSIX_GROUP, **popen_kwargs) as process:
+            reaped = False
+            writer = None
+            errors = []
+            try:
+                if POSIX_GROUP and input is not None:
+                    pipe = process.stdin
+                    data = input.encode(pipe.encoding, pipe.errors) if process.text_mode else input
+                    stop = threading.Event()
+                    worker = threading.Thread(target=_feed_stdin, args=(pipe, data, stop, errors))
+                    worker.start()
+                    writer = worker
+                    process.stdin = None  # Only the writer may close this pipe.
+                    input = None
 
-        result = subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+                while True:
+                    remaining = POLL_SECONDS if deadline is None else deadline - time.monotonic()
+                    if state["signum"] is not None or remaining <= 0 or process.poll() is not None:
+                        # An exited leader may have left descendants holding captured streams open.
+                        reap(process, grace=grace)
+                        reaped = True
+                        stdout, stderr = _drain(process)
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(args, timeout, output=stdout, stderr=stderr)
+                        break
+                    try:
+                        stdout, stderr = process.communicate(input=input, timeout=min(POLL_SECONDS, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        input = None
+            finally:
+                if writer is not None:
+                    stop.set()
+                    writer.join()
+                if not reaped:
+                    reap(process, grace=grace)
+            if errors:
+                raise errors[0]
+            result = subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
     finally:
         _restore_signal_handlers(previous)
+        _propagate_signal(state, previous)
 
-    _propagate_signal(state, previous)
     if check:
         result.check_returncode()
     return result
@@ -222,5 +260,5 @@ def run(args, *, input=None, capture_output=False, timeout=None, check=False, gr
 
 def check_output(args, *, timeout=None, cwd=None, text=True, **kwargs):
     """The small check_output subset used by CI discovery commands."""
-    result = run(args, cwd=cwd, timeout=timeout, check=True, capture_output=True, text=text, **kwargs)
+    result = run(args, cwd=cwd, timeout=timeout, check=True, stdout=subprocess.PIPE, text=text, **kwargs)
     return result.stdout
