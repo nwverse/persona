@@ -97,11 +97,17 @@ func TestMatchesOriginAndWebsiteHardening(t *testing.T) {
 			want:     false,
 		},
 
-		// Explicit default ports normalize like ParseOrigin while preserving non-default port isolation.
+		// Named website ports compare numerically with the page's effective HTTPS port (443 when omitted).
 		{
 			name:     "origin with explicit 443 matches bare website",
 			origin:   "https://login.example.com:443",
 			websites: []string{"example.com"},
+			want:     true,
+		},
+		{
+			name:     "origin with explicit 443 matches unnamed http website",
+			origin:   "https://login.example.com:443",
+			websites: []string{"http://login.example.com"},
 			want:     true,
 		},
 		{
@@ -117,21 +123,33 @@ func TestMatchesOriginAndWebsiteHardening(t *testing.T) {
 			want:     true,
 		},
 		{
-			name:     "bare origin matches http website with explicit 80",
+			name:     "bare origin matches http website naming port 443",
+			origin:   "https://login.example.com",
+			websites: []string{"http://login.example.com:443"},
+			want:     true,
+		},
+		{
+			name:     "bare origin does not match http website naming port 80",
 			origin:   "https://login.example.com",
 			websites: []string{"http://login.example.com:80"},
-			want:     true,
+			want:     false,
 		},
 		{
-			name:     "origin with explicit 443 matches http website with explicit 80",
+			name:     "origin with explicit 443 does not match http website naming port 80",
 			origin:   "https://login.example.com:443",
 			websites: []string{"http://example.com:80"},
+			want:     false,
+		},
+		{
+			name:     "https origin on port 80 matches http website naming port 80",
+			origin:   "https://login.example.com:80",
+			websites: []string{"http://login.example.com:80"},
 			want:     true,
 		},
 		{
-			name:     "https origin on non-default port 80 does not match default http website",
+			name:     "https origin on port 80 does not match unnamed http website",
 			origin:   "https://login.example.com:80",
-			websites: []string{"http://login.example.com:80"},
+			websites: []string{"http://login.example.com"},
 			want:     false,
 		},
 		{

@@ -119,22 +119,19 @@ func canonicalMatchHost(raw string) string {
 	return host
 }
 
-func normalizeMatchPort(u *url.URL, defaultPort int) (string, bool) {
+func parseMatchPort(u *url.URL) (port int, named, ok bool) {
 	if strings.HasSuffix(u.Host, ":") {
-		return "", false
+		return 0, false, false
 	}
-	port := u.Port()
-	if port == "" {
-		return "", true
+	raw := u.Port()
+	if raw == "" {
+		return 0, false, true
 	}
-	n, err := strconv.Atoi(port)
+	n, err := strconv.Atoi(raw)
 	if err != nil || n < 1 || n > 65535 {
-		return "", false
+		return 0, false, false
 	}
-	if n == defaultPort {
-		return "", true
-	}
-	return strconv.Itoa(n), true
+	return n, true, true
 }
 
 // Matches reports whether origin, an https page's or frame's, is on one of websites (a secret item's, as its
@@ -151,9 +148,12 @@ func Matches(origin string, websites []string) bool {
 	if host == "" {
 		return false
 	}
-	port, ok := normalizeMatchPort(page, 443)
+	pagePort, pageNamed, ok := parseMatchPort(page)
 	if !ok {
 		return false
+	}
+	if !pageNamed {
+		pagePort = 443
 	}
 	for _, w := range websites {
 		w = strings.TrimSpace(w)
@@ -164,21 +164,22 @@ func Matches(origin string, websites []string) bool {
 		if err != nil || site.User != nil {
 			continue
 		}
-		var defaultPort int
-		switch strings.ToLower(site.Scheme) {
-		case "https":
-			defaultPort = 443
-		case "http":
-			defaultPort = 80
-		default:
+		if !strings.EqualFold(site.Scheme, "https") && !strings.EqualFold(site.Scheme, "http") {
 			continue
 		}
 		wHost := canonicalMatchHost(site.Hostname())
 		if wHost == "" {
 			continue
 		}
-		wPort, ok := normalizeMatchPort(site, defaultPort)
-		if !ok || wPort != port {
+		wPort, wNamed, ok := parseMatchPort(site)
+		if !ok {
+			continue
+		}
+		if wNamed {
+			if wPort != pagePort {
+				continue
+			}
+		} else if pagePort != 443 {
 			continue
 		}
 		if host == wHost {
