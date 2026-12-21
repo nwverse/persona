@@ -88,6 +88,16 @@ class RepositorySymlinksTests(unittest.TestCase):
         self.assertFalse(repository_symlinks.is_stand_in(self.link))
         self.assertEqual(repository_symlinks.readlink(self.link), TARGET)
 
+    def test_a_stand_in_reads_through_a_symlinked_parent_directory(self):
+        if not can_symlink(self.root.parent):
+            self.skipTest("this account cannot make symlinks")
+        self.record_symlink("false")
+        alias_root = self.root.parent / "repo-link"
+        os.symlink(self.root, alias_root, target_is_directory=True)
+        via_link = alias_root / "scripts" / "alias.py"
+        self.assertTrue(repository_symlinks.is_stand_in(via_link))
+        self.assertEqual(repository_symlinks.readlink(via_link), TARGET)
+
     def test_outside_a_repository_there_are_no_stand_ins(self):
         outside = self.root.parent / "plain"
         outside.mkdir()
