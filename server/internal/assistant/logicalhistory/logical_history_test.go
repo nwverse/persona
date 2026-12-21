@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -344,6 +345,7 @@ func TestObserveReadSourceRotatesOnOldRevisionRewriteAndWake(t *testing.T) {
 }
 
 type fakeSnapshotDevices struct {
+	generations map[string]*byte
 	ports.Devices
 	canonical map[string]string
 	has       map[string]bool
@@ -351,6 +353,9 @@ type fakeSnapshotDevices struct {
 	rows      map[string][]proto.Session
 }
 
+func (f fakeSnapshotDevices) Shown(id string) (devices.Shown, bool) {
+	return devices.Shown{Generation: f.generations[id]}, f.has[id]
+}
 func (f fakeSnapshotDevices) Canonical(id string) string {
 	if c, ok := f.canonical[id]; ok {
 		return c
@@ -395,6 +400,7 @@ func TestProjectSessionsCompletenessCrossMachineAndAlias(t *testing.T) {
 			"box-remote": {{MachineID: "box-remote", SessionID: "seg-remote", Status: proto.StatusIdle}},
 		},
 	}
+	devs.generations = map[string]*byte{"mac-canon": new(byte), "box-remote": new(byte)}
 	ld := &logicalDevices{Devices: devs, s: c}
 	rows := []db.LogicalConversation{{
 		MachineID: "mac-canon",
@@ -416,6 +422,16 @@ func TestProjectSessionsCompletenessCrossMachineAndAlias(t *testing.T) {
 	devs.complete["mac-canon"] = false
 	if _, known, complete, source := ld.projectSessions(nil, "mac-alias", nil, nil); !known || complete || source {
 		t.Fatalf("alias of incomplete canonical machine: known=%v complete=%v, want true, false", known, complete)
+	}
+	// Losing the root while a different segment remains online does not
+	// replace the root connection or suppress changes to that segment.
+	root := devs.generations["mac-canon"]
+	devs.generations["box-remote"] = new(byte)
+	if PublicationGeneration(ld, "mac-canon") != root || PublicationGeneration(ld, "mac-alias") != root {
+		t.Fatal("a live segment replaced the physical source of the root list")
+	}
+	if _, known, complete, source := ld.projectSessions(nil, "mac-canon", rows, nil); !known || complete || source {
+		t.Fatal("offline root adopted the active segment's list completeness")
 	}
 	// When all contributing machines are complete, projection reports complete=true.
 	devs.complete["mac-canon"] = true

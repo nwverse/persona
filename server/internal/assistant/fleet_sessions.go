@@ -452,14 +452,6 @@ func (s *Service) publishList(machine string) []proto.Session {
 	return list
 }
 
-func (s *Service) sessionGeneration(machine string) *byte {
-	if s.devs == nil {
-		return nil
-	}
-	shown, _ := s.devs.Shown(machine)
-	return shown.Generation
-}
-
 // publishListAtArchiveMark publishes with a fixed archive read marker when an operation supplies one. Otherwise it takes the current marker under sentMu, as publishList always has. A fixed marker keeps a close completion's publish from treating a newer archive write as activity visible to that close.
 func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]proto.Session, bool) {
 	f := &s.fleet
@@ -472,9 +464,9 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	if len(fixed) > 0 {
 		mark = fixed[0]
 	}
-	generation := s.sessionGeneration(machine)
+	generation := logicalhistory.PublicationGeneration(s.devs, machine)
 	list, known, complete, sourceComplete := publicationSnapshot(s, machine, nil, true)
-	if !known || s.sessionGeneration(machine) != generation {
+	if !known || logicalhistory.PublicationGeneration(s.devs, machine) != generation {
 		return nil, false
 	}
 	delivery, ready := f.sent.Delivery(machine, generation, sourceComplete)
@@ -512,7 +504,7 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	}
 	list = fleetinventory.FilterVisibleSessions(machine, list, hide, reviewWorktrees)
 	// Decoration can overlap a replacement of the device connection.
-	if !delivery.Begin(s.sessionGeneration(machine)) {
+	if !delivery.Begin(logicalhistory.PublicationGeneration(s.devs, machine)) {
 		return nil, false
 	}
 	archivedOK := !apart || f.sent.TellArchived(machine, archived, hide, s.attachArchivedViews, s.hub.Tell)

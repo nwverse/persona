@@ -270,6 +270,21 @@ func CurrentConnectionFresh(devs ports.Devices, machine string) bool {
 	return fleetinventory.CurrentConnectionFresh(devs, machine)
 }
 
+// PublicationGeneration follows the physical source used by projectSessions.
+// Shown on a logical device can instead follow a different online segment
+// while the root is away, even though the root connection has not changed.
+func PublicationGeneration(devs ports.Devices, machine string) *byte {
+	if devs == nil {
+		return nil
+	}
+	if ld, ok := devs.(*LogicalDevices); ok {
+		devs = ld.Devices
+		machine = devs.Canonical(machine)
+	}
+	shown, _ := devs.Shown(machine)
+	return shown.Generation
+}
+
 func (d *logicalDevices) Shown(machine string) (devices.Shown, bool) {
 	if target, ok := d.liveTarget(machine); ok {
 		return d.Devices.Shown(target)
