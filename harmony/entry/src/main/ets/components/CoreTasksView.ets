@@ -2378,6 +2378,7 @@ export struct CoreTasksView {
     }
     .width('100%')
     .layoutWeight(1)
+    .id('core_tasks.detail.scroll')
   }
 
   @Builder detailPane() {
