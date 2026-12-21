@@ -1,4 +1,4 @@
-package sessioncontrol
+package rewind
 
 import (
 	"context"
@@ -107,7 +107,7 @@ func post(t *testing.T, f *fakeNode, body string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest("POST", "/api/v1/sessions/m1/s1/rewind", strings.NewReader(body))
 	r.SetPathValue("sid", "s1")
 	w := httptest.NewRecorder()
-	Rewind(f)(w, r)
+	Handler(f)(w, r)
 	return w
 }
 
@@ -191,7 +191,7 @@ func TestCheckpointRequestValidation(t *testing.T) {
 		f := &fakeNode{}
 		r := httptest.NewRequest("POST", "/rewind", strings.NewReader(body))
 		w := httptest.NewRecorder()
-		Rewind(f)(w, r)
+		Handler(f)(w, r)
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("%s: %d %s", name, w.Code, w.Body.String())
 		}

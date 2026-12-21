@@ -1,7 +1,7 @@
-// Package sessioncontrol handles owner-only operations on a single session.
+// Restore and private delivery share the full-device session port with rewind.
 //
 //persona:layer library
-package sessioncontrol
+package rewind
 
 import (
 	"encoding/json"
