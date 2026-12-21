@@ -13,7 +13,20 @@ import sys
 import tempfile
 import time
 
+# The fast-guards workflow copies this file alone and runs it with -I.  Prefer a staged sibling, then the checkout's
+# scripts/ci directory; direct invocation already has the script directory on sys.path.
+_PROC_DIR = Path(__file__).resolve().parent
+_proc_candidates = [_PROC_DIR, Path.cwd(), Path.cwd() / "scripts/ci"]
+_proc_candidates.extend(parent / "scripts/ci" for parent in Path.cwd().parents)
+for _candidate in _proc_candidates:
+    if (_candidate / "_proc.py").is_file():
+        _PROC_DIR = _candidate
+        break
+sys.path.insert(0, str(_PROC_DIR))
+import _proc  # noqa: E402
 
+
+run_command = _proc.run
 SERVER_MODULE_PREFIX = "github.com/nwverse/persona/server/"
 PANIC_SENTINEL = "__archguard_delta_panic__\n"
 PANIC_FOLLOW_UP_ROUNDS = 3
@@ -506,8 +519,8 @@ def _list_package_tests(root, target, pkg_arg, base):
     if target.tags:
         cmd += ["-tags", ",".join(target.tags)]
     cmd.append(pkg_arg)
-    result = subprocess.run(cmd, cwd=Path(root) / "server", env=dict(os.environ, CI_BASE_SHA=base),
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    result = run_command(cmd, cwd=Path(root) / "server", env=dict(os.environ, CI_BASE_SHA=base),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"{target.name}: go test -list failed for {pkg_arg}: {result.stderr.strip()}")
     return [line.strip() for line in result.stdout.splitlines() if re.fullmatch(r"Test\S*", line.strip())]
@@ -599,8 +612,8 @@ def failures(root, base, only=(), *, target=None, parallel=0):
 
     run_pattern = _exact_run_pattern(only) if only else target.run
     cmd = _go_test_cmd(target, packages, parallel=parallel, run_pattern=run_pattern)
-    result = subprocess.run(cmd, cwd=Path(root) / "server", env=dict(os.environ, CI_BASE_SHA=base),
-                            stdout=subprocess.PIPE, text=True)
+    result = run_command(cmd, cwd=Path(root) / "server", env=dict(os.environ, CI_BASE_SHA=base),
+                         stdout=subprocess.PIPE, text=True)
     if result.returncode < 0:
         if result.stdout:
             print(result.stdout, end="", file=sys.stderr)
@@ -638,9 +651,9 @@ def failures(root, base, only=(), *, target=None, parallel=0):
                 before_ran = set(state["ran_top_tests"][pkg])
                 follow_run = _follow_up_run_pattern(target, remaining)
                 follow_cmd = _go_test_cmd(target, (pkg_arg,), parallel=parallel, run_pattern=follow_run)
-                follow = subprocess.run(follow_cmd, cwd=Path(root) / "server",
-                                        env=dict(os.environ, CI_BASE_SHA=base),
-                                        stdout=subprocess.PIPE, text=True)
+                follow = run_command(follow_cmd, cwd=Path(root) / "server",
+                                     env=dict(os.environ, CI_BASE_SHA=base),
+                                     stdout=subprocess.PIPE, text=True)
                 if follow.returncode < 0:
                     if follow.stdout:
                         print(follow.stdout, end="", file=sys.stderr)

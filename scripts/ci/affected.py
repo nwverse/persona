@@ -42,6 +42,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
+import _proc  # noqa: E402
 import host_bash  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -106,7 +107,7 @@ def full_reason(paths):
 def go_graph(root=ROOT):
     """{import path: (directory relative to the repository, imports, test imports)} for the server module's packages."""
     fmt = "{{.ImportPath}}\t{{.Dir}}\t{{join .Imports \",\"}}\t{{join .TestImports \",\"}},{{join .XTestImports \",\"}}"
-    out = subprocess.check_output(["go", "list", "-e", "-f", fmt, "./..."], cwd=root / "server", text=True, timeout=300)
+    out = _proc.check_output(["go", "list", "-e", "-f", fmt, "./..."], cwd=root / "server", timeout=300)
     graph = {}
     for line in out.splitlines():
         path, directory, imports, tests = line.split("\t")
