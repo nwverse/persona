@@ -225,6 +225,10 @@ export async function liveBoard(get: (path: string) => Promise<Record<string, Ob
   const session = sessions.find((row: Record<string, Object>) => Wire.text(row, 'machine_id') === worker.machineId &&
     Wire.text(row, 'session_id') === worker.sessionId);
   if (!session) throw new Error('Missing worker session');
+  const sessionManager = Wire.text(session, 'manager');
+  if (sessionManager && sessionManager !== manager) {
+    throw new Error('Worker session manager mismatch (pass MOCK_MANAGERS=1)');
+  }
   const workerLabel = resolveDriverDisplayTitle({ agent: Wire.text(session, 'agent'), launcher: Wire.text(session, 'launcher'),
     agentLabel: Wire.text(session, 'agent_label'), driver: extractDriverDescriptor(session) }, 'compact');
   if (!workerLabel) throw new Error('Missing worker label');

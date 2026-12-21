@@ -311,7 +311,7 @@ async function startHub(t, enabled) {
   const script = fileURLToPath(new URL('../../scripts/mock/mock_hub.py', import.meta.url));
   const child = spawn('python3', ['-IB', script], {
     env: { PATH: process.env.PATH, TZ: process.env.TZ, PORT: '0', MOCK_DEVICE_TOKEN: 'mock',
-      MOCK_TASKS: '1', MOCK_TASKS_NO_ASKS: '1', ...(enabled ? { MOCK_SWARM: '1' } : {}) },
+      MOCK_MANAGERS: '1', MOCK_TASKS: '1', MOCK_TASKS_NO_ASKS: '1', ...(enabled ? { MOCK_SWARM: '1' } : {}) },
     stdio: ['ignore', 'pipe', 'inherit']
   });
   const lines = createInterface({ input: child.stdout });
