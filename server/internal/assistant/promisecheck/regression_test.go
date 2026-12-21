@@ -61,6 +61,10 @@ func TestPromiseDetection(t *testing.T) {
 			"请你帮我在18:30前提交。", "请您替我在18:30前上线。", "请您提醒我在18:30前交付。", "建议你在18:30前提交。", "请您在18:30前上线。",
 		}, 0, 0},
 		{"completed and reported", []string{
+			"我 18:00 前提交报告了。", "我 18:00 前上线新版了。", "我在 18:00 前确认结果了。",
+			"我 18:00 前修完这个问题了。", "我 18:00 前发出会议记录了。", "我 18:00 前提交 PR 了。",
+			"下面我们按模块总结一下：\n- 延迟\n- 超时", "下面我们按时间线梳理一下过程：\n- 10:00 告警\n- 10:05 恢复",
+			"下面我们按模块介绍一下架构：\n- 网关\n- 存储", "下面我们按类型分析原因：\n- 输入\n- 输出",
 			"我 18:00 检查了日志。", "我 10:15 确认过了。", "我在 18:00 前把结果确认了。",
 			"我 18:00 前检查了记录。", "18:00 前我们上线过一版，后来回滚了。", "我在18:00前确认过。",
 			"今天 10:15 我核查日志，未发现异常。", "今天 09:30 我提交修复。", "今天 14:00 我上线新版，目前健康。",
@@ -88,6 +92,14 @@ func TestDeliveryClauses(t *testing.T) {
 		reply string
 		want  []string
 	}{
+		{"我会在 18:00 前上线修复（本地验证已完成）。", []string{"我会在 18:00 前上线修复"}},
+		{"我会在 18:00 前交付最终版（注：初稿（v1）已发出）。", []string{"我会在 18:00 前交付最终版"}},
+		{"我会在 18:00 前接入(目前未接入)。", []string{"我会在 18:00 前接入"}},
+		{"我会在 18:00 前上线修复——本地验证已完成。", []string{"我会在 18:00 前上线修复"}},
+		{"我会在 18:00 前上线修复：初稿已发出。", []string{"我会在 18:00 前上线修复"}},
+		{"我会在 18:00 前提交 v2-rc1: 初稿已发出。", []string{"我会在 18:00 前提交 v2-rc1"}},
+		{"我会在 18:00 前确认是否修好了。", []string{"我会在 18:00 前确认是否修好了"}},
+		{"18:00 前我将核查是否恢复了。", []string{"18:00 前我将核查是否恢复了"}},
 		{"我会在 18:00 前上线修复，本地验证已完成。", []string{"我会在 18:00 前上线修复"}},
 		{"我会在 18:00 前交付最终版，初稿已发出。", []string{"我会在 18:00 前交付最终版"}},
 		{"我会在 18:00 前接入，目前未接入。", []string{"我会在 18:00 前接入"}},
@@ -101,6 +113,58 @@ func TestDeliveryClauses(t *testing.T) {
 		if got := untrackedPromises(tc.reply); !slices.Equal(got, tc.want) {
 			t.Errorf("%q yielded %q, want %q", tc.reply, got, tc.want)
 		}
+	}
+}
+
+func TestClockCadencePrefix(t *testing.T) {
+	for _, tc := range []struct{ reply, label, wrong, right string }{
+		{"每天 18:00 我会核查。", "daily check", "0 9 * * *", "0 18 * * *"},
+		{"每天18:00我会核查。", "daily check", "0 9 * * *", "0 18 * * *"},
+		{"每天我会在 18:00 核查。", "daily check", "0 9 * * *", "0 18 * * *"},
+		{"每周五 18:00 我会复查日志。", "weekly check", "0 9 * * 5", "0 18 * * 5"},
+		{"我 18:00 前提交了第一版，每天 09:00 我会核查。", "daily check", "0 18 * * *", "0 9 * * *"},
+		{"每天，我会在 18:00 核查。", "daily check", "0 9 * * *", "0 18 * * *"},
+		{"定期在 18:00 我会检查状态。", "recurring check", "", "0 18 * * *"},
+	} {
+		t.Run(tc.reply, func(t *testing.T) {
+			for _, test := range []struct{ prefix, tool, input string }{
+				{"", "todo_create", "{}"},
+				{"", "schedule_followup", `{"at":"2030-01-01T18:00:00Z"}`},
+				{timedPlan + "\n", "task_plan", `{"tasks":[{},{}]}`},
+			} {
+				items := promiseTestItems(test.tool, test.input, false)
+				c := evaluateTurn(test.prefix+tc.reply, items)
+				if len(c.single) != 1 || c.labels[c.single[0]] != tc.label || len(c.list) != c.recorded {
+					t.Fatalf("%s lost %s", test.tool, tc.label)
+				}
+				m, b, h := testModule(t, test.prefix+tc.reply, items, true)
+				m.Check(t.Context(), "box", "main")
+				if h.count() != 1 || h.queued[0] != prompts.RenderCadenceCheck(string(b.Lang(t.Context()))) ||
+					len(b.Logs()) != 1 || !strings.Contains(b.Logs()[0], "rule=single_cadence ") {
+					t.Fatal("missing cadence notice or diagnostic")
+				}
+			}
+			for _, cron := range []string{tc.wrong, tc.right} {
+				if cron == "" {
+					continue
+				}
+				c := evaluateTurn(tc.reply, trackingCalls(0, `{"cron":"`+cron+`"}`))
+				if cron == tc.wrong && (len(c.single) != 1 || c.labels[c.single[0]] != tc.label) ||
+					cron == tc.right && c.cadences != (coverage{1, 1}) {
+					t.Fatalf("incorrect clock coverage for %s", cron)
+				}
+			}
+		})
+	}
+	for _, word := range []string{"每天", "每日", "每周", "每星期", "每小时", "每月", "定期"} {
+		clause := word + "，我会在 18:00 核查"
+		if got := untrackedPromises(clause); !slices.Equal(got, []string{clause}) {
+			t.Errorf("lost cadence prefix %q", word)
+		}
+	}
+	once := "我会在 18:00 前检查每日简报。"
+	if c := evaluateTurn(once, nil); len(c.single) != 1 || c.labels[c.single[0]] != "follow-up" {
+		t.Fatal("frequency noun promoted a one-off check")
 	}
 }
 
@@ -145,6 +209,16 @@ func trackingCalls(todos int, schedules ...string) []proto.Item {
 		add("schedule_followup", input)
 	}
 	return items
+}
+
+func TestSchedulePriorityPreservesInputOrder(t *testing.T) {
+	promises := []string{"i'll check regularly", "i'll review daily at 18:00"}
+	original := slices.Clone(promises)
+	_, exact, schedules := recordedItems(trackingCalls(0, `{"cron":"0 18 * * *"}`), false)
+	matched := matchSchedules(promises, schedules, exact)
+	if !matched[digest(original[1])] || !slices.Equal(promises, original) {
+		t.Fatal("schedule priority changed the caller's promise order")
+	}
 }
 
 func TestScheduleSpecificity(t *testing.T) {
@@ -315,6 +389,7 @@ func TestLaterCoverageAndSpacePrivacy(t *testing.T) {
 	}{
 		{"missing-item", "", "follow-up", "list", 1},
 		{"missing-schedule", " I'll review metrics daily.", "daily check", "single_cadence", 2},
+		{"weekly-prefix", " 每周五 18:00 我会复查日志。", "weekly check", "single_cadence", 2},
 	} {
 		t.Run(tc.session, func(t *testing.T) {
 			reply := timedPlan + "\nI'll check logs daily." + tc.extra

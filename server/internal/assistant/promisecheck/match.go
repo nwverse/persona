@@ -32,14 +32,18 @@ const deliveryVerb = `(?:接进|接入|上线|补齐|交付|修完|核查|复查
 const byClock = deliveryTime + `前[，, ]*` // i18n-ignore: deadline suffix
 const atClock = deliveryTime + `[，, ]*`  // i18n-ignore: optional clause separator
 
-var deliveryPromisePattern = lazyre.New(`(?:` +
+// Capture the speaker and clock so only auxiliaries before the action signal intent.
+var deliveryPromisePattern = lazyre.New(`(` +
 	deliveryOwner + deliveryModal + `?` + byClock + deliveryModal + `?|` +
 	byClock + deliveryOwner + deliveryModal + `?|` +
 	deliveryOwner + deliveryModal + atClock + deliveryModal + `?|` +
 	`(?:` + deliveryOwner + atClock + `|` + atClock + deliveryOwner + `)` + deliveryModal +
-	`)(?:把[^，,；;。！？!?\n不未已]{0,60})?` + deliveryVerb + `[^，,；;。！？!?\n]*`) // i18n-ignore: promised delivery
+	`)(?:把[^，,；;。！？!?\n不未已]{0,60})?` + deliveryVerb + `[^，,；;：:（(）)—。！？!?\n]*`) // i18n-ignore: promised delivery
 
 var deliveryResult = lazyre.New(`(?:已(?:经)?|未|不)(?:完成|` + deliveryVerb + `)|` + deliveryVerb + `(?:过了?|了)`) // i18n-ignore: completed or denied delivery
+
+// A standalone frequency separated by a comma belongs to the following action.
+var cadenceLead = lazyre.New(`(?:^|[，,；;])\s*(?:每天|每日|天天|每周|每星期|每小时|每月|定期)\s*[，,]\s*$`) // i18n-ignore: frequency prefix
 
 var reportedSpeechPattern = lazyre.New(`^[\s*#\-•]*(?:[0-9]+[.、][\s]*)?(?:用户|主管|对方|别人|他人|他|她|他们|她们|原话|引用|示例|例子)[^。！？!?\n]{0,24}?(?:[：:]|说|表示|提到|问|转述)`) // i18n-ignore: attribution markers in source prose
 
@@ -103,16 +107,26 @@ func untrackedPromises(reply string) []string {
 func sentencePromises(sentence string) []string {
 	var matches []string
 	start := 0
-	for _, span := range deliveryPromisePattern.FindAllStringIndex(sentence, -1) {
+	for _, span := range deliveryPromisePattern.FindAllStringSubmatchIndex(sentence, -1) {
 		before, match := sentence[start:span[0]], sentence[span[0]:span[1]]
 		start = span[1]
 		if split := strings.LastIndexAny(before, "，,；;"); split >= 0 { // i18n-ignore: clause punctuation
+			if lead := cadenceLead.FindStringIndex(before); lead != nil {
+				split = lead[0]
+			}
 			matches = append(matches, ordinaryPromise(before[:split]))
 			before = before[split:]
 		}
-		before = strings.TrimSpace(before)
-		if userChecklist.MatchString(before) || strings.HasSuffix(before, "帮") || strings.HasSuffix(before, "替") || deliveryResult.MatchString(match) { // i18n-ignore: delegated work
+		prefix := strings.TrimSpace(before)
+		if userChecklist.MatchString(prefix) || strings.HasSuffix(prefix, "帮") || strings.HasSuffix(prefix, "替") || deliveryResult.MatchString(match) { // i18n-ignore: delegated work
 			continue
+		}
+		if strings.HasSuffix(strings.TrimSpace(match), "了") && !strings.ContainsAny(sentence[span[2]:span[3]], "会将") { // i18n-ignore: completed verb and object
+			continue
+		}
+		clause := strings.TrimSpace(strings.TrimLeft(before, "，,；; ") + match)                   // i18n-ignore: clause punctuation
+		if (cadence(clause) != "" || strings.Contains(clause, "します")) && ownedFollowUp(clause) { // i18n-ignore: Japanese affirmative
+			match = clause
 		}
 		matches = append(matches, match)
 	}

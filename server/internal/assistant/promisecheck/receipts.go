@@ -221,6 +221,7 @@ func matchSchedules(promises []string, schedules []schedule, exact map[string]bo
 			priority[p]++
 		}
 	}
+	promises = slices.Clone(promises)
 	slices.SortStableFunc(promises, func(a, b string) int { return cmp.Compare(priority[b], priority[a]) })
 	for _, p := range promises {
 		h := digest(p)
