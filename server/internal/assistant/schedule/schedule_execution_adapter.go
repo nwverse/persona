@@ -58,6 +58,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		return taskAttemptResult{err: c.SkipRun(run, ErrTaskBusy), handled: true}
 	}
 	defer c.sched.End(t.ID)
+	dispatched := t
 	fallback, fallbackFrom := t.fallback, t.fallbackFrom
 	t, model, err := c.taskRunSnapshot(ctx, t, fallback)
 	// Capture dispatch-time NoticeOrigin before launcher fallback clears t.SessionID so a main-targeted task
@@ -82,8 +83,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	}
 	if block := c.taskGuardrailBlock(ctx, t, model, manual); block != nil {
 		if t.Repeat == RepeatOnce && !manual {
-			if holdErr := c.holdGuardrailOneOff(ctx, t, block.GuardrailRetryAt()); holdErr == nil {
-				c.host.Logf("task %s: quota guardrail held a one-off follow-up until %s", t.ID, block.GuardrailRetryAt().UTC().Format(time.RFC3339))
+			if holdErr := c.holdGuardrailOneOff(ctx, dispatched, block.GuardrailRetryAt()); holdErr == nil {
 				return taskAttemptResult{task: t, run: run, handled: true}
 			} else {
 				c.host.Logf("task %s: hold a guardrail-blocked one-off: %v", t.ID, holdErr)
@@ -132,6 +132,11 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		}
 		pageHeader := t.PageHeader
 		t, model = refreshed, refreshedModel
+		if block := c.taskGuardrailBlock(ctx, t, model, manual); block != nil {
+			run.Kind, run.Title, run.SpaceAtRun = t.Kind(), t.Label(), new(t.Space)
+			c.skipGuardrailRun(run, block.QuotaNote)
+			return taskAttemptResult{task: t, run: run, handled: true}
+		}
 		run.NoticeOrigin = failureNoticeOrigin{MachineID: t.MachineID, SessionID: t.SessionID}
 		run.NoticeOriginSet = true
 		run.Push = freezePushMode(t.Push)

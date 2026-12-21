@@ -63,7 +63,7 @@ func (c *Component) holdGuardrailOneOff(ctx context.Context, t Task, until time.
 		if tasks[i].ID != t.ID {
 			continue
 		}
-		if rearmGuardrailOneOff(&tasks[i], until) {
+		if !tasks[i].Enabled && tasks[i].At.Equal(t.At) && rearmGuardrailOneOff(&tasks[i], until) {
 			found = true
 		}
 		break
@@ -75,6 +75,7 @@ func (c *Component) holdGuardrailOneOff(ctx context.Context, t Task, until time.
 	err = c.SaveLocked(sc, tasks)
 	sc.Mu.Unlock()
 	if err == nil {
+		c.host.Logf("task %s: quota guardrail held a one-off follow-up until %s", t.ID, until.UTC().Format(time.RFC3339))
 		c.BroadcastSchedule()
 	}
 	return err

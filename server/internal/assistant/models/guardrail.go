@@ -86,7 +86,7 @@ func guardrailWorkload(ctx context.Context, facts TierFacts) string {
 	if facts.ScheduledChat || entryPointWorkloads[entryPointFrom(ctx)] == quotaroute.WorkloadBackgroundRoutine {
 		return quotaroute.WorkloadBackgroundRoutine
 	}
-	if entryPointWorkloads[entryPointFrom(ctx)] == quotaroute.WorkloadSubagentBatch && !personStart(ctx) {
+	if entryPointWorkloads[entryPointFrom(ctx)] == quotaroute.WorkloadSubagentBatch {
 		return quotaroute.WorkloadSubagentBatch
 	}
 	return quotaroute.WorkloadInteractiveMain
@@ -120,6 +120,11 @@ func (in TierRankInput) workloadClass() string {
 // guardrailFor evaluates only the pool quotaPoolFor binds to this launcher and model. That binding is the source
 // isolation rule: a guardrail never crosses gateways, documents, providers or local subscriptions.
 func (c *Component) guardrailFor(ctx context.Context, snaps []quotaSnapshot, machine, launcher, model, workload string, now time.Time) guardrailReading {
+	return c.readGuardrail(ctx, snaps, machine, launcher, model, workload, now, true)
+}
+
+// Previews read the same source-bound decision without publishing transitions.
+func (c *Component) readGuardrail(ctx context.Context, snaps []quotaSnapshot, machine, launcher, model, workload string, now time.Time, observe bool) guardrailReading {
 	pool, snap, ok := c.quotaPoolFor(ctx, snaps, machine, launcher, model)
 	if !ok {
 		return guardrailReading{}
@@ -128,13 +133,14 @@ func (c *Component) guardrailFor(ctx context.Context, snaps []quotaSnapshot, mac
 	if !ok {
 		return guardrailReading{}
 	}
-	if !snap.stale {
+	stale := snap.stale || snap.snap.Stale(now)
+	if observe && !stale {
 		c.noteGuardrailTransition(snap.source, pool.ID(), g.Level())
 	}
 	// EvaluateGuardrail itself fails open for stale and unknown readings. Passing the snapshot age here keeps that
 	// rule in the engine rather than reimplementing it at a call site.
-	decision := quotaroute.EvaluateGuardrail(g, workload, snap.stale || snap.snap.Stale(now))
-	return guardrailReading{decision: decision, level: g.Level(), found: true}
+	decision := quotaroute.EvaluateGuardrail(g, workload, stale)
+	return guardrailReading{decision: decision, level: decision.Level(), found: true}
 }
 
 // guardrailRetryAt is the bounded recheck time for a guardrail block. Guardrails carry no account reset, so a
@@ -186,11 +192,12 @@ func (s *Component) guardrailBlockAt(ctx context.Context, now time.Time, machine
 		return nil
 	}
 	retry := guardrailRetryAt(now)
-	check := TierCandidateCheck{Launcher: launcher, Model: model}
-	markGuardrailBlocked(&check, now)
+	check := TierCandidateCheck{Launcher: launcher, Model: model, guardrailLevel: reading.level}
+	markGuardrailBlocked(&check, retry)
 	return &TierPick{Bypass: true, QuotaBlocked: true,
 		QuotaNote: quotaRefusal(s.host.Lang(ctx), now, retry), Checks: []TierCandidateCheck{check},
 		Tier: ModelTier{Launcher: launcher, Model: model}, workload: workload,
+		Args:             map[string]any{"recovers_at": retry.UTC().Format(time.RFC3339)},
 		guardrailBlocked: true, guardrailLevel: reading.level, guardrailRetry: retry}
 }
 
@@ -199,10 +206,14 @@ func (p *TierPick) absorbGuardrailBlock(block *TierPick) {
 	if p == nil || block == nil || !block.guardrailBlocked {
 		return
 	}
-	p.QuotaBlocked, p.QuotaNote = true, block.QuotaNote
+	p.QuotaBlocked, p.QuotaNote, p.workload = true, block.QuotaNote, block.workload
+	if p.Bypass || len(p.Checks) == 0 {
+		p.Checks = block.Checks
+	}
 	p.guardrailBlocked, p.guardrailLevel, p.guardrailRetry = true, block.guardrailLevel, block.guardrailRetry
 	if p.Candidate >= 0 && p.Candidate < len(p.Checks) {
-		markGuardrailBlocked(&p.Checks[p.Candidate], time.Now())
+		p.Checks[p.Candidate].guardrailLevel = block.guardrailLevel
+		markGuardrailBlocked(&p.Checks[p.Candidate], block.guardrailRetry)
 	}
 	if p.Args == nil {
 		p.Args = map[string]any{}
@@ -224,8 +235,8 @@ func (p *TierPick) GuardrailRetryAt() time.Time {
 
 // markGuardrailBlocked turns a guardrail pause into the existing quota-block shape that selection and scheduling
 // already understand. It does not record health, probe a launcher or count a failure.
-func markGuardrailBlocked(check *TierCandidateCheck, now time.Time) {
+func markGuardrailBlocked(check *TierCandidateCheck, retry time.Time) {
 	check.Available = false
 	check.CapacityCooldown = false
-	check.QuotaReset = guardrailRetryAt(now)
+	check.QuotaReset = retry
 }

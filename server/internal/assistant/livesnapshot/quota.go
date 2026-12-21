@@ -31,17 +31,20 @@ const (
 	quotaNameRunes  = 40
 )
 
-// Quota is the line's data for accounts at now (in the user's zone loc); nil when known is false (no fleet
-// to ask), so the line is left out rather than saying there is no data. Pure.
+// Quota is the line's data for accounts at now (in the user's zone loc); nil when neither account data
+// nor fresh guardrail warnings are available from the fleet. Pure.
 //
 // Windows that already started over are left out (their numbers belong to the last period), as are accounts with no
 // window left: a prepaid balance or an extension's notice is not an allowance that resets. A stale account keeps its
 // numbers marked stale with when they were read; it is never passed off as current.
 func Quota(accounts []proto.UsageAccount, known bool, now time.Time, loc *time.Location, sources ...any) *prompts.SnapshotQuota {
+	out := &prompts.SnapshotQuota{Guardrails: quotaGuardrails(sources, now)}
 	if !known {
-		return nil
+		if len(out.Guardrails) == 0 {
+			return nil
+		}
+		return out
 	}
-	out := &prompts.SnapshotQuota{}
 	seen := map[string]bool{}
 	for _, a := range accounts {
 		if a.ID != "" {
@@ -76,7 +79,6 @@ func Quota(accounts []proto.UsageAccount, known bool, now time.Time, loc *time.L
 		}
 		out.Accounts = append(out.Accounts, row)
 	}
-	out.Guardrails = quotaGuardrails(sources, now)
 	return out
 }
 

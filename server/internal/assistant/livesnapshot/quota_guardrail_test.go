@@ -26,7 +26,10 @@ func guardrailSource(observed string, readAt time.Time) guardrailDocumentSource 
 func TestQuotaGuardrailsAreCoarseAndStable(t *testing.T) {
 	now := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
 	first := Quota(nil, true, now, time.UTC, guardrailSource("70.1", now))
-	second := Quota(nil, true, now, time.UTC, guardrailSource("70.9", now))
+	second := Quota(nil, false, now, time.UTC, guardrailSource("70.9", now))
+	if second == nil || len(second.Guardrails) != 1 {
+		t.Fatalf("expected a fresh warning without accounts, got %+v", second)
+	}
 	if len(first.Guardrails) != 1 {
 		t.Fatalf("guardrails = %+v, want one", first.Guardrails)
 	}
@@ -63,6 +66,9 @@ func TestQuotaGuardrailsOmitStaleUnknownAndNormal(t *testing.T) {
 			src := guardrailDocumentSource{docs: []devices.UsageQuotaDocument{
 				devices.NewUsageQuotaDocument("example-source", "", json.RawMessage(tc.raw), tc.at, false),
 			}}
+			if got := Quota(nil, false, now, time.UTC, src); got != nil {
+				t.Fatalf("unexpected line without accounts or fresh warnings: %+v", got)
+			}
 			if got := Quota(nil, true, now, time.UTC, src); len(got.Guardrails) != 0 {
 				t.Fatalf("guardrails = %+v, want none", got.Guardrails)
 			}

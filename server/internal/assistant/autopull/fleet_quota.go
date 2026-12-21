@@ -87,21 +87,26 @@ func (qSnap *QuotaSnapshot) CheckTask(ctx context.Context, mc *models.Component,
 	ctx = models.WithGuardrailWorkload(ctx, quotaroute.WorkloadBackgroundRoutine)
 	if launcher == "" && strings.TrimSpace(tier) != "" {
 		if cands := mc.TierCandidatesFor(ctx, tier); len(cands) > 0 {
-			details := make([]*assistantwire.SelfCheckAutopullQuotaLimitDetail, 0, len(cands))
-			for _, c := range cands {
-				details = append(details, autopullGuardrailBlock(ctx, mc, machine, c.Launcher, c.Model))
-			}
-			if allBlocked, earliest := allAutopullGuardrailBlocked(details); allBlocked {
-				return true, earliest
-			}
-			if qSnap.Empty() {
-				return false, nil
-			}
+			var earliest *assistantwire.SelfCheckAutopullQuotaLimitDetail
 			targets := make([]QuotaTarget, 0, len(cands))
 			for _, c := range cands {
-				targets = append(targets, qSnap.Target(ctx, mc, machine, c.Launcher, c.Model, c.Runtime, ""))
+				effective := cmp.Or(model, c.Model)
+				if detail := autopullGuardrailBlock(ctx, mc, machine, c.Launcher, effective); detail != nil {
+					earliest = PickEarliestQuotaDetail(earliest, detail)
+					continue
+				}
+				if qSnap.Empty() {
+					return false, nil
+				}
+				targets = append(targets, qSnap.Target(ctx, mc, machine, c.Launcher, effective, c.Runtime, ""))
 			}
-			return qSnap.CheckCandidates(targets)
+			if len(targets) == 0 {
+				return true, earliest
+			}
+			if blocked, detail := qSnap.CheckCandidates(targets); blocked {
+				return true, PickEarliestQuotaDetail(earliest, detail)
+			}
+			return false, nil
 		}
 	}
 
@@ -116,25 +121,7 @@ func (qSnap *QuotaSnapshot) CheckTask(ctx context.Context, mc *models.Component,
 	if qSnap.Empty() {
 		return false, nil
 	}
-	return qSnap.Check(qSnap.Target(ctx, mc, machine, targetLauncher, model, runtime, ""))
-}
-
-// allAutopullGuardrailBlocked reports whether every tier candidate has a guardrail block and, when so, the earliest
-// recheck time. A nil detail means that candidate can run, so the tier must not be silenced as a whole.
-func allAutopullGuardrailBlocked(details []*assistantwire.SelfCheckAutopullQuotaLimitDetail) (bool, *assistantwire.SelfCheckAutopullQuotaLimitDetail) {
-	if len(details) == 0 {
-		return false, nil
-	}
-	var earliest *assistantwire.SelfCheckAutopullQuotaLimitDetail
-	for _, detail := range details {
-		if detail == nil {
-			return false, nil
-		}
-		if earliest == nil || detail.ResetAt.Before(earliest.ResetAt) {
-			earliest = detail
-		}
-	}
-	return earliest != nil, earliest
+	return qSnap.Check(qSnap.Target(ctx, mc, machine, cmp.Or(targetLauncher, launcher), model, runtime, ""))
 }
 
 // autopullGuardrailBlock reuses TaskGuardrailBlock and maps it to the existing silent quota-limit self-check

@@ -127,7 +127,7 @@ func TestHardPoolBlocksInteractiveAndCannotBecomeJudgmentFallback(t *testing.T) 
 func TestMarkGuardrailBlockedUsesBoundedQuotaHold(t *testing.T) {
 	now := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
 	check := TierCandidateCheck{Available: true, CapacityCooldown: true}
-	markGuardrailBlocked(&check, now)
+	markGuardrailBlocked(&check, guardrailRetryAt(now))
 	if check.Available || check.CapacityCooldown {
 		t.Fatalf("guardrail block did not take over the candidate: %+v", check)
 	}

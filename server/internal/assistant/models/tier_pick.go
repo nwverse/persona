@@ -347,10 +347,10 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 		if reading.blocked() {
 			pick.guardrailBlocked, pick.guardrailRetry = true, guardrailRetryAt(avail.now)
 			if pick.Candidate < len(pick.Checks) {
-				markGuardrailBlocked(&pick.Checks[pick.Candidate], avail.now)
+				markGuardrailBlocked(&pick.Checks[pick.Candidate], pick.guardrailRetry)
 			} else if len(pick.Checks) == 0 {
 				check := TierCandidateCheck{Index: pick.Candidate, Launcher: c.Launcher, Model: c.Model}
-				markGuardrailBlocked(&check, avail.now)
+				markGuardrailBlocked(&check, pick.guardrailRetry)
 				pick.Checks = append(pick.Checks, check)
 			}
 			pick.QuotaNote, pick.QuotaBlocked = quotaRefusal(s.host.Lang(ctx), avail.now, pick.guardrailRetry), true
@@ -425,7 +425,7 @@ func (p *TierPick) matchesExecution(index int) bool {
 // judged unusable for this pick.
 func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvailability, pick *TierPick, list []TierCandidate, exclude int) bool {
 	machine := avail.machine
-	usable := -1
+	usable, paused := -1, -1
 	for i, c := range list {
 		check := TierCandidateCheck{Index: i, Launcher: c.Launcher, Model: c.Model}
 		if err := pick.launchRejected[i]; IsEffortRefusal(err) {
@@ -469,7 +469,10 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 				reading := s.guardrailFor(ctx, pick.snaps, machine, c.Launcher, list[i].Model, pick.workload, avail.now)
 				check.guardrailLevel = reading.level
 				if reading.blocked() {
-					markGuardrailBlocked(&check, avail.now)
+					if check.Available && paused < 0 && pick.auto[i] == "" {
+						paused = i
+					}
+					markGuardrailBlocked(&check, guardrailRetryAt(avail.now))
 					check.Reason = i18n.T(s.host.Lang(ctx), "assistant-start.model_quota_unavailable",
 						i18n.Args{"model": i18n.Verbatim(cmp.Or(list[i].Model, c.Launcher))})
 				}
@@ -485,7 +488,9 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 		// Never fall back to a model a non-empty catalog refused. If another candidate is only unhealthy, keep the
 		// existing first-candidate path so the start's own health detour says why; when every candidate is refused by
 		// a catalog, the caller turns this into the tier diagnostic.
-		pick.Candidate, pick.Reason = -1, TierReasonFirst
+		// Prefer a bounded quota wait for an otherwise usable candidate over an unhealthy launcher,
+		// regardless of their order. Schedulers must see the same pause as the tier picker.
+		pick.Candidate, pick.Reason = paused, TierReasonFirst
 		// A candidate passed over for its model family, or one added from an unlimited pool, is never the fallback:
 		// with no other candidate left the caller refuses the start, or waits for one that recovers.
 		excluded := false
