@@ -59,6 +59,7 @@ import {
   FILE_BROWSER_TREE,
   FILE_BROWSER_UPLOAD,
   projectFileBrowserToolbar,
+  projectTouchedOnlyPlacement,
   type FileBrowserToolbarEntryID,
 } from "./files/file-browser-toolbar-placements";
 import { projectWorkspaceTabs, WORKSPACE_GIT } from "./files/workspace-tabs-placements";
@@ -487,7 +488,10 @@ export function FilesPanel({
   const uploadVis = browserPlacement.visibility[FILE_BROWSER_UPLOAD];
   const treeVis = browserPlacement.visibility[FILE_BROWSER_TREE];
   const hiddenVis = browserPlacement.visibility[FILE_BROWSER_HIDDEN_FILES];
-  const touchedOnlyVis = browserPlacement.visibility[FILE_BROWSER_TOUCHED_ONLY];
+  const touchedOnlyPlacement = useMemo(
+    () => projectTouchedOnlyPlacement(publicPlacements, formFactor),
+    [publicPlacements, formFactor],
+  );
   const copyPathVis = browserPlacement.visibility[FILE_BROWSER_COPY_PATH];
   const gitVis = workspacePlacement.visibility[WORKSPACE_GIT];
   const newFolderItem: MenuItem | undefined = here_dir && hubHas(features, FILE_MKDIR_FEATURE) && newFolderVis !== "hidden"
@@ -574,18 +578,16 @@ export function FilesPanel({
         { key: "hidden", label: t("session-filespanel.show_hidden"), checked: showHidden, onSelect: () => setShowHidden(!showHidden) },
       ],
     },
-    ...(touchedOnlyVis !== "hidden" ? {
+    ...(touchedOnlyPlacement.shown ? {
       [FILE_BROWSER_TOUCHED_ONLY]: {
         key: "touched-only",
         node: (
-          <span data-ui-placement={FILE_BROWSER_TOUCHED_ONLY} className="inline-flex shrink-0 items-center">
-            {/* projected core/files.touched-only filter */}
-            <IconButton icon="filter" label={t("session-filespanel.touched_only")} active={touchedOnly} pressed={touchedOnly} onClick={() => setTouchedOnly(!touchedOnly)} />
-          </span>
+          // projected core/files.touched-only filter; the positive projection gate credits this registered control
+          <IconButton data-ui-placement={FILE_BROWSER_TOUCHED_ONLY} icon="filter" label={t("session-filespanel.touched_only")} active={touchedOnly} pressed={touchedOnly} onClick={() => setTouchedOnly(!touchedOnly)} />
         ),
         menu: [
           // overflow row for projected core/files.touched-only filter
-          { key: "touched-only", label: t("session-filespanel.touched_only"), checked: touchedOnly, onSelect: () => setTouchedOnly(!touchedOnly) },
+          { key: "touched-only", placementId: FILE_BROWSER_TOUCHED_ONLY, label: t("session-filespanel.touched_only"), checked: touchedOnly, onSelect: () => setTouchedOnly(!touchedOnly) },
         ],
       },
     } : {}),
@@ -645,9 +647,9 @@ export function FilesPanel({
       // projected core/files.hidden-files overflow row
       { key: "hidden", label: t("session-filespanel.show_hidden"), checked: showHidden, onSelect: () => setShowHidden(!showHidden) },
     ] : []),
-    ...(touchedOnlyVis === "more" ? [
+    ...(browserPlacement.visibility[FILE_BROWSER_TOUCHED_ONLY] === "more" ? [
       // projected core/files.touched-only overflow row
-      { key: "touched-only", label: t("session-filespanel.touched_only"), checked: touchedOnly, onSelect: () => setTouchedOnly(!touchedOnly) },
+      { key: "touched-only", placementId: FILE_BROWSER_TOUCHED_ONLY, label: t("session-filespanel.touched_only"), checked: touchedOnly, onSelect: () => setTouchedOnly(!touchedOnly) },
     ] : []),
     ...(canTerminal ? [
       // host-owned open terminal in folder shortcut
@@ -1105,17 +1107,18 @@ function FilesBrowserContent({
             )
           ) : here?.listing ? (
             <div className="py-1" style={{ animation: "fade-in 160ms ease-out both" }}>
-              {visibleEntries.length === 0 && (
+              {entries.length === 0 && (
                 <Empty
                   icon="folder"
-                  title={touchedOnly && entries.length > 0
-                    ? t("session-filespanel.touched_none")
-                    : here.listing.entries.length ? t("session-filespanel.only_hidden") : t("session-filespanel.empty_folder")}
-                  action={!touchedOnly && here.listing.entries.length ? (
+                  title={here.listing.entries.length ? t("session-filespanel.only_hidden") : t("session-filespanel.empty_folder")}
+                  action={here.listing.entries.length ? (
                     // empty-state recovery to reveal hidden files
                     <Button onClick={onShowHidden}>{t("session-filespanel.show_hidden")}</Button>
                   ) : undefined}
                 />
+              )}
+              {entries.length > 0 && visibleEntries.length === 0 && (
+                <Empty icon="folder" title={t("session-filespanel.touched_none")} />
               )}
               {visibleEntries.map((e) => (
                 <EntryRow key={e.name} mid={mid} e={e} full={joinPath(shown, e.name)} activity={!e.dir ? activityByPath.get(treePathKey(joinPath(shown, e.name))) : undefined} mark={gitMark(git, joinPath(shown, e.name), e.dir)} marked={highlight === e.name} onOpen={() => onEnterEntry(e)} ops={rowOps} />

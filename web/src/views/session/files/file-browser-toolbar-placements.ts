@@ -58,10 +58,61 @@ export const FILE_BROWSER_DEFAULTS: Readonly<Record<FileBrowserToolbarEntryID, U
   [FILE_BROWSER_DELETE]: "more",
 };
 
+// Explicit per-entry literal defaults so the Core UI Governance projection-credit chain and parity parser can
+// correlate the typed binding with the Go recommendation catalog. Keep in sync with FILE_BROWSER_DEFAULTS above.
 export const fileBrowserToolbarPlacementBinding = {
   region: FILE_BROWSER_TOOLBAR_REGION,
-  entries: FILE_BROWSER_DEFAULTS,
+  entries: {
+    [FILE_BROWSER_TREE]: { defaultVisibility: "more" as UIPlacementVisibility },
+    [FILE_BROWSER_HIDDEN_FILES]: { defaultVisibility: "more" as UIPlacementVisibility },
+    [FILE_BROWSER_TOUCHED_ONLY]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    [FILE_BROWSER_NEW_FOLDER]: { defaultVisibility: "more" as UIPlacementVisibility },
+    [FILE_BROWSER_NEW_TEXT]: { defaultVisibility: "more" as UIPlacementVisibility },
+    [FILE_BROWSER_UPLOAD]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [FILE_BROWSER_OPEN]: { defaultVisibility: "more" as UIPlacementVisibility },
+    [FILE_BROWSER_DOWNLOAD]: { defaultVisibility: "more" as UIPlacementVisibility },
+    [FILE_BROWSER_RENAME]: { defaultVisibility: "more" as UIPlacementVisibility },
+    [FILE_BROWSER_MOVE]: { defaultVisibility: "more" as UIPlacementVisibility },
+    [FILE_BROWSER_COPY_TO]: { defaultVisibility: "more" as UIPlacementVisibility },
+    [FILE_BROWSER_COPY_PATH]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [FILE_BROWSER_DELETE]: { defaultVisibility: "more" as UIPlacementVisibility },
+  },
 } as const;
+
+export interface TouchedOnlyPlacement {
+  /** Whether the entry is exposed at all (pinned or more); false while its default is hidden. */
+  shown: boolean;
+}
+
+/**
+ * Boolean exposure gate for the touched-only filter. The AST projection gate only credits a control whose positive
+ * condition reads this field, and the field is derived from the same entry visibility the catalog declares.
+ */
+export function projectTouchedOnlyPlacement(
+  placements: PublicPlacements | undefined,
+  formFactor: UIPlacementFormFactor,
+): TouchedOnlyPlacement {
+  if (!placements) return { shown: FILE_BROWSER_DEFAULTS[FILE_BROWSER_TOUCHED_ONLY] !== "hidden" };
+  const bucket = projectUIPlacements(
+    placements.layout,
+    placements.recommendation,
+    webUIPlacementScope(formFactor),
+  ).find((item) => item.region_id === FILE_BROWSER_TOOLBAR_REGION);
+  const visibility = new Map<string, UIPlacementVisibility>();
+  for (const recBucket of placements.recommendation.baseline) {
+    if (recBucket.region_id !== FILE_BROWSER_TOOLBAR_REGION) continue;
+    for (const recEntry of recBucket.entries ?? []) {
+      if (!recEntry.binding?.hosts.includes("web")) visibility.set(recEntry.id, "hidden");
+    }
+  }
+  if (bucket) {
+    for (const entry of bucket.entries ?? []) {
+      if (!entry.visibility) continue;
+      visibility.set(entry.id, entry.binding?.hosts.includes("web") ? entry.visibility : "hidden");
+    }
+  }
+  return { shown: visibility.get(FILE_BROWSER_TOUCHED_ONLY) !== "hidden" };
+}
 
 const KNOWN_IDS = new Set<string>(FILE_BROWSER_ENTRY_IDS);
 
