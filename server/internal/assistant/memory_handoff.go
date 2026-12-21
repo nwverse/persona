@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/entrysources"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -37,11 +38,26 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	t.Project = project
 	f := assembleFor{Role: memoryapp.RoleHandOff, Query: strings.TrimSpace(t.Title + "\n" + t.Prompt)}
 	s.checkMemoryApplicability(ctx, &f, cmp.Or(t.Origin, t.Supervisor), "worker", t.Project)
+	f.handoffRules = rulesOn
 	if f.MemoryCheck && t.TodoID != "" {
 		f.MemoryPlace = memoryapp.CurrentPlace(f.MemoryPlace[memoryapp.PlaceSystem], f.MemoryPlace[memoryapp.PlaceSpace], f.MemoryPlace[memoryapp.PlaceProject], t.TodoID)
 	}
 	if t.OwnerStarted && t.Parent == "" && len(t.MemoryTopic) > 0 {
 		f.Topic, f.TopicKnown = t.MemoryTopic, true
+	}
+	if recallMode() != entrysources.RecallLegacy() {
+		sources := entrysources.NewRecallSources(entries, ext.Entries, ext.Tagged, ext.StandingBytes, ext.Names)
+		if !rulesOn {
+			a, _ := s.recallAssembly(ctx, f, proto.AssistantEntriesParams{}, personal, &sources)
+			a.project = t.Project
+			return a
+		}
+		rf := f
+		rf.Role = memoryapp.RoleHandOffRules
+		facts := f
+		ra, _ := s.recallAssembly(ctx, rf, proto.AssistantEntriesParams{}, personal, &sources)
+		fa, _ := s.recallAssembly(ctx, facts, proto.AssistantEntriesParams{}, personal, &sources)
+		return assembled{Entries: memoryapp.MergeHandoff(ra.Entries, fa.Entries), Sensitive: memoryapp.MergeIDs(ra.Sensitive, fa.Sensitive), project: t.Project}
 	}
 	all, info := s.memorySources(ctx, entries, ext, f)
 	if len(all) == 0 {
@@ -72,7 +88,6 @@ func assembleHandoffChannels(all []proto.AssistantEntry, f assembleFor, info fun
 	fa := assembleEntries(facts, f, info)
 	return assembled{Entries: memoryapp.MergeHandoff(ra.Entries, fa.Entries), Sensitive: memoryapp.MergeIDs(ra.Sensitive, fa.Sensitive)}
 }
-
 func (s *Service) handOffMemoryContext(ctx context.Context, t PlanTask, machine string) (string, assembled) {
 	a := s.handOffMemory(ctx, t, machine)
 	if len(a.Entries) == 0 {
@@ -81,13 +96,10 @@ func (s *Service) handOffMemoryContext(ctx context.Context, t PlanTask, machine 
 	s.journalMemory(ctx, t.Supervisor, "worker", "handoff", a.Entries, a.project, t.TodoID)
 	return s.renderMemoryEntries(ctx, a), a
 }
-
 func (s *Service) renderMemoryEntries(ctx context.Context, a assembled) string {
 	return memoryapp.RenderEntries(a.Entries, answerLanguage(s.hello(ctx).Locale))
 }
 
-// noteHandOffMemory writes into to-do todoID's brief which entries its first message carried, once the start went
-// through, and once per set: a start tried again with the same entries notes nothing more. A to-do with no brief yet keeps no note (logged).
 func (s *Service) noteHandOffMemory(ctx context.Context, todoID string, a assembled) {
 	brief, ok := s.briefOfTodo(todoID)
 	if todoID == "" || !ok {

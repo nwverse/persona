@@ -44,11 +44,32 @@ type Assembly struct {
 	memoryLang        string
 	memoryTodoClosed  func(string) bool
 	renderStanding    bool
+	handoffRules      bool
 }
 
 func NewAssembly(scene Scene, role int, query string) Assembly {
 	return Assembly{scene: scene, role: role, query: query}
 }
+
+// Scene returns the verified scene carried by the assembly.
+func (f Assembly) Scene() Scene { return f.scene }
+
+// Role returns the existing Manager selection role. Callers should use the
+// Role* constants rather than inventing a new numeric value.
+func (f Assembly) Role() int { return f.role }
+
+// Query returns the normalized query captured for relevance selection.
+func (f Assembly) Query() string { return f.query }
+
+// MemoryLanguage returns the renderer language chosen by the Manager.
+func (f Assembly) MemoryLanguage() string { return f.memoryLang }
+
+// RenderingStanding reports whether the standing renderer's exact wrapper and
+// row costs are part of this selection budget.
+func (f Assembly) RenderingStanding() bool { return f.renderStanding }
+
+// HandoffRules reports whether the expanded standing-rule channel is active.
+func (f Assembly) HandoffRules() bool { return f.handoffRules }
 func (f Assembly) WithSource(space string, known bool, topic []string, topicKnown bool) Assembly {
 	f.space, f.spaceKnown, f.topic, f.topicKnown = space, known, topic, topicKnown
 	return f
@@ -59,6 +80,10 @@ func (f Assembly) WithMemory(check bool, place [4]string, main bool, role string
 }
 func (f Assembly) WithBudget(budget int, rendered bool) Assembly {
 	f.extensionStanding, f.renderStanding = budget, rendered
+	return f
+}
+func (f Assembly) WithHandoffRules(enabled bool) Assembly {
+	f.handoffRules = enabled
 	return f
 }
 func SelectEntries(entries []proto.AssistantEntry, f Assembly, info func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule) ([]proto.AssistantEntry, []string) {
@@ -110,6 +135,39 @@ func SelectEntries(entries []proto.AssistantEntry, f Assembly, info func(proto.A
 	slices.Reverse(selected)
 	slices.Reverse(sensitive)
 	return selected, sensitive
+}
+
+// SelectRecall runs the shared selection twice, keeping the legacy and unified
+// results available for the Manager's shadow trace. Handoff rules and facts
+// are partitioned before either selection so the standing rule channel cannot
+// consume the fact budget.
+func SelectRecall(ledger []proto.AssistantEntry, ext []Entry, tagged bool, f Assembly, language string, ledgerUse, extUse func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule) (legacy []proto.AssistantEntry, legacySensitive []string, unified []proto.AssistantEntry, unifiedSensitive []string) {
+	all, info := Sources(ledger, ext, f.scene, language, ledgerUse, extUse)
+	if f.handoffRules {
+		ruleIDs := make([]string, 0, len(ext))
+		for _, e := range ext {
+			if e.IsStanding() {
+				ruleIDs = append(ruleIDs, ExtensionEntryIDPrefix+e.ID())
+			}
+		}
+		rules, facts := PartitionHandoff(all, ruleIDs)
+		if f.role == RoleHandOffRules {
+			all = rules
+		} else if f.role == RoleHandOff {
+			all = facts
+		}
+	}
+	legacy, legacySensitive = SelectEntries(all, f, info, rule)
+	unified, unifiedSensitive = SelectEntries(all, f, info, rule)
+	return legacy, legacySensitive, unified, unifiedSensitive
+}
+
+// EntryBytes sums the rendered entry bodies used by the Recall trace.
+func EntryBytes(entries []proto.AssistantEntry) (n int) {
+	for _, entry := range entries {
+		n += len(entry.Text)
+	}
+	return n
 }
 
 // entryScene is source-track for the same track, elsewhere otherwise; hand-off and RoleInbox have fixed scenes.

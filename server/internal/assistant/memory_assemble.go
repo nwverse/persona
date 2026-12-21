@@ -5,14 +5,22 @@ import (
 	"os"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/entrysources"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memorylab"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The memory assembler (#13532, docs/assistant/health.md "Memory by scene"): scope and usage select ledger and extension entries for standing, recall, hand-off and Inbox; memoryEntryUses/memoryExtensionUses classify sources.
+func recallMode() entrysources.RecallMode { return entrysources.RecallModeFromEnvironment(os.Getenv) }
+func (s *Service) recallPortOrDefault() entrysources.RecallPort {
+	return entrysources.NewRecallPortFromEntrySource(s.memoryEntriesFor, s.recallExtension, s.selectRecall, s.logf)
+}
+func (s *Service) recallAssembly(ctx context.Context, f assembleFor, p proto.AssistantEntriesParams, personal bool, sources *entrysources.RecallSources) (assembled, error) {
+	result, err := entrysources.Assemble(ctx, s.recallPortOrDefault(), entrysources.SceneFor(f.Role, f.MemoryRole, f.MemoryPlace[memoryapp.PlaceTask] != ""), memoryAssembly(f), p, personal, sources)
+	return assembled{Entries: result.Entries(), Sensitive: result.SensitiveIDs()}, err
+}
 
-// assembleFor is where entries go.
 type assembleFor struct {
 	Scene             memoryapp.Scene
 	Role              int
@@ -33,17 +41,15 @@ type assembleFor struct {
 	handoffRules      bool
 }
 
-// assembled is what an assembly carries, in the ledger's order, and the ids of the sensitive ones among them.
 type assembled struct {
 	Entries   []proto.AssistantEntry
 	Sensitive []string
 	project   string
 }
 
-// memoryAssembly projects the manager's policy into the shared memory selector.
 func memoryAssembly(f assembleFor) memoryapp.Assembly {
 	return memoryapp.NewAssembly(f.Scene, int(f.Role), f.Query).WithSource(f.Space, f.SpaceKnown, f.Topic, f.TopicKnown).
-		WithMemory(f.MemoryCheck, f.MemoryPlace, f.MemoryMain, f.MemoryRole, f.MemoryNow, f.MemoryLang, f.MemoryTodoClosed).WithBudget(f.ExtensionStanding, f.renderStanding)
+		WithMemory(f.MemoryCheck, f.MemoryPlace, f.MemoryMain, f.MemoryRole, f.MemoryNow, f.MemoryLang, f.MemoryTodoClosed).WithBudget(f.ExtensionStanding, f.renderStanding).WithHandoffRules(f.handoffRules)
 }
 func memoryUsage(info infoUse, sc scene) usageRule { return usage(info, sc, extensionGrant{}) }
 func assembleEntries(entries []proto.AssistantEntry, f assembleFor, info func(proto.AssistantEntry) infoUse) assembled {
@@ -56,6 +62,9 @@ func (s *Service) memoryEntriesFor(ctx context.Context, p proto.AssistantEntries
 
 // assembleMemory reads the selected ledger and extension entries (standing-only for that scene) and assembles them.
 func (s *Service) assembleMemory(ctx context.Context, f assembleFor, p proto.AssistantEntriesParams, personal bool) (assembled, error) {
+	if recallMode() != entrysources.RecallLegacy() {
+		return s.recallAssembly(ctx, f, p, personal, nil)
+	}
 	entries, err := s.memoryEntriesFor(ctx, p, personal)
 	ext := s.memoryExtensionEntries(ctx, personal)
 	if f.Role == memoryapp.RoleStanding {
@@ -69,7 +78,6 @@ func (s *Service) assembleMemory(ctx context.Context, f assembleFor, p proto.Ass
 	return assembleEntries(all, f, info), err
 }
 
-// assembleForConversation fills the conversation's track and category topic.
 func (s *Service) assembleForConversation(ctx context.Context, sid string, r int) assembleFor {
 	space, known := s.conversationSpace(ctx, sid)
 	current, query := memoryapp.Turn(ctx)
@@ -82,18 +90,15 @@ func (s *Service) assembleForConversation(ctx context.Context, sid string, r int
 	return f
 }
 
-// memoryApplicabilityOn reports assistant.memory_applicability; unset or unreadable is off.
 func (s *Service) memoryApplicabilityOn(ctx context.Context) bool {
 	v, ok := s.settingsLastGood(ctx)
 	return ok && v.MemoryApplicability != nil && *v.MemoryApplicability
 }
-
 func (s *Service) memoryHandoffStandingOn(ctx context.Context) bool {
 	v, _ := s.settingsLastGood(ctx)
 	return v.MemoryHandoffStanding != nil && *v.MemoryHandoffStanding
 }
 
-// checkMemoryApplicability fills place/role/time facts and returns off; space is an optional read value, project overrides for a task.
 func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, session, role, project string, space ...string) {
 	check := s.memoryApplicabilityOn(ctx)
 	task, taskContext, _ := s.taskConversationOf(ctx, "", session)
@@ -165,7 +170,6 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 	}
 }
 
-// journalMemory records one section's extension ids; off/no-DB/no-entry is a no-op and errors never change memory.
 func (s *Service) journalMemory(ctx context.Context, session, role, scene string, entries []proto.AssistantEntry, extra ...string) {
 	if len(entries) == 0 {
 		return
@@ -204,21 +208,27 @@ func (s *Service) journalMemory(ctx context.Context, session, role, scene string
 	}
 }
 
-// standingMemory is the ledger's standing-channel selection for sid (assistant/any executor).
 func (s *Service) standingMemory(ctx context.Context, sid string) (assembled, error) {
 	f := s.assembleForConversation(ctx, sid, memoryapp.RoleStanding)
 	return s.assembleMemory(ctx, f, proto.AssistantEntriesParams{Scope: &proto.AssistantEntryScopeFilter{Executor: "assistant"}}, true)
 }
 
-// recallMemory is entries, read on request in conversation sid (decisions_query), as a recall takes them.
 func (s *Service) recallMemory(ctx context.Context, sid string, entries []proto.AssistantEntry) assembled {
 	if len(entries) == 0 {
 		return assembled{Entries: entries}
 	}
+	if recallMode() != entrysources.RecallLegacy() {
+		f := s.assembleForConversation(ctx, sid, memoryapp.RoleRecall)
+		sources := entrysources.NewRecallSources(entries, nil, false, 0, nil)
+		a, err := s.recallAssembly(ctx, f, proto.AssistantEntriesParams{}, true, &sources)
+		if err != nil {
+			s.logf("memory: unified recall provider failure")
+		}
+		return a
+	}
 	return assembleEntries(entries, s.assembleForConversation(ctx, sid, memoryapp.RoleRecall), s.memoryEntryUses(ctx, entries))
 }
 
-// inboxMemory is the ledger's general, message-relevant Inbox selection, never sensitive entries.
 func (s *Service) inboxMemory(ctx context.Context, text string) (assembled, error) {
 	f := assembleFor{Role: memoryapp.RoleInbox, Query: text}
 	s.checkMemoryApplicability(ctx, &f, "", "background", "")
