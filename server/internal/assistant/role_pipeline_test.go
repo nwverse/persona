@@ -1654,8 +1654,9 @@ func TestRoleExecutionPermissionHandoffPostgres(t *testing.T) {
 		check(i+2, i == 0)
 	}
 
-	// A stopped writer resumes under the approved mode even though the role still defaults to acceptEdits.
+	// A reused topic has no plan ID. The started plan still owns the approved mode.
 	current := todoNow(s, todo.ID)
+	current.PlanID = ""
 	writer, ok := rolePipelineAgent(current)
 	require(t, ok, "missing rework writer")
 	stopped := proto.Session{
@@ -1677,16 +1678,16 @@ func TestRoleExecutionPermissionHandoffPostgres(t *testing.T) {
 	}
 	f.mu.Unlock()
 	stopped.SessionID = successor.SessionID
-	_, err = s.startTaskSuccessor(ctx, todoNow(s, todo.ID), stopped, "Check the fix.")
+	current = todoNow(s, todo.ID)
+	current.PlanID = ""
+	_, err = s.startTaskSuccessor(ctx, current, stopped, "Check the fix.")
 	require(t, errors.Is(err, permconfirm.ErrExecutionPermissionChanged), "accepted native downgrade: %v", err)
 	f.mu.Lock()
 	interrupted := false
 	for _, call := range f.calls {
 		if call.Method == deviceSessionInterrupt {
-			var args struct {
-				ID string `json:"session_id"`
-			}
-			interrupted = json.Unmarshal(call.Params, &args) == nil && args.ID != "" && args.ID != successor.SessionID
+			var args proto.Session
+			interrupted = json.Unmarshal(call.Params, &args) == nil && args.SessionID != "" && args.SessionID != successor.SessionID
 		}
 	}
 	f.mu.Unlock()
@@ -1695,8 +1696,7 @@ func TestRoleExecutionPermissionHandoffPostgres(t *testing.T) {
 
 	// The same approval cannot follow a later binding to an unrelated directory.
 	nStarts, nSends := len(startsOf(f)), len(sentToAgent(f))
-	err = s.linkTodoAgent(ctx, todo.ID, "box", "unconfirmed", todo.Title, "/other/app", "claude")
-	require(t, err == nil, "%v", err)
+	mustDo(t, s.linkTodoAgent(ctx, todo.ID, "box", "unconfirmed", todo.Title, "/other/app", "claude"))
 	p = mustRolePipeline(t, s, todo.ID)
 	require(t, p.State == assistantwire.RolePipelineNeedsUser && p.Delivery == nil, "drifted pipeline: %+v", p)
 	require(t, len(startsOf(f)) == nStarts && len(sentToAgent(f)) == nSends, "unconfirmed checkout received work")

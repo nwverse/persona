@@ -439,16 +439,6 @@ func (s *Service) bindRoleStageSession(ctx context.Context, todoID string, sessi
 	}
 }
 
-// A task grant only follows the launch on the machine and in the directory
-// where it was issued, including after a manager restart.
-func (s *Service) stageLaunch(ctx context.Context, id string, ss assistantwire.RolePipelineStageSession) assistantwire.ResolvedLaunchWire {
-	r, ok := s.resolvedLaunchFor(ctx, string(ss.MachineID), string(ss.SessionID))
-	if !ok || r.Todo != id || string(r.Machine) != string(ss.MachineID) || ss.Cwd == "" || r.Workdir != ss.Cwd {
-		return assistantwire.ResolvedLaunchWire{}
-	}
-	return r
-}
-
 // Resolve once, before deciding whether the existing session can take this stage.
 func (s *Service) resolveRoleWorker(ctx context.Context, t Todo, d assistantwire.LaunchDraftInput, confirmed *PlanTask) (assistantwire.ResolvedLaunchWire, *models.TierPick, error) {
 	ceiling, source := s.callerCapabilityCeiling(ctx, s.conversationMachine(ctx, t.Origin, ""), t.Origin, true)
@@ -543,15 +533,7 @@ func (s *Service) handoffRoleStage(ctx context.Context, t Todo, p *assistantwire
 		s.logf("task %s: stage %d handoff: %v", t.ID, stageIndex+1, err)
 		_, _, _ = s.applyRolePipelineReceipt(ctx, t.ID, assistantwire.RolePipelineReceipt{StageIndex: stageIndex, Kind: assistantwire.RoleReceiptBlocked, Summary: clip(oneLine(err.Error()), 300)}, p.Revision, time.Now())
 	}
-	cwd := cmp.Or(prev.Cwd, agent.Cwd)
-	d := rolepipeline.WorkerDraft(p, stage, string(prev.MachineID), cwd)
-	// The current task binding supersedes a historical stage assignment. A
-	// review may use the writer's checkout, but never its write permission.
-	prior := s.stageLaunch(ctx, t.ID, prev)
-	if prior.Runtime != "" {
-		prev.ReadOnly = prev.ReadOnly || prior.Capability == "readonly"
-		prev.Launcher, prev.Model, prev.Channel, prev.Effort = prior.LegacyLauncher, prior.EffectiveModel(), prior.Channel, prior.Effort
-	}
+	var mode string
 	var confirmed *PlanTask
 	if !stage.ReadOnly {
 		var err error
@@ -565,32 +547,20 @@ func (s *Service) handoffRoleStage(ctx context.Context, t Todo, p *assistantwire
 			// only covers the investigation, never a writable launch.
 			confirmed = nil
 		}
-		writer := prior
-		if prev.ReadOnly {
-			writer = assistantwire.ResolvedLaunchWire{}
-			if ss, ok := rolepipeline.WriterFor(p, prev); ok {
-				writer = s.stageLaunch(ctx, t.ID, ss)
-			}
-		}
-		mode := rolepipeline.WriterMode(writer)
 		if confirmed != nil {
 			mode = confirmed.Permission
 		}
-		if mode != "" {
-			d.Capability, d.LegacyPermissionMode = "", mode
-		}
-		// Preserve the selected checkout of an already running replacement.
-		if stage.Worktree && (confirmed != nil || mode != "" && !prev.ReadOnly && prev.At.IsZero() && len(p.StageSessions) > 0) {
-			prev.Worktree = true
-		}
 	}
+	d, prev, compatible := rolepipeline.HandoffDraft(p, stage, prev, mode, func(machine, session string) (assistantwire.ResolvedLaunchWire, bool) {
+		return s.resolvedLaunchFor(ctx, machine, session)
+	})
+	cwd := d.Workdir
 	resolved, pick, err := s.resolveRoleWorker(ctx, t, d, confirmed)
 	if err != nil {
 		block(err)
 		return
 	}
 	launch := rolepipeline.ResolvedStage(stage, resolved)
-	compatible := stage.ReadOnly || d.LegacyPermissionMode == "" || rolepipeline.WriterMode(prior) == d.LegacyPermissionMode
 	if active && compatible && confirmed != nil {
 		if live, ok := s.nodeSession(d.Machine, string(prev.SessionID)); ok && live.PermissionMode != "" && live.PermissionMode != confirmed.Permission {
 			block(permconfirm.ErrExecutionPermissionChanged)

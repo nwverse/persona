@@ -1522,17 +1522,19 @@ func taskPlanRoutingNotes(tasks []PlanTask) string {
 // confirmedExecution returns only an owner-confirmed launch for the current
 // assignment. A conversation's mode or a previous plan is never a task grant.
 func (s *Service) confirmedExecution(ctx context.Context, todo Todo) (*PlanTask, error) {
-	if todo.PlanID == "" {
-		return nil, nil
-	}
-	p, err := s.loadPlan(ctx, todo.PlanID)
-	if err != nil {
+	p, i, err := s.findPlanAssignment(ctx, todo, nil)
+	if err != nil || p == nil && todo.PlanID == "" {
 		return nil, err
+	}
+	if p == nil {
+		p, err = s.loadPlan(ctx, todo.PlanID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if p.Conversation != todo.Origin || todo.Supervision != nil && todo.Supervision.Supervisor != "" && todo.Supervision.Supervisor != p.Conversation {
 		return nil, permconfirm.ErrExecutionPermissionChanged
 	}
-	i := slices.IndexFunc(p.Tasks, func(t PlanTask) bool { return t.TodoID == todo.ID })
 	if i < 0 {
 		// A failed dispatch can leave only a reservation. A direct retry
 		// may proceed on its own authority, never on a reserved grant.

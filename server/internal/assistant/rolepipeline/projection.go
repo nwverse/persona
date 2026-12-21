@@ -501,6 +501,42 @@ func WriterMode(r assistantwire.ResolvedLaunchWire) string {
 	return mode
 }
 
+// HandoffDraft follows a confirmed choice or the writer of the current checkout.
+// A review shares the directory, never the writer's authority.
+func HandoffDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipelineStage, prev assistantwire.RolePipelineStageSession, confirmed string, lookup func(machine, session string) (assistantwire.ResolvedLaunchWire, bool)) (assistantwire.LaunchDraftInput, assistantwire.RolePipelineStageSession, bool) {
+	launchFor := func(ss assistantwire.RolePipelineStageSession) assistantwire.ResolvedLaunchWire {
+		r, ok := lookup(string(ss.MachineID), string(ss.SessionID))
+		if !ok || r.Todo != string(p.TodoID) || string(r.Machine) != string(ss.MachineID) || ss.Cwd == "" || r.Workdir != ss.Cwd {
+			return assistantwire.ResolvedLaunchWire{}
+		}
+		return r
+	}
+	d := WorkerDraft(p, stage, string(prev.MachineID), prev.Cwd)
+	prior := launchFor(prev)
+	if prior.Runtime != "" {
+		prev.ReadOnly = prev.ReadOnly || prior.Capability == "readonly"
+		prev.Launcher, prev.Model, prev.Channel, prev.Effort = prior.LegacyLauncher, prior.EffectiveModel(), prior.Channel, prior.Effort
+	}
+	if stage.ReadOnly {
+		return d, prev, true
+	}
+	mode := confirmed
+	if mode == "" {
+		if !prev.ReadOnly {
+			mode = WriterMode(prior)
+		} else if ss, ok := WriterFor(p, prev); ok {
+			mode = WriterMode(launchFor(ss))
+		}
+	}
+	if mode != "" {
+		d.Capability, d.LegacyPermissionMode = "", mode
+		if stage.Worktree && (confirmed != "" || !prev.ReadOnly && prev.At.IsZero() && len(p.StageSessions) > 0) {
+			prev.Worktree = true
+		}
+	}
+	return d, prev, mode == "" || WriterMode(prior) == mode
+}
+
 // WorkerDraft carries only explicit swap dimensions. Ordinary starts use the live role.
 func WorkerDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipelineStage, machine, cwd string) assistantwire.LaunchDraftInput {
 	d := assistantwire.LaunchDraftInput{Machine: machine, Workdir: cwd, Preset: string(stage.Role), Todo: string(p.TodoID), ReadonlyWork: stage.ReadOnly}
