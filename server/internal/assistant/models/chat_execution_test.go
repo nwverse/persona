@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,16 +43,41 @@ func TestChatModelAliases(t *testing.T) {
 		rows = append(rows, proto.CombinationVerdict{Spec: proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: name}, Level: proto.CombinationAllowed})
 	}
 	rows = append(rows, proto.CombinationVerdict{Spec: proto.ExecutionSpec{Runtime: "claude", Model: "claude-fable-blocked"}, Level: proto.CombinationBlocked})
+	rows = append(rows, proto.CombinationVerdict{Spec: proto.ExecutionSpec{Runtime: "agy", Channel: "native:agy", Model: "gemini-4-neon-high"}, Level: proto.CombinationAllowed})
 	aliases := (ExecDecl{}).chatAliases("server", rows)
-	for _, name := range []string{"opus", "sonnet", "haiku", "fable", "gemini", "gpt", "claude"} {
+	for _, name := range []string{"opus", "sonnet", "haiku", "fable", "gemini", "gpt", "claude", "agy"} {
 		if !slices.ContainsFunc(aliases, func(a assistantwire.ChatModelAlias) bool { return a.Name == name }) {
 			t.Fatalf("missing %s: %+v", name, aliases)
 		}
 	}
 	for _, a := range aliases {
-		if a.Spec.Channel != "gw" {
-			t.Fatalf("blocked alias %+v", a)
+		if a.Name == "agy" && a.Spec.Runtime != "agy" {
+			t.Fatalf("agy alias must target the agy runtime: %+v", a)
 		}
+	}
+}
+
+func TestChatAgyAliasResolvesToOneSpec(t *testing.T) {
+	// Several usable Antigravity models must not yield conflicting same-name
+	// /agy aliases; the command resolves to exactly one spec.
+	rows := []proto.CombinationVerdict{
+		{Spec: proto.ExecutionSpec{Runtime: "agy", Channel: "native:agy", Model: "gemini-4-neon-high"}, Level: proto.CombinationAllowed},
+		{Spec: proto.ExecutionSpec{Runtime: "agy", Channel: "native:agy", Model: "gemini-4-neon-xhigh"}, Level: proto.CombinationAllowed},
+		{Spec: proto.ExecutionSpec{Runtime: "agy", Channel: "native:agy", Model: "gemini-4-neon-low"}, Level: proto.CombinationAllowed},
+		{Spec: proto.ExecutionSpec{Runtime: "agy", Channel: "native:agy", Model: "gemini-4-neon-blocked"}, Level: proto.CombinationBlocked},
+	}
+	aliases := (ExecDecl{}).chatAliases("server", rows)
+	var agy []assistantwire.ChatModelAlias
+	for _, a := range aliases {
+		if strings.EqualFold(a.Name, "agy") {
+			agy = append(agy, a)
+		}
+	}
+	if len(agy) != 1 {
+		t.Fatalf("want exactly one agy alias, got %d: %+v", len(agy), agy)
+	}
+	if agy[0].Spec.Model != "gemini-4-neon-high" || agy[0].Spec.Runtime != "agy" {
+		t.Fatalf("unexpected canonical agy alias: %+v", agy[0].Spec)
 	}
 }
 

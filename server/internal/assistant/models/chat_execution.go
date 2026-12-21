@@ -214,6 +214,14 @@ func (d ExecDecl) chatAliases(machine string, choices []proto.CombinationVerdict
 		case "gpt", "gemini", "claude":
 			add(family, s, a.Spec.Model == s.Model)
 		}
+		// The launcher's own name is a stable slash shortcut (/agy) for
+		// Antigravity, independent of the model-family alias (/gemini). It uses
+		// the same canonical-default dedup as the family alias above. When no
+		// choice matches the launcher default, collapse to one choice after the
+		// loop so /agy never resolves to conflicting same-name specs.
+		if s.Runtime == "agy" {
+			add("agy", s, a.Spec.Model == s.Model)
+		}
 		if s.Runtime != "claude" {
 			continue
 		}
@@ -226,6 +234,21 @@ func (d ExecDecl) chatAliases(machine string, choices []proto.CombinationVerdict
 				add(tier, s, target != "" || a.Spec.Model == s.Model)
 			}
 		}
+	}
+	if !defaults["agy"] {
+		// No launcher-default choice was preferred: keep a single agy alias
+		// (the first usable choice) so the /agy command resolves unambiguously.
+		seen := false
+		out = slices.DeleteFunc(out, func(a assistantwire.ChatModelAlias) bool {
+			if !strings.EqualFold(a.Name, "agy") {
+				return false
+			}
+			if seen {
+				return true
+			}
+			seen = true
+			return false
+		})
 	}
 	return out
 }
