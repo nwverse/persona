@@ -33,6 +33,7 @@ func TestPromiseDetection(t *testing.T) {
 		}, 2, 0},
 		{"scheduled steps", []string{
 			timedPlan, "**接下来分两步：**\n- 今晚检查\n- 明早交付",
+			"接下来分2步：\n- 今天18:00前提交\n- 明早复查",
 			"修复排期：\n- 16:30 核查\n- 下一版上线",
 			"怎么修、什么时候上：\n- 今天检查\n- 18点提交",
 			"Rollout plan:\n- Ship tonight\n- Verify next release",
@@ -44,7 +45,7 @@ func TestPromiseDetection(t *testing.T) {
 			"我14:30再查一次。", "15:10我再看一下。", "我会在16:40前发出。", "我18:00前提交。",
 		}, 0, 1},
 		{"questions and facts", []string{
-			"我会在18:00前提交吗？", "如果通过，我会在18:00前提交。",
+			"前提是检查通过，我会在18:00前提交。", "我会在18:00前提交吗？", "如果通过，我会在18:00前提交。",
 			"Next steps:\n- Format\n- Size", "背景：\n- 今天晴\n- 明天阴",
 			"后续安排：\n- 今天 18:00 核查\n- 交付", "修复排期：\n- 明天检查\n- 明天检查\n- 发布",
 			"下一步计划：\n- 今天检查\n其他：\n- 明天发出",

@@ -146,6 +146,7 @@ func evaluateTurn(reply string, items []proto.Item) turnCheck {
 				c.labels[h] = "follow-up"
 			}
 		}
+		// Keep exact matches outside the estimated uncovered tail.
 		prioritizeExact(c.list, exact)
 	}
 	// An independent cadence sentence can follow a fully covered checklist.
@@ -214,7 +215,6 @@ func evaluateTurn(reply string, items []proto.Item) turnCheck {
 	return c
 }
 
-// Keep exact matches outside the estimated uncovered tail.
 func prioritizeExact(values []string, exact map[string]bool) {
 	slices.SortStableFunc(values, func(a, b string) int {
 		if exact[a] == exact[b] {

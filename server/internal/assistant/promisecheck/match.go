@@ -37,7 +37,8 @@ var deferredPromisePattern = lazyre.New(`(?:白天|明早|之后)[，, ]*(?:(?:�
 // A specific day/deadline plus a review verb. Today still needs a clock time.
 var timedReviewPromisePattern = lazyre.New(`(?:最晚)?(?:明天(?:早上|上午|中午|下午|晚上)?(?:[0-9零一二三四五六七八九十两]{1,3}点(?:半)?)?|今天(?:早上|上午|中午|下午|晚上)?[0-9零一二三四五六七八九十两]{1,3}点(?:半)?)[，, ]*我(?:会|再)(?:复查|查一次|看一下)[^。！？!?\n]*`) // i18n-ignore: matching source prose
 
-var conditionalPromisePattern = lazyre.New(`(?i)如果|假如|要是|倘若|万一|只要|除非|前提|若|\b(?:if|unless|provided)\b`) // i18n-ignore: conditional source prose
+// A deadline immediately followed by the submission verb is not a condition.
+var conditionalPromisePattern = lazyre.New(`(?i)如果|假如|要是|倘若|万一|只要|除非|前提(?:[^交]|$)|若|\b(?:if|unless|provided)\b`) // i18n-ignore: conditional source prose
 
 // Periods inside file names, versions and decimal numbers are data.
 var sentenceEnd = lazyre.New(`[。！!]|\.(?:\s|$)`) // i18n-ignore: sentence punctuation

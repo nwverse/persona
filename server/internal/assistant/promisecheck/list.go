@@ -22,7 +22,7 @@ var reportedPlan = lazyre.New(`(?i)主管(?:建议|汇报|表示|计划|报告)|
 
 var listExcluded = lazyre.New(`(?i)打分说明|评分标准|评估维度|评分细则|操作指南|操作说明|建议[你您]|建议如下|\b(?:rubric|scoring guide|evaluation criteria|instructions|recommendations|suggestions)\b|方案对比|备选方案|以下方案|列(?:出)?方案|选项|对比(?:以下|备选|方案)|已上线|已接入|已完成|已处理|今日完成|做完|\b(?:options?|alternatives?|comparison|completed|done|finished|example|not)\b|選択肢|比較|案[A-ZＡ-Ｚ]|完了|済み|しません|[?？]`) // i18n-ignore: non-commitment headings
 
-var timedListLead = lazyre.New(`(?i)^(?:(?:接下来|下一步|后续)(?:分[一二三四五六七八九十0-9]+步|安排|计划|推进|要做)|怎么修|什么时候上|修复排期|收尾节奏|next steps\b|rollout plan\b|fix schedule\b)`)                             // i18n-ignore: delivery plan headings
+var timedListLead = lazyre.New(`(?i)^(?:(?:接下来|下一步|后续)(?:分[一二两三四五六七八九十0-9]+步|安排|计划|推进|要做)|怎么修|什么时候上|修复排期|收尾节奏|next steps\b|rollout plan\b|fix schedule\b)`)                            // i18n-ignore: delivery plan headings
 var timedListItem = lazyre.New(`(?i)今天|今晚|明早|明天|后天|\d{1,2}[:：]\d{2}|\d{1,2}点|\d{1,2}-\d{1,2}|下一版|前[（(:：]|\b(?:today|tonight|tomorrow|next (?:release|version)|\d{1,2}\s*(?:am|pm))\b`) // i18n-ignore: delivery anchors
 
 // A schedule heading alone can introduce facts. Require anchors on two distinct items.
