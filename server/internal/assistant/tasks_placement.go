@@ -96,7 +96,6 @@ func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from,
 	return s.taskDirectoryExists(ctx, alt.ID, cwd)
 }
 
-// rerouteCwd keeps the probed repository mapping when a task is persisted on the target machine.
 func (s *Service) rerouteCwd(ctx context.Context, task PlanTask, from, alt Device) string {
 	cwd := models.Rehome(task.Cwd, from, alt)
 	if mapped, ok := s.repoMappedCwd(ctx, task, from, alt); ok {
@@ -105,7 +104,6 @@ func (s *Service) rerouteCwd(ctx context.Context, task PlanTask, from, alt Devic
 	return cwd
 }
 
-// placeTask names t's machine by its id and makes ~ in its directory that machine's home; false: no such machine.
 func (s *Service) placeTask(ctx context.Context, t *PlanTask) bool {
 	m, ok := s.machineByName(ctx, t.Machine)
 	if !ok {
@@ -144,8 +142,6 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 	}
 	t.noteWhy(note)
 	if moved {
-		// Keep the machine the task was first placed on across repeated moves; each move refreshes the landing and the
-		// health-check reason. Names, not ids, go on the card/receipt (#2271).
 		if t.Reroute == nil {
 			t.Reroute = &PlanReroute{FromMachine: firstNonEmpty(m.Name, m.ID)}
 		}
@@ -198,7 +194,6 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 	return agent, nil
 }
 
-// readonlyLaunchersOn lists launchers m permits for read-only work.
 func (s *Service) readonlyLaunchersOn(ctx context.Context, m Device) []string {
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -228,7 +223,6 @@ func (s *Service) readonlyLaunchersOn(ctx context.Context, m Device) []string {
 	return names
 }
 
-// repoMappedCwd maps the source Git remote to the target's configured path; a miss keeps home re-homing.
 func (s *Service) repoMappedCwd(ctx context.Context, task PlanTask, from, alt Device) (string, bool) {
 	paths := loadadmit.RepoPaths(s.admissionSettings(ctx).RepoPaths)
 	if len(paths) == 0 || task.Cwd == "" {
@@ -241,7 +235,6 @@ func (s *Service) repoMappedCwd(ctx context.Context, task PlanTask, from, alt De
 	return loadadmit.RepoPathForMachines(paths, identity.Origin, alt.ID, alt.Name)
 }
 
-// taskDirectoryExists checks a flexible task's directory, coalescing probes.
 func (s *Service) taskDirectoryExists(ctx context.Context, machine, dir string) bool {
 	status := s.taskDirectoryStatus(ctx, machine, dir)
 	if status == "" {
@@ -251,7 +244,6 @@ func (s *Service) taskDirectoryExists(ctx context.Context, machine, dir string) 
 	return false
 }
 
-// taskDirectoryStatus returns an empty key for an existing directory, or the placement diagnostic for the probe.
 func (s *Service) taskDirectoryStatus(ctx context.Context, machine, dir string) string {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -307,7 +299,6 @@ type deferredTaskStart struct {
 	permissionMode string
 }
 
-// startTaskAgent starts t and returns the machine and session it reached.
 func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (mid, sid string, err error) {
 	if err := permconfirm.CheckStartPreconditions(t.PermissionDeferred, t.PermissionConfirmation, t.Permission, t.CallerPermission); err != nil {
 		return "", "", err
@@ -333,7 +324,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	p := newPlacement(t.Machine, "enforce")
 	if prev := t.Placement; prev != nil && prev.isPending() && (prev.TaskID == "" && t.Reroute != nil || prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
-		// Start on the landing shown on the plan card or chosen by automatic placement, retaining its audit evidence.
 		if prev.ID != "" && (prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
 			p.ID = prev.ID
 			if !prev.At.IsZero() {
@@ -368,7 +358,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if err := t.normalizeMachinePolicy(); err != nil {
 		return "", "", err
 	}
-	// The task's own names survive read-back; defaults and tier choices are resolved again.
 	firstTry := t.callerPick == nil
 	if t.callerPick == nil {
 		own := t.launchPick()
@@ -403,7 +392,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		t.Launcher, t.Tier, t.Runtime, t.Channel, t.defaulted = replayLauncher, "", "", "", false
 		defer func() { t.Tier, t.defaulted = origTier, origDefaulted }()
 	}
-	// A self-planning constraint applies only while a policy rule asks for it on this try.
 	t.planFirst = false
 	params := map[string]any{"model_source": planModelSource(*t), "launcher": t.Launcher, "model": t.Model, "effort": t.Effort, "speed": t.Speed, "tier": t.Tier}
 	if len(t.ModelAliases) != 0 {
@@ -412,7 +400,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.Host != "" {
 		params["host"] = t.Host // before the fit: an engine host's runtime runs its own launchers (#8140)
 	}
-	// Start defaults apply before and after launcher resolution.
 	defaults, facts, withDefaults := s.taskStartDefaults(ctx, t)
 	presetNote := ""
 	if withDefaults {
@@ -771,7 +758,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			rules = append(rules, prompts.RenderTaskWorker(s.autonomousOrchestration(ctx)))
 		}
 	}
-	// Keep the attachment syntax available even when the task does not explicitly ask for a file (#10511).
 	if slim {
 		rules = append(rules, slimWorkerTaskFiles(t, language))
 	} else {
@@ -785,7 +771,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if brief != "" {
 		rules = append(rules, brief)
 	}
-	// Project, direction and decision context follows the assignment unless skipped.
 	direction := s.taskDirectionOf(ctx, t)
 	background := ""
 	if !t.SkipProjectMemory {
@@ -831,9 +816,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			prompt += "\n\n" + framework // old nodes must receive every required rule
 		}
 	}
-	if s.settings(ctx).NotesEnabled() && !facts.Guest {
+	if recallMode().Name() == "legacy" && s.settings(ctx).NotesEnabled() && !facts.Guest {
 		if todo, ok := s.todoNow(t.TodoID); ok && todo.Origin != "" && todo.DoneAt == nil {
-			prompt = s.withAgentNotes(ctx, m, t.Cwd, t.TodoID, t.AgentNotes, prompt)
+			prompt = s.agentNotesForHandoff(ctx, *t, m.ID).Append(prompt, string(s.lang(ctx)))
 		}
 	}
 	basePrompt := prompt

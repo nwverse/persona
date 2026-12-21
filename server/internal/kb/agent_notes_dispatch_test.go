@@ -112,3 +112,51 @@ func TestAgentNotesDispatchTaskProject(t *testing.T) {
 		t.Fatalf("no project still carried %v in full", paths(full))
 	}
 }
+
+func TestAgentNotesRecallScopeUsesProjectRepoAndAlwaysOnce(t *testing.T) {
+	archive := t.TempDir()
+	write := func(path, text string) {
+		t.Helper()
+		file := filepath.Join(archive, path, "agent-notes.md")
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("projects/alpha", "# Alpha\nUse the alpha fixture.")
+	write("projects/other", "# Other\nIgnore this project.")
+	write("topics/always", "---\nagent_notes: {always: true}\n---\n# Always\nKeep the receipt.")
+	write("topics/repo", "---\nagent_notes: {repos: [github.com/example/widget]}\n---\n# Repo\nRun the repository check.")
+	write("topics/unrelated", "# Unrelated\nDo not carry this.")
+	scope := AgentNotesRecallScope{Project: "alpha", Repo: "github.com/example/widget", Cwd: "/work/widget", Home: "/home/me"}
+	paths, truncated, err := SearchAgentNotesForRecall(t.Context(), archive, "the", scope)
+	if err != nil || truncated {
+		t.Fatalf("recall search = %v, truncated=%t, err=%v", paths, truncated, err)
+	}
+	want := []string{"projects/alpha/agent-notes.md", "topics/always/agent-notes.md", "topics/repo/agent-notes.md"}
+	if !slices.Equal(paths, want) {
+		t.Fatalf("recall paths = %v, want %v", paths, want)
+	}
+	if !AgentNoteVisibleForRecall(archive, want[0], scope) || AgentNoteVisibleForRecall(archive, "projects/other/agent-notes.md", scope) {
+		t.Fatal("project scope was not enforced")
+	}
+}
+
+func TestAgentNotesDispatchDeduplicatesPublishedRuleBodies(t *testing.T) {
+	archive := t.TempDir()
+	for path := range map[string]bool{"projects/alpha": true, "topics/alpha": true} {
+		file := filepath.Join(archive, path, "agent-notes.md")
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("# Same\nUse one authoritative rule."), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	full, index, omitted := AgentNotesForDispatch(t.Context(), archive, "", "", "", "", "alpha", nil, 8192)
+	if len(full) != 1 || len(index) != 0 || omitted != 0 || full[0].Path != "projects/alpha/agent-notes.md" {
+		t.Fatalf("deduplicated notes = full=%v index=%v omitted=%d", full, index, omitted)
+	}
+}

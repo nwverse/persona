@@ -420,6 +420,10 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		cfg := s.settings(ctx)
 		background := cfg.AgentBackgroundSearch != nil && *cfg.AgentBackgroundSearch
 		typed := (background || s.settings(ctx).NotesEnabled()) && s.agentKnowledgeDestination(ctx, machine)
+		if recallMode().Name() != "legacy" {
+			task, _ := s.taskOf(ctx, s.canonical(machine), session)
+			return s.knowledge.AgentKnowledgeCallForWorker(ctx, Device{ID: machine}, s.callerCwd(ctx, machine, session), task.Project, name, args, typed, background)
+		}
 		return s.knowledge.AgentKnowledgeCall(ctx, name, args, typed, background)
 	}
 	callerSpace := s.agentCallerSpace(ctx, machine, session)

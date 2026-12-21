@@ -7,8 +7,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -181,6 +183,7 @@ type RecallResult struct {
 	entries     []proto.AssistantEntry
 	sensitive   []string
 	bytes       int
+	notes       RecallAgentNotes
 	trace       RecallTrace
 	providerErr error
 }
@@ -192,8 +195,45 @@ func newRecallResult(entries []proto.AssistantEntry, sensitive []string, bytes i
 func (r RecallResult) Entries() []proto.AssistantEntry { return slices.Clone(r.entries) }
 func (r RecallResult) SensitiveIDs() []string          { return slices.Clone(r.sensitive) }
 func (r RecallResult) Bytes() int                      { return r.bytes }
+func (r RecallResult) AgentNotes() RecallAgentNotes    { return r.notes }
 func (r RecallResult) Trace() RecallTrace              { return r.trace }
 func (r RecallResult) ProviderError() error            { return r.providerErr }
+
+// RecallAgentNotes is the read-only projection of published agent-notes rules
+// selected for one worker scene. The full bodies and the index share the
+// AgentNotesDispatchBytes budget, and paths are stable handles for kb_agent_read.
+type RecallAgentNotes struct {
+	full    []prompts.AgentNote
+	index   []prompts.AgentNote
+	omitted int
+}
+
+func NewRecallAgentNotes(full, index []prompts.AgentNote, omitted int) RecallAgentNotes {
+	return RecallAgentNotes{full: cloneAgentNotes(full), index: cloneAgentNotes(index), omitted: max(omitted, 0)}
+}
+
+func (n RecallAgentNotes) Full() []prompts.AgentNote  { return cloneAgentNotes(n.full) }
+func (n RecallAgentNotes) Index() []prompts.AgentNote { return cloneAgentNotes(n.index) }
+func (n RecallAgentNotes) Omitted() int               { return n.omitted }
+func (n RecallAgentNotes) Empty() bool                { return len(n.full) == 0 && len(n.index) == 0 }
+
+func (n RecallAgentNotes) Append(prompt, lang string) string {
+	if n.Empty() {
+		return prompt
+	}
+	return agentprompt.AppendSection(prompt, prompts.RenderAgentNotesDispatch(prompts.AgentNotesDispatch{
+		Lang: lang, Full: n.full, Index: n.index, Omitted: n.omitted,
+	}))
+}
+
+func cloneAgentNotes(in []prompts.AgentNote) []prompts.AgentNote {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]prompts.AgentNote, len(in))
+	copy(out, in)
+	return out
+}
 
 type RecallSources struct {
 	ledger          []proto.AssistantEntry
@@ -201,6 +241,7 @@ type RecallSources struct {
 	extensionTagged bool
 	extensionBytes  int
 	extensionNames  []string
+	agentNotes      RecallAgentNotes
 }
 
 func NewRecallSources(ledger []proto.AssistantEntry, extension []memoryapp.Entry, tagged bool, standingBytes int, names []string) RecallSources {
@@ -212,6 +253,13 @@ func (s RecallSources) Extension() []memoryapp.Entry   { return slices.Clone(s.e
 func (s RecallSources) ExtensionTagged() bool          { return s.extensionTagged }
 func (s RecallSources) ExtensionBytes() int            { return s.extensionBytes }
 func (s RecallSources) ExtensionNames() []string       { return slices.Clone(s.extensionNames) }
+func (s RecallSources) AgentNotes() RecallAgentNotes {
+	return NewRecallAgentNotes(s.agentNotes.full, s.agentNotes.index, s.agentNotes.omitted)
+}
+func (s RecallSources) WithAgentNotes(n RecallAgentNotes) RecallSources {
+	s.agentNotes = NewRecallAgentNotes(n.full, n.index, n.omitted)
+	return s
+}
 
 type RecallRequest struct {
 	scene      RecallScene
@@ -246,6 +294,12 @@ type RecallSelection struct {
 
 func NewRecallSelection(legacyEntries []proto.AssistantEntry, legacySensitive []string, legacyBytes int, unifiedEntries []proto.AssistantEntry, unifiedSensitive []string, unifiedBytes int, providerErr error) RecallSelection {
 	return RecallSelection{legacy: newRecallResult(legacyEntries, legacySensitive, legacyBytes, RecallTrace{}, providerErr), unified: newRecallResult(unifiedEntries, unifiedSensitive, unifiedBytes, RecallTrace{}, providerErr)}
+}
+
+func (s RecallSelection) WithAgentNotes(notes RecallAgentNotes) RecallSelection {
+	s.legacy.notes = NewRecallAgentNotes(notes.full, notes.index, notes.omitted)
+	s.unified.notes = NewRecallAgentNotes(notes.full, notes.index, notes.omitted)
+	return s
 }
 
 type RecallSelector func(context.Context, RecallRequest, RecallSources) (RecallSelection, error)
@@ -292,6 +346,7 @@ func (p recallPort) Recall(ctx context.Context, req RecallRequest) (out outcome.
 				sources.extensionTagged = ext.extensionTagged
 				sources.extensionBytes = ext.extensionBytes
 				sources.extensionNames = ext.extensionNames
+				sources.agentNotes = ext.agentNotes
 			}
 		}
 	}
@@ -299,6 +354,9 @@ func (p recallPort) Recall(ctx context.Context, req RecallRequest) (out outcome.
 		return out.Err(unavailableRecall())
 	}
 	selected, err := p.selectFn(ctx, req, sources)
+	if selected.legacy.notes.Empty() && selected.unified.notes.Empty() && !sources.agentNotes.Empty() {
+		selected = selected.WithAgentNotes(sources.agentNotes)
+	}
 	providerErr = errors.Join(providerErr, err, selected.legacy.providerErr, selected.unified.providerErr)
 	mode := RecallModeFromEnvironment(os.Getenv)
 	legacy := selected.legacy

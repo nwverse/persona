@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/entrysources"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -13,6 +13,14 @@ import (
 )
 
 func (c *Component) AppendAgentNotes(ctx context.Context, m assistantwire.Device, cwd, project string, named []string, budget int, lookup time.Duration, prompt string) string {
+	notes := c.AgentNotesForDispatch(ctx, m, cwd, project, named, budget, lookup)
+	return notes.Append(prompt, string(c.host.Lang(ctx)))
+}
+
+// AgentNotesForDispatch returns the published rule files as a detached,
+// read-only snapshot. It shares the repository identity probe and the exact
+// byte budget used by the compatibility prompt renderer.
+func (c *Component) AgentNotesForDispatch(ctx context.Context, m assistantwire.Device, cwd, project string, named []string, budget int, lookup time.Duration) entrysources.RecallAgentNotes {
 	var repo proto.RepositoryIdentity
 	if cwd != "" {
 		probe, cancel := context.WithTimeout(ctx, lookup)
@@ -22,15 +30,36 @@ func (c *Component) AppendAgentNotes(ctx context.Context, m assistantwire.Device
 		cancel()
 	}
 	full, index, omitted := kb.AgentNotesForDispatch(ctx, c.Dir(), repo.Origin, cwd, m.Home, m.HomeReal, project, named, budget)
-	if len(full)+len(index) == 0 {
-		return prompt
-	}
-	return agentprompt.AppendSection(prompt, prompts.RenderAgentNotesDispatch(prompts.AgentNotesDispatch{
-		Lang: string(c.host.Lang(ctx)), Full: full, Index: index, Omitted: omitted,
-	}))
+	return entrysources.NewRecallAgentNotes(full, index, omitted)
 }
 
 func (c *Component) AgentKnowledgeCall(ctx context.Context, name string, args json.RawMessage, typed, backgroundOn bool) proto.ToolResult {
+	return c.agentKnowledgeCall(ctx, name, args, typed, backgroundOn, nil)
+}
+
+// AgentKnowledgeCallScoped is the worker_recall adapter. The caller supplies
+// only the manager-verified task coordinates. The old search/read wire shape
+// remains unchanged for compatibility.
+func (c *Component) AgentKnowledgeCallScoped(ctx context.Context, name string, args json.RawMessage, typed, backgroundOn bool, scope *kb.AgentNotesRecallScope) proto.ToolResult {
+	return c.agentKnowledgeCall(ctx, name, args, typed, backgroundOn, scope)
+}
+
+// AgentKnowledgeCallForWorker resolves repository identity inside the same
+// read-only adapter used by dispatch, then applies the task project boundary.
+func (c *Component) AgentKnowledgeCallForWorker(ctx context.Context, m assistantwire.Device, cwd, project string, name string, args json.RawMessage, typed, backgroundOn bool) proto.ToolResult {
+	scope := &kb.AgentNotesRecallScope{Project: project, Cwd: cwd, Home: m.Home, HomeReal: m.HomeReal}
+	if cwd != "" {
+		probe, cancel := context.WithTimeout(ctx, time.Second)
+		var repo proto.RepositoryIdentity
+		if err := c.host.Call(probe, m.ID, proto.MethodGitStatus, proto.GitIdentityParams{Cwd: cwd, IdentityOnly: true}, &repo); err == nil && repo.IsRepo {
+			scope.Repo = repo.Origin
+		}
+		cancel()
+	}
+	return c.AgentKnowledgeCallScoped(ctx, name, args, typed, backgroundOn, scope)
+}
+
+func (c *Component) agentKnowledgeCall(ctx context.Context, name string, args json.RawMessage, typed, backgroundOn bool, scope *kb.AgentNotesRecallScope) proto.ToolResult {
 	if name == assistantwire.KBAgentSearch {
 		var a struct {
 			Query string `json:"query"`
@@ -39,7 +68,14 @@ func (c *Component) AgentKnowledgeCall(ctx context.Context, name string, args js
 		if err := json.Unmarshal(args, &a); err != nil {
 			return proto.TextResult("invalid knowledge search arguments", true)
 		}
-		paths, truncated, err := kb.SearchAgentNotes(ctx, c.Dir(), a.Scope, a.Query)
+		var paths []string
+		var truncated bool
+		var err error
+		if scope != nil {
+			paths, truncated, err = kb.SearchAgentNotesForRecall(ctx, c.Dir(), a.Query, *scope)
+		} else {
+			paths, truncated, err = kb.SearchAgentNotes(ctx, c.Dir(), a.Scope, a.Query)
+		}
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
@@ -81,6 +117,9 @@ func (c *Component) AgentKnowledgeCall(ctx context.Context, name string, args js
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return proto.TextResult("invalid knowledge read arguments", true)
+	}
+	if scope != nil && !kb.AgentNoteVisibleForRecall(c.Dir(), a.Path, *scope) {
+		return proto.TextResult("knowledge note is outside the linked task", true)
 	}
 	note, err := kb.ReadAgentNote(c.Dir(), a.Path)
 	if err != nil {

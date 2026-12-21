@@ -18,6 +18,17 @@ type agentNoteScope struct {
 	Dirs   []string `yaml:"dirs"`
 }
 
+// AgentNotesRecallScope is the authority snapshot for a linked worker. A
+// worker may query a published note when it belongs to the task project, is
+// explicitly always shared, or matches the task's repository/directory.
+type AgentNotesRecallScope struct {
+	Project  string
+	Repo     string
+	Cwd      string
+	Home     string
+	HomeReal string
+}
+
 func parseAgentNote(note string) (agentNoteScope, string) {
 	first, rest, _ := strings.Cut(strings.TrimPrefix(note, "\ufeff"), "\n")
 	if strings.TrimSuffix(first, "\r") != "---" {
@@ -60,6 +71,7 @@ func AgentNotesForDispatch(ctx context.Context, archive, repo, cwd, home, homeRe
 	}
 	defer root.Close()
 	var groups [3][]prompts.AgentNote
+	seenRules := map[string]bool{}
 	for _, kind := range []string{KindProject, KindTopic} {
 		category, err := openAgentNoteDir(root, kind)
 		if err != nil {
@@ -80,6 +92,11 @@ func AgentNotesForDispatch(ctx context.Context, archive, repo, cwd, home, homeRe
 				continue
 			}
 			scope, body := parseAgentNote(note)
+			if key := strings.TrimSpace(body); key != "" && seenRules[key] {
+				continue
+			} else if key != "" {
+				seenRules[key] = true
+			}
 			row := prompts.AgentNote{Path: kind + "/" + slug + "/" + agentNoteFile, Title: agentNoteTitle(slug, body)}
 			row.Text = body
 			switch {
@@ -121,4 +138,36 @@ func (s agentNoteScope) matchesRepo(repo string) bool {
 		return false
 	}
 	return slices.Contains(s.Repos, repo) || slices.Contains(s.Repos, path)
+}
+
+// SearchAgentNotesForRecall applies the worker's verified project and
+// repository scope after the publication search. It never broadens a query
+// when a coordinate is missing, so an unclassified note stays owner-visible.
+func SearchAgentNotesForRecall(ctx context.Context, archive, query string, scope AgentNotesRecallScope) (paths []string, truncated bool, err error) {
+	candidates, truncated, err := SearchAgentNotes(ctx, archive, "", query)
+	if err != nil {
+		return nil, truncated, err
+	}
+	for _, path := range candidates {
+		if AgentNoteVisibleForRecall(archive, path, scope) {
+			paths = append(paths, path)
+		}
+	}
+	return paths, truncated, nil
+}
+
+// AgentNoteVisibleForRecall checks one stable published path against the
+// worker's verified coordinates. Invalid or unreadable notes fail closed.
+func AgentNoteVisibleForRecall(archive, path string, scope AgentNotesRecallScope) bool {
+	parts := strings.Split(path, "/")
+	if len(parts) != 3 || parts[2] != agentNoteFile || (parts[0] != KindProject && parts[0] != KindTopic) {
+		return false
+	}
+	note, err := ReadAgentNote(archive, path)
+	if err != nil {
+		return false
+	}
+	meta, _ := parseAgentNote(note)
+	project := parts[0] == KindProject && strings.TrimSpace(scope.Project) != "" && parts[1] == scope.Project
+	return project || meta.Always || meta.matchesRepo(scope.Repo) || proto.DirPatternMatchedOn(scope.Cwd, scope.Home, scope.HomeReal, meta.Dirs) != ""
 }

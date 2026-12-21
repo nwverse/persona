@@ -129,15 +129,15 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		if !call(t, "mac", "unlinked", assistantwire.KBAgentSearch, map[string]string{"query": query}).IsError {
 			t.Fatal("background search accepted an unlinked agent")
 		}
-		// A computer carrying legacy work metadata gets the same agent knowledge tools as a personal computer.
+		// A computer carrying legacy work metadata cannot use the worker knowledge surface.
 		for _, name := range agentKnowledgeToolNames {
-			if !slices.ContainsFunc(tools(t, "work", "worker"), func(tool proto.Tool) bool { return tool.Name == name }) {
-				t.Errorf("legacy work computer did not discover %s", name)
+			if slices.ContainsFunc(tools(t, "work", "worker"), func(tool proto.Tool) bool { return tool.Name == name }) {
+				t.Errorf("legacy work computer discovered %s", name)
 			}
 		}
-		assertResult(t, call(t, "work", "worker", assistantwire.KBAgentRead, map[string]string{"path": project}), "# Project synthesis\n- Timeline: shipped a bounded rollout.")
-		assertResult(t, call(t, "work", "worker", assistantwire.KBAgentSearch, map[string]string{"query": query, "scope": "topics"}), `{"paths":["`+topic+`"],"truncated":false}`)
-
+		if !call(t, "work", "worker", assistantwire.KBAgentRead, map[string]string{"path": project}).IsError || !call(t, "work", "worker", assistantwire.KBAgentSearch, map[string]string{"query": query, "scope": "topics"}).IsError {
+			t.Fatal("legacy work computer used a private knowledge tool")
+		}
 	})
 
 }

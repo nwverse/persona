@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -116,5 +118,24 @@ func TestRecallPortUsesEverySceneWithoutChangingSourceSnapshots(t *testing.T) {
 		if failure != nil || !called || len(result.Entries()) != 1 || result.Trace().Scene() != scene {
 			t.Fatalf("scene %q result = %+v, failure=%v, called=%t", scene.Name(), result, failure, called)
 		}
+	}
+}
+
+func TestRecallPortCarriesPublishedWorkerNotesWithOneSnapshot(t *testing.T) {
+	assembly := memoryapp.NewAssembly(memoryapp.Scene{}, memoryapp.RoleHandOff, "build")
+	request, failure := outcome.Unpack(NewRecallRequest(RecallSceneWorker(), assembly, proto.AssistantEntriesParams{}, false))
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	notes := NewRecallAgentNotes([]prompts.AgentNote{{Path: "projects/app/agent-notes.md", Title: "App", Text: "Run checks."}}, nil, 0)
+	port := NewRecallPort(nil, nil, func(context.Context, RecallRequest, RecallSources) (RecallSelection, error) {
+		return NewRecallSelection(nil, nil, 0, nil, nil, 0, nil), nil
+	}, nil)
+	result, failure := outcome.Unpack(port.Recall(t.Context(), request.WithSources(NewRecallSources(nil, nil, false, 0, nil).WithAgentNotes(notes))))
+	if failure != nil || len(result.AgentNotes().Full()) != 1 || result.AgentNotes().Full()[0].Path != "projects/app/agent-notes.md" {
+		t.Fatalf("worker notes = %+v, failure=%v", result.AgentNotes(), failure)
+	}
+	if got := result.AgentNotes().Append("prompt", "en"); !strings.Contains(got, "Run checks.") {
+		t.Fatalf("rendered notes = %q", got)
 	}
 }

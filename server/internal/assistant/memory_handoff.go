@@ -13,7 +13,7 @@ import (
 )
 
 func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string) assembled {
-	if s.memoryEntrySrc() == nil && s.memoryExtension == nil {
+	if s.memoryEntrySrc() == nil && s.memoryExtension == nil && (recallMode() == entrysources.RecallLegacy() || s.agentNotesForHandoff(ctx, t, machine).Empty()) {
 		return assembled{}
 	}
 	personal := machine != "" && machine == s.settings(ctx).MachineID
@@ -28,7 +28,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	if rulesOn && strings.TrimSpace(project) == "" {
 		dir := t.Cwd
 		if dir == "" && t.WorkspaceResolved != nil {
-			dir = t.WorkspaceResolved.Path // the prepared workspace is the directory the task actually runs in
+			dir = t.WorkspaceResolved.Path
 		}
 		project = ""
 		if machine != "" && strings.TrimSpace(dir) != "" && s.knowledge != nil {
@@ -47,6 +47,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	}
 	if recallMode() != entrysources.RecallLegacy() {
 		sources := entrysources.NewRecallSources(entries, ext.Entries, ext.Tagged, ext.StandingBytes, ext.Names)
+		sources = sources.WithAgentNotes(s.agentNotesForHandoff(ctx, t, machine))
 		if !rulesOn {
 			a, _ := s.recallAssembly(ctx, f, proto.AssistantEntriesParams{}, personal, &sources)
 			a.project = t.Project
@@ -90,11 +91,15 @@ func assembleHandoffChannels(all []proto.AssistantEntry, f assembleFor, info fun
 }
 func (s *Service) handOffMemoryContext(ctx context.Context, t PlanTask, machine string) (string, assembled) {
 	a := s.handOffMemory(ctx, t, machine)
-	if len(a.Entries) == 0 {
+	notes := s.agentNotesForHandoff(ctx, t, machine)
+	if recallMode() == entrysources.RecallLegacy() {
+		notes = entrysources.RecallAgentNotes{}
+	}
+	if len(a.Entries) == 0 && notes.Empty() {
 		return "", assembled{}
 	}
 	s.journalMemory(ctx, t.Supervisor, "worker", "handoff", a.Entries, a.project, t.TodoID)
-	return s.renderMemoryEntries(ctx, a), a
+	return notes.Append(s.renderMemoryEntries(ctx, a), answerLanguage(s.hello(ctx).Locale)), a
 }
 func (s *Service) renderMemoryEntries(ctx context.Context, a assembled) string {
 	return memoryapp.RenderEntries(a.Entries, answerLanguage(s.hello(ctx).Locale))
