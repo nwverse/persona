@@ -761,7 +761,7 @@ func HealthBlockedLauncher(err error) string {
 func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 	if strings.TrimSpace(req.EntryPoint) == "" && req.DraftFn != nil {
 		if draft, fail := kitoutcome.Unpack(req.DraftFn(req.Draft)); fail == nil {
-			req.EntryPoint = entryPointOfDraft(draft)
+			req.EntryPoint = launchadapt.EntryPointName(draft)
 		}
 	}
 	ctx = withEntryPoint(ctx, req.EntryPoint)

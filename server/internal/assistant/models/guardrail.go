@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
 )
 
@@ -65,18 +64,6 @@ func explicitWorkloadFrom(ctx context.Context) string {
 	default:
 		return ""
 	}
-}
-
-// draftEntryVisitor reads the entry point through the launch draft's visitor boundary.
-type draftEntryVisitor struct{ name string }
-
-func (v *draftEntryVisitor) VisitEntryPoint(e launch.EntryPoint) { v.name = e.Wire() }
-
-// entryPointOfDraft returns the entry name a draft recorded, or empty.
-func entryPointOfDraft(d launch.LaunchDraft) string {
-	var v draftEntryVisitor
-	d.Accept(&v)
-	return v.name
 }
 
 // guardrailWorkload derives one of the three workload classes from the existing start context. Unknown and empty

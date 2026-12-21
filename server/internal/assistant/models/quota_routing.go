@@ -106,9 +106,7 @@ type quotaDocumentReader interface {
 // document is not quota/1 is left out: its candidates are read from their usage windows.
 func (c *Component) quotaSnapshots(now time.Time) []quotaSnapshot {
 	// The optional read is asked of the physical devices: a wrapper around them promotes only the base methods.
-	// Minimal scheduler hosts in tests and embedders may leave that layer unwired; a panic there means there is no
-	// quota document to consume, so guardrails fail open exactly as they do for an older extension.
-	reader, ok := c.physicalQuotaDocumentReader()
+	reader, ok := c.host.PhysicalDeviceLayer().(quotaDocumentReader)
 	if !ok {
 		return nil
 	}
@@ -119,18 +117,6 @@ func (c *Component) quotaSnapshots(now time.Time) []quotaSnapshot {
 		}
 	}
 	return out
-}
-
-// physicalQuotaDocumentReader reads the optional document source without letting an unwired optional layer take a
-// scheduler down. The named results are the zero value when the host cannot supply the layer.
-func (c *Component) physicalQuotaDocumentReader() (reader quotaDocumentReader, ok bool) {
-	defer func() {
-		if recover() != nil {
-			reader, ok = nil, false
-		}
-	}()
-	reader, ok = c.host.PhysicalDeviceLayer().(quotaDocumentReader)
-	return reader, ok
 }
 
 // quotaPoolFor is the pool of a quota document that carries launcher's work on model. A document speaks only for
