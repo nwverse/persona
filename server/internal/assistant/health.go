@@ -352,12 +352,22 @@ func (s *Service) confirmAgentSend(ctx context.Context, internalDelegation bool,
 // inside the caller's custody privacy boundary: caller must not be in a private ("Just me") turn, guest, or outward
 // reader; target must be a custody descendant of caller (or a newly launched descendant when newDescendant is set)
 // and must not belong to an isolated/redacting space or another manager.
-func (s *Service) custodyBoundaryInside(ctx context.Context, callerMachine, self, targetMachine, targetSession string, newDescendant bool) bool {
+// Only conversation_send from a known unrestricted Space to the live main conversation may go up instead.
+// Non-tool callers omit the tool and can only use the descendant path.
+func (s *Service) custodyBoundaryInside(ctx context.Context, callerMachine, self, targetMachine, targetSession string, newDescendant bool, tool ...string) bool {
 	if self == "" || isOutwardReader(ctx) {
 		return false
 	}
+	upwardMainRelay := !newDescendant && len(tool) == 1 && tool[0] == "conversation_send" && s.isMain(ctx, targetSession)
 	home := s.canonical(callerMachine)
-	if home == "" {
+	if upwardMainRelay {
+		home = s.canonical(s.directionMachine(ctx, s.settings(ctx), self))
+		selfSpace, known := s.selfSpace(ctx, self)
+		pol := s.trackPolicy(ctx, selfSpace)
+		if home == "" || !known || selfSpace == "" || pol.ConfirmOutbound || pol.Redact || pol.DenyMainRead {
+			return false
+		}
+	} else if home == "" {
 		home = s.canonical(s.settings(ctx).MachineID)
 	}
 	if home != "" {
@@ -374,42 +384,33 @@ func (s *Service) custodyBoundaryInside(ctx context.Context, callerMachine, self
 	if targetMachine == "" || targetSession == "" {
 		return false
 	}
-	targetID := s.canonical(targetMachine)
-	if targetID == "" {
-		targetID = targetMachine
-	}
-	if !s.custodyIsDescendant(ctx, "", self, targetID, targetSession) {
+	targetID := cmp.Or(s.canonical(targetMachine), targetMachine)
+	if !upwardMainRelay && !s.custodyIsDescendant(ctx, "", self, targetID, targetSession) {
 		return false
 	}
-	if _, guest, err := s.guestOf(ctx, targetID, targetSession); err != nil || guest {
+	if _, guest, err := s.guestOf(ctx, targetID, targetSession); err != nil || guest || s.justMeNow(targetID, targetSession) {
 		return false
 	}
-	if s.justMeNow(targetID, targetSession) {
+	liveTarget, ok := s.session(ctx, targetID, targetSession)
+	if upwardMainRelay && (!ok || !liveTarget.Assistant || liveTarget.IsDeleted() || liveTarget.HiddenByDirectory() ||
+		s.outwardReader(ctx, targetID, targetSession)) {
 		return false
 	}
-	if liveTarget, ok := s.session(ctx, targetID, targetSession); ok {
-		if liveTarget.Manager != "" && liveTarget.Manager != s.id {
-			return false
-		}
-		if sp := runSpace(liveTarget); sp != "" {
-			if pol := s.trackPolicy(ctx, sp); pol.ConfirmOutbound || pol.Redact {
-				return false
-			}
-		}
-	}
-	if noted, err := s.readNotedSpaces(ctx, []string{targetSession}); err != nil {
-		return false
-	} else if sp := noted[targetSession]; sp != "" {
-		if pol := s.trackPolicy(ctx, sp); pol.ConfirmOutbound || pol.Redact {
+	if ok {
+		pol := s.trackPolicy(ctx, runSpace(liveTarget))
+		if liveTarget.Manager != "" && liveTarget.Manager != s.id || pol.ConfirmOutbound || pol.Redact {
 			return false
 		}
 	}
-	if s.ensureTodosLoaded(ctx) == nil {
-		if task, open := s.openTodoOfAgent(targetID, targetSession); open && s.todoPolicyBlocked(ctx, home, task) {
-			return false
-		}
+	noted, err := s.readNotedSpaces(ctx, []string{targetSession})
+	if pol := s.trackPolicy(ctx, noted[targetSession]); err != nil || pol.ConfirmOutbound || pol.Redact {
+		return false
 	}
-	return true
+	if s.ensureTodosLoaded(ctx) != nil {
+		return !upwardMainRelay
+	}
+	task, open := s.openTodoOfAgent(targetID, targetSession)
+	return !open || !s.todoPolicyBlocked(ctx, home, task)
 }
 
 // confirmOutbound asks the phone before conversation self hands text (said as summary) to somewhere outside its
@@ -436,13 +437,13 @@ func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMa
 	if tool == "a2a_send" && targetMachine != "" && targetSession != "" && !newDescendant {
 		local = s.sameOwnerInternalAgentSend(ctx, machine, self, Device{ID: targetMachine}, proto.Session{SessionID: targetSession})
 	}
-	if local && !s.sessionSpacePolicyBlocked(ctx, machine, self) && s.custodyBoundaryInside(ctx, machine, self, "", "", true) {
+	if local && !s.sessionSpacePolicyBlocked(ctx, machine, self) && s.custodyBoundaryInside(ctx, machine, self, "", "", true, tool) {
 		cats, _, ok := infoTagOf(s).CategoryStateIn(ctx, self, space, known)
 		if ok && len(cats) == 0 && !s.infoTagWaiting.Has(self) {
 			boundary = privacy.BoundaryInside()
 		}
 	}
-	if s.custodyBoundaryInside(ctx, machine, self, targetMachine, targetSession, newDescendant) {
+	if s.custodyBoundaryInside(ctx, machine, self, targetMachine, targetSession, newDescendant, tool) {
 		boundary = privacy.BoundaryInside()
 	}
 	verdict, _ := s.privacyDecide(ctx, text, self, space, boundary)

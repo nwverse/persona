@@ -2,11 +2,11 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -16,17 +16,17 @@ import (
 // OwnerProposal). Handing text to one's own custody descendant stays inside the boundary even when tagged sensitive,
 // while the health space (whose default category is health) still confirms every hand-off including to its own child.
 func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	s, f, store := infoUseService(t)
 	s.noInfoTag = false
 	f.setHello(func(h *Hello) { h.Assistant.MachineID, h.Assistant.Machines = "qa-machine", []string{"qa-machine"} })
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.MainMachineID, v.Main = "qa-machine", "qa-machine", "qa-main" })
-	f.setSessions("qa-machine",
-		proto.Session{SessionID: "qa-main", MachineID: "qa-machine", Assistant: true, Status: proto.StatusIdle},
-		proto.Session{SessionID: "qa-plain-1", MachineID: "qa-machine", Assistant: true, Space: "qa-plain", Status: proto.StatusIdle},
-		proto.Session{SessionID: "qa-health-1", MachineID: "qa-machine", Assistant: true, Space: SpaceHealth, Status: proto.StatusIdle},
-	)
+	s.trackReg.mu.Lock()
+	store.trackRegistryStore.rows = append(store.trackRegistryStore.rows, platformtest.RelayTracks()...)
+	s.trackReg.mu.Unlock()
+	s.tracksChanged()
+	f.setSessions("qa-machine", platformtest.RelayConversations()...)
 	f.setSessions("box",
 		proto.Session{SessionID: "child-plain", MachineID: "box", Cwd: "/tmp/research", Status: proto.StatusIdle, IsSubagent: true},
 		proto.Session{SessionID: "child-health", MachineID: "box", Cwd: "/tmp/health-sub", Status: proto.StatusIdle, IsSubagent: true},
@@ -39,28 +39,20 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	f.mu.Lock()
 	f.infoTagFails = true
 	f.mu.Unlock()
-	for i := range 2 {
-		ok, outcome, err := s.confirmOutboundTo(ctx, "qa-machine", "qa-plain-1", "box", "stranger-agent", false,
-			"agent_send", "Summarize the findings.", "summary", nil)
-		if err != nil || !ok || outcome != "" {
-			t.Fatalf("attempt %d: timeout in ordinary space got ok=%v outcome=%q err=%v", i+1, ok, outcome, err)
-		}
+	checks := platformtest.OutboundChecks{
+		Confirm: s.confirmOutboundTo, Mutate: s.confirmCrossSpaceMutation, Send: s.toolConversationSend, Action: s.Action,
+		Pending: s.pendingQuestions, TagCalls: f.infoTagCalls, Await: func() (proto.Interaction, bool) { return awaitCard(s) },
+		Kept: func(to, from, text string) bool { return hasRelayFrom(s, to, from, text) },
+		Main: func(t *testing.T, id string) { setSettings(t, s, func(v *Settings) { v.Main = id }) },
 	}
-	if len(s.pendingQuestions()) != 0 {
-		t.Fatalf("timeout in ordinary space raised unexpected card: %+v", s.pendingQuestions())
-	}
+	checks.CheckTagTimeout(t, ctx)
 
 	// 2. Tagged sensitive text handed to own custody descendant -> inside boundary, no card.
 	f.mu.Lock()
 	f.infoTagFails = false
 	f.infoTag = `{"categories":["legal_id"]}`
 	f.mu.Unlock()
-	ok, outcome, err := s.confirmOutboundTo(ctx, "qa-machine", "qa-plain-1", "box", "child-plain", false,
-		"agent_send", "Placeholder ID TEST-0001", "summary", nil)
-	if err != nil || !ok || outcome != "" {
-		t.Fatalf("sensitive text to own custody descendant got ok=%v outcome=%q err=%v", ok, outcome, err)
-	}
-
+	checks.CheckDescendant(t, ctx)
 	if ok, _, err := s.confirmOutbound(ctx, "qa-machine", "qa-main", "task_create", "Local task", "summary", nil); err != nil || !ok {
 		space, known := s.selfSpace(context.Background(), "qa-main")
 		t.Fatalf("local task: allowed=%v err=%v space=%q known=%v", ok, err, space, known)
@@ -68,30 +60,34 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	if err := store.AddInfoCategories(ctx, db.InfoCategoryConversation, "qa-main", []string{"legal_id"}, db.InfoCategoryByUser, ""); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ source, machine, target, tool, text string }{
-		{"qa-main", "", "", "task_create", "Placeholder ID TEST-0001"},
-		{"qa-plain-1", "box", "stranger-agent", "agent_send", "Placeholder ID TEST-0001"},
-		{"qa-health-1", "box", "child-health", "agent_send", "Sleep duration 7h"},
-		{"qa-health-1", "", "", "task_create", "Sleep duration 7h"},
-		{"qa-main", "qa-machine", "qa-health-1", "a2a_send", "Placeholder ID TEST-0001"},
-		{"qa-main", "", "", "message_send", "Placeholder ID TEST-0001"},
-	} {
-		done := make(chan bool, 1)
-		go func() {
-			allowed, _, callErr := s.confirmOutboundTo(ctx, "qa-machine", tc.source, tc.machine, tc.target, false, tc.tool, tc.text, "summary", nil)
-			done <- allowed && callErr == nil
-		}()
-		card, got := awaitCard(s)
-		if !got || !card.OwnerProposal || card.ToolName != tc.tool || card.SessionID != tc.source {
-			t.Fatalf("expected private approval for %+v, got %+v", tc, card)
-		}
-		if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: json.RawMessage(`{"allow":false}`)}); err != nil {
-			t.Fatal(err)
-		}
-		if <-done {
-			t.Fatalf("declined transfer succeeded for %+v", tc)
+	for slug, want := range map[string]TrackPolicy{"confirm": {ConfirmOutbound: true}, "redact": {Redact: true}, "restricted": {DenyMainRead: true}} {
+		if got := s.trackPolicy(ctx, slug); got != want {
+			t.Fatalf("track %s has unexpected policy %+v", slug, got)
 		}
 	}
+	for _, id := range []string{"guest", "guest-source"} {
+		if err := s.guestSet(ctx, "qa-machine", id, []string{"kb_read"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"outward", "outward-source"} {
+		s.originSet(ctx, "qa-machine", id, OriginExtension, "", "")
+	}
+	s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "qa-machine", SessionID: "noted", Space: SpaceHealth}})
+	checks.CheckHandoffs(t, ctx)
+	checks.CheckRelays(t, ctx)
+	checks.CheckOutwardContext(t, withOutwardReader(ctx))
+	t.Run("Just me", func(t *testing.T) {
+		needsRecordingModule(t)
+		for _, id := range []string{"private", "private-source"} {
+			s.justMeSent("qa-machine", id)
+			s.justMeStarted("qa-machine", id, true, false)
+			if !s.justMeNow("qa-machine", id) {
+				t.Fatal("private turn did not start")
+			}
+		}
+		checks.CheckPrivate(t, ctx)
+	})
 }
 
 // G5: A space's task_plan does not revert to waiting for Start on tagging timeout, and supervisor auto-start checks
