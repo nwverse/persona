@@ -46,7 +46,8 @@ const { ResourceRow }=await import('../entry/src/main/ets/models/Wire.ets');
 const { composerModelName, validComposerModelID, SessionComposerModes }=await import('../entry/src/main/ets/models/SessionComposerModes.ets');
 
 test('an expanded pending plan scrolls once and pins only its own current authorized actions', async () => {
-  const cards=readFileSync(new URL('../entry/src/main/ets/components/AssistantCards.ets',import.meta.url),'utf8');
+  const cards=['AssistantCards.ets','AssistantPlanCard.ets'].map(file =>
+    readFileSync(new URL(`../entry/src/main/ets/components/${file}`,import.meta.url),'utf8')).join('\n');
   const names=['pinnedTrayPlan','alignOpenedTrayPlan','activateTray','trayPlanAction','trayHeight'];
   const members=names.map(name=>{
     const match=cards.match(new RegExp('^  (?:private |@Computed get )'+name+'\\([^]*?^  }','m'));

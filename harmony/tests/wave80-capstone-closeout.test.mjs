@@ -512,7 +512,7 @@ test('Wave 80 (W80-R1-F02): startPlan validates confirm_unverified boundary and 
 });
 
 test('Wave 80: AssistantCards governed interactive confirm/undo UI wiring and 4-locale strings', () => {
-  const cardsSrc = readText(path.join(etsRoot, 'components', 'AssistantCards.ets'));
+  const cardsSrc = readText(path.join(etsRoot, 'components', 'AssistantPlanCard.ets'));
   assert.match(cardsSrc, /isOwnerConfirmablePreview/);
   assert.match(cardsSrc, /ownerConfirmModeForRow/);
   assert.match(cardsSrc, /private confirm\(item: Record<string, Object>, index: number\): void/);
@@ -600,7 +600,8 @@ test('Wave 80 (R3-F01): scrollSearchContainers uses cooperative deadline before 
 });
 
 test('Wave 80b: pinned task-tray Start routes through permission-start, ready-only, edits, and confirm_unverified', async () => {
-  const cards = readText(path.join(etsRoot, 'components', 'AssistantCards.ets'));
+  const cards = readText(path.join(etsRoot, 'components', 'AssistantCards.ets')) + '\n' +
+    readText(path.join(etsRoot, 'components', 'AssistantPlanCard.ets'));
   const names = [
     'pinnedTrayPlan',
     'trayPlanAction',
