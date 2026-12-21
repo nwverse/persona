@@ -23,11 +23,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wire_types_ratchet as w  # noqa: E402
 
 GIT_TIMEOUT = 300
+NO_HOOKS = ("-c", "core.hooksPath=" + os.devnull)
 RELEVANT = (".go", w.BASELINE_REL, "scripts/ci/wire_types_ratchet.py", "server/internal/archguard/testdata/contracts.txt")
 
 
 def git(root, *args, check=True):
-    result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, encoding="utf-8", timeout=GIT_TIMEOUT)
+    result = subprocess.run(["git", *NO_HOOKS, "-C", str(root), *args], capture_output=True, encoding="utf-8",
+                            timeout=GIT_TIMEOUT)
     if check and result.returncode != 0:
         raise w.WireTypesError("merge wire types: git {0} failed: {1}".format(" ".join(args), result.stderr.strip()))
     return result
@@ -46,7 +48,7 @@ def check(root, base, head, counter=w.run_counter_in, out=print):
     # Resolve refs in the calling checkout before HEAD changes meaning in the merge worktree.
     base = git(root, "rev-parse", "--verify", "--end-of-options", base + "^{commit}").stdout.strip()
     head = git(root, "rev-parse", "--verify", "--end-of-options", head + "^{commit}").stdout.strip()
-    changed = git(root, "diff", "--name-only", base + "..." + head).stdout.split()
+    changed = [p for p in git(root, "diff", "--name-only", "-z", base + "..." + head).stdout.split("\0") if p]
     if not relevant(changed):
         out("merge wire types: the PR changes no Go file or wire types baseline; not counted")
         return []
@@ -57,8 +59,10 @@ def check(root, base, head, counter=w.run_counter_in, out=print):
         tree = Path(temp) / "tree"
         git(root, "worktree", "add", "-q", "--detach", str(tree), base)
         try:
-            merged = git(tree, "-c", "user.name=merge-pr", "-c", "user.email=merge-pr@example.com", "merge", "-q",
-                         "--no-edit", head, check=False)
+            merged = git(tree, "-c", "user.name=merge-pr", "-c", "user.email=merge-pr@example.com",
+                         "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false",
+                         "-c", "merge.verifySignatures=false", "merge", "-q", "--no-edit", "--no-verify",
+                         "--no-gpg-sign", head, check=False)
             if merged.returncode != 0:
                 return ["merge wire types: the PR does not merge cleanly onto the base; merge origin/main into it first"]
             if not (tree / w.BASELINE_REL).is_file():

@@ -291,8 +291,10 @@ def check(root, base, head, runner=run_ratchet, trusted=run_trusted, out=print):
         tree = Path(temp) / "tree"
         git(root, "worktree", "add", "-q", "--detach", str(tree), base)
         try:
-            merged = git(tree, "-c", "user.name=merge-pr", "-c", "user.email=merge-pr@example.com", "merge", "-q",
-                         "--no-edit", "--no-verify", head, check=False)
+            merged = git(tree, "-c", "user.name=merge-pr", "-c", "user.email=merge-pr@example.com",
+                         "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false",
+                         "-c", "merge.verifySignatures=false", "merge", "-q", "--no-edit", "--no-verify",
+                         "--no-gpg-sign", head, check=False)
             if merged.returncode != 0:
                 return ["merge assistant root: the PR does not merge cleanly onto the base; merge origin/main into it first"]
             merge = git(tree, "rev-parse", "HEAD").stdout.strip()
