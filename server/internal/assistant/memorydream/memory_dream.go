@@ -51,6 +51,9 @@ type Binding struct {
 	// filtering is reused, not re-implemented.
 	supervision    supervisionstore.Directory
 	hasSupervision bool
+	// leaderMachine resolves a seat whose projection machine_id is empty through the root's authoritative
+	// conversation-machine lookup (the same directionMachine chain the root mapping used before sinking).
+	leaderMachine func(context.Context, string) string
 }
 
 // NewBinding is the binding of settings that name machine and main, with memory dreaming on or off; confirm
@@ -59,11 +62,13 @@ func NewBinding(machine, main string, dreaming bool, confirm func(context.Contex
 	return Binding{machine: machine, main: main, dreaming: dreaming, confirm: confirm}
 }
 
-// WithLeaderSources attaches the shared supervised directory used by the opt-in leader pass. The pass itself reads
-// the switch from the component store; attaching sources never enables anything.
-func (b Binding) WithLeaderSources(dir supervisionstore.Directory) Binding {
+// WithLeaderSources attaches the shared supervised directory used by the opt-in leader pass and the root's
+// authoritative machine lookup for seats whose projection omits machine_id. The pass itself reads the switch from
+// the component store; attaching sources never enables anything.
+func (b Binding) WithLeaderSources(dir supervisionstore.Directory, resolveMachine func(context.Context, string) string) Binding {
 	b.supervision = dir
 	b.hasSupervision = true
+	b.leaderMachine = resolveMachine
 	return b
 }
 
@@ -168,8 +173,8 @@ func (c *Component) memoryDreamLeaders(ctx context.Context, b Binding, machine, 
 	// Resolve reachability through the Host's device lookup; cwd for the sink is the assistant cwd already used
 	// by the main pass, so leader candidates only need the machine/online facts here.
 	for i := range targets {
-		if dev, ok := c.host.Device(ctx, targets[i].Machine); ok {
-			targets[i].Online = dev.Online || dev.Reachable
+		if dev, ok := c.host.Device(ctx, targets[i].machine); ok {
+			targets[i].online = dev.Online || dev.Reachable
 		}
 	}
 	leaders := selectDreamLeaders(targets, b.main, machine,
@@ -179,8 +184,8 @@ func (c *Component) memoryDreamLeaders(ctx context.Context, b Binding, machine, 
 			return
 		}
 		p := preferencesWithEvidenceGate(st, dreamHost{c, b}).
-			WithProgressKey(LeaderProgressKey(leader.Session))
-		p.Run(ctx, machine, leader.Session, cwd, c.host.ManagerID())
+			WithProgressKey(LeaderProgressKey(leader.session))
+		p.Run(ctx, machine, leader.session, cwd, c.host.ManagerID())
 	}
 }
 
@@ -199,19 +204,19 @@ func checkpointKeyForRun(run Run, main string) string {
 // main chat, hosted on the assistant's confirmed machine, online and not busy. Same-machine leaders share the
 // assistant's single dreaming.md sink and local node memory RPC; remote leaders are deferred to a later multi-machine
 // scope. Order is the host's stable listing order.
-func selectDreamLeaders(leaders []DreamLeaderTarget, main, machine string, sameMachine func(string, string) bool, busy func(string) bool) []DreamLeaderTarget {
-	out := make([]DreamLeaderTarget, 0, maxLeaderDreamPasses)
+func selectDreamLeaders(leaders []dreamLeaderTarget, main, machine string, sameMachine func(string, string) bool, busy func(string) bool) []dreamLeaderTarget {
+	out := make([]dreamLeaderTarget, 0, maxLeaderDreamPasses)
 	for _, leader := range leaders {
 		if len(out) >= maxLeaderDreamPasses {
 			break
 		}
-		if leader.Session == "" || leader.Session == main {
+		if leader.session == "" || leader.session == main {
 			continue
 		}
-		if leader.Machine == "" || !sameMachine(leader.Machine, machine) || !leader.Online {
+		if leader.machine == "" || !sameMachine(leader.machine, machine) || !leader.online {
 			continue
 		}
-		if busy(leader.Session) {
+		if busy(leader.session) {
 			continue
 		}
 		out = append(out, leader)

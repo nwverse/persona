@@ -24,12 +24,13 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// DreamLeaderTarget is one active direction-leader conversation that may feed the leader dream pass.
-type DreamLeaderTarget struct {
-	Machine string
-	Session string
-	Cwd     string
-	Online  bool
+// dreamLeaderTarget is one active direction-leader conversation that may feed the leader dream pass. It stays
+// unexported with unexported fields: the whole leader-selection flow is internal to this component and the root only
+// supplies the shared supervision directory, so no exported application record is introduced.
+type dreamLeaderTarget struct {
+	machine string
+	session string
+	online  bool
 }
 
 // Host is what the memory dreaming takes from the rest of the assistant: the platform's base and its routes, and what

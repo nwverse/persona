@@ -25,32 +25,37 @@ func leadersEnabled(ctx context.Context, store Store) bool {
 	return on
 }
 
-// LeaderTargetsFromSeats maps active supervision seats to dream candidates using the same scope rules the root used
-// before the mapping moved into the component: only active direction seats, excluding the main chat, space
-// supervisors and outside directions. The seats come from the root's own supervisionstore.Directory, which already
-// applies the restricted-origin safety filter at load time, so this does not re-implement that filtering.
-func LeaderTargetsFromSeats(seats []supervisionstore.Record, main, assistantMachine string) []DreamLeaderTarget {
-	out := make([]DreamLeaderTarget, 0, len(seats))
+// leaderTargetsFromSeats maps active supervision seats to internal dream candidates using the same scope and machine
+// rules the root used before the mapping moved into the component: only active direction seats, excluding the main
+// chat, space supervisors and outside directions; an empty projection machine_id is resolved through the root's
+// authoritative conversation-machine lookup before falling back to the binding machine. The seats come from the
+// root's own supervisionstore.Directory, which already applies the restricted-origin safety filter at load time, so
+// this does not re-implement that filtering.
+func leaderTargetsFromSeats(ctx context.Context, seats []supervisionstore.Record, b Binding) []dreamLeaderTarget {
+	out := make([]dreamLeaderTarget, 0, len(seats))
 	for _, seat := range seats {
-		if seat.ID == "" || seat.ID == main || !seat.IsDirection() || len(seat.Outside) > 0 {
+		if seat.ID == "" || seat.ID == b.main || !seat.IsDirection() || len(seat.Outside) > 0 {
 			continue
 		}
 		host := seat.MachineID
-		if host == "" {
-			host = assistantMachine
+		if host == "" && b.leaderMachine != nil {
+			host = b.leaderMachine(ctx, seat.ID)
 		}
-		out = append(out, DreamLeaderTarget{Machine: host, Session: seat.ID})
+		if host == "" {
+			host = b.machine
+		}
+		out = append(out, dreamLeaderTarget{machine: host, session: seat.ID})
 	}
 	return out
 }
 
 // leaderTargets reads active seats through the shared supervised directory and maps them in the component. The
 // directory is the same value the root constructs with its restricted-origin closure; no second safety filter is
-// written here. Online/cwd are resolved by the caller through Host, which already exposes Device/SpaceCwd.
-func leaderTargets(ctx context.Context, dir supervisionstore.Directory, b Binding) []DreamLeaderTarget {
+// written here.
+func leaderTargets(ctx context.Context, dir supervisionstore.Directory, b Binding) []dreamLeaderTarget {
 	seats, err := dir.ActiveSupervisors(ctx)
 	if err != nil {
 		return nil
 	}
-	return LeaderTargetsFromSeats(seats, b.main, b.machine)
+	return leaderTargetsFromSeats(ctx, seats, b)
 }

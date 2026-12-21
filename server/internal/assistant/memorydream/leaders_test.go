@@ -58,21 +58,21 @@ func TestSelectDreamLeadersFiltersAndCaps(t *testing.T) {
 	same := func(a, b string) bool { return a == b }
 	busy := map[string]bool{"busy": true}
 	isBusy := func(s string) bool { return busy[s] }
-	in := []DreamLeaderTarget{
-		{Machine: "mac", Session: "online-a", Online: true},
-		{Machine: "mac", Session: "online-b", Online: true},
-		{Machine: "mac", Session: "online-c", Online: true}, // capped
-		{Machine: "mac", Session: "main", Online: true},     // excluded: main
-		{Machine: "mac", Session: "offline", Online: false}, // excluded
-		{Machine: "other", Session: "remote", Online: true}, // excluded: different machine
-		{Machine: "mac", Session: "busy", Online: true},     // excluded: busy
-		{Machine: "", Session: "no-machine", Online: true},  // excluded
+	in := []dreamLeaderTarget{
+		{machine: "mac", session: "online-a", online: true},
+		{machine: "mac", session: "online-b", online: true},
+		{machine: "mac", session: "online-c", online: true}, // capped
+		{machine: "mac", session: "main", online: true},     // excluded: main
+		{machine: "mac", session: "offline", online: false}, // excluded
+		{machine: "other", session: "remote", online: true}, // excluded: different machine
+		{machine: "mac", session: "busy", online: true},     // excluded: busy
+		{machine: "", session: "no-machine", online: true},  // excluded
 	}
 	got := selectDreamLeaders(in, "main", "mac", same, isBusy)
 	if len(got) != maxLeaderDreamPasses {
 		t.Fatalf("selected %d leaders, want cap %d: %+v", len(got), maxLeaderDreamPasses, got)
 	}
-	if got[0].Session != "online-a" || got[1].Session != "online-b" {
+	if got[0].session != "online-a" || got[1].session != "online-b" {
 		t.Fatalf("unexpected selection order: %+v", got)
 	}
 }
@@ -110,12 +110,45 @@ func TestLeadersSwitchDefaultsOff(t *testing.T) {
 	}
 }
 
+// legacyRootSeatMapping is the exact pre-sink root mapping (memorydream_wire.go at the commit before the logic moved
+// into this package), reduced to the seat→machine decision. It is the parity oracle: leaderTargetsFromSeats must
+// enumerate the same ids and machines for the same directory records.
+func legacyRootSeatMapping(seats []supervisionstore.Record, main, assistantMachine string, directionMachine func(context.Context, string) string) []dreamLeaderTarget {
+	out := make([]dreamLeaderTarget, 0, len(seats))
+	for _, seat := range seats {
+		if seat.ID == "" || seat.ID == main || !seat.IsDirection() || len(seat.Outside) > 0 {
+			continue
+		}
+		machine := seat.MachineID
+		if machine == "" {
+			machine = directionMachine(context.Background(), seat.ID)
+		}
+		if machine == "" {
+			machine = assistantMachine
+		}
+		out = append(out, dreamLeaderTarget{machine: machine, session: seat.ID})
+	}
+	return out
+}
+
 // TestLeaderTargetsFromSeatsMatchesRootFiltering is the parity/negative-case check the task requires: the component
 // mapping must admit exactly the direction seats the root used to admit and reject every seat that the shared
 // supervised directory / scope rules exclude (main chat, space supervisor, outside direction, empty id). The safety
 // filtering itself stays inside supervisionstore (the root constructs one Directory with its restricted closure);
-// here we assert the scope mapping on the records that directory returns.
+// here we assert the scope and machine mapping on the records that directory returns, against the literal old root
+// mapping as an oracle.
 func TestLeaderTargetsFromSeatsMatchesRootFiltering(t *testing.T) {
+	resolve := func(_ context.Context, id string) string {
+		switch id {
+		case "dir-resolved":
+			return "resolved-host"
+		case "dir-c", "dir-empty":
+			return ""
+		default:
+			t.Fatalf("unexpected authoritative lookup for %q", id)
+			return ""
+		}
+	}
 	seats := []supervisionstore.Record{
 		{ID: "dir-a", Scope: "direction", MachineID: "mac"},
 		{ID: "dir-b", Scope: "direction", MachineID: "mac"},
@@ -123,15 +156,30 @@ func TestLeaderTargetsFromSeatsMatchesRootFiltering(t *testing.T) {
 		{ID: "space-1", Scope: "space", MachineID: "mac"},                                       // excluded: space supervisor
 		{ID: "outside-1", Scope: "direction", MachineID: "mac", Outside: json.RawMessage(`{}`)}, // excluded: outside
 		{ID: "", Scope: "direction", MachineID: "mac"},                                          // excluded: empty id
-		{ID: "dir-c", Scope: "direction"},                                                       // host falls back to assistant machine
+		{ID: "dir-c", Scope: "direction"},                                                       // empty projection: resolver returns "" → assistant machine
+		{ID: "dir-resolved", Scope: "direction"},                                                // empty projection: authoritative lookup wins
+		{ID: "dir-empty", Scope: "direction"},                                                   // empty projection + empty lookup → assistant machine
 	}
-	got := LeaderTargetsFromSeats(seats, "main", "mac")
-	if len(got) != 3 {
-		t.Fatalf("targets = %+v, want dir-a/dir-b/dir-c only", got)
+	b := Binding{main: "main", machine: "mac", leaderMachine: resolve}
+	got := leaderTargetsFromSeats(context.Background(), seats, b)
+	want := legacyRootSeatMapping(seats, "main", "mac", resolve)
+	if len(got) != len(want) {
+		t.Fatalf("component mapped %d targets %+v, oracle %d %+v", len(got), got, len(want), want)
 	}
-	want := map[string]string{"dir-a": "mac", "dir-b": "mac", "dir-c": "mac"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("parity mismatch at %d: component %+v, legacy root %+v", i, got[i], want[i])
+		}
+	}
+	wantMachines := map[string]string{
+		"dir-a": "mac", "dir-b": "mac", "dir-c": "mac",
+		"dir-resolved": "resolved-host", "dir-empty": "mac",
+	}
+	if len(got) != len(wantMachines) {
+		t.Fatalf("targets = %+v, want exactly %v", got, wantMachines)
+	}
 	for _, target := range got {
-		if want[target.Session] != target.Machine {
+		if wantMachines[target.session] != target.machine {
 			t.Fatalf("target %+v has unexpected machine", target)
 		}
 	}
