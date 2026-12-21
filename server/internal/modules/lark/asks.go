@@ -83,6 +83,7 @@ func (s core) interactionEnded(ix proto.Interaction) bool {
 }
 
 // postInteractionCard posts ix's card once, unless it ended meanwhile.
+// It returns botPostTo's send error unchanged so callers can distinguish pre-send refusals.
 func (s core) postInteractionCard(ctx context.Context, ix proto.Interaction) error {
 	if s.interactionEnded(ix) { // ended while this looked at the bot: not asked (the core's record before the chat, never in it)
 		return nil
