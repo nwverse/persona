@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/codex/focusbox"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
 
 	"golang.org/x/sys/windows"
 
@@ -407,82 +408,51 @@ func TestWindowsQueueWithoutFollower(t *testing.T) {
 	}
 }
 
-func TestFocusLabGate(t *testing.T) {
-	if !focusbox.Available {
-		t.Skip("requires focuslab")
-	}
-	for _, kind := range []string{"loaded", "unloaded", "absent"} {
-		t.Run(kind, func(t *testing.T) {
-			n, s, bus, id, other := setupPrivateChat(t, kind)
-			if r, err := request(t, n, "session.focus", map[string]any{"session_id": other, "action": "status"}); err != nil || r["bound"] != false {
-				t.Fatal(r, err)
-			}
-			if _, err := request(t, n, "session.focus", map[string]any{"session_id": other, "action": "hold", "id": "x", "text": "wrong", "revision": "0"}); err == nil {
-				t.Fatal("wrong chat")
-			}
-			p := map[string]any{"session_id": id, "client_msg_id": "m", "owner_input": true, "text": "private"}
-			for i := 0; i < 2; i++ {
-				r, e := request(t, n, "session.send", p)
-				if e != nil || r["focus_state"] != "held" || r["queued"] != false || r["waits_on_computer"] != true {
-					t.Fatal(r, e)
-				}
-			}
-			for field, value := range map[string]any{
-				"content_taint":       map[string]any{"source_class": "web"},
-				"clear_content_taint": true,
-			} {
-				p[field] = value
-				if _, e := request(t, n, "session.send", p); e == nil {
-					t.Fatal("unsupported provenance", field)
-				}
-				delete(p, field)
-			}
-			for _, field := range []string{"steer", "owner_input", "text", "client_msg_id"} {
-				v := p[field]
-				p[field] = map[string]any{"steer": true, "owner_input": false, "text": "different", "client_msg_id": ""}[field]
-				if _, e := request(t, n, "session.send", p); e == nil {
-					t.Fatal(field)
-				}
-				if v == nil {
-					delete(p, field)
-				} else {
-					p[field] = v
-				}
-			}
-			b, e := s.Read()
-			if e != nil || len(b.Rows) != 1 || len(bus.turns) != 0 || len(bus.stops) != 0 || len(bus.asked) != 0 {
-				t.Fatal("privacy leak", e)
-			}
-			if st, e := s.Act("m", "cancel", nil); e != nil || st != "cancelled" {
-				t.Fatal(st, e)
-			}
-			if _, e := request(t, n, "session.send", p); e == nil {
-				t.Fatal("cancelled ID reused")
-			}
-			p["client_msg_id"] = "new"
-			p["OWNER_INPUT"] = true
-			if _, e := request(t, n, "session.send", p); e == nil {
-				t.Fatal("ambiguous owner")
-			}
-			n.applySessionContentTaint(id, &proto.ContentTaint{SourceClass: proto.TaintSourceWeb}, false)
-			if !n.hasSessionContentTaint(id) {
-				t.Fatal("missing session provenance fixture")
-			}
-			b, e = s.Read()
-			if e != nil {
-				t.Fatal(e)
-			}
-			_, e = request(t, n, "session.focus", map[string]any{"session_id": id, "action": "hold", "text": "private", "id": "next", "revision": fmt.Sprint(b.Revision)})
-			if e == nil {
-				t.Fatal("marked session accepted a private hold")
-			}
-			after, e := s.Read()
-			if e != nil || b.Revision != after.Revision || !n.hasSessionContentTaint(id) {
-				t.Fatal("provenance or state changed")
-			}
+// useCodexPipe points the App bus at name for the test (and forgets whether the last one was up). The App is never
+// asked to open a thread either: codex:// would reach the user's App.
+func useCodexPipe(t *testing.T, name string) {
+	t.Helper()
+	old, open := codexDesktopPipe, openCodexThread
+	codexDesktopPipe = name
+	openCodexThread = func(string) error { return fmt.Errorf("tests do not open codex:// links") }
+	resetCodexPipeSeen()
+	t.Cleanup(func() { codexDesktopPipe, openCodexThread = old, open; resetCodexPipeSeen() })
+}
 
-		})
-	}
+func listenFakeCodexBus(t *testing.T) (string, net.Listener) {
+	return codexapptest.ListenBus(t, useCodexPipe)
+}
+
+// noFakeCodexBus: the App bus is a pipe nobody serves.
+func noFakeCodexBus(t *testing.T) { useCodexPipe(t, codexapptest.PipeName()) }
+
+func TestFocusLabGate(t *testing.T) {
+	codexapptest.CheckPrivateGate(t, newUUID, func(t *testing.T, kind, id, other string) codexapptest.PrivateGate {
+		owner := "other"
+		if kind == "loaded" {
+			owner = id
+		}
+		home, bus := startFakeCodexBus(t, owner)
+		if kind == "absent" {
+			noFakeCodexBus(t)
+		}
+		openCodexThread = func(string) error { t.Fatal("unexpected wake"); return nil }
+		old := codexDesktopQueueCLI
+		t.Cleanup(func() { codexDesktopQueueCLI = old })
+		codexDesktopQueueCLI = func(string) string { t.Fatal("automatic queue fallback"); return "" }
+		path := writeCodexAppRollout(t, home, id, codexAppClient, t.TempDir())
+		n, _ := testNode(t)
+		n.codices = newCodexRegistry()
+		n.codices.threads[id] = codexSource{home, id, path}
+
+		n.codices.threads[other] = codexSource{home, other, writeCodexAppRollout(t, home, other, codexAppClient, t.TempDir())}
+		return codexapptest.PrivateGate{
+			Home: home, Send: func(method string, p map[string]any) (map[string]any, error) { return request(t, n, method, p) },
+			Quiet:  func() bool { return len(bus.turns) == 0 && len(bus.stops) == 0 && len(bus.asked) == 0 },
+			Mark:   func() { n.applySessionContentTaint(id, &proto.ContentTaint{SourceClass: proto.TaintSourceWeb}, false) },
+			Marked: func() bool { return n.hasSessionContentTaint(id) },
+		}
+	})
 }
 func TestFocusLabDefaultPipe(t *testing.T) {
 	if !focusbox.Available {
@@ -505,69 +475,30 @@ func TestFocusLabDefaultPipe(t *testing.T) {
 		t.Fatal("identity changed")
 	}
 }
+
 func TestFocusLabNative(t *testing.T) {
-	if !focusbox.Available {
-		t.Skip("requires focuslab")
-	}
-	n, st, target, mid, cli, ctx := setupPrivateQueue(t)
-	id, home := target.Thread, target.Home
-	base := filepath.Dir(home)
-	p := map[string]any{"session_id": id, "client_msg_id": mid, "owner_input": true, "text": "lab only"}
-	if r, err := request(t, n, "session.send", p); err != nil || r["focus_state"] != "held" {
-		t.Fatal("hold", r, err)
-	}
-	var counts []struct{ N int }
-	if err := querySQLite(ctx, filepath.Join(home, "queue_1.sqlite"), "SELECT count(*) AS n FROM queued_items", &counts); err != nil || len(counts) != 1 || counts[0].N != 0 {
-		t.Fatal("premature submission", err)
-	}
-	control := func(action string) map[string]any {
-		b, err := st.Read()
-		if err != nil {
-			t.Fatal(err)
-		}
-		r, err := request(t, n, "session.focus", map[string]any{"session_id": id, "action": action, "revision": fmt.Sprint(b.Revision), "id": mid})
-		if err != nil || r["session"] != id {
-			t.Fatal(action, r, err)
-		}
-		return r
-	}
-	for _, action := range []string{"status", "release-once", "check"} {
-		r := control(action)
-		expected := "queued"
-		if action == "status" {
-			expected = "held"
-		}
-		row := r["rows"].([]any)[0].(map[string]any)
-		if row["state"] != expected || len(row) != 2 {
-			t.Fatal(action, row)
-		}
-	}
-	if _, e := request(t, n, "session.focus", map[string]any{"session_id": id, "action": "release-once", "id": mid, "revision": control("status")["revision"]}); e == nil {
-		t.Fatal("duplicate release")
-	}
-	// No real consumer: remove the synthetic item, history is tested independently.
-	s, e := startCodexStdio(ctx, cli, home, base)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer s.close()
-	var page struct {
-		Data []struct{ ID, ClientUserMessageID string }
-	}
-	if e = s.call(ctx, "thread/queue/list", map[string]any{"threadId": id}, &page); e != nil || len(page.Data) != 1 || page.Data[0].ClientUserMessageID != mid {
-		t.Fatal("queue count or identity", e)
-	}
-	if e = s.call(ctx, "thread/queue/delete", map[string]any{"threadId": id, "queuedSubmissionId": page.Data[0].ID}, nil); e != nil {
-		t.Fatal(e)
-	}
-	tx := focusbox.NewNative(ctx, s.call, n.privateChat(id))
-	if state, e := st.Act(mid, "check", tx); e != nil || state != "unknown" {
-		t.Fatal(state, e)
-	}
-	if _, e = st.Act(mid, "release-once", tx); e == nil {
-		t.Fatal("replayed unknown")
-	}
-	if _, e = request(t, n, "session.send", p); e == nil || !maybeDelivered(e) {
-		t.Fatal("unknown replay not surfaced", e)
-	}
+	codexapptest.CheckPrivateNative(t, newUUID, rolloutUUID, querySQLite, maybeDelivered,
+		func(ctx context.Context, cli, home, base string) (focusbox.Call, func()) {
+			s, err := startCodexStdio(ctx, cli, home, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return s.call, func() { s.close() }
+		}, func(home, cli string) {
+			noFakeCodexBus(t)
+			openCodexThread = func(string) error { t.Fatal("URI invoked"); return nil }
+			old := codexDesktopQueueCLI
+			t.Cleanup(func() { codexDesktopQueueCLI = old })
+			codexDesktopQueueCLI = func(h string) string {
+				if h == home {
+					return cli
+				}
+				return ""
+			}
+		}, func(home, id string) (codexapptest.PrivateRequest, focusbox.Client) {
+			n, _ := testNode(t)
+			n.codices = newCodexRegistry()
+			n.codices.threads[id] = codexSource{home, id, rolloutPath(home, id)}
+			return func(method string, p map[string]any) (map[string]any, error) { return request(t, n, method, p) }, n.privateChat(id)
+		})
 }

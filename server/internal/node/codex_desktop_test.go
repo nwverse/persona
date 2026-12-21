@@ -4,10 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/codex/focusbox"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -348,4 +351,60 @@ func TestPrivateOutboxDisabled(t *testing.T) {
 	if _, err := request(t, n, "session.focus", map[string]any{"session_id": "s", "action": "status"}); err == nil {
 		t.Fatal("unsupported control reported success")
 	}
+}
+
+// fakeCodexBus plays the Codex App's IPC bus: it answers initialize, asks the new client a discovery question (as the
+// App does for other clients' requests), and has one window owning `owned`.
+type fakeCodexBus struct {
+	owned  string
+	opened atomic.Bool // the App was asked to open `later`: from then on it owns it too
+	later  string
+	turns  chan map[string]any
+	stops  chan map[string]any // interrupt requests the owning window took
+	asked  chan bool           // the client answered the bus's discovery question
+
+	// The owning window's thread settings (codex_desktop_effort.go): the updates it took, the effort it reads back,
+	// and how it answers an update (an error, not applied, applied but read back unchanged).
+	settings   chan map[string]any
+	mu         sync.Mutex
+	model      string
+	effort     *string
+	refuse     string
+	notApplied bool
+	unchanged  bool
+}
+
+// holds: the window owns the request's thread.
+func (b *fakeCodexBus) holds(params map[string]any) bool {
+	return params["conversationId"] == b.owned || b.opened.Load() && params["conversationId"] == b.later
+}
+
+func startFakeCodexBus(t *testing.T, owned string) (home string, bus *fakeCodexBus) {
+	t.Helper()
+	home, l := listenFakeCodexBus(t)
+	bus = &fakeCodexBus{owned: owned, turns: make(chan map[string]any, 1), stops: make(chan map[string]any, 1), asked: make(chan bool, 1), settings: make(chan map[string]any, 4)}
+	codexapptest.ServeBus(t, home, l, codexapptest.Bus{Owned: owned, Holds: bus.holds, Turns: bus.turns, Stops: bus.stops, Asked: bus.asked, Settings: bus.settings, Update: bus.update, Read: bus.read})
+	return home, bus
+}
+
+func (b *fakeCodexBus) update(params map[string]any) (string, bool) {
+	b.mu.Lock()
+	refuse, applied := b.refuse, !b.notApplied
+	ts, _ := params["threadSettings"].(map[string]any)
+	if refuse == "" && applied && !b.unchanged {
+		if mod, _ := ts["model"].(string); mod != "" {
+			b.model = mod
+		}
+		if e, _ := ts["effort"].(string); e != "" {
+			b.effort = &e
+		}
+	}
+	b.mu.Unlock()
+	return refuse, applied
+}
+
+func (b *fakeCodexBus) read() (string, *string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.model, b.effort
 }

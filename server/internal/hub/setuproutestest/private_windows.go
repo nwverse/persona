@@ -1,11 +1,10 @@
-//go:build focuslab && windows
-
-package hub
+package setuproutestest
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,7 +26,9 @@ func (q *simulatedQueue) Add(_ focusbox.Target, m focusbox.Message) error {
 	return nil
 }
 
-func newPrivateLoopback(t *testing.T) (*simulatedQueue, func(), func(string, string, bool) focusbox.View) {
+type SessionHandler func(func(context.Context, string, json.RawMessage) (any, error)) http.Handler
+
+func newPrivateLoopback(t *testing.T, handle SessionHandler) (*simulatedQueue, func(), func(string, string, bool) focusbox.View) {
 	t.Helper()
 	dir := t.TempDir()
 	target := focusbox.Target{Session: "s1", Thread: "one", Home: dir}
@@ -38,7 +39,7 @@ func newPrivateLoopback(t *testing.T) (*simulatedQueue, func(), func(string, str
 	q := &simulatedQueue{}
 
 	start := func() *httptest.Server {
-		h := sessionTestHub(t, func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		mux := handle(func(_ context.Context, method string, params json.RawMessage) (any, error) {
 
 			var cmd focusbox.Command
 			var ids struct {
@@ -49,15 +50,7 @@ func newPrivateLoopback(t *testing.T) (*simulatedQueue, func(), func(string, str
 			}
 			return store.Control(target, cmd, func(b focusbox.Box, id, action string) error { _, e := store.Manual(b, id, action, q); return e })
 		})
-		mux := http.NewServeMux()
-		h.sessionRoutes(mux)
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("X-Test-Role") == "" {
-				http.Error(w, "missing", 401)
-				return
-			}
-			mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{ID: "dev", Role: r.Header.Get("X-Test-Role")})))
-		}))
+		return httptest.NewServer(mux)
 	}
 	server := start()
 	t.Cleanup(func() { server.Close() })
@@ -82,4 +75,57 @@ func newPrivateLoopback(t *testing.T) (*simulatedQueue, func(), func(string, str
 		return v
 	}
 	return q, func() { server.Close(); server = start() }, post
+}
+func CheckPrivateLoopback(t *testing.T, roleFull string, handle SessionHandler) {
+	if !focusbox.Available {
+		t.Skip("requires focuslab")
+	}
+	q, restart, post := newPrivateLoopback(t, handle)
+	status := `{"action":"status"}`
+	v := post(roleFull, status, true)
+	run := func(action, id string, ok bool) {
+		body := map[string]string{"action": action, "revision": v.Revision}
+		if id != "" {
+			body["id"] = id
+		}
+		if action == "hold" {
+			body["text"] = "sensitive"
+		}
+		payload, _ := json.Marshal(body)
+		next := post(roleFull, string(payload), ok)
+		if ok {
+			v = next
+		}
+	}
+	run("disable", "", true)
+	if v.Enabled {
+		t.Fatal("still enabled")
+	}
+	run("hold", "x", false)
+	run("enable", "", true)
+	run("hold", "m", true)
+	old := fmt.Sprintf(`{"action":"release-once","id":"m","revision":"%s"}`, v.Revision)
+	run("hold", "lost", true)
+	post(roleFull, old, false)
+	run("disable", "", false)
+	run("release-once", "lost", false)
+	run("cancel", "m", true)
+	restart()
+	v = post(roleFull, status, true)
+	if len(v.Rows) != 2 || v.Rows[0].State != "cancelled" || v.Rows[1].State != "held" {
+		t.Fatal(v)
+	}
+	run("release-once", "lost", false)
+	restart()
+	v = post(roleFull, status, true)
+	if v.Rows[1].State != "unknown" {
+		t.Fatal(v)
+	}
+	run("release-once", "lost", false)
+	run("check", "lost", true)
+	run("cancel", "lost", false)
+	run("disable", "", false)
+	if q.calls.Load() != 1 || v.Rows[1].State != "unknown" {
+		t.Fatal("replayed")
+	}
 }
