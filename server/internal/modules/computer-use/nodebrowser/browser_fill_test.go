@@ -9,6 +9,7 @@ import (
 	"os"
 	osexec "os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -531,7 +532,7 @@ func TestBrowserFillStopRejectsQueuedRequestBehindInFlightFill(t *testing.T) {
 			f.mu.Unlock()
 			t.Fatal("browserFill.stop() did not close listener promptly")
 		}
-		time.Sleep(5 * time.Millisecond)
+		runtime.Gosched()
 	}
 
 	// Values must remain intact while the simulated in-flight fill holds f.mu.
