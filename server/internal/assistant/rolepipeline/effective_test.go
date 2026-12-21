@@ -1,6 +1,7 @@
 package rolepipeline
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -40,11 +41,11 @@ func TestEffectiveStateNeverFabricatesAPass(t *testing.T) {
 		t.Fatalf("acceptance: %+v", res)
 	}
 	sum := SummaryOf(p)
-	if p.State != assistantwire.RolePipelineCompleted || sum.Stages[0].Done {
-		t.Fatalf("a blocked stage was marked done: state=%s stages=%+v", p.State, sum.Stages)
+	if p.State != assistantwire.RolePipelineCancelled || p.ClosedReason != assistantwire.RolePipelineClosedTaskAccepted || sum.Stages[0].Done {
+		t.Fatalf("a blocked stage was marked done or completed: state=%s reason=%s stages=%+v", p.State, p.ClosedReason, sum.Stages)
 	}
-	if sum.EffectiveState != assistantwire.RolePipelineEffectiveStateCompleted {
-		t.Fatalf("effective = %s", sum.EffectiveState)
+	if FinalPassed(p) || sum.EffectiveState != assistantwire.RolePipelineEffectiveStateClosed {
+		t.Fatalf("unpassed acceptance: passed=%v effective=%s", FinalPassed(p), sum.EffectiveState)
 	}
 	if raw := testPipeline(t, 2); func() bool { raw.Current = 1; return SummaryOf(raw).Stages[0].Done }() {
 		t.Fatal("a stage without an accepted done receipt was projected done")
@@ -63,8 +64,8 @@ func TestEffectiveStateNeverFabricatesAPass(t *testing.T) {
 		t.Fatalf("pending acceptance: %+v", res)
 	}
 	if sum := SummaryOf(p); sum.State != assistantwire.RolePipelineCompleted || !sum.Stages[2].Done ||
-		sum.EffectiveState != assistantwire.RolePipelineEffectiveStateCompleted {
-		t.Fatalf("completed summary = %+v", sum)
+		!FinalPassed(p) || sum.EffectiveState != assistantwire.RolePipelineEffectiveStateCompleted {
+		t.Fatalf("completed summary = %+v passed=%v", sum, FinalPassed(p))
 	}
 }
 
@@ -111,27 +112,46 @@ func TestEffectiveStateFusesTasksAndBoundSessions(t *testing.T) {
 func TestCloseForTaskAndTaskReviewSettleActivePipelines(t *testing.T) {
 	now := time.Now()
 	p := testPipeline(t, 2)
-	progressToReview(t, p, now)
+	head := progressToReview(t, p, now)
 	p.PersonalTurn = &assistantwire.RolePersonalTurn{}
-	if res := SyncTaskReviewDetailed(p, TaskReviewParked, "", now); !res.Changed || res.Dispatch || res.Rerouted {
-		t.Fatalf("parked = %+v", res)
+	before := Clone(p)
+	if res := SyncTaskReviewDetailed(p, TaskReviewParked, "", now); res.Changed || res.Dispatch || res.Rerouted {
+		t.Fatalf("parked changed the pipeline = %+v", res)
 	}
-	if p.State != assistantwire.RolePipelineCancelled || p.ClosedReason != assistantwire.RolePipelineClosedTaskWaiting ||
-		!p.ClosedAt.Equal(now) || p.PersonalTurn != nil || !p.UpdatedAt.Equal(now) {
-		t.Fatalf("parked document = %+v", p)
+	if p.State != assistantwire.RolePipelineRunning || p.Current != 2 || p.ClosedReason != "" || len(p.Attempts) != len(before.Attempts) {
+		t.Fatalf("parked closed or rewrote the pipeline = %+v", p)
 	}
-	if EffectiveState(p, TaskFacts{Waiting: true}, "") != assistantwire.RolePipelineEffectiveStateTaskWaiting {
-		t.Fatalf("parked effective = %s", EffectiveState(p, TaskFacts{Waiting: true}, ""))
+	if got := EffectiveState(p, TaskFacts{Waiting: true}, ""); got != assistantwire.RolePipelineEffectiveStateTaskWaiting {
+		t.Fatalf("parked effective = %s", got)
 	}
 	sum := SummaryOf(p)
 	if !sum.Stages[0].Done || !sum.Stages[1].Done || sum.Stages[2].Done {
-		t.Fatalf("closing fabricated or dropped done records: %+v", sum.Stages)
+		t.Fatalf("parked projection lost stage receipts: %+v", sum.Stages)
 	}
-	if got := EffectiveState(p, TaskFacts{Done: true}, ""); got != assistantwire.RolePipelineEffectiveStateClosed {
-		t.Fatalf("done after waiting = %s", got)
+	// Parking is temporary: while waiting it reads task_waiting, and once the wait ends the preserved stages can
+	// either continue to a passing review or receive a rework round.
+	if got := EffectiveState(p, TaskFacts{}, ""); got != assistantwire.RolePipelineEffectiveStateRunning {
+		t.Fatalf("unparked effective = %s", got)
 	}
-	if res := SyncTaskReviewDetailed(p, TaskReviewParked, "", now); res.Changed {
-		t.Fatalf("repeated parked changed: %+v", res)
+	if res := SyncTaskReviewDetailed(p, "rework", "rework after unpark", now); !res.Changed || !res.Dispatch || !res.Rerouted ||
+		p.State != assistantwire.RolePipelineStateRework || p.Current != 1 || p.ReworkRounds != 1 {
+		t.Fatalf("rework after unpark = %+v %+v", res, p)
+	}
+	// A pipeline that already passed its final review keeps its passed stage records after acceptance closes it.
+	passed := testPipeline(t, 2)
+	head = progressToReview(t, passed, now)
+	if _, err := Decide(passed, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+		Head: head, Verdict: assistantwire.RoleVerdictPass}, now); err != nil {
+		t.Fatal(err)
+	}
+	if res := SyncTaskReviewDetailed(passed, TaskReviewClosed, "", now); !res.Changed {
+		t.Fatalf("closing passed pipeline = %+v", res)
+	}
+	if sum := SummaryOf(passed); !sum.Stages[0].Done || !sum.Stages[1].Done || !sum.Stages[2].Done || sum.EffectiveState != assistantwire.RolePipelineEffectiveStateClosed {
+		t.Fatalf("closed passed summary = %+v", sum)
+	}
+	if !FinalPassed(passed) {
+		t.Fatal("closing a passed pending_review pipeline lost its final pass")
 	}
 
 	for _, verdict := range []string{TaskReviewClosed, TaskReviewTakenOver, "cancelled"} {
@@ -228,7 +248,7 @@ func TestSyncTaskReviewReroutesActiveReviewStageToWritableProducer(t *testing.T)
 		Head: head, Verdict: assistantwire.RoleVerdictPass}, now); err != nil {
 		t.Fatal(err)
 	}
-	if res := SyncTaskReviewDetailed(pending, "rework", "reopen", now); !res.Changed || !res.Dispatch || res.Rerouted || pending.Current != 1 {
+	if res := SyncTaskReviewDetailed(pending, "rework", "reopen", now); !res.Changed || !res.Dispatch || !res.Rerouted || pending.Current != 1 {
 		t.Fatalf("pending review rework = %+v current=%d", res, pending.Current)
 	}
 
@@ -237,6 +257,56 @@ func TestSyncTaskReviewReroutesActiveReviewStageToWritableProducer(t *testing.T)
 	delivering.Delivery = &assistantwire.RoleStageDelivery{}
 	if res := SyncTaskReviewDetailed(delivering, "rework", "wait", now); res.Changed {
 		t.Fatalf("pending handoff rerouted: %+v", res)
+	}
+}
+
+func TestTaskReviewSyncPreservesEvidenceBudgetAndParallelSeats(t *testing.T) {
+	now := time.Now()
+	p := testPipeline(t, 2)
+	head := progressToReview(t, p, now)
+	longNote := strings.Repeat("x", 500) + " detailed note"
+	checks := []assistantwire.ReviewCheck{
+		{Criterion: "tests", Met: false, Evidence: "regression test missing"},
+		{Criterion: "docs", Met: true, Evidence: "updated"},
+	}
+	res := SyncTaskReviewWithChecks(p, "rework", longNote, checks, now)
+	if !res.Changed || !res.Rerouted || p.Current != 1 {
+		t.Fatalf("evidence reroute = %+v", res)
+	}
+	rw := p.Reworks[0]
+	if rw.Summary != longNote || len(rw.Checks) != 2 || rw.Checks[0].Evidence != "regression test missing" ||
+		!slices.Contains(rw.Findings, "tests: regression test missing") || rw.Head != head {
+		t.Fatalf("structured rework evidence = %+v", rw)
+	}
+	// At the rework limit the pure transition refuses and leaves the document unchanged.
+	full := testPipeline(t, 1)
+	full.ReworkRounds = 1
+	full.Current, full.State = 2, assistantwire.RolePipelineRunning
+	full.StageHeads = []string{"", head, ""}
+	full.Attempts = append(full.Attempts, assistantwire.RolePipelineAttempt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone, Head: head,
+		Verdict: assistantwire.RoleVerdictChanges, Accepted: true, Round: 2, At: now})
+	budget := SyncTaskReviewWithChecks(full, "rework", "again", checks, now)
+	if !budget.BudgetExhausted || budget.Changed || full.State != assistantwire.RolePipelineRunning ||
+		full.Current != 2 || full.ReworkRounds != 1 || len(full.Reworks) != 0 || len(full.Attempts) != 1 {
+		t.Fatalf("exhausted budget rerouted: %+v doc=%+v", budget, full)
+	}
+
+	// Reworking a parallel verification group resets its old round seats to pending, not running/passed.
+	par := parallelPipeline(t, 2, "@review", "@qa")
+	par.UpdatedAt = now
+	SeatStarted(par, 1, "@review", "box", "s1", now)
+	SeatStarted(par, 1, "@qa", "box", "s2", now)
+	beforeSeats := append([]assistantwire.RolePipelineVerifySeat(nil), par.Stages[1].VerifySeats...)
+	if res := SyncTaskReviewWithChecks(par, "rework", "fix it", checks, now); !res.Changed || !res.Rerouted || len(beforeSeats) != 2 {
+		t.Fatalf("parallel active reroute = %+v", res)
+	}
+	for _, seat := range par.Stages[1].VerifySeats {
+		if seat.State != assistantwire.RolePipelineSeatStatePending {
+			t.Fatalf("prior round seat survived as %s: %+v", seat.State, par.Stages[1].VerifySeats)
+		}
+	}
+	if sum := SummaryOf(par); sum.Stages[1].Done || sum.Stages[1].VerifySeats[0].State == assistantwire.RolePipelineSeatStateRunning {
+		t.Fatalf("rerouted parallel summary = %+v", sum.Stages[1])
 	}
 }
 

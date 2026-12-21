@@ -67,11 +67,20 @@ export interface RolePipelineAttempt {
   at: string;
 }
 
+export interface RolePipelineReviewCheck {
+  criterion: string;
+  met: boolean;
+  evidence?: string;
+  index?: number;
+}
+
 export interface RolePipelineRework {
   from_stage: number;
   to_stage: number;
   round: number;
   findings: string[];
+  /** Full structured review checks carried into the stage handoff. */
+  checks?: RolePipelineReviewCheck[];
   head?: string;
   artifact_ref?: string;
   summary?: string;
@@ -97,7 +106,7 @@ export interface RolePipeline {
   stages: RolePipelineStage[];
   max_rework_rounds: number;
   state: RolePipelineState;
-  /** Closure reason recorded when a task settled an active pipeline (accepted, cancelled, closed, waiting or taken over). */
+  /** Closure reason recorded when a task settled an active pipeline (accepted, cancelled, closed or taken over). */
   closed_reason?: string;
   closed_at?: string;
   current: number;

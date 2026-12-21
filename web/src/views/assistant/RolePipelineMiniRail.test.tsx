@@ -161,3 +161,18 @@ it("hides hot-swap while the current stage is a parallel verification group", ()
   expect(host.querySelector<HTMLButtonElement>("[data-role-pipeline-mini-swap]")?.disabled).toBe(true);
   expect(host.querySelectorAll("[data-verify-seat]")).toHaveLength(2);
 });
+
+it("never keeps showing running verify seats once the pipeline is closed", () => {
+  Object.assign(getState(), { assistant: { manager: "assistant", collaboration_roles: true, conversations: [] } });
+  const closed = summary({ state: "cancelled", effective_state: "closed", rework_rounds: 0, last_finding: undefined, current: 1, stages: [
+    { id: rolePipelineStageID("implement"), kind: "implement", role: collaborationRoleSlug("@dev"), done: true },
+    { id: rolePipelineStageID("review"), kind: "review", role: collaborationRoleSlug("@review"), done: true, verify_seats: [
+      { role: collaborationRoleSlug("@review"), state: "running" },
+      { role: collaborationRoleSlug("@qa"), state: "passed" },
+    ] },
+  ] });
+  act(() => root.render(<RolePipelineMiniRail todo={todo(closed)} />));
+  const pills = [...host.querySelectorAll("[data-verify-seat]")];
+  expect(pills.map((p) => p.getAttribute("data-verify-seat-state"))).toEqual(["pending", "passed"]);
+  expect(host.querySelector('[data-mini-stage="1"]')?.textContent).toContain("✓");
+});

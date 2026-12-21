@@ -38,11 +38,11 @@ function segmentClass(
   sentBack: boolean,
   rework: boolean,
   needsUser: boolean,
-  completed: boolean,
   inactive: boolean,
   stopped?: StoppedStage,
 ): string {
-  if (completed) return "bg-green";
+  // Only the server's per-stage passing projection may paint a segment green; a closed or completed pipeline never
+  // colours stages that have no genuine receipt.
   if (inactive) return done ? "bg-green" : "bg-line";
   if (current && stopped) return stopped.red ? "bg-red" : "bg-orange";
   if (rework && sentBack) return "bg-orange";
@@ -69,10 +69,9 @@ export function MicroStageBar({
 }) {
   const stages = summary.stages.slice(0, 6);
   const state = rolePipelineEffectiveState(summary)!;
-  const completed = state === "completed";
   const rework = state === "rework";
   const needsUser = state === "needs_user";
-  const inactive = state === "task_waiting" || state === "closed" || state === "cancelled";
+  const inactive = state === "task_waiting" || state === "closed" || state === "cancelled" || state === "completed";
   const currentActive = state === "ready" || state === "running" || state === "rework" || stopped !== undefined;
   const shouldIgnite = ignite && !reducedMotion();
   return (
@@ -96,8 +95,8 @@ export function MicroStageBar({
             }}
             className={cx(
               "h-[3.5px] rounded-full",
-              isCurrent && !completed ? "w-3.5" : "w-2.5",
-              segmentClass(isDone, isCurrent, !!stage.sent_back, rework, needsUser, completed, inactive, stopped),
+              isCurrent ? "w-3.5" : "w-2.5",
+              segmentClass(isDone, isCurrent, !!stage.sent_back, rework, needsUser, inactive, stopped),
             )}
           />
         );
@@ -115,7 +114,6 @@ export default function PipelineLaunchReceipt({ todo }: { todo: Todo }) {
   const state = rolePipelineEffectiveState(summary)!;
   const rework = state === "rework";
   const needsUser = state === "needs_user";
-  const completed = state === "completed";
   const total = summary.total || summary.stages.length;
   const stepNum = Math.min(total, Math.max(1, summary.current + 1));
   const currentActive = state === "ready" || state === "running" || state === "rework" || stopped !== undefined;
@@ -143,7 +141,7 @@ export default function PipelineLaunchReceipt({ todo }: { todo: Todo }) {
       <span className="flex min-w-0 items-center gap-1 truncate">
         {summary.stages.slice(0, 6).map((stage, i) => {
           const isCurrent = currentActive && (!!stage.current || i === summary.current);
-          const isDone = completed || (!!stage.done && !isCurrent && !(rework && stage.sent_back));
+          const isDone = !!stage.done && !isCurrent && !(rework && stage.sent_back);
           const isAlert = (isCurrent && !!stopped) || ((rework || needsUser) && !!stage.sent_back);
           return (
             <span key={`${stage.id}-${i}`} className="inline-flex min-w-0 items-center gap-1">
@@ -151,7 +149,7 @@ export default function PipelineLaunchReceipt({ todo }: { todo: Todo }) {
                 className={cx(
                   "truncate",
                   isAlert ? (stopped?.red ? "font-medium text-red" : "font-medium text-orange")
-                    : isCurrent && !completed ? "font-medium text-ink"
+                    : isCurrent ? "font-medium text-ink"
                       : isDone ? "text-ink-2"
                         : "text-ink-3",
                 )}

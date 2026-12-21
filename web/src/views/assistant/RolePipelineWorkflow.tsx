@@ -22,12 +22,15 @@ export interface TaskWorkflow {
 // A receipt can be accepted even when it asks for changes, or reports a blocked seat.
 // Only the manager's stage projection can mark a stage complete. Never mix two snapshots.
 
-// Older projections can retain a done flag after rework or a cancelled retry.
-// Only tally the same unambiguous completion marks the user can see below.
+// The server projection strictly validates the current-round passing receipt; trust its done flag while still
+// rejecting an older manager's stale done marker on an explicitly cancelled retry.
 function canShowDone(summary: RolePipelineSummary, index: number) {
   const stage = summary.stages[index];
-  return !stage.current && !stage.sent_back && (index < summary.current ||
-    (index === summary.current && (summary.state === "completed" || summary.state === "pending_review")));
+  if (!stage.done || stage.current || stage.sent_back) return false;
+  const state = rolePipelineEffectiveState(summary);
+  if (state === "cancelled") return false;
+  if (index < summary.current) return true;
+  return state === "pending_review" || state === "completed" || state === "closed" || state === "task_waiting";
 }
 
 export function WorkflowHeading({ pipeline, workflow }: { pipeline: RolePipeline; workflow: TaskWorkflow }) {

@@ -507,9 +507,6 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 	if applied && out.DoneAt != nil && cur.DoneAt == nil {
 		s.syncRolePipelineTaskReview(ctx, out, rolepipeline.TaskReviewClosed, "", now)
 	}
-	if applied && out.DoneAt == nil && out.WaitingKind != "" && out.WaitingKind != cur.WaitingKind {
-		s.syncRolePipelineTaskReview(ctx, out, rolepipeline.TaskReviewParked, "", now)
-	}
 	if wasOpen && row.DoneAt != nil {
 		// Done by THIS edit (the live row was open under the writer lock just before): what the task came to goes in
 		// its decisions and its projects' timelines (#2820). cur still has the agents that were working on it. A close

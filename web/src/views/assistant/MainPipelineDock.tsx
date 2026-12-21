@@ -565,7 +565,7 @@ function SinglePipelineCard({
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-label">
           {rp.stages.map((stage, i) => {
             const isCurrent = !!stage.current || i === rp.current;
-            const isDone = state === "completed" || (!!stage.done && !isCurrent && !(rework && stage.sent_back));
+            const isDone = !!stage.done && !isCurrent && !(rework && stage.sent_back);
             const halted = isCurrent ? stopped : undefined;
             const glyph = ((rework || needsUser) && stage.sent_back) || halted ? "!" : isDone ? "✓" : isCurrent ? "●" : "○";
             return (

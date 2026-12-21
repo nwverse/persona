@@ -495,6 +495,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", err
 	}
 	verdict, note := a.Verdict, clip(a.Note, 2000)
+	if verdict == reviewRework {
+		if err := s.preflightRolePipelineRework(ctx, t, note, checks, time.Now().UTC()); err != nil {
+			return "", err
+		}
+	}
 	checkSource := scheduledCheckOf(ctx)
 	// A covered-by park is a wait on another task's terminal state, not the supervisor's own date postponement:
 	// #31238 keeps it out of the internal-delay consent card entirely.
@@ -1125,7 +1130,14 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	pipelineSync := rolepipeline.TaskReviewSync{}
 	if ledgerChanged && !a.UserCheck && (verdict == reviewAccepted || verdict == reviewCancelled || verdict == reviewRework || verdict == reviewParked) {
-		pipelineSync = s.syncRolePipelineTaskReview(ctx, t, verdict, note, reviewedAt)
+		var pipelineErr error
+		pipelineSync, pipelineErr = s.syncRolePipelineTaskReviewChecks(ctx, t, verdict, note, checks, reviewedAt)
+		if pipelineErr != nil {
+			if verdict == reviewRework {
+				return "", fmt.Errorf("recorded rework round %d, but the collaboration pipeline reroute failed: %v; the rework was not sent to the read-only reviewer. Retry task_review or finish the pipeline rework before continuing", v.Round, pipelineErr)
+			}
+			s.logf("task %s: task_review pipeline sync: %v", t.ID, pipelineErr)
+		}
 	}
 	if parkTargetErr != nil {
 		return "", parkTargetErr
@@ -1460,9 +1472,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	text := prompts.RenderSuperviseRework(prompts.SuperviseRework{Round: v.Round, Max: displayMax, Checks: taskapp.ReworkChecks(checks), Note: note})
 	if pipelineSync.Rerouted || pipelineSync.ReadOnlyBlocked {
 		reason := "routed to the collaboration pipeline's writable producing stage"
-		if pipelineSync.ReadOnlyBlocked {
-			reason = "the collaboration pipeline's current read-only stage cannot receive rework and has no writable producing stage"
-		}
 		stalled := v.stalledReworkRounds()
 		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, reason, a.ReworkKind, stalled, modelLed), nil
 	}

@@ -54,13 +54,18 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 		switch {
 		case i < p.Current:
 			done = stageEverAccepted(p, i)
-		case i == p.Current && (p.State == assistantwire.RolePipelinePendingReview || p.State == assistantwire.RolePipelineCompleted):
+		case i == p.Current:
 			done = stageAccepted(p, i)
 		}
 		seats := make([]assistantwire.RolePipelineSummarySeat, 0, len(st.VerifySeats))
 		for _, seat := range st.VerifySeats {
 			state := seat.State
 			if state == "" || !state.Valid() {
+				state = assistantwire.RolePipelineSeatStatePending
+			}
+			// Only the current live parallel stage can own running seats; a closed, paused or superseded group must
+			// never keep showing a seat as running.
+			if state == assistantwire.RolePipelineSeatStateRunning && !(live && i == p.Current) {
 				state = assistantwire.RolePipelineSeatStatePending
 			}
 			seats = append(seats, assistantwire.RolePipelineSummarySeat{Role: seat.Role, State: state})
@@ -106,9 +111,18 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 		UpdatedAt: p.UpdatedAt}
 }
 
-// FinalPassed follows the current state. A valid request for changes also has an accepted receipt.
+// FinalPassed reports whether the pipeline's final stage has a genuine passing receipt in the current round. A request
+// for changes also has an accepted receipt, and an operator acceptance of a needs_user/blocked pipeline closes it
+// unpassed: neither makes FinalPassed true. Closing a pipeline whose final stage already passed keeps that fact.
 func FinalPassed(p *assistantwire.RolePipeline) bool {
-	return p != nil && (p.State == assistantwire.RolePipelinePendingReview || p.State == assistantwire.RolePipelineCompleted)
+	if p == nil || len(p.Stages) == 0 {
+		return false
+	}
+	last := len(p.Stages) - 1
+	if p.Current != last {
+		return false
+	}
+	return stageAccepted(p, last)
 }
 
 // HasVerdictStage reports a pipeline whose own review/verify stage owns acceptance.
@@ -318,18 +332,30 @@ func SyncTaskReview(p *assistantwire.RolePipeline, verdict, note string, now tim
 	return res.Changed, res.Dispatch
 }
 
-// SyncTaskReviewDetailed is SyncTaskReview with the rerouted flag the manager needs to avoid also sending a rework to
-// the read-only reviewing session.
+// SyncTaskReviewDetailed is SyncTaskReview with the flags the manager needs to avoid also sending a rework to the
+// read-only reviewing session.
 func SyncTaskReviewDetailed(p *assistantwire.RolePipeline, verdict, note string, now time.Time) TaskReviewSync {
+	return SyncTaskReviewWithChecks(p, verdict, note, nil, now)
+}
+
+// SyncTaskReviewWithChecks applies task_review's verdict while preserving the full structured review checks and
+// handoff evidence on a rework. It is pure: on a refusal (read-only stage without a writable producer, exhausted
+// rework budget or a pending handoff) the document is unchanged and the caller must refuse before recording a ledger.
+func SyncTaskReviewWithChecks(p *assistantwire.RolePipeline, verdict, note string, checks []assistantwire.ReviewCheck, now time.Time) TaskReviewSync {
 	if p == nil || p.State == assistantwire.RolePipelineCancelled {
 		return TaskReviewSync{}
 	}
 	switch verdict {
 	case "accepted":
-		if p.State == assistantwire.RolePipelinePendingReview || p.State == assistantwire.RolePipelineNeedsUser {
+		if p.State == assistantwire.RolePipelinePendingReview && FinalPassed(p) {
 			p.PersonalTurn = nil
 			p.State = assistantwire.RolePipelineCompleted
 			p.UpdatedAt = now
+			return TaskReviewSync{Changed: true}
+		}
+		if p.State == assistantwire.RolePipelinePendingReview || p.State == assistantwire.RolePipelineNeedsUser {
+			// Accepted without a genuine final pass: close honestly rather than inventing Completed/FinalPassed.
+			CloseForTask(p, assistantwire.RolePipelineClosedTaskAccepted, now)
 			return TaskReviewSync{Changed: true}
 		}
 		if CloseForTask(p, assistantwire.RolePipelineClosedTaskAccepted, now) {
@@ -343,9 +369,7 @@ func SyncTaskReviewDetailed(p *assistantwire.RolePipeline, verdict, note string,
 		p.UpdatedAt = now
 		return TaskReviewSync{Changed: true}
 	case TaskReviewParked:
-		if CloseForTask(p, assistantwire.RolePipelineClosedTaskWaiting, now) {
-			return TaskReviewSync{Changed: true}
-		}
+		// Parking is a temporary task-side external wait; preserve the pipeline document, stages and receipts.
 		return TaskReviewSync{}
 	case TaskReviewClosed:
 		if CloseForTask(p, assistantwire.RolePipelineClosedTaskClosed, now) {
@@ -365,11 +389,14 @@ func SyncTaskReviewDetailed(p *assistantwire.RolePipeline, verdict, note string,
 		case assistantwire.RolePipelinePendingReview, assistantwire.RolePipelineNeedsUser, assistantwire.RolePipelineCompleted:
 			from := p.Current
 			target := PreviousProducingStage(p, from)
-			if target < 0 {
-				return TaskReviewSync{}
+			if target < 0 || target >= len(p.Stages) || p.Stages[target].ReadOnly || p.Stages[target].Contract.Verdict {
+				return TaskReviewSync{ReadOnlyBlocked: true}
 			}
-			reopenTaskRework(p, target, note, now)
-			return TaskReviewSync{Changed: true, Dispatch: true}
+			if p.ReworkRounds >= p.MaxReworkRounds {
+				return TaskReviewSync{BudgetExhausted: true}
+			}
+			reopenTaskRework(p, target, note, checks, now)
+			return TaskReviewSync{Changed: true, Dispatch: true, Rerouted: true}
 		case assistantwire.RolePipelineRunning, assistantwire.RolePipelineStateRework:
 			target, ok := activeReworkTarget(p)
 			if !ok {
@@ -378,7 +405,10 @@ func SyncTaskReviewDetailed(p *assistantwire.RolePipeline, verdict, note string,
 				}
 				return TaskReviewSync{}
 			}
-			reopenTaskRework(p, target, note, now)
+			if p.ReworkRounds >= p.MaxReworkRounds {
+				return TaskReviewSync{BudgetExhausted: true}
+			}
+			reopenTaskRework(p, target, note, checks, now)
 			return TaskReviewSync{Changed: true, Dispatch: true, Rerouted: true}
 		default:
 			return TaskReviewSync{}

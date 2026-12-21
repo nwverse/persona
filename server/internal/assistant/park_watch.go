@@ -11,7 +11,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
-	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -469,7 +468,6 @@ func (s *Service) parkAgentWatch(ctx context.Context, t Todo, machine, session s
 	if !changed {
 		return "", errors.New("task changed or consecutive parking limit reached")
 	}
-	s.syncRolePipelineTaskReview(ctx, t, rolepipeline.TaskReviewParked, "", now)
 	return parkedAnswerForPolicy(t.ID, p, s.location(ctx), false), nil
 }
 

@@ -64,7 +64,7 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
   // its projection changes, including pending_review where polling has stopped.
   // The detail can receive fresh objects with the same projection. Only a change
   // to its bounded contents (including a seat or round change) needs a new GET.
-  const summaryKey = JSON.stringify(workflow?.summary);
+  const summaryKey = JSON.stringify([workflow?.summary, storeTodo?.role_pipeline]);
   const knownNoPipeline = !workflow && storeTodo !== undefined && !storeTodo.role_pipeline;
   const [pipeline, setPipeline] = useState<RolePipeline | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -166,7 +166,9 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
   // The task detail, or the chat store, carries the server's unified projection. Use only a summary matching this
   // exact document snapshot; older managers without effective_state fall back to the task's own status (#33033).
   const matchedSummary = useMemo(() => {
-    const candidates = [workflow?.summary, storeTodo?.role_pipeline]
+    // The live to-do projection follows WebSocket/push events; a detail cache can lag behind it for the same
+    // document snapshot. Prefer the freshest matching summary, with the store projection first.
+    const candidates = [storeTodo?.role_pipeline, workflow?.summary]
       .map((summary) => matchingRolePipelineSummary(pipeline, summary));
     return candidates.find((summary) => summary?.effective_state) ?? candidates.find(Boolean);
   }, [pipeline, workflow?.summary, storeTodo?.role_pipeline]);
@@ -218,9 +220,10 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
         <Icon name="workflow" size={14} className="hidden shrink-0 text-ink-3 sm:block" />
         <div data-role-pipeline-rail className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap [scrollbar-width:none]">
           {pipeline.stages.map((stage, i) => {
-            const accepted = attempts.some((a) => a.stage_index === i && a.accepted);
-            const current = i === pipeline.current && (active || stopped !== undefined);
-            const sentBack = rework && lastRework?.from_stage === i;
+            const projected = matchedSummary?.stages[i];
+            const accepted = !!projected?.done;
+            const current = (projected?.current ?? (i === pipeline.current && (active || stopped !== undefined)));
+            const sentBack = projected ? !!projected.sent_back : rework && lastRework?.from_stage === i;
             const halted = current && stopped !== undefined;
             const glyph = sentBack || halted ? "!" : accepted ? "✓" : current ? "●" : "○";
             const glyphTone = halted ? (stopped.red ? "text-red" : "text-orange") : sentBack ? "text-orange" : accepted ? "text-green"
@@ -262,15 +265,20 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
           {!turn.id && <Button size="sm" tone="accent" busy={busy} onClick={send}>{t("role-pipeline.dispatch")}</Button>}
         </div>
       )}
-      {workflow ? <RolePipelineWorkflow pipeline={pipeline} workflow={workflow} stopped={stopped}
+      {workflow ? <RolePipelineWorkflow pipeline={pipeline}
+        workflow={matchedSummary ? { ...workflow, summary: matchedSummary } : workflow} stopped={stopped}
         currentLabel={state === "running" && !turn ? t("role-pipeline.current_stage") : stateLabel(pipeline, state)} />
-        : pipeline.stages.map((stage, i) => (stage.verify_seats?.length ?? 0) > 1 ? (
-        <div key={`seats-${stage.id}-${i}`} data-role-pipeline-seats={i}
-          className="flex min-w-0 flex-wrap items-center gap-1 px-3 pb-1.5 text-xs sm:px-4">
-          <span className="shrink-0 text-ink-3">{t("role-pipeline.parallel_label")}</span>
-          <VerifySeatPills seats={stage.verify_seats!} />
-        </div>
-      ) : null)}
+        : pipeline.stages.map((stage, i) => {
+          const seats = matchedSummary?.stages[i]?.verify_seats ?? stage.verify_seats;
+          if ((seats?.length ?? 0) <= 1) return null;
+          return (
+            <div key={`seats-${stage.id}-${i}`} data-role-pipeline-seats={i}
+              className="flex min-w-0 flex-wrap items-center gap-1 px-3 pb-1.5 text-xs sm:px-4">
+              <span className="shrink-0 text-ink-3">{t("role-pipeline.parallel_label")}</span>
+              <VerifySeatPills seats={seats!} live={active && i === pipeline.current} />
+            </div>
+          );
+        })}
       {swap.anchor && (
         <Menu anchor={swap.anchor} onClose={swap.close} width={260} items={roles.map((r) => ({
           key: r.role,

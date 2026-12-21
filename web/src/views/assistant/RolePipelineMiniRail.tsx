@@ -113,7 +113,7 @@ export default function RolePipelineMiniRail({ todo, className }: { todo: RolePi
       {summary.stages.map((stage, i) => (stage.verify_seats?.length ?? 0) > 1 ? (
         <div key={`seats-${stage.id}-${i}`} data-role-pipeline-mini-seats={i} className="flex min-w-0 flex-wrap items-center gap-1 text-xs">
           <span className="shrink-0 text-ink-3">{t("role-pipeline.parallel_label")}</span>
-          <VerifySeatPills seats={stage.verify_seats!} />
+          <VerifySeatPills seats={stage.verify_seats!} live={active && i === summary.current} />
         </div>
       ) : null)}
       {(summary.last_head || summary.last_artifact || finding || swapTag) && (

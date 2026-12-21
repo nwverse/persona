@@ -129,7 +129,7 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
                 {rp.stages.map((stage, i) => (stage.verify_seats?.length ?? 0) > 1 ? (
                   <div key={`seats-${stage.id}-${i}`} data-direction-pipeline-seats={i} className="flex min-w-0 flex-wrap items-center gap-1 text-xs">
                     <span className="shrink-0 text-ink-3">{t("role-pipeline.parallel_label")}</span>
-                    <VerifySeatPills seats={stage.verify_seats!} />
+                    <VerifySeatPills seats={stage.verify_seats!} live={active && i === rp.current} />
                   </div>
                 ) : null)}
               </div>

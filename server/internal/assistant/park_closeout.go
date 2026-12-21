@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
-	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
@@ -534,7 +533,6 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 		return false
 	}
 	if parked {
-		s.syncRolePipelineTaskReview(ctx, t, rolepipeline.TaskReviewParked, "", time.Now().UTC())
 		s.logf("task %s: automatically parked from closeout (evidence=%s, until=%s)",
 			t.ID, p.Evidence.Kind, p.Until.UTC().Format(time.RFC3339))
 	}

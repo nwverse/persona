@@ -320,6 +320,37 @@ describe("PipelineLaunchReceipt and HandoffCard integration", () => {
   });
 });
 
+describe("PipelineLaunchReceipt done honesty", () => {
+  it("does not paint an accepted-but-unpassed closed pipeline all green", () => {
+    const todo = makeTodo("t-closed", "Blocked work", makeSummary({
+      state: "cancelled", effective_state: "closed", current: 0,
+      stages: [
+        { id: rolePipelineStageID("investigate"), kind: "investigate", role: collaborationRoleSlug("@codeinsight"), current: true },
+        { id: rolePipelineStageID("implement"), kind: "implement", role: collaborationRoleSlug("@dev") },
+        { id: rolePipelineStageID("review"), kind: "review", role: collaborationRoleSlug("@review") },
+      ],
+    }));
+    act(() => root.render(<PipelineLaunchReceipt todo={todo} />));
+    const bar = host.querySelector("[data-pipeline-micro-bar]");
+    expect(bar?.getAttribute("data-pipeline-micro-bar")).toBe("closed");
+    expect(bar?.querySelectorAll(".bg-green")).toHaveLength(0);
+  });
+
+  it("colours only stages with a server done receipt even when completed", () => {
+    const todo = makeTodo("t-partial", "Partial work", makeSummary({
+      state: "completed", effective_state: "completed", current: 2,
+      stages: [
+        { id: rolePipelineStageID("investigate"), kind: "investigate", role: collaborationRoleSlug("@codeinsight"), done: true },
+        { id: rolePipelineStageID("implement"), kind: "implement", role: collaborationRoleSlug("@dev") },
+        { id: rolePipelineStageID("review"), kind: "review", role: collaborationRoleSlug("@review") },
+      ],
+    }));
+    act(() => root.render(<PipelineLaunchReceipt todo={todo} />));
+    expect(host.querySelectorAll("[data-micro-seg]")).toHaveLength(3);
+    expect(host.querySelectorAll("[data-micro-seg].bg-green")).toHaveLength(1);
+  });
+});
+
 describe("Blind-spot fixes", () => {
   it("shows pipeline summary on read-only role pipelines in AssistantPlanCard", () => {
     const plan = {

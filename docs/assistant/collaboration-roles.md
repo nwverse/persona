@@ -72,20 +72,30 @@ bound current-stage session's live state:
 | `ready`, `running`, `rework`, `pending_review`, `needs_user`, `completed`, `cancelled` | The pipeline document's own state, unchanged. |
 | `receipt_missing` | The bound current-stage Agent stopped normally without delivering a structured receipt. |
 | `interrupted`, `usage_limit`, `failed` | The bound current-stage Agent stopped with a turn error, is waiting on a provider usage limit, or the task failed to start. |
-| `task_waiting` | The task moved to an external wait the pipeline does not drive (for example waiting on a PR). |
-| `closed` | The task was accepted, cancelled, closed or taken over while the pipeline was active. |
+| `task_waiting` | The task moved to a temporary external wait the pipeline does not drive (for example waiting on a PR or a parked task). The pipeline document stays active and recoverable: when the wait ends or a watch wakes the task, its stages and receipts continue or can still receive a rework. |
+| `closed` | The task was accepted, cancelled, closed or taken over while the pipeline was active. A task is only permanently closed by one of these terminal outcomes; a temporary park or wait never closes the pipeline. |
 
-The stored document itself is never rewritten to fabricate completion: stages without an accepted receipt stay
-`done: false`, and the effective state preserves that stop honestly. The pipeline's own word returns when the Agent
-continues. `effective_state` is an optional additive field in the Task wire contract (N-1 compatible: an older
-manager omits it, and clients then fall back to the task's own status for the same word and tone).
+The stored document itself is never rewritten to fabricate completion: stages without an accepted done receipt in the
+current round stay `done: false`, a `changes` verdict or a blocked receipt is never a pass, and a parallel verification
+group is done only when every seat passed the same locked commit with accepting receipts. Accepting a `needs_user` or
+otherwise unpassed pipeline closes it as `closed` (`closed_reason: task_accepted`) without setting `completed` or
+`FinalPassed`; the UI never paints such a pipeline green. A pipeline whose final stage genuinely passed keeps its passed
+stage `done: true` after it closes. Parallel seats of a closed, paused or superseded round never project as `running`.
+The pipeline's own word returns when the Agent continues. `effective_state` is an optional additive field in the Task
+wire contract (N-1 compatible: an older manager omits it, and clients then fall back to the task's own status for the
+same word and tone).
 
 When a running collaboration pipeline receives `task_review(verdict="rework")` while its current stage is a read-only
-review or verify stage, the server routes the rework through the orchestration back to the nearest earlier writable
-producing stage (within `max_rework_rounds`) and dispatches it there, instead of sending the rework text to the
-read-only reviewing session. When the task is accepted, cancelled, parked to an external wait, or taken over by a new
-agent, the server explicitly closes the active pipeline (`closed_reason`/`closed_at`) while keeping every accepted
-attempt and incomplete stage record.
+review or verify stage, the server validates the pipeline transition before writing the review ledger, routes the
+rework through the orchestration back to the nearest earlier writable producing stage (within `max_rework_rounds`),
+preserves the full structured checks, handoff commit/artifact and note in the rework record, releases the prior
+parallel verification seats, and dispatches the writable stage instead of sending the rework text to the read-only
+reviewing session. A read-only stage with no writable producer, an exhausted pipeline rework budget, an unreadable
+pipeline or an unfinished handoff is refused with an explicit error and no ledger, feed or pipeline side effects. A
+committed reroute claims its durable delivery synchronously so startup reconciliation can recover a lost reply. When
+the task is accepted, cancelled, closed or taken over by a new agent, the server explicitly closes the active pipeline
+(`closed_reason`/`closed_at`) while keeping every accepted attempt and incomplete stage record; parking only projects
+`effective_state: task_waiting`.
 
 Upgrading an open single-Agent task by hand is a low-frequency secondary action: with the Labs switch on, its `⋯`
 menu offers **Run as a role pipeline…**, which opens a dialog with the stage composer. If the task already has a
@@ -129,9 +139,9 @@ findings, the commit and the summary. At the cap, or on a blocked report, the pi
 `task_review(verdict="rework")` on an active read-only review or verify stage follows the same orchestration path: it
 reopens the nearest earlier writable producing stage as a rework round and dispatches that stage, never the read-only
 reviewer session. When no earlier writable stage exists, the rework is refused there instead of being sent to the
-read-only session. A task accepted, cancelled, parked to an external wait or taken over settles the active pipeline
-as `cancelled` with its `closed_reason`, and stage `done` remains true only for the current stage with an accepted done
-receipt in the current round or an earlier stage whose accepted receipt was not reopened.
+read-only session. A task accepted, cancelled, closed or taken over settles the active pipeline as `cancelled` with its `closed_reason`;
+a temporary parked wait does not. Stage `done` remains true only for the current stage with a genuine accepted passing
+done receipt in the current round (or an earlier stage whose accepted receipt was not reopened).
 
 The same transitions are available over REST for apps and tests:
 

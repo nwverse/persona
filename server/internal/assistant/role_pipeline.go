@@ -390,30 +390,110 @@ func (s *Service) rolePipelineBlocksReview(ctx context.Context, t Todo) (bool, s
 
 type rolePipelineReportOutcome = rolepipeline.ReportOutcome
 
+// preflightRolePipelineRework validates a supervisor rework against an existing pipeline before any review ledger or
+// feed write. A read-only stage without a writable producer, exhausted pipeline rework budget, unreadable document or
+// unfinished handoff returns an error with zero side effects; a writable active stage keeps the ordinary task path.
+func (s *Service) preflightRolePipelineRework(ctx context.Context, t Todo, note string, checks []assistantwire.ReviewCheck, now time.Time) error {
+	if !s.rolePipelineOn(ctx) {
+		return nil
+	}
+	p, err := s.loadRolePipeline(ctx, t.ID)
+	if err != nil {
+		return fmt.Errorf("read the collaboration pipeline: %w", err)
+	}
+	if p == nil || p.State == assistantwire.RolePipelineCancelled {
+		return nil
+	}
+	if p.Delivery != nil {
+		return errors.New("the collaboration pipeline has an unfinished stage handoff; retry review after the handoff settles; nothing was recorded")
+	}
+	next := rolepipeline.Clone(p)
+	res := rolepipeline.SyncTaskReviewWithChecks(next, reviewRework, oneLine(note), checks, now)
+	if res.ReadOnlyBlocked {
+		return errors.New("the collaboration pipeline's read-only stage cannot receive rework and has no earlier writable producing stage; nothing was recorded")
+	}
+	if res.BudgetExhausted {
+		return fmt.Errorf("the collaboration pipeline has reached its rework round limit (%d); ask the user with needs_user instead; nothing was recorded", p.MaxReworkRounds)
+	}
+	if (p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework) &&
+		rolepipeline.ReadOnlyStageActive(p) && !res.Rerouted {
+		return errors.New("the collaboration pipeline's read-only stage cannot receive rework; nothing was recorded")
+	}
+	return nil
+}
+
 // syncRolePipelineTaskReview makes task_review (and task lifecycle closure) authoritative over the pipeline.
 func (s *Service) syncRolePipelineTaskReview(ctx context.Context, t Todo, verdict, note string, now time.Time) rolepipeline.TaskReviewSync {
-	p, err := s.loadRolePipeline(ctx, t.ID)
-	if err != nil || p == nil || p.State == assistantwire.RolePipelineCancelled {
-		return rolepipeline.TaskReviewSync{}
-	}
-	res := rolepipeline.SyncTaskReviewDetailed(p, verdict, oneLine(note), now)
-	if !res.Changed {
-		return res
-	}
-	saved, err := s.saveRolePipeline(ctx, p, p.Revision, now)
+	res, err := s.syncRolePipelineTaskReviewChecks(ctx, t, verdict, note, nil, now)
 	if err != nil {
 		s.logf("task %s: task_review pipeline sync: %v", t.ID, err)
-		return rolepipeline.TaskReviewSync{}
-	}
-	if saved.State == assistantwire.RolePipelineCancelled && saved.Current >= 0 && saved.Current < len(saved.Stages) {
-		rolepipeline.ReleaseSeats(ctx, personalHost{s, Todo{ID: string(saved.TodoID)}}, saved.Stages[saved.Current].VerifySeats)
-	}
-	if res.Dispatch {
-		if cur, ok := s.todoNow(t.ID); ok {
-			s.dispatchRoleStage(ctx, cur, saved)
-		}
 	}
 	return res
+}
+
+// syncRolePipelineTaskReviewChecks applies task_review to the pipeline with evidence. It retries a compare-and-set
+// conflict against a fresh document and never reports success without persisting the transition. A read-only refusal,
+// exhausted budget or pending handoff returns an error and leaves the pipeline untouched so the caller can refuse
+// before writing the review ledger or feed.
+func (s *Service) syncRolePipelineTaskReviewChecks(ctx context.Context, t Todo, verdict, note string, checks []assistantwire.ReviewCheck, now time.Time) (rolepipeline.TaskReviewSync, error) {
+	if !s.rolePipelineOn(ctx) {
+		return rolepipeline.TaskReviewSync{}, nil
+	}
+	p, err := s.loadRolePipeline(ctx, t.ID)
+	if err != nil {
+		return rolepipeline.TaskReviewSync{}, fmt.Errorf("read the collaboration pipeline: %w", err)
+	}
+	if p == nil || p.State == assistantwire.RolePipelineCancelled {
+		return rolepipeline.TaskReviewSync{}, nil
+	}
+	var res rolepipeline.TaskReviewSync
+	for attempt := 0; attempt < 4; attempt++ {
+		if verdict == reviewRework && p.Delivery != nil {
+			return rolepipeline.TaskReviewSync{}, errors.New("the collaboration pipeline has an unfinished stage handoff; retry review after the handoff settles")
+		}
+		next := rolepipeline.Clone(p)
+		var releaseSeats []assistantwire.RolePipelineVerifySeat
+		if verdict == reviewRework && p.Current >= 0 && p.Current < len(p.Stages) {
+			releaseSeats = append(releaseSeats, p.Stages[p.Current].VerifySeats...)
+		}
+		res = rolepipeline.SyncTaskReviewWithChecks(next, verdict, oneLine(note), checks, now)
+		if res.ReadOnlyBlocked {
+			return res, errors.New("the collaboration pipeline's current read-only stage cannot receive rework and has no earlier writable producing stage; nothing was recorded")
+		}
+		if res.BudgetExhausted {
+			return res, fmt.Errorf("the collaboration pipeline has reached its rework round limit (%d); ask the user with needs_user instead; nothing was recorded", p.MaxReworkRounds)
+		}
+		if !res.Changed {
+			return res, nil
+		}
+		saved, saveErr := s.saveRolePipeline(ctx, next, p.Revision, now)
+		if saveErr == nil {
+			h := personalHost{s, Todo{ID: string(saved.TodoID)}}
+			if verdict == reviewRework {
+				rolepipeline.ReleaseSeats(ctx, h, releaseSeats)
+			}
+			if saved.State == assistantwire.RolePipelineCancelled && saved.Current >= 0 && saved.Current < len(saved.Stages) {
+				rolepipeline.ReleaseSeats(ctx, h, saved.Stages[saved.Current].VerifySeats)
+			}
+			if res.Dispatch {
+				if cur, ok := s.todoNow(t.ID); ok {
+					s.dispatchRoleStage(ctx, cur, saved)
+				}
+			}
+			return res, nil
+		}
+		if !errors.Is(saveErr, errRolePipelineConflict) {
+			return res, fmt.Errorf("save the collaboration pipeline: %w", saveErr)
+		}
+		p, err = s.loadRolePipeline(ctx, t.ID)
+		if err != nil {
+			return res, fmt.Errorf("reload the collaboration pipeline after a conflict: %w", err)
+		}
+		if p == nil || p.State == assistantwire.RolePipelineCancelled {
+			return res, errors.New("the collaboration pipeline changed before the review could be applied; retry review")
+		}
+	}
+	return res, errors.New("the collaboration pipeline kept changing concurrently; the rework was not routed")
 }
 
 // markRolePipelineReview moves the supervision ledger to pending_review and wakes the supervisor.
@@ -598,23 +678,42 @@ func (s *Service) handoffRoleStage(ctx context.Context, t Todo, p *assistantwire
 		s.sendRoleStageMessage(ctx, t, p, stageIndex, prev)
 		return
 	}
-	go func() {
-		h := personalHost{s, t}
-		target := assistantwire.RolePipelineStageSession{StageIndex: stageIndex, MachineID: prev.MachineID, Cwd: cwd, Agent: launch.Runtime, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Channel: launch.Channel, ReadOnly: launch.ReadOnly, Worktree: launch.Worktree}
-		previous := prev.SessionID
-		if !active {
-			previous = ""
+	h := personalHost{s, t}
+	target := assistantwire.RolePipelineStageSession{StageIndex: stageIndex, MachineID: prev.MachineID, Cwd: cwd, Agent: launch.Runtime, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Channel: launch.Channel, ReadOnly: launch.ReadOnly, Worktree: launch.Worktree}
+	previous := prev.SessionID
+	if !active {
+		previous = ""
+	}
+	// Claim the durable handoff before returning, so a rerouted rework is recoverable by the delivery poll after a
+	// restart and cannot silently lose its dispatch.
+	var claimed *assistantwire.RolePipeline
+	for attempt := 0; attempt < 3; attempt++ {
+		latest := p
+		if attempt > 0 {
+			latest, err = s.loadRolePipeline(ctx, t.ID)
+			if err != nil || latest == nil {
+				return
+			}
 		}
-		claimed, err := rolepipeline.ClaimDelivery(ctx, h, p, target, previous, time.Now())
-		if err != nil {
+		claimed, err = rolepipeline.ClaimDelivery(ctx, h, latest, target, previous, time.Now())
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, rolepipeline.ErrConflict) {
 			return
 		}
+	}
+	if claimed == nil {
+		return
+	}
+	go func() {
 		if launch.Worktree {
-			cwd, err = rolepipeline.PrepareWorkspace(ctx, h, claimed, prev, func() (string, error) {
-				wt, err := s.newWorktree(ctx, string(prev.MachineID), cwd, fmt.Sprintf("role-%s-%d", short(t.ID), stageIndex+1))
-				return wt.Path, err
+			var prepErr error
+			cwd, prepErr = rolepipeline.PrepareWorkspace(ctx, h, claimed, prev, func() (string, error) {
+				wt, prepErr := s.newWorktree(ctx, string(prev.MachineID), cwd, fmt.Sprintf("role-%s-%d", short(t.ID), stageIndex+1))
+				return wt.Path, prepErr
 			})
-			if err != nil {
+			if prepErr != nil {
 				return
 			}
 		}
@@ -623,7 +722,7 @@ func (s *Service) handoffRoleStage(ctx context.Context, t Todo, p *assistantwire
 		if !rolepipeline.StillClaimed(ctx, h, op) {
 			return
 		}
-		c, err := s.startRoleWorker(ctx, t, resolved, pick, confirmed, s.roleStageMessage(ctx, t, p, stageIndex), t.Title, op.Key)
+		c, err := s.startRoleWorker(ctx, t, resolved, pick, confirmed, s.roleStageMessage(ctx, t, claimed, stageIndex), t.Title, op.Key)
 		if sendUnknown(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || err == nil && c.SessionID == "" {
 			return
 		}
@@ -751,7 +850,9 @@ func (s *Service) dispatchRoleStage(ctx context.Context, t Todo, p *assistantwir
 	agent, ok := rolePipelineAgent(t)
 	if !ok {
 		if _, has := rolepipeline.PriorStageSession(p); has {
-			go s.handoffRoleStage(context.WithoutCancel(ctx), t, p, p.Current)
+			// Claim the durable handoff before dispatch returns, so a committed reroute is recoverable after a lost
+			// reply or restart; the slow worker start stays asynchronous.
+			s.handoffRoleStage(context.WithoutCancel(ctx), t, p, p.Current)
 		} else {
 			s.resumeRolePlan(ctx, t, p)
 		}
