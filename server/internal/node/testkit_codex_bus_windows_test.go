@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/codex/focusbox"
-	"github.com/nwverse/persona/server/internal/node/codexdesktop"
+
 	"github.com/tailscale/go-winio"
 )
 
@@ -35,8 +35,6 @@ func useCodexPipe(t *testing.T, name string) {
 	resetCodexPipeSeen()
 	t.Cleanup(func() { codexDesktopPipe, openCodexThread = old, open; resetCodexPipeSeen() })
 }
-
-func resetCodexPipeSeen() { codexPipeSeen = codexdesktop.PipeProbe{} }
 
 // listenFakeCodexBus serves a fake App bus where the App on Windows does: a named pipe, one per session — here one
 // per test — with the App's home elsewhere. Its buffers are libuv's (the App is Node): with go-winio's default of none,

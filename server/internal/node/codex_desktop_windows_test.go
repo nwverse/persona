@@ -13,9 +13,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/codex/focusbox"
-	"github.com/nwverse/persona/server/internal/proto"
+
 	"golang.org/x/sys/windows"
+
+	"github.com/nwverse/persona/server/internal/node/codexdesktop"
+	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func resetCodexPipeSeen() { codexPipeSeen = codexdesktop.PipeProbe{} }
 
 func TestCodexDesktopAvailableNeedsThePipeAndTheAppsHome(t *testing.T) {
 	home, _ := startFakeCodexBus(t, "thread-a")
