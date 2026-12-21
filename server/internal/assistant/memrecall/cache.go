@@ -147,6 +147,21 @@ func (c *BatchCache[T]) Failures() int {
 	return c.failures
 }
 
+// RecallVersion fences both provider configuration and live data invalidation.
+func (c *BatchCache[T]) RecallVersion() [2]uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return [2]uint64{c.gen(), c.inv}
+}
+
+// RecallCurrent rejects stale fallback data after a failed or pending refresh.
+func (c *BatchCache[T]) RecallCurrent(version [2]uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.failed && version == [2]uint64{c.gen(), c.inv} &&
+		version == [2]uint64{c.lastGen, c.lastInv} && c.now().Sub(c.at) < CacheFresh
+}
+
 func (c *BatchCache[T]) current(ctx context.Context, requireFreshInv bool) (T, bool, chan struct{}) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

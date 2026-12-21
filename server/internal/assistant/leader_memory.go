@@ -2,12 +2,10 @@ package assistant
 
 import (
 	"context"
-	"fmt"
-	"slices"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
+	"github.com/nwverse/persona/server/internal/assistant/entrysources"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -152,18 +150,7 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 
 func (s *Service) leaderProjectMemorySectionWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup) string {
 	projectName, entries := s.leaderProjectMemoryEntriesWith(ctx, machine, session, dedup)
-	return renderLeaderProjectSection(answerLanguage(s.hello(ctx).Locale), projectName, entries, prompts.RenderLeaderProjectMemory)
-}
-
-func renderLeaderProjectSection(lang, projectName string, entries []prompts.RecoveryEntry, fn func(prompts.LeaderProjectMemory) string) string {
-	if len(entries) == 0 {
-		return ""
-	}
-	d := prompts.LeaderProjectMemory{Language: lang, Project: projectName, Entries: make([]prompts.MemoryEntry, len(entries))}
-	for i, e := range entries {
-		d.Entries[i] = prompts.MemoryEntry{Text: e.Text}
-	}
-	return fn(d)
+	return memoryapp.RenderLeaderProjectSection(answerLanguage(s.hello(ctx).Locale), projectName, entries, prompts.RenderLeaderProjectMemory)
 }
 
 func (s *Service) leaderKBMemoryEntries(ctx context.Context, machine, session string) (string, []prompts.RecoveryEntry) {
@@ -189,56 +176,20 @@ func (s *Service) leaderKBMemoryEntries(ctx context.Context, machine, session st
 	if !ok && len(lessons) == 0 {
 		return "", nil
 	}
-	raw := kb.FormatLeaderKBMemory(slug, mem, lessons, leaderProjectMemoryMax)
-	out := make([]prompts.RecoveryEntry, 0, len(raw))
-	for _, r := range raw {
-		if text := oneLine(prompts.ContextBody(r.Text())); text != "" {
-			out = append(out, prompts.RecoveryEntry{Source: r.Source(), Text: text})
-		}
-	}
-	return name, out
+	return name, entrysources.ProjectRecoveryEntries(kb.FormatLeaderKBMemory(slug, mem, lessons, leaderProjectMemoryMax))
 }
 
 func (s *Service) leaderKBMemorySection(ctx context.Context, machine, session string) string {
 	projectName, entries := s.leaderKBMemoryEntries(ctx, machine, session)
-	return renderLeaderProjectSection(answerLanguage(s.hello(ctx).Locale), projectName, entries, prompts.RenderLeaderKBMemory)
-}
-
-func formatLedgerUserDecision(e proto.AssistantEntry) string {
-	text := oneLine(prompts.ContextBody(e.Text))
-	quote := oneLine(prompts.ContextBody(e.Quote))
-	switch {
-	case text == "" && quote == "":
-		return ""
-	case quote == "":
-		return text
-	case text == "" || text == quote || strings.Contains(text, quote):
-		if text != "" {
-			return text
-		}
-		return quote
-	default:
-		return fmt.Sprintf("%s (quote: %q)", text, quote)
-	}
-}
-
-func entryTagValue(tags []string, prefix string) string {
-	for _, tag := range tags {
-		if v, ok := strings.CutPrefix(strings.TrimSpace(tag), prefix); ok {
-			if v = strings.TrimSpace(v); v != "" {
-				return v
-			}
-		}
-	}
-	return ""
+	return memoryapp.RenderLeaderProjectSection(answerLanguage(s.hello(ctx).Locale), projectName, entries, prompts.RenderLeaderKBMemory)
 }
 
 func entryTodoID(e proto.AssistantEntry) string {
-	return entryTagValue(e.Tag, entryTagTodoPrefix)
+	return entrysources.EntryTagValue(e.Tag, entryTagTodoPrefix)
 }
 
 func entryDirectionID(e proto.AssistantEntry) string {
-	return entryTagValue(e.Tag, entryTagDirectionPrefix)
+	return entrysources.EntryTagValue(e.Tag, entryTagDirectionPrefix)
 }
 
 // scopedLedgerUserDecisions reads active, non-expired user decisions from the unified ledger visible to session.
@@ -271,83 +222,15 @@ func (s *Service) scopedLedgerUserDecisions(ctx context.Context, machine, sessio
 		}
 		return s.todoNow(id)
 	}
-	var scoped []proto.AssistantEntry
-	for _, e := range raw {
-		if e.By != "user" || e.Status != "active" {
-			continue
-		}
-		todoID := entryTodoID(e)
-		var todo Todo
-		var hasTodo bool
-		if todoID != "" {
-			todo, hasTodo = lookupTodo(todoID)
-			if hasTodo && todo.DoneAt != nil {
-				continue
-			}
-		}
-		if !livesnapshot.RecentDecision(e, hasTodo, now) {
-			continue
-		}
-		if main {
-			scoped = append(scoped, e)
-			continue
-		}
-		dirID := entryDirectionID(e)
-		matchesSession := e.Source.Session == session || slices.Contains(e.RelayedVia, session)
-		matchesProject := projectSlug != "" && slices.Contains(e.Scope.Project, projectSlug)
-		matchesDir := dirID != "" && dirID == session
-		matchesTodo := hasTodo && ((todo.Supervision != nil && todo.Supervision.Supervisor == session) ||
-			todo.Origin == session ||
-			(todo.DirectionID != "" && todo.DirectionID == session) ||
-			(projectSlug != "" && todo.Project == projectSlug))
-		var inScope bool
-		if len(e.Scope.Project) > 0 || todoID != "" || dirID != "" {
-			inScope = matchesSession || matchesProject || matchesDir || matchesTodo
-		} else {
-			inScope = (e.Source.Card == "" || s.isMain(ctx, e.Source.Session)) || matchesSession
-		}
-		if inScope {
-			scoped = append(scoped, e)
-		}
-	}
+	scoped := entrysources.ScopedUserDecisions(raw, session, projectSlug, main, now, func(id string) (bool, bool, bool) {
+		t, ok := lookupTodo(id)
+		match := ok && (supervisorOf(t) == session || t.Origin == session || t.DirectionID == session || projectSlug != "" && t.Project == projectSlug)
+		return ok, t.DoneAt != nil, match
+	}, func(source string) bool { return s.isMain(ctx, source) })
 	if len(scoped) == 0 {
 		return nil
 	}
-	visible := s.recallMemory(ctx, session, scoped).Entries
-	if len(visible) == 0 {
-		return nil
-	}
-	left := maxBytes
-	seen := map[string]bool{}
-	var out []prompts.RecoveryEntry
-	for i := len(visible) - 1; i >= 0; i-- {
-		e := visible[i]
-		line := formatLedgerUserDecision(e)
-		if line == "" {
-			continue
-		}
-		norm := normalizeMemoryLine(line)
-		if seen[norm] {
-			continue
-		}
-		if len(line) > left {
-			continue
-		}
-		seen[norm] = true
-		left -= len(line)
-		src := fmt.Sprintf("entry/%s trust=%s", e.ID, e.Trust)
-		if e.Source.Session != "" {
-			src += " " + e.Source.Machine + "/" + e.Source.Session
-		}
-		if !e.At.IsZero() {
-			src += " at=" + e.At.UTC().Format(time.RFC3339)
-		}
-		out = append(out, prompts.RecoveryEntry{Source: src, Text: line})
-		if left == 0 || len(out) >= leaderDecisionsMaxCount {
-			break
-		}
-	}
-	return out
+	return entrysources.DecisionSnapshot(s.recallMemory(ctx, session, scoped).Entries, maxBytes, leaderDecisionsMaxCount, normalizeMemoryLine)
 }
 
 func (s *Service) leaderDecisionsSection(ctx context.Context, machine, session string) string {

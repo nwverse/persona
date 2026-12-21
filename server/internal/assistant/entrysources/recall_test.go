@@ -15,7 +15,7 @@ func TestRecallSceneModeAndFailureClosed(t *testing.T) {
 	for _, tc := range []struct {
 		raw  string
 		want RecallScene
-	}{{"main", RecallSceneMain()}, {"leader_context", RecallSceneLeader()}, {"task", RecallSceneTask()}, {"worker_handoff", RecallSceneWorker()}, {"inbox_helper", RecallSceneInbox()}} {
+	}{{"main", RecallSceneMain()}, {"leader_context", RecallSceneLeader()}, {"task", RecallSceneTask()}, {"worker_handoff", RecallSceneWorker()}, {"inbox_helper", RecallSceneInbox()}, {"supervision", RecallSceneSupervision()}} {
 		got, failure := outcome.Unpack(ParseRecallScene(tc.raw))
 		if failure != nil || got != tc.want {
 			t.Fatalf("scene %q = %v, %v", tc.raw, got, failure)

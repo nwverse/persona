@@ -21,3 +21,7 @@ func RenderMemoryEntries(d MemoryEntries) string {
 	}
 	return render("todo/memory_entries", d)
 }
+
+func RenderSupervisionRecall(entries []string) string {
+	return render("todo/supervision_recall", entries)
+}

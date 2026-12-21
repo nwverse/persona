@@ -1020,7 +1020,7 @@ func (msg relayMsg) source() *proto.MessageSource {
 }
 
 // sendRelay performs the assistant.send RPC for a relayed message without marking supervision delivery complete.
-func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMsg) (superviseRoundReply, bool, error) {
+func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMsg, firstAttempt ...bool) (superviseRoundReply, bool, error) {
 	ctx, unfence := s.writerLease.Bind(ctx) // through the node call: it ends when the lease is no longer surely ours
 	defer unfence()
 	if err := context.Cause(ctx); errors.Is(err, db.ErrWriterLeaseLost) {
@@ -1125,7 +1125,12 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		s.clearDeliveryFollowupTurn(to)
 	}
 	steerIssuedAt := time.Now().UTC()
+	if len(firstAttempt) > 0 && firstAttempt[0] && msg.Tool == superviseTool && !spilled && !round {
+		signals, _ := decodeDigestSignals(msg.Signals)
+		params["text"], res.recallReceipt = s.prepareSupervisionRecall(ctx, machine, to, text, supervisionEventInlineLimit(text), signals, false, false)
+	}
 	if err := s.call(ctx, machine, DeviceAssistantSend, params, &res); err != nil {
+		res.finishRecall(false)
 		if supervisequeue.IsSteerTimeout(err) {
 			go s.missingReply().WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
 		}
@@ -1137,6 +1142,9 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		}
 		handed(err)
 		return res, round, supervisequeue.WithWriterRefusal(err)
+	}
+	if res.Queued {
+		res.finishRecall(false)
 	}
 	if s.isBackground(ctx, to) && res.SessionID != "" && res.SessionID != to {
 		s.registerBackgroundRoundFork(ctx, machine, res.SessionID, to)

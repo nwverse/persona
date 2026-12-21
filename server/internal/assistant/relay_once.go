@@ -211,6 +211,7 @@ func (s *Service) confirmSupervisionRelay(ctx context.Context, machine, to strin
 		delays = supervisionConfirmDelays
 	}
 	landed, err := supervisequeue.CheckTranscript(ctx, delays, check)
+	res.finishRecall(landed)
 	if landed && s.confirmTodoRelay(ctx, *msg) {
 		if inDoubt {
 			s.logf("relay to %s: transcript confirmed a try in doubt; queue retirement pending", short(to))
@@ -292,7 +293,7 @@ func (s *Service) tryDirectRelayWithHold(ctx context.Context, machine, to string
 	if msg.Tool == superviseTool && msg.OnceID == "" {
 		msg.OnceID = relayMsgID(to, *msg)
 	}
-	res, round, err := s.sendRelay(ctx, machine, to, *msg)
+	res, round, err := s.sendRelay(ctx, machine, to, *msg, msg.TriedAt.IsZero() && msg.DoubtedAt.IsZero())
 	if msg.Tool != superviseTool {
 		switch {
 		case err == nil && !res.Queued:
@@ -376,7 +377,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	if s.holdMainBackground(ctx, to, msg) {
 		return msg, 0, nil // kept beside the main chat: it goes in with the owner's own next message there
 	}
-	res, round, err := s.sendRelay(ctx, machine, to, msg)
+	res, round, err := s.sendRelay(ctx, machine, to, msg, previous.TriedAt.IsZero() && previous.DoubtedAt.IsZero())
 	if err != nil && !relayInDoubt(err) {
 		if relayFailureOf(err) == relayFailedSetup && sendNotTaken(err) {
 			previous.clearAttemptState()

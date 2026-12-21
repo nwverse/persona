@@ -301,7 +301,7 @@ func readTaskReviewArgs(ctx context.Context, args json.RawMessage, modelLed bool
 		recommendedHasFollowUp: recommendedHasFollowUp}, nil
 }
 
-func (s *Service) toolTaskReview(ctx context.Context, self string, args json.RawMessage) (string, error) {
+func (s *Service) toolTaskReview(ctx context.Context, self string, args json.RawMessage) (answer string, reviewErr error) {
 	modelLed := s.modelLedOrchestration(ctx)
 	reworkCap := s.maxReworkRounds(ctx)
 	rc, err := readTaskReviewArgs(ctx, args, modelLed, time.Now(), coveredByTaskOn(s.settings(ctx)))
@@ -340,6 +340,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", admitErr
 		}
 		prAdmissionWarn = warn
+	}
+	if a.Verdict == reviewNeedsUser || a.Verdict == reviewRework && decided {
+		defer s.supervisionDecisionRecall(ctx, "", self, t.ID, decision.Headline+"\n"+decision.Reason+"\n"+a.NewContext)(&answer, &reviewErr)
 	}
 	s.reviewDismissals.actions.acquire(t.ID)
 	defer s.reviewDismissals.actions.release(t.ID)

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -27,6 +28,17 @@ func RenderEntries(entries []proto.AssistantEntry, language string) string {
 		d.Entries = append(d.Entries, prompts.MemoryEntry{N: i + 1, Text: text})
 	}
 	return prompts.RenderMemoryEntries(d)
+}
+
+func RenderLeaderProjectSection(lang, projectName string, entries []prompts.RecoveryEntry, fn func(prompts.LeaderProjectMemory) string) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	d := prompts.LeaderProjectMemory{Language: lang, Project: projectName, Entries: make([]prompts.MemoryEntry, len(entries))}
+	for i, e := range entries {
+		d.Entries[i] = prompts.MemoryEntry{Text: e.Text}
+	}
+	return fn(d)
 }
 
 // EntryIDs are the assembler ids of entries, in order.
@@ -135,6 +147,21 @@ func MergeHandoff(groups ...[]proto.AssistantEntry) []proto.AssistantEntry {
 		}
 	}
 	return out
+}
+
+func SelectHandoffChannels(all []proto.AssistantEntry, f Assembly, info func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule, extension []Entry) ([]proto.AssistantEntry, []string) {
+	var ruleIDs []string
+	for _, entry := range extension {
+		if entry.IsStanding() {
+			ruleIDs = append(ruleIDs, ExtensionEntryIDPrefix+entry.ID())
+		}
+	}
+	rules, facts := PartitionHandoff(all, ruleIDs)
+	withRules := f
+	withRules.role = RoleHandOffRules
+	ruleEntries, ruleSensitive := SelectEntries(rules, withRules, info, rule)
+	factEntries, factSensitive := SelectEntries(facts, f, info, rule)
+	return MergeHandoff(ruleEntries, factEntries), MergeIDs(ruleSensitive, factSensitive)
 }
 
 // MergeIDs joins id lists in order without duplicates, for the sensitive-id

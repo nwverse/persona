@@ -22,15 +22,19 @@ const (
 	recallSceneTask
 	recallSceneWorker
 	recallSceneInbox
+	recallSceneSupervision
 )
 
-func RecallSceneMain() RecallScene   { return RecallScene{value: recallSceneMain} }
-func RecallSceneLeader() RecallScene { return RecallScene{value: recallSceneLeader} }
-func RecallSceneTask() RecallScene   { return RecallScene{value: recallSceneTask} }
-func RecallSceneWorker() RecallScene { return RecallScene{value: recallSceneWorker} }
-func RecallSceneInbox() RecallScene  { return RecallScene{value: recallSceneInbox} }
+func RecallSceneMain() RecallScene        { return RecallScene{value: recallSceneMain} }
+func RecallSceneLeader() RecallScene      { return RecallScene{value: recallSceneLeader} }
+func RecallSceneTask() RecallScene        { return RecallScene{value: recallSceneTask} }
+func RecallSceneWorker() RecallScene      { return RecallScene{value: recallSceneWorker} }
+func RecallSceneInbox() RecallScene       { return RecallScene{value: recallSceneInbox} }
+func RecallSceneSupervision() RecallScene { return RecallScene{value: recallSceneSupervision} }
 
-func (s RecallScene) valid() bool { return s.value >= recallSceneMain && s.value <= recallSceneInbox }
+func (s RecallScene) valid() bool {
+	return s.value >= recallSceneMain && s.value <= recallSceneSupervision
+}
 
 // Name returns the stable internal trace name for a known scene.
 func (s RecallScene) Name() string {
@@ -45,6 +49,8 @@ func (s RecallScene) Name() string {
 		return "worker"
 	case recallSceneInbox:
 		return "inbox"
+	case recallSceneSupervision:
+		return "supervision"
 	default:
 		return ""
 	}
@@ -82,8 +88,10 @@ func ParseRecallScene(raw string) (out outcome.Of[RecallScene, RecallFailure]) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "main", "assistant_standing", "assistant_recall":
 		return out.Ok(RecallSceneMain())
-	case "leader", "leader_context", "supervision":
+	case "leader", "leader_context":
 		return out.Ok(RecallSceneLeader())
+	case "supervision":
+		return out.Ok(RecallSceneSupervision())
 	case "task":
 		return out.Ok(RecallSceneTask())
 	case "worker", "worker_handoff", "worker_recall":
@@ -301,6 +309,9 @@ func (p recallPort) Recall(ctx context.Context, req RecallRequest) (out outcome.
 	selected, err := p.selectFn(ctx, req, sources)
 	providerErr = errors.Join(providerErr, err, selected.legacy.providerErr, selected.unified.providerErr)
 	mode := RecallModeFromEnvironment(os.Getenv)
+	if req.Scene() == RecallSceneSupervision() {
+		mode = RecallUnified()
+	}
 	legacy := selected.legacy
 	unified := selected.unified
 	legacy.trace = newRecallTrace(req.Scene(), mode, memoryapp.EntryIDs(legacy.entries), memoryapp.EntryIDs(unified.entries), legacy.bytes, unified.bytes, providerErr != nil)

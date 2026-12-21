@@ -1182,6 +1182,14 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	var rejectionKey string
 	var reserved bool
+	var recallReport superviseSignal
+	defer func() {
+		if reportErr == nil && recallReport.Todo != "" {
+			var receipt func(bool)
+			answer, receipt = s.prepareSupervisionRecall(ctx, machine, session, answer, eventFYIBytes, []superviseSignal{recallReport}, true, false)
+			receipt(true)
+		}
+	}()
 	defer func() {
 		if reserved && reportErr != nil {
 			s.upReports.Release(machine, session, now)
@@ -1420,11 +1428,15 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		res, err := s.reportNowSignal(ctx, t, machine, session, a.Kind, text, signalText, evidence, step, steps, now, false)
 		if err == nil {
 			s.clearSpawnedDone(machine, session)
+			recallReport = superviseSignal{Todo: t.ID, Kind: sigReport, Report: a.Kind, Detail: text, Evidence: evidence}
 		}
 		return prefix + res + receipt, err
 	}
 	res, err := s.reportNowSignal(ctx, t, machine, session, a.Kind, text, signalText, evidence, step, steps, now, immediate)
 	if err == nil {
+		if a.Kind == upReportQuestion || a.Kind == upReportBlocked {
+			recallReport = superviseSignal{Todo: t.ID, Kind: sigReport, Report: a.Kind, Detail: text, Evidence: evidence}
+		}
 		if a.Kind == upReportDone {
 			s.noteSpawnedDone(machine, session, now)
 		} else {

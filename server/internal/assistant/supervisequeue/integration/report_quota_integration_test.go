@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,6 +51,25 @@ type reportQuotaStore struct {
 	agents      []db.TodoAgentRow
 	failReceipt atomic.Bool
 	reports     []db.FeedRow
+	recall      func(context.Context) (proto.AssistantEntriesResult, error)
+}
+
+func (s *reportQuotaStore) NewestAssistantEntries(ctx context.Context, _ proto.AssistantEntriesParams, _ bool) (proto.AssistantEntriesResult, error) {
+	if s.recall == nil {
+		return proto.AssistantEntriesResult{}, nil
+	}
+	return s.recall(ctx)
+}
+
+func (*reportQuotaStore) NoteConversationSpaces(context.Context, []db.ConversationSpace) error {
+	return nil
+}
+
+func (*reportQuotaStore) ConversationSpaces(_ context.Context, ids []string) (map[string]string, error) {
+	if slices.Contains(ids, "main-conv") {
+		return map[string]string{"main-conv": ""}, nil
+	}
+	return nil, nil
 }
 
 func (s *reportQuotaStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, error) {
@@ -100,6 +122,59 @@ func (s *reportQuotaStore) FeedItem(_ context.Context, id string) (*db.FeedRow, 
 func (s *reportQuotaStore) reportCount() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.reports) }
 
 func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResult) {
+	st, _, _, report := reportClientWithConfig(t, "")
+	return st, report
+}
+
+type recallReportHub struct{ *backlogHub }
+
+func (h recallReportHub) Hello(ctx context.Context) (assistant.Hello, error) {
+	hello, err := h.backlogHub.Hello(ctx)
+	hello.Assistant.Machines = []string{"server", "box"}
+	return hello, err
+}
+
+type recallReportDevices struct {
+	autoReviewDevices
+	hub *backlogHub
+}
+
+func (d recallReportDevices) Has(id string) bool { return id == "box" || id == "server" }
+
+func (d recallReportDevices) Sessions(id string) ([]proto.Session, bool) {
+	return d.SessionsWhere(id, func(*proto.Session) bool { return true })
+}
+
+func (d recallReportDevices) AppendSessions(dst []proto.Session, id string) ([]proto.Session, bool) {
+	rows, ok := d.Sessions(id)
+	return append(dst, rows...), ok
+}
+
+func (d recallReportDevices) SessionsWhere(id string, keep func(*proto.Session) bool) ([]proto.Session, bool) {
+	d.hub.mu.Lock()
+	defer d.hub.mu.Unlock()
+	var out []proto.Session
+	for _, row := range d.hub.sessions {
+		if row.MachineID == id && keep(&row) {
+			out = append(out, row)
+		}
+	}
+	return out, d.Has(id)
+}
+
+func (d recallReportDevices) Session(id, sid string) (proto.Session, bool) {
+	rows, _ := d.SessionsWhere(id, func(row *proto.Session) bool { return row.SessionID == sid })
+	if len(rows) == 0 {
+		return proto.Session{}, false
+	}
+	return rows[0], true
+}
+
+func (d recallReportDevices) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
+	return d.hub.DeviceCall(ctx, assistant.DeviceCall{Device: id, Method: method, Params: params})
+}
+
+func reportClientWithConfig(t *testing.T, config string) (*reportQuotaStore, *assistant.Service, *backlogHub, func(string) proto.ToolResult) {
 	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
@@ -109,6 +184,9 @@ func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResul
 		"main":                  "main-conv",
 		"auto_supervision_mode": "all",
 	})
+	if config != "" {
+		base.seedSetting("assistant", map[string]any{"machine_id": "server", "main": "main-conv", "main_machine_id": "server", "auto_supervision_mode": "all"})
+	}
 	base.todos = []db.TodoRow{
 		{ID: "todo_agy_quota", Title: "AGY Quota Test", Origin: "main-conv", CreatedAt: now.Add(-time.Hour), UpdatedAt: now},
 	}
@@ -132,11 +210,15 @@ func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResul
 	lead := proto.Session{SessionID: "main-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	worker := proto.Session{SessionID: "agy-worker-1", MachineID: "box", Cwd: "/code/app", Agent: "agy", Status: proto.StatusWorking}
 	hub := &backlogHub{sessions: []proto.Session{lead, worker}, transcript: map[string][]proto.Item{}}
+	var devices assistant.Devices = reportQuotaDevices{}
+	var transport assistant.Hub = hub
+	if config != "" {
+		devices, transport = recallReportDevices{hub: hub}, recallReportHub{hub}
+		hub.sessions[1].Status, hub.sessions[1].State = proto.StatusDone, proto.StateUnread
+	}
 	svc := assistant.New(assistant.Options{
-		Hub:     hub,
-		Devices: reportQuotaDevices{},
-		Store:   func() assistant.Store { return st },
-		Modules: []modapi.Module{},
+		Hub: transport, Devices: devices, Store: func() assistant.Store { return st },
+		Modules: []modapi.Module{}, RepositoryConfig: config, Logf: t.Logf,
 	})
 
 	report := func(raw string) proto.ToolResult {
@@ -161,7 +243,81 @@ func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResul
 		return res
 	}
 
-	return st, report
+	return st, svc, hub, report
+}
+
+func TestSupervisionRecallReportDeliveryAndReplay(t *testing.T) {
+	for _, mode := range []string{"off", "match", "no-match", "timeout", "disconnect", "rollback"} {
+		t.Run(mode, func(t *testing.T) {
+			config := filepath.Join(t.TempDir(), "manager.json")
+			if mode != "off" {
+				if err := os.WriteFile(config, []byte(`{"assistant":{"supervision_recall":true}}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			synctest.Test(t, func(t *testing.T) {
+				st, svc, hub, report := reportClientWithConfig(t, config)
+				var calls atomic.Int32
+				const message = "Blocked on certificate expiry"
+				const lesson = "Earlier certificate expiry recovered after reload."
+				const rule = "Confirm before deploying to a gateway."
+				st.recall = func(ctx context.Context) (proto.AssistantEntriesResult, error) {
+					calls.Add(1)
+					if st.reportCount() != 1 {
+						t.Error("provider ran before the report was recorded")
+					}
+					switch mode {
+					case "match":
+						scope := proto.AssistantEntryScope{Executor: "assistant"}
+						return proto.AssistantEntriesResult{Entries: []proto.AssistantEntry{
+							{ID: "rule", Text: rule, Status: proto.AssistantEntryStatusActive, Type: proto.AssistantEntryTypeRule, By: "user", Trust: "user_verbatim", Scope: scope},
+							{ID: "prior-failure", Text: lesson, Status: proto.AssistantEntryStatusActive, Type: proto.AssistantEntryTypeFact, Scope: scope},
+						}}, nil
+					case "timeout":
+						<-ctx.Done()
+						return proto.AssistantEntriesResult{}, ctx.Err()
+					case "disconnect":
+						return proto.AssistantEntriesResult{}, errors.New("provider disconnected")
+					default:
+						return proto.AssistantEntriesResult{}, nil
+					}
+				}
+				args, err := json.Marshal(map[string]any{
+					"kind": "blocked", "text": message, "report_id": "10000000-0000-4000-8000-000000000004",
+					"reported_at": time.Now().UTC(), "report_todo_id": "todo_agy_quota",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				first := report(string(args))
+				replayed := report(string(args))
+				if first.IsError || replayed.IsError || st.reportCount() != 1 || first.Content[0].Text != replayed.Content[0].Text {
+					t.Fatalf("report did not settle exactly once: %+v, %+v", first, replayed)
+				}
+				if mode == "rollback" {
+					if err := os.WriteFile(config, []byte(`{"assistant":{"supervision_recall":false}}`), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(3 * time.Minute)
+				synctest.Wait()
+				svc.SessionsChanged(t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: hub.sessions[:1]})
+				synctest.Wait()
+				var sent []string
+				for _, send := range hub.snapshotSends() {
+					if send.SessionID == "main-conv" && strings.Contains(send.Text, message) {
+						sent = append(sent, send.Text)
+					}
+				}
+				if len(sent) != 1 || strings.Contains(sent[0], lesson) != (mode == "match") || strings.Contains(sent[0], rule) != (mode == "match") {
+					t.Fatalf("original report or recall delivery mismatch: %v (provider reads: %d, queue: %d)", hub.snapshotSends(), calls.Load(), queueLenFor(st.backlogStore, "main-conv"))
+				}
+				if (calls.Load() > 0) != (mode != "off" && mode != "rollback") {
+					t.Fatalf("unexpected reads: %d", calls.Load())
+				}
+			})
+		})
+	}
 }
 
 func TestWorkerReportReceiptRetryKeepsOneEntry(t *testing.T) {

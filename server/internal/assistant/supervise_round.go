@@ -65,12 +65,20 @@ func backgroundKeepsContext(cfg Settings) bool {
 type superviseRoundReply struct {
 	holdAt          time.Time
 	holdLease       supervisionHoldLease
+	recallReceipt   func(bool)
 	SessionID       string `json:"session_id"`
 	Queued          bool   `json:"queued"`
 	QueuedDurable   bool   `json:"queued_durable,omitempty"`
 	Context         string `json:"context"`
 	Why             string `json:"why"`
 	TranscriptBytes int64  `json:"transcript_bytes"`
+}
+
+func (r *superviseRoundReply) finishRecall(delivered bool) {
+	if r.recallReceipt != nil {
+		r.recallReceipt(delivered)
+		r.recallReceipt = nil
+	}
 }
 
 // backgroundRoundForksKey persists manager-attested background supervision round forks across restarts (#12650).

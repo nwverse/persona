@@ -706,9 +706,13 @@ func (s *Service) sendLeaderSupervision(ctx context.Context, lead TodoAgent, tex
 	if id != "" {
 		params["client_msg_id"] = id
 	}
+	deliveryText, recallReceipt := s.prepareSupervisionRecall(ctx, lead.MachineID, lead.SessionID, text, eventSupervisionBytes, list, false, false)
+	params["text"] = deliveryText
 	if err := s.call(ctx, lead.MachineID, DeviceSessionSend, params, &reply); err != nil {
+		recallReceipt(false)
 		return err
 	}
+	recallReceipt(reply.OK && !reply.queued())
 	if err := s.ackTodoLeaderDelivery(ctx, reply, attempts); err != nil {
 		s.logf("to-do Outbox: could not record leader receipt: %v", err)
 	}
@@ -783,7 +787,7 @@ func (s *Service) leaderTaskReview(ctx context.Context, machine, session string,
 // rounds, then it goes up); needs_user sends the question to whoever handed the leader its task.
 // No conclusion card, "Please verify" or other card goes to the user,
 // and no other task is reachable: it is the leader's direct worker (its ledger names this leader) or nothing.
-func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.RawMessage) (string, error) {
+func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.RawMessage) (answer string, reviewErr error) {
 	var a struct {
 		TodoID        string         `json:"todo_id"`
 		Verdict       string         `json:"verdict"`
@@ -867,6 +871,9 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	if a.Verdict == reviewNeedsUser && up == "" {
 		return "", errors.New("your own task has nobody to hand a decision to: decide it yourself, or review the worker with the other verdicts")
+	}
+	if a.Verdict == reviewNeedsUser {
+		defer s.supervisionDecisionRecall(ctx, lead.MachineID, lead.SessionID, t.ID, a.Reason+"\n"+a.Note+"\n"+a.Recommend)(&answer, &reviewErr)
 	}
 	checks := make([]ReviewCheck, 0, len(a.Checks))
 	for _, c := range a.Checks {

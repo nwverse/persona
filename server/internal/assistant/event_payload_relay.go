@@ -48,10 +48,7 @@ func (s *Service) budgetSupervisionEvent(ctx context.Context, machine, to, onceI
 	if header == "" {
 		return text, false, nil
 	}
-	budget := eventSupervisionBytes
-	if in := prompts.ParseInjected(header); in != nil && in.Level == supervisionInfo {
-		budget = eventFYIBytes
-	}
+	budget := supervisionEventInlineLimit(header)
 	if len(text) <= budget {
 		return text, false, nil
 	}
@@ -82,6 +79,13 @@ func (s *Service) budgetSupervisionEvent(ctx context.Context, machine, to, onceI
 		return text, false, err
 	}
 	return header + "\n\n" + body, true, nil
+}
+
+func supervisionEventInlineLimit(text string) int {
+	if in := prompts.ParseInjected(text); in != nil && in.Level == supervisionInfo {
+		return eventFYIBytes
+	}
+	return eventSupervisionBytes
 }
 
 func supervisionEventActionable(g superviseSignal) bool {

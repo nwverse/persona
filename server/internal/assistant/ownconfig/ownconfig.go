@@ -74,6 +74,7 @@ type Config struct {
 		AutoApproveReversibleSettings bool                        `json:"auto_approve_reversible_settings"`
 		InternalFleetAutonomy         bool                        `json:"internal_fleet_autonomy"`
 		SupervisionBatchMinutes       *int                        `json:"supervision_batch_minutes"`
+		SupervisionRecall             bool                        `json:"supervision_recall,omitempty"`
 		TaskExecutionWaitSeconds      *int                        `json:"task_execution_wait_seconds"`
 		TaskExecutionLegacyFallback   *bool                       `json:"task_execution_legacy_fallback"`
 		NodeUpdateHandoffGraceSeconds *int                        `json:"node_update_handoff_grace_seconds"`
@@ -171,7 +172,7 @@ func Read(file string, maxSupervisionBatchMinutes int) (Config, error) {
 	}
 	b, err := managerconf.Sections(file, "project_review", "assistant.assistant_rewind_enabled", "assistant.auto_memory", "assistant.command_gate", "assistant.auto_fresh_segment",
 		"assistant.closed_worktree_ttl_hours", "assistant.internal_fleet_autonomy", "assistant.sota_tool_surface", "assistant.write_boundary",
-		"assistant.info_tag_exit_timeout_seconds")
+		"assistant.info_tag_exit_timeout_seconds", "assistant.supervision_recall")
 	if err != nil {
 		if os.IsNotExist(err) {
 			return c, nil

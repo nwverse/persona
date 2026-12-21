@@ -60,6 +60,34 @@ func (f *fakeBatchSource) readCount(t *testing.T, c *BatchCache[[]string]) int {
 	return f.reads
 }
 
+func TestBatchCacheSupervisionRecallRequiresCurrentHealthyVersion(t *testing.T) {
+	src := &fakeBatchSource{now: time.Now(), batch: []string{"current rule"}}
+	c := NewBatchCache(src.read, src.generation, func(b []string) bool { return len(b) > 0 }, src.clock)
+	version := c.RecallVersion()
+	read := func() {
+		t.Helper()
+		if _, err := c.Get(t.Context(), time.Second, errors.New("slow")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read()
+	if !c.RecallCurrent(version) {
+		t.Fatal("healthy version rejected")
+	}
+	c.Invalidate()
+	if c.RecallCurrent(version) {
+		t.Fatal("recalled a version revoked by a live change")
+	}
+	src.mu.Lock()
+	src.failed = true
+	src.mu.Unlock()
+	version = c.RecallVersion()
+	read()
+	if c.RecallCurrent(version) {
+		t.Fatal("recalled stale fallback after a failed refresh")
+	}
+}
+
 // TestBatchCacheStaleWhileRevalidateAndBackoff verifies stale-cache resilience end-to-end:
 //   - same-generation failures retain a non-empty previous good batch up to 15m;
 //   - bounded exponential backoff follows 10s -> 20s -> 30s (capped at 30s);

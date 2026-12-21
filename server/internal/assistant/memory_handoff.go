@@ -75,18 +75,8 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 }
 
 func assembleHandoffChannels(all []proto.AssistantEntry, f assembleFor, info func(proto.AssistantEntry) infoUse, ext memoryExtensionBatch) assembled {
-	ruleIDs := make([]string, 0, len(ext.Entries))
-	for _, e := range ext.Entries {
-		if e.IsStanding() {
-			ruleIDs = append(ruleIDs, memoryExtensionIDPrefix+e.ID())
-		}
-	}
-	rules, facts := memoryapp.PartitionHandoff(all, ruleIDs)
-	rf := f
-	rf.Role = memoryapp.RoleHandOffRules
-	ra := assembleEntries(rules, rf, info)
-	fa := assembleEntries(facts, f, info)
-	return assembled{Entries: memoryapp.MergeHandoff(ra.Entries, fa.Entries), Sensitive: memoryapp.MergeIDs(ra.Sensitive, fa.Sensitive)}
+	entries, sensitive := memoryapp.SelectHandoffChannels(all, memoryAssembly(f), info, memoryUsage, ext.Entries)
+	return assembled{Entries: entries, Sensitive: sensitive}
 }
 func (s *Service) handOffMemoryContext(ctx context.Context, t PlanTask, machine string) (string, assembled) {
 	a := s.handOffMemory(ctx, t, machine)
