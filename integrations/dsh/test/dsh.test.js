@@ -196,6 +196,56 @@ test('DSH fold pagination starts at the requested sequence even when the range e
   assert.deepEqual([...first.items, ...second.items, ...last.items].map(({ seq }) => seq), Array.from({ length: 2401 }, (_, i) => i + 101))
 })
 
+test('DSH fold pagination narrows the read window when controller pages carry fewer than 200 events', async (t) => {
+  const { n, ctl, rt } = await setup(t)
+  const events = Array.from({ length: 1500 }, (_, seq) => text(seq, 'assistant', `message ${seq}`))
+  ctl.add('session-fold-capped', {}, events)
+  ctl.add('session-fold-gap', {}, events.slice(0, 50))
+  const origPage = ctl.page.bind(ctl)
+  ctl.page = async (req) => {
+    if (req.address?.sessionId === 'session-fold-capped') {
+      const capped = await origPage({ ...req, maxMessages: Math.min(req.maxMessages ?? 200, 50) })
+      return {
+        records: [{ type: 'checkpoint' }, ...capped.records],
+        hasMore: capped.hasMore,
+      }
+    }
+    if (req.address?.sessionId === 'session-fold-gap') {
+      return { records: [{ type: 'checkpoint' }], hasMore: true }
+    }
+    return origPage(req)
+  }
+  rt.start()
+  await n.ready
+
+  const seen = []
+  let fromSeq = 101
+  let guard = 0
+  while (guard++ < 10) {
+    const batch = await n.peer.call('session.items', {
+      session_id: 'session-fold-capped',
+      from_seq: fromSeq,
+      through_seq: 1500,
+    })
+    assert.equal(batch.from_seq, fromSeq - 1)
+    assert.ok(batch.to_seq >= fromSeq)
+    seen.push(...batch.items)
+    fromSeq = batch.to_seq + 1
+    if (!batch.more) break
+  }
+  assert.equal(fromSeq, 1501)
+  assert.deepEqual(
+    seen.map(({ seq }) => seq),
+    Array.from({ length: 1400 }, (_, i) => i + 101),
+    'all folded items from seq 101..1500 must be returned without gaps or errors',
+  )
+
+  await assert.rejects(
+    n.peer.call('session.items', { session_id: 'session-fold-gap', from_seq: 1, through_seq: 50 }),
+    { code: 'unavailable' },
+  )
+})
+
 test('catch-up over more than 2,000 DSH events begins at the requested cursor', async (t) => {
   const { n, ctl, rt } = await setup(t)
   const events = Array.from({ length: 2501 }, (_, seq) => text(seq, seq % 2 === 0 ? 'user' : 'assistant', `message ${seq}`))
@@ -618,6 +668,39 @@ test('plan reviews and questions go to the phone; a timed question answered late
   release({ answers: { 'Which db?': 'pg' } })
   await until('late answer', () => answered.length === 1)
   assert.deepEqual(answered[0], { callId: 'call_q', answer: { answers: [{ id: 'q1', selected: ['pg'] }] } })
+})
+
+test('non-timeout abort of a timed question in phone mode withdraws the phone card and ignores late answers', async (t) => {
+  const { n, ctl, ev, rt, answered } = await setup(t, { interactions: 'phone' })
+  ctl.add('session-q-cancel', {})
+  rt.start()
+  await n.ready
+  await until('listed', () => n.last('runtime.sessions'))
+  const agent = { session: { id: 'session-q-cancel' } }
+  const q = { id: 'q1', question: 'Which db?', options: [{ label: 'pg' }, { label: 'sqlite' }] }
+
+  const phone = deferred()
+  n.resolve = () => phone.promise
+  const wait = new AbortController()
+  const pending = ev.waterfall(
+    'user-questions/request',
+    { agent, questions: [q], signal: wait.signal, wait: { callId: 'call_cancel_phone', timed: true } },
+    () => { throw new Error('no answerer') },
+  )
+  await until('question card opened', () => n.asked.length === 1)
+
+  wait.abort(new Error('ASK_CANCELLED'))
+  await assert.rejects(pending, /ASK_CANCELLED/)
+  try {
+    await until('non-timeout abort withdraws the timed question card', () => n.last('interaction.cancel')?.id === n.asked[0].id, 1000)
+
+    phone.resolve({ answers: { 'Which db?': 'sqlite' } })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(answered.length, 0, 'cancelled timed question must not deliver a late answer')
+  } finally {
+    phone.resolve({ dismiss: true })
+    await until('pending ask settled', () => !rt.busy(), 500).catch(() => {})
+  }
 })
 
 test('both mode lets the phone win an approval, aborts Web, and keeps fallback behavior (#10176)', async (t) => {
