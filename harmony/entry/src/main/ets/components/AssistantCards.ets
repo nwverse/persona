@@ -2,6 +2,7 @@ import {
   askHasExecutionOffer,
   ExecutionPermissionChoice,
   parseExecutionPermission,
+  permissionModeKey,
   resolveExecutionChoice
 } from '../core/ExecutionPermission';
 import { directUserRequest, interactionIsDelegated, interactionPermissionSubject } from '../models/InteractionDecision';
@@ -56,12 +57,13 @@ import { ComposeListItemV2, ContentItemV2, LengthMetrics } from '@kit.ArkUI';
 import { image } from '@kit.ImageKit';
 import {
   FoldRunningTaskResult,
-  RowStepsCountLabels,
+  PlanSettledCoveredTask,
   RowStepsModel,
+  RowStepsSubtask,
   SupersededInfo,
   SupersededTarget,
+  UnstartedHandoffMeta,
   VisualEvidenceScreenshot,
-  buildTodoRowSteps,
   extractVisualEvidenceScreenshots,
   fileBaseName,
   findSupersededFailedStartTargets,
@@ -76,7 +78,7 @@ import {
 } from '../core/AssistantCardText';
 import { ClientModel } from '../models/ClientModel';
 import { deviceFeatures } from '../models/DeviceFeatures';
-import { AssistantFeedModel } from '../models/AssistantFeed';
+import { AssistantFeedModel, PlanEditTask } from '../models/AssistantFeed';
 import { decodeDirectStartReceipt, dispatchBindingLabel, receiptDispatchLink } from '../core/AssistantDispatch';
 import { NavigationContext } from '../models/NavigationContext';
 import { DecisionPager, orderedDecisions } from '../models/DecisionPager';
@@ -150,8 +152,14 @@ import {
   dispatchSession,
   dispatchTodo,
   moreDotsGlyph,
+  outlineOpenTaskContent,
+  PlanSummaryView,
+  planSubtaskContent,
+  planSummaryContent,
+  planExecutionChoice,
   startFailureStrings,
-  supersededCopyStrings
+  supersededCopyStrings,
+  trayOutlineSteps
 } from './AssistantPlanCard';
 
 class TaskQuestionRow {
@@ -597,13 +605,6 @@ export struct AssistantCards {
     return !done && Wire.text(delivery, 'unblock') === 'user' && ['pr', 'merged', 'off'].includes(Wire.text(delivery, 'state'));
   }
 
-  private rowStepsCountLabels(): RowStepsCountLabels {
-    return {
-      stepFormat: tr('w42b2_row_step_count'),
-      subtasksFormat: tr('w42b2_row_subtask_count')
-    };
-  }
-
   private blockedChoiceFor(todo: Record<string, Object>): string {
     const ask = Wire.object(todo, 'ask');
     const askedAt = Wire.text(ask, 'asked_at');
@@ -703,59 +704,8 @@ export struct AssistantCards {
     return filtered.filter((row: TaskTrayRow) => row.kind !== 'todo' || folded.visibleRootIds.has(row.id));
   }
 
-  private rowStepsStatusOf(todoObj: Object): string {
-    const td = todoObj as Record<string, Object>;
-    if (Wire.text(td, 'start_error')) return 'failed';
-    if (Wire.text(td, 'done_at') || Wire.bool(td, 'done')) return 'done';
-    const agents = Wire.rows(td, 'agents').filter((a: Record<string, Object>) =>
-      !Wire.text(a, 'released_at') && !Wire.text(a, 'dismissed_at')
-    );
-    for (let i = 0; i < agents.length; i++) {
-      const a = agents[i];
-      const m = Wire.text(a, 'machine_id');
-      const sid = Wire.text(a, 'session_id');
-      const sess = this.model.sessions.find((s: ResourceRow) =>
-        s.manager === this.feed.owner &&
-        (!s.group || s.group === this.model.profile.id) &&
-        s.machine === m && (s.session || s.id) === sid
-      );
-      if (!sess || Wire.text(a, 'start_error')) continue;
-      if (sess.state === 'needs_you') return 'needs_you';
-      if (sess.state === 'working') return 'working';
-      if (sess.state === 'waiting') return 'waiting';
-      if (sess.state === 'unread') return 'unread';
-    }
-    return 'not_started';
-  }
-
-  private leadSessionDataForTodo(todo: Record<string, Object>): Record<string, Object> | undefined {
-    const agents = Wire.rows(todo, 'agents').filter((a: Record<string, Object>) =>
-      !Wire.text(a, 'released_at') && !Wire.text(a, 'dismissed_at')
-    );
-    for (let i = 0; i < agents.length; i++) {
-      const a = agents[i];
-      const m = Wire.text(a, 'machine_id');
-      const sid = Wire.text(a, 'session_id');
-      const sess = this.model.sessions.find((s: ResourceRow) =>
-        s.manager === this.feed.owner &&
-        (!s.group || s.group === this.model.profile.id) &&
-        s.machine === m && (s.session || s.id) === sid
-      );
-      if (sess) return sess.data();
-    }
-    return undefined;
-  }
-
   private rowStepsFor(entry: TaskTrayRow): RowStepsModel | undefined {
-    if (entry.kind !== 'todo' || entry.bucket !== 'progress') return undefined;
-    return buildTodoRowSteps({
-      todo: entry.data,
-      todos: allFeedTodos(this.feed),
-      leadSession: this.leadSessionDataForTodo(entry.data),
-      statusOf: (td: Object): string => this.rowStepsStatusOf(td),
-      usageLimit: entry.status === 'usage_limit',
-      labels: this.rowStepsCountLabels()
-    });
+    return trayOutlineSteps(this.model, this.feed, entry);
   }
 
   private subtaskStateLabel(state: string): string {
@@ -1754,16 +1704,140 @@ export struct AssistantCards {
     if (this.active && id && ['plan', 'receipt'].includes(kind)) this.onOpenCard(id, kind);
   }
 
+  // Navigation and plan writes belong to the feed host. The card supplies live presentation values.
+  @Builder planDetailButton(item: Record<string, Object>, summary: () => PlanSummaryView) {
+    Button({ type: ButtonType.Normal }) {
+      planSummaryContent(summary, this.environment)
+    }.buttonStyle(ButtonStyleMode.NORMAL).backgroundColor(Colors.styleCard || Colors.sheetBackground).borderRadius(Tokens.card)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.card })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
+      .padding(Tokens.page).width('100%').constraintSize({ minHeight: Tokens.touch }).enabled(this.active)
+      .onClick(() => { Haptics.tap(); this.openDetail(item); })
+      .id('assistant.detail.plan.' + Wire.text(item, 'id')).accessibilityText(summary().accessibilityText)
+  }
+
+  private planIsPending(item: Record<string, Object>): boolean {
+    return this.feed.planIsPendingStart(this.planId(item));
+  }
+
+  @Builder planEditButton(item: Record<string, Object>) {
+    if (this.planIsPending(item)) {
+      Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.edit).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }
+        .attributeModifier(ButtonStyles.chrome).accessibilityText(tr('edit')).enabled(this.feed.planCanEdit(this.planId(item)))
+        .onClick(() => this.feed.editPlan(this.planId(item))).id('assistant.plan.edit')
+    }
+  }
+
+  @Builder planStartButton(item: Record<string, Object>, label: () => string, enabled: () => boolean, startPlan: (id: string) => void) {
+    if (this.planIsPending(item)) {
+      Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_feed_start')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('assistant_feed_start', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(label()).bindTips(label()).id('assistant.plan.start')
+        .enabled(enabled()).onClick(() => startPlan(this.planId(item)))
+    }
+  }
+
+  @Builder planOverlapAction(item: Record<string, Object>) {
+    if (this.feed.planActionTodoId(this.planId(item))) {
+      Button(tr('assistant_detail_open_task'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+        .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .fontColor(Colors.link)
+        .onClick(() => this.openTodo(this.feed.planActionTodoId(this.planId(item))))
+        .id('assistant.plan.overlap.open')
+    } else {
+      Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).enabled(!this.feed.planLoading(this.planId(item)))
+        .onClick(() => this.feed.refreshPlan(this.planId(item)))
+    }
+  }
+
+  private planTaskExecChoice(item: Record<string, Object>, index: number): ExecutionPermissionChoice | null {
+    return planExecutionChoice(this.model, this.feed, item, index);
+  }
+
+  @Builder planPermissionModes(item: Record<string, Object>, index: number) {
+    if (this.planTaskExecChoice(item, index)) {
+      if (this.planTaskExecChoice(item, index)!.canAdjust) {
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+          ForEach(this.planTaskExecChoice(item, index)!.allowedModes, (m: string) => {
+            Button(permissionModeKey(m) ? tr(permissionModeKey(m)) : m, {
+              type: ButtonType.Capsule,
+              buttonStyle: this.planTaskExecChoice(item, index)!.selectedMode === m ? ButtonStyleMode.EMPHASIZED : ButtonStyleMode.NORMAL
+            })
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .onClick(() => {
+                const choice = this.planTaskExecChoice(item, index);
+                if (choice) this.feed.setPlanPermissionOverride(this.planId(item), index, m === choice.effectiveMode ? '' : m);
+              })
+          }, (m: string) => m)
+        }.width('100%')
+      } else if (this.planTaskExecChoice(item, index)!.isBlocked && this.planTaskExecChoice(item, index)!.canFallbackToDefault) {
+        Button(tr('perm_use_default_once'), { type: ButtonType.Capsule })
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .onClick(() => this.feed.setPlanPermissionOverride(this.planId(item), index, 'default'))
+      }
+    }
+  }
+
+  private plannedTaskCoveredTargetId(task: Record<string, Object>): string {
+    const cov = Wire.object(task, 'covered_by');
+    const covId = Wire.text(cov, 'todo_id') || parseTodoUrlId(Wire.text(cov, 'todo_url'));
+    if (covId) return covId;
+    const tid = Wire.text(task, 'todo_id');
+    if (!tid) return '';
+    return this.supersededInfoForTodo({}, tid)?.todoId || '';
+  }
+
+  @Builder planCoveredTaskButton(notice: UnstartedHandoffMeta, task: Record<string, Object>, index: number) {
+    if (notice.kind === 'covered') {
+      if (this.plannedTaskCoveredTargetId(task) || Wire.text(Wire.object(task, 'covered_by'), 'todo_url')) {
+        Button(tr('w42b2_plan_view_task'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+          .constraintSize({ minHeight: Tokens.touch })
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.link)
+          .onClick(() => {
+            const cov = Wire.object(task, 'covered_by');
+            this.openCoveringTodoTarget(this.plannedTaskCoveredTargetId(task), Wire.text(cov, 'todo_title'), Wire.text(cov, 'todo_url'));
+          })
+          .id('assistant.plan.task.view_covering.' + String(index))
+      }
+    }
+  }
+
+  @Builder planSettledTaskButton(item: Record<string, Object>, cov: PlanSettledCoveredTask, idx: number) {
+    if (cov.todoId || cov.todoUrl) {
+      Button(tr('w42b2_plan_view_task'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+        .constraintSize({ minHeight: Tokens.touch })
+        .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontColor(Colors.link)
+        .onClick(() => this.openCoveringTodoTarget(cov.todoId || '', cov.todoTitle || '', cov.todoUrl || ''))
+        .id('assistant.plan.settled.view.' + this.planId(item) + '.' + String(idx))
+    }
+  }
+
   @Builder renderPlan(item: Record<string, Object>, summary: boolean, actionsPinned: boolean) {
     AssistantPlanCard({
       model: this.model, feed: this.feed, item: item, active: this.active, detailOnly: this.detailOnly,
       summary: summary, actionsPinned: actionsPinned,
-      onOpenDetail: (source: Record<string, Object>) => this.openDetail(source),
-      onOpenTodo: (id: string) => this.openTodo(id),
-      onOpenCoveringTodo: (id: string, title: string, url: string) => this.openCoveringTodoTarget(id, title, url),
+      detailButton: (current: Record<string, Object>, view: () => PlanSummaryView): void => this.planDetailButton(current, view),
+      editButton: (current: Record<string, Object>): void => this.planEditButton(current),
+      startButton: (current: Record<string, Object>, label: () => string, enabled: () => boolean, startPlan: (id: string) => void): void =>
+        this.planStartButton(current, label, enabled, startPlan),
+      overlapAction: (current: Record<string, Object>): void => this.planOverlapAction(current),
+      permissionModes: (current: Record<string, Object>, index: number): void => this.planPermissionModes(current, index),
+      coveredTaskButton: (notice: UnstartedHandoffMeta, task: Record<string, Object>, index: number): void =>
+        this.planCoveredTaskButton(notice, task, index),
+      settledTaskButton: (current: Record<string, Object>, cov: PlanSettledCoveredTask, idx: number): void =>
+        this.planSettledTaskButton(current, cov, idx),
       onLink: (address: string) => this.onLink(address),
-      supersededTargetsMap: (): Map<string, SupersededTarget> => this.supersededTargetsMap(),
-      coveringTodoId: (id: string): string => this.supersededInfoForTodo({}, id)?.todoId || ''
+      supersededTargetsMap: (): Map<string, SupersededTarget> => this.supersededTargetsMap()
     })
   }
 
@@ -2136,12 +2210,34 @@ export struct AssistantCards {
     }
   }
 
+  @Builder traySubtaskButton(sub: RowStepsSubtask) {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      planSubtaskContent(sub, this.subtaskStateLabel(sub.state), this.environment)
+    }
+      .width('100%').padding({ left: 22, right: 12 }).backgroundColor(Color.Transparent)
+      .accessibilityText(tr('w42b2_open_subtask_a11y').replace('{title}', sub.title)
+        .replace('{state}', this.subtaskStateLabel(sub.state)))
+      .onClick(() => { Haptics.tap(); this.openSubtaskById(sub.id); })
+      .id('action-tray.step.' + sub.id)
+  }
+
+  @Builder trayOpenTaskButton(entry: TaskTrayRow) {
+    if (entry.resource) {
+      Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+        outlineOpenTaskContent(this.environment)
+      }
+        .constraintSize({ minHeight: Tokens.touch }).padding({ left: 34, right: 12 }).backgroundColor(Color.Transparent)
+        .accessibilityText(tr('card_action_open_task') + ' ' + entry.title)
+        .onClick(() => { this.trayOpen = false; this.onOpenTodo(entry.resource!); })
+        .id('action-tray.open-task.' + entry.id)
+    }
+  }
+
   @Builder trayProgressStepsBody(entry: TaskTrayRow, steps: RowStepsModel) {
     AssistantPlanOutline({
       entry: entry, steps: steps,
-      subtaskStateLabel: (state: string): string => this.subtaskStateLabel(state),
-      onOpenSubtask: (id: string) => this.openSubtaskById(id),
-      onOpenTodo: (row: ResourceRow) => { this.trayOpen = false; this.onOpenTodo(row); }
+      subtaskButton: (sub: RowStepsSubtask): void => this.traySubtaskButton(sub),
+      openTaskButton: (row: TaskTrayRow): void => this.trayOpenTaskButton(row)
     })
   }
 
@@ -3099,9 +3195,26 @@ export struct AssistantCards {
     }.width('100%').height('100%').backgroundColor(Colors.sheetBackground).id('tasks-board')
   }
 
+  @Builder trayPlanButtons(entry: TaskTrayRow, label: () => string, enabled: () => boolean, trayPlanAction: (kind: string) => void) {
+    Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(8),cross:LengthMetrics.vp(8)}}) {
+      Button(label())
+        .attributeModifier(ButtonStyles.primary).flexGrow(1).flexShrink(0).id('tray.plan.start')
+        .enabled(enabled())
+        .onClick(() => trayPlanAction('start'))
+      Row({space:8}) {
+        Button(tr('tray_plan_edit')).attributeModifier(ButtonStyles.secondary).id('tray.plan.edit')
+          .enabled(this.feed.planCanEdit(entry.id)).onClick(() => trayPlanAction('edit'))
+        Button(tr('tray_plan_dismiss')).attributeModifier(ButtonStyles.secondary).id('assistant.plan.dismiss')
+          .enabled(this.feed.planCanDismiss(entry.id)).onClick(() => trayPlanAction('dismiss'))
+      }.flexShrink(0)
+    }.width('100%').padding({left:16,right:16,top:8,bottom:8})
+  }
+
   @Builder pinnedPlanActions(entry: TaskTrayRow, owner: string) {
     AssistantPlanCard({
       model: this.model, feed: this.feed, item: entry.data, footerEntry: entry, trayOwner: owner,
+      trayButtons: (current: TaskTrayRow, label: () => string, enabled: () => boolean, action: (kind: string) => void): void =>
+        this.trayPlanButtons(current, label, enabled, action),
       currentPinnedPlan: (scope: string): TaskTrayRow | undefined => scope === this.trayOwner ? this.pinnedTrayPlan : undefined,
       onFooterHeight: (height: number) => {
         if (height > 0 && Math.abs(height - this.planActionsHeight) > 0.5) this.planActionsHeight = height;
@@ -4485,7 +4598,10 @@ export struct AssistantCards {
       if (this.directStartReceipt) this.directStartCard(item)
       else this.taskCarryover(item)
     }
-    else if (Wire.text(item, 'kind') === 'plan') this.renderPlan(item, !this.detailOnly, false)
+    else if (Wire.text(item, 'kind') === 'plan') {
+      if (this.detailOnly) this.renderPlan(item, false, false)
+      else this.renderPlan(item, true, false)
+    }
     else if (Wire.text(item, 'kind') === 'receipt') { if (this.detailOnly) this.receipt(item); else this.receiptSummary(item) }
     else if (Wire.text(item,'kind')==='brief' || Wire.text(item,'kind')==='today') AssistantBriefCard({model:this.model,feed:this.feed,item:item,active:this.active,onOpenTriage:() => this.onOpenTriage(),onOpen:(row:ResourceRow) => this.onOpenResource(row),onOpenRunningTray:() => this.openTodayRunningTray(),onPreparePrompt:(promptText:string) => this.prepareTodayPrompt(promptText),onLink:(address:string) => { if (address.startsWith('persona://') && assistantCardResource(address, this.model.profile.id, this.feed.owner, this.model.sessions.concat(this.model.conversations))) this.openCardResource(address); else if (this.onScopedLink) this.onScopedLink(address, this.feed.owner); else this.onLink(address); }})
     else if (Wire.text(item, 'kind') === 'answered') this.answered(item)
@@ -4516,9 +4632,18 @@ export struct AssistantCards {
     toastCenter.info(tr('card_action_draft_prepared'));
   }
 
+  @Builder startEditedPlanButton() {
+    Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_feed_start')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('assistant_feed_start', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('assistant_feed_start')).bindTips(tr('assistant_feed_start')).id('assistant.plan.editor.start')
+      .enabled(this.feed.planCanStart(this.feed.editingPlanId) && this.feed.editTasks.every((task: PlanEditTask) =>
+        task.title.trim().length > 0 && task.prompt.trim().length > 0 && task.machine.trim().length > 0 && task.cwd.trim().length > 0 &&
+        (task.readonly || task.permission === 'bypassPermissions')))
+      .onClick(() => this.feed.startEditedPlan())
+  }
+
   @Builder planEditor() {
     AssistantPlanEditor({
       model: this.model, feed: this.feed, active: this.active, editorReady: this.editorReady,
+      startEditedPlanButton: (): void => this.startEditedPlanButton(),
       onMachineChoice: (index: number, ids: string[], choice: number) => {
         if (choice >= 0 && choice < ids.length) this.feed.updateEditTask(index, 'machine', ids[choice]);
       },
