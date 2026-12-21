@@ -80,48 +80,6 @@ func IsKnownUnscopedAlwaysTool(toolName string) bool {
 	return false
 }
 
-// HasPathOrCommandInput reports whether raw tool input is malformed or carries
-// any path-like or command-like field, checked case-insensitively across nested
-// JSON objects, causing unrecognized tools to fail closed.
-func HasPathOrCommandInput(raw json.RawMessage) bool {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return false
-	}
-	var v any
-	if json.Unmarshal(raw, &v) != nil {
-		return true
-	}
-	return valueHasPathOrCommandKey(v, 0)
-}
-
-func valueHasPathOrCommandKey(v any, depth int) bool {
-	if depth > 8 {
-		return true
-	}
-	switch x := v.(type) {
-	case map[string]any:
-		for k, val := range x {
-			switch strings.ReplaceAll(strings.ToLower(k), "_", "") {
-			case "filepath", "path", "targetfile", "absolutepath", "directorypath", "searchpath",
-				"notebookpath", "source", "destination", "target",
-				"command", "commandline", "cmd", "script":
-				return true
-			}
-			if valueHasPathOrCommandKey(val, depth+1) {
-				return true
-			}
-		}
-	case []any:
-		for _, item := range x {
-			if valueHasPathOrCommandKey(item, depth+1) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // IsWindowsDriveOrUNC reports a Windows drive path or UNC prefix.
 func IsWindowsDriveOrUNC(p string) bool {
 	if len(p) >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {

@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1074,7 +1075,7 @@ func (n *Node) scopedRuntimeAlwaysKeys(toolName string, toolInput json.RawMessag
 		// Unmapped raw file/shell tool names must never fall through to unscoped tool:<name>.
 		return nil
 	}
-	if !isKnownUnscopedAlwaysTool(toolName) && runtimereg.HasPathOrCommandInput(toolInput) {
+	if !isKnownUnscopedAlwaysTool(toolName) && runtimeextras.HasPathOrCommandInput(toolInput) {
 		return nil
 	}
 	return []string{"tool:" + toolName}
