@@ -93,6 +93,43 @@ class ServerImportsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server_imports(server, [entry])
 
+    def test_ignores_imports_in_raw_strings_and_block_comments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = Path(directory) / 'server'
+            mod = 'github.com/nwverse/persona/server/internal/'
+            entry = self.write(
+                server,
+                'main.go',
+                'package main\n\n'
+                'import (\n'
+                f'\t/* "{mod}commentedspec" */\n'
+                f'\t"{mod}a"\n'
+                ')\n\n'
+                f'/*\nimport "{mod}inblockcomment"\n*/\n'
+                'const tmpl = `package gen\n'
+                f'import "{mod}inrawstring"\n'
+                'import (\n'
+                f'\t"{mod}inrawblock"\n'
+                ')\n'
+                '`\n',
+            )
+            self.write(server, 'internal/a/a.go', 'package a\n')
+            self.assertEqual(server_imports(server, [entry]), ['internal/a'])
+
+    def test_parses_single_line_parenthesized_and_raw_string_imports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = Path(directory) / 'server'
+            mod = 'github.com/nwverse/persona/server/internal/'
+            entry = self.write(server, 'main.go', f'package main\n\nimport ("{mod}a")\n')
+            self.write(
+                server,
+                'internal/a/a.go',
+                f'package a\n\nimport ( _ `{mod}b`; "{mod}c" )\n',
+            )
+            self.write(server, 'internal/b/b.go', 'package b\n')
+            self.write(server, 'internal/c/c.go', 'package c\n')
+            self.assertEqual(server_imports(server, [entry]), ['internal/a', 'internal/b', 'internal/c'])
+
 
 if __name__ == '__main__':
     unittest.main()
