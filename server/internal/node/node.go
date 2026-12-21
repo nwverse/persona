@@ -78,6 +78,7 @@ import (
 type Node struct {
 	logical                  *sessionexec.Binding[context.Context]
 	readonlyReports          map[string]readonlyReportGrant
+	readonlyEpoch            string                     // hex generation prefix of this Node instance's report tokens
 	answerOnly               steerrest.AnswerOnlyGuards // answer-again turns must not execute/write tools (#33624 R2-Q5)
 	cacheWarm                *assistantCachePool
 	pollExists               pollExistsCache
@@ -867,6 +868,10 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	n.serveCtx = ctx
+	// The local reporting grants belong to this Node connection generation.
+	// A new connection/process must issue fresh grants; old tokens are rejected
+	// as stale instead of surviving a reconnect or restart.
+	defer n.revokeAllReadonlyReports()
 	if n.keeper() != nil {
 		defer n.handOverAssistants() // last, once nothing of this connection runs (assistant_keep.go)
 	}

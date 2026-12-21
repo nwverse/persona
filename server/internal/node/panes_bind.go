@@ -189,6 +189,7 @@ func (n *Node) bindPane(pane, id string) {
 	for oldPane, oldID := range n.panes {
 		if oldPane != pane && oldID == id {
 			delete(n.panes, oldPane)
+			n.revokePaneReportsLocked(oldPane)
 		}
 	}
 	n.panes[pane] = id

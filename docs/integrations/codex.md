@@ -484,12 +484,25 @@ The remaining Persona overrides serve specific launch paths (#31306):
 - **Direct terminals:** without a prepared thread, `developer_instructions`, `model_reasoning_effort` and
   `service_tier` have no equivalent native flags. Networked read-only starts need `sandbox_mode`, `default_permissions`
   and `permissions.persona_readonly_network.{extends,network.enabled}` together: `--sandbox read-only` would disable
-  networking. Local read-only reporting on macOS and Linux needs `mcp_servers.persona_reports.*` and
-  `shell_environment_policy.set` on the same local process so only the reporting helper inherits its token, not model
-  commands; a prepared shared-daemon thread carries the same isolated reporting MCP server and one-time token in its
-  `thread/start` config instead. Explicit `--remote` app-servers (directly or through a managed launcher) run their MCP
-  servers off this machine, so they receive no local reporting channel; an app-server without `thread/start` falls back
-  to the terminal route with these flags, while Windows keeps its restricted-socket path.
+  networking. Local read-only reporting on macOS and Linux attaches the sandbox-external
+  `mcp_servers.persona_reports` server (`personad mcp`) and uses `shell_environment_policy.set` to clear
+  `PERSONA_READONLY_REPORT_TOKEN` for model shell commands; only the reporting helper inherits `PERSONA_HOME` and the
+  grant token through its own `env_vars`. A prepared shared-daemon thread carries the same isolated MCP server and
+  token in its `thread/start` config (`mcp_servers.persona_reports.env`) instead of the TUI process environment; the
+  node accepts prepared success only after `mcpServerStatus/list` confirms `persona_reports` is loaded and connected
+  with exactly the allowed reporting tools and no tool-discovery error. If that verification fails or is unsupported
+  after `thread/start` created a thread, the start fails with `readonly_report_channel` rather than falling back.
+  The token is a 64-hex session-lifetime reusable credential (an 8-hex Node-generation prefix plus random entropy),
+  not a one-time token. The local socket accepts it only from the verified `personad mcp` helper process (same user,
+  kernel peer executable and `mcp` argument) while the bound session pane is live; grants are revoked on session
+  exit or close, prepared first-message failure, Node connection end and Node generation change, and an
+  old-generation token is rejected as stale. Accepted reports stay in the durable delivery path. Explicit `--remote`
+  app-servers (directly or through a managed launcher) only exclude local report authorization (they still use the
+  same sandbox and network flags) and receive no local reporting channel. When `PERSONA_LAUNCH_EXEC_HOOK` is active,
+  local reporting is disabled and the launch/helper boundaries fail closed if a stale token is present. An app-server
+  without `thread/start` (JSON-RPC `-32601` before any thread is created) falls back to the local terminal route with
+  these flags; an error or unsupported verification after a thread was created stops the start. Windows keeps its
+  restricted-socket path.
 - **Pose generation:** `scripts/assets/make_persona.py` uses `notify=[]` and `model_reasoning_effort=low` on
   `codex exec`. Neither has a dedicated flag. Unlike tool-free model runs, drawing needs the launcher's signed-in
   image tool and writable workspace; a replacement home would need to reproduce that setup.

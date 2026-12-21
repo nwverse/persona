@@ -40,7 +40,12 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			_, _ = r.ReadByte()
 			cancel()
 		}()
-		_ = json.NewEncoder(c).Encode(n.readonlyReportRPC(ctx, req))
+		pid, pidErr := peerPID(c)
+		if pidErr != nil || !peerSameUser(c) {
+			_ = json.NewEncoder(c).Encode(readonlyReportPeerRefusal(req))
+			return
+		}
+		_ = json.NewEncoder(c).Encode(n.readonlyReportSocketRPC(ctx, req, pid))
 		return
 	}
 	if req.Kind == agyProfileDrainKind {

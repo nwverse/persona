@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestCodexCapabilityMappingCoversUnifiedAndLegacyModes(t *testing.T) {
@@ -480,6 +482,12 @@ func TestCodexReadOnlyPreparedThreadGetsReportingChannel(t *testing.T) {
 		t.Skip("local read-only reporting channel")
 	}
 	n, _, cwd, rf, endpoint := codexStartSettingsFixture(t)
+	customHome := filepath.Join(t.TempDir(), "custom-persona-home")
+	if err := os.MkdirAll(customHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	n.dir = customHome
+	t.Setenv("PERSONA_HOME", customHome)
 	rf.mu.Lock()
 	rf.response = func(method string, p map[string]any) (any, bool) {
 		if method != "thread/start" {
@@ -539,10 +547,10 @@ func TestCodexReadOnlyPreparedThreadGetsReportingChannel(t *testing.T) {
 		"PERSONA_SESSION_ID":              "",
 		"PERSONA_A2A_TOKEN":               "",
 		"PERSONA_MCP_EXCLUDE_A2A":         "0",
-		"PERSONA_HOME":                    n.dir,
+		"PERSONA_HOME":                    customHome,
 		nodeclient.ReadonlyReportTokenEnv: token,
 	}
-	if len(token) != 64 || len(env) != len(wantEnv) {
+	if n.dir != customHome || env["PERSONA_HOME"] != customHome || len(token) != 64 || len(env) != len(wantEnv) {
 		t.Fatalf("reporting env = %v (token length %d)", env, len(token))
 	}
 	for key, want := range wantEnv {
@@ -561,13 +569,6 @@ func TestCodexReadOnlyPreparedThreadGetsReportingChannel(t *testing.T) {
 	n.mu.Unlock()
 	if !exists || grant.session != s.SessionID || grant.pane != "w1:p2" || grant.ready != nil {
 		t.Fatalf("prepared thread grant = %+v exists=%v", grant, exists)
-	}
-	n.forgetPane("w1:p2")
-	n.mu.Lock()
-	_, remains := n.readonlyReports[token]
-	n.mu.Unlock()
-	if remains {
-		t.Fatal("prepared thread grant survived pane teardown")
 	}
 }
 
@@ -622,8 +623,13 @@ func TestCodexReadOnlyReportingPreparedBoundaries(t *testing.T) {
 		}
 		_, err = n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv,
 			modelExecution{Model: "example"}, "", "w1", "", proto.ModePlan)
-		if err == nil || !strings.Contains(err.Error(), "read-only reporting channel") {
+		var coded *rpc.Error
+		if !errors.As(err, &coded) || coded.Code != codeReadonlyReportChannel {
 			t.Fatalf("thread/start rejection = %v", err)
+		}
+		var data map[string]any
+		if json.Unmarshal(coded.Data, &data) != nil || data["reason"] != "prepared_channel_unavailable" || data["delivered"] != deliveredNone {
+			t.Fatalf("thread/start rejection data = %s", coded.Data)
 		}
 		if len(f.trace("tab.create")) != 0 {
 			t.Fatal("a rejected prepared thread opened a terminal tab")

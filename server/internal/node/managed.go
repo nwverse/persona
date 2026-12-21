@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec"
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -696,6 +697,9 @@ func LaunchWithSecrets(ctx context.Context, ticket string, shell bool, argv []st
 	env := append(withoutEnv(os.Environ(), envNames(secrets)), secrets...)
 	env = withOpGuardEnv(env, nodeclient.DataDir())
 	if launchhook.Configured(env) {
+		if err := launchHookReadonlyReportTokenGuard(env); err != nil {
+			return err
+		}
 		home, _ := os.UserHomeDir()
 		cwd, _ := os.Getwd()
 		agent := ""
@@ -986,11 +990,30 @@ func launchExec(agent, exe string, argv, env []string) (string, []string, []stri
 	return wrapped[0], wrapped, wenv, st
 }
 
+// launchHookReadonlyReportTokenGuard keeps the session-scoped reporting token
+// out of an external launch-exec hook even if a stale launch environment still
+// carries it. Managed launchers normally receive no token while a hook is active
+// (readonlyReportsReasonOn reports launch_hook_active).
+func launchHookReadonlyReportTokenGuard(env []string) error {
+	for _, kv := range env {
+		if name, _, ok := strings.Cut(kv, "="); ok && name == nodeclient.ReadonlyReportTokenEnv {
+			return &codexstart.ReadonlyReportStartError{
+				Reason: "launch_hook_active",
+				Err:    errors.New("local read-only reporting token cannot cross the external launch hook; start without the hook or without local reporting"),
+			}
+		}
+	}
+	return nil
+}
+
 // launchExecWithHook runs the optional external launch-exec hook (PERSONA_LAUNCH_EXEC_HOOK) inside `personad launch`
 // after launch.key authentication has completed, before falling back to launchExec when the hook is off or passes
 // through. When the hook wraps the command, Persona's built-in agent sandbox is skipped to avoid nested sandboxing.
 func launchExecWithHook(ctx context.Context, launcher, agent, exe string, argv, env []string) (string, []string, []string, sandbox.AgentStatus, error) {
 	if launchhook.Configured(env) {
+		if err := launchHookReadonlyReportTokenGuard(env); err != nil {
+			return "", nil, nil, sandbox.AgentStatus{}, err
+		}
 		if agent == "codex" {
 			guarded, err := ensureCodexNoSharedDaemon(ctx, exe, argv, env)
 			if err != nil {

@@ -148,8 +148,13 @@ channel, model and effort, is forced into `capability=readonly` with `enforce_re
 for older-node compatibility; on Claude the node launches in `default` (ask) mode under its fail-closed default-deny
 `PreToolUse` `readonlyguard` while keeping `PermissionRequest` / hub capability rules as a second gate, and Codex keeps
 its read-only sandbox). Local read-only Codex threads on macOS and Linux receive a scoped `persona_reports` MCP
-channel with a one-time token, for both terminal starts and prepared shared-daemon threads, so stage reports reach the
-supervisor without writing the sandboxed report outbox; explicit `--remote` app-servers keep no local channel. Each
+channel with a session-lifetime reusable grant token, for both terminal starts and prepared shared-daemon threads, so
+stage reports reach the supervisor without writing the sandboxed report outbox. Prepared threads are accepted only
+after `mcpServerStatus/list` verifies the reporting channel is loaded; the node restricts the grant to the verified
+local `personad mcp` helper and the live session pane, revokes it on exit, close, connection end or node restart
+(old-generation tokens are stale), and keeps already-accepted reports in the durable delivery path. Explicit
+`--remote` app-servers keep no local channel, and an active `PERSONA_LAUNCH_EXEC_HOOK` disables local reporting and
+refuses token-bearing launches. Each
 seat receives the English single-source seat prompt naming its own `@role` and the exact commit SHA. Each seat is
 persisted and linked to the to-do as soon as its own start returns, so an early report is supervised while sibling
 starts are in flight. Before

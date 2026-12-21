@@ -1006,6 +1006,9 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 			}
 		}()
 	}
+	// Close ends the reporting seat immediately once the cause is saved; reports
+	// already accepted before this point remain durable in the node's delivery path.
+	n.revokeReadonlyReportsForSession(id)
 	if !live {
 		if mine {
 			_, err := n.closeAfterExit(ctx, id, st, before)
@@ -1083,6 +1086,7 @@ func (n *Node) exitAgent(ctx context.Context, id string) error {
 		return err
 	}
 	defer n.state.stopped(id, proto.StopExit)
+	n.revokeReadonlyReportsForSession(id)
 	a, ok := n.agent(id)
 	if !ok {
 		return nil

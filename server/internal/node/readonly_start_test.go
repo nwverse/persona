@@ -175,6 +175,7 @@ func TestReadonlyReportingGrantLifecycle(t *testing.T) {
 	first := "50000000-0000-4000-8000-000000000001"
 	second := "50000000-0000-4000-8000-000000000002"
 	n.panes = map[string]string{pane: first}
+	n.agents = map[string]host.Agent{first: {Agent: "codex", PaneID: pane}}
 	grantFor := func(token string) (readonlyReportGrant, bool) {
 		n.mu.Lock()
 		defer n.mu.Unlock()
@@ -214,15 +215,10 @@ func TestReadonlyReportingGrantLifecycle(t *testing.T) {
 	if !rejected(token) {
 		t.Fatal("a revoked grant was still accepted")
 	}
-	n.forgetPane(pane)
-	if _, ok := grantFor(next); ok {
-		t.Fatal("forgetting a pane did not revoke its grant")
-	}
-	if !rejected(next) {
-		t.Fatal("a revoked grant was still accepted after pane teardown")
-	}
+	n.bindReadonlyReports(next, pane, first)
 	n.mu.Lock()
 	n.panes[pane] = first
+	n.agents = map[string]host.Agent{first: {Agent: "codex", PaneID: pane}}
 	n.mu.Unlock()
 	stale, err := n.issueReadonlyReports()
 	if err != nil {
@@ -231,6 +227,7 @@ func TestReadonlyReportingGrantLifecycle(t *testing.T) {
 	n.bindReadonlyReports(stale, pane, first)
 	n.mu.Lock()
 	n.panes[pane] = second
+	n.agents = map[string]host.Agent{second: {Agent: "codex", PaneID: pane}}
 	n.mu.Unlock()
 	if _, err := n.issueReadonlyReports(); err != nil {
 		t.Fatal(err)
@@ -249,8 +246,15 @@ func TestReadonlyReportingSocketToolGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	n, hub := runtimeNode(t)
+	n.bin = os.Args[0]
 	const verified = "50000000-0000-4000-8000-000000000001"
 	n.panes = map[string]string{"w1:p2": verified, "w1:p3": "fake-session"}
+	n.agents = map[string]host.Agent{verified: {Agent: "codex", PaneID: "w1:p2"}}
+	previousInspect := inspectReadonlyReportPeer
+	inspectReadonlyReportPeer = func(int) (readonlyReportPeerInfo, error) {
+		return readonlyReportPeerInfo{execPath: os.Args[0], argv: []string{os.Args[0], "mcp"}}, nil
+	}
+	t.Cleanup(func() { inspectReadonlyReportPeer = previousInspect })
 	token, err := n.issueReadonlyReports()
 	if err != nil {
 		t.Fatal(err)
@@ -380,8 +384,10 @@ func TestReadonlyReportingWorkerMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	n, hub := runtimeNode(t)
+	n.bin = os.Args[0]
 	const workerSession = "50000000-0000-4000-8000-000000000001"
 	n.panes = map[string]string{"w1:p2": workerSession}
+	n.agents = map[string]host.Agent{workerSession: {Agent: "codex", PaneID: "w1:p2"}}
 	token, err := n.issueReadonlyReports()
 	if err != nil {
 		t.Fatal(err)
@@ -422,7 +428,7 @@ func TestReadonlyReportingWorkerMCP(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "readonly-reports-mcp-test")
+	cmd := exec.CommandContext(ctx, os.Args[0], "mcp")
 	var childEnv []string
 	for _, kv := range os.Environ() {
 		if name, _, _ := strings.Cut(kv, "="); name == "HOME" || name == "PERSONA_HOME" {

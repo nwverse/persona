@@ -236,6 +236,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		}
 	}
 	keep := false
+	reportKeep := false
 	var reportToken string
 	if localReports {
 		var err error
@@ -244,7 +245,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			return nil, err
 		}
 		defer func() {
-			if !keep {
+			if !reportKeep {
 				n.revokeReadonlyReports(reportToken)
 			}
 		}()
@@ -474,6 +475,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	if waiting && prepared == nil {
 		s := n.openCodexWait(ctx, pane, cwd, launcher, mode, execution, began, reportToken)
 		keep = true
+		reportKeep = true
 		return s, nil
 	}
 	if prepared != nil {
@@ -500,8 +502,8 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	}
 	n.putAgentState(ctx, launch, id, st)
 	n.bindReadonlyReports(reportToken, pane, id)
-	if reportToken != "" {
-		keep = true
+	if reportToken != "" && prepared == nil {
+		reportKeep = true
 	}
 	_ = n.refreshHosts(ctx)
 	n.joinCodexPanes(ctx)
@@ -522,6 +524,12 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			if err := n.sendCodex(ctx, id, prompt, nil); err != nil {
 				return nil, err
 			}
+		}
+		// The reporting grant is only committed after every prepared-start
+		// failure point (cwd checks and the first message) has succeeded. The
+		// deferred revoke keeps a failed first send from leaving a usable token.
+		if reportToken != "" {
+			reportKeep = true
 		}
 	}
 	a := n.codexStartAgent(ctx, id, pane, cwd, proto.StatusWorking)

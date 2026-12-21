@@ -602,6 +602,7 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 	if guarded {
 		before = func() error { return n.checkAutomaticStop(ctx, id) }
 	}
+	n.revokeReadonlyReportsForSession(id)
 	stopped, err = n.quitAgentChecked(ctx, id, a.PaneID, before)
 	if herdr.IsPaneNotFound(err) {
 		if err := n.confirmHerdrPaneGone(ctx, id, a.PaneID); err != nil {
