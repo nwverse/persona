@@ -272,7 +272,7 @@ export class ConversationTranscriptReading {
     } catch (_) {
       fail();
     } finally {
-      if (this.seekingHit === key) this.seekingHit = '';
+      if (this.seekingHit === key && epoch === this.readingEpoch) this.seekingHit = '';
     }
   }
   // The feed notice and Load more rows are always in the list, empty when unused. A notice or the control coming and
@@ -516,8 +516,10 @@ export class ConversationTranscriptReading {
       let near=this.scroller.isAtEnd();
       const last=this.readingPrefix()+this.lines.length-1;
       if (!near && last>=0 && this.lastVisibleIndex>=last) {
-        const row=this.scroller.getItemRect(last);
-        near=row.height>0 && row.y+row.height+this.transcriptEndInset()-this.transcriptHeight<40;
+        try {
+          const row=this.scroller.getItemRect(last);
+          near=row.height>0 && row.y+row.height+this.transcriptEndInset()-this.transcriptHeight<40;
+        } catch (_) {}
       }
       this.readingHeader.settle(this.headerOwner,near);
     }
@@ -529,7 +531,9 @@ export class ConversationTranscriptReading {
       this.actionsVisible || this.environment.keyboardHeightPx || this.transcriptHeight <= 0) return false;
     const index = this.lineIndexCache.get(this.lines, this.linesPosVersion, 'line', selected);
     if (index < 0) return false;
-    const listIndex = this.readingPrefix()+index, before = this.scroller.getItemRect(listIndex);
+    const listIndex = this.readingPrefix()+index;
+    let before: RectResult;
+    try { before = this.scroller.getItemRect(listIndex); } catch (_) { return false; }
     const top = Math.max(0,before.y), bottom = Math.min(this.transcriptHeight,before.y+before.height);
     if (before.height <= 0 || bottom <= top) return false;
     const focus = (top+bottom)/2, fraction = (focus-before.y)/before.height;

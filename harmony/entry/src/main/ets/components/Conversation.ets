@@ -2423,7 +2423,8 @@ export struct Conversation {
     const revision = ++this.processRevision, epoch = this.reading.readingEpoch, motion = this.reading.readingMotion;
     const headerId = 'process:' + reply.itemId;
     const nativeIndex = this.lineIndexCache.get(this.lines, this.linesPosVersion, 'line', headerId) + this.reading.readingPrefix();
-    const offset = this.reading.scroller.getItemRect(nativeIndex).y;
+    let offset: number = Number.NaN;
+    try { offset = this.reading.scroller.getItemRect(nativeIndex).y; } catch (_) {}
     this.reading.holdWorkReading((): void => {
       if (opening) {
         this.reading.atEnd = false;

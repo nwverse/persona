@@ -72,7 +72,12 @@ def imports(source):
                     names[w[b - 1]] = Binding(w[a + 1] if inline_type else w[a], inline_type)
                 j = source.ends[j] + 1
             elif w[j] == '*':
-                j += 3 if w[j + 1] == 'as' else 1
+                if w[j + 1:j + 2] == ['as'] and j + 2 < len(w):
+                    names[w[j + 2]] = Binding('*')
+                    j += 3
+                else:
+                    names['*'] = Binding('*')
+                    j += 1
             if w[j:j + 1] != ['from']:
                 continue
             j += 1
