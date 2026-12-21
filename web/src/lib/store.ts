@@ -2759,10 +2759,10 @@ export function patchConversationPlacement(
   const a = state.assistant;
   if (a) {
     const convs = a.conversations.map(patchRow);
-    let pins = a.pinned_conversations;
-    if (listedInAgents && pins) {
-      pins = pins.filter((p) => p.conversation_id !== sessionId);
-    } else if (!listedInAgents && restorePin) {
+    let pins = listedInAgents && a.pinned_conversations
+      ? a.pinned_conversations.filter((p) => p.conversation_id !== sessionId)
+      : a.pinned_conversations;
+    if (!listedInAgents && restorePin) {
       const cur = pins ?? [];
       if (!cur.some((p) => p.conversation_id === restorePin.pin.conversation_id)) {
         const idx = Math.max(0, Math.min(restorePin.index, cur.length));
