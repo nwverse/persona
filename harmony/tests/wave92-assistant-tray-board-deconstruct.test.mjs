@@ -2,19 +2,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
-import { foldRunningTaskIds } from '../entry/src/main/ets/core/AssistantCardText.ts';
+import { harness, member } from './support/assistant-tray-board.mjs';
 import { DecisionEvidenceRetryTracker } from '../entry/src/main/ets/core/DecisionEvidenceState.ts';
 
 const read = path => readFileSync(new URL(`../entry/src/main/ets/${path}.ets`, import.meta.url), 'utf8');
 const cards = read('components/AssistantCards');
 const panel = read('components/AssistantTrayPanel');
 const board = read('components/AssistantTaskBoard');
-
-function member(source, name) {
-  const match = source.match(new RegExp(`^  (?:private |@Builder )?${name}\\([^]*?^  }`, 'm'));
-  assert.ok(match, `missing ${name}`);
-  return match[0].replace('@Builder ', '');
-}
 
 test('Wave 92: only the host owns native actions and sheets; typed slots delegate both ways', () => {
   for (const [name, source, limit] of [['AssistantCards', cards, 3500], ['Index', read('pages/Index'), 6800],
@@ -86,62 +80,6 @@ test('Wave 92: Done can scroll a full gap clear of the fade without moving Needs
   assert.match(strip, /\.padding\(\{ left: Tokens\.fine, right: Tokens\.spaceXl \+ Tokens\.gap, top: 2, bottom: 3 \}\)\s*\}\.scrollable\(ScrollDirection\.Horizontal\)\.scrollBar\(BarState\.Off\)\.width\('100%'\)\.align\(Alignment\.Start\)/);
   assert.match(strip, /Row\(\)\s*\.width\(Tokens\.spaceXl\)[^]*?\.hitTestBehavior\(HitTestMode\.None\)\s*\.accessibilityLevel\('no'\)\s*\.id\('chat\.tasks\.edge_fade'\)/);
 });
-
-// Run production builders, replacing ArkUI containers with blocks and recording modifier chains.
-// Keep the actual ForEach filters, keys, host slot closures and click handlers intact.
-function component(source, names, bindings) {
-  const methods = names.map(name => member(source, name)).join('\n')
-    .replace(/^( +)Button\(\{[^\n]+?\}\) \{(.*?)\}$/gm, '$1Button(() => {$2})')
-    .replace(/^( +)Button\(\{[^\n]+?\}\) \{\n([^]*?)^\1\}/gm, '$1Button(() => {\n$2$1})')
-    .replace(/\b(?:Column|Row|Stack|Scroll)\([^)]*?\) \{|\bFlex\(\{[^]*?\}\) \{/g, '{')
-    .replace(/\}(\s*)\.(width|layoutWeight|constraintSize)\(/g, '}; node()$1.$2(');
-  const code = stripTypeScriptTypes(`class View {\n${methods}\n}`);
-  return new (new Function(...Object.keys(bindings), `return ${code}`)(...Object.values(bindings)))();
-}
-
-function harness() {
-  const buttons = new Map(), labels = [], keys = [], rows = [], areas = [], cardsShown = [];
-  function node(record = {}) {
-    const chain = new Proxy({}, { get: (_, name) => value => {
-      if (name === 'id' && record.button) buttons.set(value, record);
-      if (name === 'onAreaChange') areas.push(value);
-      record[name] = value;
-      return chain;
-    }});
-    return chain;
-  }
-  const ui = {
-    node, Blank: node, Row: node, Divider: node, SymbolGlyph: () => node(), $r: key => key,
-    Button: content => { content(); return node({ button: true }); },
-    Text: label => { labels.push(label); return node(); }, tr: key => key,
-    Tokens: node(), PhoneStyle: node(), Motion: node(), ButtonStyles: node(), Haptics: node(),
-    Colors: {}, Color: {}, FontWeight: {}, TextAlign: {}, Alignment: {}, HorizontalAlign: {}, BlurStyle: {}, BarState: {},
-    ForEach: (items, render, key) => items.forEach((item, i) => { keys.push(key(item, i)); render(item, i); }),
-    boardRowContent: row => rows.push({ row }),
-    needsTimeTint: tone => tone,
-    trayRowContent: (row, env, state, detail, note, time, expandable, expanded) =>
-      rows.push({ row, detail, note, expandable, expanded }),
-    summaryTrayHeaderText: title => title, summaryTrayTitle: () => 'Summary', summaryEntryCount: () => 1,
-    summaryEnvelopeItem: view => view, AssistantViewCard: props => cardsShown.push(props), PinnedProgressActionStrip: () => {}
-  };
-  const taskBoard = component(board, ['taskBoard', 'boardBucketsOrder', 'boardSectionTitle'], ui);
-  const tray = component(panel, ['trayList', 'trayEmptyText', 'taskRow', 'trayDetail', 'rowNote',
-    'isTrayRowExpandableInPlace'], ui);
-  const host = component(cards, ['renderTrayPanel', 'renderTaskBoard', 'boardCloseButton', 'boardRowButton',
-    'openBoardRow', 'trayRowButton', 'activateTray', 'visibleTrayRows', 'runningFoldedResult'], {
-    ...ui, foldRunningTaskIds, allFeedTodos: () => [], Wire: { text: (data, key) => data[key] || '' },
-    AssistantTaskBoard: props => Object.assign(taskBoard, props), AssistantTrayPanel: props => Object.assign(tray, props)
-  });
-  Object.assign(host, {
-    boardRows: [], trayRows: [], feed: {}, active: true, trayOpen: true, boardOpen: true, expandedEntry: '',
-    trayOwner: 'a', trayScope: () => 'a', trayHeight: () => 180, trayCount: () => 1, trayTitleHasCount: () => false,
-    trayLabel: bucket => bucket, headerButtons() {}, images: { prefetchDecisionImages() {} },
-    supersededInfoForTodo: () => ({ text: 'Updated' }), rowState: () => 'Ready', rowStepsFor: () => ({ opens: true })
-  });
-  function renderBoard() { host.renderTaskBoard(); taskBoard.environment = {}; taskBoard.taskBoard(); }
-  function renderTray() { host.renderTrayPanel(); tray.environment = {}; tray.trayList(); }
-  return { host, tray, renderBoard, renderTray, buttons, labels, keys, rows, areas, cardsShown };
-}
 
 function task(bucket, id, kind = 'todo') {
   return { bucket, id, kind, title: id, note: 'Note', status: 'open', data: { id }, key: () => `${kind}:${id}` };
@@ -227,10 +165,177 @@ test('Wave 92: the host folds running children but keeps independent progress ro
   assert.equal(rows[0].expandable(), false);
 });
 
-test('Wave 92: retiring the image viewer releases pixels and a late failure cannot poison a replacement request', async () => {
+test('Wave 92: a retained decision remounts for a new round, changed options or review state', () => {
+  const { host, renderTray, buttons, keys, rows } = harness();
+  const entry = task('needs', 'decision');
+  host.trayBucket = entry.bucket;
+  host.expandedEntry = entry.key();
+  const answers = [];
+  host.feed.answerTodoDecision = (id, at, label) => answers.push([id, at, label]);
+  const option = () => buttons.get('tray.decision.option.0.decision');
+  function show(asked_at, label, review = undefined, reason = '') {
+    const ask = { asked_at, outcome: 'decide', options: [
+      { id: 'a', label, execution_permission: { mode: 'default', revision: '1', reason } }, { id: 'b', label: 'Later' }
+    ] };
+    host.trayRows = [{ ...entry, data: { id: entry.id, ask, decision_review: review } }];
+    keys.length = 0;
+    renderTray();
+    return keys[0];
+  }
+  const first = show('round-1', 'Accept');
+  const retained = rows.at(-1).row;
+  assert.equal(show('round-1', 'Accept'), first);
+  assert.equal(rows.at(-1).row, retained, 'an unchanged key keeps the original row');
+  const second = show('round-2', 'Accept');
+  assert.notEqual(second, first);
+  option().onClick();
+  assert.equal(show('round-2', 'Accept'), second);
+  assert.equal(option().label, 'confirm: Accept');
+  const edited = show('round-2', 'Revise');
+  assert.notEqual(edited, second);
+  assert.equal(option().label, 'Revise');
+  option().onClick();
+  assert.deepEqual(answers, [], 'the replacement cannot inherit the first tap');
+  option().onClick();
+  assert.deepEqual(answers, [['decision', 'round-2', 'Revise']]);
+  assert.equal(option().enabled, true);
+  assert.notEqual(show('round-2', 'Revise', undefined, 'unsupported'), edited);
+  assert.equal(option().enabled, false);
+  assert.equal(show('round-2', 'Revise'), edited);
+  assert.notEqual(show('round-2', 'Revise', { review_at: 'round-2', dismissal_id: 'dismissed' }), edited);
+});
+
+test('Wave 92: deadline-only changes refresh the retained board time and tint', () => {
+  const { host, renderBoard, rows, keys } = harness();
+  const entry = task('needs', 'deadline');
+  function show(deadline) {
+    host.boardRows = [{ ...entry, data: { id: entry.id, ask: { asked_at: '2026-12-01T09:00:00Z', deadline } } }];
+    keys.length = 0;
+    renderBoard();
+    return keys.find(key => key.includes(entry.key()));
+  }
+  const first = show('2026-12-01T10:05:00Z');
+  const retained = rows.at(-1);
+  assert.match(retained.text, /5 min left/);
+  assert.equal(retained.tint, 'working');
+  assert.equal(show('2026-12-01T10:05:00Z'), first);
+  assert.equal(rows.at(-1).row, retained.row);
+  assert.notEqual(show('2026-12-01T09:55:00Z'), first);
+  assert.match(rows.at(-1).text, /overdue by 5 min/);
+  assert.equal(rows.at(-1).tint, 'danger');
+});
+
+test('Wave 92: failed-start visibility belongs to the owner that mounted the action', () => {
+  const { host, renderTray, starts, keys } = harness();
+  const entry = { ...task('needs', 'failed'), status: 'failed', resource: { id: 'failed' } };
+  Object.assign(host, { trayRows: [entry], trayBucket: entry.bucket, expandedEntry: entry.key() });
+  renderTray();
+  const { visible } = starts[0];
+  assert.equal(visible(), true);
+  const original = keys[0];
+  host.trayOwner = 'b'; host.trayScope = () => 'b';
+  keys.length = 0;
+  renderTray();
+  assert.notEqual(keys[0], original);
+  assert.equal(visible(), false);
+  assert.equal(starts.at(-1).visible(), true);
+  host.active = false;
+  assert.equal(starts.at(-1).visible(), false);
+});
+
+test('Wave 92: a retained strip only dispatches its rendered summary snapshot', () => {
+  const { host, renderTray, strips } = harness();
+  const snapshot = { id: 'summary', conversation: 'main', version: 1, view: {} };
+  const spec = { id: 'sort' }, calls = [];
+  let current = snapshot;
+  host.trayBucket = 'summary';
+  host.summaryProgressView = () => current && { ...current };
+  host.runProgressStripAction = (view, action) => calls.push({ view, action });
+  renderTray();
+  const strip = strips[0];
+  strip.onTriggerAction(spec);
+  assert.equal(calls[0].view, strip.view);
+  assert.equal(calls[0].action, spec);
+  for (current of [null, { ...snapshot, id: 'other' }, { ...snapshot, version: 2 }, { ...snapshot, conversation: 'other' }]) {
+    strip.onTriggerAction(spec);
+  }
+  current = snapshot;
+  host.trayOpen = false;
+  strip.onTriggerAction(spec);
+  assert.equal(calls.length, 1);
+});
+
+test('Wave 92: a summary confirmation cannot act on a replaced view', () => {
+  const calls = [], dialogs = [];
+  const spec = { id: 'sort', confirm: 'Sort?' };
+  const { host, renderTray, strips } = harness({
+    allActionSlots: () => [{ key: 'tools', action: spec, page: 'main' }],
+    async performPageAction(...args) { calls.push(args); }
+  });
+  let current = { id: 'summary', conversation: 'main', version: 1, view: {} };
+  host.trayBucket = 'summary';
+  host.summaryProgressView = () => ({ ...current });
+  host.getUIContext = () => ({ showAlertDialog: dialog => dialogs.push(dialog) });
+  renderTray();
+  strips[0].onTriggerAction(spec);
+  current = { ...current, view: {} };
+  renderTray();
+  dialogs[0].secondaryButton.action();
+  assert.deepEqual(calls, []);
+  strips.at(-1).onTriggerAction(spec);
+  dialogs[1].secondaryButton.action();
+  assert.deepEqual(calls, [['tools', 'sort', 'main', true]]);
+});
+
+function imageCacheType(image) {
   const source = panel.match(/export class TrayDecisionImages \{[^]*?^\}/m)[0].replace('export ', '').replaceAll('@Trace ', '');
-  const Images = new Function('DecisionEvidenceRetryTracker', 'Haptics', `return ${stripTypeScriptTypes(source)}`)(
-    DecisionEvidenceRetryTracker, { selection() {} });
+  return new Function('DecisionEvidenceRetryTracker', 'Haptics', 'image', `return ${stripTypeScriptTypes(source)}`)(
+    DecisionEvidenceRetryTracker, { selection() {} }, image);
+}
+
+test('Wave 92: invalid image bytes that throw at source creation stop automatic retries', async () => {
+  const Images = imageCacheType({ createImageSource() { throw new Error('invalid image'); } });
+  const feed = { fetchDecisionVisualImageResult: async () => ({ bytes: new ArrayBuffer(1) }) };
+  const images = new Images(() => feed, () => '', () => 'scope', () => true);
+  const shot = { imageUrl: 'evidence' };
+  images.ensureVisualShotLoaded('t', shot);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(images.visualShotFailed('t', shot), true);
+  assert.equal(images.decisionEvidenceTracker.shouldFetch('scope', 'vs:t:evidence', Number.MAX_SAFE_INTEGER), false);
+});
+
+for (const retirement of ['generation', 'token']) {
+  test(`Wave 92: a decoder rejection after ${retirement} retirement cannot fail the same cache key`, async () => {
+    const decodes = [];
+    let releases = 0;
+    const Images = imageCacheType({ createImageSource() {
+      const decode = Promise.withResolvers();
+      decodes.push(decode);
+      return { getImageInfo: () => decode.promise, release() { releases++; } };
+    }});
+    const feed = { fetchDecisionVisualImageResult: async () => ({ bytes: new ArrayBuffer(1) }) };
+    const images = new Images(() => feed, () => '', () => 'scope', () => true);
+    const shot = { imageUrl: 'evidence' };
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    images.ensureVisualShotLoaded('t', shot);
+    await flush();
+    if (retirement === 'generation') images.releaseDecisionImages();
+    else images.retireDecisionImageBaseKey('scope', 'vs:t:evidence');
+    images.ensureVisualShotLoaded('t', shot);
+    await flush();
+    assert.equal(decodes.length, 2);
+    decodes[0].reject(new Error('retired'));
+    await flush();
+    assert.equal(images.visualShotFailed('t', shot), false);
+    decodes[1].reject(new Error('current'));
+    await flush();
+    assert.equal(images.visualShotFailed('t', shot), true);
+    assert.equal(releases, 2);
+  });
+}
+
+test('Wave 92: retiring the image viewer releases pixels and a late failure cannot poison a replacement request', async () => {
+  const Images = imageCacheType();
   const pending = [];
   let scope = 'first', releases = 0;
   const feed = { fetchDecisionVisualImageResult: () => new Promise(resolve => pending.push(resolve)) };

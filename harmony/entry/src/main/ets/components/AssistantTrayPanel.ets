@@ -193,8 +193,8 @@ export class TrayDecisionImages {
     this.enlargedImageOpen = false;
   }
 
-  private markDecisionImageFailed(cacheKey: string, scope: string): void {
-    if (this.decisionImagesUnmounted || !this.isActive() || this.trayScope() !== scope) return;
+  private markDecisionImageFailed(cacheKey: string, scope: string, loadGen: number, reqToken: number): void {
+    if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) return;
     const failNext: Record<string, boolean> = {};
     Object.keys(this.decisionImageFailed).forEach((k: string) => { failNext[k] = this.decisionImageFailed[k]; });
     failNext[cacheKey] = true;
@@ -267,12 +267,13 @@ export class TrayDecisionImages {
   ): Promise<void> {
     if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) return;
     if (!bytes || bytes.byteLength === 0) {
-      this.markDecisionImageFailed(cacheKey, scope);
+      this.markDecisionImageFailed(cacheKey, scope, loadGen, reqToken);
       return;
     }
-    const source = image.createImageSource(bytes);
+    let source: image.ImageSource | undefined;
     let pixels: image.PixelMap | undefined = undefined;
     try {
+      source = image.createImageSource(bytes);
       const info = await source.getImageInfo();
       if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) return;
       const w = info.size.width;
@@ -328,9 +329,9 @@ export class TrayDecisionImages {
         try { pixels.release(); } catch (_) {}
         pixels = undefined;
       }
-      this.markDecisionImageFailed(cacheKey, scope);
+      this.markDecisionImageFailed(cacheKey, scope, loadGen, reqToken);
     } finally {
-      try { await source.release(); } catch (_) {}
+      try { if (source) await source.release(); } catch (_) {}
     }
   }
 
@@ -354,7 +355,7 @@ export class TrayDecisionImages {
     this.loadingDecisionImageKeys.add(cacheKey);
     this.loadingDecisionImageTokens.set(cacheKey, reqToken);
     void this.currentFeed().fetchDecisionVisualImageResult(todoId, shot.imageUrl).then(async (res: DecisionImageFetchResult): Promise<void> => {
-      if (this.decisionImagesUnmounted || !this.isActive() || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+      if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) {
         this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
         return;
       }
@@ -367,18 +368,18 @@ export class TrayDecisionImages {
         if (this.decisionImagePixels[cacheKey]) {
           this.decisionEvidenceTracker.markLoaded(scope, baseKey, reqToken);
         } else if (this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, true, Date.now(), reqToken)) {
-          this.markDecisionImageFailed(cacheKey, scope);
+          this.markDecisionImageFailed(cacheKey, scope, loadGen, reqToken);
         }
       } else if (this.decisionEvidenceTracker.markFailed(scope, baseKey, res.status, res.permanent, Date.now(), reqToken)) {
-        this.markDecisionImageFailed(cacheKey, scope);
+        this.markDecisionImageFailed(cacheKey, scope, loadGen, reqToken);
       }
     }).catch(() => {
-      if (this.decisionImagesUnmounted || !this.isActive() || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+      if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) {
         this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
         return;
       }
       if (this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, false, Date.now(), reqToken)) {
-        this.markDecisionImageFailed(cacheKey, scope);
+        this.markDecisionImageFailed(cacheKey, scope, loadGen, reqToken);
       }
     }).finally(() => {
       if (this.loadingDecisionImageTokens.get(cacheKey) === reqToken) {
@@ -408,7 +409,7 @@ export class TrayDecisionImages {
     this.loadingDecisionImageKeys.add(cacheKey);
     this.loadingDecisionImageTokens.set(cacheKey, reqToken);
     void this.currentFeed().fetchDecisionMachineImageResult(machineId, filePath).then(async (res: DecisionImageFetchResult): Promise<void> => {
-      if (this.decisionImagesUnmounted || !this.isActive() || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+      if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) {
         this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
         return;
       }
@@ -421,18 +422,18 @@ export class TrayDecisionImages {
         if (this.decisionImagePixels[cacheKey]) {
           this.decisionEvidenceTracker.markLoaded(scope, baseKey, reqToken);
         } else if (this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, true, Date.now(), reqToken)) {
-          this.markDecisionImageFailed(cacheKey, scope);
+          this.markDecisionImageFailed(cacheKey, scope, loadGen, reqToken);
         }
       } else if (this.decisionEvidenceTracker.markFailed(scope, baseKey, res.status, res.permanent, Date.now(), reqToken)) {
-        this.markDecisionImageFailed(cacheKey, scope);
+        this.markDecisionImageFailed(cacheKey, scope, loadGen, reqToken);
       }
     }).catch(() => {
-      if (this.decisionImagesUnmounted || !this.isActive() || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+      if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) {
         this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
         return;
       }
       if (this.decisionEvidenceTracker.markFailed(scope, baseKey, 0, false, Date.now(), reqToken)) {
-        this.markDecisionImageFailed(cacheKey, scope);
+        this.markDecisionImageFailed(cacheKey, scope, loadGen, reqToken);
       }
     }).finally(() => {
       if (this.loadingDecisionImageTokens.get(cacheKey) === reqToken) {
@@ -944,7 +945,7 @@ export struct AssistantTrayPanel {
   @Event onContentHeight: (height: number) => void = (): void => {};
   @Event onLink: (address: string) => void = (): void => {};
   @Event summaryProgressView: () => PinnedProgressView | null = (): PinnedProgressView | null => null;
-  @Event runProgressStripAction: (view: PinnedProgressView, spec: ProgressCardActionSpec) => void = (): void => {};
+  @Event runProgressStripAction: (view: PinnedProgressView, spec: ProgressCardActionSpec, current: () => boolean) => void = (): void => {};
   @Event openCardResource: (address: string) => void = (): void => {};
   @Event setWaveTrayInputFocus: (focused: boolean) => void = (): void => {};
   @Event alignOpenedTrayPlan: (entry: TaskTrayRow, area: Area) => void = (): void => {};
@@ -959,7 +960,7 @@ export struct AssistantTrayPanel {
   @BuilderParam inlineImageButton: (todoId: string, todo: Record<string, Object>, filePath: string, idx: number) => void;
   @BuilderParam restoreButton: (entry: TaskTrayRow, todo: Record<string, Object>) => void;
   @BuilderParam blockedButtons: (entry: TaskTrayRow, todo: Record<string, Object>) => void;
-  @BuilderParam decisionButtons: (entry: TaskTrayRow, todo: Record<string, Object>) => void;
+  @BuilderParam decisionButtons: (entry: TaskTrayRow, todo: Record<string, Object>, confirmationKey: string) => void;
   @BuilderParam replyButtons: (entry: TaskTrayRow, todo: Record<string, Object>) => void;
   @BuilderParam criterionButtons: (entry: TaskTrayRow, todo: Record<string, Object>) => void;
   @BuilderParam returnButtons: (entry: TaskTrayRow, todo: Record<string, Object>) => void;
@@ -1250,7 +1251,7 @@ export struct AssistantTrayPanel {
             alignContent: FlexAlign.Center,
             space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
           }) {
-            this.decisionButtons(entry, todo)
+            this.decisionButtons(entry, todo, this.trayOwner + ':' + entry.key() + ':' + this.decisionRoundSuffix(entry))
           }.width('100%')
 
           if (this.canWriteOther(todo) &&
@@ -1497,14 +1498,14 @@ export struct AssistantTrayPanel {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
-  @Builder trayTodoExpanded(entry: TaskTrayRow) {
+  @Builder trayTodoExpanded(entry: TaskTrayRow, owner: string) {
     Column({ space: Tokens.spaceS }) {
       if (entry.status === 'failed' && entry.resource) {
         TaskTrayStartActions({
           model: this.model,
           feed: this.feed,
           row: entry.resource!,
-          visible: (): boolean => this.trayIsCurrent(this.trayOwner)
+          visible: (): boolean => this.trayIsCurrent(owner)
         })
       }
       if (this.todoIsDecisionInteractive(entry.data)) {
@@ -1553,16 +1554,56 @@ export struct AssistantTrayPanel {
     .id('action-tray.todo-expanded.' + entry.id)
   }
 
+  // ForEach retains the original todo and option callbacks even when the row's display text is unchanged.
+  private decisionRoundSuffix(row: TaskTrayRow): string {
+    if (row.kind !== 'todo') return '';
+    const ask = Wire.object(row.data, 'ask');
+    const review = Wire.object(row.data, 'decision_review');
+    if (!Object.keys(ask).length && !Object.keys(review).length) return '';
+    const card = Wire.object(ask, 'card');
+    const parts: string[] = [Wire.text(ask, 'id') || Wire.text(ask, 'ask_id'), Wire.text(ask, 'asked_at'),
+      Wire.text(row.data, 'origin'), Wire.text(ask, 'outcome'), Wire.text(ask, 'verdict'), Wire.text(ask, 'headline'),
+      Wire.text(ask, 'question'), Wire.text(ask, 'detail'), Wire.text(ask, 'follow_up'), Wire.text(ask, 'recommend'),
+      Wire.text(ask, 'delivery'), Wire.text(ask, 'chosen'), Wire.text(ask, 'deadline'), Wire.text(ask, 'state'),
+      Wire.text(review, 'review_at'), Wire.text(review, 'dismissal_id'), Wire.text(card, 'card_class'),
+      String(Array.isArray(card['actions'])), String(Wire.bool(row.data, 'done')), Wire.text(row.data, 'done_at')];
+    for (const option of todoDecisionOptions(row.data)) {
+      const permission = Wire.object(option, 'execution_permission');
+      parts.push('option', Wire.identifier(option, 'id'), Wire.text(option, 'label'),
+        Wire.text(permission, 'revision'), Wire.text(permission, 'mode'), Wire.text(permission, 'reason'));
+    }
+    for (const action of Wire.rows(card, 'actions')) {
+      parts.push('action', Wire.text(action, 'key'), Wire.text(action, 'target'), String(Wire.bool(action, 'disabled')));
+    }
+    for (const response of this.todoFixedResponses(row.data)) parts.push('response', response);
+    return parts.map((part: string): string => String(part.length) + ':' + part).join('');
+  }
+
   @Builder taskRow(entry: TaskTrayRow) {
     Column() {
       this.rowButton(entry, (): string => this.trayDetail(entry), (): string => this.rowNote(entry),
         (): boolean => this.isTrayRowExpandableInPlace(entry))
-      if (this.expandedEntry === entry.key() && entry.kind === 'todo' && (entry.bucket === 'needs' || entry.bucket === 'verify')) this.trayTodoExpanded(entry)
+      if (this.expandedEntry === entry.key() && entry.kind === 'todo' && (entry.bucket === 'needs' || entry.bucket === 'verify')) this.trayTodoExpanded(entry, this.trayOwner)
       if (this.expandedEntry === entry.key() && entry.kind === 'todo' && entry.bucket === 'progress' && this.rowStepsFor(entry)?.opens) this.trayProgressStepsBody(entry, this.rowStepsFor(entry)!)
       if (this.expandedEntry===entry.key() && entry.kind==='message') this.message(entry.data)
       if (this.expandedEntry === entry.key() && entry.kind === 'plan') this.renderPlan(entry.data, false, this.pinnedTrayPlan?.id === entry.id)
     }.width('100%').alignItems(HorizontalAlign.Start)
       .onAreaChange((_before:Area,area:Area) => this.alignOpenedTrayPlan(entry,area))
+  }
+
+  @Builder summaryStrip(summaryView: PinnedProgressView, owner: string) {
+    PinnedProgressActionStrip({
+      view: summaryView,
+      onTriggerAction: (spec: ProgressCardActionSpec): void => {
+        const isCurrent = (): boolean => {
+          if (this.trayBucket !== 'summary' || !this.trayIsCurrent(owner)) return false;
+          const current = this.summaryProgressView();
+          return current !== null && current.id === summaryView.id && current.conversation === summaryView.conversation &&
+            current.version === summaryView.version && current.view === summaryView.view;
+        };
+        if (isCurrent()) this.runProgressStripAction(summaryView, spec, isCurrent);
+      }
+    })
   }
 
   @Builder trayList() {
@@ -1611,12 +1652,7 @@ export struct AssistantTrayPanel {
                     .padding({ left: 12, right: 12, top: 2 })
                     .id('action-tray.summary-status')
                 }
-                PinnedProgressActionStrip({
-                  view: this.summaryProgressView()!,
-                  onTriggerAction: (spec: ProgressCardActionSpec): void => {
-                    void this.runProgressStripAction(this.summaryProgressView()!, spec);
-                  }
-                })
+                this.summaryStrip(this.summaryProgressView()!, this.trayOwner)
                 AssistantViewCard({
                   model: this.model,
                   feed: this.feed,
@@ -1651,7 +1687,9 @@ export struct AssistantTrayPanel {
                 .fontWeight(FontWeight.Medium).fontColor(Colors.secondary).textAlign(TextAlign.Start)
                 .padding({left:12,top:6,bottom:2}).width('100%').constraintSize({minHeight:24}).id('chat.tasks.group.'+row.groupHeading)
               this.taskRow(row)
-            },(row:TaskTrayRow) => row.key() + ':' + row.title + ':' + row.status + ':' + row.note + ':' + row.groupHeading + ':' + String(row.agentCount) + ':' + String(row.waitingForOwner))
+            }, (row: TaskTrayRow): string => this.trayOwner + ':' + row.bucket + ':' + row.key() + ':' + row.title + ':' +
+              row.status + ':' + row.note + ':' + row.groupHeading + ':' + String(row.agentCount) + ':' +
+              String(row.waitingForOwner) + ':' + this.decisionRoundSuffix(row))
             if (!this.visibleRows.length) Text(this.trayEmptyText(this.trayBucket))
               .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))

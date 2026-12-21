@@ -1556,10 +1556,10 @@ export struct AssistantCards {
     }
   }
 
-  @Builder decisionButtons(entry: TaskTrayRow, todo: Record<string, Object>) {
+  @Builder decisionButtons(entry: TaskTrayRow, todo: Record<string, Object>, confirmationKey: string) {
     ForEach(todoDecisionOptions(todo), (opt: Record<string, Object>, idx: number) => {
       Button(
-        this.feed.isDecisionArmed(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')), idx)
+        this.feed.isDecisionArmed(confirmationKey, idx)
           ? tr('confirm') + ': ' + Wire.text(opt, 'label')
           : Wire.text(opt, 'label'),
         { type: ButtonType.Capsule }
@@ -1572,9 +1572,8 @@ export struct AssistantCards {
         .enabled(this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'busy' && !this.optionExecBlocked(opt))
         .onClick(() => {
           const ask = Wire.object(todo, 'ask');
-          const roundKey = this.feed.decisionRoundKey(entry.id, Wire.text(ask, 'asked_at'));
           const exec = this.optionExecChoice(opt);
-          if (this.feed.armDecisionOption(roundKey, idx)) {
+          if (this.feed.armDecisionOption(confirmationKey, idx)) {
             void this.feed.answerTodoDecision(
               entry.id,
               Wire.text(ask, 'asked_at'),
@@ -1899,6 +1898,10 @@ export struct AssistantCards {
   @Builder renderTaskBoard() {
     AssistantTaskBoard({
       boardRows: this.boardRows, boardBucketFilter: this.boardBucketFilter,
+      timeKey: (row: TaskTrayRow): string => {
+        const time = this.needsTimeInfo(row);
+        return time.text ? ':' + time.tone + ':' + time.text : '';
+      },
       closeButton: (): void => this.boardCloseButton(),
       rowButton: (bucket: string, row: TaskTrayRow): void => this.boardRowButton(bucket, row)
     })
@@ -1944,7 +1947,8 @@ export struct AssistantCards {
         this.inlineImageButton(todoId, todo, filePath, idx),
       restoreButton: (entry: TaskTrayRow, todo: Record<string, Object>): void => this.restoreButton(entry, todo),
       blockedButtons: (entry: TaskTrayRow, todo: Record<string, Object>): void => this.blockedButtons(entry, todo),
-      decisionButtons: (entry: TaskTrayRow, todo: Record<string, Object>): void => this.decisionButtons(entry, todo),
+      decisionButtons: (entry: TaskTrayRow, todo: Record<string, Object>, confirmationKey: string): void =>
+        this.decisionButtons(entry, todo, confirmationKey),
       replyButtons: (entry: TaskTrayRow, todo: Record<string, Object>): void => this.replyButtons(entry, todo),
       criterionButtons: (entry: TaskTrayRow, todo: Record<string, Object>): void => this.criterionButtons(entry, todo),
       returnButtons: (entry: TaskTrayRow, todo: Record<string, Object>): void => this.returnButtons(entry, todo),
@@ -1963,8 +1967,8 @@ export struct AssistantCards {
       onContentHeight: (height: number): void => { this.trayContentHeight = height; },
       onLink: (address: string): void => this.onLink(address),
       summaryProgressView: (): PinnedProgressView | null => this.summaryProgressView(),
-      runProgressStripAction: (view: PinnedProgressView, spec: ProgressCardActionSpec): void => {
-        void this.runProgressStripAction(view, spec);
+      runProgressStripAction: (view: PinnedProgressView, spec: ProgressCardActionSpec, current: () => boolean): void => {
+        void this.runProgressStripAction(view, spec, current);
       },
       openCardResource: (address: string): void => this.openCardResource(address),
       setWaveTrayInputFocus: (focused: boolean): void => this.setWaveTrayInputFocus(focused),
@@ -2110,7 +2114,7 @@ export struct AssistantCards {
     return this.trayCountBadgeShown(bucket);
   }
 
-  private async runProgressStripAction(view: PinnedProgressView, spec: ProgressCardActionSpec): Promise<void> {
+  private async runProgressStripAction(view: PinnedProgressView, spec: ProgressCardActionSpec, current: () => boolean): Promise<void> {
     const item = summaryEnvelopeItem(view);
     const presentation = AssistantViewModel.acquire(this.model, this.feed, item, view.id, this.active && this.trayOpen);
     if (!presentation) return;
@@ -2125,8 +2129,9 @@ export struct AssistantCards {
         primaryButton: { value: tr('cancel'), action: () => {} },
         secondaryButton: {
           value: tr('confirm'),
-          action: () => {
-            presentation.performPageAction(found.key, spec.id, found.page, true).catch(() => {});
+          action: (): void => {
+            if (!current()) return;
+            presentation.performPageAction(found.key, spec.id, found.page, true).catch((): void => {});
           }
         }
       });

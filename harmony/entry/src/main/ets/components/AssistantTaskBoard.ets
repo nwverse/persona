@@ -57,6 +57,7 @@ export struct AssistantTaskBoard {
   @Require @Param boardRows: TaskTrayRow[];
   @Param boardBucketFilter: string = '';
   @Local environment: NativeEnvironment = nativeEnvironment;
+  @Event timeKey: (row: TaskTrayRow) => string = (_row: TaskTrayRow): string => '';
   @BuilderParam closeButton: () => void;
   @BuilderParam rowButton: (bucket: string, row: TaskTrayRow) => void;
 
@@ -116,7 +117,8 @@ export struct AssistantTaskBoard {
                     ForEach(this.boardRows.filter((row:TaskTrayRow) => row.bucket===bucket),(row:TaskTrayRow,index:number) => {
                       if (index>0) Divider().strokeWidth(0.5).color(Colors.divider).margin({left:48})
                       this.rowButton(bucket, row)
-                    },(row:TaskTrayRow,index:number) => String(index) + ':' + row.key() + ':' + row.title + ':' + row.note + ':' + row.status)
+                    }, (row: TaskTrayRow, index: number): string => String(index) + ':' + row.key() + ':' +
+                      row.title + ':' + row.note + ':' + row.status + this.timeKey(row))
                   }.width('100%').backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusCard).clip(true)
                 }.width('100%').alignItems(HorizontalAlign.Start)
               }
