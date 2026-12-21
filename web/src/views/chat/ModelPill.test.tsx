@@ -204,6 +204,15 @@ describe("the pill's states", () => {
     expect(html).toContain(`aria-label="${t("chat-modelpill.aria_pending_effort", { agent: "work", model: "GLM 5.3", effort: "High" })}"`);
   });
 
+  it("a model picked while the Agent works (#38181): a clock, no launcher named, after this reply in the tooltip", () => {
+    const next = { engine: "claude", provider: "gateway", model: "Haiku 5.5", effort: "low", queued: true };
+    const html = markup(<ModelPill current={opus} pending={next} onOpen={() => {}} />);
+    expect(html).toContain('data-model-pill="pending"');
+    expect(html).not.toContain("data-pill-target");
+    expect(html).toContain(`title="${t("chat-modelpill.current_and_queued", { current: "Claude Code · Opus 5.5 · gateway · High", next: "Claude Code · Haiku 5.5 · gateway · Low" })}"`);
+    expect(html).toContain(`aria-label="${t("chat-modelpill.aria_queued_effort", { agent: "", model: "Haiku 5.5", effort: "Low" })}"`);
+  });
+
   it("disabled while a switch is on its way", () => {
     const html = markup(<ModelPill current={opus} disabled onOpen={() => {}} />);
     expect(html).toContain("disabled=\"\"");
