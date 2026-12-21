@@ -463,7 +463,9 @@ test('a delayed revoke requires the same mounted owner and selected snapshot', (
 });
 test('a pending free-text receipt yields to the refreshed blocked round and resends its recorded option', async () => {
   const source = read('components/AssistantCards.ets');
+  const panel = read('components/AssistantTrayPanel.ets');
   const Card = component(between(source,'  private blockedChoiceFor(', '  private runningFoldedResult(') +
+    between(panel,'  private decisionReceipt(', '  private todoDecisionHeadline(') +
     between(source,'  private todoFixedResponses(', '  private fixedResponseLabel('), {Wire,blockedDecisionChoice,resolveBlockedDecisionRound});
   const row = new ResourceRow('conv-1', 'Main', 'conversation');
   row.manager = 'owner';
@@ -495,9 +497,10 @@ test('a pending free-text receipt yields to the refreshed blocked round and rese
       ['/api/v1/tasks/task-1/accept?manager=owner', {asked_at:askedAt,option:chosen}]
     ]);
   } finally { feed.close(); }
-  const body = between(source, '@Builder trayTodoDecisionBody(', '@Builder trayTodoVerifyBody(');
+  const body = between(panel, '@Builder trayTodoDecisionBody(', '@Builder trayTodoVerifyBody(');
   assert.match(body, /this\.decisionReceipt\(todo\) === 'pending'/);
-  assert.match(body, /onClick\(\(\) => \{ void this\.resendBlockedDecision\(todo\); \}\)/);
+  assert.match(body, /this\.blockedButtons\(entry, todo\)/);
+  assert.match(between(source, '@Builder blockedButtons(', '@Builder decisionButtons('), /onClick\(\(\) => \{ void this\.resendBlockedDecision\(todo\); \}\)/);
 });
 
 test('primary interaction selectors stay unique and expanded audit events have distinct native IDs', () => {
