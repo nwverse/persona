@@ -18,11 +18,11 @@ const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const probe = '/mock/sharing';
 const hubAddress = 'https://hub.example.test';
 
-// Execute TestAbility, the runner, the harness and both selected UI suites. Only platform APIs and unrelated tests are inert.
+// Execute TestAbility, the runner, the harness and the selected UI suites. Only platform APIs and unrelated tests are inert.
 const hooks = registerHooks({
   resolve(specifier, context, next) {
     if (specifier.startsWith('@') || specifier.endsWith('/NativeContext') ||
-      (specifier.endsWith('.test') && !/\/(PlanOwnerConfirm|ShareHubAddressStarterCall)E2E\.test$/.test(specifier))) {
+      (specifier.endsWith('.test') && !/\/(PlanOwnerConfirm|ChatQueueSteer|ShareHubAddressStarterCall)E2E\.test$/.test(specifier))) {
       return { url: 'wave88:platform', shortCircuit: true };
     }
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
@@ -58,7 +58,7 @@ hooks.deregister();
 
 test('-s mockHubSuite shareHubAddressStarterCall registers only Wave 88, never the default list', () => {
   for (const [name, expected] of [['shareHubAddressStarterCall', 'ShareHubAddressStarterCallE2E'],
-    ['planOwnerConfirm', 'PlanOwnerConfirmE2E'], ['smoke', 'MockHubHarnessSmoke']]) {
+    ['chatQueueSteer', 'ChatQueueSteerE2E'], ['planOwnerConfirm', 'PlanOwnerConfirmE2E'], ['smoke', 'MockHubHarnessSmoke']]) {
     args['-s mockHubSuite'] = name;
     new TestAbility().onCreate();
     assert.deepEqual(suites.splice(0), [expected]);
@@ -86,15 +86,18 @@ async function startHub(t, flags) {
   });
   const lines = createInterface({ input: child.stdout });
   const ready = Promise.withResolvers();
-  child.once('error', ready.reject);
-  const closed = new Promise(resolve => child.once('close', (code, signal) => {
-    ready.reject(new Error(`Mock Hub closed before startup: ${signal || code}`));
-    resolve();
-  }));
+  const closed = new Promise(resolve => {
+    child.once('error', error => { ready.reject(error); resolve(); });
+    child.once('close', (code, signal) => {
+      ready.reject(new Error(`Mock Hub closed before startup: ${signal || code}`));
+      resolve();
+    });
+  });
   t.after(async () => {
     lines.close();
     if (child.exitCode === null && child.signalCode === null) child.kill();
-    await closed;
+    const force = setTimeout(() => child.kill('SIGKILL'), 750);
+    try { await closed; } finally { clearTimeout(force); }
   });
   lines.on('line', line => {
     const match = /^mock hub on (127\.0\.0\.1:\d+)$/.exec(line);
@@ -117,7 +120,7 @@ test('without the opt-in fixture there is no probe or sharing site', async t => 
   await call(share.SHARING_SITE_PATH, 'GET', undefined, 404);
 });
 
-test('live first-use opening checks three resources, classifies the Hub address and manages one link', async t => {
+test('live first-use opening checks three resources, classifies the Hub address and manages links by ID', async t => {
   const { call } = await startHub(t, { MOCK_SHARING: '1' });
   const { machine_id: machine, session_id: session } = mainConversationData(await call('/api/v1/assistant'));
   const links = '/api/v1/assistant-shares';
@@ -168,28 +171,72 @@ test('live first-use opening checks three resources, classifies the Hub address 
       show_tools: false, open_at: 'start', expires_in_days: 3 } },
     { method: 'DELETE', path: links + '/link-1', body: { expected_revision: 3 } }
   ]);
+
+  // Rejected overrides must be visible in the same log as a successful write.
+  const methods = ['POST', 'PUT', 'PATCH', 'DELETE'];
+  for (const method of methods) await call(share.SHARING_SITE_PATH, method, { origin: hubAddress }, 405);
+  assert.deepEqual((await call(probe)).writes.slice(-methods.length), methods.map(method => ({
+    method, path: share.SHARING_SITE_PATH, body: { origin: hubAddress }
+  })));
+  await call(links, 'POST', {}, 400);
+  const more = await Promise.all([2, 3].map(n => call(links, 'POST', { ...body, client_request_id: `request-${n}` })));
+  assert.deepEqual(more.map(row => row.share.share_id).sort(), ['link-2', 'link-3']);
+  assert.equal(new Set([result, ...more].map(row => row.public_url)).size, 3);
+  const second = links + '/link-2';
+  await call(second, 'PATCH', share.buildSharePatchPayload({ targetKind: 'assistant', expectedRevision: 3,
+    includeFuture: false, showTools: true }));
+  await call(second, 'DELETE', { expected_revision: 3 }, 409);
+  await call(second, 'DELETE', { expected_revision: 4 });
+  await call(links + '/missing', 'DELETE', { expected_revision: 3 }, 404);
+  assert.deepEqual((await call(links)).shares.map(row => [row.share_id, row.status, row.revision]), [
+    ['link-1', 'revoked', 4], ['link-2', 'revoked', 5], ['link-3', 'active', 3]
+  ]);
+  await call(probe, 'POST', { site: 'private' });
+  assert.equal((await call(links, 'POST', body, 409)).code, 'public_origin_unavailable');
+  assert.equal((await call('/mock/reset')).ok, true);
+  const reset = await call(probe);
+  assert.deepEqual(reset.reads, []);
+  assert.deepEqual(reset.writes, []);
+  assert.equal(reset.site.origin, hubAddress);
+  assert.deepEqual((await call(links)).shares, []);
+  assert.equal((await call(links, 'POST', body)).share.share_id, 'link-1');
 });
 
-test('ReviewShares uses the default Hub for relative document links and reads back revocation', async t => {
-  const { call } = await startHub(t, { MOCK_SHARING: '1' });
-  const site = share.parseSharingSite(await call(share.SHARING_SITE_PATH));
+test('ReviewShares preserves published addresses and resolves private paths against the connected Hub', async t => {
+  const { call, url } = await startHub(t, { MOCK_SHARING: '1' });
   const { machine_id, session_id } = mainConversationData(await call('/api/v1/assistant'));
   const list = async () => review.parseReviewListResponse(await call(review.reviewSharesListPath(machine_id, session_id)));
-  assert.deepEqual(await list(), []);
+  const path = review.reviewSharesListPath();
   const draft = { title: 'Trip', markdown: '# Trip', confirmed: true, source_machine: machine_id, source_session: session_id };
-  const created = review.parseReviewCreateResponse(await call(review.reviewSharesListPath(), 'POST',
-    review.buildReviewCreatePayload(draft)));
-  assert.equal(review.resolveReviewPublicUrl(site.origin, created.public_url), hubAddress + '/r/mock-review');
-  assert.equal(created.review.status, 'active');
-  assert.equal((await list())[0].id, created.review.id);
-  await call(review.reviewSharePath(created.review.id), 'DELETE', {});
-  const [stopped] = await list();
-  assert.equal(stopped.status, 'revoked');
-  assert.ok(review.isReviewReceiptTime(stopped.revoked_at));
-  assert.deepEqual((await call(probe)).writes, [
-    { method: 'POST', path: '/api/v1/review-shares', body: { ...draft, assets: [] } },
-    { method: 'DELETE', path: '/api/v1/review-shares/review-1', body: {} }
+  const create = async () => review.parseReviewCreateResponse(await call(path, 'POST', review.buildReviewCreatePayload(draft)));
+  assert.deepEqual(await list(), []);
+  await call(path, 'POST', {}, 400);
+  for (const [index, mode] of ['default', 'public', 'private'].entries()) {
+    await call(probe, 'POST', { site: mode });
+    const site = share.parseSharingSite(await call(share.SHARING_SITE_PATH));
+    const created = await create();
+    const suffix = `/r/mock-review-${index + 1}`;
+    assert.equal(created.review.id, `review-${index + 1}`);
+    assert.equal(created.review.status, 'active');
+    assert.equal(created.public_url, site.origin + suffix);
+    assert.equal(review.resolveReviewPublicUrl(url, created.public_url), (mode === 'private' ? url : site.origin) + suffix);
+  }
+  const second = review.reviewSharePath('review-2');
+  await call(second, 'PATCH', review.buildReviewPatchPayload({ title: 'Changed' }));
+  await call(second, 'DELETE', {});
+  const rows = await list();
+  assert.deepEqual(rows.map(row => [row.id, row.title, row.status]), [
+    ['review-1', 'Trip', 'active'], ['review-2', 'Changed', 'revoked'], ['review-3', 'Trip', 'active']
   ]);
+  assert.ok(review.isReviewReceiptTime(rows[1].revoked_at));
+  assert.deepEqual((await call(probe)).writes.slice(-3), [
+    { method: 'POST', path, body: { ...draft, assets: [] } },
+    { method: 'PATCH', path: second, body: { title: 'Changed' } },
+    { method: 'DELETE', path: second, body: {} }
+  ]);
+  assert.equal((await call('/mock/reset')).ok, true);
+  assert.deepEqual(await list(), []);
+  assert.equal((await create()).review.id, 'review-1');
 });
 
 async function voiceHandoff(url, extension, target) {
@@ -204,11 +251,52 @@ async function voiceHandoff(url, extension, target) {
     assert.equal(ready.protocol, 2);
     assert.equal(ready.target.machine_id, target.machine_id);
     assert.equal(ready.target.session_id, target.session_id);
-  } finally { socket.close(); }
+  } finally {
+    if (socket.readyState !== WebSocket.CLOSED) {
+      const closed = once(socket, 'close', { signal: AbortSignal.timeout(1500) });
+      socket.close();
+      await closed;
+    }
+  }
 }
 
-test('new-conversation-call: a real slow open retains one bind; hanging up discards a late receipt', async t => {
-  const { call, url } = await startHub(t, { MOCK_SHARING: '1', MOCK_VOICE: '1', MOCK_ASSISTANT_START_SECONDS: '21' });
+// Advance only the coordinator's StarterCallTimerHost; HTTP, WebSocket and test deadlines stay real.
+function starterClock() {
+  let now = 0, sequence = 0;
+  const timers = new Map();
+  return {
+    now: () => now,
+    setTimer(fn, ms) {
+      timers.set(++sequence, { at: now + ms, fn });
+      return sequence;
+    },
+    clearTimer: id => timers.delete(id),
+    advance(ms) {
+      const end = now + ms;
+      for (;;) {
+        const next = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next || next[1].at > end) break;
+        timers.delete(next[0]);
+        now = next[1].at;
+        next[1].fn();
+      }
+      now = end;
+    }
+  };
+}
+
+async function waitForHeldStart(call, path) {
+  const signal = AbortSignal.timeout(2000);
+  for (;;) {
+    const { writes, hold_start } = await call(probe);
+    assert.equal(hold_start, true);
+    if (writes.some(row => row.path === path)) return;
+    await delay(10, undefined, { signal });
+  }
+}
+
+test('new-conversation-call: a held open retains one bind; hanging up discards a late receipt', async t => {
+  const { call, url } = await startHub(t, { MOCK_SHARING: '1', MOCK_VOICE: '1' });
   const extension = (await call('/api/v1/extensions')).extensions.find(row => row.kind === 'voice' && row.status === 'running');
   const { protocol } = await call(voiceInfoPath(extension.id));
   const availability = evaluateStarterVoiceAvailability({ hubConnected: true, demo: false, starting: false,
@@ -216,24 +304,49 @@ test('new-conversation-call: a real slow open retains one bind; hanging up disca
     extensionId: extension.id, protocol, voiceStatus: 'voice_ready', callsOfferPresent: false });
   assert.equal(availability.kind, 'available');
   assert.deepEqual((await call('/api/v1/assistant/live-calls')).calls, []);
+
+  // A retry must wake the old request without creating a side conversation in the new run.
+  const interrupted = callFirstStartPath('interrupted');
+  const beforeReset = (await call('/api/v1/assistant')).conversations.map(row => row.session_id);
+  await call(probe, 'POST', { hold_start: true });
+  const [, reset] = await Promise.all([
+    call(interrupted, 'POST', buildCallFirstStartBody({ main: false }), 409),
+    waitForHeldStart(call, interrupted).then(() => call('/mock/reset'))
+  ]);
+  assert.equal(reset.ok, true);
+  const clean = await call(probe);
+  assert.equal(clean.hold_start, false);
+  assert.deepEqual(clean.writes, []);
+  assert.deepEqual((await call('/api/v1/assistant')).conversations.map(row => row.session_id), beforeReset);
+
   const gate = new AssistantStartGate();
   async function dial(scope, cancel) {
     const phases = [];
-    const dialer = new StarterCallCoordinator(undefined, snapshot => phases.push(snapshot.phase));
+    const clock = starterClock();
+    const dialer = new StarterCallCoordinator(clock, snapshot => phases.push(snapshot.phase));
     t.after(() => dialer.reset(gate));
+    const path = callFirstStartPath(cancel ? 'cancel' : '');
+    const before = (await call('/api/v1/assistant')).conversations.map(row => row.session_id);
+    await call(probe, 'POST', { hold_start: true });
     const id = dialer.startDial(scope, 'Persona', false, 'starter', '', false, gate);
     assert.ok(id > 0);
-    const path = callFirstStartPath(cancel ? 'cancel' : '');
     const receipt = call(path, 'POST', buildCallFirstStartBody({ main: false }));
     const observed = async () => {
-      const signal = AbortSignal.timeout(5000);
-      while (!(await call(probe)).writes.some(row => row.path === path)) await delay(50, undefined, { signal });
-      dialer.onStarterVisibilityChanged(false, 'starter');
-      dialer.onStarterVisibilityChanged(true, 'starter');
-      if (cancel) dialer.hangUp(gate);
-      assert.equal(dialer.snapshot().phase, cancel ? 'hanging_up' : 'opening');
-      assert.equal(dialer.isHoldingComposer(scope), true);
-      assert.equal(gate.tryAcquire(scope, 'typed'), 0);
+      try {
+        await waitForHeldStart(call, path);
+        assert.deepEqual((await call('/api/v1/assistant')).conversations.map(row => row.session_id), before);
+        dialer.onStarterVisibilityChanged(false, 'starter');
+        dialer.onStarterVisibilityChanged(true, 'starter');
+        if (cancel) dialer.hangUp(gate);
+        clock.advance(19999);
+        assert.equal(dialer.snapshot().phase, cancel ? 'hanging_up' : 'opening');
+        clock.advance(1);
+        assert.equal(dialer.snapshot().phase, cancel ? 'hanging_up' : 'still_opening');
+        assert.equal(dialer.isHoldingComposer(scope), true);
+        assert.equal(gate.tryAcquire(scope, 'typed'), 0);
+      } finally {
+        await call(probe, 'POST', { release_start: true });
+      }
     };
     const [{ session }] = await Promise.all([receipt, observed()]);
     assert.equal(session.status, 'idle');
@@ -251,7 +364,7 @@ test('new-conversation-call: a real slow open retains one bind; hanging up disca
       assert.equal(dialer.snapshot().phase, 'cancelled');
       return;
     }
-    assert.ok(bind.openedAtMs - dialer.snapshot().startedAtMs > 20000);
+    assert.equal(bind.openedAtMs - dialer.snapshot().startedAtMs, 20000);
     assert.equal(bind.expiresAtMs - bind.openedAtMs, 30000);
     const target = { machine_id: bind.machineId, session_id: bind.sessionId };
     await voiceHandoff(url, extension.id, target);
@@ -259,8 +372,8 @@ test('new-conversation-call: a real slow open retains one bind; hanging up disca
     assert.equal(dialer.snapshot().phase, 'idle');
     return target;
   }
-  // Independent scopes let the two real 21-second requests overlap without sharing a gate lease.
-  const [target] = await Promise.all([dial('keep', false), dial('cancel', true)]);
+  const target = await dial('keep', false);
+  await dial('cancel', true);
   const { starts } = await call('/mock/voice2');
   assert.deepEqual(starts.map(row => [row.protocol, row.target]), [[2, target]]);
   const { writes } = await call(probe);

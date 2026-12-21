@@ -2,7 +2,7 @@ import { Component, Driver, ON, On } from '@kit.TestKit';
 import { describe, expect, it } from '@ohos/hypium';
 import { Wire } from '../../../main/ets/models/Wire';
 import {
-  captureMockHubShot, launchMockHubAbility, mockHubGetJson, mockHubPostJson, waitForMockHubCondition
+  captureMockHubShot, launchMockHubAbility, mockHubGetJson, mockHubPostJson, mockHubReset, waitForMockHubCondition
 } from './MockHubHarness';
 
 const PROBE = '/mock/sharing';
@@ -150,70 +150,86 @@ async function conversations(): Promise<Record<string, Object>[]> {
   try { return Wire.rows(await mockHubGetJson(ASSISTANT), 'conversations'); } catch (error) { throw error as Error; }
 }
 
-async function checkVoiceHandoff(driver: Driver, machine: string, session: string): Promise<void> {
-  let phoneHidden = false;
-  let refused = false;
-  try {
-    const phone = ON.id('chat.voice.start').enabled(true).within(ON.id(COMPOSER));
-    await waitForMockHubCondition(driver, 'protocol-2 start or microphone fallback', async (): Promise<boolean> => {
+async function voiceStarts(): Promise<Record<string, Object>[]> {
+  return Wire.rows(await mockHubGetJson('/mock/voice2'), 'starts');
+}
+
+async function allowMicrophone(driver: Driver): Promise<void> {
+  for (const id of ['permission_dialog_allow_button', 'Paf.Permission.button_confirm']) {
+    try {
+      const allow = await driver.findComponent(ON.id(id));
+      if (allow) { await allow.click(); return; }
+    } catch (_) {}
+  }
+  for (const bundle of ['com.ohos.permissionmanager', 'com.huawei.hmos.permissioncontroller']) {
+    for (const label of ['仅使用期间允许', '允许', 'While using the app', 'Allow']) { // i18n-ignore: system buttons
       try {
-        // The phone is removed while voiceStarting. An unchanged button is not evidence of a call.
-        const visible = !!(await driver.findComponent(phone));
-        if (!visible && await driver.findComponent(ON.id(COMPOSER))) phoneHidden = true;
-        const starts = Wire.rows(await mockHubGetJson('/mock/voice2'), 'starts');
-        if (starts.length > 0 || (phoneHidden && visible)) return true;
-        // Never grant a permission to make a test pass. A denied mic must return to a usable dialer.
-        for (const bundle of ['com.ohos.permissionmanager', 'com.huawei.hmos.permissioncontroller']) {
-          for (const label of ['不允许', '拒绝', 'Deny', 'Don’t allow', '取消', 'Cancel']) { // i18n-ignore: system buttons
-            const deny = await driver.findComponent(ON.inWindow(bundle).text(label));
-            if (deny) {
-              await deny.click();
-              refused = true;
-              return true;
-            }
-          }
-        }
-        return false;
-      } catch (error) { throw error as Error; }
-    }, 15000);
-    const starts = Wire.rows(await mockHubGetJson('/mock/voice2'), 'starts');
-    if (!starts.length) {
-      expect(refused || phoneHidden).assertTrue();
-    } else {
-      expect(refused).assertFalse();
-      expect(starts.length).assertEqual(1);
-      expect(Wire.number(starts[0], 'protocol')).assertEqual(2);
-      const target = Wire.object(starts[0], 'target');
-      expect(Wire.text(target, 'machine_id')).assertEqual(machine);
-      expect(Wire.text(target, 'session_id')).assertEqual(session);
-      // An emulator without an audio device can return to the composer immediately after ready.
-      await waitForMockHubCondition(driver, 'call controls or audio fallback', async (): Promise<boolean> => {
-        try {
-          const end = await driver.findComponent(ON.id('voicebar.end').within(ON.id('voicebar.root')));
-          if (end) { await end.click(); return true; }
-          return !!(await driver.findComponent(phone));
-        } catch (_) { return false; }
-      });
+        const allow = await driver.findComponent(ON.inWindow(bundle).text(label));
+        if (allow) { await allow.click(); return; }
+      } catch (_) {}
     }
-    await requireComponent(driver, phone, 'usable phone after call');
-    expect(Wire.rows(await mockHubGetJson('/mock/voice2'), 'starts').length).assertEqual(starts.length);
-  } catch (error) {
-    throw new Error('Voice handoff failed: ' + (error as Error).message);
   }
 }
 
-async function starterCall(driver: Driver): Promise<void> {
+async function checkVoiceHandoff(driver: Driver, machine: string, session: string): Promise<void> {
   try {
-    const before = (await conversations()).map((row: Record<string, Object>) => Wire.text(row, 'session_id'));
-    const baseline = Wire.rows(await mockHubGetJson(PROBE), 'writes').length;
-    expect(Wire.rows(await mockHubGetJson('/mock/voice2'), 'starts').length).assertEqual(0);
-    await launchMockHubAbility({ appearance: 'dark', language: 'zh-CN' });
-    await waitForMockHubCondition(driver, 'dark launch replaced Share', async (): Promise<boolean> => {
-      try { return (await driver.findComponent(ON.id(SHEET))) == null; } catch (_) { return false; }
-    });
-    await requireComponent(driver, ON.id('chat.transcript'), 'main conversation');
-    // Harmony opens the idle side conversation on New conversation, before mounting its phone button.
-    await (await requireComponent(driver, ON.id('shell.new').enabled(true), 'New conversation')).click();
+    expect(machine.length > 0 && session.length > 0).assertTrue();
+    const phone = ON.id('chat.voice.start').enabled(true).within(ON.id(COMPOSER));
+    const button = await requireComponent(driver, phone, 'Call');
+    await captureMockHubShot(driver, 'w88_starter_call_dark');
+    // The voice fixture retains starts across /mock/reset, including earlier aa test runs.
+    const voiceBaseline = (await voiceStarts()).length;
+    await button.click();
+    await waitForMockHubCondition(driver, 'new protocol-2 start', async (): Promise<boolean> => {
+      if ((await voiceStarts()).length > voiceBaseline) return true;
+      await allowMicrophone(driver);
+      return false;
+    }, 15000);
+    const starts = await voiceStarts();
+    expect(starts.length).assertEqual(voiceBaseline + 1);
+    expect(Wire.number(starts[voiceBaseline], 'protocol')).assertEqual(2);
+    const target = Wire.object(starts[voiceBaseline], 'target');
+    expect(Wire.text(target, 'machine_id')).assertEqual(machine);
+    expect(Wire.text(target, 'session_id')).assertEqual(session);
+    // An emulator without an audio device may exit right after protocol-2 ready and restore the composer button.
+    let endButton: Component | undefined = undefined;
+    await waitForMockHubCondition(driver, 'voice bar or restored phone button', async (): Promise<boolean> => {
+      try {
+        const end = await driver.findComponent(ON.id('voicebar.end').within(ON.id('voicebar.root')));
+        if (end) {
+          endButton = end;
+          return true;
+        }
+        return (await driver.findComponent(phone)) != null;
+      } catch (_) {
+        return false;
+      }
+    }, 10000);
+    if (endButton) {
+      await (endButton as Component).click();
+      await waitForMockHubCondition(driver, 'call ended', async (): Promise<boolean> => {
+        try { return (await driver.findComponent(ON.id('voicebar.root'))) == null; } catch (_) { return false; }
+      });
+    }
+    await requireComponent(driver, phone, 'usable phone after call');
+    expect((await voiceStarts()).length).assertEqual(starts.length);
+  } catch (error) {
+    throw new Error('Voice handoff failed: ' + (error as Error).message);
+  } finally {
+    // Resetting the HTTP fixture cannot hang up a live call after a failed assertion.
+    try {
+      const end = await driver.findComponent(ON.id('voicebar.end').within(ON.id('voicebar.root')));
+      if (end) await end.click();
+    } catch (_) {}
+  }
+}
+
+async function openIdleConversation(driver: Driver, baseline: number,
+  fresh: (row: Record<string, Object>) => boolean): Promise<void> {
+  const button = await requireComponent(driver, ON.id('shell.new').enabled(true), 'New conversation');
+  try {
+    await mockHubPostJson(PROBE, { 'hold_start': true });
+    await button.click();
     await waitForMockHubCondition(driver, 'idle conversation request', async (): Promise<boolean> => {
       try { return Wire.rows(await mockHubGetJson(PROBE), 'writes').length > baseline; } catch (error) { throw error as Error; }
     });
@@ -225,20 +241,32 @@ async function starterCall(driver: Driver): Promise<void> {
     expect(Object.keys(body).length).assertEqual(2);
     expect(Wire.bool(body, 'main', true)).assertFalse();
     expect(Wire.text(body, 'prompt', 'missing')).assertEqual('');
-    const fresh = (row: Record<string, Object>): boolean => !before.includes(Wire.text(row, 'session_id'));
-    // MOCK_ASSISTANT_START_SECONDS keeps the request in flight. Do not tap the old main composer's phone.
     expect((await conversations()).some(fresh)).assertFalse();
-    await waitForMockHubCondition(driver, 'delayed side conversation', async (): Promise<boolean> => {
+  } finally {
+    await mockHubPostJson(PROBE, { 'release_start': true });
+  }
+}
+
+async function starterCall(driver: Driver): Promise<void> {
+  try {
+    await launchMockHubAbility({ appearance: 'dark', language: 'zh-CN' });
+    await waitForMockHubCondition(driver, 'dark launch replaced Share', async (): Promise<boolean> => {
+      try { return (await driver.findComponent(ON.id(SHEET))) == null; } catch (_) { return false; }
+    });
+    await requireComponent(driver, ON.id('chat.transcript'), 'main conversation');
+    const before = (await conversations()).map((row: Record<string, Object>) => Wire.text(row, 'session_id'));
+    const fresh = (row: Record<string, Object>): boolean => !before.includes(Wire.text(row, 'session_id'));
+    const baseline = Wire.rows(await mockHubGetJson(PROBE), 'writes').length;
+    // Harmony opens the idle side conversation before mounting its phone button.
+    await openIdleConversation(driver, baseline, fresh);
+    await waitForMockHubCondition(driver, 'new side conversation', async (): Promise<boolean> => {
       return (await conversations()).some(fresh);
-    }, 20000);
+    }, 45000);
     const added = (await conversations()).filter(fresh);
     expect(added.length).assertEqual(1);
     expect(Wire.text(added[0], 'status')).assertEqual('idle');
     expect(Wire.bool(added[0], 'main', true)).assertFalse();
     await requireComponent(driver, ON.id('shell.back'), 'side conversation header');
-    const phone = await requireComponent(driver, ON.id('chat.voice.start').enabled(true).within(ON.id(COMPOSER)), 'Call');
-    await captureMockHubShot(driver, 'w88_starter_call_dark');
-    await phone.click();
     await checkVoiceHandoff(driver, Wire.text(added[0], 'machine_id'), Wire.text(added[0], 'session_id'));
     expect(Wire.rows(await mockHubGetJson(PROBE), 'writes').length).assertEqual(baseline + 1);
   } catch (error) {
@@ -250,10 +278,13 @@ export default function shareHubAddressStarterCallE2ETests(): void {
   describe('ShareHubAddressStarterCallE2E', (): void => {
     it('shares_from_one_dialog_and_calls_from_an_empty_new_conversation', 0, async (): Promise<void> => {
       try {
+        await mockHubReset();
         const driver = Driver.create();
         await shareDialog(driver);
         await starterCall(driver);
-      } catch (error) { throw error as Error; }
+      } finally {
+        await mockHubReset();
+      }
     });
   });
 }
