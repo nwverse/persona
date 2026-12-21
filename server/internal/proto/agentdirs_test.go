@@ -59,19 +59,22 @@ func TestCleanDirPatternRejectsRecursiveWildcardCatchAlls(t *testing.T) {
 		"/**/**", "/**/*", "/*/**", "**/*", "**/**", "*/**",
 		"//**//*//", "/a/../**/*",
 		"~/**/**", "~/*/**", "~/**/*", "~/a/../**",
+		"~/../me", "~/../me/**", "~/work/../../me", "~/../etc", "~/./../me", "~//../me",
 	} {
 		if got, ok := CleanDirPattern(everything); ok {
 			t.Errorf("CleanDirPattern(%q) = (%q, true), want rejected catch-all", everything, got)
 		}
 	}
 	for in, want := range map[string]string{
-		"~/*":         "~/*",
-		"/opt/*":      "/opt/*",
-		"/opt/**":     "/opt/**",
-		"~/work/**":   "~/work/**",
-		"/*/*":        "/*/*",
-		"*botfarm*":   "*botfarm*",
-		"/opt/a/../b": "/opt/a/../b",
+		"~/*":             "~/*",
+		"/opt/*":          "/opt/*",
+		"/opt/**":         "/opt/**",
+		"~/work/**":       "~/work/**",
+		"~/work/../notes": "~/work/../notes",
+		"~/..notes":       "~/..notes",
+		"/*/*":            "/*/*",
+		"*botfarm*":       "*botfarm*",
+		"/opt/a/../b":     "/opt/a/../b",
 	} {
 		if got, ok := CleanDirPattern(in); !ok || got != want {
 			t.Errorf("CleanDirPattern(%q) = (%q, %v), want (%q, true)", in, got, ok, want)
