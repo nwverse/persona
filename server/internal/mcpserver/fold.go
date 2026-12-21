@@ -433,6 +433,20 @@ func foldEnvelopeJSONEqual(a, b json.RawMessage) bool {
 	return errA == nil && errB == nil && bytes.Equal(ca, cb)
 }
 
+// advertisedSchema is the input schema the snapshot advertises for the direct tool name, nil when it lists none.
+func advertisedSchema(tools []map[string]any, name string) []byte {
+	for _, tool := range tools {
+		if tool["name"] != name {
+			continue
+		}
+		if raw, err := json.Marshal(tool["inputSchema"]); err == nil && string(raw) != "null" {
+			return raw
+		}
+		return nil
+	}
+	return nil
+}
+
 func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage) foldRoute {
 	// Syntactic validation first, before any node round trip: the meta envelope is {name, arguments}.
 	var normErr string
@@ -503,6 +517,9 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 	if st.core[inner] && !toolfold.FoldCallableCore(inner) {
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
 			inner+" is a core tool advertised directly in tools/list; call "+inner+" directly instead of through persona_tool_call.", true))}
+	} else if st.core[inner] {
+		return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.Tools, inner), via: assistantwire.MCPCallViaFold,
+			compactSurface: snap.SOTA != nil}
 	}
 	// ③ The inner name must be in this session's permitted folded set.
 	entry, ok := st.byName[inner]

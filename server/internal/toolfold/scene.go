@@ -87,8 +87,9 @@ const (
 	AgentCoreBudget       = 13 * 1024
 	AgentLeaderCoreBudget = 28 * 1024
 	// SupervisingSupplementBudget is what the supervising supplement (SupervisingCoreTools) may add to the Ordinary
-	// and Space cores (#36518): the four tools' measured compact definitions (en render), nothing more.
-	SupervisingSupplementBudget = 1
+	// and Space cores (#36518): the four tools' measured compact definitions (en render), nothing more: agent_read
+	// 1,000 + agent_send 4,062 + agents_list 1,523 + supervision_finish 1,227 = 7,812 B at 4e8b8c2070.
+	SupervisingSupplementBudget = 7_812
 )
 
 // SupervisingCoreBudget is scene's core budget with the supervising supplement, or SceneBudget for a scene that does
