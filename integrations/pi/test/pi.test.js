@@ -1536,3 +1536,179 @@ test('pi history omits disk sessions without a real modified timestamp instead o
     'disk rows without a valid real modified timestamp must not be stamped with Date.now() and leak into the window',
   )
 })
+
+test('piWebOf honors -H host and pi-web HTTP calls bracket bare IPv6 hosts', async (t) => {
+  assert.deepEqual(
+    piWebOf(['node', '/x/@agegr/pi-web/node_modules/next/dist/bin/next', 'start', '-p', '30199', '-H', '127.0.0.2'], {}),
+    { port: 30199, host: '127.0.0.2', password: undefined },
+  )
+  assert.equal(
+    piWebOf(['node', '/x/@agegr/pi-web/node_modules/next/dist/bin/next', 'start', '-p', '30199', '-H', '::1'], {}).host,
+    '::1',
+  )
+  assert.equal(
+    piWebOf(['node', '/x/@agegr/pi-web/node_modules/next/dist/bin/next', 'start', '-H', '[::]'], {}).host,
+    '127.0.0.1',
+  )
+  assert.equal(
+    piWebOf(['node', 'pi'], { PERSONA_PI_HOST: 'web', PI_WEB_HOSTNAME: '[::]' }).host,
+    '127.0.0.1',
+  )
+
+  const n = await startFakeNode(t)
+  const seenUrls = []
+  const host = createPiHost({
+    SessionManager: { listAll: async () => [], open: () => sessionManager('x', '/', []) },
+    web: { port: 30141, host: '::1' },
+    fetch: async (url) => {
+      // Real fetch parses URLs via WHATWG URL; verify no bare IPv6 host syntax error occurs.
+      const parsed = new URL(url)
+      seenUrls.push(parsed.href)
+      if (parsed.pathname === '/api/agent/debug') return new Response(JSON.stringify({ sessions: [] }), { status: 200 })
+      return new Response(JSON.stringify({ sessionId: 's-v6' }), { status: 200 })
+    },
+    pid: 4242,
+  }, { socketPath: n.path, retryMs: 20, pushDelayMs: 5, approve: ['bash'] })
+  t.after(() => host.stop())
+
+  const a = piSession('s-v6-live')
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  n.resolve = () => ({ allow: true })
+  await a.fire('tool_call', { toolName: 'bash', toolCallId: 'c-v6', input: { command: 'ls' } })
+  await n.peer.call('session.start', { cwd: '/w/app' })
+
+  assert.ok(seenUrls.includes('http://[::1]:30141/api/agent/debug'), `expected bracketed IPv6 debug URL, got ${JSON.stringify(seenUrls)}`)
+  assert.ok(seenUrls.includes('http://[::1]:30141/api/agent/new'), `expected bracketed IPv6 webCall URL, got ${JSON.stringify(seenUrls)}`)
+})
+
+test('session.start forwards attached images for standard and assistant pi-web sessions', async (t) => {
+  const n = await startFakeNode(t)
+  const calls = []
+  let seq = 0
+  const diskSessions = []
+  const smByPath = new Map()
+  const host = createPiHost({
+    SessionManager: {
+      listAll: async () => diskSessions,
+      open: (path) => smByPath.get(path),
+    },
+    web: { port: 30141, host: '127.0.0.1' },
+    fetch: async (url, init) => {
+      const parsed = new URL(url)
+      const body = init?.body ? JSON.parse(init.body) : undefined
+      calls.push({ path: parsed.pathname, body })
+      if (parsed.pathname === '/api/agent/new') {
+        const id = `s-img-${++seq}`
+        const path = `/tmp/${id}.jsonl`
+        const sm = sessionManager(id, body.cwd, [])
+        sm.appendCustomEntry = (customType, data) => sm.entries.push({ type: 'custom', id: `c-${sm.entries.length}`, customType, data })
+        smByPath.set(path, sm)
+        diskSessions.push({ id, path, cwd: body.cwd, modified: new Date() })
+        return new Response(JSON.stringify({ sessionId: id }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ success: true }), { status: 200 })
+    },
+    pid: 4242,
+  }, { listDisk: true, socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => host.stop())
+  host.start()
+  await n.ready
+
+  // 1. Standard start with text + image (media_type).
+  await n.peer.call('session.start', {
+    cwd: '/w/app',
+    prompt: 'check this screenshot',
+    images: [{ data: 'aGVsbG8=', media_type: 'image/png' }],
+  })
+  assert.deepEqual(calls.at(-1), {
+    path: '/api/agent/new',
+    body: {
+      cwd: '/w/app',
+      type: 'prompt',
+      message: 'check this screenshot',
+      images: [{ type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' }],
+    },
+  })
+
+  // 2. Standard image-only start (empty prompt).
+  await n.peer.call('session.start', {
+    cwd: '/w/app',
+    prompt: '',
+    images: [{ data: 'c2hvdA==', mime: 'image/webp' }],
+  })
+  assert.deepEqual(calls.at(-1), {
+    path: '/api/agent/new',
+    body: {
+      cwd: '/w/app',
+      type: 'prompt',
+      message: '',
+      images: [{ type: 'image', data: 'c2hvdA==', mimeType: 'image/webp' }],
+    },
+  })
+
+  // 3. Assistant image-only start must still ensure_session, record assistant state, and forward images to send().
+  const beforeAsst = calls.length
+  await n.peer.call('session.start', {
+    cwd: '/w/app',
+    assistant: true,
+    prompt: '',
+    images: [{ data: 'YXNzdA==', media_type: 'image/png' }],
+  })
+  assert.deepEqual(calls.slice(beforeAsst), [
+    { path: '/api/agent/new', body: { cwd: '/w/app', type: 'ensure_session' } },
+    {
+      path: '/api/agent/s-img-3',
+      body: {
+        type: 'prompt',
+        message: '',
+        images: [{ type: 'image', data: 'YXNzdA==', mimeType: 'image/png' }],
+      },
+    },
+  ])
+})
+
+test('piWebOf parses --port/--hostname, equals syntax, last-flag overrides, -- terminator, and valid port bounds', () => {
+  const base = ['node', '/x/@agegr/pi-web/node_modules/next/dist/bin/next', 'start']
+  assert.deepEqual(
+    piWebOf([...base, '--port', '30200', '--hostname', '127.0.0.2'], {}),
+    { port: 30200, host: '127.0.0.2', password: undefined },
+  )
+  assert.deepEqual(
+    piWebOf([...base, '--port=30201', '--hostname=::1'], {}),
+    { port: 30201, host: '::1', password: undefined },
+  )
+  assert.deepEqual(
+    piWebOf([...base, '-p=30202', '-H=127.0.0.3'], {}),
+    { port: 30202, host: '127.0.0.3', password: undefined },
+  )
+  // Wrapper scripts often append overrides after defaults; last flag must win.
+  assert.deepEqual(
+    piWebOf([...base, '-p', '30141', '--port', '30203', '-H', '127.0.0.1', '--hostname=127.0.0.4'], {}),
+    { port: 30203, host: '127.0.0.4', password: undefined },
+  )
+  // Stop parsing flags at --.
+  assert.deepEqual(
+    piWebOf([...base, '-p', '30204', '--', '--port', '39999', '--hostname', '127.0.0.9'], {}),
+    { port: 30204, host: '127.0.0.1', password: undefined },
+  )
+  // A flag without a value must not swallow the next flag as its value.
+  assert.deepEqual(
+    piWebOf([...base, '-H', '-p', '30205'], {}),
+    { port: 30205, host: '127.0.0.1', password: undefined },
+  )
+  assert.deepEqual(
+    piWebOf([...base, '-p', '-H', '127.0.0.5'], {}),
+    { port: 30141, host: '127.0.0.5', password: undefined },
+  )
+  // Out-of-range or non-integer ports fall back to valid PORT env or 30141.
+  assert.deepEqual(
+    piWebOf([...base, '--port', '70000', '--hostname', '0.0.0.0'], { PORT: '30206' }),
+    { port: 30206, host: '127.0.0.1', password: undefined },
+  )
+  assert.deepEqual(
+    piWebOf([...base, '--port=0'], { PORT: '99999' }),
+    { port: 30141, host: '127.0.0.1', password: undefined },
+  )
+})
