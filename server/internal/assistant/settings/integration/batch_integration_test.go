@@ -541,7 +541,7 @@ func TestPersonaSettingsBatchDeclineAndStaleAtomicity(t *testing.T) {
 	if err := store.PutSetting(ctx, "tasks.trust", []string{"retired|/srv/old/app|edit", "box|/srv/dev/concurrent|edit"}); err != nil {
 		t.Fatal(err)
 	}
-	answerCard(t, ctx, s, card.ID, true)
+	answerCardExpectEnded(t, ctx, s, card.ID, true)
 	res = <-done
 	if res.IsError || !strings.Contains(res.Content[0].Text, "fresh approval") {
 		t.Fatalf("expected stale fresh-approval message, got %+v", res)
@@ -567,7 +567,7 @@ func TestPersonaSettingsBatchDeclineAndStaleAtomicity(t *testing.T) {
 	if err := store.PutSetting(ctx, "assistant", map[string]any{"leader_acceptance_prompt": "Concurrent prompt"}); err != nil {
 		t.Fatal(err)
 	}
-	answerCard(t, ctx, s, card.ID, true)
+	answerCardExpectEnded(t, ctx, s, card.ID, true)
 	res = <-done
 	if res.IsError || !strings.Contains(res.Content[0].Text, "fresh approval") {
 		t.Fatalf("expected stale fresh-approval message on setting race, got %+v", res)

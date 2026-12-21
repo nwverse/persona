@@ -82,7 +82,11 @@ func TestModelGroupResetApprovesTheInheritedTarget(t *testing.T) {
 				put(models.ModelRecordKey(tc.edit), models.ModelRecord{Revision: 2, Binding: changed})
 			}
 			current := record()
-			answerCard(t, ctx, s, card.ID, true)
+			if tc.edit != "" {
+				answerCardExpectEnded(t, ctx, s, card.ID, true)
+			} else {
+				answerCard(t, ctx, s, card.ID, true)
+			}
 			select {
 			case result := <-done:
 				text := toolResultText(result)

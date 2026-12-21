@@ -72,9 +72,7 @@ func (s *Service) waitPreparedCard(ctx context.Context, ix proto.Interaction, op
 	if out, ok, err := s.tryAutonomousPreparedCard(ctx, &ix, &op); ok {
 		return out, err
 	}
-	oneShot := !s.preparedCardHasLiveOrigin(ctx, ix.MachineID, ix.SessionID)
-	state := &approvaldurable.Prepared{Op: op, Caller: ctx, Release: make(chan struct{}), Deliveries: map[string]approvaldurable.ClarifyDelivery{}, OneShot: oneShot}
-	ix.CanClarify = !oneShot
+	state := &approvaldurable.Prepared{Op: op, Caller: ctx, Release: make(chan struct{}), Deliveries: map[string]approvaldurable.ClarifyDelivery{}, OneShot: !s.preparedCardHasLiveOrigin(ctx, ix.MachineID, ix.SessionID)}
 	_, err := s.waitInteractionPrepared(ctx, s.ownCard(ctx, ix), state)
 	if errors.Is(err, errApprovalClarifying) {
 		s.fleet.mu.Lock()
