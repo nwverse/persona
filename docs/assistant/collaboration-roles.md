@@ -147,9 +147,12 @@ seat concurrently through the unified `/model-roles` resolution: each seat uses 
 channel, model and effort, is forced into `capability=readonly` with `enforce_readonly=true` (wire `permission_mode=plan`
 for older-node compatibility; on Claude the node launches in `default` (ask) mode under its fail-closed default-deny
 `PreToolUse` `readonlyguard` while keeping `PermissionRequest` / hub capability rules as a second gate, and Codex keeps
-its read-only sandbox), and receives the English
-single-source seat prompt naming its own `@role` and the exact commit SHA. Each seat is persisted and linked to the
-to-do as soon as its own start returns, so an early report is supervised while sibling starts are in flight. Before
+its read-only sandbox). Local read-only Codex threads on macOS and Linux receive a scoped `persona_reports` MCP
+channel with a one-time token, for both terminal starts and prepared shared-daemon threads, so stage reports reach the
+supervisor without writing the sandboxed report outbox; explicit `--remote` app-servers keep no local channel. Each
+seat receives the English single-source seat prompt naming its own `@role` and the exact commit SHA. Each seat is
+persisted and linked to the to-do as soon as its own start returns, so an early report is supervised while sibling
+starts are in flight. Before
 the previous stage's Agent is released, its session is recorded in `stage_sessions`, so rework or a later stage can
 hand off from it. The task's compact summary (`role_pipeline.stages[].verify_seats`) projects each seat's role and
 live state for the rails.

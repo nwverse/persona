@@ -10,9 +10,12 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -468,6 +471,168 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 		reason := codexSandboxModeReason(argv, []string{"CODEX_HOME=" + codexHome}, home)
 		if reason == nil || reason.Key != "node-doctor.sandbox_codex_own" || reason.Args["mode"] != "read-only" {
 			t.Fatalf("codexSandboxModeReason = %+v, want read-only", reason)
+		}
+	})
+}
+
+func TestCodexReadOnlyPreparedThreadGetsReportingChannel(t *testing.T) {
+	if !readonlyReportsPlatform(runtime.GOOS) {
+		t.Skip("local read-only reporting channel")
+	}
+	n, _, cwd, rf, endpoint := codexStartSettingsFixture(t)
+	rf.mu.Lock()
+	rf.response = func(method string, p map[string]any) (any, bool) {
+		if method != "thread/start" {
+			return nil, false
+		}
+		return map[string]any{
+			"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low",
+			"sandbox": map[string]any{"type": "readOnly", "networkAccess": true}, "approvalPolicy": "never",
+		}, true
+	}
+	rf.mu.Unlock()
+	argv, err := n.codexReadonlyArgs("codex", []string{"codex"}, proto.ModePlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := modelExecution{Model: "example", Effort: "low", CodexEffortFallback: proto.CodexFallbackNotify}
+	s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv, e, "", "w1", "", proto.ModePlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.SessionID != remoteRaw || s.CodexRoute != codexRouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
+		t.Fatalf("prepared readonly start misrouted: session=%+v argv=%q", s, ran)
+	}
+	if ranReportToken != "" {
+		t.Fatal("a prepared thread exposed its reporting token to the TUI process")
+	}
+	starts := rf.sent("thread/start")
+	if len(starts) != 1 {
+		t.Fatalf("thread/start count = %d, want 1", len(starts))
+	}
+	config, _ := starts[0]["config"].(map[string]any)
+	if config == nil {
+		t.Fatal("thread/start carried no reporting config")
+	}
+	if config["mcp_servers.persona_reports.command"] != n.bin {
+		t.Fatalf("reporting command = %v, want %q", config["mcp_servers.persona_reports.command"], n.bin)
+	}
+	if args, _ := config["mcp_servers.persona_reports.args"].([]any); !slices.Equal(args, []any{"mcp"}) {
+		t.Fatalf("reporting args = %v", config["mcp_servers.persona_reports.args"])
+	}
+	tools, _ := config["mcp_servers.persona_reports.enabled_tools"].([]any)
+	wantTools := make([]any, len(assistantwire.ReadonlyReportToolNames))
+	for i, name := range assistantwire.ReadonlyReportToolNames {
+		wantTools[i] = name
+	}
+	if !slices.Equal(tools, wantTools) {
+		t.Fatalf("enabled_tools = %v, want %v", tools, wantTools)
+	}
+	if _, ok := config["mcp_servers.persona_reports.env_vars"]; ok {
+		t.Fatalf("prepared reporting config read token from the shared daemon environment: %v", config)
+	}
+	env, _ := config["mcp_servers.persona_reports.env"].(map[string]any)
+	token, _ := env[nodeclient.ReadonlyReportTokenEnv].(string)
+	wantEnv := map[string]string{
+		"PERSONA_TOOL_SET":                assistantwire.ReadonlyReportsToolSet,
+		"PERSONA_ASSISTANT":               "0",
+		"PERSONA_SESSION_ID":              "",
+		"PERSONA_A2A_TOKEN":               "",
+		"PERSONA_MCP_EXCLUDE_A2A":         "0",
+		"PERSONA_HOME":                    n.dir,
+		nodeclient.ReadonlyReportTokenEnv: token,
+	}
+	if len(token) != 64 || len(env) != len(wantEnv) {
+		t.Fatalf("reporting env = %v (token length %d)", env, len(token))
+	}
+	for key, want := range wantEnv {
+		if got, _ := env[key].(string); got != want {
+			t.Fatalf("reporting env[%s] = %q, want %q", key, got, want)
+		}
+	}
+	if got := config["shell_environment_policy.set."+nodeclient.ReadonlyReportTokenEnv]; got != "" {
+		t.Fatalf("shell token clearing = %v, want empty string", got)
+	}
+	if slices.Contains(ran, token) {
+		t.Fatal("prepared thread argv leaked the reporting token")
+	}
+	n.mu.Lock()
+	grant, exists := n.readonlyReports[token]
+	n.mu.Unlock()
+	if !exists || grant.session != s.SessionID || grant.pane != "w1:p2" || grant.ready != nil {
+		t.Fatalf("prepared thread grant = %+v exists=%v", grant, exists)
+	}
+	n.forgetPane("w1:p2")
+	n.mu.Lock()
+	_, remains := n.readonlyReports[token]
+	n.mu.Unlock()
+	if remains {
+		t.Fatal("prepared thread grant survived pane teardown")
+	}
+}
+
+func TestCodexReadOnlyReportingPreparedBoundaries(t *testing.T) {
+	if !readonlyReportsPlatform(runtime.GOOS) {
+		t.Skip("local read-only reporting channel")
+	}
+	t.Run("unsupported thread/start falls back to terminal reporting flags", func(t *testing.T) {
+		n, _, cwd, rf, _ := codexStartSettingsFixture(t)
+		rf.mu.Lock()
+		rf.reject, rf.rejectCode = "thread/start", -32601
+		rf.mu.Unlock()
+		argv, err := n.codexReadonlyArgs("codex", []string{"codex"}, proto.ModePlan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := modelExecution{Model: "example"}
+		s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv, e, "", "w1", "", proto.ModePlan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := insertBeforeDashDash(codexExecutionArgs(argv, e), readonlyReportArgs(n.bin))
+		if !slices.Equal(ran, want) {
+			t.Fatalf("fallback argv = %q, want %q", ran, want)
+		}
+		if len(ranReportToken) != 64 {
+			t.Fatalf("fallback start did not receive a reporting token: %q", ranReportToken)
+		}
+		n.mu.Lock()
+		grant, exists := n.readonlyReports[ranReportToken]
+		n.mu.Unlock()
+		if !exists || grant.session != s.SessionID || grant.pane != "w1:p2" {
+			t.Fatalf("fallback grant = %+v exists=%v session=%s", grant, exists, s.SessionID)
+		}
+	})
+	t.Run("explicit remote app-server rejects local reporting injection", func(t *testing.T) {
+		n, _, cwd, _, endpoint := codexStartSettingsFixture(t)
+		_, err := n.prepareCodexEffort(t.Context(), n.defaultHost().(host.Launcher),
+			[]string{"codex", "--remote", endpoint}, cwd, modelExecution{Model: "example"}, "synthetic-token")
+		if err == nil || !strings.Contains(err.Error(), "remote app-server") {
+			t.Fatalf("remote reporting guard = %v", err)
+		}
+	})
+	t.Run("thread/start rejection is diagnosed and revokes the grant", func(t *testing.T) {
+		n, f, cwd, rf, _ := codexStartSettingsFixture(t)
+		rf.mu.Lock()
+		rf.reject, rf.rejectCode = "thread/start", -32602
+		rf.mu.Unlock()
+		argv, err := n.codexReadonlyArgs("codex", []string{"codex"}, proto.ModePlan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv,
+			modelExecution{Model: "example"}, "", "w1", "", proto.ModePlan)
+		if err == nil || !strings.Contains(err.Error(), "read-only reporting channel") {
+			t.Fatalf("thread/start rejection = %v", err)
+		}
+		if len(f.trace("tab.create")) != 0 {
+			t.Fatal("a rejected prepared thread opened a terminal tab")
+		}
+		n.mu.Lock()
+		grants := len(n.readonlyReports)
+		n.mu.Unlock()
+		if grants != 0 {
+			t.Fatalf("rejected prepared thread kept %d reporting grants", grants)
 		}
 	})
 }

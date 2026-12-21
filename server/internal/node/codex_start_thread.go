@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -204,13 +205,19 @@ func codexRolloutExists(path string) bool { return codexstart.RolloutExists(path
 
 // A nil thread and nil error allow terminal fallback. An ambiguous creation error
 // stops the start: retrying could create a second conversation.
-func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, argv []string, cwd string, e modelExecution) (*codexPreparedThread, error) {
+func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, argv []string, cwd string, e modelExecution, reportToken string) (*codexPreparedThread, error) {
 	if n.codices == nil {
 		return nil, nil
 	}
 	params, endpoint := codexStartParams(argv, cwd, e)
 	if params == nil {
 		return nil, nil
+	}
+	if reportToken != "" {
+		if endpoint != "" {
+			return nil, errors.New("Codex read-only reporting channel cannot be attached to an explicit --remote app-server")
+		}
+		addReadonlyReportThreadConfig(params, n.bin, n.dir, reportToken)
 	}
 	if owner, ok := launch.(interface{ Kind() string }); ok && owner.Kind() == host.Orca && endpoint == "" {
 		return nil, nil
@@ -257,6 +264,9 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 		return nil, nil // the server has no thread/start method
 	}
 	if err != nil {
+		if reportToken != "" {
+			return nil, fmt.Errorf("Codex read-only reporting channel: thread/start: %w", err)
+		}
 		return nil, err
 	}
 	if !validID(reply.Thread.ID) {

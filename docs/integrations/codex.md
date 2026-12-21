@@ -484,8 +484,12 @@ The remaining Persona overrides serve specific launch paths (#31306):
 - **Direct terminals:** without a prepared thread, `developer_instructions`, `model_reasoning_effort` and
   `service_tier` have no equivalent native flags. Networked read-only starts need `sandbox_mode`, `default_permissions`
   and `permissions.persona_readonly_network.{extends,network.enabled}` together: `--sandbox read-only` would disable
-  networking. Linux reporting needs `mcp_servers.persona_reports.*` and `shell_environment_policy.set` on the same
-  local process so only the reporting helper inherits its token, not model commands.
+  networking. Local read-only reporting on macOS and Linux needs `mcp_servers.persona_reports.*` and
+  `shell_environment_policy.set` on the same local process so only the reporting helper inherits its token, not model
+  commands; a prepared shared-daemon thread carries the same isolated reporting MCP server and one-time token in its
+  `thread/start` config instead. Explicit `--remote` app-servers (directly or through a managed launcher) run their MCP
+  servers off this machine, so they receive no local reporting channel; an app-server without `thread/start` falls back
+  to the terminal route with these flags, while Windows keeps its restricted-socket path.
 - **Pose generation:** `scripts/assets/make_persona.py` uses `notify=[]` and `model_reasoning_effort=low` on
   `codex exec`. Neither has a dedicated flag. Unlike tool-free model runs, drawing needs the launcher's signed-in
   image tool and writable workspace; a replacement home would need to reproduce that setup.

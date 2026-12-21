@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -106,7 +107,7 @@ func TestReadOnlyCodexTerminalStart(t *testing.T) {
 }
 
 func wantReadonlyReports(argv []string, binary string) []string {
-	if runtime.GOOS != "linux" || binary == "" {
+	if !readonlyReportsPlatform(runtime.GOOS) || binary == "" {
 		return argv
 	}
 	enabledTools, _ := json.Marshal(assistantwire.ReadonlyReportToolNames)
@@ -121,7 +122,7 @@ func wantReadonlyReports(argv []string, binary string) []string {
 
 func requireReadonlyReportGrant(t *testing.T, n *Node, token, session, mode string) {
 	t.Helper()
-	if runtime.GOOS != "linux" || n.bin == "" || mode != "plan" {
+	if !readonlyReportsPlatform(runtime.GOOS) || n.bin == "" || !codexModeIsReadOnly(mode) {
 		if token != "" {
 			t.Fatal("a session without local read-only reporting received a grant")
 		}
@@ -135,9 +136,113 @@ func requireReadonlyReportGrant(t *testing.T, n *Node, token, session, mode stri
 	}
 }
 
+func TestLocalReadonlyReportsBoundaries(t *testing.T) {
+	n, _, _ := startNode(t)
+	n.bin = "/example/personad"
+	n.setManaged([]proto.ManagedLauncher{
+		{Name: "managed-codex", Agent: "codex", Args: []string{"--remote", "ws://127.0.0.1:4567"}},
+	})
+	for _, tc := range []struct {
+		name, goos, launcher, mode string
+		argv                       []string
+		want                       string
+	}{
+		{"darwin plan", "darwin", "codex", proto.ModePlan, []string{"codex"}, ""},
+		{"linux plan", "linux", "codex", proto.ModePlan, []string{"codex"}, ""},
+		{"darwin readonly", "darwin", "codex", "readonly", []string{"codex"}, ""},
+		{"linux read-only", "linux", "codex", "read-only", []string{"codex"}, ""},
+		{"windows plan", "windows", "codex", proto.ModePlan, []string{"codex"}, "unsupported_platform"},
+		{"darwin writable", "darwin", "codex", "acceptEdits", []string{"codex"}, "not_read_only"},
+		{"darwin empty mode", "darwin", "codex", "", []string{"codex"}, "not_read_only"},
+		{"darwin remote", "darwin", "codex", proto.ModePlan, []string{"codex", "--remote", "ws://127.0.0.1:4567"}, "remote_app_server"},
+		{"darwin managed remote", "darwin", "managed-codex", proto.ModePlan, []string{n.bin, "launch", "managed-codex"}, "managed_remote_app_server"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := n.readonlyReportsReasonOn(tc.goos, tc.launcher, tc.argv, tc.mode); got != tc.want {
+				t.Fatalf("reason = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	n.bin = ""
+	if got := n.readonlyReportsReasonOn("darwin", "codex", []string{"codex"}, proto.ModePlan); got != "missing_node_binary" {
+		t.Fatalf("missing binary reason = %q", got)
+	}
+}
+
+func TestReadonlyReportingGrantLifecycle(t *testing.T) {
+	n, _ := runtimeNode(t)
+	const pane = "w1:p2"
+	first := "50000000-0000-4000-8000-000000000001"
+	second := "50000000-0000-4000-8000-000000000002"
+	n.panes = map[string]string{pane: first}
+	grantFor := func(token string) (readonlyReportGrant, bool) {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		grant, ok := n.readonlyReports[token]
+		return grant, ok
+	}
+	rejected := func(token string) bool {
+		res := n.readonlyReportRPC(t.Context(), sockRequest{Kind: "mcp.call", Name: "report_to_supervisor",
+			ReadonlyReportToken: token, Args: json.RawMessage(`{"kind":"done","text":"done"}`)})
+		result, ok := res.(proto.ToolResult)
+		return ok && result.IsError
+	}
+	token, err := n.issueReadonlyReports()
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, ok := grantFor(token)
+	if len(token) != 64 || !ok || grant.session != "" || grant.pane != "" || grant.ready == nil {
+		t.Fatalf("issued grant = %+v ok=%v token length=%d", grant, ok, len(token))
+	}
+	n.bindReadonlyReports(token, pane, second) // pane belongs to first, not second
+	if grant, _ := grantFor(token); grant.session != "" || grant.ready == nil {
+		t.Fatal("grant bound to a session the pane does not run")
+	}
+	n.bindReadonlyReports(token, pane, first)
+	if grant, _ := grantFor(token); grant.session != first || grant.pane != pane || grant.ready != nil {
+		t.Fatalf("bound grant = %+v", grant)
+	}
+	next, err := n.issueReadonlyReports()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.bindReadonlyReports(next, pane, first)
+	if _, ok := grantFor(token); ok {
+		t.Fatal("rebinding a pane did not revoke the old grant")
+	}
+	if !rejected(token) {
+		t.Fatal("a revoked grant was still accepted")
+	}
+	n.forgetPane(pane)
+	if _, ok := grantFor(next); ok {
+		t.Fatal("forgetting a pane did not revoke its grant")
+	}
+	if !rejected(next) {
+		t.Fatal("a revoked grant was still accepted after pane teardown")
+	}
+	n.mu.Lock()
+	n.panes[pane] = first
+	n.mu.Unlock()
+	stale, err := n.issueReadonlyReports()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.bindReadonlyReports(stale, pane, first)
+	n.mu.Lock()
+	n.panes[pane] = second
+	n.mu.Unlock()
+	if _, err := n.issueReadonlyReports(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := grantFor(stale); ok {
+		t.Fatal("a grant whose pane changed session survived a new issue")
+	}
+}
+
 func TestReadonlyReportingSocketToolGate(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("Linux Codex reporting channel")
+	if !readonlyReportsPlatform(runtime.GOOS) {
+		t.Skip("Unix Codex reporting channel")
 	}
 	t.Setenv("PERSONA_HOME", t.TempDir())
 	if _, err := ensureLaunchKey(nodeclient.LaunchKeyPath()); err != nil {
@@ -168,7 +273,12 @@ func TestReadonlyReportingSocketToolGate(t *testing.T) {
 		return proto.TextResult("recorded", false), nil, true
 	}
 	hub.mu.Unlock()
-	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "node.sock"))
+	sockDir, err := os.MkdirTemp("/tmp", "prs-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	listener, err := net.Listen("unix", filepath.Join(sockDir, "node.sock"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,8 +342,8 @@ func runReadonlyReportsMCP() int {
 }
 
 func TestReadonlyReportingWorkerMCP(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("Linux Codex reporting channel")
+	if !readonlyReportsPlatform(runtime.GOOS) {
+		t.Skip("Unix Codex reporting channel")
 	}
 	home, err := os.MkdirTemp("/tmp", "persona-reports-")
 	if err != nil {
@@ -253,6 +363,22 @@ func TestReadonlyReportingWorkerMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
+	// The worker inherits a read-only PERSONA_HOME whose report-outbox cannot
+	// be created; only its node.sock link is usable, as in the read-only sandbox.
+	readonlyHome, err := os.MkdirTemp("/tmp", "prro-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(readonlyHome, 0o700)
+		_ = os.RemoveAll(readonlyHome)
+	})
+	if err := os.Symlink(socket, filepath.Join(readonlyHome, "node.sock")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(readonlyHome, 0o555); err != nil {
+		t.Fatal(err)
+	}
 	n, hub := runtimeNode(t)
 	const workerSession = "50000000-0000-4000-8000-000000000001"
 	n.panes = map[string]string{"w1:p2": workerSession}
@@ -297,7 +423,14 @@ func TestReadonlyReportingWorkerMCP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "readonly-reports-mcp-test")
-	cmd.Env = append(os.Environ(), "HOME="+home,
+	var childEnv []string
+	for _, kv := range os.Environ() {
+		if name, _, _ := strings.Cut(kv, "="); name == "HOME" || name == "PERSONA_HOME" {
+			continue
+		}
+		childEnv = append(childEnv, kv)
+	}
+	cmd.Env = append(childEnv, "HOME="+home, "PERSONA_HOME="+readonlyHome,
 		nodeclient.ReadonlyReportTokenEnv+"="+token,
 		"PERSONA_TOOL_SET="+assistantwire.ReadonlyReportsToolSet, "PERSONA_A2A_TOKEN=", "PERSONA_ASSISTANT=0",
 		"PERSONA_SESSION_ID=forged", "PERSONA_MCP_EXCLUDE_A2A=0", nodeclient.HerdrPaneEnv+"=w9:p9",
@@ -348,6 +481,9 @@ func TestReadonlyReportingWorkerMCP(t *testing.T) {
 		if blocked["error"] == nil || len(relayed) != 0 {
 			t.Fatalf("worker MCP write call %s: %v", blockedTool, blocked)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(readonlyHome, "report-outbox")); !os.IsNotExist(err) {
+		t.Fatalf("worker needed a writable report outbox: %v", err)
 	}
 }
 
@@ -547,7 +683,7 @@ func TestReadOnlyCodexArgumentsKeepOptionValues(t *testing.T) {
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("a model value was treated as a permission flag: %q (%v)", got, err)
 	}
-	if runtime.GOOS == "linux" && !n.localReadonlyReports("codex", got, "plan") {
+	if readonlyReportsPlatform(runtime.GOOS) && !n.localReadonlyReports("codex", got, "plan") {
 		t.Fatal("local launcher did not get a reporting channel")
 	}
 	n.setManaged([]proto.ManagedLauncher{{Name: "managed-codex", Agent: "codex", Args: []string{"--remote", "ws://127.0.0.1:4567"}}})

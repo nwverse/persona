@@ -229,6 +229,26 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		return nil, err
 	}
 	runs := n.codexOwnEffort(ctx, argv, codexPaneEnv(launch), cwd, execution)
+	localReports := n.localReadonlyReports(launcher, argv, mode)
+	if codexModeIsReadOnly(mode) {
+		if reason := n.readonlyReportsReasonOn(runtime.GOOS, launcher, argv, mode); reason != "" {
+			n.logf("codex %s: local read-only reporting channel unavailable: %s", launcher, reason)
+		}
+	}
+	keep := false
+	var reportToken string
+	if localReports {
+		var err error
+		reportToken, err = n.issueReadonlyReports()
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !keep {
+				n.revokeReadonlyReports(reportToken)
+			}
+		}()
+	}
 	var prepared *codexPreparedThread
 	// Read-only Windows tools authenticate against the local Codex process.
 	// A prepared shared thread would put its tool descendants under a daemon.
@@ -239,7 +259,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		runs.Effort = execution.Effort
 	} else if !hookActive && !(runtime.GOOS == "windows" && codexModeIsReadOnly(mode) && !codexOnRemote(argv)) && (clearingSession(ctx) != nil || execution.CompactHandoffID != "" || shouldPrepareCodexThread(argv, cwd, runs, dedicatedInstructions)) {
 		var err error
-		prepared, err = n.prepareCodexEffort(ctx, launch, argv, cwd, execution)
+		prepared, err = n.prepareCodexEffort(ctx, launch, argv, cwd, execution, reportToken)
 		if err != nil {
 			return nil, err
 		}
@@ -253,12 +273,10 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			return nil, refusal(proto.CodeCodexEffortTerminal, i18n.T(i18n.From(ctx), "assistant-tasks.codex_effort_terminal"), nil)
 		}
 	}
-	localReports := prepared == nil && n.localReadonlyReports(launcher, argv, mode)
 	if runtime.GOOS == "windows" {
 		prompt = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(inertControls(prompt))
 	}
 	filePrompt := prompt
-	keep := false
 	anchor := ""
 	if prepared != nil {
 		anchor = prepared.public
@@ -299,18 +317,11 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			argv = append(argv, "-C", cwd)
 		}
 	}
-	var reportToken string
-	if localReports {
-		var err error
-		reportToken, err = n.issueReadonlyReports()
-		if err != nil {
-			return nil, err
-		}
-		defer func() {
-			if !keep {
-				n.revokeReadonlyReports(reportToken)
-			}
-		}()
+	// A prepared thread carries the token in its thread/start MCP config; the
+	// attached TUI process does not need it in its environment.
+	fileReportToken := reportToken
+	if prepared != nil {
+		fileReportToken = ""
 	}
 	dir, err := os.MkdirTemp(n.dir, "codex-start-")
 	if err != nil {
@@ -320,7 +331,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	file := filepath.Join(dir, "start.json")
 	owner, _ := launch.(interface{ Kind() string })
 	isolateHooks := owner != nil && owner.Kind() == host.Orca
-	b, _ := json.Marshal(codexStartFile{Source: execution.Source, SourceHosts: sourceHostsFor(execution.Source), Argv: argv, Prompt: filePrompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: cwd, ReadonlyReportToken: reportToken})
+	b, _ := json.Marshal(codexStartFile{Source: execution.Source, SourceHosts: sourceHostsFor(execution.Source), Argv: argv, Prompt: filePrompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: cwd, ReadonlyReportToken: fileReportToken})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return nil, err
 	}

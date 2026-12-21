@@ -18,10 +18,38 @@ type readonlyReportGrant struct {
 	ready         chan struct{}
 }
 
-func (n *Node) localReadonlyReports(launcher string, argv []string, mode string) bool {
+// readonlyReportsPlatform reports whether a local read-only Codex start can
+// hand reporting to the node through the sandbox-external persona_reports MCP
+// server. Linux and macOS enforce Codex's kernel read-only sandbox; Windows
+// keeps its restricted-socket reporting path.
+func readonlyReportsPlatform(goos string) bool {
+	return goos == "linux" || goos == "darwin"
+}
+
+// readonlyReportsReasonOn explains why a read-only Codex start gets no local
+// reporting channel; "" means it gets one. An explicit --remote app-server,
+// directly or through a managed launcher, runs its MCP servers off this
+// machine, so the local one-time token is never attached to it.
+func (n *Node) readonlyReportsReasonOn(goos, launcher string, argv []string, mode string) string {
 	managed, _ := n.managedLauncher(launcher)
-	return mode == "plan" && runtime.GOOS == "linux" && n.bin != "" &&
-		!codexOnRemote(argv) && !codexOnRemote(managed.Args)
+	switch {
+	case !codexModeIsReadOnly(mode):
+		return "not_read_only"
+	case !readonlyReportsPlatform(goos):
+		return "unsupported_platform"
+	case n.bin == "":
+		return "missing_node_binary"
+	case codexOnRemote(argv):
+		return "remote_app_server"
+	case codexOnRemote(managed.Args):
+		return "managed_remote_app_server"
+	default:
+		return ""
+	}
+}
+
+func (n *Node) localReadonlyReports(launcher string, argv []string, mode string) bool {
+	return n.readonlyReportsReasonOn(runtime.GOOS, launcher, argv, mode) == ""
 }
 
 func readonlyReportArgs(binary string) []string {
@@ -35,6 +63,38 @@ func readonlyReportArgs(binary string) []string {
 		"-c", `mcp_servers.persona_reports.enabled_tools=` + string(enabledTools),
 		"-c", `shell_environment_policy.set.` + nodeclient.ReadonlyReportTokenEnv + `=""`,
 	}
+}
+
+// addReadonlyReportThreadConfig adds the same scoped reporting MCP server and
+// shell token clearing to a prepared shared-daemon thread/start config. The
+// one-time token rides in the reporting server's own environment because the
+// shared app-server does not share the pane's process environment; model shell
+// commands still receive an empty token through shell_environment_policy.
+func addReadonlyReportThreadConfig(params map[string]any, binary, home, token string) {
+	if params == nil || token == "" {
+		return
+	}
+	config, _ := params["config"].(map[string]any)
+	if config == nil {
+		config = map[string]any{}
+		params["config"] = config
+	}
+	env := map[string]string{
+		"PERSONA_TOOL_SET":                assistantwire.ReadonlyReportsToolSet,
+		"PERSONA_ASSISTANT":               "0",
+		"PERSONA_SESSION_ID":              "",
+		"PERSONA_A2A_TOKEN":               "",
+		"PERSONA_MCP_EXCLUDE_A2A":         "0",
+		nodeclient.ReadonlyReportTokenEnv: token,
+	}
+	if home != "" {
+		env["PERSONA_HOME"] = home
+	}
+	config["mcp_servers.persona_reports.command"] = binary
+	config["mcp_servers.persona_reports.args"] = []string{"mcp"}
+	config["mcp_servers.persona_reports.env"] = env
+	config["mcp_servers.persona_reports.enabled_tools"] = slices.Clone(assistantwire.ReadonlyReportToolNames)
+	config["shell_environment_policy.set."+nodeclient.ReadonlyReportTokenEnv] = ""
 }
 
 func (n *Node) issueReadonlyReports() (string, error) {
