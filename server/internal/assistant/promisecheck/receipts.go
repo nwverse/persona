@@ -103,11 +103,16 @@ func recordedItems(items []proto.Item, allowCategories bool) ([]db.PromiseMatch,
 	return actions, exact
 }
 
+type coverage struct {
+	total, covered int
+}
+
 type turnCheck struct {
 	actions                []db.PromiseMatch
 	list, single, resolved []string
 	labels                 map[string]string
 	recorded               int
+	followups, cadences    coverage
 }
 
 func unseen(ids []string, seen map[string]bool) []string {
@@ -141,35 +146,83 @@ func evaluateTurn(reply string, items []proto.Item) turnCheck {
 				c.labels[h] = "follow-up"
 			}
 		}
-		// Keep exact matches outside the estimated uncovered tail.
-		slices.SortStableFunc(c.list, func(a, b string) int {
-			if exact[a] == exact[b] {
-				return 0
-			}
-			if exact[a] {
-				return -1
-			}
-			return 1
-		})
+		prioritizeExact(c.list, exact)
 	}
 	// An independent cadence sentence can follow a fully covered checklist.
-	action := promiseActionInTurn(items)
+	var followups []string
+	var schedules []proto.Item
+	multiple := len(c.list) == 0 && len(sentences) > 1
+	if multiple {
+		schedules = successfulCalls(items)
+		if len(exact) > 0 {
+			matched := make(map[string]bool)
+			for _, p := range sentences {
+				matched[p] = exact[digest(p)]
+			}
+			prioritizeExact(sentences, matched)
+		}
+	}
 	for _, p := range sentences {
 		label := actionLabel(p)
-		if len(c.list) > 0 && label == "follow-up" {
+		if label == "follow-up" {
+			if len(c.list) == 0 {
+				followups = append(followups, digest(p))
+			}
 			continue
 		}
-		covered := action
-		if label != "follow-up" {
+		h := digest(p)
+		c.cadences.total++
+		covered := false
+		if multiple {
+			// A matching schedule covers one recurring promise in this turn.
+			for i, call := range schedules {
+				name, input := toolCall(call)
+				if (name == "schedule_followup" || name == "schedule_routine") && matchesSchedule(name, input, p) {
+					schedules = slices.Delete(schedules, i, i+1)
+					covered = true
+					break
+				}
+			}
+		} else {
 			covered = scheduled(items, p)
 		}
-		h := digest(p)
 		if covered {
+			c.cadences.covered++
 			c.resolved = append(c.resolved, h)
 			continue
 		}
 		c.single = append(c.single, h)
 		c.labels[h] = label
 	}
+	if len(followups) > 0 {
+		c.followups.total = len(followups)
+		if len(sentences) == 1 {
+			if promiseActionInTurn(items) {
+				c.followups.covered = 1
+			}
+		} else {
+			// Reserve matching schedules before estimating ordinary coverage.
+			available := max(0, actionCount(items, true)-c.cadences.covered)
+			c.followups.covered = min(available, len(followups))
+		}
+		c.resolved = append(c.resolved, followups[:c.followups.covered]...)
+		for _, h := range followups[c.followups.covered:] {
+			c.single = append(c.single, h)
+			c.labels[h] = "follow-up"
+		}
+	}
 	return c
+}
+
+// Keep exact matches outside the estimated uncovered tail.
+func prioritizeExact(values []string, exact map[string]bool) {
+	slices.SortStableFunc(values, func(a, b string) int {
+		if exact[a] == exact[b] {
+			return 0
+		}
+		if exact[a] {
+			return -1
+		}
+		return 1
+	})
 }
