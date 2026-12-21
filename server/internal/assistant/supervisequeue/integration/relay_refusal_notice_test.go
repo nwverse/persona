@@ -74,7 +74,7 @@ func TestChannelRequiredRefusalsPushTheOwnerOnce(t *testing.T) {
 	if len(pushes) != 1 {
 		t.Fatalf("owner pushes = %d, want 1: %+v", len(pushes), pushes)
 	}
-	if want := i18n.T(i18n.En, "assistant-conversations.relay_sign_in_changed"); pushes[0].SessionID != "conv_old" || pushes[0].Body != want {
+	if want := i18n.T(i18n.En, "assistant-conversations.relay_sign_in_changed"); pushes[0].Notification.SessionID != "conv_old" || pushes[0].Notification.Body != want {
 		t.Fatalf("push = %+v, want conv_old with %q", pushes[0], want)
 	}
 }
