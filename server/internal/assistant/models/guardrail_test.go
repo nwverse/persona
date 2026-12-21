@@ -100,6 +100,30 @@ func TestGuardrailIncompleteKnownLevelAndFailOpen(t *testing.T) {
 	}
 }
 
+func TestHardPoolBlocksInteractiveAndCannotBecomeJudgmentFallback(t *testing.T) {
+	readAt := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	raw := []byte(`{"schema":"quota/1","pools":[{"id":"example-pool","provider":"example","pool_kind":"metered","guardrail":{"mode":"hard_pool","level":"blocked","paused_workloads":["interactive_main"]}}]}`)
+	snap, ok := quotaroute.Parse(raw, readAt)
+	if !ok {
+		t.Fatal("hard-pool document did not parse")
+	}
+	pool := snap.Pools()[0]
+	query := quotaroute.NewQuery(readAt, "", quotaroute.ClassJudgment, quotaroute.DefaultParams()).
+		ForWorkload(quotaroute.WorkloadInteractiveMain).WithGuardrails(snap.Guardrails())
+	score := quotaroute.ScorePool(pool, query)
+	if score.State() != quotaroute.StateBlocked {
+		t.Fatalf("hard-pool score state=%s, want blocked", score.State())
+	}
+	ranking := quotaroute.Rank([]quotaroute.Candidate{quotaroute.NewCandidate(0, true, 1, score)},
+		quotaroute.ClassJudgment, quotaroute.DefaultParams())
+	if ranking.Reason() != quotaroute.RankWait || ranking.Index() != -1 {
+		t.Fatalf("judgment ranking reason=%s index=%d, want wait with no fallback", ranking.Reason(), ranking.Index())
+	}
+	if decision, ok := score.Guardrail(); !ok || !decision.Blocked() {
+		t.Fatalf("guardrail decision=%+v present=%v, want blocked", decision, ok)
+	}
+}
+
 func TestMarkGuardrailBlockedUsesBoundedQuotaHold(t *testing.T) {
 	now := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
 	check := TierCandidateCheck{Available: true, CapacityCooldown: true}

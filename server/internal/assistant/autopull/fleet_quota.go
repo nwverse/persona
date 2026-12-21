@@ -87,19 +87,11 @@ func (qSnap *QuotaSnapshot) CheckTask(ctx context.Context, mc *models.Component,
 	ctx = models.WithGuardrailWorkload(ctx, quotaroute.WorkloadBackgroundRoutine)
 	if launcher == "" && strings.TrimSpace(tier) != "" {
 		if cands := mc.TierCandidatesFor(ctx, tier); len(cands) > 0 {
-			var earliest *assistantwire.SelfCheckAutopullQuotaLimitDetail
-			allBlocked := true
+			details := make([]*assistantwire.SelfCheckAutopullQuotaLimitDetail, 0, len(cands))
 			for _, c := range cands {
-				detail := autopullGuardrailBlock(ctx, mc, machine, c.Launcher, c.Model)
-				if detail == nil {
-					allBlocked = false
-					continue
-				}
-				if earliest == nil || detail.ResetAt.Before(earliest.ResetAt) {
-					earliest = detail
-				}
+				details = append(details, autopullGuardrailBlock(ctx, mc, machine, c.Launcher, c.Model))
 			}
-			if allBlocked && earliest != nil {
+			if allBlocked, earliest := allAutopullGuardrailBlocked(details); allBlocked {
 				return true, earliest
 			}
 			if qSnap.Empty() {
@@ -125,6 +117,24 @@ func (qSnap *QuotaSnapshot) CheckTask(ctx context.Context, mc *models.Component,
 		return false, nil
 	}
 	return qSnap.Check(qSnap.Target(ctx, mc, machine, targetLauncher, model, runtime, ""))
+}
+
+// allAutopullGuardrailBlocked reports whether every tier candidate has a guardrail block and, when so, the earliest
+// recheck time. A nil detail means that candidate can run, so the tier must not be silenced as a whole.
+func allAutopullGuardrailBlocked(details []*assistantwire.SelfCheckAutopullQuotaLimitDetail) (bool, *assistantwire.SelfCheckAutopullQuotaLimitDetail) {
+	if len(details) == 0 {
+		return false, nil
+	}
+	var earliest *assistantwire.SelfCheckAutopullQuotaLimitDetail
+	for _, detail := range details {
+		if detail == nil {
+			return false, nil
+		}
+		if earliest == nil || detail.ResetAt.Before(earliest.ResetAt) {
+			earliest = detail
+		}
+	}
+	return earliest != nil, earliest
 }
 
 // autopullGuardrailBlock reuses TaskGuardrailBlock and maps it to the existing silent quota-limit self-check
