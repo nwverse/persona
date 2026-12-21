@@ -1392,7 +1392,7 @@ func TestAdv36768R2LapseDuringInflightAskPostDoesNotDoubleTheCard(t *testing.T) 
 		fence.renew()
 
 		// Across several report retry intervals after renewal, neither the decision card nor the report card may repost.
-		if pollUntil(600*time.Millisecond, func() bool { return askPosts.Load() > 1 || reportPosts.Load() > 1 }) {
+		if pollUntil(1500*time.Millisecond, func() bool { return askPosts.Load() > 1 || reportPosts.Load() > 1 }) {
 			t.Errorf("lapse during in-flight AskPost doubled cards after renewal: askPosts=%d reportPosts=%d (want 1, 1)",
 				askPosts.Load(), reportPosts.Load())
 		}
@@ -1685,6 +1685,156 @@ func TestWriterLeaseLapseDuringDoneJudgmentDefersWithoutCountingFailure(t *testi
 	}) {
 		cur := readStaleTodo(t, s1, todoID)
 		t.Fatalf("turn was not judged after fence renewed: state=%q judgeCalls=%d", cur.Supervision.State, judgeCalls.Load())
+	}
+
+	stopMgr()
+	waitChan(t, "Manager 1 BusHub.Run stop", 8*time.Second, stopped)
+	s1.Close()
+}
+
+// TestAdv36768R3SlowChatDoesNotDropUntriedDecision verifies on real Postgres 18 that during normal running (no lease
+// lapse, no stop), a slow chat where the report card takes 55s and the first decision card times out does not silently
+// drop the remaining untried decision card in the same batch: every decision card gets its own 30s stop-only context
+// and is still tried.
+func TestAdv36768R3SlowChatDoesNotDropUntriedDecision(t *testing.T) {
+	restore := assistant.SetSuperviseTimings(10*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond)
+	t.Cleanup(restore)
+
+	database := openIsolatedManagerDB(t)
+	if err := database.PutSetting(t.Context(), "assistant", map[string]any{"machine_id": "server", "main": "main0001", "done_delay_ms": 1}); err != nil {
+		t.Fatal(err)
+	}
+	fence := newControllableFence()
+	hub := newStopGateHub(t)
+	agent1, agent2 := "01a27901-r3slow-a", "01a27901-r3slow-b"
+	ix1 := proto.Interaction{
+		ID: "ix-r3-slow-1", MachineID: "box", SessionID: agent1,
+		Kind:      proto.IxQuestion,
+		Questions: []proto.Question{{Question: "Slow batch decision A?", Options: []proto.QuestionOption{{Label: "Yes"}}}},
+		CreatedAt: time.Now().UTC(),
+	}
+	ix2 := proto.Interaction{
+		ID: "ix-r3-slow-2", MachineID: "box", SessionID: agent2,
+		Kind:      proto.IxQuestion,
+		Questions: []proto.Question{{Question: "Slow batch decision B?", Options: []proto.QuestionOption{{Label: "Yes"}}}},
+		CreatedAt: time.Now().UTC(),
+	}
+
+	var ask1Posts, ask2Posts, reportPosts atomic.Int64
+	var firstAsk atomic.Bool
+	firstAskEntered := make(chan struct{})
+	firstAskDone := make(chan struct{})
+	var firstEnteredOnce, firstDoneOnce sync.Once
+
+	hub.hookMu.Lock()
+	hub.onAppCall = func(ctx context.Context, p assistant.AppCall) (bool, json.RawMessage, error) {
+		if p.AppID == assistantwire.AppInteractions && p.Method == assistantwire.InteractionsGet {
+			var req struct {
+				ID string `json:"interaction_id"`
+			}
+			_ = json.Unmarshal(p.Params, &req)
+			ix := ix1
+			if req.ID == ix2.ID {
+				ix = ix2
+			}
+			raw, _ := json.Marshal(map[string]any{"ok": true, "interaction": ix})
+			return true, raw, nil
+		}
+		if p.AppID != assistantwire.AppFeishu {
+			return false, nil, nil
+		}
+		switch p.Method {
+		case assistantwire.FeishuStatusGet:
+			// Cards: false so both decisions route through sendReports -> postReportAsks in one batch.
+			raw, _ := json.Marshal(assistantwire.FeishuStatus{
+				Ready: true, Enabled: true, Owner: "ou_owner", PairedAt: time.Unix(100, 0),
+				Features: assistantwire.FeishuFeatures{Main: true, Reports: true, ReportSteps: true},
+			})
+			return true, raw, nil
+		case assistantwire.FeishuPost:
+			var m struct {
+				Card string `json:"card"`
+			}
+			_ = json.Unmarshal(p.Params, &m)
+			isAsk1 := strings.Contains(m.Card, ix1.ID) && strings.Contains(m.Card, `"a":"ix"`)
+			isAsk2 := strings.Contains(m.Card, ix2.ID) && strings.Contains(m.Card, `"a":"ix"`)
+			switch {
+			case isAsk1 || isAsk2:
+				if isAsk1 {
+					ask1Posts.Add(1)
+				} else {
+					ask2Posts.Add(1)
+				}
+				if firstAsk.CompareAndSwap(false, true) {
+					firstEnteredOnce.Do(func() { close(firstAskEntered) })
+					<-ctx.Done()
+					firstDoneOnce.Do(func() { close(firstAskDone) })
+					return true, nil, ctx.Err()
+				}
+				return true, json.RawMessage(`{"message_id":"om_r3_slow_ask2"}`), nil
+			default:
+				reportPosts.Add(1)
+				timer := time.NewTimer(55 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return true, nil, ctx.Err()
+				case <-timer.C:
+					return true, json.RawMessage(`{"message_id":"om_r3_slow_report"}`), nil
+				}
+			}
+		}
+		return false, nil, nil
+	}
+	hub.hookMu.Unlock()
+
+	s1 := newStopGateService(t, hub, database, &testTaskTimings{
+		ReportDelay: 60 * time.Millisecond,
+		ReportRetry: 40 * time.Millisecond,
+	}, fence)
+	stopMgr, stopped, _ := startBusHubRun(t, s1, helloHub(t))
+	t0 := time.Now().UTC().Add(-2 * time.Minute)
+	hub.setConnectedAt("box", t0)
+	hub.setSessions("box",
+		rr5Codex(agent1, "box", "Agent1", proto.StatusIdle, proto.StateIdle, t0, 10),
+		rr5Codex(agent2, "box", "Agent2", proto.StatusIdle, proto.StateIdle, t0, 10),
+	)
+	hub.setItems(agent1, closedCodexItems(t0, agent1+"-t0", "Ready.")...)
+	hub.setItems(agent2, closedCodexItems(t0, agent2+"-t0", "Ready.")...)
+	for _, pair := range [][2]string{{agent1, "R3 slow task A"}, {agent2, "R3 slow task B"}} {
+		if _, err := runToolOn(t, s1, "server", "main0001", "agent_send", map[string]any{
+			"machine": "box", "session_id": pair[0], "text": "Work",
+			"task": map[string]any{"title": pair[1], "done_when": []string{"done"}},
+		}); err != nil {
+			t.Fatalf("agent_send %s: %v", pair[0], err)
+		}
+	}
+
+	cancel1 := registerAskCard(t, s1, hub, ix1)
+	defer cancel1()
+	cancel2 := registerAskCard(t, s1, hub, ix2)
+	defer cancel2()
+	r1 := rr5Codex(agent1, "box", "Agent1", proto.StatusBlocked, proto.StateNeedsYou, time.Now().UTC(), 15)
+	r1.PendingInteractions = 1
+	r2 := rr5Codex(agent2, "box", "Agent2", proto.StatusBlocked, proto.StateNeedsYou, time.Now().UTC(), 15)
+	r2.PendingInteractions = 1
+	hub.setSessions("box", r1, r2)
+	rr5NodeSessions(s1, "box", r1, r2)
+	s1.InteractionRaised(t.Context(), assistant.InteractionRaised{Interaction: ix1})
+	s1.InteractionRaised(t.Context(), assistant.InteractionRaised{Interaction: ix2})
+	s1.InteractionAnnounced(t.Context(), assistant.InteractionAnnounced{Interaction: ix1})
+	s1.InteractionAnnounced(t.Context(), assistant.InteractionAnnounced{Interaction: ix2})
+
+	waitChan(t, "first decision AskPost after slow report card", 70*time.Second, firstAskEntered)
+	waitChan(t, "first decision AskPost timeout", 40*time.Second, firstAskDone)
+
+	if !pollUntil(5*time.Second, func() bool { return ask1Posts.Load() >= 1 && ask2Posts.Load() >= 1 }) {
+		t.Fatalf("slow chat dropped untried decision: ask1=%d ask2=%d report=%d (want 1, 1, 1)",
+			ask1Posts.Load(), ask2Posts.Load(), reportPosts.Load())
+	}
+	if ask1Posts.Load() != 1 || ask2Posts.Load() != 1 || reportPosts.Load() != 1 {
+		t.Errorf("unexpected post counts after slow chat: ask1=%d ask2=%d report=%d (want 1, 1, 1)",
+			ask1Posts.Load(), ask2Posts.Load(), reportPosts.Load())
 	}
 
 	stopMgr()

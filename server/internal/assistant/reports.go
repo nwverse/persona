@@ -824,9 +824,10 @@ func (s *Service) sendReports() {
 	if len(items) == 0 {
 		return
 	}
-	ctx, cancel := s.tasks.turns.judging.Detach(context.Background(), 60*time.Second) // ended by stop only
+	ctx, cancel := s.tasks.turns.judging.Detach(context.Background(), 60*time.Second) // 60s report-card budget; also ends on stop
 	defer cancel()
 	if ctx.Err() != nil {
+		s.logf("bots: report: stopped before send (%d dropped)", len(items))
 		return
 	}
 	if s.writerLease.Held().Err() != nil {
@@ -837,6 +838,8 @@ func (s *Service) sendReports() {
 	if !ready || !f.Reports {
 		if !ready && s.writerLease.Held().Err() != nil {
 			s.requeueReports(items, false)
+		} else if !ready && s.tasks.turns.judging.Stopped() {
+			s.logf("bots: report: stopped before send (%d dropped)", len(items))
 		}
 		return
 	}
@@ -875,7 +878,7 @@ func (s *Service) sendReports() {
 		keep = append(keep, it)
 	}
 	if len(keep) == 0 {
-		s.requeueReports(s.postReportAsks(ctx, asks), false)
+		s.requeueReports(s.postReportAsks(asks), false)
 		return
 	}
 	sort.SliceStable(keep, func(i, j int) bool {
@@ -898,7 +901,7 @@ func (s *Service) sendReports() {
 	// A notifications companion takes the report (feishu_companions.go); the decisions' own cards, which answer for
 	// the owner, still go to the chat below.
 	if s.divertNotices(ctx, assistantwire.NoticeReport(), cards, fallbacks) {
-		s.requeueReports(s.postReportAsks(ctx, append(asks, keep...)), false)
+		s.requeueReports(s.postReportAsks(append(asks, keep...)), false)
 		return
 	}
 	// Every card must land: a failure after some went out requeues the whole batch (reposts early ones, retry-capped).
@@ -910,25 +913,26 @@ func (s *Service) sendReports() {
 					s.logf("bots: report: %v", err)
 				}
 				s.requeueReports(append(keep, asks...), !notSent)
+			} else {
+				s.logf("bots: report: stopped during send (%d dropped)", len(keep)+len(asks))
 			}
 			return
 		}
 	}
-	s.requeueReports(s.postReportAsks(ctx, append(asks, keep...)), false)
+	s.requeueReports(s.postReportAsks(append(asks, keep...)), false)
 }
 
 // postReportAsks: a decision to make gets its own card with the choices, answerable there, unless one is already in the chat.
-// Only decisions never attempted before a fence lapse are returned (marked askOnly so the report card is not reposted);
-// an AskPost interrupted mid-flight may already have landed and is never reposted.
-func (s *Service) postReportAsks(ctx context.Context, items []*reportItem) (left []*reportItem) {
+// Each card gets its own 30s stop-only context (fenced inside appCall) so a slow report card or earlier timeout never
+// drops later decisions; only unattempted decisions on a fence lapse return askOnly, and stops log any dropped decisions.
+func (s *Service) postReportAsks(items []*reportItem) (left []*reportItem) {
 	for i, it := range items {
-		if ctx.Err() != nil {
-			return nil
-		}
 		if it.state != reportNeeds || it.ix == nil || s.botCardOut(it.ix.ID) {
 			continue
 		}
-		if s.writerLease.Held().Err() != nil {
+		actx, cancel := s.tasks.turns.judging.Detach(context.Background(), 30*time.Second)
+		if stopped, lapsed := actx.Err() != nil, s.writerLease.Held().Err() != nil; stopped || lapsed {
+			cancel()
 			for _, r := range items[i:] {
 				if r.state == reportNeeds && r.ix != nil && !s.botCardOut(r.ix.ID) {
 					cp := *r
@@ -936,9 +940,12 @@ func (s *Service) postReportAsks(ctx context.Context, items []*reportItem) (left
 					left = append(left, &cp)
 				}
 			}
+			if stopped {
+				s.logf("bots: report: stopped before decision card (%d dropped)", len(left))
+				return nil
+			}
 			return left
 		}
-		actx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		s.larkModule().AskPost(actx, *it.ix)
 		cancel()
 	}
