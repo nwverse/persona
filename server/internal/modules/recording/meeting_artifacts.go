@@ -54,6 +54,15 @@ func (s *Recordings) roomArtifacts(ctx context.Context, store roomStore, id stri
 	src := &proto.MessageSource{Kind: proto.SourceMeeting, Title: feedMeetingName(r, loc)}
 	lang := string(s.lang(ctx))
 
+	recID := string(r.ID)
+	if canon, ok := recordingwire.RecordingID(recID); ok {
+		recID = canon
+	} else if canon, ok := recordingwire.RecordingID(id); ok {
+		recID = canon
+	} else if recID == "" {
+		recID = strings.ToLower(strings.TrimSpace(id))
+	}
+
 	type artMsg struct {
 		msgID string
 		art   recordingwire.RoomArtifact
@@ -61,7 +70,7 @@ func (s *Recordings) roomArtifacts(ctx context.Context, store roomStore, id stri
 	msgs := make([]artMsg, 0, len(queued))
 	for _, a := range queued {
 		msgs = append(msgs, artMsg{
-			msgID: fmt.Sprintf("artifact-%s-%d-v%d", id, a.N, a.Version),
+			msgID: fmt.Sprintf("artifact-%s-%d-v%d", recID, a.N, a.Version),
 			art:   a,
 		})
 	}

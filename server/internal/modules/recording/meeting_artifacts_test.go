@@ -305,6 +305,88 @@ func TestRoomArtifactsClientMsgIDScopedByRecording(t *testing.T) {
 	}
 }
 
+// Recording UUIDs are case-insensitive; roomArtifacts must canonicalize the recording ID in
+// client_msg_id so kicks with uppercase and lowercase UUIDs share send_once deduplication and
+// retry counters.
+func TestRoomArtifactsClientMsgIDCanonicalizesRecordingID(t *testing.T) {
+	const recHex = "abcdef12-3456-4789-abcd-ef0123456789"
+	r := newRoomFixture(t)
+	sid := r.roomUp(recHex, recordingwire.AttendanceParticipant)
+
+	var seenIDs []string
+	fail := false
+	r.f.answerNode(DeviceSessionSendOnce, func(_ string, params json.RawMessage) (any, error) {
+		var a map[string]any
+		_ = json.Unmarshal(params, &a)
+		msgID, _ := a["client_msg_id"].(string)
+		if strings.HasPrefix(msgID, "artifact-") {
+			seenIDs = append(seenIDs, msgID)
+		}
+		if fail && a["session_id"] == sid {
+			return map[string]any{}, errMeetingTest
+		}
+		r.f.sentOnce = append(r.f.sentOnce, a)
+		return map[string]any{}, nil
+	})
+
+	capPort := r.s.Capture()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	if _, material, err := capPort.UpsertArtifact(ctx, recHex, recordingwire.ArtifactUpsert{
+		ID:       "share:s1",
+		Kind:     recordingwire.ArtifactDoc,
+		Source:   recordingwire.ArtifactSourceMagicShare,
+		At:       60,
+		SharedAt: now,
+		ShareID:  "s1",
+		Title:    "Case Test Doc",
+		URL:      "https://docs.example.com/docx/case-test",
+		Content:  "Initial content",
+	}); err != nil || !material {
+		t.Fatalf("UpsertArtifact(1): material=%v err=%v", material, err)
+	}
+
+	// Kicking with uppercase UUID must emit the canonical lowercase client_msg_id.
+	r.look(strings.ToUpper(recHex))
+	wantV1 := "artifact-" + recHex + "-1-v1"
+	sends := artifactSendsOf(r)
+	if len(sends) != 1 || sends[0]["client_msg_id"] != wantV1 {
+		t.Fatalf("uppercase look sends = %+v, want single send with client_msg_id %s", sends, wantV1)
+	}
+
+	// Alternating uppercase and lowercase kicks on retries must share the same canonical key.
+	if _, material, err := capPort.UpsertArtifact(ctx, recHex, recordingwire.ArtifactUpsert{
+		ID:       "share:s2",
+		Kind:     recordingwire.ArtifactDoc,
+		Source:   recordingwire.ArtifactSourceMagicShare,
+		At:       120,
+		SharedAt: now.Add(time.Minute),
+		ShareID:  "s2",
+		Title:    "Retry Doc",
+		URL:      "https://docs.example.com/docx/retry-test",
+		Content:  "Retry content",
+	}); err != nil || !material {
+		t.Fatalf("UpsertArtifact(2): material=%v err=%v", material, err)
+	}
+	seenIDs = nil
+	fail = true
+	r.look(strings.ToUpper(recHex))
+	r.look(recHex)
+	wantV2 := "artifact-" + recHex + "-2-v1"
+	if !slices.Equal(seenIDs, []string{wantV2, wantV2}) {
+		t.Fatalf("retry client_msg_ids = %v, want [%s %s]", seenIDs, wantV2, wantV2)
+	}
+	if got := r.s.room.photoTriesOf(wantV2); got != 2 {
+		t.Fatalf("photoTriesOf(%s) = %d, want 2", wantV2, got)
+	}
+	fail = false
+	r.look(strings.ToUpper(recHex))
+	if got := r.s.room.photoTriesOf(wantV2); got != 0 {
+		t.Fatalf("photoTriesOf(%s) after delivery = %d, want 0", wantV2, got)
+	}
+}
+
 func TestMeetingRoomStartToolNamesNegotiation(t *testing.T) {
 	work := []recordingwire.RoomWorkTool{
 		{Name: "kb_search", Legacy: true},
