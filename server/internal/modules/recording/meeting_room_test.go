@@ -894,4 +894,53 @@ func TestMeetingRoomRetryUsesUpdatedAssistantMachine(t *testing.T) {
 			t.Fatalf("starting room = %+v, want starting+pending on backup", m.Room)
 		}
 	})
+
+	t.Run("same-machine retry after roomCannotAnswer preserves adopted runtime session id", func(t *testing.T) {
+		r := newRoomFixture(t)
+		const adoptedRec = "45454545-4545-4545-8545-454545454545"
+		const adoptedSID = "codex-room-adopted-1"
+		failPrepare := false
+		r.f.mu.Lock()
+		origPrepare := r.f.nodes[DeviceAssistantGuestPrepare]
+		r.f.nodes[DeviceAssistantGuestPrepare] = func(machine string, params json.RawMessage) (any, error) {
+			if failPrepare {
+				return nil, errors.New("transient prepare failure")
+			}
+			return origPrepare(machine, params)
+		}
+		r.f.nodes[DeviceAssistantSend] = func(machine string, _ json.RawMessage) (any, error) {
+			return map[string]any{"session_id": adoptedSID, "guest_runtime": true}, nil
+		}
+		r.f.mu.Unlock()
+
+		r.upload(adoptedRec, 1, map[string]any{"room": map[string]any{"attendance": "listener"}, "title": "Adopted room"})
+		r.look(adoptedRec)
+		m := r.meeting(adoptedRec)
+		if m.Room.State != recordingwire.RoomReady || !m.Room.Started || m.Room.SessionID != adoptedSID {
+			t.Fatalf("initial adopted room = %+v, want ready+started with %q", m.Room, adoptedSID)
+		}
+
+		// Simulate roomCannotAnswer moving the adopted room to unavailable (Pending=false, Started=true).
+		w := writersOf(r.engine())
+		r.s.roomCannotAnswer(w, adoptedRec)
+		if _, err := w.MeetingUpdate(adoptedRec, func(m *recordingwire.Meeting, _ recordingwire.Recording) error {
+			m.Room.RetryAt = time.Now().Add(-time.Second)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Same machine retries and stays in RoomStarting after a transient error: adopted SessionID must stay intact.
+		r.f.mu.Lock()
+		failPrepare = true
+		r.f.mu.Unlock()
+		r.look(adoptedRec)
+		m = r.meeting(adoptedRec)
+		if m.Room.State != recordingwire.RoomStarting || !m.Room.Pending || m.Room.SessionID != adoptedSID {
+			t.Fatalf("same-machine retrying room = %+v, want starting+pending preserving SessionID %q", m.Room, adoptedSID)
+		}
+		if view := m.RoomView(); view == nil || view.SessionID != adoptedSID {
+			t.Fatalf("RoomView during retry = %+v, want SessionID %q", view, adoptedSID)
+		}
+	})
 }
