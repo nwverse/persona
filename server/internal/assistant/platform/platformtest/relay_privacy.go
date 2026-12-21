@@ -82,6 +82,8 @@ func (c OutboundChecks) CheckTagTimeout(t *testing.T, ctx context.Context) {
 	if len(c.Pending()) != 0 {
 		t.Fatalf("timeout in ordinary space raised unexpected card: %+v", c.Pending())
 	}
+	// An unlisted source has no track defaults to fall back to, even when its empty slug matches main.
+	c.checkMutation(t, ctx, "missing_source_tag_timeout", "missing-source", "qa-main", "qa-main", "conversation_send")
 }
 
 func (c OutboundChecks) CheckDescendant(t *testing.T, ctx context.Context) {
@@ -154,7 +156,7 @@ func (c OutboundChecks) CheckRelays(t *testing.T, ctx context.Context) {
 	for _, from := range []string{"qa-health-1", "confirm", "redact", "restricted", "unregistered", "missing-source", "guest-source", "outward-source"} {
 		c.checkMutation(t, ctx, "from_"+from, from, main, main, send)
 	}
-	for _, to := range []string{"missing", "agent", "foreign", "outward", "guest", "noted"} {
+	for _, to := range []string{"missing", "agent", "foreign", "outward", "guest", "noted", "qa-health-1"} {
 		c.checkMutation(t, ctx, "to_"+to, source, to, to, send)
 	}
 	c.checkMutation(t, ctx, "unconfigured", source, main, "", send)

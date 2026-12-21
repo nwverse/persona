@@ -447,7 +447,8 @@ func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMa
 		boundary = privacy.BoundaryInside()
 	}
 	verdict, _ := s.privacyDecide(ctx, text, self, space, boundary)
-	if verdict.Allows() {
+	unverifiedMainRelay := !known && tool == "conversation_send" && s.isMain(ctx, targetSession)
+	if verdict.Allows() && !unverifiedMainRelay {
 		return true, "", nil
 	}
 	home := machine
