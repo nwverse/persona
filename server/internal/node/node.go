@@ -261,6 +261,7 @@ type Node struct {
 	agyShown map[string]agyShown
 	// agyStopped: agy conversation -> the pane the user closed or stopped it in, and when (agystopped.go).
 	agyStopped map[string]agyStop
+	agyResume  runtimeextras.Tracker
 	// agyCompactions holds checkpoint cursors. Each cursor is accessed under its session's typing lock.
 	agyCompactions     map[string]*agyCompactionCursor
 	projectGlobs       atomic.Int64          // counts project lookups (globProjects)
@@ -681,9 +682,11 @@ func (n *Node) methods() *Methods {
 	return &n.rpcMethods
 }
 
-// New assembles a fresh method table for each connection, using the same paths
-// and logger as the local services.
-func New(version string, bindings ...func(*Methods, string, string, *log.Logger)) (*Node, error) {
+// NodeOption configures one Node instance. Options are applied by New and never shared between Nodes.
+type NodeOption func(*Node)
+
+// New assembles a fresh method table for one connection. Arguments may be NodeOptions or legacy methods-binding functions.
+func New(version string, args ...any) (*Node, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
@@ -748,8 +751,15 @@ func New(version string, bindings ...func(*Methods, string, string, *log.Logger)
 	if runtime.GOOS == "darwin" && n.media != nil {
 		n.inputs = &screenInputs{logf: n.logger.Printf, signed: n.media.SignedIn} // Persona Input (#7775)
 	}
-	for _, bind := range bindings {
-		bind(n.methods(), home, dir, n.logger)
+	for _, arg := range args {
+		switch v := arg.(type) {
+		case NodeOption:
+			v(n)
+		case func(*Methods, string, string, *log.Logger):
+			v(n.methods(), home, dir, n.logger)
+		default:
+			return nil, fmt.Errorf("node.New: unsupported option %T", arg)
+		}
 	}
 	n.sessionScope = scope
 	n.codices.index.logf = n.logf
@@ -881,7 +891,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 		n.peer.EnableResume(n.resumeWindow)
 		n.peer.OnLost = func(err error) {
 			n.revokeLostTerminalOutput()
-			runtimeextras.LogNodeConnectionLost(n.logger.Printf, err, n.resumeWindow)
+			runtimeextras.LogNodeConnectionLostForHandover(n.logger.Printf, err, n.resumeWindow, n.resident.HandoverHold().IsConnPlannedDisconnect(&n.mgrEpoch))
 		}
 	}
 	if n.onPeer != nil {
@@ -892,7 +902,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 		n.external.SetOnChange(func() { _ = peer.Notify("launchers.changed", map[string]any{}) })
 		defer n.external.Close()
 	}
-	n.peer.TrackReplies = n.reload != nil
+	n.peer.TrackReplies = n.reload != nil || assistantwire.HotHandoverEnabled()
 	n.reload.peer(n.peer, func() {
 		cancel()
 		if closer, ok := r.(io.Closer); ok {
@@ -904,6 +914,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	// approval it was waiting on is withdrawn, not left to run the call when allowed later (#2597).
 	n.peer.Cancels = map[string]bool{"mcp.call": true, "state.load": true, assistantwire.NodeInTurn: true}
 	n.peer.OnRequest = n.handle
+	n.peer.BufferNotify = n.resident.HandoverHold().BufferNotifyFunc(&n.mgrEpoch)
 	n.streams = streams.New(n.peer.Notify)
 	n.netTunnels.reset()
 	defer n.netTunnels.reset()
@@ -915,6 +926,9 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer n.closeFulls()           // none of the web's full herdr clients outlives this hub connection (fullclient.go)
 	defer n.closeAgyModelRunPool() // tear down any warm agy acp model.run worker before Serve exits (modelrun_agy_pool.go)
 	n.peer.OnEventContext = func(ctx context.Context, event string, params json.RawMessage) {
+		if n.resident.HandoverHold().HandleEvent(ctx, n.resident.ManagerEpochs(), &n.mgrEpoch, n.peer, event, params) {
+			return
+		}
 		if n.resident.ManagerEpochs().CheckRPC(ctx, &n.mgrEpoch, event) == nil &&
 			!n.receipts.Signal(event, params) && !n.onMCPWait(event, params) && !n.streams.Event(event, params) && !n.onFullEvent(event, params) && !n.onRouteFenceEvent(event, params) &&
 			!n.onSessionsResync(event) && !n.stopLoss.HandleEvent(event, params, func() { n.stopLoss.ScheduleInterrupt(ctx, func() { _ = n.interruptStopLossMatches() }) }) {
@@ -1204,6 +1218,9 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 	}
 	ctx, endSpan := runtimeextras.StartNodeSpan(ctx, method)
 	defer func() { endSpan(resultErr) }()
+	if method == assistantwire.MethodManagerHandover {
+		return n.resident.HandoverHold().HandleMethod(ctx, n.resident.ManagerEpochs(), &n.mgrEpoch, n.peer, params)
+	}
 	if err := n.resident.ManagerEpochs().CheckRPC(ctx, &n.mgrEpoch, method); err != nil {
 		return nil, err
 	}
@@ -2054,6 +2071,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.sourceSend.CompareAndSwap(nil, new(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions)))
 			resident.ApplyManagerFeatures(q.ManagerFeatures, &n.managerInfoOnce, &n.managerToolVisibility, &n.managerNetTunnel, &n.managerRouteLeases, &n.managerListPatch, &n.managerGoalWait)
 			n.resident.ManagerEpochs().NoteHandshake(&n.mgrEpoch, q.ManagerScope, q.ManagerEpoch, rpc.CallerEpoch(ctx))
+			n.resident.HandoverHold().ObserveHandshake(ctx, &n.mgrEpoch, n.peer, q.ManagerEpoch, rpc.CallerEpoch(ctx), q.Probation)
 			if q.RouteEpochPrefix != "" {
 				n.execution().Routes().NotePrefix(q.RouteEpochPrefix)
 			}
