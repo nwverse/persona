@@ -247,7 +247,7 @@ async function conversation(driver: Driver, screen: Rect, chrome: string[]): Pro
 export async function checkRoster(driver: Driver, roster: string, updates: string, names: string[]): Promise<void> {
   const viewport: Rect = await reveal(driver, INSPECTOR, BOARD, roster, true, updates);
   const headings: Region[] = await measure(driver, viewport, [], BOARD, [roster, updates]);
-  const area: Rect = { left: headings[0].bounds.left, right: headings[0].bounds.right,
+  const area: Rect = { left: viewport.left, right: viewport.right,
     top: headings[0].bounds.bottom, bottom: headings[1].bounds.top };
   await stableRegions(driver, area, 'roster: ' + names.join(', '), async (): Promise<Region[]> => {
     try {

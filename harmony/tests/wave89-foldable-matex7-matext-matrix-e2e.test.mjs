@@ -130,8 +130,8 @@ test('mockHubForm selects the expected shell independently of display dimensions
   assert.throws(requestedWide, /mockHubForm/);
 });
 
-function component(id, top, bottom) {
-  return { getId: async () => id, getText: async () => id, getBounds: async () => region(id, 0, 100, bottom, top).bounds };
+function component(id, top, bottom, right = 100) {
+  return { getId: async () => id, getText: async () => id, getBounds: async () => region(id, 0, right, bottom, top).bounds };
 }
 
 test('row checks retry null, skewed and stale reads but reject stable overlap', async () => {
@@ -167,7 +167,8 @@ test('reveal retries a missing dock and accepts exact scroll limits without swip
 
 test('only inspector roster rows count, not thread text or duplicate update authors', async () => {
   const names = ['Lead', 'Layout', 'Checks'];
-  const headings = { Members: component('Members', 10, 20), 'Board updates': component('Board updates', 70, 80) };
+  // Headings are narrower than full-width roster rows (e.g. grouped "Lead, Coordinator, Working").
+  const headings = { Members: component('Members', 10, 20, 40), 'Board updates': component('Board updates', 70, 80, 60) };
   const rows = [component('Lead, Coordinator, Working', 20, 30), component('Layout', 30, 40), component('Checks', 40, 50)];
   const extras = [component('Layout · Checks', 0, 10), component('Lead', 80, 90), component('Layout', 90, 100)];
   let retries = 0;
