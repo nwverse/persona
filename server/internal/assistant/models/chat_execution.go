@@ -214,14 +214,6 @@ func (d ExecDecl) chatAliases(machine string, choices []proto.CombinationVerdict
 		case "gpt", "gemini", "claude":
 			add(family, s, a.Spec.Model == s.Model)
 		}
-		// The launcher's own name is a stable slash shortcut (/agy) for
-		// Antigravity, independent of the model-family alias (/gemini). It uses
-		// the same canonical-default dedup as the family alias above. When no
-		// choice matches the launcher default, collapse to one choice after the
-		// loop so /agy never resolves to conflicting same-name specs.
-		if s.Runtime == "agy" {
-			add("agy", s, a.Spec.Model == s.Model)
-		}
 		if s.Runtime != "claude" {
 			continue
 		}
@@ -235,20 +227,46 @@ func (d ExecDecl) chatAliases(machine string, choices []proto.CombinationVerdict
 			}
 		}
 	}
-	if !defaults["agy"] {
-		// No launcher-default choice was preferred: keep a single agy alias
-		// (the first usable choice) so the /agy command resolves unambiguously.
-		seen := false
-		out = slices.DeleteFunc(out, func(a assistantwire.ChatModelAlias) bool {
-			if !strings.EqualFold(a.Name, "agy") {
-				return false
-			}
-			if seen {
-				return true
-			}
-			seen = true
-			return false
-		})
+	return addAgyAliases(out, choices)
+}
+
+// addAgyAliases exposes the stable /agy launcher shortcut for Antigravity.
+// The model-family alias (/gemini) can point at any Gemini model; /agy must
+// resolve to one canonical model so resolveAlias never sees same-name aliases
+// with conflicting (runtime, model). The native channel's model is preferred,
+// falling back to the first usable choice; every channel serving that same
+// model is retained so /agy @<channel> pinning keeps working.
+func addAgyAliases(out []assistantwire.ChatModelAlias, choices []proto.CombinationVerdict) []assistantwire.ChatModelAlias {
+	var usable []proto.ExecutionSpec
+	for _, v := range choices {
+		s := v.Spec
+		if v.Level == proto.CombinationBlocked || s.Runtime != "agy" || s.Model == "" {
+			continue
+		}
+		usable = append(usable, s)
+	}
+	if len(usable) == 0 {
+		return out
+	}
+	canonical := ""
+	for _, s := range usable {
+		if s.Channel == proto.NativeChannel("agy") {
+			canonical = s.Model
+			break
+		}
+	}
+	if canonical == "" {
+		canonical = usable[0].Model
+	}
+	for _, s := range usable {
+		if s.Model != canonical {
+			continue
+		}
+		s.Effort = ""
+		a := assistantwire.ChatModelAlias{Name: "agy", Spec: s}
+		if !slices.Contains(out, a) {
+			out = append(out, a)
+		}
 	}
 	return out
 }
