@@ -94,6 +94,7 @@ cleanup() {
       if [[ $(targets) != '[Empty]' ]]; then still_listed=true; fi
       local still_alive=false
       if [[ -n $emulator_pid ]] && kill -0 "$emulator_pid" 2>/dev/null; then still_alive=true; fi
+      if pgrep -f -- "$INSTANCE_PATH/$DEVICE_NAME" >/dev/null 2>&1; then still_alive=true; fi
       if ! $still_listed && ! $still_alive; then break; fi
       sleep 1
     done
