@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ErrorEvent } from "@sentry/react";
 import { pathPattern, scrubText } from "../error-reports";
 import { regionOf, testidOp } from "../rum/names";
-import { frameFile, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubProfile, scrubRecordingEvent, scrubReplayEvent, scrubSpan, scrubUrls, urlTemplate, type Scrubbers, type StreamedSpan } from "./scrub";
+import { FOREIGN_USER_TIMING, frameFile, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubProfile, scrubRecordingEvent, scrubReplayEvent, scrubSpan, scrubUrls, urlTemplate, type Scrubbers, type StreamedSpan } from "./scrub";
 
 const s: Scrubbers = {
   pathPattern,
@@ -230,5 +230,12 @@ describe("session replay", () => {
     expect(out.user).toBeUndefined();
     expect(out.request).toBeUndefined();
     expect(scrubUrls("a 192.0.2.7:443 b", s)).toBe("a <host> b");
+  });
+});
+
+describe("FOREIGN_USER_TIMING", () => {
+  it("leaves out every mark and measure but the app's own", () => {
+    for (const name of ["Wappalyzer: getDom", "ext:content-script", "persona", "personal.x", ""]) expect(FOREIGN_USER_TIMING.test(name)).toBe(true);
+    expect(FOREIGN_USER_TIMING.test("persona.chat.open")).toBe(false);
   });
 });

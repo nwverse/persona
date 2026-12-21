@@ -3447,12 +3447,14 @@ when a hello no longer says it. The first screen and the early catalogs carry no
   `<METHOD> /api/v1/<pattern>`) with `traceparent`, so the server continues the same trace
   ([server.md](../server/server.md) "Operations"); Web Vitals; interactions (INP), named by their kind only; long tasks
   and long animation frames, with the script's path and function name but never its `invoker`; every resource the
-  page loads (scripts, styles, images, media and others, each by its URL's template); user timing marks and measures;
-  element timing; back/forward cache restores (`bfcacheMetricsIntegration`, a `trace_metric`; it sees only a restore,
+  page loads (scripts, styles, images, media and others, each by its URL's template); user timing marks and measures,
+  the app's own only (named `persona.`; there are none yet), since a page's others come from its browser extensions
+  and would say which the person has installed (#36508); element timing; back/forward cache restores (`bfcacheMetricsIntegration`, a `trace_metric`; it sees only a restore,
   since the SDK starts after the first screen); a streamed response until its body is in. Release health sessions too.
-- **The link on spans** (`lib/sentry/net.ts`, #36371, #36508): each request span and each trace's root span carries the
-  connection when it started (`network.online`, and where the browser has them `network.connection.type`,
-  `effective_type`, `rtt`, `downlink` and `save_data`); each request span its sizes from the browser's resource timing
+- **The link on spans** (`lib/sentry/net.ts`, #36371, #36508): each request span and each trace's root span (the page
+  load's too, which begins before the hook that adds it) carries the connection when it started (`network.online`,
+  and where the browser has them `network.connection.type`, `effective_type`, `rtt`, `downlink` and `save_data`); each
+  request span its sizes from the browser's resource timing
   (`http.response.size` on the wire, `http.response.body.size` as sent, gzipped when it was,
   `http.response.body.decoded_size`, `http.response_delivery_type`), since the SDK itself reads only `Content-Length`,
   which a gzipped answer lacks; and two response headers, `http.response.header.content_encoding` and
