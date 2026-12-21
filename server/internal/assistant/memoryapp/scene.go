@@ -15,6 +15,7 @@ import (
 // Entry is a validated source record, before applying receiver-specific policy.
 type Entry struct {
 	record       wire.MemoryEntry
+	id           string
 	source       string
 	sceneMatched bool
 	where        *proto.AssistantEntryWhere
@@ -22,7 +23,12 @@ type Entry struct {
 	when         *proto.AssistantEntryWhen
 }
 
-func (e Entry) ID() string       { return e.record.ID }
+func (e Entry) ID() string {
+	if e.id != "" {
+		return e.id
+	}
+	return e.record.ID
+}
 func (e Entry) IsStanding() bool { return e.record.Standing }
 
 // AtSource attaches the authenticated source and the page-level trust decision.
@@ -123,7 +129,7 @@ func (e Entry) Assistant(lang string) proto.AssistantEntry {
 	d := e.domain()
 	personal := (d == "" || d == "general") && (e.where == nil || e.where.Mode != proto.AssistantEntryApplicabilityLimited)
 	out := proto.AssistantEntry{
-		ID: proto.AssistantEntryID(ExtensionEntryIDPrefix + e.record.ID), Text: e.Guarded(lang),
+		ID: proto.AssistantEntryID(ExtensionEntryIDPrefix + e.ID()), Text: e.Guarded(lang),
 		OriginSpace: e.record.OriginSpace, Category: slices.Clone(e.record.Categories), Tag: slices.Clone(e.record.Subjects),
 		Scope: proto.AssistantEntryScope{Executor: "any", Personal: personal}, Status: "active", MemoryExtension: e.source,
 	}

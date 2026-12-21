@@ -119,11 +119,12 @@ type memoryExtensionEntry = memoryapp.Entry
 
 // memoryExtensionBatch joins validated rows with per-source cache diagnostics.
 type memoryExtensionBatch struct {
-	Entries       []memoryExtensionEntry
-	Tagged        bool
-	Names         []string
-	StandingBytes int
-	Drops         map[string]int
+	Entries          []memoryExtensionEntry
+	Tagged           bool
+	Names            []string
+	StandingBytes    int
+	Drops            map[string]int
+	sourceGeneration *uint64
 }
 
 // standingBudget applies the pure memoryapp budget rule with this manager's choices (#15312).

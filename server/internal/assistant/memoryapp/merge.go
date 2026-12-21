@@ -4,14 +4,18 @@ import "github.com/nwverse/persona/sdk/go/wire"
 
 // SourceRead is a detached result from one shared memory provider.
 type SourceRead struct {
-	extension, name      string
-	pages                []wire.MemoryEntriesResult
-	drops                map[string]int
-	sceneMatched, failed bool
+	extension, namespace, name string
+	pages                      []wire.MemoryEntriesResult
+	drops                      map[string]int
+	sceneMatched, failed       bool
 }
 
-func ReadSource(extension, name string, pages []wire.MemoryEntriesResult, drops map[string]int, matched, failed bool) SourceRead {
-	return SourceRead{extension, name, pages, drops, matched, failed}
+func ReadSource(extension, contribution, dataset, name string, pages []wire.MemoryEntriesResult, drops map[string]int, matched, failed bool) SourceRead {
+	namespace := ""
+	if dataset != "" {
+		namespace = extension + "/" + contribution + "/" + dataset + "/"
+	}
+	return SourceRead{extension, namespace, name, pages, drops, matched, failed}
 }
 
 // Merged retains source diagnostics while deduplicating provider-local identifiers.
@@ -51,6 +55,9 @@ func MergeSources(reads []SourceRead) Merged {
 		out.standingBytes = max(out.standingBytes, budget)
 		added := false
 		for _, e := range entries {
+			if r.namespace != "" {
+				e.id = r.namespace + e.record.ID
+			}
 			if seen[e.ID()] {
 				continue
 			}
