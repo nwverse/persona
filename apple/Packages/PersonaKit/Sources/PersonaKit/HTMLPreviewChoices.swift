@@ -26,8 +26,12 @@ public nonisolated struct HTMLPreviewChoices {
 
     public init(defaults: UserDefaults) { self.defaults = defaults }
 
-    /// The key of a file: the same file seen from another session (another working folder) is the same file.
-    public static func file(group: String, machine: String, path: String) -> String { group + "/" + machine + ":" + path }
+    /// The key of a file: the same file seen from another session (another working folder) is the same file. A page in an
+    /// archive is the archive's path on the computer plus its `entry` path inside it: the same entry in another archive
+    /// is another file.
+    public static func file(group: String, machine: String, path: String, entry: String? = nil) -> String {
+        group + "/" + machine + ":" + path + (entry.map { "!/" + $0 } ?? "")
+    }
 
     public func choice(for file: String) -> Choice {
         entries.first { $0.file == file }?.choice ?? .off

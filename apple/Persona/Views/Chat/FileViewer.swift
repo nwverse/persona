@@ -978,10 +978,11 @@ final class FileViewerModel {
         HTMLPreviewChoices.shared.set(.init(scripts: htmlScripts, network: htmlNetwork), for: htmlKey)
     }
 
-    /// The file the switches are kept for: its full path, so the same file from another session's folder is the same.
+    /// The file the switches are kept for: its full path, so the same file from another session's folder is the same. A
+    /// page in an archive: `file.path` is its path inside the archive, so the archive's own path names the file.
     private var htmlKey: String? {
         guard kind == .html, let path = file?.path else { return nil }
-        return HTMLPreviewChoices.file(group: ref.group, machine: ref.machineID, path: path + (ref.entry.map { "!/" + $0.path } ?? ""))
+        return HTMLPreviewChoices.file(group: ref.group, machine: ref.machineID, path: ref.entry?.archive ?? path, entry: ref.entry?.path)
     }
 
     /// The file as downloaded for its player or QuickLook, to share.

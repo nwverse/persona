@@ -70,6 +70,12 @@ struct HTMLPreviewChoicesTests {
         #expect(s.choice(for: a) == .init(scripts: true, network: true))
         #expect(s.choice(for: b) == .init(scripts: true, network: false))
         #expect(s.choice(for: c) == .off) // the same path on another computer is another file
+        // The same page in two archives is two files, and neither is the archive's own path.
+        let one = HTMLPreviewChoices.file(group: "home", machine: "mac", path: "/w/one.zip", entry: "site/index.html")
+        let two = HTMLPreviewChoices.file(group: "home", machine: "mac", path: "/w/two.zip", entry: "site/index.html")
+        s.set(.init(scripts: true, network: true), for: one)
+        #expect(s.choice(for: two) == .off)
+        #expect(s.choice(for: HTMLPreviewChoices.file(group: "home", machine: "mac", path: "/w/one.zip")) == .off)
         s.set(.off, for: a)
         #expect(s.choice(for: a) == .off)
         s.forgetAll()
