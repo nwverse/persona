@@ -1311,8 +1311,11 @@ function stripSilentFinishTailNoise(lines: ChatLine[], ordered: Item[], silentSe
       const e = lineError(line);
       if (e && e.item.seq > silentSeq && isSilentFinishTailNoise(e.item.text)) {
         if (e.rest) {
-          const restSeg = e.rest.kind === "segment" ? { ...e.rest.seg, cut: undefined } : undefined;
-          cleanLines.push(restSeg ? { ...e.rest, seg: restSeg } : e.rest);
+          cleanLines.push(
+            e.rest.kind === "segment"
+              ? { ...e.rest, seg: { ...e.rest.seg, cut: undefined } }
+              : e.rest,
+          );
         }
         continue;
       }
