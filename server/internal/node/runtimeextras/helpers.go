@@ -53,6 +53,15 @@ func CanSelfUpdateExternalAgy(pkgName, pkgHash, builtinHash, targetPkg string) b
 	return pkgHash != "" && pkgHash != builtinHash
 }
 
+// CancelsQueuedModel reports whether a session.modes request drops the session's queued model change
+// ({"cancel_queued_model": true}, docs/protocol/protocol.md "Queuing a model change"), for a runtime that queues its own.
+func CancelsQueuedModel(params json.RawMessage) bool {
+	var p struct {
+		Cancel bool `json:"cancel_queued_model"`
+	}
+	return json.Unmarshal(params, &p) == nil && p.Cancel
+}
+
 // RuntimeModesResult builds the node's session.modes reply for a runtime call,
 // preserving fields returned by the runtime and adding applied/changed metadata
 // so callers see the effective mode rather than an empty {"ok":true}.
