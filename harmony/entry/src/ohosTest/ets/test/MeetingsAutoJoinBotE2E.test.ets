@@ -1,0 +1,188 @@
+import { Component, Driver, ON } from '@kit.TestKit';
+import { describe, expect, it } from '@ohos/hypium';
+import { Wire } from '../../../main/ets/models/Wire';
+import {
+  captureMockHubShot, launchMockHubAbility, mockHubGetJson, mockHubReset, waitForMockHubCondition
+} from './MockHubHarness';
+
+const LIST = 'recordings.list';
+const DEMO = 'feishu:vendor_demo_0';
+const ORGANIZER = 'meetings.rules.organizer.feishu';
+const ROLE = 'knowledge.recording.attendance';
+const ACTIONS = '/mock/meeting-actions';
+const BOOKINGS = '/api/v1/meetings/bookings';
+
+// List items can move when the calendar arrives, and rule cards are replaced after a save.
+async function ready(driver: Driver, id: string, container: string = ''): Promise<Component> {
+  let previous = '';
+  let found: Component | undefined;
+  try {
+    const target = container ? ON.id(id).within(ON.id(container)) : ON.id(id);
+    // The drawer and library wrap a List; the attendance columns share the detail Scroll.
+    const viewport = container === 'shell.spaces.content' || container === 'knowledge.entries'
+      ? ON.type('List').within(ON.id(container)) : container === LIST ? ON.id(LIST).within(ON.id('recordings.home'))
+      : container === ROLE || container === 'knowledge.recording.meta' ? ON.id('knowledge.recording.detail') : undefined;
+    await waitForMockHubCondition(driver, id, async (): Promise<boolean> => {
+      try {
+        const scroller = viewport ? await driver.findComponent(viewport) : undefined;
+        if (viewport && !scroller) return false;
+        let item = await driver.findComponent(target);
+        if (!item && scroller) item = await scroller.scrollSearch(target, true, 100);
+        if (!item || !await item.isEnabled()) return false;
+        const rect = await item.getBounds();
+        if (rect.right <= rect.left || rect.bottom <= rect.top) return false;
+        if (scroller) {
+          const view = await scroller.getBounds();
+          const y = (rect.top + rect.bottom) / 2;
+          if (y <= view.top || y >= view.bottom) {
+            await scroller.scrollSearch(target, true, 100);
+            return false;
+          }
+        }
+        const bounds = JSON.stringify(rect);
+        if (bounds === previous) {
+          found = item;
+          return true;
+        }
+        previous = bounds;
+      } catch (_) { previous = ''; }
+      return false;
+    }, 15000);
+    if (!found) throw new Error('Component disappeared');
+    return found;
+  } catch (error) {
+    throw new Error('Could not reach ' + id + ': ' + (error as Error).message);
+  }
+}
+
+async function openRecordings(driver: Driver): Promise<void> {
+  try {
+    await ready(driver, 'chat.transcript');
+    await (await ready(driver, 'shell.spaces')).click();
+    await (await ready(driver, 'spaces.recordings', 'shell.spaces.content')).click();
+    await ready(driver, LIST, 'recordings.home');
+    await ready(driver, 'meetings.upcoming.row.feishu:live_customer_call_0', LIST);
+  } catch (error) {
+    throw new Error('Opening Recordings failed: ' + (error as Error).message);
+  }
+}
+
+async function verifyWrite(driver: Driver, count: number, method: string, path: string, body: string): Promise<void> {
+  await waitForMockHubCondition(driver, method + ' ' + path, async (): Promise<boolean> => {
+    const requests = Wire.rows(await mockHubGetJson(ACTIONS), 'requests');
+    if (requests.length < count) return false;
+    expect(requests.length).assertEqual(count);
+    const expected = Wire.payload(['method', 'path', 'body'], [method, path, Wire.parse(body)]);
+    expect(requests[count - 1]).assertDeepEquals(expected);
+    return true;
+  });
+}
+
+async function bookingAndRules(driver: Driver): Promise<void> {
+  try {
+    const book = await ready(driver, 'meetings.upcoming.book_once.' + DEMO, LIST);
+    expect(await book.getText()).assertEqual('Book once');
+    await book.click();
+    await verifyWrite(driver, 1, 'POST', BOOKINGS, '{"provider":"feishu","event_id":"vendor_demo_0","repeat":"once"}');
+    await waitForMockHubCondition(driver, 'scheduled Vendor demo', async (): Promise<boolean> => {
+      const rows = Wire.rows(await mockHubGetJson(BOOKINGS), 'bookings');
+      return rows.length === 1 && Wire.text(Wire.object(rows[0], 'next'), 'event_id') === 'vendor_demo_0';
+    });
+    const booking = Wire.rows(await mockHubGetJson(BOOKINGS), 'bookings')[0];
+    const id = Wire.text(booking, 'id');
+    expect(id.length > 0).assertTrue();
+    // The occurrence's Cancel action requires both the booking and calendar snapshots to be current.
+    await ready(driver, 'meetings.upcoming.cancel.' + DEMO, LIST);
+    const cancelId = 'meetings.booking.cancel.' + id;
+    await ready(driver, 'meetings.booking.row.' + id, LIST);
+    expect(await (await ready(driver, cancelId, LIST)).getText()).assertEqual('Cancel booking');
+    await captureMockHubShot(driver, 'w86_meetings_booking_light');
+    await (await ready(driver, cancelId, LIST)).click();
+    await verifyWrite(driver, 2, 'DELETE', BOOKINGS + '/' + id + '?repeat=once', '{}');
+    await ready(driver, 'meetings.upcoming.book_once.' + DEMO, LIST);
+    await ready(driver, 'meetings.booking.submit', LIST);
+    expect((await driver.findComponent(ON.id('meetings.booking.row.' + id).within(ON.id(LIST)))) == null).assertTrue();
+    expect(Wire.rows(await mockHubGetJson(BOOKINGS), 'bookings').length).assertEqual(0);
+
+    const toggle = await ready(driver, ORGANIZER, LIST);
+    expect(await toggle.isChecked()).assertFalse();
+    await toggle.click();
+    await verifyWrite(driver, 3, 'PUT', '/api/v1/meetings/rules',
+      '{"provider":"feishu","rules":[{"kind":"organizer","on":true},{"kind":"title","on":false},' +
+      '{"kind":"accepted","on":false}],"exclude_keywords":[],"include_private":false,"include_unanswered":false}');
+    expect(await (await ready(driver, ORGANIZER, LIST)).isChecked()).assertTrue();
+    const sets = Wire.rows(await mockHubGetJson('/api/v1/meetings/rules'), 'sets');
+    expect(Wire.bool(Wire.rows(sets[0], 'rules')[0], 'on')).assertTrue();
+    expect(Wire.rows(await mockHubGetJson(ACTIONS), 'requests').length).assertEqual(3);
+  } catch (error) {
+    throw new Error('Booking or auto-join failed: ' + (error as Error).message);
+  }
+}
+
+async function joinAndOpenDetail(driver: Driver): Promise<string> {
+  try {
+    await (await ready(driver, 'meetings.upcoming.join.feishu:live_customer_call_0', LIST)).click();
+    await verifyWrite(driver, 1, 'POST', '/api/v1/meetings/join', '{"provider":"feishu","event_id":"live_customer_call_0"}');
+    await ready(driver, 'meetings.join.open_recording', LIST);
+    const ids = Object.keys(Wire.object(await mockHubGetJson('/mock/meetings'), 'joins'));
+    expect(ids.length).assertEqual(1);
+    const join = await mockHubGetJson('/api/v1/meetings/joins/' + ids[0]);
+    expect(Wire.text(join, 'state')).assertEqual('joined');
+    const id = Wire.text(join, 'recording_id');
+    expect(id.length > 0).assertTrue();
+    // Open recording on the join card targets local capture. All Meetings opens the Hub's Knowledge detail.
+    await (await ready(driver, LIST, 'recordings.home')).scrollToBottom();
+    await (await ready(driver, 'recordings.all', LIST)).click();
+    await (await ready(driver, 'knowledge.entry.recordings.' + id, 'knowledge.entries')).click();
+    await ready(driver, ROLE, 'knowledge.recording.meta');
+    return '/api/v1/recordings/' + id;
+  } catch (error) {
+    throw new Error('Opening the joined bot recording failed: ' + (error as Error).message);
+  }
+}
+
+async function switchAttendance(driver: Driver, path: string): Promise<void> {
+  try {
+    expect(await (await ready(driver, ROLE + '.role', ROLE)).getText()).assertEqual('旁听模式'); // i18n-ignore
+    const toggle = await ready(driver, ROLE + '.switch', ROLE);
+    expect(await toggle.isChecked()).assertFalse();
+    await toggle.click();
+    await verifyWrite(driver, 2, 'PUT', path + '/attendance', '{"attendance":"participant"}');
+    expect(await (await ready(driver, ROLE + '.switch', ROLE)).isChecked()).assertTrue();
+    expect(await (await ready(driver, ROLE + '.role', ROLE)).getText()).assertEqual('参会模式'); // i18n-ignore
+    expect(Wire.text(await mockHubGetJson(path + '/live?parts=room'), 'attendance')).assertEqual('participant');
+    await captureMockHubShot(driver, 'w86_meetings_bot_switch_dark');
+
+    await mockHubGetJson(ACTIONS + '?attendance=refuse');
+    await (await ready(driver, ROLE + '.switch', ROLE)).click();
+    await verifyWrite(driver, 3, 'PUT', path + '/attendance', '{"attendance":"listener"}');
+    const error = await ready(driver, ROLE + '.error', ROLE);
+    expect((await error.getText()).includes('切换参会/旁听失败')).assertTrue(); // i18n-ignore
+    expect(await (await ready(driver, ROLE + '.role', ROLE)).getText()).assertEqual('参会模式'); // i18n-ignore
+    expect((await driver.findComponent(ON.id(ROLE + '.switch').within(ON.id(ROLE)))) == null).assertTrue();
+    expect(Wire.text(await mockHubGetJson(path + '/live?parts=room'), 'attendance')).assertEqual('participant');
+    expect(Wire.rows(await mockHubGetJson(ACTIONS), 'requests').length).assertEqual(3);
+  } catch (error) {
+    throw new Error('Live attendance failed: ' + (error as Error).message);
+  }
+}
+
+export default function meetingsAutoJoinBotE2ETests(): void {
+  describe('MeetingsAutoJoinBotE2E', (): void => {
+    it('books_an_occurrence_sets_auto_join_and_rolls_back_a_refused_bot_switch', 0, async (): Promise<void> => {
+      try {
+        const driver = Driver.create();
+        await mockHubReset();
+        await launchMockHubAbility({ appearance: 'light', language: 'en-US' });
+        await openRecordings(driver);
+        await bookingAndRules(driver);
+        await mockHubReset();
+        await launchMockHubAbility({ appearance: 'dark', language: 'zh-CN' });
+        await openRecordings(driver);
+        await switchAttendance(driver, await joinAndOpenDetail(driver));
+      } catch (error) {
+        throw error as Error;
+      }
+    });
+  });
+}
