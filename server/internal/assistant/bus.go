@@ -303,20 +303,26 @@ func (b *BusHub) Run(ctx context.Context, svc *Service) error {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	go svc.sourceSyncLoop(runCtx)
+	// The manager stops when runCtx ends: its supervision of tasks stops for good first (stopTasks, as on Close), then
+	// svc's work ends and drains, so none outlasting the drain writes. Service.Run's own end stops none: tests run a
+	// service again.
+	svcCtx, endSvc := context.WithCancel(context.WithoutCancel(runCtx))
+	defer context.AfterFunc(runCtx, func() { stopTasks(svc); endSvc() })()
 	runDone := make(chan struct{})
 	var ranService atomic.Bool
 	go func() {
 		defer close(runDone)
 		if b.client.Wait(runCtx) == nil {
 			ranService.Store(true)
-			svc.Run(runCtx)
+			svc.Run(svcCtx)
 		}
 	}()
 	err := b.Serve(runCtx, svc)
 	cancelRun()
 	<-runDone
 	if !ranService.Load() {
-		svc.drainInflight(svc.shutdownDrainBudget())
+		stopTasks(svc)
+		shutdown(svc, svc.shutdownDrainBudget())
 	}
 	return err
 }
@@ -1082,6 +1088,11 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		return handleBusRequest(ctx, assistantwire.HealthDeepMethod, decode,
 			func(ctx context.Context, _ buswire.None) (assistantwire.HealthDeepReport, error) {
 				return dbpools.HealthDeepWithDevices(ctx, s.store(), b.opts.Extensions, s.devs, dbpools.ManagerBreakerProbe(ctx, s.modelsComponent.Load(), s.cardBurstTracker(), b.opts.Extensions, s.background.rounds.breakerSnapshots, s.softFailTracker().BreakerSnapshots, s.autonomyEngine().TaintExecPolicyBreakerSnapshots, stopLossCtrl(s).BreakerSnapshots)), nil
+			})
+	case assistantwire.MethodGitHubAuthStatus:
+		return handleBusRequest(ctx, assistantwire.GitHubAuthStatusMethod, decode,
+			func(ctx context.Context, _ buswire.None) (assistantwire.GitHubAuthStatus, error) {
+				return s.githubAuthStatus(ctx), nil
 			})
 	}
 	if out, ok, err := s.conversationsRequest(ctx, method, params); ok { // extensions' assistant.read (conversations_rpc.go)
