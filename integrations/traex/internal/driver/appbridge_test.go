@@ -326,3 +326,44 @@ func TestAppCrashSettlesOrphanedTurnsAndRestoresQuiet(t *testing.T) {
 		t.Fatal("turnTracker should be quiet after replacement turn completes")
 	}
 }
+
+func TestLateTurnRegistrationAfterAppCrashSettlesImmediately(t *testing.T) {
+	home := t.TempDir()
+	d, err := New(Config{
+		Home: home,
+		NewAppServer: func(ctx context.Context, events appserver.EventHandler, approval appserver.ApprovalHandler) (*apprun.Server, error) {
+			return startTestFakeApp(t, ctx, home, events, approval)
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	app1, err := d.ensureApp(context.Background())
+	if err != nil {
+		t.Fatalf("ensureApp 1: %v", err)
+	}
+
+	// Register a sentinel turn so waiting on it establishes happens-before
+	// completion of watchAppExit's crash flush without sleeping.
+	d.turns.register("turn-before-crash")
+	if err := app1.Close(); err != nil {
+		t.Fatalf("app1.Close: %v", err)
+	}
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer waitCancel()
+	if !d.turns.wait(waitCtx, "turn-before-crash") {
+		t.Fatal("sentinel turn did not settle on app-server exit")
+	}
+
+	// Simulate startTurn finishing its StartTurn RPC and calling register
+	// after the crash flush already ran for app1.
+	d.turns.register("turn-late-after-crash")
+	if !d.turns.quiet() {
+		t.Fatal("late turn registration for exited app-server wedged turnTracker.quiet() at false")
+	}
+	if !d.turns.wait(waitCtx, "turn-late-after-crash") {
+		t.Fatal("late turn registration for exited app-server did not settle immediately")
+	}
+}
