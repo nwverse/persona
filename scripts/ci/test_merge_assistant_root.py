@@ -285,6 +285,30 @@ class RepositoryTests(unittest.TestCase):
                 self.assertFalse(mark.exists(), "a hook of the PR ran")
                 self.assertIn("gained x.go", lines[0])
 
+    def test_global_gpgsign_does_not_break_non_ff_merge(self):
+        head = self.commit("server/internal/assistant/x.go", "package assistant\n")
+        self.git("checkout", "-q", "main")
+        (self.root / "docs").mkdir(exist_ok=True)
+        (self.root / "docs/later.md").write_text("x\n", encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--no-verify", "-m", "later")
+        new_main = self.sha("main")
+        cfg_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(cfg_dir.cleanup)
+        bad_gpg_cfg = Path(cfg_dir.name) / "gpg.gitconfig"
+        bad_gpg_cfg.write_text("[commit]\n\tgpgsign = true\n[merge]\n\tverifySignatures = true\n"
+                               "[gpg]\n\tprogram = /nonexistent/gpg-binary\n", encoding="utf-8")
+        seen = []
+
+        def run(tree, *_):
+            seen.append(True)
+            return 1, MERGE_FAIL
+
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(bad_gpg_cfg)}):
+            lines = m.check(self.root, new_main, head, runner=run, trusted=run, out=lambda s: None)
+        self.assertEqual(seen, [True], lines)
+        self.assertIn("gained x.go", lines[0])
+
     def test_counts_the_base_alone_for_a_failure_that_names_nothing(self):
         # The merge fails a rule with no count above the merge base's: the base's own ratchet counts the base by itself,
         # in the tree checked out at the base, and the base passes, so the PR's lowered list is refused.

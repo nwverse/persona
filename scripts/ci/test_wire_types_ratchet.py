@@ -4,12 +4,14 @@ The cases give the ratchet a counter of their own, so they need no Go; one case 
 throwaway tree when Go is on PATH, and one checks this checkout's committed baseline parses.
 """
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wire_types_ratchet as w
@@ -348,6 +350,70 @@ class MergeGateTests(unittest.TestCase):
         self.commit("docs")
         lines, notes = self.run_gate()
         self.assertEqual([], lines)
+        self.assertIn("not counted", notes[0])
+
+    def test_global_gpgsign_and_repo_hooks_do_not_break_non_ff_merge(self):
+        self.branch("typed-hooks")
+        mark = self.root / ".git" / "hook-ran"
+        hook = "#!/bin/sh\necho ran >> '{0}'\nexit 1\n".format(mark)
+        hooks_dir = self.root / "scripts/hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("post-merge", "pre-merge-commit", "commit-msg", "post-checkout"):
+            path = hooks_dir / name
+            path.write_text(hook, encoding="utf-8")
+            os.chmod(path, 0o755)
+        (self.root / "server/internal/proto/a.go").write_text(
+            "package proto\ntype SessionID string\ntype Session struct { MachineID string; Owner SessionID }\n",
+            encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "typed with hooks", "--no-verify")
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        (self.root / "README.md").write_text("main advanced\n", encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "main", "--no-verify")
+        new_main = self.git("rev-parse", "HEAD")
+        self.git("config", "core.hooksPath", "scripts/hooks")
+        bad_gpg_cfg = Path(self.dir.name) / "gpg.gitconfig"
+        bad_gpg_cfg.write_text("[commit]\n\tgpgsign = true\n[merge]\n\tverifySignatures = true\n"
+                               "[gpg]\n\tprogram = /nonexistent/gpg-binary\n", encoding="utf-8")
+        called = []
+        notes = []
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(bad_gpg_cfg)}):
+            lines = self.m.check(self.root, new_main, head,
+                                 counter=lambda server: called.append(True) or {"metrics": {}, "wide": {}},
+                                 out=notes.append)
+        self.assertEqual([], lines, notes)
+        self.assertEqual([True], called, notes)
+        self.assertFalse(mark.exists(), "a repository hook ran during the throwaway merge")
+
+    def test_detects_go_paths_with_spaces_and_non_ascii_names(self):
+        for name in ("with space.go", "na\u00efve.go"):
+            with self.subTest(name=name):
+                self.git("checkout", "-q", "-B", "special-go", self.base)
+                (self.root / "server/internal/proto" / name).write_text("package proto\n", encoding="utf-8")
+                self.commit("add " + name)
+                head = self.git("rev-parse", "HEAD")
+                called = []
+                notes = []
+                lines = self.m.check(self.root, self.base, head,
+                                     counter=lambda server: called.append((server / "internal/proto" / name).is_file()) or {"metrics": {}, "wide": {}},
+                                     out=notes.append)
+                self.assertEqual([], lines)
+                self.assertEqual([True], called, notes)
+        # A non-Go file with ".go " before a space must not be split into a bogus ".go" path.
+        self.git("checkout", "-q", "-B", "non-go-space", self.base)
+        (self.root / "docs").mkdir(exist_ok=True)
+        (self.root / "docs/fake.go note.txt").write_text("note\n", encoding="utf-8")
+        self.commit("add non-go file with space")
+        head = self.git("rev-parse", "HEAD")
+        called = []
+        notes = []
+        lines = self.m.check(self.root, self.base, head,
+                             counter=lambda server: called.append(True) or {"metrics": {}, "wide": {}},
+                             out=notes.append)
+        self.assertEqual([], lines)
+        self.assertEqual([], called, notes)
         self.assertIn("not counted", notes[0])
 
 

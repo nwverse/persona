@@ -1,4 +1,5 @@
 """Which PRs get the docs checks at merge time (#23256)."""
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -57,10 +58,11 @@ class MergeDocsChecksTests(unittest.TestCase):
         self.git("commit", "-qm", "docs")
         return self.git("rev-parse", "HEAD")
 
-    def run_gate(self, base, head):
+    def run_gate(self, base, head, extra_env=None):
+        env = dict(os.environ, **extra_env) if extra_env else None
         result = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/ci/merge_docs_checks.py"),
                                  "--root", str(self.repo), "--base", base, "--head", head],
-                                capture_output=True, encoding="utf-8", timeout=30)
+                                capture_output=True, encoding="utf-8", timeout=30, env=env)
         return result.returncode, result.stdout, result.stderr
 
     def assert_cli_verdict(self, markdown, code, message):
@@ -86,6 +88,59 @@ class MergeDocsChecksTests(unittest.TestCase):
                 code, _, stderr = self.run_gate(base_ref, head_ref)
                 self.assertEqual(2, code)
                 self.assertIn("merge docs checks: could not run", stderr)
+
+    def test_global_gpgsign_does_not_break_non_ff_merge(self):
+        self.write("docs/guide.md", "# Updated guide\n")
+        head = self.commit()
+        self.git("checkout", "-q", "main")
+        self.write("README.md", "# Main advanced\n")
+        new_main = self.commit()
+        cfg_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(cfg_dir.cleanup)
+        bad_gpg_cfg = Path(cfg_dir.name) / "gpg.gitconfig"
+        bad_gpg_cfg.write_text("[commit]\n\tgpgsign = true\n[merge]\n\tverifySignatures = true\n"
+                               "[gpg]\n\tprogram = /nonexistent/gpg-binary\n", encoding="utf-8")
+        code, stdout, stderr = self.run_gate(new_main, head, extra_env={"GIT_CONFIG_GLOBAL": str(bad_gpg_cfg)})
+        self.assertEqual(0, code, stdout + stderr)
+        self.assertIn("doc paths checked on the merge", stdout)
+
+    def test_runs_no_repo_hook_on_throwaway_merge(self):
+        mark = self.repo / ".git" / "hook-ran"
+        hook = "#!/bin/sh\necho ran >> '{0}'\nexit 1\n".format(mark)
+        for name in ("post-merge", "pre-merge-commit", "commit-msg", "post-checkout"):
+            path = self.repo / "scripts/hooks" / name
+            self.write("scripts/hooks/" + name, hook)
+            os.chmod(path, 0o755)
+        self.write("docs/guide.md", "# Updated guide\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "pr with hooks", "--no-verify")
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        self.write("README.md", "# Main advanced\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "main", "--no-verify")
+        new_main = self.git("rev-parse", "HEAD")
+        self.git("config", "core.hooksPath", "scripts/hooks")
+        code, stdout, stderr = self.run_gate(new_main, head)
+        self.assertEqual(0, code, stdout + stderr)
+        self.assertFalse(mark.exists(), "a repository hook ran during the throwaway merge")
+
+    def test_detects_doc_paths_with_spaces_and_non_ascii_names(self):
+        self.git("checkout", "-q", "main")
+        self.write("scripts/test/test_doc_paths.py",
+                   "from pathlib import Path\n"
+                   "for p in Path('docs').glob('*.md'):\n"
+                   "    if '(missing.md)' in p.read_text(encoding='utf-8'):\n"
+                   "        raise SystemExit('missing doc target: ' + p.name)\n")
+        base = self.commit()
+        for name in ("my guide.md", "na\u00efve.md"):
+            with self.subTest(name=name):
+                self.git("checkout", "-q", "-B", "doc-special", base)
+                self.write("docs/" + name, "# Doc\n[Missing](missing.md)\n")
+                head = self.commit()
+                code, stdout, stderr = self.run_gate(base, head)
+                self.assertEqual(1, code, stdout + stderr)
+                self.assertIn("missing doc target: " + name, stdout + stderr)
 
 
 if __name__ == "__main__":
