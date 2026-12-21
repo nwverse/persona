@@ -92,7 +92,11 @@ export function projectTouchedOnlyPlacement(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): TouchedOnlyPlacement {
-  if (!placements) return { shown: FILE_BROWSER_DEFAULTS[FILE_BROWSER_TOUCHED_ONLY] !== "hidden" };
+  if (!placements) {
+    // The cold-start default is hidden; the field stays a direct visibility comparison so the governance
+    // projection-gate extractor can map `shown` to the entry constant.
+    return { shown: FILE_BROWSER_DEFAULTS[FILE_BROWSER_TOUCHED_ONLY] !== "hidden" };
+  }
   const bucket = projectUIPlacements(
     placements.layout,
     placements.recommendation,
@@ -111,6 +115,7 @@ export function projectTouchedOnlyPlacement(
       visibility.set(entry.id, entry.binding?.hosts.includes("web") ? entry.visibility : "hidden");
     }
   }
+  // Fail closed: a missing entry reads as hidden (the typed default is hidden).
   return { shown: visibility.get(FILE_BROWSER_TOUCHED_ONLY) !== "hidden" };
 }
 

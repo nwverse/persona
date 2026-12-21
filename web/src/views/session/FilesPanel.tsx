@@ -493,6 +493,19 @@ export function FilesPanel({
     [publicPlacements, formFactor],
   );
   const copyPathVis = browserPlacement.visibility[FILE_BROWSER_COPY_PATH];
+  // The single projection-credited face of core/files.touched-only. It is authored in this scope so the AST gate
+  // binds the positive `touchedOnlyPlacement.shown` clause to projectTouchedOnlyPlacement, then handed to the
+  // shared find row. It must not be authored a second time in a header builder or overflow menu.
+  const touchedOnlyToggle = touchedOnlyPlacement.shown ? (
+    <IconButton
+      data-ui-placement={FILE_BROWSER_TOUCHED_ONLY}
+      icon="filter"
+      label={t("session-filespanel.touched_only")}
+      active={touchedOnly}
+      pressed={touchedOnly}
+      onClick={() => setTouchedOnly((v) => !v)}
+    />
+  ) : null;
   const gitVis = workspacePlacement.visibility[WORKSPACE_GIT];
   const newFolderItem: MenuItem | undefined = here_dir && hubHas(features, FILE_MKDIR_FEATURE) && newFolderVis !== "hidden"
     ? (
@@ -578,19 +591,6 @@ export function FilesPanel({
         { key: "hidden", label: t("session-filespanel.show_hidden"), checked: showHidden, onSelect: () => setShowHidden(!showHidden) },
       ],
     },
-    ...(touchedOnlyPlacement.shown ? {
-      [FILE_BROWSER_TOUCHED_ONLY]: {
-        key: "touched-only",
-        node: (
-          // projected core/files.touched-only filter; the positive projection gate credits this registered control
-          <IconButton data-ui-placement={FILE_BROWSER_TOUCHED_ONLY} icon="filter" label={t("session-filespanel.touched_only")} active={touchedOnly} pressed={touchedOnly} onClick={() => setTouchedOnly(!touchedOnly)} />
-        ),
-        menu: [
-          // overflow row for projected core/files.touched-only filter
-          { key: "touched-only", placementId: FILE_BROWSER_TOUCHED_ONLY, label: t("session-filespanel.touched_only"), checked: touchedOnly, onSelect: () => setTouchedOnly(!touchedOnly) },
-        ],
-      },
-    } : {}),
     ...(newFolderItem ? {
       [FILE_BROWSER_NEW_FOLDER]: {
         key: "new-folder",
@@ -647,10 +647,6 @@ export function FilesPanel({
       // projected core/files.hidden-files overflow row
       { key: "hidden", label: t("session-filespanel.show_hidden"), checked: showHidden, onSelect: () => setShowHidden(!showHidden) },
     ] : []),
-    ...(browserPlacement.visibility[FILE_BROWSER_TOUCHED_ONLY] === "more" ? [
-      // projected core/files.touched-only overflow row
-      { key: "touched-only", placementId: FILE_BROWSER_TOUCHED_ONLY, label: t("session-filespanel.touched_only"), checked: touchedOnly, onSelect: () => setTouchedOnly(!touchedOnly) },
-    ] : []),
     ...(canTerminal ? [
       // host-owned open terminal in folder shortcut
       { key: "terminal", label: t("files-nav.open_terminal"), icon: "terminal" as const, onSelect: () => void openTerminal(shown) },
@@ -705,6 +701,7 @@ export function FilesPanel({
     activePath: viewing?.path,
     showHidden,
     touchedOnly,
+    touchedOnlyToggle,
     activityByPath: sessionActivity,
     git,
     reloads,
@@ -970,6 +967,7 @@ function FilesBrowserContent({
   activePath,
   showHidden,
   touchedOnly,
+  touchedOnlyToggle,
   activityByPath,
   git,
   reloads,
@@ -1012,6 +1010,7 @@ function FilesBrowserContent({
   activePath?: string;
   showHidden: boolean;
   touchedOnly: boolean;
+  touchedOnlyToggle?: React.ReactNode;
   activityByPath: ReadonlyMap<string, FileActivity>;
   git: GitStatus | null;
   reloads: number;
@@ -1060,7 +1059,7 @@ function FilesBrowserContent({
         onForward={onForward}
         go={onGo}
       />
-      <FindField folder={fileName(shown) || shown} value={query} onChange={onQueryChange} />
+      <FindField folder={fileName(shown) || shown} value={query} onChange={onQueryChange} trailing={touchedOnlyToggle} />
       <div
         className="relative flex min-h-0 flex-1 flex-col"
         // files from the computer upload into the folder under the pointer (a folder row, else the one shown)
@@ -1226,7 +1225,7 @@ function PathBar({ shown, home, session, writable, stacked, history, onBack, onF
 }
 
 /** Finds names under the folder shown (⌘F / Ctrl+F while the panel has the focus). */
-function FindField({ folder, value, onChange }: { folder: string; value: string; onChange: (v: string) => void }) {
+function FindField({ folder, value, onChange, trailing }: { folder: string; value: string; onChange: (v: string) => void; trailing?: React.ReactNode }) {
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
@@ -1240,8 +1239,11 @@ function FindField({ folder, value, onChange }: { folder: string; value: string;
     return () => removeEventListener("keydown", key);
   }, []);
   return (
-    <div ref={box} className="shrink-0 border-b border-line px-2 py-1.5">
-      <SearchField value={value} onChange={onChange} placeholder={t("files-nav.find_in", { name: folder })} />
+    <div ref={box} className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1.5">
+      <div className="min-w-0 flex-1">
+        <SearchField value={value} onChange={onChange} placeholder={t("files-nav.find_in", { name: folder })} />
+      </div>
+      {trailing}
     </div>
   );
 }
