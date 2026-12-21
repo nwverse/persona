@@ -193,7 +193,7 @@ func (m *recordingModule) Hello(context.Context) assistantwire.Hello            
 func (m *recordingModule) OriginsOf(context.Context, string) []recordinghost.Origin { return nil }
 func (m *recordingModule) Notify(_ context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error) {
 	m.pushes = append(m.pushes, n)
-	return assistantwire.NotifyResult{}, nil
+	return assistantwire.NotifyResult{OK: true, Devices: new(1)}, nil
 }
 
 func (m *recordingModule) NoteCard(context.Context, string, assistantwire.Notification, assistantwire.NotifyResult) {

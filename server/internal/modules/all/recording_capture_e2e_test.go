@@ -139,7 +139,7 @@ func (h *captureE2EHost) Setting(context.Context, string, any) (bool, error) {
 }
 func (h *captureE2EHost) PutSetting(context.Context, string, any) error { return nil }
 func (h *captureE2EHost) Notify(context.Context, assistantwire.Notification) (assistantwire.NotifyResult, error) {
-	return assistantwire.NotifyResult{}, nil
+	return assistantwire.NotifyResult{OK: true, Devices: new(1)}, nil
 }
 func (h *captureE2EHost) NoteCard(context.Context, string, assistantwire.Notification, assistantwire.NotifyResult) {
 }
