@@ -266,7 +266,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			s.Status = proto.StatusIdle
 		}
 		n.mu.Unlock()
-		if onList[id] { // its pane is on Claude's agents list: shown in its tab, picked from in its terminal (claudebg.go)
+		// Seed before runtime controls: a nil native row implies full terminal access, including keys.
+		if h := n.hosts.Get(pane.Kind); h != nil && !drivesScreen(h) {
+			s.Capabilities = &proto.SessionCapabilities{
+				Read: true, Send: !onList[id], Terminal: false, Modes: proto.CanModes(false), Model: proto.Bool(false),
+				Rewind: proto.Bool(false), RewindCode: proto.Bool(false),
+			}
+		} else if onList[id] { // its pane is on Claude's agents list: shown in its tab, picked from in its terminal (claudebg.go)
 			s.Capabilities, s.ReadOnlyReason = &proto.SessionCapabilities{Read: true, Terminal: true}, claudeAgentsList
 		}
 		if s.Status == proto.StatusBlocked { // only while it still waits (not once the phone drives it)
@@ -742,9 +748,17 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	n.forgetDialogs(livePanes) // after every row that reads a pane's dialog, the tmux claudes' too
 	n.forgetAgyQueues(liveBusyAgy)
 	n.agyHerdrTitles.Prune(liveAgyPanes)
-	for _, s := range n.codexSessionsIn(seen, pass) {
-		out = append(out, s)
+	if pass != nil && len(pass.runtimes) > 0 {
+		pass.runtimeRows = make(map[string]*proto.Session, len(pass.runtimes))
+		for i := from; i < j; i++ {
+			pass.runtimeRows[out[i].SessionID] = &out[i]
+		}
 	}
+	codexRows := n.codexSessionsIn(seen, pass)
+	if pass != nil {
+		pass.runtimeRows = nil
+	}
+	out = append(out, codexRows...)
 	for _, s := range n.codexAssistantsAtRestIn(seen, pass) {
 		out = append(out, s)
 		seen[s.SessionID] = true
@@ -1428,8 +1442,11 @@ func (n *Node) listBlockedIn(sid, cwd string, pass *codexListPass) bool {
 func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 	id := s.SessionID
 	owner, ownerThread, ownerErr := n.codexOwner(id)
-	if ownerErr == nil && ownerThread.model != "" {
-		s.Model = ownerThread.model
+	if ownerErr == nil {
+		ownerThread.checklist.apply(s, rollout.codexPlanAt)
+		if ownerThread.model != "" {
+			s.Model = ownerThread.model
+		}
 	}
 	n.codexRewindRow(id, s)
 	// Send now reconciles through a ready app-server route (steer + queue removal, #21867).
