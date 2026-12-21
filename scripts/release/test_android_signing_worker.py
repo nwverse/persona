@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import traceback
 import unittest
@@ -256,6 +257,27 @@ class SigningWorkerTests(unittest.TestCase):
             tool_path.chmod(0o755)
         rc_config = dict(self.config, sdk_dir=str(rc_sdk))
         self.assertEqual(Path(worker.sdk_tool(rc_config, "apksigner")).parent.name, "36.0.0-rc10")
+
+    def test_three_file_signing_host_deployment_imports_without_repo_siblings(self):
+        deploy_dir = self.root / "signing-host"
+        deploy_dir.mkdir()
+        release_dir = Path(worker.__file__).resolve().parent
+        for filename in ("publish_android_apk.py", "android_signing_worker.py", "android_apk_atomic.py"):
+            shutil.copyfile(release_dir / filename, deploy_dir / filename)
+        sdk = self.root / "isolated-sdk"
+        for version in ("36.0.0-rc1", "36.0.0", "VanillaIceCream"):
+            tool_path = sdk / "build-tools" / version / "apksigner"
+            tool_path.parent.mkdir(parents=True, exist_ok=True)
+            tool_path.write_text("#!/bin/sh\n")
+            tool_path.chmod(0o755)
+        probe = (
+            "import pathlib, sys; "
+            f"sys.path.insert(0, {str(deploy_dir)!r}); "
+            "import android_signing_worker as w; "
+            f"print(pathlib.Path(w.sdk_tool({{'sdk_dir': {str(sdk)!r}}}, 'apksigner')).parent.name)"
+        )
+        output = subprocess.check_output([sys.executable, "-I", "-c", probe], text=True).strip()
+        self.assertEqual(output, "36.0.0")
 
 
 if __name__ == "__main__":

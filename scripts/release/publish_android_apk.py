@@ -13,7 +13,6 @@ import tarfile
 import tempfile
 
 from android_apk_atomic import digest_file, validate_release
-from check_android_shrink import _build_tools_version_key
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -26,6 +25,17 @@ def command_argv(value):
     if not isinstance(command, list) or not command or any(not isinstance(arg, str) or not arg for arg in command):
         raise argparse.ArgumentTypeError("SSH command must be a nonempty JSON argv array")
     return command
+
+
+def _build_tools_version_key(name):
+    def tokens(text):
+        return tuple((1, int(part)) if part.isdigit() else (0, part) for part in re.findall(r"\d+|\D+", text))
+
+    core, sep, prerelease = name.partition("-")
+    parts = core.split(".")
+    if parts and all(part.isdigit() for part in parts):
+        return (1, tuple(int(part) for part in parts), 0 if sep else 1, tokens(prerelease))
+    return (0, (), 0, tokens(name))
 
 
 def find_sdk_tool(sdk, name):
