@@ -170,10 +170,7 @@ func matchLeadingContextBlock(s string, pos int) (contextBlock, int, bool) {
 		return contextBlock{}, pos, false
 	}
 	afterName := pos + 1 + len(name)
-	if afterName >= len(s) {
-		return contextBlock{}, pos, false
-	}
-	if s[afterName] != '>' && s[afterName] != ' ' && s[afterName] != '\t' && s[afterName] != '\r' && s[afterName] != '\n' {
+	if !isTagNameBoundary(s, afterName) {
 		return contextBlock{}, pos, false
 	}
 	openEnd := strings.IndexByte(s[afterName:], '>')
@@ -200,8 +197,16 @@ func matchLeadingContextBlock(s string, pos int) (contextBlock, int, bool) {
 		}
 		nextCloseAt := i + nextClose
 		if nextOpen >= 0 && nextOpen < nextCloseAt {
-			depth++
-			i = nextOpen + len(openTag)
+			nestedAfter := nextOpen + len(openTag)
+			nestedEndRel := strings.IndexByte(s[nestedAfter:], '>')
+			if nestedEndRel < 0 {
+				return contextBlock{}, pos, false
+			}
+			nestedEnd := nestedAfter + nestedEndRel
+			if !strings.HasSuffix(s[nestedAfter:nestedEnd], "/") {
+				depth++
+			}
+			i = nestedEnd + 1
 			continue
 		}
 		depth--
@@ -213,20 +218,35 @@ func matchLeadingContextBlock(s string, pos int) (contextBlock, int, bool) {
 	return contextBlock{}, pos, false
 }
 
-// indexAtWordBoundary returns the index of openTag in s at or after from when
-// it is a real opening tag (followed by > or whitespace), or -1.
-func indexAtWordBoundary(s string, from int, openTag string) int {
-	idx := strings.Index(s[from:], openTag)
-	if idx < 0 {
-		return -1
+// isTagNameBoundary reports whether s[after] terminates a tag name: whitespace,
+// '>', or a compact self-closing "/>".
+func isTagNameBoundary(s string, after int) bool {
+	if after >= len(s) {
+		return false
 	}
-	at := from + idx
-	after := at + len(openTag)
-	if after < len(s) {
-		switch s[after] {
-		case '>', ' ', '\t', '\r', '\n':
+	switch s[after] {
+	case '>', ' ', '\t', '\r', '\n':
+		return true
+	case '/':
+		return after+1 < len(s) && s[after+1] == '>'
+	}
+	return false
+}
+
+// indexAtWordBoundary returns the index of the first real openTag in s at or
+// after from (followed by a tag name boundary), or -1.
+func indexAtWordBoundary(s string, from int, openTag string) int {
+	for cur := from; cur < len(s); {
+		idx := strings.Index(s[cur:], openTag)
+		if idx < 0 {
+			return -1
+		}
+		at := cur + idx
+		after := at + len(openTag)
+		if isTagNameBoundary(s, after) {
 			return at
 		}
+		cur = after
 	}
 	return -1
 }
