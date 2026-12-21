@@ -39,7 +39,9 @@ export interface CookieSiteNow {
 const SAME = { strict: "Strict", lax: "Lax", none: "None", no_restriction: "None" } as const;
 
 function sameSite(v: unknown): Cookie["same_site"] {
-  return typeof v === "string" ? SAME[v.toLowerCase() as keyof typeof SAME] : undefined;
+  if (typeof v !== "string") return undefined;
+  const key = v.toLowerCase();
+  return Object.hasOwn(SAME, key) ? SAME[key as keyof typeof SAME] : undefined;
 }
 
 /** Netscape cookies.txt: tab-separated domain, include-subdomains, path, secure, expires, name, value. */
@@ -65,7 +67,7 @@ function netscape(text: string): ParsedCookies {
       domain: f[0],
       path: f[2] || "/",
       secure: f[3].toUpperCase() === "TRUE",
-      expires: exp > 0 ? exp : undefined,
+      expires: Number.isFinite(exp) && exp > 0 ? exp : undefined,
       http_only: httpOnly,
       host_only: !sub && !f[0].startsWith("."),
     });
@@ -86,6 +88,10 @@ function json(text: string): ParsedCookies {
   const cookies: Cookie[] = [];
   let bad = 0;
   for (const raw of list) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      bad++;
+      continue;
+    }
     const c = raw as Record<string, unknown>;
     const name = typeof c.name === "string" ? c.name : "";
     const domain = typeof c.domain === "string" ? c.domain : typeof c.host === "string" ? c.host : "";
@@ -99,7 +105,7 @@ function json(text: string): ParsedCookies {
       value: c.value,
       domain,
       path: typeof c.path === "string" ? c.path : "/",
-      expires: c.session === true || !(exp > 0) ? undefined : Math.floor(exp > 1e11 ? exp / 1000 : exp), // milliseconds in some exports
+      expires: c.session === true || !Number.isFinite(exp) || !(exp > 0) ? undefined : Math.floor(exp > 1e11 ? exp / 1000 : exp), // milliseconds in some exports
       secure: c.secure === true,
       http_only: c.httpOnly === true || c.http_only === true,
       same_site: sameSite(c.sameSite ?? c.same_site),
