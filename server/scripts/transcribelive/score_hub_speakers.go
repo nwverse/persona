@@ -129,11 +129,20 @@ func scoreHubSpeakers(script []line, final []hubSentence, detail []byte) (*hubSp
 		speaker string
 		unsure  bool
 	}
-	labels := map[string]label{}
+	labels := map[string][]label{}
 	key := func(start, end float64, text string) string { return fmt.Sprintf("%.3f|%.3f|%s", start, end, text) }
 	for _, sg := range d.Detail.Segments {
 		if sg.Source == "hub" {
-			labels[key(sg.Start, sg.End, sg.Text)] = label{sg.Speaker, sg.SpeakerUnsure}
+			k := key(sg.Start, sg.End, sg.Text)
+			labels[k] = append(labels[k], label{sg.Speaker, sg.SpeakerUnsure})
+		}
+	}
+	finalLabels := make([]label, len(final))
+	for i, h := range final {
+		k := key(h.Start, h.End, h.Text)
+		if q := labels[k]; len(q) > 0 {
+			finalLabels[i] = q[0]
+			labels[k] = q[1:]
 		}
 	}
 	var all, sub labelTally
@@ -150,7 +159,7 @@ func scoreHubSpeakers(script []line, final []hubSentence, detail []byte) (*hubSp
 		trueStart, trueEnd := script[g.ScriptIdx[0]].Start, script[g.ScriptIdx[len(g.ScriptIdx)-1]].End
 		for _, hi := range g.HubIdx {
 			h := final[hi]
-			l := labels[key(h.Start, h.End, h.Text)]
+			l := finalLabels[hi]
 			outcome := outcomeSure
 			switch {
 			case l.speaker == "":
