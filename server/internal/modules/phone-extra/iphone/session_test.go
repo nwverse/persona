@@ -294,6 +294,52 @@ func TestReadOnlyRetriedOnceAfterDrop(t *testing.T) {
 	}
 }
 
+func TestReadOnlyReconnectsAfterBridgeDisconnectedAnswer(t *testing.T) {
+	m, p := testManager(t, Record{Address: "192.0.2.5"})
+	var firstLink *fakeLink
+	p.handler = func(l *fakeLink, r request) {
+		if firstLink == nil {
+			firstLink = l
+		}
+		if l == firstLink {
+			// The real bridge writes the disconnected JSON error reply before closing stdout;
+			// even if the link is still open when call() receives the reply, the retry must
+			// close this link, wait it down, and reconnect on a new link rather than reusing it.
+			l.fail(r, bridgeDisconnected)
+			return
+		}
+		l.answer(r, `{"png":"ok"}`)
+	}
+	res, err := call(t, m, "screenshot", time.Second)
+	if err != nil || string(res) != `{"png":"ok"}` {
+		t.Fatalf("Call = %s, %v; want reconnect and success", res, err)
+	}
+	if p.dialCount() != 2 {
+		t.Fatalf("dials = %d, want 2 (must reconnect after bridgeDisconnected)", p.dialCount())
+	}
+
+	// A mutating op that gets bridgeDisconnected must also close the dead link immediately
+	// so the next call reconnects instead of hitting the same broken link.
+	secondLink := p.lastLink()
+	p.handler = func(l *fakeLink, r request) {
+		if l == secondLink {
+			l.fail(r, bridgeDisconnected)
+			return
+		}
+		l.answer(r, `{"ok":true}`)
+	}
+	if _, err := call(t, m, "tap", time.Second); Code(err) != CodeUncertain {
+		t.Fatalf("tap after bridgeDisconnected: want uncertain, got %v", err)
+	}
+	res, err = call(t, m, "device_info", time.Second)
+	if err != nil || string(res) != `{"ok":true}` {
+		t.Fatalf("next call after tap bridgeDisconnected = %s, %v", res, err)
+	}
+	if p.dialCount() != 3 {
+		t.Fatalf("dials = %d, want 3 (tap's bridgeDisconnected must tear down the link)", p.dialCount())
+	}
+}
+
 func TestDeadlineAfterSendIsUncertainForInputOnly(t *testing.T) {
 	m, p := testManager(t, Record{Address: "192.0.2.5"})
 	// The link first: a call's 100 ms below is for its answer, not for bringing a link up, which under a full parallel
@@ -1102,4 +1148,184 @@ func TestDrainAnswersReturnsOnClosedChannel(t *testing.T) {
 	if len(ch) != 0 {
 		t.Fatalf("remaining buffered answers = %d, want 0", len(ch))
 	}
+}
+
+func waitWithin(t *testing.T, timeout time.Duration, desc string, ok func() bool) {
+	t.Helper()
+	if ok() {
+		return
+	}
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-tick.C:
+			if ok() {
+				return
+			}
+		case <-timer.C:
+			t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+		}
+	}
+}
+
+func TestStopWakesBackoffAndCancelsConnecting(t *testing.T) {
+	t.Run("SetAddress wakes long backoff immediately and dials new address", func(t *testing.T) {
+		m, p := testManager(t, Record{Address: "192.0.2.5:49152"})
+		backoffMin = 30 * time.Second
+		backoffMax = 30 * time.Second
+		minGap = 10 * time.Second
+
+		origDial := p.dial
+		m.dial = func(ctx context.Context, rec Record, path string, ep Endpoint) (Link, json.RawMessage, error) {
+			if ep.Host != "192.0.2.6" {
+				return nil, nil, &Error{Code: CodeUnreachable, Message: "old address unreachable"}
+			}
+			return origDial(ctx, rec, path, ep)
+		}
+
+		if err := m.Connect(testUDID); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, func() bool {
+			d := m.Devices(context.Background())
+			return len(d) == 1 && d[0].State == StateBackoff
+		})
+
+		if err := m.SetAddress(testUDID, "192.0.2.6:49152"); err != nil {
+			t.Fatal(err)
+		}
+		waitWithin(t, 500*time.Millisecond, "SetAddress to wake backoff and connect to 192.0.2.6", func() bool {
+			d := m.Devices(context.Background())
+			return len(d) == 1 && d[0].State == StateConnected && d[0].Address == "192.0.2.6" && d[0].Port == 49152
+		})
+	})
+
+	t.Run("Forget stops backed-off supervisor immediately", func(t *testing.T) {
+		m, p := testManager(t, Record{Address: "192.0.2.5:49152"})
+		backoffMin = 30 * time.Second
+		backoffMax = 30 * time.Second
+		minGap = 10 * time.Second
+
+		p.mu.Lock()
+		p.dialErr = &Error{Code: CodeUnreachable, Message: "unreachable"}
+		p.mu.Unlock()
+
+		if err := m.Connect(testUDID); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, func() bool {
+			d := m.Devices(context.Background())
+			return len(d) == 1 && d[0].State == StateBackoff
+		})
+
+		s := m.session(testUDID)
+		if err := m.Forget(testUDID); err != nil {
+			t.Fatal(err)
+		}
+		waitWithin(t, 500*time.Millisecond, "Forget to stop backed-off supervisor", func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return !s.running && s.state == StateIdle
+		})
+	})
+
+	t.Run("SetAddress cancels in-flight stuck dial and connects to new address", func(t *testing.T) {
+		m, p := testManager(t, Record{Address: "192.0.2.5:49152"})
+		backoffMin = 30 * time.Second
+		backoffMax = 30 * time.Second
+
+		oldEntered := make(chan struct{})
+		oldCanceled := make(chan struct{})
+		var oldOnce sync.Once
+		origDial := p.dial
+		m.dial = func(ctx context.Context, rec Record, path string, ep Endpoint) (Link, json.RawMessage, error) {
+			if ep.Host == "192.0.2.5" {
+				oldOnce.Do(func() { close(oldEntered) })
+				<-ctx.Done()
+				close(oldCanceled)
+				return nil, nil, ctx.Err()
+			}
+			return origDial(ctx, rec, path, ep)
+		}
+
+		if err := m.Connect(testUDID); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-oldEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("initial dial did not start")
+		}
+
+		if err := m.SetAddress(testUDID, "192.0.2.6:49152"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-oldCanceled:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("SetAddress did not cancel in-flight dial to old address")
+		}
+		waitWithin(t, 500*time.Millisecond, "SetAddress to connect to 192.0.2.6 after canceling old dial", func() bool {
+			d := m.Devices(context.Background())
+			return len(d) == 1 && d[0].State == StateConnected && d[0].Address == "192.0.2.6" && d[0].Port == 49152
+		})
+	})
+
+	t.Run("Forget while dial completes closes stale link and stops supervisor", func(t *testing.T) {
+		m, p := testManager(t, Record{Address: "192.0.2.5:49152"})
+		backoffMin = 30 * time.Second
+		backoffMax = 30 * time.Second
+
+		dialEntered := make(chan struct{})
+		releaseDial := make(chan struct{})
+		var (
+			dialOnce  sync.Once
+			staleLink *fakeLink
+			linkMu    sync.Mutex
+		)
+		m.dial = func(ctx context.Context, rec Record, path string, ep Endpoint) (Link, json.RawMessage, error) {
+			dialOnce.Do(func() { close(dialEntered) })
+			<-releaseDial
+			// Simulate a dial that finished right before noticing cancellation.
+			l := &fakeLink{ep: ep, lines: make(chan []byte, 8), phone: p}
+			linkMu.Lock()
+			staleLink = l
+			linkMu.Unlock()
+			return l, json.RawMessage(`{"name":"Test Phone"}`), nil
+		}
+
+		if err := m.Connect(testUDID); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-dialEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("initial dial did not start")
+		}
+
+		s := m.session(testUDID)
+		if err := m.Forget(testUDID); err != nil {
+			t.Fatal(err)
+		}
+		close(releaseDial)
+
+		waitWithin(t, 500*time.Millisecond, "Forget to close just-completed link and stop supervisor", func() bool {
+			s.mu.Lock()
+			stopped := !s.running && s.state == StateIdle && s.cur == nil
+			s.mu.Unlock()
+			linkMu.Lock()
+			l := staleLink
+			linkMu.Unlock()
+			if !stopped || l == nil {
+				return false
+			}
+			l.mu.Lock()
+			closed := l.closed
+			l.mu.Unlock()
+			return closed
+		})
+	})
 }
