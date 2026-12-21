@@ -363,3 +363,243 @@ func TestAllThinkingRetryOnChatCompletions(t *testing.T) {
 		t.Fatalf("retry reasoning_effort = %v, want none", requests[1]["reasoning_effort"])
 	}
 }
+
+// scripted serves each request with answer's status and body and records what was sent.
+func scripted(t *testing.T, answer func(body map[string]any) (int, string)) (url string, sent func() []map[string]any) {
+	t.Helper()
+	var mu sync.Mutex
+	var requests []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		requests = append(requests, body)
+		mu.Unlock()
+		status, payload := answer(body)
+		w.WriteHeader(status)
+		_, _ = fmt.Fprint(w, payload)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() []map[string]any {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]map[string]any(nil), requests...)
+	}
+}
+
+const (
+	refusedNone   = `{"type":"error","error":{"type":"invalid_request_error","message":"Unsupported value: 'none' is not supported with the 'acme-model' model. Supported values are: 'low', 'medium', 'high'."}}`
+	refusedLow    = `{"type":"error","error":{"type":"invalid_request_error","message":"output_config.effort 'low' is invalid"}}`
+	answeredOK    = `{"type":"message","content":[{"type":"text","text":"{\"ok\":true}"}],"stop_reason":"end_turn"}`
+	chatThinks    = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+	chatAnswersOK = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"ok\\\":true}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+)
+
+func thoughtThrough(body map[string]any) string {
+	return fmt.Sprintf(`{"type":"message","content":[{"type":"thinking","thinking":"thinking"}],"stop_reason":"max_tokens","usage":{"output_tokens":%d}}`, int(body["max_tokens"].(float64))+1)
+}
+
+// The retry's thinking-off is a guess. An upstream that answers the caller's own request (once it has room) but
+// refuses the guess, in words no classifier knows or with a status it does not read, must still get that request:
+// such a call worked before the guess existed and must not end in an HTTP error now.
+func TestRefusedThinkingOffGuessFallsBackToCallerSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, api string
+		refuse    func(body map[string]any) (int, string, bool)
+		want      int // requests
+	}{
+		{"messages 422 validation error", "messages", func(b map[string]any) (int, string, bool) {
+			return 422, `{"detail":[{"loc":["body","thinking","type"],"msg":"Input should be 'enabled'","type":"literal_error"}]}`, b["thinking"] != nil
+		}, 3},
+		{"messages 400 in unknown words", "messages", func(b map[string]any) (int, string, bool) {
+			return 400, `{"type":"error","error":{"type":"invalid_request_error","message":"bad request: invalid parameter"}}`, b["thinking"] != nil
+		}, 3},
+		{"chat relay 400 without param", "chat", func(b map[string]any) (int, string, bool) {
+			return 400, refusedNone, b["reasoning_effort"] == "none"
+		}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url, sent := scripted(t, func(b map[string]any) (int, string) {
+				if status, payload, refused := tc.refuse(b); refused {
+					return status, payload
+				}
+				if tc.api == "chat" {
+					if b["max_tokens"].(float64) <= 300 {
+						return 200, chatThinks
+					}
+					return 200, chatAnswersOK
+				}
+				if b["max_tokens"].(float64) <= 300 {
+					return 200, thoughtThrough(b)
+				}
+				return 200, answeredOK
+			})
+			var out struct{ OK bool }
+			if err := New(Config{API: tc.api, BaseURL: url, APIKey: "k", Model: "acme/guess"}).JSONMax(context.Background(), "sys", "x", 300, &out); err != nil || !out.OK {
+				t.Fatalf("JSONMax = %v (out %+v), want the answer the caller's own request gets", err, out)
+			}
+			if got := sent(); len(got) != tc.want {
+				t.Fatalf("requests = %d, want %d: %v", len(got), tc.want, got)
+			}
+		})
+	}
+}
+
+// A refusal about the conversation itself (here a prompt too long) is not about the guess: no further call.
+func TestRefusedThinkingOffGuessKeepsConversationErrors(t *testing.T) {
+	url, sent := scripted(t, func(b map[string]any) (int, string) {
+		if b["thinking"] != nil {
+			return 400, `{"type":"error","error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"prompt is too long"}}`
+		}
+		return 200, thoughtThrough(b)
+	})
+	var out struct{ OK bool }
+	err := New(Config{API: "messages", BaseURL: url, APIKey: "k", Model: "acme/guess"}).JSONMax(context.Background(), "sys", "x", 300, &out)
+	if !IsContextTooLong(err) || len(sent()) != 2 {
+		t.Fatalf("err = %v after %d requests, want the context error after 2", err, len(sent()))
+	}
+}
+
+// Every bound holds when the guess is refused and the caller's request still runs out of room: three Chat calls.
+func TestRefusedThinkingOffGuessStaysBounded(t *testing.T) {
+	url, sent := scripted(t, func(b map[string]any) (int, string) {
+		if b["thinking"] != nil {
+			return 400, `{"type":"error","error":{"type":"invalid_request_error","message":"bad request: invalid parameter"}}`
+		}
+		return 200, thoughtThrough(b)
+	})
+	var out struct{ OK bool }
+	err := New(Config{API: "messages", BaseURL: url, APIKey: "k", Model: "acme/guess"}).JSONMax(context.Background(), "sys", "x", 300, &out)
+	got := sent()
+	if !errors.Is(err, ErrTruncated) || len(got) != 3 || got[2]["thinking"] != nil || got[2]["max_tokens"] != float64(600) {
+		t.Fatalf("err = %v, requests %v; want ErrTruncated after 3 with the caller's settings and 600 last", err, got)
+	}
+}
+
+func TestChatRelayRefusalOfNoneWithoutParam(t *testing.T) {
+	if !ChatRejectsNoEffortValue([]byte(refusedNone)) {
+		t.Fatal("relay refusal naming none and supported levels was not recognized")
+	}
+	for _, body := range []string{
+		`{"error":{"message":"Unsupported value: 'none' is not supported with this model."}}`,
+		`{"error":{"message":"Unsupported value: 'low' is not supported. Supported values are: 'medium', 'high'."}}`,
+		`{"error":{"param":"temperature","message":"Unsupported value: 'none'. Supported values are: 'low'."}}`,
+	} {
+		if ChatRejectsNoEffortValue([]byte(body)) {
+			t.Errorf("recognized %s", body)
+		}
+	}
+}
+
+// Responses keeps a catalog that says the model takes no level even after a reply thought through its budget.
+func TestResponsesKeepsNoEffortCatalog(t *testing.T) {
+	url, sent := scripted(t, func(b map[string]any) (int, string) {
+		return 200, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n"
+	})
+	c := New(Config{API: "responses", BaseURL: url, APIKey: "k", Model: "acme/no-level", ModelNoEffort: true})
+	if _, _, err := c.respond(context.Background(), c.http, "k", Request{Messages: []Message{{Role: RoleUser, Content: "x"}},
+		DisableThinking: true, thoughtThrough: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := sent(); len(got) != 1 || got[0]["reasoning"] != nil {
+		t.Fatalf("requests = %v, want one without reasoning", got)
+	}
+}
+
+// One Messages request makes at most three attempts in either rejection order, never repeating a refused one. With a
+// system cache mark to drop, a refused off goes without thinking controls; the next call starts at the cached low.
+func TestMessagesAttemptsAtMostThree(t *testing.T) {
+	for _, cacheFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cache mark refused first=%t", cacheFirst), func(t *testing.T) {
+			url, sent := scripted(t, func(b map[string]any) (int, string) {
+				oc, _ := b["output_config"].(map[string]any)
+				marked := b["system"] != nil && fmt.Sprint(b["system"]) != "sys"
+				switch {
+				case marked && (cacheFirst || b["thinking"] == nil):
+					return 400, `{"error":{"message":"Unknown field: cache_control"}}`
+				case b["thinking"] != nil:
+					return 400, refusedNone
+				case oc["effort"] == "low":
+					return 400, refusedLow
+				}
+				return 200, answeredOK
+			})
+			c := New(Config{API: "messages", BaseURL: url, APIKey: "k", Model: "acme/three", ModelEfforts: []string{"low", "high"}})
+			req := Request{System: "sys", CacheSystem: true, Messages: []Message{{Role: RoleUser, Content: "x"}}, MaxTokens: 64, DisableThinking: true}
+			reply, err := c.Chat(context.Background(), req)
+			got := sent()
+			if err != nil || reply.Text == "" || len(got) != 3 {
+				t.Fatalf("reply %+v, err %v after %d requests, want an answer after 3: %v", reply, err, len(got), got)
+			}
+			for i := 1; i < len(got); i++ {
+				if fmt.Sprint(got[i]) == fmt.Sprint(got[i-1]) {
+					t.Fatalf("request %d repeated the refused one: %v", i+1, got[i])
+				}
+			}
+			if _, err := c.Chat(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			if later := sent()[3:]; len(later) != 2 || fmt.Sprint(later[0]["output_config"]) != "map[effort:low]" || later[0]["system"] != "sys" {
+				t.Fatalf("second call = %v, want low without the cache mark, then without thinking controls", later)
+			}
+		})
+	}
+}
+
+// A refused off, a refused fallback level and the all-thinking retry together stay bounded: four requests.
+func TestOffFallbackAndAllThinkingRetryBounded(t *testing.T) {
+	url, sent := scripted(t, func(b map[string]any) (int, string) {
+		oc, _ := b["output_config"].(map[string]any)
+		switch {
+		case b["thinking"] != nil:
+			return 400, refusedNone
+		case oc["effort"] == "low":
+			return 400, refusedLow
+		}
+		return 200, thoughtThrough(b)
+	})
+	var out struct{ OK bool }
+	err := New(Config{API: "messages", BaseURL: url, APIKey: "k", Model: "acme/bounded", ReasoningEffort: "high", ModelEfforts: []string{"low", "high"}}).
+		JSONMax(context.Background(), "sys", "x", 300, &out)
+	if !errors.Is(err, ErrTruncated) || len(sent()) != 4 {
+		t.Fatalf("err = %v after %d requests, want ErrTruncated after 4", err, len(sent()))
+	}
+}
+
+// A level the gateway already refused is never the fallback for a refused off, and off sent as that level alone (a
+// model that cannot turn thinking off) is remembered as that level too, so the next call does not send it again.
+func TestRefusedLevelsAreNotResent(t *testing.T) {
+	t.Run("fallback already refused", func(t *testing.T) {
+		url, sent := scripted(t, func(b map[string]any) (int, string) {
+			if b["thinking"] != nil {
+				return 400, refusedNone
+			}
+			return 200, answeredOK
+		})
+		RememberMessagesEffortRejection(url, "k", "acme/refused-low", "", "low", false)
+		c := New(Config{API: "messages", BaseURL: url, APIKey: "k", Model: "acme/refused-low", ModelEfforts: []string{"low", "high"}})
+		if _, err := c.Chat(context.Background(), Request{Messages: []Message{{Role: RoleUser, Content: "x"}}, MaxTokens: 64, DisableThinking: true}); err != nil {
+			t.Fatal(err)
+		}
+		if got := sent(); len(got) != 2 || got[1]["output_config"] != nil || got[1]["thinking"] != nil {
+			t.Fatalf("requests = %v, want thinking.disabled then none", got)
+		}
+	})
+	t.Run("off sent as a level", func(t *testing.T) {
+		url, sent := scripted(t, func(b map[string]any) (int, string) {
+			if oc, _ := b["output_config"].(map[string]any); oc["effort"] == "low" {
+				return 400, refusedLow
+			}
+			return 200, answeredOK
+		})
+		c := New(Config{API: "messages", BaseURL: url, APIKey: "k", Model: "claude-opus-5-5", ModelEfforts: []string{"low", "high"}})
+		for range 2 {
+			if _, err := c.Chat(context.Background(), Request{Messages: []Message{{Role: RoleUser, Content: "x"}}, MaxTokens: 64, DisableThinking: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := sent(); len(got) != 3 {
+			t.Fatalf("requests = %d, want 3 (low refused, none, then none from the cache): %v", len(got), got)
+		}
+	})
+}

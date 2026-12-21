@@ -288,7 +288,9 @@ type Request struct {
 	lowEffortRetry  bool
 	filteredEffort  bool
 	// thoughtThrough: an earlier attempt of this call spent its whole budget on thinking with no answer, so a catalog
-	// that says the model takes no thinking level (ModelNoEffort) is wrong about it and thinking-off is sent anyway.
+	// that says the model takes no thinking level (ModelNoEffort) is wrong about it and thinking-off is sent anyway
+	// on Messages and Chat Completions. Responses keeps the catalog: its cut-off replies end as errors, not as text
+	// to retry, and its whole-field refusal of reasoning would need a classifier of its own.
 	thoughtThrough bool
 	// Temperature optionally overrides sampling temperature when non-nil and finite. Nil omits the field
 	// for full backwards compatibility; Anthropic Messages and OpenAI Responses also omit it whenever
@@ -719,6 +721,7 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 	if temp, ok := validTemperatureInRange(r.Temperature, 0.0, 1.0); ok && !(droppedEffort && effort != "") && messagesAllowsTemperature(bodyMap, effective, c.cfg.Model) {
 		bodyMap["temperature"] = temp
 	}
+	_, cacheMarked := bodyMap["system"].([]map[string]any)
 	for {
 		body, _ := json.Marshal(bodyMap)
 		req, err := http.NewRequestWithContext(ctx, "POST", apiEndpoint(c.cfg.BaseURL, "messages"), bytes.NewReader(body))
@@ -745,8 +748,11 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 			resp.Body.Close()
 			_, hasThinking := bodyMap["thinking"]
 			_, hasOutputConfig := bodyMap["output_config"]
-			// Each retry removes one option still present in the body, in either rejection order.
-			badRequest := readErr == nil && resp.StatusCode == http.StatusBadRequest && !HasRecognizedErrorCode(raw)
+			// A request makes at most three attempts, in either rejection order: each refusal drops one option (the
+			// system prompt's cache mark, or the thinking controls). A refused thinking-off is narrowed to the lowest
+			// declared level first only when there is no cache mark to drop, which keeps the same bound.
+			badRequest := readErr == nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) &&
+				!HasRecognizedErrorCode(raw)
 			if _, marked := bodyMap["system"].([]map[string]any); badRequest && marked && messagesRejectsCacheSystem(raw) {
 				systemCacheRejections.rememberMessagesEffortRejection(cacheKey, "cache_control", true)
 				bodyMap["system"] = r.System
@@ -755,12 +761,17 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 			if badRequest && !droppedEffort && (hasThinking || hasOutputConfig) {
 				if rejected, fieldOnly := MessagesRejectsEffort(raw); rejected {
 					RememberMessagesEffortRejection(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort, fieldOnly)
+					// Off sent as a level alone (a model that cannot turn thinking off): that level was refused too.
+					if !fieldOnly && !hasThinking && effective != "" && effective != effort {
+						RememberMessagesEffortRejection(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effective, false)
+					}
 					delete(bodyMap, "thinking")
 					delete(bodyMap, "output_config")
 					delete(bodyMap, "temperature")
 					// Only the off value was refused: ask once for the model's weakest declared level, which keeps
 					// its thinking short, rather than for nothing, which leaves the model's default.
-					if fallback := messagesOffFallback(c.cfg); effort == "off" && !fieldOnly && fallback != "" && fallback != effective {
+					if fallback := messagesOffFallback(c.cfg); effort == "off" && !fieldOnly && !cacheMarked && fallback != "" &&
+						fallback != effective && !OmitMessagesEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, fallback) {
 						effort = fallback
 						effective = encodeReasoningEffort(bodyMap, "messages", c.cfg.Model, effort)
 						logf("ai: messages: gateway rejected thinking-off; retrying once at effort %s", effort)
@@ -1242,7 +1253,7 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 		req["max_output_tokens"] = r.MaxTokens
 	}
 	var effort string
-	if !c.cfg.ModelNoEffort || r.thoughtThrough {
+	if !c.cfg.ModelNoEffort {
 		effort = ConnectionReasoningEffort(c.cfg.BaseURL, "responses", c.cfg.Model, effortForRequest(c.cfg, r))
 		effort = encodeReasoningEffort(req, "responses", c.cfg.Model, effort)
 	}
@@ -1475,7 +1486,9 @@ func (c *Client) JSONMaxNoThinking(ctx context.Context, system, user string, max
 // Request options such as DisableThinking and BoundOutput are preserved across the single doubled-budget retry when a
 // reply stops at MaxTokens before closing its object; cut off again, the error wraps ErrTruncated. A reply that spent
 // the whole budget on thinking and has no answer text at all is asked for again with thinking off too: a model that
-// thinks before answering would otherwise spend the doubled room the same way (one retry either way, never more).
+// thinks before answering would otherwise spend the doubled room the same way. Thinking off is then a guess, so an
+// upstream that refuses it (offGuessRefused) is asked once more with the caller's own settings and the doubled room.
+// A call is therefore at most three Chat calls: the first, the retry, and that one only after a refused guess.
 func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 	// A typed answer can carry its own schema through model decorators that
 	// only forward the output destination. An explicit request takes precedence.
@@ -1488,8 +1501,18 @@ func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 	if req.MaxTokens <= 0 {
 		req.MaxTokens = 1024
 	}
+	// guessedOff: the retry asks for thinking off in the caller's place; these are the caller's own settings.
+	var guessedOff *[2]bool
 	for attempt := 0; ; attempt++ {
 		r, err := c.Chat(ctx, req)
+		if err != nil && guessedOff != nil && offGuessRefused(err) {
+			// The upstream took the caller's request and refused only the guess: ask once more as the caller did,
+			// with the doubled room, so the guess never turns a call that worked before into a failed one.
+			logf("ai: upstream refused thinking off on the retry (%s); retrying once with the caller's settings", LogReason(err))
+			req.DisableThinking, req.thoughtThrough = guessedOff[0], guessedOff[1]
+			guessedOff = nil
+			r, err = c.Chat(ctx, req)
+		}
 		if err != nil {
 			return err
 		}
@@ -1519,11 +1542,25 @@ func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 			return fmt.Errorf("%w (max_tokens %d)", ErrTruncated, req.MaxTokens)
 		}
 		if r.TruncatedWithoutText() && !req.filteredEffort {
-			logf("ai: reply spent max_tokens %d on thinking with no answer; retrying once with thinking off", req.MaxTokens)
+			if req.DisableThinking {
+				logf("ai: reply spent max_tokens %d on thinking with no answer although thinking off was asked; retrying once with twice the room", req.MaxTokens)
+			} else {
+				logf("ai: reply spent max_tokens %d on thinking with no answer; retrying once with thinking off", req.MaxTokens)
+			}
+			guessedOff = &[2]bool{req.DisableThinking, req.thoughtThrough}
 			req.DisableThinking, req.thoughtThrough = true, true
 		}
 		req.MaxTokens *= 2
 	}
+}
+
+// offGuessRefused reports whether err is an upstream's refusal of a request's shape (HTTP 400 or 422) that is not about
+// the conversation itself: not a prompt too long, a model it does not serve or an image it does not take, which the
+// caller's own settings would meet again.
+func offGuessRefused(err error) bool {
+	status := HTTPStatus(err)
+	return (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) &&
+		!IsContextTooLong(err) && !IsModelUnavailable(err) && !IsImageInputUnsupported(err)
 }
 
 // ErrNoObject: the reply holds no JSON object at all.

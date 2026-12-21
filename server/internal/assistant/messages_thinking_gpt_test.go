@@ -83,8 +83,7 @@ func (m *memConversationTopicStore) MarkAssistantConversationTopicsStale(context
 
 // TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics verifies that when kb
 // uses a non-Claude model through an Anthropic-compatible Messages gateway:
-//   - with declared low..max catalog efforts, agent.title and conversation topics send output_config.effort=low
-//     and never send thinking.disabled;
+//   - with declared low..max efforts and a gateway rejecting thinking.disabled, both fall back to (cached) low;
 //   - without catalog efforts when the gateway rejects thinking.disabled with HTTP 400, agent.title strips thinking
 //     and retries once, caches the rejection for 1h, and conversation topics omits thinking with zero 400 round-trip;
 //   - without catalog efforts when the gateway accepts thinking.disabled, both calls send thinking.type=disabled.
