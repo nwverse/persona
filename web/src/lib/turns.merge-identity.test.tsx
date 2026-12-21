@@ -13,7 +13,7 @@ import type { Item } from "./types";
 
 const items = (): Item[] => [
   { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Plan the trip", ts: "2026-12-21T09:00:00Z" },
-  { id: "a1#0", seq: 2, role: "assistant", kind: "tool_use", tool: "Read", input: { path: "notes.md" }, ts: "2026-12-21T09:00:05Z" },
+  { id: "a1#0", seq: 2, role: "assistant", kind: "tool_use", tool_use_id: "t1", tool_name: "Read", tool_input: { path: "notes.md" }, ts: "2026-12-21T09:00:05Z" },
   { id: "a1#1", seq: 3, role: "assistant", kind: "text", text: "Here is a plan.", ts: "2026-12-21T09:00:09Z" },
 ];
 
