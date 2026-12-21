@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"os"
 	"time"
 
 	runtimesdk "github.com/nwverse/persona/integrations/runtime-sdk-go"
@@ -149,6 +150,17 @@ func (d *Driver) syncDisk(st *sessionState, sid, canonical string) {
 	d.mu.Lock()
 	offset := st.cursor
 	d.mu.Unlock()
+
+	// If the rollout was truncated, compacted, or replaced by a shorter
+	// rewrite, reset the byte offset to 0 so Tail scans the rewritten file
+	// instead of seeking past EOF. st.book deduplicates surviving item IDs.
+	if offset > 0 {
+		if path, err := d.store.PathFor(canonical); err == nil {
+			if fi, err := os.Stat(path); err == nil && fi.Size() < offset {
+				offset = 0
+			}
+		}
+	}
 
 	items, next, partial, err := d.store.Tail(canonical, offset, 0)
 	if err != nil && !partial {
