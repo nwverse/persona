@@ -1682,10 +1682,10 @@ func TestClientPostHelloBurstDoesNotClobberHubOrKeepSessions(t *testing.T) {
 		var dialMu sync.Mutex
 
 		var (
-			mu          sync.Mutex
-			helloDone   bool
-			hubBefore   bool
-			hubHistory  []bool
+			mu         sync.Mutex
+			helloDone  bool
+			hubBefore  bool
+			hubHistory []bool
 		)
 		hubReceived := make(chan bool, 4)
 		keepSeen := make(chan struct{}, 1)
