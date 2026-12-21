@@ -93,8 +93,8 @@ export function parseConfig(raw) {
 }
 
 function parseProfile(p) {
-  if (!p || typeof p !== 'object') throw new ConfigError('not an object')
-  if (!PROFILE_ID.test(p.id ?? '')) throw new ConfigError('id: lowercase letters, digits and -, at most 24')
+  if (!plainObject(p)) throw new ConfigError('not an object')
+  if (typeof p.id !== 'string' || !PROFILE_ID.test(p.id)) throw new ConfigError('id: lowercase letters, digits and -, at most 24')
   if (p.mode !== 'cloud' && p.mode !== 'self') throw new ConfigError('mode: "cloud" or "self"')
   const flavorName = p.api ?? 'ark'
   const flavor = FLAVORS[flavorName]
@@ -109,7 +109,8 @@ function parseProfile(p) {
   if (p.api_key === undefined) throw new ConfigError('api_key: a reference to your key is required (env:, file:, keychain: or extension:)')
   parseRef(p.api_key, 'api_key')
   if (p.mode === 'self' && !p.base_url) throw new ConfigError('base_url: a self-hosted profile needs the address of your server')
-  const base = String(p.base_url || flavor.base(p)).replace(/\/+$/, '')
+  if (p.base_url !== undefined && typeof p.base_url !== 'string') throw new ConfigError('base_url: not a URL')
+  const base = (p.base_url || flavor.base(p)).replace(/\/+$/, '')
   let url
   try {
     url = new URL(base)
@@ -127,8 +128,9 @@ function parseProfile(p) {
   const auth = p.auth ?? flavor.auth
   if (auth !== 'bearer' && auth !== 'x-api-key') throw new ConfigError('auth: "bearer" or "x-api-key"')
   const headers = { ...flavor.headers(p) }
+  if (p.headers !== undefined && !plainObject(p.headers)) throw new ConfigError('headers: must be an object')
   for (const [k, v] of Object.entries(p.headers ?? {})) {
-    if (!HEADER.test(k) || typeof v !== 'string' || /[\r\n]/.test(v)) throw new ConfigError(`headers.${k}: not a valid header`)
+    if (!HEADER.test(k) || typeof v !== 'string' || /[\r\n\0]/.test(v)) throw new ConfigError(`headers.${k}: not a valid header`)
     if (SECRET_HEADER.test(k)) throw new ConfigError(`headers.${k}: credentials go in api_key or model_headers, never in headers`)
     headers[k] = v
   }
@@ -138,6 +140,7 @@ function parseProfile(p) {
   }
   const authHeader = auth === 'bearer' ? 'authorization' : 'x-api-key'
   const modelHeaders = {}
+  if (p.model_headers !== undefined && !plainObject(p.model_headers)) throw new ConfigError('model_headers: must be an object')
   for (const [k, ref] of Object.entries(p.model_headers ?? {})) {
     if (!HEADER.test(k) || !PREFIXED_HEADER.test(modelHeaderPrefix + k)) throw new ConfigError(`model_headers.${k}: not a header name`)
     if ((modelHeaderPrefix + k).toLowerCase() === authHeader) {
@@ -146,15 +149,17 @@ function parseProfile(p) {
     parseRef(ref, `model_headers.${k}`)
     modelHeaders[k] = ref
   }
+  if (p.list !== undefined && !plainObject(p.list)) throw new ConfigError('list: must be an object')
   const list = p.list ?? {}
+  if (p.start !== undefined && !plainObject(p.start)) throw new ConfigError('start: must be an object')
   const start = p.start ?? undefined
   if (start !== undefined) {
-    if (!MA_ID.test(start.agent ?? '')) throw new ConfigError('start.agent: the id of the agent new sessions run')
-    if (start.environment_id !== undefined && !MA_ID.test(start.environment_id)) throw new ConfigError('start.environment_id: not an id')
+    if (typeof start.agent !== 'string' || !MA_ID.test(start.agent)) throw new ConfigError('start.agent: the id of the agent new sessions run')
+    if (start.environment_id !== undefined && (typeof start.environment_id !== 'string' || !MA_ID.test(start.environment_id))) throw new ConfigError('start.environment_id: not an id')
   }
   const ids = (a, what) => {
     if (a === undefined) return []
-    if (!Array.isArray(a) || a.some((x) => !MA_ID.test(x))) throw new ConfigError(`${what}: a list of ids`)
+    if (!Array.isArray(a) || a.some((x) => typeof x !== 'string' || !MA_ID.test(x))) throw new ConfigError(`${what}: a list of ids`)
     return a
   }
   return {
@@ -193,8 +198,8 @@ function normalizePrefix(s) {
 }
 
 function launcherName(name, id) {
-  const n = name ?? `ma-${id}`
-  if (!/^[a-z0-9][a-z0-9_-]{0,39}$/.test(n)) throw new ConfigError('start.launcher: lowercase letters, digits, - and _')
+  const n = name === undefined ? `ma-${id}` : name
+  if (typeof n !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(n)) throw new ConfigError('start.launcher: lowercase letters, digits, - and _')
   return n
 }
 
