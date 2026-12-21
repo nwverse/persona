@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -348,14 +349,14 @@ func TestSideEffectGateSetModeObserveWakesPassiveHoldWaiters(t *testing.T) {
 			g := NewSideEffectGateWithMode(GateModeEnforce)
 			g.SetLogf(func(string, ...any) {})
 			tc.enter(g)
+			// Clear the pre-allocated waitCh so observing waitCh != nil proves Acquire
+			// already entered admit()'s blocking branch and captured that channel.
+			g.mu.Lock()
+			g.waitCh = nil
+			g.mu.Unlock()
 
 			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 			defer cancel()
-			entered := make(chan struct{})
-			g.SetBeforePass(func(context.Context) error {
-				close(entered)
-				return nil
-			})
 			done := make(chan error, 1)
 			go func() {
 				rel, err := g.Acquire(ctx, "devices")
@@ -365,9 +366,18 @@ func TestSideEffectGateSetModeObserveWakesPassiveHoldWaiters(t *testing.T) {
 				done <- err
 			}()
 
-			// Wait until Acquire has passed beforePass and parked on waitCh.
-			<-entered
-			time.Sleep(20 * time.Millisecond)
+			for {
+				g.mu.Lock()
+				waiting := g.waitCh != nil
+				g.mu.Unlock()
+				if waiting {
+					break
+				}
+				if ctx.Err() != nil {
+					t.Fatalf("Acquire never entered wait path under %s", tc.name)
+				}
+				runtime.Gosched()
+			}
 			select {
 			case err := <-done:
 				t.Fatalf("Acquire returned before SetMode(GateModeObserve): %v", err)
