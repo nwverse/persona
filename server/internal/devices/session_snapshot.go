@@ -11,6 +11,7 @@ type sessionSnapshot struct {
 	peer     *rpc.Peer
 	revision uint64
 	seq      uint64
+	initial  bool // the connection handshake or its retry must publish the authoritative list
 }
 
 func (m *Machine) beginSessionSnapshot(peer *rpc.Peer) *sessionSnapshot {
@@ -41,9 +42,16 @@ func (m *Machine) installSessionsSnapshot(snapshot *sessionSnapshot, list []prot
 	}
 	if m.sessionRevision != snapshot.revision {
 		// The sessions.list RPC succeeded on this peer even though a newer sessions.changed already advanced the list.
+		// A complete early event could not yet be published on a replacement
+		// connection. Once the initial RPC succeeds, forward the accepted
+		// event again with its current completeness, never the stale RPC rows.
 		m.initialListDone = true
+		forwardCurrent := snapshot.initial && forward && m.currentConnectionListCompleteLocked(time.Now())
+		if forwardCurrent {
+			m.sessionsUnforwarded = false
+		}
 		m.mu.Unlock()
-		return false, false
+		return false, forwardCurrent
 	}
 	if snapshot.seq != 0 && snapshot.seq <= m.appliedListSeq {
 		m.initialListDone = true
@@ -80,9 +88,9 @@ func (m *Machine) acceptSessionsListWithCompleteness(snapshot *sessionSnapshot, 
 	defer m.sessionsEventMu.Unlock()
 	accepted, forwardCurrent := m.installSessionsSnapshot(snapshot, list, complete, forward)
 	if !accepted {
-		sessions := m.sessionList()
+		sessions, currentComplete := m.sessionListSnapshot(time.Now())
 		if forwardCurrent {
-			m.d.forward(m.cfg.ID, "sessions.changed", map[string]any{"sessions": sessions})
+			m.d.forward(m.cfg.ID, "sessions.changed", sessionEventPayload(sessions, currentComplete))
 		}
 		return sessions, false
 	}
@@ -90,7 +98,15 @@ func (m *Machine) acceptSessionsListWithCompleteness(snapshot *sessionSnapshot, 
 	m.d.heldStartWake(m.cfg.ID) // held new-Agent starts for this computer go now (held_starts.go)
 	sessions := m.sessionList()
 	if forward {
-		m.d.forward(m.cfg.ID, "sessions.changed", map[string]any{"sessions": sessions})
+		m.d.forward(m.cfg.ID, "sessions.changed", sessionEventPayload(sessions, complete))
 	}
 	return sessions, true
+}
+
+func sessionEventPayload(list []proto.Session, complete bool) map[string]any {
+	payload := map[string]any{"sessions": list}
+	if !complete {
+		payload["incomplete"] = true
+	}
+	return payload
 }

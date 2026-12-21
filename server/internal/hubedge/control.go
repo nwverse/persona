@@ -108,6 +108,7 @@ type Msg struct {
 	Phase                string            `json:"phase,omitempty"`
 	Edge                 string            `json:"edge,omitempty"`          // status: the edge's own version (Version and Build are the serving slot's)
 	EdgeReplaced         bool              `json:"edge_replaced,omitempty"` // the file at the resident edge's startup path was replaced
+	NativeIdle           bool              `json:"native_idle,omitempty"`   // planned release checks native tasks as well as the session list
 	EdgeRefresh          bool              `json:"edge_refresh,omitempty"`
 	RecoveryGate         bool              `json:"recovery_gate,omitempty"`          // status: the resident Edge enforces the install journal
 	ClientCompatOverride bool              `json:"client_compat_override,omitempty"` // status: the resident Edge honors AllowClientIncompat on deploy switches

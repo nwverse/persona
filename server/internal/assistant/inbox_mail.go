@@ -84,16 +84,8 @@ func (s *Service) readMailBody(ctx context.Context, a assistantwire.InboxMailAcc
 	}
 	it.MailBodyTruncated = &truncated
 	it.Preview = clip(oneLine(text), 200)
-	var to []string
-	for _, t := range m.To {
-		to = append(to, t.Email)
-	}
-	var cc []string
-	for _, t := range m.Cc {
-		cc = append(cc, t.Email)
-	}
 	context := fmt.Sprintf("邮箱 %s 收到的未读邮件（共 %d 封，下面是最新一封）：\n发件人：%s <%s>\n收件人：%s\n抄送：%s\n时间：%s\n主题：%s\n\n%s",
-		a.Email, len(it.Mail.UIDs), m.From.Name, m.From.Email, strings.Join(to, ", "), strings.Join(cc, ", "), m.Date, m.Subject, body)
+		a.Email, len(it.Mail.UIDs), m.From.Name, m.From.Email, inboxview.MailAddresses(m.To), inboxview.MailAddresses(m.Cc), m.Date, m.Subject, body)
 	b.replaceContextKeepingMergedMembers(it, context)
 	return true
 }
@@ -296,17 +288,17 @@ func (m InboxMail) item(thread string, first uint32) *InboxItem {
 		Account: m.AccountID, Mail: &m}
 }
 
-// filterMailPreviews operates only on the response copy. listedChain has
-// copied the entries, but their message slices still belong to the item.
-func (c *InboxItem) filterMailPreviews() {
-	c.Preview = inboxview.MailPreviewText(c.Preview)
-	for i := range c.Chain {
-		e := &c.Chain[i]
-		if e.Kind != ChainReceived || (e.Via != "" && e.Via != "mail") {
-			continue
+// followMerged replaces the preview only for a strictly newer member.
+func (it *InboxItem) sourcePreview() string {
+	return inboxview.SourcePreview(it.Preview, func() bool {
+		for i := range it.Chain {
+			e := &it.Chain[i]
+			if e.Kind == ChainReceived && !e.At.IsZero() && e.At.Equal(it.UpdatedAt) {
+				return it.receivedMail(e)
+			}
 		}
-		e.Messages = inboxview.CleanMailMessages(e.Messages)
-	}
+		return it.Mail != nil || it.Source == "mail"
+	})
 }
 
 // fillMail sets what a mail item shows and holds from its mails (oldest first, at least one).
@@ -318,7 +310,7 @@ func fillMail(it *InboxItem, a assistantwire.InboxMailAccount, msgs []assistantw
 	it.Sender = cmp.Or(newest.From.Name, newest.From.Email)
 	// Older unread messages can fall off the page without changing Last.
 	// collectMail won't read that body again, so keep its readable preview.
-	if it.Last != last || it.BodyOf != last || it.MailBodyTruncated == nil || inboxview.MailPreviewText(it.Preview) == "" {
+	if it.Last != last || it.BodyOf != last || strings.TrimSpace(inboxview.MailPreviewText(it.Preview)) == "" {
 		it.Preview = clip(oneLine(inboxview.MailPreviewText(newest.Snippet)), 200)
 	}
 	it.Count = len(msgs)
@@ -327,12 +319,9 @@ func fillMail(it *InboxItem, a assistantwire.InboxMailAccount, msgs []assistantw
 	it.Mail.UIDs, it.MailReceipts = inboxreconcile.RememberMail(it.MailReceipts, it.Mail.MessageID, msgs)
 	it.Mail.MessageID, it.Mail.From = newest.MessageID, newest.From
 	setInboxExternalPath(it, "", connector.InboxThing{})
-	it.Mail.Direct = false
-	for _, to := range newest.To {
-		if strings.EqualFold(to.Email, a.Email) {
-			it.Mail.Direct = true
-		}
-	}
+	it.Mail.Direct = slices.ContainsFunc(newest.To, func(to assistantwire.MailAddress) bool {
+		return strings.EqualFold(to.Email, a.Email)
+	})
 }
 
 // mailReadOnArrival files a thread's mail that was already read when the inbox first saw it (read in another client,
@@ -520,11 +509,7 @@ func mailContext(a assistantwire.InboxMailAccount, msgs []assistantwire.InboxMai
 	}
 	fmt.Fprintf(&b, head, a.Email)
 	for _, m := range msgs {
-		var to []string
-		for _, t := range m.To {
-			to = append(to, t.Email)
-		}
-		fmt.Fprintf(&b, "---\n发件人：%s <%s>\n收件人：%s\n时间：%s\n主题：%s\n%s\n", m.From.Name, m.From.Email, strings.Join(to, ", "),
+		fmt.Fprintf(&b, "---\n发件人：%s <%s>\n收件人：%s\n时间：%s\n主题：%s\n%s\n", m.From.Name, m.From.Email, inboxview.MailAddresses(m.To),
 			m.Date, m.Subject, clip(oneLine(inboxview.MailPreviewText(m.Snippet)), inboxText))
 	}
 	return strings.TrimSpace(b.String())

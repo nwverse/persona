@@ -31,7 +31,8 @@ import (
 //     touching credentials or making a model request. An opt-in status line drop (<node dir>/usage/claude*.json)
 //     keeps working and wins when fresh.
 //   - Antigravity: the runtime reports usage, and a bounded poll reads the same native quota service from each
-//     discovered wrapper launcher. The signed-in account key distinguishes multiple accounts on one computer.
+//     discovered wrapper launcher. The signed-in account key distinguishes multiple accounts on one computer. A managed
+//     profile is read again shortly after it was used (usagewindows_agy_afteruse.go).
 //
 // The node polls every usageWindowsEvery, keeps the last sample of every source (a source that goes quiet keeps its
 // number for three days), and answers usage.windows from that. hub.json machines[].usage_windows false turns it off.
@@ -59,6 +60,9 @@ type usageWindowsState struct {
 	builtinAgyInferred bool                              // current built-in runtime:agy entry came from local-status backfill (legacy companion)
 	claudeProbes       map[string]claudeUsageProbe       // by realPath(configDir): last probe time and next reset
 	agyProbes          map[string]agyUsageProbe          // by launcher name
+	afterUseOnce       sync.Once
+	afterUse           *orchestrator.AfterUseQueue  // profile after-use queue + due wake state (usagewindows_agy_afteruse.go)
+	agyWorking         map[string]agyWorkingSession // profile sessions seen working, by session id
 }
 
 // setUsageWindows is the hub's word (node.configure usage_windows): whether the node reads the windows at all. Off
@@ -72,12 +76,16 @@ func (n *Node) setUsageWindows(on bool) {
 	defer st.disk.Unlock()
 	st.mu.Lock()
 	st.off = !on
+	q := st.afterUseQueue()
+	q.SetOff(!on)
 	if !on {
 		if st.cancel != nil {
 			st.cancel()
 		}
 		st.at, st.accounts, st.claudeProbes = time.Time{}, nil, nil
 		st.agyProbes = nil
+		q.Reset()
+		st.agyWorking = nil
 		st.dirty, st.scanRestored, st.builtinAgyInferred = false, false, false
 	}
 	st.mu.Unlock()
@@ -89,6 +97,7 @@ func (n *Node) setUsageWindows(on bool) {
 // runUsageWindows polls on a schedule so that an answer is never a cold scan for the hub.
 func (n *Node) runUsageWindows(ctx context.Context) {
 	n.restoreUsageWindows(time.Now())
+	go n.runAgyAfterUse(ctx)
 	t := time.NewTimer(usageWindowsFirst)
 	defer t.Stop()
 	for {
