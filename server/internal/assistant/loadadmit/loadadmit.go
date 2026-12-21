@@ -510,23 +510,30 @@ func NormalizeRemote(remote string) string {
 func normalizeSchemelessRemote(r string) string {
 	first, rest, hasSlash := strings.Cut(r, "/")
 	hasAt := false
-	if at := strings.LastIndex(first, "@"); at > 0 {
-		first = first[at+1:]
-		hasAt = true
-	}
-	if strings.HasPrefix(first, "[") {
-		if end := strings.Index(first, "]"); end > 0 && end+1 < len(first) && first[end+1] == ':' {
-			after := first[end+2:]
-			if !hasSlash || !isAllDigits(after) {
-				if after == "" && hasSlash {
-					first = first[:end+1]
-				} else {
-					first = first[:end+1] + "/" + after
+	if open := strings.Index(first, "["); open >= 0 && (open == 0 || first[open-1] == '@') {
+		if closeRel := strings.Index(first[open:], "]"); closeRel > 1 {
+			if open > 0 {
+				first = first[open:]
+				hasAt = true
+			}
+			end := closeRel
+			if end+1 < len(first) && first[end+1] == ':' {
+				after := first[end+2:]
+				if hasAt || !hasSlash || !isAllDigits(after) {
+					if after == "" && hasSlash {
+						first = first[:end+1]
+					} else {
+						first = first[:end+1] + "/" + after
+					}
 				}
 			}
 		}
 	} else if colon := strings.Index(first, ":"); colon > 0 {
 		host, after := first[:colon], first[colon+1:]
+		if at := strings.LastIndex(host, "@"); at > 0 {
+			host = host[at+1:]
+			hasAt = true
+		}
 		if hasAt || !hasSlash || !isAllDigits(after) {
 			if after == "" && hasSlash {
 				first = host
@@ -534,6 +541,8 @@ func normalizeSchemelessRemote(r string) string {
 				first = host + "/" + after
 			}
 		}
+	} else if at := strings.LastIndex(first, "@"); at > 0 {
+		first = first[at+1:]
 	}
 	if hasSlash {
 		return first + "/" + rest

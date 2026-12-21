@@ -383,6 +383,10 @@ func TestNormalizeRemotePortsAndAtInPath(t *testing.T) {
 		{"https://user:p@ss@" + "github.com/org/@team/repo.git", "github.com/org/@team/repo"},
 		{"github.com/org/@team/repo.git", "github.com/org/@team/repo"},
 		{"git@" + "github.com:org/@team/repo.git", "github.com/org/@team/repo"},
+		{"git@" + "github.com:@team/repo.git", "github.com/@team/repo"},
+		{"github.com:@team/repo.git", "github.com/@team/repo"},
+		{"git@" + "[2001:db8::1]:@team/repo.git", "[2001:db8::1]/@team/repo"},
+		{"[2001:db8::1]:@team/repo.git", "[2001:db8::1]/@team/repo"},
 		{"org/@team/repo", "org/@team/repo"},
 	}
 	for _, tc := range cases {
