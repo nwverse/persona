@@ -171,6 +171,25 @@ describe("MainPipelineDock", () => {
     expect(host.querySelector("[data-pipeline-dock-label]")?.textContent).toContain("排队中");
   });
 
+  it("uses the server effective_state: hides parked or closed tasks and names a receipt_missing stop", () => {
+    Object.assign(getState(), {
+      todos: [
+        makeTodo("t-waiting", "Waiting on PR", makeSummary({ state: "running", current: 1, effective_state: "task_waiting" })),
+        makeTodo("t-closed", "Accepted task", makeSummary({ state: "running", current: 1, effective_state: "closed" })),
+      ],
+    });
+    renderDock();
+    expect(host.querySelector("[data-pipeline-dock-capsule]")).toBeNull();
+
+    Object.assign(getState(), {
+      todos: [makeTodo("t-stopped", "Stopped review", makeSummary({ state: "running", current: 2, effective_state: "receipt_missing" }))],
+    });
+    renderDock();
+    expect(host.querySelector("[data-pipeline-dock-capsule]")).not.toBeNull();
+    expect(host.querySelector("[data-pipeline-dock-label]")?.textContent).toContain("已停止，未收到回执");
+    expect(host.querySelector("[data-pipeline-micro-bar]")?.getAttribute("data-pipeline-micro-bar")).toBe("receipt_missing");
+  });
+
   it("shows brief handoff transition cue when advancing stages and then settles", () => {
     vi.useFakeTimers();
     Object.assign(getState(), {

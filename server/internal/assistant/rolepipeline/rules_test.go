@@ -76,8 +76,11 @@ func TestDecideProgressionReworkAndReviewContract(t *testing.T) {
 	if summary := SummaryOf(p); summary.Stages[1].Done || summary.Stages[2].Done || !summary.Stages[0].Done {
 		t.Fatalf("wrong rework projection: %+v", summary)
 	}
-	if changed, _ := SyncTaskReview(p, "accepted", "", now); changed {
-		t.Fatal("accepted active rework")
+	// An acceptance of an active stage must settle it honestly rather than fabricate the stage's pass.
+	if closed := Clone(p); CloseForTask(closed, assistantwire.RolePipelineClosedTaskAccepted, now) {
+		if SummaryOf(closed).Stages[1].Done || EffectiveState(closed, TaskFacts{}, "") != assistantwire.RolePipelineEffectiveStateClosed {
+			t.Fatalf("closed active rework = %+v", SummaryOf(closed))
+		}
 	}
 	// The rework carries the review's findings and evidence back to the implementing stage.
 	if len(p.Reworks) != 1 || p.Reworks[0].ToStage != 1 || p.Reworks[0].Findings[0] != "the error path still leaks" || p.Reworks[0].Head != head {

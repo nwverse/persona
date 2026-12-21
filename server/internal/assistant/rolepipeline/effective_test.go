@@ -1,0 +1,286 @@
+package rolepipeline
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func progressToReview(t *testing.T, p *assistantwire.RolePipeline, now time.Time) string {
+	t.Helper()
+	head := strings.Repeat("a", 40)
+	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone,
+		ArtifactRef: "findings.md", Summary: "found it"}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone,
+		Head: head, Summary: "fixed it"}, now); err != nil {
+		t.Fatal(err)
+	}
+	if p.Current != 2 || p.State != assistantwire.RolePipelineRunning {
+		t.Fatalf("not at running review: current=%d state=%s", p.Current, p.State)
+	}
+	return head
+}
+
+func TestEffectiveStateNeverFabricatesAPass(t *testing.T) {
+	now := time.Now()
+	p := testPipeline(t, 2)
+	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked,
+		Summary: "the checkout is gone"}, now); err != nil {
+		t.Fatal(err)
+	}
+	if p.State != assistantwire.RolePipelineNeedsUser {
+		t.Fatalf("state = %s", p.State)
+	}
+	if res := SyncTaskReviewDetailed(p, "accepted", "", now); !res.Changed || res.Dispatch || res.Rerouted {
+		t.Fatalf("acceptance: %+v", res)
+	}
+	sum := SummaryOf(p)
+	if p.State != assistantwire.RolePipelineCompleted || sum.Stages[0].Done {
+		t.Fatalf("a blocked stage was marked done: state=%s stages=%+v", p.State, sum.Stages)
+	}
+	if sum.EffectiveState != assistantwire.RolePipelineEffectiveStateCompleted {
+		t.Fatalf("effective = %s", sum.EffectiveState)
+	}
+	if raw := testPipeline(t, 2); func() bool { raw.Current = 1; return SummaryOf(raw).Stages[0].Done }() {
+		t.Fatal("a stage without an accepted done receipt was projected done")
+	}
+	// A normal accepted pass still marks the current final stage done.
+	p = testPipeline(t, 2)
+	head := progressToReview(t, p, now)
+	if dec, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+		Head: head, Verdict: assistantwire.RoleVerdictPass}, now); err != nil || !dec.WaitReview {
+		t.Fatalf("review pass: %+v %v", dec, err)
+	}
+	if sum := SummaryOf(p); !sum.Stages[2].Done || sum.EffectiveState != assistantwire.RolePipelineEffectiveStatePendingReview {
+		t.Fatalf("pending review summary = %+v", sum)
+	}
+	if res := SyncTaskReviewDetailed(p, "accepted", "", now); !res.Changed || res.Rerouted {
+		t.Fatalf("pending acceptance: %+v", res)
+	}
+	if sum := SummaryOf(p); sum.State != assistantwire.RolePipelineCompleted || !sum.Stages[2].Done ||
+		sum.EffectiveState != assistantwire.RolePipelineEffectiveStateCompleted {
+		t.Fatalf("completed summary = %+v", sum)
+	}
+}
+
+func TestEffectiveStateFusesTasksAndBoundSessions(t *testing.T) {
+	p := testPipeline(t, 2)
+	base := EffectiveState(p, TaskFacts{}, "")
+	if base != assistantwire.RolePipelineEffectiveStateRunning {
+		t.Fatalf("running base = %s", base)
+	}
+	cases := []struct {
+		name string
+		f    TaskFacts
+		want assistantwire.RolePipelineEffectiveState
+	}{
+		{"done", TaskFacts{Done: true}, assistantwire.RolePipelineEffectiveStateClosed},
+		{"cancelled", TaskFacts{Cancelled: true}, assistantwire.RolePipelineEffectiveStateClosed},
+		{"taken over", TaskFacts{TakenOver: true}, assistantwire.RolePipelineEffectiveStateClosed},
+		{"waiting", TaskFacts{Waiting: true}, assistantwire.RolePipelineEffectiveStateTaskWaiting},
+		{"failed start", TaskFacts{StartFailed: true, Done: true}, assistantwire.RolePipelineEffectiveStateFailed},
+	}
+	for _, tc := range cases {
+		if got := EffectiveState(p, tc.f, ""); got != tc.want {
+			t.Fatalf("%s: effective = %s, want %s", tc.name, got, tc.want)
+		}
+	}
+	for _, observed := range []assistantwire.RolePipelineEffectiveState{
+		assistantwire.RolePipelineEffectiveStateReceiptMissing, assistantwire.RolePipelineEffectiveStateInterrupted,
+		assistantwire.RolePipelineEffectiveStateUsageLimit, assistantwire.RolePipelineEffectiveStateFailed,
+	} {
+		if got := EffectiveState(p, TaskFacts{}, observed); got != observed {
+			t.Fatalf("observed %s = %s", observed, got)
+		}
+	}
+	if got := EffectiveState(p, TaskFacts{Waiting: true}, assistantwire.RolePipelineEffectiveStateInterrupted); got != assistantwire.RolePipelineEffectiveStateTaskWaiting {
+		t.Fatalf("task wait must override session observation: %s", got)
+	}
+	completed := Clone(p)
+	completed.State = assistantwire.RolePipelineCompleted
+	if got := EffectiveState(completed, TaskFacts{Done: true, Waiting: true}, ""); got != assistantwire.RolePipelineEffectiveStateCompleted {
+		t.Fatalf("completed must stay completed: %s", got)
+	}
+}
+
+func TestCloseForTaskAndTaskReviewSettleActivePipelines(t *testing.T) {
+	now := time.Now()
+	p := testPipeline(t, 2)
+	progressToReview(t, p, now)
+	p.PersonalTurn = &assistantwire.RolePersonalTurn{}
+	if res := SyncTaskReviewDetailed(p, TaskReviewParked, "", now); !res.Changed || res.Dispatch || res.Rerouted {
+		t.Fatalf("parked = %+v", res)
+	}
+	if p.State != assistantwire.RolePipelineCancelled || p.ClosedReason != assistantwire.RolePipelineClosedTaskWaiting ||
+		!p.ClosedAt.Equal(now) || p.PersonalTurn != nil || !p.UpdatedAt.Equal(now) {
+		t.Fatalf("parked document = %+v", p)
+	}
+	if EffectiveState(p, TaskFacts{Waiting: true}, "") != assistantwire.RolePipelineEffectiveStateTaskWaiting {
+		t.Fatalf("parked effective = %s", EffectiveState(p, TaskFacts{Waiting: true}, ""))
+	}
+	sum := SummaryOf(p)
+	if !sum.Stages[0].Done || !sum.Stages[1].Done || sum.Stages[2].Done {
+		t.Fatalf("closing fabricated or dropped done records: %+v", sum.Stages)
+	}
+	if got := EffectiveState(p, TaskFacts{Done: true}, ""); got != assistantwire.RolePipelineEffectiveStateClosed {
+		t.Fatalf("done after waiting = %s", got)
+	}
+	if res := SyncTaskReviewDetailed(p, TaskReviewParked, "", now); res.Changed {
+		t.Fatalf("repeated parked changed: %+v", res)
+	}
+
+	for _, verdict := range []string{TaskReviewClosed, TaskReviewTakenOver, "cancelled"} {
+		p := testPipeline(t, 2)
+		if res := SyncTaskReviewDetailed(p, verdict, "", now); !res.Changed {
+			t.Fatalf("%s did not settle", verdict)
+		}
+		if p.State != assistantwire.RolePipelineCancelled || p.ClosedReason == "" || p.ClosedAt.IsZero() {
+			t.Fatalf("%s document = %+v", verdict, p)
+		}
+		if got := EffectiveState(p, TaskFacts{}, ""); got != assistantwire.RolePipelineEffectiveStateClosed {
+			t.Fatalf("%s effective = %s", verdict, got)
+		}
+	}
+
+	p = testPipeline(t, 2)
+	if res := SyncTaskReviewDetailed(p, "accepted", "", now); !res.Changed || p.State != assistantwire.RolePipelineCancelled ||
+		p.ClosedReason != assistantwire.RolePipelineClosedTaskAccepted {
+		t.Fatalf("active acceptance = %+v %+v", res, p)
+	}
+	if SummaryOf(p).Stages[0].Done {
+		t.Fatal("accepted active stage was marked done without a receipt")
+	}
+	if EffectiveState(p, TaskFacts{}, "") != assistantwire.RolePipelineEffectiveStateClosed {
+		t.Fatalf("accepted active effective = %s", EffectiveState(p, TaskFacts{}, ""))
+	}
+
+	completed := testPipeline(t, 2)
+	completed.State = assistantwire.RolePipelineCompleted
+	for _, verdict := range []string{TaskReviewParked, TaskReviewClosed, TaskReviewTakenOver} {
+		if res := SyncTaskReviewDetailed(completed, verdict, "", now); res.Changed || completed.State != assistantwire.RolePipelineCompleted {
+			t.Fatalf("%s touched completed pipeline: %+v", verdict, completed)
+		}
+	}
+}
+
+func TestSyncTaskReviewReroutesActiveReviewStageToWritableProducer(t *testing.T) {
+	now := time.Now()
+	p := testPipeline(t, 2)
+	head := progressToReview(t, p, now)
+	before := now.Add(-time.Minute)
+	p.UpdatedAt = before
+	res := SyncTaskReviewDetailed(p, "rework", "NO-GO: the regression test is missing", now)
+	if !res.Changed || !res.Dispatch || !res.Rerouted {
+		t.Fatalf("active review rework = %+v", res)
+	}
+	if p.State != assistantwire.RolePipelineStateRework || p.Current != 1 || p.ReworkRounds != 1 {
+		t.Fatalf("rerouted state = state=%s current=%d rounds=%d", p.State, p.Current, p.ReworkRounds)
+	}
+	if !p.UpdatedAt.Equal(now) || len(p.Reworks) != 1 || p.Reworks[0].FromStage != 2 || p.Reworks[0].ToStage != 1 ||
+		p.Reworks[0].Head != head || len(p.Reworks[0].Findings) != 1 {
+		t.Fatalf("rerouted rework = %+v updated=%v", p.Reworks, p.UpdatedAt)
+	}
+	sum := SummaryOf(p)
+	if !sum.Stages[0].Done || sum.Stages[1].Done || sum.Stages[2].Done {
+		t.Fatalf("rerouted summary = %+v", sum.Stages)
+	}
+	second := strings.Repeat("b", 40)
+	if dec, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: second}, now); err != nil || !dec.Accepted || p.Current != 2 {
+		t.Fatalf("writable rework did not advance: %+v %v", dec, err)
+	}
+	if dec, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+		Head: second, Verdict: assistantwire.RoleVerdictPass}, now); err != nil || !dec.WaitReview {
+		t.Fatalf("review after reroute did not pass: %+v %v", dec, err)
+	}
+
+	// A writable active stage keeps the ordinary task rework path.
+	writable := testPipeline(t, 2)
+	if _, err := Decide(writable, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone,
+		ArtifactRef: "findings.md", Summary: "found it"}, now); err != nil {
+		t.Fatal(err)
+	}
+	if res := SyncTaskReviewDetailed(writable, "rework", "change it", now); res.Changed || res.Rerouted || writable.Current != 1 {
+		t.Fatalf("writable active rework = %+v current=%d", res, writable.Current)
+	}
+
+	// A review stage with no earlier writable stage cannot be rerouted; it is left for the caller's refusal path.
+	readonlyOnly, err := Normalize("t2", "Audit", assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{
+		{Role: "@codeinsight", Kind: assistantwire.RoleStageInvestigate, Prompt: "investigate"},
+		{Role: "@review", Kind: assistantwire.RoleStageReview, Prompt: "review"},
+	}}, 2, now, rulesTestRoles())
+	if err != nil {
+		t.Fatal(err)
+	}
+	readonlyOnly.Current, readonlyOnly.State = 1, assistantwire.RolePipelineRunning
+	if res := SyncTaskReviewDetailed(readonlyOnly, "rework", "no", now); res.Changed || res.Rerouted || !res.ReadOnlyBlocked {
+		t.Fatalf("read-only pipeline reroute = %+v", res)
+	}
+
+	// Pending review keeps the existing supervisor path and is not marked as an active-stage reroute.
+	pending := testPipeline(t, 2)
+	head = progressToReview(t, pending, now)
+	if _, err := Decide(pending, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+		Head: head, Verdict: assistantwire.RoleVerdictPass}, now); err != nil {
+		t.Fatal(err)
+	}
+	if res := SyncTaskReviewDetailed(pending, "rework", "reopen", now); !res.Changed || !res.Dispatch || res.Rerouted || pending.Current != 1 {
+		t.Fatalf("pending review rework = %+v current=%d", res, pending.Current)
+	}
+
+	delivering := testPipeline(t, 2)
+	progressToReview(t, delivering, now)
+	delivering.Delivery = &assistantwire.RoleStageDelivery{}
+	if res := SyncTaskReviewDetailed(delivering, "rework", "wait", now); res.Changed {
+		t.Fatalf("pending handoff rerouted: %+v", res)
+	}
+}
+
+func TestObserveSessionsClassifiesBoundStageOnly(t *testing.T) {
+	now := time.Now()
+	p := testPipeline(t, 2)
+	progressToReview(t, p, now)
+	p.StageSessions = []assistantwire.RolePipelineStageSession{{StageIndex: 2, MachineID: "box", SessionID: "review"}}
+	other := proto.Session{MachineID: "box", SessionID: "other", State: proto.StateUnread}
+	if got := ObserveSessions(p, []proto.Session{other}, now); got != "" {
+		t.Fatalf("unbound session observed: %s", got)
+	}
+	stopped := proto.Session{MachineID: "box", SessionID: "review", State: proto.StateIdle}
+	if got := ObserveSessions(p, []proto.Session{stopped}, now); got != assistantwire.RolePipelineEffectiveStateReceiptMissing {
+		t.Fatalf("normal stop = %s", got)
+	}
+	working := stopped
+	working.State = proto.StateWorking
+	if got := ObserveSessions(p, []proto.Session{working}, now); got != "" {
+		t.Fatalf("working session = %s", got)
+	}
+	needsYou := stopped
+	needsYou.State = proto.StateNeedsYou
+	if got := ObserveSessions(p, []proto.Session{needsYou}, now); got != "" {
+		t.Fatalf("needs_you session = %s", got)
+	}
+	cut := stopped
+	cut.TurnError = "API Error: connection lost"
+	if got := ObserveSessions(p, []proto.Session{cut}, now); got != assistantwire.RolePipelineEffectiveStateInterrupted {
+		t.Fatalf("cut session = %s", got)
+	}
+	reset := now.Add(time.Hour)
+	limited := stopped
+	limited.TurnError, limited.TurnErrorKind, limited.TurnErrorResetsAt = "usage limit reached", proto.TurnErrorUsageLimit, &reset
+	if got := ObserveSessions(p, []proto.Session{limited}, now); got != assistantwire.RolePipelineEffectiveStateUsageLimit {
+		t.Fatalf("limited session = %s", got)
+	}
+	unknown := proto.Session{MachineID: "box", SessionID: "review", State: proto.StateUnknown}
+	if got := ObserveSessions(p, []proto.Session{unknown}, now); got != "" {
+		t.Fatalf("unknown session = %s", got)
+	}
+	done := Clone(p)
+	done.State = assistantwire.RolePipelinePendingReview
+	if got := ObserveSessions(done, []proto.Session{stopped}, now); got != "" {
+		t.Fatalf("pending review observed: %s", got)
+	}
+}

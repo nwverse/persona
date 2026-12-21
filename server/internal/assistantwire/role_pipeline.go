@@ -60,6 +60,16 @@ const (
 	RolePipelineCancelled     = "cancelled"
 )
 
+// Closure reasons recorded when a task accepts, cancels, parks, closes or takes over an active pipeline. The
+// document keeps every attempt and accepted receipt as they were; closing never invents a stage receipt.
+const (
+	RolePipelineClosedTaskAccepted  = "task_accepted"
+	RolePipelineClosedTaskCancelled = "task_cancelled"
+	RolePipelineClosedTaskClosed    = "task_closed"
+	RolePipelineClosedTaskWaiting   = "task_waiting"
+	RolePipelineClosedTaskTakenOver = "task_taken_over"
+)
+
 // RoleReceiptKind is the closed set of a stage receipt's outcome (distinct from RolePipelineStageKind).
 type RoleReceiptKind string
 
@@ -241,6 +251,8 @@ type RolePipeline struct {
 	Stages          []RolePipelineStage   `json:"stages"`
 	MaxReworkRounds int                   `json:"max_rework_rounds"`
 	State           RolePipelineState     `json:"state"`
+	ClosedReason    string                `json:"closed_reason,omitempty"`
+	ClosedAt        time.Time             `json:"closed_at,omitzero"`
 	Current         int                   `json:"current"`
 	ReworkRounds    int                   `json:"rework_rounds"`
 	Attempts        []RolePipelineAttempt `json:"attempts,omitempty"`

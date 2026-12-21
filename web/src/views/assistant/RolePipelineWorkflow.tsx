@@ -9,7 +9,7 @@ import { DisclosureChevron } from "../../ui/Disclosure";
 import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import type { LinkedAgents } from "../tasks/task-linked-agents";
-import type { StoppedStage } from "./role-pipeline-status";
+import { matchingRolePipelineSummary, rolePipelineEffectiveState, rolePipelineStateWord, type StoppedStage } from "./role-pipeline-status";
 import { seatStateLabel } from "./role-pipeline-seats";
 
 export interface TaskWorkflow {
@@ -21,17 +21,6 @@ export interface TaskWorkflow {
 
 // A receipt can be accepted even when it asks for changes, or reports a blocked seat.
 // Only the manager's stage projection can mark a stage complete. Never mix two snapshots.
-function matchingSummary(pipeline: RolePipeline, summary: RolePipelineSummary) {
-  return summary.updated_at === pipeline.updated_at && summary.state === pipeline.state &&
-    summary.current === pipeline.current && summary.rework_rounds === pipeline.rework_rounds &&
-    summary.total === pipeline.stages.length && summary.stages?.length === summary.total &&
-    summary.stages.every((s, i) => {
-      const stage = pipeline.stages[i];
-      return s.id === stage.id && s.role === stage.role && s.kind === stage.kind &&
-        (!s.verify_seats || (s.verify_seats.length === stage.verify_seats?.length &&
-          s.verify_seats.every((seat, j) => seat.role === stage.verify_seats?.[j].role && seat.state === stage.verify_seats[j].state)));
-    }) ? summary : undefined;
-}
 
 // Older projections can retain a done flag after rework or a cancelled retry.
 // Only tally the same unambiguous completion marks the user can see below.
@@ -42,7 +31,7 @@ function canShowDone(summary: RolePipelineSummary, index: number) {
 }
 
 export function WorkflowHeading({ pipeline, workflow }: { pipeline: RolePipeline; workflow: TaskWorkflow }) {
-  const summary = matchingSummary(pipeline, workflow.summary);
+  const summary = matchingRolePipelineSummary(pipeline, workflow.summary);
   const progress = summary && summary.stages.every((s, i) => !s.done || canShowDone(summary, i))
     ? t("role-pipeline.stage_progress", { done: summary.stages.filter((s) => s.done).length, total: summary.total })
     : "";
@@ -68,7 +57,8 @@ type Row = {
 };
 
 function workflowRows(p: RolePipeline, workflow: TaskWorkflow, currentLabel: string, stopped?: StoppedStage): Row[] {
-  const summary = matchingSummary(p, workflow.summary);
+  const summary = matchingRolePipelineSummary(p, workflow.summary);
+  const state = summary ? rolePipelineEffectiveState(summary)! : p.state;
   return p.stages.flatMap((stage, index) => {
     const projection = summary?.stages[index];
     const current = index === p.current;
@@ -82,20 +72,23 @@ function workflowRows(p: RolePipeline, workflow: TaskWorkflow, currentLabel: str
     if (current && stopped) {
       row.status = stopped.label;
       row.tone = stopped.red ? "error" : "attention";
-    } else if (current && (p.state === "needs_user" || p.personal_turn?.waiting)) {
+    } else if (current && (state === "needs_user" || p.personal_turn?.waiting)) {
       row.status = t("role-pipeline.awaiting_agent");
       row.tone = "attention";
-    } else if (current && (p.state === "running" || p.state === "ready" || p.state === "rework")) {
+    } else if (current && (state === "running" || state === "ready" || state === "rework")) {
       row.status = currentLabel;
-      row.tone = p.state === "rework" ? "attention" : "active";
+      row.tone = state === "rework" ? "attention" : "active";
+    } else if (current && (state === "receipt_missing" || state === "interrupted" || state === "usage_limit" || state === "failed")) {
+      row.status = rolePipelineStateWord(state);
+      row.tone = state === "interrupted" || state === "failed" ? "error" : "attention";
     } else if (projection?.sent_back) {
       row.status = t("role-pipeline.seat_state_changes");
       row.tone = "attention";
     } else if (summary && projection?.done && canShowDone(summary, index)) {
       row.status = t("role-pipeline.state_completed");
       row.tone = "done";
-    } else if (current && p.state === "cancelled") {
-      row.status = t("role-pipeline.state_cancelled");
+    } else if (current && (state === "cancelled" || state === "task_waiting" || state === "closed")) {
+      row.status = rolePipelineStateWord(state);
     }
     if (!parallel) return [row];
     const branches = seats.map((seat): Row => ({

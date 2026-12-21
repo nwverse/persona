@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
 	"github.com/nwverse/persona/server/internal/assistant/parkwaitguard"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/db"
@@ -251,6 +252,7 @@ func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptAsk, lab
 	s.todoPushOver(t.ID)
 	if agree {
 		if cur, ok := s.todoNow(t.ID); ok {
+			s.syncRolePipelineTaskReview(ctx, cur, rolepipeline.TaskReviewParked, "", now)
 			if park := cur.Supervision.parking(); park != nil && park.Evidence != nil && park.Evidence.Kind == "watch" {
 				s.startParkWatchSweep(context.WithoutCancel(ctx), now)
 			}

@@ -11,15 +11,16 @@ import { refreshTodos, useStore } from "../../lib/store";
 import { cx, Menu, toast, useMenu } from "../../ui/atoms";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
-import { useStoppedStages } from "./role-pipeline-status";
+import { rolePipelineEffectiveState, rolePipelineStateWord, useStoppedStages } from "./role-pipeline-status";
 import { VerifySeatPills } from "./role-pipeline-seats";
 
-const ACTIVE: readonly string[] = ["running", "rework", "pending_review"];
+const ACTIVE: readonly string[] = ["running", "rework", "pending_review", "receipt_missing", "interrupted", "usage_limit", "failed"];
 
-const dot = (state: string) => state === "rework" || state === "needs_user"
+const dot = (state: string) => state === "rework" || state === "needs_user" || state === "task_waiting"
   ? "bg-orange"
-  : state === "pending_review" ? "bg-green"
-    : "bg-accent-ink";
+  : state === "pending_review" || state === "completed" ? "bg-green"
+    : state === "cancelled" || state === "closed" ? "bg-ink-3"
+      : "bg-accent-ink";
 
 export default function DirectionPipelineStrip({ sid, name, manager }: { sid: string; name: string; manager?: string }) {
   const on = useStore((s) => s.assistant?.collaboration_roles === true);
@@ -30,9 +31,9 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
   const menu = useMenu();
   const [swapTodo, setSwapTodo] = useState<string | null>(null);
 
-  const pipelines = on ? todos.filter((todo) => !todo.done_at && todo.role_pipeline && ACTIVE.includes(todo.role_pipeline.state) &&
+  const pipelines = on ? todos.filter((todo) => !todo.done_at && todo.role_pipeline && ACTIVE.includes(rolePipelineEffectiveState(todo.role_pipeline) ?? "") &&
     (todo.effective_direction_id === sid || todo.direction_id === sid)) : [];
-  const reworks = pipelines.filter((todo) => todo.role_pipeline?.state === "rework").length;
+  const reworks = pipelines.filter((todo) => rolePipelineEffectiveState(todo.role_pipeline) === "rework").length;
   // A card whose stage Agent stopped without a receipt says the task's own status, as its row does (#33033).
   const stops = useStoppedStages(pipelines);
 
@@ -71,20 +72,21 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
         <div data-direction-pipeline-cards className="flex snap-x gap-2 overflow-x-auto px-4 pb-2">
           {pipelines.map((todo, at) => {
             const rp = todo.role_pipeline!;
+            const state = rolePipelineEffectiveState(rp)!;
             const stopped = stops[at];
-            const rework = rp.state === "rework" || rp.state === "needs_user";
-            const active = rp.state === "running" || rp.state === "rework";
+            const rework = state === "rework" || state === "needs_user";
+            const active = state === "running" || state === "rework" || stopped !== undefined;
             const parallelCurrent = (rp.stages[rp.current]?.verify_seats?.length ?? 0) > 1;
             const shown = rp.stages.slice(0, 3);
             const more = rp.stages.length - shown.length;
             return (
-              <div key={todo.id} data-direction-pipeline-card={todo.id} data-direction-pipeline-state={rp.state}
+              <div key={todo.id} data-direction-pipeline-card={todo.id} data-direction-pipeline-state={state}
                 data-direction-pipeline-stopped={stopped?.stop}
                 className={cx("flex w-64 shrink-0 snap-start flex-col gap-1 rounded-card border-l-2 p-2.5",
                   stopped ? (stopped.red ? "border-red bg-red-tint/50" : "border-orange bg-orange-tint/60")
                     : rework ? "border-orange bg-orange-tint/60" : "border-transparent bg-inset")}>
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", stopped ? (stopped.red ? "bg-red" : "bg-orange") : dot(rp.state))} />
+                  <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", stopped ? (stopped.red ? "bg-red" : "bg-orange") : dot(state))} />
                   <button type="button" onClick={() => openTask(todo.id)} className="min-w-0 flex-1 truncate text-left text-meta font-medium text-ink hover:underline" title={todo.title}>
                     {todo.title}
                   </button>
@@ -97,7 +99,7 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
                       {rp.max_rework_rounds > 0 ? t("role-pipeline.rework_count", { count: rp.rework_rounds, max: rp.max_rework_rounds }) : t("role-pipeline.state_rework")}
                     </span>
                   ) : (
-                    <span className="shrink-0 whitespace-nowrap text-xs text-ink-3">{t(`role-pipeline.state_${rp.state}`)}</span>
+                    <span className="shrink-0 whitespace-nowrap text-xs text-ink-3">{rolePipelineStateWord(state)}</span>
                   )}
                   {active && (
                     <button type="button" data-direction-pipeline-swap disabled={busy || parallelCurrent} onClick={(e) => openSwap(e, todo.id)}

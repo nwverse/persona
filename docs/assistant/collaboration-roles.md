@@ -63,10 +63,29 @@ task detail). A task without a pipeline draws nothing at all: no banner, no empt
 already says it has none, no loading strip and no pipeline request. The plan card keeps the "single Agent / role
 pipeline" choice, and `task_plan.role_pipeline` can start one directly.
 
-When the current stage's Agent of an active pipeline stops without a receipt (cut off by an error, held by a usage
-limit, or never started), the stage line, the compact rail and the direction card say the task's own status in the
-task's word and tone, as the task's row and header do, and mark that stage stopped. The document itself stays
-`running`: nothing is inferred from an Agent stopping, and the pipeline's own word returns when the Agent continues.
+Every surface reads the server-projected `role_pipeline.effective_state` instead of guessing from the stored
+document's `state` alone. The summary fuses the stored pipeline document, the task's lifecycle and wait state, and the
+bound current-stage session's live state:
+
+| `effective_state` | Meaning |
+| --- | --- |
+| `ready`, `running`, `rework`, `pending_review`, `needs_user`, `completed`, `cancelled` | The pipeline document's own state, unchanged. |
+| `receipt_missing` | The bound current-stage Agent stopped normally without delivering a structured receipt. |
+| `interrupted`, `usage_limit`, `failed` | The bound current-stage Agent stopped with a turn error, is waiting on a provider usage limit, or the task failed to start. |
+| `task_waiting` | The task moved to an external wait the pipeline does not drive (for example waiting on a PR). |
+| `closed` | The task was accepted, cancelled, closed or taken over while the pipeline was active. |
+
+The stored document itself is never rewritten to fabricate completion: stages without an accepted receipt stay
+`done: false`, and the effective state preserves that stop honestly. The pipeline's own word returns when the Agent
+continues. `effective_state` is an optional additive field in the Task wire contract (N-1 compatible: an older
+manager omits it, and clients then fall back to the task's own status for the same word and tone).
+
+When a running collaboration pipeline receives `task_review(verdict="rework")` while its current stage is a read-only
+review or verify stage, the server routes the rework through the orchestration back to the nearest earlier writable
+producing stage (within `max_rework_rounds`) and dispatches it there, instead of sending the rework text to the
+read-only reviewing session. When the task is accepted, cancelled, parked to an external wait, or taken over by a new
+agent, the server explicitly closes the active pipeline (`closed_reason`/`closed_at`) while keeping every accepted
+attempt and incomplete stage record.
 
 Upgrading an open single-Agent task by hand is a low-frequency secondary action: with the Labs switch on, its `⋯`
 menu offers **Run as a role pipeline…**, which opens a dialog with the stage composer. If the task already has a
@@ -107,6 +126,12 @@ final review's `pass` moves the pipeline to `pending_review`; nothing is inferre
 
 A review's `changes` sends the work back to the previous stage, at most `max_rework_rounds` times, carrying the review's
 findings, the commit and the summary. At the cap, or on a blocked report, the pipeline moves to `needs_user`.
+`task_review(verdict="rework")` on an active read-only review or verify stage follows the same orchestration path: it
+reopens the nearest earlier writable producing stage as a rework round and dispatches that stage, never the read-only
+reviewer session. When no earlier writable stage exists, the rework is refused there instead of being sent to the
+read-only session. A task accepted, cancelled, parked to an external wait or taken over settles the active pipeline
+as `cancelled` with its `closed_reason`, and stage `done` remains true only for the current stage with an accepted done
+receipt in the current round or an earlier stage whose accepted receipt was not reopened.
 
 The same transitions are available over REST for apps and tests:
 

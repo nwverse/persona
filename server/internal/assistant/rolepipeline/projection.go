@@ -50,9 +50,12 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 	live := p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework || p.State == assistantwire.RolePipelineReady
 	stages := make([]assistantwire.RolePipelineSummaryStage, len(p.Stages))
 	for i, st := range p.Stages {
-		done := i < p.Current
-		if (p.State == assistantwire.RolePipelinePendingReview || p.State == assistantwire.RolePipelineCompleted) && i == p.Current {
-			done = true
+		done := false
+		switch {
+		case i < p.Current:
+			done = stageEverAccepted(p, i)
+		case i == p.Current && (p.State == assistantwire.RolePipelinePendingReview || p.State == assistantwire.RolePipelineCompleted):
+			done = stageAccepted(p, i)
 		}
 		seats := make([]assistantwire.RolePipelineSummarySeat, 0, len(st.VerifySeats))
 		for _, seat := range st.VerifySeats {
@@ -97,7 +100,7 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 		h := p.HotSwaps[len(p.HotSwaps)-1]
 		lastSwap = &assistantwire.RolePipelineSummarySwap{FromRole: h.FromRole, ToRole: h.ToRole}
 	}
-	return &assistantwire.RolePipelineSummary{State: p.State, Current: p.Current, Total: len(p.Stages),
+	return &assistantwire.RolePipelineSummary{State: p.State, EffectiveState: BaseEffectiveState(p), Current: p.Current, Total: len(p.Stages),
 		ReworkRounds: p.ReworkRounds, MaxReworkRounds: p.MaxReworkRounds, Stages: stages,
 		LastHead: lastHead, LastArtifact: lastArtifact, LastFinding: lastFinding, LastSwap: lastSwap,
 		UpdatedAt: p.UpdatedAt}
@@ -304,52 +307,85 @@ func BindStageSession(p *assistantwire.RolePipeline, session assistantwire.RoleP
 	return true
 }
 
-// SyncTaskReview makes task_review authoritative over a pipeline that reached pending_review: an acceptance settles
-// it, a cancellation cancels it, and a supervisor rework reopens the previous producing stage with that note. It
-// reports whether the document changed and whether the reopened stage should be dispatched.
+// SyncTaskReview makes task_review authoritative over a pipeline: an acceptance settles a pending result or closes an
+// active pipeline honestly, a cancellation cancels it, a parking/external wait or task closure/takeover settles an
+// active pipeline out of its active states, and a supervisor rework reopens the previous producing stage with that
+// note. An active review/verify stage is rerouted to its earlier writable producing stage instead of sending the
+// rework to the read-only reviewer. It reports whether the document changed and whether the reopened stage should be
+// dispatched.
 func SyncTaskReview(p *assistantwire.RolePipeline, verdict, note string, now time.Time) (changed, dispatch bool) {
+	res := SyncTaskReviewDetailed(p, verdict, note, now)
+	return res.Changed, res.Dispatch
+}
+
+// SyncTaskReviewDetailed is SyncTaskReview with the rerouted flag the manager needs to avoid also sending a rework to
+// the read-only reviewing session.
+func SyncTaskReviewDetailed(p *assistantwire.RolePipeline, verdict, note string, now time.Time) TaskReviewSync {
 	if p == nil || p.State == assistantwire.RolePipelineCancelled {
-		return false, false
+		return TaskReviewSync{}
 	}
 	switch verdict {
 	case "accepted":
-		if p.State != assistantwire.RolePipelinePendingReview && p.State != assistantwire.RolePipelineNeedsUser {
-			return false, false
+		if p.State == assistantwire.RolePipelinePendingReview || p.State == assistantwire.RolePipelineNeedsUser {
+			p.PersonalTurn = nil
+			p.State = assistantwire.RolePipelineCompleted
+			p.UpdatedAt = now
+			return TaskReviewSync{Changed: true}
 		}
-		p.PersonalTurn = nil
-		p.State = assistantwire.RolePipelineCompleted
+		if CloseForTask(p, assistantwire.RolePipelineClosedTaskAccepted, now) {
+			return TaskReviewSync{Changed: true}
+		}
+		return TaskReviewSync{}
 	case "cancelled":
 		p.PersonalTurn = nil
 		p.State = assistantwire.RolePipelineCancelled
+		p.ClosedReason, p.ClosedAt = assistantwire.RolePipelineClosedTaskCancelled, now
+		p.UpdatedAt = now
+		return TaskReviewSync{Changed: true}
+	case TaskReviewParked:
+		if CloseForTask(p, assistantwire.RolePipelineClosedTaskWaiting, now) {
+			return TaskReviewSync{Changed: true}
+		}
+		return TaskReviewSync{}
+	case TaskReviewClosed:
+		if CloseForTask(p, assistantwire.RolePipelineClosedTaskClosed, now) {
+			return TaskReviewSync{Changed: true}
+		}
+		return TaskReviewSync{}
+	case TaskReviewTakenOver:
+		if CloseForTask(p, assistantwire.RolePipelineClosedTaskTakenOver, now) {
+			return TaskReviewSync{Changed: true}
+		}
+		return TaskReviewSync{}
 	case "rework":
 		if p.Delivery != nil {
-			return false, false
+			return TaskReviewSync{}
 		}
-		if p.State != assistantwire.RolePipelinePendingReview && p.State != assistantwire.RolePipelineNeedsUser && p.State != assistantwire.RolePipelineCompleted {
-			return false, false
-		}
-		from := p.Current
-		target := PreviousProducingStage(p, from)
-		if target < 0 {
-			return false, false
-		}
-		p.ReworkRounds++
-		var findings []string
-		if trimmed := strings.TrimSpace(note); trimmed != "" {
-			if len([]rune(trimmed)) > 300 {
-				trimmed = string([]rune(trimmed)[:300])
+		switch p.State {
+		case assistantwire.RolePipelinePendingReview, assistantwire.RolePipelineNeedsUser, assistantwire.RolePipelineCompleted:
+			from := p.Current
+			target := PreviousProducingStage(p, from)
+			if target < 0 {
+				return TaskReviewSync{}
 			}
-			findings = append(findings, trimmed)
+			reopenTaskRework(p, target, note, now)
+			return TaskReviewSync{Changed: true, Dispatch: true}
+		case assistantwire.RolePipelineRunning, assistantwire.RolePipelineStateRework:
+			target, ok := activeReworkTarget(p)
+			if !ok {
+				if activeReadOnlyStage(p) {
+					return TaskReviewSync{ReadOnlyBlocked: true}
+				}
+				return TaskReviewSync{}
+			}
+			reopenTaskRework(p, target, note, now)
+			return TaskReviewSync{Changed: true, Dispatch: true, Rerouted: true}
+		default:
+			return TaskReviewSync{}
 		}
-		p.Reworks = append(p.Reworks, assistantwire.RolePipelineRework{FromStage: from, ToStage: target, Round: p.ReworkRounds,
-			Findings: findings, Head: LastProducedHead(p), At: now})
-		p.Current, p.State = target, assistantwire.RolePipelineStateRework
-		return true, true
 	default:
-		return false, false
+		return TaskReviewSync{}
 	}
-	p.UpdatedAt = now
-	return true, false
 }
 
 func cmpOr(a, b string) string {
