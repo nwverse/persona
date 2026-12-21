@@ -14,40 +14,15 @@ func scanOpenRollouts(processes []codexProcess) (map[int][]string, bool) {
 	return codexrewrite.ScanOpenRollouts(pids, func() (map[int][]string, bool) { return scanOpenRolloutsOS(processes) })
 }
 
-// A later discovery may already be in flight while a slow descriptor listing
-// finishes. Only the latest scan may retire a known holder. A partial result
-// preserves negative evidence for resume without inheriting control rights.
-func (r *codexRegistry) publishWritersLocked(scan uint64, complete bool, holders, endpoints map[string]string, canQuit map[string]bool) bool {
-	if scan != r.writerScan {
-		return false
-	}
-	if !complete {
-		for id, holder := range r.liveRollouts {
-			if holders[id] == "" {
-				holders[id] = holder
-			}
-		}
-		for id := range holders {
-			canQuit[id] = false
-		}
-	}
-	r.liveRollouts, r.liveEndpoints, r.liveCanQuit = holders, endpoints, canQuit
-	r.writers = codexWriterSnapshot{scan: scan, incomplete: !complete}
-	return true
-}
-
-type codexWriterSnapshot struct {
-	scan       uint64
-	incomplete bool
-}
-
 func (n *Node) writersIncomplete(pass *codexListPass) bool {
 	if n.codices == nil {
 		return false
 	}
-	n.codices.mu.Lock()
-	current := n.codices.writers
-	pending := current.scan != n.codices.writerScan
-	n.codices.mu.Unlock()
-	return pending || current.incomplete || (pass != nil && pass.writers != nil && *pass.writers != current)
+	r := n.codices
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if pass == nil {
+		return r.writers.Incomplete(r.writerScan, nil)
+	}
+	return r.writers.Incomplete(r.writerScan, pass.writers)
 }
