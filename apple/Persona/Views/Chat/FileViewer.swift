@@ -705,10 +705,10 @@ struct FileViewer: View {
                 switch page.kind {
                 case .html:
                     if !page.showSource {
-                        Toggle(isOn: Binding(get: { page.htmlScripts }, set: { page.allowHTML(scripts: $0) })) {
+                        Toggle(isOn: Binding(get: { page.htmlScripts }, set: { page.htmlScripts = $0 })) {
                             Label("Allow Scripts", systemImage: Theme.Icon.code)
                         }
-                        Toggle(isOn: Binding(get: { page.htmlNetwork }, set: { page.allowHTML(network: $0) })) {
+                        Toggle(isOn: Binding(get: { page.htmlNetwork }, set: { page.htmlNetwork = $0 })) {
                             Label("Allow Network Access", systemImage: Theme.Icon.openExternal)
                         }
                     }
@@ -913,8 +913,10 @@ final class FileViewerModel {
     private(set) var notebook: Notebook?
     /// An .html preview's switches (the ⋯ menu): both off until the user turns them on for this file, then kept for it on
     /// this device (`HTMLPreviewChoices`, #38241), so Refresh and opening it again show it as it was left.
-    private(set) var htmlScripts = false
-    private(set) var htmlNetwork = false
+    var htmlScripts = false { didSet { keepHTMLChoice() } }
+    var htmlNetwork = false { didSet { keepHTMLChoice() } }
+    /// Set while the kept choice is put back, which is not a new choice to keep.
+    @ObservationIgnored private var restoringHTML = false
     /// The source as text (code, Markdown's source, JSON before its outline or when it is not JSON).
     private(set) var code: CodeFileSource?
     private(set) var outline: JSONOutlineSource?
@@ -970,11 +972,10 @@ final class FileViewerModel {
         }
     }
 
-    /// The .html preview's switches changed in the ⋯ menu: kept for this file.
-    func allowHTML(scripts: Bool? = nil, network: Bool? = nil) {
-        htmlScripts = scripts ?? htmlScripts
-        htmlNetwork = network ?? htmlNetwork
-        if let htmlKey { HTMLPreviewChoices.shared.set(.init(scripts: htmlScripts, network: htmlNetwork), for: htmlKey) }
+    /// The .html preview's switches changed (the ⋯ menu): kept for this file.
+    private func keepHTMLChoice() {
+        guard !restoringHTML, let htmlKey else { return }
+        HTMLPreviewChoices.shared.set(.init(scripts: htmlScripts, network: htmlNetwork), for: htmlKey)
     }
 
     /// The file the switches are kept for: its full path, so the same file from another session's folder is the same.
@@ -1102,7 +1103,9 @@ final class FileViewerModel {
         if ext == "html" || ext == "htm" {
             kind = .html
             let kept = htmlKey.map(HTMLPreviewChoices.shared.choice(for:)) ?? .off
+            restoringHTML = true
             (htmlScripts, htmlNetwork) = (kept.scripts, kept.network)
+            restoringHTML = false
         }
         let doc = await Task.detached(priority: .userInitiated) { CodeDocument(text: text, language: lang) }.value
         setCode(CodeFileSource(doc))
