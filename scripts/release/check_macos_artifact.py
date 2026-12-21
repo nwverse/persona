@@ -88,6 +88,25 @@ def _asar_offset(entry):
     return None
 
 
+def _unpacked_file(bundle, parts):
+    """Return a regular file under Contents/Resources/app.asar.unpacked with no symlink on any component."""
+    unpacked_root = bundle / "Contents" / "Resources" / "app.asar.unpacked"
+    if unpacked_root.is_symlink() or not unpacked_root.is_dir():
+        return None
+    current = unpacked_root
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            return None
+    if not current.is_file():
+        return None
+    root_real = unpacked_root.resolve()
+    resolved = current.resolve()
+    if resolved == root_real or not resolved.is_relative_to(root_real):
+        return None
+    return current
+
+
 def check_asar(bundle, info):
     """Verify Electron app.asar is non-empty and carries package.json plus its main entrypoint."""
     asar_path = bundle / "Contents" / "Resources" / "app.asar"
@@ -105,6 +124,8 @@ def check_asar(bundle, info):
         return [f"{name}: app.asar is truncated ({len(data)} bytes)"]
     _, header_size, _, header_len = struct.unpack("<IIII", data[:16])
     data_offset = 8 + header_size
+    if data_offset < 16 + header_len:
+        return [f"{name}: app.asar header size overlaps payload"]
     if len(data) < 16 + header_len or len(data) < data_offset:
         return [f"{name}: app.asar header exceeds archive size ({len(data)} bytes)"]
     try:
@@ -118,8 +139,8 @@ def check_asar(bundle, info):
     if not pkg_entry or type(pkg_entry.get("size")) is not int or pkg_entry["size"] <= 0:
         return [f"{name}: app.asar is missing package.json"]
     if pkg_entry.get("unpacked") is True:
-        unpacked_pkg = bundle / "Contents" / "Resources" / "app.asar.unpacked" / "package.json"
-        if unpacked_pkg.is_symlink() or not unpacked_pkg.is_file():
+        unpacked_pkg = _unpacked_file(bundle, ("package.json",))
+        if unpacked_pkg is None:
             return [f"{name}: app.asar unpacked package.json is missing"]
         try:
             pkg_raw = unpacked_pkg.read_bytes()
@@ -148,10 +169,11 @@ def check_asar(bundle, info):
     if not main_entry or type(main_entry.get("size")) is not int or main_entry["size"] <= 0:
         return [f"{name}: app.asar is missing main entrypoint {main_rel}"]
     if main_entry.get("unpacked") is True:
-        unpacked_main = bundle.joinpath("Contents", "Resources", "app.asar.unpacked", *main_parts)
+        unpacked_main = _unpacked_file(bundle, main_parts)
+        if unpacked_main is None:
+            return [f"{name}: app.asar unpacked main entrypoint {main_rel} is missing or truncated"]
         try:
-            valid_unpacked = (not unpacked_main.is_symlink() and unpacked_main.is_file()
-                              and unpacked_main.stat().st_size == main_entry["size"])
+            valid_unpacked = unpacked_main.stat().st_size == main_entry["size"]
         except OSError as error:
             raise CheckError(f"cannot inspect {unpacked_main}: {error}") from error
         if not valid_unpacked:
