@@ -1,6 +1,7 @@
 package summarywriter
 
 import (
+	"cmp"
 	"strings"
 
 	minutesalgo "github.com/nwverse/persona/server/extensions/recording/minutesalgo"
@@ -23,7 +24,7 @@ func langCode(code string) string {
 // minuteLabels are the kb-minutes.* strings for one language.
 type minuteLabels struct {
 	points, decisions, actions, open, conclusions, decided, references, aiNote, partial, materialsTruncated, listSep string
-	whoF, whenF, whereF, attendeesF, ownerF, byF                                                                     func(string) string
+	whoF, whenF, whereF, attendeesF, ownerF, byF, debateStatusF                                                      func(string) string
 	photoF, materialF                                                                                                func(int) string
 	materialNamedF                                                                                                   func(int, string) string
 	materialUnreadableF                                                                                              func(string) string
@@ -50,6 +51,7 @@ var minuteLabelTable = map[string]minuteLabels{
 			return "（材料 " + itoa(n) + "：" + title + "）"
 		},
 		materialUnreadableF: func(reason string) string { return "正文不可读：" + reason },
+		debateStatusF:       func(s string) string { return "（" + s + "）" },
 		debateHeading:       "分歧", debateOpen: "仍有分歧", debateSettled: "已谈拢", debateOutcome: "结果：",
 	},
 	"en": {
@@ -71,6 +73,7 @@ var minuteLabelTable = map[string]minuteLabels{
 			return " (material " + itoa(n) + ": " + title + ")"
 		},
 		materialUnreadableF: func(reason string) string { return "content unavailable: " + reason },
+		debateStatusF:       func(s string) string { return " (" + s + ")" },
 		debateHeading:       "Disagreements", debateOpen: "still disagreed", debateSettled: "settled", debateOutcome: "Outcome: ",
 	},
 	"ja": {
@@ -92,6 +95,7 @@ var minuteLabelTable = map[string]minuteLabels{
 			return "（資料 " + itoa(n) + "：" + title + "）"
 		},
 		materialUnreadableF: func(reason string) string { return "本文を取得できませんでした：" + reason },
+		debateStatusF:       func(s string) string { return "（" + s + "）" },
 		debateHeading:       "意見の相違", debateOpen: "未合意", debateSettled: "合意済み", debateOutcome: "結果：",
 	},
 }
@@ -128,8 +132,8 @@ func minutesRenderOptions(lang string, clock func(float64) string, esc func(stri
 		Debate: minutesalgo.DebateRenderOptions{
 			Labels: minutesalgo.DebateLabels{
 				Heading:       lb.debateHeading,
-				StatusOpen:    "（" + lb.debateOpen + "）",
-				StatusSettled: "（" + lb.debateSettled + "）",
+				StatusOpen:    lb.debateStatusF(lb.debateOpen),
+				StatusSettled: lb.debateStatusF(lb.debateSettled),
 				Outcome:       lb.debateOutcome,
 			},
 			Clock: clock,
@@ -221,7 +225,7 @@ func recapRenderOptions(lang string, clock func(float64) string) recapalgo.Rende
 		if v := lb.gapReasonF(string(r)); v != "" {
 			return v
 		}
-		return string(r)
+		return cmp.Or(string(r), lb.gapUnknown)
 	}
 	return recapalgo.RenderOptions{
 		Labels: recapalgo.Labels{
