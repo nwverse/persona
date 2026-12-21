@@ -166,7 +166,7 @@ func TestSubmissionPendingClientIDAndPaginationBounds(t *testing.T) {
 		}
 	})
 
-	t.Run("mid-pagination failure wraps ErrQueuePaginationIncomplete unless unsupported method", func(t *testing.T) {
+	t.Run("mid-pagination failure wraps ErrQueuePaginationIncomplete", func(t *testing.T) {
 		transient := errors.New("connection reset mid-pagination")
 		pages := 0
 		call := func(_ context.Context, _ string, _ any, result any) error {
@@ -192,8 +192,8 @@ func TestSubmissionPendingClientIDAndPaginationBounds(t *testing.T) {
 			return unsupported
 		}
 		found, err = SubmissionPending(t.Context(), callUnsupported, "thread", "wanted")
-		if found || errors.Is(err, ErrQueuePaginationIncomplete) || !errors.Is(err, unsupported) || pages != 2 {
-			t.Fatalf("mid-pagination -32601 = (%v, %v) after %d pages, want raw unsupported error after 2 pages",
+		if found || !errors.Is(err, ErrQueuePaginationIncomplete) || !errors.Is(err, unsupported) || pages != 2 {
+			t.Fatalf("mid-pagination -32601 = (%v, %v) after %d pages, want ErrQueuePaginationIncomplete wrapping unsupported error after 2 pages",
 				found, err, pages)
 		}
 	})
