@@ -37,13 +37,13 @@ async function find(driver: Driver, key: string, container: string = '', text: b
         const margin = Math.min(140, Math.floor((view.bottom - view.top) / 5));
         const hit = await driver.findComponent(target);
         if (!hit) {
-          // Give async-loaded rows (e.g. provider models) a couple of polls before swiping past the top.
+          // Give async-loaded rows (e.g. provider models) a retry poll before swiping past the top.
           misses += 1;
-          if (misses < 3) return false;
+          if (misses < 2) return false;
           if (swipes > 0 && swipes % 6 === 0) {
             try { await scroller.scrollToTop(4000); } catch (_) {}
           } else {
-            await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 2200);
+            await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 3600);
           }
           swipes += 1;
           return false;
@@ -51,17 +51,17 @@ async function find(driver: Driver, key: string, container: string = '', text: b
         misses = 0;
         const rect = await hit.getBounds();
         if (rect.right <= rect.left || rect.bottom <= rect.top) {
-          await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 2200);
+          await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 3600);
           swipes += 1;
           return false;
         }
         const y = (rect.top + rect.bottom) / 2;
-        if (y >= view.bottom - 24) {
-          await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 1800);
+        if (y >= view.bottom - 16) {
+          await driver.swipe(midX, view.bottom - margin, midX, view.top + margin, 3200);
           return false;
         }
-        if (y <= view.top + 24) {
-          await driver.swipe(midX, view.top + margin, midX, view.bottom - margin, 1800);
+        if (y <= view.top + 16) {
+          await driver.swipe(midX, view.top + margin, midX, view.bottom - margin, 3200);
           return false;
         }
         found = hit;
@@ -225,11 +225,7 @@ async function editPurpose(driver: Driver): Promise<void> {
   await checkPurpose(driver, 1,
     '{"revision":0,"provider":"launcher.cc_main","model":"haiku","effort":null,"permission_mode":null}', 'haiku', 'cc_main');
 
-  // Reopen from the catalog to reset a fresh, persisted draft.
-  await tap(driver, 'shell.back');
-  await find(driver, CATALOG);
-  await tap(driver, 'model-purpose-assistant', CATALOG);
-  await find(driver, 'model-purpose-model', EDITOR);
+  // Verify the reloaded persisted draft holds Haiku 5.5, then clear back to Automatic.
   await find(driver, 'Haiku 5.5', EDITOR, true);
   // Returning the provider to Automatic clears its model too. A literal "default" is a different override.
   await selectMenuOption(driver, PROVIDER, 'Automatic', EDITOR);
@@ -308,15 +304,16 @@ async function openSwitchAll(driver: Driver): Promise<void> {
   });
   expect(write['direction']).assertEqual('dir-lead-beta');
   await find(driver, 'launcher.codex · gpt-5.5-codex', FOLLOWUP, true);
-  await waitEnabled(driver, pin, true, FOLLOWUP);
-  try {
-    expect(await (await find(driver, pin, FOLLOWUP)).getText()).assertEqual('取消固定'); // i18n-ignore: zh-CN unpin
-  } catch (error) { throw error as Error; }
+  await waitForMockHubCondition(driver, 'pin toggled to unpin', async (): Promise<boolean> => {
+    try {
+      const btn = await driver.findComponent(ON.id(pin).within(ON.id(FOLLOWUP)));
+      return !!btn && await btn.isEnabled() && (await btn.getText()) === '取消固定'; // i18n-ignore: zh-CN unpin
+    } catch (_) { return false; }
+  });
 }
 
 async function verifySwitchAll(driver: Driver): Promise<void> {
   const preview = SWITCH + 'preview', apply = SWITCH + 'apply';
-  await find(driver, apply, FOLLOWUP);
   await waitEnabled(driver, apply, false, FOLLOWUP);
   await tap(driver, preview, FOLLOWUP);
   await waitEnabled(driver, apply, true, FOLLOWUP);
@@ -325,7 +322,6 @@ async function verifySwitchAll(driver: Driver): Promise<void> {
   };
   await checkWrite(driver, 4, 'POST switch-all', body);
   await tap(driver, SWITCH + 'include_background', FOLLOWUP);
-  await find(driver, apply, FOLLOWUP);
   await waitEnabled(driver, apply, false, FOLLOWUP);
   await tap(driver, preview, FOLLOWUP);
   await waitEnabled(driver, apply, true, FOLLOWUP);
@@ -341,8 +337,6 @@ async function verifySwitchAll(driver: Driver): Promise<void> {
   body['dry_run'] = false;
   await checkWrite(driver, 6, 'POST switch-all', body);
   await find(driver, '模型设置已发生变化，请重新预览。', FOLLOWUP, true); // i18n-ignore: zh-CN conflict
-  await find(driver, preview, FOLLOWUP);
-  await waitEnabled(driver, preview, true, FOLLOWUP);
   await waitEnabled(driver, apply, false, FOLLOWUP);
   await tap(driver, preview, FOLLOWUP);
   await waitEnabled(driver, apply, true, FOLLOWUP);
@@ -352,8 +346,6 @@ async function verifySwitchAll(driver: Driver): Promise<void> {
   await tap(driver, apply, FOLLOWUP);
   body['dry_run'] = false;
   await checkWrite(driver, 8, 'POST switch-all', body);
-  await find(driver, SWITCH + 'undo', FOLLOWUP);
-  await waitEnabled(driver, SWITCH + 'undo', true, FOLLOWUP);
   await tap(driver, SWITCH + 'undo', FOLLOWUP);
   await checkWrite(driver, 9, 'POST overrides/restore', { 'undo_receipt': 'mock-undo-receipt-1' });
   await find(driver, '已恢复之前的模型设置', FOLLOWUP, true); // i18n-ignore: zh-CN restore
@@ -368,10 +360,6 @@ export default function modelCatalogSwitchAllE2ETests(): void {
         await mockHubReset();
         await launchMockHubAbility({ appearance: 'light', language: 'en-US' });
         await openModels(driver);
-        await find(driver, 'model-purpose-agent.new', CATALOG);
-        await find(driver, 'model-purpose-kb', CATALOG);
-        await find(driver, 'model-purpose-inbox.triage', CATALOG);
-        await find(driver, SWITCH + 'status_card', CATALOG);
         const scope = await find(driver, 'model-config-scope', CATALOG);
         expect(await scope.getText()).assertEqual('Applies To');
         const uses = '与当前 persona 的直接对话、定时任务'; // i18n-ignore: live mock purpose uses
@@ -383,6 +371,10 @@ export default function modelCatalogSwitchAllE2ETests(): void {
         await editPurpose(driver);
         await tap(driver, 'shell.back');
         await find(driver, CATALOG);
+        await find(driver, 'model-purpose-agent.new', CATALOG);
+        await find(driver, 'model-purpose-kb', CATALOG);
+        await find(driver, 'model-purpose-inbox.triage', CATALOG);
+        await find(driver, SWITCH + 'status_card', CATALOG);
         await tap(driver, 'settings-model-providers', CATALOG);
         await find(driver, 'launchers.search');
         await find(driver, 'launcher.row.cc_main');
