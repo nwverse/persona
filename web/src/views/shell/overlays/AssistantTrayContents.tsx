@@ -657,8 +657,9 @@ export function AssistantTrayContents({ tray, id, label, count, openTodos, close
   };
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const pipelines = rolesOn ? todos.filter((todo) => {
-    if (todo.done_at || !todo.role_pipeline) return false;
-    if (!isOpenPipelineState(rolePipelineEffectiveState(todo.role_pipeline))) return false;
+    const state = rolePipelineEffectiveState(todo.role_pipeline);
+    if (!todo.role_pipeline || !isOpenPipelineState(state)) return false;
+    if (todo.done_at && state !== "failed") return false;
     if (manager && !sameManager(todo.manager, manager)) return false;
     if (directWaiting) return true;
     return (

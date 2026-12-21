@@ -62,8 +62,39 @@ type stubTodoWrites interface {
 }
 
 type roleTestHub struct {
-	mu       sync.Mutex
-	sessions []proto.Session
+	mu          sync.Mutex
+	sessions    []proto.Session
+	broadcasts  []json.RawMessage
+	broadcastCh chan struct{}
+	sends       []roleSentMessage
+}
+
+type roleSentMessage struct {
+	Device      string
+	SessionID   string
+	Text        string
+	ClientMsgID string
+}
+
+func (h *roleTestHub) sent() []roleSentMessage {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]roleSentMessage(nil), h.sends...)
+}
+
+func (h *roleTestHub) broadcastMessages() []json.RawMessage {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]json.RawMessage(nil), h.broadcasts...)
+}
+
+func (h *roleTestHub) watchBroadcasts() <-chan struct{} {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.broadcastCh == nil {
+		h.broadcastCh = make(chan struct{}, 16)
+	}
+	return h.broadcastCh
 }
 
 func (h *roleTestHub) setSessions(sessions []proto.Session) {
@@ -89,6 +120,17 @@ func (h *roleTestHub) DeviceCall(_ context.Context, p assistant.DeviceCall) (jso
 		return json.Marshal(map[string]any{"sessions": sessions})
 	case assistantwire.DeviceSessionItems:
 		return json.Marshal(map[string]any{"items": []proto.Item{}})
+	case assistantwire.DeviceSessionSend:
+		var params struct {
+			SessionID   string `json:"session_id"`
+			Text        string `json:"text"`
+			ClientMsgID string `json:"client_msg_id"`
+		}
+		_ = json.Unmarshal(p.Params, &params)
+		h.mu.Lock()
+		h.sends = append(h.sends, roleSentMessage{Device: p.Device, SessionID: params.SessionID, Text: params.Text, ClientMsgID: params.ClientMsgID})
+		h.mu.Unlock()
+		return json.Marshal(map[string]any{"ok": true})
 	default:
 		return json.Marshal(map[string]any{})
 	}
@@ -101,7 +143,17 @@ func (*roleTestHub) AppCall(context.Context, assistant.AppCall) (json.RawMessage
 func (*roleTestHub) NotifyRequest(context.Context, assistant.NotifyRequest) (assistant.NotifyResult, error) {
 	return assistant.NotifyResult{}, nil
 }
-func (*roleTestHub) Broadcast(context.Context, assistant.Broadcast) {}
+func (h *roleTestHub) Broadcast(_ context.Context, b assistant.Broadcast) {
+	h.mu.Lock()
+	h.broadcasts = append(h.broadcasts, append(json.RawMessage(nil), b.Message...))
+	if h.broadcastCh != nil {
+		select {
+		case h.broadcastCh <- struct{}{}:
+		default:
+		}
+	}
+	h.mu.Unlock()
+}
 func (*roleTestHub) Snapshot(context.Context, assistant.Snapshot) (assistant.SnapshotResult, error) {
 	return assistant.SnapshotResult{}, nil
 }
@@ -294,6 +346,8 @@ func TestTodoListProjectsAuthoritativePipelineEffectiveState(t *testing.T) {
 		{id: "t_done", want: "closed", todo: db.TodoRow{DoneAt: &doneAt},
 			session: proto.Session{State: proto.StateWorking, Status: "working"}},
 		{id: "t_failed", want: "failed", todo: db.TodoRow{StartError: "launcher missing"},
+			session: proto.Session{State: proto.StateWorking, Status: "working"}},
+		{id: "t_failed_done", want: "failed", todo: db.TodoRow{StartError: "launcher missing", DoneAt: &doneAt},
 			session: proto.Session{State: proto.StateWorking, Status: "working"}},
 	}
 

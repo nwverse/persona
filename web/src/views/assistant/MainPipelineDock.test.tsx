@@ -190,6 +190,20 @@ describe("MainPipelineDock", () => {
     expect(host.querySelector("[data-pipeline-micro-bar]")?.getAttribute("data-pipeline-micro-bar")).toBe("receipt_missing");
   });
 
+  it("keeps a failed startup pipeline visible even when the task carries done_at", () => {
+    Object.assign(getState(), {
+      todos: [makeTodo("t-fail-start", "Did not start", makeSummary({ state: "ready", effective_state: "failed", current: 0, stages: [
+        { id: rolePipelineStageID("investigate"), kind: "investigate", role: collaborationRoleSlug("@codeinsight") },
+        { id: rolePipelineStageID("implement"), kind: "implement", role: collaborationRoleSlug("@dev") },
+        { id: rolePipelineStageID("review"), kind: "review", role: collaborationRoleSlug("@review") },
+      ] }), { done_at: "2026-12-21T08:05:00Z" })],
+    });
+    renderDock();
+    expect(host.querySelector("[data-pipeline-dock-capsule]")).not.toBeNull();
+    expect(host.querySelector("[data-pipeline-micro-bar]")?.getAttribute("data-pipeline-micro-bar")).toBe("failed");
+    expect(host.querySelector("[data-pipeline-dock-label]")?.textContent).toContain("启动失败");
+  });
+
   it("shows brief handoff transition cue when advancing stages and then settles", () => {
     vi.useFakeTimers();
     Object.assign(getState(), {
@@ -483,11 +497,15 @@ describe("Blind-spot fixes", () => {
     const otherChatPipe = makeTodo("t-pipe-other", "Unrelated main pipeline", makeSummary({ current: 0 }), {
       origin: "conv-main",
     });
+    const failedStart = makeTodo("t-pipe-failed", "Startup failed pipeline", makeSummary({ state: "ready", effective_state: "failed", current: 0 }), {
+      origin: "conv-side", done_at: "2026-12-21T08:05:00Z", start_error: "launcher missing",
+    });
 
     Object.assign(getState(), { todos: [normalTodo, pipeTodo, completedPipe, otherChatPipe] });
     renderDock({ mode: "capsule", conversation: "conv-side", isMain: false, open: false });
     expect(host.querySelector("[data-pipeline-dock-capsule]")?.getAttribute("data-pipeline-dock-count")).toBe("1");
     expect(host.querySelector("[data-pipeline-dock-label]")?.textContent).toContain("实现 2/3");
+    Object.assign(getState(), { todos: [normalTodo, pipeTodo, completedPipe, otherChatPipe, failedStart] });
 
     const entries: AssistantEntries = {
       needsYou: [],
@@ -541,8 +559,70 @@ describe("Blind-spot fixes", () => {
       );
     });
     await act(async () => { await Promise.resolve(); });
-    expect(host.querySelector("[data-pipeline-pulse]")?.textContent).toBe("1 条流水线");
+    expect(host.querySelector("[data-pipeline-pulse]")?.textContent).toBe("2 条流水线");
     expect(host.querySelector('[data-task-slot="c-normal"]')).not.toBeNull();
     expect(host.querySelector('[data-task-slot="c-pipe"]')).not.toBeNull();
+  });
+
+  it("renders the tray pipeline rail outside the row button without a nested-button warning", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const pipeTodo = makeTodo("t-pipe-row", "Pipeline row task", makeSummary({ current: 1 }), {
+        origin: "conv-side",
+        view: { reason: "agent_running", phase: "working" },
+      } as unknown as Partial<Todo>);
+      Object.assign(getState(), { todos: [pipeTodo] });
+      const entries: AssistantEntries = {
+        needsYou: [],
+        verify: [],
+        running: [{
+          kind: "task",
+          key: "t-pipe-row",
+          todo: pipeTodo,
+          card: { id: "c-pipe-row", todo_id: "t-pipe-row", state: "running" },
+          status: "working",
+          countsOpen: true,
+        } as never],
+        runningRoots: new Map([["t-pipe-row", "t-pipe-row"]]),
+        shelved: [],
+        parked: [],
+        review: [],
+        finished: [],
+      };
+      await act(async () => {
+        root.render(
+          <AssistantTrayContents
+            tray="running"
+            id="tray-nested"
+            label="进行中"
+            count={1}
+            openTodos={() => {}}
+            close={() => {}}
+            conversation="conv-side"
+            entries={entries}
+            waiting={[]}
+            directWaiting={false}
+            wrapUp={[]}
+            needsCount={0}
+            ownAsks={[]}
+            openRows={new Set()}
+            toggleRow={() => {}}
+            openOwn={() => {}}
+            showShelved={false}
+            toggleShelved={() => {}}
+          />,
+        );
+      });
+      await act(async () => { await Promise.resolve(); });
+      const rowButton = host.querySelector('[data-task-slot="c-pipe-row"]');
+      expect(rowButton?.tagName).toBe("BUTTON");
+      expect(rowButton?.querySelector("[data-role-pipeline-mini-swap]")).toBeNull();
+      expect(host.querySelector("[data-role-pipeline-mini-swap]")).not.toBeNull();
+      const nestingWarnings = errorSpy.mock.calls.filter((args) =>
+        /cannot appear as a descendant of <button>|validateDOMNesting.*<button>/i.test(args.map(String).join(" ")));
+      expect(nestingWarnings).toEqual([]);
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });

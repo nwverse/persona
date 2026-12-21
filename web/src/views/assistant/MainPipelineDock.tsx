@@ -105,13 +105,21 @@ function useConversationPipelines(conversation: string, isMain: boolean, manager
 
   const activeTodos = useMemo(() => {
     if (!on) return [];
-    const visible = todos.filter((todo) => {
+    const active = todos.filter((todo) => {
       if (!isVisibleInConversation(todo, conversation, isMain, manager)) return false;
       const state = todo.role_pipeline!.state;
       if (todo.done_at) return false;
       return ACTIVE_STATES.has(state);
+    }).filter((todo) => {
+      const state = rolePipelineEffectiveState(todo.role_pipeline);
+      return !!state && ACTIVE_STATES.has(state);
     });
-    return visible.filter((todo) => ACTIVE_STATES.has(rolePipelineEffectiveState(todo.role_pipeline)!));
+    // A real startup failure is settled with a done_at only because its task closed on launch; keep it visible.
+    const failed = todos.filter((todo) =>
+      isVisibleInConversation(todo, conversation, isMain, manager) &&
+      rolePipelineEffectiveState(todo.role_pipeline) === "failed");
+    if (failed.length === 0) return active;
+    return [...new Map([...active, ...failed].map((todo) => [todo.id, todo])).values()];
   }, [on, todos, conversation, isMain, manager]);
 
   const completedLingeringTodos = useMemo(() => {

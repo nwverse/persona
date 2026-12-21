@@ -269,6 +269,10 @@ func (s *Service) saveRolePipeline(ctx context.Context, p *assistantwire.RolePip
 		}
 		row, err := st.PutTodoRolePipeline(ctx, string(p.TodoID), data, expected, now)
 		if errors.Is(err, db.ErrTodoRolePipelineConflict) {
+			// The cached copy is behind the stored document; the caller retries from a fresh read.
+			s.rolePipelines.mu.Lock()
+			delete(s.rolePipelines.byTodo, string(p.TodoID))
+			s.rolePipelines.mu.Unlock()
 			return nil, errRolePipelineConflict
 		}
 		if err != nil {
@@ -420,6 +424,36 @@ func (s *Service) preflightRolePipelineRework(ctx context.Context, t Todo, note 
 		return errors.New("the collaboration pipeline's read-only stage cannot receive rework; nothing was recorded")
 	}
 	return nil
+}
+
+// preflightUserCheckFeedbackPipeline validates owner feedback on a user_check task against the collaboration pipeline
+// before the task is reopened, a decision is recorded or a message is relayed. rerouted is true when the feedback must
+// go back through the pipeline's writable producing stage instead of the task's current Agent session.
+func (s *Service) preflightUserCheckFeedbackPipeline(ctx context.Context, t Todo, note string, now time.Time) (bool, error) {
+	if !s.rolePipelineOn(ctx) {
+		return false, nil
+	}
+	p, err := s.loadRolePipeline(ctx, t.ID)
+	if err != nil {
+		return false, fmt.Errorf("read the collaboration pipeline: %w", err)
+	}
+	if p == nil || p.State == assistantwire.RolePipelineCancelled {
+		return false, nil
+	}
+	if err := s.preflightRolePipelineRework(ctx, t, note, nil, now); err != nil {
+		return false, err
+	}
+	res := rolepipeline.SyncTaskReviewWithChecks(rolepipeline.Clone(p), reviewRework, oneLine(note), nil, now)
+	return res.Rerouted, nil
+}
+
+// syncUserCheckFeedbackRework reopens the pipeline after owner feedback reopened its user_check task.
+func (s *Service) syncUserCheckFeedbackRework(ctx context.Context, t Todo, note string, now time.Time) (rolepipeline.TaskReviewSync, error) {
+	cur := t
+	if latest, ok := s.todoNow(t.ID); ok {
+		cur = latest
+	}
+	return s.syncRolePipelineTaskReviewChecks(ctx, cur, reviewRework, note, nil, now)
 }
 
 // syncRolePipelineTaskReview makes task_review (and task lifecycle closure) authoritative over the pipeline.

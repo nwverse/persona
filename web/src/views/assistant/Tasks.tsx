@@ -736,7 +736,9 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   const hasOpenPipeline = useStore((s) =>
     s.assistant?.collaboration_roles === true &&
     s.todos.some((todo) => {
-      if (todo.done_at || !todo.role_pipeline || !isOpenPipelineState(rolePipelineEffectiveState(todo.role_pipeline))) return false;
+      const state = rolePipelineEffectiveState(todo.role_pipeline);
+      if (!todo.role_pipeline || !isOpenPipelineState(state)) return false;
+      if (todo.done_at && state !== "failed") return false;
       if (manager && !sameManager(todo.manager, manager)) return false;
       if (directWaiting) return true;
       return (

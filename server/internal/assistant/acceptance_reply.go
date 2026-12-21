@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -227,10 +228,26 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.manual_terminal_resume"))
 		return true
 	}
-	// Feedback starts its work round before delivery, which may wait for an offline Agent to resume.
+	// Feedback starts its work round before delivery, which may wait for an offline Agent to resume. A user_check
+	// task's collaboration pipeline is validated and reopened in the same step, then routes the feedback back to its
+	// writable producing stage instead of the review session.
 	var reopenErr error
+	rerouted := false
 	if t.StartError == "" {
-		reopenErr = s.reopenTodo(ctx, id)
+		now := time.Now()
+		if t.Supervision.state(t) == reviewUserCheck {
+			rerouted, reopenErr = s.preflightUserCheckFeedbackPipeline(ctx, t, text, now)
+		}
+		if reopenErr == nil {
+			reopenErr = s.reopenTodo(ctx, id)
+		}
+		if reopenErr == nil && rerouted {
+			var res rolepipeline.TaskReviewSync
+			res, reopenErr = s.syncUserCheckFeedbackRework(ctx, t, text, now)
+			if reopenErr == nil && !res.Rerouted {
+				reopenErr = errors.New("the collaboration pipeline changed while reopening the user_check task; the feedback was not sent")
+			}
+		}
 	}
 	if decideAsk(&current) {
 		defer s.reviewDismissals.actions.release(id)
@@ -263,6 +280,20 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		} else if ok {
 			s.decisionsChanged(ctx, id, at)
 		}
+	}
+	if rerouted {
+		if _, feedErr := s.appendUserCheckFeedbackFeed(ctx, t.Origin, id, msg, routedRelay, text, time.Now()); feedErr != nil {
+			s.logf("task %s: user_check feedback feed: %v", id, feedErr)
+		}
+		if decideAsk(&ask) {
+			if err := s.userDecided(ctx, id, ask.AskedAt); err != nil {
+				s.logf("task %s: finish decision: %v", id, err)
+				return true
+			}
+		}
+		s.answeredInWords(ctx, id, ask.AskedAt)
+		s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, i18n.T(l, "assistant-reports.accept_sent"), media))
+		return true
 	}
 	sendCtx := ctx
 	if decideAsk(&ask) {

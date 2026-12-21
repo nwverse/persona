@@ -31,8 +31,12 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
   const menu = useMenu();
   const [swapTodo, setSwapTodo] = useState<string | null>(null);
 
-  const pipelines = on ? todos.filter((todo) => !todo.done_at && todo.role_pipeline && ACTIVE.includes(rolePipelineEffectiveState(todo.role_pipeline) ?? "") &&
-    (todo.effective_direction_id === sid || todo.direction_id === sid)) : [];
+  const pipelines = on ? todos.filter((todo) => {
+    const state = rolePipelineEffectiveState(todo.role_pipeline) ?? "";
+    if (!todo.role_pipeline || !ACTIVE.includes(state)) return false;
+    if (todo.done_at && state !== "failed") return false;
+    return todo.effective_direction_id === sid || todo.direction_id === sid;
+  }) : [];
   const reworks = pipelines.filter((todo) => rolePipelineEffectiveState(todo.role_pipeline) === "rework").length;
   // A card whose stage Agent stopped without a receipt says the task's own status, as its row does (#33033).
   const stops = useStoppedStages(pipelines);
@@ -111,15 +115,16 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
                 </div>
                 <div className="flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-xs">
                   {shown.map((stage, i) => {
+                    const current = Boolean(stage.current) || i === rp.current;
                     const sentBack = rework && stage.sent_back;
-                    const halted = stage.current && stopped !== undefined;
-                    const glyph = sentBack || halted ? "!" : stage.done ? "✓" : stage.current ? "●" : "○";
+                    const halted = current && stopped !== undefined;
+                    const glyph = sentBack || halted ? "!" : stage.done ? "✓" : current ? "●" : "○";
                     const tone = halted ? (stopped.red ? "text-red" : "text-orange") : sentBack ? "text-orange" : stage.done ? "text-green"
-                      : stage.current ? (rework ? "text-orange" : "text-accent-ink") : "text-ink-3";
+                      : current ? (rework ? "text-orange" : "text-accent-ink") : "text-ink-3";
                     return (
                       <span key={`${stage.id}-${i}`} className="flex shrink-0 items-center gap-1">
                         <span className={`text-xs ${tone}`} aria-hidden>{glyph}</span>
-                        <span className={stage.current ? "font-medium text-ink-2" : "text-ink-3"}>{stage.role}</span>
+                        <span className={current ? "font-medium text-ink-2" : "text-ink-3"}>{stage.role}</span>
                         {i < shown.length - 1 && <span className="text-ink-3" aria-hidden>›</span>}
                       </span>
                     );

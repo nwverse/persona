@@ -81,9 +81,10 @@ group is done only when every seat passed the same locked commit with accepting 
 otherwise unpassed pipeline closes it as `closed` (`closed_reason: task_accepted`) without setting `completed` or
 `FinalPassed`; the UI never paints such a pipeline green. A pipeline whose final stage genuinely passed keeps its passed
 stage `done: true` after it closes. Parallel seats of a closed, paused or superseded round never project as `running`.
-The pipeline's own word returns when the Agent continues. `effective_state` is an optional additive field in the Task
-wire contract (N-1 compatible: an older manager omits it, and clients then fall back to the task's own status for the
-same word and tone).
+The pipeline's own word returns when the Agent continues. A real startup failure stays `failed` and remains visible
+in every Web pipeline entry point even when the failed task row also carries `done_at`. `effective_state` is an
+optional additive field in the Task wire contract (N-1 compatible: an older manager omits it, and clients then fall
+back to the task's own status for the same word and tone).
 
 When a running collaboration pipeline receives `task_review(verdict="rework")` while its current stage is a read-only
 review or verify stage, the server validates the pipeline transition before writing the review ledger, routes the
@@ -95,7 +96,9 @@ pipeline or an unfinished handoff is refused with an explicit error and no ledge
 committed reroute claims its durable delivery synchronously so startup reconciliation can recover a lost reply. When
 the task is accepted, cancelled, closed or taken over by a new agent, the server explicitly closes the active pipeline
 (`closed_reason`/`closed_at`) while keeping every accepted attempt and incomplete stage record; parking only projects
-`effective_state: task_waiting`.
+`effective_state: task_waiting`. Owner feedback on a `user_check` task reopens it and synchronously applies the same
+pipeline rework, returning the feedback to the writable producing stage instead of relaying it to the review session;
+an owner Pass completes the pipeline as `task_review(accepted)` would.
 
 Upgrading an open single-Agent task by hand is a low-frequency secondary action: with the Labs switch on, its `⋯`
 menu offers **Run as a role pipeline…**, which opens a dialog with the stage composer. If the task already has a
