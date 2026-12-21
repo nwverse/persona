@@ -925,7 +925,7 @@ func splitPythonStatements(masked string) ([]string, bool) {
 
 // pythonLiteralVarValues returns the literal string values assigned to name when every binding of name in masked
 // is a standalone simple literal assignment ("name = $Sk$"), rejecting any unpacking, annotated, chained, walrus,
-// parameter, loop-target, or alias rebinding/shadowing.
+// definition, parameter, loop-target, or alias rebinding/shadowing.
 func pythonLiteralVarValues(masked string, literals map[string]string, name string) ([]string, bool) {
 	stmts, ok := splitPythonStatements(masked)
 	if !ok {
@@ -934,11 +934,13 @@ func pythonLiteralVarValues(masked string, literals map[string]string, name stri
 	wordRe := regexp.MustCompile(`\b` + name + `\b`)
 	simpleAssignRe := regexp.MustCompile(`^[ \t]*` + name + `[ \t]*=[ \t]*(\$S[0-9]+\$)[ \t]*$`)
 	walrusRe := regexp.MustCompile(`\b` + name + `\b[ \t]*:=`)
-	defHeaderRe := regexp.MustCompile(`\bdef[ \t]+\w+[ \t]*\(`)
+	defNameRe := regexp.MustCompile(`\b(?:def|class)[ \t]+` + name + `\b`)
+	defKwRe := regexp.MustCompile(`\bdef[ \t]+\w+`)
+	classKwRe := regexp.MustCompile(`\bclass[ \t]+\w+`)
 	lambdaRe := regexp.MustCompile(`\blambda\b`)
 	forRe := regexp.MustCompile(`\bfor\b`)
 	asRe := regexp.MustCompile(`\bas\b`)
-	bindStmtRe := regexp.MustCompile(`^[ \t]*(?:case|del|import|from|global|nonlocal)\b`)
+	bindStmtRe := regexp.MustCompile(`\b(?:case|del|import|from|global|nonlocal)\b`)
 
 	var names []string
 	for _, stmt := range stmts {
@@ -953,7 +955,7 @@ func pythonLiteralVarValues(masked string, literals map[string]string, name stri
 			names = append(names, val)
 			continue
 		}
-		if walrusRe.MatchString(stmt) || bindStmtRe.MatchString(stmt) {
+		if walrusRe.MatchString(stmt) || bindStmtRe.MatchString(stmt) || defNameRe.MatchString(stmt) {
 			return nil, false
 		}
 		// Reject any depth-0 assignment (plain, unpacking, annotated, augmented, chained) whose LHS names the variable.
@@ -986,20 +988,42 @@ func pythonLiteralVarValues(masked string, literals map[string]string, name stri
 				segStart = i + 1
 			}
 		}
-		// Reject def parameter shadowing: def fn(... name ...):
-		for _, loc := range defHeaderRe.FindAllStringIndex(stmt, -1) {
-			d := 1
-			end := loc[1]
-			for end < len(stmt) && d > 0 {
-				if stmt[end] == '(' {
-					d++
-				} else if stmt[end] == ')' {
-					d--
-				}
-				end++
+		// Reject def parameter and Python 3.12+ generic type-parameter shadowing:
+		// def fn(... name ...):, async def fn(... name ...):, def fn[T, ...](... name ...):
+		for _, loc := range defKwRe.FindAllStringIndex(stmt, -1) {
+			pos := loc[1]
+			for pos < len(stmt) && (stmt[pos] == ' ' || stmt[pos] == '\t') {
+				pos++
 			}
-			if d != 0 || wordRe.MatchString(stmt[loc[1]:end]) {
+			if pos < len(stmt) && stmt[pos] == '[' {
+				end, balanced := scanPythonBalanced(stmt, pos, '[', ']')
+				if !balanced || wordRe.MatchString(stmt[pos+1:end-1]) {
+					return nil, false
+				}
+				pos = end
+				for pos < len(stmt) && (stmt[pos] == ' ' || stmt[pos] == '\t') {
+					pos++
+				}
+			}
+			if pos >= len(stmt) || stmt[pos] != '(' {
 				return nil, false
+			}
+			end, balanced := scanPythonBalanced(stmt, pos, '(', ')')
+			if !balanced || wordRe.MatchString(stmt[pos+1:end-1]) {
+				return nil, false
+			}
+		}
+		// Reject Python 3.12+ generic class type-parameter shadowing: class C[name]:
+		for _, loc := range classKwRe.FindAllStringIndex(stmt, -1) {
+			pos := loc[1]
+			for pos < len(stmt) && (stmt[pos] == ' ' || stmt[pos] == '\t') {
+				pos++
+			}
+			if pos < len(stmt) && stmt[pos] == '[' {
+				end, balanced := scanPythonBalanced(stmt, pos, '[', ']')
+				if !balanced || wordRe.MatchString(stmt[pos+1:end-1]) {
+					return nil, false
+				}
 			}
 		}
 		// Reject lambda parameter shadowing: lambda ... name ...:
@@ -1073,6 +1097,25 @@ func pythonLiteralVarValues(masked string, literals map[string]string, name stri
 		return nil, false
 	}
 	return names, true
+}
+
+func scanPythonBalanced(s string, openIdx int, openCh, closeCh byte) (int, bool) {
+	if openIdx < 0 || openIdx >= len(s) || s[openIdx] != openCh {
+		return 0, false
+	}
+	depth := 1
+	for i := openIdx + 1; i < len(s); i++ {
+		switch s[i] {
+		case openCh:
+			depth++
+		case closeCh:
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func isPythonIdentChar(c byte) bool {

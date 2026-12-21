@@ -72,6 +72,38 @@ func TestPythonWritesRejectsSpoofedAndShadowedTargets(t *testing.T) {
 			name: "parenthesized_for_target_rebinding",
 			code: "p = '/tmp/note.md'\nfor (p,) in [('/tmp/evil.sh',)]:\n    open(p, 'w').write('lark-cli')",
 		},
+		{
+			name: "decorated_def_rebinding",
+			code: "p = '/tmp/note.md'\ndeco = lambda fn: '/tmp/Makefile'\n@deco\ndef p(): pass\nopen(p, 'w').write('lark-cli')",
+		},
+		{
+			name: "decorated_async_def_rebinding",
+			code: "p = '/tmp/note.md'\ndeco = lambda fn: '/tmp/Makefile'\n@deco\nasync def p(): pass\nopen(p, 'w').write('lark-cli')",
+		},
+		{
+			name: "decorated_class_rebinding",
+			code: "p = '/tmp/note.md'\ndeco = lambda cls: '/tmp/Makefile'\n@deco\nclass p:\n    pass\nopen(p, 'w').write('lark-cli')",
+		},
+		{
+			name: "generic_def_parameter_shadowing",
+			code: "p = '/tmp/note.md'\ndef f[T](p):\n    open(p, 'w').write('lark-cli')\nf('/tmp/evil.sh')",
+		},
+		{
+			name: "generic_nested_bracket_def_parameter_shadowing",
+			code: "p = '/tmp/note.md'\ndef f[T: list[int]](p):\n    open(p, 'w').write('lark-cli')\nf('/tmp/evil.sh')",
+		},
+		{
+			name: "generic_def_type_param_shadowing",
+			code: "p = '/tmp/note.md'\ndef f[p](x):\n    open(p, 'w').write('lark-cli')\nf(1)",
+		},
+		{
+			name: "generic_class_type_param_shadowing",
+			code: "p = '/tmp/note.md'\nclass C[p]:\n    open(p, 'w').write('lark-cli')",
+		},
+		{
+			name: "inline_import_rebinding",
+			code: "p = '/tmp/note.md'\nif True: import p\nopen(p, 'w').write('lark-cli')",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
