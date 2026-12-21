@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -106,6 +107,17 @@ func RelayInDoubt(err error) bool {
 	var re *rpc.Error
 	return ReplyInDoubt(err) || errors.Is(err, rpc.ErrClosed) ||
 		errors.As(err, &re) && retryableStartup(re.Code) && callerror.Delivered(err) == "yes"
+}
+
+// CardSessionMissing reports err deterministically proves a routed card's reviewer session is gone
+// (session_not_found, a deleted conversation): cardpolicy.CardSessionMissing for a failed relay send, which first
+// excludes a send in doubt (it may have landed).
+func CardSessionMissing(err error) bool {
+	if err == nil || RelayInDoubt(err) {
+		return false
+	}
+	code, coded := ErrorCode(err)
+	return cardpolicy.CardSessionMissing(code, coded, err.Error())
 }
 
 var relayAuthRequiredRe = lazyre.New(`(?i)\bauth(?:entication)?[ _-]required\b`)

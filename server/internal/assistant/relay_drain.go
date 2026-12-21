@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -847,7 +846,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			}
 			leaves := stale || refused && !stays || !keep && (err == nil || (failure == relayFailedGone && !deferGone))
 			// A deterministic session_not_found is classified Refused (not Gone), so the
-			cardSessionMissing := leaves && err != nil && msg.Card != "" && cardpolicy.RelayCardSessionMissing(err)
+			cardSessionMissing := leaves && err != nil && msg.Card != "" && supervisequeue.CardSessionMissing(err)
 			if leaves && err != nil && (failure == relayFailedGone || cardSessionMissing) {
 				// Dropped: a hand-over it carried will not be tried again, marked before the queue without it is saved.
 				s.handoverEnded(msg.Handover, handoverGone)
