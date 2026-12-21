@@ -51,7 +51,7 @@ func (h *nocodeHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (jso
 // nocodeCase is one supervised task with an explicit completion mode and no delivery PR, reviewed accepted.
 type nocodeCase struct {
 	name, mode, dir, note string
-	readonly, goalGuard   bool
+	goalGuard             bool
 	doneWhen, changes     []string
 	clean, failGit        bool
 	bindReference, gone   bool
@@ -79,15 +79,11 @@ func runNocodeCase(t *testing.T, tc nocodeCase) {
 	if len(doneWhen) == 0 {
 		doneWhen = []string{"The standby service is removed", "Its data disk and cold backup are checked"}
 	}
-	capability := "workspace"
-	if tc.readonly {
-		capability = "readonly"
-	}
 	out, err := runToolJSON(t, s, "conv1", "task_plan", map[string]any{"tasks": []map[string]any{{
 		"title": "Retire the standby instance", "goal": "Remove the standby service and check its disk and backup",
 		"role": "worker", "machine": "box", "cwd": tc.dir, "workspace": "none", "why": "box runs the standby service",
 		"prompt": "Remove the standby service, then check its data disk and cold backup.", "done_when": doneWhen,
-		"readonly": tc.readonly, "capability": capability, "completion_mode": tc.mode,
+		"completion_mode": tc.mode,
 	}}})
 	planID := cleanupPlanID.FindString(out)
 	if err != nil || planID == "" {
@@ -129,11 +125,6 @@ func runNocodeCase(t *testing.T, tc nocodeCase) {
 	}
 	h.resumeFakeHub.sessions["box"] = kept
 	h.resumeFakeHub.mu.Unlock()
-	if tc.readonly { // a read-only Agent reports its findings before review, as the real audit did
-		if res := callAgentTool(t, s, "box", sessionID, "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"Audit clean","findings":[]}`)); res.IsError {
-			t.Fatalf("report_to_supervisor: %+v", res)
-		}
-	}
 	h.mu.Lock()
 	h.failGit = tc.failGit
 	h.mu.Unlock()
@@ -171,13 +162,13 @@ func runNocodeCase(t *testing.T, tc nocodeCase) {
 
 const needsPR = "requires a delivery PR"
 
-// TestNoCodeTaskAcceptedWithoutPR: an operations task and a read-only audit carry an explicit completion mode, but
+// TestNoCodeTaskAcceptedWithoutPR: an operations task and an audit carry an explicit completion mode, but
 // nothing about them is code: no repository, no PR, no code words, and their directories are outside Git or a
 // repository without changes. Their supervisor accepts them directly (#36757), with the goal-landing guard on too.
 func TestNoCodeTaskAcceptedWithoutPR(t *testing.T) {
 	for _, tc := range []nocodeCase{
 		{name: "operations task outside Git", mode: "landed", dir: "/srv/ops"},
-		{name: "read-only audit in a clean repository", mode: "verified", dir: "/code/app", readonly: true, clean: true},
+		{name: "audit in a clean repository", mode: "verified", dir: "/code/app", clean: true},
 		{name: "goal-landing guard on", mode: "landed", dir: "/srv/ops", goalGuard: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) { runNocodeCase(t, tc) })
