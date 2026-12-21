@@ -65,10 +65,10 @@ func inspectWAVHeader(buf []byte) (dataOffset int, rate int, status wavHeaderSta
 
 	pos := 12
 	for {
+		if pos+8 > maxWAVHeaderBytes {
+			return 0, 0, wavHeaderNotWAV
+		}
 		if pos+8 > len(buf) {
-			if pos+8 > maxWAVHeaderBytes {
-				return 0, 0, wavHeaderNotWAV
-			}
 			return 0, 0, wavHeaderNeedMore
 		}
 		id := string(buf[pos : pos+4])
@@ -78,10 +78,10 @@ func inspectWAVHeader(buf []byte) (dataOffset int, rate int, status wavHeaderSta
 			return pos, rate, wavHeaderReady
 		}
 		if id == "fmt " && size >= 16 {
-			if uint64(pos)+16 > uint64(len(buf)) {
-				if uint64(pos)+16 > maxWAVHeaderBytes {
-					return 0, 0, wavHeaderNotWAV
-				}
+			if pos+16 > maxWAVHeaderBytes {
+				return 0, 0, wavHeaderNotWAV
+			}
+			if pos+16 > len(buf) {
 				return 0, 0, wavHeaderNeedMore
 			}
 			rate = int(binary.LittleEndian.Uint32(buf[pos+4 : pos+8]))

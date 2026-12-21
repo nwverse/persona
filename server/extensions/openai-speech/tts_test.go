@@ -162,6 +162,30 @@ func TestSpeakStripsStreamedWAVHeaderLongerThan44Bytes(t *testing.T) {
 	}
 }
 
+func TestInspectWAVHeaderRejectsChunksCrossingCap(t *testing.T) {
+	// Place a JUNK chunk so the next chunk header starts at maxWAVHeaderBytes-4,
+	// crossing maxWAVHeaderBytes inside a buffer larger than maxWAVHeaderBytes.
+	junkSize := maxWAVHeaderBytes - 12 - 8 - 4
+	var wav bytes.Buffer
+	wav.WriteString("RIFF")
+	_ = binary.Write(&wav, binary.LittleEndian, uint32(maxWAVHeaderBytes+128))
+	wav.WriteString("WAVE")
+	wav.WriteString("JUNK")
+	_ = binary.Write(&wav, binary.LittleEndian, uint32(junkSize))
+	wav.Write(make([]byte, junkSize))
+	wav.WriteString("LIST")
+	_ = binary.Write(&wav, binary.LittleEndian, uint32(16))
+	wav.Write(make([]byte, 16))
+	wav.WriteString("data")
+	_ = binary.Write(&wav, binary.LittleEndian, uint32(32))
+	wav.Write(make([]byte, 32))
+
+	_, _, status := inspectWAVHeader(wav.Bytes())
+	if status != wavHeaderNotWAV {
+		t.Fatalf("status=%v, want wavHeaderNotWAV when chunk crosses maxWAVHeaderBytes", status)
+	}
+}
+
 func TestSpeechSetupAndErrors(t *testing.T) {
 	// Unconfigured URL -> info.setup == "url", speak -> 503 no_upstream.
 	pl := newPlugin(settingsForm{}, "", "en", nil)
