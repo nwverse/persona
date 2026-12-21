@@ -1117,9 +1117,9 @@ export struct AssistantCards {
     }
   }
 
-  @Builder renderPlan(item: Record<string, Object>, summary: boolean, actionsPinned: boolean) {
+  @Builder renderPlan(item: () => Record<string, Object>, summary: boolean, actionsPinned: boolean) {
     AssistantPlanCard({
-      model: this.model, feed: this.feed, item: item, active: this.active, detailOnly: this.detailOnly,
+      model: this.model, feed: this.feed, item: item(), active: this.active, detailOnly: this.detailOnly,
       summary: summary, actionsPinned: actionsPinned,
       detailButton: (current: Record<string, Object>, view: () => PlanSummaryView): void => this.planDetailButton(current, view),
       editButton: (current: Record<string, Object>): void => this.planEditButton(current),
@@ -1808,7 +1808,8 @@ export struct AssistantCards {
       message: (item: Record<string, Object>): void => this.renderActivity((): Record<string, Object> =>
         this.trayRows.find((row: TaskTrayRow): boolean => row.kind === 'message' && row.id === Wire.text(item, 'id'))?.data || item, true),
       renderPlan: (item: Record<string, Object>, summary: boolean, pinned: boolean): void =>
-        this.renderPlan(item, summary, pinned),
+        this.renderPlan((): Record<string, Object> =>
+          this.trayRows.find((row: TaskTrayRow): boolean => row.kind === 'plan' && row.id === Wire.text(item, 'id'))?.data || item, summary, pinned),
       pinnedPlanActions: (entry: TaskTrayRow, owner: string): void => this.pinnedPlanActions(entry, owner),
       trayIsCurrent: (owner: string): boolean => this.trayOpen && this.active && this.trayOwner === owner && this.trayScope() === owner,
       onContentHeight: (height: number): void => { this.trayContentHeight = height; },
@@ -2376,8 +2377,8 @@ export struct AssistantCards {
       }
     }
     else if (Wire.text(this.item!, 'kind') === 'plan') {
-      if (this.detailOnly) this.renderPlan(this.item!, false, false)
-      else this.renderPlan(this.item!, true, false)
+      if (this.detailOnly) this.renderPlan((): Record<string, Object> => this.item!, false, false)
+      else this.renderPlan((): Record<string, Object> => this.item!, true, false)
     }
     else if (Wire.text(this.item!,'kind')==='brief' || Wire.text(this.item!,'kind')==='today') AssistantBriefCard({model:this.model,feed:this.feed,item:this.item!,active:this.active,onOpenTriage:():void => this.onOpenTriage(),onOpen:(row:ResourceRow):void => this.onOpenResource(row),onOpenRunningTray:():void => this.openTodayRunningTray(),onPreparePrompt:(promptText:string):void => this.prepareTodayPrompt(promptText),onLink:(address:string):void => { if (address.startsWith('persona://') && assistantCardResource(address, this.model.profile.id, this.feed.owner, this.model.sessions.concat(this.model.conversations))) this.openCardResource(address); else if (this.onScopedLink) this.onScopedLink(address, this.feed.owner); else this.onLink(address); }})
     else this.renderActivity((): Record<string, Object> => this.item!, false)

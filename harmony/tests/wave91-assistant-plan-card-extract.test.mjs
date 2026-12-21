@@ -25,8 +25,8 @@ test('Wave 91: the feed and tray delegate Plan rendering without growing the she
     assert.ok(lines < limit, `${name}: ${lines} lines, expected fewer than ${limit}`);
   }
   assert.match(plan, /@ComponentV2\s+export struct AssistantPlanCard\s*\{/);
-  assert.match(cards, /@Builder renderPlan\([^)]*\)\s*\{\s*AssistantPlanCard\(\{/);
-  assert.match(cards, /'kind'\) === 'plan'\) \{\s*if \(this\.detailOnly\) this\.renderPlan\(this\.item!, false, false\)\s*else this\.renderPlan\(this\.item!, true, false\)/);
+  assert.match(cards, /@Builder renderPlan\(item: \(\) => Record<string, Object>, summary: boolean, actionsPinned: boolean\)\s*\{\s*AssistantPlanCard\(\{/);
+  assert.match(cards, /'kind'\) === 'plan'\) \{\s*if \(this\.detailOnly\) this\.renderPlan\(\(\): Record<string, Object> => this\.item!, false, false\)\s*else this\.renderPlan\(\(\): Record<string, Object> => this\.item!, true, false\)/);
   assert.match(cards, /summary: summary, actionsPinned: actionsPinned/);
   assert.match(tray, /entry\.kind === 'plan'\) this\.renderPlan\(entry\.data, false, this\.pinnedTrayPlan\?\.id === entry\.id\)/);
   for (const source of [cards, approval]) assert.doesNotMatch(source, /@Builder (?:planCard|planSummary|plannedTask|editTask)\(|this\.feed\.startPlan\(/);

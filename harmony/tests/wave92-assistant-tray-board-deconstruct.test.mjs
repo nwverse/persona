@@ -122,7 +122,7 @@ test('Wave 92: retained tray getters follow state, row expansion and summary rep
     assert.equal(trayMessage, true);
     calls.push(current().id);
   };
-  host.renderPlan = (data, summary, pinned) => calls.push([data.id, summary, pinned]);
+  host.renderPlan = (current, summary, pinned) => calls.push([current().id, summary, pinned]);
   host.pinnedPlanActions = (row, owner) => calls.push([row.id, owner]);
   const plan = task('needs', 'p', 'plan'), needs = task('needs', 'n');
   host.trayRows = [needs, task('verify', 'v'), task('progress', 'w'), task('needs', 'm', 'message'), plan];

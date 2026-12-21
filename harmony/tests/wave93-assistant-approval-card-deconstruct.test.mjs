@@ -285,8 +285,9 @@ test('Wave 93: receipt rows refresh for recovery, busy and session changes, not 
   view.model.canApprove = () => true; render();
   task.title = 'Second'; render();
   view.feed.busyKeys = ['todo:task']; render();
-  view.model.sessions = [{ machine: 'm', session: 's', key: () => 's', title: 'Session' }]; render();
-  assert.deepEqual(projections, [['First', ''], ['First', 'retry'], ['Second', 'retry'], ['Second', 'retry'], ['Second', 'retry']]);
+  view.model.sessions = [{ machine: 'm', session: 's', key: () => 's', title: 'Session', path: '/a', detail: 'Idle', data: () => ({ plan: { done: 1, total: 3 } }) }]; render();
+  view.model.sessions = [{ machine: 'm', session: 's', key: () => 's', title: 'Session', path: '/b', detail: 'Running', data: () => ({ plan: { done: 2, total: 3 } }) }]; render();
+  assert.deepEqual(projections, [['First', ''], ['First', 'retry'], ['Second', 'retry'], ['Second', 'retry'], ['Second', 'retry'], ['Second', 'retry']]);
   view.detailOnly = false;
   view.receiptButton = (item, projection) => projections.push([item.id, projection.title]);
   task.title = 'Summary'; render();
@@ -338,4 +339,6 @@ test('Wave 93: the expanded tray slot reads a replacement message even with a re
   assert.equal(current(), row.data);
   host.trayRows = [{ ...row, data: { id: 'm', body: { text: 'after' } } }];
   assert.equal(current().body.text, 'after');
+  assert.match(cards, /request\.machine \+ ':' \+ request\.session \+ ':' \+ request\.id/);
+  assert.match(cards, /onLater:\s*\(\):\s*void\s*=>\s*\{\s*if \(this\.decisionVisible\(request, scope\)\) this\.decisionPager\.fold\(this\.decisionIds\);\s*\}/);
 });

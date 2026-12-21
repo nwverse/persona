@@ -292,7 +292,7 @@ export struct AssistantApprovalCard {
         onDockResize: (phase: string, delta: number): void => this.resizeCard(request, phase, delta),
         admission: (): boolean => this.decisionVisible(request, scope),
         onDockFold: (): void => { if (this.decisionVisible(request, scope)) this.decisionPager.fold(this.decisionIds); },
-        onLater: (): void => this.decisionPager.fold(this.decisionIds),
+        onLater: (): void => { if (this.decisionVisible(request, scope)) this.decisionPager.fold(this.decisionIds); },
         onViewTask: (): void => { if (this.supervised && this.decisionVisible(request, scope)) this.openQuestionSource(this.supervised, scope); },
         onLink: (address: string): void => {
           if (this.decisionVisible(request, scope)) this.onLink(address);
@@ -315,7 +315,7 @@ export struct AssistantApprovalCard {
       if (this.shownDecisions.length && this.decisionIds.length > 1) this.decisionNavigation()
       ForEach(this.shownDecisions, (request: Decision): void => {
         this.questionCard(request, this.scope)
-      }, (request: Decision): string => this.scope + ':' + request.id + ':' + request.revision + ':' +
+      }, (request: Decision): string => this.scope + ':' + request.machine + ':' + request.session + ':' + request.id + ':' + request.revision + ':' +
         (request.status === 'resolved' ? 'resolved' : 'active') + ':' + fastTextHash(request.raw))
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
@@ -564,7 +564,10 @@ export struct AssistantActivityCards {
     this.receiptView = projection;
     const task = this.receiptTodo(this.item), agents = Wire.rows(task, 'agents');
     const sessions = this.model.sessions.filter((row: ResourceRow): boolean => agents.some((agent: Record<string, Object>): boolean => Wire.text(agent, 'machine_id') === row.machine && Wire.text(agent, 'session_id') === (row.session || row.id)))
-      .map((row: ResourceRow): string[] => [row.key(), row.title, row.machine, this.model.machineName(row.machine)]);
+      .map((row: ResourceRow): string[] => {
+        const plan = Wire.object(row.data(), 'plan');
+        return [row.key(), row.title, row.machine, this.model.machineName(row.machine), row.path, row.detail, String(Wire.number(plan, 'done')), String(Wire.number(plan, 'total'))];
+      });
     this.receiptViewStamp = JSON.stringify([Wire.text(this.item, 'id'), todo, projection, this.feed.todosReady, Wire.text(task, 'id'), agents, sessions, this.feed.busyKeys.includes('todo:' + todo)]);
   }
 
