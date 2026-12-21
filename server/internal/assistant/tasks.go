@@ -596,6 +596,8 @@ type tasksState struct {
 	admissionClaimsRecovered atomic.Bool
 	// admissionDispatching tracks admission-queue retries currently in flight in this process (by todo ID), under mu.
 	admissionDispatching map[string]int
+	// planTaskStarting tracks todo IDs whose plan start goroutine is currently running (startPlanTaskAsync), under mu.
+	planTaskStarting map[string]int
 }
 
 func newTasksState() tasksState {
@@ -603,6 +605,7 @@ func newTasksState() tasksState {
 		working: map[string]time.Time{}, receipted: map[string]time.Time{}, retrying: map[string]*taskStart{},
 		outcomes: map[string]time.Time{}, reusing: map[string]bool{}, taking: map[string]*taskStart{}, sendsOut: map[[2]string]*sendsOut{},
 		workspaceDispatching: map[string]bool{},
+		planTaskStarting:     map[string]int{},
 		sendsRetryAfter:      sendsRetryEvery,
 		reachAttempts:        agentReachAttempts,
 		reachBackoff:         agentReachBackoff,
@@ -638,6 +641,7 @@ func (s *Service) savePlan(ctx context.Context, p *TaskPlan) error {
 		s.tasks.plans[p.ID] = clonePlan(p)
 		s.tasks.mu.Unlock()
 		traytell.Invalidate()
+		s.snapshotStale()
 		return nil
 	}
 	raw := marshalPlanTasks(p.Tasks)
@@ -645,6 +649,7 @@ func (s *Service) savePlan(ctx context.Context, p *TaskPlan) error {
 		CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt})
 	if err == nil {
 		traytell.Invalidate()
+		s.snapshotStale()
 	}
 	return err
 }
@@ -749,11 +754,15 @@ func (s *Service) movePlanVersion(ctx context.Context, p *TaskPlan, from string,
 			traytell.Invalidate()
 		}
 	}()
-	if from == planOpen && p.State != planOpen {
-		// the card is decided (started, not started, withdrawn): its push leaves the phones it went to (planPushOver)
+	if from != p.State {
+		// The card transitioned state (e.g. open -> started/dismissed): clear any open-plan phone push and
+		// invalidate the cached live snapshot so the next assistant turn sees the updated plan state immediately.
 		defer func() {
 			if moved && err == nil {
-				s.planPushOver(p.ID)
+				if from == planOpen && p.State != planOpen {
+					s.planPushOver(p.ID)
+				}
+				s.snapshotStale()
 			}
 		}()
 	}
@@ -792,12 +801,17 @@ func (s *Service) movePlanWithStandingRevision(ctx context.Context, p *TaskPlan,
 		p.UpdatedAt = time.Now().UTC()
 		moved, err := writer.UpdateTaskPlanWithSettingRevision(ctx, p.ID, from, p.State, marshalPlanTasks(p.Tasks), p.UpdatedAt, previous, standingAuthorizationsKey, expectedRev)
 		if moved && err == nil {
-			traytell.Invalidate()
+			if moved && err == nil {
+				traytell.Invalidate()
+				if from == planOpen && p.State != planOpen {
+					s.planPushOver(p.ID)
+				}
+				if from != p.State {
+					s.snapshotStale()
+				}
+			}
+			return moved, err
 		}
-		if moved && err == nil && from == planOpen && p.State != planOpen {
-			s.planPushOver(p.ID)
-		}
-		return moved, err
 	}
 	s.standingMu.Lock()
 	defer s.standingMu.Unlock()
