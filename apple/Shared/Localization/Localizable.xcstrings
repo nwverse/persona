@@ -87786,24 +87786,24 @@
       },
       "extractionState": "manual"
     },
-    "Downloading %lld%% · %@ / %@": {
+    "Downloading %lld%% · %@ left": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Downloading %1$lld%% · %2$@ / %3$@"
+            "value": "Downloading %1$lld%% · %2$@ left"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ダウンロード中 %1$lld%%・%2$@ / %3$@"
+            "value": "ダウンロード中 %1$lld%%・残り %2$@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在下载 %1$lld%% · %2$@ / %3$@"
+            "value": "正在下载 %1$lld%% · 还剩 %2$@"
           }
         }
       },

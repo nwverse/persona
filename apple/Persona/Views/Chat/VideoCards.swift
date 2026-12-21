@@ -164,7 +164,8 @@ struct AttachedVideoCard: View {
         let total = expected ?? file.size
         if let received {
             guard total > 0 else { return String(localized: "Downloading \(received.storageText)") }
-            return String(localized: "Downloading \(Self.percent(received, of: total))% · \(received.storageText) / \(total.storageText)")
+            let left = max(total - received, 0)
+            return String(localized: "Downloading \(Self.percent(received, of: total))% · \(left.storageText) left")
         }
         if let kept, total > 0 { return String(localized: "\(Self.percent(kept, of: total))% downloaded · Tap to resume") }
         return file.detail

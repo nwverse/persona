@@ -1,7 +1,7 @@
 """Downloads of hundreds of megabytes, streamed from disk, with the faults a phone meets on the way (#37542).
 
-MOCK_BIG_DOWNLOAD=<video>[,<video>]: videos sent from another device in the widget chat, one message with eight
-<persona-file kind="video"> cards ("大视频 1.mp4" … "大视频 8.mp4", at /tmp/bigdl/<n>/; as MOCK_SENT_VIDEO), each the
+MOCK_BIG_DOWNLOAD=<video>[,<video>]: videos sent from another device in the widget chat, one message with nine
+<persona-file kind="video"> cards ("大视频 1.mp4" … "大视频 9.mp4", at /tmp/bigdl/<n>/; as MOCK_SENT_VIDEO), each the
 same file on disk under a path of its own so that one test's download never finds another's copy, and the file in ~/Movies
 on the MacBook (Files page, Save to Files). Its bytes are read from disk as they go out, so it can be any size;
 `…/file/download` answers as the hub's http.ServeContent does (hub/download.go): Content-Length, a strong ETag,
@@ -12,7 +12,7 @@ larger, for tests that only watch the bytes go.
 
 GET /mock/bigdl answers with the file's size and ETag and every answer so far (range asked, status, bytes sent, ms);
 its parameters change what the next answers do:
-  rate=<bytes/s>   send at most that fast (0: as fast as possible)
+  rate=<bytes/s>   send at most that fast, answers on their way too (0: as fast as possible)
   cut=<bytes>      the next answer stops after that many body bytes: the connection is dropped, not ended
   change=1         the file becomes the next one in the list (another ETag)
   down=<s>         a hub restart: answers on the way are dropped and new connections refused for that long
@@ -31,7 +31,7 @@ HELP = ("MOCK_BIG_DOWNLOAD=<video>[,<video>]|gen:<MB>  a video of any size strea
 
 WIDGET = "a1f3c2d4-0000-4000-8000-000000000001"
 FOLDER = "Movies"
-CARDS = 8
+CARDS = 9
 CHUNK = 64 << 10
 
 STATE = {"index": 0, "rate": 0, "cut": None, "reads": []}
@@ -121,7 +121,7 @@ def register(d):
                 h.end_headers()
                 return
         with LOCK:
-            rate, cut = STATE["rate"], STATE["cut"]
+            cut = STATE["cut"]
             STATE["cut"] = None
         h.send_response(status)
         h.send_header("Content-Type", "video/mp4")
@@ -131,7 +131,8 @@ def register(d):
         if status == 206:
             h.send_header("Content-Range", "bytes %d-%d/%d" % (start, size - 1, size))
         h.end_headers()
-        began, sent, dropped = time.monotonic(), 0, False
+        opened = began = time.monotonic()
+        sent, dropped, paced, rate = 0, False, 0, 0
         with LOCK:
             LIVE.add(h.connection)
         try:
@@ -147,15 +148,19 @@ def register(d):
                         break
                     h.wfile.write(data)
                     sent += len(data)
+                    with LOCK:
+                        now_rate = STATE["rate"]
+                    if now_rate != rate:  # a new rate counts from here
+                        rate, began, paced = now_rate, time.monotonic(), sent
                     if rate:
-                        time.sleep(max(0.0, began + sent / rate - time.monotonic()))
+                        time.sleep(max(0.0, began + (sent - paced) / rate - time.monotonic()))
             h.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             dropped = True
         finally:
             with LOCK:
                 LIVE.discard(h.connection)
-        log(which, asked, if_range, status, sent, int((time.monotonic() - began) * 1000), start=start, dropped=dropped)
+        log(which, asked, if_range, status, sent, int((time.monotonic() - opened) * 1000), start=start, dropped=dropped)
         if dropped:
             h.close_connection = True
             try:

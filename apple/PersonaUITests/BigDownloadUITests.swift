@@ -8,6 +8,8 @@ import XCTest
 // `BIGDL <test> ms=… sent=… size=… answers=… …` with what it measured. PERSONA_SHOTS saves screenshots there too.
 final class BigDownloadUITests: XCTestCase {
     private let widget = "a1f3c2d4-0000-4000-8000-000000000001"
+    /// The system player opened on the downloaded video (`finish`): a real video is whole and plays.
+    private var played = false
 
     /// When each test starts and ends, for what an end-to-end run measures beside it (memory, the files kept).
     override func setUp() {
@@ -118,6 +120,7 @@ final class BigDownloadUITests: XCTestCase {
         print("BIGDL-DONE \(name) at=\(Date.now.timeIntervalSince1970)") // what comes after is the player, not the download
         let close = app.buttons.matching(NSPredicate(format: "label IN %@", ["关闭", "Close", "完成", "Done"])).firstMatch
         if close.waitForExistence(timeout: 5) {
+            played = true
             let at = close.frame
             for _ in 0..<4 where close.exists {
                 app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: at.midX, dy: at.midY)).tap()
@@ -148,7 +151,7 @@ final class BigDownloadUITests: XCTestCase {
     private func report(_ name: String, ms: Int, _ reads: [Mock.Read], size: Int, _ extra: String = "") {
         let ranges = reads.map { "\($0.status):\($0.start)+\($0.sent)\($0.dropped ? "x" : "")" }.joined(separator: ",")
         print("BIGDL \(name) ms=\(ms) sent=\(reads.reduce(0) { $0 + $1.sent }) size=\(size) answers=\(reads.count) "
-              + "again=\(again(reads)) [\(ranges)] \(extra)")
+              + "again=\(again(reads)) played=\(played) [\(ranges)] \(extra)")
     }
 
     /// Bytes sent more than once: a dropped answer's count is what the mock wrote, and what was still on its way when
@@ -325,17 +328,18 @@ final class BigDownloadUITests: XCTestCase {
     }
 
     /// The card while it downloads and after a second tap stops it (PERSONA_SHOTS: bigdl-card-downloading,
-    /// bigdl-card-stopped), for the screen's review in light and dark.
+    /// bigdl-card-stopped), for the screen's review in light and dark. Card 9: the scenarios have 1 to 8.
     @MainActor func testCardShots() throws {
         let size = try mock("reset=1").size
         _ = try mock("rate=\(max(size / 40, 1 << 20))")
         let app = try launch()
-        let card = card(app, 1)
+        let card = card(app, 9)
         card.tap()
         _ = watch(card, limit: 30) { (Self.percent($0) ?? 0) >= 20 }
         shot(app, "bigdl-card-downloading")
         card.tap()
         let stopped = watch(card, limit: 10) { !self.downloading($0) }
+        Thread.sleep(forTimeInterval: 1) // the text's change has faded in
         shot(app, "bigdl-card-stopped")
         XCTAssertTrue(status(card).contains("已下载") || status(card).contains("downloaded"), "no stopped state: \(stopped)")
     }

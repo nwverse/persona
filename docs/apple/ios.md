@@ -3527,7 +3527,7 @@ Every download of a computer's file to the phone (the chat's video cards, Save t
 - **Retries**: no network, a cut connection, a timeout, a 502 / 503 / 504 or a body short of its length is tried again after 2, 4 and 8 s (at once when the phone's network comes back), counted from the first again whenever a try got further. After that the error says how far it got (`DownloadInterrupted`) and the bytes stay for the next try. Cancelling keeps them too; any other failure (404, a refusal) drops them.
 - **Done** only with as many bytes as the total; the hub has no content hash to check.
 - **Background**: the video card and Save to Files hold a background task (`BackgroundTaskLease`), the half minute or so iOS gives an app leaving the screen. A suspended download goes on from the kept bytes once the app is back (a background session: #37543).
-- **The chat's video card** says "Downloading 45% · 216 MB / 480 MB". Stopped (a second tap, scrolled away, cut off, the app killed), it says "45% downloaded · Tap to resume", and the next tap goes on from there.
+- **The chat's video card** says "Downloading 45% · 264 MB left" (one line on a 390-pt phone). Stopped (a second tap, scrolled away, cut off, the app killed), it says "45% downloaded · Tap to resume", and the next tap goes on from there.
 - **Tests**: `ResumableDownloadTests` (a URLProtocol hub with Range, If-Range, cuts and changed files) and `BigDownloadUITests` against `MOCK_BIG_DOWNLOAD` (docs/operations/testing.md). The hub's side is `http.ServeContent` over the node's chunk reads (`TestDownloadStreamsWholeFileAndRanges`).
 
 ## Editing a file (#5829)
