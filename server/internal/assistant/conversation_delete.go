@@ -380,6 +380,11 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 			return err
 		}
 	}
+	if err := s.cleanupAgentConversationPlacement(ctx, id); errors.Is(err, settings.ErrProfileConflict) {
+		return &rpc.Error{Code: "cleanup_conflict", Message: i18n.T(s.lang(ctx), "extension-status.settings_moved")}
+	} else if err != nil {
+		return err
+	}
 	s.invalidateSpaceCatalog()
 	s.clearConversationOriginDevice(id)
 	s.logicalHistory().LogicalChanged()

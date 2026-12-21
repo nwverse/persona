@@ -1602,6 +1602,19 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 		pick.Pinned = pinned[id]
 		view(id, p.MachineID).ModelPick = pick
 	}
+	for _, placed := range cfg.normalizedAgentConversations() {
+		id := string(placed.ConversationID)
+		if id == cfg.Main || (cfg.BackgroundSupervisor != "" && id == cfg.BackgroundSupervisor) || slices.Contains(cfg.Leaders, id) {
+			continue
+		}
+		if cur := views[id]; cur != nil {
+			if cur.Origin != OriginAside {
+				cur.ListedInAgents = true
+			}
+			continue
+		}
+		view(id, string(placed.MachineID)).ListedInAgents = true
+	}
 	return views, view, titles, partial
 }
 

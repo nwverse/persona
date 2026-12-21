@@ -192,6 +192,9 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 		}
 		var err error
 		added, err = convpins.Promote(ctx, write, &v.PinnedConversations, &v.Leaders, id, machine, leadersMost, s.sameMachine)
+		if err == nil && dropAgentConversation(&v.AgentConversations, id) {
+			added = true
+		}
 		return err
 	}, profileEditOptions{changed: &added}); err != nil {
 		return nil, err
@@ -470,6 +473,7 @@ func (s *Service) routeRoutes() {
 		return "", "", "", false, nil
 	})
 	convpins.Register(s.handle, s.managerIdentity(), validSessionID, s.editPin)
+	s.registerConversationPlacementRoutes()
 	convpins.DirectionHandoffRoute(s.handle, validSessionID, func(ctx context.Context, id string, req assistantwire.DirectionHandoffRequest) (assistantwire.DirectionHandoffResponse, error) {
 		if err := s.repairDirectionLeaders(ctx); err != nil {
 			return assistantwire.DirectionHandoffResponse{}, err
@@ -525,6 +529,9 @@ func (s *Service) editPin(ctx context.Context, command convpins.Command) (receip
 			}
 			return s.canonical(machine), nil
 		})
+		if err == nil && receipt.Pinned && dropAgentConversation(&value.AgentConversations, string(receipt.ConversationID)) {
+			receipt.Changed = true
+		}
 		return err
 	}, profileEditOptions{changed: &receipt.Changed})
 	if err == nil {
