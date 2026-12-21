@@ -122,14 +122,12 @@ func (s *Service) observeSettledToolItems(parent context.Context, machine, sessi
 		func(m string, page dc.SettledPage) { s.observeToolItems(m, nil, page) },
 		s.logf)
 }
-
-// settledTodoView projects the root to-do ledger into the dispatchcontrol DTO.
 func settledTodoView(t Todo) dc.SettledTodo {
 	v := dc.NewSettledTodo(t.ID, t.Project, t.DoneAt != nil, string(t.Phase)).WithWaitState(t.WaitState != nil)
 	if s := t.Supervision; s != nil {
 		var lastReviewAt time.Time
-		if n := len(s.Reviews); n > 0 {
-			lastReviewAt = s.Reviews[n-1].At
+		if len(s.Reviews) > 0 {
+			lastReviewAt = s.Reviews[len(s.Reviews)-1].At
 		}
 		v = v.WithSupervision(s.state(t), s.Waits != nil, s.Round, lastReviewAt, s.DoneWhen)
 	}
