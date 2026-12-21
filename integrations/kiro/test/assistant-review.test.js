@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { shellCommand, stripAssistantContext } from '../lib/assistant.js'
+import { hasCommandField, shellCommand, stripAssistantContext } from '../lib/assistant.js'
 import { addItem, reconcileReplay, transcript } from '../lib/items.js'
 
 test('replayed assistant prompts lose the context and view-error blocks, quoted context stays', () => {
@@ -19,6 +19,20 @@ test('a shell payload with two different command fields is not inspectable', () 
   assert.equal(shellCommand({ command: 'echo ok', cmd: 'mail-gate send' }), undefined)
   assert.equal(shellCommand({ command: '  ', cmd: 'ls' }), 'ls')
   assert.equal(shellCommand({}), undefined)
+})
+
+test('non-string command/cmd fields are detected and treated as uninspectable', () => {
+  assert.equal(shellCommand({ command: 'echo ok', cmd: ['mail-gate', 'send'] }), undefined)
+  assert.equal(shellCommand({ command: ['mail-gate', 'send'], cmd: 'echo ok' }), undefined)
+  assert.equal(shellCommand({ cmd: ['mail-gate', 'send'] }), undefined)
+  assert.equal(shellCommand({ command: { argv: ['mail-gate', 'send'] } }), undefined)
+  assert.equal(hasCommandField({ cmd: ['mail-gate', 'send'] }), true)
+  assert.equal(hasCommandField({ command: { argv: ['mail-gate', 'send'] } }), true)
+  assert.equal(hasCommandField({ command: 42 }), true)
+  assert.equal(hasCommandField({ command: 'echo ok', cmd: ['mail-gate', 'send'] }), true)
+  assert.equal(hasCommandField({ command: '  ', cmd: '' }), false)
+  assert.equal(hasCommandField({ command: null, cmd: undefined }), false)
+  assert.equal(hasCommandField({}), false)
 })
 
 function items(list) {
