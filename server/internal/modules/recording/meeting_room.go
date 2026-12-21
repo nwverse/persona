@@ -204,7 +204,7 @@ func (s *Recordings) roomStart(ctx context.Context, w *writers.Writers, id strin
 	if err != nil {
 		return time.Time{}
 	}
-	got, problem, err := s.roomCreate(ctx, machine, room.SessionID, r)
+	got, problem, err := s.roomCreate(ctx, machine, sid, r)
 	switch {
 	case problem != "":
 		return unavailable(problem)
@@ -278,8 +278,11 @@ func (s *Recordings) roomCreate(ctx context.Context, machine, sid string, r reco
 	if err := s.guestSetRoom(ctx, machine, sid, string(r.ID), roomTools...); err != nil {
 		return "", "", err // its tool calls could not be told from an ordinary guest's
 	}
-	s.originSet(ctx, machine, sid, OriginMeeting, string(r.ID), "")
-	s.titleFixed(machine, sid, r.StartedAt, titleMeeting, feedMeetingName(r, s.location(ctx)))
+	adopted := r.Conv != nil && r.Conv.Room != nil && r.Conv.Room.SessionID != "" && r.Conv.Room.SessionID != sid
+	if !adopted {
+		s.originSet(ctx, machine, sid, OriginMeeting, string(r.ID), "")
+		s.titleFixed(machine, sid, r.StartedAt, titleMeeting, feedMeetingName(r, s.location(ctx)))
+	}
 	text := prompts.RenderMeetingRoomHeader(roomHeader(r, lang, s.location(ctx)))
 	params := map[string]any{"cwd": prep.Cwd, "text": text, "new_session_id": sid, "is_main": false,
 		"guest":          map[string]any{"tools": roomTools, "kind": guestKindMeeting, "web_read": allowWebRead},
@@ -328,6 +331,10 @@ func (s *Recordings) roomCreate(ctx context.Context, machine, sid string, r reco
 		s.originDrop(ctx, sid)
 		s.titleFixed(machine, res.SessionID, r.StartedAt, titleMeeting, feedMeetingName(r, s.location(ctx)))
 		return res.SessionID, "", nil
+	}
+	if adopted {
+		s.originSet(ctx, machine, sid, OriginMeeting, string(r.ID), "")
+		s.titleFixed(machine, sid, r.StartedAt, titleMeeting, feedMeetingName(r, s.location(ctx)))
 	}
 	return sid, "", nil
 }
