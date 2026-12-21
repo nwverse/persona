@@ -71,8 +71,11 @@ async function find(driver: Driver, value: string, container: string = '', text:
         const fraction = scrollerId === DETAIL ? 3 : 2;
         const step = Math.max(120, Math.floor((view.bottom - view.top) / fraction));
         const half = Math.floor(step / 2);
-        if (!hit) {
-          diag = 'miss=' + String(misses + 1) + ' swipes=' + String(swipes) + ' view=' + JSON.stringify(view);
+        const rect = hit ? await hit.getBounds() : undefined;
+        const emptyRect = !rect || rect.right <= rect.left || rect.bottom <= rect.top;
+        if (!hit || emptyRect) {
+          diag = (hit ? 'empty rect=' + JSON.stringify(rect) : 'miss=' + String(misses + 1)) +
+            ' swipes=' + String(swipes) + ' view=' + JSON.stringify(view);
           misses += 1;
           if (misses < 2) return false;
           if (swipes > 0 && swipes % 12 === 0) {
@@ -84,13 +87,7 @@ async function find(driver: Driver, value: string, container: string = '', text:
           return false;
         }
         misses = 0;
-        const rect = await hit.getBounds();
         diag = 'hit rect=' + JSON.stringify(rect) + ' view=' + JSON.stringify(view) + ' swipes=' + String(swipes);
-        if (rect.right <= rect.left || rect.bottom <= rect.top) {
-          await driver.swipe(midX, midY + half, midX, midY - half, 1200);
-          swipes += 1;
-          return false;
-        }
         const y = (rect.top + rect.bottom) / 2;
         if (y >= view.bottom - 20) {
           await driver.swipe(midX, midY + half, midX, midY - half, 1000);

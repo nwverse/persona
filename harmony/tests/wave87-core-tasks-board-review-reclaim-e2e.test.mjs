@@ -272,6 +272,45 @@ test('help advertises review without opting ordinary blocker fixtures into its r
   assert.deepEqual(fallback, { ok: true });
 });
 
+test('CoreTasksView queues detail reopen during dismissal even before onAppear completes', async () => {
+  const src = read('../entry/src/main/ets/components/CoreTasksView.ets');
+  const closeFn = src.match(/private closeDetailSheet\(\): void \{[\s\S]*?\n  \}/)?.[0];
+  const openFn = src.match(/private async openTaskById\([\s\S]*?\n  \}/)?.[0];
+  const onDisappear = src.match(/bindSheet\(\$\$this\.detailSheetOpen[\s\S]*?onDisappear: \(\) => \{([\s\S]*?)\n          \}/)?.[1];
+  assert.ok(closeFn && openFn && onDisappear, 'expected detail sheet lifecycle handlers in CoreTasksView.ets');
+  const make = new Function('Haptics', 'return ' + stripTypeScriptTypes(`class Host {
+    directDetailOnly = false;
+    showSplitDetail = false;
+    detailSheetOpen = false;
+    detailSheetDismissing = false;
+    pendingDetailReopen = false;
+    blockerSheetOpen = false;
+    selectedTaskId = '';
+    selectedTaskManager = '';
+    loaded = [];
+    activeManagerId() { return 'assistant'; }
+    async loadTaskDetail(id, mgr) { this.loaded.push([id, mgr]); }
+    ${closeFn}
+    ${openFn}
+    disappear() { ${onDisappear} }
+  }`));
+  const host = new (make({ selection() {} }))();
+  // First task opens; dismissal starts immediately (before onAppear ever fires); second task is selected mid-dismiss.
+  await host.openTaskById('todo_demo_report', 'assistant');
+  assert.equal(host.detailSheetOpen, true);
+  host.closeDetailSheet();
+  assert.equal(host.detailSheetOpen, false);
+  assert.equal(host.detailSheetDismissing, true);
+  await host.openTaskById('todo_demo_prep', 'assistant');
+  assert.equal(host.pendingDetailReopen, true);
+  assert.equal(host.detailSheetOpen, false);
+  host.disappear();
+  assert.equal(host.detailSheetDismissing, false);
+  assert.equal(host.pendingDetailReopen, false);
+  assert.equal(host.detailSheetOpen, true);
+  assert.deepEqual(host.loaded, [['todo_demo_report', 'assistant'], ['todo_demo_prep', 'assistant']]);
+});
+
 test('Harmony shell line budgets', () => {
   for (const [path, limit] of [['pages/Index.ets', 6800], ['components/Conversation.ets', 6500]]) {
     const lines = read('../entry/src/main/ets/' + path).trimEnd().split('\n').length;

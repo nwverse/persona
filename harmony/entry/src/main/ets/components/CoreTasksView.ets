@@ -184,10 +184,17 @@ export struct CoreTasksView {
     return rec;
   }
 
+  private closeDetailSheet(): void {
+    if (this.detailSheetOpen) {
+      this.detailSheetDismissing = true;
+      this.detailSheetOpen = false;
+    }
+    this.pendingDetailReopen = false;
+  }
+
   private openTaskLink(address: string, manager: string): void {
     if (!address.trim()) return;
-    this.detailSheetOpen = false;
-    this.pendingDetailReopen = false;
+    this.closeDetailSheet();
     if (this.onScopedLink) {
       this.onScopedLink(address, manager);
       return;
@@ -237,7 +244,7 @@ export struct CoreTasksView {
   @Local private detailError: string = '';
   @Local private detailNotFound: boolean = false;
   @Local private detailSheetOpen: boolean = false;
-  private detailSheetVisible: boolean = false;
+  private detailSheetDismissing: boolean = false;
   private pendingDetailReopen: boolean = false;
   @Local private actionBusy: boolean = false;
 
@@ -554,6 +561,7 @@ export struct CoreTasksView {
     this.detailError = '';
     this.detailNotFound = false;
     this.detailSheetOpen = false;
+    this.detailSheetDismissing = false;
     this.pendingDetailReopen = false;
     this.composerOpen = false;
     this.creating = false;
@@ -856,7 +864,7 @@ export struct CoreTasksView {
     this.selectedTaskId = cleanId;
     this.selectedTaskManager = (manager || '').trim() || this.activeManagerId();
     if (!this.directDetailOnly && !this.showSplitDetail) {
-      if (this.detailSheetVisible && !this.detailSheetOpen) {
+      if (this.detailSheetDismissing) {
         this.pendingDetailReopen = true;
       } else {
         this.pendingDetailReopen = false;
@@ -1261,8 +1269,7 @@ export struct CoreTasksView {
       this.detail = undefined;
       this.selectedTaskId = '';
       this.selectedTaskManager = '';
-      this.detailSheetOpen = false;
-    this.pendingDetailReopen = false;
+      this.closeDetailSheet();
       if (!this.directDetailOnly) {
         await this.loadList(true);
       }
@@ -2438,7 +2445,7 @@ export struct CoreTasksView {
         title: this.detail?.task.title || tr('core_tasks_tab_label'),
         closeIdentity: 'core_tasks.detail.close',
         showDivider: true,
-        onClose: () => { this.detailSheetOpen = false; }
+        onClose: () => { this.closeDetailSheet(); }
       })
       Column() {
         this.detailPane()
@@ -3301,18 +3308,18 @@ export struct CoreTasksView {
           dragBar: true,
           showClose: false,
           backgroundColor: Colors.sheetBackground,
-          onAppear: () => {
-            this.detailSheetVisible = true;
+          onWillDismiss: (dismissSheetAction: DismissSheetAction) => {
+            this.detailSheetDismissing = true;
             this.pendingDetailReopen = false;
+            dismissSheetAction.dismiss();
           },
           onDisappear: () => {
-            this.detailSheetVisible = false;
+            this.detailSheetDismissing = false;
             if (this.pendingDetailReopen) {
               this.pendingDetailReopen = false;
               this.detailSheetOpen = true;
             } else {
               this.detailSheetOpen = false;
-    this.pendingDetailReopen = false;
             }
           }
         })
