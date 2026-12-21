@@ -14,7 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistant/taskconversation"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -131,7 +131,7 @@ func TestTaskConversationAPICreatesIndependentTasksWithoutAGroup(t *testing.T) {
 		row := request[struct {
 			Todo assistant.Todo `json:"todo"`
 		}](t, s, http.MethodGet, "/api/v1/todos/"+receipt.TaskID, "full", nil, http.StatusOK).Todo
-		if row.Thread != nil || row.Origin != "conv1" || row.Supervision == nil || len(row.Agents) != 1 || row.Agents[0].SessionID != receipt.Session.SessionID {
+		if row.Thread != nil || row.Origin != receipt.Session.SessionID || row.Supervision == nil || len(row.Agents) != 1 || row.Agents[0].SessionID != receipt.Session.SessionID {
 			t.Fatalf("task lost isolation or overview supervision: %+v", row)
 		}
 	}
@@ -146,12 +146,12 @@ func TestTaskConversationPersistsBindingBeforeDeliveryAndAcrossRestart(t *testin
 	s, h := newIndependentTaskService(t, database)
 	checked := false
 	h.beforeSend = func(session proto.Session) {
-		row, err := database.GetTodo(t.Context(), taskconversation.ID(session))
+		row, err := database.GetTodo(t.Context(), taskapp.ConversationID(session))
 		if err != nil || row == nil {
 			t.Fatalf("instruction preceded task persistence: %v", err)
 		}
 		links, err := database.ListAllTodoAgents(t.Context())
-		if err != nil || len(links) != 1 || links[0].TodoID != row.ID || links[0].SessionID != session.SessionID || links[0].Via != taskconversation.Via {
+		if err != nil || len(links) != 1 || links[0].TodoID != row.ID || links[0].SessionID != session.SessionID || links[0].Via != taskapp.ConversationVia {
 			t.Fatalf("instruction preceded its binding: %+v %v", links, err)
 		}
 		checked = true
@@ -196,5 +196,66 @@ func TestTaskConversationToolUsesTheSameTaskEntry(t *testing.T) {
 	out, err := runToolJSON(t, s, "conv1", "conversation_new", map[string]any{"task": true, "text": "Write a travel checklist", "machine_id": "server"})
 	if err != nil || !strings.Contains(out, "Task: todo_") || len(h.delivered) != 1 {
 		t.Fatalf("tool lost task mode: %s %v", out, err)
+	}
+}
+
+func TestTaskConversationRelinkPreservesIsolationInMemoryAndPostgres(t *testing.T) {
+	for _, persisted := range []bool{false, true} {
+		t.Run(fmt.Sprint(persisted), func(t *testing.T) {
+			var database *db.DB
+			if persisted {
+				database = openIsolatedManagerDB(t)
+			}
+			s, h := newIndependentTaskService(t, database)
+			a := startIndependentTask(t, s, "TASK_A_REQUEST", "", http.StatusOK)
+			b := startIndependentTask(t, s, "TASK_B_REQUEST", "", http.StatusOK)
+			link := assistant.TodoLinkParams{TodoID: b.TaskID, MachineID: b.Session.MachineID, SessionID: b.Session.SessionID}
+			if _, err := s.TodoLink(t.Context(), link); err != nil {
+				t.Fatal(err)
+			}
+			assertIsolated := func(s *assistant.Service) {
+				got := s.Context(t.Context(), assistant.ContextParams{MachineID: b.Session.MachineID, SessionID: b.Session.SessionID, PrepareRecovery: true})
+				if !strings.Contains(got.Text, `kind="task"`) || !strings.Contains(got.Text, "TASK_B_REQUEST") || strings.Contains(got.Text+got.Recovery, "TASK_A_REQUEST") {
+					t.Fatalf("membership update lost isolation: %+v", got)
+				}
+			}
+			assertIsolated(s)
+			link.TodoID = a.TaskID
+			if _, err := s.TodoLink(t.Context(), link); err == nil {
+				t.Fatal("isolated execution reassigned to a different task")
+			}
+			assertIsolated(s)
+			if database != nil {
+				// Reproduce a pre-fix membership writer, then reconstruct solely from durable rows.
+				if _, err := database.LinkTodoAgentWithSource(t.Context(), b.TaskID, b.Session.MachineID, b.Session.SessionID, "", "", "", "", "manual", "", time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				s.Close()
+				s = restartIndependentTaskService(t, h, database)
+				assertIsolated(s)
+				link.TodoID = b.TaskID
+				if _, err := s.TodoLink(t.Context(), link); err != nil {
+					t.Fatal(err)
+				}
+				if err := database.ReleaseTodoAgent(t.Context(), b.TaskID, b.Session.MachineID, b.Session.SessionID, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				s.Close()
+				s = restartIndependentTaskService(t, h, database)
+				assertIsolated(s)
+				link.TodoID = b.TaskID
+				if _, err := s.TodoLink(t.Context(), link); err != nil {
+					t.Fatal(err)
+				}
+				s.Close()
+				s = restartIndependentTaskService(t, h, database)
+				assertIsolated(s)
+				if err := database.UnlinkTodoAgent(t.Context(), b.TaskID, b.Session.MachineID, b.Session.SessionID); err != nil {
+					t.Fatal(err)
+				}
+				s.Close()
+				assertIsolated(restartIndependentTaskService(t, h, database))
+			}
+		})
 	}
 }

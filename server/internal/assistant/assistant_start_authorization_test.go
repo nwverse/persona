@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -150,5 +153,78 @@ func TestTaskConversationFeishuFailureKeepsTheOriginalTask(t *testing.T) {
 	}
 	if len(e.s.todos.todos) != 1 {
 		t.Fatalf("partial start created %d tasks", len(e.s.todos.todos))
+	}
+}
+
+func TestTaskConversationRetainsPrivateOriginAndRedactsEveryReminderCopy(t *testing.T) {
+	e := newTodoEnv(t, nil)
+	setSettings(t, e.s, func(v *Settings) { v.Main = "conv1" })
+	session, err := e.s.Start(t.Context(), StartParams{Task: true, Space: SpaceHealth, Text: "PRIVATE_HEALTH_REQUEST", MachineID: "server"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, ok := e.s.todoNow(taskapp.ConversationID(session))
+	if !ok || task.Origin != session.SessionID || task.Supervision != nil {
+		t.Fatalf("private task lost its source or gained a main supervisor: %+v", task)
+	}
+	policy := e.s.todoPolicy(t.Context(), task)
+	if !policy.Redact || !policy.DenyMainRead {
+		t.Fatalf("source policy lost: %+v", policy)
+	}
+	for _, origin := range []string{"conv1", ""} {
+		legacy := task
+		legacy.Agents = slices.Clone(task.Agents)
+		for i := range legacy.Agents {
+			legacy.Agents[i].Via = ""
+		}
+		legacy.Origin = origin
+		if !e.s.todoPolicy(t.Context(), legacy).Redact {
+			t.Fatalf("legacy origin %q lost source privacy", origin)
+		}
+		private, known, space := e.s.todoReminderPrivate(t.Context(), legacy, legacy.Notes)
+		copy := e.s.larkReminder(t.Context(), SessionRef{}, legacy, legacy.Title, legacy.Notes, private, known, space)
+		title, body, redacted := copy.Copy(t.Context())
+		if !redacted || strings.Contains(title+body, legacy.Notes) {
+			t.Fatal("legacy task reminder exposed private text")
+		}
+	}
+	if (larkHost{s: e.s}).ReminderTodo(t.Context(), task.ID) != nil {
+		t.Fatal("private reminder exposed task text")
+	}
+	title, body := e.s.reminderLarkText(t.Context(), task, time.Now(), time.Now())
+	private, known, space := e.s.todoReminderPrivate(t.Context(), task, title+body)
+	if !private || !known || space != SpaceHealth {
+		t.Fatalf("reminder source lost: %v %v %q", private, known, space)
+	}
+	phoneTitle, phoneBody := e.s.reminderCopyText(t.Context(), private, space, title, body)
+	copy := e.s.larkReminder(t.Context(), SessionRef{}, task, title, body, private, known, space)
+	larkTitle, larkBody, redacted := copy.Copy(t.Context())
+	if !redacted || strings.Contains(phoneTitle+phoneBody+larkTitle+larkBody, "PRIVATE_HEALTH_REQUEST") {
+		t.Fatal("phone, channel or Feishu reminder exposed private text")
+	}
+}
+
+func TestTaskConversationRespectsContextNone(t *testing.T) {
+	e := newTodoEnv(t, nil)
+	session, err := e.s.Start(t.Context(), StartParams{Task: true, Space: SpaceHealth, Text: "PRIVATE_TASK_REQUEST", MachineID: "server"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := ContextParams{MachineID: session.MachineID, SessionID: session.SessionID, PrepareRecovery: true}
+	if !strings.Contains(e.s.Context(t.Context(), params).Text, "PRIVATE_TASK_REQUEST") {
+		t.Fatal("task fixture had no context")
+	}
+	e.s.trackReg.mu.Lock()
+	e.s.trackReg.list = e.s.builtinTracks()
+	for i := range e.s.trackReg.list {
+		if e.s.trackReg.list[i].Slug == SpaceHealth {
+			e.s.trackReg.list[i].Config.Context = "none"
+		}
+	}
+	e.s.trackReg.at = time.Now()
+	e.s.trackReg.mu.Unlock()
+	got := e.s.Context(t.Context(), params)
+	if got.Text != "" || got.Recovery != "" {
+		t.Fatalf("context:none was bypassed: %+v", got)
 	}
 }
