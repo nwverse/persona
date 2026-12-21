@@ -110,6 +110,7 @@ import type { NavigationPatchOptions, NavigationSyncStatus, SidebarPagesConfig }
 import type { ArchiveConversationInput } from '../platform/IndexedArchiveStore';
 import { decodeArchiveChatKey, encodeArchiveChatKey } from '../core/OfflineArchiveSearch';
 import type { ArchiveSearchHit } from '../core/OfflineArchiveSearch';
+import { toAlphanumericVisionScope } from '../core/LocalRagEngine';
 import type { LocalRagCitation, VisualSearchHit } from '../core/LocalRagEngine';
 import type { ClientModel } from './ClientModel';
 
@@ -149,6 +150,18 @@ class ConversationRowIndex {
 
 interface DirectoryCopy { row: ResourceRow; key: string; assistant: boolean; }
 export interface HeldActionReceipt { scope: string; pairing: number; target: string; expected: HeldAgentMessage; deleted: boolean; }
+
+interface PendingComputerStatus {
+  repo: HubRepository;
+  work: Promise<Record<string, Object> | undefined>;
+}
+
+interface DeletedConversation {
+  scope: string;
+  id: string;
+  session: string;
+  epoch: number;
+}
 
 interface PlanAuthorityEntry {
   open: boolean;
@@ -290,7 +303,9 @@ export class ClientSessionStore {
   private lastMachineOnline: boolean = true;
   private seenPending = new Set<string>();
   private detailRefreshPending = new Set<string>();
-  private computerStatusPending: Map<string, Promise<Record<string, Object> | undefined>> = new Map();
+  private computerStatusPending: Map<string, PendingComputerStatus> = new Map();
+  private deletedConversationTombstones: Map<string, DeletedConversation> = new Map();
+  private deletionEpoch: number = 0;
 
   constructor(model: ClientModel, host: ClientSessionStoreHost) {
     this.model = model;
@@ -320,6 +335,8 @@ export class ClientSessionStore {
     this.model.conversationTrays.clear();
     this.model.conversationTrayRevision++;
     this.optimisticArchivedSessions.clear();
+    this.deletedConversationTombstones.clear();
+    this.computerStatusPending.clear();
   }
 
   invalidateTodayTokens(): void {
@@ -1027,6 +1044,7 @@ export class ClientSessionStore {
     if (!this.model.connected || !this.repository) return;
     const generation = this.model.connectionGeneration(), scope = this.model.scope(), repo = this.repository, owner = this.host.heldOwner(), heldRevision = this.host.heldRevision(scope, owner);
     const transport = repo.transport, membership = new RosterMembershipRead();
+    const ownsRead = (): boolean => this.model.owns(generation, scope) && this.repository === repo;
     this.model.rosterMembershipRead = membership;
     let directoryDone = false, assistantDone = false;
     const retireRead = (): void => {
@@ -1034,9 +1052,8 @@ export class ClientSessionStore {
     };
     this.model.busy = true;
     try {
-      const startGeneration = this.model.connectionGeneration(), startScope = this.model.scope();
       const startAssistantRev = this.host.assistantSettingsReadRev();
-      const startArchiveEpoch = this.optimisticArchiveEpoch;
+      const startArchiveEpoch = this.optimisticArchiveEpoch, startDeletionEpoch = this.deletionEpoch;
       const previousSessions = this.model.sessions, previousChats = this.model.conversations;
       const paged = this.model.features.includes('sessions_list');
       this.refreshStartedWithSessionsList = paged;
@@ -1044,7 +1061,7 @@ export class ClientSessionStore {
       const acceptTotal = this.beginChatTotalRead();
       const assistantPromise = repo.call('/api/v1/assistant').then((snapshot: Record<string, Object>): Record<string, Object> => {
         acceptTotal(snapshot);
-        if (this.model.rosterMembershipRead === membership && this.model.owns(startGeneration, startScope) && this.model.connected && this.repository === repo && repo.transport === transport &&
+        if (this.model.rosterMembershipRead === membership && ownsRead() && this.model.connected && repo.transport === transport &&
             (paged || !this.model.sessionsReady || this.model.conversations.length === 0)) {
           this.landAssistantSnapshot(snapshot, true, this.host.assistantSettingsReadRev() === startAssistantRev, membership);
         }
@@ -1060,15 +1077,21 @@ export class ClientSessionStore {
         try { managers = await repo.list('/api/v1/managers', 'managers', 'manager', false, (roster: Record<string,Object>): void => { rosterDefault = Wire.text(roster,'default'); }); managersReadOk = true; }
         catch (error) { if (!(error instanceof HttpFailure) || ![404,501].includes(error.status)) throw error as Error; }
       }
-      if (!this.model.owns(generation, scope) || this.repository !== repo) return;
+      if (!ownsRead() || this.model.rosterMembershipRead !== membership) return;
       if (heldRevision !== this.host.heldRevision(scope, owner)) { this.host.queueRefresh(); return; }
+      const rawSessions = sessions.filter((row: ResourceRow): boolean => !Wire.bool(row.readData(), 'deleted'));
+      const deleted = this.deletedConversationIds(assistant);
+      const visibleSessions = this.withoutDeletedSessions(rawSessions, deleted);
       const liveSessions = this.host.preserveWithdrawnQueuedSummaries(
-        this.model.sessions,
-        this.applyOptimisticArchiveState(sessions.filter((row: ResourceRow): boolean => !Wire.bool(row.data(), 'deleted')))
+        this.model.sessions, this.applyOptimisticArchiveState(visibleSessions)
       );
       liveSessions.forEach((row: ResourceRow): string => row.group = this.model.profile.id); machines.forEach((row: ResourceRow): string => row.group = this.model.profile.id);
       this.model.sessions = ResourceRow.reconcile(this.model.sessions, liveSessions);
       this.model.sessionsReady = true;
+      if (paged) {
+        this.initialSessionsListHydrated = true;
+        this.initialHydratedKey = JSON.stringify([generation, scope]);
+      }
       this.model.machines = ResourceRow.reconcile(this.model.machines, machines);
       this.model.managers = ResourceRow.reconcile(this.model.managers, managers);
       this.model.rosterDefaultId = rosterDefault;
@@ -1105,8 +1128,12 @@ export class ClientSessionStore {
         else { this.model.selected.raw = JSON.stringify(Wire.payload(['read_only'], [true])); this.model.selected.state = 'unknown'; this.host.clearPendingDecisions(); }
         this.host.reconcileMessageCopies();
       }
-      this.landAssistantSnapshot(assistant, false, this.host.assistantSettingsReadRev() === startAssistantRev, membership);
-      this.reconcileOptimisticArchiveSnapshot(startArchiveEpoch, liveSessions, this.model.conversations);
+      const rawConversations = this.landAssistantSnapshot(assistant, false,
+        this.host.assistantSettingsReadRev() === startAssistantRev, membership, deleted);
+      this.reconcileOptimisticArchiveSnapshot(startArchiveEpoch, rawSessions, rawConversations);
+      if (Array.isArray(assistant['conversations'])) {
+        this.reconcileDeletedConversations(startDeletionEpoch, rawSessions, rawConversations);
+      }
       this.host.reconcileHeldReceipts(owner, scope, 'conversation');
       this.indexDirectoryArchive();
       if (this.model.selected.kind === 'conversation') {
@@ -1119,29 +1146,33 @@ export class ClientSessionStore {
       const stamp = revision ? JSON.stringify([generation, revision, heldRevision, heldActions.length, this.model.sidebarConfig]) : '';
       if (!stamp || stamp !== this.savedSnapshotStamp || previousSessions !== this.model.sessions || previousChats !== this.model.conversations) {
         this.savedSnapshotStamp = '';
-        const current = (): boolean => this.model.owns(generation, scope) && this.host.heldRevision(scope, owner) === heldRevision;
+        const snapshotEpoch = this.deletionEpoch;
+        const current = (): boolean => ownsRead() && this.host.heldRevision(scope, owner) === heldRevision && this.deletionEpoch === snapshotEpoch;
         try {
           await new ChatDraftStore(this.host.local()).saveSessionSnapshot(scope, this.model.sessions, this.model.conversations, heldActions, current, this.model.sidebarConfig);
           if (current()) this.savedSnapshotStamp = stamp;
-        } catch (_) { if (this.model.owns(generation, scope)) this.model.error = 'cache_unavailable'; }
+        } catch (_) { if (ownsRead()) this.model.error = 'cache_unavailable'; }
       }
+      if (!ownsRead()) return;
       const sameSession = this.model.selected.kind === 'session' && this.model.selected === beforeSelection &&
         this.model.selected.raw === beforeRaw && this.model.selected.state === beforeState;
       const subscribed = directoryEvent && sameSession && this.host.transcriptKey() === this.model.target() && this.transcript?.canDeferDirectoryRead();
       if (this.model.isChat() && this.host.chatVisible() && !subscribed) await this.model.loadChat(this.model.selected);
       else if (this.model.isChat() && (this.host.decisionsVisible() || this.host.chatVisible())) await this.model.refreshDecisions();
       else this.host.readInteractionSnapshot().catch((): void => {});
+      if (!ownsRead()) return;
       this.host.refreshPhoneList('todo', repo, generation, scope, false).catch((): void => {});
       if (this.model.section === 2) await this.host.refreshPhoneList('inbox', repo, generation, scope, true);
       else if (!this.model.isDetached()) this.host.refreshPhoneList('inbox', repo, generation, scope, false).catch((): void => {});
+      if (!ownsRead()) return;
       this.model.refreshAgentsDisplay(repo, generation, scope).catch((): void => {});
       this.model.refreshTurnChangesSettings(repo, generation, scope).catch((): void => {});
       this.model.refreshNavigation(repo, generation, scope).catch((): void => {});
       this.model.refreshTodayTokens(repo, generation, scope).catch((): void => {});
-    } catch (error) { if (this.model.owns(generation, scope)) this.host.failure(error as Error); }
+    } catch (error) { if (ownsRead()) this.host.failure(error as Error); }
     finally {
       directoryDone = true; retireRead();
-      if (this.model.owns(generation, scope)) { this.model.busy = false; this.host.publishDirectory(); this.host.syncSideViews(); }
+      if (ownsRead()) { this.model.busy = false; this.host.publishDirectory(); this.host.syncSideViews(); }
     }
   }
   private syncViewsAgentsDisplay(profileId: string, supported: boolean, enabled: boolean, keepSeenSupported: boolean = this.model.keepSeenUnreadSupported, keepSeen: boolean = this.model.keepSeenUnread): void {
@@ -1303,7 +1334,9 @@ export class ClientSessionStore {
   dismissAgentIntroducedUnreadHint(): void { this.model.agentIntroducedUnreadHintDismissed = true; this.host.local().put('agents-introduced-unread-hint-dismissed', '1').catch((): void => {}); }
 
   async refreshNavigation(repo: HubRepository, generation: number, scope: string): Promise<void> {
-    if (this.model.demo) return;
+    const seqAtStart = this.navEditSequence;
+    const current = (): boolean => this.model.owns(generation, scope) && this.repository === repo && this.navEditSequence === seqAtStart;
+    if (this.model.demo || !current()) return;
     if (this.navPendingUpload) {
       const pages = this.model.sidebarPagesConfig();
       const sendPages = this.navPagesPendingUpload || !this.navStartPendingUpload;
@@ -1312,15 +1345,15 @@ export class ClientSessionStore {
           pages: sendPages ? pages : undefined,
           start: this.navStartPendingUpload ? this.model.startPageKey : (this.model.startPageKey || undefined)
         }, Wire.parse(this.model.sidebarConfig), this.model.supportsSidebarVisibility());
-        const pushed = await repo.call('/api/v1/navigation', 'PUT', patch);
-        if (!this.model.owns(generation, scope)) return;
+        const pushed = await repo.call('/api/v1/navigation', 'PUT', patch, '', current);
+        if (!current()) return;
         this.navPendingUpload = false;
         this.navPagesPendingUpload = false;
         this.navStartPendingUpload = false;
         this.model.applyNavigationConfig(pushed, true);
         return;
       } catch (error) {
-        if (!this.model.owns(generation, scope)) return;
+        if (!current()) return;
         if (error instanceof HttpFailure && (error.status === 404 || error.status === 405)) {
           this.navPendingUpload = false;
           this.navPagesPendingUpload = false;
@@ -1336,13 +1369,12 @@ export class ClientSessionStore {
         }
       }
     }
-    const seqAtStart = this.navEditSequence;
     try {
       const result = await repo.call('/api/v1/navigation');
-      if (!this.model.owns(generation, scope) || this.navEditSequence !== seqAtStart || this.navPendingUpload) return;
+      if (!current() || this.navPendingUpload) return;
       this.model.applyNavigationConfig(result, true);
     } catch (error) {
-      if (!this.model.owns(generation, scope)) return;
+      if (!current()) return;
       if (error instanceof HttpFailure && (error.status === 404 || error.status === 405)) {
         this.model.navigationSyncStatus = 'localOnly';
       } else if (error instanceof HttpFailure && error.status === 403) {
@@ -1675,11 +1707,14 @@ export class ClientSessionStore {
       unreadSettleHours: hours
     });
   }
-  private landAssistantSnapshot(assistant: Record<string, Object>, immediate: boolean, applySettings: boolean, membership: RosterMembershipRead): void {
+  private landAssistantSnapshot(assistant: Record<string, Object>, immediate: boolean, applySettings: boolean,
+    membership: RosterMembershipRead, deleted: Set<string> = this.deletedConversationIds(assistant)): ResourceRow[] {
     if (applySettings) {
-      this.model.acceptSidebarConfig(assistant);
-      this.model.acceptAssistantSettings(assistant, false, true);
-      this.model.acceptConversationOrder(assistant, true);
+      let settings = assistant;
+      for (const id of deleted) settings = removeConversationFromSidebarConfig(settings, id);
+      this.model.acceptSidebarConfig(settings);
+      this.model.acceptAssistantSettings(settings, false, true);
+      this.model.acceptConversationOrder(settings, true);
     }
     this.model.mainId = Wire.text(assistant, 'main');
     this.model.mainMachineId = Wire.text(assistant, 'main_machine_id', Wire.text(assistant, 'machine_id'));
@@ -1691,9 +1726,12 @@ export class ClientSessionStore {
         if (!row.session) row.session = row.id;
         return membership.apply(this.model.profile.id, this.model.profile.manager || this.model.rosterDefaultId, row);
       });
-    if (immediate && conversations.length === 0 && this.model.conversations.length > 0) return;
-    this.model.conversations = ResourceRow.reconcile(this.model.conversations, this.applyOptimisticArchiveState(conversations));
+    const visible = deleted.size ? conversations.filter((row: ResourceRow): boolean =>
+      !deleted.has(row.id) && !deleted.has(row.session)) : conversations;
+    if (immediate && visible.length === 0 && this.model.conversations.length > 0) return conversations;
+    this.model.conversations = ResourceRow.reconcile(this.model.conversations, this.applyOptimisticArchiveState(visible));
     membership.publishedRows(this.model.conversations);
+    return conversations;
   }
   isHydratingSessionList(): boolean {
     return !!this.helloHydrationPromise &&
@@ -1718,10 +1756,6 @@ export class ClientSessionStore {
       }
       if (!this.model.owns(generation, scope)) return;
       await this.model.refresh();
-      if (this.model.owns(generation, scope)) {
-        this.initialSessionsListHydrated = true;
-        this.initialHydratedKey = key;
-      }
     })();
     this.helloHydrationKey = key;
     this.helloHydrationPromise = task;
@@ -2705,6 +2739,9 @@ export class ClientSessionStore {
     const target = this.model.target(row), repo = this.model.repo(), generation = this.model.connectionGeneration(), scope = this.model.scope();
     const key = JSON.stringify([generation, scope, target]);
     if (this.detailRefreshPending.has(key)) return false;
+    const archiveKey = this.optimisticArchiveKey(row.machine, sid);
+    const pendingAtStart = this.optimisticArchivedSessions.has(archiveKey);
+    const archivedAtStart = Wire.bool(this.sessionRow(row).readData(), 'archived');
     this.detailRefreshPending.add(key);
     try {
       const path = '/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid);
@@ -2717,11 +2754,22 @@ export class ClientSessionStore {
         const copy = item.copy(item.group, Wire.text(detail, 'state', item.state));
         copy.title = Wire.text(detail, 'title', copy.title);
         copy.path = Wire.text(detail, 'cwd', copy.path);
-        copy.raw = JSON.stringify(detail);
+        const previous = item.readData(), merged: Record<string, Object> = {};
+        for (const field of Object.keys(detail)) merged[field] = detail[field];
+        const withdrawn = mergeWithdrawnQueuedIdsIntoSummary(previous, detail);
+        if (withdrawn && !Array.isArray(detail['withdrawn_queued_ids'])) merged['withdrawn_queued_ids'] = withdrawn;
+        // Both rosters may already have confirmed the edit and retired the overlay during this GET.
+        const pending = this.optimisticArchivedSessions.get(archiveKey);
+        const archived = Wire.bool(previous, 'archived');
+        if (pending) merged['archived'] = pending.archived;
+        else if (pendingAtStart || archived !== archivedAtStart) merged['archived'] = archived;
+        copy.raw = JSON.stringify(merged);
         return copy;
       };
       this.model.sessions = this.model.sessions.map(applyDetail);
-      if (this.model.target() === target) this.model.selected = applyDetail(this.model.selected);
+      if (this.model.target() === target) {
+        this.model.selected = this.cachedSessionByTarget(target) || applyDetail(this.model.selected);
+      }
       this.host.publishDirectory();
       return true;
     } catch (_) {
@@ -2821,10 +2869,7 @@ export class ClientSessionStore {
       const pending = this.optimisticArchivedSessions.get(key);
       if (pending === undefined) return row;
       const data = row.data();
-      if (Wire.bool(data, 'archived') === pending.archived) {
-        this.optimisticArchivedSessions.delete(key);
-        return row;
-      }
+      if (Wire.bool(data, 'archived') === pending.archived) return row;
       data['archived'] = pending.archived;
       const updated = row.copy(row.group, row.state);
       updated.raw = JSON.stringify(data);
@@ -2838,22 +2883,18 @@ export class ClientSessionStore {
     conversations: readonly ResourceRow[]
   ): void {
     if (!this.optimisticArchivedSessions.size) return;
-    const present = new Set<string>();
-    for (let i = 0; i < sessions.length; i++) {
-      present.add(this.optimisticArchiveKey(sessions[i].machine, sessions[i].session || sessions[i].id));
-    }
-    for (let i = 0; i < conversations.length; i++) {
-      present.add(this.optimisticArchiveKey(conversations[i].machine, conversations[i].session || conversations[i].id));
-    }
-    const toDelete: string[] = [];
+    // An early assistant publication or a detail read cannot confirm the other snapshot.
+    const conflicts = new Set<string>();
+    const check = (row: ResourceRow): void => {
+      const key = this.optimisticArchiveKey(row.machine, row.session || row.id);
+      const pending = this.optimisticArchivedSessions.get(key);
+      if (pending && Wire.bool(row.readData(), 'archived') !== pending.archived) conflicts.add(key);
+    };
+    sessions.forEach(check);
+    conversations.forEach(check);
     this.optimisticArchivedSessions.forEach((state: OptimisticArchiveState, key: string): void => {
-      if (state.archived && startEpoch >= state.epoch && !present.has(key)) {
-        toDelete.push(key);
-      }
+      if (state.epoch <= startEpoch && !conflicts.has(key)) this.optimisticArchivedSessions.delete(key);
     });
-    for (let i = 0; i < toDelete.length; i++) {
-      this.optimisticArchivedSessions.delete(toDelete[i]);
-    }
   }
 
   /** Optimistically marks a session/conversation archived until the next Hub snapshot agrees (#26006). */
@@ -2969,30 +3010,27 @@ export class ClientSessionStore {
 
   async prefetchComputerStatus(row: ResourceRow, force: boolean = false): Promise<Record<string, Object> | undefined> {
     if (!row || !row.id || this.model.demo || !this.model.connected) return undefined;
-    const key = (row.isLinuxDesktop() ? 'desktop:' : 'computer:') + row.id;
+    const generation = this.model.connectionGeneration(), scope = this.model.scope(), repo = this.model.repo();
+    const cacheKey = (row.isLinuxDesktop() ? 'desktop:' : 'computer:') + row.id;
+    const key = JSON.stringify([generation, scope, cacheKey]);
     if (!force) {
       const cached = this.model.cachedComputerStatus(row);
       if (cached) return cached;
       const inflight = this.computerStatusPending.get(key);
-      if (inflight) return inflight;
+      if (inflight && inflight.repo === repo) return inflight.work;
     }
-    const generation = this.model.connectionGeneration();
-    const scope = this.model.scope();
     const encId = segment((row.id || '').trim());
     const path = row.isLinuxDesktop()
       ? '/api/v1/machines/' + encId + '/desktop'
       : '/api/v1/machines/' + encId + '/computer';
-    const work = this.model.repo().call(path).then((res: Record<string, Object>): Record<string, Object> => {
-      if (this.model.owns(generation, scope)) {
-        this.host.computerStatusCache().set(key, { data: res, fetchedAt: Date.now(), generation, scope });
-      }
+    const work = repo.call(path).then((res: Record<string, Object>): Record<string, Object> | undefined => {
+      if (!this.model.owns(generation, scope) || this.repository !== repo) return undefined;
+      this.host.computerStatusCache().set(cacheKey, { data: res, fetchedAt: Date.now(), generation, scope });
       return res;
     }).finally((): void => {
-      if (this.computerStatusPending.get(key) === work) {
-        this.computerStatusPending.delete(key);
-      }
+      if (this.computerStatusPending.get(key)?.work === work) this.computerStatusPending.delete(key);
     });
-    this.computerStatusPending.set(key, work);
+    this.computerStatusPending.set(key, { repo, work });
     return work;
   }
 
@@ -3030,6 +3068,7 @@ export class ClientSessionStore {
   }
 
   rowFromArchiveHit(hit: ArchiveSearchHit): ResourceRow | undefined {
+    if (hit.scope && hit.scope !== this.model.archiveScope()) return undefined;
     if (hit.kind === 'knowledge') {
       const found = this.model.knowledge.find((r: ResourceRow): boolean => r.id === hit.refId);
       if (found) return found;
@@ -3071,11 +3110,17 @@ export class ClientSessionStore {
       snippet: citation.excerpt,
       ranges: []
     };
-    return this.model.rowFromArchiveHit(syntheticHit);
+    return this.rowFromArchiveHit(syntheticHit);
   }
 
   rowFromVisualHit(hit: VisualSearchHit): ResourceRow | undefined {
     if (!hit.sessionId) return undefined;
+    // VisionKit uses a different key from the epoch-scoped text archive.
+    const scope = toAlphanumericVisionScope(this.model.demo ? 'demo' : this.model.profile.id,
+      this.model.demo ? 'demo' : this.model.profile.manager);
+    const payload = Wire.object(Wire.record(hit), 'payload');
+    if ((hit.scope !== undefined && hit.scope !== scope) ||
+        (Wire.has(payload, 'scope') && payload['scope'] !== scope)) return undefined;
     const pool = this.model.conversations.concat(this.model.sessions).concat(this.model.archives.rows);
     const existing = pool.find((r: ResourceRow): boolean =>
       (!hit.machineId || r.machine === hit.machineId) && (r.session || r.id) === hit.sessionId
@@ -3135,11 +3180,54 @@ export class ClientSessionStore {
     }
   }
 
+  private deletedConversationIds(assistant: Record<string, Object>): Set<string> {
+    const ids = new Set<string>();
+    if (!this.deletedConversationTombstones.size) return ids;
+    const scope = this.model.scope();
+    // A delete can arrive before the first roster reveals the backing session ID.
+    for (const data of Wire.rows(assistant, 'conversations')) {
+      const entry = this.deletedConversationTombstones.get(this.conversationTrayKey(Wire.text(data, 'id')));
+      if (entry) entry.session = Wire.text(data, 'session_id') || entry.session;
+    }
+    this.deletedConversationTombstones.forEach((entry: DeletedConversation): void => {
+      if (entry.scope !== scope) return;
+      ids.add(entry.id);
+      ids.add(entry.session);
+    });
+    return ids;
+  }
+
+  private withoutDeletedSessions(rows: ResourceRow[], ids: Set<string>): ResourceRow[] {
+    if (!ids.size) return rows;
+    // An unrelated Agent session can share the conversation's ID.
+    return rows.filter((row: ResourceRow): boolean =>
+      !Wire.bool(row.readData(), 'assistant') || (!ids.has(row.id) && !ids.has(row.session)));
+  }
+
+  private reconcileDeletedConversations(startEpoch: number, sessions: ResourceRow[], conversations: ResourceRow[]): void {
+    if (!this.deletedConversationTombstones.size) return;
+    const scope = this.model.scope(), present = new Set<string>();
+    for (const row of conversations) { present.add(row.id); present.add(row.session); }
+    for (const row of sessions) {
+      if (Wire.bool(row.readData(), 'assistant')) { present.add(row.id); present.add(row.session); }
+    }
+    this.deletedConversationTombstones.forEach((entry: DeletedConversation, key: string): void => {
+      if (entry.scope === scope && entry.epoch <= startEpoch && !present.has(entry.id) && !present.has(entry.session)) {
+        this.deletedConversationTombstones.delete(key);
+      }
+    });
+  }
+
   removeConversation(convId: string): void {
-    this.model.conversationTrays.delete(this.conversationTrayKey(convId));
+    if (!convId) return;
+    const key = this.conversationTrayKey(convId);
+    const session = this.conversationById(convId, '')?.session || this.deletedConversationTombstones.get(key)?.session || convId;
+    this.deletedConversationTombstones.set(key, { scope: this.model.scope(), id: convId, session, epoch: ++this.deletionEpoch });
+    this.model.conversationTrays.delete(key);
     this.model.conversationTrayRevision++;
-    this.model.conversations = this.model.conversations.filter((row: ResourceRow): boolean => (row.session || row.id) !== convId);
-    this.model.sessions = this.model.sessions.filter((row: ResourceRow): boolean => !(Wire.bool(row.data(), 'assistant') && (row.session || row.id) === convId));
+    const deleted = new Set<string>([convId, session]);
+    this.model.conversations = this.model.conversations.filter((row: ResourceRow): boolean => !deleted.has(row.id) && !deleted.has(row.session));
+    this.model.sessions = this.withoutDeletedSessions(this.model.sessions, deleted);
     if (this.model.sidebarConfig) {
       const cleaned = JSON.stringify(removeConversationFromSidebarConfig(Wire.parse(this.model.sidebarConfig), convId));
       if (cleaned !== this.model.sidebarConfig) this.model.sidebarConfig = cleaned;
