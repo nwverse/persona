@@ -90,35 +90,20 @@ func (s *Service) memoryDreamingLeadersOn(_ context.Context, v Settings) bool {
 	return v.MemoryDreamingLeaders != nil && *v.MemoryDreamingLeaders
 }
 
-// memoryDreamLeaderTargets resolves live direction-leader seats through the supervised directory rather than reading
-// the frozen cfg.Leaders reference directly (supervision reference guard). Only direction leaders feed the dream
-// pass; space supervisors, outside directions and the main chat are excluded.
+// memoryDreamLeaderTargets resolves live direction-leader seats through the supervised directory (not the frozen
+// cfg.Leaders reference) and maps them in the component, keeping root wiring thin.
 func (s *Service) memoryDreamLeaderTargets(ctx context.Context, cfg Settings) []memorydream.DreamLeaderTarget {
 	seats, err := s.supervisors(ctx).ActiveSupervisors(ctx)
 	if err != nil {
 		return nil
 	}
-	out := make([]memorydream.DreamLeaderTarget, 0, len(seats))
-	for _, seat := range seats {
-		if seat.ID == "" || seat.ID == cfg.Main || !seat.IsDirection() || len(seat.Outside) > 0 {
-			continue
+	return memorydream.LeaderTargetsFromSeats(seats, cfg.Main, cfg.MachineID, func(machine string) (bool, string) {
+		dev, ok := s.device(ctx, machine)
+		if !ok {
+			return false, ""
 		}
-		machine := seat.MachineID
-		if machine == "" {
-			machine = s.directionMachine(ctx, cfg, seat.ID)
-		}
-		if machine == "" {
-			machine = cfg.MachineID
-		}
-		online := false
-		cwd := ""
-		if dev, ok := s.device(ctx, machine); ok {
-			online = dev.Online || dev.Reachable
-			cwd = s.spaceCwd(ctx, dev, "")
-		}
-		out = append(out, memorydream.DreamLeaderTarget{Machine: machine, Session: seat.ID, Cwd: cwd, Online: online})
-	}
-	return out
+		return dev.Online || dev.Reachable, s.spaceCwd(ctx, dev, "")
+	})
 }
 
 func (h memoryDreamHost) ConversationAvailable(ctx context.Context, machine, id string) error {
