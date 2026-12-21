@@ -21,24 +21,24 @@ const rewindMaxPrompt = rewind.MaxPrompt
 
 // rewindSession is the route's hub binding.
 func (h *Hub) rewindSession(w http.ResponseWriter, r *http.Request, m *Machine) {
-	rewind.Handler(rewindPort{h: h, m: m})(w, r)
+	rewind.Handler(sessionPort{h: h, m: m})(w, r)
 }
 
-// rewindPort is one request's access to the hub.
-type rewindPort struct {
+// sessionPort is one request's access to the hub.
+type sessionPort struct {
 	h *Hub
 	m *Machine
 }
 
-func (p rewindPort) FullDevice(ctx context.Context) bool { return principalOf(ctx).Role == roleFull }
+func (p sessionPort) FullDevice(ctx context.Context) bool { return principalOf(ctx).Role == roleFull }
 
-func (p rewindPort) PaneAddress(id string) bool { return paneAddress(id) }
+func (p sessionPort) PaneAddress(id string) bool { return paneAddress(id) }
 
-func (p rewindPort) Decode(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
+func (p sessionPort) Decode(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
 	return decodeJSONBody(w, r, dst, limit)
 }
 
-func (p rewindPort) CallNode(w http.ResponseWriter, r *http.Request, method string, params any, timeout time.Duration, outdated string, onErr func(error) bool) (json.RawMessage, bool) {
+func (p sessionPort) CallNode(w http.ResponseWriter, r *http.Request, method string, params any, timeout time.Duration, outdated string, onErr func(error) bool) (json.RawMessage, bool) {
 	var handle []func(error) bool
 	if onErr != nil {
 		handle = append(handle, onErr)
@@ -50,14 +50,14 @@ func (p rewindPort) CallNode(w http.ResponseWriter, r *http.Request, method stri
 	return out, ok
 }
 
-func (p rewindPort) WriteErr(w http.ResponseWriter, status int, err error) { writeErr(w, status, err) }
+func (p sessionPort) WriteErr(w http.ResponseWriter, status int, err error) { writeErr(w, status, err) }
 
-func (p rewindPort) WriteBodyErr(w http.ResponseWriter, err, bad error) { writeBodyErr(w, err, bad) }
+func (p sessionPort) WriteBodyErr(w http.ResponseWriter, err, bad error) { writeBodyErr(w, err, bad) }
 
-func (p rewindPort) WriteErrCode(w http.ResponseWriter, status int, code string, err error) {
+func (p sessionPort) WriteErrCode(w http.ResponseWriter, status int, code string, err error) {
 	writeErrCode(w, status, code, err)
 }
 
-func (p rewindPort) WriteRawJSON(w http.ResponseWriter, out json.RawMessage) { writeRawJSON(w, out) }
+func (p sessionPort) WriteRawJSON(w http.ResponseWriter, out json.RawMessage) { writeRawJSON(w, out) }
 
-func (p rewindPort) WriteJSON(w http.ResponseWriter, v any) { writeJSON(w, v) }
+func (p sessionPort) WriteJSON(w http.ResponseWriter, v any) { writeJSON(w, v) }

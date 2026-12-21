@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"golang.org/x/sys/windows"
 	"os"
 	"path/filepath"
 	"strings"
 	"unsafe"
+
+	"github.com/nwverse/persona/server/internal/agentexec/codex/focusbox/outboxwire"
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -21,19 +23,10 @@ const (
 	Cancelled = "cancelled"
 )
 
-type Target struct{ Session, Home, Thread string }
-type Message struct {
-	ID, Text, State string
-	Digest          [32]byte
-}
-type Box struct {
-	Version  int
-	Disabled bool
-	Revision uint64
-	Target   Target
-	Rows     []Message
-	Retired  map[string]bool `json:",omitempty"`
-}
+type MessageID = outboxwire.MessageID
+type Target = outboxwire.Target
+type Message = outboxwire.Message
+type Box outboxwire.Snapshot
 
 const rowLimit = 256
 const retiredLimit = 65536
@@ -56,7 +49,9 @@ func (b Box) reclaim() int {
 }
 func (b Box) Full() bool { return len(b.Rows) >= rowLimit && b.reclaim() < 0 }
 
-type Store string
+type Store struct{ dir string }
+
+func Open(dir string) Store { return Store{dir: dir} }
 
 var ErrConflict = errors.New("message identity conflict")
 var ErrBlocked = errors.New("earlier unresolved message or invalid transition")
@@ -119,10 +114,10 @@ func write(path string, b *Box) error {
 
 // A process death releases the file lock. Never create an empty replacement on read errors.
 func (s Store) with(init *Target, fn func(*Box, func() error) error) error {
-	if !filepath.IsAbs(string(s)) {
+	if !filepath.IsAbs(s.dir) {
 		return errors.New("absolute store directory required")
 	}
-	dir := filepath.Clean(string(s))
+	dir := filepath.Clean(s.dir)
 	if init != nil {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return err
@@ -186,7 +181,7 @@ func (s Store) hold(t Target, id, text string, expected *Box) (state string, err
 			return ErrConflict
 		}
 		for _, m := range b.Rows {
-			if m.ID == id {
+			if string(m.ID) == id {
 				if m.Digest != sha256.Sum256([]byte(text)) {
 					return ErrConflict
 				}
@@ -207,10 +202,10 @@ func (s Store) hold(t Target, id, text string, expected *Box) (state string, err
 			}
 			// Older readers must refuse to rewrite snapshots with retired IDs.
 			b.Version = 2
-			b.Retired[retiredKey(b.Rows[i].ID)] = true
+			b.Retired[retiredKey(string(b.Rows[i].ID))] = true
 			b.Rows = append(b.Rows[:i], b.Rows[i+1:]...)
 		}
-		b.Rows = append(b.Rows, Message{ID: id, Text: text, State: Held, Digest: sha256.Sum256([]byte(text))})
+		b.Rows = append(b.Rows, Message{ID: MessageID(id), Text: text, State: Held, Digest: sha256.Sum256([]byte(text))})
 		if e := save(); e != nil {
 			return e
 		}
@@ -238,7 +233,7 @@ func (s Store) act(id, action string, tx Transport, expected *Box) (state string
 		blocked := false
 		for i := range b.Rows {
 			m := &b.Rows[i]
-			if m.ID != id {
+			if string(m.ID) != id {
 				if m.State != Cancelled && m.State != Consumed {
 					blocked = true
 				}

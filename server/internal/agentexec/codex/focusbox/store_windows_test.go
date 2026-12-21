@@ -1,3 +1,5 @@
+//go:build windows && focuslab
+
 package focusbox
 
 import (
@@ -30,7 +32,7 @@ func (f *fake) Add(Target, Message) error {
 func setup(t *testing.T) (Store, Target) {
 	t.Helper()
 	dir := t.TempDir()
-	s := Store(dir)
+	s := Open(dir)
 	target := Target{"sid", dir, "B"}
 	if e := s.Init(target); e != nil {
 		t.Fatal(e)
@@ -42,7 +44,7 @@ func setup(t *testing.T) (Store, Target) {
 }
 func TestSealedAndBound(t *testing.T) {
 	s, target := setup(t)
-	p := filepath.Join(string(s), "outbox.dpapi")
+	p := filepath.Join(s.dir, "outbox.dpapi")
 	data, e := os.ReadFile(p)
 	if e != nil || bytes.Contains(data, []byte("private-text-173")) {
 		t.Fatal("plaintext", e)
@@ -128,12 +130,12 @@ func TestPendingOrUnreadable(t *testing.T) {
 }
 func TestProcessDeath(t *testing.T) {
 	if d := os.Getenv("FOCUS_CRASH_CHILD"); d != "" {
-		Store(d).Act("m", "release-once", &fake{crash: true})
+		Open(d).Act("m", "release-once", &fake{crash: true})
 		t.Fatal("did not crash")
 	}
 	s, _ := setup(t)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestProcessDeath$")
-	cmd.Env = append(os.Environ(), "FOCUS_CRASH_CHILD="+string(s))
+	cmd.Env = append(os.Environ(), "FOCUS_CRASH_CHILD="+s.dir)
 	var ee *exec.ExitError
 	if !errors.As(cmd.Run(), &ee) || ee.ExitCode() != 71 {
 		t.Fatal("helper exit")
@@ -149,14 +151,14 @@ func TestProcessDeath(t *testing.T) {
 }
 
 func TestFocusLabCapacity(t *testing.T) {
-	s := Store(t.TempDir())
+	s := Open(t.TempDir())
 	target := Target{"session", t.TempDir(), "thread"}
 	if err := s.Init(target); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.with(nil, func(b *Box, save func() error) error {
 		for i := 0; i < rowLimit; i++ {
-			b.Rows = append(b.Rows, Message{ID: fmt.Sprint(i), State: Held, Text: "held"})
+			b.Rows = append(b.Rows, Message{ID: MessageID(fmt.Sprint(i)), State: Held, Text: "held"})
 		}
 		b.Rows[0].State = Unknown
 		b.Rows[1].State = Queued

@@ -3,71 +3,14 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// restoreNode is a node that answers session.restore_model with answer/err and keeps every call it was sent.
-type restoreNode struct {
-	mu      sync.Mutex
-	methods []string
-	params  []string
-	answer  any
-	err     error
-	hub     *Hub
-}
-
-func newRestoreNode(t *testing.T) *restoreNode {
-	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	h2nR, h2nW := io.Pipe()
-	n2hR, n2hW := io.Pipe()
-	hubSide, nodeSide := rpc.New("h", h2nW), rpc.New("n", n2hW)
-	rn := &restoreNode{answer: map[string]any{"restore": "next_start", "restore_to": "configured-model", "closed": true}} // the node's real answer
-	nodeSide.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
-		rn.mu.Lock()
-		defer rn.mu.Unlock()
-		rn.methods = append(rn.methods, method)
-		if method != "session.restore_model" {
-			return map[string]any{}, nil
-		}
-		rn.params = append(rn.params, string(params))
-		return rn.answer, rn.err
-	}
-	go func() { _ = hubSide.Serve(ctx, n2hR) }()
-	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
-	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
-	h := &Hub{byID: map[string]*Machine{}, logger: log.New(io.Discard, "", 0)}
-	m := newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
-	m.peer = hubSide
-	h.byID["m1"] = m
-	rn.hub = h
-	return rn
-}
-
-func (rn *restoreNode) post(role, sid, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest("POST", "/api/v1/sessions/m1/"+sid+"/restore-model", strings.NewReader(body))
-	r.SetPathValue("mid", "m1")
-	r.SetPathValue("sid", sid)
-	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{Role: role, ID: "dev"}))
-	w := httptest.NewRecorder()
-	rn.hub.withMachine(rn.hub.restoreSessionModel)(w, r)
-	return w
-}
-
-func (rn *restoreNode) calls() ([]string, []string) {
-	rn.mu.Lock()
-	defer rn.mu.Unlock()
-	return append([]string(nil), rn.methods...), append([]string(nil), rn.params...)
-}
 
 // Closing a session's process is a full device's control: the watch, an extension and a link are refused before the
 // node hears of it, and the route is full-credentials-only in the extension scopes.
@@ -154,5 +97,38 @@ func TestRestoreModelRouteRegistered(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"POST /api/v1/sessions/{mid}/{sid}/restore-model", h.withClientOp("restore_model", h.withMachine(h.restoreSessionModel))`) {
 		t.Fatal("restore-model is not registered as a relay of restoreSessionModel")
+	}
+}
+
+func TestPrivateOutboxPermissions(t *testing.T) {
+	rn := newRestoreNode(t)
+	mux := http.NewServeMux()
+	rn.hub.sessionRoutes(mux)
+	post := func(role, sid, body string, want int) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/m1/"+sid+"/focus", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{ID: "dev", Role: role}))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != want || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%q %q: got %d, want %d", role, sid, w.Code, want)
+		}
+	}
+	const status = `{"action":"status"}`
+	for _, role := range []string{"", roleAnswer, roleExtension, roleReadOnly, roleScoped, roleLink, roleLinkPair, rolePeer, rolePeerPair} {
+		post(role, "s1", status, http.StatusForbidden)
+		post(role, "s1", `{"action":"release-once","id":"m","revision":"1"}`, http.StatusForbidden)
+	}
+	post(roleFull, "pane:123", status, http.StatusForbidden)
+	for _, bad := range []string{`{"action":"hold","revision":"0","id":"m","text":"x","owner_input":true}`, `{"action":"status","session_id":"s2"}`, `{"action":"release-once","id":"m"}`, `{"action":"cancel","revision":1,"id":"m"}`, `{"action":"unknown"}`} {
+		post(roleFull, "s1", bad, http.StatusBadRequest)
+	}
+	if calls, _ := rn.calls(); len(calls) != 0 {
+		t.Fatal("rejected request reached node", calls)
+	}
+	post(roleFull, "s1", status, http.StatusOK)
+	if calls, _ := rn.calls(); len(calls) != 1 || calls[0] != "session.focus" {
+		t.Fatal(calls)
 	}
 }

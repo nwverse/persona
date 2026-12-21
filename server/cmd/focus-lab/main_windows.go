@@ -1,17 +1,19 @@
 //go:build windows && focuslab
 
 // Local prototype. No network API and no automatic worker.
+//
+//persona:layer application
 package main
 
 import (
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node"
-	"github.com/nwverse/persona/server/internal/node/focusbox"
 	"os"
+
+	"github.com/nwverse/persona/server/internal/agentexec/codex/focusbox"
 )
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "focus-lab DIRECTORY init SESSION HOME THREAD | status | cancel ID | check ID | release-once ID --allow-native-queue")
+	fmt.Fprintln(os.Stderr, "focus-lab DIRECTORY init SESSION HOME THREAD | status | cancel ID")
 	os.Exit(2)
 }
 func main() {
@@ -19,7 +21,7 @@ func main() {
 	if len(a) < 3 {
 		usage()
 	}
-	st := focusbox.Store(a[1])
+	st := focusbox.Open(a[1])
 	var err error
 	switch a[2] {
 	case "init":
@@ -39,17 +41,11 @@ func main() {
 				fmt.Printf("%q %s\n", m.ID, m.State)
 			}
 		}
-	case "release-once", "cancel", "check":
-		if a[2] == "release-once" {
-			if len(a) != 5 || a[4] != "--allow-native-queue" {
-				usage()
-			}
-		} else if len(a) != 4 {
+	case "cancel":
+		if len(a) != 4 {
 			usage()
 		}
-		var state string
-		state, err = node.FocusManual(a[1], a[3], a[2])
-		fmt.Println(state)
+		_, err = st.Act(a[3], "cancel", nil)
 	default:
 		usage()
 	}

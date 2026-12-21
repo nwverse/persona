@@ -9,6 +9,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import java.util.UUID
@@ -18,6 +21,9 @@ import persona.core.contracts.Session
 import persona.core.contracts.api.ChatActions
 import persona.core.contracts.api.OutboxCommand
 import persona.core.contracts.api.OutboxView
+import persona.core.designsystem.JButton
+import persona.core.designsystem.JSwitchRow
+import persona.core.designsystem.JTextButton
 
 // The lab composer has no normal-send callback, uploads, draft sync or automatic replay.
 @Composable
@@ -34,7 +40,10 @@ private fun BoundOutbox(session: Session, actions: ChatActions, shared: MutableS
     var failed by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
     var pendingId by remember { mutableStateOf<String?>(null) }
-    var confirm by remember { mutableStateOf<String?>(null) }
+    var disabling by remember { mutableStateOf(false) }
+    var cancelId by remember { mutableStateOf<String?>(null) }
+    var discarding by remember { mutableStateOf(false) }
+    var releaseId by remember { mutableStateOf<String?>(null) }
     fun submit(action: String, id: String? = null) {
         if (busy || (failed && action != "status")) return
         val cmd = OutboxCommand(action, view?.revision?.takeUnless { action == "status" }, id, draft.takeIf { action == "hold" })
@@ -43,6 +52,7 @@ private fun BoundOutbox(session: Session, actions: ChatActions, shared: MutableS
         scope.launch {
             try {
                 val next = actions.privateOutbox(session, cmd)
+                check(next.session == session.sessionId)
                 if (next.rows.any { it.id == pendingId }) {
                     draft = ""
                     pendingId = null
@@ -53,6 +63,7 @@ private fun BoundOutbox(session: Session, actions: ChatActions, shared: MutableS
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+                shared?.value = null
                 failed = true
             } finally {
                 busy = false
@@ -72,27 +83,41 @@ private fun BoundOutbox(session: Session, actions: ChatActions, shared: MutableS
         if (current?.enabled == true && watching != null && !failed) {
             repeat(36) {
                 kotlinx.coroutines.delay(5000)
-                if (!busy && confirm == null) submit("status")
+                if (!busy && releaseId == null && !disabling && cancelId == null && !discarding) submit("status")
             }
         }
     }
-    Column(Modifier.fillMaxWidth().heightIn(max = 310.dp).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
-        Row {
-            TextButton(enabled = !busy, onClick = { submit("status") }) {
-                Text(stringResource(if (busy) R.string.focus_busy else R.string.focus_refresh))
-            }
-            if (current != null) {
-                TextButton(enabled = ready && pending.isEmpty() && draft.isEmpty(),
-                    onClick = { submit(if (current.enabled) "disable" else "enable") }) {
-                    Text(stringResource(if (current.enabled) R.string.focus_disable else R.string.focus_enable))
-                }
-            }
+    fun retry() = submit("status")
+    fun send() = submit("hold", pendingId ?: UUID.randomUUID().toString())
+    fun cancel(id: String) { cancelId = id }
+    fun recover(id: String) = submit("check", id)
+    fun confirm(id: String) { releaseId = id }
+    fun dismiss() {
+        releaseId = null
+        disabling = false
+        cancelId = null
+        discarding = false
+    }
+    val touch = Modifier.heightIn(min = 48.dp)
+    val announce = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+
+    Column(Modifier.fillMaxWidth().heightIn(max = 340.dp).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+        // Only a PC-bound chat in an explicitly enabled lab build has a mode preference.
+        if (current?.bound == true) {
+            JSwitchRow(
+                title = stringResource(R.string.focus_mode),
+                checked = current.enabled,
+                enabled = ready && pending.isEmpty() && draft.isEmpty(),
+                onCheckedChange = { enable -> if (enable) submit("enable") else disabling = true },
+                modifier = touch,
+            )
         }
-        if (failed) Text(stringResource(R.string.focus_failure), color = MaterialTheme.colorScheme.error)
+        JTextButton(stringResource(if (busy) R.string.focus_busy else R.string.focus_refresh),
+            onClick = ::retry, enabled = !busy, modifier = touch)
+        if (failed) Text(stringResource(R.string.focus_failure), announce, color = MaterialTheme.colorScheme.error)
         if (current?.enabled == false && draft.isNotEmpty()) {
-            TextButton(enabled = ready, onClick = { draft = ""; pendingId = null }) {
-                Text(stringResource(R.string.focus_discard))
-            }
+            fun cancel() { discarding = true }
+            JTextButton(stringResource(R.string.focus_discard), onClick = ::cancel, enabled = ready, modifier = touch)
         }
         if (current?.enabled == true) {
             Text(stringResource(R.string.focus_tip))
@@ -114,36 +139,49 @@ private fun BoundOutbox(session: Session, actions: ChatActions, shared: MutableS
                         }
                     }
                 }
-                Row {
-                    if (row.state == "held") {
-                        TextButton(enabled = ready && row == pending.firstOrNull(), onClick = { confirm = row.id }) {
-                            Text(stringResource(R.string.focus_continue))
-                        }
-                        TextButton(enabled = ready, onClick = { submit("cancel", row.id) }) {
-                            Text(stringResource(R.string.focus_cancel))
-                        }
-                    } else if (row.state == "queued" || row.state == "unknown") {
-                        TextButton(enabled = ready, onClick = { submit("check", row.id) }) {
-                            Text(stringResource(R.string.focus_check))
-                        }
+                if (row.state == "held") {
+                    FlowRow {
+                        JTextButton(stringResource(R.string.focus_continue), onClick = { confirm(row.id) },
+                            enabled = ready && row == pending.firstOrNull(), modifier = touch)
+                        JTextButton(stringResource(R.string.focus_cancel), onClick = { cancel(row.id) },
+                            enabled = ready, modifier = touch)
                     }
+                } else if (row.state == "queued" || row.state == "unknown") {
+                    JTextButton(stringResource(R.string.focus_check), onClick = { recover(row.id) },
+                        enabled = ready, modifier = touch)
                 }
             }
             // After status recovery the draft is editable. Keep its ID until acknowledged.
-            OutlinedTextField(draft, { draft = it }, enabled = ready, maxLines = 4,
+            OutlinedTextField(draft, { draft = it }, modifier = Modifier.fillMaxWidth(), enabled = ready, maxLines = 4,
                 label = { Text(stringResource(R.string.focus_draft)) })
-            Button(enabled = ready && !current.full && draft.isNotBlank(), onClick = { submit("hold", pendingId ?: UUID.randomUUID().toString()) }) {
-                Text(stringResource(R.string.focus_save))
-            }
+            JButton(stringResource(R.string.focus_save), onClick = ::send,
+                enabled = ready && !current.full && draft.isNotBlank(), modifier = touch.fillMaxWidth())
         }
     }
-    confirm?.let { id ->
-        AlertDialog(onDismissRequest = { confirm = null },
-            text = { Text(stringResource(R.string.focus_confirm, id.takeLast(8))) },
-            confirmButton = { TextButton(onClick = { confirm = null; submit("release-once", id) }) {
-                Text(stringResource(R.string.focus_continue))
-            } },
-            dismissButton = { TextButton(onClick = { confirm = null }) { Text(stringResource(android.R.string.cancel)) } })
+    if (disabling || releaseId != null || cancelId != null || discarding) {
+        val release = releaseId
+        val cancelled = cancelId
+        val (warning, label) = when {
+            release != null -> stringResource(R.string.focus_confirm, release.takeLast(8)) to R.string.focus_continue
+            cancelled != null -> stringResource(R.string.focus_cancel_warning, cancelled.takeLast(8)) to R.string.focus_cancel
+            discarding -> stringResource(R.string.focus_discard_warning) to R.string.focus_discard
+            else -> stringResource(R.string.focus_disable_warning) to R.string.focus_disable
+        }
+        fun confirm() {
+            when {
+                release != null -> submit("release-once", release)
+                cancelled != null -> submit("cancel", cancelled)
+                discarding -> { draft = ""; pendingId = null }
+                disabling -> submit("disable")
+            }
+            dismiss()
+        }
+        AlertDialog(
+            onDismissRequest = ::dismiss,
+            text = { Text(warning) },
+            confirmButton = { JButton(stringResource(label), onClick = ::confirm, enabled = ready, modifier = touch) },
+            dismissButton = { JTextButton(stringResource(android.R.string.cancel), onClick = ::dismiss, modifier = touch) },
+        )
     }
     return current?.enabled != false || failed || busy || draft.isNotEmpty()
 }

@@ -1,22 +1,14 @@
 package focusbox
 
-import "strconv"
+import (
+	"strconv"
 
-type Command struct{ Action, ID, Text, Revision string }
-type Entry struct {
-	ID    string `json:"id"`
-	State string `json:"state"`
-	Body  string `json:"body,omitempty"`
-	Reply string `json:"reply,omitempty"`
-}
-type View struct {
-	Session  string  `json:"session"`
-	Enabled  bool    `json:"enabled"`
-	Revision string  `json:"revision"`
-	Full     bool    `json:"full,omitempty"`
-	Archived int     `json:"archived,omitempty"`
-	Rows     []Entry `json:"rows"`
-}
+	"github.com/nwverse/persona/server/internal/agentexec/codex/focusbox/outboxwire"
+)
+
+type Command = outboxwire.Command
+type View = outboxwire.View
+type Entry = outboxwire.Entry
 
 // History is joined separately, only after an owner and a native input match.
 func (s Store) Control(t Target, c Command, manual func(Box, string, string) error) (View, error) {
@@ -45,14 +37,14 @@ func (s Store) Control(t Target, c Command, manual func(Box, string, string) err
 			return save()
 		})
 	case "hold":
-		_, e = s.hold(t, c.ID, c.Text, &b)
+		_, e = s.hold(t, string(c.ID), c.Text, &b)
 	case "cancel":
-		_, e = s.act(c.ID, c.Action, nil, &b)
+		_, e = s.act(string(c.ID), c.Action, nil, &b)
 	case "release-once", "check":
 		if b.Disabled || manual == nil {
 			return View{}, ErrBlocked
 		}
-		e = manual(b, c.ID, c.Action)
+		e = manual(b, string(c.ID), c.Action)
 	default:
 		return View{}, ErrBlocked
 	}
@@ -84,7 +76,7 @@ func (s Store) Confirm(b Box, id string) error {
 		}
 		for i := range current.Rows {
 			m := &current.Rows[i]
-			if m.ID == id && (m.State == Unknown || m.State == Queued) {
+			if string(m.ID) == id && (m.State == Unknown || m.State == Queued) {
 				m.State = Consumed
 				m.Text = ""
 				return save()
