@@ -330006,6 +330006,75 @@
         }
       }
     },
+    "Persona can’t confirm which Agent will run on this computer. If you confirm, it starts with the selected permission. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona can’t confirm which Agent will run on this computer. If you confirm, it starts with the selected permission."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピュータで実際にどの Agent が動くか、Persona では確認できません。確認すると、選択した権限で開始します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 无法确认这台电脑上实际会运行哪个 Agent。你确认后，会按所选权限启动。"
+          }
+        }
+      }
+    },
+    "I confirm — start with %@ [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I confirm — start with %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認して%@で開始"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我确认，用%@启动"
+          }
+        }
+      }
+    },
+    "Confirmed: starts with %@ [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirmed: starts with %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認済み：%@で開始します"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已确认：开始时用%@启动"
+          }
+        }
+      }
+    },
     "Start 1 ready task [Agent Permissions]": {
       "extractionState": "manual",
       "localizations": {
@@ -331631,6 +331700,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "バックグラウンドアクティビティを折りたたむか展開するかを選びます。"
+          }
+        }
+      }
+    },
+    "Now provided by the official extension market": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Now provided by the official extension market"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已改由官方扩展市场提供"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公式の拡張機能マーケットから提供されるようになりました"
+          }
+        }
+      }
+    },
+    "This extension is now provided by the official extension market, and the market you installed it from no longer updates it. Once you confirm the upgrade, it upgrades automatically from the official market.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This extension is now provided by the official extension market, and the market you installed it from no longer updates it. Once you confirm the upgrade, it upgrades automatically from the official market."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此扩展已改由官方扩展市场提供，原来的扩展市场不再更新它。确认升级一次后，以后会从官方扩展市场自动升级。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この拡張機能は公式の拡張機能マーケットから提供されるようになり、インストール元のマーケットでは更新されなくなりました。一度更新を確認すると、以後は公式マーケットから自動で更新されます。"
           }
         }
       }

@@ -48,6 +48,9 @@ func relayCardSessionMissing(err error) bool {
 	return cardpolicy.CardSessionMissing(code, coded, err.Error())
 }
 func sendNotTaken(err error) bool {
+	// A handover rolls its hold back before the relay returns to the queue.
+	// It needs the same pre-write evidence, including on older nodes.
+	err = supervisequeue.WithWriterRefusal(err)
 	code, _ := relayErrCode(err)
 	return supervisequeue.SendNotTaken(err, int(relayFailureOf(err)), code, CodeMachineOffline)
 }
@@ -90,6 +93,8 @@ func (s *Service) relayRefused(machine, to string, msg relayMsg, err error) (sta
 			s.markRelayTaskResultOutcome(ctx, msg, outcome)
 			push(ctx)
 		}
+	case msg.Tool == askAnswerTool && supervisequeue.TerminalInputRefusal(err, code) && s.settings(ctx).Main == to:
+		return false, push
 	case msg.Tool == askAnswerTool && strings.HasPrefix(msg.From, approvalResultFrom):
 		// It waits for the conversation the approval came from: it has no fallback (deliverApprovalResults). A
 		if supervisionRefusalCode(code) {

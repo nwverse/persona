@@ -36,6 +36,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
+	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/hub/transcripttext"
 	"github.com/nwverse/persona/server/internal/hubhealth"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -1039,7 +1040,7 @@ func (h *Hub) listSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		lists = append(lists, stampedList{h.withoutSpaceSessions(r, h.shown(m.cfg.ID, m.keptSessions())), owner})
 	}
-	writeSessionLists(w, lists)
+	writeSessionLists(w, lists, h.requestLang(r))
 }
 
 // stampedList is a machine's list as kept, and the manager its sessions go out with.
@@ -1051,7 +1052,7 @@ type stampedList struct {
 const sessionsFlushAt = 32 << 10
 
 // writeSessionLists streams bounded, manager-stamped rows without cloning the retained lists.
-func writeSessionLists(w http.ResponseWriter, lists []stampedList) {
+func writeSessionLists(w http.ResponseWriter, lists []stampedList, lang i18n.Lang) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	var buf bytes.Buffer
 	buf.Grow(sessionsFlushAt + 8<<10)
@@ -1063,6 +1064,7 @@ func writeSessionLists(w http.ResponseWriter, lists []stampedList) {
 		for i := range l.list {
 			scratch = l.list[i] // a plain struct copy: the slices point into the kept list, only nilled here
 			scratch.Manager = l.manager
+			scratch.AttentionReason = sessioncache.AttentionReason(lang, scratch.AttentionReason)
 			scratch.CutLegacyList()
 			mark := buf.Len()
 			if n > 0 {
@@ -1345,6 +1347,10 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			return
 		}
 	}
+	if h.isRevokedID(m.cfg.ID) {
+		writeErrCode(w, http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
+		return
+	}
 	if h.machineUntrusted(m.cfg.ID) { // not confirmed yet (machine_trust.go)
 		writeErrCode(w, http.StatusConflict, "machine_pending", i18n.Err("hub-machine_trust.start_pending"))
 		return
@@ -1535,6 +1541,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		replay.nodeCalled, replay.nodeErr = true, err
 	}
 	if err != nil {
+		err = startplan.DirectoryRefusal(err, startCwd(m, p.Cwd))
 		if canHold && errors.Is(err, errOffline) && h.tryHoldStart(ctx, w, r, m, orig, opID, false) {
 			return
 		}
@@ -1549,7 +1556,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	}
 	if !async && p.ResumeSessionID == "" && res.Session.SessionID != "" && res.Session.SourceKind == proto.SourceClaudeDesktop {
 		report.Started = &assistantwire.StartedSession{SessionID: assistantwire.AgentSessionID(res.Session.SessionID),
-			Title: res.Session.Title, NameFrom: cutNameFrom(nameFrom)}
+			Title: res.Session.Title, NameFrom: startplan.CutNameFrom(nameFrom)}
 	}
 	// Legacy managers expect the Hub to supply the final launcher and to
 	// report a model separately, once the session is actually running.
@@ -1727,18 +1734,6 @@ func startBudget(async bool) time.Duration {
 
 // claudeDesktopLauncher is the node's launcher that starts a session in Claude's desktop app (node/claudedesktop_new.go).
 const claudeDesktopLauncher = "claude-desktop"
-
-// cutNameFrom is what a started session is named from: the start of it, at most assistantwire.StartedNameFromRunes.
-func cutNameFrom(s string) string {
-	n := 0
-	for i := range s {
-		if n == assistantwire.StartedNameFromRunes {
-			return s[:i]
-		}
-		n++
-	}
-	return s
-}
 
 func desktopStartLauncher(launcher string) bool {
 	return launcher == claudeDesktopLauncher || launcher == "codex-app"
@@ -2492,13 +2487,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		h.sessionListNotice(c)
 	} else {
 		for _, m := range h.machinesNow() {
-			if c.delta {
-				h.snapshotSessions(c, m)
-			} else {
-				// Keep archived rows separate for incremental updates.
-				shown := h.shown(m.cfg.ID, stamped(m.keptSessions(), h.machineOwner(m.cfg.ID)))
-				c.sendJSON(proto.NewSessionsEvent(wireids.MachineID(m.cfg.ID), shown))
-			}
+			h.snapshotSessions(c, m)
 		}
 	}
 	h.sendPendingInteractions(c, false)

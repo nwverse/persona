@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
@@ -319,10 +320,11 @@ type relayMsg struct {
 	// Priority carries an optional conversation_send urgency ("urgent" | "p0") when Settings.UrgentRelay is enabled.
 	Priority string `json:"priority,omitempty"`
 	// QueueAlerted records that a one-shot queue-wait timeout reminder was already sent to msg.From.
-	QueueAlerted   bool   `json:"queue_alerted,omitempty"`
-	FoldCount      int    `json:"fold_count,omitempty"` // folded quiet unconfirmed notices (#33163)
-	WakeReason     string `json:"wake_reason,omitempty"`
-	CoalescedCount int    `json:"coalesced_count,omitempty"`
+	QueueAlerted   bool                `json:"queue_alerted,omitempty"`
+	FoldCount      int                 `json:"fold_count,omitempty"` // folded quiet unconfirmed notices (#33163)
+	WakeReason     string              `json:"wake_reason,omitempty"`
+	CoalescedCount int                 `json:"coalesced_count,omitempty"`
+	ContentTaint   *proto.ContentTaint `json:"content_taint,omitzero"`
 	// laterID is the row id in assistant_relay_later when dedicated persistence is active; unexported so JSON and sameRelayValue ignore it.
 	laterID int64
 }
@@ -487,6 +489,7 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 				q[i].OnceID = legacyRelayMsgID(to, q[i])
 			}
 			s.autonomyEngine().RestoreRelayMark(to, relayMsgID(to, q[i]), q[i].Text, q[i].source(), q[i].DeliveryQueued, q[i].TriedAt, q[i].DoubtedAt) // a restart's taint (autonomy/taint)
+			s.autonomyEngine().SetSessionContentTaint("", to, q[i].ContentTaint, time.Now())
 		}
 		rs.Queue[to] = q
 	}
@@ -523,21 +526,25 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 	if len(rs.Fanout) > 0 {
 		s.sendFanout.Merge(rs.Fanout, time.Now())
 	}
-	// Reloading after an uncertain answer commit must not forget another message's in-flight drain or owner turn.
-	if b.draining == nil {
-		b.sent, b.draining, b.replacing, b.holds = map[[2]string][]time.Time{}, map[string]bool{}, map[string]int{}, supervisequeue.HoldTimers{}
-		b.drainHolds = map[string]int{}
-		b.doubted = map[string]time.Time{}
-		b.woke = map[string]time.Time{}
-		b.quoted, b.roundsFrom = map[string]time.Time{}, map[string]time.Time{}
-		b.stuck = map[string]relayMsg{}
-		b.failedAt = map[string]time.Time{}
-		b.msgFailedAt = map[string]map[string]time.Time{}
-		b.roleChange = map[string]bool{}
-		b.placeholderGone = map[string]int{}
-		b.placeholderWait = map[string]bool{}
-		b.ownerTurns = map[string]ownerTurn{}
+	// Reloading after an uncertain answer commit or handover restore must never overwrite maps already populated.
+	writerlease.EnsureMap(&b.sent)
+	writerlease.EnsureMap(&b.draining)
+	writerlease.EnsureMap(&b.replacing)
+	if b.holds == nil {
+		b.holds = supervisequeue.HoldTimers{}
 	}
+	writerlease.EnsureMap(&b.drainHolds)
+	writerlease.EnsureMap(&b.doubted)
+	writerlease.EnsureMap(&b.woke)
+	writerlease.EnsureMap(&b.quoted)
+	writerlease.EnsureMap(&b.roundsFrom)
+	writerlease.EnsureMap(&b.stuck)
+	writerlease.EnsureMap(&b.failedAt)
+	writerlease.EnsureMap(&b.msgFailedAt)
+	writerlease.EnsureMap(&b.roleChange)
+	writerlease.EnsureMap(&b.placeholderGone)
+	writerlease.EnsureMap(&b.placeholderWait)
+	writerlease.EnsureMap(&b.ownerTurns)
 	return true
 }
 
@@ -1134,6 +1141,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
 	params := map[string]any{"session_id": to, "text": text, "message_source": source, "resume_only": true, holdPushesParam: hold,
 		"once_id": onceID} // every try of it under one id: the node sends it once (relay_once.go)
+	autonomy.PutContentTaint(params, msg.ContentTaint)
 	relaypriority.ApplyRelayInterject(params, msg.Interject, msg.Owner, relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, time.Now()),
 		msg.InterruptAttempted || relaypriority.DigestSignalsInterruptAttempted(msg.Signals))
 	pick, kept, err := s.models().ReadModelPick(ctx, machine, to)
@@ -1216,7 +1224,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 			_ = s.rollbackSupervisionHold(ctx, to, res.holdLease)
 		}
 		handed(err)
-		return res, round, err
+		return res, round, supervisequeue.WithWriterRefusal(err)
 	}
 	if s.isBackground(ctx, to) && res.SessionID != "" && res.SessionID != to {
 		s.registerBackgroundRoundFork(ctx, machine, res.SessionID, to)
@@ -1940,8 +1948,9 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	if err != nil {
 		return "", err
 	}
+	ct := s.autonomyEngine().PropagateTaint(ctx, "", self, nil, a.Text, nil, "", false, time.Now())
 	if mode == keptwatch.WakeNever {
-		n, ok := s.keepRelayLater(c.SessionID, relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: time.Now().UTC(), NoWake: true})
+		n, ok := s.keepRelayLater(c.SessionID, relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: time.Now().UTC(), NoWake: true, ContentTaint: ct})
 		if !ok {
 			return "", errors.New("not kept: the relay state could not be read or saved; try again shortly")
 		}
@@ -1951,7 +1960,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	}
 	if mode == keptwatch.WakeByDeadline {
 		now := time.Now().UTC() // quiet deadline: kept DeferredWake+WakeAt with a durable wait; natural wake cancels it
-		n, ok := s.keepRelayLater(c.SessionID, relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: now, DeferredWake: true, WakeAt: wakeAt})
+		n, ok := s.keepRelayLater(c.SessionID, relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: now, DeferredWake: true, WakeAt: wakeAt, ContentTaint: ct})
 		if !ok {
 			return "", errors.New("not kept: the relay state could not be read or saved; try again shortly")
 		}
@@ -1977,7 +1986,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	if quote == nil && !effectiveUrgent {
 		admitted, prev, hadPrev := s.admitFanout(ctx, self, c.SessionID, fanoutAt)
 		if !admitted {
-			n, ok := s.keepRelayLater(c.SessionID, relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: fanoutAt.UTC(), DeferredWake: true})
+			n, ok := s.keepRelayLater(c.SessionID, relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: fanoutAt.UTC(), DeferredWake: true, ContentTaint: ct})
 			if !ok {
 				return "", errors.New("not kept: the relay state could not be read or saved; try again shortly")
 			}
@@ -2003,7 +2012,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return "", err
 	}
 	hop, answer := adm.hop, adm.answer
-	msg := relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, Hop: hop, Answer: answer, At: time.Now().UTC(), Quote: quote}
+	msg := relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, Hop: hop, Answer: answer, At: time.Now().UTC(), Quote: quote, ContentTaint: ct}
 	if effectiveUrgent {
 		msg.Priority = normPriority
 	}
@@ -2105,7 +2114,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		s.holdConversationInTurn(ctx, c.MachineID, c.SessionID, msg)
 		s.drainIfIdle(ctx, c.MachineID, c.SessionID)
 	} else {
-		s.drainAfter(c.MachineID, c.SessionID, relayRetryGap)
+		s.scheduleQueuedRetry(c.MachineID, c.SessionID, err)
 	}
 	return fmt.Sprintf("%q could not take the message now (%v): it is queued (%d waiting) and goes in once it can.%s", name, err, n, back), nil
 }
