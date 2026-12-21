@@ -249,6 +249,27 @@ func TestMarkdownAdapterWriterHandoffLeavesProjectionReadable(t *testing.T) {
 	}
 }
 
+func TestMarkdownAdapterImportIsIdempotent(t *testing.T) {
+	root := t.TempDir()
+	writeMarkdownTestFile(t, filepath.Join(root, "MEMORY.md"), "once\n", 0o600)
+	store := NewMarkdownAdapter(root)
+	initial, err := store.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.Import(context.Background(), kbdoc.MarkdownImport{BaseRevision: initial.Revision, Online: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.Import(context.Background(), kbdoc.MarkdownImport{BaseRevision: first.Revision, Online: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Revision != first.Revision || second.Imported || second.Changed {
+		t.Fatalf("second import changed managed revision: first=%+v second=%+v", first, second)
+	}
+}
+
 func writeMarkdownTestFile(t *testing.T, path, content string, mode os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
