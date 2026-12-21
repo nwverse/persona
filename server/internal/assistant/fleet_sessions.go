@@ -3,12 +3,9 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"math"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
@@ -455,11 +452,6 @@ func (s *Service) publishList(machine string) []proto.Session {
 	return list
 }
 
-type sentConnection struct {
-	generation *byte
-	complete   bool
-}
-
 func (s *Service) sessionGeneration(machine string) *byte {
 	if s.devs == nil {
 		return nil
@@ -485,11 +477,8 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	if !known || s.sessionGeneration(machine) != generation {
 		return nil, false
 	}
-	// A partial list on a replacement connection cannot be applied as
-	// a patch to the old connection. Wait for the first complete snapshot.
-	prior, published := f.sentConn[machine]
-	changed := published && prior.generation != generation
-	if changed && !complete {
+	delivery, ready := f.sent.Delivery(machine, generation, complete)
+	if !ready {
 		return nil, false
 	}
 	list = s.decorateSessionSnapshot(machine, list, complete, markPublishedStates)
@@ -522,18 +511,11 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 		}
 	}
 	list = fleetinventory.FilterVisibleSessions(machine, list, hide, reviewWorktrees)
-	// The Hub marks both snapshots unknown on disconnect. Until a complete
-	// snapshot arrives on the replacement connection, keep the resync due.
-	// Check the connection on both sides of the read: it may have changed
-	// during decoration, before the node's first list reached the manager.
-	if s.sessionGeneration(machine) != generation {
+	// Decoration can overlap a replacement of the device connection.
+	if !delivery.Begin(s.sessionGeneration(machine)) {
 		return nil, false
 	}
-	if changed || published && complete && !prior.complete {
-		f.sent.Forget(machine)
-		delete(f.archived, machine)
-	}
-	archivedOK := !apart || s.tellArchived(machine, archived, hide)
+	archivedOK := !apart || f.sent.TellArchived(machine, archived, hide, s.attachArchivedViews, s.hub.Tell)
 	settleDue := s.attachViews(machine, list) // Session.view (fleet_views.go)
 	s.noteFinishedDue(machine, fleetinventory.EarliestDue(fleetstate.FinishedDue(list, justFinishedFor(s.triageCfg(context.Background()))), settleDue))
 	f.shownMu.Lock()
@@ -550,16 +532,7 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 		s.directionTreeSoon()
 	}
 	s.todoRunsChanged(machine, true) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
-	if err := s.hub.Tell(event, payload); err != nil || !archivedOK {
-		// A failed delivery must not admit a partial retry on the new link.
-		f.sent.Forget(machine)
-		delete(f.archived, machine)
-	} else {
-		if f.sentConn == nil {
-			f.sentConn = make(map[string]sentConnection)
-		}
-		f.sentConn[machine] = sentConnection{generation: generation, complete: complete || prior.complete}
-	}
+	delivery.Finish(s.hub.Tell(event, payload) == nil && archivedOK)
 	s.liveChanged(false)
 	s.publishSidebar(context.Background())
 	return list, true
@@ -597,59 +570,6 @@ func (s *Service) splitArchivedList(machine string, list []proto.Session, mark u
 	s.decorateConversationWork(machine, shown)
 	s.decorateConversationWork(machine, archived.Rows)
 	return shown, archived
-}
-
-// archivedSent is what was told of a machine's archived rows last (fleet.archived): the record set and listed keys the archive's own rows came from (archiveTail), the reviewers left out, and the node's archived rows by the length and SHA-256 of their JSON. While it is the same, the archive's rows are not made again, let alone told.
-type archivedSent struct {
-	of     *map[string]agentArchive
-	listed string
-	hidden string
-	n      int
-	sum    [sha256.Size]byte
-}
-
-// tellArchived tells the hub machine's archived rows (fleet.archived) when they are not what it was told last, the reviewers in hide left out as from the list. sentMu is held.
-func (s *Service) tellArchived(machine string, part archiveread.Part, hide map[[2]string]bool) bool {
-	f := &s.fleet
-	var hidden []string
-	for k := range hide {
-		if k[0] == machine {
-			hidden = append(hidden, k[1])
-		}
-	}
-	sort.Strings(hidden)
-	rows := make([]proto.Session, 0, len(part.Rows))
-	for _, r := range part.Rows {
-		if !hide[[2]string{machine, r.SessionID}] {
-			rows = append(rows, r)
-		}
-	}
-	b, _ := json.Marshal(rows)
-	sent := archivedSent{of: part.Of, listed: part.Listed, hidden: strings.Join(hidden, "\n"), n: len(b), sum: sha256.Sum256(b)}
-	if last, ok := f.archived[machine]; ok && last == sent {
-		return true
-	}
-	rows = slices.Grow(rows, len(part.Keys))
-	release := part.Read()
-	for _, key := range part.Keys {
-		if r := archiveread.Row(part.Records[key]); !hide[[2]string{machine, r.SessionID}] {
-			rows = append(rows, r)
-		}
-	}
-	release()
-	if f.archived == nil {
-		f.archived = map[string]archivedSent{}
-	}
-	s.attachArchivedViews(machine, rows) // Session.view on the archived rows too (fleet_views.go)
-	if err := s.hub.Tell(assistantwire.EventFleetArchived, assistantwire.FleetArchived{
-		MachineID: wireids.MachineID(machine),
-		Sessions:  rows,
-	}); err != nil {
-		delete(f.archived, machine)
-		return false
-	}
-	f.archived[machine] = sent
-	return true
 }
 
 // decoratedUnarchived returns a machine's sessions with the unified states, the pending interaction counts, what the assistant says of its conversations, the work and todos.
