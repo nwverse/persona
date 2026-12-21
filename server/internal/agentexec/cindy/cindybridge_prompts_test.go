@@ -226,7 +226,10 @@ func TestCindyAskInteractionRetriesAfterRespondFailure(t *testing.T) {
 	AskRetry = 0
 	t.Cleanup(func() { AskRetry = oldRetry })
 
+	var createAttempts atomic.Int32
 	var respondAttempts atomic.Int32
+	var bodyMu sync.Mutex
+	var respondPayloads []map[string]any
 	respondOKCh := make(chan struct{}, 1)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -240,6 +243,11 @@ func TestCindyAskInteractionRetriesAfterRespondFailure(t *testing.T) {
 				{RequestID: "req-retry", Request: json.RawMessage(`{"kind":"permission","toolName":"Bash","toolInput":{"command":"pwd"}}`)},
 			})
 		case "/api/interactions/respond":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			bodyMu.Lock()
+			respondPayloads = append(respondPayloads, body)
+			bodyMu.Unlock()
 			if respondAttempts.Add(1) == 1 {
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = w.Write([]byte(`{"error":"transient"}`))
@@ -260,8 +268,9 @@ func TestCindyAskInteractionRetriesAfterRespondFailure(t *testing.T) {
 	b := newPromptTestBridge(t, srv,
 		func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 			if method == "interaction.create" {
+				createAttempts.Add(1)
 				yes := true
-				return proto.Resolution{Allow: &yes}, nil
+				return proto.Resolution{Allow: &yes, Always: true}, nil
 			}
 			return nil, nil
 		},
@@ -295,5 +304,19 @@ func TestCindyAskInteractionRetriesAfterRespondFailure(t *testing.T) {
 	case <-respondOKCh:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for retried /api/interactions/respond (attempts=%d)", respondAttempts.Load())
+	}
+	if got := createAttempts.Load(); got != 1 {
+		t.Fatalf("interaction.create called %d times, want 1 (retry must reuse cached decision)", got)
+	}
+	bodyMu.Lock()
+	defer bodyMu.Unlock()
+	if len(respondPayloads) != 2 {
+		t.Fatalf("respond payloads = %d, want 2", len(respondPayloads))
+	}
+	for i, payload := range respondPayloads {
+		dec, _ := payload["decision"].(map[string]any)
+		if payload["requestId"] != "req-retry" || dec["behavior"] != "allow" || dec["always"] != true {
+			t.Fatalf("respond payload[%d] = %+v, want requestId=req-retry allow always=true", i, payload)
+		}
 	}
 }

@@ -59,10 +59,11 @@ type cindyBridge struct {
 }
 
 type cindyAsk struct {
-	cindyID string
-	reqID   string
-	cancel  context.CancelFunc
-	retryAt time.Time
+	cindyID  string
+	reqID    string
+	cancel   context.CancelFunc
+	retryAt  time.Time
+	decision agentjson.Object
 }
 
 type cindyDBRow struct {
