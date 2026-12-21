@@ -295,6 +295,15 @@ interface RunningCall {
   confirmCancel: (() => void) | undefined;
 }
 
+export function shouldSuspendBackgroundTransportAfterVoicePermission(
+  visible: boolean,
+  requestingPermission: boolean,
+  voiceActive: boolean,
+  urgentCallActive: boolean
+): boolean {
+  return !visible && !requestingPermission && !voiceActive && !urgentCallActive;
+}
+
 /** Native phone tools and the lifecycle boundary for an optional foreground voice call. */
 @ObservedV2
 export class DeviceFeatures {

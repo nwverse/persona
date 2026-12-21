@@ -5,7 +5,7 @@ import {
 } from './support/device-runtime.mjs';
 import { testFixture } from './support/test-resources.mjs';
 
-const {DeviceFeatures} = await import('../entry/src/main/ets/models/DeviceFeatures.ets');
+const {DeviceFeatures, shouldSuspendBackgroundTransportAfterVoicePermission} = await import('../entry/src/main/ets/models/DeviceFeatures.ets');
 const createDevice = testFixture(DeviceFeatures, device => device.background());
 
 const {VoiceAudioBridge} = await import('../entry/src/main/ets/platform/device/VoiceAudioBridge.ets');
@@ -675,4 +675,9 @@ test('Wave 88: permission return waits for Hub reconnect and background denial f
   } finally {
     DeviceFeatures.onPermissionBackgroundCleanup = undefined;
   }
+  assert.equal(shouldSuspendBackgroundTransportAfterVoicePermission(false, false, false, false), true);
+  assert.equal(shouldSuspendBackgroundTransportAfterVoicePermission(false, false, false, true), false);
+  assert.equal(shouldSuspendBackgroundTransportAfterVoicePermission(false, false, true, false), false);
+  assert.equal(shouldSuspendBackgroundTransportAfterVoicePermission(false, true, false, false), false);
+  assert.equal(shouldSuspendBackgroundTransportAfterVoicePermission(true, false, false, false), false);
 });

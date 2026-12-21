@@ -4,7 +4,7 @@ import { phonePasswordLogin } from '../platform/PhonePasswordLogin';
 import { isPairingLink } from '../core/WireCompatibility';
 import { encodeContinuationState } from '../core/ContinuationState';
 import { parseXiaoYiWant } from '../core/XiaoYiRoutes';
-import { DeviceFeatures, deviceFeatures } from '../models/DeviceFeatures';
+import { DeviceFeatures, deviceFeatures, shouldSuspendBackgroundTransportAfterVoicePermission } from '../models/DeviceFeatures';
 import { UrgentCallCenter, urgentCallCenter } from '../models/UrgentCallCenter';
 import { nativeVoipCall } from '../platform/NativeVoipCall';
 import { XiaoYiRuntimeContext } from '../xiaoyi/XiaoYiRuntimeContext';
@@ -773,8 +773,12 @@ export default class EntryAbility extends UIAbility {
       }
     };
     DeviceFeatures.onPermissionBackgroundCleanup = (): void => {
-      if (!this.visible && !deviceFeatures.isRequestingVoicePermission() &&
-        !((deviceFeatures.voiceActive || urgentCallCenter.hasActiveCall()) && nativeBackgroundContinuity.hasActiveMode('voip'))) {
+      if (shouldSuspendBackgroundTransportAfterVoicePermission(
+        this.visible,
+        deviceFeatures.isRequestingVoicePermission(),
+        deviceFeatures.voiceActive,
+        urgentCallCenter.hasActiveCall()
+      )) {
         client.suspendBackgroundTransport();
       }
     };
