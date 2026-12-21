@@ -110,16 +110,21 @@ func RelayInDoubt(err error) bool {
 
 var relayAuthRequiredRe = lazyre.New(`(?i)\bauth(?:entication)?[ _-]required\b`)
 
+// TerminalInputRefusal identifies a receipt that cannot accept this message again.
+func TerminalInputRefusal(err error, code string) bool {
+	if code == "message_identity_reused" || code == "input_dismissed" || errors.Is(err, db.ErrMessageIdentityReused) {
+		return true
+	}
+	// Older managers may forward only the original store error, possibly wrapped.
+	return (code == "" || code == "internal") && strings.HasSuffix(err.Error(), db.ErrMessageIdentityReused.Error())
+}
+
 // ClassifyRelayFailure classifies a non-nil relay send error into one of the Failure* classes.
 func ClassifyRelayFailure(err error, code string, coded bool, switchingReason, machineOfflineCode, nodeClosedCode string) int {
 	if RelayInDoubt(err) {
 		return FailureInDoubt
 	}
-	if code == "message_identity_reused" || code == "input_dismissed" || errors.Is(err, db.ErrMessageIdentityReused) {
-		return FailureRefused
-	}
-	// Older managers may forward only the original store error, possibly wrapped.
-	if (code == "" || code == "internal") && strings.HasSuffix(err.Error(), db.ErrMessageIdentityReused.Error()) {
+	if TerminalInputRefusal(err, code) {
 		return FailureRefused
 	}
 	if retryableStartup(code) {

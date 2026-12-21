@@ -1,11 +1,13 @@
 package logicalhistory
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"maps"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -28,7 +30,8 @@ func CanonicalizeLogicalInputParams(p map[string]any) map[string]any {
 	for _, key := range []string{
 		"machine_id", "launcher", "launch", "agent_type", "model", "model_aliases", "effort", "speed",
 		"runtime", "channel", "exec", "external", "config_dir", "model_fingerprint", "proc_fingerprint",
-		"tier", "service_tier", "ultracode", "model_source", "is_main", "is_leader", "follows_setting",
+		"tier", "service_tier", "ultracode", "orchestrator", "agy_mode", "model_source",
+		"is_main", "is_leader", "follows_setting",
 		"claude_interactive", "tui_submit_confirm", "main_compact_window", "idle_compaction", "cache_keepalive",
 		"interject", "interject_background", "hold_pushes", "supervise_round", "categories", "categories_unknown",
 		"origin", "origin_known", "permission_mode", "permission_mode_explicit", "default_permission_mode", "inbox_permission_mode",
@@ -42,6 +45,21 @@ func CanonicalizeLogicalInputParams(p map[string]any) map[string]any {
 		params["content_taint"] = copy
 	}
 	return params
+}
+
+// InputTransport retains caller and submission provenance. The queued call
+// keeps its timeout, but the time budget of an attempt cannot identify input.
+func InputTransport(ctx context.Context, forReceipt bool) *devicewire.NodeCall {
+	original, ok := ctx.Value(LogicalTransportKey{}).(devicewire.NodeCall)
+	if !ok {
+		return nil
+	}
+	original.Params, original.Fallback = nil, nil
+	original.Request = ""
+	if forReceipt {
+		original.TimeoutMS = 0
+	}
+	return &original
 }
 
 // InputReceiptError distinguishes definitive refusals from transient store failures.

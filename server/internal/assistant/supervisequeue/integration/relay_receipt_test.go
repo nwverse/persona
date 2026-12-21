@@ -93,3 +93,29 @@ func TestRelayLocalFailureBackoffAndRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestMainCardAnswerTerminalReceipt(t *testing.T) {
+	for name, err := range map[string]error{
+		"conflict":  logicalhistory.InputReceiptError("", db.ErrMessageIdentityReused),
+		"dismissed": logicalhistory.InputReceiptError(db.ConversationInputDismissed, nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := newSetupTestStore()
+				hub := newSetupTestHub(newFakeClock(time.Now()))
+				hub.sessions = []proto.Session{{SessionID: "chat", MachineID: "server", Assistant: true, Status: proto.StatusIdle}}
+				hub.setFail("chat", err)
+				st.seedSetting("assistant", map[string]any{"machine_id": "server", "main": "chat"})
+				head := map[string]any{"from": "todo_1", "tool": "ask_answer", "owner": true, "text": "answer", "at": time.Now().UTC()}
+				st.seedSetting(relaySettingKey, map[string]any{"queue": map[string][]map[string]any{"chat": {head}}})
+				svc := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: t.Logf})
+				defer svc.Close()
+				svc.SessionsChanged(t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: hub.sessions})
+				synctest.Wait()
+				if hub.attemptCount("chat") != 1 || len(savedQueueHeads(st, "chat")) != 0 || len(hub.pushSnapshot()) != 1 {
+					t.Fatalf("attempts=%d queued=%d notices=%d", hub.attemptCount("chat"), len(savedQueueHeads(st, "chat")), len(hub.pushSnapshot()))
+				}
+			})
+		})
+	}
+}

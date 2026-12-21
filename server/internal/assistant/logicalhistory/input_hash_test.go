@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -32,6 +33,19 @@ func TestCanonicalizeLogicalInputParams(t *testing.T) {
 	want := hash(input)
 	if want != sha256.Sum256([]byte(marshal(input))) {
 		t.Fatal("canonicalization dropped input content")
+	}
+	for _, policy := range []map[string]any{
+		{"orchestrator": map[string]any{"planner": "first", "executor": "second"}},
+		{"orchestrator": map[string]any{"planner": "second", "executor": "first"}},
+		{"agy_mode": "boost"},
+		{"agy_mode": "teamwork"},
+	} {
+		attempt := maps.Clone(input)
+		maps.Copy(attempt, policy)
+		before := marshal(attempt)
+		if hash(attempt) != want || marshal(QueuedInputParams(attempt)) != before || marshal(attempt) != before {
+			t.Errorf("policy %v changed the receipt or was lost during dispatch", policy)
+		}
 	}
 	attempt := maps.Clone(input)
 	maps.Copy(attempt, map[string]any{
@@ -79,5 +93,18 @@ func TestInputReceiptError(t *testing.T) {
 	transient := errors.New("store unavailable")
 	if InputReceiptError("accepted", nil) != nil || InputReceiptError("", transient) != transient {
 		t.Fatal("unrelated receipt outcome changed")
+	}
+}
+
+func TestInputTransportTimeoutOnlyAffectsDispatch(t *testing.T) {
+	call := devicewire.NodeCall{Method: "session.send", TimeoutMS: 5000, Submission: &devicewire.Submission{ID: "input"}}
+	ctx := WithLogicalTransport(t.Context(), call.Method, call)
+	identity := InputTransport(ctx, true)
+	queued := InputTransport(ctx, false)
+	if identity == nil || queued == nil || identity.TimeoutMS != 0 || queued.TimeoutMS != call.TimeoutMS {
+		t.Fatalf("identity = %+v, queued = %+v", identity, queued)
+	}
+	if identity.Submission != call.Submission || queued.Submission != call.Submission {
+		t.Fatal("transport lost submission provenance")
 	}
 }

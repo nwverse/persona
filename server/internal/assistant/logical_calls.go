@@ -450,7 +450,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				}
 				if seen != "" || needsQueue {
 					if seen == "" {
-						payload, e := marshalQueuedInput(ctx, method, logicalhistory.QueuedInputParams(p))
+						payload, e := marshalQueuedInput(ctx, method, logicalhistory.QueuedInputParams(p), false)
 						if e != nil {
 							return e
 						}
@@ -654,19 +654,15 @@ func (s *Service) applyPreparedPolicyToDirectInput(ctx context.Context, st logic
 // Automatic role context is resolved again at delivery and must not change a
 // client's idempotency identity or leave another copy in the durable queue.
 func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (json.RawMessage, error) {
-	return marshalQueuedInput(ctx, method, logicalhistory.CanonicalizeLogicalInputParams(p))
+	return marshalQueuedInput(ctx, method, logicalhistory.CanonicalizeLogicalInputParams(p), true)
 }
 
-func marshalQueuedInput(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+func marshalQueuedInput(ctx context.Context, method string, params map[string]any, forReceipt bool) (json.RawMessage, error) {
 	queued := logicalInput{Method: method, Params: params}
 	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
 		queued.Wake = &wake
 	}
-	if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
-		original.Params, original.Fallback = nil, nil
-		original.Request = ""
-		queued.Transport = &original
-	}
+	queued.Transport = logicalhistory.InputTransport(ctx, forReceipt)
 	return json.Marshal(queued)
 }
 
