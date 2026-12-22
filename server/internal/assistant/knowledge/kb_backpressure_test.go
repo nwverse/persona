@@ -32,11 +32,11 @@ func TestKBPressureHysteresisAndRecovery(t *testing.T) {
 	if p.heavyLimit != kbHeavyLaneBusy {
 		t.Fatalf("heavy limit just after pressure = %d, want %d", p.heavyLimit, kbHeavyLaneBusy)
 	}
-	p = g.evaluateLocked(t0.Add(kbPressureHold + kbPressureRecoverAfter))
+	p = g.evaluateLocked(t0.Add(kbPressureHold+kbPressureRecoverAfter), time.Time{})
 	if !p.restricted {
 		t.Fatalf("restricted before the full quiet window ended: %+v", p)
 	}
-	p = g.evaluateLocked(t0.Add(kbPressureHold + kbPressureRecoverAfter + time.Second))
+	p = g.evaluateLocked(t0.Add(kbPressureHold+kbPressureRecoverAfter+time.Second), time.Time{})
 	if p.restricted || p.heavyLimit != kbHeavyLaneNormal || p.indexEvery != kbIndexEvery {
 		t.Fatalf("recovered policy = %+v", p)
 	}
