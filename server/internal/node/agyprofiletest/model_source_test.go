@@ -1,8 +1,10 @@
 package agyprofiletest_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,9 +12,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type capturedAgyChannel struct {
@@ -439,6 +443,9 @@ func TestAgyModelSourceSessionStartSendReuseAndEmptyAndLegacyCaps(t *testing.T) 
 		if err := os.MkdirAll(workDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := hubCallRaw(t, hub, "engine.use", map[string]any{"engine": proto.EnginePaseo}); err != nil {
+			t.Fatalf("engine.use: %v", err)
+		}
 		if _, err := hubCallRaw(t, hub, "launchers.managed", map[string]any{
 			"launchers": []proto.ManagedLauncher{
 				{Name: "managed-agy-gw", Agent: "agy", BaseURL: gw.URL, APIKey: "fixture-key", Rev: "r1"},
@@ -447,9 +454,29 @@ func TestAgyModelSourceSessionStartSendReuseAndEmptyAndLegacyCaps(t *testing.T) 
 			t.Fatalf("launchers.managed: %v", err)
 		}
 
-		const realSID = "agy-55555555-5555-5555-5555-555555555555"
-		fr := dialFakeAgy(t, sock, map[string]any{"channel_scope": true, "input": true})
-		fr.answer = func(method string, _ json.RawMessage) (any, error) {
+		const realSID = "55555555-5555-4555-8555-555555555555"
+		var c net.Conn
+		var dialErr error
+		deadline := time.Now().Add(3 * time.Second)
+		tick := time.NewTicker(15 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			c, dialErr = net.Dial("unix", sock)
+			if dialErr == nil || !time.Now().Before(deadline) {
+				break
+			}
+			<-tick.C
+		}
+		if dialErr != nil {
+			t.Fatalf("dial %s: %v", sock, dialErr)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		fr := &fakeAgyRuntime{conn: c, params: map[string][]json.RawMessage{}}
+		fr.peer = rpc.New("paseo-agy-fake", c)
+		fr.peer.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+			fr.mu.Lock()
+			fr.params[method] = append(fr.params[method], params)
+			fr.mu.Unlock()
 			if method == "session.start" {
 				sess := proto.Session{
 					SessionID: realSID,
@@ -463,12 +490,27 @@ func TestAgyModelSourceSessionStartSendReuseAndEmptyAndLegacyCaps(t *testing.T) 
 			}
 			return map[string]any{"ok": true}, nil
 		}
+		go func() { _ = fr.peer.Serve(t.Context(), c) }()
+		var helloOut map[string]any
+		if err := fr.peer.Call(t.Context(), "runtime.hello", map[string]any{
+			"runtime":  proto.EnginePaseo,
+			"name":     "Paseo",
+			"agent":    "agy",
+			"launcher": "managed-agy-gw",
+			"launchers": []map[string]any{{
+				"name": "managed-agy-gw", "agent": "agy",
+				"models": []map[string]any{{"id": "gemini-pro"}},
+			}},
+			"caps": map[string]any{"start": true, "send": true, "interrupt": true, "resume": true, "channel_scope": true, "input": true},
+		}, &helloOut); err != nil {
+			t.Fatalf("runtime.hello(paseo/agy): %v", err)
+		}
 
 		// Initial start with todo_v1.
 		if _, err := hubCallRaw(t, hub, "session.start", map[string]any{
 			"cwd":          workDir,
 			"launcher":     "managed-agy-gw",
-			"host":         proto.HostAgy,
+			"host":         proto.EnginePaseo,
 			"prompt":       "initial",
 			"model_source": modelhttp.Source{Role: "task_agent", Todo: "todo_v1"},
 		}); err != nil {
@@ -479,7 +521,7 @@ func TestAgyModelSourceSessionStartSendReuseAndEmptyAndLegacyCaps(t *testing.T) 
 		if _, err := hubCallRaw(t, hub, "session.start", map[string]any{
 			"cwd":               workDir,
 			"launcher":          "managed-agy-gw",
-			"host":              proto.HostAgy,
+			"host":              proto.EnginePaseo,
 			"resume_session_id": realSID,
 			"model_source":      modelhttp.Source{Role: "task_agent", Todo: "todo_v2"},
 		}); err != nil {
