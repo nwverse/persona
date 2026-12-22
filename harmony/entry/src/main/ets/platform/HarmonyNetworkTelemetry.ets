@@ -4,7 +4,7 @@ import type { HttpRequestBatch, LayoutProbeInput, LayoutSpan, LinkTransaction, N
   RequestTimings, SocketLifecycle } from '../core/NetworkTelemetry';
 import { HubTransport } from './HubTransport';
 import type { HubRequestMetrics, HubRequestTelemetryObserver, HubSocketLifecycleObserver } from './HubTransport';
-import type { NativeNetResilience, NetBearerKind, NetResilienceEvent } from './NativeNetResilience';
+import type { NativeNetResilience } from './NativeNetResilience';
 
 // API 26 RCP TimeInfo uses cumulative millisecond offsets from fetch, not
 // individual phase durations. A reused connection can omit whole phases.
@@ -46,6 +46,7 @@ export class HarmonyNetworkTelemetry {
   private link: NetworkLinkTelemetryTracker = this.newLink();
   private layout: LayoutProbeTracker = new LayoutProbeTracker();
   private batcher: HttpRequestBatcher = this.newBatcher();
+  private active: boolean = false;
   private foreground: boolean = true;
   private source?: NativeNetResilience;
   private unsubscribe?: () => void;
@@ -65,21 +66,30 @@ export class HarmonyNetworkTelemetry {
     if (this.transactions.length > 20) this.transactions.shift();
   }
 
+  private get collecting(): boolean { return this.active && this.foreground; }
+
+  private samplePath(): void {
+    const source = this.source;
+    if (!this.collecting || !source) return;
+    // Read one live snapshot, not a queued event paired with newer cost flags.
+    this.link.pathChanged({ online: source.online, bearer: source.bearer,
+      expensive: source.online && (source.isExpensive ?? source.bearer === 'cellular'),
+      constrained: source.isConstrained });
+  }
+
   attachNetResilience(source: NativeNetResilience): void {
     this.unsubscribe?.();
     this.source = source;
-    const update = (online: boolean, bearer: NetBearerKind): void => {
-      this.link.pathChanged({ online: online, bearer: bearer,
-        expensive: online && (source.isExpensive ?? bearer === 'cellular') });
-    };
-    // Every event (including handover and quality changes) carries the latest path.
-    this.unsubscribe = source.subscribe((event: NetResilienceEvent): void => update(event.online, event.bearer));
-    if (source.bearer !== 'none' || !source.online) update(source.online, source.bearer);
+    this.active = true;
+    this.unsubscribe = source.subscribe((): void => this.samplePath());
+    if (source.bearer !== 'none' || !source.online) this.samplePath();
   }
 
   attachTransportObservers(): void {
     if (this.requestObserver) return;
+    this.active = true;
     this.requestObserver = (metrics: HubRequestMetrics): void => {
+      if (!this.collecting) return;
       metrics.timings = metrics.timeInfo ? rcpTimings(metrics.fetchMs, metrics.timeInfo) : { fetchStart: metrics.fetchMs };
       const state = this.link.state;
       if (state) {
@@ -88,18 +98,18 @@ export class HarmonyNetworkTelemetry {
         if (state.constrained !== undefined) metrics.constrained = state.constrained;
       }
       const span = httpRequestSpan(metrics);
-      if (span) this.batcher.add(span, this.foreground);
+      if (span) this.batcher.add(span);
     };
     this.socketObserver = (event: SocketLifecycle, restart: boolean, connectionKey: number): void => {
       // An HTTP upgrade alone does not prove admission.
-      if (event !== 'ready') this.link.socket(connectionKey, event, restart);
+      if (this.collecting && event !== 'ready') this.link.socket(connectionKey, event, restart);
     };
     HubTransport.setRequestTelemetryObserver(this.requestObserver);
     HubTransport.setSocketLifecycleObserver(this.socketObserver);
   }
 
   recordLayoutProbe(input: LayoutProbeInput): void {
-    if (!this.foreground) return;
+    if (!this.collecting) return;
     const span = this.layout.record(input);
     if (!span) return;
     this.probes.push(span);
@@ -108,6 +118,7 @@ export class HarmonyNetworkTelemetry {
 
   onForeground(): void {
     this.foreground = true;
+    this.samplePath();
   }
 
   onBackground(): void {
@@ -124,8 +135,8 @@ export class HarmonyNetworkTelemetry {
 
   dispose(owner?: NativeNetResilience): void {
     if (owner && owner !== this.source) return;
+    this.active = false;
     this.source = undefined;
-    this.foreground = true;
     if (this.requestObserver && this.socketObserver) {
       HubTransport.detachTelemetryObservers(this.requestObserver, this.socketObserver);
     }

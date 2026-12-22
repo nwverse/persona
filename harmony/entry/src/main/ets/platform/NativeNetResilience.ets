@@ -66,8 +66,9 @@ export class NativeNetResilience {
   private pendingTimer: number = -1;
   private pendingEvent: NetResilienceEvent | undefined;
   private seenAvailable: boolean = false;
-  // API 26 reports metering, not a low-data-mode capability.
   isExpensive: boolean | undefined;
+  // API 26 reports metering, not low-data mode. Leave unobserved constraints unset.
+  isConstrained: boolean | undefined;
 
   setCoalesceMs(ms: number): void {
     this.coalesceMs = Math.max(0, Math.floor(ms));
@@ -238,6 +239,7 @@ export class NativeNetResilience {
     const previousBearer = this.bearer;
     this.online = false;
     this.isExpensive = undefined;
+    this.isConstrained = undefined;
     this.bearer = 'none';
     this.preferredPath = 'auto';
     this.enqueueEvent({
@@ -253,9 +255,10 @@ export class NativeNetResilience {
     });
   }
 
-  handleCapabilitiesChange(nextBearer: NetBearerKind, expensive?: boolean): void {
-    const costChanged = this.isExpensive !== expensive;
+  handleCapabilitiesChange(nextBearer: NetBearerKind, expensive?: boolean, constrained?: boolean): void {
+    const costChanged = this.isExpensive !== expensive || this.isConstrained !== constrained;
     this.isExpensive = expensive;
+    this.isConstrained = constrained;
     const previousBearer = this.bearer;
     const wasOffline = !this.online;
     if (nextBearer !== 'none') this.online = true;

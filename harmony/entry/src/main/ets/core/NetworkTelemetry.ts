@@ -48,7 +48,7 @@ export function urlTemplate(raw: string): string {
     }
   }
   const masked = words.map(() => ':id');
-  if (API_FAMILIES.has(family)) masked[0] = family;
+  if (api >= 0 && API_FAMILIES.has(family)) masked[0] = family;
   if (api >= 0 && family === 'assistant' && words[1] === 'conversations') masked[1] = 'conversations';
   return prefix + '/' + masked.join('/');
 }
@@ -182,12 +182,11 @@ export class HttpRequestBatcher {
   get pendingCount(): number { return this.pending.length; }
   get droppedCount(): number { return this.dropped; }
 
-  add(span: HttpRequestSpan, foreground: boolean = true): void {
+  add(span: HttpRequestSpan): void {
     if (this.stopped) return;
     if (this.pending.length === this.maxPending) { this.pending.shift(); this.dropped++; }
     this.pending.push(span);
-    if (!foreground) this.flush('background');
-    else if (this.pending.length === this.batchMost) this.flush('count');
+    if (this.pending.length === this.batchMost) this.flush('count');
     else this.arm();
   }
 

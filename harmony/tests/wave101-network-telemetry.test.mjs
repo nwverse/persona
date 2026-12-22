@@ -35,6 +35,7 @@ test('templates keep only route-position literals, including under a reverse pro
       [`/api/v1/${family}/mail/status`, `/api/v1/${family}/:id/:id`]),
     ['//example.test/api/v1', '/api/v1'], ['/api/v1/', '/api/v1'], ['/api/v10/123', '/:id/:id/:id'],
     ['https://example.test?secret=/api/v1/tasks', '/'], ['/sessions/alice/items#private', '/sessions/:id/items'],
+    ['/mail/hooks', '/:id/:id'], ['/alice/hooks', '/:id/:id'],
     ['/api/v1/messages/%ZZ', '/api/v1/messages/:id']
   ];
   for (const [raw, expected] of cases) {
@@ -271,6 +272,7 @@ function transport(t, path, hub = 'fixture') {
   client.send = () => true;
   t.after(() => {
     bridge.dispose();
+    bridge.onForeground();
     HubTransport.setSocketLifecycleObserver();
     HubTransport.setRequestTelemetryObserver();
     client.close();
@@ -407,29 +409,83 @@ test('resilience start automatically collects local HTTP and link diagnostics un
   assert.deepEqual(bridge.exportDiagnostics(), { pendingCount: 0, droppedCount: 0, transactions: [], breadcrumbs: [], probes: [] });
 });
 
-test('late background completion records without a timer and stale visible layout samples are ignored', async (t) => {
+test('Ability background flushes only pending requests; foreground resumes batching and layout probes', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
-  const schedule = t.mock.method(globalThis, 'setTimeout');
-  const client = transport(t), deferred = Promise.withResolvers();
-  bridge.dispose();
-  bridge.attachTransportObservers();
+  const client = transport(t), source = new NativeNetResilience(), deferred = Promise.withResolvers();
+  t.after(() => source.stop());
+  source.setCoalesceMs(0);
+  source.start();
+  source.handleCapabilitiesChange('wifi', false);
+  rcp.createSession = () => ({ close() {}, async fetch() { return { statusCode: 200, headers: {} }; } });
+  await client.request('/api/v1/tasks');
+  assert.equal(bridge.exportDiagnostics().pendingCount, 1);
   rcp.createSession = () => ({ close() {}, fetch: () => deferred.promise });
   const pending = client.request('/api/v1/tasks');
   bridge.onBackground();
+  const schedule = t.mock.method(globalThis, 'setTimeout');
   deferred.resolve({ statusCode: 200, headers: {} });
   await pending;
   assert.ok(!schedule.mock.calls.some(call => call.arguments[1] === 20000));
+  source.handleCapabilitiesChange('cellular', false, true);
   t.mock.timers.tick(60000);
   bridge.recordLayoutProbe(layout);
   const snapshot = bridge.exportDiagnostics();
   assert.equal(snapshot.probes.length, 0);
-  assert.deepEqual(snapshot.transactions.map(tx => tx.reason), ['background']);
+  assert.equal(snapshot.breadcrumbs.length, 1);
+  assert.deepEqual(snapshot.transactions.map(tx => [tx.reason, tx.requests]), [['background', 1]]);
   bridge.onForeground();
   bridge.recordLayoutProbe(layout);
   assert.equal(bridge.exportDiagnostics().probes.length, 1);
   await client.request('/api/v1/tasks');
+  assert.equal(bridge.exportDiagnostics().pendingCount, 1);
   t.mock.timers.tick(20000);
-  assert.deepEqual(bridge.exportDiagnostics().transactions.map(tx => tx.reason), ['background', 'timer']);
+  const { transactions } = bridge.exportDiagnostics();
+  assert.deepEqual(transactions.map(tx => tx.reason), ['background', 'timer']);
+  const attributes = transactions[1].spans[0].attributes;
+  assert.equal(attributes['network.connection.cellular'], true);
+  assert.equal(attributes['network.connection.expensive'], false);
+  assert.equal(attributes['network.connection.constrained'], true);
+});
+
+test('queued path loss and socket drops cannot count suspension as recovery time', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const source = new NativeNetResilience();
+  t.after(() => { source.stop(); bridge.onForeground(); });
+  source.start();
+  source.handleCapabilitiesChange('wifi', false);
+  t.mock.timers.tick(150);
+  source.handleNetLost(); // The coalesced notification fires after suspension.
+  bridge.onBackground();
+  const socket = HubTransport.socketObserver;
+  socket('drop', false, 7);
+  socket('attempt', false, 7);
+  t.mock.timers.tick(300000);
+  assert.equal(bridge.exportDiagnostics().breadcrumbs.length, 1);
+  bridge.onForeground();
+  socket('hello', false, 7);
+  assert.deepEqual(bridge.exportDiagnostics().transactions, []);
+  const resumed = Date.now();
+  source.handleCapabilitiesChange('wifi', true);
+  t.mock.timers.tick(150);
+  assert.deepEqual(bridge.exportDiagnostics().transactions, [
+    { name: 'net.offline', op: 'network.offline', startMs: resumed, endMs: resumed + 150, attributes: { down_ms: 150 } }
+  ]);
+});
+
+test('a visible idle probe and retained observers cannot repopulate diagnostics after stop', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const source = new NativeNetResilience();
+  t.after(() => source.stop());
+  source.start();
+  const request = HubTransport.requestObserver, socket = HubTransport.socketObserver;
+  source.stop();
+  bridge.onForeground();
+  t.mock.timers.tick(60000);
+  bridge.recordLayoutProbe(layout);
+  request({ ...input, fetchMs: input.startMs });
+  socket('drop', false, 7);
+  socket('hello', false, 7);
+  assert.deepEqual(bridge.exportDiagnostics(), { pendingCount: 0, droppedCount: 0, transactions: [], breadcrumbs: [], probes: [] });
 });
 
 function connectEvents(client, connectionKey) {
