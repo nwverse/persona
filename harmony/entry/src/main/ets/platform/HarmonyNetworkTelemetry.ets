@@ -4,7 +4,6 @@ import type { HttpRequestBatch, LayoutProbeInput, LayoutSpan, LinkTransaction, N
   RequestTimings, SocketLifecycle } from '../core/NetworkTelemetry';
 import { HubTransport } from './HubTransport';
 import type { HubRequestMetrics, HubRequestTelemetryObserver, HubSocketLifecycleObserver } from './HubTransport';
-import { nativeNetResilience } from './NativeNetResilience';
 import type { NativeNetResilience, NetBearerKind, NetResilienceEvent } from './NativeNetResilience';
 
 // API 26 RCP TimeInfo uses cumulative millisecond offsets from fetch, not
@@ -22,8 +21,8 @@ export function rcpTimings(start: number, times: Record<string, number>): Reques
     fetchStart: start,
     domainLookupStart: dns === undefined ? undefined : start,
     domainLookupEnd: dns,
-    connectStart: tcp === undefined ? undefined : dns,
-    secureConnectionStart: tls === undefined ? undefined : tcp,
+    connectStart: tcp === undefined ? undefined : (dns ?? start),
+    secureConnectionStart: tls === undefined ? undefined : (tcp ?? dns ?? start),
     connectionEnd: tls ?? tcp,
     requestStart: phase(start, times['preTransferTimeMs'] ?? times['firstSendTime']),
     responseStart: phase(start, times['startTransferTimeMs'] ?? times['firstRecvTime']),
@@ -39,14 +38,16 @@ interface NetworkDiagnostics {
   droppedCount: number;
 }
 
-// The Ability owns opt-in, visibility and NativeNetResilience.start/stop. This
-// observer only subscribes; it never changes routing, opens sockets or uploads.
+// NativeNetResilience owns collection. This local observer never changes
+// routing, opens sockets or uploads. Visibility is independent of reachability.
 export class HarmonyNetworkTelemetry {
   private transactions: Array<LinkTransaction | HttpRequestBatch> = [];
   private probes: LayoutSpan[] = [];
   private link: NetworkLinkTelemetryTracker = this.newLink();
   private layout: LayoutProbeTracker = new LayoutProbeTracker();
   private batcher: HttpRequestBatcher = this.newBatcher();
+  private foreground: boolean = true;
+  private source?: NativeNetResilience;
   private unsubscribe?: () => void;
   private requestObserver?: HubRequestTelemetryObserver;
   private socketObserver?: HubSocketLifecycleObserver;
@@ -64,11 +65,12 @@ export class HarmonyNetworkTelemetry {
     if (this.transactions.length > 20) this.transactions.shift();
   }
 
-  attachNetResilience(source: NativeNetResilience = nativeNetResilience): void {
+  attachNetResilience(source: NativeNetResilience): void {
     this.unsubscribe?.();
+    this.source = source;
     const update = (online: boolean, bearer: NetBearerKind): void => {
       this.link.pathChanged({ online: online, bearer: bearer,
-        expensive: online && (source.isExpensive ?? bearer === 'cellular'), constrained: false });
+        expensive: online && (source.isExpensive ?? bearer === 'cellular') });
     };
     // Every event (including handover and quality changes) carries the latest path.
     this.unsubscribe = source.subscribe((event: NetResilienceEvent): void => update(event.online, event.bearer));
@@ -83,28 +85,33 @@ export class HarmonyNetworkTelemetry {
       if (state) {
         metrics.cellular = state.bearer === 'cellular';
         metrics.expensive = state.expensive;
-        metrics.constrained = state.constrained;
+        if (state.constrained !== undefined) metrics.constrained = state.constrained;
       }
       const span = httpRequestSpan(metrics);
-      if (span) this.batcher.add(span);
+      if (span) this.batcher.add(span, this.foreground);
     };
-    this.socketObserver = (event: SocketLifecycle, restart: boolean): void => {
-      // Transport ready means HTTP upgrade only. A probe can get that far;
-      // admission (client hello) is the recovery signal for this bridge.
-      if (event !== 'ready') this.link.socket(event, restart);
+    this.socketObserver = (event: SocketLifecycle, restart: boolean, connectionKey: number): void => {
+      // An HTTP upgrade alone does not prove admission.
+      if (event !== 'ready') this.link.socket(connectionKey, event, restart);
     };
     HubTransport.setRequestTelemetryObserver(this.requestObserver);
     HubTransport.setSocketLifecycleObserver(this.socketObserver);
   }
 
   recordLayoutProbe(input: LayoutProbeInput): void {
+    if (!this.foreground) return;
     const span = this.layout.record(input);
     if (!span) return;
     this.probes.push(span);
     if (this.probes.length > 20) this.probes.shift();
   }
 
+  onForeground(): void {
+    this.foreground = true;
+  }
+
   onBackground(): void {
+    this.foreground = false;
     this.batcher.flush('background');
     this.link.onBackground();
   }
@@ -115,7 +122,10 @@ export class HarmonyNetworkTelemetry {
     return exportSanitizedNetworkDiagnostics(snapshot);
   }
 
-  dispose(): void {
+  dispose(owner?: NativeNetResilience): void {
+    if (owner && owner !== this.source) return;
+    this.source = undefined;
+    this.foreground = true;
     if (this.requestObserver && this.socketObserver) {
       HubTransport.detachTelemetryObservers(this.requestObserver, this.socketObserver);
     }

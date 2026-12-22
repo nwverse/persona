@@ -1,16 +1,21 @@
-// Shared with DevScrub.apiWords and the web's API_WORDS. Never infer whether a
-// segment is an identifier from its shape: even a short word can be a name.
-const API_WORDS = new Set<string>((
-  'accounts agents archive assistant attach auth auto-upgrade before bind binding blob blocked botmux bots browser bulk catalog ' +
-  'channels chats check claude-dirs close code comments computer config connectors contributions conversations convert create ' +
-  'current data days decisions deploy diff dirs discover dismiss doc doctor documents done draft enabled engine error-reports ' +
-  'events extensions file files find fix flags fork fresh fs full git health herdr history hub image import inbox info install ' +
-  'interactions interrupt items kb kb-search lark launchers log login logout looks machines mail managers markets memory messages ' +
-  'metrics missing model-config modes moments move mutes notify oauth owner pair pair-codes panes people personas pinned pins posts ' +
-  'prefs prepare presets preview providers purposes queue quick quota raw reactions read reconnect refresh reject rename replies ' +
-  'reply resolve restore retry rewind route run runs screen secrets seen send sessions settings show skills spaces split start ' +
-  'status step suggestion tabs task-plans tasks thread thumb today todos token tokens translate trash tree triage ui unarchive ' +
-  'update upgrade upgrades usage windows workspace-board workspaces worktree').split(' '));
+// Only known families may appear in the first slot. Match complete shapes:
+// a literal on a short route can be an ID in the same slot on a longer one.
+const API_FAMILIES = new Set<string>((
+  'accounts agents assistant auth bots channels connectors conversations devices error-reports extensions files health hub ' +
+  'inbox interactions kb kb-search lark launchers looks machines mail managers messages metrics model-config mutes ' +
+  'personas pins projects recordings sessions settings skills task-plans tasks todos translate usage workspaces ws').split(' '));
+const API_ROUTES = [
+  'agents/:id/:id/messages', 'agents/:id/:id/items', 'agents/:id/:id/interrupt', 'agents/:id/:id/close',
+  'machines/:id/sessions', 'machines/:id/sessions/:id', 'machines/:id/sessions/:id/messages',
+  'machines/:id/sessions/:id/items', 'machines/:id/sessions/:id/items/:id', 'machines/:id/sessions/:id/items/:id/full',
+  'machines/:id/files', 'machines/:id/files/:id', 'machines/:id/launchers', 'machines/:id/git/review',
+  'sessions/:id/:id/items', 'sessions/:id/:id/items/:id', 'sessions/:id/:id/items/:id/full',
+  'sessions/:id/:id/messages', 'sessions/:id/:id/fork', 'sessions/:id/:id/interrupt', 'sessions/:id/:id/close',
+  'sessions/:id/:id/review', 'assistant/conversations/:id/feed', 'assistant/conversations/:id/pin',
+  'assistant/conversations/:id/relays/deliver', 'assistant/conversations/:id/:id/branches/:id',
+  'extensions/:id/info', 'inbox/:id/done', 'inbox/:id/reply', 'interactions/:id/resolve', 'interactions/:id/reanswer',
+  'todos/:id/done', 'todos/:id/comments', 'projects/:id/tasks', 'recordings/:id/raw', 'files/:id/raw', 'files/:id/preview'
+].map((route: string) => route.split('/'));
 
 export const UNMEASURED_TELEMETRY_PATHS: readonly string[] = ['/api/v1/telemetry/', '/api/v1/error-reports'];
 
@@ -20,25 +25,32 @@ function pathOnly(raw: string): string {
 
 export function isMeasuredRequest(raw: string): boolean {
   let path = pathOnly(raw);
-  try { path = decodeURIComponent(path); } catch (_) { return false; }
+  try { path = decodeURIComponent(path).replace(/\/+/g, '/'); } catch (_) { return false; }
   return !UNMEASURED_TELEMETRY_PATHS.some((prefix: string) => path.includes(prefix));
 }
 
 export function urlTemplate(raw: string): string {
-  const path = pathOnly(raw);
+  const path = pathOnly(raw).replace(/\/+/g, '/');
   const api = path.search(/\/api\/v1(?:\/|$)/);
   const route = api < 0 ? path : path.slice(api + '/api/v1'.length);
-  const words = route.split('/');
-  // Even an API word can be a user-chosen identifier in a resource slot.
-  if (api >= 0) {
-    if (['machines', 'sessions', 'tasks', 'extensions', 'files'].includes(words[1]) && words[2]) words[2] = ':id';
-    if (words[1] === 'sessions' && words[3]) words[3] = ':id';
-    if (words[1] === 'machines' && words[3] === 'sessions' && words[4]) words[4] = ':id';
-    if (words[1] === 'sessions' && words[4] === 'items' && words[5]) words[5] = ':id';
+  const words = route.split('/').filter((word: string) => word.length > 0);
+  const prefix = api < 0 ? '' : '/api/v1';
+  if (!words.length) return prefix || '/';
+  const family = words[0];
+  if (api < 0 && family === 'sessions' && words.length === 3 && words[2] === 'items') return '/sessions/:id/items';
+  // The third slot on these Inbox routes is an ID even when it reads "done" or "reply".
+  const inboxCollection = family === 'inbox' && (words[1] === 'mutes' || words[1] === 'policies');
+  if (api >= 0 && !inboxCollection) {
+    for (const shape of API_ROUTES) {
+      if (shape.length === words.length && shape.every((part: string, i: number) => part === ':id' || part === words[i])) {
+        return prefix + '/' + shape.join('/');
+      }
+    }
   }
-  const template = words.map((word: string) => !word || API_WORDS.has(word) ? word : ':id').join('/');
-  if (api < 0) return template || '/';
-  return '/api/v1' + (template === '/' ? '' : template);
+  const masked = words.map(() => ':id');
+  if (API_FAMILIES.has(family)) masked[0] = family;
+  if (api >= 0 && family === 'assistant' && words[1] === 'conversations') masked[1] = 'conversations';
+  return prefix + '/' + masked.join('/');
 }
 
 export interface ProtocolParts { name: string; version?: string; }
@@ -69,7 +81,7 @@ export interface HttpRequestTelemetryInput {
   endMs: number;
   status: number;
   errorCode?: number;
-  errorKind?: 'cancelled' | 'transport' | 'response';
+  errorKind?: 'cancelled' | 'transport';
   tries?: number;
   redirects?: number;
   timings?: RequestTimings;
@@ -141,7 +153,8 @@ export function httpRequestSpan(input: HttpRequestTelemetryInput): HttpRequestSp
     if (parts.version) data['network.protocol.version'] = parts.version;
   }
   return { name: method + ' ' + route, op: 'http.client', startMs: input.startMs, endMs: input.endMs,
-    failed: !!input.errorKind || input.errorCode !== undefined || !input.status || input.status >= 500, attributes: data };
+    failed: !input.status || input.status >= 500 || input.errorKind === 'cancelled' || input.errorKind === 'transport',
+    attributes: data };
 }
 
 export type FlushReason = 'timer' | 'count' | 'background' | 'manual';
@@ -169,11 +182,12 @@ export class HttpRequestBatcher {
   get pendingCount(): number { return this.pending.length; }
   get droppedCount(): number { return this.dropped; }
 
-  add(span: HttpRequestSpan): void {
+  add(span: HttpRequestSpan, foreground: boolean = true): void {
     if (this.stopped) return;
     if (this.pending.length === this.maxPending) { this.pending.shift(); this.dropped++; }
     this.pending.push(span);
-    if (this.pending.length === this.batchMost) this.flush('count');
+    if (!foreground) this.flush('background');
+    else if (this.pending.length === this.batchMost) this.flush('count');
     else this.arm();
   }
 
@@ -199,7 +213,7 @@ export class HttpRequestBatcher {
           requests: spans.length, spans: spans });
       } catch (_) {
         // A temporarily unavailable sink must not interrupt transport or spin on every request.
-        this.arm();
+        if (reason !== 'background') this.arm();
         return;
       }
       this.pending.splice(0, spans.length);
@@ -218,7 +232,7 @@ export interface LinkState {
   online: boolean;
   bearer: NetworkInterface;
   expensive: boolean;
-  constrained: boolean;
+  constrained?: boolean;
 }
 export interface NetworkBreadcrumb { category: 'persona.network'; atMs: number; attributes: Attributes; }
 export interface LinkTransaction {
@@ -234,7 +248,7 @@ interface SocketDrop { startMs: number; restart: boolean; attempts: number; offl
 export class NetworkLinkTelemetryTracker {
   private current?: LinkState;
   private offlineSince?: number;
-  private drop?: SocketDrop;
+  private readonly drops: Map<number, SocketDrop> = new Map();
   private readonly emit: (transaction: LinkTransaction) => void;
   readonly breadcrumbs: NetworkBreadcrumb[] = [];
 
@@ -253,12 +267,12 @@ export class NetworkLinkTelemetryTracker {
     tags['net.state'] = next.online ? 'online' : 'offline';
     tags['net.interface'] = bearer;
     tags['net.expensive'] = next.expensive;
-    tags['net.constrained'] = next.constrained;
+    if (next.constrained !== undefined) tags['net.constrained'] = next.constrained;
     this.breadcrumbs.push({ category: 'persona.network', atMs: now, attributes: tags });
     if (this.breadcrumbs.length > 20) this.breadcrumbs.shift();
     if (next.online && this.offlineSince !== undefined) {
       const start = this.offlineSince;
-      if (this.drop) this.drop.offlineMs += this.overlap(this.drop, now);
+      this.drops.forEach((drop: SocketDrop) => { drop.offlineMs += this.overlap(drop, now); });
       this.offlineSince = undefined;
       const data: Attributes = {};
       data['down_ms'] = Math.max(0, now - start);
@@ -270,25 +284,30 @@ export class NetworkLinkTelemetryTracker {
   // another path observation, even if the last observed path was also down.
   onBackground(): void {
     this.offlineSince = undefined;
-    this.drop = undefined;
+    this.drops.clear();
   }
 
   private overlap(drop: SocketDrop, now: number): number {
     return this.offlineSince === undefined ? 0 : Math.max(0, now - Math.max(drop.startMs, this.offlineSince));
   }
 
-  socket(event: SocketLifecycle, restart: boolean = false, now: number = Date.now()): void {
-    if (event === 'closed') { this.drop = undefined; return; }
+  socket(connectionKey: number, event: SocketLifecycle, restart: boolean = false, now: number = Date.now()): void {
+    if (event === 'closed') { this.drops.delete(connectionKey); return; }
+    const drop = this.drops.get(connectionKey);
     if (event === 'drop') {
-      if (!this.drop) this.drop = { startMs: now, attempts: 0, restart: restart, offlineMs: 0 };
-      else if (restart) this.drop.restart = true;
+      if (drop) {
+        if (restart) drop.restart = true;
+      } else {
+        // Abandoned connections may never reconnect or close explicitly.
+        if (this.drops.size >= 16) this.drops.delete(this.drops.keys().next().value as number);
+        this.drops.set(connectionKey, { startMs: now, attempts: 0, restart: restart, offlineMs: 0 });
+      }
       return;
     }
-    const drop = this.drop;
     if (!drop) return;
     if (event === 'attempt') { drop.attempts++; return; }
     if (event !== 'ready' && event !== 'hello') return;
-    this.drop = undefined;
+    this.drops.delete(connectionKey);
     const duration = Math.max(0, now - drop.startMs);
     const offline = Math.min(duration, drop.offlineMs + this.overlap(drop, now));
     const data: Attributes = {};

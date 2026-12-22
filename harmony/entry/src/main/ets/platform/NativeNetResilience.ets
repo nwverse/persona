@@ -1,5 +1,6 @@
 import { connection } from '@kit.NetworkKit';
 import { netHandover, netQuality } from '@kit.NetworkBoostKit';
+import { harmonyNetworkTelemetry } from './HarmonyNetworkTelemetry';
 import type { rcp } from '@kit.RemoteCommunicationKit';
 
 export type NetBearerKind = 'wifi' | 'cellular' | 'ethernet' | 'other' | 'none';
@@ -77,9 +78,13 @@ export class NativeNetResilience {
     return (): void => { this.listeners.delete(listener); };
   }
 
-  start(): void {
+  start(telemetryEnabled: boolean = true): void {
     if (this.started) return;
     this.started = true;
+    if (telemetryEnabled) {
+      harmonyNetworkTelemetry.attachNetResilience(this);
+      harmonyNetworkTelemetry.attachTransportObservers();
+    }
     this.startNetConnection();
     this.startNetworkBoost();
   }
@@ -87,6 +92,7 @@ export class NativeNetResilience {
   stop(): void {
     if (!this.started) return;
     this.started = false;
+    harmonyNetworkTelemetry.dispose(this);
     this.clearPendingTimer();
     this.stopNetworkBoost();
     this.stopNetConnection();

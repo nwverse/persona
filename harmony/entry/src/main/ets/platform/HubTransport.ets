@@ -405,7 +405,7 @@ export interface HubRequestMetrics extends HttpRequestTelemetryInput {
   timeInfo?: Record<string, number>;
 }
 export type HubRequestTelemetryObserver = (metrics: HubRequestMetrics) => void;
-export type HubSocketLifecycleObserver = (event: SocketLifecycle, restart: boolean) => void;
+export type HubSocketLifecycleObserver = (event: SocketLifecycle, restart: boolean, connectionKey: number) => void;
 
 // Keep the response, request, headers and error text on this side of the observer boundary.
 function readResponseMetrics(metrics: HubRequestMetrics, response: rcp.Response): void {
@@ -444,8 +444,16 @@ export class HubTransport {
   }
 
   private socketEvent(event: SocketLifecycle, restart: boolean = false): void {
-    if (!HubTransport.socketObserver || this.streamPath !== '/api/v1/ws') return;
-    try { HubTransport.socketObserver(event, restart); } catch (_) {}
+    if (!HubTransport.socketObserver || this.connectionKey === undefined || this.streamPath !== '/api/v1/ws') return;
+    try { HubTransport.socketObserver(event, restart, this.connectionKey); } catch (_) {}
+  }
+
+  // A replacement can already be live by the time the close handshake settles.
+  // Retire the old socket once, at the start of the handshake, not after the write.
+  private finishSocketTelemetry(event: 'closed' | 'drop'): void {
+    if (!this.helloSent) return;
+    this.helloSent = false;
+    this.socketEvent(event, event === 'drop' && (this.restartAnnounced || this.closeCode === 1012));
   }
 
   private static sessionPathPreference: rcp.SessionPathPreference = 'auto';
@@ -502,6 +510,7 @@ export class HubTransport {
   private fragmentParts: Uint8Array[] = [];
   private fragmentSize: number = 0;
   private sendQueue: Promise<void> = Promise.resolve();
+  private connectionKey?: number;
   private helloSent: boolean = false;
   private restartAnnounced: boolean = false;
   private closeCode: number = 0;
@@ -851,8 +860,9 @@ export class HubTransport {
         };
       }
     } catch (error) {
-      if (metrics) {
-        metrics.errorKind = cancelledByCaller ? 'cancelled' : metrics.status ? 'response' : 'transport';
+      // A completed HTTP response can reject the application request without a transport error.
+      if (metrics && (cancelledByCaller || !metrics.status)) {
+        metrics.errorKind = cancelledByCaller ? 'cancelled' : 'transport';
         try {
           const code = (error as Object as Record<string, Object>)?.['code'];
           if (typeof code === 'number') metrics.errorCode = code;
@@ -946,7 +956,7 @@ export class HubTransport {
   }
 
   async connect(onMessage: (payload: string) => void, onState?: (state: string, cause?: Error) => void,
-    onBinary?: (payload: ArrayBuffer) => void): Promise<void> {
+    onBinary?: (payload: ArrayBuffer) => void, connectionKey?: number): Promise<void> {
     this.assertLive(this.generation);
     if (this.connectionStage !== 'idle') throw new Error('already_connecting');
     if (!this.token) throw new Error('missing_credential');
@@ -954,6 +964,8 @@ export class HubTransport {
     this.binaryCallback = onBinary;
     this.stateCallback = onState;
     const generation = this.generation;
+    // Only the event owner supplies a key. Pairing also upgrades /ws, but has no event lifecycle.
+    this.connectionKey = connectionKey;
     this.connectionStage = 'open_socket';
     this.socketEvent('attempt');
     try {
@@ -1312,6 +1324,7 @@ export class HubTransport {
         ? new Error(this.closeReason)
         : new Error('server_closed');
       this.closing = true;
+      this.finishSocketTelemetry('drop');
       this.withTimeout(this.enqueueFrame(8, payload), 500, 'close_timeout').catch(() => undefined)
         .finally(() => this.failSocket(closeError));
     }
@@ -1456,16 +1469,15 @@ export class HubTransport {
     try { this.tcpSocket?.close().catch(() => undefined); } catch (_) { }
     this.tlsSocket = undefined; this.tcpSocket = undefined;
     this.rx = new SocketReceiveBuffer(); this.fragmentParts = []; this.fragmentSize = 0;
-    if (this.helloSent) {
-      if (state === 'closed') this.socketEvent('closed');
-      else this.socketEvent('drop', this.restartAnnounced || this.closeCode === 1001 || this.closeCode === 1012);
-    }
+    this.finishSocketTelemetry(state === 'closed' ? 'closed' : 'drop');
     this.stateCallback?.(state, _error);
   }
 
   close(): void {
     if (this.closed || this.closing) return;
-    this.closing = true; this.assistantEtagCache.clear(); this.children.forEach((child: HubTransport) => child.close()); this.children = [];
+    this.closing = true;
+    this.finishSocketTelemetry('closed');
+    this.assistantEtagCache.clear(); this.children.forEach((child: HubTransport) => child.close()); this.children = [];
     for (const task of this.requests) { try { task.cancel(); task.close(); } catch (_) {} }
     this.requests.clear(); this.openReject?.(new Error('connection_closed')); this.detachSocketHandlers();
     const finish = (): void => this.failSocket(new Error('client_closed'), 'closed');

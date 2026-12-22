@@ -9,7 +9,7 @@ import {
 
 const input = { path: '/api/v1/machines/m-9/sessions/s-7/items', method: 'get', startMs: 1000, endMs: 2000, status: 200 };
 
-test('templates keep only API words, including under a reverse proxy', () => {
+test('templates keep only route-position literals, including under a reverse proxy', () => {
   const cases = [
     ['https://example.test/tenant/api/v1/machines/laptop/sessions/642/items?page=3#part', '/api/v1/machines/:id/sessions/:id/items'],
     ['https://[2001:db8::1]:8443/api/v1/tasks/00000000-0000-4000-8000-000000000001', '/api/v1/tasks/:id'],
@@ -18,6 +18,21 @@ test('templates keep only API words, including under a reverse proxy', () => {
     ['/api/v1/sessions/home/status/items/mail/full', '/api/v1/sessions/:id/:id/items/:id/full'],
     ['/api/v1/machines/workspaces/sessions/mail/items', '/api/v1/machines/:id/sessions/:id/items'],
     ['/api/v1/agents/work/a-1/messages', '/api/v1/agents/:id/:id/messages'],
+    ['/api/v1/agents/work/mail/messages', '/api/v1/agents/:id/:id/messages'],
+    ['/api/v1/agents/tasks/sessions/status/mail', '/api/v1/agents/:id/:id/:id/:id'],
+    ['/api/v1/machines/mail/sessions/status/items/done', '/api/v1/machines/:id/sessions/:id/items/:id'],
+    ['/api/v1//sessions/mail/status', '/api/v1/sessions/:id/:id'],
+    ['/api//v1/sessions/mail//status/items//done', '/api/v1/sessions/:id/:id/items/:id'],
+    ['/api/v1/assistant/conversations/inbox/feed', '/api/v1/assistant/conversations/:id/feed'],
+    ['/api/v1/assistant/conversations/work/feed/branches/done', '/api/v1/assistant/conversations/:id/:id/branches/:id'],
+    ['/api/v1/agents/accounts/mail/messages/avatar', '/api/v1/agents/:id/:id/:id/:id'],
+    ['/api/v1/inbox/mutes/done', '/api/v1/inbox/:id/:id'],
+    ['/api/v1/assistant/unknown/mail/status', '/api/v1/assistant/:id/:id/:id'],
+    ['/api/v1/unknown/mail/status', '/api/v1/:id/:id/:id'],
+    ['/api/v1/mail/status/done', '/api/v1/mail/:id/:id'],
+    ['/api/v1/inbox/done/done', '/api/v1/inbox/:id/done'],
+    ...['todos', 'interactions', 'projects', 'recordings', 'inbox', 'files', 'tasks'].map(family =>
+      [`/api/v1/${family}/mail/status`, `/api/v1/${family}/:id/:id`]),
     ['//example.test/api/v1', '/api/v1'], ['/api/v1/', '/api/v1'], ['/api/v10/123', '/:id/:id/:id'],
     ['https://example.test?secret=/api/v1/tasks', '/'], ['/sessions/alice/items#private', '/sessions/:id/items'],
     ['/api/v1/messages/%ZZ', '/api/v1/messages/:id']
@@ -30,7 +45,7 @@ test('templates keep only API words, including under a reverse proxy', () => {
 
 test('self-reports are excluded before templating, not by query text', () => {
   assert.deepEqual(UNMEASURED_TELEMETRY_PATHS, ['/api/v1/telemetry/', '/api/v1/error-reports']);
-  for (const path of ['/api/v1/telemetry/store', '/api/v1/error-reports?retry=2', '/api/v1/%74elemetry/events',
+  for (const path of ['/api/v1/telemetry/store', '/api//v1//telemetry/store', '/api/v1/error-reports?retry=2', '/api/v1/%74elemetry/events',
     'https://example.test/hub/api/v1/telemetry/envelope', '/tenant/api/v1/error-reports']) {
     assert.equal(isMeasuredRequest(path), false);
     assert.equal(httpRequestSpan({ ...input, path }), undefined);
@@ -144,14 +159,14 @@ test('link changes are deduplicated and bounded; socket drops intersect offline 
   tracker.pathChanged(wifi, 0);
   tracker.pathChanged(wifi, 2);
   tracker.pathChanged(lost, 10);
-  tracker.socket('drop', false, 15);
-  tracker.socket('attempt', false, 20);
-  tracker.socket('drop', false, 21);
+  tracker.socket(1, 'drop', false, 15);
+  tracker.socket(1, 'attempt', false, 20);
+  tracker.socket(1, 'drop', false, 21);
   tracker.pathChanged(wifi, 30);
   tracker.pathChanged(lost, 35);
-  tracker.socket('attempt', false, 40);
-  tracker.socket('hello', false, 45);
-  tracker.socket('ready', false, 46);
+  tracker.socket(1, 'attempt', false, 40);
+  tracker.socket(1, 'hello', false, 45);
+  tracker.socket(1, 'ready', false, 46);
   assert.equal(tracker.breadcrumbs.length, 4);
   assert.deepEqual(tracker.breadcrumbs[1], { category: 'persona.network', atMs: 10, attributes: {
     'net.state': 'offline', 'net.interface': 'none', 'net.expensive': false, 'net.constrained': false } });
@@ -160,16 +175,16 @@ test('link changes are deduplicated and bounded; socket drops intersect offline 
     { name: 'ws.drop', op: 'network.reconnect', startMs: 15, endMs: 45,
       attributes: { down_ms: 30, offline_ms: 25, attempts: 2, cause: 'offline' } }
   ]);
-  tracker.socket('drop', true, 50);
+  tracker.socket(1, 'drop', true, 50);
   tracker.pathChanged(wifi, 60);
-  tracker.socket('ready', false, 70);
+  tracker.socket(1, 'ready', false, 70);
   assert.equal(transactions.at(-1).attributes.cause, 'restart');
-  tracker.socket('drop', false, 80);
-  tracker.socket('ready', false, 90);
+  tracker.socket(1, 'drop', false, 80);
+  tracker.socket(1, 'ready', false, 90);
   assert.equal(transactions.at(-1).attributes.cause, 'other');
-  tracker.socket('drop', false, 91);
-  tracker.socket('closed', false, 92);
-  tracker.socket('ready', false, 93);
+  tracker.socket(1, 'drop', false, 91);
+  tracker.socket(1, 'closed', false, 92);
+  tracker.socket(1, 'ready', false, 93);
   assert.equal(transactions.length, 5);
   for (let i = 0; i < 50; i++) tracker.pathChanged({ ...wifi, constrained: i % 2 === 0 }, 100 + i);
   assert.equal(tracker.breadcrumbs.length, 20);
@@ -177,6 +192,21 @@ test('link changes are deduplicated and bounded; socket drops intersect offline 
   tracker.onBackground();
   tracker.pathChanged(wifi, 3600150);
   assert.equal(transactions.length, 5);
+});
+
+test('simultaneous drops share only path downtime and abandoned scopes are bounded', () => {
+  const completed = [];
+  const tracker = new NetworkLinkTelemetryTracker(tx => completed.push(tx));
+  for (let key = 1; key <= 17; key++) tracker.socket(key, 'drop', false, key);
+  tracker.pathChanged(lost, 20);
+  tracker.socket(2, 'attempt', false, 21);
+  tracker.pathChanged(wifi, 30);
+  for (let key = 1; key <= 17; key++) tracker.socket(key, 'hello', false, 40);
+  const drops = completed.filter(tx => tx.name === 'ws.drop');
+  assert.equal(drops.length, 16);
+  assert.equal(drops[0].startMs, 2);
+  assert.ok(drops.every(tx => tx.attributes.offline_ms === 10));
+  assert.deepEqual(drops.map(tx => tx.attributes.attempts), [1, ...Array(15).fill(0)]);
 });
 
 const layout = { visible: true, busy: false, layout_us: 12.9, style_us: -8, composer_us: Infinity,
@@ -203,7 +233,7 @@ const kits = new Map([
   ['@kit.ArkTS', `export const url = { URL: { parseURL: (s, base) => new URL(s, base) } };
     export const util = { TextEncoder: class { encodeInto(s) { return new TextEncoder().encode(s); } },
       TextDecoder: { create: () => ({ decodeToString: b => new TextDecoder().decode(b) }) } };`],
-  ['@kit.AbilityKit', 'export const bundleManager = {};'], ['@kit.BasicServicesKit', 'export const deviceInfo = {};'],
+  ['@kit.AbilityKit', 'export const bundleManager = {};'], ['@kit.BasicServicesKit', 'export const deviceInfo = {}, systemDateTime = {};'],
   ['@kit.LocalizationKit', 'export const i18n = { getSystemLanguage: () => "en" };'],
   ['@kit.NetworkKit', 'export const connection = {}, socket = {};'],
   ['@kit.NetworkBoostKit', 'export const netHandover = {}, netQuality = {};'],
@@ -230,11 +260,12 @@ registerHooks({
   }
 });
 const { HubTransport, EndpointConfig } = await import('../entry/src/main/ets/platform/HubTransport.ets');
+const { Pairing } = await import('../entry/src/main/ets/platform/Pairing.ets');
 const { NativeNetResilience } = await import('../entry/src/main/ets/platform/NativeNetResilience.ets');
 const { harmonyNetworkTelemetry: bridge, rcpTimings } = await import('../entry/src/main/ets/platform/HarmonyNetworkTelemetry.ets');
 
-function transport(t, path) {
-  const client = new HubTransport(new EndpointConfig('https://private.test/', 'fixture', 'private-token', ''), path);
+function transport(t, path, hub = 'fixture') {
+  const client = new HubTransport(new EndpointConfig('https://private.test/', hub, 'private-token', ''), path);
   client.clientMetadata = () => ({ platform: 'harmony', version: '1', build: '1', os: {} });
   client.connectSecure = async () => {};
   client.send = () => true;
@@ -314,21 +345,163 @@ test('in-flight responses cannot repopulate a disposed collector or overwrite a 
   assert.equal(replacement.length, 1);
 });
 
-test('hub socket attempts, restart, close and ready never include stream or credential data', async (t) => {
-  const client = transport(t), child = transport(t, '/api/v1/ws?stream=private'), events = [];
+test('HTTP application rejections stay distinct from server and transport failures', async (t) => {
+  const client = transport(t), metrics = [];
+  HubTransport.setRequestTelemetryObserver(value => metrics.push(value));
+  for (const status of [401, 403, 404, 409, 429, 500, 502, 0]) {
+    rcp.createSession = () => ({ close() {}, async fetch() {
+      if (!status) throw Object.assign(Error('timeout'), { code: 2300028 });
+      return { statusCode: status, headers: {} };
+    } });
+    await assert.rejects(client.request('/api/v1/tasks'), error => error.status === status);
+    const result = metrics.pop();
+    assert.equal(result.status, status);
+    assert.equal(result.errorKind, status ? undefined : 'transport');
+    assert.equal(httpRequestSpan(result).failed, !status || status >= 500);
+  }
+});
+
+test('partial cumulative timings start at the last measured phase', () => {
+  for (const dnsTime of [undefined, 0]) {
+    const cached = rcpTimings(1000, { dnsTime, tcpTime: 3, tlsTime: 6 });
+    assert.equal(cached.domainLookupStart, undefined);
+    assert.equal(cached.connectStart, 1000);
+    assert.equal(cached.secureConnectionStart, 1003);
+  }
+  const quic = rcpTimings(1000, { tlsTime: 6 });
+  assert.equal(quic.connectStart, undefined);
+  assert.equal(quic.secureConnectionStart, 1000);
+  assert.equal(quic.connectionEnd, 1006);
+  assert.equal(rcpTimings(1000, { dnsTime: 2, tlsTime: 6 }).secureConnectionStart, 1002);
+});
+
+test('resilience start automatically collects local HTTP and link diagnostics until stop', async (t) => {
+  const source = new NativeNetResilience(), client = transport(t);
+  source.setCoalesceMs(0);
+  t.after(() => source.stop());
+  rcp.createSession = () => ({ close() {}, async fetch() { return { statusCode: 200, headers: {} }; } });
+  source.start(false);
+  source.handleCapabilitiesChange('wifi', false);
+  await client.request('/api/v1/tasks');
+  assert.equal(bridge.exportDiagnostics().pendingCount, 0);
+  assert.equal(bridge.exportDiagnostics().breadcrumbs.length, 0);
+  source.stop();
+  source.start();
+  source.start();
+  source.handleNetLost();
+  source.handleCapabilitiesChange('cellular', true);
+  await client.request('/api/v1/tasks');
+  assert.equal(bridge.exportDiagnostics().pendingCount, 1);
+  bridge.onBackground();
+  const snapshot = bridge.exportDiagnostics();
+  assert.deepEqual(snapshot.transactions.map(tx => tx.name), ['net.offline', 'http.requests']);
+  assert.equal(snapshot.breadcrumbs.length, 3);
+  const attributes = snapshot.transactions[1].spans[0].attributes;
+  assert.equal(attributes['network.connection.cellular'], true);
+  assert.equal('network.connection.constrained' in attributes, false);
+  assert.ok(snapshot.breadcrumbs.every(b => !('net.constrained' in b.attributes)));
+  assert.doesNotMatch(JSON.stringify(snapshot), /constrained/);
+  source.stop();
+  source.handleNetLost();
+  await client.request('/api/v1/tasks');
+  assert.deepEqual(bridge.exportDiagnostics(), { pendingCount: 0, droppedCount: 0, transactions: [], breadcrumbs: [], probes: [] });
+});
+
+test('late background completion records without a timer and stale visible layout samples are ignored', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const schedule = t.mock.method(globalThis, 'setTimeout');
+  const client = transport(t), deferred = Promise.withResolvers();
+  bridge.dispose();
+  bridge.attachTransportObservers();
+  rcp.createSession = () => ({ close() {}, fetch: () => deferred.promise });
+  const pending = client.request('/api/v1/tasks');
+  bridge.onBackground();
+  deferred.resolve({ statusCode: 200, headers: {} });
+  await pending;
+  assert.ok(!schedule.mock.calls.some(call => call.arguments[1] === 20000));
+  t.mock.timers.tick(60000);
+  bridge.recordLayoutProbe(layout);
+  const snapshot = bridge.exportDiagnostics();
+  assert.equal(snapshot.probes.length, 0);
+  assert.deepEqual(snapshot.transactions.map(tx => tx.reason), ['background']);
+  bridge.onForeground();
+  bridge.recordLayoutProbe(layout);
+  assert.equal(bridge.exportDiagnostics().probes.length, 1);
+  await client.request('/api/v1/tasks');
+  t.mock.timers.tick(20000);
+  assert.deepEqual(bridge.exportDiagnostics().transactions.map(tx => tx.reason), ['background', 'timer']);
+});
+
+function connectEvents(client, connectionKey) {
+  return client.connect(() => {}, undefined, undefined, connectionKey);
+}
+
+test('only a service restart code or explicit announcement marks a socket restart', async (t) => {
+  const child = transport(t, '/api/v1/ws?stream=private'), events = [];
   HubTransport.setSocketLifecycleObserver((...args) => { events.push(args); throw Error('observer'); });
-  await child.connect(() => {});
+  await connectEvents(child, 12);
   child.failSocket(Error('private'));
-  await client.connect(() => {});
-  assert.equal(client.hello([]), true);
-  client.closeCode = 1001;
-  client.failSocket(Error('private'));
-  client.failSocket(Error('duplicate'));
-  const replacement = transport(t);
-  await replacement.connect(() => {});
-  replacement.hello([]);
-  replacement.close();
-  assert.deepEqual(events, [['attempt', false], ['ready', false], ['hello', false], ['drop', true], ['attempt', false], ['ready', false], ['hello', false], ['closed', false]]);
+  for (const [code, announced, restart] of [[1001, false, false], [1012, false, true], [1001, true, true]]) {
+    const client = transport(t);
+    await connectEvents(client, 13);
+    assert.equal(client.hello([]), true);
+    if (announced) {
+      const frame = new TextEncoder().encode('{"type":"hub_restarting"}');
+      client.rx.append(Uint8Array.of(0x81, frame.length, ...frame), 512);
+      client.processFrames();
+    }
+    client.enqueueFrame = async () => {};
+    client.processControl(8, Uint8Array.of(code >> 8, code & 255));
+    await new Promise(resolve => setImmediate(resolve));
+    client.failSocket(Error('duplicate'));
+    assert.deepEqual(events.splice(0), [['attempt', false, 13], ['ready', false, 13], ['hello', false, 13], ['drop', restart, 13]]);
+  }
+});
+
+test('a late close handshake cannot erase the replacement socket drop', async (t) => {
+  const old = transport(t), current = transport(t), retry = transport(t);
+  bridge.attachTransportObservers();
+  await connectEvents(old, 31);
+  old.hello([]);
+  const write = Promise.withResolvers();
+  old.upgraded = true;
+  old.enqueueFrame = () => write.promise;
+  old.close();
+  await connectEvents(current, 31);
+  current.hello([]);
+  current.failSocket(Error('offline'));
+  write.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(old.closed, true);
+  await connectEvents(retry, 31);
+  retry.hello([]);
+  assert.deepEqual(bridge.exportDiagnostics().transactions.map(tx => tx.attributes.attempts), [1]);
+});
+
+test('an authenticated pairing probe and another Hub cannot count or finish the first Hub recovery', async (t) => {
+  const first = transport(t), other = transport(t, undefined, 'second'), retry = transport(t);
+  bridge.attachTransportObservers();
+  await connectEvents(first, 21);
+  first.hello([]);
+  first.failSocket(Error('offline'));
+  const events = t.mock.method(HubTransport, 'socketObserver');
+  t.mock.method(HubTransport.prototype, 'connectSecure', async function (path) {
+    assert.match(path, /^\/api\/v1\/ws\?/);
+    setImmediate(() => this.messageCallback('{"type":"hello","hub_id":"fixture","hub_name":"paired"}'));
+  });
+  assert.equal(await Pairing.verifyAuthenticatedHello('https://private.test/', 'fixture', 'fixture-token', ''), 'paired');
+  assert.equal(events.mock.callCount(), 0);
+  await connectEvents(other, 22);
+  other.hello([]);
+  other.close();
+  await connectEvents(retry, 21);
+  assert.deepEqual(bridge.exportDiagnostics().transactions, []);
+  retry.hello([]);
+  const { transactions } = bridge.exportDiagnostics();
+  assert.equal(transactions.length, 1);
+  assert.equal(transactions[0].name, 'ws.drop');
+  assert.equal(transactions[0].attributes.attempts, 1);
+  assert.doesNotMatch(JSON.stringify(transactions), /connectionKey|private|fixture|second/);
 });
 
 test('bridge maps API 26 cumulative times, coalesced link changes, reconnect, probes and background flush', async (t) => {
@@ -350,21 +523,23 @@ test('bridge maps API 26 cumulative times, coalesced link changes, reconnect, pr
   source.handleNetAvailable();
   source.handleCapabilitiesChange('cellular', true);
   t.mock.timers.tick(150);
-  await client.connect(() => {});
+  await connectEvents(client, 1);
   assert.equal(client.hello([]), true);
+  client.closeCode = 1001;
   client.failSocket(Error('private'));
   source.handleNetLost();
   t.mock.timers.tick(200);
   source.handleCapabilitiesChange('wifi', false);
   t.mock.timers.tick(150);
   const next = transport(t);
-  await next.connect(() => {});
+  await connectEvents(next, 1);
   assert.deepEqual(bridge.exportDiagnostics().transactions.map(tx => tx.name), ['net.offline']);
   next.hello([]);
   const start = Date.now();
   await next.request('/api/v1/tasks/private?secret=private');
   assert.equal(bridge.exportDiagnostics().pendingCount, 1);
   bridge.onBackground();
+  bridge.onForeground();
   t.mock.timers.tick(60000);
   bridge.recordLayoutProbe(layout);
   const snapshot = bridge.exportDiagnostics();
