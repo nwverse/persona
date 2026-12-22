@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -137,7 +136,7 @@ func cursorACPIsReadonlyInternalReportTool(toolName string) bool {
 	if !ok {
 		return false
 	}
-	return assistantwire.IsReadonlyReportTool(inner)
+	return inner == "report_to_supervisor" || inner == "a2a_report"
 }
 
 // cursorACPReadOnlyBash proves that a Bash command is strictly local and read-only.
