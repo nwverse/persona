@@ -550,7 +550,7 @@ def fragment_controls(path, source):
                                       or word == 'CustomDialogController' and i and w[i - 1] == 'new'):
             if conversation:
                 yield f'{path}: keep {name} in Conversation'
-            elif (path, name) not in {(SHEETS + '.ets', 'bindSheet'), (BANNER + '.ets', 'showAlertDialog')}:
+            elif (path, name) not in {(SHEETS + '.ets', 'bindSheet'), (MODALS + '.ets', 'bindSheet'), (BANNER + '.ets', 'showAlertDialog')}:
                 yield f'{path}: keep {name} in Index'
     if not conversation:
         return
