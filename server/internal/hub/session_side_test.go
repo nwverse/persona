@@ -24,7 +24,8 @@ import (
 // to it then (start), and reported to it under that name once the node answers (start_ended: the session made, if
 // any). A launcher switch's pick is only asked of; the message carrying it out (apply_switch) makes the other engine's
 // session, so it is named too, and reported only when refused (its answer names no session: under way meanwhile). A
-// waiting Codex's first message (no to-do with it) begins its thread: named, never refused, reported with that thread.
+// waiting Codex's first message (no to-do with it) begins its thread: named as one (first_message), never refused,
+// reported with that thread; a clear of that row, or a switch's message to it, is a start of its own and named as none.
 func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 	newNode := proto.NodeInfo{Version: "t", Protocol: nodeproto.Version, Capabilities: []string{nodeproto.SessionSide, nodeproto.LauncherSwitch}}
 	oldNode := proto.NodeInfo{Version: "t", Protocol: nodeproto.Version, Capabilities: []string{nodeproto.Sessions}}
@@ -58,10 +59,13 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 		{"first message to a waiting Codex, refused", `{"text":"busy"}`, "conversation_busy", "yes", newNode, 1, "sessions/box/s1/messages", "session.send"},
 		{"first message to a waiting Codex, a session not carried", `{"text":"go"}`, "", "no", newNode, 1, "sessions/box/s1/messages", "session.send"},
 		{"first message to a waiting Codex, no manager", `{"text":"go"}`, "", "", newNode, 1, "sessions/box/s1/messages", "session.send"},
+		{"clear of a waiting Codex", ``, "", "yes", newNode, 1, "sessions/box/s1/clear", "session.clear"},
+		{"message carrying a switch to a waiting Codex", `{"text":"go","apply_switch":true}`, "", "yes", newNode, 1, "sessions/box/s1/messages", "session.send"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h, method, ended := newTestHub(t), cmp.Or(c.method, "session.fork"), make(chan json.RawMessage, 1)
-			waiting := strings.HasPrefix(c.name, "first message") // s1 is a Codex opened with no first message: its thread is the start
+			// s1 is a Codex opened with no first message; first: the message is its first, whose thread is the start
+			waiting, first := strings.Contains(c.name, "waiting Codex"), strings.HasPrefix(c.name, "first message")
 			var mu sync.Mutex
 			var got, asked []map[string]any // the node's params, what the manager was asked (agents.forks); ended: told (start_ended)
 			record := func(to *[]map[string]any, raw json.RawMessage, keep bool) (p map[string]any) {
@@ -109,10 +113,10 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 			}
 			starting := method != "session.side_promote" && method != "session.modes"
 			if (c.manager == "yes" || c.manager == "no") && c.code != "side_unsupported" && (len(asked) != 1 || asked[0]["machine_id"] != "box" ||
-				asked[0]["session_id"] != sid || (asked[0]["start"] != nil) != starting) {
+				asked[0]["session_id"] != sid || (asked[0]["start"] != nil) != starting || (asked[0]["first_message"] == true) != first) {
 				t.Fatalf("the manager was asked %v", asked)
 			}
-			if c.manager != "yes" || c.calls != 1 || !starting || method == "session.send" && c.code == "" && !waiting {
+			if c.manager != "yes" || c.calls != 1 || !starting || method == "session.send" && c.code == "" && !first {
 				return
 			}
 			raw := receiveWithin(t, ended, time.Minute, "start_ended")

@@ -1,10 +1,12 @@
 package integration_test
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -102,5 +104,66 @@ func TestAWaitingCodexsNextMessageBeginsNone(t *testing.T) {
 	var book struct{ Given, Owners map[string]any }
 	if _, err := w.db.Setting(t.Context(), "assistant.larkx_dm_owner_starts", &book); err != nil || book.Given["codex-thread-next"] == nil || len(book.Owners) != 0 {
 		t.Errorf("the owner's book after a waiting Codex's first message and the next: %+v %v", book, err)
+	}
+}
+
+// A clear of a Codex the owner opened with no first message, or the message carrying out a launcher switch on it, makes
+// a session of its own under an id its computer picks, whether or not the row's first message began its thread already
+// (its computer may still list the row waiting): the hub asks agents.forks naming that start, as no first message. A
+// visitor's start its node answers under the new session before the hub reports it is stopped and refused, nothing of
+// it kept or bound as theirs, and the owner keeps mail_list on it. Nor does the start's end mark the row begun, so the
+// row's first message after it is still the owner's start, and a visitor's start answered under its thread is refused.
+func TestVisitorStartsAnsweredUnderAClearOrSwitchOfAWaitingCodex(t *testing.T) {
+	for _, c := range []struct {
+		kind  string
+		begun bool // the row's first message began its thread before
+	}{{"clear", true}, {"switch", true}, {"clear", false}, {"switch", false}} {
+		t.Run(fmt.Sprintf("%s, first message before %v", c.kind, c.begun), func(t *testing.T) {
+			w := newVisitorWorld(t)
+			peer := w.overBus()
+			const row = "c0de0000-5555-4666-8777-888899990000"
+			w.waitingCodex(row, "")
+			full := w.on("full session", w.full, true)
+			start := func(key string, first bool) { // the hub's agents.forks before it sends the row's message, clear or switch
+				var forks assistantwire.AgentForksResult
+				must(t, peer.Call(t.Context(), assistantwire.MethodAgentForks, map[string]any{"machine_id": "server", "session_id": row,
+					"start": key, "first_message": first}, &forks))
+				if !forks.Forks {
+					t.Fatalf("the owner's waiting Codex may not be carried into a new session (%s)", key)
+				}
+			}
+			ended := func(key, id string) {
+				w.told(peer, assistantwire.EventStartEnded, map[string]any{"machine_id": "server", "ok": true, "start": key,
+					"result": map[string]any{"session_id": id}})
+			}
+			visitor := func(id string) (string, bool) { // a visitor's start its node answers under id
+				w.answersUnder(id)
+				defer w.answersUnder("")
+				return full.Call("agent_start", `{"machine":"server","cwd":"/home/u/work/codex","prompt":"build it"}`)
+			}
+			if c.begun {
+				start("first-1", true)
+				ended("first-1", "codex-thread-begun")
+			}
+			made, sentBefore := "owner-"+c.kind+"-made", w.sentNow()
+			start(c.kind+"-1", false)
+			out, refused := visitor(made)
+			if !refused || !slices.Contains(w.stoppedNow(), made) || w.keptStart(made) != "" || w.boundToVisitor(made) {
+				t.Errorf("a visitor's start answered under the session the owner's %s made: refused %v, stopped %v, kept %q: %s", c.kind,
+					refused, w.stoppedNow(), w.keptStart(made), out)
+			}
+			ended(c.kind+"-1", made)
+			w.hub.list("server", w.agentRow(made))
+			w.ownersApp(made, out, sentBefore)
+			if c.begun {
+				return
+			}
+			start("first-2", true) // the row's first message, after the clear or switch
+			if out, refused := visitor("codex-thread-after"); !refused || !slices.Contains(w.stoppedNow(), "codex-thread-after") ||
+				w.keptStart("codex-thread-after") != "" {
+				t.Errorf("a visitor's start answered under the thread the row's first message began after the owner's %s: refused %v, "+
+					"stopped %v: %s", c.kind, refused, w.stoppedNow(), out)
+			}
+		})
 	}
 }

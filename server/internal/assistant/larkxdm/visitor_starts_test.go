@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 var errLost = errors.New("the answer was lost")
@@ -481,7 +482,7 @@ func TestOwnersStartsUnderWay(t *testing.T) {
 	// names it.
 	fork := func(start assistantwire.StartKey, forks bool) bool {
 		return s.OwnerForks(assistantwire.AgentForksParams{SessionRef: assistantwire.SessionRef{MachineID: "mac", SessionID: "owner-agent"},
-			Start: start}, forks, func(string, string) (proto.Session, bool) { return proto.Session{}, false })
+			Start: start}, forks)
 	}
 	if !fork("", true) || fork("refused", false) {
 		t.Error("agents.forks was not answered as asked")
@@ -504,18 +505,36 @@ func TestOwnersStartsUnderWay(t *testing.T) {
 	if err := visitor("after-the-fork"); err != nil {
 		t.Errorf("an answer once the fork was reported: %v", err)
 	}
-	// A waiting row's first message, the hub's (agents.forks) or the manager's own (FirstMessage), is under way until its
-	// answer names the thread it began; after that the row's next message begins none, whoever sends it, even while its
-	// computer still lists it waiting. One its hub answers sent_before (its message id went in before) made none either.
+	// A waiting row's first message, the hub's (agents.forks, first_message) or the manager's own (FirstMessage), is under
+	// way until its answer names the thread it began; after that the row's next message begins none, whoever sends it,
+	// even while its computer still lists it waiting. One its hub answers sent_before (its message id went in before) made
+	// none either. A clear or a switch's message from the row makes a session of its own: it is noted, begun row or not,
+	// and its end marks no row begun.
 	waiting := func(string, string) (proto.Session, bool) { return proto.Session{AwaitingFirstMessage: true}, true }
-	row := assistantwire.AgentForksParams{SessionRef: assistantwire.SessionRef{MachineID: "mac", SessionID: "c0de-row"}, Start: "first"}
-	s.OwnerForks(row, true, waiting)
-	if len(s.starts.Owners) != 1 || s.starts.Owners[s.starts.Next].Row != "c0de-row" {
+	from := func(row string, start assistantwire.StartKey, first bool) {
+		s.OwnerForks(assistantwire.AgentForksParams{SessionRef: assistantwire.SessionRef{MachineID: "mac", SessionID: row}, Start: start,
+			FirstMessage: first}, true)
+	}
+	reported := func(start assistantwire.StartKey, id string) {
+		s.OwnerStartEnded(assistantwire.StartEnded{MachineID: "mac", OK: true, Start: start, Result: &assistantwire.AgentStartResult{SessionID: wireids.SessionID(id)}})
+	}
+	if from("c0de-fresh", "clear-0", false); len(s.starts.Owners) != 1 || s.starts.Owners[s.starts.Next].Row != "" {
+		t.Errorf("a clear of a waiting row, through the hub: under way %v", s.starts.Owners)
+	}
+	if reported("clear-0", "cleared-0"); s.starts.begun(s.host, "mac", "c0de-fresh") || len(s.starts.Owners) != 0 {
+		t.Errorf("a clear's end marked its waiting row begun, or left it under way: %v", s.starts.Owners)
+	}
+	if from("c0de-row", "first", true); len(s.starts.Owners) != 1 || s.starts.Owners[s.starts.Next].Row != "c0de-row" {
 		t.Errorf("a waiting row's first message, through the hub: under way %v", s.starts.Owners)
 	}
-	s.OwnerStartEnded(assistantwire.StartEnded{MachineID: "mac", OK: true, Start: "first", Result: &assistantwire.AgentStartResult{SessionID: "row-thread"}})
-	row.Start = "second"
-	s.OwnerForks(row, true, waiting)
+	reported("first", "row-thread")
+	for _, start := range []assistantwire.StartKey{"clear-1", "switch-1"} {
+		if from("c0de-row", start, false); len(s.starts.Owners) != 1 {
+			t.Errorf("%s from a begun waiting row was not noted: under way %v", start, s.starts.Owners)
+		}
+		reported(start, "made-"+string(start))
+	}
+	from("c0de-row", "second", true)
 	sent := 0
 	send := func(row, answer string) {
 		_, _ = s.FirstMessage("mac", assistantwire.DeviceSessionSendOnce, map[string]any{"session_id": row}, waiting, func() (json.RawMessage, error) {

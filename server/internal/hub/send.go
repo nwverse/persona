@@ -539,7 +539,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	// A switch to the other engine, or a waiting Codex's first message (to-do or none), makes a session under an id its node picks: an
 	// owner's start (#33523), under way until refused with nothing typed or its answer names the thread, else for ownerStartingFor.
 	if apply, _ := p["apply_switch"].(bool); apply || row.AwaitingFirstMessage {
-		end, asked := h.carrying(map[bool]http.ResponseWriter{true: w}[apply], r, m, true) // a first message: never refused (no visitor's tree has a waiting row)
+		end, asked := h.carrying(map[bool]http.ResponseWriter{true: w}[apply], r, m, true, !apply) // a first message: never refused (no visitor's tree has a waiting row)
 		if apply && !asked {
 			return
 		}

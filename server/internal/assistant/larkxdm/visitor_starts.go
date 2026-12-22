@@ -461,15 +461,15 @@ func (s *Service) OwnerStarting(p assistantwire.AgentStartParams) {
 }
 
 // OwnerForks is forks, this manager's answer to the hub's agents.forks of p: whether a new session may carry p's
-// session's conversation. One it lets the hub make (p.Start: a branch, a side chat, a cleared session, a waiting row's
-// first message as listed says: none once that row's thread is begun) is an owner's start under way on its machine
-// until the hub reports that start's end (OwnerStartEnded), as OwnerStarting notes an app's.
-func (s *Service) OwnerForks(p assistantwire.AgentForksParams, forks bool, listed func(machine, id string) (proto.Session, bool)) bool {
-	if forks && p.Start != "" {
-		row, _ := listed(p.MachineID, p.SessionID)
-		if waiting := row.AwaitingFirstMessage; !waiting || !s.starts.begun(s.host, p.MachineID, p.SessionID) {
-			s.starts.ownerStarting(s.host, ownerStart{Machine: p.MachineID, Hub: true, Ref: p.Start, Row: map[bool]string{true: p.SessionID}[waiting]})
-		}
+// session's conversation. One it lets the hub make (p.Start: a branch, a side chat, a cleared session, a switch's
+// message, a plain message to a waiting row) is an owner's start under way on its machine until the hub reports that
+// start's end (OwnerStartEnded), as OwnerStarting notes an app's. Only a waiting row's message (p.FirstMessage, as the
+// hub says: none from an older hub) marks the row begun once its end names the thread, and only such a message to a
+// row begun already is no start (it goes on to that thread). Any other start from the row, a clear or a switch's
+// message to it included, makes a session of its own: it is noted, and marks nothing, whatever the row's first did.
+func (s *Service) OwnerForks(p assistantwire.AgentForksParams, forks bool) bool {
+	if forks && p.Start != "" && !(p.FirstMessage && s.starts.begun(s.host, p.MachineID, p.SessionID)) {
+		s.starts.ownerStarting(s.host, ownerStart{Machine: p.MachineID, Hub: true, Ref: p.Start, Row: map[bool]string{true: p.SessionID}[p.FirstMessage]})
 	}
 	return forks
 }
