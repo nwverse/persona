@@ -68,6 +68,14 @@ interface OwnSendsCommitPlan {
   publish: () => void;
   extraValues?: Map<string, string>;
   expected?: Map<string, string>;
+  commitAdmit?: () => boolean;
+}
+
+interface DeferredWithdrawnRestore {
+  scope: string;
+  target: string;
+  rawItems: TranscriptItem[];
+  withdrawnIds: string[];
 }
 
 export class ClientMessagingController {
@@ -81,6 +89,7 @@ export class ClientMessagingController {
   private drainingRepository: HubRepository | undefined;
   private offlineOperation: number = 0;
   private readonly stagingDrafts: Set<string> = new Set<string>();
+  private deferredWithdrawnRestore: DeferredWithdrawnRestore | undefined;
 
   constructor(model: ClientModel, host: ClientMessagingHost) {
     this.model = model;
@@ -912,12 +921,14 @@ export class ClientMessagingController {
       if (staged.exportJson() !== snapshot) throw new Error('cache_unavailable');
       const commit = await prepare(staged, local, current);
       if (!commit || !current()) return;
+      const admitCommit = (): boolean => current() && (!commit.commitAdmit || commit.commitAdmit());
+      if (!admitCommit()) return;
       const serialized = staged.exportJson();
       if (commit.extraValues && commit.extraValues.size > 0) {
         const values = new Map<string, string>();
         values.set(key, serialized);
         commit.extraValues.forEach((value: string, recordKey: string): void => { values.set(recordKey, value); });
-        await local.updateRecords(key, epoch, values, [], current, commit.expected);
+        await local.updateRecords(key, epoch, values, [], admitCommit, commit.expected);
       } else {
         await local.put(key, serialized, epoch);
       }
@@ -928,6 +939,15 @@ export class ClientMessagingController {
     });
     lane.tail = task.catch(failed);
     await lane.tail;
+  }
+
+  flushDeferredWithdrawnRestore(): void {
+    const pending = this.deferredWithdrawnRestore;
+    if (!pending) return;
+    if (this.model.draftLoading) return;
+    this.deferredWithdrawnRestore = undefined;
+    if (pending.scope !== this.model.scope() || pending.target !== this.model.target()) return;
+    this.scheduleWithdrawnRestore(pending.scope, pending.target, pending.rawItems, pending.withdrawnIds);
   }
 
   private agentLabelForWithdrawn(): string {
@@ -956,13 +976,21 @@ export class ClientMessagingController {
   }
 
   scheduleWithdrawnRestore(scope: string, target: string, rawItems: readonly TranscriptItem[], withdrawnIds: readonly string[]): void {
+    if (this.model.draftLoading && scope === this.model.scope() && target === this.model.target()) {
+      this.deferredWithdrawnRestore = { scope, target, rawItems: rawItems.slice(), withdrawnIds: withdrawnIds.slice() };
+      return;
+    }
     void this.restoreOwnSendsForScope(scope, (staged: OwnSendsBook, local: LocalStore, current: () => boolean): Promise<OwnSendsCommitPlan | undefined> =>
-      this.processWithdrawnMessages(staged, local, current, target, rawItems, withdrawnIds));
+      this.processWithdrawnMessages(scope, staged, local, current, target, rawItems, withdrawnIds));
   }
 
-  private async processWithdrawnMessages(staged: OwnSendsBook, local: LocalStore, current: () => boolean, target: string,
+  private async processWithdrawnMessages(scope: string, staged: OwnSendsBook, local: LocalStore, current: () => boolean, target: string,
     rawItems: readonly TranscriptItem[], withdrawnIds: readonly string[]): Promise<OwnSendsCommitPlan | undefined> {
-    if (target !== this.model.target() || this.model.draftLoading) return undefined;
+    if (target !== this.model.target()) return undefined;
+    if (this.model.draftLoading) {
+      this.deferredWithdrawnRestore = { scope, target, rawItems: rawItems.slice(), withdrawnIds: withdrawnIds.slice() };
+      return undefined;
+    }
     const pending: WithdrawnPendingRef[] = this.localMessages
       .filter((entry: ChatOutboxEntry): boolean => entry.target === target && entry.state !== 'done')
       .map((entry: ChatOutboxEntry): WithdrawnPendingRef => ({ id: entry.id, createdAt: entry.at }));
@@ -974,7 +1002,11 @@ export class ClientMessagingController {
       (item: TranscriptItem): boolean => isAgentInput(item),
       ClientMessagingController.withdrawnStandInNotes()
     );
-    if (target !== this.model.target() || this.model.draftLoading || !plan.handledIds.length) return undefined;
+    if (target !== this.model.target() || !plan.handledIds.length) return undefined;
+    if (this.model.draftLoading) {
+      this.deferredWithdrawnRestore = { scope, target, rawItems: rawItems.slice(), withdrawnIds: withdrawnIds.slice() };
+      return undefined;
+    }
     staged.commitRestoreClaim(target, plan.handledIds);
     const restored = plan.candidate;
     if (!restored) {
@@ -986,7 +1018,11 @@ export class ClientMessagingController {
     }
     const draftKey = 'draft:' + target;
     const prevDraftRaw = await local.get(draftKey);
-    if (!current() || target !== this.model.target() || this.model.draftLoading) return undefined;
+    if (!current() || target !== this.model.target()) return undefined;
+    if (this.model.draftLoading) {
+      this.deferredWithdrawnRestore = { scope, target, rawItems: rawItems.slice(), withdrawnIds: withdrawnIds.slice() };
+      return undefined;
+    }
     const baseText = this.model.draft;
     const baseContext = this.model.sourceContext;
     const baseRevision = this.model.draftRevision;
@@ -1002,9 +1038,13 @@ export class ClientMessagingController {
     extraValues.set(draftKey, JSON.stringify(nextDraft));
     const expected = new Map<string, string>();
     expected.set(draftKey, prevDraftRaw);
+    const hasMemoryImages = restored.images.length > 0;
     return {
       extraValues,
       expected,
+      commitAdmit: hasMemoryImages
+        ? (): boolean => target === this.model.target() && !this.model.draftLoading
+        : undefined,
       publish: (): void => {
         this.ownSends.commitRestoreClaim(target, plan.handledIds);
         if (target !== this.model.target() || this.model.draftLoading) return;

@@ -1170,6 +1170,81 @@ test('Wave 100: switching conversations during a pending withdrawal write recove
   assert.equal(JSON.parse(await client.local.get('draft:' + targetA)).text, '');
 });
 
+test('Wave 100: image-only withdrawal rolls back if switched mid-transaction and recovers on reopen', async () => {
+  const client = queueClient();
+  const scope = client.scope();
+  const rowA = client.selected;
+  const targetA = client.target();
+  const rowB = Object.assign(new ResourceRow(), { kind: 'session', id: 'chat-b', machine: 'mac', session: 'chat-b', title: 'Chat B' });
+  await client.messaging.restoreOwnSendsForScope(scope, staged => {
+    staged.noteSend(targetA, 'img-msg', '', 1, ['image/png\nBASE64DATA'], '', 10);
+    return { publish: () => client.messaging.ownSends.noteSend(targetA, 'img-msg', '', 1, ['image/png\nBASE64DATA'], '', 10) };
+  });
+
+  const putStarted = Promise.withResolvers();
+  const releasePut = Promise.withResolvers();
+  const origPut = client.local.put.bind(client.local);
+  let held = false;
+  client.local.put = async (key, value, epoch) => {
+    if (!held && key === 'own-sends:' + scope) {
+      held = true;
+      putStarted.resolve();
+      await releasePut.promise;
+    }
+    return origPut(key, value, epoch);
+  };
+
+  client.messaging.scheduleWithdrawnRestore(scope, targetA, [{ client_msg_id: 'img-msg', withdrawn: true }], ['img-msg']);
+  await putStarted.promise;
+  client.selected = rowB;
+  client.draft = 'b stays clean';
+  releasePut.resolve();
+  await client.messaging.restoreOwnSendsForScope(scope);
+
+  // Switch rolled back / aborted image withdrawal: B untouched and img-msg NOT marked handled.
+  assert.equal(client.draft, 'b stays clean');
+  assert.deepEqual(client.withdrawnRestoreImages, []);
+  assert.equal(client.messaging.ownSends.hasHandled(targetA, 'img-msg'), false);
+
+  // Reopen A: image withdrawal now commits and delivers its image exactly once.
+  client.selected = rowA;
+  client.draft = '';
+  client.messaging.scheduleWithdrawnRestore(scope, targetA, [{ client_msg_id: 'img-msg', withdrawn: true }], ['img-msg']);
+  await client.messaging.restoreOwnSendsForScope(scope);
+  assert.deepEqual(client.withdrawnRestoreImages, ['image/png\nBASE64DATA']);
+  assert.equal(client.withdrawnNoticeId, 'img-msg');
+  assert.equal(client.messaging.ownSends.hasHandled(targetA, 'img-msg'), true);
+});
+
+test('Wave 100: withdrawal arriving during draft loading replays once on load completion without a new feed event', async () => {
+  const client = queueClient();
+  const scope = client.scope();
+  const target = client.target();
+  client.updateDraft('recover after load');
+  assert.equal(await client.send(), true);
+  const id = JSON.parse(await client.local.get('own-sends:' + scope)).entries.at(-1).id;
+  client.draft = '';
+  client.draftRevision = '';
+  client.draftLoading = true;
+
+  client.messaging.scheduleWithdrawnRestore(scope, target, [{ client_msg_id: id, withdrawn: true }], [id]);
+  await client.messaging.restoreOwnSendsForScope(scope);
+  assert.equal(client.draft, '');
+  assert.equal(client.withdrawnNoticeId, '');
+
+  // Draft load completes with NO additional feed event.
+  client.draftLoading = false;
+  client.messaging.flushDeferredWithdrawnRestore();
+  await client.messaging.restoreOwnSendsForScope(scope);
+  assert.equal(client.draft, 'recover after load');
+  assert.equal(client.withdrawnNoticeId, id);
+
+  // Calling flush again does not duplicate.
+  client.messaging.flushDeferredWithdrawnRestore();
+  await client.messaging.restoreOwnSendsForScope(scope);
+  assert.equal(client.draft, 'recover after load');
+});
+
 test('Wave 100: capped pending history still searches older pages before reporting error', async () => {
   for (const matchOlder of [true, false]) {
     let pendingPages = 0;
