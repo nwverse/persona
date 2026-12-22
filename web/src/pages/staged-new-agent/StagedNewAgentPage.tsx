@@ -1535,11 +1535,18 @@ export function StagedNewAgentPage({
   const showQuickEmptyStart = !hasComposerContent && !needsFirst && !startBlocker && runCount === 1;
   const hasStagedHeader = forwards.length > 0 || Boolean(continuationTodo) || attachments.length > 0 || Boolean(projectDocument);
 
+  const canWorktree = worktreeOffered && !desktopScratch;
+  const canHosts = !desktopStart && !workspace && hosts.length > 1;
+  const canProjectDoc = Boolean(displayedDocumentScope || projectDocument);
+
   // Fail-closed reachability overrides: hiding a launch-bar control in the UI Console must never
-  // deadlock Start when a blocker requires fixing that field or a preset explicitly targets a workspace.
+  // deadlock Start when a blocker requires fixing that field, a preset targets a workspace, or an
+  // active non-default launch option (worktree / multi-run / non-default host) would be stranded.
   const machineMustShow = startBlocker?.code === "machine_missing" || startBlocker?.code === "machine_offline";
   const workspaceMustShow = Boolean(folderHighlighted || workspaceHighlighted || preset?.workspace || workspace);
-  const worktreeMustShow = Boolean(worktreeHighlighted || wtError);
+  const worktreeMustShow = Boolean(worktreeHighlighted || wtError || (inWorktree && canWorktree));
+  const runsMustShow = runCount > 1 && runsOffered;
+  const hostMustShow = Boolean(canHosts && host && host !== hostDefault);
 
   const effectivePinned: AgentsLaunchBarControlID[] = [...launchBar.pinnedBar];
   const effectiveMore: AgentsLaunchBarControlID[] = [...launchBar.secondaryControls];
@@ -1551,6 +1558,12 @@ export function StagedNewAgentPage({
   }
   if (worktreeMustShow && !effectivePinned.includes(AGENTS_LAUNCH_WORKTREE) && !effectiveMore.includes(AGENTS_LAUNCH_WORKTREE)) {
     effectiveMore.unshift(AGENTS_LAUNCH_WORKTREE);
+  }
+  if (runsMustShow && !effectivePinned.includes(AGENTS_LAUNCH_COMPARE_RUNS) && !effectiveMore.includes(AGENTS_LAUNCH_COMPARE_RUNS)) {
+    effectiveMore.push(AGENTS_LAUNCH_COMPARE_RUNS);
+  }
+  if (hostMustShow && !effectivePinned.includes(AGENTS_LAUNCH_ENGINE_HOST) && !effectiveMore.includes(AGENTS_LAUNCH_ENGINE_HOST)) {
+    effectiveMore.push(AGENTS_LAUNCH_ENGINE_HOST);
   }
   const pinnedSet = new Set<AgentsLaunchBarControlID>(effectivePinned);
   const machinePinned = pinnedSet.has(AGENTS_LAUNCH_MACHINE);
@@ -1570,10 +1583,6 @@ export function StagedNewAgentPage({
   const showAttachAction = composerPlan.visibility["core/composer.open-attachments"] !== "hidden";
   const showPermissionAction = composerPlan.visibility["core/composer.permission-mode"] !== "hidden";
   const showModelAction = composerPlan.visibility["core/composer.model"] !== "hidden";
-
-  const canWorktree = worktreeOffered && !desktopScratch;
-  const canHosts = !desktopStart && !workspace && hosts.length > 1;
-  const canProjectDoc = Boolean(displayedDocumentScope || projectDocument);
 
   const machineSelectorEl = (
     <MachineSelector

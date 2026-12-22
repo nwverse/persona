@@ -424,4 +424,52 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     expect(q('[data-testid="new-agent-machine-trigger"]')).not.toBeNull();
     expect(q('[data-testid="new-agent-folder-trigger"]')).not.toBeNull();
   });
+
+  it("keeps effort selector available when all secondary launch controls are hidden, and keeps hidden active host controllable", async () => {
+    // Launcher exposes effort options via the model catalog, and machine has a remembered non-default host.
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "POST") posts.push(url);
+      if (url.includes("/model-config/purposes/")) return json({ error: "not found" }, 404);
+      if (url.includes("/launchers/") && url.includes("/models")) {
+        return json({ agent: "claude", models: [{ id: "claude-sonnet", efforts: ["low", "high"] }] });
+      }
+      if (url.includes("/launchers")) return json({ launchers: [{ name: "claude", agent: "claude" }] });
+      if (url.endsWith("/worktree/status")) return json({ path: "/Users/me/code/remembered", dirty: 0, unmerged: 0 });
+      if (url.includes("/dirs?")) return json({ path: "/Users/me/code/remembered", parent: "/Users/me/code", entries: [] });
+      return json({});
+    }));
+    localStorage.setItem("new.launcher.mac", "claude");
+
+    state.placements = makeSnapshot([
+      makeBucket(AGENTS_LAUNCH_BAR_REGION, [
+        [AGENTS_LAUNCH_MACHINE, "pinned"],
+        [AGENTS_LAUNCH_WORKSPACE, "pinned"],
+        [AGENTS_LAUNCH_EMPTY_START, "pinned"],
+        [AGENTS_LAUNCH_RECENT_SETUPS, "hidden"],
+        [AGENTS_LAUNCH_WORKTREE, "hidden"],
+        [AGENTS_LAUNCH_COMPARE_RUNS, "hidden"],
+        [AGENTS_LAUNCH_PROJECT_DOCUMENT, "hidden"],
+        [AGENTS_LAUNCH_ENGINE_HOST, "hidden"],
+      ]),
+    ]);
+
+    act(() => root.render(<StagedNewAgentPage open preset={{ machineId: "mac", host: "orca" }} presetRev={1} onClose={() => {}} />));
+    await flush();
+
+    // Active non-default host stays reachable through both its indicator and More popover.
+    const hostIndicator = q<HTMLButtonElement>('[data-testid="new-agent-host-indicator"]');
+    expect(hostIndicator).not.toBeNull();
+    act(() => hostIndicator!.click());
+    expect(q(`[data-testid="new-agent-more-popover"] [data-ui-placement="${AGENTS_LAUNCH_ENGINE_HOST}"]`)).not.toBeNull();
+    expect(q('[data-testid="new-agent-more-popover"] [data-testid="new-agent-effort"]')).not.toBeNull();
+
+    // Switching back to default host removes the host override from More, yet effort selector stays reachable.
+    const defaultHostBtn = [...document.body.querySelectorAll<HTMLButtonElement>('[data-testid="start-host"] button')][0];
+    act(() => defaultHostBtn.click());
+    await flush();
+    expect(q('[data-testid="new-agent-host-indicator"]')).toBeNull();
+    expect(q(`[data-testid="new-agent-more-popover"] [data-ui-placement="${AGENTS_LAUNCH_ENGINE_HOST}"]`)).toBeNull();
+    expect(q('[data-testid="new-agent-more-popover"] [data-testid="new-agent-effort"]')).not.toBeNull();
+  });
 });
