@@ -9,7 +9,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 )
 
 var (
@@ -76,38 +75,6 @@ func ClaudeShellBuiltins(goos, tools string) string {
 
 // GuestSettingArgs returns Claude --setting-sources for guest conversations.
 func GuestSettingArgs() []string { return []string{"--setting-sources", "project"} }
-
-// ApplyGuestIsolation adds claudeMdExcludes and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 to s.
-func ApplyGuestIsolation(s map[string]any, cwd, home, configDir string, realPath func(string) string, extraConfigDirs ...string) {
-	s["claudeMdExcludes"] = assistant.ClaudeMdExcludeFiles(cwd, home, configDir, realPath, extraConfigDirs...)
-	env, _ := s["env"].(map[string]any)
-	if env == nil {
-		env = map[string]any{}
-	}
-	env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-	s["env"] = env
-}
-
-// KeepGuestSettings copies allowlisted auth/env/model keys from from into s, merging env by name.
-func KeepGuestSettings(s, from map[string]any) {
-	for _, k := range assistant.GuestSettingsKeys {
-		v, ok := from[k]
-		if !ok {
-			continue
-		}
-		if env, isEnv := v.(map[string]any); isEnv && k == "env" {
-			merged, _ := s["env"].(map[string]any)
-			if merged == nil {
-				merged = map[string]any{}
-			}
-			for name, value := range env {
-				merged[name] = value
-			}
-			v = merged
-		}
-		s[k] = v
-	}
-}
 
 // ApplyAssistantSettingsDefaults disables unused dev plugins and bundled skills in assistant --settings.
 func ApplyAssistantSettingsDefaults(s, env map[string]any, direct bool) {

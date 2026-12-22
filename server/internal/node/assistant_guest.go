@@ -903,12 +903,12 @@ var errRoomRecord = errors.New("this meeting's room lost its record on this comp
 func guestSettingArgs() []string { return nodekit.GuestSettingArgs() }
 
 func guestIsolation(s map[string]any, cwd, home, configDir string) {
-	nodekit.ApplyGuestIsolation(s, cwd, home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR"))
+	assistant.ApplyGuestIsolation(s, cwd, home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR"))
 }
 
 var guestSettingsKeys = assistant.GuestSettingsKeys
 
-func keepGuestSettings(s, from map[string]any) { nodekit.KeepGuestSettings(s, from) }
+func keepGuestSettings(s, from map[string]any) { assistant.KeepGuestSettings(s, from) }
 
 // meetingRoomProfile is the profile a new room of a node with no session scope signs in with when its start names
 // none: the one the assistant's conversations had before each new one got a private profile (assistant_config_dir.go
@@ -965,7 +965,7 @@ func (n *Node) isolatedSettingsFile(id, cwd, configDir, settings string, persona
 		}
 	}
 	if visitor {
-		nodekit.ApplyVisitorIsolation(s, cwd, n.home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR"))
+		assistant.ApplyVisitorIsolation(s, cwd, n.home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR"))
 	} else {
 		guestIsolation(s, cwd, n.home, configDir)
 	}

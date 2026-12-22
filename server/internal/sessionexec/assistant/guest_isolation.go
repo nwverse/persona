@@ -113,3 +113,50 @@ func MergeGuestEnv(dst, src map[string]string) map[string]string {
 	}
 	return dst
 }
+
+// ApplyGuestIsolation adds claudeMdExcludes and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 to s.
+func ApplyGuestIsolation(s map[string]any, cwd, home, configDir string, realPath func(string) string, extraConfigDirs ...string) {
+	s["claudeMdExcludes"] = ClaudeMdExcludeFiles(cwd, home, configDir, realPath, extraConfigDirs...)
+	env, _ := s["env"].(map[string]any)
+	if env == nil {
+		env = map[string]any{}
+	}
+	env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+	s["env"] = env
+}
+
+// ApplyVisitorIsolation mutates a Claude --settings map for a visitor session: excludes every CLAUDE.md,
+// CLAUDE.local.md, AGENTS.md and .claude/rules in cwd, its ancestors, home and Claude config dirs; removes
+// autoMemoryDirectory; disables auto-memory and tool search in env.
+func ApplyVisitorIsolation(s map[string]any, cwd, home, configDir string, realPath func(string) string, extraConfigDirs ...string) {
+	delete(s, "autoMemoryDirectory")
+	s["claudeMdExcludes"] = VisitorClaudeMdExcludeFiles(cwd, home, configDir, realPath, extraConfigDirs...)
+	env, _ := s["env"].(map[string]any)
+	if env == nil {
+		env = map[string]any{}
+	}
+	env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+	env["ENABLE_TOOL_SEARCH"] = "false"
+	s["env"] = env
+}
+
+// KeepGuestSettings copies allowlisted auth/env/model keys from from into s, merging env by name.
+func KeepGuestSettings(s, from map[string]any) {
+	for _, k := range GuestSettingsKeys {
+		v, ok := from[k]
+		if !ok {
+			continue
+		}
+		if env, isEnv := v.(map[string]any); isEnv && k == "env" {
+			merged, _ := s["env"].(map[string]any)
+			if merged == nil {
+				merged = map[string]any{}
+			}
+			for name, value := range env {
+				merged[name] = value
+			}
+			v = merged
+		}
+		s[k] = v
+	}
+}

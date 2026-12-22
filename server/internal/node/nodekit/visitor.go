@@ -6,7 +6,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 )
 
 // Visitor isolation refusal errors returned by the node on disallowed runtimes, operations, or hooks.
@@ -31,21 +30,6 @@ const VisitorToolDeniedMessage = "Built-in file, shell, and local memory tools a
 // --settings, --mcp-config, and --plugin-dir flags reach the process.
 func VisitorSettingArgs() []string {
 	return []string{"--setting-sources", ""}
-}
-
-// ApplyVisitorIsolation mutates a Claude --settings map for a visitor session: excludes every CLAUDE.md,
-// CLAUDE.local.md, AGENTS.md and .claude/rules in cwd, its ancestors, home and Claude config dirs; removes
-// autoMemoryDirectory; disables auto-memory and tool search in env.
-func ApplyVisitorIsolation(s map[string]any, cwd, home, configDir string, realPath func(string) string, extraConfigDirs ...string) {
-	delete(s, "autoMemoryDirectory")
-	s["claudeMdExcludes"] = assistant.VisitorClaudeMdExcludeFiles(cwd, home, configDir, realPath, extraConfigDirs...)
-	env, _ := s["env"].(map[string]any)
-	if env == nil {
-		env = map[string]any{}
-	}
-	env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-	env["ENABLE_TOOL_SEARCH"] = "false"
-	s["env"] = env
 }
 
 // VisitorHookAllowsTool reports whether a PreToolUse / PermissionRequest hook tool name belongs to Persona's MCP
