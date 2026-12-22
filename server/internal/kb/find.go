@@ -241,7 +241,7 @@ func (e *Engine) Find(query string, limit int) []Result {
 	if match == nil || limit <= 0 {
 		return nil
 	}
-	recording := e.Store.recordingSearchView()
+	recording := e.Store.recordingSearchSourceContext(context.Background())
 	ws := words(query)
 	// A file whose text folds to itself (nearly every one) has lines that do too, so they are matched as written
 	// instead of folded one by one: lowercasing works rune by rune, and NFC neither composes nor reorders across a

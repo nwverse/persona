@@ -715,7 +715,7 @@ type searcher struct {
 	match     func(string) bool
 	ws        []string
 	gen       uint64
-	recording map[string]map[string][]byte
+	recording recordingSearchSource
 	limit     int
 	hits      []Hit
 	skip      []func(line string) bool // lines never to give (Search's skip)
@@ -743,7 +743,7 @@ func (e *Engine) newSearcherContext(ctx context.Context, query string, limit int
 	}
 	s := &searcher{e: e, match: match, ws: words(query), limit: limit, ctx: ctx, folded: e.foldedMeetingFiles(ctx)}
 	if recordings {
-		s.recording = e.Store.recordingSearchViewContext(ctx)
+		s.recording = e.Store.recordingSearchSourceContext(ctx)
 	}
 	filterStart := time.Now()
 	s.filter = e.searchFilterContext(ctx, s.ws)

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -165,6 +166,66 @@ func (s *Store) recordingSearchViewContext(ctx context.Context) map[string]map[s
 		view[id] = files
 	}
 	return view
+}
+
+// recordingSearchSourceContext is the lazy form of recordingSearchViewContext: the search asks for a recording only
+// when it reaches one of that recording's files. Repeated asks in one search share the read. A canceled wait returns
+// no accepted text for that recording; the search checks its context and stops rather than treating it as absent.
+func (s *Store) recordingSearchSourceContext(ctx context.Context) recordingSearchSource {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.recordingReadWait != nil {
+		s.recordingReadWait()
+	}
+	c := &recordingSearchCache{store: s, ctx: ctx, loaded: map[string]map[string][]byte{}, loading: map[string]*recordingLoad{}}
+	return c.get
+}
+
+type recordingSearchCache struct {
+	store *Store
+	ctx   context.Context
+
+	mu      sync.Mutex
+	loaded  map[string]map[string][]byte
+	loading map[string]*recordingLoad
+}
+
+type recordingLoad struct {
+	done  chan struct{}
+	files map[string][]byte // written before done is closed
+}
+
+func (c *recordingSearchCache) get(id string) map[string][]byte {
+	c.mu.Lock()
+	if files, ok := c.loaded[id]; ok {
+		c.mu.Unlock()
+		return files
+	}
+	if call := c.loading[id]; call != nil {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.files
+		case <-c.ctx.Done():
+			return nil
+		}
+	}
+	call := &recordingLoad{done: make(chan struct{})}
+	c.loading[id] = call
+	c.mu.Unlock()
+
+	if c.ctx.Err() == nil && c.store.lockRecordingRead(c.ctx) {
+		call.files = c.store.recordingSearchFiles(id)
+		c.store.recFilesMu.RUnlock()
+	}
+
+	c.mu.Lock()
+	c.loaded[id] = call.files
+	delete(c.loading, id)
+	c.mu.Unlock()
+	close(call.done)
+	return call.files
 }
 
 // lockRecordingRead acquires the recording read lock without allowing one writer to turn a canceled search into a

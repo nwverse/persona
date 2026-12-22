@@ -185,9 +185,10 @@ func TestRecordingSearchViewCancellationWhileWriteLocked(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
+	source := s.recordingSearchSourceContext(ctx)
 	done := make(chan struct{})
 	go func() {
-		_ = s.recordingSearchViewContext(ctx)
+		_ = source("r1") // the lazy load waits for the write lock, not source construction
 		close(done)
 	}()
 	select {

@@ -150,7 +150,10 @@ func (s *tieredScan) hitRecency(rel string, st fileStat, raw string) time.Time {
 		var meta struct {
 			Started time.Time `json:"started_at"`
 		}
-		data := s.recording[id]["meta.json"]
+		var data []byte
+		if s.recording != nil {
+			data = s.recording(id)["meta.json"]
+		}
 		if r := dateOnlyRecording(data); r != nil {
 			return s.calendarRank(r.DateOnly())
 		}
@@ -202,7 +205,7 @@ type tieredScan struct {
 	skipPath         func(string) bool
 	skips            []func(string) bool
 	folded           func(string) bool
-	recording        map[string]map[string][]byte
+	recording        recordingSearchSource
 	coverage         *searchCoverage
 	alias            *aliasQuery
 	now              time.Time
@@ -241,7 +244,7 @@ func (e *Engine) collectTieredWithAlias(ctx context.Context, ws []string, filter
 		entityCap: max(3, limit/8), mode: mode, buckets: make(map[bucketKey]*searchBucket)}
 	if kindFilter == "" || kindFilter == KindRecording {
 		recStart := time.Now()
-		s.recording = e.Store.recordingSearchViewContext(ctx)
+		s.recording = e.Store.recordingSearchSourceContext(ctx)
 		e.logSearchPhase("recording snapshot", time.Since(recStart))
 	}
 	walkStart := time.Now()
