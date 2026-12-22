@@ -9,10 +9,23 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type scheduledDefaultsModelsHost struct {
+	*modelsHostSK
+}
+
+func (*scheduledDefaultsModelsHost) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
+	return nil, nil
+}
+
+func (*scheduledDefaultsModelsHost) LogicalUpdatePick(context.Context, string, func(models.ModelPick, bool) (*models.ModelPick, bool)) (bool, error) {
+	return false, nil
+}
 
 type scheduledDefaultsRoutingHost struct {
 	hostSK
@@ -86,6 +99,10 @@ func scheduledDefaultsDispatchFixture(t *testing.T) (*Component, *hubST, *schedu
 		{Name: "workout-cli", Source: "zshrc", Agent: "codex"},
 	}
 	base := newTestServiceSK(t, f)
+	stHost := base.host.(*hostST)
+	mh := &modelsHostST{tagsModelHost: &tagsModelHost{&modelsTestHost{base: stHost.FakeBase}}, FakeBase: stHost.FakeBase, schedule: base}
+	stHost.models = models.New(&scheduledDefaultsModelsHost{&modelsHostSK{mh}})
+	stHost.models.AllowAllDiscovered(true)
 	h := &scheduledDefaultsRoutingHost{}
 	f.answerNode(assistantwire.DeviceLaunchersModels, func(_ string, raw json.RawMessage) (any, error) {
 		var req struct{ Name string }
