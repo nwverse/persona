@@ -890,6 +890,17 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                  if len(refs) == 1 and summaries[child]["entries"]}
     frames = {child: ref for child, ref in extracted.items()
               if child in catalog.banner_hosts and ref[1].get("banner")}
+    prior_scene_choices, prior_scene_samples = set(), set()
+    if previous is not None:
+        for prev_scene_path, prev_text in previous.items():
+            if prev_scene_path.startswith(PREVIEW_SCENES_PREFIX) and prev_scene_path.endswith(".tsx"):
+                prev_mod = parse(prev_scene_path, prev_text)
+                for e in prev_mod["entries"]:
+                    if e.get("preview"):
+                        prior_scene_choices.add(tuple(e["preview"]))
+                    if e.get("previewSample"):
+                        prior_scene_samples.add((e["previewSample"]["role"], e["previewSample"]["region"]))
+    claimed_preview_choices, claimed_preview_samples = set(), set()
     for path, module in summaries.items():
         slots = catalog.module_hosts.get(path, {})
         for part in module["contributions"]:
@@ -956,26 +967,6 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
             existing.update((item["local"], bind(prev_path, prior, item["local"], prior_locate),
                              item["condition"], bool(item.get("shadowed")))
                             for item in prior["entries"] if item["kind"] == "mount")
-            if is_preview_scene and read:
-                choice_regions = {item["preview"][0] for item in module["entries"] if item.get("preview")}
-                sample_regions = {item["previewSample"]["region"] for item in module["entries"]
-                                  if item.get("previewSample")}
-                regions = choice_regions | sample_regions
-                registry = read([parity.WEB]).get(parity.WEB) if regions else None
-                if registry:
-                    pairs = set(parity.web_registry(source_without_comments(registry), regions))
-                    if choice_regions:
-                        previews = {pair for pair in pairs if pair[0] in choice_regions}
-                        previews.difference_update(tuple(e["preview"]) for e in prior["entries"] if e.get("preview"))
-                    if sample_regions:
-                        registered_regions = {region for region, _ in pairs}
-                        prior_samples = {(e["previewSample"]["role"], e["previewSample"]["region"])
-                                         for e in prior["entries"] if e.get("previewSample")}
-                        preview_samples = {
-                            (item["previewSample"]["role"], item["previewSample"]["region"])
-                            for item in module["entries"]
-                            if item.get("previewSample") and item["previewSample"]["region"] in registered_regions
-                        } - prior_samples
             if is_workbench_catalog and read:
                 prior_workbench_regions = {e["workbenchRegion"]["region"]
                                            for e in prior["entries"] if e.get("workbenchRegion")}
@@ -986,6 +977,23 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                 registry = read([parity.WEB]).get(parity.WEB) if new_regions else None
                 if registry:
                     workbench_pairs = set(parity.web_registry(source_without_comments(registry), new_regions))
+        if previous is not None and is_preview_scene and read:
+            choice_regions = {item["preview"][0] for item in module["entries"] if item.get("preview")}
+            sample_regions = {item["previewSample"]["region"] for item in module["entries"]
+                              if item.get("previewSample")}
+            regions = choice_regions | sample_regions
+            registry = read([parity.WEB]).get(parity.WEB) if regions else None
+            if registry:
+                pairs = set(parity.web_registry(source_without_comments(registry), regions))
+                if choice_regions:
+                    previews = {pair for pair in pairs if pair[0] in choice_regions} - prior_scene_choices
+                if sample_regions:
+                    registered_regions = {region for region, _ in pairs}
+                    preview_samples = {
+                        (item["previewSample"]["role"], item["previewSample"]["region"])
+                        for item in module["entries"]
+                        if item.get("previewSample") and item["previewSample"]["region"] in registered_regions
+                    } - prior_scene_samples
         filters.update((path, value) for value in module["filters"])
         for item in module["entries"]:
             kind, local, target = item["kind"], item["local"], item["target"]
@@ -1112,12 +1120,22 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                 )
             if is_preview_scene and item.get("preview"):
                 kind = "preview choice"
-                registered = tuple(item["preview"]) in previews
+                choice_key = tuple(item["preview"])
+                if choice_key in previews and choice_key not in claimed_preview_choices:
+                    registered = True
+                    claimed_preview_choices.add(choice_key)
+                else:
+                    registered = False
             elif is_preview_scene and (sample := item.get("previewSample")):
                 role, region = sample["role"], sample["region"]
                 kind = f"preview {role}"
                 item = {**item, "id": f"region={region}"}
-                registered = (role, region) in preview_samples
+                sample_key = (role, region)
+                if sample_key in preview_samples and sample_key not in claimed_preview_samples:
+                    registered = True
+                    claimed_preview_samples.add(sample_key)
+                else:
+                    registered = False
             projection_id = projection_credit(item, path, module, summaries, parse, locate, read, projection_facts)
             if projection_id:
                 # One stable entry identity per credited control; violations() still

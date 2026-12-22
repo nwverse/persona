@@ -1016,6 +1016,55 @@ function projectTurnDisplay(opts) {
         non_scene = "web/src/views/files/NotAScene.tsx"
         self.assertTrue(compare(source, added, file_path=non_scene))
 
+        # Newly added scene file (no base file in prior) still credits its registered zone,
+        # while rejecting unregistered zones and cross-scene duplicates.
+        shared_path = "web/src/views/settings-v2/layout-workbench/preview/previewShared.tsx"
+        shared_src = (ROOT / shared_path).read_text(encoding="utf-8")
+        new_scene_path = "web/src/views/settings-v2/layout-workbench/preview/scenes/SideWorkspaceScene.tsx"
+        new_scene = """import { t } from "../../../../../i18n";
+import { IconButton } from "../../../../../ui/atoms";
+import { createPickItem, PreviewZone, visibleForBar, type PreviewSceneCommonProps } from "../previewShared";
+
+export function SideWorkspaceScene({ regionsById, activeRegionId, focusedItemId, showHidden, onSelectZone, onSelectItem }: PreviewSceneCommonProps) {
+  const pickItem = createPickItem(onSelectItem);
+  const sideWorkspaceRegion = regionsById.get("core/shell.side-workspace");
+  const sideWorkspaceSplit = visibleForBar(sideWorkspaceRegion?.items ?? [], showHidden);
+  return (
+    <PreviewZone regionId="core/shell.side-workspace" activeRegionId={activeRegionId} focusedItemId={focusedItemId} onSelectZone={onSelectZone}>
+      {sideWorkspaceSplit.exposed.map((entry) => (
+        <div key={entry.item.id} data-ui-placement={entry.item.id} onClick={pickItem("core/shell.side-workspace", entry.item.id)}>
+          <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} size={24} iconSize={12} onClick={() => {}} />
+        </div>
+      ))}
+    </PreviewZone>
+  );
+}
+"""
+        def read_with_shared(paths):
+            out = {}
+            if guard.parity.WEB in paths:
+                out[guard.parity.WEB] = registry
+            if shared_path in paths:
+                out[shared_path] = shared_src
+            return out
+
+        base_empty, _ = guard.page_entries({}, self.parse, owners, catalog)
+        head_new, _ = guard.page_entries({new_scene_path: new_scene}, self.parse, owners, catalog, read_with_shared, {})
+        self.assertEqual(guard.violations(base_empty, head_new), [])
+
+        head_new_bad, _ = guard.page_entries(
+            {new_scene_path: new_scene.replace("core/shell.side-workspace", "core/shell.unknown")},
+            self.parse, owners, catalog, read_with_shared, {},
+        )
+        self.assertTrue(guard.violations(base_empty, head_new_bad))
+
+        # Adding the same registered zone in two scene files in one PR must fail snapshot-wide deduplication.
+        base_pair, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
+        head_dup_across, _ = guard.page_entries(
+            {path: added, new_scene_path: new_scene}, self.parse, owners, catalog, read_with_shared, {path: source},
+        )
+        self.assertTrue(guard.violations(base_pair, head_dup_across))
+
     PROJECTION_HOST = "web/src/views/assistant/TaskOutcomesProbe.tsx"
     PROJECTION_BINDING = "web/src/views/assistant/task-outcomes-placements.ts"
     PROJECTION_ENTRY = "core/usage.task-outcomes.filters"
