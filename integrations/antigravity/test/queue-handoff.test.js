@@ -3890,7 +3890,7 @@ for (const path of ['steer', 'handoff']) {
   })
 }
 
-// An assistant worker reclaimed before a queued prompt reaches it refuses the write. That input certainly never went
+// A pipe that closed before the client handled the process's exit refuses the write. That input certainly never went
 // in, so it stays an ordinary queued message instead of one in doubt that only a native echo could clear.
 for (const path of ['steer', 'handoff']) {
   test(`a ${path} refused before the write leaves the head sendable`, async t => {
