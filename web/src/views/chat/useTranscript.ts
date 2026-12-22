@@ -6,7 +6,7 @@ import { noteItemsRead, PAGE, takeEarlyItems } from "../../lib/early-reads";
 import { isProgramError } from "../../lib/network-failure";
 import { sessionLoadError } from "../../lib/session-link";
 import { getState, listenSession, markConversationDeleted, send, type ItemsEvent } from "../../lib/store";
-import { afterPull, afterPush, CATCH_UP_WINDOW_MS, FRESH_TALLY, newestItemAt, notLive as tallyNotLive, RevWatch, shouldPull, type StaleTally } from "../../lib/stale-page";
+import { afterPull, afterPush, FRESH_TALLY, newestItemAt, notLive as tallyNotLive, RevWatch, shouldPull, type StaleTally } from "../../lib/stale-page";
 import { foldsNeedingBoundaryRecovery, insideFold, isAnswerText as isAssistantAnswer, isUserInput, mergeItems, replyTailItem as tailItem, savedReply, segments, viewFeedbackOnly, withoutFolded } from "../../lib/turns";
 import { sameValue } from "../../lib/stable-lines";
 import { isEcho, type Sent } from "../../lib/echo";
@@ -353,7 +353,7 @@ export interface Transcript {
   /** Silent background page read (no spinner or WS resubscribe unless history changed). Resolves true only when a fresh non-fallback page committed. */
   refresh?: () => Promise<boolean | void> | void;
   /** Recover the newest page. A tracked reply keeps its window across live progress. */
-  catchUp?: (resolved?: (items: Item[]) => boolean, reply?: { canRead: () => boolean; onDone: () => void }) => void;
+  catchUp?: (resolved?: (items: Item[]) => boolean, reply?: { canRead: () => boolean; onDone: () => void }, started?: number) => void;
 }
 
 /** One delta: the reply so far is throttled; "" (the turn's end) goes out at once and drops what was pending. */
@@ -1351,25 +1351,16 @@ export function useTranscript(mid: string, sid: string, opts: {
         (e: unknown) => { endPull(gateKey, isAbort(e) ? "aborted" : "failed", Date.now()); throw e; },
       );
     };
-    catchUp.current = (resolved, reply) => {
-      if (dead || readOnly || resolved?.(latest)) { reply?.onDone(); return; }
-      let delivery = liveDelivery;
-      let revision = revs.sending();
-      const liveMoved = () => liveDelivery !== delivery || revs.sending() !== revision;
-      const started = Date.now();
-      const expires = started + CATCH_UP_WINDOW_MS;
-      void import("./transcript-catch-up").then(({ catchUpNewest }) => {
-        catchUpNewest(ctl.signal, started, expires, () => Boolean(resolved?.(latest)) || (!reply && liveMoved()), isHiddenOrOffline,
-          (signal) => {
-            if (reply && liveMoved()) {
-              // Give live delivery this attempt. Keep the remaining attempts in case it goes quiet again.
-              delivery = liveDelivery;
-              revision = revs.sending();
-              return;
-            }
-            if (gapTimer.current === undefined && (!reply || reply.canRead())) return gatedPull(() => readPage(false, { catchUp: signal }));
-          }, reply?.onDone);
-      }).catch(() => reply?.onDone());
+    // Both counters start at zero and only advance for this watch, so changes cannot cancel in the sum.
+    const liveVersion = () => liveDelivery + revs.sending();
+    catchUp.current = (resolved, reply, started = Date.now()) => {
+      if (dead || readOnly) { reply?.onDone(); return; }
+      const delivery = liveVersion();
+      void import("./transcript-catch-up").then(({ startCatchUp }) =>
+        startCatchUp(ctl.signal, started, delivery, liveVersion, () => latest, isHiddenOrOffline,
+          (signal) => gapTimer.current === undefined ? gatedPull(() => readPage(false, { catchUp: signal })) : undefined,
+          resolved, reply),
+      ).catch(() => reply?.onDone());
     };
     const queueGapFill = (delay = 1500) => {
       if (dead || replacing.current) return;
@@ -2074,6 +2065,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     });
 
     async function readPage(openWatch = true, options?: { forceResubscribe?: boolean; autoRetry?: boolean; catchUp?: AbortSignal }): Promise<boolean> {
+      const catchUpSignal = options?.catchUp;
       const isFirstPageRead = firstPageRead;
       firstPageRead = false;
       const cachedCursor = isFirstPageRead && !options?.autoRetry && !replacing.current && seedPage?.history && seedPage.coveredSeq !== undefined
@@ -2082,7 +2074,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       const before = history.current;
       const version = ++pageRequest;
       const ticket = ++nextPageReadTicket;
-      if (!options?.catchUp) {
+      if (!catchUpSignal) {
         clearAutoRetryTimer();
         setAutoRetryPending(false);
       }
@@ -2101,12 +2093,12 @@ export function useTranscript(mid: string, sid: string, opts: {
       activePageCtl = pageCtl;
       if (prevPageCtl && !prevPageCtl.signal.aborted) prevPageCtl.abort();
       if (options?.autoRetry) autoRetryCtl = pageCtl;
-      const ownerSignal = options?.catchUp ?? ctl.signal;
+      const ownerSignal = catchUpSignal ?? ctl.signal;
       const onOuterAbort = () => pageCtl.abort();
       if (ownerSignal.aborted) pageCtl.abort();
       else ownerSignal.addEventListener("abort", onOuterAbort, { once: true });
       ready = false;
-      if (!options?.catchUp) {
+      if (!catchUpSignal) {
         pendingGapFill = false;
         pullCtl?.abort();
         clearTimeout(gapTimer.current);
@@ -2185,11 +2177,8 @@ export function useTranscript(mid: string, sid: string, opts: {
             if (dead || version !== pageRequest) return false;
           }
         }
-        if (options?.catchUp && (pageCtl.signal.aborted || p.fallback || !p.items?.length)) return false;
-        if (ticket <= pageHub.invalidThrough || pageReadSuperseded(pageReadKey, ticket)) {
-          if (openWatch && !subscribed) subscribe();
-          return false;
-        }
+        if (catchUpSignal && (pageCtl.signal.aborted || p.fallback || !p.items?.length)) return false;
+        if (ticket <= pageHub.invalidThrough || pageReadSuperseded(pageReadKey, ticket)) return false;
         receivedItems = Boolean(p.items?.length);
         publishPageRead(pageReadKey, ticket, p);
         if (dead || version !== pageRequest) return false;
@@ -2215,7 +2204,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         } else if (e instanceof ApiError && e.code === "conversation_deleted") {
           if (!pageReadSuperseded(pageReadKey, ticket)) markConversationDeleted(mid, sid);
           return false;
-        } else if (options?.catchUp) {
+        } else if (catchUpSignal) {
           throw e; // The automatic read gate backs off without replacing the transcript with a refresh error.
         } else if (ticket > pageHub.invalidThrough && !pageReadSuperseded(pageReadKey, ticket)) {
           if (opts.starting) recovered();

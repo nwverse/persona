@@ -146,6 +146,21 @@ describe("a gap in the pushed items", () => {
 });
 
 describe("newest-page catch-up", () => {
+  it("subscribes once per view when the newer of two initial reads wins", async () => {
+    const finish: ((page: ItemsPage) => void)[] = [];
+    const deferred = () => new Promise<ItemsPage>((resolve) => finish.push(resolve));
+    vi.mocked(api).mockImplementationOnce(deferred).mockImplementationOnce(deferred);
+    await act(async () => root.render(<><Probe sid="shared" /><Probe sid="shared" /></>));
+    expect(finish).toHaveLength(2);
+    const subscriptions = () => vi.mocked(send).mock.calls.filter(([message]) => message.type === "subscribe" && message.session_id === "shared");
+
+    await act(async () => finish[1]({ items: [item(101)], to_seq: 101 }));
+    expect(subscriptions()).toHaveLength(1);
+    await act(async () => finish[0]({ items: [item(100)], to_seq: 100 }));
+    expect(subscriptions()).toHaveLength(2);
+    expect(seqs).toEqual([101]);
+  });
+
   it.each(["success", "empty", "fallback", "failure", "abort"] as const)("resubscribes after a reconnect during a %s read", async (outcome) => {
     await open("catch-up");
     let settle!: () => void;

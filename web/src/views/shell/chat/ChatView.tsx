@@ -39,7 +39,7 @@ import { useRuntimeSession } from "../../../lib/runtime-session";
 import { asBackgroundSupervisorCard, isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../../../lib/background-supervisor";
 import { channelChoice } from "../../../lib/labs-catalog";
 import { canInterruptAgentRow, getSession, getState, hubHas, listenSession, markRead, refresh, refreshAssistant, refreshTodos, saveMutes, taskSessionLookup, upsertSession, useStore, viewSession } from "../../../lib/store";
-import { CATCH_UP_WINDOW_MS } from "../../../lib/stale-page";
+import type { ChatRecoveryScope, EchoInput } from "../../chat/transcript-catch-up";
 import { useStoreRows } from "../../../lib/store-rows";
 import { usePublicUIPlacements, usePublicUIPlacementsReadOnly } from "../../../lib/ui-placements-client";
 import { useCodexThread, waitsForFirstMessage } from "../../../lib/codex-waiting";
@@ -62,7 +62,7 @@ import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher, usePic
 import { splitSkillDraft } from "../../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../../lib/todos";
 import { sendDraft, type CommentImagePicker } from "../../../lib/drafts";
-import { backgroundSource, buildBlocks, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type Block, type ChatLine, type UserMessage } from "../../../lib/turns";
+import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
 import { collectBlockedReviewIds } from "../../../lib/internal-card-review";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../../lib/background-fold";
 import type { ActivePendingSignals } from "../../../lib/main-chat-fold";
@@ -464,27 +464,22 @@ function readerScrollDelta(view: HTMLElement, lastTop: number, height: number): 
   return delta < 0 && top >= Math.max(0, height - view.clientHeight) ? 0 : delta;
 }
 
-interface SendRecovery {
-  inputId?: string;
-  echoDeadline?: number;
-  expiryTimer?: number;
-  recovering?: boolean;
+function withChatRecovery(scope: ChatRecoveryScope, run: (recovery: NonNullable<ChatRecoveryScope["recovery"]>) => void) {
+  void import("../../chat/transcript-catch-up").then(({ chatRecovery }) => {
+    const recovery = chatRecovery(scope);
+    if (recovery) run(recovery);
+  }).catch(() => {});
 }
 
-/** The latest turn containing this send, including any individual input in a merged queued record. */
-function sendHasReply(blocks: Block[], id: string, inputId?: string): boolean | undefined {
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    const block = blocks[i];
-    if (block.kind !== "turn") continue;
-    const { users, ordered } = block.turn;
-    const input = users.findLast((user) => !user.withdrawn && (user.client_msg_id === id || user.id === inputId));
-    if (input) return Boolean(savedReply(ordered.slice(ordered.indexOf(input) + 1)));
-  }
+function noteRecoveryWithdrawal(scope: ChatRecoveryScope, ids: Iterable<string>) {
+  const removed = scope.removed ??= new Set<string>();
+  for (const id of ids) removed.add(id.trim().toLowerCase());
+  scope.recovery?.withdraw();
 }
 
 interface Pending extends QueueCandidate {
   msg: UserMessage;
-  recovery?: SendRecovery;
+  recovery?: EchoInput;
   at: number;
   acceptedAt?: number;
   /** The node held it back until an ultracode change waiting for the turn is through (#3428): it goes again then. */
@@ -856,26 +851,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     idle: idle || state === "needs_you", pendingInput: () => previewInput.current,
     onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing,
   });
-  // Active targets outlive pending bubbles. The sets remember ownership even after a target is consumed.
-  const { acceptedSends, acceptedTags, localEchoIds } = useMemo(() => ({
-    acceptedSends: new Map<string, SendRecovery>(),
-    acceptedTags: new Set<string>(),
-    localEchoIds: new Set<string>(),
-  }), [mid, sid, shownManager, mainCache?.scope]);
-  const acceptedScope = useRef<typeof acceptedSends | undefined>(undefined);
+  const recoveryScope = useMemo<ChatRecoveryScope>(() => ({}), [mid, sid, shownManager, mainCache?.scope]);
   useLayoutEffect(() => {
-    acceptedScope.current = acceptedSends;
+    recoveryScope.active = true;
     return () => {
-      acceptedScope.current = undefined;
-      for (const send of acceptedSends.values()) clearTimeout(send.expiryTimer);
-      acceptedSends.clear();
+      recoveryScope.active = false;
+      recoveryScope.recovery?.dispose();
     };
-  }, [acceptedSends]);
-  const forgetAcceptedSend = useCallback((id: string, send: SendRecovery) => {
-    if (acceptedSends.get(id) !== send) return;
-    clearTimeout(send.expiryTimer);
-    acceptedSends.delete(id);
-  }, [acceptedSends]);
+  }, [recoveryScope]);
   const hubFeatures = useStore((s) => s.features);
   const sessionClearScope = `${mid}/${sid}`;
   const clearTargetOnline = useStore((s) => s.machines.find((m) => m.id === displayMachineId)?.online);
@@ -991,17 +974,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     setPending((ps) => setQueuedRemoving(ps, id, active));
   }, []);
   const queuedRemoved = useCallback((ids: string[]) => {
+    noteRecoveryWithdrawal(recoveryScope, ids);
     const key = outboxKey(mid, sid);
     for (const id of ids) {
-      const recovery = acceptedSends.get(id);
-      if (recovery) forgetAcceptedSend(id, recovery);
-      acceptedTags.add(id); // A late POST receipt cannot reopen an explicitly removed send.
       discardOutbox(mid, sid, id);
       forgetOutgoing(key, id);
       settleMessageEcho(mid, sid, id, true);
     }
     setPending((ps) => removeWithdrawnQueuedIds(ps, ids));
-  }, [mid, sid, acceptedSends, acceptedTags, forgetAcceptedSend]);
+  }, [mid, sid, recoveryScope]);
   const ownQueued = useMemo(() => ownQueuedSlice(session), [session]);
   const withdrawnQueuedIds = session?.withdrawn_queued_ids;
   const { optimisticQueue, shownPending, inQueueIds: inQueue, expiringPending } = useMemo(
@@ -1494,7 +1475,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (!user.id) return;
       if (p.recovery) {
         p.recovery.inputId = user.id;
-        localEchoIds.add(user.id);
+        (recoveryScope.echoes ??= new Set()).add(user.id);
       } else if (user.id === lastSeg?.user?.id) {
         // The initial message of a newly launched chat still uses empty-turn recovery.
         emptyVerifyRef.current.workingUser = user.id;
@@ -1942,9 +1923,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const key = outboxKey(mid, sid);
     const withdrawn = new Set(withdrawnQueuedIds.map((id) => id.trim().toLowerCase()).filter(Boolean));
     if (!withdrawn.size) return;
-    for (const [id, recovery] of acceptedSends) {
-      if (withdrawn.has(id.toLowerCase())) forgetAcceptedSend(id, recovery);
-    }
+    noteRecoveryWithdrawal(recoveryScope, withdrawn);
     for (const id of withdrawnQueuedIds) {
       discardOutbox(mid, sid, id);
       forgetOutgoing(key, id);
@@ -1956,7 +1935,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       }
     }
     setPending((ps) => removeWithdrawnQueuedIds(ps, withdrawnQueuedIds));
-  }, [withdrawnQueuedIds, mid, sid, outbox, acceptedSends, forgetAcceptedSend]);
+  }, [withdrawnQueuedIds, mid, sid, outbox, recoveryScope]);
   useLayoutEffect(() => {
     const now = Date.now();
     const { promotedIds } = promoteDequeuedToHandoff(pending, ownQueued, now, withdrawnQueuedIds);
@@ -2681,7 +2660,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         controlOrEdit,
       });
       const queueing = initialPlan.queueing;
-      const recovery: SendRecovery = {};
+      const recovery: EchoInput = {};
       const p: Pending = { id, raw: out.text, images: out.images, at: Date.now(), posting: true, queueing, recovery,
         msg: { id: `pending:${id}`, ...parseUserText(out.text), images: out.images.map((image, i) => ({ id: `pending:${id}#${i}`, seq: 0, role: "user", kind: "image", image })) } };
       // a new try: an earlier failure's card no longer applies (its bubble stays, with Retry)
@@ -2760,17 +2739,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         flight.finish(reply?.queued ? "queued" : "delivered");
         const acceptedAt = Date.now();
         acceptOutgoing(key, id, acceptedAt);
-        // A Codex's first message can move the conversation to the thread it began (lib/codex-waiting.ts).
-        const began = reply?.session;
-        if ((!began?.session_id || began.session_id === sid) && acceptedScope.current === acceptedSends && !acceptedTags.has(id) &&
-          !getSession(mid, sid)?.withdrawn_queued_ids?.some((withdrawn) => withdrawn.trim().toLowerCase() === id.toLowerCase())) {
-          recovery.echoDeadline = acceptedAt + CATCH_UP_WINDOW_MS;
-          recovery.expiryTimer = window.setTimeout(() => forgetAcceptedSend(id, recovery), CATCH_UP_WINDOW_MS);
-          acceptedSends.set(id, recovery);
-          acceptedTags.add(id);
-          // A queued send can leave the queue before its row renders. Keep checking until the queue or transcript claims it.
-          if (!reply?.waits_on_computer) live.catchUp?.(flight.accepted);
-        }
         setPending((ps) => ps.map((x) => {
           if (x.id !== id) return x;
           if (x.handoff) return { ...x, posting: false, acceptedAt };
@@ -2787,9 +2755,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         // your own message went through a Claude's inbox although Persona's plugin is there: it may not count as approval
         const relayed = relayNotice(reply);
         if (relayed) toast(relayed, "info");
+        // A Codex's first message can move the conversation to the thread it began (lib/codex-waiting.ts).
+        const began = reply?.session;
         if (began?.session_id && began.session_id !== sid) {
           upsertSession({ ...began, machine_id: mid });
           if (inPage) navigate({ name: "session", mid, sid: began.session_id }, true);
+        } else {
+          withChatRecovery(recoveryScope, (tracker) => tracker.accept(mid, sid, id, recovery, acceptedAt,
+            reply?.waits_on_computer ? undefined : flight.accepted));
         }
         return true;
       } catch (e) {
@@ -2831,7 +2804,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `failed` reads only stable setters and these
-    [mid, sid, session, assistant, closeWindow, cancelNavigation, follow, inPage, acceptedSends, acceptedTags, forgetAcceptedSend, live.catchUp],
+    [mid, sid, session, assistant, closeWindow, cancelNavigation, follow, inPage, recoveryScope],
   );
 
   /** Keeps a message that did not go as a failed bubble where it was sent, with why, "Retry" and "Delete", the box empty
@@ -3381,50 +3354,18 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   );
   const confirmingEmpty = unverifiedEmpty || needsEmptyGrace;
   const rawLastUser = rawLast?.kind === "segment" ? rawLast.seg.user?.id : undefined;
-  const recentlyWorking = emptyVerifyRef.current.episodeWorked && rawLastUser === emptyVerifyRef.current.workingUser &&
-    Date.now() - (emptyVerifyRef.current.workingEndedAt ?? -Infinity) < EMPTY_TURN_RECENT_MS;
-  // The transcript can display narration as the latest answer even though later work makes the reply unfinished.
-  const catchUpUser = canVerifyTurn && !confirmingEmpty && recentlyWorking &&
-    rawLast?.kind === "segment" && !rawLast.seg.cut && (emptyCandidateKey || rawLast.seg.answer) &&
-    !rawLast.seg.user?.rawInput?.some((input) => localEchoIds.has(input.id) || (input.client_msg_id && acceptedTags.has(input.client_msg_id)))
-    ? rawLastUser : undefined;
-  const recoveryBlocks = useCallback((items: Item[]) => buildBlocks(items, foldBackground || detachBackground, fullLog || inlineBackgroundFold, detachBackground),
-    [foldBackground, detachBackground, fullLog, inlineBackgroundFold]);
+  // Only load recovery for an unfinished turn. Narration can look like an answer before the final text is saved.
+  const emptyUser = canVerifyTurn && !confirmingEmpty && emptyVerifyRef.current.episodeWorked &&
+    rawLastUser === emptyVerifyRef.current.workingUser && Date.now() - (emptyVerifyRef.current.workingEndedAt ?? -Infinity) < EMPTY_TURN_RECENT_MS &&
+    rawLast?.kind === "segment" && !rawLast.seg.cut &&
+    (emptyCandidateKey || (rawLast.seg.answer && savedReply(live.items)?.id !== rawLast.seg.answer.id)) ? rawLast.seg.user : undefined;
+  const watching = !detached && !viewingHistory && !reCtl?.items && live.firstRead;
   useEffect(() => {
-    if (!catchUpUser) return;
-    live.catchUp?.((items) => recoveryBlocks(items).some((block) =>
-      block.kind === "turn" && block.turn.users.some((user) => user.id === catchUpUser) && Boolean(savedReply(block.turn.ordered))));
-  }, [chatScope, verifyEpisode, catchUpUser, recoveryBlocks, live.catchUp]);
-
-  const watchingAccepted = !detached && !viewingHistory && !reCtl?.items && live.firstRead;
-  const sendRecoveryView = useRef({ watchingAccepted, idle, notLive: live.notLive });
-  sendRecoveryView.current = { watchingAccepted, idle, notLive: live.notLive };
-  useEffect(() => {
-    if (!watchingAccepted || !acceptedSends.size) return;
-    const blocks = recoveryBlocks(live.items);
-    for (const [id, send] of acceptedSends) {
-      if (!send.recovering && Date.now() >= (send.echoDeadline ?? 0)) {
-        forgetAcceptedSend(id, send);
-        continue;
-      }
-      const reply = sendHasReply(blocks, id, send.inputId);
-      if (reply && (idle || live.notLive)) {
-        forgetAcceptedSend(id, send);
-        continue;
-      }
-      if (reply !== false || send.recovering || (!idle && !live.notLive) || !live.catchUp) continue;
-      // Hand off from locating the echo to locating the turn's saved reply, once for this send.
-      clearTimeout(send.expiryTimer);
-      send.recovering = true;
-      const degraded = live.notLive;
-      const canRead = () => {
-        const view = sendRecoveryView.current;
-        return view.watchingAccepted && (view.idle || view.notLive || degraded);
-      };
-      live.catchUp((items) => acceptedSends.get(id) !== send || (canRead() && sendHasReply(recoveryBlocks(items), id, send.inputId) === true),
-        { canRead, onDone: () => forgetAcceptedSend(id, send) });
-    }
-  }, [watchingAccepted, idle, pending, acceptedSends, forgetAcceptedSend, live.catchUp, live.items, live.notLive, recoveryBlocks]);
+    recoveryScope.view = { items: live.items, catchUp: live.catchUp, emptyUser, episode: verifyEpisode,
+      idle, notLive: live.notLive, watching, background: foldBackground, wide: fullLog || inlineBackgroundFold, detach: detachBackground };
+    if (recoveryScope.recovery) recoveryScope.recovery.sync();
+    else if (emptyUser && live.catchUp) withChatRecovery(recoveryScope, (tracker) => tracker.sync());
+  }, [recoveryScope, live.items, live.catchUp, live.notLive, emptyUser, verifyEpisode, idle, watching, foldBackground, fullLog, inlineBackgroundFold, detachBackground]);
   // The check above looks only at the last line. A turn this page saw open that ends without its reply in hand can be
   // pushed off the end before that reply is read: a message sent, queued or worked on right after it takes the last
   // line. Such a turn gets one confirming full-page reread (and the settle grace) wherever it sits before it may say
