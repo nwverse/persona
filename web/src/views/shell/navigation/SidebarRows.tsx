@@ -56,7 +56,7 @@ import { CodingAgentAvatar } from "../../../ui/CodingAgentAvatar";
 import { AgentAvatar } from "../../agents/AgentAvatar";
 import { useFolded } from "../../../lib/use-folded";
 import { ariaKeyshortcuts, formatChord } from "../../../lib/shortcuts";
-import { PagedSessionList } from "../../agents/PagedSessionList";
+import { PagedSessionList, usePagedListChunk } from "../../agents/paged-list";
 import { useAccountGroups } from "../../agents/account-groups";
 import { runtimeIdentity } from "../../../lib/runtime-list";
 import { heldSeen } from "../../../lib/seen-outbox";
@@ -834,7 +834,8 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const RowTag = to && !editing ? "a" : "div";
   const inFill = useContext(InGroupFill);
   const destination = to ? {
-    href: href(to),
+    // the main chat as All Persona chats lists it: `/` would open the Start page in a new tab
+    href: to.name === "persona" && !to.sid ? mainChatHref() : href(to),
     onPointerDown: (event: React.PointerEvent) => {
       if (event.button === 0 && !active && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
         prefetchSessionItems(row.machine_id, row.session_id);
@@ -1247,8 +1248,11 @@ const PersonalAgentMenu = lazy(() => import("../../PersonalAgentMenu"));
 // sessions push does not reach it
 const personalIdentity = (s: AgentSession) => s.id;
 export const PersonalAgents = memo(function PersonalAgents(props: { reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn }) {
-  const bounded = useStore((s) => s.features.includes(SESSIONS_LIST_FEATURE));
-  const { loaded, sources } = useAgentList();
+  const pageable = useStore((s) => s.features.includes(SESSIONS_LIST_FEATURE));
+  const { loaded: answered, sources } = useAgentList();
+  const chunk = usePagedListChunk(pageable && answered && Boolean(sources?.length));
+  const bounded = pageable && chunk === "in";
+  const loaded = answered && !(pageable && chunk === "coming"); // the section comes with its rows
   // Keep the subscription mounted while hidden so setup changes can reveal the section without a reload.
   if (!loaded || !sources?.length || sources.some((s) => !s.enabled || ["missing", "disabled", "no_accounts"].includes(s.setup ?? "") || s.accounts?.length === 0)) return null;
   return bounded ? <BoundedPersonalAgents {...props} /> : <LegacyPersonalAgents {...props} />;

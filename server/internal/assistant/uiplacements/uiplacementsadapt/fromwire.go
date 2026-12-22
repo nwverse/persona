@@ -10,7 +10,11 @@ import (
 )
 
 // decoder keeps the first failure so aggregate constructors only receive validated parts.
-type decoder struct{ err error }
+type decoder struct {
+	err          error
+	timelineSeed uiplacements.TimelineSeed
+	presentation bool
+}
 
 func read[T any](d *decoder, value outcome.Of[T, uiplacements.Fail]) T {
 	parsed, failure := outcome.Unpack(value)
@@ -125,7 +129,7 @@ func restore(row assistantwire.UIPlacementLayout) (layout uiplacements.Layout, e
 func readRecommendation(w assistantwire.UIPlacementRecommendation) (rec uiplacements.Recommendation, err error) {
 	d := decoder{}
 	digest := read(&d, uiplacements.ParseDigest(w.Digest))
-	baseline := d.sheet(w.Baseline)
+	baseline := d.sheet(CanonicalComposerSlots(w.Baseline))
 	choices := make([]uiplacements.VariantChoices, 0, len(w.VariantChoices))
 	for _, choice := range w.VariantChoices {
 		where := d.location(choice.Scope, choice.RegionID)
@@ -142,6 +146,7 @@ func readRecommendation(w assistantwire.UIPlacementRecommendation) (rec uiplacem
 	for _, choice := range w.EntryChoices {
 		target := d.target(assistantwire.UIPlacementTarget{Scope: choice.Scope, RegionID: choice.RegionID, ID: choice.ID})
 		slots := choiceList(choice.Slots, func(id assistantwire.UIPlacementSlotID) uiplacements.Slot {
+			id = canonicalComposerSlot(choice.RegionID, choice.ID, id)
 			return read(&d, uiplacements.ParseSlot(id.String()))
 		})
 		variants := choiceList(choice.Variants, func(id assistantwire.UIPlacementEntryVariantID) uiplacements.EntryVariant {
@@ -168,7 +173,15 @@ func readRecommendation(w assistantwire.UIPlacementRecommendation) (rec uiplacem
 	if d.err != nil {
 		return rec, d.err
 	}
-	return uiplacements.NewRecommendation(digest, baseline, catalog), nil
+	recommendation := uiplacements.NewRecommendation(digest, baseline, catalog)
+	if w.Timeline != nil {
+		timeline, err := recommendationTimelineDomain(w.Timeline)
+		if err != nil {
+			return rec, err
+		}
+		recommendation = recommendation.WithTimeline(timeline)
+	}
+	return recommendation, nil
 }
 
 func choiceList[Wire, Value any](items []Wire, parse func(Wire) Value) []Value {
@@ -220,6 +233,43 @@ func (d *decoder) command(w assistantwire.UIPlacementOp) uiplacements.Command {
 		}
 		return uiplacements.NewAdoption(revision, digest, confirmed)
 	}
+	if w.Op == assistantwire.UIPlacementOpAdoptTimelineBaseline {
+		revision := read(d, uiplacements.ParseRevision(w.Revision.String()))
+		digest := read(d, uiplacements.ParseDigest(w.RecommendationDigest))
+		return uiplacements.NewAdoptTimelineBaseline(revision, digest, d.timelineSeed)
+	}
+	switch w.Op {
+	case assistantwire.UIPlacementOpSetTimelinePosition:
+		class := read(d, uiplacements.ParseTimelineClass(string(w.ClassID)))
+		position := read(d, uiplacements.ParseTimelinePosition(string(w.Position)))
+		return uiplacements.NewSetTimelinePosition(uiplacements.ParseScope(w.Scope.String()), class, position)
+	case assistantwire.UIPlacementOpSetTimelineScene:
+		disclosure := opt.None[uiplacements.TimelineDisclosure]()
+		if w.InitialDisclosure != "" {
+			disclosure = opt.Some(read(d, uiplacements.ParseTimelineDisclosure(string(w.InitialDisclosure))))
+		}
+		grouping := opt.None[uiplacements.TimelineGrouping]()
+		if w.Grouping != "" {
+			grouping = opt.Some(read(d, uiplacements.ParseTimelineGrouping(string(w.Grouping))))
+		}
+		style := opt.None[uiplacements.TimelineStyle]()
+		if w.Style != "" {
+			style = opt.Some(read(d, uiplacements.ParseTimelineStyle(string(w.Style))))
+		}
+		scene := uiplacements.NewTimelineScene(disclosure, grouping, style)
+		return uiplacements.NewSetTimelineScene(uiplacements.ParseScope(w.Scope.String()), scene)
+	case assistantwire.UIPlacementOpClearTimelineOverride:
+		class := opt.None[uiplacements.TimelineClass]()
+		if w.ClassID != "" {
+			class = opt.Some(read(d, uiplacements.ParseTimelineClass(string(w.ClassID))))
+		}
+		leaf := ""
+		if w.TimelineLeaf != nil {
+			leaf = string(*w.TimelineLeaf)
+		}
+		return uiplacements.NewClearTimelineOverride(
+			uiplacements.ParseScope(w.Scope.String()), read(d, uiplacements.ParseTimelineLeaf(leaf)), class)
+	}
 	if w.Target == nil {
 		d.err = errors.New("UI placements: missing operation target")
 		return nil
@@ -242,7 +292,11 @@ func (d *decoder) command(w assistantwire.UIPlacementOp) uiplacements.Command {
 	case assistantwire.UIPlacementOpSetIndent:
 		return uiplacements.NewSetIndent(target, d.indent(w.Indent))
 	case assistantwire.UIPlacementOpSetSlot:
-		return uiplacements.NewSetSlot(target, read(d, uiplacements.ParseSlot(w.Slot.String())))
+		slot := w.Slot
+		if d.presentation {
+			slot = canonicalComposerSlot(w.Target.RegionID, w.Target.ID, slot)
+		}
+		return uiplacements.NewSetSlot(target, read(d, uiplacements.ParseSlot(slot.String())))
 	case assistantwire.UIPlacementOpSetEntryVariant:
 		if w.EntryVariant == nil {
 			d.err = errors.New("UI placements: missing entry variant")

@@ -3,7 +3,7 @@ package node
 import (
 	"cmp"
 	"context"
-	"github.com/nwverse/persona/server/internal/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -11,15 +11,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy/agyplan"
-	"github.com/nwverse/persona/server/internal/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
-	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyplan"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -82,12 +82,13 @@ func (n *Node) sessionListIncomplete(pass *codexListPass, recordLog bool) bool {
 	if unlistedRuntime && unlistedName == "" {
 		unlistedName = "unknown"
 	}
-	incomplete := unavailableHomes > 0 || unlistedRuntime
+	writersIncomplete := n.writersIncomplete(pass)
+	incomplete := unavailableHomes > 0 || unlistedRuntime || writersIncomplete
 	if recordLog {
 		if prev := n.listIncomplete.Swap(incomplete); prev != incomplete {
 			if incomplete {
-				n.logf("session list incomplete (unavailable_codex_homes=%d unlisted_runtime=%q): keeping hub state marks and sending whole lists until complete",
-					unavailableHomes, unlistedName)
+				n.logf("session list incomplete (unavailable_codex_homes=%d unlisted_runtime=%q writer_scan_incomplete=%t): keeping hub state marks and sending whole lists until complete",
+					unavailableHomes, unlistedName, writersIncomplete)
 			} else {
 				n.logf("session list complete again: resuming incremental session patches and hub state-mark pruning")
 			}
@@ -266,7 +267,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			s.Status = proto.StatusIdle
 		}
 		n.mu.Unlock()
-		if onList[id] { // its pane is on Claude's agents list: shown in its tab, picked from in its terminal (claudebg.go)
+		// Seed before runtime controls: a nil native row implies full terminal access, including keys.
+		if h := n.hosts.Get(pane.Kind); h != nil && !drivesScreen(h) {
+			s.Capabilities = &proto.SessionCapabilities{
+				Read: true, Send: !onList[id], Terminal: false, Modes: proto.CanModes(false), Model: proto.Bool(false),
+				Rewind: proto.Bool(false), RewindCode: proto.Bool(false),
+			}
+		} else if onList[id] { // its pane is on Claude's agents list: shown in its tab, picked from in its terminal (claudebg.go)
 			s.Capabilities, s.ReadOnlyReason = &proto.SessionCapabilities{Read: true, Terminal: true}, claudeAgentsList
 		}
 		if s.Status == proto.StatusBlocked { // only while it still waits (not once the phone drives it)
@@ -769,7 +776,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	out = append(out, n.ompOfflineRows(seen)...)
 	// Cursor CLI's conversations, once Cursor is on for this computer (cursor_history.go); a running companion's rows
 	// and the ones a Cursor pane runs are seen already.
-	n.cursorPanes.setLinked(cursorLinked)
+	n.cursorPanes.SetLinked(cursorLinked)
 	out = append(out, n.cursorOfflineRows(seen)...)
 	for i := from; i < len(out); i++ {
 		n.decorateIn(&out[i], pass)
@@ -872,6 +879,11 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	for i := range out {
 		s := &out[i]
+		if s.Capabilities != nil && s.Capabilities.IdleCompactIfFull && !n.eligibleAgyCompact(n.runtimes.ownerOf(s.SessionID), *s) {
+			caps := *s.Capabilities // runtime rows share immutable capabilities
+			caps.IdleCompactIfFull = false
+			s.Capabilities = &caps
+		}
 		if !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) && (s.Agent == "" || s.Agent == "claude") &&
 			(s.SourceKind == proto.SourceClaudeDesktop || s.AgentSurface == transcript.SurfaceDesktop) &&
 			n.offlineDesktopArchived(s.SessionID) {
@@ -962,13 +974,18 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 		classifyTaskTurnFailure(s)
 	}
 	ps := s.PendingSwitchValue()
-	if hasState {
+	flight := s.Starting && ps != nil // a switch under way (switch_share.go listed): its own, as old as it is, until it ends
+	if hasState && !flight {
 		ps = st.PendingSwitch
 	}
+	late := n.switches().lateOf(s.SessionID) // its thread looked for still: under way, as old as it is, until the look ends
 	if ps == nil {
 		ps = n.unrecordedSwitch(s.SessionID)
 	}
-	if ps != nil && time.Since(ps.At) > switchMaxAge {
+	if late != nil && (ps == nil || ps.Agent == "") {
+		ps = late // a launcher of its engine picked meanwhile does not hide it
+	}
+	if ps != nil && !flight && late == nil && !n.switches().busy(s.SessionID) && time.Since(ps.At) > switchMaxAge {
 		ps = nil // dropped by the next message that would carry it out: not shown as waiting meanwhile
 	}
 	var model *proto.QueuedModel
@@ -982,6 +999,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	n.setTerminalQuotaScope(s)
 	n.normalizeSessionRowModel(s) // keep the echoed model for display, clearing stand-in markers ("<synthetic>")
 	n.applyLauncherContextWindow(s, pass)
+	n.addContextInventory(s, pass)
 	if s.Title == "" && s.HerdrTabName() == "" {
 		s.Title = filepath.Base(s.Cwd)
 	}

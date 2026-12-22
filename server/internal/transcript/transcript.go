@@ -108,9 +108,11 @@ type attachment struct {
 		Name string `json:"name"` // kind "peer": the Claude session that sent it
 		Body string `json:"body"`
 	} `json:"origin"`
-	Content      json.RawMessage `json:"content"`      // skill listing, nested memory, hook context
-	Files        json.RawMessage `json:"files"`        // instruction files
-	AddedBlocks  json.RawMessage `json:"addedBlocks"`  // MCP instruction deltas
+	Content      json.RawMessage `json:"content"`     // skill listing, nested memory, hook context
+	Files        json.RawMessage `json:"files"`       // instruction files
+	AddedBlocks  json.RawMessage `json:"addedBlocks"` // MCP instruction deltas
+	AddedNames   json.RawMessage `json:"addedNames"`
+	RemovedNames json.RawMessage `json:"removedNames"`
 	AddedLines   json.RawMessage `json:"addedLines"`   // agent/tool listing deltas
 	SystemPrompt json.RawMessage `json:"systemPrompt"` // prompt snapshot
 	Context      json.RawMessage `json:"context"`      // session context
@@ -740,7 +742,14 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		meta.Version, meta.VersionAt = e.Version, e.Timestamp
 	}
 	if e.Entrypoint != "" {
-		meta.Surface, meta.Entrypoint = ClaudeSurface(e.Entrypoint), e.Entrypoint
+		meta.Entrypoint = e.Entrypoint
+		if surface := ClaudeSurface(e.Entrypoint); meta.Surface != SurfaceT3Code || surface == SurfaceDesktop || surface == SurfaceT3Code {
+			meta.Surface = surface
+		}
+	}
+	if !meta.Codex && meta.Surface != SurfaceDesktop && meta.Surface != SurfaceT3Code &&
+		(e.Type == "attachment" || e.Type == "system") && T3CodeClaudeLine(line) {
+		meta.Surface = SurfaceT3Code
 	}
 	if meta.StartedAt.IsZero() && !e.Timestamp.IsZero() {
 		meta.StartedAt = e.Timestamp

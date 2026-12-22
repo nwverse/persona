@@ -93,12 +93,24 @@ func (s *Service) selfPolicy(ctx context.Context, self string) TrackPolicy {
 	return s.trackPolicy(ctx, space)
 }
 
-// todoPolicy is the policy of the space a task was opened from (its origin conversation's); all off for none.
+// todoPolicy applies source privacy; isolated tasks follow their durable execution.
 func (s *Service) todoPolicy(ctx context.Context, t Todo) TrackPolicy {
-	if t.Origin == "" {
-		return TrackPolicy{}
+	space, known := s.todoSourceSpace(ctx, t)
+	if _, isolated := taskConversationBinding(t); isolated && !known {
+		return strictPolicy
 	}
-	return s.selfPolicy(ctx, t.Origin)
+	return s.trackPolicy(ctx, space)
+}
+
+// todoSourceSpace uses the durable execution for isolated tasks, including older rows with a main or empty origin.
+func (s *Service) todoSourceSpace(ctx context.Context, t Todo) (string, bool) {
+	if binding, isolated := taskConversationBinding(t); isolated {
+		if binding.SessionID == "" {
+			return "", false
+		}
+		return s.conversationSpace(ctx, binding.SessionID)
+	}
+	return s.selfSpace(ctx, t.Origin)
 }
 
 // ixSpace is the space interaction ix belongs to: its directory's (a directory inside a space counts,
@@ -136,13 +148,18 @@ func (s *Service) redactedNotice(ctx context.Context, l i18n.Lang, space string)
 	return i18n.T(l, "assistant-health.sensitive_notice_title"), i18n.T(l, "assistant-health.sensitive_notice_body")
 }
 
+// A relay to main must also respect tracks that forbid reading from main.
+func (p TrackPolicy) blocksTaskTransfer(toMain ...bool) bool {
+	return p.ConfirmOutbound || p.Redact || p.DenyMainRead && slices.Contains(toMain, true)
+}
+
 // sessionSpacePolicyBlocked reports whether session sid lives in an isolated/redacting track on
 // settings.MachineID, MainMachineID, hintMachine, or any known device.
-func (s *Service) sessionSpacePolicyBlocked(ctx context.Context, hintMachine, sid string) bool {
+func (s *Service) sessionSpacePolicyBlocked(ctx context.Context, hintMachine, sid string, toMain ...bool) bool {
 	if sid == "" {
 		return false
 	}
-	if pol := s.selfPolicy(ctx, sid); pol.ConfirmOutbound || pol.Redact {
+	if s.selfPolicy(ctx, sid).blocksTaskTransfer(toMain...) {
 		return true
 	}
 	seen := map[string]bool{}
@@ -153,11 +170,7 @@ func (s *Service) sessionSpacePolicyBlocked(ctx context.Context, hintMachine, si
 		}
 		seen[mid] = true
 		c, ok := s.session(ctx, mid, sid)
-		if !ok {
-			return false
-		}
-		pol := s.trackPolicy(ctx, runSpace(c))
-		return pol.ConfirmOutbound || pol.Redact
+		return ok && s.trackPolicy(ctx, runSpace(c)).blocksTaskTransfer(toMain...)
 	}
 	cfg := s.settings(ctx)
 	if checkMachine(hintMachine) || checkMachine(cfg.MachineID) || checkMachine(cfg.mainRouteMachine()) || checkMachine(s.conversationMachine(ctx, sid, "")) {
@@ -169,16 +182,13 @@ func (s *Service) sessionSpacePolicyBlocked(ctx context.Context, hintMachine, si
 // todoPolicyBlocked reports whether task t originates from, links to, or is supervised by an
 // isolated/redacting track (by live session space across machines, linked spaces, or noted
 // conversation space; store errors fail closed).
-func (s *Service) todoPolicyBlocked(ctx context.Context, hintMachine string, t Todo) bool {
-	if pol := s.todoPolicy(ctx, t); pol.ConfirmOutbound || pol.Redact {
+func (s *Service) todoPolicyBlocked(ctx context.Context, hintMachine string, t Todo, toMain ...bool) bool {
+	if s.todoPolicy(ctx, t).blocksTaskTransfer(toMain...) {
 		return true
 	}
 	for _, sp := range t.Spaces {
-		if pol := s.trackPolicy(ctx, sp.Space); pol.ConfirmOutbound || pol.Redact {
-			return true
-		}
-		if mapped := identity.SpaceAt(sp.Space); mapped != "" {
-			if pol := s.trackPolicy(ctx, mapped); pol.ConfirmOutbound || pol.Redact {
+		for _, slug := range []string{sp.Space, identity.SpaceAt(sp.Space)} {
+			if s.trackPolicy(ctx, slug).blocksTaskTransfer(toMain...) {
 				return true
 			}
 		}
@@ -189,7 +199,7 @@ func (s *Service) todoPolicyBlocked(ctx context.Context, hintMachine string, t T
 	}
 	ids = slices.DeleteFunc(ids, func(id string) bool { return id == "" })
 	for _, id := range ids {
-		if s.sessionSpacePolicyBlocked(ctx, hintMachine, id) {
+		if s.sessionSpacePolicyBlocked(ctx, hintMachine, id, toMain...) {
 			return true
 		}
 	}
@@ -197,12 +207,8 @@ func (s *Service) todoPolicyBlocked(ctx context.Context, hintMachine string, t T
 		return false
 	}
 	noted, err := s.readNotedSpaces(ctx, ids)
-	if err != nil {
-		return true
-	}
-	return slices.ContainsFunc(ids, func(id string) bool {
-		pol := s.trackPolicy(ctx, noted[id])
-		return pol.ConfirmOutbound || pol.Redact
+	return err != nil || slices.ContainsFunc(ids, func(id string) bool {
+		return s.trackPolicy(ctx, noted[id]).blocksTaskTransfer(toMain...)
 	})
 }
 
@@ -408,8 +414,13 @@ func (s *Service) custodyBoundaryInside(ctx context.Context, callerMachine, self
 	if s.ensureTodosLoaded(ctx) != nil {
 		return !upwardMainRelay
 	}
+	if upwardMainRelay {
+		if srcTask, open := s.openTodoOfAgent(home, self); open && s.todoPolicyBlocked(ctx, home, srcTask, true) {
+			return false
+		}
+	}
 	task, open := s.openTodoOfAgent(targetID, targetSession)
-	return !open || !s.todoPolicyBlocked(ctx, home, task)
+	return !open || !s.todoPolicyBlocked(ctx, home, task, upwardMainRelay)
 }
 
 // confirmOutbound asks the phone before conversation self hands text (said as summary) to somewhere outside its

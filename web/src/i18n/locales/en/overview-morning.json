@@ -18,7 +18,7 @@
   "view_prompt": "View prompt",
   "private_request": "Private request",
   "open_terminal": "Open terminal",
-  "open_session": "Open conversation",
+  "open_session": "Open session",
   "decision_recheck_title": "Needs recheck · may be stale",
   "decision_recheck_one": "{count} decision may be outdated",
   "decision_recheck_other": "{count} decisions may be outdated",
@@ -105,5 +105,9 @@
   "live_tps": "{n} tok/s",
   "live_rpm": "~{n} req/min",
   "live_sessions_one": "{count} active session",
-  "live_sessions_other": "{count} active sessions"
+  "live_sessions_other": "{count} active sessions",
+  "recap_today": "Today",
+  "recap_yesterday": "Yesterday",
+  "recap_routine_off": "This routine is off now; kept here as history.",
+  "act_now": "Needs your action now"
 }

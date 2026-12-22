@@ -38,12 +38,16 @@ const OUT: Keyframe[] = [{ opacity: 1, transform: "none" }, { opacity: 0, transf
 // the sidebar's keyboard walk and hover card are the sidebar's: its rows here take part in neither
 const NO_REG: RegFn = () => () => {};
 const NO_HOVER = () => {};
+const MAIN_CHAT: Route = { name: "persona" };
 
-export function AllChatsPopover({ open, onClose, anchor, chats, background, taskChats, counts, activeKey, routeOf, originFilters = false, closeOnPointerLeave = false, openedByKeyboard = false, initialPointerOutside = false }: {
+export function AllChatsPopover({ open, onClose, anchor, main, chats, background, taskChats, counts, activeKey, routeOf, originFilters = false, closeOnPointerLeave = false, openedByKeyboard = false, initialPointerOutside = false }: {
   open: boolean;
   onClose: () => void;
   /** The sidebar row it opens from: the panel sits right of the sidebar, level with it. */
   anchor: HTMLElement | null;
+  /** The main chat, listed once above the others as the full page does: the count beside View all chats includes it. */
+  main?: Session;
+  /** Every other chat. */
   chats: Session[];
   background?: string;
   /** Older-hub scheduled-task fallback when `Session.origin` is absent (#25038). */
@@ -91,9 +95,11 @@ export function AllChatsPopover({ open, onClose, anchor, chats, background, task
   // Filter first, then separate Pinned (and legacy Directions) ahead of date groups.
   const groups = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const shown = chats.filter((s) => (!originFilters || matchesOrigin(s, filter, effectiveBackground, resolvedTaskChats))
+    const matches = (s: Session, title: string) => (!originFilters || matchesOrigin(s, filter, effectiveBackground, resolvedTaskChats))
       && (!orthogonal || !directionsOnly || leaderSet.has(s.session_id))
-      && (!q || `${conversationTitle(s)}\n${s.last_text ?? ""}`.toLowerCase().includes(q)));
+      && (!q || `${title}\n${s.last_text ?? ""}`.toLowerCase().includes(q));
+    const shown = chats.filter((s) => matches(s, conversationTitle(s)));
+    const mainShown = main && matches(main, t("sidebar.main_chat")) ? [main] : [];
     const byId = new Map(shown.map((s) => [s.session_id, s]));
     const directions = orthogonal
       ? []
@@ -113,12 +119,12 @@ export function AllChatsPopover({ open, onClose, anchor, chats, background, task
     });
     for (const chat of pinned) byId.delete(chat.session_id);
     const days = groupByDay([...byId.values()], new Date());
-    const out: { title: string; items: Session[] }[] = [];
+    const out: { title: string; items: Session[]; untitled?: boolean }[] = [{ title: t("sidebar.main_chat"), items: mainShown, untitled: true }];
     if (directions.length) out.push({ title: t("sidebar.directions"), items: directions });
     if (pinned.length) out.push({ title: t("sidebar.pinned_section"), items: pinned });
     out.push(...days);
-    return out;
-  }, [chats, query, originFilters, filter, effectiveBackground, resolvedTaskChats, assistant, orthogonal, directionsOnly, leaderIds, leaderSet]);
+    return out.filter((g) => g.items.length > 0);
+  }, [main, chats, query, originFilters, filter, effectiveBackground, resolvedTaskChats, assistant, orthogonal, directionsOnly, leaderIds, leaderSet]);
   const flat = useMemo(() => groups.flatMap((g) => g.items), [groups]);
   // a row's link opens its chat and closes the panel (a ⌘ / Ctrl / Shift click is the browser's). The same function
   // between renders, so moving the selection redraws no row (SessionRow is memoized by its props).
@@ -129,8 +135,14 @@ export function AllChatsPopover({ open, onClose, anchor, chats, background, task
     onClose();
   }, [onClose]);
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useLayoutEffect(() => {
     if (!open || !anchor) return;
+    if (!anchor.isConnected) {
+      onCloseRef.current();
+      return;
+    }
     const side = anchor.closest("[data-sidebar-root]")?.getBoundingClientRect() ?? anchor.getBoundingClientRect();
     const row = anchor.getBoundingClientRect();
     // its top stays below the macOS titlebar strip, where clicks would drag the window
@@ -173,8 +185,9 @@ export function AllChatsPopover({ open, onClose, anchor, chats, background, task
   }, [open, anchor, onClose]);
 
   if (!mounted || !place) return null;
+  const isMain = (s: Session) => s === main;
   const go = (s: Session) => {
-    navigate(routeOf(s));
+    navigate(isMain(s) ? MAIN_CHAT : routeOf(s));
     onClose();
   };
   const onKey = (e: React.KeyboardEvent) => {
@@ -256,13 +269,17 @@ export function AllChatsPopover({ open, onClose, anchor, chats, background, task
       <div role="listbox" aria-label={t("sidebar.all_chats")} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 pb-1.5">
         {groups.map((g) => (
           <div key={g.title} role="group" aria-label={g.title}>
-            <div className="px-2 pt-2 pb-1 text-label font-semibold text-ink-3">{g.title}</div>
+            {!g.untitled && <div className="px-2 pt-2 pb-1 text-label font-semibold text-ink-3">{g.title}</div>}
             {g.items.map((s) => {
               index++;
               const i = index;
               const id = s.session_id;
-              const current = activeKey === `j:${id}`;
-              const hint = counts ? directionHint(counts.get(id), t) || undefined : undefined;
+              // the main chat's own row in the sidebar has no tally of what runs under it, so none here either
+              const own = isMain(s);
+              const key = own ? "persona" : `j:${id}`;
+              const current = activeKey === key;
+              const tally = own ? undefined : counts?.get(id);
+              const hint = directionHint(tally, t) || undefined;
               // the list box's option around the sidebar's row: lit while the keys or the pointer are on it. It says which
               // chat is open itself: an option's contents are read as its text, so the row link's own aria-current is not
               return (
@@ -276,19 +293,19 @@ export function AllChatsPopover({ open, onClose, anchor, chats, background, task
                 >
                   <SessionRow
                     s={s}
-                    k={`j:${id}`}
+                    k={key}
                     reg={NO_REG}
                     hover={NO_HOVER}
                     active={current}
-                    to={routeOf(s)}
+                    to={own ? MAIN_CHAT : routeOf(s)}
                     go={goRow}
-                    label={conversationTitle(s)}
+                    label={own ? t("sidebar.main_chat") : conversationTitle(s)}
                     showState={false}
                     isDirection={orthogonal && leaderSet.has(id)}
                     hint={hint}
                     hintFull
                     keepTrailing={Boolean(hint)}
-                    workingMark={counts?.get(id)?.running}
+                    workingMark={tally?.running}
                     noNativeDrag
                     background={effectiveBackground}
                     taskChats={resolvedTaskChats}

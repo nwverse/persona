@@ -15,13 +15,15 @@
   },
   "additionalProperties": false
 }
-```{{else}}Send the request; busy Agents may queue it. Give task with done_when for new work, or again on your open task (keeps title, updates criteria). For part_of/after use task_plan. Omit task for replies; same-feature follow-ups reuse this Agent. Failed sends create no task. /exit or /quit stops and keeps the tab.
+```{{else}}Busy Agents may queue sends. /exit or /quit stops but keeps the tab. Reuse this Agent for same-feature follow-ups.
 
-dialog_open: retry with dismiss_notice only when Enter alone closes it; permissions/pickers: tell the user or use interaction_answer.
+dialog_open: retry with dismiss_notice only if Enter alone closes it. For permissions/pickers notify user or use interaction_answer.
 
-Resume stopped Agents with resume+resume_why (owner/exit stops need the owner; todo_id returns it to its own to-do). For `handoff`, give commit `head` or non-code `artifact_ref` (receiver confirms). Node ack starts result wait.
+For handoff, receiver confirms head or artifact_ref. Node ack starts result wait.
 
-`wait_seconds` observes ≤50s after dispatch, inline: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, input/session ids. Never answers questions, accepts tasks, resends, cancels. task_review still supervises. Older nodes time out, no wrong reply.{{template "shared/mcp_language" .}}
+`wait_seconds`: observe ≤50s inline after dispatch. Input/session IDs plus completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers, accepts tasks, resends or cancels. task_review still supervises. Older nodes time out safely.
+
+Ordinary non-handoff `reply_wake`: immediate (default), deferred or none (no reply-only wake, read via agent_read). Completion, review, failure, blocked, question and decision signals unchanged.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -35,6 +37,7 @@ Resume stopped Agents with resume+resume_why (owner/exit stops need the owner; t
       "minimum": 0,
       "description": "0/omitted: normal receipt"
     },
+    "reply_wake": {"type":"object","required":["mode"],"additionalProperties":false,"properties":{"mode":{"type":"string","enum":["immediate","deferred","none"]},"interval_seconds":{"type":"integer","minimum":1,"maximum":21600,"description":"deferred: default 600. immediate/none: reject before send"}}},
     "machine": {
       "type": "string"
     },
@@ -47,33 +50,33 @@ Resume stopped Agents with resume+resume_why (owner/exit stops need the owner; t
     "effort": {
       "type": "string",
       "enum": ["auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
-      "description": "Set running Agent's effort before sending (persists on session; e.g. max plan, high code, low diff/rebase)"
+      "description": "Set running Agent effort before send (persists)"
     },
     "inbox_item": {
       "type": "string",
-      "description": "Inbox ID to link to the task"
+      "description": "Link task to Inbox ID"
     },
     "resume": {
       "type": "boolean",
-      "description": "resume with its context; text is its first message"
+      "description": "Resume in context with text first. Requires resume_why. Only owner can resume owner/exit stops"
     },
     "resume_why": {
       "type": "string",
-      "description": "shown to the user"
+      "description": "User-visible reason"
     },
     "todo_id": {
       "type": "string",
-      "description": "with resume: re-link the stopped Agent's open/done to-do (done needs owner confirmation); omit to adopt"
+      "description": "Resume own open/done to-do (done needs owner confirmation) or omit to adopt"
     },
     "dismiss_notice": {
       "type": "boolean",
-      "description": "Press Enter first to close an \"Enter to continue\" notice; other dialogs still refuse"
+      "description": "Press Enter first. Other dialogs refused"
     },
     "attachments": {
       "type": "array",
       "maxItems": 8,
       "items": { "type": "string" },
-      "description": "absolute paths of files/images from this conversation; copied and appended; others refused"
+      "description": "Only absolute paths to this chat's files/images. Copied and appended"
     },
     "handoff": {
       "type": "object",
@@ -83,9 +86,9 @@ Resume stopped Agents with resume+resume_why (owner/exit stops need the owner; t
         "todo_id": { "type": "string" },
         "receiving_todo_id": { "type": "string" },
         "head": { "type": "string", "description": "Full candidate commit ID" },
-        "artifact_ref": { "type": "string", "description": "URL or path of the verified artifact; non-code stages, instead of head" },
-        "stage": { "type": "string", "description": "research, proposal, docs, review, configuration, ..." },
-        "summary": { "type": "string", "description": "what the gate covers, briefly" },
+        "artifact_ref": { "type": "string", "description": "Non-code: verified artifact URL/path instead of head" },
+        "stage": { "type": "string", "description": "e.g. research, review" },
+        "summary": { "type": "string", "description": "Gate scope" },
         "deliverables": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
         "open_risks": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
         "check": { "type": "string" },
@@ -94,7 +97,7 @@ Resume stopped Agents with resume+resume_why (owner/exit stops need the owner; t
     },
     "task": {
       "type": ["object", "null"],
-      "description": "new work: make it your supervised task first (main or a lead); null for a reply",
+      "description": "Main/lead: supervise new work first with done_when. Repeat on open task: keep title, update criteria. Failed sends create none. Replies: omit/null. part_of/after: task_plan",
       "additionalProperties": false,
       "properties": {
         "title": {
@@ -105,11 +108,11 @@ Resume stopped Agents with resume+resume_why (owner/exit stops need the owner; t
           "type": "array",
           "maxItems": 6,
           "items": { "type": "string" },
-          "description": "checkable results (a merged PR, a sheet's link, the live system's answer)"
+          "description": "Verifiable results"
         },
         "expect_minutes": {
           "type": "integer",
-          "description": "minutes from now; longer without progress counts as stuck"
+          "description": "Minutes without progress until considered stuck"
         }
       }
     }

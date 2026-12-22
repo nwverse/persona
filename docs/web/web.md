@@ -151,8 +151,23 @@ changes presentation only, not stored source text, decision options, submission 
 **The open tray's room.** An open tray and the composer share the chat dock. With enough content, the dock takes about half
 of the visible viewport without covering the conversation. The tray header (title, **All**, close) stays while only
 `[data-tray-list]` scrolls, so a plan card's sticky Start row stays at the list's bottom edge, not under the header.
-**All tasks** goes to To-dos. In an ordinary chat the list opens with this conversation's items selected by the hub.
-The main chat opens the all-work view so items from its other directions remain reachable.
+**All tasks** opens the Tasks page. In an ordinary chat it is that conversation's page (`/tasks?conversation=`, #32798):
+the tasks the hub relates to the conversation, in the trays' rows under the Tasks page's Active / Needs you / Done filters,
+with the conversation's name and **All tasks ›** on to the full list (`pages/related-tasks/RelatedTasksPage.tsx`).
+The tray header, the task dock's **All** capsule and the pipeline panel's **All tasks** all open it; a row opens the task,
+whose Back returns to the page. On a Manager without Core Tasks the same page draws the old To-dos address, read only.
+The hub files each row: its Core phase, through the Tasks page's own predicates (`isNeedsYouTaskPhase`, so Needs you is
+`needs_you` or `pending_review`), or its To-dos view where it has no Core phase; the page only tallies and orders the rows
+that read returns, because the counts `GET /api/v1/todos` answers cover the manager's whole list, not one conversation.
+The store's narrow Core copies update only the fields a summary carries, so a row keeps the read's view, Agents and
+progress (#38938). Those copies name no conversation and a store list can miss a row it failed to read, so whenever the
+store's task list changes the page re-reads its own list, silently: one read at a time (a change while one is out asks
+for one more after it), once the store is still for 800 ms but within 5 s of the first change, not while hidden, the old
+rows kept until the new ones arrive. New tasks join and deleted ones leave with it, or at once on a 404 (#38994).
+What a summary does not carry (a start error, an ask) waits for that re-read, so a failed start the hub keeps under
+Needs you or Working, with its done_at, reads failed, never Done. A failed re-read is tried once more 5 s later, then
+waits for the next change or the page showing again; a change made while the opening read was out is read at once (#39041).
+The main chat opens the full Tasks list so items from its other directions remain reachable.
 `python3 web/e2e/assistant-tray-room.py <preview URL> --shots <output directory>` checks synthetic data at wide (1280×900)
 and phone (390×844) widths, in light and dark: half-height dock, separate chat and tray, pinned header, reachable approval
 and Start, dismissal from the composer and outside the tray, and navigation to To-dos.
@@ -625,7 +640,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   On the main conversation address, the first numbered read can use the request that the inline script in `index.html` started and `main.tsx` took over before importing App ("Main conversation on browser reload" below).
   **Recent** lists Persona chats by last activity. It leaves out the main chat, directions, displayed pins, archived chats, scheduled-task chats, and the built-in background supervisor. When **Recent** is expanded, the **About Recent** info button explains the list on tap, click, or keyboard focus. Folding Recent hides the info button and keeps the counts at the trailing edge. **Show scheduled task chats** (#8324) includes scheduled-task and supervisor chats in Recent, by time and within the count. The setting is off by default, stored on the hub for all devices, and available in Settings › Assistant › **Sidebar's Recent** and the **All Persona chats** menu on hubs that support it. Automatically opened chats carry their origin mark. A chat an extension opened (`lark_agent`, `extension`) carries that extension's own icon instead (#10358, `ui/OpenerTile.tsx`, a lazy chunk; the installed extensions are read by `lib/opener-icons.ts` only once such a row is drawn): the extension is the chat's `opened_by`, else its `origin_ref`, among the installed extensions of the chat's manager, and its icon must be one of the hub's icon routes. While the icon is drawn, the mark, the row's tooltip and the opening message's line say "From <the extension's name>" (the existing "From {name}" words; the name from the installed extensions). Without an icon drawn (none, loading, failed), without a name, and for the extension the origin's own mark stands for (it brings a connector or messaging source of that brand: the Lark extension's `lark` for Lark /agent), the mark and its words stay the origin's.
   A chat another client starts while the page is open (an integration's `POST /api/v1/assistant/conversations`, a new chat on the phone) joins Recent without a reload (#10190). When the session list brings an assistant conversation on the assistant's computer that the held `GET /assistant` answer does not list (not archived, deleted or in another space; never the main chat or the background supervisor), the page reads that answer again: at a row of it while the answer does not list it (the read failed, was not taken, or the hub lists it a moment later), three reads at most per conversation and manager page, and once more when a row of it comes while its read is on its way (archived meanwhile, it then leaves Recent) (`unlistedConversations` in `lib/conversation-origins.ts`, `askAboutUnlisted` in `lib/store.ts`; for a list-mode socket's rows and for `sessions` / `sessions_delta` pushes alike). The list's row is not added by itself: the answer brings the chat with everything it gives one, and notes its manager for the chat's requests. A conversation already listed only takes the row's change (#9049).
-  **View all chats** ends the Recent list (#22912), including when the group has no chats. Without subgroups, it ends the flat list. It opens the chat picker on wide screens and `/history` from the phone drawer or a modified click. The picker also links to `/history`. Its sidebar count reconciles the selected assistant's summary with its live sessions and omits archived chats. The history page also reads the archive. The heading counts all unarchived Persona chats before search or origin filtering. **Archived** counts matching archived chats and expands to show them. `/history/<origin>` still filters by origin. Agent sessions belong to the separate Agents section. The shared hierarchy rule is in `docs/design/DESIGN_SYSTEM.md` (see the Web sidebar hierarchy under group headings).
+  **View all chats** ends the Recent list (#22912), including when the group has no chats. Without subgroups, it ends the flat list. It opens the chat picker on wide screens and `/history` from the phone drawer or a modified click. The picker lists the main chat, which the count includes, once above the other chats, as the history page does (#36695). It also links to `/history`. Its sidebar count reconciles the selected assistant's summary with its live sessions and omits archived chats. The history page also reads the archive. The heading counts all unarchived Persona chats before search or origin filtering. **Archived** counts matching archived chats and expands to show them. `/history/<origin>` still filters by origin. Agent sessions belong to the separate Agents section. The shared hierarchy rule is in `docs/design/DESIGN_SYSTEM.md` (see the Web sidebar hierarchy under group headings).
   A fine pointer held over a Persona chat or Agent row for 250 ms opens a read-only card (#15342). It shows the full title, saved draft or conversation preview, then the status, tool and model as chips and one line each, with its mark, for the activity time, computer, workspace, branch, tab and source, and to-do; the labels are for screen readers only (2026-12-02: the label column read as a lump of text). `SidebarRowHoverHost` alone reads the hover store. The portal, formatting and optional latest-message read for personal Agents load on the first dwell. The list's clock runs for activity age only when the inline details line is enabled in Appearance.
   To verify the hierarchy, folds and history counts, run `node web/e2e/sidebar-chat-hierarchy.mjs <web URL> <screenshot directory>` against the mock hub with `MOCK_MANAGERS=1 MOCK_LEADERS=1 MOCK_BACKGROUND_SUPERVISOR=1`. For origin screenshots use `MOCK_LEADERS=1 MOCK_ORIGINS=1 MOCK_RECENT=1`. The origin rules are in `docs/protocol/protocol.md` ("Origin of assistant chats").
   The **Persona chats** list and the new-chat page's top bar no longer list **Main chat** again. The main chat header shows the assistant name without a subtitle and its menu has no **Rename…** (#1313).
@@ -1796,7 +1811,10 @@ conversation and the leader conversations (`AssistantInfo.leaders`), while `main
 (Settings › Assistant › **Fold background rounds**, `settings/AssistantSettings.tsx`; gate `lib/background-fold.ts`
 `foldsBackgroundRounds`), a round whose first input's source is `conversation`, `followup` or `patrol` folds into the
 same one-line disclosure as a quiet supervision round (`chatLines`' `background` option, `lib/turns.ts`;
-`SupervisionLine` in `views/chat/Lines.tsx`). An ordinary side conversation keeps showing every round. The header
+`SupervisionLine` in `views/chat/Lines.tsx`). An ordinary side conversation keeps showing every round.
+A round with a formal reply stays open unless it explicitly finished silently (#38608, `hasVisibleFormalReply`), and a
+refresh that returns a held raw round as a background placeholder, or the other way round, updates in place instead of
+replacing the page (`lib/transcript-reconcile.ts`). The header
 shows a neutral name for the originating conversation or event. Supervision and collaboration roles use an accent
 mention pill. The row previews the finish summary, a review with its task title, the event's one-line text, or a plain-text
 excerpt of the assistant's final reply. Running rounds show their current status. The hub's
@@ -2447,6 +2465,7 @@ Not carried over: Moshi's Mod+Alt+1–3 (choose Web / Files / Diff in the right 
 - **Recently opened** (#2191, `src/lib/recent-chats.ts`): with nothing typed, ⌘K lists first, under **Recently opened**, up to five conversations opened in this browser (an Agent's or a Persona conversation), newest opened first rather than by their last activity, without the one on the page. The first is marked **Previous** and is picked already, so ⌘K then Return goes back to it. The rest follow under **Chats** as before (not "All chats", which is the history page's name in **Go to**). The commands have **Go back to the previous conversation**, naming it; no shortcut of its own (the browser has Ctrl+Tab). The list holds ten keys in `localStorage` per hub, never a title; `App.tsx` notes the conversation on the page; the rules are shared with iOS (`spec/fixtures/recents/README.md`).
 - **Rebinding** (**Settings › Shortcuts**, `views/settings/ShortcutSettings.tsx`): click a row, press the new key combination, Esc cancels. It is stored in the current browser (`localStorage` key `persona.shortcuts`: `{overrides, disabled, off}`, only what differs from the defaults, keys written platform-independently as `Mod+Shift+P`; the first version stored only the overrides object itself, which is still read).
   The hub has no general per-user synced preferences (`/agents/prefs` only covers the Agents list, `/devices/{id}/prefs` is one device's push settings), so this does not sync across browsers; other tabs pick up changes through the `storage` event.
+  Global, Session page, Sidebar, and In the terminal (fixed) start folded; the Enable shortcuts master switch and Reset all stay directly visible. Settings search, #anchor links, Modified only, and a group with custom shortcuts, an active recording, or a conflict reveal it automatically.
   Hints: "Include Ctrl / ⌘" (no Mod), "…: Used by the browser / for text editing / by the terminal / by the system. Pick another" (reserved table `RESERVED`: ⌘T / W / N / R / L, ⌘C / V / X / A / Z, Mod+Enter in dialogs, Ctrl+W / R / L / U / D / Z for the terminal on Windows / Linux…).
   A key already used by another item (#2586): the row says "X Already used by "Y"". **Replace** gives the key to this item and clears Y; **Cancel** leaves both alone. Disabled items count as using their key (so they don't collide when turned back on).
   - **Clear** (×): this item has no key (stored as `""`). Pressing the old key does nothing and does not fall back to the default; the command can still be clicked in the command palette.
@@ -2996,7 +3015,16 @@ away from the current grouping automatically; selecting it remembers the choice 
 the server-ranked projection (`GET /api/v1/agents/highlights`) with three mutually exclusive tiers (`needs_you`, `focused`,
 and `recent_quiet`), row-order locking while hovered or focused, and zero cold first-screen bundle growth. Turning the switch
 off—or connecting to an older hub that omits `agents_highlights` or answers 404—hides the tab and falls back cleanly to the
-previous ordinary grouping while preserving all session engagement data. Graduation or removal is tracked in #18803.
+hub's shared grouping, else the previous ordinary one, while preserving all session engagement data. Graduation or removal is
+tracked in #18803.
+
+The hub's shared `grouping` (#18750) wins over an ordinary one kept in the browser, but has no word for Highlights. So
+Highlights, once chosen, stays in that browser until it chooses another grouping, also when another device changes the shared
+one (#38983). `shownGrouping` in `web/src/lib/sidebar-api.ts` is the only place that decides this: the sidebar, the local
+Agents tab and the command palette read it through `useShownGrouping` (`web/src/lib/agents-grouping.ts`), and the
+switch-grouping shortcut starts from it. A choice in the menu or by the shortcut goes through `chooseAgentGrouping`, which
+shares all but Highlights. Leaving Highlights by **View all Agents** or a 404 (`leaveHighlights`), and opening a workspace in
+the tree (`setAgentGrouping`), change this browser alone and save nothing to the hub.
 
 ### Adding, graduating and removing an entry
 
@@ -3355,49 +3383,8 @@ spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at mos
   long counting took (`counts_us`; rules are counted again only when the number of sheets changes). Last come whether
   the page has shown the inbox (`inbox`, 0 or 1) and the seconds since the last route change and since the page
   loaded (`since_route_s`, `age_s`). Numbers only: no selector, font name or text. It exists because every forced
-  layout on a page once cost two to three times more after one visit to the inbox, and nothing outside the user's page
-  showed why.
-- **Style sheet bisect** (`lib/rum/sheet-bisect.ts`, #36547): a temporary diagnostic. Delete it, its call in
-  `lib/rum/rum.ts` and this entry once the cause is known. On one user's page every style pass and layout cost time in
-  proportion to the page's elements, already at rest, and about four times more per element after a visit to Tasks;
-  the mock hub showed neither.
-  - When: once a probe finds the number of style sheets changed, the next idle moment (or within 10 s) makes one run.
-    There are at most `BISECT_RUNS` (8) runs a page session, and only while the Sentry SDK runs, which sends it.
-  - How: one synchronous block, so no frame comes between and nothing on screen changes. It times a hidden box's style
-    pass and layout with every sheet on, then with each candidate sheet off in turn, putting each back. It stops before
-    a sheet that would likely end past `BISECT_BUDGET_MS` (150 ms) and says how many it left. Turning a sheet off and
-    back on restyles and lays out the page twice, so a run can end one sheet past the budget. On the mock, with the CPU
-    slowed four times, 10 sheets took 175 ms; without the slowdown 11 took 42 ms.
-  - Order: sheets not ours first, then our own, newest first. Sheets measured earlier in the page session are skipped.
-    The page's base styles (the entry sheet, the font faces, index.html's inline `<style>`) are never turned off.
-  - What leaves: the span `layout.sheets` (op `ui.probe`), with attributes under `persona.probe.`:
-    - the browser's brand (`chrome`, `edge`, `opera`, `brave`, `chromium` or `other`) and major version, from the
-      low-entropy client hints, when the browser has them;
-    - the run's number, the page's elements and sheets, the times with every sheet on, how many sheets it measured and
-      left, and how long the run took;
-    - for each sheet, under `sheet.<n>.`: its source (an own chunk's file name without the hash, or `other` for another
-      origin, an extension, an inline `<style>` or an adopted sheet), its kind (`link`, `style`, `adopted`), its rule
-      and `:has()` rule counts, and the times with it off. An inline `<style>` the app writes itself (`OWN_STYLE`) is
-      `own-style`.
-
-    No address, selector or text.
-  - The entry sheet's `:has()` rules (#36675): on a minute no sheet run is due, one run (at most `HAS_RUNS`, 6, a page
-    session; same idle moment, budget and single synchronous block). It turns each rule off by setting its selector to
-    one that matches nothing, then puts the rule's own selector back.
-    - The first run times the page with every `:has()` rule of the entry sheet off at once. When that saves neither
-      time a third (and at least 0.5 ms), the rules are not taken one by one.
-    - Otherwise the runs go through them one at a time, each run going on where the last stopped.
-    - Each run is a `layout.has_rules` span: the times with every rule on, the times with all of them off (first run),
-      and for each rule measured, under `rule.<k>.`, its number in the order the entry sheet has them and its times.
-      The number is read against the deployed build's entry sheet; no selector leaves the page.
-    - On the mock, with the CPU slowed four times, 14 rules took 152 ms in one run. Every selector came back as it was,
-      and no frame came between.
-  - What else is on the page (#36675): with each probe, a `layout.page` span, sent again only when what something else
-    added changes (at most 20 a page session). It carries counts only:
-    - elements outside the app's root, and of them the ones in no subtree React made;
-    - open shadow roots (the app makes none);
-    - style sheets, `<style>` elements and stylesheet `<link>` elements that are not the app's;
-    - the page's elements.
+  layout on a page once cost two to three times more after one visit to the inbox. The cause was `:has()` rules on the
+  page's root and the app shell (#38721, [the lesson](../lessons/web.md)).
 - **Build**: every span carries `build`, the hash in the file name of the page's entry script (`assets/main-<hash>.js`),
   which changes with any of the app's code; a tab still on an older page says so. A development build has none.
 - **Trace context**: a same-origin request under `/api/v1/` made during a sampled operation carries `traceparent`
@@ -3406,6 +3393,12 @@ spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at mos
 - **Sampling**: the manager's reply says `trace_ratio`, the ratio of the Persona server's own trace sampler; each
   operation and page view is sampled at it. The page asks with an empty `spans` as it starts, and samples nothing
   before the answer.
+- **Times**: a span's start is the page's clock (`performance.now()`) from an origin that moves to `Date.now() -
+  performance.now()` once the two have drifted more than 1 s apart (`CLOCK_DRIFT_MS`), as the Sentry SDK moves its own:
+  the page's clock stands still while the computer sleeps, on some systems. With the origin fixed, each sleep put the
+  page's spans further in the past, and the manager takes none that started more than ten minutes before it arrives,
+  so a tab left open across a sleep sent nothing more: on one day a tab posted 15 to 55 batches an hour all night,
+  every one accepted and none recorded (#38414).
 - **Error reports** get a `ui.op` breadcrumb per operation (`<name> <status>`) and, while one runs, the tags `op` and,
   when sampled, `trace` (the trace id's first 16 characters).
 - **The link** (`lib/rum/link.ts`, #36371): every operation and page view carries the connection as it was when it
@@ -3414,13 +3407,17 @@ spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at mos
   `net.save_data` (`on` / `off`); Safari and Firefox say only `net.state`. An operation also counts `retries`, its
   requests that were sent again, and waits for such a try (a failed GET `lib/api.ts` sends again within 2 s, a write
   `lib/ops.ts` sends again with the same `X-Persona-Op-Id` within 10 s) instead of ending failed before it. Spans of
-  their own, kind `net`, each in a trace of its own and sampled at the same ratio: `net.change` (the connection's type,
+  their own, kind `net`, each in a trace of its own and not sampled: they are few and counted, so every one is sent
+  unless the server said it takes none (#38414): `net.change` (the connection's type,
   effective type or Save-Data changed, once it has settled for 2 s), `net.offline` (from the browser's `offline` to its
   `online`), `ws.drop` (from the app's socket going down to its next hello: `attempts`, `cause` `restart` / `offline` /
-  `hidden` / `other`, and `hidden_ms` / `offline_ms` of it) and `http.retry` (a request sent again, from its first try to
+  `hidden` / `other`, the socket's `close_code`, `hidden_ms` / `offline_ms` of it, and `frozen_ms` / `slept_ms`: how long
+  of it the browser froze the page and the computer slept, from `lib/rum/page-life.ts`) and `http.retry` (a request
+  sent again, from its first try to
   its last answer: `route`, `method`, `attempts`, the last `status_code`, `status` `ok` / `failed` / `cancelled`). A
   link span covers at most its last 8 minutes, so its start stays in the manager's window; `down_ms` is its whole
-  length. A drop or an offline stretch the page closes during is not sent; each also leaves a breadcrumb.
+  length. An offline stretch the page closes during is not sent; a drop still open when the page goes away is sent on
+  `pagehide`, `cancelled`, and the queue goes out with keepalive. Each also leaves a breadcrumb.
 - **Never collected**: input or draft text, element text, labels, titles and class names, URL queries, fragments and
   ids, names of conversations, Agents, machines and workspaces, extension ids, the variable part of a `data-testid`,
   request and response bodies. No session replay or DOM capture.
@@ -3472,6 +3469,14 @@ when a hello no longer says it. The first screen and the early catalogs carry no
   credentials; the server forwards it. The page has a placeholder DSN only: the backend's address and key stay on the
   server. The SDK's `tunnel` is that same URL, so it never traces or breadcrumbs its own posts. A `429` and its
   `Retry-After` back it off; `{"enabled": false}` stops it.
+- **Away time** (#38414): each request span (`http.client`) says how much of it the page was hidden
+  (`persona.page.hidden_ms`), frozen by the browser (`persona.page.frozen_ms`, Chrome's document `freeze` / `resume`)
+  and on a computer that slept (`persona.page.slept_ms`: the wall clock got more than 2 s ahead of the page's own between
+  two looks). `lib/rum/page-life.ts` keeps those stretches from the SDK's start, on the page's clock
+  (`performance.now()`), and the request's start and end are taken on that clock by `onRequestSpanStart` and
+  `onRequestSpanEnd`: the SDK moves its own time origin when the clocks drift apart, so a span's Unix times do not
+  place it on the page's clock. A request of a background tab that waited minutes is then told from one the network
+  held up.
 - **Spans in batches** (#38015): the SDK streams spans (`traceLifecycle: "stream"`, its default), and left as it is
   sends a trace's spans 500 ms after each segment ends. A request the page makes outside a page load or a navigation is
   a segment of its own, so busy minutes ran into the server's 120 envelopes per device. `spanStreaming()`
@@ -4732,6 +4737,11 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   too); while it is off, the page is as before. Mock: `MOCK_MEETINGS=1`
   (`scripts/mock/meetings_mock.py`); shots at 390 and 1280 px, light and dark: `node web/e2e/meetings-join.mjs <web
   origin> <mock hub origin> <out directory> [en|zh-Hans|ja]` (its header has the commands that start both).
+- **Extension sections** (`meetings/MeetingsExtensionSections.tsx`, placement `meetings_section`;
+  docs/extensions/extensions.md "UI slots"): declarative views contributed by installed extensions (such as live ongoing
+  meetings and calls) appear above the quick start. Empty views (`sections: []`) and `unsupported` responses keep the
+  section hidden with zero layout footprint while keeping `ExtensionUI` mounted so `ui.invalidate` and `refresh_after`
+  show new items automatically and hide them once ended. Links follow the declarative UI HTTPS-only check.
 - Not yet: continuing the same meeting after a closed tab, Persona attending a web meeting (its role, asking the room),
   and a meeting recorded elsewhere shown on every page.
 
@@ -4990,13 +5000,14 @@ Theme color, extension theme, interface/code fonts and sidebar icon colors are i
 These choices and the default appearance (Match system / Light / Dark, `persona.theme`, `src/views/theme.ts`) are taken by every open tab of the browser at once: the others follow through the `storage` event, and their Settings show the new choice.
 The defaults add nothing to the page (no attribute, no stylesheet), so the default look is pixel-identical to before.
 
-- **Theme color** (`persona.accent`): Default (the web app's own blue), Match avatar (only shown when the current avatar has `colors.accent`), and five fixed color schemes, with values taken from iOS's `ColorSpec`.
+- **Theme color** (`persona.accent`): Default (the web app's own blue), Match avatar (only shown when the current avatar has `colors.accent`), and the fixed color schemes.
   Once chosen, it adds `data-accent` to `<html>` and inserts a `<style id="persona-accent">` that overrides only four tokens: `--accent`, `--accent-ink`, `--accent-tint`, and `--user-bubble`.
   The accent must be ≥ 3:1 against every page background and the text color ≥ 4.5:1; if not, it is pushed toward black (light) or white (dark) until it is, using the same function as extension themes (`meetContrast`). Coral orange in light mode ends up a touch darker because of this.
   System blue and Lark blue use iOS's light bubbles. The others are white text on colored bubbles on iOS, but the web bubbles have dark text, so they use a light tint derived from the accent instead.
   Match avatar: whenever `Persona.tsx` gets the avatar list or the avatar changes, it records the current avatar's main color in `persona.accent.persona`, and on page open the recorded value is used directly without waiting for the hub. An avatar with no colors is the same as Default.
   A legacy color-only extension theme writes its palette on `<html>` and takes precedence over Theme color. The
   hint below Theme color names the active palette.
+- **Reply highlighting** (`persona.reply-highlight`): Off by default; Auto colors assistant Markdown independently of `persona.accent` and follows light/dark appearance. The Codex-derived roles are H1, H2, the common H3–H6 heading fallback, all bold spans, inline code, ordinary links, list markers and quotes; colors are adjusted to meet the 4.5:1 small-text floor on built-in tones. The setting adds `data-reply-highlight="auto"` to `<html>`, has a before/after preview and Settings search entry, and syncs across tabs. Work details, code blocks, file/entity links, links containing code, quoted code/links and embedded cards keep their own styles; user bubbles and reply timing are unchanged. Extension content and legacy color themes take precedence, and Safe UI does not activate the colors. The earlier draft value `persona.accent=reply-highlight` migrates to Auto and clears that invalid accent only when `persona.reply-highlight` is absent; an explicit Off is never reopened by migration.
 - **Extension theme** (`persona.extension-theme`): Use **Settings › Appearance** to choose
   a theme for message content or a legacy color-only palette. **Default** clears the choice. Web loads a content
   theme and its styles on demand. Message content follows its own light and dark text and surface pairs, while

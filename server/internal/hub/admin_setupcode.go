@@ -29,20 +29,10 @@ func (h *Hub) setupCodeLive() bool { return h.adminCore().SetupCodeLive() }
 
 func (h *Hub) setupCodeRequired(r *http.Request) bool { return h.adminCore().SetupCodeRequired(r) }
 
-func (h *Hub) logSetupCode(code string, expires time.Time) {
-	h.adminCore().LogSetupCode(code, expires)
-}
-
 func (h *Hub) adminStartup(ctx context.Context) {
 	store, ok := h.adminDB()
 	if !ok {
 		return
 	}
 	h.adminCore().Startup(ctx, store)
-}
-
-// setupCodeRoute keeps the exact route literal in the root package for the route ownership guard; the handler is
-// the component's.
-func (h *Hub) setupCodeRoute(open *http.ServeMux) {
-	open.HandleFunc("POST /api/v1/admin/setup-code", h.adminCore().HandleSetupCode)
 }

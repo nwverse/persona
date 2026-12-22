@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -38,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/hub/transcripttext"
+	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/hubhealth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -92,7 +95,7 @@ func (h *Hub) routes() http.Handler {
 	local := h.plaintextLoopbackOnly(h.linkTunnelDispatcher(jsonRouteErrors(mux)))
 	shared := h.artifactsDispatcher(h.sharingDispatcher(local))
 	root := h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(shared)))
-	tunnelBase := idleBodies(root)
+	tunnelBase := hubedge.IdleBodies(root)
 	h.setTunnelBaseHandler(tunnelBase)
 	return root
 }
@@ -109,7 +112,15 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 			routes(api)
 		}
 	}
-	register(h.changelogRoutes, h.recoveryRoutes, h.machineRoutes, h.machineSSHRoutes, h.machineTrustRoutes, h.machineRenameRoutes, h.machineRemoveRoutes)
+	httpauth.RegisterRecoveryRoutes(api, httpauth.RecoveryDeps{
+		Service: h.recoveryForRequest,
+		Principal: func(r *http.Request) (string, bool) {
+			who := principalOf(r.Context())
+			return who.ID, who.Role == roleFull
+		},
+		Logf: h.logf,
+	})
+	register(h.changelogRoutes, h.machineRoutes, h.machineSSHRoutes, h.machineTrustRoutes, h.machineRenameRoutes, h.machineRemoveRoutes)
 	register(h.deviceRoutesRelayed, h.sharingRoutes, h.sharingSiteRoutes, h.reviewOwnerRoutes, h.artifactRoutes, h.fileRoutes, h.machineFileRoutes, h.gitRoutes)
 	register(h.agentSettingsRoutes, h.sessionRoutes, h.paneRoutes, h.nodeDoctorRoutes)
 	register(h.machineProcRoutes, h.machineToolchainRoutes, h.machineServicesRoutes,
@@ -694,14 +705,11 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	}
 	userInputs := q.Get("user_inputs") == "1"
 	metaOnly := q.Get("meta_only") == "1"
-	highlights := q.Get("highlights") == "1"
-	if userInputs {
-		params["user_inputs"] = true // the index carries positions and bounded excerpts
-		if metaOnly {
-			params["meta_only"] = true
-		}
-		if highlights {
-			params["highlights"] = true
+	if userInputs { // the index carries positions and bounded excerpts
+		for _, key := range [...]string{"user_inputs", "meta_only", "highlights"} {
+			if q.Get(key) == "1" {
+				params[key] = true
+			}
 		}
 	}
 	// An omitted or empty paging parameter differs from sequence zero on older runtimes.
@@ -716,10 +724,13 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if q.Has("after_seq") { // what came after the app's newest item (background sync); has_more is meaningless here
 		params["after_seq"] = atoi(q.Get("after_seq"))
 	}
-	for _, key := range [...]string{"lazy_images", "fold_work", "fold_background"} {
+	for _, key := range [...]string{"lazy_images", "fold_work", "fold_background", "timeline_meta"} {
 		if q.Get(key) == "1" {
 			params[key] = true
 		}
+	}
+	if classes := q.Get("fold_classes"); classes != "" {
+		params["fold_classes"] = classes
 	}
 	if q.Has("through_seq") { // opening a fold: its lines, from_seq through through_seq
 		params["from_seq"], params["through_seq"] = atoi(q.Get("from_seq")), atoi(q.Get("through_seq"))
@@ -1431,7 +1442,8 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	if requirePoolLauncher {
 		params["require_launcher"] = true
 	}
-	note, results, err := h.agentStartParams(ctx, owner, m, p, params, name)
+	start := assistantwire.StartKey(randomHex(8)) // this start, to its manager: from its params to its end and to-do link
+	note, results, err := h.agentStartParams(ctx, owner, m, p, params, name, start)
 	delete(params, "tier")
 	delete(params, "capability")
 	cancel()
@@ -1529,7 +1541,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	}
 	err = m.call(ctx, method, params, &res)
 	model, _ := params["model"].(string)
-	report := assistantwire.StartEnded{MachineID: m.cfg.ID, SessionID: p.ResumeSessionID, Launcher: resolvedLauncher, OK: err == nil}
+	report := assistantwire.StartEnded{MachineID: m.cfg.ID, SessionID: p.ResumeSessionID, Launcher: resolvedLauncher, OK: err == nil, Start: start}
 	if results != nil {
 		report.Result = &assistantwire.AgentStartResult{
 			ID: assistantwire.AgentStartResultID(randomHex(16)), SessionID: wireids.SessionID(res.Session.SessionID),
@@ -1651,7 +1663,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		// The manager links it (a session without a title is named from its prompt) and says the todo's title.
 		linked, err := h.asst().TodoLink(ctx, assistantwire.TodoLinkParams{TodoID: p.TodoID, MachineID: m.cfg.ID,
 			SessionID: res.Session.SessionID, Title: res.Session.Title, Cwd: res.Session.Cwd, Agent: res.Session.Agent, Prompt: nameFrom,
-			Started: p.ResumeSessionID == ""}) // a new session has no turn before its link (#34163)
+			Started: p.ResumeSessionID == "", Start: start}) // a new session has no turn before its link (#34163)
 		if err != nil {
 			h.logf("startSession: link todo %s for %s/%s failed: %v", p.TodoID, m.cfg.ID, res.Session.SessionID, err)
 		} else {
@@ -2395,7 +2407,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	c.out = make(chan []byte, 512)
 	c.bootstrap = &socketBootstrap{batches: make(chan [][]byte, 2)}
 	c.traffic = h.requestTrafficAttribution(r, who)
-	c.startSocketTraffic()
+	c.startSocketTraffic(strings.Contains(upgrade.Header().Get("Sec-WebSocket-Extensions"), "permessage-deflate"))
 	c.uiConnection = randomHex(24)
 	c.uiRequests = make(chan struct{}, 8)
 	c.uiManagers = map[string]bool{}
@@ -2841,4 +2853,144 @@ type itemSpan struct {
 	ToSeq          *int   `json:"to_seq,omitempty"`
 	ClearFloorSeq  *int   `json:"clear_floor_seq,omitempty"`
 	CommittedToSeq *int   `json:"committed_to_seq,omitempty"`
+}
+
+// The outward write gate of the messaging routes: what goes out to other people through a messaging source (a message,
+// a reply, an attachment, a reaction, a pin, a document comment, a message action) is the user's own hand. The apps
+// send them with their own device credential, and an agent's write goes through its connector gate, which asks the
+// user on the phone (connector.Confirm, node/larkgate.go) before it runs. Neither comes here with anything else, so a
+// write under /api/v1/messaging/<source>/ or the old /api/v1/lark/ is refused to every credential that is not a
+// signed-in device of the user's: the hub's own token (on loopback too: any process that read hub.json has it), an
+// extension's token whatever its scopes, a pairing code not yet traded, and any other role.
+
+// codeMessagingWriteNeedsDevice is the 403 such a write gets.
+const codeMessagingWriteNeedsDevice = "messaging_write_needs_device"
+
+// errMessagingWriteNeedsDevice is what the 403 says.
+var errMessagingWriteNeedsDevice = errors.New("sending through a messaging source needs one of your own signed-in devices; agents send through their connector, which you confirm on the phone")
+
+// messagingOutwardWrite says whether a request is a write under a messaging source or the old Lark API. Every method
+// other than GET, HEAD and OPTIONS is one: the routes are the extension's, and a write it adds later is gated from the
+// start instead of open until someone lists it.
+func messagingOutwardWrite(method, p string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	// The path as the mux will route it: "//", "." and ".." do not take a write past the gate.
+	if p = path.Clean("/" + p); p == "/api/v1/messaging" {
+		return false // the list of sources; nothing to write there
+	}
+	return strings.HasPrefix(p, "/api/v1/messaging/") || p == "/api/v1/lark" || strings.HasPrefix(p, "/api/v1/lark/")
+}
+
+// userDeviceWrite says whether p is one of the user's own signed-in devices with a full credential: a device token the
+// store holds, never the hub's token, a pairing code, an extension's token or a scoped, read-only or answer-only one.
+func userDeviceWrite(p principal) bool {
+	return p.registeredDevice && p.Role == roleFull && p.ID != "" && p.PairHash == "" && p.Extension == ""
+}
+
+// refuseMessagingWrite answers 403 when r is an outward messaging write p may not make, and says whether it did.
+func refuseMessagingWrite(w http.ResponseWriter, r *http.Request, p principal) bool {
+	if !messagingOutwardWrite(r.Method, r.URL.Path) || userDeviceWrite(p) {
+		return false
+	}
+	writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)
+	return true
+}
+
+// An authenticated URL supplies the entire declaration, even when a legacy signature carries none.
+func (h *Hub) admitClient(w http.ResponseWriter, r *http.Request, who principal) *http.Request {
+	var client requestClient
+	if signed := who.signed; signed != nil {
+		client.ClientProtocol, client.MinHubProtocol, client.Build = signed.ClientProtocol, signed.MinHubProtocol, signed.Build
+		if signed.Web {
+			client.Platform = "web"
+		}
+	} else {
+		client = declaredClient(r)
+	}
+	ctx := context.WithValue(r.Context(), principalKey{}, who)
+	r = r.WithContext(context.WithValue(ctx, requestClientKey{}, client))
+	switch who.Role {
+	case roleLink, roleLinkPair, rolePeer, rolePeerPair, roleExtension:
+		return r
+	}
+	if h.stopping.Load() || h.quiesce.switching.Load() {
+		if h.recoveryRequest(r) {
+			return r
+		}
+		writeErr(w, http.StatusServiceUnavailable, i18n.Err("hub-selfupdate.err_restarting"))
+		return nil
+	}
+	if r.URL.Path != "/api/v1/ws" { // the app's events show what the hub has at once; its requests need the manager
+		h.slot.AwaitManager(r.Context()) // a slot that just started: its built-in manager is not on the bus yet
+	}
+	code, err := client.incompatibility(proto.MinAppBuild, proto.MinClientProtocol)
+	if err == nil || h.recoveryRequest(r) || h.scopedDeviceRoute(r) == assistantwire.ScopeA2A {
+		return r
+	}
+	if allow, selfList := h.recoveryAdmitted(r, who, code); allow {
+		if selfList {
+			r = r.WithContext(compat.WithRecoverySelfList(r.Context()))
+		}
+		return r
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodGet && r.URL.Path == "/api/v1/ws" {
+		h.rejectClientWS(w, r, code, err)
+	} else {
+		apierr.WriteProtocolConflict(w, code, err)
+	}
+	return nil
+}
+
+// recoveryAdmitted applies the code-aware part of the recovery whitelist: hub_too_old opens the
+// update lifecycle, and both rejection codes let a device reach its own credential.
+func (h *Hub) recoveryAdmitted(r *http.Request, who principal, code string) (allow, selfList bool) {
+	if h.apiMux == nil {
+		return false, false
+	}
+	_, pattern := h.apiMux.Handler(r)
+	id := r.PathValue("id") // populated when admission runs inside a routed handler (tests/voice)
+	if id == "" {
+		id = compat.SelfTokenID(r.URL.Path)
+	}
+	return compat.RecoveryAdmit(code, pattern, id, who.ID)
+}
+
+func (h *Hub) recoveryRequest(r *http.Request) bool {
+	if r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/browser-login/approve" {
+		return true
+	}
+	if h.apiMux == nil {
+		return false
+	}
+	_, pattern := h.apiMux.Handler(r)
+	return compat.IsStaticRecoveryPattern(pattern)
+}
+
+func (h *Hub) rejectClientWS(w http.ResponseWriter, r *http.Request, code string, reason error) {
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, Subprotocols: []string{wsAuthSubprotocol}})
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if wsjson.Write(ctx, conn, compat.ProtocolRejectionHello(h.version, h.build.Number)) == nil {
+		_ = wsjson.Write(ctx, conn, compat.ProtocolRejectionError(code, i18n.Localize(reason, h.requestLang(r))))
+	}
+	_ = conn.Close(websocket.StatusPolicyViolation, code)
+}
+
+// rejectClientHello closes a live socket whose client_hello declared a protocol below the floor
+// after the handshake had already passed. The error frame matches the handshake rejection shape.
+func (h *Hub) rejectClientHello(c *client, code string, reason error) {
+	c.frameMu.Lock() // writeWS waits, then finds the socket closed: no queued frame comes between the error and the close
+	defer c.frameMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = wsjson.Write(ctx, c.conn, compat.ProtocolRejectionError(code, i18n.Localize(reason, c.lang())))
+	_ = c.conn.Close(websocket.StatusPolicyViolation, code)
 }
