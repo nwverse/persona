@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -1526,8 +1527,7 @@ func (s *Service) setNotes(ctx context.Context, v json.RawMessage) (*ownChange, 
 }
 
 func sidebarDerivedNavSetting(s *Service, actions []string) ownSetting {
-	base := s.offByDefaultBoolSetting("assistant.sidebar_derived_nav", "assistant-settings_tool.change_sidebar_derived_nav", actions,
-		func(v *Settings) **bool { return &v.SidebarDerivedNav })
+	base := boolSettingWith(s, "assistant.sidebar_derived_nav", "assistant-settings_tool.change_sidebar_derived_nav", actions, func(ctx context.Context) bool { return s.settings(ctx).on(featurechannel.FeatureSidebarDerivedNav()) }, func(v *Settings) **bool { return &v.SidebarDerivedNav })
 	origSet := base.set
 	base.set = func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 		ch, err := origSet(ctx, raw)
@@ -1721,10 +1721,10 @@ func (s *Service) setExtensionInstructionsMode(ctx context.Context, raw json.Raw
 }
 
 func (s *Service) offByDefaultBoolSetting(key, changeKey string, actions []string, field func(*Settings) **bool) ownSetting {
-	current := func(ctx context.Context) bool {
-		v := s.settings(ctx)
-		return autonomy.BoolSetting(v.OrchestrationPolicy, key, *field(&v))
-	}
+	return boolSettingWith(s, key, changeKey, actions, func(ctx context.Context) bool { v := s.settings(ctx); return autonomy.BoolSetting(v.OrchestrationPolicy, key, *field(&v)) }, field)
+}
+
+func boolSettingWith(s *Service, key, changeKey string, actions []string, current func(context.Context) bool, field func(*Settings) **bool) ownSetting {
 	return ownSetting{
 		Setting: dispatchcatalog.ManagerEntry(key, actions),
 		get:     func(ctx context.Context) (string, error) { return fmt.Sprint(current(ctx)), nil },
@@ -1732,9 +1732,7 @@ func (s *Service) offByDefaultBoolSetting(key, changeKey string, actions []strin
 			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 				return nil, errors.New("value must be true or false")
 			}
-			return s.setBoolSetting(ctx, raw, current, key+" is unchanged", func(l i18n.Lang, before, after string) string {
-				return i18n.T(l, changeKey, i18n.Args{"before": before, "after": after})
-			}, field, key+" is %v.")
+			return s.setBoolSetting(ctx, raw, current, key+" is unchanged", func(l i18n.Lang, before, after string) string { return i18n.T(l, changeKey, i18n.Args{"before": before, "after": after}) }, field, key+" is %v.")
 		},
 	}
 }
