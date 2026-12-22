@@ -408,7 +408,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	// A self-planning constraint applies only while a policy rule asks for it on this try.
 	t.planFirst = false
-	params := map[string]any{"model_source": planModelSource(*t), "launcher": t.Launcher, "model": t.Model, "effort": t.Effort, "speed": t.Speed, "tier": t.Tier}
+	params := map[string]any{"model_source": models.PlanModelSource(t.TodoID, t.Schedule), "launcher": t.Launcher, "model": t.Model, "effort": t.Effort, "speed": t.Speed, "tier": t.Tier}
 	if len(t.ModelAliases) != 0 {
 		params["model_aliases"] = t.ModelAliases
 	}
@@ -625,7 +625,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if err := s.checkRequestStart(ctx, *t); err != nil {
 		return "", "", err
 	}
-	if err := permconfirm.ValidateTaskPermissionStart(t.PermissionConfirmation, t.Readonly, t.Permission, t.Capability, m.ID, m.Engine, permissionWorkspace(*t), t.backendHost(), resolved, fit); err != nil {
+	confirmation, err := t.launchConfirmation()
+	if err != nil {
+		return "", "", err
+	}
+	if err := permconfirm.ValidateTaskPermissionStart(confirmation, t.Readonly, t.Permission, t.Capability, m.ID, m.Engine, permissionWorkspace(*t), t.backendHost(), resolved, fit); err != nil {
 		return "", "", err
 	}
 	if t.ExecutionDecisionID != "" {
@@ -918,7 +922,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		params["permission_mode"] = mode
 	} // else none, plan included: a read-only task's first message carries the constraint (above)
-	if err := permconfirm.CheckLaunchParams(t.ExecutionDecisionID, t.PermissionConfirmation, sourceCwd, t.Permission, params); err != nil {
+	confirmation, err = t.launchConfirmation()
+	if err != nil {
+		return "", "", err
+	}
+	if err := permconfirm.CheckLaunchParams(t.ExecutionDecisionID, confirmation, sourceCwd, t.Permission, params); err != nil {
 		return "", "", err
 	}
 	if t.Ultracode != nil && *t.Ultracode {

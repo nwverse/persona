@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
+	"github.com/nwverse/persona/server/internal/pgdocker"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -369,7 +370,7 @@ func (e *setupEnv) restartStaleBuiltinManager(ctx context.Context, cfg *Config, 
 		out, err = e.run(ctx, nil, "systemctl", "--user", "restart", activeName)
 	}
 	if err != nil {
-		if line := setupFirstLine(string(out)); line != "" {
+		if line := pgdocker.FirstLine(string(out)); line != "" {
 			return false, errors.New(line)
 		}
 		return false, err
@@ -471,7 +472,7 @@ func builtinCode(ctx context.Context, cfg *Config) (string, time.Time, error) {
 	if cfg.DatabaseURL == "" {
 		return "", time.Time{}, errors.New("hub.json has no database_url")
 	}
-	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet)
+	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet, db.WithMaxConns(1))
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -485,7 +486,7 @@ func voidBuiltinCode(ctx context.Context, cfg *Config, code string) error {
 	if cfg.DatabaseURL == "" || code == "" {
 		return nil
 	}
-	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet)
+	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet, db.WithMaxConns(1))
 	if err != nil {
 		return err
 	}

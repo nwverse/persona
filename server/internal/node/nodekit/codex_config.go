@@ -64,7 +64,7 @@ func CodexAssistantConfig(config map[string]any, servers []string, binary string
 		// before the node sees an approval request. Grant only named
 		// direct operations on the scoped, built-in server.
 		serverEnv := env
-		if routine != "" && server == "persona" {
+		if routine != "" && compat.IsMCPServer(server) {
 			serverEnv = make(map[string]string, len(env)+1)
 			maps.Copy(serverEnv, env)
 			serverEnv[assistantwire.CodexReadonlyRoutineEnv] = "1"
@@ -74,7 +74,7 @@ func CodexAssistantConfig(config map[string]any, servers []string, binary string
 		}
 		config[prefix+"env"] = serverEnv
 		config[prefix+"tool_timeout_sec"] = timeout
-		config[prefix+"startup_timeout_sec"] = 30
+		config[prefix+"startup_timeout_sec"] = 60
 	}
 	return config
 }

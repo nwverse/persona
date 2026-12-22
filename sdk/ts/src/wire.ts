@@ -189,6 +189,11 @@ export interface UpgradeSpec {
    * snapshot.
    */
   health_check?: boolean;
+  /**
+   * Declares a persistent writer whose package replacement needs a fresh drain receipt bound to the running instance
+   * and manifest revision. Storage, connector, channel and node declarations imply the same requirement.
+   */
+  writer_drain?: boolean;
 }
 
 export interface Dependency {
@@ -8213,6 +8218,8 @@ export interface ConnectorKBItem {
   title: string;
   url?: string;
   at?: string;
+  /** When an event or meeting ended, when known. */
+  end_at?: string;
   /** Where it came from (a chat id, calendar…). */
   where?: string;
   projects?: string[];
@@ -9098,6 +9105,20 @@ export interface KBEntry {
    * absent on other kinds, before a match and from an older hub.
    */
   meeting_id?: string;
+  /** When an event or recording started, when known. */
+  start_at?: string;
+  /** When an event or recording ended, when known. */
+  end_at?: string;
+  /** A recording's length in seconds, when known. */
+  duration?: number;
+  /** A validated http(s) link for an event list entry; unsafe schemes are omitted. */
+  url?: string;
+  /** An event's location or calendar origin, when known. */
+  where?: string;
+  /** The calendar event or imported meeting a recording matched. */
+  meeting_ref?: KBEntryRef;
+  /** A recording's minutes lifecycle; absent when not applicable. */
+  minutes_state?: KBMinutesState;
   /**
    * A recording whose stored state is in flight (an upload not complete, minutes or a day recap pending, a hub
    * transcription not final) while nothing can settle it: module_off when the recording module is off. Derived when
@@ -9108,6 +9129,45 @@ export interface KBEntry {
   project_mode?: string;
   freshness?: KBProjectFreshness;
   sources?: KBProjectSource[];
+}
+
+/**
+ * A referenced knowledge-base entity's kind.
+ */
+export type KBEntryRefKind = "events" | "meetings" | "recordings";
+export const KBENTRY_REF_KINDS: readonly KBEntryRefKind[] = ["events", "meetings", "recordings"];
+
+/** A KBEntryRefKind this app does not know, kept as it came. */
+export interface UnknownKBEntryRefKind {
+  unknown: string;
+}
+
+/** A raw KBEntryRefKind: one this app knows, or UnknownKBEntryRefKind with the raw value. */
+export function parseKBEntryRefKind(raw: string): KBEntryRefKind | UnknownKBEntryRefKind {
+  const known = KBENTRY_REF_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBEntryRefKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A referenced knowledge-base entity's identifier.
+ */
+export type KBEntryRefID = string & { readonly __brand: "KBEntryRefID" };
+/** A KBEntryRefID from its raw string. */
+export function kBEntryRefID(raw: string): KBEntryRefID {
+  return raw as KBEntryRefID;
+}
+
+/**
+ * A reference from one list entry to another knowledge-base entity.
+ */
+export interface KBEntryRef {
+  kind: KBEntryRefKind;
+  id: KBEntryRefID;
+  name?: string;
 }
 
 /**
@@ -12201,12 +12261,70 @@ export function deviceRelayCredentialID(raw: string): DeviceRelayCredentialID {
 }
 
 /**
+ * Hub-authenticated manager identity derived from the live bus session.
+ */
+export type DeviceRelayManagerID = string & { readonly __brand: "DeviceRelayManagerID" };
+/** A DeviceRelayManagerID from its raw string. */
+export function deviceRelayManagerID(raw: string): DeviceRelayManagerID {
+  return raw as DeviceRelayManagerID;
+}
+
+/**
+ * Anonymous per-installation pseudonym derived by the manager from its stable storage identity and install
+ * generation.
+ */
+export type DeviceRelayInstallationID = string & { readonly __brand: "DeviceRelayInstallationID" };
+/** A DeviceRelayInstallationID from its raw string. */
+export function deviceRelayInstallationID(raw: string): DeviceRelayInstallationID {
+  return raw as DeviceRelayInstallationID;
+}
+
+/**
  * Identifier of one targeted device relay call.
  */
 export type DeviceRelayCallID = string & { readonly __brand: "DeviceRelayCallID" };
 /** A DeviceRelayCallID from its raw string. */
 export function deviceRelayCallID(raw: string): DeviceRelayCallID {
   return raw as DeviceRelayCallID;
+}
+
+/**
+ * Request one host-verified installation origin binding for a call or cancel. Presence requires the target device to
+ * support the named binding version; the extension cannot supply or override any identity claim.
+ */
+export interface DeviceRelayOriginRequest {
+  version: number;
+}
+
+/**
+ * Origin-binding versions and policy advertised by a device channel. required=true means every call on this channel
+ * must carry a verified binding. Device registration uses the same object; it is reported through
+ * device.relay.devices.
+ */
+export interface DeviceRelayOriginSupport {
+  version: number;
+  required?: boolean;
+}
+
+/**
+ * Host-issued, non-self-reported origin of one targeted relay operation. The manager derives installation_id and
+ * installation_generation from the authenticated running installation and signs the claims for the hub; the hub
+ * verifies the manager, extension, expiry, channel, device, operation and exact grant before forwarding a fresh
+ * binding to the device. It never contains the extension's public name or business payload.
+ */
+export interface DeviceRelayOriginBinding {
+  version: number;
+  manager_id: DeviceRelayManagerID;
+  installation_id: DeviceRelayInstallationID;
+  /** Installation epoch in microseconds: unchanged by upgrades, new after uninstall and reinstall. */
+  installation_generation: number;
+  channel: string;
+  device_id: DeviceRelayDeviceID;
+  operation: string;
+  /** The exact named grant device.relay:<channel> checked by the manager. */
+  scope: string;
+  issued_at: string;
+  expires_at: string;
 }
 
 /**
@@ -12248,6 +12366,7 @@ export interface DeviceRelayDevice {
   primary: boolean;
   channel: string;
   protocol_version: number;
+  origin_binding?: DeviceRelayOriginSupport;
   meta?: DeviceRelayMeta;
   connected_since?: string;
   last_seen?: string;
@@ -12266,6 +12385,7 @@ export interface DeviceRelayCallParams {
   channel: string;
   call_id?: DeviceRelayCallID;
   timeout_ms?: number;
+  origin_binding?: DeviceRelayOriginRequest;
   payload?: DeviceRelayPayload;
 }
 
@@ -12293,6 +12413,7 @@ export interface DeviceRelayCancelParams {
   device_id: DeviceRelayDeviceID;
   channel: string;
   call_id: DeviceRelayCallID;
+  origin_binding?: DeviceRelayOriginRequest;
   reason?: string;
 }
 

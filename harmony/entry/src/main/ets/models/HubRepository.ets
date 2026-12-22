@@ -20,9 +20,10 @@ import type { PersonalTodoRequest } from '../core/PersonalTodos';
 import type { CallFirstStartOptions } from '../core/StarterCallCoordinator';
 import {
   domainDetailRow,
-  domainListRows,
   legacyPathForTaskPath,
   mayRetryLegacyPrefix,
+  PERSONAL_ITEMS_PREFIX,
+  readAllCursorPages,
   taskRowToWide,
   type RouteAbsenceEvidence
 } from './TaskRouteCompat';
@@ -33,6 +34,36 @@ const HUB_SWITCH_SEND_WAIT_MS: number = 510000;
 const SECOND_OPINION_TIMEOUT_MS: number = 120000;
 
 export function segment(value: string): string { return encodeURIComponent(value); }
+
+/** Adapt a personal module item to the wide to-do vocabulary the ResourceRow consumers read. */
+function personalItemRowWide(item: Record<string, Object>, manager: string): Record<string, Object> {
+  const out: Record<string, Object> = {};
+  for (const key of Object.keys(item)) {
+    if (key !== '__proto__') out[key] = item[key];
+  }
+  if (!Wire.text(out, 'manager')) out['manager'] = manager;
+  if (!Wire.text(out, 'item_type')) out['item_type'] = 'personal';
+  if (!Wire.text(out, 'status')) out['status'] = Wire.bool(out, 'done_at') ? 'done' : 'open';
+  return out;
+}
+
+/** Fill empty fields of a Core row from a same-id personal row without overwriting Core values. */
+function mergeDirectoryRichRow(base: Record<string, Object>, incoming: Record<string, Object>): Record<string, Object> {
+  const out: Record<string, Object> = {};
+  for (const key of Object.keys(base)) {
+    if (key !== '__proto__') out[key] = base[key];
+  }
+  for (const key of Object.keys(incoming)) {
+    if (key === '__proto__') continue;
+    const value = incoming[key];
+    if (value === undefined || value === null || value === '') continue;
+    const current = out[key];
+    if (current === undefined || current === null || current === '' || (Array.isArray(current) && current.length === 0)) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
 
 function publicPlacementPath(view: string): string {
   return '/api/v1/navigation/placements' + (view ? '?view=' + segment(view) : '');
@@ -248,7 +279,8 @@ export class HubRepository {
 
   async call(path: string, method: string = 'GET', body: Record<string, Object> = {}, op: string = '', admit?: () => boolean, completedAsAck: boolean = false,
     acknowledged?: (result: Record<string, Object>) => boolean, emptyRequest: boolean = false,
-    messageRequestBytes?: number, extraHeaders?: Record<string, string>, customTimeout?: number): Promise<Record<string, Object>> {
+    messageRequestBytes?: number, extraHeaders?: Record<string, string>, customTimeout?: number,
+    prepare?: (recordId: string) => Promise<boolean>): Promise<Record<string, Object>> {
     const payload=method==='GET' || emptyRequest && !Object.keys(body).length ? '' : JSON.stringify(body);
     const catalogRead = method === 'GET' && /^\/api\/v1\/machines\/[^/]+\/launchers\/[^/]+\/models(?:\?|$)/.test(path);
     // An earlier transcript page can make the Hub read a long file from the computer; it is prefetched, so waiting is unseen.
@@ -258,6 +290,7 @@ export class HubRepository {
       : method === 'POST' && (path === '/api/v1/sessions' || path.endsWith('/takeover')) ? 110000
       : method === 'POST' && path.endsWith('/fork') ? 100000 : undefined;
     if (method === 'GET' || !this.mutations) {
+      if (prepare) throw new HttpFailure(0, 'request_updated', false);
       if (admit && !admit()) throw new HttpFailure(0, 'request_updated', false);
       let result: Record<string, Object>;
       try {
@@ -282,6 +315,11 @@ export class HubRepository {
     const record = await this.mutations.begin(path, method, payload, op, extraHeaders?.['X-Persona-Manager'] || ''); this.changed();
     let pendingReceipt = false;
     try {
+      if (prepare) {
+        let prepared = false;
+        try { prepared = await prepare(record.id); } catch (_) { prepared = false; }
+        if (!prepared) { await this.mutations.finish(record, 'failed'); throw new HttpFailure(0, 'request_updated', false); }
+      }
       if (admit && !admit()) { await this.mutations.finish(record, 'failed'); throw new HttpFailure(0, 'request_updated', false); }
       const result = Wire.parse(await this.requestWithLegacyTwin(path, method, payload, record.id, messageRequestBytes, timeout, extraHeaders));
       const state = Wire.text(result, 'state');
@@ -453,19 +491,62 @@ export class HubRepository {
   async machines(): Promise<ResourceRow[]> { return this.list('/api/v1/machines', 'machines', 'machine', true); }
   isDefaultManager(): boolean { return !this.defaultOwner || this.owner === this.defaultOwner; }
   /**
-   * Generic resource list for to-dos (#34745 H1): the canonical Core `/tasks` collection is the
-   * primary read. The transport's strict route-absence fallback retries the wide `/todos` ledger
-   * once on an N-1 Hub. Sparse TaskSummary rows are folded to the wide vocabulary so ResourceRow
-   * consumers keep reading status/state consistently. Personal owner items are served by the
-   * dedicated personal module surface (TodoWorkspace/AssistantFeed dual-domain reads).
+   * Generic resource list for to-dos (#34745 H1, #38498 MA P2 #3/#6): the canonical Core `/tasks` collection is
+   * the primary read and all `next_cursor` pages are followed (Core defaults to 50/page). The transport's strict
+   * route-absence fallback retries the wide `/todos` ledger once on an N-1 Hub; that legacy answer is unpaged.
+   * Sparse TaskSummary rows are folded to the wide vocabulary so ResourceRow consumers keep reading status.
+   *
+   * When the caller (or a capability probe wired by the connection layer) advertises the Personal To-dos module,
+   * the owner reminder page is merged by `manager:id` with Core precedence, so a resource created through the
+   * module (saveResource/createTodoFromText) stays visible immediately. A module read failure degrades to the Core
+   * list; a Core failure still throws so callers keep their error path.
    */
   async todos(): Promise<ResourceRow[]> {
-    const result = await this.call('/api/v1/tasks');
-    // The strict N-1 fallback may have answered the wide {todos} envelope; decode either shape.
-    const rows = domainListRows(result).map((row: Record<string, Object>): Record<string, Object> =>
-      Wire.has(result, 'tasks') ? taskRowToWide(row) : row);
-    return this.resourceRows(rows, 'todo', false);
+    const tasksRead = await readAllCursorPages('/api/v1/tasks', (path: string): Promise<Record<string, Object>> =>
+      this.call(path));
+    const coreEnvelopeIsTasks = tasksRead.pages.length > 0 && Wire.has(tasksRead.pages[0], 'tasks');
+    const coreRows = tasksRead.rows.map((row: Record<string, Object>): Record<string, Object> =>
+      coreEnvelopeIsTasks ? taskRowToWide(row) : row);
+    const merged = new Map<string, Record<string, Object>>();
+    const putIfAbsent = (row: Record<string, Object>, personal: boolean): void => {
+      const id = Wire.text(row, 'id').trim();
+      if (!id) return;
+      const manager = Wire.text(row, 'manager', this.owner).trim() || this.owner;
+      const key = manager + ':' + id;
+      const existing = merged.get(key);
+      if (existing) {
+        // Core rows are inserted first and win; a same-id personal row fills only genuinely empty fields.
+        if (personal) merged.set(key, mergeDirectoryRichRow(existing, personalItemRowWide(row, manager)));
+        return;
+      }
+      merged.set(key, personal ? personalItemRowWide(row, manager) : row);
+    };
+    for (const row of coreRows) putIfAbsent(row, false);
+    if (this.personalModuleProbe?.() === true) {
+      try {
+        const personalRead = await readAllCursorPages(PERSONAL_ITEMS_PREFIX, (path: string): Promise<Record<string, Object>> =>
+          this.call(path));
+        const firstPersonal = personalRead.pages[0];
+        if (firstPersonal && Wire.has(firstPersonal, 'items')) {
+          // Canonical module page: stamp the personal classification the module wire omits.
+          for (const row of personalRead.rows) putIfAbsent(row, true);
+        } else if (firstPersonal && Wire.has(firstPersonal, 'todos')) {
+          // The strict absence retry answered the wide {todos} ledger. Those rows already carry their real
+          // item_type (personal reminders are stored item_type=personal); merge them as plain wide rows so
+          // personal-only reminders are added without relabelling Core tasks.
+          for (const row of personalRead.rows) putIfAbsent(row, false);
+        }
+      } catch (_) {
+        // The module is optional: a 403/500/network failure must not hide the Core list. Route absence is already
+        // retried once by the transport; any residual failure degrades to Core rows only.
+      }
+    }
+    return this.resourceRows(Array.from(merged.values()), 'todo', false);
   }
+
+  /** Optional authoritative capability probe (hello features + roster module_features), wired by the connection layer. */
+  private personalModuleProbe: (() => boolean) | undefined;
+  setPersonalModuleProbe(probe: (() => boolean) | undefined): void { this.personalModuleProbe = probe; }
   async inbox(): Promise<ResourceRow[]> { return this.list('/api/v1/inbox?sources=all', 'items', 'inbox', true); }
   async knowledge(kind: string = 'projects', query: string = ''): Promise<ResourceRow[]> {
     if (!['projects', 'chats', 'people', 'docs', 'meetings', 'events', 'recordings'].includes(kind)) throw new Error('unsupported');
@@ -597,7 +678,8 @@ export class HubRepository {
     return this.call(path, 'GET', {}, '', admit);
   }
   async send(row: ResourceRow, text: string, op: string, context: string, images: Object[] = [], admit?: () => boolean, messageRequestBytes?: number,
-    editGroupId: string = '', reuseImagesFromItemId: string = '', clearDraft: string = '', applySwitch: boolean = false, steer?: boolean): Promise<Record<string, Object>> {
+    editGroupId: string = '', reuseImagesFromItemId: string = '', clearDraft: string = '', applySwitch: boolean = false, steer?: boolean,
+    prepare?: (recordId: string) => Promise<boolean>): Promise<Record<string, Object>> {
     const sid = row.session || row.id;
     if (sid.includes('@') || Wire.bool(row.data(), 'is_subagent') || Wire.text(row.data(), 'source_kind') === 'subagent_transcript') {
       throw new HttpFailure(409, 'subagent_read_only');
@@ -609,7 +691,7 @@ export class HubRepository {
     if (clearDraft) body['clear_draft'] = clearDraft;
     if (applySwitch) body['apply_switch'] = true;
     if (typeof steer === 'boolean') body['steer'] = steer;
-    return this.call('/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid) + '/messages', 'POST', body, op, admit, true, undefined, false, messageRequestBytes, undefined, applySwitch ? HUB_SWITCH_SEND_WAIT_MS : undefined);
+    return this.call('/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid) + '/messages', 'POST', body, op, admit, true, undefined, false, messageRequestBytes, undefined, applySwitch ? HUB_SWITCH_SEND_WAIT_MS : undefined, prepare);
   }
   async gitReview(machine: string, cwd: string, paths: readonly string[] = [], admit?: () => boolean): Promise<Record<string, Object>> {
     const query: string[] = ['cwd=' + segment(cwd)];

@@ -3,7 +3,6 @@ package daemonalert_test
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -12,11 +11,10 @@ import (
 // capability, the owner-only node route accepts the method, and the relay delivery path marks cooldown without the
 // report-turn push list. It also keeps the feature off the external HTTP route table.
 func TestLocalWiringContract(t *testing.T) {
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
+	dir, err := os.Getwd()
+	if err != nil {
 		t.Fatal("cannot locate test source")
 	}
-	dir := filepath.Dir(thisFile)
 	read := func(rel string) string {
 		t.Helper()
 		raw, err := os.ReadFile(filepath.Join(dir, rel))
@@ -31,10 +29,11 @@ func TestLocalWiringContract(t *testing.T) {
 	if routes := read("../../../node/local_routes.go"); !strings.Contains(routes, `"conversation.daemon_alert"`) {
 		t.Fatal("node.sock owner route does not accept conversation.daemon_alert")
 	}
-	if conversations := read("../../conversations.go"); !strings.Contains(conversations, "assistantwire.DaemonAlertTool}") {
-		t.Fatal("daemon alerts are not in the non-report notice source list")
-	} else if !strings.Contains(conversations, "s.relays.daemonAlerts.MarkDelivered") {
+	if conversations := read("../../conversations.go"); !strings.Contains(conversations, "s.relays.daemonAlerts.MarkDelivered") {
 		t.Fatal("relay delivery does not record the daemon-alert cooldown")
+	}
+	if relayPolicy := read("../../supervisequeue/relay_policy.go"); !strings.Contains(relayPolicy, "case assistantwire.DaemonAlertTool:") {
+		t.Fatal("daemon alerts are not classified as untrusted extension-sourced messages")
 	}
 
 	wireDir := filepath.Join(dir, "..", "..", "..", "assistantwire")

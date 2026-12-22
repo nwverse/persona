@@ -13,14 +13,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/sessionexec"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -793,6 +794,8 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				return nil, echoUnconfirmed(), true
 			}
 		}
+		explicit := opts.CompactIfFull && opts.RequireIdleCompact && h.agent() == agyAgent && !n.runtimeAssistant(p.SessionID)
+		var compactGeneration string
 		var said json.RawMessage // what the runtime answered: it may say the message only queued behind the turn
 		syntheticSegment := isSyntheticSegmentMsgID(opts.ClientMsgID)
 		sendCloseGen := h.closeGenOf(p.SessionID)
@@ -807,6 +810,9 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			defer release()
 			sendFn := func() error {
 				if h.closeGenOf(p.SessionID) != sendCloseGen {
+					if explicit {
+						return agyCompactFailed(ctx, "the session closed before delivery")
+					}
 					return refusal("cancelled", "session was closed before send", nil)
 				}
 				if orch != nil {
@@ -823,7 +829,13 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				if err := n.a2aSendReady(ctx, p.SessionID); err != nil {
 					return err
 				}
-				if h.agent() == agyAgent {
+				if explicit {
+					var err error
+					compactGeneration, err = n.compactIdleAgyTask(ctx, h, p.SessionID, expectGen, sendCloseGen)
+					if err != nil {
+						return err
+					}
+				} else if h.agent() == agyAgent {
 					if err := n.agyIdleCompactBeforeInput(ctx, h, p.SessionID, p.Text, p.Images, false, true); err != nil {
 						return err
 					}
@@ -882,7 +894,19 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					return err
 				}
 				if h.closeGenOf(p.SessionID) != sendCloseGen {
+					if explicit {
+						return agyCompactFailed(ctx, "the session closed before delivery")
+					}
 					return refusal("cancelled", "session was closed before send", nil)
+				}
+				if explicit {
+					if ctx.Err() != nil || checkLive() != nil {
+						return agyCompactFailed(ctx, "the session changed before delivery")
+					}
+					input["require_idle"] = true
+					if compactGeneration != "" {
+						input["require_compaction_generation"] = compactGeneration
+					}
 				}
 				sentAt := time.Now()
 				n.ttft.armOwned(scopeKey, h.serial, expectGen, sentAt, "")
@@ -932,8 +956,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			return n.sendWithEchoKeyOwned(scopeKey, h.serial, expectGen, p.SessionID, opts.ClientMsgID, p.Text, len(p.Images), after, p.MessageSource, retry, sendFn)
 		})
 		if rpcCode(err) == runtimeHandover && ctx.Value(handingOver{}) == nil {
+			if explicit {
+				return nil, agyCompactFailed(ctx, "the local worker no longer owns the session"), true
+			}
 			res, err := n.handOver(ctx, h, p.SessionID, params)
 			return res, err, true
+		}
+		if err == nil && compactGeneration != "" && !runtimeAnswerFlag(said, "queued") {
+			return map[string]any{"ok": true, "compacted": true}, nil, true
 		}
 		return withFlag(okResult(err), said, "queued"), err, true
 	case "session.interrupt":
@@ -1063,7 +1093,23 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			w, sum := n.agySwarmInfoFor(n.agyRootForRuntime(h, conv), conv)
 			workers, hasWorkers, summary = w, len(w) > 0, sum
 		}
-		return runtimeextras.BuildRuntimeSessionInfo(p.SessionID, h.agent(), stopCause, row, mode, h.agent() == agyAgent, workers, hasWorkers, summary), nil, true
+		info := runtimeextras.BuildRuntimeSessionInfo(p.SessionID, h.agent(), stopCause, row, mode, h.agent() == agyAgent, workers, hasWorkers, summary)
+		if h.agent() == cursorAgent {
+			pc := cursor.LookupPreCompactSessionInfo(row, n.cursorPreCompactPath(), &n.cursor.preCompact)
+			if pc.ContextTokens() > 0 {
+				info["context_tokens"] = pc.ContextTokens()
+			}
+			if pc.Compactions() > 0 {
+				info["compactions"] = pc.Compactions()
+			}
+			if pc.ClearUsageUnknown() {
+				delete(info, "usage_unknown")
+			}
+			if last := pc.LastCompaction(); last != nil {
+				info["last_compaction"] = last
+			}
+		}
+		return info, nil, true
 	case "session.keys", "session.screen.before", "terminal.watch":
 		return nil, errRuntimeUnsupported(label, "终端"), true
 	case "terminal.unwatch":

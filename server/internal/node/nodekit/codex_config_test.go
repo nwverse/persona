@@ -24,7 +24,7 @@ func TestCodexAssistantConfig(t *testing.T) {
 	for _, server := range []string{"persona", "compatible"} {
 		prefix := "mcp_servers." + server + "."
 		want[prefix+"command"], want[prefix+"args"], want[prefix+"env"] = "/example/personad", []string{"mcp"}, env
-		want[prefix+"tool_timeout_sec"], want[prefix+"startup_timeout_sec"] = 86400, 30
+		want[prefix+"tool_timeout_sec"], want[prefix+"startup_timeout_sec"] = 86400, 60
 	}
 	if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(config, want) {
 		t.Fatalf("assistant config = %#v, want %#v", got, want)
@@ -132,11 +132,11 @@ func TestCodexRoutineScopeAndToolPolicy(t *testing.T) {
 				t.Fatalf("scope=%q", scope)
 			}
 			env := AssistantMCPEnv("thread", "home")
-			servers := CodexAssistantServers(false)
+			servers := append(CodexAssistantServers(false), "other")
 			config := CodexAssistantConfig(CodexThreadConfig(0, ""), servers, "/example/personad", env, 86400, scope)
 			for _, server := range servers {
 				e := config["mcp_servers."+server+".env"].(map[string]string)
-				if (e[assistantwire.CodexReadonlyRoutineEnv] == "1") != (tc.want && server == "persona") || e["PERSONA_SESSION_ID"] != "thread" || e["PERSONA_HOME"] != "home" {
+				if (e[assistantwire.CodexReadonlyRoutineEnv] == "1") != (tc.want && server != "other") || e["PERSONA_SESSION_ID"] != "thread" || e["PERSONA_HOME"] != "home" {
 					t.Fatalf("unexpected scope for %s", server)
 				}
 			}
@@ -145,8 +145,10 @@ func TestCodexRoutineScopeAndToolPolicy(t *testing.T) {
 			}
 			want, got := map[string]any{}, map[string]any{}
 			if tc.want {
-				for _, name := range []string{"persona_tools_search", "kb_get", "kb_list", "kb_search", "kb_update", "inbox_post", "schedule_run_quiet", "schedule_state_set"} {
-					want["mcp_servers.persona.tools."+name+".approval_mode"] = "approve"
+				for _, server := range CodexAssistantServers(false) {
+					for _, name := range []string{"persona_tools_search", "kb_get", "kb_list", "kb_search", "kb_update", "inbox_post", "notify_user", "schedule_run_quiet", "schedule_state_set"} {
+						want["mcp_servers."+server+".tools."+name+".approval_mode"] = "approve"
+					}
 				}
 			}
 			for key, value := range config {

@@ -44,8 +44,10 @@ import { resetDirectionNames } from "../lib/direction-names";
 import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
 import { getState, patchAssistant, refreshAssistant, reset, upsertSession } from "../lib/store";
 import { sidebarDerivedNav, writeSidebarDerivedNav } from "../lib/labs";
+import { clearSidebarLocate, locateInSidebar } from "../lib/sidebar-api";
+import { resetSidebarTimeSort, setSidebarTimeSort } from "../lib/sidebar-time-sort";
 import { t } from "../i18n";
-import type { Session } from "../lib/types";
+import type { AssistantInfo, Session } from "../lib/types";
 import { Icon } from "../ui/icons";
 import { POPOVER_POINTER_LEAVE_MS } from "./assistant/usePopoverPointerLeave";
 import { NAV_CONVERSATION_VIEW_ALL, SIDEBAR_CONVERSATIONS_REGION } from "./sidebar-placements";
@@ -63,12 +65,15 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
   let host: HTMLDivElement;
   let root: Root;
   let sidebar: { unarchived_chat_count: number } | null | undefined;
+  let profile: Partial<AssistantInfo>;
+  let conv: Session;
 
   beforeEach(() => {
     sidebar = undefined;
     localStorage.clear();
     reset();
-    const conv: Session = {
+    profile = {};
+    conv = {
       machine_id: "m1",
       manager: "assistant",
       session_id: "c1",
@@ -84,7 +89,7 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
       vi.fn((url: string) => {
         const path = new URL(url, "http://x").pathname;
         const body = path === "/api/v1/assistant"
-          ? { machine_id: "m1", main: "c1", name: "Assistant", conversations: [conv], sidebar }
+          ? { machine_id: "m1", main: "c1", name: "Assistant", conversations: [conv], sidebar, ...profile }
           : path === "/api/v1/machines"
             ? { machines: [{ id: "m1", name: "Hub", online: true }] }
             : {};
@@ -99,6 +104,8 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
 
   afterEach(() => {
     act(() => root.unmount());
+    clearSidebarLocate();
+    resetSidebarTimeSort();
     host.remove();
     vi.unstubAllGlobals();
     localStorage.clear();
@@ -117,7 +124,89 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
     expect([...host.querySelectorAll("span[title]")].some((el) => el.textContent === String(count))).toBe(true);
   });
 
-  it("defaults to off and toggles cleanly between classic Sidebar and 3-tab SidebarDerived", async () => {
+  it("keeps spawned directions in Mine and shows pinned chats only once with orthogonal pins", async () => {
+    const chat = (id: string, origin = "spawned"): Session => ({ ...conv, session_id: id, title: id, origin, state: "unread" });
+    profile = {
+      sidebar_derived_nav: true,
+      conversation_pins_orthogonal: true,
+      leaders: ["lead", "scheduled-lead", "pinned-lead"],
+      pinned_conversations: ["pinned-lead", "pinned-chat"].map((conversation_id) => ({ conversation_id, machine_id: "m1" })),
+      conversations: [conv, chat("lead"), chat("scheduled-lead", "task"), chat("pinned-lead"), chat("pinned-chat"), chat("child")],
+    };
+    await refreshAssistant();
+    await act(async () => { root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />); });
+    await flush();
+
+    const panel = host.querySelector("[data-sidebar-chats-panel]")!;
+    const rows = () => [...panel.querySelectorAll('a[href^="/persona/"]')].map((a) => a.getAttribute("href")).sort();
+    expect(rows()).toEqual(["/persona/lead", "/persona/pinned-chat", "/persona/pinned-lead", "/persona/scheduled-lead"]);
+    expect(panel.querySelectorAll('[data-ui-placement="core/navigation.conversation-pinned-section"] a[href^="/persona/"]')).toHaveLength(2);
+    expect(host.querySelector('[data-primary-tab="chats"]')?.textContent).toBe(t("sidebar.camp_chats") + "5");
+    expect(panel.querySelector('[data-chat-sub-tab="tasks"] span')?.textContent).toBe("1");
+
+    await act(async () => { locateInSidebar({ key: "j:child" }); });
+    expect(rows()).toEqual(["/persona/child"]);
+    await act(async () => { locateInSidebar({ key: "j:lead" }); });
+    expect(panel.querySelector('[data-chat-sub-tab="mine"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(panel.querySelector('a[href="/persona/lead"]')).not.toBeNull();
+  });
+
+  it("lists automatic chats under Scheduled and keeps spawned continuations separate", async () => {
+    const origins = ["spawned", "task", "inbox", "lark_agent", "extension", "unknown"];
+    profile = {
+      sidebar_derived_nav: true,
+      conversation_pins_orthogonal: true,
+      leaders: ["continued"],
+      conversations: [
+        conv,
+        ...origins.map((origin) => ({ ...conv, session_id: origin, title: origin, origin })),
+        { ...conv, session_id: "continued", origin: "spawned", continued_from: "old" },
+        { ...conv, session_id: "archived", origin: "spawned", archived: true },
+        { ...conv, session_id: "aside", origin: "aside" },
+      ],
+    };
+    await refreshAssistant();
+    await act(async () => { root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />); });
+    await flush();
+
+    const panel = host.querySelector("[data-sidebar-chats-panel]")!;
+    await act(async () => { panel.querySelector<HTMLButtonElement>('[data-chat-sub-tab="tasks"]')!.click(); });
+    expect(panel.querySelectorAll('a[href^="/persona/"]')).toHaveLength(origins.length);
+    for (const id of origins) expect(panel.querySelector(`a[href="/persona/${id}"]`)).not.toBeNull();
+    await act(async () => { locateInSidebar({ key: "j:continued" }); });
+    expect(panel.querySelector('a[href="/persona/continued"]')).not.toBeNull();
+    expect(panel.querySelector('[data-chat-sub-tab="continuations"]')?.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("keeps a spawned direction in Recent when switching between time and manual order", async () => {
+    profile = {
+      sidebar_derived_nav: true,
+      conversation_pins_orthogonal: true,
+      leaders: ["lead"],
+      conversation_order: ["older", "lead"],
+      conversations: [
+        conv,
+        { ...conv, session_id: "older", origin: "user" },
+        { ...conv, session_id: "lead", origin: "spawned", updated_at: "2026-12-07T06:00:00Z" },
+      ],
+    };
+    setSidebarTimeSort("hour");
+    await refreshAssistant();
+    await act(async () => { root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />); });
+    await flush();
+
+    const recent = host.querySelector('[data-ui-placement="core/navigation.conversation-recent-section"]')!;
+    const order = () => [...recent.querySelectorAll('a[href^="/persona/"]')].map((a) => a.getAttribute("href"));
+    expect(order()).toEqual(["/persona/lead", "/persona/older"]);
+    expect(recent.querySelector("[data-arrange-row]")).toBeNull();
+
+    act(() => { setSidebarTimeSort("off"); });
+    await flush();
+    expect(order()).toEqual(["/persona/older", "/persona/lead"]);
+    expect(recent.querySelectorAll("[data-arrange-row]")).toHaveLength(1);
+  });
+
+  it("preserves classic when unset and toggles cleanly between classic Sidebar and 3-tab SidebarDerived", async () => {
     await refreshAssistant();
     expect(sidebarDerivedNav()).toBe(false);
 
@@ -133,10 +222,9 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
     });
     await flush();
 
-    const tabs = [...host.querySelectorAll<HTMLElement>("[data-primary-tab]")].map((el) =>
-      el.getAttribute("data-primary-tab"),
-    );
-    expect(tabs).toEqual(["chats", "dispatched", "local"]);
+    expect([...host.querySelectorAll<HTMLElement>("[data-primary-tab]")].map((el) => el.getAttribute("data-primary-tab"))).toEqual([
+      "chats", "dispatched", "local",
+    ]);
 
     await act(async () => {
       writeSidebarDerivedNav(false);
@@ -189,6 +277,15 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
     expect(newChat.getAttribute("href")).toBe("/persona/new");
     expect(newChat.getAttribute("aria-label")).toBe(t("sidebar.new_chat"));
     expect(newChat.className).toContain("[@media(pointer:coarse)]:size-11");
+
+    // Trailing actions beside Main Chat sit in a row-height centered slot rather than sticking to the top edge.
+    const actionsSlot = host.querySelector<HTMLElement>("[data-conv-actions]")!;
+    expect(actionsSlot).not.toBeNull();
+    expect(actionsSlot.className).toContain("sidebar-row");
+    expect(actionsSlot.className).toContain("items-center");
+    expect(actionsSlot.className).toContain("[@media(pointer:coarse)]:h-11");
+    expect(actionsSlot.contains(newChat)).toBe(true);
+    expect(actionsSlot.querySelector("[data-sidebar-row-display-btn]")).not.toBeNull();
 
     const refBox = document.createElement("div");
     const refRoot = createRoot(refBox);
@@ -394,7 +491,7 @@ describe("SidebarDerived pinned directions and expansion", () => {
     await settle();
 
     expect(expandBtn.getAttribute("aria-expanded")).toBe("true");
-    expect(dir.querySelector('a[href="/todos?id=todo-1"]')).not.toBeNull();
+    expect(dir.querySelector('a[href^="/todos?id=todo-1"]')?.getAttribute("href")).toBe("/todos?id=todo-1&standalone=1");
     expect(document.body.querySelector('[aria-haspopup="dialog"][aria-expanded="true"]')).toBeNull();
 
     const taskExpandBtn = dir.querySelector<HTMLButtonElement>(`button[aria-label="${t("sidebar.task_agents", { name: "Rebalance ETFs" })}"]`)!;

@@ -495,6 +495,35 @@ when the manager first saw the orphan, reset by a restart.
 | Older manager, new client | No `idle` arrives: the phase alone, as before. |
 | Manager restart | `idle.since` and `orphaned.since` are read from stored facts, so a restart does not move them; what nothing stored says stays absent. |
 
+### Why a working task works and what a needs-you task asks (#38669)
+
+Core Task summaries add two optional objects beside `idle`: `working: {reason, since?}` on a working task (`starting`,
+`running`, `background`, `reviewing`) and `needs: {kind, since?}` on a needs_you task (the kind of its most urgent ask)
+(`schema/wire/task-core.schema.json`, `CoreTaskWorking`, `CoreTaskNeeds`). No phase value is added: a task whose
+Agent is starting is still `working`.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager, new client | The Tasks page can say "Starting the Agent", "Checking the result" or "Approve its plan" instead of the phase alone. |
+| New manager, older client | `working` and `needs` are unknown optional keys and are ignored: the phase alone, as before. A reason or kind this build does not know decodes to its unknown and shows the phase alone. |
+| Older manager, new client | Neither arrives: the phase alone, as before. |
+| Older hub, new manager | The hub's merged list (`internal/hub/federation`) decodes each manager's rows into its own type, so it drops `working` and `needs` until it is updated: the phase alone, as before. |
+| A new ask kind in the To-dos view | The manager leaves `needs` out until `CoreTaskNeedsKind` lists the kind; a test holds the two lists equal. |
+
+### When the owner last looked and whose subtask a task is (#39005)
+
+Core Task summaries add two optional scalars (`schema/wire/task-core.schema.json`, `TaskSummary`): `seen_at`, with the
+meaning and format it already has on `TaskWritten` and on the task detail, and `part_of`, the parent task's id on a
+subtask. The task detail embeds the summary, so it gains `part_of` too. No capability is named for them.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager, new client | The client can tell a finished task nobody opened from one already looked at, and can place a subtask under its parent. |
+| New manager, older client | A client that does not know the keys ignores them, as before. A web build from before #38519 reads its rows from the to-do list and does not change. One with #38519 copies the whole summary onto the row, where its existing code reads both keys: once the manager sends them, subtasks gather under their parent and a task already looked at is no longer marked new. |
+| Older manager, new client | Neither arrives. The client keeps the fallback it had: a missing `seen_at` does not prove that nobody looked, and a missing `part_of` does not prove that the task has no parent. |
+| Older hub, new manager | The hub's merged list decodes each manager's rows into its own type, so it drops both until it is updated: the fallback, as before. A read of one manager's list passes them through. |
+| An extension's token | `part_of` is left out when the parent is not among the tasks that token is shown, so the row reads like one with no parent. |
+
 ### Searching the Tasks list (#24893)
 
 `GET /api/v1/tasks` takes `q`: each manager keeps the tasks whose title or notes contain the words before it pages,
@@ -1052,7 +1081,7 @@ Keep the fixtures while any supported upgrade, rollback or restore still has the
 | [Built-in RPC names](../../server/internal/node/builtin_compat.go) | Hubs predating `builtin_programs` use `computer.*`, `browser.*` and five `connector.*` calls. The last group keeps its method name and the installed package's live lease takes priority. | Retire direct names when all supported hub versions use `plugin.node.call`, including after rollback. Keep connector names inside its payload. |
 | [MCP registration](../../server/internal/node/hub_capability_snapshot.go) | Older hubs and resumed launchers need the historical server identifier. The last confirmed snapshot seeds restart. A full handshake without `persona_contracts_v1` restores both names. Partial updates preserve the policy. | Drop the alias only after all supported hubs advertise the capability and resumable tool permissions use the canonical namespace. |
 | [Route translation](../../server/internal/node/route_compat.go) | Older managers and single-route writers omit `route_epoch`. Supplied epochs are fenced against the canonical session. External runtimes receive their own session ID without manager lease fields. | Require the epoch only when every supported writer, including single-route calls, supplies it. Keep runtime translation until the runtime contract itself changes. |
-| [Closed task cleanup](../../server/internal/taskworkspace/local/worktree_reclaim.go) | Older managers send `worktree.reclaim` for a registered checkout on its exact task branch. The managed workspace deletion guard still applies. | Remove when all supported managers and outstanding cleanup requests use workspace receipts. |
+| [Closed task cleanup](../../server/internal/node/taskworkspace/local/worktree_reclaim.go) | Older managers send `worktree.reclaim` for a registered checkout on its exact task branch. The managed workspace deletion guard still applies. | Remove when all supported managers and outstanding cleanup requests use workspace receipts. |
 
 Regression coverage includes `TestLegacyStateRetryAndWireRoundTrip`, `TestBuiltinProgramsAnswerLikeTheirOldNames`,
 `TestConfigureHubFeaturesNarrowsSharedMCPConfig`, `TestRouteEpochCompatibilityAcrossVersions` and
