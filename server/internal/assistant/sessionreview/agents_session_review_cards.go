@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -406,7 +407,13 @@ func (s *Component) deliverSessionReview(ctx context.Context, e *Review) error {
 	sendParams := map[string]any{"session_id": e.SessionID, "text": e.Findings, "client_msg_id": e.ID}
 	switch mode {
 	case sessionReviewAnswerResume:
-		if err = s.host.Call(sctx, e.MachineID, assistantwire.DeviceSessionStart, map[string]any{"resume_session_id": e.SessionID}, nil); err == nil {
+		resumeParams := map[string]any{"resume_session_id": e.SessionID}
+		if ms, ok := s.host.(interface {
+			ConversationModelSource(context.Context, string, string) modelhttp.Source
+		}); ok {
+			resumeParams["model_source"] = ms.ConversationModelSource(sctx, e.MachineID, e.SessionID)
+		}
+		if err = s.host.Call(sctx, e.MachineID, assistantwire.DeviceSessionStart, resumeParams, nil); err == nil {
 			err = s.host.Call(sctx, e.MachineID, assistantwire.DeviceSessionSendOnce, sendParams, nil)
 		}
 	case sessionReviewAnswerSend:

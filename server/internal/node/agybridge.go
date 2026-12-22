@@ -147,19 +147,31 @@ func (n *Node) agyChannelFor(ctx context.Context, launcher string) (*agyChannelS
 
 // agyChannelForRuntime keeps shell account settings on the local companion selected for Assistant.
 func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launcher string) (*agyChannelSpec, error) {
-	if strings.HasPrefix(launcher, agyProfilePrefix) {
+	var ch *agyChannelSpec
+	var err error
+	switch {
+	case strings.HasPrefix(launcher, agyProfilePrefix):
 		if h != nil && !n.isBuiltinAgyRuntime(h) && !h.localAgyRuntime() {
 			return nil, errors.New("agy-profile: a local Antigravity companion is required")
 		}
-		return n.agyChannelFor(ctx, launcher)
-	}
-	if env, ok := discoveredAgyWrapperEnv(launcher); ok {
-		if h == nil || h != n.runtimes.discoveredAgyAssistant() {
-			return nil, nil
+		ch, err = n.agyChannelFor(ctx, launcher)
+	default:
+		if env, ok := discoveredAgyWrapperEnv(launcher); ok {
+			if h == nil || h != n.runtimes.discoveredAgyAssistant() {
+				return nil, nil
+			}
+			ch = buildAgyChannelSpec(launcher, "", env)
+		} else {
+			ch, err = n.agyChannelFor(ctx, launcher)
 		}
-		return buildAgyChannelSpec(launcher, "", env), nil
 	}
-	return n.agyChannelFor(ctx, launcher)
+	if err != nil || ch == nil {
+		return ch, err
+	}
+	if src := agyModelSourceFrom(ctx); src.Role != "" {
+		return n.applyAgyChannelSource(ch, src), nil
+	}
+	return ch, nil
 }
 
 func buildAgyChannelSpec(id, rev string, envMap map[string]string) *agyChannelSpec {

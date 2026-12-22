@@ -2,16 +2,54 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 
 	"github.com/nwverse/persona/server/internal/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 )
 
-const modelSourceEnv = "PERSONA_MODEL_SOURCE"
+const modelSourceEnv = sourceproxy.ModelSourceEnv
+
+var (
+	withAgyModelSource  = sourceproxy.WithSource
+	agyModelSourceFrom  = sourceproxy.SourceFrom
+	modelRunSource      = sourceproxy.BackgroundSource
+	codexModelRunSource = sourceproxy.SourceOrBackground
+)
+
+func agyPaneSourceEnv(cmd, raw string, shells ...string) string {
+	return sourceproxy.PaneCommandEnv(cmd, raw, localShellQuote, localEnvironment, shells...)
+}
+
+func (n *Node) sourceProxyLazy() *sourceproxy.Lazy {
+	if n == nil {
+		return nil
+	}
+	if k := n.keeper(); k != nil {
+		return &k.sp
+	}
+	return &n.sp
+}
+
+func (n *Node) applyAgyChannelSource(ch *agyChannelSpec, source modelhttp.Source) *agyChannelSpec {
+	if ch == nil {
+		return nil
+	}
+	env, scope, ok := sourceproxy.ApplyLazyMap(n.sourceProxyLazy(), ch.Env, source)
+	if !ok {
+		return ch
+	}
+	out := *ch
+	out.Env, out.Scope = env, scope
+	return &out
+}
+
+func (n *Node) applyAgyEnvSource(env []string, source modelhttp.Source) ([]string, bool) {
+	return sourceproxy.ApplyLazyEnv(n.sourceProxyLazy(), env, source)
+}
 
 func sourceSession(source modelhttp.Source, id string) modelhttp.Source {
 	return modelswitch.SourceSession(source, id)
@@ -74,58 +112,15 @@ func (n *Node) sourceClaudeSettingsFor(ctx context.Context, launcher, cwd, setti
 			return "", errors.New("cannot read generated model-source settings")
 		}
 	}
-	var merged map[string]any
-	env := map[string]any{}
 	if guest {
 		// Never re-inject unfiltered owner launcher settings (hooks, permissions, plugins, outputStyle, statusLine)
 		// into a guest settings file; keep only Persona's sanitized guest settings and update the source env keys.
-		merged = make(map[string]any, len(mine)+1)
-		for k, v := range mine {
-			merged[k] = v
-		}
-		if vars, ok := mine["env"].(map[string]any); ok {
-			for key, value := range vars {
-				env[key] = value
-			}
-		}
-	} else {
-		merged = mergeClaudeSettings(own, mine)
-		for _, settings := range []map[string]any{own, mine} {
-			if vars, ok := settings["env"].(map[string]any); ok {
-				for key, value := range vars {
-					env[key] = value
-				}
-			}
-		}
 	}
 	layers, shell := claudeEnvLayers(probe, settingsArg(probe.Args), profile, cwd, n.home)
 	// Persona's final settings precede the launcher's; administrator policy still precedes ours.
-	adminCount := len(claudeManagedEnvLayers())
-	ours := map[string]string{}
-	for key, value := range env {
-		if text, ok := value.(string); ok {
-			ours[key] = text
-		}
-	}
-	layers = append(layers[:adminCount], append([]map[string]string{ours}, layers[adminCount:]...)...)
-	get := func(key string) string {
-		for _, layer := range layers {
-			if value, ok := layer[key]; ok {
-				return value
-			}
-		}
-		return shell[key]
-	}
-	base, headers := get("ANTHROPIC_BASE_URL"), get("ANTHROPIC_CUSTOM_HEADERS")
-	if !modelhttp.SourceAllowed(base) {
-		return settings, nil
-	}
-	env["ANTHROPIC_CUSTOM_HEADERS"] = source.MergeClaudeForURL(headers, base)
-	env["ANTHROPIC_BASE_URL"] = base
-	merged["env"] = env
-	raw, err := json.Marshal(merged)
-	if err != nil {
-		return "", errors.New("cannot encode generated model-source settings")
+	raw, applied, err := modelswitch.BuildClaudeSourceSettings(own, mine, guest, mergeClaudeSettings, layers, shell, len(claudeManagedEnvLayers()), source)
+	if err != nil || !applied {
+		return settings, err
 	}
 	return writeSettings(n.dir, "model-source-"+filepath.Base(cwd)+"-"+newUUID()+".json", raw)
 }

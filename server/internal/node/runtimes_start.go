@@ -178,7 +178,11 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		if orch := p.Orchestrator.Normalized(); orch != nil {
 			params["orchestrator"] = orch
 		}
-		if err := n.applyAgySessionParams(ctx, h, "", p.Launcher, params, p.EnforceReadonly, true); err != nil {
+		agyCtx := ctx
+		if p.ModelSource.Role != "" {
+			agyCtx = withAgyModelSource(ctx, sourceSession(p.ModelSource, p.SessionID))
+		}
+		if err := n.applyAgySessionParams(agyCtx, h, "", p.Launcher, params, p.EnforceReadonly, true); err != nil {
 			return nil, nil, err
 		}
 	} else if !p.Orchestrator.Empty() {
@@ -299,7 +303,8 @@ func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtime
 		return
 	}
 	managedAgy := p.Launcher != "" && p.Launcher != agyAgent
-	if p.PermissionMode == "" && !managedAgy && !p.EnforceReadonly {
+	src := p.ModelSource.Safe()
+	if p.PermissionMode == "" && !managedAgy && !p.EnforceReadonly && src.Role == "" {
 		return
 	}
 	mode := ""
@@ -338,11 +343,16 @@ func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtime
 			st.RemoteAgent = true
 			changed = true
 		}
+		if src.Role != "" && st.ModelSource != src {
+			st.ModelSource = src
+			changed = true
+		}
 		return changed
 	}) {
 		return
 	}
 	n.state.put(s.SessionID, sessionState{
+		ModelSource:      src,
 		Launcher:         launcher,
 		Cwd:              cmp.Or(s.Cwd, p.Cwd),
 		Model:            cmp.Or(s.Model, p.Model),

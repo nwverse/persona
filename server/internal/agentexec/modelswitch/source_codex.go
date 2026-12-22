@@ -125,6 +125,9 @@ func CodexModelSource(argv, env []string, cwd, home string) ([]string, []string)
 	if source.Session != "" {
 		values[modelhttp.SessionHeader] = source.Session
 	}
+	if source.Purpose != "" {
+		values[modelhttp.PurposeHeader] = source.Purpose
+	}
 	names := make([]string, 0, len(values))
 	for name := range values {
 		names = append(names, name)

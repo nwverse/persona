@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/execpolicy"
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -74,6 +75,7 @@ func (k *assistantKeeper) stopAll() {
 	if warm != nil {
 		warm.close()
 	}
+	k.sp.Close()
 	if left := stopAndWait(procs); left > 0 {
 		log.Printf("node: %d kept conversations still running after SIGKILL", left)
 	}
@@ -140,6 +142,7 @@ type assistantKeeper struct {
 
 	// gp is the process's gate proxy: the conversations kept hold their addresses at it (Node.gates, gateproxy.go).
 	gp *gateProxy
+	sp sourceproxy.Lazy
 }
 
 func newAssistantKeeper() *assistantKeeper {

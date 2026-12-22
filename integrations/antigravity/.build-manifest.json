@@ -95,9 +95,9 @@
       "outSha256": "b3a6f32c3f3480823152f8b392483aa18b09b12f6fba314fc318356265894444"
     },
     "src/pool.js": {
-      "srcSha256": "6c0a4365a12b71c3a1a2068de8405e78255b862d0427d8c4cd2b7311d74baed4",
+      "srcSha256": "59d4cba871fe103eac774628cc249cb9da0909d113cd261672901dc09166e92b",
       "out": "lib/pool.js",
-      "outSha256": "792d472c732f231aec742eee0d5ae4556266902c7dc3c503c61b8c4fc0a13aa7"
+      "outSha256": "b3b37407fb5604d374e45980abf137dbda6c08a296b58a9085b5142941dc5938"
     },
     "src/probe.js": {
       "srcSha256": "b39e107ac08347fde5b846f3019ea9c023169bcd81c3acbafac651f902ddf9e6",

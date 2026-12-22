@@ -402,11 +402,16 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	var agyChannel *agyChannelSpec
+	execMeta, _ := ctx.Value(runtimeCacheExecutionKey{}).(modelExecution)
+	rtSource := assistantModelSource(execMeta)
+	if execMeta.Source.Role == "" && known && st.ModelSource.Role != "" {
+		rtSource = st.ModelSource.Safe()
+	}
 	isAgy := h.agent() == agyAgent
 	localAgy := isAgy && localAgyCompactionRuntime(h)
 	if isAgy {
 		var err error
-		agyChannel, err = n.agyChannelForRuntime(ctx, h, launcher)
+		agyChannel, err = n.agyChannelForRuntime(withAgyModelSource(ctx, sourceSession(rtSource, id)), h, launcher)
 		if err != nil {
 			return "", err
 		}
@@ -702,11 +707,15 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	originStateChanged := !deferOriginPersist && (st.Origin != origin || st.OriginKnown != originKnown)
-	if startedNew || !known || !st.RuntimeAssistant || st.IsMain != main || st.Launcher != launcher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (remote && !wasRemote) || originStateChanged || (isGuest && (st.Guest == nil || st.GuestKind == "")) {
+	sourceChanged := execMeta.Source.Role != "" && st.ModelSource != execMeta.Source.Safe()
+	if startedNew || !known || !st.RuntimeAssistant || st.IsMain != main || st.Launcher != launcher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (remote && !wasRemote) || originStateChanged || sourceChanged || (isGuest && (st.Guest == nil || st.GuestKind == "")) {
 		if st.StartedAt.IsZero() {
 			st.StartedAt = time.Now().UTC()
 		}
 		st.Launcher, st.Cwd = launcher, cwd
+		if execMeta.Source.Role != "" {
+			st.ModelSource = execMeta.Source.Safe()
+		}
 		if !deferOriginPersist {
 			st.Origin, st.OriginKnown = origin, originKnown
 		}

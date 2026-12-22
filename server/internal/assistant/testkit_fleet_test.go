@@ -1698,23 +1698,24 @@ func resumingNode(f *fakeHub) {
 
 // startCalls are the session.start params the nodes were asked for. A resume's or a task's own route id and source
 // (#26538) are left out unless routes is set.
-func startCalls(f *fakeHub, routes ...bool) []map[string]any {
+func startCalls(f *fakeHub, routes ...bool) (out []map[string]any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var out []map[string]any
 	for _, c := range f.calls {
 		if c.Method != DeviceSessionStart {
 			continue
 		}
 		var p map[string]any
-		_ = json.Unmarshal(c.Params, &p)
+		if _ = json.Unmarshal(c.Params, &p); len(routes) == 0 {
+			delete(p, "model_source")
+			if src, ok := p["message_source"].(map[string]any); p["message_source"] == nil || ok && src["title"] == nil {
+				delete(p, "message_source")
+			}
+		}
 		if id, _ := p["client_msg_id"].(string); len(routes) == 0 && (strings.HasPrefix(id, "agent-resume:") || strings.HasPrefix(id, "task-start:") || strings.HasPrefix(id, "asend_")) {
 			// Routing ids (agent-resume:/task-start:) and the random per-call agent_send fallback
 			// (#26924) are not part of the exact start-param contract under assertion.
 			delete(p, "client_msg_id")
-		}
-		if src, ok := p["message_source"].(map[string]any); len(routes) == 0 && (p["message_source"] == nil || ok && src["title"] == nil) {
-			delete(p, "message_source")
 		}
 		out = append(out, p)
 	}
@@ -1735,8 +1736,7 @@ func releaseBoxLink(t *testing.T, s *Service, todoID, sid string) {
 	found := false
 	for i := range todo.Agents {
 		if todo.Agents[i].MachineID == "box" && todo.Agents[i].SessionID == sid {
-			todo.Agents[i].ReleasedAt = &at
-			found = true
+			todo.Agents[i].ReleasedAt, found = &at, true
 		}
 	}
 	if !found {

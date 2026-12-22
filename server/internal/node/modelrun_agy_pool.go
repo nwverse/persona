@@ -119,6 +119,7 @@ func (n *Node) agyWarmKeyFor(ctx context.Context, p proto.ModelRunParams, builti
 			return modelpool.WarmKey{}, modelpool.Launch{}, p, false, nil
 		}
 		provider = prov
+		env, _ = n.applyAgyEnvSource(env, modelRunSource(p.Purpose))
 		proc = modelpool.NewProcKey("managed:"+l.Name, modelpool.ChannelFingerprint(provider, env, l.Headers))
 		managedEnv = slices.Clone(env)
 		if managedEnv == nil {
