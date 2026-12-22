@@ -205,6 +205,7 @@ registerHooks({
           const s = globalThis.__wave29c;
           export const workScheduler = {
             NetworkType: { NETWORK_TYPE_ANY: 0, NETWORK_TYPE_WIFI: 2 },
+            ChargingType: { CHARGING_PLUGGED_ANY: 0 },
             startWork(info) { s.startedWorks.push(info); },
             stopWork(info, cancel) { s.stoppedWorks.push({ info, cancel }); },
             stopAndClearWorks() { s.clearedWorks++; }

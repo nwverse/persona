@@ -74,7 +74,7 @@ export function parsePushPayload(channel: PushChannelType, payload: pushCommon.P
   const oversized = rawCandidate.length > 0 && utf8ByteLength(rawCandidate) > MAX_PUSH_DATA_BYTES;
   // Fail closed on oversized JSON payloads instead of slicing mid-object (Astra P3-02).
   const raw = oversized ? '' : rawCandidate;
-  let parsed = {} as Record<string, Object>;
+  let parsed: Record<string, Object> = {};
   if (raw.trim().startsWith('{')) {
     try {
       const value = JSON.parse(raw) as Object;
@@ -191,6 +191,8 @@ export class NativePushKit {
   private lifecycle: number = 0;
   private tokenSeq: number = 0;
   private refreshFlight: Promise<boolean> | undefined;
+  private inspectedToken: string = '';
+  private readonly hubWrites: Map<string, Promise<boolean>> = new Map<string, Promise<boolean>>();
   private activeScope: string = '';
   private readonly hubs: Map<string, PushTokenRegistration> = new Map<string, PushTokenRegistration>();
   private dedupeCache: PushDedupeCache = new PushDedupeCache();
@@ -249,22 +251,18 @@ export class NativePushKit {
     this.lastCheckedAtMs = Date.now();
     const next = await this.readDeviceToken();
     if (seq !== this.tokenSeq) return this.diagnosticsSnapshot();
-    if (next && next !== this.token) {
-      this.tokenSeq++;
-      this.refreshFlight = undefined;
-      this.resetHubs();
-      this.token = next;
-      if (this.registered) this.publishRegistration(false);
-    }
-    this.status = this.registered ? 'registered' : this.token ? 'token_ready' : 'unavailable';
+    // Diagnostics may observe a different device token, but only the refresh and
+    // tokenUpdate paths own the Hub bindings, retries and registration sequence.
+    if (next) this.inspectedToken = next;
     return this.diagnosticsSnapshot();
   }
 
   diagnosticsSnapshot(): PushKitDiagnosticsSnapshot {
+    const token = this.inspectedToken || this.token;
     return buildPushKitDiagnosticsSnapshot({
-      status: this.status,
-      registered: this.registered,
-      token: this.token,
+      status: !token && this.lastCheckedAtMs > 0 ? 'unavailable' : this.status,
+      registered: this.registered && token === this.token,
+      token: token,
       lastCheckedAtMs: this.lastCheckedAtMs,
       messageCount: this.messageCount
     });
@@ -272,7 +270,7 @@ export class NativePushKit {
 
   /** Returns the local PushKit token ONLY for explicit user-initiated clipboard copy. */
   getTokenForCopy(): string {
-    return typeof this.token === 'string' ? this.token.trim() : '';
+    return this.inspectedToken || this.token.trim();
   }
 
   /** Named callbacks must capture their own Hub connection. The empty scope is the legacy single binding. */
@@ -300,7 +298,7 @@ export class NativePushKit {
       binding?.reset();
       binding = new PushTokenRegistration(registerToken, (ok: boolean, token: string): void => {
         if (scope === this.activeScope && token === this.token) this.publishRegistration(ok);
-      });
+      }, this.hubWrites, scope);
       this.hubs.set(scope, binding);
     }
     this.activeScope = scope;
@@ -313,6 +311,7 @@ export class NativePushKit {
   }
 
   private applyToken(token: string): Promise<boolean> {
+    this.inspectedToken = '';
     if (!token || token !== this.token) {
       this.resetHubs();
       this.token = token;
@@ -403,6 +402,8 @@ export class NativePushKit {
     this.resetHubs();
     this.hubs.clear();
     this.activeScope = '';
+    this.inspectedToken = '';
+    this.lastCheckedAtMs = 0;
     this.token = '';
     this.registered = false;
     this.status = 'idle';

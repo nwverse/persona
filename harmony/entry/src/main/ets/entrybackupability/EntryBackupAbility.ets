@@ -30,6 +30,13 @@ interface StoreReadResult {
   failedStores: number;
 }
 
+interface RestoreStore {
+  store: preferences.Preferences;
+  entries: Record<string, BackupPrimitiveValue>;
+  before: Record<string, preferences.ValueType>;
+  attempted: string[];
+}
+
 /**
  * Privacy-safe `BackupExtensionAbility`.
  * Exports and restores ONLY positive-allowlisted UI preference keys from allowlisted stores via
@@ -198,37 +205,35 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
     }
   }
 
-  private async applySettings(store: preferences.Preferences, entries: Record<string, BackupPrimitiveValue>): Promise<number> {
-    let before: Record<string, preferences.ValueType>;
-    try {
-      before = await store.getAll() as Record<string, preferences.ValueType>;
-    } catch (_) {
-      throw new Error('restore_read_failed');
-    }
-    if (!before || typeof before !== 'object' || Array.isArray(before)) throw new Error('invalid_preferences');
-    const changed = Object.keys(entries).filter((key: string): boolean => before[key] !== entries[key]);
-    if (changed.length === 0) return 0;
-    let written = 0;
-    try {
-      for (const key of changed) {
-        await store.put(key, entries[key]);
-        written++;
-      }
-      await store.flush();
-      return written;
-    } catch (_) {
-      // A failed flush still mutates the shared Preferences cache. Undo just
-      // this attempt so a retry cannot mistake those values for durable writes.
-      for (let i = 0; i < written; i++) {
-        const key = changed[i];
+  private async rollbackSettings(stores: RestoreStore[]): Promise<boolean> {
+    let ok = true;
+    for (let i = stores.length - 1; i >= 0; i--) {
+      const change = stores[i];
+      if (change.attempted.length === 0) continue;
+      const store = change.store;
+      for (const key of change.attempted) {
         try {
-          if (await store.get(key, '') !== entries[key]) continue;
-          if (before[key] === undefined) await store.delete(key);
-          else await store.put(key, before[key]);
-        } catch (_) {}
+          // Do not overwrite a preference changed by another writer since our put.
+          if (await store.get(key, '') !== change.entries[key]) continue;
+          if (change.before[key] === undefined) await store.delete(key);
+          else await store.put(key, change.before[key]);
+        } catch (_) {
+          ok = false;
+        }
       }
-      throw new Error('restore_write_failed');
+      // Even a failed put/flush can mutate the shared cache. Persist every
+      // repair and check for missing writes without abandoning earlier stores.
+      try {
+        await store.flush();
+        const after = await store.getAll() as Record<string, preferences.ValueType>;
+        for (const key of change.attempted) {
+          if (after[key] !== change.before[key]) ok = false;
+        }
+      } catch (_) {
+        ok = false;
+      }
     }
+    return ok;
   }
 
   async onRestore(bundleVersion: BundleVersion): Promise<void> {
@@ -283,32 +288,34 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
         hilog.info(DOMAIN, TAG, 'restore rejected reason=%{public}s', validation.reason);
         return buildBackupExtensionResultJson(-1, validation.reason);
       }
-      const storeNames = Object.keys(validation.entries);
-      let appliedKeys = 0;
-      let failedStores = 0;
-      for (let i = 0; i < storeNames.length; i++) {
-        const storeName = storeNames[i];
-        const kv = validation.entries[storeName];
-        try {
-          const store = await preferences.getPreferences(this.context, storeName);
-          appliedKeys += await this.applySettings(store, kv);
-        } catch (_) {
-          failedStores++;
+      // Read every target before the first mutation. A snapshot failure must
+      // leave even the stores that were successfully read untouched.
+      const stores: RestoreStore[] = [];
+      for (const name of Object.keys(validation.entries)) {
+        const store = await preferences.getPreferences(this.context, name);
+        const before = await store.getAll() as Record<string, preferences.ValueType>;
+        if (!before || typeof before !== 'object' || Array.isArray(before)) {
+          return buildBackupExtensionResultJson(-1, 'restore_read_failed');
         }
+        stores.push({ store, entries: validation.entries[name], before, attempted: [] });
       }
-      if (failedStores > 0) {
-        hilog.info(
-          DOMAIN,
-          TAG,
-          'restore incomplete applied=%{public}d failedStores=%{public}d rejected=%{public}d',
-          appliedKeys,
-          failedStores,
-          validation.rejectedKeys
-        );
-        return buildBackupExtensionResultJson(
-          -1,
-          appliedKeys > 0 ? 'partial_restore' : 'restore_failed'
-        );
+      let appliedKeys = 0;
+      try {
+        for (const change of stores) {
+          for (const key of Object.keys(change.entries)) {
+            if (change.before[key] === change.entries[key]) continue;
+            change.attempted.push(key);
+            await change.store.put(key, change.entries[key]);
+            appliedKeys++;
+          }
+          // A retry may see matching but unflushed values after an undo failure.
+          await change.store.flush();
+        }
+      } catch (_) {
+        const rolledBack = await this.rollbackSettings(stores);
+        const reason = rolledBack ? 'restore_failed' : 'restore_rollback_failed';
+        hilog.info(DOMAIN, TAG, 'restore failed reason=%{public}s', reason);
+        return buildBackupExtensionResultJson(-1, reason);
       }
       hilog.info(
         DOMAIN,

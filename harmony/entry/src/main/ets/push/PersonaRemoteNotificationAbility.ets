@@ -36,7 +36,7 @@ export default class PersonaRemoteNotificationAbility extends RemoteNotification
     const fallbackBody = this.readLocalizedString('push_remote_notification_body', 'Open Persona for the latest update.');
     const title = sanitizePushDisplayText(parsed.title, fallbackTitle, 120);
     const text = sanitizePushDisplayText(parsed.body, fallbackBody, 256);
-    const params = {} as Record<string, Object>;
+    const params: Record<string, Object> = {};
     if (parsed.profile) params['profile'] = parsed.profile;
     if (parsed.manager) params['manager'] = parsed.manager;
     if (parsed.machine) params['machine'] = parsed.machine;

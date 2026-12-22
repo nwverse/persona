@@ -9,6 +9,7 @@ import {
   MAX_DAILY_WORKOUT_COUNT,
   MAX_WATCHED_SAMPLES_PER_TYPE,
   buildHealthKitDailySummary,
+  compareHealthCursor,
   dedupeAndSortWatchedSamples,
   isDemoHealthScope,
   isHealthSnapshotRefreshDue,
@@ -43,9 +44,20 @@ export interface HealthSnapshotBacking {
   remove: (key: string) => Promise<void>;
 }
 
+interface DailyRefresh {
+  context: common.Context;
+  nowMs: number;
+  throughMs: number;
+  deletionGen: number;
+  refreshGen: number;
+  preReadAsOfMs?: number;
+  preReadWriteRev: number;
+}
+
 interface DailySnapshot extends HealthSummarySnapshot {
   // Ordinary phone tool reads can cover just one metric; they do not move this cursor.
   dailyThroughMs?: number;
+  dailyPartial?: boolean;
 }
 
 export interface HealthWatchedSampleRecord extends HealthSyncCursor {
@@ -154,40 +166,46 @@ function mergeWatchedPage(
   const known = new Set<string>();
   for (const item of history) known.add(item.id);
   const candidates = incoming.samples.filter((item: HealthWatchedSampleRecord): boolean =>
-    !!item && item.endMs >= earliest && !known.has(item.id) && !!item.json && typeof item.json === 'object' && !Array.isArray(item.json));
-  const page = nextHealthSyncBatch(candidates, cursor, incoming.asOfMs);
+    !!item && item.endMs >= earliest && !!item.json && typeof item.json === 'object' && !Array.isArray(item.json));
+  const page = nextHealthSyncBatch(candidates, cursor, incoming.asOfMs, MAX_WATCHED_SAMPLES_PER_TYPE, known);
   const result: HealthWatchedTypeSnapshot = { asOfMs: incoming.asOfMs, type: incoming.type, samples: [] };
+  let highWater: HealthSyncCursor = { id: cursor.id, endMs: cursor.endMs };
   let bytes = utf8HealthByteLength(JSON.stringify(result));
-  // Never advance past a record just because this page filled. Individually unencodable
-  // records cannot be delivered on any page and are discarded before charging the budget.
-  let cursorBytes = 0;
+  // Charge forward records first, oldest first. A late upload can fill space in
+  // history, but must never evict a newer record or move the cursor backward.
+  const late: HealthWatchedSampleRecord[] = [];
   for (const item of page) {
+    if (compareHealthCursor(item, cursor) <= 0) {
+      late.push(item);
+      continue;
+    }
     const next: HealthSyncCursor = { endMs: item.endMs, id: item.id };
-    const overhead = utf8HealthByteLength(JSON.stringify(next)) + 10; // ,"cursor":
     const cost = utf8HealthByteLength(JSON.stringify(item)) + 1;
-    if (bytes + cost + overhead > HEALTH_SNAPSHOT_MAX_BYTES) {
+    if (bytes + cost + utf8HealthByteLength(JSON.stringify(next)) + 10 > HEALTH_SNAPSHOT_MAX_BYTES) {
       if (result.samples.length > 0) break;
       continue;
     }
     result.samples.push(item);
-    result.cursor = next;
-    cursorBytes = overhead;
+    highWater = next;
     bytes += cost;
   }
-  if (result.samples.length === 0) {
-    if (history.length === retained.length) return undefined;
-    // A retention-only write must not acknowledge any new input.
-    result.samples = history;
-    result.cursor = { id: cursor.id, endMs: cursor.endMs };
-    return result;
+  if (highWater.id) {
+    result.cursor = highWater;
+    bytes += utf8HealthByteLength(JSON.stringify(highWater)) + 10; // ,"cursor":
   }
-  let start = history.length;
-  while (start > 0 && history.length - start + result.samples.length < MAX_WATCHED_SAMPLES_PER_TYPE) {
-    bytes += utf8HealthByteLength(JSON.stringify(history[start - 1])) + 1;
-    if (bytes + cursorBytes > HEALTH_SNAPSHOT_MAX_BYTES) break;
-    start--;
+  let changed = result.samples.length > 0 || history.length !== retained.length;
+  const older = dedupeAndSortWatchedSamples(history.concat(late), history.length + late.length);
+  const kept: HealthWatchedSampleRecord[] = [];
+  for (let i = older.length - 1; i >= 0 && kept.length + result.samples.length < MAX_WATCHED_SAMPLES_PER_TYPE; i--) {
+    const item = older[i];
+    const cost = utf8HealthByteLength(JSON.stringify(item)) + 1;
+    if (bytes + cost > HEALTH_SNAPSHOT_MAX_BYTES) continue;
+    kept.push(item);
+    if (!known.has(item.id)) changed = true;
+    bytes += cost;
   }
-  result.samples = history.slice(start).concat(result.samples);
+  if (!changed) return undefined;
+  result.samples = kept.reverse().concat(result.samples);
   return result;
 }
 
@@ -320,47 +338,40 @@ class NativeHealthSyncController {
     backing: HealthSnapshotBacking | undefined,
     snapshot: HealthSummarySnapshot,
     scope: string = 'default',
-    repairClockSkew: boolean = false,
-    authoritativeRefresh: boolean = false,
-    expectedDeletionGen?: number,
-    expectedRefreshGen?: number,
-    expectedPreReadAsOfMs?: number,
-    expectedPreReadWriteRev?: number
+    refresh?: DailyRefresh
   ): Promise<boolean> {
     if (!backing || isDemoHealthScope(scope) || !Number.isSafeInteger(snapshot.asOfMs) || snapshot.asOfMs <= 0) return false;
     const normScope = normalizeScope(scope);
-    const capturedGen = expectedDeletionGen !== undefined ? expectedDeletionGen : this.currentDeletionGen(normScope);
+    const capturedGen = refresh?.deletionGen ?? this.currentDeletionGen(normScope);
+    const current = (): boolean => this.currentDeletionGen(normScope) === capturedGen &&
+      (!refresh || this.currentRefreshGen(normScope) === refresh.refreshGen);
     return await this.runSerializedForScope<boolean>(normScope, async (): Promise<boolean> => {
-      if (this.currentDeletionGen(normScope) !== capturedGen) return false;
-      if (expectedRefreshGen !== undefined && this.currentRefreshGen(normScope) !== expectedRefreshGen) return false;
+      if (!current()) return false;
       let existing: DailySnapshot | undefined;
       try {
         existing = await this.readSummary(backing, normScope);
       } catch (_) {
         return false; // A failed read is not proof of an empty store.
       }
-      if (this.currentDeletionGen(normScope) !== capturedGen) return false;
-      if (expectedRefreshGen !== undefined && this.currentRefreshGen(normScope) !== expectedRefreshGen) return false;
-      // Repair pre-existing future timestamps on authoritative refreshes ONLY when neither write revision
-      // nor persisted timestamp changed since pre-read (Astra P1-R3-02 / P1-R4-01).
-      const persistedSkew = authoritativeRefresh &&
-        existing !== undefined &&
-        expectedPreReadAsOfMs !== undefined &&
-        expectedPreReadWriteRev !== undefined &&
-        this.currentWriteRev(normScope) === expectedPreReadWriteRev &&
-        existing.asOfMs === expectedPreReadAsOfMs &&
-        existing.asOfMs > snapshot.asOfMs;
-      const shouldRepair = authoritativeRefresh ? persistedSkew : repairClockSkew;
-      const merged: DailySnapshot = mergeSummarySnapshots(existing, snapshot, shouldRepair);
+      if (!current()) return false;
+      // Only the wall clock can establish skew. A dense page may end at an
+      // earlier midnight even when a newer phone-tool snapshot is valid.
+      const repair = refresh !== undefined && existing !== undefined &&
+        this.currentWriteRev(normScope) === refresh.preReadWriteRev &&
+        existing.asOfMs === refresh.preReadAsOfMs && existing.asOfMs > refresh.nowMs;
+      const merged: DailySnapshot = mergeSummarySnapshots(existing, snapshot, repair);
       merged.dailyThroughMs = existing?.dailyThroughMs;
-      if (authoritativeRefresh && (shouldRepair || snapshot.asOfMs >= merged.asOfMs)) {
-        merged.dailyThroughMs = snapshot.asOfMs;
+      merged.dailyPartial = existing?.dailyPartial;
+      if (refresh) {
+        merged.dailyThroughMs = refresh.throughMs;
+        merged.dailyPartial = refresh.throughMs < refresh.nowMs;
       }
       const key = summaryKeyFor(normScope);
       if (!await this.writeBacking(backing, key, JSON.stringify(merged))) return false;
-      const stillCurrent = this.currentDeletionGen(normScope) === capturedGen &&
-        (expectedRefreshGen === undefined || this.currentRefreshGen(normScope) === expectedRefreshGen);
-      if (!stillCurrent) {
+      // The OS can revoke access without a local opt-out or generation change.
+      const granted = !refresh || await this.checkStatus(refresh.context) === 'ready';
+      if (!granted && refresh && current()) this.lastRefusedReadByScope.set(normScope, refresh.nowMs);
+      if (!granted || !current()) {
         // We still own the per-scope queue: no newer writer can be overwritten here.
         // An opt-out or forget may have arrived while the durable put was pending.
         if (this.currentDeletionGen(normScope) !== capturedGen || !existing ||
@@ -370,7 +381,7 @@ class NativeHealthSyncController {
         return false;
       }
       this.scopeWriteRev.set(normScope, this.currentWriteRev(normScope) + 1);
-      if (authoritativeRefresh && merged.dailyThroughMs !== undefined) {
+      if (refresh && merged.dailyThroughMs !== undefined) {
         this.lastSnapshotRefreshByScope.set(normScope, merged.dailyThroughMs);
       }
       return true;
@@ -438,6 +449,11 @@ class NativeHealthSyncController {
     const parsed = JSON.parse(raw) as HealthWatchedTypeSnapshot;
     if (!parsed || parsed.type !== typeName || !Number.isSafeInteger(parsed.asOfMs) || !Array.isArray(parsed.samples)) {
       throw new Error('invalid_health_watch');
+    }
+    const cursor = parsed.cursor;
+    if (!cursor || typeof cursor.id !== 'string' || cursor.id.length === 0 ||
+      !Number.isSafeInteger(cursor.endMs) || cursor.endMs < 0) {
+      parsed.cursor = undefined;
     }
     return parsed;
   }
@@ -520,7 +536,8 @@ class NativeHealthSyncController {
     dailyType: healthStore.DataType,
     startTime: number,
     endTime: number,
-    current: () => boolean
+    current: () => boolean,
+    cursor: number = 0
   ): Promise<DailyBatch> {
     const empty: DailyBatch = { samples: [], throughMs: 0 };
     const seen = new Map<string, healthStore.SamplePoint>();
@@ -551,10 +568,21 @@ class NativeHealthSyncController {
           const through = boundary.getTime();
           const complete = Array.from(seen.values()).filter((point: healthStore.SamplePoint): boolean =>
             point.startTime < through);
-          if (complete.length > 0) return { samples: complete, throughMs: through };
+          if (through > cursor && complete.length > 0) return { samples: complete, throughMs: through };
         }
       }
-      if (page === DAILY_MAX_PAGES && points.length > 0) break;
+      if (page === DAILY_MAX_PAGES && points.length > 0) {
+        // A dense lookback must not consume the entire budget for new data.
+        // Retry once without the overlap and never publish a truncated day.
+        if (cursor > startTime && current()) {
+          const midnight = new Date(cursor);
+          midnight.setHours(0, 0, 0, 0);
+          if (midnight.getTime() > startTime) {
+            return this.readDailyPoints(dailyType, midnight.getTime(), endTime, current);
+          }
+        }
+        break;
+      }
       for (const point of points) {
         if (!point || !normalizeDailyActivitySample(point.fields as Record<string, Object>).hasValidMetric) continue;
         const start = point.startTime ?? endTime;
@@ -610,11 +638,17 @@ class NativeHealthSyncController {
       if (!dailyType) return false;
       const startDate = new Date(nowMs);
       startDate.setDate(startDate.getDate() - 89);
-      // Rebuild the last partial local day in full, not just its delta. This is safe
-      // across DST transitions and keeps the day replacement idempotent.
-      if (Number.isSafeInteger(cursor) && cursor > startDate.getTime() && cursor <= nowMs) startDate.setTime(cursor);
       startDate.setHours(0, 0, 0, 0);
-      const batch = await this.readDailyPoints(dailyType, Math.max(1, startDate.getTime()), nowMs, current);
+      const resume = Number.isSafeInteger(cursor) && cursor > startDate.getTime() && cursor <= nowMs ? cursor : 0;
+      if (resume) {
+        // A partial batch resumes exactly at its first unread midnight. For
+        // normal refreshes also rebuild yesterday for late wearable uploads.
+        const from = new Date(resume);
+        from.setHours(0, 0, 0, 0);
+        if (!preReadExisting?.dailyPartial) from.setDate(from.getDate() - 1);
+        startDate.setTime(Math.max(startDate.getTime(), from.getTime()));
+      }
+      const batch = await this.readDailyPoints(dailyType, Math.max(1, startDate.getTime()), nowMs, current, resume);
       const samples = batch.samples;
       if (!current()) return false;
       if (await this.checkStatus(context) !== 'ready' || samples.length === 0) {
@@ -645,7 +679,10 @@ class NativeHealthSyncController {
         windowDays: 90,
         metrics: ['steps', 'distance', 'active_energy'],
         rows: rows
-      }, normScope, false, true, capturedGen, refreshGen, preReadAsOfMs, preReadWriteRev);
+      }, normScope, {
+        context: context, nowMs: nowMs, throughMs: batch.throughMs, deletionGen: capturedGen,
+        refreshGen: refreshGen, preReadAsOfMs: preReadAsOfMs, preReadWriteRev: preReadWriteRev
+      });
     } catch (_) {
       // HealthServiceKit can throw on revocation rather than returning empty grants.
       if (current()) this.lastRefusedReadByScope.set(normScope, nowMs);

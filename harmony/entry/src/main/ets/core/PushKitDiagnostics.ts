@@ -19,21 +19,16 @@ export interface PushKitDiagnosticsSnapshot {
   messageCount: number;
 }
 
-// Reject free text, account addresses, phone numbers and pre-masked strings before slicing.
-// This is only a presentation policy: the SDK value used for registration is never rewritten.
-function canPreviewToken(value: string): boolean {
-  return value.length >= 12 && value.length <= 4096 && /^[A-Za-z0-9_-]+$/.test(value) &&
+// No token format can distinguish every account name from an SDK token. Even
+// plausible device tokens get a constant label, never a prefix or suffix.
+function canFingerprintToken(value: string): boolean {
+  return value.length >= 12 && value.length <= 4096 && /^[A-Za-z0-9-]+$/.test(value) &&
     /[A-Za-z]/.test(value) && /[0-9]/.test(value) && !/[0-9]{10,}/.test(value);
 }
 
 export function maskPushKitToken(token: string): string {
   const trimmed = typeof token === 'string' ? token.trim() : '';
-  if (!trimmed || trimmed === '[redacted]') return '';
-  if (!/^[A-Za-z0-9_-]+$/.test(trimmed)) return '[redacted]';
-  if (trimmed.length <= 4) return '*'.repeat(trimmed.length);
-  if (trimmed.length <= 10) return trimmed.slice(0, 2) + '...' + trimmed.slice(-2);
-  if (!canPreviewToken(trimmed)) return '[redacted]';
-  return trimmed.slice(0, 6) + '...' + trimmed.slice(-4);
+  return trimmed && trimmed !== '[redacted]' ? '[redacted]' : '';
 }
 
 /** Local comparison only. A short FNV checksum is not a security or identity boundary. */
@@ -78,7 +73,7 @@ export function buildPushKitDiagnosticsSnapshot(input: PushKitDiagnosticsInput):
   const trimmed = typeof input.token === 'string' ? input.token.trim() : '';
   const hasToken = trimmed.length > 0;
   const registered = input.registered === true && hasToken;
-  const preview = canPreviewToken(trimmed);
+  const fingerprintable = canFingerprintToken(trimmed);
   const status = normalizePushKitStatus(input.status, registered, hasToken);
   const lastCheckedAtMs =
     typeof input.lastCheckedAtMs === 'number' && Number.isFinite(input.lastCheckedAtMs) && input.lastCheckedAtMs > 0
@@ -92,9 +87,9 @@ export function buildPushKitDiagnosticsSnapshot(input: PushKitDiagnosticsInput):
     status,
     registered,
     hasToken,
-    maskedToken: preview ? maskPushKitToken(trimmed) : '',
+    maskedToken: fingerprintable ? maskPushKitToken(trimmed) : '',
     tokenLength: trimmed.length,
-    tokenFingerprint: preview ? computePushKitTokenFingerprint(trimmed) : '',
+    tokenFingerprint: fingerprintable ? computePushKitTokenFingerprint(trimmed) : '',
     lastCheckedAtMs,
     messageCount
   };

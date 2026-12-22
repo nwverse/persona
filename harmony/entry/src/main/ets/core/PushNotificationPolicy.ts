@@ -377,7 +377,18 @@ export class PushTokenRegistration {
   private flight: Promise<boolean> | undefined;
   private acknowledged: boolean = false;
 
-  constructor(registerToken: (token: string) => Promise<boolean>, notify: (registered: boolean, token: string) => void) {
+  // Unlike the generation's flight, a Hub's write tail survives rotation and rebinding.
+  private readonly writes: Map<string, Promise<boolean>>;
+  private readonly scope: string;
+
+  constructor(
+    registerToken: (token: string) => Promise<boolean>,
+    notify: (registered: boolean, token: string) => void,
+    writes: Map<string, Promise<boolean>> = new Map<string, Promise<boolean>>(),
+    scope: string = ''
+  ) {
+    this.writes = writes;
+    this.scope = scope;
     this.registerToken = registerToken;
     this.notify = notify;
   }
@@ -401,8 +412,9 @@ export class PushTokenRegistration {
       return Promise.resolve(this.acknowledged);
     }
     const generation = this.generation;
-    // Install the flight before dispatch so a synchronous callback cannot start a second request.
-    this.flight = Promise.resolve().then(async (): Promise<boolean> => {
+    // Wait for the actual Hub write, not just its local acknowledgement fence. Superseded
+    // queued generations skip dispatch entirely once the preceding write settles.
+    const dispatch = async (): Promise<boolean> => {
       if (generation !== this.generation) return false;
       let ok = false;
       try {
@@ -423,8 +435,16 @@ export class PushTokenRegistration {
       }
       this.notify(ok, token);
       return ok;
-    });
-    return this.flight;
+    };
+    const previous = this.writes.get(this.scope) || Promise.resolve(false);
+    const flight = previous.then(dispatch, dispatch);
+    this.flight = flight;
+    this.writes.set(this.scope, flight);
+    const release = (): void => {
+      if (this.writes.get(this.scope) === flight) this.writes.delete(this.scope);
+    };
+    flight.then(release, release);
+    return flight;
   }
 }
 

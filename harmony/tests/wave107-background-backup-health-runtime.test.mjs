@@ -47,9 +47,14 @@ const mocks = new Map([
     if (!s.prefs.has(name)) s.prefs.set(name, new Map());
     const values = s.prefs.get(name);
     return {
-      async getAll() { return Object.fromEntries(values); }, async get(key, fallback) { return values.get(key) ?? fallback; },
-      async put(key, value) { s.writes++; values.set(key, value); }, async delete(key) { values.delete(key); },
-      async flush() { if (s.failFlush) throw Error('storage unavailable'); }
+      async getAll() { if (s.failRead === name) throw Error('read failed'); return Object.fromEntries(values); },
+      async get(key, fallback) { return values.get(key) ?? fallback; },
+      async put(key, value) { s.writes++; values.set(key, value); },
+      async delete(key) { if (s.ignoreDelete !== name) values.delete(key); },
+      async flush() {
+        if (s.failFlush) throw Error('storage unavailable');
+        s.flushStore?.(name, Object.fromEntries(values));
+      }
     };
   }};`],
   ['WidgetSharedStore', 'export const widgetSharedStore = s.widgets;'],
@@ -75,7 +80,7 @@ registerHooks({
 const backup = await import('../entry/src/main/ets/core/BackupMigrationPolicy.ts');
 const { default: Backup } = await import('../entry/src/main/ets/entrybackupability/EntryBackupAbility.ets');
 const push = await import('../entry/src/main/ets/core/PushNotificationPolicy.ts');
-const { buildPushKitDiagnosticsSnapshot } = await import('../entry/src/main/ets/core/PushKitDiagnostics.ts');
+const { buildPushKitDiagnosticsSnapshot, maskPushKitToken } = await import('../entry/src/main/ets/core/PushKitDiagnostics.ts');
 const { NativePushKit } = await import('../entry/src/main/ets/platform/NativePushKit.ets');
 const { default: Remote } = await import('../entry/src/main/ets/push/PersonaRemoteNotificationAbility.ets');
 const work = await import('../entry/src/main/ets/core/WorkSchedulerPolicy.ts');
@@ -167,6 +172,53 @@ test('bad metadata, short reads and downgrades never touch live preferences; a f
   assert.deepEqual(Object.fromEntries(existing), { choice: 'auto', lastLocale: 'en-US' });
 });
 
+test('backup snapshots every target first and durably undoes an earlier flush when a later store fails', async t => {
+  const ability = backupFixture();
+  t.after(() => { sdk.failRead = sdk.flushStore = undefined; });
+  const first = 'persona_dictation', last = 'persona_inbox';
+  const prior = { choice: 'keyboard', local_only: true };
+  sdk.prefs.set(first, new Map(Object.entries(prior)));
+  sdk.files.set(staging, encoded({ [first]: { choice: 'auto', lastLocale: 'en-US' }, [last]: { grouping: 'time' } }));
+  const restore = async () => JSON.parse(await ability.onRestoreEx({ code: 10 }, ''))[0];
+  sdk.failRead = last;
+  assert.equal((await restore()).errorCode, '-1');
+  assert.equal(sdk.writes, 0);
+  sdk.failRead = undefined;
+  const disk = {}, flushes = [];
+  sdk.flushStore = (name, values) => {
+    flushes.push(name);
+    disk[name] = values;
+    if (flushes.length === 2) throw Error('second flush failed after writing');
+  };
+  assert.equal((await restore()).errorInfo, 'restore_failed');
+  assert.deepEqual(flushes, [first, last, last, first]);
+  assert.deepEqual(disk, { [first]: prior, [last]: {} });
+  assert.equal((await restore()).errorCode, '0');
+  assert.equal(disk[first].choice, 'auto');
+  assert.equal(disk[last].grouping, 'time');
+});
+
+test('backup reports unverified or unflushed undo, continues rollback and flushes a cached retry', async t => {
+  t.after(() => { sdk.ignoreDelete = sdk.flushStore = undefined; });
+  const first = 'persona_phone_text_size', last = 'persona_inbox';
+  for (const lostDelete of [false, true]) {
+    const ability = backupFixture();
+    sdk.files.set(staging, encoded({ [first]: { choice: 'large' }, [last]: { grouping: 'time' } }));
+    sdk.ignoreDelete = lostDelete ? last : undefined;
+    const flushes = [];
+    sdk.flushStore = name => {
+      flushes.push(name);
+      if (flushes.length === 2 || (!lostDelete && flushes.length === 3)) throw Error('flush failed');
+    };
+    const restore = async () => JSON.parse(await ability.onRestoreEx({ code: 10 }, ''))[0];
+    assert.equal((await restore()).errorInfo, 'restore_rollback_failed');
+    assert.deepEqual(flushes, [first, last, last, first]);
+    assert.equal(sdk.prefs.get(first).size, 0);
+    assert.equal((await restore()).errorCode, '0');
+    assert.deepEqual(flushes.slice(4), [first, last]);
+  }
+});
+
 test('PushKit shares refresh storms and bounds exponential retries even across repeated refreshes', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const pk = new NativePushKit();
@@ -213,6 +265,75 @@ test('token rotation rebinds each Hub once and forget fences late acknowledgemen
   assert.deepEqual(a, ['old', 'new']); assert.deepEqual(b, ['old', 'new']);
 });
 
+test('Hub writes settle in order across rotation, rebinding and forget while another Hub stays independent', async t => {
+  for (const rebind of ['rotate', 'replace', 'forget']) {
+    const pk = new NativePushKit();
+    t.after(() => pk.shutdown());
+    const gate = Promise.withResolvers(), started = Promise.withResolvers();
+    const sent = [], committed = [], other = [];
+    sdk.push.getToken = async () => 'first';
+    await pk.initialize({});
+    const write = async token => {
+      sent.push(token);
+      if (token === 'first') { started.resolve(); await gate.promise; }
+      committed.push(token);
+      return true;
+    };
+    const old = pk.registerWithHub(write, 'slow');
+    await started.promise;
+    await pk.registerWithHub(async token => { other.push(token); return true; }, 'fast');
+    sdk.push.rotate('second');
+    await turn();
+    sdk.push.rotate('last');
+    if (rebind === 'forget') pk.forgetHub('slow');
+    const latest = pk.registerWithHub(rebind === 'rotate' ? write : token => write(token), 'slow');
+    await turn();
+    assert.deepEqual(sent, ['first']);
+    assert.deepEqual(other, ['first', 'second', 'last']);
+    assert.equal(pk.isRegisteredForHub('slow'), false);
+    gate.resolve();
+    assert.equal(await old, false);
+    assert.equal(await latest, true);
+    assert.deepEqual(committed, ['first', 'last']);
+    assert.equal(pk.isRegisteredForHub('slow'), true);
+  }
+});
+
+test('inspection during a pending SDK refresh cannot invalidate its read or reset Hub bindings', async t => {
+  const pk = new NativePushKit(), gate = Promise.withResolvers(), writes = [];
+  t.after(() => pk.shutdown());
+  sdk.push.getToken = async () => 'before';
+  await pk.initialize({}, { registerToken: async token => { writes.push(token); return true; } });
+  sdk.push.getToken = () => gate.promise;
+  const pending = pk.refreshToken();
+  sdk.push.getToken = async () => 'observed';
+  assert.equal((await pk.inspectToken()).registered, false);
+  assert.equal(pk.refreshToken(), pending);
+  assert.equal(pk.isRegisteredForHub(''), true);
+  assert.equal(pk.token, 'before');
+  gate.resolve('after');
+  assert.equal(await pending, true);
+  assert.deepEqual(writes, ['before', 'after']);
+  assert.equal(pk.getTokenForCopy(), 'after');
+  assert.equal(pk.diagnosticsSnapshot().registered, true);
+});
+
+test('diagnostic masking never includes raw slices, even for token-shaped personal data', () => {
+  for (const token of ['1234567890', 'Alice_Smith1984', 'abc123', 'A1B2C3MNO9W9X0', '1234567890123456']) {
+    assert.equal(maskPushKitToken(token), '[redacted]');
+    const snap = buildPushKitDiagnosticsSnapshot({ token, registered: true });
+    assert.ok(snap.maskedToken === '' || snap.maskedToken === '[redacted]');
+    if (token !== 'A1B2C3MNO9W9X0') assert.equal(snap.tokenFingerprint, '');
+  }
+});
+
+test('push payload and remote route records use explicitly typed ArkTS literals', () => {
+  for (const [file, name] of [['platform/NativePushKit', 'parsed'], ['push/PersonaRemoteNotificationAbility', 'params']]) {
+    const source = readFileSync(new URL(`../entry/src/main/ets/${file}.ets`, import.meta.url), 'utf8');
+    assert.ok(source.includes(`${name}: Record<string, Object> = {};`));
+  }
+});
+
 test('diagnostics do not echo tokens, contact details, status text or unexpected properties; remote replay is silent', async () => {
   for (const token of ['A1B2C3MNO9W9X0', 'me@example.com', '+15550100123', '1234567890', 'Ada Example', 'ab...34']) {
     const snap = buildPushKitDiagnosticsSnapshot({ token, registered: false, status: 'me@example.com', extra: token });
@@ -247,6 +368,66 @@ test('scheduler refuses foreign persisted IDs, coalesces duplicate jobs and appl
   assert.equal(await controller.scheduleAdaptiveRefresh(ctx, { hasPendingWork: true }), true);
   assert.notEqual(sdk.work.jobs[0].isDeepIdle, true);
   assert.equal(sdk.work.jobs.length, 1);
+});
+
+test('scheduler refuses unavailable required enums without disturbing the previous job', async t => {
+  const controller = new NativeWorkSchedulerController();
+  const ctx = { applicationInfo: { name: job.bundleName } };
+  const { NetworkType, ChargingType } = sdk.work;
+  t.after(() => Object.assign(sdk.work, { NetworkType, ChargingType }));
+  Object.assign(sdk.work, { starts: 0, stops: 0, jobs: [job] });
+  for (const [key, incomplete] of [['NetworkType', { NETWORK_TYPE_ANY: 1 }], ['ChargingType', {}]]) {
+    for (const value of [undefined, incomplete]) {
+      sdk.work[key] = value;
+      assert.equal(await controller.scheduleAdaptiveRefresh(ctx), false);
+    }
+    Object.defineProperty(sdk.work, key, { configurable: true, get() { throw Error('unsupported'); } });
+    try {
+      assert.equal(await controller.schedulePeriodicRefresh(ctx), false);
+    } finally {
+      delete sdk.work[key];
+      Object.assign(sdk.work, { NetworkType, ChargingType });
+    }
+  }
+  assert.equal(sdk.work.starts + sdk.work.stops, 0);
+  assert.deepEqual(sdk.work.jobs, [job]);
+});
+
+test('scheduler verifies a persisted job by ID before cancellation without inventory', async t => {
+  const controller = new NativeWorkSchedulerController();
+  const ctx = { applicationInfo: { name: job.bundleName } };
+  const { obtainAllWorks } = sdk.work;
+  t.after(() => { sdk.work.obtainAllWorks = obtainAllWorks; delete sdk.work.getWorkStatus; });
+  Object.assign(sdk.work, { obtainAllWorks: undefined, stops: 0, jobs: [job] });
+  const cancel = () => controller.cancelPeriodicRefresh(ctx);
+  assert.equal(await cancel(), false);
+  sdk.work.getWorkStatus = async () => { throw Error('unavailable'); };
+  assert.equal(await cancel(), false);
+  for (const status of [undefined, { ...job, bundleName: 'other' }, { ...job, workId: job.workId + 1 }]) {
+    sdk.work.getWorkStatus = async () => status;
+    assert.equal(await cancel(), false);
+  }
+  assert.equal(sdk.work.stops, 0);
+  sdk.work.getWorkStatus = async id => sdk.work.jobs.find(j => j.workId === id);
+  assert.equal(await cancel(), true);
+  assert.equal(sdk.work.stops, 1);
+  assert.deepEqual(sdk.work.jobs, []);
+});
+
+test('scheduler ignores null starts and releases a stalled run on a metadata-free stop', async t => {
+  const ability = new Scheduler();
+  const gate = Promise.withResolvers();
+  const get = t.mock.method(sdk.widgets, 'get', () => gate.promise);
+  for (const missing of [null, undefined]) {
+    ability.onWorkStart(missing);
+    assert.equal(get.mock.callCount(), 0);
+  }
+  const run = ability.runBackgroundMaintenance();
+  ability.onWorkStop(null);
+  assert.equal(await run, 0);
+  assert.equal(get.mock.callCount(), 1);
+  gate.resolve('');
+  await turn();
 });
 
 test('forget cannot clear a later Hub generation while waiting for ownership or the storage queue', async t => {
@@ -337,7 +518,41 @@ test('watched sample cursor and rows commit together, including retry after a re
   assert.equal(await save(sample('b', 20)), false);
   const snapshot = await load();
   assert.deepEqual(snapshot.cursor, { id: 'b', endMs: 20 });
-  assert.deepEqual(snapshot.samples.map(s => s.id).sort(), ['a', 'b']);
+  assert.deepEqual(snapshot.samples.map(s => s.id), ['old', 'a', 'b']);
+});
+
+test('malformed persisted cursors recover from retained samples without losing late IDs or rewinding', async () => {
+  const backing = storage(), now = 10 * 86400000;
+  const save = (...samples) => sync.saveWatchedSampleSnapshot(backing, 'hr', { type: 'hr', asOfMs: now, samples }, 'late');
+  const load = () => sync.loadWatchedSampleSnapshot(backing, 'hr', 'late');
+  const high = sample('z', now - 10);
+  await save(high);
+  const [[key, raw]] = backing.data;
+  for (const cursor of [null, {}, { id: '', endMs: now }, { id: 42, endMs: now }, { id: 'bad', endMs: -1 },
+    { id: 'bad', endMs: 1.5 }, { id: 'bad', endMs: '0' }, { id: 'bad', endMs: Number.MAX_SAFE_INTEGER + 1 }]) {
+    backing.data.set(key, JSON.stringify({ ...JSON.parse(raw), cursor }));
+    assert.equal((await load()).cursor, undefined);
+    const late = sample('late', now - 86400000), tie = sample('a', high.endMs);
+    assert.equal(await save(late, high, tie, sample('expired', 1)), true);
+    assert.equal(await save(late, tie), false);
+    assert.deepEqual((await load()).samples, [late, tie, high]);
+    assert.deepEqual((await load()).cursor, { id: high.id, endMs: high.endMs });
+    assert.equal(await save(sample('later', now - 100)), true);
+    assert.deepEqual((await load()).cursor, { id: high.id, endMs: high.endMs });
+    assert.equal(await save(sample('new', now)), true);
+    assert.deepEqual((await load()).cursor, { id: 'new', endMs: now });
+  }
+});
+
+test('a replay larger than watch capacity cannot evict newer rows or starve the next page', async () => {
+  const backing = storage(), count = health.MAX_WATCHED_SAMPLES_PER_TYPE;
+  const samples = Array.from({ length: count * 2 + 1 }, (_, i) => sample(`id-${i}`, i + 1));
+  const replay = () => sync.saveWatchedSampleSnapshot(backing, 'hr', { type: 'hr', asOfMs: samples.length, samples }, 'full');
+  for (let i = 0; i < 3; i++) assert.equal(await replay(), true);
+  assert.equal(await replay(), false);
+  const snapshot = await sync.loadWatchedSampleSnapshot(backing, 'hr', 'full');
+  assert.deepEqual(snapshot.samples, samples.slice(-count));
+  assert.equal(snapshot.cursor.endMs, samples.length);
 });
 
 test('denied and revoked health reads do not prompt, spin, or advance the durable watermark', async () => {
@@ -394,6 +609,94 @@ test('a revocation while the daily put is awaiting storage rolls back the durabl
   gate.resolve();
   assert.equal(await pending, false);
   assert.deepEqual([...backing.data.entries()], before);
+});
+
+test('OS read grant revoked during put restores the previous daily cursor or deletes a first write', async () => {
+  const now = Date.now(), kit = sdk.health;
+  for (const prior of [false, true]) {
+    const backing = storage(), scope = `os-revoke-${prior}`;
+    kit.granted = [{ id: 1 }];
+    kit.read = req => [{ startTime: req.endTime, fields: { step: 12 } }];
+    const refresh = at => sync.refreshLockedSnapshotIfStale({}, backing, at, scope);
+    if (prior) assert.equal(await refresh(now - 86400000), true);
+    const before = [...backing.data];
+    const started = Promise.withResolvers(), gate = Promise.withResolvers();
+    backing.put = async (key, value) => { started.resolve(); await gate.promise; backing.data.set(key, value); };
+    const pending = refresh(now);
+    await started.promise;
+    const checks = kit.checks;
+    kit.granted = [];
+    gate.resolve();
+    assert.equal(await pending, false);
+    assert.equal(kit.checks, checks + 1);
+    assert.deepEqual([...backing.data], before);
+    assert.equal(await refresh(now), false);
+    assert.equal(kit.checks, checks + 1);
+  }
+});
+
+test('a partial local midnight advances daily progress without treating newer metrics as future skew', async () => {
+  const now = new Date(2026, 10, 2, 12).getTime(), backing = storage();
+  const midnight = new Date(2026, 10, 2).getTime(), start = new Date(2026, 10, 1, 12).getTime();
+  const rows = Array.from({ length: 4096 }, (_, i) => ({ startTime: start + i, fields: { step: 1 } }));
+  rows.push({ startTime: now, fields: { step: 3 } });
+  sdk.health.granted = [{ id: 1 }];
+  sdk.health.read = req => rows.filter(r => r.startTime >= req.startTime).slice(req.offset, req.offset + req.count);
+  const refresh = () => sync.refreshLockedSnapshotIfStale({}, backing, now, 'partial');
+  const load = () => sync.loadSummarySnapshot(backing, 'partial');
+  const newer = { asOfMs: now - 1000, windowDays: 7, metrics: ['steps'], rows: { '2026-11-01': { steps: 9000 } } };
+  await sync.saveSummarySnapshot(backing, newer, 'partial');
+  assert.equal(await refresh(), true);
+  const partial = await load();
+  assert.equal(partial.dailyThroughMs, midnight);
+  assert.equal(partial.asOfMs, newer.asOfMs);
+  assert.equal(partial.rows['2026-11-01'].steps, 9000);
+  sync.resetMemoryCache();
+  assert.equal(await refresh(), true);
+  const complete = await load();
+  assert.equal(complete.dailyThroughMs, now);
+  assert.equal(complete.asOfMs, now);
+  assert.equal(complete.rows['2026-11-01'].steps, 9000);
+  assert.equal(complete.rows['2026-11-02'].steps, 3);
+});
+
+test('daily refresh replays yesterday across DST and replaces totals without double counting', async () => {
+  const backing = storage(), now = new Date(2026, 10, 2, 12).getTime();
+  const yesterday = new Date(2026, 10, 1).getTime(), starts = [];
+  const rows = [{ startTime: yesterday + 1, fields: { step: 10 } }, { startTime: now, fields: { step: 3 } }];
+  sdk.health.granted = [{ id: 1 }];
+  sdk.health.read = req => { starts.push(req.startTime); return rows.filter(r => r.startTime >= req.startTime); };
+  const refresh = at => sync.refreshLockedSnapshotIfStale({}, backing, at, 'wearable');
+  assert.equal(await refresh(now), true);
+  rows.splice(1, 0, { startTime: yesterday + 2, fields: { step: 7 } });
+  assert.equal(await refresh(now + 3600000), true);
+  assert.equal(await refresh(now + 7200000), true);
+  assert.deepEqual(starts.slice(1), [yesterday, yesterday]);
+  const saved = await sync.loadSummarySnapshot(backing, 'wearable');
+  assert.equal(saved.rows['2026-11-01'].steps, 17);
+  assert.equal(saved.rows['2026-11-02'].steps, 3);
+});
+
+test('dense historical overlap cannot use up the page budget for today', async () => {
+  const backing = storage(), now = new Date(2026, 10, 2, 12).getTime();
+  const start = new Date(2026, 10, 1, 12).getTime(), today = new Date(2026, 10, 2).getTime();
+  const refresh = at => sync.refreshLockedSnapshotIfStale({}, backing, at, 'overlap');
+  sdk.health.granted = [{ id: 1 }];
+  sdk.health.read = () => [{ startTime: start, fields: { step: 7 } }];
+  assert.equal(await refresh(now - 3600000), true);
+  const requests = [];
+  sdk.health.read = req => {
+    requests.push(req);
+    if (req.startTime >= today || req.offset >= 16384) return [{ startTime: now, fields: { step: 8 } }];
+    return Array.from({ length: req.count }, (_, i) => ({ startTime: start + req.offset + i, fields: { step: 1 } }));
+  };
+  assert.equal(await refresh(now), true);
+  assert.equal(requests.at(-1).startTime, today);
+  assert.equal(requests.at(-1).offset, 0);
+  const saved = await sync.loadSummarySnapshot(backing, 'overlap');
+  assert.equal(saved.dailyThroughMs, now);
+  assert.equal(saved.rows['2026-11-01'].steps, 7);
+  assert.equal(saved.rows['2026-11-02'].steps, 8);
 });
 
 test('daily pagination probes exact EOF and resumes dense histories at a local day boundary', async () => {

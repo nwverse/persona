@@ -84,7 +84,7 @@ export function buildWidgetRefreshWorkInfo(
   context: common.Context | undefined,
   cycleMs: number = DEFAULT_WORK_SCHEDULER_CYCLE_MS,
   options?: ScheduleRefreshOptions
-): workScheduler.WorkInfo {
+): workScheduler.WorkInfo | undefined {
   const safeCycle = computeAdaptiveWorkCycleMs({
     baseCycleMs: cycleMs,
     consecutiveFailures: options?.consecutiveFailures,
@@ -100,15 +100,24 @@ export function buildWidgetRefreshWorkInfo(
     workId: WIDGET_REFRESH_WORK_ID,
     bundleName: resolveBundleName(context),
     abilityName: WORK_SCHEDULER_ABILITY_NAME,
-    networkType: constraints.wifiOnly ? (workScheduler.NetworkType.NETWORK_TYPE_WIFI ?? workScheduler.NetworkType.NETWORK_TYPE_ANY) :
-      workScheduler.NetworkType.NETWORK_TYPE_ANY,
     isRepeat: true,
     isPersisted: true,
     repeatCycleTime: safeCycle
   };
-  if (constraints.chargingOnly && workScheduler.ChargingType) {
-    info.isCharging = true;
-    info.chargerType = workScheduler.ChargingType.CHARGING_PLUGGED_ANY;
+  // A missing SDK enum must not turn deferred maintenance into an unrestricted job.
+  try {
+    const network = constraints.wifiOnly ? workScheduler.NetworkType.NETWORK_TYPE_WIFI :
+      workScheduler.NetworkType.NETWORK_TYPE_ANY;
+    if (!Number.isInteger(network)) return undefined;
+    info.networkType = network;
+    if (constraints.chargingOnly) {
+      const charger = workScheduler.ChargingType.CHARGING_PLUGGED_ANY;
+      if (!Number.isInteger(charger)) return undefined;
+      info.isCharging = true;
+      info.chargerType = charger;
+    }
+  } catch (_) {
+    return undefined;
   }
   if (constraints.idleOnly) {
     info.isDeepIdle = true;
@@ -148,16 +157,26 @@ export class NativeWorkSchedulerController {
   }
 
   // A persisted ID can outlive this controller. Never replace or cancel a foreign registration.
-  private async refreshRegistration(context: common.Context, gen: number): Promise<boolean> {
+  private async refreshRegistration(context: common.Context, gen: number, cancelling: boolean = false): Promise<boolean> {
     try {
-      if (typeof workScheduler.obtainAllWorks !== 'function') return true;
-      const works = await workScheduler.obtainAllWorks();
-      if (gen !== this.scheduleGeneration) return false;
-      this.registered = undefined;
-      const matching = works.filter((work: workScheduler.WorkInfo): boolean => work.workId === WIDGET_REFRESH_WORK_ID);
-      if (matching.length === 0) return true;
-      const work = matching[0];
-      if (matching.length !== 1 || work.bundleName !== resolveBundleName(context) ||
+      let work: workScheduler.WorkInfo;
+      if (typeof workScheduler.obtainAllWorks === 'function') {
+        const works = await workScheduler.obtainAllWorks();
+        if (gen !== this.scheduleGeneration) return false;
+        this.registered = undefined;
+        const matching = works.filter((job: workScheduler.WorkInfo): boolean => job.workId === WIDGET_REFRESH_WORK_ID);
+        if (matching.length === 0) return true;
+        if (matching.length !== 1) return false;
+        work = matching[0];
+      } else {
+        // An empty process cache does not prove a persisted job was cancelled.
+        if (!cancelling) return true;
+        if (typeof workScheduler.getWorkStatus !== 'function') return this.registered !== undefined;
+        work = await workScheduler.getWorkStatus(WIDGET_REFRESH_WORK_ID);
+        if (gen !== this.scheduleGeneration) return false;
+        this.registered = undefined;
+      }
+      if (!work || work.bundleName !== resolveBundleName(context) ||
         !isWidgetRefreshWork(work.workId, work.abilityName)) return false;
       this.registered = work;
       return true;
@@ -182,6 +201,7 @@ export class NativeWorkSchedulerController {
   private installRefresh(context: common.Context, cycleMs: number, options?: ScheduleRefreshOptions): boolean {
     try {
       const next = buildWidgetRefreshWorkInfo(context, cycleMs, options);
+      if (!next) return false;
       const previous = this.registered;
       if (previous) {
         if (previous.bundleName !== next.bundleName) return false;
@@ -251,7 +271,7 @@ export class NativeWorkSchedulerController {
   async cancelPeriodicRefresh(context: common.Context): Promise<boolean> {
     const gen = ++this.scheduleGeneration;
     if (!isWorkSchedulerSupported()) return false;
-    const owned = await this.refreshRegistration(context, gen);
+    const owned = await this.refreshRegistration(context, gen, true);
     if (!owned || gen !== this.scheduleGeneration) return false;
     const previous = this.registered;
     if (!previous) return true;

@@ -1205,13 +1205,13 @@ export default function wave35MegaE2ETests(): void {
     });
 
     it('verifies_wave35_pushkit_diagnostics_masking_and_safety', 0, async (): Promise<void> => {
-      // 1. Token masking & non-reversible fingerprint
+      // 1. Token masking & local fingerprint
       expect(maskPushKitToken('')).assertEqual('');
-      expect(maskPushKitToken('abcd')).assertEqual('****');
-      expect(maskPushKitToken('12345678')).assertEqual('12...78');
+      expect(maskPushKitToken('abcd')).assertEqual('[redacted]');
+      expect(maskPushKitToken('12345678')).assertEqual('[redacted]');
       const rawToken = 'push-token-alpha-beta-9876';
       const masked = maskPushKitToken(rawToken);
-      expect(masked).assertEqual('push-t...9876');
+      expect(masked).assertEqual('[redacted]');
       expect(masked === rawToken).assertFalse();
 
       const fp1 = computePushKitTokenFingerprint(rawToken);
@@ -1235,7 +1235,7 @@ export default function wave35MegaE2ETests(): void {
       });
       expect(diagSnap.status).assertEqual('registered');
       expect(diagSnap.hasToken).assertTrue();
-      expect(diagSnap.maskedToken).assertEqual('push-t...9876');
+      expect(diagSnap.maskedToken).assertEqual('[redacted]');
       expect(diagSnap.tokenLength).assertEqual(rawToken.length);
       expect(diagSnap.tokenFingerprint).assertEqual(fp1);
       expect(diagSnap.messageCount).assertEqual(5);
@@ -1267,7 +1267,7 @@ export default function wave35MegaE2ETests(): void {
       if (pushCached.getTokenForCopy() === cachedRaw) {
         expect(cachedInspect.registered).assertTrue();
         expect(cachedInspect.status).assertEqual('registered');
-        expect(cachedInspect.maskedToken).assertEqual('cached...abcd');
+        expect(cachedInspect.maskedToken).assertEqual('[redacted]');
       }
 
       const incoming = pushCached.handleIncoming('IM', {

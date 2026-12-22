@@ -120,14 +120,14 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
   }
 
   onWorkStart(work: workScheduler.WorkInfo): void {
-    if (!isWidgetRefreshWork(work.workId, work.abilityName) || !this.belongsToApp(work)) return;
+    if (!work || !isWidgetRefreshWork(work.workId, work.abilityName) || !this.belongsToApp(work)) return;
     void this.runBackgroundMaintenance(undefined, work);
   }
 
   onWorkStop(work: workScheduler.WorkInfo): void {
     // A stop without metadata still revokes our sole in-flight execution.
-    if (work.workId !== undefined && work.workId !== WIDGET_REFRESH_WORK_ID) return;
-    if (work.abilityName && work.abilityName !== WORK_SCHEDULER_ABILITY_NAME) return;
+    if (work?.workId !== undefined && work.workId !== WIDGET_REFRESH_WORK_ID) return;
+    if (work?.abilityName && work.abilityName !== WORK_SCHEDULER_ABILITY_NAME) return;
     this.cancelRun?.();
   }
 
