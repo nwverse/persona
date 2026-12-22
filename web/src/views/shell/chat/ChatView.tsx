@@ -24,7 +24,7 @@ import { invalidateOverviewPanel } from "../../../lib/use-shortcuts";
 import { runShortcut } from "../../../lib/shortcuts";
 import { resumeInTerminal, terminalResume } from "../../../lib/agent-resume";
 import { openLink } from "../../../lib/links";
-import { closePanel, getPanel, openPanel, preloadSidePanel, togglePanel, usePanel, useSidePanelHeader, type Panel } from "../../../lib/panel";
+import { closePanel, directoryPanelKey, getPanel, openPanel, preloadSidePanel, togglePanel, usePanel, useSidePanelHeader, type Panel } from "../../../lib/panel";
 import { usePhoneNavMode } from "../../../lib/phone-nav";
 import { backgroundPanelOf, isWorkflowsCommand, latestWorkflowRun, openBackgroundPanel, provideBackgroundChat, WORKFLOWS_COMMAND } from "../../../lib/background-panel";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../../lib/mesh";
@@ -87,6 +87,8 @@ import { Icon } from "../../../ui/icons";
 import { subscribe as subscribeLook } from "../../../ui/look";
 import { warmMarkdown } from "../../../ui/MarkdownOnDemand";
 import { CodeTerminal } from "../../../ui/code-terminal";
+import { chatTasks, workspaceOf } from "../../../lib/workspace";
+import { chatAgents } from "../../WorkspaceTabs";
 import { workspaceLab } from "../../../lib/labs";
 import { locateInSidebar, sidebarLocateTarget, type SidebarLocateTarget } from "../../../lib/sidebar-api";
 import { HOME_FEATURE } from "../../../lib/shell-entry";
@@ -661,6 +663,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const landAt = requestedAt || sourceTarget || undefined;
   const embeddedSub = splitSubagentLink(sid);
   const { session: runtimeSession, detail, retry: retryDetail, known: runtimeKnown } = useRuntimeSession(mid, sid, !embeddedSub);
+  // A Persona conversation's `/persona/<id>` link need not name its computer: the page then takes it from the assistant's
+  // conversation list, which can be stale (a conversation made since, on another computer). "Not found"'s Retry reads
+  // that list again first, so the page can find where the conversation runs: a new computer starts a new lookup there,
+  // the same one looks again. Only on the person's click, through the same assistant read the page already makes.
+  const retryNotFound = useCallback(() => {
+    if (!assistant) return retryDetail();
+    void Promise.resolve(refreshAssistant()).catch(() => {}).finally(() => retryDetail());
+  }, [assistant, retryDetail]);
   const heldSubRow = useChildRow(mid, sid);
   const embeddedParent = useStore((s) => (embeddedSub ? (s.sessions[mid] ?? []).find((x) => x.session_id === embeddedSub.parent) : undefined));
   const syntheticEmbedded = useMemo<Session | undefined>(() => {
@@ -1104,17 +1114,23 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const opening = Boolean(assistant) && !tr.items.length && outgoing > 0;
 
   // ── the middle of an agent's page: its conversation, or its terminal in place (lib/session-view.ts) ──
-  const [termKept, setTermKept] = useState(false);
+  const [terminalState, setTerminalState] = useState<"closed" | "open" | { refusedPane?: string }>("closed");
+  const refused = typeof terminalState === "object";
+  const unsupported = refused || Boolean(session && !sessionCan(session, "terminal"));
   const hasCurrentTerminal = terminalAvailable !== false && !assistant && canShowTerminal(session);
-  // Once opened, the terminal owns its connection state. Inventory errors and transient session projections must
-  // not replace it with chat and rebuild xterm on the next update. Input remains authorized by the hub/node.
-  const canKeepTerminal = Boolean(inPage && !assistant && (hasCurrentTerminal || termKept));
+  // Keep a live connection across inventory gaps and temporary history projections. An explicit
+  // refusal from the live host or the terminal RPC ends it, even if the page was already open.
+  const accessRevoked = !session?.source_kind && session?.status !== "unknown" && session?.capabilities?.terminal === false;
+  // A refusal belongs to the pane. A refreshed inventory of the same pane must not start another connection.
+  if (refused && hasCurrentTerminal && session?.pane_id && session.pane_id !== terminalState.refusedPane) setTerminalState("closed");
+  const termKept = terminalState === "open" && !accessRevoked;
+  const canKeepTerminal = Boolean(inPage && !assistant && !refused && (hasCurrentTerminal || termKept));
   const openFiles = () => session && togglePanel({ kind: "files", mid, sid, cwd: session.cwd });
   const [view, setView] = useSessionView(mid, sid, canKeepTerminal);
   const switchable = Boolean(inPage && !assistant && (canKeepTerminal || view === "term"));
   // The terminal connects when first shown and stays connected while the page is on screen (the chat is hidden under it,
   // not gone: coming back is instant). In the background while chat is shown, it lets the pane go.
-  if (canKeepTerminal && view === "term" && !termKept) setTermKept(true);
+  if (canKeepTerminal && view === "term" && !termKept) setTerminalState("open");
   useEffect(() => {
     // a failed prefetch is not an error yet: the lazy load retries it on the switch, under PageBoundary
     if (switchable) loadTerminal().catch(() => {});
@@ -1123,7 +1139,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   viewNow.current = view;
   useEffect(() => {
     if (!termKept || view === "term") return;
-    const drop = () => setTermKept(false);
+    const drop = () => setTerminalState("closed");
     const hide = () => document.visibilityState === "hidden" && drop();
     document.addEventListener("visibilitychange", hide);
     const timer = hasCurrentTerminal ? setTimeout(drop, 30_000) : 0;
@@ -5116,6 +5132,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onActivity={isMain ? openActivity : undefined}
         topCenter={topCenter}
         view={switchable ? view : undefined}
+        terminalUnavailable={view === "term" && !termKept}
         onView={switchable ? setView : undefined}
         onTerminal={openTerminal}
         viewDot={view === "term" && (interactions.length > 0 || state === "needs_you")}
@@ -5175,7 +5192,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       )}
       {backPage && (cameFrom ? <Suspense fallback={null}><HandoffBack onDismiss={() => setCameFrom(null)} /></Suspense> : cameFrom === undefined ? <Suspense fallback={null}><InboxBack key={`${mid}/${sid}`} mid={mid} sid={sid} session={session} /></Suspense> : null)}
       {/* a known session keeps its chat: a failed background read is retried quietly (runtime-session.ts) */}
-      {archivedHere ? <Suspense><ArchivedNotice session={archivedHere} /></Suspense> : notFound ? <Suspense fallback={null}><LazyNotFoundNotice assistant={Boolean(assistant)} retry={retryDetail} /></Suspense> : noDetails && <SessionDetailNotice error={detail.error} retry={retryDetail} />}
+      {archivedHere ? <Suspense><ArchivedNotice session={archivedHere} /></Suspense> : notFound ? <Suspense fallback={null}><LazyNotFoundNotice assistant={Boolean(assistant)} retry={retryNotFound} /></Suspense> : noDetails && <SessionDetailNotice error={detail.error} retry={retryDetail} />}
       {closedTodo && (
         <Suspense><ClosedTaskNotice todo={closedTodo} writable={canCompose && !stoppedLine} /></Suspense>
       )}
@@ -5821,9 +5838,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           {/* Files opens beside it (the Files panel, as on the "Terminal" page); the page's header is the panel's, so the panel keeps a toolbar of its own controls ("Single pane" / "Full view"…) */}
           <PageBoundary page={`term:${mid}/${sid}`}>
             <Suspense fallback={<div className="flex h-full items-center justify-center"><Loading /></div>}>
-              {termKept ? <TerminalPanel mid={mid} sid={sid} onFiles={session?.cwd ? openFiles : undefined} onClose={() => setView("chat")} embedded /> : (
-                <div role="status" data-terminal-unavailable className="flex h-full items-center justify-center text-ink-3">
-                  {t("work-entry.terminal_unavailable")}
+              {termKept ? <TerminalPanel mid={mid} sid={sid} onFiles={session?.cwd ? openFiles : undefined} onClose={() => setView("chat")} onUnsupported={() => setTerminalState({ refusedPane: session?.pane_id })} embedded /> : (
+                <div role="status" data-terminal-unavailable className="flex h-full items-center justify-center p-4 text-center text-ink-2">
+                  {unsupported ? t("chat-chatview.terminal_unsupported") : t("work-entry.terminal_unavailable")}
                 </div>
               )}
             </Suspense>
@@ -6028,6 +6045,7 @@ export const Header = memo(function Header({
   topCenter: navigation,
   view,
   onView,
+  terminalUnavailable,
   onTerminal,
   viewDot,
   termDot,
@@ -6082,6 +6100,7 @@ export const Header = memo(function Header({
   topCenter?: React.ReactNode;
   /** On an agent's page with a terminal to show: the view in the middle, and how to change it (the terminal button). */
   view?: SessionView;
+  terminalUnavailable?: boolean;
   onView?: (view: SessionView) => void;
   /** Shows the agent's terminal as its stopped line's Terminal does (in place, or its page's terminal view). */
   onTerminal?: () => void;
@@ -6206,19 +6225,19 @@ export const Header = memo(function Header({
   };
   // a task's or an Agent's side panel leaves the space's other agents out of ⋯
   const others = chrome || !fixed.menu.has("space-agents") ? [] : siblings.filter((s) => s.session_id !== session?.session_id);
-  // the session's files and Git open in the side panel (docs/web/web.md "Side panel"); the assistant has none. Its terminal is
+  // Files and Git open in the side panel (docs/web/web.md "Side panel"). The Agent's terminal is
   // the page's other view, switched in place (view / onView)
   const ownPanel = session && panelBelongsToAgent(panel, session.machine_id, session.session_id);
   const here = (kind: Panel["kind"]) => Boolean(ownPanel && panel?.kind === kind);
   // the live screen of the computer the conversation runs on (a switched Persona chat's current one), in the side panel
   // beside it, as the phone opens it from a chat (the owner, 2026-12-04): where that Mac shares its screen
-  const screenMid = session ? executionMachineId(session) : "";
+  const executionMid = executionMachineId(session);
   const screenOffered = useStore((s) => {
-    const m = screenMid ? s.machines.find((x) => x.id === screenMid) : undefined;
+    const m = executionMid ? s.machines.find((x) => x.id === executionMid) : undefined;
     return Boolean(fixed.controls.has("screen") && m && showsScreen(m) && standaloneOn(SCREEN_PAGE, s));
   });
-  const screenOpen = panel?.kind === "screen" && panel.mid === screenMid;
-  const openScreen = () => { if (screenMid) togglePanel({ kind: "screen", mid: screenMid }); };
+  const screenOpen = panel?.kind === "screen" && panel.mid === executionMid;
+  const openScreen = () => { if (executionMid) togglePanel({ kind: "screen", mid: executionMid }); };
   const showTerminal = Boolean(view && onView);
   const isAgentMenu = Boolean(session && !session.assistant && !assistant && !main && chrome?.kind !== "task");
   // the background supervisor has no side chat (lib/side-chat.ts canAskOnTheSide)
@@ -6237,7 +6256,6 @@ export const Header = memo(function Header({
   const openPanelTerminal = chrome && openSideTerminal && session && !showTerminal && !assistant && canShowTerminal(session)
     ? () => openSideTerminal(session.machine_id, session.session_id)
     : undefined;
-  const showFiles = Boolean(session && !assistant && session.cwd);
   // Settings › Labs › "Right-hand workspace" (#30419): the side panel's own buttons fold into one Workspace button, in an
   // Agent chat Session overview's place (its first tab, D3), in a Persona chat Tasks'; Files, Screen and Terminal are its
   // tabs (⌘J and ⋯ still switch the middle). Main Chat and Directions resume their own worker instead of the
@@ -6252,10 +6270,41 @@ export const Header = memo(function Header({
     onSelect: () => { if ((assistant && (main || direction) && !panel) || !runShortcut("right-panel")) first(); },
   });
   const flipView = () => view && onView?.(otherView(view));
-  const openFiles = () => session && togglePanel({ kind: "files", mid: session.machine_id, sid: session.session_id, cwd: session.cwd });
+  const assistantFiles = useStore((s) => {
+    if (!assistant || !session || workspace || chrome || !executionMid) return;
+    const sid = session.session_id;
+    const leader = direction || assistantInfo?.leaders?.includes(sid);
+    if (!main && !leader) return;
+    const bound = leader && (session.workspace_cwd?.trim() || session.worktree?.trim() || session.repo_root?.trim());
+    if (bound) return { mid: executionMid, sid, cwd: bound };
+
+    const manager = session.manager || assistantInfo?.manager || defaultManager();
+    const tasks = chatTasks(s.todos, sid, manager, defaultManager()).filter((todo) => !todo.done_at && !todo.cancelled_at);
+    const workers = chatAgents(tasks, s.sessions);
+    const followed = workspaceOf({ persona: true, mid: "", sid: main ? "" : sid }).subject;
+    const worker = workers.find((a) => a.cwd && a.mid === followed?.mid && a.sid === followed.sid)
+      ?? workers.find((a) => a.cwd);
+    if (worker?.cwd) return { mid: worker.mid, sid: worker.sid, cwd: worker.cwd };
+
+    const cwd = session.cwd?.trim() || assistantInfo?.cwd?.trim();
+    if (cwd) return { mid: executionMid, sid, cwd };
+  });
+  const files = !assistant && session?.cwd
+    ? { mid: session.machine_id, sid: session.session_id, cwd: session.cwd }
+    : assistantFiles;
+  const showFiles = Boolean(files);
+  const filesSelected = assistant
+    ? panel?.kind === "files" && !!files && directoryPanelKey(panel) === directoryPanelKey(files)
+    : here("files");
+  const openFiles = () => {
+    if (!files) return;
+    const target = { kind: "files" as const, ...files };
+    if (assistant) openPanel(filesSelected ? null : target, { push: false });
+    else togglePanel(target);
+  };
   const openGit = () => session && togglePanel({ kind: "git", mid: session.machine_id, sid: session.session_id, cwd: session.current_cwd || session.current_worktree || session.cwd });
   // the session's dev server, from a browser on its computer (docs/web/preview.md); a hub without previews offers none
-  const previews = useStore((s) => hubHas(s.features, PREVIEW_FEATURE));
+  const previews = useStore((s) => !assistant && hubHas(s.features, PREVIEW_FEATURE));
   const openPreview = () => session && togglePanel({ kind: "preview", mid: session.machine_id, sid: session.session_id, cwd: session.cwd });
   const openReview = () => session && togglePanel({ kind: "review", mid: session.machine_id, sid: session.session_id, cwd: session.cwd });
   const reviews = useStore((s) => hubHas(s.features, REVIEW_FEATURE));
@@ -6395,8 +6444,8 @@ export const Header = memo(function Header({
     offeredHeaderActions.push({
       id: CONVERSATION_FILES,
       menuKey: "files",
-      active: here("files") || here("git"),
-      checked: here("files"),
+      active: filesSelected || here("git"),
+      checked: filesSelected,
       onSelect: openFiles,
     });
   }
@@ -6553,28 +6602,28 @@ export const Header = memo(function Header({
       pressed: muted,
       onSelect: () => { void flipMute(); },
     });
-  }
-  if (showFiles && (compactHeaderWidth || gitProjectedPinned)) {
-    offeredHeaderActions.push({
-      id: CONVERSATION_GIT,
-      menuKey: "git",
-      label: "Git",
-      icon: "git",
-      active: here("git"),
-      checked: here("git"),
-      onSelect: openGit,
-    });
-  }
-  if (showFiles && reviews) {
-    offeredHeaderActions.push({
-      id: CONVERSATION_REVIEW_CHANGES,
-      menuKey: "review",
-      label: t("chat-chatview.review_changes"),
-      icon: "pullRequest",
-      active: here("review"),
-      checked: here("review"),
-      onSelect: openReview,
-    });
+    if (showFiles && (compactHeaderWidth || gitProjectedPinned)) {
+      offeredHeaderActions.push({
+        id: CONVERSATION_GIT,
+        menuKey: "git",
+        label: "Git",
+        icon: "git",
+        active: here("git"),
+        checked: here("git"),
+        onSelect: openGit,
+      });
+    }
+    if (showFiles && reviews) {
+      offeredHeaderActions.push({
+        id: CONVERSATION_REVIEW_CHANGES,
+        menuKey: "review",
+        label: t("chat-chatview.review_changes"),
+        icon: "pullRequest",
+        active: here("review"),
+        checked: here("review"),
+        onSelect: openReview,
+      });
+    }
   }
   if (session) {
     offeredHeaderActions.push({
@@ -6629,7 +6678,7 @@ export const Header = memo(function Header({
     projectedPlacements,
   );
   const toolbarHasTerminal = toolbar.some((action) => action.key === CONVERSATION_TERMINAL);
-  const terminalVariant = projected?.entries.find(
+  const terminalVariant = terminalUnavailable ? "icon-label" : projected?.entries.find(
     (entry) => entry.id === CONVERSATION_TERMINAL,
   )?.variant;
   const overflowMenuItems: MenuItem[] = overflow.flatMap((action) => {
@@ -6937,7 +6986,7 @@ export const Header = memo(function Header({
         <ChatHeaderActions action={{
           key: CONVERSATION_TERMINAL,
           icon: view === "chat" ? "terminal" : "chat",
-          label: t(view === "chat" ? "lib-terminals.terminal" : "chat-chatview.chat"),
+          label: terminalUnavailable ? t("agentmenus.back_to_chat") : t(view === "chat" ? "lib-terminals.terminal" : "chat-chatview.chat"),
           variant: "icon-label",
           attentionDot: (view === "term" ? viewDot : termDot) ? { title: t("chat-chatview.terminal_waits_you"), terminalWaits: view === "chat" } : undefined,
           onSelect: flipView,
