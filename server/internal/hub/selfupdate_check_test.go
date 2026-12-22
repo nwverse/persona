@@ -1,9 +1,12 @@
+//go:build !hub_shard || hub_update
+
 package hub
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -109,7 +112,7 @@ func TestUpdateCheckPreservesInstall(t *testing.T) {
 					if len(app.out) == 0 {
 						t.Fatal("check did not broadcast the refreshed view")
 					}
-					publicActive := publicUpdateView(active, h.userLang())
+					publicActive := updateprogram.PublicUpdateView(active, h.userLang())
 					for len(app.out) > 0 {
 						var event struct{ Update updateView }
 						if err := json.Unmarshal(<-app.out, &event); err != nil {

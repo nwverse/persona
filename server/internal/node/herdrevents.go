@@ -6,12 +6,12 @@ import (
 	"strings"
 	"time"
 
-	termherdr "github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // Watcher signals, pacing and subscription/backoff loops moved to
-// agentexec/termhost/herdr (signals.go, events_run.go). This file keeps the
+// node/agentexec/termhost/herdr (signals.go, events_run.go). This file keeps the
 // Node-bound snapshot/registry methods, the engine lock and historical aliases.
 
 const slowSnapshot = termherdr.SlowSnapshot
@@ -53,10 +53,7 @@ func (n *Node) livePanes() []string {
 	defer n.mu.Unlock()
 	panes := make([]string, 0, len(n.agents))
 	for _, a := range n.agents {
-		if n.hosts.Ref(a.PaneID).Kind != host.Herdr {
-			continue
-		}
-		if a.PaneID != "" && !slices.Contains(panes, a.PaneID) {
+		if a.PaneID != "" && n.hosts.Ref(a.PaneID).Kind == host.Herdr && !slices.Contains(panes, a.PaneID) {
 			panes = append(panes, a.PaneID)
 		}
 	}
@@ -77,7 +74,10 @@ func (n *Node) panesChanged() {
 func (n *Node) hostDue(kind string, last time.Time, kicked bool) bool {
 	sig, ok := n.watcherSignal(kind)
 	if !ok {
-		return true
+		// TmuxHost supplies no inventory. Its empty tick would supersede a
+		// switch probe every second. Native CLI discovery still runs each tick.
+		_, passive := n.hosts.Get(kind).(*tmuxHost)
+		return !passive || last.IsZero() || kicked
 	}
 	return termherdr.HostDue(sig, last, kicked, n.hostHasTraex(kind))
 }

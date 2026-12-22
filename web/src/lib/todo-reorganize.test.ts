@@ -1,12 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
 import type { DirectionTree } from "./direction-tree";
 import type { Todo } from "./todos";
-
-const api = vi.fn(async (_path: string, _init?: unknown): Promise<unknown> => ({ updated: [] }));
-vi.mock("./api", async (orig) => ({
-  ...(await orig<typeof import("./api")>()),
-  api: (path: string, init?: unknown) => api(path, init),
-}));
 
 const {
   MAX_REORGANIZE_IDS,
@@ -14,7 +9,6 @@ const {
   canTransferSupervision,
   eligibleParentTargets,
   reorganizeDirectionOptions,
-  reorganizeTodos,
 } = await import("./todo-reorganize");
 
 const makeTodo = (id: string, title: string, extra: Partial<Todo> = {}): Todo => ({
@@ -26,11 +20,6 @@ const makeTodo = (id: string, title: string, extra: Partial<Todo> = {}): Todo =>
 });
 
 describe("todo-reorganize helpers (#14758)", () => {
-  beforeEach(() => {
-    api.mockReset();
-    api.mockResolvedValue({ updated: [] });
-  });
-
   describe("canTransferSupervision", () => {
     it("allows transfer only for non-empty active direction targets", () => {
       const active = new Set(["dir-active"]);
@@ -207,51 +196,17 @@ describe("todo-reorganize helpers (#14758)", () => {
     });
   });
 
-  describe("reorganizeTodos", () => {
-    it("POSTs to the task-workspace module twin first with json body and headers", async () => {
-      const updated = [{ id: "t1", title: "Task 1", part_of: "goal-1", direction_id: "" }];
-      api.mockResolvedValueOnce({ updated, transferred_ids: ["t1"] });
-
-      const req = {
-        ids: ["t1"],
-        part_of: "goal-1",
-        include_children: false,
-        transfer_supervision: false,
-      };
-      const res = await reorganizeTodos(req);
-
-      expect(api).toHaveBeenCalledWith(
-        "/modules/task-workspace/reorganize",
-        expect.objectContaining({
-          method: "POST",
-          json: req,
-        }),
-      );
-      expect(res).toEqual({ updated, transferred_ids: ["t1"] });
-    });
-
-    it("falls back to /todos/reorganize once on a strict pre-handler route 404", async () => {
-      const { ApiError } = await import("./api");
-      api
-        .mockRejectedValueOnce(new ApiError(404, "Not Found", { code: "not_found", error: "Not Found" }))
-        .mockResolvedValueOnce({ updated: [], transferred_ids: [] });
-
-      const req = { ids: ["t1"], part_of: "", include_children: false, transfer_supervision: false };
-      await reorganizeTodos(req);
-
-      expect(api).toHaveBeenNthCalledWith(1, "/modules/task-workspace/reorganize", expect.anything());
-      expect(api).toHaveBeenNthCalledWith(2, "/todos/reorganize", expect.objectContaining({ method: "POST" }));
-      expect(api).toHaveBeenCalledTimes(2);
-    });
-
-    it("does not replay when the twin answers a handler-level business 404", async () => {
-      const { ApiError } = await import("./api");
-      api.mockRejectedValueOnce(new ApiError(404, "todo not found", { code: "todo_not_found", error: "todo not found" }));
-
-      const req = { ids: ["missing"], include_children: false, transfer_supervision: false };
-      await expect(reorganizeTodos(req)).rejects.toBeInstanceOf(ApiError);
-      expect(api).toHaveBeenCalledTimes(1);
-      expect(api).toHaveBeenCalledWith("/modules/task-workspace/reorganize", expect.anything());
-    });
+  it("keeps the headless core source free of any HTTP transport or feature-module route coupling", () => {
+    // todo-reorganize.ts is listed in schema/core-paths.txt: core must not name, import, or call a
+    // module route. The old core POST /todos/reorganize transport was removed (zero production callers);
+    // the live module client owns POST /modules/task-workspace/reorganize. This file keeps only the
+    // pure draft/validation/option rules.
+    const source = readFileSync(new URL("./todo-reorganize.ts", import.meta.url), "utf8");
+    expect(source).not.toContain("task-workspace");
+    expect(source).not.toContain("/modules/");
+    expect(source).not.toContain("/todos/reorganize");
+    expect(source).not.toContain("apiTaskTwin");
+    expect(source).not.toMatch(/\bapi[<(]/);
+    expect(source).not.toContain("currentHeaders");
   });
 });

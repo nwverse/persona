@@ -12,8 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 // What the terminal browser's and the sidebar's context menus change on a computer (docs/integrations/terminal.md "Node menus"):
@@ -266,6 +266,9 @@ func (n *Node) runAgentInPane(ctx context.Context, pane, launcher string) (*prot
 	}
 	if _, err := terminalLauncher(launcher, ""); err != nil { // an app's launcher (claudedesktop_new.go)
 		return nil, err
+	}
+	if strings.HasPrefix(launcher, agyProfilePrefix) {
+		return nil, errors.New("agy-profile: managed Antigravity profiles run through the companion, not directly in a terminal pane")
 	}
 	p, err := n.listedPane(ctx, pane)
 	if err != nil {
