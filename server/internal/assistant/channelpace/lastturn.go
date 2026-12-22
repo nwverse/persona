@@ -17,7 +17,7 @@ type LastTurnPort interface {
 }
 
 // LastTurnOf returns the conversation's last asked text, its assembled answer
-// and a stable turn identity (the last item id, else its timestamp). ok is
+// and the identity of its last answer part (the item ID, else its timestamp). ok is
 // false when there is no answer or the watched mirror already covered the
 // turn. It is the moved body of the root channelLastTurnOf.
 func LastTurnOf(ctx context.Context, p LastTurnPort, machine, session string) (asked, answer, turn string, ok bool) {
@@ -38,15 +38,28 @@ func LastTurnMatching(ctx context.Context, p LastTurnPort, machine, session stri
 			asked = strings.TrimSpace(it.Text)
 		}
 	}
-	var texts []string
-	for _, part := range channel.Answer(items) {
-		texts = append(texts, part.Text)
+	// A trailing notice otherwise resets Answer's segment, leaving only its last
+	// block. Notices between answer segments still separate those segments.
+	for len(items) > 0 {
+		kind := items[len(items)-1].Kind
+		if kind != proto.KindNotice && kind != "turn_duration" {
+			break
+		}
+		items = items[:len(items)-1]
+	}
+	parts := channel.Answer(items)
+	if len(parts) == 0 {
+		return asked, "", "", false
+	}
+	texts := make([]string, len(parts))
+	for i, part := range parts {
+		texts[i] = part.Text
+	}
+	last := parts[len(parts)-1]
+	turn = last.ID
+	if turn == "" && !last.TS.IsZero() {
+		turn = last.TS.UTC().Format(time.RFC3339Nano)
 	}
 	answer = strings.TrimSpace(strings.Join(texts, "\n\n"))
-	if n := len(items); n > 0 {
-		if turn = items[n-1].ID; turn == "" {
-			turn = items[n-1].TS.UTC().Format(time.RFC3339Nano)
-		}
-	}
 	return asked, answer, turn, answer != ""
 }

@@ -490,8 +490,8 @@ func (s *Service) extensionMirrorChecked(ctx context.Context, machine, session s
 	channelpace.MirrorChecked(ctx, channelPorts{s}, machine, session, quietCleared)
 }
 
-// channelLastTurnOf is channelLastTurn with what tells this turn from another with the same words: its last item's ID
-// (else its time), so two runs that asked and answered alike are still two turns.
+// channelLastTurnOf identifies the turn by its last answer item's ID (else its time).
+// This distinguishes turns that asked and answered with the same words.
 func (s *Service) channelLastTurnOf(ctx context.Context, machine, session string) (string, string, string, bool) {
 	return channelpace.LastTurnOf(ctx, channelPorts{s}, machine, session)
 }
