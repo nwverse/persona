@@ -54,7 +54,10 @@ def register(d):
         how = (req.query.get("how") or [""])[0]
         if how not in HOWS:
             return h.send_json({"error": "how: one of " + ", ".join(HOWS)}, 400)
-        ms = int((req.query.get("ms") or ["800"])[0])
+        ms = (req.query.get("ms") or ["800"])[0]
+        if not ms.isdigit():
+            return h.send_json({"error": "ms: a whole number of milliseconds"}, 400)
+        ms = int(ms)
         with hub.REQUEST_LOCK:
             ix = next((x for x in hub.INTERACTIONS if x["id"] == wanted), None)
             if ix is None:
