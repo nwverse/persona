@@ -91,10 +91,7 @@ func TestHealthFollowsItsModule(t *testing.T) {
 			if s.healthOn() == absent {
 				t.Fatalf("Health layer loaded = %v with the module off = %v", s.healthOn(), off)
 			}
-			for _, pattern := range []string{
-				"GET /api/v1/assistant",
-				"GET /api/v1/assistant/memory",
-			} {
+			for _, pattern := range []string{"GET /api/v1/assistant", "GET /api/v1/assistant/memory"} {
 				if !slices.Contains(s.Routes(), pattern) {
 					t.Fatalf("Core Health read route %s disappeared with the module off=%v", pattern, off)
 				}

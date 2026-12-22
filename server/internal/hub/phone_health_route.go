@@ -2,52 +2,25 @@ package hub
 
 import (
 	"context"
-	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 )
 
-// Health and workout phone tools rely on Apple HealthKit (or Health Connect on Android). On Apple devices HealthKit's
-// authoritative store lives on iPhone (iOS), whereas iPadOS devices must be skipped so an always-on charging iPad
-// neither hijacks health routing nor masks an offline iPhone's wake failure.
+func isPhoneHealthTool(name string) bool  { return taskcaps.IsPhoneHealthTool(name) }
+func isIPadOSName(osName string) bool     { return taskcaps.IsIPadOSName(osName) }
+func isIOSPhoneOSName(osName string) bool { return taskcaps.IsIOSPhoneOSName(osName) }
+func isAndroidOSName(osName string) bool  { return taskcaps.IsAndroidOSName(osName) }
 
-func isPhoneHealthTool(name string) bool {
-	return strings.HasPrefix(name, "phone_health_") ||
-		strings.HasPrefix(name, "phone_workouts_") ||
-		strings.HasPrefix(name, "phone_workout_")
-}
-
-// healthModuleDisabled reports whether phone health tools must be held off.
-// Strictly requires a live connected default manager that explicitly announces BOTH "modules" and "module.health".
-// Fail-closed before handshake, during disconnect/restart/switch, and on older managers without "modules".
 func (h *Hub) healthModuleDisabled() bool {
 	id := h.defaultOwner(context.Background())
-	for _, manager := range h.busRoster() {
-		if manager.ID != id {
-			continue
+	for _, m := range h.busRoster() {
+		if m.ID == id {
+			return !taskcaps.HealthModuleAllowed(true, m.Features, h.managerModuleFeatures(m))
 		}
-		if !slices.Contains(manager.Features, managerModulesMarker) {
-			return true
-		}
-		return !slices.Contains(h.managerModuleFeatures(manager), "module.health")
 	}
 	return true
-}
-
-func isIPadOSName(osName string) bool {
-	s := strings.ToLower(strings.TrimSpace(osName))
-	return s == "ipados" || strings.HasPrefix(s, "ipados ")
-}
-
-func isIOSPhoneOSName(osName string) bool {
-	s := strings.ToLower(strings.TrimSpace(osName))
-	return s == "ios" || strings.HasPrefix(s, "ios ")
-}
-
-func isAndroidOSName(osName string) bool {
-	s := strings.ToLower(strings.TrimSpace(osName))
-	return s == "android" || strings.HasPrefix(s, "android ")
 }
 
 // phoneDeviceHints snapshots per-device OS and push kind hints outside h.mu so routing and wake helpers never acquire

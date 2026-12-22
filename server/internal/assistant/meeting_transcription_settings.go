@@ -256,6 +256,9 @@ func (s *Service) transcriptionReadyAwait() bool {
 }
 
 func (s *Service) refreshTranscriptionReady(ctx context.Context) {
+	if !s.recordingOn() {
+		return
+	}
 	c := &s.transcriptionReady
 	if !c.probe.TryLock() {
 		return
@@ -309,9 +312,7 @@ func (s *Service) transcriptionReadyLoop(ctx context.Context) {
 	c.mu.Unlock()
 	ticker := time.NewTicker(transcriptionReadyInterval)
 	defer ticker.Stop()
-	if s.recordingOn() {
-		s.refreshTranscriptionReady(ctx)
-	}
+	s.refreshTranscriptionReady(ctx)
 	s.dictationReadyNow(s.settings(ctx))
 	for {
 		select {
@@ -324,9 +325,7 @@ func (s *Service) transcriptionReadyLoop(ctx context.Context) {
 			c.mu.Unlock()
 		case <-wake:
 		}
-		if s.recordingOn() {
-			s.refreshTranscriptionReady(ctx)
-		}
+		s.refreshTranscriptionReady(ctx)
 		s.dictationReadyNow(s.settings(ctx))
 	}
 }

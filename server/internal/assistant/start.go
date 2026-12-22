@@ -791,7 +791,7 @@ func (s *Service) start(ctx context.Context, p StartParams) (proto.Session, erro
 		return proto.Session{}, badRequest(errors.New("a guest conversation is neither the main one nor in a space"))
 	}
 	if p.Space == SpaceHealth && !s.healthOn() {
-		return proto.Session{}, badRequest(errors.New("health module is disabled"))
+		return proto.Session{}, badRequest(errHealthDisabled)
 	}
 	if p.Main {
 		return s.startMain(ctx, p)
@@ -801,7 +801,7 @@ func (s *Service) start(ctx context.Context, p StartParams) (proto.Session, erro
 
 func (s *Service) startConversationOn(ctx context.Context, p StartParams, main bool) (sess proto.Session, err error) {
 	if p.Space == SpaceHealth && !s.healthOn() {
-		return proto.Session{}, badRequest(errors.New("health module is disabled"))
+		return proto.Session{}, badRequest(errHealthDisabled)
 	}
 	machine := p.MachineID
 	if machine == "" {
