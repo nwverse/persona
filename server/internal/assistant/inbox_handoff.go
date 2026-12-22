@@ -361,14 +361,12 @@ func (s *Service) sendHandoffTo(ctx context.Context, to SessionRef, text, op str
 	return err
 }
 
-// noteHandoff records that the main conversation to got the item (op: the request's client id), keeping the latest
-// handoffsMax, and puts it on the chain once per conversation. Under b.mu.
+// noteHandoff records a synchronous handoff to the main conversation under b.mu.
 func (b *inboxBook) noteHandoff(it *InboxItem, to SessionRef, op string, now time.Time) {
 	b.noteHandoffTarget(it, inboxHandoffTarget{MachineID: to.MachineID, SessionID: to.SessionID, Main: true}, op, now, it.ExternalReviewGen)
 }
 
-// noteHandoffTarget records that conversation target got the item (op: the request's client id), keeping the latest
-// handoffsMax, and puts it on the chain once per conversation. Under b.mu.
+// Under b.mu, retain the last handoffsMax receipts at their send-time generation and one chain entry per session.
 func (b *inboxBook) noteHandoffTarget(it *InboxItem, target inboxHandoffTarget, op string, now time.Time, generation uint64) {
 	it.Handoffs = inboxreconcile.AppendHandoff(it.Handoffs, InboxHandoff{MachineID: target.MachineID, SessionID: target.SessionID, At: now.UTC(), Op: op, ReviewGeneration: generation}, handoffsMax)
 	for _, e := range it.Chain {
@@ -436,9 +434,8 @@ func (it *InboxItem) currentHandoffs() []InboxHandoff {
 	return inboxreconcile.CurrentHandoffs(it.Handoffs, it.hasExternalReviewHistory(), it.ExternalReviewGen)
 }
 
-// handedItem is the item inbox_suggest's item names for conversation sid, under b.mu: the item of its own processing
-// conversation, as without item (from nil), or one handed to sid (from: that conversation). A refusal is said so the
-// model answers in the chat instead.
+// Under b.mu, resolve inbox_suggest to its processing agent (nil ref) or a current handoff.
+// A rejection tells the conversation to answer in chat instead.
 func (b *inboxBook) handedItem(id, sid string) (*InboxItem, *SessionRef, error) {
 	it := b.items[id]
 	var h *InboxHandoff
@@ -555,8 +552,7 @@ func (s *Service) actOnHandedSuggestion(ctx context.Context, it *InboxItem, g *I
 		b.chainAdd(it, rejectedEntry(l, g.Text, now))
 		note = &inboxNote{Name: prompts.NoteRejected, Text: g.Text}
 	case in.Action == suggestInstruct:
-		// This instruction goes back to the handoff recipient. Revoke a
-		// pending review without revoking the recipient's own receipt.
+		// The owner is asking this recipient to revise the suggestion. Keep its current receipt.
 		if it.ExternalReview != nil {
 			it.invalidateExternalReview()
 		}
