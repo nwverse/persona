@@ -803,9 +803,12 @@ func TestDecisionsQuerySensitivePortraits(t *testing.T) {
 
 type sceneMemoryReader struct {
 	fakeMemoryReader
-	asked []wire.MemoryEntriesParams
-	scene []extmgr.MemorySourceRead
+	configured bool
+	asked      []wire.MemoryEntriesParams
+	scene      []extmgr.MemorySourceRead
 }
+
+func (r *sceneMemoryReader) MemorySceneConfigured() bool { return r.configured }
 
 func (r *sceneMemoryReader) MemorySceneReads(_ context.Context, _ extmgr.MemoryReadBounds, p wire.MemoryEntriesParams) []extmgr.MemorySourceRead {
 	r.asked = append(r.asked, p)
@@ -858,6 +861,24 @@ func TestMemoryScenePreservesPoolMetadata(t *testing.T) {
 	r.scene = append(r.scene, extmgr.MemorySourceRead{Name: "new", Extension: "sample", Pages: qaMemoryPage(wire.MemoryEntry{ID: "added", Text: "sample", Status: "active"}), Drops: map[string]int{"where": 1}})
 	if b := read(); b.Tagged || b.StandingBytes != 4096 || !slices.Equal(b.Names, []string{"new", "pool"}) || b.Drops["old"] != 2 || b.Drops["sample/where"] != 1 || len(pool.Drops) != 1 {
 		t.Fatal(b)
+	}
+}
+
+func TestMemorySceneConfiguredDiscardsPool(t *testing.T) {
+	s, src := memoryExtensionService(t, true)
+	pool := src.batch
+	r := &sceneMemoryReader{configured: true, scene: []extmgr.MemorySourceRead{{Err: context.DeadlineExceeded}}}
+	s.setMemorySources(r)
+	if !memoryapp.SceneConfigured(s.memoryExtension) {
+		t.Fatal("configured scene capability was lost at the memory source")
+	}
+	read := func() memoryExtensionBatch { return s.sceneBatch(t.Context(), memoryapp.Scene{}, false, pool) }
+	if b := read(); len(b.Entries) != 0 || len(b.Names) != 0 || b.StandingBytes != 0 {
+		t.Fatal("failed configured scene read reused the pool", b)
+	}
+	r.scene = []extmgr.MemorySourceRead{{Name: "scene", Extension: "sample", SceneMatched: true, Pages: qaMemoryPage(wire.MemoryEntry{ID: "scene-entry", Text: "sample", Status: "active"})}}
+	if b := read(); len(b.Entries) != 1 || !slices.Equal(b.Names, []string{"scene"}) {
+		t.Fatal("configured scene read included the pool", b)
 	}
 }
 
