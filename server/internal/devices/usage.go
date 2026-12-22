@@ -291,7 +291,7 @@ func (d *Devices) saveUsage(ctx context.Context, st usageStore, writes []usageWr
 	owners := d.usageOwners(ctx, writes)
 	batch := make([]db.UsageWrite, len(writes))
 	for i, w := range writes {
-		batch[i] = db.UsageWrite{Machine: w.machine, Buckets: w.buckets, ReplaceFrom: w.replaceFrom, Add: w.add, Dirs: w.dirs, Directions: w.allocations(owners), SessionShards: w.sessionShards}
+		batch[i] = db.UsageWrite{Machine: w.machine, Buckets: w.buckets, ReplaceFrom: w.replaceFrom, Add: w.add, Dirs: w.dirs, Directions: w.allocations(owners), SessionShards: w.sessionShards, OwnerLookup: owners}
 	}
 	wctx, cancel := context.WithTimeout(ctx, usageWriteTimeout)
 	defer cancel()

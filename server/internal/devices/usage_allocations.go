@@ -58,7 +58,7 @@ func allocateUsage(machine string, b proto.UsageBucket, sessions map[string]prot
 			continue
 		}
 		owner := lookup(machine, session, b.Minute)
-		if owner.DirectionID == "" {
+		if owner.DirectionID == "" || owner.Role == "" {
 			owner = unassignedUsage
 		}
 		i, ok := byOwner[owner]

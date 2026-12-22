@@ -709,7 +709,10 @@ func (s *Service) usageOwners(ctx context.Context) (devices.UsageOwnerLookup, er
 			delete(special, key) // registered for workers, no leader conversation
 		}
 	}
-	owners := managerhost.NewUsageMembership(cfg.Main, special, known)
+	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, known)
+	if err != nil {
+		return nil, err
+	}
 	for key, e := range s.directionEntries(records) {
 		owners.File(key, e.Direction, e.live())
 	}

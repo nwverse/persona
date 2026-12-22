@@ -544,3 +544,47 @@ func (d *DB) OlderPersonaStarts(ctx context.Context, machine string) ([]string, 
 	}
 	return ids, rows.Err()
 }
+
+// PersonaStartedSessions returns the (machine_id, session_id) pairs started by
+// Persona (including launch_transcript aliases) active since cutoff (or all
+// when cutoff is zero), mapped to the earliest known started_at timestamp
+// (zero when started_at_unknown is set). External-resume rows and legacy
+// unknown-start observations without a launcher or directory are excluded.
+func (d *DB) PersonaStartedSessions(ctx context.Context, since time.Time) (map[[2]string]time.Time, error) {
+	var cutoff *time.Time
+	if !since.IsZero() {
+		cutoff = &since
+	}
+	rows, err := d.pool.Query(ctx, `SELECT n.machine_id, origin.id, n.started_at,
+			COALESCE((model.value->>'started_at_unknown') = 'true', false)
+		FROM node_sessions n
+		LEFT JOIN LATERAL (SELECT s.value FROM settings s
+			WHERE s.key = 'node_model.' || n.machine_id || '.' || n.session_id LIMIT 1) model ON true
+		CROSS JOIN LATERAL (VALUES (n.session_id), (model.value->>'launch_transcript')) origin(id)
+		WHERE ($1::timestamptz IS NULL OR n.started_at >= $1 OR n.updated_at >= $1 OR n.creation_id <> '')
+		AND (model.value->>'external_resume') IS DISTINCT FROM 'true'
+		AND (n.launcher <> '' OR n.cwd <> '' OR (model.value->>'started_at_unknown') IS DISTINCT FROM 'true')
+		AND origin.id <> ''`, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[[2]string]time.Time{}
+	for rows.Next() {
+		var key [2]string
+		var startedAt time.Time
+		var unknown bool
+		if err := rows.Scan(&key[0], &key[1], &startedAt, &unknown); err != nil {
+			return nil, err
+		}
+		if unknown {
+			startedAt = time.Time{}
+		} else {
+			startedAt = startedAt.UTC()
+		}
+		if prev, ok := out[key]; !ok || (!startedAt.IsZero() && (prev.IsZero() || startedAt.Before(prev))) {
+			out[key] = startedAt
+		}
+	}
+	return out, rows.Err()
+}

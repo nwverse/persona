@@ -649,10 +649,13 @@ func (s *Service) superviseTodo(ctx context.Context, id, supervisor string, done
 		v.Supervisor, v.DoneWhen, v.ExpectMinutes = supervisor, cleanDoneWhen(doneWhen), max(0, min(expect, 24*60))
 		return true
 	}
-	var err error
-	if s.isLeader(ctx, supervisor) {
+	dir, err := supervisor, error(nil)
+	if !s.isLeader(ctx, dir) {
+		dir, _, _ = s.directionForTodo(ctx, Todo{Supervision: &Supervision{Supervisor: supervisor}})
+	}
+	if dir != "" {
 		_, _, err = s.updateSupervisionGuardedAt(ctx, id, time.Now().UTC(), nil, change,
-			db.TodoSupervisionGuard{DirectionID: &supervisor, DirectionIfEmpty: true})
+			db.TodoSupervisionGuard{DirectionID: &dir, DirectionIfEmpty: true})
 	} else {
 		_, _, err = s.updateSupervision(ctx, id, change)
 	}

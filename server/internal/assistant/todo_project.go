@@ -17,8 +17,7 @@ import (
 // todoProject is the slug of the live knowledge-base project name names (its slug, name or an alias); "" for "". An
 // error when the knowledge base can't be read or has no such project.
 func (s *Service) todoProject(ctx context.Context, name string) (string, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
+	if name = strings.TrimSpace(name); name == "" {
 		return "", nil
 	}
 	e, err := s.knowledge.Get(ctx)
@@ -50,11 +49,10 @@ func ownProject(e *kb.Engine, t Todo) *kb.Project {
 	if t.Project == "" {
 		return nil
 	}
-	p := e.FindProject(t.Project)
-	if p == nil || !p.Live() || p.Status == "ignored" {
-		return nil
+	if p := e.FindProject(t.Project); p != nil && p.Live() && p.Status != "ignored" {
+		return p
 	}
-	return p
+	return nil
 }
 
 // setCreatedDirection resolves creation context once and stores even an unassigned direction.
@@ -63,8 +61,13 @@ func (s *Service) setCreatedDirection(ctx context.Context, row *db.TodoRow) {
 	if row.DirectionID == "" && !row.DirectionStored {
 		if s.isLeader(ctx, row.Origin) {
 			row.DirectionID = row.Origin
-		} else if parent, ok := s.todoNow(row.PartOf); ok {
+		} else if parent, ok := s.todoNow(row.PartOf); ok && parent.DirectionID != "" {
 			row.DirectionID = parent.DirectionID
+		} else if ok {
+			row.DirectionID, _, _ = s.directionForTodo(ctx, parent)
+		}
+		if row.DirectionID == "" && row.Origin != "" {
+			row.DirectionID, _, _ = s.directionForTodo(ctx, Todo{Supervision: &Supervision{Supervisor: row.Origin}})
 		}
 	}
 	row.DirectionStored = true
@@ -88,25 +91,13 @@ func (s *Service) directionForTodo(ctx context.Context, t Todo) (string, *direct
 			return "", nil, false
 		}
 	}
-	cfg := s.settings(ctx)
-	if lead == "" || lead == cfg.Main {
+	if !s.isLeader(ctx, lead) {
 		return "", nil, false
 	}
-	found := false
-	for _, id := range cfg.Leaders {
-		if id == lead {
-			found = true
-			break
-		}
+	if d := s.directionOf(lead); d != nil && d.EndedAt == nil {
+		return lead, d, true
 	}
-	if !found {
-		return "", nil, false
-	}
-	d := s.directionOf(lead)
-	if d == nil || d.EndedAt != nil {
-		return "", nil, false
-	}
-	return lead, d, true
+	return "", nil, false
 }
 
 // uniqueLeaderSupervisorAbove validates leaderAbove instead of accepting its first map-order match. Historical and
@@ -126,17 +117,11 @@ func (s *Service) uniqueLeaderSupervisorAbove(t Todo) (string, bool) {
 	defer s.todos.mu.RUnlock()
 	for _, lead := range s.todos.todos {
 		for _, a := range lead.Agents {
-			if a.MachineID != machine || a.SessionID != session || a.Source != sourceLeader {
-				continue
-			}
-			if lead.Supervision == nil || lead.Supervision.Supervisor == "" {
+			if a.MachineID != machine || a.SessionID != session || a.Source != sourceLeader || lead.Supervision == nil || lead.Supervision.Supervisor == "" {
 				continue
 			}
 			supervisor := lead.Supervision.Supervisor
-			if _, _, ref := parseLeaderRef(supervisor); ref {
-				return "", false
-			}
-			if candidate != "" && candidate != supervisor {
+			if _, _, ref := parseLeaderRef(supervisor); ref || (candidate != "" && candidate != supervisor) {
 				return "", false
 			}
 			candidate = supervisor
