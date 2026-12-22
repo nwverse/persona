@@ -164,6 +164,10 @@ func TestCalendarDeviceAskReplacesNearExpiry(t *testing.T) {
 	if got, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarAskSets, nil); err != nil || got == before || auth.begunCount() != 2 {
 		t.Fatalf("fresh ask near expiry = %q, %v (%d pages), want a new page", got, err, auth.begunCount())
 	}
+	want := append(slices.Clone(calendarAskSets[1]), scopeOffline)
+	if got := auth.asked("device_2"); !slices.Equal(got, want) {
+		t.Fatalf("replacement scopes = %v, want %v", got, want)
+	}
 }
 
 func TestCalendarDeviceAskReplacesUnavailableCoarseScope(t *testing.T) {
@@ -217,6 +221,71 @@ func TestCalendarDeviceReplacementKeepsBothRequestedSets(t *testing.T) {
 				t.Fatalf("replacement asks for %v, want both sets", got)
 			}
 		})
+	}
+}
+
+func TestMeetingGrantCompletesDuringCalendarScopeRead(t *testing.T) {
+	w, auth := newTwoCodeWorld(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	held := &heldScopeListAuth{twoCodeAuth: auth, reading: make(chan struct{}), release: make(chan struct{})}
+	w.svc.userAuth = held
+	w.ua.openedScopes = calendarAskSets[1]
+	meetingDone := make(chan struct{}, 1)
+	if _, err := w.svc.AskOwner(ctx, "ou_owner", [][]string{{MeetingScope}}, func() { meetingDone <- struct{}{} }); err != nil {
+		t.Fatal(err)
+	}
+	calendarErr := make(chan error, 1)
+	go func() {
+		_, err := w.svc.AskOwner(ctx, "ou_owner", calendarAskSets, nil)
+		calendarErr <- err
+	}()
+	select {
+	case <-held.reading:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the calendar ask did not start reading app scopes")
+	}
+	auth.complete("device_1")
+	select {
+	case <-meetingDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the meeting grant did not complete while the calendar scope read was blocked")
+	}
+	close(held.release)
+	select {
+	case err := <-calendarErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the calendar ask did not finish after the scope read")
+	}
+	if !grantHolds(t, w, MeetingScope) {
+		t.Fatal("the meeting grant was not kept")
+	}
+}
+
+func TestMeetingAskIgnoresKeptCalendarScopesAfterRestart(t *testing.T) {
+	w, auth := newTwoCodeWorld(t)
+	w.svc.ownerPoll = time.Hour
+	w.ua.openedScopes = calendarAskSets[1]
+	const held = "docx:document:readonly"
+	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_owner", "acc", "ref", time.Hour)
+	setBindingGranted(t, w, key, []string{held}, "")
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{CalendarScope}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	again := NewService(w.host)
+	again.userAuth, again.now, again.ownerPoll = auth, w.now, time.Hour
+	if _, ok := again.OwnerAskLink(t.Context(), "ou_owner", calendarAskSets); !ok {
+		t.Fatal("the restarted hub did not find the kept calendar page")
+	}
+	if _, err := again.AskOwner(t.Context(), "ou_owner", [][]string{{MeetingScope}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{MeetingScope, scopeOffline, held}
+	if got := auth.asked("device_2"); !slices.Equal(got, want) {
+		t.Fatalf("meeting ask scopes = %v, want %v", got, want)
 	}
 }
 
@@ -316,6 +385,21 @@ type twoCodeAuth struct {
 	polls  map[string]int
 	// holdFirst, when set, holds the first DeviceBegin's answer until it is closed.
 	holdFirst chan struct{}
+}
+
+type heldScopeListAuth struct {
+	*twoCodeAuth
+	reading, release chan struct{}
+}
+
+func (a *heldScopeListAuth) GrantedUserScopes(ctx context.Context, app larksyncwire.App) ([]string, error) {
+	close(a.reading)
+	select {
+	case <-a.release:
+		return a.twoCodeAuth.GrantedUserScopes(ctx, app)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (a *twoCodeAuth) DeviceBegin(_ context.Context, _ larksyncwire.App, scopes []string) (larksyncwire.DeviceChallenge, error) {

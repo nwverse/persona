@@ -308,6 +308,14 @@ func (s *Service) planOwnerGrant(ctx context.Context, st *syncState, app larksyn
 	if b := st.ownerBinding(ownerOpenID); b != nil && b.authorized() {
 		plan.granted = b.GrantedScopes
 	}
+	if len(sets) == 1 {
+		s.ownerMu.Lock()
+		if a := s.ownerAsk; a != nil && a.owner == ownerOpenID {
+			plan.pending = slices.Clone(a.scopes)
+		}
+		s.ownerMu.Unlock()
+		return plan
+	}
 	now := s.clock()
 	for _, p := range asks {
 		if p != nil && p.AuthOwner == ownerOpenID && now.Before(p.AuthExpiresAt) {
@@ -315,7 +323,7 @@ func (s *Service) planOwnerGrant(ctx context.Context, st *syncState, app larksyn
 		}
 	}
 	// A scope that is absent from the app's granted list can still belong to the owner's saved grant.
-	if len(sets) > 1 && slices.Contains(plan.pending, CalendarScope) && !slices.Contains(plan.granted, CalendarScope) {
+	if slices.Contains(plan.pending, CalendarScope) && !slices.Contains(plan.granted, CalendarScope) {
 		opened, err := plan.opened()
 		plan.replaceCoarse = err == nil && !slices.Contains(opened, CalendarScope) && coversScopes(opened, sets[1])
 	}
@@ -343,6 +351,7 @@ func (p ownerGrantPlan) ownerGrantScopes(sets [][]string, browser bool) ([]strin
 // AskOwnerInBrowser joins or starts the primary bot's browser authorization for one of the scope sets, offline_access,
 // and the scopes the owner's own grant already holds (without enabling daily sync or changing binding tier), and
 // returns the URL to open; /lark-oauth completes it via callback.
+// Concurrent taps are serialized so the second can reuse the first page.
 func (s *Service) AskOwnerInBrowser(ctx context.Context, ownerOpenID, redirect string, sets [][]string) (string, error) {
 	if !s.CanAskOwnerInBrowser(ctx) || strings.TrimSpace(ownerOpenID) == "" || len(sets) == 0 {
 		return "", errUnavailable
@@ -536,17 +545,14 @@ func (s *Service) pollOwner(ctx context.Context, a *ownerAsk, app larksyncwire.A
 			interval += 5 * time.Second
 			wait = interval
 		case res.Status == larksyncwire.DeviceDone:
-			// A replacement can cancel this poll while the token is coming back.
-			s.ownerBegin.Lock()
-			defer s.ownerBegin.Unlock()
-			if ctx.Err() != nil {
-				return
-			}
 			if res.Token.OpenID != a.owner {
 				// Someone else opened the page (it was forwarded): their grant is not the owner's, and is not kept.
 				finish()
 				s.host.Logf("lark sync: the meeting authorization was given by someone other than the owner; not kept")
 				return
+			}
+			if ctx.Err() != nil {
+				return // replaced while it was asked (a newer authorization that covers it keeps the grant)
 			}
 			if _, err := s.adoptAs(context.WithoutCancel(ctx), larksyncwire.PrimaryBot, "", "", app, res.Token, false); err != nil {
 				finish()

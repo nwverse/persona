@@ -358,18 +358,6 @@ func (s *Service) callbackWithPurpose(ctx context.Context, state, code string) (
 		return "", errExchange
 	}
 	scopedGrant := len(p.AuthScopes) > 0
-	if scopedGrant {
-		// A new calendar page may have been saved while Feishu was exchanging the old code.
-		s.ownerBegin.Lock()
-		defer s.ownerBegin.Unlock()
-		current, err := s.load(ctx)
-		if err != nil {
-			return "", err
-		}
-		if pending := current.binding(p.Key); pending == nil || pending.AuthState != state {
-			return "", errState
-		}
-	}
 	if scopedGrant && tok.OpenID != p.AuthOwner {
 		// Someone else opened the page (it was forwarded): their grant is not the owner's, and is not kept.
 		s.dropBinding(ctx, p.Key)

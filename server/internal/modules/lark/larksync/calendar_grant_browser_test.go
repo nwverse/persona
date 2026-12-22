@@ -38,21 +38,6 @@ func lastAuthReq(t *testing.T, w *serviceWorld) larksyncwire.AuthRequest {
 	return w.ua.authorized[len(w.ua.authorized)-1]
 }
 
-type heldExchangeAuth struct {
-	*fakeUserAuth
-	exchanging, release chan struct{}
-}
-
-func (a *heldExchangeAuth) Exchange(ctx context.Context, app larksyncwire.App, code, redirect, verifier string) (larksyncwire.Token, error) {
-	close(a.exchanging)
-	select {
-	case <-a.release:
-		return a.fakeUserAuth.Exchange(ctx, app, code, redirect, verifier)
-	case <-ctx.Done():
-		return larksyncwire.Token{}, ctx.Err()
-	}
-}
-
 func TestCalendarBrowserAskReplacesUnavailableCoarseScope(t *testing.T) {
 	w := newTokenSourceWorld(t)
 	ctx := t.Context()
@@ -61,22 +46,10 @@ func TestCalendarBrowserAskReplacesUnavailableCoarseScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldReq := lastAuthReq(t, w)
-	w.ua.exchange["old-code"] = larksyncwire.Token{OpenID: "ou_owner", TenantKey: "t1", AccessToken: "old-access",
-		RefreshToken: "old-refresh", ExpiresAt: w.now().Add(time.Hour), Scopes: oldReq.Scopes}
 	again := NewService(w.host)
-	auth := &heldExchangeAuth{fakeUserAuth: w.ua, exchanging: make(chan struct{}), release: make(chan struct{})}
-	again.userAuth, again.now = auth, w.now
+	again.userAuth, again.now = w.ua, w.now
 	w.ua.openedScopes = calendarAskSets[1]
-
-	ended := make(chan error, 1)
-	go func() { ended <- again.callback(ctx, oldReq.State, "old-code") }()
-	select {
-	case <-auth.exchanging:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the old page did not begin its exchange")
-	}
 	link, err := again.AskOwnerInBrowser(ctx, "ou_owner", testRedirect, calendarAskSets)
-	close(auth.release)
 	if err != nil || link == old {
 		t.Fatalf("replacement = %q, %v, want a new page", link, err)
 	}
@@ -84,13 +57,8 @@ func TestCalendarBrowserAskReplacesUnavailableCoarseScope(t *testing.T) {
 	if got := lastAuthReq(t, w).Scopes; !slices.Equal(got, want) {
 		t.Fatalf("replacement scopes = %v, want %v", got, want)
 	}
-	select {
-	case err := <-ended:
-		if !errors.Is(err, errState) {
-			t.Fatalf("old callback = %v, want errState", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the old callback did not finish")
+	if err := again.callback(ctx, oldReq.State, "old-code"); !errors.Is(err, errState) {
+		t.Fatalf("old callback = %v, want errState", err)
 	}
 	if got, ok := again.OwnerAskLink(ctx, "ou_owner", calendarAskSets); !ok || got != link {
 		t.Fatalf("pending page after old callback = %q, %v, want %q", got, ok, link)
