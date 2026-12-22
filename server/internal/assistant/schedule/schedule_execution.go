@@ -712,8 +712,9 @@ func compatibleTaskExecution(old, next TaskExecution) bool {
 }
 
 type taskRunModel struct {
-	effective assistantwire.ModelBinding
-	override  assistantwire.ModelBinding
+	effective       assistantwire.ModelBinding
+	override        assistantwire.ModelBinding
+	defaultOverride bool
 }
 
 // taskRunSnapshot pairs the task's directory/computer with its model record under the writers' lock order. A task
@@ -758,12 +759,16 @@ func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskR
 		t.RunGrantBasis = t.GrantBasis() // a grant given under the tier, which grantBasis names
 		return t, taskRunModel{}, nil
 	}
+	def, err := c.host.Models().ModelRecord(ctx, models.TaskDefaultPurpose(t.ID))
+	if err != nil {
+		return t, taskRunModel{}, err
+	}
 	b, err := c.host.Models().ResolveModelRecord(ctx, "task."+t.ID, &r)
 	t.RunGrantBasis = t.GrantBasis()
 	if r.Binding != (assistantwire.ModelBinding{}) {
 		t.RunGrantBasis = t.GrantBasis(b)
 	}
-	return t, taskRunModel{effective: b, override: r.Binding}, err
+	return t, taskRunModel{effective: b, override: r.Binding, defaultOverride: def.Binding != (assistantwire.ModelBinding{})}, err
 }
 
 // Only explicit pre-delivery refusals permit starting a replacement conversation.
