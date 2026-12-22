@@ -300,8 +300,7 @@ func TestConfirmedClientUpgradeWatchdogRollback(t *testing.T) {
 	}
 	restored := newUpdater(server)
 	restored.dir, restored.target, restored.services = updater.dir, updater.target, updater.services
-	restored.notify = func(string, string) {}
-	restored.exec = updater.exec // recorded: a rollback must fail the test, not exec
+	restored.notify, restored.exec = func(string, string) {}, updater.exec // recorded: a rollback must not really exec
 	server.upd = restored
 	if bootUpdater(t, restored) {
 		t.Fatal("restored program has a pending confirmation")
