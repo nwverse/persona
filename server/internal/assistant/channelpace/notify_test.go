@@ -215,6 +215,113 @@ func TestLastTurnUsesRetainedAnswerItem(t *testing.T) {
 	}
 }
 
+func TestMirrorCheckedReusesRefAcrossHistoryRotation(t *testing.T) {
+	p := &mirrorPort{channels: []string{"chat"}}
+	at := time.Unix(100, 0)
+	input := proto.Item{Role: "user", Kind: proto.KindText, Text: "Check the status.", ClientMsgID: "request"}
+	answer := answerItem("live-answer", "The check passed.")
+	input.ID, input.Seq, input.TS = "live-input", 10, at
+	answer.Seq, answer.TS = 12, at.Add(time.Second)
+	p.items = []proto.Item{input, answer}
+	_, _, liveTurn, _ := p.LastTurn(t.Context(), "machine", "session")
+	channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
+
+	input.ID, input.Seq, input.TS = "exported-input", 9, at.Add(2*time.Second)
+	answer.ID, answer.Seq, answer.TS = "exported-answer", 10, at.Add(3*time.Second)
+	p.items = []proto.Item{input, answer}
+	_, _, exportedTurn, _ := p.LastTurn(t.Context(), "machine", "session")
+	for range 2 {
+		channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
+	}
+	if liveTurn == "" || liveTurn != exportedTurn || len(p.deliveries) != 1 {
+		t.Fatalf("history rotation changed the mirror: turns %q and %q, attempts %+v", liveTurn, exportedTurn, p.attempts)
+	}
+}
+
+func TestMirrorCheckedDeliversChangedAnswerToSameInput(t *testing.T) {
+	p := &mirrorPort{channels: []string{"chat"}, items: []proto.Item{
+		{Role: "user", Kind: proto.KindText, ClientMsgID: "request"},
+		answerItem("answer", "The check started."),
+	}}
+	_, _, firstTurn, _ := p.LastTurn(t.Context(), "machine", "session")
+	channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
+
+	p.items[1].Text = "The check started and passed."
+	_, _, finishedTurn, _ := p.LastTurn(t.Context(), "machine", "session")
+	channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
+	if firstTurn == finishedTurn || len(p.deliveries) != 2 ||
+		!strings.HasSuffix(p.deliveries[1].text, p.items[1].Text) {
+		t.Fatalf("the completed answer needs a new turn identity and delivery: %+v", p.deliveries)
+	}
+}
+
+func TestMirrorCheckedDistinguishesInputsWithIdenticalAnswers(t *testing.T) {
+	p := &mirrorPort{channels: []string{"chat"}}
+	for _, inputID := range []string{"request-1", "request-2"} {
+		p.items = []proto.Item{
+			{ID: "input", Role: "user", Kind: proto.KindText, Text: "Any changes?", ClientMsgID: inputID},
+			answerItem("answer", "No changes."),
+		}
+		channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
+	}
+	if len(p.deliveries) != 2 {
+		t.Fatalf("each input needed its own delivery: %+v", p.attempts)
+	}
+}
+
+func TestMirrorCheckedDoesNotBorrowAnOlderInput(t *testing.T) {
+	boundaries := []struct {
+		name string
+		item proto.Item
+	}{
+		{"wake", proto.Item{Role: "system", Kind: proto.KindNotice, Wake: true}},
+		{"routine", proto.Item{Role: "user", Kind: proto.KindText, Text: "Run the scheduled check.",
+			Injected: &proto.Injected{Kind: proto.InjectedFollowup, State: "daily"}}},
+		{"local input", proto.Item{Role: "user", Kind: proto.KindText, Text: "Check again."}},
+		{"prior turn end", proto.Item{Role: "system", Kind: "turn_duration"}},
+	}
+	for _, b := range boundaries {
+		t.Run(b.name, func(t *testing.T) {
+			p := &mirrorPort{channels: []string{"chat"}, items: []proto.Item{
+				{Role: "user", Kind: proto.KindText, ClientMsgID: "owner-request", Text: "Any changes?"},
+				answerItem("owner-answer", "No changes."),
+			}}
+			channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
+			// A turn page may still include the last explicit owner question.
+			p.items = append(p.items, b.item, answerItem("new-answer", "No changes."))
+			_, _, turn, _ := p.LastTurn(t.Context(), "machine", "session")
+			channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
+			if turn != "new-answer" || len(p.deliveries) != 2 {
+				t.Fatalf("want the new answer's own fallback identity, got %q with deliveries %+v", turn, p.deliveries)
+			}
+		})
+	}
+}
+
+func TestMirrorCheckedUsesLatestAnsweredSteer(t *testing.T) {
+	p := &mirrorPort{channels: []string{"chat"}, items: []proto.Item{
+		{ID: "u1", Role: "user", Kind: proto.KindText, ClientMsgID: "opening", Text: "Check the first job."},
+		answerItem("a1", "No changes."),
+	}}
+	mirror := func() { channelpace.MirrorChecked(t.Context(), p, "machine", "session", false) }
+	mirror()
+	p.items = append(p.items, proto.Item{
+		ID: "u2", Role: "user", Kind: proto.KindText, ClientMsgID: "steer", Text: "Also check the second job.", Queued: true,
+	})
+	mirror()
+	if len(p.deliveries) != 1 {
+		t.Fatalf("an unanswered steer must not rebind the previous answer: %+v", p.deliveries)
+	}
+	p.items = append(p.items, answerItem("a2-live", "No changes."))
+	mirror()
+	p.items[2].ID = "u2-exported"
+	p.items[3].ID = "a2-exported"
+	mirror()
+	if len(p.deliveries) != 2 {
+		t.Fatalf("want one delivery for each answered input across handoff: %+v", p.attempts)
+	}
+}
+
 func TestChannelPushMarksAreIsolatedAndExpire(t *testing.T) {
 	notified := channelpace.EnsureNotified(nil)
 	now := time.Unix(100, 0)
