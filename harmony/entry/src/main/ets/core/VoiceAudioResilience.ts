@@ -17,6 +17,12 @@ export function needsVoiceAec(route: AudioRouteKind): boolean {
   return route === 'speaker' || route === 'earpiece' || route === 'bluetooth_a2dp' || route === 'unknown';
 }
 
+interface RenderPeak {
+  rms: number;
+  renderMs: number;
+  captureMs: number;
+}
+
 export class VoiceBargeInController {
   readonly confirmMs: number = 120;
   readonly hangoverMs: number = 60;
@@ -28,6 +34,39 @@ export class VoiceBargeInController {
   phase: VoiceGainPhase = 'full';
   private speechMs: number = 0;
   private gapMs: number = 0;
+  private readonly peaks: RenderPeak[] = [];
+  private renderMs: number = 0;
+  private captureMs: number = 0;
+
+  // Render and capture run concurrently. Age each write by whichever clock has
+  // advanced further, holding its level for 150 ms and fading it out by 300 ms.
+  private age(peak: RenderPeak): number {
+    return Math.max(this.renderMs - peak.renderMs, this.captureMs - peak.captureMs);
+  }
+
+  private get echoTailRms(): number {
+    let level = 0;
+    for (const peak of this.peaks) {
+      const age = this.age(peak);
+      if (age < 300) level = Math.max(level, peak.rms * Math.min(1, (300 - age) / 150));
+    }
+    return level;
+  }
+
+  recordPlayback(rms: number, frameMs: number): void {
+    this.renderMs += frameMs;
+    while (this.peaks.length && this.age(this.peaks[0]) >= 300) this.peaks.shift();
+    if (rms <= 0) return;
+    // Only a newer, louder write can safely replace an earlier peak.
+    while (this.peaks.length && this.peaks[this.peaks.length - 1].rms <= rms) this.peaks.pop();
+    this.peaks.push({ rms: rms, renderMs: this.renderMs, captureMs: this.captureMs });
+  }
+
+  resetPlaybackReference(): void {
+    this.peaks.length = 0;
+    this.renderMs = 0;
+    this.captureMs = 0;
+  }
 
   get targetGain(): number {
     return this.phase === 'full' ? 1 : this.phase === 'ducking' ? 0.15 : 0;
@@ -66,12 +105,14 @@ export class VoiceBargeInController {
   }
 
   evaluate(frame: VoiceEnergyFrame, generation: number = this.generation): VoicePlaybackAction {
-    if (generation !== this.generation || !this.playbackActive || this.muted || this.phase === 'barged_in' ||
-      !Number.isFinite(frame.frameMs) || frame.frameMs <= 0) return 'none';
+    if (generation !== this.generation || !Number.isFinite(frame.frameMs) || frame.frameMs <= 0) return 'none';
+    const effectivePlaybackRms = Math.max(frame.playbackRmsLevel, this.echoTailRms);
+    this.captureMs += frame.frameMs;
+    if (!this.playbackActive || this.muted || this.phase === 'barged_in') return 'none';
     // Compare against the pre-duck render reference. An unclassified output without verified AEC
     // is not safe to interrupt (including devices with no route API).
     const isolated = this.aecEnabled || !needsVoiceAec(this.route);
-    const margin = isolated ? 0 : frame.playbackRmsLevel * 1.4 + 0.02;
+    const margin = isolated ? 0 : effectivePlaybackRms * 1.4 + 0.02;
     const speech = frame.speechDetected && frame.rmsLevel > margin && frame.rmsLevel <= 1 &&
       frame.playbackRmsLevel >= 0 && frame.playbackRmsLevel <= 1 && (isolated || this.route !== 'unknown');
     if (!speech) {
@@ -161,7 +202,10 @@ export class AudioInterruptionGuard {
   generation: number = 0;
   interrupted: boolean = false;
   stopped: boolean = true;
-  ducked: boolean = false;
+  private readonly duckedSources: Set<AudioFocusSource> = new Set<AudioFocusSource>();
+  private replacing: boolean = false;
+
+  get ducked(): boolean { return this.duckedSources.size > 0; }
   capturing: boolean = false;
   playing: boolean = false;
   muted: boolean = false;
@@ -175,12 +219,29 @@ export class AudioInterruptionGuard {
 
   get gain(): number { return !this.playing ? 0 : this.ducked ? 0.2 : 1; }
 
-  start(capturing: boolean, playing: boolean, muted: boolean): void {
+  // Grants belong to native handles. A resume may have gone to neither pair during
+  // reconnect; keep PCM gated until the replacement pair has actually started.
+  replaceStreams(): void {
     this.generation++;
     this.paused.clear();
+    this.duckedSources.clear();
+    this.replacing = this.interrupted;
+  }
+
+  get canReacquire(): boolean {
+    return this.replacing && !this.stopped && !this.muted && this.paused.size === 0;
+  }
+
+  streamsStarted(): boolean {
+    if (!this.canReacquire) return false;
+    this.restore();
+    return true;
+  }
+
+  start(capturing: boolean, playing: boolean, muted: boolean): void {
     this.interrupted = false;
+    this.replaceStreams();
     this.stopped = false;
-    this.ducked = false;
     this.capturing = capturing;
     this.playing = playing;
     this.muted = muted;
@@ -196,10 +257,11 @@ export class AudioInterruptionGuard {
     if (!this.interrupted) return;
     this.userMutedDuringInterrupt = muted;
     // Explicit unmute after the last focus grant is a user restart, not an automatic resume.
-    if (!muted && !this.paused.size) this.restore();
+    if (!muted && !this.paused.size && !this.replacing) this.restore();
   }
 
   private restore(): void {
+    this.replacing = false;
     this.interrupted = false;
     this.capturing = this.wasCapturing;
     this.playing = this.wasPlaying;
@@ -216,15 +278,16 @@ export class AudioInterruptionGuard {
     if (generation !== this.generation || this.stopped) return false;
     this.forceType = forceType;
     if (hint === 'duck' || hint === 'unduck') {
-      this.ducked = hint === 'duck';
+      if (hint === 'duck') this.duckedSources.add(source);
+      else this.duckedSources.delete(source);
     } else if (hint === 'resume') {
       if (!this.interrupted || !this.paused.delete(source) || this.paused.size > 0 ||
         this.userMutedDuringInterrupt || this.userEndedDuringInterrupt) return false;
-      this.restore();
+      if (!this.replacing) this.restore();
     } else {
       if (hint === 'pause') {
         this.paused.add(source);
-        if (this.interrupted) return false;
+        if (this.interrupted) return this.replacing;
         this.wasCapturing = this.capturing;
         this.wasPlaying = this.playing;
         this.userMutedBeforeInterrupt = this.muted;
@@ -232,7 +295,8 @@ export class AudioInterruptionGuard {
       } else {
         this.stopped = true;
         this.interrupted = false;
-        this.ducked = false;
+        this.replacing = false;
+        this.duckedSources.clear();
       }
       this.capturing = false;
       this.playing = false;
@@ -270,19 +334,24 @@ export class MeetingFeedSpeakState {
     return this.attachFeed(0);
   }
 
-  setSpeakState(feedId: number, canSpeak: boolean, refusal: string): void {
-    if (!feedId || feedId !== this.activeFeedId) return;
+  setSpeakState(feedId: number, canSpeak: boolean, refusal: string): boolean {
+    if (!feedId || feedId !== this.activeFeedId) return false;
+    const reason = canSpeak ? '' : refusal;
+    if (this.canSpeak === canSpeak && this.speakRefusalReason === reason) return false;
     this.canSpeak = canSpeak;
-    this.speakRefusalReason = canSpeak ? '' : refusal;
-    this.fallbackActive = this.speakRefusalReason === 'realtime_refused';
+    this.speakRefusalReason = reason;
+    this.fallbackActive = reason === 'realtime_refused';
     if (this.fallbackActive) this.caption = '';
+    return true;
   }
 
   setCaption(feedId: number, caption: string): void {
     if (feedId && feedId === this.activeFeedId && !this.fallbackActive) this.caption = caption;
   }
 
-  setLatestLine(feedId: number, line: string): void {
-    if (feedId && feedId === this.activeFeedId) this.latestLine = line;
+  setLatestLine(feedId: number, line: string): boolean {
+    if (!feedId || feedId !== this.activeFeedId || !line) return false;
+    this.latestLine = line;
+    return true;
   }
 }

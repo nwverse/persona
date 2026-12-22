@@ -275,15 +275,20 @@ export class MeetingHubAudio {
     this.phase=ended ? 'finishing':'reconnecting';this.later(ended ? 200:this.delay);
     if(!ended)this.delay=Math.min(15000,this.delay*2);
   }
+  private updateSpeakState(s:number,data:Fields):void {
+    const room=Wire.object(data,'room');
+    const fields=Wire.has(room,'can_speak') || Wire.has(room,'speak_unavailable') ? room : data;
+    if(!Wire.has(fields,'can_speak') && !Wire.has(fields,'speak_unavailable'))return;
+    if(this.feed.setSpeakState(s,Wire.bool(fields,'can_speak'),Wire.text(fields,'speak_unavailable'))){
+      this.roomRevision++;
+      this.publishFeed();
+    }
+  }
   private frame(io:MeetingAudioIO,n:number,s:number,raw:string):void {
     if(!this.route(io,n,s)||raw.length>2*1024*1024)return;
     const data=Wire.parse(raw),type=Wire.text(data,'type');
+    if(type==='room' || type==='ready')this.updateSpeakState(s,data);
     if(type==='ready' && this.ready)return;
-    if(type==='room' || type==='ready'){
-      this.roomRevision++;
-      this.feed.setSpeakState(s,Wire.bool(data,'can_speak'),Wire.text(data,'speak_unavailable'));
-      this.publishFeed();
-    }
     if(type==='ready'){
       const from=sample(data,'from'),next=Wire.number(data,'next',-1);
       if(from<0||from>this.total||next<0||!Number.isInteger(next)){this.fail('bad_frame');return;}
@@ -321,7 +326,7 @@ export class MeetingHubAudio {
       const position=Wire.number(data,'n',-1),t=Wire.text(data,'text');
       if(t && Number.isInteger(position) && position>=this.liveNext){
         if(position>this.liveNext)this.readLive();
-        else {this.feed.setLatestLine(s,t);this.liveNext=position+1;this.feed.setCaption(s,'');this.publishFeed();}
+        else if(this.feed.setLatestLine(s,t)){this.liveNext=position+1;this.feed.setCaption(s,'');this.publishFeed();}
       }
     }
   }
@@ -333,14 +338,13 @@ export class MeetingHubAudio {
       const info=await io.live(this.liveNext);
       if(!this.owned(io,n) || this.socketEpoch!==s)return;
       if(this.socket && !this.route(io,n,s))return;
-      if(roomRevision===this.roomRevision && (info['room'] || info['can_speak']!==undefined || info['speak_unavailable']!==undefined)){
-        this.feed.setSpeakState(s,Wire.bool(info,'can_speak'),Wire.text(info,'speak_unavailable'));
-      }
+      if(roomRevision===this.roomRevision)this.updateSpeakState(s,info);
       const block=Wire.object(info,'transcription'),state=Wire.text(block,'state'),lines=Wire.rows(info,'lines');
+      // A detached poll can still finish or repair the recording, but cannot consume a feed's lines.
       for (const line of lines) {
-        const at=Wire.number(line,'n',-1);
-        if(at!==this.liveNext)continue;
-        this.feed.setLatestLine(s,Wire.text(line,'text')||this.feed.latestLine);this.liveNext++;
+        if(Wire.number(line,'n',-1)!==this.liveNext)continue;
+        if(!this.feed.setLatestLine(s,Wire.text(line,'text')))break;
+        this.liveNext++;
       }
       this.publishFeed();
       if(state==='final'||state==='failed'){

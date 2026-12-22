@@ -1617,6 +1617,7 @@ export class DeviceFeatures {
       }
       if (this.voiceReadyTimer !== -1) clearTimeout(this.voiceReadyTimer);
       this.voiceReadyTimer = -1;
+      const newCall = !this.voiceEverReady;
       this.voiceReady = true;
       this.voiceEverReady = true;
       this.settleOutboundOutcome('ready');
@@ -1652,7 +1653,7 @@ export class DeviceFeatures {
       });
       this.voiceAudio.start(inputRate, outputRate, (data: ArrayBuffer) => {
         if (this.voiceCurrent(generation, connectionGeneration, identity) && this.voiceReady) this.voiceTransport?.sendBinary(data);
-      }).then(() => {
+      }, newCall).then(() => {
         if (!this.voiceCurrent(generation, connectionGeneration, identity)) return;
         this.voiceAudioStarting = false;
         this.voiceAudioStarted = true;

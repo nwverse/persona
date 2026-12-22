@@ -70,8 +70,8 @@ export class VoiceAudioBridge {
     this.holdListener = listener;
   }
 
-  // The call can outlive the conversation (return pill / background VoIP). Release all host
-  // subscriptions on disappearance, handing an established call back to stream-only monitoring.
+  // aboutToDisappear() keeps stream-only monitoring active for background calls.
+  // releaseAudio() removes the listeners when the streams themselves are retired.
   attachHost(): () => void {
     const owner = ++this.hostGeneration;
     this.listen();
@@ -141,13 +141,15 @@ export class VoiceAudioBridge {
     this.barge.setRoute('unknown', this.echoCancelled);
     clearTimeout(this.routeTimer);
     const serial = this.routes.generation;
-    this.routeTimer = setTimeout((): void => {
-      if (serial !== this.routes.generation) return;
+    const timer = setTimeout((): void => {
+      if (this.routeTimer !== timer) return;
       this.routeTimer = -1;
+      if (serial !== this.routes.generation) return;
       const plan = this.routes.takeDue(now + this.routes.debounceMs);
       if (plan) this.reconcile(plan);
       else this.barge.setRoute(this.routes.output, this.echoCancelled);
     }, this.routes.debounceMs);
+    this.routeTimer = timer;
   }
 
   // AudioKit owns device-rate conversion. Rebind the affected streams with stop/start rather
@@ -167,20 +169,25 @@ export class VoiceAudioBridge {
         else await output.stop();
       }
       if (!current()) return;
-      if (this.focus.playing && output.state !== audio.AudioState.STATE_RUNNING) await output.start();
+      if ((this.focus.playing || this.focus.canReacquire) && output.state !== audio.AudioState.STATE_RUNNING) {
+        await output.start();
+      }
       if (!current()) return;
-      if (this.focus.capturing && input.state !== audio.AudioState.STATE_RUNNING) await input.start();
+      if ((this.focus.capturing || this.focus.canReacquire) && input.state !== audio.AudioState.STATE_RUNNING) {
+        await input.start();
+      }
+      if (current() && this.focus.streamsStarted()) this.holdListener?.(false, false);
       if (current() && plan && this.routes.complete(plan.generation)) {
         this.barge.setRoute(this.routes.output, this.echoCancelled);
       }
-    }).catch((): void => {
+    }).catch(async (): Promise<void> => {
       if (!current()) return;
       this.focus.handle('stop', 'share');
       this.clear();
       this.holdListener?.(true, true);
       if (current()) {
-        input.stop().catch(() => undefined);
-        output.stop().catch(() => undefined);
+        try { await input.stop(); } catch (_) { }
+        try { await output.stop(); } catch (_) { }
       }
     });
   }
@@ -244,14 +251,18 @@ export class VoiceAudioBridge {
     this.trimPlayback();
   }
 
-  async start(inputRate: number, outputRate: number, send: (payload: ArrayBuffer) => void): Promise<void> {
+  async start(inputRate: number, outputRate: number, send: (payload: ArrayBuffer) => void,
+    newCall: boolean = false): Promise<void> {
     const generation = ++this.generation;
     this.inputSampleRate = inputRate;
     this.setPlaybackRate(outputRate);
-    await this.releaseAudio(true);
+    const released = this.releaseAudio(true);
+    if (newCall || this.focus.generation === 0) this.focus.start(true, true, this.muted);
+    else this.focus.replaceStreams();
+    await released;
     if (generation !== this.generation) return;
+    if (this.focus.stopped) throw new Error('voice_audio_unavailable');
     this.sender = send;
-    if (!this.focus.interrupted) this.focus.start(true, true, this.muted);
     this.holdListener?.(this.focus.interrupted, false);
     try {
       const output = await audio.createAudioRenderer({
@@ -319,6 +330,10 @@ export class VoiceAudioBridge {
       this.echoCancelled = this.activeEchoCancelOverrideForTest === true;
       try { this.observedOutput = routeKind(output.getCurrentOutputDevicesSync()); } catch (_) { }
       try { this.observedInput = routeKind(input.getCurrentInputDevices()); } catch (_) { }
+      if (this.routeTimer !== -1) {
+        clearTimeout(this.routeTimer);
+        this.routeTimer = -1;
+      }
       this.routes.reset(this.observedOutput, this.observedInput);
       this.barge.setRoute(this.observedOutput, this.echoCancelled);
     } catch (_) {
@@ -332,8 +347,8 @@ export class VoiceAudioBridge {
     this.barge.setMuted(muted);
     const held = this.focus.interrupted;
     this.focus.setMuted(muted);
-    if (held && !this.focus.interrupted) {
-      this.holdListener?.(false, false);
+    if (held) {
+      if (!this.focus.interrupted) this.holdListener?.(false, false);
       this.reconcile();
     }
   }
@@ -374,8 +389,8 @@ export class VoiceAudioBridge {
     this.observedInput = 'unknown';
     this.observedOutput = 'unknown';
     if (!reconnecting) this.focus.end();
-    this.operations = Promise.resolve();
     this.barge.setPlayback(false);
+    this.barge.resetPlaybackReference();
     this.renderRms = 0;
     this.gain = 1;
     this.sender = undefined;
@@ -393,14 +408,18 @@ export class VoiceAudioBridge {
     this.readListener = undefined; this.writeListener = undefined;
     try { if (input && read) input.off('readData', read); } catch (_) { }
     try { if (output && write) output.off('writeData', write); } catch (_) { }
-    if (input) {
-      try { if (input.state === audio.AudioState.STATE_RUNNING) await input.stop(); } catch (_) { }
-      try { await input.release(); } catch (_) { }
-    }
-    if (output) {
-      try { if (output.state === audio.AudioState.STATE_RUNNING) await output.stop(); } catch (_) { }
-      try { await output.release(); } catch (_) { }
-    }
+    // Detach synchronously, but never release a handle while its native transition is pending.
+    this.operations = this.operations.catch((): void => {}).then(async (): Promise<void> => {
+      if (input) {
+        try { if (input.state === audio.AudioState.STATE_RUNNING) await input.stop(); } catch (_) { }
+        try { await input.release(); } catch (_) { }
+      }
+      if (output) {
+        try { if (output.state === audio.AudioState.STATE_RUNNING) await output.stop(); } catch (_) { }
+        try { await output.release(); } catch (_) { }
+      }
+    });
+    await this.operations;
   }
 
   private trimPlayback(): void {
@@ -444,6 +463,7 @@ export class VoiceAudioBridge {
       }
     }
     this.renderRms = written > 0 ? computePcm16RawRms(output.subarray(0, written)) : 0;
+    this.barge.recordPlayback(this.renderRms, buffer.byteLength * 500 / this.outputRate);
     const target = Math.min(this.focus.gain, this.barge.targetGain);
     // A short PCM ramp also works on devices without renderer volume-ramp support.
     if (this.gain !== 1 || target !== 1) {

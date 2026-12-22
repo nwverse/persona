@@ -154,6 +154,18 @@ test('shared duck keeps capture live; repeated cellular pauses preserve the orig
   assert.ok(guard.muted && !guard.capturing && guard.playing);
 });
 
+test('duck requests are released only by their owning stream', () => {
+  const guard = new AudioInterruptionGuard();
+  guard.start(true, true, false);
+  const hint = (kind, source) => guard.handle(kind, 'share', guard.generation, source);
+  hint('duck', 'input');
+  hint('duck', 'output');
+  hint('unduck', 'input');
+  assert.equal(guard.gain, 0.2);
+  hint('unduck', 'output');
+  assert.equal(guard.gain, 1);
+});
+
 test('both streams must regain focus, and unmuting cannot override a pending interruption', () => {
   const guard = new AudioInterruptionGuard();
   guard.start(true, true, false);
@@ -221,18 +233,13 @@ test('#38365: replaced speaking, refused and silent feeds; same-feed attach; lat
   }
 });
 
-test('socket replacement retires stale close, caption, refusal and pending HTTP finalization', async t => {
+async function meeting(t, live) {
   const hub = new MeetingHubAudio();
   t.after(() => hub.clear());
   const pipes = [];
-  const old = Promise.withResolvers();
-  const backfill = Promise.withResolvers();
-  const requests = [old, backfill];
-  let clears = 0;
-  hub.onRoomCleared = () => clears++;
   hub.begin({
     current: () => true, network: () => 'wifi:test', authorize: async () => true,
-    timeline: () => ({}), live: () => requests.shift().promise,
+    timeline: () => ({}), live,
     pipe: () => ({
       async connect(message, state) {
         pipes.push({ emit: data => message(JSON.stringify(data)), close: () => state('closed') });
@@ -242,6 +249,57 @@ test('socket replacement retires stale close, caption, refusal and pending HTTP 
   }, 'participant');
   hub.effective({ transcription: 'hub' });
   await flush();
+  return { hub, pipes };
+}
+
+test('a poll entirely between feeds leaves unretained lines for the replacement', async t => {
+  const cursors = [];
+  const { hub, pipes } = await meeting(t, async from => {
+    cursors.push(from);
+    return { lines: [{ n: 1, text: 'backfilled' }] };
+  });
+  pipes[0].emit({ type: 'ready', from: 0, next: 0 });
+  pipes[0].emit({ type: 'line', n: 0, text: 'first' });
+  hub.dropSocket();
+  await hub.readLive();
+  assert.deepEqual([hub.liveNext, hub.latestLine, pipes.length], [1, '', 1]);
+  hub.recheck();
+  await flush();
+  pipes[1].emit({ type: 'ready', from: 0, next: 2 });
+  await flush();
+  assert.deepEqual(cursors, [1, 1]);
+  assert.deepEqual([hub.liveNext, hub.latestLine], [2, 'backfilled']);
+});
+
+test('metadata-only ready, room and live responses preserve explicit speak state', async t => {
+  const responses = [{ room: { count: 2 } }, {}, { room: { can_speak: true } }];
+  const { hub, pipes } = await meeting(t, async () => responses.shift());
+  const emit = pipes[0].emit;
+  emit({ type: 'room', room: { speak_unavailable: 'realtime_refused' } });
+  const revision = hub.roomRevision;
+  emit({ type: 'ready', from: 0, next: 0 });
+  emit({ type: 'room', room: { count: 1 } });
+  await hub.readLive();
+  await hub.readLive();
+  assert.ok(hub.fallbackActive && !hub.canSpeak);
+  assert.equal(hub.speakRefusalReason, 'realtime_refused');
+  emit({ type: 'room', room: { count: 2 }, speak_unavailable: 'realtime_refused' });
+  assert.equal(hub.roomRevision, revision);
+  await hub.readLive();
+  emit({ type: 'room' });
+  assert.ok(hub.canSpeak && !hub.fallbackActive);
+  assert.equal(hub.roomRevision, revision + 1);
+  emit({ type: 'room', room: { count: 3 }, speak_unavailable: 'realtime_refused' });
+  assert.ok(hub.fallbackActive && !hub.canSpeak);
+});
+
+test('socket replacement retires stale close, caption, refusal and pending HTTP finalization', async t => {
+  const old = Promise.withResolvers();
+  const backfill = Promise.withResolvers();
+  const requests = [old, backfill];
+  const { hub, pipes } = await meeting(t, () => requests.shift().promise);
+  let clears = 0;
+  hub.onRoomCleared = () => clears++;
   pipes[0].emit({ type: 'ready', from: 0, next: 1, can_speak: true });
   pipes[0].emit({ type: 'interim', text: 'first' });
   assert.ok(hub.canSpeak && hub.caption === 'first');
@@ -271,7 +329,7 @@ test('socket replacement retires stale close, caption, refusal and pending HTTP 
 });
 
 // Exercise the actual bridge against the same native ports as Wave 62, without microphone permission.
-function installAudioEvents(t) {
+function installAudioEvents(t, configure) {
   audio.DeviceType = { SPEAKER: 2, WIRED_HEADSET: 3, BLUETOOTH_SCO: 7 };
   audio.InterruptHint = { INTERRUPT_HINT_RESUME: 1, INTERRUPT_HINT_PAUSE: 2, INTERRUPT_HINT_STOP: 3,
     INTERRUPT_HINT_DUCK: 4, INTERRUPT_HINT_UNDUCK: 5 };
@@ -286,6 +344,7 @@ function installAudioEvents(t) {
       port.off = (name, fn) => { off(name, fn ?? port.events.get(name)); port.events.delete(name); };
       port.pause = async () => { port.state = 'paused'; };
       port.getCurrentOutputDevicesSync = () => [{ deviceType: 2 }];
+      configure?.(port, method);
       return port;
     });
   }
@@ -293,9 +352,132 @@ function installAudioEvents(t) {
 
 function pcm(samples, amplitude) { return new Int16Array(samples).fill(amplitude).buffer; }
 
-test('a held call stays held across transport reconnect; stop cancels a pending route recovery', async t => {
+test('a quieter playback passage retains its own echo tail after an older peak fades', () => {
+  const voice = playing('speaker');
+  voice.recordPlayback(0.4, 20);
+  for (let ms = 0; ms < 200; ms += 20) voice.recordPlayback(0.25, 20);
+  for (let ms = 0; ms < 140; ms += 20) {
+    voice.recordPlayback(0, 20);
+    assert.equal(voice.evaluate(frame(20, 0.25, 0)), 'none');
+    assert.equal(voice.phase, 'full');
+  }
+});
+
+test('silent writes retain delayed speaker echo without blocking louder speech', async t => {
   native.reset();
   installAudioEvents(t);
+  const bridge = new VoiceAudioBridge();
+  t.after(() => bridge.stop());
+  await bridge.start(16000, 24000, () => {});
+  const output = audioHarness.renderers[0];
+  bridge.beginTurn();
+  bridge.enqueue(pcm(480, 12000));
+  output.drain(960);
+  for (let ms = 0; ms < 140; ms += 20) {
+    assert.ok(output.drain(960).data.every(byte => !byte));
+    assert.equal(bridge.evaluateCapture(true, 0.36, 20, true), false);
+    assert.equal(bridge.barge.phase, 'full');
+  }
+  assert.equal(bridge.evaluateCapture(true, 0.8, 20, true), false);
+  assert.equal(bridge.barge.phase, 'ducking');
+  assert.equal(bridge.evaluateCapture(true, 0.8, 100, true), true);
+  bridge.beginTurn();
+  output.drain(14400);
+  assert.equal(bridge.evaluateCapture(true, 0.1, 120, true), true, 'the tail expires');
+});
+
+test('hangup detaches immediately but waits for native start before releasing either stream', async t => {
+  native.reset();
+  const gate = Promise.withResolvers();
+  const calls = [];
+  installAudioEvents(t, (port, method) => {
+    port.release = async () => calls.push(method);
+    if (method === 'createAudioCapturer') port.start = async () => {
+      calls.push('starting');
+      await gate.promise;
+      port.state = 'running';
+      calls.push('started');
+    };
+  });
+  const bridge = new VoiceAudioBridge();
+  const starting = bridge.start(16000, 24000, () => assert.fail('late capture'));
+  await waitFor(() => calls.length);
+  const input = audioHarness.capturers[0], output = audioHarness.renderers[0];
+  const read = input.readSnapshot();
+  const stopping = bridge.stop(false);
+  assert.equal(input.events.size + output.events.size, 0);
+  read(pcm(320, 1000));
+  await flush();
+  assert.deepEqual(calls, ['starting']);
+  gate.resolve();
+  await Promise.all([starting, stopping]);
+  assert.deepEqual(calls, ['starting', 'started', 'createAudioCapturer', 'createAudioRenderer']);
+  assert.equal(input.state, 'stopped');
+});
+
+test('route events during native startup do not leave a superseded timer', async t => {
+  native.reset();
+  installAudioEvents(t, (port, method) => {
+    if (method === 'createAudioRenderer') port.start = async () => {
+      port.events.get('outputDeviceChangeWithInfo')({ devices: [{ deviceType: 7 }] });
+      port.state = 'running';
+    };
+  });
+  const bridge = new VoiceAudioBridge();
+  t.after(() => bridge.stop());
+  await bridge.start(16000, 24000, () => {});
+  assert.equal(bridge.routes.output, 'speaker');
+  assert.equal(bridge.routeTimer, -1);
+});
+
+test('replacement starts recover a grant lost in the gap, but not mute, stop or hangup', async t => {
+  native.reset();
+  installAudioEvents(t);
+  for (const veto of ['none', 'mute', 'stop', 'end']) {
+    const bridge = new VoiceAudioBridge();
+    t.after(() => bridge.stop());
+    let held, sent = 0;
+    bridge.setHoldListener(value => { held = value; });
+    const start = () => bridge.start(16000, 24000, () => sent++);
+    await start();
+    const old = audioHarness.renderers.at(-1).events.get('audioInterrupt');
+    old({ hintType: 2, forceType: 0 });
+    if (veto === 'stop') old({ hintType: 3, forceType: 0 });
+    await bridge.stop(true);
+    if (veto === 'mute') bridge.setMuted(true);
+    if (veto === 'end') await bridge.stop(false);
+    old({ hintType: 1, forceType: 1 }); // No grant will be replayed to the new handles.
+    if (veto === 'end' || veto === 'stop') {
+      const before = audioHarness.rendererCalls;
+      await assert.rejects(start(), /voice_audio_unavailable/);
+      assert.equal(audioHarness.rendererCalls, before);
+      continue;
+    }
+    await start();
+    const input = audioHarness.capturers.at(-1), output = audioHarness.renderers.at(-1);
+    if (veto === 'mute') {
+      input.emitRead(pcm(320, 1000));
+      assert.deepEqual([held, input.state, output.state, sent], [true, 'stopped', 'stopped', 0]);
+      bridge.setMuted(false);
+      await flush();
+    }
+    input.emitRead(pcm(320, 1000));
+    assert.deepEqual([held, input.state, output.state, sent], [false, 'running', 'running', 1]);
+    await bridge.stop();
+  }
+});
+
+test('a fresh pause during reconnect needs a fresh grant; stop cancels route recovery', async t => {
+  native.reset();
+  installAudioEvents(t, (port, method) => {
+    if (method !== 'createAudioRenderer' || audioHarness.rendererCalls !== 2) return;
+    const start = port.start;
+    port.start = async () => {
+      port.start = start;
+      await port.start();
+      port.events.get('audioInterrupt')({ hintType: 2, forceType: 0 });
+    };
+  });
   const bridge = new VoiceAudioBridge();
   t.after(() => bridge.stop());
   let sent = 0;
