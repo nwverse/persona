@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -101,7 +102,7 @@ func (n *Node) sourceClaudeSettingsFor(ctx context.Context, launcher, cwd, setti
 	} else {
 		merged = mergeClaudeSettings(own, mine)
 	}
-	bundle := modelswitch.EncodeClaudeBundle(merged, own, mine)
+	bundle, _ := json.Marshal(map[string]any{"merged": merged, "own": own, "mine": mine})
 	layers, shell := claudeEnvLayers(probe, settingsArg(probe.Args), profile, cwd, n.home)
 	// Persona's final settings precede the launcher's; administrator policy still precedes ours.
 	raw, applied, err := modelswitch.BuildClaudeSourceSettings(bundle, guest, layers, shell, len(claudeManagedEnvLayers()), source)
