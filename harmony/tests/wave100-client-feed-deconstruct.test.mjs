@@ -1309,6 +1309,47 @@ test('Wave 100: late draftLoading rollback before commit and multiple deferred w
     assert.ok(client.draft.includes('first withdrawn'));
     assert.ok(client.draft.includes('second withdrawn'));
   }
+
+  // 3. Per-(scope, target) deferred queues survive an A -> B -> A switch without clearing each other.
+  {
+    const client = queueClient();
+    const scope = client.scope();
+    const rowA = client.selected;
+    const targetA = client.target();
+    const rowB = Object.assign(new ResourceRow(), { kind: 'session', id: 'chat-b', machine: 'mac', session: 'chat-b', title: 'Chat B' });
+    client.selected = rowB;
+    const targetB = client.target();
+    client.selected = rowA;
+    await client.messaging.restoreOwnSendsForScope(scope, staged => {
+      staged.noteSend(targetA, 'wa', 'text for A', 0, [], '', 10);
+      staged.noteSend(targetB, 'wb', 'text for B', 0, [], '', 20);
+      return {
+        publish: () => {
+          client.messaging.ownSends.noteSend(targetA, 'wa', 'text for A', 0, [], '', 10);
+          client.messaging.ownSends.noteSend(targetB, 'wb', 'text for B', 0, [], '', 20);
+        }
+      };
+    });
+    client.draft = '';
+    client.draftRevision = '';
+    client.draftLoading = true;
+    client.messaging.scheduleWithdrawnRestore(scope, targetA, [{ client_msg_id: 'wa', withdrawn: true }], ['wa']);
+    client.selected = rowB;
+    client.messaging.scheduleWithdrawnRestore(scope, targetB, [{ client_msg_id: 'wb', withdrawn: true }], ['wb']);
+    client.draftLoading = false;
+    client.messaging.flushDeferredWithdrawnRestore();
+    await client.messaging.restoreOwnSendsForScope(scope);
+    assert.equal(client.draft, 'text for B');
+    assert.equal(client.messaging.ownSends.hasHandled(targetA, 'wa'), false);
+
+    client.selected = rowA;
+    client.draft = '';
+    client.draftRevision = '';
+    client.messaging.flushDeferredWithdrawnRestore();
+    await client.messaging.restoreOwnSendsForScope(scope);
+    assert.equal(client.draft, 'text for A');
+    assert.equal(client.messaging.ownSends.hasHandled(targetA, 'wa'), true);
+  }
 });
 
 test('Wave 100: capped pending history still searches older pages before reporting error', async () => {

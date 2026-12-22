@@ -90,7 +90,7 @@ export class ClientMessagingController {
   private drainingRepository: HubRepository | undefined;
   private offlineOperation: number = 0;
   private readonly stagingDrafts: Set<string> = new Set<string>();
-  private deferredWithdrawnRestores: DeferredWithdrawnRestore[] = [];
+  private readonly deferredWithdrawnRestores: Map<string, DeferredWithdrawnRestore[]> = new Map<string, DeferredWithdrawnRestore[]>();
 
   constructor(model: ClientModel, host: ClientMessagingHost) {
     this.model = model;
@@ -954,20 +954,26 @@ export class ClientMessagingController {
   }
 
   private enqueueDeferredWithdrawnRestore(scope: string, target: string, rawItems: readonly TranscriptItem[], withdrawnIds: readonly string[]): void {
-    const kept = this.deferredWithdrawnRestores.filter((entry: DeferredWithdrawnRestore): boolean =>
-      entry.scope === scope && entry.target === target);
-    kept.push({ scope, target, rawItems: rawItems.slice(), withdrawnIds: withdrawnIds.slice() });
-    this.deferredWithdrawnRestores = kept.length > 16 ? kept.slice(kept.length - 16) : kept;
+    const pairKey = scope + '\n' + target;
+    const queue = this.deferredWithdrawnRestores.get(pairKey) || [];
+    queue.push({ scope, target, rawItems: rawItems.slice(), withdrawnIds: withdrawnIds.slice() });
+    this.deferredWithdrawnRestores.set(pairKey, queue.length > 16 ? queue.slice(queue.length - 16) : queue);
+    while (this.deferredWithdrawnRestores.size > 64) {
+      const oldest = this.deferredWithdrawnRestores.keys().next().value;
+      if (oldest === undefined) break;
+      this.deferredWithdrawnRestores.delete(oldest);
+    }
   }
 
   flushDeferredWithdrawnRestore(): void {
-    if (!this.deferredWithdrawnRestores.length || this.model.draftLoading) return;
-    const queued = this.deferredWithdrawnRestores;
-    this.deferredWithdrawnRestores = [];
+    if (!this.deferredWithdrawnRestores.size || this.model.draftLoading) return;
     const scope = this.model.scope(), target = this.model.target();
+    const pairKey = scope + '\n' + target;
+    const queued = this.deferredWithdrawnRestores.get(pairKey);
+    if (!queued || !queued.length) return;
+    this.deferredWithdrawnRestores.delete(pairKey);
     for (let i = 0; i < queued.length; i++) {
       const entry = queued[i];
-      if (entry.scope !== scope || entry.target !== target) continue;
       this.scheduleWithdrawnRestore(entry.scope, entry.target, entry.rawItems, entry.withdrawnIds);
     }
   }
