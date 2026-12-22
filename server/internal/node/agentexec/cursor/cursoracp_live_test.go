@@ -222,7 +222,12 @@ func TestCursorACPBridgeLiveEventsAndLoadingGuard(t *testing.T) {
 		"title":         "Read",
 		"status":        "in_progress",
 	})
-	time.Sleep(50 * time.Millisecond)
+	s.mu.Lock()
+	loadingTracker := s.live
+	s.mu.Unlock()
+	if loadingTracker != nil {
+		t.Fatalf("expected nil live tracker during loading, got %+v", loadingTracker)
+	}
 	if got := getEvts(); len(got) != 0 {
 		t.Fatalf("expected 0 live events during loading, got %+v", got)
 	}
@@ -237,7 +242,18 @@ func TestCursorACPBridgeLiveEventsAndLoadingGuard(t *testing.T) {
 		"sessionUpdate": "agent_thought_chunk",
 		"content":       map[string]any{"type": "text", "text": "Planning step one carefully."},
 	})
-	time.Sleep(40 * time.Millisecond)
+	s.mu.Lock()
+	unwatchedTracker := s.live
+	s.mu.Unlock()
+	if unwatchedTracker == nil {
+		t.Fatal("expected live tracker to be initialized during active turn")
+	}
+	unwatchedTracker.mu.Lock()
+	emittedWhileUnwatched := unwatchedTracker.hasEmitted
+	unwatchedTracker.mu.Unlock()
+	if emittedWhileUnwatched {
+		t.Fatal("expected liveTracker not to emit while unwatched")
+	}
 	if got := getEvts(); len(got) != 0 {
 		t.Fatalf("expected 0 live events while unwatched, got %+v", got)
 	}
