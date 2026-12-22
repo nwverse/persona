@@ -477,6 +477,7 @@ test('Wave 100: a replacement preview revokes the last permission snapshot even 
   next.reject(new Error('failed'));
   assert.equal(await replacement, false);
   assert.equal(await start(permission), false);
+  assert.equal(await feed.startPlan('p'), false);
   assert.equal(starts, 0);
 });
 
@@ -684,30 +685,39 @@ test('Wave 100: verification batches must be visible both at entry and when the 
   assert.equal(feed.acceptingVerifications, false);
 });
 
-test('Wave 100: an inconclusive decision read preserves unsure and blocks fresh replies until reconciliation', async () => {
-  let posts = 0, reads = 0;
-  const { feed } = await openFeed(async (path, method) => {
-    if (method === 'POST') {
-      posts++;
-      throw Object.assign(new Error('lost'), { status: 502 });
-    }
-    if (++reads === 1) throw new Error('offline');
-    return reads === 2 ? {} : { todos: [] };
-  });
-  const key = feed.decisionRoundKey('task', 'round');
-  const send = () => feed.sendTodoDecisionWords('task', 'round', 'ask', 'thread', 'words');
-  assert.equal(await send(), false);
-  for (let i = 0; i < 2; i++) {
-    await feed.refreshDecisionReplyStatus(key);
-    feed.setDecisionReplyDraft(key, 'edited');
-    assert.equal(feed.decisionReplyState(key), 'unsure');
+test('Wave 100: only evidence for the target decision can release an unsure reply', async () => {
+  const round = '2026-12-01T12:00:00Z', task = { id: 'task', origin: 'thread' };
+  const inconclusive = [undefined, {}, { todos: [] }, { todos: [{ id: 'other', done: true }] },
+    { todos: [{ ...task, manager: 'elsewhere', done: true }] }, { todos: [task] },
+    { todos: [{ ...task, ask: { asked_at: round } }] },
+    { todos: [{ ...task, ask: { asked_at: '2026-12-01T11:59:00Z' } }] }];
+  for (const evidence of [{ done_at: '2026-12-01T12:02:00Z' }, { ask: { asked_at: '2026-12-01T12:01:00Z' } },
+    { ask: { asked_at: round, delivery: 'blocked', chosen: 'words' } }]) {
+    let posts = 0, result;
+    const { feed } = await openFeed(async (path, method) => {
+      if (method === 'POST') {
+        posts++;
+        throw Object.assign(new Error('lost'), { status: 502 });
+      }
+      if (!result) throw new Error('offline');
+      return result;
+    });
+    const key = feed.decisionRoundKey('task', round);
+    const send = () => feed.sendTodoDecisionWords('task', round, 'ask', 'thread', 'words');
     assert.equal(await send(), false);
-    assert.equal(await feed.answerTodoDecision('task', 'round', 'yes'), false);
-    assert.equal(posts, 1);
+    for (result of inconclusive) {
+      await feed.refreshDecisionReplyStatus(key);
+      feed.setDecisionReplyDraft(key, 'edited');
+      assert.equal(feed.decisionReplyState(key), 'unsure');
+      assert.equal(await send(), false);
+      assert.equal(await feed.answerTodoDecision('task', round, 'yes'), false);
+      assert.equal(posts, 1);
+    }
+    result = { todos: [{ ...task, ...evidence }] };
+    await feed.refreshDecisionReplyStatus(key);
+    assert.equal(feed.decisionReplyState(key), '');
+    assert.equal(feed.decisionReplyDraft(key), 'edited');
   }
-  await feed.refreshDecisionReplyStatus(key);
-  assert.equal(feed.decisionReplyState(key), '');
-  assert.equal(feed.decisionReplyDraft(key), 'edited');
 });
 
 test('Wave 100: concurrent item lookups return local matches and publish only the newest status', async () => {
@@ -867,4 +877,236 @@ test('Wave 100: a plan event revokes an older detail read before the feed refres
   assert.notEqual(feed.plan('p').title, 'Old revision');
   assert.equal(feed.planIsFresh('p'), false);
   assert.equal(feed.planLoading('p'), false);
+});
+
+test('Wave 100: committed queue edits cannot dispatch after a chat switch or failed removal', async () => {
+  for (const switchChat of [true, false]) {
+    const sent = [], client = queueClient(sent), queue = client.offlineOutbox;
+    await client.queueOfflineMessage('edit me', true);
+    const [{ id, scope, targetKey }] = client.offlineQueueItems;
+    const persist = client.persistDraft.bind(client), save = queue.saveDoc.bind(queue);
+    let committed = false;
+    client.persistDraft = async () => {
+      await persist();
+      committed = true;
+      if (switchChat) {
+        client.selected = new ResourceRow('next', 'Next', 'conversation');
+        client.draft = 'new chat';
+        client.offlineQueueItems = [];
+      } else {
+        client.updateDraft('rewritten');
+      }
+    };
+    queue.saveDoc = async (...args) => {
+      if (committed && !switchChat) throw new Error('disk_full');
+      return save(...args);
+    };
+    assert.equal(await client.editOfflineQueueItem(id), true);
+    assert.equal(client.draft, switchChat ? 'new chat' : 'rewritten');
+    assert.equal(JSON.parse(await client.local.get('draft:' + targetKey)).text, 'edit me');
+    assert.deepEqual(client.offlineQueueItems, []);
+    const reopened = new queue.constructor(client.local);
+    const { items } = await reopened.loadChat(scope, targetKey);
+    if (switchChat) assert.deepEqual(items, []);
+    else assert.equal(items[0].autoSendOnReconnect, false);
+    for (const mode of ['automatic', 'manual']) assert.equal(await reopened.claimForDispatch(scope, targetKey, id, mode), undefined);
+    await client.drainAutoSendOfflineQueue();
+    assert.deepEqual(sent, []);
+  }
+});
+
+test('Wave 100: a failed permission-only retry keeps the override even without preview support', async () => {
+  const previews = [], starts = [];
+  const { feed, client } = await openFeed(async (path, method, body) => {
+    if (path.includes('/permission-preview?')) {
+      previews.push(body);
+      if (previews.length === 2) throw new Error('offline');
+      return { permissions: [permission] };
+    }
+    if (method === 'POST') starts.push(path);
+    return { plan };
+  });
+  feed.setPlanPermissionOverride('p', 0, 'default');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await feed.previewPlanPermissions('p'), false);
+  assert.deepEqual(previews, Array(2).fill({ tasks: [{ permission: 'default' }] }));
+  assert.equal(await feed.startPlan('p'), false);
+  client.features = [];
+  assert.equal(await feed.previewPlanPermissions('p'), false);
+  assert.equal(await feed.startPlan('p'), false);
+  assert.equal(feed.planPermissionOverride('p', 0), 'default');
+  assert.deepEqual(starts, []);
+  client.features = ['permissions.task-plan-preview'];
+  assert.equal(await feed.previewPlanPermissions('p'), true);
+  assert.deepEqual(previews[2], previews[0]);
+  assert.equal(feed.planPermissionOverride('p', 0), 'default');
+});
+
+test('Wave 100: repository replacement fences echo removal and nonterminal receipt cleanup', async () => {
+  const { ChatDraftStore, ChatOutboxEntry } = await import('../entry/src/main/ets/models/ChatDraftStore.ets');
+  for (const phase of ['echo', 'finish', 'list', 'acknowledge-list', 'checked']) {
+    const record = { id: 'message', state: 'pending' };
+    const client = clientWith({ call: async () => ({ state: 'failed' }) });
+    const scope = client.scope(), store = new ChatDraftStore(client.local);
+    const entry = Object.assign(new ChatOutboxEntry(), { id: record.id, target: client.target(), text: 'keep' });
+    await store.stage(scope, entry);
+    client.features = phase === 'checked' ? [] : ['client_ops'];
+    const replace = () => { client.repository = {}; };
+    if (phase === 'echo') {
+      client.localMessages = [entry];
+      client.echoedMessages.add(entry.id);
+      client.completeLocalDelivery = async () => { await Promise.resolve(); replace(); };
+      client.reconcileMessageCopies();
+      await new Promise(resolve => setImmediate(resolve));
+    } else {
+      client.repository.mutations = {
+        blocked: () => phase === 'checked' ? [] : [record], record: () => record,
+        finish: async () => { if (phase === 'finish') replace(); }, acknowledge: async () => replace()
+      };
+      const get = client.local.get.bind(client.local);
+      let reads = 0;
+      client.local.get = async key => {
+        if (key === 'outbox:' + scope && ++reads === (phase === 'acknowledge-list' ? 1 : 2)) replace();
+        return get(key);
+      };
+      if (phase === 'acknowledge-list' || phase === 'checked') await client.acknowledgeWrite(entry.id);
+      else await client.reconcileWrites();
+      if (phase === 'finish') assert.equal(reads, 1);
+    }
+    assert.deepEqual(client.repository, {}, phase);
+    assert.deepEqual((await store.list(scope)).map(row => row.state), ['pending'], phase);
+  }
+});
+
+test('Wave 100: failed withdrawal journal writes leave claims and the draft retryable exactly once', async () => {
+  const client = queueClient(), scope = client.scope(), target = client.target(), key = 'own-sends:' + scope;
+  const raw = JSON.stringify({ entries: [{ id: 'message', target, text: 'restore', at: 1 }] });
+  await client.local.put(key, raw);
+  const put = client.local.put.bind(client.local);
+  let writes = 0;
+  client.local.put = async (name, ...args) => {
+    if (name === key && ++writes === 1) throw new Error('disk_full');
+    return put(name, ...args);
+  };
+  client.updateDraft('existing');
+  const retry = async () => {
+    client.messaging.scheduleWithdrawnRestore(scope, target, [{ client_msg_id: 'message', withdrawn: true }], ['message']);
+    await client.messaging.restoreOwnSendsForScope(scope);
+  };
+  await retry();
+  assert.equal(client.error, 'cache_unavailable');
+  assert.equal(client.draft, 'existing');
+  assert.equal(client.withdrawnNoticeId, '');
+  assert.equal(client.messaging.ownSends.hasHandled(target, 'message'), false);
+  assert.equal(await client.local.get(key), raw);
+  await retry();
+  await retry();
+  assert.equal(writes, 2);
+  assert.equal(client.draft, 'restore\nexisting');
+  assert.equal(client.withdrawnNoticeId, 'message');
+  assert.equal(client.messaging.ownSends.hasHandled(target, 'message'), true);
+  assert.deepEqual(JSON.parse(await client.local.get(key)).handled, [target + '\nmessage']);
+});
+
+test('Wave 100: superseded legacy, tail, pending and older pages cannot publish items or cursors', async () => {
+  for (const lane of ['legacy', 'initial', 'pending', 'older']) {
+    const started = Promise.withResolvers(), resume = Promise.withResolvers();
+    const tail = lane !== 'legacy';
+    const page = id => ({ items: [{ id, kind: 'receipt', conversation: 'thread' }],
+      [tail ? 'older_cursor' : 'next_cursor']: id + '-cursor' });
+    let newer = false, todos = 0;
+    const { feed, client } = await openFeed(async path => {
+      if (!path.includes('/feed')) { todos++; return { todos: [] }; }
+      if (newer) return page('new');
+      if (lane === 'pending' && !path.includes('pending_cursor=')) return { pending_cursor: 'p', older_cursor: 'o' };
+      if (lane === 'older' && !path.includes('older_cursor=')) return { older_cursor: 'o' };
+      started.resolve();
+      await resume.promise;
+      return page('old');
+    });
+    client.managers = [{ id: 'work', feed_tail: tail }];
+    const first = feed.locateItem('old', 'receipt');
+    await waitForRequest(started.promise, first);
+    newer = true;
+    assert.equal(await feed.locateItem('new', 'receipt'), 'found');
+    resume.resolve();
+    assert.equal(await first, 'found');
+    assert.equal(feed.nextCursor, 'new-cursor', lane);
+    assert.deepEqual(feed.items.map(item => item.id), ['new'], lane);
+    if (tail) assert.equal(feed.tailState.olderCursor, 'new-cursor', lane);
+    assert.equal(todos, 1);
+  }
+});
+
+test('Wave 100: only exhausted pending history permits an authoritative missing result', async () => {
+  for (const more of [true, false]) {
+    let pages = 0;
+    const { feed, client } = await openFeed(async path => {
+      if (!path.includes('/feed')) return { todos: [] };
+      if (path.includes('pending_cursor=')) pages++;
+      return { pending_items: [], pending_cursor: pages < 20 || more ? 'page-' + pages : '' };
+    });
+    client.managers = [{ id: 'work', feed_tail: true }];
+    const expected = more ? 'error' : 'missing';
+    assert.equal(await feed.locateItem('absent', 'message'), expected);
+    assert.equal(feed.itemLookupStatus, expected);
+    assert.equal(pages, 20);
+  }
+});
+
+test('Wave 100: the editor inherits card permissions and its own reviewed change wins', async () => {
+  const base = { ...plan, tasks: [{ ...plan.tasks[0], prompt: 'Check', cwd: '/app', machine: 'computer' }] };
+  const previews = [];
+  const { feed } = await openFeed(async (path, method, body) => {
+    if (!path.includes('/permission-preview?')) return { plan: base };
+    previews.push(body.tasks);
+    return { permissions: [permission] };
+  });
+  feed.plans = { p: base };
+  feed.setPlanPermissionOverride('p', 0, 'default');
+  assert.equal(feed.beginEditPlan('p'), true);
+  assert.equal(feed.editTasks[0].permission, 'default');
+  feed.updateEditTask(0, 'permission', 'plan');
+  assert.equal(await feed.startEditedPlan(), true);
+  assert.equal(await feed.previewPlanPermissions('p'), true);
+  assert.deepEqual(previews.slice(1), [[{ permission: 'plan' }], [{ permission: 'plan' }]]);
+});
+
+test('Wave 100: a large journal can still claim the newest withdrawal and rehydrate it', async () => {
+  const client = queueClient(), scope = client.scope(), target = client.target();
+  const ids = [];
+  for (let i = 0; i < 3; i++) {
+    client.updateDraft(String(i).repeat(90000));
+    assert.equal(await client.send(), true);
+    ids.push(JSON.parse(await client.local.get('own-sends:' + scope)).entries.at(-1).id);
+  }
+  const id = ids.at(-1);
+  client.messaging.scheduleWithdrawnRestore(scope, target, [{ client_msg_id: id, withdrawn: true }], [id]);
+  await client.messaging.restoreOwnSendsForScope(scope);
+  assert.equal(client.withdrawnNoticeId, id);
+  assert.equal(client.draft.length, 90000);
+  assert.equal(client.draft[0], '2');
+  const reloaded = new client.messaging.ownSends.constructor();
+  reloaded.adoptJson(await client.local.get('own-sends:' + scope));
+  assert.equal(reloaded.hasHandled(target, id), true);
+});
+
+test('Wave 100: a superseded lookup cannot publish a late plan detail or failure', async () => {
+  for (const fail of [false, true]) {
+    const started = Promise.withResolvers(), detail = Promise.withResolvers();
+    const { feed } = await openFeed(async path => {
+      if (path.includes('/task-plans/')) { started.resolve(); return detail.promise; }
+      if (path.includes('/feed')) return { items: [{ id: 'card', kind: 'plan', ref: 'p' }, { id: 'new', kind: 'receipt' }] };
+      return { todos: [] };
+    });
+    const first = feed.locateItem('card', 'plan');
+    await waitForRequest(started.promise, first);
+    assert.equal(await feed.locateItem('new', 'receipt'), 'found');
+    if (fail) detail.reject(new Error('offline'));
+    else detail.resolve({ plan: { ...plan, title: 'stale' } });
+    assert.equal(await first, 'found');
+    assert.equal(feed.error, '');
+    assert.equal(feed.plans.p.title, undefined);
+    assert.deepEqual(feed.loadingPlanIds, []);
+  }
 });

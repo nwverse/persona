@@ -608,11 +608,26 @@ export class AssistantTodoController {
     }
   }
 
+  private decisionRoundSettled(key: string): boolean {
+    const separator = key.lastIndexOf('@');
+    if (separator <= 0) return false;
+    const id = key.slice(0, separator), round = key.slice(separator + 1);
+    const todo = this.model.directoryTodos.find((row: Record<string, Object>): boolean => Wire.text(row, 'id') === id);
+    if (!todo) return false;
+    if (Wire.bool(todo, 'done') || Wire.text(todo, 'done_at').trim()) return true;
+    const ask = Wire.object(todo, 'ask'), asked = Wire.text(ask, 'asked_at').trim();
+    // A missing ask or a stale page is not a receipt. A recorded refusal is explicit
+    // evidence for this exact round; otherwise require a demonstrably newer round.
+    if (asked === round) return !!asked && Wire.text(ask, 'delivery') === 'blocked' && !!Wire.text(ask, 'chosen').trim();
+    return timestamp(round) > 0 && timestamp(asked) > timestamp(round);
+  }
+
   async refreshDecisionReplyStatus(key: string): Promise<void> {
     const run = this.generation;
     if (!this.host.current(run) || this.model.replyStates[key] !== 'unsure') return;
-    const conclusive = await this.host.refreshDecisionTodos(run);
-    if (conclusive && this.host.current(run) && this.model.todosReady && this.model.replyStates[key] === 'unsure') {
+    const refreshed = await this.host.refreshDecisionTodos(run);
+    if (refreshed && this.host.current(run) && this.model.todosReady && this.model.replyStates[key] === 'unsure' &&
+        this.decisionRoundSettled(key)) {
       this.model.replyStates = replaceStringMap(this.model.replyStates, key, '');
     }
   }

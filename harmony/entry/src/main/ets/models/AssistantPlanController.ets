@@ -65,6 +65,7 @@ export class AssistantPlanController {
   private readonly host: AssistantFeedHost;
   private readonly previewRequests: Map<string, number> = new Map();
   private readonly acceptedPreviews: Map<string, AcceptedPlanPreview> = new Map();
+  private readonly reviewRequired: Set<string> = new Set();
   private readonly editedTasks: Map<string, Record<string, Object>[]> = new Map();
   private readonly pendingReads: Map<string, number> = new Map();
   private nextRead: number = 0;
@@ -84,6 +85,7 @@ export class AssistantPlanController {
     this.mainPendingIds = undefined;
     this.previewRequests.clear();
     this.acceptedPreviews.clear();
+    this.reviewRequired.clear();
     this.editedTasks.clear();
   }
 
@@ -116,6 +118,7 @@ export class AssistantPlanController {
     if (incoming && feedSnapshot(incoming) === feedSnapshot(this.plan(id))) return;
     this.invalidatePreview(id);
     this.editedTasks.delete(id);
+    this.reviewRequired.delete(id);
     if (this.model.planPermissionOverrides[id]) this.clearPlanPermissionOverrides(id);
   }
 
@@ -294,28 +297,32 @@ export class AssistantPlanController {
     this.model.planOwnerConfirmed = next;
   }
 
-  private clearPlanPermissionOverrides(id: string): void {
-    const nextOv: Record<string, Record<string, string>> = {};
+  private replaceOverrides(id: string, row: Record<string, string>): void {
+    const next: Record<string, Record<string, string>> = {};
     for (const k of Object.keys(this.model.planPermissionOverrides)) {
-      if (k !== id) nextOv[k] = this.model.planPermissionOverrides[k];
+      if (k !== id) next[k] = this.model.planPermissionOverrides[k];
     }
-    this.model.planPermissionOverrides = nextOv;
+    if (Object.keys(row).length) next[id] = row;
+    this.model.planPermissionOverrides = next;
+  }
+
+  private clearPlanPermissionOverrides(id: string): void {
+    this.replaceOverrides(id, {});
     this.clearPlanOwnerConfirmed(id);
   }
 
   setPlanPermissionOverride(id: string, index: number, mode: string): void {
-    const next: Record<string, Record<string, string>> = {};
-    for (const k of Object.keys(this.model.planPermissionOverrides)) next[k] = this.model.planPermissionOverrides[k];
     const row: Record<string, string> = {};
-    const prior = next[id] || {};
+    const prior = this.model.planPermissionOverrides[id] || {};
     const targetKey = String(index);
     for (const k of Object.keys(prior)) {
       if (k !== targetKey) row[k] = prior[k];
     }
     if (mode && mode.trim()) row[targetKey] = mode.trim();
-    next[id] = row;
-    this.model.planPermissionOverrides = next;
-    this.setPlanOwnerConfirmed(id, index, '');
+    this.replaceOverrides(id, row);
+    if (Object.keys(row).length) this.reviewRequired.add(id);
+    else if (!this.editedTasks.has(id)) this.reviewRequired.delete(id);
+    this.invalidatePreview(id);
     this.model.planPermissionChanged = this.replaceBoolRecord(this.model.planPermissionChanged, id, false);
     if (this.supportsPlanPermissionPreview()) {
       void this.previewPlanPermissions(id, this.planPermissionTaskEdits(id));
@@ -358,7 +365,8 @@ export class AssistantPlanController {
     this.invalidatePreview(id);
     if (!repository || !this.host.current(run) || !this.supportsPlanPermissionPreview()) return false;
     // Retry the edited payload as well as its permission selection, not the unedited base plan.
-    if (edits === undefined && this.editedTasks.has(id)) edits = this.planPermissionTaskEdits(id);
+    if (edits === undefined) edits = this.planPermissionTaskEdits(id);
+    this.reviewRequired.add(id);
     const version = feedSnapshot(this.plan(id)), payload = edits ? feedSnapshot(edits) : 'none';
     if (!version || !payload) return this.requestUpdated(id);
     const seq = ++this.nextRead;
@@ -386,8 +394,7 @@ export class AssistantPlanController {
       for (const k of Object.keys(this.model.planPermissionPreviews)) next[k] = this.model.planPermissionPreviews[k];
       next[id] = response;
       this.model.planPermissionPreviews = next;
-      if (edits === undefined) this.clearPlanPermissionOverrides(id);
-      else this.clearPlanOwnerConfirmed(id);
+      this.clearPlanOwnerConfirmed(id);
       return true;
     } catch (_) {
       if (current()) {
@@ -435,7 +442,11 @@ export class AssistantPlanController {
     if (!version) return false;
     this.model.editingPlanId = id;
     this.model.editingPlanVersion = version;
-    this.model.editTasks = Wire.rows(this.plan(id), 'tasks').map((task: Record<string, Object>): PlanEditTask => this.host.editTask(task));
+    this.model.editTasks = Wire.rows(this.plan(id), 'tasks').map((task: Record<string, Object>, index: number): PlanEditTask => {
+      const edited = this.host.editTask(task), override = this.planPermissionOverride(id, index);
+      if (override && !edited.readonly) edited.permission = override;
+      return edited;
+    });
     this.model.editing = true;
     return true;
   }
@@ -464,7 +475,8 @@ export class AssistantPlanController {
         const value = edited.value(key).trim();
         if (value && value !== Wire.text(before, key)) patch[key] = value;
       });
-      if (!edited.readonly && edited.permission !== Wire.text(before, 'permission', 'default')) {
+      if (!edited.readonly && (edited.permission !== Wire.text(before, 'permission', 'default') ||
+          this.planPermissionOverride(this.model.editingPlanId, index))) {
         if (this.supportsPlanPermissionPreview() || edited.permission === 'bypassPermissions') patch['permission'] = edited.permission;
       }
       return patch;
@@ -495,7 +507,16 @@ export class AssistantPlanController {
         this.invalidatePreview(id);
         return this.requestUpdated(id);
       }
-      this.clearPlanPermissionOverrides(id);
+      // The editor starts with the card selection, but its reviewed choice takes precedence.
+      const overrides = this.model.planPermissionOverrides[id];
+      if (overrides) {
+        const next: Record<string, string> = {};
+        for (const index of Object.keys(overrides)) {
+          const mode = Wire.text(edits[Number(index)] || {}, 'permission');
+          if (mode) next[index] = mode;
+        }
+        this.replaceOverrides(id, next);
+      }
       this.editedTasks.set(id, edits);
     }
     // A second edit may replace the first while the preview or start is in flight.
@@ -521,7 +542,9 @@ export class AssistantPlanController {
     const displayedVersion = expectedVersion || feedSnapshot(this.plan(id));
     const matchesPreview = (): boolean => {
       // The card can lose its capability between review and tap, omitting both rows and edits.
-      if (!usePermissionStart) return !this.editedTasks.has(id) && !this.acceptedPreviews.has(id) && !this.previewRequests.has(id);
+      const overrides = this.model.planPermissionOverrides[id];
+      if (!usePermissionStart) return !this.reviewRequired.has(id) && !(overrides && Object.keys(overrides).length) &&
+        !this.previewRequests.has(id);
       if (!preview || this.acceptedPreviews.get(id) !== preview || !this.supportsPlanPermissionPreview() ||
           !Array.isArray(permissions) || preview.version !== displayedVersion ||
           preview.edits !== (edits ? feedSnapshot(edits) : 'none')) return false;
@@ -583,7 +606,7 @@ export class AssistantPlanController {
       if (!this.host.current(run)) return false;
       const data = error as Object as Record<string, Object>;
       if (data['code'] === 'permission_preview_changed') {
-        this.clearPlanPermissionOverrides(id);
+        this.clearPlanOwnerConfirmed(id);
         this.model.planPermissionChanged = this.replaceBoolRecord(this.model.planPermissionChanged, id, true);
         this.model.error = 'perm_changed_notice';
         this.setPlanActionError(id, 'perm_changed_notice');
@@ -668,13 +691,14 @@ export class AssistantPlanController {
     } finally { if (this.host.current(run)) this.host.markBusy('plan:' + id, false); }
   }
 
-  async reconcilePlan(id: string, run: number): Promise<boolean> {
+  async reconcilePlan(id: string, run: number, publish?: () => boolean): Promise<boolean> {
     const route = this.host.routeSnapshot();
     if (!this.host.current(run) || !this.repository || !this.host.routeIsCurrent(route)) return false;
     // Reads of the same plan can overlap. Only the latest one can authorize a write or clear its spinner.
     const read = ++this.nextRead;
     this.pendingReads.set(id, read);
     const ownsRead = (): boolean => this.host.current(run) && this.pendingReads.get(id) === read;
+    const canPublish = (): boolean => ownsRead() && this.host.routeIsCurrent(route) && (!publish || publish());
     this.model.freshPlanIds = updated(this.model.freshPlanIds, id, false);
     const repository = this.repository, original=this.plan(id), origin=Wire.text(original,'conversation');
     const fromAnother=!!origin && origin!==this.model.conversationId;
@@ -682,7 +706,7 @@ export class AssistantPlanController {
     this.model.loadingPlanIds = updated(this.model.loadingPlanIds, id, true);
     try {
       const result = await repository.call(path);
-      if (!ownsRead() || this.repository !== repository || !this.host.routeIsCurrent(route)) return false;
+      if (!canPublish() || this.repository !== repository) return false;
       const plan = Wire.object(result, 'plan');
       if (Wire.text(plan,'state')==='open' && ['started','dismissed'].includes(this.planState(id))) return false;
       if (!this.planInScope(id,plan) || (fromAnother && Wire.text(this.plan(id),'conversation')!==origin)) {
@@ -704,7 +728,7 @@ export class AssistantPlanController {
       }
       return true;
     } catch (error) {
-      if (ownsRead() && this.host.routeIsCurrent(route)) {
+      if (canPublish()) {
         this.model.error = this.host.errorKey(error as Error);
         if (fromAnother && (this.model.error==='unsupported' || this.model.error==='permission_denied')) this.dropPlan(id);
         this.setPlanActionError(id, this.model.error);

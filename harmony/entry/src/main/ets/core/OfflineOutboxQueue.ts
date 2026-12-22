@@ -110,7 +110,7 @@ export function canManualSendOfflineItem(
   externalReceiptState?: OperationReceiptState
 ): boolean {
   if (!connected || !item || !item.text || !item.text.trim()) return false;
-  if (item.status === 'sending') return false;
+  if (item.status === 'sending' || item.status === 'paused') return false;
   if (item.dispatchedBefore) return false;
   if (item.receiptState === 'unknown' || externalReceiptState === 'unknown') return false;
   return true;
@@ -478,7 +478,7 @@ export class OfflineOutboxQueue {
       const idx = decoded.doc.items.findIndex((it: OfflineOutboxItem) => it.id === id);
       if (idx < 0) return undefined;
       const cur = decoded.doc.items[idx];
-      if (cur.status === 'sending' || cur.receiptState === 'unknown' || cur.dispatchedBefore) {
+      if (cur.status === 'sending' || cur.status === 'paused' || cur.receiptState === 'unknown' || cur.dispatchedBefore) {
         return undefined;
       }
       const updated: OfflineOutboxItem = {
@@ -513,7 +513,7 @@ export class OfflineOutboxQueue {
       if (idx < 0) return undefined;
       const cur = decoded.doc.items[idx];
       // Fail closed: unknown / previously dispatched items cannot opt back into auto-send.
-      const nextAuto = (cur.receiptState === 'unknown' || cur.dispatchedBefore || cur.status === 'sending')
+      const nextAuto = (cur.receiptState === 'unknown' || cur.dispatchedBefore || cur.status === 'sending' || cur.status === 'paused')
         ? false
         : autoSendOnReconnect === true;
       const updated: OfflineOutboxItem = {
@@ -639,10 +639,30 @@ export class OfflineOutboxQueue {
     return this.runSerialized(scope, targetKey, async (epoch: number): Promise<OfflineOutboxChatState> => {
       const raw = await this.storage.get(offlineOutboxChatKey(scope, targetKey));
       const doc = this.decodeDoc(raw, scope, targetKey, nowMs).doc;
-      const item = doc.items.find((it: OfflineOutboxItem): boolean => it.id === id);
-      if (item && item.scope === scope && item.targetKey === targetKey && item.status !== 'sending' &&
-        (!persist || (!item.dispatchedBefore && item.receiptState !== 'unknown' && await persist(item)))) {
-        doc.items = doc.items.filter((it: OfflineOutboxItem): boolean => it.id !== id);
+      const index = doc.items.findIndex((it: OfflineOutboxItem): boolean => it.id === id);
+      const item = doc.items[index];
+      if (item && item.scope === scope && item.targetKey === targetKey && item.status !== 'sending') {
+        if (persist) {
+          if (item.dispatchedBefore || item.receiptState === 'unknown') return { items: doc.items.slice(), optIn: doc.optIn };
+          // These are two independent stores. Disarm under the dispatch lock *before* committing
+          // the draft, so a crash or failed final removal leaves only a recoverable, paused copy.
+          const key = offlineOutboxChatKey(scope, targetKey);
+          doc.items[index] = {
+            id, scope, targetKey, text: item.text, status: 'paused', autoSendOnReconnect: false,
+            receiptState: item.receiptState, dispatchedBefore: false, createdAt: item.createdAt, updatedAt: nowMs
+          };
+          await this.storage.put(key, JSON.stringify(doc), epoch);
+          let committed = false;
+          try { committed = await persist(item); }
+          finally {
+            if (!committed) {
+              doc.items[index] = item;
+              await this.storage.put(key, JSON.stringify(doc), epoch);
+            }
+          }
+          if (!committed) return { items: doc.items.slice(), optIn: doc.optIn };
+        }
+        doc.items.splice(index, 1);
         await this.saveDoc(scope, targetKey, doc, epoch);
       }
       return { items: doc.items.slice(), optIn: doc.optIn };

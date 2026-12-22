@@ -436,7 +436,7 @@ test('AssistantFeedModel handles put-aside, recorded pending/refused decision ro
   const askEndpointReq = requests.find((r) => r.method === 'POST' && (r.path.includes('/api/v1/tasks/todo-4/asks/ask-id-4/answer') || r.path.includes('/api/v1/todos/todo-4/asks/ask-id-4/answer')));
   assert.ok(askEndpointReq, 'expected real askId routed through /asks/{askId}/answer');
   await feed.refreshDecisionReplyStatus(unsureKey);
-  assert.equal(feed.decisionReplyState(unsureKey), '');
+  assert.equal(feed.decisionReplyState(unsureKey), 'unsure', 'an empty directory cannot settle this round');
 });
 
 test('wave40_card_actions.json has 4-locale parity and zero duplicate or colliding keys', () => {

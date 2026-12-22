@@ -3065,6 +3065,7 @@ export class ClientModel {
     this.publishMessages();
     if (matched.length) {
       Promise.all(matched.map((entry: ChatOutboxEntry): Promise<void> => this.completeLocalDelivery(entry, scope, repo, generation))).then(async (): Promise<void> => {
+        if (!current()) return;
         await new ChatDraftStore(this.local).discardEchoed(scope, matched.map((entry: ChatOutboxEntry): string => entry.id));
         if (current()) { this.localMessages = this.localMessages.filter((entry: ChatOutboxEntry): boolean => !matched.some((done: ChatOutboxEntry): boolean => done.id === entry.id)); this.syncOutboxState(); this.publishMessages(); }
       }).catch((): void => { if (current()) this.error = 'cache_unavailable'; });
@@ -4560,6 +4561,7 @@ export class ClientModel {
     const records = (repo.mutations?.blocked() || []).slice();
     for (const entry of await new ChatDraftStore(this.local).list(scope)) if (['pending', 'unknown'].includes(entry.state) && !records.some((record: MutationRecord): boolean => record.id === entry.id) && !this.activeMessages.has(entry.id)) { const record = new MutationRecord(); record.id = entry.id; record.state = entry.state; records.push(record); }
     for (const record of records) {
+      if (!current()) return;
       try {
         const result = await repo.call('/api/v1/ops/' + segment(record.id));
         if (!current()) return;
@@ -4570,8 +4572,10 @@ export class ClientModel {
           if (journal && journal.record(record.id) === record) {
             await journal.finish(record, state, (): boolean => current() && journal.blocked().includes(record));
           }
+          if (!current()) return;
           const entry = (await new ChatDraftStore(this.local).list(scope)).find((item: ChatOutboxEntry): boolean => item.id === record.id);
-          if (entry) { if (state === 'done') await this.completeLocalDelivery(entry, scope, repo, generation); else await new ChatDraftStore(this.local).settle(scope, entry.id, state); }
+          if (entry && state === 'done') await this.completeLocalDelivery(entry, scope, repo, generation);
+          else if (entry && current()) await new ChatDraftStore(this.local).settle(scope, entry.id, state);
         }
       } catch (error) {
         if (error instanceof HttpFailure && error.status === 404) {
@@ -4596,9 +4600,10 @@ export class ClientModel {
         const state = Wire.text(result, 'state'), record = repo.mutations?.blocked().find((item: MutationRecord): boolean => item.id === id);
         if (state !== 'unknown') {
           if (record && ['done', 'failed', 'pending'].includes(state)) await repo.mutations?.finish(record, state);
+          if (!current()) return;
           const entry = (await new ChatDraftStore(this.local).list(scope)).find((item: ChatOutboxEntry): boolean => item.id === id);
           if (entry && state === 'done') await this.completeLocalDelivery(entry, scope, repo, generation);
-          else if (entry && ['failed', 'pending'].includes(state)) await new ChatDraftStore(this.local).settle(scope, id, state);
+          else if (entry && current() && ['failed', 'pending'].includes(state)) await new ChatDraftStore(this.local).settle(scope, id, state);
           if (current()) { this.unresolvedWrites = repo.mutations?.blocked() || []; await this.restoreOutbox(generation, scope); } return;
         }
       } catch (error) {
@@ -4620,9 +4625,9 @@ export class ClientModel {
       }
     }
     await repo.mutations?.acknowledge(id);
-    if (repo.mutations?.blocked().some((record: MutationRecord): boolean => record.id === id)) return;
+    if (!current() || repo.mutations?.blocked().some((record: MutationRecord): boolean => record.id === id)) return;
     await new ChatDraftStore(this.local).settle(scope, id, 'checked');
-    if (this.owns(generation, scope)) { this.unresolvedWrites = repo.mutations?.blocked() || []; await this.restoreOutbox(generation, scope); }
+    if (current()) { this.unresolvedWrites = repo.mutations?.blocked() || []; await this.restoreOutbox(generation, scope); }
   }
   private sshViewKey(hub: string): string { return 'view:' + scopeKey({ groupId: hub, managerId: '' }) + ':ssh-tunnel'; }
   private viewKey(key: string): string {
