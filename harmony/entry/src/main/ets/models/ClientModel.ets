@@ -3662,16 +3662,19 @@ export class ClientModel {
     // A detached first send bypasses the outbox. Remove only this transfer on success, preserving unrelated draft text or forwards.
     return async (): Promise<boolean> => {
       const updated = await store.removeForwardTransfer(key, transfer);
-      if (!updated) return false;
+      let pruned = !!updated;
       const live: ClientModel[] = [root, ...Array.from(root.views.values())];
       for (const v of live) {
         if (v.target() !== key || v.retired || v.draftLoading) continue;
-        const remaining = v.draftContexts(v.sourceContext).filter((ref: Record<string, Object>): boolean =>
+        const currentRefs = v.draftContexts(v.sourceContext);
+        const remaining = currentRefs.filter((ref: Record<string, Object>): boolean =>
           Wire.text(ref, 'local_transfer') !== transfer);
+        if (remaining.length === currentRefs.length) continue;
+        pruned = true;
         v.sourceContext = remaining.length ? JSON.stringify(Wire.payload(['contexts'], [remaining])) : '';
-        if (v.draftRevision === transfer) v.draftRevision = updated.revision;
+        if (updated && v.draftRevision === transfer) v.draftRevision = updated.revision;
       }
-      return true;
+      return pruned;
     };
   }
   async removeForward(item:string,url:string):Promise<void> {

@@ -594,6 +594,36 @@ test('stale navigation before afterNew skips receiveForward staging completely a
   assert.equal(forward.newDraft, undefined);
 });
 
+test('acknowledge prunes delivered transfer from a live view even when storage already shed it', async () => {
+  const { owner } = forwardFixture();
+  const client = read('models/ClientModel');
+  const existingRef = { kind: 'forward', msg: 'other', local_transfer: 'transfer-b' };
+  const deliveredRef = { kind: 'forward', msg: 'sent', local_transfer: 'transfer-a' };
+  const targetKey = JSON.stringify([owner.scope(), 'session', 'a', 'accepted']);
+  const methods = instance(method(client, 'async receiveForward') + '\n' + method(client, 'draftContexts'), {
+    Wire, scopeKey: () => owner.scope(), ChatDraftStore: class {
+      async appendForwards() {
+        return { text: 'keep text', context: JSON.stringify({ contexts: [existingRef, deliveredRef] }), revision: 'rev-b' };
+      }
+      async removeForwardTransfer() { return undefined; }
+    }
+  });
+  const liveView = {
+    selected: { id: 'accepted' }, draftTimer: -1,
+    target: () => targetKey, retired: false, draftLoading: false,
+    draft: 'keep text',
+    sourceContext: JSON.stringify({ contexts: [existingRef, deliveredRef] }),
+    draftRevision: 'rev-b',
+    draftContexts: methods.draftContexts
+  };
+  Object.assign(owner, { selected: {}, target: () => '', views: new Map([['v', liveView]]), receiveForward: methods.receiveForward, draftContexts: methods.draftContexts });
+  const ack = await owner.receiveForward({ id: 'accepted', machine: 'a', kind: 'session' }, [{ msg: 'sent' }], [], 'transfer-a', () => true, true);
+  assert.equal(await ack(), true);
+  assert.equal(liveView.draft, 'keep text');
+  assert.equal(liveView.sourceContext, JSON.stringify({ contexts: [existingRef] }));
+  assert.equal(liveView.draftRevision, 'rev-b');
+});
+
 test('opening a different sheet while the agent draft loads supersedes the pending form', async () => {
   const { form, host, owner } = launchFixture(), draft = Promise.withResolvers();
   form.sheetKind = ''; form.showSheet = false;
