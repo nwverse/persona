@@ -548,7 +548,7 @@ func (h *Hub) managerHello(ctx context.Context, c *busConn, params json.RawMessa
 
 // maxManagerCapabilities bounds how many capabilities the hub keeps from a manager's hello. A capability past it is
 // dropped, so the feature it gates never starts (managerHello logs which). It is a capacity bound (names of at most 64
-// bytes), not a ratchet: the built-in manager alone said 33 on 2026-11-24, 57 on 2026-12-05 and 89 on 2026-12-22, and
+// bytes), not a ratchet: the built-in manager alone said 33 on 2026-11-24, 57 on 2026-12-05 and 91 on 2026-12-23, and
 // TestManagerHelloCapabilitiesFit keeps 8 spare; raise it again when that test says so.
 const maxManagerCapabilities = 128
 
