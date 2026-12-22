@@ -507,3 +507,22 @@ func TestHandleRPCToolGate(t *testing.T) {
 		t.Fatalf("dead grant accepted or not revoked: %+v calls=%v has=%v", res, h.calls, reg.Has(token))
 	}
 }
+
+func TestGrantStartupWindowSurvivesCheckAndPrune(t *testing.T) {
+	reg := New()
+	presence := BuildPresence(map[string]string{testPane: testSess1}, nil, nil, map[string]bool{testPane: true}, true)
+	token, err := reg.Issue(peerBinary, presence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reg.Bind(token, testPane, testSess1, false) {
+		t.Fatal("bind failed")
+	}
+	if _, status := reg.Check(token, presence); status != StatusLive || !reg.Has(token) {
+		t.Fatalf("startup grant status = %s has=%v", status, reg.Has(token))
+	}
+	reg.Prune(presence)
+	if !reg.Has(token) {
+		t.Fatal("Prune revoked a grant while its resumed Codex was still starting")
+	}
+}

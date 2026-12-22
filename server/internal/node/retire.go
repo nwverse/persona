@@ -1094,6 +1094,13 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		return err
 	}
 	pane := created.Pane.String()
+	n.mu.Lock()
+	if n.codexStarting == nil {
+		n.codexStarting = map[string]bool{}
+	}
+	n.codexStarting[pane] = true // keep the resumed reporting grant live until Codex is observed
+	n.mu.Unlock()
+	defer func() { n.mu.Lock(); delete(n.codexStarting, pane); n.mu.Unlock() }()
 	if err := n.settleShell(ctx, pane); err != nil {
 		if adoptedPane(ctx) != nil {
 			return err
