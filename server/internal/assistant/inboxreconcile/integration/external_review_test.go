@@ -442,6 +442,11 @@ func TestExternalReviewNewHandoffAfterScreening(t *testing.T) {
 				if g := readStoredInboxItem(t, st, it.ID).Suggestion; g == nil || g.Kind != assistant.SuggestReply || g.Conversation == nil || g.Conversation.SessionID != "work" {
 					t.Fatalf("missing reply owner: %+v", g)
 				}
+				slotRequest(t, s, it.ID+"/suggestion", `{"action":"instruct","version":1,"text":"Ask for a time"}`)
+				s = slotService(t, slotHub(1), st)
+				if err := submitReview(t, s, "work", map[string]any{"item": it.ID, "kind": "reply", "text": "What time works?"}); err != nil {
+					t.Fatalf("handoff could not follow the owner's instruction: %v", err)
+				}
 			}
 			if err := submitReview(t, s, "work", map[string]any{"item": it.ID, "recap": "Checked again"}); err != nil {
 				t.Fatalf("new handoff could not write back after reload: %v", err)

@@ -555,7 +555,11 @@ func (s *Service) actOnHandedSuggestion(ctx context.Context, it *InboxItem, g *I
 		b.chainAdd(it, rejectedEntry(l, g.Text, now))
 		note = &inboxNote{Name: prompts.NoteRejected, Text: g.Text}
 	case in.Action == suggestInstruct:
-		it.invalidateExternalReview()
+		// This instruction goes back to the handoff recipient. Revoke a
+		// pending review without revoking the recipient's own receipt.
+		if it.ExternalReview != nil {
+			it.invalidateExternalReview()
+		}
 		words := strings.TrimSpace(*in.Text)
 		b.chainAdd(it, instructedEntry(l, words, now))
 		instruction := it.Chain[len(it.Chain)-1]
