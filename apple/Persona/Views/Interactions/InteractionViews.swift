@@ -1870,9 +1870,14 @@ private enum ScreenDialogResolution {
 }
 
 private struct ScreenOtherWaysBar: View {
+    /// The page's terminal, which outlasts this card (#38698).
+    @Environment(\.cardTerminalPresenter) private var cardTerminal
     var dialog: ScreenParser.Dialog
     var stepping: Bool
     var showCancel: Bool
+    /// Whose terminal View Terminal brings up.
+    var session: SessionKey
+    /// The card's own terminal, where no page holds one (`CardTerminalPresenter`).
     @Binding var showTerminal: Bool
     var sendOption: (ScreenParser.Dialog.Option) -> Void
 
@@ -1910,7 +1915,10 @@ private struct ScreenOtherWaysBar: View {
     }
 
     private var viewTerminal: some View {
-        Button { Haptics.tap(); showTerminal = true } label: {
+        Button {
+            Haptics.tap()
+            if let cardTerminal { cardTerminal.open(session) } else { showTerminal = true }
+        } label: {
             Label("View Terminal", systemImage: Theme.Icon.terminal).lineLimit(1).minimumScaleFactor(0.8)
                 .tapTargetOutset()
         }
@@ -2012,7 +2020,8 @@ struct ScreenForm: View {
                 if pinned { choices(d, step: step) }
                 footer(d, stepping: stepping, step: step, moving: moving)
             }
-            ScreenOtherWaysBar(dialog: d, stepping: stepping, showCancel: holding == nil, showTerminal: $showTerminal) { opt in
+            ScreenOtherWaysBar(dialog: d, stepping: stepping, showCancel: holding == nil, session: interaction.sessionKey,
+                               showTerminal: $showTerminal) { opt in
                 send(opt.key, answer(opt))
             }
         }
@@ -2985,11 +2994,12 @@ struct BUIPermissionForm: View {
 }
 
 extension View {
-    /// A screen card's View Terminal: the session's whole live terminal comes up over the page (TerminalCover), the same as
-    /// Terminal in its chat; dragged down it is the card again.
+    /// A screen card's View Terminal where no page holds the terminal (`CardTerminalPresenter`): the session's whole live terminal
+    /// comes up over the page (TerminalCover), the same as Terminal in its chat; dragged down it is the card again. It goes
+    /// with the card, so every page that shows these cards holds it instead (#38698).
     func terminalCover(_ shown: Binding<Bool>, for ix: Interaction) -> some View {
         fullScreenCover(isPresented: shown) {
-            TerminalCover(key: SessionKey(machineID: ix.machineID, sessionID: ix.sessionID)).presentationBackground(.clear)
+            TerminalCover(key: ix.sessionKey).presentationBackground(.clear)
         }
     }
 }
@@ -3040,7 +3050,8 @@ struct BUIScreenForm: View {
                     steps(d, step)
                 }
             }
-            ScreenOtherWaysBar(dialog: d, stepping: stepping, showCancel: holding == nil, showTerminal: $showTerminal) { opt in
+            ScreenOtherWaysBar(dialog: d, stepping: stepping, showCancel: holding == nil, session: interaction.sessionKey,
+                               showTerminal: $showTerminal) { opt in
                 send(opt.key, answer(opt))
             }
         }
