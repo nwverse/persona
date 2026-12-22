@@ -27929,7 +27929,10 @@ class H(BaseHTTPRequestHandler):
         if history_route(self, p, parse_qs(urlparse(self.path).query)): return
         if p == "/mock/ports": return self.send_json({"connects": PORT_LOG, **MOCK_PORT_INFO})
         if p == "/mock/lark/uploads": return self.send_json(LARK_UPLOAD_REPLIES)  # #1035: what each attachment quoted
-        if MOCK_WEB and (p.startswith("/screen/") or p.startswith("/assets/")): return self.web_file(p)
+        # MOCK_WEB serves the built client for same-origin browser checks. With a sync case case_route already serves
+        # every non-API path; without one, assets are served from dist and any other GET falls back to index.html
+        # (SPA routes such as /overview and /persona/<id>), so a Playwright spec can talk to the mock directly.
+        if MOCK_WEB and not p.startswith(("/api/", "/mock/")): return self.web_file(p)
         if p == "/mock/screen-video": return screen_video_control(self, parse_qs(urlparse(self.path).query))
         if SCREEN_VIDEO["mode"] and p.startswith("/api/v1/machines/") and p.endswith("/screen/video/connect"):
             return screen_video_connect(self, p.split("/")[4])

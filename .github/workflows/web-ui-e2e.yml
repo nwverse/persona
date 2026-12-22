@@ -7,6 +7,25 @@ on:
         description: 'Optional Playwright grep filter (empty runs all P0 specs)'
         type: string
         default: ''
+  # The full P0 suite stays manual-only. A path-gated PR run executes just the strict Core Tasks smoke spec, so a
+  # task-domain change cannot merge while the MOCK_CORE_TASKS=1 needs-you surfaces regress (#38519 blind spot).
+  pull_request:
+    paths:
+      - .github/workflows/web-ui-e2e.yml
+      - scripts/ci/web-ui-e2e.sh
+      - scripts/mock/**
+      - web/e2e/ui/core-tasks-needs-you.spec.ts
+      # The four surfaces share the store/domain projection in web/src/lib; keep the trigger broad there so a new
+      # adapter or classifier cannot silently bypass the gate.
+      - web/src/lib/**
+      - web/src/features/tasks/**
+      - web/src/views/assistant/**
+      - web/src/views/overview/**
+      - web/src/views/shell/**
+      - web/src/views/Home.tsx
+      - web/src/views/OverviewNeedsYouDecisions.tsx
+      - web/src/views/TodosSplitGate.tsx
+      - web/src/views/Sidebar*.tsx
 
 permissions:
   contents: read
@@ -54,7 +73,11 @@ jobs:
         env:
           UI_E2E_GREP: ${{ inputs.grep }}
         run: |
-          if [ -n "$UI_E2E_GREP" ]; then
+          # A path-gated PR run keeps the change fast: only the strict Core Tasks smoke spec. Manual dispatch runs the
+          # full P0 suite (or an explicit grep) as before.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            scripts/ci/web-ui-e2e.sh core-tasks-needs-you
+          elif [ -n "$UI_E2E_GREP" ]; then
             scripts/ci/web-ui-e2e.sh --grep "$UI_E2E_GREP"
           else
             scripts/ci/web-ui-e2e.sh

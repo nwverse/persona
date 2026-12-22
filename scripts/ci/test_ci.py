@@ -464,6 +464,23 @@ class ManualWorkflowTests(unittest.TestCase):
                 'sdk/ts/**',
                 '.github/workflows/extensions-ci.yml',
             ]}},
+            # The full P0 Playwright suite stays manual; PRs touching the strict Core Tasks path run only the
+            # MOCK_CORE_TASKS=1 needs-you smoke spec (#38519 blind spot).
+            'web-ui-e2e.yml': {'pull_request': {'paths': [
+                '.github/workflows/web-ui-e2e.yml',
+                'scripts/ci/web-ui-e2e.sh',
+                'scripts/mock/**',
+                'web/e2e/ui/core-tasks-needs-you.spec.ts',
+                'web/src/lib/**',
+                'web/src/features/tasks/**',
+                'web/src/views/assistant/**',
+                'web/src/views/overview/**',
+                'web/src/views/shell/**',
+                'web/src/views/Home.tsx',
+                'web/src/views/OverviewNeedsYouDecisions.tsx',
+                'web/src/views/TodosSplitGate.tsx',
+                'web/src/views/Sidebar*.tsx',
+            ]}},
         }
         for workflow in workflows:
             with self.subTest(workflow=workflow.name):

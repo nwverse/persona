@@ -35,7 +35,16 @@ SEARCH = os.environ.get("MOCK_CORE_TASKS_SEARCH", "") != "off"
 REFUSE = os.environ.get("MOCK_CORE_TASKS_SEARCH", "") == "refuse"
 BLOCKERS = os.environ.get("MOCK_TASK_BLOCKERS", "")
 BEFORE = BLOCKERS == "before"
+# MOCK_CORE_TASKS_NEEDS_YOU=1 adds one decision task that is the same id in the strict /tasks collection, its rich
+# detail and the leader direction tree. The Web UI E2E core-tasks smoke (web/e2e/ui/core-tasks-needs-you.spec.ts) uses
+# it to assert one needs_you task is visible in all four surfaces; default off so existing snapshots are unchanged.
+NEEDS_YOU_SMOKE = os.environ.get("MOCK_CORE_TASKS_NEEDS_YOU", "") == "1"
 PREP, REPORT, CHAIN, RELEASE = "todo_demo_prep", "todo_demo_report", "todo_demo_chain", "todo_demo_release"
+SMOKE = "core_smoke_needs_you"
+SMOKE_TITLE = "Confirm the core tasks smoke decision"
+SMOKE_QUESTION = "Ship the core tasks smoke gate on Friday or Monday?"
+# The leader the smoke task belongs to; set in register() from mock_hub's MOCK_LEADERS (MOCK_LEADERS=1).
+SMOKE_LEADER = ""
 TITLES = {PREP: "Organize the test data", REPORT: "Generate the report", CHAIN: "Prep → report chain (prerequisite container)",
           RELEASE: "Release check"}
 # the active and settled gates by task, as the gate routes leave them (reset by /mock/reset)
@@ -67,6 +76,11 @@ def _tasks():
         if idle and MODE != "old":
             t["idle"] = idle
         out.append(t)
+    if NEEDS_YOU_SMOKE:
+        # The narrow summary carries ask_pending and the resolved direction; the detail below supplies the rich ask.
+        out.append({"id": SMOKE, "manager": "assistant", "title": SMOKE_TITLE, "phase": "needs_you",
+                    "ask_pending": True, "effective_direction_id": SMOKE_LEADER,
+                    "created_at": _at(2), "updated_at": _at(0.2)})
     return out
 
 
@@ -210,11 +224,38 @@ def _review_fixture(d, session):
     d.route("POST", "/api/v1/machines/macbook/storage/reclaim", storage)
 
 
+def _smoke_leader(d):
+    leaders = getattr(d.hub, "MOCK_LEADERS", None) or []
+    return leaders[0] if leaders else ""
+
+
+def _install_smoke_todo(d):
+    """Put the smoke decision in the leader's to-do ledger so the server-style direction tree counts the same task."""
+    global SMOKE_LEADER
+    SMOKE_LEADER = _smoke_leader(d)
+    if not NEEDS_YOU_SMOKE:
+        return
+    if not SMOKE_LEADER:
+        raise RuntimeError("MOCK_CORE_TASKS_NEEDS_YOU=1 requires MOCK_LEADERS=1 so the task has a direction home")
+    if any(t.get("id") == SMOKE for t in d.hub.TODOS):
+        return
+    d.hub.TODOS.append({"id": SMOKE, "title": SMOKE_TITLE, "created_at": _at(2), "updated_at": _at(0.2),
+                        "item_type": "task", "agents": [], "spaces": [], "origin": SMOKE_LEADER,
+                        "supervision": {"supervisor": SMOKE_LEADER, "state": "needs_user", "done_when": [],
+                                        "round": 1, "reviews": [], "updated_at": _at(0.2)},
+                        "view": {"phase": "needs_you", "section": "needs_you", "reason": "decision", "rank": 0,
+                                 "asks": [{"id": "ask_core_smoke", "kind": "decision", "text": SMOKE_QUESTION,
+                                           "recommend": "Friday",
+                                           "options": [{"label": "Friday"}, {"label": "Monday"}], "risk": "safe"}]}})
+
+
 def register(d):
     d.help("MOCK_CORE_TASKS=1  Core Task reads with idle tasks that say why (#24266); =old: the same tasks, no idle; "
            "the waiting task's ask and decisions in the to-do ledger (#24893); MOCK_CORE_TASKS_ANSWER=pending|refused: how answering it ends; "
            "MOCK_CORE_TASKS_SEARCH=off: no tasks_search_v1, the list ignores q; =refuse: listed, but q answers 409 (#24893); "
            "MOCK_TASK_BLOCKERS=1: a task blocked by another, with titles, and a waiting one; =before: as a hub before #26743")
+    d.help("MOCK_CORE_TASKS_NEEDS_YOU=1 (with MOCK_CORE_TASKS=1 MOCK_LEADERS=1): one decision task the Web core-tasks "
+           "smoke asserts across the sidebar direction badge, both conversation trays and Overview")
     d.help("MOCK_CORE_TASKS_REVIEW=1 with MOCK_TASK_BLOCKERS=1 and MOCK_TURN_CHANGES=1: report links, "
            "in-memory workspace reclaim and /mock/core-tasks-review request log")
     # The route exists in both modes: with Core Tasks off it emulates a hub
@@ -282,6 +323,23 @@ def register(d):
         t = next((x for x in _tasks() if x["id"] == req.match["id"]), None)
         if t is None:
             return h.send_json({"error": "task not found", "code": "task_not_found"}, 404)
+        if NEEDS_YOU_SMOKE and t["id"] == SMOKE:
+            # The rich projection the Web backbone folds onto the narrow summary (#38691): membership homes the row in
+            # the leader direction conversation via origin/supervision, and the ask renders in every Needs-you tray.
+            task = {"id": SMOKE, "manager": "assistant", "title": SMOKE_TITLE, "phase": "needs_you",
+                    "ask_pending": True, "notes": NOTES, "created_at": _at(2), "updated_at": _at(0.2),
+                    "done_at": None, "quiet": False, "agents": [], "origin": SMOKE_LEADER,
+                    "effective_direction_id": SMOKE_LEADER,
+                    "supervision": {"supervisor": SMOKE_LEADER, "state": "needs_user", "done_when": [],
+                                    "round": 1, "reviews": [], "updated_at": _at(0.2)},
+                    "ask": {"id": "ask_core_smoke", "kind": "decision", "home": "todo", "round": "r1",
+                           "text": SMOKE_QUESTION, "verdict": SMOKE_QUESTION, "asked_at": _at(0.2),
+                           "outcome": "decide", "recommend": "Friday",
+                           "question": SMOKE_QUESTION,
+                           "options": [{"label": "Friday", "leads_to": "Ship with the fixes"},
+                                      {"label": "Monday", "leads_to": "One more day of testing"}],
+                           "risk": "safe"}}
+            return h.send_json({"task": task, "criteria": [], "rounds": [], "decisions": []})
         task = dict(t, notes=NOTES, created_at=_at(28 * 24), done_at=None, quiet=False, agents=[])
         out = {"task": task, "criteria": [], "rounds": [], "decisions": []}
         if BLOCKERS and t["id"] in TITLES:
@@ -321,6 +379,9 @@ def register(d):
 
     ledger()
     d.on_reset(ledger)
+
+    _install_smoke_todo(d)
+    d.on_reset(lambda: _install_smoke_todo(d))
 
     def blocker_ledger():
         """The blocker tasks as the to-dos they are; Release check with no item type, as todo_create left it."""
