@@ -58,12 +58,28 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if a.Kind != "" && !knowledge.RPCKind(a.Kind) {
 			return "", fmt.Errorf("kind %q: one of projects, chats, people, docs, meetings, events, recordings, topics", a.Kind)
 		}
-		out, total, ids, truncated, aliasExpanded := e.SearchCoverage(a.Query, a.Kind, messages, limit, skipPath, c.profileSkip(ctx)...)
+		searchCtx, cancelSearch := context.WithTimeout(ctx, kb.ForegroundSearchBudget)
+		defer cancelSearch()
+		out, total, ids, truncated, aliasExpanded, partial, err := e.SearchCoverageContext(searchCtx, a.Query, a.Kind, messages, limit, skipPath, c.profileSkip(ctx)...)
+		parentErr := ctx.Err()
+		budgetErr := searchCtx.Err()
+		if err != nil { // ended while waiting for a scan slot
+			return "", err
+		}
+		if parentErr != nil {
+			return "", parentErr
+		}
+		if budgetErr != nil {
+			partial = true
+		}
 		var semantic []assistantwire.KBSemanticMatch
 		if h, ok := c.host.(interface {
 			SearchRecall(context.Context, *kb.Engine, string, string, bool, int) []assistantwire.KBSemanticMatch
-		}); ok && skipPath == nil {
-			semantic = h.SearchRecall(ctx, e, a.Query, a.Kind, messages, limit)
+		}); ok && skipPath == nil && budgetErr == nil {
+			semantic = h.SearchRecall(searchCtx, e, a.Query, a.Kind, messages, limit)
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
 		if out == "" && len(semantic) == 0 {
 			l := c.host.Lang(ctx)
@@ -73,7 +89,13 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 				out = i18n.T(l, "assistant-kb_tools.search_empty", i18n.Args{"query": a.Query})
 			}
 		}
-		headerFields := map[string]any{"total_candidates": total, "matched_bodyless": ids, "truncated_by_limit": truncated, "index_ready": kb.SearchIndexed && e.Store.SearchIndexReady(), "sync_warnings": c.warnings(ctx)}
+		if partial {
+			out += "\n[partial] The search stopped at its read budget under host load. The matches already found are shown; missing results are possible. Retry with a narrower query or a kind filter."
+		}
+		headerFields := map[string]any{"total_candidates": total, "matched_bodyless": ids, "truncated_by_limit": truncated, "index_ready": kb.SearchIndexed && e.Store.SearchIndexReadyCached(), "sync_warnings": c.warnings(ctx)}
+		if partial {
+			headerFields["partial"] = true
+		}
 		if len(semantic) > 0 {
 			headerFields["semantic_results"] = semantic
 		}
