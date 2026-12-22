@@ -39,6 +39,9 @@ TYPESCRIPT = PARSER.resolve().parents[3] / "web/node_modules/typescript/lib/type
 EXTENSIONS = (".tsx", ".ts", ".jsx", ".js")
 MAX_DEPTH = 6
 CHAT_PREVIEW = "web/src/views/settings-v2/layout-workbench/preview/scenes/ChatScene.tsx"
+PREVIEW_SCENES_PREFIX = "web/src/views/settings-v2/layout-workbench/preview/scenes/"
+WORKBENCH_CATALOG = "web/src/views/settings-v2/interface-layout-catalog.ts"
+VALID_WORKBENCH_CLIENTS = frozenset({"web", "ios", "android", "harmony", "macos"})
 WINDOWED_ROWS = "web/src/views/WindowedRows.tsx"
 
 
@@ -942,17 +945,47 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
             action_cache[name] = False
             return False
         prev_path = previous_key(path)
+        is_preview_scene = path.startswith(PREVIEW_SCENES_PREFIX) and path.endswith(".tsx")
+        is_workbench_catalog = path == WORKBENCH_CATALOG
+        previews = set()
+        preview_samples = set()
+        workbench_pairs = set()
+        prior_workbench_regions = set()
         if prev_path is not None:
             prior = parse(prev_path, previous[prev_path])
             existing.update((item["local"], bind(prev_path, prior, item["local"], prior_locate),
                              item["condition"], bool(item.get("shadowed")))
                             for item in prior["entries"] if item["kind"] == "mount")
-            if path == CHAT_PREVIEW and read:
-                regions = {item["preview"][0] for item in module["entries"] if item.get("preview")}
+            if is_preview_scene and read:
+                choice_regions = {item["preview"][0] for item in module["entries"] if item.get("preview")}
+                sample_regions = {item["previewSample"]["region"] for item in module["entries"]
+                                  if item.get("previewSample")}
+                regions = choice_regions | sample_regions
                 registry = read([parity.WEB]).get(parity.WEB) if regions else None
                 if registry:
-                    previews = set(parity.web_registry(source_without_comments(registry), regions))
-                    previews.difference_update(tuple(e["preview"]) for e in prior["entries"] if e.get("preview"))
+                    pairs = set(parity.web_registry(source_without_comments(registry), regions))
+                    if choice_regions:
+                        previews = {pair for pair in pairs if pair[0] in choice_regions}
+                        previews.difference_update(tuple(e["preview"]) for e in prior["entries"] if e.get("preview"))
+                    if sample_regions:
+                        registered_regions = {region for region, _ in pairs}
+                        prior_samples = {(e["previewSample"]["role"], e["previewSample"]["region"])
+                                         for e in prior["entries"] if e.get("previewSample")}
+                        preview_samples = {
+                            (item["previewSample"]["role"], item["previewSample"]["region"])
+                            for item in module["entries"]
+                            if item.get("previewSample") and item["previewSample"]["region"] in registered_regions
+                        } - prior_samples
+            if is_workbench_catalog and read:
+                prior_workbench_regions = {e["workbenchRegion"]["region"]
+                                           for e in prior["entries"] if e.get("workbenchRegion")}
+                new_regions = {item["workbenchRegion"]["region"]
+                               for item in module["entries"]
+                               if item.get("workbenchRegion")
+                               and item["workbenchRegion"]["region"] not in prior_workbench_regions}
+                registry = read([parity.WEB]).get(parity.WEB) if new_regions else None
+                if registry:
+                    workbench_pairs = set(parity.web_registry(source_without_comments(registry), new_regions))
         filters.update((path, value) for value in module["filters"])
         for item in module["entries"]:
             kind, local, target = item["kind"], item["local"], item["target"]
@@ -1068,9 +1101,23 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                     {"projectionRef": enum_of}, path, module, summaries, parse, locate, read, projection_facts):
                 continue
             registered = kind == "opt-in preference"
-            if path == CHAT_PREVIEW and item.get("preview"):
+            if is_workbench_catalog and (wb := item.get("workbenchRegion")):
+                wb_clients = wb.get("clients") or ()
+                wb_items = wb.get("items") or ()
+                registered = bool(
+                    wb["region"] not in prior_workbench_regions
+                    and wb_clients and wb_items
+                    and all(c in VALID_WORKBENCH_CLIENTS for c in wb_clients)
+                    and all((wb["region"], entry_id) in workbench_pairs for entry_id in wb_items)
+                )
+            if is_preview_scene and item.get("preview"):
                 kind = "preview choice"
                 registered = tuple(item["preview"]) in previews
+            elif is_preview_scene and (sample := item.get("previewSample")):
+                role, region = sample["role"], sample["region"]
+                kind = f"preview {role}"
+                item = {**item, "id": f"region={region}"}
+                registered = (role, region) in preview_samples
             projection_id = projection_credit(item, path, module, summaries, parse, locate, read, projection_facts)
             if projection_id:
                 # One stable entry identity per credited control; violations() still
