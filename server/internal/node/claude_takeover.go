@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -16,7 +16,7 @@ import (
 )
 
 // claudeTakeovers is the token -> plan handoff book; its mutex, expiry and
-// one-shot semantics live in agentexec/claude.TakeoverBook.
+// one-shot semantics live in node/agentexec/claude.TakeoverBook.
 type claudeTakeovers = claude.TakeoverBook[claudeTakeoverPlan]
 
 type claudeTakeoverSource struct {

@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/claudeplugin"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -13,7 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/sessionexec"
 )
 
-// Plugin question classification and orchestration live in agentexec/claude
+// Plugin question classification and orchestration live in node/agentexec/claude
 // (askflow_w9b.go); this file keeps the white-box-locked per-pane book and the
 // node process/keeper checks bound to the sink's tiny function seams.
 
