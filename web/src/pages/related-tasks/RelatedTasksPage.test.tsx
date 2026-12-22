@@ -4,12 +4,12 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { initI18n, t } from "../i18n";
-import { loadPages } from "../lib/lazy-page";
-import { getState, reset } from "../lib/store";
-import type { Todo } from "../lib/todos";
-import type { Session } from "../lib/types";
-import { ConversationTasksView } from "./ConversationTasksView";
+import { initI18n, t } from "../../i18n";
+import { loadPages } from "../../lib/lazy-page";
+import { getState, reset } from "../../lib/store";
+import type { Todo } from "../../lib/todos";
+import type { Session } from "../../lib/types";
+import { RelatedTasksPage } from "./RelatedTasksPage";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 beforeAll(() => loadPages(), 60_000);
@@ -27,7 +27,7 @@ let host: HTMLDivElement;
 let root: Root;
 
 async function draw(rows: Todo[]) {
-  await act(async () => root.render(<ConversationTasksView route={route} manager={manager} rows={rows} />));
+  await act(async () => root.render(<RelatedTasksPage route={route} manager={manager} rows={rows} />));
 }
 const titles = () => [...host.querySelectorAll("[data-conversation-task]")].map((row) => row.getAttribute("data-conversation-task"));
 const filter = (id: string) => host.querySelector<HTMLButtonElement>(`[data-filter="${id}"]`)!;
@@ -97,7 +97,7 @@ describe("a conversation's All tasks page (#32798)", () => {
 
     const row = { machine_id: "computer", session_id: conversation, title: "Plan the trip", assistant: true, manager } as unknown as Session;
     getState().assistant = { machine_id: "computer", conversations: [row] };
-    await act(async () => root.render(<ConversationTasksView route={{ ...route }} manager={manager} rows={[going]} />));
+    await act(async () => root.render(<RelatedTasksPage route={{ ...route }} manager={manager} rows={[going]} />));
     const link = host.querySelector<HTMLAnchorElement>("[data-conversation-link]");
     expect(link?.textContent).toBe("Plan the trip");
     expect(link?.getAttribute("href")).toBe("/persona/side-chat?manager=work");
@@ -108,5 +108,24 @@ describe("a conversation's All tasks page (#32798)", () => {
     await draw([going]);
     expect(titles()).toEqual(["later"]);
     expect(filter("done").textContent).toBe(`${t("tasks-core.filter_done")}1`);
+  });
+
+  it("draws a Manager without Core Tasks the same page, read only, with its rows and All tasks on its To-dos address", async () => {
+    const legacy = { name: "todos" as const, view: "list" as const, conversation, manager };
+    history.replaceState(null, "", "/todos?view=list&conversation=side-chat&manager=work");
+    await act(async () => root.render(<RelatedTasksPage route={legacy} manager={manager} rows={[going, done]} />));
+    expect(host.textContent).toContain(t("todos-split.legacy_readonly"));
+    expect(titles()).toEqual(["going"]);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-conversation-task="going"]')!.click());
+    expect(location.pathname + location.search).toBe("/todos?view=list&id=going&conversation=side-chat&manager=work");
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="conversation-tasks-all"]')!.click());
+    expect(location.pathname + location.search).toBe("/todos?manager=work");
+  });
+
+  it("keeps a live task out of an address scoped to one direction when it is in another", async () => {
+    getState().todos = [todo("here", "Write the notes", { direction_id: "release" }), todo("elsewhere", "Plan the trip", { direction_id: "travel" })];
+    await act(async () => root.render(<RelatedTasksPage route={{ ...route, direction: "release" }} manager={manager} rows={[]} />));
+    expect(titles()).toEqual(["here"]);
+    expect(host.textContent).not.toContain(t("todos-split.legacy_readonly"));
   });
 });
