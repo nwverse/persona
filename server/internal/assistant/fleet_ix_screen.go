@@ -459,11 +459,12 @@ func (s *Service) handBackScreenLocked(ix proto.Interaction, presence *screencar
 func hookOwnerKey(machine, session string) string { return "hook-owner|" + machine + "|" + session }
 
 // hookOwnerTookLocked takes that mark: the terminal dialog's card that replaces the hook card is the owner's at once,
-// shown without a second push and never routed to a supervisor again (#38697). Callers hold s.fleet.mu.
+// shown without a second push and never routed to a supervisor again (#38697). Only the card read right after the
+// expiry (syncScreenAfterHookExpiry) is that one. Callers hold s.fleet.mu.
 func (s *Service) hookOwnerTookLocked(machine, session string) bool {
 	at, ok := s.askUp.fingerprints[hookOwnerKey(machine, session)]
 	delete(s.askUp.fingerprints, hookOwnerKey(machine, session))
-	return ok && time.Since(at) <= escalatedFPKeep
+	return ok && time.Since(at) <= 2*time.Minute
 }
 
 // screenHandedBackLocked applies the hand-back rule while the caller holds s.fleet.mu.

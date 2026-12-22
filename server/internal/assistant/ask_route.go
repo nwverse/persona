@@ -717,6 +717,8 @@ func (s *Service) routedTo(id, self string, main bool) (string, bool) {
 
 // askTick moves each card held past askHoldFor one rung up, to the next conversation. The time a card has spent with
 func (s *Service) askTick(now time.Time) {
+	s.supervise.askTickMu.Lock()
+	defer s.supervise.askTickMu.Unlock()
 	type up struct {
 		todo, to string
 		ix       proto.Interaction
@@ -820,7 +822,7 @@ func (s *Service) askTick(now time.Time) {
 	}
 	for todo, ids := range toOwner {
 		s.logf("asks %v of task %q: no conversation they could go to takes messages, to the user", ids, todo)
-		s.ringAsks(todo, ids, nil, escalation{})
+		s.ringAsks(todo, ids, nil, escalation{level: assistantwire.LevelP1}) // recorded as an escalation, as repeatToOwner does
 	}
 	for _, ix := range rehand {
 		if !s.handNonOwnerCard(ix) {
