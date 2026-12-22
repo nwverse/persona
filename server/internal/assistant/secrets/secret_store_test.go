@@ -39,12 +39,12 @@ func TestSecretStoreAuthorizationRequiredMessageDoesNotClaimADesktopPrompt(t *te
 
 type batchStorageFake struct {
 	models.LauncherSecrets
-	mu          sync.Mutex
-	phases      []string
-	keySeq      int
-	describeFn  func(in wire.SecretStoreParams) (wire.SecretStoreResult, error)
-	prepareFn   func(in wire.SecretStoreParams) (wire.SecretStoreResult, error)
-	commitFn    func(in wire.SecretStoreParams) (wire.SecretStoreResult, error)
+	mu         sync.Mutex
+	phases     []string
+	keySeq     int
+	describeFn func(in wire.SecretStoreParams) (wire.SecretStoreResult, error)
+	prepareFn  func(in wire.SecretStoreParams) (wire.SecretStoreResult, error)
+	commitFn   func(in wire.SecretStoreParams) (wire.SecretStoreResult, error)
 }
 
 func (f *batchStorageFake) SecretProviderOf(string) (extension.SecretProvider, bool) {
