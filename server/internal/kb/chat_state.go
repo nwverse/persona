@@ -43,8 +43,8 @@ func (e *Engine) recordChatSource(id string, sc SourceChat) error {
 	stateChanged, urlChanged := noteChatSource(c, sc, time.Now())
 	var err error
 	if stateChanged || urlChanged {
-		// A metadata-only source revision has the same recovery guarantee as
-		// message writes, without changing the message receipt generation.
+		// Journal the archive-owned metadata update and its source revision
+		// without advancing the message receipt generation.
 		err = e.Store.commitIngest(c, nil, archiveDelta[messageReceiptEntries]{}, false, "")
 	}
 	e.Store.chatMu.Unlock()

@@ -180,6 +180,9 @@ type KBRemoteFolder struct {
 // KBSettings is the knowledge base's settings the manager goes by: its manager.json's kb section, laid over the hub's
 // hello (an older hub still sends its hub.json's). Its ai is the models' (HubModels.KBAI).
 type KBSettings struct {
+	// ChatCompressionOff is manager-local and only stops the chat compression writer.
+	ChatCompressionOff bool `json:"-"`
+
 	// ImportProvider is manager-local binding information. A remote hello cannot supply it.
 	ImportProvider *KBImportProvider `json:"-"`
 	ReadOnly       bool              `json:"read_only,omitempty"`       // serve local archives without collection, models or writes

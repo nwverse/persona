@@ -105,8 +105,16 @@ func TestDurableSourceUpdateCreatesOnlyNewRevision(t *testing.T) {
 	}
 	ingest([]SourceMessage{m}, 1)
 	ingest([]SourceMessage{m}, 0)
+	stored := mustChat(t, e, ChatID(src.Name(), chat.ID))
+	stored.OneLine = "Generated description"
+	if err := s.putChatCompression(stored); err != nil {
+		t.Fatal(err)
+	}
 	chat.State = kbwire.ChatClosed
 	ingest(nil, 0)
+	if got := mustChat(t, e, stored.ID); got.State != chat.State || got.OneLine != stored.OneLine {
+		t.Fatalf("source update lost archive or compression metadata: state %q, description %q", got.State, got.OneLine)
+	}
 	ingest(nil, 0)
 	m.ID, m.Text = "m2", "second"
 	ingest([]SourceMessage{m}, 1)
