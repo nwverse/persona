@@ -1350,6 +1350,32 @@ test('Wave 100: late draftLoading rollback before commit and multiple deferred w
     assert.equal(client.draft, 'text for A');
     assert.equal(client.messaging.ownSends.hasHandled(targetA, 'wa'), true);
   }
+
+  // 4. Revisit first pair after 64 other pairs enqueue while loading: first pair's deferred queue survives intact.
+  {
+    const client = queueClient();
+    const scope = client.scope();
+    const rowFirst = client.selected;
+    const targetFirst = client.target();
+    await client.messaging.restoreOwnSendsForScope(scope, staged => {
+      staged.noteSend(targetFirst, 'w-first', 'first survives 64 others', 0, [], '', 10);
+      return { publish: () => client.messaging.ownSends.noteSend(targetFirst, 'w-first', 'first survives 64 others', 0, [], '', 10) };
+    });
+    client.draft = '';
+    client.draftRevision = '';
+    client.draftLoading = true;
+    client.messaging.scheduleWithdrawnRestore(scope, targetFirst, [{ client_msg_id: 'w-first', withdrawn: true }], ['w-first']);
+    for (let i = 0; i < 65; i++) {
+      client.selected = Object.assign(new ResourceRow(), { kind: 'session', id: 'other-' + i, machine: 'mac', session: 'other-' + i, title: 'Other ' + i });
+      client.messaging.scheduleWithdrawnRestore(scope, client.target(), [{ client_msg_id: 'w-o-' + i, withdrawn: true }], ['w-o-' + i]);
+    }
+    client.selected = rowFirst;
+    client.draftLoading = false;
+    client.messaging.flushDeferredWithdrawnRestore();
+    await client.messaging.restoreOwnSendsForScope(scope);
+    assert.equal(client.draft, 'first survives 64 others');
+    assert.equal(client.messaging.ownSends.hasHandled(targetFirst, 'w-first'), true);
+  }
 });
 
 test('Wave 100: capped pending history still searches older pages before reporting error', async () => {

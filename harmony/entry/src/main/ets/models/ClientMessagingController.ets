@@ -958,11 +958,6 @@ export class ClientMessagingController {
     const queue = this.deferredWithdrawnRestores.get(pairKey) || [];
     queue.push({ scope, target, rawItems: rawItems.slice(), withdrawnIds: withdrawnIds.slice() });
     this.deferredWithdrawnRestores.set(pairKey, queue.length > 16 ? queue.slice(queue.length - 16) : queue);
-    while (this.deferredWithdrawnRestores.size > 64) {
-      const oldest = this.deferredWithdrawnRestores.keys().next().value;
-      if (oldest === undefined) break;
-      this.deferredWithdrawnRestores.delete(oldest);
-    }
   }
 
   flushDeferredWithdrawnRestore(): void {
