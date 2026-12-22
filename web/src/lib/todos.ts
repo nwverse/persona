@@ -798,6 +798,9 @@ export function todoSupervisorLabel(todo: Todo, status: TodoStatus, lookup?: Ses
  *  To-dos page's agent_asks; the others are the task's asks of the owner, which its supervision or ask say. */
 const AGENT_ASK_KINDS: ReadonlySet<string> = new Set(["question", "plan", "tool", "secret", "form"]);
 
+/** The waits of a Core summary row, in the To-dos wait's words, that come from an Agent's run (coreWaitToTodoWait). */
+const AGENT_RUN_WAITS: ReadonlySet<string> = new Set(["external_event", "agent"]);
+
 /** Whether a Core summary row's `needs` is its Agent's own ask (agent_asks) rather than the task's ask of the owner. */
 export function coreAgentAsks(todo: Pick<Todo, "needs">): boolean {
   return !!todo.needs && AGENT_ASK_KINDS.has(todo.needs.kind);
@@ -814,7 +817,10 @@ function corePhaseStatus(todo: Todo): TodoStatus | undefined {
     case "working":
       return todo.working?.reason === "background" ? "waiting" : todo.working?.reason === "reviewing" ? "follow_up" : "working";
     case "waiting":
-      return todo.wait?.kind === "usage_limit" ? "usage_limit" : "waiting";
+      // a wait on an Agent's own run (its pull request or outside event, another Agent, a usage limit) brings it back;
+      // a hold of the task's own (parked, a prerequisite, a date, a reply) names no Agent, as a To-dos row without one
+      if (todo.wait?.kind === "usage_limit") return "usage_limit";
+      return todo.wait && AGENT_RUN_WAITS.has(todo.wait.kind) ? "waiting" : undefined;
     case "needs_you":
       return coreAgentAsks(todo) ? "needs_you" : "follow_up";
     case "done":

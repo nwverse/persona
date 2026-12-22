@@ -116,6 +116,13 @@ const CASES: Case[] = [
     sessions: [],
   },
   {
+    name: "held by its supervisor, no Agent",
+    full: wide("t_held", { agents: [], supervision: { supervisor: DIR, state: "parked" }, wait: { kind: "parked", reason: "Waits for the vendor" },
+      view: { phase: "waiting", section: "waiting", reason: "parked", rank: 0 } }),
+    summary: narrow("t_held", { phase: "waiting", wait: { kind: "parked", reason: "Waits for the vendor" } }),
+    sessions: [],
+  },
+  {
     name: "handed out by the main conversation",
     full: wide("t_main", { origin: MAIN, agents: [agent("s_main")], view: { phase: "working", section: "working", reason: "agent_running", rank: 0 } }),
     summary: narrow("t_main", { phase: "working", working: { reason: "running" }, effective_direction_id: undefined }),
