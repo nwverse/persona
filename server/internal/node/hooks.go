@@ -13,11 +13,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/hooks"
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
@@ -737,7 +737,7 @@ func (n *Node) enterActiveAsk(ctx context.Context, ix proto.Interaction) func() 
 	}
 }
 
-// fileRuleScope delegates the pure path-scope rule to internal/hooks.
+// fileRuleScope delegates the pure path-scope rule to internal/node/hooks.
 func fileRuleScope(name string, input json.RawMessage) string {
 	return hooks.FileRuleScope(name, input)
 }
