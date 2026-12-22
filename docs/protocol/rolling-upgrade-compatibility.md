@@ -519,7 +519,7 @@ subtask. The task detail embeds the summary, so it gains `part_of` too. No capab
 | Pair | Behavior |
 | --- | --- |
 | New manager, new client | The client can tell a finished task nobody opened from one already looked at, and can place a subtask under its parent. |
-| New manager, older client | A client that does not know the keys ignores them, as before. A web build that already reads its rows from `GET /api/v1/tasks` (#38519) copies the whole summary onto the row, where its existing code reads both keys: once the manager sends them, subtasks gather under their parent again and a task already looked at is no longer marked new, with no web update. |
+| New manager, older client | A client that does not know the keys ignores them, as before. A web build from before #38519 reads its rows from the to-do list and does not change. One with #38519 copies the whole summary onto the row, where its existing code reads both keys: once the manager sends them, subtasks gather under their parent and a task already looked at is no longer marked new. |
 | Older manager, new client | Neither arrives. The client keeps the fallback it had: a missing `seen_at` does not prove that nobody looked, and a missing `part_of` does not prove that the task has no parent. |
 | Older hub, new manager | The hub's merged list decodes each manager's rows into its own type, so it drops both until it is updated: the fallback, as before. A read of one manager's list passes them through. |
 | An extension's token | `part_of` is left out when the parent is not among the tasks that token is shown, so the row reads like one with no parent. |
