@@ -81,7 +81,8 @@ type kbPressurePolicy struct {
 	reason      string        // sanitized reason for a state-change log
 }
 
-// kbPressureGate owns the hysteresis state. Its zero value is usable; tests can set now and sample directly.
+// kbPressureGate owns the hysteresis state. Its zero value is usable; tests call observe with synthetic samples and
+// pass their own decision time to policy/evaluateLocked.
 type kbPressureGate struct {
 	mu sync.Mutex
 
