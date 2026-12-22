@@ -90,6 +90,10 @@ func (c *memoryExtensionCache) CachedMemoryExtensionEntries(ctx context.Context)
 	return c.cache().Cached(ctx)
 }
 
+func (c *memoryExtensionCache) MemorySceneConfigured() bool {
+	return memoryapp.SceneConfigured(c.r)
+}
+
 // memoryExtensionMerge merges sources' reads, dropping duplicate ids (the first wins). A failed source contributes no entries and marks failed; an untagged source's entries move to entryTrackUnknown.
 func memoryExtensionMerge(reads []extmgr.MemorySourceRead) (memoryExtensionBatch, bool) {
 	b, failed, _ := memoryExtensionMergeReported(reads)
@@ -129,15 +133,6 @@ func (s *Service) cachedExtensionMemoryBatch(ctx context.Context) memoryExtensio
 	return s.extensionMemoryBatch(ctx)
 }
 
-func (s *Service) memorySceneConfigured() bool {
-	c, ok := s.memoryExtension.(*memoryExtensionCache)
-	if !ok {
-		return false
-	}
-	reader, ok := c.r.(interface{ MemorySceneConfigured() bool })
-	return ok && reader.MemorySceneConfigured()
-}
-
 // Scene reads are bounded separately from the asynchronous full pool refresh.
 func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bool, pool memoryExtensionBatch) memoryExtensionBatch {
 	c, ok := s.memoryExtension.(*memoryExtensionCache)
@@ -156,7 +151,7 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 	if pool.sourceGeneration != nil && *pool.sourceGeneration != gen {
 		pool = memoryExtensionBatch{}
 	}
-	configured := s.memorySceneConfigured()
+	configured := memoryapp.SceneConfigured(c)
 	reads := reader.MemorySceneReads(ctx, extmgr.DefaultMemoryReadBounds(), scene.Request(auto))
 	if gen != c.r.MemorySourcesGeneration() {
 		return memoryExtensionBatch{}
@@ -348,7 +343,7 @@ func (s *Service) recallExtensionMemoryFor(ctx context.Context, session string, 
 		f.MemoryPlace[memoryapp.PlaceProject] = slug
 	}
 	b := s.extensionMemoryBatch(ctx)
-	if f.Scene.InSpace() || len(q.Layers()) > 0 || q.Domain() != "" || s.memorySceneConfigured() {
+	if f.Scene.InSpace() || len(q.Layers()) > 0 || q.Domain() != "" || memoryapp.SceneConfigured(s.memoryExtension) {
 		b = s.sceneBatch(ctx, f.Scene, false, b)
 	}
 	a := s.assembleExtension(ctx, f, b)

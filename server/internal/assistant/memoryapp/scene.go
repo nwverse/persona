@@ -12,6 +12,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// SceneProvider reports whether the configured memory source supports targeted scene reads.
+type SceneProvider interface {
+	MemorySceneConfigured() bool
+}
+
+func SceneConfigured(v any) bool {
+	provider, ok := v.(SceneProvider)
+	return ok && provider.MemorySceneConfigured()
+}
+
 // Entry is a validated source record, before applying receiver-specific policy.
 type Entry struct {
 	record       wire.MemoryEntry
