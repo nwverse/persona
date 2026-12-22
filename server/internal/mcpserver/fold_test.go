@@ -1758,4 +1758,3 @@ func TestFoldStateMismatchDiscoveryErrorAndDirectFallback(t *testing.T) {
 		}
 	})
 }
-
