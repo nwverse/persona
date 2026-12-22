@@ -148,11 +148,18 @@ export class AssistantTodoController {
   }
 
   private receiptRecoverySnapshot(item: Record<string, Object>): string {
-    const snapshot: Record<string, Object> = {
-      id: Wire.text(item, 'id'), kind: Wire.text(item, 'kind'), ref: Wire.text(item, 'ref'),
-      conversation: Wire.text(item, 'conversation', this.model.conversationId), manager: Wire.text(item, 'manager', this.model.owner),
-      state: this.receiptRecoveryState(item), resolution: this.receiptRecoveryResolution(item)
-    };
+    const snapshot: Record<string, Object> = Wire.payload(
+      ['id', 'kind', 'ref', 'conversation', 'manager', 'state', 'resolution'],
+      [
+        Wire.text(item, 'id'),
+        Wire.text(item, 'kind'),
+        Wire.text(item, 'ref'),
+        Wire.text(item, 'conversation', this.model.conversationId),
+        Wire.text(item, 'manager', this.model.owner),
+        this.receiptRecoveryState(item),
+        this.receiptRecoveryResolution(item)
+      ]
+    );
     return feedSnapshot(snapshot);
   }
 
