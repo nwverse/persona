@@ -401,6 +401,22 @@ func (s *Component) PlanItem(ctx context.Context, state ConversationSwitchState,
 	return s.planItem(ctx, state, s.host.ConversationSwitch(), machine, id, target, freshSegment, require, resolve)
 }
 
+func visitorSwitchNeedsNewSegmentOrLauncher(decl models.ExecDecl, before, target models.ConversationExecution, freshSegment bool) bool {
+	if freshSegment {
+		return true
+	}
+	if target.Machine != "" && before.Machine != "" && target.Machine != before.Machine {
+		return true
+	}
+	if target.Launcher != "" && before.Launcher != "" && target.Launcher != before.Launcher {
+		return true
+	}
+	if target.Launcher != "" && decl.ClassifySwitch(before, decl.NormalExecution(target)) == models.SwitchHandoff {
+		return true
+	}
+	return false
+}
+
 func (s *Component) planItem(ctx context.Context, state ConversationSwitchState, switches ConversationSwitch, machine, id string, target models.ConversationExecution, freshSegment bool, require *models.ConversationExecution, resolve Resolver) ConversationSwitchItem {
 	item := ConversationSwitchItem{Machine: machine, ConversationID: id, Target: target, FreshSegment: freshSegment}
 	refuse := func(reason string) ConversationSwitchItem {
@@ -421,10 +437,6 @@ func (s *Component) planItem(ctx context.Context, state ConversationSwitchState,
 	if !row.Assistant || row.PaneID != "" || row.IsDeleted() || (item.FreshSegment && row.Archived) {
 		return refuse("not an available Assistant conversation")
 	}
-	if s.host.IsVisitorConversation(ctx, machine, id) {
-		item.Outcome, item.Code, item.Reason = Refused, ReasonVisitorSession, s.host.Refusal(ctx, ReasonVisitorSession).Error()
-		return item
-	}
 	source, err := switches.Inspect(ctx, item.operation(), row)
 	if err != nil {
 		return refuse(err.Error())
@@ -435,6 +447,10 @@ func (s *Component) planItem(ctx context.Context, state ConversationSwitchState,
 		// advanceLogicalConversation inherits the source permission mode when omitted;
 		// record that same effective mode so restore_batch_id's fence matches the prepared segment.
 		item.Target.PermissionMode = cmp.Or(item.Target.PermissionMode, item.Before.PermissionMode)
+	}
+	if source.Visitor() && visitorSwitchNeedsNewSegmentOrLauncher(s.host.Models().ExecDecl(ctx), item.Before, item.Target, item.FreshSegment) {
+		item.Outcome, item.Code, item.Reason = Refused, ReasonVisitorSession, s.host.Refusal(ctx, ReasonVisitorSession).Error()
+		return item
 	}
 	if source.pending.id != "" {
 		return refuse("another logical switch is still running")

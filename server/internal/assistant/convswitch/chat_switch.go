@@ -94,6 +94,12 @@ func (c *Component) ChatSwitch(ctx context.Context, q assistantwire.ChatModelSwi
 			refused.Alternatives = alternatives
 			return refused, nil
 		}
+		if row, ok := c.host.Session(ctx, machine, sid); ok {
+			if source, ierr := switches.Inspect(ctx, item.operation(), row); ierr == nil && source.Visitor() &&
+				visitorSwitchNeedsNewSegmentOrLauncher(c.host.Models().ExecDecl(ctx), item.Before, item.Target, false) {
+				return chatResult(ConversationSwitchItem{Outcome: Refused, Code: ReasonVisitorSession}), nil
+			}
+		}
 	}
 	item.OperationID, item.Outcome = op, Queued
 	batch := ConversationSwitchBatch{ID: randomHex(16), CreatedAt: time.Now().UTC(), Items: []ConversationSwitchItem{item}, FirstTurn: false}

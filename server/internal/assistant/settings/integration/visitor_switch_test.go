@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -327,15 +328,19 @@ func TestVisitorFollowDefaultsDoesNotSwitchAndDeliversNormally(t *testing.T) {
 	w, prepMu, prepares := seedSwitchWorld(t)
 	ctx := t.Context()
 
-	// Enable follow_defaults_across_agents and change default assistant launcher to codex.
+	// Enable follow_defaults_across_agents, mark w.full as following defaults, and change default launcher to codex.
 	var prof assistant.Settings
 	_, err := w.db.Setting(ctx, settings.ProfileKey, &prof)
 	must(t, err)
 	on := true
 	prof.FollowDefaultsAcrossAgents = &on
 	must(t, w.db.PutSetting(ctx, settings.ProfileKey, prof))
-	must(t, w.db.PutSetting(ctx, "assistant.models", map[string]any{
-		"assistant": map[string]any{"provider": "launcher.codex", "model": "gpt-5.4"},
+	must(t, w.db.PutSetting(ctx, models.FollowDefaultsKey, map[string]any{
+		w.full: map[string]any{"machine_id": "server", "at": time.Now().UTC()},
+	}))
+	must(t, w.db.PutSetting(ctx, models.ModelRecordKey("assistant"), models.ModelRecord{
+		Revision: 1,
+		Binding:  assistantwire.ModelBinding{Provider: "launcher.codex", Model: "gpt-5.4"},
 	}))
 	w.restart(w.db)
 	// Re-apply claude launcher on listed sessions and node stubs after restart.
@@ -463,5 +468,188 @@ func TestVisitorUsageLimitFallbackSkipsWithoutErrorAndDeliversNormally(t *testin
 	}
 	if !delivered {
 		t.Fatal("visitor message was not delivered with visitor=true")
+	}
+}
+
+// Same-launcher model-only change (via PUT /conversations/{id}/model or POST /conversation-switches
+// keeping the current launcher) succeeds in place without creating a new segment, and the next
+// visitor message is delivered with visitor=true and the new model.
+func TestVisitorModelOnlyChangeOnSameLauncherWorksAndDelivers(t *testing.T) {
+	w, prepMu, prepares := seedSwitchWorld(t)
+	ctx := t.Context()
+
+	// 1. Model-only change via PUT /api/v1/assistant/conversations/{id}/model.
+	code, raw := callSwitchHTTP(t, w.s, http.MethodPut, "/api/v1/assistant/conversations/"+w.full+"/model",
+		`{"machine_id":"server","launcher":"claude","model":"claude-haiku-4-5"}`)
+	if code != http.StatusOK {
+		t.Fatalf("PUT model-only on same launcher = HTTP %d %s, want 200", code, raw)
+	}
+	p, err := w.s.SendParams(ctx, assistant.SendParams{
+		MachineID: "server", SessionID: w.full, Params: map[string]any{"text": "after model pick"},
+	})
+	if err != nil || p["visitor"] != true || p["launcher"] != "claude" || p["model"] != "claude-haiku-4-5" {
+		t.Fatalf("SendParams after model-only pick: err=%v params=%+v", err, p)
+	}
+
+	// 2. Model-only change via POST /api/v1/assistant/conversation-switches keeping launcher="claude".
+	code, raw = callSwitchHTTP(t, w.s, http.MethodPost, "/api/v1/assistant/conversation-switches",
+		`{"conversation_ids":["`+w.full+`"],"launcher":"claude","model":"claude-opus-4-6"}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST conversation-switches model-only = HTTP %d %s, want 200", code, raw)
+	}
+	var report convswitch.ConversationSwitchReport
+	must(t, json.Unmarshal(raw, &report))
+	if !report.Settled || report.SkippedVisitors != 0 || len(report.Items) != 1 || report.Items[0].Outcome != convswitch.Switched {
+		t.Fatalf("same-launcher model-only switch report = %+v, want switched", report)
+	}
+	p2, err := w.s.SendParams(ctx, assistant.SendParams{
+		MachineID: "server", SessionID: w.full, Params: map[string]any{"text": "after batch model pick"},
+	})
+	if err != nil || p2["visitor"] != true || p2["launcher"] != "claude" || p2["model"] != "claude-opus-4-6" {
+		t.Fatalf("SendParams after same-launcher model switch: err=%v params=%+v", err, p2)
+	}
+	var sent map[string]any
+	w.hub.node(assistant.DeviceSessionSend, func(params map[string]any) (any, error) {
+		sent = params
+		return map[string]any{"ok": true, "session_id": params["session_id"]}, nil
+	})
+	if err := w.s.Call(ctx, "server", assistant.DeviceSessionSend, map[string]any{
+		"session_id": w.full, "text": "deliver with new model", "client_msg_id": "m-model-1",
+	}, nil); err != nil {
+		t.Fatalf("visitor send after model-only change failed: %v", err)
+	}
+	if sent == nil || sent["visitor"] != true || sent["session_id"] != w.full {
+		t.Fatalf("delivered send mismatch: %+v", sent)
+	}
+	lc, err := w.db.LogicalConversation(ctx, "server", w.full)
+	must(t, err)
+	if lc != nil && (lc.Switch != nil || lc.Epoch > 1) {
+		t.Fatalf("model-only change unexpectedly created a new logical segment: %+v", lc)
+	}
+	prepMu.Lock()
+	prepCount := len(*prepares)
+	prepMu.Unlock()
+	if prepCount != 0 {
+		t.Fatalf("model-only change prepared %d segments, want 0", prepCount)
+	}
+}
+
+// Same-launcher effort-only change (via PUT /conversations/{id}/model or POST /conversation-switches
+// keeping the current launcher) succeeds in place without creating a new segment, and the next
+// visitor message is delivered with visitor=true and the new effort.
+func TestVisitorEffortOnlyChangeOnSameLauncherWorksAndDelivers(t *testing.T) {
+	w, prepMu, prepares := seedSwitchWorld(t)
+	ctx := t.Context()
+
+	// 1. Effort-only change via PUT /api/v1/assistant/conversations/{id}/model.
+	code, raw := callSwitchHTTP(t, w.s, http.MethodPut, "/api/v1/assistant/conversations/"+w.full+"/model",
+		`{"machine_id":"server","launcher":"claude","effort":"low"}`)
+	if code != http.StatusOK {
+		t.Fatalf("PUT effort-only on same launcher = HTTP %d %s, want 200", code, raw)
+	}
+	p, err := w.s.SendParams(ctx, assistant.SendParams{
+		MachineID: "server", SessionID: w.full, Params: map[string]any{"text": "after effort pick"},
+	})
+	if err != nil || p["visitor"] != true || p["launcher"] != "claude" || p["effort"] != "low" {
+		t.Fatalf("SendParams after effort-only pick: err=%v params=%+v", err, p)
+	}
+
+	// 2. Effort-only change via POST /api/v1/assistant/conversation-switches keeping launcher="claude".
+	code, raw = callSwitchHTTP(t, w.s, http.MethodPost, "/api/v1/assistant/conversation-switches",
+		`{"conversation_ids":["`+w.full+`"],"launcher":"claude","effort":"high"}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST conversation-switches effort-only = HTTP %d %s, want 200", code, raw)
+	}
+	var report convswitch.ConversationSwitchReport
+	must(t, json.Unmarshal(raw, &report))
+	if !report.Settled || report.SkippedVisitors != 0 || len(report.Items) != 1 || report.Items[0].Outcome != convswitch.Switched {
+		t.Fatalf("same-launcher effort-only switch report = %+v, want switched", report)
+	}
+	p2, err := w.s.SendParams(ctx, assistant.SendParams{
+		MachineID: "server", SessionID: w.full, Params: map[string]any{"text": "after batch effort pick"},
+	})
+	if err != nil || p2["visitor"] != true || p2["launcher"] != "claude" || p2["effort"] != "high" {
+		t.Fatalf("SendParams after same-launcher effort switch: err=%v params=%+v", err, p2)
+	}
+	lc, err := w.db.LogicalConversation(ctx, "server", w.full)
+	must(t, err)
+	if lc != nil && (lc.Switch != nil || lc.Epoch > 1) {
+		t.Fatalf("effort-only change unexpectedly created a new logical segment: %+v", lc)
+	}
+	prepMu.Lock()
+	prepCount := len(*prepares)
+	prepMu.Unlock()
+	if prepCount != 0 {
+		t.Fatalf("effort-only change prepared %d segments, want 0", prepCount)
+	}
+}
+
+// Default model/effort change on the SAME launcher reaches a visitor session set to follow defaults,
+// delivering the next visitor message with visitor=true and the new default model/effort (no new segment).
+func TestVisitorFollowDefaultsSameLauncherPicksUpNewDefaultModelAndEffort(t *testing.T) {
+	w, prepMu, prepares := seedSwitchWorld(t)
+	ctx := t.Context()
+
+	must(t, w.db.PutSetting(ctx, models.FollowDefaultsKey, map[string]any{
+		w.full: map[string]any{"machine_id": "server", "at": time.Now().UTC()},
+	}))
+	must(t, w.db.PutSetting(ctx, models.ModelRecordKey("assistant"), models.ModelRecord{
+		Revision: 1,
+		Binding:  assistantwire.ModelBinding{Provider: "launcher.claude", Model: "claude-opus-4-6", Effort: "high"},
+	}))
+	w.restart(w.db)
+	w.hub.vmu.Lock()
+	w.hub.extra = []assistantwire.ConfiguredLauncher{
+		{Name: "claude", AgentType: "claude", Model: "claude-sonnet-4-6"},
+		{Name: "codex", AgentType: "codex", Model: "gpt-5.4"},
+	}
+	w.hub.vmu.Unlock()
+	w.hub.fleetTestHub.mu.Lock()
+	w.hub.trustSettingsTestHub.mu.Lock()
+	for i := range w.hub.sessions["server"] {
+		if w.hub.sessions["server"][i].Assistant {
+			w.hub.sessions["server"][i].Agent = "claude"
+			w.hub.sessions["server"][i].Launcher = "claude"
+			w.hub.sessions["server"][i].Model = "claude-sonnet-4-6"
+		}
+	}
+	w.hub.trustSettingsTestHub.mu.Unlock()
+	w.hub.fleetTestHub.mu.Unlock()
+
+	p, err := w.s.SendParams(ctx, assistant.SendParams{
+		MachineID: "server", SessionID: w.full,
+		Params: map[string]any{"text": "visitor follow-up after default model change on claude"},
+	})
+	if err != nil {
+		t.Fatalf("SendParams failed: %v", err)
+	}
+	if p["visitor"] != true || p["launcher"] != "claude" || p["model"] != "claude-opus-4-6" || p["effort"] != "high" {
+		t.Fatalf("visitor following defaults did not pick up same-launcher default model/effort: %+v", p)
+	}
+	var delivered bool
+	w.hub.node(assistant.DeviceSessionSend, func(params map[string]any) (any, error) {
+		if params["session_id"] == w.full && params["visitor"] == true {
+			delivered = true
+		}
+		return map[string]any{"ok": true, "session_id": params["session_id"]}, nil
+	})
+	if err := w.s.Call(ctx, "server", assistant.DeviceSessionSend, map[string]any{
+		"session_id": w.full, "text": "deliver with default model", "client_msg_id": "m-def-1",
+	}, nil); err != nil {
+		t.Fatalf("visitor send failed: %v", err)
+	}
+	if !delivered {
+		t.Fatal("visitor message was not delivered with visitor=true")
+	}
+	lc, err := w.db.LogicalConversation(ctx, "server", w.full)
+	must(t, err)
+	if lc != nil && (lc.Switch != nil || lc.Epoch > 1) {
+		t.Fatalf("same-launcher default change unexpectedly created a new logical segment: %+v", lc)
+	}
+	prepMu.Lock()
+	prepCount := len(*prepares)
+	prepMu.Unlock()
+	if prepCount != 0 {
+		t.Fatalf("same-launcher default change prepared %d segments, want 0", prepCount)
 	}
 }

@@ -46,8 +46,6 @@ func (fakeHost) Valid(context.Context, ConversationSwitchState, ConversationSwit
 func (fakeHost) Committed(ConversationSwitchBatch) {}
 func (fakeHost) HistoryWake()                      {}
 
-func (fakeHost) IsVisitorConversation(context.Context, string, string) bool { return false }
-
 func (fakeHost) KnownSpace(context.Context, string) (string, error) { return "", nil }
 
 func (fakeHost) LimitRestoreNodeOffline(context.Context, string) bool { return false }

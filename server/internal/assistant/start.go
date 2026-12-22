@@ -2145,9 +2145,6 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 		}
 		followsSetting = !keep
 	}
-	if followsSetting && s.isConfirmedVisitor(ctx, machine, sid) {
-		followsSetting = false
-	}
 	handedOff := false
 	if l == "" && !picked && followsSetting && !hasLeadPin && s.followHandoff(ctx, machine, sid, p) {
 		// Handed off to the defaults' other kind of agent (follow_handoff.go): the message waits in the switch's queue.
@@ -2185,6 +2182,9 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 		}
 		// Following a default that would leave the managed profile the session runs in keeps its connection instead.
 		followsSetting = followsSetting && !(known && s.models().DefaultLeavesProfile(ctx, machine, def, c.Launcher))
+		if followsSetting && known && s.isConfirmedVisitor(ctx, machine, sid) && s.models().DefaultChangesLauncher(ctx, def, c.Launcher) {
+			followsSetting = false
+		}
 		if known && !followsSetting {
 			l = c.Launcher // no launcher picked: the one this conversation runs
 			if l != "" {

@@ -216,7 +216,11 @@ func (l logicalSwitches) Inspect(ctx context.Context, k convswitch.OperationKey,
 	if err != nil {
 		return convswitch.SwitchSnapshot{}, err
 	}
-	return k.InspectPick(ctx, l.s.models(), row, c, models.ExecutionNow(m, row, c))
+	snap, err := k.InspectPick(ctx, l.s.models(), row, c, models.ExecutionNow(m, row, c))
+	if err != nil {
+		return convswitch.SwitchSnapshot{}, err
+	}
+	return snap.WithVisitor(l.s.isConfirmedVisitor(ctx, m, id)), nil
 }
 
 func (l logicalSwitches) Apply(ctx context.Context, q convswitch.ConditionalSwitch) (convswitch.Receipt, error) {
