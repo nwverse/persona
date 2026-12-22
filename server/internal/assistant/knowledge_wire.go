@@ -6,8 +6,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/entrysources"
 	"github.com/nwverse/persona/server/internal/assistant/kbsent"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
@@ -76,6 +78,59 @@ func (h knowledgeHost) PurposeModel(id string) *ai.Client { return h.s.models().
 
 func (h knowledgeHost) ExtensionGrant(ctx context.Context, ext string) knowledge.DocGrant {
 	return h.s.extensionGrantOf(ctx, ext)
+}
+
+func (h knowledgeHost) RecallKnowledgeSearch(ctx context.Context, query string, limit int, worker bool, allow func(string) bool) []assistantwire.KBSemanticMatch {
+	s := h.s
+	cache, ok := s.memoryExtension.(*memoryExtensionCache)
+	if !ok {
+		return nil
+	}
+	reader, ok := cache.r.(entrysources.PrimaryMemoryReader)
+	if !ok || !reader.PrimaryMemoryConfigured() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, entrysources.MemorySceneTimeout)
+	defer cancel()
+	caller, _ := ctx.Value(toolCallerKey{}).(toolCaller)
+	space, role, known := "", "main", true // the owner HTTP route has no conversation
+	if caller.conversation != "" {
+		space, known = s.callerSpaceKnown(ctx, caller.machine, caller.conversation, true)
+		role = ""
+		_, guest, err := s.guestOf(ctx, caller.machine, caller.conversation)
+		if notOwner, verified := s.notOwnerSession(ctx, caller.machine, caller.conversation); err != nil || guest || !verified || notOwner || s.outwardReader(ctx, caller.machine, caller.conversation) {
+			return nil
+		}
+	}
+	if floor, registered := s.trackFloor(ctx, space); !known || !registered || len(floor) > 0 {
+		return nil
+	}
+	var task Todo
+	if worker {
+		task, ok = s.taskOf(ctx, s.canonical(caller.machine), caller.conversation)
+		if !ok || task.CancelledAt != nil || !s.agentKnowledgeDestination(ctx, caller.machine) {
+			return nil
+		}
+		role = "worker"
+	}
+	f := assembleFor{Role: memoryapp.RoleRecall, Query: query, Space: space, SpaceKnown: true, MemoryCheck: true}
+	if err := s.checkMemoryApplicability(ctx, &f, caller.conversation, role, task.Project, space); err != nil {
+		return nil
+	}
+	if worker {
+		f.MemoryPlace[memoryapp.PlaceTask] = memoryapp.CurrentPlace("", "", "", task.ID)[memoryapp.PlaceTask]
+	}
+	if worker || f.taskContext {
+		f.Scene = f.Scene.ForTask()
+	}
+	scene := entrysources.SceneFor(f.Role, f.MemoryRole, f.taskContext && !worker)
+	matches := entrysources.Search(ctx, reader, s.recallPortOrDefault(), scene, memoryAssembly(f), limit, memoryRecallMax, allow)
+	if worker && len(matches) > 0 {
+		if now, ok := s.taskOf(ctx, s.canonical(caller.machine), caller.conversation); !ok || now.ID != task.ID || now.Project != task.Project || now.CancelledAt != nil {
+			return nil
+		}
+	}
+	return matches
 }
 
 func (h knowledgeHost) OpenTodoProjects(ctx context.Context) ([]string, error) {

@@ -128,9 +128,9 @@ func (s *Service) memoryHandoffStandingOn(ctx context.Context) bool {
 	return v.MemoryHandoffStanding != nil && *v.MemoryHandoffStanding
 }
 
-func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, session, role, project string, space ...string) {
-	check := s.memoryApplicabilityOn(ctx)
-	task, taskContext, _ := s.taskConversationOf(ctx, "", session)
+func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, session, role, project string, space ...string) error {
+	check := f.MemoryCheck || s.memoryApplicabilityOn(ctx)
+	task, taskContext, err := s.taskConversationOf(ctx, "", session)
 	if taskContext {
 		check = true
 		if role == "" {
@@ -183,7 +183,7 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 	}
 	f.MemoryLang = answerLanguage(s.hello(ctx).Locale)
 	if !check {
-		return
+		return err
 	}
 	f.MemoryNow = time.Now().In(s.location(ctx))
 	f.MemoryTodoClosed = func(ref string) bool {
@@ -197,6 +197,7 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 		row, err := st.GetTodo(ctx, ref)
 		return err == nil && row != nil && row.DoneAt != nil
 	}
+	return err
 }
 
 func (s *Service) journalMemory(ctx context.Context, session, role, scene string, entries []proto.AssistantEntry, extra ...string) {

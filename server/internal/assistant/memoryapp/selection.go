@@ -86,6 +86,25 @@ func (f Assembly) WithHandoffRules(enabled bool) Assembly {
 	f.handoffRules = enabled
 	return f
 }
+
+// SearchSource narrows a candidate to the verified space and applicable place
+// before the recall selector checks the actor, validity window and sensitivity.
+func (f Assembly) SearchSource(e Entry, worker bool) (string, bool) {
+	if !f.spaceKnown || e.record.OriginSpace != f.space || !f.scene.Includes(e) ||
+		!Located(e.where, f.memoryPlace, f.memoryMain, f.scene.params.Projects) ||
+		(e.who != nil && e.who.Mode == proto.AssistantEntryApplicabilityLimited && !slices.Contains(e.who.Executors, f.memoryRole)) {
+		return "", false
+	}
+	ref := e.record.SourceRef
+	if worker && strings.HasPrefix(ref, "projects/") {
+		project := f.memoryPlace[PlaceProject]
+		if project == "" || !strings.HasPrefix(ref, "projects/"+project+"/") {
+			return "", false
+		}
+	}
+	return ref, true
+}
+
 func SelectEntries(entries []proto.AssistantEntry, f Assembly, info func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule) ([]proto.AssistantEntry, []string) {
 	var selected []proto.AssistantEntry
 	var sensitive []string

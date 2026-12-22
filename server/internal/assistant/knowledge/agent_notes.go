@@ -3,6 +3,7 @@ package knowledge
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
@@ -51,9 +52,10 @@ func (c *Component) AgentKnowledgeCall(ctx context.Context, name string, args js
 			Note      string     `json:"note,omitempty"`
 		}
 		result := struct {
-			Paths     []string `json:"paths"`
-			Truncated bool     `json:"truncated"`
-			Results   *[]match `json:"results,omitempty"`
+			Paths           []string                        `json:"paths"`
+			Truncated       bool                            `json:"truncated"`
+			Results         *[]match                        `json:"results,omitempty"`
+			SemanticResults []assistantwire.KBSemanticMatch `json:"semantic_results,omitempty"`
 		}{Paths: paths, Truncated: truncated}
 		if typed {
 			rows := make([]match, 0, len(paths))
@@ -70,6 +72,16 @@ func (c *Component) AgentKnowledgeCall(ctx context.Context, name string, args js
 			}
 			result.Results = &rows
 		}
+		result.SemanticResults = c.recallSearch(ctx, a.Query, 20, true, func(ref string) bool {
+			if a.Scope != "" && !strings.HasPrefix(ref, a.Scope+"/") {
+				return false
+			}
+			if _, err := kb.ReadAgentNote(c.Dir(), ref); err != nil {
+				return false
+			}
+			e, err := c.Get(ctx)
+			return err == nil && searchSourceNotSensitive(e, ref)
+		})
 		raw, err := json.Marshal(result)
 		if err != nil {
 			return proto.TextResult("knowledge search unavailable", true)

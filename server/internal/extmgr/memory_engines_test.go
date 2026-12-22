@@ -43,7 +43,7 @@ func TestMemoryEngineFixtureProgram(t *testing.T) {
 			if err := json.Unmarshal(raw, &p); err != nil {
 				return nil, err
 			}
-			if p.ContractVersion != 0 && mode != "v2" {
+			if p.ContractVersion != 0 && mode != "v2" && mode != "search" {
 				return nil, &rpc.Error{Code: "invalid_params", Message: "json: unknown field contract_version"}
 			}
 			e := wire.MemoryEntry{ID: "shared", Text: "legacy pool", Status: "active"}
@@ -51,10 +51,19 @@ func TestMemoryEngineFixtureProgram(t *testing.T) {
 				return nil, errors.New("incompatible read")
 			}
 			if p.ContractVersion == memoryContractVersion {
-				if p.Query != "" || len(p.Projects) != 0 || p.Dataset != "sample" {
-					return nil, errors.New("wrong dataset or undisclosed query")
+				if p.Dataset != "sample" {
+					return nil, errors.New("wrong dataset")
 				}
-				e.Text, e.OriginSpace = "scoped v2 pool", p.Space
+				if mode == "search" && p.Query != "" {
+					if p.Query != "fruit preserving" || !slices.Equal(p.Projects, []string{"jam"}) {
+						return nil, errors.New("wrong search scope")
+					}
+					e.Text, e.OriginSpace = "Use pectin when making jam.", p.Space
+				} else if p.Query != "" || len(p.Projects) != 0 {
+					return nil, errors.New("wrong dataset or undisclosed query")
+				} else {
+					e.Text, e.OriginSpace = "scoped v2 pool", p.Space
+				}
 			}
 			return struct {
 				wire.MemoryEntriesResult
@@ -145,6 +154,49 @@ func TestMemoryEngineRollingUpgrade(t *testing.T) {
 				t.Fatalf("legacy read without a pool grant: %+v", reads)
 			}
 		})
+	}
+}
+
+func TestPrimaryMemorySceneReadsOnlySelectedEngine(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for _, id := range []string{"qa-primary", "qa-overlay"} {
+		installForTest(t, h, memoryEnginePackage(t, id, "search"))
+		if err := h.extensions.get(id).proc.Wait(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	primary, overlay := memoryTestBinding(t, h, "qa-primary"), memoryTestBinding(t, h, "qa-overlay")
+	primary.ShareQuery, overlay.ShareQuery = true, true
+	set := h.extensions.memory.replaceEngines
+	read := func() []MemorySourceRead {
+		return h.PrimaryMemorySceneReads(ctx, DefaultMemoryReadBounds(), wire.MemoryEntriesParams{Query: "fruit preserving", Projects: []string{"jam"}})
+	}
+	set(&memoryEngineConfig{Supplemental: []memoryEngineBinding{overlay}, MaxBytes: 256})
+	if h.PrimaryMemoryConfigured() || len(read()) != 0 {
+		t.Fatal("a supplemental source answered a primary search")
+	}
+	set(&memoryEngineConfig{Primary: &primary, Supplemental: []memoryEngineBinding{overlay}, MaxBytes: 256})
+	if !h.PrimaryMemoryConfigured() {
+		t.Fatal("configured primary was not detected")
+	}
+	reads := read()
+	assertMemoryText(t, reads, "Use pectin when making jam.")
+	if !reads[0].SceneMatched || reads[0].Extension != primary.Extension {
+		t.Fatalf("the query was not answered by the primary: %+v", reads)
+	}
+	if err := h.extensions.reg.SetEnabled(ctx, primary.Extension, false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); len(got) != 0 {
+		t.Fatalf("a result escaped after the primary was disabled: %+v", got)
+	}
+	set(&memoryEngineConfig{Primary: &overlay, MaxBytes: 256})
+	reads = read()
+	assertMemoryText(t, reads, "Use pectin when making jam.")
+	if !reads[0].SceneMatched || reads[0].Extension != overlay.Extension {
+		t.Fatalf("search did not follow the selected engine: %+v", reads)
 	}
 }
 

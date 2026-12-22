@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -58,7 +59,13 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			return "", fmt.Errorf("kind %q: one of projects, chats, people, docs, meetings, events, recordings, topics", a.Kind)
 		}
 		out, total, ids, truncated, aliasExpanded := e.SearchCoverage(a.Query, a.Kind, messages, limit, skipPath, c.profileSkip(ctx)...)
-		if out == "" {
+		var semantic []assistantwire.KBSemanticMatch
+		if h, ok := c.host.(interface {
+			SearchRecall(context.Context, *kb.Engine, string, string, bool, int) []assistantwire.KBSemanticMatch
+		}); ok && skipPath == nil {
+			semantic = h.SearchRecall(ctx, e, a.Query, a.Kind, messages, limit)
+		}
+		if out == "" && len(semantic) == 0 {
 			l := c.host.Lang(ctx)
 			if strings.TrimSpace(a.Query) == "" {
 				out = i18n.T(l, "assistant-kb_tools.search_empty_no_query")
@@ -67,6 +74,9 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			}
 		}
 		headerFields := map[string]any{"total_candidates": total, "matched_bodyless": ids, "truncated_by_limit": truncated, "index_ready": kb.SearchIndexed && e.Store.SearchIndexReady(), "sync_warnings": c.warnings(ctx)}
+		if len(semantic) > 0 {
+			headerFields["semantic_results"] = semantic
+		}
 		if aliasExpanded {
 			headerFields["alias_expanded"] = true
 		}
