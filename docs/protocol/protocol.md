@@ -8981,7 +8981,8 @@ in the next 12 hours, those going on first, then by start, at most 5. `calendar`
 
 - `needs_grant`: the owner has not let the bot's app read their calendar. `events` is empty. While an authorization
   they were asked for is still open, `grant_pending` is true and `grant_link` is its page: show that Persona waits for
-  them to allow it, with that page to open again. A reload or another device reads the pending link here.
+  them to allow it, with that page to open again. A reload or another device reads the page here and never sends
+  `calendar-grant` for it: that can start a new authorization and stop following the page the owner may be on.
 - `unavailable`: it cannot be asked for here.
 - `ready`: `events` lists the meetings.
 
@@ -9009,10 +9010,12 @@ approval become usable after approval.
 The calendar is read with the owner's user access token for the bot's app (`POST
 /open-apis/calendar/v4/calendars/primary`, then `GET …/calendars/{id}/events/instance_view`, repeating events
 expanded). This is the grant the daily sync uses, under its one refresh lock (`larksync` `OwnerToken`), never
-lark-cli's. A token Feishu refused is refreshed only while the same owner is paired with Join online meetings on.
+lark-cli's. A token Feishu refused is refreshed only for the owner the read began for, while they are still the one
+paired with Join online meetings on; otherwise the read fails and nobody's token is used.
 A grant holding `calendar:calendar:readonly`, or `calendar:calendar:read` with `calendar:calendar.event:read` or
 `calendar:calendar`, reads it. A pending device authorization is shared when it asks for a full set the caller can use.
-If a newer device authorization covers the older page's scope requirements, its waiters move to the newer page.
+If a newer device authorization covers the older page's scope requirements, its waiters move to the newer page,
+and the older page no longer completes anything.
 
 The meeting number is the last 9 digits of the event's `vchat.meeting_url`, as the open platform defines a meeting
 number. That a calendar's links always have that shape is still to be confirmed against a live calendar.
