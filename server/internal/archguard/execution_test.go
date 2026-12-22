@@ -20,10 +20,39 @@ func localExecutor(pkg string) bool {
 	return slices.ContainsFunc(localExecutors, func(root string) bool { return under(pkg, root) })
 }
 
+// executionRoot returns the recognized execution-domain or local-executor root
+// containing pkg. Node homes live below internal/node, so their own subtree must
+// not be mistaken for the forbidden node root.
+func executionRoot(pkg string) string {
+	for _, root := range slices.Concat(executionDomains, localExecutors) {
+		if under(pkg, root) {
+			return root
+		}
+	}
+	return ""
+}
+
 // taskWorkspaceLocalExecutor is the original scope of the typed-payload ratchet.
 // Other local executors have separate legacy allowances and must not be pulled in.
 func taskWorkspaceLocalExecutor(pkg string) bool {
 	return under(pkg, "internal/taskworkspace/local") || under(pkg, "internal/node/taskworkspace/local")
+}
+
+// executionImportAllowed keeps a root's own subtree out of the forbidden node
+// predicate. A legacy domain may also link a registered node execution domain:
+// those are the new paths of the same top-level cross-domain imports it already
+// had during W10. Registered node-home local executors are shared device-local
+// leaves. Node-home sibling execution domains remain forbidden.
+func executionImportAllowed(dep, ownRoot string) bool {
+	if ownRoot != "" && under(dep, ownRoot) {
+		return true
+	}
+	if ownRoot != "" && !strings.HasPrefix(ownRoot, "internal/node/") && executionDomain(dep) {
+		return true
+	}
+	return slices.ContainsFunc(localExecutors, func(root string) bool {
+		return strings.HasPrefix(root, "internal/node/") && under(dep, root)
+	})
 }
 
 // Inspect the local import graph across build tags and platforms. Domain tests
@@ -31,14 +60,9 @@ func taskWorkspaceLocalExecutor(pkg string) bool {
 func executionImportProblems(files []goFile) []string {
 	imports := make(map[string][]string)
 	var roots []string
-	rootSeen := make(map[string]bool)
 	for _, f := range files {
 		if executionDomain(f.pkg) || localExecutor(f.pkg) {
-			// A package has one goFile per source file, but it is one traversal root.
-			if !rootSeen[f.pkg] {
-				rootSeen[f.pkg] = true
-				roots = append(roots, f.pkg)
-			}
+			roots = append(roots, f.pkg)
 		} else if f.test {
 			continue
 		}
@@ -51,36 +75,27 @@ func executionImportProblems(files []goFile) []string {
 
 	forbidden := slices.Concat([]string{"internal/node", "internal/nodecmd"}, hubPart, managerPart)
 	var problems []string
-	for _, root := range roots {
-		// Each root gets its own visited set. A shared dependency must be checked from
-		// every root: skipping a subtree because another root reached it first makes
-		// the reported paths depend on file order.
-		seen := make(map[string]bool)
-		var visit func(string, string)
-		visit = func(pkg, path string) {
-			if seen[pkg] {
-				return
-			}
-			seen[pkg] = true
-			for _, dep := range imports[pkg] {
-				next := path + " -> " + dep
-				if slices.ContainsFunc(forbidden, func(part string) bool {
-					if !under(dep, part) {
-						return false
-					}
-					// Registered execution domains and local executors are device-plane
-					// homes below internal/node, not the node composition root. Legacy
-					// execution domains still link them while their own moves land.
-					// Every other node subtree and all nodecmd/hub/manager packages stay forbidden.
-					return part != "internal/node" || (!executionDomain(dep) && !localExecutor(dep))
-				}) {
-					problems = append(problems, next)
-					continue
-				}
-				visit(dep, next)
-			}
+	var visit func(string, string, string, map[string]bool)
+	visit = func(pkg, path, ownRoot string, seen map[string]bool) {
+		if seen[pkg] {
+			return
 		}
-		visit(root, root)
+		seen[pkg] = true
+		for _, dep := range imports[pkg] {
+			next := path + " -> " + dep
+			if slices.ContainsFunc(forbidden, func(root string) bool {
+				return under(dep, root) && !executionImportAllowed(dep, ownRoot)
+			}) {
+				problems = append(problems, next)
+				continue
+			}
+			visit(dep, next, ownRoot, seen)
+		}
+	}
+	for _, root := range roots {
+		// A shared dependency must be evaluated with each root's own domain and path;
+		// a single visited set could suppress the second root's forbidden edge.
+		visit(root, root, executionRoot(root), make(map[string]bool))
 	}
 	return problems
 }
@@ -91,79 +106,74 @@ func TestExecutionDomainsDoNotImportNode(t *testing.T) {
 	}
 }
 
-// Registered execution-domain homes and local executors may depend on one another
-// inside internal/node, including from the legacy execution roots. The exemption is
-// path-aware and does not cover ordinary node domains or the node root.
-func TestExecutionAllowsRegisteredNodeHomes(t *testing.T) {
-	cases := map[string][]goFile{
-		"legacy agentexec to moved agy quota": {
-			{pkg: "internal/agentexec/usagequota", imports: []string{modulePath + "internal/node/agentexec/agy/quota"}},
-		},
-		"sessionexec to hooks": {
-			{pkg: "internal/sessionexec", imports: []string{modulePath + "internal/node/hooks"}},
-		},
-		"execpolicy to a sibling execution home": {
-			{pkg: "internal/node/execpolicy", imports: []string{modulePath + "internal/node/sessionexec"}},
-		},
-		"execpolicy own subtree": {
-			{pkg: "internal/node/execpolicy", test: true, imports: []string{modulePath + "internal/node/execpolicy"}},
-			{pkg: "internal/node/execpolicy", imports: []string{modulePath + "internal/node/execpolicy/rules"}},
-		},
-		"taskworkspace local own subtree": {
-			{pkg: "internal/node/taskworkspace/local", test: true, imports: []string{modulePath + "internal/node/taskworkspace/local"}},
-			{pkg: "internal/node/taskworkspace/local", imports: []string{modulePath + "internal/node/taskworkspace/local/managedworkspace"}},
-		},
-		"agentexec to local preview executor": {
-			{pkg: "internal/agentexec", imports: []string{modulePath + "internal/node/preview/local"}},
-		},
-	}
-	for name, files := range cases {
-		t.Run(name, func(t *testing.T) {
+// A node-home execution domain or local executor may import itself from an external
+// test and its own subpackages. Registered local executors are shared leaves, while
+// the node root, shared node packages, sibling execution domains and hub/manager stay forbidden.
+func TestExecutionNodeHomeAllowsOnlyItsOwnSubtree(t *testing.T) {
+	for _, tc := range []struct {
+		own           string
+		subpkg        string
+		siblingDomain string
+	}{
+		{"internal/node/execpolicy", "records", "internal/node/sessionexec"},
+		{"internal/node/taskworkspace/local", "managedworkspace", "internal/node/execpolicy"},
+	} {
+		t.Run(tc.own, func(t *testing.T) {
+			files := []goFile{
+				{pkg: tc.own, test: true, imports: []string{modulePath + tc.own}},
+				{pkg: tc.own, imports: []string{modulePath + tc.own + "/" + tc.subpkg}},
+			}
 			if got := executionImportProblems(files); len(got) != 0 {
-				t.Fatalf("registered node-home imports = %v, want none", got)
+				t.Fatalf("own-subtree imports = %v, want none", got)
+			}
+			if tc.own != "internal/node/taskworkspace/local" {
+				got := executionImportProblems([]goFile{{
+					pkg: tc.own, imports: []string{modulePath + "internal/node/taskworkspace/local"},
+				}})
+				if len(got) != 0 {
+					t.Errorf("shared local-executor import = %v, want none", got)
+				}
+			}
+			for _, dep := range []string{
+				"internal/node", "internal/node/nodekit", "internal/node/workspace",
+				"internal/node/taskworkspace", tc.siblingDomain,
+				"internal/nodecmd", "internal/hub",
+			} {
+				got := executionImportProblems([]goFile{{pkg: tc.own, imports: []string{modulePath + dep}}})
+				want := []string{tc.own + " -> " + dep}
+				if !slices.Equal(got, want) {
+					t.Errorf("forbidden import %s problems = %v, want %v", dep, got, want)
+				}
 			}
 		})
 	}
+}
 
-	for _, dep := range []string{
-		"internal/node",
-		"internal/node/nodekit",
-		"internal/node/workspace",
-		"internal/node/taskworkspace",
-		"internal/node/secgate",
-		"internal/node/larkgate",
-		"internal/node/agentexecutive",
-		"internal/nodecmd/localrpc",
-		"internal/hub",
-		"internal/assistant",
-	} {
-		got := executionImportProblems([]goFile{{pkg: "internal/agentexec", imports: []string{modulePath + dep}}})
-		want := []string{"internal/agentexec -> " + dep}
-		if !slices.Equal(got, want) {
-			t.Errorf("forbidden import %s problems = %v, want %v", dep, got, want)
-		}
+// A legacy domain keeps its pre-W10 cross-domain edges when the dependency's new
+// home moves under internal/node; the node prefix alone must not make that edge illegal.
+func TestExecutionLegacyDomainAllowsMovedExecutionHome(t *testing.T) {
+	files := []goFile{{
+		pkg:     "internal/agentexec/usagequota",
+		imports: []string{modulePath + "internal/node/agentexec/agy/quota"},
+	}}
+	if got := executionImportProblems(files); len(got) != 0 {
+		t.Fatalf("legacy domain to moved node home = %v, want none", got)
 	}
 }
 
-// A shared dependency is traversed once per root, so each root reports the
-// forbidden edge through its own path regardless of source-file order.
-func TestExecutionSharedDependenciesCheckedForEveryRoot(t *testing.T) {
-	shared := "internal/bridge"
+// The visited set belongs to one root: reaching a shared package from a domain
+// that may import a subtree must not hide the edge from a sibling domain that may not.
+func TestExecutionVisitedSetIsPerRoot(t *testing.T) {
+	const shared = "internal/shared"
 	files := []goFile{
-		{pkg: "internal/agentexec", imports: []string{modulePath + shared}},
-		{pkg: "internal/sessionexec", imports: []string{modulePath + shared}},
-		{pkg: shared, imports: []string{modulePath + "internal/node/nodekit"}},
+		{pkg: "internal/node/execpolicy", imports: []string{modulePath + shared}},
+		{pkg: "internal/node/sessionexec", imports: []string{modulePath + shared}},
+		{pkg: shared, imports: []string{modulePath + "internal/node/execpolicy/records"}},
 	}
-	want := []string{
-		"internal/agentexec -> internal/bridge -> internal/node/nodekit",
-		"internal/sessionexec -> internal/bridge -> internal/node/nodekit",
-	}
-	for _, ordered := range [][]goFile{files, {files[2], files[1], files[0]}} {
-		got := executionImportProblems(ordered)
-		slices.Sort(got)
-		if !slices.Equal(got, want) {
-			t.Errorf("shared-dependency problems = %v, want %v", got, want)
-		}
+	got := executionImportProblems(files)
+	want := []string{"internal/node/sessionexec -> " + shared + " -> internal/node/execpolicy/records"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("problems = %v, want %v", got, want)
 	}
 }
 

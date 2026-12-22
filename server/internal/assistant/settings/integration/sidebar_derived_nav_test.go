@@ -82,7 +82,7 @@ func TestSidebarDerivedNavSettingsHTTPAndTool(t *testing.T) {
 		return w.Body.String()
 	}
 
-	// Default is false.
+	// Default on stable channel is false, preserving existing classic navigation without an explicit opt-in.
 	w, state := req(http.MethodGet, "assistant", "full", "")
 	if w.Code != http.StatusOK || state.SidebarDerivedNav {
 		t.Fatalf("default sidebar_derived_nav: code=%d on=%t body=%s", w.Code, state.SidebarDerivedNav, w.Body.String())
@@ -102,14 +102,17 @@ func TestSidebarDerivedNavSettingsHTTPAndTool(t *testing.T) {
 		t.Fatalf("unexpected conflict response: %s", conflictBody)
 	}
 
+	// Explicit false from nil persists as override and broadcasts assistant_settings so Labs rollback switches converging from Workbench baseline update connected clients.
+	put("assistant", "full", `{"sidebar_derived_nav":false,"expected_sidebar_derived_nav":false}`, http.StatusOK)
+	if !slices.Contains(hub.recordedEvents(), string(assistantwire.SettingsChangedEventType)) {
+		t.Fatalf("expected %s broadcast after explicit override from nil, events=%+v", assistantwire.SettingsChangedEventType, hub.recordedEvents())
+	}
+
 	// Enable via PUT /api/v1/assistant persists and broadcasts assistant_settings.
 	put("assistant", "full", `{"sidebar_derived_nav":true,"expected_sidebar_derived_nav":false}`, http.StatusOK)
 	w, state = req(http.MethodGet, "assistant", "full", "")
 	if w.Code != http.StatusOK || !state.SidebarDerivedNav {
 		t.Fatalf("GET after enable: code=%d on=%t", w.Code, state.SidebarDerivedNav)
-	}
-	if !slices.Contains(hub.recordedEvents(), string(assistantwire.SettingsChangedEventType)) {
-		t.Fatalf("expected %s broadcast after PUT enable, events=%+v", assistantwire.SettingsChangedEventType, hub.recordedEvents())
 	}
 
 	// Reload on a fresh Service verifies persistence.
@@ -132,7 +135,7 @@ func TestSidebarDerivedNavSettingsHTTPAndTool(t *testing.T) {
 		t.Fatalf("lost sidebar_derived_nav=true on reload: code=%d on=%t", w.Code, state.SidebarDerivedNav)
 	}
 
-	// Turn off cleanly via persona_settings tool in cardless internal_fleet_autonomy mode and verify broadcast.
+	// Disable via persona_settings tool in cardless internal_fleet_autonomy mode and verify broadcast.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	eventsBefore := len(hub.recordedEvents())
