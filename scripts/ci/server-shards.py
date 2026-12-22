@@ -836,12 +836,16 @@ def _vanished_events(pkg_states):
     """The events to add for each package whose test process exited 0 in the middle of a test, usually because the test
     really exec'd another program. go test calls that ok, and test2json gives the final "pass" to the test that was
     running, so the only sign is that the package itself has no result. The added failure makes the shard fail and its
-    tests that never ran run in a fresh process, as after a panic."""
+    tests that never ran run in a fresh process, as after a panic. It names the last test started, because
+    Results.failures leaves out a package's own failure once one of its tests failed."""
     for pkg, state in pkg_states.items():
         if state["started"] and not state["ended"]:
-            yield {"Action": "output", "Package": pkg, "Output":
+            where = {"Package": pkg, "Test": state["last"]} if state["last"] else {"Package": pkg}
+            yield {**where, "Action": "output", "Output":
                    f"{_PANIC_MARKER}{pkg}'s test process exited 0 without a package result (did a test exec another "
-                   f"program?); the last test it started: {state['last']}\n"}
+                   f"program?); the last test it started: {state['last'] or 'unknown'}\n"}
+            if state["last"]:
+                yield {**where, "Action": "fail", "Elapsed": 0}
             yield {"Action": "fail", "Package": pkg, "Elapsed": 0}
 
 
@@ -899,7 +903,9 @@ def run_commands(runs, results, max_procs=0, list_tests=None):
                         continue
                     take(event)
                 code = process.wait()
-                vanished = [] if code else list(_vanished_events(wave_states[wave_idx]))
+                # 1: another package of the same go test failed. Any other code is a go test that did not finish (a
+                # signal, the outer timeout), which leaves packages without a result for that reason.
+                vanished = list(_vanished_events(wave_states[wave_idx])) if code in (0, 1) else []
                 for event in vanished:
                     take(event)
                 return 1 if vanished else code
