@@ -124,6 +124,7 @@ export default class EntryAbility extends UIAbility {
   private unsubscribeNet: (() => void) | undefined;
   private unsubscribeTaskCancel: (() => void) | undefined;
   private stage: window.WindowStage | undefined;
+  private contentLoadToken: number = 0;
   private mockWindow: ClientModel | undefined;
   private normalStarted: boolean = false;
   private normalActivationDeferred: boolean = false;
@@ -158,11 +159,12 @@ export default class EntryAbility extends UIAbility {
   private loadIndex(stage: window.WindowStage): void {
     this.stage = stage;
     const model = this.mockWindow;
+    const token = ++this.contentLoadToken;
     let generation: number | undefined;
     try { generation = perf.harmonyPerfMonitor.markContentLoading(); } catch (_) {}
     try {
       stage.loadContent('pages/Index', (error) => {
-        if (this.destroyed || model !== this.mockWindow) return;
+        if (this.destroyed || this.contentLoadToken !== token || model !== this.mockWindow) return;
         if (error.code) { (model || client).error = 'failed'; return; }
         if (model) this.applyAppearance(model);
         try {
@@ -881,6 +883,7 @@ export default class EntryAbility extends UIAbility {
     );
   }
   onWindowStageDestroy(): void {
+    this.contentLoadToken++;
     try { perf.harmonyPerfMonitor.markContentLoading(); } catch (_) {}
     this.stage = undefined;
     nativeFloatWindow.closeAllSubWindows().catch(() => {});

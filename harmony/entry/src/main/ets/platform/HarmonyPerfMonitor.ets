@@ -140,6 +140,8 @@ export class HarmonyPerfMonitor {
   private stopEvents?: Stop;
   private stopReports?: Stop;
   private preTrim?: MemorySample;
+  private memorySampleSeq = 0;
+  private committedMemorySampleSeq = 0;
   private appFreezes = 0;
   private mainThreadJanks = 0;
   private resourceOverlimits = 0;
@@ -297,10 +299,14 @@ export class HarmonyPerfMonitor {
     return age >= 0 && age < PRE_TRIM_TTL_MS ? this.preTrim : undefined;
   }
 
-  private captureMemory(atMs: number | undefined, pssKb?: number): MemorySample | undefined {
+  private captureMemory(atMs: number | undefined): MemorySample | undefined {
     if (atMs === undefined) return undefined;
-    const sample = this.backend.readMemory(atMs);
-    if (pssKb !== undefined) sample.pssKb = pssKb;
+    // A synchronous trim reading also supersedes pending worker results.
+    return this.commitMemory(++this.memorySampleSeq, this.backend.readMemory(atMs));
+  }
+
+  private commitMemory(seq: number, sample: MemorySample): MemorySample {
+    this.committedMemorySampleSeq = seq;
     this.memory.recordSample(sample);
     return sample;
   }
@@ -308,12 +314,15 @@ export class HarmonyPerfMonitor {
   async sampleMemoryNow(): Promise<MemorySample | undefined> {
     if (!this.created) return undefined;
     const epoch = this.epoch;
-    // Timestamp the scheduled read, not the variable-latency worker completion.
     const atMs = this.nowMs();
+    if (atMs === undefined) return undefined;
+    const seq = ++this.memorySampleSeq;
+    const sample = this.backend.readMemory(atMs);
     let pssKb: number | undefined;
     try { pssKb = await this.backend.readPssKb?.(); } catch (_) {}
-    if (epoch !== this.epoch || !this.created) return undefined;
-    return this.captureMemory(atMs, pssKb);
+    if (!this.created || epoch !== this.epoch || seq < this.committedMemorySampleSeq) return undefined;
+    if (pssKb !== undefined) sample.pssKb = pssKb;
+    return this.commitMemory(seq, sample);
   }
 
   snapshot(): PerfDiagnosticsSnapshot {

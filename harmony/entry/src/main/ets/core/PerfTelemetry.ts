@@ -297,6 +297,7 @@ export class MemoryWatermarkTracker {
   private trimCount = 0;
   private lastTrim?: TrimMetrics;
   private vmTrendBase?: MemorySample;
+  private processTrendBase?: MemorySample;
   private pssTrendBase?: MemorySample;
   private vmGrowth = 0;
   private rssGrowth = 0;
@@ -326,11 +327,17 @@ export class MemoryWatermarkTracker {
     if (!base) {
       this.vmTrendBase = sample;
     } else if (sample.atMs - base.atMs >= this.windowMs) {
-      // Keep independent streaks: a missing VM counter cannot hide a rising RSS.
       this.vmGrowth = this.growth(this.vmGrowth, base.vmHeapUsedKb, sample.vmHeapUsedKb);
-      this.rssGrowth = this.growth(this.rssGrowth, base.rssKb, sample.rssKb);
-      this.nativeGrowth = this.growth(this.nativeGrowth, base.nativeHeapKb, sample.nativeHeapKb);
       this.vmTrendBase = sample;
+    }
+    // VM reclamation must not restart the RSS or native heap sampling window.
+    const processBase = this.processTrendBase;
+    if (!processBase) {
+      this.processTrendBase = sample;
+    } else if (sample.atMs - processBase.atMs >= this.windowMs) {
+      this.rssGrowth = this.growth(this.rssGrowth, processBase.rssKb, sample.rssKb);
+      this.nativeGrowth = this.growth(this.nativeGrowth, processBase.nativeHeapKb, sample.nativeHeapKb);
+      this.processTrendBase = sample;
     }
     // Carried-forward PSS is for display only, never a new trend observation.
     if (!measured) return;
@@ -357,19 +364,19 @@ export class MemoryWatermarkTracker {
       level: safeLevel, evictedFilesCount: nonnegative(files), evictedModulesCount: nonnegative(modules),
       reclaimedVmKb: reclaimed
     };
-    // A VM drop says nothing about process PSS until its next real reading.
     if (reclaimed > 0) this.resetVmTrend();
   }
 
   private resetVmTrend(): void {
     this.vmGrowth = 0;
-    this.rssGrowth = 0;
-    this.nativeGrowth = 0;
     this.vmTrendBase = undefined;
   }
 
   resetTrend(): void {
     this.resetVmTrend();
+    this.rssGrowth = 0;
+    this.nativeGrowth = 0;
+    this.processTrendBase = undefined;
     this.pssGrowth = 0;
     this.pssTrendBase = undefined;
   }

@@ -157,10 +157,11 @@ test('memory peaks survive ring wrap and invalid readings; trim drops reset only
   for (let i = 1; i <= 150; i++) memory.recordSample(sample(i * 100, 10));
   memory.recordSample(sample(15001, NaN));
   memory.recordSample(sample(15002, 40));
-  memory.recordSample(sample(15100, 20));
-  memory.recordSample(sample(15200, 30));
+  // Only VM usage grows, so a measured VM drop should clear the warning.
+  memory.recordSample(vmOnly(15100, 20));
+  memory.recordSample(vmOnly(15200, 30));
   assert.equal(memory.snapshot().slopeWarning, false);
-  memory.recordSample({ ...sample(15300, 40), pssKb: 90 }); // only synchronous counters still rising
+  memory.recordSample(vmOnly(15300, 40));
   memory.recordTrim('low', 2, 0, 40, 44);
   assert.equal(memory.snapshot().slopeWarning, true);
   assert.equal(memory.snapshot().lastTrim.reclaimedVmKb, 0);
@@ -180,6 +181,20 @@ test('memory peaks survive ring wrap and invalid readings; trim drops reset only
   result.lastTrim.level = 'untrusted';
   assert.equal(memory.snapshot().lastTrim.level, 'critical');
 });
+
+for (const counter of ['nativeHeapKb', 'rssKb']) {
+  test(`VM reclamation preserves three consecutive ${counter} growth windows`, () => {
+    const memory = new MemoryWatermarkTracker();
+    for (let step = 0; step <= 3; step++) {
+      memory.recordSample({ ...vmOnly(step * 30000), [counter]: 2048 + step * 1536 });
+      memory.recordTrim('low', 0, 0, 100, 50);
+      assert.equal(memory.snapshot().risingWindows, step);
+    }
+    assert.equal(memory.snapshot().slopeWarning, true);
+    memory.resetTrend();
+    assert.equal(memory.snapshot().risingWindows, 0);
+  });
+}
 
 test('the default slope threshold rejects 1 KB noise but includes sustained 1 MiB steps', () => {
   const memory = new MemoryWatermarkTracker();
@@ -487,6 +502,40 @@ test('trim and failed PSS reads preserve the measured value and independent PSS 
   pss = 5120;
   await monitor.sampleMemoryNow();
   assert.equal(monitor.snapshot().memory.slopeWarning, true);
+});
+
+test('out-of-order PSS reads cannot replace newer scheduled counters or a trim snapshot', async t => {
+  const reads = [];
+  let now = 0, used = 900;
+  const monitor = new HarmonyPerfMonitor({ nowMs: () => now,
+    readMemory: at => sample(at, used),
+    readPssKb: () => new Promise(resolve => reads.push(resolve)) });
+  t.after(() => monitor.dispose());
+  monitor.markAbilityCreate();
+  const first = monitor.sampleMemoryNow();
+  now = 30000;
+  used = 200;
+  const second = monitor.sampleMemoryNow();
+  now = 31000;
+  used = 400;
+  reads[1](700);
+  assert.deepEqual(await second, { ...sample(30000, 200), pssKb: 700 });
+  const latest = monitor.snapshot().memory;
+  assert.equal(latest.sampleCount, 1);
+  assert.equal(latest.vmHeapUsedKb, 200);
+  assert.equal(latest.pssKb, 700);
+  reads[0](9000);
+  assert.equal(await first, undefined);
+  assert.deepEqual(monitor.snapshot().memory, latest);
+
+  const pending = monitor.sampleMemoryNow();
+  used = 100;
+  monitor.onMemoryLevel(1);
+  const trim = monitor.snapshot().memory;
+  assert.equal(trim.vmHeapUsedKb, 100);
+  reads[2](8000);
+  assert.equal(await pending, undefined);
+  assert.deepEqual(monitor.snapshot().memory, trim);
 });
 
 test('PSS worker latency cannot shorten a scheduled VM trend window', async t => {
