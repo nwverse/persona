@@ -1895,6 +1895,11 @@ func (s *Service) finished(p *pending) {
 	s.publishSessions(ix.MachineID)
 	s.cardStateChanged(ix)
 	if resyncScreen {
+		if s.escalatedByID(context.Background(), ix.ID) { // the owner had it: so has its terminal dialog's card (#38697)
+			s.fleet.mu.Lock()
+			s.askUp.fingerprints[hookOwnerKey(ix.MachineID, ix.SessionID)] = time.Now()
+			s.fleet.mu.Unlock()
+		}
 		s.syncScreenAfterHookExpiry(ix.MachineID, ix.SessionID)
 	}
 }

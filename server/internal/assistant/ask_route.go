@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -654,6 +655,10 @@ func (s *Service) repeatToOwner(ix proto.Interaction) {
 
 // signalAsk tells conversation to that task todo's card ix (step: the rung it reached) waits for it: in its turn at its
 func (s *Service) signalAsk(todo, to string, ix proto.Interaction, step int) {
+	if s.relays.setup.Unreachable().Has(to) { // as relayChainCard (#38697)
+		go s.askTick(time.Now())
+		return
+	}
 	var machine string
 	held := time.Time{}
 	s.fleet.mu.Lock()
@@ -791,7 +796,8 @@ func (s *Service) askTick(now time.Time) {
 	var ups, reminds []up
 	var chained []chainUp
 	var standalone, rehand []proto.Interaction
-	toUser := map[string][]string{}
+	toUser, toOwner := map[string][]string{}, map[string][]string{}
+	dead, why := s.relays.setup.Unreachable(), i18n.T(s.lang(context.Background()), "assistant-supervisors.unreachable")
 	s.fleet.mu.Lock()
 	for id, p := range s.fleet.interactions {
 		r := p.route
@@ -799,7 +805,7 @@ func (s *Service) askTick(now time.Time) {
 			continue
 		}
 		if !r.standaloneUntil.IsZero() {
-			if !now.Before(r.standaloneUntil) && now.Before(p.ix.ExpiresAt) {
+			if (!now.Before(r.standaloneUntil) || dead.Has(r.at())) && now.Before(p.ix.ExpiresAt) {
 				p.route = nil
 				p.ix.Delegating = false
 				standalone = append(standalone, p.ix)
@@ -820,12 +826,18 @@ func (s *Service) askTick(now time.Time) {
 			}
 			continue
 		}
+		// A rung whose conversation takes no message is passed at once; with none left to go to, the owner decides (#38697).
+		if dead.Has(r.at()) && !cardpolicy.RungLeft(r.step, len(r.ladder), r.onChain, r.parked, func(i int) bool { return dead.Has(r.ladder[i]) }) {
+			p.ix.Delegate = cardpolicy.WithOwnerReason(p.ix.Delegate, why)
+			toOwner[r.todo] = append(toOwner[r.todo], id)
+			continue
+		}
 		ownerOnly := p.ix.Kind == proto.IxPermission || p.ix.Kind == proto.IxPlan
 		release := ownerOnly && !r.parked && r.step+1 < len(r.ladder) && r.needsYouLocked(s)
 		if !release {
 			// cardpolicy pauses a busy rung's hold, and moves an idle, failed or nearly expired undelivered chain
 			shown := r.onChain && r.delivered || !r.onChain && r.shownInTurn()
-			action := cardpolicy.AskCardHold(now, r.held, r.since, p.ix.ExpiresAt, r.onChain, shown, r.busyLocked(s), r.deliveryFailedAt.Equal(r.held), askHoldFor, askBusyMax)
+			action := cardpolicy.AskCardHold(now, r.held, r.since, p.ix.ExpiresAt, r.onChain, shown, r.busyLocked(s), r.deliveryFailedAt.Equal(r.held), dead.Has(r.at()), askHoldFor, askBusyMax)
 			if action != cardpolicy.HoldMove {
 				if action == cardpolicy.HoldPause {
 					r.since = now
@@ -874,6 +886,10 @@ func (s *Service) askTick(now time.Time) {
 	s.climbChainCards(chained)
 	for todo, ids := range toUser {
 		s.logf("asks %v of task %s: no supervisor holds them, to the user", ids, todo)
+		s.ringAsks(todo, ids, nil, escalation{})
+	}
+	for todo, ids := range toOwner {
+		s.logf("asks %v of task %q: no conversation they could go to takes messages, to the user", ids, todo)
 		s.ringAsks(todo, ids, nil, escalation{})
 	}
 	for _, ix := range rehand {
