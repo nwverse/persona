@@ -136,6 +136,7 @@ func TestDirectionTreePlacesTasksWithTheirLiveConversation(t *testing.T) {
 				{"legacy", "", "painting", ""},
 				{"pinned-work", "garden", "", "pinned"},
 				{"ended-work", "ended", "ended", "ended"},
+				{"kept-work", "ended", "ended", ""},
 				{"main-work", "main", "", ""},
 				{"archive-work", "archived", "", ""},
 				{"deleted-work", "deleted", "", ""},
@@ -152,6 +153,7 @@ func TestDirectionTreePlacesTasksWithTheirLiveConversation(t *testing.T) {
 				{TodoID: "linked", Supervisor: "main"},
 				{TodoID: "pinned-work", Supervisor: "pinned"},
 				{TodoID: "ended-work", Supervisor: "main"},
+				{TodoID: "kept-work", Supervisor: "ended"}, // its chat kept it when the direction ended (#32807)
 			}
 			h := &hub{rows: []proto.Session{
 				{SessionID: "main", Assistant: true, Title: "Main"},
@@ -172,7 +174,7 @@ func TestDirectionTreePlacesTasksWithTheirLiveConversation(t *testing.T) {
 				t.Fatalf("legacy tree changed shape: %+v", legacy)
 			}
 			fallback := []string{"agent-work", "archive-work", "deleted-work", "ended-work", "main-work", "manual-work", "missing-work"}
-			legacyFallback := slices.Sorted(slices.Values(append(slices.Clone(fallback), "legacy", "linked")))
+			legacyFallback := slices.Sorted(slices.Values(append(slices.Clone(fallback), "kept-work", "legacy", "linked")))
 			sec := legacy.Directions[1]
 			if got := slices.Sorted(slices.Values(sec.taskIDs())); !sec.Secretary || !slices.Equal(got, legacyFallback) || sec.Counts.Planned != len(got) {
 				t.Fatalf("legacy secretary tasks: got %v, want %v (%+v)", got, legacyFallback, sec)
@@ -182,7 +184,7 @@ func TestDirectionTreePlacesTasksWithTheirLiveConversation(t *testing.T) {
 				Directions    []directionTreeNode `json:"directions"`
 				Conversations []directionTreeNode `json:"conversations"`
 			}](t, svc, conversationTreePath)
-			if len(tree.Directions) != 2 || len(tree.Conversations) != 2 {
+			if len(tree.Directions) != 2 || len(tree.Conversations) != 3 {
 				t.Fatalf("modern tree groups: %+v", tree)
 			}
 			if pinned := tree.Directions[0]; pinned.ID != "pinned" || !slices.Equal(pinned.taskIDs(), []string{"pinned-work"}) {
@@ -193,7 +195,7 @@ func TestDirectionTreePlacesTasksWithTheirLiveConversation(t *testing.T) {
 				t.Fatalf("modern secretary tasks: got %v, want %v", got, fallback)
 			}
 			for i, want := range []struct{ id, name, task string }{
-				{"garden", "Garden ideas", "linked"}, {"painting", "Painting classes", "legacy"},
+				{"ended", "Old plans", "kept-work"}, {"garden", "Garden ideas", "linked"}, {"painting", "Painting classes", "legacy"},
 			} {
 				got := tree.Conversations[i]
 				if got.ID != want.id || got.Name != want.name || !slices.Equal(got.taskIDs(), []string{want.task}) || got.Counts.Planned != 1 {

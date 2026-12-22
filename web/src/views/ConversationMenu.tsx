@@ -8,7 +8,7 @@ import { COMPACT_REQUESTED_EVENT, compactBody, compactPath } from "../lib/compac
 import { sessionTitle } from "../lib/format";
 import { clearMainContext } from "../lib/main-clear";
 import { refreshAssistant, setConversationArchived } from "../lib/store";
-import type { Session } from "../lib/types";
+import type { DirectionOpenTasks, Session } from "../lib/types";
 import { copyText, toast, type MenuItem, type ToastAction } from "../ui/atoms";
 import { t } from "../i18n";
 
@@ -21,10 +21,12 @@ export interface ConversationMenuDeps {
   refresh: () => Promise<unknown>;
   /** Makes the conversation a direction leader or ends it, on the hub for every device. */
   lead: (s: Session, on: boolean) => Promise<unknown>;
+  /** Ends a direction saying who follows up its open tasks (#32807); ConversationMenuItems' request when not given. */
+  endDirection?: (s: Session, openTasks: DirectionOpenTasks) => Promise<unknown>;
   /** Pins or unpins an ordinary conversation on the hub for every device (#31269). */
   pin?: (s: Session, on: boolean) => Promise<unknown>;
-  /** Atomically ends a real direction and pins the conversation (#31269). */
-  endAndPin?: (s: Session) => Promise<unknown>;
+  /** Atomically ends a real direction and pins the conversation (#31269), with the open-tasks choice (#32807). */
+  endAndPin?: (s: Session, openTasks?: DirectionOpenTasks) => Promise<unknown>;
   /** Compacts the conversation's context on the hub. */
   compact?: (s: Session) => Promise<unknown>;
   /** Clears the main conversation's context in place on the hub. */
@@ -110,6 +112,8 @@ export interface ConversationMenuOptions {
   onMoveToDirection?: () => void;
   /** Opens the unified 3-state Direction assignment dialog in orthogonal mode (#32533). */
   onManageDirection?: () => void;
+  /** The manager reads who follows up an ending direction's open tasks (`direction_end_open_tasks`, #32807). */
+  openTasksChoice?: boolean;
   canCompact?: boolean;
   canClearMain?: boolean;
   canNewMain?: boolean;
