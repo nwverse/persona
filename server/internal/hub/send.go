@@ -520,7 +520,9 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 			return status, body, outcome
 		}
 	} else if !assistantConv {
-		h.endorseVisitorSend(r.Context(), m, sid, p)
+		if !h.endorseVisitorSend(w, r, m, sid, p) {
+			return
+		}
 	}
 	if id == "" {
 		status, body, outcome := deliver(ctx, m, p)

@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -85,18 +84,26 @@ func (h *Hub) forks(w http.ResponseWriter, r *http.Request, m *Machine, start as
 	return err == nil && res.Forks
 }
 
-// endorseVisitorSend vouches "visitor": true on a non-assistant Agent send when the connected manager says the session
-// belongs to a private-DM visitor's tree (or fails to answer while connected).
-func (h *Hub) endorseVisitorSend(ctx context.Context, m *Machine, sid string, p map[string]any) {
+// endorseVisitorSend vouches "visitor": true on a non-assistant Agent send only when the connected manager confirms
+// the session belongs to a private-DM visitor's tree (!Forks && !Unsure). On a manager error or Unsure reply, it
+// returns a retryable 503 refusal so an owner session is never permanently marked as a visitor.
+func (h *Hub) endorseVisitorSend(w http.ResponseWriter, r *http.Request, m *Machine, sid string, p map[string]any) bool {
 	owner := h.sessionOwner(m.cfg.ID, sid)
 	if conn, asks := h.startConnection(owner, assistantwire.CapabilityAgentForks); conn == nil || !asks {
-		return
+		return true
 	}
-	res, err := callAssistant(ctx, h.asstOf(owner), assistantwire.AgentForksMethod,
+	res, err := callAssistant(r.Context(), h.asstOf(owner), assistantwire.AgentForksMethod,
 		assistantwire.AgentForksParams{SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: sid}})
-	if err != nil || !res.Forks {
+	if err != nil || res.Unsure {
+		writeErrorBody(w, http.StatusServiceUnavailable, map[string]any{
+			"code": "visitor_ownership_unavailable", "error": "session ownership could not be verified right now; please retry shortly", "retryable": true,
+		})
+		return false
+	}
+	if !res.Forks {
 		p["visitor"] = true
 	}
+	return true
 }
 
 // takesSides: the machine's node opens side chats (capability session_side), as its manager reported it; not before

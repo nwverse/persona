@@ -1,6 +1,8 @@
 package nodekit
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -11,6 +13,7 @@ import (
 // Visitor isolation refusal errors returned by the node on disallowed runtimes, operations, or hooks.
 var (
 	ErrVisitorAgent      = &rpc.Error{Code: "visitor_runtime_unsupported", Message: "Visitor sessions run only on Claude Code with restricted tools; this runtime or launcher is not supported."}
+	ErrVisitorMismatch   = &rpc.Error{Code: "visitor_session_mismatch", Message: "Cannot apply visitor isolation to an existing non-visitor session."}
 	ErrVisitorWarm       = &rpc.Error{Code: "visitor_unsupported", Message: "Visitor sessions cannot use warm spares."}
 	ErrVisitorFork       = &rpc.Error{Code: "fork_unsupported", Message: "Visitor sessions cannot be forked."}
 	ErrVisitorSwitch     = &rpc.Error{Code: "visitor_session", Message: "Visitor sessions cannot switch launchers or escalate permission modes."}
@@ -76,6 +79,135 @@ func KeepGuestSettings(s, from map[string]any, keys []string) {
 		}
 		s[k] = v
 	}
+}
+
+// AwaitStateChannels waits for hub state load readiness or failure signals without blocking on already-closed channels.
+func AwaitStateChannels(ctx context.Context, ready, missed <-chan struct{}) error {
+	if ready == nil {
+		return nil
+	}
+	select {
+	case <-ready:
+		return nil
+	default:
+	}
+	if missed != nil {
+		select {
+		case <-missed:
+			return errors.New("session state unavailable while reloading from hub")
+		default:
+		}
+	}
+	select {
+	case <-ready:
+		return nil
+	case <-missed:
+		return errors.New("session state unavailable while reloading from hub")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// VisitorStartReject returns ErrVisitorAgent when any unrestrictable runtime or launch option is set on a visitor start.
+func VisitorStartReject(disallowed ...bool) error {
+	for _, bad := range disallowed {
+		if bad {
+			return ErrVisitorAgent
+		}
+	}
+	return nil
+}
+
+// ParseGuestPrepare validates and extracts an assistant.guest_prepare request payload.
+func ParseGuestPrepare(params json.RawMessage, guestMeeting string, validRoomDir func(string) bool) (dir, claudeMD, kind string, err error) {
+	var a struct {
+		Dir      string `json:"dir"`
+		ClaudeMD string `json:"claude_md"`
+		Kind     string `json:"kind"`
+	}
+	if err := json.Unmarshal(params, &a); err != nil || a.Dir == "" || strings.Contains(a.Dir, "..") || strings.HasPrefix(a.Dir, "/") || strings.Contains(a.Dir, ":") {
+		return "", "", "", errors.New("bad guest dir")
+	}
+	switch a.Kind {
+	case "":
+	case guestMeeting:
+		if !validRoomDir(a.Dir) {
+			return "", "", "", errors.New("bad guest dir")
+		}
+	default:
+		return "", "", "", errors.New("unknown guest kind " + a.Kind)
+	}
+	return a.Dir, a.ClaudeMD, a.Kind, nil
+}
+
+// GuestPrepareReply builds the assistant.guest_prepare response map.
+func GuestPrepareReply(dir, kind, guestMeeting string, maxMeetingTools int) map[string]any {
+	if kind == guestMeeting {
+		return map[string]any{"cwd": dir, "kind": guestMeeting, "start_ids": true, "max_tools": maxMeetingTools, "web_read": true}
+	}
+	return map[string]any{"cwd": dir}
+}
+
+// MarshalIsolatedSettings merges allowlisted launcher/profile settings, optional Persona hooks, and guest or visitor
+// isolation into a JSON settings payload.
+func MarshalIsolatedSettings(user, start, ours map[string]any, guestKeys, excludes []string, visitor bool) ([]byte, error) {
+	s := map[string]any{}
+	if user != nil {
+		KeepGuestSettings(s, user, guestKeys)
+	}
+	if start != nil {
+		KeepGuestSettings(s, start, guestKeys)
+	}
+	if ours != nil && ours["hooks"] != nil {
+		s["hooks"] = ours["hooks"]
+	}
+	if visitor {
+		ApplyVisitorIsolation(s, excludes)
+	} else {
+		ApplyGuestIsolation(s, excludes)
+	}
+	return json.Marshal(s)
+}
+
+// IsolatedSettingsName returns the settings filename for a visitor, meeting room, or guest conversation.
+func IsolatedSettingsName(id string, visitor, isMeeting bool) string {
+	switch {
+	case visitor:
+		return "assistant-visitor-" + id + ".json"
+	case isMeeting:
+		return "assistant-room-" + id + ".json"
+	default:
+		return "assistant-guest-" + id + ".json"
+	}
+}
+
+// GuestMCPFlags builds the Claude CLI MCP and tool flags for a guest or meeting-room conversation.
+func GuestMCPFlags(bin string, env map[string]string, kind, defaultBuiltins, webReadBuiltins string, tools []string, webRead, isMeeting, legacyMCP bool) []string {
+	env["PERSONA_GUEST"] = "1"
+	mcp, _ := json.Marshal(map[string]any{"mcpServers": compat.MCPRegistrationServers(map[string]any{"persona": map[string]any{
+		"command": bin, "args": []string{"mcp"}, "env": env,
+	}}, legacyMCP)})
+	allowed := compat.MCPAllowedToolNames(tools, legacyMCP)
+	builtins := ""
+	if isMeeting {
+		if webRead {
+			builtins = webReadBuiltins
+			allowed = append(allowed, "WebSearch", "WebFetch")
+		} else {
+			builtins = defaultBuiltins
+			allowed = append(allowed, "WebSearch")
+		}
+	}
+	return []string{"--mcp-config", string(mcp), "--strict-mcp-config", "--tools", builtins, "--allowedTools", strings.Join(allowed, ",")}
+}
+
+// VisitorMCPFlags builds the Claude CLI MCP and tool flags for a visitor conversation: Persona's MCP server alone,
+// --strict-mcp-config, --tools "" (zero built-ins), and --allowedTools restricted to Persona MCP.
+func VisitorMCPFlags(bin string, env map[string]string, allowed string, legacyMCP bool) []string {
+	mcp, _ := json.Marshal(map[string]any{"mcpServers": compat.MCPRegistrationServers(map[string]any{"persona": map[string]any{
+		"command": bin, "args": []string{"mcp"}, "env": env,
+	}}, legacyMCP)})
+	return []string{"--mcp-config", string(mcp), "--strict-mcp-config", "--tools", "", "--allowedTools", allowed}
 }
 
 // VisitorHookAllowsTool reports whether a PreToolUse / PermissionRequest hook tool name belongs to Persona's MCP

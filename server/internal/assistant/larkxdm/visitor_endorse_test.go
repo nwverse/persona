@@ -1,20 +1,38 @@
 package larkxdm
 
 import (
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestEndorseNodeCall(t *testing.T) {
 	svc := &Service{}
-	isVisitor := func(id string) bool { return id == "vis-1" || id == "vis-agent" }
+	visitorOf := func(id string) string {
+		switch id {
+		case "vis-1", "vis-agent":
+			return "root-1"
+		case "unsure-1":
+			return Unsure
+		default:
+			return ""
+		}
+	}
+	supports := func() bool { return true }
 
 	t.Run("strips caller visitor on owner sends and starts", func(t *testing.T) {
 		p := map[string]any{"session_id": "owner-1", "visitor": true, "text": "hello"}
-		got := svc.EndorseNodeCall(assistantwire.DeviceSessionSend, p, "", isVisitor).(map[string]any)
-		if _, has := got["visitor"]; has {
-			t.Fatalf("owner send kept spoofed visitor: %+v", got)
+		got, err := svc.EndorseNodeCall(assistantwire.DeviceSessionSend, p, "", visitorOf, supports)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		m := got.(map[string]any)
+		if _, has := m["visitor"]; has {
+			t.Fatalf("owner send kept spoofed visitor: %+v", m)
 		}
 	})
 
@@ -23,10 +41,43 @@ func TestEndorseNodeCall(t *testing.T) {
 			SessionID string `json:"session_id"`
 			Launcher  string `json:"launcher"`
 		}
-		got := svc.EndorseNodeCall("session.start", typedStart{SessionID: "new-1", Launcher: "claude"}, "root-1", isVisitor)
+		got, err := svc.EndorseNodeCall("session.start", typedStart{SessionID: "new-1", Launcher: "claude"}, "root-1", visitorOf, supports)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
 		m, ok := got.(map[string]any)
 		if !ok || m["visitor"] != true || m["session_id"] != "new-1" {
 			t.Fatalf("kept start = %#v, want visitor=true map", got)
+		}
+	})
+
+	t.Run("refuses retryably on Unsure or startedFrom without marking visitor", func(t *testing.T) {
+		p := map[string]any{"session_id": "unsure-1", "text": "owner msg"}
+		got, err := svc.EndorseNodeCall(assistantwire.DeviceSessionSend, p, "", visitorOf, supports)
+		if !errors.Is(err, ErrOwnershipUnavailable) {
+			t.Fatalf("Unsure err = %v, want ErrOwnershipUnavailable", err)
+		}
+		if m, ok := got.(map[string]any); ok && m["visitor"] != nil {
+			t.Fatalf("Unsure send unexpectedly carried visitor: %+v", m)
+		}
+		p2 := map[string]any{"session_id": "new-2", "launcher": "claude"}
+		if _, err := svc.EndorseNodeCall("session.start", p2, startedFrom+"owner-main", visitorOf, supports); !errors.Is(err, ErrOwnershipUnavailable) {
+			t.Fatalf("startedFrom err = %v, want ErrOwnershipUnavailable", err)
+		}
+		if err := EndorseSendParams(map[string]any{"text": "hi"}, Unsure); !errors.Is(err, ErrOwnershipUnavailable) {
+			t.Fatalf("EndorseSendParams(Unsure) = %v, want ErrOwnershipUnavailable", err)
+		}
+		if err := EndorseAgentResume(map[string]any{"resume_session_id": "unsure-1"}, "unsure-1", visitorOf); !errors.Is(err, ErrOwnershipUnavailable) {
+			t.Fatalf("EndorseAgentResume(Unsure) = %v, want ErrOwnershipUnavailable", err)
+		}
+	})
+
+	t.Run("refuses visitor on node without VisitorIsolation with clear update message", func(t *testing.T) {
+		p := map[string]any{"session_id": "vis-1", "text": "hi"}
+		_, err := svc.EndorseNodeCall(assistantwire.DeviceSessionSend, p, "", visitorOf, func() bool { return false })
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != proto.CodeNodeOutdated || !strings.Contains(re.Message, "needs an update to run visitor sessions") {
+			t.Fatalf("old-node refusal = %v, want node_outdated update message", err)
 		}
 	})
 
@@ -44,8 +95,12 @@ func TestEndorseNodeCall(t *testing.T) {
 			{"session.a2a.wake", map[string]any{"session_id": "vis-agent"}},
 		}
 		for _, tc := range cases {
-			got := svc.EndorseNodeCall(tc.method, tc.params, "", isVisitor).(map[string]any)
-			if got["visitor"] != true {
+			got, err := svc.EndorseNodeCall(tc.method, tc.params, "", visitorOf, supports)
+			if err != nil {
+				t.Errorf("%s(%+v) err = %v", tc.method, tc.params, err)
+				continue
+			}
+			if got.(map[string]any)["visitor"] != true {
 				t.Errorf("%s(%+v) missing visitor=true: %+v", tc.method, tc.params, got)
 			}
 		}
@@ -53,8 +108,11 @@ func TestEndorseNodeCall(t *testing.T) {
 
 	t.Run("leaves narrow guest starts untouched", func(t *testing.T) {
 		p := map[string]any{"new_session_id": "vis-1", "guest": map[string]any{"tools": []string{ReplyTool}, "kind": GuestKind}}
-		got := svc.EndorseNodeCall(assistantwire.DeviceAssistantSend, p, "root-1", isVisitor).(map[string]any)
-		if _, has := got["visitor"]; has {
+		got, err := svc.EndorseNodeCall(assistantwire.DeviceAssistantSend, p, "root-1", visitorOf, supports)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if _, has := got.(map[string]any)["visitor"]; has {
 			t.Fatalf("narrow guest start unexpectedly got visitor mark: %+v", got)
 		}
 	})

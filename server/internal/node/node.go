@@ -1209,9 +1209,12 @@ func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelE
 			return "", modelExecution{}, errors.New("manager origin attestation unavailable; lost tasks kept for retry")
 		}
 		execution.IsMain = n.startsAsMain(id, st.IsMain, execution, answered)
-		execution.Origin, execution.OriginKnown, execution.Visitor = st.Origin, true, execution.Visitor || st.Visitor
+		execution.Origin, execution.OriginKnown, execution.Visitor = st.Origin, true, st.Visitor
 	} else if !execution.IsMain {
 		n.forgetWriteLaunchKept(id) // the manager's word that it is not the main conversation
+	}
+	if execution.Visitor && !n.isVisitorSession(id) {
+		return "", modelExecution{}, nodekit.ErrVisitorMismatch
 	}
 	if n.isVisitorSession(id) {
 		execution.Visitor = true
@@ -2919,24 +2922,26 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, err
 			}
 		}
-		visitor := p.Visitor || n.isVisitorSession(p.ResumeSessionID) || n.isVisitorSession(p.SessionID)
+		if p.Visitor {
+			if p.ResumeSessionID != "" && !n.isVisitorSession(p.ResumeSessionID) {
+				return nil, nodekit.ErrVisitorMismatch
+			}
+			if p.ResumeSessionID == "" && p.SessionID != "" {
+				if existing, ok := n.state.get(p.SessionID); ok && !existing.Visitor {
+					return nil, nodekit.ErrVisitorMismatch
+				}
+			}
+		}
+		visitor := (p.ResumeSessionID == "" && p.Visitor) || n.isVisitorSession(p.ResumeSessionID) || n.isVisitorSession(p.SessionID)
 		if visitor {
-			if work.runtime != nil || isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher) ||
-				proto.IsExternalLauncher(p.Launcher) || p.InPane != "" || p.SecretTicket != "" ||
-				n.willRouteCursorACPStart(ctx, p.Host, p.InPane, p.ResumeSessionID, p.Launcher, p.AgentType) {
-				return nil, nodekit.ErrVisitorAgent
-			}
-			if _, onEngine := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]; onEngine {
-				return nil, nodekit.ErrVisitorAgent
-			}
-			if h, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher); h != nil {
-				return nil, nodekit.ErrVisitorAgent
-			}
-			if n.startAgentType(p.Launcher, p.AgentType) != "claude" {
-				return nil, nodekit.ErrVisitorAgent
-			}
-			if _, isCodex := n.codexLauncher(ctx, p.Launcher); isCodex {
-				return nil, nodekit.ErrVisitorAgent
+			_, onEngine := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]
+			h, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher)
+			_, isCodex := n.codexLauncher(ctx, p.Launcher)
+			if err := nodekit.VisitorStartReject(work.runtime != nil, isDesktopLauncher(p.Launcher), isCodexAppLauncher(p.Launcher),
+				proto.IsExternalLauncher(p.Launcher), p.InPane != "", p.SecretTicket != "",
+				n.willRouteCursorACPStart(ctx, p.Host, p.InPane, p.ResumeSessionID, p.Launcher, p.AgentType),
+				onEngine, h != nil, n.startAgentType(p.Launcher, p.AgentType) != "claude", isCodex); err != nil {
+				return nil, err
 			}
 			p.PermissionMode, p.PlanThen = proto.ModeDefault, ""
 		}
@@ -3255,7 +3260,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if err := n.awaitStateLoaded(ctx); err != nil {
 				return nil, err
 			}
-			n.state.update(p.SessionID, func(st *sessionState) bool { st.Visitor = true; return true })
+			if !n.isVisitorSession(p.SessionID) {
+				return nil, nodekit.ErrVisitorMismatch
+			}
 		}
 		return ok(n.assistantCompact(i18n.With(ctx, i18n.Lang(p.Lang)), p.SessionID, p.OnlyRunning, p.CompactOrigin))
 	case "assistant.handoff": // what a new main conversation is told about the old one
@@ -3358,8 +3365,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				if p.ModelSource.Role == "" {
 					isAssistant, assistantCwd = n.assistantSessionRoute(p.SessionID, nil)
 				}
-				if p.Visitor {
-					n.state.update(p.SessionID, func(st *sessionState) bool { st.Visitor = true; return true })
+				if p.Visitor && !n.isVisitorSession(p.SessionID) {
+					return nodekit.ErrVisitorMismatch
 				}
 				if isAssistant {
 					if clearTaint {
@@ -3376,14 +3383,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					return err
 				}
 				if p.Visitor || n.isVisitorSession(p.SessionID) {
-					if _, _, rt := n.runtimes.belongs(p.SessionID); rt {
-						return nodekit.ErrVisitorAgent
-					}
-					if a, ok := n.agent(p.SessionID); ok && a.Agent != "" && a.Agent != "claude" {
-						return nodekit.ErrVisitorAgent
-					}
-					if n.codexPath(p.SessionID) != "" || n.externalCodex(p.SessionID) {
-						return nodekit.ErrVisitorAgent
+					_, _, rt := n.runtimes.belongs(p.SessionID)
+					a, live := n.agent(p.SessionID)
+					if err := nodekit.VisitorStartReject(rt, live && a.Agent != "" && a.Agent != "claude", n.codexPath(p.SessionID) != "", n.externalCodex(p.SessionID)); err != nil {
+						return err
 					}
 				}
 				if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.SessionID, ""); isGuest {

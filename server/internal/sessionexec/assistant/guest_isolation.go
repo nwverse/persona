@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"path/filepath"
+	"strings"
 )
 
 // ClaudeMdExcludeFiles returns the CLAUDE.md/AGENTS.md/rules paths that must
@@ -112,4 +113,130 @@ func MergeGuestEnv(dst, src map[string]string) map[string]string {
 		dst[name] = value
 	}
 	return dst
+}
+
+// IsInsideOwnerAssistantDir reports whether cwd is equal to or nested inside one of the node's owner assistant or
+// space directories (never matching guest or guest-meeting directories).
+func IsInsideOwnerAssistantDir(cwd string, personaDirs []string, healthSpace string, resolver PathResolver) bool {
+	if cwd == "" {
+		return false
+	}
+	candidates := GuestPathCandidates(cwd, resolver)
+	for _, rawRoot := range personaDirs {
+		if rawRoot == "" {
+			continue
+		}
+		for _, root := range GuestPathCandidates(rawRoot, resolver) {
+			foldRoot := FoldGuestPath(root)
+			for _, cand := range candidates {
+				relPath, err := filepath.Rel(foldRoot, FoldGuestPath(cand))
+				if err != nil || relPath == "." || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+					continue
+				}
+				first, _, _ := strings.Cut(relPath, string(filepath.Separator))
+				if GuestPathFold() {
+					first = strings.ToLower(first)
+				}
+				if first == "assistant" || strings.HasPrefix(first, "assistant-m-") ||
+					first == healthSpace || strings.HasPrefix(first, healthSpace+"-m-") ||
+					first == "tracks" || strings.HasPrefix(first, "tracks-m-") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// IsOwnerAssistantOrSpacePath reports whether cwd (or any of its ancestors, before or after symlink/case resolution)
+// is an owner assistant directory, multi-manager assistant directory, or space/track directory.
+func IsOwnerAssistantOrSpacePath(cwd string, trackDirs []string, personaDirs []string, healthSpace string, isAssistantOrSpace func(string) bool, realPath func(string) string, resolver PathResolver) bool {
+	if cwd == "" {
+		return false
+	}
+	candidates := GuestPathCandidates(cwd, resolver)
+	for _, cand := range candidates {
+		for dir := cand; ; {
+			if isAssistantOrSpace(dir) || IsOwnerStateDirCaseFolded(dir) {
+				return true
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+		for _, td := range trackDirs {
+			if PathEqualOrUnder(cand, td) {
+				return true
+			}
+			if realPath != nil {
+				if rtd := realPath(td); rtd != "" && PathEqualOrUnder(cand, rtd) {
+					return true
+				}
+			}
+		}
+		if IsInsideOwnerAssistantDir(cand, personaDirs, healthSpace, resolver) {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateGuestRuntimePolicy checks whether a guest runtime launch carries valid tools, kind, and non-owner cwd.
+func ValidateGuestRuntimePolicy(isRoom bool, kind string, tools []string, cwd string, isOwnerPath func(string) bool) bool {
+	cwd = strings.TrimSpace(cwd)
+	kind = strings.TrimSpace(kind)
+	if CheckGuestToolsForKind(kind, tools) != nil || (isRoom && kind != GuestMeeting) || (kind != "" && !GuestToolNamePattern.MatchString(kind)) ||
+		cwd == "" || !filepath.IsAbs(cwd) || isOwnerPath(cwd) {
+		return false
+	}
+	return true
+}
+
+// GuestDirMemo caches guest-directory checks by working directory and split root spellings per list pass.
+type GuestDirMemo struct {
+	seen  map[guestDirKey]bool
+	roots map[string][][]string
+}
+
+type guestDirKey struct{ name, cwd string }
+
+// Match runs the full guest-directory check only when cwd could be under a guest root, with links resolved.
+func (m *GuestDirMemo) Match(name, cwd string, bases []string, resolver PathResolver, nodePath func(string) string, check func(string, []string) bool) bool {
+	if cwd == "" {
+		return false
+	}
+	key := guestDirKey{name, cwd}
+	if m != nil {
+		if v, ok := m.seen[key]; ok {
+			return v
+		}
+	}
+	var roots [][]string
+	var ok bool
+	if m != nil && m.roots != nil {
+		roots, ok = m.roots[name]
+	}
+	if !ok {
+		for _, r := range GuestRootSpellings(bases, name, resolver) {
+			roots = append(roots, SplitGuestPath(r))
+		}
+		if m != nil {
+			if m.roots == nil {
+				m.roots = map[string][][]string{}
+			}
+			m.roots[name] = roots
+		}
+	}
+	clean := filepath.Clean(nodePath(cwd))
+	cands := [][]string{SplitGuestPath(clean), SplitGuestPath(resolver.RealPath(clean))}
+	v := AnyFoldPrefix(cands, roots) && check(cwd, bases)
+	if m != nil {
+		if m.seen == nil {
+			m.seen = map[guestDirKey]bool{}
+		}
+		m.seen[key] = v
+	}
+	return v
 }

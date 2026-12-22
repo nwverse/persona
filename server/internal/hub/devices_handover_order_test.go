@@ -73,15 +73,10 @@ func (b *blockingBusIdents) BusIdentities(ctx context.Context) ([]db.BusIdentity
 }
 
 func configHasMachine(cfg devicewire.Config, machineID string) bool {
-	for _, raw := range cfg.Machines {
-		var m struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal(raw, &m) == nil && m.ID == machineID {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(cfg.Machines, func(raw json.RawMessage) bool {
+		var m struct{ ID string }
+		return json.Unmarshal(raw, &m) == nil && m.ID == machineID
+	})
 }
 
 func sentConfigOf(t *testing.T, h *Hub, id string) devicewire.Config {

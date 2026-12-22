@@ -879,7 +879,17 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 		}
 	}
-	visitor := guest == nil && (requested.Visitor || st.Visitor || n.isVisitorSession(id))
+	if guest == nil && requested.Visitor {
+		if resume && !st.Visitor && !n.isVisitorSession(id) {
+			return "", nodekit.ErrVisitorMismatch
+		}
+		if !resume && newIDFrom(ctx) != "" {
+			if existing, ok := n.state.get(newIDFrom(ctx)); ok && !existing.Visitor {
+				return "", nodekit.ErrVisitorMismatch
+			}
+		}
+	}
+	visitor := guest == nil && ((!resume && requested.Visitor) || st.Visitor || n.isVisitorSession(id))
 	if guest != nil && mode != "" && mode != proto.ModeDefault {
 		// Guests (both Claude and runtime) never escalate permission mode or inherit persisted/cached non-default modes.
 		mode = ""

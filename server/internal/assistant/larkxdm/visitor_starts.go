@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -476,12 +477,30 @@ func (*Service) StartRequest(params any, start bool) map[string]any {
 	return map[bool]map[string]any{true: p}[err == nil]
 }
 
+// ErrOwnershipUnavailable is returned when visitor-tree ownership cannot be verified (larkxdm.Unsure); callers
+// should retry rather than marking an owner session as a visitor or running a visitor session unrestricted.
+var ErrOwnershipUnavailable = &rpc.Error{
+	Code:    "visitor_ownership_unavailable",
+	Message: "session ownership could not be verified right now; please retry shortly",
+	Data:    json.RawMessage(`{"retryable":true}`),
+}
+
+// ErrNodeNeedsVisitorUpdate is returned when a visitor-tree start or send targets a computer whose Persona build
+// does not announce visitor_isolation_v1.
+var ErrNodeNeedsVisitorUpdate = &rpc.Error{
+	Code:    proto.CodeNodeOutdated,
+	Message: "This computer's Persona needs an update to run visitor sessions.",
+}
+
 // EndorseNodeCall strips any caller-supplied visitor mark and attaches "visitor": true on every node start, send,
-// resume, compact, or content-check RPC that belongs to a private-DM visitor's tree (kept != "" on a new start, or
-// isVisitor on an existing session). Narrow guest conversations keep their own guest params and are left untouched.
-func (s *Service) EndorseNodeCall(method string, params any, kept string, isVisitor func(id string) bool) any {
+// resume, compact, or content-check RPC that is confirmed to belong to a private-DM visitor's tree (confirmed root
+// non-empty and not Unsure). If ownership cannot be verified (Unsure or a KeepStart kept only under startedFrom),
+// it refuses retryably with ErrOwnershipUnavailable rather than permanently marking an owner session as a visitor.
+// If the target computer does not support visitor isolation, it refuses with ErrNodeNeedsVisitorUpdate.
+// Narrow guest conversations keep their own guest params and are left untouched.
+func (s *Service) EndorseNodeCall(method string, params any, kept string, visitorOf func(id string) string, supportsVisitor func() bool) (any, error) {
 	if params == nil {
-		return nil
+		return nil, nil
 	}
 	switch method {
 	case "session.start", "session.start.work",
@@ -491,7 +510,7 @@ func (s *Service) EndorseNodeCall(method string, params any, kept string, isVisi
 		assistantwire.DeviceSessionSend, assistantwire.DeviceSessionSendOnce,
 		proto.MethodSessionSendUnseen, "session.a2a.send", "session.a2a.wake":
 	default:
-		return params
+		return params, nil
 	}
 	p, isMap := params.(map[string]any)
 	if isMap {
@@ -502,41 +521,117 @@ func (s *Service) EndorseNodeCall(method string, params any, kept string, isVisi
 		check = s.StartRequest(params, true)
 	}
 	if check == nil || check["guest"] != nil {
-		return params
+		return params, nil
 	}
-	visitor := kept != ""
-	if !visitor && isVisitor != nil {
+	visitor := false
+	if kept != "" {
+		if kept == Unsure || strings.HasPrefix(kept, startedFrom) {
+			return params, ErrOwnershipUnavailable
+		}
+		visitor = true
+	} else if visitorOf != nil {
 		for _, key := range [3]string{"session_id", "resume_session_id", "new_session_id"} {
-			if id, _ := check[key].(string); id != "" && isVisitor(id) {
-				visitor = true
-				break
+			if id, _ := check[key].(string); id != "" {
+				root := visitorOf(id)
+				if root == Unsure {
+					return params, ErrOwnershipUnavailable
+				}
+				if root != "" {
+					visitor = true
+					break
+				}
 			}
 		}
 	}
 	if !visitor {
-		return params
+		return params, nil
+	}
+	if supportsVisitor != nil && !supportsVisitor() {
+		return params, ErrNodeNeedsVisitorUpdate
 	}
 	check["visitor"] = true
-	return check
+	return check, nil
 }
 
-// EndorseSendParams strips any caller-supplied visitor mark and attaches "visitor": true (dropping agy_mode) when
-// visitor is true.
-func EndorseSendParams(params map[string]any, visitor bool) {
+// EndorseSendParams strips any caller-supplied visitor mark and attaches "visitor": true (dropping agy_mode) only
+// when root is a confirmed visitor tree (non-empty and not Unsure). On Unsure it returns ErrOwnershipUnavailable.
+func EndorseSendParams(params map[string]any, root string) error {
 	delete(params, "visitor")
-	if visitor {
+	if root == Unsure {
+		return ErrOwnershipUnavailable
+	}
+	if root != "" {
 		params["visitor"] = true
 		delete(params, "agy_mode")
 	}
+	return nil
 }
 
-// EndorseAgentResume strips any caller-supplied visitor mark on agents.start_params and attaches "visitor": true when
-// resuming a visitor-tree session.
-func EndorseAgentResume(params map[string]any, resume string, isVisitor func(string) bool) {
+// EndorseAgentResume strips any caller-supplied visitor mark on agents.start_params and attaches "visitor": true
+// only when resuming a confirmed visitor-tree session. On Unsure it returns ErrOwnershipUnavailable.
+func EndorseAgentResume(params map[string]any, resume string, visitorOf func(string) string) error {
 	delete(params, "visitor")
-	if resume != "" && isVisitor != nil && isVisitor(resume) {
-		params["visitor"] = true
+	if resume != "" && visitorOf != nil {
+		root := visitorOf(resume)
+		if root == Unsure {
+			return ErrOwnershipUnavailable
+		}
+		if root != "" {
+			params["visitor"] = true
+		}
 	}
+	return nil
+}
+
+// ValidateGuestTools validates guest.tools: one to maxTools trimmed non-empty unique names, each passing allowed.
+func ValidateGuestTools(tools []string, maxTools int, allowed func(name string) bool) error {
+	if len(tools) == 0 || len(tools) > maxTools {
+		return fmt.Errorf("guest.tools: 1 to %d connector tools", maxTools)
+	}
+	seen := map[string]bool{}
+	for i, name := range tools {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			return fmt.Errorf("guest.tools[%d]: empty or repeated", i)
+		}
+		seen[name] = true
+		if !allowed(name) {
+			return fmt.Errorf("guest.tools[%d]: %q is not a connector's tool", i, name)
+		}
+		tools[i] = name
+	}
+	return nil
+}
+
+// RunStartGuest executes the private-DM visitor start sequence (full session or narrow guest with pre-registration,
+// rollback on start error, and session-ID verification).
+func RunStartGuest(fullSession bool, tools []string, startFull func() (string, error), register func([]string) error, startNarrow func([]string) (string, error), drop func(), expectID string) (string, error) {
+	if fullSession {
+		return startFull()
+	}
+	if len(tools) == 0 {
+		tools = []string{ReplyTool}
+	}
+	if err := register(tools); err != nil {
+		return "", err
+	}
+	sid, err := startNarrow(tools)
+	if err != nil {
+		drop()
+		return "", err
+	}
+	if sid != expectID {
+		return "", errors.New("guest session id changed")
+	}
+	return sid, nil
+}
+
+// SessionReusableCheck evaluates whether a visitor session may be reused given archive, deletion, and live state.
+func SessionReusableCheck(archivedDirect, archivedEff, deleted bool, liveErr, missing, present, sessArchived, sessDeleted bool) bool {
+	if archivedDirect || archivedEff || deleted {
+		return false
+	}
+	return SessionLiveReusable(liveErr, missing, present, sessArchived, sessDeleted)
 }
 
 // refused is a start this book does not let be made: the request's fault, not its launcher's (startfailure counts a

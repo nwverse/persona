@@ -62,6 +62,8 @@ func (s *Service) visitorTodo(ctx context.Context, id any) string {
 	return cmp.Or(requestrole.Visitor(ctx), s.visitor(ctx, "", t.Origin))
 }
 
+// outwardOrigin says whether o is the origin of a conversation that writes to other people: the Inbox's, Lark /agent's,
+// an extension's or a meeting's (a channel's is the user's own private chat), or one an extension opened.
 func outwardOrigin(o *convOrigin) bool {
 	return o != nil && (slices.Contains([]string{OriginInbox, OriginLarkAgent, OriginExtension, OriginMeeting}, o.Origin) || o.Ext != "")
 }
@@ -83,5 +85,8 @@ var withOutwardReader, isOutwardReader = requestrole.WithOutward, requestrole.Ou
 
 // outwardText is text as a tool gives it to the conversation: without the private parts of profiles when outward.
 func outwardText(outward bool, text string) string {
-	return map[bool]string{false: text, true: kb.WithoutPrivateProfile(text)}[outward]
+	if !outward {
+		return text
+	}
+	return kb.WithoutPrivateProfile(text)
 }

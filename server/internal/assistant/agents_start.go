@@ -58,7 +58,9 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 	params := p.Params
 	delete(params, "external")
 	resume, _ := params["resume_session_id"].(string)
-	larkxdm.EndorseAgentResume(params, resume, func(id string) bool { return !s.isGuest(ctx, p.MachineID, id) && s.visitor(ctx, p.MachineID, id) != "" })
+	if err := larkxdm.EndorseAgentResume(params, resume, func(id string) string { return s.visitorOfNonGuest(ctx, p.MachineID, id) }); err != nil {
+		return nil, err
+	}
 	if resume == "" {
 		if err := s.models().ProjectStartSpec(ctx, p.MachineID, params); err != nil {
 			return nil, badRequest(err, s.appLang(ctx, p.Lang))

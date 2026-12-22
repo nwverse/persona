@@ -345,7 +345,7 @@ func (m *Machine) call(ctx context.Context, method string, params any, out any) 
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(m.hub.contextLang(ctx), "assistant-tasks.start_replay_requires_update")}
 	}
 	if (info.Protocol == 0 || !slices.Contains(info.Capabilities, nodeproto.VisitorIsolation)) && proto.ParamsHasVisitor(params) {
-		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(m.hub.contextLang(ctx), "rpc-errors.node_outdated")}
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: "This computer's Persona needs an update to run visitor sessions."}
 	}
 	select {
 	case <-p.Done(): // closed, a new connection on its way: nothing was sent

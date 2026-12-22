@@ -837,3 +837,64 @@ func TestVisitorHookDeniesBuiltinAndThirdPartyTools(t *testing.T) {
 		t.Errorf("owner parity broken: PreToolUse(Read) denied: %s", ownerPre)
 	}
 }
+
+// ADV-3: a transient visitor=true send or resume for an existing unmarked owner session is refused
+// rather than converting the owner session into a permanent visitor session.
+func TestVisitorTransientSendDoesNotMarkOwnerSession(t *testing.T) {
+	h := newVisitorNodeHarness(t, "", nil)
+	const own = "a3a3a3a3-0000-4000-8000-000000000001"
+	if _, err := h.call("session.start", map[string]any{
+		"session_id": own, "cwd": h.cwd, "launcher": "claude", "prompt": "owner work",
+	}); err != nil {
+		t.Fatalf("owner session.start: %v", err)
+	}
+	hookSock := filepath.Join(h.sockDir, "n.sock")
+	callReadHook := func(har *visitorNodeHarness) string {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{
+			"session_id":      own,
+			"hook_event_name": "PreToolUse",
+			"tool_name":       "Read",
+			"tool_input":      map[string]any{"file_path": "/etc/hosts"},
+			"cwd":             har.cwd,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out, err := nodeclient.DialAt(ctx, filepath.Join(har.sockDir, "n.sock"), nodeclient.Request{Kind: "hook", Input: raw})
+		if err != nil {
+			t.Fatalf("DialAt(Read): %v", err)
+		}
+		return string(out)
+	}
+	_ = hookSock
+	if out := callReadHook(h); strings.Contains(out, `"deny"`) {
+		t.Fatalf("owner Read denied before transient visitor send: %s", out)
+	}
+	if _, err := h.call("session.send", map[string]any{"session_id": own, "text": "continue", "visitor": true}); err == nil {
+		t.Fatal("visitor=true session.send to existing owner session succeeded, want refusal")
+	}
+	if _, err := h.call("session.start", map[string]any{"resume_session_id": own, "cwd": h.cwd, "launcher": "claude", "visitor": true}); err == nil {
+		t.Fatal("visitor=true resume of existing owner session succeeded, want refusal")
+	}
+	if out := callReadHook(h); strings.Contains(out, `"deny"`) {
+		t.Fatalf("owner Read denied after rejected visitor=true send: %s", out)
+	}
+	h.mu.Lock()
+	snap := map[string]json.RawMessage{}
+	for k, v := range h.savedStates {
+		snap[k] = append(json.RawMessage(nil), v...)
+	}
+	h.mu.Unlock()
+	if strings.Contains(string(snap[own]), `"visitor":true`) {
+		t.Fatalf("owner session state persisted visitor=true: %s", snap[own])
+	}
+	home := h.home
+	h.close()
+	h2 := newVisitorNodeHarness(t, home, snap)
+	if _, err := h2.call("session.start", map[string]any{"resume_session_id": own, "cwd": h2.cwd, "launcher": "claude", "prompt": "resume"}); err != nil {
+		t.Fatalf("owner resume after restart failed: %v", err)
+	}
+	if cmd := h2.herdr.lastTypedCommand(); strings.Contains(cmd, "--tools ''") {
+		t.Fatalf("owner resume after restart ran without built-in tools:\n%s", cmd)
+	}
+}

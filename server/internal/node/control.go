@@ -119,7 +119,10 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, err
 		}
 	}
-	visitor := execution.Visitor || n.isVisitorSession(resume) || n.isVisitorSession(newID)
+	if execution.Visitor && resume != "" && !n.isVisitorSession(resume) {
+		return nil, nodekit.ErrVisitorMismatch
+	}
+	visitor := (resume == "" && execution.Visitor) || n.isVisitorSession(resume) || n.isVisitorSession(newID)
 	if visitor {
 		if kind != "claude" || workAgentKind(launcher, kind) != "" || execution.SecretTicket != "" || execution.InPane != "" {
 			return nil, nodekit.ErrVisitorAgent

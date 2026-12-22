@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -211,8 +212,8 @@ func TestVisitorRefusedOnNodeWithoutVisitorIsolationCapability(t *testing.T) {
 	w.hub.vmu.Lock()
 	afterStarts := len(w.hub.starts)
 	w.hub.vmu.Unlock()
-	if !refused || afterStarts != beforeStarts {
-		t.Fatalf("visitor agent_start on node without %s must be refused with 0 starts: refused=%v starts=%d->%d out=%s",
+	if !refused || afterStarts != beforeStarts || !strings.Contains(out, "needs an update to run visitor sessions") {
+		t.Fatalf("visitor agent_start on node without %s must be refused with update guidance and 0 starts: refused=%v starts=%d->%d out=%s",
 			nodeproto.VisitorIsolation, refused, beforeStarts, afterStarts, out)
 	}
 
@@ -275,4 +276,32 @@ func TestVisitorRefusedOnNodeWithoutVisitorIsolationCapability(t *testing.T) {
 		t.Fatalf("AgentStartPlan visitor JSON round-trip failed: err=%v dec=%+v", err, dec)
 	}
 	_ = proto.StatusIdle
+}
+
+// ADV-8: while assistant.origins is unreadable, VisitorOf answers larkxdm.Unsure; the manager must
+// refuse retryably and never vouch visitor=true onto the owner's main conversation or owner's Agent.
+func TestVisitorUnsureDoesNotMarkOwnerSessions(t *testing.T) {
+	w := newVisitorWorld(t)
+	w.restart(&platformtest.FailingSettings{DB: w.db, Unreadable: []string{"assistant.origins"}})
+
+	p, err := w.s.SendParams(context.Background(), assistant.SendParams{
+		MachineID: "server", SessionID: "owner-main", Params: map[string]any{"text": "hi"},
+	})
+	if err == nil {
+		t.Fatalf("SendParams(owner-main) while origins unreadable unexpectedly succeeded: %+v", p)
+	}
+	if p != nil && p["visitor"] == true {
+		t.Fatalf("SendParams(owner-main) while origins unreadable vouched visitor=true: %+v", p)
+	}
+
+	r, err := w.s.AgentStartParams(context.Background(), assistant.AgentStartParams{
+		MachineID: "server",
+		Params:    map[string]any{"resume_session_id": w.ownAgent, "launcher": "claude"},
+	})
+	if err == nil {
+		t.Fatalf("AgentStartParams(resume owner Agent %s) while origins unreadable unexpectedly succeeded: %+v", w.ownAgent, r)
+	}
+	if r != nil && r["visitor"] == true {
+		t.Fatalf("AgentStartParams(resume owner Agent %s) while origins unreadable vouched visitor=true: %+v", w.ownAgent, r)
+	}
 }

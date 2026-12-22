@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -167,11 +168,54 @@ func assistantStartupRefusal(err error) error {
 	return host.Mark(refusal(assistantwire.CodeAssistantStartFailed, err.Error(), data), err)
 }
 
+// zshNotFound and bashNotFound find the command a shell could not find: zsh's "zsh:1: command not found: x", bash's
+// "bash: x: command not found" (also "bash: line 1: x: command not found").
+var (
+	zshNotFound  = lazyre.New(`command not found: (\S+)`)
+	bashNotFound = lazyre.New(`([^\s:]+): command not found`)
+)
+
+// missingFrom is what the start of launcher was missing by the lines it printed: proto.CodeClaudeMissing,
+// proto.CodeLauncherMissing, or "" when that is not what failed. Only a missing "claude" or a missing launcher
+// itself is coded, the last such line winning: the launcher runs under `zsh -ic`, so ~/.zshrc often prints
+// "command not found" for other commands (compdef, nvm…) that have nothing to do with the failure. notFound: it
+// exited as a missing command does (status 127); without a line naming the command, that alone codes it, unless a
+// line names some other missing command (then which one failed is not plain).
 func missingFrom(launcher string, lines []string, notFound bool) string {
-	return nodekit.MissingFrom(launcher, lines, notFound, func(l string) (string, bool) {
-		m, ok := parseShellMiss(l)
-		return m.Word, ok
-	})
+	for _, l := range lines {
+		if strings.Contains(l, "claude not found in PATH") { // claudeExecutable, from a managed launcher's personad launch
+			return proto.CodeClaudeMissing
+		}
+	}
+	code, other := "", false
+	for _, l := range lines {
+		word := ""
+		if m, ok := parseShellMiss(l); ok { // any shell's whole line (shellmiss.go): dash, ksh and fish too
+			word = m.Word
+		} else if m := zshNotFound.FindStringSubmatch(l); m != nil {
+			word = m[1]
+		} else if m := bashNotFound.FindStringSubmatch(l); m != nil {
+			word = m[1]
+		}
+		switch {
+		case word == "":
+		case filepath.Base(word) == "claude":
+			code = proto.CodeClaudeMissing
+		case launcher != "" && word == launcher:
+			code = proto.CodeLauncherMissing
+		default:
+			other = true
+		}
+	}
+	switch {
+	case code != "":
+		return code
+	case !notFound || other:
+		return ""
+	case launcher == "" || launcher == "claude":
+		return proto.CodeClaudeMissing
+	}
+	return proto.CodeLauncherMissing
 }
 
 // spawnAssistant starts the conversation's process for its launcher's agent: claude -p (spawnClaude) or codex
@@ -238,17 +282,15 @@ func (n *Node) claudeAssistantMCPAndToolsFor(id, cwd string, legacyMCP bool, too
 	return flags
 }
 
+// visitorMCPAndTools returns the isolated MCP and tool flags for a visitor-tree conversation: Persona's MCP server
+// alone with --strict-mcp-config, no built-in tools (--tools ""), and only Persona MCP tools allowed.
+func (n *Node) visitorMCPAndTools(id string, legacyMCP bool) []string {
+	return nodekit.VisitorMCPFlags(n.bin, assistantMCPEnv(id, n.dir), n.assistantTools(legacyMCP), legacyMCP)
+}
+
 // claudeAssistantMCPFlags: direct is a conversation under the direct prompt profile (direct_prompt.go): Claude Code's
 // whole built-in tool set in place of the assistant's list. A guest, a supervision round and an Inbox conversation keep
 // theirs; the MCP servers, permission and deny rules are the same.
-func (n *Node) visitorMCPAndTools(id string, legacyMCP bool) []string {
-	env := assistantMCPEnv(id, n.dir)
-	mcp, _ := json.Marshal(map[string]any{"mcpServers": compat.MCPRegistrationServers(map[string]any{"persona": map[string]any{
-		"command": n.bin, "args": []string{"mcp"}, "env": env,
-	}}, legacyMCP)})
-	return []string{"--mcp-config", string(mcp), "--strict-mcp-config", "--tools", "", "--allowedTools", n.assistantTools(legacyMCP)}
-}
-
 func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet string, inbox bool, mounts assistantwire.AssistantMCPMounts, direct bool) ([]string, bool) {
 	if isGuest, _, kind, guestTools, _ := n.guestSessionInfo(id, cwd); isGuest { // assistant_guest.go: nothing else of the below
 		st, _ := n.state.get(id)
@@ -316,7 +358,18 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 	return toolFlags, privateConfig
 }
 
-func claudeShellBuiltins(goos, tools string) string { return nodekit.ClaudeShellBuiltins(goos, tools) }
+func claudeShellBuiltins(goos, tools string) string {
+	if goos != "windows" {
+		return tools
+	}
+	names := strings.Split(tools, ",")
+	for i, name := range names {
+		if name == "Bash" {
+			names[i] = "PowerShell,Bash"
+		}
+	}
+	return strings.Join(names, ",")
+}
 
 // assistantCLICommand is the command that runs the conversation's claude on the CLI: an interactive shell so ~/.zshrc
 // defines the launcher function, "$@" passing our flags through; itself: Claude Code's executable past a `claude` alias

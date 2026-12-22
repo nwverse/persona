@@ -711,7 +711,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	}
 	if !nodeHas(info, nodeproto.VisitorIsolation) && proto.ParamsHasVisitor(params) {
 		// An older node does not recognize the visitor mark and would run the session with the owner's local tools and memory.
-		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "rpc-errors.node_outdated"), Data: json.RawMessage(`{"capability":"visitor_isolation_v1"}`)}
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: "This computer's Persona needs an update to run visitor sessions.", Data: json.RawMessage(`{"capability":"visitor_isolation_v1"}`)}
 	}
 	if info.Version != "" && info.EngineHosts == nil && devicewire.IsSessionStart(method) && proto.StartHost(params) != "" {
 		// An older node ignores host and would start in its engine instead (#2576): refused, nothing started.

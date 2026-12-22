@@ -15,8 +15,14 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Side chats, branches, clears, switches, and visitor-marked Agent messages: each checks node capabilities and asks
-// the manager via agents.forks; visitor Agent sends vouch visitor=true and refuse older nodes without VisitorIsolation.
+// A side chat goes to a node that opens them, with its question; a node too old for it, or one its manager has not
+// reported yet, never gets it (it would make a plain branch and drop the question). A plain branch is relayed whatever
+// the node, a side's promotion as a distinct operation (an old node refuses it). None is sent for a session its manager
+// says may not be carried into a new one (a private-DM visitor's, #33523), nor while no manager can be asked; an older
+// one is not asked. One it lets start (a branch, a side chat; also a cleared session, an agent run in a pane) is named
+// to it then (start), and reported to it under that name once the node answers (start_ended: the session made, if
+// any). A launcher switch's pick is only asked of; the message carrying it out (apply_switch) makes the other engine's
+// session, so it is named too, and reported only when refused (its answer names no session: under way meanwhile).
 func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 	newNode := proto.NodeInfo{Version: "t", Protocol: nodeproto.Version, Capabilities: []string{nodeproto.SessionSide, nodeproto.LauncherSwitch, nodeproto.VisitorIsolation}}
 	oldNode := proto.NodeInfo{Version: "t", Protocol: nodeproto.Version, Capabilities: []string{nodeproto.Sessions}}
@@ -49,6 +55,8 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 		{"message to visitor Agent, capable node", `{"text":"hi"}`, "", "no", newNode, 1, "sessions/box/s1/messages", "session.send"},
 		{"message to visitor Agent, older node", `{"text":"hi"}`, proto.CodeNodeOutdated, "no", oldNode, 0, "sessions/box/s1/messages", "session.send"},
 		{"message to owner Agent strips visitor", `{"text":"hi","visitor":true}`, "", "yes", newNode, 1, "sessions/box/s1/messages", "session.send"},
+		{"message to owner Agent when manager errors refuses retryably", `{"text":"owner follow-up"}`, "visitor_ownership_unavailable", "err", newNode, 0, "sessions/box/s1/messages", "session.send"},
+		{"message to owner Agent when manager unsure refuses retryably", `{"text":"owner follow-up"}`, "visitor_ownership_unavailable", "unsure", newNode, 0, "sessions/box/s1/messages", "session.send"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h, method, ended := newTestHub(t), cmp.Or(c.method, "session.fork"), make(chan json.RawMessage, 1)
@@ -67,9 +75,12 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 				busy := p["at_item_id"] == "busy" || p["text"] == "busy"
 				return map[string]any{"session_id": "side-1"}, map[bool]error{true: &rpc.Error{Code: "conversation_busy"}}[busy]
 			})
-			if forks := (assistantwire.AgentForksResult{Forks: c.manager == "yes"}); c.manager != "" {
+			if forks := (assistantwire.AgentForksResult{Forks: c.manager == "yes", Unsure: c.manager == "unsure"}); c.manager != "" {
 				peer, _ := testRPCPair(t, nil, func(_ context.Context, m string, raw json.RawMessage) (any, error) {
 					record(&asked, raw, m == assistantwire.MethodAgentForks)
+					if c.manager == "err" && m == assistantwire.MethodAgentForks {
+						return nil, &rpc.Error{Code: "internal", Message: "store briefly unreadable"}
+					}
 					return forks, nil
 				}, func(_ string, raw json.RawMessage) { ended <- raw })
 				h.bus.current = map[string]*busConn{assistantwire.AssistantID: {peer: peer, presence: busPresence{ID: assistantwire.AssistantID,
@@ -80,7 +91,11 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 			m.info = c.info
 			m.mu.Unlock()
 			code, body := call(t, h.routes(), "POST", "/api/v1/"+cmp.Or(c.route, "sessions/box/s1/fork"), h.cfg.Token, c.body)
-			if want := map[bool]int{true: 200, false: 409}[c.code == ""]; code != want || c.code != "" && body["code"] != c.code {
+			want := map[bool]int{true: 200, false: 409}[c.code == ""]
+			if c.code == "visitor_ownership_unavailable" {
+				want = 503
+			}
+			if code != want || c.code != "" && body["code"] != c.code {
 				t.Fatalf("code %d %v, want %d %s: %s", code, body["code"], want, c.code, body)
 			}
 			mu.Lock()

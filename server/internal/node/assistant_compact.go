@@ -194,7 +194,10 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		// spawnAssistant refuses one whose launcher runs another agent by now.
 		execution := modelExecution{Source: st.ModelSource, Model: st.Model, Effort: st.ModelEffort, UseEffort: st.ModelFingerprint != "", Fingerprint: st.ModelFingerprint, IsMain: st.IsMain, MainCompactWindow: st.MainCompactWindow, ConfigDir: st.ConfigDir, SupervisionInstructions: st.SupervisionInstructions, SupervisionRole: st.SupervisionRole, StyleInstructions: st.StyleInstructions, Origin: st.Origin, OriginKnown: st.OriginKnown, Visitor: st.Visitor, FollowsSetting: st.FollowsSetting, PersistedModel: st.Model != "" && !isGuest && !st.Visitor}
 		resolved, current, answered := n.assistantModelDecision(ctx, id)
-		execution.Visitor = !isGuest && (execution.Visitor || current.Visitor || n.isVisitorSession(id))
+		if !isGuest && current.Visitor && !st.Visitor && !n.isVisitorSession(id) {
+			return nodekit.ErrVisitorMismatch
+		}
+		execution.Visitor = !isGuest && (st.Visitor || n.isVisitorSession(id))
 		execution.IsMain = n.startsAsMain(id, execution.IsMain, current, answered) && !execution.Visitor
 		if current.OriginKnown {
 			execution.Origin, execution.OriginKnown = current.Origin, true
