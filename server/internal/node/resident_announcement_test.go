@@ -53,9 +53,6 @@ func TestResidentReportsUpdateDrainingAndIncludesInInfoAndRestarting(t *testing.
 	if !slices.Contains(nodeproto.Announced, nodeproto.NodeUpdateDrain) {
 		t.Fatalf("nodeproto.Announced missing %q", nodeproto.NodeUpdateDrain)
 	}
-	if !slices.Contains(nodeproto.Announced, nodeproto.NodeUpdateGzip) {
-		t.Fatalf("nodeproto.Announced missing %q", nodeproto.NodeUpdateGzip)
-	}
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()

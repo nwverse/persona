@@ -84,9 +84,6 @@ func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && (os.Args[1] == "mcp" || os.Args[1] == "readonly-reports-mcp-test") {
 		os.Exit(runReadonlyReportsMCP())
 	}
-	if len(os.Args) == 2 && os.Args[1] == "mcp" && os.Getenv("PERSONA_HOME") != "" {
-		os.Exit(runReadonlyReportsMCP())
-	}
 	_, cleanupHome := isolateNodeTestHome()
 	code, done := nodeTestModes()
 	if !done {

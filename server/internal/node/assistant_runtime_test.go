@@ -22,10 +22,7 @@ import (
 )
 
 func TestRuntimeAssistantFirstMessageIsVerbatimWithoutAutomaticCommands(t *testing.T) {
-	// agy and dsh route through generic caps.assistant runtimes; cursor routes through
-	// the dedicated built-in cursor-acp bridge and is exercised by
-	// TestCursorACPAssistantFirstMessageIsVerbatimWithoutAutomaticCommands in cursoracp_assistant_test.go.
-	for _, engine := range []string{"agy", "dsh"} {
+	for _, engine := range []string{"agy", "dsh"} { // cursor routes through cursor-acp (see cursoracptest)
 		t.Run(engine, func(t *testing.T) {
 			n, hub := runtimeNode(t)
 			assistantHub(hub)

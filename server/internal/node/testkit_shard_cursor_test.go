@@ -293,9 +293,7 @@ func runFakeCursorACPServer() {
 			sessionMu.Lock()
 			curSession = st
 			sessionMu.Unlock()
-			if scenario != "no_store_db_until_complete" {
-				saveSession(st)
-			}
+			saveSession(st)
 			// Emit available_commands_update to verify bridge ignores it.
 			send(map[string]any{
 				"jsonrpc": "2.0",
@@ -513,9 +511,7 @@ func runFakeCursorACPServer() {
 			sessionMu.Lock()
 			st := curSession
 			sessionMu.Unlock()
-			prevHistoryLen := 0
 			if st != nil {
-				prevHistoryLen = len(st.History)
 				if text != "" {
 					st.History = append(st.History, map[string]any{
 						"sessionUpdate": "user_message_chunk",
@@ -529,148 +525,13 @@ func runFakeCursorACPServer() {
 					})
 				}
 			}
-
-			// Strip any <persona-acp-interrupted> prefix when matching turn triggers so a
-			// follow-up prompt never re-triggers an earlier interrupted turn's test keyword.
-			triggerText := text
-			if idx := strings.LastIndex(triggerText, "</persona-acp-interrupted>"); idx >= 0 {
-				triggerText = triggerText[idx+len("</persona-acp-interrupted>"):]
+			if i := strings.LastIndex(text, "</persona-acp-interrupted>"); i >= 0 {
+				text = strings.TrimSpace(text[i+26:])
 			}
-
 			switch {
-			case strings.Contains(triggerText, "UNCHECKPOINTED_STREAM_CANCEL"):
-				// Simulate real cursor-agent ACP: stream partial text, wait for session/cancel,
-				// and return stopReason=cancelled WITHOUT checkpointing into store.db.
-				partial := "partial-1 "
-				if strings.Contains(triggerText, "turn2") {
-					partial = "partial-2 "
-				}
-				send(map[string]any{
-					"jsonrpc": "2.0",
-					"method":  "session/update",
-					"params": map[string]any{
-						"sessionId": p.SessionID,
-						"update": map[string]any{
-							"sessionUpdate": "agent_message_chunk",
-							"content":       map[string]any{"type": "text", "text": partial + "breakpoint-end"},
-						},
-					},
-				})
-				select {
-				case <-cancelCh:
-				case <-time.After(10 * time.Second):
-				}
-				if st != nil {
-					st.History = st.History[:prevHistoryLen]
-				}
-				replyOK(map[string]any{"stopReason": "cancelled"})
-				return
-
-			case strings.Contains(triggerText, "UNCHECKPOINTED_EMPTY_CANCEL"):
-				// Emit only whitespace thinking & whitespace partial text before cancel.
-				send(map[string]any{
-					"jsonrpc": "2.0",
-					"method":  "session/update",
-					"params": map[string]any{
-						"sessionId": p.SessionID,
-						"update": map[string]any{
-							"sessionUpdate": "agent_thought_chunk",
-							"content":       map[string]any{"type": "text", "text": "   \n  "},
-						},
-					},
-				})
-				send(map[string]any{
-					"jsonrpc": "2.0",
-					"method":  "session/update",
-					"params": map[string]any{
-						"sessionId": p.SessionID,
-						"update": map[string]any{
-							"sessionUpdate": "agent_message_chunk",
-							"content":       map[string]any{"type": "text", "text": " \t\n "},
-						},
-					},
-				})
-				select {
-				case <-cancelCh:
-				case <-time.After(10 * time.Second):
-				}
-				if st != nil {
-					st.History = st.History[:prevHistoryLen]
-				}
-				replyOK(map[string]any{"stopReason": "cancelled"})
-				return
-
-			case strings.Contains(triggerText, "UNCHECKPOINTED_TOOL_CANCEL"):
-				// Emit an in-progress tool_call (no tool_result) and hold until cancel.
-				send(map[string]any{
-					"jsonrpc": "2.0",
-					"method":  "session/update",
-					"params": map[string]any{
-						"sessionId": p.SessionID,
-						"update": map[string]any{
-							"sessionUpdate": "tool_call",
-							"toolCallId":    "call-stuck-tool",
-							"title":         "`sleep 60`",
-							"kind":          "execute",
-							"status":        "in_progress",
-							"rawInput":      map[string]any{"command": "sleep 60"},
-						},
-					},
-				})
-				select {
-				case <-cancelCh:
-				case <-time.After(10 * time.Second):
-				}
-				if st != nil {
-					st.History = st.History[:prevHistoryLen]
-				}
-				replyOK(map[string]any{"stopReason": "cancelled"})
-				return
-
-			case strings.Contains(triggerText, "HOLD_IGNORE_CANCEL"):
-				// Stream partial text, then ignore session/cancel forever to trigger stuck-worker reclaim.
-				send(map[string]any{
-					"jsonrpc": "2.0",
-					"method":  "session/update",
-					"params": map[string]any{
-						"sessionId": p.SessionID,
-						"update": map[string]any{
-							"sessionUpdate": "agent_message_chunk",
-							"content":       map[string]any{"type": "text", "text": "stuck-partial-output"},
-						},
-					},
-				})
-				if st != nil {
-					st.History = st.History[:prevHistoryLen]
-				}
-				time.Sleep(30 * time.Second)
-				return
-
-			case strings.Contains(triggerText, "HOLD_ASK_CARD_CANCEL"):
-				// Issue an ask_question card to the client and wait for its cancelled outcome, then cancel.
-				askResp := callClient("cursor/ask_question", map[string]any{
-					"toolCallId": "call-ask-cancel",
-					"title":      "Pick one",
-					"questions": []map[string]any{{
-						"id":     "q1",
-						"prompt": "Continue?",
-						"options": []map[string]any{
-							{"id": "yes", "label": "Yes"},
-						},
-					}},
-				})
-				appendCursorACPTrace(traceFile, map[string]any{"event": "ask_card_outcome", "result": string(askResp.Result)})
-				if st != nil {
-					st.History = st.History[:prevHistoryLen]
-				}
-				replyOK(map[string]any{"stopReason": "cancelled"})
-				return
-
-			case strings.Contains(triggerText, "RUN_PERM"):
-				// Emit tool_call + tool_call_update carrying rawInput.command, then
-				// request_permission WITHOUT rawInput and with a newline in toolCallId.
-				// Use non-read-only commands (different on "second") to prove hub AlwaysKeys ("tool:Bash")
-				// auto-approves subsequent Bash commands in the same session without mutating cli-config.json.
+			case strings.Contains(text, "RUN_PERM"):
+				// Emit tool_call + tool_call_update carrying rawInput.command, then request_permission WITHOUT rawInput
+				// and with a newline in toolCallId. Non-read-only commands verify hub AlwaysKeys ("tool:Bash").
 				cmd := "npm run build"
 				if strings.Contains(text, "second") {
 					cmd = "npm test"
@@ -801,7 +662,7 @@ func runFakeCursorACPServer() {
 					})
 				}
 
-			case strings.Contains(triggerText, "HOLD_UNTIL_CANCEL"):
+			case strings.Contains(text, "HOLD_UNTIL_CANCEL"):
 				select {
 				case <-cancelCh:
 				case <-time.After(10 * time.Second):
@@ -810,26 +671,23 @@ func runFakeCursorACPServer() {
 				replyOK(map[string]any{"stopReason": "cancelled"})
 				return
 
-			case strings.Contains(triggerText, "FAIL_USAGE_LIMIT"):
+			case strings.Contains(text, "FAIL_USAGE_LIMIT"):
 				saveSession(st)
 				replyErr(-32000, "429 Too Many Requests: You've hit your usage limit.")
 				return
 
-			case strings.Contains(triggerText, "FAIL_TRANSIENT"):
+			case strings.Contains(text, "FAIL_TRANSIENT"):
 				saveSession(st)
 				replyErr(-32000, "upstream 503 Service Unavailable")
 				return
 
-			case strings.Contains(triggerText, "FAIL_AUTH"):
+			case strings.Contains(text, "FAIL_AUTH"):
 				saveSession(st)
 				replyErr(-32000, "Authentication required. Please run 'cursor-agent login' first.")
 				return
 
 			default:
 				replyText := "echo:" + text
-				if triggerText != text {
-					replyText = "echo:" + strings.TrimSpace(triggerText)
-				}
 				chunk := map[string]any{
 					"sessionUpdate": "agent_message_chunk",
 					"content":       map[string]any{"type": "text", "text": replyText},

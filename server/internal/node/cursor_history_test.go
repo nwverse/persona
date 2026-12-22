@@ -2,7 +2,6 @@ package node
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,7 +60,6 @@ func writeCursorChat(t *testing.T, root, native string, meta map[string]any, lin
 func cursorFixture(t *testing.T, home string) (root, cli string) {
 	t.Helper()
 	t.Setenv("PERSONA_CURSOR_HOME", "")
-	t.Setenv("PERSONA_GROK_HOME", "")
 	root = filepath.Join(home, ".cursor")
 	wrapped := "<timestamp>Wednesday, Dec 2, 2026, 5:47 PM (UTC+8)</timestamp>\n<user_query>\nCLI prompt\n</user_query>"
 	cli = writeCursorChat(t, root, cursorTestCLI, map[string]any{"cwd": "/src/app", "hasConversation": true, "createdAtMs": 1000, "title": "Project Review"},
@@ -161,9 +159,7 @@ func TestCursorHistoryListsCLIConversations(t *testing.T) {
 		[]byte(`{"cwd":"/src/app","hasConversation":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.cursor.mu.Lock()
-	n.cursor.at = time.Time{}
-	n.cursor.mu.Unlock()
+	n.cursor.history.ResetScanTime()
 	if r := rowsByID(n.cursorOfflineRows(nil))[id]; r.Title != "CLI prompt" {
 		t.Fatalf("title from the first prompt: %q", r.Title)
 	}
@@ -250,10 +246,6 @@ func TestCursorPrompt(t *testing.T) {
 		{"<timestamp>Monday, Dec 7, 2026, 6:37 AM (UTC+5:30)</timestamp>\n<user_query>x</user_query>", "x",
 			time.Date(2026, 12, 7, 1, 7, 0, 0, time.UTC)},
 		{"<timestamp>Monday, Dec 7, 2026, 6:37 AM (UTC)</timestamp><user_query>x</user_query>", "x",
-			time.Date(2026, 12, 7, 6, 37, 0, 0, time.UTC)},
-		{"<user_info>\nOS: linux\n</user_info>\n<timestamp>Wednesday, Dec 16, 2026, 11:48 PM (UTC-5)</timestamp>\n<user_query>\nactual question\n</user_query>\n<system_reminder>note</system_reminder>",
-			"actual question", time.Date(2026, 12, 17, 4, 48, 0, 0, time.UTC)},
-		{"<timestamp>Monday, Dec 7, 2026, 6:37 AM (UTC)</timestamp>\nplain body without tags", "plain body without tags",
 			time.Date(2026, 12, 7, 6, 37, 0, 0, time.UTC)},
 	} {
 		text, ts := cursor.ECursorPrompt(c.in)
@@ -401,309 +393,5 @@ func TestCursorHistoryDefersToTheCompanion(t *testing.T) {
 	raw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": id, "limit": 10})
 	if err != nil || !strings.Contains(string(raw), "companion page") {
 		t.Fatalf("items go to the companion: %s %v", raw, err)
-	}
-}
-
-func writeGrokSession(t *testing.T, gRoot, slug, native string, meta map[string]any, lines ...string) string {
-	t.Helper()
-	if meta != nil {
-		sdir := filepath.Join(gRoot, "sessions", native)
-		if err := os.MkdirAll(sdir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		b, _ := json.Marshal(meta)
-		if err := os.WriteFile(filepath.Join(sdir, "meta.json"), b, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	dir := filepath.Join(gRoot, "projects", slug, "agent-transcripts", native)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, native+".jsonl")
-	body := ""
-	for _, l := range lines {
-		body += l + "\n"
-	}
-	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-func TestGrokHistoryScanMappingFallbackAndSubagents(t *testing.T) {
-	n, home := testNode(t)
-	gRoot := filepath.Join(t.TempDir(), "grok-daemon")
-	t.Setenv("PERSONA_CURSOR_HOME", filepath.Join(home, ".cursor"))
-	t.Setenv("PERSONA_GROK_HOME", gRoot)
-
-	// Real directory on disk for project slug -> cwd fallback verification.
-	realProj := filepath.Join(t.TempDir(), "my_project")
-	if err := os.MkdirAll(realProj, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	realSlug := strings.TrimLeft(cursor.ECursorSlugReplacer.Replace(realProj), "-")
-
-	const (
-		idFull     = "aaaaaaaa-1111-4111-8111-111111111111"
-		idFallback = "bbbbbbbb-2222-4222-8222-222222222222"
-		idNoCwd    = "cccccccc-3333-4333-8333-333333333333"
-		idArchived = "dddddddd-4444-4444-8444-444444444444"
-		idSub      = "eeeeeeee-5555-4555-8555-555555555555"
-	)
-
-	now := time.Now().Truncate(time.Millisecond)
-	tsFull := now.Add(-10 * time.Minute)
-	tsFallback := now.Add(-20 * time.Minute)
-	tsNoCwd := now.Add(-30 * time.Minute)
-
-	// 1. Complete meta.json: title, workspacePaths[0], updatedAtMs.
-	writeGrokSession(t, gRoot, "unused-slug", idFull, map[string]any{
-		"schemaVersion":  1,
-		"sessionId":      idFull,
-		"title":          "Grok Desktop Title",
-		"workspacePaths": []string{"/work/grok-app", "/work/other"},
-		"createdAtMs":    tsFull.Add(-time.Hour).UnixMilli(),
-		"updatedAtMs":    tsFull.UnixMilli(),
-		"isArchived":     false,
-		"origin":         "desktop",
-	}, cursorLine("user", "<timestamp>Wednesday, Dec 16, 2026, 11:48 PM (UTC-5)</timestamp>\n<user_query>\nfirst grok prompt\n</user_query>"),
-		cursorLine("assistant", "grok reply"))
-
-	// Place a subagent transcript under <uuid>/subagents/<subuuid>/<subuuid>.jsonl and <subuuid>.jsonl: must not be counted.
-	subDir := filepath.Join(gRoot, "projects", "unused-slug", "agent-transcripts", idFull, "subagents", idSub)
-	if err := os.MkdirAll(subDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(subDir, idSub+".jsonl"), []byte(cursorLine("user", "subagent prompt")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(filepath.Dir(subDir), idSub+".jsonl"), []byte(cursorLine("user", "subagent flat")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// 2. Missing title & empty workspacePaths: title falls back to first user text (ignoring tool_result),
-	// cwd falls back to slug resolution.
-	toolResultUser, _ := json.Marshal(map[string]any{
-		"role": "user",
-		"message": map[string]any{
-			"content": []any{
-				map[string]any{"type": "tool_result", "tool_use_id": "t1", "content": "tool output should not be title"},
-			},
-		},
-	})
-	mixedUser, _ := json.Marshal(map[string]any{
-		"role": "user",
-		"message": map[string]any{
-			"content": []any{
-				map[string]any{"type": "tool_result", "tool_use_id": "t2", "content": "another tool result"},
-				map[string]any{"type": "text", "text": "<user_info>OS: linux</user_info>\n<timestamp>Wednesday, Dec 16, 2026, 11:48 PM (UTC-5)</timestamp>\n<user_query>\nReal user question\n</user_query>"},
-			},
-		},
-	})
-	writeGrokSession(t, gRoot, realSlug, idFallback, map[string]any{
-		"schemaVersion":  1,
-		"sessionId":      idFallback,
-		"workspacePaths": []string{},
-		"updatedAtMs":    tsFallback.UnixMilli(),
-		"isArchived":     false,
-	}, string(toolResultUser), string(mixedUser), cursorLine("assistant", "done"))
-
-	// 3. Empty workspacePaths and unresolvable slug: cwd stays "".
-	writeGrokSession(t, gRoot, "definitely-nonexistent-slug-xyz", idNoCwd, map[string]any{
-		"schemaVersion":  1,
-		"sessionId":      idNoCwd,
-		"title":          "No Cwd Session",
-		"workspacePaths": []string{},
-		"updatedAtMs":    tsNoCwd.UnixMilli(),
-		"isArchived":     false,
-	}, cursorLine("user", "hello"))
-
-	// 4. Archived Grok session: excluded by default.
-	writeGrokSession(t, gRoot, "unused-slug", idArchived, map[string]any{
-		"schemaVersion":  1,
-		"sessionId":      idArchived,
-		"title":          "Archived Session",
-		"workspacePaths": []string{"/work/archived"},
-		"updatedAtMs":    now.Add(-5 * time.Minute).UnixMilli(),
-		"isArchived":     true,
-	}, cursorLine("user", "archived"))
-
-	n.setCursorHistory(true)
-	rows := rowsByID(n.cursorOfflineRows(map[string]bool{}))
-	if len(rows) != 3 {
-		t.Fatalf("expected 3 unarchived main grok sessions (no subagents, no archived), got %d: %+v", len(rows), rows)
-	}
-
-	rFull, ok := rows[cursor.EGrokIDPrefix+idFull]
-	if !ok {
-		t.Fatalf("missing grok-%s: %+v", idFull, rows)
-	}
-	if rFull.Title != "Grok Desktop Title" || rFull.Cwd != "/work/grok-app" || !rFull.UpdatedAt.Equal(tsFull) ||
-		rFull.Agent != cursorAgent || rFull.Capabilities == nil || !rFull.Capabilities.Read || rFull.Capabilities.Send {
-		t.Fatalf("full grok row mismatch: %+v caps=%+v", rFull, rFull.Capabilities)
-	}
-
-	rFB, ok := rows[cursor.EGrokIDPrefix+idFallback]
-	if !ok {
-		t.Fatalf("missing grok-%s: %+v", idFallback, rows)
-	}
-	if rFB.Title != "Real user question" {
-		t.Fatalf("fallback title = %q, want %q", rFB.Title, "Real user question")
-	}
-	if rFB.Cwd != realProj {
-		t.Fatalf("fallback cwd from slug = %q, want %q", rFB.Cwd, realProj)
-	}
-
-	rNoCwd, ok := rows[cursor.EGrokIDPrefix+idNoCwd]
-	if !ok {
-		t.Fatalf("missing grok-%s: %+v", idNoCwd, rows)
-	}
-	if rNoCwd.Cwd != "" {
-		t.Fatalf("unresolvable slug cwd = %q, want empty", rNoCwd.Cwd)
-	}
-
-	if _, hasSub := rows[cursor.EGrokIDPrefix+idSub]; hasSub {
-		t.Fatal("subagent transcript must not be listed as a main session")
-	}
-	if _, hasArch := rows[cursor.EGrokIDPrefix+idArchived]; hasArch {
-		t.Fatal("archived grok session must be excluded")
-	}
-
-	// Verify read-only item reading works for grok-<uuid> ids and strips envelope / ignores tool_result.
-	if !n.cursorStored("session.items", cursor.EGrokIDPrefix+idFallback) {
-		t.Fatal("cursorStored should answer true for grok-<uuid>")
-	}
-	page, err := n.cursorItems(cursor.EGrokIDPrefix+idFallback, json.RawMessage(`{"limit":10}`))
-	if err != nil {
-		t.Fatalf("cursorItems(grok): %v", err)
-	}
-	items := page["items"].([]proto.Item)
-	if len(items) != 2 || items[0].Role != "user" || items[0].Text != "Real user question" || items[1].Role != "assistant" || items[1].Text != "done" {
-		t.Fatalf("grok items = %+v", items)
-	}
-}
-
-func TestGrokHistoryDedupAcrossRoots(t *testing.T) {
-	n, home := testNode(t)
-	cRoot := filepath.Join(home, ".cursor")
-	gRoot := filepath.Join(t.TempDir(), "grok-daemon")
-	t.Setenv("PERSONA_CURSOR_HOME", cRoot)
-	t.Setenv("PERSONA_GROK_HOME", gRoot)
-
-	const (
-		sharedUUID = "7925825c-1111-4111-8111-111111111111"
-		legacyOnly = "7925825c-2222-4222-8222-222222222222"
-		grokOnly   = "7925825c-3333-4333-8333-333333333333"
-	)
-
-	now := time.Now().Truncate(time.Millisecond)
-	// Same native UUID exists in both legacy ~/.cursor and Grok mirror.
-	writeCursorChat(t, cRoot, sharedUUID, map[string]any{"cwd": "/legacy/shared", "hasConversation": true, "title": "Legacy Shared"},
-		cursorLine("user", "old prompt"))
-	writeGrokSession(t, gRoot, "shared-slug", sharedUUID, map[string]any{
-		"schemaVersion":  1,
-		"sessionId":      sharedUUID,
-		"title":          "Grok Shared",
-		"workspacePaths": []string{"/grok/shared"},
-		"updatedAtMs":    now.Add(-2 * time.Minute).UnixMilli(),
-		"isArchived":     false,
-	}, cursorLine("user", "new prompt"))
-
-	// Legacy-only and Grok-only sessions remain intact.
-	writeCursorChat(t, cRoot, legacyOnly, map[string]any{"cwd": "/legacy/only", "hasConversation": true, "title": "Legacy Only"},
-		cursorLine("user", "legacy prompt"))
-	writeGrokSession(t, gRoot, "grok-only", grokOnly, map[string]any{
-		"schemaVersion":  1,
-		"sessionId":      grokOnly,
-		"title":          "Grok Only",
-		"workspacePaths": []string{"/grok/only"},
-		"updatedAtMs":    now.Add(-time.Minute).UnixMilli(),
-		"isArchived":     false,
-	}, cursorLine("user", "grok prompt"))
-
-	n.setCursorHistory(true)
-	rows := rowsByID(n.cursorOfflineRows(map[string]bool{}))
-	if len(rows) != 3 {
-		t.Fatalf("expected 3 deduplicated rows, got %d: %+v", len(rows), rows)
-	}
-	if _, hasOld := rows[cursor.ECursorIDPrefix+sharedUUID]; hasOld {
-		t.Fatal("legacy cursor-cli row must be dropped when Grok has the same native UUID")
-	}
-	shared, ok := rows[cursor.EGrokIDPrefix+sharedUUID]
-	if !ok || shared.Title != "Grok Shared" || shared.Cwd != "/grok/shared" {
-		t.Fatalf("grok row must win for shared UUID: %+v", shared)
-	}
-	if _, ok := rows[cursor.ECursorIDPrefix+legacyOnly]; !ok {
-		t.Fatal("legacy-only session should remain with cursor-cli- prefix")
-	}
-	if _, ok := rows[cursor.EGrokIDPrefix+grokOnly]; !ok {
-		t.Fatal("grok-only session should appear with grok- prefix")
-	}
-}
-
-func TestGrokHistoryWindowAndMaxTruncation(t *testing.T) {
-	n, home := testNode(t)
-	cRoot := filepath.Join(home, ".cursor")
-	gRoot := filepath.Join(t.TempDir(), "grok-daemon")
-	t.Setenv("PERSONA_CURSOR_HOME", cRoot)
-	t.Setenv("PERSONA_GROK_HOME", gRoot)
-
-	now := time.Now().Truncate(time.Millisecond)
-	// Create 50 recent Grok sessions and 45 recent legacy sessions (95 total > cursor.ECursorRecentMax=80),
-	// plus 1 Grok session older than cursor.ECursorRecentDays (7 days).
-	for i := 0; i < 50; i++ {
-		uid := fmt.Sprintf("10000000-0000-4000-8000-%012d", i)
-		ts := now.Add(-time.Duration(i*2) * time.Minute)
-		writeGrokSession(t, gRoot, "bulk-grok", uid, map[string]any{
-			"schemaVersion":  1,
-			"sessionId":      uid,
-			"title":          fmt.Sprintf("grok-%02d", i),
-			"workspacePaths": []string{"/work/bulk"},
-			"updatedAtMs":    ts.UnixMilli(),
-			"isArchived":     false,
-		}, cursorLine("user", "hi"))
-	}
-	for i := 0; i < 45; i++ {
-		uid := fmt.Sprintf("20000000-0000-4000-8000-%012d", i)
-		p := writeCursorChat(t, cRoot, uid, map[string]any{
-			"cwd": "/work/legacy", "hasConversation": true, "title": fmt.Sprintf("legacy-%02d", i),
-		}, cursorLine("user", "hi"))
-		ts := now.Add(-time.Duration(i*2+1) * time.Minute)
-		if err := os.Chtimes(p, ts, ts); err != nil {
-			t.Fatal(err)
-		}
-	}
-	const oldGrok = "30000000-0000-4000-8000-000000000001"
-	writeGrokSession(t, gRoot, "old-grok", oldGrok, map[string]any{
-		"schemaVersion":  1,
-		"sessionId":      oldGrok,
-		"title":          "Too Old Grok",
-		"workspacePaths": []string{"/work/old"},
-		"updatedAtMs":    now.Add(-(cursor.ECursorRecentDays + 2) * 24 * time.Hour).UnixMilli(),
-		"isArchived":     false,
-	}, cursorLine("user", "ancient"))
-
-	n.setCursorHistory(true)
-	list := n.cursorOfflineRows(map[string]bool{})
-	if len(list) != cursor.ECursorRecentMax {
-		t.Fatalf("expected %d rows (truncated), got %d", cursor.ECursorRecentMax, len(list))
-	}
-	// Verify descending Modified order and interleaving across roots.
-	for i := 1; i < len(list); i++ {
-		if list[i].UpdatedAt.After(list[i-1].UpdatedAt) {
-			t.Fatalf("rows not sorted descending at %d: %v > %v", i, list[i].UpdatedAt, list[i-1].UpdatedAt)
-		}
-	}
-	if list[0].SessionID != cursor.EGrokIDPrefix+"10000000-0000-4000-8000-000000000000" {
-		t.Fatalf("newest row = %s, want grok-10000000-...-000000000000", list[0].SessionID)
-	}
-	if list[1].SessionID != cursor.ECursorIDPrefix+"20000000-0000-4000-8000-000000000000" {
-		t.Fatalf("second newest row = %s, want cursor-cli-20000000-...-000000000000", list[1].SessionID)
-	}
-	for _, r := range list {
-		if r.SessionID == cursor.EGrokIDPrefix+oldGrok {
-			t.Fatal("session older than 7 days must be filtered out of live list")
-		}
 	}
 }

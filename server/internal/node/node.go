@@ -457,9 +457,9 @@ type Node struct {
 	// permission_mode is passed (node.configure cursor_default_permission_mode); defaults to bypassPermissions.
 	cursorDefaultMode atomic.Pointer[string]
 	// cursorPanes: which conversation each Cursor pane runs and its turn (cursor_pane.go)
-	cursorPanes cursorPanes
+	cursorPanes cursor.PaneStore
 	// cursorAsk: when each open Cursor approval card was first seen (cursorask.go)
-	cursorAsk cursorAsks
+	cursorAsk cursor.AskTracker
 
 	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
@@ -1160,8 +1160,8 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		}
 	}
 	n.mu.Unlock()
-	n.cursor.assistantAuthorityReady.Store(true)
-	n.restoreCursorAssistantRoots()
+	n.cursor.roots.SetAuthorityReady(true)
+	n.cursor.roots.Restore(n.cursorBridgeHost())
 	return true
 }
 
@@ -2474,7 +2474,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		shell, rcFile := launcherShell()
-		out := map[string]any{"launchers": typedLaunchers(launcherQuotaScopes(n.withCursorAssistantCap(n.withManagedCodexReadonly(ls)))), "shell": shell, "rc_file": rcFile}
+		out := map[string]any{"launchers": typedLaunchers(launcherQuotaScopes(cursor.WithAssistantCap(n.withManagedCodexReadonly(ls), n.cursorAssistantCapable()))), "shell": shell, "rc_file": rcFile}
 		if p.Host != "" {
 			out["host"] = p.Host // answered for that host: a terminal's (or an engine away), whose launchers these are
 		}

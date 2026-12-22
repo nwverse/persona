@@ -100,93 +100,12 @@ func (rh *RuntimeHost) runCursorACPBridge(ctx context.Context) error {
 		logf = rh.logger.Printf
 	}
 	b := cursor.ENewCursorACPBridge(home, bridgeEnd, logf)
-	b.SetNodeInfo(func() (bin, dir string) {
+	cursor.WireAssistantBridge(b, func() cursor.AssistantBridgeHost {
 		if n := rh.current(); n != nil {
-			_, bin, dir := n.runtimePaths()
-			return bin, dir
+			return n.cursorBridgeHost()
 		}
-		return "", ""
+		return nil
 	})
-	b.SetAssistantEnabled(func() bool {
-		if n := rh.current(); n != nil {
-			return n.cursorACPEnabled()
-		}
-		return false
-	})
-	b.SetBindAssistantRoot(func(pid int, assistantSessionID, cwd string, alive func() bool) error {
-		n := rh.current()
-		if n == nil {
-			return cursor.ErrAssistantDisabled
-		}
-		return n.registerCursorAssistantRoot(pid, assistantSessionID, cwd, alive)
-	})
-	b.SetPromoteAssistantRoot(func(pid int, fromSessionID, toSessionID string) error {
-		n := rh.current()
-		if n == nil {
-			return cursor.ErrAssistantDisabled
-		}
-		return n.promoteCursorAssistantRoot(pid, fromSessionID, toSessionID)
-	})
-	b.SetUnbindAssistantRoot(func(pid int) {
-		if n := rh.current(); n != nil {
-			n.unregisterCursorAssistantRoot(pid)
-		}
-	})
-	b.SetVerifyReadonlyReportCaller(func(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool {
-		n := rh.current()
-		if n == nil {
-			return false
-		}
-		return n.cursorACPReadonlyReportBound(sessionID, assistantSessionID, workerPID, dispatchReadonly)
-	})
-	b.SetIsRuntimeAssistant(func(sessionID string) bool {
-		n := rh.current()
-		if n == nil {
-			return false
-		}
-		return n.isAuthoritativeCursorAssistantSession(sessionID)
-	})
-	b.SetReclaimAdoptedAssistantWorker(func(sessionID string, extPID int) (bool, string) {
-		n := rh.current()
-		if n == nil {
-			return false, "assistant_disabled"
-		}
-		return n.reclaimAdoptedCursorAssistantWorker(sessionID, extPID)
-	})
-	b.SetCloseAdoptedAssistantWorker(func(sessionID string) {
-		if n := rh.current(); n != nil {
-			n.closeAdoptedCursorAssistantWorkers(sessionID)
-		}
-	})
-	b.SetAssistantRecoveryState(func(sessionID string) (cursorAssistantRecoveryState, bool) {
-		n := rh.current()
-		if n == nil {
-			return cursorAssistantRecoveryState{}, false
-		}
-		return n.cursorAssistantRecoveryOf(sessionID)
-	})
-	b.SetMarkAssistantRecovery(func(sessionID string, st cursorAssistantRecoveryState) {
-		if n := rh.current(); n != nil {
-			n.setCursorAssistantRecovery(sessionID, st)
-		}
-	})
-	b.SetClearAssistantRecovery(func(sessionID string) {
-		if n := rh.current(); n != nil {
-			n.clearCursorAssistantRecovery(sessionID)
-		}
-	})
-	b.SetPreCompactSnapshot(func(conv string) (cursor.PreCompactSnapshot, bool) {
-		if n := rh.current(); n != nil {
-			if snap, ok := n.cursorPreCompactSnapshot(conv); ok {
-				return snap.toCursor(), true
-			}
-		}
-		return cursor.PreCompactSnapshot{}, false
-	})
-	b.SetContextWindowLookup(contextWindowOf)
-	if n := rh.current(); n != nil {
-		n.restoreCursorAssistantRoots()
-	}
 	rh.cursorACP().mu.Lock()
 	defMode := rh.cursorACP().defaultMode
 	if defMode == "" {

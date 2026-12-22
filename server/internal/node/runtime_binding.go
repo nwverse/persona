@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -33,19 +34,7 @@ type runtimeEndpoint interface {
 	ensureAgyDesktopMCPForRuntime()
 	releaseClaimedCodex()
 	cursorDefaultPermissionMode() string
-	registerCursorAssistantRoot(pid int, sessionID, cwd string, alive func() bool) error
-	unregisterCursorAssistantRoot(pid int)
-	cursorACPEnabled() bool
-	promoteCursorAssistantRoot(pid int, fromSessionID, toSessionID string) error
-	cursorACPReadonlyReportBound(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool
-	isAuthoritativeCursorAssistantSession(sessionID string) bool
-	reclaimAdoptedCursorAssistantWorker(sessionID string, extPID int) (bool, string)
-	closeAdoptedCursorAssistantWorkers(sessionID string)
-	cursorAssistantRecoveryOf(sessionID string) (cursorAssistantRecoveryState, bool)
-	setCursorAssistantRecovery(sessionID string, st cursorAssistantRecoveryState)
-	clearCursorAssistantRecovery(sessionID string)
-	restoreCursorAssistantRoots()
-	cursorPreCompactSnapshot(conv string) (cursorPreCompactSnapshot, bool)
+	cursorBridgeHost() cursor.AssistantBridgeHost
 	runtimeAsk(context.Context, *runtimeConn, json.RawMessage) (any, error)
 	runtimeTools(context.Context, *runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	callRuntimeTool(context.Context, *runtimeRegistry, *runtimeConn, runtimeToolCall) (any, error)

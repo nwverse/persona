@@ -1065,27 +1065,8 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			workers, hasWorkers, summary = w, len(w) > 0, sum
 		}
 		info := runtimeextras.BuildRuntimeSessionInfo(p.SessionID, h.agent(), stopCause, row, mode, h.agent() == agyAgent, workers, hasWorkers, summary)
-		if row != nil && h.agent() == cursorAgent {
-			if row.ContextTokens > 0 {
-				info["context_tokens"] = int(row.ContextTokens)
-				delete(info, "usage_unknown")
-			}
-			if native, ok := cursor.ECursorNativeID(row.SessionID); ok {
-				if snap, has := n.cursorPreCompactSnapshot(native); has {
-					if snap.Compactions > 0 {
-						info["compactions"] = snap.Compactions
-						delete(info, "usage_unknown")
-					}
-					info["last_compaction"] = map[string]any{
-						"trigger":               snap.Trigger,
-						"context_usage_percent": snap.ContextUsagePercent,
-						"context_tokens":        snap.ContextTokens,
-						"context_window_size":   snap.ContextWindowSize,
-						"is_first_compaction":   snap.IsFirstCompaction,
-						"observed_at":           snap.ObservedAt,
-					}
-				}
-			}
+		if h.agent() == cursorAgent {
+			cursor.ApplyPreCompactSessionInfo(info, row, n.cursorPreCompactPath(), &n.cursor.preCompact)
 		}
 		return info, nil, true
 	case "session.keys", "session.screen.before", "terminal.watch":

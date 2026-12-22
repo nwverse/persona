@@ -192,17 +192,12 @@ func (n *Node) localAssistantRoots() map[int]string {
 	if n.spare != nil {
 		add(n.spare.id, n.spare)
 	}
-	if n.cursorACPEnabled() {
-		for pid, r := range n.cursor.assistantRoots {
-			if pid <= 1 || r.sessionID == "" || r.alive == nil || !r.alive() {
-				continue
-			}
-			if _, exists := found[pid]; !exists {
-				found[pid] = root{r.sessionID, r.start}
-			}
-		}
-	}
 	n.mu.Unlock()
+	n.cursor.roots.CollectLocalRoots(n.cursorACPEnabled(), func(pid int, sid, start string) {
+		if _, exists := found[pid]; !exists {
+			found[pid] = root{sid, start}
+		}
+	})
 	roots := make(map[int]string, len(found))
 	for pid, r := range found {
 		// Read outside n.mu (it reads the system's process table). A pid whose start mark has changed since the
