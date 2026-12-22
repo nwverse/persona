@@ -59,22 +59,34 @@ async function openSummary(driver: Driver): Promise<void> {
   // feed_m9 is just above the newest items. Avoid searching the entire virtualized history from its beginning.
   try {
     const target = ON.id('assistant.detail.plan.feed_m9');
-    for (let i = 0; i < 12; i++) {
-      const summary = await visibleComponent(driver, target, i === 0 ? 2000 : 350);
+    // Wait for the initial assistant feed (brief or plan card) to render before dragging.
+    await visibleComponent(driver, ON.id('assistant.brief.card'), 8000);
+    for (let i = 0; i < 20; i++) {
+      const summary = await visibleComponent(driver, target, i === 0 ? 1500 : 350);
       const bounds = await (await requireId(driver, TRANSCRIPT)).getBounds();
       const height = bounds.bottom - bounds.top;
-      const y = summary ? (await summary.getBoundsCenter()).y : bounds.top;
-      if (summary && y > bounds.top + height * 0.12 && y < bounds.top + height * 0.7) {
-        await summary.click();
-        return;
+      if (summary) {
+        const y = (await summary.getBoundsCenter()).y;
+        if (y > bounds.top + height * 0.12 && y < bounds.top + height * 0.72) {
+          await summary.click();
+          return;
+        }
+        // Gentle non-fling nudge to center the already-visible summary card.
+        const x = Math.floor((bounds.left + bounds.right) / 2);
+        const mid = Math.floor(bounds.top + height * 0.5);
+        const delta = Math.floor(height * 0.18);
+        if (y >= bounds.top + height * 0.72) await driver.swipe(x, mid + delta, x, mid - delta, 600);
+        else await driver.swipe(x, mid - delta, x, mid + delta, 600);
+        await driver.delayMs(250);
+        continue;
       }
+      // Controlled non-fling drag (~0.48 * viewport height) so we never jump past feed_m9.
       const x = Math.floor((bounds.left + bounds.right) / 2);
-      const upper = Math.floor(bounds.top + height * 0.32), lower = Math.floor(bounds.top + height * 0.58);
-      if (y >= bounds.top + height * 0.7) await driver.swipe(x, lower, x, upper, 1000);
-      else await driver.swipe(x, upper, x, lower, 1000);
+      const upper = Math.floor(bounds.top + height * 0.24), lower = Math.floor(bounds.top + height * 0.72);
+      await driver.swipe(x, upper, x, lower, 900);
       await driver.delayMs(250);
     }
-    await (await reveal(driver, target, 'plan_mock_3', TRANSCRIPT)).click();
+    throw new Error('Could not find assistant.detail.plan.feed_m9 after controlled drags');
   } catch (error) {
     throw new Error('Could not open plan summary: ' + (error as Error).message);
   }
