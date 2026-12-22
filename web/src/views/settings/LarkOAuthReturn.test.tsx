@@ -11,7 +11,8 @@ vi.mock("../../lib/lark-sync", async (original) => ({
   finishSyncOAuth: (...a: unknown[]) => finish(...a),
 }));
 import { t } from "../../i18n";
-import { readReturn, rememberReturn } from "../../lib/lark-sync";
+import { forgetReturn, readReturn, rememberReturn } from "../../lib/lark-sync";
+import { calendarGrantRedirect } from "../../modules/recording/meetings/meeting-parts";
 import { LarkOAuthReturn } from "./LarkOAuthReturn";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -28,7 +29,9 @@ const goBack = () => act(async () => {
 
 beforeEach(() => {
   finish.mockReset();
+  forgetReturn();
   sessionStorage.clear();
+  localStorage.clear();
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -125,5 +128,26 @@ describe("Lark authorization return page", () => {
       await vi.dynamicImportSettled();
     });
     expect(location.pathname).toBe("/meetings");
+  });
+
+  it("keeps calendar copy and Meetings return across a new tab (empty sessionStorage) on decline and failure", async () => {
+    at("/meetings");
+    calendarGrantRedirect("feishu");
+    sessionStorage.clear(); // simulates target="_blank" rel="noopener"
+    at("/lark-oauth?error=access_denied&state=s-cal-tab-deny");
+    await draw();
+    expect(text()).toContain(t("settings-larksync.return_calendar_declined_title"));
+    expect(text()).toContain(t("settings-larksync.return_back_meetings"));
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    at("/meetings");
+    calendarGrantRedirect("feishu");
+    sessionStorage.clear();
+    at("/lark-oauth?code=c-cal-tab-fail&state=s-cal-tab-fail");
+    finish.mockRejectedValue(new Error("expired"));
+    await draw();
+    expect(text()).toContain(t("settings-larksync.return_calendar_failed_title"));
+    expect(text()).toContain(t("settings-larksync.return_back_meetings"));
   });
 });

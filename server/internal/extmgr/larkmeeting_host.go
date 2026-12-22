@@ -208,7 +208,7 @@ type ownerGrants interface {
 	AwaitOwner(ctx context.Context, ownerOpenID string, done func()) bool
 	CanAskOwner(ctx context.Context) bool
 	CanAskOwnerInBrowser(ctx context.Context) bool
-	AskOwnerInBrowser(ctx context.Context, redirect, scope string) (link string, err error)
+	AskOwnerInBrowser(ctx context.Context, ownerOpenID, redirect, scope string) (link string, err error)
 	OwnerAskLink(ctx context.Context, ownerOpenID, scope string) (link string, ok bool)
 }
 
@@ -465,7 +465,7 @@ func (a larkMeetingHost) AskOwnerCalendarGrant(ctx context.Context, done func())
 				redirect = base + "/lark-oauth"
 			}
 		}
-		link, err := g.AskOwnerInBrowser(ctx, redirect, larkCalendarAskScope)
+		link, err := g.AskOwnerInBrowser(ctx, owner, redirect, larkCalendarAskScope)
 		if err == nil && done != nil {
 			done()
 		}

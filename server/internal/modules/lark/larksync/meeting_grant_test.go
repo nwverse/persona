@@ -226,7 +226,7 @@ var _ interface {
 	AwaitOwner(ctx context.Context, ownerOpenID string, done func()) bool
 	CanAskOwner(ctx context.Context) bool
 	CanAskOwnerInBrowser(ctx context.Context) bool
-	AskOwnerInBrowser(ctx context.Context, redirect, scope string) (string, error)
+	AskOwnerInBrowser(ctx context.Context, ownerOpenID, redirect, scope string) (string, error)
 	OwnerAskLink(ctx context.Context, ownerOpenID, scope string) (string, bool)
 } = (*Service)(nil)
 

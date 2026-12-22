@@ -182,6 +182,7 @@ type scopeGrants struct {
 	canDevice    bool
 	canBrowser   bool
 	browserLink  string
+	gotOwner     string
 	gotRedirect  string
 	gotScope     string
 	browserCalls int
@@ -206,9 +207,9 @@ func (g *scopeGrants) AskOwner(context.Context, string, string, func()) (string,
 func (g *scopeGrants) AwaitOwner(context.Context, string, func()) bool { return false }
 func (g *scopeGrants) CanAskOwner(context.Context) bool                { return g.canDevice }
 func (g *scopeGrants) CanAskOwnerInBrowser(context.Context) bool       { return g.canBrowser }
-func (g *scopeGrants) AskOwnerInBrowser(_ context.Context, redirect, scope string) (string, error) {
+func (g *scopeGrants) AskOwnerInBrowser(_ context.Context, owner, redirect, scope string) (string, error) {
 	g.browserCalls++
-	g.gotRedirect, g.gotScope = redirect, scope
+	g.gotOwner, g.gotRedirect, g.gotScope = owner, redirect, scope
 	if g.browserLink == "" {
 		return "", errors.New("unavailable")
 	}
@@ -306,8 +307,8 @@ func TestLarkMeetingHostCalendarGrantBrowserFallback(t *testing.T) {
 	if err != nil || link != g.browserLink {
 		t.Fatalf("AskOwnerCalendarGrant(explicit redirect) = %q, %v; want %q", link, err, g.browserLink)
 	}
-	if g.gotRedirect != "https://web.example.com/persona/lark-oauth" || g.gotScope != larkCalendarAskScope || !doneCalled {
-		t.Fatalf("browser grant args = (%q, %q, done=%v), want explicit redirect and %q", g.gotRedirect, g.gotScope, doneCalled, larkCalendarAskScope)
+	if g.gotOwner != "ou_me" || g.gotRedirect != "https://web.example.com/persona/lark-oauth" || g.gotScope != larkCalendarAskScope || !doneCalled {
+		t.Fatalf("browser grant args = (%q, %q, %q, done=%v), want owner ou_me, explicit redirect and %q", g.gotOwner, g.gotRedirect, g.gotScope, doneCalled, larkCalendarAskScope)
 	}
 
 	// Without a request redirect_uri, derive it from the hub's public_url + /lark-oauth.

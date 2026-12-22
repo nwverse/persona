@@ -160,12 +160,8 @@ func (s *Service) view(ctx context.Context) (syncView, error) {
 		case health == "":
 			health = larksyncwire.HealthOK
 		}
-		if health == larksyncwire.HealthOK {
-			if approval := st.prefs.PrimaryApproval; b.BotID == larksyncwire.PrimaryBot && approval == larksyncwire.ApprovalAwaiting {
-				health = larksyncwire.HealthAwaiting
-			} else if bot := st.bot(b.BotID); bot != nil && bot.Approval == larksyncwire.ApprovalAwaiting {
-				health = larksyncwire.HealthAwaiting
-			}
+		if health == larksyncwire.HealthOK && st.approvalOf(b.BotID) == larksyncwire.ApprovalAwaiting {
+			health = larksyncwire.HealthAwaiting
 		}
 		bv := bindingView{Key: b.Key, BotID: b.BotID, AccountID: b.AccountID, Label: label, Tier: st.effectiveTier(b),
 			Enabled: b.Enabled, Health: health, Error: b.LastError, GrantedScopes: b.GrantedScopes, AuthorizedAt: b.AuthorizedAt,
@@ -505,7 +501,7 @@ func (s *Service) Routes(api *http.ServeMux) {
 			if b := st.binding(key); b == nil || b.pending() {
 				return errNoBinding
 			}
-			st.bindings = slices.DeleteFunc(st.bindings, func(b syncBinding) bool { return b.Key == key })
+			st.deleteBinding(key)
 			return nil
 		}, func() {
 			cancels = s.markRevokedLocked(key)

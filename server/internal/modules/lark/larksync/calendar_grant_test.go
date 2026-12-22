@@ -391,7 +391,7 @@ func TestCalendarGrantInBrowserWithTokenSource(t *testing.T) {
 	if !w.svc.CanAskOwnerInBrowser(t.Context()) {
 		t.Fatal("CanAskOwnerInBrowser = false with tokens from an extension")
 	}
-	link, err := w.svc.AskOwnerInBrowser(t.Context(), testRedirect, CalendarScope)
+	link, err := w.svc.AskOwnerInBrowser(t.Context(), "ou_owner", testRedirect, CalendarScope)
 	if err != nil || link == "" {
 		t.Fatalf("AskOwnerInBrowser = %q, %v", link, err)
 	}

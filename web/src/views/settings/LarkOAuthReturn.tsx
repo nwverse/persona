@@ -62,6 +62,7 @@ export function LarkOAuthReturn({ onToggleSidebar }: { onToggleSidebar: () => vo
 
   const isCalendar = outcome.state === "done" ? outcome.calendar : back.purpose === "calendar";
   const goBack = async () => {
+    forgetReturn();
     if (isCalendar) {
       navigate(back.back ?? "/meetings", true);
       return;

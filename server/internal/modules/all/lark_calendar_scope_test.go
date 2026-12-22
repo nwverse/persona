@@ -23,6 +23,6 @@ func TestLarkSyncCalendarScopeContract(t *testing.T) {
 	}
 	var _ interface {
 		CanAskOwnerInBrowser(ctx context.Context) bool
-		AskOwnerInBrowser(ctx context.Context, redirect, scope string) (string, error)
+		AskOwnerInBrowser(ctx context.Context, ownerOpenID, redirect, scope string) (string, error)
 	} = (*larksync.Service)(nil)
 }

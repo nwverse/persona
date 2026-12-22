@@ -111,7 +111,7 @@ var _ ownerGrants = (*fakeOwnerGrants)(nil)
 
 func (g *fakeOwnerGrants) CanAskOwner(context.Context) bool          { return true }
 func (g *fakeOwnerGrants) CanAskOwnerInBrowser(context.Context) bool { return false }
-func (g *fakeOwnerGrants) AskOwnerInBrowser(context.Context, string, string) (string, error) {
+func (g *fakeOwnerGrants) AskOwnerInBrowser(context.Context, string, string, string) (string, error) {
 	return "", nil
 }
 

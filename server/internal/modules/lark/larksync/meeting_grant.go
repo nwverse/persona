@@ -137,15 +137,7 @@ func (s *Service) AskOwner(ctx context.Context, ownerOpenID, scope string, done 
 	// holds, so authorizing again never narrows what the daily sync reads with (another account's scopes are not the
 	// owner's to ask for), and what an authorization of the owner still under way asks for (the calendar's while a
 	// meeting's runs, say), so whichever of the two completes last leaves both granted.
-	scopes := []string{scope, scopeOffline}
-	if b := st.ownerBinding(ownerOpenID); b != nil && b.authorized() {
-		scopes = appendUnique(scopes, b.GrantedScopes)
-	}
-	s.ownerMu.Lock()
-	if a := s.ownerAsk; a != nil && a.owner == ownerOpenID {
-		scopes = appendUnique(scopes, a.scopes)
-	}
-	s.ownerMu.Unlock()
+	scopes, _ := s.ownerGrantScopes(&st, ownerOpenID, []string{scope})
 	if app.Tokens != nil {
 		return "", errTokensFromExtension
 	}
@@ -229,7 +221,7 @@ func (s *Service) OwnerAskLink(ctx context.Context, ownerOpenID, scope string) (
 	p := st.binding(ownerAskKey)
 	if p == nil || p.AuthOwner != ownerOpenID || !slices.Contains(askedScopes(p), scope) || !now.Before(p.AuthExpiresAt) {
 		p = st.binding(pendingKey(larksyncwire.PrimaryBot))
-		if p == nil || p.AuthLinkEnc == "" || !slices.Contains(p.AuthScopes, scope) || !now.Before(p.AuthExpiresAt) {
+		if p == nil || p.AuthLinkEnc == "" || p.AuthOwner != ownerOpenID || !slices.Contains(p.AuthScopes, scope) || !now.Before(p.AuthExpiresAt) {
 			return "", false
 		}
 	}
@@ -265,14 +257,30 @@ func (s *Service) CanAskOwnerInBrowser(ctx context.Context) bool {
 	return ok && app.Tokens != nil
 }
 
+// ownerGrantScopes builds the minimal scope list for an owner's meeting or calendar grant: want, offline_access, the
+// scopes the owner's own binding on the primary bot already holds (never another account's), and any scopes of an
+// in-flight owner authorization.
+func (s *Service) ownerGrantScopes(st *syncState, ownerOpenID string, want []string) (scopes, granted []string) {
+	if b := st.ownerBinding(ownerOpenID); b != nil && b.authorized() {
+		granted = b.GrantedScopes
+	}
+	scopes = appendUnique(appendUnique(appendUnique(nil, want), []string{scopeOffline}), granted)
+	s.ownerMu.Lock()
+	if a := s.ownerAsk; a != nil && a.owner == ownerOpenID {
+		scopes = appendUnique(scopes, a.scopes)
+	}
+	s.ownerMu.Unlock()
+	return scopes, granted
+}
+
 // AskOwnerInBrowser starts the primary bot's browser authorization asking only for scope, offline_access, and the
-// scopes the owner's grant already holds (without enabling daily sync or changing binding tier), and returns the URL
-// to open; /lark-oauth completes it via callback.
-func (s *Service) AskOwnerInBrowser(ctx context.Context, redirect, scope string) (string, error) {
-	if !s.CanAskOwnerInBrowser(ctx) {
+// scopes the owner's own grant already holds (without enabling daily sync or changing binding tier), and returns the
+// URL to open; /lark-oauth completes it via callback.
+func (s *Service) AskOwnerInBrowser(ctx context.Context, ownerOpenID, redirect, scope string) (string, error) {
+	if !s.CanAskOwnerInBrowser(ctx) || strings.TrimSpace(ownerOpenID) == "" {
 		return "", errUnavailable
 	}
-	out, err := s.authorizeWith(ctx, larksyncwire.PrimaryBot, redirect, "", []string{scope})
+	out, err := s.authorizeWith(ctx, larksyncwire.PrimaryBot, redirect, "", ownerOpenID, []string{scope})
 	if err != nil || out.URL == "" {
 		return "", cmp.Or(err, errUnavailable)
 	}

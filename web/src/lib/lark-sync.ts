@@ -276,16 +276,43 @@ export function oauthReturn(search: string): { code: string; state: string; erro
 
 // Where the return page goes back to, and which manager the authorization began on: kept in this tab's session storage
 // across the trip to the open platform (another tab, or none kept, goes to the Lark settings on the default manager).
+// Calendar grants open in a new tab (target="_blank" rel="noopener"), whose session storage is empty, so their return
+// record is also kept in localStorage with a short expiry.
 const RETURN_KEY = `persona.larkSyncReturn${BASE ? `:${BASE}` : ""}`;
+const RETURN_TTL_MS = 15 * 60_000;
+
+function parseReturn(raw: string | null, requireExpiry: boolean): { back?: string; manager?: string; purpose?: "calendar"; expired?: boolean } | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as { back?: unknown; manager?: unknown; purpose?: unknown; expires_at?: unknown };
+    if (requireExpiry && (typeof v.expires_at !== "number" || v.expires_at <= Date.now())) {
+      return { expired: true };
+    }
+    const back = typeof v.back === "string" && v.back.startsWith("/") && !v.back.startsWith("//") && !/[\\\t\r\n]/.test(v.back)
+      ? v.back : undefined;
+    const purpose = v.purpose === "calendar" ? "calendar" : undefined;
+    return { back, manager: typeof v.manager === "string" && v.manager ? v.manager : undefined, ...(purpose ? { purpose } : {}) };
+  } catch {
+    return null;
+  }
+}
+
 export function rememberReturn(
   back = stripBase(location.pathname) + location.search,
   manager = managerHeaderFor(SYNC),
   purpose?: "calendar",
 ) {
+  const raw = JSON.stringify({ back, manager: manager ?? "", ...(purpose ? { purpose, expires_at: Date.now() + RETURN_TTL_MS } : {}) });
   try {
-    sessionStorage.setItem(RETURN_KEY, JSON.stringify({ back, manager: manager ?? "", ...(purpose ? { purpose } : {}) }));
+    sessionStorage.setItem(RETURN_KEY, raw);
   } catch {
     // no storage (a private window): the return page goes to the Lark settings
+  }
+  try {
+    if (purpose) localStorage.setItem(RETURN_KEY, raw);
+    else localStorage.removeItem(RETURN_KEY);
+  } catch {
+    // no storage
   }
 }
 
@@ -298,20 +325,36 @@ export function readReturn(): { back?: string; manager?: string; purpose?: "cale
   } catch {
     // no storage
   }
+  const fromSession = parseReturn(raw, false);
+  if (fromSession) {
+    return { back: fromSession.back, manager: fromSession.manager, ...(fromSession.purpose ? { purpose: fromSession.purpose } : {}) };
+  }
+  let crossTab: string | null = null;
   try {
-    const v = raw ? (JSON.parse(raw) as { back?: unknown; manager?: unknown; purpose?: unknown }) : {};
-    const back = typeof v.back === "string" && v.back.startsWith("/") && !v.back.startsWith("//") && !/[\\\t\r\n]/.test(v.back)
-      ? v.back : undefined;
-    const purpose = v.purpose === "calendar" ? "calendar" : undefined;
-    return { back, manager: typeof v.manager === "string" && v.manager ? v.manager : undefined, ...(purpose ? { purpose } : {}) };
+    crossTab = localStorage.getItem(RETURN_KEY);
   } catch {
+    // no storage
+  }
+  const fromLocal = parseReturn(crossTab, true);
+  if (fromLocal?.expired) {
+    try {
+      localStorage.removeItem(RETURN_KEY);
+    } catch {
+      // no storage
+    }
     return {};
   }
+  return fromLocal ? { back: fromLocal.back, manager: fromLocal.manager, ...(fromLocal.purpose ? { purpose: fromLocal.purpose } : {}) } : {};
 }
 
 export function forgetReturn() {
   try {
     sessionStorage.removeItem(RETURN_KEY);
+  } catch {
+    // no storage
+  }
+  try {
+    localStorage.removeItem(RETURN_KEY);
   } catch {
     // no storage
   }

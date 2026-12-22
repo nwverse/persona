@@ -326,20 +326,44 @@ func (st *syncState) botScopesVerified(botID string) bool {
 	return hasAuthorized
 }
 
+func (st *syncState) deleteBinding(key string) {
+	st.bindings = slices.DeleteFunc(st.bindings, func(b syncBinding) bool { return b.Key == key })
+}
+
+func (st *syncState) approvalOf(botID string) string {
+	if botID == larksyncwire.PrimaryBot {
+		return st.prefs.PrimaryApproval
+	}
+	if b := st.bot(botID); b != nil {
+		return b.Approval
+	}
+	return ""
+}
+
+func (st *syncState) setApproval(botID, redir, approval string) error {
+	if botID == larksyncwire.PrimaryBot {
+		if redir != "" {
+			st.prefs.PrimaryRedirect = redir
+		}
+		st.prefs.PrimaryApproval = approval
+		return nil
+	}
+	b := st.bot(botID)
+	if b == nil {
+		return errNoBot
+	}
+	if redir != "" {
+		b.Redirect = redir
+	}
+	b.Approval = approval
+	return nil
+}
+
 // clearDegradedIfVerified promotes a bot's persisted ApprovalDegraded to ApprovalReady when its authorized
 // bindings prove complete scopes for their tiers. ApprovalAwaiting is left untouched until admin approval.
 func (st *syncState) clearDegradedIfVerified(botID string) {
-	if !st.botScopesVerified(botID) {
-		return
-	}
-	if botID == larksyncwire.PrimaryBot {
-		if st.prefs.PrimaryApproval == larksyncwire.ApprovalDegraded {
-			st.prefs.PrimaryApproval = larksyncwire.ApprovalReady
-		}
-		return
-	}
-	if bot := st.bot(botID); bot != nil && bot.Approval == larksyncwire.ApprovalDegraded {
-		bot.Approval = larksyncwire.ApprovalReady
+	if st.botScopesVerified(botID) && st.approvalOf(botID) == larksyncwire.ApprovalDegraded {
+		_ = st.setApproval(botID, "", larksyncwire.ApprovalReady)
 	}
 }
 

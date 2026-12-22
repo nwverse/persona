@@ -1500,6 +1500,8 @@ func (s *Service) needsGrant(ctx context.Context, grants calendarGrantHost, caus
 	detail := cause
 	if grants.CanAskOwnerCalendar(ctx) {
 		none.Calendar = larkmeetingwire.LarkCalendarAccessNeedsGrant
+		// The open authorization's page comes with it, so a reload shows it again without asking for another
+		// (AskCalendarGrant would replace one near its end, and stop polling the page the owner is on).
 		if link, open := grants.OwnerCalendarGrantLink(ctx); open && link != "" {
 			none.GrantPending, none.GrantLink = true, link
 		}
