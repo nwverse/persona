@@ -1,0 +1,135 @@
+import { exportSanitizedNetworkDiagnostics, HttpRequestBatcher, httpRequestSpan, LayoutProbeTracker,
+  NetworkLinkTelemetryTracker } from '../core/NetworkTelemetry';
+import type { HttpRequestBatch, LayoutProbeInput, LayoutSpan, LinkTransaction, NetworkBreadcrumb,
+  RequestTimings, SocketLifecycle } from '../core/NetworkTelemetry';
+import { HubTransport } from './HubTransport';
+import type { HubRequestMetrics, HubRequestTelemetryObserver, HubSocketLifecycleObserver } from './HubTransport';
+import { nativeNetResilience } from './NativeNetResilience';
+import type { NativeNetResilience, NetBearerKind, NetResilienceEvent } from './NativeNetResilience';
+
+// API 26 RCP TimeInfo uses cumulative millisecond offsets from fetch, not
+// individual phase durations. A reused connection can omit whole phases.
+function phase(start: number, offset?: number): number | undefined {
+  if (offset === undefined || !Number.isFinite(offset) || offset <= 0) return undefined;
+  return start + offset;
+}
+
+export function rcpTimings(start: number, times: Record<string, number>): RequestTimings {
+  const dns = phase(start, times['nameLookupTimeMs'] ?? times['dnsTime']);
+  const tcp = phase(start, times['connectTimeMs'] ?? times['tcpTime']);
+  const tls = phase(start, times['tlsHandshakeTimeMs'] ?? times['tlsTime']);
+  return {
+    fetchStart: start,
+    domainLookupStart: dns === undefined ? undefined : start,
+    domainLookupEnd: dns,
+    connectStart: tcp === undefined ? undefined : dns,
+    secureConnectionStart: tls === undefined ? undefined : tcp,
+    connectionEnd: tls ?? tcp,
+    requestStart: phase(start, times['preTransferTimeMs'] ?? times['firstSendTime']),
+    responseStart: phase(start, times['startTransferTimeMs'] ?? times['firstRecvTime']),
+    responseEnd: phase(start, times['totalTimeMs'] ?? times['totalTime'])
+  };
+}
+
+interface NetworkDiagnostics {
+  transactions: Array<LinkTransaction | HttpRequestBatch>;
+  breadcrumbs: NetworkBreadcrumb[];
+  probes: LayoutSpan[];
+  pendingCount: number;
+  droppedCount: number;
+}
+
+// The Ability owns opt-in, visibility and NativeNetResilience.start/stop. This
+// observer only subscribes; it never changes routing, opens sockets or uploads.
+export class HarmonyNetworkTelemetry {
+  private transactions: Array<LinkTransaction | HttpRequestBatch> = [];
+  private probes: LayoutSpan[] = [];
+  private link: NetworkLinkTelemetryTracker = this.newLink();
+  private layout: LayoutProbeTracker = new LayoutProbeTracker();
+  private batcher: HttpRequestBatcher = this.newBatcher();
+  private unsubscribe?: () => void;
+  private requestObserver?: HubRequestTelemetryObserver;
+  private socketObserver?: HubSocketLifecycleObserver;
+
+  private newLink(): NetworkLinkTelemetryTracker {
+    return new NetworkLinkTelemetryTracker((transaction: LinkTransaction) => this.remember(transaction));
+  }
+
+  private newBatcher(): HttpRequestBatcher {
+    return new HttpRequestBatcher((batch: HttpRequestBatch) => this.remember(batch));
+  }
+
+  private remember(transaction: LinkTransaction | HttpRequestBatch): void {
+    this.transactions.push(transaction);
+    if (this.transactions.length > 20) this.transactions.shift();
+  }
+
+  attachNetResilience(source: NativeNetResilience = nativeNetResilience): void {
+    this.unsubscribe?.();
+    const update = (online: boolean, bearer: NetBearerKind): void => {
+      this.link.pathChanged({ online: online, bearer: bearer,
+        expensive: online && (source.isExpensive ?? bearer === 'cellular'), constrained: false });
+    };
+    // Every event (including handover and quality changes) carries the latest path.
+    this.unsubscribe = source.subscribe((event: NetResilienceEvent): void => update(event.online, event.bearer));
+    if (source.bearer !== 'none' || !source.online) update(source.online, source.bearer);
+  }
+
+  attachTransportObservers(): void {
+    if (this.requestObserver) return;
+    this.requestObserver = (metrics: HubRequestMetrics): void => {
+      metrics.timings = metrics.timeInfo ? rcpTimings(metrics.fetchMs, metrics.timeInfo) : { fetchStart: metrics.fetchMs };
+      const state = this.link.state;
+      if (state) {
+        metrics.cellular = state.bearer === 'cellular';
+        metrics.expensive = state.expensive;
+        metrics.constrained = state.constrained;
+      }
+      const span = httpRequestSpan(metrics);
+      if (span) this.batcher.add(span);
+    };
+    this.socketObserver = (event: SocketLifecycle, restart: boolean): void => {
+      // Transport ready means HTTP upgrade only. A probe can get that far;
+      // admission (client hello) is the recovery signal for this bridge.
+      if (event !== 'ready') this.link.socket(event, restart);
+    };
+    HubTransport.setRequestTelemetryObserver(this.requestObserver);
+    HubTransport.setSocketLifecycleObserver(this.socketObserver);
+  }
+
+  recordLayoutProbe(input: LayoutProbeInput): void {
+    const span = this.layout.record(input);
+    if (!span) return;
+    this.probes.push(span);
+    if (this.probes.length > 20) this.probes.shift();
+  }
+
+  onBackground(): void {
+    this.batcher.flush('background');
+    this.link.onBackground();
+  }
+
+  exportDiagnostics(): Record<string, Object> {
+    const snapshot: NetworkDiagnostics = { transactions: this.transactions, breadcrumbs: this.link.breadcrumbs,
+      probes: this.probes, pendingCount: this.batcher.pendingCount, droppedCount: this.batcher.droppedCount };
+    return exportSanitizedNetworkDiagnostics(snapshot);
+  }
+
+  dispose(): void {
+    if (this.requestObserver && this.socketObserver) {
+      HubTransport.detachTelemetryObservers(this.requestObserver, this.socketObserver);
+    }
+    this.requestObserver = undefined;
+    this.socketObserver = undefined;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    this.batcher.dispose();
+    this.transactions = [];
+    this.probes = [];
+    this.link = this.newLink();
+    this.layout = new LayoutProbeTracker();
+    this.batcher = this.newBatcher();
+  }
+}
+
+export const harmonyNetworkTelemetry = new HarmonyNetworkTelemetry();

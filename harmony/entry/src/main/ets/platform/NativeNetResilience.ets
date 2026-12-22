@@ -65,6 +65,8 @@ export class NativeNetResilience {
   private pendingTimer: number = -1;
   private pendingEvent: NetResilienceEvent | undefined;
   private seenAvailable: boolean = false;
+  // API 26 reports metering, not a low-data-mode capability.
+  isExpensive: boolean | undefined;
 
   setCoalesceMs(ms: number): void {
     this.coalesceMs = Math.max(0, Math.floor(ms));
@@ -115,7 +117,10 @@ export class NativeNetResilience {
       boundCon.on('netCapabilitiesChange', (info: connection.NetCapabilityInfo): void => {
         if (!this.started || this.netCon !== boundCon) return;
         const nextBearer = classifyNetBearers(info?.netCap?.bearerTypes);
-        this.handleCapabilitiesChange(nextBearer);
+        const caps = info?.netCap?.networkCap;
+        const unmetered = connection.NetCap?.NET_CAPABILITY_NOT_METERED;
+        this.handleCapabilitiesChange(nextBearer, caps && caps.length && unmetered !== undefined ?
+          !caps.includes(unmetered) : undefined);
       });
       boundCon.register((_error): void => {});
     } catch (_) {
@@ -226,6 +231,7 @@ export class NativeNetResilience {
   handleNetLost(): void {
     const previousBearer = this.bearer;
     this.online = false;
+    this.isExpensive = undefined;
     this.bearer = 'none';
     this.preferredPath = 'auto';
     this.enqueueEvent({
@@ -241,7 +247,9 @@ export class NativeNetResilience {
     });
   }
 
-  handleCapabilitiesChange(nextBearer: NetBearerKind): void {
+  handleCapabilitiesChange(nextBearer: NetBearerKind, expensive?: boolean): void {
+    const costChanged = this.isExpensive !== expensive;
+    this.isExpensive = expensive;
     const previousBearer = this.bearer;
     const wasOffline = !this.online;
     if (nextBearer !== 'none') this.online = true;
@@ -250,14 +258,15 @@ export class NativeNetResilience {
     const initialBearerKnown = previousBearer === 'none' && nextBearer !== 'none';
     const preferred = resolveRcpSessionPathPreference(this.scene, nextBearer, this.boostAvailable);
     this.preferredPath = preferred;
-    if (!bearerChanged && !wasOffline && !initialBearerKnown) return;
+    const transition = bearerChanged || wasOffline || initialBearerKnown;
+    if (!transition && !costChanged) return;
     this.enqueueEvent({
-      kind: 'bearer_change',
+      kind: transition ? 'bearer_change' : 'quality_change',
       online: this.online,
       bearer: nextBearer,
       previousBearer: previousBearer,
       shouldReconnect: bearerChanged || wasOffline,
-      shouldProbeDirect: nextBearer !== 'none',
+      shouldProbeDirect: transition && nextBearer !== 'none',
       pathTypeChanged: bearerChanged,
       scene: this.scene,
       preferredPath: preferred
