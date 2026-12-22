@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -100,12 +99,15 @@ func IsReadonlyReportTool(name string) bool {
 }
 
 // ReadonlyReportTools keeps only allowlisted reporting tools, canonicalizes their
-// names and clears generic loading/folding marks so the reporting catalog is
-// advertised whole to the sandbox-external MCP helper.
-func ReadonlyReportTools(tools []proto.Tool) []proto.Tool {
+// names with identity and clears generic loading/folding marks so the reporting
+// catalog is advertised whole to the sandbox-external MCP helper.
+func ReadonlyReportTools(tools []proto.Tool, identity func(string) string) []proto.Tool {
 	out := make([]proto.Tool, 0, min(len(tools), len(ReadonlyReportToolNames)))
 	for _, tool := range tools {
-		name := compat.MCPToolIdentity(tool.Name)
+		name := tool.Name
+		if identity != nil {
+			name = identity(name)
+		}
 		if !IsReadonlyReportTool(name) {
 			continue
 		}

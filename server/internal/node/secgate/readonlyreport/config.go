@@ -121,7 +121,7 @@ func AllowedTool(name string) bool {
 // FilterTools keeps only allowlisted reporting tools in tools, clears generic
 // loading marks and returns a new slice.
 func FilterTools(tools []proto.Tool) []proto.Tool {
-	return assistantwire.ReadonlyReportTools(tools)
+	return assistantwire.ReadonlyReportTools(tools, compat.MCPToolIdentity)
 }
 
 // PreparedStatusReply parses mcpServerStatus/list for persona_reports.

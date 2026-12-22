@@ -869,7 +869,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 	if readonlyReports {
 		// The reporting helper always advertises the allowlisted catalog whole,
 		// even when talking to an older Manager that marks it folded.
-		res.Tools = assistantwire.ReadonlyReportTools(res.Tools)
+		res.Tools = assistantwire.ReadonlyReportTools(res.Tools, compat.MCPToolIdentity)
 		res.Folding = false
 		res.SOTASurface = false
 		res.SOTAScene = ""

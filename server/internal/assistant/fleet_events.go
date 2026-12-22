@@ -524,17 +524,10 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			delete(out, "tools")
 			return out, true, nil
 		}
-		if p.ToolSet == assistantwire.ToolSetDesktop {
+		if p.ToolSet == assistantwire.ToolSetDesktop || p.ToolSet == assistantwire.ReadonlyReportsToolSet {
 			return out, true, nil
 		}
 		tools, full := out["tools"].([]proto.Tool)
-		if p.ToolSet == assistantwire.ReadonlyReportsToolSet {
-			// The reporting catalog is small and allowlisted; generic scene folding
-			// would hide required tools (such as todo_repositories_get) from Codex's
-			// sandbox-external MCP helper. Session authorization already ran above.
-			out["tools"] = assistantwire.ReadonlyReportTools(tools)
-			return out, true, nil
-		}
 		guest := p.Guest || s.isGuest(ctx, machine, session)
 		folding := s.ToolFoldingOn(ctx)
 		// A side chat lists its source's tools, so it is folded as its source too (#33555).
