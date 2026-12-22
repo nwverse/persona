@@ -434,8 +434,9 @@ func (e *Engine) writeChatDigest(c *Chat, w compressWindow, d kbwire.ChatDigest)
 	applyTags(&c.Tagging, imp, rel, d.Tags, now)
 	var projects []string
 	if HasPeople(c) {
+		at := timelineAt(c, w, now)
 		for _, p := range d.Projects {
-			slug := e.evolveProjectLocked(p.Name, p.Kind, p.Aliases, p.MyRole, c, link, p.Update, timelineAt(c, w, now), now)
+			slug := e.evolveProjectLocked(p.Name, p.Kind, p.Aliases, p.MyRole, c, link, p.Update, at, now)
 			projects = addUnique(projects, slug)
 		}
 	}
