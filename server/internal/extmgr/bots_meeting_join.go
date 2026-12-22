@@ -218,11 +218,24 @@ func (h *Manager) postLarkCalendarGrant(w http.ResponseWriter, r *http.Request) 
 	if !larkMeetingCaller(w, r) {
 		return
 	}
+	var req struct {
+		RedirectURI string `json:"redirect_uri,omitempty"`
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, larkMeetingJoinBodyLimit+1))
+	if err != nil || len(body) > larkMeetingJoinBodyLimit || (len(strings.TrimSpace(string(body))) > 0 && json.Unmarshal(body, &req) != nil) {
+		writeErrCode(w, http.StatusBadRequest, codeInvalidMeetingNo, i18n.Err("hub-meeting_join.err_meeting_no"))
+		return
+	}
+	req.RedirectURI = strings.TrimSpace(req.RedirectURI)
+	if req.RedirectURI != "" && !meetingwire.ValidCalendarGrantRedirect(req.RedirectURI) {
+		writeErrCode(w, http.StatusBadRequest, codeInvalidMeetingNo, i18n.Err("hub-meeting_join.err_meeting_no"))
+		return
+	}
 	if !h.larkMeetingJoinOn() {
 		writeLarkMeetingJoinErr(w, larkmeetingwire.ErrJoinOff)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), larkMeetingJoinRequestTimeout)
+	ctx, cancel := context.WithTimeout(meetingwire.WithCalendarGrantRedirect(r.Context(), req.RedirectURI), larkMeetingJoinRequestTimeout)
 	defer cancel()
 	out, err := h.larkMeeting().AskCalendarGrant(ctx)
 	if err != nil {

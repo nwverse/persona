@@ -554,10 +554,7 @@ func (st syncState) clone() syncState {
 	out := st
 	out.bots = slices.Clone(st.bots)
 	for i := range out.bots {
-		if r := out.bots[i].Registration; r != nil {
-			c := *r
-			out.bots[i].Registration = &c
-		}
+		out.bots[i].Registration = clonePtr(out.bots[i].Registration)
 	}
 	out.bindings = slices.Clone(st.bindings)
 	for i := range out.bindings {
@@ -568,19 +565,18 @@ func (st syncState) clone() syncState {
 		out.bindings[i].IncrementalFailed = slices.Clone(st.bindings[i].IncrementalFailed)
 	}
 	out.accounts = slices.Clone(st.accounts)
-	if r := st.prefs.PrimaryRegistration; r != nil {
-		c := *r
-		out.prefs.PrimaryRegistration = &c
-	}
-	if h := st.prefs.ScheduleHour; h != nil {
-		v := *h
-		out.prefs.ScheduleHour = &v
-	}
-	if p := st.prefs.IMPoll; p != nil {
-		v := *p
-		out.prefs.IMPoll = &v
-	}
+	out.prefs.PrimaryRegistration = clonePtr(st.prefs.PrimaryRegistration)
+	out.prefs.ScheduleHour = clonePtr(st.prefs.ScheduleHour)
+	out.prefs.IMPoll = clonePtr(st.prefs.IMPoll)
 	return out
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	c := *p
+	return &c
 }
 
 // app is bot's app as the readers need it: the primary's from bots.feishu (its hub.json fallback included).

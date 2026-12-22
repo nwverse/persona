@@ -220,11 +220,19 @@ func (h *Manager) postMeetingsCalendarGrant(w http.ResponseWriter, r *http.Reque
 	if !h.meetingsCaller(w, r) {
 		return
 	}
-	var req meetingwire.MeetingCalendarGrantRequest
+	var req struct {
+		meetingwire.MeetingCalendarGrantRequest
+		RedirectURI string `json:"redirect_uri,omitempty"`
+	}
 	if !readMeetingsBody(w, r, &req) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), meetingsRequestTimeout)
+	req.RedirectURI = strings.TrimSpace(req.RedirectURI)
+	if req.RedirectURI != "" && !meetingwire.ValidCalendarGrantRedirect(req.RedirectURI) {
+		writeMeetingsErr(w, meetingwire.ErrBadInput)
+		return
+	}
+	ctx, cancel := context.WithTimeout(meetingwire.WithCalendarGrantRedirect(r.Context(), req.RedirectURI), meetingsRequestTimeout)
 	defer cancel()
 	out, err := h.meetings().AskCalendarGrant(ctx, req.Provider)
 	if err != nil {

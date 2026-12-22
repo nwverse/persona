@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../../i18n";
 import { ApiError } from "../../../lib/api";
 import { clock } from "../../../lib/format";
+import { oauthRedirectURI } from "../../../lib/lark-sync";
 import { getState } from "../../../lib/store";
 import type { LarkMeetingJoin, LarkUpcomingMeetings } from "../../../lib/lark-meeting-join-wire";
 
@@ -216,6 +217,9 @@ describe("the picker", () => {
     answer("GET /meetings/lark/upcoming", { calendar: "needs_grant", events: [], grant_pending: true, grant_link: "https://accounts.example.com/authorize?code=ABCD" });
     await click('[data-testid="lark-grant-allow"]');
     await flush();
+    expect(hub.calls.find((c) => c.method === "POST" && c.path === "/meetings/lark/calendar-grant")?.body).toEqual({
+      redirect_uri: oauthRedirectURI(),
+    });
     // nothing opened behind the owner's back once the answer came: a link they tap
     expect(opened).toEqual([]);
     const link = q<HTMLAnchorElement>('a[data-testid="lark-grant-open"]')!;

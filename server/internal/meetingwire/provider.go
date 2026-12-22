@@ -3,8 +3,38 @@ package meetingwire
 import (
 	"context"
 	"errors"
+	"net/url"
+	"strings"
 	"time"
 )
+
+type calendarGrantRedirectKey struct{}
+
+// WithCalendarGrantRedirect attaches the browser OAuth redirect URI to ctx for AskCalendarGrant.
+func WithCalendarGrantRedirect(ctx context.Context, redirectURI string) context.Context {
+	if redirectURI == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, calendarGrantRedirectKey{}, redirectURI)
+}
+
+// CalendarGrantRedirect returns the browser OAuth redirect URI attached to ctx, or "".
+func CalendarGrantRedirect(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(calendarGrantRedirectKey{}).(string)
+	return v
+}
+
+// ValidCalendarGrantRedirect reports whether raw is an absolute http(s) URL pointing at the web app's /lark-oauth
+// return page (at the root or under a reverse-proxy path prefix).
+func ValidCalendarGrantRedirect(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" &&
+		(u.Path == "/lark-oauth" || strings.HasSuffix(u.Path, "/lark-oauth")) && !strings.Contains(u.Path, "..") &&
+		u.User == nil && u.Fragment == "" && u.RawQuery == ""
+}
 
 // The provider seam (docs/architecture/core-and-modules.md "Provider seams"; docs/protocol/protocol.md "Meetings:
 // joining and booking ahead"): the meetings layer (internal/meetings, in the extension manager) knows meetings,

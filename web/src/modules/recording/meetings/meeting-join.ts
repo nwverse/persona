@@ -11,6 +11,7 @@
 import { api, ApiError } from "../../../lib/api";
 import { formatDate, t } from "../../../i18n";
 import { safeWebURL } from "../../../lib/format";
+import { oauthRedirectURI } from "../../../lib/lark-sync";
 import {
   parseMeetingCalendarAccess, parseMeetingJoinAction, parseMeetingJoinState, parseMeetingsErrorCode,
   type MeetingBooking, type MeetingBookingID, type MeetingBookingRepeat, type MeetingBookingRequest, type MeetingBookings, type MeetingCalendarAccess,
@@ -283,7 +284,7 @@ export async function readMore(): Promise<void> {
 export function askCalendarGrant(provider: string): Promise<string | "unavailable" | null> {
   return once(grantKey(provider), async (): Promise<string | "unavailable" | null> => {
     try {
-      const r = await api<MeetingCalendarGrant>("/meetings/calendar-grant", { method: "POST", json: { provider } });
+      const r = await api<MeetingCalendarGrant>("/meetings/calendar-grant", { method: "POST", json: { provider, redirect_uri: oauthRedirectURI() } });
       const link = safeWebURL(r?.link, true);
       if (!link) throw new Error("no link");
       // the hub has one open now; its next read says so too, with the same page

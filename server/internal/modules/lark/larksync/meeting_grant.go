@@ -1,6 +1,7 @@
 package larksync
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -36,6 +37,12 @@ import (
 
 // MeetingScope is the user scope the realtime meeting endpoint needs when it is asked as the owner.
 const MeetingScope = "vc:meeting.bot.realtime:write"
+
+// CalendarScope is the user scope meetings ask for to read the owner's calendar; CalendarScopes lists every scope of
+// a grant that reads it, kept when sync is authorized again.
+const CalendarScope = "calendar:calendar:readonly"
+
+var CalendarScopes = []string{CalendarScope, "calendar:calendar:read", "calendar:calendar.event:read", "calendar:calendar"}
 
 // scopeOffline is the scope that brings a refresh token.
 const scopeOffline = "offline_access"
@@ -210,14 +217,8 @@ func (s *Service) AskOwner(ctx context.Context, ownerOpenID, scope string, done 
 	return a.link, nil
 }
 
-// coversScopes reports whether have holds every scope of want.
 func coversScopes(have, want []string) bool {
-	for _, sc := range want {
-		if !slices.Contains(have, sc) {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(want, func(sc string) bool { return !slices.Contains(have, sc) })
 }
 
 // OwnerAskLink is the page of an authorization of the owner that asks for scope and is still open (one this hub polls,
@@ -242,7 +243,10 @@ func (s *Service) OwnerAskLink(ctx context.Context, ownerOpenID, scope string) (
 	}
 	p := st.binding(ownerAskKey)
 	if p == nil || p.AuthOwner != ownerOpenID || !slices.Contains(askedScopes(p), scope) || !now.Before(p.AuthExpiresAt) {
-		return "", false
+		p = st.binding(pendingKey(larksyncwire.PrimaryBot))
+		if p == nil || p.AuthLinkEnc == "" || !slices.Contains(p.AuthScopes, scope) || !now.Before(p.AuthExpiresAt) {
+			return "", false
+		}
 	}
 	link, err = s.open(p.AuthLinkEnc)
 	if err != nil || link == "" {
@@ -251,23 +255,44 @@ func (s *Service) OwnerAskLink(ctx context.Context, ownerOpenID, scope string) (
 	return link, true
 }
 
-// CanAskOwner reports whether AskOwner can start an authorization of the owner here: the user authorization is offered
-// and the primary bot's app runs it with its own secret (an app whose tokens an extension gives cannot).
-func (s *Service) CanAskOwner(ctx context.Context) bool {
+func (s *Service) primaryApp(ctx context.Context) (larksyncwire.App, bool) {
 	if !s.available() {
-		return false
+		return larksyncwire.App{}, false
 	}
 	st, err := s.load(ctx)
 	if err != nil {
-		return false
+		return larksyncwire.App{}, false
 	}
 	app, err := s.app(ctx, &st, larksyncwire.PrimaryBot)
-	return err == nil && app.Tokens == nil
+	return app, err == nil
 }
 
-// AwaitOwner joins the owner's authorization for the meeting's scope under way without starting one: the meeting
-// recovered after a restart, or a second session of a meeting that already asked, waits for the page it was sent.
-// false when none is under way.
+// CanAskOwner reports whether AskOwner can start an authorization of the owner here (app holds its own secret).
+func (s *Service) CanAskOwner(ctx context.Context) bool {
+	app, ok := s.primaryApp(ctx)
+	return ok && app.Tokens == nil
+}
+
+// CanAskOwnerInBrowser reports whether the owner can grant scope through browser OAuth (/lark-oauth), used when an
+// extension supplies the primary bot's tokens and the device flow cannot run.
+func (s *Service) CanAskOwnerInBrowser(ctx context.Context) bool {
+	app, ok := s.primaryApp(ctx)
+	return ok && app.Tokens != nil
+}
+
+// AskOwnerInBrowser starts the primary bot's browser authorization asking for scope on top of what the owner's grant
+// already holds, and returns the URL to open; /lark-oauth completes it via callback.
+func (s *Service) AskOwnerInBrowser(ctx context.Context, redirect, scope string) (string, error) {
+	if !s.CanAskOwnerInBrowser(ctx) {
+		return "", errUnavailable
+	}
+	out, err := s.authorizeWith(ctx, larksyncwire.PrimaryBot, redirect, "", []string{scope})
+	if err != nil || out.URL == "" {
+		return "", cmp.Or(err, errUnavailable)
+	}
+	return out.URL, nil
+}
+
 func (s *Service) AwaitOwner(ctx context.Context, ownerOpenID string, done func()) bool {
 	if !s.available() || s.getUserAuth() == nil || strings.TrimSpace(ownerOpenID) == "" {
 		return false
@@ -276,8 +301,6 @@ func (s *Service) AwaitOwner(ctx context.Context, ownerOpenID string, done func(
 	return ok
 }
 
-// askedScopes are the scopes a kept authorization asks for: one an older hub kept names none, and asked for the
-// meeting's scope only.
 func askedScopes(p *syncBinding) []string {
 	if len(p.AuthScopes) == 0 {
 		return []string{MeetingScope}
@@ -341,13 +364,9 @@ func (s *Service) joinOwnerAsk(ctx context.Context, ownerOpenID, scope string, d
 
 // startOwnerPollLocked makes a the authorization this hub polls and starts polling it (s.ownerMu held).
 func (s *Service) startOwnerPollLocked(a *ownerAsk, app larksyncwire.App, deviceCode string, interval time.Duration) {
-	base := s.host.RunContext()
-	if base == nil {
-		base = context.Background()
-	}
+	base := cmp.Or(s.host.RunContext(), context.Background())
 	pctx, stop := context.WithCancel(base)
-	a.stop = stop
-	s.ownerAsk = a
+	a.stop, s.ownerAsk = stop, a
 	if s.ownerPoll > 0 {
 		interval = s.ownerPoll // tests
 	} else {

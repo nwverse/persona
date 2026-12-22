@@ -10,7 +10,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
+	"github.com/nwverse/persona/server/internal/meetingwire"
 )
 
 // doAsCaller is w.do as the caller p, as the hub's auth found it.
@@ -175,10 +177,20 @@ func TestLarkMeetingHostCalendarToken(t *testing.T) {
 
 // scopeGrants is an owner's grant holding some scopes (ownerGrants for the calendar's token).
 type scopeGrants struct {
-	held    []string
-	refused []string
+	held         []string
+	refused      []string
+	canDevice    bool
+	canBrowser   bool
+	browserLink  string
+	gotRedirect  string
+	gotScope     string
+	browserCalls int
 }
 
+func (g *scopeGrants) Routes(*http.ServeMux)              {}
+func (g *scopeGrants) Connector() connectorwire.Connector { return nil }
+func (g *scopeGrants) Loop(context.Context)               {}
+func (g *scopeGrants) PrimaryTier(context.Context) string { return "" }
 func (g *scopeGrants) OwnerToken(_ context.Context, owner, scope, refused string) (string, bool, error) {
 	if refused != "" {
 		g.refused = append(g.refused, refused)
@@ -191,8 +203,17 @@ func (g *scopeGrants) OwnerToken(_ context.Context, owner, scope, refused string
 func (g *scopeGrants) AskOwner(context.Context, string, string, func()) (string, error) {
 	return "", nil
 }
-func (g *scopeGrants) AwaitOwner(context.Context, string, func()) bool             { return false }
-func (g *scopeGrants) CanAskOwner(context.Context) bool                            { return true }
+func (g *scopeGrants) AwaitOwner(context.Context, string, func()) bool { return false }
+func (g *scopeGrants) CanAskOwner(context.Context) bool                { return g.canDevice }
+func (g *scopeGrants) CanAskOwnerInBrowser(context.Context) bool       { return g.canBrowser }
+func (g *scopeGrants) AskOwnerInBrowser(_ context.Context, redirect, scope string) (string, error) {
+	g.browserCalls++
+	g.gotRedirect, g.gotScope = redirect, scope
+	if g.browserLink == "" {
+		return "", errors.New("unavailable")
+	}
+	return g.browserLink, nil
+}
 func (g *scopeGrants) OwnerAskLink(context.Context, string, string) (string, bool) { return "", false }
 
 // The calendar is read only with a grant that opens both the primary calendar (calendar:calendar:read or :readonly)
@@ -257,5 +278,72 @@ func TestUnpairingForgetsTheOwnersJoins(t *testing.T) {
 	defer svc.mu.Unlock()
 	if svc.forgotOwner != 2 {
 		t.Fatalf("ForgetOwner calls after unpairing = %d, want 2", svc.forgotOwner)
+	}
+}
+
+// Token-source mode: device flow is unavailable, browser OAuth is offered. CanAskOwnerCalendar is true, and
+// AskOwnerCalendarGrant falls back to AskOwnerInBrowser using the request redirect_uri (or public_url + /lark-oauth).
+func TestLarkMeetingHostCalendarGrantBrowserFallback(t *testing.T) {
+	w := newBotWorld(t)
+	w.pair(t)
+	w.h.opts.PublicURL = func() string { return "https://hub.example.com" }
+	g := &scopeGrants{
+		canDevice:   false,
+		canBrowser:  true,
+		browserLink: "https://accounts.feishu.cn/open-apis/authen/v1/authorize?state=s1",
+	}
+	w.h.bots.syncMu.Lock()
+	w.h.bots.sync = g
+	w.h.bots.syncMu.Unlock()
+
+	host := larkMeetingHost{w.h}
+	if !host.CanAskOwnerCalendar(t.Context()) {
+		t.Fatal("CanAskOwnerCalendar = false, want true when browser grant is available")
+	}
+	doneCalled := false
+	ctx := meetingwire.WithCalendarGrantRedirect(t.Context(), "https://web.example.com/persona/lark-oauth")
+	link, err := host.AskOwnerCalendarGrant(ctx, func() { doneCalled = true })
+	if err != nil || link != g.browserLink {
+		t.Fatalf("AskOwnerCalendarGrant(explicit redirect) = %q, %v; want %q", link, err, g.browserLink)
+	}
+	if g.gotRedirect != "https://web.example.com/persona/lark-oauth" || g.gotScope != larkCalendarAskScope || !doneCalled {
+		t.Fatalf("browser grant args = (%q, %q, done=%v), want explicit redirect and %q", g.gotRedirect, g.gotScope, doneCalled, larkCalendarAskScope)
+	}
+
+	// Without a request redirect_uri, derive it from the hub's public_url + /lark-oauth.
+	link, err = host.AskOwnerCalendarGrant(t.Context(), nil)
+	if err != nil || link != g.browserLink {
+		t.Fatalf("AskOwnerCalendarGrant(fallback redirect) = %q, %v", link, err)
+	}
+	if g.gotRedirect != "https://hub.example.com/lark-oauth" {
+		t.Fatalf("fallback redirect = %q, want https://hub.example.com/lark-oauth", g.gotRedirect)
+	}
+	if larkCalendarAskScope != "calendar:calendar:readonly" {
+		t.Fatalf("larkCalendarAskScope = %q, want calendar:calendar:readonly", larkCalendarAskScope)
+	}
+}
+
+func TestLarkCalendarGrantRouteWithRedirect(t *testing.T) {
+	w := newBotWorld(t)
+	w.h.larkMeetingJoinRoutes(w.mux.(*http.ServeMux))
+	w.pair(t)
+	w.h.bots.mu.Lock()
+	w.h.bots.set.Features.Meetings = true
+	w.h.bots.mu.Unlock()
+	svc := installFakeMeetingService(w.h)
+	var gotRedirect string
+	svc.calendarGrant = func(ctx context.Context) (larkmeetingwire.LarkCalendarGrant, error) {
+		gotRedirect = meetingwire.CalendarGrantRedirect(ctx)
+		return larkmeetingwire.LarkCalendarGrant{Link: "https://accounts.example.com/authorize"}, nil
+	}
+	code, out := w.doAsCaller(t, ownApp, "POST", "/api/v1/meetings/lark/calendar-grant",
+		`{"redirect_uri":"https://web.example.com/persona/lark-oauth"}`)
+	if code != http.StatusOK || out["link"] != "https://accounts.example.com/authorize" || gotRedirect != "https://web.example.com/persona/lark-oauth" {
+		t.Fatalf("with redirect: %d %v redirect=%q", code, out, gotRedirect)
+	}
+	code, out = w.doAsCaller(t, ownApp, "POST", "/api/v1/meetings/lark/calendar-grant",
+		`{"redirect_uri":"https://evil.example.com/steal"}`)
+	if code != http.StatusBadRequest || out["code"] != codeInvalidMeetingNo {
+		t.Fatalf("invalid redirect: %d %v, want 400", code, out)
 	}
 }

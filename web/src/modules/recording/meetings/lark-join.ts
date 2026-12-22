@@ -9,6 +9,7 @@
 // What a failed join offers is the hub's to say (`retryable`, `action`): the page never reads it from the reason.
 import { api, ApiError } from "../../../lib/api";
 import { safeWebURL } from "../../../lib/format";
+import { oauthRedirectURI } from "../../../lib/lark-sync";
 import {
   parseLarkCalendarAccess, parseLarkMeetingJoinAction, parseLarkMeetingJoinErrorCode, parseLarkMeetingJoinState,
   type LarkCalendarAccess, type LarkCalendarGrant, type LarkMeetingJoin, type LarkMeetingJoinAction, type LarkMeetingJoinErrorCode,
@@ -326,7 +327,7 @@ export async function readUpcoming(): Promise<Upcoming | null> {
  *  hub can't join meetings after all. Throws otherwise. */
 export async function askCalendarGrant(): Promise<string | "unavailable" | null> {
   try {
-    const r = await api<LarkCalendarGrant>("/meetings/lark/calendar-grant", { method: "POST" });
+    const r = await api<LarkCalendarGrant>("/meetings/lark/calendar-grant", { method: "POST", json: { redirect_uri: oauthRedirectURI() } });
     const link = safeWebURL(r?.link, true);
     if (!link) throw new Error("no link");
     return link;

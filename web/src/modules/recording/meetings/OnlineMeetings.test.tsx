@@ -10,6 +10,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../../i18n";
 import { ApiError } from "../../../lib/api";
+import { oauthRedirectURI } from "../../../lib/lark-sync";
 import { getState } from "../../../lib/store";
 import type { MeetingBooking, MeetingOccurrence, MeetingsUpcoming } from "../../../lib/meetings-wire";
 
@@ -336,7 +337,7 @@ describe("the calendar grant", () => {
     expect(q('[data-testid="meetings-empty"]')).toBeNull();
     await click('[data-testid="meetings-grant-allow"]');
     await flush();
-    expect(calls("POST", "/meetings/calendar-grant")[0].body).toEqual({ provider: "feishu" });
+    expect(calls("POST", "/meetings/calendar-grant")[0].body).toEqual({ provider: "feishu", redirect_uri: oauthRedirectURI() });
     const link = q<HTMLAnchorElement>('a[data-testid="meetings-grant-open"]')!;
     expect(link.href).toBe("https://accounts.example.com/verify?code=1");
     expect(q('[data-testid="meetings-grant"]')?.getAttribute("data-pending")).toBe("true");
